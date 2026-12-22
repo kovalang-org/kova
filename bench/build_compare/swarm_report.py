@@ -778,6 +778,13 @@ def kova(tools):
     return f'`{stamp[0][:9]}` ({stamp[1]})' if stamp else f'unstamped build (SHA-256 `{tools["kova_sha256"][:12]}`)'
 
 
+def builder(tools):
+    """What built the compiler: Zig for a stamp of its build modes and for no stamp, as the receipts before kova built
+    itself have; else its own release build."""
+    stamp = tools.get('kova_revision')
+    return 'built from its bootstrap seed,' if stamp and stamp[1] == 'release' else f'built with Zig {tools["zig"]},'
+
+
 def host_cpus(data):
     """The host's logical CPUs, all of them, as the cells recorded it; the tasks' own count in older receipts."""
     return next((c[phase]['host_cpus'] for c in data['cells'] for phase in ('dev', 'release')
@@ -807,7 +814,7 @@ def conditions(data):
         + ('; an untimed check (`--smoke`): these numbers are not results' if data['smoke'] else '') + '.',
         f'{STEP[data["loop"]].capitalize()} after each edit; {rounds} round{"s" if rounds > 1 else ""} per cell'
         + (', so values are single readings without a spread' if rounds == 1 else '') + '.',
-        f'Kova compiler {kova(tools)}, built with Zig {tools["zig"]}, at benchmark checkout '
+        f'Kova compiler {kova(tools)}, {builder(tools)} at benchmark checkout '
         f'`{tools["repo_head"][:12]}`. Toolchains: {toolchains(tools)}.',
         f'Host: {machine["cpu"]}, '
         + (f'every one of its {host} logical CPUs' if cpus == host else f'{cpus} of its {host} logical CPUs')
@@ -1107,7 +1114,7 @@ def page(data, earlier=None):
         f'- Host: {machine["cpu"]}, {len(machine["cpus"])} logical CPUs available to the tasks; '
         f'{int(machine["mem_total"].split()[1]) / 1024**2:.1f} GiB of memory; Linux {machine["kernel"]}; worktrees '
         f'on {filesystem(machine)}. Each cell\'s tasks run in a fresh systemd scope that may not swap.',
-        f'- Toolchains: {toolchains(tools)}. Kova: compiler {compiler}, built with Zig {tools["zig"]}, at benchmark '
+        f'- Toolchains: {toolchains(tools)}. Kova: compiler {compiler}, {builder(tools)} at benchmark '
         f'checkout `{tools["repo_head"][:12]}`.',
         '- Admission: ' + ('none, an untimed check. ' if data['smoke'] else
                            f'the run starts only with all {cpus} logical CPUs of the host, the worktrees on a '

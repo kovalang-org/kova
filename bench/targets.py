@@ -9,7 +9,7 @@
 
 `remote` runs here: for each host in turn (default macOS, then arm64 Linux: one Mac runs both, so one at a time) it
 runs `measure` there on one commit (--at, default HEAD, resolved once) through tools/remote_run.py and writes OUT/<target>/receipt.json and REPORT.md.
-`measure` runs on the host: it builds kova (ReleaseFast) unless given one, makes the rows' inputs from the in-tree
+`measure` runs on the host: it takes the commit's release build of kova (tools/kova_at.py) unless given one, makes the rows' inputs from the in-tree
 copy of the frozen reference, builds the lanes, then times the runtime rows' live lanes (Kova release, and dev in
 the smoke tier; hand-written C by the host's clang -O2; Go; Rust) and the build rows' cold and edit builds, and
 prints the receipt on standard output. `report` re-renders OUT/<target>/REPORT.md.
@@ -46,6 +46,7 @@ import time
 import build_cost
 from common import ROOT, spread, table, values
 import frontend_row
+import kova_at
 from kova_output import build_output_flags, executable_path
 import results_summary
 from results_summary import loaded, round_range, target_host, target_samples
@@ -363,12 +364,6 @@ def measure_build(kova, name, work):
     return result
 
 
-def install_kova(prefix):
-    say(f'building kova (ReleaseFast) into {prefix}')
-    sp.run(['zig', 'build', '-Doptimize=ReleaseFast', '-p', str(prefix)], cwd=ROOT, check=True, stdout=sys.stderr)
-    return prefix / 'bin/kova'
-
-
 def selected(args):
     """The runtime rows and build rows the tier and --only, --runtime-only and --build-only select."""
     rows = [row for row in (FULL_ROWS if args.full else ROWS) if not args.only or row in args.only
@@ -390,11 +385,11 @@ def measure(args):
     work = Path(tempfile.mkdtemp(prefix='kova-targets-'))
     try:
         build_launcher(work)
-        kova = Path(args.kova).resolve() if args.kova else install_kova(work / 'kova')
+        kova = Path(args.kova).resolve() if args.kova else kova_at.install(kova_at.resolve('HEAD')) / 'bin/kova'
         receipt = dict(schema=2, tier='full' if args.full else 'smoke',
                        date=datetime.now().astimezone().isoformat(timespec='seconds'),
                        git=sp.run(['git', 'rev-parse', 'HEAD'], cwd=ROOT, capture_output=True, text=True).stdout.strip()
-                       or None, host=host_info(), reps=reps, kova=dict(sha256=inputs.digest(kova)),
+                       or None, host=host_info(), reps=reps, kova=dict(sha256=inputs.digest(kova), build=kova_at.MODE),
                        c_flags={n: c_flags(n) for n in inputs.HANDWRITTEN},
                        not_measured=[*NOT_MEASURED, *([] if args.full else [SMOKE_LEFT_OUT])], runtime={}, build={})
         # Prepare everything before timing: the inputs, then each package's lanes (the smoke tier adds Kova dev).
@@ -695,7 +690,7 @@ def render(receipt):
              'first run is cold); the lanes run in an order that rotates each round; builds take one cold and one edit '
              'reading each. CPU is user plus system time and RSS the peak resident set, both from `wait4`. Not measured '
              'here: ' + '; '.join(receipt.get('not_measured', NOT_MEASURED)) + '.', '',
-             'Kova is built ReleaseFast from the commit. Hand-written C is the host\'s clang -O2 with the x86-64 flags less '
+             f'Kova is built {receipt.get("kova", {}).get("build", "ReleaseFast")} from the commit. Hand-written C is the host\'s clang -O2 with the x86-64 flags less '
              '`-march=x86-64`; Go and Rust use their default target (the target\'s baseline). Ratios are Kova divided by '
              'the reference; lower is better, with the range over the rounds in brackets.', '',
              f'x86-64 ratios: the `bench.py --full` receipt of {source["date"][:10]} (`{source["git"][:12]}`, {source["host"]}, bench '
@@ -805,7 +800,7 @@ def main():
     remote_.add_argument('--at', default='HEAD', metavar='REF', help='the commit every host runs (default HEAD)')
     remote_.add_argument('output', help='results directory, such as bench/results: each host writes its own under it')
     measure_ = sub.choices['measure']
-    measure_.add_argument('--kova', help='an installed kova, else one is built')
+    measure_.add_argument('--kova', help='an installed kova, else the release build of HEAD')
     report_ = sub.add_parser('report')
     report_.add_argument('output', help='the directory `remote` wrote, such as bench/results')
     for s in (remote_, report_):

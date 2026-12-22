@@ -23,7 +23,7 @@ def setUpModule():
 
 
 def config(counter_runs=1):
-    lanes = {lane: dict(rev=bp.BASE_REV, mode='ReleaseFast', zig='0.17.1', kova=f'/kova/{lane}/bin/kova')
+    lanes = {lane: dict(rev=bp.BASE_REV, mode='release', builder='seed ' + '5e' * 32, kova=f'/kova/{lane}/bin/kova')
              for lane in bp.LANES}
     return dict(lanes=lanes, pairs=3, quiet=False, date='today', counter_runs=counter_runs)
 
@@ -36,19 +36,19 @@ def perf_output(argv, n):
 
 class BaselinePairTest(unittest.TestCase):
     def test_bad_candidate_stamp_stops_setup_with_install_recipe(self):
-        valid = f'{bp.BASE_REV}\nReleaseFast\nzig 0.17.1\n'.encode()
+        valid = f'{bp.BASE_REV}\nrelease\nseed {"5e" * 32}\n'.encode()
         cases = {
             'missing': None,
             'empty': b'',
             'one field': bp.BASE_REV.encode(),
             'one line': valid.replace(b'\n', b' '),
             'extra field': valid + b'extra\n',
-            'blank field': valid.replace(b'ReleaseFast', b''),
-            'wrong mode': valid.replace(b'ReleaseFast', b'ReleaseSafe'),
+            'blank field': valid.replace(b'release', b''),
+            'wrong mode': valid.replace(b'release', b'ReleaseFast'),
             'non-hex': valid.replace(bp.BASE_REV.encode(), b'main'),
-            'trailing whitespace': valid.replace(b'0.17.1', b'0.17.1 \t'),
+            'trailing whitespace': valid.replace(b'5e\n', b'5e \t\n'),
             'CRLF': valid.replace(b'\n', b'\r\n'),
-            'bad version': valid.replace(b'zig 0.17.1', b'not a version'),
+            'bad seed': valid.replace(b'seed 5e', b'seed '),
             'non-text': b'\xff',
         }
         with TemporaryDirectory() as folder, patch.object(bp, 'capture', return_value=bp.BASE_REV):
@@ -80,12 +80,14 @@ class BaselinePairTest(unittest.TestCase):
             (prefix / 'bin').mkdir()
             kova = prefix / 'bin/kova'
             kova.write_bytes(b'compiler')
-            for rev, expected, zig, ending in ((bp.BASE_REV, bp.BASE_REV, '0.17.1', '\n'),
-                                                (bp.BASE_REV[:9], None, '0.17.1-dev.42+deadbeef', '')):
-                with self.subTest(rev=rev):
-                    (prefix / 'REVISION').write_text(f'{rev}\nReleaseFast\nzig {zig}{ending}')
-                    self.assertEqual(bp.install(prefix, expected), dict(kova=str(kova), rev=rev, mode='ReleaseFast',
-                                                                        zig=zig, sha256=bp.inputs.digest(kova)))
+            for rev, expected, mode, builder, ending in (
+                    (bp.BASE_REV, bp.BASE_REV, 'release', 'seed ' + '5e' * 32, '\n'),
+                    (bp.BASE_REV, bp.BASE_REV, 'ReleaseFast', 'zig 0.17.1', '\n'),
+                    (bp.BASE_REV[:9], None, 'ReleaseFast', 'zig 0.17.1-dev.42+deadbeef', '')):
+                with self.subTest(rev=rev, mode=mode):
+                    (prefix / 'REVISION').write_text(f'{rev}\n{mode}\n{builder}{ending}')
+                    self.assertEqual(bp.install(prefix, expected), dict(kova=str(kova), rev=rev, mode=mode,
+                                                                        builder=builder, sha256=bp.inputs.digest(kova)))
 
     def test_only_known_spelling_may_differ(self):
         with TemporaryDirectory() as folder:
@@ -274,7 +276,7 @@ class BaselinePairTest(unittest.TestCase):
             for lane in bp.LANES:
                 (root / lane / 'bin').mkdir(parents=True)
                 (root / lane / 'bin/kova').touch()
-                (root / lane / 'REVISION').write_text(f'{bp.BASE_REV}\nReleaseFast\nzig 0.17.1\n')
+                (root / lane / 'REVISION').write_text(f'{bp.BASE_REV}\nrelease\nseed {"5e" * 32}\n')
             argv = [bp.SCRIPT[-1], str(root / 'out'), '--base', str(root / 'base'), '--new', str(root / 'new'),
                     '--smoke', '--base-rev']
             for rev, capture, message in (

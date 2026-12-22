@@ -338,8 +338,9 @@ class HeadlineTest(unittest.TestCase):
             self.assertEqual(tools['libstdc++'],
                              f'libstdc++ {pins["LIBSTDCXX"].split(".")[0]} ({pins["LIBSTDCXX_SNAPSHOT"]})')
         self.assertIn('grep -qx "#define __GLIBCXX__ $LIBSTDCXX_SNAPSHOT"', text)
-        from remote_run import ZIG, ZIG_LINUX_X64_SHA256
-        self.assertEqual((pins['ZIG'], pins['ZIG_SHA256']), (ZIG, ZIG_LINUX_X64_SHA256))
+        sys.path.insert(0, str(board.ROOT / 'tools/gate'))
+        import workflow
+        self.assertEqual((pins['ZIG'], pins['ZIG_SHA256']), (workflow.ZIG, workflow.PLATFORMS['linux-x86_64'][1]))
         # The distribution, and so the C library, of the receipt's host.
         self.assertIn('FROM registry.fedoraproject.org/fedora:43\n', text)
         self.assertIn('.fc43.', tools['kernel'])

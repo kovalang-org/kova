@@ -28,6 +28,7 @@ import verify_switch
 
 TARGET = host_target()
 MAC = 'macos-arm64'
+FLOOR_SEED = Path('/opt/seed/kova')  # tools/release/Containerfile.linux-arm64
 
 
 def linked_id(binary, target=TARGET):
@@ -194,10 +195,11 @@ def generate(source, proof, *, public, target=TARGET):
         if driver:
             env.pop('KOVA_SELFHOST_STD_SOURCE')
             env.update(verify_switch.runtime(root, reference), KOVA=str(driver))
-        elif target == 'linux-arm64':
-            # The public seed alone needs a newer libc. Don't pass a library
-            # search path to its children (especially the C compiler/linker).
-            env['KOVA'] = '/opt/seed/kova'
+        elif target == 'linux-arm64' and FLOOR_SEED.exists():
+            # In the release container, the public seed alone needs a newer libc.
+            # Don't pass a library search path to its children (especially the C
+            # compiler/linker). Elsewhere the seed runs on the host's own libc.
+            env['KOVA'] = str(FLOOR_SEED)
         return env
 
     def build(name, driver=None, *, release=False, command='kova'):

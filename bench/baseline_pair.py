@@ -31,7 +31,9 @@ from shared_host import SHARED_HOST, TIMING_ONLY  # noqa: E402
 HEAVY = ROOT / 'tools/heavy.sh'
 SCRIPT = [sys.executable, str(Path(__file__).resolve())]
 BASE_REV = '4f6f273d74808e193c82cc5099c4e3fbc74d4a37'
-STAMP = re.compile(rb'([0-9a-fA-F]{4,40})\n(ReleaseFast)\nzig ([0-9]+\.[0-9]+\.[0-9]+(?:[-+][0-9A-Za-z.+-]+)?)\n?')
+# A release build from the bootstrap seed, or an earlier one by Zig, which kova_at.py no longer makes.
+STAMP = re.compile(rb'([0-9a-fA-F]{4,40})\n(?:(release)\n(seed [0-9a-f]{64})'
+                   rb'|(ReleaseFast)\n(zig [0-9]+\.[0-9]+\.[0-9]+(?:[-+][0-9A-Za-z.+-]+)?))\n?')
 LANES = ('base', 'new')
 TIERS = ('dev', 'release')
 OPT = 'KOVA_INTERNAL_OPT'
@@ -114,12 +116,12 @@ def install(prefix, rev):
             problem = f'cannot read {stamp}: {e.strerror}'
         else:
             if match := STAMP.fullmatch(text):
-                actual, mode, zig = (field.decode('ascii') for field in match.groups())
+                actual, mode, builder = (field.decode('ascii') for field in match.groups() if field)
                 if rev is None or actual == rev:
-                    return dict(kova=str(kova), rev=actual, mode=mode, zig=zig, sha256=inputs.digest(kova))
+                    return dict(kova=str(kova), rev=actual, mode=mode, builder=builder, sha256=inputs.digest(kova))
                 problem = f'{stamp} names {actual}, not {rev}'
             else:
-                problem = f'{stamp}: expected a hex Git revision, ReleaseFast and zig VERSION on separate LF lines'
+                problem = f'{stamp}: expected a hex Git revision, release and seed MANIFEST on separate LF lines'
     rev = rev or capture('git', '-C', ROOT, 'rev-parse', 'HEAD')
     raise ValueError(f'{problem}; get a shared install of {rev} (prints its prefix; builds it once if missing):\n'
                      f'    tools/kova_at.py {rev}')
@@ -525,8 +527,8 @@ def report(out, counter_failure=None):
     lanes = conf['lanes']
     text = '\n\n'.join([
         '# Baseline pair',
-        f'{conf["date"]}. Base `{lanes["base"]["rev"][:9]}` ({lanes["base"]["mode"]}, Zig {lanes["base"]["zig"]}) and '
-        f'new `{lanes["new"]["rev"][:9]}` ({lanes["new"]["mode"]}, Zig {lanes["new"]["zig"]}), each building its own '
+        f'{conf["date"]}. Base `{lanes["base"]["rev"][:9]}` ({lanes["base"]["mode"]}, {lanes["base"]["builder"]}) and '
+        f'new `{lanes["new"]["rev"][:9]}` ({lanes["new"]["mode"]}, {lanes["new"]["builder"]}), each building its own '
         f'revision\'s sources. {conf["pairs"]} pairs per row on CPU 5, '
         f'{"one measure-quiet session" if conf["quiet"] else "one measure call per row and tier"}; '
         f'the order alternates per pair. CPU is user plus system; compile RSS is the largest process RSS, runtime RSS '

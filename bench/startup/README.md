@@ -27,13 +27,12 @@ All children write to a regular file; each run must exit zero with no stderr and
 
 The native Kova executables here are statically linked with musl. C built with static musl is the closest startup reference: it shares the libc family and, like Kova, does not pay for a dynamic loader or shared library relocations. The system C build still answers what an ordinary dynamic C binary costs on this machine; its comparison with Kova includes libc and linking differences.
 
-Build the same C sources with Zig's musl toolchain. This diagnostic is not a scoreboard lane. `-s` removes debug information and symbols from the on-disk size of these C binaries; the other sizes are as built.
+Build the same C sources with Clang against the [pinned musl kit](../../vendor/runtime/VENDOR.md). This diagnostic is not a scoreboard lane. They are stripped, so their on-disk size holds no debug information or symbols; the other sizes are as built.
 
 ```sh
 mkdir "$scratch/musl"
 for kernel in hello cli; do
-    zig cc -target x86_64-linux-musl -march=x86_64 -O2 -static -s \
-        "bench/startup/$kernel/c/main.c" -o "$scratch/musl/startup_$kernel"
+    python3 bench/startup/static_musl.py "bench/startup/$kernel/c/main.c" "$scratch/musl/startup_$kernel"
 done
 ```
 

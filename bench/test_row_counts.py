@@ -105,8 +105,17 @@ class PlumbingTest(unittest.TestCase):
                  mock.patch('kova_at.install', return_value=Path(folder)) as install:
                 found = rc.compiler('main')
         resolve.assert_called_once_with('main')
-        install.assert_called_once_with('ab' * 20, 'ReleaseFast')
+        install.assert_called_once_with('ab' * 20)
         self.assertEqual(found, dict(kova=str(Path(folder, 'bin/kova')), name='main (ababababa)'))
+
+    def test_the_mac_needs_installs_that_link_for_it(self):
+        with TemporaryDirectory() as folder:
+            kova = Path(folder, 'bin/kova')
+            (kova.parent / 'kova-runtime').mkdir(parents=True)
+            kova.write_text('')
+            args = mock.Mock(rows=['sort'], mac=True, selfhost=None, base=str(kova), head=str(kova))
+            with self.assertRaisesRegex(SystemExit, 'does not link for macOS'):
+                rc.run(args)
 
     def test_layout_zero_builds_as_shipped_and_others_with_the_seed(self):
         calls = []

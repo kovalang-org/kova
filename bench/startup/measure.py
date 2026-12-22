@@ -15,6 +15,7 @@ if __name__ == '__main__':
     sys.path.insert(0, str(HERE.parent))
 from common import memory, pair, table, uptime
 import scoreboard_inputs as inputs
+from startup import static_musl
 
 LANES = {'native': 'Kova', 'c-handwritten': 'C (system libc)', 'go': 'Go', 'rust': 'Rust'}
 # Let each runtime see the CPU affinity rather than overriding its defaults.
@@ -102,8 +103,7 @@ def main():
             work = Path(scratch)
             launcher = work / 'launch'
             # Exec inherits the launcher's RSS high-water floor. No dynamic loader or shared libc here.
-            sp.run(['zig', 'cc', '-target', 'x86_64-linux-musl', '-static', '-O2', '-Wall', '-Wextra', '-Werror',
-                    HERE / 'launch.c', '-o', launcher], check=True)
+            static_musl.build(HERE / 'launch.c', launcher)
             for batch in range(args.batches):
                 print(f'Batch {batch + 1}: {args.runs} launches per kernel and lane on CPU {min(cpus)}.\n\n'
                       f'Before: `{uptime()}`; memory `{memory()}`.\n', flush=True)

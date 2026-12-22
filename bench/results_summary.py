@@ -139,7 +139,7 @@ def target_section(name, receipt, x86, x86_commit=None):
         f'[Report with build cost and memory](results/{name}/REPORT.md) · [How to run](README.md#other-targets)',
         f'Medians of {receipt["reps"]} runtime round{"s" * (receipt["reps"] != 1)}{rounds_note(receipt["runtime"], receipt["reps"])}, after one '
         f'untimed run per lane, with the lanes in an order that rotates each round; a row whose rounds spread more '
-        f'than {REPEAT_OVER:.0%} in a lane is timed again. Kova is built ReleaseFast from the commit, its programs '
+        f'than {REPEAT_OVER:.0%} in a lane is timed again. Kova is built {receipt.get("kova", {}).get("build", "ReleaseFast")} from the commit, its programs '
         'with `kova build --release`; hand-written C is the host\'s Clang `-O2` with the x86-64 flags less '
         '`-march=x86-64`, and Go and Rust build for their default target. Each ratio is Kova divided by the lane, '
         'lower is better, with its range over the rounds in brackets; beside it, the same ratio on x86-64 from the '

@@ -13,6 +13,7 @@ import subprocess as sp
 import sys
 
 from core_llvm import ROOT, build_command
+import cread
 from no_core_dumps import no_core_dumps
 
 
@@ -137,7 +138,7 @@ def runtime_run(directory, fixture, binary, runner, *, fault=False, train=False)
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('out', type=Path, help='fresh output directory')
-    parser.add_argument('--install', type=Path, required=True, help='Zig install of kova and libkova_cread.a')
+    parser.add_argument('--install', type=Path, required=True, help='install of kova, as tools/kova_at.py prints')
     parser.add_argument('--clang', type=Path, required=True)
     parser.add_argument('--profdata', type=Path, required=True)
     parser.add_argument('--profile-runtime', type=Path, required=True)
@@ -162,11 +163,12 @@ def main():
     stash = ROOT / 'vendor/kstash' / target
     fixture = out / 'fixture'
     shutil.copytree(FIXTURE, fixture)
-    shutil.copy2(install / 'include/kova_cread.h', fixture / 'src')
+    reader = cread.verified(ROOT, target)
+    shutil.copy2(reader / 'kova_cread.h', fixture / 'src')
     shutil.copy2(stash / 'kstash.h', fixture / 'src')
     for tool in (clang, profdata, objcopy, cc):
         print(str(tool), sp.check_output([tool, '--version'], text=True).strip(), flush=True)
-    for path in (runtime, install / 'lib/libkova_cread.a', stash / 'libkstash.a'):
+    for path in (runtime, reader / 'libkova_cread.a', stash / 'libkstash.a'):
         print(f'{digest(path)}  {path}', flush=True)
 
     env = dict(PATH=os.defpath, HOME=str(out), LC_ALL='C', SOURCE_DATE_EPOCH='1', KOVA_CACHE='0')
@@ -174,7 +176,7 @@ def main():
         env['SDKROOT'] = sp.check_output(['/usr/bin/xcrun', '--show-sdk-path'], text=True).strip()
         print('SDKROOT:', env['SDKROOT'], flush=True)
     # The archive directories are build inputs, not part of the run image.
-    libraries = [f'-L{install / "lib"}', f'-L{stash}']
+    libraries = [f'-L{reader}', f'-L{stash}']
     # Kova splits CC on spaces; put flags in scripts so paths are quoted once.
     driver = wrapper(out / 'cc', f'exec {shlex.join([str(cc), *libraries])} "$@"\n')
     train_cc = training_linker(out / 'train-cc', [driver], runtime)

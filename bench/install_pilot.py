@@ -52,7 +52,7 @@ def isolated(directory):
     return env
 
 
-def toolchain(directory, fixture, zig, cc, env):
+def toolchain(directory, fixture, cc, env):
     def run(*args, **kwargs):
         return checked([cc, *args], env, directory, **kwargs).decode().strip()
 
@@ -62,7 +62,7 @@ def toolchain(directory, fixture, zig, cc, env):
         if tool is None:
             raise ValueError(f'GCC could not locate {name}')
         tools[name] = Path(tool)
-    tools.update(cc=cc, python=Path(sys.executable), zig=zig)
+    tools.update(cc=cc, python=Path(sys.executable))
     # Record the system headers the fixture uses and Linux's PIE link inputs.
     # The files under the package and the Kova-supplied objects/archives have their own rows.
     deps = run('-M', '-MT', 'deps', str(fixture / 'platform.c')).replace('\\\n', '')
@@ -78,19 +78,21 @@ def toolchain(directory, fixture, zig, cc, env):
     }
 
 
-def run_pilot(out, seed_prefix, reader, reader_header, stash, stash_header, zig):
+def run_pilot(out, seed_prefix, reader, reader_header, stash, stash_header):
     out.mkdir()
-    seed = out / 'seed/bin'
-    seed.mkdir(parents=True)
-    shutil.copy2(seed_prefix / 'bin/kova', seed / 'kova')
-    # Do not use seed packs or seed install metadata as candidate inputs. The seed
-    # reads its own std sources and uses its matching precompiled C/runtime objects.
-    shutil.copytree(seed_prefix / 'bin/kova-runtime', seed / 'kova-runtime',
-                    ignore=shutil.ignore_patterns('commit', 'std-prefix.image', 'std-*.pack'))
-    kova = seed / 'kova'
-    seed_inputs = tree(seed)
-    seed_env = isolated(seed.parent)
-    version = checked([kova, 'version'], seed_env, seed.parent).decode().strip()
+    seed = out / 'seed'
+    seed.mkdir()
+    # Run the seed where it is installed: it pins the identities of its files, which a copy changes. A development
+    # install's runtime is a link beside the compiler.
+    kova = (seed_prefix / 'bin/kova').resolve(strict=True)
+    runtime = kova.with_name('kova-runtime').resolve(strict=True)
+
+    def seed_tree():
+        return {'kova': digest(kova)} | {f'kova-runtime/{name}': sha for name, sha in tree(runtime).items()}
+
+    seed_inputs = seed_tree()
+    seed_env = isolated(seed)
+    version = checked([kova, 'version'], seed_env, seed).decode().strip()
     print(f'seed: {version}; install sha256 {sha(canonical(seed_inputs))}', flush=True)
 
     archives = out / 'archives'
@@ -109,7 +111,7 @@ def run_pilot(out, seed_prefix, reader, reader_header, stash, stash_header, zig)
     driver = wrapper(out / 'cc', f'exec {shlex.join([str(cc), f"-L{archives}"])} "$@"\n')
     probe = out / 'toolchain'
     probe.mkdir()
-    toolchain_inputs = toolchain(probe, source, zig, cc, isolated(probe))
+    toolchain_inputs = toolchain(probe, source, cc, isolated(probe))
     target = 'linux-' + platform.machine().replace('aarch64', 'arm64')
     flags = ['build', '--release', '--no-cache', f'--target={target}']
     options = {'kova': flags, 'link': ['-L<archives>'], 'build-env': ENV, 'run-env': RUN_ENV}
@@ -130,8 +132,7 @@ def run_pilot(out, seed_prefix, reader, reader_header, stash, stash_header, zig)
         recipe = {
             'schemas': SCHEMAS,
             'sources': tree(package),
-            'generators': {name: digest(ROOT / name) for name in (
-                'build.zig', 'build.zig.zon', 'bench/install_pilot.py', 'bench/ship_route.py')},
+            'generators': {name: digest(ROOT / name) for name in ('bench/install_pilot.py', 'bench/ship_route.py')},
             'assets': {name: sha(data) for name, data in assets.items()},
             'target': target,
             'options': options,
@@ -222,14 +223,14 @@ def run_pilot(out, seed_prefix, reader, reader_header, stash, stash_header, zig)
     _, restored_id, restored_catalog = prepare(out / 'removed-asset')
     if restored_id != results[2][0] or sha(restored_catalog) != results[2][2]:
         raise ValueError('removing the added asset did not restore the recipe and catalog')
-    if tree(seed) != seed_inputs:
-        raise ValueError('the staged seed install changed during convergence')
+    if seed_tree() != seed_inputs:
+        raise ValueError('the seed install changed during convergence')
     print('install pilot: PASS (stage-2 = stage-3; warm read, asset add/remove, stale source/catalog/pack and old schema)', flush=True)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    for name in ('out', 'seed', 'reader', 'reader_header', 'stash', 'stash_header', 'zig'):
+    for name in ('out', 'seed', 'reader', 'reader_header', 'stash', 'stash_header'):
         parser.add_argument(name, type=Path)
     args = parser.parse_args()
     try:

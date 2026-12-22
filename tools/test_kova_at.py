@@ -13,6 +13,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import kova_at  # noqa: E402
 
 SHA = 'c3f294cd5f86ac77a3ec2488e46c30fd5a6c335a'
+SEED = '5e' * 32
 
 
 class FakeBuilder:
@@ -21,18 +22,19 @@ class FakeBuilder:
     def __init__(self, delay=0.0, fail=False):
         self.calls, self.delay, self.fail, self.started = [], delay, fail, threading.Event()
 
-    def __call__(self, sha, mode, prefix):
-        self.calls.append((sha, mode))
+    def __call__(self, sha, prefix):
+        self.calls.append(sha)
         self.started.set()
         time.sleep(self.delay)
         if self.fail:
-            raise subprocess.CalledProcessError(1, ['zig', 'build'])
+            raise subprocess.CalledProcessError(1, ['build'])
         (prefix / 'bin').mkdir(parents=True, exist_ok=True)
         (prefix / 'bin/kova').write_text('kova')
+        return SEED
 
 
-def install(base, builder, sha=SHA, mode='ReleaseFast'):
-    return kova_at.install(sha, mode, base=base, builder=builder, zig=lambda: '0.17.1')
+def install(base, builder, sha=SHA):
+    return kova_at.install(sha, base=base, builder=builder)
 
 
 class Install(unittest.TestCase):
@@ -52,10 +54,10 @@ class Install(unittest.TestCase):
         second = threading.Thread(target=lambda: results.append(install(self.base, builder)))
         second.start()
         first.join(), second.join()
-        prefix = self.base / f'{SHA[:9]}-ReleaseFast'
-        self.assertEqual(builder.calls, [(SHA, 'ReleaseFast')])
+        prefix = self.base / f'{SHA[:9]}-release'
+        self.assertEqual(builder.calls, [SHA])
         self.assertEqual(results, [prefix, prefix])
-        self.assertEqual((prefix / 'REVISION').read_text(), f'{SHA}\nReleaseFast\nzig 0.17.1\n')
+        self.assertEqual((prefix / 'REVISION').read_text(), f'{SHA}\nrelease\nseed {SEED}\n')
 
     def test_a_complete_install_is_returned_without_building(self):
         install(self.base, FakeBuilder())
@@ -64,16 +66,10 @@ class Install(unittest.TestCase):
         self.assertLess(time.monotonic() - start, 0.5)
         self.assertTrue((prefix / 'bin/kova').is_file())
 
-    def test_modes_are_separate_installs(self):
-        builder = FakeBuilder()
-        fast, safe = install(self.base, builder), install(self.base, builder, mode='ReleaseSafe')
-        self.assertNotEqual(fast, safe)
-        self.assertEqual(len(builder.calls), 2)
-
     def test_a_failed_build_leaves_no_stamp_and_the_next_caller_rebuilds(self):
-        prefix = self.base / f'{SHA[:9]}-ReleaseFast'
+        prefix = self.base / f'{SHA[:9]}-release'
         (prefix / 'bin').mkdir(parents=True)
-        (prefix / 'REVISION').write_text(f'{"0" * 40}\nReleaseFast\nzig 0.17.1\n')  # another commit's stamp
+        (prefix / 'REVISION').write_text(f'{"0" * 40}\nrelease\nseed {SEED}\n')  # another commit's stamp
         with self.assertRaises(subprocess.CalledProcessError):
             install(self.base, FakeBuilder(fail=True))
         self.assertFalse((prefix / 'REVISION').exists())
@@ -101,12 +97,33 @@ class Resolve(unittest.TestCase):
                 kova_at.resolve('nope', repo)
 
 
+class Buildable(unittest.TestCase):
+    def test_a_commit_without_the_seed_release_recipe_is_refused(self):
+        with TemporaryDirectory() as folder:
+            repo = Path(folder)
+            git = lambda *a: subprocess.run(['git', '-C', folder, *a], check=True, capture_output=True)  # noqa: E731
+            commit = lambda: git('-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-qm', 'one')  # noqa: E731
+            git('init', '-q')
+            for text in (None, 'def capture(source, proof):\n'):  # no recipe, then one from a private seed alone
+                recipe = repo / (kova_at.RECIPE if text else 'build.zig')
+                recipe.parent.mkdir(parents=True, exist_ok=True)
+                recipe.write_text(text or '')
+                git('add', '.')
+                commit()
+                with self.subTest(text=text), self.assertRaisesRegex(SystemExit, 'only Zig builds it'):
+                    kova_at.buildable(kova_at.resolve('HEAD', repo), repo)
+            recipe.write_text('def shadow(source, proof):\n')
+            git('add', '.')
+            commit()
+            kova_at.buildable(kova_at.resolve('HEAD', repo), repo)
+
+
 class Prune(unittest.TestCase):
     def test_removes_only_old_unlocked_installs_of_its_own_naming(self):
         with TemporaryDirectory() as folder:
             base = Path(folder)
-            old, fresh, busy, other = (base / n for n in ('aaaaaaaaa-ReleaseFast', 'bbbbbbbbb-ReleaseSafe',
-                                                           'ccccccccc-ReleaseFast', 'ddddddddd-noverify-ReleaseFast'))
+            old, fresh, busy, other = (base / n for n in ('aaaaaaaaa-ReleaseFast', 'bbbbbbbbb-release',
+                                                           'ccccccccc-release', 'ddddddddd-noverify-ReleaseFast'))
             for prefix in (old, fresh, busy, other):
                 prefix.mkdir()
                 (prefix / 'REVISION').write_text('x')

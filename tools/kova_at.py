@@ -1,15 +1,21 @@
 #!/usr/bin/env python3
-"""Print the install prefix of an optimised kova built from a commit, building it once per host.
+"""Print the install prefix of the release-built kova of a commit, building it once per host.
 
-    tools/kova_at.py REF [--optimize ReleaseFast|ReleaseSafe]   → kova-base/<sha9>-<mode> in /var/tmp
-    tools/kova_at.py --prune DAYS                               remove installs unused for DAYS days
+    tools/kova_at.py REF            → kova-base/<sha9>-release in /var/tmp
+    tools/kova_at.py --prune DAYS   remove installs unused for DAYS days
 
-The prefix holds bin/kova and REVISION (full sha, mode, `zig VERSION` on three lines), the stamp
-bench/baseline_pair.py reads; it is written last, so a prefix without a matching stamp is unfinished
-and is rebuilt. A missing install is built from a detached worktree of the commit (on a shared host,
-tools/shared_host.py, through `tools/heavy.sh build`), under a per-install lock: concurrent callers for
-the same commit wait for that one build instead of starting their own. The key is the commit, so REF naming this checkout's HEAD with
-uncommitted changes to tracked files is refused. A hit refreshes the stamp's mtime, which --prune reads.
+The build is the commit's own checked release build (tools/bootstrap/release_seed.py): from its public bootstrap
+seed, fetched if missing, the compiler builds itself until two generations agree. It needs Python 3.12, git and the
+system's C tools, no Zig. So REF must have that recipe: commits before 14beca901, which only Zig builds, are refused.
+
+The prefix holds bin/kova, bin/kova-runtime and REVISION (full sha, `release` and `seed MANIFEST` on three lines),
+the stamp bench/baseline_pair.py reads; it is written last, so a prefix without a matching stamp is unfinished
+and is rebuilt. On Linux it links for both Linux targets, and for macOS too if the macOS archives are cached or
+KOVA_REMOTE_HOST names a Mac to build them; on a Mac, for macOS alone. A missing install is built from a detached
+worktree of the commit (on a shared host, tools/shared_host.py, through `tools/heavy.sh build`), under a per-install
+lock: concurrent callers for the same commit wait for that one build instead of starting their own. The key is the
+commit, so REF naming this checkout's HEAD with uncommitted changes to tracked files is refused. A hit refreshes the
+stamp's mtime, which --prune reads.
 """
 
 import argparse
@@ -27,8 +33,9 @@ from shared_host import SHARED_HOST
 
 ROOT = Path(__file__).resolve().parent.parent
 BASE = Path('/var/tmp') / 'kova-base'
-MODES = ('ReleaseFast', 'ReleaseSafe')
-NAME = re.compile(r'[0-9a-f]{9}-(?:%s)' % '|'.join(MODES))
+MODE = 'release'
+RECIPE = 'tools/bootstrap/release_seed.py'
+NAME = re.compile(r'[0-9a-f]{9}-(?:release|ReleaseFast|ReleaseSafe)')  # the last two: older installs, built with Zig
 
 
 def git(*args, cwd=ROOT):
@@ -47,65 +54,106 @@ def resolve(ref, root=ROOT):
     return sha
 
 
-def complete(prefix, sha, mode):
-    stamp = prefix / 'REVISION'
+def buildable(sha, root=ROOT):
+    """Refuses a commit without a release recipe that starts from the public seed."""
+    shown = sp.run(['git', '-C', str(root), 'show', f'{sha}:{RECIPE}'], capture_output=True, text=True)
+    if shown.returncode or 'def shadow(' not in shown.stdout:
+        raise SystemExit(f'kova_at: {sha[:9]} predates the release build from the public bootstrap seed; only Zig '
+                         'builds it, from its own checkout')
+
+
+def complete(prefix, sha):
     try:
-        lines = stamp.read_text().splitlines()
+        lines = (prefix / 'REVISION').read_text().splitlines()
     except (OSError, UnicodeDecodeError):
         return False
-    return lines[:2] == [sha, mode] and (prefix / 'bin/kova').is_file()
+    return lines[:2] == [sha, MODE] and (prefix / 'bin/kova').is_file()
 
 
-def build(sha, mode, prefix):
+def build(sha, prefix):
     """Installs kova at SHA into PREFIX from a throwaway detached worktree, through heavy.sh's build tokens on a
-    shared host."""
-    scratch = Path(tempfile.mkdtemp(prefix='kova-at-', dir='/var/tmp'))
+    shared host. Returns the manifest digest of the seed it started from."""
+    buildable(sha)
+    scratch = Path(tempfile.mkdtemp(prefix='kova-at-', dir=prefix.parent))
     tree = scratch / 'src'
     try:
         git('worktree', 'add', '--detach', str(tree), sha)
         queue = [str(ROOT / 'tools/heavy.sh'), 'build', '--'] if SHARED_HOST else []
-        script = (tree / 'build.zig').read_text()
-        # Older revisions need an explicit request for the installed std artifacts.
-        options = [f'-D{name}=true' for name in ('std-pack', 'std-prefix-image') if f'b.option(bool, "{name}",' in script]
-        helper = tree / 'tools/zig_reference.py'
-        build = [sys.executable, '-B', helper] if helper.exists() else ['zig', 'build']
-        sp.run([*queue, *build, '-j5', f'-Doptimize={mode}', *options,
-                '--prefix', str(prefix)], cwd=tree, check=True, stdout=sys.stderr)
+        # The release recipe takes the system's linker; a workflow's macOS archives belong to its own commit.
+        env = {k: v for k, v in os.environ.items() if k not in ('KOVA_TOOL_LINKER_DIR', 'GITHUB_ACTIONS')}
+        sp.run([*queue, sys.executable, '-B', str(Path(__file__).resolve()), '_build', str(tree), sha, str(scratch)],
+               cwd=tree, env=env, check=True, stdout=sys.stderr)
+        if prefix.exists():
+            shutil.rmtree(prefix)
+        (scratch / 'install').rename(prefix)
+        return (scratch / 'seed').read_text()
     finally:
         if tree.exists():
             sp.run(['git', '-C', str(ROOT), 'worktree', 'remove', '--force', str(tree)], stdout=sys.stderr)
         shutil.rmtree(scratch, ignore_errors=True)
 
 
-def zig_version():
-    return sp.run(['zig', 'version'], check=True, capture_output=True, text=True).stdout.strip()
+def build_in(tree, sha, out):
+    """In TREE, SHA's checkout, with its own modules: its release build, bound to its runtime as OUT/install."""
+    sys.path[:0] = [str(tree / 'tools'), str(tree / 'tools/gate')]
+    from bootstrap import release_seed, seed
+    import native_assets
+    import seed_build
+    import verify_switch
+    import workflow
+
+    pin = seed_build.PUBLIC[workflow.host_target()].manifest
+    try:
+        builder = seed_build.location(pin)
+    except ValueError:
+        workflow.install_seed()  # with the compiler's Git dependency
+    else:
+        sp.run([sys.executable, '-I', '-S', tree / 'tools/bootstrap/seed.py', 'deps', builder, pin], check=True)
+    proof = out / 'proof'
+    release_seed.shadow(sha, proof)
+    install, binary, source = proof / 'reference', proof / 'C/kova', proof / 'source'
+    try:
+        if sys.platform != 'linux':
+            raise native_assets.remote_run.NotRun('only a Linux install links for other systems')
+        darwin = native_assets.darwin(source, out)
+    except native_assets.remote_run.NotRun as e:
+        print(f'kova_at: no macOS links: {e}')
+        binary.rename(install / 'bin/kova')
+        verify_switch.bind_driver(install / 'bin/kova', install / seed.ASSETS)
+    else:
+        native, install = install, out / 'target'
+        (install / 'bin').mkdir(parents=True)
+        binary.rename(install / 'bin/kova')
+        verify_switch.cross_install(source, native, install, darwin)  # binds the compiler too
+    install.rename(out / 'install')
+    (out / 'seed').write_text(pin)
 
 
 def lock_path(base, name):
     return base / f'.{name}.lock'  # never deleted: a waiter may hold the inode open
 
 
-def install(sha, mode, *, base=BASE, builder=build, zig=zig_version):
-    """The prefix of a complete install of SHA in MODE, built at most once across concurrent callers."""
+def install(sha, *, base=BASE, builder=build):
+    """The prefix of a complete install of SHA, built at most once across concurrent callers."""
     base.mkdir(parents=True, exist_ok=True)
-    name = f'{sha[:9]}-{mode}'
+    name = f'{sha[:9]}-{MODE}'
     prefix = base / name
-    if not complete(prefix, sha, mode):
+    if not complete(prefix, sha):
         with open(lock_path(base, name), 'w') as lock:
             try:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
                 print(f'kova_at: waiting for another caller building {name}', file=sys.stderr)
                 fcntl.flock(lock, fcntl.LOCK_EX)
-            if not complete(prefix, sha, mode):
+            if not complete(prefix, sha):
                 stamp = prefix / 'REVISION'
                 stamp.unlink(missing_ok=True)  # a stale or foreign stamp must not outlive a failed build
-                print(f'kova_at: building {name} (about 10 minutes)', file=sys.stderr)
-                builder(sha, mode, prefix)
+                print(f'kova_at: building {name} (about 6 minutes)', file=sys.stderr)
+                seed = builder(sha, prefix)
                 if not (prefix / 'bin/kova').is_file():
                     raise SystemExit(f'kova_at: the build left no {prefix}/bin/kova')
                 tmp = prefix / 'REVISION.tmp'
-                tmp.write_text(f'{sha}\n{mode}\nzig {zig()}\n')
+                tmp.write_text(f'{sha}\n{MODE}\nseed {seed}\n')
                 tmp.replace(stamp)
     os.utime(prefix / 'REVISION')
     return prefix
@@ -132,9 +180,11 @@ def prune(days, *, base=BASE, now=None):
 
 
 def main(argv=None):
+    argv = sys.argv[1:] if argv is None else argv
+    if argv[:1] == ['_build']:
+        return build_in(Path(argv[1]), argv[2], Path(argv[3]))
     p = argparse.ArgumentParser(description=__doc__.split('\n')[0])
     p.add_argument('ref', nargs='?', help='commit-ish to build (refused if it is HEAD with uncommitted changes)')
-    p.add_argument('--optimize', choices=MODES, default='ReleaseFast')
     p.add_argument('--prune', type=float, metavar='DAYS', help=f'remove installs in {BASE} unused for DAYS days')
     args = p.parse_args(argv)
     if (args.ref is None) == (args.prune is None):
@@ -144,14 +194,13 @@ def main(argv=None):
             print(f'removed {prefix}')
         return
     try:
-        print(install(resolve(args.ref), args.optimize))
+        print(install(resolve(args.ref)))
     except sp.CalledProcessError as e:
         raise SystemExit(f'kova_at: {" ".join(map(str, e.cmd))} failed (exit {e.returncode})') from None
     except FileNotFoundError as e:
-        if e.filename not in ('git', 'zig'):
+        if e.filename != 'git':
             raise
-        raise SystemExit(f'kova_at: {e.filename} is not on PATH; it builds Kova with git and Zig (the version in '
-                         'build.zig.zon, minimum_zig_version)') from None
+        raise SystemExit('kova_at: git is not on PATH') from None
 
 
 if __name__ == '__main__':

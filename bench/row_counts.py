@@ -142,7 +142,7 @@ def compiler(spec):
         return dict(kova=str(Path(spec).resolve()), name=spec)
     import kova_at
     sha = kova_at.resolve(spec)
-    return dict(kova=str(kova_at.install(sha, 'ReleaseFast') / 'bin/kova'), name=f'{spec} ({sha[:9]})')
+    return dict(kova=str(kova_at.install(sha) / 'bin/kova'), name=f'{spec} ({sha[:9]})')
 
 
 def selection(names, mac):
@@ -385,6 +385,11 @@ def run(args):
         if not SHARED_HOST:
             raise SystemExit(f'row_counts: {TIMING_ONLY}; --mac times on the Mac')
     lanes = {'base': compiler(args.base), 'head': compiler(args.head)}
+    for lane in lanes.values() if args.mac else ():
+        runtime = Path(lane['kova']).resolve().with_name('kova-runtime')
+        if not (runtime / 'aarch64-macos').is_dir():
+            raise SystemExit(f'row_counts: {lane["name"]} does not link for macOS: its install in {runtime.parents[1]} was '
+                             'made without the macOS archives; remove it and run this again to rebuild it')
     out = Path(args.out).resolve() if args.out else Path(tempfile.mkdtemp(prefix='row-counts.', dir='/var/tmp'))
     if args.out:
         out.mkdir(parents=True, exist_ok=False)
