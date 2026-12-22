@@ -3,6 +3,7 @@
 import io
 import json
 import os
+import re
 from pathlib import Path
 import subprocess
 import sys
@@ -71,6 +72,11 @@ def frozen_inputs(root, inputs, candidate):
     with tarfile.open(fileobj=io.BytesIO(archive)) as sources:
         sources.extractall(root, filter='data')
     std = root / 'lib/std'
+    # The producer read `\0` before an octal digit as a NUL; the language has since refused it. Only the generated
+    # tables hold one, and they write a backslash as `\x5C`, so each `\0` in them is an escape of its own.
+    for name in ('regex', 'unicode'):
+        tables = std / name / 'tables.kova'
+        tables.write_bytes(re.sub(rb'\\0(?=[0-7])', rb'\\x00', tables.read_bytes()))
     image = std_image(candidate, std, root / 'std-image', inputs[runner.BOOTSTRAP_ID])
     return inputs | {'KOVA_SELFHOST_STD_SOURCE': str(std), 'KOVA_SELFHOST_STD_PREFIX': str(image)}
 

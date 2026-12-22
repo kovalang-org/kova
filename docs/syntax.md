@@ -79,7 +79,7 @@ pub fn missing_value(n: u8) u8 {
 | Float | `1.5`, `2e9`, `1.5e-3` | A digit on each side of `.`, lowercase `e`, no suffix |
 | Duration | `250ms`, `2min`, `-5s` | Whole number and unit `ns` `us` `ms` `s` `min` `h`; a `std::Duration` with no import |
 | Character | `'a'`, `'\n'`, `'\x41'` | One byte, a `u8` |
-| String | `"..."`, `"""` fence | Escapes `\n \r \t \0 \\ \" \' \xNN \u{1F600} \${`; `${expr}` interpolates |
+| String | `"..."`, `"""` fence | Escapes `\n \r \t \0 \\ \" \' \xNN \u{1F600} \${`; `${expr}` interpolates. No octal: ESC is `\x1B`, not `\033`; a NUL before a digit 0 to 7 is `\x00` |
 | Raw string | `r"..."`, `r#"..."#`, `r"""` fence | No escapes and no `${expr}`: `r"\d+"` is `"\\d+"` |
 | Other | `true`, `false`, `null`, `[a, b, c]` | `null` needs an optional type from context (`untyped-null`) |
 

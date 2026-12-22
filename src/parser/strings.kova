@@ -16,7 +16,10 @@ struct EscapeEdit {
 pub fn (p: mut Parser)->bad_escape(at: u32, len: u32) {
     let list: String = "the escapes are `\\n`, `\\r`, `\\t`, `\\0`, `\\\\`, `\\\"`, `\\'`, `\\xNN` for one byte and `\\u{1F600}` for a code point; a backslash itself is `\\\\`"
     let fix: String
-    if len != 2 {
+    let hex: ?String = hex_escape(p.src.text[usize(at)..<usize(at + len)])
+    if hex != null {
+        fix = "the byte it is in C is written `${hex}`; ${list}"
+    } else if len != 2 {
         fix = list.clone()
     } else {
         match p.src.text[usize(at) + 1] {
@@ -35,6 +38,79 @@ pub fn (p: mut Parser)->bad_escape(at: u32, len: u32) {
         "`${p.src.text[usize(at)..<usize(at + len)]}` is not an escape",
         fix,
     )
+}
+
+// The byte an escape of C that Kova lacks stands for, as Kova writes it.
+fn hex_escape(escape: String) ?String {
+    if escape.len() < 2 {
+        return null
+    }
+    match escape[1] {
+        'a' => return "\\x07"
+        'e' => return "\\x1B"
+        'f' => return "\\x0C"
+        'v' => return "\\x0B"
+        '0'..='7' => {
+            let byte: ?u32 = u32.parse_octal(escape[1..])
+            if byte == null || byte > 0xff {
+                return null
+            }
+            return "\\x${byte:02X}"
+        }
+        _ => return null
+    }
+}
+
+// Whether the escape was `\0` and more octal digits, C's spelling of a byte: every one in
+// the literal gets its hex spelling in one edit.
+pub fn (p: mut Parser)->octal_escape(t: Token, offset: u32, len: u32) bool {
+    let written: String = p.text(t)
+    let first: String = written[usize(offset)..<usize(offset + len)]
+    let hex: ?String = hex_escape(first)
+    if hex == null || len < 3 || !first.starts_with("\\0") {
+        return false
+    }
+    var pieces = List<diag::Piece>.new()
+    if written[0] == '\'' {
+        pieces->push(
+            diag::Piece{
+                start: t.start + offset,
+                end: t.start + offset + len,
+                text: hex.clone(),
+                ..
+            },
+        )
+    } else {
+        for b in lexer::escapes_of(written).bad {
+            let escape: String = written[usize(b[0])..<usize(b[0] + b[1])]
+            let byte: ?String = hex_escape(escape)
+            if byte != null && escape.starts_with("\\0") {
+                pieces->push(
+                    diag::Piece{
+                        start: t.start + b[0],
+                        end: t.start + b[0] + b[1],
+                        text: own byte,
+                        ..
+                    },
+                )
+            }
+        }
+    }
+    let others: String
+    if pieces.len() > 1 {
+        others = ", and the other octal escapes here in hex too"
+    } else {
+        others = ""
+    }
+    p.diags->add_edit(
+        p.src,
+        t.start + offset,
+        "bad-escape",
+        "`${first}` is an octal escape in C, and Kova has none: `\\0` is a NUL, and takes no octal digit after it",
+        "write `${hex}`${others}; a NUL before a digit is `\\x00`",
+        own pieces,
+    )
+    return true
 }
 
 // Reports foreign string syntax, with an edit only when the intended text is clear.
@@ -304,6 +380,9 @@ pub fn (p: mut Parser)->bad_string_escape(t: Token, offset: u32, len: u32) {
         )
         return
     }
+    if p->octal_escape(t, offset, len) {
+        return
+    }
     let edit: ?EscapeEdit = p.escape_edit(t)
     if edit != null {
         p.diags->add_edit(
@@ -505,12 +584,24 @@ pub fn (p: mut Parser)->python_raw(offset: u32) bool {
     return false
 }
 
-fn (p: mut Parser)->bad_char_escape(at: u32, len: u32) {
+fn (p: mut Parser)->bad_char_escape(t: Token, offset: u32, len: u32) {
+    if p->octal_escape(t, offset, len) {
+        return
+    }
+    let at: u32 = t.start + offset
+    let list: String = "the escapes of a character literal are `\\n`, `\\r`, `\\t`, `\\0`, `\\\\`, `\\\"`, `\\'` and `\\xNN` up to `\\x7F`; a backslash itself is `\\\\`"
+    let hex: ?String = hex_escape(p.src.text[usize(at)..<usize(at + len)])
+    let fix: String
+    if hex != null && hex <= "\\x7F" {
+        fix = "the byte it is in C is written `${hex}`; ${list}"
+    } else {
+        fix = own list
+    }
     p->report(
         at,
         "bad-escape",
         "`${p.src.text[usize(at)..<usize(at + len)]}` is not an escape of a character literal, which is one ASCII byte",
-        "the escapes of a character literal are `\\n`, `\\r`, `\\t`, `\\0`, `\\\\`, `\\\"`, `\\'` and `\\xNN` up to `\\x7F`; a backslash itself is `\\\\`",
+        fix,
     )
 }
 
@@ -1200,7 +1291,7 @@ pub fn (p: mut Parser)->char_literal(t: Token) ast::ExprRef!Error {
                 )
             }
         }
-        lexer::CharLiteral.BadEscape => p->bad_char_escape(t.start + part.at, part.len)
+        lexer::CharLiteral.BadEscape => p->bad_char_escape(t, part.at, part.len)
     }
     return p->new_expr(t.start, t.end, ast::ExprKind.Bad)
 }

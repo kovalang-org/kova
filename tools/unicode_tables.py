@@ -794,10 +794,10 @@ def blob(words):
 def literal(data):
     """A string literal of `data`: printable ASCII as itself but for `"`, `\\` and `$`, zero as
     `\\0`, any other byte as `\\xNN`, a quarter less text for a build to read than `\\xNN` for
-    every byte."""
+    every byte. Zero before an octal digit is `\\x00`, as `\\0` and the digit would be C's octal escape."""
     out = ['"']
-    for b in data:
-        if b == 0:
+    for b, after in zip(data, data[1:] + b' '):
+        if b == 0 and after not in b'01234567':
             out.append('\\0')
         elif 0x20 <= b < 0x7F and b not in b'"\\$':
             out.append(chr(b))

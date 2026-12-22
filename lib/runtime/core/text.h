@@ -238,7 +238,9 @@ KOVA_FN void kova_lit_string(kova_string *o, kova_string v) {
         case '\n': kova_text_puts(o, "\\n"); break;
         case '\r': kova_text_puts(o, "\\r"); break;
         case '\t': kova_text_puts(o, "\\t"); break;
-        case 0: kova_text_puts(o, "\\0"); break;
+        case 0:  // `\0` and an octal digit is no Kova literal
+            kova_text_puts(o, i + 1 < v.len && v.ptr[i + 1] >= '0' && v.ptr[i + 1] <= '7' ? "\\x00" : "\\0");
+            break;
         case '$':
             kova_text_puts(o, i + 1 < v.len && v.ptr[i + 1] == '{' ? "\\$" : "$");
             break;
