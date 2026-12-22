@@ -1,16 +1,18 @@
 #!/usr/bin/env python3
-"""Writes the C ABI placement tables, src/core/abi/tables/<convention>.txt: where Clang passes
-every scalar leaf of the arguments and the result of each case in CASES, under x86-64 SysV
-(`sysv`), AAPCS64 on Linux (`aapcs64`), Apple arm64 (`apple_arm64`) and Win64 (`win64`). The unit
-test src/core/abi/table_test.zig checks the compiler's placement functions against every line.
+"""Writes the C ABI placement tables, compiler/src/abi/testdata/<convention>.txt: where Clang
+passes every scalar leaf of the arguments and the result of each case in CASES, under x86-64 SysV
+(`sysv`), AAPCS64 on Linux (`aapcs64`), Apple arm64 (`apple_arm64`) and Win64 (`win64`).
+compiler/src/abi/placement.test.kova checks the compiler's placement functions against every line. It
+also reads sysv_corpus.txt there, a fixed record this script doesn't write.
 
 Run from anywhere: `python3 tools/c_abi_tables.py` writes the tables; `--check` only compares and
-exits 1 on a difference. It needs the pinned Zig on PATH (`zig cc` is the Clang that decides). A
-rerun with nothing changed writes the same bytes. Edit CASES or the interpreter below, never the
-tables.
+exits 1 on a difference. It needs `clang` on PATH with the X86 and AArch64 targets, or the one
+`--clang` names, but no headers or SDK: the generated C includes nothing. Clang 18, 19, 21, 22 and 23
+give the same bytes. Another version may pick an instruction the interpreter doesn't follow, which
+stops the script and never changes a table. Edit CASES or the interpreter below, never the tables.
 
 How it reads Clang. For each target, one C file holds every case as a function compiled with
-`zig cc -target <triple> -O1 -S` (no vectorizer, no sibling calls, no frame pointer):
+`clang --target=<triple> -O1 -S` (no vectorizer, no sibling calls, no frame pointer):
 - a fixed prototype is a callee that copies each argument to a global of its type and returns a
   global: `R f(A0 a0, A1 a1) { g0 = a0; g1 = a1; return gr; }`;
 - a sub-word integer result is `T f(int x) { return x; }`, whose register shows whether the callee
@@ -54,12 +56,12 @@ import sys
 import tempfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-TABLES = os.path.join(ROOT, 'src', 'core', 'abi', 'tables')
+TABLES = os.path.join(ROOT, 'compiler', 'src', 'abi', 'testdata')
 
 TARGETS = {
     'sysv': 'x86_64-linux-gnu',
     'aapcs64': 'aarch64-linux-gnu',
-    'apple_arm64': 'aarch64-macos',
+    'apple_arm64': 'arm64-apple-macos15',
     'win64': 'x86_64-windows-gnu',
 }
 
@@ -404,7 +406,7 @@ def subword(t):
     return isinstance(t, str) and SCALARS[t][2] in 'iu' and SCALARS[t][1] < 4
 
 
-def compile_asm(conv, source, scratch):
+def compile_asm(conv, source, scratch, clang):
     path = os.path.join(scratch, f'{conv}.c')
     with open(path, 'w') as f:
         f.write(source)
@@ -413,10 +415,13 @@ def compile_asm(conv, source, scratch):
     if conv in ('sysv', 'win64'):
         flags.append('-masm=intel')
     asm = os.path.join(scratch, f'{conv}.s')
-    r = subprocess.run(['zig', 'cc', '-target', TARGETS[conv], *flags, '-S', path, '-o', asm],
-                       capture_output=True, text=True)
+    try:
+        r = subprocess.run([clang, '--no-default-config', f'--target={TARGETS[conv]}', *flags, '-S', path, '-o', asm],
+                           capture_output=True, text=True)
+    except FileNotFoundError:
+        sys.exit(f'no {clang}: install Clang, or name one with --clang')
     if r.returncode != 0:
-        sys.exit(f'zig cc for {conv} failed:\n{r.stderr}')
+        sys.exit(f'{clang} for {conv} failed:\n{r.stderr}')
     with open(asm) as f:
         return f.read()
 
@@ -899,6 +904,11 @@ def step_arm(m, line):
         k = arm_imm(ops[2]) // 8
         fill = ('k', 0) if op == 'lsr' else SX
         arm_set(m, d, arm_get(m, s, n)[k:] + [fill] * k)
+    elif op == 'ubfx' and arm_imm(ops[2]) % 8 == 0 and arm_imm(ops[3]) % 8 == 0:
+        # Clang 18 and 19 move whole bytes down with this where 21 and later use `lsr`.
+        (d, n), (s, _) = regs[0], regs[1]
+        k, w = arm_imm(ops[2]) // 8, arm_imm(ops[3]) // 8
+        arm_set(m, d, arm_get(m, s, n)[k:k + w] + [('k', 0)] * (n - w))
     elif op in ('sxtb', 'sxth', 'sxtw', 'uxtb', 'uxth'):
         (d, n), (s, _) = regs[0], regs[1]
         w = {'b': 1, 'h': 2, 'w': 4}[op[-1]]
@@ -1151,11 +1161,11 @@ def run(conv, funcs, name):
     raise Fail(f'{name}: no return')
 
 
-def table(conv):
+def table(conv, clang='clang'):
     arm = conv in ('aapcs64', 'apple_arm64')
     cases = [c for c in CASES if c.only is None or conv in c.only]
     with tempfile.TemporaryDirectory(prefix='c-abi-tables.') as scratch:
-        asm = compile_asm(conv, emit_c(conv, cases), scratch)
+        asm = compile_asm(conv, emit_c(conv, cases), scratch, clang)
     funcs = functions(asm, arm)
     blocks = []
     for case in cases:
@@ -1185,11 +1195,12 @@ def table(conv):
 def main():
     parser = argparse.ArgumentParser(description=__doc__.split('\n\n')[0])
     parser.add_argument('--check', action='store_true', help='compare only; exit 1 on a difference')
+    parser.add_argument('--clang', default='clang', help='the Clang to ask (default: the one on PATH)')
     parser.add_argument('conventions', nargs='*', default=list(TARGETS), help='default: all')
     args = parser.parse_args()
     stale = []
     for conv in args.conventions:
-        text = table(conv)
+        text = table(conv, args.clang)
         path = os.path.join(TABLES, f'{conv}.txt')
         old = open(path).read() if os.path.exists(path) else None
         if old == text:

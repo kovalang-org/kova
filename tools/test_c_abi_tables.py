@@ -7,12 +7,19 @@ import c_abi_tables
 
 
 class TablesTest(unittest.TestCase):
-    @unittest.skipIf(os.environ.get('KOVA_TEST_ZIG') == 'skip', 'no Zig edit; main runs zig cc integration')
     def test_tables_are_what_clang_does_now(self):
         for conv in c_abi_tables.TARGETS:
             path = os.path.join(c_abi_tables.TABLES, f'{conv}.txt')
             with open(path) as f:
                 self.assertEqual(f.read(), c_abi_tables.table(conv), f'{conv}: rerun tools/c_abi_tables.py')
+
+    def test_a_bit_field_move_of_whole_bytes_is_followed(self):
+        # Clang 18 and 19 write this for `lsr w10, w0, #16`, and later ones don't.
+        m = c_abi_tables.arm_machine()
+        c_abi_tables.step_arm(m, 'ubfx x10, x0, #16, #16')
+        self.assertEqual(m.regs['x10'], [('in', 'x0', 2), ('in', 'x0', 3)] + [('k', 0)] * 6)
+        c_abi_tables.step_arm(m, 'ubfx w10, w0, #3, #8')
+        self.assertEqual(m.regs['x10'], [None] * 8)
 
     def test_layout_follows_c(self):
         size, align, leaves = c_abi_tables.layout(c_abi_tables.S('i8', c_abi_tables.Al(16, 'i32'), 'f64'))
