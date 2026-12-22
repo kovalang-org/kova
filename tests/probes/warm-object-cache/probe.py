@@ -9,9 +9,10 @@ import sys
 
 # On macOS a build links the install's archives of the runtime and of `std`'s C, so the
 # cache holds the package's objects alone; a sanitized build there compiles the runtime and doesn't
-# keep it. On Linux a build compiles `std`'s C and keeps it, and links the install's runtime
-# object but where it compiles the runtime too and keeps it (`runtime`): under a sanitizer, or
-# for another Linux.
+# keep it. On Linux a build with the system `cc` links the objects of `std`'s C that the install
+# ships (`std-pie`), if it does; any other build compiles `std`'s C and keeps it. It links the
+# install's runtime object but where it compiles the runtime too and keeps it (`runtime`): under a
+# sanitizer, or for another Linux.
 MACOS = sys.platform == 'darwin'
 SHARED_LIBRARY = 'libcache_probe.dylib' if MACOS else 'libcache_probe.so'
 
@@ -63,6 +64,11 @@ def expect_symbols(paths, expected, route):
     assert not missing, f'{route}: cold build did not cache {", ".join(sorted(missing))}'
 
 
+def ships_std(kova):
+    """Whether the install has `std`'s C compiled for this machine's glibc."""
+    return (kova.parent / f'kova-runtime/std-pie/{os.uname().machine}-linux-gnu/receipts').is_file()
+
+
 def check(kova, work, target, route, cc, args, *, written=False, runs=True, mixed=True, library=False, runtime=False):
     out = work / route
     out.mkdir()
@@ -88,8 +94,11 @@ def check(kova, work, target, route, cc, args, *, written=False, runs=True, mixe
     if mixed:
         expect_symbols([p for p in cold if p.parent == cache / 'obj' and p.suffix == '.o'],
                        {'cache_probe_input', 'cache_probe_value', *(('kova_native_status',) if runtime and not MACOS else ())}, route)
-        expect_symbols([p for p in cold if p.name.startswith('std-') and p.suffix == '.o'],
-                       set() if MACOS else {'kova_math_sin'}, route)
+        std = [p for p in cold if p.name.startswith('std-') and p.suffix == '.o']
+        if MACOS or cc == 'cc' and not library and ships_std(kova):
+            assert not std, f"{route}: compiled std's C, which the install ships"
+        else:
+            expect_symbols(std, {'kova_math_sin'}, route)
     else:
         assert not cold, f'{route}: pure build unexpectedly uses the C object cache'
     # Set each object's access time ahead of its mtime, so relatime won't advance it
@@ -120,6 +129,8 @@ def main(kova, work, variant):
         if variant == 'system':
             check(kova, work, mixed, 'plain', 'cc', ['run'])
             check(kova, work, mixed, 'release', 'cc', ['run', '--release'])
+            # A named compiler builds `std`'s C even where the install ships it.
+            check(kova, work, mixed, 'clang', 'clang', ['run', '--release'])
             check(kova, work, mixed, 'checking-heap', 'cc', ['run', '--release', '--internal-checked-heap'])
             check(kova, work, mixed, 'written-glibc', 'cc', ['build', '--release'], written=True)
             check(kova, work, mixed, 'tests', 'cc', ['test', '--release'])
