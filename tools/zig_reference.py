@@ -20,7 +20,9 @@ def filter_std(files):
     del files[b'ptr/mmap.kova']
     os = files[b'os/os.kova'].decode().replace('import std::ptr\n', '')
     for name in MMAP_BINDINGS:
-        os, count = re.subn(rf'^pub fn {name}\([^\n]*\{{\n    panic\("the compiler writes this body"\)\n\}}\n',
+        # With its comment and the blank line after it: the frozen unit tests require formatted std.
+        os, count = re.subn(rf'^(?://[^\n]*\n)*pub fn {name}\([^\n]*\{{\n'
+                            r'    panic\("the compiler writes this body"\)\n\}\n\n?',
                             '', os, flags=re.M)
         if count != 1:
             raise ValueError(f'expected one frozen reference exception for {name}')

@@ -260,6 +260,16 @@ class BuildInputsTest(unittest.TestCase):
         self.assertNotIn(b'ptr/mmap.kova', files)
         self.assertNotIn(b'Mmap', files[b'API.txt'])
 
+    def test_reference_std_stays_formatted(self):
+        root = shared_build.ROOT / 'lib/std'
+        files = {name: (root / name.decode()).read_bytes()
+                 for name in (b'os/os.kova', b'ptr/mmap.kova', b'API.txt')}
+        blocks = files[b'os/os.kova'].replace(b'import std::ptr\n', b'').split(b'\n\n')
+        kept = [b for b in blocks if not re.search(rb'^pub fn (file_map|mapped_bytes|file_unmap)\(', b, re.M)]
+        zig_reference.filter_std(files)
+        self.assertEqual(len(blocks) - len(kept), 3)
+        self.assertEqual(files[b'os/os.kova'], b'\n\n'.join(kept))
+
     def test_every_path_the_build_names_is_an_input_or_read_only_by_other_steps(self):
         root = shared_build.ROOT
         tops = {p.split('/')[0] for p in subprocess.check_output(['git', 'ls-files'], cwd=root, text=True).split()}
