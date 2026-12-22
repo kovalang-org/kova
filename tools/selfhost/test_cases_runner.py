@@ -558,6 +558,34 @@ class CheckContract(unittest.TestCase):
         contract.validate(self.case, self.keys, self.trace, self.bindings, self.expected,
                           **({'setup': vectors.SOURCE, 'sidecars': []} | options))
 
+    def test_only_a_refused_body_may_lack_its_tree(self):
+        # Real receipts of one case: the reference's from the baseline, and the checker's, which keeps nothing of the two bodies it refuses.
+        name = 'c-abi/err_c_packed_place_result'
+        with (frozen.DATA / 'checks.tsv').open(newline='') as file:
+            recorded = {r['label']: r for r in csv.DictReader(file, delimiter='\t', quoting=csv.QUOTE_NONE) if r['case'] == name}
+        values, said = frozen.streams(), recorded['default check']
+        reference = values[recorded['format probe']['bodies']]
+        observed = contract.runner.checked_rows(vectors.rows('refused-probe'))
+        errors = contract.error_places(oracle.CASES / name, [contract.Expectation(
+            'default check', 1, b'', b'1', values[said['stdout']], values[said['stderr']], {})])
+
+        def same(observed, errors=errors):
+            left, right = contract.without_refused(reference, observed, errors)
+            return left == right
+
+        def edit(change):
+            return b'\n'.join(b'\t'.join(change(line.split(b'\t'))) for line in observed.split(b'\n'))
+        self.assertNotEqual(reference, observed)
+        self.assertTrue(same(observed))
+        bare = next(line.split(b'\t') for line in observed.split(b'\n') if contract.NO_TYPES + b'\t' in line and line.startswith(b'body\t1'))
+        # `same`, at 10, is accepted: it may lack neither its tree nor what it resolved.
+        self.assertFalse(same(edit(lambda row: row[:9] + bare[9:] if row[0] == b'body' and row[4] == b'10' else row)))
+        self.assertFalse(same(edit(lambda row: row[:9] + contract.RESOLVED_NOTHING if row[0] == b'event' and row[5] == b'10' and row[9] == b'resolve' else row)))
+        # A refused body with another tree, with another status, or that the reference has no error in.
+        self.assertFalse(same(edit(lambda row: [*row[:9], b'1' * 32, *row[10:]] if row[0] == b'body' and row[4] == b'126' else row)))
+        self.assertFalse(same(edit(lambda row: [*row[:8], b'deferred', *row[9:]] if row[:2] == bare[:2] and row[4] == b'126' else row)))
+        self.assertFalse(same(observed, {}))
+
     def test_reviewed_vectors_and_warm_exception(self):
         for name in vectors.FIXTURES:
             with self.subTest(name=name):
@@ -807,7 +835,8 @@ class CheckContract(unittest.TestCase):
             self.validate(setup=vectors.SOURCE | {'runner': 'other'})
         with patch.dict(self.bindings, schema='other'), self.assertRaisesRegex(ValueError, 'schema'):
             self.validate()
-        (self.case / 'expected.txt').write_bytes(b'')
+        with (self.case / 'src/answer.kova').open('ab') as file:
+            file.write(b'\n')
         with self.assertRaisesRegex(ValueError, 'fixture'):
             self.validate()
 
@@ -848,10 +877,10 @@ class CheckBaseline(unittest.TestCase):
     def test_covers_ratchet_and_matches_reviewed_examples(self):
         root = Path('/cold')
         cases = frozen.load(root)
-        self.assertEqual(len(cases), 617)
-        self.assertEqual(sum(len(case.required) for case in cases.values()), 674)
-        self.assertEqual(sum(len(case.expectations) for case in cases.values()), 674 + 547)
-        self.assertEqual(sum(case.run_eligible for case in cases.values()), 312)
+        self.assertEqual(len(cases), 550)
+        self.assertEqual(sum(len(case.required) for case in cases.values()), 602)
+        self.assertEqual(sum(len(case.expectations) for case in cases.values()), 602 + 489)
+        self.assertEqual(sum(case.run_eligible for case in cases.values()), 301)
         for name, expected in vectors.examples().items():
             self.assertEqual(cases[name].expectations, expected)
         for step in cases['effects/files_cwd'].expectations:
@@ -878,6 +907,24 @@ class CheckBaseline(unittest.TestCase):
         for bad in (rows[:-1], rows + rows[:1], rows[::-1]):
             with self.assertRaises(ValueError):
                 read(bad)
+
+    def test_only_the_expected_text_may_change(self):
+        case = shutil.copytree(oracle.CASES / 'modules/check_declarations', Path(self.enterContext(tempfile.TemporaryDirectory())) / 'modules/check_declarations')
+        before = contract.fixture(case)
+        self.assertEqual(before, vectors.FIXTURES['modules/check_declarations'])
+        with (case / 'expected.txt').open('a') as file:
+            file.write('other text\n')
+        self.assertEqual(contract.fixture(case), before)
+        source = next((case / 'src').glob('*.kova'))
+        for path in (source, case / 'kova.toml', case / 'tests.txt', case / 'expected-macos.txt', case / 'src/expected.txt'):
+            with self.subTest(path=path.relative_to(case)):
+                kept = path.read_bytes() if path.exists() else None
+                path.write_bytes((kept or b'') + b'\n')
+                self.assertNotEqual(contract.fixture(case), before)
+                path.unlink() if kept is None else path.write_bytes(kept)
+                self.assertEqual(contract.fixture(case), before)
+        source.rename(source.with_name('other.kova'))
+        self.assertNotEqual(contract.fixture(case), before)
 
     def test_corrupt_index_blocks_all_four_comparisons_before_capture(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(frozen, 'DATA', Path(tmp)):

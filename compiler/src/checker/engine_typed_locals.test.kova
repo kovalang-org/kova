@@ -2,31 +2,6 @@ import kova_selfhost::diag
 import std::testing
 import kova_selfhost::checked
 
-test "a type spelling supplies both imports without changing the original edit" {
-    var c: Engine = trial_engine()
-    let s = EngineSpelling{ text: "Map<a::Key, b::Value>", imports: List<String>.from(["a", "b"]) }
-    let initial = EngineEdit{ start: 1, end: 3, text: "x", typed: true, .. }
-    let edit: EngineEdit = try c->engine_spelling_for_edit(s, initial)
-    testing::expect(edit.import_ == "a" && edit.import_also == "b")
-    testing::expect(edit.typed && edit.start == 1 && edit.end == 3 && edit.text == "x")
-    testing::expect(initial.import_ == null && initial.import_also == null)
-}
-
-test "a type spelling names back the same optional primitive" {
-    var c: Engine = trial_engine()
-    let site = EngineTypeSite{ src: c.input.source_ref, start: 1 }
-    let alias: checked::Id<EngineAliasSpelling> = c->add_alias_spelling(
-        EngineAliasSpelling{ text: "Flag", declaration: 0, .. },
-    )
-    c->set_body_type_spelling(site, alias)
-    let t: checked::Type = checked::BOOL.optional()
-    let shown: ?EngineSpelling = try c->engine_spelling(t, null, 0, null)
-    testing::expect(shown != null && shown.text == "?bool" && shown.imports.len() == 0)
-    let place: ?EngineSpelling = try c->engine_place_spelling(t, null, 0, true)
-    testing::expect(place != null && place.text == "?mut bool")
-    testing::expect(c.diags.items.len() == 0 && c.rows.types.len() == 0)
-}
-
 test "a speller consumes the length hole only on the outermost array" {
     var c: Engine = trial_engine()
     c.input.types->append(TypeRow{ name: "Origin", src: SourceRef.Std{ index: 0 }, .. })
@@ -87,7 +62,6 @@ test "the spelling overlay separates installed and local sites at the same offse
         EngineTypeSite{ src: file, start: 5 },
         EngineAliasSpelling{ text: "File", declaration: 2, .. },
     )
-    let snapshot: EngineSnapshot = c->snapshot()
     let local: checked::Id<EngineAliasSpelling> = c->add_alias_spelling(
         EngineAliasSpelling{ text: "Local", declaration: 3, .. },
     )
@@ -95,9 +69,6 @@ test "the spelling overlay separates installed and local sites at the same offse
     let a: ?EngineAliasSpelling = try c->engine_alias_spelling(file, 5)
     let b: ?EngineAliasSpelling = try c->engine_alias_spelling(installed, 5)
     testing::expect(a != null && a.text == "Local" && b != null && b.text == "Installed")
-    try c->rollback(snapshot)
-    let original: ?EngineAliasSpelling = try c->engine_alias_spelling(file, 5)
-    testing::expect(original != null && original.text == "File")
 }
 
 test "a retry reports only names its edits introduced and retains the bytes rewrite" {
@@ -139,57 +110,6 @@ test "a retry reports only names its edits introduced and retains the bytes rewr
     testing::expect(written == "import lib\n\nlet a: lib::A = get()\nlet b: []u8 = s\n")
 }
 
-test "local repair sites see earlier trial bindings but publish no locals or diagnostics" {
-    var c: Engine = trial_engine()
-    c.rows.flows->push(EngineFlow{ .. })
-    let sites: [3]EngineSiteKey = [
-        EngineSiteKey{ kind: EngineSiteKind.Words, at: 0, name_end: 5, text: "let a = true", .. },
-        EngineSiteKey{ kind: EngineSiteKind.Words, at: 0, name_end: 5, text: "let b =", .. },
-        EngineSiteKey{ kind: EngineSiteKind.Words, at: 0, name_end: 5, text: "let c = a", .. },
-    ]
-    let types: List<?EngineTypingKey> = try c->engine_trial(sites, true)
-    testing::expect(types.len() == 3 && types[0] == null && types[1] == null)
-    let last: ?EngineTypingKey = types[2]
-    testing::expect(last != null && last.text == "bool")
-    testing::expect(c.src.text == "x" && c.src.line_starts.len() == 1)
-    testing::expect(!c.ctx.trial && !c.ctx.diagnostic_trial && c.rows.locals.rows.len() == 0)
-    testing::expect(c.diags.items.len() == 0 && c.warnings.items.len() == 0)
-}
-
-test "repair diagnostics use replacement offsets and leave the body untouched" {
-    var c: Engine = trial_engine()
-    let edit = EngineEdit{ start: 0, end: 1, text: "", .. }
-    testing::expect(!c.engine_can_check_repair())
-    let job: JobMark = c.input.types->begin()
-    testing::expect(c.engine_can_check_repair())
-    c.rows.flows->push(EngineFlow{ .. })
-    c.ctx.statement.repair = c.input.span
-    let lifted: ?EngineRepairFailure = try c->engine_check_repair(
-        "    if true != null {\n        let y = true\n    }",
-        edit,
-    )
-    testing::expect(lifted != null && lifted.code == "never-null" && lifted.at == 7)
-    let syntax: ?EngineRepairFailure = try c->engine_check_repair("let =", edit)
-    testing::expect(syntax != null && syntax.code == "syntax")
-    let failure: ?EngineRepairFailure = try c->engine_check_repair("let x: u8 = false", edit)
-    testing::expect(failure != null && failure.code == "type-mismatch" && failure.at == 12)
-    testing::expect(c.src.text == "x" && c.src.line_starts.len() == 1)
-    testing::expect(c.diags.items.len() == 0 && c.rows.locals.rows.len() == 0)
-    testing::expect(c.engine_can_check_repair())
-    c.input.types->abort(job)
-}
-
-test "the repair limit measures the declaration, not its file or start offset" {
-    var c: Engine = trial_engine()
-    c.src = diag::Source.init("body.kova", " ".repeat(65545))
-    let job: JobMark = c.input.types->begin()
-    c.ctx.statement.repair = checked::Span{ start: 8, end: 65544 }
-    testing::expect(c.engine_can_check_repair())
-    c.ctx.statement.repair.end += 1
-    testing::expect(!c.engine_can_check_repair())
-    c.input.types->abort(job)
-}
-
 test "bodies share the installed spelling index but not their overrides" {
     var p = Prefix{ files: StdFiles.of(["example.kova"]), .. }
     var live = LivePrefix{ .. }
@@ -223,4 +143,19 @@ test "a failed index demand leaves no cached row for the next body" {
     }
     c.input.types = TypeStore.new(null)
     testing::expect(!try c->engine_type_spellings_any())
+}
+
+test "a type spelling names back the same optional primitive" {
+    var c: Engine = trial_engine()
+    let site = EngineTypeSite{ src: c.input.source_ref, start: 1 }
+    let alias: checked::Id<EngineAliasSpelling> = c->add_alias_spelling(
+        EngineAliasSpelling{ text: "Flag", declaration: 0, .. },
+    )
+    c->set_body_type_spelling(site, alias)
+    let t: checked::Type = checked::BOOL.optional()
+    let shown: ?EngineSpelling = try c->engine_spelling(t, null, 0, null)
+    testing::expect(shown != null && shown.text == "?bool" && shown.imports.len() == 0)
+    let place: ?EngineSpelling = try c->engine_place_spelling(t, null, 0, true)
+    testing::expect(place != null && place.text == "?mut bool")
+    testing::expect(c.diags.items.len() == 0 && c.rows.types.len() == 0)
 }

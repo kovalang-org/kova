@@ -5,194 +5,6 @@ import kova_selfhost::diag
 import std::testing
 import kova_selfhost::checked
 
-test "integer range checks reject products outside the signed fold width" {
-    var c: Engine = trial_engine()
-    let positive = EngineI256{ limbs: [u64.MAX, 0, 0, 0] }
-    let negative = EngineI256{ limbs: [u64.MAX, u64.MAX, u64.MAX, u64.MAX] }
-    let wide = EngineI256{ limbs: [1, 0, 1, 0] }
-    let wrapped = EngineI256{ limbs: [u64.MAX, u64.MAX, u64.MAX, 0] }
-    testing::expect(try c->engine_int_fits(positive, checked::TYPE_U64))
-    testing::expect(try c->engine_int_fits(negative, checked::TYPE_I8))
-    testing::expect(!try c->engine_int_fits(negative, checked::TYPE_U64))
-    testing::expect(!try c->engine_int_fits(wide, checked::TYPE_U64))
-    testing::expect(!try c->engine_int_fits(wrapped, checked::TYPE_I8))
-}
-
-test "a value example and an initializer distinguish sample text from empty text" {
-    var c: Engine = trial_engine()
-    c.input.types->append(TypeRow{ name: "Origin", src: SourceRef.Std{ index: 0 }, .. })
-    let t: checked::Type = c.input.types->array(3, checked::STRING)
-    let a: EngineAnswer = try c->engine_fresh_stack(EngineTurn.ValueExample{ type: t })
-    let b: EngineAnswer = try c->engine_fresh_stack(EngineTurn.StartValue{ type: t })
-    testing::expect(
-        a.example != null && String.over(c.out.text(a.example)) == "[3]String.filled(\"text\")",
-    )
-    testing::expect(
-        b.example != null && String.over(c.out.text(b.example)) == "[3]String.filled(\"\")",
-    )
-    let shape = FuncShape{ modes: List<ParamMode>.from([ParamMode.Mut, ParamMode.Own]), ret: true }
-    let f: checked::Type = c.input.types->function(
-        shape,
-        [checked::TYPE_U32, checked::STRING, checked::BOOL],
-    )
-    testing::expect(try c->engine_fn_example(f) == "fn f(a: mut u32, b: own String) bool")
-}
-
-test "only interchangeable arguments can fill ambiguous literal fields" (io: std::Io) {
-    var c: Engine = trial_engine()
-    c.src = diag::Source.init(
-        "point.kova",
-        "fn f() {\nPoint(1, 2)\nPoint(0, 0)\nPoint(y = 2, x = 1)\n}\n",
-    )
-    c.file = try parser::parse(mut c.src, mut c.diags, io)
-    testing::expect(c.diags.items.len() == 0)
-    var row = TypeRow{ name: "Point", src: SourceRef.Std{ index: 0 }, .. }
-    row.fields->push(Field{ name: "x", start: 0, type: checked::TYPE_I32, .. })
-    row.fields->push(Field{ name: "y", start: 0, type: checked::TYPE_I32, .. })
-    let t: checked::Type = c.input.types->append(own row)
-    let record_index: ?u32 = t.named_index()
-    if record_index == null {
-        panic("expected a named record")
-    }
-    let record: EngineRecordKey = engine_types_record(record_index)
-    let decl: ast::Decl = c.file.decls[0]
-    let body: ast::Stmts
-    match decl {
-        ast::Decl.Func => body = decl.value.body
-        _ => panic("expected a function")
-    }
-    let literals: [3]String = [
-        "Point{ x: …, y: … }",
-        "Point{ x: 0, y: 0 }",
-        "Point{ x: 1, y: 2 }",
-    ]
-    for i in 0..<c.file.arena.stmts(body).len() {
-        let stmt: ast::Stmt = c.file.arena.stmts(body)[i]
-        let e: ast::ExprRef
-        match stmt {
-            ast::Stmt.Expr => e = stmt.value
-            _ => panic("expected a call")
-        }
-        let call: ast::ExprKind = c.file.arena.expr(e).kind
-        match call {
-            ast::ExprKind.Call => {
-                let fix: EngineFix = try c->engine_positional_literal(e, "Point", record, call.args)
-                testing::expect(fix.text.contains(literals[i]))
-                testing::expect((fix.edit.len() == 0) == (i == 0))
-            }
-            _ => panic("expected a constructor call")
-        }
-    }
-}
-
-test "a lifted field write must not change what the enclosing statement reads" {
-    var c: Engine = trial_engine()
-    c.src = diag::Source.init("body.kova", "xy")
-    let x: ast::ExprRef = c.file.arena->add_expr(
-        ast::Expr{ start: 0, end: 1, kind: ast::ExprKind.Name{ text: diag::Spelling.span(0, 1) } },
-    )
-    let y: ast::ExprRef = c.file.arena->add_expr(
-        ast::Expr{ start: 1, end: 2, kind: ast::ExprKind.Name{ text: diag::Spelling.span(1, 2) } },
-    )
-    var nested: ast::ExprRef = x
-    for _ in 0..<1500 {
-        nested = c.file.arena->add_expr(
-            ast::Expr{ start: 0, end: 1, kind: ast::ExprKind.Paren{ value: nested } },
-        )
-    }
-    let items: ast::Run<ast::ExprRef> = c.file.arena.operands->add([nested, y])
-    let pair: ast::ExprRef = c.file.arena->add_expr(
-        ast::Expr{ start: 0, end: 2, kind: ast::ExprKind.ArrayLit{ items: items } },
-    )
-    var uses = EngineUses{ .. }
-    uses.writes->push(EngineWrite{ name: c.out->intern("x"), moves: true })
-    var order = EngineOrder{ .. }
-    order.uses->push(own uses)
-    testing::expect(c->engine_order_named_beside(order, List<usize>.from([0]), nested))
-    let stmts: ast::Stmts = c.file.arena->add_stmts(
-        List<ast::Stmt>.from([ast::Stmt.Expr{ value: pair }]),
-    )
-    c.ctx.statement.current = ast::Ref<ast::Stmt>{ index: stmts.start }
-    testing::expect(!c->engine_order_named_beside(order, List<usize>.from([0]), nested))
-    testing::expect(c->engine_order_named_beside(order, List<usize>.from([0]), y))
-}
-
-test "nested repeat fixes keep the count and item type across fresh stacks" {
-    var c: Engine = trial_engine()
-    c.src = diag::Source.init("repeat.kova", "0 2")
-    let zero: ast::ExprRef = c.file.arena->add_expr(
-        ast::Expr{
-            start: 0,
-            end: 1,
-            kind: ast::ExprKind.Int{ magnitude: 0, negative: false, c: null },
-        },
-    )
-    let count: ast::ExprRef = c.file.arena->add_expr(
-        ast::Expr{
-            start: 2,
-            end: 3,
-            kind: ast::ExprKind.Int{ magnitude: 2, negative: false, c: null },
-        },
-    )
-    var item: ast::ExprRef = zero
-    var ty: checked::Type = checked::TYPE_U32
-    for i in 0..<1500 {
-        if i != 0 {
-            item = c.file.arena->add_expr(
-                ast::Expr{
-                    start: 0,
-                    end: 3,
-                    kind: ast::ExprKind.Repeat{ item: item, count: count },
-                },
-            )
-        }
-        // Short names keep the test about the walk, not the size of a nested type spelling.
-        ty = c.input.types->append(
-            TypeRow{
-                name: "Row",
-                src: SourceRef.Std{ index: 0 },
-                args: List<checked::Type>.from([ty]),
-                array: 2,
-                ..
-            },
-        )
-    }
-    let text: ?String = try c->engine_repeat_fill(item, count, ty)
-    testing::expect(text == "${"[2]Row.filled(".repeat(1499)}[2]u32.filled(0)${")".repeat(1499)}")
-    testing::expect(try c->engine_repeat_fill(item, count, null) == null)
-}
-
-test "whole number examples truncate fractions and reject overflowing examples" {
-    var c: Engine = trial_engine()
-    testing::expect(whole_number_of("-5.9") == "i64(-5)")
-    testing::expect(whole_number_of("1e400") == "i64(1e400)")
-    c.src = diag::Source.init("float.kova", "-5.9 1e400")
-    let small: ast::ExprRef = c.file.arena->add_expr(
-        ast::Expr{
-            start: 0,
-            end: 4,
-            kind: ast::ExprKind.Float{ digits: diag::Spelling.span(1, 4), negative: true, c: null },
-        },
-    )
-    let large: ast::ExprRef = c.file.arena->add_expr(
-        ast::Expr{
-            start: 5,
-            end: 10,
-            kind: ast::ExprKind.Float{
-                digits: diag::Spelling.span(5, 10),
-                negative: false,
-                c: null,
-            },
-        },
-    )
-    try c->engine_float_for_int(small, checked::TYPE_I32)
-    try c->engine_float_for_int(large, checked::TYPE_U64)
-    let first: ?String = c.diags.items[0].fix
-    let second: ?String = c.diags.items[1].fix
-    testing::expect(first != null && first.starts_with("write an integer, as in `-5`;"))
-    testing::expect(second != null && second.starts_with("write an integer;"))
-}
-
 test "constant form keeps the field context across a deep expression" {
     var c: Engine = trial_engine()
     c.src = diag::Source.init("field.kova", "null")
@@ -244,33 +56,24 @@ test "an exported constant missing its type gets a fixed-width edit" (io: std::I
     testing::expect(c.diags.items[0].edit[0].text == ": u64 = 12345678901")
 }
 
-test "constant rules still inspect a short-circuited call and restore the outer site" {
+test "a value example and an initializer distinguish sample text from empty text" {
     var c: Engine = trial_engine()
-    c.src = diag::Source.init("constant.kova", "false && f()")
-    c.file_name = c.out->intern(c.src.name)
-    let left: checked::ExprId = c->engine_new(checked::BOOL, checked::ExprKind.Bool{ value: false })
-    let site: checked::Loc = c.engine_loc(9)
-    let id: checked::LocId = c.out->add_loc(site)
-    let right: checked::ExprId = c->engine_new(
-        checked::BOOL,
-        checked::ExprKind.Call{
-            call: checked::Call{
-                func: 0,
-                args: checked::ExprRun{ .. },
-                loc: id,
-                through: left,
-                ..
-            },
-        },
+    c.input.types->append(TypeRow{ name: "Origin", src: SourceRef.Std{ index: 0 }, .. })
+    let t: checked::Type = c.input.types->array(3, checked::STRING)
+    let a: EngineAnswer = try c->engine_fresh_stack(EngineTurn.ValueExample{ type: t })
+    let b: EngineAnswer = try c->engine_fresh_stack(EngineTurn.StartValue{ type: t })
+    testing::expect(
+        a.example != null && String.over(c.out.text(a.example)) == "[3]String.filled(\"text\")",
     )
-    let at: checked::Loc = c.engine_loc(6)
-    let v: checked::ExprId = c->engine_new(
-        checked::BOOL,
-        checked::ExprKind.Binary{ op: ast::BinOp.And, lhs: left, rhs: right, loc: at },
+    testing::expect(
+        b.example != null && String.over(c.out.text(b.example)) == "[3]String.filled(\"\")",
     )
-    try c->engine_const_parts_expression(v)
-    testing::expect(!c.const_parts.valid && c.const_parts.outer_at == 0)
-    testing::expect(c.diags.items.len() == 1 && c.diags.items[0].col == 10)
+    let shape = FuncShape{ modes: List<ParamMode>.from([ParamMode.Mut, ParamMode.Own]), ret: true }
+    let f: checked::Type = c.input.types->function(
+        shape,
+        [checked::TYPE_U32, checked::STRING, checked::BOOL],
+    )
+    testing::expect(try c->engine_fn_example(f) == "fn f(a: mut u32, b: own String) bool")
 }
 
 test "wrapping uses the target modulus and negation widens unsigned operands" {
@@ -332,23 +135,4 @@ test "unknown module constants list visible declarations in order with the impor
     testing::expect(
         c.diags.items[0].fix == "the constants of `pkg` this file can use are `p::B`, `p::A`",
     )
-}
-
-test "only a body checks integer overflow while typing an expression" (io: std::Io) {
-    for body in [false, true] {
-        var c: Engine = trial_engine()
-        c.body_scratch = body
-        c.src = diag::Source.init("sum.kova", "const SUM: u8 = u8(255) + 1\n")
-        c.file_name = c.out->intern(c.src.name)
-        c.file = try parser::parse(mut c.src, mut c.diags, io)
-        let d: ast::Decl = c.file.decls[0]
-        let e: ast::ExprRef
-        match d {
-            ast::Decl.Const => e = d.value.value
-            _ => panic("expected a constant")
-        }
-        try c->engine_expr_any(e, checked::TYPE_U8)
-        testing::expect(c.diags.items.len() == usize(body))
-        testing::expect(!c.ctx.folding && c.rows.body_folds.len() == 0)
-    }
 }

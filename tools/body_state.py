@@ -33,8 +33,7 @@ TABLE = 'a table of the package, which only grows'
 COMPARE = 'what a comparison of the two checkers keeps'
 WALK = 'carried from one walk of a body to the next, and emptied by its caller'
 STAYS = {'Forward': {
-    'child': MODE, 'constant': MODE, 'enabled': MODE, 'compare': MODE, 'trap': MODE, 'cut': MODE,
-    'trap_log': MODE,
+    'child': MODE, 'constant': MODE, 'enabled': MODE, 'compare': MODE,
     'supplied': CALLER, 'start': CALLER, 'end': CALLER, 'file': CALLER, 'recover_syntax': CALLER,
     'open_defaults': CALLER, 'printed': CALLER,
     'out': TABLE, 'names': TABLE, 'builtins': TABLE, 'records': TABLE,

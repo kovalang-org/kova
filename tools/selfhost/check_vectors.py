@@ -30,10 +30,10 @@ BINDINGS = {
     'schema': '50bec79018836200ade0c29c464d88b6a790e09bb161683419dff243ebf84047',
 }
 FIXTURES = {
-    'modules/dev_unused_imports': '6ea46b815b19e776f78cccb688b62de4fbe9b805cf68065962443e930723088b',
-    'modules/check_declarations': 'b8cce781a44bf7df71a171c826a8914c1f6b2ff22f444ac3669e0014bc2a14b7',
-    'memory/dev_array_init_stack': '4d963dcd47cfdab4b44f0bdd6fa533a09683d6f385d5a7d43245ea2667584606',
-    'expressions/vector_in_interpolation': '2c855abe61fa7c07d25f306ec2faa1fdf7fafed1e0f76e66e14c32f774c7ac2a',
+    'modules/dev_unused_imports': '83d50c8a4bd3d104b68d399bd83f2e13e2db102b79ac61ef70e5a6c79da09586',
+    'modules/check_declarations': '2616c14a34444e5ce710a13ee7997caa2bf0892d748cc4474b218aa6418eb16e',
+    'memory/dev_array_init_stack': '2f5e58b1c159a2253fa6751bd65de91d66cbdeadee738b2241132f051fc95a45',
+    'expressions/vector_in_interpolation': '597287bd07884ea8fad22db801707bc89659a45812845965c5d9af31f2fe50e0',
 }
 
 

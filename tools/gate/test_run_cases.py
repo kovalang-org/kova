@@ -578,12 +578,8 @@ esac
             result = program.command([sys.executable, '-c', script], self.root, None)
         self.assertEqual(result, (7, b'last\n', b''))
 
-    def test_an_undecided_body_fails_on_either_stream(self):
-        # Not even a snapshot or an update may accept one.
-        for stream in ('stdout', 'stderr'):
-            script = f'import sys; print("first\\na.kova:2:1: warning[cannot-check]: x\\nlast", file=sys.{stream})'
-            with self.assertRaisesRegex(ValueError, r'body: a\.kova:2:1: warning\[cannot-check\]: x$'):
-                program.command([sys.executable, '-c', script], self.root, None)
+    def test_an_undecided_body_fails_outside_the_snapshots(self):
+        # A snapshot may hold one, where the program is wrong. Every other check runs right programs.
         step = batch.Step('check-std', 'std', 0, 1, 1, ['std/a.kova:2:1: warning[cannot-check]: x'])
         self.assertEqual(len(step.errors()), 1)
 

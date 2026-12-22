@@ -674,8 +674,15 @@ def addressed_outputs(kova, out, env, report, test_agreement):
     shutil.copytree(ROOT / 'tests/cases/memory' / case.name, case)
     flags = ['--release', '--internal-checked-heap']
     new, r = test(case, flags)
-    assert new.returncode == 0 and test_counts(new.stdout, 4) and not new.stderr, new
-    assert r['test_executions'] == [True] * 4, (new, r)
+    assert new.returncode == 0 and test_counts(new.stdout, 8) and not new.stderr, new
+    assert r['test_executions'] == [True] * 8, (new, r)
+    # "a call reads one field of an item and changes another through a name": the old
+    # compilers lose this write, so the comparison leaves that test and its helpers out.
+    source = case / 'places.test.kova'
+    text = source.read_text()
+    source.write_text(text[:text.index('struct Card {')] + text[text.index('struct Leaf {'):])
+    new, _ = test(case, flags)
+    assert new.returncode == 0 and test_counts(new.stdout, 7) and not new.stderr, new
     test_agreement(case, out / 'borrowed-through-names-llvm', new, flags)
 
 

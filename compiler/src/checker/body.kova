@@ -4,7 +4,6 @@
 //! the block that declared it, and a later block may declare the name again.
 //! The warnings about locals come once the body is checked, after its errors,
 //! and only for a body without one.
-
 import std
 import std::mem
 import kova_selfhost::ast
@@ -97,7 +96,6 @@ pub struct BodyInput {
     pub scope: FileScope = FileScope{ is_test_file: false, .. },
     // Qualified function names in the package and the installed prefix.
     consts: PackageConsts = PackageConsts{ .. },
-    initializers: InitializerChecks = InitializerChecks{ .. },
     pub function_names: Names = Names{ closed: std_assets::PrefixSection.ByName, .. },
     pub type_names: Names = Names{ closed: std_assets::PrefixSection.TypeByName, .. },
     // The name the file imports `std::ptr` as, where it does.
@@ -245,14 +243,6 @@ fn (input: mut BodyInput)->cache_qualified(key: u64, callee: own Callee) {
     input.qualified_added->push(key)
 }
 
-fn (input: mut BodyInput)->abort_body_types(mark: JobMark) {
-    for key in input.qualified_added {
-        input.qualified->remove(key)
-    }
-    input.qualified_added->clear()
-    input.types->abort(mark)
-}
-
 // Whether the file imports the module `path`, as `std::fs`.
 fn (i: BodyInput).imports(path: String) bool {
     for p in i.import_paths {
@@ -325,13 +315,9 @@ pub struct BodyWorkspace {
     engine: Engine,
     generic_uses: List<EngineGenericUse> = List<EngineGenericUse>.new(),
     confirmed: List<EngineGenericUse> = List<EngineGenericUse>.new(),
-    default_header: ?usize = null,
     defaults: EngineDefaultState = EngineDefaultState{ .. },
-    sealed: ?checked::BodyId = null,
-    closures: ClosureBody = ClosureBody{ .. },
     decls: List<LocalDecl> = List<LocalDecl>.new(),
     formats: List<checked::Type> = List<checked::Type>.new(),
-    iterator_body: bool = false,
     fact_gap: ?String = null,
     locals_base: u32 = 0,
     file: checked::Text = checked::EMPTY_TEXT,
@@ -342,8 +328,6 @@ pub struct BodyWorkspace {
     called: List<u32> = List<u32>.new(),
     lacks: u64 = 0,
     function_values: List<u32> = List<u32>.new(),
-    // How each binding holds its value, for the body's facts.
-    modes: List<checked::Mode> = List<checked::Mode>.new(),
     constants: Constants = Constants{ .. },
     foreign: ?ForeignAt = null,
     calls_c: bool = false,
@@ -384,7 +368,6 @@ fn (w: BodyWorkspace).borrow_engine(
         out: mem::replace(mut out, checked::Bodies.new()),
         diags: mem::replace(mut diags, diag::DiagnosticList{ .. }),
         warnings: diag::DiagnosticList{ .. },
-        seal: SealWork.new(),
         ..
     }
 }
@@ -393,7 +376,6 @@ pub fn BodyWorkspace.new() BodyWorkspace {
     return BodyWorkspace{
         forward: Forward{ out: checked::Bodies.new(), .. },
         engine: Engine{
-            body_scratch: true,
             src: diag::Source.empty(),
             file: ast::File{ imports: List<ast::Import>.new(), decls: List<ast::Decl>.new(), .. },
             decl: 0,
@@ -401,29 +383,20 @@ pub fn BodyWorkspace.new() BodyWorkspace {
             out: checked::Bodies.new(),
             diags: diag::DiagnosticList{ .. },
             warnings: diag::DiagnosticList{ .. },
-            seal: SealWork.new(),
             ..
         },
         ..
     }
 }
 
-// High water of the iterative packet adapter, not the live engine exporter.
-pub fn (w: BodyWorkspace).peak_seal_rows() usize {
-    return w.engine.seal.peak()
-}
-
 fn (w: mut BodyWorkspace)->reset() {
-    w.default_header = null
     w.defaults = EngineDefaultState{ .. }
-    w.closures = ClosureBody{ .. }
     if w.decls.len() > CHECK_KEEP_BYTES / DECL_BYTES {
         w.decls = List<LocalDecl>.new()
     } else {
         w.decls->clear()
     }
     w.formats->clear()
-    w.engine.seal->reset()
     w.generic_uses->clear()
     w.confirmed->clear()
     w.called->clear()
@@ -434,10 +407,8 @@ fn (w: mut BodyWorkspace)->reset() {
     w.foreign = null
     w.calls_c = false
     w.c_mark = null
-    w.iterator_body = false
     w.failed = null
     w.fact_gap = null
-    w.sealed = null
     w.engine.warnings.items->clear()
     w.warned = false
     w.unchanged_types = false
@@ -583,7 +554,6 @@ fn (w: mut BodyWorkspace)->check_bound(decl: usize, io: std::Io) BodyOutcome!Bod
     if block.incomplete {
         return BodyOutcome.Unparsed
     }
-    w.engine.trap = w.forward.trap || w.forward.cut
     if w.forward.enabled {
         w->try_forward(decl, block, exprs, w.engine.diags.items.len() != first_diag)
         if w.engine.input.types.prefix_status().error != null && !w.forward.compare {
@@ -595,9 +565,9 @@ fn (w: mut BodyWorkspace)->check_bound(decl: usize, io: std::Io) BodyOutcome!Bod
             try w->publish_forward(decl)
             return BodyOutcome.Published{ body: body }
         }
-        w->trap_body(io)
     }
-    return try w->check_recursive(decl, block, exprs, first_diag)
+    // Every other body is published, one the walk can't decide as well.
+    return BodyError.PrefixDamage
 }
 
 // Startup prints a returned error even if the body never formats it.
@@ -655,10 +625,7 @@ fn (w: mut BodyWorkspace)->prepare_body(slot: usize) {
     let source: diag::Source = w.engine.src
     let decl: ast::Decl = w.engine.file.decls[slot]
     match decl {
-        ast::Decl.Func => {
-            w.c_mark = ast::CcallMark.of(decl.value.marks, source)
-            w.iterator_body = decl.value.iterator_
-        }
+        ast::Decl.Func => w.c_mark = ast::CcallMark.of(decl.value.marks, source)
         ast::Decl.Test => w.c_mark = ast::CcallMark.of(decl.value.marks, source)
         _ => panic("deferred body changed declaration kind")
     }

@@ -1,25 +1,17 @@
-import kova_selfhost::ast
 import kova_selfhost::diag
-import std::testing
 import kova_selfhost::checked
+import std::testing
 
-test "a known argument cannot push an applied parameter past the optional limit" {
+test "a local call recovers either kind of attachment error from its declaration" {
     var c: Engine = trial_engine()
-    let param: checked::Type = c.input.types->append(
-        TypeRow{ name: "T", src: SourceRef.File{ index: 0 }, param: true, open: true, .. },
-    )
-    let params: checked::Run<checked::Type> = c.out->add_types([param])
-    let bound: checked::Run<?checked::Type> = c->engine_empty_bounds(1)
-    let unknown: ?checked::Type = try c->engine_applied(params, bound, param.optional())
-    testing::expect(unknown == null)
-    var nested: checked::Type = checked::BOOL
-    for _ in 0..<checked::MAX_DEPTH {
-        nested = nested.optional()
-    }
-    c.rows.bounds->put(bound.start, nested)
-    let result: ?checked::Type = try c->engine_applied(params, bound, param.optional())
-    testing::expect(result == checked::ERR && c.refused == "")
-    testing::expect(c.diags.items.len() == 1 && c.diags.items[0].name == "optional-depth")
+    c.input.sigs->push(dispatch_row(0, 7, "size", SignatureKind.Declared, 1))
+    let slot: u32 = c.input.written.start
+    testing::expect(!(try c->engine_signature_row(c.signature_scan_key(slot))).any_shape())
+    c.input.sigs[0].misdeclared = true
+    testing::expect((try c->engine_signature_row(c.signature_scan_key(slot))).any_shape())
+    c.input.sigs[0].misdeclared = false
+    c.input.sigs[0].shape_error = true
+    testing::expect((try c->engine_signature_row(c.signature_scan_key(slot))).any_shape())
 }
 
 test "standard helper lookup needs a name slot but no signature" {
@@ -34,197 +26,6 @@ test "standard helper lookup needs a name slot but no signature" {
     testing::expect(absent == null)
     let missing: ?u32 = try c->engine_std_fn("std::absent", "expect_equality")
     testing::expect(missing == null)
-}
-
-test "a local call recovers either kind of attachment error from its declaration" {
-    var c: Engine = trial_engine()
-    c.input.sigs->push(dispatch_row(0, 7, "size", SignatureKind.Declared, 1))
-    let slot: u32 = c.input.written.start
-    testing::expect(!(try c->engine_signature_row(c.signature_scan_key(slot))).any_shape())
-    c.input.sigs[0].misdeclared = true
-    testing::expect((try c->engine_signature_row(c.signature_scan_key(slot))).any_shape())
-    c.input.sigs[0].misdeclared = false
-    c.input.sigs[0].shape_error = true
-    testing::expect((try c->engine_signature_row(c.signature_scan_key(slot))).any_shape())
-}
-
-test "a prepared call changes the first matching packet and rolls it back" {
-    var c: Engine = trial_engine()
-    let e = ast::ExprRef{ index: 1 }
-    let packet = EnginePrepared{ expr: e, errors: 3, .. }
-    c.rows.prepared.rows->push(packet)
-    c.rows.prepared.rows->push(packet)
-    let before: EngineSnapshot = c->snapshot()
-    c->engine_set_prepared_args(e, EnginePreparedArgs.Done{ call: null })
-    testing::expect(c.rows.prepared.rows[0].args != null && c.rows.prepared.rows[1].args == null)
-    try c->rollback(before)
-    testing::expect(c.rows.prepared.rows[0].args == null && c.rows.prepared.rows[0].errors == 3)
-}
-
-test "inline a borrowed literal only when the statement does not keep the view" {
-    var c: Engine = trial_engine()
-    c.src = diag::Source.init("body.kova", "let x = []\nf(x)")
-    let array = ast::ExprKind.ArrayLit{ items: ast::Run<ast::ExprRef>{ .. } }
-    let literal: ast::ExprRef = c.file.arena->add_expr(ast::Expr{ start: 8, end: 10, kind: array })
-    let name = ast::ExprKind.Name{ text: diag::Spelling.span(13, 14) }
-    let x: ast::ExprRef = c.file.arena->add_expr(ast::Expr{ start: 13, end: 14, kind: name })
-    let kind = ast::ExprKind.Call{
-        callee: ast::Name{ start: 11, spelling: diag::Spelling.span(11, 12) },
-        args: c.file.arena.operands->add([x]),
-        type_args: null,
-    }
-    let call: ast::ExprRef = c.file.arena->add_expr(ast::Expr{ start: 11, end: 15, kind: kind })
-    var nested: ast::ExprRef = call
-    for _ in 0..<1500 {
-        nested = c.file.arena->add_expr(
-            ast::Expr{ start: 11, end: 15, kind: ast::ExprKind.Paren{ value: nested } },
-        )
-    }
-    c.ctx.statement.value = nested
-    c->engine_report(8, "move-field", "move", "original")
-    c->engine_report(9, "view-store", "view", null)
-    c.rows.indices->append([usize(0), usize(1)])
-    let ll = EngineLetBorrow{
-        use: x,
-        literal: literal,
-        diags: checked::Run<usize>{ start: 0, count: 2 },
-        line: checked::Span{ start: 0, end: 11 },
-    }
-    try c->engine_borrow_let(call, ll, true)
-    testing::expect(c.diags.items[0].edit.len() == 0 && c.diags.items[1].edit.len() == 0)
-    let before: EngineSnapshot = c->snapshot()
-    try c->engine_borrow_let(call, ll, false)
-    for d in c.diags.items {
-        testing::expect(diag::apply_edit(c.src.text, d.edit) == "f([])")
-    }
-    try c->rollback(before)
-    testing::expect(c.diags.items[0].fix == "original" && c.diags.items[1].fix == null)
-}
-
-test "a parameter behind a pointer stays behind it through deeply nested arguments" {
-    var c: Engine = trial_engine()
-    let src = SourceRef.File{ index: 0 }
-    let param: checked::Type = c.input.types->append(
-        TypeRow{ name: "T", src: src, param: true, .. },
-    )
-    var t: checked::Type = param
-    for _ in 0..<1500 {
-        t = c.input.types->append(
-            TypeRow{ name: "Box", src: src, args: List<checked::Type>.from([t]), .. },
-        )
-    }
-    testing::expect(!try c->engine_mentions_behind(t, param))
-    let ptr: checked::Type = c.input.types->append(
-        TypeRow{ name: "Ptr", src: src, args: List<checked::Type>.from([t]), pointer: true, .. },
-    )
-    testing::expect(try c->engine_mentions_behind(ptr, param))
-    testing::expect(!try c->engine_mentions_behind(ptr, ptr))
-}
-
-test "module suggestions omit attached and test functions and preserve declaration order" {
-    var c: Engine = trial_engine()
-    c.src.module = "shop"
-    c.input.units->push(Unit{ src: c.src.clone(), file: c.file.clone(), .. })
-    c.input.modules = Modules.of([], c.input.units)
-    for i, name in ["open", "other", "close", "clear"] {
-        var row: SignatureRow = dispatch_row(u32(i), 0, name, SignatureKind.Declared, 1)
-        if i != 1 {
-            row.callee.owner = null
-        }
-        row.callee.access.in_test_file = i == 3
-        if i == 0 {
-            row.callee.types.params->push(
-                ParamType{ name: "v", type: checked::BOOL, writable: true, owned: false, start: 0 },
-            )
-            row.callee.types.ret = checked::BOOL
-        }
-        c.input.sigs->push(own row)
-    }
-    c.input.written.end = 4
-    testing::expect(try c->engine_module_functions(2) == "`open(v: mut bool) bool` and `close()`")
-    var near = Nearest{ name: "closs", .. }
-    try c->engine_near_functions(mut near, 2)
-    testing::expect(near.fix() != null && near.fix() == try c->engine_similar_function("closs"))
-    testing::expect(c.input.qualified_added.len() == 0)
-}
-
-test "a named call counts as one use even deep inside an argument" {
-    var c: Engine = trial_engine()
-    let call = ast::ExprKind.Call{
-        callee: ast::Name{ start: 0, spelling: diag::Spelling.span(0, 1) },
-        args: ast::Run<ast::ExprRef>{ .. },
-        type_args: null,
-    }
-    let x: ast::ExprRef = c.file.arena->add_expr(ast::Expr{ start: 0, end: 1, kind: call })
-    var nested: ast::ExprRef = x
-    for _ in 0..<1500 {
-        nested = c.file.arena->add_expr(
-            ast::Expr{ start: 0, end: 1, kind: ast::ExprKind.Paren{ value: nested } },
-        )
-    }
-    let one = ast::Stmt.Expr{ value: nested }
-    let body: ast::Stmts = c.file.arena->add_stmts(List<ast::Stmt>.from([one.clone()]))
-    testing::expect(c->engine_sole_use(body, "x") == x)
-    let twice: ast::Stmts = c.file.arena->add_stmts(List<ast::Stmt>.from([one.clone(), own one]))
-    testing::expect(c->engine_sole_use(twice, "x") == null)
-}
-
-test "a later read of a viewer restores the copying String fix and rolls back with the trial" {
-    var c: Engine = trial_engine()
-    let name = diag::Spelling.span(0, 1)
-    let x: ast::ExprRef = c.file.arena->add_expr(
-        ast::Expr{ start: 0, end: 1, kind: ast::ExprKind.Name{ text: name } },
-    )
-    c.rows.paths->push(EnginePath{ local: 0, .. })
-    c->push_local(
-        EngineLocal{
-            local: checked::LocalId.of(0),
-            name: name,
-            type: checked::TYPE_U8,
-            start: 0,
-            line: 1,
-            param: ParamMode.Own,
-            ..
-        },
-    )
-    c->push_local(
-        EngineLocal{
-            local: checked::LocalId.of(1),
-            name: null,
-            type: checked::STRING,
-            start: 0,
-            line: 1,
-            holds: checked::Run<EnginePath>{ start: 0, count: 1 },
-            ..
-        },
-    )
-    let before: EngineSnapshot = c->snapshot()
-    let copy: EngineFix = try c->fix_of(
-        EngineEdit{ start: 0, end: 1, text: "String.over(x).clone()", .. },
-    )
-    let fix: ?EngineFix = try c->engine_take_over(x, x, copy, false)
-    if fix == null {
-        panic("an owned parameter can be moved")
-    }
-    c->engine_report_fix(0, "string-call", "bytes", own fix)
-    try c->engine_take_over_fixes()
-    testing::expect(c.diags.items[0].edit[0].text == "String.from(own x)")
-    var viewer: EngineLocal = c.rows.locals.rows[1]
-    viewer.reads += 1
-    c.rows.locals->put(1, viewer)
-    try c->engine_take_over_fixes()
-    testing::expect(c.diags.items[0].edit[0].text == "String.over(x).clone()")
-    try c->rollback(before)
-    testing::expect(
-        c.rows.taken_over.len() == 0 && c.rows.viewers.len() == 0 && c.rows.pieces.len() == 0,
-    )
-    testing::expect(c.diags.items.len() == 0 && c.rows.locals.rows[0].taken_over.count == 0)
-    var borrowed: EngineLocal = c.rows.locals.rows[0]
-    borrowed.param = ParamMode.Mut
-    c.rows.locals->put(0, borrowed)
-    testing::expect(try c->engine_owned_list(x) == null)
-    let freed: EngineFreedBy = try c->engine_freed_by(x, checked::TYPE_U8)
-    testing::expect(freed.fix.contains("borrowed from the caller"))
 }
 
 test "builtin interface names include static requirements but not automatic format" {
@@ -291,81 +92,29 @@ test "std call spelling ties respect argument types and imported function values
     testing::expect(near.contains("beta::read") && !near.contains("alpha::read"))
 }
 
-test "method bounds use declaration parameters and audit both uses even without parameters" {
+test "module suggestions omit attached and test functions and preserve declaration order" {
     var c: Engine = trial_engine()
-    let t: checked::Type = c.input.types->append(
-        TypeRow{ name: "T", src: c.input.source_ref, param: true, open: true, .. },
-    )
-    var row: SignatureRow = dispatch_row(0, 0, "read", SignatureKind.Declared, 1)
-    c.input.qualified->put(0, row.callee.clone())
-    row.owner_type_params = 1
-    row.callee.type_params->push(t)
-    row.callee.types.params->push(call_param(t, false))
-    c.input.sigs->push(own row)
-    c.input.sigs->push(dispatch_row(1, 0, "plain", SignatureKind.Declared, 2))
-    let probe = [32]u8.filled(1)
-    var keys = FingerprintKeys.init(c.input.positional(), probe, 0)
-    keys.common->add(keys.graph.sig_vertex(0))
-    keys.common->add(keys.graph.sig_vertex(1))
-    keys.bodies->push(BodyProbe{ key: probe, .. })
-    c.input->install_audit(own keys, ReadSampling{ .. }, false, false)
-    c->watch_phase(false, 0, "check")
-    let value: checked::Run<?checked::Type> = try c->engine_bound_by(0, checked::STRING, true)
-    let absent: checked::Run<?checked::Type> = try c->engine_bound_by(0, checked::STRING, false)
-    let plain: checked::Run<?checked::Type> = try c->engine_bound_by(1, checked::STRING, true)
-    c->end_phase(false)
-    testing::expect(value.count == 1 && c.rows.bounds.rows[usize(value.start)] == checked::STRING)
-    testing::expect(absent.count == 1 && c.rows.bounds.rows[usize(absent.start)] == null)
-    testing::expect(plain.count == 0 && c.rows.bounds.rows.len() == 2)
-    if c.input.audit == null {
-        panic("missing audit")
+    c.src.module = "shop"
+    c.input.units->push(Unit{ src: c.src.clone(), file: c.file.clone(), .. })
+    c.input.modules = Modules.of([], c.input.units)
+    for i, name in ["open", "other", "close", "clear"] {
+        var row: SignatureRow = dispatch_row(u32(i), 0, name, SignatureKind.Declared, 1)
+        if i != 1 {
+            row.callee.owner = null
+        }
+        row.callee.access.in_test_file = i == 3
+        if i == 0 {
+            row.callee.types.params->push(
+                ParamType{ name: "v", type: checked::BOOL, writable: true, owned: false, start: 0 },
+            )
+            row.callee.types.ret = checked::BOOL
+        }
+        c.input.sigs->push(own row)
     }
-    let reads: List<ReadOutcome> = c.input.audit.later
-    testing::expect(reads.len() == 1 && reads[0].count == 6 && reads[0].missed == 0)
-}
-
-test "unification reads type rows only for a pair of named types" {
-    var c: Engine = trial_engine()
-    c.read_scope = 0
-    let named: checked::Type = checked::Type.of_named(0)
-    var bound = List<?checked::Type>.new()
-    try c->engine_unify([], mut bound, named, checked::TYPE_U8)
-    testing::expect(c.refused == "")
-    let result: !BodyError = c->engine_unify([], mut bound, named, named)
-    testing::expect(result.error != null && c.refused == "zig:checked.zig:Reads.record")
-}
-
-test "bare lookup retains a test declaration until the call checks visibility" {
-    var c: Engine = trial_engine()
-    c.src = diag::Source.init("lib.kova", "helper()")
-    c.input.source_files->push("lib.test.kova")
-    c.input.units->push(
-        Unit{ src: diag::Source.init("lib.test.kova", "fn helper() {}"), file: c.file.clone(), .. },
-    )
-    var row: SignatureRow = dispatch_row(0, 0, "helper", SignatureKind.Declared, 1)
-    row.callee.owner = null
-    row.callee.access.in_test_file = true
-    row.callee.access.src = SourceRef.File{ index: 0 }
-    c.input.sigs->push(own row)
-    let first: ?u32 = try c.input.function_names->claim(null, "helper", 0)
-    testing::expect(first == null)
-    let i: ?EngineSignature = try c->engine_find_fn("helper")
-    if i == null {
-        panic("missing test declaration")
-    }
-    let bound: checked::Run<?checked::Type> = try c->engine_unbound(i)
-    let call: ?checked::Call = try c->engine_check_args(
-        i,
-        ast::ExprRef{ index: 0 },
-        0,
-        null,
-        null,
-        ast::Run<ast::ExprRef>{ .. },
-        bound,
-    )
-    testing::expect(
-        call == null && c.diags.items.len() == 1 && c.diags.items[0].name == "test-only",
-    )
-    c.input.scope.is_test_file = true
-    testing::expect(try c->engine_visible(i))
+    c.input.written.end = 4
+    testing::expect(try c->engine_module_functions(2) == "`open(v: mut bool) bool` and `close()`")
+    var near = Nearest{ name: "closs", .. }
+    try c->engine_near_functions(mut near, 2)
+    testing::expect(near.fix() != null && near.fix() == try c->engine_similar_function("closs"))
+    testing::expect(c.input.qualified_added.len() == 0)
 }

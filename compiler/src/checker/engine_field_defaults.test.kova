@@ -5,7 +5,7 @@ import kova_selfhost::checked
 import kova_selfhost::diag
 import kova_selfhost::parser
 
-test "a default folds in its declaring file and shares its value until rollback" (io: std::Io) {
+test "a default folds in its declaring file and shares its value" (io: std::Io) {
     var c: Engine = trial_engine()
     var src: diag::Source = diag::Source.init(
         "decl.kova",
@@ -33,8 +33,7 @@ test "a default folds in its declaring file and shares its value until rollback"
     let owner: checked::Type = c.input.types->append(own row)
     c.input.units->push(Unit{ src: own src, file: own file, .. })
     c.input.file_scopes->push(FileScope{ is_test_file: true, .. })
-    let before: EngineSnapshot = c->snapshot()
-    let parsed: ast::ExprMark = c.input.units[0].file.arena.expr_mark()
+    let parsed: u32 = c.input.units[0].file.arena.expr_count()
     var slot: checked::ExprId = c->engine_err_expr()
     try c->engine_use(owner, field, 0, 0, mut slot)
     let kind: checked::ExprKind = c.out.expr(slot).kind
@@ -47,131 +46,8 @@ test "a default folds in its declaring file and shares its value until rollback"
     testing::expect(slot == second && c.rows.defaults.values.len() == 1)
     testing::expect(c.src.name == "body.kova" && !c.input.scope.is_test_file)
     testing::expect(c.input.units[0].src.name == "decl.kova" && c.input.file_scopes[0].is_test_file)
-    testing::expect(c.input.units[0].file.arena.expr_mark() == parsed)
+    testing::expect(c.input.units[0].file.arena.expr_count() == parsed)
     testing::expect(c.input.types.spot == null && c.rows.defaults.checking.len() == 0)
-    try c->rollback(before)
-    testing::expect(c.rows.defaults.values.len() == 0)
-    c.input.field_defaults.erred->add(field.source_key(0))
-    try c->engine_use(owner, field, 0, 0, mut slot)
-    testing::expect(c.out.expr(slot).type == checked::ERR && c.diags.items.len() == 0)
-}
-
-test "field default specialization and its uses roll back together" (io: std::Io) {
-    var c: Engine = trial_engine()
-    var src: diag::Source = diag::Source.init("decl.kova", "struct Box<T> { item: ?T = null }\n")
-    let file: ast::File = try parser::parse(mut src, mut c.diags, io)
-    let d: ast::Decl = file.decls[0]
-    let ref: ?ast::ExprRef
-    match d {
-        ast::Decl.Struct => ref = d.value.fields[0].default
-        _ => panic("expected struct")
-    }
-    if ref == null {
-        panic("expected default")
-    }
-    let origin = SourceRef.File{ index: 0 }
-    let t: checked::Type = c.input.types->append(
-        TypeRow{ name: "T", src: origin, param: true, open: true, .. },
-    )
-    let decl: u32 = c.input.types.len()
-    let default_id = EngineDefaultKey{ decl: decl, field: 0, expr: ObjectRef{ id: ref.index } }
-    let field = Field{ name: "item", start: 16, type: t.optional(), default: default_id.expr, .. }
-    let open: checked::Type = c.input.types->append(
-        TypeRow{
-            name: "Box",
-            src: origin,
-            fields: List<Field>.from([field.clone()]),
-            generic: decl,
-            args: List<checked::Type>.from([t]),
-            open: true,
-            ..
-        },
-    )
-    let closed_field: Field = Field{
-        name: "item",
-        start: field.start,
-        type: checked::TYPE_U32.optional(),
-        default: default_id.expr,
-        ..
-    }
-    let closed: checked::Type = c.input.types->append(
-        TypeRow{
-            name: "Box",
-            src: origin,
-            fields: List<Field>.from([closed_field.clone()]),
-            generic: decl,
-            args: List<checked::Type>.from([checked::TYPE_U32]),
-            ..
-        },
-    )
-    c.input.units->push(Unit{ src: own src, file: own file, .. })
-    c.input.file_scopes->push(FileScope{ is_test_file: true, .. })
-    c.ctx.header = 0
-    c.input.fact_key.ordinal = 42
-    c.input.demand = BodyDemand.Tree
-
-    let before: EngineSnapshot = c->snapshot()
-    var slot: checked::ExprId = c->engine_err_expr()
-    let child: EngineStatement = c->engine_anon_statement(
-        ast::Stmts{ .. },
-        EngineSignature.Function{ type: checked::ERR },
-        0,
-    )
-    let root: checked::FactKey = c.input.fact_key
-    let nested: checked::FactKey = c->engine_nested_key(root, 0)
-    var frame: EngineAnonFrame = c->enter_anon(child, nested, "inner", List<checked::Type>.new(), t)
-    try c->engine_use(open, field, 0, 0, mut slot)
-    c->leave_anon(mut frame)
-    testing::expect(c.default_specialize(default_id))
-    testing::expect(c.input.needs_packet(c.rows.defaults))
-    testing::expect(c.rows.defaults.uses.len() == 1)
-    testing::expect(c.rows.defaults.uses[0].signature == 42)
-    let uses: List<EngineDefaultUse> = try c->engine_field_defaults_uses_of(42)
-    testing::expect(uses.len() == 1 && (try c->engine_field_defaults_uses_of(43)).len() == 0)
-    let site: EngineDefaultSite = uses[0].site
-    match site {
-        EngineDefaultSite.Local => testing::expect(site.value == slot)
-        _ => panic("expected a body-local default")
-    }
-    testing::expect(c.out.expr(slot).type == t.optional())
-    let installed = EngineDefaultUse{
-        signature: 7,
-        owner: closed,
-        site: EngineDefaultSite.Installed{ key: default_id.expr, value: ObjectRef{ id: 91 } },
-    }
-    var bindings = EngineDefaultBindings{ .. }
-    let empty: checked::Run<checked::Type> = c.out->add_types([])
-    try c->engine_resolve_uses([installed], empty, empty, mut bindings)
-    try c->engine_use(closed, closed_field, 0, 0, mut slot)
-    testing::expect(bindings.values.get(91) == slot)
-    testing::expect(c.out.expr(slot).type == checked::TYPE_U32.optional())
-    match c.out.expr(slot).kind {
-        checked::ExprKind.Null => {}
-        _ => panic("expected specialized null")
-    }
-    let shared: checked::ExprId = slot
-    try c->engine_use(closed, closed_field, 0, 0, mut slot)
-    testing::expect(slot == shared)
-
-    let replace: EngineSnapshot = c->snapshot()
-    let inner: EngineSnapshot = c->snapshot()
-    c->set_default_specialize(default_id, false)
-    let other = EngineDefaultKey{ decl: decl, field: 0, expr: ObjectRef{ id: ref.index + 1 } }
-    c->set_default_specialize(other, false)
-    testing::expect(!c.default_specialize(other) && c.rows.defaults.specialize.rows.len() == 1)
-    testing::expect(c.rows.defaults.specialize.undo.len() == replace.default_specialize.undo + 1)
-    c->set_default_specialize(other, true)
-    c->commit_trial(inner)
-    testing::expect(!c.default_specialize(default_id) && c.default_specialize(other))
-    try c->rollback(replace)
-    testing::expect(c.rows.defaults.specialize.undo.len() == replace.default_specialize.undo)
-    testing::expect(c.default_specialize(default_id) && !c.default_specialize(other))
-    testing::expect(c.rows.defaults.specialize.rows.len() == 1)
-    try c->rollback(before)
-    testing::expect(!c.default_specialize(default_id))
-    testing::expect(c.rows.defaults.specialize.rows.len() == 0)
-    testing::expect(c.rows.defaults.values.len() == 0 && c.rows.defaults.uses.len() == 0)
-    testing::expect(!c.input.needs_packet(c.rows.defaults))
 }
 
 test "default probes retain the first failing assignment and discard their scratch results" {
@@ -203,7 +79,6 @@ test "default probes retain the first failing assignment and discard their scrat
         checked::ExprKind.Binary{ op: ast::BinOp.Div, lhs: one, rhs: zero, loc: loc },
     )
     let mark: checked::BodyMark = c.out.extent()
-    let before: EngineSnapshot = c->snapshot()
     testing::expect(!try c->engine_check_members(default_id, v, t, 0))
     testing::expect(c.rows.fold_bindings.len() == 0 && c.out.extent() == mark)
     testing::expect(c.diags.items.len() == 1 && c.diags.items[0].name == "constant-range")
@@ -216,8 +91,6 @@ test "default probes retain the first failing assignment and discard their scrat
         c.diags.items[0].fix
         == "use a default that is valid for every admitted type, or remove it and give the field in the literal",
     )
-    try c->rollback(before)
-    testing::expect(c.diags.items.len() == 0 && c.ctx.err_expr == null)
     testing::expect(try c->engine_check_members(default_id, one, u, 0))
     testing::expect(c.out.extent() == mark && c.rows.fold_bindings.len() == 0)
 }
@@ -265,130 +138,6 @@ test "aggregate constants find a clock under deep record fields" (io: std::Io) {
         _ => panic("expected constant")
     }
     testing::expect(c.diags.items.len() == 1 && c.diags.items[0].message.contains("std::Instant"))
-}
-
-test "nested defaults restore both files after a failing constant read and a trial" (io: std::Io) {
-    var c: Engine = trial_engine()
-    let a = SourceRef.File{ index: 0 }
-    let b = SourceRef.File{ index: 1 }
-    c.input.types->append(TypeRow{ name: "Bag", src: a, .. })
-    var src = diag::Source.init("box.kova", "struct Bag {\n    size: u32 = u32(SIZE) + 1,\n}\n")
-    let file: ast::File = try parser::parse(mut src, mut c.diags, io)
-    let decl: ast::Decl = file.decls[0]
-    let expr: ?ast::ExprRef
-    match decl {
-        ast::Decl.Struct => expr = decl.value.fields[0].default
-        _ => panic("expected struct")
-    }
-    if expr == null {
-        panic("expected default")
-    }
-    let default_id = EngineDefaultKey{ decl: 0, field: 0, expr: ObjectRef{ id: expr.index } }
-    var field = Field{
-        name: "size",
-        start: 17,
-        type: checked::TYPE_U32,
-        default: default_id.expr,
-        ..
-    }
-    let parsed: ast::ExprMark = file.arena.expr_mark()
-    c.input.units->push(Unit{ src: own src, file: own file, .. })
-    c.input.file_scopes->push(FileScope{ is_test_file: true, .. })
-    c.src = diag::Source.init("sizes.kova", "const SIZE: u32 = BASE\nconst BASE: u32 = 4\n")
-    c.input.source_ref = b
-    c.file = try parser::parse(mut c.src, mut c.diags, io)
-    c.input.consts.values = Constants.of(c.file, c.src, mut c.input)
-    c.input.consts.frozen = 1
-    try c->prepare_constant_rows()
-    c.input.units->push(Unit{ src: own c.src, file: own c.file, .. })
-    c.input.file_scopes->push(FileScope{ source_index: 1, is_test_file: false, .. })
-    c.src = diag::Source.init("caller.kova", "x")
-    c.file = ast::File{ imports: List<ast::Import>.new(), decls: List<ast::Decl>.new(), .. }
-    testing::expect(c.diags.items.len() == 0)
-
-    // Re-enter A through B. Reading SIZE switches to B again, where BASE
-    // points at a missing installed row. The error must unwind both switches.
-    var outer = EngineDefaultFrame{ origin: a, seal: SealWork.new(), .. }
-    var inner = EngineDefaultFrame{ origin: b, seal: SealWork.new(), .. }
-    try c->engine_enter_default_scope(default_id, mut outer)
-    try c->engine_enter_default_scope(default_id, mut inner)
-    c.input.consts.by_name.package->put("BASE", 0)
-    let failure: checked::ExprId!BodyError = c->engine_check_declaration(field, default_id)
-    match failure.error {
-        BodyError.PrefixDamage => {}
-        null, _ => panic("expected a missing constant row")
-    }
-    testing::expect(c.src.name == "sizes.kova" && c.input.scope.source_index == 1)
-    testing::expect(c.file.decls.len() == 2 && c.rows.defaults.active == 1)
-    testing::expect(c.input.units[0].file.arena.expr_mark() == parsed)
-    testing::expect(c.input.types.spot == null && c.rows.defaults.checking.len() == 0)
-
-    // A diagnostic in the trial belongs to A, not the current file B.
-    let before: EngineSnapshot = c->snapshot()
-    field.is_indirect = true
-    try c->engine_check_declaration(field, default_id)
-    testing::expect(c.diags.items.len() == 1 && c.diags.items[0].name == "field-default")
-    testing::expect(c.diags.items[0].file == "box.kova" && c.diags.items[0].line == 2)
-    try c->rollback(before)
-    testing::expect(c.diags.items.len() == 0 && c.rows.defaults.active == 1)
-
-    c->engine_leave_declaration(mut inner)
-    testing::expect(c.src.name == "box.kova" && c.input.scope.is_test_file)
-    testing::expect(
-        c.declaration_file(0).decls.len() == 1 && c.declaration_file(1).decls.len() == 2,
-    )
-
-    // Retry the fold by re-entering A directly.
-    field.is_indirect = false
-    c.input.consts.by_name.package->put("BASE", 2)
-    let value: checked::ExprId = try c->engine_check_declaration(field, default_id)
-    let kind: checked::ExprKind = c.out.expr(value).kind
-    match kind {
-        checked::ExprKind.Int => testing::expect(kind.value.low == 5)
-        _ => panic("expected folded integer")
-    }
-    c->engine_leave_declaration(mut outer)
-    testing::expect(c.rows.defaults.active == null && c.src.name == "caller.kova")
-    testing::expect(c.input.units[0].src.name == "box.kova" && c.input.file_scopes[0].is_test_file)
-    testing::expect(c.input.units[0].file.arena.expr_mark() == parsed)
-    testing::expect(
-        c.input.units[1].src.name == "sizes.kova" && c.input.file_scopes[1].source_index == 1,
-    )
-    testing::expect(c.input.units[1].file.decls.len() == 2 && c.diags.items.len() == 0)
-}
-
-test "a default resolves its own local at the caller's expression index" {
-    var c: Engine = trial_engine()
-    let name = diag::Spelling.span(0, 1)
-    let ref: ast::ExprRef = c.file.arena->add_expr(
-        ast::Expr{ start: 0, end: 1, kind: ast::ExprKind.Name{ text: name } },
-    )
-    let caller: NameId = c.input.names->identify("x")
-    c.tokens.first = ref.index
-    c.tokens.ids->push(caller)
-    // The same span and expression index spell y in the declaring file.
-    c.input.units->push(Unit{ src: diag::Source.init("decl.kova", "y"), file: c.file.clone(), .. })
-    c.input.file_scopes->push(FileScope{ is_test_file: false, .. })
-    let origin = SourceRef.File{ index: 0 }
-    let decl: u32 = c.input.types.len()
-    c.input.types->append(TypeRow{ name: "Box", src: origin, .. })
-    let default_id = EngineDefaultKey{ decl: decl, field: 0, expr: ObjectRef{ id: ref.index } }
-    var frame = EngineDefaultFrame{ origin: origin, seal: SealWork.new(), .. }
-    try c->engine_enter_default_scope(default_id, mut frame)
-    c->push_local(
-        EngineLocal{
-            local: c.out.next_local(),
-            name: name,
-            type: checked::TYPE_I32,
-            start: 0,
-            line: 1,
-            param: ParamMode.Own,
-            ..
-        },
-    )
-    testing::expect(c.local_token(ref) == 0)
-    c->engine_leave_declaration(mut frame)
-    testing::expect(c.tokens.ids[0].index == caller.index && c.local_token(ref) == null)
 }
 
 test "a default used by another declaration takes that one's parameter in every operand" {

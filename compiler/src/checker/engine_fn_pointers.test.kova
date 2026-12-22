@@ -1,7 +1,3 @@
-import std::mem
-import std
-import kova_selfhost::ast
-import kova_selfhost::parser
 import std::testing
 import kova_selfhost::checked
 import kova_selfhost::c_table
@@ -18,7 +14,7 @@ test "callback signatures expand strings and rewind the record and pointer toget
         own shape,
         [checked::STRING, checked::TYPE_U32, checked::BOOL],
     )
-    let before: EngineSnapshot = c->snapshot()
+    let before: JobMark = c.input.types->begin()
     let i: u32 = c.input.types.len()
     let text = "export fn(String, mut u32) bool"
     let pointer: checked::Type = try c->engine_fn_pointers_written(0, text, f)
@@ -32,7 +28,7 @@ test "callback signatures expand strings and rewind the record and pointer toget
         layout != null && layout.callback != null && layout.callback.signature.primitive_abi,
     )
     testing::expect(try c->engine_fn_pointers_written(0, text, f) == pointer)
-    try c->rollback(before)
+    c.input.types->abort(before)
     testing::expect(c.input.types.len() == i && c.input.types.callback_slots.len() == 0)
     testing::expect(try c->engine_fn_pointers_written(0, text, f) == pointer)
 }
@@ -95,25 +91,6 @@ test "C adapter symbols use logical header identity, type arguments and framed m
     testing::expect(try c->engine_adapter_suffix(f.optional()) == "o1_fn_bmr_3_string_u32_bool")
 }
 
-test "callback adapters share optional targets and rewind with the type job" {
-    var c: Engine = trial_engine()
-    let t: checked::Type = c.input.types->append(
-        TypeRow{ name: "Ptr", src: SourceRef.Std{ index: 0 }, generic: 0, pointer: true, .. },
-    )
-    c.input.types.fn_entries->push(
-        EngineFnEntry{ target: EngineFnEntryTarget.Kova{ func: 4 }, type: t, symbol: "local" },
-    )
-    testing::expect(try c->engine_entry_of(4, t.optional()) == "local")
-    let before: EngineSnapshot = c->snapshot()
-    let ft = EngineHeaderFnType{ header: 0, signature: 0 }
-    let symbol: String = try c->engine_imported_entry("f", "f", ft, t.optional(), "alias")
-    testing::expect(symbol == "kova_cb_import_1_fptr_T")
-    testing::expect(try c->engine_imported_entry("f", "f", ft, t, null) == symbol)
-    testing::expect(c.input.types.fn_entries.len() == 2)
-    try c->rollback(before)
-    testing::expect(c.input.types.fn_entries.len() == 1)
-}
-
 fn (c: mut Engine)->callback_record() checked::Type {
     c.input.types = boxed()
     let f: checked::Type = c.input.types->function(
@@ -125,54 +102,6 @@ fn (c: mut Engine)->callback_record() checked::Type {
     let ptr: checked::Type = c.input.types->written_callback(src, 0, 0, src.text, f, mut diags)
     testing::expect(diags.items.len() == 0)
     return c.input.types.pointee(ptr) ?? checked::ERR
-}
-
-test "an unbound native callback compares by signature, not spelling" {
-    let variadic: [4]u8 = [0, 1, 0, 0]
-    let convention: [4]u8 = [0, 0, 1, 0]
-    let primitive: [4]u8 = [1, 1, 1, 0]
-    for flags in 0..<4 {
-        var c: Engine = trial_engine()
-        for _ in 0..<8 {
-            c.input.headers->push(null)
-        }
-        let record: checked::Type = c->callback_record()
-        let written = EngineAbiKey.Written{ record: record }
-        let native = EngineAbiKey.Native{ header: 7, signature: 0 }
-        // KCR1: typedef a, one bool parameter, void result.
-        var wire = List<u8>.from(['K', 'C', 'R', 1, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 'a'])
-        wire->append([6, 1, 0, 0, 0, 1, 0])
-        wire->append([1, 0, 0, 0, 5, 0, 0, 0, '_', 'B', 'o', 'o', 'l'])
-        wire->append([0, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 'p'])
-        wire->push(variadic[flags])
-        wire->append([8]u8.filled(0))
-        wire->push(convention[flags])
-        wire->push(primitive[flags])
-        wire->append([53]u8.filled(0))
-        let size: usize = wire.len()
-        let target = c_table::Target{ arch: c_table::Arch.X8664, os: c_table::Os.Linux }
-        let table: c_table::Table = try c_table::decode(".", target, own wire, size)
-        c.input.headers[7] = ForeignHeader.of(7, "pkg", "c.h", "c.h", null, own table)
-        testing::expect((try c->engine_one(written, native)) == (flags == 0 || flags == 3))
-        testing::expect((try c->engine_exact_abi(written, native)) == (flags == 0))
-        mem::swap(mut c.input.c, mut c.input.headers[7])
-        let ft = EngineHeaderFnType{ header: 7, signature: 0 }
-        let pointee: checked::Type = try c->engine_fn_type(ft, SourceRef.Std{ index: 0 })
-        let from: checked::Type = c.input.types->pointer(pointee)
-        let to: checked::Type = c.input.types->pointer(record)
-        let v: checked::ExprId = c->engine_new(from, checked::ExprKind.Local{ local: 0 })
-        let coerced: checked::ExprId = try c->coerce(v, to)
-        if flags == 0 || flags == 3 {
-            testing::expect(c.out.expr(coerced).type == to)
-        } else {
-            testing::expect(coerced == v)
-        }
-        let maybe: checked::ExprId = c->engine_new(
-            from.optional(),
-            checked::ExprKind.Local{ local: 1 },
-        )
-        testing::expect(try c->coerce(maybe, to) == maybe)
-    }
 }
 
 test "callback adaptation allows char under a pointer across fresh stacks" {
@@ -208,82 +137,6 @@ test "callback adaptation allows char under a pointer across fresh stacks" {
     c.input.types.records->put(generic_parameter_index(record), own changed)
     testing::expect(!try c->engine_same_type(ends[0], ends[1], true, false))
     testing::expect(try c->engine_same_type(ends[0], ends[1], true, true))
-}
-
-test "ptr::call requires a function pointer before its arguments" (io: std::Io) {
-    var c: Engine = trial_engine()
-    c.src = diag::Source.init("body.kova", "fn f() { ptr::call() }\n")
-    c.file = try parser::parse(mut c.src, mut c.diags, io)
-    let stmt: ast::Stmt = c.file.arena.all_statements()[0]
-    match stmt {
-        ast::Stmt.Expr => {
-            let e: ast::ExprRef = stmt.value
-            let v: checked::ExprId = try c->engine_call(e, true)
-            testing::expect(c.out.expr(v).type == checked::ERR)
-        }
-        _ => panic("expected a call")
-    }
-    testing::expect(c.diags.items.len() == 1 && c.diags.items[0].name == "argument-count")
-    testing::expect(c.diags.items[0].fix == "write `ptr::call(f, …)`")
-}
-
-test "an export call checks one string argument and publishes two C parameters" (io: std::Io) {
-    var c: Engine = trial_engine()
-    c.src = diag::Source.init("body.kova", "fn g() { ptr::call(f, \"ok\") }\n")
-    c.file = try parser::parse(mut c.src, mut c.diags, io)
-    c.input.units->push(Unit{ src: c.src.clone(), file: c.file.clone(), .. })
-    let stmt: ast::Stmt = c.file.arena.all_statements()[0]
-    let e: ast::ExprRef
-    match stmt {
-        ast::Stmt.Expr => e = stmt.value
-        _ => panic("expected a call")
-    }
-    let k: ast::ExprKind = c.file.arena.expr(e).kind
-    let rest: ast::Run<ast::ExprRef>
-    match k {
-        ast::ExprKind.PathCall => rest = ast::Run<ast::ExprRef>{ start: k.args.start + 1, count: 1 }
-        _ => panic("expected a path call")
-    }
-    c.input.types->append(
-        TypeRow{ name: SLICE_DECL, src: SourceRef.Std{ index: 0 }, generic: 0, .. },
-    )
-    let f: checked::Type = try c->engine_types_function(
-        FuncShape{ modes: List<ParamMode>.from([ParamMode.Borrow]), ret: true },
-        [checked::STRING, checked::BOOL],
-    )
-    let shown = "export fn(String) bool"
-    let record: checked::Type = checked::Type.of_named(c.input.types.len())
-    let ptr: checked::Type = try c->engine_fn_pointers_written(0, shown, f)
-    let fv: checked::ExprId = c->engine_new(ptr, checked::ExprKind.Local{ local: 0 })
-    let v: checked::ExprId = try c->engine_call_ours(e, fv, record, "f", shown, rest)
-    let call: checked::Expr = c.out.expr(v)
-    testing::expect(call.type == checked::BOOL && c.diags.items.len() == 0)
-    let id: checked::ExportFnId
-    match call.kind {
-        checked::ExprKind.PointerCall => {
-            testing::expect(call.kind.through == fv)
-            let args: []checked::ForeignArg = c.out.foreign_arg_run(call.kind.args)
-            let arg: checked::ForeignArg = args[0]
-            match arg {
-                checked::ForeignArg.Counted => testing::expect(!arg.by_ref)
-                _ => panic("expected a counted string")
-            }
-            match call.kind.target {
-                checked::PointerTarget.ExportFn => id = call.kind.target.type
-                _ => panic("expected an export target")
-            }
-        }
-        _ => panic("expected a pointer call")
-    }
-    let layout: ?ForeignLayout = c.input.types.record_layout(record)
-    if layout == null || layout.callback == null {
-        panic("missing callback")
-    }
-    var m = checked::Module.new()
-    let decl: checked::TypeDecl = layout.callback.image_row(mut m, c.input.types, shown, [])
-    testing::expect(decl.export_fn == id && m.export_fn(id).func == f)
-    let sig: ?checked::FnTypeId = decl.c_signature
-    testing::expect(sig != null && m.fn_type(sig).params.count == 2)
 }
 
 test "published callback entries retain their targets and export signature in job order" {

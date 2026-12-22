@@ -20,105 +20,6 @@ test "only a single optional pointer is readable by C" {
     testing::expect(!try c->engine_c_reads(checked::BOOL.optional()))
 }
 
-test "a field default uses its own scope instead of the enclosing signature" {
-    var c: Engine = trial_engine()
-    let src = SourceRef.File{ index: 0 }
-    let a: checked::Type = c.input.types->append(TypeRow{ name: "A", src: src, param: true, .. })
-    let b: checked::Type = c.input.types->append(TypeRow{ name: "B", src: src, param: true, .. })
-    var sig: SignatureRow = dispatch_row(0, 0, "f", SignatureKind.Dispatch, 1)
-    sig.scope->push(Scoped{ name: "B", type: b })
-    sig.scope->push(Scoped{ name: "A", type: a })
-    c.input.sigs->push(own sig)
-    c.input.type_parameters->put("A", a)
-    c.input.type_parameters->put("B", b)
-    let params: List<Scoped> = try c->engine_type_scope()
-    testing::expect(params.len() == 2 && params[0].type == b && params[1].type == a)
-    c.input.type_parameters->clear()
-    c.ctx.field_scope = c.out->add_types([a])
-    testing::expect((try c->engine_param_named("A")) == a)
-    testing::expect((try c->engine_param_named("B")) == null)
-    testing::expect(try c->engine_written_types_names_type("A"))
-    testing::expect(!try c->engine_type_has_function("A", "new"))
-    let default_scope: List<Scoped> = try c->engine_type_scope()
-    testing::expect(
-        default_scope.len() == 1 && default_scope[0].name == "A" && default_scope[0].type == a,
-    )
-}
-
-test "operators carry inferred local aliases without exposing them to diagnostics" {
-    var c: Engine = trial_engine()
-    let src: SourceRef = c.input.source_ref
-    c.input.types->append(TypeRow{ name: "Flag", src: src, .. })
-    c.input.alias_targets->put(0, checked::BOOL)
-    let alias: checked::Id<EngineAliasSpelling> = c->add_alias_spelling(
-        EngineAliasSpelling{ text: "Flag", declaration: 0, .. },
-    )
-    c.input.types.inferring = true
-    c->set_body_type_spelling(EngineTypeSite{ src: src, start: 5 }, alias)
-    c.input.types.inferring = false
-    c->push_local(
-        EngineLocal{
-            local: checked::LocalId.of(0),
-            name: null,
-            type: checked::BOOL,
-            start: 5,
-            line: 1,
-            ..
-        },
-    )
-    let read: checked::ExprId = c->engine_new(checked::BOOL, checked::ExprKind.Local{ local: 0 })
-    let negated: checked::ExprId = try c->engine_new_operator(
-        checked::BOOL,
-        checked::ExprKind.Not{ operand: read },
-    )
-    testing::expect(recorded_alias(c.rows.expr_aliases, negated.index) == 0)
-    let shown: EngineTypeText = try c->engine_value_type(read)
-    testing::expect(shown.resolved == "bool" && shown.written == null)
-}
-
-test "value type follows the local declaration only while the type still matches" {
-    var c: Engine = trial_engine()
-    let id: checked::Id<EngineAliasSpelling> = c->add_alias_spelling(
-        EngineAliasSpelling{ text: "Flag", declaration: 1, .. },
-    )
-    let site = EngineTypeSite{ src: c.input.source_ref, start: 5 }
-    c->set_body_type_spelling(site, id)
-    c->push_local(
-        EngineLocal{
-            local: checked::LocalId.of(0),
-            name: null,
-            type: checked::BOOL,
-            start: 5,
-            line: 1,
-            ..
-        },
-    )
-    let read: checked::ExprId = c.out->add_expr(
-        checked::Expr{ type: checked::BOOL, kind: checked::ExprKind.Local{ local: 0 }, .. },
-    )
-    let shown: EngineTypeText = try c->engine_value_type(read)
-    testing::expect(shown.resolved == "bool" && shown.written == "Flag")
-    let moved: checked::ExprId = c.out->add_expr(
-        checked::Expr{ type: checked::BOOL, kind: checked::ExprKind.Moved{ local: 0 }, .. },
-    )
-    let alias: ?EngineAliasSpelling = try c->engine_value_spelling(moved)
-    testing::expect(alias != null && alias.declaration == 1)
-    let changed: checked::ExprId = c.out->add_expr(
-        checked::Expr{
-            type: checked::BOOL.optional(),
-            kind: checked::ExprKind.Local{ local: 0 },
-            ..
-        },
-    )
-    testing::expect(try c->engine_value_spelling(changed) == null)
-    c.rows.consts->push(0)
-    let literal: checked::ExprId = c.out->add_expr(
-        checked::Expr{ type: checked::BOOL, kind: checked::ExprKind.Bool{ value: true }, .. },
-    )
-    testing::expect(try c->engine_value_spelling(literal) == null)
-    testing::expect(c.refused == "")
-}
-
 test "a taken path uses the last field's declaring file and variant" {
     var c: Engine = trial_engine()
     let src = SourceRef.File{ index: 2 }
@@ -258,17 +159,14 @@ test "written arrays and functions resolve through the shared type declarations"
     testing::expect(f == try c->engine_types_function(own shape, [checked::TYPE_U8, checked::BOOL]))
 }
 
-test "a void result on a function type removes its leading space and rolls back" {
+test "a void result on a function type removes its leading space" {
     var c: Engine = trial_engine()
     c.src = diag::Source.init("body.kova", "fn() void")
     var w = EngineWkey{ start: 0, len: c.src.text.len(), .. }
-    let before: EngineSnapshot = c->snapshot()
     testing::expect(try c->engine_written_func(mut w, 0, c.src.text.clone()) == checked::ERR)
     testing::expect(c.diags.items.len() == 1 && c.diags.items[0].name == "void-return")
     let piece: diag::Piece = c.diags.items[0].edit[0]
     testing::expect(piece.start == 4 && piece.end == 9 && piece.text == "")
-    try c->rollback(before)
-    testing::expect(c.diags.items.len() == 0)
 }
 
 test "a written result records the inner error site only for the lifetime of its trial" {
@@ -282,13 +180,13 @@ test "a written result records the inner error site only for the lifetime of its
         panic("expected a named type")
     }
     c.ctx.field_scope = c.out->add_types([e])
-    let before: EngineSnapshot = c->snapshot()
+    let before: JobMark = c.input.types->begin()
     var w = EngineWkey{ start: 0, len: c.src.text.len(), .. }
     let t: checked::Type = try c->engine_written_resolve(mut w, 0, c.src.text.clone())
     testing::expect(t == checked::TYPE_U8.optional().error_union(e))
     let seen: ?Seen = c.input.types.row(i).seen
     testing::expect(seen != null && seen.written && seen.at == 7)
-    try c->rollback(before)
+    c.input.types->abort(before)
     testing::expect(c.input.types.row(i).seen == null)
 }
 
@@ -400,12 +298,12 @@ test "valid written arguments intern one instance inside the current trial" {
         types: List<checked::Type>.from([checked::TYPE_U8]),
         texts: List<String>.from(["u8"]),
     }
-    let before: EngineSnapshot = c->snapshot()
+    let before: JobMark = c.input.types->begin()
     let made: checked::Type = try c->engine_with_args(0, "Box", i, args, null)
     testing::expect(made == checked::Type.of_named(i + 1))
     testing::expect(try c->engine_with_args(0, "Box", i, args, null) == made)
     testing::expect(c.input.types.len() == i + 2 && c.diags.items.len() == 0)
-    try c->rollback(before)
+    c.input.types->abort(before)
     testing::expect(c.input.types.len() == i + 1 && c.input.types.interned().len() == 0)
 }
 
@@ -435,29 +333,6 @@ test "Self edits follow tokens in the body and flatten only the displayed header
     )
     c->engine_self_owner(f, null)
     testing::expect(c.diags.items[1].edit.len() == 0)
-}
-
-test "place diagnostics use a local alias only for its declared type" {
-    var c: Engine = trial_engine()
-    c->push_local(
-        EngineLocal{
-            local: checked::LocalId.of(0),
-            name: null,
-            type: checked::TYPE_U8,
-            start: 4,
-            line: 1,
-            ..
-        },
-    )
-    let alias: checked::Id<EngineAliasSpelling> = c->add_alias_spelling(
-        EngineAliasSpelling{ text: "Byte", declaration: null, .. },
-    )
-    let site = EngineTypeSite{ src: c.input.source_ref, start: 4 }
-    c->set_body_type_spelling(site, alias)
-    let path = checked::Run<checked::PathStep>{ .. }
-    let declared: EngineTypeText = try c->engine_place_type(0, path, checked::TYPE_U8)
-    let changed: EngineTypeText = try c->engine_place_type(0, path, checked::TYPE_U16)
-    testing::expect(declared.written == "Byte" && changed.written == null)
 }
 
 test "declarations check hash before equality and report once at a written argument" {
@@ -529,4 +404,70 @@ test "a literal mismatch reads the field spelling in the declaring file" {
     let reader: SourceRef = c.input.source_ref
     let here: EngineTypeText = try c->engine_type_at_source(checked::BOOL, reader, 7)
     testing::expect(here.written == null)
+}
+
+test "value type follows the local declaration only while the type still matches" {
+    var c: Engine = trial_engine()
+    let id: checked::Id<EngineAliasSpelling> = c->add_alias_spelling(
+        EngineAliasSpelling{ text: "Flag", declaration: 1, .. },
+    )
+    let site = EngineTypeSite{ src: c.input.source_ref, start: 5 }
+    c->set_body_type_spelling(site, id)
+    c->push_local(
+        EngineLocal{
+            local: checked::LocalId.of(0),
+            name: null,
+            type: checked::BOOL,
+            start: 5,
+            line: 1,
+            ..
+        },
+    )
+    let read: checked::ExprId = c.out->add_expr(
+        checked::Expr{ type: checked::BOOL, kind: checked::ExprKind.Local{ local: 0 }, .. },
+    )
+    let shown: EngineTypeText = try c->engine_value_type(read)
+    testing::expect(shown.resolved == "bool" && shown.written == "Flag")
+    let moved: checked::ExprId = c.out->add_expr(
+        checked::Expr{ type: checked::BOOL, kind: checked::ExprKind.Moved{ local: 0 }, .. },
+    )
+    let alias: ?EngineAliasSpelling = try c->engine_value_spelling(moved)
+    testing::expect(alias != null && alias.declaration == 1)
+    let changed: checked::ExprId = c.out->add_expr(
+        checked::Expr{
+            type: checked::BOOL.optional(),
+            kind: checked::ExprKind.Local{ local: 0 },
+            ..
+        },
+    )
+    testing::expect(try c->engine_value_spelling(changed) == null)
+    c.rows.consts->push(0)
+    let literal: checked::ExprId = c.out->add_expr(
+        checked::Expr{ type: checked::BOOL, kind: checked::ExprKind.Bool{ value: true }, .. },
+    )
+    testing::expect(try c->engine_value_spelling(literal) == null)
+    testing::expect(c.refused == "")
+}
+
+test "place diagnostics use a local alias only for its declared type" {
+    var c: Engine = trial_engine()
+    c->push_local(
+        EngineLocal{
+            local: checked::LocalId.of(0),
+            name: null,
+            type: checked::TYPE_U8,
+            start: 4,
+            line: 1,
+            ..
+        },
+    )
+    let alias: checked::Id<EngineAliasSpelling> = c->add_alias_spelling(
+        EngineAliasSpelling{ text: "Byte", declaration: null, .. },
+    )
+    let site = EngineTypeSite{ src: c.input.source_ref, start: 4 }
+    c->set_body_type_spelling(site, alias)
+    let path = checked::Run<checked::PathStep>{ .. }
+    let declared: EngineTypeText = try c->engine_place_type(0, path, checked::TYPE_U8)
+    let changed: EngineTypeText = try c->engine_place_type(0, path, checked::TYPE_U16)
+    testing::expect(declared.written == "Byte" && changed.written == null)
 }

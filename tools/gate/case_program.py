@@ -13,7 +13,6 @@ import subprocess
 import sys
 import termios
 
-from verdicts import UNCHECKED
 
 
 def lines(path):
@@ -236,10 +235,6 @@ def command(argv, cwd, env, *, stdin=subprocess.DEVNULL, stdout=None, head=None,
     if head is not None:
         del out[head_end:]
     code = child.wait()
-    for text in (out, err):
-        if (at := text.find(UNCHECKED.encode())) >= 0:
-            line = text[text.rfind(b'\n', 0, at) + 1:].partition(b'\n')[0]
-            raise ValueError(f'the checker could not decide a body: {line.decode(errors="replace")}')
     return code, bytes(out), bytes(err)
 
 

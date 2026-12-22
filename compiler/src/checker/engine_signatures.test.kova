@@ -4,48 +4,6 @@ import kova_selfhost::ast
 import kova_selfhost::diag
 import kova_selfhost::std_assets
 
-test "a function value projects its own modes, name and result without a table slot" {
-    var c: Engine = trial_engine()
-    c.input.scope.is_test_file = true
-    let t: checked::Type = c.input.types->append(
-        TypeRow{
-            name: "Callback",
-            src: SourceRef.Std{ index: 0 },
-            args: List<checked::Type>.from([checked::BOOL, checked::STRING, checked::BOOL]),
-            func: FuncShape{
-                modes: List<ParamMode>.from([ParamMode.Mut, ParamMode.Own]),
-                ret: true,
-            },
-            ..
-        },
-    )
-    let f: ?EngineTypesFuncOf = try c->engine_types_func_of(t)
-    if f == null {
-        panic("missing function type")
-    }
-    let before: EngineSnapshot = c->snapshot()
-    let callee: Callee = c.engine_function_signature("apply", f)
-    c.rows.function_signatures->push(own callee)
-    let sig = EngineSignature.ProjectedFunction{ projection: 0, type: t }
-    let read: ?Callee = c.signature_callee(sig)
-    if read == null {
-        panic("missing function signature")
-    }
-    testing::expect(read.access.src == c.input.source_ref && read.access.in_test_file)
-    testing::expect(read.type_params.len() == 0 && read.types.params.len() == 2)
-    let a: ParamType = read.types.params[0]
-    let b: ParamType = read.types.params[1]
-    testing::expect(a.name == "_" && a.type == checked::BOOL && a.writable && !a.owned)
-    testing::expect(b.name == "_" && b.type == checked::STRING && !b.writable && b.owned)
-    testing::expect(try c->engine_named(sig) == "apply")
-    testing::expect(!try c->signature_misdeclared(sig))
-    testing::expect(try c->signature_single_type_params(sig) == 0)
-    let result: EngineResultType = try c->signature_result(sig)
-    testing::expect(result.ret == checked::BOOL && result.ret_at == null)
-    try c->rollback(before)
-    testing::expect(c.rows.function_signatures.len() == 0)
-}
-
 test "private declarations are visible in the same module and named std internals only" {
     var c: Engine = trial_engine()
     let file = ast::File{ imports: List<ast::Import>.new(), decls: List<ast::Decl>.new(), .. }
@@ -109,38 +67,6 @@ test "a std dispatch signature reads its name from the package suffix" {
     testing::expect(try c->signature_std_name(3) == "serde::Deserializer.read_text")
 }
 
-test "signature scans include generated slots after written declarations" {
-    var c: Engine = trial_engine()
-    let empty: [2]EngineSigRun = try c->engine_sig_runs()
-    testing::expect(empty[0].rows.len() == 0 && empty[1].rows.len() == 0)
-    c.input.written = DeclarationRuns{ end: 1, .. }
-    c.input.sigs->push(dispatch_row(0, 0, "get", SignatureKind.Declared, 1))
-    c.input.sigs->push(dispatch_row(1, 0, "get", SignatureKind.Dispatch, 1))
-    let runs: [2]EngineSigRun = try c->engine_sig_runs()
-    testing::expect(runs[0].rows.len() == 0 && runs[1].start == 0)
-    testing::expect(runs[1].rows.len() == 2 && runs[1].rows[1].callee.slot == 1)
-    testing::expect(try c->engine_sig_scan_end() == 2)
-    c.input.written = DeclarationRuns{ prefix_end: 1, start: 3, end: 4 }
-    testing::expect(c.input.written.count() == 2)
-    testing::expect(c.input.written.id_at(0) == 3 && c.input.written.id_at(1) == 0)
-    testing::expect(try c->engine_sig_scan_end() == 5)
-}
-
-test "even an empty signature scan needs a containment read in an active scope" {
-    var c: Engine = trial_engine()
-    c.read_scope = 0
-    let limit: u32!BodyError = c->engine_sig_scan_end()
-    testing::expect(limit.error != null)
-    testing::expect(c.refused == "zig:checked.zig:Reads.record")
-    c.refused = ""
-    let runs: [2]EngineSigRun!BodyError = c->engine_sig_runs()
-    testing::expect(runs.error != null)
-    testing::expect(c.refused == "zig:checked.zig:Reads.record")
-    c.refused = ""
-    let sig: EngineSignature!BodyError = c->engine_signature_at(0)
-    testing::expect(sig.error != null && c.refused == "zig:checked.zig:Reads.record")
-}
-
 test "interface reachability uses all ancestors, not only the direct parents" {
     var c: Engine = trial_engine()
     let i: u32 = c.input.types.len()
@@ -173,22 +99,6 @@ test "interface reachability uses all ancestors, not only the direct parents" {
     testing::expect(ids.len() == 2 && ids[0] == 7 && ids[1] == 5)
 }
 
-test "interface method count keeps written format and inherited instance slots" {
-    var c: Engine = trial_engine()
-    let iface: checked::Type = c.input.types->append(
-        TypeRow{ name: "Shape", src: SourceRef.File{ index: 0 }, iface: ObjectRef{ id: 0 }, .. },
-    )
-    let owner: u32 = iface.named_index() ?? 0
-    c.input.sigs->push(dispatch_row(0, owner, "format", SignatureKind.Dispatch, 0))
-    c.input.sigs->push(dispatch_row(1, owner, "format", SignatureKind.Dispatch, 2))
-    c.input.sigs->push(dispatch_row(2, owner, "width", SignatureKind.Dispatch, 3))
-    c.input.sigs->push(dispatch_row(3, owner, "new", SignatureKind.Required, 4))
-    c.input.sigs->push(dispatch_row(4, owner + 1, "area", SignatureKind.Dispatch, 5))
-    let slots: List<EngineDispatchSlot> = try c->engine_dispatch_slots(owner)
-    testing::expect(slots.len() == 3 && slots[0].format && slots[1].sig == 1 && slots[2].sig == 2)
-    testing::expect(engine_count_interface_methods(slots) == 2)
-}
-
 test "a C wrapper keeps its scheduling mark on the declaration across projection" {
     var c: Engine = trial_engine()
     c.input.sigs->push(dispatch_row(0, 0, "format", SignatureKind.Dispatch, 0))
@@ -199,12 +109,9 @@ test "a C wrapper keeps its scheduling mark on the declaration across projection
         row.c_call_mark = mark
         testing::expect(!row.arrow())
         c.input.sigs->push(own row)
-        let before: EngineSnapshot = c->snapshot()
         let sig: EngineSignature = try c->engine_signature_at(slot)
         let decl: SignatureRow = try c->signature_declaration(sig)
         testing::expect(decl.c_call_mark == mark)
-        try c->rollback(before)
-        testing::expect(c.signature_callee(sig) == null)
     }
 }
 
@@ -265,51 +172,9 @@ test "signature at projects a local dispatch slot absent from the file call inde
     var c: Engine = trial_engine()
     c.input.sigs->push(dispatch_row(0, 0, "format", SignatureKind.Dispatch, 0))
     c.input.sigs->push(dispatch_row(1, 0, "width", SignatureKind.Dispatch, 2))
-    let before: EngineSnapshot = c->snapshot()
     let sig: EngineSignature = try c->engine_signature_at(1)
     let decl: ?Callee = c.signature_callee(sig)
     testing::expect(decl != null && decl.slot == 1 && decl.short == "width")
-    try c->rollback(before)
-    testing::expect(c.signature_callee(sig) == null)
-}
-
-test "static requirement reads the declaration header for the requested interface" {
-    var c: Engine = trial_engine()
-    let iface: checked::Type = c.input.types->append(
-        TypeRow{ name: "Parse", src: SourceRef.File{ index: 0 }, iface: ObjectRef{ id: 0 }, .. },
-    )
-    let owner: u32 = iface.named_index() ?? 0
-    c.input.sigs->push(dispatch_row(0, owner, "read", SignatureKind.Dispatch, 1))
-    var row: SignatureRow = dispatch_row(1, owner, "read", SignatureKind.Required, 2)
-    row.callee.required_header = "fn Self.read<T: Filter>(v: T) Self!Problem"
-    c.input.sigs->push(own row)
-    testing::expect(
-        try c->engine_required_type_header(owner, "read")
-        == "fn Self.read<T: Filter>(v: T) Self!Problem",
-    )
-    testing::expect(try c->engine_required_type_header(owner, "missing") == null)
-}
-
-test "runtime body keeps the Zig ordering of std declarations" {
-    var c: Engine = trial_engine()
-    testing::expect(try c->signature_runtime_body(EngineSignature.Current) == null)
-    var row: SignatureRow = dispatch_row(0, 0, "sum", SignatureKind.Declared, 1)
-    row.owner_text = "Slice<T: std::Number>"
-    testing::expect(row.std_runtime_body("std", false) == checked::Runtime.Sum)
-    row.name = "[]T.sum"
-    row.owner_text = null
-    testing::expect(row.std_runtime_body("std", false) == checked::Runtime.Sum)
-    testing::expect(row.std_runtime_body("std", true) == checked::Runtime.Sum)
-    testing::expect(row.std_runtime_body("std::os", true) == null)
-    row.callee.owner = null
-    row.owner_type = checked::Type.from_name("f32x8")
-    testing::expect(row.std_runtime_body("std::simd", false) == checked::Runtime.Simd)
-    row.owner_type = null
-    testing::expect(row.std_runtime_body("std::os", false) == checked::Runtime.Os)
-    testing::expect(row.std_runtime_body("std::simd", false) == checked::Runtime.Lanes)
-    testing::expect(row.std_runtime_body("std::math", false) == null)
-    row.callee.short = "round_even"
-    testing::expect(row.std_runtime_body("std::math", false) == checked::Runtime.Math)
 }
 
 test "attachment distinguishes declared, misplaced and builtin receivers" {
@@ -333,6 +198,223 @@ test "attachment distinguishes declared, misplaced and builtin receivers" {
     testing::expect(row.attached_to() == 9 && row.builtin() == null)
     row.callee.types.params[0].type = checked::ERR
     testing::expect(row.attached_to() == null)
+}
+
+test "only the cleanup interface makes a method a drop" {
+    var row: SignatureRow = dispatch_row(0, 0, "cleanup", SignatureKind.Declared, 1)
+    testing::expect(!row.engine_drops())
+    row.fixed_by = "pkg::Cleanup"
+    testing::expect(!row.engine_drops())
+    row.fixed_by = "std::Cleanup"
+    testing::expect(row.engine_drops())
+}
+
+test "table lookup keeps the current declaration even outside the call indexes" {
+    var c: Engine = trial_engine()
+    c.input.written = DeclarationRuns{ start: 3, end: 4, .. }
+    c.input.fact_key = checked::FactKey{ ordinal: 3, .. }
+    c.input.sigs->push(dispatch_row(3, 0, "current", SignatureKind.Declared, 1))
+    let sig: EngineSignature = try c->engine_signature_at(3)
+    testing::expect(c.table_callee(sig).short == "current")
+}
+
+test "type lookup and even empty scans note info before touching storage" {
+    var c: Engine = trial_engine()
+    c.read_scope = 0
+    let row: TypeRow!BodyError = c->engine_table_type_at(0)
+    testing::expect(row.error != null && c.refused == "zig:checked.zig:Reads.record")
+    c.refused = ""
+    let all: u32!BodyError = c->engine_all_infos(0)
+    testing::expect(all.error != null && c.refused == "zig:checked.zig:Reads.record")
+    c.refused = ""
+    let stored: u32!BodyError = c->engine_table_all_types()
+    testing::expect(stored.error != null && c.refused == "zig:checked.zig:Reads.record")
+}
+
+test "plainness and export handles note named types even in suggestions" {
+    var c: Engine = trial_engine()
+    let named: checked::Type = checked::Type.of_named(0)
+    c.read_scope = 0
+    let plain: bool!BodyError = c->engine_is_plain(named)
+    testing::expect(plain.error != null && c.refused == "zig:checked.zig:Reads.record")
+    c.refused = ""
+    let handle: ?u32!BodyError = c->engine_optional_handle(named)
+    testing::expect(handle.error != null && c.refused == "zig:checked.zig:Reads.record")
+}
+
+test "a function value uses receiver parameters omitted from the call projection" {
+    var c: Engine = trial_engine()
+    let t: checked::Type = c.input.types->append(
+        TypeRow{ name: "T", src: SourceRef.Std{ index: 0 }, param: true, open: true, .. },
+    )
+    var row: SignatureRow = dispatch_row(0, 0, "read", SignatureKind.Declared, 1)
+    row.callee.types.ret = t
+    c.input.qualified->put(0, row.callee.clone())
+    row.owner_type_params = 1
+    row.callee.type_params->push(t)
+    c.input.sigs->push(own row)
+    let actual: checked::Run<checked::Type> = c.out->add_types([checked::STRING])
+    let f: checked::Type = try c->engine_sig_type(EngineSignature.Qualified{ key: 0 }, actual)
+    let result: ?EngineTypesFuncOf = try c->engine_types_func_of(f)
+    testing::expect(result != null && result.ret == checked::STRING)
+}
+
+test "a damaged trailing non-dispatch signature leaves no installed runs" {
+    var live = LivePrefix{ .. }
+    live.sigs->push(dispatch_row(0, 0, "read", SignatureKind.Dispatch, 1))
+    live.sigs->push(dispatch_row(1, 1, "other", SignatureKind.Declared, 2))
+    for sig in mut live.sigs {
+        sig.callee.access.src = SourceRef.Std{ index: 0 }
+    }
+    live.sigs[1].owner_type_params = 1  // No type parameters to inherit.
+    let p: Prefix = live.signature_image()
+    testing::expect((try p.signature_row(0)).callee.kind == SignatureKind.Dispatch)
+    var c: Engine = trial_engine()
+    c.input.types = TypeStore{ prefix: own p, read: List<u32>.from([0]), .. }
+    c.input.types.prefix_rows->push(
+        TypeRow{ name: "I", src: SourceRef.Std{ index: 0 }, iface: ObjectRef{ id: 0 }, .. },
+    )
+    testing::expect(c->engine_dispatch_slots(0).error != null)
+    testing::expect(c.input.types.prefix_dispatch == null)
+}
+
+fn (live: LivePrefix).signature_image() Prefix {
+    var sections = List<String>.new()
+    for section in std_assets::PREFIX_SECTIONS {
+        // Only the signature bodies matter. Supply the matching directory
+        // counts so this fixture opens through the normal image reader.
+        let n: usize
+        match section {
+            std_assets::PrefixSection.Signatures => {
+                sections->push(live.signature_rows())
+                continue
+            }
+            std_assets::PrefixSection.Scopes,
+            std_assets::PrefixSection.Link,
+            std_assets::PrefixSection.Indexes,
+            std_assets::PrefixSection.Types,
+            std_assets::PrefixSection.Layouts => n = 1
+            std_assets::PrefixSection.Stubs, std_assets::PrefixSection.Templates => {
+                n = live.sigs.len()
+            }
+            _ => n = 0
+        }
+        var rows = PrefixRows.new(n, 0)
+        for _ in 0..<n {
+            rows->add([])
+        }
+        sections->push((own rows).finish())
+    }
+    let stamp = [32]u8.filled(7)
+    let bytes: ?List<u8> = std_assets::encode_prefix(stamp, [], sections)
+    if bytes == null {
+        panic("missing prefix")
+    }
+    let p: Prefix!RowError = Prefix.read(String.from(own bytes), stamp, ["example.kova"])
+    if p.error != null {
+        panic("malformed signature fixture")
+    }
+    return p
+}
+
+fn declaration_reader() Engine {
+    var live = LivePrefix{ .. }
+    for i in 0..<33 {
+        var row: SignatureRow = dispatch_row(u32(i), 0, "read", SignatureKind.Declared, 1)
+        row.callee.owner = null
+        row.callee.access.src = SourceRef.Std{ index: 0 }
+        live.sigs->push(own row)
+    }
+    // The last row claims an owner parameter but has no type parameters.
+    live.sigs[32].owner_type_params = 1
+    var c: Engine = trial_engine()
+    c.input.types = TypeStore{ prefix: live.signature_image(), read: List<u32>.from([UNREAD]), .. }
+    c.input.written = DeclarationRuns{ start: 33, end: 33, .. }
+    return c
+}
+
+test "a declaration slot can be reborrowed after growing the prefix table" {
+    var c: Engine = declaration_reader()
+    let slot: u32 = (try c.input->declaration_at(0)).callee.slot
+    testing::expect(c.input.types.prefix_signatures.len() == 1)
+    for i in 1..<32 {
+        try c.input->declaration_at(u32(i))
+    }
+    let first: SignatureRow = c.input.loaded_declaration(slot)
+    testing::expect(first.callee.slot == 0 && first.callee.short == "read")
+}
+
+test "a failed declaration decode never installs a row" {
+    var c: Engine = declaration_reader()
+    for _ in 0..<2 {
+        testing::expect(c.input->declaration_at(32).error != null)
+        testing::expect(c.input.types.prefix_signatures.len() == 0)
+    }
+}
+
+test "signature scans include generated slots after written declarations" {
+    var c: Engine = trial_engine()
+    let empty: [2]EngineSigRun = try c->engine_sig_runs()
+    testing::expect(empty[0].rows.len() == 0 && empty[1].rows.len() == 0)
+    c.input.written = DeclarationRuns{ end: 1, .. }
+    c.input.sigs->push(dispatch_row(0, 0, "get", SignatureKind.Declared, 1))
+    c.input.sigs->push(dispatch_row(1, 0, "get", SignatureKind.Dispatch, 1))
+    let runs: [2]EngineSigRun = try c->engine_sig_runs()
+    testing::expect(runs[0].rows.len() == 0 && runs[1].start == 0)
+    testing::expect(runs[1].rows.len() == 2 && runs[1].rows[1].callee.slot == 1)
+    testing::expect(try c->engine_sig_scan_end() == 2)
+    c.input.written = DeclarationRuns{ prefix_end: 1, start: 3, end: 4 }
+    testing::expect(c.input.written.count() == 2)
+    testing::expect(c.input.written.id_at(0) == 3 && c.input.written.id_at(1) == 0)
+    testing::expect(try c->engine_sig_scan_end() == 5)
+}
+
+test "even an empty signature scan needs a containment read in an active scope" {
+    var c: Engine = trial_engine()
+    c.read_scope = 0
+    let limit: u32!BodyError = c->engine_sig_scan_end()
+    testing::expect(limit.error != null)
+    testing::expect(c.refused == "zig:checked.zig:Reads.record")
+    c.refused = ""
+    let runs: [2]EngineSigRun!BodyError = c->engine_sig_runs()
+    testing::expect(runs.error != null)
+    testing::expect(c.refused == "zig:checked.zig:Reads.record")
+    c.refused = ""
+    let sig: EngineSignature!BodyError = c->engine_signature_at(0)
+    testing::expect(sig.error != null && c.refused == "zig:checked.zig:Reads.record")
+}
+
+test "interface method count keeps written format and inherited instance slots" {
+    var c: Engine = trial_engine()
+    let iface: checked::Type = c.input.types->append(
+        TypeRow{ name: "Shape", src: SourceRef.File{ index: 0 }, iface: ObjectRef{ id: 0 }, .. },
+    )
+    let owner: u32 = iface.named_index() ?? 0
+    c.input.sigs->push(dispatch_row(0, owner, "format", SignatureKind.Dispatch, 0))
+    c.input.sigs->push(dispatch_row(1, owner, "format", SignatureKind.Dispatch, 2))
+    c.input.sigs->push(dispatch_row(2, owner, "width", SignatureKind.Dispatch, 3))
+    c.input.sigs->push(dispatch_row(3, owner, "new", SignatureKind.Required, 4))
+    c.input.sigs->push(dispatch_row(4, owner + 1, "area", SignatureKind.Dispatch, 5))
+    let slots: List<EngineDispatchSlot> = try c->engine_dispatch_slots(owner)
+    testing::expect(slots.len() == 3 && slots[0].format && slots[1].sig == 1 && slots[2].sig == 2)
+    testing::expect(engine_count_interface_methods(slots) == 2)
+}
+
+test "static requirement reads the declaration header for the requested interface" {
+    var c: Engine = trial_engine()
+    let iface: checked::Type = c.input.types->append(
+        TypeRow{ name: "Parse", src: SourceRef.File{ index: 0 }, iface: ObjectRef{ id: 0 }, .. },
+    )
+    let owner: u32 = iface.named_index() ?? 0
+    c.input.sigs->push(dispatch_row(0, owner, "read", SignatureKind.Dispatch, 1))
+    var row: SignatureRow = dispatch_row(1, owner, "read", SignatureKind.Required, 2)
+    row.callee.required_header = "fn Self.read<T: Filter>(v: T) Self!Problem"
+    c.input.sigs->push(own row)
+    testing::expect(
+        try c->engine_required_type_header(owner, "read")
+        == "fn Self.read<T: Filter>(v: T) Self!Problem",
+    )
+    testing::expect(try c->engine_required_type_header(owner, "missing") == null)
 }
 
 test "a declaration head spells an inferred receiver in its own module" {
@@ -365,37 +447,6 @@ test "a declaration head spells an inferred receiver in its own module" {
     testing::expect(try c->engine_head(sig) == "iterator Item<T>.take")
     c.input.sigs[0].owner_text = null
     testing::expect(try c->engine_head(sig) == "iterator take")
-}
-
-test "only the cleanup interface makes a method a drop" {
-    var row: SignatureRow = dispatch_row(0, 0, "cleanup", SignatureKind.Declared, 1)
-    testing::expect(!row.engine_drops())
-    row.fixed_by = "pkg::Cleanup"
-    testing::expect(!row.engine_drops())
-    row.fixed_by = "std::Cleanup"
-    testing::expect(row.engine_drops())
-}
-
-test "table lookup keeps the current declaration even outside the call indexes" {
-    var c: Engine = trial_engine()
-    c.input.written = DeclarationRuns{ start: 3, end: 4, .. }
-    c.input.fact_key = checked::FactKey{ ordinal: 3, .. }
-    c.input.sigs->push(dispatch_row(3, 0, "current", SignatureKind.Declared, 1))
-    let sig: EngineSignature = try c->engine_signature_at(3)
-    testing::expect(c.table_callee(sig).short == "current")
-}
-
-test "type lookup and even empty scans note info before touching storage" {
-    var c: Engine = trial_engine()
-    c.read_scope = 0
-    let row: TypeRow!BodyError = c->engine_table_type_at(0)
-    testing::expect(row.error != null && c.refused == "zig:checked.zig:Reads.record")
-    c.refused = ""
-    let all: u32!BodyError = c->engine_all_infos(0)
-    testing::expect(all.error != null && c.refused == "zig:checked.zig:Reads.record")
-    c.refused = ""
-    let stored: u32!BodyError = c->engine_table_all_types()
-    testing::expect(stored.error != null && c.refused == "zig:checked.zig:Reads.record")
 }
 
 test "current and scanned access use the written declaration, not a projected callee" {
@@ -457,46 +508,6 @@ test "reachability audits visibility only for non-test callers" {
     let reads: List<ReadOutcome> = c.input.audit.later
     testing::expect(reads.len() == 2 && reads[0].count == 2 && reads[1].count == 1)
     testing::expect(reads[0].missed == 0 && reads[1].missed == 0)
-}
-
-test "plainness and export handles note named types even in suggestions" {
-    var c: Engine = trial_engine()
-    let named: checked::Type = checked::Type.of_named(0)
-    c.read_scope = 0
-    let plain: bool!BodyError = c->engine_is_plain(named)
-    testing::expect(plain.error != null && c.refused == "zig:checked.zig:Reads.record")
-    c.refused = ""
-    let handle: ?u32!BodyError = c->engine_optional_handle(named)
-    testing::expect(handle.error != null && c.refused == "zig:checked.zig:Reads.record")
-}
-
-test "io export lookup reads only this package's declaration" {
-    var c: Engine = trial_engine()
-    c.src.package = 1
-    c.read_scope = 0
-    let at = ast::Name.span(0, 1)
-    c.input.entries.io->push(IoExport{ src: 0, package: 2, sig: 0 })
-    testing::expect(!try c->engine_io_export(at, "f", null))
-    c.input.entries.io->push(IoExport{ src: 0, package: 1, sig: 1 })
-    let hit: bool!BodyError = c->engine_io_export(at, "f", null)
-    testing::expect(hit.error != null && c.refused == "zig:checked.zig:Reads.record")
-}
-
-test "a function value uses receiver parameters omitted from the call projection" {
-    var c: Engine = trial_engine()
-    let t: checked::Type = c.input.types->append(
-        TypeRow{ name: "T", src: SourceRef.Std{ index: 0 }, param: true, open: true, .. },
-    )
-    var row: SignatureRow = dispatch_row(0, 0, "read", SignatureKind.Declared, 1)
-    row.callee.types.ret = t
-    c.input.qualified->put(0, row.callee.clone())
-    row.owner_type_params = 1
-    row.callee.type_params->push(t)
-    c.input.sigs->push(own row)
-    let actual: checked::Run<checked::Type> = c.out->add_types([checked::STRING])
-    let f: checked::Type = try c->engine_sig_type(EngineSignature.Qualified{ key: 0 }, actual)
-    let result: ?EngineTypesFuncOf = try c->engine_types_func_of(f)
-    testing::expect(result != null && result.ret == checked::STRING)
 }
 
 test "receipt signatures read a live library without an installed image" {
@@ -561,170 +572,14 @@ test "live dispatch keeps inherited order and identifies format by source and po
     testing::expect(engine_count_interface_methods(try c->engine_dispatch_slots(1)) == 2)
 }
 
-test "a damaged trailing non-dispatch signature leaves no installed runs" {
-    var live = LivePrefix{ .. }
-    live.sigs->push(dispatch_row(0, 0, "read", SignatureKind.Dispatch, 1))
-    live.sigs->push(dispatch_row(1, 1, "other", SignatureKind.Declared, 2))
-    for sig in mut live.sigs {
-        sig.callee.access.src = SourceRef.Std{ index: 0 }
-    }
-    live.sigs[1].owner_type_params = 1  // No type parameters to inherit.
-    let p: Prefix = live.signature_image()
-    testing::expect((try p.signature_row(0)).callee.kind == SignatureKind.Dispatch)
+test "io export lookup reads only this package's declaration" {
     var c: Engine = trial_engine()
-    c.input.types = TypeStore{ prefix: own p, read: List<u32>.from([0]), .. }
-    c.input.types.prefix_rows->push(
-        TypeRow{ name: "I", src: SourceRef.Std{ index: 0 }, iface: ObjectRef{ id: 0 }, .. },
-    )
-    testing::expect(c->engine_dispatch_slots(0).error != null)
-    testing::expect(c.input.types.prefix_dispatch == null)
-}
-
-fn (live: LivePrefix).signature_image() Prefix {
-    var sections = List<String>.new()
-    for section in std_assets::PREFIX_SECTIONS {
-        // Only the signature bodies matter. Supply the matching directory
-        // counts so this fixture opens through the normal image reader.
-        let n: usize
-        match section {
-            std_assets::PrefixSection.Signatures => {
-                sections->push(live.signature_rows())
-                continue
-            }
-            std_assets::PrefixSection.Scopes,
-            std_assets::PrefixSection.Link,
-            std_assets::PrefixSection.Indexes,
-            std_assets::PrefixSection.Types,
-            std_assets::PrefixSection.Layouts => n = 1
-            std_assets::PrefixSection.Stubs, std_assets::PrefixSection.Templates => {
-                n = live.sigs.len()
-            }
-            _ => n = 0
-        }
-        var rows = PrefixRows.new(n, 0)
-        for _ in 0..<n {
-            rows->add([])
-        }
-        sections->push((own rows).finish())
-    }
-    let stamp = [32]u8.filled(7)
-    let bytes: ?List<u8> = std_assets::encode_prefix(stamp, [], sections)
-    if bytes == null {
-        panic("missing prefix")
-    }
-    let p: Prefix!RowError = Prefix.read(String.from(own bytes), stamp, ["example.kova"])
-    if p.error != null {
-        panic("malformed signature fixture")
-    }
-    return p
-}
-
-test "installed visibility scans do not project and follow projection rollback" {
-    var live = LivePrefix{ .. }
-    for i in 0..<3 {
-        var row: SignatureRow = dispatch_row(u32(i), 0, "read", SignatureKind.Declared, 1)
-        row.callee.owner = null
-        row.callee.access = MemberAccess{
-            src: SourceRef.Std{ index: 0 },
-            public: false,
-            in_test_file: i == 1,
-        }
-        live.sigs->push(own row)
-    }
-    live.sigs[2].owner_type_params = 1
-    var c: Engine = trial_engine()
-    c.input.types = TypeStore{ prefix: live.signature_image(), read: List<u32>.from([UNREAD]), .. }
-    c.input.written = DeclarationRuns{ start: 4, end: 4, .. }
-    let private_key: EngineSignature = c.signature_scan_key(0)
-    let test_key: EngineSignature = c.signature_scan_key(1)
-    for warm in [false, true] {
-        let before: EngineSnapshot = c->snapshot()
-        if warm {
-            try c->project_signature(private_key)
-            try c->project_signature(test_key)
-        }
-        testing::expect(try c->engine_visible(private_key) && !try c->engine_reaches(private_key))
-        c.src.in_std = true
-        testing::expect(try c->engine_reaches(private_key) && !try c->engine_visible(test_key))
-        c.input.scope.is_test_file = true
-        testing::expect(try c->engine_reaches(test_key))
-        c.input.scope.is_test_file = false
-        c.src.in_std = false
-        testing::expect(c.input.qualified.contains(0) == warm)
-        try c->rollback(before)
-        testing::expect(c.input.qualified.len() == 0)
-    }
-    try c->project_signature(private_key)
-    testing::expect(!try c->engine_reaches(private_key))
-    // A restricted projection or the wrong slot must not mask prefix damage.
-    c.input.qualified->put(2, live.sigs[2].callee.clone())
-    var projected: Callee = c.table_callee(private_key).clone()
-    testing::expect(projected.image_access)
-    c.input.qualified->put(3, projected.clone())
-    for slot in 2..<4 {
-        let scan: EngineSignature = c.signature_scan_key(u32(slot))
-        testing::expect(c->engine_visible(scan).error != null)
-        // Even a matching projection must be ignored under an override.
-        projected.slot = u32(slot)
-        c.input.qualified->put(u64(slot), projected.clone())
-        c.input.installed_callees->put(u32(slot), live.sigs[0].callee.clone())
-        testing::expect(c->engine_reaches(scan).error != null)
-    }
-
-    var p = Prefix{ files: StdFiles.of(["example.kova"]), .. }
-    p.live->push(own live)
-    var reader: Engine = trial_engine()
-    reader.input.types = TypeStore.new(own p)
-    reader.input.written = DeclarationRuns{ start: 3, end: 3, .. }
-    try reader->project_signature(private_key)
-    testing::expect(!reader.table_callee(private_key).image_access)
-}
-
-fn declaration_reader() Engine {
-    var live = LivePrefix{ .. }
-    for i in 0..<33 {
-        var row: SignatureRow = dispatch_row(u32(i), 0, "read", SignatureKind.Declared, 1)
-        row.callee.owner = null
-        row.callee.access.src = SourceRef.Std{ index: 0 }
-        live.sigs->push(own row)
-    }
-    // The last row claims an owner parameter but has no type parameters.
-    live.sigs[32].owner_type_params = 1
-    var c: Engine = trial_engine()
-    c.input.types = TypeStore{ prefix: live.signature_image(), read: List<u32>.from([UNREAD]), .. }
-    c.input.written = DeclarationRuns{ start: 33, end: 33, .. }
-    return c
-}
-
-test "a declaration slot can be reborrowed after growing the prefix table" {
-    var c: Engine = declaration_reader()
-    let slot: u32 = (try c.input->declaration_at(0)).callee.slot
-    testing::expect(c.input.types.prefix_signatures.len() == 1)
-    for i in 1..<32 {
-        try c.input->declaration_at(u32(i))
-    }
-    let first: SignatureRow = c.input.loaded_declaration(slot)
-    testing::expect(first.callee.slot == 0 && first.callee.short == "read")
-}
-
-test "a failed declaration decode never installs a row" {
-    var c: Engine = declaration_reader()
-    for _ in 0..<2 {
-        testing::expect(c.input->declaration_at(32).error != null)
-        testing::expect(c.input.types.prefix_signatures.len() == 0)
-    }
-}
-
-test "rollback keeps the declaration but a warm read still needs an audit scope" {
-    var c: Engine = declaration_reader()
-    let lookup: EngineSignature = c.signature_scan_key(0)
-    let before: EngineSnapshot = c->snapshot()
-    try c->project_signature(lookup)
-    testing::expect(c.input.qualified.len() == 1)
-    try c->rollback(before)
-    testing::expect(c.input.qualified.len() == 0 && c.input.types.prefix_signatures.len() == 1)
+    c.src.package = 1
     c.read_scope = 0
-    testing::expect((try c->signature_declaration(lookup)).callee.short == "read")
-    testing::expect(c->engine_signature_row(lookup).error != null)
-    testing::expect(c.refused == "zig:checked.zig:Reads.record")
+    let at = ast::Name.span(0, 1)
+    c.input.entries.io->push(IoExport{ src: 0, package: 2, sig: 0 })
+    testing::expect(!try c->engine_io_export(at, "f", null))
+    c.input.entries.io->push(IoExport{ src: 0, package: 1, sig: 1 })
+    let hit: bool!BodyError = c->engine_io_export(at, "f", null)
+    testing::expect(hit.error != null && c.refused == "zig:checked.zig:Reads.record")
 }

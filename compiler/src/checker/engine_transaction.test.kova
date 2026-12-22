@@ -1,180 +1,29 @@
 import std::testing
 import kova_selfhost::checked
 
-fn (col: mut LocalFrame)->put(at: u32, value: EngineLocal) {
-    col->touch(at)
-    let dirty: usize = col.rows[usize(at)].dirty
-    col.rows[usize(at)] = value
-    col.rows[usize(at)].dirty = dirty
-}
-
-test "iterator capture baselines use the first displaced write counters" {
-    var c: Engine = trial_engine()
-    var local = EngineLocal{
-        local: checked::LocalId.of(0),
-        name: null,
-        type: checked::TYPE_I32,
-        start: 0,
-        line: 1,
-        writes: 1,
-        indirect_writes: 2,
-        ..
-    }
-    c->push_local(local)
-    c->push_local(local)
-    let before: EngineSnapshot = c->snapshot()
-    local.writes += 1
-    c.rows.locals->put(0, local)
-    let inner: EngineSnapshot = c->snapshot()
-    local.indirect_writes += 1
-    c.rows.locals->put(0, local)
-    c->push_local(local)
-    c.rows.locals->put(2, local)
-    c->commit_trial(inner)
-    let written: List<u32> = c.rows.locals.written_slots()
-    testing::expect(written.len() == 1 && written[0] == 0)
-    testing::expect(c.rows.locals.undo.len() == 1)
-    let sibling: EngineSnapshot = c->snapshot()
-    c.rows.locals->put(1, local)
-    try c->rollback(sibling)
-    testing::expect(c.rows.locals.rows[1].writes == 1)
-    let accepted: EngineSnapshot = c->snapshot()
-    c.rows.locals->put(1, local)
-    c->commit_trial(accepted)
-    c.rows.locals->put(1, local)
-    testing::expect(c.rows.locals.undo.len() == 2)
-    try c->rollback(before)
-    testing::expect(c.rows.locals.rows.len() == 2 && c.rows.locals.rows[0].indirect_writes == 2)
-    testing::expect(c.rows.locals.rows[1].writes == 1)
-    // Slot two now belongs to a different declaration. Its first nested
-    // edit must be reversible even at a reused journal position.
-    c->push_local(local)
-    let reused: EngineSnapshot = c->snapshot()
-    c.rows.locals->edit(2).writes += 1
-    try c->rollback(reused)
-    testing::expect(c.rows.locals.rows[2].writes == local.writes)
-    c.rows.locals->put(0, local)
-    testing::expect(c.rows.locals.undo.len() == 0)
-}
-
 test "a trial sees its first type edit through an empty nested job until rollback" {
     var c: Engine = trial_engine()
     c.input.types = boxed()
-    let outer: EngineSnapshot = c->snapshot()
-    let trial: EngineSnapshot = c->snapshot()
+    let outer: JobMark = c.input.types->begin()
+    let trial: JobMark = c.input.types->begin()
     var row: TypeRow = c.input.types.row(1).clone()
     testing::expect(!row.drops)
     row.drops = true
     c.input.types->edit(1, own row)
     testing::expect(c.input.types.row(1).drops)
-    let inner: EngineSnapshot = c->snapshot()
+    let inner: JobMark = c.input.types->begin()
     testing::expect(c.input.types.row(1).drops)
-    try c->rollback(inner)
+    c.input.types->abort(inner)
     testing::expect(c.input.types.row(1).drops)
-    try c->rollback(trial)
+    c.input.types->abort(trial)
     testing::expect(!c.input.types.row(1).drops && c.input.types.journal().len() == 0)
-    try c->rollback(outer)
-}
-
-test "retrying a walk drops its committed child rows but keeps accepted edits visible to summaries" {
-    var c: Engine = trial_engine()
-    c.input.types = boxed()
-    let body: EngineSnapshot = c->snapshot()
-    let walk: EngineSnapshot = c->snapshot()
-    let child: EngineSnapshot = c->snapshot()
-    c.input.types->append(TypeRow{ name: "Temporary", src: FILE, .. })
-    testing::expect(!c.input.types.unchanged_job())
-    c.input.types->edit(1, TypeRow{ name: "First", src: FILE, .. })
-    c->commit_trial(child)
-    c.input.types->edit(1, TypeRow{ name: "Second", src: FILE, .. })
-    try c->rollback(walk)
-    testing::expect(c.input.types.unchanged_job() && c.input.types.len() == 2)
-    testing::expect(c.input.types.row(1).fields[0].name == "value")
-
-    let retry: EngineSnapshot = c->snapshot()
-    c.input.types->edit(1, TypeRow{ name: "Accepted", src: FILE, .. })
-    c->commit_trial(retry)
-    testing::expect(c.input.types.len() == 2 && !c.input.types.unchanged_job())
-    testing::expect(c.input.types.row(1).name == "Accepted")
-    try c->rollback(body)
-    testing::expect(c.input.types.row(1).fields[0].name == "value")
-}
-
-test "an abandoned interface proof restores the enclosing clone path" {
-    var c: Engine = trial_engine()
-    c.rows.clone_path->push(8)
-    let outer: EngineSnapshot = c->snapshot()
-    c.rows.clone_path->push(2)
-    let inner: EngineSnapshot = c->snapshot()
-    c.rows.clone_path->push(5)
-    c->commit_trial(inner)
-    try c->rollback(outer)
-    testing::expect(c.rows.clone_path.len() == 1 && c.rows.clone_path[0] == 8)
-}
-
-test "constant templates and written spellings follow checked row rollback" {
-    var c: Engine = trial_engine()
-    let loc = EngineTypeSite{ src: SourceRef.File{ index: 0 }, start: 6 }
-    let other = EngineTypeSite{ src: SourceRef.File{ index: 1 }, start: 6 }
-    let live: checked::ExprId = c->engine_new(checked::BOOL, checked::ExprKind.Bool{ value: true })
-    c->cache_constant_template(9, live)
-    let base: checked::Id<EngineAliasSpelling> = c->add_alias_spelling(
-        EngineAliasSpelling{ text: "Original", declaration: 2, .. },
-    )
-    c->set_body_type_spelling(loc, base)
-    c->set_constant_spelling(live, base)
-    let outer: EngineSnapshot = c->snapshot()
-    let inner: EngineSnapshot = c->snapshot()
-    let root: checked::ExprId = c->engine_new(checked::BOOL, checked::ExprKind.Bool{ value: false })
-    c->cache_constant_template(10, root)
-    var refs = List<EngineAliasReference>.new()
-    refs->push(EngineAliasReference{ text: "Alias", index: 7, constant: false })
-    let alias: checked::Id<EngineAliasSpelling> = c->add_alias_spelling(
-        EngineAliasSpelling{
-            text: "[]Alias",
-            declaration: null,
-            references: own refs,
-            repeatable: false,
-        },
-    )
-    c->set_body_type_spelling(loc, alias)
-    c->set_body_type_spelling(other, base)
-    c->set_constant_spelling(root, alias)
-    c->commit_trial(inner)
-    testing::expect(c.has_body_type_spellings() && c.body_type_spelling(loc) == alias)
-    testing::expect(c.body_type_spelling(other) == base && c.constant_spelling(root) == alias)
-    testing::expect(c.constant_template(9) == live && c.constant_template(10) == root)
-    let row: EngineAliasSpelling = c.alias_spelling_row(alias)
-    testing::expect(row.text == "[]Alias" && row.references[0].index == 7 && !row.repeatable)
-    try c->rollback(outer)
-    let next: checked::ExprId = c->engine_new(checked::BOOL, checked::ExprKind.Bool{ value: true })
-    testing::expect(next == root && c.constant_spelling(next) == null)
-    testing::expect(c.constant_template(10) == null && c.constant_template(9) == live)
-    testing::expect(c.body_type_spelling(other) == null && c.body_type_spelling(loc) == base)
-    testing::expect(c.constant_spelling(live) == base && c.rows.alias_spellings.len() == 1)
-}
-
-test "a committed inner walk still belongs to the outer growth mark" {
-    var c: Engine = trial_engine()
-    c.rows.calls->push(1)
-    let outer: EngineSnapshot = c->snapshot()
-    c.rows.calls->push(2)
-    c.rows.types->push(3)
-    let inner: EngineSnapshot = c->snapshot()
-    c.rows.reported_views->push(4)
-    c.rows.claimed->push(5)
-    c->commit_trial(inner)
-    try c->rollback(outer)
-    testing::expect(c.rows.calls.len() == 1 && c.rows.calls[0] == 1)
-    testing::expect(c.rows.types.len() == 0 && c.rows.reported_views.len() == 0)
-    testing::expect(c.rows.claimed.len() == 0)
+    c.input.types->abort(outer)
 }
 
 test "inferred aliases follow the annotation walk, not the error retry" {
     for repair in [false, true] {
         var c: Engine = trial_engine()
         c.input.types.rechecked = repair
-        let snapshot: EngineSnapshot = c->snapshot()
         let site = EngineTypeSite{ src: c.input.source_ref, start: 4 }
         let alias: checked::Id<EngineAliasSpelling> = c->add_alias_spelling(
             EngineAliasSpelling{ text: "Byte", declaration: null, .. },
@@ -185,8 +34,5 @@ test "inferred aliases follow the annotation walk, not the error retry" {
         c.input.types.inferring = false
         testing::expect(c.has_body_type_spellings() == repair)
         testing::expect((c.body_type_spelling(site) == alias) == repair)
-        try c->rollback(snapshot)
-        c.input.types.inferring = true
-        testing::expect(!c.has_body_type_spellings() && c.body_type_spelling(site) == null)
     }
 }

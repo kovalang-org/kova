@@ -147,7 +147,7 @@ class CheckDocsTest(CheckDocsFixture):
         ])
 
     def test_backticked_kebab_words_must_be_topics_or_diagnostic_codes(self):
-        self.write("src/checker/own.zig",
+        self.write("compiler/src/checker/own.kova",
                    'c.reportEdit(x.start, "own-missing", "pass ownership");\nconst s = "two-words-here";\n')
         self.write("docs/other.md", "---\nid: control-flow\n---\n")
         doc = self.write(
@@ -165,7 +165,7 @@ class CheckDocsTest(CheckDocsFixture):
         n_files, n_blocks, failures, _ = check_docs.verify_docs(fake_kova, [doc], root=self.root)
         self.assertEqual((n_files, n_blocks), (1, 1))
         self.assertEqual([f.format() for f in failures], [
-            "docs/main.md:5: `made-up` is neither a docs topic id nor a diagnostic code in src",
+            "docs/main.md:5: `made-up` is neither a docs topic id nor a diagnostic code in compiler/src",
         ])
 
     def test_c_header_block_is_written_beside_the_next_kova_block(self):

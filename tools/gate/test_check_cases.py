@@ -342,6 +342,26 @@ class CheckCases(unittest.TestCase):
         (self.case / 'internals.txt').touch()
         self.assertFalse(self.verdict(row))
 
+    def test_a_refused_case_may_report_more_errors_than_its_snapshot_never_fewer(self):
+        want = (b'3 errors', False)
+        for shown in (b'3 errors', b'7 errors'):
+            self.assertTrue(check_cases.matches(*want, 1, b'detail\n' + shown + b'\n', b''))
+        for code, shown in ((1, b'2 errors\n'), (1, b'0 errors\n'), (1, b''), (1, b'5 warnings\n'), (1, b'4 errors, 1 warning\n'),
+                            (0, b'3 errors\n'), (0, b''), (2, b'3 errors\n')):
+            with self.subTest(code=code, shown=shown):
+                self.assertFalse(check_cases.matches(*want, code, shown, b''))
+        for valid in (b'2 tests: 2 passed, 0 failed', b'2 warnings'):
+            self.assertTrue(check_cases.matches(valid, False, 0, b'', b''))
+            self.assertFalse(check_cases.matches(valid, False, 1, b'1 error\n', b''))
+
+    def test_fewer_errors_only_for_a_listed_case_with_its_two_counts(self):
+        (name, (snapshot, shown)), *_ = check_cases.FEWER_IN_CHECK.items()
+        want = (b'%d errors' % snapshot, False)
+        self.assertTrue(check_cases.matches(*want, 1, b'%d errors\n' % shown, b'', name))
+        self.assertFalse(check_cases.matches(*want, 1, b'%d errors\n' % (shown - 1), b'', name))
+        self.assertFalse(check_cases.matches(*want, 1, b'%d errors\n' % shown, b'', 'another'))
+        self.assertFalse(check_cases.matches(b'%d errors' % (snapshot + 1), False, 1, b'%d errors\n' % shown, b'', name))
+
     def test_count_before_fix_reports_and_build_only_exception(self):
         self.expected.write_bytes(b'error[c-link]\n1 error, 1 warning\n\nfix of x\n2 errors\nexit: 1\n\nrun: x\n')
         want = check_cases.expected(self.case)

@@ -200,9 +200,9 @@ class DryRun(unittest.TestCase):
         self.assertIn('  run   difftest            seeds 0..127 against the recorded results; lowered verification', lines)
         self.assertTrue(any(line.startswith('  run   core ') for line in lines))
         self.assertIn('  run   release-build       ReleaseSafe -Dverify-lowered=true kova, case runner', lines)
-        for lane in ('cases', 'cases-diagnostics'):
+        for lane in ('cases', 'cases-diagnostics', 'kova-check'):
             self.assertTrue(any(line.startswith(f'  run   {lane} ') for line in lines))
-        self.assertEqual(lines[-1], '  reused: 7 lanes passed in main cccccccccccc, 14 CPU-s of its run')
+        self.assertEqual(lines[-1], '  reused: 5 lanes passed in main cccccccccccc, 10 CPU-s of its run')
         for argv in ('main', 'full --only core'):
             self.assertFalse([line for line in outputs[argv] if 'reuse' in line], argv)
 

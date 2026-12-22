@@ -31,7 +31,8 @@ its SplitMix64>`), so an old finding replays at the commit that has that file. `
 finding as it is found, progress every 100 programs, and a summary at the end: programs, accepted,
 runs by signature, findings, the CPU time of every child (kova, cc, the tests) and the seed range covered,
 then the native declines' count and their most frequent reasons, each with its count and lowest seed.
-Exit status (`run` and `replay`): 1 for a finding; else 3 if any program was rejected with a code
+Exit status (`run` and `replay`): 1 for a finding, and for a `run` in which the checker gave up on more
+valid programs than `UNDECIDED_LIMIT` or accepted none; else 3 if any program was rejected with a code
 that is no ownership verdict (`VERDICTS`), or whose check timed out, crashed or exited other than 1:
 the program asked nothing, most often because the generator wrote a form the language doesn't have
 (a generator bug), and the summary names each code, its count and lowest seed (`SLIP` in results.tsv); else 2 if any accepted program was declined
@@ -82,7 +83,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
 
 from difftest import Random  # noqa: E402  SplitMix64: the seed-to-source mapping needs no Python RNG
-from driver import OWNERSHIP  # noqa: E402
+from driver import OWNERSHIP, UNDECIDED, too_many_undecided  # noqa: E402
 from kova_output import ERROR_LEFT_TEST, PANIC, blockers, diagnostic_codes  # noqa: E402
 from process_group import signal_group  # noqa: E402
 from no_core_dumps import no_core_dumps  # noqa: E402
@@ -99,6 +100,12 @@ FILE = "p.test.kova"
 # findings name this
 STAMP = hashlib.sha256(Path(__file__).read_bytes() + inspect.getsource(Random).encode()).hexdigest()[:12]
 TIMEOUT = 60
+# The share of the valid programs that the checker may give up on. Measured: 3 of 585 (0.5 %), seeds 0..1793, 2026-12-22. A chunk
+# has a few hundred of them, so a few more can be chance.
+UNDECIDED_LIMIT = 0.02
+# Codes that an ownership error brings: a name whose only assignment is refused has no value (only beside an ownership code), and
+# a field read after its `match` ended is a field of an enum (alone too).
+ALSO = {"unassigned": False, "enum-field": True}
 LONG = "a text long enough that it lives on the heap"
 LEAD = 50  # in 100: a block that binds something starts with a same-call alias of it (`Gen.block`)
 
@@ -1281,11 +1288,15 @@ def check_and_run(kova, pkg, env, text, tasks):
     return Outcome("accept", "", sig, False, out, log, blocker)
 
 
-def slips(o):
+def slips(o, violating):
     """The codes of a rejection that aren't ownership verdicts (`VERDICTS`), a check that timed
     out, crashed or exited other than 1 included: the program, not the rule it asks about, is wrong (a form the
-    language removed, a name or type the generator got wrong), so it is a generator bug, never a pass."""
-    return [] if o.verdict != "reject" else [c for c in o.codes.split(",") if c not in VERDICTS]
+    language removed, a name or type the generator got wrong), so it is a generator bug, never a pass. What the checker
+    can't decide, it refuses: no bug of the generator, and for a valid program one more `STRICT?`. `ALSO` says which other
+    codes come of an ownership error; a valid program has none, so there they are slips."""
+    codes = o.codes.split(",") if o.verdict == "reject" else []
+    also = {c for c, alone in ALSO.items() if violating and (alone or not VERDICTS.isdisjoint(codes))}
+    return [c for c in codes if c not in VERDICTS and c != UNDECIDED and c not in also]
 
 
 def minimise(prog, still):
@@ -1434,7 +1445,7 @@ def cmd_run(a):
             seed, prog, o = fuzz_one(kova, scratch, seed)
             model = "valid" if prog.violations == 0 else "violating"
             cls = ("FINDING" if o.finding else "UNSUPPORTED" if o.run == "unsupported" else
-                   "SLIP" if slips(o) else "ok" if o.verdict == "accept" or model != "valid" else "STRICT?")
+                   "SLIP" if slips(o, prog.violations != 0) else "ok" if o.verdict == "accept" or model != "valid" else "STRICT?")
             with lock:
                 done.append(seed)
                 rows.append((seed, model, o.verdict, o.codes, o.run, cls, o.blocker))
@@ -1485,7 +1496,7 @@ def cmd_run(a):
     for r in rows:
         if r[5] == "SLIP":
             for code in r[3].split(","):
-                if code not in VERDICTS:
+                if code not in VERDICTS and code != UNDECIDED:
                     slipped.setdefault(code, [0, r[0]])[0] += 1
     if slipped:
         top = sorted(slipped.items(), key=lambda kv: (-kv[1][0], kv[1][1]))
@@ -1500,11 +1511,18 @@ def cmd_run(a):
               + (f", the top {DECLINES_SHOWN} below" if len(declines) > DECLINES_SHOWN else ""), flush=True)
         for reason, (n, seed) in sorted(declines.items(), key=lambda kv: (-kv[1][0], kv[1][1]))[:DECLINES_SHOWN]:
             print(f"fuzz: declined {n} (seed {seed}): {reason}", flush=True)
+    valid = [r for r in rows if r[1] == "valid"]
+    undecided = [r[0] for r in valid if r[2] == "reject" and UNDECIDED in r[3].split(",")]
+    print(f"fuzz: given up as {UNDECIDED}: {len(undecided)} of {len(valid)} valid programs"
+          + (f" (first seed {undecided[0]})" if undecided else ""), flush=True)
+    failed = too_many_undecided(len(undecided), len(valid), sum(r[2] == "accept" for r in valid), UNDECIDED_LIMIT)
+    if failed:
+        print(f"fuzz: FAILED: {failed}", flush=True)
     if done:
         print(f"fuzz: the next run starts at --start {hi + 1}", flush=True)
     for seed, sig, d in sorted(findings):
         print(f"  seed {seed}: {sig}: {d}")
-    return 1 if findings else 3 if slipped else 2 if runs.get("unsupported") else 0
+    return 1 if findings or failed else 3 if slipped else 2 if runs.get("unsupported") else 0
 
 
 def cmd_replay(a):
@@ -1519,7 +1537,7 @@ def cmd_replay(a):
         print(o.check_out)
         print(o.run_out)
         print(f"seed {a.seed}: {o.verdict} {o.codes} {o.run}{' FINDING' if o.finding else ''}")
-        if slip := slips(o):
+        if slip := slips(o, prog.violations != 0):
             print(f"seed {a.seed}: no verdict: rejected with {', '.join(slip)}, no ownership rule (a generator bug, "
                   "or a check that timed out or crashed)")
         if o.finding and a.out:
