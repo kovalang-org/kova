@@ -62,6 +62,14 @@ del env['KOVA_CRASH']
 child = subprocess.run([kova, 'check', scratch / 'package'], cwd=scratch, env=env, text=True, capture_output=True, timeout=60)
 assert child.returncode == 0, child.stderr
 
+# Nor does a link it was run by that names another program before its own start-up code runs.
+link = scratch / 'relinked'
+link.symlink_to(Path(kova).resolve())
+child = subprocess.run([link, 'check', scratch / 'package'], cwd=scratch, env=dict(env, KOVA_RELINK=str(link)), text=True,
+                       capture_output=True, timeout=60)
+assert child.returncode == 0 and link.samefile('/bin/sh'), child.stderr
+link.unlink()
+
 # Each ends by the signal it would have without the line, which its parent sees.
 address = r'at address 0x[0-9a-f]+\n'
 trap = signal.SIGTRAP if os.uname().machine in ('arm64', 'aarch64') else signal.SIGILL

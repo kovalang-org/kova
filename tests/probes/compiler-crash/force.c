@@ -112,6 +112,9 @@ __attribute__((constructor)) static void start(void) {
     kind = getenv("KOVA_CRASH");
     unsetenv("LD_PRELOAD");
     unsetenv("DYLD_INSERT_LIBRARIES");
+    // An update of the compiler just as it starts: the link it was run by names another program.
+    const char *link = getenv("KOVA_RELINK");
+    if (link != NULL && (unlink(link) != 0 || symlink("/bin/sh", link) != 0)) _exit(94);
     if (kind == NULL || !strcmp(kind, "panic")) return;
     main_thread = pthread_self();
     struct sigaction on;

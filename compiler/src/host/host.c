@@ -35,13 +35,20 @@
 #include <sys/syscall.h>
 #define KOVA_HOST_FD_DIR "/proc/self/fd"
 #else
-#include <mach-o/dyld.h>
+#include <mach-o/loader.h>
 #include <sys/mount.h>
 #include <sys/sysctl.h>
 #include <sys/proc_info.h>
 #include <sys/event.h>
 #define KOVA_HOST_FD_DIR "/dev/fd"
 extern int proc_pidinfo(int pid, int flavor, uint64_t arg, void *buffer, int size);
+extern int proc_pidpath(int pid, void *buffer, uint32_t size);
+
+// The kernel's path of the file this process runs. Not `_NSGetExecutablePath`: that names the
+// link it was run by, which an update moves to another version.
+static bool kova_host_own_path(char path[PROC_PIDPATHINFO_MAXSIZE]) {
+    return proc_pidpath(getpid(), path, PROC_PIDPATHINFO_MAXSIZE) > 0;
+}
 #endif
 
 extern char **environ;
@@ -201,11 +208,9 @@ __attribute__((constructor)) static void kova_host_capture(int argc, char **argv
     kova_host_launch.mask = mask;
     kova_host_launch.status = 1;
 #ifndef __linux__
-    char raw[PATH_MAX];
-    uint32_t len = sizeof raw;
-    char real[PATH_MAX];
-    if (_NSGetExecutablePath(raw, &len) != 0 || realpath(raw, real) == NULL) return;
-    kova_host_launch.exe = strdup(real);
+    char path[PROC_PIDPATHINFO_MAXSIZE];
+    if (!kova_host_own_path(path)) return;
+    kova_host_launch.exe = strdup(path);
     if (kova_host_launch.exe == NULL) return;
 #endif
     kova_host_launch.status = 2;
@@ -262,18 +267,16 @@ void kova_host_compiler_slot(uint8_t *out) {
 }
 
 // Linux: the file this process runs, even if its path names another since. macOS has no such
-// name: its real path as it started.
+// name: that file's path as it started.
 size_t kova_host_self(uint8_t *out, size_t out_len) {
 #ifdef __linux__
     const char *exe = "/proc/self/exe";
 #else
     const char *exe = kova_host_launch.exe;
-    char real[PATH_MAX];
+    char path[PROC_PIDPATHINFO_MAXSIZE];
     if (exe == NULL) {
-        char raw[PATH_MAX];
-        uint32_t len = sizeof raw;
-        exe = _NSGetExecutablePath(raw, &len) == 0 ? realpath(raw, real) : NULL;
-        if (exe == NULL) return 0;
+        if (!kova_host_own_path(path)) return 0;
+        exe = path;
     }
 #endif
     const size_t n = strlen(exe);
@@ -533,9 +536,8 @@ static int32_t kova_host_start_guard(void) {
     int32_t result = -1;
     posix_spawn_file_actions_t actions;
     posix_spawnattr_t attr;
-    char raw[PATH_MAX], exe[PATH_MAX];
-    uint32_t len = sizeof raw;
-    if (fcntl(fds[1], F_SETNOSIGPIPE, 1) != 0 || _NSGetExecutablePath(raw, &len) != 0 || realpath(raw, exe) == NULL ||
+    char exe[PROC_PIDPATHINFO_MAXSIZE];
+    if (fcntl(fds[1], F_SETNOSIGPIPE, 1) != 0 || !kova_host_own_path(exe) ||
         posix_spawn_file_actions_init(&actions) != 0) {
         close(fds[0]);
         close(fds[1]);
