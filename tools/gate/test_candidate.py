@@ -35,13 +35,10 @@ class Candidate(unittest.TestCase):
         self.assertEqual(set(batch.available_lanes('full')), CANDIDATE | other)
         self.assertFalse(CANDIDATE & other)
 
-    def test_only_arm_stages_the_native_table_fixture(self):
+    def test_only_arm_builds_the_native_table_fixture(self):
         for host in ('linux-x86_64', 'linux-arm64', 'macos-arm64'):
-            with (self.subTest(host=host), TemporaryDirectory() as tmp,
-                  patch.object(batch.target_cases(), 'host_target', return_value=host)):
-                target = Path(tmp) / 'kova'
-                batch.link_reference_tools(target, Path(tmp) / 'prefix')
-                self.assertEqual(target.with_name('c-table-fixture').is_symlink(), host != 'linux-x86_64')
+            with self.subTest(host=host), patch.object(batch.target_cases(), 'host_target', return_value=host):
+                self.assertEqual(batch.table_fixture(), () if host == 'linux-x86_64' else ('c-table-fixture',))
 
     def test_whole_main_waits_for_zig_builds_only_where_it_uses_them(self):
         cfg = dict(batch.development_roles('main', None), tier='main', base='base',
@@ -287,8 +284,10 @@ class Candidate(unittest.TestCase):
         self.enterContext(patch.object(batch.target_cases(), 'host_target', return_value='linux-x86_64'))
 
         def which(name, **_):
-            if not fixtures:
-                self.assertNotIn(name, ('zig', 'go'))
+            if shard != 'checks':  # it builds the Zig unit tests
+                self.assertNotEqual(name, 'zig')
+                if shard != 'suites':  # it runs the TLS suites
+                    self.assertNotEqual(name, 'go')
             return '/bin/' + name
 
         schedule = batch.dispatch
@@ -296,12 +295,13 @@ class Candidate(unittest.TestCase):
         def dispatch(g, jobs, needs, stops):
             binary = g.candidate
             self.assertTrue(binary.with_name('kova-runtime').samefile(runtime))
-            if fixtures:
-                self.assertTrue(binary.with_name('cases').samefile(g.prefix / 'bin/cases'))
-                self.assertIn({'checks': 'python-tests', 'probes': 'native-probes', 'suites': 'core'}[shard], jobs)
-            else:
-                self.assertFalse(g.prefix.exists())
-                self.assertEqual(set(binary.parent.iterdir()), {binary, binary.with_name('kova-runtime')})
+            staged = {'kova', 'kova-runtime'} | ({'kova-threads'} if shard == 'probes' else set())
+            self.assertEqual({path.name for path in binary.parent.iterdir()}, staged)
+            self.assertEqual(g.prefix.exists(), fixtures)
+            if expected := {'checks': {'debug-units', 'python-tests', 'kova-check', 'test-slow'},
+                            'probes': {'native-probes', 'difftest', 'c-table-parity'},
+                            'suites': {'core', 'check-docs'}}.get(shard):
+                self.assertEqual(set(jobs), expected)
             if shard == 'package':
                 self.assertEqual(set(jobs), {'compiler-package'})
                 self.assertEqual(g.reference, installs / 'zig-reference')
@@ -333,7 +333,7 @@ class Candidate(unittest.TestCase):
                     batch.verify_switch.bind_driver(binary, runtime)
                     batch.verify_switch.bind_driver(binary.with_name('kova-threads'), runtime, 'driver-threads')
                 (bootstrap / 'builder.txt').write_text('seed')
-                fixtures = shard in ('checks', 'probes', 'suites')
+                fixtures = shard == 'suites'  # core's LLVM oracle
                 if fixtures:
                     for name in ('kova', 'cases'):
                         executable(installs / 'fixtures/bin' / name, name, 0)
