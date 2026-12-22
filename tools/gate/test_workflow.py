@@ -522,6 +522,13 @@ class Permissions(unittest.TestCase):
             self.assertTrue(name.startswith('release-') and name not in shared, name)
             self.assertIn(f"'{name}'", build)
 
+    def test_a_platform_without_an_archive_stops_the_release_but_no_other_check(self):
+        release = (WORKFLOWS / 'release.yml').read_text()
+        check, publish = release.split('\n  check:\n')[1].split('\n  publish:\n')
+        self.assertIn("    if: ${{ !cancelled() && needs.build.result != 'skipped' }}\n", check)
+        # No status function here: a job it needs, or one those need, that didn't succeed skips it.
+        self.assertTrue(publish.startswith('    needs: [version, tests, check]\n    if: ${{ !inputs.archives_only }}\n'))
+
     def test_release_reports_are_kept_separately_from_published_archives(self):
         release = (WORKFLOWS / 'release.yml').read_text()
         check, publish = release.split('\n  check:\n')[1].split('\n  publish:\n')
