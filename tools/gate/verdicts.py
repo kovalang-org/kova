@@ -417,9 +417,3 @@ def pack_diff(lines, rows, summary):
     if not hosted or not written:
         failures.append('std pack diff: expected hits in both image forms')
     return failures
-
-
-def check(lines, count, failed=0):
-    """The all-case `kova check` sweep, over every case or a `--filter` of them."""
-    return require(lines, rf'check cases: {count}(?: of \d+)? cases?(?: \(filter: .*\))?, {failed} failed',
-                   candidates='check cases:')

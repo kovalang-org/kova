@@ -235,16 +235,12 @@ class Verdicts(unittest.TestCase):
             timings.write_text(header + ''.join(bad))
             self.assertTrue(verdicts.probe_receipts(lines, timings, names))
 
-    def test_unittest_and_check_sweep(self):
+    def test_unittest(self):
         self.assertIsNone(verdicts.unittest(['Ran 56 tests in 0.4s', 'OK']))
         self.assertIsNone(verdicts.unittest(['Ran 3 tests in 0.1s', 'OK (skipped=1)']))
         for lines in (['Ran 0 tests in 0.0s', 'OK'], ['Ran 3 tests in 0.1s', 'FAILED (failures=1)'], ['OK']):
             self.assertIsNotNone(verdicts.unittest(lines), lines)
         self.assertTrue(all(verdicts.SUMMARY.match(line) for line in ('Ran 3 tests in 0.1s', 'OK', 'FAILED (errors=1)')))
-        self.assertIsNone(verdicts.check(['check cases: 800 cases, 0 failed'], 800))
-        self.assertIsNone(verdicts.check(['check cases: 6 of 800 cases (filter: hello), 0 failed'], 6))
-        self.assertIsNotNone(verdicts.check(['check cases: 800 cases, 1 failed'], 800))
-        self.assertIsNotNone(verdicts.check(['cases: 800 cases, 0 failed'], 800))
 
     def test_a_folders_modules_run_side_by_side_as_one_unittest_run(self):
         def run(folder):
@@ -592,6 +588,21 @@ class Receipts(unittest.TestCase):
                 self.assertEqual(bool(errors), status == 'fail' or rc == 2)
                 self.assertEqual(invoke.call_args.args[2][5:7], ['--mode=written-static', '--target=linux-arm64'])
                 validate.assert_called_once_with(report, paths, step.summary, 'written-static', 'linux-arm64')
+
+    def test_mac_pack_pass_gives_the_zig_runner_only_flags_it_knows(self):
+        from batch import CASE_JOBS, std_case_pass
+        ratchet = self.root / 'tests/targets/macos-arm64.txt'
+        ratchet.parent.mkdir(parents=True)
+        ratchet.write_text('example\n')
+        g = self.pack_driver()
+        g.root, g.config = self.root, {}
+        report = g.artifacts / 'std-pack/cases.jsonl'
+        report.write_text(json.dumps({'case': 'example', 'class': 'eligible', 'status': 'pass'}) + '\n')
+        with (patch.object(target_cases(), 'host_target', return_value='macos-arm64'),
+              patch.object(g, 'run', return_value=Step('std-pack', 'run', 0, 1, 1, [])) as invoke):
+            self.assertFalse(std_case_pass(g, g.prefix, {'example': self.root}, 'std-pack', 'run'))
+        self.assertEqual(invoke.call_args.args[2], [g.prefix / 'bin/cases', g.prefix / 'bin/kova', self.root / 'tests/cases',
+                                                    f'--jobs={CASE_JOBS}', f'--report={report}'])
 
     def test_pack_diff_rejects_unexplained_not_run_even_with_real_hits(self):
         g = self.driver()

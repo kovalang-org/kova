@@ -267,6 +267,21 @@ class WrittenCases(unittest.TestCase):
         self.assertEqual(row['first_blocker'], 'error[target-limit]: unsupported')
         self.assertIn('missing', message)
 
+    def test_a_threads_only_target_expects_no_io_note(self):
+        note = b'note[threaded-io]: a blocking call\n  main.kova:1:1\n'
+        output = b'1 test: 1 passed, 0 failed\n'
+        (self.case / 'io-note.txt').touch()
+        (self.case / 'expected.txt').write_bytes(note + output + b'exit: 0\n')
+        for target, shown in [('linux-arm64', note + output), ('macos-arm64', output)]:
+            for actual, status in [(shown, 'pass'), (output if shown != output else note + output, 'fail')]:
+                with (self.subTest(target=target, status=status), TemporaryDirectory() as work,
+                      patch.object(written.case_files, 'HOST', target),
+                      patch('case_program.command', return_value=(0, actual, b''))):
+                    row, actions, message = written.run('kova', self.case, Path(work), self.root, target)
+                    self.assertEqual(row['status'], status, message)
+                    if status == 'pass':
+                        written.validate(self.case, row, False, [check_cases.action_key(a) for a in actions], target)
+
     def test_cross_target_uses_relay(self):
         self.fixture(('main', 'exit: 0\n'))
 

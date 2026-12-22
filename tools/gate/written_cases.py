@@ -1,4 +1,4 @@
-"""Linux written-static pass: build each eligible run, then execute the file it produced."""
+"""Written-static pass: build each eligible run, then execute the file it produced."""
 
 from collections import Counter
 from functools import cached_property
@@ -256,6 +256,14 @@ class Written(run_cases.Case):
             counts['failed'] -= 1
 
 
+def oracle(case, target=None):
+    text = case_files.snapshot(case)
+    if (target or case_files.HOST).startswith('macos-') and (case / 'io-note.txt').is_file():
+        # A threads-only target never announces a choice of I/O backend.
+        text = snapshot.without_io_notes(text)
+    return snapshot.runtime_snapshot(text)
+
+
 def detail(status='not-run'):
     return dict(status=status, actions=dict(passed=0, declined=0, failed=0, skipped=0, musl=0, glibc_linked=0))
 
@@ -272,7 +280,7 @@ def run(kova, case, work, shared, target=None, native_notice=None, *, verify_low
     if reason := case_files.missing(case, tmp, cc, target or case_files.HOST):
         return row, actions, f'skip {case.name}: {reason}, which its `needs.txt` names; expected.txt kept'
     try:
-        text = snapshot.runtime_snapshot(case_files.snapshot(case))
+        text = oracle(case, target)
         tests = list(target_tests(case, text, target == case_files.HOST)) if target else []
         if tests or b'\nrun: ' in text or (target and has_hosts(case, text)):
             env = case_files.environment(case, tmp, cc)
@@ -327,7 +335,7 @@ def system_link(case):
 
 
 def validate(case, row, skipped, actions, target=None, *, verify_lowered=False):
-    text = b'' if skipped else snapshot.runtime_snapshot(case_files.snapshot(case))
+    text = b'' if skipped else oracle(case, target)
     native = target == case_files.HOST
     expected = list(runs(text, program.lines(case / 'runs.txt'), native))
     active = [('run', line) for line, _, _, wanted in expected if wanted is not None]
