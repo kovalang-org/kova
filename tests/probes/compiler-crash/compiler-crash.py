@@ -45,7 +45,8 @@ def ended(kind, child, status, said):
 # Each ends by the signal it would have without the line, which its parent sees.
 address = r'at address 0x[0-9a-f]+\n'
 trap = signal.SIGTRAP if os.uname().machine in ('arm64', 'aarch64') else signal.SIGILL
-trapped = r'Trap\n' if trap == signal.SIGTRAP else 'Illegal instruction ' + address
+# macOS gives a trap no address; Linux does on both processors.
+trapped = r'Trap\n' if mac else ('Trap ' if trap == signal.SIGTRAP else 'Illegal instruction ') + address
 overflow = r'(?:Segmentation fault|Bus error) ' + address + r'panic: stack overflow [^\n]*\n(?:  [^\n]*\n)*'
 for kind, status, said in [
         ('access', signal.SIGSEGV, 'Segmentation fault at address 0x10\n'),
