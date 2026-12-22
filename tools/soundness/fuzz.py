@@ -1144,13 +1144,18 @@ class Gen:
                     p = self.pick_place(kind)
                     if not p or p[1] & seen:
                         continue
-                given.append((p[1], True))
                 call = f"work_mut_{kind}(sink, mut {p[0]})"
                 if kind == "e" and self.chance(50):
                     y = self.pick_source("s", fresh_ok=False)
                     if not y:
                         continue
+                    # The text is read by a task too: it may meet this one's place or an earlier task's.
+                    written = p[1].union(*(g[0] for g in given if g[1]))
+                    if written & y[1] and not self.violate(50):
+                        continue
+                    given.append((y[1], False))
                     call = f"{p[0]}->reset_with({y[0]})"
+                given.append((p[1], True))
             else:
                 y = self.pick_source(kind, fresh_ok=False)
                 if not y:
