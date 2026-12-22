@@ -22,7 +22,7 @@ class Action:
     cwd: Path
     argv: tuple[str, ...]
     stdout: bytes | re.Pattern[bytes] | None
-    stderr: bytes = b''
+    stderr: bytes | re.Pattern[bytes] = b''
     status: int = 0
     stdin: bytes | None = None
     env: tuple[tuple[str, str], ...] = ()
@@ -57,10 +57,13 @@ def observe(result, options):
                 raise AssertionError(f'unexpected stdout sink: {result.args}')
         elif want and isinstance(want.stdout, re.Pattern) and want.stdout.fullmatch(stdout):
             stdout = want.stdout
+        stderr = result.stderr
+        if want and isinstance(want.stderr, re.Pattern) and want.stderr.fullmatch(stderr):
+            stderr = want.stderr
         env = options.get('env') or {}
         selected = tuple((key, env.get(key)) for key, _ in want.env) if want else ()
         seen.append(Action(Path(options['cwd']), tuple(map(str, result.args)), stdout,
-                           result.stderr, result.returncode, options.get('input'), selected))
+                           stderr, result.returncode, options.get('input'), selected))
         if on_command:
             on_command(seen[-1])
 
@@ -167,8 +170,46 @@ ITERATION_DIGEST = '7011ac8220d2d89be893efd8d04c66d84e2586bd78b529872af27da6f273
 ITERATION_RECEIPT = f'core casebook: iteration source={ITERATION_DIGEST} commands=238 native+LLVM'
 
 
+# core_computed.py's programs: how many results and panics each checks, and a digest of its source, operands and
+# expected results. A change to a generator must be reviewed against the rules it cites, then pinned here.
+COMPUTED = {
+    'scalar': {
+        'integers': (92746, 144, '00793504ab6c9b3a4490c2c71ea60d5d05ae9168f56b6e7ada3cd14d252da34a'),
+    },
+    'numeric': {
+        'floats': (54983, 16, '984a58ca59aa5ab2e4cbfd793684e2f051aa56c2f7a4784bddee94b6de0879f3'),
+        'conversions': (7306, 39, '3f82dfb7bbea56c346685689291b768288f2beb817197673243d59251b3adbd2'),
+        'display': (1881, 0, '829726749b9f76cc666fb1353446b6dd7c0c843b55ca2c846f45d455f061ea6e'),
+    },
+    'layout': {
+        'carried': (96, 0, '5c59de34ac4965d86e36079b805792c1690e841a2e6685defe3fc8d8db12d193'),
+        'c_layouts': (30, 0, 'b48ea10084f0f3e74ae50328d157a17286353c733571d4a2b4a7df6ee40e7282'),
+    },
+    'places': {
+        'places': (240, 0, '1a4786b07229c1ab8d954fa230e93c122c299428b850ee81409a4cbc2a1fb6cd'),
+    },
+    'ownership': {
+        'owners': (540, 0, 'ce119b6dfef26ee787d50bc7baa01ba60140564288ddfd55abf951ff1cf206f3'),
+    },
+}
+
+
+def computed_receipt(section, program):
+    results, panics, digest = COMPUTED[section][program.name]
+    if (len(program.launches[0].labels), len(program.launches) - 1, program.digest()) != (results, panics, digest):
+        raise AssertionError(f'changed computed program {program.name}: {program.digest()}')
+    return computed_line(section, program.name)
+
+
+def computed_line(section, name):
+    results, panics, digest = COMPUTED[section][name]
+    return f'core casebook: {section} computed {name}={digest} results={results} panics={panics} native+LLVM'
+
+
 def receipts():
-    return [*scale_receipts(), ITERATION_RECEIPT, WORKLOADS_RECEIPT, COLLECTIONS_RECEIPT]
+    computed = [computed_line(section, name) for section, programs in COMPUTED.items() for name in programs]
+    return [*scale_receipts(), ITERATION_RECEIPT, WORKLOADS_RECEIPT, COLLECTIONS_RECEIPT,
+            SCALAR_RECEIPT, NUMERIC_RECEIPT, LAYOUT_RECEIPT, PLACES_RECEIPT, *computed]
 
 
 # One-based test positions from the fixtures' `panics` declarations. These
@@ -176,7 +217,9 @@ def receipts():
 PANICS = {
     'dev_core_empty_array_cleanup': (2,), 'native_owning_ingest': (2,),
     'dev_core_ingest_edges': (4, 5, 6), 'dev_core_chunk_fault': (1,),
-    'heaps_nan': (1, 2, 3, 4, 5, 6, 7),
+    'heaps_nan': (1, 2, 3, 4, 5, 6, 7), 'dev_core_numeric': (4, 5, 6),
+    'core_f32_numeric': (4,), 'dev_core_interface_reader': (2, 3),
+    'borrowed_result_argument': (2, 5, 6, 7),
 }
 
 
@@ -207,6 +250,7 @@ class Images:
         self.section = section
         self.sources = {}
         self.empty_dirs = set()
+        self.extra = set()
 
     def check_sources(self, root, expected):
         manifest = {str(p.relative_to(root)): digest for p, digest in self.sources.items()}
@@ -232,6 +276,8 @@ class Images:
         output, status = test_snapshot(source)
         rows = re.findall(rb'^(?:pass|FAIL)  .*$', output, re.M)
         results = [row.split()[0].lower().decode() for row in rows]
+        for i in PANICS.get(source.name, ()):
+            results[i - 1] = 'expected_panic'
         if index:
             row = rows[index - 1]
             flags = (*flags, '--internal-test=' + row.decode().split('"')[1])
@@ -254,6 +300,50 @@ class Images:
             self.actions.append(action)
             if directory == cwd:
                 self.reports[action] = (target, 'tests', results)
+
+    @staticmethod
+    def name(source):
+        return program_name(source) if (source / 'kova.toml').is_file() else 'main'
+
+    def pairs(self, rows):
+        """Programs that check themselves and exit silently, under the checking heap and the address sanitizer."""
+        for source, tier in rows:
+            for mode, suffix in (('--internal-checked-heap', 'heap'), ('--sanitize', 'asan')):
+                case = source.name.removeprefix('dev_core_')
+                self.program(source, source, self.out / f'{tier}-{case}-{suffix}', self.name(source),
+                             (*(('--release',) if tier == 'release' else ()), mode), repeat=True)
+
+    def matrix(self, root, rows):
+        """Test images in both tiers, under the checking heap and the address sanitizer."""
+        for case, _ in rows:
+            source = root / case
+            for tier in ((), ('--release',)):
+                for mode in ('--internal-checked-heap', '--sanitize'):
+                    flags = (*tier, mode)
+                    self.tests(source, source, flags, self.out, self.out / f'{source.name}{"".join(flags)}-llvm')
+
+    def run(self, source, cwd, mode):
+        arg, banner = self.fixture(source, source)
+        action = Action(cwd, (self.native, 'run', '--internal-verify-lowered', mode, str(arg)), b'', banner)
+        self.reports[action] = (source, 'run', None)
+        self.actions.append(action)
+
+    def program(self, source, target, cwd, name, flags=(), stdout=b'', stderr=b'', status=0, *,
+                native_only=False, repeat=False, llvm_stderr=None):
+        """Build and run natively, then from the LLVM route. `repeat` when the native program also runs again beside it."""
+        arg, banner = self.fixture(source, target)
+        args = ('--out-dir=.', *flags, str(arg))
+        output = f'{name}\n'.encode()
+        native = Action(cwd, (self.native, 'build', '--internal-verify-lowered', *args), output, banner)
+        self.reports[native] = (target, 'build', None)
+        launch = Action(cwd, (str(cwd / name),), stdout, stderr, status)
+        self.actions.extend((native, launch))
+        if not native_only:
+            llvm = self.out / (cwd.name + '-llvm')
+            self.actions.append(Action(llvm, (self.llvm, '--internal-llvm', *args), output, banner))
+            if repeat:
+                self.actions.append(launch)
+            self.actions.append(Action(llvm, (str(llvm / name),), stdout, stderr if llvm_stderr is None else llvm_stderr, status))
 
     def observe(self, action):
         if action not in self.reports:
@@ -283,13 +373,15 @@ class Images:
         for copy, digest in self.copies.items():
             if tree_digest(copy) != digest:
                 raise AssertionError(f'changed {self.section} copy: {copy}')
-        files = set(self.seen)
+        files = self.seen | self.extra
         caches = {self.out / 'cache'}
         for action in self.actions:
-            if action.argv[0] == self.llvm:
+            if action.argv[1:2] and action.argv[1].startswith('--internal-llvm'):  # The same binary may be both sides.
                 files.add(action.cwd / '-core.ll')
+                if '--sanitize' in action.argv:
+                    files.add(action.cwd / 'link-names')
                 caches.add(action.cwd / 'llvm-cache')
-            elif action.argv[0] != self.native:
+            elif action.argv[0] not in (self.native, 'prlimit'):  # A limited launch names its program itself.
                 files.add(Path(action.argv[0]))
             if action.cwd.parent == self.out / 'iteration-heap':
                 caches.add(action.cwd / 'cache')
@@ -522,11 +614,11 @@ class Collections(Images):
                  b'  main.kova:143:33 in assemble_tree (try)\n  main.kova:132:24 in main (try)\n')
         tree = cases / 'native/dev_core_recursive_tree'
         cwd = out / 'collections-native-dev_core_recursive_tree'
-        self.build(tree, cwd / 'source' / tree.name, cwd, 'main', heap, stderr=trace, status=1)
+        self.program(tree, cwd / 'source' / tree.name, cwd, 'main', (heap,), stderr=trace, status=1)
         for name, score in [('map', b'25154809613445\n'), ('lru', b'16659292320711\n'),
                             ('trees', b'68332206\n'), ('set', b'')]:
             cwd = out / f'collections-bench-{name}-kova'
-            self.build(root / f'bench/{name}/kova', cwd / 'source/kova', cwd, name, heap, score)
+            self.program(root / f'bench/{name}/kova', cwd / 'source/kova', cwd, name, (heap,), score)
 
         view = cases / 'collections/map_optional_record_view'
         self.tests(view, view, ('--release', heap), out)
@@ -537,7 +629,7 @@ class Collections(Images):
         for source in (cases / 'expressions/dev_core_key_recipes', cases / 'control-flow/dev_core_match_string'):
             self.tests(source, out / source.name, (heap,), out / source.name)
         bench = root / 'bench/set/kova'
-        self.build(bench, bench, out / 'set', 'set', heap, native_only=True)
+        self.program(bench, bench, out / 'set', 'set', (heap,), native_only=True)
         members = fixtures / 'written_key_members'
         self.empty_dirs.add(out / members.name)  # Only the sibling LLVM directory gets a binary.
         self.run(members, out, heap)
@@ -554,28 +646,159 @@ class Collections(Images):
             self.tests(fixtures / dest.name, dest, ('--release', mode), dest)
         views = cases / 'native/dev_core_map_views'
         for mode, suffix in ((asan, 'asan'), (heap, 'heap')):
-            self.build(views, views, out / f'dev-map_views-{suffix}', 'main', mode, repeat=True)
+            self.program(views, views, out / f'dev-map_views-{suffix}', 'main', (mode,), repeat=True)
 
         self.check_sources(root, COLLECTIONS_DIGEST)
 
-    def run(self, source, cwd, mode):
-        arg, banner = self.fixture(source, source)
-        action = Action(cwd, (self.native, 'run', '--internal-verify-lowered', mode, str(arg)), b'', banner)
-        self.reports[action] = (source, 'run', None)
-        self.actions.append(action)
 
-    def build(self, source, target, cwd, name, mode, stdout=b'', stderr=b'', status=0, *,
-              native_only=False, repeat=False):
-        arg, banner = self.fixture(source, target)
-        args = ('--out-dir=.', mode, str(arg))
-        output = f'{name}\n'.encode()
-        native = Action(cwd, (self.native, 'build', '--internal-verify-lowered', *args), output, banner)
-        self.reports[native] = (target, 'build', None)
-        launch = Action(cwd, (str(cwd / name),), stdout, stderr, status)
-        self.actions.extend((native, launch))
-        if not native_only:
-            llvm = self.out / (cwd.name + '-llvm')
-            self.actions.append(Action(llvm, (self.llvm, '--internal-llvm', *args), output, banner))
-            if repeat:
-                self.actions.append(launch)
-            self.actions.append(Action(llvm, (str(llvm / name),), stdout, stderr, status))
+
+# A development panic's frames come from the native PC table, which LLVM's code has no rows in.
+FRAMES = rb'(?: +(?:in [^\n]*|\xe2\x80\xa6 \d+ frames?(?: in std)?)\n)*'
+
+
+def panics(source, tier):
+    """The written stderr of a program that panics, and what the LLVM route must print of it."""
+    run = b'\nrun: --release main\n' if tier == 'release' else b'\nrun: main\n'
+    snapshot = (source / 'expected.txt').read_bytes().replace(b'\nrun: .\n', b'\nrun: main\n')
+    lines = snapshot.split(run)[1].split(b'exit: 134')[0].splitlines(keepends=True)
+    if lines[0] != b'stderr:\n' or not all(line.startswith(b'| ') for line in lines[1:]):
+        raise AssertionError(f'expected a panic in {source}')
+    text = b''.join(line[2:] for line in lines[1:])
+    first, _, _ = text.partition(b'\n')
+    return text, re.compile(re.escape(first + b'\n') + FRAMES)
+
+
+# Reviewed line by line against docs/types.md: each program checks its own answers, or ends at the one check its input
+# fails. The computed programs cover the same operations over many more operands.
+SCALAR_DIGEST = '4c5231ac843aec01a62a4f9568aa176782519b21348b6aec8492365a22fd63f4'
+SCALAR_RECEIPT = f'core casebook: scalar source={SCALAR_DIGEST} commands=71 native+LLVM'
+SCALAR_STATUS = {'scalar': 0, 'gap': 6, 'float_remainder_gap': 0, 'pass': 0, 'overflow': -6, 'float_narrow': -6, 'bounds': -6}
+
+
+class Scalar(Images):
+    def __init__(self, kova, out, root):
+        super().__init__('scalar', kova, out)
+        cases = root / 'tests/cases/native'
+        source, cwd = cases / 'dev_core_scalar', out / 'spills'
+        arg, _ = self.fixture(source, source)
+        spills = Action(cwd, (self.native, 'build', '--internal-verify-lowered', '--out-dir=.',
+                              f'--internal-spills={cwd / "spills.jsonl"}', str(arg)), b'main\n')
+        self.reports[spills] = (source, 'build', None)
+        self.actions.append(spills)
+        self.extra = {cwd / 'main', cwd / 'spills.jsonl'}
+        for tier, flags in (('dev', ()), ('release', ('--release',))):
+            for case, status in SCALAR_STATUS.items():
+                source = cases / f'dev_core_{case}'
+                stderr, llvm = panics(source, tier) if status == -6 else (b'', b'')
+                self.program(source, source, out / f'{tier}-{case}', 'main', flags, stderr=stderr, status=status,
+                             repeat=True, llvm_stderr=llvm)
+        self.check_sources(root, SCALAR_DIGEST)
+
+
+NUMERIC_DIGEST = 'd32f44461d477c2f9542bcee739fde0c21d7ffb63921e4faab2e4ccfc8e434fe'
+NUMERIC_RECEIPT = f'core casebook: numeric source={NUMERIC_DIGEST} commands=84 native+LLVM'
+
+
+class Numeric(Images):
+    def __init__(self, kova, out, root, tests):
+        super().__init__('numeric', kova, out)
+        cases = root / 'tests/cases/native'
+        heap = '--internal-checked-heap'
+        copy = out / 'numeric-tests'
+        self.tests(cases / 'dev_core_numeric', copy, (heap,), copy, out / 'numeric-tests-llvm')
+        for case in ('numeric_bad_conversion', 'numeric_bad_division'):
+            source = cases / f'dev_core_{case}'
+            stderr, llvm = panics(source, 'dev')
+            self.program(source, source, out / f'dev-{case}-heap', 'main', (heap,), stderr=stderr, status=-6,
+                         repeat=True, llvm_stderr=llvm)
+        self.matrix(root, tests)
+        self.check_sources(root, NUMERIC_DIGEST)
+
+
+# These programs move large or many values and check each one where it arrives. `wide_layout` holds 5,000,000,000
+# bytes in one object; the two arrays of `wide_frame` fit alone, but their 2,400,000,000 bytes pass a frame's 2 GiB.
+LAYOUT_DIGEST = '7ee01026624c194c6b481bc0fa9a8052cae91ac39ce49e6927257e2475bb796c'
+LAYOUT_RECEIPT = f'core casebook: layout source={LAYOUT_DIGEST} commands=93 native+LLVM'
+LARGE_BODY = 'd75e05a533506094923b33d2eab7d732e3fd9c3b9cc7aa8ea370e03ae103074e'
+
+
+class Layout(Images):
+    def __init__(self, kova, out, root):
+        super().__init__('layout', kova, out)
+        self.generated = None
+        fixtures, native = root / 'tools/core_cases', root / 'tests/cases/native'
+        heap, asan = '--internal-checked-heap', '--sanitize'
+        for source, tier, limit in ((root / 'tests/cases/memory/dev_array_init_stack', 'dev', 8),
+                                    (fixtures / 'large_value_bindings', 'dev', 10),
+                                    (fixtures / 'large_value_bindings', 'release', 8)):
+            cwd, name = out / f'{tier}-{source.name}-heap', self.name(source)
+            flags = (*(('--release',) if tier == 'release' else ()), heap)
+            self.program(source, source, cwd, name, flags, native_only=True)
+            stack = limit * 1024 * 1024
+            launch = self.actions.pop()
+            self.actions.append(Action(cwd, ('prlimit', f'--stack={stack}:{stack}', '--', *launch.argv), b''))
+            self.extra.add(cwd / name)
+
+        body = self.generated = out / 'large_body'
+        self.copies[body] = LARGE_BODY
+        rows = [(body, 'dev'), *((fixtures / name, 'dev') for name in ('wide_record', 'large_array', 'many_arguments',
+                                                                       'many_arguments_mixed'))]
+        self.pairs(rows)
+        for name, message in (('wide_layout', b'has a value of more than 2 GiB'),
+                              ('wide_frame', b'needs a stack frame of more than 2 GiB')):
+            source, cwd = fixtures / name, out / f'wide-{name}'
+            arg, banner = self.fixture(source, source)
+            refusal = re.compile(re.escape(banner) + rb'src/main\.kova:\d+:\d+: error\[target-limit\]: `big` ' + message + rb'\b.*', re.S)
+            refused = Action(cwd, (self.native, 'build', '--internal-verify-lowered', '--out-dir=.', str(arg)), b'', refusal, 1)
+            self.reports[refused] = (source, 'build', None)
+            self.actions.append(refused)
+            self.empty_dirs.add(cwd)
+        self.pairs([(native / 'dev_core_call_pressure', 'dev'), (native / 'dev_core_call_pressure', 'release'),
+                    (fixtures / 'object_arguments', 'dev')])
+        source = native / 'dev_core_scale_parts'
+        self.program(source, source, out / 'dev-scale_parts-heap', 'main', (heap,), repeat=True)
+        self.check_sources(root, LAYOUT_DIGEST)
+
+    def fixture(self, source, target):
+        # The section writes this one itself, after the plan is made.
+        return (source / 'main.kova', b'') if source == self.generated else super().fixture(source, target)
+
+
+# Each fixture checks for itself what its places hold, and fails if one is wrong. A pass is therefore the stated result,
+# but only for what the fixture checks: core_computed.py's `places` computes its values apart from any compiler.
+PLACES_DIGEST = '002fa7785261d34bcf560c3b5f084390265e92ce87dcbc9c1e7d122b02a79897'
+PLACES_RECEIPT = f'core casebook: places source={PLACES_DIGEST} commands=269 native+LLVM'
+
+
+class Places(Images):
+    def __init__(self, kova, out, root, tests, borrowed):
+        super().__init__('places', kova, out)
+        cases, fixtures = root / 'tests/cases', root / 'tools/core_cases'
+        heap, asan = '--internal-checked-heap', '--sanitize'
+        self.run(fixtures / 'result_view_layout', out / 'result-view-layout', heap)
+        for source in borrowed:
+            for tier in ('release', 'dev'):
+                for mode in (heap, asan):
+                    copy = out / f'{source.name}-{tier}-{mode[2:]}'
+                    self.tests(source, copy, (mode, *(('--release',) if tier == 'release' else ())), copy,
+                               out / f'{copy.name}-llvm')
+        for name in ('borrows', 'narrowed_list_borrows'):
+            for mode in (heap, asan):
+                self.tests(cases / 'memory' / name, out / name, ('--release', mode), out / name, out / f'{name}-llvm-{mode[2:]}')
+        for mode in (heap, asan):
+            copy = out / 'addressed_output'
+            self.tests(fixtures / copy.name, copy, ('--release', mode), copy, out / ('addressed-output-llvm' + mode))
+        copy = out / 'borrowed_through_names'
+        self.tests(cases / 'memory' / copy.name, copy, ('--release', heap), copy, out / 'borrowed-through-names-llvm')
+        for source in (cases / 'native/dev_core_writable_let', fixtures / 'optional_place_injection',
+                       fixtures / 'writable_local_slice'):
+            for mode in (heap, asan):
+                self.program(source, source, out / f'{source.name}{mode}', self.name(source), (mode,), native_only=True)
+        self.pairs([(cases / 'native/dev_core_compound_indexed_store', 'dev'), (fixtures / 'record_success', 'dev'),
+                    (fixtures / 'bound_success', 'dev')])
+        for tier, flags in (('dev', ()), ('release', ('--release',))):
+            for case in ('null_test', 'optional_view'):
+                source = cases / f'native/dev_core_{case}'
+                self.program(source, source, out / f'{tier}-{case}', 'main', flags, repeat=True)
+        self.matrix(root, tests)
+        self.check_sources(root, PLACES_DIGEST)

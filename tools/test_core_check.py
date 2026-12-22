@@ -5,6 +5,7 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 from tempfile import TemporaryDirectory
 from threading import Barrier
@@ -14,6 +15,7 @@ from unittest.mock import Mock, patch
 
 import core_casebook as book
 import core_check
+import core_computed
 
 
 class Sections(unittest.TestCase):
@@ -23,7 +25,10 @@ class Sections(unittest.TestCase):
         self.assertEqual(core_check.routed_sections(('bench/set/kova/src/main.kova',)), ('iteration', 'collections', *core_check.SMOKE))
         self.assertEqual(core_check.routed_sections(('bench/build_scale/gen.py',)), ('scale', *core_check.SMOKE))
         self.assertEqual(core_check.routed_sections(('tools/core_check.py',)), core_check.SMOKE)
-        self.assertEqual(core_check.routed_sections(('tools/core_casebook.py',)), ('scale', 'iteration', 'workloads', 'collections', *core_check.SMOKE))
+        self.assertEqual(core_check.routed_sections(('tools/core_casebook.py',)), ('scale', 'iteration', 'workloads', 'collections',
+                         'places', 'ownership', 'layout', 'numeric', 'scalar', *(s for s in core_check.SMOKE if s != 'scalar')))
+        computed = core_check.routed_sections(('tools/core_computed.py',))
+        self.assertLessEqual(core_computed.SECTIONS.keys(), set(computed))
 
     def test_unregistered_core_route_paths_still_run_smoke(self):
         for path in ('tests/cases/native/dev_core_field_read/main.kova',
@@ -317,6 +322,73 @@ class CasebookTests(unittest.TestCase):
                 book.scale_report(reports, set(reports.iterdir()), 'scale-10000', 'build')
 
 
+    def fixture_books(self, out=Path('/out')):
+        pair = core_check.Compilers(Path('/native'), Path('/llvm'), True)
+        return {'scalar': book.Scalar(pair, out, core_check.ROOT),
+                'numeric': book.Numeric(pair, out, core_check.ROOT, core_check.NUMERIC_TESTS),
+                'layout': book.Layout(pair, out, core_check.ROOT),
+                'places': core_check.places_book(SimpleNamespace(kova=pair, out=out))}
+
+    def test_fixture_books_inventory_and_changed_fixtures(self):
+        books = self.fixture_books()
+        self.assertEqual({name: (len(b.actions), len(b.reports), len(b.copies)) for name, b in books.items()},
+                         {'scalar': (71, 15, 0), 'numeric': (84, 39, 1), 'layout': (93, 22, 1), 'places': (269, 120, 36)})
+        for name, b in books.items():
+            self.assertTrue(any(f'{name} source=' in line and f'commands={len(b.actions)} ' in line for line in book.receipts()))
+        with patch.object(book, 'tree_digest', return_value='changed'), self.assertRaisesRegex(AssertionError, 'changed scalar'):
+            self.fixture_books()
+
+    def test_fixture_books_refuse_every_wrong_result(self):
+        limits = {'wide-wide_layout': b'has a value of more than 2 GiB', 'wide-wide_frame': b'needs a stack frame of more than 2 GiB'}
+        for name, b in self.fixture_books().items():
+            native = b''
+            for action in b.actions:
+                output, errors = action.stdout, action.stderr
+                if not isinstance(errors, re.Pattern):
+                    native = errors if errors else native
+                elif name == 'layout':
+                    source = Path(action.argv[-1])
+                    errors = b.fixture(source, source)[1] + b'src/main.kova:1:1: error[target-limit]: `big` ' + limits[action.cwd.name] + b' of storage\n'
+                else:  # The native product's whole trace; the LLVM product's frames are free.
+                    errors = native
+                rows = [(output + b'1\n', errors, action.status), (output, b'x' + errors, action.status),
+                        (output, errors, 0 if action.status else 1)]
+                with book.expect(name, [action]):  # The control: the stated result itself passes.
+                    book.observe(subprocess.CompletedProcess(action.argv, action.status, output, errors), {'cwd': action.cwd})
+                for stdout, stderr, status in rows:
+                    with self.assertRaises(AssertionError), book.expect(name, [action]):
+                        book.observe(subprocess.CompletedProcess(action.argv, status, stdout, stderr), {'cwd': action.cwd})
+
+    def test_computed_programs_are_pinned_and_refuse_wrong_results(self):
+        self.assertEqual({s: {make().name for make in makers} for s, makers in core_computed.SECTIONS.items()},
+                         {s: set(programs) for s, programs in book.COMPUTED.items()})
+        for section, makers in core_computed.SECTIONS.items():
+            for make in makers:
+                program = make()
+                with self.subTest(program=program.name):
+                    self.assertIn(book.computed_receipt(section, program), book.receipts())
+                    self.assertNotEqual(program.faulty(), program.source)
+                    with self.assertRaisesRegex(AssertionError, 'changed computed program'):
+                        book.computed_receipt(section, replace(program, source=program.faulty()))
+                    first = program.launches[0]
+                    core_computed.verify(program, first, 0, first.stdout, b'')
+                    lines = first.stdout.splitlines(keepends=True)
+                    middle = len(lines) // 2
+                    changed = [*lines[:middle], b'?' + lines[middle], *lines[middle + 1:]]
+                    for status, stdout, stderr in ((0, b''.join(changed), b''), (0, b''.join(lines[:-1]), b''),
+                                                   (0, first.stdout + b'0\n', b''), (1, first.stdout, b''),
+                                                   (0, first.stdout, b'note\n')):
+                        with self.assertRaises(AssertionError):
+                            core_computed.verify(program, first, status, stdout, stderr)
+                    for launch in program.launches[1:]:
+                        message = f'panic: {launch.panic}\n'.encode()
+                        core_computed.verify(program, launch, -6, b'', message)
+                        for status, stdout, stderr in ((0, b'', b''), (-6, b'', b'panic: another check\n'), (-6, b'1\n', message),
+                                                       (1, b'', message)):
+                            with self.assertRaises(AssertionError):
+                                core_computed.verify(program, launch, status, stdout, stderr)
+
+
 class CompilerOutputTests(unittest.TestCase):
     def test_test_images_compares_results_without_the_package_banner(self):
         with TemporaryDirectory() as tmp:
@@ -349,6 +421,28 @@ class CompilerOutputTests(unittest.TestCase):
             argv = ['kova', 'run', path, '--', '--help']
             with patch.object(core_check, 'run_command', return_value=subprocess.CompletedProcess(argv, 0, b'', stderr)):
                 self.assertEqual(core_check.run_kova(argv, cwd=path.parent).stderr, stderr)
+
+
+class OpaqueCallTests(unittest.TestCase):
+    def test_only_a_call_through_a_meaningless_label_counts(self):
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp)
+            (path / core_check.LINK_MAP).write_text('kova.1 malloc\nkova.7 memmove\n')
+            opaque = '  %1 = call ptr @kova.7(ptr %a, ptr %b, i64 9)\n'
+            for ir, accepted in ((opaque, True), ('', False), ('declare ptr @kova.7(ptr, ptr, i64)\n', False),
+                                 (opaque.replace('kova.7', 'kova.77'), False),
+                                 (opaque + '  call ptr @memmove(ptr %a, ptr %b, i64 9)\n', False),
+                                 (opaque + '  call void @llvm.memmove.p0.p0.i64(ptr %a, ptr %b, i64 9, i1 false)\n', False)):
+                (path / core_check.IR_NAME).write_text(ir)
+                with self.subTest(ir=ir):
+                    if accepted:
+                        core_check.opaque_calls(path, 'memmove')
+                    else:
+                        with self.assertRaises(AssertionError):
+                            core_check.opaque_calls(path, 'memmove')
+            (path / core_check.IR_NAME).write_text(opaque)
+            with self.assertRaisesRegex(AssertionError, 'no opaque call of memset'):
+                core_check.opaque_calls(path, 'memmove', 'memset')
 
 
 class CoreDeadlineTests(unittest.TestCase):

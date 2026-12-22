@@ -26,6 +26,7 @@ import traceback
 from typing import Callable
 
 import core_casebook
+import core_computed
 from kova_output import comparable_test_output, diagnostic_codes, summary, test_counts, test_report, without_package_banner
 from no_core_dumps import no_core_dumps
 from source_layout import program_name, source_target
@@ -33,6 +34,7 @@ from source_layout import program_name, source_target
 
 ROOT = Path(__file__).resolve().parents[1]
 IR_NAME = '-core.ll'  # A relative filename must not become a Clang option.
+LINK_MAP = 'link-names'
 
 
 LOC = 'bench/loc/kova'
@@ -508,16 +510,29 @@ def oracle(kova, path, source, env, *, tests=False, flags=(), timeout=60):
     path.mkdir(exist_ok=True)
     ir = path / IR_NAME
     ir.unlink(missing_ok=True)
-    # The reference uses its own sibling runtime and std, never the native
-    # compiler's snapshot, cache, report directory or LLVM trap settings.
+    (path / LINK_MAP).unlink(missing_ok=True)
+    # The LLVM side uses its own sibling runtime and std, never the native
+    # side's snapshot, cache, report directory or LLVM trap settings.
     options = {k: v for k, v in env.items() if k != 'KOVA' and not k.startswith('KOVA_')}
     options.update(KOVA_INTERNAL_LLVM_IR=ir.name, KOVA_INTERNAL_LLVM_CLANG=oracle_clang(),
                    XDG_CACHE_HOME=str(path / 'llvm-cache'))
+    if '--sanitize' in flags:  # A system link can say which C function each of the module's labels stands for.
+        options['KOVA_INTERNAL_LLVM_LINK_MAP'] = LINK_MAP
     command = '--internal-llvm-tests' if tests else '--internal-llvm'
     made = run_kova([kova, command, *flags, str(source)], cwd=path, env=options,
                     llvm=True, capture_output=True, timeout=timeout)
     assert not ir.is_symlink() and ir.is_file() and ir.stat().st_size, (source, made)
     return made
+
+
+def opaque_calls(path, *names):
+    """Clang turns a libc call it recognizes into its own code, which the address sanitizer's interceptor never sees.
+    So a sanitized module must call each of these functions, and only through a label that means nothing to Clang."""
+    ir = (path / IR_NAME).read_text()
+    labels = {name: label for label, _, name in map(str.partition, (path / LINK_MAP).read_text().splitlines(), itertools.repeat(' '))}
+    for name in names:
+        assert f'@{name}(' not in ir and not re.search(rf'call [^\n]*@llvm\.{name}\.', ir), f'{path}: Clang recognizes {name}'
+        assert name in labels and re.search(rf'call \w+ @{re.escape(labels[name])}\(', ir), f'{path}: no opaque call of {name}'
 
 
 def outcome(result):
@@ -679,20 +694,25 @@ def addressed_outputs(kova, out, env, report, test_agreement):
     test_agreement(case, out / 'borrowed-through-names-llvm', new, flags)
 
 
+BORROWED_CALL_RESULTS = (
+    ('tests/cases/memory/read_view_disjoint_fields', 6),
+    ('tests/cases/tooling/cleanup', 28),
+    ('tests/cases/native/native_held_list_item_read_view_result', 2),
+    ('tests/cases/native/native_nullable_view_callee', 6),
+    ('tests/cases/native/native_nullable_view_forward', 4),
+    ('tests/cases/native/native_nested_optional_view_address', 4),
+    ('tests/cases/native/native_nullable_stored_view', 4),
+    ('tools/core_cases/borrowed_index_backing', 5),
+)
+
+
 def borrowed_call_results(kova, out, env, report, test_agreement):
     # A borrowed formal takes the checked place, not a snapshot. These cases
     # keep the resulting views live across other reads and writes. A cleanup
     # likewise runs at the value's own place, including a raw take discarded
     # in std (a list's items, a map's, a handle map's slots, a mutex's value)
     # and the items std moves before it drops the rest (keep_where, sort).
-    for case, roots in (('tests/cases/memory/read_view_disjoint_fields', 6),
-                        ('tests/cases/tooling/cleanup', 28),
-                        ('tests/cases/native/native_held_list_item_read_view_result', 2),
-                        ('tests/cases/native/native_nullable_view_callee', 6),
-                        ('tests/cases/native/native_nullable_view_forward', 4),
-                        ('tests/cases/native/native_nested_optional_view_address', 4),
-                        ('tests/cases/native/native_nullable_stored_view', 4),
-                        ('tools/core_cases/borrowed_index_backing', 5)):
+    for case, roots in BORROWED_CALL_RESULTS:
         source = ROOT / case
         snapshot = (source / 'expected.txt').read_bytes().split(b'\n\n', 1)[0]
         stdout, status = snapshot.rsplit(b'exit: ', 1)
@@ -1297,6 +1317,48 @@ def written_images(check, verdicts, heap_cases=()):
             agree(fixture(case), artifact, [*tier_flags, '--internal-checked-heap'])
 
 
+def computed_programs(check, section):
+    """Programs whose every result core_computed.py worked out from the language's rules, not from a compiler.
+
+    Each runs as development and release code, from both back ends. The first also runs with one operation changed,
+    which must be refused: a check that accepts anything is no check."""
+    for make in core_computed.SECTIONS[section]:
+        program = make()
+        root = check.out / 'computed' / program.name
+
+        def built(name, source, command, flags, *, llvm=False):
+            path = root / name
+            path.mkdir(parents=True)
+            (path / 'main.kova').write_text(source)
+            if llvm:
+                made = oracle(check.kova, path, path / 'main.kova', check.env, flags=flags)
+            else:
+                made = run_kova([check.kova, command, *flags, path / 'main.kova'], cwd=path, env=check.env,
+                                capture_output=True, timeout=60)
+            # A note or warning, or a file the formatter rewrote, would mean the program isn't the one computed.
+            assert outcome(made) == (0, b'main\n', b''), (program.name, name, made)
+            assert (path / 'main.kova').read_text() == source, (program.name, name)
+            return path / 'main'
+
+        def verify(artifact, launches):
+            for launch in launches:
+                ran = run_command([artifact], cwd=artifact.parent, input=launch.stdin, capture_output=True, timeout=30)
+                core_computed.verify(program, launch, *outcome(ran))
+
+        for tier, flags in (('dev', []), ('release', ['--release'])):
+            verify(built(f'{tier}-heap', program.source, 'build', [*flags, '--internal-checked-heap']), program.launches)
+            verify(built(tier, program.source, 'build', flags), program.launches)
+            verify(built(f'{tier}-llvm', program.source, None, flags, llvm=True), program.launches)
+        faulty = built('faulty', program.faulty(), 'build', [])
+        try:
+            verify(faulty, program.launches)
+        except AssertionError as refusal:
+            print(f'core: computed {program.name}: a changed operation is refused ({str(refusal)[:200]})')
+        else:
+            raise AssertionError(f'{program.name}: the wrong program passed')
+        print(core_casebook.computed_receipt(section, program), flush=True)
+
+
 def scale(check):
     with core_casebook.expect('scale', core_casebook.scale_actions(check.kova, check.out)):
         scale_packages(check)
@@ -1447,9 +1509,7 @@ def collection_images(check):
     assert made.returncode == 0 and r['built'], (made, r)
     assert short(artifact) == (0, b'', []), short(artifact)
     sanitized_map = agree(fixture('map_views'), artifact, ['--sanitize'])
-    ir = (sanitized_map.parent / IR_NAME).read_text()
-    # LLVM can inline or remove known libc calls before the ASan interceptors see them.
-    assert '@memcmp(' not in ir and '@memmove(' not in ir, 'sanitized libc calls must stay opaque to LLVM'
+    opaque_calls(sanitized_map.parent, 'memcmp', 'memmove', 'memset')
     made, r, artifact = build('map_views', 'dev', heap=True)
     assert made.returncode == 0 and r['built'], (made, r)
     assert short(artifact) == (0, b'', []), short(artifact)
@@ -1606,6 +1666,7 @@ def ownership(check):
     boxed_json_drop(kova, out, env, test_agreement)
     written_images(check, OWNERSHIP_VERDICTS, ('list_cleanup',))
     test_images(check, OWNERSHIP_TESTS)
+    computed_programs(check, 'ownership')
 
 
 def error_stderr(stderr, text, tier):
@@ -1719,6 +1780,38 @@ def layout(check):
     agree(fixture('scale_parts'), artifact, ['--internal-checked-heap'])
 
 
+def booked(check, book, receipt, images):
+    """Run a section's images against its casebook's exact commands, results, reports and files."""
+    with core_casebook.expect(book.section, book.actions, book.observe):
+        images(check)
+    book.files()
+    print(receipt, flush=True)
+
+
+def numeric_section(check):
+    booked(check, core_casebook.Numeric(check.kova, check.out, ROOT, NUMERIC_TESTS), core_casebook.NUMERIC_RECEIPT, numeric_images)
+    computed_programs(check, 'numeric')
+
+
+def places_book(check):
+    return core_casebook.Places(check.kova, check.out, ROOT, PLACE_TESTS, [ROOT / case for case, _ in BORROWED_CALL_RESULTS])
+
+
+def places_section(check):
+    booked(check, places_book(check), core_casebook.PLACES_RECEIPT, places)
+    computed_programs(check, 'places')
+
+
+def scalar_section(check):
+    booked(check, core_casebook.Scalar(check.kova, check.out, ROOT), core_casebook.SCALAR_RECEIPT, scalar_images)
+    computed_programs(check, 'scalar')
+
+
+def layout_section(check):
+    booked(check, core_casebook.Layout(check.kova, check.out, ROOT), core_casebook.LAYOUT_RECEIPT, layout)
+    computed_programs(check, 'layout')
+
+
 def numeric_images(check):
     kova, out, env, build = check.kova, check.out, check.env, check.build
     short, agree, test_agreement = check.short, check.agree, check.test_agreement
@@ -1746,13 +1839,12 @@ def bulk_memory(check):
         path = check.out / ('asan' if flags else 'plain')
         made = oracle(check.kova, path, source, check.env, flags=flags)
         assert made.returncode == 0, made
-        ir = (path / IR_NAME).read_text()
-        for name, suffix in (('memmove', 'p0.p0.i64'), ('memset', 'p0.i64')):
-            intrinsic_call = f'call void @llvm.{name}.{suffix}(' in ir
-            if flags:
-                assert not intrinsic_call and f'@{name}(' not in ir, f'ASan must see opaque {name} calls'
-            else:
-                assert intrinsic_call, f'expected a fixed-size {name} intrinsic'
+        if flags:
+            opaque_calls(path, 'memmove', 'memset')
+        else:
+            ir = (path / IR_NAME).read_text()
+            for name, suffix in (('memmove', 'p0.p0.i64'), ('memset', 'p0.i64')):
+                assert f'call void @llvm.{name}.{suffix}(' in ir, f'expected a fixed-size {name} intrinsic'
         assert outcome(check.execute(path / fixture_program(source))) == (0, b'', b'')
 
 
@@ -2352,6 +2444,9 @@ C_ABI_SOURCES = ('src/core/abi.zig', 'src/core/abi', 'src/core/foreign.zig', 'sr
                  'compiler/src/abi', 'compiler/src/core/foreign_calls.kova', 'compiler/src/core/c_entries.kova',
                  'compiler/src/core/plan_foreign.kova')
 
+# What a computed program or a section's casebook comes from.
+COMPUTED_SOURCES = ('tools/core_casebook.py', 'tools/core_computed.py')
+
 # Put the longer sections first so they overlap when running the whole suite.
 SECTIONS = {
     'scale': section(scale, paths=('bench/build_scale/gen.py', 'tools/core_casebook.py')),
@@ -2383,7 +2478,7 @@ SECTIONS = {
     'c-hosts': section(c_hosts, cases=('c-abi/c_library_scoped_threads',),
                        fixtures=('c_boundary', 'c_entries', C_HANDLES[0], C_OVERALIGNED_HANDLES[0], 'c_stack_args', 'c_heap_owner'),
                        paths=C_ABI_SOURCES),
-    'places': section(places, hosted=PLACE_TESTS,
+    'places': section(places_section, paths=COMPUTED_SOURCES, hosted=PLACE_TESTS,
                       cases=('memory/read_view_disjoint_fields', 'tooling/cleanup', 'memory/borrows',
                              'memory/narrowed_list_borrows', 'memory/borrowed_through_names'),
                       native=('native_held_list_item_read_view_result', 'native_nullable_view_callee',
@@ -2392,7 +2487,7 @@ SECTIONS = {
                               *(f'dev_core_{case}' for case in PLACE_VERDICTS)),
                       fixtures=('result_view_layout', 'borrowed_index_backing', 'addressed_output', 'optional_place_injection',
                                 'writable_local_slice', 'record_success', 'bound_success')),
-    'ownership': section(ownership, hosted=OWNERSHIP_TESTS,
+    'ownership': section(ownership, paths=COMPUTED_SOURCES, hosted=OWNERSHIP_TESTS,
                           cases=('memory/mut_result', 'errors/try_field_move', 'memory/dev_boxed_drop_chain',
                                  'errors/dev_view_error_union', 'expressions/short_circuit_temporary_cleanup',
                                  'encoding/boxed_json_drop'),
@@ -2412,10 +2507,10 @@ SECTIONS = {
                                 'effects/dev_core_clock_bindings', 'effects/dev_core_sim_test_root',
                                 'tooling/dev_core_run_copy', 'effects/read_all_limit', 'effects/fs_walk',
                                 'concurrency/simulated', 'concurrency/task_cleanup_panic_site')),
-    'layout': section(layout, cases=('memory/dev_array_init_stack',), native=('dev_core_call_pressure', 'dev_core_scale_parts'),
+    'layout': section(layout_section, paths=COMPUTED_SOURCES, cases=('memory/dev_array_init_stack',), native=('dev_core_call_pressure', 'dev_core_scale_parts'),
                       fixtures=('large_value_bindings', 'wide_record', 'large_array', 'many_arguments', 'many_arguments_mixed',
                                 'wide_layout', 'wide_frame', 'object_arguments')),
-    'numeric': section(numeric_images, hosted=NUMERIC_TESTS,
+    'numeric': section(numeric_section, paths=COMPUTED_SOURCES, hosted=NUMERIC_TESTS,
                        native=('dev_core_numeric', 'dev_core_numeric_bad_conversion', 'dev_core_numeric_bad_division')),
     'asan-lifetimes': section(asan_lifetimes, fixtures=('asan_lifetime',)),
     'bulk-memory': section(bulk_memory, fixtures=('large_array',), paths=('src/core/llvm.zig',)),
@@ -2426,7 +2521,7 @@ SECTIONS = {
                               'byte_text_owned_view', 'byte_text_temp_interp', 'byte_text_custom_owner', 'byte_text_owned_len',
                               'compared_owner_lifetime', 'optional_format', 'optional_format_nested', 'owned_array_items',
                               'owned_array_item_failures', 'byte_text_view_argument', 'inline_view_argument', 'empty_array_bounds')),
-    'scalar': section(scalar_images, native=tuple(f'dev_core_{case}' for case in SCALAR_VERDICTS)),
+    'scalar': section(scalar_section, paths=COMPUTED_SOURCES, native=tuple(f'dev_core_{case}' for case in SCALAR_VERDICTS)),
     'discovery': section(discovery, fixtures=('discovery_through_gaps', 'discovery_callback_endian', 'discovery_clone',
                                               'discovery_clone_temporary', 'discovery_dynamic_format', 'discovery_derived_equality',
                                               'discovery_iterator_signature', 'discovery_witness')),
