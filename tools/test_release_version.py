@@ -75,13 +75,13 @@ class ReleaseVersion(unittest.TestCase):
         self.decide('', 'version=1.2.3\nrelease=false\n')
 
     def test_missing_duplicate_and_restored_trigger(self):
-        zon = self.root / version.ZON
-        for content in (None, '', '    .version = "1.2.3",\n' * 2):
+        package = self.root / version.PACKAGE
+        for content in (None, '', 'version = "1.2.3"\n' * 2, 'version = 1\n', 'version = "1.2"\n'):
             with self.subTest(content=content):
                 if content is None:
-                    zon.unlink()
+                    package.unlink()
                 else:
-                    zon.write_text(content)
+                    package.write_text(content)
                 bad = self.commit()
                 self.decide(self.before)
                 self.revision('1.2.4')
@@ -94,7 +94,7 @@ class ReleaseVersion(unittest.TestCase):
         self.git('add', package)
         self.git('restore', '--source', 'HEAD', package)
         self.decide(self.before)  # Only the index differs from HEAD.
-        for path in (package, self.root / version.DRIVER):
+        for path in (package, self.root / version.DRIVER, self.root / version.ZON):
             for content in ('', path.read_text() * 2, path.read_text().replace('1.2.3', '1.2.4')):
                 path.write_text(content)
                 self.commit()

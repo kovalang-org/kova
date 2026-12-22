@@ -1,4 +1,4 @@
-"""Check the release trigger, compiler package, executable and installed source stamp together."""
+"""Check the compiler package's version against the executable's, the Zig package's and the installed source stamp."""
 import os
 import re
 import subprocess
@@ -6,20 +6,17 @@ import sys
 import tomllib
 from pathlib import Path
 
+PACKAGE = 'compiler/kova.toml'  # the release version: the others must match it
 ZON = 'build.zig.zon'
-PACKAGE = 'compiler/kova.toml'
 DRIVER = 'compiler/src/start.kova'
 
 
 def trigger(text):
-    # Accept only the declaration shape used by the build. In particular, an
-    # absent or ambiguous old version must not count as a version change.
-    matches = re.findall(r'^ *\.version = "([^"]+)",$', text, re.M)
-    if len(matches) != 1 or len(re.findall(r'\.version\s*=', text)) != 1:
-        raise ValueError(f'{ZON}: expected one .version')
-    version = matches[0]
-    if not re.fullmatch(r'(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}', version):
-        raise ValueError(f'{ZON}: expected a compiler package version, got {version!r}')
+    # An absent old version must not count as a version change. TOML itself
+    # refuses a second one.
+    version = tomllib.loads(text).get('version')
+    if not isinstance(version, str) or not re.fullmatch(r'(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}', version):
+        raise ValueError(f'{PACKAGE}: expected a compiler package version, got {version!r}')
     return version
 
 
@@ -31,9 +28,9 @@ def checkout(root):
         raise ValueError(f'expected clean sources at {sha}')
     subprocess.run(['git', 'ls-files', '--error-unmatch', '--', ZON, PACKAGE, DRIVER],
                    cwd=root, stdout=subprocess.DEVNULL, check=True)
-    version = trigger((root / ZON).read_text())
-    if tomllib.loads((root / PACKAGE).read_text()).get('version') != version:
-        raise ValueError(f'{PACKAGE}: expected version {version}')
+    version = trigger((root / PACKAGE).read_text())
+    if re.findall(r'\.version\s*=\s*(.*)$', (root / ZON).read_text(), re.M) != [f'"{version}",']:
+        raise ValueError(f'{ZON}: expected .version {version}')
     if re.findall(r'^const COMPILER_VERSION: String = "(.*)"$', (root / DRIVER).read_text(), re.M) != [version]:
         raise ValueError(f'{DRIVER}: expected COMPILER_VERSION {version}')
     return version, sha
@@ -54,6 +51,6 @@ if __name__ == '__main__':
         if len(sys.argv) == 1:
             print(checkout(Path.cwd())[0])
         else:
-            print(trigger(subprocess.check_output(['git', 'show', f'{sys.argv[1]}:{ZON}'], text=True)))
+            print(trigger(subprocess.check_output(['git', 'show', f'{sys.argv[1]}:{PACKAGE}'], text=True)))
     except (OSError, ValueError, subprocess.CalledProcessError) as error:
         sys.exit(f'version: {error}')

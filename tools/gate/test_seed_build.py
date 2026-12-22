@@ -697,7 +697,8 @@ class NativeBuild(unittest.TestCase):
                 (directory / f'{name}.idx').write_bytes(b'KOVARIX\x03' + stamp)
         self.assets(assets)
         (assets / 'commit').write_text('source\n')
-        (self.root / 'build.zig.zon').write_text('    .version = "1.2.3",\n')
+        package = self.root / 'compiler/kova.toml'
+        package.write_text('version = "1.2.3"\n' + package.read_text())
         checked = self.enterContext(patch.object(release_seed.version, 'check_install'))
         self.enterContext(patch('platform.machine', return_value='x86_64'))
         self.enterContext(patch('sys.platform', 'linux'))

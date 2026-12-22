@@ -92,7 +92,7 @@ def install(proof, expected, cross, dest, target=TARGET):
         seed.require((installed / 'snapshot/driver').read_bytes() == pair, 'wrong release driver binding')
         if target != MAC:  # Only Linux installs ship precompiled std PIE objects.
             std_objects.verify(installed)
-        version.check_install(stage, version.trigger((proof / 'source' / version.ZON).read_text()), record['source'])
+        version.check_install(stage, version.trigger((proof / 'source' / version.PACKAGE).read_text()), record['source'])
         native_assets.runtime.verify_indexes(binary.parent, stamp, full=True)
         for arch in seed.RUNTIMES:
             seed.require(seed.runtime_id(stage, arch) == stamp, f'wrong runtime identity for {arch}')
