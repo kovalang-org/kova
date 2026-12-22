@@ -33,8 +33,9 @@ import subprocess
 import sys
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / 'tools/selfhost'))
-import zig_reference
+# A caller that imports this as tools.shared_build has only the root on its path.
+sys.path[:0] = [str(ROOT / 'tools/selfhost'), str(ROOT / 'tools')]
+import zig_reference  # noqa: E402
 import baseline  # noqa: E402
 
 STORE = Path('/var/tmp') / f'kova-build-{os.geteuid()}'

@@ -89,6 +89,12 @@ class SharedBuildTest(unittest.TestCase):
         std.write_text('new\n')
         self.assertNotEqual(self.key(self.a, env=env), original)
 
+    def test_the_workflow_imports_it_from_the_root(self):
+        env = {k: v for k, v in os.environ.items() if k != 'PYTHONPATH'}
+        result = subprocess.run([sys.executable, '-c', 'from tools.shared_build import STORE; print(STORE)'],
+                                cwd=shared_build.ROOT, env=env, capture_output=True, text=True)
+        self.assertEqual((result.returncode, result.stdout.strip()), (0, str(shared_build.STORE)), result.stderr)
+
     def test_key_tracks_install_format_not_the_wrapper_script(self):
         base = self.key(self.a)
         tool = self.b / 'tools/shared_build.py'
