@@ -10,6 +10,10 @@ import tempfile
 from holes import TOML
 
 
+# Bodies skipped and fragments reused in the build after the edit. A rejected edit reuses nothing.
+HITS = {'retyped': (1, 1), 'bound': (1, 1), 'instance-slots': (0, 2), 'swapped': (1, 2)}
+
+
 def edits():
     # Keep the caller and a control body in a stationary file. The control
     # must survive even when the changed declaration has a different length.
@@ -57,9 +61,10 @@ def exercise(compiler, root, name, caller, before, after):
                    KOVA_CACHE_VERIFY=verify, KOVA_INTERNAL_CACHE_STATS='1')
         p = subprocess.run([compiler, 'build', '.'], cwd=package, env=env, capture_output=True)
         stats = re.search(rb'check summaries: .*?skipped (\d+)', p.stderr)
+        early = re.search(rb'native fragments: .*?early (\d+)', p.stderr)
         stderr = re.sub(rb'^(check summaries|native fragments):.*\n', b'', p.stderr, flags=re.M)
         product = (package / 'kova-out/dev/shop').read_bytes() if not p.returncode else None
-        return (p.returncode, p.stdout, stderr, product), int(stats[1]) if stats else 0
+        return (p.returncode, p.stdout, stderr, product), tuple(int(m[1]) if m else 0 for m in (stats, early))
 
     prime, _ = build(before)
     assert prime[0] == 0, (name, prime[:3])
@@ -68,8 +73,8 @@ def exercise(compiler, root, name, caller, before, after):
     verified, _ = build(after, verify='1')
     assert warm == fresh == verified, (name, warm[:3], fresh[:3], verified[:3])
     assert warm[0] == int(name in ('added', 'removed', 'result', 'receiver', 'public-alias')), (name, warm[:3])
-    if name == 'retyped':
-        assert hits == 1, (name, hits)
+    # Without these hits the comparison above is between two fresh builds.
+    assert hits == HITS.get(name, (0, 0)), (name, hits)
 
 
 if __name__ == '__main__':

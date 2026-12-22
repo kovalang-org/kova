@@ -16,7 +16,8 @@ def exercise(root, compiler):
     # Mutate private copies, including the executable at the same launch path.
     exe = root / 'kova'
     shutil.copy2(compiler, exe)
-    env = dict(os.environ, XDG_CACHE_HOME=str(root / 'cache'), CC='cc')
+    # Only the system's own driver is reused: a compiler cache earlier on the PATH would make every build a full one.
+    env = dict(os.environ, XDG_CACHE_HOME=str(root / 'cache'), CC='cc', PATH='/usr/bin:/bin')
     runtime = Path(env.get('KOVA_SELFHOST_RUNTIME_BIN', compiler.parent)) / 'kova-runtime'
     snapshot = 'KOVA_SELFHOST_STD_SOURCE' not in env
     assets = root / 'kit/kova-runtime' if snapshot else root / 'kova-runtime'
