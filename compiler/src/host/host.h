@@ -97,7 +97,8 @@ bool kova_host_exited(int32_t pid);
 int32_t kova_host_status_kind(int32_t status, int32_t *value);
 // kill(pid, sig): errno, 0 for none.
 int32_t kova_host_kill(int32_t pid, int32_t sig);
-// Signal numbers: 0 KILL, 1 TERM, 2 INT, 3 QUIT, 4 HUP, 5 PIPE, 6 SEGV, 7 BUS, 8 ILL, 9 FPE, 10 ABRT.
+// Signal numbers: 0 KILL, 1 TERM, 2 INT, 3 QUIT, 4 HUP, 5 PIPE, 6 SEGV, 7 BUS, 8 ILL, 9 FPE, 10 ABRT,
+// 11 TRAP.
 int32_t kova_host_signal_number(int32_t which);
 // A close-on-exec pipe: its read end in fds[0]; errno.
 int32_t kova_host_pipe(int32_t *fds, size_t fds_len);

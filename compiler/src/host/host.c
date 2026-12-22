@@ -1016,7 +1016,7 @@ int32_t kova_host_kill(int32_t pid, int32_t sig) {
 }
 
 int32_t kova_host_signal_number(int32_t which) {
-    static const int numbers[] = {SIGKILL, SIGTERM, SIGINT, SIGQUIT, SIGHUP, SIGPIPE, SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGABRT};
+    static const int numbers[] = {SIGKILL, SIGTERM, SIGINT, SIGQUIT, SIGHUP, SIGPIPE, SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGABRT, SIGTRAP};
     return which >= 0 && which < (int32_t)(sizeof numbers / sizeof numbers[0]) ? numbers[which] : 0;
 }
 
