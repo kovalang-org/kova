@@ -228,11 +228,20 @@ class Setup(unittest.TestCase):
         self.assertEqual(set(json.loads(re.search(r"fromJSON\('(\[.*?\])'\)", kits)[1])), lanes)
         self.assertIn('tools/release/linux_kits.py', kits)
         # Failed kits leave the other machines' jobs running; the Mac's stops at the missing download.
-        self.assertIn("    if: ${{ !cancelled() && needs.darwin.result != 'failure' }}\n", text)
+        self.assertIn("    if: ${{ !cancelled() && needs.darwin-cached.result != 'failure' && "
+                      "needs.darwin.result != 'failure' }}\n", text)
         self.assertIn("if: runner.os == 'macOS' && needs.linux-kits.result != 'skipped'", text)
         self.assertIn('LINUX_KITS: ${{ needs.linux-kits.outputs.sha256 }}', text)
         # The Linux job fetches Darwin's in both tiers.
-        self.assertIn("if: runner.os == 'Linux' && github.job != 'prepare' && needs.darwin.result == 'success'", text)
+        self.assertIn("if: runner.os == 'Linux' && github.job != 'prepare' && "
+                      '(needs.darwin-cached.outputs.manifest || needs.darwin.outputs.manifest)', text)
+        # One entry, saved on the Mac and restored on Linux: the path is part of its identity, not only the key.
+        restore, save = (re.search(rf'uses: actions/cache/{verb}@(.*)\n        with:\n((?: {{10}}.*\n)+)', text)
+                         for verb in ('restore', 'save'))
+        self.assertEqual(restore[1], save[1])
+        self.assertEqual(restore[2].replace('steps.key.outputs.key', 'needs.darwin-cached.outputs.key'), save[2])
+        self.assertIn('enableCrossOsArchive: true\n', save[2])
+        self.assertIn('      key: ${{ steps.key.outputs.key }}\n', text)
         self.assertIn(f"!contains(fromJSON('{json.dumps(sorted(batch.COMPILER_FREE), separators=(',', ':'))}'), inputs.only)", text)
 
     def test_external_zig_job_only_receives_explicit_single_lane_exports(self):
@@ -329,8 +338,11 @@ class Matrix(unittest.TestCase):
         parts = re.findall(r'^ +shard: \[([^\]]+)\]', text, re.M)
         self.assertEqual(parts[0].split(', '), ['bootstrap'])
         self.assertCountEqual(', '.join(parts).split(', '), batch.SHARDS)
-        self.assertIn('needs: [prepare, darwin]', text)
-        self.assertIn('DARWIN_MANIFEST: ${{ needs.darwin.outputs.manifest }}', text)
+        self.assertIn("needs: [prepare, darwin-cached, darwin]\n    # `darwin` is skipped when the archives are reused.\n"
+                      "    if: >-\n      ${{ !cancelled() && needs.prepare.result == 'success'\n"
+                      "      && needs.darwin-cached.result != 'failure' && needs.darwin.result != 'failure'\n"
+                      '      && (needs.darwin-cached.outputs.manifest || needs.darwin.outputs.manifest) }}\n', text)
+        self.assertIn('DARWIN_MANIFEST: ${{ needs.darwin-cached.outputs.manifest || needs.darwin.outputs.manifest }}', text)
         for shard in batch.SHARDS:
             with patch.dict('os.environ', SHARD=shard, SPLIT='true'):
                 rows = commit_statuses(True, tier='main', platform='linux-x86_64', result='pass')

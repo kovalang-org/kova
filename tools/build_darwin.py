@@ -28,6 +28,11 @@ def inputs(root):
     return {str(name): digest(root / name) for name in files}
 
 
+def key(root):
+    # What verify() compares with the checkout.
+    return hashlib.sha256(json.dumps([digest(Path(__file__)), inputs(root)], sort_keys=True).encode()).hexdigest()
+
+
 def verify(root, bundle, expected):
     manifest = bundle / 'manifest.json'
     if manifest.is_symlink() or not manifest.is_file():
@@ -160,8 +165,13 @@ def build(work, dest, *, native_sdk=None):
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('output', type=Path)
+    what = parser.add_mutually_exclusive_group(required=True)
+    what.add_argument('output', type=Path, nargs='?')
+    what.add_argument('--key', action='store_true', help='print a digest of the archives\' inputs, on any machine')
     args = parser.parse_args()
+    if args.key:
+        print(key(Path.cwd()))
+        raise SystemExit
     if platform.system() != 'Darwin' or platform.machine() != 'arm64':
         parser.error('run from the repository root on arm64 macOS')
     args.output.mkdir()
