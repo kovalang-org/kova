@@ -15,8 +15,10 @@ Every compile of the module's sources, C and assembly (`.S`, preprocessed), take
 first, `--include=<id>_names.h`, with the module's directory on the include path:
 `src/std_c.zig` for the system C compiler, `build.zig` for the shipped libraries.
 
-The names are those each source defines, global or weak, compiled by the pinned `zig cc` for
-x86-64 and AArch64 Linux, whose sources differ by processor (the Vale assembly is x86-64's).
+The names are those each source defines, global or weak, compiled by Clang for x86-64 and AArch64
+Linux, whose sources differ by processor (the Vale assembly is x86-64's). The C library headers are
+those of the pinned musl kits (vendor/runtime), so the host needs no cross headers and doesn't
+change the result.
 The same objects give the source closure of each entry point, written to kova.toml.
 Run it after changing `std`'s C or its `kova.toml`; `test.py fast` runs `--check`, which fails
 on a header or closure that is not what this would write.
@@ -24,18 +26,19 @@ on a header or closure that is not what this would write.
 
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-import shutil
 import struct
 import subprocess
 import sys
+import tarfile
 import tempfile
 import tomllib
+
+import build_runtime
 
 ROOT = Path(__file__).resolve().parents[1]
 STD = ROOT / 'lib/std'
 # The paths it reads, from the repository root: `test.py fast` runs it after a change to one.
-READS = r'lib/std/(?:.*\.(?:c|h|S|inc)|kova\.toml)$'
-TARGETS = ('x86_64-linux-gnu', 'aarch64-linux-gnu')
+READS = r'(?:lib/std/(?:.*\.(?:c|h|S|inc)|kova\.toml)$|vendor/runtime/|tools/build_runtime\.py$)'
 
 
 def modules():
@@ -113,29 +116,47 @@ def closures(ident, objects):
         yield f"# reach {' '.join(names)} : {sources}"
 
 
-def compile_names(zig, target, source, includes, out):
-    argv = [zig, 'cc', '-target', target, '-c', '-O0', '-w', *(f'-I{STD / d}' for d in includes),
-            '-o', str(out), str(STD / source)]
-    r = subprocess.run(argv, capture_output=True, text=True)
+def linux_compilers(directory):
+    """Clang's command line for each Linux target of the pinned musl kits, their headers unpacked in `directory`."""
+    try:
+        resources = subprocess.check_output(['clang', '--no-default-config', '-print-resource-dir'], text=True)
+    except FileNotFoundError:
+        sys.exit(f'{Path(sys.argv[0]).stem}: needs `clang` on the PATH')
+    for triple, pin in build_runtime.PINS.items():
+        kit = ROOT / build_runtime.bundle(triple)
+        if build_runtime.digest(kit) != pin:
+            sys.exit(f'wrong SHA-256: {kit}')
+        with tarfile.open(kit) as archive:
+            archive.extractall(directory, filter='data')
+    headers = Path(resources.strip()) / 'include'
+    return {triple: build_runtime.musl_cc(Path(directory), headers, triple) for triple in build_runtime.PINS}
+
+
+def compile_object(argv, out):
+    r = subprocess.run([*argv, '-o', out], capture_output=True, text=True)
     if r.returncode != 0:
-        sys.exit(f'std_c_names: `{" ".join(argv)}` failed\n{r.stderr}')
-    return symbols(out.read_bytes())
+        sys.exit(f'`{" ".join(map(str, argv))}` failed\n{r.stderr}')
+    return out.read_bytes()
+
+
+def compile_names(cc, source, includes, out):
+    return symbols(compile_object([*cc, '-c', '-O0', '-w', *(f'-I{STD / d}' for d in includes), STD / source], out))
 
 
 def headers():
     """Names headers and source closures, by path under `lib/std`."""
-    zig = shutil.which('zig') or sys.exit('std_c_names: needs `zig` on the PATH')
     mods = modules()
     sources = tomllib.loads((STD / 'kova.toml').read_text())['c']['sources']
     by_module = {m: [s for s in sources if owner(mods, s) == m] for m in mods}
     jobs = []
     with tempfile.TemporaryDirectory(prefix='std-c-names-') as tmp, ThreadPoolExecutor() as pool:
+        compilers = linux_compilers(tmp)
         for m, srcs in by_module.items():
             includes = sorted({str(Path(s).parent) for s in srcs})
-            for t in TARGETS:
+            for t, cc in compilers.items():
                 for k, s in enumerate(srcs):
                     out = Path(tmp) / f'{m.replace("/", "_")}-{t}-{k}.o'
-                    jobs.append((s, pool.submit(compile_names, zig, t, s, includes, out)))
+                    jobs.append((s, pool.submit(compile_names, cc, s, includes, out)))
         found = {s: (set(), set()) for s in sources}
         for source, job in jobs:
             for names, part in zip(found[source], job.result()):

@@ -3,28 +3,37 @@
 
 Hidden names are still global inside a static link, where a program's own mimalloc could clash
 with them. Rename every global or weak definition from the Linux and macOS heap objects into
-`kova__*` (`mi_malloc` is `kova__mi_malloc`). `build.zig` includes the header when compiling the
-private heap beside the C allocator. Run this after changing `vendor/mimalloc`.
+`kova__*` (`mi_malloc` is `kova__mi_malloc`). The runtime builds include the header when compiling
+the private heap beside the C allocator. Run this after changing `vendor/mimalloc`.
+
+Clang compiles the Linux objects on any host, against the pinned musl kits' headers. The macOS
+object needs Apple's SDK, so only an arm64 Mac compiles it. `heap_names_macos.json` keeps that
+result for the other hosts: the names macOS adds to Linux's, for one content of `vendor/mimalloc`
+and one deployment target. When either changes, `--check` fails until this runs on a Mac.
 """
 
 from concurrent.futures import ThreadPoolExecutor
+import hashlib
+import json
 from pathlib import Path
-import shutil
+import platform
 import struct
 import subprocess
 import sys
 import tempfile
 
+import build_runtime
 from macos_target import MACOS_MIN
-from std_c_names import defined_globals as elf_globals
+from std_c_names import compile_object, defined_globals as elf_globals, linux_compilers
 
 ROOT = Path(__file__).resolve().parents[1]
 HEAP = ROOT / 'vendor/mimalloc'
 HEADER = HEAP / 'kova_names.h'
+MACOS = Path(__file__).with_name('heap_names_macos.json')
 # The paths it reads, from the repository root: `test.py fast` runs it after a change to one.
-READS = r'(?:vendor/mimalloc/|compiler/src/target/target\.kova$|tools/(?:macos_target|std_c_names)\.py$)'
-MACOS = 'aarch64-macos.' + MACOS_MIN
-TARGETS = (MACOS, 'x86_64-linux-gnu.2.34', 'aarch64-linux-gnu.2.34')
+READS = (r'(?:vendor/(?:mimalloc|runtime)/|compiler/src/target/target\.kova$|'
+         r'tools/(?:(?:build_runtime|macos_target|std_c_names)\.py|heap_names_macos\.json)$)')
+FLAGS = ('-c', '-O2', '-w', '-fPIC', '-fvisibility=hidden', '-DNDEBUG', f'-I{HEAP / "include"}', HEAP / 'src/static.c')
 
 
 def macho_globals(obj: bytes):
@@ -47,20 +56,48 @@ def macho_globals(obj: bytes):
     return names
 
 
-def compile_names(zig, target, tmp):
-    out = Path(tmp) / f'{target}.o'
-    argv = [zig, 'cc', '-target', target, '-c', '-O2', '-w', '-fPIC', '-fvisibility=hidden', '-DNDEBUG',
-            f'-I{HEAP / "include"}', '-o', str(out), str(HEAP / 'src/static.c')]
-    r = subprocess.run(argv, capture_output=True, text=True)
-    if r.returncode != 0:
-        sys.exit(f'heap_names: `{" ".join(argv)}` failed\n{r.stderr}')
-    return (macho_globals if target == MACOS else elf_globals)(out.read_bytes())
-
-
-def header():
-    zig = shutil.which('zig') or sys.exit('heap_names: needs `zig` on the PATH')
+def linux_names():
     with tempfile.TemporaryDirectory(prefix='heap-names-') as tmp, ThreadPoolExecutor() as pool:
-        found = set().union(*pool.map(lambda target: compile_names(zig, target, tmp), TARGETS))
+        objects = [pool.submit(compile_object, [*cc, *FLAGS], Path(tmp) / f'{triple}.o')
+                   for triple, cc in linux_compilers(tmp).items()]
+        return set().union(*(elf_globals(o.result()) for o in objects))
+
+
+def heap_digest():
+    """The content of every file the compiler can read, by path: not the header this writes, nor the notes."""
+    files = build_runtime.tree(HEAP / 'src') | {f'include/{k}': v for k, v in build_runtime.tree(HEAP / 'include').items()}
+    return hashlib.sha256(json.dumps(files, sort_keys=True).encode()).hexdigest()
+
+
+def macos_record(linux):
+    """What compiling for macOS on this Mac adds to the Linux names."""
+    clang = ['xcrun', '--sdk', 'macosx', 'clang']
+    with tempfile.TemporaryDirectory(prefix='heap-names-') as tmp:
+        names = macho_globals(compile_object([*clang, f'--target=arm64-apple-macos{MACOS_MIN}', *FLAGS], Path(tmp) / 'macos.o'))
+    version = subprocess.check_output([*clang, '--version'], text=True).splitlines()[0]
+    return dict(mimalloc=heap_digest(), macos=MACOS_MIN, compiler=version, names=sorted(names - linux))
+
+
+def macos_names(linux, check):
+    """The names to add for macOS: this Mac's, or those recorded for these sources."""
+    record = json.loads(MACOS.read_text())
+    if (platform.system(), platform.machine()) == ('Darwin', 'arm64'):
+        fresh = macos_record(linux)
+        # Another version of Apple's compiler alone does not make the record stale.
+        if any(fresh[key] != record[key] for key in ('mimalloc', 'macos', 'names')):
+            if check:
+                sys.exit(f'heap_names: {MACOS.name} is out of date (run `python3 tools/heap_names.py` on this Mac)')
+            MACOS.write_text(json.dumps(fresh, indent=2) + '\n')
+        return fresh['names']
+    if (record['mimalloc'], record['macos']) != (heap_digest(), MACOS_MIN):
+        sys.exit('heap_names: vendor/mimalloc or the macOS deployment target changed since the macOS names were '
+                 'recorded; run `python3 tools/heap_names.py` on an arm64 Mac')
+    return record['names']
+
+
+def header(check):
+    found = linux_names()
+    found |= set(macos_names(found, check))
     names = sorted(n for n in found if not n.startswith('kova_'))
     lines = [
         '// Generated from mimalloc\'s sources by tools/heap_names.py: do not edit.',
@@ -75,7 +112,7 @@ def main(argv):
     check = argv[1:] == ['--check']
     if argv[1:] and not check:
         sys.exit('usage: heap_names.py [--check]')
-    text = header()
+    text = header(check)
     if HEADER.exists() and HEADER.read_text() == text:
         return 0
     if check:
