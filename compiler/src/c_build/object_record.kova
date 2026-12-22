@@ -51,7 +51,26 @@ fn record_checksum(name: String, bytes: []u8, digest: store::Key) store::Key {
     return key.finish()
 }
 
+// A record's content, once its checksum holds, and the digest of the object it names.
+struct RecordBytes {
+    bytes: String,
+    digest: store::Key,
+}
+
 fn load_object_record(dir: fs::Dir, name: String, io: std::Io) ?CacheEntry {
+    let loaded: ?RecordBytes = load_record_bytes(dir, name, io)
+    if loaded == null {
+        return null
+    }
+    let digest: store::Key = loaded.digest
+    let record: ?ObjectRecord = decode_object_record(own loaded.bytes)
+    if record == null {
+        return null
+    }
+    return CacheEntry{ record: own record, digest: digest }
+}
+
+fn load_record_bytes(dir: fs::Dir, name: String, io: std::Io) ?RecordBytes {
     let opened: fs::FileReader!std::IoError = dir.open_reader(name, io)
     if opened.error != null {
         return null
@@ -77,11 +96,16 @@ fn load_object_record(dir: fs::Dir, name: String, io: std::Io) ?CacheEntry {
         return null
     }
     bytes->keep_first(end)
-    let record: ?ObjectRecord = decode_object_record(own bytes)
-    if record == null {
-        return null
+    return RecordBytes{ bytes: own bytes, digest: digest }
+}
+
+fn is_object_name(name: []u8) bool {
+    for b in name {
+        if !ascii::is_hex_digit(b) {
+            return false
+        }
     }
-    return CacheEntry{ record: own record, digest: digest }
+    return name.len() == 32
 }
 
 // The wire matches the object cache's existing name, observations, depfile paths and root.
@@ -91,13 +115,8 @@ pub fn decode_object_record(bytes: own String) ?ObjectRecord {
     }
     var c = Cursor{ .. }
     let name: c_table::Span = c->counted_span(bytes)
-    if c.bad || name.len != 32 {
+    if c.bad || !is_object_name(span_bytes(bytes, name)) {
         return null
-    }
-    for b in span_bytes(bytes, name) {
-        if !ascii::is_hex_digit(b) {
-            return null
-        }
     }
     let closure: ?List<c_table::Observation> = c->observations(bytes)
     if closure == null || closure.len() == 0 {
@@ -357,19 +376,31 @@ fn (input: ObjectInput).publish(
     if evidence.enabled {
         evidence->object(cwd, source, closure.names, closure.observations, io)
     }
+    let name: String = object_token(io)
+    let bytes: List<u8> = encode_object_record(
+        name,
+        cwd,
+        closure.names,
+        closure.observations,
+        paths,
+    )
+    try keep_object(dir, input.record, object_file(name, input.in_std), out, own bytes, io)
+}
+
+// Copies the object `out` into the cache as `file`, then publishes the record that names it.
+// Two builds may both keep one: each has its own object, and the last record stands.
+fn keep_object(
+    dir: fs::Dir,
+    record: String,
+    file: String,
+    out: String,
+    bytes: own List<u8>,
+    io: std::Io,
+) !std::IoError {
     hold try dir.open_lock(".", fs::LockMode.Shared, io) {
-        let name: String = object_token(io)
-        let file: String = object_file(name, input.in_std)
         let object: fs::FileReader = try fs::FileReader.open(out, io)
         let digest: store::Key = try copy_new_object(object, dir, file, io)
-        let bytes: List<u8> = encode_object_record(
-            name,
-            cwd,
-            closure.names,
-            closure.observations,
-            paths,
-        )
-        let wrote: !std::IoError = write_object_record(dir, input.record, own bytes, digest, io)
+        let wrote: !std::IoError = write_object_record(dir, record, own bytes, digest, io)
         if wrote.error != null {
             if dir.remove_file(file, io).error != null {}
             return wrote.error
