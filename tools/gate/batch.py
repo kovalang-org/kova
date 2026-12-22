@@ -29,7 +29,7 @@ import time
 
 sys.dont_write_bytecode = True
 from chunks import (CASE_JOBS, CASE_RUNNER, CASE_SHARDS, CLASSES, PYTHON_RUNNER, CaseLanes, Lane, case_paths, case_rows,
-                    class_counts, diagnostic_only, group, select, verify_lowered)
+                    class_counts, diagnostic_only, group, select, stage_cases, verify_lowered)
 from extras import BENCHMARKS, benchmark_tiers
 from preflight import EVERY_MACHINE, TIME, TIMEOUT, WORKERS, check_tool_capabilities, required_tools, shard_needs_go
 import case_files
@@ -1537,8 +1537,11 @@ def std_case_pass(g, scope, lane):
     native = target_cases().NATIVE.get(target_cases().host_target())
     case_pass = native.passes[0] if native and not diff else None
     flags = ['--mode=check'] if diff else case_pass.flags if case_pass else ['--mode=ordinary']
-    step = g.run(lane, 'run', [*CASE_RUNNER, g.candidate, g.root / 'tests/cases', *flags, f'--jobs={CASE_JOBS}',
-                               f'--report={report}'], kind='cases', cap=IN_PLACE_WALL_CAP, evidence=(report,), env=env)
+    # Outside the checkout, whose root is a package: a case with no manifest of its own would find that one.
+    cases = g.tmp / f'{lane}-cases'
+    step = g.run(lane, 'run', [*CASE_RUNNER, g.candidate, cases, *flags, f'--jobs={CASE_JOBS}', f'--report={report}'],
+                 kind='cases', cap=IN_PLACE_WALL_CAP, evidence=(report,), env=env,
+                 prepare=lambda: stage_cases(case_paths(g.root), cases, sorted(scope)))
     failures = step.errors(allowed=(0, 1, 125) if case_pass else (0,))
     mode = 'check' if diff else 'written-static' if '--mode=written-static' in flags else 'ordinary'
     failures += check_cases.validate(report, scope, step.summary, mode, case_pass.ratchet if case_pass else None,
