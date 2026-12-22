@@ -22,6 +22,12 @@ import reference_cache
 from routing import command_ratchet
 
 
+def image_writer(path, body='echo "$KOVA_SELFHOST_STD_SOURCE $KOVA_SELFHOST_RUNTIME_ID" >"$2"'):
+    path.write_text(f'#!/bin/sh\ntest "$1" = --internal-std-prefix-image || exit 2\n{body}\n')
+    path.chmod(0o755)
+    return path
+
+
 class CasesRunner(unittest.TestCase):
     def test_classifies_first_difference_but_preserves_named_refusals(self):
         argv = ['<kova>', 'check', '.']
@@ -715,14 +721,14 @@ class CheckContract(unittest.TestCase):
         self.prepare('expressions/vector_in_interpolation')
         name = 'expressions/vector_in_interpolation'
         root = self.trace.parent
-        candidate = root / 'kova'
-        candidate.touch()
+        candidate = image_writer(root / 'kova')
         args = SimpleNamespace(candidate=candidate, scratch=root, qualify='baseline-python', jobs=1)
         frozen_case = frozen.load(root)[name]
         all_paths = [self.case, shutil.copytree(self.case, self.case.with_name('unratcheted'))]
         visits = []
 
-        live = {'KOVA_SELFHOST_STD_SOURCE': 'live', 'KOVA_SELFHOST_STD_PREFIX': 'prefix'}
+        live = {'KOVA_SELFHOST_STD_SOURCE': 'live', 'KOVA_SELFHOST_STD_PREFIX': 'prefix',
+                'KOVA_SELFHOST_RUNTIME_ID': 'ab' * 32}
 
         def observer(paths, jobs, *, candidate_inputs, reference=None, inventory=False):
             self.assertEqual(paths, all_paths if inventory else [self.case])
@@ -730,9 +736,11 @@ class CheckContract(unittest.TestCase):
                 self.assertIsNone(reference)
                 self.assertEqual(candidate_inputs, live)
             else:
-                self.assertNotIn('KOVA_SELFHOST_STD_PREFIX', candidate_inputs)
-                self.assertEqual(candidate_inputs['KOVA_INTERNAL_NO_STD_PREFIX_IMAGE'], '1')
+                self.assertNotIn('KOVA_INTERNAL_NO_STD_PREFIX_IMAGE', candidate_inputs)
                 std = Path(candidate_inputs['KOVA_SELFHOST_STD_SOURCE'])
+                image = Path(candidate_inputs['KOVA_SELFHOST_STD_PREFIX'])
+                self.assertEqual(image.read_text(), f'{std} {live["KOVA_SELFHOST_RUNTIME_ID"]}\n')
+                self.assertEqual(len(image.with_name('std.inputs').read_bytes()), 64)
                 self.assertEqual(std, reference.parent / 'lib/std')
                 self.assertTrue((std / 'slice.kova').is_file())
                 self.assertEqual((reference / self.case.name / 'run-eligible').read_bytes(), b'1')
@@ -761,6 +769,35 @@ class CheckContract(unittest.TestCase):
                     ValueError, 'corrupt baseline'):
                 qualification.qualify(args, [self.case], all_paths, self.keys)
             self.assertEqual(visits, [False, True])
+
+    def test_std_image_is_bound_to_its_sources_and_writer(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            std = root / 'std'
+            (std / 'a').mkdir(parents=True)
+            for name, text in (('b.kova', 'b'), ('a/z.c', 'z'), ('a.kova', 'a')):
+                (std / name).write_text(text)
+            build = 'cd' * 32
+
+            def record(name, writer='cat "$KOVA_SELFHOST_STD_SOURCE/b.kova" >"$2"'):
+                candidate = image_writer(root / f'{name}-kova', writer)
+                with patch.dict(os.environ, KOVA_SELFHOST_STD_PREFIX='foreign', KOVA_SELFHOST_STD_SNAPSHOT='foreign',
+                                KOVA_INTERNAL_NO_STD_PREFIX_IMAGE='1'):
+                    image = qualification.std_image(candidate, std, root / name, build)
+                return image.read_text(), (image.with_name('std.inputs')).read_bytes()
+
+            # Names sort as bytes of the whole relative path, as the compiler sorts them.
+            fields = b'kova store/v2', bytes.fromhex(build), b'std inputs', b'1', b'a.kova', b'a', b'a/z.c', b'z', b'b.kova', b'b'
+            digest = hashlib.sha256(b''.join(len(f).to_bytes(8, 'little') + f for f in fields)).digest()
+            self.assertEqual(record('first'), ('b', bytes.fromhex(build) + digest))
+            (std / 'a/z.c').write_text('changed')
+            self.assertNotEqual(record('changed')[1][32:], digest)
+            clean = 'test -z "$KOVA_SELFHOST_STD_PREFIX$KOVA_SELFHOST_STD_SNAPSHOT$KOVA_INTERNAL_NO_STD_PREFIX_IMAGE"'
+            self.assertEqual(record('clean', f'{clean} && echo ok >"$2"')[0], 'ok\n')
+            with self.assertRaisesRegex(ValueError, 'no std declarations image'):
+                record('empty', ': >"$2"')
+            with self.assertRaises(subprocess.CalledProcessError):
+                record('failed', 'exit 1')
 
     def test_stale_inputs(self):
         self.prepare()

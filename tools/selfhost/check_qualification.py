@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tarfile
 import tempfile
 import time
@@ -65,15 +66,42 @@ def collect(compiler, receipt, observer, *, record=False):
     oracle.collect(exe, root, observe, receipt)
 
 
-def frozen_inputs(root, inputs):
+def frozen_inputs(root, inputs, candidate):
+    """Give the candidate the producer's std and a declarations image it writes from exactly those sources."""
     # Checked-body spans refer to the exact std sources embedded in the producer.
     producer = '2dabda44b17ed670bff1783f3aec3f1e72bf2d24'
     archive = subprocess.check_output(['git', 'archive', producer, 'lib/std'], cwd=oracle.ROOT)
     with tarfile.open(fileobj=io.BytesIO(archive)) as sources:
         sources.extractall(root, filter='data')
-    env = inputs | {'KOVA_SELFHOST_STD_SOURCE': str(root / 'lib/std'), 'KOVA_INTERNAL_NO_STD_PREFIX_IMAGE': '1'}
-    env.pop('KOVA_SELFHOST_STD_PREFIX', None)
-    return env
+    std = root / 'lib/std'
+    image = std_image(candidate, std, root / 'std-image', inputs[runner.BOOTSTRAP_ID])
+    return inputs | {'KOVA_SELFHOST_STD_SOURCE': str(std), 'KOVA_SELFHOST_STD_PREFIX': str(image)}
+
+
+def std_image(candidate, std, assets, build):
+    # Without an image the compiler checks std in the same arena as the package
+    # and reuses no summaries, so it cannot replay the baseline's warm checks.
+    # The compiler uses the image only if it decodes and std.inputs names this
+    # build and the digest of the source directory. Otherwise it reads the
+    # sources: a warning or the lost replay then fails parity.
+    sys.path.insert(0, str(oracle.ROOT / 'tools/gate'))
+    sys.path.insert(0, str(oracle.ROOT / 'tools'))
+    try:
+        from std_objects import std_digest
+    finally:
+        del sys.path[:2]
+    assets.mkdir()
+    image = assets / 'std-prefix.image'
+    env = {'PATH': '/usr/bin', 'LC_ALL': 'C', 'HOME': str(assets), 'TMPDIR': str(assets),
+           'KOVA_SELFHOST_STD_SOURCE': str(std), runner.BOOTSTRAP_ID: build}
+    subprocess.run([candidate, '--internal-std-prefix-image', image], env=env, check=True)
+    if not image.is_file() or not image.stat().st_size:
+        raise ValueError('candidate wrote no std declarations image')
+    names = sorted(os.fsencode(path.relative_to(std)) for path in std.rglob('*') if not path.is_dir())
+    identity = bytes.fromhex(build)
+    digest = std_digest(identity, {name: (std / os.fsdecode(name)).read_bytes() for name in names})
+    (assets / 'std.inputs').write_bytes(identity + digest)
+    return image
 
 
 def qualify(args, paths, health_paths, ratchet):
@@ -100,7 +128,7 @@ def qualify(args, paths, health_paths, ratchet):
             frozen = None
             parity_inputs = inputs
         else:
-            parity_inputs = frozen_inputs(root, inputs)
+            parity_inputs = frozen_inputs(root, inputs, args.candidate)
             for path in paths:
                 case = frozen[path.relative_to(oracle.CASES).as_posix()]
                 decision = left / path.name / 'run-eligible'
