@@ -58,11 +58,40 @@ extern char **environ;
 // options belong to the user's runtime, not to every process on the way to
 // it. Bracket the bundled heap's priority-101 constructor; restore the
 // original vector before any command, loaded runtime or child sees it.
+//
+// What the heap sees instead is one choice of the compiler's own. It asks for huge pages 1 GiB at
+// a time, and a page fault there that finds no free 2 MiB block stops to compact memory, mostly in
+// vain: a third of the compiler's time on a host whose memory is fragmented. So it asks only where
+// Linux has that 1 GiB free in such blocks now. The choice is the heap's, not the process's: no
+// child inherits it, and a program the compiler runs in memory has a heap of its own.
+static size_t free_huge_pages(void) {
+    // `Node 0, zone   Normal   34476  65000 ...`: the free blocks of 1, 2, 4 ... pages.
+    char text[8192];
+    const int fd = open("/proc/buddyinfo", O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return 0;
+    size_t len = 0;
+    for (ssize_t n; len < sizeof text - 1 && (n = read(fd, text + len, sizeof text - 1 - len)) > 0;) len += (size_t)n;
+    close(fd);
+    text[len] = 0;
+    size_t pages = 0;
+    for (char *at = text; (at = strstr(at, "zone")) != NULL;) {
+        at += strlen("zone");
+        at += strspn(at, " ");
+        at += strcspn(at, " \n");
+        for (int order = 0; *(at += strspn(at, " ")) >= '0' && *at <= '9'; order++) {
+            const size_t blocks = strtoul(at, &at, 10);
+            if (order >= 9) pages += blocks << (order - 9);
+        }
+    }
+    return pages;
+}
+
 static char **launch_environment;
 static void compiler_heap_environment(void) {
-    static char *empty[] = {NULL};
+    static char *asks[] = {NULL};
+    static char *never_asks[] = {"MIMALLOC_ALLOW_THP=0", NULL};
     launch_environment = environ;
-    environ = empty;
+    environ = free_huge_pages() >= 512 ? asks : never_asks;
 }
 __attribute__((used, section(".init_array.00100")))
 static void (*const before_heap)(void) = compiler_heap_environment;
