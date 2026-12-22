@@ -6,7 +6,8 @@
 #include <stdint.h>
 
 // Disables this thread's alternate signal stack, so the runtime's start puts its own there, as
-// in a written program; false where the system refused.
+// in a written program, and on macOS drops the fault handlers of the runtime this process started
+// in; false where the system refused.
 bool kova_hosted_no_alt_stack(void);
 
 uint64_t kova_hosted_page_size(void);
@@ -79,9 +80,12 @@ void kova_hosted_ready_test(uint8_t setup);
 bool kova_hosted_test_streams(const int32_t *streams);
 void kova_hosted_execute_mode(void);
 
-// Linux helper launch. Descriptors are close-on-exec and above stderr.
-// The image is immutable; the report keeps its size but remains writable.
+// The helper's launch. Descriptors are close-on-exec and above stderr.
+// A new file no other process can open: a memory file on Linux, on macOS an unlinked one in
+// the temporary directory. -errno where it can't be made.
 int32_t kova_hosted_private_file(bool report);
+// Once written: on Linux the image is immutable from here on and the report keeps its size but
+// remains writable. macOS has no seals: the report is grown to its size there.
 bool kova_hosted_seal(int32_t fd, bool report);
 bool kova_hosted_socket_pair(int32_t *pair);
 // One sendmsg: both streams with the first bytes, none thereafter. Bytes sent or -errno.
