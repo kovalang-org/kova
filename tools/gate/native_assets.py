@@ -129,7 +129,7 @@ def asset_stamp(root, metadata):
     sources = {name: metadata[name] for name in ('compiler', 'reader', 'seed', 'recipe')}
     return baseline.digest(dict(c=c_inputs(root, metadata['toolchain']['linker']), sources=sources,
                                  writer=runtime.digest(root / runtime.WRITER),
-                                 pack_roots=runtime.digest(root / 'src/std_demand.txt')))
+                                 pack_roots=runtime.digest(root / 'compiler/std_demand.txt')))
 
 
 def install(root, prefix, binary, metadata, seed_env, queue, environment, *, cold=False, reader_host=None):
@@ -193,7 +193,7 @@ def produce(dest, stamp, binary, sdk, linker, mode=None):
 def darwin_stamp(sdk):
     return baseline.digest(dict(sdk=sdk.record, seed=seed_build.PUBLIC['macos-arm64'].manifest,
                                 compiler=seed_build.sources(Path('compiler')), std=runtime.tree(Path('lib/std')),
-                                pack_roots=runtime.digest(Path('src/std_demand.txt')),
+                                pack_roots=runtime.digest(Path('compiler/std_demand.txt')),
                                 recipes=[runtime.digest(Path(p)) for p in (__file__, runtime.__file__, runtime.WRITER)]))
 
 

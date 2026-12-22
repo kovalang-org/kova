@@ -161,13 +161,13 @@ class NativeBuild(unittest.TestCase):
         self.product = 'A'
         self.deterministic = True
 
-    def test_arm_release_reader_is_independent_of_seed_and_local_prefix(self):
+    def test_arm_reader_is_independent_of_seed_and_local_prefix(self):
         for host in ('linux-arm64', 'macos-arm64'):
             reader = self.root / 'vendor/cread' / host
             cread = release_seed.cread
-            self.assertEqual(cread.reader_dirs(self.root, host, self.builder),
-                             (self.builder / 'include', self.builder / 'lib'))
-            self.assertEqual(cread.release_env(self.root, host), {'CC': f'cc -L{reader}', 'CPATH': str(reader)})
+            expected = {'CC': f'cc -L{reader}', 'CPATH': str(reader)}
+            self.assertEqual(cread.release_env(self.root, host), expected)
+            self.assertEqual(cread.compiler_env(self.root, host, self.builder), expected)
             metadata = seed_build.inputs(self.root, self.builder, reader_host=host)
             self.assertEqual(metadata['reader'], seed_build.sources(reader))
             self.assertNotEqual(metadata['reader'], seed_build.inputs(self.root, self.builder)['reader'])
@@ -475,7 +475,7 @@ class NativeBuild(unittest.TestCase):
         writer = self.root / native_assets.runtime.WRITER
         writer.parent.mkdir()
         writer.write_text('one')
-        hints = self.root / 'src/std_demand.txt'
+        hints = self.root / 'compiler/std_demand.txt'
         hints.parent.mkdir(exist_ok=True)
         hints.write_text('roots')
         binary = self.root / 'kova'
@@ -510,7 +510,7 @@ class NativeBuild(unittest.TestCase):
         writer = self.root / native_assets.runtime.WRITER
         writer.parent.mkdir()
         writer.write_text('index writer')
-        hints = self.root / 'src/std_demand.txt'
+        hints = self.root / 'compiler/std_demand.txt'
         hints.parent.mkdir(exist_ok=True)
         hints.write_text('roots')
         binary = self.root / 'kova'
@@ -519,7 +519,7 @@ class NativeBuild(unittest.TestCase):
 
         def build(argv, **kwargs):
             self.assertEqual(argv[-1], '--cold')
-            hints.write_text('changed')
+            writer.write_text('changed')
 
         with (patch.object(native_assets, 'c_inputs', return_value='c'),
               patch.object(native_assets, 'cached', side_effect=AssertionError('unexpected reuse')),
@@ -532,7 +532,7 @@ class NativeBuild(unittest.TestCase):
         writer = self.root / native_assets.runtime.WRITER
         writer.parent.mkdir()
         writer.write_text('index writer')
-        hints = self.root / 'src/std_demand.txt'
+        hints = self.root / 'compiler/std_demand.txt'
         hints.parent.mkdir(exist_ok=True)
         hints.write_text('roots')
         binary = self.root / 'kova'
@@ -630,8 +630,8 @@ class NativeBuild(unittest.TestCase):
 
     def test_darwin_install_rechecks_pack_roots_before_publishing(self):
         self.enterContext(chdir(self.root))
-        roots = Path('src/std_demand.txt')
-        roots.parent.mkdir()
+        roots = Path('compiler/std_demand.txt')
+        roots.parent.mkdir(exist_ok=True)
         roots.write_text('original')
         writer = native_assets.runtime.WRITER
         writer.parent.mkdir()

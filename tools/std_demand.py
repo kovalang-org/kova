@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Regenerate std's development code pack roots from source builds.
 
-    python3 tools/std_demand.py zig-out/bin/kova
+    python3 tools/std_demand.py kova-out/compiler/bin/kova   # tools/dev_compiler.py's
 
 Count each program once per image form. Plain functions are implicit. The
 compiler resolves the remaining hints against embedded std alone, so stale
@@ -53,6 +53,14 @@ def collect(kova, work, job):
             return set(symbols(f))
 
 
+def write(text, root=ROOT):
+    (root / 'compiler/std_demand.txt').write_text(text)
+    # The frozen Zig compiler embeds its own copy.
+    frozen = root / 'src/std_demand.txt'
+    if frozen.exists():
+        frozen.write_text(text)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('kova', type=Path)
@@ -69,7 +77,7 @@ def main():
     roots = sorted({name for (_, name), count in counts.items() if count >= 2})
     if not roots:
         raise SystemExit('no demand found')
-    (ROOT / 'src/std_demand.txt').write_text(''.join(name + '\n' for name in roots))
+    write(''.join(name + '\n' for name in roots))
 
 
 if __name__ == '__main__':
