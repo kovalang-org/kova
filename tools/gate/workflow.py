@@ -5,7 +5,7 @@ around tools/test.py, which plans, runs and judges it.
   tools/gate/workflow.py setup DIR      the host's packages (and on Linux its user manager); the bootstrap seed, and Go in DIR;
                                         on another branch, its commit as main (in a GitHub Actions job only)
   tools/gate/workflow.py archive-setup DIR   host tools for archive cases (no Zig or seed)
-  tools/gate/workflow.py seed [FILE]    install the public seed and dependency, or verify and install a local seed offline
+  tools/gate/workflow.py seed [FILE]    install the public seed, or verify and install a local seed offline
   tools/gate/workflow.py zig DIR        Zig alone, for the external Zig consumer (tests/probes/zig_interop.py)
   tools/gate/workflow.py report OUT     the job summary, and the artifact's files in OUT
   tools/gate/workflow.py status start|end   the job's commit status, on a whole run only
@@ -161,9 +161,6 @@ def install_seed(archive=None):
             raise SystemExit('wrong bootstrap seed source')
         staged.rename(dest)
     print(f'bootstrap seed: {dest}')
-    if not archive:  # Hosted setup only. Installing a local archive must stay offline.
-        subprocess.run([sys.executable, '-I', '-S', ROOT / 'tools/bootstrap/seed.py', 'deps',
-                        dest, pin.manifest], check=True)
 
 
 def setup(directory, *, archive=False):

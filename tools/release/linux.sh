@@ -3,7 +3,7 @@
 #
 #   bash tools/release/linux.sh OUT DARWIN DARWIN_SHA256
 #
-# From the repository root of a clean checkout, with rootless Podman and the public seed and its Git dependency
+# From the repository root of a clean checkout, with rootless Podman and the public seed
 # already provisioned (`python3 tools/gate/workflow.py seed`). OUT is an empty directory outside the checkout, DARWIN
 # build_darwin.py's macOS archives and DARWIN_SHA256 the digest of their manifest from the machine that made them.
 # OUT/kova-<platform>.tar.gz and OUT/SHA256SUMS are written only once every check here has passed.
@@ -24,18 +24,17 @@ esac
 out=$(realpath "$1")
 darwin=$(realpath "$2") darwin_sha256=$3
 source=$(git rev-parse HEAD)
-read -r pin entry < <(python3 -B -c '
+pin=$(python3 -B -c '
 import sys
 sys.path[:0] = ["tools", "tools/gate"]
 import seed_build
-print(seed_build.PUBLIC[sys.argv[1]].manifest, seed_build.seed.KSTASH_ENTRY)' "$target")
-entry=$(realpath "${XDG_CACHE_HOME:-$HOME/.cache}/$entry")
+print(seed_build.PUBLIC[sys.argv[1]].manifest)' "$target")
 podman build -t "localhost/kova-$target" -f "tools/release/Containerfile.$target" tools/release
 run=(podman run --rm --network none --security-opt label=disable --cap-drop all)
 "${run[@]}" -v "$PWD:/src:ro" -w /src -v "$out:/work" -v "$darwin:/darwin:ro" \
     -v "$(git rev-parse --path-format=absolute --git-common-dir):/git:ro" -e GIT_DIR=/git \
     -v "$(realpath "$HOME/.local/share/kova/seeds/$pin"):/root/.local/share/kova/seeds/$pin:ro" \
-    -v "$entry:/root/.cache/kova/deps/${entry##*/}:ro" "localhost/kova-$target" bash -euc '
+    "localhost/kova-$target" bash -euc '
     set -o pipefail
     seed=(/usr/bin/python3.12 -BI -S tools/bootstrap/seed.py)
     bootstrap=()

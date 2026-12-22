@@ -1,6 +1,5 @@
 //! Project the live declaration or its cached callee; no parameter lists
 //! are copied across recursive calls.
-import std
 import std::math
 import kova_selfhost::ast
 import kova_selfhost::checked
@@ -234,17 +233,6 @@ fn engine_fn_word(iterator_: bool) String {
     return "fn"
 }
 
-// The cold checker has no containment scope. An audited scan depends on
-// absent candidates too, even if the scope already covers every row.
-// zig: checked.zig:Reads.Kind
-enum EngineReadKind implements std::Equality {
-    Info,
-    Sig,
-    Constant,
-    Function,
-    Decl,
-}
-
 // zig: checked.zig:Frozen.get
 fn (s: mut TypeStore)->engine_frozen_info(i: u32) TypeRow!BodyError in s {
     if s->demand(i) == null {
@@ -262,18 +250,9 @@ fn (s: mut TypeStore)->engine_frozen_infos(end: u32) !BodyError {
 
 // zig: tables.zig:infoAt
 fn (c: mut Engine)->engine_info_at(i: u32) TypeRow!BodyError in c {
-    try c->note_info(i)
     if i < c.input.types.frozen_len() {
         return try c.input.types->engine_frozen_info(i)
     }
-    // A helper can return a C record even to a file without import c.
-    // Its fields can include earlier macro installations, but this file's
-    // probes lack the writer history. Don't publish such reads.
-    let row: TypeRow = c.input.types.row(i)
-    if row.c_record == null || c.input.c != null {
-        return row
-    }
-    c.input.types.observed_c = true
     return c.input.types.row(i)
 }
 
@@ -291,61 +270,18 @@ fn (c: mut Engine)->engine_table_type_at(i: u32) TypeRow!BodyError in c {
 // walking, since a body can append instances during a scan.
 // zig: tables.zig:allInfos
 fn (c: mut Engine)->engine_all_infos(end: u32) u32!BodyError {
-    try c->engine_reads_note(EngineReadKind.Info, null)
     try c.input.types->engine_frozen_infos(math::min(end, c.input.types.frozen_len()))
     return end
 }
 
 // zig: tables.zig:storedTypes
-fn (c: mut Engine)->engine_stored_types() u32!BodyError {
-    try c->engine_reads_note(EngineReadKind.Info, null)
+fn (c: Engine).engine_stored_types() u32!BodyError {
     return c.input.types.len()
 }
 
 // zig: tables.zig:Table.allTypes
-fn (c: mut Engine)->engine_table_all_types() u32!BodyError {
-    return try c->engine_stored_types()
-}
-
-// A type ordinal can also name a private row beyond the frozen table.
-// Bound it before testing the bit, or it could alias a keyed signature.
-fn (c: mut Engine)->note_info(i: u32) !BodyError {
-    let current: ?u32 = c.read_scope
-    if current != null {
-        let a: ?DeclarationAudit = c.input.audit
-        if (
-            a == null
-            || a.current == null
-            || !a.current.guarded
-            || usize(i) >= a.current.n_types
-            || !a.current.body.contains(i)
-        ) {
-            try c->engine_reads_record(current, EngineReadKind.Info, usize(i), 1)
-        }
-    }
-}
-
-// zig: checked.zig:Reads.note
-fn (c: mut Engine)->engine_reads_note(kind: EngineReadKind, i: ?usize) !BodyError {
-    let current: ?u32 = c.read_scope
-    if current == null {
-        return
-    }
-    // Only keyed table rows are available directly. Keep scans, private
-    // rows and all unproved accesses on the observed path.
-    let audit: ?DeclarationAudit = c.input.audit
-    if kind == EngineReadKind.Sig && i != null && audit != null {
-        let scope: ?ReadScope = audit.current
-        if (
-            scope != null
-            && scope.guarded
-            && i < scope.n_sigs
-            && scope.body.contains(u32(scope.n_types + i))
-        ) {
-            return
-        }
-    }
-    try c->engine_reads_record(current, kind, i ?? usize.MAX, 1)
+fn (c: Engine).engine_table_all_types() u32!BodyError {
+    return try c.engine_stored_types()
 }
 
 // Rows stay valid while the diagnostic search re-enters the checker.
@@ -395,8 +331,7 @@ fn (c: Engine).engine_sig_count() u32 {
 }
 
 // zig: tables.zig:Table.sigScanEnd
-fn (c: mut Engine)->engine_sig_scan_end() u32!BodyError {
-    try c->engine_reads_note(EngineReadKind.Sig, null)
+fn (c: Engine).engine_sig_scan_end() u32!BodyError {
     return c.engine_sig_count()
 }
 
@@ -407,14 +342,12 @@ fn (input: BodyInput).engine_local_signature_rows() []SignatureRow in input {
 }
 
 // zig: tables.zig:Table.localSigs
-fn (c: mut Engine)->engine_local_sigs() []SignatureRow!BodyError in c {
-    try c->engine_reads_note(EngineReadKind.Sig, null)
+fn (c: Engine).engine_local_sigs() []SignatureRow!BodyError in c {
     return c.input.engine_local_signature_rows()
 }
 
 // zig: tables.zig:Table.sigRuns
-pub fn (c: mut Engine)->engine_sig_runs() [2]EngineSigRun!BodyError {
-    try c->engine_reads_note(EngineReadKind.Sig, null)
+pub fn (c: Engine).engine_sig_runs() [2]EngineSigRun!BodyError {
     let installed: EngineSigRun
     let prefix: ?Prefix = c.input.types.installed()
     if prefix != null {
@@ -435,7 +368,6 @@ fn (c: Engine).signature_scan_key(slot: u32) EngineSignature {
 
 // zig: tables.zig:Table.sigAt
 fn (c: mut Engine)->engine_signature_at(func: u32) EngineSignature!BodyError {
-    try c->engine_reads_note(EngineReadKind.Sig, usize(func))
     return try c->signature_key(func)
 }
 
@@ -548,14 +480,6 @@ fn (c: Engine).engine_source_in_std(src: SourceRef) bool {
             let file: usize = usize(src.index)
             return file < c.input.units.len() && c.declaration_source(file).in_std
         }
-        SourceRef.Std, SourceRef.Object => return true
-    }
-}
-
-// storage: The same declaring-source bit when units are held by the package driver.
-fn (src: SourceRef).fp_std(units: []Unit) bool {
-    match src {
-        SourceRef.File => return units[usize(src.index)].src.in_std
         SourceRef.Std, SourceRef.Object => return true
     }
 }
@@ -799,13 +723,10 @@ pub fn (c: mut Engine)->engine_find_builtin(t: checked::Type, name: String) ?u32
         let scan: EngineTypeIndexes = try c->engine_indexes()
         let slot: u32 = scan.builtins[i]
         let cached: usize = scan.builtin_keys.len()
-        // Audit the type and (only for matching types) the name even on a hit.
-        try c->engine_reads_note(EngineReadKind.Sig, usize(slot))
         if c.builtin_indexes != null || slot >= c.input.written.start || i > cached {
             // Source, overrides and any suffix after a local slot are body-local.
             let row: SignatureRow = try c.input->declaration_at(slot)
             if row.builtin() == t {
-                try c->engine_reads_note(EngineReadKind.Sig, usize(slot))
                 if c.input.loaded_declaration(slot).callee.short == name {
                     return slot
                 }
@@ -818,7 +739,6 @@ pub fn (c: mut Engine)->engine_find_builtin(t: checked::Type, name: String) ?u32
             c.input.types.prefix_indexes[0].builtin_keys->push(own key)
         }
         if c.input.types.prefix_indexes[0].builtin_keys[i].type == t {
-            try c->engine_reads_note(EngineReadKind.Sig, usize(slot))
             if c.input.types.prefix_indexes[0].builtin_keys[i].short == name {
                 return slot
             }
@@ -898,7 +818,7 @@ pub fn (c: Engine).engine_is_rejected(receiver: String, name: String) bool {
 // storage: Declaration ordinal from the active body or the selected callee.
 fn (c: mut Engine)->signature_slot(sig: EngineSignature) u32!BodyError {
     // An unbound qualified key names the declaration directly, even when a
-    // scan has not (and need not) projected a callable into the body cache.
+    // scan has not (and need not) projected the callable.
     match sig {
         EngineSignature.Qualified => {
             if sig.key <= u64(u32.MAX) {
@@ -922,16 +842,10 @@ fn (c: mut Engine)->signature_slot(sig: EngineSignature) u32!BodyError {
     return callee.slot
 }
 
-fn (c: mut Engine)->tracked_signature_slot(sig: EngineSignature) u32!BodyError {
-    let slot: u32 = try c->signature_slot(sig)
-    try c->engine_reads_note(EngineReadKind.Sig, usize(slot))
-    return slot
-}
-
-// Read by key without projecting a callable into the body cache.
+// Read by key without projecting the callable.
 // zig: tables.zig:Table.sigAt
 fn (c: mut Engine)->engine_signature_row(sig: EngineSignature) SignatureRow!BodyError in c {
-    let slot: u32 = try c->tracked_signature_slot(sig)
+    let slot: u32 = try c->signature_slot(sig)
     return try c.input->declaration_at(slot)
 }
 
@@ -1497,8 +1411,7 @@ struct EngineConstRuns {
 }
 
 // zig: tables.zig:Consts.runs
-fn (c: mut Engine)->engine_const_runs() EngineConstRuns!BodyError {
-    try c->engine_reads_note(EngineReadKind.Constant, null)
+fn (c: Engine).engine_const_runs() EngineConstRuns!BodyError {
     return EngineConstRuns{
         installed: try c.input.engine_frozen_constants(),
         end: c.input.consts.frozen + u32(c.input.consts.rows.len()),

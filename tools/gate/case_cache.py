@@ -15,7 +15,7 @@ import case_watch
 from case_program import command, lines, plain, variable, words
 
 
-SHARED = ('obj', 'std-c', 'std-prefix', 'bodies')
+SHARED = ('obj', 'std-c', 'std-prefix')
 SANITIZERS = {'--sanitize', '--sanitize=thread'}
 
 

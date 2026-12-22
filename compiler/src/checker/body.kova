@@ -23,9 +23,6 @@ pub enum BodyError implements std::Error {
 // declarations, the same for every body of a check.
 pub struct BodyInput {
     names: PackageNames = PackageNames{ .. },
-    summary_marks: ?Set<SummaryMark> = null,
-    audit: ?DeclarationAudit = null,
-    needs_callback_check: bool = false,
     // The declaration's half-open source span.
     pub span: checked::Span,
     // The body's run-local fact key.
@@ -34,7 +31,6 @@ pub struct BodyInput {
     export_facts: bool = true,
     demand: BodyDemand = BodyDemand.Packet,
     request_types: bool = false,
-    receipt: ?List<EngineReceiptLane> = null,
     pub facts_census: ?OwnershipCensus = null,
     // The function's name, as its messages give it.
     pub name: String,
@@ -136,108 +132,8 @@ pub fn BodyInput.new(types: own TypeStore) BodyInput {
     }
 }
 
-// A standalone replay has recorded signatures rather than package jobs.
-// Set the boundary between installed and source slots before resolving calls.
-pub fn (input: mut BodyInput)->replay_sources(units: own List<Unit>, first: u32) {
-    input.request_types = true
-    input.source_files->clear()
-    for u in units {
-        input.source_files->push(u.src.name.clone())
-    }
-    input.units = own units
-    input.entries.io->clear()
-    input.sigs->clear()
-    input.written.end = first
-    let header: ?ForeignHeader = input.c
-    if header != null {
-        input.headers = List<?ForeignHeader>.filled(usize(header.number) + 1, null)
-        input.scope.c = header.number
-    }
-    input.written.start = first
-}
-
-pub struct ReplaySignature {
-    pub name: String,
-    pub at: u32,
-    pub exported: bool = false,
-    pub operator: ?ast::Operator = null,
-    pub fixed_by: ?String = null,
-    pub pair: ?u32 = null,
-    pub owner_type_params: usize = 0,
-}
-
-pub fn (input: mut BodyInput)->replay_signature(callee: own Callee, row: own ReplaySignature) {
-    let at: u32 = row.at
-    if callee.slot != input.written.start + u32(input.sigs.len()) {
-        panic("nonconsecutive replay signatures")
-    }
-    if row.exported && callee.types.takes_io(input.types) {
-        let src: SourceRef = callee.access.src
-        match src {
-            SourceRef.File => {
-                input.entries.io->push(
-                    IoExport{
-                        src: src.index,
-                        package: input.units[usize(src.index)].src.package,
-                        sig: callee.slot,
-                    },
-                )
-            }
-            _ => panic("a replayed export needs its source file")
-        }
-    }
-    var scope = List<Scoped>.new()
-    for t in callee.type_params {
-        let i: ?u32 = t.named_index()
-        if i != null {
-            scope->push(Scoped{ name: input.types.row(i).name.clone(), type: t })
-        }
-    }
-    var owner_text: ?String = null
-    var start: u32 = at
-    var line: u32 = 0
-    let origin: SourceRef = callee.access.src
-    match origin {
-        SourceRef.File => {
-            let unit: Unit = input.units[usize(origin.index)]
-            let decl: ?ast::Fn = declared_fn(unit.file, at)
-            if decl != null {
-                line = unit.src.line_col(at).line
-                if decl.owner != null {
-                    owner_text = decl.owner.text(unit.src).clone()
-                }
-            }
-        }
-        SourceRef.Object => {
-            // The implicit format slot points into the recorded std source,
-            // not to a declaration in this package.
-            if callee.kind == SignatureKind.Dispatch && callee.short == "format" {
-                start = 0
-            }
-        }
-        _ => {}
-    }
-    input.sigs->push(
-        SignatureRow{
-            callee: own callee,
-            name: own row.name,
-            name_start: start,
-            line: line,
-            exported: row.exported,
-            operator: row.operator,
-            owner_text: own owner_text,
-            owner_type_params: row.owner_type_params,
-            scope: own scope,
-            fixed_by: own row.fixed_by,
-            pair: row.pair,
-            ..
-        },
-    )
-    input.written.end = input.written.start + u32(input.sigs.len())
-}
-
-// Add a signature on a cache miss. Even with a published receiver, binding
-// the signature can intern new types in the current body job.
+// Even with a published receiver, binding the signature can intern new types
+// in the current body job.
 fn (input: mut BodyInput)->cache_qualified(key: u64, callee: own Callee) {
     input.qualified->put(key, own callee)
     input.qualified_added->push(key)
@@ -324,7 +220,6 @@ pub struct BodyWorkspace {
     failed: ?checked::ExprId = null,
     // The body had no error, so its warnings were reported.
     warned: bool = false,
-    unchanged_types: bool = false,
     called: List<u32> = List<u32>.new(),
     lacks: u64 = 0,
     function_values: List<u32> = List<u32>.new(),
@@ -411,7 +306,6 @@ fn (w: mut BodyWorkspace)->reset() {
     w.fact_gap = null
     w.engine.warnings.items->clear()
     w.warned = false
-    w.unchanged_types = false
 }
 
 // The caller lends a file with the declaration, its body deferred or read.
@@ -456,9 +350,6 @@ fn (c: mut Engine)->exchange_file(source: mut diag::Source, file: mut ast::File)
 
 fn (w: mut BodyWorkspace)->check_bound(decl: usize, io: std::Io) BodyOutcome!BodyError {
     w->reset()
-    if w.engine.input.receipt != null {
-        w.engine.input.receipt[0].children->clear()
-    }
     // Discarded jobs can reuse body indices in the next check.
     if w.engine.input.facts_census != null {
         w.engine.input.facts_census.verified->clear()

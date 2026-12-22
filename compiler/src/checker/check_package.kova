@@ -8,7 +8,6 @@ import kova_selfhost::checked
 import kova_selfhost::diag
 import kova_selfhost::lexer
 import kova_selfhost::std_assets
-import kova_selfhost::store
 
 pub struct CheckGap {
     pub reason: String,
@@ -319,20 +318,13 @@ fn (request: Request).body_demand(
     if image.keep || inventory.enabled || request.purpose != Purpose.Fast {
         return BodyDemand.Packet
     }
-    return request.observer
-}
-
-pub enum SummaryRoute implements std::Equality {
-    None,
-    Miss,
-    Verify,
-    Hit,
+    return BodyDemand.Tree
 }
 
 // Checks every admitted body, including bodies not reached by `main`. The
 // library and type store have one owner throughout. A caller publishes no
 // diagnostics if the attempt encounters an unported form or damaged image.
-pub fn check_package<Observer: MarkVisitor>(
+pub fn check_package(
     units: mut List<Unit>,
     request: Request,
     headers: own List<?ForeignHeader>,
@@ -343,34 +335,6 @@ pub fn check_package<Observer: MarkVisitor>(
     image: mut PackageImage,
     templates: mut StdTemplates,
     annotations: mut Typed,
-    observer: mut Observer,
-    declarations: fn(
-        mut Observer,
-        Request,
-        []Unit,
-        []FileScope,
-        []PackageJob,
-        mut BodyInput,
-        []diag::Diagnostic,
-        std::Io,
-    ) ?String,
-    publish: fn(
-        mut Observer,
-        mut BodyInput,
-        mut StdTemplates,
-        checked::Bodies,
-        ?BodyOutcome,
-        SummaryRoute,
-        []diag::Diagnostic,
-        []diag::Diagnostic,
-        []u32,
-        []TypedEntry,
-        diag::Source,
-        ast::File,
-        usize,
-        bool,
-        std::Io,
-    ),
     io: std::Io,
 ) ?CheckGap!RowError {
     let first_diag: usize = diags.items.len()
@@ -450,16 +414,9 @@ pub fn check_package<Observer: MarkVisitor>(
     // need every header in its numbered slot, including the last file’s.
     input->bind_header(null)
     input.declaration_values.wires = interfaces.wires.clone()
-    let observation_gap: ?String = declarations(
-        mut observer,
-        request,
-        units,
-        files,
-        functions.jobs,
-        mut input,
-        diags.items,
-        io,
-    )
+    if image.origins != null {
+        image.origins->record(functions.jobs, units, input.packages)
+    }
     if image.pack_hints != null {
         image.pack_headers = header_hashes(units, input.headers, request.std_headers)
     }
@@ -467,16 +424,6 @@ pub fn check_package<Observer: MarkVisitor>(
         library.durable->capture(units, interfaces, mut input)
     }
     input.declaration_values = DeclarationValues{ .. }
-    if observation_gap != null {
-        if units.len() != 0 {
-            return unported(own observation_gap, units[0].src, 0)
-        }
-        return CheckGap{
-            reason: own observation_gap,
-            file: request.library.clone(),
-            at: diag::LineCol{ line: 1, col: 1 },
-        }
-    }
     // The fast walk ends at its first error. Only a fix trial asks the
     // errors walk for further local types (diagnoseWith's reparsed units).
     var fast: bool = !has_error(diags.items[first_diag..])
@@ -518,27 +465,6 @@ pub fn check_package<Observer: MarkVisitor>(
     let declarations_erred: bool = has_error(diags.items)
     let c_marked: bool = package_has_c_mark(functions.jobs, units)
     workspace.forward.demands.c_marked = c_marked
-    var summaries: ?CheckSummaries = null
-    if (
-        !inventory.enabled
-        && !shared_arena
-        && !release
-        && !producing
-        && !annotations.rechecked
-        && diags.items.len() == 0
-    ) {
-        summaries = CheckSummaries.open(input, image.keep, io)
-    }
-    // Without planning and lowering there is little reuse across scopes.
-    if input.audit != null {
-        input.audit.closures.for_image = image.keep
-    }
-    // Header fingerprints fix the initial layouts, not the fields installed by
-    // earlier bodies. Bind C probes to every preceding type writer in job order.
-    var history: ?store::BodyHash = null
-    if summaries != null && input.headers.len() != 0 {
-        history = store::BodyHash.new()
-    }
     // Bind the package stores once and the parsed tree once per file.
     // Even a refusal must return the active file to the caller.
     var template_error = false
@@ -609,113 +535,6 @@ pub fn check_package<Observer: MarkVisitor>(
             job.export_entry == ExportEntry.Package && !is_test_file(workspace.engine.src.name)
         )
         let root: bool = (job.is_main && (!image.tests || workspace.engine.src.root)) || export_root
-        let first_candidate: usize = authority.candidates.len()
-        let first_demand: usize = mono.walk.demands.len()
-        let first_root: usize = reach.roots.len()
-        // Eager literals have already marked the header. Deferred literals
-        // run before the type journal opens, so never skip their walk.
-        let eager_c: bool = (
-            active.c != null && pending_body_at(workspace.engine.file.decls[job.decl]) == null
-        )
-        active.types.observed_c = false
-        var lookup: ?SummaryLookup = null
-        if (
-            summaries != null
-            && fast
-            && active.request_types
-            && (active.c == null || (eager_c && history != null))
-            && job.scope.len() == 0
-            && !active.twin
-            && job.pair == null
-            && (callee == null || callee.type_params.len() == 0)
-            && declaration_c_mark(workspace.engine.file.decls[job.decl], workspace.engine.src)
-                == null
-        ) {
-            active.types.changed_row = false
-            var probe: ?store::Key = active->summary_probe(job.test_, job.slot)
-            if probe != null && eager_c && history != null {
-                var bound = store::BodyKeyBuilder.new(probe, "eager C history", "1")
-                bound->add(history.digest())
-                probe = bound.finish()
-            }
-            if probe != null {
-                lookup = summaries->lookup(job, probe, active, io)
-            }
-            let kept: ?checked::BodyId
-            if image.keep && lookup != null && lookup.hit != null {
-                kept = observer.restore_checked(
-                    mut workspace.engine.out,
-                    mem::replace(mut lookup.image, ""),
-                    summaries.types,
-                )
-            } else {
-                kept = null
-            }
-            if lookup != null && lookup.hit != null && (!image.keep || kept != null) {
-                let hit: CleanBody = own lookup.hit
-                // A build restores its tree even on a fragment hit. A diagnostic
-                // summary has no tree; never recheck it for an observer.
-                let restored: ?BodyOutcome
-                if kept != null {
-                    restored = BodyOutcome.Published{ body: kept }
-                } else {
-                    restored = null
-                }
-                publish(
-                    mut observer,
-                    mut active,
-                    mut templates,
-                    workspace.engine.out,
-                    restored,
-                    SummaryRoute.Hit,
-                    [],
-                    [],
-                    hit.called,
-                    [],
-                    workspace.engine.src,
-                    workspace.engine.file,
-                    job.decl,
-                    export_root,
-                    io,
-                )
-                reach->record(job, active.name, root, hit.reach.clone(), before, before)
-                mono.walk->note_c_addresses(active.types)
-                (own hit).replay(job, mut workspace, mut authority, mut mono.walk, mut marks, kept)
-                if kept != null {
-                    // Recollect demands: their locations, operands and expression
-                    // references must name rows of the new body arena.
-                    mono.walk->collect_job(job, workspace.engine.out, kept, false, true, null)
-                    image->publish(
-                        mut workspace.engine.out,
-                        workspace.engine.src,
-                        workspace.engine.input,
-                        kept,
-                        workspace.engine.file.decls[job.decl],
-                        callee,
-                        job,
-                    )
-                }
-                if job.is_main {
-                    image.main = job.slot
-                }
-                job.record_usage(
-                    mut workspace,
-                    mut authority,
-                    mut called,
-                    mut calls_itself,
-                    mut warned,
-                    before,
-                    before,
-                )
-                // Replay only reads types. If it installs or rebinds rows,
-                // the writer prefix no longer describes this store.
-                if workspace.engine.input.types.changed_row {
-                    history = null
-                }
-                summaries.stats.skipped_walks += 1
-                continue
-            }
-        }
         var errors_end: usize = before
         if !image.keep && !shared_arena {
             workspace.engine.out = checked::Bodies.new()
@@ -724,12 +543,6 @@ pub fn check_package<Observer: MarkVisitor>(
         let first_stmt: u32 = workspace.engine.out.stmt_count()
         if inventory.enabled {
             inventory.bodies_reached += 1
-        }
-        if workspace.engine.input.audit != null {
-            workspace.engine.input.audit->watch_body(job.test_subject(), job.slot)
-        }
-        if lookup != null {
-            workspace.engine.input.summary_marks = Set<SummaryMark>.new()
         }
         let r: BodyOutcome!BodyError
         if producing {
@@ -754,17 +567,7 @@ pub fn check_package<Observer: MarkVisitor>(
         } else {
             r = workspace->check_bound(job.decl, io)
         }
-        let result_input: mut BodyInput = mut workspace.engine.input
-        let required: ?Set<SummaryMark> = mem::replace(mut result_input.summary_marks, null)
-        if result_input.audit != null {
-            if (
-                workspace.engine.diags.items.len() != before
-                || workspace.engine.warnings.items.len() != 0
-            ) {
-                result_input.audit->diagnosed()
-            }
-            result_input.audit->end_scope(workspace.typed.len() != 0)
-        }
+        let result_input: BodyInput = workspace.engine.input
         let src: diag::Source = workspace.engine.src
         if r.error != null {
             match r.error {
@@ -796,34 +599,26 @@ pub fn check_package<Observer: MarkVisitor>(
         }
         let outcome: BodyOutcome = r
         // zig: checker/declarations.zig:checkAndPublishBody
-        let first_type: usize = annotations.entries.len()
         if result_input.request_types {
             annotations->publish_entries(mut workspace.typed)
         }
-        var route = SummaryRoute.None
-        if lookup != null {
-            route = SummaryRoute.Miss
-            if lookup.expected != null {
-                route = SummaryRoute.Verify
+        if image.census != null {
+            match outcome {
+                BodyOutcome.Published => {
+                    if workspace.engine.input.facts_census == null {
+                        panic("facts census without ownership inventory")
+                    }
+                    if !workspace.engine.input.facts_census.met_err {
+                        image.census->inspect_template(
+                            workspace.engine.out,
+                            outcome.body,
+                            mut workspace.engine.input.facts_census.verified,
+                        )
+                    }
+                }
+                BodyOutcome.Unparsed => {}
             }
         }
-        publish(
-            mut observer,
-            mut result_input,
-            mut templates,
-            workspace.engine.out,
-            outcome,
-            route,
-            workspace.engine.diags.items[before..],
-            workspace.engine.warnings.items,
-            workspace.called,
-            annotations.entries[first_type..],
-            workspace.engine.src,
-            workspace.engine.file,
-            job.decl,
-            export_root,
-            io,
-        )
         // The written body owns shared errors. Keep writable-only errors
         // outside the call-reach ranges: they invalidate the pair even when
         // nothing calls the synthetic function.
@@ -832,7 +627,7 @@ pub fn check_package<Observer: MarkVisitor>(
             twin_errors->append(workspace.engine.diags.items[before..].clone())
             workspace.engine.diags.items->keep_first(before)
         }
-        // The observer sees the original body diagnostics. Only the first
+        // Only the first
         // use of an unimported module goes into the file's error ranges.
         var body_end: usize = before
         for i in before..<workspace.engine.diags.items.len() {
@@ -999,7 +794,6 @@ pub fn check_package<Observer: MarkVisitor>(
             before,
             errors_end,
         )
-        workspace.engine.input.needs_callback_check = false
         mark_calls(
             workspace.engine.out,
             first_expr,
@@ -1007,87 +801,6 @@ pub fn check_package<Observer: MarkVisitor>(
             mut workspace.function_values,
             mut workspace.engine.input,
         )
-        if history != null && !workspace.unchanged_types {
-            history->update(u64.to_little_endian(job.read_subject()))
-            history->update(u32.to_little_endian(job.span.start))
-            history->update(u32.to_little_endian(job.span.end))
-            history->update(src.text[usize(job.span.start)..<usize(job.span.end)])
-        }
-        if summaries != null && lookup != null {
-            var bounds = SummaryBounds{
-                types: summaries.types,
-                slots: summaries.slots,
-                span: job.span,
-                ..
-            }
-            var packet: ?List<u8> = null
-            if (
-                workspace.warned
-                && !workspace.calls_c
-                && (workspace.engine.input.c == null || eager_c)
-                && !workspace.engine.input.types.observed_c
-                && workspace.fact_gap == null
-                && workspace.defaults.uses.len() == 0
-                && !workspace.engine.input.needs_callback_check
-                && (lookup.expected != null || summaries.size < summaries.pending_limit())
-                && workspace.unchanged_types
-                && required != null
-                && marks_present(required, workspace.engine.input.types)
-                && workspace.engine.diags.items.len() == before
-                && annotations.entries.len() == first_type
-                && workspace.engine.input->summary_probe(job.test_, job.slot) != null
-            ) {
-                let edges: []u32
-                let foreign: ?ForeignReachBody
-                if job.test_ {
-                    edges = reach.roots[first_root..]
-                    foreign = null
-                } else {
-                    edges = reach.bodies[reach.bodies.len() - 1].calls
-                    foreign = marks.functions.get(job.slot)
-                }
-                packet = workspace.encode_summary(
-                    edges,
-                    authority.candidates[first_candidate..],
-                    foreign,
-                    mono.walk,
-                    first_demand,
-                    required,
-                    mut bounds,
-                )
-                if image.keep && packet != null {
-                    match outcome {
-                        BodyOutcome.Published => {
-                            // The image codec reads module metadata as well as body rows.
-                            mem::swap(mut workspace.engine.out, mut image.module.bodies)
-                            let bytes: ?List<u8> = observer.encode_checked(
-                                image.module,
-                                outcome.body,
-                                summaries.types,
-                            )
-                            mem::swap(mut workspace.engine.out, mut image.module.bodies)
-                            if bytes == null {
-                                packet = null
-                            } else {
-                                let image_len = u32(bytes.len())
-                                var row = Out{ .. }
-                                row.bytes->reserve(4 + bytes.len() + packet.len())
-                                row->word(image_len)
-                                row.bytes->append(own bytes)
-                                row.bytes->append(own packet)
-                                packet = own row.bytes
-                            }
-                        }
-                        BodyOutcome.Unparsed => packet = null
-                    }
-                }
-            }
-            if !summaries->record(job, lookup, own packet, bounds.valid) {
-                inventory.summaries = summaries.stats
-                walk_error = CheckGap.of(src, job.span.start, "package world summary mismatch")
-                break
-            }
-        }
         if !job.test_ && workspace.defaults.uses.len() != 0 {
             let signature = usize(job.slot - first_slot)
             mono.walk.defaults.templates->put(
@@ -1187,7 +900,7 @@ pub fn check_package<Observer: MarkVisitor>(
             request,
         )
         producer->exchange_job(mut input, mut storage, mut diags)
-        if frozen == null && library.leaves != null {
+        if frozen == null && library.headers != null {
             try library->publish_table(
                 mut image,
                 mut input,
@@ -1198,12 +911,10 @@ pub fn check_package<Observer: MarkVisitor>(
         }
         return frozen
     }
-    observer->reach_bodies(image.module.bodies, mut templates, mut input.types, io)
     let reached: Set<u32> = reach.mark(mut diags.items, mut image, interfaces)
     endless.endless_calls(mut input.types, units, reached, mut diags)
     var mark_gaps = List<CheckGap>.new()
     try marks.validate(
-        mut observer,
         mut templates,
         mut input,
         image.module.bodies,
@@ -1211,7 +922,6 @@ pub fn check_package<Observer: MarkVisitor>(
         mut diags,
         mut mark_gaps,
         !inventory.enabled,
-        io,
     )
     for gap in mark_gaps {
         if inventory->stop(gap, "C mark and dependent checks") {
@@ -1296,20 +1006,7 @@ pub fn check_package<Observer: MarkVisitor>(
             }
         }
     }
-    if input.receipt != null && input.receipt[0].borrows.len() != 0 {
-        observer->validated_witnesses(mut input.types, input.receipt[0].borrows)
-    }
     input->bind_header(null)
-    if image.keep && input.audit != null && !has_check_error(diags.items) {
-        // Freeze constructions while their type arguments are still available.
-        var audit: ?DeclarationAudit = mem::replace(mut input.audit, null)
-        if audit != null {
-            try audit.keys->freeze(mut input, false)
-            image.read_outcomes = mem::replace(mut audit.later, List<ReadOutcome>.new())
-            image.audit = own audit
-            image.module->observe_image()
-        }
-    }
     // Diagnostic specialization has finished marking unreachable errors.
     // A failed body has no sealed facts for executable instantiation, but
     // development builds can still emit when only unreachable bodies failed.
@@ -1343,16 +1040,6 @@ pub fn check_package<Observer: MarkVisitor>(
         input.operators[0..],
         input.headers,
     )
-    if image.keep && request.emit && request.observer == BodyDemand.Packet {
-        if image.walk != null {
-            observer->specialized_bodies(mut image.module.bodies, mut input.types, image.walk, true)
-        } else {
-            observer->specialized_bodies(mut image.module.bodies, mut input.types, mono.walk, false)
-        }
-    }
-    if image.audit != null && image.walk != null {
-        image.audit.keys->image_instances(mono.walk, image.walk)
-    }
     if image.keep {
         let resolver: mut Engine = mut mono.walk.defaults.checker[0]
         mem::swap(mut diags, mut resolver.diags)
@@ -1396,20 +1083,6 @@ pub fn check_package<Observer: MarkVisitor>(
         if header_gap != null {
             return header_gap
         }
-    }
-    if summaries != null {
-        if image_gap == null {
-            if image.audit != null {
-                summaries->publish(mut image.audit, annotations, diags.items, io)
-            } else {
-                summaries->publish(mut input.audit, annotations, diags.items, io)
-            }
-        }
-        inventory.summaries = summaries.stats
-        (own summaries.db).finish(io)
-    }
-    if input.audit != null {
-        image.read_outcomes = mem::replace(mut input.audit.later, List<ReadOutcome>.new())
     }
     if image.walk == null && !producing {
         image.library = mem::replace(mut input.types.prefix, null)

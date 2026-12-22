@@ -210,9 +210,8 @@ def install_darwin(prefix, binary, builder):
         stage = work / 'install'
         assets = stage / 'bin/kova-runtime'
         build_darwin.build(work / 'c', assets, native_sdk=sdk)
-        # Only the index writer builds against the seed kit, in a fresh dependency cache.
+        # Only the index writer builds against the seed kit.
         seed_env = seed_build.seed.environment(builder, pin, work)
-        seed_build.seed.compiler_deps(Path.cwd(), seed_env)
         runtime.build_index_writer(work, seed_env['KOVA'], seed_env)
         writer = stage / 'runtime_index'
         (work / 'runtime_index').rename(writer)

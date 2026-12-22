@@ -1,0 +1,234 @@
+//! A dump of the emitted native fragments, one hash row each. Positions
+//! describe the complete packet, before a hosted test picks its reachable
+//! fragments.
+
+import std
+import std::env
+import std::fs
+import std::hex
+import std::stderr
+import kova_selfhost::image
+import kova_selfhost::store
+
+pub struct FragmentPlan {
+    pub library: bool = false,
+    pub system_link: bool = false,
+    pub tests: bool = false,
+    pub written_tests: bool = false,
+    pub hosted_program: bool = false,
+}
+
+// zig: core/plan.zig:hostedTests
+fn (p: FragmentPlan).hosted_tests() bool {
+    return p.tests && !p.system_link && !p.written_tests
+}
+
+// zig: core/plan.zig:hosted
+fn (p: FragmentPlan).hosted() bool {
+    return p.hosted_tests() || p.hosted_program
+}
+
+// zig: driver/fragment_hashes.zig:imageForm
+fn (p: FragmentPlan).image_form() String {
+    if p.library {
+        return "library"
+    }
+    if p.system_link {
+        return "pic"
+    }
+    if p.hosted() {
+        return "hosted"
+    }
+    return "written"
+}
+
+pub struct FragmentDump {
+    pub graphs: ?String = null,
+    dest: ?String = null,
+    pub only: bool = false,
+    qualify_images: bool = false,
+    emitted_images: usize = 0,
+    lines: List<String> = List<String>.new(),
+}
+
+pub fn FragmentDump.begin(io: std::Io) FragmentDump {
+    let dest: ?String = env::get("KOVA_INTERNAL_RESULT_HASHES", io)
+    if dest == null {
+        return FragmentDump{ .. }
+    }
+    return FragmentDump{
+        dest: own dest,
+        only: env::get("KOVA_INTERNAL_RESULT_HASHES_ONLY", io) == "1",
+        qualify_images: env::get("KOVA_INTERNAL_STD_PACK_DIFF", io) != null,
+        ..
+    }
+}
+
+// zig: result_hashes.zig:digest
+fn fragment_digest(h: store::Blake3) [8]u8 {
+    let full: [32]u8 = h.digest()
+    var short = [8]u8.filled(0)
+    for i in 0..<8 {
+        short[i] = full[i]
+    }
+    return short
+}
+
+fn storage_tag(storage: image::Storage) String {
+    match storage {
+        image::Storage.Ordinary => return "ordinary"
+        image::Storage.ThreadLocal => return "thread_local"
+    }
+}
+
+fn permission_tag(permissions: image::Permissions) String {
+    match permissions {
+        image::Permissions.Code => return "code"
+        image::Permissions.ReadOnly => return "read_only"
+        image::Permissions.Writable => return "writable"
+    }
+}
+
+fn symbol_name(packet: image::Packet<image::Image>, name: image::Name) String {
+    let scope = String.over(packet.bytes(name.scope))
+    let spelling = String.over(packet.bytes(name.spelling))
+    return "${scope}|${spelling}"
+}
+
+// zig: driver/fragment_hashes.zig:hashSymbol
+fn hash_symbol(h: mut store::Blake3, packet: image::Packet<image::Image>, sym: image::Symbol) {
+    h->update("sym|${storage_tag(sym.storage)}|")
+    let local: ?image::LocalCode = sym.local_code
+    if local != null {
+        h->update(packet.bytes(local.role))
+    }
+    h->update("|")
+    match sym.linkage {
+        image::Linkage.Local => {
+            let r: image::Range = sym.linkage.range
+            h->update("L${r.section}:${r.offset}:${r.size}")
+        }
+        image::Linkage.Global => {
+            let d: image::Definition = sym.linkage.definition
+            let r: image::Range = d.range
+            h->update("G${r.section}:${r.offset}:${r.size}|")
+            h->update(symbol_name(packet, d.name))
+        }
+        image::Linkage.Exported => {
+            let d: image::Definition = sym.linkage.definition
+            let r: image::Range = d.range
+            h->update("E${r.section}:${r.offset}:${r.size}|")
+            h->update(symbol_name(packet, d.name))
+        }
+        image::Linkage.Imported => {
+            h->update("I")
+            h->update(symbol_name(packet, sym.linkage.name))
+        }
+    }
+    h->update([0])
+}
+
+// zig: driver/fragment_hashes.zig:noteFragments
+pub fn (s: mut FragmentDump)->note_fragments(p: FragmentPlan, packet: image::Packet<image::Image>) {
+    if s.dest == null {
+        return
+    }
+    let form: String = p.image_form()
+    s.emitted_images += 1
+    let prefix: String
+    if s.qualify_images {
+        prefix = "${s.emitted_images}:"
+    } else {
+        prefix = ""
+    }
+    for ordinal, f in packet.rows.fragments() {
+        var code = store::Blake3.new()
+        var data = store::Blake3.new()
+        var pc = store::Blake3.new()
+        var fix = store::Blake3.new()
+        for sec in packet.rows.sections(f) {
+            let align: u64 = u64(1) << u64(sec.alignment_log)
+            let head = "${permission_tag(sec.permissions)}|${align}|${sec.zero_fill}|${storage_tag(sec.storage)}|"
+            let bytes: []u8 = packet.bytes(sec.bytes)
+            if sec.pc_table {
+                pc->update(head)
+                pc->update(bytes)
+            } else if sec.permissions == image::Permissions.Code {
+                code->update(head)
+                code->update(bytes)
+            } else {
+                data->update(head)
+                data->update(bytes)
+            }
+        }
+        let symbols: []image::Symbol = packet.rows.symbols(f)
+        for sym in symbols {
+            hash_symbol(mut fix, packet, sym)
+        }
+        for x in packet.rows.fixups(f) {
+            fix->update("fixup|${x.section}|${x.offset}|${x.kind}|${x.addend}|")
+            if usize(x.symbol) < symbols.len() {
+                hash_symbol(mut fix, packet, symbols[usize(x.symbol)])
+            }
+        }
+        let hc: [8]u8 = fragment_digest(code)
+        let hd: [8]u8 = fragment_digest(data)
+        let hf: [8]u8 = fragment_digest(fix)
+        let hp: [8]u8 = fragment_digest(pc)
+        var all = store::Blake3.new()
+        all->update(hc)
+        all->update(hd)
+        all->update(hf)
+        all->update(hp)
+        let payload: String = hex::encode(fragment_digest(all))
+        s.lines->push("frag-order\t${s.emitted_images}\t${form}\t${ordinal}\t${payload}")
+        var name: ?image::Name = null
+        for sym in symbols {
+            match sym.linkage {
+                image::Linkage.Global => name = sym.linkage.definition.name
+                image::Linkage.Exported => name = sym.linkage.definition.name
+                _ => continue
+            }
+            break
+        }
+        if name == null {
+            continue
+        }
+        let label: String = symbol_name(packet, name)
+        let origin: String
+        if f.from_pack {
+            origin = "pack"
+        } else {
+            origin = "raw"
+        }
+        let hashes = "${payload}\t${hex::encode(hc)}\t${hex::encode(hd)}\t${hex::encode(hf)}\t${hex::encode(hp)}"
+        s.lines->push("frag\t${form}\t${prefix}${label}\t${origin}:${form}:${label}\t${hashes}")
+    }
+}
+
+// zig: result_hashes.zig:less
+fn fragment_less(a: String, b: String) bool {
+    return a < b
+}
+
+fn (s: mut FragmentDump)->write(dest: String, io: std::Io) !std::IoError {
+    s.lines[0..]->sort_by(fragment_less)
+    var rows = ""
+    for line in s.lines {
+        rows->append(line)
+        rows->append("\n")
+    }
+    var output = try fs::FileWriter.open(dest, fs::IfExists.Truncate, io)
+    try output->write(rows, io)
+}
+
+// A failed dump never replaces the command's own result, unless the dump is
+// all the command was asked for.
+pub fn (s: mut FragmentDump)->finish(status: u8, io: std::Io) u8 {
+    let dest: ?String = s.dest.clone()
+    if dest != null && s->write(dest, io).error != null && s.only {
+        stderr::print("error: could not write ${dest}\n", io)
+        return 1
+    }
+    return status
+}

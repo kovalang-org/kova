@@ -1,10 +1,11 @@
 //! Fingerprint resolved C declarations, not wire offsets or source locations.
 
 import kova_selfhost::c_table
+import kova_selfhost::std_assets
 import kova_selfhost::store
 
 struct FingerprintWriter {
-    h: store::BodyHash,
+    h: store::Blake3,
     edges: List<u32> = List<u32>.new(),
 }
 
@@ -155,8 +156,8 @@ fn (w: mut FingerprintWriter)->record(t: c_table::Table, r: c_table::Record) {
 }
 
 // zig: checker/fingerprints.zig:headerFingerprint
-pub fn header_fingerprint(t: c_table::Table) [16]u8 {
-    var w = FingerprintWriter{ h: store::BodyHash.new(), .. }
+fn header_fingerprint(t: c_table::Table) [16]u8 {
+    var w = FingerprintWriter{ h: store::Blake3.new(), .. }
     w->integer(u64(t.functions().len()), 0)
     for row in t.functions() {
         w->text(t.bytes(row.name))
@@ -220,7 +221,10 @@ pub fn header_fingerprint(t: c_table::Table) [16]u8 {
         w->optional_span(t, row.value.symbol)
     }
     w->strings(t, t.symbols())
-    return w.h.digest()
+    let full: [32]u8 = w.h.digest()
+    var short = [16]u8.filled(0)
+    short[..] = full[..<16]
+    return short
 }
 
 // zig: checker/fingerprints.zig:Walker.walk
@@ -235,4 +239,38 @@ fn (w: mut FingerprintWriter)->walk_int(v: c_table::IntType) {
         c_table::Rank.LongLong => rank = 4
     }
     w.h->update([fp_bit(v.signed), rank, fp_bit(v.char), fp_bit(v.size)])
+}
+
+// zig: checker/fingerprints.zig:headerHashes
+fn header_hashes(
+    units: []Unit,
+    headers: []?ForeignHeader,
+    slots: ?std_assets::HeaderSlots,
+) ?List<?[16]u8> {
+    if slots == null {
+        return null
+    }
+    var hashes = List<?[16]u8>.filled(slots.names().len(), null)
+    for unit in units {
+        let number: ?u32 = unit.header
+        if number == null {
+            continue
+        }
+        let h: ?ForeignHeader = headers[usize(number)]
+        if h == null {
+            return null
+        }
+        let i: ?usize = slots.module_of(h.shown)
+        if i == null {
+            return null
+        }
+        if hashes[i] != null {
+            continue
+        }
+        if h.table.errors().len() != 0 {
+            return null
+        }
+        hashes[i] = header_fingerprint(h.table)
+    }
+    return hashes
 }

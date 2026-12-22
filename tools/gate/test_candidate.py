@@ -251,12 +251,6 @@ class Candidate(unittest.TestCase):
                 self.assertEqual(set(jobs), {'compiler-package'})
                 schedule(g, jobs, needs, stops)
                 package.assert_called_once_with(g, binary)
-            if shard in ('package', 'probes'):
-                deps.assert_called_once()
-                self.assertEqual((deps.call_args.args[0], deps.call_args.kwargs), (g.root, {'stage': False}))
-                self.assertEqual(g.env['XDG_CACHE_HOME'], str(bootstrap / 'cache'))
-            else:
-                deps.assert_not_called()
 
         for shard in ('package', 'checks', 'probes', 'suites', *batch.CASE_SHARDS):
             with self.subTest(shard=shard), TemporaryDirectory() as tmp:
@@ -282,7 +276,6 @@ class Candidate(unittest.TestCase):
                 with (patch.dict(os.environ, RUNNER_TEMP=tmp), redirect_stdout(io.StringIO()), patch('batch.headline'),
                       patch('batch.verify_switch.import_install', return_value=imported) as load,
                       patch('preflight.shutil.which', which),
-                      patch('batch.seed.compiler_deps') as deps,
                       patch('batch.check_tool_capabilities'),
                       patch('batch.case_paths', return_value={'hello': root}), patch('batch.git', side_effect=[*files, 'commit', '']),
                       patch('batch.compiler_package', return_value=True) as package,
@@ -421,13 +414,12 @@ class Candidate(unittest.TestCase):
         def invoke(argv, cwd, env):
             self.assertEqual(argv[0], kova)
             self.assertEqual(argv[-1], 'main.kova')
-            self.assertNotIn('KOVA_INTERNAL_CHECK_CACHE', env)
             cache = Path(env['XDG_CACHE_HOME']) / 'kova'
-            for name in ('obj', 'std-c', 'std-prefix', 'bodies'):
+            for name in ('obj', 'std-c', 'std-prefix'):
                 self.assertTrue((cache / name).is_symlink())
             self.assertEqual(argv[1:3], ['check', '--release'])
             self.assertEqual(cwd, case)
-            calls.append((argv[1], env.get('KOVA_CACHE'), env.get('KOVA_CACHE_VERIFY')))
+            calls.append((argv[1], env.get('KOVA_CACHE')))
             return 0, b'', b''
 
         def step(lane, label, argv, **kwargs):
@@ -453,7 +445,7 @@ class Candidate(unittest.TestCase):
         executable(kova, lane, 1)
         (g.artifacts / lane).mkdir()
         self.assertTrue(batch.kova_check(g, {'hello': case}))
-        self.assertEqual(calls, [('check', None, None)])
+        self.assertEqual(calls, [('check', None)])
 
     def test_a_refusing_compiler_fails_every_lane_that_tests_it(self):
         with (TemporaryDirectory() as tmp, redirect_stdout(io.StringIO()),
@@ -725,7 +717,7 @@ if fault == 'crash':
                      'native_report', 'output_products', 'package_io', 'test_cache', 'test_command'):
             self.assertIn(f'src/{unit}.test.kova', batch.UNIT_TEST_FILES)
         for unit in ('c_build/namespace', 'c_table/wire', 'diff', 'host/temp', 'parser/std_index',
-                     'seam/native_replay', 'std_assets/assets', 'store/body'):
+                     'std_assets/assets', 'store/blobs'):
             self.assertIn(f'src/{unit}.test.kova', batch.UNIT_TEST_FILES)
         self.assertIn('src/parser/format.test.kova', batch.UNIT_TEST_FILES)
         self.assertIn('src/store/blake3.test.kova', batch.UNIT_TEST_FILES)

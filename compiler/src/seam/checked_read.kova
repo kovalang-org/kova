@@ -1,15 +1,11 @@
-//! Reads a recorded checked image (`core-N.ksc`) into a `checked::Module`.
-//! Every row and object is decoded into the module's columns: an object the
-//! rows reach twice is one row of the module, so node sharing survives, and
-//! a fact template is validated before it is published. Objects are read
-//! from a queue in the order they are first named, never by recursion along
-//! an expression spine; statement lists and anonymous bodies written inline
-//! nest at most as deep as the format allows (`MAX_DEPTH`), or the file is
-//! refused.
-//!
-//! The image's core options, its C table blobs and the std pack forms the
-//! build opened are not checked rows; they are kept as recorded bytes for a
-//! writer to pass through.
+//! Reads the rows of the shipped `std` declarations image into a
+//! `checked::Module`: functions, layouts and record types, each with the
+//! objects it names. An object the rows reach twice is one row of the
+//! module, so node sharing survives, and a fact template is validated before
+//! it is published. Objects are read from a queue in the order they are first
+//! named, never by recursion along an expression spine; statement lists and
+//! anonymous bodies written inline nest at most as deep as the format allows
+//! (`MAX_DEPTH`), or the row is refused.
 
 import std
 import std::mem
@@ -19,45 +15,9 @@ import kova_selfhost::checker
 import kova_selfhost::image
 import kova_selfhost::std_assets
 
-// The sections of `core-N.ksc`, in their stored order.
-pub const SECTION_OPTIONS: usize = 0
-pub const SECTION_IMAGE: usize = 1
-pub const SECTION_C_TABLES: usize = 2
-pub const SECTION_C_ROOTS: usize = 3
-pub const SECTION_C_HEADERS: usize = 4
-pub const SECTION_LOCAL_TYPES: usize = 5
-pub const SECTION_PREFIX_TYPES: usize = 6
-pub const SECTION_FUNCTIONS: usize = 7
-pub const SECTION_PREFIX_FUNCTIONS: usize = 8
-pub const SECTION_TESTS: usize = 9
-pub const SECTION_FILES: usize = 10
-// The std pack forms the build opened.
-pub const SECTION_PACKS: usize = 11
-pub const SECTIONS: usize = 12
-
-pub const KSC_MAGIC: String = "KSC\x03"
-
-// The row type of each section, as the recorder names it.
-pub fn section_row_kind(s: usize) u64 {
-    match s {
-        0 => return checker::row_kind("driver.core_fixture.Options")
-        1 => return checker::row_kind("driver.core_fixture.Image")
-        2 => return checker::row_kind("[]const u8")
-        3 => return checker::row_kind("[]const u8")
-        4 => return checker::row_kind("checked.CHeader")
-        5 => return checker::row_kind("checked.TypeDecl")
-        6 => return checker::row_kind("driver.core_fixture.CType")
-        7 => return checker::row_kind("driver.core_fixture.Function")
-        8 => return checker::row_kind("driver.core_fixture.PrefixFunction")
-        9 => return checker::row_kind("driver.core_fixture.Test")
-        _ => return checker::row_kind("driver.core_fixture.File")
-    }
-}
-
 // The objects a checked image holds, by their recorded type.
 pub enum ObjectKind implements std::Equality {
     Expr,
-    Items,
     Loc,
     Stmt,
     Arm,
@@ -68,8 +28,6 @@ pub enum ObjectKind implements std::Equality {
     Record,
     FnType,
     ForeignType,
-    Prototype,
-    Source,
     SpecName,
 }
 
@@ -77,7 +35,6 @@ pub enum ObjectKind implements std::Equality {
 pub fn (k: ObjectKind).key() u64 {
     match k {
         ObjectKind.Expr => return 0xe343565dc3810fc2
-        ObjectKind.Items => return 0xd1de948c83138462
         ObjectKind.Loc => return 0x96cbb0ccef4cc9ff
         ObjectKind.Stmt => return 0x9c8f21713f820a8f
         ObjectKind.Arm => return 0x4ff6d51e7f212f98
@@ -88,11 +45,12 @@ pub fn (k: ObjectKind).key() u64 {
         ObjectKind.Record => return 0x20bae64c78450496
         ObjectKind.FnType => return 0x842d4be03be824cd
         ObjectKind.ForeignType => return 0xc47cd3577f9ec560
-        ObjectKind.Prototype => return 0x2aa365e755885a2f
-        ObjectKind.Source => return 0xa99bd10b3f563b3b
         ObjectKind.SpecName => return 0xec34dcd49be9746c
     }
 }
+
+// The value word of an occurrence with no value row.
+const NO_VALUE: u32 = 0x1fffffff
 
 const NO_ID: u32 = 0xffffffff
 
@@ -104,63 +62,10 @@ const NO_ID: u32 = 0xffffffff
 // at most 85.
 const MAX_DEPTH: u32 = 96
 
-// A recorded image read into a module, with the bytes of the sections that
-// are not checked rows.
-pub struct CheckedImage {
-    pub module: checked::Module,
-    // Sections 0, 2, 3 and 11 as recorded, with their counts and row ends.
-    pub passed: List<String> = List<String>.new(),
-}
-
 struct Named {
     ordinal: u32,
     kind: ObjectKind,
     id: u32,
-}
-
-// Only the body columns are lent to the reader. An invalid row, object or
-// overlay discards the entire suffix before the ordinary walk starts.
-fn (_: CheckedDump).restore_checked(
-    bodies: mut checked::Bodies,
-    bytes: own String,
-    types: u32,
-) ?checked::BodyId {
-    // Compact bodies carry objects inline, with no fixture directory.
-    let all: []u8 = bytes
-    if all.len() < 12 || !all.starts_with(checker::BODY_MAGIC) {
-        return null
-    }
-    let b: []u8 = all[..<(all.len() - 8)]
-    if read(all, b.len(), 8) != image::wyhash(checker::row_kind("checked.Body"), b) {
-        return null
-    }
-    let before: checked::BodyMark = bodies.extent()
-    var r = Reader{ m: checked::Module.new(), .. }
-    r.m.bodies = mem::replace(mut bodies, checked::Bodies.new())
-    let result: checked::BodyId!WireError = r->cached_body(prefix_objects([]), b, types)
-    bodies.* = own r.m.bodies
-    if result.error != null {
-        bodies->rewind_to(before)
-        return null
-    }
-    return result
-}
-
-fn (r: mut Reader)->cached_body(f: ObjectView, b: []u8, types: u32) checked::BodyId!WireError {
-    var c = Cursor{ declared: types, at: checker::BODY_MAGIC.len(), .. }
-    let id: checked::BodyId = try r->body(f, mut c, b)
-    var i: usize = 0
-    for i < r.queue.len() {
-        let next: Named = r.queue[i]
-        if try c->int(b, 1) != next.kind.rank() {
-            return WireError.BadFixture
-        }
-        try r->read_object(f, next, mut c, b)
-        i += 1
-    }
-    try c.done(b)
-    try r.validate_overlays()
-    return id
 }
 
 fn (r: Reader).validate_overlays() !WireError {
@@ -178,19 +83,16 @@ fn (r: Reader).validate_overlays() !WireError {
 
 struct Reader {
     m: checked::Module,
-    last_file: checked::Text = checked::EMPTY_TEXT,
     // The store row of each object ordinal, and the kind it was read as.
     ids: List<u32> = List<u32>.new(),
     kinds: List<?ObjectKind> = List<?ObjectKind>.new(),
-    runs: Map<u32, checked::ExprRun> = Map<u32, checked::ExprRun>.new(),
     queue: List<Named> = List<Named>.new(),
     // The statement lists and anonymous bodies open around the one being
     // read.
     depth: u32 = 0,
     // Facts whose overlay is checked once every template is read.
     facts: List<checked::FactsId> = List<checked::FactsId>.new(),
-    // Reading the installed std prefix's form (`read_prefix_function`).
-    form: ?ImageForm = null,
+    form: ImageForm = ImageForm{ .. },
 }
 
 // The installed std prefix's form of the same rows: an object is named by its
@@ -202,71 +104,6 @@ struct ImageForm {
     offsets: List<u32> = List<u32>.new(),
     // For each file of `std`, the module's C table its prototypes are bound in.
     c_tables: List<?u32> = List<?u32>.new(),
-}
-
-// Read `core-N.ksc`. A malformed file, including a fact template or
-// overlay that names rows outside itself, is refused whole.
-pub fn read_checked_image(bytes: own String) CheckedImage!WireError {
-    let f = try Fixture.open(own bytes, KSC_MAGIC)
-    return try f.read_checked()
-}
-
-// Whether the checked-image recording opened any installed std packs.
-pub fn (f: Fixture).core_opened_packs() bool!WireError {
-    return try f.core_pack_forms() != std_assets::Opened.None
-}
-
-pub fn (f: Fixture).core_pack_forms() std_assets::Opened!WireError {
-    if f.magic() != KSC_MAGIC.bytes() || try f.rows(SECTION_PACKS) != 1 {
-        return WireError.BadFixture
-    }
-    let row: []u8 = try f.row(SECTION_PACKS, checker::row_kind("std_pack.Opened"), 0)
-    if row.len() != 1 {
-        return WireError.BadFixture
-    }
-    match row[0] {
-        0 => return std_assets::Opened.None
-        1 => return std_assets::Opened.Written
-        2 => return std_assets::Opened.Both
-        _ => return WireError.BadFixture
-    }
-}
-
-// Read an opened checked image without copying its fixture bytes.
-pub fn (f: Fixture).read_checked() CheckedImage!WireError {
-    if f.magic() != KSC_MAGIC.bytes() || f.section_count() != SECTIONS {
-        return WireError.BadFixture
-    }
-    var r = Reader{ m: checked::Module.new(), .. }
-    for _ in 0..<f.object_count() {
-        r.ids->push(NO_ID)
-        r.kinds->push(null)
-    }
-    var passed = List<String>.new()
-    for s in [SECTION_OPTIONS, SECTION_C_TABLES, SECTION_C_ROOTS, SECTION_PACKS] {
-        passed->push(try f.section_bytes(s))
-    }
-    let image_rows: usize = try f.rows(SECTION_IMAGE)
-    if image_rows != 1 {
-        return WireError.BadFixture
-    }
-    let image: []u8 = try f.row(SECTION_IMAGE, section_row_kind(SECTION_IMAGE), 0)
-    var c = Cursor{ .. }
-    r.m.image = try r->image(mut c, image)
-    try c.done(image)
-    try r->drain(f.object_view())
-    for s in SECTION_C_HEADERS..<SECTION_PACKS {
-        let n: usize = try f.rows(s)
-        for i in 0..<n {
-            let row: []u8 = try f.row(s, section_row_kind(s), i)
-            var at = Cursor{ .. }
-            try r->section_row(f.object_view(), s, mut at, row)
-            try at.done(row)
-            try r->drain(f.object_view())
-        }
-    }
-    try r.validate_overlays()
-    return CheckedImage{ module: own r.m, passed: own passed }
 }
 
 // A name in the ordered C table of a template's module (std_prefix.Name).
@@ -288,14 +125,6 @@ pub struct PrefixExpressions {
     ordinals: Map<u32, u32> = Map<u32, u32>.new(),
     ids: List<u32> = List<u32>.new(),
     kinds: List<?ObjectKind> = List<?ObjectKind>.new(),
-}
-
-pub fn (p: PrefixExpressions).expression(offset: u32) ?checked::ExprId {
-    let ordinal: ?u32 = p.ordinals.get(offset)
-    if ordinal == null || p.kinds[usize(ordinal)] != ObjectKind.Expr {
-        return null
-    }
-    return checked::ExprId{ index: p.ids[usize(ordinal)] }
 }
 
 fn (r: mut Reader)->entry_target(c: mut Cursor, b: []u8) checked::FnEntryTarget!WireError {
@@ -388,17 +217,20 @@ pub fn read_unpacked_function(
         form.c_tables->push(t)
     }
     var r = Reader{ m: mem::replace(mut m, checked::Module.new()), form: own form, .. }
-    let function: ?PrefixRead!WireError = r->prefix_function(
-        prefix_objects(objects),
-        stub,
-        template,
-        pack,
-    )
+    let function: ?PrefixRead!WireError = r->prefix_function(objects, stub, template, pack)
     m.* = own r.m
     if function.error != null {
         return function.error
     }
     return function
+}
+
+pub fn (p: PrefixExpressions).expression(offset: u32) ?checked::ExprId {
+    let ordinal: ?u32 = p.ordinals.get(offset)
+    if ordinal == null || p.kinds[usize(ordinal)] != ObjectKind.Expr {
+        return null
+    }
+    return checked::ExprId{ index: p.ids[usize(ordinal)] }
 }
 
 // A layout from the declarations image uses the same fields as a checked
@@ -408,8 +240,8 @@ pub fn read_prefix_layout(
     objects: []u8,
     bytes: []u8,
 ) checked::TypeDecl!WireError {
-    var r = Reader{ m: mem::replace(mut m, checked::Module.new()), form: ImageForm{ .. }, .. }
-    let row: checked::TypeDecl!WireError = r->prefix_layout(prefix_objects(objects), bytes)
+    var r = Reader{ m: mem::replace(mut m, checked::Module.new()), .. }
+    let row: checked::TypeDecl!WireError = r->prefix_layout(objects, bytes)
     m.* = own r.m
     if row.error != null {
         return row.error
@@ -417,7 +249,7 @@ pub fn read_prefix_layout(
     return row
 }
 
-fn (r: mut Reader)->prefix_layout(objects: ObjectView, bytes: []u8) checked::TypeDecl!WireError {
+fn (r: mut Reader)->prefix_layout(objects: []u8, bytes: []u8) checked::TypeDecl!WireError {
     var c = Cursor{ .. }
     let row: checked::TypeDecl = try r->type_decl(mut c, bytes)
     try c.done(bytes)
@@ -450,7 +282,7 @@ fn (c: mut Cursor)->prefix_header(b: []u8) ?PrefixHeader!WireError {
 }
 
 fn (r: mut Reader)->prefix_function(
-    f: ObjectView,
+    f: []u8,
     stub: []u8,
     template: []u8,
     pack: ?std_assets::Pack,
@@ -458,7 +290,7 @@ fn (r: mut Reader)->prefix_function(
     let first: u32 = r.m.bodies.expr_count()
     let first_stmt: u32 = r.m.bodies.stmt_count()
     var c = Cursor{ .. }
-    var row = PrefixRead{ function: try r->function(f, mut c, stub), .. }
+    var row = PrefixRead{ function: try r->function(mut c, stub), .. }
     try c.done(stub)
     if pack != null && written_record(r.m, pack, row.function) != null {
         try r->drain(f)
@@ -467,7 +299,7 @@ fn (r: mut Reader)->prefix_function(
     }
     var t = Cursor{ .. }
     if try t->flag(template) {
-        row.function.body = try r->body(f, mut t, template)
+        row.function.body = try r->body(mut t, template)
         for _ in 0..<try t->count(template, 4) {
             row.calls->push(try t->word(template))
         }
@@ -513,13 +345,11 @@ fn (r: mut Reader)->prefix_function(
             _ => {}
         }
     }
-    let form: ?ImageForm = mem::replace(mut r.form, null)
-    if form != null {
-        row.expressions = PrefixExpressions{
-            ordinals: own form.ordinals,
-            ids: mem::replace(mut r.ids, List<u32>.new()),
-            kinds: mem::replace(mut r.kinds, List<?ObjectKind>.new()),
-        }
+    let form: ImageForm = mem::replace(mut r.form, ImageForm{ .. })
+    row.expressions = PrefixExpressions{
+        ordinals: own form.ordinals,
+        ids: mem::replace(mut r.ids, List<u32>.new()),
+        kinds: mem::replace(mut r.kinds, List<?ObjectKind>.new()),
     }
     return row
 }
@@ -530,87 +360,32 @@ fn (c: Cursor).done(row: []u8) !WireError {
     }
 }
 
-fn (r: mut Reader)->section_row(f: ObjectView, s: usize, c: mut Cursor, b: []u8) !WireError {
-    match s {
-        4 => {
-            let row: checked::HeaderUse = try r->c_header(mut c, b)
-            r.m->add_header(row)
-        }
-        5 => {
-            let row: checked::TypeDecl = try r->type_decl(mut c, b)
-            r.m->add_type(row)
-        }
-        6 => {
-            let slot: u32 = try c->word(b)
-            let row: checked::TypeDecl = try r->type_decl(mut c, b)
-            r.m->add_prefix_type(checked::PrefixType{ slot: slot, row: row })
-        }
-        7 => {
-            let row: checked::Function = try r->keyed_function(f, mut c, b)
-            r.m->add_function(row)
-        }
-        8 => {
-            let slot: u32 = try c->word(b)
-            let row: checked::Function = try r->keyed_function(f, mut c, b)
-            r.m->add_prefix_function(checked::PrefixFunction{ slot: slot, function: row })
-        }
-        9 => {
-            let row: checked::Test = try r->test_row(f, mut c, b)
-            r.m->add_test(row)
-        }
-        _ => {
-            let name: checked::Text = try r->text(mut c, b)
-            let package: checked::Text = try r->text(mut c, b)
-            let path: checked::Text = try r->text(mut c, b)
-            r.m->add_file(checked::FileKey{ name: name, package: package, path: path })
-        }
-    }
-}
-
 // Objects: reserve a row when first named, read it from the queue.
 
 fn (r: mut Reader)->object(c: mut Cursor, b: []u8, k: ObjectKind) u32!WireError {
-    let ordinal: u32 = try c->word(b)
-    if c.declared != null {
-        if k.rank() > ObjectKind.Frame.rank() {
-            return WireError.BadFixture
-        }
-        if usize(ordinal) == r.ids.len() {
-            r.ids->push(NO_ID)
-            r.kinds->push(null)
-        }
-    }
-    if r.form == null {
-        return try r->named(ordinal, k)
-    }
-    return try r->named(r->ordinal_at(ordinal), k)
+    let offset: u32 = try c->word(b)
+    return try r->named(r->ordinal_at(offset), k)
 }
 
 // The ordinal the object at `offset` of the prefix's objects is read as.
 fn (r: mut Reader)->ordinal_at(offset: u32) u32 {
-    var form: ImageForm = mem::replace(mut r.form, null) ?? ImageForm{ .. }
-    let seen: ?u32 = form.ordinals.get(offset)
+    let seen: ?u32 = r.form.ordinals.get(offset)
     let ordinal: u32
     if seen != null {
         ordinal = seen
     } else {
-        ordinal = u32(form.offsets.len())
-        form.ordinals->put(offset, ordinal)
-        form.offsets->push(offset)
+        ordinal = u32(r.form.offsets.len())
+        r.form.ordinals->put(offset, ordinal)
+        r.form.offsets->push(offset)
         r.ids->push(NO_ID)
         r.kinds->push(null)
     }
-    r.form = own form
     return ordinal
 }
 
 // The fields of object `ordinal`, or null when its check does not name `key`.
-fn (r: Reader).object_of(f: ObjectView, ordinal: u32, key: u64) ?[]u8!WireError in f {
-    let form: ?ImageForm = r.form
-    if form == null {
-        return try f.object(usize(ordinal), key)
-    }
-    return try f.object_at(usize(form.offsets[usize(ordinal)]), key)
+fn (r: Reader).object_of(f: []u8, ordinal: u32, key: u64) ?[]u8!WireError in f {
+    return try object_at(f, usize(r.form.offsets[usize(ordinal)]), key)
 }
 
 fn (r: mut Reader)->named(ordinal: u32, k: ObjectKind) u32!WireError {
@@ -661,15 +436,6 @@ fn blank_export_fn() checked::ExportFn {
     }
 }
 
-fn blank_where() checked::Where {
-    return checked::Where{
-        file: checked::Text.empty(),
-        line: 0,
-        col: 0,
-        text: checked::Text.empty(),
-    }
-}
-
 fn (r: mut Reader)->reserve(k: ObjectKind) u32 {
     match k {
         ObjectKind.Expr => {
@@ -679,7 +445,6 @@ fn (r: mut Reader)->reserve(k: ObjectKind) u32 {
                 ).index
             )
         }
-        ObjectKind.Items => return 0
         ObjectKind.Loc => return r.m.bodies->add_loc(blank_loc()).index
         ObjectKind.Stmt => {
             return r.m.bodies->add_stmt(checked::Stmt.Break{ loc: blank_loc() }).index
@@ -717,33 +482,6 @@ fn (r: mut Reader)->reserve(k: ObjectKind) u32 {
         }
         ObjectKind.FnType => return r.m->add_fn_type(blank_fn_type()).index
         ObjectKind.ForeignType => return r.m->add_foreign_type(checked::ForeignType.Void).index
-        ObjectKind.Prototype => {
-            let blank = checked::Prototype{
-                params: checked::Run<checked::ForeignType>{ .. },
-                result: checked::ForeignType.Void,
-                c_params: checked::Run<checked::Text>{ .. },
-                c_result: checked::Text.empty(),
-                variadic: false,
-                old_style: false,
-                defined: false,
-                symbol: checked::Text.empty(),
-                c_type: checked::Text.empty(),
-                type: checked::FnTypeId{ index: 0 },
-                at: blank_where(),
-            }
-            return r.m->add_prototype(blank).index
-        }
-        ObjectKind.Source => {
-            let blank = checked::SourceRow{
-                name: checked::Text.empty(),
-                text: checked::Text.empty(),
-                line_starts: checked::Run<u32>{ .. },
-                module: checked::Text.empty(),
-                internals: checked::Run<checked::Text>{ .. },
-                ..
-            }
-            return r.m->add_source(blank).index
-        }
         ObjectKind.SpecName => {
             let blank = checked::SpecName{ start: 0, end: 0, name: checked::Text.empty() }
             return r.m.bodies->add_spec_name(blank).index
@@ -751,7 +489,7 @@ fn (r: mut Reader)->reserve(k: ObjectKind) u32 {
     }
 }
 
-fn (r: mut Reader)->drain(f: ObjectView) !WireError {
+fn (r: mut Reader)->drain(f: []u8) !WireError {
     var i: usize = 0
     for i < r.queue.len() {
         let next: Named = r.queue[i]
@@ -762,25 +500,24 @@ fn (r: mut Reader)->drain(f: ObjectView) !WireError {
         }
         let b: []u8 = found
         var c = Cursor{ .. }
-        try r->read_object(f, next, mut c, b)
+        try r->read_object(next, mut c, b)
         try c.done(b)
     }
     r.queue->clear()
 }
 
-fn (r: mut Reader)->read_object(f: ObjectView, next: Named, c: mut Cursor, b: []u8) !WireError {
+fn (r: mut Reader)->read_object(next: Named, c: mut Cursor, b: []u8) !WireError {
     match next.kind {
         ObjectKind.Expr => {
-            let row: checked::Expr = try r->expr(f, mut c, b)
+            let row: checked::Expr = try r->expr(mut c, b)
             r.m.bodies->set_expr(checked::ExprId{ index: next.id }, row)
         }
-        ObjectKind.Items => return WireError.BadFixture
         ObjectKind.Loc => {
             let row: checked::Loc = try r->loc(mut c, b)
             r.m.bodies->set_loc(checked::LocId{ index: next.id }, row)
         }
         ObjectKind.Stmt => {
-            let row: checked::Stmt = try r->stmt(f, mut c, b)
+            let row: checked::Stmt = try r->stmt(mut c, b)
             r.m.bodies->set_stmt(checked::StmtId{ index: next.id }, row)
         }
         ObjectKind.Arm => {
@@ -812,14 +549,6 @@ fn (r: mut Reader)->read_object(f: ObjectView, next: Named, c: mut Cursor, b: []
         ObjectKind.ForeignType => {
             let row: checked::ForeignType = try r->c_type(mut c, b)
             r.m->set_foreign_type(checked::ForeignTypeId{ index: next.id }, row)
-        }
-        ObjectKind.Prototype => {
-            let row: checked::Prototype = try r->c_function(mut c, b)
-            r.m->set_prototype(checked::PrototypeId{ index: next.id }, row)
-        }
-        ObjectKind.Source => {
-            let row: checked::SourceRow = try r->source(mut c, b)
-            r.m->set_source(checked::SourceId{ index: next.id }, row)
         }
         ObjectKind.SpecName => {
             let row: checked::SpecName = try r->spec_name(mut c, b)
@@ -854,20 +583,15 @@ fn (r: mut Reader)->texts(c: mut Cursor, b: []u8) checked::Run<checked::Text>!Wi
 // A count, refused when fewer than `least` bytes per item remain.
 fn (c: mut Cursor)->count(b: []u8, least: usize) u32!WireError {
     let n: u32 = try c->word(b)
-    // A compact scalar still consumes at least one byte per eight raw bytes.
     let remaining: usize = b.len() - c.at
-    if usize(n) > remaining || usize(n) * least > remaining * (1 + 7 * usize(c.declared != null)) {
+    if usize(n) > remaining || usize(n) * least > remaining {
         return WireError.BadFixture
     }
     return n
 }
 
 fn (c: mut Cursor)->ty(b: []u8) checked::Type!WireError {
-    let t = checked::Type.of_word(try c->wide(b))
-    if c.declared != null && !checker::summary_type_allowed(t, c.declared) {
-        return WireError.BadFixture
-    }
-    return t
+    return checked::Type.of_word(try c->wide(b))
 }
 
 fn (c: mut Cursor)->maybe_type(b: []u8) ?checked::Type!WireError {
@@ -917,10 +641,7 @@ fn (r: mut Reader)->types(c: mut Cursor, b: []u8) checked::Run<checked::Type>!Wi
 }
 
 fn (r: mut Reader)->loc(c: mut Cursor, b: []u8) checked::Loc!WireError {
-    if c.declared == null || try c->flag(b) {
-        r.last_file = try r->text(mut c, b)
-    }
-    let file: checked::Text = r.last_file
+    let file: checked::Text = try r->text(mut c, b)
     let line: u32 = try c->word(b)
     let col: u32 = try c->word(b)
     let in_std: bool = try c->flag(b)
@@ -932,14 +653,6 @@ fn (r: mut Reader)->maybe_loc(c: mut Cursor, b: []u8) ?checked::Loc!WireError {
         return try r->loc(mut c, b)
     }
     return null
-}
-
-fn (r: mut Reader)->where_(c: mut Cursor, b: []u8) checked::Where!WireError {
-    let file: checked::Text = try r->text(mut c, b)
-    let line: u32 = try c->word(b)
-    let col: u32 = try c->word(b)
-    let text: checked::Text = try r->text(mut c, b)
-    return checked::Where{ file: file, line: line, col: col, text: text }
 }
 
 fn (r: mut Reader)->expr_ref(c: mut Cursor, b: []u8) checked::ExprId!WireError {
@@ -975,38 +688,7 @@ fn (r: mut Reader)->fn_type_ref(c: mut Cursor, b: []u8) checked::FnTypeId!WireEr
     return checked::FnTypeId{ index: try r->object(mut c, b, ObjectKind.FnType) }
 }
 
-// An expression item run: one object per run, read when first named.
-fn (r: mut Reader)->items(f: ObjectView, c: mut Cursor, b: []u8) checked::ExprRun!WireError {
-    if c.declared != null || r.form != null {
-        return try r->expr_list(mut c, b)
-    }
-    let ordinal: u32 = try c->word(b)
-    let seen: ?checked::ExprRun = r.runs.get(ordinal)
-    if seen != null {
-        return seen
-    }
-    if usize(ordinal) >= r.ids.len() || r.kinds[usize(ordinal)] != null {
-        return WireError.BadFixture
-    }
-    r.kinds[usize(ordinal)] = ObjectKind.Items
-    let found: ?[]u8 = try f.object(usize(ordinal), ObjectKind.Items.key())
-    if found == null {
-        return WireError.BadFixture
-    }
-    let ib: []u8 = found
-    var ic = Cursor{ .. }
-    let n: u32 = try ic->count(ib, 4)
-    var rows = List<checked::ExprId>.new()
-    for _ in 0..<n {
-        rows->push(try r->expr_ref(mut ic, ib))
-    }
-    try ic.done(ib)
-    let run: checked::ExprRun = r.m.bodies->add_items(rows[0..])
-    r.runs->put(ordinal, run)
-    return run
-}
-
-// A plain slice of expression references (not a shared run).
+// An expression item run, written in place.
 fn (r: mut Reader)->expr_list(c: mut Cursor, b: []u8) checked::ExprRun!WireError {
     let n: u32 = try c->count(b, 4)
     var rows = List<checked::ExprId>.new()
@@ -1017,101 +699,6 @@ fn (r: mut Reader)->expr_list(c: mut Cursor, b: []u8) checked::ExprRun!WireError
 }
 
 // The image row.
-
-fn (r: mut Reader)->image(c: mut Cursor, b: []u8) checked::Image!WireError {
-    let std_link: checked::Run<checked::Text> = try r->texts(mut c, b)
-    var snapshot: [16]u8 = [16]u8.filled(0)
-    for i in 0..<16 {
-        snapshot[i] = u8(try c->int(b, 1))
-    }
-    let prefix_functions: u32 = try c->word(b)
-    let prefix_types: u32 = try c->word(b)
-    let main: ?u32 = try c->maybe_u32(b)
-    let n_tables: u32 = try c->count(b, 20)
-    var tables = List<checked::Table>.new()
-    for _ in 0..<n_tables {
-        let iface: u32 = try c->word(b)
-        let impl: checked::Type = try c->ty(b)
-        let n_fns: u32 = try c->count(b, 1)
-        var fns = List<?u32>.new()
-        for _ in 0..<n_fns {
-            fns->push(try c->maybe_u32(b))
-        }
-        let bases: checked::Run<u32> = try r->words(mut c, b)
-        tables->push(
-            checked::Table{
-                iface: iface,
-                impl: impl,
-                fns: r.m->add_optional_slots(fns[0..]),
-                bases: bases,
-            },
-        )
-    }
-    let n_thunks: u32 = try c->count(b, 12)
-    var thunks = List<checked::Thunk>.new()
-    for _ in 0..<n_thunks {
-        let func: u32 = try c->word(b)
-        thunks->push(checked::Thunk{ func: func, type: try c->ty(b) })
-    }
-    let n_entries: u32 = try c->count(b, 9)
-    var entries = List<checked::FnEntry>.new()
-    for _ in 0..<n_entries {
-        let target: checked::FnEntryTarget = try r->entry_target(mut c, b)
-        let symbol: checked::Text = try r->text(mut c, b)
-        entries->push(
-            checked::FnEntry{
-                target: target,
-                symbol: symbol,
-                type: try r->export_fn_ref(mut c, b),
-            },
-        )
-    }
-    let hashing: ?checked::Hashing
-    if try c->flag(b) {
-        let int: u32 = try c->word(b)
-        let string: u32 = try c->word(b)
-        let mixing: u32 = try c->word(b)
-        let seed: u32 = try c->word(b)
-        hashing = checked::Hashing{
-            int: int,
-            string: string,
-            mix: mixing,
-            seed: seed,
-            bytes: try c->word(b),
-        }
-    } else {
-        hashing = null
-    }
-    let n_constants: u32 = try c->count(b, 33)
-    var constants = List<checked::ExportConst>.new()
-    for _ in 0..<n_constants {
-        let name: checked::Text = try r->text(mut c, b)
-        let type: checked::Type = try c->ty(b)
-        let value: checked::Int128 = try c->wide128(b)
-        let hex: bool = try c->flag(b)
-        constants->push(
-            checked::ExportConst{
-                name: name,
-                type: type,
-                value: value,
-                hex: hex,
-                doc: try r->texts(mut c, b),
-            },
-        )
-    }
-    return checked::Image{
-        std_link: std_link,
-        snapshot: snapshot,
-        prefix_functions: prefix_functions,
-        prefix_types: prefix_types,
-        main: main,
-        tables: r.m->add_tables(tables[0..]),
-        thunks: r.m->add_thunks(thunks[0..]),
-        fn_entries: r.m->add_fn_entries(entries[0..]),
-        hashing: hashing,
-        constants: r.m->add_constants(constants[0..]),
-    }
-}
 
 // C headers.
 
@@ -1126,157 +713,6 @@ fn (c: mut Cursor)->c_int(b: []u8) checked::ForeignInt!WireError {
         rank: rank,
         char: char,
         size: try c->flag(b),
-    }
-}
-
-fn (_: Reader).extern_type(c: mut Cursor, b: []u8) checked::ExternType!WireError {
-    match try c->int(b, 1) {
-        0 => return checked::ExternType.Value{ type: try c->ty(b) }
-        1 => return checked::ExternType.Int{ int: try c->c_int(b) }
-        2 => return checked::ExternType.Pointer{ read_only: try c->flag(b) }
-        _ => return WireError.BadFixture
-    }
-}
-
-fn (r: mut Reader)->extern_types(
-    c: mut Cursor,
-    b: []u8,
-) checked::Run<checked::ExternType>!WireError {
-    let n: u32 = try c->count(b, 2)
-    var rows = List<checked::ExternType>.new()
-    for _ in 0..<n {
-        rows->push(try r.extern_type(mut c, b))
-    }
-    return r.m->add_extern_types(rows[0..])
-}
-
-// A C prototype: tag 0 is bound to a C table, 1 is a standalone object.
-fn (r: mut Reader)->prototype(c: mut Cursor, b: []u8) checked::PrototypeRef!WireError {
-    let form: ?ImageForm = r.form
-    if form != null {
-        // The prefix packs a file's ordinal and the prototype's position in
-        // its table into one word.
-        let both: u32 = try c->word(b)
-        let file = usize(both & 0xffff)
-        if file >= form.c_tables.len() {
-            return WireError.BadFixture
-        }
-        let table: ?u32 = form.c_tables[file]
-        if table == null {
-            return WireError.Unsupported
-        }
-        return checked::PrototypeRef.Table{ table: table, item: both >> 16 }
-    }
-    match try c->int(b, 1) {
-        0 => {
-            let table: u32 = try c->word(b)
-            return checked::PrototypeRef.Table{ table: table, item: try c->word(b) }
-        }
-        1 => {
-            return checked::PrototypeRef.Row{
-                id: checked::PrototypeId{ index: try r->object(mut c, b, ObjectKind.Prototype) },
-            }
-        }
-        _ => return WireError.BadFixture
-    }
-}
-
-fn (r: mut Reader)->c_header(c: mut Cursor, b: []u8) checked::HeaderUse!WireError {
-    let path: checked::Text = try r->text(mut c, b)
-    let shown: checked::Text = try r->text(mut c, b)
-    let dep: ?u32 = try c->maybe_u32(b)
-    let in_std: bool = try c->flag(b)
-    let asked: checked::Where = try r->where_(mut c, b)
-    let table: u32 = try c->word(b)
-    let names: checked::Run<checked::Text> = try r->texts(mut c, b)
-    let n_externs: u32 = try c->count(b, 14)
-    var externs = List<checked::Extern>.new()
-    for _ in 0..<n_externs {
-        let name: checked::Text = try r->text(mut c, b)
-        let symbol: checked::Text = try r->text(mut c, b)
-        let params: checked::Run<checked::ExternType> = try r->extern_types(mut c, b)
-        let ret_type: checked::ExternType = try r.extern_type(mut c, b)
-        let variadic: bool = try c->flag(b)
-        let wraps: ?checked::Text = try r->maybe_text(mut c, b)
-        let declaration: ?checked::ForeignDeclaration
-        if try c->flag(b) {
-            let package: checked::Text = try r->text(mut c, b)
-            let header: checked::Text = try r->text(mut c, b)
-            let dname: checked::Text = try r->text(mut c, b)
-            declaration = checked::ForeignDeclaration{
-                package: package,
-                header: header,
-                name: dname,
-                prototype: try r->prototype(mut c, b),
-            }
-        } else {
-            declaration = null
-        }
-        externs->push(
-            checked::Extern{
-                name: name,
-                symbol: symbol,
-                params: params,
-                ret: ret_type,
-                variadic: variadic,
-                wraps: wraps,
-                declaration: declaration,
-            },
-        )
-    }
-    let n_macros: u32 = try c->count(b, 32)
-    var macros = List<checked::MacroField>.new()
-    for _ in 0..<n_macros {
-        let holder: checked::Text = try r->text(mut c, b)
-        let name: checked::Text = try r->text(mut c, b)
-        let offset: u64 = try c->wide(b)
-        let size: u64 = try c->wide(b)
-        macros->push(
-            checked::MacroField{
-                holder: holder,
-                name: name,
-                offset: offset,
-                size: size,
-                at: try r->where_(mut c, b),
-            },
-        )
-    }
-    let n_callbacks: u32 = try c->count(b, 12)
-    var callbacks = List<checked::Callback>.new()
-    for _ in 0..<n_callbacks {
-        let func: u32 = try c->word(b)
-        let type: checked::Id<checked::FnType> = try r->fn_type_ref(mut c, b)
-        callbacks->push(checked::Callback{ func: func, type: type, symbol: try r->text(mut c, b) })
-    }
-    let n_calls: u32 = try c->count(b, 14)
-    var calls = List<checked::PointerCall>.new()
-    for _ in 0..<n_calls {
-        let symbol: checked::Text = try r->text(mut c, b)
-        let type: checked::Id<checked::FnType> = try r->fn_type_ref(mut c, b)
-        let native: ?checked::Text = try r->maybe_text(mut c, b)
-        let params: checked::Run<checked::ExternType> = try r->extern_types(mut c, b)
-        calls->push(
-            checked::PointerCall{
-                symbol: symbol,
-                type: type,
-                native: native,
-                params: params,
-                ret: try r.extern_type(mut c, b),
-            },
-        )
-    }
-    return checked::HeaderUse{
-        path: path,
-        shown: shown,
-        dep: dep,
-        in_std: in_std,
-        asked: asked,
-        table: table,
-        names: names,
-        externs: r.m->add_externs(externs[0..]),
-        macro_fields: r.m->add_macro_fields(macros[0..]),
-        callbacks: r.m->add_callbacks(callbacks[0..]),
-        pointer_calls: r.m->add_pointer_calls(calls[0..]),
     }
 }
 
@@ -1343,66 +779,6 @@ fn (r: mut Reader)->fn_type(c: mut Cursor, b: []u8) checked::FnType!WireError {
         declarator: declarator,
         convention: convention,
         primitive_abi: try c->flag(b),
-    }
-}
-
-fn (r: mut Reader)->c_function(c: mut Cursor, b: []u8) checked::Prototype!WireError {
-    let params: checked::Run<checked::ForeignType> = try r->c_types(mut c, b)
-    let result: checked::ForeignType = try r->c_type(mut c, b)
-    let c_params: checked::Run<checked::Text> = try r->texts(mut c, b)
-    let c_result: checked::Text = try r->text(mut c, b)
-    let variadic: bool = try c->flag(b)
-    let old_style: bool = try c->flag(b)
-    let defined: bool = try c->flag(b)
-    let symbol: checked::Text = try r->text(mut c, b)
-    let c_type: checked::Text = try r->text(mut c, b)
-    let type: checked::Id<checked::FnType> = try r->fn_type_ref(mut c, b)
-    return checked::Prototype{
-        params: params,
-        result: result,
-        c_params: c_params,
-        c_result: c_result,
-        variadic: variadic,
-        old_style: old_style,
-        defined: defined,
-        symbol: symbol,
-        c_type: c_type,
-        type: type,
-        at: try r->where_(mut c, b),
-    }
-}
-
-fn (r: mut Reader)->source(c: mut Cursor, b: []u8) checked::SourceRow!WireError {
-    let name: checked::Text = try r->text(mut c, b)
-    let package_path: ?checked::Text = try r->maybe_text(mut c, b)
-    let text: checked::Text = try r->text(mut c, b)
-    let line_starts: checked::Run<u32> = try r->words(mut c, b)
-    let in_std: bool = try c->flag(b)
-    let module: checked::Text = try r->text(mut c, b)
-    let root: bool = try c->flag(b)
-    let partial_module: bool = try c->flag(b)
-    let partial_package: bool = try c->flag(b)
-    let cast_probe: ?checked::CastProbe = null
-    if try c->flag(b) {
-        // A cast probe is an object of its own; each source owns one.
-        return WireError.BadFixture
-    }
-    let package: ?u32 = try c->maybe_u32(b)
-    let internals: checked::Run<checked::Text> = try r->texts(mut c, b)
-    return checked::SourceRow{
-        name: name,
-        package_path: package_path,
-        text: text,
-        line_starts: line_starts,
-        in_std: in_std,
-        module: module,
-        root: root,
-        partial_module: partial_module,
-        partial_package: partial_package,
-        cast_probe: cast_probe,
-        package: package,
-        internals: internals,
-        own_lines: try c->flag(b),
     }
 }
 
@@ -1609,54 +985,6 @@ fn (r: mut Reader)->export_fn(c: mut Cursor, b: []u8) checked::ExportFn!WireErro
     }
 }
 
-// The declaration image and the checked image share the C record object.
-// Restore its key using the file's attached header, whose path can be
-// relative to the capture root in the recorded front input.
-pub fn (f: Fixture).replay_c_record(
-    store: mut checker::TypeStore,
-    h: checker::ForeignHeader,
-    i: u32,
-    row: checker::TypeRow,
-) !WireError {
-    let object: ?checker::ObjectRef = row.c_record
-    let identity: ?checker::IdentityHeader = row.identity_header
-    if object == null || identity == null || identity.package != h.prefix {
-        return WireError.BadFixture
-    }
-    let bytes: ?[]u8 = try f.object(usize(object.id), ObjectKind.Record.key())
-    if bytes == null {
-        return WireError.BadFixture
-    }
-    var r = Reader{ m: checked::Module.new(), .. }
-    var c = Cursor{ .. }
-    let value: checked::ForeignRecord = try r->record(mut c, bytes)
-    let header: String = String.over(r.m.text(value.header))
-    if c.at != bytes.len() || (header != h.path && !header.ends_with("/${h.path}")) {
-        return WireError.BadFixture
-    }
-    let abi: ?checked::Layout
-    let why: ?String
-    if value.unbuilt != null {
-        why = String.over(r.m.text(value.unbuilt)).clone()
-        abi = null
-    } else {
-        why = null
-        abi = checked::Layout{ size: value.size, align: value.alignment }
-    }
-    if (
-        !store->replay_c_record(
-            h,
-            i,
-            String.over(r.m.text(value.spelling)),
-            abi,
-            value.union_,
-            own why,
-        )
-    ) {
-        return WireError.BadFixture
-    }
-}
-
 fn (r: mut Reader)->record(c: mut Cursor, b: []u8) checked::ForeignRecord!WireError {
     let spelling: checked::Text = try r->text(mut c, b)
     let header: checked::Text = try r->text(mut c, b)
@@ -1729,87 +1057,17 @@ fn (r: mut Reader)->record(c: mut Cursor, b: []u8) checked::ForeignRecord!WireEr
 
 // Functions and tests.
 
-fn (r: mut Reader)->key(c: mut Cursor, b: []u8) ?checked::BodyKey!WireError {
-    if !try c->flag(b) {
-        return null
-    }
-    let package: checked::Text = try r->text(mut c, b)
-    let path: checked::Text = try r->text(mut c, b)
-    let start: u32 = try c->word(b)
-    let end: u32 = try c->word(b)
-    let role: checked::BodyRole = try c->tag(b, checked::BODY_ROLES)
-    let lexical: checked::Text = try r->text(mut c, b)
-    let template: bool = try c->flag(b)
-    let arguments: ?checked::Text = try r->maybe_text(mut c, b)
-    return checked::BodyKey{
-        package: package,
-        path: path,
-        span: checked::Span{ start: start, end: end },
-        role: role,
-        lexical: lexical,
-        template: template,
-        arguments: arguments,
-        text: try r->text(mut c, b),
-    }
-}
-
 fn (r: mut Reader)->mark_site(c: mut Cursor, b: []u8) ?checked::MarkSite!WireError {
     if !try c->flag(b) {
         return null
     }
-    let src: checked::SourceRef
-    if r.form != null {
-        // A file of `std`, by its ordinal.
-        src = checked::SourceRef.File{ file: try c->word(b) }
-        let at: u32 = try c->word(b)
-        return checked::MarkSite{ src: src, at: at, name: try r->text(mut c, b) }
-    }
-    match try c->int(b, 1) {
-        0 => src = checked::SourceRef.File{ file: try c->word(b) }
-        1 => {
-            src = checked::SourceRef.Row{
-                id: checked::SourceId{ index: try r->object(mut c, b, ObjectKind.Source) },
-            }
-        }
-        _ => return WireError.BadFixture
-    }
+    // A file of `std`, by its ordinal.
+    let src = checked::SourceRef.File{ file: try c->word(b) }
     let at: u32 = try c->word(b)
     return checked::MarkSite{ src: src, at: at, name: try r->text(mut c, b) }
 }
 
-// Whether Plan receives this function. Read just the header when the caller
-// needs the build's reach decision, without loading the body or its objects.
-pub fn function_reached(b: []u8) bool!WireError {
-    var c = Cursor{ at: try function_reach_offset(b), .. }
-    return try c->flag(b)
-}
-
-// The offset of the reach bit, also used by single-bit receipt controls.
-pub fn function_reach_offset(b: []u8) usize!WireError {
-    var c = Cursor{ .. }
-    if try c->flag(b) {
-        try c->int(b, 8)  // pack flags
-    }
-    try c->maybe_text(b)  // identity
-    try c->maybe_text(b)  // owner
-    try c->text(b)  // name
-    try c->int(b, 3)  // on_value, declared_operator, twin
-    try c->text(b)  // file
-    try c->word(b)  // formal count
-    if try c->flag(b) {
-        try c->text(b)  // location's file
-        try c->wide(b)  // line and column
-        try c->flag(b)  // in_std
-    }
-    try c->maybe_type(b)
-    try c->flag(b)  // view
-    try c->tag(b, checked::RESULT_PLACES)
-    let at: usize = c.at
-    try c->flag(b)
-    return at
-}
-
-fn (r: mut Reader)->function(f: ObjectView, c: mut Cursor, b: []u8) checked::Function!WireError {
+fn (r: mut Reader)->function(c: mut Cursor, b: []u8) checked::Function!WireError {
     let pack_flags: ?std_assets::PackFlags
     if try c->flag(b) {
         let own_file: bool = try c->flag(b)
@@ -1894,7 +1152,7 @@ fn (r: mut Reader)->function(f: ObjectView, c: mut Cursor, b: []u8) checked::Fun
     }
     let c_call_mark: ?checked::CallMark = try c->maybe_tag(b, checked::CALL_MARKS)
     let c_mark_site: ?checked::MarkSite = try r->mark_site(mut c, b)
-    let body: checked::BodyId = try r->body(f, mut c, b)
+    let body: checked::BodyId = try r->body(mut c, b)
     return checked::Function{
         pack_flags: pack_flags,
         identity: identity,
@@ -1927,47 +1185,6 @@ fn (r: mut Reader)->function(f: ObjectView, c: mut Cursor, b: []u8) checked::Fun
     }
 }
 
-// A function row of `core-N.ksc`: the function, then its body key.
-fn (r: mut Reader)->keyed_function(
-    f: ObjectView,
-    c: mut Cursor,
-    b: []u8,
-) checked::Function!WireError {
-    var row: checked::Function = try r->function(f, mut c, b)
-    row.key = try r->key(mut c, b)
-    return row
-}
-
-fn (r: mut Reader)->test_row(f: ObjectView, c: mut Cursor, b: []u8) checked::Test!WireError {
-    let loc: ?checked::Loc = try r->maybe_loc(mut c, b)
-    let identity: ?checked::Text = try r->maybe_text(mut c, b)
-    let name: checked::Text = try r->text(mut c, b)
-    let file: checked::Text = try r->text(mut c, b)
-    let body: checked::BodyId = try r->body(f, mut c, b)
-    let c_call_mark: ?checked::CallMark = try c->maybe_tag(b, checked::CALL_MARKS)
-    let c_mark_site: ?checked::MarkSite = try r->mark_site(mut c, b)
-    let test_io: checked::TestIo = try c->tag(b, checked::TEST_IOS)
-    let panics: ?checked::TestPanics
-    if try c->flag(b) {
-        let text: checked::Text = try r->text(mut c, b)
-        panics = checked::TestPanics{ text: text, written: try r->text(mut c, b) }
-    } else {
-        panics = null
-    }
-    return checked::Test{
-        loc: loc,
-        identity: identity,
-        name: name,
-        file: file,
-        body: body,
-        c_call_mark: c_call_mark,
-        c_mark_site: c_mark_site,
-        io: test_io,
-        panics: panics,
-        key: try r->key(mut c, b),
-    }
-}
-
 fn (c: mut Cursor)->value_type(b: []u8) checked::ValueType!WireError {
     let source: checked::Type = try c->ty(b)
     return checked::ValueType{ source: source, mode: try c->tag(b, checked::MODES) }
@@ -1975,7 +1192,7 @@ fn (c: mut Cursor)->value_type(b: []u8) checked::ValueType!WireError {
 
 // Bodies.
 
-fn (r: mut Reader)->body(f: ObjectView, c: mut Cursor, b: []u8) checked::BodyId!WireError {
+fn (r: mut Reader)->body(c: mut Cursor, b: []u8) checked::BodyId!WireError {
     let facts: ?checked::FactsId
     if try c->flag(b) {
         let id = checked::FactsId{ index: try r->object(mut c, b, ObjectKind.Facts) }
@@ -1989,7 +1206,7 @@ fn (r: mut Reader)->body(f: ObjectView, c: mut Cursor, b: []u8) checked::BodyId!
         locals->push(try r->local(mut c, b))
     }
     let locals_run: checked::Run<checked::Local> = r.m.bodies->add_locals(locals[0..])
-    let stmts: checked::Run<checked::Stmt> = try r->stmts(f, mut c, b)
+    let stmts: checked::Run<checked::Stmt> = try r->stmts(mut c, b)
     let end: ?checked::Loc = try r->maybe_loc(mut c, b)
     let formats: checked::Run<checked::Type> = try r->types(mut c, b)
     let n_anons: u32 = try c->count(b, 40)
@@ -1998,7 +1215,7 @@ fn (r: mut Reader)->body(f: ObjectView, c: mut Cursor, b: []u8) checked::BodyId!
     for k in 0..<n_anons {
         // An anonymous function's body nests inline, as a statement list does.
         try r->enter()
-        let anon_body: checked::BodyId = try r->body(f, mut c, b)
+        let anon_body: checked::BodyId = try r->body(mut c, b)
         r.depth -= 1
         let start: u32 = try c->word(b)
         let stop: u32 = try c->word(b)
@@ -2119,47 +1336,39 @@ fn (c: mut Cursor)->reserve_rows(b: []u8, n: u32) !WireError {
 
 // A statement list: its rows are reserved first, so a nested list follows
 // them and the list stays one run.
-fn (r: mut Reader)->stmts(
-    f: ObjectView,
-    c: mut Cursor,
-    b: []u8,
-) checked::Run<checked::Stmt>!WireError {
+fn (r: mut Reader)->stmts(c: mut Cursor, b: []u8) checked::Run<checked::Stmt>!WireError {
     let n: u32 = try c->count(b, 1)
     try r->enter()
     try c->reserve_rows(b, n)
     let run: checked::Run<checked::Stmt> = r.m.bodies->reserve_stmts(n)
     for k in 0..<n {
-        let row: checked::Stmt = try r->stmt(f, mut c, b)
+        let row: checked::Stmt = try r->stmt(mut c, b)
         r.m.bodies->set_stmt(checked::StmtId{ index: run.start + k }, row)
     }
     r.depth -= 1
     return run
 }
 
-fn (r: mut Reader)->blocks(
-    f: ObjectView,
-    c: mut Cursor,
-    b: []u8,
-) checked::Run<checked::Block>!WireError {
+fn (r: mut Reader)->blocks(c: mut Cursor, b: []u8) checked::Run<checked::Block>!WireError {
     let n: u32 = try c->count(b, 6)
     try c->reserve_rows(b, n)
     let run: checked::Run<checked::Block> = r.m.bodies->reserve_blocks(n)
     for k in 0..<n {
-        let row: checked::Block = try r->block(f, mut c, b)
+        let row: checked::Block = try r->block(mut c, b)
         r.m.bodies->set_block(checked::BlockId{ index: run.start + k }, row)
     }
     return run
 }
 
-fn (r: mut Reader)->block(f: ObjectView, c: mut Cursor, b: []u8) checked::Block!WireError {
-    let stmts: checked::Run<checked::Stmt> = try r->stmts(f, mut c, b)
+fn (r: mut Reader)->block(c: mut Cursor, b: []u8) checked::Block!WireError {
+    let stmts: checked::Run<checked::Stmt> = try r->stmts(mut c, b)
     let value: ?checked::ExprId = try r->maybe_expr(mut c, b)
     return checked::Block{ stmts: stmts, value: value, end: try r->maybe_loc(mut c, b) }
 }
 
-fn (r: mut Reader)->call(f: ObjectView, c: mut Cursor, b: []u8) checked::Call!WireError {
+fn (r: mut Reader)->call(c: mut Cursor, b: []u8) checked::Call!WireError {
     let func: u32 = try c->word(b)
-    let args: checked::Run<checked::Id<checked::Expr>> = try r->items(f, mut c, b)
+    let args: checked::Run<checked::Id<checked::Expr>> = try r->expr_list(mut c, b)
     let type_args: checked::Run<checked::Type> = try r->types(mut c, b)
     let loc: ?checked::LocId = try r->maybe_loc_ref(mut c, b)
     let through: ?checked::ExprId = try r->maybe_expr(mut c, b)
@@ -2217,7 +1426,7 @@ fn (r: mut Reader)->flags(c: mut Cursor, b: []u8) checked::Run<bool>!WireError {
     return r.m.bodies->add_flags(rows[0..])
 }
 
-fn (r: mut Reader)->stmt(f: ObjectView, c: mut Cursor, b: []u8) checked::Stmt!WireError {
+fn (r: mut Reader)->stmt(c: mut Cursor, b: []u8) checked::Stmt!WireError {
     match try c->int(b, 1) {
         0 => {
             let local: u32 = try c->word(b)
@@ -2247,7 +1456,7 @@ fn (r: mut Reader)->stmt(f: ObjectView, c: mut Cursor, b: []u8) checked::Stmt!Wi
                 },
             }
         }
-        2 => return checked::Stmt.Call{ call: try r->call(f, mut c, b) }
+        2 => return checked::Stmt.Call{ call: try r->call(mut c, b) }
         3 => return checked::Stmt.Eval{ value: try r->expr_ref(mut c, b) }
         4 => {
             let value: ?checked::ExprId = try r->maybe_expr(mut c, b)
@@ -2258,8 +1467,8 @@ fn (r: mut Reader)->stmt(f: ObjectView, c: mut Cursor, b: []u8) checked::Stmt!Wi
             return checked::Stmt.Yield{ value: value, loc: try r->loc(mut c, b) }
         }
         6 => {
-            let conds: checked::Run<checked::Id<checked::Expr>> = try r->items(f, mut c, b)
-            return checked::Stmt.If{ conds: conds, blocks: try r->blocks(f, mut c, b) }
+            let conds: checked::Run<checked::Id<checked::Expr>> = try r->expr_list(mut c, b)
+            return checked::Stmt.If{ conds: conds, blocks: try r->blocks(mut c, b) }
         }
         7 => {
             let subject: checked::Id<checked::Expr> = try r->expr_ref(mut c, b)
@@ -2271,13 +1480,13 @@ fn (r: mut Reader)->stmt(f: ObjectView, c: mut Cursor, b: []u8) checked::Stmt!Wi
             }
             let values_run: checked::Run<checked::Values> = r.m.bodies->add_values(values[0..])
             let arms: checked::Run<u32> = try r->words(mut c, b)
-            let blocks: checked::Run<checked::Block> = try r->blocks(f, mut c, b)
+            let blocks: checked::Run<checked::Block> = try r->blocks(mut c, b)
             let null_block: ?checked::BlockId
             if try c->flag(b) {
                 let id: checked::BlockId = r.m.bodies->add_block(
                     checked::Block{ stmts: checked::Run<checked::Stmt>{ .. }, .. },
                 )
-                let row: checked::Block = try r->block(f, mut c, b)
+                let row: checked::Block = try r->block(mut c, b)
                 r.m.bodies->set_block(id, row)
                 null_block = id
             } else {
@@ -2297,7 +1506,7 @@ fn (r: mut Reader)->stmt(f: ObjectView, c: mut Cursor, b: []u8) checked::Stmt!Wi
         }
         8 => {
             let cond: ?checked::ExprId = try r->maybe_expr(mut c, b)
-            let body: checked::Run<checked::Stmt> = try r->stmts(f, mut c, b)
+            let body: checked::Run<checked::Stmt> = try r->stmts(mut c, b)
             return checked::Stmt.Loop{
                 cond: cond,
                 body: body,
@@ -2311,7 +1520,7 @@ fn (r: mut Reader)->stmt(f: ObjectView, c: mut Cursor, b: []u8) checked::Stmt!Wi
             let end: checked::Id<checked::Expr> = try r->expr_ref(mut c, b)
             let inclusive: bool = try c->flag(b)
             let reversed: bool = try c->flag(b)
-            let body: checked::Run<checked::Stmt> = try r->stmts(f, mut c, b)
+            let body: checked::Run<checked::Stmt> = try r->stmts(mut c, b)
             let body_end: ?checked::Loc = try r->maybe_loc(mut c, b)
             return checked::Stmt.Range{
                 range: checked::RangeLoop{
@@ -2332,7 +1541,7 @@ fn (r: mut Reader)->stmt(f: ObjectView, c: mut Cursor, b: []u8) checked::Stmt!Wi
             let list: checked::Id<checked::Expr> = try r->expr_ref(mut c, b)
             let items: u32 = try c->word(b)
             let count_: u32 = try c->word(b)
-            let body: checked::Run<checked::Stmt> = try r->stmts(f, mut c, b)
+            let body: checked::Run<checked::Stmt> = try r->stmts(mut c, b)
             let body_end: ?checked::Loc = try r->maybe_loc(mut c, b)
             let chunk: ?checked::ExprId = try r->maybe_expr(mut c, b)
             let reversed: bool = try c->flag(b)
@@ -2354,7 +1563,7 @@ fn (r: mut Reader)->stmt(f: ObjectView, c: mut Cursor, b: []u8) checked::Stmt!Wi
         }
         11 => {
             let occurrence: u32 = try c->word(b)
-            let call: checked::Call = try r->call(f, mut c, b)
+            let call: checked::Call = try r->call(mut c, b)
             let item: ?u32 = try c->maybe_u32(b)
             let idx: ?u32 = try c->maybe_u32(b)
             let first: u32 = try c->word(b)
@@ -2367,7 +1576,7 @@ fn (r: mut Reader)->stmt(f: ObjectView, c: mut Cursor, b: []u8) checked::Stmt!Wi
             let capture_run: checked::Run<checked::IterCapture> = r.m.bodies->add_iter_captures(
                 captures[0..],
             )
-            let body: checked::Run<checked::Stmt> = try r->stmts(f, mut c, b)
+            let body: checked::Run<checked::Stmt> = try r->stmts(mut c, b)
             let item_loc: checked::Loc = try r->loc(mut c, b)
             return checked::Stmt.Iterate{
                 iterate: checked::Iterate{
@@ -2396,7 +1605,7 @@ fn (r: mut Reader)->stmt(f: ObjectView, c: mut Cursor, b: []u8) checked::Stmt!Wi
         }
         15 => return checked::Stmt.DebugPrint{ line: try r->expr_ref(mut c, b) }
         16 => {
-            let stmts: checked::Run<checked::Stmt> = try r->stmts(f, mut c, b)
+            let stmts: checked::Run<checked::Stmt> = try r->stmts(mut c, b)
             return checked::Stmt.Block{ stmts: stmts, end: try r->maybe_loc(mut c, b) }
         }
         17 => {
@@ -2449,7 +1658,7 @@ fn (r: mut Reader)->stmt(f: ObjectView, c: mut Cursor, b: []u8) checked::Stmt!Wi
             let cap: checked::Id<checked::Expr> = try r->expr_ref(mut c, b)
             let limit: ?checked::ExprId = try r->maybe_expr(mut c, b)
             let loc: checked::Loc = try r->loc(mut c, b)
-            let body: checked::Run<checked::Stmt> = try r->stmts(f, mut c, b)
+            let body: checked::Run<checked::Stmt> = try r->stmts(mut c, b)
             let end: ?checked::Loc = try r->maybe_loc(mut c, b)
             let fail: ?checked::ExprId = try r->maybe_expr(mut c, b)
             return checked::Stmt.Group{
@@ -2468,7 +1677,7 @@ fn (r: mut Reader)->stmt(f: ObjectView, c: mut Cursor, b: []u8) checked::Stmt!Wi
         }
         23 => {
             let group: u32 = try c->word(b)
-            let call: checked::Call = try r->call(f, mut c, b)
+            let call: checked::Call = try r->call(mut c, b)
             let given: checked::Run<bool> = try r->flags(mut c, b)
             let caps: checked::Run<bool> = try r->flags(mut c, b)
             let loc: checked::Loc = try r->loc(mut c, b)
@@ -2499,7 +1708,7 @@ fn (r: mut Reader)->stmt(f: ObjectView, c: mut Cursor, b: []u8) checked::Stmt!Wi
             let state: u32 = try c->word(b)
             let value: u32 = try c->word(b)
             let read_only: bool = try c->flag(b)
-            let body: checked::Run<checked::Stmt> = try r->stmts(f, mut c, b)
+            let body: checked::Run<checked::Stmt> = try r->stmts(mut c, b)
             let loc: checked::Loc = try r->loc(mut c, b)
             return checked::Stmt.Lock{
                 lock_: checked::Lock{
@@ -2674,12 +1883,9 @@ fn (r: mut Reader)->operand(c: mut Cursor, b: []u8) checked::ExprId!WireError {
     return try r->expr_ref(mut c, b)
 }
 
-fn (r: mut Reader)->expr(f: ObjectView, c: mut Cursor, b: []u8) checked::Expr!WireError {
+fn (r: mut Reader)->expr(c: mut Cursor, b: []u8) checked::Expr!WireError {
     let type: checked::Type = try c->ty(b)
-    let kind_: checked::ExprKind = try r->expr_kind(f, mut c, b)
-    if c.declared != null && try c->flag(b) {
-        return checked::Expr{ type: type, kind: kind_, origin: try r->maybe_loc_ref(mut c, b), .. }
-    }
+    let kind_: checked::ExprKind = try r->expr_kind(mut c, b)
     let constant_array: bool = try c->flag(b)
     let run_item: ?checked::RunItem
     if try c->flag(b) {
@@ -2717,7 +1923,7 @@ fn (r: mut Reader)->expr(f: ObjectView, c: mut Cursor, b: []u8) checked::Expr!Wi
     }
 }
 
-fn (r: mut Reader)->expr_kind(f: ObjectView, c: mut Cursor, b: []u8) checked::ExprKind!WireError {
+fn (r: mut Reader)->expr_kind(c: mut Cursor, b: []u8) checked::ExprKind!WireError {
     let t: u64 = try c->int(b, 1)
     match t {
         0 => return checked::ExprKind.Int{ value: try c->wide128(b) }
@@ -2742,8 +1948,8 @@ fn (r: mut Reader)->expr_kind(f: ObjectView, c: mut Cursor, b: []u8) checked::Ex
         9 => return checked::ExprKind.AsSlice{ operand: try r->operand(mut c, b) }
         10 => return checked::ExprKind.ArraySlice{ operand: try r->operand(mut c, b) }
         11 => return checked::ExprKind.OwnItems{ operand: try r->operand(mut c, b) }
-        12 => return checked::ExprKind.ArrayLit{ items: try r->items(f, mut c, b) }
-        13 => return checked::ExprKind.BorrowedItems{ items: try r->items(f, mut c, b) }
+        12 => return checked::ExprKind.ArrayLit{ items: try r->expr_list(mut c, b) }
+        13 => return checked::ExprKind.BorrowedItems{ items: try r->expr_list(mut c, b) }
         14 => {
             let value: checked::Id<checked::Expr> = try r->operand(mut c, b)
             return checked::ExprKind.ArrayFilled{ value: value, loc: try r->loc(mut c, b) }
@@ -2798,7 +2004,7 @@ fn (r: mut Reader)->expr_kind(f: ObjectView, c: mut Cursor, b: []u8) checked::Ex
             let operand: checked::Id<checked::Expr> = try r->operand(mut c, b)
             return checked::ExprKind.Convert{ operand: operand, loc: try r->loc(mut c, b) }
         }
-        36 => return checked::ExprKind.Call{ call: try r->call(f, mut c, b) }
+        36 => return checked::ExprKind.Call{ call: try r->call(mut c, b) }
         37 => {
             let name: checked::Text = try r->text(mut c, b)
             return checked::ExprKind.ForeignCall{ name: name, args: try r->c_args(mut c, b) }
@@ -2833,7 +2039,7 @@ fn (r: mut Reader)->expr_kind(f: ObjectView, c: mut Cursor, b: []u8) checked::Ex
             return checked::ExprKind.Field{ object: object, index: idx, arm: arm }
         }
         42 => {
-            let fields: checked::Run<checked::Id<checked::Expr>> = try r->items(f, mut c, b)
+            let fields: checked::Run<checked::Id<checked::Expr>> = try r->expr_list(mut c, b)
             let loc: checked::Loc = try r->loc(mut c, b)
             let view: bool = try c->flag(b)
             return checked::ExprKind.StructLit{
@@ -2844,12 +2050,12 @@ fn (r: mut Reader)->expr_kind(f: ObjectView, c: mut Cursor, b: []u8) checked::Ex
             }
         }
         43 => {
-            let conds: checked::Run<checked::Id<checked::Expr>> = try r->items(f, mut c, b)
-            return checked::ExprKind.If{ conds: conds, blocks: try r->blocks(f, mut c, b) }
+            let conds: checked::Run<checked::Id<checked::Expr>> = try r->expr_list(mut c, b)
+            return checked::ExprKind.If{ conds: conds, blocks: try r->blocks(mut c, b) }
         }
         44 => {
             let idx: u32 = try c->word(b)
-            let fields: checked::Run<checked::Id<checked::Expr>> = try r->items(f, mut c, b)
+            let fields: checked::Run<checked::Id<checked::Expr>> = try r->expr_list(mut c, b)
             let loc: ?checked::Loc = try r->maybe_loc(mut c, b)
             return checked::ExprKind.Variant{
                 index: idx,

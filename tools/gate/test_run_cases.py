@@ -666,7 +666,6 @@ sys.stdout.buffer.write(b'one\\ntwo\\n')
             source = cwd / 'main.kova'
             calls.append((argv, source.read_bytes(), env.get('X')))
             self.assertNotIn('KOVA_SELFHOST_INVENTORY', env)
-            Path(env['KOVA_INTERNAL_CHECKED_BODIES']).write_bytes(b'body')
             source.write_bytes(b'edited')
             (scratch / 'empty').mkdir(mode=0o700, exist_ok=True)
             if len(calls) == 1:
@@ -695,10 +694,9 @@ sys.stdout.buffer.write(b'one\\ntwo\\n')
         self.assertTrue((trace / '3/workspace/testdata/link').is_symlink())
         self.assertEqual((trace / '3/scratch/empty').stat().st_mode, trace.stat().st_mode)
         self.assertEqual((trace / '6/exit').read_text(), 'signal 34')
-        self.assertEqual((trace / '7/bodies.tsv').read_bytes(), b'body')
         self.assertEqual((self.case / 'main.kova').read_bytes(), b'')
 
-    def test_inventory_continues_after_refusal_without_recording_bodies(self):
+    def test_inventory_continues_after_refusal(self):
         (self.case / 'runs.txt').write_text('main\n')
         scratch = self.root / 'program'
         scratch.mkdir()
@@ -713,7 +711,6 @@ sys.stdout.buffer.write(b'one\\ntwo\\n')
             argv, _, env = call.args
             self.assertEqual(argv, ['kova', 'check', flag, 'main.kova'])
             self.assertEqual(env['KOVA_SELFHOST_INVENTORY'], '/dev/stderr')
-            self.assertNotIn('KOVA_INTERNAL_CHECKED_BODIES', env)
 
     def test_terminal_input_and_escapes(self):
         path = self.case / 'input'

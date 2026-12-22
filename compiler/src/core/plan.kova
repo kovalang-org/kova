@@ -44,9 +44,6 @@ pub struct PlanSettings {
     pub system_link: bool = false,
     // Public exports are the roots. No startup or test wrapper.
     pub library: bool = false,
-    // A warm build passes the bodies' replayed summaries, whose calls and
-    // recipes stand for a scan of the body.
-    pub summaries: bool = false,
     // The install supplies pack definitions in addition to the checked image.
     pub std_packs: bool = false,
 }
@@ -264,8 +261,6 @@ pub enum PlanForm implements std::Equality {
     Call,
     // An operand read through a projection, or a boundary with an item run.
     Operand,
-    // Bodies planned from their replayed summaries.
-    Summaries,
     Witness,
     Task,
     // A display recipe outside the planned storage forms.
@@ -292,7 +287,6 @@ pub fn (f: PlanForm).text() String {
         PlanForm.Expression => return "an expression form not scanned here"
         PlanForm.Call => return "a call or adaptation not planned here"
         PlanForm.Operand => return "a projected operand or an item-run boundary"
-        PlanForm.Summaries => return "replayed body summaries"
         PlanForm.Witness => return "interface witness plans from a std pack"
         PlanForm.Task => return "a task capture, result or publication not planned here"
         PlanForm.Display => return "a display recipe not planned here"
@@ -386,10 +380,6 @@ pub fn Plan.new() Plan {
     }
 }
 
-pub fn (p: Plan).root_functions() []u32 in p {
-    return p.roots[0..]
-}
-
 pub fn (p: Plan).entry_rows() []PlanEntry in p {
     return p.entries[0..]
 }
@@ -418,14 +408,13 @@ pub fn (p: mut Plan)->program_with_c(
     settings: PlanSettings,
     tables: []c_table::Table,
 ) !PlanFault {
-    var log = checked::ReadBatch.new()
     let image: checked::Image = try p->begin_scan(m, settings)
     let main: ?u32 = image.main
     if main == null {
         return PlanFault.Unported{ form: PlanForm.ImageKind, function: null }
     }
     p.roots->push(main)
-    let f: checked::Function = try p.function_row(m, mut log, main)
+    let f: checked::Function = try p.function_row(m, main)
     try p->main_inputs(m, main, f)
     p->request(main)
     if settings.system_link {
@@ -442,17 +431,14 @@ pub fn (p: mut Plan)->program_with_c(
         try p->startup_error(m, main, ret)
     }
     try p->c_declarations(m, tables)
-    try p->discover(m, mut log)
-    try p->check_c_entries(m, mut log)
+    try p->discover(m)
+    try p->check_c_entries(m)
     p->plan_visits()
     try p->plan_c_handoff(m, p.handoff_eligible(m))
 }
 
 fn (p: mut Plan)->begin_scan(m: checked::Module, settings: PlanSettings) checked::Image!PlanFault {
     p->reset(m, settings)
-    if settings.summaries {
-        return PlanFault.Unported{ form: PlanForm.Summaries, function: null }
-    }
     let image: ?checked::Image = m.image
     if image == null {
         return PlanFault.BadImage{ function: null }
@@ -469,7 +455,6 @@ pub fn (p: mut Plan)->scan_pack(
     settings: PlanSettings,
     tables: []c_table::Table,
 ) !PlanFault {
-    var log = checked::ReadBatch.new()
     let image: checked::Image = try p->begin_scan(m, settings)
     for i, f in m.function_rows() {
         if f.reached && !f.generic && !f.dispatch {
@@ -477,21 +462,21 @@ pub fn (p: mut Plan)->scan_pack(
         }
     }
     for i in 0..<image.tables.count {
-        try p->witness_table(m, mut log, i)
+        try p->witness_table(m, i)
     }
     for r in m.pack_recipes {
         match r.op {
-            checked::PackOp.Drop => try p->require_drop(m, mut log, r.ty)
-            checked::PackOp.Clone => try p->clone_plan(m, mut log, r.ty.source)
-            checked::PackOp.Equal => try p->key_plan(m, mut log, KeyOp.Equal, r.ty.source)
-            checked::PackOp.Hash => try p->key_plan(m, mut log, KeyOp.Hash, r.ty.source)
-            checked::PackOp.Literal => try p->require_display(m, mut log, r.ty, true)
-            checked::PackOp.Text => try p->require_display(m, mut log, r.ty, false)
+            checked::PackOp.Drop => try p->require_drop(m, r.ty)
+            checked::PackOp.Clone => try p->clone_plan(m, r.ty.source)
+            checked::PackOp.Equal => try p->key_plan(m, KeyOp.Equal, r.ty.source)
+            checked::PackOp.Hash => try p->key_plan(m, KeyOp.Hash, r.ty.source)
+            checked::PackOp.Literal => try p->require_display(m, r.ty, true)
+            checked::PackOp.Text => try p->require_display(m, r.ty, false)
         }
     }
     try p->c_declarations(m, tables)
-    try p->discover(m, mut log)
-    try p->check_c_entries(m, mut log)
+    try p->discover(m)
+    try p->check_c_entries(m)
     p->plan_visits()
 }
 
@@ -501,7 +486,6 @@ pub fn (p: mut Plan)->scan_library(
     settings: PlanSettings,
     tables: []c_table::Table,
 ) !PlanFault {
-    var log = checked::ReadBatch.new()
     let image: checked::Image = try p->begin_scan(m, settings)
     for i, f in m.function_rows() {
         let exported: ?checked::Export = f.exported
@@ -516,25 +500,24 @@ pub fn (p: mut Plan)->scan_library(
         p->add_export(p.roots[i])
     }
     try p->c_declarations(m, tables)
-    try p->discover(m, mut log)
-    try p->check_c_entries(m, mut log)
+    try p->discover(m)
+    try p->check_c_entries(m)
     p->plan_visits()
 }
 
 // Startup shows and cleans up an error `main` returns beside nothing or a
 // `u8`; any other result is a gap.
 fn (p: mut Plan)->startup_error(m: checked::Module, main: u32, ret: checked::Type) !PlanFault {
-    var log = checked::ReadBatch.new()
     if (
         ret.is_union()
         && (ret.union_value() == checked::VOID || ret.union_value() == checked::TYPE_U8)
     ) {
         let err = checked::ValueType{ source: ret.union_error(), .. }
-        let displayed: bool = try p->require_display(m, mut log, err, false)
+        let displayed: bool = try p->require_display(m, err, false)
         if !displayed {
-            try p->discover_format(m, mut log, err.source, false)
+            try p->discover_format(m, err.source, false)
         }
-        p.root_error = displayed && try p->require_drop(m, mut log, err)
+        p.root_error = displayed && try p->require_drop(m, err)
     }
     if !p.root_error {
         p->gap_entry(main, GapReason.StartupErrorDisplay)
@@ -578,7 +561,6 @@ fn world_formal(args: bool) u32 {
 
 // Whether `ty` is held as a slice of `String`s.
 fn (p: Plan).argument_list(m: checked::Module, ty: checked::ValueType) bool!PlanFault {
-    var log = checked::ReadBatch.new()
     if !held_by_value(ty) {
         return false
     }
@@ -586,23 +568,22 @@ fn (p: Plan).argument_list(m: checked::Module, ty: checked::ValueType) bool!Plan
     if named == null {
         return false
     }
-    let decl: checked::TypeDecl = try p.type_row(m, mut log, named)
+    let decl: checked::TypeDecl = try p.type_row(m, named)
     let item: ?checked::Type = decl.slice
     return item != null && item == checked::STRING
 }
 
 // Whether `ty` is std's `Io`, its state and stop words, with a layout.
 fn (p: Plan).is_root_io(m: checked::Module, ty: checked::ValueType) bool!PlanFault {
-    var log = checked::ReadBatch.new()
     let named: ?u32 = ty.source.named_index()
     if named == null {
         return false
     }
-    let decl: checked::TypeDecl = try p.type_row(m, mut log, named)
+    let decl: checked::TypeDecl = try p.type_row(m, named)
     if m.text(decl.name) != "std::Io".bytes() || decl.fields.count != 2 {
         return false
     }
-    return try p.value_layout(m, mut log, ty) != null
+    return try p.value_layout(m, ty) != null
 }
 
 // A value or view mode of a type that is neither optional nor a result:
@@ -674,16 +655,11 @@ fn (p: mut Plan)->reset(m: checked::Module, settings: PlanSettings) {
 }
 
 // The function in `slot`: a local row, or a std row the image carries.
-pub fn (p: Plan).function_row(
-    m: checked::Module,
-    log: mut checked::ReadBatch,
-    slot: u32,
-) checked::Function!PlanFault {
+pub fn (p: Plan).function_row(m: checked::Module, slot: u32) checked::Function!PlanFault {
     let image: ?checked::Image = m.image
     if image == null {
         return PlanFault.BadImage{ function: slot }
     }
-    log->note_read(true, slot)
     if slot >= image.prefix_functions {
         let at = usize(slot - image.prefix_functions)
         if at >= m.function_rows().len() {
@@ -703,41 +679,19 @@ pub fn (p: Plan).function_row(
 
 // The declaration of named type `index`: a local row, or a std row the
 // image carries.
-fn (p: Plan).type_row(
-    m: checked::Module,
-    log: mut checked::ReadBatch,
-    index: u32,
-) checked::TypeDecl!PlanFault {
-    let slot: checked::TypeSlot = try p.type_slot(m, mut log, index)
+fn (p: Plan).type_row(m: checked::Module, index: u32) checked::TypeDecl!PlanFault {
+    let slot: checked::TypeSlot = try p.type_slot(m, index)
     if slot.prefix {
         return m.prefix_type_rows()[slot.at].row
     }
     return m.type_rows()[slot.at]
 }
 
-fn (p: Plan).type_slot(
-    m: checked::Module,
-    log: mut checked::ReadBatch,
-    index: u32,
-) checked::TypeSlot!PlanFault {
-    var reads: u64 = 0
-    return try p.lookup_type(m, mut log, index, mut reads)
-}
-
-// A field walk can reuse the result. Report how many image reads it
-// replaces: the layout-only fallback also reads through the module.
-fn (p: Plan).lookup_type(
-    m: checked::Module,
-    log: mut checked::ReadBatch,
-    index: u32,
-    reads: mut u64,
-) checked::TypeSlot!PlanFault {
+fn (p: Plan).type_slot(m: checked::Module, index: u32) checked::TypeSlot!PlanFault {
     let image: ?checked::Image = m.image
     if image == null {
         return PlanFault.BadImage{ function: p.scanning_function() }
     }
-    reads.* = 1
-    log->note_read(false, index)
     if index >= image.prefix_types {
         let at = usize(index - image.prefix_types)
         if at >= m.type_rows().len() {
@@ -750,8 +704,7 @@ fn (p: Plan).lookup_type(
         return m.prefix_type_slot(usize(row))
     }
     // A layout-only workspace has no image index.
-    reads.* = 2
-    let slot: ?checked::TypeSlot = log->type_slot(m, index)
+    let slot: ?checked::TypeSlot = m.type_slot(index)
     if slot == null {
         return p.unported(PlanForm.PrefixType)
     }
@@ -817,14 +770,12 @@ fn (p: mut Plan)->request_entry(function: u32) u32 {
 
 // Plan each requested entry in request order, scanning its body; a scan
 // requests more.
-fn (p: mut Plan)->discover(m: checked::Module, log: mut checked::ReadBatch) !PlanFault {
+fn (p: mut Plan)->discover(m: checked::Module) !PlanFault {
     var i: usize = 0
     for i < p.entries.len() {
         p.scanning = u32(i)
         let before: usize = p.gaps.len()
-        log->begin_reads(m, p.entries[i].function, checked::ImagePhase.Plan)
-        let planned: !PlanFault = p->plan_entry(m, mut log, u32(i))
-        log->end_reads(m)
+        let planned: !PlanFault = p->plan_entry(m, u32(i))
         if planned.error != null {
             match planned.error {
                 PlanFault.BadImage => return planned.error
@@ -856,16 +807,16 @@ fn (p: mut Plan)->discover(m: checked::Module, log: mut checked::ReadBatch) !Pla
     }
 }
 
-fn (p: mut Plan)->plan_entry(m: checked::Module, log: mut checked::ReadBatch, e: u32) !PlanFault {
+fn (p: mut Plan)->plan_entry(m: checked::Module, e: u32) !PlanFault {
     let slot: u32 = p.entries[usize(e)].function
-    let f: checked::Function = try p.function_row(m, mut log, slot)
+    let f: checked::Function = try p.function_row(m, slot)
     p.entries[usize(e)].dev_operator = p.settings.dev_operators && f.declared_operator
     if f.runtime == checked::Runtime.Os && !f.generic {
-        return try p->os_entry(m, mut log, e, f)
+        return try p->os_entry(m, e, f)
     }
-    let recipe: ?EntryRecipe = entry_recipe(m, mut log, f)
+    let recipe: ?EntryRecipe = entry_recipe(m, f)
     if recipe != null {
-        return try p->intrinsic_entry(m, mut log, e, f, recipe)
+        return try p->intrinsic_entry(m, e, f, recipe)
     }
     if f.generic {
         p->gap_entry(slot, GapReason.EntryRecipe)
@@ -876,10 +827,10 @@ fn (p: mut Plan)->plan_entry(m: checked::Module, log: mut checked::ReadBatch, e:
         return
     }
     if f.dispatch {
-        return try p->dispatch_entry(m, mut log, e, f)
+        return try p->dispatch_entry(m, e, f)
     }
     if heap_check(m, f) {
-        return try p->heap_entry(m, mut log, e, f)
+        return try p->heap_entry(m, e, f)
     }
     let row: checked::Body = m.bodies.body(f.body)
     if f.in_std && placeholder(m, row) {
@@ -895,19 +846,19 @@ fn (p: mut Plan)->plan_entry(m: checked::Module, log: mut checked::ReadBatch, e:
     let facts: checked::Facts = m.bodies.fact_rows().facts(at)
     let template: checked::Template = m.bodies.fact_rows().template(facts.template)
     let ret: checked::Type = f.ret ?? checked::VOID
-    if !try p->declared_entry(m, mut log, e, facts, template, ret, p.settings.transport) {
+    if !try p->declared_entry(m, e, facts, template, ret, p.settings.transport) {
         p->gap_entry(slot, GapReason.EntrySignature)
     } else {
         p.entries[usize(e)].code_signature = at
     }
-    if f.reader_read != null && !try p.reader_shape(m, mut log, facts, template.signature, ret) {
+    if f.reader_read != null && !try p.reader_shape(m, facts, template.signature, ret) {
         p->gap_entry(slot, GapReason.ReaderSignature)
     }
     // Packed code follows its own fixups. There is no body to scan for edges.
     if f.pack_flags != null {
         return
     }
-    try p->scan(m, mut log, scan_context(m, slot, row, at, ret, null), row)
+    try p->scan(m, scan_context(m, slot, row, at, ret, null), row)
 }
 
 // A Reader's success returns a possibly absent prefix of its writable
@@ -915,7 +866,6 @@ fn (p: mut Plan)->plan_entry(m: checked::Module, log: mut checked::ReadBatch, e:
 // presence flag so a null result is distinct from an empty slice.
 fn (p: Plan).reader_shape(
     m: checked::Module,
-    log: mut checked::ReadBatch,
     facts: checked::Facts,
     sig: checked::Signature,
     ret: checked::Type,
@@ -931,18 +881,17 @@ fn (p: Plan).reader_shape(
     if buf.mode != checked::Mode.WriteView {
         return false
     }
-    let run: ?RunLayout = try p.run_layout(m, mut log, buf)
+    let run: ?RunLayout = try p.run_layout(m, buf)
     if run == null || run.inline_count != null || run.item.source != checked::TYPE_U8 {
         return false
     }
     let result: ValueShape = try p.value_shape(
         m,
-        mut log,
         checked::ValueType{ source: ret, mode: sig.result.mode },
     )
     let success: ValueShape
     match result {
-        ValueShape.Result => success = try p.value_shape(m, mut log, result.ok)
+        ValueShape.Result => success = try p.value_shape(m, result.ok)
         _ => return false
     }
     let prefix: checked::ValueType
@@ -950,10 +899,10 @@ fn (p: Plan).reader_shape(
         ValueShape.Optional => prefix = success.payload
         _ => return false
     }
-    if prefix.source != buf.source || try p.niche(m, mut log, prefix) != Niche.None {
+    if prefix.source != buf.source || try p.niche(m, prefix) != Niche.None {
         return false
     }
-    match try p.value_shape(m, mut log, prefix) {
+    match try p.value_shape(m, prefix) {
         ValueShape.Slice => return true
         _ => return false
     }
@@ -983,7 +932,6 @@ fn (p: mut Plan)->gap_entry(function: u32, reason: GapReason) {
 // The prototype and result home of an entry with checked binding facts.
 fn (p: mut Plan)->declared_entry(
     m: checked::Module,
-    log: mut checked::ReadBatch,
     e: u32,
     facts: checked::Facts,
     template: checked::Template,
@@ -993,7 +941,6 @@ fn (p: mut Plan)->declared_entry(
     let function: u32 = p.entries[usize(e)].function
     let declared: PlanEntry = try p->written_prototype(
         m,
-        mut log,
         function,
         facts,
         template,
@@ -1009,7 +956,6 @@ fn (p: mut Plan)->declared_entry(
 // This does not book an entry ordinal or visit the function's body.
 pub fn (p: mut Plan)->written_prototype(
     m: checked::Module,
-    log: mut checked::ReadBatch,
     function: u32,
     facts: checked::Facts,
     template: checked::Template,
@@ -1018,7 +964,6 @@ pub fn (p: mut Plan)->written_prototype(
 ) PlanEntry!PlanFault {
     let result: ?ValueLayout = try p.value_layout(
         m,
-        mut log,
         checked::ValueType{ source: ret, mode: template.signature.result.mode },
     )
     let home: bool = (
@@ -1026,7 +971,7 @@ pub fn (p: mut Plan)->written_prototype(
         && result != null
         && result.is_home()
     )
-    let shape: ?u32 = try p->entry_shape(m, mut log, facts, template, ret, transported)
+    let shape: ?u32 = try p->entry_shape(m, facts, template, ret, transported)
     return PlanEntry{ function: function, shape: shape, result_home: home, .. }
 }
 
@@ -1036,7 +981,6 @@ pub fn (p: mut Plan)->written_prototype(
 // homes as lanes.
 fn (p: mut Plan)->entry_shape(
     m: checked::Module,
-    log: mut checked::ReadBatch,
     facts: checked::Facts,
     template: checked::Template,
     ret: checked::Type,
@@ -1045,7 +989,7 @@ fn (p: mut Plan)->entry_shape(
     let sig: checked::Signature = template.signature
     let producer: bool = sig.result_role == checked::ResultRole.Yielded
     let result_type = checked::ValueType{ source: ret, mode: sig.result.mode }
-    let result: ?ValueLayout = try p.value_layout(m, mut log, result_type)
+    let result: ?ValueLayout = try p.value_layout(m, result_type)
     if result == null {
         return null
     }
@@ -1067,13 +1011,7 @@ fn (p: mut Plan)->entry_shape(
         if ty == null {
             return p.bad()
         }
-        if (
-            !try p->append_formal(
-                m,
-                mut log,
-                checked::ValueType{ source: ty.source, mode: ty.mode },
-            )
-        ) {
+        if !try p->append_formal(m, checked::ValueType{ source: ty.source, mode: ty.mode }) {
             p.shapes.lanes->keep_first(usize(start))
             return null
         }
@@ -1089,18 +1027,14 @@ fn (p: mut Plan)->entry_shape(
     }
     let shape: u32 = p->finish_shape(start, result_lane)
     if transported && !producer {
-        try p->plan_transport(m, mut log, shape, facts, sig, result_type, home)
+        try p->plan_transport(m, shape, facts, sig, result_type, home)
     }
     return shape
 }
 
 // A scoped callback travels as two lanes; every other formal takes one.
-fn (p: mut Plan)->append_formal(
-    m: checked::Module,
-    log: mut checked::ReadBatch,
-    ty: checked::ValueType,
-) bool!PlanFault {
-    let layout: ?ValueLayout = try p.value_layout(m, mut log, ty)
+fn (p: mut Plan)->append_formal(m: checked::Module, ty: checked::ValueType) bool!PlanFault {
+    let layout: ?ValueLayout = try p.value_layout(m, ty)
     if layout == null {
         return false
     }
@@ -1220,33 +1154,25 @@ enum Niche implements std::Equality {
 // target). A layout this port does not derive is `PlanForm.Layout`. Each
 // wrapper (`?`, `!`, a place) recurses once; named homes use the image's
 // realised core extents.
-fn (p: Plan).value_layout(
-    m: checked::Module,
-    log: mut checked::ReadBatch,
-    ty: checked::ValueType,
-) ?ValueLayout!PlanFault {
+fn (p: Plan).value_layout(m: checked::Module, ty: checked::ValueType) ?ValueLayout!PlanFault {
     let mode: checked::Mode = ty.canonical().mode
     let source: checked::Type = ty.source
     if mode == checked::Mode.ReadPlace || mode == checked::Mode.WritePlace {
-        return try p.stored_address(m, mut log, source)
+        return try p.stored_address(m, source)
     }
     if mode == checked::Mode.GroupHandle {
         return ValueLayout.Lane{ lane: Lane.Ptr }
     }
     if source.is_optional() {
-        return try p.optional_layout(
-            m,
-            mut log,
-            checked::ValueType{ source: source.item(), mode: mode },
-        )
+        return try p.optional_layout(m, checked::ValueType{ source: source.item(), mode: mode })
     }
     if source.is_union() {
-        return try p.result_layout(m, mut log, ty)
+        return try p.result_layout(m, ty)
     }
     var view = false
     match mode {
         checked::Mode.ReadPlaceLeaf, checked::Mode.WritePlaceLeaf => {
-            return try p.stored_address(m, mut log, source)
+            return try p.stored_address(m, source)
         }
         checked::Mode.Callback => return ValueLayout.Callback
         checked::Mode.Value, checked::Mode.Copy => {}
@@ -1286,16 +1212,14 @@ fn (p: Plan).value_layout(
     if bound != null {
         if view && !bound.copies_view {
             // The view and its stored value both demand this slot.
-            log->note_reads(false, named, 2)
             return ValueLayout.Address
         }
-        log->note_read(false, named)
         return ValueLayout.Home{
             size: u64(bound.extent.size),
             alignment: u64(bound.extent.alignment),
         }
     }
-    let decl: checked::TypeSlot = try p.type_slot(m, mut log, named)
+    let decl: checked::TypeSlot = try p.type_slot(m, named)
     if decl.slice {
         // A slice is its items' address and count, whatever its mode.
         return ValueLayout.Home{ size: SLICE_BYTES, alignment: 8 }
@@ -1311,7 +1235,7 @@ fn (p: Plan).value_layout(
     }
     if view && !decl.copies_view {
         // A view of a record or array is the address of its storage.
-        return try p.stored_address(m, mut log, source)
+        return try p.stored_address(m, source)
     }
     let foreign: ?checked::ForeignRecordId = decl.c_record
     if foreign != null {
@@ -1345,16 +1269,8 @@ fn (p: Plan).value_layout(
 
 // The address of a stored `source`: null where the stored value has no
 // layout.
-fn (p: Plan).stored_address(
-    m: checked::Module,
-    log: mut checked::ReadBatch,
-    source: checked::Type,
-) ?ValueLayout!PlanFault {
-    let stored: ?ValueLayout = try p.value_layout(
-        m,
-        mut log,
-        checked::ValueType{ source: source, .. },
-    )
+fn (p: Plan).stored_address(m: checked::Module, source: checked::Type) ?ValueLayout!PlanFault {
+    let stored: ?ValueLayout = try p.value_layout(m, checked::ValueType{ source: source, .. })
     if stored == null {
         return null
     }
@@ -1365,14 +1281,13 @@ fn (p: Plan).stored_address(
 // value for absence, else the payload and a flag.
 fn (p: Plan).optional_layout(
     m: checked::Module,
-    log: mut checked::ReadBatch,
     payload: checked::ValueType,
 ) ?ValueLayout!PlanFault {
-    let inner: ?ValueLayout = try p.value_layout(m, mut log, payload)
+    let inner: ?ValueLayout = try p.value_layout(m, payload)
     if inner == null {
         return null
     }
-    let niche: Niche = try p.niche(m, mut log, payload)
+    let niche: Niche = try p.niche(m, payload)
     if niche == Niche.NullPtr {
         if inner == ValueLayout.Address {
             return ValueLayout.NullableAddress
@@ -1416,11 +1331,7 @@ fn string_view(ty: checked::ValueType) bool {
 }
 
 // How absence is stored in an optional of `payload`.
-fn (p: Plan).niche(
-    m: checked::Module,
-    log: mut checked::ReadBatch,
-    payload: checked::ValueType,
-) Niche!PlanFault {
+fn (p: Plan).niche(m: checked::Module, payload: checked::ValueType) Niche!PlanFault {
     let mode: checked::Mode = payload.canonical().mode
     let source: checked::Type = payload.source
     match mode {
@@ -1446,7 +1357,7 @@ fn (p: Plan).niche(
     if named == null {
         return Niche.None
     }
-    let decl: checked::TypeSlot = try p.type_slot(m, mut log, named)
+    let decl: checked::TypeSlot = try p.type_slot(m, named)
     if decl.slice || decl.interface_ {
         return Niche.None
     }
@@ -1464,14 +1375,9 @@ fn (p: Plan).niche(
 
 // A result: the larger of its value and its error, then a tag word as
 // wide as the alignment.
-fn (p: Plan).result_layout(
-    m: checked::Module,
-    log: mut checked::ReadBatch,
-    ty: checked::ValueType,
-) ?ValueLayout!PlanFault {
+fn (p: Plan).result_layout(m: checked::Module, ty: checked::ValueType) ?ValueLayout!PlanFault {
     let ok: ?ValueLayout = try p.value_layout(
         m,
-        mut log,
         checked::ValueType{ source: ty.source.union_value(), mode: ty.mode },
     )
     if ok == null {
@@ -1479,7 +1385,6 @@ fn (p: Plan).result_layout(
     }
     let err: ?ValueLayout = try p.value_layout(
         m,
-        mut log,
         checked::ValueType{ source: ty.source.union_error(), .. },
     )
     if err == null {
@@ -1507,11 +1412,7 @@ fn (p: Plan).result_layout(
 
 // The reason a value without a layout gives: a place, else its size,
 // else its kind.
-fn (p: Plan).layout_gap(
-    m: checked::Module,
-    log: mut checked::ReadBatch,
-    value: checked::ValueType,
-) GapReason!PlanFault {
+fn (p: Plan).layout_gap(m: checked::Module, value: checked::ValueType) GapReason!PlanFault {
     let union_: bool = value.source.is_union()
     match value.mode {
         checked::Mode.ReadPlace, checked::Mode.WritePlace => return GapReason.ValueLayoutAddress
@@ -1535,7 +1436,7 @@ fn (p: Plan).layout_gap(
         checked::Mode.ReadView, checked::Mode.WriteView => {
             let named: ?u32 = value.source.named_index()
             if named != null {
-                let decl: checked::TypeDecl = try p.type_row(m, mut log, named)
+                let decl: checked::TypeDecl = try p.type_row(m, named)
                 if decl.copies_view {
                     return GapReason.ValueLayoutCopyView
                 }
@@ -1549,7 +1450,7 @@ fn (p: Plan).layout_gap(
     if named == null {
         return p.unported(PlanForm.Layout)
     }
-    let decl: checked::TypeDecl = try p.type_row(m, mut log, named)
+    let decl: checked::TypeDecl = try p.type_row(m, named)
     let realized: ?Realized = p.extents.get(named)
     if realized != null {
         match realized {

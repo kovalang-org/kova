@@ -12,16 +12,12 @@ enum PointerHold implements std::Equality {
 }
 
 // How a C pointer of `ty` is held; null where `ty` is no C pointer.
-fn (p: Plan).c_pointer(
-    m: checked::Module,
-    log: mut checked::ReadBatch,
-    ty: checked::ValueType,
-) ?PointerHold!PlanFault {
-    let shape: ValueShape = try p.value_shape(m, mut log, ty)
+fn (p: Plan).c_pointer(m: checked::Module, ty: checked::ValueType) ?PointerHold!PlanFault {
+    let shape: ValueShape = try p.value_shape(m, ty)
     match shape {
         ValueShape.RawPointer => return PointerHold.Lane
         ValueShape.Optional => {
-            match try p.value_shape(m, mut log, shape.payload) {
+            match try p.value_shape(m, shape.payload) {
                 ValueShape.RawPointer => return PointerHold.Home
                 _ => return null
             }
@@ -31,23 +27,18 @@ fn (p: Plan).c_pointer(
 }
 
 // The item a pointer of `ty` points at.
-fn (p: Plan).pointee(
-    m: checked::Module,
-    log: mut checked::ReadBatch,
-    ty: checked::ValueType,
-) ?checked::Type!PlanFault {
+fn (p: Plan).pointee(m: checked::Module, ty: checked::ValueType) ?checked::Type!PlanFault {
     let named: ?u32 = ty.source.base().named_index()
     if named == null {
         return null
     }
-    return (try p.type_row(m, mut log, named)).pointee
+    return (try p.type_row(m, named)).pointee
 }
 
 // Reads and retypes through a raw pointer: the operand at `c.next` is a
 // C pointer, and a read takes the item type it points at.
 fn (p: mut Plan)->pointer_read(
     m: checked::Module,
-    log: mut checked::ReadBatch,
     s: Scanned,
     c: ScanCursor,
     id: checked::OccId,
@@ -62,15 +53,15 @@ fn (p: mut Plan)->pointer_read(
     }
     let input = checked::ValueType{ source: given.source, mode: given.mode }
     let result = checked::ValueType{ source: fact.source, mode: fact.mode }
-    if try p.c_pointer(m, mut log, input) == null {
+    if try p.c_pointer(m, input) == null {
         p->gap(s, id, GapReason.ForeignPointerOperandLayout)
     }
-    let item: ?checked::Type = try p.pointee(m, mut log, input)
+    let item: ?checked::Type = try p.pointee(m, input)
     match kind {
         checked::ExprKind.AsVoid => {
             // A retype hands Kova storage to C as `void *`, or C's to Kova.
             if (
-                try p.c_pointer(m, mut log, result) == null
+                try p.c_pointer(m, result) == null
                 || (input.source.is_optional() && !result.source.is_optional())
             ) {
                 p->gap(s, id, GapReason.ForeignPointerRetypeLayout)
@@ -98,7 +89,7 @@ fn (p: mut Plan)->pointer_read(
                 item == null
                 || (item != checked::TYPE_U8 && item != checked::VOID)
                 || count.source != checked::USIZE
-                || !try p.byte_list(m, mut log, result.source)
+                || !try p.byte_list(m, result.source)
             ) {
                 p->gap(s, id, GapReason.PtrReadBytes)
             }
@@ -108,27 +99,19 @@ fn (p: mut Plan)->pointer_read(
 }
 
 // A `List<u8>`: an owning byte list.
-fn (p: Plan).byte_list(
-    m: checked::Module,
-    log: mut checked::ReadBatch,
-    t: checked::Type,
-) bool!PlanFault {
-    let list: ?ListShape = try p.list_shape(m, mut log, t)
+fn (p: Plan).byte_list(m: checked::Module, t: checked::Type) bool!PlanFault {
+    let list: ?ListShape = try p.list_shape(m, t)
     let named: ?u32 = t.named_index()
     if list == null || named == null {
         return false
     }
-    return (
-        list.item.source == checked::TYPE_U8
-        && (try p.type_row(m, mut log, named)).fields.count == 4
-    )
+    return list.item.source == checked::TYPE_U8 && (try p.type_row(m, named)).fields.count == 4
 }
 
 // `ptr::of(x)`: an address into a field of a value copied for a view
 // would outlive the copy.
 fn (p: mut Plan)->pointer_of(
     m: checked::Module,
-    log: mut checked::ReadBatch,
     s: Scanned,
     c: ScanCursor,
     id: checked::OccId,
@@ -140,7 +123,7 @@ fn (p: mut Plan)->pointer_of(
     }
     if (
         operand.backing == checked::Backing.Place
-        && try p.copied_field_backing(m, mut log, s.facts, operand.place)
+        && try p.copied_field_backing(m, s.facts, operand.place)
     ) {
         p->gap(s, id, GapReason.RawAddressIntoCopiedView)
     }
@@ -148,7 +131,6 @@ fn (p: mut Plan)->pointer_of(
 
 fn (p: Plan).copied_field_backing(
     m: checked::Module,
-    log: mut checked::ReadBatch,
     facts: checked::Facts,
     id: checked::PlaceId,
 ) bool!PlanFault {
@@ -163,17 +145,13 @@ fn (p: Plan).copied_field_backing(
                 return (
                     inline_field
                     && rows.owner_at(facts, b) == null
-                    && try p.contains_copy_view(m, mut log, binding_type(rows, facts, b))
+                    && try p.contains_copy_view(m, binding_type(rows, facts, b))
                 )
             }
             checked::Place.Selection => {
                 return (
                     inline_field
-                    && try p.contains_copy_view(
-                        m,
-                        mut log,
-                        binding_type(rows, facts, place.binding),
-                    )
+                    && try p.contains_copy_view(m, binding_type(rows, facts, place.binding))
                 )
             }
             checked::Place.Synthetic => {
@@ -185,7 +163,6 @@ fn (p: Plan).copied_field_backing(
                     inline_field
                     && try p.contains_copy_view(
                         m,
-                        mut log,
                         checked::ValueType{ source: v.source, mode: v.mode },
                     )
                 )
@@ -209,7 +186,6 @@ fn (p: Plan).copied_field_backing(
                             inline_field
                             && try p.contains_copy_view(
                                 m,
-                                mut log,
                                 checked::ValueType{ source: v.source, mode: v.mode },
                             )
                         )
@@ -222,20 +198,13 @@ fn (p: Plan).copied_field_backing(
 
 // Whether `ty` holds a copied view of a record: itself, or an arm of the
 // optional or result it is.
-fn (p: Plan).contains_copy_view(
-    m: checked::Module,
-    log: mut checked::ReadBatch,
-    ty: checked::ValueType,
-) bool!PlanFault {
-    let shape: ValueShape = try p.value_shape(m, mut log, ty)
+fn (p: Plan).contains_copy_view(m: checked::Module, ty: checked::ValueType) bool!PlanFault {
+    let shape: ValueShape = try p.value_shape(m, ty)
     match shape {
         ValueShape.CopyView => return true
-        ValueShape.Optional => return try p.contains_copy_view(m, mut log, shape.payload)
+        ValueShape.Optional => return try p.contains_copy_view(m, shape.payload)
         ValueShape.Result => {
-            return (
-                try p.contains_copy_view(m, mut log, shape.ok)
-                || try p.contains_copy_view(m, mut log, shape.err)
-            )
+            return try p.contains_copy_view(m, shape.ok) || try p.contains_copy_view(m, shape.err)
         }
         _ => return false
     }

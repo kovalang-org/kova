@@ -7,7 +7,6 @@
 //! fn` type, a C record, a C function type) are rows with IDs here.
 
 import std
-import std::hex
 import kova_selfhost::std_assets
 
 pub type ExportFnId = Id<ExportFn>
@@ -18,51 +17,18 @@ pub type FnTypeId = Id<FnType>
 
 pub type ForeignTypeId = Id<ForeignType>
 
-pub type PrototypeId = Id<Prototype>
-
 pub type SourceId = Id<SourceRow>
 
 pub type FunctionId = Id<Function>
 
-// What a checked body is of, as its key names it.
-pub enum BodyRole implements std::Equality {
-    Function,
-    Iterator,
-    Hoisted,
-    Writable,
-    TestBody,
-    Closure,
-    Generated,
-}
-
-pub const BODY_ROLES: [7]BodyRole = [
-    BodyRole.Function,
-    BodyRole.Iterator,
-    BodyRole.Hoisted,
-    BodyRole.Writable,
-    BodyRole.TestBody,
-    BodyRole.Closure,
-    BodyRole.Generated,
-]
-
-// The logical body key: package and path, the half-open byte span of the
-// declaration, its role and lexical chain (the encoded nested origin), and
-// for an instance its canonical type arguments. `text` is the key as one
-// spelling, which joins a body across compilations.
+// A body's name across compilations: package and path, and the half-open byte
+// span of the declaration. `text` is the same as one spelling, with the type
+// arguments of an instance.
 pub struct BodyKey {
     pub package: Text,
     pub path: Text,
     pub span: Span,
-    pub role: BodyRole = BodyRole.Function,
-    pub lexical: Text = Text{ .. },
-    pub template: bool = false,
-    pub arguments: ?Text = null,
     pub text: Text,
-}
-
-pub fn concrete_body_key(origin: String, arguments: String) String {
-    let prefix: String = origin.trim_suffix("ordinary").trim_suffix("template")
-    return "${prefix}concrete${hex::encode(arguments)}"
 }
 
 pub enum Runtime implements std::Equality {
@@ -150,15 +116,9 @@ pub struct SourceRow {
     pub root: bool = false,
     pub partial_module: bool = false,
     pub partial_package: bool = false,
-    pub cast_probe: ?CastProbe = null,
     pub package: ?u32 = null,
     pub internals: Run<Text>,
     pub own_lines: bool = false,
-}
-
-pub struct CastProbe {
-    pub at: u32,
-    pub checked: bool,
 }
 
 // A source file: a file row of the build, by position, or a row of its own.
@@ -208,7 +168,7 @@ pub struct Function {
     pub c_call_mark: ?CallMark = null,
     pub c_mark_site: ?MarkSite = null,
     pub body: BodyId,
-    // The logical key the image's receipt gave the body, if any.
+    // The logical key of the body, in an image whose graphs are named.
     pub key: ?BodyKey = null,
 }
 
@@ -217,8 +177,6 @@ pub enum TestIo implements std::Equality {
     Real,
     Simulated,
 }
-
-pub const TEST_IOS: [3]TestIo = [TestIo.None, TestIo.Real, TestIo.Simulated]
 
 pub struct TestPanics {
     pub text: Text,
@@ -235,7 +193,6 @@ pub struct Test {
     pub c_mark_site: ?MarkSite = null,
     pub io: TestIo = TestIo.None,
     pub panics: ?TestPanics = null,
-    pub key: ?BodyKey = null,
 }
 
 // A function slot below the prefix that this module changed.
@@ -471,31 +428,11 @@ pub struct Where {
     pub text: Text,
 }
 
-// A C prototype outside the module's C tables.
-pub struct Prototype {
-    pub params: Run<ForeignType>,
-    pub result: ForeignType,
-    pub c_params: Run<Text>,
-    pub c_result: Text,
-    pub variadic: bool,
-    pub old_style: bool,
-    pub defined: bool,
-    pub symbol: Text,
-    pub c_type: Text,
-    pub type: FnTypeId,
-    pub at: Where,
-}
-
 // A C prototype: by its table's position among the build's C tables and
-// its position in that table's functions, or a row of its own.
-pub enum PrototypeRef {
-    Table {
-        table: u32,
-        item: u32,
-    },
-    Row {
-        id: PrototypeId,
-    },
+// its position in that table's functions.
+pub struct PrototypeRef {
+    pub table: u32,
+    pub item: u32,
 }
 
 pub struct ForeignDeclaration {
@@ -615,7 +552,7 @@ pub struct ExportConst {
     pub doc: Run<Text>,
 }
 
-// A logical file of the image's body keys.
+// A file as body keys name it.
 pub struct FileKey {
     pub name: Text,
     pub package: Text,
@@ -652,10 +589,7 @@ pub struct PackRecipe {
 
 // A checked compilation: its tree and facts, and its declarations.
 pub struct Module {
-    // Receipt metadata only. A restored tree need not have a reusable fragment.
-    pub graph_summaries: ?Set<u32> = null,
     pub pack_recipes: List<PackRecipe> = List<PackRecipe>.new(),
-    reads: ImageObserver = ImageObserver{ .. },
     pub bodies: Bodies = Bodies{ .. },
     pub image: ?Image = null,
     functions: List<Function> = List<Function>.new(),
@@ -676,7 +610,6 @@ pub struct Module {
     members: List<Member> = List<Member>.new(),
     fn_types: List<FnType> = List<FnType>.new(),
     foreign_types: List<ForeignType> = List<ForeignType>.new(),
-    prototypes: List<Prototype> = List<Prototype>.new(),
     externs: List<Extern> = List<Extern>.new(),
     extern_types: List<ExternType> = List<ExternType>.new(),
     macro_fields: List<MacroField> = List<MacroField>.new(),
@@ -707,7 +640,7 @@ pub fn (m: mut Module)->add_function(row: Function) FunctionId {
     return add(mut m.functions, row)
 }
 
-// A source-built module can acquire receipt keys after body publication.
+// The keys are given once the bodies are published.
 pub fn (m: mut Module)->set_function_key(i: usize, key: BodyKey) {
     m.functions[i].key = key
 }
@@ -798,12 +731,11 @@ pub fn (m: Module).prefix_type_slot(at: usize) TypeSlot {
     return m.prefix_type_slots[at]
 }
 
-pub fn (log: mut ReadBatch)->type_slot(m: Module, index: u32) ?TypeSlot {
+pub fn (m: Module).type_slot(index: u32) ?TypeSlot {
     let image: ?Image = m.image
     if image == null {
         return null
     }
-    log->note_read(false, index)
     if index >= image.prefix_types {
         let local = usize(index - image.prefix_types)
         if local < m.types.len() {
@@ -821,16 +753,11 @@ pub fn (log: mut ReadBatch)->type_slot(m: Module, index: u32) ?TypeSlot {
 
 // The named declaration available in this image: a local row or an installed row it changed.
 pub fn (m: Module).declaration(ty: Type) ?TypeDecl {
-    var log = ReadBatch.new()
-    return log->declaration(m, ty)
-}
-
-pub fn (log: mut ReadBatch)->declaration(m: Module, ty: Type) ?TypeDecl {
     let index: ?u32 = ty.named_index()
     if index == null {
         return null
     }
-    let slot: ?TypeSlot = log->type_slot(m, index)
+    let slot: ?TypeSlot = m.type_slot(index)
     if slot == null {
         return null
     }
@@ -1038,24 +965,8 @@ pub fn (m: Module).foreign_type(id: ForeignTypeId) ForeignType in m {
     return m.foreign_types[usize(id.index)]
 }
 
-pub fn (m: mut Module)->add_prototype(row: Prototype) PrototypeId {
-    return add(mut m.prototypes, row)
-}
-
-pub fn (m: mut Module)->set_prototype(id: PrototypeId, row: Prototype) {
-    m.prototypes[usize(id.index)] = row
-}
-
-pub fn (m: Module).prototype(id: PrototypeId) Prototype in m {
-    return m.prototypes[usize(id.index)]
-}
-
 pub fn (m: mut Module)->add_source(row: SourceRow) SourceId {
     return add(mut m.sources, row)
-}
-
-pub fn (m: mut Module)->set_source(id: SourceId, row: SourceRow) {
-    m.sources[usize(id.index)] = row
 }
 
 pub fn (m: Module).source(id: SourceId) SourceRow in m {

@@ -19,7 +19,6 @@ import tempfile
 import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'tools'))
-from bootstrap import seed  # noqa: E402
 from no_core_dumps import no_core_dumps  # noqa: E402
 
 
@@ -243,10 +242,6 @@ def run(probes, jobs, kova, zig, scratch, report, interrupted, skipped=None):
                 # a run, without writing in the user's cache or other runs' caches.
                 env = dict(os.environ, TMPDIR=str(work), XDG_CACHE_HOME=str(scratch / 'cache'),
                            KOVA_TEST_FRESH='1')
-                if probe.name == 'static-bundle':
-                    # This probe rebuilds the compiler with different C flags.
-                    env['XDG_CACHE_HOME'] = str(work / 'cache')
-                    seed.compiler_deps(probe.script.parents[3], env)
                 if probe.out_of_line:
                     env['KOVA_INTERNAL_OUT_OF_LINE'] = ','.join(probe.out_of_line)
                 start = time.monotonic()

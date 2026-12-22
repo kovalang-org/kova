@@ -773,8 +773,7 @@ def build_pairs(root):
     """Each comparison: its label, script, environment beside the caller's, and the line it prints when it passes."""
     pairs = ROOT / 'tools/incremental'
     source = {'KOVA_SELFHOST_STD_SOURCE': str(root / 'lib/std')}
-    return (('signatures', pairs / 'signature_pairs.py', {}, 'signature pairs: 9 passed'),
-            ('programs', pairs / 'program_pairs.py', {}, 'program pairs: installed std passed'),
+    return (('programs', pairs / 'program_pairs.py', {}, 'program pairs: installed std passed'),
             ('programs-live', pairs / 'program_pairs.py', source, 'program pairs: live std passed'))
 
 

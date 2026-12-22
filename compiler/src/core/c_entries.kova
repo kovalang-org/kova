@@ -58,7 +58,6 @@ fn (param: InboundParam).lanes() usize {
 // zig: c_entry.zig:recipe
 fn (p: mut Plan)->inbound_recipe(
     m: checked::Module,
-    log: mut checked::ReadBatch,
     f: checked::Function,
     private: Shape,
     result_home: bool,
@@ -100,7 +99,7 @@ fn (p: mut Plan)->inbound_recipe(
         var failure: ?InboundFail = null
         match param.kind {
             checked::ExportKind.Value => {
-                let scalar: ?Lane = try p.entry_lane(m, mut log, formal)
+                let scalar: ?Lane = try p.entry_lane(m, formal)
                 if scalar != null {
                     if scalar != lane {
                         return null
@@ -109,16 +108,15 @@ fn (p: mut Plan)->inbound_recipe(
                 } else {
                     let record: ?ValueLayout = try p.value_layout(
                         m,
-                        mut log,
                         checked::ValueType{ source: formal.source, .. },
                     )
-                    let layout: ?ValueLayout = try p.value_layout(m, mut log, formal)
+                    let layout: ?ValueLayout = try p.value_layout(m, formal)
                     if (
                         record == null
                         || layout == null
                         || !record.is_home()
                         || (!layout.is_home() && layout != ValueLayout.Address)
-                        || try p->record_value(m, mut log, formal.source) == null
+                        || try p->record_value(m, formal.source) == null
                     ) {
                         return null
                     }
@@ -127,11 +125,11 @@ fn (p: mut Plan)->inbound_recipe(
             }
             checked::ExportKind.Pointer => {
                 convert = InboundConversion.Address
-                failure = try p.inbound_fail(m, mut log, f, param, u32(i))
+                failure = try p.inbound_fail(m, f, param, u32(i))
             }
             checked::ExportKind.Raw => {
                 if param.optional {
-                    let passing: ?PointerHold = try p.c_pointer(m, mut log, formal)
+                    let passing: ?PointerHold = try p.c_pointer(m, formal)
                     if passing == null {
                         return null
                     }
@@ -141,12 +139,12 @@ fn (p: mut Plan)->inbound_recipe(
                     }
                 } else {
                     convert = InboundConversion.Address
-                    failure = try p.inbound_fail(m, mut log, f, param, u32(i))
+                    failure = try p.inbound_fail(m, f, param, u32(i))
                 }
             }
             checked::ExportKind.Handle => {
                 let take: bool = param.mode == checked::ParamMode.Own
-                let layout: ?ValueLayout = try p.value_layout(m, mut log, formal)
+                let layout: ?ValueLayout = try p.value_layout(m, formal)
                 if param.optional && layout == null {
                     return null
                 }
@@ -161,11 +159,11 @@ fn (p: mut Plan)->inbound_recipe(
                     convert = InboundConversion.Address
                 }
                 if !param.optional {
-                    failure = try p.inbound_fail(m, mut log, f, param, u32(i))
+                    failure = try p.inbound_fail(m, f, param, u32(i))
                 }
             }
             checked::ExportKind.String, checked::ExportKind.Slice, checked::ExportKind.MutSlice => {
-                let run: ?RunLayout = try p.run_layout(m, mut log, formal)
+                let run: ?RunLayout = try p.run_layout(m, formal)
                 if (
                     run == null
                     || run.inline_count != null
@@ -174,7 +172,7 @@ fn (p: mut Plan)->inbound_recipe(
                     return null
                 }
                 convert = InboundConversion.Run{ formal: formal }
-                failure = try p.inbound_fail(m, mut log, f, param, u32(i))
+                failure = try p.inbound_fail(m, f, param, u32(i))
             }
         }
         match convert {
@@ -205,7 +203,7 @@ fn (p: mut Plan)->inbound_recipe(
             facts,
             checked::BindingId{ index: start + decl.params.count },
         )
-        if try p.value_layout(m, mut log, real) == null {
+        if try p.value_layout(m, real) == null {
             return null
         }
         r.io = real
@@ -271,16 +269,12 @@ fn (r: mut InboundRecipe)->adopt(shapes: Prototypes, c: Shape) bool {
 }
 
 // zig: c_type_spelling.zig:typeName
-fn (p: Plan).c_type_name(
-    m: checked::Module,
-    log: mut checked::ReadBatch,
-    t: checked::Type,
-) String!PlanFault {
+fn (p: Plan).c_type_name(m: checked::Module, t: checked::Type) String!PlanFault {
     let i: ?u32 = t.base().named_index()
     if i == null {
         return checked::BUILTIN_NAMES[usize(t.word())].clone()
     }
-    let row: checked::TypeDecl = try p.type_row(m, mut log, i)
+    let row: checked::TypeDecl = try p.type_row(m, i)
     let name = String.over(m.text(row.name))
     let sep: ?usize = name.last_index_of("::")
     if sep != null {
@@ -290,18 +284,14 @@ fn (p: Plan).c_type_name(
 }
 
 // zig: c_type_spelling.zig:rawTypeName
-fn (p: Plan).raw_type_name(
-    m: checked::Module,
-    log: mut checked::ReadBatch,
-    t: checked::Type,
-) String!PlanFault {
-    let to: ?checked::Type = try p.pointee(m, mut log, checked::ValueType{ source: t, .. })
+fn (p: Plan).raw_type_name(m: checked::Module, t: checked::Type) String!PlanFault {
+    let to: ?checked::Type = try p.pointee(m, checked::ValueType{ source: t, .. })
     if to == null {
         return p.bad()
     }
     let k: ?u32 = to.named_index()
     if k != null {
-        let decl: checked::TypeDecl = try p.type_row(m, mut log, k)
+        let decl: checked::TypeDecl = try p.type_row(m, k)
         if decl.c_signature != null {
             return String.over(m.text(decl.name)).clone()
         }
@@ -309,18 +299,18 @@ fn (p: Plan).raw_type_name(
     if to == checked::VOID {
         return "AnyPtr"
     }
-    let pointer: ?checked::Type = try p.pointee(m, mut log, checked::ValueType{ source: to, .. })
+    let pointer: ?checked::Type = try p.pointee(m, checked::ValueType{ source: to, .. })
     var typedef: bool = false
     let inner: String
     if pointer != null {
         let index: ?u32 = pointer.named_index()
         if index != null {
-            let decl: checked::TypeDecl = try p.type_row(m, mut log, index)
+            let decl: checked::TypeDecl = try p.type_row(m, index)
             typedef = decl.c_signature != null && decl.export_fn == null
         }
-        inner = try p.raw_type_name(m, mut log, to)
+        inner = try p.raw_type_name(m, to)
     } else {
-        inner = try p.c_type_name(m, mut log, to)
+        inner = try p.c_type_name(m, to)
     }
     if to.is_optional() && !typedef {
         return "Ptr<?${inner}>"
@@ -331,7 +321,6 @@ fn (p: Plan).raw_type_name(
 // zig: c_entry.zig:fail
 fn (p: Plan).inbound_fail(
     m: checked::Module,
-    log: mut checked::ReadBatch,
     f: checked::Function,
     param: checked::ExportParam,
     i: u32,
@@ -353,7 +342,7 @@ fn (p: Plan).inbound_fail(
             if param.kind == checked::ExportKind.String {
                 kind = "String"
             } else {
-                let item: String = try p.c_type_name(m, mut log, param.item)
+                let item: String = try p.c_type_name(m, param.item)
                 if param.kind == checked::ExportKind.MutSlice {
                     kind = "mut []${item}"
                 } else {
@@ -372,14 +361,14 @@ fn (p: Plan).inbound_fail(
             let ty: String
             let left: String
             if param.kind == checked::ExportKind.Raw {
-                ty = try p.raw_type_name(m, mut log, local.type)
+                ty = try p.raw_type_name(m, local.type)
                 if ty.starts_with("export") || ty.starts_with("AnyPtr") {
                     left = "an `"
                 } else {
                     left = "a `"
                 }
             } else {
-                ty = try p.c_type_name(m, mut log, local.type)
+                ty = try p.c_type_name(m, local.type)
                 if param.kind == checked::ExportKind.Pointer {
                     left = "a `mut "
                 } else {
@@ -445,7 +434,7 @@ fn (w: mut BodyLowering)->inbound_arguments(
             }
             InboundConversion.Run => {
                 let ty: checked::ValueType = convert.formal
-                let run: ?RunLayout = w.types->lower_run(m, mut w.log, ty.source, ty.mode)
+                let run: ?RunLayout = w.types->lower_run(m, ty.source, ty.mode)
                 if run == null {
                     return LowerFault.BadPlan
                 }
@@ -479,7 +468,7 @@ fn (w: mut BodyLowering)->inbound_layout(
     m: checked::Module,
     ty: checked::ValueType,
 ) Layout!LowerFault {
-    let layout: ?Layout = w.types->layout(m, mut w.log, ty.source, ty.mode)
+    let layout: ?Layout = w.types->layout(m, ty.source, ty.mode)
     if layout == null {
         return LowerFault.BadPlan
     }
@@ -493,7 +482,7 @@ fn (w: mut BodyLowering)->handle_argument(
     take: bool,
     box: ValueId,
 ) ValueId!LowerFault {
-    let shape: ValueShape!PlanFault = w.types.plan.value_shape(m, mut w.log, formal)
+    let shape: ValueShape!PlanFault = w.types.plan.value_shape(m, formal)
     if shape.error != null {
         return LowerFault.BadPlan
     }
@@ -520,7 +509,7 @@ fn (w: mut BodyLowering)->handle_argument(
     let stored = checked::ValueType{ source: payload.source, .. }
     let value: Repr = try w->read_stored(m, recipe_plan(), payload, stored, box)
     try w->install(m, recipe_plan(), payload, layout, home, value)
-    let niche: Niche!PlanFault = w.types.plan.niche(m, mut w.log, payload)
+    let niche: Niche!PlanFault = w.types.plan.niche(m, payload)
     if niche.error != null {
         return LowerFault.BadPlan
     }
@@ -558,12 +547,8 @@ fn (w: mut BodyLowering)->real_io(m: checked::Module, ty: checked::ValueType) Va
 }
 
 // zig: build.zig:exportSite
-fn (p: Plan).export_site(
-    m: checked::Module,
-    log: mut checked::ReadBatch,
-    slot: u32,
-) checked::Loc!LowerFault {
-    let f: checked::Function!PlanFault = p.function_row(m, mut log, slot)
+fn (p: Plan).export_site(m: checked::Module, slot: u32) checked::Loc!LowerFault {
+    let f: checked::Function!PlanFault = p.function_row(m, slot)
     if f.error != null {
         return LowerFault.BadPlan
     }
@@ -604,7 +589,7 @@ pub fn (w: mut BodyLowering)->adapter(
     }
     let private: Shape = p.shapes.shape(id)
     let r: InboundRecipe = p.foreign.inbound[usize(entry.recipe)]
-    let loc: checked::Loc = try p.export_site(m, mut w.log, entry.function)
+    let loc: checked::Loc = try p.export_site(m, entry.function)
     let site: SiteId = w->site(m.bodies, loc)
     let at: ?ValueId
     if r.result != checked::ExportRet.Value {
@@ -660,7 +645,7 @@ pub fn (w: mut BodyLowering)->adapter(
                 return LowerFault.BadPlan
             }
             let ty: checked::ValueType = r.private_result
-            let result_shape: ValueShape!PlanFault = p.value_shape(m, mut w.log, ty)
+            let result_shape: ValueShape!PlanFault = p.value_shape(m, ty)
             if result_shape.error != null {
                 return LowerFault.BadPlan
             }

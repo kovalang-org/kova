@@ -1,40 +1,22 @@
-//! Writes a checked image (`core-N.ksc`) from a `checked::Module`, in the
-//! recorder's layout: every section's rows in their stored order, then every
-//! object, numbered in the order it is first named. A row names objects
-//! before any object is written, and an object's own references queue behind
-//! it, so the numbering is the recorder's when the module holds one row per
-//! recorded object. Every empty expression item run is one object.
-//!
-//! The image's core options and its C table blobs are not checked rows: they
-//! are written back as `read_checked_image` kept them.
+//! Writes checked rows for the shipped `std` declarations image
+//! (`prefix_write.kova`), in the layout `checked_read.kova` reads. A row names
+//! objects before any object is written, and an object's own references queue
+//! behind it, so objects are numbered in the order they are first named.
+//! Every empty expression item run is one object.
 
-import std::path
 import kova_selfhost::ast
 import kova_selfhost::checked
-import kova_selfhost::checker
 import kova_selfhost::image
 import kova_selfhost::std_assets
 
 struct Owed {
     kind: ObjectKind,
     id: u32,
-    run: checked::ExprRun = checked::ExprRun{ .. },
-}
-
-// A section's rows, each after its check, and each row's end.
-struct Section {
-    bytes: List<u8> = List<u8>.new(),
-    ends: List<u32> = List<u32>.new(),
 }
 
 struct Writer {
-    // A single cached body may only name types in the declaration world.
-    declared: ?u32 = null,
-    last_file: checked::Text = checked::EMPTY_TEXT,
-    outside: bool = false,
-    // Checked fixtures refer to objects by ordinal. The installed library
-    // uses byte offsets. Remember which words need resolving.
-    prefix: bool = false,
+    // Each object is first named by its ordinal. Remember which words
+    // resolve to its byte offset (`close_row`).
     references: List<usize> = List<usize>.new(),
     // The row or object being written.
     out: List<u8> = List<u8>.new(),
@@ -42,243 +24,12 @@ struct Writer {
     offsets: List<u32> = List<u32>.new(),
     // The ordinal of each object named so far, by kind and store row.
     ids: Map<u64, u32> = Map<u64, u32>.new(),
-    // The ordinal of each item run named so far, by its rows.
-    runs: Map<u64, u32> = Map<u64, u32>.new(),
     queue: List<Owed> = List<Owed>.new(),
-}
-
-// The file `read_checked_image` read `image` from, byte for byte, when
-// `image` is as it was read.
-pub fn (image: CheckedImage).write() String {
-    let m: checked::Module = image.module
-    var w = Writer{ .. }
-    var sections = List<Section>.new()
-    var image_row = Section{ .. }
-    let recorded: ?checked::Image = m.image
-    if recorded == null {
-        panic("a checked image without its image row")
-    }
-    w->image(m, recorded)
-    w->finish(mut image_row, section_row_kind(SECTION_IMAGE))
-    sections->push(own image_row)
-    var headers = Section{ .. }
-    for row in m.header_rows() {
-        w->c_header(m, row)
-        w->finish(mut headers, section_row_kind(SECTION_C_HEADERS))
-    }
-    sections->push(own headers)
-    var types = Section{ .. }
-    for row in m.type_rows() {
-        w->type_decl(m, row)
-        w->finish(mut types, section_row_kind(SECTION_LOCAL_TYPES))
-    }
-    sections->push(own types)
-    var prefix_types = Section{ .. }
-    for row in m.prefix_type_rows() {
-        w->word(row.slot)
-        w->type_decl(m, row.row)
-        w->finish(mut prefix_types, section_row_kind(SECTION_PREFIX_TYPES))
-    }
-    sections->push(own prefix_types)
-    var functions = Section{ .. }
-    for row in m.function_rows() {
-        w->function(m, row)
-        w->finish(mut functions, section_row_kind(SECTION_FUNCTIONS))
-    }
-    sections->push(own functions)
-    var prefix_functions = Section{ .. }
-    for row in m.prefix_function_rows() {
-        w->word(row.slot)
-        w->function(m, row.function)
-        w->finish(mut prefix_functions, section_row_kind(SECTION_PREFIX_FUNCTIONS))
-    }
-    sections->push(own prefix_functions)
-    var tests = Section{ .. }
-    for row in m.test_rows() {
-        w->test_row(m, row)
-        w->finish(mut tests, section_row_kind(SECTION_TESTS))
-    }
-    sections->push(own tests)
-    var files = Section{ .. }
-    for row in m.file_rows() {
-        w->text(m, row.name)
-        w->text(m, row.package)
-        w->text(m, row.path)
-        w->finish(mut files, section_row_kind(SECTION_FILES))
-    }
-    sections->push(own files)
-    w->drain(m)
-
-    var file: List<u8> = w.object_file()
-    let passed: []String = image.passed[0..]
-    put_passed(mut file, passed[0])
-    put_section(mut file, sections[0])
-    put_passed(mut file, passed[1])
-    put_passed(mut file, passed[2])
-    for s in sections[1..] {
-        put_section(mut file, s)
-    }
-    put_passed(mut file, passed[3])
-    return String.from(own file)
-}
-
-fn (w: Writer).object_file() List<u8> {
-    var file = List<u8>.new()
-    let magic: []u8 = KSC_MAGIC
-    file->append(magic)
-    put_word(mut file, u32(4 * w.offsets.len()))
-    for offset in w.offsets {
-        put_word(mut file, offset)
-    }
-    put_word(mut file, u32(w.objects.len()))
-    file->append(w.objects[0..])
-    return file
-}
-
-// A body is a single checked stream. First references assign dense local
-// ordinals; their objects follow the root in exactly that order. A kind byte
-// binds each object to its reference. No directory, lengths or backpatches.
-fn (_: CheckedDump).encode_checked(m: checked::Module, id: checked::BodyId, types: u32) ?List<u8> {
-    var w = Writer{ declared: types, .. }
-    w.out->append(checker::BODY_MAGIC)
-    w->body(m, id)
-    var i: usize = 0
-    for !w.outside && i < w.queue.len() {
-        let next: Owed = w.queue[i]
-        w->byte(u8(next.kind.rank()))
-        w->write_object(m, next)
-        i += 1
-    }
-    if w.outside {
-        return null
-    }
-    let check: u64 = image::wyhash(checker::row_kind("checked.Body"), w.out[0..])
-    w.out->append(u64.to_little_endian(check))
-    return w.out
-}
-
-// A dispatch row has an ABI boundary but no body key or object references.
-// Compare it with a row of an independently recorded image by identity.
-pub fn encode_dispatch_function(m: checked::Module, row: checked::Function) Encoded {
-    if !row.dispatch {
-        panic("encoding an ordinary function as a dispatch row")
-    }
-    var w = Writer{ .. }
-    w->function(m, row)
-    if w.queue.len() != 0 {
-        panic("a dispatch row refers to a body object")
-    }
-    let bytes: u32 = u32(w.out.len())
-    return Encoded{ bytes: own w.out, row_end: bytes, .. }
-}
-
-// Prefix function row `row` of `m` alone, as `write` would write it into a
-// file of its own: the row, then each object it reaches, numbered from 0 in
-// the order the row names them. Two rows encode the same exactly when they
-// would be written the same.
-pub fn encode_prefix_function(m: checked::Module, row: checked::PrefixFunction) List<u8> {
-    var w = Writer{ .. }
-    var rows = Section{ .. }
-    w->word(row.slot)
-    w->function(m, row.function)
-    w->finish(mut rows, section_row_kind(SECTION_PREFIX_FUNCTIONS))
-    w->drain(m)
-    var out = List<u8>.new()
-    out->append(rows.bytes[0..])
-    out->append(w.objects[0..])
-    return out
-}
-
-// C header row `row` of `m` alone, as `write` would write it into a file
-// of its own: the row, then each object it reaches, numbered from 0 in the
-// order the row names them.
-pub fn encode_c_header(m: checked::Module, row: checked::HeaderUse) List<u8> {
-    var w = Writer{ .. }
-    var rows = Section{ .. }
-    w->c_header(m, row)
-    w->finish(mut rows, section_row_kind(SECTION_C_HEADERS))
-    w->drain(m)
-    var out = List<u8>.new()
-    out->append(rows.bytes[0..])
-    out->append(w.objects[0..])
-    return out
-}
-
-// The layout columns of a C declaration, using the same field and record
-// encodings as a checked-image type row. Reachability and the layout cache
-// are not inputs to this comparison.
-pub fn encode_c_layout(m: checked::Module, row: checked::TypeDecl) List<u8> {
-    var w = Writer{ .. }
-    w->text(m, row.name)
-    w->flag(row.generic)
-    w->fields(m, row.fields)
-    let record: ?checked::ForeignRecordId = row.c_record
-    w->flag(record != null)
-    if record != null {
-        let data: checked::ForeignRecord = m.record(record)
-        // The capture opens a copied package by an absolute path; the front
-        // input names the header relative to its package.
-        let header: String = path::basename(String.over(m.text(data.header)))
-        w->record(m, data, header)
-    }
-    return w.out
-}
-
-fn put_word(file: mut List<u8>, v: u32) {
-    file->append(u32.to_little_endian(v))
-}
-
-fn put_passed(file: mut List<u8>, bytes: String) {
-    let b: []u8 = bytes
-    put_word(mut file, u32(b.len()))
-    file->append(b)
-}
-
-// A section: its row count, each row's end, then the rows.
-fn put_section(file: mut List<u8>, s: Section) {
-    let base = u32(4 + 4 * s.ends.len())
-    put_word(mut file, base + u32(s.bytes.len()))
-    put_word(mut file, u32(s.ends.len()))
-    for end in s.ends {
-        put_word(mut file, base + end)
-    }
-    file->append(s.bytes[0..])
-}
-
-// Close the row in `out` as the next row of `s`.
-fn (w: mut Writer)->finish(s: mut Section, key: u64) {
-    let i = u64(s.ends.len())
-    s.bytes->append(u64.to_little_endian(image::wyhash(key ^ i, w.out[0..])))
-    s.bytes->append(w.out[0..])
-    s.ends->push(u32(s.bytes.len()))
-    w.out->clear()
-}
-
-fn (w: mut Writer)->drain(m: checked::Module) {
-    var i: usize = 0
-    for i < w.queue.len() {
-        let next: Owed = w.queue[i]
-        i += 1
-        w.out->clear()
-        w->write_object(m, next)
-        if w.outside {
-            return
-        }
-        w.offsets->push(u32(w.objects.len()))
-        w->append_object(next.kind)
-    }
-    w.out->clear()
 }
 
 fn (w: mut Writer)->write_object(m: checked::Module, next: Owed) {
     match next.kind {
         ObjectKind.Expr => w->expr(m, m.bodies.expr(checked::ExprId{ index: next.id }))
-        ObjectKind.Items => {
-            w->word(next.run.count)
-            for item in m.bodies.item_run(next.run) {
-                w->expr_ref(item)
-            }
-        }
         ObjectKind.Loc => w->loc(m, m.bodies.loc(checked::LocId{ index: next.id }))
         ObjectKind.Stmt => w->stmt(m, m.bodies.stmt(checked::StmtId{ index: next.id }))
         ObjectKind.Arm => w->word(m.bodies.arm(checked::ArmId{ index: next.id }).index)
@@ -316,10 +67,6 @@ fn (w: mut Writer)->write_object(m: checked::Module, next: Owed) {
         ObjectKind.ForeignType => {
             w->c_type(m, m.foreign_type(checked::ForeignTypeId{ index: next.id }))
         }
-        ObjectKind.Prototype => {
-            w->c_function(m, m.prototype(checked::PrototypeId{ index: next.id }))
-        }
-        ObjectKind.Source => w->source(m, m.source(checked::SourceId{ index: next.id }))
         ObjectKind.SpecName => {
             let row: checked::SpecName = m.bodies.spec_name(checked::SpecNameId{ index: next.id })
             w->word(row.start)
@@ -342,7 +89,6 @@ fn (w: mut Writer)->append_object(kind: ObjectKind) {
 fn (k: ObjectKind).rank() u64 {
     match k {
         ObjectKind.Expr => return 0
-        ObjectKind.Items => return 1
         ObjectKind.Loc => return 2
         ObjectKind.Stmt => return 3
         ObjectKind.Arm => return 4
@@ -353,21 +99,12 @@ fn (k: ObjectKind).rank() u64 {
         ObjectKind.Record => return 9
         ObjectKind.FnType => return 10
         ObjectKind.ForeignType => return 11
-        ObjectKind.Prototype => return 12
-        ObjectKind.Source => return 13
-        ObjectKind.SpecName => return 14
+        ObjectKind.SpecName => return 12
     }
 }
 
 fn (w: mut Writer)->ref(k: ObjectKind, id: u32) {
-    if w.prefix {
-        w.references->push(w.out.len())
-    }
-    // Module-owned foreign and source rows are not body objects.
-    if w.declared != null && k.rank() > ObjectKind.Frame.rank() {
-        w.outside = true
-        return
-    }
+    w.references->push(w.out.len())
     let key: u64 = (k.rank() << 32) | u64(id)
     let seen: ?u32 = w.ids.get(key)
     if seen != null {
@@ -375,34 +112,9 @@ fn (w: mut Writer)->ref(k: ObjectKind, id: u32) {
         return
     }
     let ordinal = u32(w.queue.len())
-    if w.prefix {
-        w.offsets->push(u32.MAX)
-    }
+    w.offsets->push(u32.MAX)
     w.ids->put(key, ordinal)
-    w.queue->push(Owed{ kind: k, id: id, .. })
-    w->word(ordinal)
-}
-
-// An expression item run: one object per run, and one for every empty run.
-fn (w: mut Writer)->items(m: checked::Module, run: checked::ExprRun) {
-    if w.prefix || w.declared != null {
-        w->expr_list(m, run)
-        return
-    }
-    let key: u64
-    if run.count == 0 {
-        key = 0
-    } else {
-        key = ((u64(run.start) << 32) | u64(run.count)) + 1
-    }
-    let seen: ?u32 = w.runs.get(key)
-    if seen != null {
-        w->word(seen)
-        return
-    }
-    let ordinal = u32(w.queue.len())
-    w.runs->put(key, ordinal)
-    w.queue->push(Owed{ kind: ObjectKind.Items, id: 0, run: run })
+    w.queue->push(Owed{ kind: k, id: id })
     w->word(ordinal)
 }
 
@@ -445,7 +157,7 @@ fn (w: mut Writer)->fn_type_ref(id: checked::FnTypeId) {
     w->ref(ObjectKind.FnType, id.index)
 }
 
-// A plain slice of expression references (not a shared run).
+// An expression item run, written in place.
 fn (w: mut Writer)->expr_list(m: checked::Module, run: checked::ExprRun) {
     w->word(run.count)
     for item in m.bodies.item_run(run) {
@@ -467,35 +179,11 @@ fn (w: mut Writer)->flag(v: bool) {
     }
 }
 
-// Counts, fact indices, type words and object ordinals are usually small.
-// One byte below 192, two below 15872, then the original full-width field.
-// Reserve one tag for the frequent absent occurrence value.
-fn (w: mut Writer)->small(v: u64) bool {
-    if v < 192 {
-        w.out->push(u8(v))
-    } else if v < 62 * 256 {
-        w.out->push(192 + u8(v >> 8))
-        w.out->push(u8(v & 255))
-    } else if v == u64(NO_VALUE) {
-        w.out->push(254)
-    } else {
-        w.out->push(255)
-        return false
-    }
-    return true
-}
-
 fn (w: mut Writer)->word(v: u32) {
-    if w.declared != null && w->small(u64(v)) {
-        return
-    }
     w.out->append(u32.to_little_endian(v))
 }
 
 fn (w: mut Writer)->wide(v: u64) {
-    if w.declared != null && w->small(v) {
-        return
-    }
     w.out->append(u64.to_little_endian(v))
 }
 
@@ -541,9 +229,6 @@ fn (w: mut Writer)->maybe_word(v: ?u32) {
 }
 
 fn (w: mut Writer)->ty(t: checked::Type) {
-    if w.declared != null && !checker::summary_type_allowed(t, w.declared) {
-        w.outside = true
-    }
     w->wide(t.word())
 }
 
@@ -576,15 +261,7 @@ fn (w: mut Writer)->types(m: checked::Module, run: checked::Run<checked::Type>) 
 }
 
 fn (w: mut Writer)->loc(m: checked::Module, at: checked::Loc) {
-    if w.declared == null {
-        w->text(m, at.file)
-    } else {
-        w->flag(at.file != w.last_file)
-        if at.file != w.last_file {
-            w->text(m, at.file)
-            w.last_file = at.file
-        }
-    }
+    w->text(m, at.file)
     w->word(at.line)
     w->word(at.col)
     w->flag(at.in_std)
@@ -599,64 +276,7 @@ fn (w: mut Writer)->maybe_loc(m: checked::Module, at: ?checked::Loc) {
     }
 }
 
-fn (w: mut Writer)->where_(m: checked::Module, at: checked::Where) {
-    w->text(m, at.file)
-    w->word(at.line)
-    w->word(at.col)
-    w->text(m, at.text)
-}
-
 // The image row.
-
-fn (w: mut Writer)->image(m: checked::Module, image: checked::Image) {
-    w->texts(m, image.std_link)
-    for v in image.snapshot {
-        w->byte(v)
-    }
-    w->word(image.prefix_functions)
-    w->word(image.prefix_types)
-    w->maybe_word(image.main)
-    w->word(image.tables.count)
-    for table in m.table_run(image.tables) {
-        w->word(table.iface)
-        w->ty(table.impl)
-        w->word(table.fns.count)
-        for slot in m.optional_slot_run(table.fns) {
-            w->maybe_word(slot)
-        }
-        w->words(m, table.bases)
-    }
-    w->word(image.thunks.count)
-    for thunk in m.thunk_run(image.thunks) {
-        w->word(thunk.func)
-        w->ty(thunk.type)
-    }
-    w->word(image.fn_entries.count)
-    for entry in m.fn_entry_run(image.fn_entries) {
-        w->entry_target(m, entry.target)
-        w->text(m, entry.symbol)
-        w->export_fn_ref(entry.type)
-    }
-    let hashing: ?checked::Hashing = image.hashing
-    if hashing == null {
-        w->flag(false)
-    } else {
-        w->flag(true)
-        w->word(hashing.int)
-        w->word(hashing.string)
-        w->word(hashing.mix)
-        w->word(hashing.seed)
-        w->word(hashing.bytes)
-    }
-    w->word(image.constants.count)
-    for constant in m.constant_run(image.constants) {
-        w->text(m, constant.name)
-        w->ty(constant.type)
-        w->wide128(constant.value)
-        w->flag(constant.hex)
-        w->texts(m, constant.doc)
-    }
-}
 
 // C headers.
 
@@ -666,95 +286,6 @@ fn (w: mut Writer)->c_int(v: checked::ForeignInt) {
     w->byte(checked::tag_of(checked::FOREIGN_RANKS, v.rank))
     w->flag(v.char)
     w->flag(v.size)
-}
-
-fn (w: mut Writer)->extern_type(t: checked::ExternType) {
-    match t {
-        checked::ExternType.Value => {
-            w->byte(0)
-            w->ty(t.type)
-        }
-        checked::ExternType.Int => {
-            w->byte(1)
-            w->c_int(t.int)
-        }
-        checked::ExternType.Pointer => {
-            w->byte(2)
-            w->flag(t.read_only)
-        }
-    }
-}
-
-fn (w: mut Writer)->extern_types(m: checked::Module, run: checked::Run<checked::ExternType>) {
-    w->word(run.count)
-    for t in m.extern_type_run(run) {
-        w->extern_type(t)
-    }
-}
-
-fn (w: mut Writer)->prototype(p: checked::PrototypeRef) {
-    match p {
-        checked::PrototypeRef.Table => {
-            w->byte(0)
-            w->word(p.table)
-            w->word(p.item)
-        }
-        checked::PrototypeRef.Row => {
-            w->byte(1)
-            w->ref(ObjectKind.Prototype, p.id.index)
-        }
-    }
-}
-
-fn (w: mut Writer)->c_header(m: checked::Module, row: checked::HeaderUse) {
-    w->text(m, row.path)
-    w->text(m, row.shown)
-    w->maybe_word(row.dep)
-    w->flag(row.in_std)
-    w->where_(m, row.asked)
-    w->word(row.table)
-    w->texts(m, row.names)
-    w->word(row.externs.count)
-    for e in m.extern_run(row.externs) {
-        w->text(m, e.name)
-        w->text(m, e.symbol)
-        w->extern_types(m, e.params)
-        w->extern_type(e.ret)
-        w->flag(e.variadic)
-        w->maybe_text(m, e.wraps)
-        let declaration: ?checked::ForeignDeclaration = e.declaration
-        if declaration == null {
-            w->flag(false)
-        } else {
-            w->flag(true)
-            w->text(m, declaration.package)
-            w->text(m, declaration.header)
-            w->text(m, declaration.name)
-            w->prototype(declaration.prototype)
-        }
-    }
-    w->word(row.macro_fields.count)
-    for field in m.macro_field_run(row.macro_fields) {
-        w->text(m, field.holder)
-        w->text(m, field.name)
-        w->wide(field.offset)
-        w->wide(field.size)
-        w->where_(m, field.at)
-    }
-    w->word(row.callbacks.count)
-    for callback in m.callback_run(row.callbacks) {
-        w->word(callback.func)
-        w->fn_type_ref(callback.type)
-        w->text(m, callback.symbol)
-    }
-    w->word(row.pointer_calls.count)
-    for call in m.pointer_call_run(row.pointer_calls) {
-        w->text(m, call.symbol)
-        w->fn_type_ref(call.type)
-        w->maybe_text(m, call.native)
-        w->extern_types(m, call.params)
-        w->extern_type(call.ret)
-    }
 }
 
 fn (w: mut Writer)->c_type(m: checked::Module, t: checked::ForeignType) {
@@ -813,39 +344,6 @@ fn (w: mut Writer)->fn_type(m: checked::Module, row: checked::FnType) {
     w->text(m, row.declarator)
     w->flag(row.convention)
     w->flag(row.primitive_abi)
-}
-
-fn (w: mut Writer)->c_function(m: checked::Module, row: checked::Prototype) {
-    w->c_types(m, row.params)
-    w->c_type(m, row.result)
-    w->texts(m, row.c_params)
-    w->text(m, row.c_result)
-    w->flag(row.variadic)
-    w->flag(row.old_style)
-    w->flag(row.defined)
-    w->text(m, row.symbol)
-    w->text(m, row.c_type)
-    w->fn_type_ref(row.type)
-    w->where_(m, row.at)
-}
-
-fn (w: mut Writer)->source(m: checked::Module, row: checked::SourceRow) {
-    w->text(m, row.name)
-    w->maybe_text(m, row.package_path)
-    w->text(m, row.text)
-    w->words(m, row.line_starts)
-    w->flag(row.in_std)
-    w->text(m, row.module)
-    w->flag(row.root)
-    w->flag(row.partial_module)
-    w->flag(row.partial_package)
-    if row.cast_probe != null {
-        panic("a source's cast probe outside the checked image")
-    }
-    w->flag(false)
-    w->maybe_word(row.package)
-    w->texts(m, row.internals)
-    w->flag(row.own_lines)
 }
 
 // Types.
@@ -1041,23 +539,6 @@ fn (w: mut Writer)->record(m: checked::Module, row: checked::ForeignRecord, head
 
 // Functions and tests.
 
-fn (w: mut Writer)->key(m: checked::Module, key: ?checked::BodyKey) {
-    if key == null {
-        w->flag(false)
-        return
-    }
-    w->flag(true)
-    w->text(m, key.package)
-    w->text(m, key.path)
-    w->word(key.span.start)
-    w->word(key.span.end)
-    w->byte(checked::tag_of(checked::BODY_ROLES, key.role))
-    w->text(m, key.lexical)
-    w->flag(key.template)
-    w->maybe_text(m, key.arguments)
-    w->text(m, key.text)
-}
-
 fn (w: mut Writer)->mark_site(m: checked::Module, site: ?checked::MarkSite) {
     if site == null {
         w->flag(false)
@@ -1066,16 +547,8 @@ fn (w: mut Writer)->mark_site(m: checked::Module, site: ?checked::MarkSite) {
     w->flag(true)
     let src: checked::SourceRef = site.src
     match src {
-        checked::SourceRef.File => {
-            if !w.prefix {
-                w->byte(0)
-            }
-            w->word(src.file)
-        }
-        checked::SourceRef.Row => {
-            w->byte(1)
-            w->ref(ObjectKind.Source, src.id.index)
-        }
+        checked::SourceRef.File => w->word(src.file)
+        checked::SourceRef.Row => panic("a std mark outside its files")
     }
     w->word(site.at)
     w->text(m, site.name)
@@ -1168,29 +641,6 @@ fn (w: mut Writer)->function(m: checked::Module, row: checked::Function) {
     w->maybe_call_mark(row.c_call_mark)
     w->mark_site(m, row.c_mark_site)
     w->body(m, row.body)
-    if !w.prefix {
-        w->key(m, row.key)
-    }
-}
-
-fn (w: mut Writer)->test_row(m: checked::Module, row: checked::Test) {
-    w->maybe_loc(m, row.loc)
-    w->maybe_text(m, row.identity)
-    w->text(m, row.name)
-    w->text(m, row.file)
-    w->body(m, row.body)
-    w->maybe_call_mark(row.c_call_mark)
-    w->mark_site(m, row.c_mark_site)
-    w->byte(checked::tag_of(checked::TEST_IOS, row.io))
-    let panics: ?checked::TestPanics = row.panics
-    if panics == null {
-        w->flag(false)
-    } else {
-        w->flag(true)
-        w->text(m, panics.text)
-        w->text(m, panics.written)
-    }
-    w->key(m, row.key)
 }
 
 // Bodies.
@@ -1202,18 +652,6 @@ fn (w: mut Writer)->body(m: checked::Module, id: checked::BodyId) {
         w->flag(false)
     } else {
         w->flag(true)
-        // The template names the types of the body's values in one run.
-        // Check it when queuing the facts, before walking the object graph.
-        if w.declared != null {
-            let rows: checked::FactRows = m.bodies.fact_rows()
-            let template: checked::Template = rows.template(rows.facts(facts).template)
-            for value in rows.value_rows(template) {
-                if !checker::summary_type_allowed(value.source, w.declared) {
-                    w.outside = true
-                    return
-                }
-            }
-        }
         w->ref(ObjectKind.Facts, facts.index)
     }
     w->word(body.locals.count)
@@ -1308,7 +746,7 @@ fn (w: mut Writer)->block(m: checked::Module, block: checked::Block) {
 
 fn (w: mut Writer)->call(m: checked::Module, call: checked::Call) {
     w->word(call.func)
-    w->items(m, call.args)
+    w->expr_list(m, call.args)
     w->types(m, call.type_args)
     w->maybe_loc_ref(call.loc)
     w->maybe_expr(call.through)
@@ -1409,7 +847,7 @@ fn (w: mut Writer)->stmt(m: checked::Module, stmt: checked::Stmt) {
         }
         checked::Stmt.If => {
             w->byte(6)
-            w->items(m, stmt.conds)
+            w->expr_list(m, stmt.conds)
             w->blocks(m, stmt.blocks)
         }
         checked::Stmt.Match => {
@@ -1693,16 +1131,6 @@ fn (w: mut Writer)->pieces(m: checked::Module, run: checked::Run<checked::Piece>
 fn (w: mut Writer)->expr(m: checked::Module, node: checked::Expr) {
     w->ty(node.type)
     w->expr_kind(m, node.kind)
-    if w.declared != null {
-        let ordinary: bool = (
-            !node.constant_array && node.run_item == null && node.intent == checked::Intent{ .. }
-        )
-        w->flag(ordinary)
-        if ordinary {
-            w->maybe_loc_ref(node.origin)
-            return
-        }
-    }
     w->flag(node.constant_array)
     let run_item: ?checked::RunItem = node.run_item
     if run_item == null {
@@ -1780,11 +1208,11 @@ fn (w: mut Writer)->expr_kind(m: checked::Module, k: checked::ExprKind) {
         }
         checked::ExprKind.ArrayLit => {
             w->byte(12)
-            w->items(m, k.items)
+            w->expr_list(m, k.items)
         }
         checked::ExprKind.BorrowedItems => {
             w->byte(13)
-            w->items(m, k.items)
+            w->expr_list(m, k.items)
         }
         checked::ExprKind.ArrayFilled => {
             w->byte(14)
@@ -1930,20 +1358,20 @@ fn (w: mut Writer)->expr_kind(m: checked::Module, k: checked::ExprKind) {
         }
         checked::ExprKind.StructLit => {
             w->byte(42)
-            w->items(m, k.fields)
+            w->expr_list(m, k.fields)
             w->loc(m, k.loc)
             w->flag(k.view)
             w->flag(k.borrowed)
         }
         checked::ExprKind.If => {
             w->byte(43)
-            w->items(m, k.conds)
+            w->expr_list(m, k.conds)
             w->blocks(m, k.blocks)
         }
         checked::ExprKind.Variant => {
             w->byte(44)
             w->word(k.index)
-            w->items(m, k.fields)
+            w->expr_list(m, k.fields)
             w->maybe_loc(m, k.loc)
             w->flag(k.borrowed)
         }
@@ -2153,17 +1581,6 @@ fn (w: mut Writer)->point(p: checked::Point) {
     w->word(p.site.index)
     w->byte(checked::tag_of(checked::POINT_ROLES, p.role))
     w->word(p.ordinal)
-}
-
-// Append an independently sealed template using the checked image's codec.
-// A foreign signature would also need an object reference in the receipt.
-fn append_fact_template(out: own List<u8>, f: checked::FactRows, t: checked::Template) List<u8> {
-    var w = Writer{ out: own out, .. }
-    w->template(f, t)
-    if w.queue.len() != 0 {
-        panic("a fact template references a foreign signature outside its row")
-    }
-    return w.out
 }
 
 fn (w: mut Writer)->template(f: checked::FactRows, t: checked::Template) {

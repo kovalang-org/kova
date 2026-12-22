@@ -190,14 +190,9 @@ fn scan_context(
 }
 
 // Scan one requested function and any closures encountered in it.
-fn (p: mut Plan)->scan(
-    m: checked::Module,
-    log: mut checked::ReadBatch,
-    s: Scanned,
-    row: checked::Body,
-) !PlanFault {
+fn (p: mut Plan)->scan(m: checked::Module, s: Scanned, row: checked::Body) !PlanFault {
     let base: usize = p.work.len()
-    let walked: !PlanFault = p->walk(m, mut log, s, row, base)
+    let walked: !PlanFault = p->walk(m, s, row, base)
     if walked.error != null {
         p.work->keep_first(base)
         return walked.error
@@ -206,7 +201,6 @@ fn (p: mut Plan)->scan(
 
 fn (p: mut Plan)->start_scan(
     m: checked::Module,
-    log: mut checked::ReadBatch,
     s: Scanned,
     row: checked::Body,
 ) ScanCursor!PlanFault {
@@ -214,7 +208,7 @@ fn (p: mut Plan)->start_scan(
     p.owning_items = null
     p.task_site = null
     p.loop_text->restore(null, null)
-    try p->scan_cleanup(m, mut log, s)
+    try p->scan_cleanup(m, s)
     let rows: checked::FactRows = m.bodies.fact_rows()
     for n in 0..<s.template.binding_count {
         let id: checked::OccId = binding_occurrence(n)
@@ -222,7 +216,7 @@ fn (p: mut Plan)->start_scan(
         if binding.len() == 0 {
             p->gap(s, id, GapReason.ValueFactAbsent)
         } else {
-            try p->check_value(m, mut log, s, id, binding[0].value)
+            try p->check_value(m, s, id, binding[0].value)
         }
     }
     var c = ScanCursor{ next: s.template.binding_count + 1, .. }
@@ -254,11 +248,7 @@ fn (p: Plan).closure_context(m: checked::Module, function: u32, entry: u32) Scan
 // The body's cleanup facts: item-run prefixes it takes, the actions its
 // points run, and its partial replacements. Each value a drop reaches
 // gets its recipe planned here, in action order.
-fn (p: mut Plan)->scan_cleanup(
-    m: checked::Module,
-    log: mut checked::ReadBatch,
-    s: Scanned,
-) !PlanFault {
+fn (p: mut Plan)->scan_cleanup(m: checked::Module, s: Scanned) !PlanFault {
     let rows: checked::FactRows = m.bodies.fact_rows()
     let facts: checked::Facts = s.facts
     for effect in rows.run_effect_rows(s.template) {
@@ -271,7 +261,7 @@ fn (p: mut Plan)->scan_cleanup(
                         facts,
                         effect.effect.take.index,
                     )
-                    let run: ?RunLayout = try p.run_layout(m, mut log, ty)
+                    let run: ?RunLayout = try p.run_layout(m, ty)
                     if (
                         run == null
                         || run.stride == null
@@ -297,7 +287,7 @@ fn (p: mut Plan)->scan_cleanup(
         }
         if action.kind == checked::ActionKind.DropRemainder {
             let ty: ?checked::ValueType = remainder_type(rows, facts, action)
-            if ty == null || !try p->require_drop(m, mut log, ty) {
+            if ty == null || !try p->require_drop(m, ty) {
                 p->gap(s, root, GapReason.RemainderLayout)
             }
         }
@@ -331,14 +321,14 @@ fn (p: mut Plan)->scan_cleanup(
             // Qualified with the enclosing replacement below.
             checked::Target.Part => continue
             checked::Target.Storage => {
-                let source: ?checked::Type = try p.place_type(m, mut log, facts, target.place)
+                let source: ?checked::Type = try p.place_type(m, facts, target.place)
                 if source == null {
                     return p.bad()
                 }
                 ty = checked::ValueType{ source: source, .. }
             }
             checked::Target.Projection => {
-                let source: ?checked::Type = try p.place_type(m, mut log, facts, target.place)
+                let source: ?checked::Type = try p.place_type(m, facts, target.place)
                 if source == null {
                     p->gap(s, root, GapReason.CleanupProjectionType)
                     continue
@@ -348,9 +338,9 @@ fn (p: mut Plan)->scan_cleanup(
         }
         let covered: bool
         if place != null {
-            covered = try p->require_partial(m, mut log, s, place, null, ty)
+            covered = try p->require_partial(m, s, place, null, ty)
         } else {
-            covered = try p->require_drop(m, mut log, ty)
+            covered = try p->require_drop(m, ty)
         }
         if !covered {
             p->gap(s, root, GapReason.CleanupTargetLayout)
@@ -360,21 +350,12 @@ fn (p: mut Plan)->scan_cleanup(
         if rows.occurrence(facts, r.site) == null {
             continue
         }
-        let source: ?checked::Type = try p.place_type(m, mut log, facts, r.target)
+        let source: ?checked::Type = try p.place_type(m, facts, r.target)
         if source == null {
             p->gap(s, r.site, GapReason.ReplacementTargetType)
             continue
         }
-        if (
-            !try p->require_partial(
-                m,
-                mut log,
-                s,
-                r.root,
-                r,
-                checked::ValueType{ source: source, .. },
-            )
-        ) {
+        if !try p->require_partial(m, s, r.root, r, checked::ValueType{ source: source, .. }) {
             p->gap(s, r.site, GapReason.PartialReplacementLayout)
         }
     }
@@ -396,7 +377,6 @@ fn binding_type(
 // The type a place stores, null where its value has none.
 fn (p: Plan).place_type(
     m: checked::Module,
-    log: mut checked::ReadBatch,
     facts: checked::Facts,
     id: checked::PlaceId,
 ) ?checked::Type!PlanFault {
@@ -452,7 +432,7 @@ fn (p: Plan).place_type(
     var k: usize = steps.len()
     for k > 0 {
         k -= 1
-        let next: ?checked::Type = try p.step_type(m, mut log, parent, steps[k])
+        let next: ?checked::Type = try p.step_type(m, parent, steps[k])
         if next == null {
             return null
         }
@@ -464,7 +444,6 @@ fn (p: Plan).place_type(
 // The type one projection step reaches from `parent`.
 fn (p: Plan).step_type(
     m: checked::Module,
-    log: mut checked::ReadBatch,
     parent: checked::Type,
     step: checked::Step,
 ) ?checked::Type!PlanFault {
@@ -490,7 +469,7 @@ fn (p: Plan).step_type(
     if named == null {
         return null
     }
-    let d: checked::TypeDecl = try p.type_row(m, mut log, named)
+    let d: checked::TypeDecl = try p.type_row(m, named)
     match step {
         checked::Step.Field => return m.field_run(d.fields)[usize(step.field)].type
         checked::Step.VariantField => {
@@ -518,7 +497,7 @@ fn (p: Plan).step_type(
             if items == null {
                 return null
             }
-            return (try p.type_row(m, mut log, items)).pointee
+            return (try p.type_row(m, items)).pointee
         }
         _ => return p.bad()
     }
@@ -736,13 +715,12 @@ fn (p: Plan).finish(s: Scanned, c: mut ScanCursor, row: Taken) !PlanFault {
 
 fn (p: mut Plan)->walk(
     m: checked::Module,
-    log: mut checked::ReadBatch,
     root: Scanned,
     row: checked::Body,
     base: usize,
 ) !PlanFault {
     var s: Scanned = root
-    var c: ScanCursor = try p->start_scan(m, mut log, s, row)
+    var c: ScanCursor = try p->start_scan(m, s, row)
     let b: checked::Bodies = m.bodies
     let rows: checked::FactRows = b.fact_rows()
     for p.work.len() > base {
@@ -767,16 +745,13 @@ fn (p: mut Plan)->walk(
                 }
             }
             ScanFrame.PhaseEnd => c.phase = frame.old
-            ScanFrame.Task => {
-                try p->task_turn(m, mut log, s, mut c, frame.site, frame.stmt, frame.turn)
-            }
+            ScanFrame.Task => try p->task_turn(m, s, mut c, frame.site, frame.stmt, frame.turn)
             ScanFrame.Stmts => {
                 if frame.next < frame.run.count {
                     p.work->push(ScanFrame.Stmts{ run: frame.run, next: frame.next + 1 })
                     let taken: Taken = try p.take(rows, s, mut c, checked::Role.Statement)
                     try p->statement(
                         m,
-                        mut log,
                         s,
                         taken,
                         mut c,
@@ -822,7 +797,7 @@ fn (p: mut Plan)->walk(
                     let prior: u32 = frame.next - 1
                     let edge: ?checked::Boundary = argument_edge(edges, index, site, prior)
                     if !task || !retained_task_argument(rows, s, site, prior) {
-                        try p->argument(m, mut log, s, site, frame.callee, prior, operand, edge)
+                        try p->argument(m, s, site, frame.callee, prior, operand, edge)
                     }
                     if edge != null {
                         index += 1
@@ -831,15 +806,7 @@ fn (p: mut Plan)->walk(
                 if frame.next < frame.args.count {
                     let ordinal: u32 = frame.next
                     let edge: ?checked::Boundary = argument_edge(edges, index, site, ordinal)
-                    try p->check_boundary(
-                        m,
-                        mut log,
-                        s,
-                        site,
-                        edge,
-                        checked::BoundaryRole.Argument,
-                        task,
-                    )
+                    try p->check_boundary(m, s, site, edge, checked::BoundaryRole.Argument, task)
                     p.work->push(
                         ScanFrame.Args{
                             site: site,
@@ -854,16 +821,7 @@ fn (p: mut Plan)->walk(
                 }
             }
             ScanFrame.ForeignArgs => {
-                try p->c_argument(
-                    m,
-                    mut log,
-                    s,
-                    frame.site,
-                    frame.args,
-                    frame.shape,
-                    frame.next,
-                    frame.lane,
-                )
+                try p->c_argument(m, s, frame.site, frame.args, frame.shape, frame.next, frame.lane)
             }
             ScanFrame.Destination => {
                 let taken: Taken = try p.take(rows, s, mut c, checked::Role.Destination)
@@ -926,14 +884,14 @@ fn (p: mut Plan)->walk(
                     }
                 }
             }
-            ScanFrame.Iteration => try p->iterator_pass(m, mut log, s, frame.site, frame.stmt)
+            ScanFrame.Iteration => try p->iterator_pass(m, s, frame.site, frame.stmt)
             ScanFrame.CopyCheck => {
-                try p->run_copy(m, mut log, s, frame.site, frame.source, frame.destination)
+                try p->run_copy(m, s, frame.site, frame.source, frame.destination)
             }
-            ScanFrame.Pieces => try p->piece(m, mut log, s, c, frame.site, frame.run, frame.next)
-            ScanFrame.InterpEnd => try p->interpolation_end(m, mut log, s, frame.site, frame.out)
+            ScanFrame.Pieces => try p->piece(m, s, c, frame.site, frame.run, frame.next)
+            ScanFrame.InterpEnd => try p->interpolation_end(m, s, frame.site, frame.out)
             ScanFrame.Closure => {
-                let entry: ?u32 = try p->lexical_entry(m, mut log, s, frame.site, frame.index)
+                let entry: ?u32 = try p->lexical_entry(m, s, frame.site, frame.index)
                 if entry != null {
                     let closure: ?LexicalClosure = p.closures.rows[usize(entry)].lexical
                     if closure == null {
@@ -951,7 +909,7 @@ fn (p: mut Plan)->walk(
                         },
                     )
                     s = try p.closure_context(m, root.function, entry)
-                    c = try p->start_scan(m, mut log, s, body)
+                    c = try p->start_scan(m, s, body)
                 }
             }
             ScanFrame.ArrayEnd => p.owning_items = frame.outer
@@ -995,10 +953,8 @@ fn (p: mut Plan)->walk(
         }
         let k: checked::ExprKind = x.kind
         match k {
-            checked::ExprKind.Prototype => {
-                try p->c_address(m, mut log, s.at_origin(x.origin), id, k.name)
-            }
-            _ => try p->check_value(m, mut log, s, id, taken.value)
+            checked::ExprKind.Prototype => try p->c_address(m, s.at_origin(x.origin), id, k.name)
+            _ => try p->check_value(m, s, id, taken.value)
         }
         match k {
             checked::ExprKind.Int,
@@ -1009,7 +965,7 @@ fn (p: mut Plan)->walk(
             checked::ExprKind.Prototype => try p.finish(s, mut c, taken)
             _ => {
                 p.work->push(ScanFrame.Finish{ occurrence: taken })
-                try p->expression(m, mut log, s, mut c, expr, x, id, returned)
+                try p->expression(m, s, mut c, expr, x, id, returned)
             }
         }
     }
@@ -1028,20 +984,15 @@ fn (p: mut Plan)->gap(s: Scanned, id: checked::OccId, reason: GapReason) {
 }
 
 // A raw pointer can expose a process address even without formatting it.
-fn (p: mut Plan)->note_raw_pointer(
-    m: checked::Module,
-    log: mut checked::ReadBatch,
-    s: Scanned,
-) !PlanFault {
+fn (p: mut Plan)->note_raw_pointer(m: checked::Module, s: Scanned) !PlanFault {
     if !p.test_raw_pointers && m.test_rows().len() != 0 {
-        let f: checked::Function = try p.function_row(m, mut log, s.function)
+        let f: checked::Function = try p.function_row(m, s.function)
         p.test_raw_pointers = !f.in_std
     }
 }
 
 fn (p: mut Plan)->statement(
     m: checked::Module,
-    log: mut checked::ReadBatch,
     s: Scanned,
     taken: Taken,
     c: mut ScanCursor,
@@ -1053,7 +1004,7 @@ fn (p: mut Plan)->statement(
     p.work->push(ScanFrame.Finish{ occurrence: taken })
     match st {
         checked::Stmt.PtrWrite, checked::Stmt.PtrFree, checked::Stmt.PtrCopy => {
-            try p->note_raw_pointer(m, mut log, s)
+            try p->note_raw_pointer(m, s)
         }
         _ => {}
     }
@@ -1063,7 +1014,6 @@ fn (p: mut Plan)->statement(
             if value != null {
                 try p->check_boundary(
                     m,
-                    mut log,
                     s,
                     id,
                     boundary_at(m.bodies.fact_rows(), s.facts, id, 0),
@@ -1079,7 +1029,7 @@ fn (p: mut Plan)->statement(
             let func: ?u32 = a.func
             if func != null {
                 p->request(func)
-                if !try p.compound_call(m, mut log, s, id, a, func) {
+                if !try p.compound_call(m, s, id, a, func) {
                     p->gap(s, id, GapReason.FunctionBackedCompoundAssignment)
                 }
             } else if op != null && a.type.is_lanes() {
@@ -1101,7 +1051,6 @@ fn (p: mut Plan)->statement(
             }
             try p->check_boundary(
                 m,
-                mut log,
                 s,
                 id,
                 boundary_at(m.bodies.fact_rows(), s.facts, id, 0),
@@ -1119,23 +1068,23 @@ fn (p: mut Plan)->statement(
                 p.work->push(destination)
             }
         }
-        checked::Stmt.Call => try p->call(m, mut log, s, mut c, st.call)
+        checked::Stmt.Call => try p->call(m, s, mut c, st.call)
         checked::Stmt.Eval => p.work->push(ScanFrame.Expr{ expr: st.value })
         checked::Stmt.Ret => {
             let value: ?checked::ExprId = st.value
             if value != null {
-                try p->output(m, mut log, s, id, checked::BoundaryRole.Returned)
+                try p->output(m, s, id, checked::BoundaryRole.Returned)
                 p.work->push(ScanFrame.Expr{ expr: value })
             }
         }
         checked::Stmt.Yield => {
-            try p->output(m, mut log, s, id, checked::BoundaryRole.Yielded)
+            try p->output(m, s, id, checked::BoundaryRole.Yielded)
             p.work->push(ScanFrame.Expr{ expr: st.value })
         }
         checked::Stmt.Iterate => {
             p->text_no_loop()
             p.work->push(ScanFrame.Iteration{ site: id, stmt: at })
-            try p->call(m, mut log, s, mut c, st.iterate.call)
+            try p->call(m, s, mut c, st.iterate.call)
         }
         checked::Stmt.If => {
             p.work->push(ScanFrame.Blocks{ run: st.blocks, next: 0 })
@@ -1174,7 +1123,7 @@ fn (p: mut Plan)->statement(
         checked::Stmt.Each => {
             p->text_loop(id)
             let e: checked::Each = st.each
-            try p->iteration(m, mut log, s, c, id, e)
+            try p->iteration(m, s, c, id, e)
             let chunk: ?checked::ExprId = e.chunk
             if chunk != null {
                 p.work->push(ScanFrame.Expr{ expr: chunk })
@@ -1184,7 +1133,7 @@ fn (p: mut Plan)->statement(
         }
         checked::Stmt.Match => {
             let mt: checked::Match = st.match_
-            try p->match_subject(m, mut log, s, c, id, mt)
+            try p->match_subject(m, s, c, id, mt)
             let none: ?checked::BlockId = mt.null_block
             if none != null {
                 p.work->push(
@@ -1197,16 +1146,16 @@ fn (p: mut Plan)->statement(
             p.work->push(ScanFrame.Blocks{ run: mt.blocks, next: 0 })
             p.work->push(ScanFrame.Expr{ expr: mt.subject })
         }
-        checked::Stmt.AdoptRun => try p->adopt_items(m, mut log, s, id, st.run, st.destination)
+        checked::Stmt.AdoptRun => try p->adopt_items(m, s, id, st.run, st.destination)
         checked::Stmt.Group => {
             let group: checked::Group = st.group
             if group.errors.count > 1 {
                 for err in m.bodies.type_run(group.errors) {
                     let ty = checked::ValueType{ source: err, .. }
-                    if !try p->require_display(m, mut log, ty, true) {
+                    if !try p->require_display(m, ty, true) {
                         p->gap(s, id, GapReason.TestErrorDisplay)
                     }
-                    if !try p->require_drop(m, mut log, ty) {
+                    if !try p->require_drop(m, ty) {
                         p->gap(s, id, GapReason.TaskResultCleanup)
                     }
                 }
@@ -1235,7 +1184,7 @@ fn (p: mut Plan)->statement(
         }
         checked::Stmt.Lock => {
             let lock_: checked::Lock = st.lock_
-            try p->check_lock(m, mut log, s, c, id, lock_.item)
+            try p->check_lock(m, s, c, id, lock_.item)
             p.work->push(ScanFrame.Block{ stmts: lock_.body })
             p.work->push(ScanFrame.Expr{ expr: lock_.mutex })
         }
@@ -1247,7 +1196,6 @@ fn (p: mut Plan)->statement(
 // A lock borrows a mutex in place and binds the protected item by address.
 fn (p: mut Plan)->check_lock(
     m: checked::Module,
-    log: mut checked::ReadBatch,
     s: Scanned,
     c: ScanCursor,
     id: checked::OccId,
@@ -1265,8 +1213,8 @@ fn (p: mut Plan)->check_lock(
     )
     if (
         mutex.backing != checked::Backing.Place
-        || try p.value_layout(m, mut log, checked::ValueType{ source: mutex.source, .. }) == null
-        || try p.value_layout(m, mut log, protected) != ValueLayout.Address
+        || try p.value_layout(m, checked::ValueType{ source: mutex.source, .. }) == null
+        || try p.value_layout(m, protected) != ValueLayout.Address
     ) {
         p->gap(s, id, GapReason.LockPlaceLayout)
     }
@@ -1276,7 +1224,6 @@ fn (p: mut Plan)->check_lock(
 // tag; an optional subject on its presence first.
 fn (p: mut Plan)->match_subject(
     m: checked::Module,
-    log: mut checked::ReadBatch,
     s: Scanned,
     c: ScanCursor,
     id: checked::OccId,
@@ -1292,7 +1239,6 @@ fn (p: mut Plan)->match_subject(
     }
     var subject: checked::ValueType = try p.type_at_turn(
         m,
-        mut log,
         checked::ValueType{ source: fact.source, mode: fact.mode },
     )
     if mt.null_block != null {
@@ -1303,12 +1249,12 @@ fn (p: mut Plan)->match_subject(
         }
     }
     let ty: checked::Type = subject.source
-    if ty.is_int() && try p.entry_lane(m, mut log, subject) == null {
+    if ty.is_int() && try p.entry_lane(m, subject) == null {
         p->gap(s, id, GapReason.MatchSubject)
     }
     if ty != checked::STRING && !ty.is_int() {
         let named: ?u32 = ty.named_index()
-        if named == null || (try p.type_row(m, mut log, named)).variants == null {
+        if named == null || (try p.type_row(m, named)).variants == null {
             p->gap(s, id, GapReason.MatchSubject)
         }
     }
@@ -1319,13 +1265,12 @@ fn (p: mut Plan)->match_subject(
 // back the place's type, none of which owns anything.
 fn (p: Plan).compound_call(
     m: checked::Module,
-    log: mut checked::ReadBatch,
     s: Scanned,
     id: checked::OccId,
     update: checked::Assign,
     function: u32,
 ) bool!PlanFault {
-    let f: checked::Function = try p.function_row(m, mut log, function)
+    let f: checked::Function = try p.function_row(m, function)
     let at: ?checked::FactsId = m.bodies.body(f.body).facts
     if at == null {
         return false
@@ -1352,8 +1297,8 @@ fn (p: Plan).compound_call(
         f.iterator_
         || sig.formals.len != 2
         || f.ret != dest.source
-        || try p.needs_drop(m, mut log, dest)
-        || try p.needs_drop(m, mut log, checked::ValueType{ source: rhs.source, .. })
+        || try p.needs_drop(m, dest)
+        || try p.needs_drop(m, checked::ValueType{ source: rhs.source, .. })
     ) {
         return false
     }
@@ -1372,11 +1317,11 @@ fn (p: Plan).compound_call(
             return p.bad()
         }
         let ty = checked::ValueType{ source: formal.source, mode: formal.mode }
-        let l: ?ValueLayout = try p.value_layout(m, mut log, ty)
+        let l: ?ValueLayout = try p.value_layout(m, ty)
         if l == null || ty.source != input.source || (l.lane_of() == null && !l.is_home()) {
             return false
         }
-        if !try p.installs(m, mut log, ty, input) {
+        if !try p.installs(m, ty, input) {
             return false
         }
     }
@@ -1386,20 +1331,18 @@ fn (p: Plan).compound_call(
 // A `return` or `yield` with a value: the boundary to the body's result.
 fn (p: mut Plan)->output(
     m: checked::Module,
-    log: mut checked::ReadBatch,
     s: Scanned,
     id: checked::OccId,
     role: checked::BoundaryRole,
 ) !PlanFault {
     let row: ?checked::Boundary = boundary_at(m.bodies.fact_rows(), s.facts, id, 0)
-    try p->check_boundary(m, mut log, s, id, row, role, false)
+    try p->check_boundary(m, s, id, row, role, false)
     if row == null {
         return
     }
     if (
         !try p.backing_output(
             m,
-            mut log,
             s.facts,
             row.input,
             s.result,
@@ -1430,7 +1373,6 @@ fn boundary_at(
 // A boundary's adjustment must be one the role's consumer performs.
 fn (p: mut Plan)->check_boundary(
     m: checked::Module,
-    log: mut checked::ReadBatch,
     s: Scanned,
     id: checked::OccId,
     row: ?checked::Boundary,
@@ -1443,7 +1385,7 @@ fn (p: mut Plan)->check_boundary(
     }
     let items: ?checked::ItemAdaptation = row.items
     if items != null && !task {
-        try p->item_boundary(m, mut log, s, id, row.input, items)
+        try p->item_boundary(m, s, id, row.input, items)
     }
     let adj: checked::Adjustment = row.adjustment
     let write_back: bool = (
@@ -1484,7 +1426,6 @@ fn (p: mut Plan)->check_boundary(
 // Every value needs a layout.
 fn (p: mut Plan)->check_value(
     m: checked::Module,
-    log: mut checked::ReadBatch,
     s: Scanned,
     id: checked::OccId,
     value: ?checked::ValueId,
@@ -1496,37 +1437,30 @@ fn (p: mut Plan)->check_value(
     }
     let l: ?ValueLayout = try p.value_layout(
         m,
-        mut log,
         checked::ValueType{ source: fact.source, mode: fact.mode },
     )
     if l == null {
         p->gap(
             s,
             id,
-            try p.layout_gap(
-                m,
-                mut log,
-                checked::ValueType{ source: fact.source, mode: fact.mode },
-            ),
+            try p.layout_gap(m, checked::ValueType{ source: fact.source, mode: fact.mode }),
         )
     }
 }
 
 fn (p: mut Plan)->call(
     m: checked::Module,
-    log: mut checked::ReadBatch,
     s: Scanned,
     c: mut ScanCursor,
     call: checked::Call,
 ) !PlanFault {
     let rows: checked::FactRows = m.bodies.fact_rows()
     let taken: Taken = try p.take(rows, s, mut c, checked::Role.Call)
-    try p->walk_call(m, mut log, s, c, call, taken)
+    try p->walk_call(m, s, c, call, taken)
 }
 
 fn (p: mut Plan)->walk_call(
     m: checked::Module,
-    log: mut checked::ReadBatch,
     s: Scanned,
     c: ScanCursor,
     call: checked::Call,
@@ -1539,7 +1473,7 @@ fn (p: mut Plan)->walk_call(
         return p.bad()
     }
     p.work->push(ScanFrame.Finish{ occurrence: taken })
-    try p->text_call(m, mut log, call, id)
+    try p->text_call(m, call, id)
     let callee: ScanCallee
     if through == null {
         if call.func >= function_count(m) {
@@ -1561,7 +1495,7 @@ fn (p: mut Plan)->walk_call(
         if value == null {
             return p.bad()
         }
-        let proto: ?CallablePlan = try p->callable(m, mut log, value.source)
+        let proto: ?CallablePlan = try p->callable(m, value.source)
         if proto == null || proto.formals.count != call.args.count {
             p->gap(s, id, GapReason.IndirectPrototype)
         }
@@ -1618,7 +1552,6 @@ fn argument_edge(
 // translation passes it.
 fn (p: mut Plan)->argument(
     m: checked::Module,
-    log: mut checked::ReadBatch,
     s: Scanned,
     site: checked::OccId,
     target: ScanCallee,
@@ -1644,7 +1577,7 @@ fn (p: mut Plan)->argument(
                 let ty: checked::ValueType = (
                     p.closures.formals[usize(target.formals.start + ordinal)]
                 )
-                try p->argument_backing(m, mut log, s, site, row, ty, operand)
+                try p->argument_backing(m, s, site, row, ty, operand)
             }
             return
         }
@@ -1652,13 +1585,12 @@ fn (p: mut Plan)->argument(
     if callee >= function_count(m) {
         return
     }
-    let f: checked::Function = try p.function_row(m, mut log, callee)
+    let f: checked::Function = try p.function_row(m, callee)
     let dispatch: ?checked::DispatchSignature = f.dispatch_signature
     if dispatch != null {
         if formal_index < dispatch.formals.count {
             try p->argument_backing(
                 m,
-                mut log,
                 s,
                 site,
                 row,
@@ -1688,7 +1620,6 @@ fn (p: mut Plan)->argument(
     }
     try p->argument_backing(
         m,
-        mut log,
         s,
         site,
         row,
@@ -1702,7 +1633,6 @@ fn (p: mut Plan)->argument(
 // authorize. Any other formal takes the operand as it installs.
 fn (p: mut Plan)->argument_backing(
     m: checked::Module,
-    log: mut checked::ReadBatch,
     s: Scanned,
     site: checked::OccId,
     boundary: ?checked::Boundary,
@@ -1715,12 +1645,12 @@ fn (p: mut Plan)->argument_backing(
         return
     }
     let given = checked::ValueType{ source: fact.source, mode: fact.mode }
-    let formal: ?ValueLayout = try p.value_layout(m, mut log, dest)
+    let formal: ?ValueLayout = try p.value_layout(m, dest)
     if formal == null {
         return
     }
-    if try p.interface_pair(m, mut log, dest) {
-        if !try p.interface_argument_covered(m, mut log, dest, given) {
+    if try p.interface_pair(m, dest) {
+        if !try p.interface_argument_covered(m, dest, given) {
             p->gap(s, site, GapReason.InterfaceArgumentLayout)
         }
         return
@@ -1731,15 +1661,15 @@ fn (p: mut Plan)->argument_backing(
     }
     if formal == ValueLayout.Callback {
         if given.mode != checked::Mode.Callback {
-            try p->dynamic_callback(m, mut log, s, site, dest, given)
+            try p->dynamic_callback(m, s, site, dest, given)
         }
         return
     }
-    let copied: ?checked::ValueType = try p.copied_argument_type(m, mut log, row, dest)
+    let copied: ?checked::ValueType = try p.copied_argument_type(m, row, dest)
     if copied != null {
         if (
-            !try p.installs(m, mut log, copied, given)
-            || (formal != ValueLayout.Address && !try p.installs(m, mut log, dest, copied))
+            !try p.installs(m, copied, given)
+            || (formal != ValueLayout.Address && !try p.installs(m, dest, copied))
         ) {
             p->gap(s, site, GapReason.ArgumentCopyLayout)
         }
@@ -1749,31 +1679,30 @@ fn (p: mut Plan)->argument_backing(
         if (
             try p.backing_output(
                 m,
-                mut log,
                 s.facts,
                 row.input,
                 dest,
                 row.adjustment == checked::Adjustment.Borrow,
                 ReadRoute.Argument,
             )
-            || try p.argument_owner_home(m, mut log, s.facts, row, dest) != null
+            || try p.argument_owner_home(m, s.facts, row, dest) != null
         ) {
             return
         }
         if !materializes_argument(rows, s.facts, row) {
             p->gap(s, site, GapReason.ArgumentBacking)
-        } else if !try p.materializes(m, mut log, dest, given) {
+        } else if !try p.materializes(m, dest, given) {
             p->gap(s, site, GapReason.ArgumentLayout)
         }
         return
     }
     if formal != ValueLayout.Address {
-        if !try p.installs(m, mut log, dest, given) {
+        if !try p.installs(m, dest, given) {
             p->gap(s, site, GapReason.ArgumentLayout)
         }
         return
     }
-    let input: ?ValueLayout = try p.value_layout(m, mut log, given)
+    let input: ?ValueLayout = try p.value_layout(m, given)
     if input == null || input == ValueLayout.Address {
         return
     }
@@ -1781,7 +1710,7 @@ fn (p: mut Plan)->argument_backing(
     if fact.backing == checked::Backing.Place {
         place = fact.place
     } else {
-        place = try p.argument_owner_home(m, mut log, s.facts, row, dest)
+        place = try p.argument_owner_home(m, s.facts, row, dest)
     }
     if place != null {
         if !addressable(rows, s.facts, place) {
@@ -1793,7 +1722,7 @@ fn (p: mut Plan)->argument_backing(
         p->gap(s, site, GapReason.ArgumentBacking)
         return
     }
-    if !try p.materializes(m, mut log, dest, given) {
+    if !try p.materializes(m, dest, given) {
         p->gap(s, site, GapReason.ArgumentLayout)
     }
 }
@@ -1826,7 +1755,6 @@ fn addressable(rows: checked::FactRows, facts: checked::Facts, id: checked::Plac
 
 fn (p: mut Plan)->expression(
     m: checked::Module,
-    log: mut checked::ReadBatch,
     s: Scanned,
     c: mut ScanCursor,
     at: checked::ExprId,
@@ -1845,7 +1773,7 @@ fn (p: mut Plan)->expression(
         checked::ExprKind.PtrReadString,
         checked::ExprKind.PtrReadBytes,
         checked::ExprKind.PtrCopyItems,
-        checked::ExprKind.PtrTryFillBytes => try p->note_raw_pointer(m, mut log, s)
+        checked::ExprKind.PtrTryFillBytes => try p->note_raw_pointer(m, s)
         _ => {}
     }
     match k {
@@ -1866,21 +1794,21 @@ fn (p: mut Plan)->expression(
             p.work->push(ScanFrame.Expr{ expr: k.operand })
         }
         checked::ExprKind.Binary => {
-            try p->binary_operator(m, mut log, s, c, id, k.op)
+            try p->binary_operator(m, s, c, id, k.op)
             p.work->push(ScanFrame.Expr{ expr: k.rhs })
             p.work->push(ScanFrame.Expr{ expr: k.lhs })
         }
-        checked::ExprKind.Func => try p->named_address(m, mut log, s, id, k.func)
+        checked::ExprKind.Func => try p->named_address(m, s, id, k.func)
         checked::ExprKind.Anon => p.work->push(ScanFrame.Closure{ site: id, index: k.anon })
-        checked::ExprKind.Call => try p->call(m, mut log, s, mut c, k.call)
+        checked::ExprKind.Call => try p->call(m, s, mut c, k.call)
         checked::ExprKind.PlaceBound => {
-            if !try p.bound_place(m, mut log, s, c, id) {
+            if !try p.bound_place(m, s, c, id) {
                 p->gap(s, id, GapReason.BoundPlaceLayout)
             }
             p->push_pair(k.call, k.then)
         }
         checked::ExprKind.PointerCall => {
-            try p->scan_pointer_call(m, mut log, s.at_origin(x.origin), c, id, k)
+            try p->scan_pointer_call(m, s.at_origin(x.origin), c, id, k)
         }
         checked::ExprKind.Select => {
             p.work->push(ScanFrame.Expr{ expr: k.b })
@@ -1899,7 +1827,7 @@ fn (p: mut Plan)->expression(
                             return p.bad()
                         }
                         let ty = checked::ValueType{ source: v.source, mode: v.mode }
-                        let run: ?RunLayout = try p.run_layout(m, mut log, ty)
+                        let run: ?RunLayout = try p.run_layout(m, ty)
                         if run == null || run.stride == null {
                             p->gap(s, id, GapReason.CopyItemLayout)
                         }
@@ -1914,7 +1842,7 @@ fn (p: mut Plan)->expression(
         checked::ExprKind.ForeignCall => {
             let index: u32 = try p->c_import(String.over(m.text(k.name)))
             let typed: ForeignTypes = try call_types(m, s.facts, id, k.args)
-            let shape: ?u32 = try p->imported(m, mut log, s.at_origin(x.origin), id, index, typed)
+            let shape: ?u32 = try p->imported(m, s.at_origin(x.origin), id, index, typed)
             p.work->push(
                 ScanFrame.ForeignArgs{ site: id, args: k.args, shape: shape, next: 0, lane: 0 },
             )
@@ -1951,7 +1879,7 @@ fn (p: mut Plan)->expression(
             p.work->push(ScanFrame.Exprs{ run: k.conds, next: 0 })
         }
         checked::ExprKind.Wrap => {
-            try p->wrap(m, mut log, s, c, id, returned)
+            try p->wrap(m, s, c, id, returned)
             p.work->push(ScanFrame.Expr{ expr: k.operand })
         }
         checked::ExprKind.Parse => {
@@ -1963,7 +1891,6 @@ fn (p: mut Plan)->expression(
             }
             let shape: ValueShape = try p.value_shape(
                 m,
-                mut log,
                 checked::ValueType{ source: input.source, mode: input.mode },
             )
             match shape {
@@ -1974,7 +1901,7 @@ fn (p: mut Plan)->expression(
                 }
                 _ => p->gap(s, id, GapReason.DecimalParse)
             }
-            try p->require_owner_disposition(m, mut log, s, operand)
+            try p->require_owner_disposition(m, s, operand)
             p.work->push(ScanFrame.Expr{ expr: k.operand })
         }
         checked::ExprKind.CheckedConvert => {
@@ -1991,7 +1918,7 @@ fn (p: mut Plan)->expression(
         }
         checked::ExprKind.Clone => {
             let operand = checked::OccId{ index: c.next }
-            try p->require_owner_disposition(m, mut log, s, operand)
+            try p->require_owner_disposition(m, s, operand)
             let given: ?checked::ValueRow = rows.value(s.facts, operand)
             let result: ?checked::ValueRow = rows.value(s.facts, id)
             if given == null || result == null {
@@ -1999,11 +1926,10 @@ fn (p: mut Plan)->expression(
             }
             let dest = checked::ValueType{ source: result.source, mode: result.mode }
             let source = checked::ValueType{ source: given.source, mode: given.mode }
-            let op: ClonePlan = try p->clone_plan(m, mut log, dest.source)
+            let op: ClonePlan = try p->clone_plan(m, dest.source)
             if (
                 !try p.clone_admits(
                     m,
-                    mut log,
                     op,
                     dest,
                     source,
@@ -2024,37 +1950,36 @@ fn (p: mut Plan)->expression(
             p->push_pair(k.ptr, k.count)
         }
         checked::ExprKind.PtrOf => {
-            try p->pointer_of(m, mut log, s, c, id)
+            try p->pointer_of(m, s, c, id)
             p.work->push(ScanFrame.Expr{ expr: k.operand })
         }
         checked::ExprKind.AsVoid => {
-            try p->pointer_read(m, mut log, s, c, id, k)
+            try p->pointer_read(m, s, c, id, k)
             p.work->push(ScanFrame.Expr{ expr: k.operand })
         }
         checked::ExprKind.PtrReadString => {
-            try p->pointer_read(m, mut log, s, c, id, k)
+            try p->pointer_read(m, s, c, id, k)
             p.work->push(ScanFrame.Expr{ expr: k.operand })
         }
         checked::ExprKind.PtrReadBytes => {
-            try p->pointer_read(m, mut log, s, c, id, k)
+            try p->pointer_read(m, s, c, id, k)
             p->push_pair(k.ptr, k.count)
         }
         checked::ExprKind.Hash => {
             let operand = checked::OccId{ index: c.next }
-            try p->require_owner_disposition(m, mut log, s, operand)
+            try p->require_owner_disposition(m, s, operand)
             let row: ?checked::ValueRow = rows.value(s.facts, operand)
             if row == null {
                 return p.bad()
             }
             let ty = checked::ValueType{ source: row.source, mode: row.mode }
-            let recipe: KeyPlan = try p->key_plan(m, mut log, KeyOp.Hash, ty.source)
+            let recipe: KeyPlan = try p->key_plan(m, KeyOp.Hash, ty.source)
             match recipe {
                 KeyPlan.Missing => p->gap(s, id, GapReason.HashOperandType)
                 _ => {
                     if (
                         !try p.key_admits(
                             m,
-                            mut log,
                             recipe,
                             ty,
                             rows.temporary_home(s.facts, operand) != null,
@@ -2068,7 +1993,7 @@ fn (p: mut Plan)->expression(
         }
         checked::ExprKind.Interp => try p->interpolation(m, s, c, id, k.out, k.pieces)
         checked::ExprKind.Format => {
-            try p->format_call(m, mut log, s, c, id)
+            try p->format_call(m, s, c, id)
             p.work->push(ScanFrame.Expr{ expr: k.out })
             p.work->push(ScanFrame.Expr{ expr: k.value })
         }
@@ -2086,7 +2011,6 @@ fn (p: mut Plan)->expression(
         checked::ExprKind.Dyn => {
             try p->witness_pair(
                 m,
-                mut log,
                 s,
                 id,
                 checked::OccId{ index: c.next },
@@ -2097,7 +2021,7 @@ fn (p: mut Plan)->expression(
             p.work->push(ScanFrame.Expr{ expr: k.operand })
         }
         checked::ExprKind.Upcast => {
-            try p->witness_upcast(m, mut log, s, id, checked::OccId{ index: c.next })
+            try p->witness_upcast(m, s, id, checked::OccId{ index: c.next })
             p.work->push(ScanFrame.Expr{ expr: k.operand })
         }
         checked::ExprKind.Fail => p.work->push(ScanFrame.Expr{ expr: k.operand })
@@ -2107,11 +2031,11 @@ fn (p: mut Plan)->expression(
             p.work->push(ScanFrame.Expr{ expr: k.optional })
         }
         checked::ExprKind.StructLit => {
-            try p->literal_fields(m, mut log, s, id, null)
+            try p->literal_fields(m, s, id, null)
             p.work->push(ScanFrame.Exprs{ run: k.fields, next: 0 })
         }
         checked::ExprKind.Variant => {
-            try p->literal_fields(m, mut log, s, id, k.index)
+            try p->literal_fields(m, s, id, k.index)
             p.work->push(ScanFrame.Exprs{ run: k.fields, next: 0 })
         }
         checked::ExprKind.Try => {
@@ -2124,7 +2048,7 @@ fn (p: mut Plan)->expression(
                     return p.bad()
                 }
                 let error = checked::ValueType{ source: input.source.union_error(), .. }
-                if !try p->require_display(m, mut log, error, true) {
+                if !try p->require_display(m, error, true) {
                     p->gap(s, id, GapReason.TestErrorDisplay)
                 }
             }
@@ -2132,7 +2056,7 @@ fn (p: mut Plan)->expression(
         }
         checked::ExprKind.ArrayLit => {
             if x.constant_array {
-                try p->constant_array(m, mut log, s, id, at, k.items)
+                try p->constant_array(m, s, id, at, k.items)
             } else {
                 let value: ?checked::ValueRow = rows.value(s.facts, id)
                 if value == null {
@@ -2140,7 +2064,6 @@ fn (p: mut Plan)->expression(
                 }
                 if try p.needs_drop(
                     m,
-                    mut log,
                     checked::ValueType{ source: value.source, mode: value.mode },
                 ) {
                     p.work->push(ScanFrame.ArrayEnd{ outer: p.owning_items })
@@ -2150,7 +2073,7 @@ fn (p: mut Plan)->expression(
             }
         }
         checked::ExprKind.BorrowedItems => {
-            try p->borrowed_items(m, mut log, s, c, id, k.items.count)
+            try p->borrowed_items(m, s, c, id, k.items.count)
             p.work->push(ScanFrame.Exprs{ run: k.items, next: 0 })
         }
         checked::ExprKind.OwnItems => {
@@ -2159,11 +2082,7 @@ fn (p: mut Plan)->expression(
                 return p.bad()
             }
             if (
-                try p.run_layout(
-                    m,
-                    mut log,
-                    checked::ValueType{ source: source.source, mode: source.mode },
-                )
+                try p.run_layout(m, checked::ValueType{ source: source.source, mode: source.mode })
                 == null
             ) {
                 p->gap(s, id, GapReason.ItemTransferRun)
@@ -2171,11 +2090,11 @@ fn (p: mut Plan)->expression(
             p.work->push(ScanFrame.Expr{ expr: k.operand })
         }
         checked::ExprKind.ArrayFilled => {
-            try p->array_fill(m, mut log, s, c, id)
+            try p->array_fill(m, s, c, id)
             p.work->push(ScanFrame.Expr{ expr: k.value })
         }
         checked::ExprKind.ListIndex => {
-            try p->run_operand(m, mut log, s, c, id, RunUse.Index)
+            try p->run_operand(m, s, c, id, RunUse.Index)
             p.work->push(ScanFrame.Expr{ expr: k.at.index })
             p.work->push(ScanFrame.Expr{ expr: k.object })
         }
@@ -2185,41 +2104,41 @@ fn (p: mut Plan)->expression(
                 return p.bad()
             }
             let input = checked::ValueType{ source: operand.source, mode: operand.mode }
-            if !try p.byte_list(m, mut log, input.source) || !try p.needs_drop(m, mut log, input) {
+            if !try p.byte_list(m, input.source) || !try p.needs_drop(m, input) {
                 p->gap(s, id, GapReason.ByteListOwnerTransfer)
             }
             // The list's allocation is transferred to the string. Only the
             // new owner needs a disposition here.
-            try p->require_owner_disposition(m, mut log, s, id)
+            try p->require_owner_disposition(m, s, id)
             p.work->push(ScanFrame.Expr{ expr: k.operand })
         }
         checked::ExprKind.StrLen => {
-            try p->run_operand(m, mut log, s, c, id, RunUse.Length)
+            try p->run_operand(m, s, c, id, RunUse.Length)
             p.work->push(ScanFrame.Expr{ expr: k.operand })
         }
         checked::ExprKind.StrSlice => {
-            try p->run_operand(m, mut log, s, c, id, RunUse.Slice)
+            try p->run_operand(m, s, c, id, RunUse.Slice)
             p->push_slicing(k.slice)
         }
         checked::ExprKind.ListSlice => {
-            try p->run_operand(m, mut log, s, c, id, RunUse.Slice)
+            try p->run_operand(m, s, c, id, RunUse.Slice)
             p->push_slicing(k.slice)
         }
         checked::ExprKind.AsSlice => {
-            try p->run_operand(m, mut log, s, c, id, RunUse.View)
+            try p->run_operand(m, s, c, id, RunUse.View)
             p.work->push(ScanFrame.Expr{ expr: k.operand })
         }
         checked::ExprKind.StrBytes => {
             p->text_bytes(s, id)
-            try p->run_operand(m, mut log, s, c, id, RunUse.View)
+            try p->run_operand(m, s, c, id, RunUse.View)
             p.work->push(ScanFrame.Expr{ expr: k.operand })
         }
         checked::ExprKind.BytesStr => {
-            try p->run_operand(m, mut log, s, c, id, RunUse.View)
+            try p->run_operand(m, s, c, id, RunUse.View)
             p.work->push(ScanFrame.Expr{ expr: k.operand })
         }
         checked::ExprKind.ArraySlice => {
-            try p->run_operand(m, mut log, s, c, id, RunUse.ArrayView)
+            try p->run_operand(m, s, c, id, RunUse.ArrayView)
             p.work->push(ScanFrame.Expr{ expr: k.operand })
         }
         checked::ExprKind.Ref => {
@@ -2227,7 +2146,7 @@ fn (p: mut Plan)->expression(
             p->push_steps(m, k.path)
         }
         checked::ExprKind.ErrorOf => {
-            try p->error_projection(m, mut log, s, c, id)
+            try p->error_projection(m, s, c, id)
             p.work->push(ScanFrame.Expr{ expr: k.operand })
         }
         _ => return p.unported(PlanForm.Expression)
@@ -2239,7 +2158,6 @@ fn (p: mut Plan)->expression(
 // subtree to find the second operand without advancing the walk.
 fn (p: Plan).bound_place(
     m: checked::Module,
-    log: mut checked::ReadBatch,
     s: Scanned,
     cursor: ScanCursor,
     id: checked::OccId,
@@ -2252,7 +2170,7 @@ fn (p: Plan).bound_place(
         return false
     }
     let address = checked::ValueType{ source: base.source, mode: base.mode }
-    if try p.value_layout(m, mut log, address) != ValueLayout.Address {
+    if try p.value_layout(m, address) != ValueLayout.Address {
         return false
     }
     try p.finish(s, mut ahead, first)
@@ -2264,7 +2182,7 @@ fn (p: Plan).bound_place(
     }
     let from = checked::ValueType{ source: result.source, mode: result.mode }
     let to = checked::ValueType{ source: forwarded.source, mode: forwarded.mode }
-    return try p.value_layout(m, mut log, from) != null && try p.same_repr(m, mut log, from, to)
+    return try p.value_layout(m, from) != null && try p.same_repr(m, from, to)
 }
 
 // Two operands, in order.
@@ -2353,7 +2271,6 @@ fn written_back(rows: checked::FactRows, facts: checked::Facts, id: checked::Occ
 // binding's cell or a pending owner's home.
 fn (p: mut Plan)->error_projection(
     m: checked::Module,
-    log: mut checked::ReadBatch,
     s: Scanned,
     c: ScanCursor,
     id: checked::OccId,
@@ -2365,7 +2282,6 @@ fn (p: mut Plan)->error_projection(
     }
     let out: ?ValueLayout = try p.value_layout(
         m,
-        mut log,
         checked::ValueType{ source: fact.source, mode: fact.mode },
     )
     if out == null || out != ValueLayout.NullableAddress {
@@ -2394,7 +2310,6 @@ fn (p: mut Plan)->error_projection(
 // `?x` of a place is injected from its backing; a copy has none.
 fn (p: mut Plan)->wrap(
     m: checked::Module,
-    log: mut checked::ReadBatch,
     s: Scanned,
     c: ScanCursor,
     id: checked::OccId,
@@ -2411,7 +2326,6 @@ fn (p: mut Plan)->wrap(
     }
     let output: ?ValueLayout = try p.value_layout(
         m,
-        mut log,
         checked::ValueType{ source: fact.source, mode: fact.mode },
     )
     if output == null || output != ValueLayout.NullableAddress {
@@ -2419,7 +2333,6 @@ fn (p: mut Plan)->wrap(
     }
     let given: ?ValueLayout = try p.value_layout(
         m,
-        mut log,
         checked::ValueType{ source: operand.source, mode: operand.mode },
     )
     if given == null || given != ValueLayout.Address {
@@ -2430,7 +2343,6 @@ fn (p: mut Plan)->wrap(
 // A literal borrowed in place can't hold a field through a box.
 fn (p: mut Plan)->literal_fields(
     m: checked::Module,
-    log: mut checked::ReadBatch,
     s: Scanned,
     id: checked::OccId,
     variant: ?u32,
@@ -2441,7 +2353,6 @@ fn (p: mut Plan)->literal_fields(
     }
     let l: ?ValueLayout = try p.value_layout(
         m,
-        mut log,
         checked::ValueType{ source: fact.source, mode: fact.mode },
     )
     if l == null || l != ValueLayout.Address {
@@ -2451,7 +2362,7 @@ fn (p: mut Plan)->literal_fields(
     if named == null {
         return p.bad()
     }
-    let decl: checked::TypeDecl = try p.type_row(m, mut log, named)
+    let decl: checked::TypeDecl = try p.type_row(m, named)
     let fields: checked::Run<checked::Field>
     if variant != null {
         let arms: ?checked::Run<checked::Variant> = decl.variants
@@ -2510,7 +2421,6 @@ fn binary(op: ast::BinOp, lane: ?Lane) bool {
 // key, a written order's entry, and the owners its operands make.
 fn (p: mut Plan)->binary_operator(
     m: checked::Module,
-    log: mut checked::ReadBatch,
     s: Scanned,
     c: ScanCursor,
     id: checked::OccId,
@@ -2534,7 +2444,6 @@ fn (p: mut Plan)->binary_operator(
     // the stored one.
     let lane: ?Lane = try p.lane_at_turn(
         m,
-        mut log,
         checked::ValueType{ source: lhs.source, mode: lhs.mode },
     )
     if !binary(op, lane) {
@@ -2547,22 +2456,22 @@ fn (p: mut Plan)->binary_operator(
         null_test = null
     }
     let rhs_id = checked::OccId{ index: lhs_row.end }
-    let left: Turn = try p.operand_at_turn(m, mut log, s, lhs_id)
-    let right: Turn = try p.operand_at_turn(m, mut log, s, rhs_id)
+    let left: Turn = try p.operand_at_turn(m, s, lhs_id)
+    let right: Turn = try p.operand_at_turn(m, s, rhs_id)
     let string_order: bool = (
         order_op(op) && left.type.source == checked::STRING && string_view(left.type)
     )
-    let order: ?u32 = try p.written_order(m, mut log, op, left.type)
+    let order: ?u32 = try p.written_order(m, op, left.type)
     if equality && null_test == null {
         let l: checked::ValueType = payload_of(left.type)
         let r: checked::ValueType = payload_of(right.type)
-        let recipe: KeyPlan = try p->key_plan(m, mut log, KeyOp.Equal, l.source)
+        let recipe: KeyPlan = try p->key_plan(m, KeyOp.Equal, l.source)
         match recipe {
             KeyPlan.Missing => p->gap(s, id, GapReason.EqualityOperandType)
             _ => {
                 if (
-                    !try p.key_admits(m, mut log, recipe, l, left.semantic_home)
-                    || !try p.key_admits(m, mut log, recipe, r, right.semantic_home)
+                    !try p.key_admits(m, recipe, l, left.semantic_home)
+                    || !try p.key_admits(m, recipe, r, right.semantic_home)
                 ) {
                     p->gap(s, id, GapReason.EqualityOperandLayout)
                 }
@@ -2570,9 +2479,9 @@ fn (p: mut Plan)->binary_operator(
         }
     } else if order != null {
         p->request(order)
-        try p->require_owner_disposition(m, mut log, s, lhs_id)
-        try p->require_owner_disposition(m, mut log, s, rhs_id)
-        let f: checked::Function = try p.function_row(m, mut log, order)
+        try p->require_owner_disposition(m, s, lhs_id)
+        try p->require_owner_disposition(m, s, rhs_id)
+        let f: checked::Function = try p.function_row(m, order)
         let at: ?checked::FactsId = m.bodies.body(f.body).facts
         if at != null {
             let callee: checked::Facts = rows.facts(at)
@@ -2595,7 +2504,6 @@ fn (p: mut Plan)->binary_operator(
                 if (
                     !try p.read_argument_covered(
                         m,
-                        mut log,
                         checked::ValueType{ source: formal.source, mode: formal.mode },
                         operand.type,
                         operand.semantic_home,
@@ -2609,10 +2517,10 @@ fn (p: mut Plan)->binary_operator(
         p->gap(s, id, GapReason.BinaryOperandLayout)
     }
     if null_test != null {
-        try p->require_owner_disposition(m, mut log, s, null_test.input)
+        try p->require_owner_disposition(m, s, null_test.input)
     } else if equality || string_order {
-        try p->require_owner_disposition(m, mut log, s, lhs_id)
-        try p->require_owner_disposition(m, mut log, s, rhs_id)
+        try p->require_owner_disposition(m, s, lhs_id)
+        try p->require_owner_disposition(m, s, rhs_id)
     }
 }
 
@@ -2637,7 +2545,6 @@ struct Turn {
 
 fn (p: Plan).operand_at_turn(
     m: checked::Module,
-    log: mut checked::ReadBatch,
     s: Scanned,
     operand: checked::OccId,
 ) Turn!PlanFault {
@@ -2647,10 +2554,10 @@ fn (p: Plan).operand_at_turn(
         return p.bad()
     }
     let ty = checked::ValueType{ source: fact.source, mode: fact.mode }
-    let taken: checked::ValueType = try p.type_at_turn(m, mut log, ty)
+    let taken: checked::ValueType = try p.type_at_turn(m, ty)
     let object: bool
     if taken.source != ty.source || taken.mode != ty.mode {
-        let l: ?ValueLayout = try p.value_layout(m, mut log, taken)
+        let l: ?ValueLayout = try p.value_layout(m, taken)
         object = l != null && l.is_home()
     } else {
         object = false
@@ -2664,7 +2571,6 @@ fn (p: Plan).operand_at_turn(
 // The written `<` an order on `ty` calls.
 fn (p: Plan).written_order(
     m: checked::Module,
-    log: mut checked::ReadBatch,
     op: ast::BinOp,
     ty: checked::ValueType,
 ) ?u32!PlanFault {
@@ -2675,26 +2581,25 @@ fn (p: Plan).written_order(
     if named == null {
         return null
     }
-    return (try p.type_row(m, mut log, named)).lt
+    return (try p.type_row(m, named)).lt
 }
 
 // Whether a read-only formal takes the operand as it is read: an
 // addressed formal its storage, any other its installed value.
 fn (p: Plan).read_argument_covered(
     m: checked::Module,
-    log: mut checked::ReadBatch,
     formal: checked::ValueType,
     input: checked::ValueType,
     semantic_home: bool,
 ) bool!PlanFault {
-    let dest: ?ValueLayout = try p.value_layout(m, mut log, formal)
+    let dest: ?ValueLayout = try p.value_layout(m, formal)
     if dest == null {
         return false
     }
     if dest != ValueLayout.Address {
-        return try p.installs(m, mut log, formal, input)
+        return try p.installs(m, formal, input)
     }
-    if try p.same_repr(m, mut log, formal, input) {
+    if try p.same_repr(m, formal, input) {
         return true
     }
     return semantic_home && input.source == formal.source && input.mode == checked::Mode.Value

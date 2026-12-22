@@ -1,24 +1,14 @@
 import std::testing
 import kova_selfhost::checked
-import kova_selfhost::checker
 import kova_selfhost::image
 import kova_selfhost::std_assets
 
-// A one-function image whose body nests `nesting` blocks and `anons`
+// A one-function module whose body nests `nesting` blocks and `anons`
 // anonymous functions, each inside the one before. Its facts have a
 // root and one binding occurrence with a value, a cleanup point at the root
 // and one type edit. The function row names the facts (object 0), which
 // name their template (object 1).
-fn sample(nesting: u32, anons: u32) CheckedImage!checked::FactError {
-    return try sample_with_signature(nesting, anons, checked::TYPE_U64, checked::Convention.Kova)
-}
-
-fn sample_with_signature(
-    nesting: u32,
-    anons: u32,
-    source: checked::Type,
-    convention: checked::Convention,
-) CheckedImage!checked::FactError {
+fn sample(nesting: u32, anons: u32) checked::Module!checked::FactError {
     var m = checked::Module.new()
     m.image = checked::Image{
         std_link: checked::Run<checked::Text>{ .. },
@@ -47,7 +37,7 @@ fn sample_with_signature(
     )
     m.bodies->fact_rows()->push_value(
         checked::ValueRow{
-            source: source,
+            source: checked::TYPE_U64,
             place: checked::PlaceId{ index: 0 },
             backing: checked::Backing.Place,
             ..
@@ -66,7 +56,7 @@ fn sample_with_signature(
     let signature = checked::Signature{
         formals: checked::Range{ start: 0, len: 0 },
         result: checked::ValueType{ source: checked::VOID, .. },
-        convention: convention,
+        convention: checked::Convention.Kova,
         ..
     }
     try m.bodies->fact_rows()->publish_template(slot, from, 1, signature)
@@ -131,193 +121,140 @@ fn sample_with_signature(
     m->add_function(
         checked::Function{ name: name, file: file, params: 0, ret: null, body: body, .. },
     )
-    var passed = List<String>.new()
-    for _ in 0..<4 {
-        // An empty section: no rows.
-        passed->push(String.over([0, 0, 0, 0]).clone())
-    }
-    return CheckedImage{ module: own m, passed: own passed }
+    return m
 }
 
-// The object region starts after the magic, the directory and its length.
-fn region(bytes: []u8) usize {
-    return 4 + 4 + usize(read(bytes, 4, 4)) + 4
+// The module's function as the declarations image stores it: its stub row and
+// the objects that row names. Object 0 is its facts, object 1 their template.
+struct Stored {
+    stub: List<u8>,
+    objects: List<u8>,
+    offsets: List<u32>,
 }
 
-fn object_at(bytes: []u8, ordinal: usize) usize {
-    return region(bytes) + usize(read(bytes, 8 + 4 * ordinal, 4))
+fn stored(m: checked::Module) Stored {
+    var w = Writer{ .. }
+    w->function(m, m.function_rows()[0])
+    let stub: List<u8> = w->close_row(m)
+    return Stored{ stub: own stub, objects: own w.objects, offsets: own w.offsets }
 }
 
-fn object_size(bytes: String, ordinal: usize) usize {
-    let b: []u8 = bytes
-    return usize(read(b, object_at(b, ordinal), 4))
+fn (s: Stored).load(m: mut checked::Module) PrefixRead!WireError {
+    return try read_prefix_function(mut m, s.objects, s.stub, [0], [])
 }
 
-// `bytes` with the word at `at` in object `ordinal`'s fields set to `value`,
-// the object's check redone as the recorder does, so only the reader's
-// validation of the fields can refuse it.
-fn patched(bytes: String, ordinal: usize, k: ObjectKind, at: usize, value: u32) String {
-    let b: []u8 = bytes
-    let start: usize = object_at(b, ordinal)
-    let offset: usize = start - region(b)
-    let size = usize(read(b, start, 4))
-    var out = List<u8>.new()
-    out->append(b)
+// The word at `at` in object `ordinal`'s fields set to `value`, the object's
+// check redone, so only the reader's validation of the fields can refuse it.
+fn (s: mut Stored)->patch(ordinal: usize, k: ObjectKind, at: usize, value: u32) {
+    let start = usize(s.offsets[ordinal])
+    let size = usize(read(s.objects, start, 4))
     let fields: usize = start + 12
-    let raw: [4]u8 = u32.to_little_endian(value)
-    for i in 0..<4 {
-        out[fields + at + i] = raw[i]
+    s.objects[(fields + at)..<(fields + at + 4)] = u32.to_little_endian(value)
+    let sum: u64 = image::wyhash(k.key() ^ u64(start), s.objects[fields..<(fields + size)])
+    s.objects[(start + 4)..<(start + 12)] = u64.to_little_endian(sum)
+}
+
+fn (s: Stored).expect_refused() {
+    var m = checked::Module.new()
+    testing::expect(s.load(mut m).error == WireError.BadFixture)
+}
+
+fn expect_patch_refused(ordinal: usize, k: ObjectKind, at: usize, value: u32) !checked::FactError {
+    var s: Stored = stored(try sample(0, 0))
+    s->patch(ordinal, k, at, value)
+    s.expect_refused()
+}
+
+fn expect_round_trip(m: checked::Module) {
+    let first: Stored = stored(m)
+    var decoded = checked::Module.new()
+    let row: PrefixRead!WireError = first.load(mut decoded)
+    if row.error != null {
+        panic("a written row is refused")
     }
-    let sum: [8]u8 = u64.to_little_endian(
-        image::wyhash(k.key() ^ u64(offset), out[fields..<(fields + size)]),
+    decoded->add_function(row.function)
+    let again: Stored = stored(decoded)
+    testing::expect(again.stub == first.stub && again.objects == first.objects)
+}
+
+fn sample_fragment(scope: String, line: u8) image::Packet<image::Image>!image::WireError {
+    var p = image::Packet<image::Image>.new(image::Image.new())
+    let code: image::Span = try p->append_bytes([0, 1, 2, 3])
+    let pc: image::Span = try p->append_bytes([line])
+    let def = image::Definition{
+        name: try p->name("kova", "caller"),
+        range: image::Range{ section: 0, size: 4, .. },
+    }
+    let callee: image::Name = try p->name(scope, "callee")
+    let row: u32 = try p.rows->append_fragment(
+        [
+            image::Section{ permissions: image::Permissions.Code, bytes: code, .. },
+            image::Section{
+                permissions: image::Permissions.ReadOnly,
+                bytes: pc,
+                pc_table: true,
+                ..
+            },
+        ],
+        [
+            image::Symbol{ linkage: image::Linkage.Global{ definition: def }, .. },
+            image::Symbol{ linkage: image::Linkage.Imported{ name: callee }, .. },
+        ],
+        [image::Fixup{ section: 0, offset: 0, symbol: 1, kind: 1, addend: -4 }],
+        [],
+        false,
     )
-    for i in 0..<8 {
-        out[start + 4 + i] = sum[i]
-    }
-    return String.from(own out)
+    testing::expect(row == 0)
+    return p
 }
 
-fn expect_refused(bytes: own String) {
-    let outcome: CheckedImage!WireError = read_checked_image(own bytes)
-    testing::expect(outcome.error == WireError.BadFixture)
+test "a written function reads back and writes the same bytes" {
+    expect_round_trip(try sample(3, 2))
 }
 
-test "a written checked image reads back and writes the same bytes" {
-    let image: CheckedImage = try sample(3, 2)
-    let bytes: String = image.write()
-    let again: CheckedImage = try read_checked_image(bytes.clone())
-    testing::expect(again.write() == bytes)
-    testing::expect(again.module.function_rows().len() == 1)
-}
-
-test "a template row outside its template refuses the file" {
-    let bytes: String = (try sample(0, 0)).write()
+test "a template row outside its template is refused" {
     // The second occurrence's parent: after the count and one 13-byte row.
-    expect_refused(patched(bytes, 1, ObjectKind.Template, 4 + 13, 5))
+    try expect_patch_refused(1, ObjectKind.Template, 4 + 13, 5)
     // An occurrence count past the bytes that remain.
-    expect_refused(patched(bytes, 1, ObjectKind.Template, 0, 0xffffffff))
+    try expect_patch_refused(1, ObjectKind.Template, 0, 0xffffffff)
 }
 
-test "a cleanup index that disagrees with its points refuses the file" {
-    let bytes: String = (try sample(0, 0)).write()
+test "a cleanup index that disagrees with its points is refused" {
+    var s: Stored = stored(try sample(0, 0))
     // The template ends with three point starts and empty tails and actions.
-    let size: usize = object_size(bytes, 1)
-    expect_refused(patched(bytes, 1, ObjectKind.Template, size - 16, 0))
+    let size = usize(read(s.objects, usize(s.offsets[1]), 4))
+    s->patch(1, ObjectKind.Template, size - 16, 0)
+    s.expect_refused()
 }
 
-test "an overlay past its template's values refuses the file" {
-    let bytes: String = (try sample(0, 0)).write()
+test "an overlay past its template's values is refused" {
     // The type edit's value: after the template reference and the count.
-    expect_refused(patched(bytes, 0, ObjectKind.Facts, 8, 1))
+    try expect_patch_refused(0, ObjectKind.Facts, 8, 1)
 }
 
-test "a reference outside the directory or to another kind refuses the file" {
-    let bytes: String = (try sample(0, 0)).write()
-    expect_refused(patched(bytes, 0, ObjectKind.Facts, 0, 99))
+test "a reference outside the objects or to another kind is refused" {
+    try expect_patch_refused(0, ObjectKind.Facts, 0, 0xffff)
     // The facts object itself, named as their template.
-    expect_refused(patched(bytes, 0, ObjectKind.Facts, 0, 0))
+    var s: Stored = stored(try sample(0, 0))
+    s->patch(0, ObjectKind.Facts, 0, s.offsets[0])
+    s.expect_refused()
 }
 
-test "statement lists nested past the format's depth refuse the file" {
+test "statement lists nested past the format's depth are refused" {
     // The body's own list and one inside each block.
-    let deepest: CheckedImage = try sample(MAX_DEPTH - 1, 0)
-    testing::expect(read_checked_image(deepest.write()).error == null)
-    expect_refused((try sample(MAX_DEPTH, 0)).write())
+    expect_round_trip(try sample(MAX_DEPTH - 1, 0))
+    stored(try sample(MAX_DEPTH, 0)).expect_refused()
 }
 
-test "anonymous bodies nested past the format's depth refuse the file" {
-    // Each anonymous body, and the innermost one's statement list.
-    let deepest: CheckedImage = try sample(0, MAX_DEPTH - 1)
-    testing::expect(read_checked_image(deepest.write()).error == null)
-    expect_refused((try sample(0, MAX_DEPTH)).write())
-}
-
-test "a cached body checks its template values before traversing objects" {
-    var image: CheckedImage = try sample_with_signature(
-        0,
-        0,
-        checked::Type.of_named(1),
-        checked::Convention.Kova,
-    )
-    let id: checked::BodyId = image.module.function_rows()[0].body
-    var w = Writer{ declared: 1, .. }
-    w->body(image.module, id)
-    testing::expect(w.outside && w.objects.len() == 0)
-    let codec = CheckedDump.disabled()
-    testing::expect(codec.encode_checked(image.module, id, 1) == null)
-    let encoded: ?List<u8> = codec.encode_checked(image.module, id, 2)
-    if encoded == null {
-        panic("refused an in-range type")
-    }
-    let before: checked::BodyMark = image.module.bodies.extent()
-    testing::expect(
-        codec.restore_checked(mut image.module.bodies, String.over(encoded).clone(), 1) == null,
-    )
-    testing::expect(image.module.bodies.extent() == before)
-}
-
-test "a cached body still rejects references discovered only in its template signature" {
-    let conventions: [_]checked::Convention = [
-        checked::Convention.Indirect{ type: checked::Type.of_named(1) },
-        checked::Convention.Foreign{ type: checked::ExportFnId{ index: 0 } },
-    ]
-    for convention in conventions {
-        let image: CheckedImage = try sample_with_signature(0, 0, checked::BOOL, convention)
-        let id: checked::BodyId = image.module.function_rows()[0].body
-        var w = Writer{ declared: 1, .. }
-        w->body(image.module, id)
-        testing::expect(!w.outside)
-        w->drain(image.module)
-        testing::expect(w.outside)
-        testing::expect(CheckedDump.disabled().encode_checked(image.module, id, 1) == null)
-    }
-}
-
-test "a cached body refuses named formatting widths even though they live in the body arena" {
-    var w = Writer{ declared: 1, .. }
-    w->maybe_spec_name(checked::SpecNameId{ index: 0 })
-    testing::expect(w.outside && w.queue.len() == 0)
-}
-
-test "a cached body rebases its objects and rolls back a damaged template" {
-    var image: CheckedImage = try sample(3, 2)
-    let codec = CheckedDump.disabled()
-    let id: checked::BodyId = image.module.function_rows()[0].body
-    let encoded: ?List<u8> = codec.encode_checked(image.module, id, 0)
-    if encoded == null {
-        panic("refused a closed body")
-    }
-    let before: checked::BodyMark = image.module.bodies.extent()
-    // Damage inside the stream, then truncate the final template with a valid
-    // check so that failure must unwind the already restored rows.
-    var broken = List<u8>.from(encoded[0..])
-    broken[4] ^= 1
-    testing::expect(
-        codec.restore_checked(mut image.module.bodies, String.from(own broken), 0) == null,
-    )
-    var short = List<u8>.from(encoded[..<(encoded.len() - 9)])
-    let sum: u64 = image::wyhash(checker::row_kind("checked.Body"), short[0..])
-    short->append(u64.to_little_endian(sum))
-    let bad = String.from(own short)
-    testing::expect(codec.restore_checked(mut image.module.bodies, own bad, 0) == null)
-    testing::expect(image.module.bodies.extent() == before)
-    let restored: ?checked::BodyId = codec.restore_checked(
-        mut image.module.bodies,
-        String.over(encoded).clone(),
-        0,
-    )
-    if restored == null {
-        panic("lost the body")
-    }
-    testing::expect(restored != id)
-    testing::expect(codec.encode_checked(image.module, restored, 0) == encoded)
+test "anonymous bodies nested past the format's depth are refused" {
+    expect_round_trip(try sample(0, MAX_DEPTH - 1))
+    stored(try sample(0, MAX_DEPTH)).expect_refused()
 }
 
 test "prefix rows address shared checked objects by byte offset, children first" {
-    let original: CheckedImage = try sample(2, 1)
-    let m: checked::Module = original.module
+    let m: checked::Module = try sample(2, 1)
     let f: checked::Function = m.function_rows()[0]
-    var w = Writer{ prefix: true, .. }
+    var w = Writer{ .. }
     w->function(m, f)
     let stub: List<u8> = w->close_row(m)
     let size: usize = w.objects.len()
@@ -332,7 +269,6 @@ test "prefix rows address shared checked objects by byte offset, children first"
 
 test "object keys match the wire type names" {
     testing::expect(ObjectKind.Expr.key() == image::wyhash(0, "checked.Expr"))
-    testing::expect(ObjectKind.Items.key() == image::wyhash(0, "[]*checked.Expr"))
     testing::expect(ObjectKind.Loc.key() == image::wyhash(0, "diag.Loc"))
     testing::expect(ObjectKind.Stmt.key() == image::wyhash(0, "checked.Stmt"))
     testing::expect(ObjectKind.Arm.key() == image::wyhash(0, "checked.VariantArm"))
@@ -343,30 +279,10 @@ test "object keys match the wire type names" {
     testing::expect(ObjectKind.Record.key() == image::wyhash(0, "checked.CRecord"))
     testing::expect(ObjectKind.FnType.key() == image::wyhash(0, "c_header_table.FnType"))
     testing::expect(ObjectKind.ForeignType.key() == image::wyhash(0, "c_header_table.CType"))
-    testing::expect(ObjectKind.Prototype.key() == image::wyhash(0, "c_header_table.Function"))
-    testing::expect(ObjectKind.Source.key() == image::wyhash(0, "diag.Source"))
     testing::expect(ObjectKind.SpecName.key() == image::wyhash(0, "ast.Expr"))
 }
 
-test "body columns keep the full domain across narrow field boundaries" {
-    var w = Writer{ declared: 0, .. }
-    let values: [8]u32 = [0, 191, 192, 15871, 15872, NO_VALUE, NO_VALUE + 1, u32.MAX]
-    for v in values {
-        w->word(v)
-    }
-    w->wide(u64.MAX)
-    var c = Cursor{ declared: 0, .. }
-    for v in values {
-        testing::expect(try c->word(w.out) == v)
-    }
-    let at: usize = c.at
-    testing::expect(try c->wide(w.out) == u64.MAX)
-    try c.done(w.out)
-    c.at = at
-    testing::expect(c->wide(w.out[..<(w.out.len() - 1)]).error == WireError.BadFixture)
-}
-
-test "compact expressions preserve shared items, origins and nondefault intent" {
+test "written expressions preserve shared items, origins and nondefault intent" {
     var m = checked::Module.new()
     let file: checked::Text = m->intern("one.kova")
     let at = checked::Loc{ file: file, line: 191, col: 192, in_std: true }
@@ -404,31 +320,13 @@ test "compact expressions preserve shared items, origins and nondefault intent" 
     let id: checked::BodyId = m.bodies->add_body(
         checked::Body{ locals: checked::Run<checked::Local>{ .. }, stmts: stmts, end: at, .. },
     )
-    let codec = CheckedDump.disabled()
-    let encoded: ?List<u8> = codec.encode_checked(m, id, 0)
-    if encoded == null {
-        panic("refused a closed body")
-    }
-    let restored: ?checked::BodyId = codec.restore_checked(
-        mut m.bodies,
-        String.over(encoded).clone(),
-        0,
-    )
-    if restored == null {
-        panic("lost the body")
-    }
-    testing::expect(codec.encode_checked(m, restored, 0) == encoded)
+    m->add_function(checked::Function{ name: file, file: file, params: 0, ret: null, body: id, .. })
+    expect_round_trip(m)
 }
 
-test "compact scalars reject short and overlong forms and cumulative reservations" {
-    var c = Cursor{ declared: 0, .. }
-    testing::expect(c->word([192]).error == WireError.BadFixture)
-    c.at = 0
-    testing::expect(c->word([192, 1]).error == WireError.BadFixture)
-    c.at = 0
-    testing::expect(c->word([255, 192, 0, 0, 0]).error == WireError.BadFixture)
-    c.at = 0
-    testing::expect(c->count([255, 255, 255, 255, 255], 1).error == WireError.BadFixture)
+test "a count past the row's bytes is refused, also when several share them" {
+    var c = Cursor{ .. }
+    testing::expect(c->count([255, 255, 255, 255, 0], 1).error == WireError.BadFixture)
     try c->reserve_rows([0, 0, 0], 2)
     testing::expect(c->reserve_rows([0, 0, 0], 2).error == WireError.BadFixture)
 }
@@ -442,19 +340,19 @@ test "a written pack hit stops at the checked stub, an operator still needs its 
     if pack == null {
         panic("invalid sample pack")
     }
-    var original: CheckedImage = try sample(2, 1)
-    let identity: checked::Text = original.module->intern("caller")
-    var f: checked::Function = original.module.function_rows()[0]
+    var original: checked::Module = try sample(2, 1)
+    let identity: checked::Text = original->intern("caller")
+    var f: checked::Function = original.function_rows()[0]
     f.identity = identity
-    var w = Writer{ prefix: true, .. }
-    w->function(original.module, f)
-    let stub: List<u8> = w->close_row(original.module)
+    var w = Writer{ .. }
+    w->function(original, f)
+    let stub: List<u8> = w->close_row(original)
     var decoded = checked::Module.new()
     // An empty byte slice cannot decode even the template's presence flag.
     testing::expect(try read_unpacked_function(mut decoded, w.objects, stub, [], [], pack) == null)
     f.declared_operator = true
-    w->function(original.module, f)
-    let op: List<u8> = w->close_row(original.module)
+    w->function(original, f)
+    let op: List<u8> = w->close_row(original)
     testing::expect(
         read_unpacked_function(mut decoded, w.objects, op, [], [], pack).error
         == WireError.BadFixture,

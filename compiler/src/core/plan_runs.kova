@@ -20,16 +20,8 @@ struct RunLayout {
 }
 
 // The run a value of `ty` holds; null where it holds none.
-fn (p: Plan).run_layout(
-    m: checked::Module,
-    log: mut checked::ReadBatch,
-    ty: checked::ValueType,
-) ?RunLayout!PlanFault {
-    if (
-        ty.source.is_optional()
-        || ty.source.is_union()
-        || try p.value_layout(m, mut log, ty) == null
-    ) {
+fn (p: Plan).run_layout(m: checked::Module, ty: checked::ValueType) ?RunLayout!PlanFault {
+    if ty.source.is_optional() || ty.source.is_union() || try p.value_layout(m, ty) == null {
         return null
     }
     if ty.source == checked::STRING {
@@ -44,37 +36,28 @@ fn (p: Plan).run_layout(
     if named == null {
         return null
     }
-    let decl: checked::TypeDecl = try p.type_row(m, mut log, named)
+    let decl: checked::TypeDecl = try p.type_row(m, named)
     let count: ?u64 = decl.array
     if count != null {
         let item = checked::ValueType{ source: m.field_run(decl.fields)[0].type, .. }
-        return RunLayout{
-            item: item,
-            stride: try p.run_stride(m, mut log, item),
-            inline_count: count,
-            ..
-        }
+        return RunLayout{ item: item, stride: try p.run_stride(m, item), inline_count: count, .. }
     }
     let words: ?checked::ListFields = decl.list
-    let list: ?ListShape = try p.list_shape(m, mut log, ty.source)
+    let list: ?ListShape = try p.list_shape(m, ty.source)
     if words == null || list == null {
         return null
     }
     return RunLayout{
         item: list.item,
-        stride: try p.run_stride(m, mut log, list.item),
-        items_offset: try p.member_offset(m, mut log, ty.source, null, words.items),
-        count_offset: try p.member_offset(m, mut log, ty.source, null, words.count),
+        stride: try p.run_stride(m, list.item),
+        items_offset: try p.member_offset(m, ty.source, null, words.items),
+        count_offset: try p.member_offset(m, ty.source, null, words.count),
         ..
     }
 }
 
-fn (p: Plan).run_stride(
-    m: checked::Module,
-    log: mut checked::ReadBatch,
-    item: checked::ValueType,
-) ?u32!PlanFault {
-    let layout: ?ValueLayout = try p.value_layout(m, mut log, item)
+fn (p: Plan).run_stride(m: checked::Module, item: checked::ValueType) ?u32!PlanFault {
+    let layout: ?ValueLayout = try p.value_layout(m, item)
     if layout == null {
         return null
     }
@@ -98,7 +81,6 @@ enum RunUse implements std::Equality {
 // The run expression at `id` reads its operand, the next occurrence.
 fn (p: mut Plan)->run_operand(
     m: checked::Module,
-    log: mut checked::ReadBatch,
     s: Scanned,
     c: ScanCursor,
     id: checked::OccId,
@@ -112,11 +94,10 @@ fn (p: mut Plan)->run_operand(
     }
     // Indexing reads the run in place; it makes no owner.
     if use != RunUse.Index {
-        try p->require_owner_disposition(m, mut log, s, source)
+        try p->require_owner_disposition(m, s, source)
     }
     let run: ?RunLayout = try p.run_layout(
         m,
-        mut log,
         checked::ValueType{ source: operand.source, mode: operand.mode },
     )
     if run == null {
@@ -133,7 +114,6 @@ fn (p: mut Plan)->run_operand(
         }
         let dest: ?RunLayout = try p.run_layout(
             m,
-            mut log,
             checked::ValueType{ source: fact.source, mode: fact.mode },
         )
         if (
@@ -149,7 +129,7 @@ fn (p: mut Plan)->run_operand(
         use == RunUse.ArrayView
         && operand.backing == checked::Backing.Place
         && !inline_place(rows, s.facts, operand.place)
-        && !try p.place_read(m, mut log, s.facts, source, ReadRoute.Run)
+        && !try p.place_read(m, s.facts, source, ReadRoute.Run)
     ) {
         p->gap(s, id, GapReason.InlineArrayBackingProjection)
     }
@@ -182,7 +162,6 @@ fn inline_place(rows: checked::FactRows, facts: checked::Facts, id: checked::Pla
 // as a view of the same items.
 fn (p: mut Plan)->iteration(
     m: checked::Module,
-    log: mut checked::ReadBatch,
     s: Scanned,
     c: ScanCursor,
     id: checked::OccId,
@@ -195,7 +174,6 @@ fn (p: mut Plan)->iteration(
     }
     let run: ?RunLayout = try p.run_layout(
         m,
-        mut log,
         checked::ValueType{ source: operand.source, mode: operand.mode },
     )
     if run == null {
@@ -208,13 +186,7 @@ fn (p: mut Plan)->iteration(
             run.inline_count != null
             && operand.backing == checked::Backing.Place
             && !inline_place(rows, s.facts, operand.place)
-            && !try p.place_read(
-                m,
-                mut log,
-                s.facts,
-                checked::OccId{ index: c.next },
-                ReadRoute.Run,
-            )
+            && !try p.place_read(m, s.facts, checked::OccId{ index: c.next }, ReadRoute.Run)
         ) {
             p->gap(s, id, GapReason.IterationArrayBackingProjection)
         }
@@ -226,7 +198,6 @@ fn (p: mut Plan)->iteration(
             }
             let slice: ?RunLayout = try p.run_layout(
                 m,
-                mut log,
                 checked::ValueType{ source: dest.source, mode: dest.mode },
             )
             if (
@@ -247,7 +218,6 @@ fn (p: mut Plan)->iteration(
 // `[x; n]`: items that own nothing are copies of the seed.
 fn (p: mut Plan)->array_fill(
     m: checked::Module,
-    log: mut checked::ReadBatch,
     s: Scanned,
     c: ScanCursor,
     id: checked::OccId,
@@ -259,14 +229,13 @@ fn (p: mut Plan)->array_fill(
     }
     let run: ?RunLayout = try p.run_layout(
         m,
-        mut log,
         checked::ValueType{ source: fact.source, mode: fact.mode },
     )
     if run == null {
         return
     }
     let seed = checked::OccId{ index: c.next }
-    try p->require_owner_disposition(m, mut log, s, seed)
+    try p->require_owner_disposition(m, s, seed)
     let given: ?checked::ValueRow = rows.value(s.facts, seed)
     if given == null {
         return p.bad()
@@ -274,18 +243,16 @@ fn (p: mut Plan)->array_fill(
     let fills: bool
     if run.item.source.base() == checked::STRING {
         fills = true
-    } else if !try p.needs_drop(m, mut log, run.item) {
+    } else if !try p.needs_drop(m, run.item) {
         fills = try p.installs(
             m,
-            mut log,
             run.item,
             checked::ValueType{ source: given.source, mode: given.mode },
         )
     } else {
-        let op: ClonePlan = try p->clone_plan(m, mut log, run.item.source)
+        let op: ClonePlan = try p->clone_plan(m, run.item.source)
         fills = try p.clone_admits(
             m,
-            mut log,
             op,
             run.item,
             checked::ValueType{ source: given.source, mode: given.mode },
@@ -301,7 +268,6 @@ fn (p: mut Plan)->array_fill(
 // the same stride.
 fn (p: mut Plan)->run_copy(
     m: checked::Module,
-    log: mut checked::ReadBatch,
     s: Scanned,
     site: checked::OccId,
     source: checked::OccId,
@@ -313,16 +279,8 @@ fn (p: mut Plan)->run_copy(
     if a == null || b == null {
         return p.bad()
     }
-    let from: ?RunLayout = try p.run_layout(
-        m,
-        mut log,
-        checked::ValueType{ source: a.source, mode: a.mode },
-    )
-    let to: ?RunLayout = try p.run_layout(
-        m,
-        mut log,
-        checked::ValueType{ source: b.source, mode: b.mode },
-    )
+    let from: ?RunLayout = try p.run_layout(m, checked::ValueType{ source: a.source, mode: a.mode })
+    let to: ?RunLayout = try p.run_layout(m, checked::ValueType{ source: b.source, mode: b.mode })
     if (
         from == null
         || to == null
@@ -337,7 +295,6 @@ fn (p: mut Plan)->run_copy(
 
 fn (p: mut Plan)->borrowed_items(
     m: checked::Module,
-    log: mut checked::ReadBatch,
     s: Scanned,
     start: ScanCursor,
     id: checked::OccId,
@@ -350,15 +307,14 @@ fn (p: mut Plan)->borrowed_items(
     }
     let run: ?RunLayout = try p.run_layout(
         m,
-        mut log,
         checked::ValueType{ source: value.source, mode: value.mode },
     )
     if run == null {
         return
     }
     let view = checked::ValueType{ source: run.item.source, mode: checked::Mode.ReadView }
-    let viewed: ?ValueLayout = try p.value_layout(m, mut log, view)
-    let full: ?ValueLayout = try p.value_layout(m, mut log, run.item)
+    let viewed: ?ValueLayout = try p.value_layout(m, view)
+    let full: ?ValueLayout = try p.value_layout(m, run.item)
     var element: checked::ValueType = run.item
     if (
         viewed != null
@@ -380,14 +336,7 @@ fn (p: mut Plan)->borrowed_items(
         if fact == null {
             return p.bad()
         }
-        if (
-            !try p.installs(
-                m,
-                mut log,
-                element,
-                checked::ValueType{ source: fact.source, mode: fact.mode },
-            )
-        ) {
+        if !try p.installs(m, element, checked::ValueType{ source: fact.source, mode: fact.mode }) {
             p->gap(s, id, GapReason.BorrowedArrayItem)
         }
     }
@@ -398,7 +347,6 @@ fn (p: mut Plan)->borrowed_items(
 // needs a descriptor whose item and backing the call can use.
 fn (p: mut Plan)->item_boundary(
     m: checked::Module,
-    log: mut checked::ReadBatch,
     s: Scanned,
     site: checked::OccId,
     input: checked::OccId,
@@ -412,13 +360,10 @@ fn (p: mut Plan)->item_boundary(
             if row == null {
                 return p.bad()
             }
-            let run: ?ListShape = try p.list_shape(m, mut log, row.source)
+            let run: ?ListShape = try p.list_shape(m, row.source)
             if run == null {
                 p->gap(s, site, GapReason.SnapshotRunSource)
-            } else if (
-                try p.value_layout(m, mut log, run.item) == null
-                || try p.needs_drop(m, mut log, run.item)
-            ) {
+            } else if try p.value_layout(m, run.item) == null || try p.needs_drop(m, run.item) {
                 p->gap(s, site, GapReason.SnapshotRunItem)
             }
         }
@@ -432,22 +377,22 @@ fn (p: mut Plan)->item_boundary(
             if row == null {
                 return p.bad()
             }
-            let run: ?ListShape = try p.list_shape(m, mut log, row.source)
+            let run: ?ListShape = try p.list_shape(m, row.source)
             let named: ?u32 = row.source.named_index()
             if run == null || named == null {
                 p->gap(s, site, GapReason.ListBackingLayout)
                 return
             }
-            let decl: checked::TypeDecl = try p.type_row(m, mut log, named)
+            let decl: checked::TypeDecl = try p.type_row(m, named)
             let words: ?checked::ListFields = decl.list
             if words == null {
                 return p.bad()
             }
             if (
                 decl.fields.count != 4
-                || try p.member_offset(m, mut log, row.source, null, 3)
-                    == try p.member_offset(m, mut log, row.source, null, words.count)
-                || try p.value_layout(m, mut log, run.item) == null
+                || try p.member_offset(m, row.source, null, 3)
+                    == try p.member_offset(m, row.source, null, words.count)
+                || try p.value_layout(m, run.item) == null
             ) {
                 p->gap(s, site, GapReason.ListBackingLayout)
             }
@@ -491,7 +436,6 @@ fn list_backing_owner(
 
 fn (p: mut Plan)->adopt_items(
     m: checked::Module,
-    log: mut checked::ReadBatch,
     s: Scanned,
     id: checked::OccId,
     from: u32,
@@ -504,14 +448,14 @@ fn (p: mut Plan)->adopt_items(
         s.facts,
         checked::BindingId{ index: to },
     )
-    let run: ?ListShape = try p.list_shape(m, mut log, source.source)
-    let list: ?ListShape = try p.list_shape(m, mut log, destination.source)
+    let run: ?ListShape = try p.list_shape(m, source.source)
+    let list: ?ListShape = try p.list_shape(m, destination.source)
     if (
         run == null
         || list == null
         || run.item.source != list.item.source
         || run.item.mode != list.item.mode
-        || try p.value_layout(m, mut log, run.item) == null
+        || try p.value_layout(m, run.item) == null
     ) {
         p->gap(s, id, GapReason.ItemAdoption)
     }

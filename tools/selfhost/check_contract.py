@@ -189,12 +189,12 @@ def check_rows(step, expected, trace, reference, errors=None):
         raise ValueError('expected rows include cache observations')
     warm = step.key == runner.WARM_ARRAY
     if warm:
-        # No recorder gap here, even if the two implementations converge.
         if expected != runner.warm_array_pin('zig'):
             raise ValueError('warm array reference rows changed')
         if not reference:
             expected = runner.warm_array_pin('kova')
-    allow_gap = not reference and not warm
+    # The compiler records no checked bodies: a candidate owes the exit, the streams and the files.
+    allow_gap = not reference
     if allow_gap and not path.exists():
         return 'unported', 'rows', 'candidate lacks checked-body dump'
     data = path.read_bytes()

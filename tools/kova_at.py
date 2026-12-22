@@ -106,9 +106,10 @@ def build_in(tree, sha, out):
     try:
         builder = seed_build.location(pin)
     except ValueError:
-        workflow.install_seed()  # with the compiler's Git dependency
+        workflow.install_seed()  # with the Git dependency an older compiler has
     else:
-        sp.run([sys.executable, '-I', '-S', tree / 'tools/bootstrap/seed.py', 'deps', builder, pin], check=True)
+        if hasattr(seed, 'compiler_deps'):
+            sp.run([sys.executable, '-I', '-S', tree / 'tools/bootstrap/seed.py', 'deps', builder, pin], check=True)
     proof = out / 'proof'
     release_seed.shadow(sha, proof)
     install, binary, source = proof / 'reference', proof / 'C/kova', proof / 'source'

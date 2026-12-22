@@ -38,7 +38,7 @@ Running a swarm of agents exposes three limits that even smarter agents cannot f
 Kova optimises the whole stack (formatter, compiler, test runner, language design etc.) around running a swarm of agent writers on a single machine, each with their own git worktrees and dev loops (edit, build, test):
 
 - **Lightweight native builds**: custom compiler backend and linker, without relying on LLVM.
-- **Incremental builds and tests**: dev builds and tests are cached efficiently, and rerun only when affected by code changes.
+- **Cached builds and tests**: an unchanged program isn't built again, and a passed test reruns only when a change reaches its code.
 - **Tight dev loop, strict release gate**: dev builds format your code and treat errors in unreached code as warnings, so tests still run mid-refactor; `--release` turns the warnings into errors.
 
 All of that, in a complete native language:

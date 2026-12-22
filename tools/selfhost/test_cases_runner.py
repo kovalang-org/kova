@@ -179,8 +179,7 @@ class CheckContract(unittest.TestCase):
                         self.validate()
                     path = self.trace / '1/bodies.tsv'
                     path.unlink()
-                    with self.assertRaisesRegex(ValueError, 'bodies.tsv'):
-                        self.validate()
+                    self.validate()
                     path.write_bytes((vectors.HERE / 'dev_array_init_stack.kova.tsv').read_bytes())
                     with self.assertRaisesRegex(ValueError, 'rows'):
                         self.validate(reference=True)

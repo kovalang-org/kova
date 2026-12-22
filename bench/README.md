@@ -146,8 +146,8 @@ What the other lanes read from the archive is copied into [frozen/oracle](frozen
 
 ## Development compile rows
 
-- **Body cache off:** `build_cost.py` sets `KOVA_CACHE=0` for both cold and edit rows, including `baseline_pair.py` and `targets.py`. These rows compare compile cost without body reuse, even across compilers with different defaults.
-- **Compiler default:** the [build comparison](build_compare/README.md) (`run.py`, `swarm.py`) measures ordinary development builds and tests with the body cache on when `KOVA_CACHE` is unset. Builds to prepare binaries for runtime measurements are not timed as development compile rows.
+- **Caches off:** `build_cost.py` sets `KOVA_CACHE=0` for both cold and edit rows, including `baseline_pair.py` and `targets.py`, so compilers that still had a per-body cache compare by compile cost.
+- **Compiler default:** the [build comparison](build_compare/README.md) (`run.py`, `swarm.py`) measures ordinary development builds and tests with `KOVA_CACHE` unset. Builds to prepare binaries for runtime measurements are not timed as development compile rows.
 
 ## Development route parity
 

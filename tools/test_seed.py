@@ -67,36 +67,13 @@ class Seed(unittest.TestCase):
         self.assertEqual(env['KOVA_SELFHOST_STD_PREFIX'], str(self.root / seed.ASSETS / 'std-prefix.image'))
         self.assertEqual(env['KOVA_SELFHOST_STD_SOURCE'], str(self.root / 'lib/std'))
         self.assertEqual((self.root / seed.ASSETS / 'std.inputs').read_bytes(), bytes(64))
-        self.assertFalse((self.root / 'kit/kstash').exists())
+        self.assertEqual(env['GIT_ALLOW_PROTOCOL'], 'none')
         self.assertEqual(env['CPATH'], f'{self.root}/kit/include')
         self.assertEqual(env['LIBRARY_PATH'], f'{self.root}/kit/lib')
         self.assertEqual(env['CC'], f'cc -L{self.work}/kit/lib')
         self.assertEqual((self.work / 'kit').resolve(), self.root / 'kit')
         self.assertEqual(env['PATH'], f'{self.work}:/usr/bin')
         self.assertEqual((self.work / 'ld').readlink(), Path('/usr/bin/ld.lld'))
-
-    def test_run_is_offline_even_outside_the_source_root(self):
-        source = self.work / 'source'
-        # TMPDIR can be inside a checkout. Expose only the fixture's compiler manifest.
-        is_file = Path.is_file
-
-        def fixture_file(path):
-            if path.match('compiler/kova.toml'):
-                return path == source / 'compiler/kova.toml'
-            return is_file(path)
-
-        self.enterContext(patch.object(Path, 'is_file', fixture_file))
-        for cwd in (self.work, source / 'compiler/cmd/kova'):
-            with (self.subTest(cwd=cwd), patch('sys.argv', ['seed.py', 'run', str(self.root), self.pin, 'doc', '.']),
-                  patch.object(Path, 'cwd', return_value=cwd), patch('subprocess.call') as call,
-                  patch.object(seed, 'compiler_deps') as stage):
-                seed.main()
-                env = call.call_args.kwargs['env']
-                self.assertEqual(env['GIT_ALLOW_PROTOCOL'], 'none')
-                if cwd == self.work:
-                    stage.assert_not_called()
-                else:
-                    stage.assert_called_once_with(source, env)
 
     def test_system_linker_when_lld_is_absent(self):
         manifest = self.root / 'manifest.json'

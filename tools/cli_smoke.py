@@ -11,11 +11,8 @@ import subprocess
 import sys
 
 import check_docs
-from checked_bodies import describe, read, read_all
 import core_check
 import core_graphs
-from incremental.holes import WIRE_TYPES
-import target_cases
 from kova_output import Summary, TestRow, build_output_flags, built_targets, replay_commands, test_report
 from no_core_dumps import no_core_dumps
 
@@ -99,59 +96,6 @@ def measurement_layout(kova, work, env):
     source.write_text('pub export fn answer() u8 {\n    return 17\n}\n')
     library = build(KOVA_INTERNAL_LAYOUT_SEED='oops')
     assert library.returncode == 1 and library.stderr == bad.stderr, library
-
-
-def first_written_type(kova, work, env):
-    # Removing the first spelling of C gives the unchanged later body a new
-    # type-table write. Only main may still replay after the equal-width edit.
-    original = '''struct C {
-    value: u64,
-}
-
-struct D {
-    value: u64,
-}
-
-fn first() u64 {
-    let side: C = C{ value: 1 }
-    return side.value
-}
-
-fn later() u64 {
-    let side: C = C{ value: 3 }
-    return side.value
-}
-
-pub fn main() {
-    if first() + later() != 4 {
-        panic("wrong sum")
-    }
-}
-'''
-    edited = original.replace('side: C = C', 'side: D = D', 1)
-    for action in ('check', 'build'):
-        root = work / f'first-written-{action}'
-        command = [kova, action, '.']
-        if action == 'build':
-            command.append('--out-dir=out')
-
-        def run(text, skipped=0, verified=0, cache='1'):
-            (root / 'src').mkdir(parents=True)
-            (root / 'kova.toml').write_text('name = "tiny"\nversion = "0.1.0"\n')
-            source = root / 'src/main.kova'
-            source.write_text(text)
-            settings = dict(env, KOVA_CACHE=cache, KOVA_CACHE_VERIFY=str(int(verified > 0)),
-                            XDG_CACHE_HOME=str(work / f'marks-{action}'), KOVA_INTERNAL_CACHE_STATS='1')
-            result = subprocess.run(command, cwd=root, env=settings, capture_output=True, timeout=30)
-            assert result.returncode == 0 and source.read_text() == text, result
-            assert f' skipped {skipped} verified {verified} '.encode() in result.stderr, result
-            errors = re.sub(rb'^(?:check summaries|native fragments): .*\n', b'', result.stderr, flags=re.M)
-            product = (root / 'out/tiny').read_bytes() if action == 'build' else None
-            shutil.rmtree(root)
-            return result.stdout, errors, product
-
-        assert run(original) == run(original, skipped=2)
-        assert run(edited, cache='0') == run(edited, verified=1) == run(edited, skipped=1)
 
 
 def standalone_install(kova, work, env):
@@ -277,7 +221,7 @@ def standalone_install(kova, work, env):
     original = prefix.read_bytes()
     damaged = bytearray(original)
     directory = 40 + 16 * len(list((snapshot / 'lib/std').rglob('c.h')))
-    layouts = struct.unpack_from('<I', original, directory + 17 * 4)[0]
+    layouts = struct.unpack_from('<I', original, directory + 15 * 4)[0]
     count = struct.unpack_from('<I', original, layouts)[0]
     start = layouts + 4 * (count + 1)
     for i in range(count):
@@ -290,7 +234,7 @@ def standalone_install(kova, work, env):
     launch(exe, 'verify')
 
 
-def packed_replay(kova, work, env):
+def installed_pack(kova, work, env):
     # Keep the compiler and source path fixed. Change only the private copy
     # of the installed pack, never the compiler's shared runtime directory.
     runtime = work / 'kova-runtime'
@@ -305,7 +249,7 @@ def packed_replay(kova, work, env):
     original = (assets / pack.name).read_bytes()
     pack.write_bytes(original)
     source = work / 'answer.kova'
-    options = dict(env, XDG_CACHE_HOME=str(work / 'cache'), KOVA_INTERNAL_CACHE_STATS='1')
+    options = dict(env, XDG_CACHE_HOME=str(work / 'cache'), KOVA_CACHE='0')
     if 'KOVA_SELFHOST_STD_SNAPSHOT' in env and 'KOVA_SELFHOST_STD_SOURCE' not in env:
         # A launch cannot splice the private copy into the pinned generation,
         # even though its runtime ID and all of its asset bytes match.
@@ -330,7 +274,7 @@ def packed_replay(kova, work, env):
         # Editing the pack in place is only supported in mutable mode.
         options['KOVA_SELFHOST_STD_SOURCE'] = str(assets / 'snapshot/lib/std')
 
-    def build(value, verify=False, cache=True, *, before_main='', suffix='', scale=2):
+    def build(value, scale=2):
         source.write_text(f'''import std
 import std::stdout
 
@@ -346,62 +290,34 @@ fn tick(d: std::Duration) std::Duration {{
     return d + 1ns
 }}
 
-{before_main}fn main(io: std::Io) !std::IoError {{
+fn main(io: std::Io) !std::IoError {{
     try stdout::print("${{tick(twice())}}\\n", io)
 }}
-{suffix}''')
-        settings = dict(options, KOVA_CACHE=str(int(cache)), KOVA_CACHE_VERIFY=str(int(verify)))
+''')
         result = subprocess.run([compiler, 'build', '--out-dir=out', source.name], cwd=work,
-                                env=settings, capture_output=True, timeout=30)
+                                env=options, capture_output=True, timeout=30)
         assert result.returncode == 0, result
         product = work / 'out/answer'
         assert subprocess.check_output([product], timeout=10) == f'{value * scale + 1}ns\n'.encode()
-        stats = re.search(rb'native fragments: probes \d+ early (\d+) verified (\d+)', result.stderr)
-        assert bool(stats) == cache, result
-        return product.read_bytes(), tuple(map(int, stats.groups())) if stats else (0, 0)
+        return product.read_bytes()
 
-    cold, hits = build(21)
-    assert hits == (0, 0)
-    warm, (early, verified) = build(21)
-    # answer, twice (a symbolic call to packed scaled) and main replay.
-    # tick inlines the std operator and must be lowered again.
-    assert warm == cold and early == 3 and not verified
-    assert build(21, verify=True) == (cold, (0, early))
-    edited, _ = build(22, cache=False)
-    assert edited != cold and build(22) == (edited, (early - 1, 0))
-    assert build(22, verify=True) == (edited, (0, early))
-
-    # A new declaration changes the slot dictionary, not the symbolic
-    # fragments. Moving main, in contrast, must refresh its absolute sites.
-    for changes, kept in [({'suffix': '\nfn extra() u8 {\n    return 1\n}\n'}, early),
-                          ({'before_main': '// A new source line.\n'}, early - 1)]:
-        fresh, _ = build(22, cache=False, **changes)
-        assert build(22, verify=True, **changes) == (fresh, (0, kept))
-        assert build(22, **changes) == (fresh, (early, 0))
+    packed = build(22)
 
     # An unused trailing byte keeps every record intact under the same
     # stamp. A hosted stamp instead forces fallback to source.
     pack.write_bytes(original[:32] + (len(original) + 1).to_bytes(4, 'little') + original[36:] + b'\0')
-    assert build(22) == (edited, (0, 0))
-    assert build(22) == (edited, (early, 0))
-    # Change just that byte, keeping the file identity, size and mtime.
-    before = pack.stat()
-    with pack.open('r+b') as f:
-        f.seek(-1, os.SEEK_END)
-        f.write(b'\x01')
-    os.utime(pack, ns=(before.st_atime_ns, before.st_mtime_ns))
-    assert build(22) == (edited, (0, 0))
+    assert build(22) == packed
     pack.unlink()
-    unpacked = build(22, cache=False)
-    assert unpacked[0] != edited
+    unpacked = build(22)
+    assert unpacked != packed
     for invalid in ((runtime / 'std-hosted.pack').read_bytes(), original[:-1]):
         pack.write_bytes(invalid)
-        assert build(22)[0] == unpacked[0]
+        assert build(22) == unpacked
     pack.write_bytes(original)
-    assert build(22) == (edited, (early, 0))
+    assert build(22) == packed
 
     # Same function identity and signature, different live implementation.
-    # Neither the restored pack nor warm native fragments may supply scaled.
+    # The restored pack may not supply scaled.
     live = work / 'std'
     shutil.copytree(options.get('KOVA_SELFHOST_STD_SOURCE', ROOT / 'lib/std'), live)
     duration = live / 'duration.kova'
@@ -409,46 +325,6 @@ fn tick(d: std::Duration) std::Duration {{
     duration.write_text(duration.read_text().replace('f64(d.nanos) * k', 'f64(d.nanos) * (k + 1.0)'))
     options['KOVA_SELFHOST_STD_SOURCE'] = str(live)
     build(22, scale=3)
-
-
-def generated_replay(kova, work, env):
-    # Adding slot_0 forces fresh locals in both generated deserializers.
-    # The executable includes their source locations, not just their behavior.
-    work.mkdir()
-    source = work / 'wire.kova'
-    source.write_text(WIRE_TYPES + '''
-fn main() u8 {
-    let text: String!serde::SerializeError = json::serialize(Page<Line>{ item: Line{ qty: 2 } })
-    if text.error != null {
-        return 1
-    }
-    let page: Page<Line>!serde::DocumentError = json::deserialize<Page<Line>>(own text)
-    if page.error != null {
-        return 2
-    }
-    if page.item.qty != 2 {
-        panic("wrong quantity")
-    }
-    return 0
-}
-''')
-
-    def build(cache, verify=False):
-        settings = dict(env, XDG_CACHE_HOME=str(work / 'cache'), KOVA_INTERNAL_CACHE_STATS='1',
-                        KOVA_CACHE=str(int(cache)), KOVA_CACHE_VERIFY=str(int(verify)))
-        result = subprocess.run([kova, 'build', '--out-dir=out', source.name], cwd=work,
-                                env=settings, capture_output=True, timeout=30)
-        assert result.returncode == 0, result
-        stats = re.search(rb'native fragments: probes \d+ early (\d+) verified (\d+) written (\d+)', result.stderr)
-        assert bool(stats) == cache, result
-        return (work / 'out/wire').read_bytes(), tuple(map(int, stats.groups())) if stats else None
-
-    _, (_, _, written) = build(True)
-    source.write_text(source.read_text() + '\npub fn slot_0() u32 {\n    return 1\n}\n')
-    fresh, _ = build(False)
-    assert written > 2
-    assert build(True) == (fresh, (written - 2, 0, 2))
-    assert build(True, verify=True) == (fresh, (0, written, 0))
 
 
 def test_selection(kova, work, env):
@@ -528,229 +404,15 @@ def acceptance(kova, work):
         native_accept.test_labels(tested.returncode, tested.stdout, tested.stderr, tests)
 
 
-def c_summary_history(kova, work, env):
-    # The first access installs the macro field. The second can replay only
-    # while that installation is unchanged, even at the same field ordinal.
-    (work / 'src').mkdir(parents=True)
-    (work / 'kova.toml').write_text('name = "pairs"\nversion = "0.1.0"\n')
-    header = '''#include <stdint.h>
-typedef struct { int32_t x; int32_t y; } Pair;
-static inline Pair pair(void) { return (Pair){2,3}; }
-#define z x
-#define w y
-'''
-    source = '''import c
-
-fn first(p: c::Pair) i32 {
-    return p.z
-}
-
-fn second(q: c::Pair) i32 {
-    return q.z
-}
-
-#c(never_blocks)
-fn main() {
-    if first(c::pair()) + second(c::pair()) < 0 {
-        panic("bad pair")
-    }
-}
-'''
-    options = dict(env, KOVA_CACHE='1', KOVA_INTERNAL_CACHE_STATS='1')
-
-    def run(field, settings):
-        (work / 'src/main.kova').write_text(source.replace('p.z', f'p.{field}'))
-        result = subprocess.run([kova, 'check', work], env=settings, capture_output=True, text=True, timeout=30)
-        assert result.returncode == 0, (field, result)
-        return result
-
-    def check(field, hits, verified):
-        for verify in (False, True):
-            result = run(field, dict(options, KOVA_CACHE_VERIFY=str(int(verify))))
-            expected = f'skipped 0 verified {verified}' if verify else f'skipped {hits} verified 0'
-            assert expected in result.stderr, (field, verify, result)
-
-    (work / 'c.h').write_text(header)
-    check('z', 0, 1)
-    check('z', 1, 1)
-    check('y', 0, 1)  # second now installs z itself
-    check('w', 0, 0)  # two distinct macros, both readers install fields
-    (work / 'c.h').write_text(header.replace('z x', 'z y'))
-    check('z', 0, 1)
-
-    # A returned record carries its header into a file without import c.
-    # Only second has a key that includes the installation.
-    (work / 'src/reader.kova').write_text('fn read() i32 {\n    return make().z\n}\n')
-    source = source.replace('fn main()', '''fn make() c::Pair {
-    return c::pair()
-}
-
-#c(never_blocks)
-fn main()''').replace(' < 0', ' + read() < 0')
-    check('z', 0, 1)
-    check('z', 1, 1)
-
-    # Let read install z itself, first by removing the earlier uses and
-    # then by checking read before the importing file.
-    def cross_file(field, readers):
-        run(field, dict(env, KOVA_CACHE='0'))
-        check(field, 0, readers)
-        check(field, readers, readers)
-
-    source = source.replace('q.z', 'q.y')
-    cross_file('z', 1)
-    cross_file('y', 2)
-    (work / 'src/reader.kova').rename(work / 'src/early.kova')
-    cross_file('z', 2)
-
-    # A named record has the same C spelling across checkouts. Anonymous
-    # typedefs can include the absolute path in the C reader's spelling.
-    (work / 'c.h').write_text(header.replace('struct {', 'struct Pair {'))
-    check('z', 0, 2)
-    work = shutil.copytree(work, work.with_name(work.name + '-copy'))
-    check('z', 2, 2)
-
-    # A changed layout in the second checkout must invalidate its readers.
-    named = (work / 'c.h').read_text()
-    (work / 'c.h').write_text(named.replace('int32_t x; int32_t y;', 'int32_t y; int32_t x;'))
-    cross_file('z', 2)
-
-
-def shared_header(kova, work, env):
-    for name in ('app', 'helper'):
-        root = work / name
-        (root / 'src').mkdir(parents=True)
-        deps = '\n[deps]\nhelper = { path = "../helper" }\n' if name == 'app' else ''
-        (root / 'kova.toml').write_text(f'name = "{name}"\nversion = "0.1.0"\n' + deps)
-        (root / 'c.h').write_text('enum { CODE = 3 };\n')
-    rate = 'fn rate() u8 {\n    return u8(c::CODE)\n}\n'
-    (work / 'helper/src/helper.kova').write_text('import c\n\npub ' + rate)
-    (work / 'app/src/main.kova').write_text('import c\nimport helper\n\n' + rate + '''
-fn main() u8 {
-    return rate() + helper::rate()
-}
-''')
-    options = dict(env, KOVA_CACHE='1', KOVA_CACHE_VERIFY='0', KOVA_INTERNAL_CACHE_STATS='1',
-                   XDG_CACHE_HOME=str(work / 'cache'))
-
-    def check(stats):
-        result = subprocess.run([kova, 'check', 'app'], cwd=work, env=options, capture_output=True, timeout=30)
-        assert result.returncode == 0 and stats in result.stderr, result
-
-    check(b'probes 2 skipped 0')
-    check(b'probes 2 skipped 2')
-    # Equal contents are safe, but interning by real path can now unify owners.
-    header = work / 'helper/c.h'
-    header.unlink()
-    header.symlink_to('../app/c.h')
-    check(b'probes 0 skipped 0')
-
-
-def replay_diagnostics(kova, work, env):
-    work.mkdir()
-    source = '''import std
-
-fn first() u8 {
-    return 1
-}
-
-fn main() u8 {
-    return id(first())
-}
-
-fn id<T: std::Clone>(x: own T) T {
-    return x
-}
-'''
-
-    def build(text, cache):
-        (work / 'main.kova').write_text(text)
-        options = dict(env, XDG_CACHE_HOME=str(work / 'cache'), KOVA_INTERNAL_CACHE_STATS='1',
-                       KOVA_CACHE=str(int(cache)), KOVA_CACHE_VERIFY='0')
-        return subprocess.run([kova, 'build', 'main.kova'], cwd=work, env=options, capture_output=True, timeout=30)
-
-    def diagnostics(result):
-        return re.sub(rb'^check summaries: .*\n', b'', result.stderr, flags=re.M)
-
-    prime = build(source, True)
-    assert prime.returncode == 0, prime
-    moved = source.replace('fn main', '// Moved.\nfn main').replace('id(first())', 'id(missing())')
-    # Changing `id`'s bound re-checks its caller `main`; `first` does not depend on it.
-    for text, location, hits in [(source.replace('Clone', 'Error'), b'8:12: error[unmet-constraint]', 1),
-                                 (moved, b'9:15: error[unknown-function]', 1)]:
-        warm, cold = build(text, True), build(text, False)
-        assert warm.returncode == cold.returncode == 1 and location in warm.stderr, (warm, cold)
-        assert f'skipped {hits} verified 0'.encode() in warm.stderr, warm
-        assert diagnostics(warm) == diagnostics(cold), (warm, cold)
-
-
-def dump_cache_controls(kova, work, env):
-    shutil.copyfile(ROOT / 'tools/incremental/outside_read.kova', work / 'main.kova')
-    dump = work / 'results.tsv'
-    options = dict(env, KOVA_CACHE='1', KOVA_CACHE_VERIFY='0', KOVA_INTERNAL_CACHE_STATS='1')
-    for name in ('KOVA_INTERNAL_RESULT_HASHES_ONLY', 'KOVA_INTERNAL_RESULT_HASHES', 'KOVA_INTERNAL_CHECKED_BODIES'):
-        options.pop(name, None)
-    observers = {'KOVA_INTERNAL_RESULT_HASHES': str(dump), 'KOVA_INTERNAL_CHECKED_BODIES': str(work / 'cache-bodies.tsv')}
-
-    def invoke(cache, **switches):
-        # A missing program is built again, not returned whole.
-        (work / 'out/main').unlink(missing_ok=True)
-        return subprocess.run([kova, 'build', '--out-dir=out', 'main.kova'], cwd=work,
-                              env=dict(options, XDG_CACHE_HOME=str(work / cache), **switches),
-                              capture_output=True, timeout=30)
-
-    def outcome(got):
-        # A recorded build reads no stored summary, where a plain one can: these counts aren't the command's result.
-        return got.returncode, got.stdout, re.sub(rb'(?m)^(?:check summaries|native fragments): .*\n', b'', got.stderr)
-
-    rows = None
-    for hits in (0, 2):  # cold, then warm
-        plain = invoke('plain-cache')
-        assert plain.returncode == 0, plain
-        if not hits:
-            cold_result = outcome(plain)
-        for switch, path in observers.items():
-            observed = invoke(switch, **{switch: path})
-            assert outcome(plain) == outcome(observed), (plain, observed)
-            assert Path(path).stat().st_size > 0, path
-        assert f'check summaries: probes 2 skipped {hits} verified 0 written {2 - hits}\n'.encode() in plain.stderr, plain
-        current = [line for line in dump.read_bytes().splitlines() if line.startswith((b'check\t', b'frag-order\t'))]
-        assert any(line.startswith(b'check\t') for line in current) and any(line.startswith(b'frag-order\t') for line in current), current
-        assert rows is None or current == rows, (rows, current)
-        rows = current
-
-    missing = invoke('unwritable-dump-cache', KOVA_INTERNAL_RESULT_HASHES=str(work / 'missing' / dump.name))
-    assert outcome(missing) == cold_result, missing
-
-    for audit in ('KOVA_INTERNAL_CONTAIN', 'KOVA_CACHE_VERIFY'):
-        # Both bodies read Reader. With its roots removed, the audit must fail, recorded or not.
-        audited = {'KOVA_INTERNAL_CONTAIN': '0', audit: '1', 'KOVA_INTERNAL_CONTAIN_NO_ROOTS': '1',
-                   'KOVA_INTERNAL_CONTAIN_SAMPLE': '1000000007'}  # the roots are only removed under a sample rate
-        plain = invoke(audit, **audited)
-        observed = invoke(audit + '-dump', **audited, **observers)
-        assert plain.returncode == observed.returncode == 2, (plain, observed)
-        assert (plain.stdout, plain.stderr) == (observed.stdout, observed.stderr), (plain, observed)
-        assert b'outside the key' in plain.stderr and b'native fragments: ' not in plain.stderr, plain
-
-    # A rejected input can stop before the checker opens any body.
-    rejected = subprocess.run([kova, 'check', 'absent.kova'], cwd=work,
-                              env=dict(options, KOVA_INTERNAL_CONTAIN='1', KOVA_INTERNAL_RESULT_HASHES=str(dump)),
-                              capture_output=True, timeout=30)
-    assert rejected.returncode == 1 and b'contain\t0\t0' in dump.read_bytes().splitlines(), rejected
-
-
 def dump_test_cache(kova, work, env):
     source = work / 'pass-cache.test.kova'
     source.write_text('test "pure" {}\n')
     options = dict(env, KOVA_CACHE='1', KOVA_TEST_FRESH='0', KOVA_INTERNAL_STD_PACK_STATS='1')
     results = {'KOVA_INTERNAL_RESULT_HASHES': str(work / 'pass-results.tsv')}
-    receipts = {'KOVA_INTERNAL_CHECKED_BODIES': str(work / 'pass-bodies.tsv')}
-    all_fragments = {'KOVA_INTERNAL_RESULT_HASHES_ALL': '1'}
     pack = {'KOVA_INTERNAL_STD_PACK_DIFF': '1'}
     placement = work / 'pass-placement'
     placement.mkdir()
-    switches = (results, receipts, all_fragments, {'KOVA_INTERNAL_RESULT_HASHES_ONLY': '1'},
-                dict(results, **all_fragments), dict(results, **pack),
+    switches = (results, {'KOVA_INTERNAL_RESULT_HASHES_ONLY': '1'}, dict(results, **pack),
                 {'KOVA_INTERNAL_IMAGE_PLACEMENT': str(placement)})
     for extra in switches:
         for name in extra:
@@ -806,11 +468,9 @@ def recorder_environment(kova, work, env):
     work.mkdir()
     placement = work / 'placement'
     placement.mkdir()
-    bodies = work / 'checked.tsv'
     options = {name: env[name] for name in ('PATH', 'TMPDIR', 'XDG_CACHE_HOME')}
     options.update(KOVA_TEST_FRESH='1', LC_ALL='C', KOVA_INTERNAL_IMAGE_PLACEMENT_NOTE='ordinary value')
-    recording = dict(options, KOVA_INTERNAL_IMAGE_PLACEMENT=str(placement),
-                     KOVA_INTERNAL_CHECKED_BODIES=str(bodies))
+    recording = dict(options, KOVA_INTERNAL_IMAGE_PLACEMENT=str(placement))
     for route in ('written', 'hosted'):
         imports = 'import std\nimport std::env\n'
         setup = ''
@@ -847,518 +507,6 @@ def recorder_environment(kova, work, env):
                     assert images == expected, images
                 for receipt in placement.iterdir():
                     receipt.unlink()
-
-
-def candidate_receipts(kova, work, env):
-    work.mkdir()
-    source = work / 'main.kova'
-    source.write_text('fn main() {}\n')
-    reached = work / 'reach.kova'
-    reached.write_text('''import std::ascii
-import std::math
-
-fn main() {
-    if !ascii::is_hex_digit('5') || math::min(u32(2), u32(3)) == 0 {
-        panic("wrong result")
-    }
-}
-''')
-    late = work / 'late.kova'
-    late.write_text('''import std::ascii
-
-#c(never_blocks)
-fn hex(b: u8) bool {
-    return ascii::is_hex_digit(b)
-}
-
-fn main() {}
-''')
-    # The loop counter must be renamed because a later local uses i. Its
-    # rejected header leaves a checked tree; the skipped statement does not.
-    (work / 'recovery.kova').write_text('''pub fn first_pass(n: usize) usize {
-    for (size_t i = 0; i < n; i += 2) {
-        return i
-    }
-    let i: usize = 9
-    return i
-}
-
-fn main() {
-    @
-}
-''')
-    shutil.copytree(ROOT / 'tests/cases/modules/err_import_apply', work / 'imports')
-    shutil.copytree(ROOT / 'tests/cases/control-flow/dev_loop_counter_scope', work / 'counters')
-    broken = package(work / 'broken', 'test "example" {}\n')
-    with (broken / 'kova.toml').open('a') as manifest:
-        manifest.write('\n[deps]\nsample = { path = "../absent" }\n')
-    header = b'checked-bodies\t3\n'
-    cache = work.parent / 'precheck-cache'
-    options = dict(env, KOVA_CACHE='1', XDG_CACHE_HOME=str(cache))
-
-    def files():
-        return {p.relative_to(work): p.read_bytes() for p in work.rglob('*') if p.is_file()}
-
-    original = files()
-
-    def observe(status, *args, private_retry=False):
-        # Same input paths and cold cache, with no observer, a fresh file,
-        # and an unwritable destination. Include cache stats in the streams.
-        dump = work.parent / ('-'.join(args) + '.tsv')
-        missing = work.parent / 'missing' / dump.name
-        assert not dump.exists() and not missing.parent.exists()
-        paired = dump.with_suffix('.paired')
-        hashes = dump.with_suffix('.results')
-        results = []
-        destinations = [None, dump, missing]
-        if private_retry:
-            assert not paired.exists() and not hashes.exists()
-            destinations.append(paired)
-        for dest in destinations:
-            if cache.exists():
-                shutil.rmtree(cache)
-            settings = options.copy()
-            if args[0] != 'test':
-                settings['KOVA_INTERNAL_CACHE_STATS'] = '1'
-            if dest is not None:
-                settings['KOVA_INTERNAL_CHECKED_BODIES'] = str(dest)
-            if dest == paired:
-                settings['KOVA_INTERNAL_RESULT_HASHES'] = str(hashes)
-            run = subprocess.run([kova, *args], cwd=work, env=settings, capture_output=True, timeout=30)
-            assert run.returncode == status and files() == original, run
-            results.append((run.stdout, run.stderr))
-        assert all(result == results[0] for result in results), (args, results)
-        assert not missing.exists() and dump.is_file(), args
-        if private_retry:
-            # Collecting pending edits rechecks the erroneous package. That
-            # private check is not another command attempt.
-            assert hashes.read_bytes() and paired.read_bytes() == dump.read_bytes()
-        return dump.read_bytes()
-
-    for command in ('check', 'build', 'run', 'test'):
-        assert observe(2, command, '--unknown-option') == header
-        assert observe(1, command, 'missing.kova') == header
-        assert observe(1, command, 'broken') == header
-    for command in ('run', 'test'):
-        assert observe(2, command, '--target=macos-arm64', source.name) == header
-    assert observe(0, 'check', '--internal-format-probe', 'broken') == header
-    lanes, bodies, events = read(observe(0, 'check', '--internal-format-probe', source.name))
-    assert list(lanes) == [0] and lanes[0][:5] == ['linux-x86_64', 'fast', 'false', 'all', 'false']
-    assert lanes[0][6:] == ['1', '1', '0', '0', '0', '0', '2', '0']
-    key = (0, b'root'.hex(), b'main.kova'.hex(), '0', '12', 'function', 'ordinary')
-    assert list(bodies) == [key] and bodies[key][0] == 'checked'
-    assert [value != '-' for value in bodies[key][1:]] == [True, True, False, True, False, True]
-    label = 'lane 0 root:main.kova[0,12) function ordinary'
-    assert [event[:3] for event in events.values()] == [
-        [label, 'types_published', 'published'], [label, 'resolve', 'walked']]
-
-    installed_receipt(observe(0, 'check', '--no-cache', reached.name))
-    missing_import_lanes(observe(1, 'check', '--no-cache', 'imports', private_retry=True), apply=False)
-    loop_recovery(observe(1, 'build', '--no-cache', 'recovery.kova'))
-    loop_counters(observe(1, 'check', '--no-cache', 'counters'))
-
-    # main never calls hex. Only C mark validation can load these two
-    # declarations, after both package bodies resolve, without a retry.
-    lanes, bodies, events = read(observe(1, 'check', '--no-cache', late.name))
-    marked = (0, b'root'.hex(), b'late.kova'.hex(), '36', '92', 'function', 'ordinary')
-    main = (0, b'root'.hex(), b'late.kova'.hex(), '94', '106', 'function', 'ordinary')
-    digit = std_key('ascii', 'is_hex_digit')
-    helper = std_key('ascii', 'hex_value')
-    assert list(lanes) == [0] and lanes[0][6:] == ['4', '4', '0', '0', '0', '0', '8', '0']
-    assert list(bodies) == [marked, main, digit, helper]
-    assert all(row[0] == 'checked' for row in bodies.values())
-    assert [event[:3] for event in events.values()] == [
-        [describe(marked), 'types_published', 'published'],
-        [describe(main), 'types_published', 'published'],
-        [describe(main), 'resolve', 'walked'],
-        [describe(marked), 'resolve', 'walked'],
-        [describe(digit), 'publish', 'published'],
-        [describe(digit), 'resolve', 'walked'],
-        [describe(helper), 'publish', 'published'],
-        [describe(helper), 'resolve', 'walked']]
-
-
-def std_key(module, name, kind='ordinary'):
-    # Read the spans from the declarations, not the compiler's output.
-    path = f'{module}/{module}.kova'
-    text = (ROOT / 'lib/std' / path).read_bytes()
-    start = text.index(f'fn {name}'.encode())
-    end = text.index(b'\n}', start) + 2
-    return (0, b'std'.hex(), path.encode().hex(), str(start), str(end), 'function', kind)
-
-
-def installed_receipt(data):
-    caller = (0, b'root'.hex(), b'reach.kova'.hex(), '36', '154', 'function', 'ordinary')
-    digit = std_key('ascii', 'is_hex_digit')
-    helper = std_key('ascii', 'hex_value')
-    template = std_key('math', 'min', 'template')
-    concrete = std_key('math', 'min', 'concrete' + b'1:B3:u32'.hex())
-    lanes, bodies, events = read(data)
-    assert list(lanes) == [0] and lanes[0][6:] == ['5', '4', '1', '0', '0', '0', '9', '0']
-    assert list(bodies) == [caller, digit, helper, concrete, template]
-    assert bodies[concrete] == ['validated'] + ['-'] * 6
-    assert bodies[caller][0] == 'checked'
-    for key in (digit, helper, template):
-        assert bodies[key][0] == 'checked' and '-' not in bodies[key][1:]
-    # Calls are popped last first; the helper is reached through is_hex_digit.
-    # Ordinary slots resolve before the caller, concrete instances after it.
-    assert [event[:3] for event in events.values()] == [
-        [describe(caller), 'types_published', 'published'],
-        [describe(template), 'publish', 'published'],
-        [describe(digit), 'publish', 'published'],
-        [describe(helper), 'publish', 'published'],
-        [describe(digit), 'resolve', 'walked'],
-        [describe(helper), 'resolve', 'walked'],
-        [describe(concrete), 'discover', 'discovered'],
-        [describe(caller), 'resolve', 'walked'],
-        [describe(concrete), 'resolve', 'walked']]
-
-
-EMPTY_EDITS = 'af1349b9f5f9a1a6a0404dea36dcc949'
-
-
-def loop_recovery(data):
-    lanes, bodies, events, cache = read_all(data)
-    assert not cache and lanes == {0: [target_cases.host_target(), 'fast', 'true', 'all', 'false',
-                                      '866941d27129cf949398be6eb9b846f3', '2', '1', '1', '0', '0', '0', '5', '0']}
-    main = 'lane 0 root:recovery.kova[136,155) function ordinary'
-    loop = 'lane 0 root:recovery.kova[4,134) function ordinary'
-    assert list(map(describe, bodies)) == [main, loop]
-    incomplete, recovered = bodies.values()
-    assert incomplete == ['incomplete'] + ['-'] * 6
-    # The header edit belongs to the parser, not the body check. The tree
-    # has types, nodes and edges but no sealed occurrences or facts.
-    assert recovered[0] == 'checked' and recovered[-1] == EMPTY_EDITS
-    assert [field != '-' for field in recovered[1:-1]] == [True, True, False, True, False]
-    assert [event[:3] for event in events.values()] == [
-        [loop, 'types_published', 'published'],
-        [main, 'resolve', 'walked'], [main, 'publish', 'published'],
-        [loop, 'resolve', 'walked'], [loop, 'publish', 'published']]
-    assert events[0, 1][-1] == '436ec2265c465c1309bf8ae129ed188a'  # length-prefixed "body"
-
-
-def loop_counters(data):
-    lanes, bodies, events, cache = read_all(data)
-    assert not cache and lanes == {0: [target_cases.host_target(), 'fast', 'false', 'all', 'false',
-                                      'a52eb960c80dbb9f271d66a377e6c26b', '14', '12', '2', '0', '0', '0', '26', '0']}
-    # All ten declarations survive, including nested loops and calls to
-    # testing::expect. Parser fixes do not enter the body edit stream.
-    spans = {
-        'main': [(328, 482), (559, 766), (772, 952), (1033, 1220), (1268, 1520),
-                 (1526, 1656), (1662, 1806), (1812, 2007)],
-        'words': [(155, 354), (360, 545)],
-    }
-    roots = [f'lane 0 root:src/{file}.kova[{start},{end}) function ordinary'
-             for file, ranges in spans.items() for start, end in ranges]
-    rows = [(describe(key), row[0], row[-1]) for key, row in bodies.items() if key[1] == b'root'.hex()]
-    assert rows == [(key, 'checked', EMPTY_EDITS) for key in sorted(roots)], rows
-    visits = [row[:3] for row in events.values() if row[0].startswith('lane 0 root:')]
-    assert visits == [
-        *([key, 'types_published', 'published'] for key in roots),
-        *([key, 'resolve', 'walked'] for key in roots)], visits
-
-
-def max_labels(lane):
-    key = std_key('math', 'max', 'template')
-    base = (lane, *key[1:-1])
-    return describe((*base, 'template')), describe((*base, 'concrete' + b'1:B3:i64'.hex()))
-
-
-def missing_import_lanes(data, *, apply):
-    lanes, bodies, events, cache = read_all(data)
-    assert list(lanes) == ([0, 1, 2] if apply else [0, 1]) and not cache, (lanes, cache)
-    before = '5ac82d1eeb4f5af9d9a5a6214d42b1cb'
-    after = 'fe7410e2b8b5f977d3f0079f3381e5e1'
-    for lane, fields in lanes.items():
-        # The enum's missing std stops the fast pass before any body. The
-        # diagnostic retry still checks both calls on the original text.
-        counts = '3 0 3 0 0 0 0 0' if lane == 0 else '5 4 1 0 0 0 9 0'
-        assert fields == [target_cases.host_target(), 'errors' if lane == 1 else 'fast', 'false', 'all',
-                          str(apply).lower(), after if lane == 2 else before, *counts.split()], fields
-        prefix = f'lane {lane} '
-        shop, orders, prices = (153, 99, 105) if lane == 2 else (141, 79, 93)
-        half = prefix + f'root:src/shop.kova[{shop},{shop + 40}) function ordinary'
-        total = prefix + f'root:src/orders/orders.kova[{orders},{orders + 68}) function ordinary'
-        price = prefix + f'root:src/prices/prices.kova[{prices},{prices + 63}) function ordinary'
-        rows = [(describe(k), row) for k, row in bodies.items() if k[0] == lane]
-        if lane == 0:
-            assert rows == [(key, ['deferred'] + ['-'] * 6) for key in (total, price, half)], rows
-            continue
-        template, instance = max_labels(lane)
-        # One missing-import piece each: insert "import shop::prices\n"
-        # at byte 12 of orders, and "import shop\n" at byte 88 of prices.
-        edits = ['cbc37b41a61191d41c6406259de3a6a8', '2f32062a21e9d8e8381b191687e1580d']
-        if lane == 2:
-            edits = [EMPTY_EDITS, EMPTY_EDITS]
-        assert [(key, row[0], row[-1]) for key, row in rows] == [
-            (total, 'checked', edits[0]), (price, 'checked', edits[1]), (half, 'checked', EMPTY_EDITS),
-            (instance, 'validated', '-'), (template, 'checked', EMPTY_EDITS)], rows
-        for _, row in rows[:3]:
-            assert [field != '-' for field in row[1:-1]] == [True, True, False, True, False]
-        assert rows[3][1][1:] == ['-'] * 6 and '-' not in rows[4][1]
-        visits = [row[:3] for (number, _), row in events.items() if number == lane]
-        assert visits == [
-            *([key, 'types_published', 'published'] for key in (half, total, price)),
-            [half, 'resolve', 'walked'], [total, 'resolve', 'walked'],
-            [template, 'publish', 'published'], [instance, 'discover', 'discovered'],
-            [price, 'resolve', 'walked'], [instance, 'resolve', 'walked']], visits
-
-
-def unused_import_lanes(data):
-    lanes, bodies, events, cache = read_all(data)
-    assert list(lanes) == [0, 1, 2] and not cache, (lanes, cache)
-    # Length-prefixed root, relative path and text in source order. The first
-    # pass leaves `import std` in two files; the second removes it too.
-    snapshots = [('d8c4bab2de4b54c62bf841f249638216', (22, 61, 33)),
-                 ('95fb7e4ef8ce838657c57bfc61896402', (4, 46, 16)),
-                 ('de97298239b9a96772022f151a22b8e6', (4, 34, 4))]
-    for lane, (snapshot, starts) in enumerate(snapshots):
-        assert lanes[lane] == [target_cases.host_target(), 'fast', 'false', 'all', 'true', snapshot,
-                               '6', '5', '1', '0', '0', '0', '11', '0'], lanes[lane]
-        prefix = f'lane {lane} '
-        roots = [prefix + 'root:src/shop.kova[22,83) function ordinary']
-        for suffix, start, size in zip(('', '_std', '_two'), starts, (29, 29, 31)):
-            roots.append(prefix + f'root:src/spare/spare{suffix}.kova[{start},{start + size}) function ordinary')
-        template, instance = max_labels(lane)
-        rows = [(describe(key), row[0], row[-1]) for key, row in bodies.items() if key[0] == lane]
-        assert rows == [(key, 'checked', EMPTY_EDITS) for key in roots] + [
-            (instance, 'validated', '-'), (template, 'checked', EMPTY_EDITS)], rows
-        visits = [row[:3] for (number, _), row in events.items() if number == lane]
-        assert visits == [
-            *([key, 'types_published', 'published'] for key in roots),
-            [template, 'publish', 'published'], [instance, 'discover', 'discovered'],
-            *([key, 'resolve', 'walked'] for key in [roots[0], instance, *roots[1:]]),
-        ], visits
-
-
-def test_call_identity(data):
-    lanes, bodies, events, cache = read_all(data)
-    assert list(lanes) == list(range(6)) and not cache, (lanes, cache)
-    # test --fixes emits the original, then checks each of five independent edits.
-    # biggest calls math::max<i64>: the type marker moves from the call's
-    # type-argument list to its target. The resolution walk is the same.
-    snapshots = ['d8c4bab2de4b54c62bf841f249638216', '0a1dbba81b2c8998b4c879e21f4b2d66',
-                 'e5e5bf5846d41316a819139c59a8c3d5', '3dfc285daa5dc5be976fea5c72ecf527',
-                 '40310c91ee9594296454e6adb54e9f58', '74c169a9ed307f024f1b0171f84557b3']
-    for lane, snapshot in enumerate(snapshots):
-        emitted = lane == 0
-        assert lanes[lane][:6] == [target_cases.host_target(), 'fast', str(emitted).lower(), 'root', 'true', snapshot]
-        assert lanes[lane][6:] == ['6', '5', '1', '0', '0', '0', '15' if emitted else '11', '0']
-        prefix = f'lane {lane} '
-        caller = prefix + 'root:src/shop.kova[22,83) function ordinary'
-        template, instance = max_labels(lane)
-        rows = {describe(key): row for key, row in bodies.items() if key[0] == lane}
-        assert rows[caller] == [
-            'specialized' if emitted else 'checked',
-            '6218ccc332e908fbb583e56d1e42cf3c' if emitted else 'b2977393d655ea6a49bba55f113eac0e',
-            '719b07822d710b7e5f5221cb8a56995c' if emitted else '04fa0de524492edc8a54006dee9170e0',
-            '147fd54aa611fc6a8c11884d008c1527' if emitted else '-',
-            'd87f3af62f023304e11bc8001da81a48' if emitted else 'df30df4bb400b7f4f50702fc6c731786',
-            'dcb57ba67fe5550f4c3e45d2b33074ba' if emitted else '-',
-            'af1349b9f5f9a1a6a0404dea36dcc949'], rows[caller]
-        assert rows[instance] == ['validated'] + ['-'] * 6
-        visits = [row for (number, _), row in events.items() if number == lane]
-        assert visits[4:9 if emitted else 8] == [
-            [template, 'publish', 'published', '-'],
-            [instance, 'discover', 'discovered', '-'],
-            [caller, 'resolve', 'walked', 'b8d63205ccb8d97d3976a1a4dc159d18'],
-            *([[caller, 'publish', 'published', '-']] if emitted else []),
-            [instance, 'resolve', 'walked', 'b0e826a5da506a26ed128a87d49a6471']], visits
-
-
-def apply_receipts(kova, work, env):
-    def files(directory):
-        return {p.relative_to(directory).as_posix(): p.read_bytes() for p in directory.rglob('*') if p.is_file()}
-
-    def observe(name, fixture, command, flags, answer, expected):
-        dump = work / f'{name}.tsv'
-        for mode in ('plain', 'observed'):
-            source = shutil.copytree(fixture, work / f'{name}-{mode}')
-            cache = work / f'{source.name}-cache'
-            options = dict(env, XDG_CACHE_HOME=str(cache), KOVA_CACHE='1')
-            options.pop('KOVA_INTERNAL_CHECKED_BODIES', None)
-            if command == 'check':
-                options['KOVA_INTERNAL_CACHE_STATS'] = '1'
-            if mode == 'observed':
-                options['KOVA_INTERNAL_CHECKED_BODIES'] = str(dump)
-            result = subprocess.run([kova, command, '--release', *flags, '.'],
-                                    cwd=source, env=options, capture_output=True, timeout=30)
-            assert (result.returncode, result.stdout, result.stderr) == answer, result
-            assert files(source) == expected and not files(cache), (name, mode)
-        return dump.read_bytes()
-
-    fixture = ROOT / 'tests/cases/modules/err_import_apply_unused'
-    original = files(fixture)
-    report = original['expected.txt'].split(b'exit: 1\n')[0]
-    test_call_identity(observe('test-calls', fixture, 'test', ['--fixes'], (1, report, b''), original))
-
-    for case, edits in [
-        ('err_import_apply', {
-            'src/shop.kova': (b'pub enum', b'import std\n\npub enum'),
-            'src/orders/orders.kova': (b'import shop\n', b'import shop\nimport shop::prices\n'),
-            'src/prices/prices.kova': (b'import std::math\n', b'import std::math\nimport shop\n'),
-        }),
-        ('err_import_apply_unused', {
-            'src/spare/spare.kova': (b'import std::math\n\n', b''),
-            'src/spare/spare_std.kova': (b'import std::fs\nimport std\n\n', b''),
-            'src/spare/spare_two.kova': (b'import std::math\nimport std\n\n', b''),
-        }),
-    ]:
-        fixture = ROOT / 'tests/cases/modules' / case
-        expected = files(fixture)
-        for path, (before, after) in edits.items():
-            expected[path] = expected[path].replace(before, after, 1)
-        action = expected['tests.txt'].splitlines()[0]
-        command, *flags = action.decode().split()
-        stats = b'check summaries: probes 0 skipped 0 verified 0 written 0\n'
-        report = expected['expected.txt'].split(b'test: ' + action + b'\n')[1].split(b'exit: 0\n')[0]
-        data = observe(case, fixture, command, flags, (0, report, stats), expected)
-        if case == 'err_import_apply_unused':
-            unused_import_lanes(data)
-        else:
-            missing_import_lanes(data, apply=True)
-
-
-def body_cache_probes(kova, work, env):
-    work.mkdir()
-    source = work / 'probe.kova'
-    # A restored local can name an array type still unread in the installed prefix.
-    program = b'''fn main() {
-    var xs: [2]u32 = [1, 2]
-    xs[1] = 5
-    xs[0] += xs[1]
-    if xs[0] != 6 {
-        panic("bad sum")
-    }
-}
-'''
-    options = dict(env, KOVA_CACHE='1', KOVA_CACHE_VERIFY='0', KOVA_INTERNAL_CACHE_STATS='1')
-    options.pop('KOVA_INTERNAL_CHECKED_BODIES', None)
-
-    def invoke(command, mode, state):
-        source.write_bytes(program)
-        settings = dict(options, XDG_CACHE_HOME=str(work / f'{command}-{mode}'))
-        dump = work / f'{command}-{state}.tsv'
-        if mode == 'on':
-            settings['KOVA_INTERNAL_CHECKED_BODIES'] = str(dump)
-        args = [kova, command]
-        if command == 'build':
-            args.append('--out-dir=out')
-        result = subprocess.run([*args, source.name], cwd=work, env=settings, capture_output=True, timeout=30)
-        hits = int(state == 'warm')
-        stats = f'check summaries: probes 1 skipped {hits} verified 0 written {1 - hits}\n'
-        if command == 'build':
-            stats += f'native fragments: probes 1 early {hits} verified 0 written {1 - hits}\n'
-        assert result.returncode == 0 and result.stderr == stats.encode(), result
-        assert dump.exists() == (mode == 'on'), dump
-        product = None
-        if command == 'build':
-            product = (work / 'out/probe').read_bytes()
-            shutil.rmtree(work / 'out')
-        return result.stdout, result.stderr, source.read_bytes(), product
-
-    key = 'lane 0 root:probe.kova[0,125) function ordinary'
-    for command in ('build', 'check'):
-        for state in ('cold', 'warm'):
-            plain = invoke(command, 'off', state)
-            observed = invoke(command, 'on', state)
-            assert plain == observed, (command, state)
-            receipt = (work / f'{command}-{state}.tsv').read_bytes()
-            if command == 'check' and state == 'warm':
-                # A diagnostic hit has no tree or resolution digest. Don't invent a walk.
-                assert receipt == b'receipt unported: zig:checker/check_cache.zig:Cache.lookup\n'
-                continue
-            lanes, bodies, events, cache = read_all(receipt)
-            assert [describe(k) for k in bodies] == [key], bodies
-            row, = bodies.values()
-            expected = [['-', 'world', 'store']]
-            if state == 'cold':
-                expected += [[key, 'lookup', 'miss'], [key, 'contain:check', 'inside']]
-                if command == 'build':
-                    assert row[0] == 'specialized' and '-' not in row, row
-                    cold = row[1:]
-                    digest = events[0, 1][-1]
-                    snapshot = lanes[0][5]
-                else:
-                    # Check omits sealed facts and their occurrences, not the tree or edits.
-                    assert row[0] == 'checked' and row[1] != '-', row
-                    assert row[2:] == [cold[1], '-', cold[3], '-', cold[5]], row
-                visits = [[key, 'types_published', 'published', '-'], [key, 'resolve', 'walked', digest]]
-                if command == 'build':
-                    visits.append([key, 'publish', 'published', '-'])
-            else:
-                expected.append([key, 'lookup', 'hit'])
-                assert row == ['replayed', *cold], row
-                visits = [[key, 'resolve', 'cached', digest], [key, 'replay', 'reconstructed', '-']]
-            assert lanes[0][5] == snapshot, lanes
-            assert list(lanes) == [0] and lanes[0][-8:] == ['1', '1', '0', '0', '0', '0', str(len(visits)), '0'], lanes
-            assert list(events.values()) == visits, events
-            assert list(cache.values()) == expected, cache
-
-
-def checked_bodies(kova, work, env):
-    """Recording checked bodies changes no command. Their rows are read in candidate_receipts, apply_receipts and
-    body_cache_probes: the compiler records none of a package with closures, C callbacks or concrete methods."""
-    dump = work / 'bodies.tsv'
-    plain = dict(env, KOVA_CACHE='1', KOVA_CACHE_VERIFY='0', XDG_CACHE_HOME=str(work / 'body-cache'))
-    plain.pop('KOVA_INTERNAL_CHECKED_BODIES', None)
-    recording = dict(plain, KOVA_INTERNAL_CHECKED_BODIES=str(dump))
-    broken = shutil.copytree(ROOT / 'tests/cases/c-abi/err_type_too_big_c', work / 'broken')
-    observers = (recording, dict(recording, KOVA_INTERNAL_CHECKED_BODIES=str(work / 'missing' / dump.name)),
-                 dict(recording, KOVA_INTERNAL_RESULT_HASHES=str(work / 'error-results.tsv')))
-    a, *observed = (subprocess.run([kova, 'check', broken], cwd=work, env=e, capture_output=True, timeout=30)
-                    for e in (plain, *observers))
-    assert a.returncode == 1 and a.stdout, a
-    for b in observed:
-        assert (a.returncode, a.stdout, a.stderr) == (b.returncode, b.stdout, b.stderr), (a, b)
-
-    # An inherited witness calls a specialized method. Observing it must not
-    # affect the executable.
-    witness = work / 'witness.kova'
-    witness.write_text('''interface Measure {
-    fn (m: Self).read() u32
-}
-
-interface Child extends Measure {}
-
-struct Meter<T> implements Child {
-    tag: T,
-    value: u32,
-}
-
-fn first(value: u32) u32 {
-    return value + 1
-}
-
-fn other(value: u32) u32 {
-    return value + 2
-}
-
-fn (m: Meter<T>).read() u32 {
-    return first(m.value)
-}
-
-fn read_child(m: Child) u32 {
-    return m.read()
-}
-
-fn main() {
-    if read_child(Meter<u8>{ tag: 0, value: 42 }) != 43 {
-        panic("wrong witness")
-    }
-}
-''')
-    executable = witness.with_suffix('')
-
-    def builds(e, cache):
-        for _ in range(2):  # cold, then warm
-            result = subprocess.run([kova, 'build', '--out-dir=.', witness.name], cwd=work,
-                                    env=dict(e, XDG_CACHE_HOME=str(work / cache)), capture_output=True, timeout=30)
-            assert result.returncode == 0, result
-            yield result.stdout, result.stderr, executable.read_bytes()
-            executable.unlink()
-
-    assert list(builds(plain, 'witness-off')) == list(builds(recording, 'witness-on'))
 
 
 def core_graph_receipts(kova, work, env):
@@ -1450,40 +598,9 @@ fn main() {
     diff = core_graphs.differences(left, right)
     assert any('splice.kova[0,' in d and 'stage simplify-after-promote: blocks:' in d for d in diff), diff
 
-    # Compare equivalent cold and warm caches, including their admission stats.
-    cached = dict(env, KOVA_CACHE='1', KOVA_CACHE_VERIFY='0', KOVA_INTERNAL_CACHE_STATS='1')
-    source.write_text(original)
-    build_dev = [kova, 'build', '--out-dir=out', source.name]
-    results = {}
-    cold_graphs = None
-    for observer in ('off', 'on'):
-        settings = dict(cached, XDG_CACHE_HOME=str(work / f'cache-{observer}'))
-        for state, hits in (('cold', 0), ('warm', 3)):
-            dump = work / f'{state}.tsv'
-            if observer == 'on':
-                settings['KOVA_INTERNAL_CORE_GRAPHS'] = str(dump)
-            result = subprocess.run(build_dev, cwd=work, env=settings, capture_output=True, timeout=30)
-            stats = f'native fragments: probes 3 early {hits} verified 0 written {3 - hits}\n'
-            assert result.returncode == 0 and stats.encode() in result.stderr, result
-            observed = (result.stdout, result.stderr, (work / 'out/splice').read_bytes())
-            (work / 'out/splice').unlink()  # so the next build reads the cache's fragments
-            if observer == 'off':
-                results[state] = observed
-            else:
-                assert results[state] == observed, f'recording changed the {state} build'
-                _, graphs, tape, _ = core_graphs.read(dump.read_bytes())[0]
-                assert sum(row[0] == 'fragment-hit' for row in tape) == hits, tape
-                # The written startup wrapper is not cached. Only it should
-                # still lower; the three source bodies must stay cached.
-                if state == 'cold':
-                    cold_graphs = {key: row for key, row in graphs.items() if key[0] == '-'}
-                    assert cold_graphs and len(cold_graphs) < len(graphs), graphs
-                else:
-                    assert graphs == cold_graphs, 'warm fragment hits must not force source lowering'
 
-
-def graph_cache_probes(kova, work, env):
-    """Candidate stats and graph tape must report the same actual replay decisions."""
+def graph_recordings(kova, work, env):
+    """Recording graphs changes no build, and two recordings are the same."""
     work.mkdir()
     source = work / 'graph.kova'
     source.write_text('''fn double(n: u32) u32 {
@@ -1503,39 +620,22 @@ fn main() {
         assert core_graphs.row_differences(receipt, raw, (work / f'repeat-{label}.cgi').read_bytes()) == []
         return core_graphs.read(receipt)
 
-    results = {}
+    settings = dict(env, SOURCE_DATE_EPOCH='946684800', KOVA_CACHE='0')
     for mode in ('off', 'on', 'repeat'):
-        settings = dict(env, SOURCE_DATE_EPOCH='946684800', XDG_CACHE_HOME=str(work / mode),
-                        KOVA_CACHE='1', KOVA_CACHE_VERIFY='0', KOVA_INTERNAL_CACHE_STATS='1')
-        for state, hits in (('cold', 0), ('warm', 2)):
-            if mode != 'off':
-                tsv, rows = work / f'{mode}-{state}.tsv', work / f'{mode}-{state}.cgi'
-                settings.update(KOVA_INTERNAL_CORE_GRAPHS=str(tsv), KOVA_INTERNAL_CORE_GRAPH_ROWS=str(rows))
-            result = subprocess.run([kova, 'build', '--out-dir=out', source.name], cwd=work,
-                                    env=settings, capture_output=True, timeout=30)
-            stats = (f'check summaries: probes 2 skipped {hits} verified 0 written {2 - hits}\n'
-                     f'native fragments: probes 2 early {hits} verified 0 written {2 - hits}\n')
-            assert result.returncode == 0 and result.stderr == stats.encode(), result
-            observed = result.stdout, result.stderr, source.read_bytes(), (work / 'out/graph').read_bytes()
-            shutil.rmtree(work / 'out')
-            if mode == 'off':
-                results[state] = observed
-                continue
-            assert observed == results[state], state
-            if mode != 'repeat':
-                continue
-            (_, graphs, tape, _), = compare_recordings(state)
-            assert sum(row[0] == 'fragment-hit' for row in tape) == hits, tape
-            entries = {name: digest for kind, name, digest in tape if kind == 'entry'}
-            if state == 'cold':
-                cold_entries = entries
-                assert sum(k[0] != '-' and k[-1] == 'pre-opt' for k in graphs) == 2, graphs
-                startup = {k: v for k, v in graphs.items() if k[0] == '-'}
-                assert startup, graphs
-            else:
-                assert graphs == startup, graphs
-                assert len(entries) == 2 and entries.keys() == cold_entries.keys()
-                assert all(entries[k] != cold_entries[k] for k in entries), entries
+        if mode != 'off':
+            tsv, rows = work / f'{mode}-dev.tsv', work / f'{mode}-dev.cgi'
+            settings.update(KOVA_INTERNAL_CORE_GRAPHS=str(tsv), KOVA_INTERNAL_CORE_GRAPH_ROWS=str(rows))
+        result = subprocess.run([kova, 'build', '--out-dir=out', source.name], cwd=work,
+                                env=settings, capture_output=True, timeout=30)
+        assert result.returncode == 0, result
+        observed = result.stdout, result.stderr, source.read_bytes(), (work / 'out/graph').read_bytes()
+        shutil.rmtree(work / 'out')
+        if mode == 'off':
+            baseline = observed
+        else:
+            assert observed == baseline, 'recording changed the development build'
+    (_, graphs, _, _), = compare_recordings('dev')
+    assert sum(k[0] != '-' and k[-1] == 'pre-opt' for k in graphs) == 2, graphs
 
     # Release demand suspends the caller, transports the receiver and
     # instantiates the generic. Only the surviving body reaches emission.
@@ -1596,11 +696,9 @@ def main(kova, work):
     tested = scoped_failure(kova, work)
     test_selection(kova, work, env)
     measurement_layout(kova, work, env)
-    first_written_type(kova, work, env)
     if 'KOVA_SELFHOST_STD_SNAPSHOT' in env:
         standalone_install(kova, work / 'standalone', env)
-    packed_replay(kova, work / 'packed', env)
-    generated_replay(kova, work / 'generated', env)
+    installed_pack(kova, work / 'packed', env)
     assert build_output_flags(kova) == ('--out-dir=.',), 'build output flag missing from CLI help'
     benchmark('lox', kova, work / 'bench', verify_lowered=False)
     subprocess.run(['bash', ROOT / 'tests/probes/checked-heap/probe.sh', kova, '', '', '--smoke'],
@@ -1611,16 +709,8 @@ def main(kova, work):
     assert check_docs.runs_here(kova), f'this machine\'s target missing from `kova build --help`: {built_targets(kova)}'
     soundness(kova, work, env, tested)
     acceptance(kova, work)
-    c_summary_history(kova, work / 'c-summary', env)
-    shared_header(kova, work / 'shared-header', env)
-    replay_diagnostics(kova, work / 'replay-diagnostics', env)
-    candidate_receipts(kova, work / 'precheck', env)
-    apply_receipts(kova, work, env)
-    body_cache_probes(kova, work / 'body-cache-probes', env)
-    graph_cache_probes(kova, work / 'graph-cache-probes', env)
+    graph_recordings(kova, work / 'graph-recordings', env)
     written_test_environment(kova, work / 'written-env', env)
-    checked_bodies(kova, work, env)
-    dump_cache_controls(kova, work, env)
     dump_test_cache(kova, work, env)
     recorder_environment(kova, work / 'recorder-env', env)
     core_graph_receipts(kova, work / 'core-graphs', env)

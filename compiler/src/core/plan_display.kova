@@ -132,27 +132,22 @@ fn display_key(ty: checked::ValueType, literal: bool) DisplayKey {
 // where one of those recipes has no plan.
 fn (p: mut Plan)->require_display(
     m: checked::Module,
-    log: mut checked::ReadBatch,
     ty: checked::ValueType,
     literal: bool,
 ) bool!PlanFault {
-    let id: u32 = try p->intern_display(m, mut log, Shown{ ty: ty, literal: literal })
+    let id: u32 = try p->intern_display(m, Shown{ ty: ty, literal: literal })
     return p.display.walk->settle(id)
 }
 
 // The entry of `shown`, interning it and, depth first, every entry it
 // reaches.
-fn (p: mut Plan)->intern_display(
-    m: checked::Module,
-    log: mut checked::ReadBatch,
-    shown: Shown,
-) u32!PlanFault {
+fn (p: mut Plan)->intern_display(m: checked::Module, shown: Shown) u32!PlanFault {
     let known: ?u32 = p.display.index.get(display_key(shown.ty, shown.literal))
     if known != null {
         return known
     }
     let base: usize = p.display.open.len()
-    let first: u32 = try p->open_display(m, mut log, shown)
+    let first: u32 = try p->open_display(m, shown)
     for p.display.open.len() > base {
         let top: usize = p.display.open.len() - 1
         let frame: DisplayFrame = p.display.open[top]
@@ -166,7 +161,7 @@ fn (p: mut Plan)->intern_display(
         let part: Shown = p.display.pending[usize(frame.pending + frame.next)]
         var child: ?u32 = p.display.index.get(display_key(part.ty, part.literal))
         if child == null {
-            child = try p->open_display(m, mut log, part)
+            child = try p->open_display(m, part)
         }
         p.display.children[usize(run.start + frame.next)] = child
         p.display.walk->link(frame.id, child)
@@ -176,15 +171,11 @@ fn (p: mut Plan)->intern_display(
 
 // Book `shown`'s entry and plan its step; its parts wait on `pending`.
 // The entry is booked first: a step may request an entry.
-fn (p: mut Plan)->open_display(
-    m: checked::Module,
-    log: mut checked::ReadBatch,
-    shown: Shown,
-) u32!PlanFault {
+fn (p: mut Plan)->open_display(m: checked::Module, shown: Shown) u32!PlanFault {
     let id: u32 = p.display.walk->reserve()
     p.display.index->put(display_key(shown.ty, shown.literal), id)
     var name: String = "${display_style(shown.literal)}.${mode_name(shown.ty.mode)}."
-    try p.spell_type(m, mut log, mut name, shown.ty.source)
+    try p.spell_type(m, mut name, shown.ty.source)
     p.display.entries->push(
         DisplayEntry{
             name: own name,
@@ -196,7 +187,7 @@ fn (p: mut Plan)->open_display(
         },
     )
     let pending = u32(p.display.pending.len())
-    let step: ?DisplayStep = try p->plan_display(m, mut log, shown)
+    let step: ?DisplayStep = try p->plan_display(m, shown)
     let count = u32(p.display.pending.len()) - pending
     let start = u32(p.display.children.len())
     for _ in 0..<count {
@@ -211,26 +202,16 @@ fn (p: mut Plan)->open_display(
 
 // The step of `shown`'s entry, its parts pushed on `pending`; null where
 // the recipe has no plan.
-fn (p: mut Plan)->plan_display(
-    m: checked::Module,
-    log: mut checked::ReadBatch,
-    shown: Shown,
-) ?DisplayStep!PlanFault {
+fn (p: mut Plan)->plan_display(m: checked::Module, shown: Shown) ?DisplayStep!PlanFault {
     let ty: checked::ValueType = shown.ty
-    let how: ?TextRecipe = try p.text_recipe(
-        m,
-        mut log,
-        ty,
-        TextStyle{ literal: shown.literal, .. },
-        false,
-    )
+    let how: ?TextRecipe = try p.text_recipe(m, ty, TextStyle{ literal: shown.literal, .. }, false)
     if how == null {
         return null
     }
     match how {
         TextRecipe.Custom => {
             p->request(how.function)
-            let formal: ?checked::ValueType = try p.display_formal(m, mut log, how.function, ty)
+            let formal: ?checked::ValueType = try p.display_formal(m, how.function, ty)
             if formal == null {
                 return null
             }
@@ -238,10 +219,10 @@ fn (p: mut Plan)->plan_display(
         }
         _ => {}
     }
-    if try p.value_layout(m, mut log, ty) == null {
+    if try p.value_layout(m, ty) == null {
         return null
     }
-    let shape: ValueShape = try p.value_shape(m, mut log, ty)
+    let shape: ValueShape = try p.value_shape(m, ty)
     match shape {
         ValueShape.Address => {
             p.display.pending->push(Shown{ ty: shape.stored, literal: shown.literal })
@@ -251,7 +232,7 @@ fn (p: mut Plan)->plan_display(
     }
     match how {
         TextRecipe.Optional => {
-            let literal: bool = try p.payload_literal(m, mut log, how.payload, shown.literal)
+            let literal: bool = try p.payload_literal(m, how.payload, shown.literal)
             p.display.pending->push(Shown{ ty: how.payload, literal: literal })
             return DisplayStep.Optional
         }
@@ -274,7 +255,7 @@ fn (p: mut Plan)->plan_display(
     if named == null {
         return null
     }
-    let decl: checked::TypeDecl = try p.type_row(m, mut log, named)
+    let decl: checked::TypeDecl = try p.type_row(m, named)
     let iface: ?checked::Interface = decl.interface_
     if iface != null {
         return DisplayStep.Dynamic{ word: display_word(iface, shown.literal) }
@@ -282,7 +263,7 @@ fn (p: mut Plan)->plan_display(
     if decl.c_record != null || decl.mutex || decl.func != null {
         return DisplayStep.Name{ text: String.over(m.text(decl.name)).clone() }
     }
-    let run: ?RunLayout = try p.run_layout(m, mut log, ty)
+    let run: ?RunLayout = try p.run_layout(m, ty)
     if run != null {
         if run.inline_count != 0 {
             if run.stride == null {
@@ -357,11 +338,10 @@ fn display_style(literal: bool) String {
 // text it writes as its second.
 fn (p: Plan).display_formal(
     m: checked::Module,
-    log: mut checked::ReadBatch,
     format: u32,
     ty: checked::ValueType,
 ) ?checked::ValueType!PlanFault {
-    let f: checked::Function = try p.function_row(m, mut log, format)
+    let f: checked::Function = try p.function_row(m, format)
     let at: ?checked::FactsId = m.bodies.body(f.body).facts
     if at == null {
         return null
@@ -381,7 +361,7 @@ fn (p: Plan).display_formal(
         return null
     }
     let formal = checked::ValueType{ source: first.source, mode: first.mode }
-    if formal.source != ty.source || !try p.read_argument_covered(m, mut log, formal, ty, true) {
+    if formal.source != ty.source || !try p.read_argument_covered(m, formal, ty, true) {
         return null
     }
     return formal
@@ -389,18 +369,13 @@ fn (p: Plan).display_formal(
 
 // Enumerate the formatters a display of `ty` reaches that can't be
 // planned: the type's written `format`, else its parts'.
-fn (p: mut Plan)->discover_format(
-    m: checked::Module,
-    log: mut checked::ReadBatch,
-    ty: checked::Type,
-    literal: bool,
-) !PlanFault {
+fn (p: mut Plan)->discover_format(m: checked::Module, ty: checked::Type, literal: bool) !PlanFault {
     var pending = List<Pending>.new()
     pending->push(Pending{ ty: ty, literal: literal })
     for pending.len() != 0 {
         let at: ?Pending = pending->pop()
         if at != null {
-            try p->discover_format_one(m, mut log, at, mut pending)
+            try p->discover_format_one(m, at, mut pending)
         }
     }
 }
@@ -414,7 +389,6 @@ struct Pending {
 // they are taken in order.
 fn (p: mut Plan)->discover_format_one(
     m: checked::Module,
-    log: mut checked::ReadBatch,
     at: Pending,
     pending: mut List<Pending>,
 ) !PlanFault {
@@ -424,7 +398,7 @@ fn (p: mut Plan)->discover_format_one(
     }
     p.display.discovered->put(key, true)
     var entry: String = "${format_style(at.literal)}:"
-    try p.key_type(m, mut log, mut entry, at.ty)
+    try p.key_type(m, mut entry, at.ty)
     p.discovery->push(own entry)
     var parts = List<Pending>.new()
     if at.ty.is_optional() {
@@ -437,7 +411,7 @@ fn (p: mut Plan)->discover_format_one(
         if named == null {
             return
         }
-        let decl: checked::TypeDecl = try p.type_row(m, mut log, named)
+        let decl: checked::TypeDecl = try p.type_row(m, named)
         let hook: ?u32 = decl.format
         if hook != null && (!at.literal || decl.format_literal) {
             p->request(hook)
@@ -456,7 +430,7 @@ fn (p: mut Plan)->discover_format_one(
         ) {
             return
         }
-        let item: ?checked::Type = try p.list_item(m, mut log, decl)
+        let item: ?checked::Type = try p.list_item(m, decl)
         if item != null {
             parts->push(Pending{ ty: item, literal: true })
         } else {

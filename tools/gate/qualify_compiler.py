@@ -26,7 +26,6 @@ def cold(work):
         path = work / key.lower()
         path.mkdir(parents=True)
         env[key] = str(path)
-    seed.compiler_deps(ROOT, env)
     return env
 
 

@@ -135,43 +135,8 @@ fn declaration_c_mark(decl: ast::Decl, src: diag::Source) ?ast::CcallMark {
     return null
 }
 
-// Like the specialization visitor, the installed reader can publish a checked
-// body to the observer. Its edge summary is independent of that body's store.
-pub interface MarkVisitor {
-    fn (v: mut Self)->validated_witnesses(types: mut TypeStore, visits: []ValidatedBorrow)
-
-    fn (v: mut Self)->specialized_bodies(
-        bodies: mut checked::Bodies,
-        types: mut TypeStore,
-        walk: WitnessReplay,
-        image: bool,
-    )
-
-    fn (v: mut Self)->reach_bodies(
-        bodies: checked::Bodies,
-        templates: mut StdTemplates,
-        types: mut TypeStore,
-        io: std::Io,
-    )
-
-    fn (v: Self).encode_checked(m: checked::Module, id: checked::BodyId, types: u32) ?List<u8>
-    fn (v: Self).restore_checked(
-        bodies: mut checked::Bodies,
-        bytes: own String,
-        types: u32,
-    ) ?checked::BodyId
-    fn (v: mut Self)->visit_mark_body(
-        bodies: checked::Bodies,
-        templates: mut StdTemplates,
-        types: mut TypeStore,
-        slot: u32,
-        io: std::Io,
-    ) ?ForeignReachBody
-}
-
 // zig: c_reach.zig:Graph.validate
 fn (g: ForeignReachGraph).validate(
-    visitor: mut MarkVisitor,
     templates: mut StdTemplates,
     input: mut BodyInput,
     bodies: checked::Bodies,
@@ -179,7 +144,6 @@ fn (g: ForeignReachGraph).validate(
     diags: mut diag::DiagnosticList,
     gaps: mut List<CheckGap>,
     fail_fast: bool,
-    io: std::Io,
 ) !RowError {
     var installed = Map<u32, ForeignReachBody>.new()
     for root in g.roots {
@@ -194,14 +158,12 @@ fn (g: ForeignReachGraph).validate(
         }
         let status: ForeignMarkReach = try g.reaches_c(
             mut installed,
-            mut visitor,
             mut templates,
             mut input,
             bodies,
             root.info,
             u.src,
             root.job.span.start,
-            io,
         )
         match status {
             ForeignMarkReach.Reaches => {}
@@ -264,7 +226,7 @@ fn mark_edges(
 }
 
 // Standalone, non-emitting visit: retain only edges, never temporary row IDs.
-pub fn mark_body_edges(bodies: checked::Bodies, f: checked::Function) ForeignReachBody {
+fn mark_body_edges(bodies: checked::Bodies, f: checked::Function) ForeignReachBody {
     let b: checked::Body = bodies.body(f.body)
     var edges = ForeignEdges{ .. }
     if f.pack_flags == null && !b.erred && !f.dispatch {
@@ -282,17 +244,39 @@ pub fn mark_body_edges(bodies: checked::Bodies, f: checked::Function) ForeignRea
     }
 }
 
+// Only the mark graph can demand another installed body here. Neither the live
+// function set nor the emitted image grows during this visit.
+// zig: checker/generics.zig:Instantiated.Mono.visitBody
+fn installed_mark_body(
+    bodies: checked::Bodies,
+    templates: mut StdTemplates,
+    types: TypeStore,
+    slot: u32,
+) ?ForeignReachBody {
+    let prefix: ?Prefix = types.installed()
+    if prefix == null {
+        return null
+    }
+    if prefix.from_source() {
+        return mark_body_edges(bodies, prefix.source_function(slot))
+    }
+    var module = checked::Module.new()
+    let f: ?checked::Function = templates->load(mut module, prefix, slot, null)
+    if f == null {
+        return null
+    }
+    return mark_body_edges(module.bodies, f)
+}
+
 // zig: c_reach.zig:Graph.reachesC
 fn (g: ForeignReachGraph).reaches_c(
     installed: mut Map<u32, ForeignReachBody>,
-    visitor: mut MarkVisitor,
     templates: mut StdTemplates,
     input: mut BodyInput,
     bodies: checked::Bodies,
     root: ForeignReachBody,
     src: diag::Source,
     start: u32,
-    io: std::Io,
 ) ForeignMarkReach!RowError {
     var pending = List<ForeignNode>.new()
     var seen = Set<ForeignNode>.new()
@@ -342,12 +326,11 @@ fn (g: ForeignReachGraph).reaches_c(
             ForeignNode.Function => {
                 if node.slot < input.written.start {
                     if !installed.contains(node.slot) {
-                        let visited: ?ForeignReachBody = visitor->visit_mark_body(
+                        let visited: ?ForeignReachBody = installed_mark_body(
                             bodies,
                             mut templates,
-                            mut input.types,
+                            input.types,
                             node.slot,
-                            io,
                         )
                         if visited != null {
                             installed->put(node.slot, own visited)

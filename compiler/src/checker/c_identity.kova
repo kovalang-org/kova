@@ -1,8 +1,6 @@
 //! Concrete identities for callback symbols. A header's logical name, not
 //! its path, typedef order or the type interner's indices, names its types.
 import c
-import kova_selfhost::package
-import kova_selfhost::diag
 import kova_selfhost::host
 import kova_selfhost::checked
 import kova_selfhost::c_table
@@ -10,21 +8,17 @@ import kova_selfhost::c_table
 // zig: body_identity.zig:concreteType
 fn (c: mut Engine)->engine_concrete_type(t: checked::Type) ?String!BodyError {
     var out = ""
-    if !try c->engine_write_type(mut out, t, false) {
+    if !try c->engine_write_type(mut out, t) {
         return null
     }
     return out
 }
 
 // zig: body_identity.zig:arguments
-fn (c: mut Engine)->engine_identity_arguments(
-    w: mut String,
-    args: []checked::Type,
-    receipt: bool,
-) bool!BodyError {
+fn (c: mut Engine)->engine_identity_arguments(w: mut String, args: []checked::Type) bool!BodyError {
     w->append("${args.len()}:")
     for arg in args {
-        if !try c->engine_write_type(mut w, arg, receipt) {
+        if !try c->engine_write_type(mut w, arg) {
             return false
         }
     }
@@ -49,42 +43,14 @@ fn (c: Engine).engine_identity_nominal(w: mut String, row: TypeRow) !BodyError {
     w->append(identity_part(row.declared_name.clone() ?? row.name.clone()))
 }
 
-// zig: body_identity.zig:receiptNamespace
-fn (c: Engine).engine_receipt_namespace(w: mut String, origin: SourceRef) !BodyError {
-    match origin {
-        SourceRef.File => {
-            let src: diag::Source = c.declaration_source(usize(origin.index))
-            w->append(image_namespace(src, c.input.packages))
-            if src.in_dependency() {
-                w->append("D")
-                let pkg: ?package::Package = c.input.packages.get(src.package)
-                if pkg == null {
-                    return BodyError.PrefixDamage
-                }
-                w->append(identity_part(pkg.version))
-            } else {
-                w->append("L")
-            }
-        }
-        _ => {
-            let path: ?String = c.engine_source_module(origin)
-            if path == null {
-                return BodyError.PrefixDamage
-            }
-            w->append("S${identity_part(path)}L")
-        }
-    }
-}
-
 struct EngineIdentityResult {
-    receipt: bool = false,
     text: String = "",
     yes: bool = false,
     failure: ?BodyError = null,
 }
 
 export fn engine_identity_continue(c: mut Engine, t: checked::Type, out: mut EngineIdentityResult) {
-    let yes: bool!BodyError = c->engine_write_type(mut out.text, t, out.receipt)
+    let yes: bool!BodyError = c->engine_write_type(mut out.text, t)
     out.failure = yes.error
     if yes.error == null {
         out.yes = yes
@@ -93,13 +59,9 @@ export fn engine_identity_continue(c: mut Engine, t: checked::Type, out: mut Eng
 
 #c(blocks)
 // zig: body_identity.zig:writeType
-fn (c: mut Engine)->engine_write_type(
-    w: mut String,
-    t: checked::Type,
-    receipt: bool,
-) bool!BodyError {
+fn (c: mut Engine)->engine_write_type(w: mut String, t: checked::Type) bool!BodyError {
     if host::stack_low() {
-        var out = EngineIdentityResult{ receipt: receipt, .. }
+        var out = EngineIdentityResult{ .. }
         let err: i32 = c::kova_host_fresh_stack(engine_identity_continue, mut c, t, mut out)
         if err != 0 {
             panic("could not start a thread for a deeply nested check: ${err}")
@@ -112,20 +74,17 @@ fn (c: mut Engine)->engine_write_type(
     }
     if t.is_optional() {
         w->append("?")
-        return try c->engine_write_type(mut w, t.item(), receipt)
+        return try c->engine_write_type(mut w, t.item())
     }
     if t.is_union() {
         w->append("!")
         return (
-            try c->engine_write_type(mut w, t.union_value(), receipt)
-            && try c->engine_write_type(mut w, t.union_error(), receipt)
+            try c->engine_write_type(mut w, t.union_value())
+            && try c->engine_write_type(mut w, t.union_error())
         )
     }
     if t == checked::ERR {
-        if receipt {
-            w->append("X")
-        }
-        return receipt
+        return false
     }
     let i: ?u32 = t.named_index()
     if i == null {
@@ -133,33 +92,16 @@ fn (c: mut Engine)->engine_write_type(
         return true
     }
     let s: TypeRow = (try c->engine_info_at(i)).clone()
-    if !receipt && (s.open || s.param) {
+    if s.open || s.param {
         return false
-    }
-    if s.param {
-        w->append("T")
-        try c.engine_receipt_namespace(mut w, s.src)
-        let path: String
-        let src: SourceRef = s.src
-        match src {
-            SourceRef.File => {
-                let file: diag::Source = c.declaration_source(usize(src.index))
-                path = file.package_path.clone() ?? file.name.clone()
-            }
-            _ => path = try c->engine_source_file(src)
-        }
-        w->append(identity_part(path))
-        w->append("${s.name_start}:")
-        w->append(identity_part(s.name))
-        return true
     }
     if s.pointer {
         w->append("*")
-        return try c->engine_write_type(mut w, s.args[0], receipt)
+        return try c->engine_write_type(mut w, s.args[0])
     }
     if s.array != null {
         w->append("A${s.array}:")
-        return try c->engine_write_type(mut w, s.args[0], receipt)
+        return try c->engine_write_type(mut w, s.args[0])
     }
     if s.func != null {
         w->append("F${s.func.modes.len()}:")
@@ -175,7 +117,7 @@ fn (c: mut Engine)->engine_write_type(
                 ParamMode.Own => w->append(identity_part("own"))
             }
         }
-        return try c->engine_identity_arguments(mut w, s.args, receipt)
+        return try c->engine_identity_arguments(mut w, s.args)
     }
     if s.c_record != null {
         let r: ?ForeignLayout = c.input.types.record_layout(t)
@@ -185,15 +127,11 @@ fn (c: mut Engine)->engine_write_type(
         if r.callback != null {
             w->append("E")
             let func: checked::Type = r.callback.func
-            return try c->engine_write_type(mut w, func, receipt)
+            return try c->engine_write_type(mut w, func)
         }
         let header: ?IdentityHeader = s.identity_header
         if header == null {
-            if receipt {
-                w->append("U")
-                w->append(identity_part(r.spelling))
-            }
-            return receipt
+            return false
         }
         let h: ForeignHeader = c.engine_abi_header(r.header)
         let ft: ?u32 = r.signature
@@ -215,13 +153,8 @@ fn (c: mut Engine)->engine_write_type(
     }
     w->append("N")
     let origin: TypeRow = try c->engine_info_at(s.engine_types_decl(i))
-    if receipt {
-        try c.engine_receipt_namespace(mut w, origin.src)
-        w->append(identity_part(origin.declared_name.clone() ?? origin.name.clone()))
-    } else {
-        try c.engine_identity_nominal(mut w, origin)
-    }
-    return try c->engine_identity_arguments(mut w, s.args, receipt)
+    try c.engine_identity_nominal(mut w, origin)
+    return try c->engine_identity_arguments(mut w, s.args)
 }
 
 // zig: body_identity.zig:foreignRecordName
@@ -481,73 +414,4 @@ fn (h: ForeignHeader).engine_write_foreign_type(
         }
     }
     return true
-}
-
-// The checked tree names a foreign record by its type row, but the logical
-// name lives in the declaring header. Keep no borrowed header or table after
-// publication. A written callback refers back to the ordinary type encoder.
-pub enum ForeignIdentity {
-    Named {
-        name: String,
-    },
-    Export {
-        func: checked::Type,
-    },
-}
-
-pub fn (input: BodyInput).foreign_identities() Map<u32, ForeignIdentity> {
-    var names = Map<u32, ForeignIdentity>.new()
-    input.record_identities(input.types.records, mut names)
-    for job in input.types.jobs {
-        input.record_identities(job.records, mut names)
-    }
-    return names
-}
-
-fn (input: BodyInput).record_identities(
-    records: Map<u32, ForeignLayout>,
-    names: mut Map<u32, ForeignIdentity>,
-) {
-    for entry in records.entries() {
-        let r: ForeignLayout = entry.value
-        if r.callback != null {
-            names->put(entry.key, ForeignIdentity.Export{ func: r.callback.func })
-            continue
-        }
-        let header: ?IdentityHeader = input.types.row(entry.key).identity_header
-        if header == null {
-            names->put(entry.key, ForeignIdentity.Named{ name: "U${identity_part(r.spelling)}" })
-            continue
-        }
-        let bound: ?ForeignHeader = input.c
-        let h: ?ForeignHeader
-        if bound != null && bound.number == r.header {
-            h = bound
-        } else if usize(r.header) < input.headers.len() {
-            h = input.headers[usize(r.header)]
-        } else {
-            h = null
-        }
-        if h == null || h.number != r.header || header.table.id != r.header {
-            // An unavailable header is not an unbound record. Leave this
-            // row unresolved, including any older version in the parent job.
-            names->remove(entry.key)
-            continue
-        }
-        let ft: ?u32 = r.signature
-        var name = "C"
-        if ft != null {
-            name = "Q"
-        }
-        name->append(identity_part(header.package))
-        name->append(identity_part(header.name))
-        if ft != null {
-            if !h.engine_write_foreign_function(mut name, ft) {
-                h.engine_opaque_callback(mut name, ft)
-            }
-        } else {
-            h.engine_foreign_record_name(mut name, r.spelling)
-        }
-        names->put(entry.key, ForeignIdentity.Named{ name: own name })
-    }
 }

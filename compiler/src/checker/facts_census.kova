@@ -4,12 +4,10 @@
 import std
 import std::fs
 import std::json
-import std::mem
 import std::process
 import std::random
 import std::serde
 import kova_selfhost::checked
-import kova_selfhost::checker
 import kova_selfhost::host
 
 struct FactCounts implements serde::Serialize {
@@ -32,7 +30,7 @@ struct FactProfile implements serde::Serialize {
     obligation_transitions: usize = 0 #key("obligation_transitions"),
 }
 
-struct FactsCensus implements serde::Serialize {
+pub struct FactsCensus implements serde::Serialize {
     input: String #key("input"),
     counts: FactGroups = FactGroups{ .. } #key("counts"),
     profile: FactProfile #key("profile"),
@@ -76,58 +74,54 @@ fn (counts: mut FactCounts)->inspect(
     return true
 }
 
-fn (report: mut FactsCensus)->inspect_template(
+fn (census: mut FactsCensus)->inspect_template(
     bodies: checked::Bodies,
     id: checked::BodyId,
-    verified: mut Map<u32, checker::ObligationCounts>,
+    verified: mut Map<u32, ObligationCounts>,
 ) {
-    if !report.counts.checked->inspect(bodies, id, false) {
+    if !census.counts.checked->inspect(bodies, id, false) {
         return
     }
-    let counts: ?checker::ObligationCounts = verified->remove(id.index)
+    let counts: ?ObligationCounts = verified->remove(id.index)
     if counts == null {
         panic("published facts without ownership verification")
     }
-    report.profile.obligation_bodies += 1
-    report.profile.obligation_edges += counts.edges
-    report.profile.obligation_transitions += counts.transitions
+    census.profile.obligation_bodies += 1
+    census.profile.obligation_edges += counts.edges
+    census.profile.obligation_transitions += counts.transitions
     for anon in bodies.anon_run(bodies.body(id).anons) {
-        report->inspect_template(bodies, anon.body, mut verified)
+        census->inspect_template(bodies, anon.body, mut verified)
     }
 }
 
-pub fn (d: mut CheckedDump)->begin_census(input: String) {
-    d.census = FactsCensus{
+pub fn FactsCensus.begin(input: String) FactsCensus {
+    return FactsCensus{
         input: input.clone(),
         profile: FactProfile{ check_cpu_ns: host::process_cpu_ns(), .. },
         ..
     }
 }
 
-pub fn (d: mut CheckedDump)->write_census(
+pub fn (census: mut FactsCensus)->write(
     dir: String,
     bodies: checked::Bodies,
     io: std::Io,
 ) !std::IoError {
-    var report: ?FactsCensus = mem::replace(mut d.census, null)
-    if report == null {
-        panic("facts census not started")
-    }
-    report.profile.check_cpu_ns = host::process_cpu_ns() - report.profile.check_cpu_ns
+    census.profile.check_cpu_ns = host::process_cpu_ns() - census.profile.check_cpu_ns
     // Concrete copies (including nested frames) are published during the
     // image walk. Each shares its original's rows and adds only an overlay.
     for i in 0..<bodies.body_count() {
         let body_id = checked::BodyId.of(i)
         let id: ?checked::FactsId = bodies.body(body_id).facts
         if id != null && bodies.fact_rows().facts(id).key.instance != checked::TEMPLATE_INSTANCE {
-            report.counts.specialized->inspect(bodies, body_id, true)
+            census.counts.specialized->inspect(bodies, body_id, true)
         }
     }
-    let absolute: ?String = try fs::realpath(report.input, io)
+    let absolute: ?String = try fs::realpath(census.input, io)
     if absolute != null {
-        report.input = own absolute
+        census.input = own absolute
     }
-    let text: String!serde::SerializeError = json::serialize(report)
+    let text: String!serde::SerializeError = json::serialize(census)
     if text.error != null {
         panic("cannot serialize facts census")
     }

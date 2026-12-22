@@ -402,68 +402,6 @@ class CheckCases(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'expected kova.toml'):
             check_cases.check('kova', self.case, self.root, self.root / 'shared')
 
-    def test_check_cache_compares_both_streams_and_status_after_priming(self):
-        (self.case / 'main.kova').touch()
-        prime = (0, b'formatted', b'')
-        cold = (1, b'diagnostic', b'')
-        for bad in [(0, cold[1], b''), (1, b'changed', b''), (1, cold[1], b'warning'), (-9, b'', b'')]:
-            with (self.subTest(bad=bad), TemporaryDirectory() as work,
-                  patch('case_program.command', side_effect=[prime, cold, cold, bad])):
-                row, actions, message = check_cases.check('kova', self.case, Path(work), self.root, 'check-cache')
-                self.assertEqual(row['status'], 'fail')
-                self.assertIn('reuse check', message)
-
-    def test_check_cache_requires_each_phase_in_order_with_its_controls(self):
-        (self.case / 'main.kova').touch()
-        with TemporaryDirectory() as work, patch('case_program.command', return_value=(0, b'', b'')):
-            row, actions, message = check_cases.check('kova', self.case, Path(work), self.root, 'check-cache')
-        self.assertEqual(row['status'], 'pass', message)
-
-        def validate(plan):
-            self.row['timing']['actions'] = plan
-            self.report.write_text(json.dumps(self.row) + '\n')
-            return check_cases.validate(self.report, {'example': self.case}, self.lines, cache='check-cache')
-
-        self.assertFalse(validate(actions))
-        prime, cold, verify, reuse = actions
-        self.assertTrue(validate([prime, cold, reuse, verify]))
-        self.assertTrue(validate([prime, cold, reuse, reuse]))
-        self.assertTrue(validate([prime, cold, verify | {'variant': 'check verify cache=1 verify=0'}, reuse]))
-        self.assertTrue(validate([prime, cold, verify]))
-
-    def test_fragment_cache_requires_fresh_matching_rows_and_real_replay(self):
-        (self.case / 'main.kova').touch()
-        frag = b'frag\thosted\tmain\tkey\n'
-
-        def command(argv, cwd, env):
-            nonlocal calls
-            calls += 1
-            if calls == 1:
-                (cwd / 'main.kova').write_text('rewritten')
-            else:
-                self.assertEqual((cwd / 'main.kova').read_text(), 'rewritten')
-            rows = frag if fault != 'pack' else frag.replace(b'key', b'pack:main')
-            if calls == 3 and fault == 'changed':
-                rows += frag
-            if calls % 4 == 0:
-                rows += {'store': b'store\t1\n', 'exact': b'world\texact\t3\t4\n'}.get(
-                    fault, b'world\texact\t3\t0\nworld\tcarried\t0\t9\n')
-            if fault != 'missing' or calls != 2:
-                (cwd / '.fragment-results').write_bytes(rows)
-            return 0, b'', b''
-
-        for fault in ('missing', 'changed', 'miss', 'exact', 'store', 'pack'):
-            with self.subTest(fault=fault), TemporaryDirectory() as work, patch('case_program.command', command):
-                calls = 0
-                row, actions, message = check_cases.check('kova', self.case, Path(work), self.root, 'fragment-cache')
-                self.assertEqual(row['status'] == 'pass', fault in ('exact', 'store', 'pack'), message)
-                self.assertFalse((self.case / 'main.kova').read_bytes())
-                if row['status'] == 'pass':
-                    self.row['timing']['actions'] = actions[:-1]
-                    self.report.write_text(json.dumps(self.row) + '\n')
-                    self.assertTrue(check_cases.validate(self.report, {'example': self.case}, self.lines,
-                                                         cache='fragment-cache'))
-
     def test_std_pack_fragments_match_what_source_compiles(self):
         """Each fault alone is red: only packs that hold exactly what the source compiles to pass."""
         (self.case / 'main.kova').touch()
@@ -479,10 +417,9 @@ class CheckCases(unittest.TestCase):
 
         def run(installed, source=entry + std + unused, results=((0, b'', b''),) * 2):
             def command(argv, cwd, env):
-                self.assertNotIn('KOVA_INTERNAL_CONTAIN', env)
                 phase = len(calls) % 3
                 self.assertEqual(env.get('KOVA_INTERNAL_NO_STD_PACK'), None if phase == 2 else '1')
-                self.assertEqual((env['KOVA_CACHE'], env['KOVA_INTERNAL_RESULT_HASHES_ALL']), ('0', '1'))
+                self.assertEqual(env['KOVA_CACHE'], '0')
                 self.assertEqual(env['KOVA_INTERNAL_STD_PACK_DIFF'], '1')
                 calls.append(argv[1])
                 (cwd / '.fragment-results').write_bytes(installed if phase == 2 else source)
@@ -490,7 +427,7 @@ class CheckCases(unittest.TestCase):
 
             calls = []
             with TemporaryDirectory() as work, patch('case_program.command', command):
-                return check_cases.check('kova', self.case, Path(work), self.root, 'std-pack-diff'), calls
+                return check_cases.check('kova', self.case, Path(work), self.root, packs=True), calls
 
         (row, actions, message), calls = run(good)
         self.assertEqual(row['status'], 'pass', message)
@@ -501,7 +438,7 @@ class CheckCases(unittest.TestCase):
         def validate(plan):
             self.row['timing']['actions'] = plan
             self.report.write_text(json.dumps(self.row) + '\n')
-            return check_cases.validate(self.report, {'example': self.case}, self.lines, cache='std-pack-diff')
+            return check_cases.validate(self.report, {'example': self.case}, self.lines, packs=True)
 
         self.assertFalse(validate(actions))
         self.assertTrue(validate(actions[:-1]))

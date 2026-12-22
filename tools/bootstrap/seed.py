@@ -14,7 +14,6 @@ import subprocess
 import sys
 import tarfile
 import tempfile
-import tomllib
 
 
 ASSETS = Path('bin/kova-runtime')
@@ -30,67 +29,6 @@ def require(ok, message):
 
 def digest(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
-
-
-# Only the compiler's pinned Git input crosses into a fresh build cache. The
-# seed checks BLAKE3 on every resolution; SHA-256 also checks transfers and
-# shared build hits without executing a compiler or allowing a repair fetch.
-KSTASH = dict(git='https://github.com/kovalang-org/kstash', version='0.1.1',
-              hash='b3:70050bf1337b3d3169d6c028b0949b13f3a9408e1be29fb12f9638bea0c8da9d')
-KSTASH_ENTRY = Path('kova/deps') / (KSTASH['hash'].replace(':', '-') + '-d7a61deb1c7f8bab')
-KSTASH_TREE = 'b5ec08d92bca2f272d603bef5042e84320d907c7ca68e222aedcccf85f1ce603'
-
-
-def cache_home(env):
-    home = env.get('XDG_CACHE_HOME') or (Path(env['HOME']) / '.cache' if env.get('HOME') else None)
-    require(home, 'set XDG_CACHE_HOME or HOME for the offline compiler dependency')
-    return Path(home)
-
-
-def verify_dependency(entry):
-    require(entry.is_dir() and not entry.is_symlink(),
-            f'missing offline compiler dependency: {entry}; run tools/bootstrap/seed.py deps first')
-    tree = hashlib.sha256()
-    for path in sorted(entry.rglob('*')):
-        require(not path.is_symlink(), f'linked compiler dependency: {path}')
-        if not path.is_dir():
-            require(path.is_file(), f'invalid compiler dependency: {path}')
-            tree.update(str(path.relative_to(entry)).encode() + b'\0' + hashlib.sha256(path.read_bytes()).digest())
-    require(tree.hexdigest() == KSTASH_TREE, f'wrong SHA-256 for cached kstash: {entry}')
-
-
-def compiler_deps(root, env, *, stage=True):
-    manifest = root / 'compiler/kova.toml'
-    deps = tomllib.loads(manifest.read_text()).get('deps', {})
-    git = {name: spec for name, spec in deps.items() if 'git' in spec}
-    env['GIT_ALLOW_PROTOCOL'] = 'none'
-    if not git:
-        return
-    require(git == {'kstash': KSTASH}, f'unexpected compiler Git dependency or hash in {manifest}')
-    dest = cache_home(env) / KSTASH_ENTRY
-    if stage:
-        source = cache_home(os.environ) / KSTASH_ENTRY
-        verify_dependency(source)
-        shutil.copytree(source, dest, symlinks=True)
-    verify_dependency(dest)
-
-
-def provision(kova, env):
-    entry = cache_home(os.environ) / KSTASH_ENTRY
-    if not entry.exists() and not entry.is_symlink():
-        if 'GIT_ALLOW_PROTOCOL' in os.environ:
-            env = dict(env, GIT_ALLOW_PROTOCOL=os.environ['GIT_ALLOW_PROTOCOL'])
-        # Resolve the pinned line with Kova, not a separate Git downloader.
-        with tempfile.TemporaryDirectory() as tmp:
-            probe = Path(tmp)
-            (probe / 'src').mkdir()
-            (probe / 'src/probe.kova').write_text('pub fn ok() {}\n')
-            line = ', '.join(f'{key} = "{value}"' for key, value in KSTASH.items())
-            (probe / 'kova.toml').write_text('name = "probe"\nversion = "0.1.0"\n[deps]\nkstash = { ' + line + ' }\n')
-            subprocess.run([kova, 'check', '.'], cwd=probe, check=True,
-                           env=dict(env, XDG_CACHE_HOME=str(cache_home(os.environ).resolve())))
-    verify_dependency(entry)
-    print(entry)
 
 
 def host(*, minimum=(2, 38)):
@@ -279,6 +217,7 @@ def verify(root, pin):
 
 
 def environment(root, pin, work):
+    # The compiler has no Git dependency, and nothing may fetch one.
     root = root.resolve(strict=True)
     manifest = verify(root, pin)
     # Reproduce seeds that explicitly pin system ld. Otherwise use the usual
@@ -299,7 +238,7 @@ def environment(root, pin, work):
                 KOVA=str(root / 'bin/kova'), KOVA_SELFHOST_RUNTIME_BIN=str(root / 'bin'),
                 KOVA_SELFHOST_RUNTIME_ID=manifest['runtime_id'],
                 KOVA_SELFHOST_STD_PREFIX=str(root / ASSETS / 'std-prefix.image'),
-                KOVA_SELFHOST_STD_SOURCE=str(root / 'lib/std'))
+                KOVA_SELFHOST_STD_SOURCE=str(root / 'lib/std'), GIT_ALLOW_PROTOCOL='none')
 
 
 def main():
@@ -319,11 +258,9 @@ def main():
     install.add_argument('darwin', type=Path, help='verified SDK transfer directory')
     install.add_argument('darwin_sha256', help='manifest digest from the macOS build job')
     install.add_argument('dest', type=Path, help='new directory for kova and kova-runtime')
-    deps = commands.add_parser('deps', help='fetch and verify the compiler Git dependency')
     run = commands.add_parser('run')
-    for command in (deps, run):
-        command.add_argument('seed', type=Path)
-        command.add_argument('sha256')
+    run.add_argument('seed', type=Path)
+    run.add_argument('sha256')
     run.add_argument('args', nargs=argparse.REMAINDER)
     args = parser.parse_args()
     if args.command in ('capture-release', 'shadow-release', 'install-release'):
@@ -342,16 +279,6 @@ def main():
         return 0
     with tempfile.TemporaryDirectory(dir='/tmp') as tmp:
         env = environment(args.seed, args.sha256, Path(tmp))
-        if args.command == 'deps':
-            return provision(env['KOVA'], env)
-        # Only `deps` may fetch, even when running from outside the source tree.
-        env['GIT_ALLOW_PROTOCOL'] = 'none'
-        if args.args and args.args[0] not in ('--version', 'version', '--help'):
-            cwd = Path.cwd()
-            for root in (cwd, *cwd.parents):
-                if (root / 'compiler/kova.toml').is_file():
-                    compiler_deps(root, env)
-                    break
         return subprocess.call([env['KOVA'], *args.args], env=env)
 
 

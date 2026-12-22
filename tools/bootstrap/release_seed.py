@@ -169,7 +169,7 @@ def generate(source, proof, *, public, target=TARGET):
     metadata = inputs()
 
     if public:
-        seed.require(package.get('deps') == {'kstash': seed.KSTASH}, 'unexpected release dependencies')
+        seed.require('deps' not in package, 'unexpected release dependencies')
         if not mac:
             stamp = native_assets.asset_stamp(root, metadata)
 
@@ -183,15 +183,12 @@ def generate(source, proof, *, public, target=TARGET):
         cpu = after.ru_utime + after.ru_stime - before.ru_utime - before.ru_stime
         print(f'{name}: {cpu:.2f}s CPU, {time.monotonic() - start:.2f}s wall', flush=True)
         seed.require(seed_build.sources(root / 'compiler') == metadata['compiler'], f'{name} changed compiler sources')
-        if public:
-            seed.compiler_deps(root, env, stage=False)
 
     def environment(work, driver):
         work.mkdir()
         env = seed.environment(parent, pin, work)
         env.pop('LIBRARY_PATH')
         env.update(deps)
-        seed.compiler_deps(root, env)
         if driver:
             env.pop('KOVA_SELFHOST_STD_SOURCE')
             env.update(verify_switch.runtime(root, reference), KOVA=str(driver))
@@ -233,8 +230,6 @@ def generate(source, proof, *, public, target=TARGET):
         asset_env = environment(proof / 'assets', None)
         native_assets.install(root, reference, bridge, metadata, asset_env, [], os.environ, cold=public,
                               reader_host=target)
-        if public:
-            seed.compiler_deps(root, asset_env, stage=False)
     if public:
         writer = seed.digest(reference / 'runtime_index')
     assets = reference / seed.ASSETS
@@ -266,7 +261,7 @@ def generate(source, proof, *, public, target=TARGET):
                     std_writer=seed.digest(bridge))
     if public:
         manifest.update(target=target, checks=True, assets=inventory, inputs=metadata,
-                        dependency=seed.KSTASH_TREE, index_writer=writer, runtime_id=stamp)
+                        index_writer=writer, runtime_id=stamp)
     else:
         manifest['tests'] = seed.digest(proof / 'tests.log')
     return manifest

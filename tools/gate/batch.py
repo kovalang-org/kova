@@ -268,9 +268,6 @@ class Gate:
         self.needs = {}  # lane → the lanes it waited for, for the critical path
 
     def import_worker(self, bootstrap):
-        if self.config['shard'] in ('package', 'probes'):
-            self.env['XDG_CACHE_HOME'] = str(bootstrap / 'cache')
-            seed.compiler_deps(self.root, self.env, stage=False)
         return verify_switch.import_install(self.root, bootstrap, self.sha)
 
     def stage_compiler(self, source):
@@ -906,7 +903,7 @@ def plan(cfg):
                                ', and the TLS suites that run on macOS' if cfg.get('tls_suites') else '')
                            + ('' if here == 'macos-arm64' else '; an unreachable Mac fails it'))
     for lane, why in (
-            ('build-pairs', 'development builds after an edit against fresh builds, and reuse of an unchanged executable'),
+            ('build-pairs', 'reuse of an unchanged executable, and builds after an edit against fresh ones'),
             ('std-pack', 'Python native case pass with verified candidate packs'),
             ('std-pack-diff', 'every packed development fragment against source, by form and symbol'),
             ('release-compile', 'ordinary release compilations, chunks of 24; lowered verification'),
@@ -1318,13 +1315,11 @@ def batch(g):
     full = cfg.get('full')
 
     def case_lanes():
-        # Audit the ordinary pass, including lowering. Recompute hits so no cached body skips the audit.
-        contain = {'KOVA_INTERNAL_CONTAIN': '1', 'KOVA_CACHE_VERIFY': '1'}
-        lanes = [Lane('cases', executable, 18, env=contain)]
+        lanes = [Lane('cases', executable, 18)]
         if 'sanitized-runtime' in runs:
             lanes.append(Lane('sanitized-runtime', sanitized_cases(executable, cfg['sanitized_filter'], changed,
                                                                    classes if full else None), 9, 'sanitized-runtime'))
-        lanes += [Lane('cases-diagnostics', diag, 42, env={**contain, 'CC': 'gcc'}),
+        lanes += [Lane('cases-diagnostics', diag, 42, env={'CC': 'gcc'}),
                   Lane('checking-heap', (select(scope, cfg['heap_filter']) | changed) - diag,
                        size=24, route='checked-heap'),
                   Lane('written-static', executable, 48, 'written-static'),
@@ -1547,7 +1542,7 @@ def std_case_pass(g, scope, lane):
     failures = step.errors(allowed=(0, 1, 125) if case_pass else (0,))
     mode = 'check' if diff else 'written-static' if '--mode=written-static' in flags else 'ordinary'
     failures += check_cases.validate(report, scope, step.summary, mode, case_pass.ratchet if case_pass else None,
-                                     cache=lane if diff else None)
+                                     packs=diff)
     if case_pass or diff:
         try:
             rows = case_rows(report, set(scope))
@@ -1570,8 +1565,8 @@ def std_case_pass(g, scope, lane):
 
 
 def build_pairs(g, kova):
-    """Development builds after an edit agree with fresh ones: signature edits, then a whole executable's receipt,
-    with the installed std and with a live source tree."""
+    """A development build that can reuse a whole executable agrees with a fresh one, after each edit to what the
+    receipt covers, with the installed std and with a live source tree."""
     lane = 'build-pairs'
     g.start(lane)
     failures = []
@@ -1670,13 +1665,9 @@ UNIT_TEST_FILES = (
     'src/package_io.test.kova',
     'src/parser/format.test.kova',
     'src/parser/std_index.test.kova',
-    'src/seam/native_replay.test.kova',
     'src/std_assets/assets.test.kova',
     'src/store/blake3.test.kova',
     'src/store/blobs.test.kova',
-    'src/store/body.test.kova',
-    'src/store/body_hash.test.kova',
-    'src/store/package.test.kova',
     'src/system_cc.test.kova',
     'src/target/target.test.kova',
     'src/target_route.test.kova',

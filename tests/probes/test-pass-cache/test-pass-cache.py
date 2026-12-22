@@ -258,12 +258,10 @@ test "local dependency" {
 }
 ''')
 select = ('src/use.test.kova',)
-# Store the reached fragments with their wire digests. A fresh encoding,
-# verification and a hit must all key the same pass. KOVA_CACHE=0
-# forces fresh fragments, unlike --no-cache which also bypasses passes.
+# The pass's key is of what the test reaches, so it holds with KOVA_CACHE=0 too:
+# unlike --no-cache, that keeps the pass cache.
 verdicts(run(*select, cwd='consumer', KOVA_CACHE='1'), **{'local dependency': 'pass'})
 verdicts(run(*select, cwd='consumer', KOVA_CACHE='0'), **{'local dependency': 'cached'})
-verdicts(run(*select, cwd='consumer', KOVA_CACHE_VERIFY='1', KOVA_CACHE='1'), **{'local dependency': 'cached'})
 # A layout-only change beyond the selected test's helper must fail before any cache lookup.
 misnamed = supplier.rename(supplier.with_name('Answer.kova'))
 out = run(*select, cwd='consumer', status=1)

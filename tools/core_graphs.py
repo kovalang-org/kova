@@ -8,14 +8,33 @@ equal; malformed input raises ValueError. CLI exits 0/1/2 (equal/different/bad i
 import argparse
 from itertools import zip_longest
 from pathlib import Path
+import re
 from struct import unpack_from
 import sys
 
-from checked_bodies import DIGEST, HEX, KEY, check_key, describe as describe_body
-
+KEY = ('package', 'file', 'start', 'end', 'role', 'instantiation')
+DIGEST = re.compile('[a-f0-9]{32}')
+HEX = re.compile('(?:[a-f0-9]{2})+')
 LANE = ('target', 'action', 'route', 'tier', 'snapshot', 'convention', 'trace',
         'checks', 'sanitizer', 'opt-config')
 FIELDS = ('lanes', 'ops', 'blocks', 'slots', 'sites', 'constants', 'abi', 'status')
+
+
+def check_key(key: tuple) -> None:
+    _, pkg, path, start, end, role, inst = key
+    if (not HEX.fullmatch(pkg) or not HEX.fullmatch(path) or not role
+            or not 0 <= int(start) <= int(end)
+            or (inst not in ('ordinary', 'template')
+                and not (inst.startswith('concrete') and HEX.fullmatch(inst[len('concrete'):])))):
+        raise ValueError(f'invalid key: {key!r}')
+
+
+def describe_body(key: tuple) -> str:
+    lane, pkg, file, start, end, role, instantiation = key
+    text = lambda value: bytes.fromhex(value).decode('utf-8', 'backslashreplace')
+    if instantiation.startswith('concrete'):
+        instantiation = 'concrete ' + repr(text(instantiation[len('concrete'):]))
+    return f'lane {lane} {text(pkg)}:{text(file)}[{start},{end}) {role} {instantiation}'
 
 
 def body_key(lane, cols):

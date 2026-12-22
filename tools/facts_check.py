@@ -173,7 +173,7 @@ def witness_runs(root, scratch):
         work = scratch / case
         reports, env = census_env(work, {'XDG_CACHE_HOME': str(work / 'cache')})
         if command == 'build':
-            # --no-cache bypasses the body cache, not installed packs. Count std helpers from source too.
+            # --no-cache keeps the installed packs. Count std helpers from source too.
             env['KOVA_INTERNAL_NO_STD_PACK'] = '1'
         source = work / original.name
         shutil.copyfile(root / original, source)

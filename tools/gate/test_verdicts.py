@@ -136,10 +136,10 @@ class Verdicts(unittest.TestCase):
                 self.assertTrue(verdicts.qualified_checks(report, keys))
 
     def test_missing_duplicate_and_red_summary(self):
-        green = 'signature pairs: 9 passed'
-        self.assertIsNone(verdicts.require([green], green, candidates='signature pairs:'))
-        for bad in ([], ['signature pairs: 8 passed'], [green, 'signature pairs: partial'], [green, green]):
-            self.assertIsNotNone(verdicts.require(bad, green, candidates='signature pairs:'), bad)
+        green = 'program pairs: live std passed'
+        self.assertIsNone(verdicts.require([green], green, candidates='program pairs:'))
+        for bad in ([], ['program pairs: installed std passed'], [green, 'program pairs: partial'], [green, green]):
+            self.assertIsNotNone(verdicts.require(bad, green, candidates='program pairs:'), bad)
 
     def test_cases_counts_and_skips(self):
         self.assertFalse(verdicts.cases(['checked-heap cases: 3 cases, 0 failed'], 'checked-heap', 3))
@@ -529,7 +529,7 @@ class Receipts(unittest.TestCase):
                 errors = std_case_pass(g, paths, 'std-pack')
                 self.assertEqual(bool(errors), status == 'fail' or rc == 2)
                 self.assertEqual(invoke.call_args.args[2][5:7], ['--mode=written-static', '--target=linux-arm64'])
-                validate.assert_called_once_with(report, paths, step.summary, 'written-static', 'linux-arm64', cache=None)
+                validate.assert_called_once_with(report, paths, step.summary, 'written-static', 'linux-arm64', packs=False)
 
     def test_mac_pack_pass_is_its_lane_s_first_pass_on_the_candidate(self):
         from batch import CASE_JOBS, std_case_pass

@@ -29,145 +29,10 @@ fn word(bytes: []u8, at: usize) u32!WireError {
     return u32(read(bytes, at, 4))
 }
 
-// A whole fixture held in memory. Sections are read in their stored order.
-pub struct Fixture {
-    bytes: String,
-    objects: [2]usize = [0, 0],
-    sections: List<[2]usize> = List<[2]usize>.new(),
-    magic_len: usize = 0,
-}
-
-pub fn Fixture.open(bytes: own String, magic: String) Fixture!WireError {
-    var f = Fixture{ bytes: own bytes, .. }
-    let all: []u8 = f.bytes
-    let m: []u8 = magic
-    if all.len() < m.len() || all[0..<m.len()] != m {
-        return WireError.BadFixture
-    }
-    f.magic_len = m.len()
-    var at: usize = m.len()
-    let directory = usize(try word(all, at))
-    at += 4
-    if directory % 4 != 0 || all.len() - at < directory {
-        return WireError.BadFixture
-    }
-    at += directory
-    let size = usize(try word(all, at))
-    at += 4
-    if all.len() - at < size {
-        return WireError.BadFixture
-    }
-    f.objects = [at, at + size]
-    at += size
-    for at < all.len() {
-        let n = usize(try word(all, at))
-        at += 4
-        if all.len() - at < n {
-            return WireError.BadFixture
-        }
-        f.sections->push([at, at + n])
-        at += n
-    }
-    return f
-}
-
-// A fixture has a directory of offsets. Prefix rows instead name objects
-// by offset directly. Both borrow the object region from its sole owner.
-struct ObjectView {
-    directory: String,
-    region: String,
-}
-
-fn (f: Fixture).object_view() ObjectView in f {
-    return ObjectView{
-        directory: f.bytes[(f.magic_len + 4)..<(f.objects[0] - 4)],
-        region: f.bytes[f.objects[0]..<f.objects[1]],
-    }
-}
-
-fn prefix_objects(bytes: []u8) ObjectView in bytes {
-    return ObjectView{ directory: "", region: String.over(bytes) }
-}
-
-pub fn (f: Fixture).section_count() usize {
-    return f.sections.len()
-}
-
-// Row `i` of section `s` after its check, which must match `key`.
-pub fn (f: Fixture).row(s: usize, key: u64, i: usize) []u8!WireError in f {
-    if s >= f.sections.len() {
-        return WireError.BadFixture
-    }
-    let span: [2]usize = f.sections[s]
-    return try section_row(f.bytes.bytes()[span[0]..<span[1]], key, i)
-}
-
-// Row `i` of a counted row section after its check, which must match `key`.
-pub fn section_row(data: []u8, key: u64, i: usize) []u8!WireError in data {
-    let stored: []u8 = try stored_section_row(data, i)
-    if stored.len() < 8 {
-        return WireError.BadFixture
-    }
-    let body: []u8 = stored[8..]
-    if read(stored, 0, 8) != image::wyhash(key ^ u64(i), body) {
-        return WireError.BadFixture
-    }
-    return body
-}
-
-// The number of rows of a counted row section.
-pub fn section_rows(data: []u8) usize!WireError {
-    return usize(try word(data, 0))
-}
-
-// Section `s` as stored: its count, row ends and rows.
-pub fn (f: Fixture).section_bytes(s: usize) String!WireError {
-    if s >= f.sections.len() {
-        return WireError.BadFixture
-    }
-    let span: [2]usize = f.sections[s]
-    var out = List<u8>.new()
-    out->append(f.bytes.bytes()[span[0]..<span[1]])
-    return String.from(own out)
-}
-
-// The bytes before the object directory: the format's magic.
-pub fn (f: Fixture).magic() []u8 in f {
-    return f.bytes.bytes()[0..<f.magic_len]
-}
-
-pub fn (f: Fixture).rows(s: usize) usize!WireError {
-    if s >= f.sections.len() {
-        return WireError.BadFixture
-    }
-    let span: [2]usize = f.sections[s]
-    return usize(try word(f.bytes.bytes()[span[0]..<span[1]], 0))
-}
-
-pub fn (f: Fixture).object_count() usize {
-    return (f.objects[0] - f.magic_len - 8) / 4
-}
-
-// Object `i`'s fields, or null when its check does not name `key`.
-pub fn (f: Fixture).object(i: usize, key: u64) ?[]u8!WireError in f {
-    return try f.object_view().object(i, key)
-}
-
-fn (f: ObjectView).offset(i: usize) usize!WireError {
-    if i >= f.directory.len() / 4 {
-        return WireError.BadFixture
-    }
-    return usize(u32.from_little_endian(f.directory.bytes()[(4 * i)..<(4 * i + 4)]))
-}
-
-fn (f: ObjectView).object(i: usize, key: u64) ?[]u8!WireError in f {
-    return try f.object_at(try f.offset(i), key)
-}
-
 // The fields of the object at `offset` in the object region, or null when
 // its check does not name `key`.
-fn (f: ObjectView).object_at(offset: usize, key: u64) ?[]u8!WireError in f {
-    let stored: []u8 = try f.stored_object_at(offset)
+fn object_at(region: []u8, offset: usize, key: u64) ?[]u8!WireError in region {
+    let stored: []u8 = try stored_object_at(region, offset)
     let body: []u8 = stored[12..]
     if read(stored, 4, 8) != image::wyhash(key ^ u64(offset), body) {
         return null
@@ -175,14 +40,7 @@ fn (f: ObjectView).object_at(offset: usize, key: u64) ?[]u8!WireError in f {
     return body
 }
 
-// Object `i` as stored: its size, its check and its fields.
-pub fn (f: Fixture).stored_object(i: usize) []u8!WireError in f {
-    let view: ObjectView = f.object_view()
-    return try view.stored_object_at(try view.offset(i))
-}
-
-fn (f: ObjectView).stored_object_at(offset: usize) []u8!WireError in f {
-    let region: []u8 = f.region
+fn stored_object_at(region: []u8, offset: usize) []u8!WireError in region {
     if offset > region.len() {
         return WireError.BadFixture
     }
@@ -193,44 +51,12 @@ fn (f: ObjectView).stored_object_at(offset: usize) []u8!WireError in f {
     return region[offset..<(offset + 12 + size)]
 }
 
-// Row `i` of section `s` as stored: its check and its fields.
-pub fn (f: Fixture).stored_row(s: usize, i: usize) []u8!WireError in f {
-    if s >= f.sections.len() {
-        return WireError.BadFixture
-    }
-    let span: [2]usize = f.sections[s]
-    return try stored_section_row(f.bytes.bytes()[span[0]..<span[1]], i)
-}
-
-// Row `i` of a counted row section as stored: its check and its fields.
-fn stored_section_row(data: []u8, i: usize) []u8!WireError in data {
-    let n = usize(try word(data, 0))
-    if i >= n || n > (data.len() - 4) / 12 {
-        return WireError.BadFixture
-    }
-    let base: usize = 4 + 4 * n
-    let start: usize
-    if i != 0 {
-        start = usize(try word(data, 4 * i))
-    } else {
-        start = base
-    }
-    let end = usize(try word(data, 4 * i + 4))
-    if start < base || end < start || end > data.len() {
-        return WireError.BadFixture
-    }
-    return data[start..<end]
-}
-
 // Reads fields in their stored order from one row or object.
 pub struct Cursor {
-    // Only compact body streams have a declaration-world type bound.
-    declared: ?u32 = null,
     reserved: usize = 0,
     pub at: usize = 0,
 }
 
-// External readers consume fixed-width fixture rows, never compact bodies.
 pub fn Cursor.new(at: usize) Cursor {
     return Cursor{ at: at, .. }
 }
@@ -244,39 +70,11 @@ pub fn (c: mut Cursor)->int(bytes: []u8, n: usize) u64!WireError {
     return v
 }
 
-fn (c: mut Cursor)->small(bytes: []u8, width: usize) u64!WireError {
-    let tag: u64 = try c->int(bytes, 1)
-    if tag < 192 {
-        return tag
-    }
-    if tag < 254 {
-        let value: u64 = ((tag - 192) << 8) | try c->int(bytes, 1)
-        if value < 192 {
-            return WireError.BadFixture
-        }
-        return value
-    }
-    if tag == 254 {
-        return u64(NO_VALUE)
-    }
-    let value: u64 = try c->int(bytes, width)
-    if value < 62 * 256 || value == u64(NO_VALUE) {
-        return WireError.BadFixture
-    }
-    return value
-}
-
 pub fn (c: mut Cursor)->word(bytes: []u8) u32!WireError {
-    if c.declared != null {
-        return u32(try c->small(bytes, 4))
-    }
     return u32(try c->int(bytes, 4))
 }
 
 pub fn (c: mut Cursor)->wide(bytes: []u8) u64!WireError {
-    if c.declared != null {
-        return try c->small(bytes, 8)
-    }
     return try c->int(bytes, 8)
 }
 

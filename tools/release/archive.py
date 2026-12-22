@@ -51,7 +51,6 @@ LICENSES = {
     'gcc/COPYING.RUNTIME': 'tools/release/licenses/gcc/COPYING.RUNTIME',
     'musl/COPYRIGHT': 'lib/std/math/musl/COPYRIGHT',
     'mimalloc/LICENSE': 'vendor/mimalloc/LICENSE',
-    'kstash/LICENSE': 'vendor/kstash/LICENSE',
     'hacl/LICENSE.txt': 'lib/std/crypto/hacl/LICENSE.txt',
     'hacl/LICENSE': 'lib/std/crypto/hacl/LICENSE',
     'fiat-crypto/LICENSE-MIT': 'lib/std/crypto/fiat/LICENSE-MIT',
@@ -72,7 +71,7 @@ def check_components(root):
     # The reader and static link bundles share licences with Aro and musl.
     vendors = {p.name for p in (root / 'vendor').iterdir() if p.is_dir()}
     package = tomllib.loads((root / 'compiler/kova.toml').read_text())
-    if (vendors != {'aro', 'cread', 'kstash', 'mimalloc', 'runtime'} or set(package['deps']) != {'kstash'}
+    if (vendors != {'aro', 'cread', 'mimalloc', 'runtime'} or 'deps' in package
             or set(package['c']['libs']) != {'kova_cread', 'm'}):
         raise ValueError('compiler dependencies changed; review THIRD_PARTY_NOTICES.md')
     for directory in ('vendor', 'lib/std', 'lib/runtime', 'tools/release/licenses'):

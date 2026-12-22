@@ -283,8 +283,6 @@ def export_install(out, dest, sha):
     fixture = out / 'rebuild/bin/kova-threads'
     if fixture.exists():
         fixture.rename(dest / 'linux/bin/kova-threads')
-    # Only the pinned entry, never the builder's other caches.
-    seed.compiler_deps(out, {'XDG_CACHE_HOME': str(dest / 'cache')})
     (dest / 'linux.sha256').write_text(seed_build.sources(dest / 'linux'))
     (dest / 'source').write_text(sha)
 
@@ -320,7 +318,6 @@ def mac_bootstrap(root, out, source, *, kits, threaded=False):
         env = seed.environment(builder, pin, work)
         env.pop('LIBRARY_PATH')
         env.update(deps)
-        seed.compiler_deps(root, env)
         if name != 'A':
             env.pop('KOVA_SELFHOST_STD_SOURCE')
             env.update(runtime(root, native), KOVA=str(driver))
@@ -409,7 +406,6 @@ def bootstrap(root, out, source, *, mode, cross=False, queue_log=None, compiler_
             # configuration, but separate scratch and all non-std caches.
             env = dict(env, HOME=str(out / 'home'), TMPDIR=str(work), XDG_CACHE_HOME=str(work / 'cache'),
                        KOVA_INTERNAL_BOOTSTRAP_STD_C=str(out / 'std-c'))
-            seed.compiler_deps(root, env)
         with (out / (name + '.log')).open('w') as log:
             # Queue as the caller, then enter the isolated build environment.
             isolate = ['/usr/bin/env', '-i', *(f'{k}={v}' for k, v in env.items())]

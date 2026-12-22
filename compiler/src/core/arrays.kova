@@ -5,31 +5,29 @@ import kova_selfhost::checked
 
 fn (t: mut Types)->lower_run(
     m: checked::Module,
-    log: mut checked::ReadBatch,
     source: checked::Type,
     mode: checked::Mode,
 ) ?RunLayout {
-    let decl: ?checked::TypeDecl = log->declaration(m, source)
+    let decl: ?checked::TypeDecl = m.declaration(source)
     if source != checked::STRING && (decl == null || (decl.array == null && decl.list == null)) {
         return null
     }
     if decl != null {
-        if decl.slice == null && t->extent(m, mut log, source) == null {
+        if decl.slice == null && t->extent(m, source) == null {
             return null
         }
         // A descriptor stores no inline items. Realise them before asking
         // for the stride, even if the descriptor alone is already laid out.
         let slice: ?checked::Type = decl.slice
-        let list: ?ListShape!PlanFault = t.plan.list_shape(m, mut log, source)
+        let list: ?ListShape!PlanFault = t.plan.list_shape(m, source)
         if slice != null {
-            t->extent(m, mut log, slice)
+            t->extent(m, slice)
         } else if list.error == null && list != null {
-            t->extent(m, mut log, list.item.source.base())
+            t->extent(m, list.item.source.base())
         }
     }
     let run: ?RunLayout!PlanFault = t.plan.run_layout(
         m,
-        mut log,
         checked::ValueType{ source: source, mode: mode },
     )
     if run.error != null || run == null || run.stride == null {
@@ -52,7 +50,7 @@ fn (w: mut BodyLowering)->run_place(
     var at: checked::OccId = first
     for {
         let fact: checked::ValueRow = try value_of(m.bodies, body, at)
-        let layout: ?Layout = w.types->layout(m, mut w.log, fact.source, fact.mode)
+        let layout: ?Layout = w.types->layout(m, fact.source, fact.mode)
         if fact.backing != checked::Backing.Place || layout == null {
             break
         }
@@ -67,13 +65,7 @@ fn (w: mut BodyLowering)->run_place(
             _ => break
         }
     }
-    let addressed: bool!PlanFault = w.types.plan.place_read(
-        m,
-        mut w.log,
-        body.facts,
-        first,
-        ReadRoute.Run,
-    )
+    let addressed: bool!PlanFault = w.types.plan.place_read(m, body.facts, first, ReadRoute.Run)
     if addressed.error != null {
         return Form.Array.unsupported()
     }
@@ -146,7 +138,7 @@ fn (w: mut BodyLowering)->array_literal(
         }
         _ => return LowerFault.BadFacts
     }
-    let run: ?RunLayout = w.types->lower_run(m, mut w.log, fact.source, fact.mode)
+    let run: ?RunLayout = w.types->lower_run(m, fact.source, fact.mode)
     if run == null || run.stride == null {
         return LowerFault.BadPlan
     }
@@ -232,7 +224,7 @@ fn (w: mut BodyLowering)->array_constant(
         }
         return w.payloads->copy_array_data(w.types.plan, data)
     }
-    let data: ?StaticRow!PlanFault = w.types.plan->lay_constant(m, mut w.log, ty, expr)
+    let data: ?StaticRow!PlanFault = w.types.plan->lay_constant(m, ty, expr)
     let id: ?StaticId
     if data.error != null || data == null {
         id = null
@@ -297,7 +289,7 @@ fn (w: mut BodyLowering)->array_fill(
 ) Repr!LowerFault {
     let fact: checked::ValueRow = try value_of(m.bodies, body, at)
     let ty = checked::ValueType{ source: fact.source, mode: fact.mode }
-    let run: ?RunLayout = w.types->lower_run(m, mut w.log, ty.source, ty.mode)
+    let run: ?RunLayout = w.types->lower_run(m, ty.source, ty.mode)
     let layout: ?Layout = w->value_layout(m, plan, ty.source, ty.mode)
     if run == null || layout == null {
         return Form.Array.unsupported()
@@ -312,7 +304,7 @@ fn (w: mut BodyLowering)->array_fill(
     let home: ValueId = w->reserve(ty, layout)
     let reusable: bool = try w->adoptable(m, plan, ty, layout, home, false)
     let site: ?ValueId
-    if count != 0 && needs_drop(m, mut w.log, plan, run.item) {
+    if count != 0 && needs_drop(m, plan, run.item) {
         site = w->pointer_site(m.bodies, plan, loc)
     } else {
         site = null
@@ -377,7 +369,7 @@ fn (w: mut BodyLowering)->fill_item(
         try w->fill_string(m, plan, dest, ty, layout, seed, site)
         return
     }
-    let op: CloneApply = try w.types.plan.clone_op(m, mut w.log, ty.source)
+    let op: CloneApply = try w.types.plan.clone_op(m, ty.source)
     match op {
         CloneApply.Generated => w->zero_bytes(dest, layout.extent())
         _ => {}
@@ -405,7 +397,7 @@ fn (w: mut BodyLowering)->fill_string(
     }
     let payload = checked::ValueType{ source: ty.source.item(), mode: ty.mode }
     let inner: ?Layout = w->value_layout(m, plan, payload.source, payload.mode)
-    let niche: Niche!PlanFault = w.types.plan.niche(m, mut w.log, payload)
+    let niche: Niche!PlanFault = w.types.plan.niche(m, payload)
     if inner == null || niche.error != null {
         return LowerFault.BadPlan
     }
@@ -608,7 +600,7 @@ fn (w: mut BodyLowering)->each_body(
         }
         pointer = w->offset_item(items, index, stride)
         let cell: Cell = w.cells[usize(item)]
-        let decl: ?checked::TypeDecl = w.log->declaration(m, cell.stored.source)
+        let decl: ?checked::TypeDecl = m.declaration(cell.stored.source)
         in_place = (
             decl != null
             && decl.array != null
@@ -645,10 +637,10 @@ fn (w: mut BodyLowering)->each_body(
             try w->install(m, plan, cell.stored, cell.layout, address, view)
         } else if (
             w.graph.snapshot_copies
-            && plain_object(m, mut w.log, plan, value_mode(cell.stored), cell.layout)
+            && plain_object(m, plan, value_mode(cell.stored), cell.layout)
             && cell.stored.source == run.item.source
             && try w->same_repr(m, plan, cell.stored, run.item)
-            && plain_snapshot(m, mut w.log, cell.stored.source, cell.layout.extent())
+            && plain_snapshot(m, cell.stored.source, cell.layout.extent())
         ) {
             w.graph->effect(
                 Op.MemCopy{

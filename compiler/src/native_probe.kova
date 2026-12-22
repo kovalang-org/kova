@@ -32,16 +32,6 @@ fn native_unported(reason: own String) NativeFault {
     return NativeFault.Refused{ row: STARTUP, reason: own reason }
 }
 
-pub fn (w: mut NativePipeline)->probe_fragments(
-    m: checked::Module,
-    settings: NativeSettings,
-    pack: ?std_assets::Pack,
-    cleanup: ?String,
-    io: std::Io,
-) NativeProbe!NativeFault {
-    return try w->probe_with_c(m, settings, pack, cleanup, [], io)
-}
-
 // The command stops at the first failure. The fragment probe also retains
 // later holes for inspection, but they cannot change the command diagnostic.
 // zig: driver/route.zig:image
@@ -52,7 +42,6 @@ fn (w: mut NativePipeline)->probe_command(
     can_host: bool,
     tables: []c_table::Table,
     tests: bool,
-    io: std::Io,
 ) NativeProbe!NativeFault {
     let probe: NativeProbe!NativeFault = w->probe_image(
         m,
@@ -63,7 +52,6 @@ fn (w: mut NativePipeline)->probe_command(
         null,
         tables,
         tests,
-        io,
     )
     if w.plan.gap_rows().len() == 0 {
         if probe.error != null {
@@ -79,18 +67,6 @@ fn (w: mut NativePipeline)->probe_command(
 }
 
 // zig: core/build.zig:fragments
-pub fn (w: mut NativePipeline)->probe_with_c(
-    m: checked::Module,
-    settings: NativeSettings,
-    pack: ?std_assets::Pack,
-    cleanup: ?String,
-    tables: []c_table::Table,
-    io: std::Io,
-) NativeProbe!NativeFault {
-    return try w->probe_image(m, settings, pack, null, false, cleanup, tables, is_test_image(m), io)
-}
-
-// zig: core/build.zig:fragments
 fn (w: mut NativePipeline)->probe_image(
     m: checked::Module,
     settings: NativeSettings,
@@ -100,7 +76,6 @@ fn (w: mut NativePipeline)->probe_image(
     cleanup: ?String,
     tables: []c_table::Table,
     tests: bool,
-    io: std::Io,
 ) NativeProbe!NativeFault {
     w.lower->explicit_addresses(settings.plan.explicit_addresses)
     w.plan.convention = settings.isa().rules_of().convention
@@ -218,7 +193,7 @@ fn (w: mut NativePipeline)->probe_image(
         }
     }
     out.collecting_operators = true
-    try w->probe_entries(m, settings, pack, targets, gaps, mut holes, mut out, io)
+    try w->probe_entries(m, settings, pack, targets, gaps, mut holes, mut out)
     out->finish_operators(m, w.plan)
     for i in 0..<w.plan.export_rows().len() {
         w->probe_c_entry(m, pack, w.native.inputs.callbacks + u32(i), mut holes, mut out)
@@ -235,10 +210,6 @@ fn (w: mut NativePipeline)->probe_image(
         if slot.ordinal == null {
             fault = NativeFault.Refused{ row: STARTUP, reason: core::cold_closure_reason() }
         } else {
-            let enclosing: ?u32 = w.plan.closure_subject(slot.ordinal)
-            if enclosing != null {
-                w.lower.log->begin_reads(m, enclosing, checked::ImagePhase.Closure)
-            }
             let compiled: !NativeFault = w->compile_closure(
                 m,
                 settings,
@@ -246,7 +217,6 @@ fn (w: mut NativePipeline)->probe_image(
                 slot.ordinal,
                 mut out,
             )
-            w.lower.log->end_reads(m)
             fault = compiled.error.clone()
         }
         if fault != null {
@@ -254,18 +224,14 @@ fn (w: mut NativePipeline)->probe_image(
         }
     }
     for k in 0..<w.plan.pass_count() {
-        w.lower.log->begin_reads(m, w.plan.pass_function(k), checked::ImagePhase.Outline)
         let compiled: !NativeFault = w->compile_pass(m, settings, targets, pack, k, mut out)
-        w.lower.log->end_reads(m)
         if compiled.error != null {
             let key = "${core::PASS_SCOPE}\t${w.plan.pass_name(m, k)}"
             note_hole(mut holes, out, own key, compiled.error.clone())
         }
     }
     for i in 0..<w.plan.task_count() {
-        w.lower.log->begin_reads(m, w.plan.task_function(i), checked::ImagePhase.Task)
         let fault: ?NativeFault = w->compile_tasks(m, settings, targets, i, mut out)
-        w.lower.log->end_reads(m)
         if fault != null {
             let name: String = w.plan.task_name(m, i, core::TaskCallback.Run)
             note_hole(mut holes, out, "${core::TASK_SCOPE}\t${name}", fault.clone())
@@ -276,9 +242,7 @@ fn (w: mut NativePipeline)->probe_image(
         if pack != null && out->request_probe_pack(pack, core::KEY_SCOPE, name) {
             continue
         }
-        w.lower.log->begin_recipe(m, w.plan.key_subject(k), null)
         let compiled: !NativeFault = w->compile_key(m, settings, targets, k, mut out)
-        w.lower.log->end_reads(m)
         if compiled.error != null {
             note_hole(mut holes, out, "${core::KEY_SCOPE}\t${name}", compiled.error.clone())
         }
@@ -296,28 +260,10 @@ fn (w: mut NativePipeline)->probe_image(
             if pack != null && out->request_probe_pack(pack, job.scope, job.name) {
                 continue
             }
-            let source: ?u32
-            match job.kind {
-                core::DisplayJobKind.Entry => source = job.kind.index
-                core::DisplayJobKind.Visit => source = job.kind.index
-                core::DisplayJobKind.Runner => source = null
-            }
-            if source != null {
-                w.lower.log->begin_recipe(
-                    m,
-                    w.plan.display.entry_rows()[usize(source)].ty.source,
-                    null,
-                )
-            }
             compiled = w->compile_display(m, settings, targets, job, mut out)
         } else {
-            let ty: ?checked::Type = w.plan.value_subject(row)
-            if ty != null {
-                w.lower.log->begin_recipe(m, ty, null)
-            }
             compiled = w->compile_value_recipe(m, settings, targets, pack, row, mut out)
         }
-        w.lower.log->end_reads(m)
         if compiled.error != null {
             let scope: String = String.over(w.native.bindings.text_of(name.scope))
             let spelling: String = String.over(w.native.bindings.text_of(name.spelling))
@@ -325,18 +271,13 @@ fn (w: mut NativePipeline)->probe_image(
         }
     }
     for k in 0..<w.plan.witness_count() {
-        w.plan.observe_witness(m, mut w.lower.log, k)
         let compiled: !NativeFault = w->compile_witness(m, settings, pack, k, mut out)
-        w.lower.log->end_reads(m)
         if compiled.error != null {
             let key = "${core::witness_scope()}\t${w.plan.witness_name(k)}"
             note_hole(mut holes, out, own key, compiled.error.clone())
         }
     }
-    if w.replay != null {
-        w.replay->planned(m, w.plan)
-    }
-    try w->probe_entries(m, settings, pack, targets, gaps, mut holes, mut out, io)
+    try w->probe_entries(m, settings, pack, targets, gaps, mut holes, mut out)
     if out.optimise == null || holes.len() == 0 {
         try w.native->finish_release(w.plan, mut out)
         try w.native->emit_cleanups(w.plan, m, targets, cleanup, pack, mut out)
@@ -391,7 +332,6 @@ fn (w: mut NativePipeline)->probe_entries(
     gaps: Map<u32, core::PlanGap>,
     holes: mut List<NativeHole>,
     out: mut ImageBuild,
-    io: std::Io,
 ) !NativeFault {
     let count: u32 = u32(w.plan.entry_rows().len())
     for row in 0..<count {
@@ -399,7 +339,7 @@ fn (w: mut NativePipeline)->probe_entries(
         if job.dev_operator != out.collecting_operators {
             continue
         }
-        let f: checked::Function = planned_function(w.plan, m, mut w.lower.log, job.function)
+        let f: checked::Function = planned_function(w.plan, m, job.function)
         let name: ?checked::Text = f.identity
         if !job.dev_operator && pack != null && row != 0 && name != null {
             let spelling: []u8 = m.text(name)
@@ -421,28 +361,6 @@ fn (w: mut NativePipeline)->probe_entries(
         } else if admitted.error != null {
             failure = admitted.error.clone()
         } else {
-            if (
-                w.replay != null
-                && !job.dev_operator
-                && job.handoff == null
-                && job.heap == null
-                && job.dispatch_slot == null
-                && job.display_word == null
-                && name != null
-                && f.pack_flags == null
-                && (
-                    !f.in_std
-                    || (w.replay.audit != null && w.replay.audit.installed_instance(job.function))
-                )
-                && f.runtime == null
-                && w.replay->reuse(job.function, m.text(name), mut out.out, io)
-            ) {
-                if out.demand.recorder != null {
-                    out.demand.recorder->event("fragment-hit", graph_name("kova", m.text(name)))
-                }
-                continue
-            }
-            w.lower.log->begin_reads(m, job.function, checked::ImagePhase.Lower)
             let compiled: !NativeFault = w->compile_private(
                 m,
                 settings,
@@ -453,7 +371,6 @@ fn (w: mut NativePipeline)->probe_entries(
                 pack,
                 mut out,
             )
-            w.lower.log->end_reads(m)
             failure = compiled.error.clone()
         }
         if failure != null {
@@ -514,10 +431,9 @@ fn (probe: NativeProbe).pack_stats(
             hits += 1
         }
     }
-    var log = checked::ReadBatch.new()
     var operators: usize = 0
     for job in plan.entry_rows() {
-        if job.dev_operator && planned_function(plan, m, mut log, job.function).in_std {
+        if job.dev_operator && planned_function(plan, m, job.function).in_std {
             operators += 1
         }
     }

@@ -719,7 +719,7 @@ test "open container defaults replay separately for each item type" {
     testing::expect(names.items[0] == "one")
 }
 
-test "new first publishes the move classification and requires it on a hit" (io: std::Io) {
+test "a move classifies its type" (io: std::Io) {
     var w = BodyWorkspace.new()
     var c: Engine = trial_engine()
     let field = Field{ name: "n", start: 3, type: checked::TYPE_U32, public: true, .. }
@@ -739,16 +739,11 @@ test "new first publishes the move classification and requires it on a hit" (io:
     c.input.span.end = u32(text.len())
     c.src = diag::Source.init("job.kova", text.clone())
     c.file = try parser::parse(mut c.src, mut c.diags, io)
-    for i in 0..<2 {
-        c.input.summary_marks = Set<SummaryMark>.new()
+    for _ in 0..<2 {
         try w->check_deferred(mut c.out, mut c.src, mut c.file, 0, mut c.input, mut c.diags, io)
-        testing::expect(w.forward.accepted != null && w.unchanged_types == (i != 0))
+        testing::expect(w.forward.accepted != null)
         let held = Held{ plain: Plain.Plain, copies: true, copies_depth: 0 }
         testing::expect(c.input.types.row(0).held == HeldState.Known{ held: held })
-        let marks: ?Set<SummaryMark> = c.input.summary_marks
-        testing::expect(
-            marks != null && marks.contains(SummaryMark{ index: 0, kind: FirstUse.Held }),
-        )
     }
 }
 
@@ -768,18 +763,12 @@ test "forward worker proof journals held children before the thread answer" {
         },
     )
     c.input.types.ready = true
-    c.input.summary_marks = Set<SummaryMark>.new()
     let mark: JobMark = c.input.types->begin()
     testing::expect(s->thread_safe(mut c.input, checked::Type.of_named(1)))
     let journal: List<u32> = c.input.types.journal()
     testing::expect(journal.len() == 2 && journal[0] == 0 && journal[1] == 1)
-    let marks: ?Set<SummaryMark> = c.input.summary_marks
-    testing::expect(marks != null && marks.contains(SummaryMark{ index: 0, kind: FirstUse.Held }))
     for i in 0..<2 {
         testing::expect(c.input.types.row(u32(i)).thread == ThreadState.Known{ bound: null })
-        testing::expect(
-            marks != null && marks.contains(SummaryMark{ index: u32(i), kind: FirstUse.Thread }),
-        )
     }
     c.input.types->abort(mark)
     testing::expect(c.input.types.row(0).held == HeldState.Unknown)
@@ -809,7 +798,7 @@ test "moving an open parameter touches the journal without freezing its answer" 
     c.input.types->abort(mark)
 }
 
-test "a projected argument requires the owner's Held proof in the new packet" (io: std::Io) {
+test "a projected argument classifies its owner" (io: std::Io) {
     var c: Engine = trial_engine()
     let field = Field{ name: "n", start: 3, type: checked::TYPE_U32, public: true, .. }
     let t: checked::Type = c.input.types->append(
@@ -824,12 +813,9 @@ test "a projected argument requires the owner's Held proof in the new packet" (i
     )
     c.input.params->push(t)
     c.input.result = checked::TYPE_U32
-    c.input.summary_marks = Set<SummaryMark>.new()
     try c->trial_packet("fn main(b: Crate) u32 { return b.n }", io)
     let held = Held{ plain: Plain.Plain, copies: true, copies_depth: 0 }
     testing::expect(c.input.types.row(0).held == HeldState.Known{ held: held })
-    let marks: ?Set<SummaryMark> = c.input.summary_marks
-    testing::expect(marks != null && marks.contains(SummaryMark{ index: 0, kind: FirstUse.Held }))
 }
 
 test "a local default retains the folded aggregate dependencies below its root" (io: std::Io) {
@@ -848,100 +834,6 @@ test "a local default retains the folded aggregate dependencies below its root" 
     }
 }
 
-test "projection mode proofs precede their backing in the new fact packet" (io: std::Io) {
-    var c: Engine = trial_engine()
-    var t: checked::Type = checked::TYPE_U32
-    for name in ["Leaf", "Middle", "Root"] {
-        let field = Field{ name: "item", start: 3, type: t, public: true, .. }
-        t = c.input.types->append(
-            TypeRow{
-                name: name.clone(),
-                src: SourceRef.File{ index: 0 },
-                public: true,
-                fields: List<Field>.from([own field]),
-                settled: true,
-                ..
-            },
-        )
-    }
-    c.input.params->push(t)
-    c.input.result = checked::TYPE_U32
-    c.input.summary_marks = Set<SummaryMark>.new()
-    try c->trial_packet("fn main(s: Root) u32 { return s.item.item.item }", io)
-    let marks: ?Set<SummaryMark> = c.input.summary_marks
-    if marks == null {
-        panic("missing marks")
-    }
-    var count: u32 = 0
-    for m in marks.items() {
-        if m.kind == FirstUse.Held {
-            testing::expect(m.index == count)
-            count += 1
-        }
-    }
-    testing::expect(count == 3)
-}
-
-test "an unused numeric formal still needs the binding drop proof" (io: std::Io) {
-    var c: Engine = trial_engine()
-    let t: checked::Type = c.input.types->append(
-        TypeRow{ name: "T", src: SourceRef.File{ index: 0 }, param: true, numeric: 1, .. },
-    )
-    c.input.params->push(t)
-    c.input.summary_marks = Set<SummaryMark>.new()
-    try c->trial_packet("fn main(_: T) {}", io)
-    let marks: ?Set<SummaryMark> = c.input.summary_marks
-    testing::expect(marks != null && marks.contains(SummaryMark{ index: 0, kind: FirstUse.Held }))
-}
-
-test "a temporary member take withdraws speculative projection proofs" (io: std::Io) {
-    var c: Engine = trial_engine()
-    var t: checked::Type = checked::STRING
-    for name in ["Inner", "Outer"] {
-        let field = Field{ name: "item", start: 3, type: t, public: true, .. }
-        t = c.input.types->append(
-            TypeRow{
-                name: name.clone(),
-                src: SourceRef.File{ index: 0 },
-                public: true,
-                fields: List<Field>.from([own field]),
-                settled: true,
-                ..
-            },
-        )
-    }
-    var make: Callee = call_reader(checked::BOOL)
-    make.types.ret = t
-    c.input.callees->put("make", own make)
-    c.input.result = checked::STRING
-    c.input.summary_marks = Set<SummaryMark>.new()
-    try c->trial_packet("fn main() String { return make(true).item.item }", io)
-    let marks: ?Set<SummaryMark> = c.input.summary_marks
-    if marks == null {
-        panic("missing marks")
-    }
-    for m in marks.items() {
-        testing::expect(m.kind != FirstUse.Held)
-    }
-}
-
-test "numeric conversion receivers do not mark a written type" (io: std::Io) {
-    var c: Engine = trial_engine()
-    let home = SourceRef.File{ index: 0 }
-    let t: checked::Type = c.input.types->append(
-        TypeRow{ name: "T", src: home, param: true, open: true, numeric: INTEGER_BOUND, .. },
-    )
-    c.input.type_parameters->put("T", t)
-    c.input.params->push(checked::TYPE_U32)
-    c.input.result = t
-    c.input.summary_marks = Set<SummaryMark>.new()
-    try c->trial_packet("fn main(n: u32) T { return T.wrap(n) }", io)
-    let marks: ?Set<SummaryMark> = c.input.summary_marks
-    testing::expect(
-        marks != null && !marks.contains(SummaryMark{ index: 0, kind: FirstUse.Written }),
-    )
-}
-
 test "an implicit borrowed array is first seen at its call" (io: std::Io) {
     var c: Engine = trial_engine()
     let slice: checked::Type = c->forward_i8_slice()
@@ -954,50 +846,6 @@ test "an implicit borrowed array is first seen at its call" (io: std::Io) {
     }
     let seen: ?Seen = c.input.types.row(id).seen
     testing::expect(seen != null && !seen.written && seen.at == 12)
-}
-
-test "the census checks ownership even for an open borrowed result" (io: std::Io) {
-    var c: Engine = trial_engine()
-    let t: checked::Type = c.input.types->append(
-        TypeRow{ name: "T", src: SourceRef.File{ index: 0 }, param: true, open: true, .. },
-    )
-    c.input.type_parameters->put("T", t)
-    c.input.params->push(t)
-    c.input.result = t
-    c.input.view = 0
-    c.input.export_facts = false
-    c.input.facts_census = OwnershipCensus{ .. }
-    c.input.summary_marks = Set<SummaryMark>.new()
-    try c->trial_packet("fn main<T>(v: T) T in v { return v }", io)
-    let marks: ?Set<SummaryMark> = c.input.summary_marks
-    testing::expect(marks != null && marks.contains(SummaryMark{ index: 0, kind: FirstUse.Held }))
-}
-
-test "moving an adapted callback checks its declared signature" (io: std::Io) {
-    var c: Engine = trial_engine()
-    c.input.types->append(TypeRow{ name: "Item", src: SourceRef.File{ index: 0 }, .. })
-    let shape = FuncShape{ modes: List<ParamMode>.from([ParamMode.Own]), ret: false }
-    let got: checked::Type = c.input.types->function(shape, [checked::STRING])
-    let read = FuncShape{ modes: List<ParamMode>.from([ParamMode.Borrow]), ret: false }
-    let declared: checked::Type = c.input.types->function(read, [checked::STRING])
-    var keep: Callee = call_reader(got)
-    keep.slot = 2
-    keep.types.params[0].owned = true
-    c.input.callees->put("keep", own keep)
-    c.input.callees->put("show", call_reader(checked::STRING))
-    c.input.export_facts = false
-    c.input.summary_marks = Set<SummaryMark>.new()
-    try c->trial_packet("fn main() { keep(show) }", io)
-    let marks: ?Set<SummaryMark> = c.input.summary_marks
-    if marks == null {
-        panic("missing marks")
-    }
-    testing::expect(
-        marks.contains(SummaryMark{ index: declared.named_index() ?? 99, kind: FirstUse.Held }),
-    )
-    testing::expect(
-        !marks.contains(SummaryMark{ index: got.named_index() ?? 99, kind: FirstUse.Held }),
-    )
 }
 
 test "lane comparisons feed mask operators without scalar promotion" (io: std::Io) {

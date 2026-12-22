@@ -4,7 +4,7 @@
   python3 tools/dev_compiler.py
 
 It replaces kova-out/compiler and prints kova-out/compiler/bin/kova, which finds its runtime and std beside it and
-has its threaded twin, kova-threads, there too. The seed and the compiler's Git dependency are fetched on first use.
+has its threaded twin, kova-threads, there too. The seed is fetched on first use.
 The compiler builds itself until two generations agree (verify_switch.py's bootstrap), so don't edit compiler/ or
 lib/ meanwhile. On Linux it links for both Linux targets; on a Mac, for macOS alone.
 `tools/test.py fast` keeps a compiler of its own; this one is for running tools and programs by hand, and is what
@@ -23,16 +23,14 @@ KOVA = OUT / 'bin/kova'
 
 
 def provision():
-    """The public seed and the compiler's Git dependency, fetched only if missing."""
+    """The public seed, fetched only if missing."""
     import seed_build
     import workflow
     pin = seed_build.PUBLIC[workflow.host_target()].manifest
     try:
-        seed = seed_build.location(pin)
+        seed_build.location(pin)
     except ValueError:
         workflow.install_seed()
-    else:
-        subprocess.run([sys.executable, '-I', '-S', ROOT / 'tools/bootstrap/seed.py', 'deps', seed, pin], check=True)
 
 
 def main():

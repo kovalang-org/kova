@@ -27,16 +27,13 @@ fn build_command(
     args: []String,
     llvm: bool,
     started: Started,
-    hashes: mut seam::FragmentHashes,
+    dump: mut seam::FragmentDump,
     io: std::Io,
 ) u8 {
     let line: CommandLine = parse_driver_line(command, args, started.force_threaded, io)
     let initial: BuildOptions
     match line {
-        CommandLine.Done => {
-            seam::empty_checked_bodies(io)
-            return line.status
-        }
+        CommandLine.Done => return line.status
         CommandLine.Refused => return print_refusal(line.reason, "command line", io)
         CommandLine.Parsed => initial = own line.options
     }
@@ -44,25 +41,16 @@ fn build_command(
     opts.llvm = llvm
     let status: ?u8 = opts->target_status(command, io)
     if status != null {
-        seam::empty_checked_bodies(io)
         return status
     }
-    hashes.audit.summaries = (
-        command == "build"
-        && !hashes.audit.dumping
-        && opts.std_dir == null
-        && bootstrap_runtime_digest(io) != null
-    )
-    opts.configure_audit(mut hashes, io)
     if (
         command == "build"
-        && hashes.audit.summaries
+        && opts.std_dir == null
         && !opts.release
         && !opts.llvm
         && !started.force_threaded
         && !opts.fresh
-        && !hashes.only
-        && !hashes.audit.verifying
+        && !dump.only
     ) {
         opts.invocation = program_invocation(args, io)
     }
@@ -72,7 +60,7 @@ fn build_command(
         command,
         input,
         opts,
-        mut hashes,
+        mut dump,
         started,
         mut pins,
         io,
@@ -104,25 +92,20 @@ fn build_controls(entries: []String, release: bool, tests: bool) BuildControls {
         }
         let name: String = cut.before
         if (
-            name == "KOVA_INTERNAL_CHECK_CACHE"
-            || name == "KOVA_INTERNAL_FRAGMENT_CACHE"
-            || name == "KOVA_INTERNAL_CHECKER_KERNEL"
+            name == "KOVA_INTERNAL_CHECKER_KERNEL"
             || name == "KOVA_INTERNAL_MIR_KERNEL"
             || name == "KOVA_INTERNAL_INSTANCE_CENSUS"
             || name == "KOVA_INTERNAL_SEAM_ALL_MIR"
             || name == "KOVA_INTERNAL_SEAM_FIXTURES"
             || name == "KOVA_INTERNAL_SPAN_STATS"
             || name == "KOVA_INTERNAL_STD"
-            || name == "KOVA_INTERNAL_STD_PREFIX_DIFF"
             || name == "KOVA_INTERNAL_NO_STD_PREFIX_IMAGE"
             || (!release && name == "KOVA_INTERNAL_OUT_OF_LINE")
             || (
                 tests
                 && (
-                    name == "KOVA_INTERNAL_CACHE_STATS"
-                    || name == "KOVA_INTERNAL_CORE_GRAPH_ROWS"
+                    name == "KOVA_INTERNAL_CORE_GRAPH_ROWS"
                     || name == "KOVA_INTERNAL_CORE_GRAPHS"
-                    || name == "KOVA_INTERNAL_STALE_WORLD"
                     || name == EVERY_STD_C
                 )
             )
@@ -141,7 +124,7 @@ fn build_selected(
     command: String,
     input: String,
     opts: BuildOptions,
-    hashes: mut seam::FragmentHashes,
+    dump: mut seam::FragmentDump,
     started: Started,
     pins: mut package::Pins,
     io: std::Io,
@@ -154,16 +137,15 @@ fn build_selected(
     if controls.refused != null {
         return print_refusal("compiler control `${controls.refused}`", input, io)
     }
-    hashes.graphs = own controls.graphs
+    dump.graphs = own controls.graphs
     let resolved: ?ResolvedTarget = try resolve_target(input, command, io)
     if resolved == null {
         return 1
     }
-    return try run_programs(command, resolved, input, opts, mut hashes, started, mut pins, io)
+    return try run_programs(command, resolved, input, opts, mut dump, started, mut pins, io)
 }
 
 struct ProgramProduct {
-    executable: ?CompilerIdentity,
     library: bool,
     warnings: String,
     name: String,
@@ -181,7 +163,6 @@ struct ProgramCheck {
     product: ?ProgramProduct = null,
     empty: bool = false,
     reported_deps: bool = false,
-    lanes: ?usize = 0,
     name: String = "",
 }
 
@@ -200,7 +181,7 @@ fn run_programs(
     resolved: ResolvedTarget,
     input: String,
     opts: BuildOptions,
-    hashes: mut seam::FragmentHashes,
+    dump: mut seam::FragmentDump,
     started: Started,
     pins: mut package::Pins,
     io: std::Io,
@@ -223,7 +204,6 @@ fn run_programs(
     }
     if group {
         if extra.len() == 0 {
-            seam::empty_checked_bodies(io)
             try announce_package(resolved.root, io)
             stderr::print(
                 "error: `cmd/` has no programs; put a program with `fn main` in `cmd/<name>/`\n",
@@ -232,7 +212,6 @@ fn run_programs(
             return 1
         }
         if !build {
-            seam::empty_checked_bodies(io)
             try announce_package(resolved.root, io)
             return choose_program(extra, "`cmd/` is a directory of programs", io)
         }
@@ -247,7 +226,7 @@ fn run_programs(
             resolved,
             input,
             opts,
-            mut hashes,
+            dump,
             extra.len() != 0 || (package_wide && !build),
             mut pins,
             io,
@@ -306,7 +285,7 @@ fn run_programs(
     var receipt = BackendReceipt{ .. }
     mem::swap(mut receipt.program, mut root.candidate)
     receipt.evidence.enabled = receipt.program != null
-    let graphs: ?String = hashes.graphs
+    let graphs: ?String = dump.graphs
     if graphs != null {
         receipt.graphs = GraphOutput.begin(graphs, io)
     }
@@ -316,7 +295,7 @@ fn run_programs(
             mut indexes,
             null,
             0,
-            mut hashes,
+            mut dump,
             started,
             opts,
             mut receipt,
@@ -370,7 +349,7 @@ fn run_programs(
         resolved,
         extra,
         opts,
-        mut hashes,
+        mut dump,
         started,
         mut pins,
         stop,
@@ -398,7 +377,7 @@ fn (outputs: mut BuildOutputs)->stage_programs(
     resolved: ResolvedTarget,
     extra: []String,
     opts: BuildOptions,
-    hashes: mut seam::FragmentHashes,
+    dump: mut seam::FragmentDump,
     started: Started,
     pins: mut package::Pins,
     stop: std::Stop,
@@ -412,7 +391,7 @@ fn (outputs: mut BuildOutputs)->stage_programs(
             mut indexes,
             outputs,
             0,
-            mut hashes,
+            mut dump,
             started,
             opts,
             mut receipt,
@@ -426,7 +405,6 @@ fn (outputs: mut BuildOutputs)->stage_programs(
         first = 0
     }
     var deps_shown: bool = root.reported_deps
-    var lanes: ?usize = root.lanes
     for i, name in extra {
         let target = ResolvedTarget{
             dir: resolved.dir.clone(),
@@ -435,14 +413,14 @@ fn (outputs: mut BuildOutputs)->stage_programs(
             layout_scope: package::LayoutScope{ dir: "cmd/${name}", .. },
             ..
         }
-        var next = ProgramCheck{ reported_deps: deps_shown, lanes: lanes, .. }
+        var next = ProgramCheck{ reported_deps: deps_shown, .. }
         let checked_status: u8 = try next->check_program(
             mut assets,
             "build",
             target,
             "cmd/${name}",
             opts,
-            mut hashes,
+            dump,
             false,
             mut pins,
             io,
@@ -454,7 +432,6 @@ fn (outputs: mut BuildOutputs)->stage_programs(
             assets.prefix = null
         }
         deps_shown = next.reported_deps
-        lanes = next.lanes
         if next.product == null {
             return unported("zig:driver/programs.zig:Build.check", io)
         }
@@ -467,7 +444,7 @@ fn (outputs: mut BuildOutputs)->stage_programs(
             mut indexes,
             outputs,
             first + i,
-            mut hashes,
+            mut dump,
             started,
             opts,
             mut child,
@@ -485,7 +462,7 @@ fn (outputs: mut BuildOutputs)->stage_programs(
             return status
         }
     }
-    if hashes.only {
+    if dump.only {
         return 0
     }
     // Hash our private image, never another publisher's replacement.
@@ -519,7 +496,7 @@ fn (out: mut ProgramCheck)->check_program(
     resolved: ResolvedTarget,
     input: String,
     opts: BuildOptions,
-    hashes: mut seam::FragmentHashes,
+    dump: seam::FragmentDump,
     allow_empty: bool,
     pins: mut package::Pins,
     io: std::Io,
@@ -532,10 +509,7 @@ fn (out: mut ProgramCheck)->check_program(
         TargetSelection.MissingManifest => {
             return print_refusal("directory target without a package manifest", input, io)
         }
-        TargetSelection.Diagnosed => {
-            seam::empty_checked_bodies(io)
-            return try diagnosed_target(selected.output, false, io)
-        }
+        TargetSelection.Diagnosed => return try diagnosed_target(selected.output, false, io)
         TargetSelection.Refused => return print_refusal(selected.reason, input, io)
         TargetSelection.Selected => chosen = own selected.target
     }
@@ -602,12 +576,10 @@ fn (out: mut ProgramCheck)->check_program(
             if resolved.layout_scope != null {
                 layout->report(resolved.layout_scope, mut selection)
             }
-            seam::empty_checked_bodies(io)
             return try diagnosed_target(no_files(chosen.dir, mut selection), false, io)
         }
     }
     if local.files.len() == 0 {
-        seam::empty_checked_bodies(io)
         if allow_empty && selection.items.len() == 0 {
             out.empty = true
             return 0
@@ -615,10 +587,9 @@ fn (out: mut ProgramCheck)->check_program(
         try announce_package(resolved.root, io)
         return try diagnosed_target(no_files(chosen.dir, mut selection), false, io)
     }
-    var trial = CheckInput{
+    let trial = CheckInput{
         observe_headers: head != null,
-        record_graphs: hashes.graphs != null,
-        audit: hashes.audit,
+        record_graphs: dump.graphs != null,
         fresh: opts.fresh,
         dir: chosen.dir.clone(),
         local: own local,
@@ -632,8 +603,6 @@ fn (out: mut ProgramCheck)->check_program(
         program: true,
         llvm: opts.llvm,
         written_only: command == "build",
-        prior_lanes: out.lanes,
-        summaries: !release && (command == "run" || resolved.layout_scope != null),
         internals: opts.internals.clone(),
         sanitized: flags.package_c || sanitizer != core::Sanitizer.None,
         build_for: opts.build_target(),
@@ -658,8 +627,6 @@ fn (out: mut ProgramCheck)->check_program(
             }
             let overrides: String = package::override_notes(trial.local.found)
             let dependencies: bool = trial.local.found.len() != 0
-            trial.prior_lanes = attempt.lanes
-            out.lanes = attempt.lanes
             if head != null && attempt.has_main && attempt.rewrites.len() == 0 && overrides == "" {
                 let record: ?ProgramReceipt!std::IoError = ProgramReceipt.capture(
                     head,
@@ -673,8 +640,6 @@ fn (out: mut ProgramCheck)->check_program(
             }
             let shown: TestCheck = (own trial).test_check(
                 mut assets,
-                attempt.observed,
-                mut hashes,
                 own attempt.snapshot,
                 attempt.rewrites,
                 null,
@@ -697,7 +662,6 @@ fn (out: mut ProgramCheck)->check_program(
                 }
                 _ => {}
             }
-            hashes.image_audit = own attempt.audit
             let m: ?checked::Module = own attempt.module
             if m == null {
                 if attempt.has_main {
@@ -714,7 +678,6 @@ fn (out: mut ProgramCheck)->check_program(
                 return 0
             }
             out.product = ProgramProduct{
-                executable: attempt.executable,
                 library: library,
                 warnings: own warnings,
                 name: own chosen.name,
@@ -896,7 +859,7 @@ fn (p: ProgramProduct).build_image(
     indexes: mut link::RuntimeIndexes,
     outputs: ?BuildOutputs,
     index: usize,
-    hashes: mut seam::FragmentHashes,
+    dump: mut seam::FragmentDump,
     started: Started,
     opts: BuildOptions,
     receipt: mut BackendReceipt,
@@ -982,28 +945,6 @@ fn (p: ProgramProduct).build_image(
     } else {
         packs = std_assets::InstalledPacks{ .. }
     }
-    if (
-        command == "build"
-        && !settings.llvm
-        && !settings.verify_lowered
-        && !settings.checked_heap
-        && !p.library
-        && !release
-        && !sanitized
-        && (packs.written == null || !system)
-    ) {
-        let mode: [_]u8 = [
-            u8(settings.literal_switches),
-            u8(settings.snapshot_copies),
-            u8(settings.split_record_init),
-            u8(settings.tagged_return_home),
-            u8(settings.owner_result_home),
-            u8(settings.input_views),
-            u8(settings.hoist_invariants),
-            u8(settings.verify_trace_lines),
-        ]
-        pipeline.replay = hashes->begin_replay(mode, packs.written, io)
-    }
     if receipt.graphs != null {
         pipeline.recorder = GraphRecorder{ operators: settings.plan.dev_operators, .. }
     }
@@ -1014,12 +955,7 @@ fn (p: ProgramProduct).build_image(
         command == "run" && !system && hosted_machine(t, here) != null,
         p.tables,
         is_test_image(m),
-        io,
     )
-    if pipeline.replay != null {
-        hashes.image_audit = mem::replace(mut pipeline.replay.audit, null)
-    }
-    hashes->observe_image(m, pipeline.plan, io)
     let site: String = "${name}.kova"
     // Hosted startup replaces C main. Observe that packet, not its written input.
     let hosted: ?link::Machine
@@ -1064,13 +1000,6 @@ fn (p: ProgramProduct).build_image(
             return 1
         }
     }
-    if pipeline.replay != null && !pipeline.replay->finish(hashes, probe.emitted, io) {
-        stderr::print("native fragment mismatch\n", io)
-        return 3
-    }
-    if pipeline.replay != null {
-        (own pipeline.replay).close(io)
-    }
     let result: ?core::Lane
     if hosted != null {
         let shape: ?u32 = pipeline.plan.entry_rows()[0].shape
@@ -1099,11 +1028,8 @@ fn (p: ProgramProduct).build_image(
         ..
     }
     probe.pack_stats(m, pipeline.plan, pipeline.hosted, io)
-    let gap: ?String = hashes->note_fragments(form, probe.emitted)
-    if gap != null {
-        return unported(gap, io)
-    }
-    if hashes.only {
+    dump->note_fragments(form, probe.emitted)
+    if dump.only {
         return 0
     }
     let args: bool = pipeline.plan.root_args != null
@@ -1302,7 +1228,7 @@ fn (p: ProgramProduct).link_written(
     // The declaration image and static runtime are bootstrap install inputs.
     // The expected runtime identity comes from that install's configuration,
     // not from the index we are about to validate.
-    var binding: ?RuntimeBinding = started.runtime_binding(opts.fresh, io)
+    let binding: ?RuntimeBinding = started.runtime_binding(opts.fresh, io)
     if binding == null {
         return print_refusal(
             "bootstrap runtime; set KOVA_SELFHOST_RUNTIME_BIN and KOVA_SELFHOST_RUNTIME_ID",
@@ -1310,7 +1236,6 @@ fn (p: ProgramProduct).link_written(
             io,
         )
     }
-    binding.executable = p.executable
     var placement = link::Placement.off()
     let product: List<u8>!NativeLinkFault = (own probe).link_native(
         machine,

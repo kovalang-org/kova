@@ -8,9 +8,9 @@ KOVA_INTERNAL_CORE_GRAPHS=right.tsv other-install/bin/kova build --no-cache --re
 python3 tools/core_graphs.py left.tsv right.tsv
 ```
 
-Use identical inputs, working directory and options. Compare cold builds for graph parity and warm builds separately for reuse. An empty receipt (`end` with zero lanes) means the command did not reach image planning, not that any graphs agreed. A refusal after planning records the first gap. A fragment hit or linked pack entry does not imply an empty graph or trigger another lowering.
+Use identical inputs, working directory and options. An empty receipt (`end` with zero lanes) means the command did not reach image planning, not that any graphs agreed. A refusal after planning records the first gap. A linked pack entry does not imply an empty graph or trigger another lowering.
 
-A lane names the target, action, route, tier, source snapshot and code-generation options. Graph rows use the [checked-body key](checked_bodies.md) with an explicit variant. Generated recipes without a source origin use their own scope and recipe name, not an invented byte span. Graph-local IDs and image-local binding ordinals refer to their ordered rows, not to live addresses. A graph row carries separate 128-bit BLAKE3 prefixes for lanes, operations (including operand order), blocks and terminators, slots and their bounds, source/effect sites, constants, and ABI shapes. Integers and lengths are unsigned little-endian 64-bit words (signed values are sign-extended); enum and union tags are counted names except for ordinal IDs. Slices are counted and encoded in order, not hashed as pointer-bearing structs.
+A lane names the target, action, route, tier, source snapshot and code-generation options. Graph rows name a body by its hex-escaped package and file, half-open byte span, role and instantiation (`ordinary`, `template`, or `concrete` and the hex of its type arguments), with an explicit variant. Generated recipes without a source origin use their own scope and recipe name, not an invented byte span. Graph-local IDs and image-local binding ordinals refer to their ordered rows, not to live addresses. A graph row carries separate 128-bit BLAKE3 prefixes for lanes, operations (including operand order), blocks and terminators, slots and their bounds, source/effect sites, constants, and ABI shapes. Integers and lengths are unsigned little-endian 64-bit words (signed values are sign-extended); enum and union tags are counted names except for ordinal IDs. Slices are counted and encoded in order, not hashed as pointer-bearing structs.
 
 `pre-opt` is the verified input to the pass pipeline. If lane transport rewrites the graph, `translated` and `transport` show that boundary too. An enabled pipeline pass records its output even when unchanged or skipped by its own applicability check. Stages are observed in place: verification runs at the compiler's ordinary sites, including builds that verify only the last edited pass. Leading guards and late native unrolling have their own stages at the sites that produce them.
 
@@ -36,7 +36,7 @@ The kind-2 rows are, with their values:
 |---|---|
 | lane header | the optimiser configuration |
 | `plan-constant` | the constant's type and static data |
-| `entry` | shape, handoff, coverage, whether it has a summary, result home, operator flag, calls and references |
+| `entry` | shape, handoff, coverage, result home, operator flag, calls and references |
 | `binding` | the binding's ABI shape |
 | `import`, `callback` | the C import shape; the callback prototype |
 | `key-recipe` | the key type |

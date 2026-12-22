@@ -22,7 +22,6 @@ test "body index records call names but leaves C and exported bodies eager" {
     var tree = ast::File{
         arena: own arena,
         imports: List<ast::Import>.new(),
-        identifiers: List<[2]u32>.from([[10, 11]]),
         decls: List<ast::Decl>.from([
             ast::Decl.Func{
                 value: ast::Fn{
@@ -49,7 +48,7 @@ test "body index records call names but leaves C and exported bodies eager" {
     testing::expect(package_entry.uses.len() == 1 && package_entry.uses[0].name == "f")
     testing::expect(package_entry.uses[0].kind == ast::NameUseKind.Bare)
     testing::expect(package_entry.uses[0].decl == 0)
-    testing::expect(package_entry.uses_c && package_entry.identifiers.len() == 1)
+    testing::expect(package_entry.uses_c)
     let embedded: Entry = index_file(tree, Set<String>.from(["g"]), src)
     testing::expect(embedded.skips.len() == 0 && embedded.uses.len() == 0)
     tree.uses_c = false
@@ -57,9 +56,7 @@ test "body index records call names but leaves C and exported bodies eager" {
     testing::expect(eligible.skips.len() == 1 && eligible.skips[0] == [8, 14])
 }
 
-test "package spans preserve tests, identifiers inside interpolation and the whole file's reach" (
-    io: std::Io,
-) {
+test "package spans preserve tests and the whole file's reach" (io: std::Io) {
     var src = diag::Source.init("example.test.kova", r"""
         import std::testing
         fn show(n: u32) String {
@@ -72,43 +69,16 @@ test "package spans preserve tests, identifiers inside interpolation and the who
         """)
     var diags = diag::DiagnosticList{ .. }
     var lexed: lexer::Lexed = lexer::tokenize(src.text)
-    let whole: ast::File = try parse_in(
-        mut src,
-        mut lexed.tokens,
-        mut diags,
-        Habits{ .. },
-        true,
-        io,
-    )
+    let whole: ast::File = try parse_in(mut src, mut lexed.tokens, mut diags, Habits{ .. }, io)
     let entry: Entry = index_file(whole, null, src)
     testing::expect(entry.skips.len() == 2)
-    let names: [_]String = [
-        "std",
-        "testing",
-        "show",
-        "n",
-        "u32",
-        "String",
-        "value",
-        "n",
-        "testing",
-        "expect",
-        "show",
-    ]
     let bytes: List<u8> = encode([entry])
-    testing::expect(entry.encode_one(bytes.len() - 1) == null)
-    let exact: ?List<u8> = entry.encode_one(bytes.len())
-    if exact == null {
-        panic("the index does not fit its encoded size")
-    }
-    testing::expect(exact == bytes)
-    let decoded: ?Entry = try decode(exact, 0, true)
+    let decoded: ?Entry = try decode(bytes, 0)
     if decoded == null {
         panic("missing file index")
     }
-    testing::expect(decoded.skips == entry.skips && decoded.identifiers == entry.identifiers)
+    testing::expect(decoded.skips == entry.skips)
     testing::expect(decoded.uses_c == entry.uses_c && decoded.names_lanes == entry.names_lanes)
-    testing::expect(!decoded.unlisted && decoded.digests == null)
     testing::expect(decoded.qualified.len() == entry.qualified.len())
     for i, q in decoded.qualified {
         let want: ast::Qualified = entry.qualified[i]
@@ -129,10 +99,6 @@ test "package spans preserve tests, identifiers inside interpolation and the who
         false,
         io,
     )
-    testing::expect(lazy.identifiers.len() == names.len())
-    for i, span in lazy.identifiers {
-        testing::expect(src.text[usize(span[0])..<usize(span[1])] == names[i])
-    }
     let uses: ?List<ast::NameUse> = lazy.name_uses
     testing::expect(uses != null && uses.len() == 4)
     if uses != null {
@@ -169,19 +135,12 @@ test "reading a deferred body preserves the header and appends to its arena and 
     src.in_std = true
     var diags = diag::DiagnosticList{ .. }
     let whole: ast::File = try parse_std(mut src, mut diags, io)
-    var entry: Entry = index_file(whole, null, src)
+    let entry: Entry = index_file(whole, null, src)
     testing::expect(entry.skips.len() == 1)
-    let exterior: [16]u8 = [16]u8.filled(1)
-    let body_digest: [16]u8 = [16]u8.filled(2)
-    entry.digests = ast::Digests{ exterior: exterior, bodies: List<[16]u8>.from([body_digest]) }
 
     var deferred = diag::Source.init("t.kova", written.clone())
     deferred.in_std = true
     var file: ast::File = try parse_std_skipping(mut deferred, own entry, mut diags, io)
-    let digests: ?ast::Digests = file.digests
-    testing::expect(
-        digests != null && digests.exterior == exterior && digests.bodies[0] == body_digest,
-    )
     let body: ast::Block = read_indexed_body(mut file, mut deferred, 0, mut diags, io)
     let decl: ast::Decl = file.decls[0]
     match decl {
@@ -213,25 +172,18 @@ fn sample() Entry {
     return Entry{
         skips: List<[2]u32>.from([[8, 30], [52, 90]]),
         qualified: own qualified,
-        identifiers: List<[2]u32>.from([[3, 5], [44, 50]]),
         uses_c: true,
         names_lanes: false,
         uses: own uses,
-        ..
     }
 }
 
-test "an index encodes and decodes to the same bytes, with and without digests" {
-    var digested: Entry = sample()
-    digested.digests = ast::Digests{
-        exterior: [16]u8.filled(7),
-        bodies: List<[16]u8>.from([[16]u8.filled(1), [16]u8.filled(2)]),
-    }
-    let entries: List<?Entry> = List<?Entry>.from([sample(), null, own digested])
+test "an index encodes and decodes to the same bytes" {
+    let entries: List<?Entry> = List<?Entry>.from([sample(), null, sample()])
     let bytes: List<u8> = encode(entries)
     var again = List<?Entry>.new()
     for k in 0..<3 {
-        let read: ?Entry!IndexError = decode(bytes, k, true)
+        let read: ?Entry!IndexError = decode(bytes, k)
         if read.error != null {
             panic("a written index is refused")
         }
@@ -239,39 +191,15 @@ test "an index encodes and decodes to the same bytes, with and without digests" 
     }
     testing::expect(again[1] == null)
     testing::expect(encode(again) == bytes)
-    // Without identifiers, the list is left unread.
-    let lean: ?Entry!IndexError = decode(bytes, 0, false)
-    if lean.error != null || lean == null {
-        panic("a written index is refused")
-    }
-    testing::expect(lean.identifiers.len() == 0)
-    testing::expect(lean.uses.len() == 2 && lean.uses[1].prefix == "testing")
-}
-
-test "one file's index fits its room or is none, and says whether it lists identifiers" {
-    let whole: ?List<u8> = sample().encode_one(1000)
-    if whole == null {
-        panic("a small index doesn't fit")
-    }
-    let fits: List<u8> = own whole
-    testing::expect(sample().encode_one(fits.len() - 1) == null)
-    testing::expect(!unlisted(fits))
-    var bare: Entry = sample()
-    bare.unlisted = true
-    let without: List<u8> = bare.encode_one(1000) ?? List<u8>.new()
-    testing::expect(unlisted(without))
-    // A build that collects identifiers reads such a file whole.
-    let read: ?Entry!IndexError = decode(without, 0, true)
-    testing::expect(read.error == null && read == null)
 }
 
 test "a damaged index is refused" {
     let bytes: List<u8> = encode(List<?Entry>.from([sample()]))
-    testing::expect(decode(bytes[..<(bytes.len() - 3)], 0, true).error != null)
-    testing::expect(decode(bytes, 1, true).error != null)
+    testing::expect(decode(bytes[..<(bytes.len() - 3)], 0).error != null)
+    testing::expect(decode(bytes, 1).error != null)
     var past = List<u8>.new()
     past->append(bytes[0..])
     past[4] = 0xff
     past[5] = 0xff
-    testing::expect(decode(past, 0, true).error != null)
+    testing::expect(decode(past, 0).error != null)
 }

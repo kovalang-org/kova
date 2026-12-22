@@ -25,9 +25,7 @@ import written_cases
 
 
 BUILD_ONLY = {b'c-header', b'c-source', b'c-lib', b'c-link', b'c-left-out', b'c-disagree', b'c-name'}
-CACHE_COMMANDS = {'check-cache': ('check',), 'fragment-cache': ('build', 'run', 'test'),
-                  'std-pack-diff': ('build', 'run', 'test')}
-CACHE_PASSES = ('prime', 'cold', 'verify', 'reuse')
+PACK_COMMANDS = ('build', 'run', 'test')
 PACK_PASSES = ('prime', 'source', 'pack')
 
 
@@ -65,26 +63,10 @@ def inputs(case):
             for p in case.rglob('*') if p.is_symlink() or p.is_file()}
 
 
-def replayed(line):
-    if line.startswith(b'store\t'):
-        return True
-    if line.startswith(b'world\texact\t'):
-        count = line.split(b'\t', 3)[-1]
-        return line.count(b'\t') == 3 and count.isdigit() and 0 < int(count) < 2**32
-    return False
-
-
-def fragments(path, require_hit):
+def fragments(path):
     lines = path.read_bytes().split(b'\n')
     path.unlink()  # Each invocation must supply its own results, even on a diagnostic.
-    rows = [line for line in lines if line.startswith(b'frag\t')]
-    # The fourth field is a body or recipe key unless it names a pack symbol or raw name.
-    if require_hit and not any(map(replayed, lines)):
-        for row in rows:
-            fields = row.split(b'\t', 4)
-            if len(fields) >= 4 and b':' not in fields[3]:
-                raise ValueError('no keyed fragments replayed from the store')
-    return rows
+    return [line for line in lines if line.startswith(b'frag\t')]
 
 
 def pack_hits(source, installed):
@@ -117,10 +99,9 @@ def compare_packs(job):
     """Each command's fragments with the installed std packs against those compiled from source; the receipts of
     what matched go to `job.notes`."""
     # STD_PACK_DIFF puts the image's number before each symbol: a package's programs each have a `main`.
-    env = job.env | dict(KOVA_CACHE='0', KOVA_CACHE_VERIFY='0', KOVA_INTERNAL_RESULT_HASHES='.fragment-results',
-                         KOVA_INTERNAL_RESULT_HASHES_ONLY='1', KOVA_INTERNAL_RESULT_HASHES_ALL='1',
-                         KOVA_INTERNAL_STD_PACK_DIFF='1')
-    for command in CACHE_COMMANDS['std-pack-diff']:
+    env = job.env | dict(KOVA_CACHE='0', KOVA_INTERNAL_RESULT_HASHES='.fragment-results',
+                         KOVA_INTERNAL_RESULT_HASHES_ONLY='1', KOVA_INTERNAL_STD_PACK_DIFF='1')
+    for command in PACK_COMMANDS:
         for phase in PACK_PASSES:
             settings = env if phase == 'pack' else env | {'KOVA_INTERNAL_NO_STD_PACK': '1'}
             with job.action('build', command):
@@ -129,7 +110,7 @@ def compare_packs(job):
                 if code not in (0, 1):
                     return f'{phase} {command}: exit {code}\n{(out + err).decode(errors="replace")}'
                 try:
-                    rows = fragments(job.copy / '.fragment-results', False)
+                    rows = fragments(job.copy / '.fragment-results')
                     if phase == 'source':
                         source, source_rows = result, rows
                     elif phase == 'pack':
@@ -141,38 +122,6 @@ def compare_packs(job):
                 except (OSError, ValueError, KeyError) as exc:
                     return f'{phase} {command}: {exc}'
     return None
-
-
-def verify_cache(job, cache):
-    if cache == 'std-pack-diff':
-        return compare_packs(job)
-    # Prime one disposable copy before comparing: development may rewrite the sources.
-    cwd = job.copy
-    env = job.env.copy()
-    builds = cache == 'fragment-cache'
-    if builds:
-        env.update(KOVA_INTERNAL_RESULT_HASHES='.fragment-results', KOVA_INTERNAL_RESULT_HASHES_ONLY='1')
-    for command in CACHE_COMMANDS[cache]:
-        for phase in CACHE_PASSES:
-            env.update(KOVA_CACHE='0' if phase == 'cold' else '1', KOVA_CACHE_VERIFY='1' if phase == 'verify' else '0')
-            variant = command if builds else f"{command} {phase} cache={env['KOVA_CACHE']} verify={env['KOVA_CACHE_VERIFY']}"
-            with job.action('build' if builds else 'check', variant):
-                result = case_program.command([job.kova, command, job.target], cwd, env)
-                code, out, err = result
-                if code not in (0, 1):
-                    return f'{phase} {command}: exit {code}\n{(out + err).decode(errors="replace")}'
-                try:
-                    rows = fragments(cwd / '.fragment-results', phase == 'reuse' and code == 0) if builds else []
-                except (OSError, ValueError) as exc:
-                    return f'{phase} {command}: {exc}'
-                if phase == 'prime':
-                    continue
-                if phase == 'cold':
-                    cold, cold_rows = result, rows
-                elif result != cold:
-                    return f'{phase} {command} differs from cold: {result!r} != {cold!r}'
-                elif rows != cold_rows:
-                    return f'{phase} {command} fragments differ from cold'
 
 
 def check_snapshot(job, want, build_only):
@@ -189,7 +138,7 @@ def check_snapshot(job, want, build_only):
     return f'{problem}\n{(out + err).decode(errors="replace")}'
 
 
-def check(kova, case, work, shared, cache=None):
+def check(kova, case, work, shared, packs=False):
     tmp = work / 'tmp'
     tmp.mkdir()
     cc = os.environ.get('CC', '').split() or ['cc']
@@ -204,23 +153,17 @@ def check(kova, case, work, shared, cache=None):
     case_cache.share_cache(case, tmp, shared)
     job = run_cases.Case(kova, case, work, case_files.environment(case, tmp, cc), actions)
     try:
-        problem = verify_cache(job, cache) if cache else check_snapshot(job, want, build_only)
+        problem = compare_packs(job) if packs else check_snapshot(job, want, build_only)
     except ValueError as exc:
         problem = str(exc)
     row['status'] = 'fail' if problem else 'pass'
     return row, actions, f'FAIL {case.name}: {problem}' if problem else '\n'.join(job.notes)
 
 
-def check_actions(cache):
-    if not cache:
+def check_actions(packs):
+    if not packs:
         return [('check', None)]
-    if cache == 'check-cache':
-        return [('check', 'check prime cache=1 verify=0'),
-                ('check', 'check cold cache=0 verify=0'),
-                ('check', 'check verify cache=1 verify=1'),
-                ('check', 'check reuse cache=1 verify=0')]
-    passes = PACK_PASSES if cache == 'std-pack-diff' else CACHE_PASSES
-    return [('build', command) for command in CACHE_COMMANDS[cache] for _ in passes]
+    return [('build', command) for command in PACK_COMMANDS for _ in PACK_PASSES]
 
 
 def action_key(action):
@@ -274,7 +217,7 @@ def verified_flags(name, mode, action):
             and all(f in flags for f in required if f.startswith('--')))
 
 
-def validate(report, paths, lines, mode='check', target=None, *, retry=frozenset(), native_only=(), cache=None,
+def validate(report, paths, lines, mode='check', target=None, *, retry=frozenset(), native_only=(), packs=False,
              verify_lowered=False):
     """Judge against the selection before staging, not the runner's discovery or its total."""
     try:
@@ -316,7 +259,7 @@ def validate(report, paths, lines, mode='check', target=None, *, retry=frozenset
             else:
                 if mode == 'release-compile' and (row.get('first_blocker') or any('fix_rechecks' in a for a in actions)):
                     failures.append(f'{name}: unexpected blocker or fixes in release sweep')
-                expected = check_actions(cache) if mode == 'check' else run_cases.expected_actions(case, mode)
+                expected = check_actions(packs) if mode == 'check' else run_cases.expected_actions(case, mode)
                 # A native ordinary verdict belongs to the ratchet, but even a known
                 # failure must account for the entire action plan.
                 statuses = ('pass', 'fail', 'decline') if target and mode == 'ordinary' else ('pass',)
@@ -380,7 +323,7 @@ class Run:
     kova: Path
     shared: Path
     mode: str
-    cache: str | None
+    packs: bool
     target: str | None
     native_only: dict
     update: bool
@@ -388,7 +331,7 @@ class Run:
 
     def __call__(self, case, work):
         if self.mode == 'check':
-            return check(self.kova, case, work, self.shared, self.cache)
+            return check(self.kova, case, work, self.shared, self.packs)
         if self.mode == 'written-static':
             return written_cases.run(self.kova, case, work, self.shared, self.target, self.native_only.get(case.name),
                                      verify_lowered=self.verify_lowered)
@@ -451,21 +394,12 @@ def main():
             parser.error('cross target needs KOVA_INTERNAL_RUNNER')
     if args.jobs < 1:
         parser.error('need at least one job')
-    cache = None
-    for lane in CACHE_COMMANDS:
-        key = 'KOVA_INTERNAL_' + lane.upper().replace('-', '_')
-        if key in os.environ:
-            # The cache sweeps also audit what a body's key leaves out; packs have no such key.
-            contain = None if lane == 'std-pack-diff' else '1'
-            if cache or args.mode != 'check' or os.environ.get('KOVA_INTERNAL_CONTAIN') != contain:
-                parser.error(f'{key} requires a separate {"contained " if contain else ""}check pass')
-            cache = lane
-    # Only the runner selects a sweep. Warm-up and case children get the actual cache controls.
-    os.environ.pop('KOVA_INTERNAL_CHECK_CACHE', None)
-    os.environ.pop('KOVA_INTERNAL_STD_PACK_DIFF', None)
-    for key in ('KOVA_CASE_TRACE', 'KOVA_INTERNAL_STD_PREFIX_DIFF'):
-        if key in os.environ:
-            parser.error(f'{key} requests a different pass, not a focused pass')
+    # Only the runner selects the comparison: neither the warm-up nor a case's own commands get its switch.
+    packs = os.environ.pop('KOVA_INTERNAL_STD_PACK_DIFF', None) is not None
+    if packs and args.mode != 'check':
+        parser.error('KOVA_INTERNAL_STD_PACK_DIFF requires a separate check pass')
+    if 'KOVA_CASE_TRACE' in os.environ:
+        parser.error('KOVA_CASE_TRACE requests a different pass, not a focused pass')
     kova = args.kova.resolve(strict=True)
     paths = {}
     for case in case_files.directories(args.directory.resolve(strict=True)):
@@ -503,7 +437,7 @@ def main():
         warm_mode = 'ordinary' if args.target == case_files.HOST else args.mode
         shared = case_cache.warm(kova, cases, Path(scratch), warm_mode)
 
-        run = Run(kova, shared, args.mode, cache, args.target, native_only, args.update, args.verify_lowered)
+        run = Run(kova, shared, args.mode, packs, args.target, native_only, args.update, args.verify_lowered)
         for case, result in case_watch.guarded(args.jobs, cases, run):
             if result is None:
                 row = {'case': case.name, 'status': 'fail', 'class': 'eligible'}

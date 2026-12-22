@@ -29,7 +29,8 @@ def symbols(lines):
         _, form, name, _ = line.split('\t', 3)
         if form not in ('hosted', 'written') or PACKAGE.search(name):
             continue
-        if name.startswith(('kova|I', 'core ')):
+        # A shared constant is named by its bytes, which the pack's writer can't resolve.
+        if name.startswith(('kova|I', 'core ')) and not name.startswith('core constant|'):
             yield form, name
 
 

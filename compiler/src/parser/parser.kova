@@ -30,7 +30,7 @@ pub const MAX_DEPTH: u32 = 1024
 
 pub fn parse(src: mut diag::Source, diags: mut diag::DiagnosticList, io: std::Io) ast::File!Error {
     var lexed: lexer::Lexed = lexer::tokenize(src.text)
-    return try parse_in(mut src, mut lexed.tokens, mut diags, Habits{ .. }, false, io)
+    return try parse_in(mut src, mut lexed.tokens, mut diags, Habits{ .. }, io)
 }
 
 // Parses std's own source, which may write marks such as `#must_use` and `#used_up`.
@@ -40,18 +40,17 @@ pub fn parse_std(
     io: std::Io,
 ) ast::File!Error {
     var lexed: lexer::Lexed = lexer::tokenize(src.text)
-    return try parse_std_tokens(mut src, mut lexed.tokens, mut diags, false, io)
+    return try parse_std_tokens(mut src, mut lexed.tokens, mut diags, io)
 }
 
 pub fn parse_std_tokens(
     src: mut diag::Source,
     tokens: mut List<Token>,
     diags: mut diag::DiagnosticList,
-    collect_identifiers: bool,
     io: std::Io,
 ) ast::File!Error {
     var workspace = ParseWorkspace.new()
-    return try workspace->parse_std(mut src, mut tokens, mut diags, collect_identifiers, io)
+    return try workspace->parse_std(mut src, mut tokens, mut diags, io)
 }
 
 // Parses only the std source outside the bodies indexed by `entry`. The resulting file
@@ -66,8 +65,7 @@ pub fn parse_std_skipping(
     return try parse_skipping(mut src, own lexed.tokens, own entry, mut diags, true, io)
 }
 
-// Parses against an entry for exactly `src.text`. If identifiers are needed, the entry
-// must have been made with collection enabled.
+// Parses against an entry for exactly `src.text`.
 pub fn parse_skipping(
     src: mut diag::Source,
     tokens: own List<Token>,
@@ -89,11 +87,9 @@ pub fn parse_skipping(
     }
     var file: ast::File = own parsed
     file.qualified = own entry.qualified
-    file.identifiers = own entry.identifiers
     file.uses_c = entry.uses_c
     file.names_lanes = entry.names_lanes
     file.name_uses = own entry.uses
-    file.digests = own entry.digests
     return file
 }
 
@@ -186,19 +182,10 @@ pub fn parse_in(
     tokens: mut List<Token>,
     diags: mut diag::DiagnosticList,
     declared: Habits,
-    collect_identifiers: bool,
     io: std::Io,
 ) ast::File!Error {
     var workspace = ParseWorkspace.new()
-    return try workspace->parse(
-        mut src,
-        mut tokens,
-        mut diags,
-        false,
-        declared,
-        collect_identifiers,
-        io,
-    )
+    return try workspace->parse(mut src, mut tokens, mut diags, false, declared, io)
 }
 
 // Storage lent to consecutive whole-file parses.
@@ -216,10 +203,9 @@ pub fn (w: mut ParseWorkspace)->parse_std(
     src: mut diag::Source,
     tokens: mut List<Token>,
     diags: mut diag::DiagnosticList,
-    collect_identifiers: bool,
     io: std::Io,
 ) ast::File!Error {
-    return try w->parse(mut src, mut tokens, mut diags, true, Habits{ .. }, collect_identifiers, io)
+    return try w->parse(mut src, mut tokens, mut diags, true, Habits{ .. }, io)
 }
 
 pub fn (w: mut ParseWorkspace)->parse(
@@ -228,7 +214,6 @@ pub fn (w: mut ParseWorkspace)->parse(
     diags: mut diag::DiagnosticList,
     std_source: bool,
     declared: Habits,
-    collect_identifiers: bool,
     _: std::Io,
 ) ast::File!Error {
     var p = Parser.new(mut src, mem::replace(mut tokens, List<Token>.new()), mut diags)
@@ -241,7 +226,6 @@ pub fn (w: mut ParseWorkspace)->parse(
     mem::swap(mut p.fields, mut w.fields)
     p.std_source = std_source
     p.declared = declared
-    p.collect_identifiers = collect_identifiers
     let file: ast::File!Error = p->parse_file()
     p->restore(mut src, mut diags)
     mem::swap(mut p.tokens, mut tokens)
@@ -371,8 +355,6 @@ pub struct Parser {
     pub std_source: bool = false,
     // Habit names declared by the module itself.
     pub declared: Habits = Habits{ .. },
-    // Collect identifier spans for body keys, across the file and interpolations.
-    pub collect_identifiers: bool = false,
     // Inside `( )`, newlines do not end a statement.
     pub paren_depth: u32 = 0,
     // Expression, block and type nesting, counted against `MAX_DEPTH`.
@@ -453,7 +435,6 @@ pub struct Found {
     pub debug_prints: List<u32> = List<u32>.new(),
     pub uses_c: bool = false,
     pub names_lanes: bool = false,
-    pub identifiers: List<[2]u32> = List<[2]u32>.new(),
     pub qualified: List<ast::Qualified> = List<ast::Qualified>.new(),
     pub constant_shaped_types: List<u32> = List<u32>.new(),
     pub cast_targets: List<ast::Name> = List<ast::Name>.new(),
@@ -966,9 +947,6 @@ pub fn (p: mut Parser)->scan_names() {
         if t.tag != Tag.Ident {
             continue
         }
-        if p.collect_identifiers {
-            p.found.identifiers->push([t.start, t.end])
-        }
         let width: u32 = t.end - t.start
         if (
             !p.found.names_lanes
@@ -1362,16 +1340,11 @@ fn (p: mut Parser)->parse_file() ast::File!Error {
         }
         i += 1
     }
-    let interpolated: bool = p.found.identifiers.len() != 0
     p->scan_names()
-    if interpolated {
-        p.found.identifiers->sort_by(identifier_before)
-    }
     let found: Found = mem::replace(mut p.found, Found{ .. })
     return ast::File{
         arena: mem::replace(mut p.arena, ast::Arena.new()),
         imports: mem::replace(mut p.imports, List<ast::Import>.new()),
-        identifiers: own found.identifiers,
         decls: own decls,
         debug_prints: own found.debug_prints,
         uses_c: found.uses_c,
@@ -1388,10 +1361,6 @@ fn (p: mut Parser)->parse_file() ast::File!Error {
         erred: own found.erred,
         ..
     }
-}
-
-fn identifier_before(a: [2]u32, b: [2]u32) bool {
-    return a[0] < b[0]
 }
 
 fn (p: mut Parser)->erred_decl(at: usize, reported: usize) {

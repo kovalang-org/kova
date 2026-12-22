@@ -1,0 +1,169 @@
+//! Logical graph names belong to the completed image. Collect declaration
+//! origins without asking the checker to materialise any extra bodies.
+
+import std::hex
+import kova_selfhost::ast
+import kova_selfhost::checked
+import kova_selfhost::diag
+import kova_selfhost::package
+import kova_selfhost::store
+
+struct LogicalFile {
+    package: String,
+    path: String,
+}
+
+// zig: checker/body_receipt.zig:File.logical
+fn LogicalFile.of(src: diag::Source, packages: package::Packages) LogicalFile {
+    let name: String = src.name
+    if src.in_std {
+        return LogicalFile{ package: "std", path: name.trim_prefix("std/").clone() }
+    }
+    var file = LogicalFile{ package: "root", path: src.package_path.clone() ?? name.clone() }
+    let pkg: ?package::Package = packages.get(src.package)
+    if pkg != null && pkg.dep {
+        file.package = "dep:${pkg.name}@${pkg.version}"
+    }
+    return file
+}
+
+struct GraphOrigin {
+    file: LogicalFile,
+    span: checked::Span,
+    role: String,
+    template: bool,
+}
+
+// zig: checker/body_receipt.zig:Origin.function
+fn GraphOrigin.of(
+    src: diag::Source,
+    f: ast::Fn,
+    file: own LogicalFile,
+    template: bool,
+) GraphOrigin {
+    var role = "function"
+    let local: ?ast::Hoisted = f.local
+    if f.synthetic_twin {
+        role = "writable"
+    } else if local != null {
+        role = "hoisted"
+    } else if f.iterator_ {
+        role = "iterator"
+    }
+    if local != null {
+        let around: ?u32 = local.around
+        if around == null {
+            role->append("/test")
+        } else {
+            role->append("/${around}")
+        }
+    }
+    let size = u32(src.text.len())
+    let end: u32
+    if f.end < size {
+        end = f.end + 1
+    } else {
+        end = size
+    }
+    var start: u32 = f.start
+    if start > end {
+        start = end
+    }
+    return GraphOrigin{
+        file: own file,
+        span: checked::Span{ start: start, end: end },
+        role: own role,
+        template: template,
+    }
+}
+
+// zig: checker/body_receipt.zig:Origin.key
+fn (o: GraphOrigin).key(arguments: ?String) String {
+    let tag: String
+    if arguments != null {
+        tag = "concrete${hex::encode(arguments)}"
+    } else if o.template {
+        tag = "template"
+    } else {
+        tag = "ordinary"
+    }
+    return "${hex::encode(o.file.package)}\t${hex::encode(o.file.path)}\t${o.span.start}\t${o.span.end}\t${o.role}\t${tag}"
+}
+
+pub struct GraphKeys {
+    origins: Map<u32, GraphOrigin>,
+}
+
+pub fn GraphKeys.new() GraphKeys {
+    return GraphKeys{ origins: Map<u32, GraphOrigin>.new() }
+}
+
+fn (d: mut GraphKeys)->record(jobs: []PackageJob, units: []Unit, packages: package::Packages) {
+    for job in jobs {
+        let unit: Unit = units[job.unit]
+        let decl: ast::Decl = unit.file.decls[job.decl]
+        match decl {
+            ast::Decl.Func => {
+                let sig: ?Callee = job.callee
+                let template: bool = sig != null && sig.type_params.len() != 0
+                let file = LogicalFile.of(unit.src, packages)
+                d.origins->put(job.slot, GraphOrigin.of(unit.src, decl.value, own file, template))
+            }
+            _ => {}
+        }
+    }
+}
+
+// Digest input: a counted byte run.
+fn hash_bytes(h: mut store::Blake3, text: []u8) {
+    h->update(u64.to_little_endian(u64(text.len())))
+    h->update(text)
+}
+
+pub fn (d: GraphKeys).graph_keys(
+    m: mut checked::Module,
+    instances: Map<u32, InstanceOrigin>,
+    sources: []diag::Source,
+    packages: package::Packages,
+) {
+    var h = store::Blake3.new()
+    for src in sources {
+        let file = LogicalFile.of(src, packages)
+        hash_bytes(mut h, file.package)
+        hash_bytes(mut h, file.path)
+        hash_bytes(mut h, src.text)
+        let name: checked::Text = m->intern(src.name)
+        let pkg: checked::Text = m->intern(file.package)
+        let path: checked::Text = m->intern(file.path)
+        m->add_file(checked::FileKey{ name: name, package: pkg, path: path })
+    }
+    if m.image == null {
+        return
+    }
+    let digest: [32]u8 = h.digest()
+    m.image.snapshot[0..] = digest[0..<16]
+    let prefix: u32 = m.image.prefix_functions
+    for i in 0..<m.function_rows().len() {
+        let slot: u32 = prefix + u32(i)
+        let instance: ?InstanceOrigin = instances.get(slot)
+        let o: ?GraphOrigin
+        let args: ?String
+        if instance == null {
+            o = d.origins.get(slot)
+            args = null
+        } else {
+            o = d.origins.get(instance.template)
+            args = instance.arguments
+        }
+        if o == null {
+            continue
+        }
+        let pkg: checked::Text = m->intern(o.file.package)
+        let path: checked::Text = m->intern(o.file.path)
+        let text: checked::Text = m->intern(o.key(args))
+        m->set_function_key(
+            i,
+            checked::BodyKey{ package: pkg, path: path, span: o.span, text: text },
+        )
+    }
+}

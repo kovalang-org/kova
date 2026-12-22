@@ -50,13 +50,10 @@ struct LayoutRow {
 struct MemberOffset {
     start: u32 = u32.MAX,
     offset: u32 = 0,
-    first: usize = 0,
-    end: usize = 0,
 }
 
 struct Extents {
     members: List<MemberOffset> = List<MemberOffset>.new(),
-    reads: List<u32> = List<u32>.new(),
     first: u32 = 0,
     local: List<LayoutRow> = List<LayoutRow>.new(),
     // Installed declarations and on-demand standalone queries are sparse.
@@ -119,48 +116,44 @@ fn (e: mut Extents)->put(index: u32, state: Realized) {
 
 fn (p: mut Plan)->reset_extents() {
     p.extents.members->clear()
-    p.extents.reads->clear()
     p.extents.local->clear()
     p.extents.sparse->clear()
     p.extents.open->reset(EXTENT_FRAME_BYTES, EXTENT_KEEP_BYTES)
 }
 
 fn (p: mut Plan)->realize_extents(m: checked::Module) {
-    var log = checked::ReadBatch.new()
     p->reset_extents()
     let image: ?checked::Image = m.image
     if image == null {
         return
     }
-    log.capture_types = true
     p.extents.first = image.prefix_types
     p.extents.local->reserve(m.type_rows().len())
     for row in m.type_rows() {
         p.extents.local->push(LayoutRow{ copies_view: row.copies_view, .. })
     }
     for k in 0..<m.type_rows().len() {
-        p->realize(m, mut log, image.prefix_types + u32(k))
+        p->realize(m, image.prefix_types + u32(k))
     }
     for row in m.prefix_type_rows() {
-        p->realize(m, mut log, row.slot)
+        p->realize(m, row.slot)
     }
-    p.extents.reads = own log.type_demands
 }
 
 // Realise named type `first`, and before it each named type its fields
 // hold by value.
-fn (p: mut Plan)->realize(m: checked::Module, log: mut checked::ReadBatch, first: u32) {
+fn (p: mut Plan)->realize(m: checked::Module, first: u32) {
     p.extents.open->push(ExtentFrame.Visit{ index: first })
     for p.extents.open.len() != 0 {
         let frame: ExtentFrame = p.extents.open->pop(0)
         match frame {
-            ExtentFrame.Visit => p->visit_extent(m, mut log, frame.index)
+            ExtentFrame.Visit => p->visit_extent(m, frame.index)
             ExtentFrame.Finish => {
                 let state: ?Realized = p.extents.get(frame.index)
                 if state != null {
                     match state {
                         Realized.Active => {
-                            let extent: Realized = p->named_extent(m, mut log, frame.index)
+                            let extent: Realized = p->named_extent(m, frame.index)
                             p.extents->put(frame.index, extent)
                         }
                         _ => {}
@@ -171,7 +164,7 @@ fn (p: mut Plan)->realize(m: checked::Module, log: mut checked::ReadBatch, first
     }
 }
 
-fn (p: mut Plan)->visit_extent(m: checked::Module, log: mut checked::ReadBatch, index: u32) {
+fn (p: mut Plan)->visit_extent(m: checked::Module, index: u32) {
     let state: ?Realized = p.extents.get(index)
     if state != null {
         match state {
@@ -183,7 +176,7 @@ fn (p: mut Plan)->visit_extent(m: checked::Module, log: mut checked::ReadBatch, 
         }
         return
     }
-    let decl: checked::TypeDecl!PlanFault = p.type_row(m, mut log, index)
+    let decl: checked::TypeDecl!PlanFault = p.type_row(m, index)
     if decl.error != null || decl.generic || !object_decl(decl) {
         p.extents->put(index, Realized.Unported)
         return
@@ -225,12 +218,8 @@ fn (p: mut Plan)->visit_named_later(t: checked::Type) {
 }
 
 // The extent of named type `index`, its parts realised.
-fn (p: mut Plan)->named_extent(
-    m: checked::Module,
-    log: mut checked::ReadBatch,
-    index: u32,
-) Realized {
-    let found: checked::TypeDecl!PlanFault = p.type_row(m, mut log, index)
+fn (p: mut Plan)->named_extent(m: checked::Module, index: u32) Realized {
+    let found: checked::TypeDecl!PlanFault = p.type_row(m, index)
     if found.error != null {
         return Realized.Unported
     }
@@ -243,11 +232,7 @@ fn (p: mut Plan)->named_extent(
         if decl.fields.count == 0 {
             return Realized.Unported
         }
-        let item: ?checked::Layout!PlanFault = p.field_extent(
-            m,
-            mut log,
-            m.field_run(decl.fields)[0],
-        )
+        let item: ?checked::Layout!PlanFault = p.field_extent(m, m.field_run(decl.fields)[0])
         if item.error != null {
             return Realized.Unported
         }
@@ -258,12 +243,12 @@ fn (p: mut Plan)->named_extent(
     }
     let variants: ?checked::Run<checked::Variant> = decl.variants
     if variants == null {
-        return p->fields_extent(m, mut log, decl.fields)
+        return p->fields_extent(m, decl.fields)
     }
     var size: u64 = 0
     var alignment: u64 = 4
     for arm in m.variant_run(variants) {
-        let x: Realized = p->fields_extent(m, mut log, arm.fields)
+        let x: Realized = p->fields_extent(m, arm.fields)
         match x {
             Realized.Extent => {
                 if x.size > size {
@@ -280,16 +265,11 @@ fn (p: mut Plan)->named_extent(
 }
 
 // Fields laid out one after another, retaining each prefix.
-fn (p: mut Plan)->fields_extent(
-    m: checked::Module,
-    log: mut checked::ReadBatch,
-    fields: checked::Run<checked::Field>,
-) Realized {
+fn (p: mut Plan)->fields_extent(m: checked::Module, fields: checked::Run<checked::Field>) Realized {
     var size: u64 = 0
     var alignment: u64 = 1
-    let first: usize = log.type_demands.len()
     for i, f in m.field_run(fields) {
-        let x: ?checked::Layout!PlanFault = p.field_extent(m, mut log, f)
+        let x: ?checked::Layout!PlanFault = p.field_extent(m, f)
         if x.error != null {
             return Realized.Unported
         }
@@ -300,18 +280,11 @@ fn (p: mut Plan)->fields_extent(
             alignment = x.align
         }
         size = align_to(size, x.align)
-        if log.capture_types {
-            let at = usize(fields.start) + i
-            for p.extents.members.len() <= at {
-                p.extents.members->push(MemberOffset{ .. })
-            }
-            p.extents.members[at] = MemberOffset{
-                start: fields.start,
-                offset: u32(size),
-                first: first,
-                end: log.type_demands.len(),
-            }
+        let at = usize(fields.start) + i
+        for p.extents.members.len() <= at {
+            p.extents.members->push(MemberOffset{ .. })
         }
+        p.extents.members[at] = MemberOffset{ start: fields.start, offset: u32(size) }
         size += x.size
         if size > MAX_EXTENT {
             return Realized.None
@@ -322,22 +295,14 @@ fn (p: mut Plan)->fields_extent(
 
 // A core field's bytes: a box's address, or its value's. A C field
 // uses the foreign record's layout instead.
-fn (p: Plan).field_extent(
-    m: checked::Module,
-    log: mut checked::ReadBatch,
-    f: checked::Field,
-) ?checked::Layout!PlanFault {
+fn (p: Plan).field_extent(m: checked::Module, f: checked::Field) ?checked::Layout!PlanFault {
     if f.c_at != null {
         return null
     }
     if f.indirect_ {
         return ValueLayout.Address.extent()
     }
-    let layout: ?ValueLayout = try p.value_layout(
-        m,
-        mut log,
-        checked::ValueType{ source: f.type, .. },
-    )
+    let layout: ?ValueLayout = try p.value_layout(m, checked::ValueType{ source: f.type, .. })
     if layout == null {
         return null
     }
@@ -345,12 +310,8 @@ fn (p: Plan).field_extent(
 }
 
 // The bytes a value of `ty` takes where it is held.
-fn (p: Plan).held_extent(
-    m: checked::Module,
-    log: mut checked::ReadBatch,
-    ty: checked::ValueType,
-) checked::Layout!PlanFault {
-    let layout: ?ValueLayout = try p.value_layout(m, mut log, ty)
+fn (p: Plan).held_extent(m: checked::Module, ty: checked::ValueType) checked::Layout!PlanFault {
+    let layout: ?ValueLayout = try p.value_layout(m, ty)
     if layout == null {
         return p.bad()
     }
@@ -376,14 +337,11 @@ fn fit_extent(size: u64, alignment: u64) Realized {
 
 struct FieldRun {
     fields: checked::Run<checked::Field>,
-    named: u32,
-    reads: u64,
 }
 
 // The run containing field `index` of the record `ty`, or of its variant `arm`.
 fn (p: Plan).field_run(
     m: checked::Module,
-    log: mut checked::ReadBatch,
     ty: checked::Type,
     arm: ?u32,
     index: u32,
@@ -392,8 +350,7 @@ fn (p: Plan).field_run(
     if named == null {
         return p.bad()
     }
-    var reads: u64 = 0
-    let slot: checked::TypeSlot = try p.lookup_type(m, mut log, named, mut reads)
+    let slot: checked::TypeSlot = try p.type_slot(m, named)
     let fields: checked::Run<checked::Field>
     if arm == null {
         if slot.prefix {
@@ -416,17 +373,16 @@ fn (p: Plan).field_run(
     if index >= fields.count {
         return p.bad()
     }
-    return FieldRun{ fields: fields, named: named, reads: reads }
+    return FieldRun{ fields: fields }
 }
 
 fn (p: Plan).field_row(
     m: checked::Module,
-    log: mut checked::ReadBatch,
     ty: checked::Type,
     arm: ?u32,
     index: u32,
 ) checked::Field!PlanFault {
-    let run: FieldRun = try p.field_run(m, mut log, ty, arm, index)
+    let run: FieldRun = try p.field_run(m, ty, arm, index)
     return m.field_run(run.fields)[usize(index)]
 }
 
@@ -435,20 +391,15 @@ fn (p: Plan).field_row(
 // before it, each at its alignment, a box taking a word.
 fn (p: Plan).member_offset(
     m: checked::Module,
-    log: mut checked::ReadBatch,
     ty: checked::Type,
     arm: ?u32,
     index: u32,
 ) u32!PlanFault {
-    let run: FieldRun = try p.field_run(m, mut log, ty, arm, index)
+    let run: FieldRun = try p.field_run(m, ty, arm, index)
     let at = usize(run.fields.start) + usize(index)
     if at < p.extents.members.len() {
         let member: MemberOffset = p.extents.members[at]
         if member.start == run.fields.start {
-            for named in p.extents.reads[member.first..<member.end] {
-                log->note_read(false, named)
-            }
-            log->note_reads(false, run.named, (u64(index) + 1) * run.reads)
             return member.offset
         }
     }
@@ -460,15 +411,7 @@ fn (p: Plan).member_offset(
     }
     var end: u64 = 0
     for k in 0..<(index + 1) {
-        let extent: ?checked::Layout!PlanFault = p.field_extent(m, mut log, fields[usize(k)])
-        // The first lookup already established read order. Charge one
-        // lookup per field visited, including a field that stopped the walk.
-        if extent.error != null || extent == null || k == index {
-            log->note_reads(false, run.named, (u64(k) + 1) * run.reads)
-        }
-        if extent.error != null {
-            return extent.error
-        }
+        let extent: ?checked::Layout = try p.field_extent(m, fields[usize(k)])
         if extent == null {
             return p.bad()
         }

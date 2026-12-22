@@ -62,8 +62,6 @@ class Trace(run_cases.Case):
         env = self.env | (extra or {})
         if self.inventory:
             env['KOVA_SELFHOST_INVENTORY'] = '/dev/stderr'
-        else:
-            env['KOVA_INTERNAL_CHECKED_BODIES'] = str(action / 'bodies.tsv')
         (self.work / 'active').write_text(label)
         code, out, err = program.command([self.kova, *argv], cwd, env)
         # Linux real-time signals are numeric in the trace, including both endpoints.

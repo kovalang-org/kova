@@ -516,9 +516,7 @@ class Native(unittest.TestCase):
         def verdict(*bad, code=0):
             def run(argv, *, env, **_):
                 live = env.get('KOVA_SELFHOST_STD_SOURCE') == str(tc.ROOT / 'lib/std')
-                name = Path(argv[2]).stem
-                line = {'signature_pairs': 'signature pairs: 9 passed'}.get(
-                    name, f'program pairs: {"live" if live else "installed"} std passed')
+                line = f'program pairs: {"live" if live else "installed"} std passed'
                 return unittest.mock.Mock(returncode=code, stdout='' if line in bad else f'x passed\n{line}\n')
 
             with patch.object(tc.subprocess, 'run', run), patch.dict('os.environ', clear=True), \
@@ -526,7 +524,7 @@ class Native(unittest.TestCase):
                 return tc.native_pairs('linux-arm64', self.kova), out.getvalue().splitlines()[-1]
 
         self.assertEqual(verdict(), (True, 'target pairs: linux-arm64: passed'))
-        for label, line in (('signatures', 'signature pairs: 9 passed'), ('programs', 'program pairs: installed std passed'),
+        for label, line in (('programs', 'program pairs: installed std passed'),
                             ('programs-live', 'program pairs: live std passed')):
             self.assertEqual(verdict(line), (False, f'target pairs: linux-arm64: FAIL: {label}: exit 0'))
         self.assertFalse(verdict(code=1)[0])

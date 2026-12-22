@@ -2,7 +2,7 @@
 """Compare ordinary commands that reuse a warm cache with the same commands without one.
 
 It sees only what a user sees (exit code, both streams, sources and executables), never a key or an internal
-report, so it holds for any store. `--break NAME --src DIR` removes a key or veto from a scratch copy of the
+report, so it holds for any cache. `--break NAME --src DIR` removes a key from a scratch copy of the
 compiler's sources; a compiler built from that copy must fail here (`--expect-stale`).
 """
 import argparse
@@ -18,27 +18,31 @@ import tempfile
 
 import holes
 import mutate
-from replay_pairs import copy_package, write
 
 ROOT = Path(__file__).resolve().parents[2]
 MAIN, OPS = 'pkg/src/main.kova', 'pkg/src/ops.kova'
 
 CONTROLS = '''controls (--break):
-  summaries   the key of a stored body leaves out what the body reads: an edit elsewhere reuses the old body
-  fragments   a fragment whose code calls an operator, or holds an inlined body, that its key doesn't cover is stored
-  insertions  a body that still waits for a type to be written into its source is stored: the next run forgets the type
+  receipt     the receipt of a whole build leaves out the text of its sources: an edit keeps the old executable
 '''
 
 # What each control removes, and what replaces it. A control whose text has moved is an error, never a pass.
 BREAKS = {
-    'fragments': [('compiler/src/seam/native_replay.kova', '.calls_operator = true', '.calls_operator = false'),
-                  ('compiler/src/seam/native_replay.kova', ' || p.rows.inlined_digests(f).len() != 0', '')],
-    'summaries': [('compiler/src/checker/check_summary.kova', '    key->add(probe)\n',
-                   '    key->add(u32.to_little_endian(u32(probe.len())))\n')],
-    'insertions': [('compiler/src/checker/check_summary.kova', '!annotations.empty() || ', ''),
-                   ('compiler/src/checker/check_package.kova', '                && annotations.entries.len() == first_type\n', ''),
-                   ('compiler/src/checker/check_package.kova', 'end_scope(workspace.typed.len() != 0)', 'end_scope(false)')],
+    'receipt': [('compiler/src/program_receipt.kova', '        hash->add(src.text)\n', '        hash->add("")\n'),
+                ('compiler/src/program_receipt.kova', 'hash->add(try package::read_file(name, io))', 'hash->add("")'),
+                ('compiler/src/program_receipt.kova',
+                 'hash->add(try package::read_file(package::join(chosen.dir, name), io))', 'hash->add("")')],
 }
+
+
+def write(root, files):
+    for path, text in files.items():
+        dest = root / path
+        dest.parent.mkdir(exist_ok=True, parents=True)
+        if text is None:
+            dest.unlink()
+        else:
+            dest.write_text(text)
 
 
 def program(main, ops):
@@ -156,11 +160,20 @@ class Session:
         if base:
             shutil.copytree(base, root, dirs_exist_ok=True)
         write(root, edits)
+        # An unchanged program is reused where it stands, so the warm side finds what its last build left.
+        kept, products = self.folder / 'kept', root / 'pkg/kova-out'
+        if cached and kept.exists():
+            kept.rename(products)
         # KOVA_CACHE=0 leaves the record of passed tests on: give the reference an empty cache as well.
         env = dict(os.environ, KOVA_CACHE=str(int(cached)), XDG_CACHE_HOME=str(self.folder / 'cache' if cached else empty))
         p = subprocess.run([self.kova, command, '.'], cwd=root / 'pkg', env=env, capture_output=True, timeout=300)
         out = re.sub(rb', \d+ cached', b'', p.stdout.replace(b'cached  ', b'pass  '))
-        return {'exit': p.returncode, 'stdout': out, 'stderr': p.stderr, **digest(root)}
+        if cached and products.exists() and (command != 'build' or p.returncode):
+            products.rename(kept)  # it is an earlier build's, as a failed build leaves it: no result of this step
+        result = {'exit': p.returncode, 'stdout': out, 'stderr': p.stderr, **digest(root)}
+        if cached and products.exists():
+            products.rename(kept)
+        return result
 
     def differs(self, base, edits, command):
         warm, cold = (self.run(base, edits, command, cached) for cached in (True, False))
@@ -200,7 +213,7 @@ def session(kova, package, seed, n):
     """One cache through a run of edits, each made to the original tree, as branches of one checkout are."""
     with tempfile.TemporaryDirectory() as tmp:
         base = Path(tmp) / 'base'
-        copy_package(package, base / 'pkg')
+        shutil.copytree(package, base / 'pkg', ignore=shutil.ignore_patterns('.git', 'kova-out', 'target', 'zig-out'))
         rng = random.Random(seed)
         edits = [*body_edits(base, rng, n - n // 2), *mutate.pick(mutate.Tree(base, 'pkg', tests=False), rng, n // 2)]
         rng.shuffle(edits)
