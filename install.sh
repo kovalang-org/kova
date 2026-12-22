@@ -1,13 +1,15 @@
 #!/bin/sh
-# Install Kova: download the release archive for this machine, check its SHA-256, unpack it into
-# ~/.kova and link `kova` into ~/.local/bin.
+# Install Kova: download the release archive for this machine, check its SHA-256, unpack it into a new
+# directory under ~/.kova/versions and link `kova` into ~/.local/bin.
 #
 #   curl -fsSL https://raw.githubusercontent.com/kovalang-org/kova/main/install.sh | sh
 #
-# Rerun it to update. Settings, all optional, from the environment:
+# Rerun it to update. An installed version is never changed, so commands still running keep their files:
+# only the link moves. Older versions stay until you delete them. To uninstall, delete the link, then ~/.kova.
+# Settings, all optional, from the environment:
 #
 #   KOVA_VERSION       the version to install, such as 0.1.0 (default: the latest release)
-#   KOVA_INSTALL       the directory the archive is unpacked into (default: ~/.kova); replaced on update
+#   KOVA_INSTALL       the directory that keeps the versions, in versions/ (default: ~/.kova)
 #   KOVA_BIN_DIR       the directory `kova` is linked into (default: ~/.local/bin)
 #   KOVA_DOWNLOAD_URL  where the archives and SHA256SUMS are (default: the GitHub release of the version)
 #
@@ -81,6 +83,12 @@ download() {
     fi || fail "couldn't download $url"
 }
 
+# Makes the directory $1 if it is missing. The setting $2 names another.
+writable() {
+    mkdir -p "$1" 2>/dev/null && [ -w "$1" ] && [ -x "$1" ] ||
+        fail "can't write to $1; make it writable or set $2 to a directory that is"
+}
+
 sha256() {
     if has sha256sum; then
         sha256sum "$1" | cut -d' ' -f1
@@ -96,8 +104,8 @@ main() {
     target=$(platform)
     version=${KOVA_VERSION:-}
     version=${version#v}
-    install=${KOVA_INSTALL:-${HOME:?HOME is not set}/.kova}
-    bin=${KOVA_BIN_DIR:-$HOME/.local/bin}
+    root=${KOVA_INSTALL:-${HOME:?HOME is not set}/.kova}
+    bin=${KOVA_BIN_DIR:-${HOME:?HOME is not set}/.local/bin}
     if [ -n "${KOVA_DOWNLOAD_URL:-}" ]; then
         base=${KOVA_DOWNLOAD_URL%/}
     elif [ -n "$version" ]; then
@@ -107,16 +115,25 @@ main() {
     fi
     archive=kova-$target.tar.gz
 
-    # An existing directory is replaced only if it holds a Kova install, never a directory of someone else's.
-    if [ -e "$install" ] && ! { [ -f "$install/kova" ] && [ -d "$install/kova-runtime" ]; }; then
-        fail "$install exists and isn't a Kova install; remove it or set KOVA_INSTALL to another directory"
+    writable "$root/versions" KOVA_INSTALL
+    writable "$bin" KOVA_BIN_DIR
+    unset CDPATH # with it, `cd` prints
+    root=$(cd "$root" && pwd -P)
+    bin=$(cd "$bin" && pwd)
+    versions=$root/versions
+    if [ -d "$bin/kova" ] || [ -e "$bin/kova-runtime" ]; then
+        fail "$bin holds a Kova install or a directory named kova; set KOVA_BIN_DIR to another directory"
     fi
-    parent=$(dirname "$install")
-    mkdir -p "$parent" "$bin"
-    # The work directory sits beside the install, on the same file system, so the final move is a rename.
-    work=$(mktemp -d "$parent/.kova-install.XXXXXX")
-    trap 'rm -rf "$work"' EXIT
-    trap 'exit 130' INT TERM
+    if [ -e "$bin/kova" ] && [ ! -h "$bin/kova" ]; then
+        fail "$bin/kova is a file this script didn't make; move it away or set KOVA_BIN_DIR to another directory"
+    fi
+    # What an install that was killed left. None still running is this old.
+    find "$versions" -maxdepth 1 -name '.install.*' -mtime +1 -exec rm -rf {} + || true
+    # Each is beside what it becomes, on the same file system, so that putting it there is a rename.
+    work=$(mktemp -d "$versions/.install.XXXXXX")
+    link=$bin/.kova.${work##*.}
+    trap 'rm -rf "$work" "$link"' EXIT
+    trap 'exit 130' HUP INT TERM
 
     say "Downloading Kova ${version:-(latest)} for $target"
     download "$base/$archive" "$work/$archive"
@@ -126,18 +143,53 @@ main() {
     got=$(sha256 "$work/$archive")
     [ "$got" = "$want" ] || fail "$archive's SHA-256 is $got, but SHA256SUMS says $want"
 
-    mkdir "$work/unpacked"
-    tar xzf "$work/$archive" -C "$work/unpacked" || fail "couldn't unpack $archive"
-    new=$work/unpacked/kova-$target
-    "$new/kova" version >/dev/null 2>&1 || fail "the downloaded kova doesn't run here: $("$new/kova" version 2>&1 | head -n 1)"
+    tar xzf "$work/$archive" -C "$work" || fail "couldn't unpack $archive"
+    new=$work/kova-$target
+    built=$("$new/kova" version 2>&1) || fail "the downloaded kova doesn't run here: $(printf '%s\n' "$built" | head -n 1)"
+    version=$(printf '%s\n' "$built" | awk '{ print $2; exit }')
+    case $version in
+    0.1.0) ;; # has no `kova verify`
+    *) "$new/kova" verify || fail "the downloaded Kova is damaged; run this again" ;;
+    esac
 
-    if [ -e "$install" ]; then
-        mv "$install" "$work/old"
+    # A version already here and undamaged is linked again, not copied again.
+    dir=
+    for old in "$versions/$version".*; do
+        if [ -x "$old/kova" ] && diff -r "$new" "$old" >/dev/null 2>&1; then dir=$old; fi
+    done
+    if [ -z "$dir" ]; then
+        dir=$versions/$version.${work##*.}
+        [ ! -e "$dir" ] || fail "$dir exists; run this again"
+        mv "$new" "$dir"
     fi
-    mv "$new" "$install" || { [ ! -e "$work/old" ] || mv "$work/old" "$install"; fail "couldn't move Kova into $install"; }
-    ln -sf "$install/kova" "$bin/kova"
-    say "Installed $("$install/kova" version) in $install"
-    say "Linked $bin/kova"
+    # `ln -sf` would remove the old link first, leaving a moment with no `kova`.
+    was=$(readlink "$bin/kova" 2>/dev/null || true)
+    ln -s "$dir/kova" "$link"
+    mv -f "$link" "$bin/kova"
+    say "Installed $built in $dir"
+    case $was in
+    "" | "$root"/*) say "Linked $bin/kova" ;;
+    *) say "Linked $bin/kova, which was a link to $was" ;;
+    esac
+
+    # Only what is a whole install: KOVA_INSTALL may name a directory with other things in it.
+    others=
+    for old in "$versions"/*; do
+        if [ -f "$old/kova" ] && [ -d "$old/kova-runtime" ] && [ "$old" != "$dir" ]; then
+            others="$others
+  $old"
+        fi
+    done
+    # Where 0.1.0's installer put Kova.
+    if [ -f "$root/kova" ] && [ -d "$root/kova-runtime" ]; then
+        others="$others
+  $root/kova
+  $root/kova-runtime"
+    fi
+    if [ -n "$others" ]; then
+        say ""
+        say "Other installs are kept for commands still using them. Once none is, you can delete:$others"
+    fi
 
     case ":$PATH:" in
     *":$bin:"*)
@@ -157,7 +209,7 @@ main() {
         say ""
         say "$bin isn't on your PATH. Add it, for example to $rc:"
         if [ "$rc" = "~/.config/fish/config.fish" ]; then
-            say "  fish_add_path $bin"
+            say "  fish_add_path \"$bin\""
         else
             say "  export PATH=\"$bin:\$PATH\""
         fi

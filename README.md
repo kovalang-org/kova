@@ -13,6 +13,8 @@ Install the latest release:
 curl -fsSL https://raw.githubusercontent.com/kovalang-org/kova/main/install.sh | sh
 ```
 
+Run it again to update: running commands keep the version they started with. To uninstall, delete `~/.local/bin/kova`, then `~/.kova`.
+
 Then, write and run a program:
 
 ```sh
