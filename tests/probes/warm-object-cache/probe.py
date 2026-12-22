@@ -155,6 +155,22 @@ def expect_std(kova, work, target, route, cc, args, *, shipped):
     print(f"{route}: {'linked' if shipped else 'compiled'} std's C", flush=True)
 
 
+def expect_std_names_refused(kova, work):
+    """A program that defines names of the archive's C is refused. Apple's linker would say nothing
+    and bind the program's; a Mac's lane may run only a sample of the cases, without this one."""
+    case = Path(__file__).resolve().parents[2] / 'cases/c-abi/err_c_link_std_names'
+    package = work / 'std_names'
+    shutil.copytree(case, package)
+    expected = [line for line in (package / 'expected.txt').read_text().splitlines() if 'error[c-link]' in line]
+    assert expected, f'{case}: expects no link error'
+    result = subprocess.run([kova, 'test'], cwd=package, env=dict(os.environ, CC='cc'), text=True,
+                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    missing = [line for line in expected if line not in result.stdout]
+    assert result.returncode == 1 and not missing, \
+        f"std names: exit {result.returncode}, without {missing}:\n{result.stdout}"
+    print("std names: refused a program that defines std's C names", flush=True)
+
+
 def check(kova, work, target, route, cc, args, *, written=False, runs=True, mixed=True, library=False, runtime=False):
     out = work / route
     out.mkdir()
@@ -237,6 +253,7 @@ def main(kova, work, variant):
                 ):
                     expect_std(kova, work, parts, route, cc, args, shipped=True)
                 subprocess.run([work / 'written-commands/parts'], check=True)
+                expect_std_names_refused(kova, work)
                 expect_std(kova, work, mixed, 'tests', 'cc', ['test', '--release'], shipped=True)
         elif variant == 'sanitized-run':
             check(kova, work, mixed, 'sanitized', 'clang', ['run', '--release', '--sanitize'], runtime=True)
