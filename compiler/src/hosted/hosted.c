@@ -489,7 +489,7 @@ static int above_stdio(int fd) {
 }
 #endif
 
-int32_t kova_hosted_memfd(bool report) {
+int32_t kova_hosted_private_file(bool report) {
 #ifdef __linux__
     const int fd = memfd_create(report ? "kova-helper-status" : "kova-image", MFD_CLOEXEC | MFD_ALLOW_SEALING);
     return fd < 0 ? -errno : above_stdio(fd);
