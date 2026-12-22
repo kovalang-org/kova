@@ -162,7 +162,7 @@ ROUTES = (
           hand=frozenset({'docs'}), gate=frozenset({'value-fuzz'})),
     Route('C reader archive', r'(?:build\.zig(?:\.zon)?$|src/c_header(?:_\w+)?\.zig$|vendor/(?:aro|cread)/(?!.*\.md$)'
           r'|tools/(?:static_archive\.zig|cread\.py|check_cread_archive\.py)$)', fast=frozenset({'cread-archive'})),
-    Route('C table parity', r'(?:compiler/(?:src/c_table/|pilots/c_table/|c\.h$)|src/c_(?:header.*|symbols|target|table_fixture)\.zig$'
+    Route('C table parity', r'(?:compiler/(?:src/c_table/|pilots/c_table/|c\.h$)|src/c_(?:header.*|symbols|target)\.zig$'
           r'|vendor/(?:aro|cread)/(?!.*\.md$)|tools/selfhost/c_table_parity\.py$)', fast=frozenset({'c-table-parity'})),
     # What a program for arm64 Linux is made of: by hand, a sample of the cases that pass there.
     Route('code generation or std', KOVA_NATIVE + rf'|(?:src/(?:core|lower|opt|mir|native|image)(?:/|\.zig$)'
@@ -373,7 +373,7 @@ MATRIX_CODE = r'tools/soundness/(?:gen|run|driver|packs|packed|slices|kinds|view
 BUILD_CODE = r'build(?:_runtime)?\.zig(?:\.zon)?$'
 LANE_PATHS = {
     'debug-units': BUILD_CODE,
-    'c-table-parity': rf'(?:{BUILD_CODE}|tools/selfhost/c_table_parity\.py$|src/c_table_fixture\.zig$)',
+    'c-table-parity': rf'(?:{BUILD_CODE}|tools/selfhost/c_table_parity\.py$)',
     'python-tests': r'(?:tools/.*\.py$|bench/test_.*\.py$|tests/probes/test_.*\.py$)',
     'kova-check': RUNNER_CODE,
     'compiler-package': r'tools/(?:gate/batch|test|selfhost/(?:oracle|formatter_smoke|frontend|compare))\.py$',
@@ -975,8 +975,6 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
     tools = ['install'] if install else []
     if runner:
         tools.append('cases-runner')
-    if c_table and not X86_LINUX:
-        tools.append('c-table-fixture')
     if tools:
         why = 'kova' + (' and the case runner' if runner else '') + ' for the checks below'
         if not install:
@@ -994,8 +992,7 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
             [*ratchet_argv, 'zig-out/bin/kova', '--ratchet', '--scratch', str(scratch)],
             after=('build',))
     if c_table:
-        add('c-table-parity', 'C tables, include receipts and target check against ' +
-            ('reviewed vectors' if X86_LINUX else 'the native Zig fixture'),
+        add('c-table-parity', 'C tables, include receipts and target check against reviewed vectors',
             [*heavy, sys.executable, '-B', 'tools/selfhost/c_table_parity.py', str(scratch / 'c-table'), *([dev] if dev else [])],
             validate=partial(table_verdict, host_target()))
     if seam:
@@ -1671,11 +1668,9 @@ def run_steps(title, changed, routes, steps, notes, scratch, *, start, source, v
             raise ValueError('source changed during compiler bootstrap')
         # Don't expose stale fixtures from another selection in either install.
         build = next((step.argv for step in steps if step.name == 'build'), ())
-        for tool in ('cases-runner', 'c-table-fixture'):
-            if tool in build:
-                name = 'cases' if tool == 'cases-runner' else tool
-                for compiler in ([binary, target_binary] if cross else [binary]):
-                    compiler.with_name(name).symlink_to(ROOT / 'zig-out/bin' / name)
+        if 'cases-runner' in build:
+            for compiler in ([binary, target_binary] if cross else [binary]):
+                compiler.with_name('cases').symlink_to(ROOT / 'zig-out/bin/cases')
         for step in steps:
             if step.name in NATIVE_STEPS or step.name == 'command-ratchet':
                 step.env = (step.env or {}) | (target_env if step in cross else env)

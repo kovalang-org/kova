@@ -239,10 +239,6 @@ class Slots:
                 self.cond.notify_all()
 
 
-def table_fixture():
-    return () if target_cases().host_target() == 'linux-x86_64' else ('c-table-fixture',)
-
-
 class Gate:
     def __init__(self, directory, config, sha, lock_fd=None, verbose=False):
         self.root = ROOT
@@ -925,8 +921,6 @@ def plan(cfg, support):
     equal row (`lane_rows`)."""
     lanes, full = cfg['lanes'], cfg.get('full')
     fixtures = '' if cfg.get('only') == 'release-compile' else ', case runner'
-    if fixtures and table_fixture():
-        fixtures += ' and C table fixture'
     release_build = (True, 'ReleaseSafe -Dverify-lowered=true kova' + fixtures)
     rows = {
         'zig-fmt': (True, 'zig fmt --check on tracked Zig files outside vendor/'),
@@ -988,8 +982,7 @@ def plan(cfg, support):
     rows['matrix'] = triggered('matrix', 'every row soundness/gen.py writes, in all required modes')
     rows['runtime-conformance'] = triggered('runtime-conformance', "the runtime's C suite built and run on this "
                                             'machine, for ' + ', '.join(conformance_targets()))
-    rows['c-table-parity'] = (True, 'C declaration and include receipt bytes against ' +
-                              ('native Zig fixture' if table_fixture() else 'reviewed vectors'))
+    rows['c-table-parity'] = (True, 'C declaration and include receipt bytes against reviewed vectors')
     rows['core'] = (True, 'core route lint and executable agreement checks')
     # On the lane's own machine it runs in place: nothing to reach.
     here = target_cases().IN_PLACE_LANE
@@ -1093,9 +1086,9 @@ def probe_names(flags):
 CASE_LANES = ('cases', 'sanitized-runtime', 'cases-diagnostics', 'checking-heap', 'written-static',
               'release-compile')
 # Single-lane diagnostics can consume installed fixtures instead of building them.
-INSTALLED_LANES = {'kova-check', 'difftest', 'core', 'c-table-parity', 'cases', 'cases-diagnostics', 'checking-heap'}
+INSTALLED_LANES = {'kova-check', 'difftest', 'core', 'cases', 'cases-diagnostics', 'checking-heap'}
 CANDIDATE_LANES = {
-    *INSTALLED_LANES, 'core-acceptance', 'core-lox', 'check-docs', *THREADED, 'native-accept', 'bench', 'tls-suites',
+    *INSTALLED_LANES, 'c-table-parity', 'core-acceptance', 'core-lox', 'check-docs', *THREADED, 'native-accept', 'bench', 'tls-suites',
     'incremental', 'check-cache', 'fragment-cache', 'hand-probes', 'ownership-fuzz',
     'value-fuzz', 'matrix', 'facts', 'facts-matrix', 'facts-value', *CASE_LANES, *STD_CASES,
 }
@@ -1493,7 +1486,7 @@ def batch(g):
     runner = case_runner(g)
     controls = PYTHON_RUNNER in runner
     confirmation = 'cases: watchdog controls passed' if controls else 'cases: cgroup v2 containment ready'
-    fixtures = () if cfg.get('only') == 'release-compile' else ('cases-runner', *table_fixture())
+    fixtures = () if cfg.get('only') == 'release-compile' else ('cases-runner',)
     jobs = {
         'debug-units': partial(zig, 'debug-units', 'test-units', 'install', into=debug, optimize='Debug',
                                install=('kova',), clean_prefix=True, units=True),
@@ -1506,7 +1499,7 @@ def batch(g):
         'fragment-cache': partial(kova_check, g, prefix, check_paths, 'fragment-cache'),
         # The builds share the install folder, emptied before they start.
         'release-build': partial(zig, 'release-build', 'install', *fixtures,
-                                 install=('kova', 'cases', *table_fixture()) if fixtures else ('kova',)),
+                                 install=('kova', 'cases') if fixtures else ('kova',)),
         'case-containment': partial(g.check, 'case-containment',
                                     [*runner, '--check-containment' if controls else '--check-cgroups'],
                                     validate=lambda lines: [None if confirmation in lines else 'missing ' + confirmation]),
