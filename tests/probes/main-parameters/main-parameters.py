@@ -51,9 +51,11 @@ with tempfile.TemporaryDirectory(prefix='main-parameters-', dir=os.getenv('TMPDI
     (mixed / 'kova.toml').write_text('name = "argv_probe"\nversion = "0.1.0"\n\n[c]\nsources = ["probe.c"]\n')
     (mixed / 'probe.c').write_text('void probe(void) {}\n')
 
-    # Prove that each hosted compiler loads its own runtime, even when the
-    # ordinary compiler receives the obsolete environment setting. macOS has
-    # the thread backend's alone, as `.dylib`s.
+    # Prove that `run` of each compiler takes the runtime beside it, even when
+    # the ordinary compiler receives the obsolete environment setting: on Linux
+    # it loads a shared object. macOS has the thread backend alone, as a `.dylib`
+    # for a compiler that loads programs in memory and as the archives of
+    # `aarch64-macos` for one that writes and starts an executable.
     linux = sys.platform == 'linux'
     hosted = []
     for compiler, suffix in ((kova, ''), (kova.with_name('kova-threads'), '-threads')):
@@ -64,6 +66,8 @@ with tempfile.TemporaryDirectory(prefix='main-parameters-', dir=os.getenv('TMPDI
         for mode in ('dev', 'release'):
             dso = f'libkova-runtime-{mode}{suffix}.so' if linux else f'libkova-runtime-{mode}-threads.dylib'
             (support / dso).symlink_to(kova.parent / 'kova-runtime' / dso)
+        if not linux:
+            (support / 'aarch64-macos').symlink_to(kova.parent / 'kova-runtime/aarch64-macos')
     hosted_env = dict(env, CC='/dev/null', KOVA_INTERNAL_IO_SELECT='threads')
 
     def run(argv, benv, **kwargs):
@@ -90,4 +94,5 @@ with tempfile.TemporaryDirectory(prefix='main-parameters-', dir=os.getenv('TMPDI
             expect_panic(capture_to_exit(argv, timeout=30, env=panic_env, executable=exe), -signal.SIGABRT)
             exe.unlink()
 
-print('main parameters: argv bytes, inherited environment, recursive call, exit 173 and panic on all three native routes in both tiers; both hosted backends selected')
+print('main parameters: argv bytes, inherited environment, recursive call, exit 173 and panic from run, a written '
+      'executable and a system link in both tiers; run by both compilers')
