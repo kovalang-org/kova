@@ -1,0 +1,148 @@
+//! Stores to a frame home that nothing reads. Translation copies an object
+//! through the homes its evaluation needs, and selection's frame cache reads
+//! each copy from the one before, which leaves stores without a reader. A
+//! development body drops them: a store to a home whose address the body never
+//! takes, of bytes no load names. Selection counts each home's loads as it
+//! writes them; one walk over the accesses, last to first, then drops the
+//! stores of unread bytes and with each the load it alone read.
+
+import kova_compiler::core
+
+// A home's bytes are followed in units of half a word.
+const UNIT: u32 = 4
+// A larger home is left alone.
+const FOLLOWED_BYTES: u32 = 256
+
+// One load or store, `start..<end` the units it names: none for a load through
+// a pointer or a move from a value the frame cache knows. `value` is a load's
+// result.
+struct HomeAccess {
+    row: u32,
+    start: u32,
+    end: u32,
+    value: u32,
+    store: bool,
+}
+
+struct Unread {
+    on: bool = false,
+    // Slot `k`'s units are `first[k]..<first[k + 1]`: none if it isn't
+    // followed.
+    first: List<u32> = List<u32>.new(),
+    // By unit: the loads that name it, and one if the body takes its address.
+    reads: List<u32> = List<u32>.new(),
+    accesses: List<HomeAccess> = List<HomeAccess>.new(),
+    // By value: the operands that read it.
+    uses: List<u32> = List<u32>.new(),
+    // The rows dropped, last to first.
+    dropped: List<u32> = List<u32>.new(),
+}
+
+fn (u: mut Unread)->retain(r: mut Retain) {
+    keep_pushed(mut u.first, 4, 0, mut r)
+    keep_pushed(mut u.reads, 4, 0, mut r)
+    keep_pushed(mut u.accesses, 20, 0, mut r)
+    keep_pushed(mut u.uses, 4, 0, mut r)
+    keep_pushed(mut u.dropped, 4, 0, mut r)
+}
+
+fn (u: mut Unread)->start(g: core::Graph, on: bool) {
+    u.on = on
+    u.accesses->clear()
+    u.dropped->clear()
+    if !on {
+        return
+    }
+    u.first->clear()
+    u.first->push(0)
+    var units: u32 = 0
+    for s in g.slot_rows() {
+        if s.size <= FOLLOWED_BYTES {
+            units += (s.size + UNIT - 1) / UNIT
+        }
+        u.first->push(units)
+    }
+    fill_list(mut u.reads, usize(units), 0)
+}
+
+// The body takes the home's address, and may read any of its bytes there.
+fn (u: mut Unread)->take(slot: SlotId) {
+    let k = usize(slot.index)
+    for unit in u.first[k]..<u.first[k + 1] {
+        u.reads[usize(unit)] += 1
+    }
+}
+
+// Record the load or store of `row`.
+fn (u: mut Unread)->note(row: usize, mem: Memory, store: bool, value: ValueId) {
+    var at = HomeAccess{ row: u32(row), start: 0, end: 0, value: value.index, store: store }
+    let slot: ?SlotId = mem.slot
+    if slot == null {
+        if store {
+            return
+        }
+    } else {
+        let k = usize(slot.index)
+        let base: u32 = u.first[k]
+        if base == u.first[k + 1] {
+            return
+        }
+        if mem.index_shift != null {
+            u->take(slot)
+            return
+        }
+        let offset = u32(mem.offset)
+        at.start = base + offset / UNIT
+        at.end = base + (offset + u32(lane_bytes(mem.ty)) + UNIT - 1) / UNIT
+        if !store {
+            for unit in at.start..<at.end {
+                u.reads[usize(unit)] += 1
+            }
+        }
+    }
+    u.accesses->push(at)
+}
+
+// Every home's loads and taken address are counted, as are every value's uses.
+fn (u: mut Unread)->drop_stores(m: Func) {
+    var n: usize = u.accesses.len()
+    for n != 0 {
+        n -= 1
+        let a: HomeAccess = u.accesses[n]
+        if a.store {
+            var read = false
+            for unit in a.start..<a.end {
+                read = read || u.reads[usize(unit)] != 0
+            }
+            if read {
+                continue
+            }
+        } else {
+            if u.uses[usize(a.value)] != 0 {
+                continue
+            }
+            for unit in a.start..<a.end {
+                u.reads[usize(unit)] -= 1
+            }
+        }
+        u.dropped->push(a.row)
+        for v in m.uses(m.insts[usize(a.row)]) {
+            u.uses[usize(v.value.index)] -= 1
+        }
+    }
+}
+
+// Append `rows[start..<end]` but the dropped ones.
+fn (u: mut Unread)->keep(to: mut List<Inst>, rows: []Inst, start: usize, end: usize) {
+    var next: usize = start
+    for u.dropped.len() != 0 {
+        let row = usize(u.dropped[u.dropped.len() - 1])
+        if row >= end {
+            break
+        }
+        u.dropped->pop()
+        to->append(rows[next..<row])
+        next = row + 1
+    }
+    to->append(rows[next..<end])
+}

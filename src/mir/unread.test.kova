@@ -1,0 +1,74 @@
+import std::testing
+import kova_compiler::core
+
+fn pair_home(g: mut core::Graph) ValueId {
+    let slot: SlotId = g->add_slot(core::SlotRow{ size: 16, alignment: 8, stored: 0, .. })
+    return g->emit(Lane.Ptr, core::Op.SlotAddr{ slot: slot })
+}
+
+fn (m: Func).stores() usize {
+    var n: usize = 0
+    for i in m.insts {
+        match i.op {
+            Op.Store => n += 1
+            _ => {}
+        }
+    }
+    return n
+}
+
+test "a development copy nobody reads goes, with the constants only it stored" {
+    for isa in TEST_ISAS {
+        var g = core::Graph.new()
+        g->start([Lane.Ptr])
+        let first: ValueId = pair_home(mut g)
+        let second: ValueId = pair_home(mut g)
+        g->write_at(first, 0, word(mut g, 0x123456789a))
+        g->write_at(first, 8, word(mut g, 0x223456789a))
+        // The copy reads the values just stored, so no load names either home.
+        g->write_at(second, 0, g->read_at(core::WORD, first, 0))
+        g->write_at(second, 8, g->read_at(core::WORD, first, 8))
+        g->end(core::Term.Ret{ value: null })
+        let m: Func = select_graph(g, core::Payloads.new(), [], null, isa, Options{ .. })
+        testing::expect(m.stores() == 0)
+        for i in m.insts {
+            match i.op {
+                Op.Imm => panic("a constant without a use")
+                _ => {}
+            }
+        }
+    }
+}
+
+test "a home keeps the stores of bytes another block loads, and all of them once its address is taken" {
+    for isa in TEST_ISAS {
+        for taken in [false, true] {
+            var g = core::Graph.new()
+            g->start([Lane.Ptr])
+            var p = core::Payloads.new()
+            let home: ValueId = pair_home(mut g)
+            g->write_at(home, 0, word(mut g, 0x123456789a))
+            g->write_at(home, 8, word(mut g, 0x223456789a))
+            let next: BlockId = g->block([])
+            g->end(jump(mut p, next, []))
+            g->begin(next)
+            let value: ValueId
+            let result: Lane
+            if taken {
+                value = home
+                result = Lane.Ptr
+            } else {
+                value = g->read_at(core::WORD, home, 8)
+                result = core::WORD
+            }
+            g->end(core::Term.Ret{ value: value })
+            let m: Func = select_graph(g, p, [], result, isa, Options{ .. })
+            if taken {
+                testing::expect(m.stores() == 2)
+            } else {
+                testing::expect(m.stores() == 1)
+            }
+            m.expect_allocates()
+        }
+    }
+}

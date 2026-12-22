@@ -1,10 +1,11 @@
 //! Register allocation of selected instructions. Both modes end in one
 //! backward sweep over each block, the local pass: a value used in another
-//! block has a stable slot unless full mode gave it a register for its whole
-//! life (`assign.kova`). An eviction cuts a local's register segment, leaving
-//! a reload after the cut and a store at its definition. A release build
-//! asks for full mode; past its liveness budget, or when the local pass
-//! cannot keep full mode's assignment, the body gets fast mode instead.
+//! block has a stable slot unless full mode (`assign.kova`), or fast mode's
+//! count of its reads (`keep_across`), gave it a register for its whole
+//! life. An eviction cuts a local's register segment, leaving a reload
+//! after the cut and a store at its definition. A release build asks for
+//! full mode; past its liveness budget, or when the local pass cannot keep
+//! full mode's assignment, the body gets fast mode instead.
 
 import std
 
@@ -283,8 +284,8 @@ struct Point {
 const EMPTY_POINT: Point = Point{ before: NO_SPAN, after: NO_SPAN, def: NO_PREG }
 
 // A value during the sweep: its defining block and instruction, its slot
-// once it has one, its register while it is in one, and whether full mode
-// recomputes it in other blocks.
+// once it has one, its register while it is in one, and whether other blocks
+// recompute it.
 struct Info {
     block: u32,
     at: u32,
@@ -306,6 +307,8 @@ struct Scan {
     slots: List<u32>,
     edits: List<Edit>,
     crossings: List<u32>,
+    // By value: its reads outside its block (fast mode).
+    far: List<u32>,
     save_slot: List<u32>,
     depth: List<u8>,
     written: u64,
@@ -361,7 +364,12 @@ fn (z: mut BlockScan)->cut(s: mut Scan, r: u8) bool {
         return false
     }
     let v: u32 = z.owners[usize(r)]
-    z.restores[z.nr] = Edit{ kind: EditKind.Reload, a: r, data: s->spill(v) }
+    let held: Info = s.info[usize(v)]
+    if !z.full && held.remat {
+        z.restores[z.nr] = Edit{ kind: EditKind.Remat, a: r, data: held.at }
+    } else {
+        z.restores[z.nr] = Edit{ kind: EditKind.Reload, a: r, data: s->spill(v) }
+    }
     z.nr += 1
     s.info[usize(v)].reg = NO_PREG
     z.active &= ~reg_bit(r)
@@ -619,6 +627,80 @@ fn (s: mut Scan)->forward_spills(insts: []Row, start: usize, stop: usize, first:
     }
 }
 
+// Fast mode keeps this many values in preserved registers for the whole body,
+// each read more than `WORTH_SAVING` times outside its block: fewer reads save
+// less than the prologue and each return spend on the register.
+const KEPT_ACROSS: usize = 3
+const WORTH_SAVING: u32 = 3
+
+// Fast mode's homes of the values blocks share: a preserved register for the
+// most read of them, else a slot. The registers taken.
+fn (s: mut Scan)->keep_across(m: Input, b: Body) u64 {
+    fit(mut s.far, b.nv, 0)
+    paint(mut s.far[0..<b.nv], 0)
+    // A C call that returns a record pins a preserved register to its address.
+    var fixed: u64 = 0
+    for i in m.rows[0..<b.ni] {
+        fixed |= i.clobbers | i.fixed_def()
+        for u in m.uses(i.src) {
+            if s.info[usize(u.value)].block != i.block {
+                s.far[usize(u.value)] += 1
+            }
+            if u.fixed != NO_PREG {
+                fixed |= reg_bit(u.fixed)
+            }
+        }
+    }
+    let open: u64 = b.pool & ~b.clobbers & ~fixed
+    var best = [KEPT_ACROSS]u32.filled(NONE)
+    var most = [KEPT_ACROSS]u32.filled(WORTH_SAVING)
+    for v in 0..<b.nv {
+        let n: u32 = s.far[v]
+        if (
+            n <= most[KEPT_ACROSS - 1] || s.info[v].remat || (b.banks[usize(m.bank[v])] & open) == 0
+        ) {
+            continue
+        }
+        var at: usize = KEPT_ACROSS - 1
+        for at != 0 && most[at - 1] < n {
+            most[at] = most[at - 1]
+            best[at] = best[at - 1]
+            at -= 1
+        }
+        most[at] = n
+        best[at] = u32(v)
+    }
+    var taken: u64 = 0
+    for v in best {
+        if v == NONE {
+            break
+        }
+        let free: u64 = b.banks[usize(m.bank[usize(v)])] & open & ~taken
+        if free == 0 {
+            continue
+        }
+        let r: u8 = low_bit(free)
+        taken |= reg_bit(r)
+        s.info[usize(v)].reg = r
+    }
+    for v in 0..<b.nv {
+        if s.far[v] != 0 && s.info[v].reg == NO_PREG && !s.info[v].remat {
+            s->spill(u32(v))
+        }
+    }
+    for ps in m.params[0..<b.nb] {
+        for v in usize(ps.start)..<usize(ps.end()) {
+            let r: u8 = s.info[v].reg
+            if r != NO_PREG {
+                s.homes[v] = ParamHome{ kind: HomeKind.Reg, data: u32(r) }
+            } else {
+                s.homes[v] = ParamHome{ kind: HomeKind.Slot, data: s->spill(u32(v)) }
+            }
+        }
+    }
+    return taken
+}
+
 fn (s: mut Scan)->local(m: Input, b: Body, full: bool, l: Live, a: Assigned) bool {
     s.written = 0
     s.edits->clear()
@@ -636,11 +718,11 @@ fn (s: mut Scan)->local(m: Input, b: Body, full: bool, l: Live, a: Assigned) boo
                 at: u32(at),
                 spill: NONE,
                 reg: NO_PREG,
-                remat: false,
+                remat: !full && (i.kind == ADDRESS || i.kind == IMM),
             }
         }
     }
-    let cross_calls: bool = full && b.preserve
+    let cross_calls: bool = b.preserve
     if cross_calls {
         fit(mut s.crossings, b.ni + 1, 0)
         let gprs: u64 = b.volatile_gprs()
@@ -696,19 +778,7 @@ fn (s: mut Scan)->local(m: Input, b: Body, full: bool, l: Live, a: Assigned) boo
             }
         }
     } else {
-        for ps in m.params[0..<b.nb] {
-            for v in usize(ps.start)..<usize(ps.end()) {
-                let slot: u32 = s->spill(u32(v))
-                s.homes[v] = ParamHome{ kind: HomeKind.Slot, data: slot }
-            }
-        }
-        for i in m.rows[0..<b.ni] {
-            for u in m.uses(i.src) {
-                if s.info[usize(u.value)].block != i.block {
-                    s->spill(u.value)
-                }
-            }
-        }
+        z.pool &= ~s->keep_across(m, b)
     }
     if full && a.saves.len() != 0 {
         fit(mut s.save_slot, b.nv, NONE)
@@ -935,6 +1005,8 @@ fn (s: mut Scan)->local(m: Input, b: Body, full: bool, l: Live, a: Assigned) boo
                 s->add(EditKind.Move, r, u32(v_home))
             } else if full && v.remat && v.block != i.block {
                 s->add(EditKind.Remat, r, l.def_at[usize(u.value)])
+            } else if !full && v.remat && v.block != i.block {
+                s->add(EditKind.Remat, r, v.at)
             } else if v.spill != NONE {
                 s->add(EditKind.Reload, r, v.spill)
             } else {
@@ -945,7 +1017,7 @@ fn (s: mut Scan)->local(m: Input, b: Body, full: bool, l: Live, a: Assigned) boo
                 }
                 var h: u8 = r
                 if u.fixed != NO_PREG {
-                    if full && (b.pool & bank & reg_bit(r)) != 0 {
+                    if (b.pool & bank & reg_bit(r)) != 0 {
                         if crossed {
                             let candidate: u8 = z.preserved(s, bank, taken)
                             if candidate != NO_PREG {
@@ -1008,6 +1080,7 @@ fn Scan.new() Scan {
         slots: List<u32>.new(),
         edits: List<Edit>.new(),
         crossings: List<u32>.new(),
+        far: List<u32>.new(),
         save_slot: List<u32>.new(),
         depth: List<u8>.new(),
         written: 0,
@@ -1022,6 +1095,7 @@ fn (x: mut Scan)->retain(r: mut Retain) {
     keep_pushed(mut x.slots, 4, 0, mut r)
     keep_pushed(mut x.edits, 12, 0, mut r)
     keep(mut x.crossings, 4, mut r)
+    keep(mut x.far, 4, mut r)
     keep(mut x.save_slot, 4, mut r)
     keep(mut x.depth, 1, mut r)
 }

@@ -1522,6 +1522,9 @@ fn (op: Op).is_input() bool {
 
 fn (s: mut Selector)->mark(v: ValueId) {
     let n = usize(s.original(v).index)
+    if s.unread.on {
+        s.unread.uses[n] += 1
+    }
     // Selector temporaries already have their definitions in MIR.
     if n >= s.core_values {
         return
@@ -1535,10 +1538,13 @@ fn (s: mut Selector)->mark(v: ValueId) {
 // Write the deferred definitions whose values a surviving use reads, at
 // their recorded positions.
 fn (s: mut Selector)->materialize(m: mut Func, g: core::Graph) {
-    if s.deferred.len() == 0 {
+    if s.deferred.len() == 0 && s.unread.accesses.len() == 0 {
         return
     }
     s.pending->clear()
+    if s.unread.on {
+        fill_list(mut s.unread.uses, m.types.len(), 0)
+    }
     for i in 0..<m.operands.len() {
         s->mark(m.operands[i].value)
     }
@@ -1559,6 +1565,22 @@ fn (s: mut Selector)->materialize(m: mut Func, g: core::Graph) {
             _ => panic("a deferred definition with inputs is an address or a fold")
         }
     }
+    // Development: drop the stores nobody reads before writing what only they
+    // use.
+    if s.unread.on {
+        for def in s.deferred {
+            if s.need[usize(def.value.index)] == Need.Live {
+                let op: ?core::Op = s.def(g, def.value)
+                if op != null {
+                    match op {
+                        core::Op.SlotAddr => s.unread->take(op.slot)
+                        _ => {}
+                    }
+                }
+            }
+        }
+        s.unread->drop_stores(m)
+    }
     // Write the definitions last to first, as their operand runs are
     // numbered, then rebuild the rows with each before its position.
     let original: usize = m.insts.len()
@@ -1569,14 +1591,15 @@ fn (s: mut Selector)->materialize(m: mut Func, g: core::Graph) {
     for d != 0 {
         d -= 1
         let def: Deferred = s.deferred[d]
-        if s.need[usize(def.value.index)] == Need.Live {
+        let n = usize(def.value.index)
+        if s.need[n] == Need.Live && (!s.unread.on || s.unread.uses[n] != 0) {
             s.block = def.block
             s.write_def(mut m, g, def.value)
             live -= 1
             s.deferred[live] = def
         }
     }
-    if m.insts.len() == original {
+    if m.insts.len() == original && s.unread.dropped.len() == 0 {
         return
     }
     mem::swap(mut s.rows, mut m.insts)
@@ -1587,13 +1610,13 @@ fn (s: mut Selector)->materialize(m: mut Func, g: core::Graph) {
     for def in s.deferred[live..] {
         let before = usize(def.before)
         if next < before {
-            m.insts->append(s.rows[next..<before])
+            s.unread->keep(mut m.insts, s.rows, next, before)
             next = before
         }
         written -= 1
         m.insts->push(s.rows[written])
     }
-    m.insts->append(s.rows[next..<original])
+    s.unread->keep(mut m.insts, s.rows, next, original)
     m->index_blocks()
 }
 

@@ -231,6 +231,8 @@ struct Frame {
     positions: List<u64>,
     // Spill slot `k` is at position `spill_base + 8 * (spill[k] + 1)`.
     spill_base: u64,
+    // Where the area of homes ends: the lowest position, down from its top.
+    end: u64,
     spill_count: usize,
     spill: List<u32>,
     // The slab's bytes.
@@ -257,6 +259,7 @@ fn Frame.new() Frame {
         shapes: List<SlotShape>.new(),
         positions: List<u64>.new(),
         spill_base: 0,
+        end: 0,
         spill_count: 0,
         spill: List<u32>.new(),
         slab: 0,
@@ -353,22 +356,31 @@ fn (f: mut Frame)->layout(m: Func, x: Allocator, start: u64, mode: Mode) !FrameE
         return try f->pack(m, x, start)
     }
     var slab: u64 = 0
-    var frame: u64 = start
-    for k in 0..<slots {
-        let s: SlotShape = f.shapes[k]
-        if s.slab {
-            slab = align_up(slab, u64(s.alignment))
-            f.positions[k] = slab
-            slab += align_up(u64(at_least_one(s.size)), 8)
-        } else {
-            // An empty value needs an address, but its graph slot has no bytes.
-            frame = align_up(frame + u64(at_least_one(s.size)), u64(s.alignment))
-            f.positions[k] = frame
+    f.spill_base = align_up(start, 8)
+    f.spill_count = spills
+    var frame: u64 = f.spill_base + 8 * u64(spills)
+    // x86-64 encodes a displacement of up to 128 bytes in one byte, so the
+    // positions nearest the top go to what is read most: spill slots, then
+    // small homes.
+    for wide in [false, true] {
+        for k in 0..<slots {
+            let s: SlotShape = f.shapes[k]
+            if (s.size > 16) != wide {
+                continue
+            }
+            if s.slab {
+                slab = align_up(slab, u64(s.alignment))
+                f.positions[k] = slab
+                slab += align_up(u64(at_least_one(s.size)), 8)
+            } else {
+                // An empty value needs an address, but its graph slot has no bytes.
+                frame = align_up(frame + u64(at_least_one(s.size)), u64(s.alignment))
+                f.positions[k] = frame
+            }
         }
     }
-    f.spill_base = align_up(frame, 8)
-    f.spill_count = spills
     f.slab = slab
+    f.end = align_up(frame, 8)
 }
 
 fn (f: mut Frame)->pack(m: Func, x: Allocator, start: u64) !FrameError {
@@ -457,6 +469,7 @@ fn (f: mut Frame)->pack(m: Func, x: Allocator, start: u64) !FrameError {
     }
     f.spill_base = spill_base
     f.spill_count = usize((spill_pool.end - spill_base) / 8)
+    f.end = spill_base + 8 * u64(f.spill_count)
     f.slab = 0
 }
 

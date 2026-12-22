@@ -575,3 +575,64 @@ test "a loop shares a wide multiplier, rematerializing a single instruction only
         }
     }
 }
+
+test "fast mode computes a call's argument in its register, and what outlives the call where the target keeps it" {
+    for isa in TEST_ISAS {
+        let t: TestRegs = isa.test_regs()
+        // kept: imm; argument: imm; call argument; ret kept
+        var f: Planned = isa.planned(2, [1, 0], [0], [NO_RUN])
+        f->row(0, Op.Imm{ bits: 7 }, NO_RUN, 0)
+        f->row(0, Op.Imm{ bits: 8 }, NO_RUN, 1)
+        f->row(0, call_op(), [0, 1], null)
+        f.m.insts[2].clobbers = f.m.env().call_clobbers
+        f.m.operands[0].fixed = Preg.of(t.arg0)
+        f->row(0, Op.Ret{ record: null }, [1, 1], null)
+        testing::expect(f.x->allocate(f.m, 0, Mode.Fast) == Outcome.Fast)
+        testing::expect(f.x.scan.points[1].def == t.arg0)
+        for e in f.x.scan.edits {
+            testing::expect(e.kind != EditKind.Move)
+        }
+        if f.m.env().preserve_across_calls {
+            testing::expect(f.x.scan.points[0].def == t.saved)
+            testing::expect(f.x.scan.edits.len() == 0)
+        }
+        testing::expect(f.x.check(f.m).error == null)
+    }
+}
+
+test "fast mode keeps the value other blocks read most in a preserved register and recomputes a constant" {
+    for isa in TEST_ISAS {
+        let t: TestRegs = isa.test_regs()
+        // entry(x in the first argument register): constant; jump next
+        // next: call; four reads of x, one of the constant
+        var f: Planned = isa.planned(2, [0, 0, 0, 0, 1], [0, 3], [NO_RUN, NO_RUN])
+        f->row(0, Op.Parameter, NO_RUN, 0)
+        f.m.insts[0].dst = Operand{ value: ValueId{ index: 0 }, fixed: Preg.of(t.arg0) }
+        f->row(0, Op.Imm{ bits: 7 }, NO_RUN, 1)
+        f->row(0, Op.Jump{ to: to(1) }, NO_RUN, null)
+        f->row(1, call_op(), NO_RUN, null)
+        f.m.insts[3].clobbers = f.m.env().call_clobbers
+        for k in 0..<4 {
+            f->row(1, call_op(), [u32(k), 1], null)
+        }
+        f->row(1, Op.Ret{ record: null }, [4, 1], null)
+        testing::expect(f.x->allocate(f.m, 0, Mode.Fast) == Outcome.Fast)
+        testing::expect(f.x.scan.slots.len() == 0)
+        var recomputed: usize = 0
+        for e in f.x.scan.edits {
+            testing::expect(e.kind != EditKind.Reload)
+            if e.kind == EditKind.Remat {
+                recomputed += 1
+            }
+        }
+        testing::expect(recomputed == 1)
+        testing::expect((f.x.scan.written & reg_bit(t.saved)) != 0)
+        testing::expect(f.x.check(f.m).error == null)
+        // A call whose result is pinned to that register leaves it no home there.
+        f.m.types->push(core::WORD)
+        f.m.insts[4].dst = Operand{ value: ValueId{ index: 2 }, fixed: Preg.of(t.saved) }
+        testing::expect(f.x->allocate(f.m, 0, Mode.Fast) == Outcome.Fast)
+        testing::expect(f.x.scan.slots.len() == 0)
+        testing::expect(f.x.check(f.m).error == null)
+    }
+}
