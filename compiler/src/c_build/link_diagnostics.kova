@@ -264,6 +264,10 @@ fn (program: LinkObjects).check_duplicates(
     let kova: usize = first_std + program.std_objects.len()
     for i, standard in program.std_objects {
         let file: String = try link_read(standard.path, io)
+        if standard.path.ends_with(".a") {
+            try program.add_archive_definitions(mut definitions, standard, file, first_std + i)
+            continue
+        }
         add_object_definitions(mut definitions, file, first_std + i, true)
     }
     add_object_definitions(mut definitions, object, kova, false)
@@ -795,6 +799,45 @@ fn runtime_c_names(path: String, machine: target::Target, io: std::Io) Set<Strin
         }
     }
     return kept
+}
+
+// The names the archive of `std`'s C defines for one reached module: `kova_<module>_*`, and
+// `kova__<module>_*` for those its own C hides. Apple's linker takes no member for a name the
+// program already defines, so without this the program's would replace `std`'s in silence.
+// zig: driver/native_build.zig:stdDefining
+fn (program: LinkObjects).add_archive_definitions(
+    definitions: mut Map<String, Definitions>,
+    standard: StdObject,
+    file: String,
+    slot: usize,
+) !SystemLinkError {
+    let archive: link::Archive!link::LinkError = link::archive_index(file, 0)
+    if archive.error != null || archive.elf {
+        return SystemLinkError.Diagnostic{
+            text: "error: the C of `std` isn't an archive kova reads (`${standard.path}`): reinstall kova\n",
+        }
+    }
+    for entry in archive.index {
+        let name = String.over(entry.spelling.view(file))
+        if entry.c_name && program.std_owner(name) == standard.module {
+            add_definition(mut definitions, name, link::ExternalSymbolKind.Strong, slot, true)
+        }
+    }
+}
+
+// The reached module of the longest path that `name` starts with.
+fn (program: LinkObjects).std_owner(name: String) ?String {
+    var owner: ?String = null
+    for standard in program.std_objects {
+        let id: String = standard.module.replace_all("/", "_")
+        if (
+            (name.starts_with("kova_${id}_") || name.starts_with("kova__${id}_"))
+            && (owner == null || standard.module.len() > owner.len())
+        ) {
+            owner = standard.module.clone()
+        }
+    }
+    return owner
 }
 
 fn add_object_definitions(

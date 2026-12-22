@@ -1,9 +1,11 @@
 import std
 import std::fs
 import std::testing
+import kova_selfhost::core
 import kova_selfhost::host
 import kova_selfhost::image
 import kova_selfhost::link
+import kova_selfhost::std_assets
 import kova_selfhost::target
 
 test "system links use cross tools only for foreign Linux programs" {
@@ -90,5 +92,84 @@ test "Darwin runtime preflight reserves only C names from a readable BSD index" 
     let broken = "${dir}/broken.a"
     try write_link_input(broken, archive[0..<(archive.len() - 1)], io)
     testing::expect(runtime_c_names(broken, target::MACOS_ARM64, io).error != null)
+    try fs::remove_tree(dir, io)
+}
+
+test "one archive of std's C is linked once and defines names for each reached module" (
+    io: std::Io,
+) {
+    let dir: String = try fs::mkdtemp(io)
+    let path = "${dir}/libkova-std.a"
+    let names = "_kova_math_sin\x00_kova__crypto_step\x00_kova_checksum_add\x00_kova_mathx\x00"
+    var archive = List<u8>.new()
+    let size: usize = 8 + 4 * 8 + names.len()
+    let digits = "${size}"
+    archive->append("!<arch>\n__.SYMDEF                                       ")
+    archive->append(digits)
+    archive->append(" ".repeat(10 - digits.len()))
+    archive->append("`\n")
+    var offset: usize = 0
+    archive->append(u32.to_little_endian(32))
+    for name in names.split("\x00") {
+        if name != "" {
+            archive->append(u32.to_little_endian(u32(offset)))
+            archive->append(u32.to_little_endian(u32(68 + size)))
+        }
+        offset += name.len() + 1
+    }
+    archive->append(u32.to_little_endian(u32(names.len())))
+    archive->append(names)
+    try write_link_input(path, archive, io)
+    let inputs = LinkObjects{
+        runtime: "runtime.a",
+        package_objects: List<String>.new(),
+        std_objects: List<StdObject>.from([
+            StdObject{ module: "crypto", path: path.clone() },
+            StdObject{ module: "math", path: path.clone() },
+        ]),
+    }
+    testing::expect(std_link_paths(inputs.std_objects) == [path.clone()])
+    var definitions = Map<String, Definitions>.new()
+    for i, standard in inputs.std_objects {
+        try inputs.add_archive_definitions(mut definitions, standard, String.over(archive), i)
+    }
+    // The program's own `kova_math_sin` clashes; a module it doesn't reach is never taken.
+    testing::expect(definitions.len() == 2)
+    add_definition(mut definitions, "kova_math_sin", link::ExternalSymbolKind.Strong, 2, true)
+    let clash: ?Definitions = definitions.get("kova_math_sin")
+    testing::expect(clash != null && clash.slots(3) == [1, 2])
+    let hidden: ?Definitions = definitions.get("kova__crypto_step")
+    testing::expect(hidden != null && !hidden.clashes())
+    let broken: !SystemLinkError = inputs.add_archive_definitions(
+        mut definitions,
+        inputs.std_objects[0],
+        "not an archive",
+        0,
+    )
+    testing::expect(broken.error != null)
+    // Only an install's own sources have an archive, and only for a Mac.
+    let mac = Flags{
+        cc: List<String>.from(["cc"]),
+        machine: native_flags(target::MACOS_ARM64),
+        release: true,
+        ..
+    }
+    testing::expect(mac.std_archive(dir, io) == null)
+    let installed: ?String = std_assets::installed_dir(io)
+    if installed != null && std_assets::uses_snapshot(io) {
+        let own_sources = "${installed}/snapshot/lib/std"
+        let shipped = "${installed}/aarch64-macos/libkova-std.a"
+        testing::expect(mac.std_archive(own_sources, io) == shipped)
+        var other: Flags = mac.clone()
+        other.library = true
+        testing::expect(other.std_archive(own_sources, io) == shipped)
+        other.machine = native_flags(target::LINUX_X86_64)
+        testing::expect(other.std_archive(own_sources, io) == null)
+        for sanitizer in [core::Sanitizer.Address, core::Sanitizer.Thread] {
+            other = mac.clone()
+            other.sanitizer = sanitizer
+            testing::expect(other.std_archive(own_sources, io) == null)
+        }
+    }
     try fs::remove_tree(dir, io)
 }
