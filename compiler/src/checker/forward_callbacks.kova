@@ -291,7 +291,7 @@ fn (s: mut Forward)->callback(
     }
     let missing: bool = ret != null && !error_only(ret) && !child.terminal
     let known: bool = child.pending == 0 || (!child.unsure && child.reports.items.len() != 0)
-    if child.reason == 0 && known && s.settles_captures(child, outer) {
+    if child.reason == 0 && known && s.settles_captures(b, child, outer) {
         if !src.in_std {
             child->require_c_mark(b, src, a, anon.body, e.start)
         }
@@ -310,7 +310,7 @@ fn (s: mut Forward)->callback(
     for i in 0..<child.locals.len() {
         let l: ForwardLocal = child.locals[i]
         if l.index < outer {
-            if (l.taken && !(l.callback && l.owned)) || l.changed {
+            if (l.taken && !(l.callback && l.owned)) || b.writes_capture(l) {
                 child->stop(1743)
             }
         } else if !l.writable {
@@ -338,7 +338,7 @@ fn (s: mut Forward)->callback(
             && result_id != null
             && child.reports.items.len() == 0
             && ret != null
-            && s.settles_captures(child, outer)
+            && s.settles_captures(b, child, outer)
         ) {
             let fall: ?FallOff = child.fall_off(a, anon.body)
             let header: ?String = s.callback_header(b, src, a, anon, b.types.row(result_id), shape)
@@ -390,13 +390,13 @@ fn (s: mut Forward)->callback(
         s.lost = mem::replace(mut child.lost, List<ForwardLost>.new())
         s.again = true
     }
-    if child.refusal != 0 && child.reports.items.len() != 0 && s.settles_captures(child, outer) {
+    if child.refusal != 0 && child.reports.items.len() != 0 && s.settles_captures(b, child, outer) {
         // What refuses the anonymous function refuses the body around it.
         s.reports.items->append(own child.reports.items)
         s.skipped = s.skipped || child.skipped
         return s->refuse(child.refusal)
     }
-    if stands && s.reason == 0 && s.settles_captures(child, outer) {
+    if stands && s.reason == 0 && s.settles_captures(b, child, outer) {
         let first: diag::Diagnostic = child.reports.items[child.first_held()]
         if call != null && s.told_first(b, src, a, call, false) {
             s.failure.told = diag::LineCol{ line: first.line, col: first.col }
@@ -436,7 +436,7 @@ fn (s: mut Forward)->callback(
                 || read.local != i
                 || callee == null
                 || child.reports.items.len() != 0
-                || !s.settles_captures(child, outer)
+                || !s.settles_captures(b, child, outer)
             ) {
                 return s->stop(1744)
             }
@@ -481,7 +481,7 @@ fn (s: mut Forward)->callback(
             s.locals[slot].taken = true
         }
         if child.locals[slot].wrote_inside {
-            s->wrote_inside(slot + 1)
+            s->wrote_locked(slot + 1)
         }
         let path: u32 = u32(slot + 1) * 2
         // A captured read still depends on the enclosing loop's proof.
@@ -643,9 +643,15 @@ fn (s: mut Forward)->callback(
     return t
 }
 
+// Whether a body changes the captured `l` itself. Changing what a captured
+// mutex guards, under its `lock mut`, only borrows the mutex.
+fn (b: BodyInput).writes_capture(l: ForwardLocal) bool {
+    return l.changed && !(l.only_locked && b.forward_mutex(l.type) != null)
+}
+
 // Whether taking the locals that `child` reads has nothing to report, which
 // would stand above an error further down in it.
-fn (s: Forward).settles_captures(child: Forward, outer: u32) bool {
+fn (s: Forward).settles_captures(b: BodyInput, child: Forward, outer: u32) bool {
     for read in child.captured_unset {
         if read.at != 0 {
             return false
@@ -661,7 +667,7 @@ fn (s: Forward).settles_captures(child: Forward, outer: u32) bool {
         let held: ForwardLocal = s.locals[i]
         if (
             (l.taken && !(l.callback && l.owned))
-            || l.changed
+            || b.writes_capture(l)
             || !held.state.live
             || held.state.maybe
             || held.state.missing != 0
