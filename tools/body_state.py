@@ -30,15 +30,13 @@ MODE = 'how this checker runs, the same for every body'
 CALLER = 'set for the body by its caller, before the start'
 PACKAGE = 'a fact of the package, set once before its bodies'
 TABLE = 'a table of the package, which only grows'
-COMPARE = 'what a comparison of the two checkers keeps'
 WALK = 'carried from one walk of a body to the next, and emptied by its caller'
 STAYS = {'Forward': {
-    'child': MODE, 'constant': MODE, 'enabled': MODE, 'compare': MODE,
+    'child': MODE, 'constant': MODE,
     'supplied': CALLER, 'start': CALLER, 'end': CALLER, 'file': CALLER, 'recover_syntax': CALLER,
     'open_defaults': CALLER, 'printed': CALLER,
     'out': TABLE, 'names': TABLE, 'builtins': TABLE, 'records': TABLE,
     'slots': NAMES,
-    'created': COMPARE, 'type_count': COMPARE, 'types_match': COMPARE, 'first': COMPARE,
     'rewalks': WALK, 'lost': WALK, 'walks': WALK,
 }, 'ForwardDemands': {'c_marked': PACKAGE}}
 

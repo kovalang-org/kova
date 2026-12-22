@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 """What a checker says of a function may not depend on the functions around it.
 
-    neighbours.py --kova KOVA --out DIR [--count N] [--seed N] [--single]
+    neighbours.py --kova KOVA --out DIR [--count N] [--seed N]
 
 Each function is checked alone, and six times as one of 36, in several files: in both orders, the long ones or the short ones first,
-those that aren't accepted first, methods right before tests with a parameter. Verdict, stop and
+those that aren't accepted first, methods right before tests with a parameter. The
 reports must be the same. A difference is something the checker kept from one body for the next, whatever the verdict is. Half of the
-functions are random, half are those of `known_answers.py`. With two engines the new one is judged. With one (`--single`) a body that
-it can't check may go without a word beside an error of another function: these are counted.
+functions are random, half are those of `known_answers.py`. A body that
+the checker can't check may go without a word beside an error of another function: these are counted.
 
 Exit status 1: a difference, or a crash. `DIR/neighbours.txt` has each with the fewest functions beside it that still show it.
 """
@@ -33,7 +33,6 @@ GROUP = 36
 HEAD = re.compile(r'^src/m(\d+)\.test\.kova:(\d+):\d+: (error|warning)\[([a-z-]+)\]')
 TOP = re.compile(r'^(?:pub )?(?:fn|iterator|test)\b.*?\bwalk(\d+)', re.M)
 CANT = 'cannot-check'
-OLD = 'the older engine crashed'
 
 
 def kits():
@@ -45,8 +44,8 @@ def written(i, f, texts):
     return texts.get(i) or sf.text_of(f, f'walk{i + 100}')  # names of one length: the formatter breaks lines by it
 
 
-def run(kova, package, kit, files, mode, texts, keep=False):
-    """What is said of each function of `files`, lists of (number, function): (verdict and stop, reports). After a crash, what it said. `texts` has the
+def said(args, package, kit, files, texts, keep=False):
+    """What is said of each function of `files`, lists of (number, function): its reports. After a crash, what it said. `texts` has the
     functions as the formatter wrote them, which it leaves alone if another one of the file has a syntax error; `keep` puts them there."""
     if package.exists():
         shutil.rmtree(package)
@@ -59,15 +58,13 @@ def run(kova, package, kit, files, mode, texts, keep=False):
         # The same in every file, needed or not: a fix speaks of an import that is missing.
         heads = ['import std\n', 'import std::mem\n', 'import std::testing\n', 'import state::guard\n']
         (package / f'src/m{m}.test.kova').write_text(''.join(heads) + '\n' + body)
-    log = package / 'd.tsv'
-    env = dict(os.environ, KOVA_CACHE='0', LC_ALL='C', **({'KOVA_CHECKER': mode, 'KOVA_CHECKER_DIFF': str(log)} if mode else {}))
+    env = dict(os.environ, KOVA_CACHE='0', LC_ALL='C')
     try:
-        ran = subprocess.run([kova, 'check', '.'], cwd=package, env=env, stdout=-1, stderr=-1, timeout=sf.TIMEOUT, text=True, errors='replace')
+        ran = subprocess.run([args.kova, 'check', '.'], cwd=package, env=env, stdout=-1, stderr=-1, timeout=sf.TIMEOUT, text=True, errors='replace')
     except subprocess.TimeoutExpired:
         return 'hang'
     if sf.crashed(ran.returncode, ran.stdout, ran.stderr):
-        said = sf.crash_line(ran.returncode, ran.stderr)
-        return OLD if 'Engine.engine_' in said else said
+        return sf.crash_line(ran.returncode, ran.stderr)
     whole = [(package / f'src/m{m}.test.kova').read_text() for m in range(len(files))]
     starts = [[(text.count('\n', 0, t.start()) + 1, t.start(), int(t[1]) - 100) for t in TOP.finditer(text)] for text in whole]
     for m, tops in enumerate(starts):  # a function and its test are one, and some are a test alone
@@ -76,7 +73,7 @@ def run(kova, package, kit, files, mode, texts, keep=False):
         for text, tops in zip(whole, starts):
             for (_, at, i), end in zip(tops, [at for _, at, _ in tops[1:]] + [len(text)]):
                 texts[i] = text[at:end].rstrip('\n') + '\n'
-    found = {i: [[], []] for some in files for i, _ in some}
+    found = {i: [] for some in files for i, _ in some}
     for block in ran.stdout.split('\n\n'):
         lines = block.strip('\n').split('\n')
         lines = lines[next((n for n, line in enumerate(lines) if HEAD.match(line)), len(lines)):]
@@ -88,40 +85,17 @@ def run(kova, package, kit, files, mode, texts, keep=False):
         if mine:
             first, i = mine[-1]
             near = lambda n: re.sub(r'\d+', lambda d: f'+{int(d[0]) - first}', n)
-            said = re.sub(r'\bm\d+\.test\.kova:(\d+)', lambda n: f'm:{near(n[1])}', '\n'.join(lines))
-            said = re.sub(r'\blines? \d+(?:, \d+)*(?:,? and \d+)?', lambda n: near(n[0]), said)
-            found[i][1].append((at - first, re.sub(r'\bwalk\d+', 'walk', said)))
-    if mode == 'compare':
-        for line in log.read_text(errors='replace').splitlines():
-            key, kind, detail, _, _, _, reason, _ = line.split('\t')
-            name, start, _ = key.rsplit(':', 2)
-            if kind == 'body' and (file := re.fullmatch(r'src/m(\d+)\.test\.kova', name)):
-                text, m = whole[int(file[1])], int(file[1])
-                at = len(text.encode()[:int(start)].decode(errors='replace'))
-                mine = [(begin, i) for _, begin, i in starts[m] if begin <= at]
-                if mine:  # the function, then its test
-                    found[mine[-1][1]][0].append((at, detail, reason))
-    return {i: (tuple(v[1:] for v in sorted(verdict)), tuple(text for _, text in sorted(said))) for i, (verdict, said) in found.items()}
+            text = re.sub(r'\bm\d+\.test\.kova:(\d+)', lambda n: f'm:{near(n[1])}', '\n'.join(lines))
+            text = re.sub(r'\blines? \d+(?:, \d+)*(?:,? and \d+)?', lambda n: near(n[0]), text)
+            found[i].append((at - first, re.sub(r'\bwalk\d+', 'walk', text)))
+    return {i: tuple(text for _, text in sorted(some)) for i, some in found.items()}
 
 
-def said(args, package, kit, files, texts, keep=False):
-    if args.single:
-        return run(args.kova, package, kit, files, None, texts, keep)
-    judged = run(args.kova, package, kit, files, 'compare', texts)
-    if isinstance(judged, str) and judged != OLD:
-        return judged
-    told = run(args.kova, package, kit, files, 'new', texts, keep)
-    if isinstance(told, str) or isinstance(judged, str):
-        return told if isinstance(told, str) else judged
-    # Behind a stop the older engine speaks, which is not judged here.
-    return {i: (verdict, () if any(v == 'decline' for v, _ in verdict) else told[i][1]) for i, (verdict, _) in judged.items()}
-
-
-def same(alone, beside, single):
+def same(alone, beside):
     """Whether they agree; None if one keeps silent about a body it can't check."""
     if alone == beside:
         return True
-    if single and not beside[1] and alone[1] and all(f'[{CANT}]' in text.split('\n')[0] for text in alone[1]):
+    if not beside and alone and all(f'[{CANT}]' in text.split('\n')[0] for text in alone):
         return None
     return False
 
@@ -133,7 +107,7 @@ def layouts(some, alone):
         size = -(-len(some) // n)
         return [some[i:i + size] for i in range(0, len(some), size)]
     long_first = sorted(some, key=lambda f: -len(sf.text_of(f[1], 'walk')))
-    bad = lambda f: any(v != 'accept' for v, _ in alone[f[0]][0]) or any(' error[' in text.split('\n')[0] for text in alone[f[0]][1])
+    bad = lambda f: any(' error[' in text.split('\n')[0] for text in alone[f[0]])
     order = lambda f: 2 if isinstance(f, Misused) and f.on_test else f.kind == 'method'
     return {'three files': cut(some, 3), 'two files, in the opposite order': cut(some[::-1], 2), 'the long ones first': cut(long_first, 4), 'the short ones first': cut(long_first[::-1], 4),
             'what is not accepted first': [half for half in ([f for f in some if bad(f)], [f for f in some if not bad(f)]) if half],
@@ -148,7 +122,7 @@ def fewest(args, package, kit, files, i, alone, texts):
     """The files with as few other functions as still show the difference of `i`, or the crash `alone` if it is None."""
     def differs(files):
         got = said(args, package, kit, files, texts)
-        return isinstance(got, str) and got.split(' in ')[-1] == alone.split(' in ')[-1] if i is None else not isinstance(got, str) and same(alone, got[i], args.single) is False
+        return isinstance(got, str) and got.split(' in ')[-1] == alone.split(' in ')[-1] if i is None else not isinstance(got, str) and same(alone, got[i]) is False
     size = max(1, sum(map(len, files)) // 2)
     while True:
         rest, cut = [f for some in files for f in some if f[0] != i], False
@@ -170,26 +144,23 @@ def judge(args, scratch, kit, number, funcs):
     for i, f in some:
         got = said(args, package, kit, [[(i, f)]], texts, True)
         if isinstance(got, str):
-            count[OLD if got == OLD else 'CRASH ALONE'] += 1
-            if got != OLD:
-                finds.append((1, f'a crash alone: {got}\n' + written(i, f, {})))
+            count['CRASH ALONE'] += 1
+            finds.append((1, f'a crash alone: {got}\n' + written(i, f, {})))
             continue
         alone[i] = got[i]
         count['functions'] += 1
-        count[f'alone: {got[i][0][0][0] if got[i][0] else "refused" if got[i][1] else "accepted"}'] += 1
+        heads = [text.split('\n')[0] for text in got[i] if ' error[' in text.split('\n')[0]]
+        count[f'alone: {"accepted" if not heads else "not checked" if all(f"[{CANT}]" in head for head in heads) else "refused"}'] += 1
     some = [(i, f) for i, f in some if i in alone]
     for how, files in layouts(some, alone).items():
         beside = said(args, package, kit, files, texts)
-        if beside == OLD:
-            count[OLD + ', among others'] += 1
-            continue
         if isinstance(beside, str):
             count['CRASH AMONG OTHERS'] += 1
             least = fewest(args, package, kit, files, None, beside, texts) if count['CRASH AMONG OTHERS'] == 1 else files
             finds.append((sum(map(len, least)), f'a crash among others ({how}), and none alone: {beside}\n--- the files:\n' + shown(least, texts)))
             continue
         for i, _ in some:
-            agree = same(alone[i], beside[i], args.single)
+            agree = same(alone[i], beside[i])
             if agree is None:
                 count['silent beside an error'] += 1
             if agree is False and i not in bad:
@@ -198,8 +169,8 @@ def judge(args, scratch, kit, number, funcs):
                 least = fewest(args, package, kit, files, i, alone[i], texts) if len(bad) < 3 else files
                 now = said(args, package, kit, least, texts)
                 now = beside if isinstance(now, str) else now
-                finds.append((sum(map(len, least)), f'walk{i + 100}, alone {alone[i][0]}, among others ({how}) {beside[i][0]}\n--- alone:\n' + '\n'.join(alone[i][1]) +
-                              '\n--- among others:\n' + '\n'.join(now[i][1]) + '\n--- the files:\n' + shown(least, texts)))
+                finds.append((sum(map(len, least)), f'walk{i + 100}, alone and among others ({how})\n--- alone:\n' + '\n'.join(alone[i]) +
+                              '\n--- among others:\n' + '\n'.join(now[i]) + '\n--- the files:\n' + shown(least, texts)))
     return count, finds
 
 
@@ -266,7 +237,6 @@ def main(argv=None):
     p.add_argument('--out', required=True)
     p.add_argument('--count', type=int, default=3000)
     p.add_argument('--seed', type=int, default=0)
-    p.add_argument('--single', action='store_true', help='KOVA has one engine')
     p.add_argument('-j', '--jobs', type=int, default=3)
     args = p.parse_args(argv)
     args.kova = str(Path(args.kova).resolve(strict=True))

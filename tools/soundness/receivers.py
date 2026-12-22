@@ -1,11 +1,11 @@
 """A call's receiver beside a later argument that reads or changes what it lies in.
 
-    receivers.py OUT --kova KOVA     write the package, check it with both engines, compare
+    receivers.py OUT --kova KOVA --against KOVA     write the package, check it with both compilers, compare
 
 The place of every receiver and argument is written down here, so the verdict a row must have
 isn't inferred from a run: a change of a list that holds the receiver as an item, or of
 anything above that list, can free it before the call uses it. The check fails if such a row
-is accepted, or if a harmless one that the old engine accepts is refused.
+is accepted, or if a harmless one that the reference accepts is refused.
 """
 
 import argparse
@@ -14,6 +14,8 @@ import re
 import subprocess
 from collections import defaultdict
 from pathlib import Path
+
+import state_fuzz
 
 PRELUDE = '''import std::testing
 
@@ -182,11 +184,13 @@ def rows():
                 yield f'{receiver}_{argument}_{how}', receiver, call.format(r=text, a=value), freed
 
 
-def write(out):
+def write(out, only=None):
     (out / 'src').mkdir(parents=True, exist_ok=True)
     (out / 'kova.toml').write_text('name = "receivers"\nversion = "0.1.0"\n')
     text = [PRELUDE]
     for name, receiver, call, _ in rows():
+        if only is not None and name not in only:
+            continue
         body = [LETS[receiver]] if receiver in LETS else []
         body.append(call)
         if call.startswith('let q'):
@@ -198,9 +202,13 @@ def write(out):
     (out / 'src/receivers.test.kova').write_text(''.join(text))
 
 
-def check(out, kova, engine):
+class NothingSaid(Exception):
+    pass
+
+
+def check_once(out, kova):
     """The codes each row gets, and whatever is reported outside of the rows."""
-    env = {**os.environ, 'KOVA_CACHE': '0', 'KOVA_CHECKER': engine}
+    env = {**os.environ, 'KOVA_CACHE': '0'}
     run = subprocess.run([kova, 'check', '.'], cwd=out, env=env, capture_output=True, text=True)
     owner, current = {}, None
     for i, line in enumerate((out / 'src/receivers.test.kova').read_text().split('\n'), 1):
@@ -216,8 +224,23 @@ def check(out, kova, engine):
         else:
             codes[name].append(code)
     # A run that reports nothing at all has checked nothing.
+    if run.returncode == 0 and not codes and not stray:
+        raise NothingSaid(f'{kova}: no row has an error')
     if not codes or stray:
-        raise SystemExit(f'{engine}: exit {run.returncode}, not a verdict: {stray or run.stderr[-500:]}')
+        raise SystemExit(f'{kova}: exit {run.returncode}, not a verdict: {stray or run.stderr[-500:]}')
+    return codes
+
+
+def check(out, kova):
+    """The codes of every row. What the checker can't check it leaves unsaid beside an error: ask again without the rows that have one."""
+    write(out)
+    codes = check_once(out, kova)
+    left = {name for name, *_ in rows()} - set(codes)
+    write(out, left)
+    try:
+        codes.update(check_once(out, kova))
+    except NothingSaid:  # all of them are accepted
+        pass
     return codes
 
 
@@ -225,9 +248,10 @@ def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument('out', type=Path)
     p.add_argument('--kova', required=True, type=lambda path: str(Path(path).resolve()))
+    p.add_argument('--against', metavar='KOVA', required=True, help='the reference, another compiler')
     args = p.parse_args()
-    write(args.out)
-    old, new = (check(args.out, args.kova, engine) for engine in ('old', 'new'))
+    args.against = state_fuzz.another(args.kova, args.against)
+    old, new = check(args.out, args.against), check(args.out, args.kova)
     holes, strict, known, total = [], [], 0, 0
     for name, receiver, _, freed in rows():
         total += 1
@@ -235,9 +259,12 @@ def main():
             known += name not in old
             if name not in new:
                 holes.append(name)
+        elif 'cannot-check' in new.get(name, ()):
+            pass
         elif name in new and name not in old and receiver not in HANDED:
             strict.append(name)
-    print(f'{total} rows; {known} that must be refused are accepted by the old engine')
+    unsure = sum('cannot-check' in codes for codes in new.values())
+    print(f'{total} rows; {unsure} not checked (`cannot-check`); {known} that must be refused are accepted by the reference')
     for title, names in (('HOLE, must be refused', holes), ('STRICT, valid and accepted before', strict)):
         print(f'{title}: {len(names)}', *names[:40], sep='\n  ')
     raise SystemExit(bool(holes or strict))

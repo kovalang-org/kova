@@ -2,12 +2,12 @@
 """Random programs in the ordinary mode. `check` alone doesn't write what the lowering needs of a body (its facts), so a body that
 `kova check` accepts can still be given up on by `kova test`, `build` and `run`, and no run of state_fuzz.py shows it.
 
-    ordinary.py --kova KOVA --out DIR [--count N] [--seed N] [-j N]    N valid programs, checked by `check` and by `build`
+    ordinary.py --kova KOVA --against KOVA --out DIR [--count N] [--seed N] [-j N]    N valid programs, checked by `check` and by `build`
 
-A program is valid when the old engine accepts it without a warning. `build` checks a library's bodies and its tests as `test` does,
-but has nothing to build. So all that it accepts are then built and run by `test --sanitize` with the new checker alone. A build that
+A program is valid when the reference, another compiler, accepts it without a warning. `build` checks a library's bodies and its tests as `test` does,
+but has nothing to build. So all that it accepts are then built and run by `test --sanitize`. A build that
 ends in a panic or an error that is no report on the program (`BadFacts`) is an INTERNAL ERROR and never "given up".
-In DIR: ordinary.txt, one reduced program for each stop."""
+In DIR: ordinary.txt, with the smallest of those that aren't checked, reduced."""
 import argparse
 import collections
 import concurrent.futures as cf
@@ -42,22 +42,22 @@ def batch(job):
 
     def noted(kova, package, funcs, want=None):
         got = compare(kova, package, funcs, want)
-        kept.extend((f, got.verdict.get(i), got.reason.get(i)) for i, f in enumerate(funcs) if not got.codes.get(i) and not got.warned.get(i))
+        kept.extend((f, got.verdict.get(i)) for i, f in enumerate(funcs) if not got.codes.get(i) and not got.warned.get(i))
         return got
     sf.compare = noted
     try:
         sf.batch((kova, number, size, 1, 2, 0, ()))
     finally:
         sf.compare = compare
-    kept = list({sf.key_of(f): (f, v, r) for f, v, r in kept}.values())
+    kept = list({sf.key_of(f): (f, v) for f, v in kept}.values())
     count, stops, odd, accepted = collections.Counter(), collections.defaultdict(list), [], []
     scratch = Path(tempfile.mkdtemp(prefix='state-', dir=os.environ.get('TMPDIR', '/var/tmp')))
     try:
         for at in range(0, len(kept), 60):
             some = kept[at:at + 60]
             with Ordinary():
-                got = sf.compare(kova, scratch / 'p', [f for f, _, _ in some])
-            for i, (f, checked, _) in enumerate(some):
+                got = sf.compare((kova[0], kova[0]), scratch / 'p', [f for f, _ in some])
+            for i, (f, checked) in enumerate(some):
                 now = got.verdict.get(i)
                 count['programs'] += 1
                 count[f'check {checked}, build {now}'] += 1
@@ -66,20 +66,13 @@ def batch(job):
                 if now == 'accept':
                     accepted.append(f.packed())
                 if now == 'decline':
-                    stops[got.reason[i], checked != 'decline'].append(f.packed())
+                    stops[checked != 'decline'].append(f.packed())
                 elif now != 'accept':
                     odd.append((str(now), sf.text_of(f, 'walk0', test=False)))
-            for i, kind, detail, _ in got.finds:
-                if kind == 'output' and i is not None and sf.BESIDE.search(sf.text_of(some[i][0], 'walk', test=False)):
-                    count['write beside a view, lost by the older engine'] += 1  # as in state_fuzz.py
-                    continue
-                if kind in ('unsafe', 'verdict', 'output', 'crash', 'hang') and i is not None and detail != 'ordered warnings: lacks ; adds ':
-                    count['find: ' + kind] += 1
-                    odd.append((kind + ' ' + detail, sf.text_of(some[i][0], 'walk0', test=False)))
     finally:
         shutil.rmtree(scratch)
     if accepted:
-        _, did, finds = sf.execute((kova, number, accepted, 'cut'))
+        _, did, finds = sf.execute((kova[0], number, accepted))
         count.update({'run: ' + k: n for k, n in did.items() if k != 'not built'})
         for f in finds:
             kind = f['kind']
@@ -97,9 +90,9 @@ def batch(job):
 
 
 def reduced(job):
-    kova, (stop, only), tree = job
+    kova, only, tree = job
     with Ordinary():
-        return stop, only, sf.reduce_decline((kova, stop, tree))[2]
+        return only, sf.reduce_decline((kova, tree))[1]
 
 
 def ordinary(args):
@@ -110,7 +103,7 @@ def ordinary(args):
         going = collections.deque()
         while going or total['programs'] < args.count:
             while total['programs'] < args.count and len(going) < args.jobs + 1:
-                going.append(pool.submit(batch, (args.kova, number, 60)))
+                going.append(pool.submit(batch, ((args.kova, args.against), number, 60)))
                 number += 1
             _, count, some, strange = going.popleft().result()
             total.update(count)
@@ -118,18 +111,17 @@ def ordinary(args):
             for key, found in some.items():
                 stops[key].append(found)
         order = sorted(stops, key=lambda k: -sum(n for n, _ in stops[k]))
-        jobs = [(args.kova, key, min((t for _, t in stops[key]), key=lambda t: len(str(t)))) for key in order]
-        texts = {(stop, only): text for stop, only, text in pool.map(reduced, jobs)}
+        jobs = [((args.kova, args.against), key, min((t for _, t in stops[key]), key=lambda t: len(str(t)))) for key in order]
+        texts = dict(pool.map(reduced, jobs))
     given_up = sum(n for some in stops.values() for n, _ in some)
-    alone = sum(n for (_, only), some in stops.items() if only for n, _ in some)
+    alone = sum(n for only, some in stops.items() if only for n, _ in some)
     text = [f'{total["programs"]} valid programs without a warning; `build` gives up on {given_up} ({100 * given_up / max(1, total["programs"]):.2f} %), on {alone} of them alone, as `check` decides those '
             f'({100 * alone / max(1, total["programs"]):.2f} %); batches {args.seed}..{number - 1}, generator {sf.STAMP}', str(dict(total))]
     text += [f'  {total["INTERNAL ERROR"]:6} INTERNAL ERRORS, {total["SANITIZER REPORT"]} sanitizer reports, in {total["run: ran"]} that ran']
-    text += [f'  {sum(n for n, _ in stops[k]):6} at stop {k[0]}{", only in `build`" if k[1] else ""}' for k in order]
     print('\n'.join(text))
     for kind, program in odd[:10]:
         print(f'##### {kind}\n{program}')
-    (out / 'ordinary.txt').write_text('\n'.join(text + [f'\n##### stop {k[0]}{", only in `build`" if k[1] else ""}\n{texts[k]}' for k in order] + [f'\n##### {k}\n{t}' for k, t in odd]) + '\n')
+    (out / 'ordinary.txt').write_text('\n'.join(text + [f'\n##### not checked{", only in `build`" if k else ""}\n{texts[k]}' for k in order] + [f'\n##### {k}\n{t}' for k, t in odd]) + '\n')
     return any(k != 'decline' for k, _ in odd)
 
 
@@ -137,12 +129,14 @@ def main():
     sf.no_core_dumps()
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument('--kova', required=True)
+    p.add_argument('--against', metavar='KOVA', required=True, help='the reference, another compiler: it says what is valid')
     p.add_argument('--out', required=True)
     p.add_argument('--count', type=int, default=20000)
     p.add_argument('--seed', type=int, default=0)
     p.add_argument('-j', '--jobs', type=int, default=3)
     args = p.parse_args()
     args.kova = str(Path(args.kova).resolve(strict=True))
+    args.against = sf.another(args.kova, args.against)
     sys.exit(ordinary(args))
 
 

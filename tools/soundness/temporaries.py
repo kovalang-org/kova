@@ -1,15 +1,15 @@
 #!/usr/bin/env python3
 """Temporaries in one statement: who owns each, when it ends, and the order of the calls. `kova check` can't show a fault here: the
-checker accepts the body and writes wrong facts for the build. So each program is built with `cut` and run under `--sanitize`.
+checker accepts the body and writes wrong facts for the build. So each program is built and run under `--sanitize`.
 
     temporaries.py order --kova KOVA --out DIR [--every N] [-j N]    a place whose index or receiver holds calls, against a value that holds calls
     temporaries.py task --kova KOVA --out DIR [--every N] [-j N]     the same with a task's result as the value
-    temporaries.py run --kova KOVA --out DIR [--every N] [-j N]      a run or an item given a value that takes away or changes what the place reads;
-                                                                     both checkers may be wrong here
+    temporaries.py run --kova KOVA --out DIR [--every N] [-j N]      a run or an item given a value that takes away or changes what the place reads
     temporaries.py out --kova KOVA --out DIR [--every N] [-j N]      a way out at each position of a statement, also with a task; each program runs
                                                                      once without taking it and once taking it
 
-A test fails if the program leaks, frees twice or gives another result than with the old engine. The result holds the order of all
+A test fails if the program leaks, frees twice or gives another result than with the reference, another
+compiler that `--against` names. The result holds the order of all
 calls and all that the program left behind. In DIR: temporaries.txt, each find with the smallest program first."""
 import argparse
 import collections
@@ -21,6 +21,8 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
+
+import state_fuzz
 
 KIT = '''import std
 import std::mem
@@ -597,13 +599,13 @@ LINE = re.compile(r'(?:\./)?src/m\.test\.kova:(\d+):\d+: (warning|error)\[([\w-]
 
 
 class Package:
-    def __init__(self, kova, folder):
-        self.kova, self.folder = kova, folder
+    def __init__(self, folder):
+        self.folder = folder
         (folder / 'src').mkdir(parents=True)
         (folder / 'kova.toml').write_text('name = "state"\nversion = "0.1.0"\n')
         (folder / 'src/lib.kova').write_text(KIT)
 
-    def run(self, mode, command, some, wanted=None, timeout=300):
+    def run(self, kova, command, some, wanted=None, timeout=300):
         """The output for these (number, body), and the codes of the errors in each."""
         self.owner, text = {}, HEAD
         for number, body in some:
@@ -611,12 +613,10 @@ class Package:
             text += piece
         (self.folder / 'src/m.test.kova').write_text(text)
         env = dict(os.environ, KOVA_CACHE='0', LC_ALL='C', TMPDIR=str(self.folder))
-        if mode:
-            env['KOVA_CHECKER'] = mode
         if sys.platform != 'darwin':
             env['ASAN_OPTIONS'] = 'detect_leaks=1'
         try:
-            ran = subprocess.run([self.kova, *command, '.'], cwd=self.folder, env=env, stdout=-1, stderr=-1, timeout=timeout, text=True, errors='replace')
+            ran = subprocess.run([kova, *command, *(['--no-cache'] if command[0] == 'test' else []), '.'], cwd=self.folder, env=env, stdout=-1, stderr=-1, timeout=timeout, text=True, errors='replace')
             out, status = ran.stdout + ran.stderr, ran.returncode
         except subprocess.TimeoutExpired:
             return 'timeout', {}, None
@@ -638,11 +638,11 @@ INTERNAL = re.compile(r'BadFacts|panic: |error: internal|error: .*(?:facts|inter
 
 
 def batch(job):
-    kova, some, old = job
+    kova, some, reference = job
     scratch = Path(tempfile.mkdtemp(prefix='state-', dir=os.environ.get('TMPDIR', '/var/tmp')))
     result = {}  # number -> (kind, detail)
     try:
-        p = Package(kova, scratch / 'p')
+        p = Package(scratch / 'p')
         bodies = dict(some)
 
         def split(numbers, act):
@@ -658,17 +658,17 @@ def batch(job):
         def pack(numbers):
             return [(n, bodies[n]) for n in numbers]
         valid, wanted = list(bodies), {}
-        if old:
+        if reference:
             for _ in range(3):
-                out, codes, _ = p.run('old', ['check'], pack(valid))
+                out, codes, _ = p.run(reference, ['check'], pack(valid))
                 for n in codes:
-                    result[n] = 'refused by the old engine', ','.join(c for c, _ in codes[n])
+                    result[n] = 'refused by the reference', ','.join(c for c, _ in codes[n])
                 valid = [n for n in valid if n not in codes]
                 if not codes:
                     break
 
             def values(part):
-                out, _, _ = p.run('old', ['test'], pack(part))
+                out, _, _ = p.run(reference, ['test'], pack(part))
                 got = {int(a): int(b) for a, b in re.findall(r'"w(\d+)"\n[^\n]*?got (\d+)', out)}
                 wanted.update(got)
                 if len(part) == 1 and part[0] not in got:  # it can't build all it accepts: then only the sanitizer judges
@@ -677,52 +677,52 @@ def batch(job):
             split(valid, values)
 
         def judged(part):
-            out, codes, status = p.run('cut', ['check'], pack(part))
+            out, codes, status = p.run(kova, ['check'], pack(part))
             if status not in (0, 1) or INTERNAL.search(out):
                 if len(part) == 1:
                     result[part[0]] = 'INTERNAL ERROR in check', out[-3000:]
                 return False
             for n, some in codes.items():
                 stop = next((m[0] for c, b in some if (m := re.search(r'\b(?:stop|reason) \d+', b))), 'cannot-check')
-                result[n] = ('given up in check', stop) if any(c == 'cannot-check' for c, _ in some) else ('VALID, REFUSED' if old else 'refused', '\n'.join(b for _, b in some)[:1500])
+                result[n] = ('given up in check', stop) if any(c == 'cannot-check' for c, _ in some) else ('VALID, REFUSED' if reference else 'refused', '\n'.join(b for _, b in some)[:1500])
             return True
         split(valid, judged)
 
-        def older(part):
-            # The older engine may be the one that is wrong: then its own program fails under the sanitizer.
-            out, _, _ = p.run('old', ['test', '--sanitize'], pack(part), dict.fromkeys(part))
+        def faulty(part):
+            # The reference may be the one that is wrong: then its own program fails under the sanitizer.
+            out, _, _ = p.run(reference, ['test', '--sanitize'], pack(part), dict.fromkeys(part))
             if not re.search(r'(?m)^\d+ tests?: ', out):
                 return False
             for b in re.split(r'(?m)^(?=FAIL  |pass  |\d+ tests?: )', out):
                 if (m := re.match(r'FAIL  .*"w(\d+)"', b)) and FAULT.search(b):
-                    result[int(m[1])] = 'refused, right: a fault with the old engine', ''
+                    result[int(m[1])] = 'refused, right: a fault with the reference', ''
             return True
-        if old:
-            split([n for n, (kind, _) in result.items() if kind == 'VALID, REFUSED'], older)
+        if reference:
+            split([n for n, (kind, _) in result.items() if kind == 'VALID, REFUSED'], faulty)
             for n, (kind, said) in result.items():
                 # An index that reads what the value has given away is refused even where that is a number still in place.
                 if kind == 'VALID, REFUSED' and 'the right side runs first and gives' in said:
-                    result[n] = 'refused, right: a fault with the old engine', ''
+                    result[n] = 'refused, right: a fault with the reference', ''
         valid = [n for n in valid if n not in result]
 
         def ran(part):
-            out, codes, status = p.run('cut', ['test', '--sanitize'], pack(part), wanted if old else dict.fromkeys(part))
+            out, codes, status = p.run(kova, ['test', '--sanitize'], pack(part), wanted if reference else dict.fromkeys(part))
             if not re.search(r'(?m)^\d+ tests?: ', out):
                 if len(part) == 1:
                     errors = set(re.findall(r'error\[([\w-]+)\]', out)) if not INTERNAL.search(out) else ()
-                    kind = 'given up in build' if 'cannot-check' in errors else 'not built, by the older engine neither' if errors == {'not-supported'} and wanted.get(part[0], 0) is None else 'REFUSED in build only' if errors else 'TIMEOUT' if out == 'timeout' else 'INTERNAL ERROR in build'
+                    kind = 'given up in build' if 'cannot-check' in errors else 'not built, by the reference neither' if errors == {'not-supported'} and wanted.get(part[0], 0) is None else 'REFUSED in build only' if errors else 'TIMEOUT' if out == 'timeout' else 'INTERNAL ERROR in build'
                     result[part[0]] = kind, out[-3000:]
                 return False
             blocks = {int(m[1]): b for b in re.split(r'(?m)^(?=FAIL  |pass  |\d+ tests?: )', out) if (m := re.match(r'(?:FAIL|pass)  .*"w(\d+)"', b))}
             for n in part:
                 b = blocks.get(n, 'no result')
                 if b.startswith('pass'):
-                    result[n] = 'right' if old and wanted[n] is not None else 'ran without a report', ''
+                    result[n] = 'right' if reference and wanted[n] is not None else 'ran without a report', ''
                 elif 'LeakSanitizer' in b:
                     result[n] = 'LEAK', b[:2500]
                 elif FAULT.search(b):
                     result[n] = 'MEMORY FAULT', b[:2500]
-                elif old and wanted[n] is not None:
+                elif reference and wanted[n] is not None:
                     result[n] = 'OTHER RESULT', b[:1500]
                 else:
                     result[n] = 'ran without a report', ''
@@ -733,32 +733,32 @@ def batch(job):
     return result
 
 
-def kit_is_right(kova, modes):
+def kit_is_right(*compilers):
     with tempfile.TemporaryDirectory(prefix='state-', dir=os.environ.get('TMPDIR', '/var/tmp')) as scratch:
-        p = Package(kova, Path(scratch) / 'p')
-        for mode in modes:
-            out, _, status = p.run(mode, ['check'], [])
+        p = Package(Path(scratch) / 'p')
+        for kova in compilers:
+            out, _, status = p.run(kova, ['check'], [])
             if status != 0 or 'error[' in out or 'so this error is a warning until' in out:
-                sys.exit(f'the kit itself is not accepted ({mode}):\n{out[:3000]}')
+                sys.exit(f'the kit itself is not accepted by {kova}:\n{out[:3000]}')
 
 
 def temporaries(args):
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
-    kit_is_right(args.kova, ['cut'] if args.single else ['old', 'cut'])
+    kit_is_right(args.kova, *([args.against] if args.against else []))
     every = [(n, s) for n, s in enumerate([*shapes(), *outs(), *task_shapes(), *runs()]) if args.what in ('all', {'out': 'out', 'task': 'task', 'run': 'run'}.get(s[0].split(': ')[0], 'order'))][args.start::args.every]
-    jobs = [(args.kova, [(n, body) for n, (_, body) in every[k::max(1, len(every) // 80)]], not args.single) for k in range(max(1, len(every) // 80))]
+    jobs = [(args.kova, [(n, body) for n, (_, body) in every[k::max(1, len(every) // 80)]], args.against) for k in range(max(1, len(every) // 80))]
     found = {}
     with cf.ProcessPoolExecutor(args.jobs) as pool:
         for some in pool.map(batch, jobs):
             found.update(some)
     count = collections.Counter(kind for kind, _ in found.values())
     built = sum(n for k, n in count.items() if k == 'right' or k.isupper() and k != 'TIMEOUT' or k == 'ran without a report')
-    lines = [f'temporaries: {len(every)} programs, {built} built and run with the new checker, {dict(count)}']
+    lines = [f'temporaries: {len(every)} programs, {built} built and run, {dict(count)}']
     groups = collections.defaultdict(list)
     for n, (what, body) in every:
         kind, detail = found.get(n, ('NO RESULT', ''))
-        if kind != 'right' and not kind.startswith('refused by the old') and kind != 'ran without a report' and not kind.startswith(('refused, right', 'not built, by')):
+        if kind != 'right' and not kind.startswith('refused by the reference') and kind != 'ran without a report' and not kind.startswith(('refused, right', 'not built, by')):
             cause = re.search(r'panic: [^\n]*|LowerFault\.\w+|error: [^\n]*', detail) if kind.startswith('INTERNAL') else None
             groups[kind, cause[0][:140] if cause else detail if kind == 'given up in check' else ''].append((len(body), what, program(n, body), detail))
     text = list(lines)
@@ -779,10 +779,11 @@ def main():
     p.add_argument('--out', required=True)
     p.add_argument('--every', type=int, default=1)
     p.add_argument('--start', type=int, default=0, help='the first program, for another slice with --every')
-    p.add_argument('--single', action='store_true', help='--kova has one engine: only the sanitizer judges')
+    p.add_argument('--against', metavar='KOVA', help='the reference, another compiler, for the results; without it only the sanitizer judges')
     p.add_argument('-j', '--jobs', type=int, default=3)
     args = p.parse_args()
     args.kova = str(Path(args.kova).resolve(strict=True))
+    args.against = args.against and state_fuzz.another(args.kova, args.against)
     sys.exit(temporaries(args))
 
 

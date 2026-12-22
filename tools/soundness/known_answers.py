@@ -35,10 +35,10 @@ borrow before the `}` must be refused, after it accepted.
 `same-names`: what a call lends is what its declaration says, whatever it is called.
 `proofs`: small random functions around one optional. What it can hold at each point is computed: every other condition is
 free, so this is exact. A use where it can be null must be refused. The other direction isn't certain, because the rules may
-prove less than is true; there the older engine is asked, unless `--single` says that KOVA has one engine.
+prove less than is true; there the reference is asked, another compiler, if `--against` names one.
 
-Exit status 1: wrong code accepted, valid code refused, a crash, or a part that did not run to its end; that one is named. `DIR/NAME.txt` has all of them. Functions the new engine
-gives up on are counted apart.
+Exit status 1: wrong code accepted, valid code refused, a crash, or a part that did not run to its end; that one is named. `DIR/NAME.txt` has all of them. Functions that the checker
+can't check are counted apart.
 """
 import argparse
 import collections
@@ -134,7 +134,7 @@ def loop_shapes():
 def holder_shapes():
     """(what, whether it must be accepted, function): a clone of the sender in each kind of place that can hold one, put there before the
     receive loop or in its pass. While the place has it the loop never ends, also when the list the clone came from is cleared in
-    every pass. With another channel's sender in the place it is valid, and the older engine is asked."""
+    every pass. With another channel's sender in the place it is valid, and the reference is asked."""
     W, S = state_gen.WITHIN, 'std::Sender<String>'
     rest = 'more: List<%s>.new()' % S
     # What the place is made with, holding nothing of `ch7`; and how `cs5` gets into it.
@@ -239,7 +239,7 @@ def nested_shapes(clones=False):
                 skips = tracked(N('if n > 3 {', [N('continue')]))
                 yield f'{what}; a receive loop that does not always clear a list of its own after statement {i} of the pass', False, built(kids[:i] + skips + kids[i:], [])
             for over, before in [('re7', [N('let re7 = ch7.receiver.clone()')])] if clones else [('ch7.receiver', [])]:
-                # Where the older engine is to be asked, a loop that certainly waits is still wrong.
+                # Where the reference is to be asked, a loop that certainly waits is still wrong.
                 right = False if waits(kids[:i], kids[i:]) else valid
                 yield f'{what}; a receive loop of {"the same channel" if not before else "a clone of the receiver"} after statement {i} of the pass', right, built(kids[:i] + [inner(over)] + kids[i:], before)
         rest = '\n'.join(said(k) for k in kids[1:])
@@ -275,7 +275,7 @@ def sender_shapes():
 def drain_shapes():
     """(what, whether it must be accepted, function): a list holds a clone of the sender and is cleared in the pass of the receive loop, so
     each way to the next receive must lead through the clear. A loop that something can leave is held to nothing (err_receive_held_ends,
-    `list_break`), and a clear on every path apart may be refused: for these the older engine is asked."""
+    `list_break`), and a clear on every path apart may be refused: for these the reference is asked."""
     W = state_gen.WITHIN
     always = ('lock', 'lock mut', 'endless')
     outer = [()] + [(a,) for a in W] + [(a, b) for a in W for b in W if a != b or 'lock' not in a and a != 'for let']
@@ -441,7 +441,7 @@ def with_kit(args, more, judged):
     kit = sf.KIT
     sf.KIT = {**kit, **more}
     try:
-        sf.check_kit(args.kova, None if args.single else 'old')
+        sf.check_kit(args.kova)
         return judged()
     finally:
         sf.KIT = kit
@@ -545,7 +545,7 @@ def path_shapes():
                                     kids += [N(l.format(p=other + parts[target], o=other + '.*' * (other != 'g5'), s=use)) for l in lines]
                                     if loop:
                                         kids = [N('for _ in 0..<2 {', kids)]
-                                    # A read-only name of the whole views all of it, so a change of any part meets it. The older engine misses
+                                    # A read-only name of the whole views all of it, so a change of any part meets it. A reference of 2026 misses
                                     # that in one form: the view before the `mut` of a part, through a writable name of the owner.
                                     hits = whole or target in (one, two) or base in ('p5', 'x5')
                                     f = plain([], False, [N('var t: u64 = 0'), N('var g5: Nest = mk_g(n)'), *kids, N('return t')])
@@ -674,7 +674,7 @@ def judge_same_names(args):
         for free in GIVEN:
             # `first` of the kit makes room for ours.
             sf.KIT = {**kit, 'kit.kova': kit['kit.kova'].replace('pub fn first(', 'pub fn first_one('), 'names.kova': same_names_kit(free)}
-            sf.check_kit(args.kova, None if args.single else 'old')
+            sf.check_kit(args.kova)
             bad |= judge(args, f'same-names, functions give a {free}', list(same_name_shapes(free))[::args.every])
     finally:
         sf.KIT = kit
@@ -1112,8 +1112,8 @@ C_WARM = [line for record, paths in (('num', ('i', 'j', 'p.lo', 'p.hi', 'k')), (
 
 def judge_by_twin(args, name, shapes, accepted):
     """`shapes`: (what, function, its twin, whether only two places apart are named). What the checker says of the twin, it must say of
-    the function; `accepted` is the answer (see `judge`) for a twin that it accepts. Where it gives up on the twin, the older engine judges."""
-    kova, twins = (args.kova, args.kova) if args.single else args.kova, []
+    the function; `accepted` is the answer (see `judge`) for a twin that it accepts. Where it can't check the twin, the reference judges."""
+    kova, twins = (args.kova, args.against or args.kova), []
     scratch = Path(tempfile.mkdtemp(prefix='state-', dir=os.environ.get('TMPDIR', '/var/tmp')))
     try:
         with cf.ThreadPoolExecutor(args.jobs) as pool:
@@ -1286,7 +1286,7 @@ def literal_shapes():
 
 def result_shapes():
     """(what, None, function): what the arguments of a `spawn` may be beside the place its result goes to, and who may read or change that
-    place in the group. From the lane that wrote the rule; the older engine is asked."""
+    place in the group. From the lane that wrote the rule; the reference is asked."""
     num=['nx(u64(i))','nx(z)']
     T={
          'sum':('sum += spawn {A}',num+['nx(sum)','nx(sum + 0)','two(u64(i), sum)','two(sum * 2, u64(i))','nx(bump(mut sum))','nx(nx(sum))']),
@@ -1360,14 +1360,14 @@ k[0].n = 2
 
 
 def judge(args, name, shapes):
-    """`shapes`: (what, True: must be accepted, False: must be refused, None: ask the older engine, 'either': valid, but it may be
-    refused if the older engine refuses it too; function)."""
+    """`shapes`: (what, True: must be accepted, False: must be refused, None: ask the reference, 'either': valid, but it may be
+    refused if the reference refuses it too; function)."""
     if not shapes:
         raise ValueError(f'{name} has no programs')
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
-    kova = (args.kova, args.kova) if args.single else args.kova
-    total, bad, quits = collections.Counter(), [], collections.defaultdict(list)
+    kova = args.kova, args.against or args.kova
+    total, bad, quits = collections.Counter(), [], []
     scratch = Path(tempfile.mkdtemp(prefix='state-', dir=os.environ.get('TMPDIR', '/var/tmp')))
     try:
         def checked(at):
@@ -1379,18 +1379,18 @@ def judge(args, name, shapes):
             for i, (what, valid, f) in enumerate(some):
                 verdict, codes = got.verdict.get(i), ','.join(c for c, _ in got.codes.get(i, ()))
                 if valid == 'either':
-                    valid = None if args.single or codes else True
+                    valid = None if codes or not args.against else True
                     if verdict in ('accept', 'refuse') and valid is None:
-                        total['right' if verdict == 'accept' else 'refused, as by the older engine'] += 1
+                        total['right' if verdict == 'accept' else 'refused, as by the reference' if args.against and 'cannot-check' not in codes else 'refused, not known'] += 1
                         continue
-                if not args.single and verdict not in ('crash', 'hang', 'old crash'):  # there it gave no result
+                if args.against and verdict not in ('crash', 'hang', 'reference crash') and 'cannot-check' not in codes:  # there it gave no result
                     if valid is not None and bool(codes) == valid:
-                        total['the older engine disagrees'] += 1
-                        bad.append((f'the older engine disagrees, the new one says {verdict}', what, codes, sf.text_of(f, 'walk0', test=False).strip()))
+                        total['the reference disagrees'] += 1
+                        bad.append((f'the reference disagrees, KOVA says {verdict}', what, codes, sf.text_of(f, 'walk0', test=False).strip()))
                     if valid is None:
                         valid = not codes
                 if verdict == 'decline':
-                    kind = 'given up, valid' if valid else 'given up, to be refused' if valid is False else 'given up, valid, refused by the older engine'
+                    kind = 'given up, valid' if valid else 'given up, to be refused' if valid is False else 'given up, not known'
                 elif verdict == 'accept':
                     kind = 'right' if valid is not False else 'UNSAFE, ACCEPTED'
                 elif verdict == 'refuse':
@@ -1400,9 +1400,9 @@ def judge(args, name, shapes):
                 total[kind] += 1
                 if kind != 'right':
                     text = sf.text_of(f, 'walk0', test=False).strip()
-                    bad.append((kind, what + f', stop {got.reason.get(i)}' * (verdict == 'decline'), codes, text))
+                    bad.append((kind, what, codes, text))
                     if kind == 'given up, valid':
-                        quits[got.reason.get(i)].append(text)
+                        quits.append(text)
     finally:
         shutil.rmtree(scratch)
     bad.sort(key=lambda b: (not b[0].isupper(), b[0], len(b[3])))
@@ -1410,8 +1410,8 @@ def judge(args, name, shapes):
     given_up = sum(n for kind, n in total.items() if kind.startswith('given up'))
     # Behind the place where the checker gives up nothing is judged: only the others prove anything.
     print(f'{name}: {len(shapes)} programs, {len(shapes) - given_up} fully decided ({100 * (1 - given_up / len(shapes)):.1f} %), {dict(total)}, generator {sf.STAMP}')
-    for stop, texts in sorted(quits.items(), key=lambda q: -len(q[1])):
-        print(f'--- valid, given up at stop {stop}: {len(texts)}, the smallest:\n{min(texts, key=len)}', flush=True)
+    if quits:
+        print(f'--- valid, not checked: {len(quits)}, the smallest:\n{min(quits, key=len)}', flush=True)
     for kind in dict.fromkeys(b[0] for b in bad):
         some = [b for b in bad if b[0] == kind]
         for b in some[:3 if kind.isupper() else 1]:
@@ -1440,6 +1440,8 @@ def judge_neighbours(args):
 
 def judge_ordinary(args):
     import ordinary
+    if not args.against:
+        sys.exit('ordinary: --against is needed, a compiler that says what is valid')
     return ordinary.ordinary(args)
 
 
@@ -1484,12 +1486,13 @@ def main():
     p.add_argument('--count', type=int, default=20000, help='functions of `proofs`')
     p.add_argument('--every', type=int, default=1, help='only every so many of the programs of each part but `proofs`')
     p.add_argument('--only', metavar='WHAT', choices=list(PARTS), help='with `all`: this one alone')
-    p.add_argument('--single', action='store_true', help='KOVA has one engine')
+    p.add_argument('--against', metavar='KOVA', help='the reference, another compiler, for programs whose verdict is not known by construction')
     p.add_argument('-j', '--jobs', type=int, default=3)
     args = p.parse_args()
     args.what = args.only or args.what
     args.kova = str(Path(args.kova).resolve(strict=True))
-    sf.check_kit(args.kova, None if args.single else 'old')
+    args.against = args.against and sf.another(args.kova, args.against)
+    sf.check_kit(args.kova)
     bad, stopped = False, {}
     for name in [n for n in PARTS if n not in APART] if args.what == 'all' else [args.what]:
         # A part that stops proves nothing: the others still run, and it is named at the end, as a failure.

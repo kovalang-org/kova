@@ -60,12 +60,6 @@ def worker(root):
         options['kova'] = Path(options['kova'])
         options['shared'] = Path(options['shared'])
         run = check_cases.Run(**options)
-    elif request['entry'] == 'CompareCase':
-        import checker_compare
-        inner = options['run']
-        inner.update(kova=Path(inner['kova']), shared=Path(inner['shared']))
-        options.update(run=check_cases.Run(**inner), logs=Path(options['logs']))
-        run = checker_compare.CompareCase(**options)
     elif request['entry'] == 'Build':
         options['kova'] = Path(options['kova'])
         run = case_cache.Build(**options)
