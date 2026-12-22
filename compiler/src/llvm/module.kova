@@ -8,6 +8,12 @@ import kova_selfhost::link
 
 pub struct Module {
     convention: abi::Convention,
+    // Core keeps its 64-bit layouts on wasm32: a pointer fills the low half
+    // of its 8-byte slot, and C-visible symbols take their final names here.
+    pub wasm: bool = false,
+    // An export whose C prototype has a record by value: only the native
+    // conventions place one.
+    pub refused: ?String = null,
     pub names: Map<String, link::LlvmName> = Map<String, link::LlvmName>.new(),
     labels: Map<String, usize> = Map<String, usize>.new(),
     declared: Set<String> = Set<String>.new(),
@@ -15,11 +21,27 @@ pub struct Module {
     pub chunks: List<String> = List<String>.new(),
 }
 
+// wasm checks a callee's exact signature, and its C `size_t` has 32 bits.
+const WASM_BYTES: [6]String = [
+    "declare ptr @memmove(ptr, ptr, i32)",
+    "declare ptr @memset(ptr, i32, i32)",
+    "declare i32 @memcmp(ptr, ptr, i32)",
+    "define internal ptr @kova.memmove(ptr %a, ptr %b, i64 %n) alwaysinline {\n  %w = trunc i64 %n to i32\n  %r = call ptr @memmove(ptr %a, ptr %b, i32 %w)\n  ret ptr %r\n}",
+    "define internal ptr @kova.memset(ptr %a, i32 %b, i64 %n) alwaysinline {\n  %w = trunc i64 %n to i32\n  %r = call ptr @memset(ptr %a, i32 %b, i32 %w)\n  ret ptr %r\n}",
+    "define internal i32 @kova.memcmp(ptr %a, ptr %b, i64 %n) alwaysinline {\n  %w = trunc i64 %n to i32\n  %r = call i32 @memcmp(ptr %a, ptr %b, i32 %w)\n  ret i32 %r\n}",
+]
+
 pub fn Module.new(convention: abi::Convention) Module {
     return Module{ convention: convention, .. }
 }
 
 fn (m: mut Module)->symbol(scope: String, name: String, exported: bool) String {
+    if m.wasm {
+        let external: ?String = link::ObjectNames.new().external(scope, name)
+        if external != null {
+            return "@${external}"
+        }
+    }
     let key = "${scope.len()}:${scope}${name}"
     let prior: ?usize = m.labels.get(key)
     let id: usize = prior ?? m.labels.len()
@@ -65,6 +87,11 @@ pub fn (m: mut Module)->finish() {
     for line in SCALAR_INTRINSICS {
         m.chunks->push("${line}\n")
     }
+    if m.wasm {
+        for line in WASM_BYTES {
+            m.chunks->push("${line}\n")
+        }
+    }
     m.chunks->push(
         "declare ptr @llvm.returnaddress(i32 immarg)\ndeclare ptr @llvm.stacksave.p0()\ndeclare void @llvm.stackrestore.p0(ptr)\n",
     )
@@ -72,15 +99,26 @@ pub fn (m: mut Module)->finish() {
 
 pub fn (m: mut Module)->table(scope: String, name: String, slots: []?core::WitnessSlot) {
     let sym: String = m->symbol(scope, name, false)
-    var text = "${sym} = internal constant [${slots.len()} x ptr] ["
+    let slot_type: String
+    if m.wasm {
+        slot_type = "<{ ptr, i32 }>"
+    } else {
+        slot_type = "ptr"
+    }
+    var text = "${sym} = internal constant [${slots.len()} x ${slot_type}] ["
     for i, slot in slots {
         if i != 0 {
             text->append(", ")
         }
+        let target: String
         if slot == null {
-            text->append("ptr null")
+            target = "null"
         } else {
-            let target: String = m->symbol(slot.scope, slot.spelling, false)
+            target = m->symbol(slot.scope, slot.spelling, false)
+        }
+        if m.wasm {
+            text->append("${slot_type} <{ ptr ${target}, i32 0 }>")
+        } else {
             text->append("ptr ${target}")
         }
     }
@@ -143,6 +181,10 @@ fn (m: mut Module)->object(p: core::Payloads, row: core::StaticRow) String {
             let pointer: String = m->data(p.data(texts[i].bytes))
             types->append("ptr")
             values->append("ptr ${pointer}")
+            if m.wasm {
+                types->append(", i32")
+                values->append(", i32 0")
+            }
             at = stop + 8
         }
     }
