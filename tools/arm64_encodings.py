@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 """Compare arm64 instruction words with LLVM's integrated assembler.
 
-Run with --check to verify the Kova vectors and the frozen Zig table. Without
---check, update only the words in the Kova expect_word calls.
+Run with --check to verify the Kova vectors, and that they reach every instruction
+method of the encoder and every choice its operands offer. Without --check, update
+only the words in the Kova expect_word calls.
 """
 
 import argparse
-from collections import Counter
 from pathlib import Path
 import platform
 import re
@@ -17,7 +17,12 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 SOURCE = ROOT / 'compiler/src/abi/arm_encode.test.kova'
-REFERENCE = ROOT / 'src/native/arm64/encode.zig'
+ENCODER = ROOT / 'compiler/src/abi/arm_encode.kova'
+METHOD = re.compile(r'^pub fn \(\w+: mut ArmEncoder\)->(\w+)\(', re.M)
+CHOICES = re.compile(r'^pub enum (Arm\w+)[^{\n]*\{\n(.*?)^\}', re.M | re.S)
+# `word` takes the bits as they are. `shift_imm` and `extend` write `bitfield`'s forms.
+# A condition is one four-bit field, and an error is no operand.
+UNLISTED = {'word', 'bitfield', 'ArmCondition', 'ArmPatchError'}
 ROW = re.compile(r'    e\.expect_word\((0x[0-9a-f]+), "([^"]+)"\)')
 
 
@@ -50,14 +55,19 @@ def assemble(rows):
     return [struct.unpack_from('<I', code, 4 * i)[0] for i in range(len(rows))]
 
 
-def reference_rows():
-    lines = REFERENCE.read_text().splitlines()
-    start = lines.index('pub const table = [_]struct { []const u8, u32 }{') + 1
-    for line in lines[start:lines.index('};', start)]:
-        match = re.fullmatch(r'    \.\{ "([^"]+)", (0x[0-9a-f]+) \},', line)
-        if not match:
-            sys.exit('arm64_encodings: not a table row: ' + line)
-        yield match[1], int(match[2], 16)
+def uncovered(encoder, vectors):
+    """The encoder's instruction methods, and the variants of its operand enums, no vector names."""
+    methods = METHOD.findall(encoder)
+    enums = CHOICES.findall(encoder)
+    if not methods or not enums:
+        sys.exit(f'{ENCODER}: no instruction methods or operand enums')
+    for name in methods:
+        if name not in UNLISTED and f'e->{name}(' not in vectors:
+            yield name
+    for enum, body in enums:
+        for variant in re.findall(r'^    (\w+)', body, re.M):
+            if enum not in UNLISTED and not re.search(rf'\b{enum}\.{variant}\b', vectors):
+                yield f'{enum}.{variant}'
 
 
 def main(argv=None):
@@ -82,10 +92,9 @@ def main(argv=None):
             print(f'{SOURCE}:{i + 1}: {match[2]}: expected {match[1]}, assembler 0x{word:08x}')
             lines[i] = lines[i].replace(match[1], f'0x{word:08x}', 1)
     if args.check:
-        # Every frozen form must still be covered. New Kova forms need no Zig changes.
-        missing = Counter(reference_rows()) - Counter((m[2], w) for m, w in zip(rows.values(), words))
-        for text, word in missing:
-            print(f'no matching assembled vector for {text}: 0x{word:08x}')
+        missing = list(uncovered(ENCODER.read_text(), '\n'.join(lines)))
+        for name in missing:
+            print(f'{SOURCE}: no instruction vector for {name}')
         return int(differ or bool(missing))
     if differ:
         SOURCE.write_text('\n'.join(lines))
