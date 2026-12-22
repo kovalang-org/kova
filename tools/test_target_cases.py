@@ -472,30 +472,41 @@ class Native(unittest.TestCase):
         self.enterContext(patch.object(tc, 'compiler', return_value=('digest', 'compiler: zig-target')))
         self.enterContext(patch.object(tc, 'verify_compilers'))
 
-    def test_hosted_target_uses_the_fixpoint_for_cases_difftest_and_tls(self):
-        import verify_switch
-
-        candidate = Path('C/kova')
+    def test_a_candidate_runs_every_part_but_the_frozen_unit_tests(self):
+        candidate = Path('/install/bin/kova')
         calls = []
 
-        def run(argv, **_):
-            calls.append(list(map(str, argv)))
+        def run(argv, **options):
+            calls.append((list(map(str, argv)), options))
             for arg in argv:
                 if str(arg).startswith('--report='):
                     Path(arg.split('=', 1)[1]).write_text('{}\n')
             return unittest.mock.Mock(returncode=0)
 
-        with (patch.dict('os.environ', GITHUB_ACTIONS='true'), patch.object(tc, 'host_target', return_value='macos-arm64'),
-              patch.object(verify_switch, 'arm64_compiler', return_value=candidate) as build,
-              patch.object(verify_switch, 'arm64_install') as install, patch.object(tc.subprocess, 'run', run),
-              patch.object(tc, 'native_probes', return_value=True) as probes,
-              patch.object(tc, 'native_tls', return_value=True) as tls, patch('sys.stdout', io.StringIO())):
-            self.assertEqual(tc.run_native('macos-arm64', jobs=1, tls=True), 0)
-        build.assert_called_once()
-        install.assert_called_once_with(tc.ROOT, candidate, tc.ROOT / 'zig-out')
-        self.assertEqual(sum(str(candidate) in args for args in calls), len(tc.NATIVE['macos-arm64'].passes) + 1)
-        self.assertEqual(tls.call_args.args[-1], str(candidate))
-        self.assertEqual(probes.call_args.args[3], str(tc.ROOT / 'zig-out/bin/kova'))
+        for target, units in (('macos-arm64', 1), ('linux-arm64', 0)):
+            calls.clear()
+            with (self.subTest(target), patch.object(tc.subprocess, 'run', run), patch('sys.stdout', io.StringIO()),
+                  patch.dict('os.environ', KOVA_SELFHOST_RUNTIME_BIN='/install/bin'),
+                  patch.object(tc, 'native_probes', return_value=True) as probes,
+                  patch.object(tc, 'native_tls', return_value=True) as tls):
+                self.assertEqual(tc.run_native(target, jobs=1, tls=True, candidate=candidate), 0)
+                passes = [argv for argv, _ in calls if str(tc.ROOT / 'tools/gate/check_cases.py') in argv]
+                self.assertEqual(len(passes), len(tc.NATIVE[target].passes))
+                zig = [(argv, options) for argv, options in calls if argv[0] == 'zig']
+                self.assertEqual([argv[:3] for argv, _ in zig], [['zig', 'build', 'test-units']] * units)
+                self.assertFalse([k for _, options in zig for k in options['env'] if k.startswith('KOVA_SELFHOST_')])
+                self.assertEqual(sum(str(candidate) in argv for argv, _ in calls), len(passes) + 1)  # and difftest
+                self.assertEqual(tls.call_args.args[-1], str(candidate))
+                self.assertEqual(probes.call_args.args[3], str(candidate))
+                self.assertEqual(probes.call_args.kwargs['reference_sha256'], '')
+                self.assertEqual([c.args for c in tc.compiler.call_args_list[-2:]],
+                                 [(candidate, 'candidate'), (candidate.with_name('kova-threads'), 'candidate-threaded')])
+
+    def test_a_candidate_runs_only_in_place(self):
+        with patch('sys.stderr', io.StringIO()) as err, patch.object(tc, 'main_checkout', return_value=True), \
+                self.assertRaises(SystemExit):
+            tc.main(['remote', 'macos-arm64', 'r.jsonl', '--kova', '/install/bin/kova'])
+        self.assertIn("only on the lane's own machine", err.getvalue())
 
     def test_a_filtered_run_passes_its_words_on_and_runs_no_difftest_or_unit_tests(self):
         argvs = []

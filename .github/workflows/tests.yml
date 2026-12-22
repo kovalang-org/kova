@@ -59,8 +59,8 @@ env:
 jobs:
   darwin:
     if: >-
-      ((inputs.tier || 'main') == 'main' && !startsWith(inputs.only, 'linux-arm64') && !startsWith(inputs.only, 'macos-arm64'))
-      || (inputs.tier == 'full' && inputs.only == 'linux-arm64')
+      ((inputs.tier || 'main') == 'main' && !startsWith(inputs.only, 'macos-arm64'))
+      || (inputs.tier == 'full' && contains(fromJSON('["c-table-parity","linux-arm64"]'), inputs.only))
       || (inputs.tier == 'full' && (!inputs.only || contains(fromJSON('["bench","cases","cases-diagnostics","checking-heap","core","core-acceptance","core-lox","difftest","facts","facts-matrix","facts-probes","facts-value","hand-probes","matrix","native-accept","native-probes","release-compile","sanitized-runtime","std-pack","tls-suites","written-static"]'), inputs.only)))
     runs-on: macos-26
     timeout-minutes: 10
@@ -89,9 +89,40 @@ jobs:
           retention-days: 1
           overwrite: true
 
+  # The Mac's compiler install links Linux programs too: their C parts come from Linux's tools.
+  linux-kits:
+    if: ${{ !inputs.only || contains(fromJSON('["c-table-parity","macos-arm64"]'), inputs.only) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      sha256: ${{ steps.build.outputs.sha256 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Build Linux kits
+        id: build
+        run: |
+          if [[ -n "$AT" ]]; then
+            git worktree add --detach "$RUNNER_TEMP/source" "$(git rev-parse --verify --end-of-options "$AT^{commit}")"
+            cd "$RUNNER_TEMP/source"
+          fi
+          export GITHUB_SHA=$(git rev-parse HEAD)
+          digest=$(python3 -B "$GITHUB_WORKSPACE/tools/release/linux_kits.py" "$RUNNER_TEMP/kits.tar.gz")
+          echo "sha256=$digest" >> "$GITHUB_OUTPUT"
+      - name: Share Linux kits
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: linux-kits
+          path: ${{ runner.temp }}/kits.tar.gz
+          if-no-files-found: error
+          retention-days: 1
+          overwrite: true
+
   tests:
-    needs: darwin
-    if: ${{ !cancelled() && needs.darwin.result != 'failure' }}
+    needs: [darwin, linux-kits]
+    if: ${{ !cancelled() && needs.darwin.result != 'failure' && needs.linux-kits.result != 'failure' }}
     name: >-
       ${{ fromJSON('{"ubuntu-24.04": "x86-64 Linux", "ubuntu-24.04-arm": "arm64 Linux", "macos-26": "arm64 macOS"}')[matrix.runner] }}
     strategy:
@@ -187,11 +218,18 @@ jobs:
           path: ${{ runner.temp }}
 
       - name: Fetch Darwin archives
-        if: runner.os == 'Linux' && (runner.arch == 'X64' || inputs.tier == 'full') && github.job != 'prepare' && needs.darwin.result == 'success'
+        if: runner.os == 'Linux' && github.job != 'prepare' && needs.darwin.result == 'success'
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
         with:
           name: darwin
           path: ${{ runner.temp }}/darwin
+
+      - name: Fetch Linux kits
+        if: runner.os == 'macOS' && needs.linux-kits.result == 'success'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with:
+          name: linux-kits
+          path: ${{ runner.temp }}
 
       - name: Run
         env:
@@ -200,6 +238,7 @@ jobs:
           EXTRA: ${{ steps.setup.outputs.extra }}
           NO_ZIG: ${{ steps.setup.outputs.no_zig }}
           DARWIN_MANIFEST: ${{ needs.darwin.outputs.manifest }}
+          LINUX_KITS: ${{ needs.linux-kits.outputs.sha256 }}
         run: |
           if [[ "$GITHUB_JOB" == workers ]]; then
             for name in bootstrap ${EXTRA:+"$EXTRA"}; do

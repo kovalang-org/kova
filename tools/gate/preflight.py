@@ -62,7 +62,12 @@ def native_lane(config, lane):
 
 
 def native_only(config):
-    """Whether the run is of one lane, and that lane needs no Zig."""
+    """Whether the run needs no Zig: one lane that uses none, or an arm64 Linux job's whole share of main."""
+    groups = config.get('development_groups', ())
+    if 'macos-arm64' in groups:  # the Mac's unit tests are Zig's
+        return False
+    if 'linux-arm64' in groups:
+        return not config.get('full')
     return bool(config.get('only')) and not config.get('shard') and native_lane(config, config['only'])
 
 

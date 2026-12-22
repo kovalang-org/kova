@@ -308,7 +308,7 @@ class Gate:
         target.parent.mkdir(parents=True)
         shutil.copy2(source, target)
         with target.open('rb') as binary:
-            if binary.read(4) != b'\x7fELF':
+            if binary.read(4) not in (b'\x7fELF', b'\xcf\xfa\xed\xfe'):
                 raise ValueError(f'--candidate needs the compiler binary, not a script: {source}')
         runtime = source.with_name('kova-runtime')
         if runtime.exists():
@@ -1071,6 +1071,8 @@ def needs_threads(cfg):
     # hosted selections (runtime subset, fast and full) use threaded variants.
     if cfg.get('shard') not in (None, 'bootstrap', 'probes'):
         return False
+    if set(target_cases().REMOTE_LANES).intersection(cfg.get('development_groups', ())):
+        return True
     if only := cfg.get('only'):
         return only in THREADED
     return bool(set(cfg.get('lanes', ())) & {*THREADED, 'runtime-probes'})
@@ -1106,9 +1108,12 @@ FULL_NATIVE = {*CASE_LANES, 'bench', 'core', 'core-acceptance', 'core-lox', 'dif
 def development_roles(tier, only, host='linux-x86_64'):
     """Default subjects, saved with the plan so a resume checks the same selection."""
     if host != 'linux-x86_64':
-        if host == 'linux-arm64' and tier == 'full' and only in (None, '', host, 'std-pack'):
-            return {'development_groups': ['std-pack']}
-        return {}
+        groups = {host, 'c-table-parity'} & {*target_cases().REMOTE_LANES, *EVERY_MACHINE}
+        if host == 'linux-arm64' and tier == 'full':
+            groups.add('std-pack')
+        if only and only != host:  # A machine's own target lane names its share of the whole tier.
+            groups &= {only}
+        return {'development_groups': sorted(groups)} if groups else {}
     if tier == 'main' and (not only or only in DEVELOPMENT_LANES):
         return {'compiler': 'development'}
     if tier == 'full' and (not only or only in FULL_NATIVE):
@@ -1177,8 +1182,10 @@ def target_lane(g, lane, tls=False, sample=False):
     native = tc.NATIVE[target]
     in_place = lane == tc.IN_PLACE_LANE
     tls = tls and bool(native.tls)
+    candidate = development_group(g.config, lane)
     step = g.run(lane, 'run', [sys.executable, '-B', ROOT / 'tools/target_cases.py', 'remote', lane, report, '--first',
-                               *(['--tls'] if tls else []), *(['--sample'] if sample else [])], cwd=ROOT,
+                               *(['--tls'] if tls else []), *(['--sample'] if sample else []),
+                               *(['--kova', g.candidate] if candidate else [])], cwd=ROOT,
                  cap=IN_PLACE_WALL_CAP if in_place else REMOTE_WALL_CAP,
                  cpus=CASE_JOBS if in_place else 1)
     if step.rc == REMOTE_NOT_RUN and lane not in REMOTE_REQUIRED:
@@ -1190,13 +1197,14 @@ def target_lane(g, lane, tls=False, sample=False):
                    + (r'; a sample: \d+ of the \d+ cases .+' if sample else ''))
                   for p in native.passes),
                 ('target probes:', rf'target probes: {name}: \d+ passed, .+'), ('difftest:', verdicts.DIFFTEST)]
-    g.compilers[lane] = [line for line in step.summary if line.startswith(('compiler: zig-target ', 'compiler: seed-target '))]
-    binaries = ['zig-target kova', 'zig-target kova-threads']
-    if in_place and tc.hosted_seed(target):
-        binaries.append('seed-target kova')
-    for binary in binaries:
+    binaries = {'zig-target kova': '[0-9a-f]{64}', 'zig-target kova-threads': '[0-9a-f]{64}'}
+    if candidate:
+        binaries = {'candidate kova': g.identities[g.candidate][0], 'candidate-threaded kova-threads': g.threaded}
+    else:
+        g.compilers[lane] = [line for line in step.summary if line.startswith('compiler: zig-target ')]
+    for binary, digest in binaries.items():
         start = f'compiler: {binary} '
-        required.append((start, start + r'sha256=[0-9a-f]{64} version=.+'))
+        required.append((start, start + rf'sha256={digest} version=.+'))
     if native.units:
         required.append(('target units:', rf'target units: {name}: passed'))
     if tls:
