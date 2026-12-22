@@ -128,11 +128,11 @@ mv "$runtime"/libkova-runtime-dev* "$work/aside/"
 refused "error: the runtime library in \`kova-runtime/\` is missing or doesn't load; reinstall Kova" "$kova" run hello
 mv "$work/aside"/libkova-runtime-dev* "$runtime/"
 case "$(uname -s) $(uname -m)" in
-    Darwin*) bundle=aarch64-macos ;;
-    *) bundle=$(uname -m)-linux-musl ;;
+    Darwin*) bundle=aarch64-macos first=libkova-runtime-dev-threads.a ;;
+    *) bundle=$(uname -m)-linux-musl first=crt1.o ;;
 esac
 mv "$runtime/$bundle" "$work/aside/"
-refused "note: kova checked this code but can't build it with a damaged installation; reinstall Kova" "$kova" build hello
+refused "note: kova checked this code but can't build it without \`kova-runtime/$bundle/$first\`; reinstall Kova" "$kova" build hello
 mv "$work/aside/$bundle" "$runtime/"
 
 # Whole again, and no command above changed it.

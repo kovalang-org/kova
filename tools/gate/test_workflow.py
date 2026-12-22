@@ -527,7 +527,10 @@ class Permissions(unittest.TestCase):
         check, publish = release.split('\n  check:\n')[1].split('\n  publish:\n')
         self.assertIn("    if: ${{ !cancelled() && needs.build.result != 'skipped' }}\n", check)
         # No status function here: a job it needs, or one those need, that didn't succeed skips it.
-        self.assertTrue(publish.startswith('    needs: [version, tests, check]\n    if: ${{ !inputs.archives_only }}\n'))
+        self.assertTrue(publish.startswith('    needs: [version, tests, build, check]\n    if: ${{ !inputs.archives_only }}\n'))
+        platforms = sorted(re.findall(r'\{ platform: ([\w-]+),', release))
+        self.assertEqual(len(platforms), 3)
+        self.assertIn('archive-{' + ','.join(platforms) + '}/SHA256SUMS', publish)
 
     def test_release_reports_are_kept_separately_from_published_archives(self):
         release = (WORKFLOWS / 'release.yml').read_text()

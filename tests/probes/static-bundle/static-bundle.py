@@ -130,6 +130,7 @@ with archive.open('rb') as f:
 archive.unlink()
 result = build(copy_kova)
 assert result.returncode == 125 and b'installed static runtime bundle is missing' in result.stderr, result
+assert f'without `{bundle}/libc.a`; reinstall Kova'.encode() in result.stderr, result
 
 written_test = scratch / 'written.test.kova'
 written_test.write_text('''import std
