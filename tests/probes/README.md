@@ -64,7 +64,7 @@ To update, select a fixed [Debian snapshot](https://snapshot.debian.org/) of `ma
 | What a crash of the compiler says, and that a program's or test's crash stays its own | `compiler-crash` |
 | How deep code may nest: the parser's limit, and code at it in both tiers | `nesting` |
 | The development body store's containment check and its cost | `body-store` |
-| Hosted, written and sanitized execution, I/O and launch | `decline,helper-protocol,hosted,launch-state,main-,nonblocking,paired-test-io,ptr-,static-io,test-fork,tty-,written` |
+| Hosted, written and sanitized execution, I/O and launch | `decline,helper-protocol,hosted,launch-,main-,nonblocking,paired-test-io,ptr-,static-io,test-fork,tty-,written` |
 
 ## Add a probe
 
