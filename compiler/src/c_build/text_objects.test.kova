@@ -1,0 +1,376 @@
+import std
+import std::fs
+import std::testing
+import kova_selfhost::host
+import kova_selfhost::package
+import kova_selfhost::store
+import kova_selfhost::target
+
+// Macs run this route in earnest. Elsewhere the same code runs with the system's Clang, whose
+// distribution may configure it, which the route refuses.
+fn text_driver(io: std::Io) ?List<String> {
+    if host::running_target() == target::MACOS_ARM64 {
+        var words = List<String>.from(["/usr/bin/cc"])
+        words->append(native_flags(target::MACOS_ARM64))
+        return words
+    }
+    if !trusted_driver("/usr/bin/clang", io) {
+        return null
+    }
+    return List<String>.from(["/usr/bin/clang", "--no-default-config"])
+}
+
+fn text_write(name: String, text: String, io: std::Io) !std::IoError {
+    var file = try fs::FileWriter.open(name, fs::IfExists.Truncate, io)
+    try file->write(text, io)
+}
+
+struct TextFixture {
+    root: String,
+    dir: fs::Dir,
+    driver: List<String>,
+    // Assignments the driver gets besides PATH.
+    env: List<String> = List<String>.new(),
+    builds: usize = 0,
+}
+
+fn TextFixture.new(io: std::Io) ?TextFixture!std::IoError {
+    let driver: ?List<String> = text_driver(io)
+    if driver == null {
+        return null
+    }
+    let temp: String = try fs::mkdtemp(io)
+    let root: String = (try fs::realpath(temp, io)) ?? own temp
+    let dir: fs::Dir = try fs::Dir.open(root, io)
+    for name in ["cache", "one", "one/inc", "two", "two/inc", "system"] {
+        try fs::mkdir("${root}/${name}", io)
+    }
+    return TextFixture{ root: own root, dir: own dir, driver: own driver, .. }
+}
+
+fn (f: TextFixture).put(name: String, text: String, io: std::Io) !std::IoError {
+    try text_write("${f.root}/${name}", text, io)
+}
+
+fn (f: mut TextFixture)->batch(io: std::Io) Objects!std::IoError {
+    f.builds += 1
+    let build = "${f.root}/build-${f.builds}"
+    try fs::mkdir(build, io)
+    var env = List<String>.from(["PATH=/usr/bin:/bin"])
+    env->append(f.env.clone())
+    var batch = Objects.new(own build, own env)
+    batch.by_text = true
+    batch.settings = text_env(batch.env)
+    batch.cache = try fs::Dir.open("${f.root}/cache", io)
+    return batch
+}
+
+// Compiles `path` of the checkout `one` or `two` as a build of its own would.
+fn (f: mut TextFixture)->object(
+    checkout: String,
+    path: String,
+    flags: []String,
+    io: std::Io,
+) CompiledObject!std::IoError {
+    var batch: Objects = try f->batch(io)
+    var prefix: List<String> = f.driver.clone()
+    target::append_c_flags(mut prefix, flags)
+    let source = SourceJob{ dir: "${f.root}/${checkout}", path: path.clone(), .. }
+    let made: CompileResult!CompileError = batch->one(prefix, source, io)
+    if made.error != null {
+        panic("${path}: ${made.error}")
+    }
+    match made {
+        CompileResult.Rejected => panic("${path}: ${made.text}")
+        CompileResult.Made => return made.object.clone()
+    }
+}
+
+fn (f: mut TextFixture)->cached(path: String, flags: []String, io: std::Io) bool!std::IoError {
+    return (try f->object("one", path, flags, io)).cached
+}
+
+// A miss, then a hit: the state is new to the cache, and is kept.
+fn (f: mut TextFixture)->expect_new(path: String, flags: []String, io: std::Io) !std::IoError {
+    testing::expect(!try f->cached(path, flags, io))
+    testing::expect(try f->cached(path, flags, io))
+}
+
+test "an object found by text follows every header the compile would read" (io: std::Io) {
+    let made: ?TextFixture = try TextFixture.new(io)
+    if made == null {
+        return
+    }
+    var f: TextFixture = own made
+    let source = "#include \"a.h\"\n#include <sys.h>\n#if __has_include(\"maybe.h\")\nint maybe;\n#endif\nint a(void) { return A + S; }\n"
+    let flags: [_]String = ["-Iinc", "-isystem", "../system"]
+    try f.put("system/sys.h", "#define S 1\n", io)
+    for checkout in ["one", "two"] {
+        try f.put("${checkout}/a.c", source, io)
+        try f.put("${checkout}/a.h", "#include \"b.h\"\n", io)
+        try f.put("${checkout}/b.h", "#define A 1\n", io)
+    }
+    try f->expect_new("a.c", flags, io)
+    // Another checkout has the same names and bytes, and its build learns its own files.
+    let moved: CompiledObject = try f->object("two", "a.c", flags, io)
+    testing::expect(moved.cached)
+    for name in ["a.c", "a.h", "b.h"] {
+        testing::expect(moved.inputs.contains("${f.root}/two/${name}"))
+    }
+    // The header it includes, one that header includes, and a system one.
+    try f.put("one/a.h", "#include \"b.h\"\n#define MORE 1\n", io)
+    try f->expect_new("a.c", flags, io)
+    try f.put("one/b.h", "#define A 2\n", io)
+    try f->expect_new("a.c", flags, io)
+    try f.put("system/sys.h", "#define S 2\n", io)
+    try f->expect_new("a.c", flags, io)
+    // A header no source names yet, now first on the search path, though it says the same.
+    try f.put("one/inc/sys.h", "#define S 2\n", io)
+    try f->expect_new("a.c", flags, io)
+    try fs::remove("${f.root}/one/inc/sys.h", io)
+    testing::expect(try f->cached("a.c", flags, io))
+    // One only `__has_include` asks for.
+    try f.put("one/maybe.h", "", io)
+    try f->expect_new("a.c", flags, io)
+    try fs::remove("${f.root}/one/maybe.h", io)
+    testing::expect(try f->cached("a.c", flags, io))
+    // The same tokens at other columns, which a sanitizer's reports hold.
+    try f.put("one/a.c", source.replace_all("A + S", "A  +  S"), io)
+    try f->expect_new("a.c", flags, io)
+    try fs::remove_tree(f.root, io)
+}
+
+test "an object found by text belongs to its command and environment" (io: std::Io) {
+    let made: ?TextFixture = try TextFixture.new(io)
+    if made == null {
+        return
+    }
+    var f: TextFixture = own made
+    try f.put("one/a.c", "#include \"a.h\"\nint a(int x) { return x + 1; }\n", io)
+    try f.put("one/a.h", "", io)
+    try f.put("system/a.h", "", io)
+    try f->expect_new("a.c", [], io)
+    // None of these changes the preprocessed text but by a macro this source doesn't use.
+    for flags in [
+        ["-O2"],
+        ["-fPIC"],
+        ["-DUNUSED=1"],
+        ["-DUNUSED=2"],
+        ["-fsanitize=undefined"],
+        ["-fvisibility=hidden"],
+        ["-mmacosx-version-min=26.0"],
+    ] {
+        try f->expect_new("a.c", flags, io)
+    }
+    if host::runs_on_linux() {
+        for flags in [["--target=aarch64-linux-gnu"], ["--target=arm64-apple-macos15.0"]] {
+            try f->expect_new("a.c", flags, io)
+        }
+    }
+    for entry in ["CPATH=${f.root}/system", "SOURCE_DATE_EPOCH=1", "TOOLCHAINS=other"] {
+        if entry.starts_with("TOOLCHAINS=") && !host::runs_on_linux() {
+            continue
+        }
+        f.env->push(entry.clone())
+        try f->expect_new("a.c", [], io)
+    }
+    try fs::remove_tree(f.root, io)
+}
+
+test "an object found by text holds no checkout's path, and dates follow the clock" (io: std::Io) {
+    let made: ?TextFixture = try TextFixture.new(io)
+    if made == null {
+        return
+    }
+    var f: TextFixture = own made
+    let asserts = "#include <assert.h>\nconst char *file = __FILE__;\nvoid a(int x) { assert(x); }\n"
+    for checkout in ["one", "two"] {
+        try f.put("${checkout}/a.c", asserts, io)
+    }
+    try f->expect_new("a.c", ["-fsanitize=undefined"], io)
+    let moved: CompiledObject = try f->object("two", "a.c", ["-fsanitize=undefined"], io)
+    testing::expect(moved.cached)
+    let bytes: String = try package::read_file(moved.path, io)
+    testing::expect(!bytes.contains(f.root))
+    try f.put("one/date.c", "const char *when = __DATE__ __TIME__;\n", io)
+    for epoch in ["86400", "172800"] {
+        f.env = List<String>.from(["SOURCE_DATE_EPOCH=${epoch}"])
+        try f->expect_new("date.c", [], io)
+    }
+    try fs::remove_tree(f.root, io)
+}
+
+test "inputs only the assembler sees keep a source out of the text cache" (io: std::Io) {
+    let made: ?TextFixture = try TextFixture.new(io)
+    if made == null {
+        return
+    }
+    var f: TextFixture = own made
+    try f.put("one/data.bin", "abcd", io)
+    try f.put("one/a.c", "asm(\".inc\" \"bin \\\"data.bin\\\"\");\n", io)
+    try f.put("one/b.S", "#include \"b.h\"\n.incbin \"data.bin\"\n", io)
+    try f.put("one/b.h", "", io)
+    for path in ["a.c", "b.S"] {
+        for _ in 0..<2 {
+            testing::expect(!try f->cached(path, [], io))
+        }
+    }
+    // `#embed` is the preprocessor's: its bytes are in the text.
+    try f.put(
+        "one/e.c",
+        "#ifdef __has_embed\nchar e[] = {\n#embed \"data.bin\"\n};\n#else\n#include \"data.bin\"\n#endif\n",
+        io,
+    )
+    for data in ["int x;", "int y;"] {
+        try f.put("one/data.bin", data, io)
+        try f->expect_new("e.c", [], io)
+    }
+    try fs::remove_tree(f.root, io)
+}
+
+test "a damaged entry is compiled again, and two builds may keep the same object" (io: std::Io) {
+    let made: ?TextFixture = try TextFixture.new(io)
+    if made == null {
+        return
+    }
+    var f: TextFixture = own made
+    try f.put("one/a.c", "int a(void) { return 1; }\n", io)
+    let cold: CompiledObject = try f->object("one", "a.c", [], io)
+    let want: String = try package::read_file(cold.path, io)
+    let cache: fs::Dir = try fs::Dir.open("${f.root}/cache", io)
+    for ending in [".o", ".deps"] {
+        for damage in ["cut", "changed", "gone"] {
+            for entry in try cache.readdir(io) {
+                if !entry.name.ends_with(ending) {
+                    continue
+                }
+                let path = "${f.root}/cache/${entry.name}"
+                var bytes: String = try package::read_file(path, io)
+                try fs::remove(path, io)
+                if damage == "gone" {
+                    continue
+                }
+                if damage == "cut" {
+                    bytes->keep_first(bytes.len() / 2)
+                } else {
+                    let last: ?u8 = bytes->pop()
+                    bytes->push((last ?? 0) ^ 1)
+                }
+                try text_write(path, bytes, io)
+            }
+            for cached in [false, true] {
+                let again: CompiledObject = try f->object("one", "a.c", [], io)
+                testing::expect(again.cached == cached)
+                testing::expect(try package::read_file(again.path, io) == want)
+            }
+        }
+    }
+    // Both missed before either published: the later record names the later object.
+    for text in ["first", "second"] {
+        try f.put(text, text, io)
+        let name: String = object_token(io)
+        try keep_object(
+            cache,
+            "both.deps",
+            object_file(name, false),
+            "${f.root}/${text}",
+            name.bytes().clone(),
+            io,
+        )
+        let out = "${f.root}/${text}.o"
+        testing::expect(pin_text_object(cache, f.root, out, "both.deps", io))
+        testing::expect(try package::read_file(out, io) == text)
+    }
+    try fs::remove_tree(f.root, io)
+}
+
+test "a change undone while a source compiles is still seen" (io: std::Io) {
+    let made: ?TextFixture = try TextFixture.new(io)
+    if made == null {
+        return
+    }
+    let f: TextFixture = own made
+    let header = "#define A 1\n"
+    try f.put("one/a.c", "#include \"inc/a.h\"\n#if __has_include(\"inc/maybe.h\")\n#endif\n", io)
+    try f.put("one/inc/a.h", header, io)
+    var words: List<String> = f.driver.clone()
+    words->append(["-I.", "-c", "a.c"])
+    let job = TextJob{
+        words: own words,
+        env: List<String>.from(["PATH=/usr/bin:/bin"]),
+        cwd: "${f.root}/one",
+        out: "${f.root}/a.o",
+    }
+    let seen: ?TextInputs = job.inputs(io)
+    if seen == null {
+        panic("the source does not preprocess")
+    }
+    let dirs: List<?Stamp> = seen.directories(job.cwd, f.root, io)
+    testing::expect(job.inputs(io) == seen && seen.directories(job.cwd, f.root, io) == dirs)
+    testing::expect(dirs.len() == 2)
+    try f.put("one/inc/maybe.h", "", io)
+    try fs::remove("${f.root}/one/inc/maybe.h", io)
+    testing::expect(job.inputs(io) == seen)
+    testing::expect(seen.directories(job.cwd, f.root, io) != dirs)
+    try f.put("one/inc/a.h", "#define A 2\n", io)
+    try f.put("one/inc/a.h", header, io)
+    testing::expect(job.inputs(io) != seen)
+    // The compile's own list has a file that came and went.
+    let deps = "${f.root}/a.d"
+    for list in ["a.c inc/a.h", "a.c b.h inc/a.h", "a.c"] {
+        try text_write(deps, "a.o: ${list}\n", io)
+        testing::expect(seen.lists_same(deps, "a.o", io) == (list == "a.c inc/a.h"))
+    }
+    try fs::remove_tree(f.root, io)
+}
+
+test "a new compiler or SDK is another compiler" (io: std::Io) {
+    let root: String = try fs::mkdtemp(io)
+    try fs::mkdir("${root}/SDK", io)
+    let settings = "${root}/SDK/SDKSettings.json"
+    let program = "${root}/clang-real"
+    let ignored = "${root}/ignore.txt"
+    for file in [settings, program, ignored] {
+        try text_write(file, "1", io)
+    }
+    let plan = "${root}/plan"
+    let job = "clang version 1\n \"${program}\" \"-cc1\" \"-isysroot\" \"${root}/SDK\" \"-fsanitize-system-ignorelist=${ignored}\" \"a \\\"b\\\"\"\n"
+    try text_write(plan, job, io)
+    let compile = TextJob{
+        words: List<String>.from(["/bin/sh", "-c", "cat '${plan}' >&2", "-c", "a.c"]),
+        env: List<String>.from(["PATH=/usr/bin:/bin"]),
+        cwd: root.clone(),
+        out: "${root}/a.o",
+    }
+    var last: ?store::Key = compile.identity(io)
+    testing::expect(last != null && compile.identity(io) == last)
+    for file in [settings, program, ignored, plan] {
+        let text: String = try package::read_file(file, io)
+        try text_write(file, "${text}2", io)
+        let now: ?store::Key = compile.identity(io)
+        testing::expect(now != null && now != last)
+        last = now
+    }
+    try fs::remove(settings, io)
+    let bare: ?store::Key = compile.identity(io)
+    testing::expect(bare != null && bare != last)
+    try fs::remove(program, io)
+    testing::expect(compile.identity(io) == null)
+    try fs::remove_tree(root, io)
+
+    let words: ?List<String> = compiler_job(job)
+    testing::expect(words != null && words.get_last() == "a \"b\"")
+    for refused in [
+        "clang version 1\n",
+        "${job}${job}",
+        "Configuration file: /etc/clang/clang.cfg\n${job}",
+        " \"clang\" \"-cc1\"\n",
+    ] {
+        testing::expect(compiler_job(refused) == null)
+    }
+}
+
+test "Apple's driver keeps the toolchain it is asked for and no tracer's directory" {
+    let env: List<String> = text_env(["PATH=/usr/bin", "PWD=/here", "TOOLCHAINS=x", "OTHER=1"])
+    testing::expect(env == ["PATH=/usr/bin", "LC_ALL=C", "TOOLCHAINS=x"])
+}

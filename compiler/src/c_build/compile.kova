@@ -155,6 +155,9 @@ pub struct Objects {
     cache: ?fs::Dir = null,
     pub evidence: Evidence = Evidence{ .. },
     missed: bool = false,
+    // Objects are found by preprocessed text rather than by traced lookups (`text_objects.kova`).
+    by_text: bool = false,
+    tools: Map<String, store::Key> = Map<String, store::Key>.new(),
     next: usize = 0,
     package_symbols: Reserved = Reserved{ .. },
 }
@@ -264,14 +267,20 @@ pub fn (batch: Objects).compile_env(words: mut []String, io: std::Io) ?List<Stri
 }
 
 pub fn (batch: mut Objects)->begin_cache(flags: Flags, io: std::Io) {
+    let by_text: bool = host::running_target().os == target::Os.Macos
     if (
-        !host::include_trace_supported()
+        !(by_text || host::include_trace_supported())
         || !cacheable_command(flags.cc)
         || !cacheable_environment(batch.env)
     ) {
         return
     }
-    batch.settings = driver_env(batch.env)
+    batch.by_text = by_text
+    if by_text {
+        batch.settings = text_env(batch.env)
+    } else {
+        batch.settings = driver_env(batch.env)
+    }
     batch.define = support_define(flags.cc)
     let root: ?String = store::cache_path("obj", io)
     if root == null || fs::mkdir(root, io).error != null {
@@ -379,7 +388,17 @@ fn (batch: mut Objects)->object_one(
     } else {
         env = null
     }
-    var input: ?ObjectInput = batch.object_input(cwd, source, words, env, io)
+    var input: ?ObjectInput = null
+    if batch.by_text {
+        if env != null {
+            let made: ?CompileResult = try batch->text_object(source, words, env, cwd, out, io)
+            if made != null {
+                return made
+            }
+        }
+    } else {
+        input = batch.object_input(cwd, source, words, env, io)
+    }
     if input != null && batch.cache != null {
         let hit: ?CompiledObject!std::IoError = lookup(
             batch.cache,
@@ -820,6 +839,10 @@ fn trusted_driver(program: String, io: std::Io) bool {
         return false
     }
     let real: String = own resolved
+    if host::running_target().os == target::Os.Macos {
+        // Apple's, on the sealed system volume. They run the selected toolchain's Clang.
+        return ["/usr/bin/cc", "/usr/bin/clang", "/usr/bin/gcc"].contains(real)
+    }
     let clang: ?String!std::IoError = fs::realpath("/usr/bin/clang", io)
     let gcc: ?String!std::IoError = fs::realpath("/usr/bin/gcc", io)
     if (clang.error != null || clang != real) && (gcc.error != null || gcc != real) {
@@ -835,6 +858,7 @@ fn trusted_driver(program: String, io: std::Io) bool {
 
 // The primary is keyed by content; all other input paths are rechecked
 // against the observed reads and searches before an object can be pinned.
+// By text, `digest` covers every input instead (`text_objects.kova`).
 fn object_key(
     env: []String,
     words: []String,
@@ -854,12 +878,7 @@ fn object_key(
     var key = store::KeyBuilder.new(digest, "C object", "3")
     key->add([u8(generated)])
     key->add(real)
-    key->add(u64.to_little_endian(stamp.inode))
-    key->add(u64.to_little_endian(stamp.size))
-    for t in [stamp.mtime, stamp.ctime] {
-        key->add(u64.to_little_endian(t.low))
-        key->add(i32.to_little_endian(t.high))
-    }
+    stamp.add_to(mut key)
     key->add(u64.to_little_endian(u64(env.len())))
     for entry in env {
         key->add(entry)
