@@ -9,7 +9,7 @@ compiler (`--llvm-oracle`) or from the tested one (`--own-llvm`). The latter che
 what the two back ends do separately: instruction selection, register allocation and
 encoding. Both share one checker, one Core lowering and one optimiser, so a fault there
 gives two equal, wrong answers. Only results that no compiler supplied can show it: the
-casebooks (core_casebook.py), the computed programs (core_computed.py) and the results
+casebooks (core_casebook.py), the computed programs (core_computed.py, core_programs.py) and the results
 that a section or a fixture itself states.
 """
 import argparse
@@ -35,6 +35,7 @@ from typing import Callable
 
 import core_casebook
 import core_computed
+import core_programs
 from kova_output import comparable_test_output, diagnostic_codes, summary, test_counts, test_report, without_package_banner
 from no_core_dumps import no_core_dumps
 from source_layout import program_name, source_target
@@ -1331,45 +1332,75 @@ def written_images(check, verdicts, heap_cases=()):
 
 
 def computed_programs(check, section):
-    """Programs whose every result core_computed.py worked out from the language's rules, not from a compiler.
+    """Programs whose every result Python worked out from the language's rules, not from a compiler.
 
     Each runs as development and release code, from both back ends. The first also runs with one operation changed,
     which must be refused: a check that accepts anything is no check."""
-    for make in core_computed.SECTIONS[section]:
+    for make in {**core_computed.SECTIONS, **core_programs.SECTIONS}[section]:
         program = make()
         root = check.out / 'computed' / program.name
 
-        def built(name, source, command, flags, *, llvm=False):
+        def built(name, source, flags, *, llvm=False):
+            """Builds the program, or runs it if it is tests. Returns how to launch it."""
             path = root / name
             path.mkdir(parents=True)
-            (path / 'main.kova').write_text(source)
-            if llvm:
-                made = oracle(check.kova, path, path / 'main.kova', check.env, flags=flags)
+            if program.files:
+                target, main = path / 'package', path / 'package' / program.files[0][0]
             else:
-                made = run_kova([check.kova, command, *flags, path / 'main.kova'], cwd=path, env=check.env,
+                target = main = path / ('main.test.kova' if program.tests else 'main.kova')
+            for file, text in ((main, source), *((target / name, text) for name, text in program.files[1:])):
+                file.parent.mkdir(parents=True, exist_ok=True)
+                file.write_text(text)
+            before = set(check.report.iterdir())
+            if llvm:
+                made = oracle(check.kova, path, target, check.env, flags=flags, tests=program.tests)
+            else:
+                made = run_kova([check.kova, 'test' if program.tests else 'build', *flags, target], cwd=path, env=check.env,
                                 capture_output=True, timeout=60)
             # A note or warning, or a file the formatter rewrote, would mean the program isn't the one computed.
-            assert outcome(made) == (0, b'main\n', b''), (program.name, name, made)
-            assert (path / 'main.kova').read_text() == source, (program.name, name)
-            return path / 'main'
+            assert main.read_text() == source, (program.name, name)
+            if program.tests:
+                return made
+            products = [f'lib{program.name}.a', f'lib{program.name}.so', f'{program.name}.h'] if program.host else \
+                [fixture_program(target) if program.files else 'main']
+            assert outcome(made) == (0, ''.join(f'{file}\n' for file in products).encode(), b''), (program.name, name, made)
+            if program.reached is not None and not llvm:
+                record, = set(check.report.iterdir()) - before
+                core_computed.verify_reached(program, [e['key'] for e in json.loads(record.read_bytes())['reached']])
+            if not program.host:
+                return path / products[0]
+            (path / 'host.c').write_text(program.host)
+            sanitize = ['-fsanitize=address'] if '--sanitize' in flags else []
+            cc = run_command(['clang' if sanitize else 'cc', *sanitize, '-std=c11', '-Wall', '-Wextra', '-Werror', '-I.', 'host.c',
+                              products[0], '-pthread', '-lm', '-o', 'host'], cwd=path, env=check.env, capture_output=True, timeout=30)
+            assert outcome(cc) == (0, b'', b''), cc
+            return path / 'host'
 
-        def verify(artifact, launches):
-            for launch in launches:
-                ran = run_command([artifact], cwd=artifact.parent, input=launch.stdin, capture_output=True, timeout=30)
-                core_computed.verify(program, launch, *outcome(ran))
+        def verify(artifact, tier, llvm=False):
+            for launch in program.launches:
+                if program.tests:
+                    result = test_outcome(artifact)
+                else:
+                    result = outcome(run_command([artifact, *launch.args], cwd=artifact.parent, env=program_env(check.env),
+                                                 input=launch.stdin, capture_output=True, timeout=30))
+                core_computed.verify(program, launch, *result, tier=tier, llvm=llvm)
 
         for tier, flags in (('dev', []), ('release', ['--release'])):
-            verify(built(f'{tier}-heap', program.source, 'build', [*flags, '--internal-checked-heap']), program.launches)
-            verify(built(tier, program.source, 'build', flags), program.launches)
-            verify(built(f'{tier}-llvm', program.source, None, flags, llvm=True), program.launches)
-        faulty = built('faulty', program.faulty(), 'build', [])
+            for flag in program.flags:
+                verify(built(f'{tier}{flag[1:]}', program.source, [*flags, *filter(None, [flag])]), tier)
+            verify(built(f'{tier}-llvm', program.source, [*flags, *filter(None, [flag])], llvm=True), tier, llvm=True)
         try:
-            verify(faulty, program.launches)
-        except AssertionError as refusal:
+            verify(built('faulty', program.faulty(), [*filter(None, [flag])]), 'dev')
+        except core_computed.Refusal as refusal:
             print(f'core: computed {program.name}: a changed operation is refused ({str(refusal)[:200]})')
         else:
             raise AssertionError(f'{program.name}: the wrong program passed')
         print(core_casebook.computed_receipt(section, program), flush=True)
+
+
+def program_env(env):
+    """What a computed program sees: none of the compiler's settings, and sanitizers as their defaults have them."""
+    return {k: v for k, v in env.items() if not k.startswith(('KOVA_', 'ASAN_', 'UBSAN_', 'LSAN_'))}
 
 
 def scale(check):
@@ -1538,6 +1569,7 @@ def c_calls(check):
     c_fault_site(kova, out, env, report)
     c_stack_boundaries(kova, out, env, report, llvm_build)
     c_link_output_name(kova, out, env, llvm_build)
+    computed_programs(check, 'c-calls')
 
 
 def c_hosts(check):
@@ -1568,6 +1600,7 @@ def c_hosts(check):
                 assert cc.returncode == 0, cc.stderr
                 ran = short(host)
                 assert ran == (0, b'', []), (tier, link, ran)
+    computed_programs(check, 'c-hosts')
 
 
 def places(check):
@@ -1711,6 +1744,7 @@ def entries(check):
             assert (ran.returncode, ran.stdout) == (1, None) and error_stderr(
                 ran.stderr, b'no space left on the device\n', 'dev'), (executable, ran)
         print(f'core: return try with unit success: {flag}, success and failure agree with LLVM')
+    computed_programs(check, 'entries')
 
 
 def io_traces(check):
@@ -1719,18 +1753,20 @@ def io_traces(check):
     file_and_clock(kova, out, env, report)
     hosted_traces(kova, out, env, report, test_agreement)
     task_panic_sites(kova, out, env, report)
-    # Development traces: whole stderr of a written panic and of hosted test failures agree with LLVM.
+    # Development traces: whole stderr of a written panic and of hosted test failures match their snapshots and LLVM's image.
     made, r, artifact = build('trace', 'dev')
     assert made.returncode == 0, (made, r)
     ran = run_command([artifact], cwd=artifact.parent, capture_output=True, timeout=15)
     agree(fixture('trace'), artifact)
-    assert b'  in chain ' in ran.stderr, ran
+    assert outcome(ran) == (-signal.SIGABRT, b'', core_casebook.panics(fixture('trace'), 'dev')[0]), ran
     for case in ('native/scalar_trace', 'native/scalar_expect'):
         copy = out / ('trace-' + case.replace('/', '-'))
         shutil.copytree(ROOT / 'tests/cases' / case, copy)
         tested = run_kova([kova, 'test', '--internal-checked-heap', '.'], cwd=copy, env=env, capture_output=True, timeout=60)
         test_agreement(copy, copy.with_name(copy.name + '-llvm'), tested, ['--internal-checked-heap'])
-        assert b'  in ' in tested.stdout, (case, tested)
+        stdout, _, status = (copy / 'expected.txt').read_bytes().split(b'\ntest: dev\n')[1].partition(b'exit: ')
+        assert b'  in ' in stdout and test_outcome(tested) == (int(status.split()[0]), comparable_test_output(stdout), b''), (case, tested)
+    computed_programs(check, 'io-traces')
 
 
 def layout(check):
@@ -1839,6 +1875,7 @@ def numeric_images(check):
 def asan_lifetimes(check):
     kova, out, env, execute = check.kova, check.out, check.env, check.execute
     lifetimes(kova, out, env, execute)
+    computed_programs(check, 'asan-lifetimes')
 
 
 TEXT_TESTS = (('tests/cases/control-flow/match_string_lengths', 3),)
@@ -1848,6 +1885,7 @@ def text_images(check):
     kova, out, env, report = check.kova, check.out, check.env, check.report
     byte_text(kova, out, env, report)
     test_images(check, TEXT_TESTS)
+    computed_programs(check, 'text')
 
 
 def bulk_memory(check):
@@ -1863,6 +1901,7 @@ def bulk_memory(check):
             for name, suffix in (('memmove', 'p0.p0.i64'), ('memset', 'p0.i64')):
                 assert f'call void @llvm.{name}.{suffix}(' in ir, f'expected a fixed-size {name} intrinsic'
         assert outcome(check.execute(path / fixture_program(source))) == (0, b'', b'')
+    computed_programs(check, 'bulk-memory')
 
 
 def scalar_images(check):
@@ -1887,6 +1926,7 @@ def discovery(check):
     discovery_clone(kova, out, env, report)
     discovery_owned_operands(kova, out, env, report, llvm_build, execute)
     discovery_witness(kova, out, env, report)
+    computed_programs(check, 'discovery')
 
 
 def boxed_json_drop(kova, out, env, test_agreement):
@@ -2463,6 +2503,7 @@ C_ABI_SOURCES = ('src/core/abi.zig', 'src/core/abi', 'src/core/foreign.zig', 'sr
 
 # What a computed program or a section's casebook comes from.
 COMPUTED_SOURCES = ('tools/core_casebook.py', 'tools/core_computed.py')
+PROGRAM_SOURCES = (*COMPUTED_SOURCES, 'tools/core_programs.py')
 
 # Put the longer sections first so they overlap when running the whole suite.
 SECTIONS = {
@@ -2491,10 +2532,10 @@ SECTIONS = {
                                  'c_stack_args', 'c_null_pointer', 'c_record_args', 'c_record_splits', 'c_record_args16',
                                  'c_mixed_args', 'c_record_align16', 'c_record_overaligned', 'c_record_entries',
                                  'c_record_realigned_entries', 'c_record_x87', 'c_stack_entries'),
-                       paths=C_ABI_SOURCES),
+                       paths=(*PROGRAM_SOURCES, *C_ABI_SOURCES)),
     'c-hosts': section(c_hosts, cases=('c-abi/c_library_scoped_threads',),
                        fixtures=('c_boundary', 'c_entries', C_HANDLES[0], C_OVERALIGNED_HANDLES[0], 'c_stack_args', 'c_heap_owner'),
-                       paths=C_ABI_SOURCES),
+                       paths=(*PROGRAM_SOURCES, *C_ABI_SOURCES)),
     'places': section(places_section, paths=COMPUTED_SOURCES, hosted=PLACE_TESTS,
                       cases=('memory/read_view_disjoint_fields', 'tooling/cleanup', 'memory/borrows',
                              'memory/narrowed_list_borrows', 'memory/borrowed_through_names'),
@@ -2513,12 +2554,12 @@ SECTIONS = {
                           fixtures=('route_link_error', 'cleanup_unresolved', 'partial_large_record', 'own_param_early_return',
                                     'owner_entry_and_reentry', 'map_duplicate_key', 'set_duplicate_item', 'pass_group_error',
                                     'pass_mixed_errors', 'owned_projection')),
-    'entries': section(entries, native=('dev_core_return_try_unit', 'dev_core_numeric'),
+    'entries': section(entries, paths=PROGRAM_SOURCES, native=('dev_core_return_try_unit', 'dev_core_numeric'),
                        cases=('effects/dev_core_startup_args', 'effects/dev_core_main_owned_error',
                               'effects/dev_core_main_error_literal', 'effects/dev_core_io_test_root',
                               'effects/dev_core_written_test_image', 'effects/process_self', 'effects/dev_core_sim_test_root',
                               'c-abi/c_sources_std', 'c-abi/c_test_constructor_export', 'strings/dev_core_byte_text')),
-    'io-traces': section(io_traces, native=('dev_core_trace', 'scalar_trace', 'scalar_expect'),
+    'io-traces': section(io_traces, paths=PROGRAM_SOURCES, native=('dev_core_trace', 'scalar_trace', 'scalar_expect'),
                          cases=('control-flow/iterators_plain_captures', 'tooling/dev_trace', 'tooling/dev_table_cleanup_trace',
                                 'http/http_panic_site_task', 'effects/dev_core_file_read', 'effects/dev_core_walk',
                                 'effects/dev_core_clock_bindings', 'effects/dev_core_sim_test_root',
@@ -2529,9 +2570,9 @@ SECTIONS = {
                                 'wide_layout', 'wide_frame', 'object_arguments')),
     'numeric': section(numeric_section, paths=COMPUTED_SOURCES, hosted=NUMERIC_TESTS,
                        native=('dev_core_numeric', 'dev_core_numeric_bad_conversion', 'dev_core_numeric_bad_division')),
-    'asan-lifetimes': section(asan_lifetimes, fixtures=('asan_lifetime',)),
-    'bulk-memory': section(bulk_memory, fixtures=('large_array',), paths=('src/core/llvm.zig',)),
-    'text': section(text_images, paths=('bench/sort/kova',), hosted=TEXT_TESTS,
+    'asan-lifetimes': section(asan_lifetimes, paths=PROGRAM_SOURCES, fixtures=('asan_lifetime',)),
+    'bulk-memory': section(bulk_memory, fixtures=('large_array',), paths=(*PROGRAM_SOURCES, 'src/core/llvm.zig')),
+    'text': section(text_images, paths=(*PROGRAM_SOURCES, 'bench/sort/kova'), hosted=TEXT_TESTS,
                     cases=('strings/dev_core_byte_text', 'effects/fs_walk', 'strings/dev_core_numeric_text',
                            'strings/dev_core_byte_bounds', 'strings/dev_core_text_range'),
                     fixtures=('octal_text', 'compared_optional_record', 'compared_owner', 'byte_text_temporary', 'byte_text_owned_interp',
@@ -2539,7 +2580,7 @@ SECTIONS = {
                               'compared_owner_lifetime', 'optional_format', 'optional_format_nested', 'owned_array_items',
                               'owned_array_item_failures', 'byte_text_view_argument', 'inline_view_argument', 'empty_array_bounds')),
     'scalar': section(scalar_section, paths=COMPUTED_SOURCES, native=tuple(f'dev_core_{case}' for case in SCALAR_VERDICTS)),
-    'discovery': section(discovery, fixtures=('discovery_through_gaps', 'discovery_callback_endian', 'discovery_clone',
+    'discovery': section(discovery, paths=PROGRAM_SOURCES, fixtures=('discovery_through_gaps', 'discovery_callback_endian', 'discovery_clone',
                                               'discovery_clone_temporary', 'discovery_dynamic_format', 'discovery_derived_equality',
                                               'discovery_iterator_signature', 'discovery_witness')),
 }

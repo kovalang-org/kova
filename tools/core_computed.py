@@ -6,7 +6,7 @@ compiler. So a wrong checker, Core lowering or optimiser shows even where both o
 """
 import copy
 import ctypes
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from fractions import Fraction
 import hashlib
 import itertools
@@ -16,6 +16,8 @@ import re
 import signal
 import struct
 
+from kova_output import comparable_test_output
+
 
 @dataclass(frozen=True)
 class Launch:
@@ -23,6 +25,11 @@ class Launch:
     stdout: bytes = b''
     panic: str = ''  # The first line of stderr, without `panic: `. A panic ends the program with SIGABRT.
     labels: tuple[str, ...] = ()  # What each line of stdout computes, to name a wrong one.
+    args: tuple[str, ...] = ()
+    status: int = 0
+    stderr: bytes = b''
+    trace: bytes | None = None  # What a development build adds to stderr: a panic's frames or an error's route.
+    fault: str = ''  # The error the address sanitizer must stop at, and its access: `CLASS READ of size 8`.
 
 
 @dataclass(frozen=True)
@@ -31,6 +38,11 @@ class Program:
     source: str
     launches: tuple[Launch, ...]
     edit: tuple[str, str]  # An edit after which the program computes something else: what the check must reject.
+    files: tuple[tuple[str, str], ...] = ()  # The rest of a package whose src/main.kova, or library, is `source`.
+    host: str = ''  # The C program that a library is linked into and run from.
+    flags: tuple[str, ...] = ('--internal-checked-heap', '')  # The native products; the last one's LLVM twin runs too.
+    reached: frozenset[str] | None = None  # The functions, among those named `node…`, that the entries reach.
+    tests: bool = False  # A test file: one launch, whose stdout is the runner's report.
 
     def faulty(self):
         old, new = self.edit
@@ -40,7 +52,10 @@ class Program:
 
     def digest(self):
         """Pins the source, the operands and the expected results together."""
-        text = repr((self.source, self.edit, [(x.stdin, x.stdout, x.panic) for x in self.launches]))
+        rest = (self.files, self.host, self.flags, self.tests, sorted(self.reached or ()),
+                [(x.args, x.status, x.stderr, x.trace, x.fault) for x in self.launches])
+        plain = (((), '', ('--internal-checked-heap', ''), False, [], [((), 0, b'', None, '')] * len(self.launches)))
+        text = repr((self.source, self.edit, [(x.stdin, x.stdout, x.panic) for x in self.launches], *([rest] if rest != plain else [])))
         return hashlib.sha256(text.encode()).hexdigest()
 
 
@@ -1640,19 +1655,53 @@ SECTIONS = {
 }
 
 
-def verify(program, launch, status, stdout, stderr):
+# A development panic's frames come from a table of the native product's calls, which LLVM's code has no rows in.
+FRAMES = re.compile(rb'^ +(?:in [^\n]*|\xe2\x80\xa6 \d+ frames?(?: in std)?)\n', re.M)
+FAULT = re.compile(rb'ERROR: AddressSanitizer: ([a-z-]+) on address [^\n]+\n(READ|WRITE) of size (\d+) at ')
+
+
+class Refusal(AssertionError):
+    """A result that isn't the computed one."""
+
+
+def verify(program, launch, status, stdout, stderr, *, tier='dev', llvm=False):
     """Refuse any result but the computed one, and say which computation went wrong."""
+    if launch.fault:
+        found = FAULT.search(stderr)
+        got = b'%s %s of size %s' % found.groups() if found else stderr[:300]
+        if status == 0 or stdout != launch.stdout or got != launch.fault.encode():
+            raise Refusal(f'{program.name}: {launch.args}: expected {launch.fault}, got exit {status}: {stdout[:200]!r} {got!r}')
+        return
     if launch.panic:
         lines = stderr.decode(errors='replace').splitlines()
-        if status != -signal.SIGABRT or stdout or lines[:1] != ['panic: ' + launch.panic]:
-            raise AssertionError(f'{program.name}: {launch.stdin!r}: expected panic: {launch.panic}, '
+        if status != -signal.SIGABRT or stdout != launch.stdout or lines[:1] != ['panic: ' + launch.panic]:
+            raise Refusal(f'{program.name}: {launch.args or launch.stdin!r}: expected panic: {launch.panic}, '
                                  f'got exit {status}: {stdout[:200]!r} {lines[:3]}')
+        if launch.trace is not None:
+            wanted = f'panic: {launch.panic}\n'.encode() + (launch.trace if tier == 'dev' and not llvm else b'')
+            if (FRAMES.sub(b'', stderr) if llvm else stderr) != wanted:
+                raise Refusal(f'{program.name}: {launch.args}: expected the trace {wanted.decode()}got {stderr.decode()}')
         return
-    if (status, stderr) != (0, b''):
-        raise AssertionError(f'{program.name}: exit {status}: {stderr[:500]!r}')
+    if program.tests:  # The report holds the traces, as a development build prints them.
+        report = launch.stdout if tier == 'dev' else comparable_test_output(launch.stdout, error_traces=False)
+        launch = replace(launch, stdout=FRAMES.sub(b'', report) if tier != 'dev' or llvm else report)
+        stdout = FRAMES.sub(b'', stdout) if llvm else stdout
+    wanted = launch.stderr + (launch.trace or b'' if tier == 'dev' else b'')
+    if (status, stderr) != (launch.status, wanted):
+        raise Refusal(f'{program.name}: {launch.args}: expected exit {launch.status}: {wanted.decode()!r}, '
+                             f'got exit {status}: {stderr[:500]!r}')
     if stdout == launch.stdout:
         return
     wanted, got = (text.decode(errors='replace').splitlines() for text in (launch.stdout, stdout))
     wrong = [i for i, pair in enumerate(zip(wanted, got)) if pair[0] != pair[1]]
-    detail = f'{launch.labels[wrong[0]]}: expected {wanted[wrong[0]]}, got {got[wrong[0]]}' if wrong else 'every shared line agrees'
-    raise AssertionError(f'{program.name}: {len(wrong)} wrong of {len(wanted)} results ({len(got)} printed): {detail}')
+    label = launch.labels[wrong[0]] if wrong and wrong[0] < len(launch.labels) else f'line {wrong[0] + 1}' if wrong else ''
+    detail = f'{label}: expected {wanted[wrong[0]]}, got {got[wrong[0]]}' if wrong else 'every shared line agrees'
+    raise Refusal(f'{program.name}: {len(wrong)} wrong of {len(wanted)} results ({len(got)} printed): {detail}')
+
+
+def verify_reached(program, keys):
+    """A program holds code only for what its entry reaches (design/build.md "Compilation")."""
+    got = {name for key in keys for name in re.findall(r':(node\d\d)', key)}
+    if got != program.reached:
+        raise Refusal(f'{program.name}: reached {sorted(got - program.reached)} beyond the computed functions, '
+                             f'missed {sorted(program.reached - got)}')

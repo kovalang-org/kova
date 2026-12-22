@@ -170,8 +170,8 @@ ITERATION_DIGEST = '7011ac8220d2d89be893efd8d04c66d84e2586bd78b529872af27da6f273
 ITERATION_RECEIPT = f'core casebook: iteration source={ITERATION_DIGEST} commands=238 native+LLVM'
 
 
-# core_computed.py's programs: how many results and panics each checks, and a digest of its source, operands and
-# expected results. A change to a generator must be reviewed against the rules it cites, then pinned here.
+# The computed programs of core_computed.py and core_programs.py: how many results the first launch checks, how many
+# launches follow it (a panic, a fault or an exit status each), and a digest of the source, operands and expected results. A change to a generator must be reviewed against the rules it cites, then pinned here.
 COMPUTED = {
     'scalar': {
         'integers': (92746, 144, '00793504ab6c9b3a4490c2c71ea60d5d05ae9168f56b6e7ada3cd14d252da34a'),
@@ -191,19 +191,46 @@ COMPUTED = {
     'ownership': {
         'owners': (540, 0, 'ce119b6dfef26ee787d50bc7baa01ba60140564288ddfd55abf951ff1cf206f3'),
     },
+    'text': {
+        'strings': (4649, 7, '4049d7895242d005a52b9a801bb0fc3b7de6b8d54a8ad3ba63c0866f2615609d'),
+        'literals': (3352, 0, '00ea2870b4264e7465e664e73df725d4d0adeb694a2c43f4bc261fbf7aba2e89'),
+    },
+    'bulk-memory': {
+        'moves': (404, 0, '5cb30978215fe18fc5778ec52178274757431ab7d584ecb865ed26679d9e43dc'),
+    },
+    'asan-lifetimes': {
+        'lifetimes': (1, 75, 'fbabc35b2d59a180c2478b9827ffeeca3ba65bd289c562686d99fd34c5e70c44'),
+    },
+    'c-calls': {
+        'callees': (528, 0, 'a65091cf635dc33b0ab5af0795dbfac1f7f2fe50e282fabbb4c4b96e598157f9'),
+    },
+    'c-hosts': {
+        'exports': (432, 5, '75c64832bb4b25af405c35fb949bde92d4949d508c045d94a6dc76829e72362f'),
+    },
+    'entries': {
+        'routes': (14, 47, '4d8027dc7c958972253312db49693d88c079ade71aebfe4db0e29bf9fddfbbc0'),
+        'reports': (186, 0, 'c08f83be72c9819339489314daf4d3550253922b9bab6ebc7eef35cd9119c10d'),
+    },
+    'io-traces': {
+        'traces': (0, 35, 'fc13ba67fc25890d17eb153cf175336a7d486d14aec2d3cbe3d0192cb1842d22'),
+        'files': (1500, 0, '9be3b0d43f65a8b8fd84823ce85d9eb02009990b869137f2b098c52e8e1ae346'),
+    },
+    'discovery': {
+        'graph': (120, 0, 'aa8ce1223be561917ac5f717a63bb1b68a6bfdc253e295dbd7857a25ce5f665a'),
+    },
 }
 
 
 def computed_receipt(section, program):
-    results, panics, digest = COMPUTED[section][program.name]
-    if (len(program.launches[0].labels), len(program.launches) - 1, program.digest()) != (results, panics, digest):
+    results, launches, digest = COMPUTED[section][program.name]
+    if (len(program.launches[0].labels), len(program.launches) - 1, program.digest()) != (results, launches, digest):
         raise AssertionError(f'changed computed program {program.name}: {program.digest()}')
     return computed_line(section, program.name)
 
 
 def computed_line(section, name):
-    results, panics, digest = COMPUTED[section][name]
-    return f'core casebook: {section} computed {name}={digest} results={results} panics={panics} native+LLVM'
+    results, launches, digest = COMPUTED[section][name]
+    return f'core casebook: {section} computed {name}={digest} results={results} launches={launches} native+LLVM'
 
 
 def receipts():

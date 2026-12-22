@@ -16,6 +16,7 @@ from unittest.mock import Mock, patch
 import core_casebook as book
 import core_check
 import core_computed
+import core_programs
 
 
 class Sections(unittest.TestCase):
@@ -25,10 +26,10 @@ class Sections(unittest.TestCase):
         self.assertEqual(core_check.routed_sections(('bench/set/kova/src/main.kova',)), ('iteration', 'collections', *core_check.SMOKE))
         self.assertEqual(core_check.routed_sections(('bench/build_scale/gen.py',)), ('scale', *core_check.SMOKE))
         self.assertEqual(core_check.routed_sections(('tools/core_check.py',)), core_check.SMOKE)
-        self.assertEqual(core_check.routed_sections(('tools/core_casebook.py',)), ('scale', 'iteration', 'workloads', 'collections',
-                         'places', 'ownership', 'layout', 'numeric', 'scalar', *(s for s in core_check.SMOKE if s != 'scalar')))
-        computed = core_check.routed_sections(('tools/core_computed.py',))
-        self.assertLessEqual(core_computed.SECTIONS.keys(), set(computed))
+        self.assertEqual(set(core_check.routed_sections(('tools/core_casebook.py',))), {'scale', 'iteration', 'workloads', 'collections',
+                         *book.COMPUTED})
+        self.assertEqual(set(core_check.routed_sections(('tools/core_computed.py',))), set(book.COMPUTED))
+        self.assertEqual(set(core_check.routed_sections(('tools/core_programs.py',))), {*core_programs.SECTIONS, *core_check.SMOKE})
 
     def test_unregistered_core_route_paths_still_run_smoke(self):
         for path in ('tests/cases/native/dev_core_field_read/main.kova',
@@ -385,34 +386,71 @@ class CasebookTests(unittest.TestCase):
                     with self.assertRaises(AssertionError), book.expect(name, [action]):
                         book.observe(subprocess.CompletedProcess(action.argv, status, stdout, stderr), {'cwd': action.cwd})
 
-    def test_computed_programs_are_pinned_and_refuse_wrong_results(self):
-        self.assertEqual({s: {make().name for make in makers} for s, makers in core_computed.SECTIONS.items()},
-                         {s: set(programs) for s, programs in book.COMPUTED.items()})
-        for section, makers in core_computed.SECTIONS.items():
+    def computed(self):
+        for section, makers in {**core_computed.SECTIONS, **core_programs.SECTIONS}.items():
             for make in makers:
-                program = make()
-                with self.subTest(program=program.name):
-                    self.assertIn(book.computed_receipt(section, program), book.receipts())
-                    self.assertNotEqual(program.faulty(), program.source)
+                yield section, make()
+
+    def test_computed_programs_are_pinned(self):
+        self.assertFalse(core_computed.SECTIONS.keys() & core_programs.SECTIONS.keys())
+        found = {}
+        for section, program in self.computed():
+            found.setdefault(section, set()).add(program.name)
+            with self.subTest(program=program.name):
+                self.assertIn(book.computed_receipt(section, program), book.receipts())
+                self.assertNotEqual(program.faulty(), program.source)
+                first = replace(program.launches[0], stdout=b'?', args=('?',))
+                for changed in (dict(source=program.faulty()), dict(launches=(first, *program.launches[1:])), dict(host='int main;'),
+                                dict(reached=frozenset({'node99'})), dict(flags=('--release',)), dict(files=(('a', 'b'),))):
                     with self.assertRaisesRegex(AssertionError, 'changed computed program'):
-                        book.computed_receipt(section, replace(program, source=program.faulty()))
-                    first = program.launches[0]
-                    core_computed.verify(program, first, 0, first.stdout, b'')
-                    lines = first.stdout.splitlines(keepends=True)
-                    middle = len(lines) // 2
-                    changed = [*lines[:middle], b'?' + lines[middle], *lines[middle + 1:]]
-                    for status, stdout, stderr in ((0, b''.join(changed), b''), (0, b''.join(lines[:-1]), b''),
-                                                   (0, first.stdout + b'0\n', b''), (1, first.stdout, b''),
-                                                   (0, first.stdout, b'note\n')):
-                        with self.assertRaises(AssertionError):
-                            core_computed.verify(program, first, status, stdout, stderr)
-                    for launch in program.launches[1:]:
-                        message = f'panic: {launch.panic}\n'.encode()
-                        core_computed.verify(program, launch, -6, b'', message)
-                        for status, stdout, stderr in ((0, b'', b''), (-6, b'', b'panic: another check\n'), (-6, b'1\n', message),
-                                                       (1, b'', message)):
-                            with self.assertRaises(AssertionError):
-                                core_computed.verify(program, launch, status, stdout, stderr)
+                        book.computed_receipt(section, replace(program, **changed))
+        self.assertEqual(found, {s: set(programs) for s, programs in book.COMPUTED.items()})
+
+    def test_computed_programs_refuse_every_wrong_result(self):
+        for _, program in self.computed():
+            for launch in program.launches:
+                for tier, llvm in (('dev', False), ('dev', True), ('release', False), ('release', True)):
+                    with self.subTest(program=program.name, args=launch.args, tier=tier, llvm=llvm):
+                        self.refuses_wrong_results(program, launch, tier, llvm)
+
+    def refuses_wrong_results(self, program, launch, tier, llvm):
+        dev, traced = tier == 'dev', launch.trace or b''
+        status, stdout, stderr = launch.status, launch.stdout, launch.stderr + (traced if dev else b'')
+        if program.tests and not dev:
+            stdout = core_computed.FRAMES.sub(b'', core_check.comparable_test_output(stdout, error_traces=False))
+        if launch.panic:
+            status, stderr = -6, f'panic: {launch.panic}\n'.encode() + (traced if dev and not llvm else b'')
+        elif launch.fault:
+            access = launch.fault.split(' ', 1)
+            status, stderr = 1, f'==1==ERROR: AddressSanitizer: {access[0]} on address 0x1 at pc 0x2\n{access[1]} at 0x1\n'.encode()
+
+        def verify(*result):
+            core_computed.verify(program, launch, *result, tier=tier, llvm=llvm)
+
+        verify(status, stdout, stderr)  # The control.
+        wrong = [(status, stdout + b'0\n', stderr), (0 if status else 1, stdout, stderr)]
+        if not launch.fault:  # A sanitizer's report has addresses in it.
+            wrong.append((status, stdout, b'x' + stderr[1:] + b'?'))
+        if lines := stdout.splitlines(keepends=True):
+            middle = len(lines) // 2
+            wrong += [(status, b''.join([*lines[:middle], b'?' + lines[middle], *lines[middle + 1:]]), stderr),
+                      (status, b''.join(lines[:-1]), stderr)]
+        if launch.panic or launch.fault:
+            wrong.append((status, stdout, stderr.replace(b' ', b' another ', 1) if launch.panic else stderr.replace(b'size ', b'size 1')))
+        if traced and dev and not (launch.panic and llvm):  # One place of the route is another line's, or missing.
+            place, column = stderr.rstrip(b'\n').rsplit(b':', 1)
+            wrong += [(status, stdout, place + b'1:' + column + b'\n'), (status, stdout, stderr[:stderr.rstrip(b'\n').rindex(b'\n') + 1])]
+        for result in wrong:
+            with self.assertRaises(core_computed.Refusal):
+                verify(*result)
+
+    def test_computed_reach_must_be_exact(self):
+        program = next(p for _, p in self.computed() if p.reached is not None)
+        keys = [f'fn:main:{name}' for name in sorted(program.reached)]
+        core_computed.verify_reached(program, [*keys, 'fn:main:other'])
+        for wrong in (keys[1:], [*keys, 'fn:main:node98']):
+            with self.assertRaises(core_computed.Refusal):
+                core_computed.verify_reached(program, wrong)
 
 
 class CompilerOutputTests(unittest.TestCase):
