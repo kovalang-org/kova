@@ -89,11 +89,15 @@ enum ScanFrame {
         site: checked::OccId,
         out: bool,
     },
-    // A run copy's destination, after its source at `source`.
+    // A run copy's destination: the place, its bounds, then the source.
     CopyDestination {
         site: checked::OccId,
-        source: checked::OccId,
-        path: checked::Run<checked::PathStep>,
+        copy: checked::CopyRun,
+    },
+    CopySource {
+        site: checked::OccId,
+        source: checked::ExprId,
+        destination: checked::OccId,
     },
     // The steps of a run copy's path from `next`: their indices, and a gap
     // for an error arm.
@@ -102,7 +106,7 @@ enum ScanFrame {
         path: checked::Run<checked::PathStep>,
         next: u32,
     },
-    // After a run copy's place: both runs' items must be alike.
+    // After a run copy's source: both runs' items must be alike.
     CopyCheck {
         site: checked::OccId,
         source: checked::OccId,
@@ -872,15 +876,34 @@ fn (p: mut Plan)->walk(
             }
             ScanFrame.CopyDestination => {
                 let taken: Taken = try p.take(rows, s, mut c, checked::Role.Destination)
+                let copy: checked::CopyRun = frame.copy
                 p.work->push(
-                    ScanFrame.CopyCheck{
+                    ScanFrame.CopySource{
                         site: frame.site,
-                        source: frame.source,
+                        source: copy.src,
                         destination: taken.id,
                     },
                 )
+                let end: ?checked::ExprId = copy.end
+                if end != null {
+                    p.work->push(ScanFrame.Expr{ expr: end })
+                }
+                let start: ?checked::ExprId = copy.start
+                if start != null {
+                    p.work->push(ScanFrame.Expr{ expr: start })
+                }
                 p.work->push(ScanFrame.Finish{ occurrence: taken })
-                p.work->push(ScanFrame.CopySteps{ site: frame.site, path: frame.path, next: 0 })
+                p.work->push(ScanFrame.CopySteps{ site: frame.site, path: copy.path, next: 0 })
+            }
+            ScanFrame.CopySource => {
+                p.work->push(
+                    ScanFrame.CopyCheck{
+                        site: frame.site,
+                        source: checked::OccId{ index: c.next },
+                        destination: frame.destination,
+                    },
+                )
+                p.work->push(ScanFrame.Expr{ expr: frame.source })
             }
             ScanFrame.CopySteps => {
                 if frame.next < frame.path.count {
@@ -1085,10 +1108,10 @@ fn (p: mut Plan)->statement(
                 checked::BoundaryRole.Store,
                 false,
             )
-            // `=` works out the value before the place, as does an update
-            // of a place a call makes; `op=` reads the place first.
+            // The indices run before the value, but a call that makes the
+            // place runs after it, with all that follows it.
             let destination = ScanFrame.Destination{ bind: a.bind, path: a.path }
-            if op == null || a.bind != null {
+            if a.bind != null {
                 p.work->push(destination)
                 p.work->push(ScanFrame.Expr{ expr: a.value })
             } else {
@@ -1134,25 +1157,7 @@ fn (p: mut Plan)->statement(
             }
         }
         checked::Stmt.Block => p.work->push(ScanFrame.Block{ stmts: st.stmts })
-        checked::Stmt.CopyRun => {
-            let copy: checked::CopyRun = st.copy
-            let end: ?checked::ExprId = copy.end
-            if end != null {
-                p.work->push(ScanFrame.Expr{ expr: end })
-            }
-            let start: ?checked::ExprId = copy.start
-            if start != null {
-                p.work->push(ScanFrame.Expr{ expr: start })
-            }
-            p.work->push(
-                ScanFrame.CopyDestination{
-                    site: id,
-                    source: checked::OccId{ index: c.next },
-                    path: copy.path,
-                },
-            )
-            p.work->push(ScanFrame.Expr{ expr: copy.src })
-        }
+        checked::Stmt.CopyRun => p.work->push(ScanFrame.CopyDestination{ site: id, copy: st.copy })
         checked::Stmt.PtrWrite => p->push_pair(st.ptr, st.value)
         checked::Stmt.PtrFree => p.work->push(ScanFrame.Expr{ expr: st.ptr })
         checked::Stmt.PtrCopy => {

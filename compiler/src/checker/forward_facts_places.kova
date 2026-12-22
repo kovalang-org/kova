@@ -139,13 +139,13 @@ fn (p: ForwardProjection).publish(
 }
 
 // A field write has no object reads on the wire. Replace the field chain
-// with a single destination. For replacement, defer it until after the RHS.
-fn (s: mut Forward)->assignment_target_fact(b: BodyInput, t: checked::Type, rhs_first: bool) {
+// with a single destination, which holds the indices.
+fn (s: mut Forward)->assignment_target_fact(b: BodyInput, t: checked::Type, replaces: bool) {
     if !s.events.enabled || s.reason != 0 || s.pending != 0 {
         return
     }
     let replaceable: bool = b.fact_owner(t) || b.forward_is_slice(t.base())
-    if s.path == 0 || (!s->plain(b, t) && (!replaceable || !rhs_first)) {
+    if s.path == 0 || (!s->plain(b, t) && (!replaceable || !replaces)) {
         s->missing(1612)
         return
     }
@@ -155,9 +155,7 @@ fn (s: mut Forward)->assignment_target_fact(b: BodyInput, t: checked::Type, rhs_
         s->missing(1612)
         return
     }
-    if !rhs_first {
-        f->destination(f.current, t, local, s.steps)
-    }
+    f->destination(f.current, t, local, s.steps)
 }
 
 // A store and a writable argument both use the resolved path directly.
@@ -288,7 +286,7 @@ fn (f: mut ForwardEvents)->defer_indices(
         f.index_temps->push(ForwardIndexTemp{ mark: mark, site: d.site(site) })
         f.borrowed_temps->keep_first(last)
     }
-    // A failing subscript executes after the pending replacement owner
+    // A subscript of a bound result fails after the pending replacement owner
     // has acquired its home. Keep its exit with the deferred operands.
     for f.cleanup.len() != 0 {
         let last: usize = f.cleanup.len() - 1
@@ -472,7 +470,7 @@ fn (f: mut ForwardEvents)->finish_destination(
         f.components->push(part)
         f.index_parts->keep_first(last)
     }
-    // The index runs after the value, and its temporaries end before the value's.
+    // What an index lent ends with the statement, wherever the destination stands.
     for f.index_temps.len() != 0 && f.uses.len() > usize(target) {
         let last: usize = f.index_temps.len() - 1
         if f.index_temps[last].mark != f.indices.len() {
@@ -513,14 +511,9 @@ fn (f: mut ForwardEvents)->assignment(
     let end = u32(f.uses.len()) + 1
     // Owners crossing the bound call have already been acquired. Static
     // strings and null replace an owner without transferring a temporary.
-    let take: bool = (
-        owner
-        && (
-            (a.bind != null && f.uses[usize(site)].owner == ForwardOwner.Argument)
-            || (a.bind == null && f->taken(site, a.value))
-        )
-    )
+    let take: bool
     if a.bind != null {
+        take = owner && f.uses[usize(site)].owner == ForwardOwner.Argument
         // The bound destination follows the entire input, even for +=.
         input = site + 1
         target = f.after_input(input, a.value)
@@ -534,19 +527,6 @@ fn (f: mut ForwardEvents)->assignment(
         if take {
             f->commit_inputs(site, checked::PointRole.ExpressionFinish, 1)
         }
-    } else if a.op == null {
-        input = site + 1
-        if take && path.len() != 0 {
-            // The destination can fail after creation of the new owner.
-            // Protect it until the last subscript has been evaluated.
-            f->owner_home(input, true, checked::Extent.Expression)
-        }
-        target = u32(f.uses.len()) + 1
-        f->destination(site, a.type, a.local, path)
-        if take && path.len() != 0 {
-            f->commit_inputs(site, checked::PointRole.ExpressionFinish, 1)
-        }
-        f.uses[usize(site - 1)].end = u32(f.uses.len()) + 1
     } else {
         target = site + 1
         if usize(target) > f.uses.len() {
@@ -554,6 +534,9 @@ fn (f: mut ForwardEvents)->assignment(
         }
         let dest: ForwardUse = f.uses[usize(target - 1)]
         input = dest.end
+        if usize(input) > f.uses.len() {
+            return false
+        }
         match dest.edge {
             ForwardEdge.Destination => {
                 if dest.value.source != a.type {
@@ -562,6 +545,7 @@ fn (f: mut ForwardEvents)->assignment(
             }
             _ => return false
         }
+        take = owner && f->taken(input - 1, a.value)
     }
     if owner && a.path.count != 0 {
         f.uses[usize(target - 1)].edge = ForwardEdge.Destination{ projected: true, path: a.path }

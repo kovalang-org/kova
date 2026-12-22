@@ -76,7 +76,7 @@ test "count newlines" (sim: testing::World) {
 
 ## Spawn Rules
 
-A `spawn` line is checked as the plain call; arguments are evaluated on that line. Pass `io` explicitly to a function that does I/O, as in `try spawn collect(own reader, io)`; `taskgroup (io)` doesn't pass it for you.
+A `spawn` line is checked as the plain call; in `xs[i()] = spawn f(v())`, `i` and then `v` run on that line. Pass `io` explicitly to a function that does I/O, as in `try spawn collect(own reader, io)`; `taskgroup (io)` doesn't pass it for you.
 
 - The callee is a declared function or method called by name: a function value, anonymous function or `c::` function is `spawn-callee`; passing an anonymous function to the task is `spawn-anonymous`; a callee returning a view is `spawn-view`.
 - Plain data is copied in. Anything else the task borrows is declared outside the block and stays borrowed until the `}`: shared reads are fine, changing or moving it there is `borrowed-by-task`.

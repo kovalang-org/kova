@@ -527,8 +527,8 @@ def outs():
                 yield f'out: {" / ".join(statement.splitlines())} | {leave} | {around}', whole(frame.replace('{S}', statement).replace('LEAVE', leave).replace('@', taken))
 
 
-# A place that reads `ks`, `ms` or `r`, for two numbers, and a value that gives one of them away, changes or replaces it. The value is
-# evaluated first and the place after it, so what the place reads may be gone. Both checkers can be wrong here: only a run shows it.
+# A place that reads `ks`, `ms` or `r`, for two numbers, and a value that gives one of them away, changes or replaces it. The indexes
+# are evaluated before the value and the item is found after it, so its list may be gone. Both checkers can be wrong here: only a run shows it.
 RUNS = {
     'ms[ks[1]][0..<2]': 'ms ks', 'ms[ks[1]][1..]': 'ms ks', 'ms[1][ks[1]..<ks[1] + 2]': 'ms ks', 'ms[1][ks[0]..]': 'ms ks', 'ms[key(ks)][1..]': 'ms ks', 'ms[1][key(ks)..<2]': 'ms ks', 'ms[ks.len() - 1][1..]': 'ms ks',
     'xs[ks[1]..<2]': 'ks', 'xs[..]': '', 'fx[ks[0]..]': 'ks', 'fx[..<ks[0] + 1]': 'ks', 'r.data[r.at..]': 'r', 'r.data[r.keys[0]..]': 'r', 'r.data[r.keys[1]..<r.keys[0] + 1]': 'r', 'row_of(mut ms, ks[1])[1..]': 'ms ks',
@@ -699,10 +699,6 @@ def batch(job):
             return True
         if reference:
             split([n for n, (kind, _) in result.items() if kind == 'VALID, REFUSED'], faulty)
-            for n, (kind, said) in result.items():
-                # An index that reads what the value has given away is refused even where that is a number still in place.
-                if kind == 'VALID, REFUSED' and 'the right side runs first and gives' in said:
-                    result[n] = 'refused, right: a fault with the reference', ''
         valid = [n for n in valid if n not in result]
 
         def ran(part):

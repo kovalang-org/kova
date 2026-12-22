@@ -112,7 +112,7 @@ fn iterator_receiver(writable: bool, mode: checked::Mode) {
     testing::expect(arg.mode == mode && !arg.lends)
 }
 
-test "forward worker publication records the result before its destination" {
+test "forward worker publication records the destination before its result" {
     var f = ForwardEvents{ .. }
     f->reset(true)
     let result = checked::ExprId.of(3)
@@ -126,6 +126,7 @@ test "forward worker publication records the result before its destination" {
     }
     let local = checked::Local{ name: checked::EMPTY_TEXT, type: checked::BOOL, once: true, .. }
     let site: u32 = f->reserve()
+    f->destination(site, row.type, row.local, [])
     let input: u32 = f->reserve()
     f.uses[usize(input - 1)].expr = result
     f.uses[usize(input - 1)].value.source = row.type
@@ -133,10 +134,10 @@ test "forward worker publication records the result before its destination" {
     f->finish(site)
     testing::expect(f->assignment(site, row, false, local, []))
     testing::expect(f.uses.len() == 3 && f.uses[0].end == 4)
-    testing::expect(f.uses[1].expr == result && f.uses[1].value.source == checked::BOOL)
+    testing::expect(f.uses[2].expr == result && f.uses[2].value.source == checked::BOOL)
     let edge: ForwardEdge = f.uses[0].edge
     match edge {
-        ForwardEdge.Store => testing::expect(edge.target == 3 && edge.input == 2)
+        ForwardEdge.Store => testing::expect(edge.target == 2 && edge.input == 3)
         _ => testing::expect(false)
     }
 }
@@ -355,40 +356,6 @@ test "a list worker owns a record until invocation and a backing until completio
     }
 }
 
-test "a worker saves the entire reduction index before the join" {
-    var f = ForwardEvents{ .. }
-    let slot = checked::ExprId.of(1)
-    let result = checked::ExprId.of(2)
-    let read = checked::ExprId.of(3)
-    let edge = ForwardEdge.Store{ local: 0, take: false, target: 4, input: 8 }
-    // Spawn, call, store, destination, (i % 3), i, 3, result.
-    f.uses->push(ForwardUse{ parent: 0, end: 9, .. })
-    f.uses->push(ForwardUse{ parent: 1, end: 3, .. })
-    f.uses->push(ForwardUse{ edge: edge, parent: 1, end: 9, .. })
-    f.uses->push(ForwardUse{ parent: 3, end: 8, .. })
-    f.uses->push(ForwardUse{ parent: 4, end: 8, expr: slot, .. })
-    f.uses->push(ForwardUse{ parent: 5, end: 7, .. })
-    f.uses->push(ForwardUse{ parent: 5, end: 8, .. })
-    f.uses->push(ForwardUse{ parent: 3, end: 9, expr: result, .. })
-    let ix = checked::Index{
-        index: read,
-        of: checked::IndexOf.Array,
-        loc: checked::Loc{ file: checked::EMPTY_TEXT, line: 1, col: 1, .. },
-    }
-    f.projections->push(
-        ForwardProjection{
-            site: 4,
-            step: checked::Step.Item{ index: checked::OccId{ index: 5 } },
-            ..
-        },
-    )
-    testing::expect(f->saved_indices(1, [slot], [checked::PathStep.Item{ at: ix }]))
-    testing::expect(f.uses[4].expr == read && f.uses[4].end == 6)
-    testing::expect(f.uses[5].expr == result && f.uses[2].end == 7)
-    testing::expect(f.uses[6].expr == slot && f.uses[6].parent == 1 && f.uses[6].end == 10)
-    testing::expect(f.uses[7].parent == 7 && f.uses[8].parent == 7)
-}
-
 test "a worker receives only outer formals and only declared function values" {
     var s = Forward{ out: checked::Bodies.new(), spawn_depth: 1, depth: 2, .. }
     s->emit(checked::BOOL, checked::ExprKind.Local{ local: 0 })
@@ -473,61 +440,6 @@ test "a live taskgroup blocks suspension before the yielded value is fitted" {
 }
 
 // With `field`, the list is a field: that step has no use of its own.
-fn indexed_push(field: bool) {
-    var f = ForwardEvents{ .. }
-    let slot = checked::ExprId.of(1)
-    let result = checked::ExprId.of(2)
-    let read = checked::ExprId.of(3)
-    // Spawn, worker, statement, push, receiver, index, result.
-    f.uses->push(ForwardUse{ parent: 0, end: 8, .. })
-    f.uses->push(ForwardUse{ parent: 1, end: 3, .. })
-    f.uses->push(ForwardUse{ parent: 1, end: 8, .. })
-    let call = ForwardEdge.Call{ first: 0, count: 2 }
-    f.uses->push(ForwardUse{ edge: call, parent: 3, end: 8, .. })
-    f.uses->push(ForwardUse{ parent: 4, end: 7, .. })
-    f.uses->push(ForwardUse{ parent: 5, end: 7, expr: slot, .. })
-    f.uses->push(ForwardUse{ parent: 4, end: 8, expr: result, .. })
-    for input in [u32(5), u32(7)] {
-        f.arguments->push(
-            ForwardArgument{
-                input: input,
-                mode: checked::Mode.Value,
-                materialize: false,
-                pending: false,
-                copied_at_turn: false,
-                lends: false,
-                ..
-            },
-        )
-    }
-    let ix = checked::Index{
-        index: read,
-        of: checked::IndexOf.Array,
-        loc: checked::Loc{ file: checked::EMPTY_TEXT, line: 1, col: 1, .. },
-    }
-    f.projections->push(
-        ForwardProjection{
-            site: 5,
-            step: checked::Step.Item{ index: checked::OccId{ index: 6 } },
-            ..
-        },
-    )
-    var steps = List<checked::PathStep>.new()
-    if field {
-        steps->push(checked::PathStep.Field{ field: 0 })
-    }
-    steps->push(checked::PathStep.Item{ at: ix })
-    testing::expect(f->saved_indices(1, [slot], steps))
-    testing::expect(f.uses[5].expr == read && f.uses[6].expr == result)
-    testing::expect(f.uses[7].expr == slot && f.uses[7].parent == 1)
-    testing::expect(f.uses[3].end == 8 && f.uses[0].end == 9)
-}
-
-test "an indexed push keeps the result after the receiver and the index at spawn" {
-    indexed_push(false)
-    indexed_push(true)
-}
-
 test "a worker can retain a repeated view only through a stable backing" {
     var s = Forward{ out: checked::Bodies.new(), .. }
     s.locals->push(
@@ -598,140 +510,6 @@ test "a worker retains its private owner through invocation and drops it on comp
     testing::expect(
         actions[0].target == actions[2].target && actions[1].target == actions[3].target,
     )
-}
-
-test "a saved try index can fail before pending worker operands are retired" {
-    var f = ForwardEvents{ .. }
-    let slot = checked::ExprId.of(1)
-    let read = checked::ExprId.of(2)
-    let edge = ForwardEdge.Store{ local: 0, take: false, target: 5, input: 4 }
-    // Spawn, worker call, store, result, destination, try, index call.
-    f.uses->push(ForwardUse{ parent: 0, end: 8, .. })
-    f.uses->push(ForwardUse{ parent: 1, end: 3, .. })
-    f.uses->push(ForwardUse{ edge: edge, parent: 1, end: 8, .. })
-    f.uses->push(ForwardUse{ parent: 3, end: 5, .. })
-    f.uses->push(ForwardUse{ parent: 3, end: 8, .. })
-    f.uses->push(ForwardUse{ parent: 5, end: 8, expr: slot, .. })
-    f.uses->push(ForwardUse{ parent: 6, end: 8, .. })
-    f.cleanup->push(ForwardDebt{ site: 2, role: checked::PointRole.CallInvoke, retire: 2, .. })
-    f.cleanup->push(ForwardDebt{ site: 6, role: checked::PointRole.FailedTry, .. })
-    let ix = checked::Index{
-        index: read,
-        of: checked::IndexOf.Array,
-        loc: checked::Loc{ file: checked::EMPTY_TEXT, line: 1, col: 1, .. },
-    }
-    f.projections->push(
-        ForwardProjection{
-            site: 5,
-            step: checked::Step.Item{ index: checked::OccId{ index: 6 } },
-            ..
-        },
-    )
-    testing::expect(f->saved_indices(1, [slot], [checked::PathStep.Item{ at: ix }]))
-    testing::expect(f.uses[6].expr == slot && f.uses[6].parent == 1)
-    testing::expect(f.cleanup[0].site == 7 && f.cleanup[0].role == checked::PointRole.FailedTry)
-    testing::expect(f.cleanup[1].site == 2 && f.cleanup[1].retire == 2)
-}
-
-test "a saved index fails after the points of its assignment, with no result left to drop" {
-    var f = ForwardEvents{ .. }
-    let edge = ForwardEdge.Store{ local: 0, take: true, target: 5, input: 4 }
-    // Spawn, worker call, store, result, destination, index.
-    for row in [_][2]u32([[0, 7], [1, 3], [1, 7], [3, 5], [3, 7], [5, 7]]) {
-        f.uses->push(ForwardUse{ parent: row[0], end: row[1], .. })
-    }
-    let slot = checked::ExprId.of(1)
-    f.uses[2].edge = edge
-    f.uses[5].expr = slot
-    f.cleanup->push(ForwardDebt{ site: 4, role: checked::PointRole.Acquisition, owner: true, .. })
-    f.cleanup->push(ForwardDebt{ site: 3, role: checked::PointRole.BeforeReplace, .. })
-    f.cleanup->push(ForwardDebt{ site: 6, role: checked::PointRole.FailedTry, .. })
-    f.projections->push(
-        ForwardProjection{
-            site: 5,
-            step: checked::Step.Item{ index: checked::OccId{ index: 6 } },
-            ..
-        },
-    )
-    let ix = checked::Index{
-        index: checked::ExprId.of(2),
-        of: checked::IndexOf.Array,
-        loc: checked::Loc{ file: checked::EMPTY_TEXT, line: 1, col: 1, .. },
-    }
-    testing::expect(f->saved_indices(1, [slot], [checked::PathStep.Item{ at: ix }]))
-    testing::expect(f.cleanup[2].role == checked::PointRole.FailedTry && f.cleanup[2].site == 7)
-    testing::expect(f.cleanup[1].role == checked::PointRole.BeforeReplace)
-}
-
-test "saved indices of a longer place keep their rows and their places" {
-    // `boxes[i % 2].items[n].count += spawn …`: spawn, call, store,
-    // destination, `%` and its two operands, the second index, result.
-    var f = ForwardEvents{ .. }
-    let first = checked::ExprId.of(1)
-    let second = checked::ExprId.of(2)
-    let edge = ForwardEdge.Store{ local: 0, take: false, target: 4, input: 9 }
-    let rows: [_][2]u32 = [
-        [0, 10],
-        [1, 3],
-        [1, 10],
-        [3, 9],
-        [4, 8],
-        [5, 7],
-        [5, 8],
-        [4, 9],
-        [3, 10],
-    ]
-    for row in rows {
-        f.uses->push(ForwardUse{ parent: row[0], end: row[1], .. })
-    }
-    f.uses[2].edge = edge
-    f.uses[4].expr = first
-    f.uses[7].expr = second
-    f.uses[7].edge = ForwardEdge.Projected
-    // The second index is a field, and each step of the destination a place.
-    let field = checked::Step.Field{ field: 0 }
-    let items: [_]checked::Step = [
-        checked::Step.Item{ index: checked::OccId{ index: 5 } },
-        field,
-        checked::Step.Item{ index: checked::OccId{ index: 8 } },
-        field,
-    ]
-    f.projections->push(ForwardProjection{ site: 8, step: field, .. })
-    for i, step in items {
-        f.projections->push(
-            ForwardProjection{
-                site: 4,
-                step: step,
-                target: checked::PlaceId{ index: u32(i) },
-                previous: i != 0,
-                ..
-            },
-        )
-    }
-    f.uses[3].value.place.index = 4
-    let ix = checked::Index{
-        index: checked::ExprId.of(3),
-        of: checked::IndexOf.Array,
-        loc: checked::Loc{ file: checked::EMPTY_TEXT, line: 1, col: 1, .. },
-    }
-    let name = checked::PathStep.Field{ field: 0 }
-    let at = checked::PathStep.Item{ at: ix }
-    testing::expect(f->saved_indices(1, [first, second], [at, name, at, name]))
-    // Two slot reads, the result, and then the operands under the `spawn`.
-    testing::expect(f.uses.len() == 11 && f.uses[0].end == 12)
-    testing::expect(f.uses[3].end == 7 && f.uses[4].parent == 4 && f.uses[5].parent == 4)
-    testing::expect(f.uses[6].parent == 3 && f.uses[2].end == 8)
-    testing::expect(f.uses[7].expr == first && f.uses[7].parent == 1 && f.uses[8].parent == 8)
-    testing::expect(f.uses[10].expr == second && f.uses[10].parent == 1)
-    testing::expect(f.uses[3].value.place.index == 3 && f.uses[10].value.place.index == 4)
-    for i, slot in [_]u32([5, 6]) {
-        let step: ?checked::Step = f.projections[i * 2].step
-        match step {
-            checked::Step.Item => testing::expect(step.index.index == slot)
-            null, _ => testing::expect(false)
-        }
-    }
-    testing::expect(f.projections[4].site == 11)
 }
 
 test "a reconstructed channel takes each end from its own original pair" {

@@ -43,9 +43,8 @@ enum PointerMemory {
         op: RawMemory,
     },
     CopySource {
-        site: checked::OccId,
+        bounds: CopyBounds,
         source: checked::OccId,
-        copy: checked::CopyRun,
     },
     Bounds {
         bounds: CopyBounds,
@@ -142,11 +141,11 @@ fn (w: mut BodyLowering)->pointer_memory_next(
         PointerMemory.Raw => turn = pending.op
         PointerMemory.CopySource => {
             let source: ProjectedRun = try w->run_of(m, body, plan, pending.source, value)
-            try w->copy_run(m, body, mut cursor, plan, pending.site, pending.copy, source)
+            try w->finish_copy(m, body, plan, pending.bounds, source)
             return null
         }
         PointerMemory.Bounds => {
-            try w->copy_bounds(m.bodies, plan, pending.bounds, try w->lane_of(WORD, value))
+            w->copy_bounds(pending.bounds, cursor, try w->lane_of(WORD, value))
             return null
         }
     }
@@ -491,43 +490,34 @@ fn (w: mut BodyLowering)->copy_run(
     plan: BodyPlan,
     site: checked::OccId,
     copy: checked::CopyRun,
-    source: ProjectedRun,
 ) !LowerFault {
     let dest: checked::OccId = try cursor->take(m.bodies, body, checked::Role.Destination)
     let fact: checked::ValueRow = try value_of(m.bodies, body, dest)
     let root: StoreRoot = try w->write_path(m, body, plan, fact.place, copy.path)
     let turn = StoreTurn{
         site: site,
-        action: StoreAction.Copy{ copy: copy, source: source },
+        action: StoreAction.Copy{ copy: copy },
         destination: dest,
         root: root,
-        location: try w->write_root(root),
         input: null,
         path: w.path.clone(),
         ..
     }
+    w.store_indices->clear()
     try w->store_turn(m, body, mut cursor, plan, own turn, null)
 }
 
 struct CopyBounds {
     copy: checked::CopyRun,
-    source: ProjectedRun,
-    layout: RunLayout,
-    base: ValueId,
+    dest: checked::OccId,
     start: ?ValueId = null,
+    end: ?ValueId = null,
 }
 
-// Bounds may replace the destination descriptor. Read it from the saved
-// place only after both expressions have run.
-fn (w: mut BodyLowering)->copy_bounds(
-    b: checked::Bodies,
-    plan: BodyPlan,
-    turn: CopyBounds,
-    value: ?ValueId,
-) !LowerFault {
+// The bounds follow the indices of the place, and the source follows them.
+fn (w: mut BodyLowering)->copy_bounds(turn: CopyBounds, cursor: Cursor, value: ?ValueId) {
     var next: CopyBounds = turn
     let copy: checked::CopyRun = turn.copy
-    var end: ?ValueId = null
     if copy.start != null && turn.start == null {
         if value == null {
             w.frames->push(LowerFrame.PointerMemory{ turn: PointerMemory.Bounds{ bounds: turn } })
@@ -536,31 +526,60 @@ fn (w: mut BodyLowering)->copy_bounds(
         }
         next.start = value
     } else {
-        end = value
+        next.end = value
     }
-    if copy.end != null && end == null {
+    if copy.end != null && next.end == null {
         w.frames->push(LowerFrame.PointerMemory{ turn: PointerMemory.Bounds{ bounds: next } })
         w.frames->push(LowerFrame.Expr{ expr: copy.end, place: false })
         return
     }
-    if turn.layout.inline_count != null {
-        w.graph->expose(turn.base)
+    let source = checked::OccId{ index: cursor.next }
+    w.frames->push(
+        LowerFrame.PointerMemory{ turn: PointerMemory.CopySource{ bounds: next, source: source } },
+    )
+    w.frames->push(LowerFrame.Expr{ expr: copy.src, place: false })
+}
+
+// The source may have replaced the destination's items. Find the place and
+// check its bounds only now.
+fn (w: mut BodyLowering)->finish_copy(
+    m: checked::Module,
+    body: Lowered,
+    plan: BodyPlan,
+    turn: CopyBounds,
+    source: ProjectedRun,
+) !LowerFault {
+    let b: checked::Bodies = m.bodies
+    let copy: checked::CopyRun = turn.copy
+    let prior: ?StorePrior = w.priors->pop()
+    if prior == null {
+        panic("missing run copy destination")
+    }
+    let place: Written = try w->saved_destination(m, plan, prior.root, prior.path, prior.indices)
+    let fact: checked::ValueRow = try value_of(b, body, turn.dest)
+    let layout: ?RunLayout = w.types->lower_run(m, mut w.log, fact.source, fact.mode)
+    if layout == null {
+        return LowerFault.BadPlan
+    }
+    let base: ValueId = w->follow_field(place.cell, place.boxed)
+    if layout.inline_count != null {
+        w.graph->expose(base)
     }
     let dest = ProjectedRun{
-        items: w->run_items(turn.layout, turn.base),
-        count: w->run_count(turn.layout, turn.base),
-        layout: turn.layout,
+        items: w->run_items(layout, base),
+        count: w->run_count(layout, base),
+        layout: layout,
     }
     let target: ProjectedRun = try w->checked_range(
         b,
         dest,
-        next.start,
-        end,
+        turn.start,
+        turn.end,
         copy.inclusive,
         copy.loc,
     )
     let at: ValueId = w->pointer_site(b, plan, copy.at)
-    try w->copy_from(target, turn.source, b.text(copy.fix), at)
+    try w->copy_from(target, source, b.text(copy.fix), at)
 }
 
 // zig: descriptor.zig:checkedRange

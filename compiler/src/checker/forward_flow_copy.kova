@@ -41,8 +41,8 @@ fn (s: mut Forward)->copy_run(
         return
     }
     // Resolve a fixed destination before the source so the item type
-    // supplies context. The copy evaluates the source *first*, so the
-    // place and bounds must not change storage backing the copy.
+    // supplies context. The indices and the bounds run first, then the
+    // source; the run is found after it.
     var pure = CopyAddress{ .. }
     if ast::walk(base, a, mut pure) == ast::Walked.Stop || !s.fixed_copy_inputs(src, a, pure) {
         s->stop(309)
@@ -89,8 +89,8 @@ fn (s: mut Forward)->copy_run(
             }
         }
     }
-    // The source runs before the destination. If the latter depends
-    // on a discriminant, the source must not be able to replace it.
+    // The run is found after the source. If it depends on a discriminant,
+    // the source must not be able to replace it.
     if tested {
         var source = CopyAddress{ source: true, .. }
         if ast::walk(write.value, a, mut source) == ast::Walked.Stop {
@@ -120,16 +120,27 @@ fn (s: mut Forward)->copy_run(
     }
     let path: checked::Run<checked::PathStep> = s.out->add_steps(s.steps)
     // Copying items never replaces the header, even for a list or a
-    // borrowed slice. Only discard the speculative place read here.
+    // borrowed slice. The place read here is only its destination.
     if s.events.enabled && s.pending == 0 {
         let f: mut ForwardEvents = mut s.events
         if !f->discard_place(usize(f.current), s.value, t, local.index, s.steps) {
             s->missing(1612)
             return
         }
+        f->destination(f.current, t, local.index, s.steps)
+    }
+    let proofs: usize = s.proofs_over(dest, false)
+    var bounds: [2]?checked::ExprId = [null, null]
+    for i, bound in written {
+        if bound != null {
+            if s->expr(mut b, src, a, bound, checked::USIZE) != checked::USIZE || s.value == null {
+                s->stop(309)
+                return
+            }
+            bounds[i] = s.value
+        }
     }
     let want: checked::Type = b->forward_slice(item)
-    let reads: List<IndexRead> = s.index_reads(src, a, base, written, write.value)
     // A named collection or string can lend its bytes for this copy.
     // Array literals still need ArraySlice, not borrowed argument items.
     let outer: ?u32 = s.borrow_literal
@@ -179,73 +190,18 @@ fn (s: mut Forward)->copy_run(
         s->stop(309)
         return
     }
-    if !s->indices_stay(mut b, src, a, write, reads) {
-        return
-    }
     s->fact_input(b, value)
-    // Resolving the item type did not reserve the destination. A call
-    // producing the source may since have taken its parent.
+    // Resolving the item type did not reserve the destination. A bound or
+    // the source may since have taken its parent.
     let state: ForwardState = s.locals[slot - 1].state
     if (
         !state.live
         || state.invalid
         || (state.missing != 0 && s.missing_read(state.missing, dest, false))
+        || s.proofs_over(dest, false) != proofs
     ) {
         s->stop(309)
         return
-    }
-    if s.events.enabled && s.pending == 0 {
-        s.events->destination(s.events.current, t, local.index, s.out.step_run(path))
-    }
-    var bounds: [2]?checked::ExprId = [null, null]
-    for i, bound in written {
-        if bound != null {
-            var address = CopyAddress{ bound: true, .. }
-            if (
-                ast::walk(bound, a, mut address) == ast::Walked.Stop
-                || s->expr(mut b, src, a, bound, checked::USIZE) != checked::USIZE
-                || s.value == null
-            ) {
-                s->stop(309)
-                return
-            }
-            if !s.fixed_copy_inputs(src, a, address) {
-                let from: String = source_of(src, a, write.value)
-                let source = FlowPlace{
-                    path: s.path_of(src, a, write.value),
-                    text: from.clone(),
-                    ..
-                }
-                let writer: ?FlowTaken = s.later_mark(b, src, a, bound, source)
-                if (
-                    writer == null
-                    || writer.name == null
-                    || writer.mark.owned
-                    || i != 1
-                    || !local.writable
-                    || source_of(src, a, writer.mark.place) != from
-                    || s.slot(from) == 0
-                    || address.writes != 1
-                    || address.calls.len() != 1
-                    || !s->plain(b, item)
-                    || s.dead
-                    || s.reason != 0
-                ) {
-                    s->stop(309)
-                    return
-                }
-                let run: String = source_of(src, a, write.target.strip_parens(a))
-                s.reports->add(
-                    src,
-                    a.expr(writer.mark.place).start,
-                    "same-value",
-                    "`${from}` is read for the copy before `${run}` is found, and ${writer.name} changes `${from}` there: the value of `=` is worked out first",
-                    "make the change on a line before: bind what ${writer.name} gives with `let`, and use that",
-                )
-                return
-            }
-            bounds[i] = s.value
-        }
     }
     if !local.writable {
         if dest != u32(slot) * 2 || s.path_of(src, a, base) != dest || !s->plain(b, item) {
@@ -366,11 +322,10 @@ fn (s: mut Forward)->copy_run(
     s.rows->push(checked::Stmt.CopyRun{ copy: copy })
 }
 
-// An address may call a function while computing a subscript. Integer
-// locals cannot back either run, but writable names into one can. Keep
-// those and all moves out of the gap between source and destination.
+// A subscript on the way to the run may call a function that changes an
+// integer of the caller's, nothing else. A source beside a run found through
+// a discriminant changes nothing at all.
 struct CopyAddress implements ast::Visitor {
-    bound: bool = false,
     source: bool = false,
     writes: usize = 0,
     calls: List<ast::ExprRef> = List<ast::ExprRef>.new(),
@@ -434,18 +389,7 @@ fn (v: mut CopyAddress)->expr(e: ast::ExprRef, a: ast::Arena) ast::Walked {
             }
             return ast::Walked.Descend
         }
-        ast::ExprKind.Try => {
-            if !v.bound {
-                return ast::Walked.Stop
-            }
-            return ast::Walked.Descend
-        }
-        ast::ExprKind.MethodCall => {
-            if v.bound && !k.arrow && k.args.len() == 0 {
-                return ast::Walked.Descend
-            }
-            return ast::Walked.Stop
-        }
+        ast::ExprKind.Try, ast::ExprKind.MethodCall => return ast::Walked.Stop
         ast::ExprKind.Slice => {
             if v.source {
                 return ast::Walked.Descend

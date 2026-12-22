@@ -1,0 +1,277 @@
+import std
+import std::mem
+import std::testing
+
+// `p`, `q` and `r` are indexes and bounds, `v` is the value.
+struct Log {
+    said: String,
+}
+
+fn (log: mut Log)->at(name: String, k: usize) usize {
+    log.said->append(name)
+    return k
+}
+
+fn (log: mut Log)->nums(items: []u32) List<u32> {
+    log.said->append("v")
+    return List<u32>.from(items)
+}
+
+fn (log: mut Log)->take() String {
+    return mem::replace(mut log.said, "".clone())
+}
+
+test "both bounds of a range, then the value" {
+    var log = Log{ said: "".clone() }
+    var xs = List<u32>.from([1, 2, 3])
+    xs[log->at("p", 0)..<log->at("q", 2)] = log->nums([7, 8])
+    testing::expect(log->take() == "pqv" && xs == [7, 8, 3])
+    xs[log->at("p", 1)..] = log->nums([9, 9])
+    testing::expect(log->take() == "pv" && xs == [7, 9, 9])
+}
+
+struct Shelf {
+    items: List<u32>,
+    names: List<String>,
+}
+
+fn (s: mut Shelf)->replace(n: usize) u32 {
+    s.items = List<u32>.filled(n, 5)
+    return u32(n)
+}
+
+fn (s: mut Shelf)->rename(n: usize) String {
+    s.names = List<String>.filled(n, "new shelf label, long enough to own bytes")
+    return "the last label, which owns its bytes too"
+}
+
+fn extend(xs: mut List<u32>, n: usize) u32 {
+    for _ in 0..<n {
+        xs->push(0)
+    }
+    return u32(xs.len())
+}
+
+fn grown(xs: mut List<u32>, n: usize) List<u32> {
+    return List<u32>.from([extend(mut xs, n), 1])
+}
+
+test "the item is found in what the value left behind" {
+    var xs = List<u32>.from([1, 2])
+    xs[200] = extend(mut xs, 199)
+    testing::expect(xs.len() == 201 && xs[200] == 201)
+    xs[400..<402] = grown(mut xs, 201)
+    testing::expect(xs.len() == 402 && xs[400] == 402 && xs[401] == 1)
+    // The end left open is the length after the value.
+    xs[402..] = grown(mut xs, 2)
+    testing::expect(xs.len() == 404 && xs[402] == 404 && xs[403] == 1)
+    // The bound grows the source before the copy reads it.
+    var out = List<u32>.filled(4, 0)
+    var from = List<u32>.from([7, 8])
+    out[1..<(usize(extend(mut from, 1)) + 1)] = from
+    testing::expect(out == [0, 7, 8, 0] && from.len() == 3)
+    var rows = List<List<u32>>.from([List<u32>.from([1]), List<u32>.from([2])])
+    rows[1][50] = extend(mut rows[1], 50)
+    testing::expect(rows[1].len() == 51 && rows[1][50] == 51)
+}
+
+test "the value replaces the list through its owner" {
+    var s = Shelf{ items: List<u32>.from([1, 2]), names: List<String>.from(["a", "b"]) }
+    s.items[80] = s->replace(100)
+    testing::expect(s.items.len() == 100 && s.items[80] == 100 && s.items[79] == 5)
+    s.names[60] = s->rename(70)
+    testing::expect(s.names.len() == 70 && s.names[60].starts_with("the last"))
+    testing::expect(s.names[59].starts_with("new shelf"))
+    var all = List<Shelf>.from([own s])
+    all[0].items[1] = all[0]->replace(2)
+    testing::expect(all[0].items == [5, 2])
+}
+
+enum Problem implements std::Error, std::Equality {
+    Index,
+    Value,
+}
+
+fn made(from: String, fails: ?Problem) usize!Problem {
+    if fails != null {
+        return fails
+    }
+    return from.len() - 35
+}
+
+fn text(n: u32, fails: ?Problem) String!Problem {
+    if fails != null {
+        return fails
+    }
+    return "text number ${n}, which owns its bytes"
+}
+
+fn write(names: mut List<String>, at: ?Problem, value: ?Problem) !Problem {
+    names[try made("${names.len()} an index out of a text of its own", at)] = try text(1, value)
+}
+
+fn write_run(xs: mut List<u32>, at: ?Problem, value: ?Problem) !Problem {
+    xs[try made("${xs.len()} an index out of a text of its own", at)..<2] = List<u32>.filled(
+        2 - (try made("${xs.len()} an index out of a text of its own", value)),
+        9,
+    )
+}
+
+test "each way out frees what was made, the index's first" {
+    var names = List<String>.from(["an old name, which owns its bytes", "b", "c"])
+    testing::expect(write(mut names, Problem.Index, Problem.Value).error == Problem.Index)
+    testing::expect(write(mut names, null, Problem.Value).error == Problem.Value)
+    testing::expect(names[0].starts_with("an old"))
+    testing::expect(write(mut names, null, null).error == null)
+    testing::expect(names.len() == 3 && names[0].starts_with("text number 1"))
+    var xs = List<u32>.from([1, 2, 3])
+    testing::expect(write_run(mut xs, Problem.Index, Problem.Value).error == Problem.Index)
+    testing::expect(write_run(mut xs, null, Problem.Value).error == Problem.Value)
+    testing::expect(xs == [1, 2, 3])
+    testing::expect(write_run(mut xs, null, null).error == null && xs == [9, 9, 3])
+}
+
+type Said = std::Mutex<List<String>>
+
+fn say(said: Said, s: String, n: usize) usize {
+    lock mut said {
+        said->push(s.clone())
+    }
+    return n
+}
+
+fn heard(said: Said, want: []String) bool {
+    let same: bool
+    lock mut said {
+        same = said == want
+        said->clear()
+    }
+    return same
+}
+
+fn job(n: usize) usize {
+    return n * 10
+}
+
+fn total(ks: own List<usize>) usize {
+    return ks.len() * 100
+}
+
+fn size(ks: own List<usize>) usize {
+    return ks.len()
+}
+
+test "a `spawn` works out the indexes, then the arguments" (io: std::Io) {
+    let said = Said.new(List<String>.new())
+    let cpu: std::Cpu = io.cpu()
+    var xs = List<usize>.from([1, 2, 3])
+    var rows = List<List<usize>>.from([List<usize>.new(), List<usize>.new()])
+    taskgroup (cpu) {
+        xs[say(said, "p", 1)] = spawn job(say(said, "v", 4))
+        xs[say(said, "q", 0)] += spawn job(say(said, "v", 5))
+        rows[say(said, "r", 1)]->push(spawn job(say(said, "v", 6)))
+    }
+    testing::expect(heard(said, ["p", "v", "q", "v", "r", "v"]))
+    testing::expect(xs == [51, 40, 3] && rows[1] == [60])
+}
+
+test "an argument may give away what the index read, and the index what it read" (io: std::Io) {
+    let cpu: std::Cpu = io.cpu()
+    var xs = List<usize>.from([1, 2, 3])
+    let ks = List<usize>.from([0, 1])
+    let js = List<usize>.from([5, 5])
+    taskgroup (cpu) {
+        xs[ks[1]] = spawn total(own ks)
+        xs[size(own js)] = spawn job(7)
+    }
+    testing::expect(xs == [1, 200, 70])
+}
+
+test "a task without a result starts after one whose result goes to an item" (io: std::Io) {
+    let cpu: std::Cpu = io.cpu()
+    var xs: List<usize> = List<usize>.from([1, 2])
+    var names: List<String> = List<String>.from(["a", "b"])
+    var last: String = "c".clone()
+    let ks: List<usize> = List<usize>.from([1, 0])
+    taskgroup (cpu) {
+        xs[ks[0]] = spawn job(4)
+        spawn mark(mut names[ks[1]])
+        xs[ks[1]] = spawn job(5)
+        spawn mark(mut last)
+    }
+    testing::expect(xs[0] == 50 && xs[1] == 40)
+    testing::expect(names[0] == "a!" && names[1] == "b" && last == "c!")
+}
+
+// Each index belongs to its own `spawn`: the ones after it, in any block, have theirs or none.
+fn mixed(xs: mut List<usize>, k: usize, stop: ?Problem, cpu: std::Cpu) !Problem {
+    var last: String = "c".clone()
+    var inner: List<usize> = List<usize>.from([0, 0])
+    taskgroup (cpu) {
+        xs[k / 2] = spawn job(1)
+        for n in 0..<2 {
+            spawn unused(n)
+        }
+        xs[k + 1] += spawn job(2)
+        if k == 0 {
+            xs[k + 2] = spawn job(3)
+        } else {
+            spawn unused(k)
+        }
+        spawn mark(mut last)
+    }
+    for n in 0..<2 {
+        taskgroup (cpu) {
+            xs[n + 3] = spawn job(n)
+            taskgroup (cpu) {
+                spawn unused(n)
+                inner[1 - n] = spawn job(n + 1)
+            }
+            spawn mark(mut last)
+        }
+    }
+    testing::expect(last == "c!!!" && inner[0] == 20 && inner[1] == 10)
+    taskgroup (cpu) {
+        xs[k + 7] = spawn job(try made("a value that is worked out from a text", stop))
+        spawn unused(try made("a value that is worked out from a text", stop))
+    }
+}
+
+fn unused(_: usize) {}
+
+test "a `spawn` keeps no index of an earlier one" (io: std::Io) {
+    let cpu: std::Cpu = io.cpu()
+    var xs: List<usize> = List<usize>.filled(8, 1)
+    testing::expect(mixed(mut xs, 0, Problem.Value, cpu).error == Problem.Value)
+    testing::expect(xs == [10, 21, 30, 0, 10, 1, 1, 1])
+    testing::expect(mixed(mut xs, 0, null, cpu).error == null)
+    testing::expect(xs == [10, 41, 30, 0, 10, 1, 1, 30])
+}
+
+fn mark(x: mut String) {
+    x->append("!")
+}
+
+fn spawned(names: mut List<String>, at: ?Problem, value: ?Problem, cpu: std::Cpu) !Problem {
+    taskgroup (cpu) {
+        names[try made("${names.len()} an index out of a text of its own", at)] = spawn upper(
+            try text(1, value),
+        )
+    }
+}
+
+fn upper(s: own String) String {
+    var out: String = own s
+    out->append("!")
+    return out
+}
+
+test "each way out of a `spawn` frees what was made" (io: std::Io) {
+    let cpu: std::Cpu = io.cpu()
+    var names = List<String>.from(["an old name, which owns its bytes"])
+    testing::expect(spawned(mut names, Problem.Index, Problem.Value, cpu).error == Problem.Index)
+    testing::expect(spawned(mut names, null, Problem.Value, cpu).error == Problem.Value)
+    testing::expect(names[0].starts_with("an old"))
+    testing::expect(spawned(mut names, null, null, cpu).error == null)
+    testing::expect(names[0].ends_with("bytes!"))
+}

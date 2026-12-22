@@ -480,55 +480,118 @@ fn (s: mut Forward)->publish_worker(
     return checked::StmtId.of(rows.start)
 }
 
-// The actual index belongs to the spawn. Only its saved value is read
-// when the assignment runs, after all workers have finished.
-fn (s: mut Forward)->save_indices() {
-    for i in 0..<s.steps.len() {
-        let step: checked::PathStep = s.steps[i]
-        match step {
-            checked::PathStep.Item => {
-                var ix: checked::Index = step.at
-                let t: checked::Type = s.out.expr(ix.index).type
-                let slot = u32(s.worker_slots.len())
-                s.worker_slots->push(ix.index)
-                ix.index = s->put_expr(
-                    checked::Expr{ type: t, kind: checked::ExprKind.TaskSlot{ slot: slot }, .. },
-                )
-                s.steps[i] = checked::PathStep.Item{ at: ix }
-            }
-            _ => {}
+// An index of the place a task's result goes to, bound to a local of its own.
+struct WorkerIndex {
+    value: checked::ExprId,
+    local: u32,
+}
+
+// The site and the row of a statement.
+struct StatementStart {
+    site: u32,
+    row: usize,
+}
+
+struct PlaceIndex {
+    // `object[index]`, as a whole.
+    whole: ast::ExprRef,
+    object: ast::ExprRef,
+    index: ast::ExprRef,
+}
+
+// The index expressions of a place, in the order they run.
+fn (s: Forward).place_indices(
+    src: diag::Source,
+    a: ast::Arena,
+    place: ast::ExprRef,
+    out: mut List<PlaceIndex>,
+) {
+    let k: ast::ExprKind = s.access_kind(src, a, place)
+    match k {
+        ast::ExprKind.Index => {
+            s.place_indices(src, a, k.object, mut out)
+            out->push(PlaceIndex{ whole: place, object: k.object, index: k.index })
         }
+        ast::ExprKind.Field => s.place_indices(src, a, k.object, mut out)
+        _ => {}
     }
 }
 
-// An index of the place a result goes to. It is read before the task runs, so it
-// isn't part of the result's write: another task's result there is still to
-// come. What this `spawn` itself ended or gave away for the task isn't proven to be
-// in its way, nor the result of an earlier pass, so that is undecided.
-fn (s: mut Forward)->result_index(
+// The indexes run before the arguments of the call, and the result is written at
+// the end of the group. So each is a statement of its own before the `spawn`, which
+// gives a local without a name its value, and the task keeps a copy of that local.
+fn (s: mut Forward)->bind_indices(
     b: mut BodyInput,
     src: diag::Source,
     a: ast::Arena,
-    e: ast::ExprRef,
+    write: ast::Stmt,
 ) {
-    let publishing: u32 = s.publishing
-    let result: ?checked::Type = s.worker_value
-    let skipped: bool = s.skipped
+    let target: ?ast::ExprRef = result_target(a, write)
+    var places = List<PlaceIndex>.new()
+    if target != null {
+        s.place_indices(src, a, target, mut places)
+    }
+    if places.len() == 0 {
+        return
+    }
+    // The `spawn` has nothing under its site yet: its site moves behind theirs.
+    let site: u32 = s.events.current
+    let parent: u32
+    if site != 0 {
+        if usize(site) != s.events.uses.len() {
+            s->missing(1754)
+            return
+        }
+        parent = s.events.uses[usize(site - 1)].parent
+        s.events.current = parent
+        s.events.uses->keep_first(usize(site - 1))
+    } else {
+        parent = 0
+    }
+    for place in places {
+        s->bind_index(mut b, src, a, place)
+        if s.reason != 0 {
+            break
+        }
+    }
+    s.events.current = parent
+    s.moved_start = StatementStart{ site: s.events->reserve(), row: s.rows.len() }
+}
+
+fn (s: mut Forward)->bind_index(
+    b: mut BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    at: PlaceIndex,
+) {
+    let base: usize = s.rows.len()
+    let site: u32 = s.events->reserve()
+    let temps: usize = s.drops.stack.len()
     let told: usize = s.reports.items.len()
-    s.publishing = 0
-    s.worker_value = null
-    if s.worker_once() {
+    let skipped: bool = s.skipped
+    let once: bool = s.worker_once()
+    if once {
         s.giving = s.tasks
     }
-    s->expr(mut b, src, a, e, checked::USIZE)
+    s->expr(mut b, src, a, at.index, checked::USIZE)
     s.giving = 0
-    s.publishing = publishing
-    s.worker_value = result
-    // Only what another task still writes is a mistake here for certain.
-    let once: bool = s.worker_once()
-    var held: bool = s.reason != 0 && (!once || (s.reason != 52 && s.reason != 100))
+    s->index_misfit(b, src, a, at.index)
+    if s.reason == 52 || s.reason == 100 {
+        s->index_conflict(
+            b,
+            src,
+            a,
+            at.whole,
+            at.object,
+            at.index,
+            s.path_of(src, a, at.object),
+            true,
+        )
+    }
+    // In a loop it can meet the result of an earlier pass. That isn't proven, so
+    // it is undecided.
+    var held: bool = !once && (s.reason == 52 || s.reason == 100)
     for r in s.reports.items[told..] {
-        held = held || r.name == "borrowed" || r.name == "moved"
         held = held || (!once && r.name == "borrowed-by-task")
     }
     if held {
@@ -536,6 +599,60 @@ fn (s: mut Forward)->result_index(
         s.skipped = skipped
         s.reason = 0
         s->stop(1751)
+    }
+    let value: ?checked::ExprId = s.value
+    if s.reason != 0 {
+        return
+    }
+    if value == null {
+        s->missing(1754)
+        return
+    }
+    s.drops->transfer()
+    let local: u32 = s.next_local
+    let t: checked::Type = s.out.expr(value).type
+    s->add_local(checked::Local{ name: s.out->intern("${local}index"), type: t, .. })
+    s.rows->push(checked::Stmt.Local{ local: local, value: value })
+    s->statement_fact(b, site, base)
+    s.drops->finish(temps, true)
+    s.worker_indices->push(WorkerIndex{ value: value, local: local })
+}
+
+// The next index of the place a result goes to: the write reads the task's copy.
+// Gives the index as it was written.
+fn (s: mut Forward)->bound_index() ?checked::ExprId {
+    let slot: usize = s.worker_slots.len()
+    s.value = null
+    s.view = false
+    s.path = 0
+    if s.reason != 0 {
+        return null
+    }
+    if slot >= s.worker_indices.len() {
+        s->missing(1754)
+        return null
+    }
+    let bound: WorkerIndex = s.worker_indices[slot]
+    let t: checked::Type = s.out.expr(bound.value).type
+    let read: checked::ExprId = s->put_expr(
+        checked::Expr{ type: t, kind: checked::ExprKind.Local{ local: bound.local }, .. },
+    )
+    s.worker_slots->push(read)
+    let copy: checked::ExprId = s->put_expr(
+        checked::Expr{ type: t, kind: checked::ExprKind.TaskSlot{ slot: u32(slot) }, .. },
+    )
+    s->index_use(copy, t)
+    s.value = copy
+    s.actual = t
+    return bound.value
+}
+
+fn (s: mut Forward)->index_use(e: checked::ExprId, t: checked::Type) {
+    let site: u32 = s.events->reserve()
+    if site != 0 {
+        s.events->finish(site)
+        s.events.uses[usize(site - 1)].expr = e
+        s.events.uses[usize(site - 1)].value.source = t
     }
 }
 

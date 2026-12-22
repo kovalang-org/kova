@@ -901,7 +901,7 @@ class Gen:
         view = any(v.name == p and (v.mode in ('mut', 'wview')) for v in env.vars)
         sign = self.pick(['+=', '=', '+=']) if kind == 'n' else '='
         if self.kind != 'generic' and re.search(r'\[[01]\]', p) and self.chance(15):
-            # An index that reads another list, which the value may take away: the value is evaluated first.
+            # An index that reads another list, which the value may take away: the index is evaluated first.
             other = self.pick('lk')
             taken = self.chance(50)
             if q := self.taken(other, env, 'own') if taken else self.place(other, env):

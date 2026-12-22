@@ -130,9 +130,6 @@ struct ForwardDebt {
     // Part count at installation, one-based part ordinal at a take,
     // one-based member event at acquisition of a partial owner.
     parts: u32 = 0,
-    // Owners that are pending behind this point in the order of the points, but
-    // are gone when it runs.
-    aside: u32 = 0,
     is_indirect: bool = false,
     descendants: checked::Range = checked::Range{ .. },
 }
@@ -859,9 +856,18 @@ fn (s: mut Forward)->statement_fact(b: BodyInput, site: u32, base: usize) {
     let operand: ?checked::ExprId
     match stmt {
         checked::Stmt.CopyRun => {
-            // copy_run staged the source, destination and bounds, in
+            // copy_run staged the destination, bounds and source, in
             // evaluation order. A borrowed source owner ends at this statement.
-            if usize(site) >= f.uses.len() || f.uses[usize(site)].expr != stmt.copy.src {
+            var input: u32 = 0
+            if usize(site) < f.uses.len() {
+                input = f.uses[usize(site)].end
+            }
+            for bound in [stmt.copy.start, stmt.copy.end] {
+                if bound != null {
+                    input = f.after_input(input, bound)
+                }
+            }
+            if input == 0 || !f.operand(input - 1, stmt.copy.src) {
                 s->missing(1612)
             }
             return
@@ -959,13 +965,14 @@ fn (s: mut Forward)->statement_fact(b: BodyInput, site: u32, base: usize) {
             let owner: bool = b.fact_owner(stmt.assign.type)
             if local.once && !local.mutable && b.forward_is_slice(stmt.assign.type.base()) {
                 f.layout->alternative(stmt.assign.local, true, false)
-            } else if owner && local.once && !local.mutable && usize(site) < f.uses.len() {
+            } else if owner && local.once && !local.mutable && usize(site) + 1 < f.uses.len() {
                 // A failed result never selects the success operand's place.
                 // Its plain error is passed without a transfer or a loan.
-                let use: ForwardUse = f.uses[usize(site)]
+                let input: u32 = f.uses[usize(site)].end
+                let use: ForwardUse = f.uses[usize(input - 1)]
                 let borrowed: bool = (
                     use.owner != ForwardOwner.Value
-                    && f.outer_value(site + 1).mode != checked::Mode.Copy
+                    && f.outer_value(input).mode != checked::Mode.Copy
                     && (
                         use.injection == 0
                         || f.injections[usize(use.injection - 1)].adjustment
@@ -1703,24 +1710,8 @@ fn (s: mut Forward)->facts(b: mut BodyInput, body: checked::BodyId) {
         projection.publish(mut rows, p.mark, layout, s.events.uses)
     }
     var loop: ?checked::TailId = null
-    var aside = false
-    var set_aside: ?checked::TailId = null
     for debt in s.events.cleanup {
         let site = checked::OccId{ index: layout.inner(debt.site) }
-        if debt.aside != 0 && !aside {
-            aside = true
-            set_aside = p.tail
-            for _ in 0..<debt.aside {
-                let held: ?checked::TailId = p.tail
-                if held == null {
-                    panic("missing owner to set aside")
-                }
-                p.tail = rows.open_tail(p.mark, held).parent
-            }
-        } else if debt.aside == 0 && aside {
-            aside = false
-            p.tail = set_aside
-        }
         if debt.run && debt.role != checked::PointRole.Acquisition {
             p->run_effect(mut rows, layout, debt.site, s.events.effects[usize(debt.local)])
             continue

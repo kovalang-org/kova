@@ -70,7 +70,7 @@ fn load_profile(id: u64, client: http::Client, io: std::Io) Profile!LoadError {
 ## Starting a task
 
 - **The call after `spawn` is to a declared function**, written as any call to it: `handle(conn, app, io)`, `pool.reap_idle(io)`. Never a function-type parameter, a local that holds a function or an anonymous function, so everything a task reaches is in its argument list ([Function values and callbacks](generics.md#function-values-and-callbacks)). A `c::` function isn't spawned directly (`spawn-callee`): C borrows the pointers it is passed for that call only ([C ABI](c-abi.md)), so a task spawns a function of ours that makes the C call.
-- **It is checked as the call `f(args)`:** the same arguments, modes and `mut` marks. The arguments, and the indexes of the place the result goes to, are evaluated on the line, by the task that spawns; the call runs later, on a task of the block, and the write waits for the `}`.
+- **It is checked as the call `f(args)`:** the same arguments, modes and `mut` marks. The indexes of the place the result goes to, then the arguments, are evaluated on the line, by the task that spawns; the call runs later, on a task of the block, and the write waits for the `}`.
 - **The call never gives a view:** a function whose result is marked `in` isn't spawned, since the result would outlive what it lies in.
 - **What `f` takes with `own` moves in, as in any call.**
 - **Plain data is copied into the task, as a primitive is.** A copied value shares nothing, so the line shows what is shared; a large plain value (`[4096]u8`) is copied per task, where a `List` is borrowed.

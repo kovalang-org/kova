@@ -280,15 +280,7 @@ fn (w: mut BodyLowering)->control(
             }
             w.frames->push(LowerFrame.Expr{ expr: each.list, place: place })
         }
-        checked::Stmt.CopyRun => {
-            let source = checked::OccId{ index: cursor.next }
-            w.frames->push(
-                LowerFrame.PointerMemory{
-                    turn: PointerMemory.CopySource{ site: at, source: source, copy: stmt.copy },
-                },
-            )
-            w.frames->push(LowerFrame.Expr{ expr: stmt.copy.src, place: false })
-        }
+        checked::Stmt.CopyRun => try w->copy_run(m, body, mut cursor, plan, at, stmt.copy)
         _ => return Form.Statement.unsupported()
     }
 }
@@ -1051,7 +1043,7 @@ fn (w: mut BodyLowering)->deliver(
 }
 
 // zig: translate.zig:assign
-// A compound store reads the destination first unless a call supplies it.
+// The indices run first, unless a call supplies the destination.
 fn (w: mut BodyLowering)->assign_start(
     m: checked::Module,
     body: Lowered,
@@ -1060,7 +1052,7 @@ fn (w: mut BodyLowering)->assign_start(
     x: checked::Assign,
     plan: BodyPlan,
 ) !LowerFault {
-    if x.op == null || x.bind != null {
+    if x.bind != null {
         w.frames->push(LowerFrame.Assign{ site: site, assign: x, prior: false })
         w.frames->push(LowerFrame.Expr{ expr: x.value, place: false })
         return
@@ -1070,6 +1062,15 @@ fn (w: mut BodyLowering)->assign_start(
     match target {
         checked::Destination.Place => {
             try w->start_store(m, body, mut cursor, plan, site, x, target.site, null)
+        }
+        checked::Destination.Binding => {
+            if x.op != null {
+                return LowerFault.BadFacts
+            }
+            let dest: checked::OccId = try cursor->take(m.bodies, body, checked::Role.Destination)
+            try cursor->finish(m.bodies, body, dest)
+            w.frames->push(LowerFrame.Assign{ site: site, assign: x, prior: false })
+            w.frames->push(LowerFrame.Expr{ expr: x.value, place: false })
         }
         _ => return LowerFault.BadFacts
     }
@@ -1083,18 +1084,20 @@ fn stored_type(fact: checked::ValueRow) checked::ValueType {
     return checked::ValueType{ source: fact.source, mode: fact.mode }
 }
 
-// A compound store's destination, kept with its path and evaluated
-// indices: lowering its operands (a call's receiver) reuses the shared ones.
+// A store's destination while its right side runs: the path and the evaluated
+// indices, from which the place is found afterwards. Lowering the operands (a
+// call's receiver) reuses the shared ones. `value` is what a compound store
+// read there first.
 struct StorePrior {
     root: StoreRoot,
-    value: Repr,
+    value: ?Repr,
     path: List<StoreStep>,
     indices: List<ValueId>,
 }
 
-// With a plain RHS, resolve each projection before moving to the next.
-// Without one, collect only the indices; the compound read and write
-// each resolve the entire destination with those same lanes.
+// Where a call supplies the destination, its value is there already: resolve
+// each projection before moving to the next. Otherwise collect only the
+// indices; each read and write resolves the entire destination with them.
 enum StoreAction {
     Reference,
     Assign {
@@ -1102,7 +1105,6 @@ enum StoreAction {
     },
     Copy {
         copy: checked::CopyRun,
-        source: ProjectedRun,
     },
 }
 
@@ -1132,11 +1134,6 @@ fn (w: mut BodyLowering)->assign_value(
     let target: checked::Destination = row.destination
     match target {
         checked::Destination.Binding => {
-            if x.op != null {
-                return LowerFault.BadFacts
-            }
-            let dest: checked::OccId = try cursor->take(m.bodies, body, checked::Role.Destination)
-            try cursor->finish(m.bodies, body, dest)
             try w->actions(m, body, site, checked::PointRole.BeforeReplace, plan, null)
             try w->define(m, body, plan, row, target.binding.index, input)
             try w->actions(m, body, site, checked::PointRole.Install, plan, null)
@@ -1194,9 +1191,6 @@ fn (w: mut BodyLowering)->start_store(
         w.frames->push(LowerFrame.StoreIndex)
         w.frames->push(LowerFrame.Expr{ expr: x.bind, place: false })
         return
-    }
-    if input != null {
-        turn.location = try w->write_root(root)
     }
     try w->store_turn(m, body, mut cursor, plan, own turn, null)
 }
@@ -1290,23 +1284,12 @@ fn (w: mut BodyLowering)->store_turn(
             )
         }
         StoreAction.Copy => {
-            let place: ?Written = turn.location
-            if place == null {
-                return LowerFault.BadFacts
-            }
-            let fact: checked::ValueRow = try value_of(m.bodies, body, turn.destination)
-            let run: ?RunLayout = w.types->lower_run(m, mut w.log, fact.source, fact.mode)
-            if run == null {
-                return LowerFault.BadPlan
-            }
-            let bounds = CopyBounds{
-                copy: turn.action.copy,
-                source: turn.action.source,
-                layout: run,
-                base: w->follow_field(place.cell, place.boxed),
-                ..
-            }
-            try w->copy_bounds(m.bodies, plan, bounds, null)
+            w->hold_store(turn.root, null, own turn.path)
+            w->copy_bounds(
+                CopyBounds{ copy: turn.action.copy, dest: turn.destination, .. },
+                cursor,
+                null,
+            )
             return null
         }
         StoreAction.Assign => assign = turn.action.x
@@ -1320,14 +1303,23 @@ fn (w: mut BodyLowering)->store_turn(
         try w->finish_store(m, body, plan, turn.site, assign, turn.destination, place, null, input)
         return null
     }
-    let indices: List<ValueId> = w.store_indices.clone()
-    let place: Written = try w->saved_destination(m, plan, turn.root, turn.path, indices)
-    let old: Repr = try w->prior_value(m, body, plan, turn.destination, place)
-    let prior = StorePrior{ root: turn.root, value: old, path: own turn.path, indices: own indices }
-    w.priors->push(own prior)
+    let old: ?Repr
+    if assign.op != null {
+        let indices: List<ValueId> = w.store_indices.clone()
+        let place: Written = try w->saved_destination(m, plan, turn.root, turn.path, indices)
+        old = try w->prior_value(m, body, plan, turn.destination, place)
+    } else {
+        old = null
+    }
+    w->hold_store(turn.root, old, own turn.path)
     w.frames->push(LowerFrame.Assign{ site: turn.site, assign: assign, prior: true })
     w.frames->push(LowerFrame.Expr{ expr: assign.value, place: false })
     return null
+}
+
+fn (w: mut BodyLowering)->hold_store(root: StoreRoot, value: ?Repr, path: own List<StoreStep>) {
+    let indices: List<ValueId> = w.store_indices.clone()
+    w.priors->push(StorePrior{ root: root, value: value, path: own path, indices: own indices })
 }
 
 // zig: translate.zig:assignmentLocation

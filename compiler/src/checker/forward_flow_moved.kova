@@ -750,6 +750,54 @@ struct FlowMoveSite {
 
 // Recover just the immediate consumer. A statement can take multiple
 // owners, so a mark must match the outstanding omission or whole slot.
+// The index or bound of a written place that gives `local` or a part of it away.
+fn (s: Forward).given_in_index(
+    src: diag::Source,
+    a: ast::Arena,
+    target: ast::ExprRef,
+    local: ForwardLocal,
+) ?ast::ExprRef {
+    var at: ast::ExprRef = target
+    for {
+        let subs: [2]?ast::ExprRef
+        let k: ast::ExprKind = a.expr(at).kind
+        match k {
+            ast::ExprKind.Paren => {
+                at = k.value
+                continue
+            }
+            ast::ExprKind.Field => {
+                at = k.object
+                continue
+            }
+            ast::ExprKind.Index => {
+                at = k.object
+                subs = [k.index, null]
+            }
+            ast::ExprKind.Slice => {
+                at = k.object
+                subs = [k.start, k.end]
+            }
+            _ => return null
+        }
+        for sub in subs {
+            if sub == null {
+                continue
+            }
+            var writes = FlowWrites{ .. }
+            ast::walk(sub, a, mut writes)
+            for w in writes.items {
+                let path: u32 = s.path_of(src, a, w.place)
+                if (
+                    w.how == "moved" && path != 0 && s.locals[s.root(path) - 1].index == local.index
+                ) {
+                    return sub
+                }
+            }
+        }
+    }
+}
+
 fn (s: Forward).move_site(
     b: BodyInput,
     src: diag::Source,
@@ -770,7 +818,10 @@ fn (s: Forward).move_site(
             }
             init = stmt.value.value
         }
-        ast::Stmt.Assign => init = stmt.value.value
+        ast::Stmt.Assign => {
+            let target: ast::ExprRef = stmt.value.target
+            init = s.given_in_index(src, a, target, local) ?? stmt.value.value
+        }
         ast::Stmt.Expr => init = stmt.value
         ast::Stmt.Ret => {
             if stmt.value.value == null {

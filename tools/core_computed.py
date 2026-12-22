@@ -1099,9 +1099,9 @@ def places(seed=1812):
                           [f'mut {place}', 'Cell{ a: u32.wrap(n), b: [1, u16.wrap(m), 3], c: -1 }'], ')', 96),
                     'b.x = mix(b.x, old.digest())'], step
 
-        # The right side runs before the left side's index (docs/syntax.md "Operators").
+        # The left side's index runs before the right side (docs/syntax.md "Operators").
         def step(b, v):
-            value, index = v['s'].next(), v['s'].next()
+            index, value = v['s'].next(), v['s'].next()
             b['row'][index % 4]['b'][k] = value & 0xffff
         return [f'b.row[usize(s->next() % 4)].b[{k}] = u16.wrap(s->next())'], step
 

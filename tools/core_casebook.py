@@ -186,7 +186,7 @@ COMPUTED = {
         'c_layouts': (30, 0, 'b48ea10084f0f3e74ae50328d157a17286353c733571d4a2b4a7df6ee40e7282'),
     },
     'places': {
-        'places': (240, 0, '1a4786b07229c1ab8d954fa230e93c122c299428b850ee81409a4cbc2a1fb6cd'),
+        'places': (240, 0, 'fdb1ae98be74917e06eade6044215242bbf5912328827ce4bafc7c473570e4a2'),
     },
     'ownership': {
         'owners': (540, 0, 'ce119b6dfef26ee787d50bc7baa01ba60140564288ddfd55abf951ff1cf206f3'),
