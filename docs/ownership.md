@@ -92,7 +92,7 @@ A view names a place without copying or moving it: `let x: T = place` of an owne
 
 - **Many readers or one writer**, checked per function body. A view holds its source until its last read on each path; changing or moving the source before then is `borrowed`. Fix: move the change below the last read, or `.clone()`.
 - A view can only be bound with `let`, read, compared, indexed, sliced, passed to a read-only parameter, or returned through `in`. Storing it (a field, `push`, `own`) is `view-store`; `var` is `view-var`; returning it without `in` is `view-return`. Each fix is `.clone()`.
-- A view of a temporary (`make()[0]`) is `view-temp`: bind the value first.
+- A view of a temporary (`make()[0]`) is `view-temp`: bind the value first. What a loop's header makes (`for x in make()`) lives until the loop ends, so the body may bind views of `x`; none leaves the loop.
 - A view never changes what it names (`rest = rest[1..]` is `slice-assign`): walk by index.
 - **Returning a view:** write `in` and one read-only or `mut` parameter after the return type. The body returns a part of that parameter (a new value is `view-lies`), also from a loop over it, with or without `mut`. The argument stays borrowed while the result is in use.
 - **Writable results** hand out a place: `mut V in m`, `?mut V in m`. `#also_mut` on a read-only method returning a view of its receiver also declares its `->` twin with a `mut` result: `m.get(k)` / `m->get(k)`. In an explicit function with a writable result, put `mut` on the result type, not on the `return` expression.

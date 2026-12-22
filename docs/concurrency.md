@@ -80,7 +80,7 @@ A `spawn` line is checked as the plain call; arguments are evaluated on that lin
 
 - The callee is a declared function or method called by name: a function value, anonymous function or `c::` function is `spawn-callee`; passing an anonymous function to the task is `spawn-anonymous`; a callee returning a view is `spawn-view`.
 - Plain data is copied in. Anything else the task borrows is declared outside the block and stays borrowed until the `}`: shared reads are fine, changing or moving it there is `borrowed-by-task`.
-- A value made inside the block goes in with `own x`, even if the callee only borrows it; bare, it is `spawn-borrow`. String literals without `${...}` and constants pass bare.
+- A value made inside the block goes in with `own x`, even if the callee only borrows it; bare, it is `spawn-borrow`. So is an item of a list that a loop inside the block makes in its header; with the block inside that loop, tasks read the item. String literals without `${...}` and constants pass bare.
 - A `mut` borrow inside a loop must be the item (or `chunks(n)` run) of the enclosing `for x in mut xs`, else `spawn-borrow`. A receiver goes `own` only if the method takes it `own`; else declare it before the block.
 - A capability passed to a task arrives narrowed by the block's cancellation. For a per-task deadline, bind `let io_t: std::Io = io.within(5s)` above the block; narrowing on the `spawn` line is `spawn-capability`. A `spawn` inside a `hold` into a `taskgroup` outside it is `spawn-in-hold`.
 
