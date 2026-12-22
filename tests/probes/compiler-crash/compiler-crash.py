@@ -74,10 +74,14 @@ link.unlink()
 address = r'at address 0x[0-9a-f]+\n'
 trap = signal.SIGTRAP if os.uname().machine in ('arm64', 'aarch64') else signal.SIGILL
 trapped = ('Trap ' if trap == signal.SIGTRAP else 'Illegal instruction ') + address
-overflow = r'(?:Segmentation fault|Bus error) ' + address + r'panic: stack overflow [^\n]*\n(?:  [^\n]*\n)*'
+# What a bus error adds, as a mapped file of the install that is cut short raises one.
+changed = (r'This is no bug if the files of this Kova install changed while it ran: '
+           r'put each version in a new directory\.\n')
+overflow = r'(?:Segmentation fault ' + address + '|Bus error ' + address + changed + ')'
+overflow += r'panic: stack overflow [^\n]*\n(?:  [^\n]*\n)*'
 for kind, status, said in [
         ('access', signal.SIGSEGV, 'Segmentation fault at address 0x10\n'),
-        ('bus', signal.SIGBUS, 'Bus error ' + address),
+        ('bus', signal.SIGBUS, 'Bus error ' + address + changed),
         ('trap', trap, trapped),
         ('divide', signal.SIGFPE, 'Arithmetic exception\n'),
         ('abort', signal.SIGABRT, 'Aborted\n'),
@@ -113,7 +117,7 @@ for sent, what in [(signal.SIGSEGV, 'Segmentation fault'), (signal.SIGBUS, 'Bus 
     child = start('busy')
     assert child.stdout.read(5) == 'ready'
     child.send_signal(sent)
-    ended(f'sent {sent.name} at work', child, sent, LINE + what + (r'(?: at address 0x[0-9a-f]+)?\n' if mac else r'\n'))
+    ended(f'sent {sent.name} at work', child, sent, LINE + what + (rf'(?: at address 0x[0-9a-f]+)?\n(?:{changed})?' if mac else r'\n'))
 
 
 def ran(*args):
