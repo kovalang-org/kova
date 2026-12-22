@@ -1,0 +1,161 @@
+import std::testing
+import kova_selfhost::abi
+import kova_selfhost::image
+
+test "static ELF headers, segments and relocated fields match readelf and objdump" {
+    let bytes: List<u8> = try X86_64_LINUX_MUSL.generated_elf(answer_program(1, Flaw.Sound), false)
+    testing::expect(bytes.len() == 0x2009)
+    // `readelf -Whl`: ELF64, little endian, EXEC, x86-64; the entry, the program headers at
+    // 64 and no section headers.
+    testing::expect(bytes[0..<7] == "\x7fELF\x02\x01\x01".bytes())
+    testing::expect(half(bytes, 16) == 2)
+    testing::expect(half(bytes, 18) == 62)
+    testing::expect(object_wide(bytes, 24) == 0x401130)
+    testing::expect(object_wide(bytes, 32) == 64)
+    testing::expect(object_wide(bytes, 40) == 0)
+    testing::expect(half(bytes, 54) == 56)
+    // Type, flags, offset, address, file size, memory size, alignment.
+    let headers: [4][7]u64 = [
+        [1, 4, 0, 0x400000, 0x123, 0x123, 0x1000],  // LOAD R: the headers and `answer`
+        [1, 5, 0x130, 0x401130, 0x14, 0x14, 0x1000],  // LOAD R E
+        [1, 6, 0x2000, 0x402000, 9, 0x2001, 0x2000],  // LOAD RW, with zero fill
+        [0x6474e551, 6, 0, 0, 0, 0, 16],  // GNU_STACK RW
+    ]
+    testing::expect(half(bytes, 56) == headers.len())
+    for k, want in headers {
+        let at: usize = 64 + k * 56
+        testing::expect(u64(object_word(bytes, at)) == want[0])
+        testing::expect(u64(object_word(bytes, at + 4)) == want[1])
+        testing::expect(object_wide(bytes, at + 8) == want[2])
+        testing::expect(object_wide(bytes, at + 16) == want[3])
+        testing::expect(object_wide(bytes, at + 24) == want[3])
+        testing::expect(object_wide(bytes, at + 32) == want[4])
+        testing::expect(object_wide(bytes, at + 40) == want[5])
+        testing::expect(object_wide(bytes, at + 48) == want[6])
+    }
+    testing::expect(bytes[0x120..<0x123] == [u8(0), 42, 0])
+    // `objdump -D -b binary -mi386:x86-64 --adjust-vma=0x401130`:
+    // 401130: movzbl -0x1016(%rip),%edi # 400121
+    // 401137: add    0x1ec3(%rip),%edi # 403000
+    testing::expect(
+        bytes[0x130..<0x13d]
+        == [u8(0x0f), 0xb6, 0x3d, 0xea, 0xef, 0xff, 0xff, 0x03, 0x3d, 0xc3, 0x1e, 0, 0],
+    )
+    testing::expect(object_wide(bytes, 0x2001) == 0x400122)
+}
+
+test "init and fini arrays sort by priority and are roots, live TLS has a template and dead sections go" {
+    var p = image::Packet<image::Image>.new(image::Image.new())
+    let entry: image::Span = packet_bytes(mut p, [24]u8.filled(0))
+    let template: image::Span = packet_bytes(mut p, [1, 2, 3, 4])
+    let pointer: image::Span = packet_bytes(mut p, [8]u8.filled(0))
+    let late: image::Span = packet_bytes(mut p, [0x90])
+    let early: image::Span = packet_bytes(mut p, [0xc3])
+    let last: image::Span = packet_bytes(mut p, [0xcc])
+    let array = image::Section{
+        permissions: image::Permissions.Writable,
+        alignment_log: 3,
+        bytes: pointer,
+        ..
+    }
+    let begin_name: image::Name = c_name(mut p, "__init_array_start")
+    let end_name: image::Name = c_name(mut p, "__fini_array_end")
+    let pointer_kind: u16 = abi::X86Fixup.Abs64.tag()
+    let thread_kind: u16 = abi::X86Fixup.ThreadPointer32.tag()
+    push_fragment(
+        mut p,
+        [
+            image::Section{ permissions: image::Permissions.Code, bytes: entry, .. },
+            image::Section{
+                permissions: image::Permissions.Writable,
+                alignment_log: 4,
+                bytes: template,
+                storage: image::Storage.ThreadLocal,
+                ..
+            },
+            image::Section{
+                permissions: image::Permissions.Writable,
+                alignment_log: 3,
+                zero_fill: 8,
+                storage: image::Storage.ThreadLocal,
+                ..
+            },
+            array,
+            array,
+            array,
+            image::Section{ permissions: image::Permissions.Code, bytes: late, .. },
+            image::Section{ permissions: image::Permissions.Code, bytes: early, .. },
+            image::Section{ permissions: image::Permissions.Code, bytes: last, .. },
+            // Nothing reaches this one.
+            image::Section{ permissions: image::Permissions.ReadOnly, zero_fill: 8192, .. },
+            array,
+        ],
+        [
+            local_symbol(0, 0, 24),
+            thread_symbol(1, 4),
+            thread_symbol(2, 8),
+            image::Symbol{ linkage: image::Linkage.Imported{ name: begin_name }, .. },
+            image::Symbol{ linkage: image::Linkage.Imported{ name: end_name }, .. },
+            local_symbol(6, 0, 1),
+            local_symbol(7, 0, 1),
+            local_symbol(8, 0, 1),
+        ],
+        [
+            code_fixup(0, 1, thread_kind, 0),
+            code_fixup(4, 2, thread_kind, 0),
+            code_fixup(8, 3, pointer_kind, 0),
+            code_fixup(16, 4, pointer_kind, 0),
+            image::Fixup{ section: 3, offset: 0, symbol: 5, kind: pointer_kind, .. },
+            image::Fixup{ section: 4, offset: 0, symbol: 6, kind: pointer_kind, .. },
+            image::Fixup{ section: 5, offset: 0, symbol: 7, kind: pointer_kind, .. },
+            image::Fixup{ section: 10, offset: 0, symbol: 7, kind: pointer_kind, .. },
+        ],
+    )
+    var source = Source.of(own p)
+    let plain = SectionMeta{ .. }
+    source->push_meta(
+        [
+            plain,
+            plain,
+            plain,
+            SectionMeta{ array: ArrayKind.Init, priority: null, .. },
+            SectionMeta{ array: ArrayKind.Init, priority: 5, .. },
+            SectionMeta{ array: ArrayKind.Fini, priority: null, .. },
+            plain,
+            plain,
+            plain,
+            plain,
+            SectionMeta{ array: ArrayKind.Init, priority: 65535, .. },
+        ],
+        [],
+        [],
+        null,
+    )
+    let b: List<u8> = try (own source).object_elf()
+    let tls: usize = program_header_of(b, 7)
+    testing::expect(tls == 64 + 56 * 3)
+    testing::expect(object_wide(b, tls + 8) == 0x1a0)
+    testing::expect(object_wide(b, tls + 16) == 0x4021a0)
+    testing::expect(object_wide(b, tls + 32) == 4)
+    testing::expect(object_wide(b, tls + 40) == 16)
+    testing::expect(object_wide(b, tls + 48) == 16)
+    // The two thread-locals, from the thread pointer after the template.
+    testing::expect(object_word(b, 0x158) == u32.wrap(-16))
+    testing::expect(object_word(b, 0x15c) == u32.wrap(-8))
+    testing::expect(object_wide(b, 0x160) == 0x402180)
+    testing::expect(object_wide(b, 0x168) == 0x4021a0)
+    // Init by priority, the one without a priority last of all; then fini.
+    testing::expect(object_wide(b, 0x180) == 0x401171)
+    testing::expect(object_wide(b, 0x188) == 0x401172)
+    testing::expect(object_wide(b, 0x190) == 0x401170)
+    testing::expect(object_wide(b, 0x198) == 0x401172)
+    testing::expect(b[0x1a0..] == [1, 2, 3, 4])
+}
+
+fn thread_symbol(section: u32, size: u64) image::Symbol {
+    return image::Symbol{
+        linkage: image::Linkage.Local{ range: image::Range{ section: section, size: size, .. } },
+        storage: image::Storage.ThreadLocal,
+        ..
+    }
+}
