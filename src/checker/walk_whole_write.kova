@@ -1,6 +1,7 @@
 //! An assignment to the bare name of a writable view. The name alone would be
 //! the function's own: the value behind it is written with `.*`, and the
-//! items of a slice with `[..]`.
+//! items of a slice with `[..]`. Inside a type's own `cleanup` its value can't
+//! be written whole at all.
 import kova_compiler::ast
 import kova_compiler::checked
 import kova_compiler::diag
@@ -105,4 +106,72 @@ fn assigned_piece(
         return diag::Piece{ start: old.start, end: old.end, text: target.clone(), .. }
     }
     return diag::Piece{ start: old.start, end: end, text: "${target}${rest}", .. }
+}
+
+// Whether `e` names the value whose own `cleanup` this body is.
+fn (s: Walk).is_cleaned(b: BodyInput, src: diag::Source, a: ast::Arena, e: ast::ExprRef) bool {
+    if s.child || s.poisoned || b.fixed_by != "std::Cleanup" {
+        return false
+    }
+    let k: ast::ExprKind = a.expr(e.strip_parens(a)).kind
+    match k {
+        ast::ExprKind.Name => return s.slot(src.spelling(k.text)) == 1
+        _ => return false
+    }
+}
+
+// The value assigned over would be dropped, which calls this `cleanup` on it again.
+fn (s: mut Walk)->assigns_cleaned(
+    src: diag::Source,
+    a: ast::Arena,
+    write: ast::Assign,
+    written: ast::ExprRef,
+) {
+    let name: String = source_of(src, a, written)
+    let op: ?ast::BinOp = write.op
+    let symbol: String
+    if op == null {
+        symbol = "="
+    } else {
+        symbol = "${op.symbol()}="
+    }
+    let place: String = source_of(src, a, write.target)
+    let what: String = "`${place} ${symbol} …` drops the value in `${name}`"
+    s->cleaned_again(src, a.expr(write.target).start, name, what)
+}
+
+// `mem::replace` and `mem::swap` hand the value to a local or a temporary, and nothing
+// a `cleanup` can reach outlives the call: it is dropped before the `cleanup` returns.
+fn (s: mut Walk)->takes_cleaned(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    call: ast::ExprRef,
+    args: []ast::ExprRef,
+) {
+    for arg in args {
+        let k: ast::ExprKind = a.expr(arg.strip_parens(a)).kind
+        match k {
+            ast::ExprKind.BorrowMut => {
+                if s.is_cleaned(b, src, a, k.value) {
+                    let name: String = source_of(src, a, k.value)
+                    let what: String = "this takes the value out of `${name}`, and it is dropped before `cleanup` returns"
+                    s->cleaned_again(src, a.expr(call).start, name, what)
+                    return
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn (s: mut Walk)->cleaned_again(src: diag::Source, at: u32, name: String, what: String) {
+    s.reports->add(
+        src,
+        at,
+        "cleanup-assign",
+        "${what}, which calls this `cleanup` on it again, inside itself",
+        "leave `${name}` in place, as its fields are dropped after its `cleanup`: set the fields that must change, as in `${name}.f = …`, or `match` on `${name}` and `return` where there is nothing to free",
+    )
+    s->missing(203)
 }

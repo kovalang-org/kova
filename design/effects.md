@@ -346,6 +346,7 @@ let secret = try terminal->read_secret(1024, io)
 - **Reading or writing a file changes it, because either moves its position.** A file in use is a `var`, and the call shows `->`. `to.sync(io)` moves no position, so it takes the dot.
 - **Two mistakes panic**: dropping an `Io`'s world (a `testing::World`) while something it opened is still alive, and using a file through an `io` of another world ([Effects](#effects)).
 - **`std::Cleanup` is the one cleanup hook: `fn (x: mut Self)->cleanup()`.** It takes no other parameter, so it can never be handed a capability. A wrapper around a C handle uses it too. Only the compiler calls `cleanup`, once per value, before the value's fields are dropped. `x->cleanup()` doesn't compile, since `x` would be dropped again at the end of its scope.
+- **A `cleanup` doesn't replace the value it is given: `x.* = …`, `mem::replace(mut x, …)` and `mem::swap` with `x` don't compile there** (`cleanup-assign`). Each drops the value that was in `x`, which calls `cleanup` on it again, and so on until the stack overflows; Rust's `*self = …` in `drop` does the same and compiles. A value taken out is dropped too, since nothing a `cleanup` can reach outlives the call. Setting `x`'s fields does the work, or a `match` that returns where there is nothing to free: the fields left in `x` are dropped after its `cleanup`. A function that `cleanup` calls and that assigns the whole value isn't caught, as a body is checked from signatures alone.
 - **There is no `defer`.** Work that needs I/O at an exit, such as rolling back a transaction, is written out on the failure path, where its own error can be handled.
 
 ```rust
@@ -387,6 +388,7 @@ fn (db: mut Db)->transfer(amount: u64, io: std::Io) !DbError {
 - **Each `stdout::print` is a system call**, so many small writes go through a `std::BufferedWriter`. A `stdout::print` shows before bytes a buffered writer on the same stream still holds, so a program that mixes the two flushes before it prints.
 - **`stderr::print` reports nothing when standard error is gone.**
 - **A `match` on a failed write names kinds a write can't give**, such as `NotFound` or `CertificateUntrusted`, because one `std::IoError` holds every I/O call's kinds. A new kind, such as `UnknownProgram`, is one more arm in every exhaustive `match`.
+- **A `cleanup` that first empties the value and then assigns it whole is refused too**, though its second run would find nothing to do and end.
 - **Errors from closing are discarded.** Code that cares calls `sync` or `finish` first.
 - **Work that needs I/O at an exit, such as a rollback, is written by hand** on each failure path, with no `defer`.
 - **A buffered writer in a field or a container isn't checked.** A forgotten `finish` there loses its output with no panic, and only a test that reads the output catches it.
@@ -457,6 +459,7 @@ fn (db: mut Db)->transfer(amount: u64, io: std::Io) !DbError {
 | `defer` | Ownership already does its main job, a `defer` can be forgotten, and a deferred call can't pass its error up. It can be added later. |
 | Must-close types: a drop is an error, and the program calls `f.close(io)` | It needs `defer`, and spreads to every struct, collection and generic that holds a resource. |
 | A scoped block, as Python's `with` | A resource couldn't outlive its block, so there could be no connection pools. |
+| `x.* = …` in `x`'s own `cleanup` dropping the old value without its `cleanup` | The same line would drop differently there than everywhere else, and nothing on it shows that a `cleanup` is skipped. |
 | Cleanup given an `io`, passed by the compiler from scope | It is a hidden parameter, and ambiguous with two `Io` values in scope. |
 | `time::now(io) - start` refused where `start` is a `let` of `time::now`, with `time::monotonic` at both ends as its fix | The two differ wherever the clock is set inside the span: set back 2 s, the calendar span is 2 s shorter, the monotonic one isn't. A check that the clock was set, `(time::now(io) - wall) - (time::monotonic(io) - mono)`, means the calendar span, and the fix would make it 0s; so does a simulated test after `sim.set_now(t)`. The fix would change what right code does ([Tooling](tooling.md#tooling)). |
 | Go's single `Time` with a hidden monotonic reading | The clock `now - start` uses would depend on where `start` came from (a file's time or a parsed one has none), and two values of one moment could differ. |
