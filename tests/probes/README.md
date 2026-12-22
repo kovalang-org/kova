@@ -54,6 +54,7 @@ To update, select a fixed [Debian snapshot](https://snapshot.debian.org/) of `ma
 | Closures, interfaces and function values | `generic-code` |
 | C ABI and OS linking | `c-,overaligned,paired-c-abi,system-cc` |
 | The bundled heap (`vendor/mimalloc`, `bundleHeap`), on every mimalloc bump | `static-heap,overaligned,allocator` |
+| Key bytes std wipes before it frees them | `crypto` |
 | Drops, allocation, clone, recursive values and helpers | `allocator,checked-heap,container-drop,drop-,owned-drop,recursive,value-walk` |
 | Formatting, fixed arrays and vectors | `tags-format,lanes` |
 | Frame layout: homes, spill slots and places shared across live ranges | `frame-sharing` |
