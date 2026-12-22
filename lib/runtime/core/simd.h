@@ -19,8 +19,10 @@ KOVA_HALVE_SUM(double, f64)
 // registers, 8 times as fast as a sum from left to right, one long chain of additions (one
 // of 32 bytes GCC keeps in memory where there is no AVX, as slow as that chain). The items past the last whole run of
 // 8 go to their partials one by one.
+// Items may have only byte alignment, as those of a packed C array.
 #define KOVA_SUM_TAIL(T, N)                                                                      \
-    KOVA_FN T kova_sum_tail_##N(T *p, const T *items, size_t whole, size_t count) {              \
+    typedef T kova_sum_item_##N __attribute__((aligned(1)));                                     \
+    KOVA_FN T kova_sum_tail_##N(T *p, const kova_sum_item_##N *items, size_t whole, size_t count) { \
         for (size_t i = whole; i < count; i++) p[i % 8] += items[i];                             \
         return kova_halve_sum_##N(p, 8);                                                         \
     }
@@ -29,8 +31,9 @@ KOVA_SUM_TAIL(double, f64)
 typedef float kova_sum4_f32 __attribute__((vector_size(16), aligned(4)));
 typedef double kova_sum2_f64 __attribute__((vector_size(16), aligned(8)));
 
-KOVA_FN float kova_sum_f32(const float *items, size_t count, const char *at) {
+KOVA_FN float kova_sum_f32(const void *data, size_t count, const char *at) {
     (void)at;
+    const kova_sum_item_f32 *items = data;
     kova_sum4_f32 a = {0}, b = {0}, x;
     size_t whole = count - count % 8;
     for (size_t i = 0; i < whole; i += 8) {
@@ -45,8 +48,9 @@ KOVA_FN float kova_sum_f32(const float *items, size_t count, const char *at) {
     return kova_sum_tail_f32(p, items, whole, count);
 }
 
-KOVA_FN double kova_sum_f64(const double *items, size_t count, const char *at) {
+KOVA_FN double kova_sum_f64(const void *data, size_t count, const char *at) {
     (void)at;
+    const kova_sum_item_f64 *items = data;
     kova_sum2_f64 a = {0}, b = {0}, c = {0}, d = {0}, x;
     size_t whole = count - count % 8;
     for (size_t i = 0; i < whole; i += 8) {
@@ -78,8 +82,11 @@ KOVA_RT_COLD kova_slice_sum_fail(const char *type, const char *at) {
 // a block of 2^31 items at a time, which no block can overflow, then in `TOTAL`, 128 bits:
 // a C compiler adds them in vectors, 3 to 4 times as fast as a checked sum, which adds one
 // item at a time (GCC 15 and Clang 21).
+// A packed C array may be read as a slice, with only byte alignment.
 #define KOVA_SLICE_SUM_INT(T, N, W, TOTAL)                                                       \
-    KOVA_FN T kova_sum_##N(const T *items, size_t count, const char *at) {                       \
+    typedef T kova_sum_item_##N __attribute__((aligned(1)));                                     \
+    KOVA_FN T kova_sum_##N(const void *data, size_t count, const char *at) {                     \
+        const kova_sum_item_##N *items = data;                                                   \
         TOTAL total = 0;                                                                         \
         for (size_t start = 0; start < count;) {                                                 \
             size_t end = count - start > ((size_t)1 << 31) ? start + ((size_t)1 << 31) : count;  \
@@ -102,8 +109,7 @@ KOVA_RT_COLD kova_slice_sum_fail(const char *type, const char *at) {
 // modulo 2^64 to recover the total's bits, even if the biased total crossed 2^63.
 // For unsigned items the OR bounds each item directly; multiply in 128 bits so the
 // bound itself can't wrap. If the bound proves nothing, sum again in 128 bits:
-// even 2^64 - 1 items can't overflow the wider type.
-// A packed C array may be read as a slice, with only byte alignment.
+// even 2^64 - 1 items can't overflow the wider type. The data may be packed too.
 typedef uint64_t kova_sum2_u64 __attribute__((vector_size(16), aligned(8)));
 #define KOVA_SLICE_SUM_WIDE(T, N, TOTAL, SIGNED)                                              \
     KOVA_FN T kova_sum_load_##N(const unsigned char *items, size_t i) {                        \
