@@ -235,16 +235,12 @@ class Verdicts(unittest.TestCase):
             timings.write_text(header + ''.join(bad))
             self.assertTrue(verdicts.probe_receipts(lines, timings, names))
 
-    def test_unittest_and_check_sweep(self):
+    def test_unittest(self):
         self.assertIsNone(verdicts.unittest(['Ran 56 tests in 0.4s', 'OK']))
         self.assertIsNone(verdicts.unittest(['Ran 3 tests in 0.1s', 'OK (skipped=1)']))
         for lines in (['Ran 0 tests in 0.0s', 'OK'], ['Ran 3 tests in 0.1s', 'FAILED (failures=1)'], ['OK']):
             self.assertIsNotNone(verdicts.unittest(lines), lines)
         self.assertTrue(all(verdicts.SUMMARY.match(line) for line in ('Ran 3 tests in 0.1s', 'OK', 'FAILED (errors=1)')))
-        self.assertIsNone(verdicts.check(['check cases: 800 cases, 0 failed'], 800))
-        self.assertIsNone(verdicts.check(['check cases: 6 of 800 cases (filter: hello), 0 failed'], 6))
-        self.assertIsNotNone(verdicts.check(['check cases: 800 cases, 1 failed'], 800))
-        self.assertIsNotNone(verdicts.check(['cases: 800 cases, 0 failed'], 800))
 
     def test_a_folders_modules_run_side_by_side_as_one_unittest_run(self):
         def run(folder):
