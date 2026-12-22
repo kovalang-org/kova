@@ -446,6 +446,7 @@ class CheckCases(unittest.TestCase):
                 phase = len(calls) % 3
                 self.assertEqual(env.get('KOVA_INTERNAL_NO_STD_PACK'), None if phase == 2 else '1')
                 self.assertEqual((env['KOVA_CACHE'], env['KOVA_INTERNAL_RESULT_HASHES_ALL']), ('0', '1'))
+                self.assertEqual(env['KOVA_INTERNAL_STD_PACK_DIFF'], '1')
                 calls.append(argv[1])
                 (cwd / '.fragment-results').write_bytes(installed if phase == 2 else source)
                 return results[phase == 2]

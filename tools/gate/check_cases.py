@@ -103,8 +103,10 @@ def pack_hits(source, installed):
 def compare_packs(job):
     """Each command's fragments with the installed std packs against those compiled from source; the receipts of
     what matched go to `job.notes`."""
+    # STD_PACK_DIFF puts the image's number before each symbol: a package's programs each have a `main`.
     env = job.env | dict(KOVA_CACHE='0', KOVA_CACHE_VERIFY='0', KOVA_INTERNAL_RESULT_HASHES='.fragment-results',
-                         KOVA_INTERNAL_RESULT_HASHES_ONLY='1', KOVA_INTERNAL_RESULT_HASHES_ALL='1')
+                         KOVA_INTERNAL_RESULT_HASHES_ONLY='1', KOVA_INTERNAL_RESULT_HASHES_ALL='1',
+                         KOVA_INTERNAL_STD_PACK_DIFF='1')
     for command in CACHE_COMMANDS['std-pack-diff']:
         for phase in PACK_PASSES:
             settings = env if phase == 'pack' else env | {'KOVA_INTERNAL_NO_STD_PACK': '1'}
