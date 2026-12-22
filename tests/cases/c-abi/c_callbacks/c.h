@@ -31,3 +31,9 @@ int set_option(int option, ...);
 // Calls `visit` with `ctx`, and says whether `ctx` is `at`: the address C borrowed is the
 // context's own, which C may hold while the call runs.
 int borrowed_at(visit_fn visit, void *ctx, const void *at);
+
+// What a run of callbacks came to, returned whole: in registers, and through memory the caller gives.
+typedef struct { int calls; void *ctx; } tally;
+typedef struct { int64_t calls, first, last, sum; } wide_tally;
+tally each_tally(const int *xs, size_t n, visit_fn visit, void *ctx);
+wide_tally sum_of(int64_t (*step)(int64_t), int64_t (*last)(int64_t), int64_t n);

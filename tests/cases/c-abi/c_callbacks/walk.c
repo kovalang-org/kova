@@ -40,3 +40,15 @@ int borrowed_at(visit_fn visit, void *ctx, const void *at) {
     visit(ctx, 0);
     return ctx == at;
 }
+
+tally each_tally(const int *xs, size_t n, visit_fn visit, void *ctx) {
+    each(xs, n, visit, ctx);
+    tally t = {(int)n, ctx};
+    return t;
+}
+
+wide_tally sum_of(int64_t (*step)(int64_t), int64_t (*last)(int64_t), int64_t n) {
+    wide_tally t = {n, step(0), last(n), 0};
+    for (int64_t i = 0; i < n; i++) t.sum += step(i);
+    return t;
+}

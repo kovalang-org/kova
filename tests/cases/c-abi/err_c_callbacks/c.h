@@ -13,3 +13,6 @@ struct handler {
 };
 
 int set_option(int option, ...);
+
+typedef struct { int calls; void *ctx; } tally;
+tally each_tally(const int *xs, size_t n, visit_fn visit, void *ctx);
