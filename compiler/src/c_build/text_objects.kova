@@ -59,10 +59,9 @@ fn text_env(env: []String) List<String> {
 // cache can't answer for the source: the caller then compiles it as without a cache, and
 // reports what the preprocessor failed on.
 //
-// The caller admits only Kova's own flags (`cacheable_command`). None names a precompiled
-// header, a module, a profile or a plugin, or asks for debug information, which would hold the
-// working directory. `std`'s C is left out: a macOS install ships it compiled, and a build's
-// own copy of it isn't for keeping.
+// The caller admits only Kova's own flags (`cacheable_command`). None names a module, a profile
+// or a plugin, or asks for debug information, which would hold the working directory. `std`'s
+// C, compiled on a Mac under a sanitizer or from a live tree, has an `--include`.
 fn (batch: mut Objects)->text_object(
     source: SourceJob,
     words: []String,
@@ -71,14 +70,14 @@ fn (batch: mut Objects)->text_object(
     out: String,
     io: std::Io,
 ) ?CompileResult!CompileError {
-    if batch.cache == null || source.in_std || !source.path.ends_with(".c") {
+    if batch.cache == null || !source.path.ends_with(".c") {
         return null
     }
     // There is no record of lookups here for a finished program to be checked against.
     batch.evidence.enabled = false
     let job = TextJob{ words: words.clone(), env: env.clone(), cwd: cwd.clone(), out: out.clone() }
     let seen: ?TextInputs = job.inputs(io)
-    if seen == null || !asm_reads_no_file(seen.text) {
+    if seen == null || job.precompiled() || !asm_reads_no_file(seen.text) {
         return null
     }
     let tool: ?store::Key = batch->tool_identity(job, io)
@@ -96,7 +95,7 @@ fn (batch: mut Objects)->text_object(
     if batch.cache == null {
         return null
     }
-    if pin_text_object(batch.cache, batch.dir, out, record, io) {
+    if pin_text_object(batch.cache, batch.dir, out, record, source.in_std, io) {
         return CompileResult.Made{
             object: CompiledObject{ path: out.clone(), inputs: own inputs, cached: true },
         }
@@ -125,6 +124,7 @@ fn (batch: mut Objects)->text_object(
         seen.lists_same(deps, out, io)
         && job.inputs(io) == seen
         && seen.directories(cwd, batch.dir, io) == dirs
+        && !job.precompiled()
         && job.identity(io) == tool
         && object_key(env, words, seen.digest(tool), source.generated, io) == record
     ) {
@@ -132,7 +132,7 @@ fn (batch: mut Objects)->text_object(
         let kept: !std::IoError = keep_object(
             batch.cache,
             record,
-            object_file(name, false),
+            object_file(name, source.in_std),
             out,
             name.bytes().clone(),
             io,
@@ -142,8 +142,15 @@ fn (batch: mut Objects)->text_object(
     return CompileResult.Made{ object: CompiledObject{ path: out.clone(), inputs: own inputs, .. } }
 }
 
-fn pin_text_object(cache: fs::Dir, build: String, out: String, record: String, io: std::Io) bool {
-    let pinned: bool!std::IoError = pin_recorded(cache, build, out, record, io)
+fn pin_text_object(
+    cache: fs::Dir,
+    build: String,
+    out: String,
+    record: String,
+    in_std: bool,
+    io: std::Io,
+) bool {
+    let pinned: bool!std::IoError = pin_recorded(cache, build, out, record, in_std, io)
     return pinned.error == null && pinned
 }
 
@@ -153,6 +160,7 @@ fn pin_recorded(
     build: String,
     out: String,
     record: String,
+    in_std: bool,
     io: std::Io,
 ) bool!std::IoError {
     hold try cache.open_lock(".", fs::LockMode.Shared, io) {
@@ -161,7 +169,7 @@ fn pin_recorded(
             return false
         }
         let dest: fs::Dir = try fs::Dir.open(build, io)
-        let name: String = object_file(loaded.bytes, false)
+        let name: String = object_file(loaded.bytes, in_std)
         if !pin_object(cache, name, dest, path::basename(out), loaded.digest, io) {
             return false
         }
@@ -169,6 +177,23 @@ fn pin_recorded(
         if file.touch_atime(io).error != null {}
         return true
     }
+}
+
+// Whether Clang's driver would load a precompiled header for an `--include`: it takes one beside
+// the path as given, from the working directory. The text would lack its declarations.
+fn (job: TextJob).precompiled() bool {
+    for word in job.words {
+        if !word.starts_with("--include=") {
+            continue
+        }
+        let header: String = absolute_input(job.cwd, word.trim_prefix("--include="))
+        for ending in [".pch", ".gch"] {
+            if stat_path("${header}${ending}").error != StatError.Missing {
+                return true
+            }
+        }
+    }
+    return false
 }
 
 // Preprocesses the source as its compile would, and reads each file it named. Null where the

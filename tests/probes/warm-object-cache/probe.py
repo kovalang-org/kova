@@ -8,8 +8,8 @@ import subprocess
 import sys
 
 # On macOS a build links the install's archives of the runtime and of `std`'s C, so the
-# cache holds the package's objects alone; a sanitized build there compiles the runtime and doesn't
-# keep it. On Linux a build with the system `cc` links the objects of `std`'s C that the install
+# cache holds the package's objects alone; a sanitized build there compiles both, and keeps `std`'s
+# C. On Linux a build with the system `cc` links the objects of `std`'s C that the install
 # ships (`std-pie`), if it does; any other build compiles `std`'s C and keeps it. It links the
 # install's runtime object but where it compiles the runtime too and keeps it (`runtime`): under a
 # sanitizer, or for another Linux.
@@ -181,7 +181,7 @@ def check(kova, work, target, route, cc, args, *, written=False, runs=True, mixe
         expect_symbols([p for p in cold if p.parent == cache / 'obj' and p.suffix == '.o'],
                        {'cache_probe_input', 'cache_probe_value', *(('kova_native_status',) if runtime and not MACOS else ())}, route)
         std = [p for p in cold if p.name.startswith('std-') and p.suffix == '.o']
-        if MACOS or cc == 'cc' and not library and ships_std(kova):
+        if (not runtime) if MACOS else cc == 'cc' and not library and ships_std(kova):
             assert not std, f"{route}: compiled std's C, which the install ships"
         else:
             expect_symbols(std, {'kova_math_sin'}, route)
