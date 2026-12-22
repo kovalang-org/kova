@@ -40,6 +40,10 @@ kova=$1
 runtime=$(dirname "$kova")/kova-runtime
 # A machine cache of the check's own: what a build adds to it is part of what this checks.
 export XDG_CACHE_HOME="$work/cache"
+# Where `run` and `test` write a program to start it, as on macOS: in this directory, the only one from which
+# check_bare_mac.py lets a `kova` start programs.
+mkdir "$work/tmp"
+export TMPDIR="$work/tmp"
 cp -R tests/cases/programs/hello tests/cases/programs/lru tests/cases/security/crypto_no_cache "$work/"
 cd "$work"
 
