@@ -1,0 +1,80 @@
+import std
+import std::testing
+import kova_selfhost::checked
+import kova_selfhost::checker
+import kova_selfhost::diag
+import kova_selfhost::parser
+import kova_selfhost::std_assets
+
+// Where the missing cache is reported when `texts`, one file each, call the C of `std::crypto`.
+fn missing_crypto_cache(texts: []String, io: std::Io) diag::Diagnostic!std::IoError {
+    let library: ?checker::Prefix = installed_std(true, io)
+    if library == null {
+        panic("no installed std")
+    }
+    let slots: ?std_assets::HeaderSlots = library.std_files().slots
+    if slots == null {
+        panic("std has no c.h")
+    }
+    let slot: ?usize = slots.names().index_of("crypto")
+    if slot == null {
+        panic("std::crypto has no c.h")
+    }
+    var m = checked::Module.new()
+    let name: checked::Text = m->intern("digest")
+    m->add_function(
+        checked::Function{
+            pack_flags: std_assets::PackFlags{ c: u32(1) << u32(slot), .. },
+            name: name,
+            file: name,
+            params: 0,
+            ret: null,
+            in_std: true,
+            body: checked::BodyId.of(0),
+            ..
+        },
+    )
+    var sources = List<diag::Source>.new()
+    for i, text in texts {
+        sources->push(diag::Source.init("${i}.kova", text.clone()))
+    }
+    var reports = diag::DiagnosticList{ .. }
+    let units: List<checker::Unit>!parser::Error = checker::read_units(
+        mut sources,
+        checker::Reading{ .. },
+        mut reports,
+        io,
+    )
+    if units.error != null {
+        panic("the sample does not parse")
+    }
+    // The units took the sources; the check has them back when it reports.
+    for i, u in units {
+        sources[i] = u.src.clone()
+    }
+    let said: bool!checker::RowError = missing_std_c_cache(m, library, units, sources, mut reports)
+    testing::expect(said.error == null && said && reports.items.len() == 1)
+    return reports.items[0].clone()
+}
+
+test "with no cache, std's C is reported at the first import that reaches it" (io: std::Io) {
+    let d: diag::Diagnostic = try missing_crypto_cache(
+        ["import std::ascii\n", "// b\nimport std::x509\n"],
+        io,
+    )
+    testing::expect(d.name == "std-c-cache" && d.file == "1.kova" && d.line == 2 && d.col == 8)
+    testing::expect(
+        d.message.starts_with("`std::x509` imports `std::crypto`, which has C of its own"),
+    )
+}
+
+test "with no cache, an import of the module with the C is reported before an earlier one that reaches it" (
+    io: std::Io,
+) {
+    let d: diag::Diagnostic = try missing_crypto_cache(
+        ["import std::x509\n", "import std::x509\nimport std::crypto\n"],
+        io,
+    )
+    testing::expect(d.name == "std-c-cache" && d.file == "1.kova" && d.line == 2 && d.col == 8)
+    testing::expect(d.message.starts_with("`std::crypto` has C of its own"))
+}

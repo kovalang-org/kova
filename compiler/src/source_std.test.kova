@@ -1,10 +1,14 @@
 import std
+import std::fs
 import std::testing
 import kova_selfhost::c_build
 import kova_selfhost::c_table
 import kova_selfhost::checker
 import kova_selfhost::diag
+import kova_selfhost::host
+import kova_selfhost::package
 import kova_selfhost::parser
+import kova_selfhost::std_assets
 import kova_selfhost::target
 
 test "source library preserves file order, pending bodies and module line ownership" (io: std::Io) {
@@ -51,4 +55,127 @@ test "foreign C tables use both components of the command target" {
     testing::expect(mac.arch == c_table::Arch.Arm64 && mac.os == c_table::Os.Macos)
     let windows: c_table::Target = c_build::c_target(target::ALL[4])
     testing::expect(windows.arch == c_table::Arch.X8664 && windows.os == c_table::Os.Windows)
+}
+
+// Std's own source in this repository, to be read for `build_for`.
+fn repo_std(build_for: target::Target, io: std::Io) StdProducer!std::IoError {
+    let root: String = package::join(try test_repo(io), "lib/std")
+    let files: checker::StdFiles = checker::StdFiles.of(try live_std_paths(root, io))
+    var texts = List<String>.new()
+    for f in files.all() {
+        texts->push(try package::read_file("${root}/${f.name.trim_prefix("std/")}", io))
+    }
+    return StdProducer{
+        root: own root,
+        files: own files,
+        texts: own texts,
+        build_for: build_for,
+        ..
+    }
+}
+
+// The file of a table's first function.
+fn first_file(table: c_table::Table) List<u8> {
+    return table.path_bytes(table.functions()[0].value.at.file)
+}
+
+test "each c.h of std reads without an error for every target, the same from any directory" (
+    io: std::Io,
+) {
+    var s: StdProducer = try repo_std(target::LINUX_X86_64, io)
+    let slots: ?std_assets::HeaderSlots = s.files.slots.clone()
+    if slots == null {
+        panic("std has no c.h")
+    }
+    testing::expect(slots.names().len() != 0)
+    let dir: String = try fs::mkdtemp(io)
+    let copy: String = "${dir}/c.h"
+    for name in slots.names() {
+        let module: String = "std::${name.replace_all("/", "::")}"
+        let path: String = "${s.root}/${name}/c.h"
+        try put_product(copy, try package::read_file(path, io), io)
+        for t in target::ALL {
+            s.build_for = t
+            let here: c_table::Table = try s.table(module, path, io)
+            let there: c_table::Table = try s.table(module, copy, io)
+            if here.errors().len() != 0 {
+                panic("${path} has an error for ${t.name()}")
+            }
+            testing::expect(here.functions().len() != 0)
+            testing::expect(here.table_bytes() == there.table_bytes())
+            // A location is relative to the module's directory, wherever that is.
+            testing::expect(first_file(here) == path.bytes())
+            testing::expect(first_file(there) == copy.bytes())
+        }
+        try fs::remove(copy, io)
+    }
+    try fs::remove_tree(dir, io)
+}
+
+test "std's C tables never read this machine's headers" (io: std::Io) {
+    let dir: String = try fs::mkdtemp(io)
+    try fs::mkdir("${dir}/m", io)
+    try put_product("${dir}/m/c.h", "#include <stdio.h>\nint f(void);\n", io)
+    let s = StdProducer{
+        root: dir.clone(),
+        files: checker::StdFiles.of(["m/c.h", "m/m.kova"]),
+        texts: List<String>.from(["import c\n\npub fn g() { c::f() }\n"]),
+        build_for: host::running_target(),
+        ..
+    }
+    let table: c_table::Table = try s.table("std::m", "${dir}/m/c.h", io)
+    testing::expect(table.errors().len() == 1)
+    try fs::remove_tree(dir, io)
+}
+
+test "a program that imports one module of std checks, whichever module it is" (io: std::Io) {
+    let s: StdProducer = try repo_std(host::running_target(), io)
+    let dir: String = try fs::mkdtemp(io)
+    var assets = CommandStd{ .. }
+    for module in s.files.modules() {
+        try put_product("${dir}/main.kova", "import ${module}\n\nfn main() {}\n", io)
+        var local = package::Local{ .. }
+        local.files->push(
+            package::File{
+                path: "main.kova",
+                read: "main.kova",
+                module: "",
+                root: true,
+                package: null,
+                ..
+            },
+        )
+        let input = CheckInput{
+            dir: dir.clone(),
+            local: own local,
+            release: false,
+            report_format: true,
+            inputs: SourceInputs.new(),
+            build_for: host::running_target(),
+            ..
+        }
+        var inventory = checker::CheckInventory{ .. }
+        let checked: CheckAttempt = input.run_with_library(mut assets, null, mut inventory, io)
+        match checked {
+            CheckAttempt.Checked => {
+                // An import nothing uses is a warning, except of the modules only std may import.
+                let diags: []diag::Diagnostic = checked.snapshot.diags
+                let want: String
+                if checker::std_only_of(module) != null {
+                    want = "not-built"
+                } else {
+                    want = "unused-import"
+                }
+                for d in diags {
+                    if d.name != want || d.file != "main.kova" {
+                        panic("import ${module}: ${d.file}:${d.line}: ${d.message}")
+                    }
+                }
+                testing::expect(diags.len() == 1)
+            }
+            _ => panic("import ${module}: not checked")
+        }
+        try fs::remove("${dir}/main.kova", io)
+    }
+    try fs::remove_tree(dir, io)
 }
