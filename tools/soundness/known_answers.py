@@ -1213,6 +1213,10 @@ def parsed(text):
     for line in text.split('\n'):
         if line == '}':
             open_.pop()
+        elif line == '} else {':
+            open_.pop()
+            open_[-1][-1].other = []
+            open_.append(open_[-1][-1].other)
         elif line:
             open_[-1].append(N(line, [] if line.endswith('{') else None))
             if line.endswith('{'):

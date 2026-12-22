@@ -91,6 +91,11 @@ def said(args, package, kit, files, texts, keep=False):
     return {i: tuple(text for _, text in sorted(some)) for i, some in found.items()}
 
 
+def wrong(text):
+    """Whether it is an error; one in a function that no test reaches is shown as a warning."""
+    return ' error[' in text.split('\n')[0] or 'so this error is a warning until' in text
+
+
 def same(alone, beside):
     """Whether they agree; None if one keeps silent about a body it can't check."""
     if alone == beside:
@@ -107,7 +112,7 @@ def layouts(some, alone):
         size = -(-len(some) // n)
         return [some[i:i + size] for i in range(0, len(some), size)]
     long_first = sorted(some, key=lambda f: -len(sf.text_of(f[1], 'walk')))
-    bad = lambda f: any(' error[' in text.split('\n')[0] for text in alone[f[0]])
+    bad = lambda f: any(map(wrong, alone[f[0]]))
     order = lambda f: 2 if isinstance(f, Misused) and f.on_test else f.kind == 'method'
     return {'three files': cut(some, 3), 'two files, in the opposite order': cut(some[::-1], 2), 'the long ones first': cut(long_first, 4), 'the short ones first': cut(long_first[::-1], 4),
             'what is not accepted first': [half for half in ([f for f in some if bad(f)], [f for f in some if not bad(f)]) if half],
@@ -149,7 +154,7 @@ def judge(args, scratch, kit, number, funcs):
             continue
         alone[i] = got[i]
         count['functions'] += 1
-        heads = [text.split('\n')[0] for text in got[i] if ' error[' in text.split('\n')[0]]
+        heads = [text.split('\n')[0] for text in got[i] if wrong(text)]
         count[f'alone: {"accepted" if not heads else "not checked" if all(f"[{CANT}]" in head for head in heads) else "refused"}'] += 1
     some = [(i, f) for i, f in some if i in alone]
     for how, files in layouts(some, alone).items():

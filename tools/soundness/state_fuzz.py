@@ -188,13 +188,17 @@ def compare(kova, package, funcs, want=None):
             got = sides[side] = Result()
             read(got, some, out, files, package)
             read(got, some, out, files, package, texts=True)
-            # What the checker can't check it leaves unsaid beside an error, of another function too: ask again without those.
-            quiet = [i for i in some if not got.codes[i]]
-            if quiet and len(quiet) < len(some):
+            # What the checker can't check it leaves unsaid beside an error, of another function too: ask again without those, until
+            # no function has a new one.
+            asked, quiet = some, [i for i in some if not got.codes[i]]
+            while quiet and len(quiet) < len(asked):
                 status, out, err, files = check(program, package, [funcs[i] for i in quiet])
                 if crashed(status, out, err):
                     break
                 read(got, quiet, out, files, package)
+                asked, quiet = quiet, [i for i in quiet if not got.codes[i]]
+            if crashed(status, out, err):
+                break
             for i in some:
                 said = [c for c in got.codes[i] if c[0] != 'cannot-check']
                 if len(said) < len(got.codes[i]):

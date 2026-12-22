@@ -232,16 +232,16 @@ def check_once(out, kova):
 
 
 def check(out, kova):
-    """The codes of every row. What the checker can't check it leaves unsaid beside an error: ask again without the rows that have one."""
+    """The codes of every row. What the checker can't check it leaves unsaid beside an error: ask again without the rows that
+    have one, until none has."""
     write(out)
     codes = check_once(out, kova)
-    left = {name for name, *_ in rows()} - set(codes)
-    write(out, left)
     try:
-        codes.update(check_once(out, kova))
-    except NothingSaid:  # all of them are accepted
-        pass
-    return codes
+        while True:
+            write(out, {name for name, *_ in rows()} - set(codes))
+            codes.update(check_once(out, kova))
+    except NothingSaid:  # all that are left are accepted
+        return codes
 
 
 def main():
