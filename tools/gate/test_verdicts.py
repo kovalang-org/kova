@@ -544,7 +544,7 @@ class Receipts(unittest.TestCase):
               patch('check_cases.validate', return_value=[]) as validate,
               patch.object(g, 'run', return_value=Step('std-pack', 'run', 0, 1, 1, [])) as invoke):
             self.assertFalse(std_case_pass(g, {'example': self.root}, 'std-pack'))
-        self.assertEqual(invoke.call_args.args[2], [sys.executable, '-B', PYTHON_RUNNER, g.candidate, self.root / 'tests/cases',
+        self.assertEqual(invoke.call_args.args[2], [sys.executable, '-B', PYTHON_RUNNER, g.candidate, g.tmp / 'std-pack-cases',
                                                     '--mode=ordinary', f'--jobs={CASE_JOBS}', f'--report={report}'])
         self.assertEqual(validate.call_args.args[3:], ('ordinary', 'macos-arm64'))
 
