@@ -3132,7 +3132,8 @@ class IntegratedRun(unittest.TestCase):
         self.git.assert_not_called()
 
     def test_reference_install_is_not_a_tier_or_a_reference_lane_pass(self):
-        for args in (['main'], ['main', '--only', 'debug-units'], ['full', '--only', 'cases']):
+        for args in (['main'], ['main', '--only', 'debug-units'], ['main', '--only', 'c-table-parity'],
+                     ['full', '--only', 'cases']):
             with self.assertRaisesRegex(ValueError, '--reference-prefix needs'):
                 t.main([*args, '--candidate', sys.executable, '--reference-prefix', '.'])
 

@@ -1088,9 +1088,9 @@ def probe_names(flags):
 CASE_LANES = ('cases', 'sanitized-runtime', 'cases-diagnostics', 'checking-heap', 'written-static',
               'release-compile')
 # Single-lane diagnostics can consume installed fixtures instead of building them.
-INSTALLED_LANES = {'kova-check', 'difftest', 'core', 'c-table-parity', 'cases', 'cases-diagnostics', 'checking-heap'}
+INSTALLED_LANES = {'kova-check', 'difftest', 'core', 'cases', 'cases-diagnostics', 'checking-heap'}
 CANDIDATE_LANES = {
-    *INSTALLED_LANES, 'core-acceptance', 'core-lox', 'check-docs', *THREADED, 'native-accept', 'bench', 'tls-suites',
+    *INSTALLED_LANES, 'c-table-parity', 'core-acceptance', 'core-lox', 'check-docs', *THREADED, 'native-accept', 'bench', 'tls-suites',
     'incremental', 'check-cache', 'fragment-cache', 'hand-probes', 'ownership-fuzz',
     'value-fuzz', 'matrix', 'facts', 'facts-matrix', 'facts-value', *CASE_LANES, *STD_CASES,
 }
