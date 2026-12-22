@@ -82,6 +82,20 @@ class Sections(unittest.TestCase):
                 core_check.main([*args, '--llvm-oracle', str(pair.llvm)])
             run.assert_not_called()
 
+    def test_cli_own_llvm_uses_one_compiler_for_both_sides(self):
+        with (TemporaryDirectory() as tmp, redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()),
+              patch.object(core_check, 'run_sections', return_value=0) as run):
+            pair = self.pair(Path(tmp).resolve())
+            args = [str(pair.native), 'out', '--own-llvm']
+            self.assertEqual(core_check.main([*args, '--sections', 'scalar']), 0)
+            run.assert_called_once_with(replace(pair, llvm=pair.native), Path('out').resolve(), ('scalar',), 1)
+            run.reset_mock()
+            with self.assertRaises(SystemExit):
+                core_check.main([*args, '--llvm-oracle', str(pair.llvm)])
+            with patch.dict(os.environ, KOVA_SELFHOST_RUNTIME_BIN=str(pair.llvm.parent)), self.assertRaises(SystemExit):
+                core_check.main(args)
+            run.assert_not_called()
+
     def test_reference_only_builds_fresh_llvm_images(self):
         with TemporaryDirectory() as tmp, redirect_stdout(io.StringIO()):
             root = Path(tmp)

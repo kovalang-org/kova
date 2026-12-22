@@ -3,6 +3,14 @@
 
 Add a check to a section whose routing paths include its fixture. Put whole-route
 sweeps in the committed test tier, not in SMOKE.
+
+Each native product is compared with an LLVM build of the same source, from another
+compiler (`--llvm-oracle`) or from the tested one (`--own-llvm`). The latter checks only
+what the two back ends do separately: instruction selection, register allocation and
+encoding. Both share one checker, one Core lowering and one optimiser, so a fault there
+gives two equal, wrong answers. Only results that no compiler supplied can show it: the
+casebooks (core_casebook.py), the computed programs (core_computed.py) and the results
+that a section or a fixture itself states.
 """
 import argparse
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -475,8 +483,13 @@ def task_panic_sites(kova, out, env, report):
                 assert untraced((made.returncode, comparable_test_output(made.stdout))) == untraced((int(status), comparable_test_output(stdout))), (flags, made)
                 # The runtime calls the run callback as a C function returning `bool`.
                 ir = (path / IR_NAME).read_text()
-                callbacks = re.findall(r'^; core task \| \d+\.run\..*\n(.*)', ir, re.M)
-                assert callbacks and all(line.startswith('define internal zeroext i1 ') for line in callbacks), callbacks
+                # Neither route's labels say so, but in this program only those callbacks have their address taken and
+                # return a `bool`: one for each `spawn` in the source.
+                addressed = set(re.findall(r'= getelementptr i8, ptr @([\w.]+), i64 0$', ir, re.M))
+                callbacks = [line for line, name in re.findall(r'^(define [^\n]*?\bi1 @([\w.]+)\(.*)', ir, re.M) if name in addressed]
+                spawns = sum(len(re.findall(r'\bspawn \w+\(', file.read_text())) for file in source.rglob('*.kova'))
+                assert len(callbacks) == spawns > 0, (spawns, callbacks)
+                assert all(line.startswith('define internal zeroext i1 ') for line in callbacks), callbacks
                 # LLVM intrinsics are operations, not functions with a C calling convention.
                 bare = re.search(r'^(?:define (?:internal|dso_local)|declare|  (?:%\w+ = )?call) '
                                  r'i(?:1|8|16) (?!@llvm\.).*', ir, re.M)
@@ -2577,7 +2590,10 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('kova', type=Path)
     parser.add_argument('out', type=Path)
-    parser.add_argument('--llvm-oracle', required=True, type=Path, help='reference compiler for the two LLVM probe commands')
+    route = parser.add_mutually_exclusive_group(required=True)
+    route.add_argument('--llvm-oracle', type=Path, help='reference compiler for the two LLVM probe commands')
+    route.add_argument('--own-llvm', action='store_true',
+                       help="compare with the compiler's own LLVM route: checks code generation only, not the shared stages")
     parser.add_argument('--sections', help='comma-separated section names (default: all)')
     parser.add_argument('--jobs', type=int, default=1, help='maximum concurrent sections (default: 1)')
     args = parser.parse_args(argv)
@@ -2586,21 +2602,25 @@ def main(argv=None):
     names = set(args.sections.split(',')) if args.sections is not None else SECTIONS.keys()
     if unknown := names - SECTIONS.keys():
         parser.error(f'unknown section(s): {", ".join(sorted(map(repr, unknown)))}; choose from: {", ".join(SECTIONS)}')
-    kova = Compilers(args.kova.resolve(strict=True), args.llvm_oracle.resolve(strict=True), verify_lowered=True)
+    native = args.kova.resolve(strict=True)
+    kova = Compilers(native, native if args.own_llvm else args.llvm_oracle.resolve(strict=True), verify_lowered=True)
     with kova.native.open('rb') as native, kova.llvm.open('rb') as reference:
         candidate = hashlib.file_digest(native, 'sha256').hexdigest()
         oracle = hashlib.file_digest(reference, 'sha256').hexdigest()
-    if kova.native.samefile(kova.llvm) or candidate == oracle:
-        parser.error('native and LLVM compilers must be distinct')
+    if not args.own_llvm and (kova.native.samefile(kova.llvm) or candidate == oracle):
+        parser.error('native and LLVM compilers must be distinct; --own-llvm compares one compiler with its own LLVM route')
     assets = kova.llvm.with_name('kova-runtime').resolve(strict=True)
     native_assets = kova.native.with_name('kova-runtime').resolve()
     runtime = Path(os.environ.get('KOVA_SELFHOST_RUNTIME_BIN', kova.native.parent)) / 'kova-runtime'
     if native_assets.exists() and runtime.resolve() != native_assets:
         parser.error('native runtime does not match the candidate install')
     image = assets / 'std-prefix.image'
-    if assets == runtime.resolve() or not image.is_file() or not image.stat().st_size:
-        parser.error('expected an independent LLVM runtime and std image')
+    if (assets == runtime.resolve()) is not args.own_llvm or not image.is_file() or not image.stat().st_size:
+        parser.error('expected the compiler\'s own runtime and std image' if args.own_llvm else
+                     'expected an independent LLVM runtime and std image')
     print(f'core compilers: native={candidate} llvm={oracle} clang={oracle_clang()} assets={assets}', flush=True)
+    if args.own_llvm:
+        print('core: one compiler on both sides: agreement says nothing of its checker, Core lowering or optimiser', flush=True)
     return run_sections(kova, args.out.resolve(), tuple(name for name in SECTIONS if name in names), args.jobs)
 
 
