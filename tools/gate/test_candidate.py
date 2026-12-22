@@ -43,6 +43,32 @@ class Candidate(unittest.TestCase):
                 batch.link_reference_tools(target, Path(tmp) / 'prefix')
                 self.assertEqual(target.with_name('c-table-fixture').is_symlink(), host != 'linux-x86_64')
 
+    def test_whole_main_waits_for_zig_builds_only_where_it_uses_them(self):
+        cfg = dict(batch.development_roles('main', None), tier='main', base='base',
+                   lanes=dict.fromkeys(batch.routing().GATE_TRIGGERED, []), heap_filter=[], sanitized_filter=[])
+        with patch.object(batch.target_cases(), 'host_target', return_value='linux-x86_64'):
+            rows = batch.plan(cfg, batch.Support(True, True))
+        waits = {lane: batch.needs(lane, cfg=cfg, release=True, builds=2) & {'debug-units', 'release-build'}
+                 for lane, (run, _) in rows.items() if run and lane not in batch.target_cases().REMOTE_LANES}
+        self.assertLessEqual({'kova-check', 'bench', 'tls-suites', 'cases', 'case-containment'}, waits.keys())
+        self.assertEqual({lane: builds for lane, builds in waits.items() if builds},
+                         {'core': {'release-build'}, 'test-slow': {'debug-units'}})
+        # The frozen compiler checks the cases of a run with no development compiler, from the Debug install.
+        self.assertEqual(batch.needs('kova-check', cfg={}, release=True, builds=2), {'debug-units'})
+
+    def test_main_kova_check_runs_the_candidate_with_the_python_runner(self):
+        self.enterContext(patch.object(batch.target_cases(), 'host_target', return_value='linux-x86_64'))
+        with TemporaryDirectory() as tmp:
+            g = batch.Gate(Path(tmp), dict(tier='main', compiler='development', shard='checks'), 'commit')
+            step = batch.Step('kova-check', 'run', 0, 1, 1, ['cases: cgroup v2 containment ready'])
+            with patch.object(g, 'run', return_value=step) as run, patch('check_cases.validate', return_value=[]):
+                self.assertTrue(batch.kova_check(g, g.tmp / 'debug', {'hello': Path(tmp)}))
+            runner = [batch.sys.executable, '-B', chunks.PYTHON_RUNNER]
+            containment, check = (call.args[2] for call in run.call_args_list)
+            self.assertEqual(containment, [*runner, '--check-cgroups'])
+            self.assertEqual(check[:4], [*runner, g.candidate])
+            self.assertFalse([arg for arg in (*containment, *check) if str(g.tmp / 'debug') in str(arg)])
+
     def test_install_records_the_compiler_that_builds_the_std_files(self):
         with TemporaryDirectory() as tmp:
             g = batch.Gate(Path(tmp), {}, 'commit')

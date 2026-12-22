@@ -32,8 +32,8 @@ sys.dont_write_bytecode = True
 from chunks import (CASE_JOBS, CASE_SHARDS, CLASSES, PYTHON_RUNNER, CaseLanes, Lane, case_paths, case_rows,
                     case_runner, check_rows, class_counts, compiler, development_group, diagnostic_only, group, select, stage_cases, subject)
 from extras import BENCHMARKS, benchmark_tiers
-from preflight import (EVERY_MACHINE, TIME, TIMEOUT, WORKER_EXTRA, check_tool_capabilities, native_only,
-                       required_tools, shard_needs_zig)
+from preflight import (EVERY_MACHINE, TIME, TIMEOUT, WORKER_EXTRA, check_tool_capabilities, native_lane,
+                       native_only, required_tools, shard_needs_zig)
 import case_files
 import verdicts
 import verify_switch
@@ -937,7 +937,8 @@ def plan(cfg, support):
     release_build = (True, 'ReleaseSafe -Dverify-lowered=true kova' + fixtures)
     rows = {
         'zig-fmt': (True, 'zig fmt --check on tracked Zig files outside vendor/'),
-        'debug-units': (True, 'Debug units; installs the Debug kova for kova-check'),
+        'debug-units': (True, 'Debug units; installs the Debug kova'
+                        + ('' if subject(cfg, 'kova-check') else ' for kova-check')),
         'python-tests': (True, '; '.join(
             ['gate/ and tools/ Python unit tests, private references in every file, every lint, probe C hosts'] +
             [f'{folder}: {"; ".join(why)}' for folder, why in python_suites(cfg).items()])),
@@ -1232,7 +1233,8 @@ def prerequisites(lane, *, cfg):
     if lane == 'sanitized-runtime' and cfg.get('full') or lane in ORDINARY:
         needed.add('case-classes')
     # Shared containment still uses the installed runner in a mixed full run.
-    if native_only(cfg) or (development_group(cfg, lane) and lane != 'core' and 'case-containment' not in needed):
+    mixed = cfg.get('development_groups') and 'case-containment' in needed
+    if native_only(cfg) or (native_lane(cfg, lane) and not mixed):
         return needed
     if lane == 'kova-check':
         needed.add('debug-units')
@@ -1256,7 +1258,7 @@ def needs(lane, *, cfg, release, builds):
     if lane in ('release-build', 'debug-units', 'python-tests'):
         return set()  # each builds what it uses
     # release-units builds its own tests too, but after release-build: the compilers come first for the build slots.
-    if lane in ('case-containment', 'case-classes', 'check-docs', 'release-units') and not development_group(cfg, lane):
+    if lane in ('case-containment', 'case-classes', 'check-docs', 'release-units') and not native_lane(cfg, lane):
         return {'release-build'} if release else set()
     if lane == 'test-slow':
         return {'debug-units'}
