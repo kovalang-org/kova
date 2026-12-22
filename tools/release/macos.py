@@ -1,4 +1,11 @@
-"""Rehearse the arm64 macOS archive without replacing the publishing producer."""
+"""Build and check the arm64 macOS release archive with the pinned Kova seed.
+
+    python3 tools/release/macos.py KITS SHA256 OUT
+
+KITS is linux_kits.py's transfer and SHA256 its digest from the machine that made it. Provision the seed first
+(`python3 tools/gate/workflow.py seed`). The archive is built twice, in different directories, and both must be
+the same bytes. OUT, a new directory, gets it with its SHA256SUMS.
+"""
 import argparse
 import ctypes
 from pathlib import Path
@@ -23,9 +30,7 @@ def build(work, commit, kits):
     print(f'checked macOS build: {receipt}')
     digest = release_seed.install(proof, receipt, kits, work / 'bin', release_seed.MAC)
     macos_floor.check(work / 'bin')
-    result = work / f'{TOP}.tar.gz'
-    archive.write(result, TOP, archive.files(release_seed.MAC, work), archive.commit_time())
-    return result, digest
+    return archive.pack(release_seed.MAC, work / 'bin', work), digest
 
 
 def smoke(path, release, commit, digest):
@@ -61,7 +66,7 @@ def smoke(path, release, commit, digest):
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument('kits', type=Path)
     parser.add_argument('sha256')
     parser.add_argument('out', type=Path)
@@ -78,6 +83,7 @@ def main():
                 raise ValueError('macOS archives differ across cold builds')
     print(f'Identical macOS archives including UUIDs and timestamps: {seed.digest(first)}')
     smoke(first, release, commit, digest)
+    archive.sums(args.out)
 
 
 if __name__ == '__main__':

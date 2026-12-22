@@ -1,25 +1,22 @@
-"""Build the release archive of `kova` for this machine with the pinned Zig on the PATH.
+"""Pack a checked release install of `kova` for this machine into its release archive.
 
-    python3 tools/release/archive.py [--out DIR] [--optimize MODE] [PLATFORM]
+    python3 tools/release/archive.py [--out DIR] INSTALL
 
-PLATFORM, if given, must name this machine (linux-x86_64, linux-arm64 or macos-arm64): the build runs the
-new compiler to make its hosted and written std packs and std's declarations image. `DIR/kova-<platform>.tar.gz`
-(default DIR: `dist`) unpacks to one directory, `kova-<platform>/`:
+INSTALL holds the `kova` and `kova-runtime/` that `tools/bootstrap/seed.py install-release` published from
+the checked-out commit, on this platform. linux.sh and macos.py build one with the pinned Kova seed, check it
+and pack it: the release workflow runs those. `DIR/kova-<platform>.tar.gz` (default DIR: `dist`) unpacks to one
+directory, `kova-<platform>/`:
 
     kova                    the compiler
     kova-runtime/           what it links and loads programs with, including std's packs and declarations image,
-                            which every machine of the platform takes, whatever C headers it has
+                            which every machine of the platform takes, whatever C headers it has, std's and the
+                            runtime's sources, the docs `kova doc` prints and the digests `kova verify` checks
     LICENSE                 Kova's licence
     THIRD_PARTY_NOTICES.md  the parts from other projects, and which licence text covers each
     licenses/               those texts, verbatim
 
 `DIR/SHA256SUMS` lists every archive in DIR. Entries are sorted, owned by root and timestamped with the
-commit's time, so an archive's bytes depend only on the sources, the toolchain and where they are: the
-debug info in `kova` names the directories of the checkout, of Zig and of Zig's cache (the CI runner's,
-in a release; a build elsewhere names its own, the user's home included).
-
-An optimised build of the compiler takes several GB of memory and minutes of every core: the release
-workflow runs this. `--optimize Debug` builds a Linux archive in about a minute, to check its layout.
+commit's time, so an archive's bytes depend only on the sources, the seed and the C toolchain.
 """
 
 import argparse
@@ -42,43 +39,16 @@ from macos_target import MACOS_MIN  # noqa: E402
 from release import version  # noqa: E402
 from target_cases import host_target  # noqa: E402
 
-# The Zig target each archive's `kova` is built for. Linux: GNU's C library, dynamically linked, from 2.34
-# on, the oldest the in-memory runtime libraries `kova` loads support (`build.zig`, `gnuTarget`): `kova`
-# loads them into its own process, which a static `kova` can't. macOS: from the oldest Kova supports, as the
-# runtime (`target::MACOS_MIN`).
-PLATFORMS = {
-    'linux-x86_64': 'x86_64-linux-gnu.2.34',
-    'linux-arm64': 'aarch64-linux-gnu.2.34',
-    'macos-arm64': f'aarch64-macos.{MACOS_MIN}',
-}
-
-# The released compiler is built as the one the benchmarks measure, without Zig's safety checks, so
-# what users time is what is published. Against ReleaseSafe on one 4-vCPU x86-64 runner: a generated
-# 100,000-line program's development build 0.80 s instead of 0.94, its release build 2.2 s instead of
-# 3.1, `kova` 103 MiB instead of 78 (its archive 33 MiB instead of 28). The cost: a compiler bug that a
-# safety check would have stopped with a message and a stack trace is undefined behaviour here, which the
-# tiers' ReleaseSafe compiler can't show: the release workflow runs the cases with each archive's `kova`
-# (cases.py) before it publishes.
-OPTIMIZE = 'ReleaseFast'
-
-# What a crash of a released `kova` prints, a panic and a fault (SIGSEGV and the like) alike: the line
-# saying where to report it (`src/bug_report.zig`), then Zig's message and stack trace. Linux's `kova`
-# keeps its DWARF, so a frame names its function and source line. The macOS `kova` keeps only its symbol
-# table: Zig's Mach-O linker leaves the line information in the build's object files, which a user's Mac
-# doesn't have, so a frame names its function and address and no line, as on a Mac with this archive:
-#     ???:?:?: 0x10056f4fb in _main (.../kova-macos-arm64/kova)
-# That is enough for a report: the line asks for the source, the command and what `kova version` prints,
-# and a build of that commit with its lines, run on them, shows where the crash is. Lines in the archive would
-# take a `kova.dSYM` beside `kova`, which Zig's trace reads, made by LLVM's `dsymutil` from the object
-# files right after the build: about the DWARF's size (with it, x86-64 Linux's `kova` is 103 MiB and its
-# archive 33; without it, the macOS ones are 26 and 17), in every download, for the rare report whose
-# source doesn't reproduce the crash.
+PLATFORMS = ('linux-x86_64', 'linux-arm64', 'macos-arm64')
 
 # Archive name to verbatim text. Zig 0.17.1's LICENSE and musl COPYRIGHT
-# already accompany Aro and std's libm; only the glibc text needs a copy.
+# already accompany Aro and std's libm. The glibc and GCC texts are those of the
+# packages Containerfile.linux-* pins, whose start-up files the Linux links take.
 LICENSES = {
     'zig/LICENSE': 'vendor/aro/LICENSE',
     'glibc/LICENSES': 'tools/release/licenses/glibc/LICENSES',
+    'gcc/COPYING3': 'tools/release/licenses/gcc/COPYING3',
+    'gcc/COPYING.RUNTIME': 'tools/release/licenses/gcc/COPYING.RUNTIME',
     'musl/COPYRIGHT': 'lib/std/math/musl/COPYRIGHT',
     'mimalloc/LICENSE': 'vendor/mimalloc/LICENSE',
     'kstash/LICENSE': 'vendor/kstash/LICENSE',
@@ -95,6 +65,7 @@ LICENSES = {
     **{f'linux/{name}': f'tools/release/licenses/linux/{name}'
        for name in ('COPYING', 'GPL-2.0', 'Linux-syscall-note', 'LGPL-2.1', 'MIT', 'BSD-3-Clause')},
 }
+LINUX_ONLY = ('glibc/LICENSES', 'gcc/COPYING3', 'gcc/COPYING.RUNTIME')
 
 
 def check_components(root):
@@ -112,7 +83,7 @@ def check_components(root):
                 raise ValueError(f'unaccounted licence: {path}')
 
 
-def notices(platform, prefix):
+def notices(platform, scratch):
     check_components(ROOT)
     entries = {'LICENSE': ROOT / 'LICENSE', 'THIRD_PARTY_NOTICES.md': ROOT / 'THIRD_PARTY_NOTICES.md'}
     entries.update({f'licenses/{name}': ROOT / source for name, source in LICENSES.items()})
@@ -123,7 +94,7 @@ def notices(platform, prefix):
         raise ValueError(f'wrong runtime bundle digest: {bundle}')
     with tarfile.open(bundle) as tar:
         for name in ('musl-NOTICES', 'compiler-rt/LICENSE.TXT', 'compiler-rt/CREDITS.TXT'):
-            path = prefix / name
+            path = scratch / name
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(tar.extractfile(f'{target}/{name}').read())
             entries[f'licenses/{name}'] = path
@@ -131,18 +102,14 @@ def notices(platform, prefix):
     if sums != (ROOT / 'tools/release/notices.sha256').read_text():
         raise ValueError('release notices changed; check paths and texts against tools/release/notices.sha256')
     if platform == 'macos-arm64':
-        del entries['licenses/glibc/LICENSES']
+        for name in LINUX_ONLY:
+            del entries[f'licenses/{name}']
     return entries.items()
 
 
 def commit_time():
     run = subprocess.run(['git', 'log', '-1', '--format=%ct'], cwd=ROOT, capture_output=True, text=True)
     return int(run.stdout) if run.returncode == 0 and run.stdout.strip() else 0
-
-
-def build(platform, optimize, prefix):
-    subprocess.run(['zig', 'build', 'install', f'-Dtarget={PLATFORMS[platform]}', '-Dcpu=baseline',
-                    f'-Doptimize={optimize}', '--prefix', str(prefix), '--summary', 'none'], cwd=ROOT, check=True)
 
 
 def check_macos_link(path, *, native):
@@ -162,15 +129,14 @@ def check_macos_link(path, *, native):
     print(f'{path.name}: macOS {MACOS_MIN}, SDK {sdk}')
 
 
-def files(platform, prefix):
+def files(platform, install, scratch):
     """Each file of the archive: its path under the top directory, and where it comes from."""
-    bin_dir = prefix / 'bin'
-    for path in sorted(bin_dir.rglob('*')):
+    for path in sorted(install.rglob('*')):
         if path.is_symlink() or not (path.is_file() or path.is_dir()):
-            sys.exit(f'{path}: only files and directories go in an archive')
+            raise ValueError(f'{path}: only files and directories go in an archive')
         if path.is_file():
-            yield path.relative_to(bin_dir).as_posix(), path
-    yield from notices(platform, prefix)
+            yield path.relative_to(install).as_posix(), path
+    yield from notices(platform, scratch)
 
 
 def write(archive, top, entries, mtime):
@@ -201,39 +167,35 @@ def sums(out):
     (out / 'SHA256SUMS').write_text(''.join(lines))
 
 
+def pack(platform, install, out):
+    """Write the archive of `install`, built from the checked-out commit, whose time its entries carry."""
+    _, commit = version.checkout(ROOT)
+    runtime = install / 'kova-runtime'
+    if (runtime / 'commit').read_text() != commit + '\n':
+        raise ValueError(f'{install}: not built from the checked-out commit {commit}')
+    with tempfile.TemporaryDirectory(prefix='kova-release-') as scratch:
+        entries = list(files(platform, install, Path(scratch)))
+        archive = out / f'kova-{platform}.tar.gz'
+        write(archive, f'kova-{platform}', entries, commit_time())
+        installed = sum(path.stat().st_size for _, path in entries)
+    packs = sum(path.stat().st_size for path in runtime.glob('std-*.pack'))
+    print(f'{archive.name}: {archive.stat().st_size / 2**20:.1f} MiB, {len(entries)} files, '
+          f'kova {(install / "kova").stat().st_size / 2**20:.1f} MiB, commit {commit}; '
+          f'installed {installed} bytes including {packs} bytes of std packs and '
+          f'{(runtime / "std-prefix.image").stat().st_size} bytes of std declarations')
+    return archive
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    host = host_target()
-    p.add_argument('platform', nargs='?', default=host, choices=PLATFORMS)
+    p.add_argument('install', type=Path)
     p.add_argument('--out', type=Path, default=ROOT / 'dist')
-    p.add_argument('--optimize', default=OPTIMIZE, choices=('Debug', 'ReleaseSafe', 'ReleaseFast', 'ReleaseSmall'))
     args = p.parse_args()
-    if host not in PLATFORMS or args.platform != host:
-        p.error(f'the compiler must run here to build its std packs and image: requested {args.platform}, host {host}')
+    host = host_target()
+    if host not in PLATFORMS:
+        p.error(f'no release archive for {host}')
     args.out.mkdir(parents=True, exist_ok=True)
-    release, commit = version.checkout(ROOT)
-    mtime = commit_time()
-    with tempfile.TemporaryDirectory(prefix='kova-release-') as scratch:
-        prefix = Path(scratch)
-        build(host, args.optimize, prefix)
-        version.check_install(prefix, release, commit)
-        if host == 'macos-arm64':
-            compiler = prefix / 'bin/kova'
-            check_macos_link(compiler, native=False)
-            subprocess.run([compiler, 'build', f'--out-dir={prefix}', ROOT / 'tests/cases/programs/hello'], check=True)
-            check_macos_link(prefix / 'hello', native=True)
-        top = f'kova-{host}'
-        entries = list(files(host, prefix))
-        archive = args.out / f'{top}.tar.gz'
-        write(archive, top, entries, mtime)
-        installed = sum(path.stat().st_size for _, path in entries)
-        runtime = prefix / 'bin/kova-runtime'
-        packs = sum(path.stat().st_size for path in runtime.glob('std-*.pack'))
-        image = runtime / 'std-prefix.image'
-        print(f'{archive.name}: {archive.stat().st_size / 2**20:.1f} MiB, {len(entries)} files, '
-              f'kova {(prefix / "bin/kova").stat().st_size / 2**20:.1f} MiB, commit {commit}; '
-              f'installed {installed} bytes including {packs} bytes of std packs and '
-              f'{image.stat().st_size if image.is_file() else "no"} bytes of std declarations')
+    pack(host, args.install, args.out)
     sums(args.out)
 
 

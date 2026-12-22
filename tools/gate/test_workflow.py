@@ -567,21 +567,27 @@ class CommitStatus(unittest.TestCase):
 
 
 class Permissions(unittest.TestCase):
-    def test_macos_rehearsal_does_not_replace_a_published_archive(self):
+    def test_release_builds_every_archive_from_the_kova_seed(self):
         release = (WORKFLOWS / 'release.yml').read_text()
-        jobs = release.split('\n  linux-kits:\n')[1].split('\n  build:\n')[0]
-        kits, mac = jobs.split('\n  macos-shadow:\n')
-        for job in (kits, mac):
-            self.assertTrue(job.startswith('    if: inputs.archives_only\n'))
-            self.assertNotIn('name: archive-', job)
-            self.assertNotIn('zig', job.lower())
-        self.assertIn('runs-on: macos-15\n', mac)
-        self.assertIn('sw_vers -productVersion', mac)
-        self.assertIn('needs.linux-kits.outputs.sha256', mac)
-        self.assertIn('workflow.py seed\n', mac)
-        self.assertIn('tools/release/macos.py kits.tar.gz "$KITS_SHA256" shadow', mac)
-        self.assertIn('tools/release/cases.py shadow/kova-macos-arm64.tar.gz', mac)
-        self.assertIn('name: shadow-macos-arm64', mac)
+        jobs = release.split('\njobs:\n')[1]
+        self.assertNotIn('zig', jobs.lower())
+        darwin, rest = jobs.split('\n  darwin:\n')[1].split('\n  linux-kits:\n')
+        kits, build = rest.split('\n  check:\n')[0].split('\n  build:\n')
+        self.assertIn('needs: [version, darwin, linux-kits]\n', build)
+        self.assertIn('workflow.py seed\n', build)
+        # Each transfer is checked against its producing job's output, not the artifact.
+        self.assertIn('DARWIN_MANIFEST: ${{ needs.darwin.outputs.manifest }}', build)
+        self.assertIn('tools/release/linux.sh "$RUNNER_TEMP/release" "$RUNNER_TEMP/cross" "$DARWIN_MANIFEST"\n', build)
+        self.assertIn('KITS_SHA256: ${{ needs.linux-kits.outputs.sha256 }}', build)
+        self.assertIn('tools/release/macos.py "$RUNNER_TEMP/cross/kits.tar.gz" "$KITS_SHA256" "$RUNNER_TEMP/release"\n', build)
+        self.assertIn('{ platform: macos-arm64, runner: macos-15 }', build)
+        self.assertIn('sw_vers -productVersion', build)
+        # The called tests.yml shares the run's artifacts, and the publisher takes every archive-*.
+        shared = set(re.findall(r'^          name: (\S+)', (WORKFLOWS / 'tests.yml').read_text(), re.M))
+        for job in (darwin, kits):
+            name, = re.findall(r'^          name: (\S+)', job, re.M)
+            self.assertTrue(name.startswith('release-') and name not in shared, name)
+            self.assertIn(f"'{name}'", build)
 
     def test_release_reports_are_kept_separately_from_published_archives(self):
         release = (WORKFLOWS / 'release.yml').read_text()

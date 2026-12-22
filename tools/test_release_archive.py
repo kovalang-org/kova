@@ -1,6 +1,7 @@
 from pathlib import Path
 import platform
 import subprocess
+import tarfile
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
@@ -93,15 +94,43 @@ class MacosTarget(unittest.TestCase):
                 archive.check_macos_link(archive.ROOT / 'hello', native=True)
 
 
+class Pack(unittest.TestCase):
+    def test_layout_and_bytes_follow_the_checked_out_commit(self):
+        root = Path(self.enterContext(TemporaryDirectory()))
+        self.enterContext(patch.object(archive.version, 'checkout', return_value=('1.2.3', 'a' * 40)))
+        packed = []
+        for name in ('first', 'second'):
+            install, out = root / name / 'install', root / name / 'out'
+            (install / 'kova-runtime/std').mkdir(parents=True)
+            out.mkdir()
+            for path, text in [('kova', 'compiler'), ('kova-runtime/commit', 'b' * 40 + '\n'),
+                               ('kova-runtime/std-prefix.image', 'image'), ('kova-runtime/std/math.so', 'library')]:
+                (install / path).write_text(text)
+            (install / 'kova').chmod(0o755)
+            with self.assertRaisesRegex(ValueError, 'not built from the checked-out commit'):
+                archive.pack('linux-x86_64', install, out)
+            self.assertEqual(list(out.iterdir()), [])
+            (install / 'kova-runtime/commit').write_text('a' * 40 + '\n')
+            packed.append(archive.pack('linux-x86_64', install, out))
+        self.assertEqual(packed[0].read_bytes(), packed[1].read_bytes())
+        with tarfile.open(packed[0]) as tar:
+            entries = {entry.name: entry for entry in tar}
+        self.assertEqual({name.split('/')[0] for name in entries}, {'kova-linux-x86_64'})
+        self.assertEqual(entries['kova-linux-x86_64/kova'].mode, 0o755)
+        for name in ('kova-runtime/std/math.so', 'LICENSE', 'THIRD_PARTY_NOTICES.md', 'licenses/zig/LICENSE'):
+            self.assertEqual(entries[f'kova-linux-x86_64/{name}'].mode, 0o644)
+
+
 class Notices(unittest.TestCase):
     def test_inventory_without_toolchain(self):
         with TemporaryDirectory() as tmp, patch('release.archive.subprocess.run', side_effect=AssertionError):
             def inventory(platform):
-                return {name: path.read_bytes() for name, path in archive.files(platform, Path(tmp))}
+                return {name: path.read_bytes() for name, path in archive.files(platform, Path(tmp) / 'install', Path(tmp))}
 
             linux = inventory('linux-x86_64')
             self.assertEqual(linux, inventory('linux-arm64'))
-            self.assertTrue(linux.pop('licenses/glibc/LICENSES'))
+            for name in ('glibc/LICENSES', 'gcc/COPYING3', 'gcc/COPYING.RUNTIME'):
+                self.assertTrue(linux.pop(f'licenses/{name}'))
             self.assertEqual(linux, inventory('macos-arm64'))
             for name in ('linux/Linux-syscall-note', 'musl/COPYRIGHT', 'zig/LICENSE', 'compiler-rt/LICENSE.TXT',
                          'compiler-rt/CREDITS.TXT', 'musl-NOTICES'):

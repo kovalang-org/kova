@@ -146,31 +146,29 @@ Unlike development installs, `install-release` uses relative paths and SHA-256 c
 
 Ordinary commands can miss damage, even when it changes results. Verify the archive checksum before extracting it.
 
-### Checking the Linux release floor (x86-64 and arm64)
+### Building the Linux release archives (x86-64 and arm64)
 
-A successful install on a new Linux distribution does not prove compatibility with glibc 2.34. From a clean checkout, use the **public** seed for [x86-64](#relocatable-development-seed-linux-x86-64) or [arm64](#hosted-arm64-bootstrap), its manifest digest `pin`, the verified `entry` from [Compiler Git dependency](#compiler-git-dependency) and the same `darwin` directory and independent `darwin_sha256` as above. With rootless Podman, choose an empty output directory outside the checkout. Queue the shell script with `tools/heavy.sh build --` on a shared development host.
+A successful install on a new Linux distribution does not prove compatibility with glibc 2.34, so [linux.sh](../release/linux.sh) builds and checks the archive in containers. From a clean checkout, provision the **public** seed and its Git dependency with `python3 tools/gate/workflow.py seed`, and take the same `darwin` directory and independent `darwin_sha256` as above. With rootless Podman, choose an empty output directory outside the checkout. Queue the script with `tools/heavy.sh build --` on a shared development host.
 
 ```sh
-case $(uname -m) in
-    aarch64) target=linux-arm64 ;;
-    x86_64) target=linux-x86_64 ;;
-    *) exit 1 ;;
-esac
-podman build -t "localhost/kova-$target" -f "tools/release/Containerfile.$target" tools/release
-bash tools/release/linux.sh "$out" "$pin" "$entry" "$darwin" "$darwin_sha256"
+bash tools/release/linux.sh "$out" "$darwin" "$darwin_sha256"
 ```
 
 On arm64, provision the public seed on glibc 2.38 or newer. Inside the build container only the seed and the Python process verifying it use a private Ubuntu 24.04 loader and libraries. The loader’s `--library-path` does not change the search path of child processes. All C compilation, links, subsequent compiler generations, installation and ELF checks use AlmaLinux 9. The arm64 C target is ARMv8-A without outlined atomics.
 
-The script runs `shadow-release` and `install-release` offline with the pinned AlmaLinux 9 sysroot and C tools. It checks the static C reader and Linux objects, rejects newer glibc imports and unexpected libraries, and resolves the compiler and shared libraries against glibc 2.34. See `build.log`, `proof/release.json` and `elf.log` under `out`. Two fresh containers (AlmaLinux 9 and Ubuntu 22.04) then run the same read-only install with no seed or build tools. This does not build or publish a distribution archive.
+The script builds the image of `tools/release/Containerfile.<platform>`, then runs `shadow-release` and `install-release` offline with its pinned AlmaLinux 9 sysroot and C tools. It checks the static C reader and Linux objects, rejects newer glibc imports and unexpected libraries, and resolves the compiler and shared libraries against glibc 2.34. See `build.log`, `proof/release.json` and `elf.log` under `out`. Two fresh containers (AlmaLinux 9 and Ubuntu 22.04) then run the same read-only install with no seed or build tools. Last, [archive.py](../release/archive.py) packs that install with the licence texts as `kova-<platform>.tar.gz` and writes its `SHA256SUMS`. Two runs on one commit give the same bytes.
 
-### Checking the macOS arm64 release floor
+### Building the macOS arm64 release archive
 
-Run `gh workflow run release.yml --ref BRANCH -f archives_only=true -f publish=false` on the branch holding the commit to check. Verify the run's head SHA. Only this rehearsal runs `macos-shadow`, with a `linux-kits` job of its own, separate from the publishing matrix. (`tests.yml` has another `linux-kits` job, for the [hosted Mac bootstrap](#hosted-arm64-bootstrap).) The regular Mac archive is still built with Zig; its success does not qualify the Kova-built one. No draft, tag or release is made.
+[macos.py](../release/macos.py) builds the archive twice in different directories and stops unless both are the same bytes. The Linux targets come from [linux_kits.py](../release/linux_kits.py) on x86-64 Linux: `macos.py` checks the transfer's SHA-256 and commit, then indexes it with the Mac build's runtime identity.
 
-`linux-kits` builds both written Linux targets with Clang and GNU ar. `macos-shadow` checks the transfer's SHA-256 and commit, then indexes it with the Mac build's runtime identity. On `macos-15` look for the pinned reader digest, matching B and C and formatter hashes, macOS 15.0 for both reader objects, every runtime member, the compiler and all six dylibs, only system dependencies, and `Identical macOS archives including UUIDs and timestamps`. `Executed extracted ... on macOS 15... arm64` must name C's digest: the job loads the dylibs and runs the unpacked compiler with an empty PATH, checks its version and packs, runs and tests hello and executes a release build. The Python smoke cases must report those same archive and compiler hashes. The `shadow-macos-arm64` artifact contains the tarball and `cases.jsonl`, outside the publisher's `archive-*` selection.
+On `macos-15` look for the pinned reader digest, matching B and C and formatter hashes, macOS 15.0 for both reader objects, every runtime member, the compiler and all six dylibs, only system dependencies, and `Identical macOS archives including UUIDs and timestamps`. `Executed extracted ... on macOS 15... arm64` must name C's digest: the script loads the dylibs and runs the unpacked compiler with an empty PATH, checks its version and packs, runs and tests hello and executes a release build.
 
-To repeat locally on clean checkouts at one commit, use Python 3.12 or newer. On Linux run `python3 tools/release/linux_kits.py kits.tar.gz` and transfer the file and printed digest separately. On a fresh arm64 Mac with Xcode, run `python3 tools/gate/workflow.py seed` to provision the verified public seed and dependency, then `python3 tools/release/macos.py kits.tar.gz "$digest" shadow`. A newer Mac can check the binaries and reproduce the archive, but cannot prove execution on macOS 15.
+To repeat locally on clean checkouts at one commit, use Python 3.12 or newer. On Linux run `python3 tools/release/linux_kits.py kits.tar.gz` and transfer the file and printed digest separately. On a fresh arm64 Mac with Xcode, run `python3 tools/gate/workflow.py seed` to provision the verified public seed and dependency, then `python3 tools/release/macos.py kits.tar.gz "$digest" "$out"`, with `out` a new directory. A newer Mac can check the binaries and reproduce the archive, but cannot prove execution on macOS 15.
+
+### Rehearsing a release
+
+Run `gh workflow run release.yml --ref BRANCH -f archives_only=true -f publish=false` on the branch holding the commit to check, and verify the run's head SHA. It builds and checks the three archives exactly as a release does, but starts no `main` tier and makes no draft, tag or release. The artifacts `archive-<platform>` hold what a release would publish.
 
 ### Checking a release builder (Linux x86-64)
 
@@ -295,7 +293,7 @@ For single-lane diagnostics, `main --candidate KOVA --only LANE` also works from
 
 `batch.py` is the engine for the committed tiers. It plans the lanes below and validates command verdicts and coverage. Most compiler checks share the installed ReleaseSafe compiler with lowered verification. Debug units and slow units use Debug builds. On x86-64 Linux, standalone `main --only check-docs`, `ownership-fuzz` and `value-fuzz` use the development compiler without a Zig build. Standalone `check-docs` runs the integration tests before checking the documentation files and examples. The two nightly std differential lanes share a separate native ReleaseFast install (`std-pack-build`, `zig build install cases-runner -Doptimize=ReleaseFast`). The pack differential compiles a case up to nine times; with a Debug compiler `err_type_module_dot` exceeds the 60 CPU-s case limit on all three machines. With ReleaseFast the same case took 17 CPU-s on the x86-64 development host.
 
-`fast` and the ordinary case lanes use the installed packs for eligible development builds, runs and tests. Release code, checking-heap, sanitizer and cross builds still compile from source. The packs hold `std`'s C declarations as read for the target alone, so a machine's SDK or libc headers never force source fallback. [Release archives](../release/archive.py) are separate: they still ship the Zig ReleaseFast compiler and its own std and runtime assets. The [release workflow](../../.github/workflows/release.yml) checks each archive itself before publishing ([cases.py](../release/cases.py)): the ordinary pass on x86-64 Linux, the first pass of the target lane against its ratchet on arm64 Linux and macOS. The macOS check runs on `macos-15`, older than the tiers' `macos-26`. All three archive checks use the Python case runner without installing Zig or a seed. On macOS it runs the ordinary pass under launchd resource coalitions.
+`fast` and the ordinary case lanes use the installed packs for eligible development builds, runs and tests. Release code, checking-heap, sanitizer and cross builds still compile from source. The packs hold `std`'s C declarations as read for the target alone, so a machine's SDK or libc headers never force source fallback. [Release archives](../release/archive.py) are separate: they ship a release build of the Kova compiler, made from the public seed, with its own std and runtime assets. The [release workflow](../../.github/workflows/release.yml) checks each archive itself before publishing ([cases.py](../release/cases.py)): the ordinary pass on x86-64 Linux, the first pass of the target lane against its ratchet on arm64 Linux and macOS. The macOS check runs on `macos-15`, older than the tiers' `macos-26`. All three archive checks use the Python case runner without installing Zig or a seed. On macOS it runs the ordinary pass under launchd resource coalitions.
 
 | Lane | `main` | `full` |
 |---|---|---|

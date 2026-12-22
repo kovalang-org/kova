@@ -4,10 +4,9 @@
     python3 tools/release/cases.py ARCHIVE [--filter=A,B] [--jobs N] [--report PATH]
 
 The release workflow runs this on each platform's runner after tools/release/check.sh, before it publishes. The
-tiers test a ReleaseSafe compiler that also verifies its lowered code; an archive holds a ReleaseFast one
-(archive.py's OPTIMIZE) and its development std packs, built on that platform. Every case's expected output came from a
-correct compiler, so a case that passes in the tiers and fails here is the released compiler's own: miscompiled by
-the optimiser, or undefined behaviour that the safety checks would have stopped.
+tiers test a development build of the compiler; an archive holds a release build, with development std packs built
+on that platform. Every case's expected output came from a correct compiler, so a case that passes in the tiers and
+fails here is the released compiler's own: miscompiled by the optimiser, or packed wrongly.
 
 It unpacks ARCHIVE and runs on all the machine's CPUs (on Linux in a delegated cgroup scope, as the tiers' case
 lanes do; tools/gate/workflow.py's archive-setup prepares the runner):
