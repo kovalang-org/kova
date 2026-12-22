@@ -195,6 +195,39 @@ class Commands(unittest.TestCase):
         self.assertIn('error[loop-order]', shown)
         self.assertIn('error[whole-slice]', shown)
         self.assertTrue(shown.endswith('\n2 errors\n'), shown)
+        # Rules for std's pointers alone: the call that copies is for plain data, the one that moves for an owner.
+        hex_file = std / 'hex/hex.kova'
+        ascii_file.write_text(text)
+        hex_text = hex_file.read_text()
+        first = hex_text.index('import ')
+        hex_file.write_text(hex_text[:first] + 'import std::ptr\n' + hex_text[first:] + '''
+pub struct Cell<T> {
+    at: Ptr<T>,
+}
+
+pub fn (c: Cell<T>).take() T {
+    return ptr::read(c.at)
+}
+
+pub fn (c: Cell<T>).fill(x: own T) {
+    ptr::write(c.at, own x)
+}
+
+pub fn moved(p: Ptr<u32>) u32 {
+    return ptr::move_out(p)
+}
+
+pub fn put(p: Ptr<u32>) {
+    ptr::move_in(p, 1)
+}
+''')
+        shown = self.rejected('--release', flag, std)
+        self.assertEqual([x.split('[')[1].split(',')[0] for x in shown.splitlines() if 'error[' in x],
+                         ['pointer-owner]: `ptr::read` copies what it points to',
+                          'pointer-owner]: `ptr::write` copies a value there',
+                          'pointer-plain]: `ptr::move_out` moves a value that owns',
+                          'pointer-plain]: `ptr::move_in` moves a value that owns'], shown)
+        hex_file.write_text(hex_text)
         # A release check reports std's formatting and leaves the file.
         untidy = text.replace('{\n    ', '{\n     ', 1)
         self.assertNotEqual(untidy, text)
