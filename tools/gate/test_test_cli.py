@@ -28,6 +28,7 @@ from batch import (STAGES, Gate, RetryFailed, Slots, Step, configure, dispatch, 
                    sample_lines, target_cases, target_lane)
 
 t = routing()
+import verdicts  # noqa: E402
 from target_cases import NATIVE, Ratchet  # noqa: E402 (on the path routing() sets)
 
 
@@ -289,7 +290,7 @@ class Fast(unittest.TestCase):
     def test_a_mir_change_runs_the_package_and_core_checks(self):
         changed = Diff(('compiler/src/mir/allocate.kova',))
         planned, notes = steps(changed)
-        self.assertEqual(set(planned) - set(t.LINTS), {'compiler-build', 'compiler-tests', 'core'})
+        self.assertEqual(set(planned) - set(t.LINTS), {'compiler-build', 'compiler-tests', 'facts-witnesses', 'core'})
         self.assertTrue(all(n.startswith(('not run: ', 'development compiler: ')) for n in notes), notes)
         # Its Python suites are tools/selfhost's own; a compiler/ change runs none.
         self.assertEqual(t.python_suites(changed), {})
@@ -690,7 +691,7 @@ class Fast(unittest.TestCase):
     def test_codegen_leaves_the_bug_hunts_and_samples_to_main_and_runs_changed_probes(self):
         diff = Diff(('compiler/src/native/emit.kova', 'tests/probes/static-io/probe.sh', 'compiler/src/checker/views.kova'))
         planned, notes = steps(diff)
-        self.assertEqual(list(planned), ['doc-links', 'py-probes', 'compiler-build', 'compiler-tests', 'probes'])
+        self.assertEqual(list(planned), ['doc-links', 'py-probes', 'facts-witnesses', 'compiler-build', 'compiler-tests', 'probes'])
         self.assertLessEqual({'native-probes', 'value-fuzz'}, t.gate_lanes(diff).keys())
         self.assertLessEqual({'difftest', 'kova-check', 'linux-arm64'}, set(t.GATE_ALWAYS))
         self.assertIn('--filter=static-io', planned['probes'].argv)
@@ -987,6 +988,7 @@ class Fast(unittest.TestCase):
             'fast (dry run)  bbbbbbbbbbbb→worktree (1 file: code generation or std, compiler package, compiler implementation, lowering, optimiser or native)',
             '  step private-refs: tools/private_refs.py --strict (1 changed file)',
             '  step doc-links: tools/doc_links.py --check (reads compiler/src/opt/a.kova)',
+            "  step facts-witnesses: tools/facts_check.py witnesses '<scratch>/bootstrap/dev/bin/kova' '<scratch>/facts-witnesses' (compiler package (compiler/src/opt/a.kova))",
             f"  step compiler-build: '<scratch>/bootstrap/dev/bin/kova' build --out-dir={t.ROOT}/kova-out/fast-compiler/compiler-out {t.ROOT}/kova-out/fast-compiler/compiler/cmd/kova_format (development build of the formatter)",
             "  step compiler-tests: tools/selfhost/routing.py '<scratch>/bootstrap/dev/bin/kova' kova-out/fast-compiler/compiler src/opt (compiler package (compiler/src/opt/a.kova))",
             "  step cases: tools/gate/check_cases.py '<scratch>/bootstrap/dev/bin/kova' '<scratch>/ordinary-cases' --mode=ordinary --jobs=3 '--report=<scratch>/cases.jsonl' (cases: hello)",
@@ -1667,7 +1669,7 @@ class FastSelection(FastCheckout):
 
     def test_compiler_and_mixed_edits(self):
         self.enterContext(patch.dict('os.environ', KOVA_TOOL_LINKER_DIR='/test/linker'))
-        package = {'compiler-build', 'compiler-tests'}
+        package = {'compiler-build', 'compiler-tests', 'facts-witnesses'}
         for path, extra, dev in (
             ('checker/engine_moves.kova', [], []), ('parser/new.kova', ['selfhost'], []),
             ('mir/allocate.kova', ['core'], ['core']), ('target/target.kova', [], []),
@@ -1676,7 +1678,7 @@ class FastSelection(FastCheckout):
         ):
             with self.subTest(path=path):
                 file = self.write('compiler/src/' + path)
-                dry = self.check_run(package.union(extra), ['compiler-build', 'compiler-tests', *dev])
+                dry = self.check_run(package.union(extra), ['compiler-build', 'compiler-tests', 'facts-witnesses', *dev])
                 self.assertIn(str(self.root / 'tools/selfhost/routing.py'), self.commands['compiler-tests'])
                 if 'core' in extra:
                     self.assertIn('--own-llvm', self.commands['core'])
@@ -2323,7 +2325,7 @@ class TargetLane(unittest.TestCase):
         with TemporaryDirectory(prefix='kova-gate-tests.', dir='/var/tmp') as tmp:
             g = Gate(Path(tmp), {}, 'commit')
             with patch.object(target_cases(), 'IN_PLACE_LANE', None), redirect_stdout(io.StringIO()), \
-                    patch.object(g, 'run', return_value=Step(lane, 'run', rc, 1, 1, summary)) as run:
+                    patch.object(g, 'run', return_value=Step(lane, 'run', rc, 1, 1, self.shown(summary))) as run:
                 target_lane(g, lane, tls, sample)
             self.assertEqual(run.call_args.args[2][2:5], [t.ROOT / 'tools/target_cases.py', 'remote', lane])
             self.assertEqual('--tls' in run.call_args.args[2], tls and lane == 'macos-arm64')
@@ -2337,11 +2339,16 @@ class TargetLane(unittest.TestCase):
             g = Gate(Path(tmp), {}, 'commit')
             g.identities[g.candidate], g.threaded = (f'{1:064x}', ''), f'{2:064x}'
             with patch.object(target_cases(), 'IN_PLACE_LANE', lane), redirect_stdout(io.StringIO()), \
-                    patch.object(g, 'run', return_value=Step(lane, 'run', rc, 1, 1, summary)) as run:
+                    patch.object(g, 'run', return_value=Step(lane, 'run', rc, 1, 1, self.shown(summary))) as run:
                 target_lane(g, lane, tls, sample)
             self.assertEqual(run.call_args.kwargs['cap'], '5h')
             self.assertEqual(run.call_args.kwargs['cpus'], 3)
             return verdict
+
+    @staticmethod
+    def shown(lines):
+        """The lines of a log that a lane's verdict sees: one that verdicts.SUMMARY leaves out never reaches it."""
+        return [line for line in lines if verdicts.SUMMARY.match(line)]
 
     def test_a_hosted_lane_needs_the_staged_pair_on_its_own_receipts(self):
         lane = 'linux-arm64'
@@ -2359,7 +2366,7 @@ class TargetLane(unittest.TestCase):
                 g.threaded = f'{2:064x}'
                 g.compilers[lane] = [pair[0] + ' source=commit']
                 with patch.object(target_cases(), 'IN_PLACE_LANE', lane), redirect_stdout(io.StringIO()), \
-                        patch.object(g, 'run', return_value=Step(lane, 'run', 0, 1, 1, summary + lines)) as run:
+                        patch.object(g, 'run', return_value=Step(lane, 'run', 0, 1, 1, self.shown(summary + lines))) as run:
                     target_lane(g, lane)
                 self.assertEqual(run.call_args.args[2][-2:], ['--kova', g.candidate])
                 self.assertEqual(g.verdicts[lane][0], verdict, lines)

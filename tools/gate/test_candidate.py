@@ -15,6 +15,7 @@ from unittest.mock import patch
 import batch
 import check_cases
 import chunks
+import facts_check
 from test_test_cli import FastCheckout
 
 
@@ -488,9 +489,7 @@ class Candidate(unittest.TestCase):
 
 class CompilerPackage(unittest.TestCase):
     def facts_inputs(self, g, fault):
-        for case, checked, concrete, rows, actions, edges, transitions in (
-                ('memory/dev_facts_cleanup_agreement', 4, 0, 48, 12, 22, 6),
-                ('concurrency/dev_facts_task_list', 2, 21, 43, 33, 18, 16)):
+        for case, _, checked, concrete, rows, actions, edges, transitions in facts_check.WITNESSES:
             source = g.root / 'tests/cases' / case / 'main.kova'
             source.parent.mkdir(parents=True)
             # The fake compiler copies its input to the requested report directory.

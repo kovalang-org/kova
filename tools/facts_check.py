@@ -93,9 +93,11 @@ def census_env(scratch, environ=os.environ):
 # Independent inventories from the reference checker with the whole image
 # visible. Diagnostic checks discard concrete copies; build retains them,
 # including collect<String> and the list and task helpers it reaches.
+# The value of `cell.text = make(2)` is never pending: the indexes of a place run
+# before it, so nothing between it and the store can leave it to be dropped.
 # case, command, checked, specialized, occurrences, actions, edges, transitions
 WITNESSES = (
-    ('memory/dev_facts_cleanup_agreement', 'check', 4, 0, 48, 12, 22, 6),
+    ('memory/dev_facts_cleanup_agreement', 'check', 4, 0, 48, 11, 22, 6),
     ('concurrency/dev_facts_task_list', 'build', 2, 21, 43, 33, 18, 16),
 )
 
@@ -162,6 +164,34 @@ def witness_report(reports, source, checked, specialized, rows, actions, edges, 
     if report != expected:
         raise ValueError(f'expected facts {expected}, got {report}')
     return report
+
+
+def witness_runs(root, scratch):
+    """Each witness, its input copied to a directory of its own under `scratch`, and how to check it there."""
+    for case, command, *expected in WITNESSES:
+        original = Path('tests/cases') / case / 'main.kova'
+        work = scratch / case
+        reports, env = census_env(work, {'XDG_CACHE_HOME': str(work / 'cache')})
+        if command == 'build':
+            # --no-cache bypasses the body cache, not installed packs. Count std helpers from source too.
+            env['KOVA_INTERNAL_NO_STD_PACK'] = '1'
+        source = work / original.name
+        shutil.copyfile(root / original, source)
+
+        def report(source=source, original=root / original, reports=reports, expected=expected):
+            if source.read_bytes() != original.read_bytes():
+                raise ValueError('compiler rewrote facts input')
+            return witness_report(reports, source, *expected)
+        yield original, command, [command, '--no-cache', source], env, report
+
+
+def witnesses(kova, scratch):
+    for path, _, argv, env, report in witness_runs(ROOT, scratch):
+        subprocess.run([kova, *argv], cwd=argv[-1].parent, env=os.environ | env, check=True)
+        try:
+            report()
+        except ValueError as error:
+            raise SystemExit(f'{path}: {error}\nWITNESSES in tools/facts_check.py holds the expected counts') from None
 
 
 # Discovery failures stop before the checker. Some diagnostics additionally
@@ -529,7 +559,7 @@ def profile(kova, scratch):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument('mode', choices=('census', 'profile', 'matrix', 'probes', 'native', 'value'))
+    p.add_argument('mode', choices=('census', 'witnesses', 'profile', 'matrix', 'probes', 'native', 'value'))
     p.add_argument('kova', type=Path)
     p.add_argument('scratch', type=Path)
     p.add_argument('--runner', type=Path)
@@ -538,6 +568,8 @@ def main():
     a = p.parse_args()
     if a.mode == 'census':
         census(a.kova.resolve(), a.scratch.resolve(), a.filter, a.runner, a.receipts)
+    elif a.mode == 'witnesses':
+        witnesses(a.kova.resolve(), a.scratch.resolve())
     elif a.mode == 'profile':
         profile(a.kova.resolve(), a.scratch.resolve())
     else:

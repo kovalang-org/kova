@@ -1589,26 +1589,16 @@ def package_facts(g, lane, candidate):
     if g.compiler_roles.get(candidate) != 'candidate':
         return ['facts census requires the candidate compiler']
     receipts = []
-    for case, command, *inventory in facts_check.WITNESSES:
-        path = Path('tests/cases') / case / 'main.kova'
-        work = g.tmp / lane / 'facts' / case
-        reports, env = facts_check.census_env(work, {'XDG_CACHE_HOME': str(work / 'cache')})
-        if command == 'build':
-            # --no-cache bypasses the body cache, not installed packs. Count std helpers from source too.
-            env['KOVA_INTERNAL_NO_STD_PACK'] = '1'
-        source = work / path.name
-        shutil.copyfile(g.root / path, source)
-        step = g.run(lane, 'facts-' + work.name, [candidate, command, '--no-cache', source],
-                     cwd=work, env=env, cap='300s')
+    for path, command, argv, env, report in facts_check.witness_runs(g.root, g.tmp / lane / 'facts'):
+        work = argv[-1].parent
+        step = g.run(lane, 'facts-' + work.name, [candidate, *argv], cwd=work, env=env, cap='300s')
         if errors := step.errors():
-            return [f'{case}: {error}' for error in errors]
-        if source.read_bytes() != (g.root / path).read_bytes():
-            return [f'{case}: compiler rewrote facts input']
+            return [f'{path.parent}: {error}' for error in errors]
         try:
-            report = facts_check.witness_report(reports, source, *inventory)
+            row = report()
         except (OSError, ValueError, KeyError, TypeError) as error:
-            return [f'{case}: invalid facts census: {error}']
-        receipts.append(dict(candidate_sha256=g.identities[candidate][0], source=str(path), command=command, report=report))
+            return [f'{path.parent}: invalid facts census: {error}']
+        receipts.append(dict(candidate_sha256=g.identities[candidate][0], source=str(path), command=command, report=row))
     g.write_jsonl(g.artifacts / lane / 'facts.jsonl', receipts)
     return []
 

@@ -295,7 +295,7 @@ SUPPLEMENTAL = ('checked-heap', 'sanitized-runtime', 'written-static')
 ROUTED_MODES = frozenset({'checked-heap', 'sanitized-runtime'})
 FAST_ONLY = (*PYTHON_ONLY, 'cases', 'difftest', 'value-fuzz', 'probes', 'check', 'docs', 'private-refs', *LINTS,
              'probe-c', 'cread-archive', 'c-table-parity', 'runtime-conformance', 'heavy-queue', 'std-check', 'core', 'cli-smoke', 'selfhost',
-             'compiler-tests', 'command-ratchet', *SUPPLEMENTAL, 'linux-arm64')  # the last, each target lane (target_cases.TARGETS)
+             'compiler-tests', 'facts-witnesses', 'command-ratchet', *SUPPLEMENTAL, 'linux-arm64')  # the last, each target lane (target_cases.TARGETS)
 # The native probes of the runtime lanes: the runtime, its I/O, heap and task support, launch.
 RUNTIME_PROBES = ('static-', 'epoll-', 'hosted-', 'checked-heap', 'task-', 'child-pid-detach', 'launch-state',
                   'allocator-family', 'nonblocking-panic', 'tty-fatal', 'system-cc', 'c-ring-host',
@@ -767,6 +767,9 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
     compare = selected('selfhost')
     package_tests = only == 'compiler-tests' or (only in (None, 'selfhost') and 'compiler-tests' in extra)
     kova_steps = package_tests or compare
+    if only == 'facts-witnesses' or (only is None and 'compiler-tests' in extra):
+        add('facts-witnesses', extra.get('compiler-tests', '--only=facts-witnesses'),
+            [sys.executable, '-B', 'tools/facts_check.py', 'witnesses', dev, str(scratch / 'facts-witnesses')])
     c_table = selected('c-table-parity')
     cross_probes = set(probes) & {'cli-build-outputs', 'static-macho-zero-fill'}
     if no_darwin and cross_probes:
@@ -1475,7 +1478,7 @@ def fast_base(ref, tree):
     return git('merge-base', '--', ref, 'HEAD').strip()
 
 
-NATIVE_STEPS = {'compiler-build', 'compiler-tests', 'command-ratchet', 'cases', 'check', 'api', 'docs', 'cli-smoke', 'difftest',
+NATIVE_STEPS = {'compiler-build', 'compiler-tests', 'facts-witnesses', 'command-ratchet', 'cases', 'check', 'api', 'docs', 'cli-smoke', 'difftest',
                 'core', 'probes', 'std-check', 'value-fuzz', 'c-table-parity', *SUPPLEMENTAL, *TARGETS}
 
 
