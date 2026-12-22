@@ -211,6 +211,61 @@ test "a frame of several pages touches each one, and its tail" {
     )
 }
 
+test "the spill report lists every place that spill slots share" {
+    // Two rounds of more values than registers, never live together, so their spill slots
+    // share places. Allocation walks backward and numbers the second round's slots first; the
+    // first round, being larger, adds places under slot numbers past the count of places.
+    var g = core::Graph.new()
+    let p = core::Payloads.new()
+    g->start([core::WORD])
+    var sum: ValueId = value_at(0)
+    for count in [_]u32([28, 20]) {
+        var values = List<ValueId>.new()
+        var last: ValueId = sum
+        for _ in 0..<count {
+            last = arith(mut g, core::Arithmetic.Mul, last, value_at(0))
+            values->push(last)
+        }
+        for v in values {
+            sum = arith(mut g, core::Arithmetic.Add, sum, v)
+        }
+    }
+    g->end(core::Term.Ret{ value: sum })
+    let m: Func = select_graph(g, p, [core::WORD], core::WORD, Isa.X8664, Options{ .. })
+    var w = Emitter.new()
+    w.check = true
+    w.reporting = true
+    var x = Allocator.new()
+    var pool = Constants.new(abi::X86Fixup.Abs64.tag())
+    var out = image::Packet<image::Image>.new(image::Image.new())
+    let fragment: u32!EmitError = w->x86_fragment(
+        g,
+        p,
+        m,
+        mut x,
+        Mode.Full,
+        "test",
+        "body",
+        false,
+        core::Bindings.new(),
+        mut pool,
+        mut out,
+    )
+    testing::expect(fragment.error == null)
+    let slots: usize = x.scan.slots.len()
+    testing::expect(slots > w.frame.spill_count)
+    testing::expect(w.report.slots.len() == w.frame.spill_count)
+    for slot in 0..<slots {
+        var listed = false
+        for place in w.report.slots {
+            listed = listed || place.offset == w.spill_offset(u32(slot))
+        }
+        testing::expect(listed)
+    }
+    // Reporting reads the layout; the code is the same without it.
+    testing::expect(w.e.code == emitted(g, p, m, Mode.Full))
+}
+
 test "a conditional branch past 1 MiB goes over a `b`" {
     // f(x) { if x == 0 { x + 1 + 1 + … (300,000 times) } else { 7 } }: the branch to the else
     // block is past the 1 MiB a `cbnz` reaches.
