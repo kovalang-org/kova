@@ -152,7 +152,8 @@ class Commands(unittest.TestCase):
         self.check(f'--std={std}', main, status=1,
                    out=f'std/ascii/ascii.kova:{len(edited.splitlines()) + 2}:17: error[unknown-type]: '
                    'there is no type `Missing`\n    pub fn broken() Missing {}\n                    ^\n'
-                   '  fix: declare it, as in `struct Missing { … }`\n\n1 error\n')
+                   '  fix: check the spelling or qualify the type with its module, as in `module::Missing`; '
+                   'search with `kova doc --search Missing`\n\n1 error\n')
 
 
 if __name__ == '__main__':
