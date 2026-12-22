@@ -49,7 +49,7 @@ def render():
         "",
         "Source files by directory, with summaries from `//!` headers when present.",
         f"Regenerate from the repo root with `{REGENERATE}`.",
-        "See [README](README.md) for the pipeline and entry points.",
+        "See [Compiler source](../design/compiler/README.md) for the pipeline and entry points.",
     ]
     for parent, files in groupby(paths, key=lambda path: path.parent):
         directory = parent.relative_to(SRC).as_posix()

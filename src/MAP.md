@@ -2,7 +2,7 @@
 
 Source files by directory, with summaries from `//!` headers when present.
 Regenerate from the repo root with `python3 tools/src_map.py`.
-See [README](README.md) for the pipeline and entry points.
+See [Compiler source](../design/compiler/README.md) for the pipeline and entry points.
 
 ## src/
 

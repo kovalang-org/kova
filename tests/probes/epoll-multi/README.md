@@ -1,6 +1,6 @@
 # Internal Linux I/O workers
 
-`KOVA_INTERNAL_IO_EPOLL` forces the epoll dispatcher into a supported x86-64 or arm64 Linux executable build; ordinary builds select it automatically ([build selection](../../../src/design/build.md#real-io-backend)). The private C define `KOVA_INTERNAL_IO_WORKERS` accepts 1–4; without it a forced build runs 1 worker and an automatic one a worker per CPU the process may run on, up to 4. There is no CPU affinity setting or application-aware dispatch.
+`KOVA_INTERNAL_IO_EPOLL` forces the epoll dispatcher into a supported x86-64 or arm64 Linux executable build; ordinary builds select it automatically ([build selection](../../../design/compiler/build.md#real-io-backend)). The private C define `KOVA_INTERNAL_IO_WORKERS` accepts 1–4; without it a forced build runs 1 worker and an automatic one a worker per CPU the process may run on, up to 4. There is no CPU affinity setting or application-aware dispatch.
 
 macOS has no epoll: a system link there takes the installed runtime, on threads, and neither define reaches it. The `plain`, `heap` and `tsan` variants still run `ordered.test.kova` there through Apple's linker, in both tiers, so they check that test on the thread backend, not the dispatcher or a worker count; ThreadSanitizer sees the package's C alone. The variants that need epoll are marked `linux-only` in [probe.sh](probe.sh).
 

@@ -147,7 +147,7 @@ let row = mut grid->row(3)
 
 - **Recursive types use `indirect` fields.** It goes before a struct's or variant's field whose type is a struct or an enum, and the field holds its value on the heap. Reading or binding the field gives the value. There is no visible box type and no dereference. A type that holds itself without `indirect` doesn't compile, and the error names the field to mark.
 - **A type with an `indirect` field anywhere in it is not plain data.** It moves, and `.clone()` is its deep copy.
-- **Freeing a chain of `indirect` values is a loop, never recursion.** The compiler generates the drop code ([Builds](../src/design/build.md#implementation)), so a list a million elements long, or a JSON document a million levels deep, frees with no stack growth, in a program whose writer wrote no recursion.
+- **Freeing a chain of `indirect` values is a loop, never recursion.** The compiler generates the drop code ([Builds](compiler/build.md#implementation)), so a list a million elements long, or a JSON document a million levels deep, frees with no stack growth, in a program whose writer wrote no recursion.
 - **An `indirect` field stays at one address**, from the literal that builds its owner until the owner is dropped or assigned over whole, or the field is moved out. Assigning, `mem::swap` and `mem::replace` move bytes into that allocation and never exchange allocations. That gives the word its second job: a value whose address something keeps, such as a C struct the library points back into (`strm: indirect c::z_stream`, [C ABI](c-abi.md)). So `indirect` also stands before any `c::` type with a size. There is no second word: `pinned`, `std::Box` and `Pin` are errors that name `indirect`.
 
 ## Shared data and the heap

@@ -68,4 +68,4 @@ One file per subject in `design/`. Each holds its decisions with their why, then
 | [doc.md](doc.md) | `kova doc`: CLI bootstrap, exact lookup, search, `docs/` guides and recipes, `--json` |
 | [samples.md](samples.md) | Sample programs; the calculator is `tests/cases/programs/calc`, the LRU cache `tests/cases/programs/lru` |
 
-How the compiler implements it: [src/README.md](../src/README.md) and [src/design/](../src/design/).
+How the compiler implements it: [compiler/](compiler/README.md).
