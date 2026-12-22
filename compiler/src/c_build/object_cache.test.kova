@@ -510,8 +510,6 @@ test "unused C entries expire even below budget but a later write keeps one aliv
     try fs::remove_tree(root, io)
 }
 
-// A test process is non-dumpable on Linux, as is a fork before exec. Stop in a fresh
-// shell instead so the observer can attach before the driver's exec.
 fn trace_driver(
     dir: String,
     source: String,
@@ -528,6 +526,12 @@ fn trace_driver(
     ) {
         panic("could not compile trace driver cleanly")
     }
+    return trace_built(dir, code)
+}
+
+// A test process is non-dumpable on Linux, as is a fork before exec. Stop in a fresh
+// shell instead so the observer can attach before the driver's exec.
+fn trace_built(dir: String, code: u8) host::IncludeTrace {
     let started: host::Child!host::SystemError = host::Child.start(
         ["/bin/sh", "-c", "kill -STOP $$; exec ./driver"],
         host::Spawn{ cwd: dir.clone(), .. },
@@ -561,9 +565,43 @@ test "a traced worker joins its thread group leader and supplies the exit status
             pthread_exit(0);
         }
         """
+    try trace_driver(dir, source, 42, io)
+    // The join can return before the leader's exit call, so either task may stop last. The
+    // worker can also kill the leader in its exit stop, before the observer detaches it. The
+    // status must survive each order, so give each a chance.
+    for _ in 0..<20 {
+        trace_built(dir, 42)
+    }
+    try fs::remove_tree(dir, io)
+}
+
+test "a leader that exits before its worker leaves an incomplete trace" (io: std::Io) {
+    if !host::include_trace_supported() {
+        return
+    }
+    let dir: String = try fs::mkdtemp(io)
+    // The kernel clears `alive` once the leader is past its exit stop.
+    let source = r"""
+        #define _GNU_SOURCE
+        #include <pthread.h>
+        #include <sched.h>
+        #include <stdatomic.h>
+        #include <sys/syscall.h>
+        #include <unistd.h>
+        static atomic_int alive = 1;
+        static void *worker(void *unused) {
+            while (atomic_load(&alive)) sched_yield();
+            _exit(42);
+        }
+        int main(void) {
+            pthread_t thread;
+            syscall(SYS_set_tid_address, &alive);
+            if (pthread_create(&thread, 0, worker, 0)) return 2;
+            syscall(SYS_exit, 0);
+        }
+        """
     let trace: host::IncludeTrace = try trace_driver(dir, source, 42, io)
     try fs::remove_tree(dir, io)
-    // The leader exited with another task alive. Its observations aren't a complete closure.
     testing::expect(trace.count == 0)
 }
 

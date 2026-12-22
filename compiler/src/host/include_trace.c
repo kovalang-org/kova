@@ -337,6 +337,48 @@ static void forget_task(struct trace *t, pid_t pid) {
     }
 }
 
+// Wait for a tracee of this thread, but leave the root's exit for the launcher:
+// both are in one process, so reaping it here would lose the tool's status.
+// A task can die in a stop, so collect only the kind of change seen. Its
+// pid is negative once dead, or 0 with nothing left to wait for.
+static pid_t next_change(struct trace *t, int changes, int *status) {
+    for (;;) {
+        siginfo_t info = {0};
+        if (waitid(P_ALL, 0, &info, changes | WNOWAIT | __WNOTHREAD | __WALL) != 0) {
+            if (errno == EINTR) continue;
+            return 0;
+        }
+        pid_t pid = info.si_pid;
+        bool stopped = info.si_code == CLD_TRAPPED || info.si_code == CLD_STOPPED;
+        if (!stopped && pid == t->root) return -pid;
+        info = (siginfo_t){0};
+        int rc = waitid(P_PID, (id_t)pid, &info, (stopped ? WSTOPPED : WEXITED) | WNOHANG | __WNOTHREAD | __WALL);
+        if (rc != 0 || info.si_pid == 0) continue;
+        *status = info.si_status;
+        return stopped ? pid : -pid;
+    }
+}
+
+// Interrupt running tracees for detach. A fork racing the interrupts also
+// queues its child's initial stop; detach it when that stop is collected.
+// Returns whether there were any.
+static bool release_others(struct trace *t, pid_t pid) {
+    bool any = false;
+    for (size_t i = 0; i < TRACE_THREADS; i++) {
+        struct pending *p = t->tasks + i;
+        if (p->pid == 0 || p->pid == pid) continue;
+        any = true;
+        // A filtered descendant still needs a tracer until it exits.
+        if (t->filtered) {
+            if (p->parked) ptrace(PTRACE_CONT, p->pid, 0, 0);
+            continue;
+        }
+        if (p->parked && ptrace(PTRACE_DETACH, p->pid, 0, 0) == 0) forget_task(t, p->pid);
+        else ptrace(PTRACE_INTERRUPT, p->pid, 0, 0);
+    }
+    return any;
+}
+
 static void *observe(void *opaque) {
     struct trace *t = opaque;
     int rc;
@@ -356,22 +398,31 @@ static void *observe(void *opaque) {
     atomic_store(&t->armed, t->filter_driver);
     kill(t->root, SIGCONT);
     bool valid = true, execed = false, detaching = false;
+    int changes = WSTOPPED | WEXITED;
     slot(t, t->root, true);
     for (;;) {
         int status;
         // Only our tracees, not an unrelated child waited on by another build.
-        pid_t pid = waitpid(-1, &status, __WNOTHREAD | __WALL);
-        if (pid < 0) {
-            if (errno == EINTR) continue;
-            break;
-        }
-        if (!WIFSTOPPED(status)) {
-            if (pid == t->root) valid = false;
-            forget_task(t, pid);
+        pid_t pid = next_change(t, changes, &status);
+        if (pid == 0) break;
+        if (pid == -t->root) {
+            // Killed before we could detach it at its exit stop. Its helpers are of
+            // no use without it, and filtered ones cannot run on without a tracer:
+            // returning kills them (PTRACE_O_EXITKILL).
+            valid = false;
+            if (t->filtered) break;
+            // Its exit stays pending, so wait only for the others' stops now.
+            changes = WSTOPPED;
+            if (!detaching) release_others(t, t->root);
+            detaching = true;
             continue;
         }
-        unsigned event = (unsigned)status >> 16;
-        int sig = WSTOPSIG(status);
+        if (pid < 0) {
+            forget_task(t, -pid);
+            continue;
+        }
+        unsigned event = (unsigned)status >> 8;
+        int sig = status & 0xff;
         bool syscall = sig == (SIGTRAP | 0x80);
         int deliver = event || syscall ? 0 : sig;
         bool driver_exit = pid == t->root && event == PTRACE_EVENT_EXIT;
@@ -411,20 +462,7 @@ static void *observe(void *opaque) {
             if (pid == t->root) execed = true;
         }
         if (!detaching && (driver_exit || lost)) {
-            // Interrupt running tracees for detach. A fork racing the interrupts also
-            // queues its child's initial stop; detach it when that stop is collected.
-            for (size_t i = 0; i < TRACE_THREADS; i++) {
-                struct pending *p = t->tasks + i;
-                if (p->pid == 0 || p->pid == pid) continue;
-                valid = false;
-                // A filtered descendant still needs a tracer until it exits.
-                if (t->filtered) {
-                    if (p->parked) ptrace(PTRACE_CONT, p->pid, 0, 0);
-                    continue;
-                }
-                if (p->parked && ptrace(PTRACE_DETACH, p->pid, 0, 0) == 0) forget_task(t, p->pid);
-                else ptrace(PTRACE_INTERRUPT, p->pid, 0, 0);
-            }
+            if (release_others(t, pid)) valid = false;
             detaching = true;
         }
         if (detaching && (driver_exit || !t->filtered)) {
