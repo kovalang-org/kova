@@ -8,6 +8,12 @@ from unittest.mock import patch
 import c_table_parity as parity
 
 
+def profile(target):
+    triple = parity.TRIPLES[target]
+    return (b'KCP\x01' + len(triple).to_bytes(4, 'little') + triple + b'\x01'
+            + b'\x04\x00\x00\x00host' + b'\x03\x00\x00\x00cpu' + bytes(5))
+
+
 class TableParity(unittest.TestCase):
     def test_table_receipt_profile_and_target_are_all_significant(self):
         receipt = bytes.fromhex((parity.VECTORS / 'missing.receipt.hex').read_text())
@@ -29,6 +35,22 @@ class TableParity(unittest.TestCase):
             parity.compare(target, 'c', wire, wire, text, text[:-1])
         with self.assertRaisesRegex(SystemExit, 'native C reader profile'):
             parity.vector(parity.FIXTURE, 'missing', profile.replace(b'x86_64', b'arm64'))
+
+    def test_arm_targets_have_their_own_tables_and_triples(self):
+        x86 = parity.vector(parity.FIXTURE, 'missing', profile('linux-x86_64'))
+        for target in ('linux-arm64', 'macos-arm64'):
+            with self.subTest(target=target):
+                wire = parity.vector(parity.FIXTURE, 'missing', profile(target), target)
+                self.assertNotEqual(wire[:177], x86[:177])
+                self.assertIn(parity.TRIPLES[target], wire)
+                # The rest of the receipt, after the profile's strings.
+                self.assertTrue(wire.endswith(x86[-41:]))
+                self.assertEqual(len(parity.vector(parity.FIXTURE, 'c', profile(target), target)[:6130]), 6130)
+                with self.assertRaisesRegex(SystemExit, 'native C reader profile'):
+                    parity.vector(parity.FIXTURE, 'missing', profile('linux-x86_64'), target)
+                with (patch.dict(parity.ARM_SHA256, {(target, 'missing'): '0' * 64}),
+                      self.assertRaisesRegex(SystemExit, 'archived table changed')):
+                    parity.vector(parity.FIXTURE, 'missing', profile(target), target)
 
     def test_substituted_reader_stops_before_build(self):
         with TemporaryDirectory() as tmp:

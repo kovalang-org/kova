@@ -13,29 +13,44 @@ import cread  # noqa: E402
 from target_cases import host_target  # noqa: E402
 
 FIXTURE = ROOT / 'compiler/pilots/c_table'
-VECTORS = FIXTURE / 'linux-x86_64'
+VECTORS = FIXTURE / 'linux-x86_64'  # the receipts and target check, the same on every target
 WIRE_SHA256 = {
     'c': 'd8586966da710ef96c95ef38eba17bc373ccdbd2d74c1a0ffb011057079713a2',
     'missing': '1821216dd43d23d491c74e4cd38940587e00b45ebd8296f0c6e5d0dfce140a96',
 }
+ARM_SHA256 = {
+    ('linux-arm64', 'c'): '797c16a263f681a829a7ce470bf0c0eb48f03254077bc450050939ced29d6d02',
+    ('linux-arm64', 'missing'): '22253fb92936dc201ffd723a97d5297f45f5fea97d8b2c0c472d8e8921b7e6d3',
+    ('macos-arm64', 'c'): '030ee6cb86ff70cd949de37f3c96dcb7d4bf6ac31595bbbe8f488afc2ec277a5',
+    ('macos-arm64', 'missing'): '8f1b972d70b59c42739b50c179060dce961c00a07883d6e71b4e5ab613a13173',
+}
+# The reader names its own machine's target, not one it reads for from elsewhere (musl on Linux).
+TRIPLES = {'linux-x86_64': b'x86_64-linux-gnu', 'linux-arm64': b'aarch64-linux-gnu',
+           'macos-arm64': b'aarch64-macos.15.0-none'}
 
 
-def vector(scratch, name, profile):
+def vector(scratch, name, profile, target='linux-x86_64'):
     """Bind only host-dependent fields in the archived receipt, never in the pilot output."""
     table = bytes.fromhex((VECTORS / f'{name}.table.hex').read_text())
     receipt = bytearray.fromhex((VECTORS / f'{name}.receipt.hex').read_text())
     if hashlib.sha256(table + receipt).hexdigest() != WIRE_SHA256[name]:
         raise SystemExit(f'{name}: archived wire changed')
+    if target != 'linux-x86_64':
+        table = bytes.fromhex((FIXTURE / target / f'{name}.table.hex').read_text())
+        if hashlib.sha256(table).hexdigest() != ARM_SHA256[target, name]:
+            raise SystemExit(f'{target} {name}: archived table changed')
     if name == 'c':
         for offset, path in ((127, 'c.h'), (270, 'includes/included.h'), (359, 'local.h')):
             st = (scratch / 'input' / path).stat()
             receipt[offset:offset + 8] = st.st_ino.to_bytes(8, 'little')
             receipt[offset + 16:offset + 28] = st.st_mtime_ns.to_bytes(12, 'little', signed=True)
             receipt[offset + 28:offset + 40] = st.st_ctime_ns.to_bytes(12, 'little', signed=True)
-    # PROFILE has the same target prefix, two native strings, zero includes and no trace.
-    if not profile.startswith(receipt[:25]) or not profile.endswith(bytes(5)):
+    # PROFILE has the target prefix, two native strings, zero includes and no trace.
+    triple = TRIPLES[target]
+    head = receipt[:4] + len(triple).to_bytes(4, 'little') + triple + b'\x01'
+    if not profile.startswith(head) or not profile.endswith(bytes(5)):
         raise SystemExit('wrong native C reader profile')
-    receipt[25:71] = profile[25:-5]
+    receipt[:71] = profile[:-5]
     return table + receipt
 
 
@@ -48,12 +63,11 @@ def compare(target, name, expected, actual, guard, text):
 
 
 def main(scratch: Path, compiler: Path):
-    install = compiler.parent.parent
     target = host_target()
     package = scratch / 'package'
     shutil.copytree(ROOT / 'compiler/src/c_table', package / 'src/c_table',
                     ignore=shutil.ignore_patterns('*.test.kova'))
-    include, library = cread.reader_dirs(ROOT, target, install)
+    include = library = cread.verified(ROOT, target)
     shutil.copyfile(include / 'kova_cread.h', package / 'c.h')
     # The fixture links only the reader, independently of other compiler modules.
     (package / 'kova.toml').write_text('name = "kova_selfhost"\nversion = "0.1.0"\n'
@@ -68,19 +82,14 @@ def main(scratch: Path, compiler: Path):
     def run(*argv):
         subprocess.run(argv, cwd=scratch, env=env, check=True)
 
-    if target == 'linux-x86_64':
-        run(os.environ.get('CC', 'cc'), '-I', include, FIXTURE / 'profile.c', library / 'libkova_cread.a', '-o', 'profile')
-        profile = subprocess.check_output(['./profile'], cwd=scratch, env=env)
+    run(os.environ.get('CC', 'cc'), '-I', include, FIXTURE / 'profile.c', library / 'libkova_cread.a',
+        '-lm', '-o', 'profile')
+    profile = subprocess.check_output(['./profile', target], cwd=scratch, env=env)
     run(compiler, 'build', '--release', f'--out-dir={scratch}', package)
     for name in WIRE_SHA256:
         path = f'input/{name}.h'
-        if target == 'linux-x86_64':
-            expected = vector(scratch, name, profile)
-            guard = (VECTORS / 'target-check.txt').read_bytes()
-        else:
-            run(install / 'bin/c-table-fixture', target, path, f'zig-{name}.wire')
-            expected = (scratch / f'zig-{name}.wire').read_bytes()
-            guard = (scratch / 'zig-target-check').read_bytes()
+        expected = vector(scratch, name, profile, target)
+        guard = (VECTORS / 'target-check.txt').read_bytes()
         text = scratch / 'kova-target-check'
         text.unlink(missing_ok=True)
         run(scratch / 'table_parity', target, path, f'kova-{name}.wire')

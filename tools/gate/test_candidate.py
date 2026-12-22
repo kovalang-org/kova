@@ -35,11 +35,6 @@ class Candidate(unittest.TestCase):
         self.assertEqual(set(batch.available_lanes('full')), CANDIDATE | other)
         self.assertFalse(CANDIDATE & other)
 
-    def test_only_arm_builds_the_native_table_fixture(self):
-        for host in ('linux-x86_64', 'linux-arm64', 'macos-arm64'):
-            with self.subTest(host=host), patch.object(batch.target_cases(), 'host_target', return_value=host):
-                self.assertEqual(batch.table_fixture(), () if host == 'linux-x86_64' else ('c-table-fixture',))
-
     def test_whole_main_waits_for_zig_builds_only_where_it_uses_them(self):
         cfg = dict(batch.development_roles('main', None), tier='main', base='base',
                    lanes=dict.fromkeys(batch.routing().GATE_TRIGGERED, []), heap_filter=[], sanitized_filter=[])

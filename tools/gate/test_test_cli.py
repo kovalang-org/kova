@@ -873,7 +873,7 @@ class Fast(unittest.TestCase):
                 self.assertNotIn('build', planned)
                 self.assertEqual(planned[mode].threaded, mode == 'probes')
 
-    def test_table_parity_requires_a_native_fixture_only_on_arm(self):
+    def test_table_parity_needs_a_built_compiler_only_on_arm(self):
         for host in ('linux-x86_64', 'linux-arm64', 'macos-arm64'):
             x86 = host == 'linux-x86_64'
             with self.subTest(host=host), patch.multiple(t, X86_LINUX=x86, host_target=lambda: host):
@@ -881,7 +881,7 @@ class Fast(unittest.TestCase):
                 if x86:
                     self.assertNotIn('build', plan)
                 else:
-                    self.assertIn('c-table-fixture', plan['build'].argv)
+                    self.assertIn('install', plan['build'].argv)
                 validate = plan['c-table-parity'].validate
                 self.assertFalse(validate([f'c-table-parity: {host}: 2 tables, 0 different; target check matched']))
                 self.assertTrue(validate([]))
