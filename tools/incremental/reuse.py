@@ -69,6 +69,7 @@ def counted(report):
         found.update(checked=int(checked), kept=int(kept))
     for linked, every in re.findall(r'linked (\d+) of (\d+) definitions', report):
         found.update(linked=int(linked), compiled=int(every) - int(linked))
+    found.update(asked=len(re.findall(r'all \d+ questions asked again', report)))
     return found
 # ─────────────────────────────────────────────────────────────────────────────────────────────
 
@@ -221,6 +222,10 @@ def judge(command, clean, reused, least):
     wrong = unusable(clean) + differences(clean, reused)
     if counts['restarts']:
         wrong.append('started over: ' + reused.report.strip())
+    # Where no declaration changed a check asks no question. Under the report's switch it asks them all at the end.
+    wrong += re.findall(r'^reuse: (wrong: .*)', reused.report, re.M)
+    if reused.report.count('reuse: no declaration changed') != counts['asked']:
+        wrong.append('not all that no question was asked for was looked at again')
     if clean.parts['exit'] == 0:
         wrong += too_little(command, counts, least)
     return wrong, counts
@@ -291,7 +296,8 @@ class Lanes:
                 totals[command].update(done.result())
         for command, n in totals.items():
             self.say(f'{name}: {command}: {n["runs"]} edits, {n["built"]} build; bodies kept {n["kept"]}, checked '
-                     f'{n["checked"]}; definitions linked {n["linked"]}, compiled {n["compiled"]}; {n["restarts"]} restarts')
+                     f'{n["checked"]}; definitions linked {n["linked"]}, compiled {n["compiled"]}; {n["restarts"]} restarts; '
+                     f'questions asked again by {n["asked"]}')
             if not n['runs']:
                 wrong = ['nothing was compared']
             elif least is not None and not n['shown']:  # a library has no products, but not every program is one

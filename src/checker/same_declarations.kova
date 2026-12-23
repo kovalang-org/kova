@@ -1,0 +1,147 @@
+//! Whether the declarations of a program are what an earlier check saw: then all its tables and each
+//! number in them are what they were, and no question has to be asked again. An input that is
+//! missing here hides every change to it at once. So each struct that the tables are made from is
+//! told as a literal of its type, without `..`: a field added to one doesn't compile until it is
+//! said here how it is told, or why not. What no struct brings is for the lanes of
+//! `tools/incremental/reuse.py`, where a check asks all questions again as well (`contradicted`).
+
+import kova_compiler::ast
+import kova_compiler::diag
+import kova_compiler::identity
+import kova_compiler::lexer
+import kova_compiler::parser
+import kova_compiler::tables
+
+// What a file says, without a need to read it again: two that are the same have the same digests.
+pub struct FileTexts {
+    all: identity::Answer,
+    // Of all but the bodies that can be left unread, with what those say of the whole file.
+    heads: identity::Answer,
+}
+
+// A file whose bodies say more of it than `told_file` can tell is one declaration, and so is each
+// where a file declares one of `habits`, which another file's text is then read by.
+pub fn FileTexts.of(u: tables::Unit, habits: parser::Habits) FileTexts {
+    if habits.is_empty() && parser::can_index(u.file, false) {
+        return FileTexts.around(u, parser::deferred_bodies(u.file))
+    }
+    let all: identity::Answer = identity::Answer.of_text(u.src.text)
+    return FileTexts{ all: all, heads: all }
+}
+
+fn FileTexts.around(u: tables::Unit, bodies: [][2]u32) FileTexts {
+    let text: String = u.src.text
+    var heads = ""
+    told_file(mut heads, u.file)
+    var from: usize = 0
+    for body in bodies {
+        // A function without statements keeps its braces.
+        heads->append("\n\n")
+        heads->append(text[from..<usize(body[0])])
+        from = usize(body[1])
+    }
+    heads->append("\n\n")
+    heads->append(text[from..])
+    return FileTexts{ all: identity::Answer.of_text(text), heads: identity::Answer.of_text(heads) }
+}
+
+// What the parser takes from the bodies to the file. The lists that are empty here are empty in
+// every file that `parser::can_index`, or come from the heads' text alone.
+fn told_file(out: mut String, f: ast::File) ast::File {
+    out->append("${f.uses_c} ${f.names_lanes}")
+    var modules = List<String>.new()
+    for q in f.qualified {
+        if !modules.contains(q.module) {
+            modules->push(q.module.clone())
+        }
+    }
+    modules->sort()
+    for m in modules {
+        out->append("\n${m}")
+    }
+    return ast::File{
+        // The heads' text.
+        arena: ast::Arena.new(),
+        imports: List<ast::Import>.new(),
+        decls: List<ast::Decl>.new(),
+        // None, by `can_index`, as the other empty lists.
+        debug_prints: List<u32>.new(),
+        uses_c: f.uses_c,
+        names_lanes: f.names_lanes,
+        // Told above. Where in a body a module is named is in no table.
+        qualified: List<ast::Qualified>.new(),
+        constant_shaped_types: List<u32>.new(),
+        cast_targets: List<ast::Name>.new(),
+        range_draws: List<ast::RangeDraw>.new(),
+        anon_errors: List<ast::Ref<ast::Reported>>.new(),
+        drain_ranges: List<ast::DrainRange>.new(),
+        powers: List<ast::Power>.new(),
+        counters: List<ast::Counter>.new(),
+        if_lets: List<ast::Ref<ast::IfLet>>.new(),
+        // An error, after which every body is checked.
+        erred: List<ast::Name>.new(),
+        // Of the library's files only.
+        name_uses: null,
+    }
+}
+
+// All that `pass_one` makes the tables from. The library and the target are in the key of the
+// record's file, with the compiler and the command.
+fn declarations_text(
+    units: []tables::Unit,
+    texts: []FileTexts,
+    request: tables::Request,
+    headers: tables::Headers,
+) ?identity::Answer {
+    var d: identity::Digest = request.told()
+    d->count(u32(units.len()))
+    for i, u in units {
+        told_unit(mut d, u, texts[i])
+    }
+    d->count(u32(headers.all().len()))
+    for h in headers.all() {
+        d->flag(h != null)
+        if h != null {
+            told_header(mut d, h)
+        }
+    }
+    return d->end()
+}
+
+fn told_unit(d: mut identity::Digest, u: tables::Unit, texts: FileTexts) tables::Unit {
+    d->answer(texts.heads)
+    var words = List<String>.new()
+    let src: diag::Source = u.src.told(mut words)
+    d->texts(words)
+    return tables::Unit{
+        src: own src,
+        // Read from the text, and by `told_file`.
+        file: ast::File{ imports: List<ast::Import>.new(), decls: List<ast::Decl>.new(), .. },
+        code: List<lexer::Token>.new(),
+        header: d->maybe_count(u.header),
+        typed: d->flag(u.typed),
+    }
+}
+
+fn told_header(d: mut identity::Digest, h: tables::ForeignHeader) tables::ForeignHeader {
+    d->text(String.over(header_fingerprint(h.table)))
+    return tables::ForeignHeader{
+        number: d->count(h.number),
+        prefix: d->text(h.prefix),
+        // Where it is on this machine: no table keeps it but to tell a type of one header from
+        // that of another, which `shown` does.
+        path: "",
+        shown: d->text(h.shown),
+        dep: d->maybe_count(h.dep),
+        table: h.table.clone(),
+        // Of the table's names.
+        functions: Map<String, u32>.new(),
+        typedefs: Map<String, u32>.new(),
+        constants: Map<String, u32>.new(),
+        macros: Map<String, u32>.new(),
+        globals: Map<String, u32>.new(),
+        enums: Map<String, u32>.new(),
+        records: Map<String, u32>.new(),
+        member_macros: Map<String, List<tables::MemberMacro>>.new(),
+    }
+}
