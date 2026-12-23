@@ -244,9 +244,9 @@ ROUTES = (
     Route('front end', r'src/(?:(?:parser|lexer|ast|diag|doc)/|format_probe|fixes|apply[._]|check_report'
           r'|check_command|test_command|source_std|std_headers)',
           fast=frozenset({'check', 'error cases'}), hand=frozenset({'check sample'})),
-    Route('checker', r'src/(?:checker|checked|seam|tables)/',
+    Route('checker', r'src/(?:cells|checker|checked|seam|tables)/',
           fast=frozenset({'check', 'error cases'}), hand=frozenset({'check sample'})),
-    Route('move, view or spawn rules', r'src/(?:checker|tables)/',
+    Route('move, view or spawn rules', r'src/(?:cells|checker|tables)/',
           gate=frozenset({'ownership-fuzz'})),
     Route('crypto, x509 or tls', r'lib/std/(?:crypto|x509|tls)/',
           gate=frozenset({'tls-suites', 'native-probes'})),  # crypto-key-wipe reads what they free
