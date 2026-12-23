@@ -36,7 +36,7 @@ STAYS = {'Walk': {
     'child': MODE, 'constant': MODE,
     'supplied': CALLER, 'start': CALLER, 'end': CALLER, 'file': CALLER, 'recover_syntax': CALLER,
     'open_defaults': CALLER, 'printed': CALLER,
-    'out': TABLE, 'names': TABLE, 'builtins': TABLE, 'records': TABLE,
+    'out': TABLE, 'names': TABLE, 'builtins': TABLE,
     'slots': NAMES,
     'rewalks': WALK, 'lost': WALK, 'learned': WALK, 'walks': WALK,
 }, 'WalkDemands': {'c_marked': PACKAGE}, 'BodyWorkspace': {
