@@ -10,8 +10,8 @@
 //! link is both. What links have in common is their shape; a definition has a few, each written
 //! where it is first used. A name is a number in `Names`, which are written once for all.
 //!
-//! A number is seven bits a byte, low ones first. Nothing here checks for damage: the bytes to
-//! read are those that were written, as the checksum of a `reuse` item says.
+//! A number is seven bits a byte, low ones first. Any bytes can be read: those that aren't of a
+//! whole definition with rows that fit each other are `BadWire`.
 
 import std
 import kova_compiler::image
@@ -29,6 +29,8 @@ const ALIGNMENT: u64 = 5
 
 // Shapes numbered below this are in a link's first number.
 const SHORT: usize = 3
+// Offsets are below 1 << 62. A link before the last one is as far as it takes to come round to it.
+const FAR: u64 = (1 << 62) - 1
 
 enum Brings implements std::Equality {
     // Nothing: the number of a symbol there is.
@@ -57,10 +59,10 @@ fn put_number(out: mut List<u8>, n: u64) {
     out->push(u8(left))
 }
 
-fn number_from(all: []u8, at: mut usize) u64 {
+fn number_from(all: []u8, at: mut usize) u64!image::WireError {
     var n: u64 = 0
     var shift: u64 = 0
-    for {
+    for at < all.len() && shift < 64 {
         let b: u8 = all[at]
         at.* += 1
         n |= u64(b & 127) << shift
@@ -69,10 +71,15 @@ fn number_from(all: []u8, at: mut usize) u64 {
         }
         shift += 7
     }
+    return image::WireError.BadWire
 }
 
-fn size_from(all: []u8, at: mut usize) usize {
-    return usize(number_from(all, mut at))
+fn below(limit: usize, all: []u8, at: mut usize) usize!image::WireError {
+    let n: u64 = try number_from(all, mut at)
+    if n >= u64(limit) {
+        return image::WireError.BadWire
+    }
+    return usize(n)
 }
 
 // A signed number with its sign in the lowest bit.
@@ -89,10 +96,14 @@ fn put_text(out: mut List<u8>, text: []u8) {
     out->append(text)
 }
 
-fn text_from(all: []u8, at: mut usize) []u8 in all {
-    let len: usize = size_from(all, mut at)
-    at.* += len
-    return all[(at - len)..<at]
+fn text_from(all: []u8, at: mut usize) []u8!image::WireError in all {
+    let len: u64 = try number_from(all, mut at)
+    let from: usize = at
+    if len > u64(all.len() - from) {
+        return image::WireError.BadWire
+    }
+    at.* += usize(len)
+    return all[from..<at]
 }
 
 // The names as bytes, in order.
@@ -114,20 +125,6 @@ pub fn write_names(names: link::Names) List<u8> {
         put_text(mut out, names.spelling(id))
     }
     return out
-}
-
-pub fn read_names(all: []u8) link::Names {
-    var names = link::Names.new()
-    var scopes = List<String>.new()
-    var at: usize = 0
-    for _ in 0..<size_from(all, mut at) {
-        let k: usize = size_from(all, mut at)
-        if k == scopes.len() {
-            scopes->push(String.over(text_from(all, mut at)).clone())
-        }
-        names->intern(scopes[k], text_from(all, mut at))
-    }
-    return names
 }
 
 // The rows of one definition. Kept between definitions for its room.
@@ -217,13 +214,12 @@ fn linkage_code(l: image::Linkage) u64 {
     }
 }
 
-// Appends a definition to `out`. `TooLarge`: its links aren't in order, so it has no short form,
-// and what `out` got of it is worth nothing.
+// Appends a definition to `out`.
 pub fn (w: mut Writer)->definition(
     code: image::Packet<image::Image>,
     fragment: u32,
     out: mut List<u8>,
-) !image::WireError {
+) {
     let f: image::Fragment = code.rows.fragments()[usize(fragment)]
     let sections: []image::Section = code.rows.sections(f)
     let symbols: []image::Symbol = code.rows.symbols(f)
@@ -241,9 +237,6 @@ pub fn (w: mut Writer)->definition(
     w.links->start(sections.len())
     var next: usize = listed
     for x in fixups {
-        if x.offset < w.links.last[usize(x.section)] {
-            return image::WireError.TooLarge
-        }
         let brings: bool = usize(x.symbol) == next
         next += usize(brings)
         w->put_link(code, x, symbols[usize(x.symbol)], brings, mut out)
@@ -317,7 +310,7 @@ fn (w: mut Writer)->put_link(
     for id < w.links.shapes.len() && w.links.shapes[id] != shape {
         id += 1
     }
-    let far: u64 = (x.offset - w.links.last[usize(x.section)]) << 2
+    let far: u64 = (x.offset -% w.links.last[usize(x.section)]) << 2
     w.links.last[usize(x.section)] = x.offset
     if id < SHORT {
         put_number(mut out, far | u64(id))
@@ -334,9 +327,9 @@ fn (w: mut Writer)->put_link(
         put_number(mut out, u64(x.symbol))
     } else if range != null {
         let end: u64 = w.links.ends[usize(range.section)]
-        put_number(mut out, folded(i64(range.offset) - i64(end)))
+        put_number(mut out, folded(i64.wrap(range.offset -% end)))
         put_number(mut out, range.size)
-        w.links.ends[usize(range.section)] = range.offset + range.size
+        w.links.ends[usize(range.section)] = range.offset +% range.size
     } else if name != null {
         w->put_name(code, name, mut out)
     }
@@ -356,54 +349,56 @@ fn put_shape(out: mut List<u8>, s: Shape) {
     put_number(mut out, folded(s.addend))
 }
 
-fn shape_from(all: []u8, at: mut usize) Shape {
-    let head: u64 = number_from(all, mut at)
+fn shape_from(sections: usize, all: []u8, at: mut usize) Shape!image::WireError {
+    let head: u64 = try number_from(all, mut at)
     let brings: Brings
     match head & 3 {
         0 => brings = Brings.None
         1 => brings = Brings.Import
-        _ => brings = Brings.Range
+        2 => brings = Brings.Range
+        _ => return image::WireError.BadWire
     }
     return Shape{
         brings: brings,
         thread: (head & THREAD) != 0,
-        target: u32(number_from(all, mut at)),
-        section: u32(number_from(all, mut at)),
-        kind: u16(number_from(all, mut at)),
-        addend: unfolded(number_from(all, mut at)),
+        target: u32(try below(sections, all, mut at)),
+        section: u32(try below(sections, all, mut at)),
+        kind: u16(try below(1 << 16, all, mut at)),
+        addend: unfolded(try number_from(all, mut at)),
     }
 }
 
 // Reads definitions into one image.
 pub struct Reader {
-    pub names: link::Names,
-    // The names that are in the image's pool.
-    placed: List<?image::Name>,
+    // All that are written, in the image's pool.
+    names: List<image::Name> = List<image::Name>.new(),
     rows: Rows = Rows{ .. },
     links: Links = Links{ .. },
 }
 
-pub fn Reader.new(names: own link::Names) Reader {
-    let placed = List<?image::Name>.filled(names.len(), null)
-    return Reader{ names: own names, placed: own placed, .. }
-}
-
-fn (r: mut Reader)->name_from(
-    all: []u8,
-    at: mut usize,
-    out: mut image::Packet<image::Image>,
-) image::Name!image::WireError {
-    let id: usize = size_from(all, mut at)
-    let known: ?image::Name = r.placed[id]
-    if known != null {
-        return known
+// `names` is what `write_names` gave. The definitions go to `out` too.
+pub fn Reader.new(names: []u8, out: mut image::Packet<image::Image>) Reader!image::WireError {
+    var r = Reader{ .. }
+    var scopes = List<image::Span>.new()
+    var at: usize = 0
+    for _ in 0..<try number_from(names, mut at) {
+        let k: usize = try below(scopes.len() + 1, names, mut at)
+        if k == scopes.len() {
+            scopes->push(try out->append_bytes(try text_from(names, mut at)))
+        }
+        var name: image::Name = try out->name("", try text_from(names, mut at))
+        name.scope = scopes[k]
+        r.names->push(name)
     }
-    let made: image::Name = try out->name(r.names.scope(u32(id)), r.names.spelling(u32(id)))
-    r.placed[id] = made
-    return made
+    return r
 }
 
-// Appends to the image the definition that starts at `at`, which is then where it ends.
+fn (r: Reader).name_from(all: []u8, at: mut usize) image::Name!image::WireError {
+    return r.names[try below(r.names.len(), all, mut at)]
+}
+
+// Appends to the image the definition that starts at `at`, which is then where it ends. The
+// image has no more fragments than before if it fails.
 pub fn (r: mut Reader)->definition(
     all: []u8,
     at: mut usize,
@@ -412,34 +407,34 @@ pub fn (r: mut Reader)->definition(
     r.rows.sections->clear()
     r.rows.symbols->clear()
     r.rows.fixups->clear()
-    for _ in 0..<size_from(all, mut at) {
+    for _ in 0..<try number_from(all, mut at) {
         r.rows.sections->push(try section_from(all, mut at, mut out))
     }
-    for _ in 0..<size_from(all, mut at) {
-        let head: u64 = number_from(all, mut at)
+    for _ in 0..<try number_from(all, mut at) {
+        let head: u64 = try number_from(all, mut at)
         let name: ?image::Name
         if (head & 3) == LOCAL {
             name = null
         } else {
-            name = try r->name_from(all, mut at, mut out)
+            name = try r.name_from(all, mut at)
         }
         let range: image::Range
         if (head & 3) == IMPORTED {
             range = image::Range{ section: 0, size: 0, .. }
         } else {
             range = image::Range{
-                section: u32(number_from(all, mut at)),
-                offset: number_from(all, mut at),
-                size: number_from(all, mut at),
+                section: u32(try below(r.rows.sections.len(), all, mut at)),
+                offset: try number_from(all, mut at),
+                size: try number_from(all, mut at),
             }
         }
         r.rows.symbols->push(symbol_of(head & 3, name, range, (head & THREAD) != 0))
     }
     r.links->start(r.rows.sections.len())
-    for _ in 0..<size_from(all, mut at) {
-        try r->link_from(all, mut at, mut out)
+    for _ in 0..<try number_from(all, mut at) {
+        try r->link_from(all, mut at)
     }
-    try out.rows->append_fragment(r.rows.sections, r.rows.symbols, r.rows.fixups, [], false)
+    try image::append_checked(mut out, r.rows.sections, r.rows.symbols, r.rows.fixups)
 }
 
 fn section_from(
@@ -447,50 +442,54 @@ fn section_from(
     at: mut usize,
     out: mut image::Packet<image::Image>,
 ) image::Section!image::WireError {
-    let head: u64 = number_from(all, mut at)
+    let head: u64 = try number_from(all, mut at)
     let permissions: image::Permissions
     match head & 3 {
         0 => permissions = image::Permissions.Code
         1 => permissions = image::Permissions.ReadOnly
-        _ => permissions = image::Permissions.Writable
+        2 => permissions = image::Permissions.Writable
+        _ => return image::WireError.BadWire
+    }
+    if (head >> ALIGNMENT) > 63 {
+        return image::WireError.BadWire
     }
     let zeros: u64
     if (head & ZEROS) != 0 {
-        zeros = number_from(all, mut at)
+        zeros = try number_from(all, mut at)
     } else {
         zeros = 0
     }
     return image::Section{
         permissions: permissions,
         alignment_log: u8(head >> ALIGNMENT),
-        bytes: try out->append_bytes(text_from(all, mut at)),
+        bytes: try out->append_bytes(try text_from(all, mut at)),
         zero_fill: zeros,
         storage: storage_of((head & THREAD) != 0),
         pc_table: (head & PC) != 0,
     }
 }
 
-fn (r: mut Reader)->link_from(
-    all: []u8,
-    at: mut usize,
-    out: mut image::Packet<image::Image>,
-) !image::WireError {
-    let n: u64 = number_from(all, mut at)
+fn (r: mut Reader)->link_from(all: []u8, at: mut usize) !image::WireError {
+    let shapes: usize = r.links.shapes.len()
+    let n: u64 = try number_from(all, mut at)
     var id = usize(n & 3)
     if id == SHORT {
-        id += size_from(all, mut at)
+        id += try below(shapes + 1, all, mut at)
     }
-    if id == r.links.shapes.len() {
-        r.links.shapes->push(shape_from(all, mut at))
+    if id > shapes {
+        return image::WireError.BadWire
+    }
+    if id == shapes {
+        r.links.shapes->push(try shape_from(r.rows.sections.len(), all, mut at))
     }
     let s: Shape = r.links.shapes[id]
-    let offset: u64 = r.links.last[usize(s.section)] + (n >> 2)
+    let offset: u64 = (r.links.last[usize(s.section)] +% (n >> 2)) & FAR
     r.links.last[usize(s.section)] = offset
     var symbol = u32(r.rows.symbols.len())
     match s.brings {
-        Brings.None => symbol = u32(number_from(all, mut at))
+        Brings.None => symbol = u32(try below(r.rows.symbols.len(), all, mut at))
         Brings.Import => {
-            let name: image::Name = try r->name_from(all, mut at, mut out)
+            let name: image::Name = try r.name_from(all, mut at)
             let none = image::Range{ section: 0, size: 0, .. }
             r.rows.symbols->push(symbol_of(IMPORTED, name, none, s.thread))
         }
@@ -498,10 +497,10 @@ fn (r: mut Reader)->link_from(
             let end: u64 = r.links.ends[usize(s.target)]
             let range = image::Range{
                 section: s.target,
-                offset: u64(i64(end) + unfolded(number_from(all, mut at))),
-                size: number_from(all, mut at),
+                offset: end +% u64.wrap(unfolded(try number_from(all, mut at))),
+                size: try number_from(all, mut at),
             }
-            r.links.ends[usize(s.target)] = range.offset + range.size
+            r.links.ends[usize(s.target)] = range.offset +% range.size
             r.rows.symbols->push(symbol_of(LOCAL, null, range, s.thread))
         }
     }
@@ -530,7 +529,7 @@ fn symbol_of(code: u64, name: ?image::Name, range: image::Range, thread: bool) i
             linkage = image::Linkage.Exported{ definition: definition }
         }
     }
-    return image::Symbol{ linkage: linkage, storage: storage_of(thread), .. }
+    return image::Symbol{ linkage: linkage, storage: storage_of(thread), local_code: null }
 }
 
 fn storage_of(thread: bool) image::Storage {
@@ -546,11 +545,10 @@ pub fn read_back(code: image::Packet<image::Image>) image::Packet<image::Image>!
     var bytes = List<u8>.new()
     let count = u32(code.rows.fragments().len())
     for i in 0..<count {
-        try w->definition(code, i, mut bytes)
+        w->definition(code, i, mut bytes)
     }
-    let names: List<u8> = write_names(w.names)
-    var r = Reader.new(read_names(names))
     var out: image::Packet<image::Image> = image::Packet<image::Image>.new(image::Image.new())
+    var r: Reader = try Reader.new(write_names(w.names), mut out)
     var at: usize = 0
     for i in 0..<count {
         try r->definition(bytes, mut at, mut out)

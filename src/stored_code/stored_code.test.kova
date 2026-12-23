@@ -89,13 +89,14 @@ test "links that each bring their symbol take a few bytes" {
     testing::expect(again.rows.fragments().len() == 3)
     var w = Writer.new()
     var bytes = List<u8>.new()
-    try w->definition(p, 0, mut bytes)
+    w->definition(p, 0, mut bytes)
     // 32 bytes of sections and 6 of their heads, 3 counts, 5 of the definition, 13 of links and
     // 16 of their three shapes.
     testing::expect(bytes.len() == 75)
 }
 
-test "unusual rows come back" {
+// Sections, symbols and links of every kind.
+fn unusual() image::Packet<image::Image>!image::WireError {
     var p: image::Packet<image::Image> = image::Packet<image::Image>.new(image::Image.new())
     let a: image::Name = try p->name("kova", "a")
     let b: image::Name = try p->name("C", "b")
@@ -130,6 +131,14 @@ test "unusual rows come back" {
         [],
         false,
     )
+    // Links from the last to the first.
+    try p.rows->append_fragment(
+        [code],
+        [imported(a)],
+        [fixup(0, 8, 0, 0, 0), fixup(0, 4, 0, 0, 0), fixup(0, 12, 0, 0, 0)],
+        [],
+        false,
+    )
     // In order: a symbol brought once and named again, thread-local ones, two definitions.
     try p.rows->append_fragment(
         [code, zeros],
@@ -140,23 +149,70 @@ test "unusual rows come back" {
     )
     // Nothing at all.
     try p.rows->append_fragment([], [], [], [], false)
-    let again: image::Packet<image::Image> = try read_back(p)
-    testing::expect(again.rows.fragments().len() == 3)
+    return p
 }
 
-test "fixups out of order have no short form" {
-    var p: image::Packet<image::Image> = image::Packet<image::Image>.new(image::Image.new())
-    let a: image::Name = try p->name("kova", "a")
-    let code: image::Section = try made(mut p, image::Permissions.Code, "0123456789abcdef")
-    try p.rows->append_fragment(
-        [code],
-        [imported(a)],
-        [fixup(0, 8, 0, 0, 0), fixup(0, 4, 0, 0, 0)],
-        [],
-        false,
-    )
+test "unusual rows come back" {
+    let again: image::Packet<image::Image> = try read_back(try unusual())
+    testing::expect(again.rows.fragments().len() == 4)
+}
+
+// Reads all of `bytes`. What comes back of them has to be an image that can be written.
+fn read_all(names: []u8, bytes: []u8) usize!image::WireError {
+    var out: image::Packet<image::Image> = image::Packet<image::Image>.new(image::Image.new())
+    var r: Reader = try Reader.new(names, mut out)
+    var at: usize = 0
+    for at < bytes.len() {
+        let before: usize = out.rows.fragments().len()
+        let read: !image::WireError = r->definition(bytes, mut at, mut out)
+        if read.error != null {
+            testing::expect(out.rows.fragments().len() == before)
+            return read.error
+        }
+        let written: List<u8>!image::WireError = image::encode_fragment(out, u32(before))
+        testing::expect(written.error == null)
+    }
+    return out.rows.fragments().len()
+}
+
+test "damaged bytes are refused or give rows that fit" {
+    let p: image::Packet<image::Image> = try unusual()
     var w = Writer.new()
     var bytes = List<u8>.new()
-    let written: !image::WireError = w->definition(p, 0, mut bytes)
-    testing::expect(written.error == image::WireError.TooLarge)
+    var ends = List<usize>.from([0])
+    for i in 0..<u32(p.rows.fragments().len()) {
+        w->definition(p, i, mut bytes)
+        ends->push(bytes.len())
+    }
+    let names: List<u8> = write_names(w.names)
+    testing::expect(try read_all(names, bytes) == 4)
+    for n in 0..<bytes.len() {
+        testing::expect((read_all(names, bytes[..<n]).error != null) != ends.contains(n))
+    }
+    for n in 0..<names.len() {
+        testing::expect(read_all(names[..<n], bytes).error != null)
+    }
+    // Every value of every byte; then a number of ten bytes there.
+    for i in 0..<bytes.len() {
+        for b in 0..<257 {
+            if read_all(names, damaged(bytes, i, b)).error != null {}
+        }
+    }
+    for i in 0..<names.len() {
+        for b in 0..<257 {
+            if read_all(damaged(names, i, b), bytes).error != null {}
+        }
+    }
+}
+
+fn damaged(whole: []u8, i: usize, b: usize) List<u8> {
+    let far: [10]u8 = [255, 255, 255, 255, 255, 255, 255, 255, 255, 1]
+    var changed = List<u8>.from(whole[..<i])
+    if b < 256 {
+        changed->push(u8(b))
+    } else {
+        changed->append(far)
+    }
+    changed->append(whole[(i + 1)..])
+    return changed
 }
