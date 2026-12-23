@@ -77,6 +77,7 @@ def main(kova, top):
     assert clean[0] == 0, clean
     for args, env in ((), {'KOVA_INTERNAL_REUSE_DIR': None}), ((), {'KOVA_INTERNAL_REUSE_MIN': None}), (('--release',), {}):
         assert check(one, *args, **env)[1] == [] and not files(), (args, env)
+    assert not (top / 'cache/kova/reuse').exists(), 'a check that no directory is named for left a file'
     check(one / 'src/pairs.test.kova')
     assert not files(), 'a check of a part of the program left a file'
 
