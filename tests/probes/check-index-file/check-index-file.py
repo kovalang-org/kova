@@ -185,9 +185,9 @@ def main(kova, top):
     assert check(one)[2] == index and check(two)[2] == index
     assert check(two, KOVA_INTERNAL_CHECK_BACKWARDS='1')[2] == index
 
-    # None of a program with an error, though nothing reaches it.
+    # A body with an error is flagged, though nothing reaches it, and so is the program.
     code, said, index, output = check(package(one, TOP + '\nfn never() u32 {\n    return nothing\n}\n'))
-    assert index is None and said == ['reuse: index: not written: the program has an error'], (code, output)
+    assert index is not None and said == ['reuse: index: written'], (code, output)
 
 
 with tempfile.TemporaryDirectory() as made:

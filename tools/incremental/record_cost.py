@@ -29,8 +29,8 @@ from common import counts, perf  # noqa: E402
 EVENT = 'instructions:u'
 # Millions of instructions.
 LIMITS = {
-    'record': {'bench/ape': 110, '100k': 832},
-    'index': {'bench/ape': 5, '100k': 30},
+    'record': {'bench/ape': 110, '100k': 839},
+    'index': {'bench/ape': 7, '100k': 48},
 }
 STORES = {'record': 'KOVA_INTERNAL_REUSE_DIR', 'index': 'KOVA_INTERNAL_INDEX_DIR'}
 # Another build of the same compiler, or another processor, is within this.

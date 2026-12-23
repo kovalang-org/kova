@@ -8,15 +8,29 @@ The development compiler reuses the executable of an unchanged program, which `f
 
 | Mode | Compares | Runs in |
 |---|---|---|
-| `written` | Written edits, most of them of one program that has every kind of generated code ([reuse_programs.py](reuse_programs.py), [kit](kit)): interface methods moved, dropped and reordered, imports of same-named modules swapped, values and layouts behind other declarations, lines moved, C headers, a serialized field's key, errors found only in an instance | `fast`, and the arm64 Linux and macOS lanes |
+| `written` | Written edits, most of them of one program that has every kind of generated code ([reuse_programs.py](reuse_programs.py), [kit](kit)): interface methods moved, dropped and reordered, imports of same-named modules swapped, values and layouts behind other declarations, lines moved, C headers, a serialized field's key, errors found only in an instance. Then the small programs of [index_programs.py](index_programs.py), each with an edit whose effect on another body is hard to see, and of [far_programs.py](far_programs.py), where the edit is two steps away from the declaration that must hear of it, and edits after edits in two worktrees, with the store replaced or damaged between them | `fast`, and the arm64 Linux and macOS lanes |
 | `programs=N` | N generated programs, four random changes each | the same with 4 programs from seed 1; `build-pairs` with 150 |
 | `random=N` | N random edits of the Kova programs under `bench/` | `build-pairs` |
+| `planted=N` | N edits of them that mostly make an error or a warning ([planted.py](planted.py)) | `fast` with 18; `build-pairs` with 180 |
+| `aimed=N` | N edits of them that each make an error in a file that wasn't edited, as a clean check of every try says. Most random edits change nothing for others, so only these ask whether the right bodies are checked again. It says how many have such an error in a body that names nothing edited | the same |
 | `commits=N` | The last N commits that changed the compiler, checked, built and its test image compared, all from the store of the commit before them | `build-pairs` |
+| `deep=N` | N generated programs of types that hold each other two to four levels deep, with parameters, locks, clocks, channel ends, pointers and cleanups ([deep_programs.py](deep_programs.py)), and a few declarations that name only the outermost; eight edits each, some of several changes at once | `build-pairs` with 150 |
+| `orders=N` | The edits of `written`'s small programs and of N of `deep`'s, each also with the files and their declarations in another order: a check by the index must do the same bodies again (only by the index) | on demand |
+| `varied=N` | N of the test cases, each as it is and with every declaration in a file of its own: twelve small edits one after the other ([case_edits.py](case_edits.py)), each to one property of a declaration, as a field's type, a `pub`, a constraint, an `own`, a constant's value or an import. The cases have every feature, where the other programs have the common ones | `fast` with 8, 2.5 seconds; `build-pairs` with all, 26,000 edits, about 16 minutes with four jobs for `check` alone |
 | `cases` | Every test case, filled and then reused unchanged | `build-pairs` |
+| `questions` | Questions, facts and passes that a later change of the checker may add and that no rule of a later check knows, planted in a copy of the compiler ([planted_questions.py](planted_questions.py)): each must not compile, or stop the check of a small program that asks for the proof. It checks and builds the compiler once, 7 seconds | `fast`, and the arm64 Linux and macOS lanes |
+| `itself` | The same proof on the compiler's own sources, which have bodies that no case has. It takes 4 minutes on one core | `build-pairs` |
+| `alone` | Every body of the test cases, and of the edited small programs, checked in a slice of its own: a body with a message in a clean check must have one alone too, except those that only the whole program can give (`OF_ALL` in [reuse.py](reuse.py), with what a slice does instead) | by hand |
 
 Everything follows from the seed it prints (by default the checked-out commit's), and a failure prints the command that repeats it alone. `-v` shows what each edit reused.
 
-`fast`'s part, 54 edits, takes 2.5 seconds and 18 billion instructions for `check` alone, and 5.5 seconds and 70 billion for `check`, `build` and `test` (on a compiler with a trial store).
+`--ways` names what a later check rests on: `record`, what each body read, or `index`, an index of the program and a check of the part that an edit can touch. Each edit is checked clean once and once in each way.
+
+A check by the index leaves out a body on the ground that an edit can reach it only by a name in its text, by a function it uses, or by what is stored of a type that such a name leads to. The clean checks of these lanes set `KOVA_INTERNAL_RECORD_TYPES`, with which the compiler supposes an edit for every question that a silent body asked and stops at a body that the rule wouldn't check again ([silent_questions.kova](../../src/checker/silent_questions.kova)). So a new question of the checker that the rule doesn't know fails here before an edit is found that shows it.
+
+[replay_commits.py](replay_commits.py) measures how often that is enough for real edits: it replays the last commits of a repository, one or more at a time or file by file, and says how many checks were of a part, what each cost against a clean one, and what sent the others to a check of everything.
+
+`fast`'s part, about 700 edits and the planted questions, takes 27 seconds and 65 CPU-seconds for `check` on a Mac with 8 jobs.
 
 `check` reuses a store; `build` and `test` don't yet. The change that makes one do so adds it to `USED_BY` in [reuse.py](reuse.py), which turns its lanes on. The comparer has a test of its own ([test_reuse_lanes.py](../test_reuse_lanes.py)), which plants each kind of difference in a stand-in for the compiler. That part of the file is all they know of the compiler: the commands, the variables that name a store, lift the threshold and ask for a report, and the report's form. The store must stay in use under `--no-cache` and `KOVA_INTERNAL_RESULT_HASHES`, or the lanes fail for lack of reuse. An edit that finds a new kind of fault belongs in `written`.
 

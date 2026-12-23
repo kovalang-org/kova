@@ -150,7 +150,7 @@ ROUTES = (
     # Build the compiler, then test the edited modules (fast_plan's kova_steps).
     Route('compiler package', r'(?:src/|cmd/|c\.h$|kova\.toml$|tools/std_demand\.txt$)',
           fast=frozenset({'compiler-tests', 'reuse', 'orders', 'record-cost'})),
-    Route('reuse lanes', r'tools/incremental/(?:reuse|kit/)', fast=frozenset({'reuse'}), python=('tools',)),
+    Route('reuse lanes', r'tools/incremental/(?:reuse|\w+_programs|planted|mutate|kit/)', fast=frozenset({'reuse'}), python=('tools',)),
     Route('record cost', r'(?:tools/incremental/record_cost\.py$|bench/ape/kova/|bench/build_scale/gen\.py$|bench/common\.py$)',
           fast=frozenset({'record-cost'}), python=('tools',)),
     Route('order lane', r'tools/incremental/(?:orders|reuse|kit/)', fast=frozenset({'orders'}), python=('tools',)),

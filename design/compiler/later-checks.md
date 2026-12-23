@@ -1,0 +1,71 @@
+# Later checks
+
+A first `kova check` of a program can leave an *index* of it. A later check compares the sources with the index, and checks only a *slice*: the bodies whose messages an edit can have changed, and the declarations those rest on. It prints what a check of the whole program would print.
+
+It is off. It runs only where `KOVA_INTERNAL_INDEX_DIR` names a directory for the indexes; without it a check reads and writes nothing of this. A check with `--release`, with `--fixes`, of one file, of a target that selects files, or of less than 64 KiB of source never uses it.
+
+## The rule it rests on
+
+A body is checked from the heads of other declarations, never from their bodies, and it can learn of a declaration in four ways only:
+
+1. **By a name** in its text or its own head.
+2. **By use:** it calls a function, or takes it as a value.
+3. **By a value:** it holds a value of a type, and what that type *is* (whether it is copied, has a cleanup, may cross threads) matters without a word for it. Each such property is a `TypeFact` in `tables/natures.kova`. It has a value of each type on the way to a place that it assigns, too. The index keeps one digest of all of them for each type, its *nature*.
+4. **By a table looked through**, as a message does that suggests a similar name.
+
+The first three say which bodies an edit makes *stale*. A body that is generic or takes an interface is read wherever it is used, so whoever uses it is stale with it. A body that got a message is always checked again. The fourth is allowed only to a body with a message, and is what the notes below are for.
+
+## What nobody writes
+
+That a value is compared, hashed, cloned, cleaned up, shown or read from text has functions compiled for its type and for all that it holds. One of those can have a message, as that it needs a bigger instance of itself without end, and the body that leads to it has no word of it. So these are not looked for by the body: **the slice checks what is compiled for each type whose head, held types or own functions changed**, whether a body, a constant, a global or a type argument leads there (`slice/derived.kova`). For a type with parameters it takes the types without any that hold it, and the bodies that have a value of one. A body that something leads to for the first time is taken too, by the index's note of those that had been (`LIVE`). Any message found there sends the program to a whole check, so it doesn't matter which it is, nor whom it blames.
+
+## What happens
+
+1. `check_command.kova` takes the index nearest to the program, by the sizes of the files, among those that the project's worktrees left. If more than 1/5 of the text is in files that differ, the whole program is checked, and this worktree leaves an index of its own.
+2. `slice/program.kova` makes one list of declarations: the index's *rows* for files whose text is the same, then new rows for edited files.
+3. `slice/changes.kova` compares the edited files' declarations with their old rows; `slice/stale.kova` follows the changes to the stale bodies and heads.
+4. `slice/slice.kova` adds what those rest on, name by name. `slice/cut.kova` parses only the declarations taken, at their places in the file, so messages keep their positions.
+5. `checker/check_package.kova` checks that as a program of its own. The passes over the whole package get what the omitted bodies do from the index (`checker/omitted.kova`).
+6. The checker's tables note each question that is asked of them, and who asks (`src/cells/`). `checker/slice_answers.kova` holds each question of whoever has a message against the index: if the program has more of an answer than the slice, that is *wanted*. Types whose nature differs from the index's want their holders.
+7. If something is wanted, the slice grows by it and is checked again. If nothing is, its messages are the program's, and are printed. If a question can't be judged (*lost*), the whole program is checked.
+8. If the bodies that changed or are stale are more than 1/100 of the text, the slice leaves an index too, in place of this worktree's own (`slice/merge.kova` says which row comes from where, `index/merge.kova` makes it). For that the edited files are in the slice whole, so each file is all from the slice or all from the old index, but for the stale rows. A program with something wrong in a head leaves none: the slice goes on from the old one.
+
+So step 4 is a guess that costs a round when it is wrong. Steps 3 and 6 are rules: if one is wrong, the output is wrong.
+
+A whole check is asked for by an edit of an export or of `main`, by an import that may close a ring or whose module is gone, by other packages or settings, by a slice of more than 1/5 of the text (1/4 in a later round), and by a few messages: a ring of types, instances without end, a mark for C that can't be proved, a fix that has to be tried.
+
+## The index
+
+`src/index/` is the format: arrays of fixed-width numbers, read in place. `checker/index_rows.kova` makes the rows from the syntax, `checker/index_draft.kova` adds what only a check knows: what each body uses, the types it has values of, the natures. It holds digests, no text and no messages. What it says of a body with a message is only that there was one.
+
+`src/reuse/` is the file: one for each project, worktree, target and compiler. It is written under another name and renamed, so a reader has a whole file or none. A project keeps the 16 newest for each compiler; a worktree whose own went takes its nearest sibling's. Two checks at once don't wait: one writes. A file that is missing, cut, damaged or made by another compiler is as none, and one that can't be written is left out, both without a message. Every part has a checksum. Offsets are 32 bits; a larger file isn't written.
+
+## When you change the checker
+
+| You add | You also | What stops you if you don't |
+|---|---|---|
+| A question to the tables (`cells::Question`) | say what has to be edited for another answer (`answerer`, `checker/silent_questions.kova`) and how a slice knows that its answer is complete (`Answers.question`) | the compiler, for the second and for the list `QUESTIONS`; for the first the proof: a question it doesn't know stops it |
+| A look at a type, a function or a name that the body's text doesn't have | nothing, if `slice/stale.kova` finds the body for it; otherwise a rule there | the proof |
+| A property of a type that a body can meet without naming the type | make it a `TypeFact`, and work it out in `natures.kova` | the compiler |
+| A look at a type's members | use `fields`, `list` or `variants`, or `list_for` with the fact that it works out | the proof, but for a `list_for` that names another fact than it works out: **nothing** |
+| A field of `TypeRow` | say in `TypeRow.said` (`natures.kova`) whether it is part of what a type is | the compiler |
+| A kind of declaration | give it an `index::Kind`, then look at each place that compares `kind()` in `src/slice` and `src/checker` | the compiler for the rows; **nothing** for those comparisons |
+| A place whose types the tree doesn't name, as a new kind of statement | add them in `IndexDraft.values` | the proof |
+| A pass over the package, before or after the bodies | give it a `PackagePass` and say in `tells_whole` why a slice says the same | the compiler, once it has one; the proof, for a pass that gives a message and has none (`cells::says`) |
+| What the language calls or compiles for a value | nothing, if it belongs to the value's type or to what that holds (see below) | an edit in the lanes: `derived` in index_programs.py |
+| A message that looks through a table | take a `Sought` from `cells::seeks` with the name that is looked for; each table that is looked through whole asks for one | the compiler |
+| A message that looks at other files | the same: `files.sought`. One file by its number notes a question itself | the compiler |
+
+The proof is a check with `KOVA_INTERNAL_RECORD_TYPES`, which the lanes make of every case: see [how it is tested](#how-it-is-tested).
+
+A body that got no message must not ask anything that the first three ways don't cover: an unedited one isn't in the slice, so nobody asks in its place.
+
+Where the table says nothing, the only guard is an edit in the lanes that shows the difference: add one to [index_programs.py](../../tools/incremental/index_programs.py) in the same change.
+
+## How it is tested
+
+[tools/incremental](../../tools/incremental/README.md) compares later checks with clean ones over written, generated and random edits: `python3 tools/incremental/reuse.py KOVA written --ways=index`. The clean checks of the cases and of those lanes set `KOVA_INTERNAL_RECORD_TYPES`. Then the compiler takes each question that a silent body asked, supposes an edit that changes the answer, and has `slice/stale.kova` itself say which bodies are stale: it stops at one that asked and isn't. What it can't know is whether that edit is all that can change the answer. It is only as good as the programs it sees, so `reuse.py KOVA itself` has it on the compiler's own sources, in about 4 minutes.
+
+`reuse.py KOVA questions` plants what a later change may add, a question, a fact, a pass and others, in a copy of the compiler, and fails if one isn't stopped.
+
+For looking at one check, `KOVA_INTERNAL_REUSE_REPORT=1` says on standard error what was checked again and why, and `KOVA_INTERNAL_REUSE_MIN=0` lifts the limits of size, so that a small program gets a slice.

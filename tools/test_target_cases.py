@@ -545,7 +545,7 @@ class Native(unittest.TestCase):
             quick, long = tc.reuse_lanes(), tc.reuse_lanes(long=True)
         self.assertEqual([args for _, _, args, *_ in quick], [tc.REUSE_QUICK])
         modes = [mode.partition('=')[0] for _, _, args, *_ in quick + long for mode in args if not mode.startswith('--')]
-        self.assertEqual(set(modes), set(reuse.MODES))
+        self.assertEqual(set(modes), {*reuse.MODES, *reuse.PROOFS})
 
     def test_every_mode_of_the_order_lane_runs_somewhere(self):
         modes = {mode.partition('=')[0] for args in (tc.ORDERS_QUICK, *(args for _, _, args, *_ in tc.order_lanes()))

@@ -1,6 +1,7 @@
 """The comparer of incremental/reuse.py finds each kind of difference, planted in a compiler that isn't one."""
 import contextlib
 import io
+import random
 from pathlib import Path
 import sys
 import tempfile
@@ -22,8 +23,9 @@ main, store = Path('main.kova'), os.environ.get('KOVA_INTERNAL_REUSE_DIR')
 if os.environ.get('KOVA_INTERNAL_REUSE') == 'off':
     store = None
 filled = store and Path(store, 'file').exists()
-if store:
-    Path(store, 'file').touch()
+harmed = filled and Path(store, 'file').read_text() != 'whole'
+if store and not filled:
+    Path(store, 'file').write_text('whole')
 if not filled:
     plant = plant if store and plant.startswith('fill ') else ''
 every = Path(__file__).with_name('plant').read_text()
@@ -44,7 +46,7 @@ elif plant == 'sources':
     main.write_text('formatted')
 elif plant in ('kept', 'linked'):
     kept, linked = (0, 9) if plant == 'kept' else (9, 0)
-print('fail  "a test"' if plant == 'output' else 'pass  "a test"')
+print('fail  "a test"' if plant == 'output' or harmed and plant == 'harmed' else 'pass  "a test"')
 if plant != 'diagnostics':
     print('warning[unused]', file=sys.stderr)
 if plant == 'restarts':
@@ -67,7 +69,7 @@ sys.exit(plant == 'exit' or every == 'always exit')
 
 
 class ReuseLanesTest(unittest.TestCase):
-    def failures(self, plant, command, *, least=1 / 3):
+    def failures(self, plant, command, *, least=1 / 3, says=(), **more):
         """What one edited program under one command prints with `plant` in the compiler."""
         with tempfile.TemporaryDirectory() as folder:
             kova = Path(folder) / 'kova'
@@ -75,7 +77,7 @@ class ReuseLanesTest(unittest.TestCase):
             kova.chmod(0o755)
             kova.with_name('plant').write_text(plant)
             files = {'main.kova': 'one'}
-            program = reuse.Program('p', files, [reuse.Edit('an edit', files | {'main.kova': 'two'})], least=least)
+            program = reuse.Program('p', files, [reuse.Edit('an edit', files | {'main.kova': 'two'}, says=says)], least=least, **more)
             lanes = reuse.Lanes(kova, [command], folder, 1, repeat=lambda name, command: f'repeat {name} {command}')
             with contextlib.redirect_stdout(io.StringIO()) as printed:
                 lanes.mode('mode', [program], 0)
@@ -127,6 +129,55 @@ class ReuseLanesTest(unittest.TestCase):
         with patch.object(reuse, 'TIMEOUT', 0.1):
             self.assertIn('never ended: exit none after 0.1 s', self.failures('always hang', 'check'))
 
+    def test_a_clean_run_must_say_what_the_edit_is_for(self):
+        self.assertEqual(self.failures('', 'check', says=('unused',)), '')
+        self.assertIn('must say gone, and says unused', self.failures('', 'check', says=('gone',)))
+        self.assertIn('says something before any edit', self.failures('', 'check', quiet=True))
+
+    def test_a_damaged_store_that_is_used_is_found(self):
+        self.assertEqual(self.failures('', 'check', harm=2), '')
+        self.assertIn('by the record, its file cut off at byte 0 of 5', self.failures('harmed', 'check', harm=2))
+
+    def test_a_check_by_the_index_must_say_how_it_went(self):
+        def faults(report, exit=0, one_body=True, clean='reuse: 30 bodies checked, 0 skipped\n'):
+            runs = [reuse.Result({'exit': exit}, clean), reuse.Result({'exit': exit}, report)]
+            return ' '.join(reuse.judge('check', *runs, None, 'index', reuse.Edit('', {}, one_body=one_body))[0])
+        part, whole = 'reuse: slice: 1 of 9 files, 2 of 30 declarations; 7% of the text\n', 'reuse: full: a manifest changed\n'
+        self.assertEqual((faults(part), faults(whole, one_body=False), faults(whole, 1, False)), ('', '', ''))
+        self.assertIn('everything was checked: a manifest changed', faults(whole))
+        # A slice may say an error too.
+        self.assertEqual(faults(part, 1), '')
+        for report in ('', part + whole, 'reuse: index: written\n'):
+            self.assertIn('it must say once', faults(report))
+        self.assertEqual(faults('reuse: index: written\n', one_body=False), '')
+        # It ended before its bodies.
+        self.assertEqual(faults('', 1, clean=''), '')
+
+    def test_a_body_that_says_nothing_alone_is_found(self):
+        files = {'src/a.kova': 'fn one() {\n    x\n}\n\nfn two() {\n    y\n}\n'}
+
+        def missed(line, how, code='unknown-name'):
+            return reuse.missed_alone(files, f'src/a.kova:{line}:5: error[{code}]: no\nreuse: alone: src/a.kova one: {how}\n').wrong
+        self.assertEqual(missed(2, 'silent'), ['src/a.kova:2: unknown-name in `one`, which alone says nothing'])
+        for said in (missed(2, 'said unknown-name: x'), missed(2, 'said refused: why'), missed(6, 'silent'), missed(2, 'silent', 'unused-function')):
+            self.assertEqual(said, [])
+        self.assertEqual(reuse.missed_alone(files, 'reuse: alone: src/a.kova one: said private: x\n').needless, ['private in `one` of src/a.kova'])
+
+    def test_a_body_that_the_slice_did_not_ask_for_is_found_beside_one_that_it_did(self):
+        before = {'src/a.kova': 'fn one() {\n    x\n}\n\nfn two() {\n    y\n}\n', 'src/b.kova': 'fn three() {\n    x\n}\n'}
+        said = ''.join(f'src/{path}.kova:{line}:5: error[no-name]: no\n' for path, line in (('a', 2), ('a', 6), ('b', 2)))
+        runs = [reuse.Result({'exit': 1, 'output': said, 'diagnostics': ''}, ''),
+                reuse.Result({'exit': 1, 'output': said, 'diagnostics': ''}, 'reuse: full: said no-name\nreuse: again: src/a.kova one: member x\n')]
+        found = reuse.judge('check', *runs, None, 'index', reuse.Edit('', before | {'src/b.kova': 'fn three() {\n    z\n}\n'}), {path: text.encode() for path, text in before.items()})[0]
+        self.assertEqual(found, ['src/a.kova:6: no-name in `two`, which the slice didn\'t ask for'])
+
+    def test_an_aimed_edit_knows_what_it_changed(self):
+        files = {'src/a.kova': 'pub fn one(n: u32) u32 {\n    return n\n}\n\nfn two() u32 {\n    return one(1)\n}\n'}
+        made = list(reuse.planted.edits(files, reuse.random.Random(1), 4, kinds=reuse.planted.HEADS))
+        self.assertTrue(made)
+        for what, changed in made:
+            self.assertEqual(reuse.names_changed(files, changed), {what.rpartition(': ')[2]})
+
     def test_a_name_that_chooses_nothing_fails(self):
         with contextlib.redirect_stdout(io.StringIO()) as printed:
             code = reuse.main(['kova', 'cases', '--only=none', '--commands=check'])
@@ -144,6 +195,18 @@ class ReuseLanesTest(unittest.TestCase):
             names.append(name)
             self.assertNotEqual(reuse_programs.sources(change(d)), reuse_programs.sources(d), name)
         self.assertEqual(len(names), len(set(names)))
+
+    def test_a_case_taken_apart_has_a_file_for_each_declaration(self):
+        case = {'main.kova': 'import std\n\nstruct A {\n    n: u32,\n}\n\nfn b(a: A) std::Duration {\n    return 1s\n}\n\nfn main() {\n}\n'}
+        apart = reuse.case_edits.apart(case)
+        self.assertEqual(sum('struct A' in text for text in apart.values()), 1)
+        [b] = [text for text in apart.values() if 'fn b' in text]
+        self.assertTrue(b.startswith('import std\n') and 'struct A' not in b)
+        self.assertIn('fn main', apart['src/main.kova'])
+        self.assertIsNone(reuse.case_edits.apart({'main.kova': 'fn main() {\n}\n'}))
+        made = [list(reuse.case_edits.chains(apart, random.Random('7'), 6)) for _ in range(2)]
+        self.assertEqual(made[0], made[1])
+        self.assertTrue(all(changed != apart for what, changed in made[0][:1]))
 
     def test_programs_follow_from_their_seed(self):
         def edits(only=None):

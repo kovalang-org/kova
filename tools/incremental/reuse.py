@@ -8,12 +8,30 @@ must end alike: exit code, output, rewritten sources, verdicts, products byte fo
 function. Reuse must also be real: a command that starts over, or a mode that reuses too little, fails.
 
 modes:
-  written       the edits below, most of them made to one program that has every kind of generated code
+  written       the edits below, most of them made to one program that has every kind of generated code, and the small
+                programs of index_programs.py and far_programs.py, each with an edit whose effect elsewhere is hard to see
   programs=N    N generated programs, four random changes each
+  deep=N        N generated programs of types that hold each other two to four levels deep, eight changes each
   random=N      N random edits of this repository's Kova programs
+  planted=N     N edits of them that mostly make an error or a warning, in the edited body or in one that uses it
+  aimed=N       N edits of them that each make an error in a file that wasn't edited, by a clean check of every try: only
+                such an edit asks whether the right bodies are checked again. The edited files say nothing
   commits=N     the last N commits that changed the compiler, all from the store of the commit before them
                 (or commits=BASE..LAST)
   cases         every test case, twice from one store
+  arriving      every test case, after the same case with one of its files empty: a message in a new file, a head's too, is no
+                reason to check everything
+  varied=N      N of the test cases, as they are and with each declaration in a file of its own: twelve small edits of
+                each, one after the other, one or two at a time and each to a property of one declaration
+  alone         every body of the test cases, and of the edited programs of `written`'s last kind, in a slice of its own:
+                where a clean check has a message in a body, the body alone must have one too (only by the index)
+  questions     questions, facts and passes that no rule knows, planted in a copy of the compiler: each must be stopped
+                (planted_questions.py)
+  orders=N      the edits of `written`'s small programs and of N of `deep`, each also with the files and their declarations
+                in another order: the index must have the same bodies checked again
+
+`--ways` names what a later check may rest on: `record`, what each body read, or `index`, an index of the program and a
+check of the part that an edit can touch. Each edit is checked clean once, and once in each way.
 
 A run is decided by its seed, by default taken from the checked-out commit. A failure prints the command that repeats it.
 """
@@ -23,7 +41,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 import difflib
 import hashlib
-from itertools import islice
+from itertools import islice, zip_longest
 import os
 from pathlib import Path
 import random
@@ -38,7 +56,14 @@ import threading
 
 sys.path[:0] = [str(Path(__file__).parent), str(Path(__file__).parents[1]), str(Path(__file__).parents[1] / 'gate')]
 import cached_builds  # noqa: E402
+import case_edits  # noqa: E402
+import deep_programs  # noqa: E402
+import far_programs  # noqa: E402
+import index_dump  # noqa: E402
+import index_programs  # noqa: E402
 import mutate  # noqa: E402
+import planted  # noqa: E402
+import planted_questions  # noqa: E402
 import reuse_programs  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -48,12 +73,16 @@ ROOT = Path(__file__).resolve().parents[2]
 # (tools/test_reuse_lanes.py). Naming one here turns its lanes on.
 USED_BY = ('check',)
 FLAGS = {'check': (), 'build': ('--no-cache',), 'test': ('--no-cache',)}  # nothing else is reused
+# What a later command may rest on, by the variable that names its directory, and those that the lanes run by default.
+RESTS_ON = {'record': 'KOVA_INTERNAL_REUSE_DIR', 'index': 'KOVA_INTERNAL_INDEX_DIR'}
+USED_WAYS = ('index',)
 
 
-def switches(store):
+def switches(store, way='record'):
     """The environment of a command that fills or reuses `store`, whatever the program's size; of a clean one for None."""
     return {'KOVA_INTERNAL_REUSE_REPORT': '1'} | (
-        {'KOVA_INTERNAL_REUSE': 'off'} if store is None else {'KOVA_INTERNAL_REUSE_DIR': str(store), 'KOVA_INTERNAL_REUSE_MIN': '0'})
+        {'KOVA_INTERNAL_REUSE': 'off'} if store is None else {RESTS_ON[way]: str(store), 'KOVA_INTERNAL_REUSE_MIN': '1' if os.environ.get('KOVA_LANE_BOUND') else '0'}) | (
+        {'KOVA_INTERNAL_SLICE_DROP': os.environ['KOVA_LANE_DROP']} if store and os.environ.get('KOVA_LANE_DROP') else {})
 
 
 # A clean check also records what its results rest on, and the compiler stops where a unit read a type that no answer it
@@ -70,7 +99,16 @@ def counted(report):
     for linked, every in re.findall(r'linked (\d+) of (\d+) definitions', report):
         found.update(linked=int(linked), compiled=int(every) - int(linked))
     found.update(asked=len(re.findall(r'all \d+ questions asked again', report)))
+    found.update(full=len(FULL.findall(report)), sliced=len(SLICE.findall(report)))
     return found
+
+
+# What a check that rests on an index says: how it went, and why each body is checked again.
+SLICE = re.compile(r'^reuse: slice: (\d+) of (\d+) files, (\d+) of (\d+) declarations; \d+% of the text$', re.M)
+FULL = re.compile(r'^reuse: full: (.+)$', re.M)
+BODIES = re.compile(r'^reuse: \d+ bodies checked, ', re.M)
+FIRST = re.compile(r'^reuse: index: ', re.M)
+AGAIN = re.compile(r'^reuse: again: (\S+) (.+?): (text|imports|uses|type|constant|literal|member|new|said)\b ?(.*)$', re.M)
 # ─────────────────────────────────────────────────────────────────────────────────────────────
 
 
@@ -85,6 +123,11 @@ class Edit:
     files: dict  # the whole program after it: text or bytes by path
     cwd: str = '.'  # where the command runs
     what: str = ''  # what a random edit does
+    says: tuple = ()  # the codes a clean command must give, or the edit shows nothing
+    one_body: bool = False  # nothing is said, and no other body is touched: a check of everything is a fault
+    sliced: bool = False  # whatever is said, a check of everything is a fault
+    here: bool = False  # in the directory whose build filled the store, not in the other
+    old: bool = False  # the store was filled hours ago, so a command may replace it
 
 
 @dataclass
@@ -99,6 +142,11 @@ class Program:
     run_tests: bool = False  # else a test's image is compared, and nothing runs
     must_build: bool = False
     least: float | None = None  # the share of bodies kept and definitions linked that each edit must pass, if any
+    quiet: bool = False  # before any edit it must say nothing, as a body that does is checked again for that alone
+    harm: int = 0  # so many times, the last edit again with a store damaged in another place
+    keeps_headers: bool = False  # an edit may leave a header unread, whose entry then stays in the index of a slice
+    chained: bool = False  # each edit from what the one before left, as with --chain
+    together: bool = False  # the first two commands start at once, in two directories
 
 
 @dataclass
@@ -145,22 +193,32 @@ class Runner:
 
     def __init__(self, kova, folder, program, command):
         self.first, self.other = folder / 'first', folder / 'other'
-        self.store, self.dump = folder / 'store', folder / 'image'
+        self.stores = {way: folder / f'store-{way}' for way in RESTS_ON}
+        self.dump = folder / 'image'
         self.program, self.command = program, command
         self.argv = [str(kova), command, *FLAGS[command], program.targets.get(command, '.')]
         kept = {name: value for name, value in os.environ.items() if not name.startswith('KOVA_INTERNAL')}
         self.env = kept | {'XDG_CACHE_HOME': str(folder / 'cache')} | program.env
         self.git = folder / 'git'  # of both directories
-        for path in (self.git, self.first, self.other, self.store):
+        for path in (self.git, self.first, self.other, *self.stores.values()):
             path.mkdir(parents=True)
 
-    def run(self, edit, *, reuse, fill=False):
-        """`fill`: in the directory whose build fills the store."""
-        root = self.first if fill else self.other
+        self.left = {}  # the program as the build that filled the store left it
+
+    def stored(self, way):
+        return [path for path in sorted(self.stores[way].rglob('*')) if path.is_file()]
+
+    def run(self, edit, *, way=None, fill=False):
+        """Clean, or reusing by `way`. `fill`: in the directory whose build fills the store."""
+        root = self.first if fill or edit.here else self.other
+        reuse = way is not None
+        if reuse and edit.old:
+            for path in self.stored(way):
+                os.utime(path, (path.stat().st_atime, path.stat().st_mtime - 3 * 3600))
         put(root, edit.files)  # and no products of an earlier run
         cwd = root / edit.cwd
         (cwd / '.git').write_text(f'gitdir: {self.git}\n')
-        env = self.env | switches(self.store if reuse else None)
+        env = self.env | (switches(self.stores[way], way) if reuse else switches(None))
         if self.command == 'check' and not reuse:
             env |= PROVE_READS
         if self.command == 'test':
@@ -180,6 +238,40 @@ class Runner:
         parts = {'exit': code, 'output': out, 'diagnostics': REPORT.sub('', err), 'sources': tree(root),
                  'products': products, **image(dump)}
         return Result(parts, ''.join(REPORT.findall(err)))
+
+
+def index_unlike(runner, edit):
+    """What in the index that a slice just left isn't as a check of the whole program leaves it, but for the largest type,
+    of which a slice only knows that there was one, and `LIVE`: a slice leaves it on a body that nothing leads to any
+    more, as each later change of what it holds is followed, and may not know of one that is led to now, which a later
+    slice then holds for nothing."""
+    def left():
+        path = max(runner.stored('index'), key=lambda path: path.stat().st_mtime_ns)
+        parts = index_dump.parts(path)
+        if runner.program.keeps_headers:
+            parts.pop('headers')
+        program = parts.pop('program')
+        parts['decls'] = index_dump.without_flag(parts['decls'], 'live')
+        return {'program': program[:16] + program[20:], **parts}, path
+
+    by_slice, path = left()
+    dumped = list(index_dump.dump(index_dump.parts(path)))
+    own = runner.stores['index']
+    runner.stores['index'] = own.parent / 'store-whole'
+    runner.stores['index'].mkdir()
+    try:
+        runner.run(edit, way='index')
+        if not runner.stored('index'):
+            return ['a check of the whole program leaves no index']
+        whole, path = left()
+        if whole == by_slice:
+            return []
+        lines = difflib.unified_diff(list(index_dump.dump(index_dump.parts(path))), dumped, 'whole', 'by a slice', lineterm='', n=0)
+        return [f'the index differs in {", ".join(name for name in whole if whole[name] != by_slice[name])}:',
+                *('    ' + line[:300] for line in islice(lines, 30))]
+    finally:
+        shutil.rmtree(runner.stores['index'])
+        runner.stores['index'] = own
 
 
 def differences(clean, reused, one='clean', other='reusing'):
@@ -216,9 +308,50 @@ def unusable(clean):
     return []
 
 
-def judge(command, clean, reused, least):
+CODE = re.compile(r'\b(?:error|warning)\[([\w-]+)\]')
+
+
+def codes(result):
+    return set(CODE.findall(result.parts['output'] + result.parts['diagnostics']))
+
+
+def unfound(clean, report, before, after):
+    """The bodies of files that weren't edited with a message in the clean check, that the slice's check didn't ask for. One message
+    is enough to have everything checked, so without this one body found would hide all that were missed."""
+    asked = {(path, name) for path, name, _, _ in AGAIN.findall(report)}
+    same = {path: text for path, text in after.items() if before.get(path) == (text.encode() if isinstance(text, str) else text)}
+    of, missed = bodies(same), []
+    for path, line, code, message in MESSAGE.findall(clean.parts['output'] + '\n' + clean.parts['diagnostics']):
+        inside = [name for name, first, last in of.get(path, []) if first <= int(line) <= last]
+        if inside and (path, inside[0]) not in asked and not OF_ALL.match(f'{code}: {message}'):
+            missed.append(f'{path}:{line}: {code} in `{inside[0]}`, which the slice didn\'t ask for')
+    return missed
+
+
+def index_faults(clean, reused, counts, edit, before=None):
+    """What a check that rests on an index must say of itself."""
+    wrong = []
+    # A check that finds no index is a first one, and says of the index that it leaves instead.
+    # One that ends before its bodies, as at a dependency that isn't there, has nothing to say.
+    checks = BODIES.search(clean.report)
+    if checks and counts['full'] + counts['sliced'] != 1 and (edit.one_body or not FIRST.search(reused.report)):
+        wrong.append('it must say once that it checked a slice, or everything and why: ' + (reused.report.strip() or 'nothing'))
+    # A slice with a part left out says what the program doesn't, and is right to give up at that.
+    if before is not None and not os.environ.get('KOVA_LANE_DROP') and re.search(r'^reuse: full: said (?!refused)', reused.report, re.M):
+        wrong += unfound(clean, reused.report, before, edit.files)
+    # In a small program one file is more than what a slice is tried for.
+    if edit.sliced and counts['full'] and not os.environ.get('KOVA_LANE_BOUND') and not os.environ.get('KOVA_LANE_DROP'):
+        wrong.append('a slice must tell, yet everything was checked: ' + FULL.search(reused.report)[1])
+    if edit.one_body and counts['full'] and not (os.environ.get('KOVA_LANE_BOUND') and re.search('full: (far|other: size)', reused.report)):
+        wrong.append('one body changed and nothing is said, yet everything was checked: ' + FULL.search(reused.report)[1])
+    return wrong
+
+
+def judge(command, clean, reused, least, way='record', edit=None, before=None):
     """What is wrong with a reusing command, and what it did."""
     counts = counted(reused.report)
+    if way == 'index':
+        return unusable(clean) + differences(clean, reused) + index_faults(clean, reused, counts, edit, before), counts
     wrong = unusable(clean) + differences(clean, reused)
     if counts['restarts']:
         wrong.append('started over: ' + reused.report.strip())
@@ -241,9 +374,12 @@ def too_little(command, counts, least):
 
 
 class Lanes:
-    def __init__(self, kova, commands, work, jobs, *, verbose=False, repeat=lambda name, command: name):
+    # `chain`: each edit from what the one before left, in the same worktree.
+    def __init__(self, kova, commands, work, jobs, *, chain=False, ways=('record',), verbose=False, repeat=lambda name, command: name):
+        self.ways = ways
         self.kova, self.commands, self.work, self.jobs = kova, commands, work, jobs
         self.verbose, self.repeat = verbose, repeat
+        self.chain = chain
         self.lock = threading.Lock()
         self.failed = 0
 
@@ -264,28 +400,87 @@ class Lanes:
         with tempfile.TemporaryDirectory(dir=self.work) as folder:
             runner = Runner(self.kova, Path(folder), program, command)
             base = Edit('', program.files, program.cwd)
-            clean = runner.run(base, reuse=False, fill=True)
+            clean = runner.run(base, fill=True)
             if clean.parts['exit'] != 0 and program.must_build:
                 self.fail(program, base, command, ['the program must build: ' + clean.parts['diagnostics'] + clean.parts['output']])
                 return totals
-            wrong = unusable(clean) + differences(clean, runner.run(base, reuse=True, fill=True))
+            wrong = unusable(clean)
+            if program.quiet and (clean.parts['exit'] != 0 or codes(clean)):
+                wrong.append('it says something before any edit: ' + clean.parts['output'] + clean.parts['diagnostics'])
+            for way in self.ways:
+                if program.together:
+                    with ThreadPoolExecutor(2) as both:
+                        runs = [both.submit(runner.run, base, way=way, fill=fill) for fill in (True, False)]
+                        wrong += [line for run in runs for line in differences(clean, run.result())]
+                else:
+                    wrong += differences(clean, runner.run(base, way=way, fill=True))
+            runner.left = tree(runner.first)  # it may have written types
             if wrong:
                 self.fail(program, base, command, ['while filling', *wrong])
             for edit in program.edits:
-                clean = runner.run(edit, reuse=False)
-                reused = runner.run(edit, reuse=True)
-                wrong, counts = judge(command, clean, reused, program.least)
+                clean = runner.run(edit)
+                missing = set(edit.says) - codes(clean)
+                if missing:
+                    self.fail(program, edit, command, [f'shows nothing: a clean run must say {", ".join(sorted(missing))}, '
+                                                       f'and says {", ".join(sorted(codes(clean))) or "nothing"}'])
                 built = clean.parts['exit'] == 0
-                totals.update(counts, runs=1, built=built, shown=built and bool(clean.parts[MADE[command]]))
-                if differences(clean, reused):  # reuse isn't to blame if a clean run doesn't repeat itself
-                    again = differences(clean, runner.run(edit, reuse=False))
-                    wrong += ['two clean runs differ too:', *again] if again else []
-                if wrong:
-                    self.fail(program, edit, command, wrong)
-                elif self.verbose:
-                    self.say(f'ok {edit.name}: {command}: ' + ('' if built else 'refused; ')
-                             + ', '.join(f'{n} {what}' for what, n in counts.items()))
+                totals.update(runs=1, built=built, shown=built and bool(clean.parts[MADE[command]]))
+                for way in self.ways:
+                    there = set(runner.stored(way))
+                    totals.update(self.reused(runner, program, edit, command, way, clean))
+                    # A worktree that had to be checked whole has an index of its own then. The next edit is of the first text.
+                    left = [path for path in runner.stored(way) if path not in there]
+                    if self.chain or program.chained:  # the next is from this one alone, or, where it left none, from what this one was from
+                        if left:
+                            for path in there - set(left):
+                                path.unlink(missing_ok=True)
+                        continue
+                    if left and there and not program.together:
+                        self.reused(runner, program, edit, command, way, clean, ', by its own')
+                        for path in left:
+                            path.unlink()
+            if program.harm:
+                self.harmed(runner, program, program.edits[-1], command, clean)
         return totals
+
+    def reused(self, runner, program, edit, command, way, clean, what=''):
+        """One edit in one way against its clean run."""
+        reused = runner.run(edit, way=way)
+        # After several edits in turn, or a damaged store, the store isn't of the program's first text.
+        before = None if what or self.chain or program.chained or program.together or edit.cwd != program.cwd else runner.left
+        wrong, counts = judge(command, clean, reused, None if what else program.least, way, edit, before)
+        merged = way == 'index' and 'reuse: index: written' in reused.report and not FULL.search(reused.report)
+        if merged:
+            wrong += index_unlike(runner, edit)
+            counts['merged'] = 1
+        if differences(clean, reused):  # reuse isn't to blame if a clean run doesn't repeat itself
+            again = differences(clean, runner.run(edit))
+            wrong += ['two clean runs differ too:', *again] if again else []
+        if wrong:
+            told = [f'  {line}' for line in reused.report.splitlines() if FULL.match(line) or SLICE.match(line) or line.startswith('reuse: round')]
+            self.fail(program, edit, command, [f'by the {way}{what}', *told, *wrong])
+        elif self.verbose:
+            self.say(f'ok {edit.name}: {command} by the {way}{what}: ' + ('' if clean.parts['exit'] == 0 else 'refused; ')
+                     + ', '.join(f'{n} {what}' for what, n in counts.items() if n),
+                     *(f'    {line}' for line in reused.report.splitlines() if AGAIN.match(line) or FULL.match(line) or line.startswith('reuse: round')))
+        return {f'{way} {what}': n for what, n in counts.items()}
+
+    def harmed(self, runner, program, edit, command, clean):
+        """A damaged store is no store: `program.harm` places of each stored file changed, cut off there, and emptied."""
+        for way in self.ways:
+            whole = {path: path.read_bytes() for path in runner.stored(way)}
+            if not whole:
+                self.fail(program, edit, command, [f'by the {way}: nothing is stored to damage'])
+            for path, data in whole.items():
+                places = sorted({len(data) * k // program.harm for k in range(program.harm)} | {len(data) - 1})
+                for how, harmed in [('changed at', lambda at: data[:at] + bytes([data[at] ^ 0x41]) + data[at + 1:]),
+                                    ('cut off at', lambda at: data[:at])]:
+                    for at in places:
+                        for old in runner.stored(way):
+                            old.unlink()
+                        for name, bytes_ in whole.items():
+                            name.write_bytes(harmed(at) if name == path else bytes_)
+                        self.reused(runner, program, edit, command, way, clean, f', its file {how} byte {at} of {len(data)}')
 
     def mode(self, name, programs, least):
         """Every program under every command. `least`: the share that all of it together must reuse; None for any."""
@@ -295,18 +490,198 @@ class Lanes:
             for command, done in work:
                 totals[command].update(done.result())
         for command, n in totals.items():
-            self.say(f'{name}: {command}: {n["runs"]} edits, {n["built"]} build; bodies kept {n["kept"]}, checked '
-                     f'{n["checked"]}; definitions linked {n["linked"]}, compiled {n["compiled"]}; {n["restarts"]} restarts; '
-                     f'questions asked again by {n["asked"]}')
+            self.say(f'{name}: {command}: {n["runs"]} edits, {n["built"]} build')
+            wrong = []
             if not n['runs']:
                 wrong = ['nothing was compared']
             elif least is not None and not n['shown']:  # a library has no products, but not every program is one
                 wrong = [f'no program builds with {MADE[command]} to compare']
-            else:
-                wrong = too_little(command, n, least)
+            for way in self.ways:
+                of = Counter({what.partition(' ')[2]: k for what, k in n.items() if what.startswith(way + ' ')})
+                self.say(f'{name}: {command} by the {way}: bodies kept {of["kept"]}, checked {of["checked"]}; ' + (
+                    f'a slice {of["sliced"]} times, which left {of["merged"]} indexes, everything {of["full"]}' if way == 'index' else
+                    f'definitions linked {of["linked"]}, compiled {of["compiled"]}; {of["restarts"]} restarts; '
+                    f'questions asked again by {of["asked"]}'))
+                if way == 'index':
+                    if least is not None and not of['sliced']:
+                        wrong.append('no edit was checked by a slice')
+                elif not wrong:
+                    wrong += too_little(command, of, least)
             for line in wrong:
                 self.failed += 1
                 self.say(f'STALE {name}: {command}: {line}')
+
+
+# ── Bodies alone ─────────────────────────────────────────────────────────────────────────────
+
+# What `KOVA_INTERNAL_SLICE=each` says of each body, and a clean check's messages.
+ALONE = re.compile(r'^reuse: alone: (\S+) (.+?): (silent|said ([\w-]+)?.*)$', re.M)
+MESSAGE = re.compile(r'^(\S+?):(\d+):\d+: (?:error|warning)\[([\w-]+)\]: (.*)', re.M)
+ERROR = re.compile(r'^(\S+?):(\d+):\d+: error\[', re.M)
+# Said of a body by what looks at the whole program, so that no body alone can say it; what a slice does for each instead.
+OF_ALL = re.compile('|'.join((
+    r'(?:unused-function|unused-type|unused-constant|unused-import|least-authority|endless-instance): ',  # stored lists of all bodies
+    r'c-call-mark: ',  # a stored list of what calls C
+    r'type-too-big: ',  # the program's biggest type
+    r'duplicate-test: ',  # each test's name in the index
+    r'program-name: ',  # the manifest, which has a changed one checked in full
+    r'export-name: ',  # as has any changed export, on which both of these rest
+    r'c-callback: `c::\w+` is the C entry of this package',
+)))
+
+
+def bodies(files):
+    """By file, each function and test with a body: its name as the compiler shows it, its first and its last line."""
+    found = {}
+    for path, text in files.items():
+        if path.endswith('.kova'):
+            text = text if isinstance(text, str) else text.decode(errors='replace')
+            for d in mutate.scan(path, text)[1]:
+                if d.kind in ('fn', 'iterator', 'test'):
+                    owner = d.receiver and re.match(r'(?:\w+::)?(\w+)', d.receiver)[1]
+                    quoted = re.search(r'test ("(?:[^"\\]|\\.)*")', d.header)
+                    name = f'test {quoted[1]}' if quoted else f'{owner}.{d.name}' if owner else str(d.name)
+                    found.setdefault(path, []).append((name if re.search(r'\w$|"$', name) else (f'{owner}.operator' if owner else 'operator'),
+                                                       d.start + 1, d.end))
+    return found
+
+
+@dataclass
+class Alone:
+    wrong: list  # the messages of a clean check in a body that says nothing alone
+    had: int  # the bodies with one that were asked, and those with one
+    spoke: int
+    asked: int
+    needless: list  # what is said alone where the clean check says nothing: it has everything checked, and hides nothing
+
+
+def missed_alone(files, said):
+    alone, needless = {}, {}
+    for path, name, how, code in ALONE.findall(said):
+        if not how.startswith('said refused'):  # then all is checked
+            alone.setdefault((path, name), []).append(how != 'silent')
+            if how != 'silent':
+                needless[path, name] = f'{code} in `{name}` of {path}'
+    wrong, had, spoke = [], set(), set()
+    of, messages = bodies(files), MESSAGE.findall(said)
+    for path, line, code, message in messages:
+        inside = [name for name, first, last in of.get(path, []) if first <= int(line) <= last]
+        if OF_ALL.match(f'{code}: {message}') or not inside:
+            continue
+        spoke.add((path, inside[0]))
+        if (path, inside[0]) not in alone:
+            continue
+        had.add((path, inside[0]))
+        if not any(alone[path, inside[0]]):
+            wrong.append(f'{path}:{line}: {code} in `{inside[0]}`, which alone says nothing')
+    return Alone(wrong, len(had), len(spoke), sum(map(len, alone.values())), [] if messages else list(needless.values()))
+
+
+def alone(lanes, kova, only, work):
+    """The mode `alone`. How much it asked, for the caller to see that it asked something."""
+    def programs():
+        for trap in (*index_programs.traps(), *far_programs.traps()):
+            if any(only in (None, trap.name, f'{trap.name}: {t.name}') for t in trap.tries):
+                base = {path: text.decode() for path, text in formatted(kova, trap.files).items()}
+                for t in trap.tries:
+                    if only in (None, trap.name, f'{trap.name}: {t.name}'):
+                        yield Program(trap.name, base, [Edit(f'{trap.name}: {t.name}', edited(base, t.changes))])
+        yield from cases(kova, only, work)
+
+    def ask(program):
+        with tempfile.TemporaryDirectory(dir=work) as folder:
+            runner = Runner(kova, Path(folder), program, 'check')
+            edit = program.edits[-1]
+            # The switch takes the sources as a check leaves them: the first may format them, or write what a fix adds.
+            runner.run(edit)
+            runner.env['KOVA_INTERNAL_SLICE'] = 'each'
+            ran = runner.run(Edit(edit.name, tree(runner.other), edit.cwd))
+            said = ran.parts['output'] + '\n' + ran.parts['diagnostics'] + '\n' + ran.report
+            files = tree(runner.other / edit.cwd)
+            found = missed_alone(files, said)
+            if found.needless and lanes.verbose:
+                lanes.say(f'needless {edit.name}: {", ".join(found.needless)}')
+            refused = len(re.findall(r'^reuse: alone: .*: said refused: ', said, re.M))
+            code = ran.parts['exit']  # that bodies are skipped is what this switch does
+            crashed = [] if isinstance(code, int) and code >= 0 else [f'it crashed or never ended: exit {code}']
+            if found.wrong or crashed:
+                lanes.fail(program, edit, 'check', found.wrong + crashed + [ran.parts['diagnostics'][-600:]] * bool(crashed))
+            return Counter(asked=found.asked, refused=refused, had=found.had, spoke=found.spoke if found.asked else 0, missed=len(found.wrong), needless=len(found.needless),
+                           programs=1, silent=not found.asked)
+
+    totals = Counter()
+    with ThreadPoolExecutor(lanes.jobs) as pool:
+        for n in pool.map(ask, programs()):
+            totals.update(n)
+    lanes.say(f'alone: {totals["asked"]} bodies of {totals["programs"]} programs asked alone, {totals["refused"]} refused, {totals["silent"]} programs without any, as where a declaration is wrong; '
+              f'{totals["had"]} of {totals["spoke"]} with a message in the others, {totals["missed"]} messages missed; {totals["needless"]} speak alone in a program that says nothing')
+    if not totals['asked'] or totals['had'] * 2 < totals['spoke'] or totals['silent'] * 4 > totals['programs']:
+        lanes.failed += 1
+        lanes.say('STALE alone: too few of the bodies with a message were asked alone')
+
+
+def turned(files, rng):
+    """The program with its files and each file's declarations in another order, by a function that gives any edit of it the same."""
+    keys = {}
+
+    def key(name):
+        return keys.setdefault(name, rng.random())
+
+    def of(files):
+        out = {}
+        for path, text in files.items():
+            if not path.endswith('.kova') or path.endswith('.test.kova'):
+                out[path] = text
+                continue
+            folder, _, name = path.rpartition('/')
+            put_at = path if name == 'main.kova' or not folder.startswith('src') else f'{folder}/{"zyxwvutsrq"[int(key(path) * 10)]}_{name}'
+            if text is None:  # the edit removes it
+                out[put_at] = None
+                continue
+            lines, found = mutate.scan(path, as_text(text))
+            first = found[0].start if found else len(lines)
+            # What stands between two declarations goes with the second.
+            starts = [first, *(d.end for d in found[:-1])]
+            texts = [(key((path, d.kind, d.receiver, d.name)), ''.join(lines[start:d.end]).strip('\n')) for start, d in zip(starts, found)]
+            rest = ''.join(lines[found[-1].end:]) if found else ''
+            out[put_at] = ''.join(lines[:first]) + '\n\n'.join(text for _, text in sorted(texts)) + '\n' + rest
+        return out
+    return of
+
+
+def orders(lanes, kova, seed, n, only, work):
+    """The mode `orders`: which bodies a check by the index does again must not rest on the order of files or declarations."""
+    rng = random.Random(f'orders {seed}')
+    programs = [*trapped(kova), *deep(kova, seed, n, None)]
+
+    def ask(program, chance):
+        edits = [edit for edit in program.edits if only in (None, program.name, edit.name)]
+        if not edits:
+            return Counter()
+        of, found = turned(program.files, chance), []
+        for turn in (lambda files: files, of):
+            with tempfile.TemporaryDirectory(dir=work) as folder:
+                runner = Runner(kova, Path(folder), program, 'check')
+                base = runner.run(Edit('', turn(program.files), program.cwd), way='index', fill=True)
+                first, runs = set(runner.stored('index')), []
+                for edit in edits:
+                    runs.append(runner.run(Edit(edit.name, turn(edit.files), edit.cwd), way='index'))
+                    for path in set(runner.stored('index')) - first:  # the next is from the first text's too
+                        path.unlink()
+            found.append([(run.parts['exit'], bool(FULL.search(run.report)), {name for _, name, _, _ in AGAIN.findall(run.report)}, run) for run in (base, *runs)])
+        for edit, one, other in zip((Edit('', {}), *edits), *found):
+            # Text with a syntax error is another text in another order.
+            if one[:3] != other[:3] and not any('full: said refused' in run[3].report for run in (one, other)):
+                lanes.fail(program, edit, 'check', [f'in another order: exit {one[0]} and {other[0]}, everything checked {one[1]} and {other[1]}, '
+                                                   f'again only in the first {sorted(one[2] - other[2])}, only in the second {sorted(other[2] - one[2])}',
+                                                   *(line for run in (one, other) for line in run[3].report.splitlines() if 'full:' in line)])
+        return Counter(edits=len(edits), again=sum(len(run[2]) for run in found[0]))
+
+    totals = Counter()
+    with ThreadPoolExecutor(lanes.jobs) as pool:
+        for one in pool.map(ask, programs, [random.Random(rng.random()) for _ in programs]):
+            totals.update(one)
+    lanes.say(f'orders: {totals["edits"]} edits, each in two orders; {totals["again"]} bodies checked again')
 
 
 # ── The modes ────────────────────────────────────────────────────────────────────────────────
@@ -594,6 +969,16 @@ def unreached():
     return Program('unreached', files, [Edit('the error goes', dict(files, **{'src/main.kova': source.replace('"x"', '1')}))])
 
 
+def hidden():
+    """What can't be checked is said only where nothing else is wrong: it lies in a file that nobody edits."""
+    wrong = 'pub fn wrong() u32 {\n    return "x"\n}\n'
+    files = {'kova.toml': 'name = "hidden"\nversion = "0.1.0"\n', 'src/wrong.kova': wrong,
+             'src/item.kova': 'pub struct Item {\n    n: u32,\n}\n\npub struct Other {\n    k: u32,\n}\n\n'
+             'pub fn (a: Item) + (b: Other) Other {\n    return Other{ k: a.n + b.k }\n}\n',
+             'src/use.kova': 'pub fn (p: Item).go(o: Other) u32 {\n    return (p + o).n\n}\n'}
+    return Program('hidden', files, [Edit('the only error goes', dict(files, **{'src/wrong.kova': wrong.replace('"x"', '1')}), says=('cannot-check',))])
+
+
 def sized():
     """An error about a type that a body made, which no body reports."""
     files = {'kova.toml': 'name = "sized"\nversion = "0.1.0"\n',
@@ -614,6 +999,97 @@ def typed():
                                         '    return 2\n', '    let y = part3()\n    return y - 1\n')}))], least=1 / 3)
 
 
+def held():
+    """What a body knows of a type only through the type that holds it."""
+    source = (
+        'pub struct Ping {\n    pub far: Far,\n    pub pongs: List<Pong>,\n}\n\n'
+        'pub struct Pong {\n    pub pings: List<Ping>,\n}\n\n'
+        'pub struct Rest {\n    pub n: i64 = 1,\n    // Tag.\n    pub tag: i64 = 2,\n}\n\n'
+        'pub fn ping() Ping {\n    return Ping{ far: Far{ n: 1 }, pongs: List<Pong>.new() }\n}\n\n'
+        'pub struct Far {\n    pub n: i64,\n}\n')
+    main = ('import std\nimport std::stdout\nimport held::rows\n\n'
+            'fn far() i64 {\n    let p = rows::ping()\n    return p.far.n\n}\n\n'
+            'fn filled() i64 {\n    let r = rows::Rest{ n: 5, .. }\n    return r.n + r.tag\n}\n\n'
+            'fn same() i64 {\n    return 1\n}\n\n'
+            'fn main(io: std::Io) !std::IoError {\n    try stdout::print("${far()} ${filled()} ${same()}\\n", io)\n}\n')
+    rows = 'src/rows/rows.kova'
+    files = {'kova.toml': 'name = "held"\nversion = "0.1.0"\n', 'src/main.kova': main, rows: source,
+             'src/main.test.kova': 'import std::testing\n\ntest "all" {\n    testing::expect(far() + filled() + same() == 9)\n}\n'}
+    return Program('held', files, [Edit(what, replaced(files, (rows, old, new))) for what, old, new in (
+        # None moves what follows: places are part of the answers, and would hide that the rest is missing.
+        ('what one of two types that hold each other holds', 'pub n: i64,', 'pub n: u64,'),
+        ('the value of a default that a literal leaves out', 'i64 = 2', 'i64 = 3'),
+        ('a field is private, at the same place', '// Tag.\n    pub tag', '// The tag.\n    tag'),
+    )], run_tests=True, must_build=True)
+
+
+def trapped(kova):
+    """The programs of index_programs.py and far_programs.py."""
+    for trap in (*index_programs.traps(), *far_programs.traps()):
+        base = {path: text.decode() for path, text in formatted(kova, trap.files).items()}
+        edits = []
+        for t in trap.tries:
+            files = edited(base, t.changes)
+            if t.same_places and {path: len(text) for path, text in files.items()} != {path: len(text) for path, text in base.items()}:
+                raise ValueError(f'{trap.name}: {t.name}: it must move nothing')
+            edits.append(Edit(f'{trap.name}: {t.name}', files, says=t.says, one_body=t.silent, sliced=t.sliced))
+        yield Program(trap.name, base, edits, quiet=trap.quiet)
+
+
+def one_after_another():
+    """Edits after edits, in two worktrees, with the store replaced between them, back again, and with a damaged one."""
+    one, two, main = 'src/a/one.kova', 'src/a/two.kova', 'src/main.kova'
+    files = {
+        'kova.toml': 'name = "turns"\nversion = "0.1.0"\n',
+        one: 'pub fn first() u32 {\n    return 1\n}\n\npub struct Held {\n    pub n: u32,\n}\n\npub fn held() Held {\n    return Held{ n: first() }\n}\n',
+        two: 'pub fn second() u32 {\n    return held().n + first()\n}\n\npub fn third() u32 {\n    return second()\n}\n',
+        main: 'import std\nimport std::stdout\nimport turns::a\n\nfn main(io: std::Io) !std::IoError {\n'
+        '    try stdout::print("${a::second()} ${a::third()} ${a::held().n}\\n", io)\n}\n'}
+    body = edited(files, [(one, '    return 1\n', '    return 7\n')])
+    # Every declaration after it gets another number.
+    more = edited(body, [(one, 'pub fn first() u32 {', 'pub fn before() u32 {\n    return 2\n}\n\npub fn first() u32 {')])
+    signed = edited(more, [(one, 'pub n: u32', 'pub n: i32'), (one, 'n: first()', 'n: 3')])
+    gone = edited(more, [(one, 'pub fn held() Held {\n    return Held{ n: first() }\n}\n', '')])
+    # The same text, and a name that is now another file's.
+    across = edited(files, [(one, 'pub fn first() u32 {\n    return 1\n}\n\n', ''), (two, None, files[two] + '\npub fn first() u32 {\n    return 1\n}\n')])
+    swapped = edited(files, [(two, 'fn second() u32 {\n    return held().n + first()', 'fn third() u32 {\n    return held().n + first()'),
+                             (two, 'fn third() u32 {\n    return second()', 'fn second() u32 {\n    return third()')])
+    turns = [('one body', body, {'one_body': True}), ('one more function before the others', more, {'old': True}),
+             ('then a field gets another type', signed, {'says': ('type-mismatch',)}), ('in the first worktree, as at first', files, {'here': True}),
+             ('then a function goes, in the other', gone, {'says': ('unknown-function',), 'old': True}), ('as before that', more, {'here': True, 'old': True}),
+             ('a field gets another type after all', signed, {'says': ('type-mismatch',), 'here': True}),
+             ('as at first, in the other', files, {'old': True}), ('a function moves to another file', across, {'old': True}),
+             ('two functions change names', swapped, {'old': True}), ('back once more', files, {'here': True}),
+             ('and a field gets another type', edited(files, [(one, 'pub n: u32', 'pub n: i32'), (one, 'n: first()', 'n: 3')]), {'says': ('type-mismatch',)})]
+    # In that order: each edit starts from what the one before it left.
+    yield Program('turns', files, [Edit(f'turn {i}: {what}', then, **more_) for i, (what, then, more_) in enumerate(turns)], must_build=True,
+                  quiet=True, together=True, harm=8)
+
+
+def unformatted(kova):
+    """The check that fills the store formats the file: what it stores must be of the text that it leaves."""
+    one, two = 'src/one.kova', 'src/two.kova'
+    bad = {
+        'kova.toml': 'name = "bad"\nversion = "0.1.0"\n',
+        one: 'pub   fn   first(  )   u32   {\n        return     1\n}\n\n\n\n\npub struct   Held   {\n  pub n:   u32,\n}\n\n\n\n'
+        'pub fn   held(  )  Held {\n  return   Held{   n:   first(  )   }\n}\n',
+        two: 'pub   fn second(  )   u32 {\n      return   held(  ).n   +   first(  )\n}\n\n\n\npub fn   third(  )  u32 {\n  return   second(  )\n}\n'}
+    good = {path: text.decode() for path, text in formatted(kova, bad).items()}
+    if any(good[path] == bad[path] for path in (one, two)):
+        raise ValueError('a check must format these files')
+    typed = [(one, 'pub n: u32', 'pub n: i32'), (one, 'n: first()', 'n: 3')]
+    body = [(one, 'return 1\n', 'return 7\n')]
+    yield Program('unformatted', bad, [
+        Edit('as a check left the badly formatted files', good, here=True),
+        Edit('one body, in a file that was badly formatted', edited(good, body), one_body=True, here=True),
+        Edit('the badly formatted files again', bad),
+        Edit('one of them, badly formatted again', good | {one: bad[one]}),
+        Edit('a field gets another type, where all was badly formatted', edited(good, typed), says=('type-mismatch',)),
+        Edit('that, in a file still badly formatted', good | {one: bad[one].replace('n:   u32', 'n:   i32').replace('n:   first(  )', 'n:   3')},
+             says=('type-mismatch',))], quiet=True)
+    yield Program('formatted', good, [Edit('a formatted file is badly formatted', good | {one: bad[one]})], quiet=True)
+
+
 def written(kova, **_):
     description = reuse_programs.described()
     for name, c, texts, changes in (('kit', False, text_edits(), described_edits()), ('kit with C', True, c_edits(), [])):
@@ -624,6 +1100,7 @@ def written(kova, **_):
     yield elsewhere()
     yield from elsewhere_with_c()
     yield keyed()
+    yield held()
     yield passes()
     yield endless()
     yield unread()
@@ -631,8 +1108,12 @@ def written(kova, **_):
     yield around()
     yield refused()
     yield unreached()
+    yield hidden()
     yield sized()
     yield typed()
+    yield from trapped(kova)
+    yield from one_after_another()
+    yield from unformatted(kova)
 
 
 def programs(kova, seed, n, only, **_):
@@ -648,24 +1129,86 @@ def programs(kova, seed, n, only, **_):
         yield Program(str(i), formatted(kova, reuse_programs.sources(first)), edits, run_tests=True, must_build=True)
 
 
+def deep(kova, seed, n, only, **_):
+    for i in range(n) if only is None else [int(only.split('.')[0])]:
+        rng = random.Random(f'deep {seed} {i}')
+        first = d = deep_programs.random_program(rng)
+        base = formatted(kova, deep_programs.sources(first))
+        with tempfile.TemporaryDirectory() as folder:
+            put(Path(folder), base)
+            ran = subprocess.run([str(kova), 'check', '.'], cwd=folder, stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                                 env=os.environ | switches(None) | {'XDG_CACHE_HOME': str(Path(folder) / 'kova-out')})
+        # A use that the types don't allow to begin with goes, so that each message is an edit's.
+        refused = {path for path, *_ in MESSAGE.findall(ran.stdout + '\n' + ran.stderr)}
+        edits = []
+        for j in range(8):
+            # One change to the program as at first or to the one before; or several at once.
+            what, d = deep_programs.random_changes(rng, d if j % 2 else first, rng.randint(2, 5) if j % 4 == 2 else 1)
+            files = {path: text for path, text in formatted(kova, deep_programs.sources(d)).items() if path not in refused}
+            if only in (None, f'{i}.{j}', str(i)):
+                edits.append(Edit(f'{i}.{j}', files, what=what))
+        yield Program(f'deep {i}', {path: text for path, text in base.items() if path not in refused}, edits)
+
+
 # Programs of this repository, with the share of the edits each gets.
 PACKAGES = {'bench/ape/kova': 4, 'bench/lox/kova': 2, 'bench/json/kova': 1, 'bench/loc/kova': 1, 'bench/llm_server/kova': 1}
-AT_ONCE = 15  # edits from one store, which one worker makes
+AT_ONCE = 20  # edits from one store, which one worker makes
 
 
-def package_edits(package, seed, n):
+def package_files(kova, package):
+    """The sources of one of PACKAGES as text, with declarations outside of bodies that name its types."""
+    def text(files):
+        return {path: text.decode() if path.endswith('.kova') else text for path, text in files.items()}
+    return text(formatted(kova, planted.with_values(text(tree(ROOT / package)))))
+
+
+def merged(files, changes):
+    """`files` after all of `changes`, each of which maps some paths to a new text; None where two of them touch the same lines."""
+    out = {}
+    for path in {path for change in changes for path in change}:
+        lines, parts = as_text(files.get(path, '')).splitlines(True), []
+        for change in changes:
+            if path in change:
+                new = as_text(change[path]).splitlines(True)
+                parts += [(i, j, new[a:b]) for how, i, j, a, b in difflib.SequenceMatcher(None, lines, new, False).get_opcodes() if how != 'equal']
+        parts.sort(key=lambda part: part[:2])
+        if any(last >= first for (_, last, _), (first, _, _) in zip(parts, parts[1:])):
+            return None
+        for first, last, new in reversed(parts):
+            lines[first:last] = new
+        out[path] = ''.join(lines)
+    return out
+
+
+def as_text(text):
+    return text if isinstance(text, str) else text.decode()
+
+
+def several(files, edits, rng, share=4):
+    """`edits`, (what, changes) each, where every fourth is two to five of them at once: what one change adds to look for
+    can come after the search for what another did."""
+    edits = list(edits)
+    for i in range(0, len(edits), share):
+        chosen = [edits[i], *rng.sample(edits, min(len(edits), rng.randint(1, 4)))]
+        both = merged(files, [changed for _, changed in chosen])
+        if both:
+            edits[i] = ' and '.join(what for what, _ in chosen), both
+    return edits
+
+
+def package_edits(kova, package, seed, n):
     """`n` random edits: of a declaration, and of a number or operator in a body, in turn."""
     with tempfile.TemporaryDirectory() as folder:
         base = Path(folder)
-        shutil.copytree(package, base / 'pkg', ignore=shutil.ignore_patterns('kova-out'))
+        put(base / 'pkg', package_files(kova, package))
         files = {str(Path(path).relative_to('pkg')): text for path, text in tree(base).items()}
-        rng = random.Random(f'{seed} {package.relative_to(ROOT)}')
+        rng = random.Random(f'{seed} {package}')
         declared = iter(mutate.pick(mutate.Tree(base, 'pkg', tests=False), rng, n - n // 2))
         bodies = cached_builds.body_edits(base, rng, sys.maxsize)
-        for i in range(n):
-            kind, what, changes = next(bodies if i % 2 else declared)
-            changed = {str(Path(path).relative_to('pkg')): text for path, text in changes.items()}
-            yield f'{kind} {what}', files, files | changed
+        made = [next(bodies if i % 2 else declared) for i in range(n)]
+        made = [(f'{kind} {what}', {str(Path(path).relative_to('pkg')): text for path, text in changes.items()}) for kind, what, changes in made]
+        for what, changed in several(files, made, rng):
+            yield what, files, files | changed
 
 
 def random_edits(kova, seed, n, only, **_):
@@ -677,9 +1220,91 @@ def random_edits(kova, seed, n, only, **_):
             if only.split(':')[0] != name:
                 continue
         edits = []
-        for i, (what, files, changed) in enumerate(package_edits(ROOT / package, seed, count)):
+        for i, (what, files, changed) in enumerate(package_edits(kova, package, seed, count)):
             if only in (None, name, f'{name}:{i}'):
                 edits.append(Edit(f'{name}:{i}', changed, what=what))
+        for k in range(0, len(edits), AT_ONCE):
+            yield Program(name, files, edits[k:k + AT_ONCE], must_build=True)
+
+
+def planted_edits(kova, seed, n, only, **_):
+    share = n / sum(PACKAGES.values())
+    for package, weight in PACKAGES.items():
+        name = package.split('/')[1]
+        if only is not None and only.split(':')[0] != name:
+            continue
+        files, rng = package_files(kova, package), random.Random(f'{seed} {name}')
+        edits = [Edit(f'{name}:{i}', files | changed, what=what)
+                 for i, (what, changed) in enumerate(several(files, planted.edits(files, rng, round(share * weight)), rng))]
+        edits = [edit for edit in edits if only in (None, name, edit.name)]
+        for k in range(0, len(edits), AT_ONCE):
+            yield Program(name, files, edits[k:k + AT_ONCE], must_build=True)
+
+
+# Of mutate.py's edits, those that others may be refused for.
+FAR = ('rename', 'retype', 'delete', 'mark', 'const', 'implements', 'constraint', 'add-field', 'interface')
+TRIES = 12  # for each edit wanted: most tries change nothing for others, or stop the check in the edited file
+NATURES = planted.TYPES * 2 + planted.HEADS  # an error in a body that names nothing edited comes of a type
+
+
+def errors_elsewhere(kova, files, changed, folder):
+    """The bodies outside the edited files in which a clean check has an error, each as its text, or the line of one in no body.
+    None of them if an edited file has a message too: it alone has everything checked, and would hide that such a body was missed."""
+    root = Path(folder) / 'try'
+    root.mkdir(exist_ok=True)
+    put(root, files | changed)
+    ran = subprocess.run([str(kova), 'check', '.'], cwd=root, stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                         errors='replace', env=os.environ | switches(None) | {'XDG_CACHE_HOME': str(folder)})
+    if any(path in changed for path, *_ in MESSAGE.findall(ran.stdout + '\n' + ran.stderr)):
+        return []
+    found = []
+    for path, line in ERROR.findall(ran.stdout + '\n' + ran.stderr) if ran.returncode else []:
+        if path in files and path not in changed:
+            of = [(first, last) for _, first, last in bodies({path: files[path]}).get(path, []) if first <= int(line) <= last]
+            found.append(''.join(files[path].splitlines(True)[of[0][0] - 1:of[0][1]]) if of else files[path].splitlines(True)[int(line) - 1])
+    return found
+
+
+def names_changed(files, changed):
+    """The names of the declarations that differ."""
+    def declared(all_):
+        return {(path, d.name, d.text) for path in changed for d in mutate.scan(path, all_.get(path, ''))[1]}
+    return {name for _, name, _ in declared(files) ^ declared(changed) if name}
+
+
+def aimed_edits(kova, seed, n, only, work, jobs=4, **_):
+    share = n / sum(PACKAGES.values())
+    for package, weight in PACKAGES.items():
+        name = package.split('/')[1]
+        if only is not None and only.split(':')[0] != name:
+            continue
+        files = package_files(kova, package)
+        want, rng = round(share * weight), random.Random(f'{seed} {name}')
+        with tempfile.TemporaryDirectory(dir=work) as folder:
+            put(Path(folder) / 'pkg', files)
+            half = want * TRIES // 2
+            far = [(f'{kind} {what}', {str(Path(path).relative_to('pkg')): text for path, text in changes.items()})
+                   for kind, what, changes in mutate.pick(mutate.Tree(folder, 'pkg', tests=False), rng, half, kinds=FAR)]
+            near = list(planted.edits(files, rng, half, kinds=NATURES))
+            # Each named by its try, so that it can be repeated without the others.
+            tries = [(f'{name}:{i}', *edit) for i, edit in enumerate(edit for pair in zip_longest(near, far) for edit in pair if edit)]
+            tries = [t for t in tries if only in (None, name, t[0])]
+
+            def hidden(a_try):
+                """Whether its errors lie elsewhere (else None), and one where nothing edited is named."""
+                what, _, changed = a_try
+                with tempfile.TemporaryDirectory(dir=folder) as own:
+                    hit = errors_elsewhere(kova, files, changed, own)
+                names = names_changed(files, changed)
+                return any(not names & set(re.findall(r'\w+', text)) for text in hit) if hit else None
+
+            with ThreadPoolExecutor(jobs) as pool:
+                found = [(a_try, how) for a_try, how in zip(tries, pool.map(hidden, tries)) if how is not None]
+        # First those that no search for a name finds: they are where a stale body is missed.
+        found = sorted(found, key=lambda one: not one[1])[:want]
+        edits = [Edit(key, files | changed, what=what) for (key, what, changed), _ in found]
+        print(f'aimed: {name}: {len(edits)} of {want} edits, from {len(tries)} tries; {sum(how for _, how in found)} with an error '
+              'where nothing edited is named', flush=True)
         for k in range(0, len(edits), AT_ONCE):
             yield Program(name, files, edits[k:k + AT_ONCE], must_build=True)
 
@@ -716,7 +1341,7 @@ def commits(kova, n, only, **_):
                   targets={'build': 'cmd/kova'}, env={name: value for name, value in env.items() if os.environ.get(name) != value})
 
 
-def cases(kova, only, work, **_):
+def cases(kova, only, work, blank=False, **_):
     import case_files
     from chunks import case_paths
     cc = os.environ.get('CC', '').split() or ['cc']
@@ -728,14 +1353,80 @@ def cases(kova, only, work, **_):
             continue
         env = case_files.environment(case, tmp, cc)
         files = tree(case)
+        if blank:
+            # A main can't be missing, and what a file that is only a comment lacks is said nowhere.
+            sources = [path for path in files if path.endswith('.kova') and not path.startswith('.')][:4]
+            for path in sources:
+                before = files | {path: b'fn main() {}\n' if path.endswith('main.kova') else b'// Nothing.\n'}
+                yield Program(f'{name} {path}', before, [Edit(f'{name}: {path} arrives', files)], quiet=False, targets=dict.fromkeys(COMMANDS, case_files.target(case)),
+                              env={key: value for key, value in env.items() if os.environ.get(key) != value and key != 'XDG_CACHE_HOME'})
+            continue
         yield Program(name, files, [Edit(name, files)], targets=dict.fromkeys(COMMANDS, case_files.target(case)),
                       env={key: value for key, value in env.items() if os.environ.get(key) != value and key != 'XDG_CACHE_HOME'})
 
 
+def itself(kova, work):
+    """Whether the proof that the clean checks here ask for holds for the compiler's own sources."""
+    root = Path(tempfile.mkdtemp(dir=work))
+    for name in ('src', 'cmd', 'std', 'c.h', 'kova.toml'):
+        copy = shutil.copytree if (ROOT / name).is_dir() else shutil.copy
+        copy(ROOT / name, root / name)
+    done = subprocess.run([str(kova), 'check', '.'], cwd=root, stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                          errors='replace', env=os.environ | switches(None) | PROVE_READS)
+    if done.returncode:
+        print(f'STALE the compiler itself: exit {done.returncode}\n' + (done.stdout + done.stderr)[-6000:])
+    return int(done.returncode != 0)
+
+
+def arriving(kova, only, work, **_):
+    """Each case, after the same without what one of its files has: that all of a message's file is new, whatever it is, is no
+    reason to check everything."""
+    return cases(kova, None, work, blank=True)
+
+
+VARIED_EDITS = 12
+
+
+def varied(kova, seed, n, only, work, **_):
+    import case_files
+    from chunks import case_paths
+    cc = os.environ.get('CC', '').split() or ['cc']
+    paths = sorted(case_paths(ROOT).items())
+    if only is None and n < len(paths):
+        paths = random.Random(seed).sample(paths, n)
+    for name, case in paths:
+        if only is not None and only.split(':')[0] not in (name, name + '/apart') or (case / 'internals.txt').is_file():
+            continue
+        tmp = Path(tempfile.mkdtemp(dir=work))
+        if case_files.missing(case, tmp, cc):
+            continue
+        env = case_files.environment(case, tmp, cc)
+        env = {key: value for key, value in env.items() if os.environ.get(key) != value and key != 'XDG_CACHE_HOME'}
+        try:
+            files = {path: data.decode() if path.endswith(('.kova', '.toml')) else data for path, data in tree(case).items()
+                     if '/' in path or not path.endswith('.txt')}
+        except UnicodeDecodeError:
+            continue
+        for which, program, target in ((name, files, case_files.target(case)), (name + '/apart', case_edits.apart(files), '.')):
+            if program is None or (only is not None and only.split(':')[0] != which):
+                continue
+            if which == name and target != '.':
+                continue  # a check of one file uses no index
+            made = [Edit(f'{which}:{i}', changed, what=what)
+                    for i, (what, changed) in enumerate(case_edits.chains(program, random.Random(f'{seed} {which}'), VARIED_EDITS))]
+            if only is not None and ':' in only:
+                made = made[:int(only.split(':')[1]) + 1]
+            yield Program(which, program, made, targets=dict.fromkeys(COMMANDS, target), env=env, keeps_headers=True, chained=True)
+
+
 # Each mode, its usual count, and the share its edits together must reuse. One edit may rightly reuse nothing, and most cases are
 # small or refused.
-MODES = {'written': (written, None, 1 / 2), 'programs': (programs, 4, 1 / 3), 'random': (random_edits, 60, 1 / 5),
-         'commits': (commits, 5, 1 / 2), 'cases': (cases, None, 0)}
+MODES = {'written': (written, None, 1 / 2), 'programs': (programs, 4, 1 / 3), 'deep': (deep, 12, None), 'random': (random_edits, 60, 1 / 5),
+         'planted': (planted_edits, 60, 0), 'aimed': (aimed_edits, 60, None),  # none builds
+         'commits': (commits, 5, 1 / 2), 'cases': (cases, None, 0), 'arriving': (arriving, None, None), 'varied': (varied, 60, None)}
+
+# What holds the proof that the clean checks ask for against something else than edits.
+PROOFS = ('questions', 'itself')
 
 
 def main(argv=None):
@@ -745,29 +1436,48 @@ def main(argv=None):
     parser.add_argument('--seed', type=int)
     parser.add_argument('--only', help='one edit, program or case, as a failure names it')
     parser.add_argument('--commands', default=','.join(USED_BY), help='default: those that reuse')
+    parser.add_argument('--ways', default=','.join(USED_WAYS), help='what they reuse: ' + ', '.join(RESTS_ON))
     parser.add_argument('--jobs', type=int, default=4)
+    parser.add_argument('--chain', action='store_true', help='each edit from what the one before left')
     parser.add_argument('-v', '--verbose', action='store_true')
     args = parser.parse_args(argv)
     commands = [command for command in args.commands.split(',') if command]
     if not commands or set(commands) - set(COMMANDS):
         parser.error('no command reuses yet: name some with --commands' if not commands else 'unknown command')
+    ways = args.ways.split(',')
+    if set(ways) - set(RESTS_ON):
+        parser.error('unknown way')
     seed = int(git('rev-parse', 'HEAD')[:8], 16) if args.seed is None else args.seed
-    print(f'reuse: seed {seed}, commands {", ".join(commands)}', flush=True)
+    print(f'reuse: seed {seed}, commands {", ".join(commands)}, by the {", ".join(ways)}', flush=True)
     failed = 0
     with tempfile.TemporaryDirectory(prefix='kova-reuse.', dir='/var/tmp') as work:
         for text in args.modes:
             name, _, count = text.partition('=')
-            if name not in MODES:
+            if name not in (*MODES, *PROOFS, 'alone', 'orders'):
                 parser.error(f'unknown mode {name}')
-            make, usual, least = MODES[name]
+            make, usual, least = MODES.get(name, (None, None, None))
             n = commit_range(count or usual) if name == 'commits' else int(count or usual or 0)
 
             def repeat(what, command, mode=f'{name}={n}' if n else name):
                 return shlex.join(['python3', 'tools/incremental/reuse.py', str(args.kova), mode, f'--seed={seed}',
-                                   f'--only={what}', f'--commands={command}'])
+                                   f'--only={what}', f'--commands={command}', f'--ways={args.ways}'])
 
-            lanes = Lanes(args.kova.resolve(), commands, work, args.jobs, verbose=args.verbose, repeat=repeat)
-            chosen = make(args.kova.resolve(), seed=seed, n=n, only=args.only, work=work)
+            lanes = Lanes(args.kova.resolve(), commands, work, args.jobs, chain=args.chain, ways=ways, verbose=args.verbose, repeat=repeat)
+            if name == 'alone':
+                alone(lanes, args.kova.resolve(), args.only, work)
+                failed += lanes.failed
+                continue
+            if name == 'questions':
+                failed += planted_questions.main([str(args.kova)])
+                continue
+            if name == 'itself':
+                failed += itself(args.kova.resolve(), work)
+                continue
+            if name == 'orders':
+                orders(lanes, args.kova.resolve(), seed, n or 40, args.only, work)
+                failed += lanes.failed
+                continue
+            chosen = make(args.kova.resolve(), seed=seed, n=n, only=args.only, work=work, jobs=args.jobs, ways=ways)
             if args.only and name == 'written':
                 chosen = [p for p in chosen if picked(p, args.only)]
             lanes.mode(name, chosen, None if args.only else least)

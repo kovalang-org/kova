@@ -793,7 +793,7 @@ def build_pairs(root):
 
 
 REUSE = ROOT / 'tools/incremental/reuse.py'
-REUSE_QUICK = ('written', 'programs=4', '--seed=1')
+REUSE_QUICK = ('written', 'questions', 'programs=4', 'planted=18', 'aimed=18', 'varied=8', '--seed=1')
 
 
 def reuse_lanes(*, long=False):
@@ -803,7 +803,7 @@ def reuse_lanes(*, long=False):
     import reuse
     if not reuse.USED_BY:
         return []
-    modes = [(mode,) for mode in ('programs=150', 'random=180', 'commits=3', 'cases')] if long else [REUSE_QUICK]
+    modes = [(mode,) for mode in ('programs=150', 'random=180', 'planted=180', 'aimed=180', 'deep=150', 'commits=3', 'cases', 'arriving', 'varied=9999', 'itself')] if long else [REUSE_QUICK]
     return [('reuse-' + args[0].partition('=')[0], REUSE, args, {}, 'reuse: passed') for args in modes]
 
 
