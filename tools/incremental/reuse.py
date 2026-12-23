@@ -524,6 +524,24 @@ def unread():
     return Program('unread', files, [Edit(what, edited(files, change)) for what, change in texts], must_build=False)
 
 
+def callers():
+    """An error in a body that an earlier check left unread, whose fix is looked for in the calls of every other body."""
+    low = 'src/low.kova'
+    files = {
+        'kova.toml': 'name = "callers"\nversion = "0.1.0"\n',
+        low: 'import std\n\nfn helper(n: i64) i64 {\n    return n\n}\n',
+        # A message in `first` looks through this file while it is open, one in `zone` once it is closed, for `other`.
+        'src/mid.kova': 'import std\n\nfn first(io: std::Io) i64 {\n    if io.timed_out() {\n        return 0\n    }\n    return helper(1)\n}\n\n'
+        'fn plain() i64 {\n    return helper(2)\n}\n\nfn other() i64 {\n    return zone() + plain()\n}\n',
+        # The text of a string with an escape isn't in the source as it stands.
+        'src/zed.kova': 'fn quoted() String {\n    return "a \\"b\\" ${helper(3)}"\n}\n\nfn zone() i64 {\n    return helper(4)\n}\n',
+        'src/main.kova': 'import std\nimport std::stdout\n\nfn main(io: std::Io) !std::IoError {\n'
+        '    try stdout::print("${first(io)} ${other()} ${quoted()}\\n", io)\n}\n'}
+    texts = [(f'a function called from bodies left unread takes `{word}`', [(low, 'n: i64)', f'n: i64, {word}: std::{word.title()})')])
+             for word in ('io', 'cpu')]
+    return Program('callers', files, [Edit(what, edited(files, change)) for what, change in texts], must_build=True)
+
+
 def endless():
     """Instances without end, blamed on the function that a body that stays the same has a say in."""
     def layer(name, other):
@@ -594,6 +612,7 @@ def written(kova, **_):
     yield passes()
     yield endless()
     yield unread()
+    yield callers()
     yield refused()
     yield unreached()
     yield sized()
