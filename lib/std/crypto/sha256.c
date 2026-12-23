@@ -26,7 +26,6 @@
 #endif
 
 #define sha256_init Hacl_Hash_SHA2_sha256_init
-#define sha256_last Hacl_Hash_SHA2_sha256_update_last
 #define sha256_finish Hacl_Hash_SHA2_sha256_finish
 
 // The `n` bytes at `in`, whole blocks, in the CPU's SHA-256 instructions where it has them.
@@ -43,6 +42,17 @@ static void sha256_blocks(uint32_t n, uint8_t *in, uint32_t *st) {
     }
 #endif
     Hacl_Hash_SHA2_sha256_update_nblocks(n, in, st);
+}
+
+// The last `n` bytes at `in`, at most a block, of a message of `total`, padded as FIPS 180-4 says (5.1.1). HACL*'s
+// own always hashes these in C, which is most of what a short message costs.
+static void sha256_last(uint64_t total, uint32_t n, const uint8_t *in, uint32_t *st) {
+    uint8_t end[128] = {0};
+    uint32_t size = n < 56 ? 64 : 128;
+    memcpy(end, in, n);
+    end[n] = 0x80;
+    for (uint32_t i = 0; i < 8; i++) end[size - 1 - i] = (uint8_t)(total * 8 >> 8 * i);
+    sha256_blocks(size, end, st);
 }
 
 HASH(sha256, uint32_t, 8, 64)
@@ -75,4 +85,11 @@ static Hacl_Streaming_Types_error_code sha256_stream_update(Hacl_Streaming_MD_st
     return Hacl_Hash_SHA2_update_256(h, in, n);
 }
 
-STREAM(sha256, uint32_t, Hacl_Streaming_MD_state_32, sha256_stream_update, Hacl_Hash_SHA2_digest_256)
+static void sha256_stream_digest(Hacl_Streaming_MD_state_32 *h, uint8_t *out) {
+    uint32_t st[8];
+    memcpy(st, h->block_state, sizeof st);
+    sha256_last(h->total_len, h->total_len == 0 ? 0 : 1 + (h->total_len - 1) % 64, h->buf, st);
+    sha256_finish(st, out);
+}
+
+STREAM(sha256, uint32_t, Hacl_Streaming_MD_state_32, sha256_stream_update, sha256_stream_digest)
