@@ -1,0 +1,208 @@
+//! A condition lowered to branches, in development code: `if` and loop
+//! conditions, the operands of `!` there, and the left operands of `&&` and
+//! `||` choose where control goes, so no `bool` is made of them.
+
+import std
+import kova_compiler::ast
+import kova_compiler::checked
+
+// One way out of a branch whose target isn't known yet: the block twice,
+// plus one for its `no`. Edges with one target form a ring through the
+// targets they will get, so two rings join in constant time.
+pub struct Edge implements std::Equality {
+    index: u32,
+}
+
+// Where a lowered condition leaves: a ring of edges for each answer.
+pub struct Exits {
+    yes: Edge,
+    no: Edge,
+}
+
+// Whether the value of the expression at `site` only chooses between blocks:
+// the next frame branches on it, and nothing waits at its end, which both
+// ways would have to run. Every `&&` and `||` has a `Bypass` point, which
+// has nothing to run.
+fn (w: BodyLowering).only_tested(
+    m: checked::Module,
+    body: Lowered,
+    plan: BodyPlan,
+    site: checked::OccId,
+) bool {
+    if !plan.direct_conditions || w.frames.len() == 0 {
+        return false
+    }
+    let next: LowerFrame = w.frames.top()
+    let tested: bool
+    match next {
+        LowerFrame.IfTest, LowerFrame.LoopTest, LowerFrame.Not => tested = true
+        LowerFrame.Binary => tested = next.left == null && short_circuits(next.op)
+        LowerFrame.Logic => tested = next.done == null
+        _ => tested = false
+    }
+    if !tested {
+        return false
+    }
+    for row in m.bodies.fact_rows().points_at(body.facts, site) {
+        if row.point.role != checked::PointRole.Bypass {
+            return false
+        }
+    }
+    return true
+}
+
+fn short_circuits(op: ast::BinOp) bool {
+    return op == ast::BinOp.And || op == ast::BinOp.Or
+}
+
+// A condition's edges: those it has, or a branch on its `bool`, which ends
+// the current block.
+fn (w: mut BodyLowering)->exits(v: Repr) Exits!LowerFault {
+    match v {
+        Repr.Exits => return v.exits
+        _ => {}
+    }
+    let cond: ValueId = try v.lane()
+    let from: ?BlockId = w.graph.current
+    if from == null || w.graph.lane(cond) != Lane.Bool {
+        return LowerFault.BadFacts
+    }
+    let yes: u32 = from.index * 2
+    let no: u32 = yes + 1
+    w.graph->end(Term.Branch{ cond: cond, yes: BlockId{ index: yes }, no: BlockId{ index: no } })
+    return Exits{ yes: Edge{ index: yes }, no: Edge{ index: no } }
+}
+
+// What the edge names: the next of its ring, or its block once it has one.
+fn (g: Graph).edge_target(e: Edge) BlockId {
+    let term: ?Term = g.blocks[usize(e.index / 2)].term
+    if term != null {
+        match term {
+            Term.Branch => {
+                if e.index % 2 == 0 {
+                    return term.yes
+                }
+                return term.no
+            }
+            _ => {}
+        }
+    }
+    panic("a condition's edge leaves no branch")
+}
+
+fn (g: mut Graph)->set_edge_target(e: Edge, to: BlockId) {
+    let row: mut Basic = mut g.blocks[usize(e.index / 2)]
+    let term: ?Term = row.term
+    if term != null {
+        match term {
+            Term.Branch => {
+                if e.index % 2 == 0 {
+                    row.term = Term.Branch{ cond: term.cond, yes: to, no: term.no }
+                } else {
+                    row.term = Term.Branch{ cond: term.cond, yes: term.yes, no: to }
+                }
+                return
+            }
+            _ => {}
+        }
+    }
+    panic("a condition's edge leaves no branch")
+}
+
+// One ring of the edges of both.
+fn (g: mut Graph)->join_edges(a: Edge, b: Edge) Edge {
+    let after: BlockId = g.edge_target(a)
+    g->set_edge_target(a, g.edge_target(b))
+    g->set_edge_target(b, after)
+    return a
+}
+
+// Send every edge of the ring to a new block.
+fn (g: mut Graph)->land(ring: Edge) BlockId {
+    let to: BlockId = g->block([])
+    g->land_at(ring, to)
+    return to
+}
+
+fn (g: mut Graph)->land_at(ring: Edge, to: BlockId) {
+    var e: Edge = ring
+    for {
+        let next = Edge{ index: g.edge_target(e).index }
+        g->set_edge_target(e, to)
+        if next == ring {
+            return
+        }
+        e = next
+    }
+}
+
+// `&&` or `||` after its left operand: its right one runs on the edge that
+// needs it. The other edge waits if the result only chooses between blocks,
+// else it takes the answer to `done`.
+fn (w: mut BodyLowering)->logic_right(
+    m: checked::Module,
+    body: Lowered,
+    plan: BodyPlan,
+    site: checked::OccId,
+    op: ast::BinOp,
+    right: checked::ExprId,
+    v: Repr,
+) !LowerFault {
+    let left: Exits = try w->exits(v)
+    let all: bool = op == ast::BinOp.And
+    let more: Edge
+    let short: Edge
+    if all {
+        more = left.yes
+        short = left.no
+    } else {
+        more = left.no
+        short = left.yes
+    }
+    let next: BlockId = w.graph->land(more)
+    let done: ?BlockId
+    if w.only_tested(m, body, plan, site) {
+        done = null
+    } else {
+        let skip: BlockId = w.graph->land(short)
+        let join: BlockId = w.graph->block([Lane.Bool])
+        w.graph->begin(skip)
+        // A constant, so the tested `bool` isn't stored to cross the branch.
+        let answer: ValueId
+        if plan.direct_conditions {
+            answer = w.graph->constant(Lane.Bool, u64(!all))
+        } else {
+            answer = try v.lane()
+        }
+        w->jump_with(join, answer)
+        done = join
+    }
+    w.graph->begin(next)
+    w.frames->push(LowerFrame.Logic{ occurrence: site, all: all, short: short, done: done })
+    w.frames->push(LowerFrame.Expr{ expr: right, place: false })
+}
+
+// After its right operand: the edges of both, or their `bool`.
+fn (w: mut BodyLowering)->logic_end(
+    all: bool,
+    short: Edge,
+    done: ?BlockId,
+    v: Repr,
+) Repr!LowerFault {
+    if done != null {
+        let lane: ValueId = try v.lane()
+        if w.graph.lane(lane) != Lane.Bool {
+            return LowerFault.BadFacts
+        }
+        w->jump_with(done, lane)
+        w.graph->begin(done)
+        return Repr.Lane{ value: ValueId{ index: w.graph.basic(done).params.start } }
+    }
+    var right: Exits = try w->exits(v)
+    if all {
+        right.no = w.graph->join_edges(short, right.no)
+    } else {
+        right.yes = w.graph->join_edges(short, right.yes)
+    }
+    return Repr.Exits{ exits: right }
+}

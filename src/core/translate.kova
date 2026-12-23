@@ -53,6 +53,8 @@ pub struct BodyPlan {
     pub raw_access_lines: bool = false,
     // A `match` on integers may dispatch through a switch.
     pub literal_switches: bool = false,
+    // Conditions branch without making a `bool` (`conditions.kova`).
+    pub direct_conditions: bool = false,
     // Simplify reads unchanged inputs in place: a read-only formal's
     // argument home is recorded with its extent.
     pub input_views: bool = false,
@@ -515,11 +517,18 @@ enum LowerFrame {
         literal: ?checked::Text,
         literal_on_right: bool,
     },
-    // `&&` or `||` waiting for its right operand, evaluated only on the
-    // edge that needs it; `done` joins both edges.
+    // `&&` or `||` waiting for its right operand (`conditions.kova`): `all`
+    // for `&&`, `short` the edges that skip the operand, `done` where both
+    // ways bring their `bool`, or null if a branch is all the result is for.
     Logic {
         occurrence: checked::OccId,
-        done: BlockId,
+        all: bool,
+        short: Edge,
+        done: ?BlockId,
+    },
+    // `!` of a condition.
+    Not {
+        occurrence: checked::OccId,
     },
     Unary {
         occurrence: checked::OccId,
@@ -1484,6 +1493,10 @@ fn (w: mut BodyLowering)->resume(
             return try w->finish_expression(m, body, mut cursor, site, plan, out)
         }
         LowerFrame.Binary => {
+            if short_circuits(frame.op) {
+                try w->logic_right(m, body, plan, frame.occurrence, frame.op, frame.right, v)
+                return null
+            }
             let lane: ValueId = try v.lane()
             let left: ?ValueId = frame.left
             if left != null {
@@ -1496,25 +1509,6 @@ fn (w: mut BodyLowering)->resume(
                     plan,
                     Repr.Lane{ value: out },
                 )
-            }
-            if frame.op == ast::BinOp.And || frame.op == ast::BinOp.Or {
-                if w.graph.lane(lane) != Lane.Bool {
-                    return LowerFault.BadFacts
-                }
-                let more: BlockId = w.graph->block([])
-                let short: BlockId = w.graph->block([])
-                let done: BlockId = w.graph->block([Lane.Bool])
-                if frame.op == ast::BinOp.And {
-                    w.graph->end(Term.Branch{ cond: lane, yes: more, no: short })
-                } else {
-                    w.graph->end(Term.Branch{ cond: lane, yes: short, no: more })
-                }
-                w.graph->begin(short)
-                w->jump_with(done, lane)
-                w.graph->begin(more)
-                w.frames->push(LowerFrame.Logic{ occurrence: frame.occurrence, done: done })
-                w.frames->push(LowerFrame.Expr{ expr: frame.right, place: false })
-                return null
             }
             w.frames->push(
                 LowerFrame.Binary{
@@ -1601,21 +1595,13 @@ fn (w: mut BodyLowering)->resume(
             )
         }
         LowerFrame.Logic => {
-            let lane: ValueId = try v.lane()
-            if w.graph.lane(lane) != Lane.Bool {
-                return LowerFault.BadFacts
-            }
-            w->jump_with(frame.done, lane)
-            w.graph->begin(frame.done)
-            let joined = ValueId{ index: w.graph.basic(frame.done).params.start }
-            return try w->finish_expression(
-                m,
-                body,
-                mut cursor,
-                frame.occurrence,
-                plan,
-                Repr.Lane{ value: joined },
-            )
+            let out: Repr = try w->logic_end(frame.all, frame.short, frame.done, v)
+            return try w->finish_expression(m, body, mut cursor, frame.occurrence, plan, out)
+        }
+        LowerFrame.Not => {
+            let exits: Exits = try w->exits(v)
+            let out = Repr.Exits{ exits: Exits{ yes: exits.no, no: exits.yes } }
+            return try w->finish_expression(m, body, mut cursor, frame.occurrence, plan, out)
         }
         LowerFrame.Unary => {
             let out: ValueId = try w->unary(b, frame.op, try v.lane(), frame.lane)
@@ -1758,13 +1744,9 @@ fn (w: mut BodyLowering)->resume(
         }
         LowerFrame.IfTest => try w->if_test(m, mut cursor, frame.chain, v)
         LowerFrame.LoopTest => {
-            let cond: ValueId = try v.lane()
-            if w.graph.lane(cond) != Lane.Bool {
-                return LowerFault.BadFacts
-            }
-            let pass: BlockId = w.graph->block([])
-            w.graph->end(Term.Branch{ cond: cond, yes: pass, no: frame.done })
-            w.graph->begin(pass)
+            let exits: Exits = try w->exits(v)
+            w.graph->begin(w.graph->land(exits.yes))
+            w.graph->land_at(exits.no, frame.done)
         }
         LowerFrame.RangeBounds => try w->range_bounds(m, body, mut cursor, frame, v, plan)
         LowerFrame.MatchSubject => try w->match_subject(m, body, frame.site, frame.state, v, plan)
@@ -2487,6 +2469,11 @@ fn (w: mut BodyLowering)->expression(
             return null
         }
         checked::ExprKind.Not => {
+            if w.only_tested(m, body, plan, at) {
+                w.frames->push(LowerFrame.Not{ occurrence: at })
+                w.frames->push(LowerFrame.Expr{ expr: node.kind.operand, place: false })
+                return null
+            }
             w->unary_turn(at, Unary.Not, lane, node.kind.operand)
             return null
         }
@@ -2575,6 +2562,7 @@ fn (w: mut BodyLowering)->finish_expression(
         match w.frames.top() {
             LowerFrame.Binary,
             LowerFrame.Logic,
+            LowerFrame.Not,
             LowerFrame.Unary,
             LowerFrame.IfTest,
             LowerFrame.LoopTest,
