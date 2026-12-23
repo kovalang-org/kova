@@ -2,6 +2,7 @@
 //! reserved before their children; hash helpers follow the child demands.
 
 import std
+import kova_compiler::cells
 import kova_compiler::checked
 
 enum KeyOp implements std::Equality {
@@ -39,9 +40,17 @@ struct KeyRecipe {
 // A layout failure ends body planning, but not dependency discovery. The
 // two traversals remember different sets of types for the same image.
 struct RecipeIndex<K: std::Hash & std::Equality, V> {
-    ops: Map<K, V> = Map<K, V>.new(),
-    discovered: Set<K> = Set<K>.new(),
+    ops: cells::Keyed<K, V>,
+    discovered: cells::Keyed<K, bool>,
     unresolved: List<RecipeEdgeGap> = List<RecipeEdgeGap>.new(),
+}
+
+fn RecipeIndex<K, V>.new(asks: cells::Question, named: cells::Question) RecipeIndex<K, V> {
+    return RecipeIndex<K, V>{
+        ops: cells::Keyed<K, V>.new(asks),
+        discovered: cells::Keyed<K, bool>.new(named),
+        ..
+    }
 }
 
 struct RecipeEdgeGap {
@@ -56,8 +65,15 @@ fn (book: mut RecipeIndex<K, V>)->clear() {
 }
 
 struct KeyPlans {
-    known: RecipeIndex<KeyId, KeyPlan> = RecipeIndex<KeyId, KeyPlan>{ .. },
-    recipes: List<KeyRecipe> = List<KeyRecipe>.new(),
+    known: RecipeIndex<KeyId, KeyPlan>,
+    recipes: cells::Grown<KeyRecipe>,
+}
+
+fn KeyPlans.new() KeyPlans {
+    return KeyPlans{
+        known: RecipeIndex<KeyId, KeyPlan>.new(cells::Question.KeyOf, cells::Question.KeyNamed),
+        recipes: cells::Grown<KeyRecipe>.new(cells::Question.KeyRecipe, 0),
+    }
 }
 
 enum KeyFrame {
@@ -98,6 +114,13 @@ fn (p: mut Plan)->intern_key(m: checked::Module, op: KeyOp, type: checked::Type)
     if known != null {
         return known
     }
+    let answer: cells::Working = cells::Working.begin()
+    let made: KeyPlan = try p->work_key(m, op, type)
+    answer.kept()
+    return made
+}
+
+fn (p: mut Plan)->work_key(m: checked::Module, op: KeyOp, type: checked::Type) KeyPlan!PlanFault {
     let image: ?checked::Image = m.image
     if image == null {
         return p.bad()
@@ -110,7 +133,7 @@ fn (p: mut Plan)->intern_key(m: checked::Module, op: KeyOp, type: checked::Type)
         match frame {
             KeyFrame.Enter => {
                 let current: ?u32 = parent
-                if current != null && !p.recipe_walk.nodes[usize(current)].valid {
+                if current != null && !p.recipe_walk.nodes.at(current).valid {
                     continue
                 }
                 let input: checked::Type = frame.type
@@ -146,7 +169,7 @@ fn (p: mut Plan)->intern_key(m: checked::Module, op: KeyOp, type: checked::Type)
                 if current == null {
                     return p.bad()
                 }
-                if !p.recipe_walk.nodes[usize(current)].valid {
+                if !p.recipe_walk.nodes.at(current).valid {
                     try p->discover_key(m, op, frame.type, hashing)
                 } else if hashing != null {
                     if frame.tag {
@@ -160,7 +183,7 @@ fn (p: mut Plan)->intern_key(m: checked::Module, op: KeyOp, type: checked::Type)
             }
         }
     }
-    let result: ?KeyPlan = p.keys.known.ops.get(id)
+    let result: ?KeyPlan = p.keys.known.ops.get(op.key_id(type))
     if result == null {
         return p.bad()
     }
@@ -313,8 +336,8 @@ fn (p: mut Plan)->key_operation(
     var name: String = "${operation}."
     try p.spell_type(m, mut name, type)
     let node: u32 = p.recipe_walk->reserve()
-    let index = u32(p.keys.recipes.len())
-    p.keys.recipes->push(KeyRecipe{ node: node, type: type, op: op, name: own name })
+    let index: u32 = p.keys.recipes.next()
+    p.keys.recipes->add(KeyRecipe{ node: node, type: type, op: op, name: own name })
     work->push(KeyFrame.Finish{ type: type, parent: parent, tag: tag, mix: mix })
     work[children_start..]->reverse()
     return KeyPlan.Generated{ index: index, node: node }
@@ -355,7 +378,7 @@ fn (p: Plan).key_admits(
         KeyPlan.Direct => return try p.value_layout(m, operand) != null
         KeyPlan.Written => return try p.read_argument_covered(m, key.formal, operand, home)
         KeyPlan.Generated => {
-            if !p.recipe_walk.nodes[usize(key.node)].valid {
+            if !p.recipe_walk.nodes.at(key.node).valid {
                 return false
             }
         }
@@ -372,10 +395,10 @@ fn (p: mut Plan)->discover_key(
     hashes: ?checked::Hashing,
 ) !PlanFault {
     let id: KeyId = op.key_id(ty)
-    if p.keys.known.discovered.contains(id) {
+    if p.keys.known.discovered.get(id) != null {
         return
     }
-    p.keys.known.discovered->add(id)
+    p.keys.known.discovered->put(id, true)
     if op == KeyOp.Hash {
         if hashes == null {
             var entry: String = ""

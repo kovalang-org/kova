@@ -1,6 +1,7 @@
 //! Discover the bodies a clone needs. A written hook is an ordinary entry;
 //! otherwise each owning aggregate gets a generated recipe, before its parts.
 
+import kova_compiler::cells
 import kova_compiler::checked
 
 enum ClonePlan {
@@ -16,8 +17,18 @@ enum ClonePlan {
 }
 
 struct ClonePlans {
-    known: RecipeIndex<u64, ClonePlan> = RecipeIndex<u64, ClonePlan>{ .. },
-    recipes: List<CloneRecipe> = List<CloneRecipe>.new(),
+    known: RecipeIndex<u64, ClonePlan>,
+    recipes: cells::Grown<CloneRecipe>,
+}
+
+fn ClonePlans.new() ClonePlans {
+    return ClonePlans{
+        known: RecipeIndex<u64, ClonePlan>.new(
+            cells::Question.ClonePlan,
+            cells::Question.CloneNamed,
+        ),
+        recipes: cells::Grown<CloneRecipe>.new(cells::Question.CloneRecipe, 0),
+    }
 }
 
 struct CloneRecipe {
@@ -54,6 +65,13 @@ fn (p: mut Plan)->intern_clone(m: checked::Module, type: checked::Type) ClonePla
     if found != null {
         return found
     }
+    let answer: cells::Working = cells::Working.begin()
+    let made: ClonePlan = try p->work_clone(m, type)
+    answer.kept()
+    return made
+}
+
+fn (p: mut Plan)->work_clone(m: checked::Module, type: checked::Type) ClonePlan!PlanFault {
     var work = List<CloneFrame>.new()
     work->push(CloneFrame.Enter{ type: type })
     var parent: ?u32 = null
@@ -61,7 +79,7 @@ fn (p: mut Plan)->intern_clone(m: checked::Module, type: checked::Type) ClonePla
         match frame {
             CloneFrame.Enter => {
                 let current: ?u32 = parent
-                if current != null && !p.recipe_walk.nodes[usize(current)].valid {
+                if current != null && !p.recipe_walk.nodes.at(current).valid {
                     continue
                 }
                 let existing: ?ClonePlan = p.clones.known.ops.get(frame.type.word())
@@ -92,7 +110,7 @@ fn (p: mut Plan)->intern_clone(m: checked::Module, type: checked::Type) ClonePla
                 if current == null {
                     return p.bad()
                 }
-                if !p.recipe_walk.nodes[usize(current)].valid {
+                if !p.recipe_walk.nodes.at(current).valid {
                     try p->discover_clone(m, frame.type)
                 }
                 parent = frame.parent
@@ -154,8 +172,8 @@ fn (p: mut Plan)->clone_type(
     var name: String = "t"
     try p.spell_type(m, mut name, type)
     let node: u32 = p.recipe_walk->reserve()
-    let index = u32(p.clones.recipes.len())
-    p.clones.recipes->push(CloneRecipe{ type: type, node: node, name: own name })
+    let index: u32 = p.clones.recipes.next()
+    p.clones.recipes->add(CloneRecipe{ type: type, node: node, name: own name })
     work->push(CloneFrame.Finish{ type: type, parent: parent })
     if list_item != null {
         work->push(CloneFrame.Enter{ type: list_item })
@@ -247,7 +265,7 @@ fn (p: Plan).clone_admits(
         ClonePlan.Written => return try p.read_argument_covered(m, op.formal, source, home)
         ClonePlan.Missing => return false
         ClonePlan.Generated => {
-            return p.recipe_walk.nodes[usize(op.node)].valid && try p.installs(m, dest, source)
+            return p.recipe_walk.nodes.at(op.node).valid && try p.installs(m, dest, source)
         }
         ClonePlan.Storage => return try p.installs(m, dest, source)
     }
@@ -255,26 +273,26 @@ fn (p: Plan).clone_admits(
 
 fn (walk: mut RecipeWalk)->missing_child(parent: ?u32) {
     if parent != null {
-        walk.nodes[usize(parent)].valid = false
+        walk.nodes->change(parent).valid = false
     }
 }
 
 pub fn (p: Plan).clone_base() u32 {
-    return p.key_base() + u32(p.keys.recipes.len())
+    return p.key_base() + p.keys.recipes.next()
 }
 
 pub fn (p: Plan).clone_count() usize {
-    return p.clones.recipes.len()
+    return usize(p.clones.recipes.next())
 }
 
 fn (p: mut Plan)->discover_clone(m: checked::Module, ty: checked::Type) !PlanFault {
     if ty == checked::STRING || !try p.needs_drop(m, checked::ValueType{ source: ty, .. }) {
         return
     }
-    if p.clones.known.discovered.contains(ty.word()) {
+    if p.clones.known.discovered.get(ty.word()) != null {
         return
     }
-    p.clones.known.discovered->add(ty.word())
+    p.clones.known.discovered->put(ty.word(), true)
     if ty.is_optional() {
         return try p->discover_clone(m, ty.item())
     }

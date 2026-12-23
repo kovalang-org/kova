@@ -2,6 +2,7 @@
 //! in checked occurrence order. The layout uses only sealed checked facts.
 
 import std
+import kova_compiler::cells
 import kova_compiler::checked
 
 pub const TASK_SCOPE: String = "core task"
@@ -9,13 +10,26 @@ pub const PASS_SCOPE: String = "core continuation"
 const TASK_CALLBACKS: [4]String = ["run", "discard", "drop", "publish"]
 
 struct PlanTasks {
-    records: List<PlannedTask> = List<PlannedTask>.new(),
-    arguments: List<PlanTaskArgument> = List<PlanTaskArgument>.new(),
-    bindings: List<PlanTaskBinding> = List<PlanTaskBinding>.new(),
-    slots: List<u32> = List<u32>.new(),
+    records: cells::Grown<PlannedTask>,
+    arguments: cells::Pieces<PlanTaskArgument>,
+    bindings: cells::Pieces<PlanTaskBinding>,
+    slots: cells::Pieces<u32>,
     // Interface receivers of a spawn's call held as a detached copy, which
     // the next pass may reuse: each record keeps a copy of its own.
-    detached: List<TaskSite> = List<TaskSite>.new(),
+    detached: cells::Keyed<LexicalSite, bool>,
+    // The record a spawn stands for.
+    of: cells::Keyed<LexicalSite, u32>,
+}
+
+fn PlanTasks.new() PlanTasks {
+    return PlanTasks{
+        records: cells::Grown<PlannedTask>.new(cells::Question.Task, 0),
+        arguments: cells::Pieces<PlanTaskArgument>.new(),
+        bindings: cells::Pieces<PlanTaskBinding>.new(),
+        slots: cells::Pieces<u32>.new(),
+        detached: cells::Keyed<LexicalSite, bool>.new(cells::Question.TaskDetached),
+        of: cells::Keyed<LexicalSite, u32>.new(cells::Question.TaskOf),
+    }
 }
 
 fn (t: mut PlanTasks)->clear() {
@@ -24,21 +38,7 @@ fn (t: mut PlanTasks)->clear() {
     t.bindings->clear()
     t.slots->clear()
     t.detached->clear()
-}
-
-struct TaskSite implements std::Equality {
-    function: u32,
-    lexical: ?u32,
-    site: checked::OccId,
-}
-
-fn task_detached(sites: []TaskSite, site: TaskSite) bool {
-    for row in sites {
-        if row == site {
-            return true
-        }
-    }
-    return false
+    t.of->clear()
 }
 
 // An extra copy of a borrowed item or a detached interface receiver.
@@ -239,7 +239,7 @@ fn (p: mut Plan)->plan_task(
 ) !PlanFault {
     let b: checked::Bodies = m.bodies
     let rows: checked::FactRows = b.fact_rows()
-    if task.call.through != null || task.call.func >= function_count(m) {
+    if task.call.through != null || task.call.func >= m.first_test_slot() {
         return p.unhandled(PlanForm.Task)
     }
     let worker: checked::Function = try p.function_row(m, task.call.func)
@@ -286,7 +286,7 @@ fn (p: mut Plan)->plan_task(
     if captures.len() != usize(n + task.slots.count) {
         return p.unhandled(PlanForm.Task)
     }
-    let args = Run<PlanTaskArgument>{ start: u32(p.tasks.arguments.len()), count: n }
+    let args = Run<PlanTaskArgument>{ start: p.tasks.arguments.next(), count: n }
     for k in 0..<n {
         let formal: checked::ValueType = binding_type(
             rows,
@@ -311,9 +311,9 @@ fn (p: mut Plan)->plan_task(
             boundary,
             mut layout,
         )
-        p.tasks.arguments->push(arg)
+        p.tasks.arguments->add(arg)
     }
-    let arguments: []PlanTaskArgument = p.tasks.arguments[usize(args.start)..<args.end()]
+    let arguments: []PlanTaskArgument = p.tasks.arguments.run(args.start, args.count)
     if !task_actions(rows, s.facts, site, arguments) {
         return p.unhandled(PlanForm.Task)
     }
@@ -338,7 +338,11 @@ fn (p: mut Plan)->plan_task(
         }
         publication = null
     }
-    p.tasks.records->push(
+    p.tasks.of->put(
+        LexicalSite{ function: s.function, parent: s.lexical, index: site.index },
+        p.tasks.records.next(),
+    )
+    p.tasks.records->add(
         PlannedTask{
             function: s.function,
             lexical: s.lexical,
@@ -528,8 +532,8 @@ fn (p: mut Plan)->task_value(
         return p.unhandled(PlanForm.Task)
     }
     let offset: u32 = layout->field(held.extent())
-    let site = TaskSite{ function: s.function, lexical: s.lexical, site: operand }
-    if task_detached(p.tasks.detached[0..], site) {
+    let site = LexicalSite{ function: s.function, parent: s.lexical, index: operand.index }
+    if p.tasks.detached.get(site) ?? false {
         let action: checked::CaptureAction = cap.action
         if (
             (action != checked::CaptureAction.Forward && action != checked::CaptureAction.Snapshot)
@@ -930,7 +934,7 @@ fn (p: mut Plan)->task_publication(
             _ => {}
         }
     }
-    let first = u32(p.tasks.bindings.len())
+    let first: u32 = p.tasks.bindings.next()
     for k, save in used {
         if !save {
             continue
@@ -939,9 +943,9 @@ fn (p: mut Plan)->task_publication(
         let parts: u32 = tracked_at(rows, s.template, checked::PlaceId{ index: binding }).len
         // Cell, owner home, live flag, and one flag per tracked part.
         let offset: u32 = layout->field(checked::Layout{ size: 8 * (3 + u64(parts)), align: 8 })
-        p.tasks.bindings->push(PlanTaskBinding{ binding: binding, offset: offset, parts: parts })
+        p.tasks.bindings->add(PlanTaskBinding{ binding: binding, offset: offset, parts: parts })
     }
-    let slots = Run<u32>{ start: u32(p.tasks.slots.len()), count: u32(captures.len()) }
+    let slots = Run<u32>{ start: p.tasks.slots.next(), count: u32(captures.len()) }
     for k, entry in captures {
         let cap: checked::Capture = rows.capture(s.facts, entry)
         match cap.role {
@@ -960,12 +964,12 @@ fn (p: mut Plan)->task_publication(
         if cap.action != checked::CaptureAction.Snapshot || held == null || held.lane_of() == null {
             return p.unhandled(PlanForm.Task)
         }
-        p.tasks.slots->push(layout->field(held.extent()))
+        p.tasks.slots->add(layout->field(held.extent()))
     }
     return PlanTaskPublication{
         site: site,
         write: write,
-        bindings: Run<PlanTaskBinding>{ start: first, count: u32(p.tasks.bindings.len()) - first },
+        bindings: Run<PlanTaskBinding>{ start: first, count: p.tasks.bindings.next() - first },
         slots: slots,
     }
 }
@@ -1110,17 +1114,17 @@ const TASK_ROLES: [4]TaskCallback = [
 ]
 
 pub fn (p: Plan).task_count() u32 {
-    return u32(p.tasks.records.len())
+    return p.tasks.records.next()
+}
+
+// The function record `index` is spawned in.
+pub fn (p: Plan).task_function(index: u32) u32 {
+    return p.tasks.records.at(index).function
 }
 
 // The record a spawn at `site` of this body stands for.
 fn (p: Plan).task_at(function: u32, lexical: ?u32, site: checked::OccId) ?u32 {
-    for k, task in p.tasks.records {
-        if task.function == function && task.lexical == lexical && task.site == site {
-            return u32(k)
-        }
-    }
-    return null
+    return p.tasks.of.get(LexicalSite{ function: function, parent: lexical, index: site.index })
 }
 
 // Every record binds four outlines after the iterator passes, one per role,
@@ -1135,18 +1139,18 @@ pub fn (p: Plan).outline_count() u32 {
 }
 
 pub fn (p: Plan).pass_count() u32 {
-    return u32(p.outlines.len())
+    return p.outlines.next()
 }
 
 pub fn (p: Plan).pass_name(m: checked::Module, k: u32) String {
-    let outline: IteratorOutline = p.outlines[usize(k)]
+    let outline: IteratorOutline = p.outlines.at(k)
     var name: String = "${outline.pass.site.index}_"
     p.append_owner_spelling(m, outline.function, outline.lexical, mut name)
     return name
 }
 
 pub fn (p: Plan).task_name(m: checked::Module, index: u32, role: TaskCallback) String {
-    let task: PlannedTask = p.tasks.records[usize(index)]
+    let task: PlannedTask = p.tasks.records.at(index)
     var owner_name: String = ""
     p.append_owner_spelling(m, task.function, task.lexical, mut owner_name)
     return "${task.site.index}.${TASK_CALLBACKS[usize(role.index())]}.${owner_name}"
@@ -1154,11 +1158,11 @@ pub fn (p: Plan).task_name(m: checked::Module, index: u32, role: TaskCallback) S
 
 // Whether the runtime calls `role` for record `index`.
 pub fn (p: Plan).task_callback(m: checked::Module, index: u32, role: TaskCallback) bool!PlanFault {
-    let task: PlannedTask = p.tasks.records[usize(index)]
+    let task: PlannedTask = p.tasks.records.at(index)
     match role {
         TaskCallback.Run => return true
         TaskCallback.Discard => {
-            for arg in p.tasks.arguments[usize(task.arguments.start)..<task.arguments.end()] {
+            for arg in p.tasks.arguments.run(task.arguments.start, task.arguments.count) {
                 if arg.discard {
                     return true
                 }

@@ -11,6 +11,7 @@
 //! `List` of itself leads back to a job already reserved.
 
 import std
+import kova_compiler::cells
 import kova_compiler::checked
 
 pub const CLEANUP_SCOPE: String = "core cleanup"
@@ -107,16 +108,28 @@ struct InternFrame {
 
 // The image's cleanup recipes.
 pub struct DropBook {
-    full: Map<DropKey, u32> = Map<DropKey, u32>.new(),
-    jobs: List<DropJob> = List<DropJob>.new(),
-    steps: List<DropStep> = List<DropStep>.new(),
-    parts: List<DropPart> = List<DropPart>.new(),
-    arms: List<Run<DropPart>> = List<Run<DropPart>>.new(),
+    full: cells::Keyed<DropKey, u32>,
+    jobs: cells::Grown<DropJob>,
+    steps: cells::Grown<DropStep>,
+    parts: cells::Pieces<DropPart>,
+    arms: cells::Pieces<Run<DropPart>>,
     search: u32 = 0,
     open: List<InternFrame> = List<InternFrame>.new(),
     marks: List<u32> = List<u32>.new(),
     // Types whose cleanup discovery already enumerated.
-    discovered: Map<DropKey, bool> = Map<DropKey, bool>.new(),
+    discovered: cells::Keyed<DropKey, bool>,
+}
+
+pub fn DropBook.new() DropBook {
+    return DropBook{
+        full: cells::Keyed<DropKey, u32>.new(cells::Question.DropOf),
+        jobs: cells::Grown<DropJob>.new(cells::Question.DropJob, 0),
+        steps: cells::Grown<DropStep>.new(cells::Question.DropStep, 0),
+        parts: cells::Pieces<DropPart>.new(),
+        arms: cells::Pieces<Run<DropPart>>.new(),
+        discovered: cells::Keyed<DropKey, bool>.new(cells::Question.DropNamed),
+        ..
+    }
 }
 
 pub fn (b: mut DropBook)->clear() {
@@ -132,15 +145,15 @@ pub fn (b: mut DropBook)->clear() {
 }
 
 pub fn (b: DropBook).step_rows() []DropStep in b {
-    return b.steps[0..]
+    return b.steps.every()[0..]
 }
 
 pub fn (b: DropBook).part_run(r: Run<DropPart>) []DropPart in b {
-    return b.parts[usize(r.start)..<r.end()]
+    return b.parts.run(r.start, r.count)
 }
 
 pub fn (b: DropBook).arm_run(r: Run<Run<DropPart>>) []Run<DropPart> in b {
-    return b.arms[usize(r.start)..<r.end()]
+    return b.arms.run(r.start, r.count)
 }
 
 // The job of `ty`, once planned.
@@ -151,10 +164,10 @@ pub fn (b: DropBook).job_of(ty: checked::ValueType) ?u32 {
 // Whether the image has cleanup entries: the runner, the push and the
 // steps.
 pub fn (b: DropBook).entry_count() usize {
-    if b.jobs.len() == 0 {
+    if usize(b.jobs.next()) == 0 {
         return 0
     }
-    return 2 + b.steps.len()
+    return 2 + usize(b.steps.next())
 }
 
 // The cleanup step of a value, relative to the start of the step run.
@@ -163,7 +176,7 @@ pub fn (b: DropBook).value_step(source: checked::Type) ?u32 {
     if job == null {
         return null
     }
-    return b.jobs[usize(job)].step
+    return b.jobs.at(job).step
 }
 
 // Ordinal of the runner; its push and steps follow in book order.
@@ -171,7 +184,7 @@ pub fn (p: Plan).cleanup_runner() ?u32 {
     if p.cleanup.entry_count() == 0 {
         return null
     }
-    return u32(p.entries.len())
+    return p.entries.next()
 }
 
 // A use site's cleanup of `ty`: planned, with every job it reaches; false
@@ -197,16 +210,16 @@ fn (p: mut Plan)->valid_drop(key: u32) bool {
     p.cleanup.marks->push(key)
     for p.cleanup.marks.len() != 0 {
         let k = usize(p.cleanup.marks->pop() ?? 0)
-        if p.cleanup.jobs[k].visited == search {
+        if p.cleanup.jobs.at(u32(k)).visited == search {
             continue
         }
-        p.cleanup.jobs[k].visited = search
-        let j: DropJob = p.cleanup.jobs[k]
+        p.cleanup.jobs->change(u32(k)).visited = search
+        let j: DropJob = p.cleanup.jobs.at(u32(k))
         if j.form == DropForm.Gap {
             return false
         }
         for i in j.parts.start..<u32(j.parts.end()) {
-            let child: ?u32 = p.cleanup.parts[usize(i)].child
+            let child: ?u32 = p.cleanup.parts.at(i).child
             if child != null {
                 p.cleanup.marks->push(child)
             }
@@ -225,12 +238,13 @@ fn (p: mut Plan)->intern_drop(m: checked::Module, ty: checked::ValueType) ?u32!P
     if known != null {
         return known
     }
+    let answer: cells::Working = cells::Working.begin()
     let base: usize = p.cleanup.open.len()
     let key: u32 = try p->open_job(m, ty)
     for p.cleanup.open.len() > base {
         let top: usize = p.cleanup.open.len() - 1
         let frame: InternFrame = p.cleanup.open[top]
-        let job: DropJob = p.cleanup.jobs[usize(frame.key)]
+        let job: DropJob = p.cleanup.jobs.at(frame.key)
         if frame.next == job.parts.count {
             try p->close_job(m, frame.key)
             p.cleanup.open->keep_first(top)
@@ -238,37 +252,38 @@ fn (p: mut Plan)->intern_drop(m: checked::Module, ty: checked::ValueType) ?u32!P
         }
         p.cleanup.open[top].next = frame.next + 1
         let at = usize(job.parts.start + frame.next)
-        let part: DropPart = p.cleanup.parts[at]
+        let part: DropPart = p.cleanup.parts.at(u32(at))
         if !try p.needs_drop(m, part.ty) {
             continue
         }
         let child: ?u32 = p.cleanup.full.get(drop_key(part.ty))
         if child != null {
-            p.cleanup.parts[at].child = child
+            p.cleanup.parts->change(u32(at)).child = child
             continue
         }
-        p.cleanup.parts[at].child = try p->open_job(m, part.ty)
+        p.cleanup.parts->change(u32(at)).child = try p->open_job(m, part.ty)
     }
+    answer.kept()
     return key
 }
 
 // Reserve `ty`'s job and step, and lay out the parts its recipe interns,
 // before any of them: a box or a `List` of itself leads back here.
 fn (p: mut Plan)->open_job(m: checked::Module, ty: checked::ValueType) u32!PlanFault {
-    if p.cleanup.steps.len() == 0 {
+    if usize(p.cleanup.steps.next()) == 0 {
         try p->add_step(m, "release", null, DropStepBody.Release)
         try p->add_step(m, "leave_std", null, DropStepBody.LeaveStd)
     }
-    let key = u32(p.cleanup.jobs.len())
+    let key: u32 = p.cleanup.jobs.next()
     p.cleanup.full->put(drop_key(ty), key)
     let step: u32 = try p->add_step(m, "drop", ty, DropStepBody.Drop{ key: key })
-    p.cleanup.jobs->push(DropJob{ ty: ty, step: step, .. })
-    let start = u32(p.cleanup.parts.len())
+    p.cleanup.jobs->add(DropJob{ ty: ty, step: step, .. })
+    let start: u32 = p.cleanup.parts.next()
     let form: DropForm = try p->drop_recipe(m, ty, key)
-    p.cleanup.jobs[usize(key)].form = form
-    p.cleanup.jobs[usize(key)].parts = Run<DropPart>{
+    p.cleanup.jobs->change(key).form = form
+    p.cleanup.jobs->change(key).parts = Run<DropPart>{
         start: start,
-        count: u32(p.cleanup.parts.len()) - start,
+        count: p.cleanup.parts.next() - start,
     }
     p.cleanup.open->push(InternFrame{ key: key, next: 0 })
     return key
@@ -277,9 +292,9 @@ fn (p: mut Plan)->open_job(m: checked::Module, ty: checked::ValueType) u32!PlanF
 // Every part of `key` is interned: a job whose work only reads its boxes
 // gets the step that frees the box holding it.
 fn (p: mut Plan)->close_job(m: checked::Module, key: u32) !PlanFault {
-    let ty: checked::ValueType = p.cleanup.jobs[usize(key)].ty
+    let ty: checked::ValueType = p.cleanup.jobs.at(key).ty
     if p.cleanup.detaches(key) {
-        p.cleanup.jobs[usize(key)].boxed = try p->add_step(
+        p.cleanup.jobs->change(key).boxed = try p->add_step(
             m,
             "boxed",
             ty,
@@ -291,11 +306,11 @@ fn (p: mut Plan)->close_job(m: checked::Module, key: u32) !PlanFault {
 // A record or enum whose every part is a box: its work reads the boxes'
 // addresses and needs no more of its own storage.
 pub fn (b: DropBook).detaches(key: u32) bool {
-    let j: DropJob = b.jobs[usize(key)]
+    let j: DropJob = b.jobs.at(key)
     if j.cleanup != null || (j.form != DropForm.Record && j.form != DropForm.Variants) {
         return false
     }
-    for part in b.parts[usize(j.parts.start)..<j.parts.end()] {
+    for part in b.parts.run(j.parts.start, j.parts.count) {
         if !part.boxed {
             return false
         }
@@ -309,8 +324,8 @@ fn (p: mut Plan)->add_step(
     ty: ?checked::ValueType,
     body: DropStepBody,
 ) u32!PlanFault {
-    let at = u32(p.cleanup.steps.len())
-    p.cleanup.steps->push(DropStep{ name: try p.drop_name(m, role, ty), body: body })
+    let at: u32 = p.cleanup.steps.next()
+    p.cleanup.steps->add(DropStep{ name: try p.drop_name(m, role, ty), body: body })
     return at
 }
 
@@ -431,23 +446,23 @@ fn (p: mut Plan)->drop_recipe(
             return DropForm.Gap
         }
         p->request(cleanup)
-        p.cleanup.jobs[usize(key)].cleanup = cleanup
+        p.cleanup.jobs->change(key).cleanup = cleanup
     }
     let variants: ?checked::Run<checked::Variant> = decl.variants
     if variants != null {
         var arms = List<Run<DropPart>>.new()
         for k, arm in m.variant_run(variants) {
-            let start = u32(p.cleanup.parts.len())
+            let start: u32 = p.cleanup.parts.next()
             if !try p->drop_fields(m, arm.fields, u32(k), null) {
                 return DropForm.Gap
             }
-            arms->push(Run<DropPart>{ start: start, count: u32(p.cleanup.parts.len()) - start })
+            arms->push(Run<DropPart>{ start: start, count: p.cleanup.parts.next() - start })
         }
-        let first = u32(p.cleanup.arms.len())
-        p.cleanup.arms->append(own arms)
-        p.cleanup.jobs[usize(key)].arms = Run<Run<DropPart>>{
+        let first: u32 = p.cleanup.arms.next()
+        p.cleanup.arms->add_run(own arms)
+        p.cleanup.jobs->change(key).arms = Run<Run<DropPart>>{
             start: first,
-            count: u32(p.cleanup.arms.len()) - first,
+            count: p.cleanup.arms.next() - first,
         }
         return DropForm.Variants
     }
@@ -501,7 +516,7 @@ fn (p: mut Plan)->drop_fields(
 }
 
 fn (p: mut Plan)->drop_part(part: DropPart) {
-    p.cleanup.parts->push(part)
+    p.cleanup.parts->add(part)
 }
 
 // A record, enum or array held in a home of its own.
@@ -552,7 +567,7 @@ fn (p: Plan).needs_drop(m: checked::Module, ty: checked::ValueType) bool!PlanFau
     let named: ?u32 = t.named_index()
     match mode {
         checked::Mode.Value => {
-            if named != null && (try p.type_row(m, named)).slice != null {
+            if named != null && (try p.type_slot(m, named)).slice {
                 return false
             }
             return try p.owns(m, t)
@@ -584,7 +599,7 @@ fn (p: Plan).owns(m: checked::Module, t: checked::Type) bool!PlanFault {
     if named == null {
         return false
     }
-    return (try p.type_row(m, named)).needs_drop
+    return m.type_needs_drop(try p.type_slot(m, named))
 }
 
 // A `List` as its cleanup reads it: the type of its items.

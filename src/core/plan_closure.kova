@@ -3,6 +3,7 @@
 //! body at the use that requests it, before continuing the enclosing walk.
 
 import std
+import kova_compiler::cells
 import kova_compiler::checked
 
 struct LexicalSite implements std::Equality, std::Hash {
@@ -45,16 +46,30 @@ fn (p: CallablePlan).result_home() ?checked::ValueType {
 }
 
 struct ClosurePlans {
-    rows: List<PlannedClosure> = List<PlannedClosure>.new(),
-    admitted: List<u32> = List<u32>.new(),
+    rows: cells::Grown<PlannedClosure>,
+    admitted: cells::Pieces<u32>,
     recipe_count: usize = 0,
-    lexical: Map<LexicalSite, u32> = Map<LexicalSite, u32>.new(),
-    dynamic: Map<u64, u32> = Map<u64, u32>.new(),
-    named: Map<NamedSite, NamedAddress> = Map<NamedSite, NamedAddress>.new(),
-    thunks: Set<NamedTarget> = Set<NamedTarget>.new(),
+    lexical: cells::Keyed<LexicalSite, u32>,
+    dynamic: cells::Numbered<u32>,
+    named: cells::Keyed<NamedSite, NamedAddress>,
+    thunks: cells::Keyed<NamedTarget, bool>,
     adapters: Set<NamedTarget> = Set<NamedTarget>.new(),
-    prototypes: Map<u64, CallablePlan> = Map<u64, CallablePlan>.new(),
-    formals: List<checked::ValueType> = List<checked::ValueType>.new(),
+    prototypes: cells::Numbered<CallablePlan>,
+    formals: cells::Pieces<checked::ValueType>,
+}
+
+fn ClosurePlans.new() ClosurePlans {
+    return ClosurePlans{
+        rows: cells::Grown<PlannedClosure>.new(cells::Question.Closure, 0),
+        admitted: cells::Pieces<u32>.new(),
+        lexical: cells::Keyed<LexicalSite, u32>.new(cells::Question.ClosureOf),
+        dynamic: cells::Numbered<u32>.new(cells::Question.DynamicClosure),
+        named: cells::Keyed<NamedSite, NamedAddress>.new(cells::Question.NamedAddressOf),
+        thunks: cells::Keyed<NamedTarget, bool>.new(cells::Question.NamedThunk),
+        prototypes: cells::Numbered<CallablePlan>.new(cells::Question.Callable),
+        formals: cells::Pieces<checked::ValueType>.new(),
+        ..
+    }
 }
 
 fn (book: mut ClosurePlans)->clear() {
@@ -89,9 +104,11 @@ fn (p: mut Plan)->callable(m: checked::Module, source: checked::Type) ?CallableP
     if key != null {
         return key
     }
+    let answer: cells::Working = cells::Working.begin()
     let plan: ?CallablePlan = try p->callable_shape(m, source)
+    answer.kept()
     if plan != null {
-        p.closures.prototypes->put(source.word(), plan)
+        p.closures.prototypes->add(source.word(), plan)
     }
     return plan
 }
@@ -114,7 +131,7 @@ fn (p: mut Plan)->callable_shape(
         return null
     }
     let start = u32(p.shapes.lanes.len())
-    let first = u32(p.closures.formals.len())
+    let first: u32 = p.closures.formals.next()
     if layout.is_home() {
         p.shapes.lanes->push(Lane.Ptr)
     }
@@ -123,10 +140,10 @@ fn (p: mut Plan)->callable_shape(
         let ty: checked::ValueType = try p.callable_formal(m, param)
         if !try p->append_formal(m, ty) {
             p.shapes.lanes->keep_first(usize(start))
-            p.closures.formals->keep_first(usize(first))
+            p.closures.formals->withdraw(first)
             return null
         }
-        p.closures.formals->push(ty)
+        p.closures.formals->add(ty)
     }
     let out: ?Lane
     if layout.is_home() {
@@ -258,7 +275,7 @@ fn (p: Plan).lexical_fits(m: checked::Module, s: Scanned, proto: CallablePlan) b
             s.facts,
             checked::BindingId{ index: formals.start + k },
         )
-        if try p.offered_formal(m, ty, p.closures.formals[usize(proto.formals.start + k)]) == null {
+        if try p.offered_formal(m, ty, p.closures.formals.at(proto.formals.start + k)) == null {
             return false
         }
     }
@@ -272,7 +289,7 @@ fn (p: Plan).append_owner_spelling(
     out: mut String,
 ) {
     if lexical != null {
-        out->append(p.closures.rows[usize(lexical)].name)
+        out->append(p.closures.rows.at(lexical).name)
     } else {
         out->append(String.over(p.identity(m, function)))
     }
@@ -309,12 +326,12 @@ fn (p: mut Plan)->lexical_entry(
     let path: String
     var admitted: bool = proto != null && try p.lexical_fits(m, child, proto)
     if parent != null {
-        let outer: ?LexicalClosure = p.closures.rows[usize(parent)].lexical
+        let outer: ?LexicalClosure = p.closures.rows.at(parent).lexical
         if outer == null {
             return p.bad()
         }
         path = "${outer.path}:${index}"
-        admitted = admitted && p.closures.rows[usize(parent)].shape != null
+        admitted = admitted && p.closures.rows.at(parent).shape != null
     } else {
         path = "${String.over(p.identity(m, s.function))}:${index}"
     }
@@ -331,7 +348,7 @@ fn (p: mut Plan)->lexical_entry(
         shape = null
     }
     p->note_closure_recipe("closure:${path}")
-    let entry = u32(p.closures.rows.len())
+    let entry: u32 = p.closures.rows.next()
     p.closures->add(
         PlannedClosure{
             name: own name,
@@ -459,8 +476,8 @@ fn (p: mut Plan)->intern_dynamic(
     if known != null {
         return known
     }
-    let entry = u32(p.closures.rows.len())
-    p.closures.dynamic->put(source.word(), entry)
+    let entry: u32 = p.closures.rows.next()
+    p.closures.dynamic->add(source.word(), entry)
     var key: String = ""
     try p.key_type(m, mut key, source)
     p->note_closure_recipe("dynamic callback:${key}")
@@ -474,9 +491,7 @@ fn (p: mut Plan)->intern_dynamic(
 
 // Slot of a lexical closure's written owner (adapters have none).
 pub fn (p: Plan).closure_owner(ordinal: u32) ?u32 {
-    let lexical: ?LexicalClosure = (
-        p.closures.rows[usize(p.closures.admitted[usize(ordinal)])].lexical
-    )
+    let lexical: ?LexicalClosure = p.closures.rows.at(p.closures.admitted.at(ordinal)).lexical
     if lexical == null {
         return null
     }
@@ -499,10 +514,10 @@ pub fn (p: Plan).closure_key(m: checked::Module, ordinal: u32) ?String {
     }
     var key: String = String.over(m.text(root.text)).clone()
     var chain = List<u32>.new()
-    var entry: ?u32 = p.closures.admitted[usize(ordinal)]
+    var entry: ?u32 = p.closures.admitted.at(ordinal)
     for entry != null {
         chain->push(entry)
-        let lexical: ?LexicalClosure = p.closures.rows[usize(entry)].lexical
+        let lexical: ?LexicalClosure = p.closures.rows.at(entry).lexical
         if lexical == null {
             return null
         }
@@ -512,7 +527,7 @@ pub fn (p: Plan).closure_key(m: checked::Module, ordinal: u32) ?String {
     for chain.len() != 0 {
         let n: u32 = chain[chain.len() - 1]
         chain->pop()
-        let lexical: ?LexicalClosure = p.closures.rows[usize(n)].lexical
+        let lexical: ?LexicalClosure = p.closures.rows.at(n).lexical
         if lexical == null {
             return null
         }

@@ -5,14 +5,19 @@
 //! allocation from one pass to the next, freeing it where the loop ends or
 //! a `return` leaves it.
 
+import kova_compiler::cells
 import kova_compiler::checked
 
-// An interpolation `site` that the scratch of `loop` serves.
-pub struct LoopTextRow {
-    pub function: u32,
-    pub lexical: ?u32,
-    pub loop: checked::OccId,
-    pub site: checked::OccId,
+// An interpolation that a loop's scratch serves, and the row of the loop's next one.
+struct LoopTextRow {
+    site: checked::OccId,
+    next: ?u32 = null,
+}
+
+// A loop's rows, in the order their interpolations finish.
+struct LoopTextRun {
+    first: u32,
+    last: u32,
 }
 
 // A `.bytes()` the scan has met in the body being scanned.
@@ -22,10 +27,10 @@ struct TextBytes {
     site: checked::OccId,
 }
 
-// The scan's position for loop text, and the rows it found, in the order
-// their interpolations finish.
+// The scan's position for loop text, and the rows it found.
 struct LoopTexts {
-    rows: List<LoopTextRow> = List<LoopTextRow>.new(),
+    of: cells::Keyed<LexicalSite, LoopTextRun>,
+    rows: cells::Pieces<LoopTextRow>,
     // The innermost loop whose parts the scan is in, and the innermost
     // direct call in it whose operands it is in.
     loop: ?checked::OccId = null,
@@ -33,7 +38,16 @@ struct LoopTexts {
     bytes: List<TextBytes> = List<TextBytes>.new(),
 }
 
+fn LoopTexts.new() LoopTexts {
+    return LoopTexts{
+        of: cells::Keyed<LexicalSite, LoopTextRun>.new(cells::Question.LoopTextOf),
+        rows: cells::Pieces<LoopTextRow>.new(),
+        ..
+    }
+}
+
 fn (t: mut LoopTexts)->clear() {
+    t.of->clear()
     t.rows->clear()
     t.loop = null
     t.call = null
@@ -45,8 +59,25 @@ fn (t: mut LoopTexts)->restore(loop: ?checked::OccId, call: ?checked::OccId) {
     t.call = call
 }
 
-pub fn (p: Plan).loop_text_rows() []LoopTextRow in p {
-    return p.loop_text.rows[0..]
+fn (t: LoopTexts).first(loop: LexicalSite) ?u32 {
+    let run: ?LoopTextRun = t.of.get(loop)
+    if run == null {
+        return null
+    }
+    return run.first
+}
+
+// Books `text` as served by the scratch of the loop at `loop`.
+fn (t: mut LoopTexts)->book(loop: LexicalSite, text: checked::OccId) {
+    let row: u32 = t.rows->add(LoopTextRow{ site: text, .. })
+    let run: ?LoopTextRun = t.of.get(loop)
+    if run == null {
+        t.of->put(loop, LoopTextRun{ first: row, last: row })
+        return
+    }
+    let first: u32 = run.first
+    t.rows->change(run.last).next = row
+    t.of->put(loop, LoopTextRun{ first: first, last: row })
 }
 
 // Enter parts scanned under `loop` and `call`; a frame restores the old
@@ -82,7 +113,7 @@ fn (p: mut Plan)->text_call(
     id: checked::OccId,
 ) !PlanFault {
     let loop: ?checked::OccId = p.loop_text.loop
-    var direct: bool = loop != null && call.through == null && call.func < function_count(m)
+    var direct: bool = loop != null && call.through == null && call.func < m.first_test_slot()
     if direct {
         let f: checked::Function = try p.function_row(m, call.func)
         direct = !f.iterator_
@@ -179,8 +210,9 @@ fn (p: mut Plan)->loop_text_site(
         ) {
             return
         }
-        p.loop_text.rows->push(
-            LoopTextRow{ function: s.function, lexical: s.lexical, loop: loop, site: id },
+        p.loop_text->book(
+            LexicalSite{ function: s.function, parent: s.lexical, index: loop.index },
+            id,
         )
         return
     }

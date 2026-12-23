@@ -20,9 +20,9 @@
 import std
 import kova_compiler::abi
 import kova_compiler::c_table
+import kova_compiler::cells
 import kova_compiler::checked
 import kova_compiler::std_assets
-import kova_compiler::work
 
 // What planning reads of the build: its tier and optimiser policy.
 pub struct PlanSettings {
@@ -66,10 +66,6 @@ pub struct PlanEntry {
     pub dispatch_slot: ?u32 = null,
     // A declared operator the development pipeline inlines.
     pub dev_operator: bool = false,
-    // Direct calls to it in the scanned bodies, one per call site.
-    pub calls: u32 = 0,
-    // Reached some other way too: a root, an address, a hook, a recipe.
-    pub referenced: bool = false,
     // Scanning it found no gap.
     pub covered: bool = true,
     pub refusal: ?PlanForm = null,
@@ -319,9 +315,16 @@ pub struct Plan {
     // What startup passes `main`: its arguments, and the outside world.
     pub root_args: ?checked::ValueType = null,
     pub root_io: ?checked::ValueType = null,
-    entries: List<PlanEntry> = List<PlanEntry>.new(),
+    entries: cells::Grown<PlanEntry>,
     // Entry ordinal by function slot.
-    index: Map<u32, u32> = Map<u32, u32>.new(),
+    index: cells::Numbered<u32>,
+    // How many entries are functions' own. Those after them hand C calls off.
+    requested: usize = 0,
+    // By entry ordinal, its direct calls in the scanned bodies, one per call site, and whether
+    // it was reached some other way too: a root, an address, a hook, a recipe. Apart from the
+    // entry, as they follow from every body.
+    calls: cells::Grown<u32>,
+    referenced: cells::Grown<bool>,
     // Each scanned body's direct calls, as (caller, callee) entry ordinals.
     edges: List<[2]u32> = List<[2]u32>.new(),
     // Emission stops at the first frame that cannot be addressed.
@@ -331,56 +334,100 @@ pub struct Plan {
     pub shapes: Prototypes = Prototypes{ .. },
     // The entry whose body is being scanned.
     scanning: ?u32 = null,
-    // Row positions of the image's sparse std rows, by slot.
-    prefix_functions: Map<u32, u32> = Map<u32, u32>.new(),
-    prefix_types: Map<u32, u32> = Map<u32, u32>.new(),
     work: List<ScanFrame>,
     // The cleanup recipes the image's code needs.
-    pub cleanup: DropBook = DropBook{ .. },
-    partial_index: Map<PartialKey, Run<PartOp>> = Map<PartialKey, Run<PartOp>>.new(),
-    partial_ops: List<PartOp> = List<PartOp>.new(),
+    pub cleanup: DropBook,
+    partial_index: cells::Keyed<PartialKey, Run<PartOp>>,
+    partial_ops: cells::Pieces<PartOp>,
     // The display entries the image's code needs.
-    pub display: DisplayBook = DisplayBook{ .. },
+    pub display: DisplayBook,
     // Startup displays and cleans up the error `main` returns.
     pub root_error: bool = false,
     test_roots: bool = false,
     // Each test root's entry input, by ordinal.
-    test_inputs: List<TestInput> = List<TestInput>.new(),
+    test_inputs: cells::Grown<TestInput>,
     // Per open interpolation, whether a piece is a string's bytes.
     text_pieces: List<bool> = List<bool>.new(),
     // The operand the body's `return` being scanned gives back.
     output_input: ?checked::OccId = null,
     owning_items: ?checked::OccId = null,
     task_site: ?checked::OccId = null,
-    constants: PlanConstants = PlanConstants{ .. },
-    foreign: ForeignPlans = ForeignPlans{ .. },
+    constants: PlanConstants,
+    foreign: ForeignPlans,
     // Recipes discovery enumerated without planning them, in order.
     discovery: List<String> = List<String>.new(),
-    closures: ClosurePlans = ClosurePlans{ .. },
+    closures: ClosurePlans,
     // Core's extents of the image's named types (`plan_extents.kova`).
     extents: Extents,
-    outlines: List<IteratorOutline> = List<IteratorOutline>.new(),
-    witnesses: PlanWitnesses = PlanWitnesses{ .. },
-    tasks: PlanTasks = PlanTasks{ .. },
-    transport: TransportPlans = TransportPlans{ .. },
-    clones: ClonePlans = ClonePlans{ .. },
-    keys: KeyPlans = KeyPlans{ .. },
-    recipe_walk: RecipeWalk = RecipeWalk{ .. },
-    visits: List<RecipeVisit> = List<RecipeVisit>.new(),
-    runners: [4]bool = [false, false, false, false],
-    loop_text: LoopTexts = LoopTexts{ .. },
+    outlines: cells::Grown<IteratorOutline>,
+    // The pass outlined for a loop.
+    pass_of: cells::Keyed<LexicalSite, u32>,
+    witnesses: PlanWitnesses,
+    tasks: PlanTasks,
+    transport: TransportPlans,
+    clones: ClonePlans,
+    keys: KeyPlans,
+    recipe_walk: RecipeWalk,
+    visits: cells::Grown<RecipeVisit>,
+    // The visit of a runner's recipe, and the runners there are.
+    visit_of: cells::Numbered<u32>,
+    runners: cells::Numbered<bool>,
+    loop_text: LoopTexts,
 }
 
 pub fn Plan.new() Plan {
     return Plan{
+        entries: cells::Grown<PlanEntry>.new(cells::Question.Entry, 0),
+        index: cells::Numbered<u32>.new(cells::Question.EntryOf),
+        calls: cells::Grown<u32>.new(cells::Question.CalledOnce, 0),
+        referenced: cells::Grown<bool>.new(cells::Question.Referenced, 0),
         work: List<ScanFrame>.new(),
-        extents: Extents{ open: work::Work<ExtentFrame>.new(), .. },
+        cleanup: DropBook.new(),
+        partial_index: cells::Keyed<PartialKey, Run<PartOp>>.new(cells::Question.PartialOf),
+        partial_ops: cells::Pieces<PartOp>.new(),
+        display: DisplayBook.new(),
+        test_inputs: cells::Grown<TestInput>.new(cells::Question.TestInput, 0),
+        constants: PlanConstants.new(),
+        foreign: ForeignPlans.new(),
+        closures: ClosurePlans.new(),
+        extents: Extents.new(),
+        outlines: cells::Grown<IteratorOutline>.new(cells::Question.IteratorPass, 0),
+        pass_of: cells::Keyed<LexicalSite, u32>.new(cells::Question.PassOf),
+        witnesses: PlanWitnesses.new(),
+        tasks: PlanTasks.new(),
+        transport: TransportPlans.new(),
+        clones: ClonePlans.new(),
+        keys: KeyPlans.new(),
+        recipe_walk: RecipeWalk.new(),
+        visits: cells::Grown<RecipeVisit>.new(cells::Question.Visit, 0),
+        visit_of: cells::Numbered<u32>.new(cells::Question.VisitOf),
+        runners: cells::Numbered<bool>.new(cells::Question.Runner),
+        loop_text: LoopTexts.new(),
         ..
     }
 }
 
+// Entry `e` by itself.
+pub fn (p: Plan).entry(e: u32) PlanEntry in p {
+    return p.entries.at(e)
+}
+
+pub fn (p: Plan).entry_count() u32 {
+    return p.entries.next()
+}
+
+// Whether a direct call is all that reaches entry `e`.
+pub fn (p: Plan).only_called(e: u32) bool {
+    return !p.referenced.at(e)
+}
+
+// Whether it is one direct call.
+pub fn (p: Plan).called_once(e: u32) bool {
+    return p.only_called(e) && p.calls.at(e) == 1
+}
+
 pub fn (p: Plan).entry_rows() []PlanEntry in p {
-    return p.entries[0..]
+    return p.entries.every()[0..]
 }
 
 pub fn (p: Plan).edge_rows() [][2]u32 in p {
@@ -393,7 +440,7 @@ pub fn (p: Plan).gap_rows() []PlanGap in p {
 
 // The entry ordinal of a function the plan requested.
 pub fn (p: Plan).entry_of(function: u32) ?u32 {
-    return p.index.get(function)
+    return p.index.get(u64(function))
 }
 
 // Plan a program image: `main` is its one root.
@@ -443,7 +490,7 @@ fn (p: mut Plan)->begin_scan(m: checked::Module, settings: PlanSettings) checked
         return PlanFault.BadImage{ function: null }
     }
     for thunk in m.thunk_run(image.thunks) {
-        p.closures.thunks->add(NamedTarget{ function: thunk.func, source: thunk.type.word() })
+        p.closures.thunks->put(NamedTarget{ function: thunk.func, source: thunk.type.word() }, true)
     }
     return image
 }
@@ -606,6 +653,9 @@ fn (p: mut Plan)->reset(m: checked::Module, settings: PlanSettings) {
     p.roots->clear()
     p.entries->clear()
     p.index->clear()
+    p.requested = 0
+    p.calls->clear()
+    p.referenced->clear()
     p.edges->clear()
     p.gaps->clear()
     p.frame_entry = ""
@@ -619,6 +669,7 @@ fn (p: mut Plan)->reset(m: checked::Module, settings: PlanSettings) {
     p.test_roots = false
     p.discovery->clear()
     p.outlines->clear()
+    p.pass_of->clear()
     p.witnesses.tables->clear()
     p.witnesses.index->clear()
     p.witnesses.methods->clear()
@@ -635,18 +686,11 @@ fn (p: mut Plan)->reset(m: checked::Module, settings: PlanSettings) {
     p.keys.recipes->clear()
     p.recipe_walk->clear()
     p.visits->clear()
-    p.runners = [false, false, false, false]
+    p.visit_of->clear()
+    p.runners->clear()
     p.text_pieces->clear()
     p.loop_text->clear()
     p.output_input = null
-    p.prefix_functions->clear()
-    for i, row in m.prefix_function_rows() {
-        p.prefix_functions->put(row.slot, u32(i))
-    }
-    p.prefix_types->clear()
-    for i, row in m.prefix_type_rows() {
-        p.prefix_types->put(row.slot, u32(i))
-    }
     // Reuse the scan stack across bodies, not across images.
     p.work = List<ScanFrame>.new()
     p->realize_extents(m)
@@ -658,21 +702,23 @@ pub fn (p: Plan).function_row(m: checked::Module, slot: u32) checked::Function!P
     if image == null {
         return PlanFault.BadImage{ function: slot }
     }
-    if slot >= image.prefix_functions {
-        let at = usize(slot - image.prefix_functions)
-        if at >= m.function_rows().len() {
-            if p.is_test_body(m, slot) {
-                return test_function(m.test_rows()[at - m.function_rows().len()])
-            }
-            return PlanFault.BadImage{ function: slot }
+    let place: ?checked::FunctionPlace = m.function_place(slot)
+    if place != null {
+        if place.prefix {
+            return m.prefix_function_run(place.at)[0].function
         }
-        return m.function_rows()[at]
+        return m.function_run(place.at)[0]
     }
-    let row: ?u32 = p.prefix_functions.get(slot)
-    if row == null {
+    if slot < image.prefix_functions {
         return PlanFault.Unhandled{ form: PlanForm.PrefixFunction, function: slot }
     }
-    return m.prefix_function_rows()[usize(row)].function
+    if p.is_test_body(m, slot) {
+        let found: ?checked::Test = m.test_at(slot - m.first_test_slot())
+        if found != null {
+            return test_function(found)
+        }
+    }
+    return PlanFault.BadImage{ function: slot }
 }
 
 // The declaration of named type `index`: a local row, or a std row the
@@ -680,9 +726,9 @@ pub fn (p: Plan).function_row(m: checked::Module, slot: u32) checked::Function!P
 fn (p: Plan).type_row(m: checked::Module, index: u32) checked::TypeDecl!PlanFault {
     let slot: checked::TypeSlot = try p.type_slot(m, index)
     if slot.prefix {
-        return m.prefix_type_rows()[slot.at].row
+        return m.prefix_type_run(slot)[0].row
     }
-    return m.type_rows()[slot.at]
+    return m.type_run(slot)[0]
 }
 
 fn (p: Plan).type_slot(m: checked::Module, index: u32) checked::TypeSlot!PlanFault {
@@ -690,31 +736,14 @@ fn (p: Plan).type_slot(m: checked::Module, index: u32) checked::TypeSlot!PlanFau
     if image == null {
         return PlanFault.BadImage{ function: p.scanning_function() }
     }
-    if index >= image.prefix_types {
-        let at = usize(index - image.prefix_types)
-        if at >= m.type_rows().len() {
-            return PlanFault.BadImage{ function: p.scanning_function() }
-        }
-        return m.local_type_slot(at)
-    }
-    let row: ?u32 = p.prefix_types.get(index)
-    if row != null {
-        return m.prefix_type_slot(usize(row))
-    }
-    // A layout-only workspace has no image index.
     let slot: ?checked::TypeSlot = m.type_slot(index)
-    if slot == null {
-        return p.unhandled(PlanForm.PrefixType)
+    if slot != null {
+        return slot
     }
-    return slot
-}
-
-fn function_count(m: checked::Module) u32 {
-    let image: ?checked::Image = m.image
-    if image == null {
-        return 0
+    if index >= image.prefix_types {
+        return PlanFault.BadImage{ function: p.scanning_function() }
     }
-    return image.prefix_functions + u32(m.function_rows().len())
+    return p.unhandled(PlanForm.PrefixType)
 }
 
 fn (p: Plan).scanning_function() ?u32 {
@@ -722,7 +751,7 @@ fn (p: Plan).scanning_function() ?u32 {
     if at == null {
         return null
     }
-    return p.entries[usize(at)].function
+    return p.entries.at(at).function
 }
 
 fn (p: Plan).unhandled(form: PlanForm) PlanFault {
@@ -736,7 +765,7 @@ fn (p: Plan).bad() PlanFault {
 // Request `function`'s entry for a root, an address or a recipe.
 fn (p: mut Plan)->request(function: u32) {
     let e: u32 = p->request_entry(function)
-    p.entries[usize(e)].referenced = true
+    p.referenced->set(e, true)
 }
 
 // A direct call in the body being scanned.
@@ -747,30 +776,51 @@ fn (p: mut Plan)->request_call(function: u32) {
         return
     }
     let e: u32 = p->request_entry(function)
-    if p.entries[usize(e)].calls != u32.MAX {
-        p.entries[usize(e)].calls += 1
-    }
     p.edges->push([caller, e])
 }
 
 fn (p: mut Plan)->request_entry(function: u32) u32 {
-    let known: ?u32 = p.index.get(function)
+    let known: ?u32 = p.index.get(u64(function))
     if known != null {
         return known
     }
-    let e = u32(p.entries.len())
-    p.index->put(function, e)
+    let e: u32 = p.entries.next()
+    p.index->add(u64(function), e)
+    p.requested += 1
+    p.calls->add(0)
+    p.referenced->add(false)
     // Whether it is a declared operator is read when its body is planned:
     // a function without a row can't say yet.
-    p.entries->push(PlanEntry{ function: function, .. })
+    p.entries->add(PlanEntry{ function: function, .. })
     return e
 }
 
 // Plan each requested entry in request order, scanning its body; a scan
 // requests more.
 fn (p: mut Plan)->discover(m: checked::Module) !PlanFault {
+    try p->scan_entries(m)
+    p.scanning = null
+    for edge in p.edges {
+        p.calls->change(edge[1]).* += 1
+    }
+    // A cycle is usable only if every member and outgoing call is planned.
+    var changed: bool = p.partial_receipt
+    for changed {
+        changed = false
+        for edge in p.edges {
+            let caller = usize(edge[0])
+            if p.entries.at(u32(caller)).covered && !p.entries.at(edge[1]).covered {
+                p.entries->change(u32(caller)).covered = false
+                p.entries->change(u32(caller)).refusal = PlanForm.Callee
+                changed = true
+            }
+        }
+    }
+}
+
+fn (p: mut Plan)->scan_entries(m: checked::Module) !PlanFault {
     var i: usize = 0
-    for i < p.entries.len() {
+    for i < usize(p.entries.next()) {
         p.scanning = u32(i)
         let before: usize = p.gaps.len()
         let planned: !PlanFault = p->plan_entry(m, u32(i))
@@ -781,34 +831,20 @@ fn (p: mut Plan)->discover(m: checked::Module) !PlanFault {
                     if !p.partial_receipt {
                         return planned.error
                     }
-                    p.entries[i].refusal = planned.error.form
+                    p.entries->change(u32(i)).refusal = planned.error.form
                     p.text_pieces->clear()
                 }
             }
         }
-        p.entries[i].covered = before == p.gaps.len() && planned.error == null
+        p.entries->change(u32(i)).covered = before == p.gaps.len() && planned.error == null
         i += 1
-    }
-    p.scanning = null
-    // A cycle is usable only if every member and outgoing call is planned.
-    var changed: bool = p.partial_receipt
-    for changed {
-        changed = false
-        for edge in p.edges {
-            let caller = usize(edge[0])
-            if p.entries[caller].covered && !p.entries[usize(edge[1])].covered {
-                p.entries[caller].covered = false
-                p.entries[caller].refusal = PlanForm.Callee
-                changed = true
-            }
-        }
     }
 }
 
 fn (p: mut Plan)->plan_entry(m: checked::Module, e: u32) !PlanFault {
-    let slot: u32 = p.entries[usize(e)].function
+    let slot: u32 = p.entries.at(e).function
     let f: checked::Function = try p.function_row(m, slot)
-    p.entries[usize(e)].dev_operator = p.settings.dev_operators && f.declared_operator
+    p.entries->change(e).dev_operator = p.settings.dev_operators && f.declared_operator
     if f.runtime == checked::Runtime.Os && !f.generic {
         return try p->os_entry(m, e, f)
     }
@@ -847,7 +883,7 @@ fn (p: mut Plan)->plan_entry(m: checked::Module, e: u32) !PlanFault {
     if !try p->declared_entry(m, e, facts, template, ret, p.settings.transport) {
         p->gap_entry(slot, GapReason.EntrySignature)
     } else {
-        p.entries[usize(e)].code_signature = at
+        p.entries->change(e).code_signature = at
     }
     if f.reader_read != null && !try p.reader_shape(m, facts, template.signature, ret) {
         p->gap_entry(slot, GapReason.ReaderSignature)
@@ -936,7 +972,7 @@ fn (p: mut Plan)->declared_entry(
     ret: checked::Type,
     transported: bool,
 ) bool!PlanFault {
-    let function: u32 = p.entries[usize(e)].function
+    let function: u32 = p.entries.at(e).function
     let declared: PlanEntry = try p->written_prototype(
         m,
         function,
@@ -945,8 +981,8 @@ fn (p: mut Plan)->declared_entry(
         ret,
         transported,
     )
-    p.entries[usize(e)].result_home = declared.result_home
-    p.entries[usize(e)].shape = declared.shape
+    p.entries->change(e).result_home = declared.result_home
+    p.entries->change(e).shape = declared.shape
     return declared.shape != null
 }
 

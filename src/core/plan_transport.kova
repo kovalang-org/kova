@@ -2,6 +2,7 @@
 //! The logical shape still names the address; the binding names the shape
 //! with that address replaced by parameter or result lanes.
 
+import kova_compiler::cells
 import kova_compiler::checked
 
 const MAX_TRANSPORT_PAYLOAD: u64 = 16
@@ -39,13 +40,20 @@ struct PlannedTransport {
 }
 
 struct TransportPlans {
-    by_shape: Map<u32, PlannedTransport> = Map<u32, PlannedTransport>.new(),
-    homes: List<?TransportHome> = List<?TransportHome>.new(),
+    by_shape: cells::Numbered<PlannedTransport>,
+    homes: cells::Pieces<?TransportHome>,
+}
+
+fn TransportPlans.new() TransportPlans {
+    return TransportPlans{
+        by_shape: cells::Numbered<PlannedTransport>.new(cells::Question.TransportOf),
+        homes: cells::Pieces<?TransportHome>.new(),
+    }
 }
 
 // Whether a logical entry shape is rewritten before the pre-opt graph.
 pub fn (p: Plan).transports(shape: u32) bool {
-    return p.transport.by_shape.get(shape) != null
+    return p.transport.by_shape.get(u64(shape)) != null
 }
 
 fn (p: mut Plan)->plan_transport(
@@ -57,12 +65,12 @@ fn (p: mut Plan)->plan_transport(
     has_home: bool,
 ) !PlanFault {
     let rows: checked::FactRows = m.bodies.fact_rows()
-    let start = u32(p.transport.homes.len())
+    let start: u32 = p.transport.homes.next()
     let result_home: ?TransportHome
     if has_home {
         result_home = try p.transport_home(m, result)
         // The hidden result address is in the logical parameters too.
-        p.transport.homes->push(null)
+        p.transport.homes->add(null)
     } else {
         result_home = null
     }
@@ -77,21 +85,22 @@ fn (p: mut Plan)->plan_transport(
         }
         let ty = checked::ValueType{ source: formal.source, mode: formal.mode }
         if ty.mode == checked::Mode.Callback {
-            p.transport.homes->append([null, null])
+            p.transport.homes->add(null)
+            p.transport.homes->add(null)
             continue
         }
         let home: ?TransportHome = try p.transport_home(m, ty)
-        p.transport.homes->push(home)
+        p.transport.homes->add(home)
         any = any || home != null
     }
     if !any {
-        p.transport.homes->keep_first(usize(start))
+        p.transport.homes->withdraw(start)
         return
     }
-    let params = Run<?TransportHome>{ start: start, count: u32(p.transport.homes.len()) - start }
+    let params = Run<?TransportHome>{ start: start, count: p.transport.homes.next() - start }
     let physical: u32 = p->transport_shape(shape, result_home, params)
-    p.transport.by_shape->put(
-        shape,
+    p.transport.by_shape->add(
+        u64(shape),
         PlannedTransport{ result: result_home, params: params, physical: physical },
     )
 }
@@ -107,7 +116,7 @@ fn (p: mut Plan)->transport_shape(
         if k == 0 && result != null {
             continue
         }
-        let home: ?TransportHome = p.transport.homes[usize(params.start + k)]
+        let home: ?TransportHome = p.transport.homes.at(params.start + k)
         if home != null {
             for j in 0..<home.parts.count {
                 p.shapes.lanes->push(home.parts.leaves[j].lane)
@@ -429,7 +438,7 @@ pub fn (p: Plan).physical_result_home(entry: PlanEntry) bool {
     if !entry.result_home || shape == null {
         return false
     }
-    let rewrite: ?PlannedTransport = p.transport.by_shape.get(shape)
+    let rewrite: ?PlannedTransport = p.transport.by_shape.get(u64(shape))
     return rewrite == null || rewrite.result == null
 }
 
@@ -444,7 +453,7 @@ pub fn (p: Plan).code_lanes(m: checked::Module, entry: PlanEntry) List<ValueId> 
     let rows: checked::FactRows = m.bodies.fact_rows()
     let facts: checked::Facts = rows.facts(at)
     let sig: checked::Signature = rows.template(facts.template).signature
-    let rewrite: ?PlannedTransport = p.transport.by_shape.get(shape)
+    let rewrite: ?PlannedTransport = p.transport.by_shape.get(u64(shape))
     var logical: u32 = 0
     var physical: u32 = 0
     if entry.result_home {
@@ -474,7 +483,7 @@ pub fn (p: Plan).code_lanes(m: checked::Module, entry: PlanEntry) List<ValueId> 
             }
             var width: u32 = 1
             if rewrite != null {
-                let home: ?TransportHome = p.transport.homes[usize(rewrite.params.start + logical)]
+                let home: ?TransportHome = p.transport.homes.at(rewrite.params.start + logical)
                 if home != null {
                     width = u32(home.parts.count)
                 }

@@ -6,6 +6,7 @@
 //! one. Realised once per image, each type after the types its fields hold
 //! by value, on an explicit stack: the nesting comes from the program.
 
+import kova_compiler::cells
 import kova_compiler::checked
 import kova_compiler::work
 
@@ -37,11 +38,13 @@ enum ExtentFrame {
 
 // A dense image slot, shared by planning and the bodies lowered with it.
 struct LayoutId {
-    at: usize,
+    index: u32,
 }
 
 struct LayoutRow {
     known: ?Realized = null,
+    // Once it has an extent.
+    object: ?BoundObject = null,
     copies_view: bool,
 }
 
@@ -53,20 +56,25 @@ struct MemberOffset {
 }
 
 struct Extents {
-    members: List<MemberOffset> = List<MemberOffset>.new(),
-    first: u32 = 0,
-    local: List<LayoutRow> = List<LayoutRow>.new(),
+    members: cells::Grown<MemberOffset>,
+    local: cells::Grown<LayoutRow>,
     // Installed declarations and on-demand standalone queries are sparse.
-    sparse: Map<u32, Realized> = Map<u32, Realized>.new(),
+    sparse: cells::Numbered<Realized>,
     open: work::Work<ExtentFrame>,
 }
 
+fn Extents.new() Extents {
+    return Extents{
+        members: cells::Grown<MemberOffset>.new(cells::Question.MemberOffset, 0),
+        local: cells::Grown<LayoutRow>.new(cells::Question.Extent, 0),
+        sparse: cells::Numbered<Realized>.new(cells::Question.SparseExtent),
+        open: work::Work<ExtentFrame>.new(),
+    }
+}
+
 fn (e: Extents).layout_id(index: u32) ?LayoutId {
-    if index >= e.first {
-        let at = usize(index - e.first)
-        if at < e.local.len() {
-            return LayoutId{ at: at }
-        }
+    if index >= e.local.start() && index < e.local.next() {
+        return LayoutId{ index: index }
     }
     return null
 }
@@ -82,35 +90,34 @@ fn (e: Extents).object(id: ?LayoutId) ?BoundObject {
     if id == null {
         return null
     }
-    let known: ?Realized = e.local[id.at].known
-    if known != null {
-        match known {
-            Realized.Extent => {
-                return BoundObject{
-                    extent: Extent{ size: u32(known.size), alignment: u32(known.alignment) },
-                    copies_view: e.local[id.at].copies_view,
-                }
-            }
-            _ => {}
-        }
-    }
-    return null
+    return e.local.one(id.index)[0].object
 }
 
 fn (e: Extents).get(index: u32) ?Realized {
     let id: ?LayoutId = e.layout_id(index)
     if id != null {
-        return e.local[id.at].known
+        return e.local.at(id.index).known
     }
-    return e.sparse.get(index)
+    return e.sparse.get(u64(index))
 }
 
 fn (e: mut Extents)->put(index: u32, state: Realized) {
     let id: ?LayoutId = e.layout_id(index)
     if id != null {
-        e.local[id.at].known = state
+        let copies_view: bool = e.local.at(id.index).copies_view
+        let object: ?BoundObject
+        match state {
+            Realized.Extent => {
+                object = BoundObject{
+                    extent: Extent{ size: u32(state.size), alignment: u32(state.alignment) },
+                    copies_view: copies_view,
+                }
+            }
+            _ => object = null
+        }
+        e.local->set(id.index, LayoutRow{ known: state, object: object, copies_view: copies_view })
     } else {
-        e.sparse->put(index, state)
+        e.sparse->add(u64(index), state)
     }
 }
 
@@ -127,10 +134,9 @@ fn (p: mut Plan)->realize_extents(m: checked::Module) {
     if image == null {
         return
     }
-    p.extents.first = image.prefix_types
-    p.extents.local->reserve(m.type_rows().len())
+    p.extents.local = cells::Grown<LayoutRow>.new(cells::Question.Extent, image.prefix_types)
     for row in m.type_rows() {
-        p.extents.local->push(LayoutRow{ copies_view: row.copies_view, .. })
+        p.extents.local->add(LayoutRow{ copies_view: row.copies_view, .. })
     }
     for k in 0..<m.type_rows().len() {
         p->realize(m, image.prefix_types + u32(k))
@@ -280,11 +286,11 @@ fn (p: mut Plan)->fields_extent(m: checked::Module, fields: checked::Run<checked
             alignment = x.align
         }
         size = align_to(size, x.align)
-        let at = usize(fields.start) + i
-        for p.extents.members.len() <= at {
-            p.extents.members->push(MemberOffset{ .. })
+        let at: u32 = fields.start + u32(i)
+        for p.extents.members.next() <= at {
+            p.extents.members->add(MemberOffset{ .. })
         }
-        p.extents.members[at] = MemberOffset{ start: fields.start, offset: u32(size) }
+        p.extents.members->set(at, MemberOffset{ start: fields.start, offset: u32(size) })
         size += x.size
         if size > MAX_EXTENT {
             return Realized.None
@@ -353,18 +359,9 @@ fn (p: Plan).field_run(
     let slot: checked::TypeSlot = try p.type_slot(m, named)
     let fields: checked::Run<checked::Field>
     if arm == null {
-        if slot.prefix {
-            fields = m.prefix_type_rows()[slot.at].row.fields
-        } else {
-            fields = m.type_rows()[slot.at].fields
-        }
+        fields = m.type_fields(slot)
     } else {
-        let variants: ?checked::Run<checked::Variant>
-        if slot.prefix {
-            variants = m.prefix_type_rows()[slot.at].row.variants
-        } else {
-            variants = m.type_rows()[slot.at].variants
-        }
+        let variants: ?checked::Run<checked::Variant> = m.type_variants(slot)
         if variants == null || arm >= variants.count {
             return p.bad()
         }
@@ -396,12 +393,9 @@ fn (p: Plan).member_offset(
     index: u32,
 ) u32!PlanFault {
     let run: FieldRun = try p.field_run(m, ty, arm, index)
-    let at = usize(run.fields.start) + usize(index)
-    if at < p.extents.members.len() {
-        let member: MemberOffset = p.extents.members[at]
-        if member.start == run.fields.start {
-            return member.offset
-        }
+    let member: ?MemberOffset = p.extents.members.get(run.fields.start + index)
+    if member != null && member.start == run.fields.start {
+        return member.offset
     }
     // Standalone queries, foreign fields and incomplete layouts have no binding.
     let fields: []checked::Field = m.field_run(run.fields)

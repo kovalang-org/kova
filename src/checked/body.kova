@@ -11,6 +11,7 @@
 import std
 import std::mem
 import kova_compiler::ast
+import kova_compiler::cells
 
 pub struct Id<T> implements std::Equality {
     pub index: u32,
@@ -927,7 +928,8 @@ pub struct Bodies {
     stmts: List<Stmt> = List<Stmt>.new(),
     blocks: List<Block> = List<Block>.new(),
     locals: List<Local> = List<Local>.new(),
-    bodies: List<Body> = List<Body>.new(),
+    // A question each: the other columns are reached only by a number that stands in a body's row.
+    bodies: cells::Grown<Body>,
     locs: List<Loc> = List<Loc>.new(),
     arms: List<VariantArm> = List<VariantArm>.new(),
     items: List<ExprId> = List<ExprId>.new(),
@@ -952,7 +954,7 @@ pub struct Bodies {
 }
 
 pub fn Bodies.new() Bodies {
-    return Bodies{ .. }
+    return Bodies{ bodies: cells::Grown<Body>.new(cells::Question.CheckedBody, 0), .. }
 }
 
 // The current ends of the columns a job appends to, without starting one.
@@ -962,7 +964,7 @@ pub fn (b: Bodies).extent() BodyMark {
         stmts: u32(b.stmts.len()),
         blocks: u32(b.blocks.len()),
         locals: u32(b.locals.len()),
-        bodies: u32(b.bodies.len()),
+        bodies: b.bodies.next(),
         locs: u32(b.locs.len()),
         items: u32(b.items.len()),
         arms: u32(b.arms.len()),
@@ -1023,7 +1025,7 @@ pub fn (b: mut Bodies)->rollback(from: BodyMark) {
 // Discard a speculative suffix without closing the enclosing body job.
 // The caller restores replacements before discarding any appended rows.
 pub fn (b: mut Bodies)->rewind_to(from: BodyMark) {
-    rewind(mut b.bodies, from.bodies)
+    b.bodies->withdraw(from.bodies)
     rewind(mut b.exprs, from.exprs)
     rewind(mut b.stmts, from.stmts)
     rewind(mut b.blocks, from.blocks)
@@ -1110,15 +1112,16 @@ pub fn (b: Bodies).block(id: BlockId) Block in b {
 }
 
 pub fn (b: Bodies).body(id: BodyId) Body in b {
-    return b.bodies[usize(id.index)]
+    return b.bodies.at(id.index)
 }
 
 // The checked tree remains available even when a late demand cannot be
 // resolved to a body ready for lowering.
 pub fn (b: mut Bodies)->refuse_facts(id: BodyId, reason: String) {
     let text: Text = b->intern(reason)
-    b.bodies[usize(id.index)].facts = null
-    b.bodies[usize(id.index)].fact_gap = text
+    let row: mut Body = mut b.bodies->change(id.index)
+    row.facts = null
+    row.fact_gap = text
 }
 
 pub fn (b: Bodies).loc(id: LocId) Loc in b {
@@ -1287,7 +1290,7 @@ pub fn (b: mut Bodies)->add_local(row: Local) LocalId {
 }
 
 pub fn (b: Bodies).body_count() u32 {
-    return u32(b.bodies.len())
+    return b.bodies.next()
 }
 
 pub fn (b: Bodies).stmt_count() u32 {
@@ -1420,19 +1423,25 @@ pub fn (b: mut Bodies)->set_anon(at: u32, row: Anon) {
     b.anons[usize(at)] = row
 }
 
+fn (b: mut Bodies)->add_row(row: Body) BodyId {
+    let id = BodyId{ index: b.bodies.next() }
+    b.bodies->add(row)
+    return id
+}
+
 // Add a body outside a checker job (a recorded or replayed body).
 pub fn (b: mut Bodies)->add_body(row: Body) BodyId {
-    return add(mut b.bodies, row)
+    return b->add_row(row)
 }
 
 // The walk seals the root while its local state is live. Complete the same row
 // with the job's final metadata before publishing it.
 pub fn (b: mut Bodies)->publish_sealed(id: BodyId, row: Body) {
     let start: ?BodyMark = b.open
-    if start == null || id.index < start.bodies || usize(id.index) + 1 != b.bodies.len() {
+    if start == null || id.index < start.bodies || id.index + 1 != b.bodies.next() {
         panic("sealed root outside the current body job")
     }
-    b.bodies[usize(id.index)] = row
+    b.bodies->set(id.index, row)
     b.open = null
 }
 
@@ -1442,7 +1451,7 @@ pub fn (b: mut Bodies)->publish(row: Body) BodyId {
         panic("publish outside a checked-body job")
     }
     b.open = null
-    return add(mut b.bodies, row)
+    return b->add_row(row)
 }
 
 // Rows per column, for memory reports.
@@ -1452,7 +1461,7 @@ pub fn (b: Bodies).row_counts() [6]usize {
         b.stmts.len(),
         b.blocks.len(),
         b.locals.len(),
-        b.bodies.len(),
+        usize(b.bodies.next()),
         b.locs.len(),
     ]
 }

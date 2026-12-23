@@ -6,6 +6,7 @@
 //! `format`. Recipes in a cycle also get a visit entry for the shared walk.
 
 import std
+import kova_compiler::cells
 import kova_compiler::checked
 
 pub const DISPLAY_SCOPE: String = "core display"
@@ -84,14 +85,25 @@ struct DisplayFrame {
 
 // The image's display entries.
 pub struct DisplayBook {
-    index: Map<DisplayKey, u32> = Map<DisplayKey, u32>.new(),
-    entries: List<DisplayEntry> = List<DisplayEntry>.new(),
-    children: List<u32> = List<u32>.new(),
+    index: cells::Keyed<DisplayKey, u32>,
+    entries: cells::Grown<DisplayEntry>,
+    children: cells::Pieces<u32>,
     pending: List<Shown> = List<Shown>.new(),
     open: List<DisplayFrame> = List<DisplayFrame>.new(),
-    walk: RecipeWalk = RecipeWalk{ .. },
+    walk: RecipeWalk,
     // Types whose formatter discovery already enumerated.
-    discovered: Map<DisplayKey, bool> = Map<DisplayKey, bool>.new(),
+    discovered: cells::Keyed<DisplayKey, bool>,
+}
+
+pub fn DisplayBook.new() DisplayBook {
+    return DisplayBook{
+        index: cells::Keyed<DisplayKey, u32>.new(cells::Question.DisplayOf),
+        entries: cells::Grown<DisplayEntry>.new(cells::Question.Display, 0),
+        children: cells::Pieces<u32>.new(),
+        walk: RecipeWalk.new(),
+        discovered: cells::Keyed<DisplayKey, bool>.new(cells::Question.DisplayNamed),
+        ..
+    }
 }
 
 pub fn (b: mut DisplayBook)->clear() {
@@ -104,19 +116,26 @@ pub fn (b: mut DisplayBook)->clear() {
     b.discovered->clear()
 }
 
+pub fn (b: DisplayBook).entry(i: u32) DisplayEntry in b {
+    return b.entries.at(i)
+}
+
 pub fn (b: DisplayBook).entry_rows() []DisplayEntry in b {
-    return b.entries[0..]
+    return b.entries.every()[0..]
 }
 
 pub fn (b: DisplayBook).child_run(r: Run<u32>) []u32 in b {
-    return b.children[usize(r.start)..<r.end()]
+    return b.children.run(r.start, r.count)
 }
 
 // Display entries follow the written entries, cleanup, keys and clones.
 // Only a completed image plan can bind these calls to entry ordinals.
 pub fn (p: Plan).display_base() u32 {
     return u32(
-        p.entries.len() + p.cleanup.entry_count() + p.keys.recipes.len() + p.clones.recipes.len()
+        usize(p.entries.next())
+        + p.cleanup.entry_count()
+        + usize(p.keys.recipes.next())
+        + usize(p.clones.recipes.next())
     )
 }
 
@@ -151,7 +170,7 @@ fn (p: mut Plan)->intern_display(m: checked::Module, shown: Shown) u32!PlanFault
     for p.display.open.len() > base {
         let top: usize = p.display.open.len() - 1
         let frame: DisplayFrame = p.display.open[top]
-        let run: Run<u32> = p.display.entries[usize(frame.id)].children
+        let run: Run<u32> = p.display.entries.at(frame.id).children
         if frame.next == run.count {
             p.display.pending->keep_first(usize(frame.pending))
             p.display.open->keep_first(top)
@@ -163,7 +182,7 @@ fn (p: mut Plan)->intern_display(m: checked::Module, shown: Shown) u32!PlanFault
         if child == null {
             child = try p->open_display(m, part)
         }
-        p.display.children[usize(run.start + frame.next)] = child
+        p.display.children->set(run.start + frame.next, child)
         p.display.walk->link(frame.id, child)
     }
     return first
@@ -176,7 +195,7 @@ fn (p: mut Plan)->open_display(m: checked::Module, shown: Shown) u32!PlanFault {
     p.display.index->put(display_key(shown.ty, shown.literal), id)
     var name: String = "${display_style(shown.literal)}.${mode_name(shown.ty.mode)}."
     try p.spell_type(m, mut name, shown.ty.source)
-    p.display.entries->push(
+    p.display.entries->add(
         DisplayEntry{
             name: own name,
             ty: shown.ty,
@@ -189,13 +208,13 @@ fn (p: mut Plan)->open_display(m: checked::Module, shown: Shown) u32!PlanFault {
     let pending = u32(p.display.pending.len())
     let step: ?DisplayStep = try p->plan_display(m, shown)
     let count = u32(p.display.pending.len()) - pending
-    let start = u32(p.display.children.len())
+    let start: u32 = p.display.children.next()
     for _ in 0..<count {
-        p.display.children->push(0)
+        p.display.children->add(0)
     }
-    p.display.walk.nodes[usize(id)].valid = step != null
-    p.display.entries[usize(id)].step = own step
-    p.display.entries[usize(id)].children = Run<u32>{ start: start, count: count }
+    p.display.walk.nodes->change(id).valid = step != null
+    p.display.entries->change(id).step = own step
+    p.display.entries->change(id).children = Run<u32>{ start: start, count: count }
     p.display.open->push(DisplayFrame{ id: id, next: 0, pending: pending })
     return id
 }

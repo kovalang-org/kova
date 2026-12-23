@@ -5,6 +5,7 @@ import std
 import std::hex
 import std::mem
 import kova_compiler::c_table
+import kova_compiler::cells
 import kova_compiler::checked
 import kova_compiler::core
 import kova_compiler::image
@@ -126,7 +127,8 @@ struct ImageBuild {
     optimise: ?core::Config = null,
     demand: ReleaseDemand,
     collecting_operators: bool = false,
-    operators: Map<u32, opt::VariantId> = Map<u32, opt::VariantId>.new(),
+    // The graph of an operator that its callers inline.
+    operators: cells::Numbered<opt::VariantId>,
     operator_store: opt::Store,
     release_entries: u32 = 0,
     producers: Set<u32> = Set<u32>.new(),
@@ -194,7 +196,7 @@ pub fn (w: mut NativePipeline)->written_startup(
     }
     w.transported->clear()
     w.native->begin_image(false, settings)
-    let root: core::PlanEntry = w.plan.entry_rows()[0]
+    let root: core::PlanEntry = w.plan.entry(0)
     let f: checked::Function = planned_function(w.plan, m, root.function)
     let name: ?checked::Text = f.identity
     let shape: ?u32 = root.shape
@@ -268,7 +270,7 @@ pub fn (w: mut NativePipeline)->written(
     if pack != null && displays.len() != 0 {
         return NativeFault.Refused{ row: STARTUP, reason: "generated display with a written pack" }
     }
-    let count: u32 = u32(w.plan.entry_rows().len())
+    let count: u32 = w.plan.entry_count()
     w.native->bind_cleanups(w.plan)
     let targets: core::CallTargets = w.native->bind_private_targets(w.plan, m)
     for i, job in w.plan.checked_entries() {
@@ -287,7 +289,7 @@ pub fn (w: mut NativePipeline)->written(
     let roots: usize = result.out.rows.fragments().len()
     result.collecting_operators = true
     for row in 0..<count {
-        let job: core::PlanEntry = w.plan.entry_rows()[usize(row)]
+        let job: core::PlanEntry = w.plan.entry(row)
         if job.dev_operator {
             let f: checked::Function = planned_function(w.plan, m, job.function)
             try w->compile_private(m, settings, targets, row, job, f, pack, mut result)
@@ -332,7 +334,7 @@ pub fn (w: mut NativePipeline)->written(
         try w->compile_witness(m, settings, pack, k, mut result)
     }
     for row in 0..<count {
-        let job: core::PlanEntry = w.plan.entry_rows()[usize(row)]
+        let job: core::PlanEntry = w.plan.entry(row)
         if job.dev_operator {
             continue
         }
@@ -364,7 +366,7 @@ pub fn (w: mut NativePipeline)->written(
 
 fn (out: mut ImageBuild)->finish_operators(m: checked::Module, plan: core::Plan) {
     out.collecting_operators = false
-    if out.operators.len() != 0 {
+    if out.operators.any() {
         out.demand.layouts->include_operator_arrays(m, plan)
     }
 }
@@ -652,6 +654,7 @@ fn (settings: NativeSettings).new_image() ImageBuild {
         system_link: plan.system_link,
         library: plan.library,
         demand: ReleaseDemand.new(),
+        operators: cells::Numbered<opt::VariantId>.new(cells::Question.InlinedOperator),
         operator_store: opt::Store.new(0),
         ..
     }
@@ -790,7 +793,7 @@ fn (b: mut NativeBackend)->emit_startup(
         display_entry = plan.display_base() + display
     }
     let id: u32 = b.inputs->bind_written_startup()
-    let logical: ?u32 = plan.entry_rows()[0].shape
+    let logical: ?u32 = plan.entry(0).shape
     if logical == null {
         return NativeFault.Refused{ row: STARTUP, reason: "missing startup root shape" }
     }
@@ -934,7 +937,7 @@ fn (b: mut NativeBackend)->compile_verified(
                 b.inputs,
             )
             if kept != null {
-                out.operators->put(row, kept)
+                out.operators->add(u64(row), kept)
             }
             if out.demand.recorder != null && body != null {
                 out.demand.recorder->kept(out.operator_store, kept)

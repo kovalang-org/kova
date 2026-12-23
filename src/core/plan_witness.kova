@@ -1,16 +1,26 @@
 //! Image demands of a concrete receiver converted to an interface pair.
 
+import kova_compiler::cells
 import kova_compiler::checked
 
 const WITNESS_SCOPE: String = "core witness"
 const WITNESS_METHOD_SCOPE: String = "core witness method"
 
 struct PlanWitnesses {
-    index: Map<u32, u32> = Map<u32, u32>.new(),
-    tables: List<PlanWitnessTable> = List<PlanWitnessTable>.new(),
-    methods: List<?PlanWitnessMethod> = List<?PlanWitnessMethod>.new(),
+    index: cells::Numbered<u32>,
+    tables: cells::Grown<PlanWitnessTable>,
+    methods: cells::Grown<?PlanWitnessMethod>,
     // Discovery entries of tables, slots and dispatch entries, all emitted.
     recipes: usize = 0,
+}
+
+fn PlanWitnesses.new() PlanWitnesses {
+    return PlanWitnesses{
+        index: cells::Numbered<u32>.new(cells::Question.WitnessOf),
+        tables: cells::Grown<PlanWitnessTable>.new(cells::Question.Witness, 0),
+        methods: cells::Grown<?PlanWitnessMethod>.new(cells::Question.WitnessSlot, 0),
+        ..
+    }
 }
 
 struct PlanWitnessTable {
@@ -28,19 +38,25 @@ struct PlanWitnessMethod {
     receiver_index: u32,
 }
 
+// The number of `slot` of table `k` among the slots of all tables.
+pub fn (p: Plan).witness_method_row(k: u32, slot: u32) u32 {
+    return p.witnesses.tables.at(k).methods.start + slot
+}
+
 fn (p: mut Plan)->witness_table(m: checked::Module, first: u32) !PlanFault {
-    if p.witnesses.index.get(first) != null {
+    if p.witnesses.index.get(u64(first)) != null {
         return
     }
+    let answer: cells::Working = cells::Working.begin()
+    try p->work_tables(m, first)
+    answer.kept()
+}
+
+fn (p: mut Plan)->work_tables(m: checked::Module, first: u32) !PlanFault {
     if p.settings.std_packs {
         // An installed table can provide its own slots and adapters.
         return p.unhandled(PlanForm.Witness)
     }
-    let image: ?checked::Image = m.image
-    if image == null {
-        return p.bad()
-    }
-    let tables: []checked::Table = m.table_run(image.tables)
     let discovered: usize = p.discovery.len()
     var pending = List<u32>.new()
     pending->push(first)
@@ -48,19 +64,20 @@ fn (p: mut Plan)->witness_table(m: checked::Module, first: u32) !PlanFault {
         let last: usize = pending.len() - 1
         let at: u32 = pending[last]
         pending->keep_first(last)
-        if p.witnesses.index.get(at) != null {
+        if p.witnesses.index.get(u64(at)) != null {
             continue
         }
-        if usize(at) >= tables.len() {
+        let found: ?checked::Table = m.table(at)
+        if found == null {
             return p.bad()
         }
-        let row: checked::Table = tables[usize(at)]
+        let row: checked::Table = found
         let iface: checked::TypeDecl = try p.type_row(m, row.iface)
         let slots: ?checked::Interface = iface.interface_
         if slots == null || slots.slots.count != row.fns.count {
             return p.bad()
         }
-        p.witnesses.index->put(at, u32(p.witnesses.tables.len()))
+        p.witnesses.index->add(u64(at), p.witnesses.tables.next())
         let identity: String = String.over(m.text(iface.identity ?? iface.name))
         var impl: String = ""
         try p.key_type(m, mut impl, row.impl)
@@ -71,10 +88,10 @@ fn (p: mut Plan)->witness_table(m: checked::Module, first: u32) !PlanFault {
         try p.spell_type(m, mut name, checked::Type.of_named(row.iface))
         try p.spell_type(m, mut name, row.impl)
         let methods = Run<?PlanWitnessMethod>{
-            start: u32(p.witnesses.methods.len()),
+            start: p.witnesses.methods.next(),
             count: row.fns.count,
         }
-        p.witnesses.tables->push(
+        p.witnesses.tables->add(
             PlanWitnessTable{
                 source: at,
                 name: own name,
@@ -98,7 +115,7 @@ fn (p: mut Plan)->witness_table(m: checked::Module, first: u32) !PlanFault {
             } else {
                 formed = null
             }
-            p.witnesses.methods->push(formed)
+            p.witnesses.methods->add(formed)
         }
         let bases: []u32 = m.bodies.word_run(row.bases)
         for k in 0..<bases.len() {
@@ -180,7 +197,7 @@ fn (p: mut Plan)->witness_method(
         return null
     }
     let shape: ?u32 = try p->interface_shape(m, layout, formals, false)
-    let target: ?u32 = p.index.get(function)
+    let target: ?u32 = p.index.get(u64(function))
     if shape == null || target == null {
         return null
     }
@@ -220,11 +237,10 @@ fn (p: mut Plan)->witness_pair(
     task_call: ?checked::OccId,
 ) !PlanFault {
     try p->witness_table(m, table)
-    let image: ?checked::Image = m.image
-    if image == null {
+    let row: ?checked::Table = m.table(table)
+    if row == null {
         return p.bad()
     }
-    let row: checked::Table = m.table_run(image.tables)[usize(table)]
     let rows: checked::FactRows = m.bodies.fact_rows()
     let from: ?checked::ValueType = at_type(rows, s.facts, operand)
     let to: ?checked::ValueType = at_type(rows, s.facts, site)
@@ -256,7 +272,10 @@ fn (p: mut Plan)->witness_pair(
             && try p.installs(m, checked::ValueType{ source: from.source, .. }, from)
         ) {
             // A task saves a copy of this receiver as well as its pair.
-            p.tasks.detached->push(TaskSite{ function: s.function, lexical: s.lexical, site: site })
+            p.tasks.detached->put(
+                LexicalSite{ function: s.function, parent: s.lexical, index: site.index },
+                true,
+            )
         }
     }
 }
