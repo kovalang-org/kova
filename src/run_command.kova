@@ -243,7 +243,7 @@ fn (b: mut NativeBackend)->hosted_startup(
     m: checked::Module,
     settings: NativeSettings,
     result: ?core::Lane,
-    code: image::Packet<image::Image>,
+    code: own image::Packet<image::Image>,
 ) image::Packet<image::Image>!NativeFault {
     let spec: ?core::Startup!core::PlanFault = plan.startup_spec(m)
     if spec.error != null {
@@ -354,58 +354,51 @@ fn (b: mut NativeBackend)->hosted_startup(
         out.demand.audit = PassAudit.new()
     }
     out.optimise = settings.optimise
-    let pool: image::Span!image::WireError = out.out->append_bytes(code.pool())
-    if pool.error != null {
-        return NativeFault.PackWire{ fault: pool.error }
-    }
+    let from: usize = code.rows.fragments().len()
+    out.out = own code
     b.bindings.hosted = true
     b.bindings->open(core::BindingSpace.Copies)
     b.bindings->add(core::BindingSpace.Copies, "core entry", "main")
     try b->compile(r.g, p, core::NoLayouts{}, id, core::BindingSpace.Copies, 0, null, null, mut out)
-    let copied: !image::WireError = append_hosted(mut out.out, code, 1)
-    if copied.error != null {
-        return NativeFault.PackWire{ fault: copied.error }
+    let bound: !image::WireError = bind_hosted(mut out.out, from, 1)
+    if bound.error != null {
+        return NativeFault.PackWire{ fault: bound.error }
     }
     return out.out
 }
 
-// The written emitter binds libc operations to C. A hosted image binds those
-// imports through the loaded runtime instead.
-fn append_hosted(
+// Makes a written image a hosted one, in place: `out` holds its fragments, then the hosted roots
+// from `from` on, which take the place of the `written` roots it starts with. The written emitter
+// binds libc operations to C; a hosted image binds those imports through the loaded runtime.
+fn bind_hosted(
     out: mut image::Packet<image::Image>,
-    code: image::Packet<image::Image>,
-    first: usize,
+    from: usize,
+    written: usize,
 ) !image::WireError {
     let runtime: image::Span = try out->append_bytes("runtime")
-    for f in code.rows.fragments()[first..] {
-        var symbols = List<image::Symbol>.from(code.rows.symbols(f))
-        for i in 0..<symbols.len() {
-            let binding: image::Linkage = symbols[i].linkage
+    var order = List<u32>.new()
+    for i in from..<out.rows.fragments().len() {
+        order->push(u32(i))
+    }
+    for i in written..<from {
+        order->push(u32(i))
+        let f: image::Fragment = out.rows.fragments()[i]
+        for at in 0..<out.rows.symbols(f).len() {
+            let binding: image::Linkage = out.rows.symbols(f)[at].linkage
             match binding {
                 image::Linkage.Imported => {
-                    let scope = String.over(code.bytes(binding.name.scope))
+                    let name: image::Name = binding.name
+                    let scope = String.over(out.bytes(name.scope))
                     if written_run_body(scope) || scope == "runtime" {
                         continue
                     }
-                    if written_run_runtime(scope, String.over(code.bytes(binding.name.spelling))) {
-                        symbols[i].linkage = image::Linkage.Imported{
-                            name: image::Name{
-                                scope: runtime,
-                                spelling: binding.name.spelling,
-                                hash: binding.name.hash,
-                            },
-                        }
+                    if written_run_runtime(scope, String.over(out.bytes(name.spelling))) {
+                        out.rows->rescope(f, at, runtime)
                     }
                 }
                 _ => {}
             }
         }
-        try out.rows->append_fragment(
-            code.rows.sections(f),
-            symbols,
-            code.rows.fixups(f),
-            code.rows.inlined_digests(f),
-            f.from_pack,
-        )
     }
+    out.rows->arrange(order)
 }
