@@ -19,11 +19,24 @@ void kova_notes_units(void);
 void kova_notes_unit(uint32_t kind, uint32_t number, bool planned, bool making);
 // Some code of the image couldn't be made, so no unit of it is known.
 void kova_notes_unit_failed(void);
+// Whether what each unit asked is kept until the image is made, and then written out.
+bool kova_notes_keeping(void);
+// Whether the units of an image are planned and made last to first.
+bool kova_notes_backwards(void);
+// The present unit made the definition the caller knows as `index`.
+void kova_notes_product(uint32_t index);
+// For each reader of a unit, in turn: the products, as UINT64_MAX and an index each; then the
+// unit's kind and number, whether a read was lost, how many follow, and those, three words each.
+size_t kova_notes_kept_count(void);
+uint64_t kova_notes_kept(size_t i);
+void kova_notes_write(const uint8_t *text, size_t len);
 // Whether the unit's code was made and all that its readers asked is known.
 bool kova_notes_unit_known(uint32_t kind, uint32_t number);
 void kova_notes_lost(void);
 void kova_notes_work(void);
 void kova_notes_row(uint32_t kind, uint64_t a);
+// About a key of two words.
+void kova_notes_pair(uint32_t kind, uint64_t a, uint64_t b);
 void kova_notes_name(uint32_t kind, uint64_t a, const uint8_t *name, size_t len);
 size_t kova_notes_count(void);
 uint64_t kova_notes_at(size_t i);

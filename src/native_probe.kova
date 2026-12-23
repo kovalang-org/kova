@@ -214,19 +214,26 @@ fn (w: mut NativePipeline)->probe_image(
         walks: w.plan.walk_range(),
     }
     cells::close_declarations()
-    w->probe_units(m, settings, pack, targets, units, mut holes, mut out)
-    let entries: !NativeFault = w->probe_entries(
-        m,
-        settings,
-        pack,
-        targets,
-        gaps,
-        mut holes,
-        mut out,
-    )
+    var unmade: ?NativeFault = null
+    for nth in 0..<u32(2) {
+        if cells::turn(nth, 2) == 0 {
+            w->probe_units(m, settings, pack, targets, units, mut holes, mut out)
+        } else {
+            let entries: !NativeFault = w->probe_entries(
+                m,
+                settings,
+                pack,
+                targets,
+                gaps,
+                mut holes,
+                mut out,
+            )
+            unmade = entries.error.clone()
+        }
+    }
     cells::open_declarations()
-    if entries.error != null {
-        return entries.error
+    if unmade != null {
+        return unmade
     }
     if out.optimise == null || holes.len() == 0 {
         var bodies = ReleaseBodies.new()
@@ -249,6 +256,9 @@ fn (w: mut NativePipeline)->probe_image(
     if out.demand.recorder != null {
         mem::swap(mut out.demand.recorder, mut w.recorder)
     }
+    if cells::keeps_units() {
+        w.write_units(m)
+    }
     return NativeProbe{
         report: own out.demand.report,
         emitted: own out.out,
@@ -266,6 +276,29 @@ struct ProbeUnits {
     walks: [2]u32,
 }
 
+// The units other than functions' own entries, in the order they are made.
+enum UnitKind {
+    Exports,
+    Callbacks,
+    Closures,
+    Passes,
+    Tasks,
+    Keys,
+    Recipes,
+    Tables,
+}
+
+const UNIT_KINDS: [8]UnitKind = [
+    UnitKind.Exports,
+    UnitKind.Callbacks,
+    UnitKind.Closures,
+    UnitKind.Passes,
+    UnitKind.Tasks,
+    UnitKind.Keys,
+    UnitKind.Recipes,
+    UnitKind.Tables,
+]
+
 // All that isn't a function's own entry.
 fn (w: mut NativePipeline)->probe_units(
     m: checked::Module,
@@ -276,101 +309,173 @@ fn (w: mut NativePipeline)->probe_units(
     holes: mut List<NativeHole>,
     out: mut ImageBuild,
 ) {
-    for i in 0..<w.plan.export_count() {
-        w->probe_c_entry(m, pack, w.native.inputs.callbacks + i, mut holes, mut out)
-    }
-    for i in 0..<w.plan.callback_count() {
-        w->probe_c_entry(m, pack, i, mut holes, mut out)
-    }
-    for slot in units.closures {
-        if pack != null && out->request_probe_pack(pack, core::CLOSURE_SCOPE, slot.name) {
-            continue
-        }
-        let fault: ?NativeFault
-        if slot.ordinal == null {
-            fault = NativeFault.Refused{ row: STARTUP, reason: core::cold_closure_reason() }
-        } else {
-            let compiled: !NativeFault = w->compile_closure(
-                m,
-                settings,
-                targets,
-                slot.ordinal,
-                mut out,
-            )
-            fault = compiled.error.clone()
-        }
-        if fault != null {
-            note_hole(mut holes, out, "${core::CLOSURE_SCOPE}\t${slot.name}", fault.clone())
-        }
-    }
-    for k in 0..<w.plan.pass_count() {
-        let compiled: !NativeFault = w->compile_pass(m, settings, targets, pack, k, mut out)
-        if compiled.error != null {
-            let key: String = w.native.bindings.key_of(core::BindingSpace.Outlines, k)
-            note_hole(mut holes, out, own key, compiled.error.clone())
-        }
-    }
-    for i in 0..<w.plan.task_count() {
-        let fault: ?NativeFault = w->compile_tasks(m, settings, targets, i, mut out)
-        if fault != null {
-            let run: u32 = w.plan.task_outline(i, core::TaskCallback.Run)
-            let key: String = w.native.bindings.key_of(core::BindingSpace.Outlines, run)
-            note_hole(mut holes, out, own key, fault.clone())
-        }
-    }
-    for k in 0..<w.plan.key_count() {
-        let name: core::BindingName = w.native.bindings.name(
-            core::BindingSpace.Private,
-            w.plan.key_base() + u32(k),
-        )
-        if (
-            pack != null
-            && out->request_probe_pack(
-                pack,
-                core::KEY_SCOPE,
-                w.native.bindings.text_of(name.spelling),
-            )
-        ) {
-            continue
-        }
-        let compiled: !NativeFault = w->compile_key(m, settings, targets, k, mut out)
-        if compiled.error != null {
-            let key: String = w.native.bindings.key_of(
-                core::BindingSpace.Private,
-                w.plan.key_base() + u32(k),
-            )
-            note_hole(mut holes, out, own key, compiled.error.clone())
-        }
-    }
-    var display: usize = 0
-    let first: u32 = w.plan.clone_base()
-    let count: usize = (
-        w.plan.clone_count() + units.displays.len() + usize(units.walks[1] - units.walks[0])
-    )
-    for row in first..<(first + u32(count)) {
-        let name: core::BindingName = w.native.bindings.name(core::BindingSpace.Private, row)
-        let compiled: !NativeFault
-        if display < units.displays.len() && units.displays[display].row == row {
-            let job: core::DisplayJob = units.displays[display]
-            display += 1
-            if pack != null && out->request_probe_pack(pack, job.scope, job.name) {
-                continue
+    for g in 0..<u32(UNIT_KINDS.len()) {
+        match UNIT_KINDS[usize(cells::turn(g, u32(UNIT_KINDS.len())))] {
+            UnitKind.Exports => {
+                let count: u32 = w.plan.export_count()
+                for nth in 0..<count {
+                    let i: u32 = cells::turn(nth, count)
+                    w->probe_c_entry(m, pack, w.native.inputs.callbacks + i, mut holes, mut out)
+                }
             }
-            compiled = w->compile_display(m, settings, targets, job, mut out)
-        } else {
-            compiled = w->compile_value_recipe(m, settings, targets, pack, row, mut out)
-        }
-        if compiled.error != null {
-            let scope: String = String.over(w.native.bindings.text_of(name.scope))
-            let spelling: String = String.over(w.native.bindings.text_of(name.spelling))
-            note_hole(mut holes, out, "${scope}\t${spelling}", compiled.error.clone())
-        }
-    }
-    for k in 0..<w.plan.witness_count() {
-        let compiled: !NativeFault = w->compile_witness(m, settings, pack, k, mut out)
-        if compiled.error != null {
-            let key: String = w.native.bindings.key_of(core::BindingSpace.Witnesses, k)
-            note_hole(mut holes, out, own key, compiled.error.clone())
+            UnitKind.Callbacks => {
+                let count: u32 = w.plan.callback_count()
+                for nth in 0..<count {
+                    let i: u32 = cells::turn(nth, count)
+                    w->probe_c_entry(m, pack, i, mut holes, mut out)
+                }
+            }
+            UnitKind.Closures => {
+                let count = u32(units.closures.len())
+                for nth in 0..<count {
+                    let slot: core::ColdClosureSlot = units.closures[usize(cells::turn(nth, count))]
+                    if (
+                        pack != null
+                        && out->request_probe_pack(pack, core::CLOSURE_SCOPE, slot.name)
+                    ) {
+                        continue
+                    }
+                    let fault: ?NativeFault
+                    if slot.ordinal == null {
+                        fault = NativeFault.Refused{
+                            row: STARTUP,
+                            reason: core::cold_closure_reason(),
+                        }
+                    } else {
+                        let compiled: !NativeFault = w->compile_closure(
+                            m,
+                            settings,
+                            targets,
+                            slot.ordinal,
+                            mut out,
+                        )
+                        fault = compiled.error.clone()
+                    }
+                    if fault != null {
+                        note_hole(
+                            mut holes,
+                            out,
+                            "${core::CLOSURE_SCOPE}\t${slot.name}",
+                            fault.clone(),
+                        )
+                    }
+                }
+            }
+            UnitKind.Passes => {
+                let count: u32 = w.plan.pass_count()
+                for nth in 0..<count {
+                    let k: u32 = cells::turn(nth, count)
+                    let compiled: !NativeFault = w->compile_pass(
+                        m,
+                        settings,
+                        targets,
+                        pack,
+                        k,
+                        mut out,
+                    )
+                    if compiled.error != null {
+                        let key: String = w.native.bindings.key_of(core::BindingSpace.Outlines, k)
+                        note_hole(mut holes, out, own key, compiled.error.clone())
+                    }
+                }
+            }
+            UnitKind.Tasks => {
+                let count: u32 = w.plan.task_count()
+                for nth in 0..<count {
+                    let i: u32 = cells::turn(nth, count)
+                    let fault: ?NativeFault = w->compile_tasks(m, settings, targets, i, mut out)
+                    if fault != null {
+                        let run: u32 = w.plan.task_outline(i, core::TaskCallback.Run)
+                        let key: String = w.native.bindings.key_of(core::BindingSpace.Outlines, run)
+                        note_hole(mut holes, out, own key, fault.clone())
+                    }
+                }
+            }
+            UnitKind.Keys => {
+                let count = u32(w.plan.key_count())
+                for nth in 0..<count {
+                    let k: u32 = cells::turn(nth, count)
+                    let name: core::BindingName = w.native.bindings.name(
+                        core::BindingSpace.Private,
+                        w.plan.key_base() + u32(k),
+                    )
+                    if (
+                        pack != null
+                        && out->request_probe_pack(
+                            pack,
+                            core::KEY_SCOPE,
+                            w.native.bindings.text_of(name.spelling),
+                        )
+                    ) {
+                        continue
+                    }
+                    let compiled: !NativeFault = w->compile_key(
+                        m,
+                        settings,
+                        targets,
+                        usize(k),
+                        mut out,
+                    )
+                    if compiled.error != null {
+                        let key: String = w.native.bindings.key_of(
+                            core::BindingSpace.Private,
+                            w.plan.key_base() + u32(k),
+                        )
+                        note_hole(mut holes, out, own key, compiled.error.clone())
+                    }
+                }
+            }
+            UnitKind.Recipes => {
+                let displays = u32(units.displays.len())
+                var display: u32 = 0
+                let first: u32 = w.plan.clone_base()
+                let count: usize = (
+                    w.plan.clone_count()
+                    + units.displays.len()
+                    + usize(units.walks[1] - units.walks[0])
+                )
+                for nth in 0..<u32(count) {
+                    let row: u32 = first + cells::turn(nth, u32(count))
+                    let name: core::BindingName = w.native.bindings.name(
+                        core::BindingSpace.Private,
+                        row,
+                    )
+                    // They are listed by row.
+                    let next: ?core::DisplayJob
+                    if display < displays {
+                        next = units.displays[usize(cells::turn(display, displays))]
+                    } else {
+                        next = null
+                    }
+                    let compiled: !NativeFault
+                    if next != null && next.row == row {
+                        let job: core::DisplayJob = next
+                        display += 1
+                        if pack != null && out->request_probe_pack(pack, job.scope, job.name) {
+                            continue
+                        }
+                        compiled = w->compile_display(m, settings, targets, job, mut out)
+                    } else {
+                        compiled = w->compile_value_recipe(m, settings, targets, pack, row, mut out)
+                    }
+                    if compiled.error != null {
+                        let scope: String = String.over(w.native.bindings.text_of(name.scope))
+                        let spelling: String = String.over(w.native.bindings.text_of(name.spelling))
+                        note_hole(mut holes, out, "${scope}\t${spelling}", compiled.error.clone())
+                    }
+                }
+            }
+            UnitKind.Tables => {
+                let count: u32 = w.plan.witness_count()
+                for nth in 0..<count {
+                    let k: u32 = cells::turn(nth, count)
+                    let compiled: !NativeFault = w->compile_witness(m, settings, pack, k, mut out)
+                    if compiled.error != null {
+                        let key: String = w.native.bindings.key_of(core::BindingSpace.Witnesses, k)
+                        note_hole(mut holes, out, own key, compiled.error.clone())
+                    }
+                }
+            }
         }
     }
 }
@@ -401,7 +506,8 @@ fn (w: mut NativePipeline)->probe_entries(
     out: mut ImageBuild,
 ) !NativeFault {
     let count: u32 = w.plan.entry_count()
-    for row in 0..<count {
+    for nth in 0..<count {
+        let row: u32 = cells::turn(nth, count)
         let reader: cells::Reader = cells::Reader.begin()
         let job: core::PlanEntry = w.plan.entry(row)
         if job.dev_operator != out.collecting_operators {

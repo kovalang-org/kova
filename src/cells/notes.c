@@ -9,7 +9,8 @@
 #include <string.h>
 
 enum { QUESTIONS = 128, RECENT = 1024, ROWS = 4096 };
-// `a` is the row or number asked about, `b` 0; or `a` is the owner of a name and `b` its hash, never 0.
+// `a` is the row or number asked about, `b` 0; `a` is the owner of a name and `b` its hash, never 0;
+// or they are the words of a key.
 typedef struct { uint64_t kind, a, b; } Question;
 
 // The compiler is an executable, never a library loaded later. Without saying so, reaching this is a call to the C
@@ -52,12 +53,25 @@ static _Thread_local struct {
 // Code of the image couldn't be made: a unit with other code that was isn't whole.
 static _Thread_local bool failed;
 
-static _Atomic int wanted = -1;
+// What the readers of an image's units asked, for `kova_notes_kept`.
+static _Thread_local struct {
+    uint64_t *words;
+    size_t count, room;
+    bool written;
+} kept;
 
-bool kova_notes_wanted(void) {
-    int w = wanted;
-    if (w < 0) wanted = w = getenv("KOVA_INTERNAL_RECORD_READS") != NULL;
+static bool asked_for(_Atomic int *known, const char *name) {
+    int w = *known;
+    if (w < 0) *known = w = getenv(name) != NULL;
     return w;
+}
+
+static _Atomic int wanted = -1, keeping = -1, backwards = -1;
+
+bool kova_notes_keeping(void) { return asked_for(&keeping, "KOVA_INTERNAL_UNIT_READS"); }
+bool kova_notes_backwards(void) { return asked_for(&backwards, "KOVA_INTERNAL_UNITS_BACKWARDS"); }
+bool kova_notes_wanted(void) {
+    return asked_for(&wanted, "KOVA_INTERNAL_RECORD_READS") || kova_notes_keeping();
 }
 
 // After each change to what `now` rests on.
@@ -66,7 +80,7 @@ static void settle(void) {
 }
 
 void kova_notes_record(bool on) {
-    if (on && wanted == 0) stop("recording begins after a table was made that notes nothing");
+    if (on && !kova_notes_keeping() && wanted == 0) stop("recording begins after a table was made that notes nothing");
     if (on) wanted = 1;
     notes.on = on;
     notes.closed = notes.reading = notes.lost = false;
@@ -106,8 +120,38 @@ static uint8_t *spans_of(uint32_t kind, uint32_t number) {
     return &units[kind].spans[number];
 }
 
+static void keep(uint64_t word) {
+    if (kept.count == kept.room) {
+        kept.room = kept.room ? kept.room * 2 : 4096;
+        kept.words = realloc(kept.words, kept.room * sizeof *kept.words);
+        if (!kept.words) stop("out of memory");
+    }
+    kept.words[kept.count++] = word;
+}
+
+void kova_notes_product(uint32_t index) {
+    // The roots of a program that runs in its compiler replace start-up at the very end.
+    if (kept.written) return;
+    if (!unit.open) stop("code is made for no unit");
+    keep(UINT64_MAX);
+    keep(index);
+}
+
+size_t kova_notes_kept_count(void) { return kept.count; }
+uint64_t kova_notes_kept(size_t i) { return kept.words[i]; }
+
+void kova_notes_write(const uint8_t *text, size_t len) {
+    const char *path = getenv("KOVA_INTERNAL_UNIT_READS");
+    FILE *file = path ? fopen(path, "ab") : NULL;
+    if (!file || fwrite(text, 1, len, file) != len || fclose(file) != 0)
+        stop("the reads of the units can't be written");
+    kept.written = true;
+}
+
 void kova_notes_units(void) {
     failed = false;
+    kept.count = 0;
+    kept.written = false;
     for (int k = 0; k < KINDS; k++) {
         free(units[k].spans);
         units[k].spans = NULL;
@@ -138,6 +182,14 @@ void kova_notes_end(void) {
     if (unit.open) {
         *spans_of(unit.kind, unit.number) |=
             (unit.making ? MADE : PLANNED) | (notes.lost ? UNKNOWN : 0);
+        if (kova_notes_keeping()) {
+            keep(unit.kind);
+            keep(unit.number);
+            keep(notes.lost);
+            size_t count = kova_notes_count();
+            keep(count / 3);
+            for (size_t i = 0; i < count; i++) keep(kova_notes_at(i));
+        }
         unit.open = false;
     }
     if (!notes.reading) stop("a reader ends that never began");
@@ -239,6 +291,11 @@ size_t kova_notes_count(void) { return notes.count * 3; }
 uint64_t kova_notes_at(size_t i) {
     Question *q = &notes.asked[i / 3];
     return i % 3 == 0 ? q->kind : i % 3 == 1 ? q->a : q->b;
+}
+
+void kova_notes_pair(uint32_t kind, uint64_t a, uint64_t b) {
+    if (notes.now == 0) return unread();
+    note(kind, a, b);
 }
 
 bool kova_notes_storable(void) { return !notes.lost; }
