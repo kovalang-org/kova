@@ -7,18 +7,19 @@ import std::env
 import std::mem
 import std::stderr
 import kova_compiler::checked
+import kova_compiler::checker
 import kova_compiler::code_store
 import kova_compiler::core
+import kova_compiler::diag
 import kova_compiler::image
 import kova_compiler::index
 import kova_compiler::reuse
 
 // The code that an earlier build made, for one image to link.
 struct StoredCode {
-    store: code_store::Store,
-    file: reuse::File,
-    // By definition, whether it can be linked.
-    good: List<bool>,
+    code: checker::KeptCode,
+    // It is from the same file.
+    index: index::Index,
     loader: ?code_store::Loader = null,
     // By fragment of the image, the definition that it is.
     linked: Map<u32, u32> = Map<u32, u32>.new(),
@@ -29,24 +30,30 @@ fn (s: mut StoredCode)->append(
     name: image::Name,
     code: mut image::Packet<image::Image>,
 ) bool!image::WireError {
-    let at: ?u32 = s.store.named(code.bytes(name.scope), code.bytes(name.spelling), name.hash)
-    if at == null || !s.good[usize(at)] || !s.store.has_code(at) {
+    let store: code_store::Store = s.code.store
+    let at: ?u32 = store.named(code.bytes(name.scope), code.bytes(name.spelling), name.hash)
+    let file: ?reuse::File = s.index.file_read()
+    if at == null || !s.code.good[usize(at)] || !store.has_code(at) || file == null {
         return false
     }
     if s.loader == null {
-        s.loader = try code_store::Loader.new(s.store, s.file, mut code)
+        s.loader = try code_store::Loader.new(store, file, mut code)
     }
     s.linked->put(u32(code.rows.fragments().len()), at)
-    try s.loader->append(s.store, s.file, at, mut code)
+    try s.loader->append(store, file, at, mut code)
     return true
 }
 
 // What a build has for its program's file.
 struct CodeReuse {
     place: ?reuse::Place = null,
+    // The place of the file that this build writes, once that is settled.
+    filler: ?reuse::Filler = null,
     // What the check made of the index's file.
     parts: ?List<List<u8>> = null,
     headers: ?List<u8> = null,
+    // The program's sources, if the check had a slice.
+    texts: List<diag::Source> = List<diag::Source>.new(),
     // By the rows that the functions have, those of that index; none if they are the same.
     numbers: List<u32> = List<u32>.new(),
     stored: ?StoredCode = null,
@@ -68,7 +75,13 @@ fn (o: BuildOptions).keeps_code() bool {
     )
 }
 
-// Finds the place of a build's file, and has the check make an index for it.
+// Which form code has, by who links it and by where its functions of the library come from.
+fn code_kind(system: bool, packs: bool) u32 {
+    return u32(system) | (u32(packs) << 1)
+}
+
+// Finds the place of a build's file, and has the check be one of a slice if there is one, or else make an
+// index for it.
 fn (input: CheckInput).code_reuse(
     assets: mut CommandStd,
     resolved: ResolvedTarget,
@@ -91,7 +104,17 @@ fn (input: CheckInput).code_reuse(
         library,
         io,
     )
-    assets.indexes = out.place != null
+    if out.place == null {
+        return out
+    }
+    assets.later.builds = true
+    assets.later.may_leave = true
+    assets.later.stored = out.place.variants(io)
+    if assets.later.stored.len() == 0 {
+        SliceRun{ .. }.show("none", io)
+        out.filler = out.place.fill(io)
+        assets.indexes = out.filler != null
+    }
     return out
 }
 
@@ -100,6 +123,14 @@ fn (c: mut CodeReuse)->take_index(assets: mut CommandStd, why: ?String, io: std:
     let parts: ?List<List<u8>> = mem::replace(mut assets.index, null)
     let headers: ?List<u8> = mem::replace(mut assets.headers, null)
     assets.indexes = false
+    if assets.later.run != null {
+        c.texts = mem::replace(mut assets.later.run.texts, List<diag::Source>.new())
+        let code: ?checker::KeptCode = mem::replace(mut assets.later.run.code, null)
+        let known: ?index::Index = assets.later.run->take_index()
+        if code != null && known != null {
+            c.stored = StoredCode{ code: own code, index: own known, .. }
+        }
+    }
     if c.place == null {
         return
     }
@@ -135,15 +166,23 @@ fn made_of(m: checked::Module, f: checked::Function, slot: u32) code_store::Made
     return made
 }
 
-// Writes the file of a build whose image is `code`, just made by `w`. `system` is whether that is for the
-// system's linker.
+// Writes the file of a build whose image is `code`, just made by `w`. `kind` is as `code_kind` says.
 fn (c: mut CodeReuse)->leave(
     w: NativePipeline,
     m: checked::Module,
     code: image::Packet<image::Image>,
-    system: bool,
+    kind: u32,
     io: std::Io,
 ) {
+    if c.place != null && tells(io) {
+        let linked: usize
+        if c.stored != null {
+            linked = c.stored.linked.len()
+        } else {
+            linked = 0
+        }
+        stderr::print("reuse: linked ${linked} of ${code.rows.fragments().len()} definitions\n", io)
+    }
     let parts: ?List<List<u8>> = mem::replace(mut c.parts, null)
     if c.place == null || parts == null || c.headers == null {
         return
@@ -152,13 +191,16 @@ fn (c: mut CodeReuse)->leave(
     if made != code.rows.fragments().len() {
         return
     }
-    let filler: ?reuse::Filler = c.place.fill(io)
+    var filler: ?reuse::Filler = mem::replace(mut c.filler, null)
+    if filler == null {
+        filler = c.place.fill(io)
+    }
     if filler == null {
         return
     }
     var out: reuse::Filler = own filler
     index::write_parts(parts, c.headers, mut out, io)
-    let written: !image::WireError = c.write_code(w, m, code, system, mut out, io)
+    let written: !image::WireError = c.write_code(w, m, code, kind, mut out, io)
     // Without the file the next build makes all of it.
     let kept: bool = written.error == null && (own out).publish(io)
     if tells(io) {
@@ -170,11 +212,11 @@ fn (c: CodeReuse).write_code(
     w: NativePipeline,
     m: checked::Module,
     code: image::Packet<image::Image>,
-    system: bool,
+    kind: u32,
     out: mut reuse::Filler,
     io: std::Io,
 ) !image::WireError {
-    var draft = code_store::Draft.new(index::PARTS, false, u32(system))
+    var draft = code_store::Draft.new(index::PARTS, false, kind)
     // Operators whose bodies are part of others.
     var mentioned = Map<u32, code_store::Made>.new()
     var next: usize = 0
@@ -201,9 +243,9 @@ fn (c: CodeReuse).write_code(
                 if c.stored == null {
                     panic("a definition from no file")
                 }
-                made = c.stored.store.made(by.at)
-                for name in c.stored.store.links_of(by.at) {
-                    let s: code_store::Store = c.stored.store
+                let s: code_store::Store = c.stored.code.store
+                made = c.stored.code.made_today(by.at)
+                for name in s.links_of(by.at) {
                     let id: u32 = draft->name(s.scope(name), s.spelling(name))
                     parts->push(id)
                     let to: code_store::Target = s.target(name)
@@ -211,7 +253,7 @@ fn (c: CodeReuse).write_code(
                         code_store::Target.Defined => {
                             let at: u32 = to.at
                             if !s.has_code(at) {
-                                mentioned->put(id, s.made(at))
+                                mentioned->put(id, c.stored.code.made_today(at))
                             }
                         }
                         _ => {}

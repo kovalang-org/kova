@@ -4,6 +4,7 @@
 import std
 import std::env
 import std::mem
+import kova_compiler::code_store
 import kova_compiler::diag
 import kova_compiler::index
 import kova_compiler::package
@@ -43,6 +44,10 @@ pub struct SliceUnits {
     pub cost: usize = 0,
     // And that of the whole program.
     pub size: usize = 0,
+    // For a build.
+    pub code: ?KeptCode = null,
+    // Whether a file of the program imports C.
+    pub has_c: bool = false,
 }
 
 // `sources` is the whole program, those of `edited` aside, whose places are empty: `edited[i]` is
@@ -54,6 +59,7 @@ pub struct SliceUnits {
 // `before` is what an earlier check of the same edit found. `types` is whether a file that isn't edited
 // may get types written: an error elsewhere kept them out before.
 // `may_leave` is whether an index has a place to go.
+// `code` is what a build made of the index's program: then the slice has what is to be made of this one.
 // Null if the text of an unchanged file isn't read as it was.
 pub fn slice_units(
     from: own index::Index,
@@ -70,6 +76,7 @@ pub fn slice_units(
     types: bool,
     may_leave: bool,
     tests: bool,
+    code: own ?code_store::Store,
     io: std::Io,
 ) ?SliceUnits {
     var texts: List<diag::Source> = own sources
@@ -77,6 +84,7 @@ pub fn slice_units(
     var program: slice::Program = slice::Program.new(own from)
     program.headers_changed = headers_changed
     var roots = List<u32>.new()
+    var has_c = false
     for i in 0..<texts.len() {
         let old: ?usize = same[i]
         let unit: ?tables::Unit = whole[i]
@@ -94,6 +102,7 @@ pub fn slice_units(
             for imp in unit.file.imports {
                 binds->push(imp.binds(unit.src).clone())
                 named->push(imp.path.clone())
+                has_c = has_c || imp.path == "c"
             }
             program->names_of_last(unit.src.text, unit.code, binds, named)
             if spoke.contains(unit.src.name) {
@@ -102,6 +111,7 @@ pub fn slice_units(
             }
         } else if old != null {
             program->add_same(file_who(texts[i]), module_scope(texts[i]), old)
+            has_c = has_c || program.imported(old, "c")
         } else {
             panic("a file neither edited nor the same")
         }
@@ -150,7 +160,16 @@ pub fn slice_units(
         heads->append(more_types.clone())
         stale.heads->append(own more_types)
     }
-    var part: slice::Slice = slice::Slice.of(program, texts, roots, heads, false)
+    let kept_code: ?KeptCode
+    if code != null {
+        let old: slice::StaleCode = program.stale_code(stale, texts, code.places())
+        let one: KeptCode = KeptCode.of(own code, own old, program)
+        roots->append(one.to_make(program, starts_of(program, texts, tests)))
+        kept_code = own one
+    } else {
+        kept_code = null
+    }
+    var part: slice::Slice = slice::Slice.of(program, texts, roots, heads, kept_code != null)
     let cost: usize = part.text()
     if cost * parts > size {
         return full_check("size")
@@ -201,6 +220,8 @@ pub fn slice_units(
         leaves: leaves,
         cost: cost,
         size: size,
+        code: own kept_code,
+        has_c: has_c,
         ..
     }
     var files = List<u32>.new()

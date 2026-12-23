@@ -14,6 +14,7 @@ import kova_compiler::c_table
 import kova_compiler::cells
 import kova_compiler::checked
 import kova_compiler::checker
+import kova_compiler::code_store
 import kova_compiler::diag
 import kova_compiler::host
 import kova_compiler::image
@@ -490,14 +491,23 @@ fn (t: CheckTarget).check(
         place = null
     }
     let installed: ?tables::Prefix = trial.assets->first_prefix(library, io)
-    var checked_: CheckAttempt!tables::RowError = trial->check_in_rounds(
+    var checked_: CheckAttempt!tables::RowError = trial.input.attempt(
+        mut trial.assets,
         own installed,
         own read,
-        place,
-        mut index_filler,
         mut inv,
         io,
     )
+    if checked_.error == null {
+        checked_ = trial.input.rounds_after(
+            own checked_,
+            mut trial.assets,
+            place,
+            mut index_filler,
+            mut inv,
+            io,
+        )
+    }
     let used: ?reuse::File = mem::replace(mut trial.assets.earlier, null)
     if used != null && checked_.error == null && checked_.needs_every_body() {
         checked_ = trial.input.run_with_library(mut trial.assets, null, mut inv, io)
@@ -936,6 +946,7 @@ fn (input: CheckInput).attempt(
         }
     }
     var plan: ?SlicePlan = mem::replace(mut assets.later.plan, null)
+    var code: ?code_store::Store = mem::replace(mut assets.later.code, null)
     var earlier: ?index::Index = mem::replace(mut assets.later.known, null)
     let stored: List<reuse::File> = mem::replace(mut assets.later.stored, List<reuse::File>.new())
     if stored.len() != 0 {
@@ -953,6 +964,19 @@ fn (input: CheckInput).attempt(
             return check_refusal(input.dir, "no index is near")
         }
         earlier = own nearest.index
+        let file: ?reuse::File = earlier.file_read()
+        if assets.later.builds && file != null {
+            code = code_store::Store.read(file, index::PARTS)
+        }
+    }
+    if (
+        assets.later.builds
+        && earlier != null
+        && (code == null || !code.fits(earlier.declarations()))
+    ) {
+        assets.later.run = SliceRun{ full: "damaged code", .. }
+        assets.prefix = own installed
+        return check_refusal(input.dir, "the code is damaged")
     }
     if plan == null && earlier != null {
         plan = SlicePlan.of(own earlier, sources, assets.later.more.len() != 0, io)
@@ -960,6 +984,7 @@ fn (input: CheckInput).attempt(
         plan.more = assets.later.more.clone()
         plan.types = !input.skip_format && input.inputs.replaced.len() == 0
         plan.may_leave = assets.later.may_leave
+        plan.code = own code
     }
     if plan != null {
         let asked: tables::Request = input.request(read.packages.clone(), io)
@@ -971,6 +996,11 @@ fn (input: CheckInput).attempt(
         plan->compare_headers(asked, input.dir, io)
     }
     let sliced: bool = plan != null
+    // By file of the program, its package.
+    var packages = List<?u32>.new()
+    for src in sources {
+        packages->push(src.package)
+    }
     if sliced {
         assets.later.run = SliceRun{ .. }
     } else {
@@ -1150,6 +1180,8 @@ fn (input: CheckInput).attempt(
     let all_modules: List<package::ModuleName>
     var known: ?slice::Known = null
     var answers: ?checker::Answers = null
+    var kept: ?checker::KeptCode = null
+    var has_c = false
     if plan != null {
         let part: ?checker::SliceUnits = (own plan).units(
             own units,
@@ -1173,6 +1205,8 @@ fn (input: CheckInput).attempt(
         report->append(made.again.clone())
         known = mem::replace(mut made.known, null)
         answers = mem::replace(mut made.answers, null)
+        kept = mem::replace(mut made.code, null)
+        has_c = made.has_c
         assets.later.run = SliceRun{ report: own report, .. }
         assets.indexes = made.leaves
         units = own made.units
@@ -1270,8 +1304,7 @@ fn (input: CheckInput).attempt(
     // list. The C build takes the first occurrence in that list.
     var reached = List<package::Package>.new()
     var rows = List<u32>.new()
-    for u in units {
-        let row: ?u32 = u.src.package
+    for row in packages {
         if row != null && !rows.contains(row) {
             let pkg: ?package::Package = read.packages.get(row)
             if pkg != null {
@@ -1395,9 +1428,17 @@ fn (input: CheckInput).attempt(
     }
     let c_headers: List<?tables::ForeignHeader> = headers->checker_headers(mut request)
     var templates = PrefixTemplates{ .. }
-    let foreign: bool = c.sources.len() != 0 || c.libs.len() != 0 || request.c_tables.contains(true)
+    let foreign: bool = (
+        c.sources.len() != 0 || c.libs.len() != 0 || has_c || request.c_tables.contains(true)
+    )
+    let marked: bool
+    if known != null {
+        marked = known.program.is_marked()
+    } else {
+        marked = own_marks(units)
+    }
     let use_packs: bool
-    if input.program && !input.llvm && !foreign && !own_marks(units) {
+    if input.program && !input.llvm && !foreign && !marked {
         // Instances link from the written pack as they are made (std_instances).
         use_packs = assets->select_packs(input, stdlib, io)
         if use_packs {
@@ -1425,6 +1466,7 @@ fn (input: CheckInput).attempt(
     image.slice = assets.later.run != null
     image.known = own known
     image.answers = own answers
+    image.code = own kept
     image.indexes = assets.indexes
     image.indexes_any = assets.indexes && wants_each(io)
     assets.index = null
@@ -1463,6 +1505,9 @@ fn (input: CheckInput).attempt(
     if assets.later.run != null {
         assets.later.run.report->append(image.again.clone())
         if image.answers != null {
+            if image.code != null {
+                image.answers.wants.bodies->append(image.code.lacking.clone())
+            }
             if tells(io) && image.known != null {
                 for line in image.answers.wanted(image.known.program) {
                     stderr::print("reuse: wants ${image.checked} ${line}\n", io)
@@ -1495,6 +1540,11 @@ fn (input: CheckInput).attempt(
     }
     if use_packs {
         assets.packs.written = mem::replace(mut image.pack, null)
+    }
+    if input.program && assets.later.run != null && assets.later.run.wants.len() != 0 {
+        // The next round asks for them.
+        assets.later.run.code = mem::replace(mut image.code, null)
+        return check_refusal(input.dir, "a slice of the program lacks a part")
     }
     if census != null && image.census != null {
         let written: !std::IoError = image.census->write(census, image.module.bodies, io)
@@ -1643,7 +1693,31 @@ fn (input: CheckInput).attempt(
         } else {
             instances = null
         }
+        var kept_code: ?checker::KeptCode = mem::replace(mut image.code, null)
+        let all: ?checker::Answers = mem::replace(mut image.answers, null)
         var made: ?checked::Module = (own image).finish()
+        if made != null && kept_code != null && library != null {
+            let written: ?std_assets::Pack
+            if use_packs {
+                written = assets.packs.written
+            } else {
+                written = null
+            }
+            made.linked = kept_code.needs(written, library.std_files().slots)
+            made.asked = mem::replace(mut kept_code.asked, List<u32>.new())
+            let kind: u32 = code_kind(foreign || input.exports_from(made), use_packs)
+            if assets.later.run != null && kept_code.store.kind != kind {
+                assets.later.run.full = "other: code for another linker"
+            } else if assets.later.run != null && !has_main {
+                assets.later.run.full = "other: a program without a main"
+            }
+        }
+        if assets.later.run != null {
+            assets.later.run.code = own kept_code
+            if all != null {
+                assets.later.run.texts = own all.texts
+            }
+        }
         if made != null && origins != null && instances != null {
             origins.graph_keys(mut made, instances, sources, request.packages)
         }
@@ -1652,7 +1726,7 @@ fn (input: CheckInput).attempt(
         if (
             made != null
             && library != null
-            && (input.sanitized || foreign || (input.written_only && has_program_exports(made)))
+            && (input.sanitized || foreign || input.exports_from(made))
             && store::cache_path("std-c", io) == null
             && try missing_std_c_cache(made, library, units, sources, mut reports)
         ) {
@@ -1687,6 +1761,11 @@ fn (input: CheckInput).attempt(
         use_packs: use_packs,
         spared: spared,
     }
+}
+
+// Whether functions that C calls are part of the program that is built.
+fn (input: CheckInput).exports_from(m: checked::Module) bool {
+    return input.written_only && has_program_exports(m)
 }
 
 // Prefer a direct import, then the first import that reaches the module.

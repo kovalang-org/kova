@@ -1,0 +1,392 @@
+//! The code that an earlier build made of the program's other functions, to a build of a slice: what the
+//! image links of it, and which functions have to be made for that. A function that has code and no body
+//! here is called as one of the installed pack.
+
+import kova_compiler::cells
+import kova_compiler::checked
+import kova_compiler::code_store
+import kova_compiler::image
+import kova_compiler::index
+import kova_compiler::slice
+import kova_compiler::std_assets
+import kova_compiler::tables
+
+pub struct KeptCode {
+    pub store: code_store::Store,
+    // By definition, whether it can be linked.
+    pub good: List<bool>,
+    pub walk: code_store::Walk,
+    // By the index's rows, today's, or `index::NONE`.
+    today: List<u32>,
+    stale: slice::StaleCode,
+    // The types of this program of which no earlier instance is good.
+    other: Set<u32> = Set<u32>.new(),
+    // By signature of the package.
+    kept: List<Kept> = List<Kept>.new(),
+    // By today's rows, the signatures of those that have one.
+    made: Map<u32, List<usize>> = Map<u32, List<usize>>.new(),
+    // Functions to be made that maybe only the code names, by their slots.
+    pub asked: List<u32> = List<u32>.new(),
+    // Today's rows of those that have no body here and need one.
+    pub lacking: List<u32> = List<u32>.new(),
+}
+
+// A function of the image.
+struct Kept {
+    row: u32,
+    identity: ?String = null,
+    // Its body isn't here.
+    absent: bool = false,
+    // Whoever calls it has its body.
+    operator: bool = false,
+    // To lead to it is to ask for its code.
+    asks: bool = false,
+    definition: ?u32 = null,
+}
+
+// `stale` is of `p`.
+pub fn KeptCode.of(
+    store: own code_store::Store,
+    stale: own slice::StaleCode,
+    p: slice::Program,
+) KeptCode {
+    var today = List<u32>.new()
+    for old in 0..<u32(stale.bodies.len()) {
+        today->push(p.row_today(old) ?? index::NONE)
+    }
+    let good: List<bool> = store.good(stale.bodies)
+    let walk: code_store::Walk = code_store::Walk.new(store)
+    return KeptCode{
+        store: own store,
+        good: own good,
+        walk: own walk,
+        today: own today,
+        stale: own stale,
+        ..
+    }
+}
+
+// Today's rows of the bodies that have to be made, as far as what the code named before the edit tells: all
+// that the program starts from led to, whether or not that is good still.
+pub fn (k: KeptCode).to_make(p: slice::Program, starts: []u32) List<u32> {
+    var walk = code_store::Walk.past_edits(k.store)
+    for row in starts {
+        let old: ?u32 = p.row_before(row)
+        if old != null {
+            let at: ?u32 = k.store.of_row(old)
+            if at != null {
+                walk->reach(k.store, k.good, at)
+            }
+        }
+    }
+    var out = List<u32>.new()
+    for old in walk.wanted {
+        if k.today[usize(old)] != index::NONE {
+            out->push(k.today[usize(old)])
+        }
+    }
+    return out
+}
+
+// The same of a definition as this program has it.
+pub fn (k: KeptCode).made_today(at: u32) code_store::Made {
+    var made: code_store::Made = k.store.made(at)
+    if made.row != index::NONE {
+        made.row = k.today[usize(made.row)]
+    }
+    return made
+}
+
+// Learns which types aren't what they were.
+fn (k: mut KeptCode)->know_types(
+    declaring: cells::Declarations,
+    known: slice::Known,
+    types: tables::TypeStore,
+) {
+    for i in types.program_types(declaring) {
+        let r: tables::TypeRow = types.row(i)
+        match r.src {
+            tables::SourceRef.File => {
+                let row: ?u32 = known.row_at(usize(r.src.index), r.name_start.at())
+                let old: ?u32
+                if row != null {
+                    old = known.program.row_before(row)
+                } else {
+                    old = null
+                }
+                if old == null || k.stale.types[usize(old)] {
+                    k.other->add(i)
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+// Whether an instance with these arguments is what it was, as far as they tell.
+fn (k: KeptCode).same_types(types: tables::TypeStore, args: []checked::Type) bool {
+    var named = List<u32>.new()
+    for t in args {
+        types.declarations_in(t, mut named)
+    }
+    for of in named {
+        if k.other.contains(of >> 1) {
+            return false
+        }
+    }
+    return true
+}
+
+// Learns which of the image's functions have a body.
+fn (k: mut KeptCode)->know(functions: []checked::Function, out: checked::Bodies) {
+    for i, f in functions {
+        var one = Kept{ row: index::NONE, .. }
+        if f.identity != null {
+            one.identity = String.over(out.text(f.identity)).clone()
+        }
+        one.operator = f.declared_operator
+        one.absent = f.stored
+        if f.source != null {
+            one.row = f.source.row
+            if f.stored && !f.generic && one.identity != null {
+                one.definition = k.store.of_name("kova", one.identity)
+            } else if !f.stored {
+                if !k.made.contains(one.row) {
+                    k.made->put(one.row, List<usize>.new())
+                }
+                k.made->at(one.row)->push(i)
+            }
+        }
+        // A template has no code of its own.
+        one.asks = f.stored && !f.generic
+        k.kept->push(own one)
+    }
+}
+
+// Something leads to the package's function `signature`: gives those that are to be made for that.
+fn (k: mut KeptCode)->reach(signature: usize) List<usize> {
+    if signature >= k.kept.len() || !k.kept[signature].asks {
+        return List<usize>.new()
+    }
+    let of: Kept = k.kept[signature]
+    if of.definition == null || of.operator {
+        k->lack(of.row)
+        return List<usize>.new()
+    }
+    return k->follow(of.definition)
+}
+
+// Adds a definition to what the image links, and gives the functions to be made for that.
+fn (k: mut KeptCode)->follow(definition: u32) List<usize> {
+    var out = List<usize>.new()
+    let first: usize = k.walk.wanted.len()
+    k.walk->reach(k.store, k.good, definition)
+    for i in first..<k.walk.wanted.len() {
+        let row: u32 = k.today[usize(k.walk.wanted[i])]
+        if row == index::NONE {
+            // Good code names nothing that is gone.
+            panic("kept code names a function that is gone")
+        }
+        let made: ?List<usize> = k.made.get(row)
+        if made == null {
+            k->lack(row)
+        } else {
+            out->append(made.clone())
+        }
+    }
+    return out
+}
+
+fn (k: mut KeptCode)->lack(row: u32) {
+    if !k.lacking.contains(row) {
+        k.lacking->push(row)
+    }
+}
+
+// What the code that is linked needs of the image, as a build that made all of it would find.
+pub fn (k: KeptCode).needs(
+    pack: ?std_assets::Pack,
+    slots: ?std_assets::HeaderSlots,
+) std_assets::PackFlags {
+    var bits: u32 = 0
+    for name in k.walk.outside {
+        let scope: []u8 = k.store.scope(name)
+        let spelling: []u8 = k.store.spelling(name)
+        bits |= std_assets::name_needs(scope, spelling, slots).bits()
+        if pack != null {
+            let record: ?std_assets::PackRecord = pack.find(
+                scope,
+                spelling,
+                image::spelling_hash(spelling),
+            )
+            if record != null {
+                bits |= record.flags.bits()
+            }
+        }
+    }
+    return std_assets::PackFlags.of_bits(bits)
+}
+
+fn (w: mut WitnessReplay)->reach_kept(signature: usize) {
+    if w.code == null {
+        return
+    }
+    let next: List<usize> = w.code->reach(signature)
+    w->make(next)
+}
+
+// Functions that kept code names, or may.
+fn (w: mut WitnessReplay)->make(functions: []usize) {
+    for of in functions {
+        if w.code != null {
+            w.code.asked->push(w.prefix + u32(of))
+        }
+        w->reach(of)
+    }
+}
+
+// What of a declaration says how its function is called.
+struct KeptShape {
+    params: List<tables::ParamType>,
+    ret: ?checked::Type,
+    view: ?u32,
+    iterator_: bool,
+    place: checked::ResultPlace,
+}
+
+fn KeptShape.of(c: tables::Callee) KeptShape {
+    return KeptShape{
+        params: c.types.params.clone(),
+        ret: c.types.ret,
+        view: c.view,
+        iterator_: c.iterator_,
+        place: c.place,
+    }
+}
+
+// Gives an instance the code that an earlier build made of it, so that nobody copies its template's body.
+// True as well for one that can't be made as that body isn't here.
+fn (w: mut WitnessReplay)->link_kept_instance(
+    out: mut checked::Bodies,
+    types: mut tables::TypeStore,
+    sigs: []tables::PublishedSignature,
+    at: usize,
+) bool {
+    if w.code == null {
+        return false
+    }
+    let f: WitnessInstance = w.instances[at]
+    let parent: ?String
+    let template: u32
+    var absent: ?u32 = null
+    if f.signature < w.declared {
+        let of: Kept = w.code.kept[f.signature]
+        if of.absent {
+            absent = of.row
+        }
+        if of.operator {
+            parent = null
+        } else {
+            parent = of.identity.clone()
+        }
+        template = w.prefix + u32(f.signature)
+    } else {
+        let link: StdLink = w.std_links[f.signature - w.declared]
+        if link.function.declared_operator {
+            parent = null
+        } else {
+            parent = link.parent.clone()
+        }
+        template = link.slot
+    }
+    let args = List<checked::Type>.from(w.arguments(f.type_args))
+    let key: ?String = w.instance_argument_key(mut types, args)
+    let definition: ?u32
+    if parent != null && key != null && w.code.same_types(types, args) {
+        let identity = "I${parent.len()}:${parent}${key}"
+        definition = w.code.store.of_name("kova", identity)
+    } else {
+        definition = null
+    }
+    if definition == null || !w.code.good[usize(definition)] || !w.code.store.has_code(definition) {
+        if absent != null && f.reached {
+            w.code->lack(absent)
+        }
+        return absent != null
+    }
+    if !f.reached {
+        return true
+    }
+    let sig: tables::PublishedSignature = sigs[f.signature]
+    var shape = KeptShape{
+        params: List<tables::ParamType>.new(),
+        ret: sig.ret,
+        view: sig.view,
+        iterator_: sig.iterator_,
+        place: checked::RESULT_PLACES[usize(sig.place)],
+    }
+    for p in sig.params {
+        var param: tables::ParamType = p.clone()
+        param.type = types->subst(p.type, sig.type_params, args)
+        shape.params->push(own param)
+    }
+    let ret: ?checked::Type = sig.ret
+    if ret != null {
+        let concrete: checked::Type = types->subst(ret, sig.type_params, args)
+        shape.ret = concrete
+        w->hold_type(concrete)
+    }
+    w.instances[at].result = shape.ret
+    w.instances[at].body = kept_boundary(mut out, types, shape, template)
+    w.instances[at].stored = true
+    w.instances[at].pack_flags = std_assets::PackFlags{ .. }
+    w.published->push(at)
+    if w.code != null {
+        let next: List<usize> = w.code->follow(definition)
+        w->make(next)
+    }
+    return true
+}
+
+// The body of a function that has code: how it is called, and nothing else.
+fn kept_boundary(
+    out: mut checked::Bodies,
+    types: tables::TypeStore,
+    shape: KeptShape,
+    slot: u32,
+) checked::BodyId {
+    let unnamed: checked::Text = out->intern("")
+    var locals = List<checked::Local>.new()
+    let result: checked::Mode = result_mode(shape.view, shape.place, shape.ret ?? checked::VOID)
+    var modes = List<u8>.from([checked::tag_of(checked::MODES[0..], result)])
+    for i, p in shape.params {
+        let is_origin: bool = shape.view == u32(i)
+        let read_origin: bool = is_origin && !p.writable
+        locals->push(
+            checked::Local{
+                name: unnamed,
+                type: p.type,
+                by_ref: p.writable || read_origin,
+                read_only: read_origin,
+                own_: p.owned,
+                ..
+            },
+        )
+        modes->push(checked::tag_of(checked::MODES[0..], formal_mode(types, p, is_origin)))
+    }
+    let stub = checked::Body{
+        locals: out->add_locals(locals),
+        stmts: checked::Run<checked::Stmt>{ .. },
+        ..
+    }
+    let row = checked::Function{
+        name: unnamed,
+        file: unnamed,
+        params: u32(shape.params.len()),
+        ret: shape.ret,
+        iterator_: shape.iterator_,
+        body: checked::BodyId{ index: 0 },
+        ..
+    }
+    return packed_boundary(mut out, stub, row, modes, shape.view, slot)
+}

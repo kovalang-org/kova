@@ -8,6 +8,7 @@ import std::stderr
 import kova_compiler::c_build
 import kova_compiler::c_table
 import kova_compiler::checker
+import kova_compiler::code_store
 import kova_compiler::diag
 import kova_compiler::index
 import kova_compiler::parser
@@ -34,6 +35,8 @@ struct SlicePlan {
     headers_changed: bool = false,
     // Whether types are written into the files that lack some.
     types: bool = false,
+    // For a build, the code of the index's program.
+    code: ?code_store::Store = null,
 }
 
 // `later` is whether the same edit had a slice before.
@@ -76,6 +79,9 @@ struct Later {
     plan: ?SlicePlan = null,
     // Whether a slice may leave an index.
     may_leave: bool = false,
+    // Whether the files have code after their index, for a build; and that code, for the next round.
+    builds: bool = false,
+    code: ?code_store::Store = null,
     // Of the last check, if it was one of a slice.
     run: ?SliceRun = null,
     // And what the last one found stale, and what all rounds before found to be missing.
@@ -110,6 +116,9 @@ struct SliceRun {
     wants: slice::Wants = slice::Wants{ .. },
     // Why what it says may not be what the program says.
     lost: ?String = null,
+    // Of a build: the program's sources, and the code that the image links beside what is made.
+    texts: List<diag::Source> = List<diag::Source>.new(),
+    code: ?checker::KeptCode = null,
 }
 
 fn (run: SliceRun).verdict(checked: CheckAttempt) Verdict {
@@ -149,39 +158,34 @@ fn (run: SliceRun).doubt(checked: CheckAttempt) ?String {
 
 // Checks the program: a slice of it if there is an index, again with what that was found to lack, and
 // all of it if no slice can tell. `filler` gets the place for the index that a whole check leaves.
-fn (trial: mut CheckTrial)->check_in_rounds(
-    installed: own ?tables::Prefix,
-    read: own ?Read,
+// `first` is the first of these checks.
+fn (input: CheckInput).rounds_after(
+    first: own CheckAttempt,
+    assets: mut CommandStd,
     place: ?reuse::Place,
     filler: mut ?reuse::Filler,
     inv: mut checker::CheckInventory,
     io: std::Io,
-) CheckAttempt!tables::RowError {
-    var checked_: CheckAttempt = try trial.input.attempt(
-        mut trial.assets,
-        own installed,
-        own read,
-        mut inv,
-        io,
-    )
+) CheckAttempt {
+    var checked_: CheckAttempt = own first
     var round: usize = 1
     for {
-        if trial.assets.later.run == null {
+        if assets.later.run == null {
             return checked_
         }
-        let verdict: Verdict = trial.assets.later.run.verdict(checked_)
+        let verdict: Verdict = assets.later.run.verdict(checked_)
         var full: ?String = null
         var edited = false
         match verdict {
             Verdict.Enough => {}
             Verdict.Grow => {
-                let known: ?index::Index = trial.assets.later.run->take_index()
-                if known != null && trial.assets.later->grow(own known) {
+                let known: ?index::Index = assets.later.run->take_index()
+                if known != null && assets.later->grow(own known) {
                     if tells(io) {
                         stderr::print("reuse: round ${round}: ${verdict.why}\n", io)
                     }
                     round += 1
-                    checked_ = trial.input.run_with_library(mut trial.assets, null, mut inv, io)
+                    checked_ = input.run_with_library(mut assets, null, mut inv, io)
                     continue
                 }
                 full = "${verdict.why} again"
@@ -191,9 +195,10 @@ fn (trial: mut CheckTrial)->check_in_rounds(
                 edited = verdict.edited
             }
         }
-        trial.assets.later.more = List<slice::Wants>.new()
-        if trial.assets.later.run != null {
-            trial.assets.later.run.show(full, io)
+        assets.later.more = List<slice::Wants>.new()
+        assets.later.code = null
+        if assets.later.run != null {
+            assets.later.run.show(full, io)
         }
         if full == null {
             return checked_
@@ -202,8 +207,8 @@ fn (trial: mut CheckTrial)->check_in_rounds(
         if edited && place != null {
             filler.* = place.fill(io)
         }
-        trial.assets.indexes = filler != null
-        return trial.input.run_with_library(mut trial.assets, null, mut inv, io)
+        assets.indexes = filler != null
+        return input.run_with_library(mut assets, null, mut inv, io)
     }
 }
 
@@ -224,6 +229,10 @@ fn (l: mut Later)->grow(known: own index::Index) bool {
     }
     l.known = own known
     l.found = mem::replace(mut l.run.found, null)
+    let code: ?checker::KeptCode = mem::replace(mut l.run.code, null)
+    if code != null {
+        l.code = own code.store
+    }
     return true
 }
 
@@ -361,6 +370,7 @@ fn (p: own SlicePlan).units(
         plan.types,
         plan.may_leave,
         tests,
+        own plan.code,
         io,
     )
 }

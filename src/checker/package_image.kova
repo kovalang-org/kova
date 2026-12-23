@@ -39,6 +39,8 @@ pub struct PackageImage {
     functions: List<checked::Function> = List<checked::Function>.new(),
     // The signature of each of `functions`, as instantiation reads it.
     sigs: List<tables::PublishedSignature> = List<tables::PublishedSignature>.new(),
+    // By job, the functions of a slice whose bodies aren't checked, until it is their turn.
+    absent: Map<usize, Absent> = Map<usize, Absent>.new(),
     // The functions and instances the image reaches, once its types are.
     walk: ?WitnessReplay = null,
     // C may call a package export without any call from the program.
@@ -73,6 +75,8 @@ pub struct PackageImage {
     // What an index says of the bodies that aren't checked, and why that isn't enough, if it isn't.
     pub known: ?slice::Known = null,
     pub lacks: ?String = null,
+    // For an image of a slice, the code that there is of the rest.
+    pub code: ?KeptCode = null,
     // Lines for a report, one for each body that is checked for the types it holds.
     pub again: List<String> = List<String>.new(),
     // Whether to make an index of the program, and its parts, or why there is none.
@@ -96,6 +100,11 @@ pub struct PackageImage {
 
 pub fn PackageImage.new(keep: bool, tests: bool) PackageImage {
     return PackageImage{ module: checked::Module.new(), keep: keep, tests: tests, .. }
+}
+
+struct Absent {
+    function: checked::Function,
+    sig: tables::PublishedSignature,
 }
 
 // The source-function slots are consecutive after the installed prefix.
@@ -221,6 +230,46 @@ pub fn (image: mut PackageImage)->publish(
     image.functions->push(row)
 }
 
+// Makes the row of job `nth`, a function whose code is an earlier build's, or that nothing leads to.
+fn (image: mut PackageImage)->declare_absent(
+    input: BodyInput,
+    unit: tables::Unit,
+    nth: usize,
+    job: PackageJob,
+) {
+    if job.callee == null {
+        return
+    }
+    var bodies: checked::Bodies = mem::replace(mut image.module.bodies, checked::Bodies.new())
+    let stub: checked::BodyId = kept_boundary(
+        mut bodies,
+        input.types,
+        KeptShape.of(job.callee),
+        job.slot,
+    )
+    image->publish(mut bodies, unit.src, input, stub, unit.file.decls[job.decl], job.callee, job)
+    image.module.bodies = own bodies
+    image->declared_today(job, unit.src, unit.file)
+    let row: ?checked::Function = image.functions->pop()
+    let sig: ?tables::PublishedSignature = image.sigs->pop()
+    if row == null || sig == null {
+        return
+    }
+    var function: checked::Function = row
+    function.stored = true
+    function.pack_flags = std_assets::PackFlags{ .. }
+    image.absent->put(nth, Absent{ function: function, sig: own sig })
+}
+
+// Publishes it, in its turn: an image numbers its functions as they are written.
+fn (image: mut PackageImage)->publish_absent(nth: usize) {
+    let row: ?Absent = image.absent->remove(nth)
+    if row != null {
+        image.functions->push(row.function)
+        image.sigs->push(own row.sig)
+    }
+}
+
 // Says where the function that was published last is declared.
 fn (image: mut PackageImage)->declared_at(job: PackageJob, src: diag::Source, row: u32, at: u32) {
     if !job.test_ {
@@ -229,6 +278,16 @@ fn (image: mut PackageImage)->declared_at(job: PackageJob, src: diag::Source, ro
             row: row,
             place: slice::place_of(src, at),
             ..
+        }
+    }
+}
+
+// The same in a slice, by its row in the program.
+fn (image: mut PackageImage)->declared_today(job: PackageJob, src: diag::Source, file: ast::File) {
+    if image.known != null {
+        let row: ?u32 = image.known.row_at(job.unit, tables::starts_at(file.decls[job.decl]))
+        if row != null {
+            image->declared_at(job, src, row, image.known.program.row(row).start)
         }
     }
 }
@@ -535,6 +594,13 @@ fn (image: mut PackageImage)->instantiate(
             reach->add_body(i, image.module.bodies, f.body, true)
         }
     }
+    if image.code != null {
+        if image.known != null {
+            image.code->know_types(declaring, image.known, types)
+        }
+        image.code->know(image.functions, image.module.bodies)
+        reach.code = mem::replace(mut image.code, null)
+    }
     var roots = List<usize>.new()
     let main: ?u32 = image.main
     // Every checked test contributes to specialization, including implicit
@@ -581,6 +647,7 @@ fn (image: mut PackageImage)->instantiate(
     reach->resolve_rest(mut image.module.bodies, mut types, image.sigs)
     mem::swap(mut reach.defaults, mut checked_walk.defaults)
     image.pack = mem::replace(mut reach.std_pack, null)
+    image.code = mem::replace(mut reach.code, null)
     return reach
 }
 
@@ -735,6 +802,7 @@ pub fn (image: own PackageImage).finish() ?checked::Module {
             row.body = body
             row.ret = instance.result
             row.pack_flags = instance.pack_flags
+            row.stored = instance.stored
         }
         m->add_function(row)
     }

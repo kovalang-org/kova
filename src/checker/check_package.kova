@@ -338,6 +338,53 @@ fn index_package_methods(
     return hashing
 }
 
+// What a body is checked with that its declaration says.
+fn (active: mut BodyInput)->describe(src: diag::Source, file: ast::File, job: PackageJob) {
+    active.span = job.span
+    active.fact_key = checked::FactKey{ ordinal: job.slot, test_: job.test_, .. }
+    active.is_main = false
+    active.params->clear()
+    active.result = null
+    active.view = null
+    active.twin = false
+    active.fixed_by = null
+    active.place = checked::ResultPlace.None
+    active.name = ""
+    // A recovered name such as Self can bind ERR, which has no type row.
+    active.type_parameters->clear()
+    for param in job.scope {
+        active.type_parameters->put(param.name.clone(), param.type)
+    }
+    let callee: ?tables::Callee = job.callee
+    let d: ast::Decl = file.decls[job.decl]
+    if callee == null {
+        match d {
+            ast::Decl.Test => {
+                active.name = d.value.name.clone()
+                active->test_parameters(d.value, job.test_param)
+            }
+            _ => panic("a test job has a test declaration")
+        }
+        return
+    }
+    match d {
+        ast::Decl.Func => active.name = signature_label(d.value, src, callee)
+        _ => panic("a function job has a function declaration")
+    }
+    // The job says the same, but the body rests on what the table says.
+    let own_row: tables::SignatureRow = active.types.loaded_declaration(job.slot)
+    active.is_main = own_row.is_main
+    active.fixed_by = own_row.fixed_by.clone()
+    active.view = own_row.callee.view
+    active.twin = own_row.callee.twin
+    active.place = own_row.callee.place
+    for p in own_row.callee.types.params {
+        let t: checked::Type = p.type
+        active.params->push(t)
+    }
+    active.result = own_row.callee.types.ret
+}
+
 // Opens file `k` for its bodies. A body is read from the open file while its
 // check changes the input that holds the table, and a default or a caller's
 // repair can read `k` there too: the open file gets a copy of the arena, so
@@ -671,7 +718,7 @@ pub fn check_package(
         stale = List<bool>.new()
     }
     var left = Omitted{ .. }
-    if image.known != null && !image.keep {
+    if image.known != null {
         left = Omitted.of(image.known, units, functions.jobs, first_slot)
         spared = left.spared(image.known, units, functions.jobs)
         for row in image.known.starts {
@@ -693,6 +740,7 @@ pub fn check_package(
             }
         }
     }
+    var described: ?usize = null
     for k, job in functions.jobs {
         let uses: ?BodyUses = spared[k]
         if uses == null {
@@ -728,6 +776,15 @@ pub fn check_package(
         warned->push(RulesWarned.kept(job, uses))
         kept[k] = true
         image.kept += 1
+        if image.keep && !job.test_ {
+            // The declarations are at hand as long as no file is open.
+            if described != job.unit {
+                described = job.unit
+                file_context(files[job.unit], units[job.unit], u32(job.unit), mut input)
+            }
+            input->describe(units[job.unit].src, units[job.unit].file, job)
+            image->declare_absent(input, units[job.unit], k, job)
+        }
     }
     workspace.rules->exchange_job(mut input, mut image.module.bodies, mut diags)
     let backwards: bool = request.backwards && !producing
@@ -772,6 +829,7 @@ pub fn check_package(
             nth = place
         }
         if kept[nth] != (turn >= bodies) {
+            image->publish_absent(nth)
             continue
         }
         image.checked += 1
@@ -799,53 +857,9 @@ pub fn check_package(
         let active: mut BodyInput = mut workspace.rules.input
         // An index has to know each body that lacks types to be written, after an error too.
         active.request_types = units[k].typed && (fast || annotations.rechecked || draft != null)
-        active.span = job.span
-        active.fact_key = checked::FactKey{ ordinal: job.slot, test_: job.test_, .. }
-        active.is_main = false
-        active.params->clear()
-        active.result = null
-        active.view = null
-        active.twin = false
         active.marks_left_out = draft != null
-        active.fixed_by = null
-        active.place = checked::ResultPlace.None
-        active.name = ""
+        active->describe(workspace.rules.src, workspace.rules.file, job)
         let callee: ?tables::Callee = job.callee
-        // A recovered name such as Self can bind ERR, which has no type row.
-        active.type_parameters->clear()
-        for param in job.scope {
-            active.type_parameters->put(param.name.clone(), param.type)
-        }
-        if callee != null {
-            let d: ast::Decl = workspace.rules.file.decls[job.decl]
-            match d {
-                ast::Decl.Func => {
-                    active.name = signature_label(d.value, workspace.rules.src, callee)
-                }
-                _ => panic("a function job has a function declaration")
-            }
-            // The job says the same, but the body rests on what the table says.
-            let own_row: tables::SignatureRow = active.types.loaded_declaration(job.slot)
-            active.is_main = own_row.is_main
-            active.fixed_by = own_row.fixed_by.clone()
-            active.view = own_row.callee.view
-            active.twin = own_row.callee.twin
-            active.place = own_row.callee.place
-            for p in own_row.callee.types.params {
-                let t: checked::Type = p.type
-                active.params->push(t)
-            }
-            active.result = own_row.callee.types.ret
-        } else {
-            let d: ast::Decl = workspace.rules.file.decls[job.decl]
-            match d {
-                ast::Decl.Test => {
-                    active.name = d.value.name.clone()
-                    active->test_parameters(d.value, job.test_param)
-                }
-                _ => panic("a test job has a test declaration")
-            }
-        }
         let before: usize = workspace.rules.diags.items.len()
         let candidates: usize = authority.candidates.len()
         let root: bool = job.is_root(workspace.rules.src, image.tests)
@@ -1068,13 +1082,7 @@ pub fn check_package(
                         job,
                     )
                     if image.known != null {
-                        let row: ?u32 = image.known.row_at(
-                            k,
-                            tables::starts_at(workspace.rules.file.decls[job.decl]),
-                        )
-                        if row != null {
-                            image->declared_at(job, src, row, image.known.program.row(row).start)
-                        }
+                        image->declared_today(job, workspace.rules.src, workspace.rules.file)
                     } else if draft != null {
                         let row: u32 = draft.jobs[nth]
                         image->declared_at(job, src, row, draft.draft.start(row))
