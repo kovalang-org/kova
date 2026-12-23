@@ -20,7 +20,7 @@ import build_darwin
 import native_assets
 import seed_build
 import std_objects
-from bootstrap import release_seed, seed
+from bootstrap import function_order, release_seed, seed
 
 
 class ReleaseBuild(unittest.TestCase):
@@ -107,18 +107,22 @@ class ReleaseBuild(unittest.TestCase):
             product.write_text('changed' if name == mismatch else mode + command)
             return product
 
-        def record(compiler):
+        def record(compiler, name='order'):
             self.assertEqual(compiler, root / 'A')
-            recorded.append(compiler)
+            recorded.append(name)
+            return 'same'
 
         mismatch = None
         recorded = []
         self.assertEqual(release_seed.qualify(build, bridge, fmt, None), root / 'C')
         self.assertEqual(release_seed.qualify(build, bridge, fmt, record), root / 'C')
-        self.assertEqual(recorded, [root / 'A'])
+        self.assertEqual(recorded, ['order', 'order-again'])
         recorded = []
         with self.assertRaisesRegex(ValueError, 'the function order changed nothing'):
-            release_seed.qualify(build, bridge, fmt, lambda _: None)
+            release_seed.qualify(build, bridge, fmt, lambda *_: None)
+        with self.assertRaisesRegex(ValueError, 'two recordings of the function order differ'):
+            release_seed.qualify(build, bridge, fmt, lambda _, name='order': recorded.append(name) or name)
+        recorded = []
         for mismatch, error in [('C', 'release fixpoint mismatch'),
                                 ('rebuilt-format', 'release formatter mismatch'),
                                 ('bridge-development', 'development compiler mismatch'),
@@ -133,6 +137,21 @@ class ReleaseBuild(unittest.TestCase):
                                 ('kova_format', 'release formatter matches development formatter')]:
             with self.subTest(mismatch=mismatch), self.assertRaisesRegex(ValueError, error):
                 release_seed.qualify(build, bridge, fmt, None)
+
+
+    def test_function_order_needs_the_whole_hash_seed(self):
+        code = '10 T kova_start\n20 4 t std::Map.get\n30 4 t core_key.equal\n40 4 t main::main\n'
+        seed_, keys = '50 8 B kova_hash_seed\n', '60 20 b kova_hash_keys\n'
+        split = ''.join(f'{0x60 + 8 * i:x} 8 b kova_hash_keys.{i}\n' for i in range(4))
+        for data, places in [(seed_ + keys, 2), (seed_ + split, 5)]:
+            with patch.object(function_order.subprocess, 'check_output', return_value=code + data):
+                rows, hashes = function_order.functions('kova')
+            self.assertEqual(list(rows), [0x20, 0x30, 0x40])
+            self.assertEqual(len(hashes), places)
+        for data in ('', seed_, keys):
+            with (patch.object(function_order.subprocess, 'check_output', return_value=code + data),
+                  self.assertRaisesRegex(ValueError, 'no hash seed')):
+                function_order.functions('kova')
 
 
 class NativeBuild(unittest.TestCase):

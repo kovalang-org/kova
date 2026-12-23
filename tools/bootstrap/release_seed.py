@@ -1,11 +1,11 @@
 """Produce the proof while capturing it; never infer optimisation from an executable or a log."""
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import chdir
 import hashlib
 import json
 import os
 from pathlib import Path
 import re
-import resource
 import shutil
 import subprocess
 import tarfile
@@ -58,6 +58,16 @@ def shadow(source, proof, target=TARGET):
     receipt = proof / 'release.json'
     receipt.write_text(json.dumps(manifest, indent=2, sort_keys=True) + '\n')
     return seed.digest(receipt)
+
+
+def local(source, proof, ancestor):
+    """The compiler that shadow() builds, for this machine alone: from ANCESTOR, the release-built kova of an earlier
+    commit, instead of the seed, and without the proof. Returns the compiler; its runtime is in PROOF/reference.
+
+    The ancestor's code generator makes only the first compiler. That one makes A, as the seed's development bridge
+    does in shadow(), so from A on both build the same bytes."""
+    generate(source, proof, public=True, ancestor=ancestor)
+    return proof / 'B/kova'
 
 
 def install(proof, expected, cross, dest, target=TARGET):
@@ -115,7 +125,7 @@ def capture(source, proof):
     return result
 
 
-def generate(source, proof, *, public, target=TARGET):
+def generate(source, proof, *, public, target=TARGET, ancestor=None):
     host = seed.host(minimum=(2, 34)) if public else seed.host()
     seed.require(target == TARGET, f'wrong release host for {target}')
     seed.require(target == 'linux-x86_64' or (public and target in ('linux-arm64', MAC)), 'unsupported release host')
@@ -156,7 +166,7 @@ def generate(source, proof, *, public, target=TARGET):
             # symbol table. Use the same pinned LLD as the runtime links.
             deps['CC'] += ' -fuse-ld=lld'
     results = {}
-    products = {parent / 'bin/kova': seed.digest(parent / 'bin/kova')}
+    products = {path: seed.digest(path) for path in (parent / 'bin/kova', *([ancestor] if ancestor else []))}
 
     def inputs():
         if mac:
@@ -176,12 +186,13 @@ def generate(source, proof, *, public, target=TARGET):
     def run(name, args, env):
         print(name, os.getloadavg(), *args, flush=True)
         start = time.monotonic()
-        before = resource.getrusage(resource.RUSAGE_CHILDREN)
         with (proof / f'{name}.log').open('wb') as log:
-            subprocess.run(args, cwd=root, env=env, stdout=log, stderr=subprocess.STDOUT, check=True)
-        after = resource.getrusage(resource.RUSAGE_CHILDREN)
-        cpu = after.ru_utime + after.ru_stime - before.ru_utime - before.ru_stime
-        print(f'{name}: {cpu:.2f}s CPU, {time.monotonic() - start:.2f}s wall', flush=True)
+            process = subprocess.Popen(args, cwd=root, env=env, stdout=log, stderr=subprocess.STDOUT)
+            _, status, used = os.wait4(process.pid, 0)  # its own use: other builds may run beside it
+            process.returncode = os.waitstatus_to_exitcode(status)
+        print(f'{name}: {used.ru_utime + used.ru_stime:.2f}s CPU, {time.monotonic() - start:.2f}s wall', flush=True)
+        if process.returncode:
+            raise subprocess.CalledProcessError(process.returncode, args)
         seed.require(seed_build.compiler_sources(root) == metadata['compiler'], f'{name} changed compiler sources')
 
     def environment(work, driver):
@@ -189,7 +200,9 @@ def generate(source, proof, *, public, target=TARGET):
         env = seed.environment(parent, pin, work)
         env.pop('LIBRARY_PATH')
         env.update(deps)
-        if driver:
+        if ancestor and driver == ancestor:  # it finds its own runtime and std beside it
+            env = {k: v for k, v in env.items() if not k.startswith('KOVA_SELFHOST_')} | dict(KOVA=str(driver))
+        elif driver:
             env.pop('KOVA_SELFHOST_STD_SOURCE')
             env.update(verify_switch.runtime(root, reference), KOVA=str(driver))
         elif target == 'linux-arm64' and FLOOR_SEED.exists():
@@ -199,12 +212,14 @@ def generate(source, proof, *, public, target=TARGET):
             env['KOVA'] = str(FLOOR_SEED)
         return env
 
-    order = proof / 'function-order.txt'
+    order = proof / 'order.txt'
 
-    def record(compiler):
-        print('function order', flush=True)
-        work = proof / 'order'
-        order.write_text(function_order.record(compiler, root, work, environment(work, compiler)))
+    def record(compiler, name='order'):
+        print(name, flush=True)
+        start, work = time.monotonic(), proof / name
+        work.with_suffix('.txt').write_text(function_order.record(compiler, root, work, environment(work, compiler)))
+        print(f'{name}: {time.monotonic() - start:.2f}s wall', flush=True)
+        return seed.digest(work.with_suffix('.txt'))
 
     def build(name, driver=None, *, release=False, command='kova'):
         work = proof / name
@@ -229,19 +244,28 @@ def generate(source, proof, *, public, target=TARGET):
         print(name, results[name]['sha256'], flush=True)
         return product
 
-    bridge = build('development')
-    old_fmt = build('development-format', command='kova_format')
-    # The bridge writes the current image and packs without the seed's sidecars.
-    if mac:
-        with chdir(root):
-            stamp = native_assets.install_darwin(reference, bridge, parent)
-    else:
-        asset_env = environment(proof / 'assets', None)
-        native_assets.install(root, reference, bridge, metadata, asset_env, [], os.environ, cold=public,
-                              reader_host=target)
+    assets = reference / seed.ASSETS
+    with ThreadPoolExecutor(3) as pool:
+        if not mac:  # The runtimes need only sources.
+            asset_env = environment(proof / 'assets', None)
+            runtimes = pool.submit(native_assets.install, root, reference, None, metadata, asset_env, [], os.environ,
+                                   cold=public and not ancestor, reader_host=target)
+        if ancestor:
+            bridge = build('ancestor', ancestor, release=True)
+        else:
+            old_fmt = pool.submit(build, 'development-format', command='kova_format')
+            bridge = build('development')
+            old_fmt = old_fmt.result()
+        # The bridge writes the current image and packs without the seed's sidecars.
+        if mac:
+            with chdir(root):
+                stamp = native_assets.install_darwin(reference, bridge, parent)
+        else:
+            runtimes.result()
+            identity = seed.runtime_id(reference, host['arch'])
+            native_assets.write_std(bridge, assets, native_assets.std_env(root, identity, proof / 'assets'))
     if public:
         writer = seed.digest(reference / 'runtime_index')
-    assets = reference / seed.ASSETS
     (assets / 'commit').write_text(source + '\n')
     seed.require(std == verify_switch.std_inputs(root), 'std changed during install')
     verify_switch.bind_std(assets, std)
@@ -249,7 +273,8 @@ def generate(source, proof, *, public, target=TARGET):
     if public:
         seed.require(binding[:32].hex() == stamp, 'runtime does not match release inputs')
         inventory = seed.inventory(assets)
-    c = qualify(build, bridge, old_fmt, None if mac else record)
+    recorder = None if mac else record
+    c = chain(build, bridge, recorder)[1] if ancestor else qualify(build, bridge, old_fmt, recorder)
     if public:
         with chdir(root):
             current = native_assets.darwin_stamp(build_darwin.sdk_inputs()) if mac else native_assets.asset_stamp(root, metadata)
@@ -286,27 +311,43 @@ def check_package(run, proof, compiler, env):
     seed.require(not errors, '; '.join(errors))
 
 
-def qualify(build, bridge, old_fmt, record):
+def chain(build, bridge, record):
+    """The release compiler as the bridge makes it, A, and as A makes it, B, in the order A's functions run."""
     a = build('A', bridge, release=True)
-    seed.require(seed.digest(a) != seed.digest(bridge), 'release A matches development bridge')
-    if record:
-        record(a)
+    order = record(a) if record else None
     b = build('B', a, release=True)
     seed.require(not record or seed.digest(a) != seed.digest(b), 'the function order changed nothing')
-    c = build('C', b, release=True)
-    seed.require(seed.digest(b) == seed.digest(c), 'release fixpoint mismatch')
-    seed.require(seed.digest(c) != seed.digest(bridge), 'release product matches development bridge')
-    fmt = build('release-format', b, release=True, command='kova_format')
-    again = build('rebuilt-format', c, release=True, command='kova_format')
-    seed.require(seed.digest(fmt) == seed.digest(again), 'release formatter mismatch')
-    seed.require(seed.digest(fmt) != seed.digest(old_fmt), 'release formatter matches development formatter')
-    # The pin may emit different code. Compare two builders running the current code generator.
-    for name, command, label, released in (('development', 'kova', 'compiler', c),
-                                           ('format', 'kova_format', 'formatter', fmt)):
-        expected = build('bridge-' + name, bridge, command=command)
-        actual = build('candidate-' + name, c, command=command)
-        seed.require(seed.digest(actual) == seed.digest(expected), f'development {label} mismatch')
-        seed.require(seed.digest(actual) != seed.digest(released), f'release {label} matches development {label}')
-        if command == 'kova':
-            seed.require(seed.digest(actual) != seed.digest(a), 'release A matches development compiler')
+    return a, b, order
+
+
+def qualify(build, bridge, old_fmt, record):
+    commands = {'development': 'kova', 'format': 'kova_format'}
+    # Builds that don't need each other's product run side by side, at most three with the chain's own.
+    with ThreadPoolExecutor(2) as pool:
+        def side(name, driver, **options):
+            return pool.submit(build, name, driver, **options)
+
+        # The pin may emit different code. Compare two builders running the current code generator.
+        expected = {name: side('bridge-' + name, bridge, command=command) for name, command in commands.items()}
+        a, b, order = chain(build, bridge, record)
+        seed.require(seed.digest(a) != seed.digest(bridge), 'release A matches development bridge')
+        # B and C share one order, so their comparison can't show that it changes from run to run.
+        again = pool.submit(record, a, 'order-again') if record else None
+        fmt = side('release-format', b, release=True, command='kova_format')
+        c = build('C', b, release=True)
+        seed.require(seed.digest(b) == seed.digest(c), 'release fixpoint mismatch')
+        seed.require(seed.digest(c) != seed.digest(bridge), 'release product matches development bridge')
+        rebuilt = side('rebuilt-format', c, release=True, command='kova_format')
+        actual = {name: side('candidate-' + name, c, command=command) for name, command in commands.items()}
+        if record:
+            seed.require(again.result() == order, 'two recordings of the function order differ')
+        fmt = fmt.result()
+        seed.require(seed.digest(fmt) == seed.digest(rebuilt.result()), 'release formatter mismatch')
+        seed.require(seed.digest(fmt) != seed.digest(old_fmt), 'release formatter matches development formatter')
+        for name, label, released in (('development', 'compiler', c), ('format', 'formatter', fmt)):
+            product = actual[name].result()
+            seed.require(seed.digest(product) == seed.digest(expected[name].result()), f'development {label} mismatch')
+            seed.require(seed.digest(product) != seed.digest(released), f'release {label} matches development {label}')
+            if name == 'development':
+                seed.require(seed.digest(product) != seed.digest(a), 'release A matches development compiler')
     return c

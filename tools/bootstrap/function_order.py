@@ -7,11 +7,16 @@ by side, a small build or test saves about 11 MiB of its peak memory.
 release_seed.py records its first release compiler and builds the next two in that order. The list is made from the
 source it orders and kept nowhere, so it can't go stale. Recording is a debugger's: a breakpoint at each function,
 lifted when it is first hit. It needs Linux on x86-64 or arm64, and no privileges.
+
+A process seeds its hashes at random, and some functions run only when two hashes collide. So the recorder gives each
+command one fixed seed, written into its memory: otherwise two recordings of one compiler can differ, and so do the
+compilers built from them. The release build records twice to prove that nothing else is left to chance.
 """
 import ctypes
 import os
 from pathlib import Path
 import platform
+import re
 import signal
 import subprocess
 
@@ -29,7 +34,7 @@ TRACEME, CONT, DETACH, SETOPTIONS, GETEVENTMSG, GETREGSET, SETREGSET = 0, 7, 17,
 FORK, VFORK, CLONE, EXEC = 1, 2, 3, 4
 EXITKILL = 1 << 20
 PRSTATUS = 1
-WALL = 0x40000000
+WALL = 0x40000000 | 0x20000000  # __WALL, and __WNOTHREAD: another thread's children are that thread's to wait for
 MACHINES = {'x86_64': (b'\xcc', 27, 16, 1), 'aarch64': (b'\x00\x00\x20\xd4', 34, 32, 0)}
 libc = ctypes.CDLL(None, use_errno=True)
 
@@ -46,18 +51,25 @@ def ptrace(request, pid, address=0, data=0):
 
 
 def functions(kova):
-    """{address: symbol} of the functions Kova compiled, which the linker keeps together."""
-    rows = {}
-    for line in subprocess.check_output(['nm', '--defined-only', kova], text=True).splitlines():
-        address, kind, *name = line.split(None, 2)
-        if kind in 'tT' and name:
-            rows[int(address, 16)] = name[0]
+    """{address: symbol} of the functions Kova compiled, which the linker keeps together, and the (address, size) of
+    the runtime's hash seed and of the keys it draws from it (lib/runtime/core/core.h)."""
+    rows, hashes = {}, []
+    for line in subprocess.check_output(['nm', '-S', '--defined-only', kova], text=True).splitlines():
+        if not (row := re.fullmatch(r'(\w+) (?:(\w+) )?(\w) (.+)', line)):
+            continue
+        address, size, kind, name = row.groups()
+        if kind in 'tT':
+            rows[int(address, 16)] = name
+        elif kind in 'bB' and name.startswith('kova_hash_'):
+            hashes.append((int(address, 16), int(size, 16)))
+    if sum(size for _, size in hashes) != 40:  # one word and four; a compiler may split them into several symbols
+        raise ValueError(f'{kova}: no hash seed to fix; did the runtime rename it?')
     own = [address for address, name in rows.items() if '::' in name]
     first, last = min(own), max(own)
-    return {address: name for address, name in sorted(rows.items()) if first <= address <= last}
+    return {address: name for address, name in sorted(rows.items()) if first <= address <= last}, hashes
 
 
-def run(kova, args, rows, cwd, env):
+def run(kova, args, rows, hashes, cwd, env):
     """The addresses in rows that this command enters."""
     trap, words, pc, past = MACHINES[platform.machine()]
     pid = os.fork()
@@ -81,7 +93,7 @@ def run(kova, args, rows, cwd, env):
     for address in rows:
         os.pwrite(memory, trap, base + address)
     ptrace(CONT, pid)
-    hit, started, forked = set(), set(), set()
+    hit, started, forked, seeded = set(), set(), set(), False
     registers = (ctypes.c_uint64 * words)()
     vector = Iovec(ctypes.addressof(registers), ctypes.sizeof(registers))
 
@@ -117,6 +129,11 @@ def run(kova, args, rows, cwd, env):
         elif stop == signal.SIGTRAP:
             ptrace(GETREGSET, task, PRSTATUS, ctypes.addressof(vector))
             address = registers[pc] - past - base
+            if not seeded and any(any(os.pread(memory, size, base + at)) for at, size in hashes):
+                # Start-up has just set the seed, and no function has hashed yet.
+                for at, size in hashes:
+                    os.pwrite(memory, b'\x01' * size, base + at)
+                seeded = True
             if address in rows:
                 hit.add(address)
                 os.pwrite(memory, code[address], base + address)
@@ -131,6 +148,8 @@ def run(kova, args, rows, cwd, env):
             deliver = stop
         ptrace(CONT, task, data=deliver)
     os.close(memory)
+    if not seeded:
+        raise ValueError(f'kova {" ".join(args)}: its hash seed was never set')
     if status:
         raise ValueError(f'kova {" ".join(args)}: exit {status}\n{(cwd / "log").read_text()[-2000:]}')
     return hit
@@ -142,10 +161,10 @@ def record(kova, source, work, env):
     for name, text in SMALL.items():
         (work / 'small' / name).parent.mkdir(parents=True, exist_ok=True)
         (work / 'small' / name).write_text(text)
-    rows = functions(kova)
+    rows, hashes = functions(kova)
     order = {}
     for args in (['check', 'small'], ['build', '--out-dir=out', 'small'], ['test', 'small'],
                  ['build', '--release', '--out-dir=out', 'small'],
                  ['check', str(source)], ['build', '--out-dir=out', str(source / 'cmd/kova')]):
-        order.update(dict.fromkeys(sorted(run(kova, args, rows, work, env))))
+        order.update(dict.fromkeys(sorted(run(kova, args, rows, hashes, work, env))))
     return ''.join(f'{rows[address]}\n' for address in order)

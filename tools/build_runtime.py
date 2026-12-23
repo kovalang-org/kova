@@ -2,6 +2,8 @@
 """Build Linux native assets or a standalone x86-64 written development runtime. See vendor/runtime/VENDOR.md."""
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
+from functools import partial
 import hashlib
 import json
 import os
@@ -103,6 +105,13 @@ def variants(full):
                 return
 
 
+def parallel(work):
+    """Calls each function of WORK, as many at once as there are CPUs, at most 6: a C compile here peaks at
+    about 200 MB, and other builds may share the machine. The results keep WORK's order."""
+    with ThreadPoolExecutor(min(6, os.cpu_count())) as pool:
+        return list(pool.map(lambda call: call(), work))
+
+
 def build_c(runtime, obj, headers, *, host_linker=None, cross=False):
     full = cross or host_linker is not None
     for triple in PINS if full else (TARGET,):
@@ -141,31 +150,31 @@ def build_musl(runtime, obj, headers, triple, host_linker, full):
     common = ['-fvisibility=hidden', '-pthread', '-fstack-clash-protection', '-ffp-contract=off', '-fno-math-errno']
 
     def compile_one(source, output, flags):
-        path = obj / output
+        path = obj / triple / output
         path.parent.mkdir(parents=True, exist_ok=True)
         subprocess.run([*cc, *flags, source, '-o', path], check=True, env=C_ENV)
         return path
 
-    def archive(name, objects):
-        subprocess.run(['ar', 'rcsD', target / f'libkova-{name}.a', *objects], check=True, env=C_ENV)
-
     base = [*common, '-std=gnu11', '-Wno-psabi']
-    for name, variant in variants(full):
-        archive(name, [compile_one('lib/runtime/object.c', 'object.o', [*base, *variant, '-DKOVA_BUNDLED_HEAP=1'])])
-    archive('heap', [compile_one('vendor/mimalloc/src/static.c', 'kova-heap.o', [
-        '-O2', '-Ivendor/mimalloc/include', '-DMI_KOVA_LAZY_INIT=1', '-ftls-model=local-exec',
-        '-DMI_MALLOC_OVERRIDE', '-DNDEBUG'])])
-    shutil.copyfile('vendor/mimalloc/LICENSE', target / 'mimalloc-LICENSE')
-
     std = Path('lib/std')
     sources = [Path(s) for s in tomllib.loads((std / 'kova.toml').read_text())['c']['sources']]
     dirs = dict.fromkeys(f'-I{std / d}' for s in sources for d in (s.parent, s.parts[0]))
     # Preserve manifest order and distinct objects with the same basename.
     flags = [*common, '-O2', '-fno-optimize-sibling-calls', *dirs, '-include']
-    archive('std', [
-        compile_one(std / s, s.with_suffix('.o'), [*flags, std / s.parts[0] / f'{s.parts[0]}_names.h'])
-        for s in sources
-    ])
+    # The largest first: the rest fill the other CPUs meanwhile.
+    objects = [('heap', 'vendor/mimalloc/src/static.c', 'kova-heap.o', [
+        '-O2', '-Ivendor/mimalloc/include', '-DMI_KOVA_LAZY_INIT=1', '-ftls-model=local-exec',
+        '-DMI_MALLOC_OVERRIDE', '-DNDEBUG'])]
+    objects += [(name, 'lib/runtime/object.c', f'{name}/object.o', [*base, *variant, '-DKOVA_BUNDLED_HEAP=1'])
+                for name, variant in variants(full)]
+    objects += [('std', std / s, Path('std') / s.with_suffix('.o'),
+                 [*flags, std / s.parts[0] / f'{s.parts[0]}_names.h']) for s in sources]
+    archives = {}
+    for (name, *_), path in zip(objects, parallel([partial(compile_one, *args) for _, *args in objects])):
+        archives.setdefault(name, []).append(path)
+    for name, paths in archives.items():
+        subprocess.run(['ar', 'rcsD', target / f'libkova-{name}.a', *paths], check=True, env=C_ENV)
+    shutil.copyfile('vendor/mimalloc/LICENSE', target / 'mimalloc-LICENSE')
 
     if host_linker and triple == f'{host_arch()}-linux-musl':
         build_host(runtime, obj, base, std, sources, flags, host_linker)
@@ -186,35 +195,40 @@ def build_host(runtime, obj, base, std, sources, flags, host_linker):
     heap = obj / 'private.o'
     clang('-O2', '-fvisibility=hidden', '-Ivendor/mimalloc/include', '-include', 'vendor/mimalloc/kova_names.h',
           '-DNDEBUG', '-DMI_KOVA_LOCAL_THP=1', '-c', 'vendor/mimalloc/src/static.c', '-o', heap)
+
     def shared(name, *inputs):
         clang('-shared', f'--ld-path={host_linker}', *inputs, '-pthread', '-Wl,--no-as-needed', '-lm',
               '-o', runtime / f'lib{name}.so')
 
     def private(name, *options):
-        combined = gnu / f'{name}.o'
-        clang(*base, *options, '-DKOVA_LINK_PRIVATE_HEAP=1', '-c', 'lib/runtime/object.c', '-o', obj / 'host.o')
-        subprocess.run([host_linker, '-r', obj / 'host.o', heap, '-o', combined], env=C_ENV, check=True)
+        combined, host = gnu / f'{name}.o', obj / f'{name}.o'
+        clang(*base, *options, '-DKOVA_LINK_PRIVATE_HEAP=1', '-c', 'lib/runtime/object.c', '-o', host)
+        subprocess.run([host_linker, '-r', host, heap, '-o', combined], env=C_ENV, check=True)
         return combined
 
-    # Libraries always use threads and never trace frames, even in development.
-    for mode, optimization in MODES.items():
-        private(f'kova-runtime-{mode}-threads-library', *optimization, '-DKOVA_LIBRARY=1')
-    for runtime_name, variant in variants(True):
-        name = f'kova-{runtime_name}'
-        combined = private(name, *variant)
-        shared(name, combined)
-        # The checked shared runtime switches heaps at start-up. The checked
-        # system link uses checking from the first allocation. Neither links mimalloc.
-        shared(name + '-checked', *base, *variant, 'lib/runtime/object.c')
-        clang(*base, *variant, '-DKOVA_LINK_CHECKED_HEAP=1', '-c', 'lib/runtime/object.c',
-              '-o', gnu / f'{name}-checked.o')
+    def runtime_shared(name, variant):
+        shared(name, private(name, *variant))
 
-    for module in dict.fromkeys(s.parts[0] for s in sources):
+    def module_shared(module):
         exports = obj / f'{module}.map'
         exports.write_text(f'{{ global: kova_{module}_*; local: *; }};\n')
         clang('-shared', f'--ld-path={host_linker}', *flags, std / module / f'{module}_names.h',
               *(std / s for s in sources if s.parts[0] == module),
               f'-Wl,--version-script={exports}', '-o', runtime / 'std' / f'{module}.so')
+
+    work = [partial(module_shared, module) for module in dict.fromkeys(s.parts[0] for s in sources)]
+    # Libraries always use threads and never trace frames, even in development.
+    work += [partial(private, f'kova-runtime-{mode}-threads-library', *optimization, '-DKOVA_LIBRARY=1')
+             for mode, optimization in MODES.items()]
+    for runtime_name, variant in variants(True):
+        name = f'kova-{runtime_name}'
+        # The checked shared runtime switches heaps at start-up. The checked
+        # system link uses checking from the first allocation. Neither links mimalloc.
+        work += [partial(runtime_shared, name, variant),
+                 partial(shared, name + '-checked', *base, *variant, 'lib/runtime/object.c'),
+                 partial(clang, *base, *variant, '-DKOVA_LINK_CHECKED_HEAP=1', '-c', 'lib/runtime/object.c',
+                         '-o', gnu / f'{name}-checked.o')]
+    parallel(work)
 
 
 def build_index_writer(work, kova, env):

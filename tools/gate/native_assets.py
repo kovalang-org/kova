@@ -133,16 +133,18 @@ def asset_stamp(root, metadata):
 
 
 def install(root, prefix, binary, metadata, seed_env, queue, environment, *, cold=False, reader_host=None):
+    """The runtimes and, written by BINARY, the std assets. Without BINARY, the runtimes alone: they need only sources,
+    so a release builds them beside its first compiler and calls write_std itself. COLD compiles the C anew."""
     sdk = metadata['toolchain']['tools']
     linker = metadata['toolchain']['linker']
 
     def inputs():
         stamp = asset_stamp(root, metadata)
-        return dict(stamp=stamp, builder=baseline.digest(metadata), std_writer=runtime.digest(binary))
+        return dict(stamp=stamp, builder=baseline.digest(metadata), std_writer=binary and runtime.digest(binary))
 
     def build(dest, record):
         subprocess.run([*queue, '/usr/bin/env', '-i', *(f'{k}={v}' for k, v in seed_env.items()),
-                        sys.executable, '-B', __file__, dest, record['stamp'], binary, sdk, linker,
+                        sys.executable, '-B', __file__, dest, record['stamp'], binary or '', sdk, linker,
                         *(['--cold'] if cold else [])],
                        cwd=root, env=environment, check=True)
         builder = Path(metadata['path'])
@@ -150,7 +152,7 @@ def install(root, prefix, binary, metadata, seed_env, queue, environment, *, col
         if seed_build.inputs(root, builder, metadata['mode'], metadata['seed'], reader_host=reader_host) != metadata:
             raise ValueError('compiler inputs changed while generating assets')
 
-    if cold:
+    if cold or not binary:
         prefix.mkdir()
         record = inputs()
         build(prefix, record)
@@ -185,9 +187,13 @@ def produce(dest, stamp, binary, sdk, linker, mode=None):
         runtime.write_index(work, os.environ['KOVA'], dest / 'bin', stamp, full=True)
         # Cross installs index the Darwin archives once those arrive separately.
         (work / 'runtime_index').rename(dest / 'runtime_index')
-        env = dict(PATH='/usr/bin', LC_ALL='C', HOME=tmp, TMPDIR=tmp, KOVA_SELFHOST_RUNTIME_ID=stamp,
-                   KOVA_SELFHOST_STD_SOURCE=str(root / 'lib/std'))
-        write_std(binary, dest / 'bin/kova-runtime', env)
+        if binary:
+            write_std(binary, dest / 'bin/kova-runtime', std_env(root, stamp, tmp))
+
+
+def std_env(root, stamp, home):
+    return dict(PATH='/usr/bin', LC_ALL='C', HOME=str(home), TMPDIR=str(home), KOVA_SELFHOST_RUNTIME_ID=stamp,
+                KOVA_SELFHOST_STD_SOURCE=str(root / 'lib/std'))
 
 
 def darwin_stamp(sdk):

@@ -7,7 +7,9 @@ import sys
 from tempfile import TemporaryDirectory
 import threading
 import time
+from types import SimpleNamespace
 import unittest
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import kova_at  # noqa: E402
@@ -118,8 +120,64 @@ class Buildable(unittest.TestCase):
             kova_at.buildable(kova_at.resolve('HEAD', repo), repo)
 
 
+class Ancestor(unittest.TestCase):
+    def test_the_newest_complete_install_of_an_ancestor_is_kept_from_prune(self):
+        with TemporaryDirectory() as folder:
+            repo, base = Path(folder) / 'repo', Path(folder) / 'base'
+            repo.mkdir(), base.mkdir()
+            git = lambda *a: kova_at.git('-c', 'user.name=t', '-c', 'user.email=t@t', *a, cwd=repo)  # noqa: E731
+            git('init', '-q', '-b', 'main')
+            shas = []
+            for day, switch in enumerate(((), (), (), ('-b', 'side'), ('main',))):
+                if switch:
+                    git('checkout', '-q', *switch)
+                with mock.patch.dict(os.environ, GIT_COMMITTER_DATE=f'2026-01-0{day + 1}T00:00:00Z'):
+                    git('commit', '-q', '--allow-empty', '-m', str(day))
+                shas.append(git('rev-parse', 'HEAD'))
+            head = shas[-1]
+            with kova_at.ancestor(head, base, repo) as near:
+                self.assertIsNone(near)
+            for sha in shas:  # HEAD's own and the side branch's never count
+                install(base, FakeBuilder(), sha)
+            (base / f'{shas[2][:9]}-release/REVISION').unlink()
+            os.utime(base / f'{shas[1][:9]}-release/REVISION', (0, 0))
+            with kova_at.ancestor(head, base, repo) as near:
+                self.assertEqual(near, base / f'{shas[1][:9]}-release')
+                self.assertEqual(kova_at.prune(1, base=base), [])
+            self.assertEqual(kova_at.prune(1, base=base), [near])
+
+    def test_an_ancestor_that_fails_gives_way_to_the_whole_build(self):
+        with TemporaryDirectory() as folder:
+            proof, near = Path(folder) / 'proof', Path(folder) / 'near'
+            for error in (None, subprocess.CalledProcessError(1, ['kova']), ValueError('changed')):
+                calls = []
+
+                def local(sha, proof, kova):
+                    proof.mkdir()
+                    calls.append(kova)
+                    if error:
+                        raise error
+                    return proof / 'B/kova'
+
+                def shadow(sha, proof):
+                    self.assertFalse(proof.exists())
+                    calls.append('seed')
+
+                with self.subTest(error=error):
+                    recipe = SimpleNamespace(local=local, shadow=shadow)
+                    built = proof / ('C/kova' if error else 'B/kova')
+                    self.assertEqual(kova_at.compiler(recipe, SHA, proof, near), built)
+                    self.assertEqual(calls, [near / 'bin/kova', *(['seed'] if error else [])])
+                if not error:
+                    proof.rmdir()
+            for recipe, install_ in ((recipe, None), (SimpleNamespace(shadow=shadow), near)):
+                calls = []
+                self.assertEqual(kova_at.compiler(recipe, SHA, proof, install_), proof / 'C/kova')
+                self.assertEqual(calls, ['seed'])
+
+
 class Prune(unittest.TestCase):
-    def test_removes_only_old_unlocked_installs_of_its_own_naming(self):
+    def test_removes_only_old_unlocked_installs_and_scratch_of_its_own_naming(self):
         with TemporaryDirectory() as folder:
             base = Path(folder)
             old, fresh, busy, other = (base / n for n in ('aaaaaaaaa-ReleaseFast', 'bbbbbbbbb-release',
@@ -127,15 +185,19 @@ class Prune(unittest.TestCase):
             for prefix in (old, fresh, busy, other):
                 prefix.mkdir()
                 (prefix / 'REVISION').write_text('x')
+            killed, running = base / 'kova-at-killed', base / 'kova-at-running'
+            killed.mkdir(), running.mkdir()
             long_ago = time.time() - 10 * 86400
+            os.utime(killed, (long_ago, long_ago))
             for path in (old, busy, other):
                 os.utime(path / 'REVISION', (long_ago, long_ago))
                 os.utime(path, (long_ago, long_ago))
             with open(kova_at.lock_path(base, busy.name), 'w') as lock:
                 kova_at.fcntl.flock(lock, kova_at.fcntl.LOCK_EX)
-                self.assertEqual(kova_at.prune(7, base=base), [old])
+                self.assertEqual(kova_at.prune(7, base=base), [killed, old])
+                self.assertEqual(kova_at.prune(0, base=base), [fresh])
             self.assertEqual(sorted(p.name for p in base.iterdir() if p.is_dir()),
-                             [fresh.name, busy.name, other.name])
+                             [busy.name, other.name, running.name])
 
 
 if __name__ == '__main__':

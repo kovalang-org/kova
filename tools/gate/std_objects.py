@@ -1,4 +1,5 @@
 """PIE members for system links. Hosted and bundled libc are distinct targets."""
+from functools import partial
 import hashlib
 from itertools import chain
 import os
@@ -59,10 +60,13 @@ def build(assets, headers):
                 raise ValueError('hosted std objects require glibc 2.34 or later')
             abi = 'glibc-2.' + defines['__GLIBC_MINOR__']
         (dest / 'abi').write_text(abi)
-        for words in jobs(root):
+
+        def compile_one(words):
             output = dest / (words[-1] + '.o')
             output.parent.mkdir(parents=True, exist_ok=True)
             subprocess.run([*cc, *words, '-o', output], cwd=root, env=ENV, check=True)
+
+        runtime.parallel([partial(compile_one, words) for words in jobs(root)])
 
 
 def receipts(root, dest, digest, abi):

@@ -2,11 +2,14 @@
 """Print the install prefix of the release-built kova of a commit, building it once per host.
 
     tools/kova_at.py REF            → kova-base/<sha9>-release in /var/tmp
-    tools/kova_at.py --prune DAYS   remove installs unused for DAYS days
+    tools/kova_at.py --prune DAYS   remove installs unused for DAYS days, and what killed builds left
 
-The build is the commit's own checked release build (tools/bootstrap/release_seed.py): from its public bootstrap
-seed, fetched if missing, the compiler builds itself until two generations agree. It needs Python 3.12, git and the
-system's C tools, no Zig. So REF must have that recipe: commits before 14beca901, which only Zig builds, are refused.
+The build is the commit's own release build (tools/bootstrap/release_seed.py). The newest install of one of its
+ancestors, if there is one, builds its first compiler, and the proof that releases need is left out: about a minute,
+for the same compiler. Without an ancestor's install, or if that fails, it is the whole checked build: from the public
+bootstrap seed, fetched if missing, the compiler builds itself until two generations agree. Both need Python 3.12, git,
+the seed and the system's C tools, no Zig. So REF must have that recipe: commits before 14beca901, which only Zig
+builds, are refused.
 
 The prefix holds bin/kova, bin/kova-runtime and REVISION (full sha, `release` and `seed MANIFEST` on three lines),
 the stamp bench/baseline_pair.py reads; it is written last, so a prefix without a matching stamp is unfinished
@@ -19,6 +22,8 @@ stamp's mtime, which --prune reads.
 """
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
+import contextlib
 import fcntl
 import os
 from pathlib import Path
@@ -70,6 +75,22 @@ def complete(prefix, sha):
     return lines[:2] == [sha, MODE] and (prefix / 'bin/kova').is_file()
 
 
+@contextlib.contextmanager
+def ancestor(sha, base, root=ROOT):
+    """The newest complete install in BASE of an ancestor of SHA, or None, kept from --prune meanwhile."""
+    installed = {path.name for path in base.glob(f'*-{MODE}')}
+    for parent in git('rev-list', sha, cwd=root).splitlines()[1:] if installed else ():
+        name = f'{parent[:9]}-{MODE}'
+        if name in installed:
+            with open(lock_path(base, name), 'w') as lock:
+                with contextlib.suppress(BlockingIOError):
+                    fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                    if complete(base / name, parent):
+                        yield base / name
+                        return
+    yield None
+
+
 def build(sha, prefix):
     """Installs kova at SHA into PREFIX from a throwaway detached worktree, through heavy.sh's build tokens on a
     shared host. Returns the manifest digest of the seed it started from."""
@@ -81,8 +102,9 @@ def build(sha, prefix):
         queue = [str(ROOT / 'tools/heavy.sh'), 'build', '--'] if SHARED_HOST else []
         # The release recipe takes the system's linker; a workflow's macOS archives belong to its own commit.
         env = {k: v for k, v in os.environ.items() if k not in ('KOVA_TOOL_LINKER_DIR', 'GITHUB_ACTIONS')}
-        sp.run([*queue, sys.executable, '-B', str(Path(__file__).resolve()), '_build', str(tree), sha, str(scratch)],
-               cwd=tree, env=env, check=True, stdout=sys.stderr)
+        with ancestor(sha, prefix.parent) as near:
+            sp.run([*queue, sys.executable, '-B', str(Path(__file__).resolve()), '_build', str(tree), sha, str(scratch),
+                    *([str(near)] if near else [])], cwd=tree, env=env, check=True, stdout=sys.stderr)
         if prefix.exists():
             shutil.rmtree(prefix)
         (scratch / 'install').rename(prefix)
@@ -93,7 +115,20 @@ def build(sha, prefix):
         shutil.rmtree(scratch, ignore_errors=True)
 
 
-def build_in(tree, sha, out):
+def compiler(release_seed, sha, proof, near):
+    """SHA's release compiler, built in PROOF: from NEAR, an ancestor's install, or else by the whole checked build."""
+    if near and hasattr(release_seed, 'local'):  # an older commit's recipe has only the whole build
+        try:
+            return release_seed.local(sha, proof, near / 'bin/kova')
+        except (sp.CalledProcessError, OSError, ValueError) as e:
+            print(f'kova_at: {near.name} could not build {sha[:9]}: {e}\n'
+                  'kova_at: building it from the seed', flush=True)
+            shutil.rmtree(proof, ignore_errors=True)
+    release_seed.shadow(sha, proof)
+    return proof / 'C/kova'
+
+
+def build_in(tree, sha, out, near=None):
     """In TREE, SHA's checkout, with its own modules: its release build, bound to its runtime as OUT/install."""
     sys.path[:0] = [str(tree / 'tools'), str(tree / 'tools/gate')]
     from bootstrap import release_seed, seed
@@ -111,12 +146,14 @@ def build_in(tree, sha, out):
         if hasattr(seed, 'compiler_deps'):
             sp.run([sys.executable, '-I', '-S', tree / 'tools/bootstrap/seed.py', 'deps', builder, pin], check=True)
     proof = out / 'proof'
-    release_seed.shadow(sha, proof)
-    install, binary, source = proof / 'reference', proof / 'C/kova', proof / 'source'
+    with ThreadPoolExecutor(1) as pool:
+        darwin = pool.submit(native_assets.darwin, tree, out) if sys.platform == 'linux' else None
+        binary = compiler(release_seed, sha, proof, near)
+    install, source = proof / 'reference', proof / 'source'
     try:
-        if sys.platform != 'linux':
+        if not darwin:
             raise native_assets.remote_run.NotRun('only a Linux install links for other systems')
-        darwin = native_assets.darwin(source, out)
+        darwin = darwin.result()
     except native_assets.remote_run.NotRun as e:
         print(f'kova_at: no macOS links: {e}')
         binary.rename(install / 'bin/kova')
@@ -149,7 +186,7 @@ def install(sha, *, base=BASE, builder=build):
             if not complete(prefix, sha):
                 stamp = prefix / 'REVISION'
                 stamp.unlink(missing_ok=True)  # a stale or foreign stamp must not outlive a failed build
-                print(f'kova_at: building {name} (about 6 minutes)', file=sys.stderr)
+                print(f'kova_at: building {name} (about 1 minute from an ancestor, 4 from the seed)', file=sys.stderr)
                 seed = builder(sha, prefix)
                 if not (prefix / 'bin/kova').is_file():
                     raise SystemExit(f'kova_at: the build left no {prefix}/bin/kova')
@@ -161,9 +198,14 @@ def install(sha, *, base=BASE, builder=build):
 
 
 def prune(days, *, base=BASE, now=None):
-    """Removes installs whose stamp (or, unfinished, directory) is older than DAYS; skips any being built."""
-    cutoff = (now or time.time()) - days * 86400
-    removed = []
+    """Removes installs whose stamp (or, unfinished, directory) is older than DAYS; skips any being built. Also what
+    a killed build left: a scratch directory a day old or more is no running build's."""
+    now = now or time.time()
+    cutoff = now - days * 86400
+    dead = min(cutoff, now - 86400)
+    removed = [path for path in sorted(base.glob('kova-at-*')) if path.stat().st_mtime < dead]
+    for scratch in removed:
+        shutil.rmtree(scratch)  # Git drops its worktree's record by itself
     for prefix in sorted(base.iterdir()) if base.is_dir() else ():
         if not (prefix.is_dir() and NAME.fullmatch(prefix.name)):
             continue
@@ -183,7 +225,7 @@ def prune(days, *, base=BASE, now=None):
 def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
     if argv[:1] == ['_build']:
-        return build_in(Path(argv[1]), argv[2], Path(argv[3]))
+        return build_in(Path(argv[1]), argv[2], Path(argv[3]), *map(Path, argv[4:]))
     p = argparse.ArgumentParser(description=__doc__.split('\n')[0])
     p.add_argument('ref', nargs='?', help='commit-ish to build (refused if it is HEAD with uncommitted changes)')
     p.add_argument('--prune', type=float, metavar='DAYS', help=f'remove installs in {BASE} unused for DAYS days')
