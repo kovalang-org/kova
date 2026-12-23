@@ -78,9 +78,16 @@ def reports(kova, folder, programs, permits=None):
                         'XDG_CACHE_HOME': str(folder / 'cache')}
     ran = subprocess.run([kova, 'check', '--internal-check-batch', *folders], input=permits or '\n' * len(folders), env=env,
                          capture_output=True, text=True, timeout=600)
-    codes = [json.loads(line)['status'] for line in ran.stdout.splitlines()]
-    said = [part.splitlines()[1:] for part in ('\n' + ran.stderr).split('\nreuse: program ')[1:]]
-    assert ran.returncode == 0 and len(codes) == len(said) == len(folders), (ran.returncode, ran.stdout, ran.stderr)
+    results = [json.loads(line) for line in ran.stdout.splitlines()]
+    codes = [result['status'] for result in results]
+    parts = iter([part.splitlines()[1:] for part in ('\n' + ran.stderr).split('\nreuse: program ')[1:]])
+    said = []
+    for result in results:
+        # A check that writes a type into the source checks again, and reports both.
+        if re.search('^typed  ', result['output'], re.M):
+            next(parts)
+        said.append(next(parts))
+    assert ran.returncode == 0 and len(codes) == len(folders) and not list(parts), (ran.returncode, ran.stdout, ran.stderr)
     return [(code, [line.removeprefix('reuse: ') for line in lines]) for code, lines in zip(codes, said)]
 
 
