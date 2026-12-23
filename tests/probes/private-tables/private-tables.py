@@ -83,6 +83,39 @@ CODE = [
     ('src/checked/direct_reads.kova', '', [reader(field, 'Module', field + '.items') for field in CHECKED]),
 ]
 
+# A plain list, map or set in the plan or in the checked program notes nothing, so one that a body fills and a later
+# body reads goes unseen: what a table may not be has to be named here, with the reason.
+ONE = 'one body\'s own, empty again when it ends'
+WORK = 'emptied by the planning of one recipe before it ends'
+REPORT = 'only a report or the refusal of the whole image reads it'
+PIECE = 'reached only by a number that stands in a row already asked for'
+PLAIN = {
+    'src/core': {
+        'Plan': {'roots': 'the roots, before any body is planned', 'edges': 'summed when every body is planned',
+                 'gaps': REPORT, 'discovery': REPORT, 'work': ONE, 'text_pieces': ONE},
+        'DropBook': {'open': WORK, 'marks': WORK}, 'DisplayBook': {'pending': WORK, 'open': WORK},
+        'RecipeWalk': {'edges': PIECE, 'work': WORK, 'component': WORK}, 'RecipeIndex': {'unresolved': REPORT},
+        'PlanConstants': {'bytes': PIECE, 'texts': PIECE}, 'ForeignPlans': {'unresolved': REPORT},
+        'ClosurePlans': {'adapters': REPORT}, 'LoopTexts': {'bytes': 'each names its body, and only that one looks'},
+        'KeyPlans': {}, 'ClonePlans': {}, 'PlanTasks': {}, 'PlanWitnesses': {}, 'TransportPlans': {}, 'Extents': {},
+        'CallTargets': {}, 'Types': {},
+    },
+    'src/checked': {'Module': {'pack_recipes': 'read when a pack of `std` is made, before any body'}},
+}
+
+
+def plain():
+    """The plain lists, maps and sets that aren't named in `PLAIN`, and the names there that are none."""
+    wrong = []
+    for folder, records in PLAIN.items():
+        text = '\n'.join(f.read_text() for f in sorted((ROOT / folder).glob('*.kova')) if not f.name.endswith('.test.kova'))
+        for record, known in records.items():
+            body = re.search(rf'^(?:pub )?struct {record}(?:<[^\n]*>)? {{\n(.*?)^}}', text, re.M | re.S)
+            found = set(re.findall(r'^    (?:pub )?(\w+): \??(?:List|Map|Set)<', body[1], re.M)) if body else {'the record itself'}
+            wrong += [f'{record}.{field}, plain or named for nothing' for field in sorted(found ^ set(known))]
+    return wrong
+
+
 # A write of a declaration table, from a function that wasn't given the right to declare.
 WRITE = 'fn write_operators(b: mut BodyInput) {\n    b.types->declare_operators(List<tables::DeclaredOperator>.new())\n}'
 # Who makes that right: the check of a package, the search for a type's methods, and the writer of `std`'s file.
@@ -114,6 +147,7 @@ def main():
     makers = {str(f.relative_to(ROOT)) for f in (ROOT / 'src').rglob('*.kova')
               if not f.name.endswith('.test.kova') and 'cells::Declarations.new' in f.read_text()}
     missing += sorted(makers - DECLARE)
+    missing += plain()
     # Two tables with one question would pass an item of one for an item of the other.
     tables = {}
     for f in (ROOT / 'src').rglob('*.kova'):
