@@ -1,0 +1,179 @@
+//! A check notes no reads of types, as its units know them by what they asked: `rests_on.kova`
+//! says how. This is the proof: with `KOVA_INTERNAL_RECORD_TYPES`, as the lanes check every case, the
+//! types are noted, and here each that a unit read is looked for among what its answers name.
+
+import kova_compiler::cells
+import kova_compiler::checked
+import kova_compiler::tables
+
+// By type, what it holds itself.
+struct TypesHeld {
+    known: Map<u32, tables::HeldRows> = Map<u32, tables::HeldRows>.new(),
+}
+
+// What the answers of one unit tell of, deeply.
+struct ToldTypes {
+    rows: Set<u32> = Set<u32>.new(),
+    headers: Set<u32> = Set<u32>.new(),
+}
+
+// Stops the compiler where a unit read a type that none of its answers tells of: an edit of the type
+// wouldn't make it stale. `reads` has places among the record's questions, and `places` by a
+// question's number one more than its place.
+fn (m: CheckMono).stop_at_untold(
+    log: ReadLog,
+    leaves: Leaves,
+    out: []bool,
+    reads: []u32,
+    reads_end: []usize,
+    places: []u32,
+    today: mut Today,
+    types: tables::TypeStore,
+    units: []tables::Unit,
+    functions: PackageFunctions,
+) {
+    var held = TypesHeld{ .. }
+    var lines = Set<String>.new()
+    var at: usize = 0
+    for i, u in log.units {
+        let from: usize = at
+        for at < leaves.typed.len() && usize(leaves.typed[at][0]) == i {
+            at += 1
+        }
+        if out[i] || from == at {
+            continue
+        }
+        let start: usize
+        if i != 0 {
+            start = reads_end[i - 1]
+        } else {
+            start = 0
+        }
+        var asked = List<u32>.from(reads[start..<reads_end[i]])
+        if u.who.kind == VisitKind.Instance {
+            // It needs its template, so it's stale with it, and what the template asked counts too.
+            let slot = usize(m.paths[usize(u.who.of)].slot)
+            let template: usize
+            if slot < log.places[0].len() {
+                template = usize(log.places[0][slot])
+            } else {
+                template = 0
+            }
+            if template == 1 {
+                asked->append(reads[0..<reads_end[0]])
+            } else if template != 0 {
+                asked->append(reads[reads_end[template - 2]..<reads_end[template - 1]])
+            }
+        }
+        let tells: ToldTypes = held->all_told(mut today, types, asked)
+        for t in leaves.typed[from..<at] {
+            let read: cells::Noted = cells::question(t[1])
+            var rests = List<cells::Noted>.new()
+            var known: bool = today.answers.rests_on(
+                types,
+                cells::QUESTIONS[usize(read.tag)],
+                read,
+                mut rests,
+            )
+            for q in rests {
+                let k = usize(q.number())
+                if k < places.len() && places[k] != 0 && asked.contains(places[k] - 1) {
+                    continue
+                }
+                match cells::QUESTIONS[usize(q.tag)] {
+                    cells::Question.TypeRow => known = known && tells.rows.contains(u32(q.of))
+                    cells::Question.Header => known = known && tells.headers.contains(u32(q.of))
+                    _ => known = false
+                }
+            }
+            if !known {
+                let unit: String = u.shown(types, units, functions)
+                lines->add("${unit} reads `${types.row(u32(read.of)).name}`")
+            }
+        }
+    }
+    if lines.len() != 0 {
+        var all = ""
+        for line in lines.items() {
+            all->append("\n  ${line}")
+        }
+        panic("no answer told these of a type they read, so an edit of it would go unseen:${all}")
+    }
+}
+
+fn (h: mut TypesHeld)->all_told(
+    today: mut Today,
+    types: tables::TypeStore,
+    reads: []u32,
+) ToldTypes {
+    var tells = ToldTypes{ .. }
+    var work = List<u32>.new()
+    for k in reads {
+        for row in today.named[usize(k)] {
+            if !tells.rows.contains(row) {
+                tells.rows->add(row)
+                work->push(row)
+            }
+        }
+    }
+    for let row = work->pop() {
+        if !h.known.contains(row) {
+            h.known->put(row, today.answers->held_by(types, row))
+        }
+        let held: ?tables::HeldRows = h.known.get(row)
+        if held == null {
+            continue
+        }
+        if held.header != null {
+            tells.headers->add(held.header)
+        }
+        for k in held.rows {
+            if !tells.rows.contains(k) {
+                tells.rows->add(k)
+                work->push(k)
+            }
+        }
+    }
+    return tells
+}
+
+// What the unit `who` is about, which whoever asked for it knew: the arguments of an instance, and
+// the type itself.
+fn (m: CheckMono).add_subjects(
+    who: Asker,
+    leaves: mut Leaves,
+    answers: tables::Answers,
+    types: tables::TypeStore,
+    mark: u32,
+    reads: mut List<u32>,
+) bool {
+    match who.kind {
+        VisitKind.Instance => {
+            for t in m.walk.arguments(m.walk.instances[usize(who.of)].type_args) {
+                if !leaves->add_subject(answers, types, t, mark, mut reads) {
+                    return false
+                }
+            }
+            return true
+        }
+        VisitKind.Type => {
+            return leaves->add_subject(
+                answers,
+                types,
+                checked::Type.of_named(u32(who.of)),
+                mark,
+                mut reads,
+            )
+        }
+        VisitKind.Format => {
+            return leaves->add_subject(
+                answers,
+                types,
+                checked::Type.of_word(who.of),
+                mark,
+                mut reads,
+            )
+        }
+        _ => return true
+    }
+}

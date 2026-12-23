@@ -255,6 +255,8 @@ struct Today {
     // The functions a file calls by their bare names are a table of the open file, this one.
     scopes: FunctionScopes = FunctionScopes{ .. },
     open: ?u64 = null,
+    // The types that the answer to each question of the record names, if that is checked.
+    named: List<List<u32>> = List<List<u32>>.new(),
     // For the report: the questions of a record that have another answer today.
     changed: List<String> = List<String>.new(),
 }
@@ -562,6 +564,8 @@ struct Leaves {
     last: List<u32> = List<u32>.new(),
     // For `find`.
     out: List<cells::Noted> = List<cells::Noted>.new(),
+    // Each unit and question about a type, if those are noted.
+    typed: List<[2]u32> = List<[2]u32>.new(),
 }
 
 const LEAF_UNSEEN: u32 = 0
@@ -570,7 +574,9 @@ const LEAF_NONE: u32 = 1
 
 const LEAF_LACKING: u32 = 2
 
-const LEAF_ONE: u32 = 3
+const LEAF_TYPE: u32 = 3
+
+const LEAF_ONE: u32 = 4
 
 const LEAF_MANY: u32 = 1 << 31
 
@@ -589,6 +595,10 @@ fn (l: mut Leaves)->find(answers: tables::Answers, types: tables::TypeStore, k: 
         // A body reads its own and the library's. An instance reads its template's too, for the
         // defaults it gives, and needs the template anyway.
         found = LEAF_NONE
+    } else if (
+        cells::Question.TypeRow.tag() == read.tag || cells::Question.Layout.tag() == read.tag
+    ) {
+        found = LEAF_TYPE
     } else if (
         usize(read.tag) >= cells::QUESTIONS.len()
         || !answers.rests_on(types, cells::QUESTIONS[usize(read.tag)], read, mut l.out)
@@ -642,11 +652,36 @@ fn (l: mut Leaves)->add(
                 l.last[usize(leaf)] = mark
                 reads->push(leaf)
             }
+        } else if found == LEAF_TYPE {
+            l.typed->push([mark - 1, k])
         } else if found == LEAF_LACKING && lacking == null {
             lacking = k
         }
     }
     return lacking
+}
+
+// Adds what the unit `mark` rests on as it is about type `t`. False if that can't be asked.
+fn (l: mut Leaves)->add_subject(
+    answers: tables::Answers,
+    types: tables::TypeStore,
+    t: checked::Type,
+    mark: u32,
+    reads: mut List<u32>,
+) bool {
+    l.out->clear()
+    if !answers.rests_on_types(types, t, mut l.out) {
+        return false
+    }
+    for i in 0..<l.out.len() {
+        let k: u32 = l.out[i].number()
+        l->widen()
+        if l.last[usize(k)] != mark {
+            l.last[usize(k)] = mark
+            reads->push(k)
+        }
+    }
+    return true
 }
 
 // Asks today's tables each question that a unit rests on. By question's number, one more than its
@@ -699,6 +734,9 @@ fn (r: mut Record)->ask(
     let says: ?identity::Answer = today->answer(mut types, scopes, units, functions, read)
     if says == null {
         return false
+    }
+    if cells::checks_types() {
+        today.named->push(List<u32>.from(today.answers.named()))
     }
     r.questions->push(Recorded{ tag: read.tag, about: about, name: read.name, says: says })
     return true
@@ -784,6 +822,11 @@ fn (m: CheckMono).record(
                 }
             }
         }
+        if u.visited && !m.add_subjects(u.who, mut leaves, today.answers, types, mark, mut reads) {
+            if why[i] == 0 {
+                why[i] = ASKS + cells::Question.TypeRow.tag()
+            }
+        }
         if u.who.kind == VisitKind.Instance && u.visited {
             // An instance is as good as its template.
             let slot: u32 = m.paths[usize(u.who.of)].slot
@@ -860,6 +903,20 @@ fn (m: CheckMono).record(
         out->push(w != 0)
     }
     let root: List<u32> = spread(needs, needs_end, mut out)
+    if cells::checks_types() {
+        m.stop_at_untold(
+            log,
+            leaves,
+            out,
+            reads,
+            reads_end,
+            places,
+            mut today,
+            types,
+            units,
+            functions,
+        )
+    }
     let told: ?Told
     if tell {
         told = log.tell(why, root, out, ids, types, units, functions)

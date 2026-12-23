@@ -72,9 +72,12 @@ static bool asked_for(_Atomic int *known, const char *name) {
     return w;
 }
 
-static _Atomic int wanted = -1, keeping = -1, units_backwards = -1, plan_backwards = -1;
+static _Atomic int wanted = -1, keeping = -1, units_backwards = -1, plan_backwards = -1,
+                    types_checked = -1;
 
 bool kova_notes_keeping(void) { return asked_for(&keeping, "KOVA_INTERNAL_UNIT_READS"); }
+bool kova_notes_types_checked(void) { return asked_for(&types_checked, "KOVA_INTERNAL_RECORD_TYPES"); }
+bool kova_notes_types(void) { return kova_notes_types_checked() || kova_notes_keeping(); }
 bool kova_notes_units_backwards(void) { return asked_for(&units_backwards, "KOVA_INTERNAL_UNITS_BACKWARDS"); }
 bool kova_notes_plan_backwards(void) { return asked_for(&plan_backwards, "KOVA_INTERNAL_PLAN_BACKWARDS"); }
 bool kova_notes_wanted(void) {

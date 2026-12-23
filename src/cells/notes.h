@@ -21,6 +21,9 @@ void kova_notes_unit(uint32_t kind, uint32_t number, bool planned, bool making);
 void kova_notes_unit_failed(void);
 // Whether what each unit asked is kept until the image is made, and then written out.
 bool kova_notes_keeping(void);
+// Whether reads of types are noted: by those who make code, and to check that a check needn't.
+bool kova_notes_types(void);
+bool kova_notes_types_checked(void);
 // Whether an image's functions are planned last to first, and whether its units are made so: two
 // switches, as the plan numbers what the units are made by, and both together undo each other.
 bool kova_notes_plan_backwards(void);

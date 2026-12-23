@@ -56,6 +56,9 @@ def switches(store):
         {'KOVA_INTERNAL_REUSE': 'off'} if store is None else {'KOVA_INTERNAL_REUSE_DIR': str(store), 'KOVA_INTERNAL_REUSE_MIN': '0'})
 
 
+# A clean check also records what its results rest on, and the compiler stops where a unit read a type that no answer it
+# recorded told of (src/checker/untold_types.kova).
+PROVE_READS = {'KOVA_INTERNAL_RECORD_READS': '1', 'KOVA_INTERNAL_RECORD_TYPES': '1'}
 REPORT = re.compile(r'^reuse: .*\n?', re.M)  # the lines the switches add to standard error
 
 
@@ -157,6 +160,8 @@ class Runner:
         cwd = root / edit.cwd
         (cwd / '.git').write_text(f'gitdir: {self.git}\n')
         env = self.env | switches(self.store if reuse else None)
+        if self.command == 'check' and not reuse:
+            env |= PROVE_READS
         if self.command == 'test':
             env['KOVA_INTERNAL_RESULT_HASHES'] = str(self.dump)
             if not self.program.run_tests:
