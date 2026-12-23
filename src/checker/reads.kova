@@ -194,9 +194,17 @@ struct Unit {
 }
 
 pub struct Record {
+    // What the program's declarations and its files were (`declarations_text`), for a later check
+    // in which each function has the number that it had here.
+    declared: ?identity::Answer = null,
+    texts: List<identity::Answer> = List<identity::Answer>.new(),
+    // By job, one more than the unit of its body. Zero if that isn't recorded.
+    bodies: List<u32> = List<u32>.new(),
     questions: List<Recorded> = List<Recorded>.new(),
     // The functions of the package that a unit uses.
     functions: List<identity::Identity> = List<identity::Identity>.new(),
+    // The job of each.
+    jobs: List<u32> = List<u32>.new(),
     units: List<Unit> = List<Unit>.new(),
     // By place among the questions, and among the units.
     reads: List<u32> = List<u32>.new(),
@@ -762,7 +770,7 @@ fn (m: CheckMono).record(
     functions: PackageFunctions,
     tell: bool,
 ) Record {
-    var record = Record{ .. }
+    var record = Record{ bodies: List<u32>.filled(functions.jobs.len(), 0), .. }
     var why = List<u32>.filled(log.units.len(), 0)
     // Until the units that aren't recorded are taken out, both hold places in the log and numbers
     // of questions.
@@ -927,6 +935,15 @@ fn (m: CheckMono).record(
         told = null
     }
     record->keep(log, out, ids, own reads, reads_end, own needs, needs_end, today, mut used)
+    record.jobs = List<u32>.filled(record.functions.len(), 0)
+    for k, job in functions.jobs {
+        if !job.test_ {
+            let place: u32 = used.places[usize(job.slot - used.first)]
+            if place != 0 {
+                record.jobs[usize(place) - 1] = u32(k)
+            }
+        }
+    }
     record.told = own told
     return record
 }
@@ -995,6 +1012,9 @@ fn (r: mut Record)->keep(
                 calls_c: u.calls_c,
             },
         )
+        if u.job != null {
+            r.bodies[usize(u.job)] = u32(r.units.len())
+        }
     }
     r.questions = own questions
     r.reads->keep_first(reads_kept)
@@ -1134,6 +1154,70 @@ fn (t: mut Told)->leave_out(why: String, shown: String, itself: bool) {
     t.left_out->put(why.clone(), own had)
 }
 
+// Whether the record's numbers can be of this program, whose declarations are what they were.
+fn (r: Record).has_numbers(files: usize, jobs: []PackageJob) bool {
+    if r.texts.len() != files || r.bodies.len() != jobs.len() || r.jobs.len() != r.functions.len() {
+        return false
+    }
+    for k in r.jobs {
+        if usize(k) >= jobs.len() || jobs[usize(k)].test_ {
+            return false
+        }
+    }
+    for i in r.bodies {
+        if usize(i) > r.units.len() || (i != 0 && r.units[usize(i) - 1].text == null) {
+            return false
+        }
+    }
+    return true
+}
+
+// As `stale`, where the declarations are what they were. Then so is every table and each number,
+// and no question has another answer: a body is as it was if its text is.
+fn (r: Record).stale_texts(
+    files: []FileTexts,
+    units: []tables::Unit,
+    functions: PackageFunctions,
+) Compared {
+    var marked = List<bool>.filled(r.units.len(), false)
+    var changed = false
+    for k, job in functions.jobs {
+        if r.bodies[k] == 0 || files[job.unit].all == r.texts[job.unit] {
+            continue
+        }
+        let i = usize(r.bodies[k]) - 1
+        if body_text(units[job.unit].src, units[job.unit].file, job) != r.units[i].text {
+            marked[i] = true
+            changed = true
+        }
+    }
+    if changed {
+        spread(r.needs, r.needs_ends(), mut marked)
+    }
+    var unchanged = List<?u32>.new()
+    for i in r.bodies {
+        if i == 0 || marked[usize(i) - 1] {
+            unchanged->push(null)
+        } else {
+            unchanged->push(i - 1)
+        }
+    }
+    var slots = List<?u32>.new()
+    for k in r.jobs {
+        slots->push(functions.jobs[usize(k)].slot)
+    }
+    return Compared{ stale: own marked, unchanged: own unchanged, slots: own slots }
+}
+
+// By unit, where its needs end.
+fn (r: Record).needs_ends() List<usize> {
+    var out = List<usize>.new()
+    for u in r.units {
+        out->push(u.needs)
+    }
+    return out
+}
+
 // For each unit whether its result may differ today: its text or an answer does, or it needs one
 // for which that holds.
 fn (r: Record).stale(
@@ -1196,7 +1280,6 @@ fn (r: Record).stale(
         }
     }
     var marked = List<bool>.new()
-    var ends = List<usize>.new()
     for i, u in r.units {
         var stale = false
         if u.text != null {
@@ -1210,9 +1293,8 @@ fn (r: Record).stale(
             stale = stale || slots[usize(k / USES)] == null
         }
         marked->push(stale)
-        ends->push(u.needs)
     }
-    spread(r.needs, ends, mut marked)
+    spread(r.needs, r.needs_ends(), mut marked)
     var unchanged = List<?u32>.filled(functions.jobs.len(), null)
     for i, u in r.units {
         let k: ?usize = jobs.get(u.id)

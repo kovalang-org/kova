@@ -1,5 +1,8 @@
-//! A record as bytes. The questions come first, then the functions, then the units, whose reads, uses
-//! and needs are numbers of those. Whoever reads it trusts no number: a record that isn't whole is none.
+//! A record as bytes: what the program's declarations and files were, the questions, the functions,
+//! the units, and last what each unit read. The uses, needs and reads of a unit are numbers of
+//! functions, units and questions. Where the declarations are the same the questions and the reads
+//! are of no use, and are skipped. Whoever reads a record trusts no number: one that isn't whole is
+//! none.
 
 import kova_compiler::cells
 import kova_compiler::identity
@@ -36,6 +39,15 @@ fn (w: mut RecordWriter)->numbers(all: []u32) {
 
 pub fn (r: Record).bytes() List<u8> {
     var w = RecordWriter{ .. }
+    w->pair((r.declared ?? identity::Answer.of_text("")).words())
+    w->number(u32(r.texts.len()))
+    for t in r.texts {
+        w->pair(t.words())
+    }
+    w->number(u32(r.bodies.len()))
+    for i in r.bodies {
+        w->number(i)
+    }
     w->number(u32(r.questions.len()))
     for q in r.questions {
         w.out->push(u8(q.tag))
@@ -44,8 +56,9 @@ pub fn (r: Record).bytes() List<u8> {
         w->pair(q.says.words())
     }
     w->number(u32(r.functions.len()))
-    for f in r.functions {
+    for i, f in r.functions {
         w->pair(f.words())
+        w->number(r.jobs[i])
     }
     w->number(u32(r.units.len()))
     for i, u in r.units {
@@ -62,8 +75,10 @@ pub fn (r: Record).bytes() List<u8> {
         } else {
             w.out->push(0)
         }
-        w->numbers(r.reads_of(i))
         w->numbers(r.needs_of(i))
+    }
+    for i in 0..<r.units.len() {
+        w->numbers(r.reads_of(i))
     }
     return w.out
 }
@@ -127,10 +142,35 @@ fn (r: mut RecordCursor)->numbers(all: []u8, end: usize, out: mut List<u32>) {
     }
 }
 
-pub fn Record.read(all: []u8) ?Record {
+// The bytes of a question.
+const QUESTION: usize = 41
+
+// `declared` is what the declarations are today.
+fn Record.read(all: []u8, declared: ?identity::Answer) ?Record {
     var r = RecordCursor{ .. }
-    var record = Record{ .. }
+    var record = Record{ declared: identity::Answer.from_words(r->pair(all)), .. }
+    let same: bool = declared != null && record.declared == declared
     for _ in 0..<r->number(all) {
+        record.texts->push(identity::Answer.from_words(r->pair(all)))
+        if r.bad {
+            return null
+        }
+    }
+    for _ in 0..<r->number(all) {
+        record.bodies->push(r->number(all))
+        if r.bad {
+            return null
+        }
+    }
+    var questions: usize = usize(r->number(all))
+    if same {
+        if r.bad || questions > (all.len() - r.at) / QUESTION {
+            return null
+        }
+        r.at += questions * QUESTION
+        questions = 0
+    }
+    for _ in 0..<questions {
         let tag: u8 = r->byte(all)
         let about: [2]u64 = r->pair(all)
         let name: u64 = r->word(all)
@@ -149,10 +189,11 @@ pub fn Record.read(all: []u8) ?Record {
     }
     for _ in 0..<r->number(all) {
         let id: [2]u64 = r->pair(all)
+        record.functions->push(identity::Identity.from_words(id))
+        record.jobs->push(r->number(all))
         if r.bad {
             return null
         }
-        record.functions->push(identity::Identity.from_words(id))
     }
     let units: u32 = r->number(all)
     for _ in 0..<units {
@@ -167,7 +208,6 @@ pub fn Record.read(all: []u8) ?Record {
             }
             _ => return null
         }
-        r->numbers(all, record.questions.len(), mut record.reads)
         r->numbers(all, usize(units), mut record.needs)
         if r.bad {
             return null
@@ -176,12 +216,19 @@ pub fn Record.read(all: []u8) ?Record {
             Unit{
                 id: identity::Identity.from_words(id),
                 text: text,
-                reads: record.reads.len(),
+                reads: 0,
                 needs: record.needs.len(),
                 uses: record.uses.len(),
                 calls_c: kind == 2,
             },
         )
+    }
+    if same {
+        return record
+    }
+    for u in mut record.units {
+        r->numbers(all, record.questions.len(), mut record.reads)
+        u.reads = record.reads.len()
     }
     if r.bad || r.at != all.len() {
         return null

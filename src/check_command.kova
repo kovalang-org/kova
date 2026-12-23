@@ -16,7 +16,6 @@ import kova_compiler::checked
 import kova_compiler::checker
 import kova_compiler::diag
 import kova_compiler::host
-import kova_compiler::identity
 import kova_compiler::image
 import kova_compiler::lexer
 import kova_compiler::package
@@ -461,10 +460,7 @@ fn (t: CheckTarget).check(
         let earlier: reuse::Found = t.reuse(resolved, trial.input, library, io)
         match earlier {
             reuse::Found.Alone => {}
-            reuse::Found.Use => {
-                trial.assets.record = earlier_record(earlier.file, io)
-                trial.assets.earlier = own earlier.file
-            }
+            reuse::Found.Use => trial.assets.earlier = own earlier.file
             reuse::Found.Fill => {
                 cells::record_reads()
                 filler = own earlier.filler
@@ -516,7 +512,9 @@ fn (t: CheckTarget).check(
                 filler = null
             }
             var snapshot: FixSnapshot = own checked_.snapshot
-            if used != null && !checker::has_error(snapshot.diags) {
+            if used != null && checked_.spared.damaged {
+                used.remove(io)
+            } else if used != null && !checker::has_error(snapshot.diags) {
                 checked_.spared.remove_outgrown(used, io)
             }
             let result: TestCheck = trial->compile(mut snapshot, checked_.rewrites, t.fixes, io)
@@ -650,6 +648,8 @@ struct Spared {
     kept: usize = 0,
     stale: usize = 0,
     units: usize = 0,
+    // The file's record is none.
+    damaged: bool = false,
 }
 
 enum CheckAttempt {
@@ -976,14 +976,26 @@ fn (input: CheckInput).attempt(
         project_tests(mut units, selection)
     }
     checker::retain_code(mut units, shapes, own lexed)
-    if assets.keeps_shapes {
+    var texts = List<checker::FileTexts>.new()
+    // A second check, of the text with its types written, is the one that counts.
+    assets.shapes = List<List<u8>>.new()
+    if assets.keeps_shapes || assets.earlier != null {
         for i, u in units {
-            if !formatted_so[i] {
-                continue
+            let known: ?checker::FileShape
+            if i < shapes.len() {
+                known = shapes[i]
+            } else if assets.keeps_shapes && formatted_so[i] {
+                known = checker::FileShape.of(u)
+                if known != null {
+                    assets.shapes->push(known.bytes())
+                }
+            } else {
+                known = null
             }
-            let shape: ?checker::FileShape = checker::FileShape.of(u)
-            if shape != null {
-                assets.shapes->push(shape.bytes(identity::Answer.of_text(u.src.text)))
+            if known != null {
+                texts->push(known.file_texts())
+            } else {
+                texts->push(checker::FileTexts.of(u))
             }
         }
     }
@@ -1213,6 +1225,11 @@ fn (input: CheckInput).attempt(
         image.census = checker::FactsCensus.begin(input.dir)
     }
     image.record = mem::replace(mut assets.record, null)
+    image.texts = own texts
+    if assets.earlier != null {
+        image.earlier = record_bytes(assets.earlier)
+        image.damaged = image.earlier.len() == 0
+    }
     if env::get("KOVA_INTERNAL_REUSE_REPORT", io) != null {
         image.reuse_report = List<String>.new()
         var unread: usize = 0
@@ -1245,7 +1262,12 @@ fn (input: CheckInput).attempt(
         }
         stderr::print("reuse: ${image.checked} bodies checked, ${image.kept} skipped\n", io)
     }
-    let spared = Spared{ kept: image.kept, stale: image.stale, units: image.units }
+    let spared = Spared{
+        kept: image.kept,
+        stale: image.stale,
+        units: image.units,
+        damaged: image.damaged,
+    }
     if use_packs {
         assets.packs.written = mem::replace(mut image.pack, null)
     }

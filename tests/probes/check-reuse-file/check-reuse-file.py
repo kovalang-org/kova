@@ -2,6 +2,7 @@
 import fcntl
 import os
 from pathlib import Path
+import random
 import re
 import shutil
 import subprocess
@@ -44,21 +45,30 @@ def crc32c(data):
     return crc ^ 0xffffffff
 
 
-def index_of(whole):
-    """Where the index begins: for each item its end and its checksum, four bytes each. The record is the first item."""
-    return int.from_bytes(whole[-12:-8], 'little')
+def item_of(whole, item):
+    """Where an item of the file `whole` is, and its row in the index, which has for each its end and its checksum, four
+    bytes each. The record is the first item, and the shape of each source follows."""
+    row = int.from_bytes(whole[-12:-8], 'little') + 8 * item
+    return int.from_bytes(whole[row - 8:row - 4], 'little') if item else 40, int.from_bytes(whole[row:row + 4], 'little'), row
 
 
-def record_of(whole):
-    at = index_of(whole)
-    return whole[40:int.from_bytes(whole[at:at + 4], 'little')]
+def with_item(whole, item, put):
+    """The file `whole` with another item of the same length, and right checksums."""
+    start, end, row = item_of(whole, item)
+    assert len(put) == end - start
+    changed = whole[:start] + put + whole[end:row + 4] + crc32c(put).to_bytes(4, 'little') + whole[row + 8:-4]
+    index = int.from_bytes(whole[-12:-8], 'little')
+    return changed + crc32c(changed[:40] + changed[index:]).to_bytes(4, 'little')
 
 
-def with_record(whole, record):
-    """The file `whole` with another record, of the same length, and right checksums."""
-    at = index_of(whole)
-    index = whole[at:at + 4] + crc32c(record).to_bytes(4, 'little') + whole[at + 8:-4]
-    return whole[:40] + record + whole[40 + len(record):at] + index + crc32c(whole[:40] + index).to_bytes(4, 'little')
+def questions_at(record):
+    """Where the questions begin, and how many there are: after the digest of the declarations, one for each file, and a
+    number for each body. All counts are below 128 here, so each is a byte."""
+    at = 16
+    at += 1 + 16 * record[at]
+    at += 1 + record[at]
+    assert record[at] < 128
+    return at + 1, record[at]
 
 
 def package(at, text=MAIN):
@@ -127,15 +137,33 @@ def main(kova, top):
     assert check(one) == (clean, []) and files() == kept
 
     # Numbers that all lead to something, yet no check asks that: the questions, each a tag and what it is about in 17
-    # of its 41 bytes, are all about one thing.
-    record = record_of(whole)
-    assert with_record(whole, record) == whole and record[0] < 128
-    asked = [record[at:at + 41] for at in range(1, 1 + 41 * record[0], 41)]
+    # of its 41 bytes, are all about one thing. They are asked where a declaration's text changed.
+    start, end, _ = item_of(whole, 0)
+    record = whole[start:end]
+    first, count = questions_at(record)
+    assert with_item(whole, 0, record) == whole
+    asked = [record[at:at + 41] for at in range(first, first + 41 * count, 41)]
+    package(one, MAIN + '// The end.\n')
     for about in sorted({question[1:17] for question in asked}):
         wrong = b''.join(question[:1] + about + question[17:] for question in asked)
-        (store / name).write_bytes(with_record(whole, record[:1] + wrong + record[1 + len(wrong):]))
+        (store / name).write_bytes(with_item(whole, 0, record[:first] + wrong + record[first + len(wrong):]))
         result, stale = check(one)
         assert result == clean and len(stale) == 1, (about, result)
+    # Any byte of the record or of a shape is another. Checksums keep that from a check, and what it says then isn't
+    # known, but it ends as every check does.
+    chance = random.Random(1)
+    for item in 0, 1:
+        start, end, _ = item_of(whole, item)
+        kept_item = whole[start:end]
+        for _ in range(60):
+            at = chance.randrange(16, len(kept_item))
+            value = chance.choice((0, 1, 2, 127, 128, 255, kept_item[at] ^ 1))
+            for text in MAIN, MAIN.replace('x * 2', 'x + x'), MAIN + '// The end.\n':
+                (store / name).write_bytes(with_item(whole, item, kept_item[:at] + bytes([value]) + kept_item[at + 1:]))
+                package(one, text)
+                result, _ = check(one)
+                assert result[0] in (0, 1) and result[2] == clean[2], (item, at, value, text == MAIN, result)
+    package(one)
     # A pipe is no file, and nobody waits for its writer.
     for place in (name, name + '.new'):
         shutil.rmtree(store)
@@ -155,6 +183,29 @@ def main(kova, top):
         package(one)
         assert check(one) == (clean, []) and time.monotonic() - begun < 60
     (store / (name + '.new')).unlink()
+
+    # A check that writes the types of locals checks the program again with them, and that is the program it records. One
+    # that uses the file sees only what the edit and its types changed, so an old file isn't taken for a stale one.
+    shutil.rmtree(store)
+    untyped = MAIN.replace('return x * 2', 'let y = twice(x)\n    return y')
+    source = one / 'src/pairs.test.kova'
+    package(one, untyped)
+    # The second check looks at what the first recorded, and checks everything all the same.
+    assert len(check(one)[1]) == 1 and 'let y: i64 = twice(x)' in source.read_text()
+    (written,) = files().values()
+    typed = source.read_text()
+    _, twice = check(one)
+    assert twice[0][0] == 0 and files() == {name: written}, twice
+    shutil.rmtree(store)
+    assert check(one)[1] == [] and check(one)[1] == twice, 'the second check left something out'
+    (store / name).write_bytes(written)
+    os.utime(store / name, (old, old))
+    package(one, typed.replace('a: twice(1), b: 3 }', 'a: 1, b: 3 }\n    let z = twice(2)\n    testing::expect(z == z)'))
+    _, seen = check(one)
+    assert 'let z: i64 = twice(2)' in source.read_text() and len(seen) == 2, seen
+    assert all(0 < stale <= units / 4 for stale, units in seen) and files() == {name: written}, seen
+    package(one)
+    shutil.rmtree(store)
 
     # The worktrees of a repository share a file, a clone has its own, and both say the same.
     main_tree, tree, clone = (package(top / name) for name in ('main', 'tree', 'clone'))
