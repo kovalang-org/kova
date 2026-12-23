@@ -33,6 +33,21 @@ test "a pair" {
 """
 
 
+def crc32c(data):
+    crc = 0xffffffff
+    for byte in data:
+        crc ^= byte
+        for _ in range(8):
+            crc = crc >> 1 ^ (0x82f63b78 if crc & 1 else 0)
+    return crc ^ 0xffffffff
+
+
+def with_record(whole, record):
+    """The file `whole` with another record, of the same length, and right checksums."""
+    end = whole[40 + len(record):-12 - 8] + crc32c(record).to_bytes(4, 'little') + whole[-16:-4]
+    return whole[:40] + record + end + crc32c(whole[:40] + end).to_bytes(4, 'little')
+
+
 def package(at, text=MAIN):
     (at / 'src').mkdir(parents=True, exist_ok=True)
     (at / 'kova.toml').write_text('name = "pairs"\nversion = "0.1.0"\n')
@@ -85,6 +100,23 @@ def main(kova, top):
             assert not files() and check(one) == (clean, []) and files() == kept, at
     (store / name).write_bytes(whole[:len(whole) // 2])
     assert check(one) == (clean, []) and files() == kept
+
+    # Numbers that all lead to something, yet no check asks that: the questions, each a tag and what it is about in 17
+    # of its 41 bytes, are all about one thing.
+    record = whole[40:-24]
+    assert with_record(whole, record) == whole and record[0] < 128
+    asked = [record[at:at + 41] for at in range(1, 1 + 41 * record[0], 41)]
+    for about in sorted({question[1:17] for question in asked}):
+        wrong = b''.join(question[:1] + about + question[17:] for question in asked)
+        (store / name).write_bytes(with_record(whole, record[:1] + wrong + record[1 + len(wrong):]))
+        result, stale = check(one)
+        assert result == clean and len(stale) == 1, (about, result)
+    # A pipe is no file, and nobody waits for its writer.
+    for place in (name, name + '.new'):
+        shutil.rmtree(store)
+        store.mkdir()
+        os.mkfifo(store / place)
+        assert check(one)[0] == clean, place
 
     # A program with an error leaves nothing, not even for the next to wait for.
     shutil.rmtree(store)
