@@ -4,8 +4,9 @@
   python3 tools/incremental/record_cost.py KOVA
 
 A check that finds nothing stored notes what each unit read, and writes that out: work that only a later check gains
-from. Each program is checked with recording off and into an empty store, each time with empty caches, and the
-instructions between the two are the cost. LIMITS has what it was last. They are instructions, not a share, so that a
+from. So does one that makes an index, which notes far less. Each program is checked with both off, with recording into
+an empty store and with an index into one, each time with empty caches, and the instructions more than with both off are
+the cost. LIMITS has what it was last. They are instructions, not a share, so that a
 faster checker doesn't fail here. The aim is 3% of a released compiler's check; whoever makes recording cheaper lowers
 the limits, and a line says to.
 
@@ -27,9 +28,15 @@ from common import counts, perf  # noqa: E402
 
 EVENT = 'instructions:u'
 # Millions of instructions.
-LIMITS = {'bench/ape': 110, '100k': 832}
+LIMITS = {
+    'record': {'bench/ape': 110, '100k': 832},
+    'index': {'bench/ape': 5, '100k': 30},
+}
+STORES = {'record': 'KOVA_INTERNAL_REUSE_DIR', 'index': 'KOVA_INTERNAL_INDEX_DIR'}
 # Another build of the same compiler, or another processor, is within this.
 MARGIN = 0.03
+# And a check of the same program with the same compiler, by this share of it.
+VARIES = 0.001
 
 
 def program(name, where):
@@ -44,12 +51,14 @@ def countable():
     return bool(ran) and ran.returncode == 0 and 'not supported' not in ran.stderr and 'not counted' not in ran.stderr
 
 
-def check(kova, package, store):
+def check(kova, package, what=None):
     """Millions of instructions."""
     with tempfile.TemporaryDirectory(dir=package.parent) as work:
         env = {k: v for k, v in os.environ.items() if not k.startswith('KOVA_INTERNAL_')} | {'XDG_CACHE_HOME': work}
-        if store:
-            env |= {'KOVA_INTERNAL_REUSE_DIR': str(store), 'KOVA_INTERNAL_REUSE_MIN': '0'}
+        if what:
+            store = Path(work) / 'store'
+            store.mkdir()
+            env |= {STORES[what]: str(store), 'KOVA_INTERNAL_REUSE_MIN': '0'}
         else:
             env['KOVA_INTERNAL_REUSE'] = 'off'
         found = Path(work) / 'counts'
@@ -57,6 +66,8 @@ def check(kova, package, store):
                              stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         if ran.returncode != 0:
             raise SystemExit(f'record-cost: the check failed\n{ran.stdout}')
+        if what and not any(p.is_file() for p in store.rglob('*')):
+            raise SystemExit(f'record-cost: {package}: the check stored nothing with {STORES[what]}')
         return counts(found, (EVENT,))[EVENT] / 1e6
 
 
@@ -64,9 +75,10 @@ def judge(name, off, on, limit):
     """What to say of a program, and whether it costs too much."""
     cost = on - off
     line = f'record-cost: {name}: {cost:.1f} million instructions, {cost / off:.1%} of the check; limit {limit}'
-    if cost > limit * (1 + MARGIN):
+    margin = limit * MARGIN + off * VARIES
+    if cost > limit + margin:
         return f'{line}: FAILED, a first check records more, or at a higher cost, than it did', True
-    if cost < limit * (1 - MARGIN):
+    if cost < limit - margin:
         return f'{line}: lower the limit to {cost:.0f}', False
     return line, False
 
@@ -80,16 +92,15 @@ def main(argv=None):
         return 0
     failed = 0
     with tempfile.TemporaryDirectory() as work:
-        for name, limit in LIMITS.items():
-            package, store = (Path(work) / Path(name).name / part for part in ('program', 'store'))
-            store.mkdir(parents=True)
+        for name in LIMITS['record']:
+            package = Path(work) / Path(name).name / 'program'
+            package.parent.mkdir()
             program(name, package)
-            off, on = (check(args.kova.resolve(), package, s) for s in (None, store))
-            if not any(p.is_file() for p in store.rglob('*')):
-                raise SystemExit(f'record-cost: {name}: the check stored nothing')
-            line, over = judge(name, off, on, limit)
-            print(line)
-            failed += over
+            off = check(args.kova.resolve(), package)
+            for what, limits in LIMITS.items():
+                line, over = judge(f'{name}, {what}', off, check(args.kova.resolve(), package, what), limits[name])
+                print(line)
+                failed += over
     print(f'record-cost: {failed} failed' if failed else 'record-cost: passed')
     return failed != 0
 
