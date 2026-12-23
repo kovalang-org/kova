@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # needs: python3
+# links-macos: builds an empty program for macOS
 set -euo pipefail
 cd "$3"
 echo 'fn main() {}' > empty.kova

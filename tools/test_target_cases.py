@@ -250,7 +250,7 @@ class NativeProbes(unittest.TestCase):
         with patch.dict(tc.NATIVE['linux-arm64'].known_probe_failures, {'old-bug': 'its bug', 'fixed': 'another'}):
             ok, text = self.verdict(statuses)
             self.assertFalse(ok)
-            self.assertIn('target probes: linux-arm64: 1 passed, 2 failed (1 known), 1 skipped as x86-64 or Linux only, '
+            self.assertIn('target probes: linux-arm64: 1 passed, 2 failed (1 known), 1 skipped by their headers, '
                           '0 skipped for a missing tool; paired-c-abi: passed', text)
             self.assertIn('FAIL probe broken', text)
             self.assertIn('known failure: probe old-bug: its bug', text)
@@ -274,7 +274,7 @@ class NativeProbes(unittest.TestCase):
         with patch.object(sys, 'platform', 'darwin'):
             ok, text = self.verdict(statuses, 0, 'macos-arm64')
         self.assertFalse(ok)
-        self.assertIn('1 passed, 0 failed (0 known), 1 skipped as x86-64 or Linux only, 1 skipped for a missing tool',
+        self.assertIn('1 passed, 0 failed (0 known), 1 skipped by their headers, 1 skipped for a missing tool',
                       text)
         self.assertIn('FAIL probe epoll-multi-ordered: skipped for a missing tool', text)
         # On Linux nothing is Linux only: a skipped epoll-signal is a missing tool.

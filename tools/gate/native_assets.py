@@ -57,7 +57,7 @@ def cached(name, root, prefix, inputs, build):
 def darwin(root, work):
     if os.environ.get('GITHUB_ACTIONS') == 'true':
         if not os.environ.get('DARWIN_MANIFEST'):
-            raise ValueError('missing hosted Darwin manifest digest')
+            raise remote_run.NotRun('no hosted Mac built the Darwin archives')
         return Path(os.environ['RUNNER_TEMP']) / 'darwin', os.environ['DARWIN_MANIFEST']
 
     def inputs():

@@ -471,6 +471,7 @@ class InventoryTests(unittest.TestCase):
                 rb'<(?:[a-z]*mmintrin|x86intrin|ia32intrin|cpuid)\.h>|-march=x86-64|-m(?:sse|avx)[0-9a-z.]*\b'
                 rb'|%%(?:[re](?:ax|bx|cx|dx|si|di|sp|bp)|r(?:[89]|1[0-5])[dwb]?|[xy]mm[0-9]+)\b'),
                 re.compile(rb'__x86_64__|uname -m|platform\.machine')),
+            'links-macos': ('an install with the macOS archives', re.compile(rb'--target=macos-arm64'), None),
         }
         root = Path(__file__).resolve().parent
         probes = run.discover(root, None, listing=True)

@@ -257,6 +257,7 @@ class Gate:
         self.compiler_roles = {self.candidate: 'candidate',
                                self.candidate.with_name('kova-threads'): 'candidate-threaded'}
         self.reused = set()
+        self.left_out = []  # `unlinked`'s line for the report
         self.interrupted = None
         self.stopping = None
         self.halted = set()
@@ -535,7 +536,7 @@ class Gate:
         if state == 'pass' and walls:
             lines.append('  ' + ' · '.join(f'{lane} {wall:.0f}s' for lane, wall in
                                            sorted(walls.items(), key=lambda item: -item[1])))
-        return lines + [f'report: {self.directory / "REPORT.md"}']
+        return lines + ['  ' + line for line in self.left_out] + [f'report: {self.directory / "REPORT.md"}']
 
     def spans(self):
         """Each lane's first command start and last command end, in seconds after the run started."""
@@ -571,6 +572,7 @@ class Gate:
         lines = ['# Native test report', '', f'Candidate `{self.sha}`; base `{cfg["base"]}`.',
                  f'Logs and receipts: [{artifacts}]({artifacts}/).',
                  scope_line(cfg),
+                 *(part for line in self.left_out for part in ('', f'**N{line[1:]}.**')),
                  *sample_lines(cfg, [lane for lane, (verdict, _) in self.verdicts.items() if verdict != 'skip']),
                  '', f'Result: **{state}**.',
                  '', 'Start and end: seconds after the run started, from a lane\'s first command to its last. '
@@ -961,6 +963,34 @@ def probe_names(flags):
     return [probe.name for probe in probes]
 
 
+def probe_skips(names):
+    """Those of the probes `names` that need macOS archives this run lacks."""
+    if not target_cases().no_macos_archives():
+        return set()
+    runner = target_cases().load_probe_runner()
+    return {p.name for p in runner.discover(ROOT / 'tests/probes', None)
+            if any(kind == 'links-macos' for kind, _ in p.only)}.intersection(names)
+
+
+def unlinked_cases(paths):
+    """The cases whose ordinary pass needs macOS archives this run lacks."""
+    if not target_cases().no_macos_archives():
+        return set()
+    return {name for name, path in paths.items() if routing().darwin_case(path)}
+
+
+def unlinked(cfg, lanes):
+    """What the `lanes` that run leave out for want of the macOS archives, one line for the report; [] if nothing."""
+    parts = []
+    if {'cases', 'std-pack'} & lanes and (names := unlinked_cases(case_paths(ROOT))):
+        parts.append('cases ' + ', '.join(sorted(names)))
+    names = (probe_names(probe_plan(cfg)[0]) if 'native-probes' in lanes else
+             probe_names([]) if {'facts-probes', 'linux-arm64'} & lanes else [])
+    if names := probe_skips(names):
+        parts.append('probes ' + ', '.join(sorted(names)))
+    return [f'not run, as no hosted Mac built the macOS archives: {"; ".join(parts)}'] if parts else []
+
+
 CASE_LANES = ('cases', 'sanitized-runtime', 'cases-diagnostics', 'checking-heap', 'written-static',
               'release-compile')
 CANDIDATE_LANES = {
@@ -1272,6 +1302,7 @@ def batch(g):
     if set(ORDINARY) <= reused.keys():
         link(Path(cfg['reuse']['directory']) / 'ordinary-cases.jsonl', g.directory / 'ordinary-cases.jsonl')
     runs = {lane for lane, (run, _) in rows.items() if run}
+    g.left_out = unlinked(cfg, runs)
     scope, diag, changed = set(), set(), set()
     check_paths = {}
     if runs.intersection((*CASE_LANES, 'facts', 'kova-check', 'case-classes', *STD_CASES)):
@@ -1312,10 +1343,11 @@ def batch(g):
         'case-containment': f'delegated cgroup v2 containment required; see {g.artifacts / "case-containment/run.log"}'}
     probe_timings = g.artifacts / 'native-probes/probes.tsv'
     executable = scope - diag
+    unlinkable = unlinked_cases(check_paths) if runs & {'cases', 'std-pack'} else set()
     full = cfg.get('full')
 
     def case_lanes():
-        lanes = [Lane('cases', executable, 18)]
+        lanes = [Lane('cases', executable - unlinkable, 18)]
         if 'sanitized-runtime' in runs:
             lanes.append(Lane('sanitized-runtime', sanitized_cases(executable, cfg['sanitized_filter'], changed,
                                                                    classes if full else None), 9, 'sanitized-runtime'))
@@ -1352,6 +1384,7 @@ def batch(g):
         checks['check-docs'] = docs
     if 'native-probes' in runs:
         flags, every = probe_plan(cfg)
+        names = probe_names(flags)
         # A slot for each probe it runs at once: a command's scope gets an even share of the CPUs, and a probe's
         # 150 s wall limit needs about a CPU (a case's limits suit a third). Holding one, on a 4-CPU runner beside
         # three other commands, 6 of 118 probes ran out of time.
@@ -1359,7 +1392,8 @@ def batch(g):
             g.check, 'native-probes', [sys.executable, ROOT / 'tests/probes/run.py', kova,
                                        f'--jobs={CASE_JOBS}', f'--timings={probe_timings}', *flags],
             cwd=ROOT, cpus=CASE_JOBS, env={'KOVA_PROBE_RELEASE': str(kova)}, evidence=(probe_timings,),
-            validate=partial(verdicts.probe_receipts, timings=probe_timings, names=probe_names(flags), every=every))
+            validate=partial(verdicts.probe_receipts, timings=probe_timings, names=names, every=every,
+                             skipped=probe_skips(names)))
     if 'native-accept' in runs:
         verify = ['--verify-lowered'] if verify_lowered(cfg, 'native-accept') else []
         for tier, flags in [('dev', []), ('release', ['--release'])]:
@@ -1402,7 +1436,8 @@ def batch(g):
             tls(f'tls-fuzz-{target}', 'fuzz', verdicts.fuzz(target), f'--targets={target}')
     for lane in STD_CASES:
         if lane in runs:
-            checks[lane] = partial(pack_cases, g, check_paths, lane)
+            left_out = unlinkable if lane == 'std-pack' else set()
+            checks[lane] = partial(pack_cases, g, {n: p for n, p in check_paths.items() if n not in left_out}, lane)
     if 'runtime-conformance' in runs:
         checks['runtime-conformance'] = partial(
             g.check, 'runtime-conformance', [sys.executable, '-B', ROOT / 'tools/runtime_conformance.py',
@@ -1431,7 +1466,7 @@ def batch(g):
                 coverage = cases().run(pool)
             ordinary = set(ORDINARY).intersection(case)
             failed = {lane for lane in ordinary if g.failed(lane)}
-            rows = ordinary_rows(coverage, ordinary, executable, diag, cfg.get('shard'), failed)
+            rows = ordinary_rows(coverage, ordinary, executable - unlinkable, diag, cfg.get('shard'), failed)
             if any(row['class'] != classes[name]['class'] for name, row in rows.items()):
                 raise ValueError('ordinary receipts disagree with the case classification')
             if len(ordinary) == len(ORDINARY):
@@ -1930,7 +1965,8 @@ def route_checks(g, kova, checks, runs, check_paths):
             step = g.run(lane, mode, argv, kind=kind, cpus=jobs, prepare=prepare, evidence=(receipt,) if receipt else ())
             errors = step.errors()
             if timings:
-                errors += verdicts.probe_receipts(step.summary, timings, probe_names([]), every=True)
+                errors += verdicts.probe_receipts(step.summary, timings, probe_names([]), every=True,
+                                                  skipped=probe_skips(probe_names([])))
                 if timings.is_file():
                     shutil.copy2(timings, g.artifacts / lane / 'probes.tsv')
             if not errors and lane == 'core':

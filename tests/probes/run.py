@@ -20,6 +20,7 @@ import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'tools'))
 from no_core_dumps import no_core_dumps  # noqa: E402
+from target_cases import no_macos_archives  # noqa: E402
 
 
 @dataclass(frozen=True)
@@ -107,14 +108,16 @@ class Probe:
 # What a probe needs of the machine it runs on, by its header: `# KIND: why` (every variant) or
 # `# KIND (variant…): why` (those). Each kind: how a skip elsewhere starts, and whether this machine has it.
 ONLY = {'linux-only': ('Linux only', lambda: sys.platform == 'linux'),
-        'x86-64-only': ('x86-64 only', lambda: platform.machine() in ('x86_64', 'AMD64'))}
+        'x86-64-only': ('x86-64 only', lambda: platform.machine() in ('x86_64', 'AMD64')),
+        'links-macos': ('no macOS archives', lambda: not no_macos_archives())}
 SCOPED = (*ONLY, 'requires')
 SCOPED_LINE = re.compile(rf'# (?P<kind>{"|".join(SCOPED)})(?: \((?P<variants>[^)]*)\))?:(?P<why>.*)')
 
 
 def platform_skips(probes):
     """The probes that can't run on this system or machine, each with why: those a `# linux-only` line covers on any
-    system but Linux, and those an `# x86-64-only` line covers on any machine but x86-64."""
+    system but Linux, those an `# x86-64-only` line covers on any machine but x86-64, and those a `# links-macos`
+    line covers in a hosted job without the macOS archives."""
     skips = {p: '; '.join(f'{ONLY[kind][0]}: {why}' for kind, why in p.only if not ONLY[kind][1]()) for p in probes}
     return {p: why for p, why in skips.items() if why}
 

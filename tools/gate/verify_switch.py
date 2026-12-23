@@ -229,7 +229,7 @@ class BootstrapFailure(ValueError):
 
 
 def cross_install(root, native, target, cross, *, distribution=False, macos=False):
-    """Publish a separate generation; never overlay the tested native install."""
+    """Publish a separate generation; never overlay the tested native install. Without `cross`, for Linux alone."""
     source = native / 'bin/kova-runtime'
     dest = target / 'bin/kova-runtime'
     inputs = std_inputs(root)
@@ -255,9 +255,10 @@ def cross_install(root, native, target, cross, *, distribution=False, macos=Fals
         run(root, native / 'runtime_index', target / 'bin', stamp, 'full')
     else:
         require(not (target / mac).exists(), 'unexpected Darwin assets in Linux install')
-        build_darwin.install(root, target / mac, *cross)
-        run(root, native / 'runtime_index', target / 'bin', stamp, 'darwin')
-    for mode in ('dev', 'release'):
+        if cross is not None:
+            build_darwin.install(root, target / mac, *cross)
+            run(root, native / 'runtime_index', target / 'bin', stamp, 'darwin')
+    for mode in () if cross is None else ('dev', 'release'):
         require((target / mac / f'runtime-{mode}.idx').is_file(), f'missing Darwin {mode} index')
     bind_std(dest, inputs, portable=distribution)
     binary = target / 'bin/kova'
@@ -298,7 +299,12 @@ def import_install(root, dest, sha):
     if fixture.exists():
         threaded_digest(binary, fixture)
         binary.with_name('kova-threads').hardlink_to(fixture)
-    return binary, cross_install(root, dest / 'linux', dest / 'dev', native_assets.darwin(root, dest))
+    try:
+        darwin = native_assets.darwin(root, dest)
+    except NotRun as exc:
+        print(f'not run: macOS cross install: {exc}', flush=True)
+        darwin = None
+    return binary, cross_install(root, dest / 'linux', dest / 'dev', darwin)
 
 
 def mac_bootstrap(root, out, source, *, kits, threaded=False):
@@ -442,7 +448,7 @@ def bootstrap(root, out, source, *, mode, cross=False, queue_log=None, compiler_
         try:
             darwin = native_assets.darwin(root, out)
         except NotRun as exc:
-            if cross:
+            if mode == 'main':  # a local run's pass is the next one's baseline: it has every target
                 raise ValueError(str(exc)) from exc
             print(f'not run: macOS cross install: {exc}', flush=True)
         else:

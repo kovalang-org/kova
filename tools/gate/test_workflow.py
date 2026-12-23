@@ -204,8 +204,9 @@ class Setup(unittest.TestCase):
         self.assertEqual(set(json.loads(re.search(r"fromJSON\('(\[.*?\])'\)", kits)[1])), lanes)
         self.assertIn('tools/release/linux_kits.py', kits)
         # Failed kits leave the other machines' jobs running; the Mac's stops at the missing download.
-        self.assertIn("    if: ${{ !cancelled() && needs.darwin-cached.result != 'failure' && "
-                      "needs.darwin.result != 'failure' }}\n", text)
+        # So does a missing Darwin job, on Linux too.
+        self.assertIn("needs: [darwin-cached, darwin, linux-kits]\n", text)
+        self.assertRegex(text, r'the run isn.t green\.\n    if: \$\{\{ !cancelled\(\) \}\}\n')
         self.assertIn("if: runner.os == 'macOS' && needs.linux-kits.result != 'skipped'", text)
         self.assertIn('LINUX_KITS: ${{ needs.linux-kits.outputs.sha256 }}', text)
         # The Linux job fetches Darwin's in both tiers.
@@ -311,10 +312,9 @@ class Matrix(unittest.TestCase):
         parts = re.findall(r'^ +shard: \[([^\]]+)\]', text, re.M)
         self.assertEqual(parts[0].split(', '), ['bootstrap'])
         self.assertCountEqual(', '.join(parts).split(', '), batch.SHARDS)
-        self.assertIn("needs: [prepare, darwin-cached, darwin]\n    # `darwin` is skipped when the archives are reused.\n"
-                      "    if: >-\n      ${{ !cancelled() && needs.prepare.result == 'success'\n"
-                      "      && needs.darwin-cached.result != 'failure' && needs.darwin.result != 'failure'\n"
-                      '      && (needs.darwin-cached.outputs.manifest || needs.darwin.outputs.manifest) }}\n', text)
+        workers = text.split('\n  workers:\n', 1)[1]
+        self.assertTrue(workers.startswith('    needs: [prepare, darwin-cached, darwin]\n'))
+        self.assertIn("    if: ${{ !cancelled() && needs.prepare.result == 'success' }}\n", workers)
         self.assertIn('DARWIN_MANIFEST: ${{ needs.darwin-cached.outputs.manifest || needs.darwin.outputs.manifest }}', text)
         for shard in batch.SHARDS:
             with patch.dict('os.environ', SHARD=shard, SPLIT='true'):

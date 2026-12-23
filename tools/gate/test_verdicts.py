@@ -205,6 +205,14 @@ class Verdicts(unittest.TestCase):
         for bad in (rows[:1], rows[:1] * 2, rows[::-1], [rows[0], rows[1].replace('passed', 'skipped')]):
             timings.write_text(header + ''.join(bad))
             self.assertTrue(verdicts.probe_receipts(lines, timings, names))
+        left_out = {'main-parameters'}
+        self.assertTrue(verdicts.probe_receipts(lines, timings, names, skipped=left_out))
+        lines[-1] = 'native-probes: 1 passed, 0 failed, 1 skipped'
+        timings.write_text(header + rows[0] + 'main-parameters\tskipped\t0.000\t0.000\n')
+        self.assertFalse(verdicts.probe_receipts(lines, timings, names, skipped=left_out))
+        self.assertTrue(verdicts.probe_receipts(lines, timings, names))
+        timings.write_text(header + ''.join(rows))
+        self.assertTrue(verdicts.probe_receipts(lines, timings, names, skipped=left_out))
 
     def test_unittest(self):
         self.assertIsNone(verdicts.unittest(['Ran 56 tests in 0.4s', 'OK']))
@@ -572,6 +580,7 @@ class Receipts(unittest.TestCase):
             (paths['other'] / 'internals.txt').touch()
             self.assertTrue(pack_cases(g, paths, lane), g.verdicts)
 
+    @patch.dict('os.environ', DARWIN_MANIFEST='digest')  # a hosted job without it leaves probes out
     def test_full_batch_checks_the_candidate_alone_and_every_probe(self):
         g = self.driver()
         g.config.update(tier='full', base='base', full=True, lanes=routing().gate_lanes(None, full=True),

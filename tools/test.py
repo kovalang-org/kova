@@ -66,6 +66,7 @@ import uuid
 #           'value-fuzz' (soundness/value_fuzz.py, seeds FAST_VALUE_SEEDS: a change to the generator itself),
 #           'cli-smoke' (one item per CLI-output consumer), 'check' (`kova check` of the changed and routed
 #           cases; main's kova-check checks every case),
+#           'error cases' (every err_ case: what a refused program prints is all the checker's and diag's),
 #           'docs' (check_docs.py), 'std-check' (std's own source),
 #           'check sample' (the 'check' step over target_cases.sample of every subject too),
 #           'probe-c' (tests/probes/compile_c.py: every probe C host of the runtime still compiles, x86-64 and
@@ -238,9 +239,9 @@ ROUTES = (
     # Syntax, formatting and diagnostic handling can all change the check verdict.
     Route('front end', r'src/(?:(?:parser|lexer|ast|diag|doc)/|format_probe|fixes|apply[._]|check_report'
           r'|check_command|test_command|source_std|std_headers)',
-          fast=frozenset({'check'}), hand=frozenset({'check sample'})),
+          fast=frozenset({'check', 'error cases'}), hand=frozenset({'check sample'})),
     Route('checker', r'src/(?:checker|checked|seam|tables)/',
-          fast=frozenset({'check'}), hand=frozenset({'check sample'})),
+          fast=frozenset({'check', 'error cases'}), hand=frozenset({'check sample'})),
     Route('move, view or spawn rules', r'src/(?:checker|tables)/',
           gate=frozenset({'ownership-fuzz'})),
     Route('crypto, x509 or tls', r'lib/std/(?:crypto|x509|tls)/',
@@ -592,6 +593,19 @@ def routable_probe(name):
     return True
 
 
+def unpaired_snapshots(changed):
+    """The changed cases with an expected-macos.txt that didn't change with their expected.txt."""
+    return sorted(Path(path).parent.name for path in changed.paths
+                  if re.fullmatch(r'tests/cases/[^/]+/[^/]+/expected\.txt', path)
+                  and (mac := Path(path).with_name('expected-macos.txt')).as_posix() not in changed.paths
+                  and (ROOT / path).is_file() and (ROOT / mac).is_file())
+
+
+def darwin_probe(name):
+    script = ROOT / 'tests/probes' / name / 'probe.sh'
+    return script.is_file() and '\n# links-macos:' in script.read_text()
+
+
 def darwin_case(path):
     # Keep checks and expected build refusals on Linux even without a Mac.
     import case_program
@@ -647,7 +661,9 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
         for check in route.hand:  # in the plan with --only of its step
             (extra if only == check.split()[0] else hand).setdefault(check, reason(route, hits))
     routed_filters = [c for c in cases if c]
-    cases = sorted(set(filters) if update else set(routed_filters) | {'=' + name for name in touched})
+    # In the ordinary pass alone: `check` would compare only their error counts.
+    errors = {'err_'} if 'error cases' in extra else set()
+    cases = sorted(set(filters) if update else set(routed_filters) | errors | {'=' + name for name in touched})
     probes = sorted(p for p in set(probes) if routable_probe(p)) if only in (None, 'probes') else []
     heavy = queued('test')
     steps = []
@@ -660,6 +676,8 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
         for check, (what, where, step, here) in HAND.items()
         if check in hand and only is None and not (check in RUN_WHOLE and check in extra)))
 
+    if only in (None, 'cases') and (unpaired := unpaired_snapshots(changed)):
+        notes.append(f'expected.txt changed but not expected-macos.txt, which only a Mac checks: {", ".join(unpaired)}')
     if only is None and ('compiler-tests' in extra or 'tools/selfhost/cases-ratchet.tsv' in changed.paths):
         notes.append("not run: broad compiler checks: main's compiler-package lane runs the command comparison and "
                      'inventory sweep and all package tests; use --only command-ratchet or --only compiler-tests')
@@ -773,7 +791,7 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
         add('facts-witnesses', extra.get('compiler-tests', '--only=facts-witnesses'),
             [sys.executable, '-B', 'tools/facts_check.py', 'witnesses', dev, str(scratch / 'facts-witnesses')])
     c_table = selected('c-table-parity')
-    cross_probes = set(probes) & {'cli-build-outputs', 'static-macho-zero-fill'}
+    cross_probes = {name for name in probes if darwin_probe(name)}
     if no_darwin and cross_probes:
         notes.append(f'not run: probes {", ".join(sorted(cross_probes))}: {no_darwin}')
         probes = sorted(set(probes) - cross_probes)

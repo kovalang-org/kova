@@ -229,6 +229,12 @@ def cross_c_tools(env=os.environ):
     return [clang, 'ld.lld']
 
 
+def no_macos_archives(env=os.environ):
+    """Whether this is a hosted Linux job of a run whose macOS archives no Mac built: its install links nothing for
+    macOS, and what does is not run."""
+    return sys.platform == 'linux' and env.get('GITHUB_ACTIONS') == 'true' and not env.get('DARWIN_MANIFEST')
+
+
 def missing_cross_c_tools(env=os.environ):
     """Those of `cross_c_tools` this host lacks: a case `kova` refuses to build for one of them didn't run."""
     return [tool for tool in cross_c_tools(env) if shutil.which(tool, path=env.get('PATH')) is None]
@@ -721,7 +727,7 @@ def native_probes(target, native, scope, kova, scratch, words=None):
     # of its setup.
     missing = sorted(name for name in skips if name not in by_design)
     print(f'target probes: {target}: {sum(s == "passed" for s in status.values())} passed, {len(failed)} failed '
-          f'({len(known)} known), {len(skips) - len(missing)} skipped as x86-64 or Linux only, '
+          f'({len(known)} known), {len(skips) - len(missing)} skipped by their headers, '
           f'{len(missing)} skipped for a missing tool; paired-c-abi: {status.get("paired-c-abi", "not run")}')
     for name in failed:
         why = native.known_probe_failures.get(name)

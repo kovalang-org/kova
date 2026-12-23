@@ -397,14 +397,17 @@ class Fast(unittest.TestCase):
                      'src/check_report.kova', 'src/fixes.kova'):
             with self.subTest(path=path):
                 planned, notes = steps(Diff((path,)))
-                self.assertTrue({'check', 'cases', 'difftest', 'value-fuzz'}.isdisjoint(planned))
+                # Every error case, in the ordinary pass alone.
+                self.assertEqual(planned['cases'].why, 'cases: err_')
+                self.assertTrue({'check', 'difftest', 'value-fuzz'}.isdisjoint(planned))
                 self.assertIn(note, notes)
+        self.assertNotIn('cases', steps(Diff(('src/native/emit.kova',)))[0])
         planned, notes = steps(Diff(('src/parser/expr.kova', 'tests/cases/programs/hello/src/main.kova')),
                                filters=['wordfreq'])
         command = planned['check'].argv
         self.assertEqual(command[:3], [t.HEAVY, 'cases', '--'])
         self.assertEqual(command[7:9], ['<scratch>/check-cases', '--mode=check'])
-        self.assertEqual(planned['cases'].why, 'cases: =hello, wordfreq')
+        self.assertEqual(planned['cases'].why, 'cases: =hello, err_, wordfreq')
         paths = t.case_paths(t.ROOT)
         self.assertEqual(staged(planned['check']), sorted({'hello'} | t.select(paths, ['wordfreq'])))
         self.assertIn(note, notes)
@@ -440,7 +443,8 @@ class Fast(unittest.TestCase):
                     self.assertEqual(t.select(paths, sorted(expected)), snapshots)
 
     def test_doc_search_ignores_other_text(self):
-        for path in ('src/doc/doc.kova', 'docs/nested/ownership.md', 'docs/notes.txt', 'design/doc.md'):
+        self.assertEqual(steps(Diff(('src/doc/doc.kova',)))[0]['cases'].why, 'cases: err_')
+        for path in ('docs/nested/ownership.md', 'docs/notes.txt', 'design/doc.md'):
             with self.subTest(path=path):
                 self.assertNotIn('cases', steps(Diff((path,)))[0])
         for path in ('lib/std/API.txt', 'lib/std/crypto/VENDOR.md'):
@@ -449,6 +453,12 @@ class Fast(unittest.TestCase):
                 self.assertEqual(planned['cases'].why, 'cases: err_internals, err_module_names')
         planned, _ = steps(Diff(('tests/cases/doc/doc_deps/repos/json/1.0.0/src/json.kova',)))
         self.assertEqual(planned['cases'].why, 'cases: =doc_deps')
+
+    def test_a_snapshot_edited_without_its_macos_form_is_noted(self):
+        both = [f'tests/cases/c-abi/err_c_structs/expected{form}.txt' for form in ('', '-macos')]
+        note = 'expected.txt changed but not expected-macos.txt, which only a Mac checks: err_c_structs'
+        self.assertIn(note, steps(Diff((both[0], 'tests/cases/memory/err_views/expected.txt')))[1])
+        self.assertFalse([n for n in steps(Diff(tuple(both)))[1] if n.startswith('expected.txt')])
 
     def test_std_source_routes_the_cases_whose_snapshots_name_its_lines(self):
         with TemporaryDirectory(dir='/var/tmp') as tmp:
@@ -694,7 +704,7 @@ class Fast(unittest.TestCase):
     def test_codegen_leaves_the_bug_hunts_and_samples_to_main_and_runs_changed_probes(self):
         diff = Diff(('src/native/emit.kova', 'tests/probes/static-io/probe.sh', 'src/checker/views.kova'))
         planned, notes = steps(diff)
-        self.assertEqual(list(planned), ['doc-links', 'py-probes', 'facts-witnesses', 'compiler-build', 'compiler-tests', 'probes'])
+        self.assertEqual(list(planned), ['doc-links', 'py-probes', 'facts-witnesses', 'compiler-build', 'compiler-tests', 'cases', 'probes'])
         self.assertLessEqual({'native-probes', 'value-fuzz'}, t.gate_lanes(diff).keys())
         self.assertLessEqual({'difftest', 'kova-check', 'linux-arm64'}, set(t.GATE_ALWAYS))
         self.assertIn('--filter=static-io', planned['probes'].argv)
@@ -1333,10 +1343,11 @@ class FastScope(unittest.TestCase):
                 ('kova.toml', [], 'release'),
                 ('src/untested/file.kova', [], 'release'),
                 ('src/checker/checker.kova', [], 'release'),
-                ('src/lexer/lexer.kova', [], 'development'),
+                ('src/lexer/lexer.kova', [], 'release'),  # every error case
+                ('src/target/target.kova', [], 'development'),
                 ('src/lexer/lexer.kova', ['--only=compiler-tests'], 'release'),
                 ('kova.toml', ['--compiler-mode=development'], 'development'),
-                ('src/lexer/lexer.kova', ['--compiler-mode=release'], 'release'),
+                ('src/target/target.kova', ['--compiler-mode=release'], 'release'),
             ]:
                 with self.subTest(path=path, flags=flags):
                     self.assertIn(f'→ {mode} compiler', self.dry_run((path,), *flags))
@@ -1630,7 +1641,7 @@ class FastSelection(FastCheckout):
             self.assertIn(str(self.dev), self.commands['cases'])
     
     def test_only_selected_siblings_reach_the_probe_install(self):
-        self.write('tests/probes/cli-build-outputs/probe.sh', 'true\n')
+        self.write('tests/probes/cli-build-outputs/probe.sh', '#!/bin/sh\n# links-macos: why\ntrue\n')
         siblings = []
 
         def command(argv, **kwargs):
@@ -1674,10 +1685,11 @@ class FastSelection(FastCheckout):
         self.enterContext(patch.dict('os.environ', KOVA_TOOL_LINKER_DIR='/test/linker'))
         package = {'compiler-build', 'compiler-tests', 'facts-witnesses'}
         for path, extra, dev in (
-            ('checker/rules_moves.kova', [], []), ('parser/new.kova', ['selfhost'], []),
+            ('checker/rules_moves.kova', ['cases'], ['cases']),
+            ('parser/new.kova', ['cases', 'selfhost'], ['cases']),
             ('mir/allocate.kova', ['core'], ['core']), ('target/target.kova', [], []),
             ('native_link.kova', ['core', 'cli-smoke'], ['core', 'cli-smoke']),
-            ('check_report.kova', ['core', 'cli-smoke'], ['core', 'cli-smoke']),
+            ('check_report.kova', ['cases', 'core', 'cli-smoke'], ['cases', 'core', 'cli-smoke']),
         ):
             with self.subTest(path=path):
                 file = self.write('src/' + path)

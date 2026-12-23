@@ -283,28 +283,29 @@ EPOLL_RECEIPTS = {
 EPOLL_PASSES = Counter(EPOLL_RECEIPTS.values())
 
 
-def probe_receipts(lines, timings, names, *, every=False):
-    """Match the selected variants, not just a positive pass count."""
+def probe_receipts(lines, timings, names, *, every=False, skipped=frozenset()):
+    """Match the selected variants, not just a positive pass count; exactly those of `skipped` didn't run."""
     if not timings.is_file() or timings.is_symlink():
         return [f'missing probe timings: {timings}']
     rows = timings.read_text().splitlines()
     if not names or not rows or rows[0] != 'probe\tstatus\twall_s\tcpu_s' or len(rows) != len(names) + 1:
         return [f'expected timings for {len(names)} probes: {timings}']
     for name, row in zip(names, rows[1:]):
-        if not re.fullmatch(re.escape(name) + r'\tpassed\t\d+\.\d{3}\t\d+\.\d{3}', row):
-            return [f'expected passing timings for {name}, got {row!r}']
+        status = 'skipped' if name in skipped else 'passed'
+        if not re.fullmatch(re.escape(name) + rf'\t{status}\t\d+\.\d{{3}}\t\d+\.\d{{3}}', row):
+            return [f'expected {status} timings for {name}, got {row!r}']
     timing = rf'native-probes: \d+\.\d+ s wall, \d+\.\d+ s CPU; timings: {re.escape(str(timings))}'
     if error := require(lines, timing):
         return [error]
-    error = probes(lines, every=every, names=names)
+    error = probes(lines, every=every, names=[n for n in names if n not in skipped], skipped=len(skipped))
     return [error] if error else []
 
 
-def probes(lines, *, every=True, names=None):
+def probes(lines, *, every=True, names=None, skipped=0):
     # The probe runner writes a timing line as well as a verdict.
     verdicts = [line for line in lines if not re.fullmatch(
         r'native-probes: \d+\.\d+ s wall, \d+\.\d+ s CPU; timings: .+', line.strip())]
-    if error := require(verdicts, r'native-probes: ([1-9]\d*) passed, 0 failed, 0 skipped',
+    if error := require(verdicts, rf'native-probes: ([1-9]\d*) passed, 0 failed, {skipped} skipped',
                         lambda m: names is None or int(m[1]) == len(names), candidates='native-probes:'):
         return error
     expected = EPOLL_PASSES
