@@ -51,7 +51,7 @@ One file per subject in `design/`. Each holds its decisions with their why, then
 | [memory.md](memory.md) | Ownership, moves, drops, borrows, views, arrays, slices and indexing, `indirect`, handle maps and handles |
 | [strings.md](strings.md) | `String`, its text functions, UTF-8, interpolation, `std::Format`, text of bytes and `std::DecodeError` |
 | [unicode.md](unicode.md) | `std::unicode`: properties, case, graphemes, display width, interpolation widths, the Unicode tables |
-| [regex.md](regex.md) | `std::regex`: patterns, searches, groups by name, syntax, limits, engines |
+| [regex.md](regex.md) | `std::regex`: patterns, searches, groups by name and number, syntax, limits, engines |
 | [generics.md](generics.md) | Interfaces, generics, function values, callbacks |
 | [collections.md](collections.md) | `std` containers (`List`, `Map`, `Set`, `std::HandleMap`, heaps), lookups by key and `#also_mut`, sorting |
 | [errors.md](errors.md) | `T!E`, `try`, optionals and narrowing, panics |
