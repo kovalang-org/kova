@@ -22,13 +22,17 @@ for flag in ('--help', '-h', 'help'):
     assert invoke(flag, code=0) == (general, '')
     assert invoke(flag, 'test', code=0) == (general, '')
     assert invoke(flag, 'doc', code=0) == (doc, '')
-for cmd in ('init', 'add', 'check', 'test', 'run', 'version', '--version'):
+for cmd in ('init', 'check', 'test', 'run', 'version', '--version'):
     assert invoke(cmd, '--help', code=0) == (general, '')
 # `build` has its own usage, which lists the targets `--target` takes here.
 build, err = invoke('build', '--help', code=0)
 assert build.startswith('usage: kova build ') and '--target=OS-ARCH' in build and 'macos-arm64' in build and not err, (build, err)
 for flag in ('--help', '-h', 'help'):
     assert invoke(flag, 'build', code=0) == (build, '')
+add, err = invoke('add', '--help', code=0)
+assert add.startswith('usage: kova add ') and not err, (add, err)
+for flag in ('--help', '-h', 'help'):
+    assert invoke(flag, 'add', code=0) == (add, '')
 assert '--target=OS-ARCH' in general
 assert invoke('test', '-h', code=0) == (general, '')
 assert invoke(code=2) == ('', general)
@@ -45,7 +49,7 @@ for word, hint in (
     ('fmt', 'kova check'),
     ('install', 'kova build --release --out-dir=DIR'),
     ('get', 'kova add'),
-    ('update', 'kova add'),
+    ('update', 'kova add <dep>'),
     ('remove', 'delete its line in `[deps]`'),
     ('hello.kova', 'kova run hello.kova'),
     ('a file.kova', "kova run 'a file.kova'"),
@@ -53,7 +57,7 @@ for word, hint in (
 ):
     bad((word,), hint)
 bad(('help', 'not-a-command'), 'unknown command')
-bad(('add',), 'kova add <git-url>')
+bad(('add',), 'needs a Git URL, a directory path or a listed dependency', add)
 bad(('test', '--seed'), 'needs a value')
 bad(('doc', '--search'), 'requires search words', doc)
 bad(('doc', '-s', ' \t '), 'requires search words', doc)
