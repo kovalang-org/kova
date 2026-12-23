@@ -11,7 +11,8 @@
 //! The parts, from the one that the caller gives:
 //!   0  the code, in items of a few megabytes (`stored_code`)
 //!   1  the names in it
-//!   2  the definitions: what each is made of, how long its code is, and what it names
+//!   2  what the caller says of the whole, and the definitions: what each is made of, how long its code
+//!      is, and what it names
 //!   3  a digest of each, if the one who wrote it wanted them
 
 import std
@@ -36,6 +37,7 @@ const DIGEST: usize = 32
 const ASKED: u64 = 1
 const FROM_PACK: u64 = 2
 const ANEW: u64 = 4
+const RAW: u64 = 8
 
 // Where a later build has a definition's code from.
 pub enum Source implements std::Equality {
@@ -51,9 +53,13 @@ pub struct Made {
     // The index's row of the function that it is, or is an instance or a part of. `index::NONE` for what is
     // made for a type, or of the library's.
     pub row: u32 = u32.MAX,
+    // Where that begins, as `slice::place_of` tells it.
+    pub place: u64 = 0,
     // It is the function at `row` itself, so a build can ask for it. The rest is only made with what names it.
     pub asked: bool = false,
     pub source: Source = Source.Here,
+    // It does something with a raw pointer, outside the library.
+    pub raw_pointer: bool = false,
 }
 
 struct Definition {
@@ -82,6 +88,8 @@ pub enum Target {
 
 pub struct Store {
     first: usize,
+    // As `Draft.new` had it.
+    pub kind: u32 = 0,
     names: link::Names,
     definitions: List<Definition>,
     // By name, and by row, for those that are asked for.
@@ -119,6 +127,7 @@ pub fn Store.read(file: reuse::File, first: usize) ?Store {
         by_name: own by_name,
         by_row: Map<u32, u32>.new(),
         links: List<u32>.new(),
+        ..
     }
     let read: !image::WireError = s->read_table(table, sizes)
     if read.error != null {
@@ -134,10 +143,22 @@ fn (s: mut Store)->read_table(table: []u8, sizes: []usize) !image::WireError {
     var at: usize = 0
     var item: usize = 0
     var from: usize = 0
+    let kind: u64 = try stored_code::number_from(table, mut at)
+    if kind > u64(u32.MAX) {
+        return image::WireError.BadWire
+    }
+    s.kind = u32(kind)
     for i in 0..<try stored_code::number_from(table, mut at) {
         let name: u32 = try s.name_from(table, mut at)
         let flags: u64 = try stored_code::number_from(table, mut at)
         let row: u64 = try stored_code::number_from(table, mut at)
+        let place: u64
+        if row != 0 {
+            let line: u64 = try stored_code::number_from(table, mut at)
+            place = (line << 32) | (try stored_code::number_from(table, mut at))
+        } else {
+            place = 0
+        }
         let size: u64 = try stored_code::number_from(table, mut at)
         if s.by_name[usize(name)] != null || row > u64(index::NONE) || size > u64(u32.MAX) {
             return image::WireError.BadWire
@@ -152,8 +173,10 @@ fn (s: mut Store)->read_table(table: []u8, sizes: []usize) !image::WireError {
         }
         let made = Made{
             row: u32((row + u64(index::NONE)) % (u64(index::NONE) + 1)),
+            place: place,
             asked: (flags & ASKED) != 0,
             source: source_of(flags),
+            raw_pointer: (flags & RAW) != 0,
         }
         for _ in 0..<try stored_code::number_from(table, mut at) {
             s.links->push(try s.name_from(table, mut at))
@@ -206,7 +229,34 @@ pub fn (s: Store).made(at: u32) Made {
     return s.definitions[usize(at)].made
 }
 
-// The names that a definition's code has, by their numbers.
+// By the index's rows, where each begins of which there is code.
+pub fn (s: Store).places() Map<u32, u64> {
+    var out = Map<u32, u64>.new()
+    for d in s.definitions {
+        if d.made.row != index::NONE {
+            out->put(d.made.row, d.made.place)
+        }
+    }
+    return out
+}
+
+// Whether every row is one of an index's that has so many.
+pub fn (s: Store).fits(rows: usize) bool {
+    for d in s.definitions {
+        if d.made.row != index::NONE && usize(d.made.row) >= rows {
+            return false
+        }
+    }
+    return true
+}
+
+// Whether there is code of it here. There is none of what is only ever part of other code.
+pub fn (s: Store).has_code(at: u32) bool {
+    let d: Definition = s.definitions[usize(at)]
+    return d.from != d.end
+}
+
+// The names that a definition's code has or is made with, by their numbers.
 pub fn (s: Store).links_of(at: u32) []u32 in s {
     let from: usize
     if at == 0 {
@@ -253,7 +303,7 @@ pub fn (s: Store).named(scope: []u8, spelling: []u8, hash: u64) ?u32 {
     return s.by_name[usize(name)]
 }
 
-// The definition of the function at a row of the index. None if no build made one.
+// The definition of the function at a row of the index, or of one of a pair's. None if no build made one.
 pub fn (s: Store).of_row(row: u32) ?u32 {
     return s.by_row.get(row)
 }
@@ -408,21 +458,25 @@ pub fn (l: mut Loader)->append(
 // Writes the definitions of an image to a file, in any order.
 pub struct Draft {
     first: usize,
+    kind: u32,
     digests: bool,
     names: link::Names,
     writer: stored_code::Writer,
     item: List<u8> = List<u8>.new(),
     count: u64 = 0,
+    // By name, whether it has a definition.
+    defined: List<bool> = List<bool>.new(),
     table: List<u8> = List<u8>.new(),
     all_digests: List<u8> = List<u8>.new(),
-    // Of the definition at hand: by symbol, its name's number, and those that it names.
+    // Of the definition at hand, by symbol its name's number.
     symbols: List<u32> = List<u32>.new(),
-    links: List<u32> = List<u32>.new(),
 }
 
-pub fn Draft.new(first: usize, digests: bool) Draft {
+// `kind` is for the caller: whatever changes all code, as which linker it is for.
+pub fn Draft.new(first: usize, digests: bool, kind: u32) Draft {
     return Draft{
         first: first,
+        kind: kind,
         digests: digests,
         names: link::Names.new(),
         writer: stored_code::Writer.new(),
@@ -430,16 +484,31 @@ pub fn Draft.new(first: usize, digests: bool) Draft {
     }
 }
 
-// Appends the fragment. One without a name is left out: nothing could ask for it.
+// The number of a name.
+pub fn (d: mut Draft)->name(scope: []u8, spelling: []u8) u32 {
+    return d.names->intern(scope, spelling)
+}
+
+// Adds a definition without code of its own: it is part of those that were added with its name.
+pub fn (d: mut Draft)->mention(name: u32, made: Made) {
+    d->put(name, made, 0, [])
+    if d.digests {
+        d.all_digests->append([32]u8.filled(0))
+    }
+}
+
+// Appends the fragment. One without a name is left out: nothing could ask for it. `parts` are the names of
+// what its code is made with though it doesn't name it, as an operator whose body is in it.
 pub fn (d: mut Draft)->add(
     code: image::Packet<image::Image>,
     fragment: u32,
     made: Made,
+    parts: []u32,
     filler: mut reuse::Filler,
     io: std::Io,
 ) !image::WireError {
     d.symbols->clear()
-    d.links->clear()
+    var links = List<u32>.new()
     var own_name: ?u32 = null
     for symbol in code.rows.symbols(code.rows.fragments()[usize(fragment)]) {
         let name: ?image::Name = symbol.name()
@@ -455,8 +524,8 @@ pub fn (d: mut Draft)->add(
         d.symbols->push(id)
         match symbol.linkage {
             image::Linkage.Imported => {
-                if !d.links.contains(id) {
-                    d.links->push(id)
+                if !links.contains(id) {
+                    links->push(id)
                 }
             }
             _ => own_name = own_name ?? id
@@ -465,10 +534,35 @@ pub fn (d: mut Draft)->add(
     if own_name == null {
         return
     }
+    for id in parts {
+        if !links.contains(id) {
+            links->push(id)
+        }
+    }
     let from: usize = d.item.len()
     if made.source == Source.Here {
         d.writer->definition(code, fragment, d.symbols, mut d.item)
     }
+    if d.digests {
+        d.all_digests->append(try digest_of(code, fragment))
+    }
+    d->put(own_name, made, d.item.len() - from, links)
+    if d.item.len() >= ITEM {
+        filler->add(d.first + CODE, d.item, io)
+        d.item->clear()
+    }
+}
+
+// Whether a definition of the name was added.
+pub fn (d: Draft).has(name: u32) bool {
+    return usize(name) < d.defined.len() && d.defined[usize(name)]
+}
+
+fn (d: mut Draft)->put(name: u32, made: Made, size: usize, links: []u32) {
+    for d.defined.len() <= usize(name) {
+        d.defined->push(false)
+    }
+    d.defined[usize(name)] = true
     var flags: u64 = 0
     if made.asked {
         flags |= ASKED
@@ -478,23 +572,23 @@ pub fn (d: mut Draft)->add(
         Source.Pack => flags |= FROM_PACK
         Source.Anew => flags |= ANEW
     }
-    stored_code::put_number(mut d.table, u64(own_name))
+    if made.raw_pointer {
+        flags |= RAW
+    }
+    stored_code::put_number(mut d.table, u64(name))
     stored_code::put_number(mut d.table, flags)
     // One more than the row, and 0 for none.
     stored_code::put_number(mut d.table, (u64(made.row) + 1) % (u64(index::NONE) + 1))
-    stored_code::put_number(mut d.table, u64(d.item.len() - from))
-    stored_code::put_number(mut d.table, u64(d.links.len()))
-    for id in d.links {
+    if made.row != index::NONE {
+        stored_code::put_number(mut d.table, made.place >> 32)
+        stored_code::put_number(mut d.table, made.place & 0xffff_ffff)
+    }
+    stored_code::put_number(mut d.table, u64(size))
+    stored_code::put_number(mut d.table, u64(links.len()))
+    for id in links {
         stored_code::put_number(mut d.table, u64(id))
     }
-    if d.digests {
-        d.all_digests->append(try digest_of(code, fragment))
-    }
     d.count += 1
-    if d.item.len() >= ITEM {
-        filler->add(d.first + CODE, d.item, io)
-        d.item->clear()
-    }
 }
 
 pub fn (d: own Draft).finish(filler: mut reuse::Filler, io: std::Io) {
@@ -503,6 +597,7 @@ pub fn (d: own Draft).finish(filler: mut reuse::Filler, io: std::Io) {
     }
     filler->add(d.first + NAMES, stored_code::write_names(d.names), io)
     var table = List<u8>.new()
+    stored_code::put_number(mut table, u64(d.kind))
     stored_code::put_number(mut table, d.count)
     table->append(own d.table)
     filler->add(d.first + LINKS, table, io)

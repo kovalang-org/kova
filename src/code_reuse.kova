@@ -1,0 +1,239 @@
+//! What `kova build` and `kova run` keep of a program for later ones: its index, and after that the code
+//! of its image (`code_store`), in one file of the worktree. Only where `KOVA_INTERNAL_INDEX_DIR` names a
+//! directory.
+
+import std
+import std::env
+import std::mem
+import std::stderr
+import kova_compiler::checked
+import kova_compiler::code_store
+import kova_compiler::core
+import kova_compiler::image
+import kova_compiler::index
+import kova_compiler::reuse
+
+// The code that an earlier build made, for one image to link.
+struct StoredCode {
+    store: code_store::Store,
+    file: reuse::File,
+    // By definition, whether it can be linked.
+    good: List<bool>,
+    loader: ?code_store::Loader = null,
+    // By fragment of the image, the definition that it is.
+    linked: Map<u32, u32> = Map<u32, u32>.new(),
+}
+
+// Appends the definition of `name` to the image, if there is one that can be linked.
+fn (s: mut StoredCode)->append(
+    name: image::Name,
+    code: mut image::Packet<image::Image>,
+) bool!image::WireError {
+    let at: ?u32 = s.store.named(code.bytes(name.scope), code.bytes(name.spelling), name.hash)
+    if at == null || !s.good[usize(at)] || !s.store.has_code(at) {
+        return false
+    }
+    if s.loader == null {
+        s.loader = try code_store::Loader.new(s.store, s.file, mut code)
+    }
+    s.linked->put(u32(code.rows.fragments().len()), at)
+    try s.loader->append(s.store, s.file, at, mut code)
+    return true
+}
+
+// What a build has for its program's file.
+struct CodeReuse {
+    place: ?reuse::Place = null,
+    // What the check made of the index's file.
+    parts: ?List<List<u8>> = null,
+    headers: ?List<u8> = null,
+    // By the rows that the functions have, those of that index; none if they are the same.
+    numbers: List<u32> = List<u32>.new(),
+    stored: ?StoredCode = null,
+}
+
+// Whether the options ask for nothing that stored code can't give.
+fn (o: BuildOptions).keeps_code() bool {
+    return (
+        !o.release
+        && !o.fresh
+        && !o.llvm
+        && !o.checked_heap
+        && !o.symbols
+        && o.spills == null
+        && o.sanitizer == core::Sanitizer.None
+        && !o.test_run.verify_lowered
+        && o.target == null
+        && o.internals.len() == 0
+    )
+}
+
+// Finds the place of a build's file, and has the check make an index for it.
+fn (input: CheckInput).code_reuse(
+    assets: mut CommandStd,
+    resolved: ResolvedTarget,
+    io: std::Io,
+) CodeReuse {
+    var out = CodeReuse{ .. }
+    let library: ?StdInputs = input.std_inputs(io)
+    if library == null {
+        return out
+    }
+    var command = "code"
+    if resolved.layout_scope != null {
+        command->append(" ${resolved.layout_scope.dir}")
+    }
+    let passes: String = env::get("KOVA_INTERNAL_OPT", io) ?? ""
+    out.place = input.worktree_place(
+        command,
+        "checks ${input.checks} passes ${passes}",
+        resolved,
+        library,
+        io,
+    )
+    assets.indexes = out.place != null
+    return out
+}
+
+// After the check: takes what it made for the file, unless `why` there can be none.
+fn (c: mut CodeReuse)->take_index(assets: mut CommandStd, why: ?String, io: std::Io) {
+    let parts: ?List<List<u8>> = mem::replace(mut assets.index, null)
+    let headers: ?List<u8> = mem::replace(mut assets.headers, null)
+    assets.indexes = false
+    if c.place == null {
+        return
+    }
+    if why == null {
+        c.parts = own parts
+        c.headers = own headers
+        c.numbers = mem::replace(mut assets.numbers, List<u32>.new())
+    } else if tells(io) {
+        stderr::print("reuse: index: not written: ${why}\n", io)
+    }
+}
+
+// Whether function `f` can be linked as an earlier build made it. What C calls, or what calls C, needs
+// more of its image than its code.
+fn can_store(m: checked::Module, f: checked::Function, slot: u32) bool {
+    if m.image == null || m.image.main == slot || f.exported != null || f.dispatch {
+        return false
+    }
+    return f.in_std || (f.c_call_mark == null && !m.bodies.calls_c(f.body))
+}
+
+fn made_of(m: checked::Module, f: checked::Function, slot: u32) code_store::Made {
+    var made = code_store::Made{ .. }
+    if f.source != null {
+        made.row = f.source.row
+        made.place = f.source.place
+        // Who calls an operator may have its body.
+        made.asked = !f.source.instance && !f.declared_operator
+    }
+    if !can_store(m, f, slot) {
+        made.source = code_store::Source.Anew
+    }
+    return made
+}
+
+// Writes the file of a build whose image is `code`, just made by `w`. `system` is whether that is for the
+// system's linker.
+fn (c: mut CodeReuse)->leave(
+    w: NativePipeline,
+    m: checked::Module,
+    code: image::Packet<image::Image>,
+    system: bool,
+    io: std::Io,
+) {
+    let parts: ?List<List<u8>> = mem::replace(mut c.parts, null)
+    if c.place == null || parts == null || c.headers == null {
+        return
+    }
+    let made: usize = w.makers.len()
+    if made != code.rows.fragments().len() {
+        return
+    }
+    let filler: ?reuse::Filler = c.place.fill(io)
+    if filler == null {
+        return
+    }
+    var out: reuse::Filler = own filler
+    index::write_parts(parts, c.headers, mut out, io)
+    let written: !image::WireError = c.write_code(w, m, code, system, mut out, io)
+    // Without the file the next build makes all of it.
+    let kept: bool = written.error == null && (own out).publish(io)
+    if tells(io) {
+        stderr::print("reuse: code: ${made} definitions, written ${kept}\n", io)
+    }
+}
+
+fn (c: CodeReuse).write_code(
+    w: NativePipeline,
+    m: checked::Module,
+    code: image::Packet<image::Image>,
+    system: bool,
+    out: mut reuse::Filler,
+    io: std::Io,
+) !image::WireError {
+    var draft = code_store::Draft.new(index::PARTS, false, u32(system))
+    // Operators whose bodies are part of others.
+    var mentioned = Map<u32, code_store::Made>.new()
+    var next: usize = 0
+    var parts = List<u32>.new()
+    for i, by in w.makers {
+        parts->clear()
+        for next < w.inlined.len() && usize(w.inlined[next][0]) == i {
+            let slot: u32 = w.inlined[next][1]
+            let f: checked::Function = planned_function(w.plan, m, slot)
+            if f.identity != null && f.source != null {
+                let name: u32 = draft->name("kova", m.text(f.identity))
+                parts->push(name)
+                mentioned->put(name, made_of(m, f, slot))
+            }
+            next += 1
+        }
+        let made: code_store::Made
+        match by {
+            MadeBy.Pack => continue
+            MadeBy.Constant, MadeBy.Generated => made = code_store::Made{ .. }
+            MadeBy.Image => made = code_store::Made{ source: code_store::Source.Anew, .. }
+            MadeBy.Function => made = made_of(m, planned_function(w.plan, m, by.slot), by.slot)
+            MadeBy.Stored => {
+                if c.stored == null {
+                    panic("a definition from no file")
+                }
+                made = c.stored.store.made(by.at)
+                for name in c.stored.store.links_of(by.at) {
+                    let s: code_store::Store = c.stored.store
+                    let id: u32 = draft->name(s.scope(name), s.spelling(name))
+                    parts->push(id)
+                    let to: code_store::Target = s.target(name)
+                    match to {
+                        code_store::Target.Defined => {
+                            let at: u32 = to.at
+                            if !s.has_code(at) {
+                                mentioned->put(id, s.made(at))
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        try draft->add(code, u32(i), c.numbered(made), parts, mut out, io)
+    }
+    for e in mentioned.entries() {
+        if !draft.has(e.key) {
+            draft->mention(e.key, c.numbered(e.value))
+        }
+    }
+    (own draft).finish(mut out, io)
+}
+
+// The same with its row in the index that is written.
+fn (c: CodeReuse).numbered(made: code_store::Made) code_store::Made {
+    var now: code_store::Made = made
+    if made.row != index::NONE && c.numbers.len() != 0 {
+        now.row = c.numbers[usize(made.row)]
+    }
+    return now
+}

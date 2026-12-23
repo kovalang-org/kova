@@ -14,7 +14,6 @@ import kova_compiler::llvm
 import kova_compiler::mir
 import kova_compiler::opt
 import kova_compiler::std_assets
-import kova_compiler::stored_code
 import kova_compiler::target
 
 pub struct NativeSettings {
@@ -42,8 +41,8 @@ pub struct NativeSettings {
     pub out_of_line: ?opt::OutOfLine = null,
     // List what callers are told of each function (`NativeProbe.facts`).
     pub note_facts: bool = false,
-    // Write a development image's code as `stored_code` does, and link what is read back.
-    pub stored_code: bool = false,
+    // Keep whose each definition of a development image is.
+    pub keep_makers: bool = false,
 }
 
 pub enum NativeFault implements std::Error {
@@ -94,6 +93,12 @@ pub struct NativePipeline {
     plan: core::Plan,
     lower: core::BodyLowering,
     native: NativeBackend,
+    // By definition of the image made last, if `keep_makers`.
+    makers: List<MadeBy> = List<MadeBy>.new(),
+    // A definition, and the slot of an operator whose body is part of it.
+    inlined: List<[2]u32> = List<[2]u32>.new(),
+    // What an earlier build made, for this one to link.
+    stored: ?StoredCode = null,
 }
 
 pub enum NativeEvent {
@@ -152,6 +157,7 @@ struct ImageBuild {
     facts: List<String> = List<String>.new(),
     // What a release pack in the making offers, by name, and what callers learn of each.
     offered: Map<String, opt::Access> = Map<String, opt::Access>.new(),
+    makers: ?Makers = null,
 }
 
 pub fn NativePipeline.new() NativePipeline {
@@ -322,7 +328,7 @@ pub fn (w: mut NativePipeline)->written(
     var bodies = ReleaseBodies.new()
     try w.native->emit_cleanups(w.plan, m, targets, null, pack, mut bodies, mut result)
     try w->compile_called_operators(m, settings, targets, pack, mut result)
-    try result->finish(settings, roots, pack)
+    try result->finish(settings, roots, pack, mut w.stored)
     return result.out
 }
 
@@ -492,7 +498,9 @@ fn (result: mut ImageBuild)->finish(
     settings: NativeSettings,
     roots: usize,
     pack: ?std_assets::Pack,
+    stored: mut ?StoredCode,
 ) !NativeFault {
+    result->made_by(MadeBy.Constant)
     result.pool.fragments(mut result.out)
     let made: []image::Fragment = result.out.rows.fragments()
     var from = List<u32>.new()
@@ -522,16 +530,13 @@ fn (result: mut ImageBuild)->finish(
             from->push(u32(i))
         }
     }
-    let ordered: !image::WireError = order_image(mut result.out, from, pack)
+    let count = u32(made.len())
+    let ordered: List<u32>!image::WireError = order_image(mut result.out, from, pack, mut stored)
     if ordered.error != null {
         return NativeFault.PackWire{ fault: ordered.error }
     }
-    if settings.stored_code && !settings.plan.release && settings.plan.building_pack == null {
-        let again: image::Packet<image::Image>!image::WireError = stored_code::read_back(result.out)
-        if again.error != null {
-            return NativeFault.PackWire{ fault: again.error }
-        }
-        result.out = own again
+    if result.makers != null {
+        result.makers->arrange(ordered, count, stored)
     }
 }
 
@@ -549,7 +554,7 @@ fn private_admission(
         return NativeFault.Refused{ row: row, reason: "unhandled result home or place convention" }
     }
     let flags: ?std_assets::PackFlags = f.pack_flags
-    if flags != null {
+    if flags != null && !f.stored {
         if row == 0 {
             return NativeFault.Refused{ row: row, reason: "packed program root" }
         }
@@ -570,7 +575,7 @@ fn (w: mut NativePipeline)->compile_private(
     reader: cells::Reader,
     out: mut ImageBuild,
 ) !NativeFault {
-    reader.makes(cells::Unit.Function{ slot: job.function })
+    out->unit(reader, cells::Unit.Function{ slot: job.function })
     if job.display_word != null {
         try w->compile_format_dispatch(settings, job, row, mut out)
         return
@@ -808,6 +813,7 @@ fn (settings: NativeSettings).new_image() ImageBuild {
         demand: ReleaseDemand.new(),
         operators: cells::Numbered<opt::VariantId>.new(cells::Question.InlinedOperator),
         operator_store: opt::Store.new(0),
+        makers: settings.new_makers(),
         ..
     }
 }
@@ -923,7 +929,7 @@ fn (b: mut NativeBackend)->emit_startup(
         return try b->emit_test_startup(m, plan, settings, mut out)
     }
     let reader: cells::Reader = cells::Reader.begin()
-    reader.makes(cells::Unit.Startup)
+    out->unit(reader, cells::Unit.Startup)
     b->bind_witnesses(plan)
     let spec: ?core::Startup!core::PlanFault = plan.startup_spec(m)
     if spec.error != null {
@@ -1006,7 +1012,7 @@ fn needs_hash_seed(p: core::Plan, m: checked::Module) bool {
     }
     // Every entry is read, wherever the first with a seed stands: the order they were requested
     // in is no part of the answer.
-    var needed = false
+    var needed: bool = m.linked.seed
     for job in p.entry_rows() {
         let flags: ?std_assets::PackFlags = planned_function(p, m, job.function).pack_flags
         needed = needed || (flags != null && flags.seed)
@@ -1121,6 +1127,7 @@ fn (b: mut NativeBackend)->compile_verified(
                 out.demand.recorder.caller = body.name.clone()
                 work.observation = own body
             }
+            out->note_inlined(g, payloads)
             let edited: bool = try b->inline_operators(mut work, shape, sig, mut out)
             if edited {
                 try b->emit_verified_core(work.graph, work.payloads, id, space, row, key, mut out)
@@ -1426,7 +1433,7 @@ fn (w: mut NativePipeline)->compile_c_entry(
         return
     }
     let reader: cells::Reader = cells::Reader.begin()
-    reader.makes(cells::Unit.Inbound{ row: row })
+    result->unit(reader, cells::Unit.Inbound{ row: row })
     let shape: u32
     let lowered: !core::LowerFault
     if row >= w.native.inputs.callbacks {

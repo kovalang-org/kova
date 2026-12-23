@@ -22,14 +22,15 @@ struct Walk {
     stack: List<u32> = List<u32>.new(),
 }
 
-// Order the image, and add what it imports from `pack`. The fragments `roots` come first, in that
-// order (start-up, or the tests and their table), then the exports C calls, by name. What no root
-// reaches is left out.
+// Order the image, and add what it imports from `stored` or from `pack`. The fragments `roots` come
+// first, in that order (start-up, or the tests and their table), then the exports C calls, by name.
+// What no root reaches is left out. Gives the place that each definition had.
 fn order_image(
     code: mut image::Packet<image::Image>,
     roots: []u32,
     pack: ?std_assets::Pack,
-) !image::WireError {
+    stored: mut ?StoredCode,
+) List<u32>!image::WireError {
     var w = Walk{ names: link::Names.new(), .. }
     var exports = List<Exported>.new()
     let made: usize = code.rows.fragments().len()
@@ -50,7 +51,7 @@ fn order_image(
         w->place(e.fragment)
     }
     for i in 0..<w.order.len() {
-        try w->push_imports(w.order[i], pack, mut code)
+        try w->push_imports(w.order[i], pack, mut stored, mut code)
         for {
             let at: ?u32 = w.stack->pop()
             if at == null {
@@ -58,11 +59,12 @@ fn order_image(
             }
             if !w.placed[usize(at)] {
                 w->place(at)
-                try w->push_imports(at, pack, mut code)
+                try w->push_imports(at, pack, mut stored, mut code)
             }
         }
     }
     code.rows->arrange(w.order)
+    return w.order
 }
 
 struct Exported {
@@ -81,6 +83,7 @@ fn (w: mut Walk)->place(fragment: u32) {
 fn (w: mut Walk)->push_imports(
     at: u32,
     pack: ?std_assets::Pack,
+    stored: mut ?StoredCode,
     code: mut image::Packet<image::Image>,
 ) !image::WireError {
     var left: usize = code.rows.symbols(code.rows.fragments()[usize(at)]).len()
@@ -90,7 +93,7 @@ fn (w: mut Walk)->push_imports(
         let symbol: image::Symbol = code.rows.symbols(code.rows.fragments()[usize(at)])[left]
         match symbol.linkage {
             image::Linkage.Imported => {
-                let to: u32 = try w->resolve(symbol.linkage.name, pack, mut code)
+                let to: u32 = try w->resolve(symbol.linkage.name, pack, mut stored, mut code)
                 if to != UNDEFINED && !w.placed[usize(to)] {
                     w.stack->push(to)
                 }
@@ -133,10 +136,11 @@ fn (w: mut Walk)->define(code: image::Packet<image::Image>) ?image::Name!image::
     return exported
 }
 
-// The fragment that defines an imported name, read from the pack the first time.
+// The fragment that defines an imported name, read the first time from an earlier build's or the pack.
 fn (w: mut Walk)->resolve(
     name: image::Name,
     pack: ?std_assets::Pack,
+    stored: mut ?StoredCode,
     code: mut image::Packet<image::Image>,
 ) u32!image::WireError {
     let id: usize = w->id(code, name)
@@ -144,6 +148,10 @@ fn (w: mut Walk)->resolve(
         return w.defines[id]
     }
     w.defines->push(UNDEFINED)
+    if stored != null && try stored->append(name, mut code) {
+        try w->define(code)
+        return w.defines[id]
+    }
     if pack == null {
         return UNDEFINED
     }
