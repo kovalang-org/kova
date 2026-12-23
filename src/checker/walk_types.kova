@@ -940,6 +940,10 @@ fn (s: mut Walk)->types_expr(
                     hint = any
                 }
             }
+            var wanted: checked::Type = any
+            if hint.is_number() && op.is_arithmetic() {
+                wanted = hint
+            }
             // A ratio of spans is an i64, and subtracting points gives a
             // span. Only the operation receives the contextual result type.
             if (
@@ -968,7 +972,7 @@ fn (s: mut Walk)->types_expr(
             if unsettled && (op.is_comparison() || op.is_arithmetic()) {
                 // Only a comparison closes the numeric context. An outer
                 // peer can still give nested arithmetic a narrower width.
-                peer = s.literal_peer(b, src, a, op, k.lhs, k.rhs)
+                peer = s.operand_peer(mut b, src, a, op, k.lhs, k.rhs)
             } else {
                 peer = WalkPeer{ .. }
             }
@@ -998,17 +1002,13 @@ fn (s: mut Walk)->types_expr(
             var rhs_id: ?checked::ExprId = null
             if right_first {
                 let literal: u32 = s.events->reserve_literals(literals)
-                let rhs: checked::Type = s->expr(mut b, src, a, k.rhs, any)
+                let rhs: checked::Type = s->expr_beside(mut b, src, a, k.rhs, wanted)
                 rhs_id = s.value
                 let right_site: u32 = s.events.completed
                 if op.is_comparison() {
                     s->pending_argument(false)
                 }
-                if (
-                    !rhs.is_number()
-                    && is_number_literal(a.expr(k.lhs).kind)
-                    && s->beside_number(b, src, a, op, k.rhs, rhs)
-                ) {
+                if !array && !rhs.is_number() && s->beside_number(b, src, a, op, k.rhs, rhs) {
                     return s->missing_value(operated(op, rhs))
                 }
                 if op.is_comparison() && s->minus_one_test(b, src, a, e, k.rhs, k.lhs, rhs) {
@@ -1406,6 +1406,11 @@ fn (s: mut Walk)->types_expr(
                 }
                 return s->emit(t, checked::ExprKind.Default{ optional: lhs_id, alt: alt })
             }
+            // A number, or a type parameter that stands for one, scales a
+            // declared type from the left too.
+            let scales: bool = (
+                op == ast::BinOp.Mul && (left.is_number() || b.types.param_numeric_bound(left) != 0)
+            )
             var compared: checked::Type = left
             if array {
                 compared = array_view
@@ -1457,18 +1462,23 @@ fn (s: mut Walk)->types_expr(
                             s.observed_field = observed
                         }
                     }
-                } else if (
-                    op == ast::BinOp.Mul && left.is_number() && !s.takes_context(b, src, a, k.rhs)
-                ) {
-                    // A number scales a declared type from the left too: the
-                    // right side's own type picks the operation.
-                    s->expr(mut b, src, a, k.rhs, any)
+                } else if scales && !s.takes_context(b, src, a, k.rhs) {
+                    // The right side's own type picks the operation.
+                    s->expr_beside(mut b, src, a, k.rhs, left)
                     if s.value == null {
+                        if s.reason == 0 && s.pending != 0 {
+                            // It has an error of its own.
+                            return s->missing_value(left)
+                        }
                         return s->stop(11)
                     }
                     // Only a declared type scales. Anything else had to be `left`'s type.
                     let given: checked::Type = s.out.expr(s.value).type
-                    if s.reason == 0 && given != left && given.named_index() == null {
+                    if (
+                        s.reason == 0
+                        && given != left
+                        && (given.named_index() == null || b.types.param_numeric_bound(given) != 0)
+                    ) {
                         s.actual = given
                         s.misfit_depth = s.depth + 1
                         s->stop(11)
@@ -1554,7 +1564,7 @@ fn (s: mut Walk)->types_expr(
                     return s->settled(b, src, a, e, 1318)
                 }
             }
-            if op == ast::BinOp.Mul && left.is_number() && lhs_id != null && rhs_id != null {
+            if scales && lhs_id != null && rhs_id != null {
                 let right: checked::Type = s.out.expr(rhs_id).type
                 if right != left {
                     let loc: checked::Loc = s->location(src, k.op_start)
@@ -1569,10 +1579,21 @@ fn (s: mut Walk)->types_expr(
                             null,
                         )
                     }
-                    if left.is_float() && b.time_value(right) {
+                    if left.is_float() && b.time_value(right) && s.final_return(a, e) {
                         return s->scale_product(b, src, a, e, left, right)
                     }
-                    if right.named_index() == null || b.time_value(right) {
+                    if b.time_value(right) {
+                        // Only an `i64` scales a span: the pair is the error.
+                        s.value = rhs_id
+                        s.actual = right
+                        s.misfit_depth = s.depth + 1
+                        s->stop(11)
+                        if s->operand_kind(b, src, a, e, left) {
+                            return s->missing_value(right)
+                        }
+                        return any
+                    }
+                    if right.named_index() == null {
                         return s->stop(11)
                     }
                     return s->arithmetic_call(
