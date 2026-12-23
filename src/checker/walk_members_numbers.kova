@@ -78,6 +78,25 @@ fn (s: mut Walk)->optional_conversion(
     })
 }
 
+// What to write in place of `callee(x)` for an `x` of the type `t`, if that is a pointer or
+// a C function, null or not: no conversion takes an address.
+fn (b: BodyInput).pointer_advice(t: checked::Type, callee: String, x: String) ?String {
+    if t.depth() > 1 || b.types.pointee(t.base()) == null {
+        return null
+    }
+    let item: ?checked::Type = b.types.raw_pointee(t)
+    if item == null {
+        return "a conversion takes a number, not a function; to convert what the function returns, call it"
+    }
+    if !item.is_number() {
+        return "a conversion takes a number, not an address; two pointers compare as they are, with `==`"
+    }
+    if t.is_optional() {
+        return "a conversion takes a number, not an address; to convert the number there, test the pointer for null, then read it, as in `${callee}(ptr::read(p))`"
+    }
+    return "a conversion takes a number, not an address; to convert the number there, read it: `${callee}(ptr::read(${x}))`"
+}
+
 // `cast(x)`, where nothing converts the type `t` of `x`. `name` is the cast
 // as written.
 fn (s: mut Walk)->failed_conversion(
@@ -89,7 +108,9 @@ fn (s: mut Walk)->failed_conversion(
     cast: checked::Type,
     name: String,
 ) checked::Type {
-    if t.is_optional() && (cast.is_number() || b.is_parameter(cast)) {
+    let pointer: ?String = b.pointer_advice(t, name, source_of(src, a, arg))
+    // Of a pointer no test for null makes a number.
+    if t.is_optional() && pointer == null && (cast.is_number() || b.is_parameter(cast)) {
         return s->optional_conversion(mut b, src, a, arg, t, name)
     }
     if (
@@ -98,7 +119,7 @@ fn (s: mut Walk)->failed_conversion(
         || t == checked::ERR
         || t == checked::VOID
         || t.is_union()
-        || !b.display_ready(t, 0)
+        || !(pointer != null || b.display_ready(t, 0))
         || !(cast.is_number() || b.is_parameter(cast))
     ) {
         return s->stop(25)
@@ -106,6 +127,16 @@ fn (s: mut Walk)->failed_conversion(
     let at: u32 = a.expr(arg).start
     let x: String = source_of(src, a, arg)
     let ty: String = b.table_type_name(t, src)
+    if pointer != null {
+        s.reports->add(
+            src,
+            at,
+            "operand-type",
+            "there is no conversion from `${ty}` to a number",
+            pointer.clone(),
+        )
+        return s->proven_part(b, src, a, arg, 2204)
+    }
     if b.is_parameter(t) {
         let bounds: u8 = b.types.param_numeric_bound(t)
         if tables::grant_met(bounds, tables::RulesGrantKey.Convert) {
@@ -158,6 +189,7 @@ fn (s: mut Walk)->failed_checked(
 ) checked::Type {
     let callee: String = called_on_type(src, a, e)
     let wrap: bool = callee.ends_with(".wrap")
+    let pointer: ?String = b.pointer_advice(from, callee, source_of(src, a, arg))
     if (
         s.reason != 0
         || src.in_std
@@ -165,7 +197,7 @@ fn (s: mut Walk)->failed_checked(
         || from == checked::VOID
         || from.is_union()
         || !t.is_number()
-        || !b.display_ready(from, 0)
+        || !(pointer != null || b.display_ready(from, 0))
     ) {
         return s->stop(25)
     }
@@ -174,6 +206,16 @@ fn (s: mut Walk)->failed_checked(
     let ty: String = b.table_type_name(from, src)
     let bounds: u8 = b.types.param_numeric_bound(from)
     let target: String = b.table_type_name(t, src)
+    if pointer != null {
+        s.reports->add(
+            src,
+            at,
+            "type-mismatch",
+            "`${callee}` converts a number, and `${x}` is ${diag::an(ty)}",
+            pointer.clone(),
+        )
+        return s->proven_part(b, src, a, arg, 2205)
+    }
     if from.is_optional() {
         return s->optional_conversion(mut b, src, a, arg, from, callee)
     }
