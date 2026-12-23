@@ -141,7 +141,7 @@ class Routing(unittest.TestCase):
             'tools/gate/README.md': set(),
             'tools/gate/batch.py': {'tools'},
             'tools/collect_musl.zig': set(),
-            'lib/std/API.txt': {'std'},
+            'lib/std/API.txt': {'std', 'std names'},
             'vendor/aro/README.md': set(),
             'bench/results/latest.json.gz': {'bench'},
             'design/memory.md': set(),
@@ -478,10 +478,8 @@ class Fast(unittest.TestCase):
         for path in ('docs/nested/ownership.md', 'docs/notes.txt', 'design/doc.md'):
             with self.subTest(path=path):
                 self.assertNotIn('cases', steps(Diff((path,)))[0])
-        for path in ('lib/std/API.txt', 'lib/std/crypto/VENDOR.md'):
-            with self.subTest(path=path):
-                planned, _ = steps(Diff((path,)))
-                self.assertEqual(planned['cases'].why, 'cases: err_internals, err_module_names')
+        planned, _ = steps(Diff(('lib/std/crypto/VENDOR.md',)))
+        self.assertEqual(planned['cases'].why, 'cases: err_internals, err_module_names')
         planned, _ = steps(Diff(('tests/cases/doc/doc_deps/repos/json/1.0.0/src/json.kova',)))
         self.assertEqual(planned['cases'].why, 'cases: =doc_deps')
 
@@ -510,6 +508,18 @@ class Fast(unittest.TestCase):
         self.assertEqual(fs, 'cases: =mac, =panics, err_internals, err_module_names')
         self.assertEqual(both, 'cases: =io, =mac, =panics, err_internals, err_module_names')
         self.assertEqual(other, 'cases: err_internals, err_module_names')
+
+    def test_the_names_of_std_route_the_cases_that_suggest_some(self):
+        with TemporaryDirectory(dir='/var/tmp') as tmp:
+            root = Path(tmp)
+            for case, text in (('err_suggests', "  std: `stack::is_low`  `pub fn is_low() bool`"),
+                               ('err_other', 'fix: a name of std: `is_low`')):
+                (root / 'tests/cases/errors' / case).mkdir(parents=True)
+                (root / 'tests/cases/errors' / case / 'expected.txt').write_text(text + '\n')
+            (root / 'vendor').symlink_to(t.ROOT / 'vendor')
+            with patch.object(t, 'ROOT', root):
+                why = steps(Diff(('lib/std/API.txt',)))[0]['cases'].why
+        self.assertEqual(why, 'cases: =err_suggests, err_internals, err_module_names')
 
     def test_a_renamed_std_file_routes_the_cases_that_name_its_old_path(self):
         with TemporaryDirectory(dir='/var/tmp') as tmp:

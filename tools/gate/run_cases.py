@@ -27,7 +27,19 @@ def copy_case(case, dest):
         if path.is_symlink() and 'testdata' not in rel.parts:
             path.unlink()
             shutil.copyfile(case / rel, path)
+    stand_in = case / 'std-files.txt'
+    if stand_in.is_file():
+        fill_std(dest / stand_in.read_text().strip())
     return dest
+
+
+def fill_std(library, std=Path(__file__).resolve().parents[2] / 'lib/std'):
+    """Give `library`, a case's stand-in for std, an empty file for each source of std that it has none of."""
+    for source in std.rglob('*.kova'):
+        path = library / source.relative_to(std)
+        if not source.name.endswith('.test.kova') and not path.exists():
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.touch()
 
 
 def quoted(arg):

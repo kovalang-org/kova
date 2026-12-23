@@ -230,6 +230,8 @@ ROUTES = (
           ('memory/dev_nullable_writable_place', 'nullable-writable-place'),
       )),
     Route('std', r'lib/std/', cases=('err_module_names', 'err_internals'), fast=frozenset({'api'})),
+    # A message that suggests names of std shows their lines of the list as `std: `: a new name can be among them.
+    Route('std names', r'lib/std/API\.txt$', case_text=('  std: `',)),
     # A panic, trace or note names a line of std as `std/<path>:<line>`: an edit that moves it changes that output.
     Route('std source', r'lib/(std/.*\.kova)$', case_text=(r'\1:',), fast=frozenset({'std-check'})),
     Route('CRC tables', r'lib/std/checksum/tables\.kova\Z', cases=('crc_tables',)),

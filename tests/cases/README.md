@@ -40,6 +40,10 @@ The `macos-arm64` lane, in `main` and `full` (on a hosted macOS runner; by hand 
 
 A case with a file `internals.txt` tests `std`'s own code, which has no `pub` until a program needs it: the file's line names a module of `std`, as `std::tls`, or `std` itself, whose code holds `List`, `Map` and `Set`. The case's `kova test` passes `--internals=std::tls`, under which its test files see what that module declares without `pub`, as its own files do, and a panic in that module names its own line. The case's other files don't see those names.
 
+## `std-files.txt`: a stand-in for the standard library
+
+A case with a file `std-files.txt` passes `--std=` a small library in place of `std`, in the case's directory that the file names. The compiler opens every source file of the `std` it was built with, so the runner adds an empty one to its copy of the case for each file of `lib/std` that the directory lacks ([example](tooling/dev_std_source/tests.txt)): the case holds only the files that say something, and a new file of `std` changes no case.
+
 ## Case isolation
 
 A helper may outlive its parent, but it must finish before the case worker exits. On Linux, the runner fails the case if it finds a live descendant after reaping the worker, then kills the remaining processes.

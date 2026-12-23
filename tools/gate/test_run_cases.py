@@ -69,6 +69,18 @@ class RunCases(unittest.TestCase):
                         self.assertEqual(run_cases.leaves(mode, 'run', [], ['main', '>', '/dev/full']), left)
                         self.assertFalse(run_cases.leaves(mode, 'run', [], ['main']))
 
+    def test_a_stand_in_for_std_gets_the_files_it_lacks(self):
+        (self.case / 'std-files.txt').write_text('library\n')
+        (self.case / 'library/ascii').mkdir(parents=True)
+        (self.case / 'library/ascii/ascii.kova').write_text('own')
+        copy = run_cases.copy_case(self.case, self.root / 'copy') / 'library'
+        std = Path(run_cases.__file__).resolve().parents[2] / 'lib/std'
+        self.assertEqual({p.relative_to(copy) for p in copy.rglob('*') if p.is_file()},
+                         {p.relative_to(std) for p in std.rglob('*.kova') if not p.name.endswith('.test.kova')})
+        self.assertEqual((copy / 'ascii/ascii.kova').read_text(), 'own')
+        self.assertEqual((copy / 'list.kova').read_text(), '')
+        self.assertEqual([p.name for p in (self.case / 'library').iterdir()], ['ascii'])
+
     def test_fixture_archive(self):
         lib = self.case / 'libs' / 'demo'
         lib.mkdir(parents=True)
