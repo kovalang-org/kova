@@ -111,7 +111,7 @@ class Job:
         self.service = DOMAIN + '/' + label
 
     def ctl(self, *args):
-        return subprocess.run(['/bin/launchctl', *args], capture_output=True, text=True, timeout=5)
+        return subprocess.run(['/bin/launchctl', *args], capture_output=True, text=True, timeout=30)
 
     def start(self):
         plist = self.root / 'job.plist'
@@ -120,7 +120,7 @@ class Job:
                                              RunAtLoad=True, ExitTimeOut=1,
                                              StandardErrorPath=str(self.root / 'stderr'))))
         self.ctl('bootstrap', DOMAIN, plist).check_returncode()
-        deadline = time.monotonic() + 10
+        deadline = time.monotonic() + 60  # launchd starts jobs late on a loaded Mac
         while not (self.root / 'ready').exists() or not (self.root / 'pids').exists():
             if time.monotonic() >= deadline:
                 raise RuntimeError('worker startup timed out')
@@ -234,7 +234,7 @@ def supervise(case, run, cpu_us, wall_us):
         with subprocess.Popen([*PYTHON, 'watch', root, job.label, str(cpu_us), str(wall_us)],
                               stdin=subprocess.PIPE, start_new_session=True) as proc:
             try:
-                status = proc.wait(timeout=wall_us / 1e6 + 60)  # allow startup and drain
+                status = proc.wait(timeout=wall_us / 1e6 + 120)  # allow startup and drain
             except subprocess.TimeoutExpired:
                 proc.kill()
                 status = proc.wait()
