@@ -68,36 +68,207 @@ pub fn (h: ForeignHeader).macro_holder(r: ForeignLayout, record: u32) String {
     return holder
 }
 
-// Register the synthetic ordinal and its physical C place together. Both
-// mutations belong to the active body transaction.
-pub fn (types: mut TypeStore)->install_macro_field(
-    s: u32,
-    source: own TypeRow,
-    number: u32,
-    slot: u32,
-    holder: own String,
-    word: own String,
-    last: checked::Type,
-    cf: own RulesCfieldKey,
-) u32 {
-    var changed: TypeRow = own source
-    let result: u32 = u32(types.fields(s).len())
-    let entry: u32 = types.c_count(number, HeaderList.MacroFields)
-    changed->add_field(
-        Field{
-            name: own word,
-            start: cells::Place.of(0),
-            type: last,
-            public: true,
-            c: ObjectRef{ id: MACRO_FIELD | entry },
-            ..
-        },
-    )
-    types->replace_type_row(s, own changed)
-    types->add_c_entry(
-        number,
-        HeaderList.MacroFields,
-        HeaderItem{ id: slot, field: RulesMacroField{ holder: own holder, field: own cf }, .. },
-    )
-    return result
+// The record's fields under macros' names, in the header's order, whichever of them the program
+// uses: a field's number says nothing about what else was checked.
+fn (s: TypeStore).macro_fields(h: ForeignHeader, i: u32) List<RulesMacroField> {
+    var named = List<MemberMacro>.new()
+    for f in s.fields(i) {
+        let macros: ?List<MemberMacro> = h.member_macros.get(f.name)
+        if macros != null && f.declared_c_field() {
+            named->append(macros[0..].clone())
+        }
+    }
+    named->sort_by(fn(a: MemberMacro, b: MemberMacro) bool {
+        return a.macro < b.macro
+    })
+    var found = List<RulesMacroField>.new()
+    for m in named {
+        var t = checked::Type.of_named(i)
+        let place: ?RulesCfieldKey = s.steps_place(h, mut t, m.steps)
+        if place == null {
+            continue
+        }
+        found->push(
+            RulesMacroField{
+                macro: m.macro,
+                field: Field{
+                    name: h.text(h.table.macros()[usize(m.macro)].name),
+                    start: cells::Place.of(0),
+                    type: t,
+                    public: true,
+                    c: ObjectRef{ id: MACRO_FIELD | u32(found.len()) },
+                    ..
+                },
+                place: place.clone(),
+            },
+        )
+    }
+    return found
+}
+
+// Where the member that `steps` lead to lies in a `t`, which becomes its type. Null unless it is
+// one that a field can stand for: a number or an array of them, or another name of a member.
+fn (s: TypeStore).steps_place(
+    h: ForeignHeader,
+    t: mut checked::Type,
+    steps: []String,
+) ?RulesCfieldKey {
+    var key = RulesCfieldKey{ place: List<String>.new(), offset: 0, size: 0, alignment: 0, .. }
+    for text in steps {
+        let id: ?u32 = t.named_index()
+        if id == null || !s.holds(id) {
+            return null
+        }
+        let member: ?u32 = s.field(id, text)
+        if member == null {
+            return null
+        }
+        let field: Field = s.field_at(id, member)
+        let part: ?RulesCfieldKey = s.c_place(h, t, field)
+        if part == null || !field.declared_c_field() {
+            return null
+        }
+        key.place->append(own part.place)
+        key.offset += part.offset
+        key.size = part.size
+        key.alignment = part.alignment
+        t.* = field.type
+    }
+    let item: ?checked::Type = s.array_item(t)
+    let numbers: bool = t.is_number() || (item != null && item.is_number())
+    // Another name of a whole member is followed as that member.
+    let renamed: bool = key.place.len() == 1 && s.scalar_record(t)
+    if key.place.len() == 0 || !(numbers || renamed) {
+        return null
+    }
+    return key
+}
+
+// Once the record's fields are known.
+pub fn (s: mut TypeStore)->give_macro_fields(h: ForeignHeader, i: u32) {
+    let macros: List<RulesMacroField> = s.macro_fields(h, i)
+    var layout: ?ForeignLayout = s.record_layout(checked::Type.of_named(i)).clone()
+    if layout == null || macros.len() == 0 {
+        return
+    }
+    s->c_use(h.number).records->push(i)
+    layout.macros = own macros
+    s->put_layout(i, own layout)
+}
+
+// The records of a header with such fields.
+pub fn (s: TypeStore).macro_records(of: HeaderUse) List<ForeignLayout> {
+    var records = List<ForeignLayout>.new()
+    for i in of.records {
+        let layout: ?ForeignLayout = s.record_layout(checked::Type.of_named(i))
+        if layout != null {
+            records->push(layout.clone())
+        }
+    }
+    return records
+}
+
+// The number of type `i`'s field under the macro `name`.
+pub fn (s: TypeStore).macro_field(i: u32, name: String) ?u32 {
+    let layout: ?ForeignLayout = s.record_layout(checked::Type.of_named(i))
+    if layout == null {
+        return null
+    }
+    for k, m in layout.macros {
+        if m.field.name == name {
+            return u32(s.fields(i).len() + k)
+        }
+    }
+    return null
+}
+
+// Where C keeps the field `named` of a `t`, by whatever name the source reaches
+// it: a macro's steps, and those through members that have no name. A step into
+// a union starts with `|`. Null if the header can't say.
+pub fn (s: TypeStore).c_place(h: ForeignHeader, t: checked::Type, named: Field) ?RulesCfieldKey {
+    if named.c != null && (named.c.id & MACRO_FIELD) != 0 {
+        let layout: ?ForeignLayout = s.record_layout(t)
+        let at: usize = usize(named.c.id & ~MACRO_FIELD)
+        if layout == null || at >= layout.macros.len() {
+            return null
+        }
+        return layout.macros[at].place.clone()
+    }
+    var key = RulesCfieldKey{ place: List<String>.new(), offset: 0, size: 0, alignment: 0, .. }
+    var owner: checked::Type = t
+    var field: Field = named.clone()
+    for {
+        let layout: ?ForeignLayout = s.record_layout(owner)
+        if (
+            layout == null
+            || layout.header != h.number
+            || layout.record == null
+            || !field.declared_c_field()
+        ) {
+            return null
+        }
+        let holder: ?Field = s.anonymous_holder(h, owner, field)
+        let step: Field
+        if holder == null {
+            step = field.clone()
+        } else {
+            step = holder.clone()
+        }
+        let raw: ?c_table::Field
+        if step.c == null {
+            raw = h.direct_field(layout.record, step.name)
+        } else {
+            raw = h.table.records()[usize(layout.record)].value.fields[usize(step.c.id >> 1)]
+        }
+        if raw == null || (holder == null && raw.name.len == 0) {
+            return null
+        }
+        key.offset += raw.offset_bits / 8
+        key.size = raw.size
+        key.alignment = raw.alignment
+        if layout.union_ {
+            key.place->push("|${step.name}")
+        } else {
+            key.place->push(step.name.clone())
+        }
+        if holder == null {
+            return key
+        }
+        let id: ?u32 = holder.type.named_index()
+        if id == null || !s.holds(id) {
+            return null
+        }
+        let slot: ?u32 = s.field(id, named.name)
+        if slot == null {
+            return null
+        }
+        field = s.field_at(id, slot).clone()
+        owner = holder.type
+    }
+}
+
+// The member with no name which holds this field, one step further in.
+fn (s: TypeStore).anonymous_holder(h: ForeignHeader, t: checked::Type, f: Field) ?Field {
+    let layout: ?ForeignLayout = s.record_layout(t)
+    let id: ?u32 = t.named_index()
+    if (
+        id == null
+        || layout == null
+        || layout.record == null
+        || f.c == null
+        || !f.declared_c_field()
+    ) {
+        return null
+    }
+    let slot = usize(f.c.id >> 1)
+    if h.table.records()[usize(layout.record)].value.fields[slot].name.len != 0 {
+        return null
+    }
+    let outer: ObjectRef = placed_member(slot, true)
+    for x in s.fields(id) {
+        if x.c == outer {
+            return x.clone()
+        }
+    }
+    return null
 }

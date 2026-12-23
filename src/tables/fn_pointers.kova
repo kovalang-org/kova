@@ -1,3 +1,4 @@
+import std::hex
 import kova_compiler::c_table
 import kova_compiler::checked
 
@@ -25,8 +26,71 @@ pub fn (h: ForeignHeader).call_symbol(name: String) String {
     return c_table::SymbolRole.Call.internal_symbol([h.prefix.clone(), name.clone()])
 }
 
-pub fn (h: ForeignHeader).bridge_symbol(i: u32) String {
-    return c_table::SymbolRole.PointerCall.internal_symbol([h.prefix.clone(), "${i}"])
+// The C type of `signature`, spelled alike for every signature that C has as the
+// same type. Null for one with a type that has no form here.
+pub fn (h: ForeignHeader).signature_identity(signature: u32) ?String {
+    var key = ""
+    if !h.write_foreign_function(mut key, signature) {
+        return null
+    }
+    let header: IdentityHeader = h.logical_header()
+    return "*Q${identity_part(header.package)}${identity_part(header.name)}${key}"
+}
+
+// The symbol by which C calls function `slot`, written `name` in `module`, as a `signature`.
+pub fn (s: mut TypeStore)->c_callback(
+    h: ForeignHeader,
+    module: String,
+    name: String,
+    slot: u32,
+    signature: u32,
+) ?String {
+    let identity: ?String = h.signature_identity(signature)
+    if identity == null {
+        return null
+    }
+    let symbol: String = c_table::SymbolRole.CallbackSide.internal_symbol([
+        h.prefix.clone(),
+        module,
+        name,
+        hex::encode(identity),
+    ])
+    s->c_use(h.number)->add_callback(
+        RulesCallback{ signature: signature, func: slot, symbol: symbol.clone() },
+    )
+    return symbol
+}
+
+// The symbol of the bridge that calls a `signature`. Calls through an address share one. A
+// conversion of the function `native` has its own, which calls that function directly.
+pub fn (s: mut TypeStore)->c_bridge(
+    h: ForeignHeader,
+    signature: u32,
+    native: ?String,
+) String!BodyError {
+    let sig: c_table::Signature = h.table.signature(signature)
+    var params = List<checked::ExternType>.new()
+    for param in h.table.parameters(sig.params) {
+        params->push(try h.extern_type(param, s))
+    }
+    let ret: checked::ExternType = try h.extern_type(sig.result, s)
+    let of: String
+    if native != null {
+        of = native.clone()
+    } else {
+        of = hex::encode(h.signature_identity(signature) ?? h.text(sig.spelling))
+    }
+    let symbol: String = c_table::SymbolRole.PointerCall.internal_symbol([h.prefix.clone(), of])
+    s->c_use(h.number)->add_bridge(
+        RulesBridge{
+            signature: signature,
+            symbol: symbol.clone(),
+            native: native.clone(),
+            params: own params,
+            ret: ret,
+        },
+    )
+    return symbol
 }
 
 // The first signature of the header that C has as the same type as `signature`. All of them are
@@ -58,57 +122,6 @@ pub fn (h: ForeignHeader).callback_name(signature: u32) String {
 // What the type of `signature` is made of, one of `first_signature`.
 pub fn (h: ForeignHeader).callback_slot(signature: u32) Made {
     return Made.ForeignRecord{ header: h.path.clone(), spelling: "fn:${signature}" }
-}
-
-// Assemble the checked side-file rows in the order calls requested them.
-pub fn (h: ForeignHeader).pointer_bridges(
-    m: mut checked::Module,
-    store: TypeStore,
-    count: u32,
-) List<checked::PointerCall>!BodyError {
-    var rows = List<checked::PointerCall>.new()
-    var signatures = Map<u32, checked::FnTypeId>.new()
-    for i in 0..<count {
-        let item: HeaderItem = store.c_entry(h.number, HeaderList.PointerCalls, i)
-        let ft: c_table::Signature = h.table.signature(item.id)
-        var ty: ?checked::FnTypeId = signatures.get(item.id)
-        if ty == null {
-            ty = h.bridge_signature(mut m, item.id)
-            signatures->put(item.id, ty)
-        }
-        let bridge: ?RulesBridge = item.bridge
-        let symbol: checked::Text
-        var native: ?checked::Text = null
-        let params: checked::Run<checked::ExternType>
-        let ret: checked::ExternType
-        if bridge != null {
-            symbol = m->intern(bridge.symbol)
-            if bridge.native != null {
-                native = m->intern(bridge.native)
-            }
-            params = m->add_extern_types(bridge.params[0..])
-            ret = bridge.ret
-        } else {
-            // Declaration-only entries are indirect scalar calls.
-            symbol = m->intern(h.bridge_symbol(i))
-            var abi = List<checked::ExternType>.new()
-            for p in h.table.parameters(ft.params) {
-                abi->push(try h.extern_type(p, store))
-            }
-            params = m->add_extern_types(abi[0..])
-            ret = try h.extern_type(ft.result, store)
-        }
-        rows->push(
-            checked::PointerCall{
-                symbol: symbol,
-                type: ty,
-                native: native,
-                params: params,
-                ret: ret,
-            },
-        )
-    }
-    return rows
 }
 
 // A signature can contain another callback under a pointer. Finish children

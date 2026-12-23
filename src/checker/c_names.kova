@@ -261,13 +261,21 @@ pub fn header_rows(
 ) List<checked::HeaderUse>!tables::BodyError {
     var rows = List<checked::HeaderUse>.new()
     for k, h in headers {
-        let used: []tables::UsedName = store.c_names(h.number)
-        let bridge_count: u32 = store.c_count(h.number, tables::HeaderList.PointerCalls)
-        let macro_count: u32 = store.c_count(h.number, tables::HeaderList.MacroFields)
-        let callback_count: u32 = store.c_count(h.number, tables::HeaderList.Callbacks)
-        if used.len() == 0 && bridge_count == 0 && macro_count == 0 && callback_count == 0 {
+        let use: ?tables::HeaderUse = store.c_used(h.number)
+        if (
+            use == null
+            || (
+                use.used.names.len() == 0
+                && use.callbacks.rows.len() == 0
+                && use.bridges.rows.len() == 0
+            )
+        ) {
             continue
         }
+        var used: List<tables::UsedName> = use.used.names.clone()
+        used->sort_by(fn(a: tables::UsedName, b: tables::UsedName) bool {
+            return a.name < b.name
+        })
         let table = u32(m.header_rows().len() + rows.len())
         var names = List<checked::Text>.new()
         var externs = List<checked::Extern>.new()
@@ -317,52 +325,80 @@ pub fn header_rows(
             )
         }
         var macros = List<checked::MacroField>.new()
-        for i in 0..<macro_count {
-            let item: tables::HeaderItem = store.c_entry(
-                h.number,
-                tables::HeaderList.MacroFields,
-                i,
-            )
-            let data: ?tables::RulesMacroField = item.field
-            if data == null {
+        var records: List<tables::ForeignLayout> = store.macro_records(use)
+        records->sort_by(fn(a: tables::ForeignLayout, b: tables::ForeignLayout) bool {
+            return a.spelling < b.spelling
+        })
+        for r in records {
+            let record: ?u32 = r.record
+            if record == null {
                 return tables::BodyError.OutsideSlice
             }
-            let mac: c_table::Named<c_table::Macro> = h.table.macros()[usize(item.id)]
-            let at: c_table::Location = mac.value.at
-            let file: List<u8> = h.table.path_bytes(at.file)
-            macros->push(
-                checked::MacroField{
-                    holder: m->intern(data.holder),
-                    name: m->intern(h.table.bytes(mac.name)),
-                    offset: data.field.offset,
-                    size: data.field.size,
-                    at: checked::Where{
-                        file: m->intern(file[0..]),
-                        line: at.line,
-                        col: at.col,
-                        text: m->intern(h.table.bytes(at.text)),
+            let holder: checked::Text = m->intern(h.macro_holder(r, record))
+            for f in r.macros {
+                let mac: c_table::Named<c_table::Macro> = h.table.macros()[usize(f.macro)]
+                let at: c_table::Location = mac.value.at
+                let file: List<u8> = h.table.path_bytes(at.file)
+                macros->push(
+                    checked::MacroField{
+                        holder: holder,
+                        name: m->intern(h.table.bytes(mac.name)),
+                        offset: f.place.offset,
+                        size: f.place.size,
+                        at: checked::Where{
+                            file: m->intern(file[0..]),
+                            line: at.line,
+                            col: at.col,
+                            text: m->intern(h.table.bytes(at.text)),
+                        },
                     },
-                },
-            )
+                )
+            }
         }
         var callbacks = List<checked::Callback>.new()
         var signatures = Map<u32, checked::FnTypeId>.new()
-        for i in 0..<callback_count {
-            let item: tables::HeaderItem = store.c_entry(h.number, tables::HeaderList.Callbacks, i)
-            let cb: ?tables::RulesCallback = item.callback
-            if cb == null {
-                return tables::BodyError.OutsideSlice
-            }
-            var ty: ?checked::FnTypeId = signatures.get(item.id)
+        var called: List<tables::RulesCallback> = use.callbacks.rows.clone()
+        called->sort_by(fn(a: tables::RulesCallback, b: tables::RulesCallback) bool {
+            return a.symbol < b.symbol
+        })
+        for cb in called {
+            var ty: ?checked::FnTypeId = signatures.get(cb.signature)
             if ty == null {
-                ty = h.bridge_signature(mut m, item.id)
-                signatures->put(item.id, ty)
+                ty = h.bridge_signature(mut m, cb.signature)
+                signatures->put(cb.signature, ty)
             }
             callbacks->push(
                 checked::Callback{ func: cb.func, type: ty, symbol: m->intern(cb.symbol) },
             )
         }
-        let bridges: List<checked::PointerCall> = try h.pointer_bridges(mut m, store, bridge_count)
+        var through: List<tables::RulesBridge> = use.bridges.rows.clone()
+        through->sort_by(fn(a: tables::RulesBridge, b: tables::RulesBridge) bool {
+            return a.symbol < b.symbol
+        })
+        var bridges = List<checked::PointerCall>.new()
+        for bridge in through {
+            var ty: ?checked::FnTypeId = signatures.get(bridge.signature)
+            if ty == null {
+                ty = h.bridge_signature(mut m, bridge.signature)
+                signatures->put(bridge.signature, ty)
+            }
+            let native: ?String = bridge.native
+            let symbol: ?checked::Text
+            if native == null {
+                symbol = null
+            } else {
+                symbol = m->intern(native)
+            }
+            bridges->push(
+                checked::PointerCall{
+                    symbol: m->intern(bridge.symbol),
+                    type: ty,
+                    native: symbol,
+                    params: m->add_extern_types(bridge.params[0..]),
+                    ret: bridge.ret,
+                },
+            )
+        }
         let at: checked::Where = asked[k]
         rows->push(
             checked::HeaderUse{
@@ -865,7 +901,7 @@ pub fn (c: mut Rules)->written_c_type(
         return checked::ERR
     }
     if td != null {
-        c.input.types->mark_c_name(h, bare, true)
+        c.input.types->use_c_name(h, bare, true)
     }
     if exposed == null {
         return ty

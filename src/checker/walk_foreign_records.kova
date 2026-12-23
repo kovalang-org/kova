@@ -90,7 +90,7 @@ fn (b: BodyInput).header_of(t: checked::Type) ?tables::ForeignHeader in b {
 
 // A function-like macro is inert after a dot. An object-like one takes
 // precedence even if the record also has a field with the written name.
-fn (b: mut BodyInput)->c_member(owner: u32, name: String) ?u32 {
+fn (b: BodyInput).c_member(owner: u32, name: String) ?u32 {
     let h: ?tables::ForeignHeader = b.header_of(checked::Type.of_named(owner))
     if h == null {
         return null
@@ -99,149 +99,16 @@ fn (b: mut BodyInput)->c_member(owner: u32, name: String) ?u32 {
     if slot == null || h.table.macros()[usize(slot)].value.function_like {
         return b.types.field(owner, name)
     }
-    if owner < b.types.frozen_len() {
-        return null
-    }
-    let layout: ?tables::ForeignLayout = b.types.record_layout(checked::Type.of_named(owner))
-    if layout == null || layout.header != h.number || layout.record == null {
-        return null
-    }
-    for i, f in b.types.fields(owner) {
-        if f.c != null && (f.c.id & tables::MACRO_FIELD) != 0 && f.name == name {
-            return u32(i)
-        }
-    }
-    var steps = List<String>.new()
-    if !h.expand_member(slot, [], mut steps) {
-        return null
-    }
-    var t: checked::Type = checked::Type.of_named(owner)
-    var key = tables::RulesCfieldKey{
-        place: List<String>.new(),
-        offset: 0,
-        size: 0,
-        alignment: 0,
-        macro: one_space(h.text(h.table.macros()[usize(slot)].value.at.text)),
-        ..
-    }
-    for text in steps {
-        let id: ?u32 = t.named_index()
-        if id == null || !b.types.holds(id) {
-            return null
-        }
-        let member: ?u32 = b.types.field(id, text)
-        if member == null {
-            return null
-        }
-        let field: tables::Field = b.types.field_at(id, member)
-        let part: ?tables::RulesCfieldKey = b.c_place(t, field)
-        if part == null || !field.declared_c_field() {
-            return null
-        }
-        key.place->append(own part.place)
-        key.offset += part.offset
-        key.size = part.size
-        key.alignment = part.alignment
-        t = field.type
-    }
-    let item: ?checked::Type = b.types.array_item(t)
-    let numbers: bool = t.is_number() || (item != null && item.is_number())
-    // Another name of a whole member is followed as that member.
-    let renamed: bool = key.place.len() == 1 && b.types.scalar_record(t)
-    if key.place.len() == 0 || !(numbers || renamed) {
-        return null
-    }
-    let holder: String = h.macro_holder(layout, layout.record)
-    let changed: tables::TypeRow = b.types.row(owner).clone()
-    return b.types->install_macro_field(
-        owner,
-        own changed,
-        h.number,
-        slot,
-        own holder,
-        name.clone(),
-        t,
-        own key,
-    )
+    return b.types.macro_field(owner, name)
 }
 
-// Where C keeps the field `named` of a `t`, by whatever name the source reaches
-// it: a macro's steps, and those through members that have no name. A step into
-// a union starts with `|`. Null if the header can't say.
+// Where C keeps the field `named` of a `t`. Null if the header can't say.
 fn (b: BodyInput).c_place(t: checked::Type, named: tables::Field) ?tables::RulesCfieldKey {
     let h: ?tables::ForeignHeader = b.header_of(t)
     if h == null {
         return null
     }
-    if named.c != null && (named.c.id & tables::MACRO_FIELD) != 0 {
-        let at: u32 = named.c.id & ~tables::MACRO_FIELD
-        let entry: tables::HeaderItem = b.types.c_entry(
-            h.number,
-            tables::HeaderList.MacroFields,
-            at,
-        )
-        if entry.field == null {
-            return null
-        }
-        return entry.field.field.clone()
-    }
-    var key = tables::RulesCfieldKey{
-        place: List<String>.new(),
-        offset: 0,
-        size: 0,
-        alignment: 0,
-        ..
-    }
-    var owner: checked::Type = t
-    var field: tables::Field = named.clone()
-    for {
-        let layout: ?tables::ForeignLayout = b.types.record_layout(owner)
-        if (
-            layout == null
-            || layout.header != h.number
-            || layout.record == null
-            || !field.declared_c_field()
-        ) {
-            return null
-        }
-        let holder: ?tables::Field = b.anonymous_holder(owner, field)
-        let step: tables::Field
-        if holder == null {
-            step = field.clone()
-        } else {
-            step = holder.clone()
-        }
-        let raw: ?c_table::Field
-        if step.c == null {
-            raw = h.direct_field(layout.record, step.name)
-        } else {
-            raw = h.table.records()[usize(layout.record)].value.fields[usize(step.c.id >> 1)]
-        }
-        if raw == null || (holder == null && raw.name.len == 0) {
-            return null
-        }
-        key.offset += raw.offset_bits / 8
-        key.size = raw.size
-        key.alignment = raw.alignment
-        if layout.union_ {
-            key.place->push("|${step.name}")
-        } else {
-            key.place->push(step.name.clone())
-        }
-        if holder == null {
-            return key
-        }
-        let id: ?u32 = holder.type.named_index()
-        if id == null || !b.types.holds(id) {
-            return null
-        }
-        let slot: ?u32 = b.types.field(id, named.name)
-        if slot == null {
-            return null
-        }
-        field = b.types.field_at(id, slot).clone()
-        owner = holder.type
-    }
+    return b.types.c_place(h, t, named)
 }
 
 // The path of the field `f` of a `t` that lies at `parent`, the only way to one
@@ -276,34 +143,6 @@ fn (s: mut Walk)->steps_path(parent: u32, place: []String, name: String) u32 {
     let key: u32 = s.names->identify(name).index
     s.projections->put((u64(parent) << 32) | u64(key), path)
     return path
-}
-
-// The member with no name which holds this field, one step further in.
-fn (b: BodyInput).anonymous_holder(t: checked::Type, f: tables::Field) ?tables::Field {
-    let layout: ?tables::ForeignLayout = b.types.record_layout(t)
-    let h: ?tables::ForeignHeader = b.header_of(t)
-    let id: ?u32 = t.named_index()
-    if (
-        h == null
-        || id == null
-        || layout == null
-        || layout.record == null
-        || f.c == null
-        || !f.declared_c_field()
-    ) {
-        return null
-    }
-    let slot = usize(f.c.id >> 1)
-    if h.table.records()[usize(layout.record)].value.fields[slot].name.len != 0 {
-        return null
-    }
-    let outer: tables::ObjectRef = tables::placed_member(slot, true)
-    for x in b.types.fields(id) {
-        if x.c == outer {
-            return x.clone()
-        }
-    }
-    return null
 }
 
 fn (s: mut Walk)->zero_record(

@@ -563,10 +563,16 @@ pub fn (s: TypeStore).field(i: u32, name: String) ?u32 {
 // The field at `at`, where `field` or a checked body says it is: the question names it.
 pub fn (s: TypeStore).field_at(i: u32, at: u32) Field in s {
     let field: ?Field = s.parts(i).fields.one(s.asks.fields, i, at)
-    if field == null {
+    if field != null {
+        return field
+    }
+    // A C record's fields under macros' names follow its own.
+    let layout: ?ForeignLayout = s.record_layout(checked::Type.of_named(i))
+    let k: usize = usize(at) - s.fields(i).len()
+    if layout == null || k >= layout.macros.len() {
         panic("no field ${at} of type ${i}")
     }
-    return field
+    return layout.macros[k].field
 }
 
 // The variants of type `i`, in declaration order; null for a type that is no enum.
@@ -906,7 +912,7 @@ pub fn (s: mut TypeStore)->publish(mark: JobMark) {
     if s.jobs.len() == 0 {
         s.endless->replace(own job.endless)
         (own job.made).move_into(mut s.made)
-        (own job.c).publish_onto_headers(mut s.headers)
+        s->join_c_uses(job.c)
         for entry in job.records.entries() {
             s.records->add(entry.key, entry.value.clone())
         }
@@ -923,113 +929,42 @@ pub fn (s: mut TypeStore)->publish(mark: JobMark) {
     }
     s.jobs[k].endless = own job.endless
     (own job.made).move_into(mut s.jobs[k].made)
-    (own job.c).publish_onto(mut s.jobs[k].c)
+    s->join_c_uses(job.c)
     for entry in job.records.entries() {
         s.jobs[k].records->put(entry.key, entry.value.clone())
     }
 }
 
-// Whether `header`'s `name` is used, and declares; null when unused.
-pub fn (s: TypeStore).c_name_use(header: u32, name: String) ?bool {
-    var k: usize = s.jobs.len()
-    for k > 0 {
-        k -= 1
-        let hit: ?bool = s.jobs[k].c.name_use(header, name)
-        if hit != null {
-            return hit
-        }
+// What the present job uses of `header`, or with no job open, what was used of it.
+pub fn (s: mut TypeStore)->c_use(header: u32) mut HeaderUse in s {
+    if s.jobs.len() != 0 {
+        let k: usize = s.jobs.len() - 1
+        return s.jobs[k].c->of(header)
     }
+    for s.headers.len() <= usize(header) {
+        s.headers->push(HeaderUse{ header: u32(s.headers.len()), .. })
+    }
+    return s.headers[usize(header)]
+}
+
+fn (s: mut TypeStore)->join_c_uses(of: HeaderUses) {
+    for use in of.layer {
+        let below: mut HeaderUse = mut s->c_use(use.header)
+        below->join(use)
+    }
+}
+
+// Marks `name` of `header` used, and declaring if `declares`.
+pub fn (s: mut TypeStore)->use_c_name(header: u32, name: String, declares: bool) {
+    s->c_use(header)->use_name(name, declares)
+}
+
+// What was used of `header` by all jobs but those still open.
+pub fn (s: TypeStore).c_used(header: u32) ?HeaderUse in s {
     if usize(header) >= s.headers.len() {
         return null
     }
-    return s.headers[usize(header)].used.get(name)
-}
-
-// Marks `name` of `header` used, and declaring if `declares`. A name that
-// declares never stops.
-pub fn (s: mut TypeStore)->use_c_name(header: u32, name: String, declares: bool) {
-    let old: ?bool = s.c_name_use(header, name)
-    if old != null && (old || !declares) {
-        return
-    }
-    if s.jobs.len() == 0 {
-        for s.headers.len() <= usize(header) {
-            s.headers->push(HeaderUse{ .. })
-        }
-        s.headers[usize(header)].used->set(name, declares)
-        return
-    }
-    let below: [3]u32 = s.c_counts_below(header)
-    let k: usize = s.jobs.len() - 1
-    let u: u32 = s.jobs[k].c->usage(header, below)
-    s.jobs[k].c.layer[usize(u)].used->set(name, declares)
-}
-
-// How many entries of `header`'s list `l` this layer sees.
-pub fn (s: TypeStore).c_count(header: u32, l: HeaderList) u32 {
-    return s.c_count_from(s.jobs.len(), header, l)
-}
-
-fn (s: TypeStore).c_count_from(depth: usize, header: u32, l: HeaderList) u32 {
-    var k: usize = depth
-    for k > 0 {
-        k -= 1
-        let n: ?u32 = s.jobs[k].c.count(header, l)
-        if n != null {
-            return n
-        }
-    }
-    if usize(header) >= s.headers.len() {
-        return 0
-    }
-    return u32(s.headers[usize(header)].list(l).len())
-}
-
-fn (s: TypeStore).c_counts_below(header: u32) [3]u32 {
-    let d: usize = s.jobs.len() - 1
-    return [
-        s.c_count_from(d, header, HeaderList.MacroFields),
-        s.c_count_from(d, header, HeaderList.Callbacks),
-        s.c_count_from(d, header, HeaderList.PointerCalls),
-    ]
-}
-
-// Entry `k` of `header`'s list `l`, in the order checking added them.
-pub fn (s: TypeStore).c_entry(header: u32, l: HeaderList, k: u32) HeaderItem in s {
-    var d: usize = s.jobs.len()
-    for d > 0 {
-        d -= 1
-        let hit: ?HeaderItem = s.jobs[d].c.entry(header, l, k)
-        if hit != null {
-            return hit
-        }
-    }
-    return s.headers[usize(header)].list(l)[usize(k)]
-}
-
-// Adds `item` to `header`'s list `l`; returns its index.
-pub fn (s: mut TypeStore)->add_c_item(header: u32, l: HeaderList, item: own HeaderItem) u32 {
-    let n: u32 = s.c_count(header, l)
-    if s.jobs.len() == 0 {
-        for s.headers.len() <= usize(header) {
-            s.headers->push(HeaderUse{ .. })
-        }
-        s.headers[usize(header)].lists[l.index()]->push(own item)
-        return n
-    }
-    let below: [3]u32 = s.c_counts_below(header)
-    let k: usize = s.jobs.len() - 1
-    let u: u32 = s.jobs[k].c->usage(header, below)
-    s.jobs[k].c.layer[usize(u)].added[l.index()]->push(own item)
-    return n
-}
-
-// The published names of `header` in first-use order.
-pub fn (s: TypeStore).c_names(header: u32) []UsedName in s {
-    if usize(header) >= s.headers.len() {
-        return []
-    }
-    return s.headers[usize(header)].used.in_order()
+    return s.headers[usize(header)]
 }
 
 pub fn (s: TypeStore).is_open(t: checked::Type) bool {
