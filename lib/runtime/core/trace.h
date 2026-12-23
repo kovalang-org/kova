@@ -275,7 +275,7 @@ __attribute__((noinline)) static struct kova_cursor kova_cursor_start(void) {
     const unsigned char *ip = (const unsigned char *)fault->ip;
     const struct kova_pc_func *f = kova_pc_row(&c.pc, fault->ip);
     uintptr_t ret = 0;
-    KOVA_FAULT_RETURN(ret, ip, f, fault, c.hi);
+    KOVA_FAULT_RETURN(ret, ip, f, fault, c.fp, c.hi);
     const struct kova_pc_func *g = ret != 0 ? kova_pc_row(&c.pc, ret) : NULL;
     const struct kova_pc_call *call = g != NULL ? kova_pc_call(g, (uint32_t)(ret - (uintptr_t)kova_pc_field(&g->code))) : NULL;
     if (call != NULL) {
@@ -416,7 +416,8 @@ static const char *kova_trace_latest(const struct kova_pc_call *calls, uint32_t 
 
 // The line the innermost frame is at (the checking heap's reports): where a fault interrupted
 // a Kova function, the line of the raw-pointer read or write, or else the call, latest before
-// it; else, as where it interrupted C, that of the innermost call of a Kova function.
+// it; else, as where it interrupted C, that of the innermost call of a Kova function that has
+// one: a copy or a C string's read before a body's first located call has none.
 static const char *kova_trace_line_now(void) {
     const struct kova_fault_regs *fault = kova_fault;
     if (fault != NULL) {
@@ -435,7 +436,11 @@ static const char *kova_trace_line_now(void) {
     }
     struct kova_cursor c = kova_cursor_start();
     struct kova_trace_line it;
-    return kova_cursor_peek(&c, &it) ? it.at : NULL;
+    while (kova_cursor_peek(&c, &it)) {
+        if (it.at != NULL) return it.at;
+        kova_cursor_pop(&c);
+    }
+    return NULL;
 }
 
 // A stack overflow's panic (`kova_on_fault`): at the innermost call, as the frames that have

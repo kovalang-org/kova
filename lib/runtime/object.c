@@ -11,9 +11,9 @@
 
 // A program linked with the static bundle (`KOVA_BUNDLED_HEAP`) compares bytes with
 // `core/compare.h` and moves them with `core/move.h`: these strong definitions come before the
-// bundle's weak ones. A library keeps its host's, which it must not replace. The development
-// runtime, compiled unoptimised, keeps the bundle's too: unoptimised, the compare takes twice
-// the bundle's time on 5 bytes and saves only a fifth on 4 KiB.
+// bundle's weak ones. A library keeps its host's, which it must not replace. A sanitized
+// development build, which compiles the runtime unoptimised, keeps the bundle's too: unoptimised,
+// the compare takes twice the bundle's time on 5 bytes and saves only a fifth on 4 KiB.
 #if defined(KOVA_BUNDLED_HEAP) && !defined(KOVA_LIBRARY) && defined(__OPTIMIZE__)
 int memcmp(const void *a, const void *b, size_t n) {
     return kova_compare(a, b, n, 1);

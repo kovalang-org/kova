@@ -22,7 +22,11 @@ PINS = {
     ARM: 'b113c7de33cd1c28e92ffe2478779b8d7801d8da303c38f418db0837db2651d7',
 }
 WRITER = Path('tools/runtime_index.kova')
-MODES = {'dev': ['-O0', '-fno-omit-frame-pointer'], 'release': ['-O2', '-fno-optimize-sibling-calls']}
+RELEASE = ['-O2', '-fno-optimize-sibling-calls']
+# A development trace may start at a fault anywhere in the runtime, so each function makes its frame first: a leaf too,
+# which arm64 leaves without one by default, and never only on the path that calls (shrink-wrapping).
+FRAMES = ['-fno-omit-frame-pointer', '-mno-omit-leaf-frame-pointer', '-mllvm', '-enable-shrink-wrap=false']
+MODES = {'dev': [*RELEASE, *FRAMES], 'release': RELEASE}
 BACKENDS = {'': ['-DKOVA_INTERNAL_IO_AUTO=1'], '-threads': []}
 # Don't let the host include paths needed to link the writer leak into target C.
 C_ENV = dict(PATH=os.environ['PATH'], LC_ALL='C', SOURCE_DATE_EPOCH='0')

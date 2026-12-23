@@ -5,9 +5,9 @@
 
 The suite is the whole runtime, one translation unit as a program's, and a `main` that checks
 what the OS layer promises (`lib/runtime/os/sys.h`), what its thick interface gives `std`, and
-the processor's fiber switch. It is built four times, as the development runtime is (`-O0`,
-traces) and as the release runtime is (`-O2`), each with automatic I/O selection (the epoll
-backend where it runs) and with the thread backend, warnings as errors, and each build runs.
+the processor's fiber switch. It is built four times, as the development runtime is (`-O2`, frame
+pointers, traces) and as the release runtime is (`-O2`), each with automatic I/O selection (the
+epoll backend where it runs) and with the thread backend, warnings as errors, and each build runs.
 
 A TARGET is `host` (the default), built with `$CC` (default `cc`), `x86_64-linux-musl` or
 `aarch64-linux-musl` (Clang and LLD with the static bundle's pinned libc), or `aarch64-macos`
@@ -56,8 +56,8 @@ FLAGS = ['-std=gnu11', '-pthread', '-Wall', '-Wextra', '-Werror', '-Wno-psabi', 
          '-ffp-contract=off']
 AUTO = '-DKOVA_INTERNAL_IO_AUTO=1'
 BUILDS = {
-    'dev': ['-O0', '-DKOVA_TRACE=1', AUTO],
-    'dev-threads': ['-O0', '-DKOVA_TRACE=1'],
+    'dev': ['-O2', '-fno-omit-frame-pointer', '-DKOVA_TRACE=1', AUTO],
+    'dev-threads': ['-O2', '-fno-omit-frame-pointer', '-DKOVA_TRACE=1'],
     'release': ['-O2', AUTO],
     'release-threads': ['-O2'],
 }

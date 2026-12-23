@@ -138,7 +138,8 @@ def build(work, dest, *, native_sdk=None):
     heap_flags = ['-O2', '-DNDEBUG', '-Ivendor/mimalloc/include', '-include', 'vendor/mimalloc/kova_names.h']
     heap = compile_one('vendor/mimalloc/src/static.c', 'heap.o', heap_flags)
     runtime = ['-std=gnu11', '-Wno-psabi']
-    debug = ['-O0', '-fno-omit-frame-pointer']
+    # The frames a development trace walks, as in build_runtime.py, which isn't sent to the Mac with this file.
+    debug = [*release, '-fno-omit-frame-pointer', '-mno-omit-leaf-frame-pointer', '-mllvm', '-enable-shrink-wrap=false']
     dev = [*debug, '-DKOVA_TRACE=1']
 
     def runtime_objects(options):

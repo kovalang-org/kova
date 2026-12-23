@@ -379,7 +379,8 @@ class NativeBuild(unittest.TestCase):
         for name, flags in full.items():
             self.assertEqual('-DKOVA_INTERNAL_IO_AUTO=1' in flags, not name.endswith('-threads'))
             self.assertEqual('-DKOVA_TRACE=1' in flags, 'dev' in name)
-            self.assertEqual('-O2' in flags, 'release' in name)
+            self.assertIn('-O2', flags)
+            self.assertEqual('-mno-omit-leaf-frame-pointer' in flags, 'dev' in name)
 
     def test_native_pic_build_matches_the_host_not_the_first_written_target(self):
         runtime = native_assets.runtime
@@ -578,6 +579,8 @@ class NativeBuild(unittest.TestCase):
             for suffix in ('', '-checked', '-library'):
                 flags = variants[stem + suffix + '.a']
                 self.assertEqual('-DKOVA_TRACE=1' in flags, mode == 'dev' and suffix != '-library')
+                # build_darwin.py repeats these, as it runs on the Mac alone.
+                self.assertLessEqual(set(native_assets.runtime.MODES[mode]), set(flags))
                 self.assertEqual('-DKOVA_LIBRARY=1' in flags, suffix == '-library')
                 self.assertEqual('-DKOVA_LINK_CHECKED_HEAP=1' in flags, suffix == '-checked')
         self.assertFalse(shared)

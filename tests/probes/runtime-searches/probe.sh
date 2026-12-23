@@ -2,7 +2,8 @@
 # needs: cc:cc
 # The runtime's byte, substring and literal-set searches, its byte comparison and its byte moves agree with byte loops
 # at every alignment, length and page edge and over random ranges. The tests (`lib/runtime/core/*_test.c`) compile
-# those headers alone, with this processor's own versions, at the development runtime's -O0 and the release one's -O2.
+# those headers alone, with this processor's own versions, at the installed runtimes' -O2
+# and a sanitized development build's -O0.
 set -euo pipefail
 runtime=$(dirname -- "$(realpath -- "$0")")/../../../lib/runtime
 case $(uname -m) in

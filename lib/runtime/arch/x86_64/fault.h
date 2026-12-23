@@ -10,9 +10,8 @@ struct kova_fault_regs {
 // came before it made its frame or as it made a call (`trace.h`): before its frame is made, by
 // `push rbp`, its caller's return address is on top of the stack, from `floor` up to `hi`; a call
 // that faulted pushing its return names its own line. `ip`: the faulting instruction's bytes; `f`:
-// the row of the PC table it is in, or NULL. Macros, as the development runtime is built without
-// optimization and inlines no function.
-#define KOVA_FAULT_RETURN(ret, ip, f, fault, hi)                                                   \
+// the row of the PC table it is in, or NULL; `fp`: the innermost frame record, which only arm64 needs.
+#define KOVA_FAULT_RETURN(ret, ip, f, fault, fp, hi)                                               \
     if ((ip)[0] == 0x55 && (fault)->sp >= (fault)->floor && (hi) - (fault)->sp >= 8)             \
         (ret) = *(const uintptr_t *)(fault)->sp;                                                 \
     else if ((f) != NULL && (ip)[0] == 0xe8) (ret) = (fault)->ip + 5; /* call rel32 */           \
