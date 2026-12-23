@@ -22,9 +22,11 @@ Everything follows from the seed it prints (by default the checked-out commit's)
 
 ## Units made in another order
 
-A stored function is linked when everything its code was made from is the same, so each unit of code must note all it read, whatever was made before it. `python3 tools/incremental/orders.py KOVA MODE...` builds each program twice, the second time with its functions planned last to first and its units made last to first (`KOVA_INTERNAL_UNITS_BACKWARDS`), and has each unit's reads and definitions written out (`KOVA_INTERNAL_UNIT_READS=FILE`) under names that hold in both orders. Products, output and every unit must be the same, and a unit may make only definitions named for it. So the lane fails on a read that only the first to ask notes, and on one noted for the wrong unit.
+A stored function is linked when everything its code was made from is the same, so each unit of code must note all it read, whatever was made before it. `python3 tools/incremental/orders.py KOVA MODE...` builds each program again with its functions planned last to first and its units made last to first (`KOVA_INTERNAL_UNITS_BACKWARDS`), and has each unit's reads and definitions written out (`KOVA_INTERNAL_UNIT_READS=FILE`) under names that hold in both orders. Products, output and every unit must be the same, and a unit may make only definitions named for it. So the lane fails on a read that only the first to ask notes, and on one noted for the wrong unit.
 
-A read that no unit notes in either order isn't seen here: `src/cells` leaves no way to make one, and the reuse lanes above find what it would break. Nor does another order of checking bodies belong here; the `check` pass does that.
+A read that no unit notes in either order isn't seen here: `src/cells` leaves no way to make one, and the reuse lanes above find what it would break.
+
+A third build checks the function bodies last to first (`KOVA_INTERNAL_CHECK_BACKWARDS`) and must end like the first one, though it may print its lines in another order. Types and bodies are numbered in the order of checking, so units aren't compared there. The `check` pass over the cases compares the messages of both orders.
 
 | Mode | What it compares | Run by |
 |---|---|---|
@@ -33,7 +35,7 @@ A read that no unit notes in either order isn't seen here: `src/cells` leaves no
 | `packages` | The Kova programs under `bench/` | `build-pairs` |
 | `cases` | Every test case | `build-pairs` |
 
-`fast`'s part takes 3 seconds and 6 CPU-seconds; every case, 4 minutes and 10 CPU-minutes with 8 jobs. [test_order_lane.py](../test_order_lane.py) plants each kind of difference in a stand-in for the compiler.
+`fast`'s part takes about 9 CPU-seconds, a few seconds on an idle machine. All four modes with 150 programs take 2 minutes on an idle 14-core Mac. [test_order_lane.py](../test_order_lane.py) plants each kind of difference in a stand-in for the compiler.
 
 ## Cached against uncached commands
 

@@ -5,14 +5,16 @@
 
 A unit is a function with its closures, loop passes and tasks, or a generated definition by itself (`cells::Unit`). A stored
 unit is linked when all it read is the same, so each must note all it reads, whatever was made before it. Each program is
-built twice, the second time with its functions planned last to first and its units made last to first
-(KOVA_INTERNAL_UNITS_BACKWARDS). Both must
+built again with its functions planned last to first and its units made last to first (KOVA_INTERNAL_UNITS_BACKWARDS). Both must
 
   - end alike: exit code, output, products byte for byte, a test's image function by function;
   - make the same units, each of which asked the same questions and made the same definitions, all of them named for it.
 
 A read that is noted only by the unit that asked first, or for a unit that happened to be made before, differs. One that is
 noted by no unit in either order doesn't show here: `src/cells` leaves no way to read without noting.
+
+A third build checks the function bodies last to first (KOVA_INTERNAL_CHECK_BACKWARDS) and must end like the first. Types and
+bodies are numbered in the order of checking, so its units aren't compared, nor its messages: `check_cases.py` does that.
 
 modes:
   written       the program of reuse.py that has every kind of generated code, and it with C
@@ -37,7 +39,8 @@ import reuse_programs  # noqa: E402
 
 ROOT = reuse.ROOT
 COMMANDS = ('build', 'test')
-ORDERS = {'forwards': {}, 'backwards': {'KOVA_INTERNAL_UNITS_BACKWARDS': '1'}}
+ORDERS = {'forwards': {}, 'backwards': {'KOVA_INTERNAL_UNITS_BACKWARDS': '1'},
+          'checked backwards': {'KOVA_INTERNAL_CHECK_BACKWARDS': '1'}}
 SHOWN = 6  # of each kind of difference
 
 
@@ -142,8 +145,12 @@ class Orders:
     def compare(self, program, command):
         """What is wrong with one program under one command, and how many units and questions were compared."""
         with tempfile.TemporaryDirectory(dir=self.work) as folder:
-            (forwards, one), (backwards, other) = (self.run(program, command, Path(folder), order) for order in ORDERS)
-        wrong = [text.replace('clean', 'forwards').replace('reusing', 'backwards') for text in reuse.differences(forwards, backwards)]
+            (forwards, one), (backwards, other), (checked, _) = (self.run(program, command, Path(folder), order) for order in ORDERS)
+        checked.parts['diagnostics'] = forwards.parts['diagnostics']
+        if sorted(checked.parts['output'].splitlines()) == sorted(forwards.parts['output'].splitlines()):
+            checked.parts['output'] = forwards.parts['output']  # which files got types is told in the order of checking
+        wrong = [text.replace('clean', 'forwards').replace('reusing', order) for order, result in
+                 (('backwards', backwards), ('checked backwards', checked)) for text in reuse.differences(forwards, result)]
         code = forwards.parts['exit']
         if code < 0 or program.must_build and code != 0:
             wrong.append(f'exit {code}: ' + forwards.parts['diagnostics'][-2000:] + forwards.parts['output'][-2000:])

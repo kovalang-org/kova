@@ -17,7 +17,10 @@ from pathlib import Path
 import sys
 command, plant = sys.argv[1], Path(__file__).with_name('plant').read_text()
 backwards = 'KOVA_INTERNAL_UNITS_BACKWARDS' in os.environ
-plant = plant if backwards or plant.startswith('always') else ''
+if plant.startswith('checked '):
+    plant = plant[8:] if 'KOVA_INTERNAL_CHECK_BACKWARDS' in os.environ else ''
+elif not backwards and not plant.startswith('always'):
+    plant = ''
 made = {{'function one': ['kova one', 'core task 1.run.one'], 'function two': ['kova two'], 'startup': ['kova_main']}}
 asked = {{'function one': ['1\\tFn\\\\\\\\0', '2\\tType'], 'function two': ['1\\tType'], 'startup': []}}
 if plant == 'unnoted':
@@ -64,6 +67,9 @@ class OrderLaneTest(unittest.TestCase):
                 ('exit', 'exit: forwards 0, backwards 1'),
                 ('output', '+outoutput'),
                 ('products', 'products: 1 differ: kova-out/program'),
+                ('checked exit', 'exit: forwards 0, checked backwards 1'),
+                ('checked output', '+outoutput'),
+                ('checked products', 'products: 1 differ: kova-out/program'),
                 ('unnoted', 'unit function one\n    asked only forwards: '),
                 ('wrong unit', 'unit function two\n    made only backwards: core task 1.run.one'),
                 ('always wrong unit', 'not its own: unit function two made core task 1.run.one'),
