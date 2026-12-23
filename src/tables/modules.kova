@@ -1,3 +1,4 @@
+import kova_compiler::cells
 import kova_compiler::diag
 import kova_compiler::package
 
@@ -109,77 +110,76 @@ pub fn same_module(a: diag::Source, b: diag::Source) bool {
     return a.in_std == b.in_std && a.module == b.module
 }
 
-// A type row keeps its declaration unit even when the reader has only its
-// own file scope. Keep the file names together, not a source copy per row.
-struct UnitOrigin {
+// A file of the package: a type row names its file by number, even when its
+// reader has only its own file's scope.
+struct FileRow {
     module: ?u32,
-    start: usize,
-    end: usize,
+    name: String,
+}
+
+struct ModuleRow {
+    // The path an `import` writes, as `std::testing`.
+    path: String,
+    // What the module's names are known by in the table, before `::`: its path, but
+    // empty for the package's root module.
+    prefix: String,
+    // Null in std and with no manifest.
+    package: ?u32,
 }
 
 pub struct Modules {
-    origins: List<UnitOrigin> = List<UnitOrigin>.new(),
-    file_names: String = "",
-    // The path an `import` writes, as `std::testing`.
-    paths: List<String> = List<String>.new(),
-    // What each module's names are known by in the table, before `::`: its path, but
-    // empty for the package's root module.
-    prefixes: List<String> = List<String>.new(),
-    // The package row of each module: null in std and with no manifest.
-    packages: List<?u32> = List<?u32>.new(),
+    files: cells::Column<FileRow>,
+    rows: cells::Column<ModuleRow>,
     // The first module of the package being built; its dependencies' follow.
-    user: u32 = 0,
-    by_path: Map<String, u32> = Map<String, u32>.new(),
-    by_names: Map<String, u32> = Map<String, u32>.new(),
+    user: u32,
+    by_path: cells::Index<u32>,
+    by_names: cells::Index<u32>,
     // The declarations that failed to parse, each by its key (`key_of`).
-    erred: Set<String> = Set<String>.new(),
+    erred: cells::Index<bool>,
 }
 
 pub const ROOT_MODULE: u32 = 0
 
-fn (m: mut Modules)->append(path: String, prefix: String, owner: ?u32) {
-    m.paths->push(path.clone())
-    m.prefixes->push(prefix.clone())
-    m.packages->push(owner)
-}
-
 // The modules of `std_modules`, each module of std's source whether `units` holds its
 // files or not, then those of `units`.
 pub fn Modules.of(std_modules: []String, units: []Unit) Modules {
-    var m = Modules{ .. }
-    m->append("std", "std", null)
-    m->append("std::ptr", "std::ptr", null)
+    var rows = List<ModuleRow>.new()
+    var by_path = Map<String, u32>.new()
+    for p in ["std", "std::ptr"] {
+        by_path->put(p.clone(), u32(rows.len()))
+        rows->push(ModuleRow{ path: p.clone(), prefix: p.clone(), package: null })
+    }
     for p in std_modules {
         if p != "std" && p != "std::ptr" {
-            m->append(p, p, null)
+            by_path->put(p.clone(), u32(rows.len()))
+            rows->push(ModuleRow{ path: p.clone(), prefix: p.clone(), package: null })
         }
     }
+    var user: u32 = 0
     for in_std in [true, false] {
         if !in_std {
-            m.user = u32(m.paths.len())
+            user = u32(rows.len())
         }
         for u in units {
-            if u.src.in_std != in_std || u.src.module.len() == 0 {
-                continue
-            }
-            var known = false
-            for p in m.paths {
-                if p == u.src.module {
-                    known = true
-                    break
-                }
-            }
-            if !known {
-                m->append(u.src.module, u.src.prefix(), u.src.package)
+            let path: String = u.src.module
+            if u.src.in_std == in_std && path.len() != 0 && !by_path.contains(path) {
+                by_path->put(path.clone(), u32(rows.len()))
+                rows->push(
+                    ModuleRow{
+                        path: path.clone(),
+                        prefix: u.src.prefix().clone(),
+                        package: u.src.package,
+                    },
+                )
             }
         }
     }
-    for i, p in m.paths {
-        m.by_path->put(p.clone(), u32(i))
-        var names: String = p.clone()
+    var by_names = Map<String, u32>.new()
+    for i, row in rows {
+        var names: String = row.path.clone()
         for {
-            if m.by_names.get(names) == null {
-                m.by_names->put(names.clone(), u32(i))
+            if by_names.get(names) == null {
+                by_names->put(names.clone(), u32(i))
             }
             let k: ?usize = names.index_of("::")
             if k == null {
@@ -188,26 +188,31 @@ pub fn Modules.of(std_modules: []String, units: []Unit) Modules {
             names = names[(k + 2)..].clone()
         }
     }
+    var files = List<FileRow>.new()
+    var erred = Map<String, bool>.new()
     for u in units {
-        let start: usize = m.file_names.len()
-        m.file_names->append(u.src.name)
-        m.origins->push(
-            UnitOrigin{
-                module: m.at(u.src.module, u.src.in_std),
-                start: start,
-                end: m.file_names.len(),
-            },
-        )
+        var module: ?u32 = by_path.get(u.src.module)
+        if module != null && (module < user) != u.src.in_std {
+            module = null
+        }
+        files->push(FileRow{ module: module, name: u.src.name.clone() })
         for name in u.file.erred {
-            m.erred->add(key_of(u.src.prefix(), name.text(u.src)))
+            erred->put(key_of(u.src.prefix(), name.text(u.src)), true)
         }
     }
-    return m
+    return Modules{
+        files: cells::Column<FileRow>.of(cells::Question.File, own files),
+        rows: cells::Column<ModuleRow>.of(cells::Question.Module, own rows),
+        user: user,
+        by_path: cells::Index<u32>.of(cells::Question.ModulePath, own by_path),
+        by_names: cells::Index<u32>.of(cells::Question.ModuleNames, own by_names),
+        erred: cells::Index<bool>.of(cells::Question.Erred, own erred),
+    }
 }
 
 // Whether the declaration `name` of the module known by `prefix` failed to parse.
 pub fn (s: TypeStore).declaration_erred(prefix: String, name: String) bool {
-    return s.modules.erred.contains(key_of(prefix, name))
+    return s.modules.erred.get(key_of(prefix, name)) != null
 }
 
 // The module whose path is `p`, else the first whose path ends in `p`'s names.
@@ -220,7 +225,7 @@ pub fn (m: Modules).find(p: String) ?u32 {
 }
 
 pub fn (m: Modules).path(i: u32) String in m {
-    return m.paths[usize(i)]
+    return m.rows.at(i).path
 }
 
 pub fn (s: TypeStore).find_module(p: String) ?u32 {
@@ -229,17 +234,17 @@ pub fn (s: TypeStore).find_module(p: String) ?u32 {
 
 // Whether module `i` is one only std's own source imports.
 pub fn (s: TypeStore).std_only_module(i: u32) bool {
-    return std_only_of(s.modules.paths[usize(i)]) != null
+    return std_only_of(s.modules.rows.at(i).path) != null
 }
 
 // Whether a file outside std may import module `i`: not a std-only module, nor a
 // dependency's module that it doesn't make public, nor a program's.
 pub fn (s: TypeStore).importable(i: u32) bool {
-    let path: String = s.modules.paths[usize(i)]
+    let path: String = s.modules.rows.at(i).path
     if path.starts_with("cmd/") || s.std_only_module(i) {
         return false
     }
-    let pkg: ?package::Package = s.packages.get(s.modules.packages[usize(i)])
+    let pkg: ?package::Package = s.packages.get(s.modules.rows.at(i).package)
     return pkg == null || !pkg.dep || pkg.exports(path)
 }
 
@@ -255,24 +260,17 @@ pub fn (s: TypeStore).module_at(path: String, in_std: bool) ?u32 {
 
 // The module of a file of module `path`, of `std` or of the package.
 fn (m: Modules).at(path: String, in_std: bool) ?u32 {
-    var from: usize = usize(m.user)
-    var to: usize = m.paths.len()
-    if in_std {
-        from = 0
-        to = usize(m.user)
+    let k: ?u32 = m.by_path.get(path)
+    if k == null || (k < m.user) != in_std {
+        return null
     }
-    for k in from..<to {
-        if m.paths[k] == path {
-            return u32(k)
-        }
-    }
-    return null
+    return k
 }
 
-// Whether another module a file may import has module `i`'s last name.
+// Whether another module a file may import has module `i`'s last name, for a message.
 fn (s: TypeStore).shares_last(i: u32) bool {
-    for j, p in s.modules.paths {
-        if u32(j) != i && s.importable(u32(j)) && last_name(p) == s.module_last(i) {
+    for j, row in s.modules.rows.for_message() {
+        if u32(j) != i && s.importable(u32(j)) && last_name(row.path) == s.module_last(i) {
             return true
         }
     }
@@ -285,7 +283,8 @@ fn (s: TypeStore).shares_last(i: u32) bool {
 pub fn (s: TypeStore).import_fix(p: String, alias: ?String) ?String {
     var best: usize = 1
     var found = List<String>.new()
-    for i, x in s.modules.paths {
+    for i, row in s.modules.rows.for_message() {
+        let x: String = row.path
         if !s.importable(u32(i)) {
             continue
         }
@@ -326,7 +325,8 @@ pub fn (s: TypeStore).near_modules(name: String) ?String {
     if found.name.len() == 0 {
         return null
     }
-    for i, p in s.modules.paths {
+    for i, row in s.modules.rows.for_message() {
+        let p: String = row.path
         let n: String = last_name(p)
         if n.len() > 0 && lower_byte(n[0]) == lower_byte(found.name[0]) && s.importable(u32(i)) {
             found->add(n, p)
