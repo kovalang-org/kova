@@ -32,8 +32,9 @@ struct Parser {
     free: List<u32>,
     // Capturing groups seen.
     num_cap: u32,
-    // Their names, by key (`name_key`'s), which is how a `Groups` tells them apart.
-    names: Map<u64, String>,
+    // Where each name starts in the pattern, by the name's key (`name_key`'s), which is how a
+    // `Groups` tells them apart.
+    names: Map<u64, u32>,
     // Nodes made, not counting reuses.
     num_regexp: usize,
     // Code points in literals and range bounds in classes, pushed so far.
@@ -42,11 +43,9 @@ struct Parser {
     repeats: i64,
     // How deep `collapse` and `factor` recurse in factoring an alternation.
     factor_depth: u32,
-    // Heights and program sizes worked out, once the counts above call for tracking them.
+    // Whether the counts above call for working out each node's `height` and `size`.
     tracking_height: bool,
-    height: Map<u32, u32>,
     tracking_size: bool,
-    size: Map<u32, i64>,
     // Where the token being read starts, for an error a limit gives.
     pos: usize,
 }
@@ -58,15 +57,13 @@ fn Parser.new(flags: u16) Parser {
         stack: List<u32>.new(),
         free: List<u32>.new(),
         num_cap: 0,
-        names: Map<u64, String>.new(),
+        names: Map<u64, u32>.new(),
         num_regexp: 0,
         num_runes: 0,
         repeats: 0,
         factor_depth: 0,
         tracking_height: false,
-        height: Map<u32, u32>.new(),
         tracking_size: false,
-        size: Map<u32, i64>.new(),
         pos: 0,
     }
 }
@@ -89,6 +86,8 @@ fn (p: mut Parser)->new_node(op: Op) u32 {
         re.cap = 0
         re.name = ""
         re.at = 0
+        re.size = 0
+        re.height = 0
         return reused
     }
     p.tree.nodes->push(Node.new(op))
@@ -97,9 +96,6 @@ fn (p: mut Parser)->new_node(op: Op) u32 {
 }
 
 fn (p: mut Parser)->reuse(re: u32) {
-    if p.tracking_height {
-        p.height->remove(re)
-    }
     p.free->push(re)
 }
 
@@ -153,9 +149,9 @@ fn (p: mut Parser)->check_size(re: u32) !SyntaxError {
 
 fn (p: mut Parser)->calc_size(re: u32, force: bool) i64 {
     if !force {
-        let known: ?i64 = p.size.get(re)
-        if known != null {
-            return known
+        let known: u32 = p.node(re).size
+        if known != 0 {
+            return i64(known)
         }
     }
     var size: i64 = 0
@@ -201,7 +197,8 @@ fn (p: mut Parser)->calc_size(re: u32, force: bool) i64 {
     if size > MAX_PROGRAM_SIZE {
         size = MAX_PROGRAM_SIZE + 1
     }
-    p.size->put(re, size)
+    let n: mut Node = mut p->node(re)
+    n.size = u32(size)
     return size
 }
 
@@ -222,8 +219,8 @@ fn (p: mut Parser)->check_height(re: u32) !SyntaxError {
 
 fn (p: mut Parser)->calc_height(re: u32, force: bool) u32 {
     if !force {
-        let known: ?u32 = p.height.get(re)
-        if known != null {
+        let known: u32 = p.node(re).height
+        if known != 0 {
             return known
         }
     }
@@ -234,7 +231,8 @@ fn (p: mut Parser)->calc_height(re: u32, force: bool) u32 {
             h = 1 + sub
         }
     }
-    p.height->put(re, h)
+    let n: mut Node = mut p->node(re)
+    n.height = h
     return h
 }
 
@@ -1443,14 +1441,14 @@ fn (p: mut Parser)->parse_perl_flags(src: String, s: usize) usize!SyntaxError {
             return syntax_error(src, s, end + 1, SyntaxErrorKind.InvalidNamedCapture)
         }
         let key: u64 = name_key(name)
-        let had: ?String = p.names.get(key)
+        let had: ?u32 = p.names.get(key)
         if had != null {
-            if had == name {
+            if src[usize(had)..].starts_with("${name}>") {
                 return syntax_error(src, s, end + 1, SyntaxErrorKind.DuplicateName)
             }
             return syntax_error(src, s, end + 1, SyntaxErrorKind.NameClash)
         }
-        p.names->put(key, name.clone())
+        p.names->put(key, u32(name_start))
         // Like an ordinary group, but named.
         p.num_cap += 1
         let re: u32 = try p->op(Op.LeftParen)
