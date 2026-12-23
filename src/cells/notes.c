@@ -373,7 +373,8 @@ void kova_notes_answered(size_t from) {
         Question q = notes.questions[notes.asked[--notes.count]];
         // The reader may ask it again for itself.
         Slot *s = slot_of(q.kind, q.a, q.b);
-        if (s) s->last = 0;
+        if (!s) return kova_notes_lost();
+        s->last = 0;
     }
 }
 
