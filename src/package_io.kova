@@ -133,6 +133,8 @@ fn (r: mut Read)->source(
     var src = diag::Source.init(f.path.clone(), own text)
     src.module = f.module.clone()
     src.root = f.root
+    src.partial_module = local.untested.contains(f.module)
+    src.partial_package = local.partial()
     src.package = r->intern(local, f.package)
     if f.label_len != 0 {
         src.package_path = f.path[f.label_len..].clone()
@@ -170,6 +172,7 @@ pub fn read_sources_with(
     io: std::Io,
 ) Read!std::IoError {
     var r = Read{ .. }
+    r.packages.test_modules = local.test_modules()
     for f in files {
         let src: diag::Source = try r->source(dir, f, local, internals, of_std, inputs, io)
         r.sources->push(own src)
@@ -184,13 +187,12 @@ pub enum PackageEntry implements std::Equality {
     PublicModules,
 }
 
-// What a focused command reads from: the modules of a source path, the
-// package's entry modules, and whether their tests are read.
+// What a focused command reads from: the modules of a source path and the
+// package's entry modules.
 pub struct SelectedRoots {
     tests: ?CheckedTestSelection = null,
     pub sources: ?package::LayoutScope = null,
     pub package_entry: PackageEntry = PackageEntry.None,
-    pub with_tests: bool,
 }
 
 // A run of `files` that is one module, and how the command reads it.
@@ -454,9 +456,7 @@ pub fn read_selected_with(
             PackageEntry.Root => entry = f.root
             PackageEntry.PublicModules => entry = p != null && !p.dep && p.exports(name)
         }
-        let with_tests: bool = (
-            (direct && roots.with_tests) || (selection != null && selection.modules.contains(name))
-        )
+        let with_tests: bool = direct || (selection != null && selection.modules.contains(name))
         var has_tests = false
         var end: usize = first
         for end < files.len() && files[end].module == name {
@@ -475,7 +475,7 @@ pub fn read_selected_with(
                 ..
             },
         )
-        if direct || entry || with_tests {
+        if entry || with_tests {
             pending->push(name.clone())
         }
         first = end
@@ -485,6 +485,7 @@ pub fn read_selected_with(
     let discovering: bool = prior == null
     var r: Read = own prior ?? Read{ .. }
     r.needs_deps = false
+    r.packages.test_modules = local.test_modules()
     var kept: List<?SelectedFile> = mem::replace(mut r.selected, List<?SelectedFile>.new())
     for kept.len() < files.len() {
         kept->push(null)
@@ -505,7 +506,9 @@ pub fn read_selected_with(
             }
             if kept[i] == null {
                 var src: diag::Source = try r->source(dir, f, local, internals, false, inputs, io)
-                src.partial_module = selection != null || (m.has_tests && !m.with_tests)
+                src.partial_module = (
+                    src.partial_module || selection != null || (m.has_tests && !m.with_tests)
+                )
                 var run: lexer::Lexed = lexer::tokenize(src.text)
                 var projected: ?List<lexer::Token> = null
                 if selection != null {
@@ -565,11 +568,21 @@ pub fn read_selected_with(
         r.selected = own kept
         return r
     }
-    // A module of the package left unread, or read without its tests, may
-    // call a `pub` function.
-    var partial: bool = selection != null
+    // A program or module of the package left unread, or read without its
+    // tests, may call a `pub` function.
+    var partial: bool = selection != null || local.partial()
     for m in modules {
         partial = partial || (m.of_package && (!m.seen || (m.has_tests && !m.with_tests)))
+        // Reached only by an import, a module of tests alone holds nothing.
+        if m.of_package && m.seen && !m.with_tests && target::is_test(files[m.first].path) {
+            var tests_only = true
+            for f in files[m.first..<m.end] {
+                tests_only = tests_only && target::is_test(f.path)
+            }
+            if tests_only {
+                r.packages.test_modules->push(files[m.first].module.clone())
+            }
+        }
     }
     for i in 0..<kept.len() {
         let taken: ?SelectedFile = mem::replace(mut kept[i], null)

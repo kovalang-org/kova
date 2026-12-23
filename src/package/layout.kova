@@ -9,6 +9,7 @@
 
 import std
 import std::fs
+import std::mem
 import kova_compiler::diag
 import kova_compiler::target
 
@@ -109,6 +110,8 @@ fn (issue: Issue).report(diags: mut diag::DiagnosticList) {
 pub struct Layout {
     issues: List<Issue> = List<Issue>.new(),
     held: bool = false,
+    // The package's modules whose test files the walk left out, for `Local.untested`.
+    untested: Set<String> = Set<String>.new(),
 }
 
 pub fn (layout: Layout).clean() bool {
@@ -171,7 +174,8 @@ struct Tree {
     dep: bool = false,
     // For a dependency, the fix of what its author wrote.
     another: String = "",
-    // Whether its test files are read: not a dependency's.
+    // Whether its test files are read: not a dependency's, nor those of a package
+    // being built or run.
     tests: bool = true,
     std_source: bool = false,
 }
@@ -256,7 +260,13 @@ fn (t: Tree).module(
     io: std::Io,
 ) !std::IoError {
     for n in try names(t.at(rel), fs::Kind.File, io) {
-        if !n.ends_with(".kova") || (!t.tests && target::is_test(n)) {
+        if !n.ends_with(".kova") {
+            continue
+        }
+        if !t.tests && target::is_test(n) {
+            if !t.dep {
+                layout.untested->add(p.clone())
+            }
             continue
         }
         let own_path: String
@@ -408,7 +418,7 @@ fn (t: Tree).tree(
     try t.walk("src", m.name, true, mut layout, mut diags, mut out, io)
     for p in m.public {
         let full = "${m.name}::${p.path}"
-        var has = false
+        var has: bool = !t.dep && layout.untested.contains(full)
         for f in out[first..] {
             has = has || f.module == full
         }
@@ -537,6 +547,33 @@ pub struct Local {
     // The dependencies selected, in the order they are reached: a file's
     // package `k` is the `k-1`th.
     pub found: List<Found> = List<Found>.new(),
+    // The package's modules that have test files left out of `files`: something
+    // in a module may be used by its tests alone.
+    pub untested: Set<String> = Set<String>.new(),
+    // Whether `cmd/` has a program whose files are not in `files`.
+    pub unread_programs: bool = false,
+}
+
+// Whether the package has files left out of `files`, which may use what its
+// public declarations offer.
+pub fn (local: Local).partial() bool {
+    return local.unread_programs || local.untested.len() != 0
+}
+
+// The package's modules that hold only test files left out of `files`. An import
+// still names one, as it does where tests are read.
+pub fn (local: Local).test_modules() List<String> {
+    var out = List<String>.new()
+    for name in local.untested.items() {
+        var read = false
+        for f in local.files {
+            read = read || f.module == name
+        }
+        if !read {
+            out->push(name.clone())
+        }
+    }
+    return out
 }
 
 // The package of a file's `package`.
@@ -554,10 +591,12 @@ pub fn (local: Local).package_of(id: ?u32) ?Package in local {
     return local.found[k].package
 }
 
-// Reads the package in `dir`, whose manifest is there.
+// Reads the package in `dir`, whose manifest is there, with its test files if
+// `tests`.
 pub fn local_files(
     dir: String,
     programs: Programs,
+    tests: bool,
     layout: mut Layout,
     diags: mut diag::DiagnosticList,
     io: std::Io,
@@ -575,7 +614,7 @@ pub fn local_files(
     // whole-package target sees it.
     if !layout.held {
         for n in try names(dir, fs::Kind.File, io) {
-            if !n.ends_with(".kova") {
+            if !n.ends_with(".kova") || (!tests && target::is_test(n)) {
                 continue
             }
             let stray = diag::Source.init(n.clone(), try read_file(join(dir, n), io))
@@ -589,7 +628,7 @@ pub fn local_files(
         }
     }
     let own_package: Package = m.package(false)
-    let t = Tree{ dir: dir.clone(), package: 0, .. }
+    let t = Tree{ dir: dir.clone(), package: 0, tests: tests, .. }
     var out = List<File>.new()
     try t.tree(m, mut layout, mut diags, mut out, io)
     let selected: List<String>
@@ -602,24 +641,40 @@ pub fn local_files(
     for name in selected {
         try t.program(name, mut layout, mut diags, mut out, io)
     }
-    return Local{ files: own out, manifest: own m, package: own own_package, .. }
+    var unread_programs = false
+    for name in try program_names(dir, io) {
+        unread_programs = unread_programs || !selected.contains(name)
+    }
+    return Local{
+        files: own out,
+        manifest: own m,
+        package: own own_package,
+        untested: mem::replace(mut layout.untested, Set<String>.new()),
+        unread_programs: unread_programs,
+        ..
+    }
 }
 
 // The package's own files, without resolving dependencies.
 pub fn files(dir: String, diags: mut diag::DiagnosticList, io: std::Io) List<File>!std::IoError {
     var layout = Layout{ .. }
-    let local: Local = try local_files(dir, Programs.None, mut layout, mut diags, io)
+    let local: Local = try local_files(dir, Programs.None, true, mut layout, mut diags, io)
     return local.files
 }
 
-// A standalone target reads exactly the source and test file that share its
-// basename.
-pub fn standalone_files(dir: String, stem: String, io: std::Io) List<File>!std::IoError {
+// A standalone target reads exactly the source and, if `tests`, the test file
+// that share its basename.
+pub fn standalone_files(dir: String, stem: String, tests: bool, io: std::Io) Local!std::IoError {
     var out = List<File>.new()
+    var untested = Set<String>.new()
     for suffix in [".kova", ".test.kova"] {
         let name = "${stem}${suffix}"
         let st: ?fs::Stat = try fs::stat(join(dir, name), io)
         if st == null || st.kind != fs::Kind.File {
+            continue
+        }
+        if !tests && target::is_test(name) {
+            untested->add("")
             continue
         }
         out->push(
@@ -633,7 +688,7 @@ pub fn standalone_files(dir: String, stem: String, io: std::Io) List<File>!std::
             },
         )
     }
-    return out
+    return Local{ files: own out, untested: own untested, .. }
 }
 
 // Reads `kova.toml` in `dir`, if present: null when there is none, or when

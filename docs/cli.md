@@ -87,7 +87,7 @@ There are two modes. No flag is development; `--release` is the production build
 | Unformatted files | rewritten in place and listed (`formatted  main.kova`) | `format` error; no automatic reformatting |
 | `let`/`var` missing a required type annotation | type written after a clean check (`typed  main.kova`) | `untyped-local` error; no automatic type insertion |
 | Warnings (unused names, `unchanged-mut`, ...) | printed; the build continues | errors |
-| Errors in bodies no `main`, test or `export fn` reaches | warnings | errors |
+| Errors in bodies no `main`, `export fn` or (in `check` and `test`) test reaches | warnings | errors |
 | `debug_print` | allowed | `debug-print-release` |
 | Generated code | fast to compile | optimised |
 
@@ -96,6 +96,7 @@ There are two modes. No flag is development; `--release` is the production build
 - A function or test body with an error does not also report warnings.
 - `kova check --release` checks every function body but does not lower it to native code. A native code generation decline only shows up in a command that compiles code, such as `kova test --release` for tests or `kova build --release` for a program.
 - `kova test --release` runs the tests in optimised code.
+- `kova build` and `kova run` don't read `.test.kova` files: an error, a warning or odd spacing in one shows only in `kova check` and `kova test`. In a module with tests a build doesn't report unused private names, since a test may use them. Run `kova check --release` before you ship.
 
 ## Flags
 

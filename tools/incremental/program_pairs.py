@@ -20,6 +20,7 @@ def exercise(root, compiler):
     env = dict(os.environ, XDG_CACHE_HOME=str(root / 'cache'), CC='cc', PATH='/usr/bin:/bin')
     runtime = Path(env.get('KOVA_SELFHOST_RUNTIME_BIN', compiler.parent)) / 'kova-runtime'
     snapshot = 'KOVA_SELFHOST_STD_SOURCE' not in env
+    assert not snapshot or 'KOVA_SELFHOST_STD_SNAPSHOT' in env, "an installed std needs its launcher's snapshot settings"
     assets = root / 'kit/kova-runtime' if snapshot else root / 'kova-runtime'
     env.update(KOVA_SELFHOST_RUNTIME_BIN=str(assets.parent), KOVA_SELFHOST_STD_PREFIX=str(assets / 'std-prefix.image'))
     if snapshot:
@@ -228,6 +229,23 @@ def exercise(root, compiler):
     assert build()[0] != 0 and receipt.stat().st_mtime_ns == stamp
     product.rmdir()
     assert compare('source')[3] != expected[3]
+    value.write_text(original)
+    prime()
+    # Only whether a module has test files counts: with one, a build stops saying what the module leaves unused.
+    helper = 'fn helper() u8 {\n    return 1\n}\n'
+    value.write_text(original + '\n' + helper)
+    assert b'warning[unused-function]' in compare('unused function')[2]
+    tests = source / 'value/value.test.kova'
+    tests.write_text('import std::testing\n\ntest "one" {\n    testing::expect(helper() == 1)\n}\n')
+    assert b'unused-function' not in compare('first test file')[2]
+    receipt, tested = prime()
+    for text in ['test "one" {}\n', 'broken\n']:
+        tests.write_text(text)
+        os.utime(receipt, ns=(1, receipt.stat().st_mtime_ns))
+        before = product.stat()
+        assert build() == tested and tests.read_text() == text
+        assert receipt.stat().st_atime_ns != 1 and product.stat().st_ctime_ns == before.st_ctime_ns
+    tests.unlink()
     value.write_text(original)
     prime()
     shadow = source / 'value/shadow.kova'
