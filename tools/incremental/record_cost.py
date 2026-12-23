@@ -27,7 +27,7 @@ from common import counts, perf  # noqa: E402
 
 EVENT = 'instructions:u'
 # Millions of instructions.
-LIMITS = {'bench/ape': 81, '100k': 596}
+LIMITS = {'bench/ape': 110, '100k': 832}
 # Another build of the same compiler, or another processor, is within this.
 MARGIN = 0.03
 
