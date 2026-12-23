@@ -163,13 +163,7 @@ fn used_once(
             }
         }
         hints->push(
-            tables::SingleTypeParam{
-                diagnostic: diags.items.len(),
-                parameter: bare,
-                argument: k,
-                has_callback: false,
-                concrete: null,
-            },
+            tables::SingleTypeParam{ diagnostic: diags.items.len(), parameter: bare, argument: k },
         )
         tables::report(
             mut diags,
@@ -183,15 +177,75 @@ fn used_once(
     return hints
 }
 
+// What a body gives a type parameter that only names one parameter of the
+// package's function `callee`, by a call or, as a `callback`, by its value.
+struct SingleTypeUse {
+    callee: u32,
+    argument: usize,
+    type: checked::Type,
+    callback: bool,
+}
+
+fn note_single_types(
+    types: tables::TypeStore,
+    callee: u32,
+    args: []checked::Type,
+    callback: bool,
+    uses: mut List<SingleTypeUse>,
+) {
+    if args.len() == 0 {
+        return
+    }
+    let sig: ?tables::SignatureRow = types.package_signature(callee)
+    if sig == null || callee >= types.written_signatures().end {
+        return
+    }
+    for hint in sig.single_type_params {
+        if hint.argument < args.len() {
+            uses->push(
+                SingleTypeUse{
+                    callee: callee,
+                    argument: hint.argument,
+                    type: args[hint.argument],
+                    callback: callback,
+                },
+            )
+        }
+    }
+}
+
+// The one type all of `uses` give the parameter, `ERR` where they differ, and
+// null where none is of a callback.
+fn single_callback(uses: []SingleTypeUse, callee: u32, argument: usize) ?checked::Type {
+    var found: ?checked::Type = null
+    var callback = false
+    for use in uses {
+        if use.callee != callee || use.argument != argument {
+            continue
+        }
+        callback = callback || use.callback
+        if found == null {
+            found = use.type
+        } else if found != use.type {
+            found = checked::ERR
+        }
+    }
+    if !callback {
+        return null
+    }
+    return found
+}
+
 fn (input: BodyInput).fix_callback_type_parameters(
     units: []tables::Unit,
+    uses: []SingleTypeUse,
     diags: mut diag::DiagnosticList,
 ) {
     for k in 0..<usize(input.types.written_signatures().end - input.types.first_signature()) {
         let sig: tables::SignatureRow = input.types.package_signatures()[k]
         for hint in sig.single_type_params {
-            let t: ?checked::Type = hint.concrete
-            if t == null || !hint.has_callback {
+            let t: ?checked::Type = single_callback(uses, sig.callee.slot, hint.argument)
+            if t == null {
                 continue
             }
             let file: ?u32 = sig.callee.access.src.declaration_unit()
