@@ -1,0 +1,135 @@
+import std::testing
+import kova_compiler::cells
+import kova_compiler::identity
+
+fn instance_unit(of: u64) Asker {
+    return Asker{ kind: VisitKind.Instance, of: of }
+}
+
+test "a unit has what all its readers noted, and what each asked for" {
+    cells::record_reads()
+    cells::forget_notes()
+    var log = ReadLog{ .. }
+    let c = cells::Column<u32>.new(cells::Question.DefaultSite)
+    for who, row in [_]u32([5, 6, 7]) {
+        let r = cells::Reader.begin()
+        testing::expect(c.get(row) == null)
+        // The third reads for the first one's unit again. Asked for twice by one reader is once.
+        log->ask_for(instance_unit(9), false)
+        log->ask_for(instance_unit(9), false)
+        (own r).end()
+        log->take(instance_unit(u64(who % 2)), who != 1, null, null)
+    }
+    // A reader that notes nothing and asks for nothing.
+    let r = cells::Reader.begin()
+    (own r).end()
+    log->take(instance_unit(3), true, null, null)
+    let last = cells::Reader.begin()
+    testing::expect(c.get(7) == null)
+    (own last).end()
+    log->take(instance_unit(4), true, null, null)
+    testing::expect(log.units.len() == 5 && log.runs.len() == 5)
+    // `instance_unit(9)` was asked for before anyone was visited, and never is.
+    testing::expect(log.units[0].who == instance_unit(9) && !log.units[0].visited)
+    let first: LogUnit = log.units[1]
+    testing::expect(
+        first.who == instance_unit(0) && first.known && first.visited && first.runs == 3,
+    )
+    testing::expect(log.units[2].who == instance_unit(1) && !log.units[2].known)
+    testing::expect(log.runs[2].before == 1 && log.runs[1].before == 0 && log.runs[0].before == 0)
+    var ends = List<usize>.new()
+    var needs = List<usize>.new()
+    for run in log.runs {
+        ends->push(run.notes)
+        needs->push(run.needs)
+    }
+    testing::expect(ends == [1, 2, 3, 3, 4] && needs == [1, 2, 3, 3, 3])
+    var notes = [4]u32.filled(0)
+    cells::kept_notes(0, mut notes)
+    for k, row in [_]u64([5, 6, 7, 7]) {
+        testing::expect(cells::question(notes[k]).of == row)
+    }
+    cells::forget_notes()
+}
+
+test "who needs a marked unit is marked, through others too" {
+    // 0 needs 1 and 3, 1 needs nothing, 2 needs 0, 3 needs 4, 4 needs 3, 5 needs 1.
+    let needs: [_]u32 = [1, 3, 0, 4, 3, 1]
+    let ends: [_]usize = [2, 2, 3, 4, 5, 6]
+    var marked = List<bool>.from([false, false, false, false, true, false])
+    let root: List<u32> = spread(needs, ends, mut marked)
+    testing::expect(marked == [true, false, true, true, true, false])
+    testing::expect(root == [4, 1, 4, 4, 4, 5])
+    var one = List<bool>.from([false, true, false, false, false, false])
+    spread(needs, ends, mut one)
+    testing::expect(one == [true, true, true, false, false, true])
+}
+
+test "units that are left out take their part of the lists with them" {
+    var log = ReadLog{ .. }
+    var ids = List<?identity::Identity>.new()
+    for i in 0..<u64(6) {
+        let at: usize = log->place(instance_unit(i))
+        log.units[at].visited = i != 3
+        if i == 3 {
+            ids->push(null)
+        } else {
+            ids->push(identity::Identity.of(identity::Kind.Function, [], "f${i}", 0))
+        }
+    }
+    var r = Record{ .. }
+    for i in 0..<u64(5) {
+        r.questions->push(
+            Recorded{
+                tag: 0,
+                about: identity::Identity.of(identity::Kind.Type, [], "t${i}", 0),
+                name: i,
+                says: identity::Answer.of_text("${i}"),
+            },
+        )
+    }
+    // What 0, 1 and 5 do with three functions, the last without a body.
+    log->use(instance_unit(0), [1], [], [], false)
+    log->use(instance_unit(1), [0, 2], [0], [1], true)
+    log->use(instance_unit(5), [], [], [0], false)
+    var used = UsedFunctions{
+        first: 0,
+        bodied: List<bool>.from([true, true, false]),
+        places: List<u32>.from([1, 2, 0]),
+        last: List<usize>.from([0, 0, 0]),
+    }
+    let c: Rules = trial_rules()
+    // 0 is left out, 2 reads and needs nothing, 3 isn't visited.
+    r->keep(
+        log,
+        [true, false, false, false, false, false],
+        ids,
+        List<u32>.from([0, 1, 4, 2, 2, 4, 3]),
+        [2, 4, 4, 4, 5, 7],
+        List<u32>.from([1, 5, 4, 1, 2]),
+        [1, 3, 3, 3, 4, 5],
+        Today.of(cells::Declarations.new(), c.input, []),
+        mut used,
+    )
+    testing::expect(r.units.len() == 4 && r.questions.len() == 3)
+    var reads = ""
+    var needs = ""
+    var uses = ""
+    for i in 0..<usize(4) {
+        for q in r.reads_of(i) {
+            reads->append("${r.questions[usize(q)].name} ")
+        }
+        for k in r.needs_of(i) {
+            needs->append("${k} ")
+        }
+        for k in r.uses_of(i) {
+            uses->append("${k / USES} ${k % USES} ")
+        }
+        uses->append("| ")
+        reads->append("| ")
+        needs->append("| ")
+    }
+    testing::expect(reads == "4 2 | | 2 | 4 3 | " && needs == "3 2 | | 0 | 1 | ")
+    testing::expect(uses == "0 3 1 4 | | | 0 4 | ")
+    testing::expect(r.units[0].calls_c && !r.units[3].calls_c)
+}
