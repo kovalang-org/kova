@@ -533,6 +533,8 @@ fn (u: mut Unroll)->find(g: Graph, p: Payloads, ix: Index, header: BlockId, latc
     if trip.kind != forward {
         return
     }
+    // One value from before the loop, even if it was loaded: a write to where
+    // it came from doesn't change it, and a load in the loop is refused here.
     let bound_def: ?Def = ix.definition(trip.bound)
     if bound_def != null && !ix.dominates(bound_def.block, pre) {
         return
@@ -660,23 +662,6 @@ fn (u: mut Unroll)->find(g: Graph, p: Payloads, ix: Index, header: BlockId, latc
         u.loop_blocks->keep_first(usize(first))
         return
     }
-    if loaded_bound(g, p, ix, trip.bound) {
-        // A bound sampled from memory isn't a live read. Still, leave a
-        // memory-using loop rolled in this shape: no alias proof is needed
-        // to exclude reads or writes of the bound's storage.
-        for i in usize(first)..<u.loop_blocks.len() {
-            let basic: Basic = g.basic(u.loop_blocks[i])
-            for row in g.inst_rows()[usize(basic.insts.start)..<basic.insts.end()] {
-                match p.effect_of(row.op) {
-                    Effect.Read, Effect.Write => {
-                        u.loop_blocks->keep_first(usize(first))
-                        return
-                    }
-                    _ => {}
-                }
-            }
-        }
-    }
     let l = UnrollLoop{
         header: header,
         pre: pre,
@@ -699,40 +684,6 @@ fn (u: mut Unroll)->find(g: Graph, p: Payloads, ix: Index, header: BlockId, latc
         }
     }
     u.loops->push(l)
-}
-
-// See through simple lane forwarding, but don't trace the inputs of
-// computations of a new bound (as a clamped remaining count).
-fn loaded_bound(g: Graph, p: Payloads, ix: Index, bound: ValueId) bool {
-    var value: ValueId = bound
-    for _ in 0..<8 {
-        let op: ?Op = ix.op(g, value)
-        match op {
-            Op.Load => return true
-            Op.Convert => value = op.value
-            Op.NumericConvert => value = op.value
-            null => {
-                let def: ?Def = ix.definition(value)
-                if def == null {
-                    return false
-                }
-                let preds: []BlockId = ix.preds(def.block)
-                if preds.len() != 1 {
-                    return false
-                }
-                let term: Term = g.term_at(preds[0])
-                match term {
-                    Term.Jump => {
-                        let k: u32 = value.index - g.basic(def.block).params.start
-                        value = p.values(term.args)[usize(k)]
-                    }
-                    _ => return false
-                }
-            }
-            _ => return false
-        }
-    }
-    return true
 }
 
 // The test of the trip count, the copies and the way on to the loop as
