@@ -22,3 +22,7 @@ struct reading { struct sample last; };
 void sum(int count, ...);
 // typedef double (*scale_fn)(double by);
 typedef double (*scale_fn)(long double by);
+// #define WIDTH 3
+typedef int WIDTH;
+// typedef struct { void (*on_seen)(int *seen); } watcher;
+typedef struct { void (*on_seen)(const int *seen); } watcher;
