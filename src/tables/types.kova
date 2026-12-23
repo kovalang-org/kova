@@ -108,6 +108,14 @@ pub struct JobMark implements std::Equality {
 // `TypeStore.read`'s mark of a prefix row not decoded yet.
 pub const UNREAD: u32 = u32.MAX
 
+// The questions about the parts of a type's row.
+struct PartAsks {
+    fields: cells::Asks,
+    variants: cells::Asks,
+    held: cells::Asks,
+    thread: cells::Asks,
+}
+
 pub struct TypeStore {
     used_up_marks: cells::Column<UsedUp>,
     source_indexes: RulesTypeIndexes = RulesTypeIndexes{ .. },
@@ -147,6 +155,7 @@ pub struct TypeStore {
     // The prefix's decoded rows, in the order they were demanded.
     prefix_rows: List<TypeRow> = List<TypeRow>.new(),
     rows: cells::Grown<TypeRow>,
+    asks: PartAsks,
     // The row made for each instance, array and pointer. One found was made with what would make
     // it now, so finding it tells nothing of the other body that made it.
     made: MadeIndex = MadeIndex{ .. },
@@ -232,6 +241,12 @@ pub fn TypeStore.new(prefix: own ?Prefix) TypeStore {
         defaults: PackageDefaults.new(),
         field_sites: cells::Numbered<RecordFieldSource>.new(cells::Question.DefaultSite),
         rows: cells::Grown<TypeRow>.new(cells::Question.TypeRow, 0),
+        asks: PartAsks{
+            fields: cells::Question.Fields.asked(),
+            variants: cells::Question.Variants.asked(),
+            held: cells::Question.Holding.asked(),
+            thread: cells::Question.Sharing.asked(),
+        },
         records: cells::Memo<ForeignLayout>.new(cells::Question.Layout),
         fn_entries: cells::Grown<RulesFnEntry>.new(cells::Question.Entries, 0),
         endless_fns: cells::Numbered<bool>.new(cells::Question.Endless),
@@ -245,8 +260,7 @@ pub fn TypeStore.new(prefix: own ?Prefix) TypeStore {
     if n == 0 {
         return s
     }
-    // The live library and its consumer append export signatures to the same module.
-    // Keep the reverse index in that same ID space, even for unread library types.
+    // The live library and its consumer number the callbacks of one module.
     if s.prefix.from_source() {
         s.callbacks = s.prefix.live[0].callbacks
     }
@@ -397,12 +411,12 @@ fn (s: TypeStore).unread_in(i: u32, r: TypeRow, out: mut List<u32>) {
     for a in r.args {
         s.unread_of(a, mut out)
     }
-    for f in r.own_parts().fields.every(cells::Question.Fields, i) {
+    for f in r.own_parts().fields.every(s.asks.fields, i) {
         s.unread_of(f.type, mut out)
     }
     let variants: ?cells::Members<Variant> = r.own_parts().variants
     if variants != null {
-        for v in variants.every(cells::Question.Variants, i) {
+        for v in variants.every(s.asks.variants, i) {
             for f in v.fields {
                 s.unread_of(f.type, mut out)
             }
@@ -421,7 +435,7 @@ fn (s: TypeStore).unread_in(i: u32, r: TypeRow, out: mut List<u32>) {
     for t in r.condition_errors {
         s.unread_target(t, mut out)
     }
-    let held: HeldState = r.own_parts().held.get(cells::Question.Holding, i)
+    let held: HeldState = r.own_parts().held.get(s.asks.held, i)
     match held {
         HeldState.Known => {
             let p: Plain = held.held.plain
@@ -433,7 +447,7 @@ fn (s: TypeStore).unread_in(i: u32, r: TypeRow, out: mut List<u32>) {
         }
         _ => {}
     }
-    let thread: ThreadState = r.own_parts().thread.get(cells::Question.Sharing, i)
+    let thread: ThreadState = r.own_parts().thread.get(s.asks.thread, i)
     match thread {
         ThreadState.Known => {
             let bound: ?ThreadBound = thread.bound
@@ -456,7 +470,7 @@ fn (s: TypeStore).unread_in(i: u32, r: TypeRow, out: mut List<u32>) {
 // Rows of the installed prefix, which nothing edits.
 pub fn (s: TypeStore).frozen_len() u32 {
     // The decode directory covers every prefix index, including unread rows.
-    return u32(s.read.len())
+    return s.rows.start()
 }
 
 // Rows in every layer: the next row's index.
@@ -500,12 +514,12 @@ fn (s: TypeStore).parts(i: u32) RowParts in s {
 
 // The fields of type `i`, in declaration order.
 pub fn (s: TypeStore).fields(i: u32) []Field in s {
-    return s.parts(i).fields.every(cells::Question.Fields, i)
+    return s.parts(i).fields.every(s.asks.fields, i)
 }
 
 // The place of type `i`'s field `name` among its fields.
 pub fn (s: TypeStore).field(i: u32, name: String) ?u32 {
-    return s.parts(i).fields.place(cells::Question.Fields, i, name)
+    return s.parts(i).fields.place(s.asks.fields, i, name)
 }
 
 // The variants of type `i`, in declaration order; null for a type that is no enum.
@@ -514,7 +528,7 @@ pub fn (s: TypeStore).variants(i: u32) ?List<Variant> in s {
     if variants == null {
         return null
     }
-    return variants.every(cells::Question.Variants, i)
+    return variants.every(s.asks.variants, i)
 }
 
 // The place of type `i`'s variant `name` among its variants.
@@ -523,7 +537,7 @@ pub fn (s: TypeStore).variant(i: u32, name: String) ?u32 {
     if variants == null {
         return null
     }
-    return variants.place(cells::Question.Variants, i, name)
+    return variants.place(s.asks.variants, i, name)
 }
 
 // The fields of type `i`'s variant `variant`, or its own where that is null.
@@ -565,11 +579,11 @@ pub fn (s: TypeStore).list_name(i: u32, k: usize) String {
 }
 
 pub fn (s: TypeStore).held(i: u32) HeldState in s {
-    return s.parts(i).held.get(cells::Question.Holding, i)
+    return s.parts(i).held.get(s.asks.held, i)
 }
 
 pub fn (s: TypeStore).thread(i: u32) ThreadState in s {
-    return s.parts(i).thread.get(cells::Question.Sharing, i)
+    return s.parts(i).thread.get(s.asks.thread, i)
 }
 
 pub fn (s: TypeStore).at(t: checked::Type) ?TypeRow in s {
@@ -1895,7 +1909,7 @@ pub fn (s: mut TypeStore)->give_fields(i: u32) {
         s.blame = Blame{ src: d.src, at: d.name_start, .. }
     }
     let fields: List<Field> = s->subst_fields(
-        d.own_parts().fields.every(cells::Question.Fields, g),
+        d.own_parts().fields.every(s.asks.fields, g),
         d.args,
         to,
     )
@@ -1903,7 +1917,7 @@ pub fn (s: mut TypeStore)->give_fields(i: u32) {
     let variants: ?cells::Members<Variant>
     if written != null {
         var vs = List<Variant>.new()
-        for v in written.every(cells::Question.Variants, g) {
+        for v in written.every(s.asks.variants, g) {
             let vf: List<Field> = s->subst_fields(v.fields, d.args, to)
             vs->push(Variant{ name: v.name.clone(), fields: own vf, tuple: v.tuple })
         }

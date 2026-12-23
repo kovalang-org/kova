@@ -16,7 +16,16 @@ static _Noreturn void stop(const char *what) {
     abort();
 }
 
+static _Atomic int wanted = -1;
+
+bool kova_notes_wanted(void) {
+    int w = wanted;
+    if (w < 0) wanted = w = getenv("KOVA_INTERNAL_RECORD_READS") != NULL;
+    return w;
+}
+
 void kova_notes_record(bool on) {
+    if (on) wanted = 1;
     notes.on = on;
     notes.closed = notes.reading = notes.lost = false;
     notes.answers = 0;

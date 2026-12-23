@@ -4,6 +4,8 @@
 #include <stdint.h>
 
 // What a reader asked the tables (`cells.kova`). Each thread has a reader of its own.
+// Whether any thread records what it reads, asked before the first table is made.
+bool kova_notes_wanted(void);
 void kova_notes_record(bool on);
 void kova_notes_close(bool closed);
 void kova_notes_begin(void);
