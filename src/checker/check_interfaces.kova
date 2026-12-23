@@ -8,10 +8,25 @@ import kova_compiler::tables
 
 // Interface declarations and the obligations they put on a record's methods.
 
+// The functions written on each type, by the job that has one.
+struct Methods {
+    jobs: Map<String, usize>,
+}
+
+fn (m: Methods).of(owner: u32, short: String) ?usize {
+    cells::Question.Method.ask(u64(owner), short)
+    return m.jobs.get("${owner}:${short}")
+}
+
+// The one for a writable receiver, where a pair is written as one.
+fn (m: Methods).writable(owner: u32, short: String) ?usize {
+    return m.jobs.get("${owner}->${short}")
+}
+
 // Index the admitted, written methods, not the function's short name alone.
 // Body-less interface members are collected separately and cannot satisfy one
 // another. The job gives the method's source even in another file of the module.
-fn interface_method_index(jobs: []PackageJob, units: []tables::Unit) Map<String, usize> {
+fn interface_method_index(jobs: []PackageJob, units: []tables::Unit) Methods {
     var out = Map<String, usize>.new()
     for j, job in jobs {
         let c: ?tables::Callee = job.callee
@@ -36,21 +51,17 @@ fn interface_method_index(jobs: []PackageJob, units: []tables::Unit) Map<String,
             _ => {}
         }
     }
-    return out
+    return Methods{ jobs: own out }
 }
 
-fn method_for_mark(
-    methods: Map<String, usize>,
-    owner: u32,
-    want: tables::PublishedSignature,
-) ?usize {
+fn (methods: Methods).method_for_mark(owner: u32, want: tables::PublishedSignature) ?usize {
     if want.on_value && want.params.len() > 0 && want.params[0].writable {
-        let twin: ?usize = methods.get("${owner}->${want.short}")
+        let twin: ?usize = methods.writable(owner, want.short)
         if twin != null {
             return twin
         }
     }
-    return methods.get("${owner}:${want.short}")
+    return methods.of(owner, want.short)
 }
 
 fn check_package_interfaces(
@@ -294,7 +305,7 @@ fn package_conformance(
     initial: own tables::CheckedInterfaces,
 ) tables::CheckedInterfaces!tables::RowError {
     var out: tables::CheckedInterfaces = own initial
-    let methods: Map<String, usize> = interface_method_index(jobs, units)
+    let methods: Methods = interface_method_index(jobs, units)
     for j, a in at {
         let head: Head = Head.of(units, a.unit, a.index)
         let owner: u32 = first + u32(j)
@@ -332,7 +343,7 @@ fn package_conformance(
                     types->demand_signature_types(sig.callee.types)
                     try types.prefix_status()
                     let want: tables::PublishedSignature = sig.callee.conformance_shape()
-                    let found: ?usize = method_for_mark(methods, owner, want)
+                    let found: ?usize = methods.method_for_mark(owner, want)
                     let job: ?PackageJob
                     if found == null {
                         complete = false
@@ -388,7 +399,7 @@ fn package_conformance(
                     if slot.sig.on_value != on_value {
                         continue
                     }
-                    let found: ?usize = method_for_mark(methods, owner, slot.sig)
+                    let found: ?usize = methods.method_for_mark(owner, slot.sig)
                     if found != null && slot.reader_read {
                         marks.must_use->add(jobs[found].slot)
                         marks.reader_read->add(jobs[found].slot)
@@ -1080,6 +1091,7 @@ fn comparison_job(
     op: ast::Operator,
 ) ?usize {
     let t: checked::Type = checked::Type.of_named(owner)
+    cells::Question.OperatorsOf.ask(u64(owner), "")
     let k: ?usize = types.find_operator(operators, op, t, t)
     if k == null {
         return null
@@ -1100,7 +1112,7 @@ fn check_std_functions(
     declared: Declared,
     owner: u32,
     jobs: []PackageJob,
-    methods: Map<String, usize>,
+    methods: Methods,
     operators: []tables::DeclaredOperator,
     types: mut tables::TypeStore,
     fixed_by: mut Map<u32, String>,
@@ -1124,7 +1136,7 @@ fn check_std_functions(
         } else if tag == tables::ORD_TAG {
             found = comparison_job(jobs, operators, types, owner, ast::Operator.Lt)
         } else {
-            found = methods.get("${owner}:${short}")
+            found = methods.of(owner, short)
         }
         if (row.std_ifaces & tables::std_bit(tag)) == 0 {
             if found == null {
@@ -1313,13 +1325,13 @@ fn check_cleanups(
     owner: u32,
     row: tables::TypeRow,
     jobs: []PackageJob,
-    methods: Map<String, usize>,
+    methods: Methods,
     types: tables::TypeStore,
     fixed_by: mut Map<u32, String>,
     diags: mut diag::DiagnosticList,
 ) {
     let name: String = row.own_name()
-    let at: ?usize = methods.get("${owner}:cleanup")
+    let at: ?usize = methods.of(owner, "cleanup")
     if row.drops {
         let written: String = row.line_type(types)
         if at == null {
@@ -1376,7 +1388,7 @@ fn check_compiler_requirements(
     owner: u32,
     row: tables::TypeRow,
     jobs: []PackageJob,
-    methods: Map<String, usize>,
+    methods: Methods,
     types: tables::TypeStore,
     fixed_by: mut Map<u32, String>,
     diags: mut diag::DiagnosticList,
@@ -1396,7 +1408,7 @@ fn check_compiler_requirements(
     } else {
         path = null
     }
-    let clone_at: ?usize = methods.get("${owner}:clone")
+    let clone_at: ?usize = methods.of(owner, "clone")
     if clone_at == null {
         if path != null {
             let message = "`${name}` names `std::Clone` but writes no `clone`: the compiler can't copy a cleanup type from its fields"
@@ -1731,7 +1743,7 @@ fn (d: Declared).aliases_interface(
     types: mut tables::TypeStore,
 ) bool!tables::RowError {
     var k: u32 = i
-    for _ in 0..<types.len() {
+    for _ in 0..<types.sought_len(cells::seeks_present()) {
         if types->demand(k) == null {
             return tables::RowError.Malformed
         }
@@ -2191,7 +2203,7 @@ fn (d: mut Declared)->interface_named(
     if i == null {
         var near = tables::Nearest.of(p.text)
         types->demand_all()
-        for j in 0..<types.len() {
+        for j in 0..<types.sought_len(near.sought()) {
             if !types.holds(j) || types.row(j).iface == null {
                 continue
             }

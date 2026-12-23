@@ -6,6 +6,17 @@
 // What a reader asked the tables (`cells.kova`). Each thread has a reader of its own.
 // Whether any thread records what it reads, asked before the first table is made.
 bool kova_notes_wanted(void);
+// Notes who asks what from here on, the declarations too, or stops that: before any table is made.
+void kova_notes_slice(bool on);
+// A name that is looked for among all that are like it. A slice keeps those, each with a line's end: fills `out` with
+// them if they fit in `room`, and gives their length.
+void kova_notes_seek(const uint8_t *name, size_t len);
+size_t kova_notes_text(uint32_t number, size_t room, uint8_t *out);
+size_t kova_notes_sought(size_t room, uint8_t *out);
+// The same where nothing more than the slice has could be found.
+void kova_notes_seek_none(void);
+// Whether something was read then without a reader.
+bool kova_notes_unread(void);
 void kova_notes_record(bool on);
 void kova_notes_close(bool closed);
 void kova_notes_begin(void);
@@ -24,6 +35,7 @@ uint64_t kova_notes_turn_at(size_t i);
 uint32_t kova_notes_turn_part(size_t i);
 uint32_t kova_notes_turn_count(size_t i);
 bool kova_notes_turn_lost(size_t i);
+bool kova_notes_turn_said(size_t i);
 uint32_t kova_notes_turn_asked(size_t i);
 // Who has the turn now. False if nobody has.
 bool kova_notes_asker(uint32_t *part, uint64_t *at);
@@ -55,6 +67,11 @@ void kova_notes_write(const uint8_t *text, size_t len);
 // Whether the unit's code was made and all that its readers asked is known.
 bool kova_notes_unit_known(uint32_t kind, uint32_t number);
 void kova_notes_lost(void);
+void kova_notes_said(void);
+void kova_notes_watch(bool open);
+void kova_notes_speak(bool open);
+bool kova_notes_unheard(void);
+void kova_notes_withdrawn(void);
 void kova_notes_work(void);
 void kova_notes_row(uint32_t kind, uint64_t a);
 // About a key of two words.
@@ -66,6 +83,8 @@ uint64_t kova_notes_hash(const uint8_t *name, size_t len);
 // the next one begins, or for good once kept.
 size_t kova_notes_count(void);
 uint32_t kova_notes_asked(size_t i);
+// The reader is lost, and not for what it said.
+bool kova_notes_strayed(void);
 bool kova_notes_storable(void);
 // Keeps the last reader's notes. All that are kept are in one list; gives its length.
 size_t kova_notes_keep(void);

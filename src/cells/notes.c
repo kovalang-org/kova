@@ -34,6 +34,8 @@ static _Thread_local OWN_THREAD struct {
     uint32_t mine;
     // `declaring`: the declarations are being read, each by a reader of its own.
     bool on, closed, declaring, reading, lost;
+    // It has a message, maybe one that is dropped again, or a type of its own is: then that alone may be why it is lost.
+    bool excused;
     // The questions by number, and the readers' notes: what the last one asked is from `first` on.
     Question *questions;
     uint32_t known, questions_room;
@@ -51,13 +53,13 @@ static _Noreturn void stop(const char *what) {
 
 // Who reads for a declaration, or a part of one. It may do so in several turns, and inside another reader, whose
 // notes go on where they were. Its own go to `owned` when a turn ends.
-typedef struct { uint64_t at; uint32_t part, mine; size_t from; bool outer, lost; } Turn;
+typedef struct { uint64_t at; uint32_t part, mine; size_t from; bool outer, lost, said; } Turn;
 static _Thread_local struct {
     Turn *turns;
     uint32_t depth, room;
 } inside;
 // One turn that ended: `count` of `asked`, from where the turn before ends.
-typedef struct { uint64_t at; uint32_t part, count; bool lost; } Ended;
+typedef struct { uint64_t at; uint32_t part, count; bool lost, said; } Ended;
 static _Thread_local struct {
     uint32_t *asked;
     Ended *ended;
@@ -102,6 +104,23 @@ bool kova_notes_wanted(void) {
     return asked_for(&wanted, "KOVA_INTERNAL_RECORD_READS") || kova_notes_keeping();
 }
 
+// A slice of a program is checked: its notes say whether what it says is the program's. A read without a reader
+// doesn't stop it, but then nothing is known of who asked.
+static _Thread_local struct {
+    bool on, unread;
+    // One may begin before the one before it has ended.
+    int depth;
+    int wanted, declares;
+    uint8_t *sought;
+    size_t sought_len;
+    // The names in the questions, one after another, and by a question's number where its name is. Without one
+    // both are 0: a name is never empty.
+    uint8_t *names;
+    size_t names_len, names_room;
+    struct { size_t from, end; } *name_at;
+    size_t name_at_room;
+} slicing;
+
 // After each change to what `now` rests on.
 static void settle(void) { notes.now = notes.on && notes.reading ? notes.mine : NOBODY; }
 
@@ -120,6 +139,80 @@ void kova_notes_close(bool closed) {
     notes.closed = closed;
     settle();
 }
+
+void kova_notes_slice(bool on) {
+    slicing.depth += on ? 1 : -1;
+    if (!on && slicing.depth) return;
+    if (on && slicing.on) {
+        kova_notes_forget();
+    } else if (on) {
+        kova_notes_wanted();
+        slicing.wanted = wanted;
+        slicing.declares = asked_for(&declares, "KOVA_INTERNAL_RECORD_READS");
+        wanted = declares = 1;
+        kova_notes_forget();
+    } else {
+        wanted = slicing.wanted;
+        declares = slicing.declares;
+        if (!wanted) notes.on = notes.closed = notes.declaring = notes.reading = false;
+        settle();
+    }
+    slicing.on = on;
+    slicing.unread = false;
+    free(slicing.sought);
+    slicing.sought = NULL;
+    slicing.sought_len = 0;
+}
+
+void kova_notes_seek_none(void) {
+    if (!slicing.on) kova_notes_lost();
+}
+
+void kova_notes_seek(const uint8_t *name, size_t len) {
+    if (!slicing.on) return kova_notes_lost();
+    uint8_t *all = realloc(slicing.sought, slicing.sought_len + len + 1);
+    if (!all) stop("out of memory");
+    if (len) memcpy(all + slicing.sought_len, name, len);
+    all[slicing.sought_len + len] = '\n';
+    slicing.sought = all;
+    slicing.sought_len += len + 1;
+}
+
+static void keep_name(uint32_t number, const uint8_t *name, size_t len) {
+    if (slicing.names_len + len > slicing.names_room) {
+        size_t to = (slicing.names_len + len) * 2;
+        uint8_t *made = realloc(slicing.names, to);
+        if (!made) stop("out of memory");
+        slicing.names = made;
+        slicing.names_room = to;
+    }
+    if (number >= slicing.name_at_room) {
+        size_t to = (size_t)number * 2 + 1024;
+        void *made = realloc(slicing.name_at, to * sizeof *slicing.name_at);
+        if (!made) stop("out of memory");
+        slicing.name_at = made;
+        memset(slicing.name_at + slicing.name_at_room, 0, (to - slicing.name_at_room) * sizeof *slicing.name_at);
+        slicing.name_at_room = to;
+    }
+    if (len) memcpy(slicing.names + slicing.names_len, name, len);
+    slicing.name_at[number].from = slicing.names_len;
+    slicing.name_at[number].end = slicing.names_len += len;
+}
+
+// How long the name in a question of a slice is, 0 if it isn't known. Copied if there is room.
+size_t kova_notes_text(uint32_t number, size_t room, uint8_t *out) {
+    if (number >= slicing.name_at_room) return 0;
+    size_t from = slicing.name_at[number].from, len = slicing.name_at[number].end - from;
+    if (len && len <= room) memcpy(out, slicing.names + from, len);
+    return len;
+}
+
+size_t kova_notes_sought(size_t room, uint8_t *out) {
+    if (slicing.sought_len && slicing.sought_len <= room) memcpy(out, slicing.sought, slicing.sought_len);
+    return slicing.sought_len;
+}
+
+bool kova_notes_unread(void) { return slicing.unread; }
 
 void kova_notes_record_declarations(void) {
     kova_notes_record(true);
@@ -152,7 +245,7 @@ void kova_notes_begin(void) {
     if (++notes.readers == NOBODY) stop("too many readers");
     notes.mine = notes.readers;
     notes.reading = true;
-    notes.lost = false;
+    notes.lost = notes.excused = false;
     notes.count = notes.first;
     settle();
 }
@@ -274,13 +367,33 @@ void kova_notes_lost(void) {
     if (notes.reading) notes.lost = true;
 }
 
+// All that had a message is in a slice: there it is noted who speaks.
+void kova_notes_said(void) {
+    if (!slicing.on) notes.excused = true, kova_notes_lost();
+    else if (inside.depth) inside.turns[inside.depth - 1].said = true;
+}
+
+// Whether something is said by nobody that is known: no reader, and no pass that has said which it is.
+static _Thread_local bool watched;
+static _Thread_local uint32_t speaking;
+void kova_notes_watch(bool open) { watched = open && kova_notes_types_checked(); }
+void kova_notes_speak(bool open) { speaking += open ? 1 : -1u; }
+bool kova_notes_unheard(void) { return watched && !notes.reading && !speaking; }
+
+// By such a number no question asks, but for that of a type itself.
+void kova_notes_withdrawn(void) {
+    if (!slicing.on) notes.excused = true, kova_notes_lost();
+}
+
 void kova_notes_work(void) {
     if (notes.closed) stop("a row is worked on after the declarations are closed");
 }
 
 // A read while nothing is to be noted, or none is recorded at all.
 static void __attribute__((noinline)) unread(void) {
-    if (notes.on && (notes.closed || notes.declaring) && !notes.reading) stop("a read with no reader");
+    if (!notes.on || !(notes.closed || notes.declaring) || notes.reading) return;
+    if (!slicing.on) stop("a read with no reader");
+    slicing.unread = true;
 }
 
 static uint32_t numbered(uint64_t kind, uint64_t a, uint64_t b) {
@@ -413,7 +526,9 @@ uint64_t kova_notes_hash(const uint8_t *name, size_t len) {
 void kova_notes_name(uint32_t kind, uint64_t a, const uint8_t *name, size_t len) {
     if (notes.now == NOBODY) return unread();
     if (kind >= QUESTIONS) stop("more kinds of questions than there is room for");
+    uint32_t had = notes.known;
     note(kind, a, kova_notes_hash(name, len));
+    if ((slicing.on || kova_notes_types_checked()) && notes.known != had) keep_name(had, name, len);
 }
 
 void kova_notes_pair(uint32_t kind, uint64_t a, uint64_t b) {
@@ -442,7 +557,7 @@ static void end_turn(void) {
         stop("out of memory");
     if (count) memcpy(owned.asked + owned.count, notes.asked + t.from, count * sizeof *owned.asked);
     owned.count += count;
-    owned.ended[owned.turns++] = (Ended){.at = t.at, .part = t.part, .count = count, .lost = notes.lost};
+    owned.ended[owned.turns++] = (Ended){.at = t.at, .part = t.part, .count = count, .lost = notes.lost, .said = t.said};
     notes.count = t.from;
     notes.reading = t.outer;
     notes.lost = t.lost;
@@ -463,6 +578,7 @@ uint64_t kova_notes_turn_at(size_t i) { return owned.ended[i].at; }
 uint32_t kova_notes_turn_part(size_t i) { return owned.ended[i].part; }
 uint32_t kova_notes_turn_count(size_t i) { return owned.ended[i].count; }
 bool kova_notes_turn_lost(size_t i) { return owned.ended[i].lost; }
+bool kova_notes_turn_said(size_t i) { return owned.ended[i].said; }
 uint32_t kova_notes_turn_asked(size_t i) { return owned.asked[i]; }
 
 bool kova_notes_asker(uint32_t *part, uint64_t *at) {
@@ -508,6 +624,12 @@ void kova_notes_forget(void) {
     free(owned.asked);
     free(owned.ended);
     memset(&owned, 0, sizeof owned);
+    free(slicing.names);
+    free(slicing.name_at);
+    slicing.names = NULL;
+    slicing.name_at = NULL;
+    slicing.names_len = slicing.names_room = slicing.name_at_room = 0;
 }
 
 bool kova_notes_storable(void) { return !notes.lost; }
+bool kova_notes_strayed(void) { return notes.lost && !notes.excused; }

@@ -8,7 +8,9 @@ import kova_compiler::checked
 import kova_compiler::image
 
 // What a check can learn of a type without the name of a member of it. A later check compares each of
-// them, so one that is new here is compared from then on.
+// them, so one that is new here is compared from then on. Most are asked by their name (`Question.Fact`).
+// `Kind` and `Interfaces` are what a row says without its members (`Question.TypeRow`), `ValueFunction`
+// and `Empty` stand for the questions of the function and of the layout.
 pub enum TypeFact {
     Kind,
     // Whether a value is plain data, or that can't be told.
@@ -44,6 +46,10 @@ pub enum TypeFact {
     NamesAlone,
     // All that it holds can be shown.
     Shown,
+    // Each of its fields is a number or a truth value.
+    Scalars,
+    // An enum with a variant.
+    Varies,
 }
 
 // Each at the place of its tag.
@@ -69,6 +75,8 @@ pub const FACTS: [_]TypeFact = [
     TypeFact.KeepsC,
     TypeFact.NamesAlone,
     TypeFact.Shown,
+    TypeFact.Scalars,
+    TypeFact.Varies,
 ]
 
 pub fn (f: TypeFact).tag() u64 {
@@ -94,6 +102,8 @@ pub fn (f: TypeFact).tag() u64 {
         TypeFact.KeepsC => return 18
         TypeFact.NamesAlone => return 19
         TypeFact.Shown => return 20
+        TypeFact.Scalars => return 21
+        TypeFact.Varies => return 22
     }
 }
 
@@ -106,7 +116,7 @@ pub fn cleanup_fact(items: bool) TypeFact {
 }
 
 // Of a nature: that the facts can't be told, and it is of all that the type holds.
-const HIDES: u64 = 1
+pub const HIDES: u64 = 1
 
 pub fn size_class(bytes: u64) u32 {
     if bytes == 0 {
@@ -177,12 +187,25 @@ pub fn (s: TypeStore).program_types(declaring: cells::Declarations) List<u32> {
     let first: u32 = s.frozen_len()
     for k, r in s.rows.all(declaring) {
         let row: u32 = first + u32(k)
-        if !r.is_decl(row) || r.is_shape() || r.alias != null {
+        // What is of C has no declaration, though it may name the file that writes an `export fn`.
+        if !r.is_decl(row) || r.is_shape() || r.alias != null || r.c_record != null {
             continue
         }
         match r.src {
             SourceRef.File => out->push(row)
             _ => {}
+        }
+    }
+    return out
+}
+
+// The rows of the program's aliases, whose types `alias_target` has.
+pub fn (s: TypeStore).program_aliases(declaring: cells::Declarations) List<u32> {
+    var out = List<u32>.new()
+    let first: u32 = s.frozen_len()
+    for k, r in s.rows.all(declaring) {
+        if r.alias != null && r.is_decl(first + u32(k)) {
+            out->push(first + u32(k))
         }
     }
     return out
@@ -236,7 +259,7 @@ pub fn (s: TypeStore).nature(i: u32, size: u64, n: mut Natures) u64 {
 fn (s: TypeStore).fact(i: u32, kind: TypeFact, size: u64, n: mut Natures) u64 {
     let t: checked::Type = checked::Type.of_named(i)
     match kind {
-        TypeFact.Kind => return yes_or_no(s.row(i).is_enum())
+        TypeFact.Kind => return s.row(i).said()
         TypeFact.Plain => return s.plain_at(t, mut n.plain).tag()
         TypeFact.Cleanup => return yes_or_no(s.is_within(i, IN_CLEANUP, mut n))
         TypeFact.ItemsCleanup => return yes_or_no(s.is_within(i, IN_ITEMS_CLEANUP, mut n))
@@ -260,6 +283,8 @@ fn (s: TypeStore).fact(i: u32, kind: TypeFact, size: u64, n: mut Natures) u64 {
         TypeFact.KeepsC => return yes_or_no(s.keeps_c(i))
         TypeFact.NamesAlone => return yes_or_no(s.names_alone(i))
         TypeFact.Shown => return yes_or_no(!s.is_within(i, NOT_SHOWN, mut n))
+        TypeFact.Scalars => return yes_or_no(s.holds_scalars(i))
+        TypeFact.Varies => return yes_or_no(s.varies(i))
     }
 }
 
@@ -289,7 +314,8 @@ fn (s: TypeStore).view_depth(t: checked::Type) u32 {
     return depth + 1
 }
 
-// Of each guard, the module that sees its fields, or that it has none. In any order.
+// Of each guard, the module that sees its fields, or that it has none. In any order, but `t` itself
+// apart: a value that is no guard may be dropped where one is made, whatever guards it holds.
 fn (s: TypeStore).guards_seen(t: checked::Type, met: mut Met) u64 {
     met->next_turn()
     var all: u64 = 0
@@ -302,8 +328,16 @@ fn (s: TypeStore).guards_seen(t: checked::Type, met: mut Met) u64 {
     }
     if all == 0 {
         met->clear_turn()
+        return 0
     }
-    return all
+    let i: ?u32 = t.base().named_index()
+    if i == null {
+        return all
+    }
+    match s.guard_of(i) {
+        Guard.No => return all
+        _ => return image::wyhash(all, "")
+    }
 }
 
 // What is declared of all that type `i` holds, at any depth, in any order. Each type is hashed once,
@@ -387,6 +421,106 @@ fn (s: TypeStore).type_said(t: checked::Type, so_far: u64) u64 {
         return image::wyhash(depth, "unread")
     }
     return image::wyhash(depth, s.row(i).name)
+}
+
+// All that a row says without the members, whose own facts are apart. It builds a whole row, so that one
+// with a new field doesn't compile until it is said here whether a body can learn of an edit by it.
+fn (r: TypeRow).said() u64 {
+    var said = RowSaid{ .. }
+    said->flag(r.is_enum())
+    let row = TypeRow{
+        // Of another name or module it is another type.
+        name: "",
+        declared_name: null,
+        src: r.src,
+        public: said->flag(r.public),
+        exported: said->flag(r.exported),
+        c_record: said->maybe(r.c_record),
+        // What C declares no edit of a declaration makes another.
+        identity_header: null,
+        alias: said->maybe(r.alias),
+        // Where it is written says nothing of it.
+        name_start: cells::NOWHERE,
+        decl_start: cells::NOWHERE,
+        line: cells::NOWHERE,
+        in_test_file: said->flag(r.in_test_file),
+        // The members.
+        parts: null,
+        is_error: said->flag(r.is_error),
+        param: said->flag(r.param),
+        // Of an instance.
+        generic: null,
+        args: List<checked::Type>.new(),
+        open: said->flag(r.open),
+        // How far this check has worked it out.
+        pending: false,
+        settled: false,
+        iface: said->maybe(r.iface),
+        direct_parents: said->count(r.direct_parents),
+        // Of a parameter, or as its head says.
+        constraints: List<u32>.new(),
+        inherited_constraints: said->count(r.inherited_constraints),
+        constraint_error: said->flag(r.constraint_error),
+        // `interfaces_hash` has them, and how they are written is what its head says.
+        implemented: List<u32>.new(),
+        implements_at: List<Path>.new(),
+        written_implements: List<Path>.new(),
+        written_conditions: List<WrittenCondition>.new(),
+        std_ifaces: said->small(r.std_ifaces),
+        numeric: said->small(r.numeric),
+        lanes: said->small(r.lanes ?? 0),
+        // Where it is written.
+        std_at: NO_PLACES,
+        pointer: said->flag(r.pointer),
+        // Of a shape.
+        func: null,
+        array: said->long(r.array ?? 0),
+        // Who came first.
+        made_by: null,
+        drops: said->flag(r.drops),
+        used_up: said->maybe(r.used_up),
+        wire: said->maybe(r.wire),
+        marks_whole: said->flag(r.marks_whole),
+        own_eq: said->flag(r.own_eq),
+        own_hash: said->flag(r.own_hash),
+        // As with `implemented`.
+        conditions: List<Condition>.new(),
+        condition_errors: List<Target>.new(),
+    }
+    // It is only there to have all fields.
+    if row.param != r.param {
+        panic("a row said wrong")
+    }
+    return said.all
+}
+
+struct RowSaid {
+    all: u64 = 0,
+}
+
+fn (s: mut RowSaid)->long(v: u64) u64 {
+    s.all = image::wyhash(s.all ^ v, "")
+    return v
+}
+
+fn (s: mut RowSaid)->flag(v: bool) bool {
+    s->long(u64(u32(v)))
+    return v
+}
+
+fn (s: mut RowSaid)->small(v: u8) u8 {
+    s->long(u64(v))
+    return v
+}
+
+fn (s: mut RowSaid)->count(v: u32) u32 {
+    s->long(u64(v))
+    return v
+}
+
+fn (s: mut RowSaid)->maybe(v: ?ObjectRef) ?ObjectRef {
+    s->flag(v != null)
+    return v
 }
 
 // In any order: a declaration's line may name them in another.
@@ -473,6 +607,12 @@ pub fn (s: TypeStore).held_declarations(i: u32, out: mut List<u32>) {
             s.held_by(f.type, !f.is_indirect, mut out)
         }
     }
+}
+
+// The declarations that a value of type `i` is made of by how the type is written: a `?List<T>` has
+// those of `List` and `T`.
+pub fn (s: TypeStore).written_declarations(i: u32, out: mut List<u32>) {
+    s.held_by(checked::Type.of_named(i), false, mut out)
 }
 
 fn (s: TypeStore).held_by(t: checked::Type, in_place: bool, out: mut List<u32>) {
