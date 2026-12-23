@@ -71,7 +71,7 @@ def install(compiler, target):
     support = target / 'kova-runtime'
     original = compiler.parent / support.name
     if original.is_dir():
-        shutil.copytree(original, support, ignore=shutil.ignore_patterns(*SIDECARS))
+        shutil.copytree(original, support, ignore=shutil.ignore_patterns('std-prefix.image', 'std-*.pack'))
     return exe
 
 

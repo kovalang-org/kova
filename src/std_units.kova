@@ -2,7 +2,7 @@
 //! beside the compiler is the host's, of the std text the compiler carries,
 //! with no module naming its own lines; a library it doesn't cover (another
 //! target, `--std`, `--internals`) is produced instead. The packs serve a
-//! development build or run of a host program. A published install is whole:
+//! build or run of a host program. A published install is whole:
 //! a missing or stale image or pack that a command needs ends it. A
 //! development install, whose files may be stale, falls back to checking and
 //! emitting from source, without a word.
@@ -110,7 +110,9 @@ pub struct PackRoute {
     // `build`, whose image is written: it needs only the written form.
     pub written: bool,
     pub release: bool,
-    // A command that only inspects (`--emit`, a dump) builds no image.
+    // The build keeps its run-time checks, as the packs' code does.
+    pub checks: bool,
+    // A command that inspects or changes how bodies are compiled has to compile std's too.
     pub inspect: bool,
     // The plain runtime: no sanitizer, no checking heap.
     pub plain_runtime: bool,
@@ -120,10 +122,24 @@ pub struct PackRoute {
     pub host: target::Target,
 }
 
-// The packs `route` reads from `dir` (the install's `kova-runtime`), each
-// opened only when whole and current. A build of a written image opens the
-// written pack alone; anything else that runs needs both forms
-// (`InstalledPacks.usable`).
+// The packs `route` links from. In development a build of a written image
+// needs the written one alone; a run or a test, which may turn out to need
+// its own executable, needs both forms.
+fn (route: PackRoute).forms() List<std_assets::PackForm> {
+    if route.release {
+        return List<std_assets::PackForm>.from([std_assets::PackForm.Release])
+    }
+    if route.written {
+        return List<std_assets::PackForm>.from([std_assets::PackForm.Written])
+    }
+    return List<std_assets::PackForm>.from([
+        std_assets::PackForm.Written,
+        std_assets::PackForm.Hosted,
+    ])
+}
+
+// Those packs, opened in `dir` (the install's `kova-runtime`) only when each
+// is whole and current.
 fn (route: PackRoute).installed_packs(
     dir: String,
     stamps: std_assets::PackStamps,
@@ -132,19 +148,13 @@ fn (route: PackRoute).installed_packs(
 ) std_assets::InstalledPacks {
     let packs: std_assets::InstalledPacks = std_assets::InstalledPacks.open(
         dir,
-        route.written,
+        route.forms(),
         stamps,
         modules,
         io,
     )
-    if !packs.usable(route.written) {
-        let form: std_assets::PackForm
-        if packs.written == null {
-            form = std_assets::PackForm.Written
-        } else {
-            form = std_assets::PackForm.Hosted
-        }
-        std_assets::reject_damaged(dir, form.file(), io)
+    if packs.missing != null {
+        std_assets::reject_damaged(dir, packs.missing.file(), io)
     }
     return packs
 }
@@ -154,7 +164,7 @@ fn (route: PackRoute).allows_packs(io: std::Io) bool {
         !route.check
         && env::get("KOVA_INTERNAL_NO_STD_PACK", io) == null
         && !route.inspect
-        && !route.release
+        && route.checks
         && route.plain_runtime
         && !route.replaced
         && !route.internals

@@ -237,7 +237,8 @@ def install_darwin(prefix, binary, builder):
 def write_std(binary, directory, env):
     for name, *args in [('std-prefix.image', '--internal-std-prefix-image'),
                         ('std-written.pack', '--internal-std-pack', 'written'),
-                        ('std-hosted.pack', '--internal-std-pack', 'hosted')]:
+                        ('std-hosted.pack', '--internal-std-pack', 'hosted'),
+                        ('std-release.pack', '--internal-std-pack', 'release')]:
         product = directory / name
         subprocess.run([binary, *args, product], env=env, check=True)
         if not product.is_file() or not product.stat().st_size:

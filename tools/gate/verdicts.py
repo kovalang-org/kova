@@ -356,20 +356,26 @@ def unittest(lines):
 
 
 def pack_diff(lines, rows, summary):
-    """Each passing case compared every command. A silent fallback for either form is red."""
+    """Each passing case compared every command. A silent fallback for a form or for release is red."""
     compared = Counter()
-    hosted = written = 0
+    hosted = written = functions = 0
     for line in lines:
         if m := re.fullmatch(r'std pack matched: (\S+) (\w+) hosted=(\d+) written=(\d+)', line.rstrip()):
             compared[m[1], m[2]] += 1
             hosted += int(m[3])
             written += int(m[4])
+        elif m := re.fullmatch(r'std pack matched: (\S+) (release) functions=(\d+)', line.rstrip()):
+            compared[m[1], m[2]] += 1
+            functions += int(m[3])
     wanted = Counter((name, cmd) for name, row in rows.items() if row.get('status') == 'pass'
-                     for cmd in ('build', 'run', 'test'))
-    summary.append(f'std pack diff: {len(compared)} commands, {hosted} hosted and {written} written fragments matched')
+                     for cmd in ('build', 'run', 'test', 'release'))
+    summary.append(f'std pack diff: {len(compared)} commands, {hosted} hosted and {written} written fragments matched, '
+                   f'{functions} release functions told alike')
     failures = []
     if compared != wanted:
         failures.append(f'std pack diff: missing {wanted - compared}, unexpected {compared - wanted}')
     if not hosted or not written:
         failures.append('std pack diff: expected hits in both image forms')
+    if not functions:
+        failures.append('std pack diff: expected release builds to link functions')
     return failures

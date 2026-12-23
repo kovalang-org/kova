@@ -108,15 +108,18 @@ class Verdicts(unittest.TestCase):
         target.write_text('test "same title" {}\n' * 2)
         self.assertTrue(verdicts.unit_selection(source, rows + rows[1:], files))
 
-    def test_pack_diff_requires_both_forms_and_each_passing_cases_three_commands(self):
+    def test_pack_diff_requires_both_forms_release_and_each_passing_cases_four_commands(self):
         rows = {'hello': {'status': 'pass'}, 'other': {'status': 'not-run'}}
         build = 'std pack matched: hello build hosted=0 written=12'
         run = 'std pack matched: hello run hosted=12 written=0'
         test = 'std pack matched: hello test hosted=27 written=0'
+        release = 'std pack matched: hello release functions=3'
         summary = []
-        self.assertEqual(verdicts.pack_diff([build, run, test], rows, summary), [])
-        self.assertEqual(summary, ['std pack diff: 3 commands, 39 hosted and 12 written fragments matched'])
-        for bad in ([], [build, run], [build, run, test, run], [build.replace('12', '0'), run, test]):
+        self.assertEqual(verdicts.pack_diff([build, run, test, release], rows, summary), [])
+        self.assertEqual(summary, ['std pack diff: 4 commands, 39 hosted and 12 written fragments matched, '
+                                   '3 release functions told alike'])
+        for bad in ([], [build, run, test], [build, run, test, release, run],
+                    [build.replace('12', '0'), run, test, release], [build, run, test, release.replace('3', '0')]):
             self.assertTrue(verdicts.pack_diff(bad, rows, []))
 
     def test_qualification_requires_all_individual_check_verdicts(self):
@@ -474,10 +477,10 @@ class Receipts(unittest.TestCase):
                 self.assertEqual(kova_check(g, paths), ok)
 
     def test_pack_execution_rejects_source_fallback_even_if_hello_passes(self):
-        for hosted, written in [(0, 12), (27, 0)]:
+        for hosted, written, release in [(0, 12, 5), (27, 0, 5), (27, 12, 0)]:
             g = self.driver()
             steps = [Step('std-pack', 'verify', 0, 1, 1, []), *(Step('std-pack', cmd, 0, 1, 1, [f'std pack: {form} linked={hits}/38 std operator graphs=0'])
-                     for cmd, form, hits in [('test', 'hosted', hosted), ('build', 'written', written)])]
+                     for cmd, form, hits in [('test', 'hosted', hosted), ('build', 'written', written), ('release', 'written', release)])]
             with patch.object(g, 'run', side_effect=steps):
                 self.assertFalse(pack_cases(g, {'hello'}, 'std-pack'))
             self.assertIn('expected one verdict', g.verdicts['std-pack'][1][0])
@@ -489,7 +492,7 @@ class Receipts(unittest.TestCase):
         (g.artifacts / 'std-pack').mkdir()
         return g
 
-    def test_candidate_pack_requires_both_forms_and_the_ordered_case_actions(self):
+    def test_candidate_pack_requires_every_pack_and_the_ordered_case_actions(self):
         case = self.root / 'example'
         case.mkdir()
         (case / 'expected.txt').write_text('exit: 0\n')
@@ -501,10 +504,11 @@ class Receipts(unittest.TestCase):
                 lines = []
                 if label == 'verify':
                     self.assertEqual(argv, [g.candidate, '--internal-verify-std-packs', g.candidate.with_name('kova-runtime')])
-                elif label in ('test', 'build'):
-                    self.assertEqual(argv, [g.candidate, label, '--no-cache', '.'])
+                elif label in ('test', 'build', 'release'):
+                    words = ['build', '--release'] if label == 'release' else [label]
+                    self.assertEqual(argv, [g.candidate, *words, '--no-cache', '.'])
                     self.assertEqual(kw['env'], dict(KOVA_TEST_FRESH='1', KOVA_INTERNAL_STD_PACK_STATS='1'))
-                    lines = [hosted] if label == 'test' else {
+                    lines = [hosted] if label == 'test' else [written] if label == 'release' else {
                         'wrong-form': [hosted], 'extra': [written, hosted], 'missing-graphs': [written.split(' std')[0]],
                         'impossible': [written.replace('1/4', '5/4')]}.get(fault, [written])
                 else:
@@ -523,7 +527,7 @@ class Receipts(unittest.TestCase):
 
             with self.subTest(fault=fault), patch.object(g, 'run', side_effect=run) as invoke:
                 self.assertEqual(pack_cases(g, {'example': case}, 'std-pack'), fault is None, g.verdicts)
-                self.assertEqual(invoke.call_count, 1 if fault == 'verify' else 4 if fault in ('missing', 'reordered', None) else 3)
+                self.assertEqual(invoke.call_count, 1 if fault == 'verify' else 5 if fault in ('missing', 'reordered', None) else 3)
 
     def test_arm_pack_pass_preserves_written_target_and_ratchet(self):
         from batch import std_case_pass
@@ -569,9 +573,10 @@ class Receipts(unittest.TestCase):
         folder.mkdir()
         (folder / 'run.log').write_text(''.join(
             f'std pack matched: hello {cmd} hosted={hosted} written={written}\n'
-            for cmd, hosted, written in [('build', 0, 12), ('run', 12, 0), ('test', 27, 0)]))
+            for cmd, hosted, written in [('build', 0, 12), ('run', 12, 0), ('test', 27, 0)])
+            + 'std pack matched: hello release functions=3\n')
         cost = dict(cpu_us=1, wall_us=1)
-        actions = [dict(kind='build', variant=cmd, cost=cost) for cmd in ('build', 'run', 'test') for _ in range(3)]
+        actions = [dict(kind='build', variant=cmd, cost=cost) for cmd in ('build', 'run', 'test', 'release') for _ in range(3)]
         (folder / 'cases.jsonl').write_text(''.join(
             json.dumps({'case': name, 'class': 'eligible', 'status': status, 'timing': dict(cost, actions=ran)}) + '\n'
             for name, status, ran in [('hello', 'pass', actions), ('other', 'not-run', [])]))

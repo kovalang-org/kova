@@ -38,6 +38,8 @@ pub struct NativeSettings {
     pub hoist_invariants: bool = false,
     pub optimise: ?core::Config = null,
     pub out_of_line: ?opt::OutOfLine = null,
+    // List what callers are told of each function (`NativeProbe.facts`).
+    pub note_facts: bool = false,
     // Write a development image's code as `stored_code` does, and link what is read back.
     pub stored_code: bool = false,
 }
@@ -140,6 +142,13 @@ struct ImageBuild {
     release_entries: u32 = 0,
     producers: Set<u32> = Set<u32>.new(),
     no_splice: Set<u32> = Set<u32>.new(),
+    // Whether the pack has a definition the image asked for.
+    uses_pack: bool = false,
+    note_facts: bool = false,
+    // Per function, a line of what its callers are compiled from; and what the image needs.
+    facts: List<String> = List<String>.new(),
+    // What a release pack in the making offers, by name, and what callers learn of each.
+    offered: Map<String, opt::Access> = Map<String, opt::Access>.new(),
 }
 
 pub fn NativePipeline.new() NativePipeline {
@@ -472,22 +481,49 @@ fn (b: NativeBackend).operator_hash(row: u32) u64 {
     return image::spelling_hash(b.bindings.text_of(name.spelling))
 }
 
-// Every body is emitted: add the constants they read, and order a development image, whose
-// first `roots` fragments are its own. A pack in the making has no root.
+// Every body is emitted: add the constants they read, and what is linked from `pack`. A
+// development image, whose first `roots` fragments are its own, is put in order; release code
+// stays in its optimiser's. A pack in the making has no root, but a release one holds only what
+// the functions it offers reach.
 fn (result: mut ImageBuild)->finish(
     settings: NativeSettings,
     roots: usize,
     pack: ?std_assets::Pack,
 ) !NativeFault {
     result.pool.fragments(mut result.out)
-    if settings.plan.release || settings.plan.building_pack != null {
-        return
+    let made: []image::Fragment = result.out.rows.fragments()
+    var from = List<u32>.new()
+    if settings.plan.building_pack != null {
+        if !settings.plan.release {
+            return
+        }
+        for i, f in made {
+            let name: ?image::Name = link::symbol_name_of(result.out.rows.symbols(f)[0])
+            if (
+                name != null
+                && String.over(result.out.bytes(name.scope)) == "kova"
+                && result.offered.contains(String.over(result.out.bytes(name.spelling)))
+            ) {
+                from->push(u32(i))
+            }
+        }
+    } else if settings.plan.release {
+        if !result.uses_pack {
+            return
+        }
+        for i in 0..<made.len() {
+            from->push(u32(i))
+        }
+    } else {
+        for i in 0..<roots {
+            from->push(u32(i))
+        }
     }
-    let ordered: !image::WireError = order_image(mut result.out, roots, pack)
+    let ordered: !image::WireError = order_image(mut result.out, from, pack)
     if ordered.error != null {
         return NativeFault.PackWire{ fault: ordered.error }
     }
-    if settings.stored_code {
+    if settings.stored_code && !settings.plan.release && settings.plan.building_pack == null {
         let again: image::Packet<image::Image>!image::WireError = stored_code::read_back(result.out)
         if again.error != null {
             return NativeFault.PackWire{ fault: again.error }

@@ -26,7 +26,7 @@ import written_cases
 
 
 BUILD_ONLY = {b'c-header', b'c-source', b'c-lib', b'c-link', b'c-left-out', b'c-disagree', b'c-name'}
-PACK_COMMANDS = ('build', 'run', 'test')
+PACK_COMMANDS = {'build': ('build',), 'run': ('run',), 'test': ('test',), 'release': ('test', '--release')}
 PACK_PASSES = ('prime', 'source', 'pack')
 
 
@@ -67,7 +67,37 @@ def inputs(case):
 def fragments(path):
     lines = path.read_bytes().split(b'\n')
     path.unlink()  # Each invocation must supply its own results, even on a diagnostic.
-    return [line for line in lines if line.startswith(b'frag\t')]
+    return [line for line in lines if line.startswith((b'frag\t', b'facts\t'))]
+
+
+def same_facts(source, installed):
+    """How many functions a release build took from its pack. The code differs from the source build's, but what callers
+    are compiled from may not: the convention and all the optimiser knows of the body. A fact the pack doesn't carry,
+    or loses, is a pass that no longer sees through calls into std, which no output shows."""
+    facts, packed = ({}, {}), set()
+    for told, rows in zip(facts, (source, installed)):
+        for row in rows:
+            kind, form, name, *rest = row.split(b'\t')
+            if kind == b'facts':
+                told[name] = rest
+            elif rest[0].startswith(b'pack:'):
+                if rows is source:
+                    raise ValueError(f'the build from source took {name!r} from a pack')
+                packed.add(name)
+    linked = packed & facts[1].keys()  # What the program calls; the rest only packed code does.
+    # An `image` row, one an image, is what the image needs at its start, as the hash seed: a packed function's record
+    # stands for its body there too.
+    images = {name for told in facts for name in told if re.fullmatch(rb'(\d+:)?image', name)}
+    for name in sorted(linked | images):
+        if facts[0].get(name) != facts[1].get(name):
+            raise ValueError(f'what callers of {name!r} are told\nsource: {facts[0].get(name)}\npack:   {facts[1].get(name)}')
+    # A `record` row is what the pack holds of a function linked from it, called by the program or by packed code alone.
+    records = [name for name in facts[1] if re.match(rb'(\d+:)?record\|', name)]
+    for name in records:
+        told = facts[0].get(name.replace(b'record|', b'kova|', 1))
+        if not told or told[-1:] != facts[1][name]:
+            raise ValueError(f'the pack\'s {name!r}\nsource: {told}\npack:   {facts[1][name]}')
+    return len(records)
 
 
 def pack_hits(source, installed):
@@ -94,16 +124,16 @@ def pack_hits(source, installed):
 
 
 def compare_packs(job):
-    """Each command's fragments with the installed std packs against those compiled from source; the receipts of
-    what matched go to `job.notes`."""
+    """Each development command's fragments with the installed std packs against those compiled from source, and what a
+    release build knows of the functions it links; the receipts of what matched go to `job.notes`."""
     # STD_PACK_DIFF puts the image's number before each symbol: a package's programs each have a `main`.
     env = job.env | dict(KOVA_CACHE='0', KOVA_INTERNAL_RESULT_HASHES='.fragment-results',
                          KOVA_INTERNAL_RESULT_HASHES_ONLY='1', KOVA_INTERNAL_STD_PACK_DIFF='1')
-    for command in PACK_COMMANDS:
+    for command, words in PACK_COMMANDS.items():
         for phase in PACK_PASSES:
             settings = env if phase == 'pack' else env | {'KOVA_INTERNAL_NO_STD_PACK': '1'}
             with job.action('build', command):
-                result = case_program.command([job.kova, command, job.target], job.copy, settings)
+                result = case_program.command([job.kova, *words, job.target], job.copy, settings)
                 code, out, err = result
                 if code not in (0, 1):
                     return f'{phase} {command}: exit {code}\n{(out + err).decode(errors="replace")}'
@@ -112,9 +142,13 @@ def compare_packs(job):
                     if phase == 'source':
                         source, source_rows = result, rows
                     elif phase == 'pack':
-                        hits = pack_hits(source_rows, rows)
                         if result != source:
                             return f'pack {command} differs from source: {result!r} != {source!r}'
+                        if command == 'release':
+                            job.notes.append(f'std pack matched: {job.case.name} release '
+                                             f'functions={same_facts(source_rows, rows)}')
+                            continue
+                        hits = pack_hits(source_rows, rows)
                         job.notes.append(f'std pack matched: {job.case.name} {command} '
                                        f'hosted={hits["hosted"]} written={hits["written"]}')
                 except (OSError, ValueError, KeyError) as exc:

@@ -10,7 +10,10 @@ import kova_compiler::c_table
 import kova_compiler::cells
 import kova_compiler::checked
 import kova_compiler::core
+import kova_compiler::host
 import kova_compiler::image
+import kova_compiler::link
+import kova_compiler::opt
 import kova_compiler::std_assets
 
 pub struct NativeProbe {
@@ -20,6 +23,9 @@ pub struct NativeProbe {
     link_gap: ?String,
     checked_heap: bool,
     release: bool,
+    facts: List<String>,
+    // What a release pack in the making offers.
+    offered: Map<String, opt::Access>,
 }
 
 pub struct NativeHole {
@@ -91,9 +97,6 @@ fn (w: mut NativePipeline)->probe_image(
     if plan.transport && !plan.release {
         return native_unhandled("core/build:fragments: development lane transport")
     }
-    if written != null && plan.release {
-        return native_unhandled("core/build:fragments: release with a std pack")
-    }
     if written != null && settings.checked_heap {
         return native_unhandled("core/build:fragments: checked heap with a std pack")
     }
@@ -123,7 +126,7 @@ fn (w: mut NativePipeline)->probe_image(
     // Only the scanned plan knows whether the program needs its own executable.
     let pack: ?std_assets::Pack
     w.hosted = can_host && !reads_own_file(w.plan, m)
-    if w.hosted {
+    if w.hosted && !plan.release {
         pack = hosted
     } else {
         pack = written
@@ -159,6 +162,9 @@ fn (w: mut NativePipeline)->probe_image(
         mem::swap(mut out.demand.recorder, mut w.recorder)
     }
     out->begin_release(w.plan, m, w.native.bindings, settings.out_of_line)
+    if pack != null && plan.release {
+        out->read_facts(w.plan, m, pack)
+    }
     var holes = List<NativeHole>.new()
     if plan.library || plan.building_pack != null {
         w.native->bind_witnesses(w.plan)
@@ -236,13 +242,29 @@ fn (w: mut NativePipeline)->probe_image(
         return unmade
     }
     if out.optimise == null || holes.len() == 0 {
+        out.note_facts = settings.note_facts
         var bodies = ReleaseBodies.new()
         try w.native->finish_release(w.plan, mut bodies, mut out)
+        if settings.note_facts && plan.release {
+            let entry: Entry
+            if tests {
+                entry = Entry.Tests
+            } else {
+                entry = Entry.Program
+            }
+            let backend: host::IoBackend = Eligibility.of(m, entry, true).runtime_backend()
+            out.facts->push(
+                "image\tseed=${needs_hash_seed(w.plan, m)} own_file=${reads_own_file(w.plan, m)} io=${backend}",
+            )
+        }
         try w.native->emit_cleanups(w.plan, m, targets, cleanup, pack, mut bodies, mut out)
         try w->compile_called_operators(m, settings, targets, pack, mut out)
         if w.native.ir == null {
             out->order_bodies(mut bodies)
             try out->finish(settings, roots, pack)
+            if settings.note_facts && plan.release && pack != null {
+                out->note_records(pack)
+            }
         }
     }
     let link_gap: ?String
@@ -266,6 +288,8 @@ fn (w: mut NativePipeline)->probe_image(
         link_gap: own link_gap,
         checked_heap: settings.checked_heap,
         release: settings.plan.release,
+        facts: own out.facts,
+        offered: own out.offered,
     }
 }
 
@@ -557,9 +581,49 @@ fn (w: mut NativePipeline)->probe_entries(
     }
 }
 
+// What callers learn of the bodies the pack holds, in place of what building each would tell.
+fn (out: mut ImageBuild)->read_facts(p: core::Plan, m: checked::Module, pack: std_assets::Pack) {
+    for i, entry in p.entry_rows() {
+        let f: checked::Function = planned_function(p, m, entry.function)
+        if f.pack_flags == null || f.identity == null {
+            continue
+        }
+        let name: []u8 = m.text(f.identity)
+        let r: ?std_assets::PackRecord = pack.offered("kova", name, image::spelling_hash(name))
+        if r == null {
+            continue
+        }
+        let access: ?opt::Access = opt::Access.of_bytes(pack.facts(r))
+        if access != null {
+            out.demand.accesses.rows->put(u32(i), access)
+        }
+    }
+}
+
+// What the pack records of each function linked from it, whether the program or packed code calls it.
+fn (out: mut ImageBuild)->note_records(pack: std_assets::Pack) {
+    for f in out.out.rows.fragments() {
+        let name: ?image::Name = link::symbol_name_of(out.out.rows.symbols(f)[0])
+        if !f.from_pack || name == null {
+            continue
+        }
+        let spelling: []u8 = out.out.bytes(name.spelling)
+        let r: ?std_assets::PackRecord = pack.offered(
+            String.over(out.out.bytes(name.scope)),
+            spelling,
+            name.hash,
+        )
+        if r != null {
+            let access: ?opt::Access = opt::Access.of_bytes(pack.facts(r))
+            out.facts->push("record|${String.over(spelling)}\t${access}")
+        }
+    }
+}
+
 // The probe also has the qualified name of slots without ABI bindings.
 fn (out: mut ImageBuild)->request_probe_pack(pack: std_assets::Pack, scope: []u8, name: []u8) bool {
-    let hit: bool = pack.find(scope, name, image::spelling_hash(name)) != null
+    let hit: bool = pack.offered(scope, name, image::spelling_hash(name)) != null
+    out.uses_pack = out.uses_pack || hit
     if hit && out.demand.recorder != null {
         out.demand.recorder->event("packed", graph_name(scope, name))
     }

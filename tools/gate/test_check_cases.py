@@ -431,9 +431,10 @@ class CheckCases(unittest.TestCase):
 
         (row, actions, message), calls = run(good)
         self.assertEqual(row['status'], 'pass', message)
-        self.assertEqual(calls, [command for command in ('build', 'run', 'test') for _ in range(3)])
-        self.assertEqual(message.splitlines(), [f'std pack matched: example {command} hosted=0 written=1'
-                                                for command in ('build', 'run', 'test')])
+        self.assertEqual(calls, [command for command in ('build', 'run', 'test', 'test') for _ in range(3)])
+        self.assertEqual(message.splitlines(), [
+            *(f'std pack matched: example {command} hosted=0 written=1' for command in ('build', 'run', 'test')),
+            'std pack matched: example release functions=0'])
 
         def validate(plan):
             self.row['timing']['actions'] = plan
@@ -457,6 +458,34 @@ class CheckCases(unittest.TestCase):
             with self.subTest(pack=pack):
                 self.assertEqual(run(good, results=((0, b'', b''), pack))[0][0]['status'], 'fail')
         self.assertEqual(run(good, results=((2, b'', b''),) * 2)[0][0]['status'], 'fail')
+
+    def test_release_callers_are_told_the_same_from_a_pack_as_from_source(self):
+        def fact(name, effect=b'Read', lanes=b'[Ptr] null [] home=false'):
+            return b'facts\twritten\tkova|' + name + b'\t' + lanes + b'\tAccess{ memory: ' + effect + b' }'
+        def record(name, effect=b'Read'):
+            return b'facts\twritten\trecord|' + name + b'\tAccess{ memory: ' + effect + b' }'
+        def frag(key, name):
+            return b'frag\twritten\tkova|' + name + b'\t' + key + b':written:f\t1\t2\t3\t4\t5'
+        # The program calls `f`, which calls `g`: from the pack only `f` is one of its own entries.
+        source = [fact(b'f'), fact(b'g'), frag(b'raw', b'f'), frag(b'raw', b'g')]
+        packed = [frag(b'pack', b'f'), frag(b'pack', b'g'), frag(b'pack', b'copy')]
+        records = [record(b'f'), record(b'g')]
+        self.assertEqual(check_cases.same_facts(source, [fact(b'f'), *records, *packed]), 2)
+        self.assertEqual(check_cases.same_facts(source, source), 0)
+        for told in (fact(b'f', b'Unknown'), fact(b'f', lanes=b'[Ptr, Ptr] null [] home=false'), fact(b'f') + b'\tmore'):
+            with self.subTest(told=told), self.assertRaisesRegex(ValueError, 'what callers of'):
+                check_cases.same_facts(source, [told, *records, *packed])
+        for wrong in ([record(b'f'), record(b'g', b'Unknown')], [*records, record(b'h')]):
+            with self.subTest(wrong=wrong), self.assertRaisesRegex(ValueError, "the pack's"):
+                check_cases.same_facts(source, [fact(b'f'), *wrong, *packed])
+        with self.assertRaisesRegex(ValueError, 'from source took'):
+            check_cases.same_facts([fact(b'f'), *packed], source)
+        seeded = b'facts\twritten\t1:image\tseed=true'
+        installed = [fact(b'f'), *records, *packed]
+        self.assertEqual(check_cases.same_facts([seeded, *source], [seeded, *installed]), 2)
+        for other in ([], [seeded.replace(b'true', b'false')]):
+            with self.subTest(other=other), self.assertRaisesRegex(ValueError, "what callers of b'1:image'"):
+                check_cases.same_facts([seeded, *source], [*other, *installed])
 
     def test_target_and_silent_rewrite(self):
         (self.case / 'main.test.kova').touch()

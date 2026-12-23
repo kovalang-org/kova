@@ -907,7 +907,7 @@ def plan(cfg):
     for lane, why in (
             ('build-pairs', 'reuse of an unchanged executable, and builds after an edit against fresh ones'),
             ('std-pack', 'Python native case pass with verified candidate packs'),
-            ('std-pack-diff', 'development images with packed code against images from source'),
+            ('std-pack-diff', 'images with packed code against images from source, and what release callers are told of it'),
             ('release-compile', 'ordinary release compilations, chunks of 24; lowered verification'),
             ('core-acceptance', 'executed shape probes in both tiers with lowered verification'),
             ('core-lox', 'native Lox interpreter against frozen outputs with heap checks and ASan'),
@@ -1545,12 +1545,15 @@ def pack_cases(g, scope, lane):
             g.alarm(lane, 'verify', failures)
             g.finish(lane, failures)
             return False
-        # Most snapshots request release code. Prove that development tests and builds
-        # actually take both packs, rather than silently falling back to embedded source.
+        # Prove that each kind of command takes its pack, rather than silently falling back to embedded source.
         with tempfile.TemporaryDirectory(dir=g.tmp) as scratch:
-            hello = shutil.copytree(g.root / 'tests/cases/programs/hello', Path(scratch) / 'hello')
-            for cmd, form in [('test', 'hosted'), ('build', 'written')]:
-                step = g.run(lane, cmd, [kova, cmd, '--no-cache', '.'], cwd=hello, suite_cap=True,
+            for cmd, form, program, flags in [('test', 'hosted', 'hello', []), ('build', 'written', 'hello', []),
+                                              ('release', 'written', 'kvserver', ['--release'])]:
+                copy = Path(scratch) / program
+                if not copy.exists():
+                    shutil.copytree(g.root / 'tests/cases/programs' / program, copy)
+                word = 'build' if flags else cmd
+                step = g.run(lane, cmd, [kova, word, *flags, '--no-cache', '.'], cwd=copy, suite_cap=True,
                              env={'KOVA_INTERNAL_STD_PACK_STATS': '1', 'KOVA_TEST_FRESH': '1'})
                 pattern = rf'std pack: {form} linked=([1-9]\d*)/([1-9]\d*) std operator graphs=\d+'
                 error = verdicts.require(step.summary, pattern, lambda m: int(m[1]) <= int(m[2]), candidates='std pack:')

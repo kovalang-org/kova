@@ -13,6 +13,7 @@ import sys
 import check_docs
 import core_check
 import core_graphs
+import target_cases
 from kova_output import Summary, TestRow, build_output_flags, built_targets, replay_commands, test_report
 from no_core_dumps import no_core_dumps
 
@@ -203,6 +204,7 @@ def standalone_install(kova, work, env):
                     KOVA_SELFHOST_RUNTIME_ID=(assets / 'std.inputs').read_bytes()[:32].hex())
     launch(bare, '--version', options=external, refused=True)
     for file in (assets / 'std-prefix.image', assets / 'std-written.pack', assets / 'std-hosted.pack',
+                 assets / 'std-release.pack',
                  next(assets.glob('*/runtime-*.idx')), next(assets.glob('*/*.a')),
                  next(assets.glob('libkova-runtime-dev.*')), next(snapshot.rglob('*.kova')),
                  next(assets.rglob('*.h'))):
@@ -213,12 +215,13 @@ def standalone_install(kova, work, env):
         launch(exe, 'verify', refused=True)
         assert file.read_bytes() != original
         file.write_bytes(original)
-    for name in ('snapshot/driver', 'std.inputs', 'std-prefix.image', 'std-written.pack'):
+    for name in ('snapshot/driver', 'std.inputs', 'std-prefix.image', 'std-written.pack', 'std-release.pack'):
         file = assets / name
         original = file.read_bytes()
         file.chmod(0o644)
         file.write_bytes(bytes([original[0] ^ 1]) + original[1:])
-        launch(exe, 'build', '--out-dir=out', 'app.kova', refused=True)
+        flags = ['--release'] if name == 'std-release.pack' else []
+        launch(exe, 'build', *flags, '--out-dir=out', 'app.kova', refused=True)
         file.write_bytes(original)
     # Layouts are consumed after checking, when constructing the executable.
     # Damage their row checks, not the frame: the source retry must not reuse
@@ -238,6 +241,85 @@ def standalone_install(kova, work, env):
     launch(work / 'retry/app')
     prefix.write_bytes(original)
     launch(exe, 'verify')
+
+
+def release_pack(compiler, work, env):
+    """Release builds link the pack made for them, and only where its code is what they would compile: the rest is
+    compiled from source, which the count says."""
+    program = '''import std
+import std::regex
+import std::stdout
+IMPORT
+CODEfn main(io: std::Io) !std::IoError {
+    let re = regex::Regex.new("b+")
+    try stdout::print("${re.found_in("abc")}\\n", io)
+CALL}
+'''
+
+    def build(name, *flags, manifest='', c='', code='', call='', runs=True):
+        root = work / name
+        (root / 'src').mkdir(parents=True, exist_ok=True)
+        (root / 'kova.toml').write_text(f'name = "{name}"\nversion = "0.1.0"\n{manifest}')
+        text = program.replace('IMPORT', 'import c\n' if c else '').replace('CODE', code).replace('CALL', call)
+        (root / 'src/main.kova').write_text(text)
+        if c:
+            (root / 'c.h').write_text(c)
+        result = subprocess.run([compiler, 'build', *flags, '--out-dir=out', '.'], cwd=root, env=env,
+                                capture_output=True, timeout=120)
+        assert result.returncode == 0, result
+        product = root / 'out' / name
+        if runs:
+            assert subprocess.check_output([product], timeout=10) == b'true\n'
+        linked = re.search(rb'^std pack: written linked=(\d+)/', result.stderr, re.M)
+        assert linked, result
+        return product.read_bytes(), int(linked[1])
+
+    pack = compiler.with_name('kova-runtime') / 'std-release.pack'
+    shared = pack.resolve()
+    original = shared.read_bytes()
+    product, linked = build('plain', '--release')
+    assert linked
+    pack.unlink()
+    assert build('plain', '--release')[1] == 0
+    # Development code, another build's stamp, and a file cut short.
+    for invalid in (pack.with_name('std-written.pack').read_bytes(), bytes([original[0] ^ 1]) + original[1:],
+                    original[:-1]):
+        pack.write_bytes(invalid)
+        assert build('plain', '--release')[1] == 0
+    pack.unlink()
+    pack.symlink_to(shared)
+    pack.parent.chmod(0o555)
+    assert build('plain', '--release') == (product, linked)
+    pack.parent.chmod(0o755)
+    for flag in ('--internals=std::regex', '--internal-checked-heap', '--internal-verify-lowered'):
+        assert build('plain', '--release', flag)[1] == 0, flag
+
+    unchecked = '\n[release]\nchecks = false\n'
+    assert build('unchecked', '--release', manifest=unchecked)[1] == 0
+    assert build('unchecked', manifest=unchecked)[1]  # A development build keeps its checks.
+    assert build('own_c', '--release', c='static inline int two(void) { return 2; }\n',
+                 code='#c(never_blocks)\nfn two() i32 {\n    return c::two()\n}\n\n',
+                 call='    if two() != 2 {\n        return\n    }\n')[1] == 0
+    assert build('c_library', '--release', manifest='\n[c]\nlibs = ["m"]\n')[1] == 0
+    other = 'linux-arm64' if target_cases.host_target() != 'linux-arm64' else 'linux-x86_64'
+    assert build('elsewhere', '--release', f'--target={other}', runs=False)[1] == 0
+    if shutil.which('clang'):
+        assert build('sanitized', '--release', '--sanitize')[1] == 0
+    assert build('exports', '--release', code='export fn exports_two() i32 {\n    return 2\n}\n\n',
+                 call='    if exports_two() != 2 {\n        return\n    }\n')[1] == 0
+    # A release run and its tests link it too.
+    (work / 'plain/src/main.test.kova').write_text('''import std::regex
+import std::testing
+
+test "a pattern" {
+    testing::expect(regex::Regex.new("b+").found_in("abc"))
+}
+''')
+    for command in ('run', 'test'):
+        result = subprocess.run([compiler, command, '--release', '.'], cwd=work / 'plain', env=env,
+                                capture_output=True, timeout=120)
+        assert result.returncode == 0 and re.search(rb'^std pack: \w+ linked=[1-9]', result.stderr, re.M), result
+    return lambda: build('plain', '--release')[1]
 
 
 def installed_pack(kova, work, env):
@@ -325,6 +407,8 @@ fn main(io: std::Io) !std::IoError {{
     pack.write_bytes(original)
     assert build(22) == (product, True)
 
+    linked = release_pack(compiler, work / 'release', options)
+
     # Same function identity and signature, different live implementation.
     # The restored pack may not supply scaled.
     live = work / 'std'
@@ -334,6 +418,7 @@ fn main(io: std::Io) !std::IoError {{
     duration.write_text(duration.read_text().replace('f64(d.nanos) * k', 'f64(d.nanos) * (k + 1.0)'))
     options['KOVA_SELFHOST_STD_SOURCE'] = str(live)
     build(22, scale=3)
+    assert linked() == 0
 
 
 def test_selection(kova, work, env):

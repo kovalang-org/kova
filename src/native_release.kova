@@ -75,6 +75,8 @@ struct ReleaseJob {
     producer: bool = false,
     no_splice: bool = false,
     held: bool = false,
+    // Its callers may splice it or its first tests.
+    splices: bool = false,
     // Whether promotion edited the graph, once it ran (`prepare`).
     promoted: ?bool = null,
     observation: ?GraphBody = null,
@@ -88,7 +90,9 @@ fn (job: ReleaseJob).target() opt::Code {
     }
 }
 
+// How many specialised copies an image makes. A pack is made once and holds all of std.
 const IMAGE_CAP: usize = 128
+const PACK_CAP: usize = 4096
 
 // Closures and outlines demand entries before the recipes between them and
 // the ordinary entry run. Translation queues those bodies, so reserve their
@@ -100,6 +104,9 @@ struct ReleasePositions {
 }
 
 struct ReleaseDemand implements opt::Resolver, opt::ResultHomes, opt::SliceLayouts {
+    // The entries a pack in the making may offer; null in a program.
+    offers: ?Set<u32> = null,
+    copy_cap: usize = IMAGE_CAP,
     audit: ?PassAudit = null,
     recorder: ?GraphRecorder = null,
     config: core::Config = core::Config{ .. },
@@ -176,7 +183,7 @@ fn (d: mut ReleaseDemand)->claim(key: opt::CopyKey) ?usize {
         count += 1
     }
     let next: usize = d.copies.len()
-    if next == IMAGE_CAP || count == 8 {
+    if next == d.copy_cap || count == 8 {
         return null
     }
     if d.audit != null {
@@ -634,6 +641,7 @@ fn (d: mut ReleaseDemand)->run_passes(
             job.space == core::BindingSpace.Private
             && (job.row >= d.base || d.called.contains(job.row))
         )
+        job.splices = leading_guard || opt::within_large(job.graph)
         job.held = config.drop_spliced && (whole || only_called)
         if d.recorder != null {
             let kept: ?opt::VariantId = d.variants.get(d.current)
@@ -980,6 +988,10 @@ fn (out: mut ImageBuild)->begin_release(
     if out_of_line != null {
         out.demand.out_of_line = out_of_line.clone()
     }
+    if plan.settings.building_pack != null {
+        out.demand.copy_cap = PACK_CAP
+        out.demand.offers = pack_offers(plan, m)
+    }
     // Guard layouts share one module and have no per-body read scope.
     var types = core::Types.new()
     for i, entry in plan.entry_rows() {
@@ -1014,6 +1026,10 @@ fn (out: mut ImageBuild)->begin_release(
         if f.iterator_ {
             out.producers->add(row)
         }
+        // The pack's writer reads a function's need of threads from its call: keep the call.
+        if plan.settings.building_pack != null && f.c_call_mark == checked::CallMark.ThreadBound {
+            out.no_splice->add(row)
+        }
         if out_of_line != null && i < bindings.count(core::BindingSpace.Private) {
             let name: core::BindingName = bindings.name(core::BindingSpace.Private, row)
             if out_of_line.names(bindings.text_of(name.scope), bindings.text_of(name.spelling)) {
@@ -1021,6 +1037,28 @@ fn (out: mut ImageBuild)->begin_release(
             }
         }
     }
+}
+
+// The entries whose code a release build may take from a pack, whatever their size: std's own
+// functions, whose callers have nothing to put in them. An instance of a generic function, an
+// iterator and a function that takes code are compiled with the program that uses them.
+fn pack_offers(plan: core::Plan, m: checked::Module) Set<u32> {
+    var offers = Set<u32>.new()
+    for i, entry in plan.entry_rows() {
+        let f: checked::Function = planned_function(plan, m, entry.function)
+        if (
+            f.identity != null
+            && f.linkable()
+            && !m.text(f.identity).starts_with("I")
+            && !f.iterator_
+            && f.runtime == null
+            && entry.handoff == null
+            && plan.code_lanes(m, entry).len() == 0
+        ) {
+            offers->add(u32(i))
+        }
+    }
+    return offers
 }
 
 fn (out: mut ImageBuild)->queue_release(job: own ReleaseJob) {
@@ -1125,7 +1163,7 @@ fn (b: mut NativeBackend)->finish_release(
     )
     var capacity = usize(out.release_entries + plan.closure_count() + plan.pass_count())
     if config.passes.has(core::Pass.Specialise) {
-        capacity += IMAGE_CAP
+        capacity += out.demand.copy_cap
     }
     if out.demand.audit != null {
         out.demand.audit.inputs = b.inputs.clone()
@@ -1174,6 +1212,9 @@ fn (b: mut NativeBackend)->finish_release(
     if fault != null {
         return fault.clone()
     }
+    if out.note_facts {
+        out.facts = b.fact_rows(out.demand)
+    }
     b->bind_copies(out.demand)
     // What only the passes needed goes before the back end starts.
     var spent = ReleaseDemand.new()
@@ -1186,7 +1227,24 @@ fn (b: mut NativeBackend)->finish_release(
     for i, job in spent.built {
         bodies.fragments->push(null)
         bodies.jobs->push(null)
-        if job.held && b.ir == null {
+        let held: bool
+        if spent.offers == null {
+            held = job.held
+        } else {
+            held = (
+                job.space != core::BindingSpace.Private
+                || !spent.offers.contains(job.row)
+                || job.splices
+            )
+        }
+        if spent.offers != null && !held {
+            let name: core::BindingName = b.bindings.name(job.space, job.row)
+            out.offered->put(
+                String.over(b.bindings.text_of(name.spelling)).clone(),
+                spent.accesses.access(job.row),
+            )
+        }
+        if held && b.ir == null {
             let name: core::BindingName = b.bindings.name(job.space, job.row)
             let spelling = "${String.over(b.bindings.text_of(name.scope))}\t${String.over(b.bindings.text_of(name.spelling))}"
             bodies.held->put(own spelling, i)
@@ -1202,6 +1260,25 @@ fn (b: mut NativeBackend)->finish_release(
         try b->emit_body(i, mut bodies, mut out)
     }
     try b->emit_reached(0, mut bodies, mut out)
+}
+
+// What a caller of each function is compiled from: its convention, and what the passes know of its
+// body. The same for a function whichever way it came, by source or from a pack.
+fn (b: NativeBackend).fact_rows(d: ReleaseDemand) List<String> {
+    var rows = List<String>.new()
+    for row in 0..<d.base {
+        let id: ?u32 = b.inputs.entries.get(row)
+        if id == null {
+            continue
+        }
+        let name: core::BindingName = b.bindings.name(core::BindingSpace.Private, row)
+        let scope = String.over(b.bindings.text_of(name.scope))
+        let shape: core::Shape = b.inputs.shapes.shape(id)
+        rows->push(
+            "${scope}|${String.over(b.bindings.text_of(name.spelling))}\t${b.inputs.shapes.param_lanes(shape)} ${shape.result} ${b.inputs.shapes.result_lanes(shape)} home=${d.homes.contains(row)}\t${d.accesses.access(row)}",
+        )
+    }
+    return rows
 }
 
 // The bodies of a release image once each is optimised, waiting for the back
@@ -1310,7 +1387,13 @@ fn (b: mut NativeBackend)->bind_copies(d: ReleaseDemand) {
         }
         for i, key in d.copies {
             let name: core::BindingName = old.name(space, key.callee)
-            let spelling = "${i}:${String.over(old.text_of(name.spelling))}"
+            let spelling: String
+            if d.offers != null {
+                // A program's own copies have the other names.
+                spelling = "std:${i}:${String.over(old.text_of(name.spelling))}"
+            } else {
+                spelling = "${i}:${String.over(old.text_of(name.spelling))}"
+            }
             b.bindings->add(kind, "core specialisation", spelling)
             if kind == space {
                 let shape: ?u32 = b.inputs.entries.get(key.callee)

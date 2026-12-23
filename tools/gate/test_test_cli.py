@@ -1046,7 +1046,7 @@ class Fast(unittest.TestCase):
             "  note: not run: the documentation examples: main's check-docs lane compiles them; --only docs runs them here",
             "  note: not run: linux-arm64 over every case: main's linux-arm64 lane runs every case on arm64 Linux; --only linux-arm64 runs a sample under qemu (every case after a change to how arm64 programs are built or judged) here",
             "  note: not run: broad compiler checks: main's compiler-package lane runs the command comparison and inventory sweep and all package tests; use --only command-ratchet or --only compiler-tests",
-            '  note: development compiler: planned test files: 6, case passes: 2 (release at 16 files or 64 passes)',
+            '  note: development compiler: planned test files: 7, case passes: 2 (release at 16 files or 64 passes)',
             '  note: not run: record-cost: its limits are for a release build of the compiler; --only record-cost makes one',
         ])
 

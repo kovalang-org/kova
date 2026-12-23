@@ -90,13 +90,14 @@ packed written '' "$kova" build crypto_no_cache/main.kova
 step 'e3' ./crypto_no_cache/kova-out/dev/main
 step '4 tests: 4 passed, 0 failed' "$kova" test hello
 step '6 tests: 6 passed, 0 failed' "$kova" test lru/lru.test.kova
-step '' "$kova" build --release hello
+packed written '' "$kova" build --release hello
 step 'hello, world' ./hello/kova-out/release/hello
 installed_std
 
 # A read-only install: an unprivileged user's, or a package manager's.
 chmod -R a-w "$(dirname "$kova")"
 packed hosted 'hello, world' "$kova" run hello
+packed written '' "$kova" build --release --no-cache hello
 installed_std
 chmod -R u+w "$(dirname "$kova")"
 
@@ -114,13 +115,15 @@ refused() {
     installed_std
 }
 mkdir "$work/aside"
-for file in std-prefix.image std-written.pack std-hosted.pack; do
+for file in std-prefix.image std-written.pack std-hosted.pack std-release.pack; do
     damaged="error: damaged installation file \`$file\`; reinstall Kova"
+    needs=run
+    [ "$file" != std-release.pack ] || needs='build --release'
     mv "$runtime/$file" "$work/aside/"
-    refused "$damaged" "$kova" run hello
+    refused "$damaged" "$kova" $needs hello
     refused "$damaged" "$kova" verify
     head -c 5000 "$work/aside/$file" >"$runtime/$file"
-    refused "$damaged" "$kova" run hello
+    refused "$damaged" "$kova" $needs hello
     refused "$damaged" "$kova" verify
     mv -f "$work/aside/$file" "$runtime/"
 done

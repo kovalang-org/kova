@@ -166,22 +166,21 @@ fn fragment(
     try p.rows->append_fragment([section], symbols, fixups, [], false)
 }
 
-fn test_pack(stamp: store::Key, names: []String) ?Pack {
+// A pack stamped `stamp` that defines `names`; only `a` and `b` are offered.
+fn pack_bytes(stamp: store::Key, names: []String) String {
     var packet = image::Packet<image::Image>.new(image::Image.new())
     var jobs = List<PackJob>.new()
     for name in names {
         var imports = List<[2]String>.new()
-        var flags = PackFlags{ seed: true, threaded: true, c: 1, .. }
         if name == "a" {
             imports->push(["kova", "b"])
             imports->push(["kova", "konst"])
             imports->push(["runtime", "kova_alloc"])
-            flags = PackFlags{ seed: true, .. }
+            imports->push(["runtime", image::HASH_SEED_SPELLING])
         }
         if name == "b" {
             imports->push(["kova", "a"])
             imports->push(["std-c:checksum", "update"])
-            flags = PackFlags{ threaded: true, .. }
         }
         let body: !image::WireError = fragment(mut packet, name, imports)
         if body.error != null {
@@ -191,22 +190,29 @@ fn test_pack(stamp: store::Key, names: []String) ?Pack {
             PackJob{
                 scope: "kova",
                 spelling: name.clone(),
-                flags: flags,
+                threaded: name == "b",
+                offered: name == "a" || name == "b",
                 modes: List<u8>.from([1, 2]),
+                facts: List<u8>.from([7]),
             },
         )
     }
     let result: List<u8>!image::WireError = encode_pack(
-        key(3),
+        stamp,
         slots(),
         [null, null, null],
         jobs,
+        false,
         packet,
     )
     if result.error != null {
         panic("a test pack does not encode")
     }
-    return Pack.read(String.from(own result), stamp, slots())
+    return String.from(own result)
+}
+
+fn test_pack(stamp: store::Key, names: []String) ?Pack {
+    return Pack.read(pack_bytes(key(3), names), stamp, slots())
 }
 
 fn some_pack(names: []String) Pack {
@@ -225,9 +231,17 @@ test "a pack finds records by their name's slot, and refuses a stale or damaged 
         if r == null {
             panic("a packed name is not found")
         }
-        testing::expect(r.flags == PackFlags{ seed: true, threaded: true, c: 1, .. })
-        testing::expect(r.flags.bits() == 0x1a)
-        testing::expect(p.modes(r) == [1, 2])
+        // `a` and `b` call each other; `c` and `konst` need nothing.
+        let needs: PackFlags
+        if name == "a" || name == "b" {
+            needs = PackFlags{ seed: true, threaded: true, c: 1, .. }
+        } else {
+            needs = PackFlags{ .. }
+        }
+        testing::expect(r.flags == needs && PackFlags.of_bits(needs.bits()) == needs)
+        testing::expect(p.modes(r) == [1, 2] && p.facts(r) == [7])
+        let offer: ?PackRecord = p.offered("kova", name, image::spelling_hash(name))
+        testing::expect((offer != null) == (name == "a" || name == "b"))
     }
     testing::expect(p.find("kova", "d", image::spelling_hash("d")) == null)
     testing::expect(p.find("runtime", "a", image::spelling_hash("a")) == null)
@@ -242,21 +256,6 @@ test "a pack finds records by their name's slot, and refuses a stale or damaged 
     testing::expect(empty != null && !empty.valid_contents())
     let truncated: String = owned(p.bytes()[0..<(p.bytes().len() - 1)])
     testing::expect(Pack.read(own truncated, key(3), m) == null)
-}
-
-test "a function is linked only when every open form has it" {
-    var packs = InstalledPacks{ .. }
-    testing::expect(packs.opened() == Opened.None && !packs.usable(true))
-    testing::expect(packs.function("a") == null)
-    packs.written = test_pack(key(3), ["a", "b"])
-    testing::expect(packs.opened() == Opened.Written && packs.usable(true) && !packs.usable(false))
-    testing::expect(packs.function("a") != null)
-    packs.hosted = test_pack(key(3), ["b"])
-    testing::expect(packs.opened() == Opened.Both && packs.usable(false))
-    testing::expect(packs.function("a") == null)
-    testing::expect(packs.function("b") != null)
-    testing::expect(packs.matches_headers([[16]u8.filled(0), null, null]))
-    testing::expect(!packs.matches_headers([[16]u8.filled(9), null, null]))
 }
 
 fn table_is(found: ?[]u8, want: String) bool {
@@ -297,23 +296,31 @@ test "std's C tables are found by header, text and target" {
     )
 }
 
-test "installed packs must match the build and form" (io: std::Io) {
-    let stamps = PackStamps{ hosted: key(4), written: key(3) }
+test "a build opens the packs it needs, each of this install, or names the first it can't" (
+    io: std::Io,
+) {
+    let stamps = PackStamps{ build: key(3), host: target::LINUX_X86_64 }
+    let other = PackStamps{ build: key(4), host: target::LINUX_X86_64 }
+    let development: [2]PackForm = [PackForm.Written, PackForm.Hosted]
     let dir: String = try fs::mkdtemp(io)
-    testing::expect(InstalledPacks.open(dir, true, stamps, slots(), io).opened() == Opened.None)
-    let pack: Pack = some_pack(["a"])
-    for form in [PackForm.Written, PackForm.Hosted] {
+    for form in PACK_FORMS {
+        let packs = InstalledPacks.open(dir, [form], stamps, slots(), io)
+        testing::expect(packs.missing == form)
+    }
+    for form in [PackForm.Written, PackForm.Hosted, PackForm.Release] {
         var file = try fs::FileWriter.open("${dir}/${form.file()}", fs::IfExists.Fail, io)
-        try file->write(pack.bytes(), io)
-        let build = InstalledPacks.open(dir, true, stamps, slots(), io)
-        let run = InstalledPacks.open(dir, false, stamps, slots(), io)
-        testing::expect(build.opened() == Opened.Written)
-        testing::expect(!run.usable(false))
-        let matching = PackStamps{ hosted: key(3), written: key(3) }
-        testing::expect(
-            InstalledPacks.open(dir, false, matching, slots(), io).usable(false)
-            == (form == PackForm.Hosted),
-        )
+        try file->write(pack_bytes(stamps.of(form), ["a"]), io)
+        testing::expect(InstalledPacks.open(dir, [form], other, slots(), io).missing == form)
+        let packs = InstalledPacks.open(dir, [form], stamps, slots(), io)
+        testing::expect(packs.missing == null)
+        testing::expect((packs.hosted != null) == (form == PackForm.Hosted))
+        testing::expect((packs.written != null) == (form != PackForm.Hosted))
+        let both = InstalledPacks.open(dir, development, stamps, slots(), io)
+        if form == PackForm.Written {
+            testing::expect(both.missing == PackForm.Hosted && both.written == null)
+        } else {
+            testing::expect(both.missing == null)
+        }
     }
     try fs::remove_tree(dir, io)
 }

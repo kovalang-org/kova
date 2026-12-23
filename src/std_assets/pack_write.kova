@@ -7,8 +7,10 @@ import kova_compiler::store
 pub struct PackJob {
     pub scope: String,
     pub spelling: String,
-    pub flags: PackFlags,
+    pub threaded: bool,
+    pub offered: bool,
     pub modes: List<u8>,
+    pub facts: List<u8>,
 }
 
 struct PackEntry {
@@ -48,10 +50,10 @@ pub fn (p: Pack).valid_contents() bool {
         let scope: []u8 = view(p.bytes(), name[0])
         let spelling: []u8 = view(p.bytes(), name[1])
         let r: ?PackRecord = p.find(scope, spelling, image::spelling_hash(spelling))
-        if r == null || r.modes[0] != name[1][1] + 8 {
+        if r == null || r.modes[0] != name[1][1] + 12 || r.facts[0] != r.modes[1] + 4 {
             return false
         }
-        at = r.modes[1] + 4
+        at = r.facts[1] + 4
         if i == 0 {
             first = usize(r.body)
         } else if usize(r.body) != end {
@@ -83,11 +85,31 @@ pub fn (p: Pack).valid_contents() bool {
     return at == first && end == p.bytes().len()
 }
 
+// What code that reads a runtime name needs of the image. It is told from the code, not from the
+// std function that wraps the runtime's: a release writer splices that one into its callers.
+fn runtime_need(name: []u8) PackFlags {
+    if (
+        name == image::HASH_SEED_SPELLING.bytes()
+        || name == "kova_os_hash_seed".bytes()
+        || name == "kova_os_hash_bytes".bytes()
+    ) {
+        return PackFlags{ seed: true, .. }
+    }
+    return PackFlags{
+        own_file: name == "kova_os_process_executable".bytes(),
+        simulated: name == "kova_os_sim_new".bytes(),
+        ..
+    }
+}
+
+// `offer_rest`: a build may also link the fragments that are no job's (constants, the bodies the
+// compiler makes for a type).
 pub fn encode_pack(
     stamp: store::Key,
     modules: HeaderSlots,
     hashes: []?[16]u8,
     jobs: []PackJob,
+    offer_rest: bool,
     p: image::Packet<image::Image>,
 ) List<u8>!image::WireError {
     let fragments: []image::Fragment = p.rows.fragments()
@@ -99,11 +121,6 @@ pub fn encode_pack(
     var entries = List<PackEntry>.new()
     for f in fragments {
         let symbols: []image::Symbol = p.rows.symbols(f)
-        for sym in symbols {
-            if sym.local_code != null {
-                return image::WireError.BadWire
-            }
-        }
         if symbols.len() == 0 {
             return image::WireError.BadWire
         }
@@ -127,7 +144,7 @@ pub fn encode_pack(
             return image::WireError.BadWire
         }
         entries[at].job = i
-        entries[at].flags = jobs[i].flags.bits()
+        entries[at].flags = PackFlags{ threaded: jobs[i].threaded, .. }.bits()
     }
     // Cycles, including recursive value recipes, share all requirements.
     var changed: bool = true
@@ -147,6 +164,8 @@ pub fn encode_pack(
                         let to: ?usize = index.get(name_key(scope, p.bytes(link.name.spelling)))
                         if to != null {
                             bits |= entries[to].flags
+                        } else if scope == "runtime" {
+                            bits |= runtime_need(p.bytes(link.name.spelling)).bits()
                         } else if scope.starts_with(image::STD_C_PREFIX) {
                             let module: String = scope[image::STD_C_PREFIX.len()..]
                             for j in 0..<dirs.len() {
@@ -187,8 +206,12 @@ pub fn encode_pack(
         out->append(u32.to_little_endian(entries[i].flags))
         let job: ?usize = entries[i].job
         if job != null {
+            out->append(u32.to_little_endian(u32(jobs[job].offered)))
             pack_bytes_field(mut out, jobs[job].modes)
+            pack_bytes_field(mut out, jobs[job].facts)
         } else {
+            out->append(u32.to_little_endian(u32(offer_rest)))
+            pack_bytes_field(mut out, [])
             pack_bytes_field(mut out, [])
         }
         entries[i].patch = out.len()

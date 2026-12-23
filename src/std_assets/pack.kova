@@ -1,9 +1,9 @@
-//! The installed std's development fragments: one pack per image form,
-//! `kova-runtime/std-written.pack` and `std-hosted.pack`. After the frame,
-//! the directory is an open-addressed table of record offsets (0 for an
-//! empty slot), each slot starting from the name's spelling hash; a record
-//! names a function (scope, spelling), its flags, its parameter modes and the
-//! offset of its fragment in image wire form. Only selected records and
+//! The installed std's native code: a pack of development code per image form,
+//! `kova-runtime/std-written.pack` and `std-hosted.pack`, and one of release
+//! code, `std-release.pack`. After the frame, the directory is an
+//! open-addressed table of record offsets (0 for an empty slot), each slot
+//! starting from the name's spelling hash; a record names a function (scope,
+//! spelling) and holds what `PackRecord` lists. Only selected records and
 //! fragments are read.
 
 import std
@@ -14,14 +14,17 @@ import kova_compiler::target
 pub enum PackForm implements std::Equality {
     Hosted,
     Written,
+    // Release code, of the functions no caller splices.
+    Release,
 }
 
-pub const PACK_FORMS: [2]PackForm = [PackForm.Hosted, PackForm.Written]
+pub const PACK_FORMS: [3]PackForm = [PackForm.Hosted, PackForm.Written, PackForm.Release]
 
 pub fn (form: PackForm).file() String {
     match form {
         PackForm.Hosted => return "std-hosted.pack"
         PackForm.Written => return "std-written.pack"
+        PackForm.Release => return "std-release.pack"
     }
 }
 
@@ -29,14 +32,24 @@ fn (form: PackForm).word() String {
     match form {
         PackForm.Hosted => return "hosted"
         PackForm.Written => return "written"
+        PackForm.Release => return "release"
     }
+}
+
+pub fn PackForm.of_word(word: String) ?PackForm {
+    for form in PACK_FORMS {
+        if form.word() == word {
+            return form
+        }
+    }
+    return null
 }
 
 // The stamp of a pack of `form` that `build` (the compiler's identity) for
 // the host `host` writes: development operators, no handoff, no checking
-// heap.
+// heap, and in release checks.
 pub fn pack_stamp(build: store::Key, host: target::Target, form: PackForm) store::Key {
-    var key = store::Blake3.store_key(build, "std code pack", "3")
+    var key = store::Blake3.store_key(build, "std code pack", "4")
     key->add(host.name())
     key->add(form.word())
     key->add([0, 0, 1])
@@ -76,11 +89,20 @@ pub fn (f: PackFlags).bits() u32 {
     )
 }
 
-// A function's record. `modes` is a range of the pack's bytes; `body` is
-// where its fragment starts.
+// All that a build learns of a function it links, besides its declaration, which is the check's:
+// a caller is compiled from this alone. What a pass wants to know of a callee's body belongs in
+// `facts`, or it is lost at every call into `std`; the calling convention isn't here because it
+// follows from the declaration and `modes`.
 pub struct PackRecord implements std::Equality {
     pub flags: PackFlags,
+    // Whether a build may link the function in place of its own. The others are here for what
+    // imports them: a program that compiles its own copy uses that one.
+    pub offered: bool,
+    // Ranges of the pack's bytes: the result's mode, then each parameter's (`Pack.modes`), and
+    // what the optimiser found the body does (`opt::Access`; empty in a development pack).
     pub modes: [2]usize,
+    pub facts: [2]usize,
+    // Where its fragment starts.
     pub body: u32,
 }
 
@@ -144,12 +166,27 @@ pub fn (p: Pack).find(scope: []u8, spelling: []u8, hash: u64) ?PackRecord {
         }
         if view(all, stored_scope) == scope && view(all, stored_spelling) == spelling {
             let flags: ?u32 = c->word(all)
+            let offered: ?u32 = c->word(all)
             let modes: ?[2]usize = c->run(all)
+            let facts: ?[2]usize = c->run(all)
             let body: ?u32 = c->word(all)
-            if flags == null || modes == null || body == null || usize(body) >= all.len() {
+            if (
+                flags == null
+                || offered == null
+                || modes == null
+                || facts == null
+                || body == null
+                || usize(body) >= all.len()
+            ) {
                 return null
             }
-            return PackRecord{ flags: PackFlags.of_bits(flags), modes: modes, body: body }
+            return PackRecord{
+                flags: PackFlags.of_bits(flags),
+                offered: offered != 0,
+                modes: modes,
+                facts: facts,
+                body: body,
+            }
         }
         i += 1
         if i == p.slots {
@@ -159,9 +196,22 @@ pub fn (p: Pack).find(scope: []u8, spelling: []u8, hash: u64) ?PackRecord {
     return null
 }
 
-// The parameter modes a record names: the result's, then each parameter's.
+// The record a build may link `scope`'s `spelling` from in place of compiling it.
+pub fn (p: Pack).offered(scope: []u8, spelling: []u8, hash: u64) ?PackRecord {
+    let r: ?PackRecord = p.find(scope, spelling, hash)
+    if r == null || !r.offered {
+        return null
+    }
+    return r
+}
+
+// The modes a record names: the result's, then each parameter's.
 pub fn (p: Pack).modes(r: PackRecord) []u8 in p {
-    return p.data.bytes()[r.modes[0]..<r.modes[1]]
+    return view(p.bytes(), r.modes)
+}
+
+pub fn (p: Pack).facts(r: PackRecord) []u8 in p {
+    return view(p.bytes(), r.facts)
 }
 
 // The number of slots in the pack's table.
@@ -214,90 +264,44 @@ fn (c: mut PackCursor)->run(all: []u8) ?[2]usize {
     return [start, c.at]
 }
 
-// Which forms a build opened. A function is linked only when every open
-// form has it.
-pub enum Opened implements std::Equality {
-    None,
-    Written,
-    Both,
-}
-
-// The packs one build reads.
+// The packs one build reads. A development image takes the pack of its own form, known only once
+// the program is planned. Release code is the same in both: a release has one pack, `written`,
+// and running the program binds its runtime names as it does the program's own.
 pub struct InstalledPacks {
     pub written: ?Pack = null,
     pub hosted: ?Pack = null,
+    // The first pack the build needs that is missing or isn't this install's.
+    pub missing: ?PackForm = PackForm.Written,
 }
 
-// The stamps a build accepts, one per form.
+// The stamps a build accepts: its identity's, for its host.
 pub struct PackStamps {
-    pub hosted: store::Key,
-    pub written: store::Key,
+    pub build: store::Key,
+    pub host: target::Target,
 }
 
-pub fn PackStamps.of(build: store::Key, host: target::Target) PackStamps {
-    return PackStamps{
-        hosted: pack_stamp(build, host, PackForm.Hosted),
-        written: pack_stamp(build, host, PackForm.Written),
-    }
+pub fn (s: PackStamps).of(form: PackForm) store::Key {
+    return pack_stamp(s.build, s.host, form)
 }
 
-// The packs in the directory `dir` (an install's `kova-runtime`); a written
-// image's build (`written_only`) opens no hosted pack. A missing or stale
-// pack is not opened; the caller refuses a release's or falls back to source.
+// The packs of `forms` in the directory `dir` (an install's `kova-runtime`).
 pub fn InstalledPacks.open(
     dir: String,
-    written_only: bool,
+    forms: []PackForm,
     stamps: PackStamps,
     modules: HeaderSlots,
     io: std::Io,
 ) InstalledPacks {
-    var out = InstalledPacks{ .. }
-    out.written = Pack.open("${dir}/${PackForm.Written.file()}", stamps.written, modules, io)
-    if !written_only {
-        out.hosted = Pack.open("${dir}/${PackForm.Hosted.file()}", stamps.hosted, modules, io)
+    var out = InstalledPacks{ missing: null, .. }
+    for form in forms {
+        let pack: ?Pack = Pack.open("${dir}/${form.file()}", stamps.of(form), modules, io)
+        if pack == null {
+            return InstalledPacks{ missing: form, .. }
+        }
+        match form {
+            PackForm.Hosted => out.hosted = own pack
+            PackForm.Written, PackForm.Release => out.written = own pack
+        }
     }
     return out
-}
-
-pub fn (s: InstalledPacks).opened() Opened {
-    if s.written == null {
-        return Opened.None
-    }
-    if s.hosted == null {
-        return Opened.Written
-    }
-    return Opened.Both
-}
-
-// Whether the build links from the packs: a written image needs the written
-// pack; a run or a test, which may turn out to need its own executable,
-// needs both.
-pub fn (s: InstalledPacks).usable(written_only: bool) bool {
-    return s.written != null && (written_only || s.hosted != null)
-}
-
-// Whether every open pack was written against the C headers this build
-// reads.
-pub fn (s: InstalledPacks).matches_headers(hashes: []?[16]u8) bool {
-    if s.written != null && !matches_headers(s.written.bytes(), hashes) {
-        return false
-    }
-    return s.hosted == null || matches_headers(s.hosted.bytes(), hashes)
-}
-
-// The written pack's record of the std function `identity`, when every open
-// form has it: only then may its checking be skipped.
-pub fn (s: InstalledPacks).function(identity: String) ?PackRecord {
-    if s.written == null {
-        return null
-    }
-    let hash: u64 = image::spelling_hash(identity)
-    let record: ?PackRecord = s.written.find("kova", identity, hash)
-    if record == null {
-        return null
-    }
-    if s.hosted != null && s.hosted.find("kova", identity, hash) == null {
-        return null
-    }
-    return record
 }

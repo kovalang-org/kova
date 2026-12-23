@@ -74,7 +74,7 @@ def binding(assets, inputs):
     return build + std_objects.std_digest(build, inputs['lib/std'])
 
 
-STD_ASSETS = ('std-prefix.image', 'std-written.pack', 'std-hosted.pack')
+STD_ASSETS = ('std-prefix.image', 'std-written.pack', 'std-hosted.pack', 'std-release.pack')
 
 
 def inventory(assets, inputs, record):
@@ -84,7 +84,7 @@ def inventory(assets, inputs, record):
     guides = [name for name in inputs['docs'] if name.endswith(b'.md') and b'/' not in name]
     require(guides and all(b'\n' not in n for n in guides), 'invalid documentation inventory')
     hashes = b''.join(bytes.fromhex(digest(assets / name)) for name in STD_ASSETS)
-    return b'KOVASTD1' + record + hashes + b'\n'.join(names) + b'\n\n' + b'\n'.join(guides)
+    return b'KOVASTD2' + record + hashes + b'\n'.join(names) + b'\n\n' + b'\n'.join(guides)
 
 
 def runtime_files(assets):

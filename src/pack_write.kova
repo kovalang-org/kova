@@ -1,16 +1,18 @@
-//! Compile private std definitions in the ordinary development pipeline.
+//! Compile private std definitions in the ordinary development or release pipeline.
 import std
 import kova_compiler::checked
 import kova_compiler::core
 import kova_compiler::diag
 import kova_compiler::host
 import kova_compiler::image
+import kova_compiler::link
+import kova_compiler::opt
 import kova_compiler::std_assets
 import kova_compiler::store
 import kova_compiler::target
 import kova_compiler::tables
 
-// A normal build may fall back to source. An install must prove that both
+// A normal build may fall back to source. An install must prove that its
 // packs and their declarations work with the reader before caching them.
 fn verify_std_packs(args: []String, io: std::Io) u8 {
     let build: ?store::Key = bootstrap_runtime_digest(io)
@@ -46,15 +48,17 @@ fn verify_std_packs(args: []String, io: std::Io) u8 {
 }
 
 fn write_std_pack(args: []String, io: std::Io) u8 {
-    if args.len() != 2 || (args[0] != "hosted" && args[0] != "written") {
-        return probe_output("expected --internal-std-pack hosted|written OUTPUT\n", 2, io)
-    }
-    let form: std_assets::PackForm
-    if args[0] == "hosted" {
-        form = std_assets::PackForm.Hosted
+    let named: ?std_assets::PackForm
+    if args.len() == 2 {
+        named = std_assets::PackForm.of_word(args[0])
     } else {
-        form = std_assets::PackForm.Written
+        named = null
     }
+    if named == null {
+        return probe_output("expected --internal-std-pack hosted|written|release OUTPUT\n", 2, io)
+    }
+    let form: std_assets::PackForm = named
+    let release: bool = form == std_assets::PackForm.Release
     let machine: target::Target = host::running_target()
     let build: ?store::Key = bootstrap_runtime_digest(io)
     if build == null {
@@ -80,9 +84,9 @@ fn write_std_pack(args: []String, io: std::Io) u8 {
         diag::render(mut out, mut reports.items, [])
         return probe_output(out, 1, io)
     }
-    var settings: NativeSettings!core::ParseError = cold_native_settings(machine, false, true, io)
+    var settings: NativeSettings!core::ParseError = cold_native_settings(machine, release, true, io)
     if settings.error != null {
-        return probe_output("could not configure development code generation\n", 1, io)
+        return probe_output("could not configure code generation\n", 1, io)
     }
     settings.plan.building_pack = form
     var w = NativePipeline.new()
@@ -107,7 +111,7 @@ fn write_std_pack(args: []String, io: std::Io) u8 {
             io,
         )
     }
-    let jobs: ?List<std_assets::PackJob> = pack_jobs(source.arena, w.plan)
+    let jobs: ?List<std_assets::PackJob> = pack_jobs(source.arena, w.plan, form, probe)
     if jobs == null {
         return probe_output("invalid std function signature\n", 1, io)
     }
@@ -117,6 +121,7 @@ fn write_std_pack(args: []String, io: std::Io) u8 {
         source.slots,
         source.hashes,
         jobs,
+        !release,
         probe.emitted,
     )
     if bytes.error != null {
@@ -129,26 +134,40 @@ fn write_std_pack(args: []String, io: std::Io) u8 {
     return 0
 }
 
-fn pack_jobs(m: checked::Module, plan: core::Plan) ?List<std_assets::PackJob> {
+// The names an image defines, as `release_name` writes them.
+fn global_names(packet: image::Packet<image::Image>) Set<String> {
+    var names = Set<String>.new()
+    for f in packet.rows.fragments() {
+        let name: ?image::Name = link::symbol_name_of(packet.rows.symbols(f)[0])
+        if name != null {
+            names->add(release_name(packet, name))
+        }
+    }
+    return names
+}
+
+fn pack_jobs(
+    m: checked::Module,
+    plan: core::Plan,
+    form: std_assets::PackForm,
+    probe: NativeProbe,
+) ?List<std_assets::PackJob> {
     var jobs = List<std_assets::PackJob>.new()
+    // A development pack holds every body planned.
+    let held: ?Set<String>
+    if form == std_assets::PackForm.Release {
+        held = global_names(probe.emitted)
+    } else {
+        held = null
+    }
     let rows: checked::FactRows = m.bodies.fact_rows()
     if m.image == null {
         return null
     }
-    let h: ?checked::Hashing = m.image.hashing
     for job in plan.entry_rows() {
         let f: checked::Function = planned_function(plan, m, job.function)
         if f.identity == null {
             return null
-        }
-        let name: []u8 = m.text(f.name)
-        let os: bool = f.runtime == checked::Runtime.Os
-        let flags = std_assets::PackFlags{
-            own_file: os && name == "process_executable".bytes(),
-            seed: h != null && (job.function == h.seed || job.function == h.bytes),
-            simulated: os && name == "sim_new".bytes(),
-            threaded: f.c_call_mark == checked::CallMark.ThreadBound,
-            ..
         }
         var modes = List<u8>.new()
         let at: ?checked::FactsId = m.bodies.body(f.body).facts
@@ -169,18 +188,36 @@ fn pack_jobs(m: checked::Module, plan: core::Plan) ?List<std_assets::PackJob> {
         }
         let id: []u8 = m.text(f.identity)
         let blocking: ?String = job.blocking_name(id)
+        let access: ?opt::Access
+        if blocking == null {
+            access = probe.offered.get(String.over(id))
+        } else {
+            access = null
+        }
+        let facts: List<u8>
+        if access == null {
+            facts = List<u8>.new()
+        } else {
+            facts = access.bytes()
+        }
         let scope: String
         if blocking != null {
             scope = core::BLOCKING_SCOPE
         } else {
             scope = "kova"
         }
+        let spelling: String = own blocking ?? String.over(id).clone()
+        if held != null && !held.contains("${scope}\t${spelling}") {
+            continue
+        }
         jobs->push(
             std_assets::PackJob{
                 scope: own scope,
-                spelling: own blocking ?? String.over(id).clone(),
-                flags: flags,
+                spelling: own spelling,
+                threaded: f.c_call_mark == checked::CallMark.ThreadBound,
+                offered: held == null || access != null,
                 modes: own modes,
+                facts: own facts,
             },
         )
     }
