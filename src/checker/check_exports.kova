@@ -523,24 +523,8 @@ const C_LIBRARY_NAMES: [125]String = [
 
 const C_RESERVED_MACROS: String = " errno stdin stdout stderr assert offsetof complex imaginary noreturn setjmp va_arg va_start va_end va_copy "
 
-struct Exported {
-    sig: u32,
-    info: checked::Export,
-}
-
-struct IoExport {
-    src: u32,
-    package: ?u32,
-    sig: u32,
-}
-
-struct PackageExports {
-    storage: ?checked::Module = null,
-    roots: List<Exported> = List<Exported>.new(),
-    io: List<IoExport> = List<IoExport>.new(),
-}
-
 fn (input: mut BodyInput)->index_exports(jobs: []PackageJob, units: []tables::Unit) {
+    var entries = tables::PackageExports.new()
     for job in jobs {
         let callee: ?tables::Callee = job.callee
         if callee == null {
@@ -565,11 +549,9 @@ fn (input: mut BodyInput)->index_exports(jobs: []PackageJob, units: []tables::Un
                 }
                 let gives_io: bool = callee.types.takes_io(input.types)
                 if gives_io && header {
-                    input.entries.io->push(
-                        IoExport{ src: u32(job.unit), package: u.src.package, sig: job.slot },
-                    )
+                    entries->add_io(u.src.package, job.slot)
                 }
-                input.entries->recipe(
+                entries->recipe(
                     u.src,
                     f,
                     callee,
@@ -581,101 +563,13 @@ fn (input: mut BodyInput)->index_exports(jobs: []PackageJob, units: []tables::Un
             _ => {}
         }
     }
-}
-
-fn (entries: mut PackageExports)->recipe(
-    src: diag::Source,
-    f: ast::Fn,
-    callee: tables::Callee,
-    types: tables::TypeStore,
-    header: bool,
-    takes_io: bool,
-) {
-    if entries.storage == null {
-        entries.storage = checked::Module.new()
-    }
-    let file: checked::Text = entries.storage->intern(src.name)
-    var params = List<checked::ExportParam>.new()
-    for i, p in callee.types.params {
-        if takes_io && i + 1 == callee.types.params.len() {
-            break
-        }
-        let lc: diag::LineCol = src.line_col(f.params[i].name.start)
-        let mode: tables::ParamMode = tables::export_mode(f.params[i], p)
-        let kind: ?checked::ExportKind = types.callback_kind(mode, p.type)
-        if kind == null {
-            return
-        }
-        var param = checked::ExportParam{
-            at: checked::Loc{ file: file, line: lc.line, col: lc.col, .. },
-            kind: kind,
-            ..
-        }
-        if kind == checked::ExportKind.Handle {
-            if mode == tables::ParamMode.Own {
-                param.mode = checked::ParamMode.Own
-            } else if mode == tables::ParamMode.Mut {
-                param.mode = checked::ParamMode.Mut
-            }
-            param.optional = p.type.is_optional()
-        } else if kind == checked::ExportKind.Raw {
-            param.optional = p.type.is_optional()
-        } else {
-            param.item = types.slice_item(p.type) ?? checked::TYPE_U8
-        }
-        params->push(param)
-    }
-    let at: ?u32 = f.exported
-    if at == null {
-        return
-    }
-    var doc: List<checked::Text> = export_doc(mut entries.storage, src, at)
-    var mark: usize = f.marks.len()
-    for doc.len() == 0 && mark != 0 {
-        mark -= 1
-        doc = export_doc(mut entries.storage, src, f.marks[mark].start)
-    }
-    let lc: diag::LineCol = src.line_col(f.name.start)
-    let result: checked::ExportRet
-    let ret: ?checked::Type = callee.types.ret
-    if ret != null && ret != checked::ERR {
-        let kind: ?checked::ExportRet = types.callback_result(ret)
-        if kind == null {
-            return
-        }
-        result = kind
-    } else {
-        result = checked::ExportRet.Value
-    }
-    let info = checked::Export{
-        doc: entries.storage.bodies->add_text_run(doc),
-        header: header,
-        params: entries.storage->add_export_params(params),
-        io: takes_io,
-        at: checked::Loc{ file: file, line: lc.line, col: lc.col, .. },
-        line_text: entries.storage->intern(src.line_text(lc.line)),
-        ret: result,
-    }
-    entries.roots->push(Exported{ sig: callee.slot, info: info })
-}
-
-fn export_doc(storage: mut checked::Module, src: diag::Source, at: u32) List<checked::Text> {
-    let end: u32 = src.line_col(at).line
-    var first: u32 = end
-    for first > 1 && src.line_text(first - 1).trim().starts_with("//") {
-        first -= 1
-    }
-    var lines = List<checked::Text>.new()
-    for line in first..<end {
-        lines->push(storage->intern(src.line_text(line).trim()))
-    }
-    return lines
+    input.types->declare_exports(own entries)
 }
 
 // Export descriptors belong to the callback checker's storage. Rebase their
 // file, text and parameter runs into the module that will outlive the check.
 fn (image: mut PackageImage)->publish_exports(
-    entries: PackageExports,
+    entries: tables::PackageExports,
     jobs: []PackageJob,
     units: []tables::Unit,
 ) ?tables::CheckGap {
@@ -685,17 +579,13 @@ fn (image: mut PackageImage)->publish_exports(
             continue
         }
         let src: diag::Source = units[job.unit].src
+        let exported: ?tables::Exported = entries.recipe_at(entry)
+        let source: ?checked::Module = entries.texts()
         let pos: ?usize = local_function(image.prefix, image.functions.len(), job.slot)
-        if (
-            pos == null
-            || entry >= entries.roots.len()
-            || entries.roots[entry].sig != job.slot
-            || entries.storage == null
-        ) {
+        if pos == null || exported == null || exported.sig != job.slot || source == null {
             return unhandled("exports:exports", src, job.span.start)
         }
-        let source: checked::Module = entries.storage
-        var info: checked::Export = entries.roots[entry].info
+        var info: checked::Export = exported.info
         var doc = List<checked::Text>.new()
         for line in source.bodies.text_run(info.doc) {
             doc->push(image.module->intern(source.text(line)))

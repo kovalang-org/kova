@@ -1,0 +1,168 @@
+//! The package's `export fn`s, as C calls them.
+
+import kova_compiler::ast
+import kova_compiler::checked
+import kova_compiler::diag
+
+pub struct Exported {
+    pub sig: u32,
+    pub info: checked::Export,
+}
+
+// An `export fn` of `package` whose C entry gives it the `io`.
+pub struct IoExport {
+    pub package: ?u32,
+    pub sig: u32,
+}
+
+pub fn (x: IoExport).belongs_to(src: diag::Source) bool {
+    return !src.in_std && x.package == src.package
+}
+
+pub struct PackageExports {
+    storage: ?checked::Module = null,
+    roots: List<Exported> = List<Exported>.new(),
+    io: List<IoExport> = List<IoExport>.new(),
+}
+
+pub fn PackageExports.new() PackageExports {
+    return PackageExports{ .. }
+}
+
+pub fn (entries: mut PackageExports)->add_io(package_: ?u32, sig: u32) {
+    entries.io->push(IoExport{ package: package_, sig: sig })
+}
+
+pub fn (entries: mut PackageExports)->recipe(
+    src: diag::Source,
+    f: ast::Fn,
+    callee: Callee,
+    types: TypeStore,
+    header: bool,
+    takes_io: bool,
+) {
+    if entries.storage == null {
+        entries.storage = checked::Module.new()
+    }
+    let file: checked::Text = entries.storage->intern(src.name)
+    var params = List<checked::ExportParam>.new()
+    for i, p in callee.types.params {
+        if takes_io && i + 1 == callee.types.params.len() {
+            break
+        }
+        let lc: diag::LineCol = src.line_col(f.params[i].name.start)
+        let mode: ParamMode = export_mode(f.params[i], p)
+        let kind: ?checked::ExportKind = types.callback_kind(mode, p.type)
+        if kind == null {
+            return
+        }
+        var param = checked::ExportParam{
+            at: checked::Loc{ file: file, line: lc.line, col: lc.col, .. },
+            kind: kind,
+            ..
+        }
+        if kind == checked::ExportKind.Handle {
+            if mode == ParamMode.Own {
+                param.mode = checked::ParamMode.Own
+            } else if mode == ParamMode.Mut {
+                param.mode = checked::ParamMode.Mut
+            }
+            param.optional = p.type.is_optional()
+        } else if kind == checked::ExportKind.Raw {
+            param.optional = p.type.is_optional()
+        } else {
+            param.item = types.slice_item(p.type) ?? checked::TYPE_U8
+        }
+        params->push(param)
+    }
+    let at: ?u32 = f.exported
+    if at == null {
+        return
+    }
+    var doc: List<checked::Text> = export_doc(mut entries.storage, src, at)
+    var mark: usize = f.marks.len()
+    for doc.len() == 0 && mark != 0 {
+        mark -= 1
+        doc = export_doc(mut entries.storage, src, f.marks[mark].start)
+    }
+    let lc: diag::LineCol = src.line_col(f.name.start)
+    let result: checked::ExportRet
+    let ret: ?checked::Type = callee.types.ret
+    if ret != null && ret != checked::ERR {
+        let kind: ?checked::ExportRet = types.callback_result(ret)
+        if kind == null {
+            return
+        }
+        result = kind
+    } else {
+        result = checked::ExportRet.Value
+    }
+    let info = checked::Export{
+        doc: entries.storage.bodies->add_text_run(doc),
+        header: header,
+        params: entries.storage->add_export_params(params),
+        io: takes_io,
+        at: checked::Loc{ file: file, line: lc.line, col: lc.col, .. },
+        line_text: entries.storage->intern(src.line_text(lc.line)),
+        ret: result,
+    }
+    entries.roots->push(Exported{ sig: callee.slot, info: info })
+}
+
+pub fn export_doc(storage: mut checked::Module, src: diag::Source, at: u32) List<checked::Text> {
+    let end: u32 = src.line_col(at).line
+    var first: u32 = end
+    for first > 1 && src.line_text(first - 1).trim().starts_with("//") {
+        first -= 1
+    }
+    var lines = List<checked::Text>.new()
+    for line in first..<end {
+        lines->push(storage->intern(src.line_text(line).trim()))
+    }
+    return lines
+}
+
+// The recipe of the entry `k`, and the module that holds its texts and parameters.
+pub fn (entries: PackageExports).recipe_at(k: usize) ?Exported {
+    if k >= entries.roots.len() {
+        return null
+    }
+    return entries.roots[k]
+}
+
+pub fn (entries: PackageExports).texts() ?checked::Module in entries {
+    return entries.storage
+}
+
+// Whether a header of the package declares one of them.
+pub fn (entries: PackageExports).in_header() bool {
+    for x in entries.roots {
+        if x.info.header {
+            return true
+        }
+    }
+    return false
+}
+
+pub fn (s: mut TypeStore)->declare_exports(entries: own PackageExports) {
+    s.exports = own entries
+}
+
+pub fn (s: TypeStore).exports_of_package() PackageExports in s {
+    return s.exports
+}
+
+// The C entry of the function at `slot`: of the package's or of a dependency's.
+// `header` controls publication, not whether C can use the entry.
+pub fn (s: TypeStore).export_entry(slot: u32) ?checked::Export {
+    for x in s.exports.roots {
+        if x.sig == slot {
+            return x.info
+        }
+    }
+    return null
+}
+
+pub fn (s: TypeStore).entries_with_io() []IoExport in s {
+    return s.exports.io[0..]
+}

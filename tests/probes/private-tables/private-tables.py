@@ -20,6 +20,15 @@ READS = [
     ('records', 'fn read_records(b: BodyInput) usize {\n    return b.types.records.len()\n}'),
     ('homes', 'fn read_homes(c: Rules) usize {\n    return c.input.types.homes.len()\n}'),
     ('units', 'fn read_units(b: BodyInput) usize {\n    return b.files.units.len()\n}'),
+    ('modules', 'fn read_modules(b: BodyInput) bool {\n    let _ = b.types.modules\n    return true\n}'),
+    ('names', 'fn read_names(b: BodyInput) bool {\n    let _ = b.types.names\n    return true\n}'),
+    ('constants', 'fn read_constants(b: BodyInput) bool {\n    let _ = b.types.constants\n    return true\n}'),
+    ('defaults', 'fn read_defaults(b: BodyInput) bool {\n    let _ = b.types.defaults\n    return true\n}'),
+    ('file_functions', 'fn read_file_functions(b: BodyInput) bool {\n    let _ = b.types.file_functions\n    return true\n}'),
+    ('operators', 'fn read_operators(b: BodyInput) bool {\n    let _ = b.types.operators\n    return true\n}'),
+    ('rejected', 'fn read_rejected(b: BodyInput) bool {\n    let _ = b.types.rejected\n    return true\n}'),
+    ('exports', 'fn read_exports(b: BodyInput) bool {\n    let _ = b.types.exports\n    return true\n}'),
+    ('scopes', 'fn read_scopes(b: BodyInput) usize {\n    return b.files.scopes.len()\n}'),
     ('live', 'fn read_library(p: tables::Prefix) usize {\n    return p.live.len()\n}'),
 ]
 
