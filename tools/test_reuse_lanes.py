@@ -5,6 +5,7 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).with_name('incremental')))
 import reuse  # noqa: E402
@@ -15,6 +16,7 @@ COMPILER = '''#!{python}
 import os
 from pathlib import Path
 import sys
+import time
 command, plant = sys.argv[1], Path(__file__).with_name('plant').read_text()
 main, store = Path('main.kova'), os.environ.get('KOVA_REUSE_DIR')
 if os.environ.get('KOVA_REUSE') == 'off':
@@ -24,6 +26,11 @@ if store:
     Path(store, 'file').touch()
 if not filled:
     plant = plant if store and plant.startswith('fill ') else ''
+every = Path(__file__).with_name('plant').read_text()
+if every == 'always crash':
+    os.abort()
+if every == 'always hang':
+    time.sleep(60)
 code = main.read_bytes()
 rows = [['one', '1'], ['two', '2']]
 kept, linked = (9, 9) if filled else (0, 0)
@@ -42,18 +49,20 @@ if plant != 'diagnostics':
     print('warning[unused]', file=sys.stderr)
 if plant == 'restarts':
     print('reuse: starting again: why', file=sys.stderr)
-if store and plant != 'silent':
+if every == 'always reuse':
+    kept, linked = 9, 9
+if (store or every == 'always reuse') and plant != 'silent':
     print(f'reuse: 1 files, 1 unchanged; {{10 - kept}} bodies checked, {{kept}} skipped', file=sys.stderr)
     if command != 'check':
         print(f'reuse: linked {{linked}} of 10 definitions', file=sys.stderr)
-if command == 'build':
+if command == 'build' and every != 'always empty':
     Path('kova-out').mkdir()
     Path('kova-out/program').write_bytes(code)
-if command == 'test':
+if command == 'test' and every != 'always empty':
     dump = [f'frag-order\\t1\\thosted\\t{{i}}\\t{{hashed}}' for i, (_, hashed) in enumerate(rows)]
     dump += [f'frag\\thosted\\t{{name}}\\traw\\t{{hashed}}' for name, hashed in rows]
     Path(os.environ['KOVA_INTERNAL_RESULT_HASHES']).write_text('\\n'.join(sorted(dump)))
-sys.exit(plant == 'exit' or Path(__file__).with_name('plant').read_text() == 'always exit')
+sys.exit(plant == 'exit' or every == 'always exit')
 '''
 
 
@@ -104,6 +113,24 @@ class ReuseLanesTest(unittest.TestCase):
 
     def test_a_mode_in_which_nothing_builds_fails(self):
         self.assertIn('no program builds', self.failures('always exit', 'check'))
+
+    def test_runs_that_agree_but_prove_nothing_fail(self):
+        for plant, command, said in (
+                ('always crash', 'check', 'the clean run crashed or never ended: exit -'),
+                ('always reuse', 'check', 'the clean run reused: ')):
+            with self.subTest(plant, command=command):
+                printed = self.failures(plant, command)
+                self.assertIn(said, printed)
+                self.assertIn('STALE an edit: ', printed)
+        for command, said in (('build', 'products'), ('test', 'functions')):
+            self.assertIn(f'STALE mode: {command}: no program builds with {said} to compare', self.failures('always empty', command))
+        with patch.object(reuse, 'TIMEOUT', 0.1):
+            self.assertIn('never ended: exit none after 0.1 s', self.failures('always hang', 'check'))
+
+    def test_a_name_that_chooses_nothing_fails(self):
+        with contextlib.redirect_stdout(io.StringIO()) as printed:
+            code = reuse.main(['kova', 'cases', '--only=none', '--commands=check'])
+        self.assertEqual((code, printed.getvalue().count('nothing was compared')), (1, 1))
 
     def test_written_edits_change_the_program_once_each(self):
         d = reuse_programs.described()

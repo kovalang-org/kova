@@ -29,7 +29,10 @@ from batch import (STAGES, Gate, RetryFailed, Slots, Step, configure, dispatch, 
 
 t = routing()
 import verdicts  # noqa: E402
-from target_cases import NATIVE, Ratchet  # noqa: E402 (on the path routing() sets)
+from target_cases import NATIVE, REUSE, Ratchet  # noqa: E402 (on the path routing() sets)
+
+sys.path.append(str(REUSE.parent))
+import reuse  # noqa: E402
 
 
 @dataclass(frozen=True)
@@ -57,6 +60,12 @@ def doc_snapshot_cases(paths):
 def whole(names):
     """`names` as the filter parts that select those cases alone."""
     return {'=' + name for name in names}
+
+
+def setUpModule():
+    """No command reuses a store, whatever reuse.USED_BY names: the plans expected here don't change with it."""
+    unittest.addModuleCleanup(setattr, reuse, 'USED_BY', reuse.USED_BY)
+    reuse.USED_BY = ()
 
 
 class Routing(unittest.TestCase):
@@ -291,7 +300,7 @@ class Fast(unittest.TestCase):
 
     def test_the_reuse_lane_runs_once_a_command_reuses(self):
         for path in ('src/opt/a.kova', 'tools/incremental/kit/src/low/low.kova'):
-            self.assertNotIn('reuse', steps(Diff((path,)))[0])  # drop this line with the first command in reuse.USED_BY
+            self.assertNotIn('reuse', steps(Diff((path,)))[0])
             with patch.object(t, 'reuse_lanes', return_value=['a lane']):
                 planned = steps(Diff((path,)))[0]
             self.assertEqual(planned['reuse'].argv[-len(t.REUSE_QUICK):], list(t.REUSE_QUICK))

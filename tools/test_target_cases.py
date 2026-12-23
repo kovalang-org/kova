@@ -10,10 +10,19 @@ from unittest.mock import patch
 
 import target_cases as tc
 
+sys.path.append(str(tc.REUSE.parent))
+import reuse  # noqa: E402
+
 
 def rows(**statuses):
     return {name: {'case': name, 'status': status, **({'first_blocker': 'error[not-supported]: x'} if status == 'decline' else {})}
             for name, status in statuses.items()}
+
+
+def setUpModule():
+    """No command reuses a store, whatever reuse.USED_BY names: the plans expected here don't change with it."""
+    unittest.addModuleCleanup(setattr, reuse, 'USED_BY', reuse.USED_BY)
+    reuse.USED_BY = ()
 
 
 class Ratchet(unittest.TestCase):
@@ -530,8 +539,7 @@ class Native(unittest.TestCase):
         self.assertFalse(verdict(code=1)[0])
 
     def test_reuse_lanes_run_once_a_command_reuses(self):
-        self.assertEqual(tc.reuse_lanes(), [])  # drop this line with the first command in reuse.USED_BY
-        import reuse
+        self.assertEqual(tc.reuse_lanes(), [])
         with patch.object(reuse, 'USED_BY', ('check',)):
             quick, long = tc.reuse_lanes(), tc.reuse_lanes(long=True)
         self.assertEqual([args for _, _, args, *_ in quick], [tc.REUSE_QUICK])

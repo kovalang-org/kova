@@ -52,9 +52,8 @@ FLAGS = {'check': (), 'build': ('--no-cache',), 'test': ('--no-cache',)}  # noth
 
 def switches(store):
     """The environment of a command that fills or reuses `store`, whatever the program's size; of a clean one for None."""
-    if store is None:
-        return {'KOVA_REUSE': 'off'}
-    return {'KOVA_REUSE_DIR': str(store), 'KOVA_REUSE_MIN': '0', 'KOVA_REUSE_REPORT': '1'}
+    return {'KOVA_REUSE_REPORT': '1'} | (
+        {'KOVA_REUSE': 'off'} if store is None else {'KOVA_REUSE_DIR': str(store), 'KOVA_REUSE_MIN': '0'})
 
 
 REPORT = re.compile(r'^reuse: .*\n?', re.M)  # the lines the switches add to standard error
@@ -72,6 +71,7 @@ def counted(report):
 
 
 COMMANDS = tuple(FLAGS)
+MADE = {'check': 'sources', 'build': 'products', 'test': 'functions'}  # what each must show of some program
 TIMEOUT = 1200
 
 
@@ -198,10 +198,20 @@ def shares(counts):
             for what, a, b in (('bodies kept', 'kept', 'checked'), ('definitions linked', 'linked', 'compiled'))}
 
 
+def unusable(clean):
+    """Why a clean run shows nothing, so that a reusing one that ends the same way proves nothing."""
+    code, counts = clean.parts['exit'], counted(clean.report)
+    if not isinstance(code, int) or code < 0:
+        return [f'the clean run crashed or never ended: exit {code}']
+    if counts['kept'] or counts['linked']:
+        return ['the clean run reused: ' + clean.report.strip()]
+    return []
+
+
 def judge(command, clean, reused, least):
     """What is wrong with a reusing command, and what it did."""
     counts = counted(reused.report)
-    wrong = differences(clean, reused)
+    wrong = unusable(clean) + differences(clean, reused)
     if counts['restarts']:
         wrong.append('started over: ' + reused.report.strip())
     if clean.parts['exit'] == 0:
@@ -246,7 +256,7 @@ class Lanes:
             if clean.parts['exit'] != 0 and program.must_build:
                 self.fail(program, base, command, ['the program must build: ' + clean.parts['diagnostics'] + clean.parts['output']])
                 return totals
-            wrong = differences(clean, runner.run(base, reuse=True, fill=True))
+            wrong = unusable(clean) + differences(clean, runner.run(base, reuse=True, fill=True))
             if wrong:
                 self.fail(program, base, command, ['while filling', *wrong])
             for edit in program.edits:
@@ -254,7 +264,7 @@ class Lanes:
                 reused = runner.run(edit, reuse=True)
                 wrong, counts = judge(command, clean, reused, program.least)
                 built = clean.parts['exit'] == 0
-                totals.update(counts, runs=1, built=built)
+                totals.update(counts, runs=1, built=built, shown=built and bool(clean.parts[MADE[command]]))
                 if differences(clean, reused):  # reuse isn't to blame if a clean run doesn't repeat itself
                     again = differences(clean, runner.run(edit, reuse=False))
                     wrong += ['two clean runs differ too:', *again] if again else []
@@ -275,7 +285,12 @@ class Lanes:
         for command, n in totals.items():
             self.say(f'{name}: {command}: {n["runs"]} edits, {n["built"]} build; bodies kept {n["kept"]}, checked '
                      f'{n["checked"]}; definitions linked {n["linked"]}, compiled {n["compiled"]}; {n["restarts"]} restarts')
-            wrong = too_little(command, n, least) if n['built'] or least is None else ['no program builds']
+            if not n['runs']:
+                wrong = ['nothing was compared']
+            elif least is not None and not n['shown']:  # a library has no products, but not every program is one
+                wrong = [f'no program builds with {MADE[command]} to compare']
+            else:
+                wrong = too_little(command, n, least)
             for line in wrong:
                 self.failed += 1
                 self.say(f'STALE {name}: {command}: {line}')
@@ -394,9 +409,9 @@ def edited(files, changes):
 
 def elsewhere():
     """One program in two worktrees, whose dependency is at another depth: panics name its files as spelled there."""
-    main = 'import std\nimport std::stdout\nimport lib::m\n\n' + 'fn main(io: std::Io) !std::IoError {\n' \
-        '    try stdout::print("${m::halve(4, 2)}\\n", io)\n}\n'
-    test = 'import std::testing\nimport lib::m\n\ntest "halve" {\n    testing::expect(m::halve(4, 2) == 2)\n}\n'
+    main = 'import std\nimport std::stdout\nimport lib::m\n\nfn same() i64 {\n    return 1\n}\n\n' \
+        'fn main(io: std::Io) !std::IoError {\n    try stdout::print("${m::halve(4, 2)} ${same()}\\n", io)\n}\n'
+    test = 'import std::testing\nimport lib::m\n\ntest "halve" {\n    testing::expect(m::halve(4, 2) + same() == 3)\n}\n'
     library = {'lib/kova.toml': 'name = "lib"\nversion = "0.1.0"\npublic = ["m"]\n',
                'lib/src/m/m.kova': 'pub fn halve(n: i64, by: i64) i64 {\n    return n / by\n}\n'}
 
@@ -405,7 +420,7 @@ def elsewhere():
                           f'{place}/src/main.kova': main, f'{place}/src/main.test.kova': test}
 
     return Program('worktrees', at('one', '../lib'), [
-        Edit('another worktree', at('x/y/two', '../../../lib'), 'x/y/two')], cwd='one', run_tests=True, must_build=True)
+        Edit('another worktree', at('x/y/two', '../../../lib'), 'x/y/two')], cwd='one', run_tests=True, must_build=True, least=0)
 
 
 def keyed():
@@ -486,10 +501,9 @@ def random_edits(kova, seed, n, only, **_):
         if only is not None:
             if only.split(':')[0] != name:
                 continue
-            count = max(count, int(only.split(':')[1]) + 1)
         edits = []
         for i, (what, files, changed) in enumerate(package_edits(ROOT / package, seed, count)):
-            if only in (None, f'{name}:{i}'):
+            if only in (None, name, f'{name}:{i}'):
                 edits.append(Edit(f'{name}:{i}', changed, what=what))
         for k in range(0, len(edits), AT_ONCE):
             yield Program(name, files, edits[k:k + AT_ONCE], must_build=True)
@@ -523,7 +537,7 @@ def commits(kova, n, only, **_):
     base = n.partition('..')[0]
     chosen = git('log', '--first-parent', '--reverse', '--format=%H', n, '--', *compiler_package.PARTS).decode().split()
     env = cread.tool_env(cread.compiler_env(ROOT, host_target(), env=os.environ))
-    yield Program(base, at(base), [Edit(commit[:12], at(commit)) for commit in chosen if only in (None, commit[:12])],
+    yield Program(base, at(base), [Edit(commit[:12], at(commit)) for commit in chosen if only in (None, base, commit[:12])],
                   targets={'build': 'cmd/kova'}, env={name: value for name, value in env.items() if os.environ.get(name) != value})
 
 

@@ -4,7 +4,7 @@ The development compiler reuses the executable of an unchanged program, which `f
 
 ## Functions reused from a store against clean commands
 
-`python3 tools/incremental/reuse.py KOVA MODE...` fills a store with a program's first build, in one directory, then edits the program in another and runs each command there clean and reusing. Exit code, output, diagnostics, rewritten sources and test verdicts must be the same, products byte for byte, and a test's image function by function, which no load on the machine can disturb. The project's size doesn't matter: the threshold is zero. It also counts: a command that starts over fails, and so does one that recompiles too much, since a store that never helps would otherwise look right.
+`python3 tools/incremental/reuse.py KOVA MODE...` fills a store with a program's first build, in one directory, then edits the program in another and runs each command there clean and reusing. Exit code, output, diagnostics, rewritten sources and test verdicts must be the same, products byte for byte, and a test's image function by function, which no load on the machine can disturb. The project's size doesn't matter: the threshold is zero. It also counts: a command that starts over fails, and so does one that recompiles too much, since a store that never helps would otherwise look right. Two runs that agree but show nothing fail too: a clean run that crashed, timed out, or reused something, and a mode that chose no edit or compared no product or image.
 
 | Mode | Compares | Runs in |
 |---|---|---|

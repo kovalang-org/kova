@@ -30,7 +30,7 @@ def described():
             'method': ('i64', 'E')}.items()},
         'methods': [('one', 'i64'), ('two', 'String'), ('three', 'i64'), ('four', 'i64'), ('five', 'u8')],
         'base': ['one', 'two'], 'child': ['three', 'four'],
-        'twins': [{'fields': [('t', 'i64')], 'method': 'say', 'limit': 5}, 
+        'twins': [{'fields': [('t', 'i64')], 'method': 'say', 'limit': 5},
                   {'fields': [('t', 'i64')], 'method': 'tell', 'limit': 6}],
         'use': 0, 'number': 1, 'lines': 0,
     }
