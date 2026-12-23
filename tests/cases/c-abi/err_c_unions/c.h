@@ -87,3 +87,16 @@ struct named {
 #define m_half half
 #define mm_half m_half
 #define m_wide wide
+struct level {
+    int32_t low;
+};
+struct tank {
+    double ratio;
+    int32_t code;
+    struct level deep;
+};
+struct plant {
+    uint8_t tag;
+    struct tank nest;
+};
+#define m_gone nest.deep.gone
