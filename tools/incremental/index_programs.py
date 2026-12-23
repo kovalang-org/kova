@@ -363,8 +363,8 @@ def behind_errors():
                [Try('an import that nothing uses', mended, ('unused-import',))], quiet=False)
     yield Trap('behind an error, a type', {'kova.toml': MANIFEST, USE: 'pub fn go(xs: List<u32>) usize {\n    let n = xs.len()\n    return n\n}\n', DECL: bad},
                [Try('it is written into the text', mended)], quiet=False)
-    # A name that other languages have: a program that declares it gets no type written, in no file.
-    yield Trap('behind an error, a type that stays away', {'kova.toml': MANIFEST, USE: 'pub fn go(xs: List<u32>) usize {\n    let n = xs.len()\n    return n\n}\n', DECL: bad},
+    # A name that other languages have is as any other in a program that declares it.
+    yield Trap('behind an error, a type beside a habit\'s name', {'kova.toml': MANIFEST, USE: 'pub fn go(xs: List<u32>) usize {\n    let n = xs.len()\n    return n\n}\n', DECL: bad},
                [Try('a type takes a name that is a habit', mended + [(DECL, None, 'pub struct Pin {\n    n: u32,\n}\n\npub fn odd() u32 {\n    return 1\n}\n')])], quiet=False)
     named = 'import std::math as numbers\n\npub fn far(x: f64) f64 {\n    return numbers::sqrt(x)\n}\n'
     right = [('src/named.kova', ' as numbers', ''), ('src/named.kova', 'numbers::', 'math::')]
@@ -1114,7 +1114,38 @@ def derived():
     yield made('what an own function calls, of no parameter', go, both + '\n' + hashed, ('the body of that', [('?Fine<u8>', '?Grow<u8>')], says))
 
 
+def habit_names():
+    """Types that a program names as other languages do: each file is read by whether any file of the program declares one."""
+    use = 'fn at(pin: Pin<u32>) u32 {\n    return pin.on\n}\n\nfn other() u32 {\n    return 1\n}\n'
+    pin, seen = 'struct Pin<T> {\n    on: T,\n}\n', 'pub struct Seen {\n    n: u32,\n}\n'
+    body = (USE, 'return 1', 'return 2')
+    yield Trap('a type named as a habit', {'kova.toml': MANIFEST, USE: public(use), DECL: public(pin)}, [
+        Try('nothing but a body elsewhere', [body], sliced=True, silent=True),
+        Try('a body that names it', [(USE, 'pin.on', 'pin.on + 1')], sliced=True),
+        Try('its field gets another name', [(DECL, 'on:', 'under:')], ('unknown-field',), sliced=True),
+        Try('it goes', [(DECL, None, seen)], ('box-type',)),
+        Try('it gets another name', [(DECL, 'Pin', 'Needle')], ('box-type',)),
+        Try('it goes to another file', [(DECL, None, seen), ('src/new.kova', None, public(pin))], sliced=True)])
+    yield Trap('a type named as a habit, that arrives', {'kova.toml': MANIFEST, USE: public(use), DECL: seen},
+               [Try('nothing but a body', [body], ('box-type',)), Try('it arrives', [(DECL, None, seen + '\n' + public(pin))])], quiet=False)
+    # Whoever doesn't see the type is told another thing where there is one.
+    inside = 'fn at() u32 {\n    let pin: Pin<u32> = made()\n    return 1\n}\n'
+    for where, text in ('head', use), ('body', inside):
+        yield Trap(f'a type named as a habit, not seen by a {where}', {'kova.toml': MANIFEST, USE: public(text), DECL: seen, LOW: public(pin)}, [
+            Try('a body elsewhere', [(DECL, None, seen + '\npub fn far() u32 {\n    return 1\n}\n')], ('unknown-type',), sliced=where == 'body'),
+            Try('it goes', [(LOW, None, seen)], ('box-type',))], quiet=False)
+    # A name that no type can have, whose uses are read as the type's until it is renamed.
+    for name, params, args in ('Result', '<T, E>', '<u32, u8>'), ('Box', '<T>', '<u32>'), ('Result', '', ''):
+        decl = public(f'struct {name}{params} {{\n    on: u32,\n}}\n')
+        using = public(f'fn at(x: {name}{args}) u32 {{\n    return x.on\n}}\n\nfn other() u32 {{\n    return 1\n}}\n')
+        yield Trap(f'a type that can\'t be named so: {name}{params}', {'kova.toml': MANIFEST, USE: using, DECL: decl}, [
+            Try('a body elsewhere', [body], ('reserved-name',)),
+            Try('it is renamed, and its use', [(DECL, name, 'Outcome'), (USE, name, 'Outcome')]),
+            Try('it is renamed', [(DECL, name, 'Outcome')], ({'Box': 'box-type', 'Result': 'result-type'}[name] if params else 'unknown-type',))],
+            quiet=False)
+
+
 def traps():
     for made in (closed, exports, nature, sets, reached, written, moved, passes, behind_errors, conditional_imports, half_finished, glued, guards, asked_for, named_at_home, declarations, asked, sizes, headers, carried, rules, own_heads, used_in_bodies, together, values_in_heads,
-                 made_in_heads, without_value, constraints, hidden, places, open_defaults, called_by_language, twice, seldom, derived):
+                 made_in_heads, without_value, constraints, hidden, places, open_defaults, called_by_language, twice, seldom, derived, habit_names):
         yield from made()
