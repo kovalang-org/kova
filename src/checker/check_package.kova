@@ -8,6 +8,7 @@ import kova_compiler::cells
 import kova_compiler::checked
 import kova_compiler::diag
 import kova_compiler::identity
+import kova_compiler::index
 import kova_compiler::lexer
 import kova_compiler::std_assets
 import kova_compiler::tables
@@ -30,6 +31,9 @@ struct Collected {
     hashing: ?checked::Hashing = null,
     imports_used: List<Set<u32>> = List<Set<u32>>.new(),
     unused_decls: diag::DiagnosticList = diag::DiagnosticList{ .. },
+    // Which private types and constants each file uses, if someone wants to know.
+    notes_uses: bool = false,
+    file_uses: List<DeclarationUse> = List<DeclarationUse>.new(),
     // The checked defaults with their trees, for the library's image.
     values: tables::DeclarationValues = tables::DeclarationValues{ .. },
 }
@@ -73,7 +77,13 @@ fn pass_one(
     // Finish token scans before the type reader splits the units. Only the
     // usage results need to survive until body diagnostics are known.
     table.imports_used = import_uses(units, declared.files, types)
-    check_declaration_usage(units, declared.files, mut table.unused_decls)
+    check_declaration_usage(
+        units,
+        declared.files,
+        table.notes_uses,
+        mut table.file_uses,
+        mut table.unused_decls,
+    )
     for u in mut units {
         u.code = List<lexer::Token>.new()
     }
@@ -391,6 +401,7 @@ pub fn check_package(
     var declared = Collected{
         input: BodyInput.new(tables::TypeStore.new(own prefix)),
         workspace: BodyWorkspace.new(),
+        notes_uses: image.indexes,
         ..
     }
     let declaring = cells::Declarations.new()
@@ -522,6 +533,10 @@ pub fn check_package(
     var walk_error: ?tables::CheckGap!tables::RowError = null
     input.types->seal(declaring)
     let records: bool = mono.records && !image.keep && !producing
+    var draft: ?IndexDraft = null
+    if image.indexes && !declarations_erred && !image.keep && !producing {
+        draft = IndexDraft.of(units, functions.jobs, input.types, declared.file_uses)
+    }
     let texts: List<FileTexts> = mem::replace(mut image.texts, List<FileTexts>.new())
     let declared_now: ?identity::Answer
     if texts.len() == units.len() && !annotations.rechecked {
@@ -1043,6 +1058,9 @@ pub fn check_package(
                 calls_c,
             )
         }
+        if draft != null {
+            draft->body(nth, workspace.called, workspace.function_values, reached_here, calls_c)
+        }
         reach->record(job, completed.name, root, own reached_here, before, errors_end)
         job.record_usage(
             mut workspace,
@@ -1054,7 +1072,7 @@ pub fn check_package(
             errors_end,
         )
         (own reader).end()
-        if records {
+        if records || draft != null {
             // An inserted type rewrites the source.
             silent = (
                 silent
@@ -1062,6 +1080,11 @@ pub fn check_package(
                 && workspace.lacks == 0
                 && authority.candidates.len() == candidates
             )
+            if draft != null && !silent {
+                draft->said(nth)
+            }
+        }
+        if records {
             let text: identity::Answer = body_text(workspace.rules.src, workspace.rules.file, job)
             mono.log->take(mono.body_of(job), silent, text, nth)
         }
@@ -1276,6 +1299,17 @@ pub fn check_package(
         }
     }
     input.headers->bind(null)
+    // A later check can't tell whether an error is still one that nothing reaches.
+    let erred: bool = has_error(diags.items)
+    // Every type is made. No later pass has a table that this doesn't.
+    let layouts: ?tables::Layouts
+    if draft != null && !erred {
+        var laid_out: tables::Layouts = input.types.layouts()
+        draft->types(declaring, mut workspace.walk, mut input, mut laid_out, backwards)
+        layouts = own laid_out
+    } else {
+        layouts = null
+    }
     // Diagnostic specialization has finished marking unreachable errors.
     // A failed body has no sealed facts for executable instantiation, but
     // development builds can still emit when only unreachable bodies failed.
@@ -1363,7 +1397,7 @@ pub fn check_package(
     if input.types.declared_types().start < input.types.len() {
         var sizes = Sizes{
             declaring: declaring,
-            layouts: input.types.layouts(),
+            layouts: own layouts ?? input.types.layouts(),
             declared: input.types.declared_types(),
             ..
         }
@@ -1389,6 +1423,17 @@ pub fn check_package(
     //   type and wouldn't say so again.
     if image_gap == null && (fast || annotations.rechecked) && !has_error(diags.items) {
         image.record = own found
+    }
+    if draft != null && !erred && image_gap == null && !has_error(diags.items) {
+        var modules = List<String>.new()
+        for u in units {
+            modules->push(u.src.module.clone())
+        }
+        image.index = (own draft.draft).parts(
+            index_context(request, modules),
+            draft.biggest,
+            flag_if(c_marked, index::ANY_MARK),
+        )
     }
     // Keep the installed slot space intact until the final layout walk.
     if image.walk != null {

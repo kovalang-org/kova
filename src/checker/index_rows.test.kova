@@ -1,0 +1,163 @@
+import std
+import std::testing
+import kova_compiler::ast
+import kova_compiler::diag
+import kova_compiler::index
+import kova_compiler::parser
+import kova_compiler::tables
+
+const ROWS: String = r##"""
+    import std
+
+    // Of the constant.
+    pub const FENCED: String = r#"""
+        # no mark
+    # nor this """#
+
+    // Of the enum.
+    #key("kind")
+    // Between the mark and the enum.
+
+    pub enum Kind {
+        One,
+    }
+
+    struct Pair<T> {
+        a: T,
+    }
+
+    fn (p: Pair<T>).first() T {
+        return p.a
+    }
+
+    type Pairs = Pair<u32>  // the alias's
+
+    #c(never_blocks)
+    export fn seven() i32 {
+        return 7
+    }
+
+    fn (a: Kind) == (b: Kind) bool {
+        return true
+    }
+
+    test "one" {
+        std::testing::expect(true)
+    }
+
+    // The end.
+    """##
+
+fn rows_of(text: String, io: std::Io) FileRows!parser::Error {
+    var src = diag::Source.init("src/app.test.kova", text.clone())
+    var diags = diag::DiagnosticList{ .. }
+    let file: ast::File = try parser::parse(mut src, mut diags, io)
+    return declarations_of(tables::Unit{ src: src, file: file, .. })
+}
+
+test "a declaration's text begins with its marks and `pub`, and what is around it is the rest" (
+    io: std::Io,
+) {
+    let rows: FileRows = try rows_of(ROWS, io)
+    let heads: [_]String = [
+        "pub const FENCED",
+        "#key(",
+        "struct Pair<T>",
+        "fn (p: Pair<T>)",
+        "type Pairs",
+        "#c(never",
+        "fn (a: Kind)",
+        "test",
+    ]
+    let ends: [_]String = ["\"\"\"#", "}", "}", "}", "// the alias's", "}", "}", "}"]
+    testing::expect(rows.declarations.len() == heads.len())
+    for i, d in rows.declarations {
+        testing::expect(ROWS[usize(d.start)..].starts_with(heads[i]))
+        testing::expect(ROWS[..<usize(d.end)].ends_with(ends[i]))
+        testing::expect((d.open == d.end) == (d.body == 0))
+        if d.open != d.end {
+            testing::expect(ROWS[usize(d.open)] == '{')
+        }
+    }
+    testing::expect(rows.declarations[1].has(index::PUBLIC))
+    testing::expect(
+        rows.declarations[3].has(index::STAYS) && rows.declarations[3].has(index::ON_VALUE),
+    )
+    testing::expect(
+        rows.declarations[5].has(index::EXPORT) && rows.declarations[5].has(index::MARKED_FOR_C),
+    )
+    testing::expect(rows.declarations[6].has(index::OPERATOR) && rows.declarations[6].name == 0)
+}
+
+// What a change to the text changes: the rest, a head or a body, each by its row.
+fn changed_by(from: String, to: String, io: std::Io) String!parser::Error {
+    let before: FileRows = try rows_of(ROWS, io)
+    let after: FileRows = try rows_of(ROWS.replace_all(from, to), io)
+    var out = ""
+    if before.rest != after.rest {
+        out->append("rest ")
+    }
+    for i, d in before.declarations {
+        if d.head != after.declarations[i].head {
+            out->append("head${i} ")
+        }
+        if d.body != after.declarations[i].body {
+            out->append("body${i} ")
+        }
+    }
+    return out
+}
+
+test "each change is in one place" (io: std::Io) {
+    testing::expect(try changed_by("return 7", "return 8", io) == "body5 ")
+    testing::expect(try changed_by("seven() i32", "seven() i64", io) == "head5 ")
+    testing::expect(try changed_by("pub enum", "enum", io) == "head1 ")
+    testing::expect(try changed_by("\"kind\"", "\"sort\"", io) == "head1 ")
+    testing::expect(try changed_by("never_blocks", "blocks", io) == "head5 ")
+    testing::expect(try changed_by("# no mark", "# still none", io) == "head0 ")
+    testing::expect(try changed_by("The end", "Done", io) == "rest ")
+    testing::expect(try changed_by("Of the enum", "Of it", io) == "rest ")
+}
+
+fn members_changed(from: String, to: String, io: std::Io) List<usize>!parser::Error {
+    let text = r"""
+        // Of the type.
+        pub struct Told implements std::Equality {
+            // Of the first.
+            pub first: List<u32> = List<u32>.new() #key("one"),  // after it
+            second: u32,
+        }
+
+        enum Kind {
+            One,
+            // Of the second.
+            Two {
+                held: u32 = 1,
+            },
+        }
+        """
+    let before: FileRows = try rows_of(text, io)
+    let after: FileRows = try rows_of(text.replace_all(from, to), io)
+    var out = List<usize>.new()
+    for k, d in before.declarations {
+        testing::expect(d.members.len() == 3 && d.members[0].name == 0)
+        for i, m in d.members {
+            if m != after.declarations[k].members[i] {
+                out->push(k * 10 + i)
+            }
+        }
+    }
+    return out
+}
+
+test "a change to a type is in what is before its members or in one of them" (io: std::Io) {
+    testing::expect(try members_changed("std::Equality", "std::Hash", io) == [0])
+    testing::expect(try members_changed("pub struct", "struct", io) == [0])
+    testing::expect((try members_changed("Of the", "About the", io)).len() == 0)
+    testing::expect((try members_changed("after it", "behind", io)).len() == 0)
+    testing::expect(try members_changed("\"one\"", "\"two\"", io) == [1])
+    testing::expect(try members_changed("pub first", "first", io) == [1])
+    testing::expect(try members_changed(".new()", ".from([1])", io) == [1])
+    testing::expect(try members_changed("second: u32", "second: u64", io) == [2])
+    testing::expect(try members_changed("u32 = 1", "u32 = 2", io) == [12])
+}

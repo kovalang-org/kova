@@ -1,0 +1,356 @@
+//! What of a program goes into an `index`. A check that writes one and a later one that compares its
+//! files with it both read the declarations of a file by `declarations_of`, so that they can't
+//! disagree about where one is and what is said of it.
+
+import std::math
+import kova_compiler::ast
+import kova_compiler::diag
+import kova_compiler::index
+import kova_compiler::tables
+
+// A file's declarations, in the order written. Their texts cover all of the file but `rest`.
+struct FileRows {
+    declarations: List<index::Declaration>,
+    // The digest of the text between them: imports, comments and blank lines.
+    rest: u64,
+}
+
+// Of all that is said of a file beside its text.
+fn file_who(src: diag::Source) u64 {
+    var said = List<String>.new()
+    // What it gives back is the same source without its text.
+    let bare: diag::Source = src.told(mut said)
+    said->push("${bare.text.len()}")
+    return index::digest(said.join("\0"))
+}
+
+fn module_scope(src: diag::Source) u64 {
+    return index::scope_of(src.module)
+}
+
+// Of a parsed file, before or after the writable halves of its pairs are added: those have no row,
+// as `index_row` knows.
+fn declarations_of(u: tables::Unit) FileRows {
+    let src: diag::Source = u.src
+    let text: String = src.text
+    let scope: u64 = module_scope(src)
+    var out = List<index::Declaration>.new()
+    var rest: u64 = 0
+    var from: usize = 0
+    for i, d in u.file.decls {
+        if is_twin(d) {
+            continue
+        }
+        var row: index::Declaration = row_before_digests(d, src, scope)
+        if row.end == 0 {
+            // Its end isn't in the tree: it is where the next one or the comments before that begin.
+            var next: usize = text.len()
+            if i + 1 < u.file.decls.len() {
+                next = usize(begins_at(u.file.decls[i + 1], text))
+            }
+            row.end = u32(ends_before(text, usize(row.start), next))
+            row.open = row.end
+        }
+        row.end = u32(text_end(text, row.end))
+        row.open = u32(text_end(text, row.open))
+        row.head = index::digest(text[usize(row.start)..<usize(row.open)])
+        if row.open != row.end {
+            row.body = index::digest(text[usize(row.open)..<usize(row.end)])
+        }
+        rest = index::digest_more(rest, text[from..<math::max(from, usize(row.start))])
+        from = usize(row.end)
+        out->push(own row)
+    }
+    return FileRows{ declarations: own out, rest: index::digest_more(rest, text[from..]) }
+}
+
+// A body with no closing brace ends after the file.
+fn text_end(text: String, at: u32) usize {
+    return math::min(usize(at), text.len())
+}
+
+fn is_twin(d: ast::Decl) bool {
+    match d {
+        ast::Decl.Func => return d.value.synthetic_twin
+        _ => return false
+    }
+}
+
+// Where a declaration begins: with what stands before its keyword, as `pub`, and with its marks. Where
+// a comment or a blank line parts a mark from it, or a mark takes several lines, only the tree says
+// where that begins. No other declaration can have a mark, so the lines above it suffice there.
+fn begins_at(d: ast::Decl, text: String) u32 {
+    var start: u32 = tables::starts_at(d)
+    let marks: []ast::Mark
+    match d {
+        ast::Decl.Func => marks = d.value.marks
+        ast::Decl.Test => marks = d.value.marks
+        ast::Decl.Struct => marks = d.value.marks
+        ast::Decl.Enum => {
+            marks = []
+            if d.value.key != null {
+                start = math::min(start, d.value.key.start)
+            }
+        }
+        _ => marks = []
+    }
+    for m in marks {
+        start = math::min(start, m.start)
+    }
+    var at: usize = line_before(text, usize(start))
+    for at > 0 {
+        let above: usize = line_before(text, at - 1)
+        // The last line of a string that a constant above ends with is no mark. Only a string with
+        // three quotes has more than one line.
+        if text[above] != '#' || text[above..<at].contains("\"\"\"") {
+            break
+        }
+        at = above
+    }
+    return u32(at)
+}
+
+// Where the line begins that `at` is on.
+fn line_before(text: String, at: usize) usize {
+    var line: usize = at
+    for line > 0 && text[line - 1] != '\n' {
+        line -= 1
+    }
+    return line
+}
+
+// Where the text from `start` ends without the comments and the blank lines before `next`.
+fn ends_before(text: String, start: usize, next: usize) usize {
+    var end: usize = next
+    for end > start {
+        var line: usize = end
+        for line > start && text[line - 1] != '\n' {
+            line -= 1
+        }
+        var at: usize = line
+        for at < end && (text[at] == ' ' || text[at] == '\t' || text[at] == '\r') {
+            at += 1
+        }
+        // As above, a line that ends a string isn't a comment.
+        let said: String = text[at..<end]
+        if line == start || (at < end && !said.starts_with("//")) || said.contains("\"\"\"") {
+            return end
+        }
+        end = line - 1
+    }
+    return end
+}
+
+// Of a struct or an enum: first, with no name, what is written before its `{`, then its fields or
+// variants in the order written. Each has its marks, `pub`, type and default, and no comment around
+// it. An interface has none: whatever changes in one changes more than who names it.
+fn members_of_type(d: ast::Decl, src: diag::Source) List<index::Member> {
+    var out = List<index::Member>.new()
+    let text: String = src.text
+    match d {
+        ast::Decl.Struct => {
+            out->push(text_before_members(d, d.value.name, text))
+            for f in d.value.fields {
+                out->push(member_row(f.name, f.key, field_end(f, src), src))
+            }
+        }
+        ast::Decl.Enum => {
+            out->push(text_before_members(d, d.value.name, text))
+            for v in d.value.variants {
+                var end: u32 = name_end(v.name, src)
+                for f in v.fields {
+                    end = math::max(end, field_end(f, src))
+                }
+                out->push(member_row(v.name, v.value, end, src))
+            }
+        }
+        _ => {}
+    }
+    return out
+}
+
+fn text_before_members(d: ast::Decl, name: ast::Name, text: String) index::Member {
+    let start = usize(begins_at(d, text))
+    var open = usize(name.start)
+    for open < text.len() && text[open] != '{' {
+        open += 1
+    }
+    return index::Member{ name: 0, text: index::digest(text[start..<open]) }
+}
+
+fn name_end(name: ast::Name, src: diag::Source) u32 {
+    return name.start + u32(name.text(src).len())
+}
+
+fn field_end(f: ast::Field, src: diag::Source) u32 {
+    let end: u32 = math::max(f.mark_at, name_end(f.type_name, src))
+    if f.key != null {
+        return math::max(end, f.key.end)
+    }
+    return end
+}
+
+fn member_row(name: ast::Name, mark: ?ast::WireMark, end: u32, src: diag::Source) index::Member {
+    let text: String = src.text
+    var start = usize(name.start)
+    var stop: u32 = end
+    if mark != null {
+        start = math::min(start, usize(mark.start))
+        stop = math::max(stop, mark.end)
+    }
+    // `pub` and the like stand before it, after its line's beginning or what is before it there.
+    for start > 0 && (is_lower(text[start - 1]) || text[start - 1] == ' ') {
+        start -= 1
+    }
+    for text[start] == ' ' {
+        start += 1
+    }
+    return index::Member{
+        name: u32.wrap(index::word(name.text(src))),
+        text: index::digest(text[start..<text_end(text, stop)]),
+    }
+}
+
+fn is_lower(c: u8) bool {
+    return c >= 'a' && c <= 'z'
+}
+
+fn flag_if(on: bool, bit: u32) u32 {
+    if on {
+        return bit
+    }
+    return 0
+}
+
+// All but the digests. Its `end` is 0 where the tree doesn't have it.
+fn row_before_digests(d: ast::Decl, src: diag::Source, scope: u64) index::Declaration {
+    let start: u32 = begins_at(d, src.text)
+    let name: ast::Name
+    let kind: index::Kind
+    let end: u32
+    var flags: u32 = 0
+    var exported = false
+    match d {
+        ast::Decl.Func => return declared_function(d.value, src, scope, start)
+        ast::Decl.Test => {
+            return index::Declaration{
+                head: 0,
+                start: start,
+                open: d.value.open,
+                end: d.value.end + 1,
+                flags: index::Kind.Test.tag() | marked_for_c(d.value.marks, src),
+                // No type has a keyword for a name, so this is no function's.
+                key: index::key(scope, "test", d.value.name),
+                ..
+            }
+        }
+        ast::Decl.Struct => {
+            name = d.value.name
+            kind = index::Kind.Struct
+            end = d.value.end + 1
+            flags = flag_if(d.value.public, index::PUBLIC)
+            flags |= flag_if(d.value.params.len() != 0, index::STAYS)
+            exported = d.value.exported != null
+        }
+        ast::Decl.Enum => {
+            name = d.value.name
+            kind = index::Kind.Enum
+            end = d.value.end + 1
+            flags = flag_if(d.value.public, index::PUBLIC)
+            flags |= flag_if(d.value.params.len() != 0, index::STAYS)
+        }
+        ast::Decl.Interface => {
+            name = d.value.name
+            kind = index::Kind.Interface
+            end = d.value.end + 1
+            flags = flag_if(d.value.public, index::PUBLIC)
+        }
+        ast::Decl.Alias => {
+            name = d.value.name
+            kind = index::Kind.Alias
+            end = 0
+            flags = flag_if(d.value.public, index::PUBLIC)
+        }
+        ast::Decl.Const => {
+            name = d.value.name
+            kind = index::Kind.Constant
+            end = 0
+            flags = flag_if(d.value.public, index::PUBLIC)
+            exported = d.value.exported != null
+        }
+        ast::Decl.Builtin => {
+            // Of the library alone, which has no index.
+            name = d.value.name
+            kind = index::Kind.Alias
+            end = 0
+        }
+    }
+    let written: String = name.text(src)
+    var row = index::Declaration{
+        name: index::word(written),
+        head: 0,
+        start: start,
+        open: end,
+        end: end,
+        flags: flags | kind.tag() | flag_if(exported, index::EXPORT),
+        key: index::key(scope, "", written),
+        members: members_of_type(d, src),
+        ..
+    }
+    if exported {
+        row.export_key = index::key(index::EXPORTED, "", written)
+    }
+    return row
+}
+
+fn marked_for_c(marks: []ast::Mark, src: diag::Source) u32 {
+    return flag_if(ast::CcallMark.of(marks, src) != null, index::MARKED_FOR_C)
+}
+
+fn declared_function(f: ast::Fn, src: diag::Source, scope: u64, start: u32) index::Declaration {
+    var row = index::Declaration{
+        head: 0,
+        start: start,
+        open: f.open,
+        end: f.end + 1,
+        flags: index::Kind.Function.tag()
+        | flag_if(f.public, index::PUBLIC)
+        | flag_if(f.exported != null, index::EXPORT)
+        | flag_if(f.on_value, index::ON_VALUE)
+        | flag_if(f.operator != null, index::OPERATOR)
+        | flag_if(f.type_params.len() != 0, index::STAYS)
+        | marked_for_c(f.marks, src),
+        ..
+    }
+    if f.bodyless {
+        row.end = f.end
+        row.open = f.end
+    }
+    if f.operator != null {
+        // Its operands may be written with a module's name: then that type is another's, and one of
+        // them is this module's.
+        for i, p in f.params {
+            let type_name: String = ast::attachment_base(p.type_name.text(src))
+            if i < 2 {
+                row.owners[i] = index::key(scope, "", type_name)
+            }
+        }
+        return row
+    }
+    let name: String = f.name.text(src)
+    row.name = index::word(name)
+    var owner = ""
+    let written: ?ast::Name = f.owner
+    if written != null {
+        owner = ast::attachment_base(written.text(src)).clone()
+        row.owners[0] = index::key(scope, "", owner)
+        row.flags |= flag_if(written.text(src).len() != owner.len(), index::STAYS)
+    } else if name == "main" {
+        row.flags |= index::MAIN
+    }
+    row.key = index::key(scope, owner, name)
+    if f.exported != null {
+        row.export_key = index::key(index::EXPORTED, "", name)
+    }
+    return row
+}

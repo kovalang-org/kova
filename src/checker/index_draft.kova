@@ -1,0 +1,200 @@
+//! The index that a check makes of its program: the declarations before the bodies, what each body
+//! uses while it is checked, and the types when all of them are made.
+
+import kova_compiler::ast
+import kova_compiler::cells
+import kova_compiler::checked
+import kova_compiler::identity
+import kova_compiler::index
+import kova_compiler::tables
+
+struct IndexDraft {
+    draft: index::Draft,
+    // By signature, from the program's first: the row of its declaration.
+    slots: List<u32>,
+    first_slot: u32,
+    // By job, the row of its declaration. The trees are elsewhere while the bodies are checked.
+    jobs: List<u32> = List<u32>.new(),
+    // The size class of the largest type.
+    biggest: u32 = 0,
+}
+
+fn IndexDraft.of(
+    units: []tables::Unit,
+    jobs: []PackageJob,
+    types: tables::TypeStore,
+    file_uses: []DeclarationUse,
+) IndexDraft {
+    var draft = index::Draft.new()
+    var count: usize = 0
+    for u in units {
+        count += u.file.decls.len()
+    }
+    draft->reserve(count)
+    for u in units {
+        let rows: FileRows = declarations_of(u)
+        var flags: u32 = 0
+        for i in u.file.imports {
+            if i.path == "c" {
+                flags = index::IMPORTS_C
+            }
+        }
+        let size = u32(u.src.text.len())
+        draft->file(file_who(u.src), module_scope(u.src), size, rows.rest, flags)
+        for i in u.file.imports {
+            draft->imports(i.binds(u.src), i.path)
+        }
+        draft->declarations(rows.declarations)
+    }
+    for use in file_uses {
+        let row: u32 = draft.row_at(use.unit, use.at)
+        if row != index::NONE {
+            draft->file_use(use.file, row)
+        }
+    }
+    var out = IndexDraft{
+        draft: own draft,
+        slots: List<u32>.new(),
+        first_slot: types.first_signature(),
+        ..
+    }
+    for sig in types.package_signatures() {
+        out.slots->push(out.signature_row(sig, types))
+    }
+    for job in jobs {
+        // The written half of a pair, if this is the other: both begin at the one place.
+        let row: u32 = out.job_row(job, units)
+        out.jobs->push(row)
+        let callee: ?tables::Callee = job.callee
+        if job.test_ || callee == null {
+            continue
+        }
+        out.slots[usize(job.slot - out.first_slot)] = row
+        if callee.type_params.len() != 0 || types.names_interface(callee.types) {
+            out.draft->flag(row, index::STAYS)
+        }
+    }
+    return out
+}
+
+// Of what no function is written for: a function that an interface asks for is the interface's, and
+// one that the compiler makes for a type is the type's.
+fn (x: IndexDraft).signature_row(sig: tables::SignatureRow, types: tables::TypeStore) u32 {
+    let owner: ?u32 = sig.callee.owner
+    if owner == null {
+        return index::NONE
+    }
+    return x.type_row(types.row(owner).decl(owner), types)
+}
+
+fn (x: IndexDraft).type_row(i: u32, types: tables::TypeStore) u32 {
+    let r: tables::TypeRow = types.row(i)
+    match r.src {
+        tables::SourceRef.File => return x.draft.row_at(usize(r.src.index), r.name_start.at())
+        _ => return index::NONE
+    }
+}
+
+fn (x: IndexDraft).job_row(job: PackageJob, units: []tables::Unit) u32 {
+    let d: ast::Decl = units[job.unit].file.decls[job.decl]
+    let row: u32 = x.draft.row_at(job.unit, tables::starts_at(d))
+    if row == index::NONE {
+        panic("a body outside the declarations of its file")
+    }
+    return row
+}
+
+// What the body of job `nth` does with functions, by their slots.
+fn (x: mut IndexDraft)->body(
+    nth: usize,
+    called: []u32,
+    values: []u32,
+    reached: []u32,
+    calls_c: bool,
+) {
+    let from: usize = x.draft.begin_body()
+    x->add(from, called, index::CALLED)
+    x->add(from, values, index::TAKEN)
+    x->add(from, reached, index::REACHED)
+    x.draft->end_body(x.jobs[nth], from, flag_if(calls_c, index::CALLS_C))
+}
+
+// The body of job `nth` got a message, or made something that isn't silent.
+fn (x: mut IndexDraft)->said(nth: usize) {
+    x.draft->flag(x.jobs[nth], index::SAID)
+}
+
+fn (x: mut IndexDraft)->add(from: usize, slots: []u32, how: u32) {
+    for slot in slots {
+        // The library is in the key of what holds the index.
+        if slot < x.first_slot || usize(slot - x.first_slot) >= x.slots.len() {
+            continue
+        }
+        let row: u32 = x.slots[usize(slot - x.first_slot)]
+        if row != index::NONE {
+            x.draft->use(from, (row << index::HOW_BITS) | how)
+        }
+    }
+}
+
+// What the program's types are, once every type is made. What a body finds of one is asked of `walk`,
+// as bodies do. `layouts` are of all types, and are the same afterwards. No answer about a type may
+// depend on which were asked about before, so `backwards` changes nothing.
+fn (x: mut IndexDraft)->types(
+    declaring: cells::Declarations,
+    walk: mut Walk,
+    input: mut BodyInput,
+    layouts: mut tables::Layouts,
+    backwards: bool,
+) {
+    x.biggest = layouts.biggest()
+    let kept: List<checked::Layout> = layouts->with_parameters(input.types)
+    var known: tables::Natures = tables::Natures.new(input.types)
+    var held = List<u32>.new()
+    var holds = List<u32>.new()
+    let rows: List<u32> = input.types.program_types(declaring)
+    for k in 0..<rows.len() {
+        let i: u32
+        if backwards {
+            i = rows[rows.len() - 1 - k]
+        } else {
+            i = rows[k]
+        }
+        let row: u32 = x.type_row(i, input.types)
+        if row == index::NONE {
+            continue
+        }
+        let t: checked::Type = checked::Type.of_named(i)
+        let moves: bool = walk->move_plain(mut input, t) != tables::Plainness.Plain
+        let n: tables::Nature = input.types.nature(i, moves, layouts.named(i).size, mut known)
+        input.types.held_declarations(i, mut held)
+        holds->clear()
+        for h in held {
+            let of: u32 = x.type_row(h >> 1, input.types)
+            if of != index::NONE {
+                holds->push((of << 1) | (h & 1))
+            }
+        }
+        x.draft->type_(row, n.bits, n.interfaces, holds)
+    }
+    layouts.layouts = own kept
+}
+
+// All that every body rests on and that no declaration of the program says: what the command asks
+// for, the packages, and the path of each file's module, in the order of the files. The library and
+// the target are in the key of what holds the index, with the compiler. C headers are apart, as only
+// reading them tells whether they are the same.
+pub fn index_context(request: tables::Request, modules: []String) [2]u64 {
+    var asked: tables::Request = request.clone()
+    // Not known yet when a later check asks. The first follows from the headers, the second from
+    // the files.
+    asked.c_tables->clear()
+    asked.packages.test_modules->clear()
+    var d: identity::Digest = asked.told()
+    d->texts(modules)
+    let whole: ?identity::Answer = d->end()
+    if whole == null {
+        panic("a request names no row")
+    }
+    return whole.words()
+}

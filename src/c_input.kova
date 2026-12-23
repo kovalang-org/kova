@@ -130,16 +130,11 @@ pub fn read_headers(
             if p == null {
                 panic("a unit outside std without a package row")
             }
-            let rel: String
-            if p.dir.len() > 0 {
-                rel = joined(p.dir, "c.h")
-            } else {
-                rel = joined(dir, "c.h")
-            }
-            let real: ?String!std::IoError = fs::realpath(rel, io)
-            var header = Header{ prefix: p.name.clone(), path: rel.clone(), shown: "c.h", .. }
-            if real.error == null && real != null {
-                header.path = own real
+            var header = Header{
+                prefix: p.name.clone(),
+                path: header_path(p, dir, io),
+                shown: "c.h",
+                ..
             }
             if p.dep {
                 header.shown = "${p.name}@${p.version}/c.h"
@@ -189,6 +184,81 @@ pub fn read_headers(
         out.headers[k].table = own table
     }
     return out
+}
+
+fn header_path(p: package::Package, dir: String, io: std::Io) String {
+    let rel: String
+    if p.dir.len() > 0 {
+        rel = joined(p.dir, "c.h")
+    } else {
+        rel = joined(dir, "c.h")
+    }
+    let real: ?String!std::IoError = fs::realpath(rel, io)
+    if real.error == null && real != null {
+        return real
+    }
+    return rel
+}
+
+// What reading them looked at, for `headers_same`: each file with the digest of its bytes, and each
+// place where one was looked for and there was none, so that a new one that would now be found
+// first is seen too. Null if the reads weren't observed.
+pub fn (read: Headers).looked_at() ?List<u8> {
+    var out = List<u8>.new()
+    for h in read.headers {
+        let t: ?c_table::Table = h.table
+        if t == null {
+            continue
+        }
+        let receipt: ?c_table::Receipt = t.receipt()
+        if receipt == null || receipt.trace == null {
+            return null
+        }
+        var places: List<c_table::Observation> = receipt.trace.observations.clone()
+        for o in mut places {
+            if o.path.local && o.source != null {
+                // Of this checkout. Such a file is always compared by its bytes.
+                o.source.inode = 0
+                o.source.mtime = c_table::Timestamp{ low: 0, high: 0 }
+                o.source.ctime = c_table::Timestamp{ low: 0, high: 0 }
+            }
+        }
+        let seen: List<u8> = c_build::encode_manifest([32]u8.filled(0), t.wire_bytes(), places)
+        out->append(u32.to_little_endian(h.dep ?? u32.MAX))
+        out->append(u32.to_little_endian(u32(seen.len())))
+        out->append(own seen)
+    }
+    return out
+}
+
+// Whether each package's `c.h` would still be read from the same files, whichever checkout those
+// that `packages` names are in. `dir` is the directory of the package being checked.
+pub fn headers_same(looked_at: []u8, dir: String, packages: package::Packages, io: std::Io) bool {
+    var at: usize = 0
+    for at < looked_at.len() {
+        let row: u32 = u32.from_little_endian(looked_at[at..<(at + 4)])
+        let size = usize(u32.from_little_endian(looked_at[(at + 4)..<(at + 8)]))
+        at += 8
+        let p: ?package::Package
+        if row == u32.MAX {
+            p = packages.root
+        } else {
+            p = packages.get(row)
+        }
+        let seen: ?c_build::Manifest = c_build::decode_manifest(
+            List<u8>.from(looked_at[at..<(at + size)]),
+        )
+        at += size
+        if p == null || seen == null {
+            return false
+        }
+        let root: String = path::dirname(header_path(p, dir, io)).clone()
+        var places: List<c_table::Observation> = seen.observations.clone()
+        if !c_build::validate(root, seen.names(), mut places, true) {
+            return false
+        }
+    }
+    return true
 }
 
 fn unit_package(units: []tables::Unit, k: usize) ?u32 {
