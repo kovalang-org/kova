@@ -21,8 +21,10 @@ void kova_notes_unit(uint32_t kind, uint32_t number, bool planned, bool making);
 void kova_notes_unit_failed(void);
 // Whether what each unit asked is kept until the image is made, and then written out.
 bool kova_notes_keeping(void);
-// Whether the units of an image are planned and made last to first.
-bool kova_notes_backwards(void);
+// Whether an image's functions are planned last to first, and whether its units are made so: two
+// switches, as the plan numbers what the units are made by, and both together undo each other.
+bool kova_notes_plan_backwards(void);
+bool kova_notes_units_backwards(void);
 // The present unit made the definition the caller knows as `index`.
 void kova_notes_product(uint32_t index);
 // For each reader of a unit, in turn: the products, as UINT64_MAX and an index each; then the

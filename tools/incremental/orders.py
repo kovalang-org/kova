@@ -5,13 +5,20 @@
 
 A unit is a function with its closures, loop passes and tasks, or a generated definition by itself (`cells::Unit`). A stored
 unit is linked when all it read is the same, so each must note all it reads, whatever was made before it. Each program is
-built again with its functions planned last to first and its units made last to first (KOVA_INTERNAL_UNITS_BACKWARDS). Both must
+built three times: as usual, with its functions planned last to first (KOVA_INTERNAL_PLAN_BACKWARDS), and with its units made
+last to first (KOVA_INTERNAL_UNITS_BACKWARDS). All must
 
   - end alike: exit code, output, products byte for byte, a test's image function by function;
   - make the same units, each of which asked the same questions and made the same definitions, all of them named for it.
 
-A read that is noted only by the unit that asked first, or for a unit that happened to be made before, differs. One that is
-noted by no unit in either order doesn't show here: `src/cells` leaves no way to read without noting.
+A read that is noted only by the unit that asked first, or for a unit that happened to be made before, differs. A program
+fails too if it was built and no image was compared, if units of some scope were made in one order every time, or if a name
+stands for two things, which would hide a difference between them.
+
+Not seen here:
+  - a read that no unit notes in any order: the types of `src/cells` have to note it;
+  - one that only start-up notes, or an operator that others inline, and others share: start-up is made first in every
+    order, then those operators, and cleanups last.
 
 A third build checks the function bodies last to first (KOVA_INTERNAL_CHECK_BACKWARDS) and must end like the first. Types and
 bodies are numbered in the order of checking, so its units aren't compared, nor its messages: `check_cases.py` does that.
@@ -29,6 +36,7 @@ import os
 from pathlib import Path
 import re
 import shlex
+import signal
 import subprocess
 import sys
 import tempfile
@@ -39,8 +47,8 @@ import reuse_programs  # noqa: E402
 
 ROOT = reuse.ROOT
 COMMANDS = ('build', 'test')
-ORDERS = {'forwards': {}, 'backwards': {'KOVA_INTERNAL_UNITS_BACKWARDS': '1'},
-          'checked backwards': {'KOVA_INTERNAL_CHECK_BACKWARDS': '1'}}
+# The plan numbers the units, so both switches at once would make many of them in the usual order again.
+ORDERS = {'planned backwards': {'KOVA_INTERNAL_PLAN_BACKWARDS': '1'}, 'made backwards': {'KOVA_INTERNAL_UNITS_BACKWARDS': '1'}}
 SHOWN = 6  # of each kind of difference
 
 
@@ -50,27 +58,49 @@ def questions():
     return {number: name for name, number in re.findall(r'Question\.(\w+) => return (\d+)', source)}
 
 
-def units(dump):
-    """The units of the images in a dump, each with how often its reads weren't all known, what it asked and what it made."""
-    images = []
+class Image:
+    """One image of a dump: its units by name, each with how often its reads weren't all known, what it asked and what it made."""
+
+    def __init__(self):
+        self.units = {}
+        self.turns = defaultdict(dict)  # by the scope of what they made, the units in the order they were made; as `plan`, planned
+        self.numbers = defaultdict(set)  # what each name stands for in this one build
+
+    def clashes(self):
+        """Names that stand for more than one thing: a difference between those would look like none."""
+        return sorted(' '.join(name) for name, numbers in self.numbers.items() if len(numbers) > 1)
+
+
+SCOPE = re.compile(r'core \w+(?: method)?|\w+')
+
+
+def images(dump):
+    found = []
     for line in dump.splitlines():
         kind, *row = line.split('\t')
         if kind == 'image':
-            images.append({})
+            found.append(Image())
         elif kind == 'unit':
-            unit = images[-1].setdefault(row[1], {'unknown': 0, 'asked': set(), 'made': []})
-            unit['unknown'] += row[0] == 'unknown'
+            known, number, name = row
+            unit = found[-1].units.setdefault(name, {'unknown': 0, 'asked': set(), 'made': []})
+            unit['unknown'] += known == 'unknown'
+            found[-1].numbers['unit', name].add(number)
+            if name.startswith('function '):
+                found[-1].turns['plan'][name] = None
         elif kind == 'asked':
-            unit['asked'].add(tuple(row))
+            tag, number, name = row
+            unit['asked'].add((tag, name))
+            found[-1].numbers[tag, name].add(number)
         elif kind == 'made':
             unit['made'].append(row[0])
+            found[-1].turns[SCOPE.match(row[0])[0]][name] = None
         else:
             raise ValueError(f'a line of the units: {line!r}')
-    for image in images:
-        for unit in image.values():
+    for image in found:
+        for unit in image.units.values():
             unit['made'].sort()
     # The images of a command may be made side by side.
-    return sorted(images, key=lambda image: sorted(image))
+    return sorted(found, key=lambda image: sorted(image.units))
 
 
 # What a unit of each kind makes, by how the names of its definitions begin before the unit's own name. A closure is named
@@ -78,6 +108,7 @@ def units(dump):
 OWN = {'function': r'kova |core closure (c\d+\.)+|(core blocking [br]|core continuation \d+_|core task \d+\.\w+\.)(c\d+\.)*',
        'cleanup': 'core cleanup ', 'table': 'core witness ', 'method': 'core witness method ',
        'adapter': '', 'recipe': '', 'inbound': ''}
+STARTUP = re.compile(r'C main|runtime kova_native_test_\d+|core test .*')
 CLOSURE = re.compile(r'core closure c\d+\.')  # a function's own: it may not be a unit by itself
 
 
@@ -85,7 +116,7 @@ def foreign(name, made):
     """Whether a definition isn't the unit's own by its name."""
     kind, _, of = name.partition(' ')
     if kind == 'startup':
-        return False
+        return not STARTUP.fullmatch(made)
     return not (made.endswith(of) and re.fullmatch(OWN[kind], made[:-len(of)])) or kind == 'adapter' and bool(CLOSURE.match(made))
 
 
@@ -93,29 +124,45 @@ def some(rows):
     return [*rows[:SHOWN], *([f'and {len(rows) - SHOWN} more'] if len(rows) > SHOWN else [])]
 
 
-def differences(one, other, names):
-    """What differs between the images of two orders, and which units made what isn't theirs."""
-    if len(one) != len(other):
-        return [f'{len(one)} images forwards, {len(other)} backwards']
+def differences(usual, other, order, names):
+    """What differs between the images of two orders."""
+    if len(usual) != len(other):
+        return [f'{len(usual)} images as usual, {len(other)} {order}']
     found = []
-    for a, b in zip(one, other):
-        for where, here, there in (('forwards', a, b), ('backwards', b, a)):
+    for image, reordered in zip(usual, other):
+        a, b = image.units, reordered.units
+        sides = (('as usual', a, b), (order, b, a))
+        for where, here, there in sides:
             if missing := sorted(here.keys() - there.keys()):
-                found.append(f'units made only {where}: ' + '; '.join(some(missing)))
+                found.append(f'units present only {where}: ' + '; '.join(some(missing)))
         differ = [name for name in a if name in b and a[name] != b[name]]
         for name in differ[:SHOWN]:
             found.append(f'unit {name}')
-            for where, here, there in (('forwards', a[name], b[name]), ('backwards', b[name], a[name])):
+            for where, here, there in ((where, here[name], there[name]) for where, here, there in sides):
                 asked = [f'{names.get(tag, tag)} {of}' for tag, of in sorted(here['asked'] - there['asked'])]
                 found += [f'  asked only {where}: {line}' for line in some(asked)]
-                found += [f'  made only {where}: {line}' for line in some(sorted((Counter(here['made']) - Counter(there['made'])).elements()))]
+                found += [f'  present only {where}: {line}' for line in some(sorted((Counter(here['made']) - Counter(there['made'])).elements()))]
                 if here['unknown'] > there['unknown']:
                     found.append(f'  reads that nobody knows only {where}')
         if len(differ) > SHOWN:
             found.append(f'and {len(differ) - SHOWN} more units')
-        strangers = [f'unit {name} made {made}' for name, unit in a.items() for made in unit['made'] if foreign(name, made)]
-        found += [f'not its own: {line}' for line in some(strangers)]
     return found
+
+
+def untrue(images_by_order):
+    """What makes the comparison itself worth nothing, or is wrong in every order."""
+    found = []
+    for images in images_by_order.values():
+        for image in images:
+            found += [f'one name for two things: {clash}' for clash in some(image.clashes())]
+    usual, *others = images_by_order.values()
+    for image, *reordered in zip(usual, *others):
+        found += [f'in the same order every time: {scope}: {"; ".join(some([*turn]))}' for scope, turn in image.turns.items()
+                  if scope != 'core cleanup'  # it may be found in the code of another, and then comes after it
+                  and len(turn) > 1 and all([*turn] == [*other.turns[scope]] for other in reordered)]
+        found += [f'not its own: {line}' for line in some([
+            f'unit {name} made {made}' for name, unit in image.units.items() for made in unit['made'] if foreign(name, made)])]
+    return [*dict.fromkeys(found)]
 
 
 class Orders:
@@ -123,41 +170,48 @@ class Orders:
         self.kova, self.commands, self.work, self.jobs, self.repeat = kova, commands, work, jobs, repeat
         self.names = questions()
 
-    def run(self, program, command, folder, order):
-        root, dump, functions = folder / 'src', folder / f'units.{order}', folder / 'image'
+    def run(self, program, command, folder, switches):
+        root, dump, functions = folder / 'src', folder / 'units', folder / 'image'
         reuse.put(root, program.files)  # and no products of an earlier run
+        dump.unlink(missing_ok=True)
         functions.unlink(missing_ok=True)
         kept = {name: value for name, value in os.environ.items() if not name.startswith(('KOVA_REUSE', 'KOVA_INTERNAL'))}
-        env = kept | program.env | ORDERS[order] | {
+        env = kept | program.env | switches | {
             'XDG_CACHE_HOME': str(folder / 'cache'), 'KOVA_REUSE': 'off',
             'KOVA_INTERNAL_UNIT_READS': str(dump), 'KOVA_INTERNAL_RESULT_HASHES': str(functions)}
         if command == 'test':
             env['KOVA_INTERNAL_RESULT_HASHES_ONLY'] = '1'
         cwd = root / program.cwd
         argv = [str(self.kova), command, '--no-cache', program.targets.get(command, '.')]
-        ran = subprocess.run(argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True,
-                             errors='replace', timeout=reuse.TIMEOUT)
+        try:
+            ran = subprocess.run(argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                                 errors='replace', timeout=reuse.TIMEOUT)
+        except subprocess.TimeoutExpired:
+            ran = subprocess.CompletedProcess(argv, -signal.SIGKILL, '', f'no end after {reuse.TIMEOUT} s')
         products = {name: data for name, data in reuse.tree(root, skip=()).items() if 'kova-out/' in name}
         image = reuse.image(functions.read_text(errors='replace')) if functions.exists() else {}
         parts = {'exit': ran.returncode, 'output': ran.stdout, 'diagnostics': ran.stderr, 'products': products, **image}
-        return reuse.Result(parts, ''), units(dump.read_text(errors='replace')) if dump.exists() else []
+        return reuse.Result(parts, ''), images(dump.read_text(errors='replace')) if dump.exists() else []
 
     def compare(self, program, command):
         """What is wrong with one program under one command, and how many units and questions were compared."""
         with tempfile.TemporaryDirectory(dir=self.work) as folder:
-            (forwards, one), (backwards, other), (checked, _) = (self.run(program, command, Path(folder), order) for order in ORDERS)
-        checked.parts['diagnostics'] = forwards.parts['diagnostics']
-        if sorted(checked.parts['output'].splitlines()) == sorted(forwards.parts['output'].splitlines()):
-            checked.parts['output'] = forwards.parts['output']  # which files got types is told in the order of checking
-        wrong = [text.replace('clean', 'forwards').replace('reusing', order) for order, result in
-                 (('backwards', backwards), ('checked backwards', checked)) for text in reuse.differences(forwards, result)]
-        code = forwards.parts['exit']
+            ran = {order: self.run(program, command, Path(folder), switches) for order, switches in {'as usual': {}, **ORDERS}.items()}
+        usual, one = ran['as usual']
+        wrong = []
+        for order in ORDERS:
+            result, other = ran[order]
+            wrong += [f'{order}: {text}' for text in reuse.differences(usual, result, 'as usual', order)]
+            wrong += differences(one, other, order, self.names)
+        wrong += untrue({order: images for order, (_, images) in ran.items()})
+        code = usual.parts['exit']
         if code < 0 or program.must_build and code != 0:
-            wrong.append(f'exit {code}: ' + forwards.parts['diagnostics'][-2000:] + forwards.parts['output'][-2000:])
-        wrong += differences(one, other, self.names)
-        counts = Counter(programs=1, images=len(one), units=sum(map(len, one)),
-                         questions=sum(len(unit['asked']) for image in one for unit in image.values()),
-                         unknown=sum(bool(unit['unknown']) for image in one for unit in image.values()))
+            wrong.append(f'exit {code}: ' + usual.parts['diagnostics'][-2000:] + usual.parts['output'][-2000:])
+        elif code == 0 and not one:
+            wrong.append('no image was compared')
+        counts = Counter(programs=1, images=len(one), units=sum(len(image.units) for image in one),
+                         questions=sum(len(unit['asked']) for image in one for unit in image.units.values()),
+                         unknown=sum(bool(unit['unknown']) for image in one for unit in image.units.values()))
         if wrong:
             print(f'DIFFERS {program.name}: {command}', *('  ' + line for line in wrong),
                   '  again: ' + self.repeat(program.name, command), sep='\n', flush=True)

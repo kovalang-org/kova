@@ -66,10 +66,11 @@ static bool asked_for(_Atomic int *known, const char *name) {
     return w;
 }
 
-static _Atomic int wanted = -1, keeping = -1, backwards = -1;
+static _Atomic int wanted = -1, keeping = -1, units_backwards = -1, plan_backwards = -1;
 
 bool kova_notes_keeping(void) { return asked_for(&keeping, "KOVA_INTERNAL_UNIT_READS"); }
-bool kova_notes_backwards(void) { return asked_for(&backwards, "KOVA_INTERNAL_UNITS_BACKWARDS"); }
+bool kova_notes_units_backwards(void) { return asked_for(&units_backwards, "KOVA_INTERNAL_UNITS_BACKWARDS"); }
+bool kova_notes_plan_backwards(void) { return asked_for(&plan_backwards, "KOVA_INTERNAL_PLAN_BACKWARDS"); }
 bool kova_notes_wanted(void) {
     return asked_for(&wanted, "KOVA_INTERNAL_RECORD_READS") || kova_notes_keeping();
 }

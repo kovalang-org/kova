@@ -174,7 +174,7 @@ class Runner:
         return Result(parts, ''.join(REPORT.findall(err)))
 
 
-def differences(clean, reused):
+def differences(clean, reused, one='clean', other='reusing'):
     """Each part that differs, with what in it does."""
     found = []
     for part, want in clean.parts.items():
@@ -185,10 +185,10 @@ def differences(clean, reused):
             names = sorted(name for name in want.keys() | got.keys() if want.get(name) != got.get(name))
             found.append(f'{part}: {len(names)} differ: {", ".join(names[:4])}')
         elif isinstance(want, str):
-            lines = difflib.unified_diff(want.splitlines(), got.splitlines(), 'clean', 'reusing', lineterm='', n=1)
+            lines = difflib.unified_diff(want.splitlines(), got.splitlines(), one, other, lineterm='', n=1)
             found.append(f'{part}:\n' + '\n'.join('    ' + line[:300] for line in islice(lines, 40)))
         else:
-            found.append(f'{part}: clean {want}, reusing {got}')
+            found.append(f'{part}: {one} {want}, {other} {got}')
     return found
 
 
