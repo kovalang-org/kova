@@ -6,11 +6,14 @@
 //! another local path.
 //!
 //! The build takes, for each package, the highest version that any package in
-//! the graph asks for, and one copy of it (minimal version selection): every
-//! version asked for is read, for the versions its own manifest asks for, then
-//! the highest of each package is taken, and of those only the packages
-//! reached from the one being built. There is no lockfile: the manifests say
-//! it all. A dependency that asks for the package being built gets it.
+//! the graph asks for (minimal version selection): every version asked for is
+//! read, for the versions its own manifest asks for, then the highest on each
+//! line of each package is taken, and of those only the packages reached from
+//! the one being built. A line is a major version, 0.x and 1.x being one. A
+//! build has one copy of each package, so reaching two lines of one is an
+//! error. There is no lockfile: the manifests say it all. A dependency that
+//! asks for the package being built gets it, and one that asks for a package
+//! with a local copy gets that, whatever the line.
 //!
 //! A fetched package is kept in one cache per machine,
 //! `$XDG_CACHE_HOME/kova/deps/` or `~/.cache/kova/deps/`, in a directory named
@@ -59,7 +62,8 @@ pub struct Found {
     pub dir: String,
     pub label: String,
     pub manifest: Manifest,
-    pub overrides_git: bool = false,
+    // What the build says of a local copy used in place of what was asked for.
+    pub note: String = "",
 }
 
 // Where a copy of a package came from.
@@ -133,12 +137,12 @@ struct Line implements std::Equality {
     index: u32,
 }
 
-// A line met in the graph; `by`, the fetched package whose manifest holds it,
-// as "`left` 1.0.0", or empty for a local manifest; and `top`, the root line
-// that brings it in (itself, for a line of the package being built).
+// A line met in the graph; the node whose manifest holds it, null for the
+// package being built; and `top`, the root line that brings it in (itself, for
+// a line of the package being built).
 struct Ask {
     line: Line,
-    by: String = "",
+    node: ?u32 = null,
     top: Line,
 }
 
@@ -147,7 +151,6 @@ struct Choice {
     version: String,
     node: ?u32,
     from_path: bool = false,
-    overrides_git: bool = false,
 }
 
 // How a resolution may fetch: the build's, or `kova add`'s, which may read a
@@ -203,10 +206,18 @@ struct Resolver {
     manifests: List<Manifest>,
     nodes: List<Node> = List<Node>.new(),
     choices: List<Choice> = List<Choice>.new(),
-    // Each package's choice, by name.
+    // Each choice, by the package's name for a local copy, which answers every
+    // request, and by its name and line for a Git version, as `json@2`.
     chosen: Map<String, usize> = Map<String, usize>.new(),
+    // Each version asked for, by `name@version`: its node, or null when it
+    // couldn't be had.
+    asked: Map<String, ?u32> = Map<String, ?u32>.new(),
+    // The packages asked for from two URLs, by name.
+    split: Map<String, bool> = Map<String, bool>.new(),
     // The packages a local path dependency is being read for, against a cycle.
     active: List<String> = List<String>.new(),
+    // Whether `kova add` proposes this graph.
+    adding: bool = false,
 }
 
 fn (rs: Resolver).require(l: Line) Require in rs {
@@ -221,13 +232,14 @@ fn (rs: Resolver).root() Manifest in rs {
     return rs.manifests[0]
 }
 
-fn (rs: mut Resolver)->choose(name: String, c: own Choice) {
-    let at: ?usize = rs.chosen.get(name)
+// `key` as in `chosen`.
+fn (rs: mut Resolver)->choose(key: String, c: own Choice) {
+    let at: ?usize = rs.chosen.get(key)
     if at != null {
         rs.choices[at] = own c
         return
     }
-    rs.chosen->put(name.clone(), rs.choices.len())
+    rs.chosen->put(key.clone(), rs.choices.len())
     rs.choices->push(own c)
 }
 
@@ -245,10 +257,24 @@ fn (rs: mut Resolver)->add_manifest(m: own Manifest) u32 {
 // own. A dependency's manifest is its author's: the fix is a version that
 // doesn't ask for it.
 fn (rs: Resolver).fix_at(a: Ask, fix: String) String {
-    if a.by.len() == 0 {
+    let by: String = rs.author(a)
+    if by.len() == 0 {
         return fix.clone()
     }
-    return rs.theirs(a.by, a.top)
+    return rs.theirs(by, a.top)
+}
+
+// The fetched package whose manifest holds `a`'s line, as "`left` 1.0.0";
+// empty for a local manifest, which the user can change.
+fn (rs: Resolver).author(a: Ask) String {
+    if a.node == null {
+        return ""
+    }
+    let n: Node = rs.nodes[usize(a.node)]
+    match n.origin {
+        NodeOrigin.Path => return ""
+        NodeOrigin.Git => return "`${n.name}` ${n.version}"
+    }
 }
 
 // The fix of an error in the manifest of `by`, as "`left` 1.0.0", which the
@@ -290,15 +316,11 @@ fn (rs: Resolver).hash_mismatch(
     )
 }
 
-// The note for each local package used in place of a Git line.
+// The notes of the local copies used in place of what was asked for.
 pub fn override_notes(found: []Found) String {
     var out = ""
     for d in found {
-        if d.overrides_git {
-            out->append(
-                "note: using `${d.manifest.name}` at `${d.package.local ?? ""}` instead of the Git dependency\n",
-            )
-        }
+        out->append(d.note)
     }
     return out
 }
@@ -375,7 +397,8 @@ fn (root: own Manifest).resolve_graph(
     io: std::Io,
 ) Resolved!std::IoError {
     let before: usize = diags.items.len()
-    var rs = Resolver{ manifests: List<Manifest>.from([own root]), .. }
+    let repairing: bool = fetching != null && fetching.repairing
+    var rs = Resolver{ manifests: List<Manifest>.from([own root]), adding: repairing, .. }
     var paths = false
     for r in rs.root().requires {
         paths = paths || r.is_path()
@@ -396,18 +419,16 @@ fn (root: own Manifest).resolve_graph(
         let line = Line{ manifest: 0, index: u32(i) }
         queue->push(Ask{ line: line, top: line, .. })
     }
-    // Each version asked for, by `name@version`: its node, or null when it
-    // couldn't be had.
-    var asked = Map<String, ?u32>.new()
     // The first Git line that asks for each package, by name.
-    var first = Map<String, Line>.new()
+    var first = Map<String, Ask>.new()
+    var splits: usize = 0
     var expanded = Map<String, bool>.new()
     var cache: ?String = own cached
     var cache_tried: bool = fetching == null
     var sweep = true
     var i: usize = 0
     for i < queue.len() {
-        let a: Ask = queue[i].clone()
+        let a: Ask = queue[i]
         i += 1
         let r: Require = rs.require(a.line).clone()
         if r.name == rs.root().name {
@@ -416,7 +437,6 @@ fn (root: own Manifest).resolve_graph(
         let at: ?usize = rs.chosen.get(r.name)
         if at != null && rs.choices[at].from_path {
             if !r.is_path() {
-                rs.choices[at].overrides_git = true
                 continue
             }
             let node: ?u32 = rs.choices[at].node
@@ -424,7 +444,9 @@ fn (root: own Manifest).resolve_graph(
                 expanded->put(r.name.clone(), true)
                 let m: u32 = rs.nodes[usize(node)].manifest
                 for k in 0..<rs.manifests[usize(m)].requires.len() {
-                    queue->push(Ask{ line: Line{ manifest: m, index: u32(k) }, top: a.top, .. })
+                    queue->push(
+                        Ask{ line: Line{ manifest: m, index: u32(k) }, node: node, top: a.top },
+                    )
                 }
             }
             continue
@@ -434,38 +456,42 @@ fn (root: own Manifest).resolve_graph(
             continue
         }
         let url: String = r.url()
-        let f: ?Line = first.get(r.name)
+        let f: ?Ask = first.get(r.name)
         if f != null {
-            let first_url: String = rs.require(f).url().clone()
+            let first_url: String = rs.require(f.line).url().clone()
             if first_url != url {
                 if fetching == null {
                     continue
                 }
-                let f_src: diag::Source = rs.src(f)
-                let line: u32 = f_src.line_col(rs.require(f).at).line
+                let place: String = rs.place(f.line)
+                let by: String = rs.author(a)
                 // The line met first is the package's own when it lists the
                 // package: its URL is one the user can change.
                 let fix: String
-                if a.by.len() == 0 {
-                    fix = "fetch it from one place: write `git = \"${first_url}\"` here, or `git = \"${url}\"` at ${f_src.name}:${line}"
-                } else if f.manifest == 0 {
-                    fix = "${rs.theirs(a.by, a.top)}; or write `git = \"${url}\"` at ${f_src.name}:${line}"
+                if version_line(rs.require(f.line).version()) != version_line(r.version()) {
+                    // The first URL may not have this line's version.
+                    fix = rs.one_line_fix([f, a], true)
+                } else if by.len() == 0 {
+                    fix = "fetch it from one place: write `git = \"${first_url}\"` here, or `git = \"${url}\"` at ${place}"
+                } else if f.node == null {
+                    fix = "${rs.theirs(by, a.top)}; or write `git = \"${url}\"` at ${place}"
                 } else {
-                    fix = rs.theirs(a.by, a.top)
+                    fix = rs.theirs(by, a.top)
                 }
+                rs.split->put(r.name.clone(), true)
+                splits += 1
                 diags->add(
                     rs.src(a.line),
                     r.at,
                     "deps-source",
-                    "`${r.name}` is fetched from `${first_url}` at ${f_src.name}:${line}, and here from `${url}`: a build has one copy of each package",
+                    "`${r.name}` is fetched from `${first_url}` at ${place}, and here from `${url}`: a build has one copy of each package",
                     own fix,
                 )
                 continue
             }
         } else {
-            first->put(r.name.clone(), a.line)
+            first->put(r.name.clone(), a)
         }
-        let repairing: bool = fetching != null && fetching.repairing
         let can_read: bool = r.pin() != null || (repairing && a.line.manifest == 0)
         if !can_read && fetching != null {
             diags->add(
@@ -490,30 +516,24 @@ fn (root: own Manifest).resolve_graph(
             }
         }
         let key = "${r.name}@${r.version()}"
-        if !asked.contains(key) {
+        if !rs.asked.contains(key) {
             let loaded: ?u32
             if can_read && cache != null {
                 loaded = try rs->load_node(cache, a, fetching, mut sweep, mut pins, mut diags, io)
             } else {
                 loaded = null
             }
-            asked->put(key.clone(), loaded)
-            let pick: ?usize = rs.chosen.get(r.name)
+            rs.asked->put(key.clone(), loaded)
+            let line: String = on_line(r.name, r.version())
+            let pick: ?usize = rs.chosen.get(line)
             if pick == null || newer(r.version(), rs.choices[pick].version) {
-                rs->choose(r.name, Choice{ version: r.version().clone(), node: loaded, .. })
+                rs->choose(line, Choice{ version: r.version().clone(), node: loaded, .. })
             }
             if scope == Scope.Graph && loaded != null {
-                let n: Node = rs.nodes[usize(loaded)]
-                let by: String
-                if fetching != null {
-                    by = "`${n.name}` ${n.version}"
-                } else {
-                    by = ""
-                }
-                let m: u32 = n.manifest
+                let m: u32 = rs.nodes[usize(loaded)].manifest
                 for k in 0..<rs.manifests[usize(m)].requires.len() {
                     queue->push(
-                        Ask{ line: Line{ manifest: m, index: u32(k) }, by: by.clone(), top: a.top },
+                        Ask{ line: Line{ manifest: m, index: u32(k) }, node: loaded, top: a.top },
                     )
                 }
             }
@@ -521,7 +541,7 @@ fn (root: own Manifest).resolve_graph(
         if fetching == null {
             continue
         }
-        let node: ?u32 = asked.get(key) ?? null
+        let node: ?u32 = rs.asked.get(key) ?? null
         if node == null {
             continue
         }
@@ -536,10 +556,19 @@ fn (root: own Manifest).resolve_graph(
             NodeOrigin.Path => {}
         }
     }
-    if fetching != null && diags.items.len() > before {
+    // A version that couldn't be had leaves the graph unknown. A package with
+    // two URLs doesn't, but for what it brings in, which the walk leaves out.
+    if fetching != null && diags.items.len() > before + splits {
         return (own rs).finish_failed()
     }
-    return (own rs).reached(scope)
+    let walk: Walk = rs.walk(scope, false)
+    if fetching != null {
+        rs.refuse_lines(walk, mut diags)
+        if diags.items.len() > before {
+            return (own rs).finish_failed()
+        }
+    }
+    return (own rs).listed(own walk)
 }
 
 fn (rs: own Resolver).finish_failed() Resolved {
@@ -685,7 +714,7 @@ fn (rs: mut Resolver)->visit(
     }
     let name: String = n.name.clone()
     let version: String = n.version.clone()
-    rs->choose(name, Choice{ version: own version, node: read, from_path: true, .. })
+    rs->choose(name, Choice{ version: own version, node: read, from_path: true })
     return read
 }
 
@@ -837,49 +866,519 @@ fn (rs: mut Resolver)->take(id: u32) Fetched {
     return Fetched{ node: own n, manifest: own m }
 }
 
-// The selected versions reached from the root, in order: root lines first,
-// so `via` is null for a direct dependency even if another package also
-// lists it.
-fn (rs: own Resolver).reached(scope: Scope) Resolved {
-    var found = List<Found>.new()
-    var missing = List<Missing>.new()
-    var seen = Map<String, bool>.new()
-    // Each name to read, and the place in `found` of the root line's package
-    // that brings it in.
-    var reach = List<Reach>.new()
-    let root_name: String = rs.root().name.clone()
-    for r in rs.root().requires {
-        reach->push(Reach{ name: r.name.clone(), via: null })
+// A package reached from the one being built, which is the first step.
+struct Step {
+    name: String,
+    version: String,
+    // Null for the package being built, and where the cache lacks the version.
+    node: ?u32 = null,
+    from_path: bool = false,
+    // The request that leads here from the step `from`: on the shortest way
+    // from the root, and of those the one through the first package by name,
+    // then version, so the order of a manifest's lines changes nothing.
+    line: Line,
+    from: usize = 0,
+    depth: usize = 0,
+    // The step of the root line's package met first on the way here; null for
+    // a direct dependency.
+    via: ?usize = null,
+}
+
+// A request met on a walk: the step whose manifest holds it, and the step that
+// answers it, null for the package being built.
+struct Request {
+    line: Line,
+    by: usize,
+    to: ?usize,
+}
+
+struct Walk {
+    steps: List<Step>,
+    requests: List<Request> = List<Request>.new(),
+}
+
+// The packages reached from the root, nearest first and then as the lines are
+// written. Each request leads to its line's choice, or with `exact` to the
+// version it asks for, which walks every version read.
+fn (rs: Resolver).walk(scope: Scope, exact: bool) Walk {
+    let root: Manifest = rs.root()
+    let start = Line{ manifest: 0, index: 0 }
+    var w = Walk{
+        steps: List<Step>.from([
+            Step{ name: root.name.clone(), version: root.version.clone(), line: start, .. },
+        ]),
+        ..
     }
+    var met = Map<String, usize>.new()
     var k: usize = 0
-    for k < reach.len() {
-        let next: Reach = reach[k].clone()
+    for k < w.steps.len() {
+        let by: usize = k
         k += 1
-        if next.name == root_name || seen.contains(next.name) {
+        let node: ?u32 = w.steps[by].node
+        let m: u32
+        if by == 0 {
+            m = 0
+        } else if node == null || scope == Scope.Direct {
+            continue
+        } else {
+            m = rs.nodes[usize(node)].manifest
+        }
+        for i, r in rs.manifests[usize(m)].requires {
+            let line = Line{ manifest: m, index: u32(i) }
+            if r.name == root.name {
+                w.requests->push(Request{ line: line, by: by, to: null })
+                continue
+            }
+            let choice: ?Choice = rs.answer(r, exact)
+            if choice == null {
+                continue
+            }
+            let key = "${r.name}@${choice.version}"
+            let at: ?usize = met.get(key)
+            let to: usize = at ?? w.steps.len()
+            w.requests->push(Request{ line: line, by: by, to: to })
+            if at == null {
+                met->put(own key, to)
+                let via: ?usize
+                if by == 0 {
+                    via = null
+                } else {
+                    via = w.steps[by].via ?? by
+                }
+                let depth: usize = w.steps[by].depth + 1
+                w.steps->push(
+                    Step{
+                        name: r.name.clone(),
+                        version: choice.version.clone(),
+                        node: choice.node,
+                        from_path: choice.from_path,
+                        line: line,
+                        from: by,
+                        depth: depth,
+                        via: via,
+                    },
+                )
+            } else if (
+                w.steps[to].depth == w.steps[by].depth + 1
+                && w.steps[by].precedes(w.steps[w.steps[to].from])
+            ) {
+                w.steps[to].from = by
+                w.steps[to].line = line
+            }
+        }
+    }
+    return w
+}
+
+// What answers `r`; null where nothing does: a local package missing from a
+// query of the cache, or a package with two URLs.
+fn (rs: Resolver).answer(r: Require, exact: bool) ?Choice {
+    let local: ?usize = rs.chosen.get(r.name)
+    if local != null {
+        return rs.choices[local].clone()
+    }
+    if r.is_path() || rs.split.contains(r.name) {
+        return null
+    }
+    if exact {
+        let node: ?u32 = rs.asked.get("${r.name}@${r.version()}") ?? null
+        return Choice{ version: r.version().clone(), node: node, .. }
+    }
+    let at: ?usize = rs.chosen.get(on_line(r.name, r.version()))
+    if at == null {
+        return null
+    }
+    return rs.choices[at].clone()
+}
+
+fn (a: Step).precedes(b: Step) bool {
+    if a.name != b.name {
+        return a.name < b.name
+    }
+    return newer(b.version, a.version)
+}
+
+fn (s: Step).shown() String {
+    return "`${s.name}` ${s.version}"
+}
+
+fn (w: Walk).find(name: String, version: String) ?usize {
+    for i, s in w.steps {
+        if s.name == name && s.version == version {
+            return i
+        }
+    }
+    return null
+}
+
+// The steps from the root's to `at`, both included.
+fn (w: Walk).way(at: usize) List<usize> {
+    var out = List<usize>.from([at])
+    var k: usize = at
+    for k != 0 {
+        k = w.steps[k].from
+        out->push(k)
+    }
+    out->reverse()
+    return out
+}
+
+// The request `line` of the step `by`, with the root line that brings it in.
+fn (w: Walk).ask(line: Line, by: usize) Ask {
+    if by == 0 {
+        return Ask{ line: line, top: line, .. }
+    }
+    return Ask{ line: line, node: w.steps[by].node, top: w.steps[w.way(by)[1]].line }
+}
+
+// Reports each package reached on two lines, unless every way to it is through
+// another such package, whose fix changes this one.
+fn (rs: Resolver).refuse_lines(w: Walk, diags: mut diag::DiagnosticList) {
+    var order = List<usize>.new()
+    for i in 1..<w.steps.len() {
+        order->push(i)
+    }
+    order->sort_by(fn(a: usize, b: usize) bool {
+        return w.steps[a].precedes(w.steps[b])
+    })
+    // The steps of each package with more than one, the lowest version first.
+    var groups = List<List<usize>>.new()
+    var i: usize = 0
+    for i < order.len() {
+        var group = List<usize>.from([order[i]])
+        i += 1
+        for i < order.len() && w.steps[order[i]].name == w.steps[group[0]].name {
+            group->push(order[i])
+            i += 1
+        }
+        if group.len() > 1 {
+            groups->push(own group)
+        }
+    }
+    if groups.len() == 0 {
+        return
+    }
+    var reported = List<usize>.new()
+    for k, group in groups {
+        var behind = false
+        for j, other in groups {
+            behind = behind || (j != k && w.all_through(group, other))
+        }
+        if !behind {
+            reported->push(k)
+        }
+    }
+    let all: Walk = rs.walk(Scope.Graph, true)
+    let alone: bool = reported.len() == 1 && rs.split.len() == 0
+    for k in reported {
+        rs.refuse(w, all, groups[k], alone, mut diags)
+    }
+}
+
+// Whether the way to each step of `group` passes one of `other`.
+fn (w: Walk).all_through(group: []usize, other: []usize) bool {
+    for s in group {
+        var through = false
+        for k in w.way(s) {
+            through = through || other.contains(k)
+        }
+        if !through {
+            return false
+        }
+    }
+    return true
+}
+
+// Reports the package whose steps, one a line, are `group`; `alone` when it is
+// the only error.
+fn (rs: Resolver).refuse(
+    w: Walk,
+    all: Walk,
+    group: []usize,
+    alone: bool,
+    diags: mut diag::DiagnosticList,
+) {
+    let low: Step = w.steps[group[0]]
+    var others = ""
+    var ways = "  who asks for `${low.name}`:\n"
+    for i, s in group {
+        let line: Line = w.steps[s].line
+        if i > 0 {
+            if i == group.len() - 1 {
+                others->append(" and ")
+            } else {
+                others->append(", ")
+            }
+            others->append("${rs.require(line).version()} at ${rs.place(line)}")
+        }
+        ways->append("    ${rs.place(line)}: ${rs.chain(w, all, s)}\n")
+    }
+    var asks = List<Ask>.new()
+    let sorted: List<Request> = w.requests_for(group)
+    for q in sorted {
+        asks->push(w.ask(q.line, q.by))
+    }
+    diags->add_detail(
+        rs.src(low.line),
+        rs.require(low.line).at,
+        "deps-major",
+        "`${low.name}` is asked for at different major versions: ${rs.require(low.line).version()} here${others}. A build has one copy of each package",
+        rs.one_line_fix(asks, alone),
+        own ways,
+    )
+}
+
+// The requests that the steps `group` answer, by the package that asks.
+fn (w: Walk).requests_for(group: []usize) List<Request> {
+    var out = List<Request>.new()
+    for q in w.requests {
+        if q.to != null && group.contains(q.to) {
+            out->push(q)
+        }
+    }
+    out->sort_by(fn(a: Request, b: Request) bool {
+        return a.by != b.by && (a.by == 0 || (b.by != 0 && w.steps[a.by].precedes(w.steps[b.by])))
+    })
+    return out
+}
+
+// The way to the step `at`, as "`app` → `left` 1.1.0 → `json` 1.5.0". A
+// version higher than the one asked for on the way says who asked for it, and
+// when that is a version the build doesn't use, what brings it in. `all` is
+// the walk of every version read.
+fn (rs: Resolver).chain(w: Walk, all: Walk, at: usize) String {
+    var out = "`${rs.root().name}`"
+    for k in w.way(at)[1..] {
+        let s: Step = w.steps[k]
+        out->append(" → ${s.shown()}")
+        if s.from_path || rs.require(s.line).version() == s.version {
             continue
         }
-        seen->put(next.name.clone(), true)
-        let at: ?usize = rs.chosen.get(next.name)
-        if at == null {
+        let asked: ?usize = all.find(s.name, s.version)
+        if asked == null {
             continue
         }
-        let choice: Choice = rs.choices[at].clone()
-        if choice.node == null {
-            missing->push(
-                Missing{
-                    name: next.name.clone(),
-                    version: own choice.version,
-                    direct: next.via == null,
-                },
+        var by: usize = all.steps[asked].from
+        out->append(" (asked for by ${all.asker(by)}")
+        for by != 0 && w.find(all.steps[by].name, all.steps[by].version) == null {
+            by = all.steps[by].from
+            out->append(", through ${all.asker(by)}")
+        }
+        out->append(")")
+    }
+    return out
+}
+
+fn (w: Walk).asker(at: usize) String {
+    if at == 0 {
+        return "`${w.steps[0].name}`"
+    }
+    return w.steps[at].shown()
+}
+
+// Where the line `l` is, as `kova.toml:9`.
+fn (rs: Resolver).place(l: Line) String {
+    let src: diag::Source = rs.src(l)
+    return "${src.name}:${src.line_col(rs.require(l).at).line}"
+}
+
+// Whether the root lists the package `name`.
+fn (rs: Resolver).lists(name: String) bool {
+    for r in rs.root().requires {
+        if r.name == name {
+            return true
+        }
+    }
+    return false
+}
+
+// The ways to bring `asks`, every request for one package, to one line, the
+// highest asked for; several changes at once where one alone may be refused, as
+// when this isn't the build's error `alone`.
+fn (rs: Resolver).one_line_fix(asks: []Ask, alone: bool) String {
+    var high: usize = 0
+    for i, a in asks {
+        if newer(rs.require(a.line).version(), rs.require(asks[high].line).version()) {
+            high = i
+        }
+    }
+    let to: Require = rs.require(asks[high].line)
+    let line: String = version_line(to.version())
+    let name: String = to.name
+    // What a requester has to ask for, and the requests that don't.
+    var wanted = "`${name}` ${line}.x"
+    var low: usize = high
+    var behind: usize = 0
+    var level: usize = 0
+    var one_low = true
+    for i, a in asks {
+        let r: Require = rs.require(a.line)
+        if version_line(r.version()) == line {
+            level += 1
+            continue
+        }
+        behind += 1
+        if low != high {
+            let lowest: String = rs.require(asks[low].line).version()
+            one_low = one_low && version_line(lowest) == version_line(r.version())
+        }
+        if low == high || newer(r.version(), rs.require(asks[low].line).version()) {
+            low = i
+        }
+        if r.url() != to.url() {
+            wanted = "`${name}` ${line}.x from `${to.url()}`"
+        }
+    }
+    var out = "bring every request for `${name}` to one major version:"
+    var unlisted = ""
+    var stale = List<String>.new()
+    for a in asks {
+        if version_line(rs.require(a.line).version()) == line {
+            continue
+        }
+        if rs.author(a).len() == 0 {
+            out->append(rs.own_line_fix(a, to))
+            continue
+        }
+        if a.node == null {
+            continue
+        }
+        let n: Node = rs.nodes[usize(a.node)]
+        stale->push(n.name.clone())
+        if rs.lists(n.name) {
+            out->append(
+                "\n    - use another version of `${n.name}`, one that asks for ${wanted}: `kova add ${n.name}@<version>`",
             )
             continue
         }
-        let n: Node = rs.nodes[usize(choice.node)].clone()
+        let n_line: String
+        if n.version.starts_with("0.") {
+            n_line = "0.x or 1.x"
+        } else {
+            n_line = "${version_line(n.version)}.x"
+        }
+        match n.origin {
+            NodeOrigin.Git => {
+                out->append(
+                    "\n    - use a newer ${n_line} version of `${n.name}`, one that asks for ${wanted}: `kova add ${n.origin.url}@<version>`",
+                )
+                unlisted = "; first add a line for a package it doesn't list, as `${n.name} = { git = \"${n.origin.url}\", version = \"<version>\" }`"
+            }
+            NodeOrigin.Path => {}
+        }
+        let top: Require = rs.require(a.top)
+        if !top.is_path() {
+            out->append(
+                "\n    - use another version of `${top.name}`, which brings in `${n.name}`: `kova add ${top.name}@<version>`",
+            )
+        }
+    }
+    // The one request ahead can come back to the others' line instead.
+    if level == 1 && one_low && rs.author(asks[high]).len() == 0 {
+        out->append(rs.own_line_fix(asks[high], rs.require(asks[low].line)))
+    }
+    if stale.len() > 0 {
+        var which = "`${stale[0]}`"
+        for i in 1..<stale.len() {
+            which->append(", `${stale[i]}`")
+        }
+        let copy: String
+        if stale.len() == 1 {
+            copy = stale[0].clone()
+        } else {
+            which = "any of ${which}"
+            copy = "<dep>"
+        }
+        out->append(
+            "\n    - clone ${which} beside this package, edit it to ask for ${wanted}, and use the copy: `kova add ../${copy}`",
+        )
+    }
+    out->append(
+        "\n    - clone `${name}` beside this package, edit it to work for every package that asks for it, and use the copy: `kova add ../${name}`",
+    )
+    if !alone || behind > 1 || rs.adding {
+        out->append(
+            "\n    `kova add` refuses a change that isn't enough alone. To make several together, set their versions in `kova.toml`, remove their `hash` values, then run `kova add <dep>@<version>` for each${unlisted}",
+        )
+    }
+    return out
+}
+
+// The way to have `a`'s line, in a manifest the user can change, ask for what
+// `to` does.
+fn (rs: Resolver).own_line_fix(a: Ask, to: Require) String {
+    let r: Require = rs.require(a.line)
+    let edit: String
+    if r.url() == to.url() {
+        edit = ""
+    } else {
+        edit = "write `git = \"${to.url()}\"` and `version = \"${to.version()}\"` there, remove its `hash`, then "
+    }
+    let where: String
+    if a.node == null {
+        where = ""
+    } else {
+        let n: Node = rs.nodes[usize(a.node)]
+        match n.origin {
+            NodeOrigin.Path => where = " in `${n.origin.path}`"
+            NodeOrigin.Git => where = ""
+        }
+    }
+    return "\n    - ask for `${to.name}` ${to.version()} at ${rs.place(a.line)}: ${edit}run `kova add ${to.name}@${to.version()}`${where}"
+}
+
+// What a walk of the choices reached, in order: root lines first, so `via` is
+// null for a direct dependency even if another package also lists it. Of a
+// package reached on two lines, which only a query of the cache gets here
+// with, the higher.
+fn (rs: own Resolver).listed(w: own Walk) Resolved {
+    var found = List<Found>.new()
+    var missing = List<Missing>.new()
+    var shown = Map<String, usize>.new()
+    for i in 1..<w.steps.len() {
+        let at: ?usize = shown.get(w.steps[i].name)
+        if at == null {
+            shown->put(w.steps[i].name.clone(), i)
+            continue
+        }
+        let direct: bool = w.steps[at].via == null || w.steps[i].via == null
+        let higher: usize
+        if newer(w.steps[i].version, w.steps[at].version) {
+            higher = i
+        } else {
+            higher = at
+        }
+        if direct {
+            w.steps[higher].via = null
+        }
+        shown->put(w.steps[i].name.clone(), higher)
+    }
+    let notes: List<String> = rs.copy_notes(w)
+    for i in 1..<w.steps.len() {
+        let s: Step = w.steps[i].clone()
+        if shown.get(s.name) != i {
+            continue
+        }
+        if s.node == null {
+            missing->push(
+                Missing{ name: s.name.clone(), version: s.version.clone(), direct: s.via == null },
+            )
+            continue
+        }
+        let n: Node = rs.nodes[usize(s.node)].clone()
         let m: Manifest = mem::replace(mut rs.manifests[usize(n.manifest)], Manifest.empty())
         var p: Package = m.package(true)
-        if next.via != null {
-            let v: Package = found[next.via].package
-            p.via = Via{ name: v.name.clone(), version: v.version.clone(), local: v.local.clone() }
+        if s.via != null {
+            let v: Step = w.steps[s.via]
+            var via = Via{ name: v.name.clone(), version: v.version.clone(), local: null }
+            if v.node != null {
+                let origin: NodeOrigin = rs.nodes[usize(v.node)].origin
+                match origin {
+                    NodeOrigin.Path => via.local = origin.path.clone()
+                    NodeOrigin.Git => {}
+                }
+            }
+            p.via = own via
         }
         p.line = "${n.name} = ${n.table()}"
         match n.origin {
@@ -887,19 +1386,13 @@ fn (rs: own Resolver).reached(scope: Scope) Resolved {
             NodeOrigin.Git => {}
         }
         p.dir = n.dir.clone()
-        let own_place: usize = found.len()
-        if scope == Scope.Graph {
-            for r in m.requires {
-                reach->push(Reach{ name: r.name.clone(), via: next.via ?? own_place })
-            }
-        }
         found->push(
             Found{
                 package: own p,
                 dir: n.dir.clone(),
                 label: n.label.clone(),
                 manifest: own m,
-                overrides_git: choice.overrides_git,
+                note: notes[i].clone(),
             },
         )
     }
@@ -907,9 +1400,62 @@ fn (rs: own Resolver).reached(scope: Scope) Resolved {
     return Resolved{ root: own root, found: own found, missing: own missing, .. }
 }
 
-struct Reach {
-    name: String,
-    via: ?usize,
+// For each step, what to say of the local copy it is, when it answers a Git
+// request, and of its own request for the package being built, when that is
+// for another line.
+fn (rs: Resolver).copy_notes(w: Walk) List<String> {
+    var copies = List<String>.new()
+    var asks = List<String>.new()
+    var told = List<bool>.new()
+    for _ in w.steps {
+        told->push(false)
+        copies->push("")
+        asks->push("")
+    }
+    let root: Step = w.steps[0]
+    for q in w.requests {
+        let r: Require = rs.require(q.line)
+        if r.is_path() {
+            continue
+        }
+        let to: Step = w.steps[q.to ?? 0]
+        let crossed: bool = version_line(r.version()) != version_line(to.version)
+        if q.to == null {
+            if crossed {
+                asks[q.by] = "note: ${w.steps[q.by].shown()} asks for `${root.name}` ${r.version()} and this is ${root.version}; programs that use this version are refused until `${w.steps[q.by].name}` moves\n"
+            }
+            continue
+        }
+        if !to.from_path || to.node == null {
+            continue
+        }
+        if copies[q.to].len() == 0 {
+            let origin: NodeOrigin = rs.nodes[usize(to.node)].origin
+            match origin {
+                NodeOrigin.Path => {
+                    copies[q.to] = "note: using `${to.name}` at `${origin.path}` instead of the Git dependency"
+                }
+                NodeOrigin.Git => {}
+            }
+        }
+        if crossed {
+            if told[q.to] {
+                copies[q.to]->append(", ${w.asker(q.by)} for ${r.version()}")
+            } else {
+                copies[q.to]->append(
+                    "; it is ${to.version}, and ${w.asker(q.by)} asks for ${r.version()}",
+                )
+            }
+            told[q.to] = true
+        }
+    }
+    for i in 0..<copies.len() {
+        if copies[i].len() > 0 {
+            copies[i]->append("\n")
+        }
+        copies[i]->append(asks[i])
+    }
+    return copies
 }
 
 // The newest `vX.Y.Z` tag of the repository at `url`, as `kova add` asks.
@@ -1291,7 +1837,7 @@ fn (rs: mut Resolver)->read_node(
 
 // Whether `a` is the package's own line with a `file://` URL.
 fn (rs: Resolver).own_file_url(a: Ask) bool {
-    return a.by.len() == 0 && rs.require(a.line).url().starts_with("file://")
+    return rs.author(a).len() == 0 && rs.require(a.line).url().starts_with("file://")
 }
 
 // Runs git with `args`, never waiting for a password, in English. A URL is a
@@ -1559,12 +2105,12 @@ fn (rs: mut Resolver)->fetch(
             } else {
                 fix = local_fix.clone()
             }
-        } else if a.by.len() == 0 && refused {
+        } else if rs.author(a).len() == 0 && refused {
             fix = "a dependency is fetched over https or ssh: write its URL as `https://…` or `git@host:path`; git says:"
-        } else if a.by.len() == 0 {
+        } else if rs.author(a).len() == 0 {
             fix = "check the URL, and that the repository has the tag `${tag}`; git says:"
         } else {
-            fix = "${rs.theirs(a.by, a.top)}; git says:"
+            fix = "${rs.theirs(rs.author(a), a.top)}; git says:"
         }
         let what: String
         if r.name.len() == 0 {
@@ -1957,6 +2503,20 @@ fn keeps_dir(sources: []String, name: String) bool {
         }
     }
     return false
+}
+
+// The line of version `v`: its major, with 0.x on 1.x's.
+fn version_line(v: String) String in v {
+    let major: String = v[..<(v.index_of(".") ?? v.len())]
+    if major == "0" {
+        return "1"
+    }
+    return major
+}
+
+// The key of the choice for `name` on the line of version `v`.
+fn on_line(name: String, v: String) String {
+    return "${name}@${version_line(v)}"
 }
 
 // Whether version `a` is higher than `b`, each three numbers joined by dots.

@@ -129,6 +129,7 @@ Running `kova add` again with a listed URL and no version only shows versions, j
 - A Git line without a hash is `deps-hash`: run `kova add <dep>@<version>` to fill it in. A later mismatch reports both hashes; check what changed at the tag before accepting the new hash.
 - The hash covers the files a build reads: `kova.toml`, `src/`, `c.h` and the `[c]` sources. Editing the repository's README or docs doesn't change it.
 - No lockfile and no solver: each package in the graph states a minimum version, and the build uses the highest minimum asked for anywhere, one copy per package. Two URLs for one package don't build (`deps-source`).
+- Two major versions of one package don't build either (`deps-major`): if `left` asks for `json` 1.5.0 and `right` for 2.0.0, the error shows who asks for each and how to bring them together. 0.x and 1.x count as one major version. To publish a breaking change that users can take step by step, add a public module for the new API (`json::v2` in `json` 1.9) or use a new package name.
 - A package imports `std`, its own modules, and the root and `public` modules of packages it lists itself. Importing a dependency's dependency needs its own line (`not-a-dependency`); a non-`public` module is `private-module`.
 - A dependency is a library: `fn main` in its root module is `dependency-main`. Its `cmd/` is neither read nor hashed. Its test files aren't read, its files aren't formatted, and its warnings aren't shown.
 - git may use https and ssh only, unless the environment sets `GIT_ALLOW_PROTOCOL`.
@@ -140,7 +141,7 @@ See the `[deps]` line in [Packages](#packages).
 
 The directory must contain a package (`kova.toml` and `src/`). The compiler reads the files on each build, with no copy in the dependency cache. Don't combine `path` with `git`, `version` or `hash`. Run `kova add prices` to see the current path. Give the Git URL to `kova add` before publishing to write a portable dependency line again.
 
-A local package can list another local path, but a Git dependency can't. As with Git dependencies, only the library's public API is available to callers. If another package asks for the same name from Git, the whole build uses the local copy and prints a note on standard error.
+A local package can list another local path, but a Git dependency can't. As with Git dependencies, only the library's public API is available to callers. If another package asks for the same name from Git, the whole build uses the local copy, whatever version was asked for, and prints a note on standard error.
 
 ## Local Git Dependencies
 

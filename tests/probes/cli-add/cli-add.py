@@ -1,6 +1,8 @@
 """Add dependencies from local repositories, and check the manifest and cache on disk."""
 from concurrent.futures import ThreadPoolExecutor
 import fcntl
+from functools import lru_cache
+from itertools import permutations
 import os
 from pathlib import Path
 import re
@@ -375,3 +377,170 @@ edit_add = subprocess.run([kova, 'add', lib_url + '@1.10.0'], cwd=edit_app,
                           text=True, capture_output=True, timeout=30)
 assert edit_add.returncode == 1 and 'run `kova add` again' in edit_add.stderr, edit_add
 assert edit_manifest.read_bytes() == original + comment
+
+# Two major versions of one package are refused, and the ways out that the error names work.
+json_url, left_url, low_url = base + 'json', base + 'left', base + 'low'
+release(repos / 'json', 'json', '1.5.0', body % 1)
+release(repos / 'json', 'json', '2.0.0', body % 2)
+
+
+@lru_cache
+def dep(name, version):
+    maker = project(f'line_{name}_{version.replace(".", "_")}')
+    invoke(maker, 'add', f'{base}{name}@{version}')
+    return manifest(maker).splitlines()[-1].decode()
+
+
+def on_json(name, version, json_version):
+    release(repos / name, name, version, 'import json\n\npub fn value() u8 {\n    return json::value()\n}\n',
+            extra=f'\n[deps]\n{dep("json", json_version)}\n')
+
+
+for name in ('left', 'low'):
+    on_json(name, '1.0.0', '1.5.0')
+    on_json(name, '1.1.0', '2.0.0')
+on_json('left', '2.0.0', '2.0.0')
+on_json('right', '1.0.0', '2.0.0')
+for version in ('1.0.0', '1.1.0'):
+    release(repos / 'mid', 'mid', version, body % 0, extra=f'\n[deps]\n{dep("low", version)}\n')
+
+
+def refused(folder):
+    out, _ = invoke(folder, 'check', '--release', code=1)
+    assert 'error[deps-major]' in out, out
+    return out
+
+
+def major(name, *lines):
+    return project(name, '\n[deps]\n' + ''.join(line + '\n' for line in lines))
+
+
+def fixed(folder, *args):
+    invoke(folder, 'add', *args)
+    invoke(folder, 'check', '--release')
+
+
+# Neither of two dependencies that share `json` can move alone: a refused add writes nothing,
+# and the edit it names moves both.
+both = major('both', dep('json', '1.5.0'), dep('left', '1.0.0'))
+move = ('To make several together, set their versions in `kova.toml`, remove their `hash` values, '
+        'then run `kova add <dep>@<version>` for each')
+reject(both, 'json@2.0.0', move)
+reject(both, 'left@2.0.0', move)
+text = re.sub(r', hash = "[^"]*"', '', manifest(both).decode())
+(both / 'kova.toml').write_text(text.replace('1.5.0', '2.0.0').replace('version = "1.0.0" }', 'version = "2.0.0" }'))
+invoke(both, 'add', 'json@2.0.0')
+fixed(both, 'left@2.0.0')
+assert manifest(both).endswith(f'{dep("json", "2.0.0")}\n{dep("left", "2.0.0")}\n'.encode())
+
+# A new dependency waits for the one line in its way, which can move alone; so can one that a
+# check names, whose error doesn't speak of moving several.
+wait = major('wait', dep('json', '1.5.0'))
+reject(wait, base + 'right@1.0.0', 'run `kova add json@2.0.0`')
+invoke(wait, 'add', 'json@2.0.0')
+fixed(wait, base + 'right@1.0.0')
+assert 'together' not in refused(major('checked', dep('json', '1.5.0'), dep('right', '1.0.0')))
+
+# Several requests hold `json` back, one from a package `kova.toml` doesn't list. No command is
+# enough alone, and the edit the error names moves them all.
+several = major('several', dep('json', '2.0.0'), dep('left', '1.0.0'), dep('mid', '1.0.0'))
+new_line = f'low = {{ git = "{low_url}", version = "<version>" }}'
+assert f'first add a line for a package it doesn\'t list, as `{new_line}`' in refused(several)
+for word in ('left@1.1.0', low_url + '@1.1.0'):
+    reject(several, word, move)
+text = re.sub(r'(left = .*)"1\.0\.0", hash = "[^"]*"', r'\1"1.1.0"', manifest(several).decode())
+(several / 'kova.toml').write_text(text + new_line.replace('<version>', '1.1.0') + '\n')
+invoke(several, 'add', 'left@1.1.0')
+fixed(several, 'low@1.1.0')
+
+# One command, for each fix that is one.
+for name, lines, command in (
+        ('stale', (dep('left', '1.0.0'), dep('right', '1.0.0')), 'left@1.1.0'),
+        ('back', (dep('json', '2.0.0'), dep('left', '1.0.0')), 'json@1.5.0'),
+        ('ahead', (dep('json', '1.5.0'), dep('right', '1.0.0')), 'json@2.0.0'),
+        ('deep', (dep('mid', '1.0.0'), dep('right', '1.0.0')), low_url + '@1.1.0'),
+        ('above', (dep('mid', '1.0.0'), dep('right', '1.0.0')), 'mid@1.1.0')):
+    folder = major('major_' + name, *lines)
+    assert f'`kova add {command.rsplit("@")[0]}@' in refused(folder), (name, command)
+    fixed(folder, command)
+
+# The order of the lines changes neither the versions chosen nor the error. `core` 1.1.0 is asked
+# for by the `beta` 1.0.0 that `extra` asks for, though the build uses `beta` 1.1.0.
+on_json('core', '1.0.0', '1.5.0')
+on_json('core', '1.1.0', '2.0.0')
+for version, core in (('1.0.0', '1.1.0'), ('1.1.0', '1.0.0')):
+    release(repos / 'beta', 'beta', version, body % int(version[2]), extra=f'\n[deps]\n{dep("core", core)}\n')
+release(repos / 'extra', 'extra', '1.0.0', body % 0, extra=f'\n[deps]\n{dep("beta", "1.0.0")}\n')
+errors = set()
+for i, lines in enumerate(permutations((dep('json', '1.5.0'), dep('beta', '1.1.0'), dep('extra', '1.0.0')))):
+    errors.add(re.sub(r'kova\.toml:\d+|shuffled_\d', '', refused(major(f'shuffled_{i}', *lines))))
+assert len(errors) == 1, errors
+assert '`core` 1.1.0 (asked for by `beta` 1.0.0, through `extra` 1.0.0)' in errors.pop()
+
+# `alpha` 1.0.0 asks for `gamma` 1.1.0, which asks for `alpha` 1.1.0.
+release(repos / 'gamma', 'gamma', '1.0.0', body % 10)
+release(repos / 'alpha', 'alpha', '1.1.0', body % 2)
+release(repos / 'gamma', 'gamma', '1.1.0', body % 20, extra=f'\n[deps]\n{dep("alpha", "1.1.0")}\n')
+release(repos / 'alpha', 'alpha', '1.0.0', body % 1, extra=f'\n[deps]\n{dep("gamma", "1.1.0")}\n')
+source = 'import alpha\nimport gamma\n\nfn main() u8 {\n    return alpha::value() + gamma::value()\n}\n'
+for i, lines in enumerate(permutations((dep('alpha', '1.0.0'), dep('gamma', '1.0.0'), dep('extra', '1.0.0')))):
+    invoke(project(f'settled_{i}', '\n[deps]\n' + '\n'.join(lines) + '\n', source=source), 'run', '--release', code=22)
+
+# A query of the cache reports no conflict, and shows the higher version.
+shape = 'import std::serde\n\npub struct Point implements serde::Serialize {\n    pub %s: u32 #key("size"),\n}\n'
+release(repos / 'shape', 'shape', '1.0.0', shape % 'before')
+release(repos / 'shape', 'shape', '2.0.0', shape % 'after')
+release(repos / 'draw', 'draw', '1.0.0', body % 0, extra=f'\n[deps]\n{dep("shape", "2.0.0")}\n')
+queried = major('queried', dep('shape', '1.0.0'), dep('draw', '1.0.0'))
+refused(queried)
+out, err = invoke(queried, 'doc', '--src', 'shape::Point.serialize', offline_mode=True)
+assert 'after' in out and 'before' not in out and not err, (out, err)
+
+# A clone beside the package, of the package that asks or of the one asked for.
+clones = work / 'clones'
+clones.mkdir()
+copied = major('copied', dep('mid', '1.0.0'), dep('right', '1.0.0')).rename(clones / 'copied')
+for name in ('low', 'json'):
+    git(clones, 'clone', '--quiet', repos / name, name)
+git(clones / 'low', 'checkout', '--quiet', 'v1.0.0')
+assert '`kova add ../low`' in refused(copied) and '`kova add ../json`' in refused(copied)
+original = manifest(copied)
+invoke(clones / 'low', 'add', 'json@2.0.0')
+fixed(copied, '../low')
+(copied / 'kova.toml').write_bytes(original)
+fixed(copied, '../json')
+note = 'note: using `json` at `../json` instead of the Git dependency; it is 2.0.0, and `low` 1.0.0 asks for 1.5.0\n'
+assert invoke(copied, 'check', '--release')[1] == note
+(copied / 'kova.toml').write_text(manifest(copied).decode() + dep('left', '1.0.0') + '\n')
+note = note.replace('`low` 1.0.0 asks for 1.5.0', '`left` 1.0.0 asks for 1.5.0, `low` 1.0.0 for 1.5.0')
+for _ in range(2):
+    assert invoke(copied, 'check')[1] == note
+
+# The package being built answers a request for another major version of it too.
+release(repos / 'back_user', 'back_user', '1.0.0', body % 4, extra=f'\n[deps]\n{dep("json", "1.5.0")}\n')
+newest = project('json_next', f'\n[deps]\n{dep("back_user", "1.0.0")}\n',
+                 source='import back_user\n\nfn main() u8 {\n    return back_user::value()\n}\n')
+(newest / 'kova.toml').write_bytes(manifest(newest).replace(b'"json_next"', b'"json"').replace(b'"1.0.0"', b'"2.0.0"', 1))
+note = ('note: `back_user` 1.0.0 asks for `json` 1.5.0 and this is 2.0.0; '
+        'programs that use this version are refused until `back_user` moves\n')
+for _ in range(2):
+    assert invoke(newest, 'run', code=4) == ('', note)
+
+# A local package's line is changed in its own directory.
+project('near', f'\n[deps]\n{dep("json", "1.5.0")}\n', source='import json\n\npub fn value() u8 {\n    return json::value()\n}\n')
+nearby = major('nearby', 'near = { path = "../near" }', dep('right', '1.0.0'))
+assert 'run `kova add json@2.0.0` in `../near`' in refused(nearby)
+fixed(work / 'near', 'json@2.0.0')
+invoke(nearby, 'check', '--release')
+
+# A package that moved to a new URL for its new major version.
+shutil.copytree(repos / 'json', repos / 'new_json')
+moved_line = dep('json', '2.0.0').replace(json_url, base + 'new_json')
+release(repos / 'late', 'late', '1.0.0', body % 0, extra=f'\n[deps]\n{moved_line}\n')
+moved = major('moved', dep('json', '1.5.0'), dep('late', '1.0.0'))
+out, _ = invoke(moved, 'check', '--release', code=1)
+assert 'error[deps-source]' in out and 'error[deps-major]' not in out, out
+assert f'write `git = "{base}new_json"` and `version = "2.0.0"` there, remove its `hash`' in out, out
+text = re.sub(r'(json = .*), hash = "[^"]*"', r'\1', manifest(moved).decode())
+(moved / 'kova.toml').write_text(text.replace(json_url, base + 'new_json').replace('1.5.0', '2.0.0'))
+fixed(moved, 'json@2.0.0')
