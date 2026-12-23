@@ -647,21 +647,16 @@ pub fn check_imports(
     let unit: tables::Unit = units[k]
     let src: diag::Source = unit.src
     let pkg: ?package::Package = types.package_list().get(src.package)
-    var scope = tables::FileScope{
-        source_index: src.source_index,
-        is_test_file: tables::is_test_file(src.name),
-        bound_modules: List<u32>.new(),
-        exported_module: pkg != null && pkg.exports(src.module),
-        ..
-    }
+    var scope = tables::FileScope.new(
+        src.source_index,
+        tables::is_test_file(src.name),
+        pkg != null && pkg.exports(src.module),
+        types.module_count(),
+    )
     for q in unit.file.qualified {
         if q.repair != ast::Repair.None {
-            scope.dotted_repairs->push(q.clone())
+            scope->repair_dotted(q.clone())
         }
-    }
-    for _ in 0..<types.module_count() {
-        scope.imports->push(null)
-        scope.binds->push(null)
     }
     let own_module: ?u32 = types.source_module(src)
     let imports: []ast::Import = unit.file.imports
@@ -669,17 +664,16 @@ pub fn check_imports(
     // alias rules leave it out.
     var rejected = List<bool>.new()
     for imp in imports {
-        let before: usize = scope.bad_imports.len()
+        let before: usize = scope.rejected_imports()
         var removed = false
         let bind: String = imp.binds(src)
         if imp.path == "c" {
-            if !unit.import_c(request, imp, scope.c != null, mut diags) {
-                scope.bad_imports->push(tables::RejectedImport{ name: "c", .. })
-            } else if scope.c == null {
-                scope.c = unit.header
-                scope.c_import = imp.start
+            if !unit.import_c(request, imp, scope.header_number() != null, mut diags) {
+                scope->reject_import("c", false)
+            } else if scope.header_number() == null {
+                scope->bind_header(unit.header, imp.start)
             }
-            rejected->push(scope.bad_imports.len() > before)
+            rejected->push(scope.rejected_imports() > before)
             continue
         }
         let known: ?u32 = types.find_module(imp.path)
@@ -695,7 +689,7 @@ pub fn check_imports(
                 "`std::ptr` takes no alias: `ptr::` marks each line that follows a raw pointer, and a reviewer searches for it",
                 "write `import std::ptr`, and `ptr::` before each of its calls",
             )
-            scope.bad_imports->push(tables::RejectedImport{ name: bind.clone(), .. })
+            scope->reject_import(bind, false)
         } else if known != null && !src.in_std && only != null {
             tables::report(
                 mut diags,
@@ -705,7 +699,7 @@ pub fn check_imports(
                 "`${only.path}` holds ${only.holds}, which only `std` imports so far",
                 "remove this line: ${only.instead}",
             )
-            scope.bad_imports->push(tables::RejectedImport{ name: bind.clone(), .. })
+            scope->reject_import(bind, false)
         } else if known != null && imp.path == types.module_path(known) {
             let m: u32 = known
             // std's own files import `std`, to name its types as other modules do.
@@ -718,8 +712,8 @@ pub fn check_imports(
                     "this file is in `${imp.path}`, whose names it sees bare, as `name`",
                     "remove this line",
                 )
-                scope.bad_imports->push(tables::RejectedImport{ name: bind.clone(), .. })
-            } else if scope.imports[usize(m)] != null {
+                scope->reject_import(bind, false)
+            } else if scope.import_at(m) != null {
                 tables::report(
                     mut diags,
                     src,
@@ -729,7 +723,7 @@ pub fn check_imports(
                     "remove this line",
                 )
             } else if foreign_module(src, types, m, imp.start, mut diags) {
-                scope.bad_imports->push(tables::RejectedImport{ name: bind.clone(), .. })
+                scope->reject_import(bind, false)
             } else {
                 scope->bind_module(m, imp.start, bind)
             }
@@ -738,12 +732,10 @@ pub fn check_imports(
             if shared != null {
                 removed = true
                 if !shared {
-                    scope.bad_imports->push(
-                        tables::RejectedImport{ name: bind.clone(), handles_uses: true },
-                    )
+                    scope->reject_import(bind, true)
                 }
             } else if try import_member(units, k, types, imp, mut diags) {
-                scope.bad_imports->push(tables::RejectedImport{ name: bind.clone(), .. })
+                scope->reject_import(bind, false)
             } else if !src.in_std && stream_import(src, imp, mut diags) {
                 removed = true
             } else {
@@ -757,7 +749,7 @@ pub fn check_imports(
                         "there is no module `${imp.path}`",
                         own rule.answer,
                     )
-                    scope.bad_imports->push(tables::RejectedImport{ name: bind.clone(), .. })
+                    scope->reject_import(bind, false)
                     rejected->push(true)
                     continue
                 }
@@ -791,10 +783,10 @@ pub fn check_imports(
                         diags->suggest_std("", imp.path)
                     }
                 }
-                scope.bad_imports->push(tables::RejectedImport{ name: bind.clone(), .. })
+                scope->reject_import(bind, false)
             }
         }
-        rejected->push(removed || scope.bad_imports.len() > before)
+        rejected->push(removed || scope.rejected_imports() > before)
     }
     for i, imp in imports {
         if rejected[i] {
@@ -812,7 +804,7 @@ pub fn check_imports(
         let alias: ?ast::Name = imp.alias
         if alias != null {
             if shared == null {
-                scope.lone_aliases->push(u32(i))
+                scope->mark_lone_alias(u32(i))
             } else {
                 for j in 0..<i {
                     if !rejected[j] && imports[j].binds(src) == alias.text(src) {
@@ -858,7 +850,7 @@ pub fn check_imports(
         }
     }
     if imports.len() > 0 {
-        scope.last_import = imports[imports.len() - 1].start
+        scope->end_imports(imports[imports.len() - 1].start)
     }
     return scope
 }
@@ -904,7 +896,8 @@ pub fn check_import_cycles(
         if from == null || unit.src.in_std {
             continue
         }
-        for m, at in files[k].imports {
+        for m in 0..<files[k].bindings().len() {
+            let at: ?u32 = files[k].import_at(u32(m))
             if at == null || u32(m) < types.first_module() {
                 continue
             }
