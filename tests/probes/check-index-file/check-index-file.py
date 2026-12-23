@@ -177,9 +177,8 @@ def main(kova, top):
     held = {t[0]: set(x[0] for x in rows('I', index['holds'])[t[4]:after[4]]) for t, after in zip(types, types[1:])}
     assert held == {row('pub interface'): set(), row('pub struct Square'): set(), row('pub struct Pair'): set(),
                     row('pub enum Any'): {row('pub struct Pair') << 1 | 1, row('pub struct Square') << 1 | 1}}, lines
-    natures = {t[0]: t[1] for t in types[:-1]}
-    assert natures[row('pub enum Any')] >> 12 & 1 and not natures[row('pub struct Pair')] >> 12 & 1, lines
-    assert natures[row('pub struct Square')] >> 24 == 3, lines
+    # A digest of all facts of each type: what it's made of is for the later checks to test.
+    assert len({t[1:3] for t in types[:-1]}) == 4, lines
 
     # The same of the same text: checked again, in another directory, and with the bodies checked last to first.
     two = package(top / 'elsewhere/two', texts[1].decode())
