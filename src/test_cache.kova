@@ -15,29 +15,6 @@ import kova_compiler::image
 import kova_compiler::store
 import kova_compiler::target
 
-// Pass keys use the original BLAKE3 framing, not the SHA-256 store/v2 domain.
-struct PassKey {
-    hash: store::Blake3,
-}
-
-fn PassKey.new(build: store::Key, domain: String, schema: String) PassKey {
-    var b = PassKey{ hash: store::Blake3.new() }
-    b->add("kova store/v1")
-    b->add(build)
-    b->add(domain)
-    b->add(schema)
-    return b
-}
-
-fn (b: mut PassKey)->add(bytes: []u8) {
-    b.hash->update(u64.to_little_endian(u64(bytes.len())))
-    b.hash->update(bytes)
-}
-
-fn pass_digest(hash: store::Blake3) store::Key {
-    return hash.digest()
-}
-
 const PASS_RECORD: usize = 36
 const PASS_CAP: usize = 1 << 15
 const PASS_REFRESH: u32 = 60
@@ -65,14 +42,14 @@ fn Passes.open(
     shard_bytes: u64,
     io: std::Io,
 ) Passes {
-    var k = PassKey.new(build, "test passes", "1")
+    var k = store::KeyBuilder.new(build, "test passes", "2")
     if name != null {
         k->add("package")
         k->add(name)
     } else {
         k->add("standalone")
     }
-    let set: store::Key = pass_digest(k.hash)
+    let set: store::Key = k.finish()
     let now: i64 = time::now(io).unix_seconds()
     let bytes: List<u8> = blobs.get(set, PASS_CAP * PASS_RECORD, null, io) ?? List<u8>.new()
     return Passes{
@@ -229,7 +206,7 @@ fn host_dependent(name: String) bool {
 struct TestCache {
     blobs: store::Blobs,
     passes: Passes,
-    base: PassKey,
+    base: store::KeyBuilder,
     uncacheable: List<bool>,
     digests: List<?store::Key>,
     ordered: List<u8> = List<u8>.new(),
@@ -365,7 +342,7 @@ fn TestCache.pin(
     if file.error != null || !file.initial.regular() {
         return null
     }
-    var base = PassKey.new(build, "test pass", "4")
+    var base = store::KeyBuilder.new(build, "test pass", "5")
     for limit in limits {
         base->add(u64.to_little_endian(limit))
     }
@@ -406,7 +383,7 @@ fn TestCache.pin(
     return TestCache{
         blobs: own blobs,
         passes: own passes,
-        base: own base,
+        base: base,
         uncacheable: own uncacheable,
         digests: List<?store::Key>.filled(graph.std_c.len(), null),
         runtime_path: runtime.clone(),
@@ -446,7 +423,7 @@ fn (cache: mut TestCache)->digest_of(code: image::Packet<image::Image>, index: u
         if bytes.error != null {
             return null
         }
-        cache.digests[i] = store::blake3(bytes)
+        cache.digests[i] = crypto::sha256(bytes)
     }
     return cache.digests[i]
 }
@@ -465,7 +442,7 @@ fn (cache: mut TestCache)->key(
             return null
         }
     }
-    var b: PassKey = cache.base.clone()
+    var b: store::KeyBuilder = cache.base
     match launch.capability {
         image::TestIo.Real => return null
         image::TestIo.None => b->add("none")
@@ -501,7 +478,7 @@ fn (cache: mut TestCache)->key(
         cache.ordered->append(digest)
     }
     b->add(cache.ordered)
-    return pass_digest(b.hash)
+    return b.finish()
 }
 
 fn (cache: mut TestCache)->has(key: store::Key) bool {
