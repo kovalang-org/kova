@@ -50,10 +50,11 @@ fn (p: Place).write(text: String, io: std::Io) {
     testing::expect((own f).publish(io))
 }
 
-// Starts to fill, and ends without a word, as a build that is killed.
-fn (p: Place).leave(io: std::Io) {
-    var f: Filler = p.filler(io)
-    f->add(0, "half", io)
+// What a build that is killed while it fills leaves.
+fn (p: Place).leave(io: std::Io) !std::IoError {
+    let path = "${p.dir}/${p.slot().name}${NEW}"
+    var half: fs::FileWriter = try fs::FileWriter.open(path, fs::IfExists.Fail, io)
+    try half->write("half", io)
 }
 
 fn names(dir: String, io: std::Io) List<String> {
@@ -156,7 +157,7 @@ test "one build fills, and what it leaves decides for the next" (io: std::Io) {
     let first: Filler = p.filler(io)
     // Another build has the lock, and the wait is over at once.
     testing::expect(p.is_alone(io))
-    (own first).give_up(io)
+    (own first).give_up()
     testing::expect(names(p.dir, io).len() == 0)
     p.write("text", io)
     testing::expect(names(p.dir, io) == [p.slot().name])
@@ -176,8 +177,6 @@ test "one build fills, and what it leaves decides for the next" (io: std::Io) {
     try fs::remove_tree(dir, io)
 }
 
-fn (f: own Filler).unlock() {}
-
 fn (p: Place).expect_alone(io: std::Io) {
     testing::expect(p.is_alone(io))
 }
@@ -185,7 +184,7 @@ fn (p: Place).expect_alone(io: std::Io) {
 test "a build that waited for one that gave up doesn't join the next" (io: std::Io) {
     let dir: String = try fs::mkdtemp(io)
     let p: Place = place(dir, "app", 1)
-    let first: Filler = p.filler(io)
+    var first: Filler = p.filler(io)
     var patient: Place = p.clone()
     patient.wait = 2s
     let next: ?Filler
@@ -193,11 +192,44 @@ test "a build that waited for one that gave up doesn't join the next" (io: std::
         spawn patient.expect_alone(io)
         try time::sleep(50ms, io)
         // As `give_up`, but the next has begun to fill before the lock is free.
-        remove(first.dir, "${first.slot.name}${NEW}", io)
+        testing::expect(first.draft.at.remove(first.draft.name, false).error == null)
+        first.draft.published = true
         next = p.filler(io)
-        (own first).unlock()
+        (own first).give_up()
     }
     testing::expect(next != null)
+    try fs::remove_tree(dir, io)
+}
+
+test "a build doesn't wait for one that has written nothing for long" (io: std::Io) {
+    let dir: String = try fs::mkdtemp(io)
+    var p: Place = place(dir, "app", 1)
+    p.wait = 1min
+    let stopped: Filler = p.filler(io)
+    let draft = "${dir}/${stopped.draft.name}"
+    try fs::set_mtime(draft, time::now(io) - 2 * HOUR, io)
+    let began: std::Timestamp = time::now(io)
+    testing::expect(p.is_alone(io))
+    testing::expect(time::now(io) - began < 30s)
+    (own stopped).give_up()
+    // Once its lock is free, the next build takes over at once, however old it is.
+    try p.leave(io)
+    try fs::set_mtime(draft, time::now(io) - 2 * HOUR, io)
+    p.write("text", io)
+    try fs::remove_tree(dir, io)
+}
+
+test "a file that can't be written to doesn't stay in the way" (io: std::Io) {
+    let dir: String = try fs::mkdtemp(io)
+    let p: Place = place(dir, "app", 1)
+    try p.leave(io)
+    let draft = "${dir}/${p.slot().name}${NEW}"
+    try fs::chmod(draft, 0o444, io)
+    // Only root can write to it all the same.
+    if fs::FileWriter.open(draft, fs::IfExists.Append, io).error != null {
+        testing::expect(p.is_alone(io))
+        testing::expect(names(dir, io).len() == 0)
+    }
     try fs::remove_tree(dir, io)
 }
 
@@ -205,10 +237,11 @@ test "an old file is replaced once much of it is stale" (io: std::Io) {
     let dir: String = try fs::mkdtemp(io)
     let p: Place = place(dir, "app", 1)
     p.write("old", io)
+    let now: std::Timestamp = time::now(io)
     let path = "${dir}/${p.slot().name}"
     let file: File = p.used(io)
     testing::expect(file.replace(100, 100, io) == null)
-    try fs::set_mtime(path, time::now(io) - 2 * HOUR, io)
+    try fs::set_mtime(path, now - 2 * HOUR, io)
     testing::expect(file.replace(25, 100, io) == null)
     let failed: ?Filler = file.replace(26, 100, io)
     if failed == null {
@@ -217,7 +250,9 @@ test "an old file is replaced once much of it is stale" (io: std::Io) {
     // Others use the old one meanwhile, and only one replaces it.
     let other: File = p.used(io)
     testing::expect(other.replace(100, 100, io) == null)
-    (own failed).give_up(io)
+    (own failed).give_up()
+    // Some file systems give 1601 for no date, longer ago than a `Duration` holds.
+    try fs::set_mtime(path, std::Timestamp.from_unix_seconds(-11644473600) ?? now, io)
     var again: ?Filler = other.replace(100, 100, io)
     if again == null {
         panic("expected to replace the file")
@@ -235,27 +270,26 @@ test "publishing removes what was not used lately" (io: std::Io) {
     let dir: String = try fs::mkdtemp(io)
     place(dir, "gone", 1).write("a", io)
     place(dir, "old compiler", 2).write("b", io)
-    place(dir, "killed", 1).leave(io)
+    try place(dir, "killed", 1).leave(io)
     let running: Filler = place(dir, "running", 1).filler(io)
     let notes: fs::FileWriter = try fs::FileWriter.open("${dir}/notes", fs::IfExists.Truncate, io)
     testing::expect((try notes.stat(io)).size == 0)
     let now: std::Timestamp = time::now(io)
-    let at: fs::Dir = try fs::Dir.open(dir, io)
     testing::expect(names(dir, io).len() == 5)
-    try sweep(at, now + 30min, io)
+    try sweep(dir, now + 30min, io)
     testing::expect(names(dir, io).len() == 5)
-    try sweep(at, now + 6 * DAY, io)
+    try sweep(dir, now + 6 * DAY, io)
     testing::expect(names(dir, io).len() == 5)
     // Two newer compilers: the oldest has only an hour.
     place(dir, "x", 3).write("c", io)
     place(dir, "x", 4).write("d", io)
-    try sweep(at, now + 30min, io)
+    try sweep(dir, now + 30min, io)
     testing::expect(names(dir, io).len() == 7)
-    try sweep(at, now + 2 * HOUR, io)
+    try sweep(dir, now + 2 * HOUR, io)
     testing::expect(names(dir, io).len() == 4)
-    try sweep(at, now + 8 * DAY, io)
+    try sweep(dir, now + 8 * DAY, io)
     // A build that still runs keeps its file, whatever its age.
     testing::expect(names(dir, io) == ["${place("", "running", 1).slot().name}${NEW}", "notes"])
-    (own running).give_up(io)
+    (own running).give_up()
     try fs::remove_tree(dir, io)
 }

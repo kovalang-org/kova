@@ -17,12 +17,14 @@ import std::fs
 import std::hex
 import std::math
 import std::time
+import kova_compiler::host
 import kova_compiler::image
 import kova_compiler::store
 
 // A smaller project's clean build takes less than reuse is worth.
 const LEAST: usize = 64 << 10
-// How long to wait for another build's file: that build may be stopped, not only slow.
+// How long to wait for another build's file: that build may be stopped, not only slow. One that
+// has written nothing for as long isn't waited for at all, or each build would lose this time.
 const WAIT: std::Duration = 2min
 const HOUR: std::Duration = 1h
 const WEEK: std::Duration = 7 * 24h
@@ -62,13 +64,28 @@ pub enum Found {
     },
 }
 
-// Ends with `publish` or `give_up`. Dropped without either, as by a build that dies, it leaves each
-// waiting build to try the same in turn.
+// Ends with `publish`. Dropped without it, as for a program with errors, it leaves no new file, and
+// all the waiting builds go on at once, alone. A process that exits drops nothing: like one that is
+// killed, it leaves each waiting build to try the same in turn.
 pub struct Filler {
     slot: Slot,
-    dir: fs::Dir,
-    held: fs::Lock,
+    draft: Draft,
     writer: Writer,
+}
+
+// The one right to write, rename or remove a name's `.new`: its lock. Dropped, it removes the
+// `.new` and then lets go, unless that was published.
+struct Draft implements std::Cleanup {
+    name: String,
+    dir: fs::Dir,
+    // The same directory, for the drop, which has no `io`.
+    at: host::WrittenDir,
+    held: fs::Lock,
+    published: bool = false,
+}
+
+fn (d: mut Draft)->cleanup() {
+    if !d.published && d.at.remove(d.name, false).error != null {}
 }
 
 fn (p: Place).slot() Slot {
@@ -98,23 +115,16 @@ pub fn (p: Place).open(source: usize, io: std::Io) Found {
     if fs::mkdir(p.dir, io).error != null {
         return Found.Alone
     }
-    let dir: fs::Dir!std::IoError = fs::Dir.open(p.dir, io)
-    if dir.error != null {
-        return Found.Alone
-    }
-    let held: ?fs::Lock = claim(dir, slot.name, p.wait, io)
+    let draft: ?Draft = claim(p.dir, slot.name, p.wait, io)
     // Another build may have published since, whether or not this one waited for it.
     let since: ?File = slot.read(io)
     if since != null {
-        if held != null {
-            remove(dir, "${slot.name}${NEW}", io)
-        }
         return Found.Use{ file: own since }
     }
-    if held == null {
+    if draft == null {
         return Found.Alone
     }
-    let filler: ?Filler = slot.fill(own dir, own held, io)
+    let filler: ?Filler = slot.fill(own draft, io)
     if filler == null {
         return Found.Alone
     }
@@ -135,17 +145,32 @@ fn (s: Slot).read(io: std::Io) ?File {
     return File.over(s, own data)
 }
 
-// The lock on the name's `.new`, made if missing. Null if another build kept it for all of `wait`,
-// or ended while this one waited.
-fn claim(dir: fs::Dir, name: String, wait: std::Duration, io: std::Io) ?fs::Lock {
+// The name's `.new`, made if missing, with its lock. Null if another build kept it for all of
+// `wait`, or ended while this one waited.
+fn claim(path: String, name: String, wait: std::Duration, io: std::Io) ?Draft {
     let draft = "${name}${NEW}"
+    let dir: fs::Dir!std::IoError = fs::Dir.open(path, io)
+    let at: host::WrittenDir!host::SystemError = host::WrittenDir.open(path)
+    if dir.error != null || at.error != null {
+        return null
+    }
     // Fails if it is there, or can't be made; then opening it tells.
     if dir.create_file(draft, io).error != null {}
     let before: fs::FileReader!std::IoError = dir.open_reader(draft, io)
     if before.error != null {
         return null
     }
-    let held: fs::Lock!std::IoError = dir.open_lock(draft, fs::LockMode.Exclusive, io.within(wait))
+    let old: fs::FileSnapshot!std::IoError = before.snapshot(io)
+    if old.error != null {
+        return null
+    }
+    let left: std::Duration
+    if old.mtime < time::now(io) - wait {
+        left = 0s
+    } else {
+        left = wait
+    }
+    let held: fs::Lock!std::IoError = dir.open_lock(draft, fs::LockMode.Exclusive, io.within(left))
     if held.error != null {
         return null
     }
@@ -155,30 +180,24 @@ fn claim(dir: fs::Dir, name: String, wait: std::Duration, io: std::Io) ?fs::Lock
     if after.error != null {
         return null
     }
-    let old: fs::FileSnapshot!std::IoError = before.snapshot(io)
     let now: fs::FileSnapshot!std::IoError = after.snapshot(io)
-    if old.error != null || now.error != null || old.identity != now.identity {
+    if now.error != null || old.identity != now.identity {
         return null
     }
-    return held
+    return Draft{ name: own draft, dir: own dir, at: own at, held: own held, .. }
 }
 
-fn (s: Slot).fill(dir: own fs::Dir, held: own fs::Lock, io: std::Io) ?Filler {
+fn (s: Slot).fill(draft: own Draft, io: std::Io) ?Filler {
     // Empties what a build that died left there.
     let out: fs::FileWriter!std::IoError = fs::FileWriter.open(
-        "${s.dir}/${s.name}${NEW}",
+        "${s.dir}/${draft.name}",
         fs::IfExists.Truncate,
         io,
     )
     if out.error != null {
         return null
     }
-    return Filler{
-        slot: s.clone(),
-        dir: own dir,
-        held: own held,
-        writer: Writer.of(own out, s.key),
-    }
+    return Filler{ slot: s.clone(), draft: own draft, writer: Writer.of(own out, s.key) }
 }
 
 // Adds an item at the end of `part`. Parts are written in order; one may be empty.
@@ -189,23 +208,21 @@ pub fn (f: mut Filler)->add(part: usize, bytes: []u8, io: std::Io) {
 // Puts the file in place, and lets the waiting builds go. Call it as soon as the last item is
 // known, before any tests run. Not synced: after a power cut the checksums find what is missing.
 pub fn (f: own Filler).publish(io: std::Io) bool {
-    let draft = "${f.slot.name}${NEW}"
     var filler: Filler = own f
-    if (
-        !filler.writer->finish(io)
-        || filler.dir.publish_replace(draft, filler.dir, filler.slot.name, io).error != null
-    ) {
-        remove(filler.dir, draft, io)
+    if !filler.writer->finish(io) {
         return false
     }
-    if sweep(filler.dir, time::now(io), io).error != null {}
+    let dir: fs::Dir = filler.draft.dir
+    if dir.publish_replace(filler.draft.name, dir, filler.slot.name, io).error != null {
+        return false
+    }
+    filler.draft.published = true
+    if sweep(filler.slot.dir, time::now(io), io).error != null {}
     return true
 }
 
-// Leaves no new file, as for a program with errors, and lets all the waiting builds go at once.
-pub fn (f: own Filler).give_up(io: std::Io) {
-    remove(f.dir, "${f.slot.name}${NEW}", io)
-}
+// Drops it, where a build ends with no file to leave.
+pub fn (f: own Filler).give_up() {}
 
 // After a build that recompiled `changed` of `total`: whether to write a new file instead. Not
 // if the file is young, or worktrees that differ would replace each other's in turn.
@@ -213,30 +230,21 @@ pub fn (f: File).replace(changed: usize, total: usize, io: std::Io) ?Filler {
     if changed <= total / 4 {
         return null
     }
-    let dir: fs::Dir!std::IoError = fs::Dir.open(f.slot.dir, io)
-    if dir.error != null {
-        return null
-    }
-    let held: ?fs::Lock = claim(dir, f.slot.name, 0s, io)
-    if held == null {
+    let draft: ?Draft = claim(f.slot.dir, f.slot.name, 0s, io)
+    if draft == null {
         return null
     }
     // Asked with the lock held: another build may have just replaced it.
     let st: ?fs::Stat!std::IoError = fs::stat("${f.slot.dir}/${f.slot.name}", io)
-    if st.error != null || st == null || time::now(io) - st.mtime < HOUR {
-        remove(dir, "${f.slot.name}${NEW}", io)
+    if st.error != null || st == null || st.mtime > time::now(io) - HOUR {
         return null
     }
-    return f.slot.fill(own dir, own held, io)
+    return f.slot.fill(own draft, io)
 }
 
 // For a file with a damaged item, so that the next build writes it again.
 pub fn (f: File).remove(io: std::Io) {
     if fs::remove("${f.slot.dir}/${f.slot.name}", io).error != null {}
-}
-
-fn remove(dir: fs::Dir, name: String, io: std::Io) {
-    if dir.remove_file(name, io).error != null {}
 }
 
 struct Used {
@@ -265,7 +273,8 @@ fn compiler_of(name: String) ?String {
 // Removes what nobody uses: whether a project or a worktree is gone can't be seen from here, only
 // when a file was last opened. A file has a week, or an hour if two other compilers were used
 // later. Done after publishing, as only that makes the directory grow.
-fn sweep(dir: fs::Dir, now: std::Timestamp, io: std::Io) !std::IoError {
+fn sweep(path: String, now: std::Timestamp, io: std::Io) !std::IoError {
+    let dir: fs::Dir = try fs::Dir.open(path, io)
     var files = List<Used>.new()
     var compilers = List<Used>.new()
     for entry in try dir.readdir(io) {
@@ -296,16 +305,12 @@ fn sweep(dir: fs::Dir, now: std::Timestamp, io: std::Io) !std::IoError {
         } else {
             keep = HOUR
         }
-        if now - f.at < keep {
+        if f.at > now - keep {
             continue
         }
-        if !f.name.ends_with(NEW) {
-            remove(dir, f.name, io)
-            continue
-        }
-        let held: ?fs::Lock = claim(dir, f.name.trim_suffix(NEW), 0s, io)
-        if held != null {
-            remove(dir, f.name, io)
-        }
+        if f.name.ends_with(NEW) {
+            // Dropped at once, which removes it.
+            if claim(path, f.name.trim_suffix(NEW), 0s, io) != null {}
+        } else if dir.remove_file(f.name, io).error != null {}
     }
 }
