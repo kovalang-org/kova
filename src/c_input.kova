@@ -12,6 +12,7 @@ import kova_compiler::checker
 import kova_compiler::diag
 import kova_compiler::lexer
 import kova_compiler::package
+import kova_compiler::store
 import kova_compiler::tables
 
 // A `c.h` the command reads, in the order the units first import it (`checker::attach_headers`).
@@ -21,6 +22,8 @@ pub struct Header {
     // Where it is, every link resolved where it exists; empty for a module of std, whose
     // declarations are std's own tables.
     pub path: String = "",
+    // The directory of its package, every link resolved too.
+    pub home: String = "",
     // As messages name it: `c.h`, or a dependency's `json@1.2.0/c.h`.
     pub shown: String = "",
     // The dependency's package row; null for the package being built.
@@ -133,6 +136,7 @@ pub fn read_headers(
             var header = Header{
                 prefix: p.name.clone(),
                 path: header_path(p, dir, io),
+                home: real_home(p, dir, io),
                 shown: "c.h",
                 ..
             }
@@ -187,22 +191,66 @@ pub fn read_headers(
 }
 
 fn header_path(p: package::Package, dir: String, io: std::Io) String {
-    let rel: String
+    return real_or_same(joined(home_of(p, dir), "c.h"), io)
+}
+
+fn real_home(p: package::Package, dir: String, io: std::Io) String {
+    return real_or_same(home_of(p, dir), io)
+}
+
+fn home_of(p: package::Package, dir: String) String {
     if p.dir.len() > 0 {
-        rel = joined(p.dir, "c.h")
-    } else {
-        rel = joined(dir, "c.h")
+        return p.dir.clone()
     }
-    let real: ?String!std::IoError = fs::realpath(rel, io)
+    return dir.clone()
+}
+
+fn real_or_same(name: String, io: std::Io) String {
+    let real: ?String!std::IoError = fs::realpath(name, io)
     if real.error == null && real != null {
         return real
     }
-    return rel
+    return name.clone()
 }
 
-// What reading them looked at, for `headers_same`: each file with the digest of its bytes, and each
-// place where one was looked for and there was none, so that a new one that would now be found
-// first is seen too. `reader` read them for `t`. Null if the reads weren't observed.
+// How the files that a read of the `c.h` at `path` looked at are reached, apart from what is in them:
+// which file `c.h` is, and what in the paths below its directory is a link, which messages tell. A read
+// that isn't `portable` found a file by a path that leads elsewhere from another checkout, so it is of
+// this one alone.
+fn way_to(
+    p: String,
+    home: String,
+    portable: bool,
+    names: []u8,
+    places: []c_table::Observation,
+    io: std::Io,
+) store::Key {
+    let root: String = path::dirname(p)
+    var said = List<String>.new()
+    said->push(package::relative_dir(home, p))
+    if portable {
+        said->push("")
+    } else {
+        said->push(root.clone())
+    }
+    for o in places {
+        if !o.path.local || o.source == null {
+            continue
+        }
+        let from = usize(o.path.name.start)
+        let name: String = String.over(names[from..<(from + usize(o.path.name.len))])
+        said->push(link_in(root, name, io) ?? "")
+    }
+    return store::blake3(said.join("\0"))
+}
+
+// How many bytes of what is looked at say how the files are reached: `way_to`, and whether the read is
+// portable.
+const WAY: usize = 33
+
+// What reading them looked at, for `headers_same`: how the files are reached, each file with the digest
+// of its bytes, and each place where one was looked for and there was none, so that a new one that would
+// now be found first is seen too. `reader` read them for `t`. Null if the reads weren't observed.
 pub fn (read: Headers).looked_at(
     reader: c_build::Reader,
     t: c_table::Target,
@@ -233,7 +281,9 @@ pub fn (read: Headers).looked_at(
         }
         let seen: List<u8> = c_build::encode_manifest(around, table.wire_bytes(), places)
         out->append(u32.to_little_endian(h.dep ?? u32.MAX))
-        out->append(u32.to_little_endian(u32(seen.len())))
+        out->append(u32.to_little_endian(u32(WAY + seen.len())))
+        out->append(way_to(h.path, h.home, receipt.trace.portable, table.wire_bytes(), places, io))
+        out->push(u8(receipt.trace.portable))
         out->append(own seen)
     }
     return out
@@ -291,15 +341,30 @@ pub fn headers_same(
             p = packages.get(row)
         }
         let seen: ?c_build::Manifest = c_build::decode_manifest(
-            List<u8>.from(looked_at[at..<(at + size)]),
+            List<u8>.from(looked_at[(at + WAY)..<(at + size)]),
         )
+        let way: []u8 = looked_at[at..<(at + 32)]
+        let portable: bool = looked_at[at + 32] != 0
         at += size
         if p == null || seen == null || around == null || seen.table_key != around {
             return false
         }
-        let root: String = path::dirname(header_path(p, dir, io)).clone()
+        let header: String = header_path(p, dir, io)
+        let root: String = path::dirname(header)
         var places: List<c_table::Observation> = seen.observations.clone()
         if !c_build::validate(root, seen.names(), mut places, true) {
+            return false
+        }
+        // By now each file is there.
+        let now: store::Key = way_to(
+            header,
+            real_home(p, dir, io),
+            portable,
+            seen.names(),
+            seen.observations,
+            io,
+        )
+        if way != now {
             return false
         }
     }
@@ -482,6 +547,15 @@ pub fn left_out(sources: []String, dir: String, read: String, io: std::Io) ?Left
     if !package::keeps(sources, rel) {
         return LeftOut{ rel: rel.clone(), .. }
     }
+    let link: ?String = link_in(dir, rel, io)
+    if link == null {
+        return null
+    }
+    return LeftOut{ rel: rel.clone(), link: link.clone() }
+}
+
+// The first part of `rel`, a path from `dir`, that is a link.
+fn link_in(dir: String, rel: String, io: std::Io) ?String {
     var end: usize = 0
     for end < rel.len() {
         let slash: ?usize = rel[end..].index_of("/")
@@ -491,12 +565,12 @@ pub fn left_out(sources: []String, dir: String, read: String, io: std::Io) ?Left
             end += slash
         }
         let part: String = rel[..<end]
-        let st: ?fs::Stat!std::IoError = fs::lstat(file[..<(dir.len() + 1 + part.len())], io)
+        let st: ?fs::Stat!std::IoError = fs::lstat(joined(dir, part), io)
         if st.error != null || st == null {
             return null
         }
         if st.kind == fs::Kind.Symlink {
-            return LeftOut{ rel: rel.clone(), link: part.clone() }
+            return part.clone()
         }
         end += 1
     }

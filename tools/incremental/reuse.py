@@ -155,8 +155,14 @@ class Result:
     report: str
 
 
+@dataclass(frozen=True)
+class Link:
+    """In place of a file's text: a link to `to`."""
+    to: str
+
+
 def tree(root, skip=('kova-out', '.git')):
-    return {str(p.relative_to(root)): p.read_bytes() for p in root.rglob('*')
+    return {str(p.relative_to(root)): Link(os.readlink(p)) if p.is_symlink() else p.read_bytes() for p in root.rglob('*')
             if p.is_file() and not set(skip) & set(p.relative_to(root).parts)}
 
 
@@ -173,7 +179,11 @@ def put(root, files):
     for path, data in files.items():
         if there.get(path) != data:
             (root / path).parent.mkdir(parents=True, exist_ok=True)
-            (root / path).write_bytes(data)
+            (root / path).unlink(missing_ok=True)
+            if isinstance(data, Link):
+                (root / path).symlink_to(data.to)
+            else:
+                (root / path).write_bytes(data)
 
 
 def image(dump):
@@ -833,6 +843,20 @@ def elsewhere_with_c():
         Edit('another worktree, where a struct with no name has another member', other, 'x/y/three')], cwd='one')
 
 
+def ways_to_headers():
+    """A C header that is another file than it was, or is reached in another way, while each file looked at before is as it was."""
+    good, bad = (f'#include <stdint.h>\nstatic inline {kind} app_one(void) {{ return 1; }}\n' for kind in ('int32_t', 'int64_t'))
+    files = {'kova.toml': 'name = "app"\nversion = "0.1.0"\n', 'src/withc.kova': 'import c\n\n#c(never_blocks)\npub fn one() i32 {\n    return c::app_one()\n}\n',
+             'src/aside.kova': 'pub fn aside() u32 {\n    return 1\n}\n'}
+    both = files | {'good.h': good, 'bad.h': bad, 'c.h': Link('good.h')}
+    yield Program('c.h is a link', both, [Edit('it leads to another file', both | {'c.h': Link('bad.h')}, says=('type-mismatch',))], quiet=True)
+    part = files | {'c.h': '#include "src/part.h"\n', 'src/part.h': good, 'src/real.h': good}
+    yield Program('a header by a link', part, [Edit('the file becomes a link to the same text', part | {'src/part.h': Link('real.h')}, says=('c-left-out',))], quiet=True)
+    package = {f'package/{path}': text for path, text in (files | {'c.h': '#include "../common/part.h"\n'}).items()}
+    yield Program('a header beside the package', package | {'common/part.h': good}, [
+        Edit('another in the other worktree', package | {'common/part.h': bad}, 'package', says=('type-mismatch',))], cwd='package', quiet=True)
+
+
 def keyed():
     """A generated function that reads a field's mark. Apart from the kit, since std::json is much code."""
     main = 'import std\nimport std::json\nimport std::serde\nimport std::stdout\n\n' \
@@ -1099,6 +1123,7 @@ def written(kova, **_):
         yield Program(name, base, edits, run_tests=True, must_build=True, least=1 / 3)
     yield elsewhere()
     yield from elsewhere_with_c()
+    yield from ways_to_headers()
     yield keyed()
     yield held()
     yield passes()
