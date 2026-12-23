@@ -32,6 +32,11 @@ READS = [
     ('live', 'fn read_library(p: tables::Prefix) usize {\n    return p.live.len()\n}'),
 ]
 
+# A write of a declaration table, from a function that wasn't given the right to declare.
+WRITE = 'fn write_operators(b: mut BodyInput) {\n    b.types->declare_operators(List<tables::DeclaredOperator>.new())\n}'
+# Who makes that right: the check of a package, and the search for a type's methods.
+DECLARE = {'src/checker/check_package.kova', 'src/checker/written_methods.kova'}
+
 
 def main():
     kova = Path(sys.argv[1]).resolve()
@@ -39,15 +44,20 @@ def main():
         package = Path(folder) / 'compiler'
         compiler_package.copy(ROOT, package)
         added = package / 'src/checker/direct_reads.kova'
-        added.write_text('import kova_compiler::tables\n\n' + '\n\n'.join(text for _, text in READS) + '\n')
+        added.write_text('import kova_compiler::tables\n\n' + '\n\n'.join([text for _, text in READS] + [WRITE]) + '\n')
         run = subprocess.run([kova, 'check'], cwd=package, capture_output=True, text=True, stdin=subprocess.DEVNULL)
     said = run.stdout + run.stderr
     refused = re.findall(r'src/checker/direct_reads\.kova:\d+:\d+: (?:error|warning)\[private-field\]: `(\w+)`', said)
     missing = [field for field, _ in READS if field not in refused]
+    if not re.search(r'direct_reads\.kova:\S+ (?:error|warning)\[argument-count\]', said):
+        missing.append('a write without the right to declare')
+    makers = {str(f.relative_to(ROOT)) for f in (ROOT / 'src').rglob('*.kova')
+              if not f.name.endswith('.test.kova') and 'tables::Declarations.new()' in f.read_text()}
+    missing += sorted(makers - DECLARE)
     if run.returncode == 0 or missing:
         print(said[-4000:])
-        sys.exit(f'private-tables: a direct read compiles: {", ".join(missing) or "all"}')
-    print(f'private-tables: {len(READS)} direct reads refused')
+        sys.exit(f'private-tables: a table is open: {", ".join(missing) or "all"}')
+    print(f'private-tables: {len(READS)} direct reads and a write refused')
 
 
 main()

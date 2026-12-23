@@ -34,6 +34,7 @@ struct Collected {
 
 // Stop before body checking so documentation can inspect even unreached methods.
 fn pass_one(
+    declaring: tables::Declarations,
     units: mut List<tables::Unit>,
     request: tables::Request,
     headers: own List<?tables::ForeignHeader>,
@@ -45,7 +46,7 @@ fn pass_one(
 ) Pass!tables::RowError {
     let first_diag: usize = diags.items.len()
     let types: mut tables::TypeStore = mut table.input.types
-    var declared: Declared = try collect_scopes(units, request, mut types, mut diags)
+    var declared: Declared = try collect_scopes(declaring, units, request, mut types, mut diags)
     expand_twins(mut units, mut diags)
     let prefix: ?tables::Prefix = types.installed()
     let first_slot: u32
@@ -56,7 +57,7 @@ fn pass_one(
     }
     let producing: bool = prefix == null
     types.build_for = request.build_for
-    types->begin_declarations(producing, rechecked)
+    types->begin_declarations(declaring, producing, rechecked)
     var cross_constants = List<CrossConstant>.new()
     let decl_gap: ?tables::CheckGap = try declaration_gap(
         mut units,
@@ -80,6 +81,7 @@ fn pass_one(
         declared.std_names = StdNames.Required
     }
     let types_gap: ?tables::CheckGap = try check_declaration_types(
+        declaring,
         mut units,
         mut declared,
         mut types,
@@ -97,6 +99,7 @@ fn pass_one(
         ..
     }
     let function_refusal: ?tables::CheckGap = try collect_package_signatures(
+        declaring,
         units,
         first_slot,
         request.packages,
@@ -111,6 +114,7 @@ fn pass_one(
         return Pass.Refused{ gap: own function_refusal }
     }
     var interfaces: tables::CheckedInterfaces = try check_package_interfaces(
+        declaring,
         units,
         first_slot,
         mut declared,
@@ -134,7 +138,7 @@ fn pass_one(
             return Pass.Refused{ gap: own transport_gap }
         }
     }
-    types->end_declarations()
+    types->end_declarations(declaring)
     let functions: PackageFunctions = own signatures.functions
     let record_sources: Map<u64, tables::RecordFieldSource>
     if declared.arguments.len() != 0 {
@@ -142,17 +146,18 @@ fn pass_one(
     } else {
         record_sources = record_field_sources(units, types)
     }
-    types->set_field_sites(own record_sources)
+    types->set_field_sites(declaring, own record_sources)
     let input: mut BodyInput = mut table.input
     input.export_facts = request.export_facts
-    input.types->reject_attachments(own signatures.rejected)
-    input.types->declare_functions(own signatures.function_names)
-    input.types->declare_operators(own signatures.operators)
+    input.types->reject_attachments(declaring, own signatures.rejected)
+    input.types->declare_functions(declaring, own signatures.function_names)
+    input.types->declare_operators(declaring, own signatures.operators)
     input.headers = own declared.headers
     if request.verify_ownership {
         input.facts_census = OwnershipCensus{ .. }
     }
     try input->index_signatures(
+        declaring,
         first_slot,
         functions.jobs,
         units,
@@ -162,6 +167,7 @@ fn pass_one(
     var files: List<tables::FileScope> = own declared.files
     var arguments: List<Rules> = own declared.arguments
     table.hashing = try index_package_methods(
+        declaring,
         mut units,
         mut files,
         mut interfaces,
@@ -171,7 +177,7 @@ fn pass_one(
         producing,
         first_diag,
     )
-    input->index_exports(functions.jobs, units)
+    input->index_exports(declaring, functions.jobs, units)
     input->package_call_signatures(functions.jobs, units)
     let defaults: bool = input.has_source_defaults()
     if arguments.len() != 0 {
@@ -206,6 +212,7 @@ fn pass_one(
     }
     if defaults {
         let gap: ?tables::CheckGap = try input->check_package_defaults(
+            declaring,
             mut diags,
             mut inventory,
             mut table.values,
@@ -225,6 +232,7 @@ fn pass_one(
 // resumes with the same input and diagnostic stream for constants and
 // defaults.
 fn index_package_methods(
+    declaring: tables::Declarations,
     units: mut List<tables::Unit>,
     files: mut List<tables::FileScope>,
     interfaces: mut tables::CheckedInterfaces,
@@ -240,10 +248,14 @@ fn index_package_methods(
     if producing {
         for slot in 0..<rules.input.types.signatures_end() {
             if rules.input.types.loaded_declaration(slot).builtin() != null {
-                rules.input.types->add_builtin_slot(slot)
+                rules.input.types->add_builtin_slot(declaring, slot)
             }
         }
-        let conformance: !tables::BodyError = rules->builtin_conformance(units, mut interfaces)
+        let conformance: !tables::BodyError = rules->builtin_conformance(
+            declaring,
+            units,
+            mut interfaces,
+        )
         if conformance.error != null {
             return tables::RowError.Malformed
         }
@@ -295,7 +307,7 @@ fn index_package_methods(
             return tables::RowError.Malformed
         }
     }
-    try rules->index_methods()
+    try rules->index_methods(declaring)
     rules->exchange_job(mut input, mut method_out, mut diags)
     return hashing
 }
@@ -374,7 +386,9 @@ pub fn check_package(
         workspace: BodyWorkspace.new(),
         ..
     }
+    let declaring = tables::Declarations.new()
     let pass: Pass = try pass_one(
+        declaring,
         mut units,
         request,
         own headers,
@@ -386,7 +400,7 @@ pub fn check_package(
     )
     match pass {
         Pass.Diagnosed => {
-            image.library = declared.input.types->take_installed()
+            image.library = declared.input.types->take_installed(declaring)
             return null
         }
         Pass.Refused => return pass.gap
@@ -565,6 +579,7 @@ pub fn check_package(
         if producing {
             var later = Unchecked{ .. }
             let gap: ?tables::CheckGap!tables::RowError = check_library_template(
+                declaring,
                 mut library,
                 mut workspace,
                 mut later,
@@ -946,6 +961,7 @@ pub fn check_package(
         producer->exchange_job(mut input, mut storage, mut diags)
         if frozen == null && library.headers != null {
             try publish_library(
+                declaring,
                 mut library,
                 mut image,
                 mut input,
@@ -1067,11 +1083,11 @@ pub fn check_package(
     }
     if image.keep {
         var env = BodyInput.new(tables::TypeStore.new(null))
-        env.types->share_signatures(input.types, image.pack_hints != null)
+        env.types->share_signatures(declaring, input.types, image.pack_hints != null)
         if image.pack_hints != null {
             // Private heap and reader checks normally read these through
             // the installed library. Here their declarations are local.
-            env.types->share_homes(input.types)
+            env.types->share_homes(declaring, input.types)
         }
         env.files = own input.files
         var scratch = checked::Bodies.new()
@@ -1119,7 +1135,7 @@ pub fn check_package(
     }
     // Keep the installed slot space intact until the final layout walk.
     if image.walk != null {
-        image.library = input.types->take_installed()
+        image.library = input.types->take_installed(declaring)
     }
     if image_gap == null && image.keep {
         let header_gap: ?tables::CheckGap = image->publish_headers(
@@ -1133,7 +1149,7 @@ pub fn check_package(
         }
     }
     if image.walk == null && !producing {
-        image.library = input.types->take_installed()
+        image.library = input.types->take_installed(declaring)
     }
     return image_gap
 }
