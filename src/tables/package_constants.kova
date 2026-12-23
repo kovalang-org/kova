@@ -14,8 +14,9 @@ pub fn (s: TypeStore).first_constant() u32 {
     return s.constants.frozen
 }
 
-pub fn (s: TypeStore).constants_end() u32 {
-    return s.constants.frozen + u32(s.constants.rows.len())
+// Every constant of the package, from `first_constant`, for a message that lists them.
+pub fn (s: TypeStore).suggested_constants() []ConstantRow in s {
+    return s.constants.rows.for_message()
 }
 
 // The slot of the constant `key`, as `module::NAME`.
@@ -29,12 +30,12 @@ pub fn (s: TypeStore).module_constant(m: u32, name: String) ?u32!RowError {
 
 // The constant at `slot`, which the package declares.
 pub fn (s: TypeStore).package_constant(slot: u32) ConstantRow in s {
-    return s.constants.rows[usize(slot - s.constants.frozen)]
+    return s.constants.rows.at(slot - s.constants.frozen)
 }
 
 // Every constant of the package, from `first_constant`.
-pub fn (s: TypeStore).package_constants() []ConstantRow in s {
-    return s.constants.rows
+pub fn (s: TypeStore).package_constants(declaring: cells::Declarations) []ConstantRow in s {
+    return s.constants.rows.all(declaring)
 }
 
 pub fn (s: TypeStore).constant_at(slot: u32) ConstantRow!BodyError {
@@ -52,7 +53,7 @@ pub fn (s: TypeStore).constant_at(slot: u32) ConstantRow!BodyError {
 }
 
 pub fn (s: TypeStore).constant_part(root: u32) ConstPart in s {
-    return s.constants.values.parts[usize(root)]
+    return s.constants.values.parts.at(root)
 }
 
 pub fn (s: TypeStore).constant_values() Constants in s {
@@ -70,7 +71,7 @@ pub fn (s: mut TypeStore)->mark_constant_used(slot: u32) {
         return
     }
     let k = usize(slot - s.constants.frozen)
-    s.constants.rows[k].used = true
+    s.constants.rows->work(u32(k)).used = true
     if k < s.constants.values.rows.len() {
         s.constants.values.rows[k].read_by_constant = true
     }
@@ -79,14 +80,14 @@ pub fn (s: mut TypeStore)->mark_constant_used(slot: u32) {
 // A default reads the constant, or an array's length does.
 pub fn (s: mut TypeStore)->use_constant(slot: u32) {
     if slot >= s.constants.frozen {
-        s.constants.rows[usize(slot - s.constants.frozen)].used = true
+        s.constants.rows->work(slot - s.constants.frozen).used = true
     }
 }
 
 // Below, a constant is named by its place among the package's own.
 
 pub fn (s: TypeStore).constant_row(k: usize) ConstantRow in s {
-    return s.constants.rows[k]
+    return s.constants.rows.at(u32(k))
 }
 
 // The constants whose values are worked out here, the first of the package's.
@@ -148,7 +149,7 @@ pub fn (s: mut TypeStore)->end_constant_type(k: usize, t: ?checked::Type) {
     s.constants.values.declarations[k].type_state = ConstState.Checked
     if t != null {
         s.constants.values.rows[k].type = t
-        s.constants.rows[k].type = t
+        s.constants.rows->work(u32(k)).type = t
     }
 }
 
@@ -178,9 +179,10 @@ pub fn (s: mut TypeStore)->end_constant(k: usize, out: checked::Bodies, value: c
     } else {
         root = null
     }
-    s.constants.rows[k].type = expr.type
-    s.constants.rows[k].value = root
-    s.constants.rows[k].state = ConstState.Checked
+    let known: mut ConstantRow = mut s.constants.rows->work(u32(k))
+    known.type = expr.type
+    known.value = root
+    known.state = ConstState.Checked
     let row: mut Constant = mut s.constants.values.rows[k]
     row.type = expr.type
     match expr.kind {
@@ -202,7 +204,7 @@ pub fn (s: mut TypeStore)->refuse_constant(k: usize, why: own String) {
 }
 
 pub fn (s: mut TypeStore)->set_constant_origin(k: usize, origin: own ?ConstantOrigin) {
-    s.constants.rows[k].c_from = origin.clone()
+    s.constants.rows->work(u32(k)).c_from = origin.clone()
     s.constants.values.declarations[k].origin = own origin
 }
 
@@ -243,15 +245,17 @@ pub fn (s: mut TypeStore)->index_worked_constants(
         if row.state == ConstState.Checked && row.type != checked::ERR && row.folded == null {
             let text: ?String = row.text
             if text != null {
-                s.constants.values.parts->push(ConstPart.Text{ bytes: text.clone() })
+                root = s.constants.values.parts->add(ConstPart.Text{ bytes: text.clone() })
             } else {
-                s.constants.values.parts->push(ConstPart.Scalar{ type: row.type, bits: row.value })
+                root = s.constants.values.parts->add(
+                    ConstPart.Scalar{ type: row.type, bits: row.value },
+                )
             }
-            root = u32(s.constants.values.parts.len() - 1)
         } else {
             root = row.folded
         }
         s.constants.rows->push(
+            declaring,
             ConstantRow{
                 start: row.name.start,
                 name_start: row.name.start,
@@ -274,12 +278,12 @@ pub fn (s: mut TypeStore)->index_worked_constants(
         }
         let from: diag::Source = files.source(usize(file))
         let key: String = key_of(from.prefix(), decl.name.text(from))
-        let slot: u32 = s.constants.frozen + u32(s.constants.rows.len())
+        let slot: u32 = s.constants.frozen + u32(s.constants.rows.len(declaring))
         let claimed: ?u32!RowError = s.constants.by_name->claim(declaring, prefix, key, slot)
         if claimed.error != null {
             return BodyError.PrefixDamage
         }
-        s.constants.rows->push(row.clone())
+        s.constants.rows->push(declaring, row.clone())
     }
     s.constants.values.qualified->clear()
 }

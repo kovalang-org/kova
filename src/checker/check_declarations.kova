@@ -1340,7 +1340,7 @@ fn (input: mut BodyInput)->index_constants(
                 ast::Decl.Const => {
                     let decl: ast::Const = d.value
                     let key: String = tables::key_of(u.src.prefix(), decl.name.text(u.src))
-                    let slot: u32 = table.frozen + u32(table.rows.len())
+                    let slot: u32 = table.frozen + u32(table.rows.len(declaring))
                     if (try input.types.function_named(key)) == null {
                         try table.by_name->claim(declaring, prefix, key, slot)
                     }
@@ -1351,7 +1351,7 @@ fn (input: mut BodyInput)->index_constants(
                         values,
                         local,
                     )
-                    table.rows->push(own row)
+                    table.rows->push(declaring, own row)
                     local += 1
                 }
                 _ => {}
@@ -1431,7 +1431,6 @@ fn check_package_constants(
     scopes: []tables::FileScope,
     functions: PackageFunctions,
     input: mut BodyInput,
-    workspace: mut BodyWorkspace,
     diags: mut diag::DiagnosticList,
     inventory: mut CheckInventory,
     constants: mut Map<usize, tables::Constants>,
@@ -1445,15 +1444,10 @@ fn check_package_constants(
         let u: tables::Unit = units[k]
         file_context(scopes[k], u, u32(k), mut input)
         bindings->activate(declaring, k, units, functions, mut input.types)
-        workspace.constants = tables::Constants.of(u.file, u.src)
+        var folded: tables::Constants = tables::Constants.of(u.file, u.src)
         let reads: ?List<CrossConstant> = order.reads.get(k)
         if reads != null {
-            let missing: ?CrossConstant = seed_constants(
-                units,
-                reads,
-                constants,
-                mut workspace.constants,
-            )
+            let missing: ?CrossConstant = seed_constants(units, reads, constants, mut folded)
             if missing != null {
                 let gap: tables::CheckGap = constant_scope_gap(units, missing)
                 if inventory->stop(gap, "dependent constant initializers") {
@@ -1463,8 +1457,9 @@ fn check_package_constants(
             }
         }
         var scratch = checked::Bodies.new()
-        let skipped: List<String> = workspace->check_prepared_constants(
+        let skipped: List<String> = check_prepared_constants(
             declaring,
+            mut folded,
             mut scratch,
             k,
             mut input,
@@ -1472,7 +1467,7 @@ fn check_package_constants(
         )
         try input.types.prefix_status()
         if skipped.len() != 0 {
-            for c in workspace.constants.rows {
+            for c in folded.rows {
                 if c.state == tables::ConstState.Refused {
                     if !inventory.enabled {
                         return tables::CheckGap.of(u.src, c.name.start, skipped[0].clone())
@@ -1486,7 +1481,7 @@ fn check_package_constants(
                 }
             }
         }
-        constants->put(k, mem::replace(mut workspace.constants, tables::Constants{ .. }))
+        constants->put(k, own folded)
     }
     if order.left.len() != 0 {
         let gap: ?tables::CheckGap = try fold_constant_circle(
@@ -1624,7 +1619,7 @@ fn share_body_constants(
         if read.initializer {
             continue
         }
-        var dest: tables::Constants = constants->remove(read.read_in) ?? tables::Constants{ .. }
+        var dest: tables::Constants = constants->remove(read.read_in) ?? tables::Constants.new()
         let source: ?tables::Constants = constants.get(read.declared_in)
         if source != null {
             dest->take_sibling(source, units[read.read_in].src, read.name, false)

@@ -31,7 +31,6 @@ MODE = 'how this checker runs, the same for every body'
 CALLER = 'set for the body by its caller, before the start'
 PACKAGE = 'a fact of the package, set once before its bodies'
 TABLE = 'a table of the package, which only grows'
-PASS = 'filled and taken by the pass over the constants, before the bodies'
 WALK = 'carried from one walk of a body to the next, and emptied by its caller'
 STAYS = {'Walk': {
     'child': MODE, 'constant': MODE,
@@ -42,7 +41,7 @@ STAYS = {'Walk': {
     'rewalks': WALK, 'lost': WALK, 'learned': WALK, 'walks': WALK,
 }, 'WalkDemands': {'c_marked': PACKAGE}, 'BodyWorkspace': {
     'walk': 'emptied by `start_job`', 'rules': 'lent the stores of the package and the open file, never a body\'s own rows',
-    'constants': PASS, 'file': 'the name of the open file',
+    'file': 'the name of the open file',
 }}
 
 

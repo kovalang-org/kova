@@ -49,6 +49,10 @@ void kova_notes_answer(int32_t by) {
 
 void kova_notes_lost(void) { notes.lost = true; }
 
+void kova_notes_work(void) {
+    if (notes.closed) stop("a row is worked on after the declarations are closed");
+}
+
 static void __attribute__((noinline)) note(uint32_t kind, uint64_t a, uint64_t b) {
     if (!notes.reading) {
         if (notes.closed) stop("a read with no reader");

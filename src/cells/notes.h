@@ -10,6 +10,7 @@ void kova_notes_begin(void);
 void kova_notes_end(void);
 void kova_notes_answer(int32_t by);
 void kova_notes_lost(void);
+void kova_notes_work(void);
 void kova_notes_row(uint32_t kind, uint64_t a);
 void kova_notes_name(uint32_t kind, uint64_t a, const uint8_t *name, size_t len);
 size_t kova_notes_count(void);
