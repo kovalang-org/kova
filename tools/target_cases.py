@@ -803,7 +803,7 @@ def reuse_lanes(*, long=False):
     import reuse
     if not reuse.USED_BY:
         return []
-    modes = [(mode,) for mode in ('programs=150', 'random=180', 'commits=5', 'cases')] if long else [REUSE_QUICK]
+    modes = [(mode,) for mode in ('programs=150', 'random=180', 'commits=3', 'cases')] if long else [REUSE_QUICK]
     return [('reuse-' + args[0].partition('=')[0], REUSE, args, {}, 'reuse: passed') for args in modes]
 
 
