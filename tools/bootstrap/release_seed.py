@@ -22,7 +22,6 @@ import seed_build
 import std_objects
 from release import version
 from target_cases import host_target
-import verdicts
 import verify_switch
 
 
@@ -54,7 +53,7 @@ def linked_id(binary, target=TARGET):
 
 
 def shadow(source, proof, target=TARGET):
-    manifest = generate(source, proof, public=True, target=target)
+    manifest = generate(source, proof, target=target)
     receipt = proof / 'release.json'
     receipt.write_text(json.dumps(manifest, indent=2, sort_keys=True) + '\n')
     return seed.digest(receipt)
@@ -66,7 +65,7 @@ def local(source, proof, ancestor):
 
     The ancestor's code generator makes only the first compiler. That one makes A, as the seed's development bridge
     does in shadow(), so from A on both build the same bytes."""
-    generate(source, proof, public=True, ancestor=ancestor)
+    generate(source, proof, ancestor=ancestor)
     return proof / 'B/kova'
 
 
@@ -116,28 +115,18 @@ def install(proof, expected, cross, dest, target=TARGET):
     return final['sha256']
 
 
-def capture(source, proof):
-    manifest = generate(source, proof, public=False)
-    pair = cread.verified(proof / 'source', TARGET)
-    dest = proof / 'seed'
-    result = seed.pack(dest, manifest, proof / 'C/kova', manifest['builds']['C']['sha256'], proof / 'reference', pair)
-    seed.verify(dest, result)
-    return result
-
-
-def generate(source, proof, *, public, target=TARGET, ancestor=None):
-    host = seed.host(minimum=(2, 34)) if public else seed.host()
+def generate(source, proof, *, target=TARGET, ancestor=None):
+    host = seed.host()
     seed.require(target == TARGET, f'wrong release host for {target}')
-    seed.require(target == 'linux-x86_64' or (public and target in ('linux-arm64', MAC)), 'unsupported release host')
+    seed.require(target in seed_build.PUBLIC, 'unsupported release host')
     mac = target == MAC
     seed.require(re.fullmatch('[0-9a-f]{40}', source), 'expected a full commit ID')
     seed.require(not os.environ.get('KOVA_TOOL_LINKER_DIR'), 'remove linker override for capture')
-    expected = seed_build.PUBLIC[target] if public else None
-    pin = expected.manifest if public else seed_build.PIN
+    expected = seed_build.PUBLIC[target]
+    pin = expected.manifest
     parent = seed_build.location(pin)
     origin = seed.verify(parent, pin)
-    if public:
-        seed.require(origin['source'] == expected.source, 'wrong public seed source')
+    seed.require(origin['source'] == expected.source, 'wrong public seed source')
     tree = subprocess.check_output(['git', 'rev-parse', source + '^{commit}^{tree}'], text=True).strip()
     proof.mkdir()
     root = proof / 'source'
@@ -156,7 +145,7 @@ def generate(source, proof, *, public, target=TARGET, ancestor=None):
         check_cread_archive.check_macos(reader)
         print(f'pinned {target} reader {seed.digest(reader)}')
         deps.update(MACOSX_DEPLOYMENT_TARGET=check_cread_archive.MACOS_MIN, ZERO_AR_DATE='1')
-    elif public:
+    else:
         # Enterprise Linux 9 defaults to x86-64-v2, above the release baseline.
         deps['CC'] += ' ' + ' '.join(native_assets.runtime.baseline(host['arch']))
         if target == 'linux-x86_64':
@@ -174,14 +163,13 @@ def generate(source, proof, *, public, target=TARGET, ancestor=None):
                 return dict(seed=pin, compiler=seed_build.compiler_sources(root),
                             reader=seed_build.sources(root / 'vendor/cread' / target),
                             toolchain=build_darwin.sdk_inputs().record)
-        return seed_build.inputs(root, parent, pin=pin, reader_host=target)
+        return seed_build.inputs(root, parent, 'development', pin, reader_host=target)
 
     metadata = inputs()
 
-    if public:
-        seed.require('deps' not in package, 'unexpected release dependencies')
-        if not mac:
-            stamp = native_assets.asset_stamp(root, metadata)
+    seed.require('deps' not in package, 'unexpected release dependencies')
+    if not mac:
+        stamp = native_assets.asset_stamp(root, metadata)
 
     def run(name, args, env):
         print(name, os.getloadavg(), *args, flush=True)
@@ -239,7 +227,7 @@ def generate(source, proof, *, public, target=TARGET, ancestor=None):
                      os.access(product, os.X_OK), f'{name} did not produce an executable')
         products[product] = seed.digest(product)
         results[name] = dict(driver=products[builder], flags=flags, product=command, sha256=products[product])
-        if public and command == 'kova':
+        if command == 'kova':
             results[name]['linked_id'] = linked_id(product, target)
         print(name, results[name]['sha256'], flush=True)
         return product
@@ -249,7 +237,7 @@ def generate(source, proof, *, public, target=TARGET, ancestor=None):
         if not mac:  # The runtimes need only sources.
             asset_env = environment(proof / 'assets', None)
             runtimes = pool.submit(native_assets.install, root, reference, None, metadata, asset_env, [], os.environ,
-                                   cold=public and not ancestor, reader_host=target)
+                                   cold=not ancestor, reader_host=target)
         if ancestor:
             bridge = build('ancestor', ancestor, release=True)
         else:
@@ -264,26 +252,21 @@ def generate(source, proof, *, public, target=TARGET, ancestor=None):
             runtimes.result()
             identity = seed.runtime_id(reference, host['arch'])
             native_assets.write_std(bridge, assets, native_assets.std_env(root, identity, proof / 'assets'))
-    if public:
-        writer = seed.digest(reference / 'runtime_index')
+    writer = seed.digest(reference / 'runtime_index')
     (assets / 'commit').write_text(source + '\n')
     seed.require(std == verify_switch.std_inputs(root), 'std changed during install')
     verify_switch.bind_std(assets, std)
     binding = (assets / 'std.inputs').read_bytes()
-    if public:
-        seed.require(binding[:32].hex() == stamp, 'runtime does not match release inputs')
-        inventory = seed.inventory(assets)
+    seed.require(binding[:32].hex() == stamp, 'runtime does not match release inputs')
+    inventory = seed.inventory(assets)
     recorder = None if mac else record
     c = chain(build, bridge, recorder)[1] if ancestor else qualify(build, bridge, old_fmt, recorder)
-    if public:
-        with chdir(root):
-            current = native_assets.darwin_stamp(build_darwin.sdk_inputs()) if mac else native_assets.asset_stamp(root, metadata)
-        seed.require(current == stamp, 'release asset inputs changed')
-        seed.require(seed.digest(reference / 'runtime_index') == writer, 'index writer changed')
-        seed.require(seed.inventory(assets) == inventory, 'release assets changed')
-        seed.require(inputs() == metadata, 'release inputs changed')
-    else:
-        check_package(run, proof, c, environment(proof / 'tests', c))
+    with chdir(root):
+        current = native_assets.darwin_stamp(build_darwin.sdk_inputs()) if mac else native_assets.asset_stamp(root, metadata)
+    seed.require(current == stamp, 'release asset inputs changed')
+    seed.require(seed.digest(reference / 'runtime_index') == writer, 'index writer changed')
+    seed.require(seed.inventory(assets) == inventory, 'release assets changed')
+    seed.require(inputs() == metadata, 'release inputs changed')
     for name, record in results.items():
         seed.require(seed.digest(proof / name / record['product']) == record['sha256'], f'{name} product changed')
     seed.require(std == verify_switch.std_inputs(root) and binding == (assets / 'std.inputs').read_bytes(),
@@ -292,23 +275,11 @@ def generate(source, proof, *, public, target=TARGET, ancestor=None):
     manifest = dict(source=source, tree=tree, host=host, tools=seed.tools(),
                     origin='native checked release via development bridge', parent=pin,
                     parent_source=origin['source'], builds=results,
-                    std_writer=seed.digest(bridge))
-    if public:
-        if order.exists():
-            manifest['function_order'] = seed.digest(order)
-        manifest.update(target=target, checks=True, assets=inventory, inputs=metadata,
-                        index_writer=writer, runtime_id=stamp)
-    else:
-        manifest['tests'] = seed.digest(proof / 'tests.log')
+                    std_writer=seed.digest(bridge), target=target, checks=True, assets=inventory, inputs=metadata,
+                    index_writer=writer, runtime_id=stamp)
+    if order.exists():
+        manifest['function_order'] = seed.digest(order)
     return manifest
-
-
-def check_package(run, proof, compiler, env):
-    run('list', [compiler, 'test', '--list', '.'], env)
-    run('tests', [compiler, 'test', '--no-cache', '.'], env)
-    errors = verdicts.package_results((proof / 'list.log').read_text().splitlines(),
-                                      (proof / 'tests.log').read_text().splitlines())
-    seed.require(not errors, '; '.join(errors))
 
 
 def chain(build, bridge, record):

@@ -173,7 +173,7 @@ class Candidate(unittest.TestCase):
 
         def bootstrap(checkout, out, sha, *, mode, cross, threaded):
             self.assertFalse(threaded)
-            self.assertEqual((mode, cross), ('hosted', True))
+            self.assertEqual((mode, cross), ('hosted' if os.environ['GITHUB_ACTIONS'] else 'main', True))
             out.mkdir()
             (out / 'builder.txt').write_text('seed')
             (out / 'kova-runtime').mkdir()
@@ -220,7 +220,8 @@ class Candidate(unittest.TestCase):
                        base='base', lanes={only: ['--only']}, ownership_fuzz=1, all_cases=True, heap_filter=[])
             files = ['tests/cases/programs/hello/expected.txt\0'] if only in (*batch.CASE_LANES, 'kova-check', 'facts', *batch.STD_CASES) else []
             with (self.subTest(tier=tier, only=only), redirect_stdout(io.StringIO()), patch('batch.headline'),
-                  patch.dict(os.environ, KOVA_SELFHOST_STD_SOURCE='other', KOVA_SELFHOST_RUNTIME_ID='other'),
+                  patch.dict(os.environ, KOVA_SELFHOST_STD_SOURCE='other', KOVA_SELFHOST_RUNTIME_ID='other',
+                             GITHUB_ACTIONS='true' if tier == 'main' else ''),
                   patch('batch.verify_switch.bootstrap', bootstrap), patch.object(batch.Gate, 'preflight'),
                   patch('batch.case_paths', return_value={'hello': root}),
                   patch('batch.git', side_effect=[*files, 'commit', '']), patch('batch.dispatch', wraps=dispatch) as run):

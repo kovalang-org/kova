@@ -435,7 +435,7 @@ def bootstrap(root, out, source, *, mode, cross=False, queue_log=None, compiler_
         print(name, digest(binary), flush=True)
         return binary
 
-    pin = seed_build.PUBLIC[seed_build.linux_host()].manifest if mode == 'hosted' else seed_build.PIN
+    pin = seed_build.PUBLIC[seed_build.linux_host()].manifest
     binary, builder, metadata, seed_env = seed_build.candidate(root, out, build, deps, compiler_mode, pin)
     print(builder, flush=True)
     snapshot = std_inputs(root)

@@ -1499,6 +1499,7 @@ class FastCheckout(unittest.TestCase):
         self.enterContext(patch.multiple(t, ROOT=self.root, git=self.git, COMPILER_SCRATCH=self.package, X86_LINUX=True, HOST_PASSES={},
                                          SHARED_HOST=False, DELEGATED=[]))
         self.enterContext(patch.object(t.verify_switch, 'bootstrap', self.bootstrap))
+        self.enterContext(patch.object(t.dev_compiler, 'provision'))
         self.enterContext(patch.object(t.Commands, 'call', self.command))
         self.enterContext(patch.object(t.shutil, 'which', return_value='/bin/qemu'))
         self.enterContext(patch.object(t, 'target_verdict', return_value=[]))

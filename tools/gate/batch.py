@@ -2332,7 +2332,8 @@ def execute(directory, config, changed, sha, lock_fd=None, *, verbose=False):
                     bootstrap = installs / 'bootstrap'
                     binary, env = g.import_worker(bootstrap)
                 else:
-                    mode = 'hosted' if 'archive' in config['builder'] else 'main'
+                    local = os.environ.get('GITHUB_ACTIONS') != 'true' and target_cases().host_target() == 'linux-x86_64'
+                    mode = 'main' if local else 'hosted'
                     if sys.platform == 'darwin' and not os.environ.get('LINUX_KITS'):
                         mode = 'install'  # No kits job: the lane links for macOS alone.
                     binary, env = verify_switch.bootstrap(ROOT, bootstrap, sha, mode=mode, cross=not shard,

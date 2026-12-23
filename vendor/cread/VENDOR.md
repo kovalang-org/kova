@@ -7,7 +7,6 @@ The Kova compiler links a PIC static reader with the host C driver. Choose by **
 - `macos-arm64`: macOS release input, baseline arm64, deployment target 15.0. Verify with `python3 tools/cread.py macos-arm64`. The archive check inspects the architecture and deployment target of both the reader and compiler support; the final executable's load commands alone cannot prove those.
 - `linux-arm64`: Linux release input, ARMv8-A baseline, GNU libc 2.34. Verify with `python3 tools/cread.py linux-arm64`. Like the x86-64 baseline, this is a reader floor, not qualification of the whole compiler.
 - `linux-x86_64`: the ordinary compiler build, baseline CPU, GNU libc 2.34. This is a floor for the reader alone, not a claim about the rest of the executable.
-- `linux-x86_64-native`: **only** for reproducing the compiler built at `2dabda44b17ed670bff1783f3aec3f1e72bf2d24` on a Ryzen 5 8600G with Fedora 43, glibc 2.42. Use that name instead in the verification command. It contains AVX-512 instructions and imports `arc4random_buf` (glibc 2.36); never select it by architecture alone. These are the exact installed bytes. A fresh build of that native reader produced the same reader object but 17 different local `__anon_` symbol and section suffixes in `compiler_rt.o`. Keep this pin intact for byte comparisons; a new digest is not a reproduction, even if the final link happens to match.
 
 ## Source and update
 

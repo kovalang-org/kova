@@ -14,10 +14,7 @@ import compiler_package
 import shared_build
 from shared_build import baseline
 
-PIN = 'd6f98ddd00e942e7b404ee80ea611fe14ce7400cd2ca929356785cacce243bff'
 PUBLIC_SOURCE = '90fd482be5dec8e52f5e13f4014cfcbd7383a5aa'
-PUBLIC_PIN = 'b3b3e6c8f269e93a7360c814ccc628aa4032d09a9716dc68cbad5c05e81a2e8c'
-PUBLIC_ARCHIVE = '849e68d0d4e4e5a808b56471cd06494bf01d0491b2de8acbbf6206483edf0677'
 STORE = shared_build.STORE.with_name(f'kova-native-{os.geteuid()}')
 
 
@@ -28,7 +25,9 @@ class PublicSeed(NamedTuple):
 
 
 PUBLIC = {
-    'linux-x86_64': PublicSeed(PUBLIC_SOURCE, PUBLIC_PIN, PUBLIC_ARCHIVE),
+    'linux-x86_64': PublicSeed(PUBLIC_SOURCE,
+                               'b3b3e6c8f269e93a7360c814ccc628aa4032d09a9716dc68cbad5c05e81a2e8c',
+                               '849e68d0d4e4e5a808b56471cd06494bf01d0491b2de8acbbf6206483edf0677'),
     'linux-arm64': PublicSeed(PUBLIC_SOURCE,
                               '0f5408f3b60e5e8d0e511391ce515270fc447255a2958a094532b17f1a565f9d',
                               '5649a7bc23d3983bbff6147995fcc2017c83b890fe4fdb21753532ebbbe755ee'),
@@ -38,11 +37,10 @@ PUBLIC = {
 }
 
 
-def location(pin=None):
-    path = Path.home() / '.local/share/kova/seeds' / (pin or PIN)
+def location(pin):
+    path = Path.home() / '.local/share/kova/seeds' / pin
     if not (path / 'manifest.json').is_file():
-        raise ValueError(f'missing verified seed; install the pinned seed at {path} '
-                         '(see tools/gate/README.md)')
+        raise ValueError(f'missing seed {path}; install it with: python3 tools/gate/workflow.py seed')
     return path.resolve(strict=True)
 
 
@@ -51,11 +49,8 @@ def linux_host():
 
 
 def main_builder():
-    # Only x86-64 Linux has a seed of its own beside the public ones.
-    if os.environ.get('GITHUB_ACTIONS') == 'true' or sys.platform == 'darwin' or linux_host() != 'linux-x86_64':
-        pin = PUBLIC['macos-arm64' if sys.platform == 'darwin' else linux_host()]
-        return dict(manifest=pin.manifest, archive=pin.archive)
-    return dict(manifest=PIN, toolchain=toolchain())
+    pin = PUBLIC['macos-arm64' if sys.platform == 'darwin' else linux_host()]
+    return dict(manifest=pin.manifest, archive=pin.archive)
 
 
 def sources(directory, parts=None):
@@ -92,10 +87,10 @@ def toolchain():
     return dict(linker=ld, tools=baseline.tool_files(tools), system=list(os.uname()), cpu=baseline.cpu_identity())
 
 
-def inputs(root, builder, compiler_mode='development', pin=None, *, reader_host=None):
+def inputs(root, builder, compiler_mode, pin, *, reader_host=None):
     recipe = [Path(__file__), Path(seed.__file__), Path(__file__).with_name('verify_switch.py'),
               Path(__file__).parents[1] / 'cread.py']
-    return dict(seed=pin or PIN, mode=compiler_mode, path=str(builder), compiler=compiler_sources(root), toolchain=toolchain(),
+    return dict(seed=pin, mode=compiler_mode, path=str(builder), compiler=compiler_sources(root), toolchain=toolchain(),
                 reader=sources(root / 'vendor/cread' / (reader_host or linux_host())),
                 recipe=[baseline.file_digest(path) for path in recipe])
 

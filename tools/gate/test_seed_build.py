@@ -66,21 +66,6 @@ class ReleaseBuild(unittest.TestCase):
             verify.assert_called_once_with(['/usr/bin/codesign', '--verify', '--strict', '-R=identifier kova', binary],
                                            check=True)
 
-    def test_successful_exit_does_not_prove_all_tests_ran(self):
-        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
-
-        def run(name, args, env):
-            flag = '--list' if name == 'list' else '--no-cache'
-            self.assertEqual(args, ['C', 'test', flag, '.'])
-            (root / f'{name}.log').write_text(logs[name])
-
-        logs = {'list': 'package kova_compiler at .\na.test.kova: first\n',
-                'tests': 'pass  a.test.kova "first"\n1 test: 1 passed, 0 failed\n'}
-        release_seed.check_package(run, root, 'C', {})
-        logs['list'] += 'b.test.kova: second\n'
-        with self.assertRaisesRegex(ValueError, 'missing.*second'):
-            release_seed.check_package(run, root, 'C', {})
-
     def test_checked_chain_and_product_comparisons(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         bridge, fmt = root / 'bridge', root / 'old-format'
@@ -174,13 +159,14 @@ class NativeBuild(unittest.TestCase):
         manifest = self.builder / 'manifest.json'
         host = {'os': 'Linux', 'arch': 'x86_64'}
         manifest.write_text(json.dumps(dict(files=seed.inventory(self.builder), runtime_id='00' * 32,
-                                            tools={}, host=host)))
+                                            host=dict(host, minimum_glibc='2.34'))))
         self.store = self.root / 'store'
-        self.enterContext(patch.multiple(seed_build, PIN=seed.digest(manifest), STORE=self.store))
-        self.public_seed = {'linux-x86_64': seed_build.PublicSeed('source', seed_build.PIN, 'archive')}
+        self.enterContext(patch.object(seed_build, 'STORE', self.store))
+        self.pin = seed.digest(manifest)
+        self.enterContext(patch.dict(seed_build.PUBLIC, {
+            target: seed_build.PublicSeed('source', self.pin, 'archive') for target in seed_build.PUBLIC}))
         self.enterContext(patch.object(seed_build, 'location', return_value=self.builder))
         self.enterContext(patch.object(seed_build.baseline, 'tool_files', return_value='sdk'))
-        self.enterContext(patch.object(seed, 'tools', return_value={}))
         self.enterContext(patch.object(seed, 'host', return_value=host))
         self.enterContext(patch.object(verify_switch, 'SHARED_HOST', False))
         self.enterContext(patch.object(verify_switch, 'run', self.run_command))
@@ -199,9 +185,9 @@ class NativeBuild(unittest.TestCase):
             expected = {'CC': f'cc -L{reader}', 'CPATH': str(reader)}
             self.assertEqual(cread.release_env(self.root, host), expected)
             self.assertEqual(cread.compiler_env(self.root, host, self.builder), expected)
-            metadata = seed_build.inputs(self.root, self.builder, reader_host=host)
+            metadata = seed_build.inputs(self.root, self.builder, 'development', self.pin, reader_host=host)
             self.assertEqual(metadata['reader'], seed_build.sources(reader))
-            self.assertNotEqual(metadata['reader'], seed_build.inputs(self.root, self.builder)['reader'])
+            self.assertNotEqual(metadata['reader'], seed_build.inputs(self.root, self.builder, 'development', self.pin)['reader'])
 
     def reference_assets(self, reference):
         # The recording compiler need not supply any Darwin inputs.
@@ -299,8 +285,7 @@ class NativeBuild(unittest.TestCase):
             verify_switch.bind_std(target / seed.ASSETS, verify_switch.std_inputs(root))
             return verify_switch.runtime(root, target)
 
-        with (patch.dict(seed_build.PUBLIC, {mac: seed_build.PublicSeed('source', seed_build.PIN, 'archive')}),
-              patch.object(verify_switch.platform, 'system', return_value='Darwin'),
+        with (patch.object(verify_switch.platform, 'system', return_value='Darwin'),
               patch.dict(os.environ, RUNNER_TEMP=str(self.root), LINUX_KITS='digest'),
               patch.object(native_assets, 'install_darwin', install_darwin),
               patch.object(verify_switch, 'cross_install', cross_install), patch.object(verify_switch, 'run', run)):
@@ -308,16 +293,12 @@ class NativeBuild(unittest.TestCase):
             self.assertEqual(drivers, ['builder', 'A', 'B', 'B'])
             self.assertEqual(env, verify_switch.runtime(self.root, self.root / 'mac/target'))
             self.assertEqual(verify_switch.threaded_digest(binary), seed.digest(binary.with_name('kova-threads')))
-            self.assertIn(f'manifest={seed_build.PIN} A=', (self.root / 'mac/builder.txt').read_text())
+            self.assertIn(f'manifest={self.pin} A=', (self.root / 'mac/builder.txt').read_text())
             final = 'C'
             with self.assertRaisesRegex(ValueError, 'fixpoint mismatch'):
                 self.request('drift', 'hosted', cross=True)
             with self.assertRaisesRegex(ValueError, 'whole install'):
                 self.request('local', 'main')
-
-    def test_a_hosted_mac_names_its_own_seed(self):
-        with patch.dict(os.environ, GITHUB_ACTIONS='true'), patch.object(seed_build.sys, 'platform', 'darwin'):
-            self.assertEqual(seed_build.main_builder()['manifest'], seed_build.PUBLIC['macos-arm64'].manifest)
 
     def test_fast_bootstrap_uses_the_current_compiler_for_std_without_a_reference(self):
         binary, env = self.request('local')
@@ -461,7 +442,7 @@ class NativeBuild(unittest.TestCase):
         cache = self.enterContext(patch.object(native_assets, 'cached'))
 
         def inputs():
-            metadata = seed_build.inputs(self.root, self.builder)
+            metadata = seed_build.inputs(self.root, self.builder, 'development', self.pin)
             native_assets.install(self.root, self.root / 'prefix', binary, metadata, {}, [], {})
             return cache.call_args.args[3]()
 
@@ -491,7 +472,7 @@ class NativeBuild(unittest.TestCase):
         hints.write_text('roots')
         binary = self.root / 'kova'
         binary.write_text('bridge')
-        metadata = seed_build.inputs(self.root, self.builder, reader_host='linux-arm64')
+        metadata = seed_build.inputs(self.root, self.builder, 'development', self.pin, reader_host='linux-arm64')
 
         def build(argv, **kwargs):
             self.assertEqual(argv[-1], '--cold')
@@ -518,7 +499,7 @@ class NativeBuild(unittest.TestCase):
         for host in ('linux-x86_64', 'linux-arm64'):
             with (self.subTest(host=host), patch.object(seed_build, 'linux_host', return_value=host),
                   patch.object(native_assets, 'cached', lambda _, root, dest, inputs, build: build(dest, inputs()))):
-                metadata = seed_build.inputs(self.root, self.builder)
+                metadata = seed_build.inputs(self.root, self.builder, 'development', self.pin)
                 native_assets.install(self.root, self.root / 'prefix', binary, metadata, {}, [], {})
 
     def test_successful_writer_must_produce_both_pack_forms(self):
@@ -628,7 +609,7 @@ class NativeBuild(unittest.TestCase):
             (work / 'runtime_index').touch()
 
         with (patch.object(build_darwin, 'sdk_inputs', return_value=sdk), patch.object(build_darwin, 'build'),
-              patch.object(seed_build, 'PUBLIC', {'macos-arm64': seed_build.PublicSeed('', seed_build.PIN, '')}),
+              patch.object(seed_build, 'PUBLIC', {'macos-arm64': seed_build.PublicSeed('', self.pin, '')}),
               patch.object(native_assets.runtime, 'build_index_writer', compile_writer),
               patch.object(subprocess, 'run', index),
               patch.object(native_assets, 'write_std', side_effect=lambda *args: roots.write_text('modified')),
@@ -788,8 +769,7 @@ class NativeBuild(unittest.TestCase):
     def transfer(self, *, threaded=False):
         self.darwin_bundle()
         producer, consumer = self.root / 'producer', self.root / 'bootstrap'
-        with patch.dict(seed_build.PUBLIC, self.public_seed):
-            _, original = self.request('producer', 'hosted', threaded=threaded)
+        _, original = self.request('producer', 'hosted', threaded=threaded)
         verify_switch.export_install(producer, consumer, 'commit')
         return consumer, original
 
@@ -866,15 +846,14 @@ class NativeBuild(unittest.TestCase):
 
     def test_threaded_fixture_uses_the_selected_candidate_and_its_own_binding(self):
         self.threaded_product = 'threads'
-        with patch.dict(seed_build.PUBLIC, self.public_seed):
-            for mode, selected in [('fast', 'A'), ('hosted', 'B')]:
-                binary, _ = self.request(mode, mode, threaded=True)
-                self.assertEqual(self.drivers[-1], selected)
-                self.check_driver(binary)
-                fixture = binary.with_name('kova-threads')
-                binding = binary.with_name('kova-runtime') / 'snapshot/driver-threads'
-                self.assertEqual(fixture.read_text(), 'threads')
-                self.assertEqual(binding.read_bytes(), bytes.fromhex(verify_switch.digest(fixture)) + b'y' * 32)
+        for mode, selected in [('fast', 'A'), ('hosted', 'B')]:
+            binary, _ = self.request(mode, mode, threaded=True)
+            self.assertEqual(self.drivers[-1], selected)
+            self.check_driver(binary)
+            fixture = binary.with_name('kova-threads')
+            binding = binary.with_name('kova-runtime') / 'snapshot/driver-threads'
+            self.assertEqual(fixture.read_text(), 'threads')
+            self.assertEqual(binding.read_bytes(), bytes.fromhex(verify_switch.digest(fixture)) + b'y' * 32)
 
     def test_transfer_authenticates_and_rebinds_the_threaded_fixture(self):
         self.threaded_product = 'threads'
@@ -904,17 +883,16 @@ class NativeBuild(unittest.TestCase):
 
     def test_unsharded_and_persistent_installs_keep_native_assets_beside_the_selected_compiler(self):
         self.darwin_bundle()
-        with patch.dict(seed_build.PUBLIC, self.public_seed):
-            for mode in ('hosted', 'main', 'install'):
-                with self.subTest(mode=mode):
-                    binary, env = self.request(mode, mode, cross=mode != 'install')
-                    self.assertEqual(binary.read_text(), 'A' if mode == 'main' else 'B')
-                    self.assertEqual(env['KOVA_SELFHOST_RUNTIME_ID'], '79' * 32)
-                    prefix = binary.with_name('kova-runtime') / 'std-prefix.image'
-                    self.assertTrue(prefix.samefile(env['KOVA_SELFHOST_STD_PREFIX']))
-                    self.assertEqual(prefix.read_text(), 'generated')
-                    moved = (self.root / mode).rename(self.root / f'{mode}-moved')
-                    self.check_driver(moved / binary.relative_to(self.root / mode))
+        for mode in ('hosted', 'main', 'install'):
+            with self.subTest(mode=mode):
+                binary, env = self.request(mode, mode, cross=mode != 'install')
+                self.assertEqual(binary.read_text(), 'A' if mode == 'main' else 'B')
+                self.assertEqual(env['KOVA_SELFHOST_RUNTIME_ID'], '79' * 32)
+                prefix = binary.with_name('kova-runtime') / 'std-prefix.image'
+                self.assertTrue(prefix.samefile(env['KOVA_SELFHOST_STD_PREFIX']))
+                self.assertEqual(prefix.read_text(), 'generated')
+                moved = (self.root / mode).rename(self.root / f'{mode}-moved')
+                self.check_driver(moved / binary.relative_to(self.root / mode))
 
     def test_cross_requires_verified_darwin_assets(self):
         bundle = self.darwin_bundle()
@@ -927,22 +905,9 @@ class NativeBuild(unittest.TestCase):
             self.request('corrupt', 'main', cross=True)
 
     def test_hosted_arm_uses_the_native_seed_and_reader(self):
-        pin = seed_build.PublicSeed('source', seed_build.PIN, 'arm-archive')
-        with (patch.dict(os.environ, GITHUB_ACTIONS='true'), patch.object(seed_build.platform, 'machine', return_value='aarch64'),
-              patch.dict(seed_build.PUBLIC, {'linux-arm64': pin})):
-            self.assertEqual(seed_build.main_builder(), dict(manifest=pin.manifest, archive=pin.archive))
+        with patch.object(seed_build.platform, 'machine', return_value='aarch64'):
             binary, _ = self.request('hosted', 'hosted')
         self.assertEqual(binary.read_text(), 'B')
-
-    def test_hosted_uses_the_public_seed_and_native_assets_and_shares_c(self):
-        with patch.dict(seed_build.PUBLIC, self.public_seed), patch.object(seed_build, 'PIN', 'local'):
-            binary, env = self.request('hosted', 'hosted')
-        self.assertEqual(env['KOVA_SELFHOST_RUNTIME_ID'], '79' * 32)
-        self.assertEqual(self.drivers, ['builder', 'A', 'B'])
-        self.assertEqual(binary.read_text(), 'B')
-        self.assertFalse((self.root / 'hosted/reference/bin/kova').exists())
-        verify_switch.export_install(self.root / 'hosted', self.root / 'share', 'source')
-        self.assertEqual((self.root / 'share/dev/bin/kova').read_text(), 'B')
 
     def test_one_build_then_main_compares_only_the_two_self_builds(self):
         binary, env = self.request('local')
@@ -1071,13 +1036,13 @@ class Selection(unittest.TestCase):
             self.assertIn('-L', lines[2])
             self.assertIn('vendor/cread', lines[3])
 
-    def test_local_missing_seed_never_selects_reference(self):
-        self.enterContext(patch.object(seed_build, 'toolchain', return_value={}))
-        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, HOME=tmp, GITHUB_ACTIONS=''):
-            self.assertEqual(seed_build.main_builder()['manifest'], seed_build.PIN)
-            with self.assertRaisesRegex(ValueError, f'seeds/{seed_build.PIN}'):
-                seed_build.location()
-            os.environ['GITHUB_ACTIONS'] = 'true'
-            self.assertEqual(seed_build.main_builder(), dict(manifest=seed_build.PUBLIC_PIN, archive=seed_build.PUBLIC_ARCHIVE))
-            with self.assertRaisesRegex(ValueError, seed_build.PUBLIC_PIN):
-                seed_build.location(seed_build.PUBLIC_PIN)
+    def test_each_platform_has_one_seed_and_a_missing_one_names_its_installer(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, HOME=tmp):
+            for system, machine, target in [('linux', 'x86_64', 'linux-x86_64'), ('linux', 'aarch64', 'linux-arm64'),
+                                            ('darwin', 'arm64', 'macos-arm64')]:
+                pin = seed_build.PUBLIC[target]
+                with (patch.object(seed_build.sys, 'platform', system),
+                      patch.object(seed_build.platform, 'machine', return_value=machine)):
+                    self.assertEqual(seed_build.main_builder(), dict(manifest=pin.manifest, archive=pin.archive))
+                with self.assertRaisesRegex(ValueError, f'{pin.manifest}; install it with: .*workflow.py seed'):
+                    seed_build.location(pin.manifest)

@@ -135,7 +135,7 @@ class Setup(unittest.TestCase):
 
             with patch('subprocess.run', download), self.assertRaisesRegex(SystemExit, 'could not verify bootstrap seed'):
                 workflow.install_seed(archive)
-            self.assertFalse((Path(tmp) / '.local/share/kova/seeds' / seed_build.PUBLIC_PIN).exists())
+            self.assertFalse((Path(tmp) / '.local/share/kova/seeds' / seed_build.PUBLIC['linux-x86_64'].manifest).exists())
 
     def test_runtime_conformance_uses_only_c_tools(self):
         for host in workflow.PLATFORMS:

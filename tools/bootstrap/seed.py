@@ -1,18 +1,15 @@
 #!/usr/bin/env python3
-"""Capture a Linux x86-64 proof or run a native development seed without its build tree."""
+"""Verify and run a bootstrap seed, or build a release from it, without its build tree."""
 import argparse
 from functools import cache
 import hashlib
-import io
 import json
 import os
 from pathlib import Path
 import platform
-import re
 import shutil
 import subprocess
 import sys
-import tarfile
 import tempfile
 
 
@@ -31,7 +28,7 @@ def digest(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def host(*, minimum=(2, 38)):
+def host(*, minimum=(2, 34)):
     system = platform.system(), platform.machine()
     if system == ('Darwin', 'arm64'):
         return {'os': system[0], 'arch': system[1], 'macos': platform.mac_ver()[0]}
@@ -61,14 +58,12 @@ def linker(search=SYSTEM['PATH']):
     return None
 
 
-def tools(*, system_ld=False):
+def tools():
     if sys.platform == 'darwin':
         names = ['cc', 'ld']
     else:
         names = ['cc', 'as']
-        if system_ld:
-            names.append('ld')
-        elif shutil.which('ld.lld', path=SYSTEM['PATH']):
+        if shutil.which('ld.lld', path=SYSTEM['PATH']):
             names.append('ld.lld')
     return {name: subprocess.check_output([name, '-v' if name == 'ld' else '--version'], env=SYSTEM,
                                           stderr=subprocess.STDOUT, text=True).splitlines()[0]
@@ -102,112 +97,23 @@ def runtime_id(root, arch='x86_64'):
     return header[8:].hex()
 
 
-def runtime_files():
-    yield from ('commit', 'std-prefix.image', 'std-written.pack', 'std-hosted.pack')
-    for module in ('checksum', 'crypto', 'math', 'password_kdf'):
-        yield f'std/{module}.so'
-    musl = MUSL.name
-    for name in ('COPYRIGHT', 'Zig-LICENSE', 'mimalloc-LICENSE', 'crt1.o', 'libc.a', 'libcompiler_rt.a',
-                 'libkova-heap.a', 'libkova-std.a', 'libzigc.a'):
-        yield f'{musl}/{name}'
-    for mode in ('dev', 'release'):
-        for threads in ('', '-threads'):
-            variant = mode + threads
-            yield f'{musl}/libkova-runtime-{variant}.a'
-            yield f'{musl}/runtime-{variant}.idx'
-            for checks in ('', '-checked'):
-                yield f'libkova-runtime-{variant}{checks}.so'
-                yield f'x86_64-linux-gnu/kova-runtime-{variant}{checks}.o'
-        yield f'x86_64-linux-gnu/kova-runtime-{mode}-threads-library.o'
-
-
-def reader(source):
-    # Capture runs in the checkout. Keep run independent of it, including under -I.
-    checkout = Path(__file__).resolve().parents[2]
-    sys.path.insert(0, str(checkout / 'tools'))
-    import cread
-    variant = ('linux-x86_64-native' if source == '2dabda44b17ed670bff1783f3aec3f1e72bf2d24'
-               else 'linux-x86_64')
-    return cread.verified(checkout, variant)
-
-
-def capture(proof, root):
-    # Trust the supplied verification run, not any paths recorded in it (including
-    # dev/bin/kova-runtime, an absolute link which can outlive its destination).
-    require(host()['arch'] == 'x86_64', 'capture requires a Linux x86-64 proof')
-    receipt = (proof / 'compiler.txt').read_text().strip()
-    match = re.fullmatch(r'compiler: .+ sha256=([0-9a-f]{64}) source=([0-9a-f]{40})', receipt)
-    require(match, 'invalid compiler.txt')
-    expected, source = match.groups()
-    reference = proof / 'reference'
-    require((reference / ASSETS / 'commit').read_text().strip() == source, 'runtime commit mismatch')
-    require(digest(proof / 'self/bin/kova') == expected, 'self build mismatch')
-    tree = subprocess.check_output(['git', 'rev-parse', source + '^{tree}'], text=True).strip()
-    manifest = dict(source=source, tree=tree, host=host(), tools=tools(),
-                    origin='verify_switch.py dev/bin/kova; ReleaseFast reference; native development build',
-                    receipt=digest(proof / 'compiler.txt'))
-    return pack(root, manifest, proof / 'dev/bin/kova', expected, reference, reader(source))
-
-
-def pack(root, manifest, binary, expected, reference, pair):
-    archive = subprocess.check_output(['git', 'archive', manifest['source'], 'lib/std', 'lib/runtime', 'docs'])
-    root.mkdir()
-    with tarfile.open(fileobj=io.BytesIO(archive)) as tar:
-        tar.extractall(root, filter='data')
-
-    def copy(path, name):
-        dest = root / name
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(path, dest)
-        dest.chmod(0o555 if name == 'bin/kova' else 0o444)
-
-    copy(binary, 'bin/kova')
-    require(digest(root / 'bin/kova') == expected, 'compiler digest mismatch')
-    copy(pair / 'kova_cread.h', 'kit/include/kova_cread.h')
-    copy(pair / 'libkova_cread.a', 'kit/lib/libkova_cread.a')
-    # Older verified installs predate the external std source binding.
-    binding = ASSETS / 'std.inputs'
-    if (reference / binding).is_file():
-        copy(reference / binding, binding)
-    for name in sorted(runtime_files(), key=lambda name: name.endswith('.idx')):
-        copy(reference / ASSETS / name, ASSETS / name)
-    for path in root.rglob('*'):
-        if path.is_file() and not path.is_relative_to(root / 'bin'):
-            path.chmod(0o444)
-    manifest.update(runtime_id=runtime_id(root), files=inventory(root))
-    path = root / 'manifest.json'
-    path.write_text(json.dumps(manifest, indent=2, sort_keys=True) + '\n')
-    path.chmod(0o444)
-    for directory in [root, *root.rglob('*')]:
-        if directory.is_dir():
-            directory.chmod(0o555)
-    return digest(path)
-
-
 def verify(root, pin):
     root = root.resolve(strict=True)
     require(':' not in str(root), 'seed path cannot contain a search path separator')
     path = root / 'manifest.json'
     require(not path.is_symlink() and digest(path) == pin, 'seed manifest digest mismatch')
     manifest = json.loads(path.read_text())
-    # Public seeds pin the ABI rather than the SDK that produced them.
+    # A seed pins the ABI it needs, not the SDK that produced it.
     expected_host = manifest['host']
     if 'minimum_glibc' in expected_host:
         current = host(minimum=tuple(map(int, expected_host['minimum_glibc'].split('.'))))
         require(current['os'] == 'Linux' and current['arch'] == expected_host['arch'],
                 f'wrong seed host: expected {expected_host}')
-    elif 'minimum_macos' in expected_host:
+    else:
         current = host()
         require(current['os'] == 'Darwin' and current['arch'] == expected_host['arch'] and
                 tuple(map(int, current['macos'].split('.'))) >= tuple(map(int, expected_host['minimum_macos'].split('.'))),
                 f'wrong seed host: expected {expected_host}')
-    else:
-        require(host() == manifest['host'], f"wrong seed host: expected {manifest['host']}")
-        expected_tools = manifest['tools'].copy()
-        installed = tools(system_ld='ld' in expected_tools)
-        if 'ld.lld' not in installed:
-            expected_tools.pop('ld.lld', None)
-        require(installed == expected_tools, f"wrong system tools: expected {manifest['tools']}")
     files = inventory(root)
     expected = manifest['files']
     for name in files.keys() | expected.keys():
@@ -220,11 +126,9 @@ def environment(root, pin, work):
     # The compiler has no Git dependency, and nothing may fetch one.
     root = root.resolve(strict=True)
     manifest = verify(root, pin)
-    # Reproduce seeds that explicitly pin system ld. Otherwise use the usual
-    # Linux development linker; GCC looks for ld on PATH.
+    # Use the usual Linux development linker; GCC looks for ld on PATH.
     system = SYSTEM.copy()
-    pinned_ld = 'ld' in manifest['tools'] and not os.environ.get('KOVA_TOOL_LINKER_DIR')
-    if manifest['host']['os'] == 'Linux' and not pinned_ld:
+    if manifest['host']['os'] == 'Linux':
         if ld := linker():
             (work / 'ld').symlink_to(ld)
     if manifest['host']['arch'] != 'x86_64':
@@ -244,14 +148,9 @@ def environment(root, pin, work):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest='command', required=True)
-    export = commands.add_parser('capture')
-    export.add_argument('proof', type=Path)
-    export.add_argument('seed', type=Path)
-    release = commands.add_parser('capture-release', help='build and check a native release seed from Git')
     shadow = commands.add_parser('shadow-release', help='check a release build from the public Linux seed')
-    for command in (release, shadow):
-        command.add_argument('source', help='full Git commit ID')
-        command.add_argument('proof', type=Path, help='new output directory')
+    shadow.add_argument('source', help='full Git commit ID')
+    shadow.add_argument('proof', type=Path, help='new output directory')
     install = commands.add_parser('install-release', help='materialize a checked Linux build with cross assets')
     install.add_argument('proof', type=Path)
     install.add_argument('release_sha256', help='digest printed by shadow-release')
@@ -263,7 +162,7 @@ def main():
     run.add_argument('sha256')
     run.add_argument('args', nargs=argparse.REMAINDER)
     args = parser.parse_args()
-    if args.command in ('capture-release', 'shadow-release', 'install-release'):
+    if args.command in ('shadow-release', 'install-release'):
         tools_dir = Path(__file__).resolve().parents[1]
         sys.path[:0] = [str(tools_dir), str(tools_dir / 'gate')]
         from bootstrap import release_seed
@@ -271,11 +170,7 @@ def main():
             release_seed.install(args.proof.resolve(), args.release_sha256, (args.darwin, args.darwin_sha256),
                                  args.dest.absolute())
             return 0
-        action = release_seed.capture if args.command == 'capture-release' else release_seed.shadow
-        print(action(args.source, args.proof.resolve()))
-        return 0
-    if args.command == 'capture':
-        print(capture(args.proof, args.seed))
+        print(release_seed.shadow(args.source, args.proof.resolve()))
         return 0
     with tempfile.TemporaryDirectory(dir='/tmp') as tmp:
         env = environment(args.seed, args.sha256, Path(tmp))

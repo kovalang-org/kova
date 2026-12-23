@@ -1318,10 +1318,10 @@ def run_steps(title, changed, routes, steps, notes, scratch, *, start, source, v
         identity = head if git('rev-parse', head + '^{tree}').strip() == source else f'tree:{source} (HEAD={head})'
         before = time.monotonic()
         threaded = any(step.threaded for step in steps)
+        dev_compiler.provision()
         if X86_LINUX:
             mode = 'fast'
-        else:  # The arm64 seeds are the public ones, and their bootstrap makes a whole install.
-            dev_compiler.provision()
+        else:  # Its bootstrap makes a whole install.
             mode = 'hosted' if sys.platform == 'linux' else 'install'
         binary, env = verify_switch.bootstrap(ROOT, out, identity, mode=mode, queue_log=queue_log,
                                               compiler_mode=compiler_mode, threaded=threaded)
@@ -1710,7 +1710,7 @@ def integrated(args):
 
     roles = {} if args.candidate else batch.development_roles(only)
     builder = seed_build.main_builder() if roles else None
-    if roles and 'archive' in builder:
+    if roles:
         builder['darwin'] = os.environ.get('DARWIN_MANIFEST')
 
     def same_inputs(config):

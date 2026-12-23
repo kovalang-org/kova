@@ -10,7 +10,6 @@ case "$1" in
     linux-arm64) prefix=aarch64-linux-gnu-; set -- -target aarch64-linux-gnu.2.34 -mcpu baseline ;;
     # Zig already emits deterministic Darwin members with basename-only names.
     macos-arm64) archive=libkova_cread.a; set -- -target aarch64-macos.15.0 -mcpu baseline -j1 ;;
-    linux-x86_64-native) set -- ;;
     *) exit 2 ;;
 esac
 zig translate-c "$@" -lc -Ofast kova_cread.h > binding.zig
