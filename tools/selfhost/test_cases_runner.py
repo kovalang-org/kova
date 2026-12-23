@@ -21,6 +21,13 @@ import oracle
 from routing import command_ratchet
 
 
+def setUpModule():
+    # The baseline and the vectors were recorded on x86-64 Linux, and name it.
+    files = contract.case_files
+    unittest.enterModuleContext(patch.object(files, 'HOST', 'linux-x86_64'))
+    unittest.enterModuleContext(patch.object(files.target_skip, '__defaults__', ('linux-x86_64',)))
+
+
 def image_writer(path, body='echo "$KOVA_SELFHOST_STD_SOURCE $KOVA_SELFHOST_RUNTIME_ID" >"$2"'):
     path.write_text(f'#!/bin/sh\ntest "$1" = --internal-std-prefix-image || exit 2\n{body}\n')
     path.chmod(0o755)
@@ -88,7 +95,7 @@ class CasesRunner(unittest.TestCase):
 
     def test_ratchet_rejects_unhandled_and_vanished_actions(self):
         with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
+            root = Path(tmp).resolve()
             file = root / 'tools/selfhost/cases-ratchet.tsv'
             file.parent.mkdir(parents=True)
             file.write_text('# heading\nsubject/name\tcheck\tformat check\t2\n')
@@ -111,7 +118,7 @@ INVENTORY_OK = BODIES + b'kova-inventory\tend\t\tMA==\n'
 
 class CheckContract(unittest.TestCase):
     def prepare(self, name='modules/dev_unused_imports'):
-        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         self.case = shutil.copytree(oracle.CASES / name, root / 'input' / name)
         self.trace = root / self.case.name
         self.keys = {k for k in command_ratchet(oracle.ROOT) if k[0] == name}
@@ -363,14 +370,14 @@ class CheckContract(unittest.TestCase):
 
     def test_std_image_is_bound_to_its_sources_and_writer(self):
         with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
+            root = Path(tmp).resolve()
             std = root / 'std'
             (std / 'a').mkdir(parents=True)
             for name, text in (('b.kova', 'b'), ('a/z.c', 'z'), ('a.kova', 'a')):
                 (std / name).write_text(text)
             build = 'cd' * 32
 
-            def record(name, writer='cat "$KOVA_SELFHOST_STD_SOURCE/b.kova" >"$2"'):
+            def record(name, writer='/bin/cat "$KOVA_SELFHOST_STD_SOURCE/b.kova" >"$2"'):
                 candidate = image_writer(root / f'{name}-kova', writer)
                 with patch.dict(os.environ, KOVA_SELFHOST_STD_PREFIX='foreign', KOVA_SELFHOST_STD_SNAPSHOT='foreign',
                                 KOVA_INTERNAL_NO_STD_PREFIX_IMAGE='1'):
@@ -472,7 +479,7 @@ class CheckBaseline(unittest.TestCase):
                 read(bad)
 
     def test_only_the_expected_text_may_change(self):
-        case = shutil.copytree(oracle.CASES / 'modules/check_declarations', Path(self.enterContext(tempfile.TemporaryDirectory())) / 'modules/check_declarations')
+        case = shutil.copytree(oracle.CASES / 'modules/check_declarations', Path(self.enterContext(tempfile.TemporaryDirectory())).resolve() / 'modules/check_declarations')
         before = contract.fixture(case)
         self.assertEqual(before, vectors.FIXTURES['modules/check_declarations'])
         with (case / 'expected.txt').open('a') as file:

@@ -36,7 +36,7 @@ class Compare(unittest.TestCase):
 
     def test_fixture_links_cannot_reach_uncopied_inputs(self):
         with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
+            root = Path(tmp).resolve()
             link = root / 'input.h'
             link.symlink_to('local.h')
             require_local_links(root)
@@ -48,7 +48,7 @@ class Compare(unittest.TestCase):
 
     def test_fresh_paths_and_exact_artifacts(self):
         with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {'KOVA_INTERNAL_LAYOUT_SEED': '9'}):
-            root = Path(tmp)
+            root = Path(tmp).resolve()
 
             def write(side):
                 self.assertEqual(side.cwd, root / 'input')

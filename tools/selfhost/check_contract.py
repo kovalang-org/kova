@@ -85,7 +85,8 @@ def tree_inputs(root):
     for path in sorted(root.rglob('*')):
         mode = path.lstat().st_mode
         if stat.S_ISLNK(mode):
-            value = os.readlink(path)
+            # Linux gives every link these permissions, macOS the umask's; no open reads them.
+            mode, value = stat.S_IFLNK | 0o777, os.readlink(path)
         elif stat.S_ISREG(mode):
             value = baseline.file_digest(path)
         elif stat.S_ISDIR(mode):
