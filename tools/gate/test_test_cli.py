@@ -309,10 +309,17 @@ class Fast(unittest.TestCase):
         self.assertEqual(planned, {})
         self.assertIn('not run: reuse: no command reuses a store yet (USED_BY in tools/incremental/reuse.py)', notes)
 
+    def test_the_order_lane_runs_with_the_compiler_and_its_own_tooling(self):
+        for path in ('src/opt/a.kova', 'tools/incremental/kit/src/low/low.kova', 'tools/incremental/orders.py'):
+            planned = steps(Diff((path,)))[0]
+            self.assertEqual(planned['orders'].argv[-len(t.ORDERS_QUICK):], list(t.ORDERS_QUICK))
+            self.assertTrue(t.needs_bootstrap([planned['orders']]))
+        self.assertNotIn('orders', steps(Diff(('lib/std/list.kova',)))[0])
+
     def test_a_mir_change_runs_the_package_and_core_checks(self):
         changed = Diff(('src/mir/allocate.kova',))
         planned, notes = steps(changed)
-        self.assertEqual(set(planned) - set(t.LINTS), {'compiler-build', 'compiler-tests', 'facts-witnesses', 'core'})
+        self.assertEqual(set(planned) - set(t.LINTS), {'compiler-build', 'compiler-tests', 'orders', 'facts-witnesses', 'core'})
         self.assertTrue(all(n.startswith(('not run: ', 'development compiler: ')) for n in notes), notes)
         # Its Python suites are tools/selfhost's own; a change to the compiler runs none.
         self.assertEqual(t.python_suites(changed), {})
@@ -724,7 +731,7 @@ class Fast(unittest.TestCase):
     def test_codegen_leaves_the_bug_hunts_and_samples_to_main_and_runs_changed_probes(self):
         diff = Diff(('src/native/emit.kova', 'tests/probes/static-io/probe.sh', 'src/checker/views.kova'))
         planned, notes = steps(diff)
-        self.assertEqual(list(planned), ['doc-links', 'py-probes', 'facts-witnesses', 'compiler-build', 'compiler-tests', 'cases', 'probes'])
+        self.assertEqual(list(planned), ['doc-links', 'py-probes', 'facts-witnesses', 'compiler-build', 'compiler-tests', 'cases', 'orders', 'probes'])
         self.assertLessEqual({'native-probes', 'value-fuzz'}, t.gate_lanes(diff).keys())
         self.assertLessEqual({'difftest', 'kova-check', 'linux-arm64'}, set(t.GATE_ALWAYS))
         self.assertIn('--filter=static-io', planned['probes'].argv)
@@ -1026,6 +1033,7 @@ class Fast(unittest.TestCase):
             "  step compiler-tests: tools/selfhost/routing.py '<scratch>/bootstrap/dev/bin/kova' kova-out/fast-compiler/compiler src/opt (compiler package (src/opt/a.kova))",
             "  step cases: tools/gate/check_cases.py '<scratch>/bootstrap/dev/bin/kova' '<scratch>/ordinary-cases' --mode=ordinary --jobs=3 '--report=<scratch>/cases.jsonl' (cases: hello)",
             "  step linux-arm64: tools/gate/check_cases.py '<scratch>/bootstrap/dev/bin/kova' '<scratch>/linux-arm64-cases' --mode=written-static --target=linux-arm64 --jobs=3 '--report=<scratch>/linux-arm64.jsonl' (code generation or std (src/opt/a.kova): hello)",
+            "  step orders: tools/incremental/orders.py '<scratch>/bootstrap/dev/bin/kova' written programs=4 --seed=1 (compiler package (src/opt/a.kova))",
             '  prerequisite bootstrap: verified Kova seed → development compiler',
             "  note: not run: the documentation examples: main's check-docs lane compiles them; --only docs runs them here",
             "  note: not run: linux-arm64 over every case: main's linux-arm64 lane runs every case on arm64 Linux; --only linux-arm64 runs a sample under qemu (every case after a change to how arm64 programs are built or judged) here",
@@ -1564,6 +1572,8 @@ for mode in ('dev', 'release'):
             cases = list(staged.iterdir())
             Path(report).write_text(''.join(json.dumps(row | {'case': case.name}) + '\n' for case in cases))
             stdout.write(('' if name == 'cases' else name + ' ') + f'cases: {len(cases)} cases, 0 failed\n')
+        if name == 'orders':
+            stdout.write('orders: passed\n')
         if name == 'compiler-tests' or argv[0] == str(getattr(self, 'dev', None)):
             return subprocess.call(argv, cwd=self.root, env=env, stdout=stdout), 0
         return 0, 0
@@ -1704,7 +1714,7 @@ class FastSelection(FastCheckout):
 
     def test_compiler_and_mixed_edits(self):
         self.enterContext(patch.dict('os.environ', KOVA_TOOL_LINKER_DIR='/test/linker'))
-        package = {'compiler-build', 'compiler-tests', 'facts-witnesses'}
+        package = {'compiler-build', 'compiler-tests', 'orders', 'facts-witnesses'}
         for path, extra, dev in (
             ('checker/rules_moves.kova', ['cases'], ['cases']),
             ('parser/new.kova', ['cases', 'selfhost'], ['cases']),

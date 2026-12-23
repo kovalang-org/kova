@@ -11,6 +11,7 @@ from unittest.mock import patch
 import target_cases as tc
 
 sys.path.append(str(tc.REUSE.parent))
+import orders  # noqa: E402
 import reuse  # noqa: E402
 
 
@@ -545,6 +546,11 @@ class Native(unittest.TestCase):
         self.assertEqual([args for _, _, args, *_ in quick], [tc.REUSE_QUICK])
         modes = [mode.partition('=')[0] for _, _, args, *_ in quick + long for mode in args if not mode.startswith('--')]
         self.assertEqual(set(modes), set(reuse.MODES))
+
+    def test_every_mode_of_the_order_lane_runs_somewhere(self):
+        modes = {mode.partition('=')[0] for args in (tc.ORDERS_QUICK, *(args for _, _, args, *_ in tc.order_lanes()))
+                 for mode in args if not mode.startswith('--')}
+        self.assertEqual(modes, set(orders.MODES))
 
     def test_a_candidate_runs_every_part(self):
         candidate = self.root / 'candidate'

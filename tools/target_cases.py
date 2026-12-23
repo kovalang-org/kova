@@ -807,6 +807,17 @@ def reuse_lanes(*, long=False):
     return [('reuse-' + args[0].partition('=')[0], REUSE, args, {}, 'reuse: passed') for args in modes]
 
 
+ORDERS = ROOT / 'tools/incremental/orders.py'
+ORDERS_QUICK = ('written', 'programs=4', '--seed=1')
+
+
+def order_lanes():
+    """The long comparisons of what the units of a program read when they are made in another order, as `build_pairs` gives
+    them."""
+    return [('orders-' + mode.partition('=')[0], ORDERS, (mode,), {}, 'orders: passed')
+            for mode in ('programs=150', 'packages', 'cases')]
+
+
 def native_tls(target, native, kova):
     """The TLS suites that run on the target's machine, each printing its own verdict line."""
     failed = []

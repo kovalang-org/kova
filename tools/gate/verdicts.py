@@ -117,7 +117,7 @@ def compiler(path, role):
 SUMMARY = re.compile(
     r'^\s*(?:command comparison:|command I/O:|command ratchet:|check inventory:|check no-crash:|compiler:|front-end:|native-probes:|program pairs:|std pack:|'
     r'(?:checked-heap |sanitized-runtime |written-static |release-compile |check )?cases:|'
-    r'written-static actions:|[\w-]+ (?:outcomes|runs): \d+ passed|[a-z]+-[a-z0-9_]+ cases: \d+|target (?:cases|host|pairs|ratchet|probes|units|tls-suites|times):|'
+    r'(?:orders|reuse): (?:passed$|\d+ failed$)|written-static actions:|[\w-]+ (?:outcomes|runs): \d+ passed|[a-z]+-[a-z0-9_]+ cases: \d+|target (?:cases|host|pairs|ratchet|probes|units|tls-suites|times):|'
     r'core compilers:|core casebook:|core: (?:\S+ pass in |\d+/\d+ sections passed)|'
     r'facts census:|CLI smoke:|difftest:|tls compiler:|\{"summary":|wycheproof:|x509_diff:|limbo:|openssl:|bogo:|'
     r'fuzz:|value-fuzz:|declines:|.*: (?:incomplete; rerun the same command|requested rows complete;)|'

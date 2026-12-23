@@ -1604,11 +1604,12 @@ def std_case_pass(g, scope, lane):
 
 def build_pairs(g, kova):
     """A development build that can reuse a whole executable agrees with a fresh one, after each edit to what the
-    receipt covers, with the installed std and with a live source tree."""
+    receipt covers, with the installed std and with a live source tree. Units made in another order read the same."""
     lane = 'build-pairs'
     g.start(lane)
     failures = []
-    for label, script, args, env, verdict in (*target_cases().build_pairs(g.root), *target_cases().reuse_lanes(long=True)):
+    for label, script, args, env, verdict in (*target_cases().build_pairs(g.root), *target_cases().reuse_lanes(long=True),
+                                               *target_cases().order_lanes()):
         step = g.run(lane, label, [sys.executable, '-B', script, kova, *args], suite_cap=True, env=env)
         errors = step.errors() + [e for e in [verdicts.require(step.summary, verdict, candidates=verdict.partition(':')[0] + ':')] if e]
         if errors:

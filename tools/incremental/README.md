@@ -20,6 +20,21 @@ Everything follows from the seed it prints (by default the checked-out commit's)
 
 **No command reuses a store yet, so no tier runs these modes**, only the comparer's own test ([test_reuse_lanes.py](../test_reuse_lanes.py)), which plants each kind of difference in a stand-in for the compiler. The change that makes `check` reuse adds it to `USED_BY` in [reuse.py](reuse.py), which turns the lanes on. That part of the file is all they know of the compiler: the commands, the variables that name a store, lift the threshold and ask for a report, and the report's form. The store must stay in use under `--no-cache` and `KOVA_INTERNAL_RESULT_HASHES`, or the lanes fail for lack of reuse. An edit that finds a new kind of fault belongs in `written`.
 
+## Units made in another order
+
+A stored function is linked when everything its code was made from is the same, so each unit of code must note all it read, whatever was made before it. `python3 tools/incremental/orders.py KOVA MODE...` builds each program twice, the second time with its functions planned last to first and its units made last to first (`KOVA_INTERNAL_UNITS_BACKWARDS`), and has each unit's reads and definitions written out (`KOVA_INTERNAL_UNIT_READS=FILE`) under names that hold in both orders. Products, output and every unit must be the same, and a unit may make only definitions named for it. So the lane fails on a read that only the first to ask notes, and on one noted for the wrong unit.
+
+A read that no unit notes in either order isn't seen here: `src/cells` leaves no way to make one, and the reuse lanes above find what it would break. Nor does another order of checking bodies belong here; the `check` pass does that.
+
+| Mode | What it compares | Run by |
+|---|---|---|
+| `written` | The program with every kind of generated code, and it with C | `fast` (step `orders`) |
+| `programs=N` | N generated programs | the same with 4 programs from seed 1; `build-pairs` with 150 |
+| `packages` | The Kova programs under `bench/` | `build-pairs` |
+| `cases` | Every test case | `build-pairs` |
+
+`fast`'s part takes 3 seconds and 6 CPU-seconds; every case, 4 minutes and 10 CPU-minutes with 8 jobs. [test_order_lane.py](../test_order_lane.py) plants each kind of difference in a stand-in for the compiler.
+
 ## Cached against uncached commands
 
 `python3 tools/incremental/cached_builds.py --kova /path/to/kova` compares what a user sees: exit code, both streams, the sources left behind and the executable, with a warm cache and with `KOVA_CACHE=0` and an empty one. It reads no key and no internal report, so it holds for any cache. It runs every fixed pair there and back from either side, callers that reach a changed operator through another operator, a generic or `std`, and seeded edits of a package (`--pkg`, `--n`, `--seed`) that share one cache.

@@ -222,6 +222,9 @@ class Verdicts(unittest.TestCase):
         for lines in (['Ran 0 tests in 0.0s', 'OK'], ['Ran 3 tests in 0.1s', 'FAILED (failures=1)'], ['OK']):
             self.assertIsNotNone(verdicts.unittest(lines), lines)
         self.assertTrue(all(verdicts.SUMMARY.match(line) for line in ('Ran 3 tests in 0.1s', 'OK', 'FAILED (errors=1)')))
+        for lane in ('reuse', 'orders'):
+            lines = [f'{lane}: seed 1, commands build', f'{lane}: passed', f'{lane}: 2 failed']
+            self.assertEqual([line for line in lines if verdicts.SUMMARY.match(line)], lines[1:])
 
     def test_a_folders_modules_run_side_by_side_as_one_unittest_run(self):
         def run(folder):

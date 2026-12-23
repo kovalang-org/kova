@@ -76,6 +76,7 @@ import uuid
 #           aarch64 macOS built only with an SDK),
 #           'reuse' (incremental/reuse.py: commands that reuse a store against clean ones, over the written edits and a
 #           few generated programs; nothing while no command reuses),
+#           'orders' (incremental/orders.py: what each unit of code read, with the units made in another order),
 #           'heavy-queue' (gate/check_heavy.py: heavy.sh's queue, on a private one),
 #           'linux-arm64 cases' (the target lane under qemu-user over the cases the diff touches or --filter adds),
 #           'linux-arm64' (the same, and a fixed sample of the cases its ratchet names as passing,
@@ -146,8 +147,9 @@ ROUTES = (
     Route('written runner', r'tools/gate/(?:written_cases|case_program)\.py$', fast=frozenset({'linux-arm64'})),
     # Build the compiler, then test the edited modules (fast_plan's kova_steps).
     Route('compiler package', r'(?:src/|cmd/|c\.h$|kova\.toml$|tools/std_demand\.txt$)',
-          fast=frozenset({'compiler-tests', 'reuse'})),
+          fast=frozenset({'compiler-tests', 'reuse', 'orders'})),
     Route('reuse lanes', r'tools/incremental/(?:reuse|kit/)', fast=frozenset({'reuse'}), python=('tools',)),
+    Route('order lane', r'tools/incremental/(?:orders|reuse|kit/)', fast=frozenset({'orders'}), python=('tools',)),
     Route('compiler implementation', r'(?:src/|cmd/|c\.h$|kova\.toml$)',
           hand=frozenset({'docs'}), gate=frozenset({'value-fuzz'})),
     # Standalone formatter examples: what it reads (lexer, parser, syntax tree, doc comments) and the command.
@@ -301,7 +303,7 @@ SUPPLEMENTAL = ('checked-heap', 'sanitized-runtime', 'written-static')
 ROUTED_MODES = frozenset({'checked-heap', 'sanitized-runtime'})
 FAST_ONLY = (*PYTHON_ONLY, 'cases', 'difftest', 'value-fuzz', 'probes', 'check', 'docs', 'private-refs', *LINTS,
              'probe-c', 'cread-archive', 'c-table-parity', 'runtime-conformance', 'heavy-queue', 'std-check', 'core', 'cli-smoke', 'selfhost',
-             'compiler-tests', 'reuse', 'facts-witnesses', 'command-ratchet', *SUPPLEMENTAL, 'linux-arm64')  # the last, each target lane (target_cases.TARGETS)
+             'compiler-tests', 'reuse', 'orders', 'facts-witnesses', 'command-ratchet', *SUPPLEMENTAL, 'linux-arm64')  # the last, each target lane (target_cases.TARGETS)
 # The native probes of the runtime lanes: the runtime, its I/O, heap and task support, launch.
 RUNTIME_PROBES = ('static-', 'epoll-', 'hosted-', 'checked-heap', 'task-', 'child-pid-detach', 'launch-state',
                   'allocator-family', 'nonblocking-panic', 'tty-fatal', 'system-cc', 'c-ring-host',
@@ -366,7 +368,7 @@ import dev_compiler  # noqa: E402
 from target_cases import (DELEGATED, IN_PLACE_LANE, NATIVE, RUN_CHECKOUT, TARGETS,  # noqa: E402
                           RUNNER as target_runner, check as target_check, host_target, load_probe_runner, missing_cross_c_tools,
                           main_checkout, read_ratchet, recordable, sample as target_sample, CHECK_SAMPLE_PER_SUBJECT,
-                          TARGET_SAMPLE_PER_SUBJECT, REUSE, REUSE_QUICK, reuse_lanes)
+                          TARGET_SAMPLE_PER_SUBJECT, REUSE, REUSE_QUICK, reuse_lanes, ORDERS, ORDERS_QUICK)
 from process_group import signal_group  # noqa: E402
 from shared_host import SHARED_HOST  # noqa: E402
 from selfhost.routing import command_ratchet, test_modules  # noqa: E402
@@ -952,6 +954,9 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
                 validate=lambda lines: [error] if (error := require(lines, 'reuse: passed')) else [])
         elif only == 'reuse':
             notes.append('not run: reuse: no command reuses a store yet (USED_BY in tools/incremental/reuse.py)')
+    if selected('orders'):
+        add('orders', extra.get('orders', '--only=orders'), [*heavy, sys.executable, '-B', str(ORDERS), dev, *ORDERS_QUICK],
+            validate=lambda lines: [error] if (error := require(lines, 'orders: passed')) else [])
     if 'api' in extra:
         add('api', extra['api'], run=partial(check_api, Path(dev)))
     if core_sections:
@@ -1510,7 +1515,7 @@ def fast_base(ref, tree):
     return git('merge-base', '--', ref, 'HEAD').strip()
 
 
-NATIVE_STEPS = {'compiler-build', 'compiler-tests', 'reuse', 'facts-witnesses', 'command-ratchet', 'cases', 'check', 'api', 'docs', 'cli-smoke', 'difftest',
+NATIVE_STEPS = {'compiler-build', 'compiler-tests', 'reuse', 'orders', 'facts-witnesses', 'command-ratchet', 'cases', 'check', 'api', 'docs', 'cli-smoke', 'difftest',
                 'core', 'probes', 'std-check', 'value-fuzz', 'c-table-parity', *SUPPLEMENTAL, *TARGETS}
 
 
