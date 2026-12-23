@@ -270,7 +270,6 @@ pub fn (w: mut NativePipeline)->written(
     if pack != null && displays.len() != 0 {
         return NativeFault.Refused{ row: STARTUP, reason: "generated display with a written pack" }
     }
-    let count: u32 = w.plan.entry_count()
     w.native->bind_cleanups(w.plan)
     let targets: core::CallTargets = w.native->bind_private_targets(w.plan, m)
     for i, job in w.plan.checked_entries() {
@@ -288,64 +287,43 @@ pub fn (w: mut NativePipeline)->written(
     try w.native->emit_startup(w.plan, m, settings, false, mut result)
     let roots: usize = result.out.rows.fragments().len()
     result.collecting_operators = true
-    for row in 0..<count {
-        let job: core::PlanEntry = w.plan.entry(row)
-        if job.dev_operator {
-            let f: checked::Function = planned_function(w.plan, m, job.function)
-            try w->compile_private(m, settings, targets, row, job, f, pack, mut result)
-        }
+    cells::close_declarations()
+    let operators: !NativeFault = w->compile_entries(m, settings, targets, pack, mut result)
+    cells::open_declarations()
+    if operators.error != null {
+        return operators.error
     }
     result->finish_operators(m, w.plan)
-    for i in 0..<w.plan.export_rows().len() {
-        try w->compile_c_entry(m, pack, w.native.inputs.callbacks + u32(i), mut result)
+    cells::close_declarations()
+    let rest: !NativeFault = w->compile_rest(m, settings, targets, pack, displays[0..], mut result)
+    cells::open_declarations()
+    if rest.error != null {
+        return rest.error
     }
-    for i in 0..<w.plan.callback_rows().len() {
-        try w->compile_c_entry(m, pack, u32(i), mut result)
-    }
-    for i in 0..<w.plan.closure_count() {
-        if (
-            pack != null && w.native->request_pack(pack, core::BindingSpace.Closures, i, mut result)
-        ) {
-            continue
-        }
-        try w->compile_closure(m, settings, targets, i, mut result)
-    }
-    for k in 0..<w.plan.pass_count() {
-        try w->compile_pass(m, settings, targets, pack, k, mut result)
-    }
-    for i in 0..<w.plan.task_count() {
-        let fault: ?NativeFault = w->compile_tasks(m, settings, targets, i, mut result)
-        if fault != null {
-            return fault.clone()
-        }
-    }
-    for k in 0..<w.plan.key_count() {
-        let row: u32 = w.plan.key_base() + u32(k)
-        if (
-            pack != null
-            && w.native->request_pack(pack, core::BindingSpace.Private, row, mut result)
-        ) {
-            continue
-        }
-        try w->compile_key(m, settings, targets, k, mut result)
-    }
-    try w->compile_value_recipes(m, settings, targets, pack, displays[0..], mut result)
-    for k in 0..<w.plan.witness_count() {
-        try w->compile_witness(m, settings, pack, k, mut result)
-    }
+    var bodies = ReleaseBodies.new()
+    try w.native->emit_cleanups(w.plan, m, targets, null, pack, mut bodies, mut result)
+    try result->finish(settings.plan, roots, pack)
+    return result.out
+}
+
+// The operators that others inline, while they are collected, and later the other entries.
+fn (w: mut NativePipeline)->compile_entries(
+    m: checked::Module,
+    settings: NativeSettings,
+    targets: core::CallTargets,
+    pack: ?std_assets::Pack,
+    out: mut ImageBuild,
+) !NativeFault {
+    let count: u32 = w.plan.entry_count()
     for row in 0..<count {
+        let reader: cells::Reader = cells::Reader.begin()
         let job: core::PlanEntry = w.plan.entry(row)
-        if job.dev_operator {
+        if job.dev_operator != out.collecting_operators {
             continue
         }
         let f: checked::Function = planned_function(w.plan, m, job.function)
-        if pack != null {
-            let hit: bool = w.native->request_pack(
-                pack,
-                core::BindingSpace.Private,
-                row,
-                mut result,
-            )
+        if pack != null && !job.dev_operator {
+            let hit: bool = w.native->request_pack(pack, core::BindingSpace.Private, row, mut out)
             if hit != (f.pack_flags != null) {
                 return NativeFault.Refused{
                     row: row,
@@ -356,12 +334,52 @@ pub fn (w: mut NativePipeline)->written(
                 continue
             }
         }
-        try w->compile_private(m, settings, targets, row, job, f, pack, mut result)
+        try w->compile_private(m, settings, targets, row, job, f, pack, reader, mut out)
     }
-    var bodies = ReleaseBodies.new()
-    try w.native->emit_cleanups(w.plan, m, targets, null, pack, mut bodies, mut result)
-    try result->finish(settings.plan, roots, pack)
-    return result.out
+}
+
+// All that isn't a function's own entry, then those that nothing inlines.
+fn (w: mut NativePipeline)->compile_rest(
+    m: checked::Module,
+    settings: NativeSettings,
+    targets: core::CallTargets,
+    pack: ?std_assets::Pack,
+    displays: []core::DisplayJob,
+    out: mut ImageBuild,
+) !NativeFault {
+    for i in 0..<w.plan.export_count() {
+        try w->compile_c_entry(m, pack, w.native.inputs.callbacks + i, mut out)
+    }
+    for i in 0..<w.plan.callback_count() {
+        try w->compile_c_entry(m, pack, i, mut out)
+    }
+    for i in 0..<w.plan.closure_count() {
+        if pack != null && w.native->request_pack(pack, core::BindingSpace.Closures, i, mut out) {
+            continue
+        }
+        try w->compile_closure(m, settings, targets, i, mut out)
+    }
+    for k in 0..<w.plan.pass_count() {
+        try w->compile_pass(m, settings, targets, pack, k, mut out)
+    }
+    for i in 0..<w.plan.task_count() {
+        let fault: ?NativeFault = w->compile_tasks(m, settings, targets, i, mut out)
+        if fault != null {
+            return fault.clone()
+        }
+    }
+    for k in 0..<w.plan.key_count() {
+        let row: u32 = w.plan.key_base() + u32(k)
+        if pack != null && w.native->request_pack(pack, core::BindingSpace.Private, row, mut out) {
+            continue
+        }
+        try w->compile_key(m, settings, targets, k, mut out)
+    }
+    try w->compile_value_recipes(m, settings, targets, pack, displays, mut out)
+    for k in 0..<w.plan.witness_count() {
+        try w->compile_witness(m, settings, pack, k, mut out)
+    }
+    try w->compile_entries(m, settings, targets, pack, mut out)
 }
 
 fn (out: mut ImageBuild)->finish_operators(m: checked::Module, plan: core::Plan) {
@@ -420,8 +438,10 @@ fn (w: mut NativePipeline)->compile_private(
     job: core::PlanEntry,
     f: checked::Function,
     pack: ?std_assets::Pack,
+    reader: cells::Reader,
     out: mut ImageBuild,
 ) !NativeFault {
+    reader.makes(cells::Unit.Function{ slot: job.function })
     if job.display_word != null {
         try w->compile_format_dispatch(settings, job, row, mut out)
         return
@@ -770,6 +790,8 @@ fn (b: mut NativeBackend)->emit_startup(
     if is_test_image(m) {
         return try b->emit_test_startup(m, plan, settings, mut out)
     }
+    let reader: cells::Reader = cells::Reader.begin()
+    reader.makes(cells::Unit.Startup)
     b->bind_witnesses(plan)
     let spec: ?core::Startup!core::PlanFault = plan.startup_spec(m)
     if spec.error != null {
@@ -904,6 +926,8 @@ fn (b: mut NativeBackend)->compile_verified(
     }
     let optimise: ?core::Config = out.optimise
     if optimise != null {
+        // Which copies are made and what is spliced follow from the whole image.
+        cells::reads_unknown()
         var saved: ReleaseJob = release_job(g, payloads, b.inputs, id, row, key)
         if out.demand.recorder != null {
             saved.observation = out.demand.recorder->graph_body(b, space, row, key)
@@ -1237,14 +1261,16 @@ fn (w: mut NativePipeline)->compile_c_entry(
     if pack != null && w.native->request_pack(pack, core::BindingSpace.Callbacks, row, mut result) {
         return
     }
+    let reader: cells::Reader = cells::Reader.begin()
+    reader.makes(cells::Unit.Inbound{ row: row })
     let shape: u32
     let lowered: !core::LowerFault
     if row >= w.native.inputs.callbacks {
-        let entry: core::InboundEntry = w.plan.export_rows()[usize(row - w.native.inputs.callbacks)]
+        let entry: core::InboundEntry = w.plan.export_row(row - w.native.inputs.callbacks)
         shape = entry.shape
         lowered = w.lower->adapter(m, w.plan, entry)
     } else {
-        let callback: core::ForeignCallbackPlan = w.plan.callback_rows()[usize(row)]
+        let callback: core::ForeignCallbackPlan = w.plan.callback_row(row)
         shape = callback.shape
         let target: ?u32 = callback.forward
         if target != null {

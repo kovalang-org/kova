@@ -1,6 +1,7 @@
 //! Late native cleanup bodies. Plan assigns every possible entry an
 //! ordinal, but only relocations in emitted fragments make one live.
 
+import kova_compiler::cells
 import kova_compiler::checked
 import kova_compiler::core
 import kova_compiler::image
@@ -69,6 +70,36 @@ fn (b: mut NativeBackend)->emit_cleanups(
         pending->remove(p.cleanup.entry_name(0))
         queue->append([0, step])
     }
+    cells::close_declarations()
+    let emitted: !NativeFault = b->emit_steps(
+        p,
+        m,
+        targets,
+        base,
+        pack,
+        mut pending,
+        mut queue,
+        mut bodies,
+        mut out,
+    )
+    cells::open_declarations()
+    if emitted.error != null {
+        return emitted.error
+    }
+}
+
+// The steps in `queue`, and those of `pending` that they come to import.
+fn (b: mut NativeBackend)->emit_steps(
+    p: core::Plan,
+    m: checked::Module,
+    targets: core::CallTargets,
+    base: u32,
+    pack: ?std_assets::Pack,
+    pending: mut Map<String, u32>,
+    queue: mut List<u32>,
+    bodies: mut ReleaseBodies,
+    out: mut ImageBuild,
+) !NativeFault {
     var lower = core::CleanupLowering.new()
     var graph = core::Graph.new()
     b.inputs.rules.after_pass = false
@@ -82,6 +113,8 @@ fn (b: mut NativeBackend)->emit_cleanups(
         if pack != null && b->request_pack(pack, core::BindingSpace.Private, row, mut out) {
             continue
         }
+        let reader: cells::Reader = cells::Reader.begin()
+        reader.makes(cells::Unit.Cleanup{ step: k })
         let lowered: !core::LowerFault = lower->lower(p, m, k, base, targets)
         if lowered.error != null {
             return NativeFault.Lower{ row: row, fault: lowered.error }
@@ -115,6 +148,7 @@ fn (b: mut NativeBackend)->emit_cleanups(
         if b.ir != null {
             continue
         }
+        (own reader).end()
         // A step may import a held hook, and the hook more steps.
         try b->emit_reached(first, mut bodies, mut out)
         for f in out.out.rows.fragments()[first..] {
