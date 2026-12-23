@@ -1730,63 +1730,135 @@ fn check_package_constants(
     var dependencies = List<CrossConstant>.from(cross_constants)
     qualified_constant_reads(input.units, scopes, input.modules, mut dependencies)
     let order: ConstantOrder = constant_order(units, dependencies)
-    if order.cycle != null {
-        let gap: CheckGap = constant_scope_gap(units, order.cycle)
-        if inventory->stop(gap, "constant initializers") {
+    var bindings = FunctionScopes{ .. }
+    for k in order.ready {
+        let gap: ?CheckGap = try workspace->fold_file(
+            k,
+            null,
+            units,
+            scopes,
+            functions,
+            order.reads,
+            mut bindings,
+            mut input,
+            mut diags,
+            mut inventory,
+            mut constants,
+        )
+        if gap != null {
             return gap
         }
     }
-    var bindings = FunctionScopes{ .. }
-    for k in order.ready {
-        let u: Unit = units[k]
-        scopes[k].file_context(u, u32(k), mut input)
-        bindings->activate(k, units, functions, mut input)
-        workspace.constants = Constants.of(u.file, u.src, mut input)
-        let reads: ?List<CrossConstant> = order.reads.get(k)
-        if reads != null {
-            let missing: ?CrossConstant = seed_constants(
-                units,
-                reads,
-                constants,
-                mut workspace.constants,
-            )
-            if missing != null {
-                let gap: CheckGap = constant_scope_gap(units, missing)
-                if inventory->stop(gap, "dependent constant initializers") {
+    if order.left.len() != 0 {
+        var passes = ConstantPasses.of(input.units, order.left, order.reads)
+        for {
+            let pass: ?ConstantPass = passes->next()
+            if pass != null {
+                let gap: ?CheckGap = try workspace->fold_file(
+                    pass.file,
+                    pass.rows,
+                    units,
+                    scopes,
+                    functions,
+                    order.reads,
+                    mut bindings,
+                    mut input,
+                    mut diags,
+                    mut inventory,
+                    mut constants,
+                )
+                if gap != null {
                     return gap
                 }
                 continue
             }
-        }
-        var scratch = checked::Bodies.new()
-        let skipped: List<String> = workspace->check_prepared_constants(
-            mut scratch,
-            k,
-            mut input,
-            mut diags,
-        )
-        try input.types.prefix_status()
-        if skipped.len() != 0 {
-            for c in workspace.constants.rows {
-                if c.state == ConstState.Refused {
-                    if !inventory.enabled {
-                        return CheckGap.of(u.src, c.name.start, skipped[0].clone())
-                    }
-                    let gap: CheckGap = CheckGap.of(u.src, c.name.start, c.why.clone())
-                    inventory->skip(gap.reason, gap.site(), "constant value")
-                }
+            let circle: ?List<ConstantUse> = passes->circle()
+            if circle == null {
+                break
             }
+            let closing: ConstantPlace = report_constant_circle(units, circle, mut diags)
+            if !constants.contains(closing.file) {
+                let u: Unit = units[closing.file]
+                constants->put(closing.file, Constants.of(u.file, u.src, mut input))
+            }
+            constants->at(closing.file).rows[closing.row].state = ConstState.Checked
         }
-        constants->put(k, mem::replace(mut workspace.constants, Constants{ .. }))
     }
     share_body_constants(units, cross_constants, mut constants)
+    return null
+}
+
+// Folds the constants of a file, or only `rows` of them: the others wait
+// for a later pass, and none of `rows` reads one.
+fn (workspace: mut BodyWorkspace)->fold_file(
+    k: usize,
+    rows: ?Set<usize>,
+    units: []Unit,
+    scopes: []FileScope,
+    functions: PackageFunctions,
+    cross: Map<usize, List<CrossConstant>>,
+    bindings: mut FunctionScopes,
+    input: mut BodyInput,
+    diags: mut diag::DiagnosticList,
+    inventory: mut CheckInventory,
+    constants: mut Map<usize, Constants>,
+) ?CheckGap!RowError {
+    let u: Unit = units[k]
+    scopes[k].file_context(u, u32(k), mut input)
+    bindings->activate(k, units, functions, mut input)
+    workspace.constants = constants->remove(k) ?? Constants.of(u.file, u.src, mut input)
+    let reads: ?List<CrossConstant> = cross.get(k)
+    if reads != null {
+        let missing: ?CrossConstant = seed_constants(
+            units,
+            reads,
+            constants,
+            rows != null,
+            mut workspace.constants,
+        )
+        if missing != null {
+            let gap: CheckGap = constant_scope_gap(units, missing)
+            if inventory->stop(gap, "dependent constant initializers") {
+                return gap
+            }
+            return null
+        }
+    }
+    if rows != null {
+        workspace.constants->put_off(rows)
+    }
+    var scratch = checked::Bodies.new()
+    let skipped: List<String> = workspace->check_prepared_constants(
+        mut scratch,
+        k,
+        mut input,
+        mut diags,
+    )
+    try input.types.prefix_status()
+    if skipped.len() != 0 {
+        for c in workspace.constants.rows {
+            if c.state == ConstState.Refused {
+                if !inventory.enabled {
+                    return CheckGap.of(u.src, c.name.start, skipped[0].clone())
+                }
+                let gap: CheckGap = CheckGap.of(u.src, c.name.start, c.why.clone())
+                inventory->skip(gap.reason, gap.site(), "constant value")
+            }
+        }
+    }
+    if rows != null {
+        workspace.constants->release()
+    }
+    constants->put(k, mem::replace(mut workspace.constants, Constants{ .. }))
     return null
 }
 
 struct ConstantOrder {
     ready: List<usize>,
     reads: Map<usize, List<CrossConstant>>,
-    cycle: ?CrossConstant,
+    // Files whose initializers read each other in a circle, and those that
+    // read them.
+    left: List<usize>,
 }
 
 // Only initializer reads constrain file order. In a file the evaluator
@@ -1828,32 +1900,37 @@ fn constant_order(units: []Unit, reads: []CrossConstant) ConstantOrder {
             }
         }
     }
-    var cycle: ?CrossConstant = null
-    for r in reads {
-        if r.initializer && waiting[r.read_in] != 0 {
-            cycle = r
-            break
+    var left = List<usize>.new()
+    for k, u in units {
+        if waiting[k] != 0 && declares_constants(u.file) {
+            left->push(k)
         }
     }
-    return ConstantOrder{ ready: own ready, reads: own required, cycle: cycle }
+    return ConstantOrder{ ready: own ready, reads: own required, left: own left }
 }
 
 fn constant_scope_gap(units: []Unit, read: CrossConstant) CheckGap {
     return CheckGap.of(units[read.read_in].src, read.name.start, "declarations:checkConstant")
 }
 
+// In a partial fold, a constant that hasn't folded yet is one the pass
+// doesn't read.
 fn seed_constants(
     units: []Unit,
     reads: []CrossConstant,
     constants: Map<usize, Constants>,
+    partial: bool,
     dest: mut Constants,
 ) ?CrossConstant {
     for read in reads {
         let source: ?Constants = constants.get(read.declared_in)
+        let src: diag::Source = units[read.read_in].src
+        if partial && (source == null || !source.folded(read.name.text(src))) {
+            continue
+        }
         if source == null {
             return read
         }
-        let src: diag::Source = units[read.read_in].src
         // Preserve the declaring file for visibility checks. A plain copied
         // value would inherit the reader's test flag and source location.
         if read.qualified || is_test_file(units[read.declared_in].src.name) {

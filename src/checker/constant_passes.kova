@@ -1,0 +1,278 @@
+//! Folds constants of files whose initializers read each other. Most files
+//! fold whole, in the order `constant_order` gives. Files in a circle can
+//! still hold constants without one, so these fold a few constants at a time.
+
+import std
+import kova_compiler::ast
+import kova_compiler::diag
+
+struct ConstantPlace implements std::Equality {
+    file: usize,
+    row: usize,
+}
+
+struct ConstantUse {
+    of: ConstantPlace,
+    // Where the initializer or the declared type spells the name.
+    at: u32,
+}
+
+struct PassConstant {
+    place: ConstantPlace,
+    uses: List<ConstantUse> = List<ConstantUse>.new(),
+    done: bool = false,
+}
+
+// The constants of the files the file order leaves out.
+struct ConstantPasses {
+    constants: List<PassConstant> = List<PassConstant>.new(),
+    // Of a place, its index in `constants`.
+    first: Map<usize, usize> = Map<usize, usize>.new(),
+}
+
+// The constants one file folds in one pass.
+struct ConstantPass {
+    file: usize,
+    rows: Set<usize>,
+}
+
+fn ConstantPasses.of(
+    units: []Unit,
+    files: []usize,
+    reads: Map<usize, List<CrossConstant>>,
+) ConstantPasses {
+    var out = ConstantPasses{ .. }
+    var names = Map<usize, Map<String, usize>>.new()
+    for file in files {
+        out.first->put(file, out.constants.len())
+        let u: Unit = units[file]
+        var rows = Map<String, usize>.new()
+        var row: usize = 0
+        for d in u.file.decls {
+            match d {
+                ast::Decl.Const => {
+                    let name: String = d.value.name.text(u.src)
+                    if !rows.contains(name) {
+                        rows->put(name.clone(), row)
+                    }
+                    out.constants->push(
+                        PassConstant{ place: ConstantPlace{ file: file, row: row }, .. },
+                    )
+                    row += 1
+                }
+                _ => {}
+            }
+        }
+        names->put(file, own rows)
+    }
+    var next: usize = 0
+    for file in files {
+        let u: Unit = units[file]
+        for d in u.file.decls {
+            match d {
+                ast::Decl.Const => {
+                    for name in u.constant_reads(d.value) {
+                        let text: String = name.text(u.src)
+                        let own_row: ?usize = names.at(file).get(text)
+                        if own_row != null {
+                            out.constants[next].uses->push(
+                                ConstantUse{
+                                    of: ConstantPlace{ file: file, row: own_row },
+                                    at: name.start,
+                                },
+                            )
+                            continue
+                        }
+                        let others: ?List<CrossConstant> = reads.get(file)
+                        if others == null {
+                            continue
+                        }
+                        for read in others {
+                            if read.name.text(u.src) != text {
+                                continue
+                            }
+                            let rows: ?Map<String, usize> = names.get(read.declared_in)
+                            if rows == null {
+                                continue
+                            }
+                            let slot: ?usize = rows.get(text)
+                            if slot != null {
+                                out.constants[next].uses->push(
+                                    ConstantUse{
+                                        of: ConstantPlace{ file: read.declared_in, row: slot },
+                                        at: name.start,
+                                    },
+                                )
+                            }
+                        }
+                    }
+                    next += 1
+                }
+                _ => {}
+            }
+        }
+    }
+    return out
+}
+
+// The names a constant's value and the lengths in its type read.
+fn (u: Unit).constant_reads(c: ast::Const) List<ast::Name> {
+    var out = List<ast::Name>.new()
+    let written: ?ast::Name = c.type_name
+    if written != null {
+        let text: String = written.text(u.src)
+        for i in 0..<text.len() {
+            if text[i] != '[' {
+                continue
+            }
+            let size: ?usize = text[(i + 1)..].index_of("]")
+            if size != null && size != 0 {
+                let start: u32 = written.start + u32(i + 1)
+                out->push(ast::Name.span(start, start + u32(size)))
+            }
+        }
+    }
+    var scan = ConstantReads{ .. }
+    ast::walk(c.value, u.file.arena, mut scan)
+    for ref in scan.named {
+        let e: ast::Expr = u.file.arena.expr(ref)
+        out->push(ast::Name.span(e.start, e.end))
+    }
+    for ref in scan.qualified {
+        let k: ast::ExprKind = u.file.arena.expr(ref).kind
+        match k {
+            ast::ExprKind.PathCall => out->push(k.name)
+            _ => panic("expected qualified constant")
+        }
+    }
+    return out
+}
+
+fn (p: ConstantPasses).index(at: ConstantPlace) usize {
+    return p.first.at(at.file) + at.row
+}
+
+// Constants of one file whose reads outside it have all folded. Null when
+// every constant has folded, or when those left wait for a circle.
+fn (p: mut ConstantPasses)->next() ?ConstantPass {
+    var i: usize = 0
+    for i < p.constants.len() {
+        let file: usize = p.constants[i].place.file
+        var end: usize = i
+        for end < p.constants.len() && p.constants[end].place.file == file {
+            end += 1
+        }
+        var rows = Set<usize>.new()
+        var more = true
+        for more {
+            more = false
+            for k in i..<end {
+                let c: PassConstant = p.constants[k]
+                if c.done || rows.contains(c.place.row) {
+                    continue
+                }
+                var ready = true
+                for use_ in c.uses {
+                    ready = (
+                        ready
+                        && (
+                            p.constants[p.index(use_.of)].done
+                            || (use_.of.file == file && rows.contains(use_.of.row))
+                        )
+                    )
+                }
+                if ready {
+                    rows->add(c.place.row)
+                    more = true
+                }
+            }
+        }
+        if rows.len() != 0 {
+            for row in rows.items() {
+                p.constants[i + row].done = true
+            }
+            return ConstantPass{ file: file, rows: own rows }
+        }
+        i = end
+    }
+    return null
+}
+
+// A circle among the constants left: each use leads on to the next one's
+// constant, and the last back to the first's. The constant that closes the
+// circle counts as folded, so that the others can be checked.
+fn (p: mut ConstantPasses)->circle() ?List<ConstantUse> {
+    var start: ?usize = null
+    for i, c in p.constants {
+        if !c.done {
+            start = i
+            break
+        }
+    }
+    if start == null {
+        return null
+    }
+    var at: usize = start
+    var path = List<usize>.new()
+    var uses = List<ConstantUse>.new()
+    for !path.contains(at) {
+        path->push(at)
+        var step: ?ConstantUse = null
+        for use_ in p.constants[at].uses {
+            if !p.constants[p.index(use_.of)].done {
+                step = use_
+                break
+            }
+        }
+        if step == null {
+            panic("a constant waits for one that has folded")
+        }
+        uses->push(step)
+        at = p.index(step.of)
+    }
+    var from: usize = 0
+    for path[from] != at {
+        from += 1
+    }
+    var out = List<ConstantUse>.new()
+    for use_ in uses[from..] {
+        out->push(use_)
+    }
+    p.constants[path[path.len() - 1]].done = true
+    return out
+}
+
+// Reports the circle where its last constant reads its first, and returns
+// that last constant.
+fn report_constant_circle(
+    units: []Unit,
+    circle: []ConstantUse,
+    diags: mut diag::DiagnosticList,
+) ConstantPlace {
+    let last: ConstantUse = circle[circle.len() - 1]
+    var reader: ConstantPlace = last.of
+    var chain = List<String>.from([constant_name_at(units, last.of)])
+    for use_ in circle[..<(circle.len() - 1)] {
+        reader = use_.of
+        chain->push(constant_name_at(units, use_.of))
+    }
+    add_constant_cycle(units[reader.file].src, last.at, chain, mut diags)
+    return reader
+}
+
+fn constant_name_at(units: []Unit, at: ConstantPlace) String {
+    let u: Unit = units[at.file]
+    var row: usize = 0
+    for d in u.file.decls {
+        match d {
+            ast::Decl.Const => {
+                if row == at.row {
+                    return d.value.name.text(u.src).clone()
+                }
+                row += 1
+            }
+            _ => {}
+        }
+    }
+    panic("no such constant")
+}

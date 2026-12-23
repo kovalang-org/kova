@@ -15,6 +15,8 @@ pub enum ConstState implements std::Equality {
     Checked,
     // Its declaration or its value is outside the slice: nothing reads it.
     Refused,
+    // It waits for a later pass over its file.
+    Held,
 }
 
 // A constant of the file: its declaration, then what its value works out to.
@@ -76,6 +78,28 @@ fn Constant.of(d: ast::Const) Constant {
         public: d.public,
         ..
     }
+}
+
+// Leaves only the constants at `rows` to the next check.
+fn (c: mut Constants)->put_off(rows: Set<usize>) {
+    for i in 0..<c.declarations.len() {
+        if c.rows[i].state == ConstState.Unchecked && !rows.contains(i) {
+            c.rows[i].state = ConstState.Held
+        }
+    }
+}
+
+fn (c: mut Constants)->release() {
+    for row in mut c.rows {
+        if row.state == ConstState.Held {
+            row.state = ConstState.Unchecked
+        }
+    }
+}
+
+fn (c: Constants).folded(name: String) bool {
+    let slot: ?u32 = c.find(name)
+    return slot != null && c.rows[usize(slot)].state == ConstState.Checked
 }
 
 // Collect names before resolving any initializer so forward reads have slots.
@@ -321,6 +345,7 @@ fn (c: mut Rules)->prepare_const_read(e: ast::ExprRef, slot: u32) !BodyError {
             let why: String = c.input.consts.values.rows[k].why.clone()
             return c->unhandled(why)
         }
+        ConstState.Held => return c->unhandled("declarations:checkConstant")
         ConstState.Checked => {}
     }
 }
@@ -349,13 +374,27 @@ fn (values: Constants).constant_cycle(
             break
         }
     }
-    var chain: String = ""
-    for j in values.stack[(from + 1)..] {
-        chain->append("`${values.cycle_name(src, j)}`, which uses ")
+    var chain = List<String>.new()
+    for j in values.stack[from..] {
+        chain->push(values.cycle_name(src, j))
     }
-    let name: String = values.cycle_name(src, k)
+    add_constant_cycle(src, at, chain, mut diags)
+}
+
+// `chain` names the constants of the circle, each of which reads the next.
+fn add_constant_cycle(
+    src: diag::Source,
+    at: u32,
+    chain: []String,
+    diags: mut diag::DiagnosticList,
+) {
+    let name: String = chain[0]
+    var through: String = ""
+    for next in chain[1..] {
+        through->append("`${next}`, which uses ")
+    }
     let fix: String
-    if values.stack.len() - from == 1 {
+    if chain.len() == 1 {
         fix = "write its value with literals and other constants"
     } else {
         fix = "write the value of one of them with literals alone"
@@ -364,7 +403,7 @@ fn (values: Constants).constant_cycle(
         src,
         at,
         "constant-cycle",
-        "`${name}` is defined through itself: its value uses ${chain}`${name}`",
+        "`${name}` is defined through itself: its value uses ${through}`${name}`",
         own fix,
     )
 }
