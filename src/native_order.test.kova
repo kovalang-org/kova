@@ -1,0 +1,79 @@
+import std::testing
+import kova_compiler::image
+import kova_compiler::link
+
+struct Row {
+    name: String,
+    exported: bool = false,
+    imports: String = "",
+}
+
+fn image_of(rows: []Row) image::Packet<image::Image>!image::WireError {
+    var p = image::Packet<image::Image>.new(image::Image.new())
+    for row in rows {
+        let definition = image::Definition{
+            name: try p->name("kova", row.name),
+            range: image::Range{ section: 0, size: 1, .. },
+        }
+        let own_symbol: image::Linkage
+        if row.exported {
+            own_symbol = image::Linkage.Exported{ definition: definition }
+        } else {
+            own_symbol = image::Linkage.Global{ definition: definition }
+        }
+        var symbols: List<image::Symbol> = List<image::Symbol>.from([
+            image::Symbol{ linkage: own_symbol, .. },
+        ])
+        for name in row.imports.split(" ") {
+            let to: image::Name = try p->name("kova", name)
+            symbols->push(image::Symbol{ linkage: image::Linkage.Imported{ name: to }, .. })
+        }
+        let code: image::Span = try p->append_bytes([0xc3])
+        let section = image::Section{ permissions: image::Permissions.Code, bytes: code, .. }
+        try p.rows->append_fragment([section], symbols, [], [], false)
+    }
+    return p
+}
+
+fn names_of(p: image::Packet<image::Image>) String {
+    var out = ""
+    for f in p.rows.fragments() {
+        let name: ?image::Name = link::symbol_name_of(p.rows.symbols(f)[0])
+        if name != null {
+            out->append(String.over(p.bytes(name.spelling)))
+            out->append(" ")
+        }
+    }
+    return out
+}
+
+test "an image is its roots, its exports by name, then a depth-first walk, however it was made" {
+    let root = Row{ name: "main", imports: "a runtime b", .. }
+    let others: [_]Row = [
+        Row{ name: "a", imports: "c a main", .. },
+        Row{ name: "b", imports: "c d", .. },
+        Row{ name: "c", imports: "d", .. },
+        Row{ name: "d", .. },
+        Row{ name: "unused", imports: "b", .. },
+        Row{ name: "y", exported: true, imports: "e" },
+        Row{ name: "x", exported: true, .. },
+        Row{ name: "e", .. },
+    ]
+    for turn in 0..<others.len() {
+        var rows = List<Row>.from([root.clone()])
+        for i in 0..<others.len() {
+            rows->push(others[(i * 3 + turn) % others.len()].clone())
+        }
+        var p: image::Packet<image::Image> = try image_of(rows)
+        try order_image(mut p, 1, null)
+        testing::expect(names_of(p) == "main x y a c d b e ")
+    }
+}
+
+test "a name defined twice is refused" {
+    var p: image::Packet<image::Image> = try image_of([
+        Row{ name: "main", .. },
+        Row{ name: "main", .. },
+    ])
+    testing::expect(order_image(mut p, 1, null).error == image::WireError.BadWire)
+}

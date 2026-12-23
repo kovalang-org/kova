@@ -905,7 +905,7 @@ def plan(cfg):
     for lane, why in (
             ('build-pairs', 'reuse of an unchanged executable, and builds after an edit against fresh ones'),
             ('std-pack', 'Python native case pass with verified candidate packs'),
-            ('std-pack-diff', 'every packed development fragment against source, by form and symbol'),
+            ('std-pack-diff', 'development images with packed code against images from source'),
             ('release-compile', 'ordinary release compilations, chunks of 24; lowered verification'),
             ('core-acceptance', 'executed shape probes in both tiers with lowered verification'),
             ('core-lox', 'native Lox interpreter against frozen outputs with heap checks and ASan'),

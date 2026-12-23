@@ -403,19 +403,19 @@ class CheckCases(unittest.TestCase):
             check_cases.check('kova', self.case, self.root, self.root / 'shared')
 
     def test_std_pack_fragments_match_what_source_compiles(self):
-        """Each fault alone is red: only packs that hold exactly what the source compiles to pass."""
+        """Each fault alone is red: only an image that is exactly what the source compiles to passes."""
         (self.case / 'main.kova').touch()
         entry = b'frag\thosted\tmain\tkey\ta\tb\tc\td\te\n'
         std = b'frag\twritten\tstd.f\tkey\t1\t2\t3\t4\t5\n'
-        unused = std.replace(b'std.f', b'std.unused')
         packed = std.replace(b'key', b'pack:std')
         good = entry + packed
-        faults = {'changed code': good.replace(b'\t2\t', b'\t9\t'), 'changed PC rows': good.replace(b'\t5\n', b'\t9\n'),
+        faults = {'other order': packed + entry, 'missing': packed,
+                  'changed code': good.replace(b'\t2\t', b'\t9\t'), 'changed PC rows': good.replace(b'\t5\n', b'\t9\n'),
                   'only in the pack': good + packed.replace(b'std.f', b'std.gone'), 'taken twice': good + packed,
                   'other form': good.replace(b'written', b'hosted'), 'unknown form': good.replace(b'written', b'other'),
                   'short row': good.replace(b'\t5\n', b'\n')}
 
-        def run(installed, source=entry + std + unused, results=((0, b'', b''),) * 2):
+        def run(installed, source=entry + std, results=((0, b'', b''),) * 2):
             def command(argv, cwd, env):
                 phase = len(calls) % 3
                 self.assertEqual(env.get('KOVA_INTERNAL_NO_STD_PACK'), None if phase == 2 else '1')

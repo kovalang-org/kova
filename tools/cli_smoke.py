@@ -255,7 +255,7 @@ def installed_pack(kova, work, env):
     original = (assets / pack.name).read_bytes()
     pack.write_bytes(original)
     source = work / 'answer.kova'
-    options = dict(env, XDG_CACHE_HOME=str(work / 'cache'), KOVA_CACHE='0')
+    options = dict(env, XDG_CACHE_HOME=str(work / 'cache'), KOVA_CACHE='0', KOVA_INTERNAL_STD_PACK_STATS='1')
     if 'KOVA_SELFHOST_STD_SNAPSHOT' in env and 'KOVA_SELFHOST_STD_SOURCE' not in env:
         # A launch cannot splice the private copy into the pinned generation,
         # even though its runtime ID and all of its asset bytes match.
@@ -305,22 +305,25 @@ fn main(io: std::Io) !std::IoError {{
         assert result.returncode == 0, result
         product = work / 'out/answer'
         assert subprocess.check_output([product], timeout=10) == f'{value * scale + 1}ns\n'.encode()
-        return product.read_bytes()
+        linked = re.search(rb'^std pack: written linked=(\d+)/', result.stderr, re.M)
+        assert linked, result
+        return product.read_bytes(), int(linked[1]) != 0
 
-    packed = build(22)
+    # The product is the same bytes wherever its code came from; the count says whether the pack served.
+    product, packed = build(22)
+    assert packed
 
     # An unused trailing byte keeps every record intact under the same
     # stamp. A hosted stamp instead forces fallback to source.
     pack.write_bytes(original[:32] + (len(original) + 1).to_bytes(4, 'little') + original[36:] + b'\0')
-    assert build(22) == packed
+    assert build(22) == (product, True)
     pack.unlink()
-    unpacked = build(22)
-    assert unpacked != packed
+    assert build(22) == (product, False)
     for invalid in ((runtime / 'std-hosted.pack').read_bytes(), original[:-1]):
         pack.write_bytes(invalid)
-        assert build(22) == unpacked
+        assert build(22) == (product, False)
     pack.write_bytes(original)
-    assert build(22) == packed
+    assert build(22) == (product, True)
 
     # Same function identity and signature, different live implementation.
     # The restored pack may not supply scaled.

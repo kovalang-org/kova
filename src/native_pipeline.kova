@@ -119,7 +119,6 @@ struct ImageBuild {
     isa: mir::Isa,
     out: image::Packet<image::Image>,
     pool: mir::Constants,
-    pack_link: std_assets::PackLink,
     release: bool,
     direct_code: bool = false,
     system_link: bool = false,
@@ -285,6 +284,7 @@ pub fn (w: mut NativePipeline)->written(
     w.native.inputs->bind_runtime_abis()
     var result: ImageBuild = settings.image_build()
     try w.native->emit_startup(w.plan, m, settings, false, mut result)
+    let roots: usize = result.out.rows.fragments().len()
     result.collecting_operators = true
     for row in 0..<count {
         let job: core::PlanEntry = w.plan.entry_rows()[usize(row)]
@@ -358,7 +358,7 @@ pub fn (w: mut NativePipeline)->written(
     }
     var bodies = ReleaseBodies.new()
     try w.native->emit_cleanups(w.plan, m, targets, null, pack, mut bodies, mut result)
-    try result->finish(pack)
+    try result->finish(settings.plan, roots, pack)
     return result.out
 }
 
@@ -369,18 +369,20 @@ fn (out: mut ImageBuild)->finish_operators(m: checked::Module, plan: core::Plan)
     }
 }
 
-fn (result: mut ImageBuild)->finish(pack: ?std_assets::Pack) !NativeFault {
-    let constants_start: usize = result.out.rows.fragments().len()
+// Every body is emitted: add the constants they read, and order a development image, whose
+// first `roots` fragments are its own. A pack in the making has no root.
+fn (result: mut ImageBuild)->finish(
+    plan: core::PlanSettings,
+    roots: usize,
+    pack: ?std_assets::Pack,
+) !NativeFault {
     result.pool.fragments(mut result.out)
-    if pack != null {
-        let finished: !image::WireError = result.pack_link->finish_packet(
-            pack,
-            constants_start,
-            mut result.out,
-        )
-        if finished.error != null {
-            return NativeFault.PackWire{ fault: finished.error }
-        }
+    if plan.release || plan.building_pack != null {
+        return
+    }
+    let ordered: !image::WireError = order_image(mut result.out, roots, pack)
+    if ordered.error != null {
+        return NativeFault.PackWire{ fault: ordered.error }
     }
 }
 
@@ -646,7 +648,6 @@ fn (settings: NativeSettings).new_image() ImageBuild {
         isa: settings.isa(),
         out: image::Packet<image::Image>.new(image::Image.new()),
         pool: mir::Constants.new(link::pointer_fixup(settings.build_for.arch)),
-        pack_link: std_assets::PackLink.new(),
         release: plan.release,
         system_link: plan.system_link,
         library: plan.library,
@@ -733,8 +734,8 @@ fn (b: mut NativeBackend)->bind_private(p: core::Plan, name: []u8, shape: u32, r
     b.bindings->add(core::BindingSpace.Private, "kova", name)
 }
 
-// A hit queues the definition and lets the pack supply its relocation
-// closure. Record the same qualified name whether it is a body or a recipe.
+// Whether the pack supplies the definition: `order_image` reads it with all it reaches.
+// Record the same qualified name whether it is a body or a recipe.
 fn (b: mut NativeBackend)->request_pack(
     pack: std_assets::Pack,
     space: core::BindingSpace,

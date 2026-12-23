@@ -1,0 +1,162 @@
+//! The order of a development image, from its code alone: the image's roots, then each
+//! definition where a depth-first walk of what they import first meets it, which puts code
+//! next to its first caller. The order bodies were planned or compiled in can't show in it,
+//! nor whether one came from an installed pack. A release image keeps the order its
+//! optimiser emits.
+
+import kova_compiler::image
+import kova_compiler::link
+import kova_compiler::std_assets
+
+// No fragment: the runtime or C defines the name, or nothing does yet.
+const UNDEFINED: u32 = u32.MAX
+
+struct Walk {
+    names: link::Names,
+    // Each name's fragment.
+    defines: List<u32> = List<u32>.new(),
+    // Whether each fragment has its place in `order`.
+    placed: List<bool> = List<bool>.new(),
+    order: List<u32> = List<u32>.new(),
+    // Imported definitions to visit, the next one last.
+    stack: List<u32> = List<u32>.new(),
+}
+
+// Order the image, and add what it imports from `pack`. The first `roots` fragments are roots
+// in their own order (start-up, or the tests and their table), then the exports C calls, by
+// name. What no root reaches is left out.
+fn order_image(
+    code: mut image::Packet<image::Image>,
+    roots: usize,
+    pack: ?std_assets::Pack,
+) !image::WireError {
+    var w = Walk{ names: link::Names.new(), .. }
+    var exports = List<Exported>.new()
+    let made: usize = code.rows.fragments().len()
+    for i in 0..<made {
+        let exported: ?image::Name = try w->define(code)
+        if i < roots {
+            w->place(u32(i))
+        } else if exported != null {
+            let name = String.over(code.bytes(exported.spelling)).clone()
+            exports->push(Exported{ name: own name, fragment: u32(i) })
+        }
+    }
+    exports->sort_by(fn(a: Exported, b: Exported) bool {
+        return a.name < b.name
+    })
+    for e in exports {
+        w->place(e.fragment)
+    }
+    for i in 0..<w.order.len() {
+        try w->push_imports(w.order[i], pack, mut code)
+        for {
+            let at: ?u32 = w.stack->pop()
+            if at == null {
+                break
+            }
+            if !w.placed[usize(at)] {
+                w->place(at)
+                try w->push_imports(at, pack, mut code)
+            }
+        }
+    }
+    code.rows->arrange(w.order)
+}
+
+struct Exported {
+    name: String,
+    fragment: u32,
+}
+
+fn (w: mut Walk)->place(fragment: u32) {
+    if !w.placed[usize(fragment)] {
+        w.placed[usize(fragment)] = true
+        w.order->push(fragment)
+    }
+}
+
+// Stack what the fragment imports, its first import on top.
+fn (w: mut Walk)->push_imports(
+    at: u32,
+    pack: ?std_assets::Pack,
+    code: mut image::Packet<image::Image>,
+) !image::WireError {
+    var left: usize = code.rows.symbols(code.rows.fragments()[usize(at)]).len()
+    for left > 0 {
+        left -= 1
+        // Reading from the pack moves the rows.
+        let symbol: image::Symbol = code.rows.symbols(code.rows.fragments()[usize(at)])[left]
+        match symbol.linkage {
+            image::Linkage.Imported => {
+                let to: u32 = try w->resolve(symbol.linkage.name, pack, mut code)
+                if to != UNDEFINED && !w.placed[usize(to)] {
+                    w.stack->push(to)
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn (w: mut Walk)->id(code: image::Packet<image::Image>, name: image::Name) usize {
+    return usize(
+        w.names->intern_hashed(code.bytes(name.scope), code.bytes(name.spelling), name.hash)
+    )
+}
+
+// Enter the names the image's next fragment defines. Returns the one C can call, if any.
+fn (w: mut Walk)->define(code: image::Packet<image::Image>) ?image::Name!image::WireError {
+    let at: usize = w.placed.len()
+    w.placed->push(false)
+    var exported: ?image::Name = null
+    for symbol in code.rows.symbols(code.rows.fragments()[at]) {
+        let name: image::Name
+        match symbol.linkage {
+            image::Linkage.Global => name = symbol.linkage.definition.name
+            image::Linkage.Exported => {
+                name = symbol.linkage.definition.name
+                exported = name
+            }
+            _ => continue
+        }
+        let id: usize = w->id(code, name)
+        if id == w.defines.len() {
+            w.defines->push(u32(at))
+        } else if w.defines[id] == UNDEFINED {
+            w.defines[id] = u32(at)
+        } else {
+            return image::WireError.BadWire
+        }
+    }
+    return exported
+}
+
+// The fragment that defines an imported name, read from the pack the first time.
+fn (w: mut Walk)->resolve(
+    name: image::Name,
+    pack: ?std_assets::Pack,
+    code: mut image::Packet<image::Image>,
+) u32!image::WireError {
+    let id: usize = w->id(code, name)
+    if id < w.defines.len() {
+        return w.defines[id]
+    }
+    w.defines->push(UNDEFINED)
+    if pack == null {
+        return UNDEFINED
+    }
+    let record: ?std_assets::PackRecord = pack.find(
+        code.bytes(name.scope),
+        code.bytes(name.spelling),
+        name.hash,
+    )
+    if record == null {
+        return UNDEFINED
+    }
+    let from = usize(record.body)
+    let end: usize = try code.rows->read_fragment(pack.bytes(), from, true)
+    try image::own_pack_fragment(mut code, w.placed.len(), pack.bytes(), [from, end])
+    try w->define(code)
+    return w.defines[id]
+}

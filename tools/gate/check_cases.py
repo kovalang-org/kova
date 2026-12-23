@@ -3,6 +3,7 @@
 import argparse
 from dataclasses import dataclass
 import hashlib
+from itertools import zip_longest
 import json
 import os
 from pathlib import Path
@@ -70,28 +71,25 @@ def fragments(path):
 
 
 def pack_hits(source, installed):
-    """How many fragments the build with packs took from them, by image form. Each must be, byte for byte, the
-    definition the build from source compiled under the same form and symbol, one definition for each hit. The source
-    build can emit helpers no fixup reaches: only definitions taken from a pack need a match."""
-    results, hits = {}, {'hosted': 0, 'written': 0}
-    for rows, packed in ((source, False), (installed, True)):
+    """How many fragments the build with packs took from them, by image form. Both builds must hold the same
+    definitions in the same order, byte for byte: an image doesn't show where its code came from."""
+    images, hits = ([], []), {'hosted': 0, 'written': 0}
+    for image, rows in zip(images, (source, installed)):
         for row in rows:
             _, form, name, key, *hashes = row.split(b'\t')  # hashes: combined, code, data, fixups, PC
             if len(hashes) != 5:
                 raise ValueError(f'invalid fragment row: {row!r}')
-            symbol, hit = (form, name), key.startswith(b'pack:')
-            if not packed:
-                if hit:
+            image.append((form, name, *hashes))
+            if key.startswith(b'pack:'):
+                if rows is source:
                     raise ValueError(f'the build from source took {name!r} from a pack')
-                if symbol in results:
-                    raise ValueError(f'the build from source defined {name!r} twice')
-                results[symbol] = hashes
-            elif hit:
-                want = results.pop(symbol, None)
-                if want != hashes:
-                    raise ValueError(f'{form.decode()} {name.decode(errors="replace")} (combined, code, data, fixups, '
-                                     f'PC)\nsource: {want}\npack:   {hashes}')
                 hits[form.decode()] += 1  # KeyError: a form no pack has
+        if len({row[:2] for row in image}) != len(image):
+            raise ValueError('a build defined a name twice')
+    for at, (want, got) in enumerate(zip_longest(*images)):
+        if want != got:
+            raise ValueError(f'fragment {at} (form, name, combined, code, data, fixups, PC)\n'
+                             f'source: {want}\npack:   {got}')
     return hits
 
 
