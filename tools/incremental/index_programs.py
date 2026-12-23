@@ -394,6 +394,10 @@ def conditional_imports():
     marked = '#c(never_blocks)\npub fn go() u32 {\n    return called(odd)\n}\n'
     yield Trap('the last C mark goes', {'kova.toml': MANIFEST, LOW: 'pub fn called(f: fn(u32) u32) u32 {\n    return f(1)\n}\n', DECL: 'pub fn odd(n: u32) u32 {\n    return n\n}\n', USE: marked},
                [Try('the mark alone', [(USE, '#c(never_blocks)\n', '')])])
+    # The constant stops the check after an error, and what the other error says needs a head that the slice lacks.
+    held = 'import std\n\npub struct Num<T: std::Clone> {\n    pub n: T,\n}\n\npub const MAX: Num<f32> = Num<f32>{ n: 1.5 }\n'
+    yield Trap('a slice that stops', {'kova.toml': MANIFEST, LOW: held, DECL: 'pub fn lowest() u32 {\n    return 1\n}\n', USE: 'pub fn go() u32 {\n    return lowest()\n}\n'},
+               [Try('a name misspelt and a bound missed', [(LOW, 'std::Clone', 'std::Integer'), (USE, 'lowest', 'lowes')], ('unknown-function', 'unmet-constraint'))])
     yield Trap('an import for a condition', {'kova.toml': MANIFEST, LOW: 'pub interface Sized {\n    fn (s: Self).size() u32\n}\n', DECL: 'pub fn odd() u32 {\n    return 1\n}\n',
                                             USE: 'import std\nimport app::low\n\npub struct Crate<T> implements std::Equality if T: low::Sized {\n    pub item: T,\n}\n',
                                             'src/same.kova': 'import app::low\n\npub fn (a: Crate<T: low::Sized>) == (b: Crate<T>) bool {\n    return a.item.size() == b.item.size()\n}\n'},
