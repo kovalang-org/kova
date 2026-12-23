@@ -5,8 +5,6 @@
 
 static _Thread_local struct {
     bool on, closed, reading, lost;
-    // Answers being worked out: what is read for one belongs to it.
-    int32_t answers;
     uint64_t *asked;
     size_t count, room;
 } notes;
@@ -29,7 +27,6 @@ void kova_notes_record(bool on) {
     if (on) wanted = 1;
     notes.on = on;
     notes.closed = notes.reading = notes.lost = false;
-    notes.answers = 0;
     notes.count = 0;
 }
 
@@ -43,7 +40,6 @@ void kova_notes_begin(void) {
     if (!kova_notes_wanted()) return;
     notes.on = true;
     if (notes.reading) stop("a reader begins inside another");
-    if (notes.answers != 0) stop("a reader begins inside an answer");
     notes.reading = true;
     notes.lost = false;
     notes.count = 0;
@@ -52,12 +48,11 @@ void kova_notes_begin(void) {
 void kova_notes_end(void) {
     if (!notes.on) return;
     if (!notes.reading) stop("a reader ends that never began");
-    if (notes.answers != 0) stop("a reader ends inside an answer");
     notes.reading = false;
 }
 
-void kova_notes_answer(int32_t by) {
-    if (notes.on) notes.answers += by;
+void kova_notes_answered(size_t from) {
+    if (notes.on && notes.reading && from < notes.count) notes.count = from;
 }
 
 void kova_notes_lost(void) { notes.lost = true; }
@@ -71,7 +66,6 @@ static void __attribute__((noinline)) note(uint32_t kind, uint64_t a, uint64_t b
         if (notes.closed) stop("a read with no reader");
         return;
     }
-    if (notes.answers > 0) return;
     if (notes.count + 3 > notes.room) {
         notes.room = notes.room ? notes.room * 2 : 1024;
         notes.asked = realloc(notes.asked, notes.room * sizeof *notes.asked);

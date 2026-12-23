@@ -10,7 +10,8 @@ void kova_notes_record(bool on);
 void kova_notes_close(bool closed);
 void kova_notes_begin(void);
 void kova_notes_end(void);
-void kova_notes_answer(int32_t by);
+// Drops what was noted since the count was `from`: it belongs to an answer noted before that.
+void kova_notes_answered(size_t from);
 void kova_notes_lost(void);
 void kova_notes_work(void);
 void kova_notes_row(uint32_t kind, uint64_t a);
