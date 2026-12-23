@@ -1,0 +1,86 @@
+"""An answer is a digest of a whole row: it is written as a literal of the row's type, so the compiler
+asks for each field. This asks for the rest: no `..`, and each field given through the digest, but for
+those listed here."""
+from pathlib import Path
+import re
+import sys
+
+ROOT = Path(__file__).resolve().parents[3]
+
+# What an answer says nothing of, and why that is right.
+LEFT_OUT = {
+    # Questions of their own.
+    'TypeRow.parts', 'IdentityHeader.table',
+    # Digested on a line before: the item is a number of this build, or one the digest takes otherwise.
+    'Callee.kind', 'ConstantRow.value', 'SingleTypeParam.parameter', 'SingleTypeParam.argument',
+    'SignatureRow.owner_type_params', 'Array.first', 'Array.count', 'Wrapped.operand', 'Variant.first',
+    'Variant.count', 'Record.first', 'Record.count', 'FileImports.c', 'ForeignLayout.header',
+    'Export.params', 'ExportParam.mode', 'Qualified.repair', 'KnownHeader.shown', 'KnownHeader.digest',
+    # Spoils the answer instead, where there is one.
+    'ForeignLayout.callback',
+    # For a pass after the bodies: a warning to drop, the C header's text.
+    'SingleTypeParam.diagnostic', 'Export.doc', 'Export.at', 'Export.line_text',
+    'ExportParam.at',
+    # Where something is written or kept: a tree's node, a file, a directory, the order of the imports.
+    'Const.value', 'Variant.file', 'Record.file', 'Package.dir', 'Package.c_src', 'FileImports.imports',
+    'FileImports.bound_modules',
+    # An empty stand-in for a part the caller has digested.
+    'Condition.part',
+}
+
+# Empty ones, which stand for a part that was digested or left out where they are given.
+STAND_INS = {('ObjectRef', 'id: 0'), ('ExprRef', 'index: 0'), ('Run', '..')}
+
+
+def literals(text):
+    """Each struct literal of a file: its type's last name, and its fields with their values."""
+    for m in re.finditer(r'\b((?:\w+::)?[A-Z]\w*(?:<[^{}\n]*>)?(?:\.[A-Z]\w*)?)\{', text):
+        depth, at, parts, start = 1, m.end(), [], m.end()
+        while depth:
+            c = text[at]
+            if c in '({[':
+                depth += 1
+            elif c in ')}]':
+                depth -= 1
+            if (c == ',' and depth == 1) or depth == 0:
+                parts.append(text[start:at].strip())
+                start = at + 1
+            at += 1
+        yield re.split(r'::|\.', re.sub(r'<.*>', '', m[1]))[-1], [p for p in parts if p]
+
+
+def faults(text):
+    wrong, used = [], set()
+    for name, fields in literals(re.sub(r'//.*', '', text)):
+        for field in fields:
+            if (name, field) in STAND_INS:
+                continue
+            if field == '..':
+                wrong.append(f'{name}{{ .. }} leaves its fields unnamed')
+                continue
+            key, _, value = field.partition(':')
+            at = f'{name}.{key}'
+            if at in LEFT_OUT:
+                used.add(at)
+            elif not re.search(r'\bd->|\bmut d\b', value):
+                wrong.append(f'{at} is not given through the digest: {value.strip()}')
+    return wrong, used
+
+
+def main():
+    files = sorted((ROOT / 'src/tables').glob('answers*.kova'))
+    assert files, 'no answers'
+    wrong, _ = faults('fn a(d: mut Digest, r: Row) Row {\n    return Row{ a: d->text(r.a), b: r.b, .. }\n}')
+    assert len(wrong) == 2, wrong
+    wrong, used = [], set()
+    for f in files:
+        more, seen = faults(f.read_text())
+        wrong += [f'{f.name}: {w}' for w in more]
+        used |= seen
+    wrong += [f'{x} is listed here and no answer leaves it out' for x in sorted(LEFT_OUT - used)]
+    if wrong:
+        sys.exit('whole-answers:\n' + '\n'.join(wrong))
+    print(f'whole-answers: {len(files)} files, {len(used)} fields left out')
+
+
+main()

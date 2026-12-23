@@ -1,0 +1,580 @@
+//! What the tables of a build answer to a question that an earlier build asked, or would have. The
+//! `match` in `answer` names every question, so a table can't be added without saying here what
+//! its answers are.
+
+import kova_compiler::cells
+import kova_compiler::checked
+import kova_compiler::identity
+
+// One question: the table, and the item by its number in this build, by a name, or by both. What
+// `of` means is the table's to say, as `cells` notes it.
+pub struct Asked {
+    pub question: cells::Question,
+    pub of: u64 = 0,
+    pub name: ?String = null,
+}
+
+// A C header by its number: its name in messages, and a digest of all it declares.
+pub struct KnownHeader {
+    pub shown: String,
+    pub digest: [16]u8,
+}
+
+pub struct Answers {
+    declaring: cells::Declarations,
+    headers: List<?KnownHeader>,
+    digest: identity::Digest,
+    // The type a mark belongs to, and each field by the place it is written.
+    marked: Map<u32, identity::Identity> = Map<u32, identity::Identity>.new(),
+    fields: Map<u64, identity::Identity> = Map<u64, identity::Identity>.new(),
+}
+
+pub fn Answers.new(
+    declaring: cells::Declarations,
+    s: TypeStore,
+    names: own identity::Names,
+    headers: own List<?KnownHeader>,
+) Answers {
+    var a = Answers{
+        declaring: declaring,
+        headers: own headers,
+        digest: identity::Digest.new(own names),
+        ..
+    }
+    a->index_fields(s)
+    return a
+}
+
+pub fn (a: Answers).names() identity::Names in a {
+    return a.digest.known()
+}
+
+// Null where the question can't be stored: the item, or something it speaks of, has no identity,
+// or the answer isn't known. A lookup that finds nothing has an answer like any other.
+pub fn (a: mut Answers)->answer(s: TypeStore, scopes: []FileScope, q: Asked) ?identity::Answer {
+    a->tell(s, scopes, q)
+    return a.digest->end()
+}
+
+fn (a: mut Answers)->tell(s: TypeStore, scopes: []FileScope, q: Asked) {
+    let d: mut identity::Digest = mut a.digest
+    let w: cells::Declarations = a.declaring
+    let i = u32(q.of & 0xFFFFFFFF)
+    match q.question {
+        cells::Question.TypeRow => {
+            let r: ?TypeRow = s.declared_row(w, i)
+            d->maybe(r, type_row_answer)
+        }
+        cells::Question.Fields => {
+            let parts: ?RowParts = s.declared_parts(w, i)
+            if parts == null {
+                d->flag(false)
+                return
+            }
+            member_answers(mut d, declared_fields(parts.fields.all(w)), q.name, field_answer)
+        }
+        cells::Question.Variants => {
+            let parts: ?RowParts = s.declared_parts(w, i)
+            if parts == null || parts.variants == null {
+                d->flag(false)
+                return
+            }
+            member_answers(mut d, parts.variants.all(w), q.name, variant_answer)
+        }
+        cells::Question.Holding => {
+            let parts: ?RowParts = s.declared_parts(w, i)
+            if parts == null {
+                d->flag(false)
+                return
+            }
+            held_answer(mut d, parts.held.all(w))
+        }
+        cells::Question.Sharing => {
+            let parts: ?RowParts = s.declared_parts(w, i)
+            if parts == null {
+                d->flag(false)
+                return
+            }
+            thread_answer(mut d, parts.thread.all(w))
+        }
+        cells::Question.UsedUp => row_of(mut d, s.used_up_marks.all(w), i, used_up_answer)
+        cells::Question.Layout => {
+            let l: ?ForeignLayout = s.records.all(w).get(q.of)
+            if l == null {
+                d->flag(false)
+                return
+            }
+            d->flag(true)
+            foreign_layout_answer(mut d, l, header_name(a.headers, l.header))
+        }
+        cells::Question.Scope => {
+            if usize(i) >= scopes.len() {
+                d->flag(false)
+                return
+            }
+            let known: FileImports = scopes[usize(i)].imports.all(w)
+            let header: ?String
+            if known.c == null {
+                header = null
+            } else {
+                header = header_name(a.headers, known.c)
+            }
+            d->flag(true)
+            d->flag(scopes[usize(i)].is_test_file)
+            imports_answer(mut d, known, header)
+        }
+        cells::Question.Header => {
+            if usize(i) >= a.headers.len() {
+                d->flag(false)
+                return
+            }
+            d->maybe(a.headers[usize(i)], known_header_answer)
+        }
+        cells::Question.Signature => row_of(mut d, s.signatures.rows.all(w), i, signature_answer)
+        cells::Question.Attached => row_of(mut d, s.signatures.attached.all(w), i, callee_answer)
+        cells::Question.Bound => of_number(mut d, s.signatures.bound.all(w), q.of, callee_answer)
+        cells::Question.Candidate => {
+            of_number(mut d, s.signatures.methods.candidates.all(w), q.of, callee_answer)
+        }
+        cells::Question.OwnerMethods => {
+            let names: ?cells::Index<u32> = s.signatures.methods.by_owner.all(w).get(q.of)
+            d->flag(names != null)
+        }
+        cells::Question.Method => {
+            let names: ?cells::Index<u32> = s.signatures.methods.by_owner.all(w).get(q.of)
+            if names == null {
+                d->flag(false)
+                return
+            }
+            of_name(mut d, names.all(w), q.name, function_answer)
+        }
+        cells::Question.AttachedAt => {
+            // The place is asked about next, as `Attached`.
+            presence(mut d, s.signatures.methods.attached_by_slot.all(w), q.of)
+        }
+        cells::Question.ContextMethods => {
+            of_name(mut d, s.signatures.methods.context_methods.all(w), q.name, functions_answer)
+        }
+        cells::Question.ValueFunction => {
+            of_number(mut d, s.signatures.methods.value_fns.all(w), q.of, function_answer)
+        }
+        cells::Question.InterfaceFunctions => {
+            let known: ?cells::Numbered<List<u32>> = s.signatures.methods.by_interface
+            if known == null {
+                d->spoil()
+                return
+            }
+            of_number(mut d, known.all(w), q.of, functions_answer)
+        }
+        cells::Question.Constant => {
+            let rows: []ConstantRow = s.constants.rows.all(w)
+            if usize(i) >= rows.len() {
+                d->flag(false)
+                return
+            }
+            constant_answer(mut d, s.constants.values, rows[usize(i)])
+        }
+        cells::Question.TypeNamed => {
+            of_name(mut d, s.names.types.package.all(w), q.name, type_number_answer)
+        }
+        cells::Question.FunctionNamed => {
+            of_name(mut d, s.names.functions.package.all(w), q.name, function_answer)
+        }
+        cells::Question.PairedNamed => {
+            of_name(
+                mut d,
+                s.signatures.methods.first_paired.package.all(w),
+                q.name,
+                function_answer,
+            )
+        }
+        cells::Question.ConstantNamed => {
+            of_name(mut d, s.constants.by_name.package.all(w), q.name, constant_number_answer)
+        }
+        cells::Question.Alias => of_number(mut d, s.names.aliases.all(w), q.of, type_answer)
+        cells::Question.Callee => {
+            of_name(mut d, s.file_functions.callees.all(w), q.name, callee_answer)
+        }
+        cells::Question.CalleeName => {
+            of_number(mut d, s.file_functions.by_slot.all(w), q.of, text_answer)
+        }
+        cells::Question.Module => row_of(mut d, s.modules.rows.all(w), i, module_row_answer)
+        cells::Question.ModulePath => {
+            of_name(mut d, s.modules.by_path.all(w), q.name, module_answer)
+        }
+        cells::Question.ModuleNames => {
+            of_name(mut d, s.modules.by_names.all(w), q.name, module_answer)
+        }
+        cells::Question.File => row_of(mut d, s.modules.files.all(w), i, file_row_answer)
+        cells::Question.Home => row_of(mut d, s.homes.all(w), i, home_answer)
+        cells::Question.Packages => packages_answer(mut d, s.packages.all(w))
+        cells::Question.FirstSource => d->maybe(s.origin.all(w), source_answer)
+        cells::Question.Erred => of_name(mut d, s.modules.erred.all(w), q.name, flag_answer)
+        cells::Question.Rejected => of_name(mut d, s.rejected.all(w), q.name, flag_answer)
+        cells::Question.Endless => of_number(mut d, s.endless_fns.all(w), q.of, flag_answer)
+        cells::Question.Operator => row_of(mut d, s.operators.all(w), i, declared_operator_answer)
+        cells::Question.OperatorsOf => {
+            // Each is asked about next, as `Operator`.
+            let places: ?List<u32> = s.operator_places.all(w).get(q.of)
+            d->flag(places != null)
+            if places != null {
+                let rows: []DeclaredOperator = s.operators.all(w)
+                d->count(u32(places.len()))
+                for k in places {
+                    d->function(rows[usize(k)].callee.slot)
+                }
+            }
+        }
+        cells::Question.DefaultSite => {
+            of_number(mut d, s.field_sites.all(w), q.of, field_source_answer)
+        }
+        cells::Question.DefaultRoot => {
+            let root: ?u32 = s.defaults.roots.all(w).get(q.of)
+            d->flag(root != null)
+            if root != null {
+                folded_answer(mut d, s.defaults.values, root)
+            }
+        }
+        cells::Question.DefaultErred => of_number(mut d, s.defaults.erred.all(w), q.of, flag_answer)
+        cells::Question.DefaultCalls => {
+            of_number(mut d, s.defaults.calls.all(w), q.of, default_calls_answer)
+        }
+        cells::Question.DefaultEnds => of_number(mut d, s.defaults.ends.all(w), q.of, types_answer)
+        cells::Question.Spelling => {
+            of_number(mut d, s.type_spellings.all(w), q.of, alias_spelling_answer)
+        }
+        cells::Question.ExportOf => {
+            // The entry is asked about next, as `Export`.
+            presence(mut d, s.exports.of.all(w), q.of)
+        }
+        cells::Question.Export => {
+            let rows: []Exported = s.exports.roots.all(w)
+            if usize(i) >= rows.len() || s.exports.storage == null {
+                d->flag(false)
+                return
+            }
+            let x: Exported = rows[usize(i)]
+            d->function(x.sig)
+            export_answer(mut d, s.exports.storage, x.info)
+        }
+        cells::Question.IoExport => {
+            of_name(mut d, s.exports.io.all(w), q.name, packages_given_answer)
+        }
+        // A file's text and its tree. A body's own text says which body it is.
+        cells::Question.Source => d->spoil()
+        // What checks of bodies leave behind, by the order they did, and the sizes, which are
+        // worked out after them. A reader of one isn't stored.
+        cells::Question.Entries, cells::Question.EndlessSites, cells::Question.Size => d->spoil()
+        // What is asked as code is made is no question of a check.
+        _ => d->spoil()
+    }
+}
+
+fn (s: TypeStore).declared_row(declaring: cells::Declarations, i: u32) ?TypeRow in s {
+    let rows: []TypeRow = s.rows.all(declaring)
+    if i < s.frozen_len() || usize(i - s.frozen_len()) >= rows.len() {
+        return null
+    }
+    return rows[usize(i - s.frozen_len())]
+}
+
+fn (s: TypeStore).declared_parts(declaring: cells::Declarations, i: u32) ?RowParts in s {
+    let r: ?TypeRow = s.declared_row(declaring, i)
+    if r == null {
+        return null
+    }
+    return r.parts
+}
+
+// Without those that bodies add for the macros of a C header, which say what the header says.
+fn declared_fields(all: []Field) List<Field> {
+    var out = List<Field>.new()
+    for f in all {
+        if f.c == null || (f.c.id & MACRO_FIELD) == 0 {
+            out->push(f.clone())
+        }
+    }
+    return out
+}
+
+// The member `name` with its place, or all of them in order where null.
+fn member_answers<T: cells::Named>(
+    d: mut identity::Digest,
+    all: []T,
+    name: ?String,
+    one: fn(mut identity::Digest, T) T,
+) bool {
+    if name == null {
+        d->each(all, one)
+        return true
+    }
+    for k, x in all {
+        if x.known_as() == name {
+            d->flag(true)
+            d->count(u32(k))
+            one(mut d, x)
+            return true
+        }
+    }
+    return d->flag(false)
+}
+
+// Item `i` of a table by place, which has none past its end.
+fn row_of<T>(d: mut identity::Digest, rows: []T, i: u32, one: fn(mut identity::Digest, T) T) {
+    if usize(i) >= rows.len() {
+        d->flag(false)
+        return
+    }
+    d->flag(true)
+    one(mut d, rows[usize(i)])
+}
+
+// What a table by number has for `of`, or whether it has anything at all, asked as the greatest
+// number.
+fn of_number<T>(
+    d: mut identity::Digest,
+    items: Map<u64, T>,
+    of: u64,
+    one: fn(mut identity::Digest, T) T,
+) {
+    if of == u64.MAX {
+        d->flag(items.len() != 0)
+        return
+    }
+    d->maybe(items.get(of), one)
+}
+
+// As `of_number` by name, where the empty one asks whether there is any.
+fn of_name<T>(
+    d: mut identity::Digest,
+    items: Map<String, T>,
+    name: ?String,
+    one: fn(mut identity::Digest, T) T,
+) {
+    if name == null {
+        d->spoil()
+        return
+    }
+    if name.len() == 0 {
+        d->flag(items.len() != 0)
+        return
+    }
+    d->maybe(items.get(name), one)
+}
+
+fn presence<T>(d: mut identity::Digest, items: Map<u64, T>, of: u64) {
+    if of == u64.MAX {
+        d->flag(items.len() != 0)
+        return
+    }
+    d->flag(items.contains(of))
+}
+
+fn header_name(headers: []?KnownHeader, number: u32) String {
+    if usize(number) >= headers.len() {
+        return ""
+    }
+    let h: ?KnownHeader = headers[usize(number)]
+    if h == null {
+        return ""
+    }
+    return h.shown.clone()
+}
+
+fn flag_answer(d: mut identity::Digest, v: bool) bool {
+    return d->flag(v)
+}
+
+fn text_answer(d: mut identity::Digest, v: String) String {
+    return d->text(v)
+}
+
+fn type_answer(d: mut identity::Digest, t: checked::Type) checked::Type {
+    return d->type(t)
+}
+
+fn types_answer(d: mut identity::Digest, all: List<checked::Type>) List<checked::Type> {
+    return d->types(all)
+}
+
+fn type_number_answer(d: mut identity::Digest, i: u32) u32 {
+    return d->type_row(i)
+}
+
+fn function_answer(d: mut identity::Digest, slot: u32) u32 {
+    return d->function(slot)
+}
+
+fn functions_answer(d: mut identity::Digest, slots: List<u32>) List<u32> {
+    return d->functions(slots)
+}
+
+fn constant_number_answer(d: mut identity::Digest, slot: u32) u32 {
+    return d->constant(slot)
+}
+
+fn packages_given_answer(d: mut identity::Digest, all: List<?u32>) List<?u32> {
+    d->count(u32(all.len()))
+    for p in all {
+        d->maybe_package(p)
+    }
+    return List<?u32>.new()
+}
+
+// In the order of their expressions, whose numbers are this build's.
+fn default_calls_answer(d: mut identity::Digest, calls: Set<DefaultCall>) Set<DefaultCall> {
+    var in_order = List<[2]u32>.new()
+    for c in calls.items() {
+        in_order->push([c.ordinal, c.slot])
+    }
+    in_order->sort_by(call_before)
+    d->count(u32(in_order.len()))
+    for c in in_order {
+        d->function(c[1])
+    }
+    return Set<DefaultCall>.new()
+}
+
+fn call_before(a: [2]u32, b: [2]u32) bool {
+    return a[0] < b[0] || (a[0] == b[0] && a[1] < b[1])
+}
+
+// Every number that `question` has an item for in this build. Where a later build has none for a
+// subject, the answer is that there is none.
+pub fn (a: Answers).numbers(s: TypeStore, question: cells::Question) List<u64> {
+    let w: cells::Declarations = a.declaring
+    let m: MethodSlots = s.signatures.methods
+    match question {
+        cells::Question.TypeRow,
+        cells::Question.Fields,
+        cells::Question.Variants,
+        cells::Question.Holding,
+        cells::Question.Sharing,
+        cells::Question.Size => return numbers_from(s.frozen_len(), s.rows.all(w).len())
+        cells::Question.Layout => return numbers_in(s.records.all(w))
+        cells::Question.OwnerMethods, cells::Question.Method => return numbers_in(m.by_owner.all(w))
+        cells::Question.ValueFunction => return numbers_in(m.value_fns.all(w))
+        cells::Question.InterfaceFunctions => {
+            if m.by_interface == null {
+                return List<u64>.new()
+            }
+            return numbers_in(m.by_interface.all(w))
+        }
+        cells::Question.Alias => return numbers_in(s.names.aliases.all(w))
+        cells::Question.Candidate => return numbers_in(m.candidates.all(w))
+        cells::Question.AttachedAt => return numbers_in(m.attached_by_slot.all(w))
+        cells::Question.Endless => return numbers_in(s.endless_fns.all(w))
+        cells::Question.ExportOf => return numbers_in(s.exports.of.all(w))
+        cells::Question.CalleeName => return numbers_in(s.file_functions.by_slot.all(w))
+        cells::Question.Signature => return numbers_from(0, s.signatures.rows.len(w))
+        cells::Question.Attached => return numbers_from(0, s.signatures.attached.len(w))
+        cells::Question.Operator => return numbers_from(0, s.operators.len(w))
+        cells::Question.OperatorsOf => return numbers_in(s.operator_places.all(w))
+        cells::Question.Export => return numbers_from(0, s.exports.roots.len(w))
+        cells::Question.Bound => return numbers_in(s.signatures.bound.all(w))
+        cells::Question.UsedUp => return numbers_from(0, s.used_up_marks.len(w))
+        cells::Question.Constant => return numbers_from(0, s.constants.rows.len(w))
+        cells::Question.Module => return numbers_from(0, s.modules.rows.len(w))
+        cells::Question.File, cells::Question.Source, cells::Question.Scope => {
+            return numbers_from(0, s.modules.files.len(w))
+        }
+        cells::Question.Home => return numbers_from(0, s.homes.len(w))
+        cells::Question.DefaultSite => return numbers_in(s.field_sites.all(w))
+        cells::Question.DefaultRoot => return numbers_in(s.defaults.roots.all(w))
+        cells::Question.DefaultErred => return numbers_in(s.defaults.erred.all(w))
+        cells::Question.DefaultCalls => return numbers_in(s.defaults.calls.all(w))
+        cells::Question.DefaultEnds => return numbers_in(s.defaults.ends.all(w))
+        cells::Question.TypeNamed,
+        cells::Question.FunctionNamed,
+        cells::Question.ConstantNamed,
+        cells::Question.PairedNamed,
+        cells::Question.ContextMethods,
+        cells::Question.ModulePath,
+        cells::Question.ModuleNames,
+        cells::Question.Erred,
+        cells::Question.Rejected,
+        cells::Question.IoExport,
+        cells::Question.Callee,
+        cells::Question.Packages,
+        cells::Question.FirstSource => return numbers_from(0, 1)
+        cells::Question.Header => return numbers_from(0, a.headers.len())
+        cells::Question.Spelling, cells::Question.Entries, cells::Question.EndlessSites => {
+            return List<u64>.new()
+        }
+        _ => return List<u64>.new()
+    }
+}
+
+// Every name `question` has an item for, about item `of` where each item has names of its own.
+// Null where a question of the table has no name.
+pub fn (a: Answers).names_of(s: TypeStore, question: cells::Question, of: u64) ?List<String> {
+    let w: cells::Declarations = a.declaring
+    let m: MethodSlots = s.signatures.methods
+    match question {
+        cells::Question.Fields => {
+            let parts: ?RowParts = s.declared_parts(w, u32(of))
+            if parts == null {
+                return null
+            }
+            return known_names(parts.fields.all(w))
+        }
+        cells::Question.Variants => {
+            let parts: ?RowParts = s.declared_parts(w, u32(of))
+            if parts == null || parts.variants == null {
+                return null
+            }
+            return known_names(parts.variants.all(w))
+        }
+        cells::Question.Method => {
+            let names: ?cells::Index<u32> = m.by_owner.all(w).get(of)
+            if names == null {
+                return null
+            }
+            return names_in(names.all(w))
+        }
+        cells::Question.TypeNamed => return names_in(s.names.types.package.all(w))
+        cells::Question.FunctionNamed => return names_in(s.names.functions.package.all(w))
+        cells::Question.ConstantNamed => return names_in(s.constants.by_name.package.all(w))
+        cells::Question.PairedNamed => return names_in(m.first_paired.package.all(w))
+        cells::Question.ContextMethods => return names_in(m.context_methods.all(w))
+        cells::Question.ModulePath => return names_in(s.modules.by_path.all(w))
+        cells::Question.ModuleNames => return names_in(s.modules.by_names.all(w))
+        cells::Question.Erred => return names_in(s.modules.erred.all(w))
+        cells::Question.Rejected => return names_in(s.rejected.all(w))
+        cells::Question.IoExport => return names_in(s.exports.io.all(w))
+        cells::Question.Callee => return names_in(s.file_functions.callees.all(w))
+        _ => return null
+    }
+}
+
+fn numbers_from(first: u32, count: usize) List<u64> {
+    var out = List<u64>.new()
+    for k in 0..<count {
+        out->push(u64(first) + u64(k))
+    }
+    return out
+}
+
+fn numbers_in<T>(items: Map<u64, T>) List<u64> {
+    var out = List<u64>.new()
+    for e in items.entries() {
+        out->push(e.key)
+    }
+    return out
+}
+
+fn names_in<T>(items: Map<String, T>) List<String> {
+    var out = List<String>.new()
+    for e in items.entries() {
+        out->push(e.key.clone())
+    }
+    return out
+}
+
+fn known_names<T: cells::Named>(all: []T) List<String> {
+    var out = List<String>.new()
+    for x in all {
+        out->push(x.known_as().clone())
+    }
+    return out
+}

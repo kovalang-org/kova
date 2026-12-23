@@ -1,0 +1,312 @@
+//! The digests that outlive a build, for programs that say the same and number it differently.
+
+import std
+import kova_compiler::ast
+import kova_compiler::cells
+import kova_compiler::diag
+import kova_compiler::identity
+import kova_compiler::package
+import kova_compiler::parser
+import kova_compiler::tables
+
+struct AnswerFile {
+    name: String,
+    module: String,
+    package: ?u32,
+    text: String,
+}
+
+const ANSWERS_STD: String = "pub interface Error {}\n\nstruct Slice<T> {\n    items: Ptr<T>,\n    count: usize,\n}\n\npub struct List<T> {\n    items: Ptr<T>,\n    count: usize,\n}\n"
+
+// What the declarations of a program say: by question, with the item and the name it is about.
+fn told_by(files: []AnswerFile, io: std::Io) Map<String, ?identity::Answer> {
+    var units = List<tables::Unit>.new()
+    var diags = diag::DiagnosticList{ .. }
+    for f in files {
+        var src = diag::Source.init(f.name.clone(), f.text.clone())
+        src.module = f.module.clone()
+        src.root = f.module == "app"
+        src.in_std = f.module == "std"
+        src.package = f.package
+        if f.package == 1 {
+            src.package_path = f.name.trim_prefix("app@1.0.0/").clone()
+        }
+        let file: ast::File!parser::Error = parser::parse(mut src, mut diags, io)
+        if file.error != null {
+            panic("the program doesn't parse")
+        }
+        units->push(tables::Unit{ src: own src, file: own file, .. })
+    }
+    var table = Collected{
+        input: BodyInput.new(tables::TypeStore.new(null)),
+        workspace: BodyWorkspace.new(),
+        ..
+    }
+    var inventory = CheckInventory{ .. }
+    let declaring = cells::Declarations.new()
+    let packages = package::Packages{
+        root: package::Package{ name: "app", dep: false, .. },
+        dependencies: List<package::Package>.from([package::Package{ name: "app", dep: true, .. }]),
+    }
+    let pass: Pass!tables::RowError = pass_one(
+        declaring,
+        mut units,
+        tables::Request{ packages: packages, .. },
+        List<?tables::ForeignHeader>.new(),
+        mut table,
+        mut diags,
+        mut inventory,
+        false,
+        io,
+    )
+    if pass.error != null || has_error(diags.items) {
+        for d in diags.items {
+            panic("the program's declarations are refused: ${d.line}: ${d.name}: ${d.message}")
+        }
+        panic("the program's declarations are refused")
+    }
+    let s: tables::TypeStore = table.input.types
+    var a = tables::Answers.new(
+        declaring,
+        s,
+        s.identities(declaring, units),
+        List<?tables::KnownHeader>.new(),
+    )
+    var told = Map<String, ?identity::Answer>.new()
+    for tag, q in cells::QUESTIONS {
+        for of in a.numbers(s, q) {
+            let subject: ?identity::Identity = a.subject(s, q, of)
+            if subject == null {
+                told->put("${tag} ${of} has no identity", null)
+                continue
+            }
+            var names = List<?String>.from([null])
+            for name in a.names_of(s, q, of) ?? List<String>.new() {
+                names->push(name.clone())
+            }
+            for name in names {
+                let asked = tables::Asked{ question: q, of: of, name: name.clone() }
+                let answer: ?identity::Answer = a->answer(s, table.files, asked)
+                told->put("${tag} ${subject.shown()} ${name ?? "-"}", answer)
+            }
+        }
+    }
+    return told
+}
+
+fn answers_program(declarations: []String, reversed: bool, front: bool) List<AnswerFile> {
+    var text = "import app::left\n\n"
+    if front {
+        text->append(ANSWERS_FRONT)
+    }
+    for k in 0..<declarations.len() {
+        if reversed {
+            text->append(declarations[declarations.len() - 1 - k])
+        } else {
+            text->append(declarations[k])
+        }
+        text->append("\n")
+    }
+    var files = List<AnswerFile>.new()
+    // The compiler's own types, as pointers, count as the first type's file: another file in front
+    // that declares a type does change what they say.
+    if front {
+        files->push(
+            AnswerFile{
+                name: "aa/aa.kova",
+                module: "aa",
+                package: 0,
+                text: "pub const FIRST: u32 = 1\n\npub fn before() u32 {\n    return 1\n}\n",
+            },
+        )
+    }
+    files->push(AnswerFile{ name: "main.kova", module: "app", package: 0, text: own text })
+    if front {
+        files->push(
+            AnswerFile{
+                name: "bb/bb.kova",
+                module: "bb",
+                package: 0,
+                text: "pub struct Before {\n    n: u32,\n}\n",
+            },
+        )
+    }
+    files->push(
+        AnswerFile{
+            name: "left/left.kova",
+            module: "app::left",
+            package: 0,
+            text: "import std\n\npub struct Point {\n    pub x: u32 = 1,\n}\n\npub enum Failed implements std::Error {\n    Broken,\n}\n\npub fn made(n: u32) Point {\n    return Point{ x: n }\n}\n\npub const SIZE: u32 = 7\n",
+        },
+    )
+    files->push(
+        AnswerFile{ name: "std/std.kova", module: "std", package: null, text: ANSWERS_STD.clone() },
+    )
+    return files
+}
+
+const ANSWERS_FRONT: String = "type Zero = u8\n\nconst ZERO: u32 = 1 + 2\n\nconst ZEROS: [2]u8 = [1, 2]\n\ninterface Zeroed {\n    fn (z: Self).zero() u32\n}\n\nstruct Zebra<T> {\n    z: T,\n    list: List<T>,\n    opt: ?u8 = 3,\n}\n\nenum Zoo {\n    None,\n    One {\n        z: Zebra<u8>,\n    },\n}\n\nstruct Zone {\n    z: u16 = 2,\n}\n\nfn Zoo.new() Zoo {\n    return Zoo.None\n}\n\nfn (z: Zoo).zoom(n: u16) u16 {\n    return n\n}\n\nfn (a: Zone) + (b: Zone) Zone {\n    return Zone{ z: a.z + b.z }\n}\n\nfn zap<T: Zeroed>(t: []T) u32 {\n    return t[0].zero()\n}\n\nfn zip(z: []u8, f: fn(u8) u8) u8 {\n    return f(z[0])\n}\n\nexport fn app_zero(z: u8) u8 {\n    return z\n}\n\n#also_mut\nfn (z: Zone).zed() u16 in z {\n    return z.z\n}\n\nfn (z: Zone).zipped<T>(a: []T, b: []T) usize {\n    return a.len()\n}\n\n"
+
+const ANSWERS_DECLARATIONS: [27]String = [
+    "type Count = u32\n",
+    "type Counts = List<Count>\n",
+    "const LIMIT: Count = 5\n",
+    "const LIMITS: [2]u32 = [LIMIT, 9]\n",
+    "interface Named {\n    fn (n: Self).name() String\n\n    fn (n: Self).size() u32\n}\n",
+    "interface Sized {\n    fn (s: Self).width() u64\n}\n",
+    "struct Pair<A, B> {\n    first: A,\n    second: B,\n}\n",
+    "struct Crate<T: Sized> {\n    held: T,\n    pub next: ?u32 = LIMIT,\n}\n",
+    "pub struct Meters implements Named {\n    n: u32 = 4,\n    pub at: left::Point = left::Point{ x: 2 },\n    pairs: List<Pair<u32, String>>,\n}\n",
+    "struct Feet {\n    n: u32,\n}\n",
+    "struct Miles {\n    n: u32,\n}\n",
+    "enum Shape {\n    Empty,\n    Round {\n        r: Meters,\n    },\n}\n",
+    "fn (m: Meters).name() String {\n    return \"m\"\n}\n",
+    "fn (m: Meters).size() u32 {\n    return m.n\n}\n",
+    "fn Shape.new(n: Count) Shape {\n    return Shape.Empty\n}\n",
+    "fn (a: Feet) + (b: Feet) Feet {\n    return Feet{ n: a.n + b.n }\n}\n",
+    "fn (a: Feet) + (b: Miles) Feet {\n    return Feet{ n: a.n + b.n }\n}\n",
+    "fn (a: Miles) - (b: Miles) Miles {\n    return Miles{ n: a.n - b.n }\n}\n",
+    "fn pick<T: Named>(items: []T, by: fn(T) bool) usize {\n    return items.len()\n}\n",
+    "fn width<S: Sized>(s: []S, m: mut Meters) u64 {\n    return s[0].width()\n}\n",
+    "fn open(at: left::Point, all: [3]u8) !left::Failed {}\n",
+    "#also_mut\nfn (m: Meters).spot() left::Point in m {\n    return m.at\n}\n",
+    "#also_mut\nfn (c: Crate<T>).open() T in c {\n    return c.held\n}\n",
+    "fn (m: Meters).both<T>(a: []T, b: []T) usize {\n    return a.len() + b.len()\n}\n",
+    "fn (f: Feet).both<T>(a: []T, b: []T) usize {\n    return a.len()\n}\n",
+    "export fn app_twice(n: u32) u32 {\n    return n * 2\n}\n",
+    "export fn app_first(p: String, q: []u8) u8 {\n    return q[0]\n}\n",
+]
+
+// `ordered` are questions whose answers follow the order of the declarations.
+fn expect_told(
+    base: Map<String, ?identity::Answer>,
+    other: Map<String, ?identity::Answer>,
+    ordered: []cells::Question,
+) {
+    var wrong = List<String>.new()
+    for e in base.entries() {
+        var follows = false
+        for tag, q in cells::QUESTIONS {
+            follows = follows || (ordered.contains(q) && e.key.starts_with("${tag} "))
+        }
+        if follows {
+            continue
+        }
+        let now: ??identity::Answer = other.get(e.key)
+        if now == null {
+            wrong->push("gone: ${e.key}")
+        } else if now != e.value {
+            wrong->push("changed: ${e.key}")
+        }
+    }
+    if wrong.len() != 0 {
+        panic("${wrong.len()} of ${base.len()} differ:\n${wrong}")
+    }
+}
+
+test "a declaration in front of another leaves what the other says" (io: std::Io) {
+    let base: Map<String, ?identity::Answer> = told_by(
+        answers_program(ANSWERS_DECLARATIONS, false, false),
+        io,
+    )
+    expect_told(base, told_by(answers_program(ANSWERS_DECLARATIONS, false, true), io), [])
+}
+
+test "declarations in another order say the same" (io: std::Io) {
+    let base: Map<String, ?identity::Answer> = told_by(
+        answers_program(ANSWERS_DECLARATIONS, false, false),
+        io,
+    )
+    // The first function that takes a value, all operators of a type and all methods of a name.
+    expect_told(
+        base,
+        told_by(answers_program(ANSWERS_DECLARATIONS, true, false), io),
+        [
+            cells::Question.ValueFunction,
+            cells::Question.OperatorsOf,
+            cells::Question.ContextMethods,
+        ],
+    )
+}
+
+// Everything of one name in two modules, in a library and in a command, and in a dependency that has
+// the name of the package itself.
+test "declarations of one name elsewhere are others" (io: std::Io) {
+    let text = "pub struct Same {\n    pub x: u32 = 1,\n}\n\npub interface Does {\n    fn (d: Self).it() u32\n}\n\npub fn (s: Same).it() u32 {\n    return s.x\n}\n\npub fn made<T>(n: []T, m: []T) usize {\n    return n.len()\n}\n\npub const SIZE: u32 = 7\n"
+    var files = List<AnswerFile>.new()
+    let homes: [4][2]String = [
+        ["left/same.kova", "app::left"],
+        ["right/same.kova", "app::right"],
+        ["cmd/app/same.kova", "cmd/app"],
+        ["app@1.0.0/left/same.kova", "app@1.0.0::left"],
+    ]
+    for home in homes {
+        let package_: u32
+        if home[0].starts_with("app@") {
+            package_ = 1
+        } else {
+            package_ = 0
+        }
+        files->push(
+            AnswerFile{
+                name: home[0].clone(),
+                module: home[1].clone(),
+                package: package_,
+                text: text.clone(),
+            },
+        )
+    }
+    files->push(
+        AnswerFile{ name: "std/std.kova", module: "std", package: null, text: ANSWERS_STD.clone() },
+    )
+    var lost = List<String>.new()
+    for e in told_by(files, io).entries() {
+        if e.key.ends_with("has no identity") {
+            lost->push(e.key.clone())
+        }
+    }
+    if lost.len() != 0 {
+        panic("${lost}")
+    }
+}
+
+// What the programs above show no answer to: declarations with an error, `std`'s own marks, C, what
+// is worked out as bodies are checked, and the questions `Answers.answer` has no answer for.
+test "the programs ask every other question" (io: std::Io) {
+    let told: Map<String, ?identity::Answer> = told_by(
+        answers_program(ANSWERS_DECLARATIONS, false, false),
+        io,
+    )
+    let unasked: [17]cells::Question = [
+        cells::Question.Erred,
+        cells::Question.Rejected,
+        cells::Question.DefaultErred,
+        cells::Question.Endless,
+        cells::Question.UsedUp,
+        cells::Question.Header,
+        cells::Question.Layout,
+        cells::Question.IoExport,
+        cells::Question.Bound,
+        cells::Question.DefaultCalls,
+        cells::Question.DefaultEnds,
+        cells::Question.Sharing,
+        cells::Question.Spelling,
+        cells::Question.Entries,
+        cells::Question.EndlessSites,
+        cells::Question.Source,
+        cells::Question.Size,
+    ]
+    var wrong = List<String>.new()
+    for tag, q in cells::QUESTIONS {
+        var met = false
+        for e in told.entries() {
+            met = met || (e.value != null && e.key.starts_with("${tag} "))
+        }
+        if met == unasked.contains(q) {
+            wrong->push("${tag}")
+        }
+    }
+    if wrong.len() != 0 {
+        panic("${wrong}")
+    }
+}

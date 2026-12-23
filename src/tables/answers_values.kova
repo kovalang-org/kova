@@ -1,0 +1,334 @@
+//! What constants, defaults, files, modules and packages say, as `answers.kova` does for types.
+
+import kova_compiler::ast
+import kova_compiler::checked
+import kova_compiler::identity
+import kova_compiler::package
+
+fn bits_answer(d: mut identity::Digest, v: checked::Int128) checked::Int128 {
+    return checked::Int128{ low: d->number(v.low), high: d->number(v.high) }
+}
+
+// A folded value, with all it is made of. Where its literals stand is a place.
+fn folded_answer(d: mut identity::Digest, values: Constants, at: u32) ConstPart {
+    let part: ConstPart = values.parts.at(at)
+    match part {
+        ConstPart.Scalar => {
+            d->tag(0)
+            return ConstPart.Scalar{ type: d->type(part.type), bits: bits_answer(mut d, part.bits) }
+        }
+        ConstPart.Text => {
+            d->tag(1)
+            return ConstPart.Text{ bytes: d->text(part.bytes) }
+        }
+        ConstPart.Array => {
+            d->tag(2)
+            folded_run(mut d, values, part.first, part.count)
+            return ConstPart.Array{ type: d->type(part.type), first: 0, count: 0 }
+        }
+        ConstPart.Pointer => {
+            d->tag(3)
+            return ConstPart.Pointer{ type: d->type(part.type) }
+        }
+        ConstPart.Null => {
+            d->tag(4)
+            return ConstPart.Null{ type: d->type(part.type) }
+        }
+        ConstPart.Wrapped => {
+            d->tag(5)
+            folded_answer(mut d, values, part.operand)
+            return ConstPart.Wrapped{ type: d->type(part.type), operand: 0 }
+        }
+        ConstPart.Variant => {
+            d->tag(6)
+            folded_run(mut d, values, part.first, part.count)
+            return ConstPart.Variant{
+                type: d->type(part.type),
+                index: d->count(part.index),
+                first: 0,
+                count: 0,
+                file: null,
+                line: place_answer(mut d, part.line),
+                col: place_answer(mut d, part.col),
+                in_std: d->flag(part.in_std),
+            }
+        }
+        ConstPart.Record => {
+            d->tag(7)
+            folded_run(mut d, values, part.first, part.count)
+            return ConstPart.Record{
+                type: d->type(part.type),
+                first: 0,
+                count: 0,
+                file: "",
+                line: place_answer(mut d, part.line),
+                col: place_answer(mut d, part.col),
+                in_std: d->flag(part.in_std),
+            }
+        }
+    }
+}
+
+fn folded_run(d: mut identity::Digest, values: Constants, first: u32, count: u32) {
+    d->count(count)
+    for kid in values.kids.run(first, count) {
+        folded_answer(mut d, values, kid)
+    }
+}
+
+fn origin_answer(d: mut identity::Digest, o: ConstantOrigin) ConstantOrigin {
+    return ConstantOrigin{ name: d->text(o.name), through: d->maybe_text(o.through) }
+}
+
+fn tree_name_answer(_: mut identity::Digest, _: ast::Name) ast::Name {
+    return ast::Name.span(0, 0)
+}
+
+// Of the declaration's tree, what is no place in it: its value is `ConstantRow.value`.
+fn constant_tree_answer(d: mut identity::Digest, c: ast::Const) ast::Const {
+    return ast::Const{
+        start: place_answer(mut d, c.start),
+        public: d->flag(c.public),
+        exported: maybe_place_answer(mut d, c.exported),
+        name: tree_name_answer(mut d, c.name),
+        name_reported: d->flag(c.name_reported),
+        missing_type: d->flag(c.missing_type),
+        type_name: d->maybe(c.type_name, tree_name_answer),
+        value: ast::ExprRef{ index: 0 },
+    }
+}
+
+fn state_answer(d: mut identity::Digest, s: ConstState) ConstState {
+    match s {
+        ConstState.Unchecked => d->tag(0)
+        ConstState.Checking => d->tag(1)
+        ConstState.Checked => d->tag(2)
+        ConstState.Refused => d->tag(3)
+    }
+    return s
+}
+
+fn constant_answer(d: mut identity::Digest, values: Constants, r: ConstantRow) ConstantRow {
+    d->flag(r.value != null)
+    if r.value != null {
+        folded_answer(mut d, values, r.value)
+    }
+    return ConstantRow{
+        start: place_answer(mut d, r.start),
+        name_start: place_answer(mut d, r.name_start),
+        installed_name: d->maybe_text(r.installed_name),
+        decl: d->maybe(r.decl, constant_tree_answer),
+        installed_type_start: maybe_place_answer(mut d, r.installed_type_start),
+        written_var: d->flag(r.written_var),
+        access: access_answer(mut d, r.access),
+        type: d->type(r.type),
+        value: null,
+        state: state_answer(mut d, r.state),
+        used: d->flag(r.used),
+        empty_at: maybe_place_answer(mut d, r.empty_at),
+        c_from: d->maybe(r.c_from, origin_answer),
+        line: place_answer(mut d, r.line),
+    }
+}
+
+fn alias_reference_answer(d: mut identity::Digest, r: RulesAliasReference) RulesAliasReference {
+    return RulesAliasReference{
+        text: d->text(r.text),
+        index: alias_number_answer(mut d, r.index, r.constant),
+        constant: d->flag(r.constant),
+    }
+}
+
+fn alias_number_answer(d: mut identity::Digest, i: u32, constant: bool) u32 {
+    if constant {
+        return d->constant(i)
+    }
+    return d->type_row(i)
+}
+
+fn alias_spelling_answer(d: mut identity::Digest, s: RulesAliasSpelling) RulesAliasSpelling {
+    return RulesAliasSpelling{
+        text: d->text(s.text),
+        declaration: d->maybe_type_row(s.declaration),
+        references: d->each(s.references, alias_reference_answer),
+        repeatable: d->flag(s.repeatable),
+    }
+}
+
+fn record_default_answer(d: mut identity::Digest, v: RecordDefault) RecordDefault {
+    match v {
+        RecordDefault.Integer => {
+            d->tag(0)
+            return RecordDefault.Integer{ value: bits_answer(mut d, v.value) }
+        }
+        RecordDefault.Boolean => {
+            d->tag(1)
+            return RecordDefault.Boolean{ value: d->flag(v.value) }
+        }
+        RecordDefault.Null => {
+            d->tag(2)
+            return RecordDefault.Null
+        }
+        RecordDefault.Text => {
+            d->tag(3)
+            return RecordDefault.Text{ value: d->text(v.value) }
+        }
+    }
+}
+
+fn field_source_answer(d: mut identity::Digest, f: RecordFieldSource) RecordFieldSource {
+    return RecordFieldSource{
+        line: place_answer(mut d, f.line),
+        leaf: d->maybe(f.leaf, record_default_answer),
+    }
+}
+
+fn file_row_answer(d: mut identity::Digest, f: FileRow) FileRow {
+    return FileRow{ module: d->maybe(f.module, module_answer), name: d->text(f.name) }
+}
+
+fn module_answer(d: mut identity::Digest, m: u32) u32 {
+    return d->module(m)
+}
+
+fn module_row_answer(d: mut identity::Digest, m: ModuleRow) ModuleRow {
+    return ModuleRow{
+        path: d->text(m.path),
+        prefix: d->text(m.prefix),
+        package: d->maybe_package(m.package),
+    }
+}
+
+fn home_answer(d: mut identity::Digest, h: Home) Home {
+    return Home{
+        in_std: d->flag(h.in_std),
+        module: d->text(h.module),
+        root: d->flag(h.root),
+        package: d->maybe_package(h.package),
+        file: d->text(h.file),
+    }
+}
+
+fn citem_answer(d: mut identity::Digest, c: package::Citem) package::Citem {
+    return package::Citem{ value: d->text(c.value), at: place_answer(mut d, c.at) }
+}
+
+fn via_answer(d: mut identity::Digest, v: package::Via) package::Via {
+    return package::Via{
+        name: d->text(v.name),
+        version: d->text(v.version),
+        local: d->maybe_text(v.local),
+    }
+}
+
+// Not where it is on this machine, nor its manifest's text, of which `c` is the part read.
+fn package_answer(d: mut identity::Digest, p: package::Package) package::Package {
+    return package::Package{
+        name: d->text(p.name),
+        version: d->text(p.version),
+        dep: d->flag(p.dep),
+        public: d->texts(p.public),
+        deps: d->texts(p.deps),
+        line: d->text(p.line),
+        dir: "",
+        c: package::Ctable{
+            libs: d->each(p.c.libs, citem_answer),
+            sources: d->each(p.c.sources, citem_answer),
+        },
+        c_src: null,
+        checks: d->flag(p.checks),
+        via: d->maybe(p.via, via_answer),
+        local: d->maybe_text(p.local),
+    }
+}
+
+fn packages_answer(d: mut identity::Digest, p: package::Packages) package::Packages {
+    return package::Packages{
+        root: d->maybe(p.root, package_answer),
+        dependencies: d->each(p.dependencies, package_answer),
+    }
+}
+
+fn dotted_answer(d: mut identity::Digest, q: ast::Qualified) ast::Qualified {
+    match q.repair {
+        ast::Repair.None => d->tag(0)
+        ast::Repair.Separator => d->tag(1)
+        ast::Repair.AddImport => d->tag(2)
+    }
+    return ast::Qualified{
+        at: place_answer(mut d, q.at),
+        module: d->text(q.module),
+        repair: q.repair,
+    }
+}
+
+fn rejected_answer(d: mut identity::Digest, r: RejectedImport) RejectedImport {
+    return RejectedImport{ name: d->text(r.name), handles_uses: d->flag(r.handles_uses) }
+}
+
+// Which module each name of the file means, whatever the order they are imported in: two of one
+// name are an error.
+fn bindings_answer(d: mut identity::Digest, binds: []?String) List<?String> {
+    var modules = Map<String, u32>.new()
+    for m, name in binds {
+        if name != null {
+            modules->put(name.clone(), u32(m))
+        }
+    }
+    var names: List<String> = names_in(modules)
+    names->sort()
+    d->count(u32(names.len()))
+    for name in names {
+        d->text(name)
+        d->module(modules.get(name) ?? 0)
+    }
+    return List<?String>.new()
+}
+
+fn imports_answer(d: mut identity::Digest, f: FileImports, header: ?String) FileImports {
+    d->maybe_text(header)
+    return FileImports{
+        dotted_repairs: d->each(f.dotted_repairs, dotted_answer),
+        bad_imports: d->each(f.bad_imports, rejected_answer),
+        lone_aliases: d->each(f.lone_aliases, place_answer),
+        imports: List<?u32>.new(),
+        binds: bindings_answer(mut d, f.binds),
+        bound_modules: null,
+        c: null,
+        exported_module: d->flag(f.exported_module),
+        c_import: maybe_place_answer(mut d, f.c_import),
+        last_import: maybe_place_answer(mut d, f.last_import),
+    }
+}
+
+fn layout_answer(d: mut identity::Digest, l: checked::Layout) checked::Layout {
+    return checked::Layout{ size: d->number(l.size), align: d->number(l.align) }
+}
+
+// `record` and `signature` are places in the header. A callback's own type is numbered in the
+// order they are made, and has no identity.
+fn foreign_layout_answer(d: mut identity::Digest, l: ForeignLayout, header: String) ForeignLayout {
+    d->text(header)
+    if l.callback != null {
+        d->spoil()
+    }
+    return ForeignLayout{
+        header: 0,
+        spelling: d->text(l.spelling),
+        record: d->maybe_count(l.record),
+        pointer_shown: d->maybe_text(l.pointer_shown),
+        layout: d->maybe(l.layout, layout_answer),
+        union_: d->flag(l.union_),
+        signature: d->maybe_count(l.signature),
+        callback: null,
+        unbuilt: d->maybe_text(l.unbuilt),
+    }
+}
+
+fn known_header_answer(d: mut identity::Digest, h: KnownHeader) KnownHeader {
+    d->text(h.shown)
+    for b in h.digest {
+        d->tag(b)
+    }
+    return KnownHeader{ shown: "", digest: h.digest }
+}

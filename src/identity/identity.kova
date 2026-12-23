@@ -1,0 +1,427 @@
+//! What a declaration is called for every build of its project. A row number, a slot or an offset
+//! means something in one build only, so nothing of the kind may be kept: whatever a build leaves
+//! for later ones names things by `Identity`, and says what they are with an `Answer`.
+//!
+//! An identity is made here and nowhere else, from the package, the file and the declaration
+//! around it, never from a name as messages show it: `left/util` and `right/util` both have a
+//! `util::S`. `Names` holds the identity of each row of a build and `Digest` turns a row into its
+//! answer; a number goes into one only through the other.
+
+import std
+import std::crypto
+import kova_compiler::checked
+
+pub enum Kind implements std::Equality {
+    // A part of the installed library, by its number there: whoever compares two builds knows
+    // that they have the same library.
+    Installed,
+    Package,
+    File,
+    Module,
+    Type,
+    // A field of a type, or of one of its variants.
+    Field,
+    // The type parameter `number` of a type or a function.
+    Parameter,
+    // The `Self` of the interfaces.
+    SelfType,
+    Function,
+    Constant,
+    // A type of a C header.
+    Foreign,
+    // A type with no declaration of its own: a number, an array, an instance, an optional.
+    Builtin,
+    Array,
+    Pointer,
+    FunctionType,
+    Instance,
+    Optional,
+    Union,
+    // What a question is about that has no item: a whole table, or a name.
+    Nothing,
+    // A function as a receiver binds it.
+    Bound,
+    // The operators of one kind on one type.
+    Operators,
+}
+
+fn (k: Kind).tag() u8 {
+    match k {
+        Kind.Installed => return 0
+        Kind.Package => return 1
+        Kind.File => return 2
+        Kind.Module => return 3
+        Kind.Type => return 4
+        Kind.Parameter => return 5
+        Kind.SelfType => return 6
+        Kind.Function => return 7
+        Kind.Constant => return 8
+        Kind.Foreign => return 9
+        Kind.Builtin => return 10
+        Kind.Array => return 11
+        Kind.Pointer => return 12
+        Kind.FunctionType => return 13
+        Kind.Instance => return 14
+        Kind.Optional => return 15
+        Kind.Union => return 16
+        Kind.Field => return 17
+        Kind.Nothing => return 18
+        Kind.Bound => return 19
+        Kind.Operators => return 20
+    }
+}
+
+pub struct Identity implements std::Equality, std::Hash {
+    high: u64,
+    low: u64,
+}
+
+// What a table says of an item, or that it has none.
+pub struct Answer implements std::Equality {
+    high: u64,
+    low: u64,
+}
+
+// Bytes to hash. Whatever is added says how long it is, or always has one length, so two
+// different things never come to the same bytes.
+struct Bytes {
+    all: List<u8> = List<u8>.new(),
+}
+
+fn (b: mut Bytes)->word(v: u64) {
+    b.all->append(u64.to_little_endian(v))
+}
+
+fn (b: mut Bytes)->text(v: String) {
+    b->word(u64(v.len()))
+    b.all->append(v)
+}
+
+fn (b: mut Bytes)->identity(v: Identity) {
+    b->word(v.high)
+    b->word(v.low)
+}
+
+// Half of a SHA-256 is far beyond what chance can make equal.
+fn (b: Bytes).half() [2]u64 {
+    let whole: [32]u8 = crypto::sha256(b.all)
+    return [u64.from_little_endian(whole[0..<8]), u64.from_little_endian(whole[8..<16])]
+}
+
+// The only maker of one. `within` is what it is declared in or made of, outermost first.
+pub fn Identity.of(kind: Kind, within: []Identity, name: String, number: u64) Identity {
+    var b = Bytes{ .. }
+    b.all->push(kind.tag())
+    b->word(u64(within.len()))
+    for w in within {
+        b->identity(w)
+    }
+    b->text(name)
+    b->word(number)
+    let h: [2]u64 = b.half()
+    return Identity{ high: h[0], low: h[1] }
+}
+
+// For a test's message and its keys.
+pub fn (i: Identity).shown() String {
+    return "${i.high}-${i.low}"
+}
+
+// The identities of one kind of row, by its number in this build. Those below `first` are the
+// installed library's.
+pub struct Rows {
+    first: u32,
+    made: List<?Identity> = List<?Identity>.new(),
+}
+
+pub fn Rows.new(first: u32, count: usize) Rows {
+    return Rows{ first: first, made: List<?Identity>.filled(count, null) }
+}
+
+pub fn (r: mut Rows)->put(i: u32, id: Identity) {
+    r.made[usize(i - r.first)] = id
+}
+
+// Null for a row that nothing outside this build could ask for.
+pub fn (r: Rows).get(i: u32, kind: Kind) ?Identity {
+    if i < r.first {
+        return Identity.of(Kind.Installed, [], "", (u64(kind.tag()) << 32) | u64(i))
+    }
+    let at = usize(i - r.first)
+    if at >= r.made.len() {
+        return null
+    }
+    return r.made[at]
+}
+
+pub fn (r: Rows).first_row() u32 {
+    return r.first
+}
+
+pub struct Names {
+    pub packages: Rows,
+    pub files: Rows,
+    pub modules: Rows,
+    pub types: Rows,
+    pub functions: Rows,
+    pub constants: Rows,
+}
+
+pub fn (n: Names).type_of(t: checked::Type) ?Identity {
+    if t.is_optional() {
+        let item: ?Identity = n.type_of(t.base())
+        if item == null {
+            return null
+        }
+        return Identity.of(Kind.Optional, [item], "", u64(t.depth()))
+    }
+    if t.is_union() {
+        let value: ?Identity = n.type_of(t.union_value())
+        let error: ?Identity = n.type_of(t.union_error())
+        if value == null || error == null {
+            return null
+        }
+        return Identity.of(Kind.Union, [value, error], "", 0)
+    }
+    let i: ?u32 = t.named_index()
+    if i != null {
+        return n.types.get(i, Kind.Type)
+    }
+    return Identity.of(Kind.Builtin, [], "", t.word())
+}
+
+// Two rows of one identity have none: which of them a later build would find can't be known.
+pub fn (n: mut Names)->drop_doubled() {
+    n.packages->drop_doubled()
+    n.files->drop_doubled()
+    n.modules->drop_doubled()
+    n.types->drop_doubled()
+    n.functions->drop_doubled()
+    n.constants->drop_doubled()
+}
+
+fn (r: mut Rows)->drop_doubled() {
+    var first = Map<Identity, usize>.new()
+    var doubled = List<usize>.new()
+    for i, id in r.made {
+        if id == null {
+            continue
+        }
+        let before: ?usize = first.get(id)
+        if before == null {
+            first->put(id, i)
+        } else {
+            doubled->push(before)
+            doubled->push(i)
+        }
+    }
+    for i in doubled {
+        r.made[i] = null
+    }
+}
+
+// Makes answers, one after another. Each function takes a part of an item and gives back one of
+// its type, an empty one where a copy would cost something, so that the answer to an item is
+// written as a literal of its type:
+//
+//     return Row{ name: d->text(r.name), public: d->flag(r.public), owner: d->type_row(r.owner) }
+//
+// A field added to the type is then missing from the literal, and the compiler says so.
+pub struct Digest {
+    names: Names,
+    bytes: Bytes = Bytes{ .. },
+    unnamed: bool = false,
+}
+
+pub fn Digest.new(names: own Names) Digest {
+    return Digest{ names: own names, .. }
+}
+
+pub fn (d: Digest).known() Names in d {
+    return d.names
+}
+
+// Ends an answer, and is ready for the next one. Null if the item speaks of
+// something that has no identity.
+pub fn (d: mut Digest)->end() ?Answer {
+    let h: [2]u64 = d.bytes.half()
+    let unnamed: bool = d.unnamed
+    d.bytes.all->clear()
+    d.unnamed = false
+    if unnamed {
+        return null
+    }
+    return Answer{ high: h[0], low: h[1] }
+}
+
+pub fn (d: mut Digest)->text(v: String) String {
+    d.bytes->text(v)
+    return ""
+}
+
+pub fn (d: mut Digest)->maybe_text(v: ?String) ?String {
+    d->flag(v != null)
+    if v != null {
+        d.bytes->text(v)
+    }
+    return null
+}
+
+pub fn (d: mut Digest)->flag(v: bool) bool {
+    if v {
+        d.bytes.all->push(1)
+    } else {
+        d.bytes.all->push(0)
+    }
+    return v
+}
+
+// A number that means the same in every build: a length, a count, a place among a type's fields.
+// Never the number of a row.
+pub fn (d: mut Digest)->number(v: u64) u64 {
+    d.bytes->word(v)
+    return v
+}
+
+pub fn (d: mut Digest)->count(v: u32) u32 {
+    d.bytes->word(u64(v))
+    return v
+}
+
+pub fn (d: mut Digest)->maybe_count(v: ?u32) ?u32 {
+    d->flag(v != null)
+    if v != null {
+        d->count(v)
+    }
+    return v
+}
+
+pub fn (d: mut Digest)->tag(v: u8) u8 {
+    d.bytes.all->push(v)
+    return v
+}
+
+// Says that the item speaks of something with no identity, so that it has no answer.
+pub fn (d: mut Digest)->spoil() {
+    d.unnamed = true
+}
+
+// Null spoils the answer.
+pub fn (d: mut Digest)->identity(v: ?Identity) {
+    if v == null {
+        d.unnamed = true
+    } else {
+        d.bytes->identity(v)
+    }
+}
+
+pub fn (d: mut Digest)->file(i: u32) u32 {
+    d->identity(d.names.files.get(i, Kind.File))
+    return 0
+}
+
+pub fn (d: mut Digest)->maybe_package(i: ?u32) ?u32 {
+    d->flag(i != null)
+    if i != null {
+        d->identity(d.names.packages.get(i, Kind.Package))
+    }
+    return null
+}
+
+pub fn (d: mut Digest)->module(i: u32) u32 {
+    d->identity(d.names.modules.get(i, Kind.Module))
+    return 0
+}
+
+pub fn (d: mut Digest)->type_row(i: u32) u32 {
+    d->identity(d.names.types.get(i, Kind.Type))
+    return 0
+}
+
+pub fn (d: mut Digest)->function(slot: u32) u32 {
+    d->identity(d.names.functions.get(slot, Kind.Function))
+    return 0
+}
+
+pub fn (d: mut Digest)->constant(slot: u32) u32 {
+    d->identity(d.names.constants.get(slot, Kind.Constant))
+    return 0
+}
+
+pub fn (d: mut Digest)->type(t: checked::Type) checked::Type {
+    d->identity(d.names.type_of(t))
+    return checked::VOID
+}
+
+pub fn (d: mut Digest)->types(all: []checked::Type) List<checked::Type> {
+    d->count(u32(all.len()))
+    for t in all {
+        d->type(t)
+    }
+    return List<checked::Type>.new()
+}
+
+pub fn (d: mut Digest)->maybe_type(t: ?checked::Type) ?checked::Type {
+    d->flag(t != null)
+    if t != null {
+        d->type(t)
+    }
+    return null
+}
+
+pub fn (d: mut Digest)->maybe_type_row(i: ?u32) ?u32 {
+    d->flag(i != null)
+    if i != null {
+        d->type_row(i)
+    }
+    return null
+}
+
+pub fn (d: mut Digest)->maybe_function(slot: ?u32) ?u32 {
+    d->flag(slot != null)
+    if slot != null {
+        d->function(slot)
+    }
+    return null
+}
+
+pub fn (d: mut Digest)->type_rows(rows: []u32) List<u32> {
+    d->count(u32(rows.len()))
+    for i in rows {
+        d->type_row(i)
+    }
+    return List<u32>.new()
+}
+
+pub fn (d: mut Digest)->functions(slots: []u32) List<u32> {
+    d->count(u32(slots.len()))
+    for i in slots {
+        d->function(i)
+    }
+    return List<u32>.new()
+}
+
+pub fn (d: mut Digest)->texts(all: []String) List<String> {
+    d->count(u32(all.len()))
+    for t in all {
+        d->text(t)
+    }
+    return List<String>.new()
+}
+
+// Each item by `one`, which answers it as a literal.
+pub fn (d: mut Digest)->each<T>(items: []T, one: fn(mut Digest, T) T) List<T> {
+    d->count(u32(items.len()))
+    for x in items {
+        one(mut d, x)
+    }
+    return List<T>.new()
+}
+
+pub fn (d: mut Digest)->maybe<T>(item: ?T, one: fn(mut Digest, T) T) ?T {
+    d->flag(item != null)
+    if item != null {
+        one(mut d, item)
+    }
+    return null
+}

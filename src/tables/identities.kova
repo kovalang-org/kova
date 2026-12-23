@@ -1,0 +1,457 @@
+//! The identity of each row of a build's tables: what the row is declared as, or made of. Rows that
+//! come from the installed library have their number there. A row with no identity here spoils each
+//! answer that speaks of it, which costs reuse and nothing else.
+
+import kova_compiler::ast
+import kova_compiler::cells
+import kova_compiler::checked
+import kova_compiler::identity
+import kova_compiler::package
+
+// `modules` rows aside, all are in the order of the tables.
+struct Naming {
+    names: identity::Names,
+    // By file, whatever it holds.
+    packages: List<identity::Identity>,
+}
+
+// A dependency can have the name of the package that uses it, as a program does that has the name
+// of a library it wraps.
+fn package_identity(p: ?package::Package) identity::Identity {
+    if p == null {
+        return identity::Identity.of(identity::Kind.Package, [], "", 0)
+    }
+    return identity::Identity.of(identity::Kind.Package, [], p.name, 1 + u64(p.dep))
+}
+
+// The identity of every row there is now. The types that bodies made are among them, so this comes
+// after the bodies in a build that records.
+pub fn (s: TypeStore).identities(declaring: cells::Declarations, units: []Unit) identity::Names {
+    let types: []TypeRow = s.rows.all(declaring)
+    let functions: []SignatureRow = s.signatures.rows.all(declaring)
+    let packages: package::Packages = s.packages.all(declaring)
+    let modules: []ModuleRow = s.modules.rows.all(declaring)
+    var n = Naming{
+        names: identity::Names{
+            packages: identity::Rows.new(0, 1 + packages.dependencies.len()),
+            files: identity::Rows.new(0, units.len()),
+            modules: identity::Rows.new(0, modules.len()),
+            types: identity::Rows.new(s.frozen_len(), types.len()),
+            functions: identity::Rows.new(s.first_signature(), functions.len()),
+            constants: identity::Rows.new(s.constants.frozen, s.constants.rows.len(declaring)),
+        },
+        packages: List<identity::Identity>.new(),
+    }
+    for i in 0..=packages.dependencies.len() {
+        n.names.packages->put(u32(i), package_identity(packages.get(u32(i))))
+    }
+    for i, u in units {
+        let row: ?u32 = u.src.package
+        let home: identity::Identity
+        if u.src.in_std {
+            home = identity::Identity.of(identity::Kind.Installed, [], "std", 0)
+        } else {
+            home = package_identity(packages.get(row))
+        }
+        n.packages->push(home)
+        // A dependency's path as messages show it says where the dependency is.
+        let path: String = u.src.package_path ?? u.src.name
+        n.names.files->put(u32(i), identity::Identity.of(identity::Kind.File, [home], path, 0))
+    }
+    for i, m in modules {
+        let home: identity::Identity = package_identity(packages.get(m.package))
+        n.names.modules->put(
+            u32(i),
+            identity::Identity.of(identity::Kind.Module, [home], m.path, 0),
+        )
+    }
+    n->declared_types(types)
+    n->functions(types, functions, false)
+    // Those of a type parameter's interfaces: the parameter may be a function's.
+    n->functions(types, functions, true)
+    for i, row in s.constants.rows.all(declaring) {
+        let file: ?identity::Identity = n.file_of(row.access.src)
+        let decl: ?ast::Const = row.decl
+        if file == null || decl == null {
+            continue
+        }
+        match row.access.src {
+            SourceRef.File => {
+                let name: String = decl.name.text(units[usize(row.access.src.index)].src)
+                n.names.constants->put(
+                    s.constants.frozen + u32(i),
+                    identity::Identity.of(identity::Kind.Constant, [file], name, 0),
+                )
+            }
+            _ => {}
+        }
+    }
+    let first: u32 = s.frozen_len()
+    for i in 0..<types.len() {
+        n->made_type(types, first + u32(i))
+    }
+    n.names->drop_doubled()
+    return n.names
+}
+
+fn (n: Naming).file_of(src: SourceRef) ?identity::Identity {
+    match src {
+        SourceRef.File => return n.names.files.get(src.index, identity::Kind.File)
+        SourceRef.Std => {
+            return identity::Identity.of(identity::Kind.Installed, [], "file", u64(src.index))
+        }
+        SourceRef.Object => return null
+    }
+}
+
+fn (n: mut Naming)->declared_types(types: []TypeRow) {
+    let first: u32 = n.names.types.first_row()
+    for i, r in types {
+        let at: u32 = first + u32(i)
+        if r.param {
+            // Shared by all interfaces.
+            if r.name == "Self" {
+                n.names.types->put(at, identity::Identity.of(identity::Kind.SelfType, [], "", 0))
+            }
+            continue
+        }
+        if !r.is_decl(at) || r.pointer || r.array != null || r.func != null || r.c_record != null {
+            continue
+        }
+        let file: ?identity::Identity = n.file_of(r.src)
+        if file == null {
+            continue
+        }
+        let id: identity::Identity = identity::Identity.of(identity::Kind.Type, [file], r.name, 0)
+        n.names.types->put(at, id)
+        n->parameters(id, r.args)
+    }
+}
+
+// Those that have an owner already keep it: a method's list starts with its type's.
+fn (n: mut Naming)->parameters(of: identity::Identity, params: []checked::Type) {
+    for k, t in params {
+        let i: ?u32 = t.named_index()
+        if (
+            i == null
+            || i < n.names.types.first_row()
+            || n.names.types.get(i, identity::Kind.Type) != null
+        ) {
+            continue
+        }
+        n.names.types->put(i, identity::Identity.of(identity::Kind.Parameter, [of], "", u64(k)))
+    }
+}
+
+fn (kind: SignatureKind).number() u64 {
+    match kind {
+        SignatureKind.Declared => return 0
+        SignatureKind.Dispatch => return 1
+        SignatureKind.Constraint => return 2
+        SignatureKind.Required => return 3
+    }
+}
+
+fn (n: mut Naming)->functions(types: []TypeRow, rows: []SignatureRow, constraints: bool) {
+    for i, row in rows {
+        let f: Callee = row.callee
+        if (f.kind == SignatureKind.Constraint) != constraints {
+            continue
+        }
+        let id: ?identity::Identity = n.function(types, row)
+        if id == null {
+            continue
+        }
+        n.names.functions->put(n.names.functions.first_row() + u32(i), id)
+        if !constraints {
+            var params: List<checked::Type> = f.type_params.clone()
+            for scoped in row.scope {
+                params->push(scoped.type)
+            }
+            n->parameters(id, params)
+        }
+    }
+}
+
+fn (n: Naming).function(types: []TypeRow, row: SignatureRow) ?identity::Identity {
+    let f: Callee = row.callee
+    let file: ?identity::Identity = n.file_of(f.access.src)
+    if file == null {
+        return null
+    }
+    var within = List<identity::Identity>.from([file])
+    let owner: ?u32 = f.owner
+    if owner != null {
+        let of: ?identity::Identity = n.names.types.get(owner, identity::Kind.Type)
+        if of == null {
+            return null
+        }
+        within->push(of)
+    }
+    if row.operator != null {
+        // Several have one name, and differ in what they take.
+        for p in f.types.params {
+            let t: ?identity::Identity = n.operand(types, p.type)
+            if t == null {
+                return null
+            }
+            within->push(t)
+        }
+    }
+    let form: u64 = (
+        f.kind.number()
+        | (u64(f.on_value) << 2)
+        | (u64(f.twin) << 3)
+        | (u64(row.written) << 4)
+        | (u64(row.operator != null) << 5)
+    )
+    return identity::Identity.of(identity::Kind.Function, within, f.short, form)
+}
+
+// What an operator is declared for: a generic type without its arguments, as those can be the
+// operator's own parameters, whose identity comes from the operator's.
+fn (n: Naming).operand(types: []TypeRow, t: checked::Type) ?identity::Identity {
+    let i: ?u32 = t.named_index()
+    let first: u32 = n.names.types.first_row()
+    if i == null || i < first {
+        return n.names.type_of(t)
+    }
+    let r: TypeRow = types[usize(i - first)]
+    if r.param {
+        return identity::Identity.of(identity::Kind.Parameter, [], r.name, 0)
+    }
+    return n.names.types.get(r.decl(i), identity::Kind.Type)
+}
+
+// A type made of others, whose identities come first. A declared type stops the walk, so it ends.
+fn (n: mut Naming)->made_type(types: []TypeRow, i: u32) {
+    let first: u32 = n.names.types.first_row()
+    if i < first || n.names.types.get(i, identity::Kind.Type) != null {
+        return
+    }
+    let r: TypeRow = types[usize(i - first)]
+    let header: ?IdentityHeader = r.identity_header
+    if r.c_record != null {
+        if header != null {
+            let id: identity::Identity = identity::Identity.of(
+                identity::Kind.Foreign,
+                [identity::Identity.of(identity::Kind.File, [], header.package, 0)],
+                "${header.name}\n${r.name}",
+                0,
+            )
+            n.names.types->put(i, id)
+        }
+        return
+    }
+    let generic: ?u32 = r.generic
+    if r.param {
+        return
+    }
+    if generic != null && generic != i {
+        n->made_type(types, generic)
+        let decl: ?identity::Identity = n.names.types.get(generic, identity::Kind.Type)
+        if decl == null {
+            return
+        }
+        var within = List<identity::Identity>.from([decl])
+        for t in r.args {
+            n->made_parts(types, t)
+            let arg: ?identity::Identity = n.names.type_of(t)
+            if arg == null {
+                return
+            }
+            within->push(arg)
+        }
+        n.names.types->put(i, identity::Identity.of(identity::Kind.Instance, within, "", 0))
+        return
+    }
+    let id: identity::Identity
+    if r.pointer {
+        id = identity::Identity.of(identity::Kind.Pointer, [], "", 0)
+    } else if r.array != null {
+        id = identity::Identity.of(identity::Kind.Array, [], "", r.array)
+    } else if r.func != null {
+        var modes = ""
+        for m in r.func.modes {
+            modes->append("${m.tag()}")
+        }
+        id = identity::Identity.of(identity::Kind.FunctionType, [], modes, u64(r.func.ret))
+    } else {
+        return
+    }
+    n.names.types->put(i, id)
+    n->parameters(id, r.args)
+}
+
+fn (n: mut Naming)->made_parts(types: []TypeRow, t: checked::Type) {
+    let base: checked::Type = t.base()
+    if base.is_union() {
+        n->made_parts(types, base.union_value())
+        n->made_parts(types, base.union_error())
+        return
+    }
+    let i: ?u32 = base.named_index()
+    if i != null {
+        n->made_type(types, i)
+    }
+}
+
+// What a question about item `of` of a table is about, for every build. Null for an item with no
+// identity, so that who asked isn't stored.
+pub fn (a: Answers).subject(s: TypeStore, question: cells::Question, of: u64) ?identity::Identity {
+    let n: identity::Names = a.digest.known()
+    let w: cells::Declarations = a.declaring
+    let i = u32(of & 0xFFFFFFFF)
+    if of == u64.MAX {
+        return identity::Identity.of(identity::Kind.Nothing, [], "any", 0)
+    }
+    match question {
+        cells::Question.TypeRow,
+        cells::Question.Fields,
+        cells::Question.Variants,
+        cells::Question.Holding,
+        cells::Question.Sharing,
+        cells::Question.Layout,
+        cells::Question.Size,
+        cells::Question.OwnerMethods,
+        cells::Question.Method,
+        cells::Question.ValueFunction,
+        cells::Question.InterfaceFunctions,
+        cells::Question.Alias => return n.types.get(i, identity::Kind.Type)
+        cells::Question.Candidate,
+        cells::Question.AttachedAt,
+        cells::Question.Endless,
+        cells::Question.ExportOf,
+        cells::Question.CalleeName => return n.functions.get(i, identity::Kind.Function)
+        cells::Question.Signature => {
+            return n.functions.get(s.first_signature() + i, identity::Kind.Function)
+        }
+        cells::Question.Attached => {
+            let rows: []Callee = s.signatures.attached.all(w)
+            if usize(i) >= rows.len() {
+                return null
+            }
+            return n.functions.get(rows[usize(i)].slot, identity::Kind.Function)
+        }
+        cells::Question.Operator => {
+            let rows: []DeclaredOperator = s.operators.all(w)
+            if usize(i) >= rows.len() {
+                return null
+            }
+            return n.functions.get(rows[usize(i)].callee.slot, identity::Kind.Function)
+        }
+        cells::Question.Export => {
+            let rows: []Exported = s.exports.roots.all(w)
+            if usize(i) >= rows.len() {
+                return null
+            }
+            return n.functions.get(rows[usize(i)].sig, identity::Kind.Function)
+        }
+        cells::Question.Bound => {
+            let slot: ?identity::Identity = n.functions.get(i, identity::Kind.Function)
+            let receiver = u32(of >> 32)
+            if slot == null || receiver == 0 {
+                return slot
+            }
+            let type: ?identity::Identity = n.types.get(receiver - 1, identity::Kind.Type)
+            if type == null {
+                return null
+            }
+            return identity::Identity.of(identity::Kind.Bound, [slot, type], "", 0)
+        }
+        cells::Question.OperatorsOf => {
+            let left: ?identity::Identity = n.type_of(checked::Type.of_word(of >> 3))
+            if left == null {
+                return null
+            }
+            return identity::Identity.of(identity::Kind.Operators, [left], "", of & 7)
+        }
+        cells::Question.UsedUp => return a.marked.get(i)
+        cells::Question.Constant => {
+            return n.constants.get(s.constants.frozen + i, identity::Kind.Constant)
+        }
+        cells::Question.Module => return n.modules.get(i, identity::Kind.Module)
+        cells::Question.File,
+        cells::Question.Home,
+        cells::Question.Source,
+        cells::Question.Scope => return n.files.get(i, identity::Kind.File)
+        cells::Question.DefaultSite,
+        cells::Question.DefaultRoot,
+        cells::Question.DefaultErred,
+        cells::Question.DefaultCalls,
+        cells::Question.DefaultEnds => return a.fields.get(of)
+        // About the whole table, or about a name in it.
+        cells::Question.TypeNamed,
+        cells::Question.FunctionNamed,
+        cells::Question.ConstantNamed,
+        cells::Question.PairedNamed,
+        cells::Question.ContextMethods,
+        cells::Question.ModulePath,
+        cells::Question.ModuleNames,
+        cells::Question.Erred,
+        cells::Question.Rejected,
+        cells::Question.IoExport,
+        cells::Question.Callee,
+        cells::Question.Packages,
+        cells::Question.FirstSource => {
+            return identity::Identity.of(identity::Kind.Nothing, [], "", 0)
+        }
+        cells::Question.Header => {
+            let shown: String = header_name(a.headers, i)
+            if shown.len() == 0 {
+                return null
+            }
+            return identity::Identity.of(identity::Kind.Foreign, [], shown, 0)
+        }
+        // By an offset in a file, or by the order bodies were checked in.
+        cells::Question.Spelling, cells::Question.Entries, cells::Question.EndlessSites => {
+            return null
+        }
+        // What is asked as code is made is no question of a check.
+        _ => return null
+    }
+}
+
+// The declared types' marks and fields, by the number a question about one has.
+fn (a: mut Answers)->index_fields(s: TypeStore) {
+    let n: identity::Names = a.digest.known()
+    let w: cells::Declarations = a.declaring
+    for k, r in s.rows.all(w) {
+        let at: u32 = n.types.first_row() + u32(k)
+        let of: ?identity::Identity = n.types.get(at, identity::Kind.Type)
+        if of == null || !r.is_decl(at) {
+            continue
+        }
+        let mark: ?ObjectRef = r.used_up
+        if mark != null {
+            a.marked->put(mark.id, of)
+        }
+        let file: u32
+        match r.src {
+            SourceRef.File => file = r.src.index
+            _ => continue
+        }
+        let parts: ?RowParts = r.parts
+        if parts == null {
+            continue
+        }
+        for f in parts.fields.all(w) {
+            let id = identity::Identity.of(identity::Kind.Field, [of], f.name, 0)
+            a.fields->put(f.source_key(file), id)
+        }
+        if parts.variants == null {
+            continue
+        }
+        for v in parts.variants.all(w) {
+            for f in v.fields {
+                let id = identity::Identity.of(
+                    identity::Kind.Field,
+                    [of],
+                    "${v.name.text}.${f.name}",
+                    0,
+                )
+                a.fields->put(f.source_key(file), id)
+            }
+        }
+    }
+}
