@@ -401,13 +401,16 @@ rel_runtime = Path('kova-runtime/libkova-runtime-dev.so' if LINUX else 'kova-run
 runtime = install.parent / rel_runtime
 runtime.parent.mkdir(parents=True)
 subprocess.run(['cp', '--reflink=auto' if LINUX else '-c', kova, install], check=True)
-# A sealed snapshot selects its own runtime and rejects changes at startup.
-# Use its sources in live mode only for the mutable sibling installation.
+# An install's sealed snapshot selects its own runtime, and `kova` refuses to start beside any other, as this
+# one: neither the whole install nor its bytes. So read the sources live here, from the install under test.
 live = {}
 bin_dir = kova.parent
-if 'KOVA_SELFHOST_STD_SNAPSHOT' in env and 'KOVA_SELFHOST_STD_SOURCE' not in env:
-    bin_dir = Path(env['KOVA_SELFHOST_RUNTIME_BIN'])
-    live['KOVA_SELFHOST_STD_SOURCE'] = str(bin_dir / 'kova-runtime/snapshot/lib/std')
+if 'KOVA_SELFHOST_STD_SOURCE' not in env:
+    bin_dir = Path(env.get('KOVA_SELFHOST_RUNTIME_BIN', bin_dir))
+    assets = bin_dir / 'kova-runtime'
+    live['KOVA_SELFHOST_STD_SOURCE'] = str(assets / 'snapshot/lib/std')
+    # Passes are kept only for a known runtime build, which live sources don't name.
+    live['KOVA_SELFHOST_RUNTIME_ID'] = (assets / 'std.inputs').read_bytes()[:32].hex()
 shutil.copyfile(bin_dir / rel_runtime, runtime)
 put('runtime/sequence.test.kova', '''import std
 import std::fs
