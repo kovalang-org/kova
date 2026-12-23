@@ -30,7 +30,10 @@ typedef struct { Slot *slots; uint32_t room; } Rows;
 static _Thread_local OWN_THREAD struct {
     // Who reads now, a number no other reader has, or `NOBODY` while nothing is to be noted.
     uint32_t now, readers;
-    bool on, closed, reading, lost;
+    // The number of the reader at work, while there is one.
+    uint32_t mine;
+    // `declaring`: the declarations are being read, each by a reader of its own.
+    bool on, closed, declaring, reading, lost;
     // The questions by number, and the readers' notes: what the last one asked is from `first` on.
     Question *questions;
     uint32_t known, questions_room;
@@ -45,6 +48,21 @@ static _Noreturn void stop(const char *what) {
     fprintf(stderr, "the compiler's tables: %s\n", what);
     abort();
 }
+
+// Who reads for a declaration, or a part of one. It may do so in several turns, and inside another reader, whose
+// notes go on where they were. Its own go to `owned` when a turn ends.
+typedef struct { uint64_t at; uint32_t part, mine; size_t from; bool outer, lost; } Turn;
+static _Thread_local struct {
+    Turn *turns;
+    uint32_t depth, room;
+} inside;
+// One turn that ended: `count` of `asked`, from where the turn before ends.
+typedef struct { uint64_t at; uint32_t part, count; bool lost; } Ended;
+static _Thread_local struct {
+    uint32_t *asked;
+    Ended *ended;
+    uint32_t count, room, turns, turns_room;
+} owned;
 
 // What became of each unit of code of the image being made: a list for each kind, by number.
 enum { PLANNED = 1, MADE = 2, UNKNOWN = 4, KINDS = 16 };
@@ -73,7 +91,7 @@ static bool asked_for(_Atomic int *known, const char *name) {
 }
 
 static _Atomic int wanted = -1, keeping = -1, units_backwards = -1, plan_backwards = -1,
-                    types_checked = -1;
+                    types_checked = -1, declares = -1;
 
 bool kova_notes_keeping(void) { return asked_for(&keeping, "KOVA_INTERNAL_UNIT_READS"); }
 bool kova_notes_types_checked(void) { return asked_for(&types_checked, "KOVA_INTERNAL_RECORD_TYPES"); }
@@ -85,13 +103,14 @@ bool kova_notes_wanted(void) {
 }
 
 // After each change to what `now` rests on.
-static void settle(void) { notes.now = notes.on && notes.reading ? notes.readers : NOBODY; }
+static void settle(void) { notes.now = notes.on && notes.reading ? notes.mine : NOBODY; }
 
 void kova_notes_record(bool on) {
     if (on && !kova_notes_keeping() && wanted == 0) stop("recording begins after a table was made that notes nothing");
     if (on) wanted = 1;
+    if (inside.depth) stop("recording begins while a declaration is read");
     notes.on = on;
-    notes.closed = notes.reading = notes.lost = false;
+    notes.closed = notes.declaring = notes.reading = notes.lost = false;
     notes.count = notes.first;
     settle();
 }
@@ -102,16 +121,56 @@ void kova_notes_close(bool closed) {
     settle();
 }
 
+void kova_notes_record_declarations(void) {
+    kova_notes_record(true);
+    declares = 1;
+}
+
+void kova_notes_declare(bool declaring) {
+    // A store of answers has none of a declaration, and doesn't pay for the notes.
+    if (!asked_for(&declares, "KOVA_INTERNAL_RECORD_READS")) return;
+    if (declaring) kova_notes_record(true);
+    if (inside.depth) stop("the declarations end while one is read");
+    notes.declaring = declaring;
+}
+
+// Room for twice as many of `size`, at least `least`. False without memory for it.
+static bool grown(void *list, uint32_t *room, uint32_t least, size_t size) {
+    uint64_t to = *room ? (uint64_t)*room * 2 : least;
+    void *made = to < NOBODY ? realloc(*(void **)list, to * size) : NULL;
+    if (!made) return false;
+    *(void **)list = made;
+    *room = (uint32_t)to;
+    return true;
+}
+
 void kova_notes_begin(void) {
     // A thread that read no declarations hasn't begun to record.
     if (!kova_notes_wanted()) return;
     notes.on = true;
     if (notes.reading) stop("a reader begins inside another");
     if (++notes.readers == NOBODY) stop("too many readers");
+    notes.mine = notes.readers;
     notes.reading = true;
     notes.lost = false;
     notes.count = notes.first;
     settle();
+}
+
+bool kova_notes_declaring(void) { return notes.declaring; }
+
+bool kova_notes_begin_for(uint32_t part, uint64_t at) {
+    if (!notes.declaring) return false;
+    if (inside.depth == inside.room && !grown(&inside.turns, &inside.room, 16, sizeof *inside.turns))
+        stop("out of memory");
+    if (++notes.readers == NOBODY) stop("too many readers");
+    inside.turns[inside.depth++] = (Turn){
+        .at = at, .part = part, .mine = notes.mine, .from = notes.count, .outer = notes.reading, .lost = notes.lost};
+    notes.mine = notes.readers;
+    notes.reading = true;
+    notes.lost = false;
+    settle();
+    return true;
 }
 
 static uint8_t *spans_of(uint32_t kind, uint32_t number) {
@@ -184,8 +243,11 @@ bool kova_notes_unit_known(uint32_t kind, uint32_t number) {
     return !failed && (*spans_of(kind, number) & (MADE | UNKNOWN)) == MADE;
 }
 
+static void end_turn(void);
+
 void kova_notes_end(void) {
     if (!notes.on) return;
+    if (inside.depth) return end_turn();
     if (unit.open) {
         *spans_of(unit.kind, unit.number) |=
             (unit.making ? MADE : PLANNED) | (notes.lost ? UNKNOWN : 0);
@@ -218,17 +280,7 @@ void kova_notes_work(void) {
 
 // A read while nothing is to be noted, or none is recorded at all.
 static void __attribute__((noinline)) unread(void) {
-    if (notes.on && notes.closed && !notes.reading) stop("a read with no reader");
-}
-
-// Room for twice as many of `size`, at least `least`. False without memory for it.
-static bool grown(void *list, uint32_t *room, uint32_t least, size_t size) {
-    uint64_t to = *room ? (uint64_t)*room * 2 : least;
-    void *made = to < NOBODY ? realloc(*(void **)list, to * size) : NULL;
-    if (!made) return false;
-    *(void **)list = made;
-    *room = (uint32_t)to;
-    return true;
+    if (notes.on && (notes.closed || notes.declaring) && !notes.reading) stop("a read with no reader");
 }
 
 static uint32_t numbered(uint64_t kind, uint64_t a, uint64_t b) {
@@ -381,6 +433,45 @@ void kova_notes_answered(size_t from) {
     }
 }
 
+static void end_turn(void) {
+    Turn t = inside.turns[--inside.depth];
+    uint32_t count = (uint32_t)(notes.count - t.from);
+    while (owned.count + count > owned.room)
+        if (!grown(&owned.asked, &owned.room, 4096, sizeof *owned.asked)) stop("out of memory");
+    if (owned.turns == owned.turns_room && !grown(&owned.ended, &owned.turns_room, 256, sizeof *owned.ended))
+        stop("out of memory");
+    if (count) memcpy(owned.asked + owned.count, notes.asked + t.from, count * sizeof *owned.asked);
+    owned.count += count;
+    owned.ended[owned.turns++] = (Ended){.at = t.at, .part = t.part, .count = count, .lost = notes.lost};
+    notes.count = t.from;
+    notes.reading = t.outer;
+    notes.lost = t.lost;
+    notes.mine = t.mine;
+    settle();
+    if (!inside.depth) return;
+    // What both asked was marked as the inner one's: the outer one doesn't note it twice. What only those around the
+    // outer one asked stays theirs, so that it notes that when it asks too.
+    for (size_t i = inside.turns[inside.depth - 1].from; i < notes.count; i++) {
+        Question q = notes.questions[notes.asked[i]];
+        Slot *s = slot_of(q.kind, q.a, q.b);
+        if (s) s->last = notes.mine;
+    }
+}
+
+size_t kova_notes_turns(void) { return owned.turns; }
+uint64_t kova_notes_turn_at(size_t i) { return owned.ended[i].at; }
+uint32_t kova_notes_turn_part(size_t i) { return owned.ended[i].part; }
+uint32_t kova_notes_turn_count(size_t i) { return owned.ended[i].count; }
+bool kova_notes_turn_lost(size_t i) { return owned.ended[i].lost; }
+uint32_t kova_notes_turn_asked(size_t i) { return owned.asked[i]; }
+
+bool kova_notes_asker(uint32_t *part, uint64_t *at) {
+    if (!inside.depth) return false;
+    *part = inside.turns[inside.depth - 1].part;
+    *at = inside.turns[inside.depth - 1].at;
+    return true;
+}
+
 size_t kova_notes_count(void) { return notes.count - notes.first; }
 
 uint32_t kova_notes_asked(size_t i) { return notes.asked[notes.first + i]; }
@@ -414,6 +505,9 @@ void kova_notes_forget(void) {
     notes.asked = NULL;
     notes.hashed_used = notes.hashed_room = notes.known = notes.questions_room = 0;
     notes.first = notes.count = notes.asked_room = 0;
+    free(owned.asked);
+    free(owned.ended);
+    memset(&owned, 0, sizeof owned);
 }
 
 bool kova_notes_storable(void) { return !notes.lost; }

@@ -622,8 +622,9 @@ fn resolved_declaration_gap(
     diags: mut diag::DiagnosticList,
 ) ?tables::CheckGap {
     for j, a in at {
+        let head: Head = Head.of(units, a.unit, a.index)
         let gap: ?tables::CheckGap = check_derived_clone(
-            units[a.unit].src,
+            head.src(units),
             store.row(first + u32(j)),
             mut diags,
         )
@@ -632,6 +633,7 @@ fn resolved_declaration_gap(
         }
     }
     if at.len() != 0 {
+        let reader: cells::Reader = cells::Reader.package(cells::PackagePass.Layouts)
         let layouts: tables::Layouts = store.layouts()
         // A cycle the field walk reported reads as empty here, as an array
         // lays out its type argument and not the field the walk cut.
@@ -656,6 +658,7 @@ fn resolved_declaration_gap(
                 }
             }
         }
+        (own reader).end()
     }
     return null
 }
@@ -675,6 +678,7 @@ const FINITE_LAYOUT_FIX: String = "keep the `export struct` finite, with numbers
 
 // Choose advice after forward references have their fields.
 struct ResultField {
+    asker: ?cells::Owner,
     owner: u32,
     file: u32,
     at: u32,
@@ -688,6 +692,7 @@ fn (r: ResultField).diagnose(
     diags: mut diag::DiagnosticList,
 ) {
     let src: diag::Source = units[usize(r.file)].src
+    let reader: cells::Reader = cells::Reader.again(r.asker)
     let name: String = tables::field_type_name(r.result, src, store)
     diags->add(
         src,
@@ -696,6 +701,7 @@ fn (r: ResultField).diagnose(
         "a field can't be ${diag::an(name)}: a value or an error is only the return type of a function or the type of a local",
         r.result_field_fix(src, store),
     )
+    (own reader).end()
 }
 
 fn (r: ResultField).result_field_fix(src: diag::Source, store: tables::TypeStore) String {
@@ -1151,8 +1157,9 @@ fn publish_record_lines(
     inventory: mut CheckInventory,
 ) ?tables::CheckGap!tables::RowError {
     for j, a in at {
+        let head: Head = Head.of(units, a.unit, a.index)
         let u: tables::Unit = units[a.unit]
-        let d: ast::Decl = u.file.decls[a.index]
+        let d: ast::Decl = head.decl(units)
         let i: u32 = first + u32(j)
         let paths: []ast::Path = implements_of(d)
         if paths.len() == 0 && !u.src.in_std {
@@ -1474,15 +1481,18 @@ fn check_package_constants(
     constants: mut Map<usize, tables::Constants>,
     cross_constants: []CrossConstant,
 ) ?tables::CheckGap!tables::RowError {
+    // Each constant has a reader of its own inside this one.
+    let whole: cells::Reader = cells::Reader.package(cells::PackagePass.Constants)
     var dependencies = List<CrossConstant>.from(cross_constants)
     qualified_constant_reads(input.files.all(), scopes, input.types, mut dependencies)
     let order: ConstantOrder = constant_order(units, dependencies)
+    let file_rows: List<u32> = first_constants(units)
     var bindings = FunctionScopes{ .. }
     for k in order.ready {
         let u: tables::Unit = units[k]
         file_context(scopes[k], u, u32(k), mut input)
         bindings->activate(declaring, k, units, functions, mut input.types)
-        var folded: tables::Constants = tables::Constants.of(u.file, u.src)
+        var folded: tables::Constants = tables::Constants.of(u.file, u.src, file_rows[k])
         let reads: ?List<CrossConstant> = order.reads.get(k)
         if reads != null {
             let missing: ?CrossConstant = seed_constants(units, reads, constants, mut folded)
@@ -1533,12 +1543,14 @@ fn check_package_constants(
             mut diags,
             mut inventory,
             mut constants,
+            file_rows,
         )
         if gap != null {
             return gap
         }
     }
     share_body_constants(units, cross_constants, mut constants)
+    (own whole).end()
     return null
 }
 
@@ -1637,7 +1649,12 @@ fn seed_constants(
                         source,
                         local,
                     )
-                    dest.qualified->push(own row)
+                    dest.qualified->push(
+                        tables::QualifiedConstant{
+                            row: own row,
+                            number: source.rows[local].number,
+                        },
+                    )
                 }
                 _ => panic("expected constant declaration")
             }

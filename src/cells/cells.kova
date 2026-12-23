@@ -4,8 +4,10 @@
 //! added later changes its answer. Whole tables, their lengths and every write need
 //! `Declarations`, which a check of a body never holds.
 //!
-//! Each thread has one `Reader` at a time. While reads are recorded, a
-//! read without one stops the compiler once the declarations are closed.
+//! Each thread has one `Reader` at a time. A body has one, and so has each declaration's head,
+//! constant, default and import (`Reader.of`). While reads are recorded, a read without one stops
+//! the compiler, but before the declarations are begun: a check whose answers go to a store records
+//! only what bodies read.
 import std
 import std::mem
 import c
@@ -310,9 +312,196 @@ pub fn Reader.begin() Reader {
 
 #c(never_blocks)
 fn (r: mut Reader)->cleanup() {
-    r.open = false
-    c::kova_notes_end()
+    if r.open {
+        r.open = false
+        c::kova_notes_end()
+    }
 }
+
+// Which part of a declaration asks. A head is checked apart from what follows it.
+pub enum OwnerPart implements std::Equality {
+    Head,
+    // The type that a constant is written with, and its value.
+    ConstantType,
+    Constant,
+    // Of one field.
+    Default,
+    Import,
+    // A pass over all declarations: `PackagePass`.
+    Package,
+}
+
+fn (p: OwnerPart).tag() u32 {
+    match p {
+        OwnerPart.Head => return 0
+        OwnerPart.ConstantType => return 1
+        OwnerPart.Constant => return 2
+        OwnerPart.Default => return 3
+        OwnerPart.Import => return 4
+        OwnerPart.Package => return 5
+    }
+}
+
+const PARTS: [_]OwnerPart = [
+    OwnerPart.Head,
+    OwnerPart.ConstantType,
+    OwnerPart.Constant,
+    OwnerPart.Default,
+    OwnerPart.Import,
+    OwnerPart.Package,
+]
+
+// A pass that looks at all declarations at once. Each part of a declaration that it works on has a
+// reader of its own inside the pass's.
+pub enum PackagePass implements std::Equality {
+    // What each file imports and declares, and which of it is used.
+    Usage,
+    ImportCycles,
+    // The first declaration, which types that nobody declares belong to.
+    Origins,
+    // What each interface extends through others.
+    Links,
+    // The constants that array lengths may name.
+    Lengths,
+    // The fields of instances, once all declarations have theirs.
+    Pending,
+    TypeCycles,
+    Layouts,
+    Exports,
+    // A type parameter's functions, by its constraints.
+    Constraints,
+    CastTargets,
+    // The tables that bodies ask, made of what the heads gave. It says nothing.
+    Tables,
+    // In what order the constants are worked out, and the files they are in.
+    Constants,
+    // The table of their values.
+    Values,
+    // Which fields have one, and what is kept of its value.
+    Defaults,
+}
+
+fn (p: PackagePass).tag() u32 {
+    match p {
+        PackagePass.Usage => return 0
+        PackagePass.ImportCycles => return 1
+        PackagePass.Origins => return 2
+        PackagePass.Links => return 3
+        PackagePass.Lengths => return 4
+        PackagePass.Pending => return 5
+        PackagePass.TypeCycles => return 6
+        PackagePass.Layouts => return 7
+        PackagePass.Exports => return 8
+        PackagePass.Constraints => return 9
+        PackagePass.CastTargets => return 10
+        PackagePass.Tables => return 11
+        PackagePass.Constants => return 12
+        PackagePass.Values => return 13
+        PackagePass.Defaults => return 14
+    }
+}
+
+// Who asks outside of a body: a part of the declaration whose name is at `at` in file `file`, or
+// the pass with the tag `at`.
+pub struct Owner implements std::Equality {
+    pub part: OwnerPart,
+    pub file: u32,
+    pub at: u32,
+}
+
+fn Owner.of(part: u32, at: u64) Owner {
+    return Owner{ part: PARTS[usize(part)], file: u32(at >> 32), at: u32(at & 0xFFFFFFFF) }
+}
+
+// A turn of `owner`, which may have several. It may begin inside another reader, for what is worked
+// out when it is first asked for: that one has asked for the answer and not for what the answer
+// rests on.
+#c(never_blocks)
+pub fn Reader.of(owner: Owner) Reader {
+    let place: u64 = (u64(owner.file) << 32) | u64(owner.at)
+    return Reader{ open: c::kova_notes_begin_for(owner.part.tag(), place) }
+}
+
+#c(never_blocks)
+pub fn Reader.package(pass: PackagePass) Reader {
+    return Reader.of(Owner{ part: OwnerPart.Package, file: 0, at: pass.tag() })
+}
+
+// Whether who reads for a declaration is noted now.
+#c(never_blocks)
+pub fn notes_askers() bool {
+    return c::kova_notes_declaring()
+}
+
+// Another turn of who had one, for what was put off then. Null where that isn't recorded.
+#c(never_blocks)
+pub fn Reader.again(owner: ?Owner) Reader {
+    if owner == null {
+        return Reader{ open: false }
+    }
+    return Reader.of(owner)
+}
+
+// Who has a turn now, if any.
+#c(never_blocks)
+pub fn asker() ?Owner {
+    var part: u32 = 0
+    var at: u64 = 0
+    if !c::kova_notes_asker(mut part, mut at) {
+        return null
+    }
+    return Owner.of(part, at)
+}
+
+// A turn that ended, with the numbers of what was asked in it.
+pub struct Turn {
+    pub owner: Owner,
+    // Whether it read what no question names.
+    pub lost: bool,
+    pub asked: List<u32>,
+}
+
+// The turns since the notes were last forgotten.
+#c(never_blocks)
+pub fn turns() List<Turn> {
+    var out = List<Turn>.new()
+    var from: usize = 0
+    for i in 0..<c::kova_notes_turns() {
+        var asked = List<u32>.new()
+        for _ in 0..<c::kova_notes_turn_count(i) {
+            asked->push(c::kova_notes_turn_asked(from))
+            from += 1
+        }
+        out->push(
+            Turn{
+                owner: Owner.of(c::kova_notes_turn_part(i), c::kova_notes_turn_at(i)),
+                lost: c::kova_notes_turn_lost(i),
+                asked: own asked,
+            },
+        )
+    }
+    return out
+}
+
+// Until it is dropped, the declarations are read, each by who asks for it. Where that is recorded, a
+// read without a reader stops the compiler.
+pub struct Declaring implements std::Cleanup {
+    open: bool,
+}
+
+#c(never_blocks)
+pub fn Declaring.begin() Declaring {
+    c::kova_notes_declare(true)
+    return Declaring{ open: true }
+}
+
+#c(never_blocks)
+fn (d: mut Declaring)->cleanup() {
+    d.open = false
+    c::kova_notes_declare(false)
+}
+
+pub fn (d: own Declaring).end() {}
 
 // A piece of code that is made, or taken from an earlier build, as a whole. Its number means
 // something within one build only.
@@ -481,6 +670,12 @@ pub fn unit_failed() {
 
 // A turn of a loop that ends early drops its reader, which ends it too.
 pub fn (r: own Reader).end() {}
+
+// Records what is read for each declaration too, as `KOVA_INTERNAL_RECORD_READS` does. For a test.
+#c(never_blocks)
+pub fn record_declarations() {
+    c::kova_notes_record_declarations()
+}
 
 // Records what this thread reads from here on. A test calls it before it makes its tables.
 #c(never_blocks)
@@ -718,6 +913,12 @@ pub fn Column<T>.of(asks: Question, items: own List<T>) Column<T> {
 
 pub fn (c: Column<T>).at(i: u32) T in c {
     c.asks.note(u64(i))
+    return c.items[usize(i)]
+}
+
+// As `at`, where this table holds a part of another one: the item is noted by its number there.
+pub fn (c: Column<T>).at_as(i: u32, number: u32) T in c {
+    c.asks.note(u64(number))
     return c.items[usize(i)]
 }
 

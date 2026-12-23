@@ -10,6 +10,23 @@ void kova_notes_record(bool on);
 void kova_notes_close(bool closed);
 void kova_notes_begin(void);
 void kova_notes_end(void);
+// While the declarations are read, a read without a reader stops the compiler, as once they are closed. Only with
+// `KOVA_INTERNAL_RECORD_READS`, or after a test called the second.
+void kova_notes_declare(bool declaring);
+bool kova_notes_declaring(void);
+void kova_notes_record_declarations(void);
+// Begins a turn of who reads for the declaration at `at`, or for a part of it. It may lie inside another reader. False
+// if nothing begins, as the declarations aren't read or aren't recorded. The turns that ended are in a list, each with
+// what it asked, one after another.
+bool kova_notes_begin_for(uint32_t part, uint64_t at);
+size_t kova_notes_turns(void);
+uint64_t kova_notes_turn_at(size_t i);
+uint32_t kova_notes_turn_part(size_t i);
+uint32_t kova_notes_turn_count(size_t i);
+bool kova_notes_turn_lost(size_t i);
+uint32_t kova_notes_turn_asked(size_t i);
+// Who has the turn now. False if nobody has.
+bool kova_notes_asker(uint32_t *part, uint64_t *at);
 // Drops what was noted since the count was `from`: it belongs to an answer noted before that.
 void kova_notes_answered(size_t from);
 // Before the first unit of an image: what became of the units of the one before is forgotten.
