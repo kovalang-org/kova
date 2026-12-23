@@ -109,7 +109,7 @@ sources = ["vendor/fold.c"]
 - `public` lists the modules below the root that other packages may import; the root module is always public.
 - A `.kova` file beside `kova.toml` is `package-layout`: code lives in `src/`.
 - `fn main` in the root module makes the package a program. Without it the package is a library, and also a C library if a public module has an `export fn` (`kova doc cli#build-outputs`).
-- Each `cmd/<name>/` is a separate program with its own `fn main` and tests. Its name follows the module naming rules and can't be the package's name. Put the program's files directly in its directory; only `testdata/` may be a subdirectory.
+- Each `cmd/<name>/` is a separate program with its own `fn main` and tests. Its name follows the module naming rules. It may be the package's name, so a library and its command share one name, if the root module has no `fn main`: with one, both would build the same executable (`program-name`). Put the program's files directly in its directory; only `testdata/` may be a subdirectory.
 - For example, `cmd/example/` can import `shop` and `shop::money` when `money` is in `public`. It sees only their `pub` names, just as a dependent package does. It also sees `std`, the package's `[deps]` and the package's `c.h` through `import c`.
 
 ## Dependencies

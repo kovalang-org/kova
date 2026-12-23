@@ -49,6 +49,13 @@ assert not (empty / '.gitignore').exists()
 # The getting-started commands use a new directory.
 assert invoke('init', 'hello') == ('initialized package hello\n', '')
 assert invoke('run', cwd=work / 'hello') == ('Hello, Kova!\n', '')
+# A program `cmd/<name>/` already has the name a starter `main` would build.
+(work / 'tool/cmd/tool').mkdir(parents=True)
+(work / 'tool/cmd/tool/main.kova').write_text('fn main() {}\n')
+assert invoke('init', 'tool') == ('initialized package tool\n', '')
+initialized(work / 'tool', 'tool', 'main.test.kova')
+tests_pass(work / 'tool')
+assert invoke('build', cwd=work / 'tool')[0] == 'kova-out/dev/tool\n'
 tests_pass(work / 'hello')
 
 assert invoke('init', 'projects/http-proxy/') == ('initialized package http_proxy\n', '')

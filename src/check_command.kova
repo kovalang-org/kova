@@ -772,6 +772,11 @@ fn (input: CheckInput).attempt(
     }
     var parse_count: usize = reports.items.len()
     check_program_mains(units, mut reports)
+    let clash: !std::IoError = input.check_root_main(units, mut reports, io)
+    if clash.error != null {
+        assets.prefix = own installed
+        return CheckAttempt.ReadFailed{ cause: clash.error }
+    }
     for d in input.selection {
         reports.items->push(d.clone())
     }
@@ -1368,23 +1373,8 @@ fn check_program_mains(units: []tables::Unit, reports: mut diag::DiagnosticList)
         if !programs.contains(cmd) {
             programs->push(cmd.clone())
         }
-        if program_mains.contains(cmd) {
-            continue
-        }
-        if diagnosed(reports.items, unit.src.name) {
+        if main_at(unit) != null || diagnosed(reports.items, unit.src.name) {
             program_mains->add(cmd.clone())
-        }
-        for decl in unit.file.decls {
-            match decl {
-                ast::Decl.Func => {
-                    let f: ast::Fn = decl.value
-                    if f.owner == null && f.local == null && f.name.text(unit.src) == "main" {
-                        program_mains->add(cmd.clone())
-                        break
-                    }
-                }
-                _ => {}
-            }
         }
     }
     for cmd in programs {
@@ -1393,6 +1383,55 @@ fn check_program_mains(units: []tables::Unit, reports: mut diag::DiagnosticList)
             reports.items[reports.items.len() - 1].external_line = cmd.clone()
         }
     }
+}
+
+// A `main` in the root module and the program `cmd/<name>/` of the package's own
+// name would build one file.
+fn (input: CheckInput).check_root_main(
+    units: []tables::Unit,
+    reports: mut diag::DiagnosticList,
+    io: std::Io,
+) !std::IoError {
+    let built: ?package::Package = input.local.package
+    if built == null {
+        return
+    }
+    let cmd = "cmd/${built.name}"
+    for unit in units {
+        if !unit.src.root || target::is_test(unit.src.name) {
+            continue
+        }
+        let at: ?u32 = main_at(unit)
+        if at == null {
+            continue
+        }
+        if try fs::stat(package::join(input.dir, cmd), io) != null {
+            reports->add(
+                unit.src,
+                at,
+                "program-name",
+                "this `main` and the program in `${cmd}/` would both build `${built.name}`",
+                "remove this `main`, which leaves the package a library with the program `${cmd}/`, or rename the directory `${cmd}/`",
+            )
+        }
+        return
+    }
+}
+
+// Where the file declares the function `main`.
+fn main_at(unit: tables::Unit) ?u32 {
+    for decl in unit.file.decls {
+        match decl {
+            ast::Decl.Func => {
+                let f: ast::Fn = decl.value
+                if f.owner == null && f.local == null && f.name.text(unit.src) == "main" {
+                    return f.name.start
+                }
+            }
+            _ => {}
+        }
+    }
+    return null
 }
 
 fn diagnosed(items: []diag::Diagnostic, file: String) bool {

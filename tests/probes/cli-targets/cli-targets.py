@@ -337,6 +337,57 @@ assert invoke('test', '--list', 'src/cache/cache.test.kova', cwd=app) == (
     'src/cache/cache.test.kova: an unselected C import\n'
     'src/cache/cache.test.kova: unselected invalid syntax\n', '')
 
+# A library and its command share one name; a C library's files don't take it.
+twin = manifest('twin', 'twin')
+put('twin/src/twin.kova', 'pub fn answer() u8 {\n    return 42\n}\n')
+put('twin/src/twin.test.kova', 'test "the library test" {}\n')
+put('twin/cmd/twin/main.kova', 'import twin\n\nfn main() u8 {\n    return twin::answer()\n}\n')
+put('twin/cmd/twin/main.test.kova', 'test "the command test" {}\n')
+assert 'cmd/twin/' in invoke('run', cwd=twin, code=1)[1]
+assert invoke('run', 'cmd/twin', cwd=twin, code=42) == ('', '')
+assert invoke('build', 'cmd/twin', cwd=twin) == ('kova-out/dev/twin\n', '')
+for _ in range(2):  # the second build may reuse the first
+    assert invoke('build', cwd=twin) == ('kova-out/dev/twin\n', '')
+assert invoke('build', '--release', '--out-dir=out', cwd=twin) == ('out/twin\n', '')
+assert subprocess.run([twin / 'out/twin'], timeout=10).returncode == 42
+assert '2 tests: 2 passed' in invoke('test', cwd=twin)[0]
+assert '1 of 1 tests (cmd/twin): 1 passed' in invoke('test', 'cmd/twin', cwd=twin)[0]
+user = put('twin_user/kova.toml', 'name = "twin_user"\nversion = "0.1.0"\n\n[deps]\ntwin = { path = "../twin" }\n').parent
+put('twin_user/src/main.kova', 'import twin\n\nfn main() u8 {\n    return twin::answer()\n}\n')
+assert invoke('run', cwd=user, code=42) == ('', '')
+shared = 'dylib' if sys.platform == 'darwin' else 'so'
+put('twin/src/twin.kova', 'export fn twin_answer() u8 {\n    return 42\n}\n\npub fn answer() u8 {\n    return twin_answer()\n}\n')
+for mode, flags in [('dev', ()), ('release', ('--release',))]:
+    assert invoke('build', *flags, cwd=twin) == (
+        ''.join(f'kova-out/{mode}/{name}\n' for name in ('libtwin.a', f'libtwin.{shared}', 'twin.h', 'twin')), '')
+    assert subprocess.run([twin / f'kova-out/{mode}/twin'], timeout=10).returncode == 42
+assert invoke('run', cwd=user, code=42) == ('', '')
+# A root `main` would build the same file. It is an error wherever the root module is read, as by
+# the command that imports it; a target that doesn't read it is not refused.
+assert invoke('build', 'cmd/twin', cwd=twin)[0] == 'kova-out/dev/twin\n'
+put('twin/src/main.kova', 'fn main() {}\n')
+put('twin/src/part/part.kova', 'pub fn part() {}\n')
+put('twin/cmd/other/main.kova', 'fn main() {}\n')
+for args in [('check',), ('build',), ('run',), ('test',), ('check', 'src'), ('build', 'src/part'), ('run', 'src/part'),
+             ('check', 'cmd/twin'), ('build', 'cmd/twin'), ('run', 'cmd/twin'), ('test', 'cmd/twin'), ('build', 'cmd')]:
+    shown = ''.join(invoke(*args, cwd=twin, code=1))
+    assert 'src/main.kova:1:4: error[program-name]' in shown and '`cmd/twin/`' in shown, (args, shown)
+assert invoke('run', 'cmd/other', cwd=twin) == ('', '')
+assert invoke('check', '--release', 'cmd/other', cwd=twin) == ('', '')
+assert invoke('check', '--release', 'src/part', cwd=twin) == ('', '')
+# The root gains and loses its `main` between builds of the same outputs.
+(twin / 'src/main.kova').unlink()
+assert invoke('run', 'cmd/twin', cwd=twin, code=42) == ('', '')
+assert invoke('build', 'cmd/twin', cwd=twin)[0] == 'kova-out/dev/twin\n'
+(twin / 'cmd').rename(twin / 'aside')
+put('twin/src/main.kova', 'fn main() u8 {\n    return 7\n}\n')
+for _ in range(2):
+    assert invoke('build', cwd=twin)[0] == 'kova-out/dev/twin\n'
+    assert subprocess.run([twin / 'kova-out/dev/twin'], timeout=10).returncode == 7
+(twin / 'aside').rename(twin / 'cmd')
+for args in [('build',), ('build', 'src'), ('run',), ('check',), ('build', '--release'), ('build', '--sanitize')]:
+    assert 'error[program-name]' in ''.join(invoke(*args, cwd=twin, code=1)), args
+
 # Defer layout errors until the target and its imports are known. The valid sibling
 # shares a path prefix with another module, but it does not reach that module.
 layout = manifest('layout', 'layout')

@@ -45,7 +45,7 @@ kova version                         print the version and commit of the compile
 
 `kova init http-proxy` creates the directory if missing and prints the package name `http_proxy`. With no directory it uses the working directory. Use `--name=NAME` to choose a different lowercase `snake_case` name, not a keyword or a reserved module name. It refuses a directory that already contains `kova.toml` or `src/`, or is inside `testdata/`.
 
-`init` writes `kova.toml` and moves loose `.kova` files into `src/`, listing the moves. Source files must be regular files with valid names; a symlink or a name that needs fixing stops `init` before any move. If initialization fails after a move, `init` tries to put all moved files back without overwriting anything. If it can't, it tells you where the files remain. With no loose sources it creates a hello program and a passing test. It leaves `c.h` and `.gitignore` alone. See `kova doc modules#packages` for the layout.
+`init` writes `kova.toml` and moves loose `.kova` files into `src/`, listing the moves. Source files must be regular files with valid names; a symlink or a name that needs fixing stops `init` before any move. If initialization fails after a move, `init` tries to put all moved files back without overwriting anything. If it can't, it tells you where the files remain. With no loose sources it creates a hello program and a passing test, or only the test if `cmd/<name>/` already holds a program of the package's name. It leaves `c.h` and `.gitignore` alone. See `kova doc modules#packages` for the layout.
 
 ## Add
 
@@ -137,7 +137,7 @@ Outputs are named after `name` in `kova.toml` (or the standalone file name witho
 
 - **Program** (root module has `fn main`): the executable `<name>`.
 - **C library** (no `main`, and a non-test `export fn` in a public module): `lib<name>.a`, `lib<name>.so` (`lib<name>.dylib` on macOS) and `<name>.h`. The header declares the exports and the types they name; its first lines give the link flags, as `// Link lib<name>.a with -lm, or lib<name>.so.` See `kova doc c-abi#exports`.
-- **Program in `cmd/<name>/`**: the executable `<name>`, beside the package's own outputs.
+- **Program in `cmd/<name>/`**: the executable `<name>`, beside the package's own outputs. `<name>` may be the package's name if the root module has no `fn main`.
 - **Kova-only library with no programs**: `kova build` checks it and exits 0 without writing outputs. Use it through `[deps]` in another package.
 
 Kova prepares all outputs before publishing them under a lock on the destination directory. Concurrent builds publish one at a time. Use a separate output directory if you need to keep the result of a particular build. Standard output lists just the written paths, one per line, relative to your working directory. Output paths can't contain newlines. Diagnostics and source rewrite notices go to standard error. When building one program, use `bin=$(kova build --release cmd/migrate)` and run `"$bin"` if the build succeeds. From a package's parent, `kova build app` writes `app/kova-out/dev/app` when the package and its folder are both named `app`.
