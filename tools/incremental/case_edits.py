@@ -139,6 +139,16 @@ def of_function(d, rng):
         yield 'a line less', head + ''.join(lines[:i] + lines[i + 1:])
         yield 'an unknown name', head + ''.join(lines[:i] + ['    mx_unknown(1)\n'] + lines[i:])
         yield 'a body that only stops', head + '    panic("mx")\n}\n'
+        words = list(re.finditer(r'(?<=[(, ])(own|mut) (?=[a-z])', body))
+        if words:
+            yield 'a word less at a value', head + sub(body, rng.choice(words), '')
+        plain = list(re.finditer(r'(?<=[(, ])(?=[a-z_]\w*[,)])', body))
+        if plain:
+            yield 'a word more at a value', head + sub(body, rng.choice(plain), rng.choice(('own ', 'mut ')))
+        calls = list(re.finditer(r'(?<=\w)(->|\.)(?=[a-z_]\w*\()', body))
+        if calls:
+            m = rng.choice(calls)
+            yield 'the other arrow at a call', head + sub(body, m, '.' if m[1] == '->' else '->')
         yield 'a value unused', head + ''.join(lines[:i] + ['    let mx_n: u32 = 1\n'] + lines[i:])
 
 
@@ -208,6 +218,24 @@ def of_any(d, rng, found):
             yield 'an enum instead', f'{"pub " * d.pub}enum {name} {{\n    One,\n    Two,\n}}\n'
     for mark in re.finditer(r'^( *)#\w+(\(.*\))?\n', text, re.M):
         yield 'a mark less', sub(text, mark, '')
+    marks = ('never_blocks', 'blocks', 'thread_bound')
+    if m := re.search(r'^#c\((\w+)\)', text, re.M):
+        yield 'another C mark', sub(text, m, rng.choice([mark for mark in marks if mark != m[1]]), 1)
+    elif d.kind in ('fn', 'test'):
+        yield 'a C mark', f'#c({rng.choice(marks)})\n' + text
+    if d.kind in ('struct', 'enum', 'interface') and header.rstrip().endswith('{'):
+        word = 'extends' if d.kind == 'interface' else 'implements'
+        others = [e.name for e in found if e.kind == 'interface' and e.name and e.name != d.name] + list(CONSTRAINTS)
+        if m := re.search(rf' {word} ([^{{]+?)(?= if | \{{)', header):
+            names = m[1].split(', ')
+            i = rng.randrange(len(names))
+            left = names[:i] + names[i + 1:]
+            yield f'one less that it {word}', text.replace(header, sub(header, m, f' {word} {", ".join(left)}' if left else ''), 1)
+            yield f'another that it {word}', text.replace(header, sub(header, m, ', '.join(left + [rng.choice(others)]), 1), 1)
+        else:
+            yield f'it {word} one', text.replace(header, header.rstrip()[:-1] + f'{word} {rng.choice(others)} {{\n', 1)
+        if m := re.search(r' if .*?: ([^{&]+?)(?= && | & | \{)', header):
+            yield 'another condition', text.replace(header, sub(header, m, rng.choice(CONSTRAINTS), 1), 1)
     if d.kind == 'const':
         if m := re.search(r': ([^=]+) = (.*)$', header.rstrip('\n')):
             yield 'another value', text.replace(header, sub(header, m, rng.choice(('0', '1', '255', '256', '70000', '-1', '"m"', 'true', '1.5')), 2), 1)
@@ -271,28 +299,81 @@ def edits(files, rng):
     return out
 
 
+def everywhere(files, rng):
+    """Edits of the whole program after which it may well be right, as (what, {path: text}): a check then leaves an index."""
+    out, sources = [], {path: text for path, text in files.items() if path.endswith('.kova')}
+    every = [d for path, text in sources.items() for d in mutate.scan(path, text)[1]]
+
+    def put(what, change):
+        changed = {path: new for path, text in sources.items() if (new := change(text)) != text}
+        if changed:
+            out.append((what, changed))
+    names = sorted({d.name for d in every if re.fullmatch(r'\w{2,}', d.name or '') and d.name not in ('main', 'new')})
+    if names:
+        name = rng.choice(names)
+        new = name + ('_mx' if name[0].islower() else '_MX' if name.isupper() else 'mx')
+        put(f'every {name}: another name', lambda text: mutate.word_sub(text, name, new))
+    fields = sorted({m[2] for text in sources.values() for m in FIELD.finditer(text)})
+    if fields:
+        field = rng.choice(fields)
+        put(f'every {field}: another name', lambda text: mutate.word_sub(text, field, field + '_mx'))
+    kinds = sorted({kind for text in sources.values() for kind in re.findall(r'\b(?:u8|u32|u64|i32|i64|usize|f64|String)\b', text)})
+    if kinds:
+        one, other = rng.choice(kinds), rng.choice(('u16', 'u32', 'u64', 'i64', 'usize', 'f32', 'String'))
+        put(f'every {one}: another type, {other}', lambda text: mutate.word_sub(text, one, other))
+    # Another module of the same last name, which one file or all of them import.
+    paths = sorted({m[1] for text in sources.values() for m in IMPORT.finditer(text) if '::' in m[1] and not m[1].startswith('std::')})
+    for path in paths[:3]:
+        package, _, rest = path.partition('::')
+        folder = 'src/' + rest.replace('::', '/')
+        inside = {at: text for at, text in sources.items() if at.rpartition('/')[0] == folder and not at.endswith('.test.kova')}
+        if not inside:
+            continue
+        twin = {at.replace('src/', 'src/mx/', 1): mutate.word_sub(text, 'u32', 'u64') if rng.random() < 0.5 else text for at, text in inside.items()}
+        users = [at for at, text in sources.items() if f'import {path}\n' in text]
+        some = users if rng.random() < 0.5 else [rng.choice(users)]
+        turned = {at: sources[at].replace(f'import {path}\n', f'import {package}::mx::{rest}\n') for at in some}
+        out.append((f'{path}: a second of its name', twin))
+        out.append((f'{path}: a second of its name, imported by {len(some)}', twin | turned))
+    return out
+
+
 def chains(files, rng, count):
-    """`count` programs in turn, as (what, files), each one or two edits from `files` or from the one before."""
+    """`count` programs in turn, as (what, files), each some edits from `files` or from the one before."""
     singles = edits(files, rng)
     if not singles:
         return
-    now, said = dict(files), []
+    now, said, made = dict(files), [], []
     for i in range(count):
         if i % 6 == 5:
-            now, said = dict(files), []
+            now, said, made = dict(files), [], []
             yield 'all as it was', now
             continue
-        if i % 3 == 0:
-            now, said = dict(files), []
+        if i % 6 == 0 or (i % 6 == 3 and rng.random() < 0.5):
+            now, said, made = dict(files), [], []
+        # What an earlier edit hid comes back once that one is undone and the later ones stay.
+        alone = [k for k, (_, change) in enumerate(made) if not any(set(change) & set(later) for _, later in made[k + 1:])]
+        if alone and len(made) > 1 and rng.random() < 0.4:
+            what, change = made.pop(alone[0])
+            before = {path: next((c[path] for _, c in reversed(made[:alone[0]]) if path in c), files.get(path)) for path in change}
+            now = now | before
+            said = said + [f'undone: {what}']
+            yield ' and '.join(said), {path: text for path, text in now.items() if text is not None}
+            continue
         for _ in range(rng.choice((1, 1, 1, 2, 3))):
-            of = [one for one in (singles if not said else edits({p: t for p, t in now.items() if t is not None}, rng))]
-            if not of:
-                break
-            # A declaration that many others follow has more edits than one that none does.
-            groups = {}
-            for what, change in of:
-                groups.setdefault(what.rpartition(': ')[2].split(' to ')[0].split(' in ')[0], []).append((what, change))
-            what, change = rng.choice(groups[rng.choice(sorted(groups))])
+            left = {path: text for path, text in now.items() if text is not None}
+            if rng.random() < 0.25 and (whole := everywhere(left, rng)):
+                what, change = rng.choice(whole)
+            else:
+                of = singles if not said else edits(left, rng)
+                if not of:
+                    break
+                # A declaration that many others follow has more edits than one that none does.
+                groups = {}
+                for one, change in of:
+                    groups.setdefault(one.rpartition(': ')[2].split(' to ')[0].split(' in ')[0], []).append((one, change))
+                what, change = rng.choice(groups[rng.choice(sorted(groups))])
             now = now | change
             said = said + [what]
+            made.append((what, change))
         yield ' and '.join(said), {path: text for path, text in now.items() if text is not None}
