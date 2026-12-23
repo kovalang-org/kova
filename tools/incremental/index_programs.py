@@ -882,6 +882,10 @@ def hidden():
                 '    var n: u32 = 0\n    for let x = ch.receiver.receive(cpu) {\n        n += x\n        h->touch(x)\n    }\n    return n\n}\n')
     other = ('it sends another type', [('Sender<u8>', 'Sender<u32>'), ('Channel<u8>', 'Channel<u32>')], 'receive-holds-sender')
     yield trap('hidden sender', receives, sender, other, more={'src/holder.kova': holder})
+    # What the type is to who holds it stays the same, and nobody but the function has the name.
+    yield trap('a function of a type in another file', 'fn (i: Item).size() u32 {\n    return i.n\n}\n', 'struct Item {\n    pub n: u32,\n    pub all: List<u32>,\n    pub label: String,\n}\n',
+               ('a field gets its name', [('pub all: List<u32>,\n', 'pub all: List<u32>,\n    pub size: List<u32>,\n')], 'field-function'),
+               ('another field gets it', [('pub label', 'pub size')], 'field-function'), more={'src/third.kova': 'fn (i: mut Item)->touch() {\n    i.n = 2\n}\n'})
     # `Self` is a word that no rule looks for as a name.
     yield trap('a type with a reserved word for its name', 'interface Sized {\n    fn (x: Self).size() u32\n}\n', 'struct Item {\n    n: u32,\n}\n',
                ('it is `Self`', [('pub struct Item', 'struct Self')], 'reserved-word'))
