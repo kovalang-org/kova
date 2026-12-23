@@ -202,16 +202,24 @@ fn header_path(p: package::Package, dir: String, io: std::Io) String {
 
 // What reading them looked at, for `headers_same`: each file with the digest of its bytes, and each
 // place where one was looked for and there was none, so that a new one that would now be found
-// first is seen too. Null if the reads weren't observed.
-pub fn (read: Headers).looked_at() ?List<u8> {
+// first is seen too. `reader` read them for `t`. Null if the reads weren't observed.
+pub fn (read: Headers).looked_at(
+    reader: c_build::Reader,
+    t: c_table::Target,
+    io: std::Io,
+) ?List<u8> {
     var out = List<u8>.new()
+    var around: ?[32]u8 = null
     for h in read.headers {
-        let t: ?c_table::Table = h.table
-        if t == null {
+        let table: ?c_table::Table = h.table
+        if table == null {
             continue
         }
-        let receipt: ?c_table::Receipt = t.receipt()
-        if receipt == null || receipt.trace == null {
+        if around == null {
+            around = reader.surroundings(t, io)
+        }
+        let receipt: ?c_table::Receipt = table.receipt()
+        if around == null || receipt == null || receipt.trace == null {
             return null
         }
         var places: List<c_table::Observation> = receipt.trace.observations.clone()
@@ -223,7 +231,7 @@ pub fn (read: Headers).looked_at() ?List<u8> {
                 o.source.ctime = c_table::Timestamp{ low: 0, high: 0 }
             }
         }
-        let seen: List<u8> = c_build::encode_manifest([32]u8.filled(0), t.wire_bytes(), places)
+        let seen: List<u8> = c_build::encode_manifest(around, table.wire_bytes(), places)
         out->append(u32.to_little_endian(h.dep ?? u32.MAX))
         out->append(u32.to_little_endian(u32(seen.len())))
         out->append(own seen)
@@ -231,9 +239,21 @@ pub fn (read: Headers).looked_at() ?List<u8> {
     return out
 }
 
-// Whether each package's `c.h` would still be read from the same files, whichever checkout those
-// that `packages` names are in. `dir` is the directory of the package being checked.
-pub fn headers_same(looked_at: []u8, dir: String, packages: package::Packages, io: std::Io) bool {
+// Whether `reader` would still read each package's `c.h` for `t` from the same files and in the same
+// way, whichever checkout those that `packages` names are in. `dir` is the directory of the package
+// being checked.
+pub fn headers_same(
+    looked_at: []u8,
+    reader: c_build::Reader,
+    t: c_table::Target,
+    dir: String,
+    packages: package::Packages,
+    io: std::Io,
+) bool {
+    if looked_at.len() == 0 {
+        return true
+    }
+    let around: ?[32]u8 = reader.surroundings(t, io)
     var at: usize = 0
     for at < looked_at.len() {
         let row: u32 = u32.from_little_endian(looked_at[at..<(at + 4)])
@@ -249,7 +269,7 @@ pub fn headers_same(looked_at: []u8, dir: String, packages: package::Packages, i
             List<u8>.from(looked_at[at..<(at + size)]),
         )
         at += size
-        if p == null || seen == null {
+        if p == null || seen == null || around == null || seen.table_key != around {
             return false
         }
         let root: String = path::dirname(header_path(p, dir, io)).clone()
