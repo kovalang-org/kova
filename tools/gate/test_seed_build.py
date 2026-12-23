@@ -294,6 +294,7 @@ class NativeBuild(unittest.TestCase):
             self.assertEqual(env, verify_switch.runtime(self.root, self.root / 'mac/target'))
             self.assertEqual(verify_switch.threaded_digest(binary), seed.digest(binary.with_name('kova-threads')))
             self.assertIn(f'manifest={self.pin} A=', (self.root / 'mac/builder.txt').read_text())
+            self.assertIn(f'sha256={seed.digest(binary)} source=source', (self.root / 'mac/compiler.txt').read_text())
             final = 'C'
             with self.assertRaisesRegex(ValueError, 'fixpoint mismatch'):
                 self.request('drift', 'hosted', cross=True)

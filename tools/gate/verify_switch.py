@@ -356,6 +356,7 @@ def mac_bootstrap(root, out, source, *, kits, threaded=False):
         fixture = build('threads', binary, 'kova_threads').rename(binary.with_name('kova-threads'))
         bind_driver(fixture, assets, 'driver-threads')
     binary.with_name('kova-runtime').symlink_to(os.path.relpath(assets, binary.parent))
+    (out / 'compiler.txt').write_text(f'compiler: {binary} sha256={digest(binary)} source={source}\n')
     seed.verify(builder, pin)
     require(sources == seed_build.compiler_sources(out / 'compiler') == seed_build.compiler_sources(root)
             and inputs == std_inputs(root), 'sources changed during bootstrap')
