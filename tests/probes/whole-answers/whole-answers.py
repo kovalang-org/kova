@@ -33,10 +33,17 @@ LEFT_OUT = {
     'Variant.col', 'Record.line', 'Record.col',
     # An empty stand-in for a part the caller has digested.
     'Condition.part',
+    # In the key of the file that keeps a record: the target and the library. A program without a manifest has none.
+    'Request.build_for', 'Request.std_modules', 'Request.std_headers', 'Request.std_link', 'Request.library',
+    # The order in which bodies are checked, after the tables are made.
+    'Request.backwards',
 }
 
 # Empty ones, which stand for a part that was digested or left out where they are given.
-STAND_INS = {('ObjectRef', 'id: 0'), ('ExprRef', 'index: 0'), ('Run', '..')}
+STAND_INS = {('ObjectRef', 'id: 0'), ('ExprRef', 'index: 0'), ('Run', '..'),
+             # A request names no row.
+             *(('Names', f'{rows}: identity::Rows.new(0, 0)')
+               for rows in ('packages', 'files', 'modules', 'types', 'functions', 'constants'))}
 
 
 def literals(text):
