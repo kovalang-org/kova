@@ -88,8 +88,17 @@ def main():
     cells = (ROOT / 'src/cells/cells.kova').read_text()
     named = re.search(r'pub enum Question [^{]*{(.*?)\n}', cells, re.S)[1]
     listed = re.search(r'pub const QUESTIONS: [^=]*= \[(.*?)\n\]', cells, re.S)[1]
-    unlisted = set(re.findall(r'^    (\w+),', named, re.M)) - set(re.findall(r'Question\.(\w+)', listed))
+    asked, code, _ = named.partition('// From here on, what is asked as code is made.')
+    assert code, 'cells.kova no longer says where the questions of a check end'
+    listed = set(re.findall(r'Question\.(\w+)', listed))
+    unlisted = set(re.findall(r'^    (\w+),', asked, re.M)) - listed
     wrong += [f'cells.kova: add Question.{q} to QUESTIONS, at the place of its tag' for q in sorted(unlisted)]
+    # The compiler doesn't ask for these, as each has an arm for all the questions of code.
+    for name, fn in [('questions', '->tell'), ('questions', '.numbers'), ('identities', '.subject')]:
+        text = (ROOT / f'src/tables/{name}.kova').read_text()
+        body = re.search(rf'\n(?:pub )?fn \(a: (?:mut )?Answers\){re.escape(fn)}\(.*?\n}}', text, re.S)[0]
+        wrong += [f'{name}.kova: give Question.{q} an arm in Answers{fn}, or no check that asks it is left out'
+                  for q in sorted(listed - set(re.findall(r'Question\.(\w+)', body)))]
     if wrong:
         sys.exit('whole-answers:\n' + '\n'.join(wrong))
     print(f'whole-answers: {len(files)} files, {len(used)} fields left out')
