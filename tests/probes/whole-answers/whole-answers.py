@@ -9,8 +9,10 @@ ROOT = Path(__file__).resolve().parents[3]
 
 # What an answer says nothing of, and why that is right.
 LEFT_OUT = {
-    # Questions of their own.
+    # Given by whoever asks for the row, as `parts_answer`; a question of its own.
     'TypeRow.parts', 'IdentityHeader.table',
+    # They follow from what is said of the type and of those it holds; for a pass after the bodies.
+    'RowParts.held', 'RowParts.thread', 'RowParts.seen',
     # Digested on a line before: the item is a number of this build, or one the digest takes otherwise.
     'Callee.kind', 'ConstantRow.value', 'SingleTypeParam.parameter', 'SingleTypeParam.argument',
     'SignatureRow.owner_type_params', 'Array.first', 'Array.count', 'Wrapped.operand', 'Variant.first',
