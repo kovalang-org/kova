@@ -17,6 +17,8 @@ pub struct OperatorParam {
     pub std_ifaces: u8 = 0,
     pub interfaces: List<u32> = List<u32>.new(),
     pub is_error: bool = false,
+    // Its bounds take the declarations' own reader (constrain_operand), for an
+    // interface of another module or a name that is none.
     pub unresolved: bool = false,
     start: u32 = 0,
     written: List<Path> = List<Path>.new(),
@@ -192,6 +194,27 @@ fn (types: TypeStore).constrain_operator(
     p: mut OperatorParam,
     diags: mut diag::DiagnosticList,
 ) !RowError {
+    for path in p.written {
+        let bound: String = path.text
+        if (
+            numeric_constraint(bound) != 0
+            || compiler_interface_bound(bound) != 0
+            || ["std::Error", "std::Copy", "std::Format", "std::Cleanup"].contains(bound)
+        ) {
+            continue
+        }
+        let iface: ?u32 = try names.type_index(types.installed(), modules, src, scope, bound)
+        if iface == null {
+            p.unresolved = bound != "Copy"
+        } else {
+            p.unresolved = (
+                !types.holds(iface) || types.row(iface).iface == null || path.segments != 1
+            )
+        }
+        if p.unresolved {
+            return
+        }
+    }
     var first: ?usize = null
     var hash: ?u32 = null
     for k in 0..<p.written.len() {
@@ -253,25 +276,62 @@ fn (types: TypeStore).constrain_operator(
                 "remove `std::Cleanup` there: a value of any type is freed as it goes out of scope already, and its `cleanup` runs then if it has one",
             )
             p.constraint_error = true
-        } else if (
-            iface != null
-            && types.holds(iface)
-            && types.row(iface).iface != null
-            && path.segments == 1
-        ) {
+        } else if iface != null {
             p.std_ifaces |= types.row(iface).std_ifaces & ANY_THREAD
             if !p.interfaces.contains(iface) {
                 p.interfaces->push(iface)
             }
-        } else {
-            // Interface lookup and its fixes must not become a diagnostic
-            // about the compiler itself.
-            p.unresolved = true
         }
     }
-    if first != null && !p.constraint_error && !p.unresolved {
+    if first != null && !p.constraint_error {
         types.operator_numeric_met(src, mut p, first, hash, mut diags)
     }
+}
+
+// Reads the bounds of a parameter constrain_operator left, as those of a
+// function's own type parameter, and adds what its type's declaration gives.
+fn (d: mut Declared)->constrain_operand(
+    units: []Unit,
+    file: u32,
+    p: mut OperatorParam,
+    of: Scoped,
+    exposure: mut Exposer,
+    types: mut TypeStore,
+    diags: mut diag::DiagnosticList,
+) ?CheckGap!RowError {
+    var param = ast::TypeParam{ name: ast::Name.span(p.start, p.start + u32(p.name.len())), .. }
+    for q in p.written {
+        param.constraints->push(
+            ast::Path{ start: q.start, text: q.text.clone(), segments: q.segments },
+        )
+    }
+    let gap: ?CheckGap = try d->constrain(
+        units,
+        file,
+        [param],
+        [of],
+        mut exposure,
+        mut types,
+        mut diags,
+    )
+    if gap != null {
+        return gap
+    }
+    let i: u32 = generic_parameter_index(of.type)
+    var row: TypeRow = types.row(i).clone()
+    for iface in row.constraints {
+        if !p.interfaces.contains(iface) {
+            p.interfaces->push(iface)
+        }
+    }
+    p.numeric = row.numeric
+    p.std_ifaces = row.std_ifaces
+    p.is_error = row.is_error
+    p.constraint_error = row.constraint_error
+    p.unresolved = false
+    row.constraints = p.interfaces.clone()
+    types->edit(i, own row)
+    return null
 }
 
 fn (p: mut OperatorParam)->operator_numeric(n: u8) {
