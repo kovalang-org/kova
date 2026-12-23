@@ -42,6 +42,19 @@ void kova_notes_pair(uint32_t kind, uint64_t a, uint64_t b);
 void kova_notes_name(uint32_t kind, uint64_t a, const uint8_t *name, size_t len);
 // What a name is noted as.
 uint64_t kova_notes_hash(const uint8_t *name, size_t len);
+// How many questions the last reader noted, each once, and the number of one. They are there until
+// the next one begins, or for good once kept.
 size_t kova_notes_count(void);
-uint64_t kova_notes_at(size_t i);
+uint32_t kova_notes_asked(size_t i);
 bool kova_notes_storable(void);
+// Keeps the last reader's notes. All that are kept are in one list; gives its length.
+size_t kova_notes_keep(void);
+void kova_notes_copy(size_t from, size_t count, uint32_t *out);
+// Each question has a number, from 0. One that nobody asked yet is given the next.
+uint32_t kova_notes_known(void);
+uint32_t kova_notes_number(uint32_t kind, uint64_t a, uint64_t b);
+uint32_t kova_notes_kind(uint32_t number);
+uint64_t kova_notes_of(uint32_t number);
+uint64_t kova_notes_named(uint32_t number);
+// Drops all notes and numbers, for a check that begins.
+void kova_notes_forget(void);

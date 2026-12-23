@@ -1,17 +1,23 @@
-// What a reader asked the tables: off, but for the lanes that check that no read goes unnoted.
+// What each reader asked the tables, for a check that keeps it for a later one, and for the lanes that check that no
+// read goes unnoted.
 //
-// Each row keeps the last reader that asked about it, so asking again costs a compare. Rows whose numbers end alike
-// share a place, and of the questions by name only recent ones are known: what was forgotten is noted again, which costs
-// but loses nothing.
+// A question has a number, given when it is first asked, and a reader's notes are four bytes for each question it
+// asks, in one list for all readers. By row, or by hash, a slot has the question's number and the last reader that
+// asked it, so asking again costs a compare.
 #include "notes.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
-enum { QUESTIONS = 128, RECENT = 1024, ROWS = 4096 };
+// Rows from `ROWS` on have their slots by hash, as names do.
+enum { QUESTIONS = 128, ROWS = 1 << 20 };
+#define NOBODY UINT32_MAX
 // `a` is the row or number asked about, `b` 0; `a` is the owner of a name and `b` its hash, never 0;
 // or they are the words of a key.
-typedef struct { uint64_t kind, a, b; } Question;
+typedef struct { uint64_t a, b; uint32_t kind; } Question;
+// `number` is one more than the question's, or 0.
+typedef struct { uint32_t last, number; } Slot;
+typedef struct { Slot *slots; uint32_t room; } Rows;
 
 // The compiler is an executable, never a library loaded later. Without saying so, reaching this is a call to the C
 // compiler, and each function here saves registers around it.
@@ -22,18 +28,18 @@ typedef struct { uint64_t kind, a, b; } Question;
 #endif
 
 static _Thread_local OWN_THREAD struct {
-    // Who reads now, a number above all rows' numbers that no other reader has, or 0 while nothing is to be noted.
-    uint64_t now;
-    uint32_t readers;
+    // Who reads now, a number no other reader has, or `NOBODY` while nothing is to be noted.
+    uint32_t now, readers;
     bool on, closed, reading, lost;
-    // What the last reader asked, in order.
-    Question *asked;
-    size_t count, room;
-    // By hash, where in `asked` the last question of that hash is, if it is there still.
-    uint32_t recent[RECENT];
-    // By question, the rows asked last, each with its reader. Null without memory for it: then nothing is noted.
-    uint64_t (*rows)[ROWS];
-} notes;
+    // The questions by number, and the readers' notes: what the last one asked is from `first` on.
+    Question *questions;
+    uint32_t known, questions_room;
+    uint32_t *asked;
+    size_t first, count, asked_room;
+    Slot *hashed;
+    uint32_t hashed_used, hashed_room;
+    Rows rows[QUESTIONS];
+} notes = {.now = NOBODY};
 
 static _Noreturn void stop(const char *what) {
     fprintf(stderr, "the compiler's tables: %s\n", what);
@@ -76,16 +82,14 @@ bool kova_notes_wanted(void) {
 }
 
 // After each change to what `now` rests on.
-static void settle(void) {
-    notes.now = notes.on && notes.reading && notes.rows ? (uint64_t)notes.readers << 32 : 0;
-}
+static void settle(void) { notes.now = notes.on && notes.reading ? notes.readers : NOBODY; }
 
 void kova_notes_record(bool on) {
     if (on && !kova_notes_keeping() && wanted == 0) stop("recording begins after a table was made that notes nothing");
     if (on) wanted = 1;
     notes.on = on;
     notes.closed = notes.reading = notes.lost = false;
-    notes.count = 0;
+    notes.count = notes.first;
     settle();
 }
 
@@ -99,12 +103,11 @@ void kova_notes_begin(void) {
     // A thread that read no declarations hasn't begun to record.
     if (!kova_notes_wanted()) return;
     notes.on = true;
-    if (!notes.rows) notes.rows = calloc(QUESTIONS, sizeof *notes.rows);
     if (notes.reading) stop("a reader begins inside another");
-    if (++notes.readers == 0) stop("too many readers");
+    if (++notes.readers == NOBODY) stop("too many readers");
     notes.reading = true;
-    notes.lost = !notes.rows;
-    notes.count = 0;
+    notes.lost = false;
+    notes.count = notes.first;
     settle();
 }
 
@@ -187,9 +190,13 @@ void kova_notes_end(void) {
             keep(unit.kind);
             keep(unit.number);
             keep(notes.lost);
-            size_t count = kova_notes_count();
-            keep(count / 3);
-            for (size_t i = 0; i < count; i++) keep(kova_notes_at(i));
+            keep(notes.count - notes.first);
+            for (size_t i = notes.first; i < notes.count; i++) {
+                Question *q = &notes.questions[notes.asked[i]];
+                keep(q->kind);
+                keep(q->a);
+                keep(q->b);
+            }
         }
         unit.open = false;
     }
@@ -198,18 +205,6 @@ void kova_notes_end(void) {
     settle();
 }
 
-void kova_notes_answered(size_t from) {
-    if (!notes.on || !notes.reading) return;
-    while (notes.count > from / 3) {
-        Question q = notes.asked[--notes.count];
-        // The reader may ask it again for itself. `recent` sees by itself that a question is gone.
-        if (q.b != 0 || q.a > UINT32_MAX) continue;
-        uint64_t *last = &notes.rows[q.kind][q.a % ROWS];
-        if (*last == (notes.now | q.a)) *last = 0;
-    }
-}
-
-// Between two readers nothing is lost: the notes of the last one are still to be taken.
 void kova_notes_lost(void) {
     if (notes.reading) notes.lost = true;
 }
@@ -223,47 +218,118 @@ static void __attribute__((noinline)) unread(void) {
     if (notes.on && notes.closed && !notes.reading) stop("a read with no reader");
 }
 
-static bool __attribute__((noinline)) grown(void) {
-    size_t to = notes.room ? notes.room * 2 : 1024;
-    Question *made = to <= UINT32_MAX ? realloc(notes.asked, to * sizeof *made) : NULL;
+// Room for twice as many of `size`, at least `least`. False without memory for it.
+static bool grown(void *list, uint32_t *room, uint32_t least, size_t size) {
+    uint64_t to = *room ? (uint64_t)*room * 2 : least;
+    void *made = to < NOBODY ? realloc(*(void **)list, to * size) : NULL;
     if (!made) return false;
-    notes.asked = made;
-    notes.room = to;
+    *(void **)list = made;
+    *room = (uint32_t)to;
     return true;
 }
 
-// Without room for it, what the reader asked isn't known, and the build goes on.
-static inline void append(uint64_t kind, uint64_t a, uint64_t b) {
-    if (notes.count == notes.room && !grown()) return kova_notes_lost();
-    notes.asked[notes.count++] = (Question){kind, a, b};
-}
-
-static void __attribute__((noinline)) note(uint64_t kind, uint64_t a, uint64_t b) {
-    uint32_t *last = &notes.recent[(a * 0x9e3779b97f4a7c15ull ^ b) >> 54 ^ kind];
-    if (*last < notes.count) {
-        Question *q = &notes.asked[*last];
-        if (q->b == b && q->a == a && q->kind == kind) return;
-    }
-    *last = notes.count;
-    append(kind, a, b);
-}
-
-// Apart, so that a row asked again saves no registers for it.
-static void __attribute__((noinline)) noted(uint32_t kind, uint64_t a) { append(kind, a, 0); }
-
-void kova_notes_row(uint32_t kind, uint64_t a) {
-    if (notes.now == 0) return unread();
-    if (kind >= QUESTIONS) stop("more kinds of questions than there is room for");
-    if (a > UINT32_MAX) return note(kind, a, 0);
-    uint64_t *last = &notes.rows[kind][a % ROWS];
-    if (*last == (notes.now | a)) return;
-    *last = notes.now | a;
-    noted(kind, a);
+static uint32_t numbered(uint64_t kind, uint64_t a, uint64_t b) {
+    if (notes.known == notes.questions_room && !grown(&notes.questions, &notes.questions_room, 1024, sizeof(Question)))
+        return 0;
+    notes.questions[notes.known] = (Question){.a = a, .b = b, .kind = (uint32_t)kind};
+    return ++notes.known;
 }
 
 static uint64_t mixed(uint64_t x, uint64_t y) {
     unsigned __int128 p = (unsigned __int128)(x ^ 0xa0761d6478bd642full) * (y ^ 0xe7037ed1a0b428dbull);
     return (uint64_t)p ^ (uint64_t)(p >> 64);
+}
+
+static Slot *free_slot(uint64_t hash) {
+    uint32_t mask = notes.hashed_room - 1;
+    uint32_t i = (uint32_t)hash & mask;
+    while (notes.hashed[i].number) i = (i + 1) & mask;
+    return &notes.hashed[i];
+}
+
+static uint64_t hash_of(uint64_t kind, uint64_t a, uint64_t b) { return mixed(a + kind * 0x9e3779b97f4a7c15ull, b); }
+
+static bool __attribute__((noinline)) rehashed(void) {
+    Slot *old = notes.hashed;
+    uint32_t had = notes.hashed_room;
+    if (had > UINT32_MAX / 4) return false;
+    uint32_t room = had ? had * 2 : 4096;
+    Slot *made = calloc(room, sizeof *made);
+    if (!made) return false;
+    notes.hashed = made;
+    notes.hashed_room = room;
+    for (uint32_t i = 0; i < had; i++) {
+        if (!old[i].number) continue;
+        Question *q = &notes.questions[old[i].number - 1];
+        *free_slot(hash_of(q->kind, q->a, q->b)) = old[i];
+    }
+    free(old);
+    return true;
+}
+
+static bool __attribute__((noinline)) widened(Rows *r, uint64_t a) {
+    uint32_t room = r->room ? r->room : 64;
+    while (room <= a) room *= 2;
+    Slot *made = calloc(room, sizeof *made);
+    if (!made) return false;
+    if (r->room) memcpy(made, r->slots, r->room * sizeof *made);
+    free(r->slots);
+    *r = (Rows){.slots = made, .room = room};
+    return true;
+}
+
+// The slot of a question, whose number is 0 if nobody asked it yet. Null without memory for it.
+static inline Slot *slot_of(uint64_t kind, uint64_t a, uint64_t b) {
+    if (b == 0 && a < ROWS) {
+        Rows *r = &notes.rows[kind];
+        if (a >= r->room && !widened(r, a)) return NULL;
+        return &r->slots[a];
+    }
+    if (notes.hashed_used >= notes.hashed_room / 2 && !rehashed()) return NULL;
+    uint32_t mask = notes.hashed_room - 1;
+    for (uint32_t i = (uint32_t)hash_of(kind, a, b) & mask;; i = (i + 1) & mask) {
+        Slot *s = &notes.hashed[i];
+        if (!s->number) return s;
+        Question *q = &notes.questions[s->number - 1];
+        if (q->a == a && q->b == b && q->kind == kind) return s;
+    }
+}
+
+static bool named(Slot *s, uint64_t kind, uint64_t a, uint64_t b) {
+    if (s->number) return true;
+    s->number = numbered(kind, a, b);
+    if (s->number && (b != 0 || a >= ROWS)) notes.hashed_used++;
+    return s->number != 0;
+}
+
+// Without room for it, what the reader asked isn't known, and the build goes on.
+static void note(uint64_t kind, uint64_t a, uint64_t b) {
+    Slot *s = slot_of(kind, a, b);
+    if (!s) return kova_notes_lost();
+    if (s->last == notes.now) return;
+    if (!named(s, kind, a, b)) return kova_notes_lost();
+    if (notes.count == notes.asked_room) {
+        size_t to = notes.asked_room ? notes.asked_room * 2 : 4096;
+        uint32_t *made = realloc(notes.asked, to * sizeof *made);
+        if (!made) return kova_notes_lost();
+        notes.asked = made;
+        notes.asked_room = to;
+    }
+    s->last = notes.now;
+    notes.asked[notes.count++] = s->number - 1;
+}
+
+// Apart, so that a row asked again saves no registers for it.
+static void __attribute__((noinline)) note_row(uint32_t kind, uint64_t a) {
+    if (notes.now == NOBODY) return unread();
+    if (kind >= QUESTIONS) stop("more kinds of questions than there is room for");
+    note(kind, a, 0);
+}
+
+void kova_notes_row(uint32_t kind, uint64_t a) {
+    Rows *r = &notes.rows[kind % QUESTIONS];
+    if (a < r->room && r->slots[a].last == notes.now) return;
+    note_row(kind, a);
 }
 
 static uint64_t word(const uint8_t *p) {
@@ -290,20 +356,60 @@ uint64_t kova_notes_hash(const uint8_t *name, size_t len) {
 }
 
 void kova_notes_name(uint32_t kind, uint64_t a, const uint8_t *name, size_t len) {
-    if (notes.now == 0) return unread();
+    if (notes.now == NOBODY) return unread();
+    if (kind >= QUESTIONS) stop("more kinds of questions than there is room for");
     note(kind, a, kova_notes_hash(name, len));
 }
 
-size_t kova_notes_count(void) { return notes.count * 3; }
-
-uint64_t kova_notes_at(size_t i) {
-    Question *q = &notes.asked[i / 3];
-    return i % 3 == 0 ? q->kind : i % 3 == 1 ? q->a : q->b;
+void kova_notes_pair(uint32_t kind, uint64_t a, uint64_t b) {
+    if (notes.now == NOBODY) return unread();
+    if (kind >= QUESTIONS) stop("more kinds of questions than there is room for");
+    note(kind, a, b);
 }
 
-void kova_notes_pair(uint32_t kind, uint64_t a, uint64_t b) {
-    if (notes.now == 0) return unread();
-    note(kind, a, b);
+void kova_notes_answered(size_t from) {
+    if (notes.now == NOBODY) return;
+    while (notes.count > notes.first + from) {
+        Question q = notes.questions[notes.asked[--notes.count]];
+        // The reader may ask it again for itself.
+        Slot *s = slot_of(q.kind, q.a, q.b);
+        if (s) s->last = 0;
+    }
+}
+
+size_t kova_notes_count(void) { return notes.count - notes.first; }
+
+uint32_t kova_notes_asked(size_t i) { return notes.asked[notes.first + i]; }
+
+size_t kova_notes_keep(void) { return notes.first = notes.count; }
+
+void kova_notes_copy(size_t from, size_t count, uint32_t *out) {
+    if (count) memcpy(out, notes.asked + from, count * sizeof *out);
+}
+
+uint32_t kova_notes_known(void) { return notes.known; }
+
+uint32_t kova_notes_number(uint32_t kind, uint64_t a, uint64_t b) {
+    Slot *s = kind < QUESTIONS ? slot_of(kind, a, b) : NULL;
+    if (!s || !named(s, kind, a, b)) stop("out of memory");
+    return s->number - 1;
+}
+
+uint32_t kova_notes_kind(uint32_t number) { return notes.questions[number].kind; }
+uint64_t kova_notes_of(uint32_t number) { return notes.questions[number].a; }
+uint64_t kova_notes_named(uint32_t number) { return notes.questions[number].b; }
+
+void kova_notes_forget(void) {
+    for (int k = 0; k < QUESTIONS; k++) free(notes.rows[k].slots);
+    memset(notes.rows, 0, sizeof notes.rows);
+    free(notes.hashed);
+    free(notes.questions);
+    free(notes.asked);
+    notes.hashed = NULL;
+    notes.questions = NULL;
+    notes.asked = NULL;
+    notes.hashed_used = notes.hashed_room = notes.known = notes.questions_room = 0;
+    notes.first = notes.count = notes.asked_room = 0;
 }
 
 bool kova_notes_storable(void) { return !notes.lost; }

@@ -15,19 +15,28 @@ import kova_compiler::diag
 import kova_compiler::identity
 import kova_compiler::tables
 
+// A unit has a place, given when it is visited or first asked for, whichever comes first.
 struct ReadLog {
-    asked: List<cells::Noted> = List<cells::Noted>.new(),
-    // By question and row, one more than its place in `asked`, for the reads with no name.
-    rows: List<List<u32>> = List<List<u32>>.new(),
-    others: Map<cells::Noted, u32> = Map<cells::Noted, u32>.new(),
-    // By place in `asked`, one more than the last unit that read it.
-    last: List<u32> = List<u32>.new(),
-    units: List<ReadUnit> = List<ReadUnit>.new(),
-    // The places of each unit's reads, one unit after another.
-    reads: List<u32> = List<u32>.new(),
-    // By job, what its body does with the package's functions.
-    uses: Map<usize, BodyUses> = Map<usize, BodyUses>.new(),
+    units: List<LogUnit> = List<LogUnit>.new(),
+    // By the number of each kind but the formats, one more than the unit's place.
+    places: [4]List<u32> = [List<u32>.new(), List<u32>.new(), List<u32>.new(), List<u32>.new()],
+    formats: Map<u64, u32> = Map<u64, u32>.new(),
+    runs: List<ReadRun> = List<ReadRun>.new(),
+    // The units that each run asked for, one run after another: twice the place, and one more if
+    // it isn't visited for the one who asks, whom nothing reaches.
+    needs: List<u32> = List<u32>.new(),
+    // What each body does with functions, one body after another: a slot times `USES`, and one use.
+    uses: List<u32> = List<u32>.new(),
 }
+
+// How a unit uses a function, beside the function's number.
+const USE_NAMED: u32 = 1
+
+const USE_VALUE: u32 = 2
+
+const USE_REACHED: u32 = 4
+
+const USES: u32 = 8
 
 // What the passes over the whole package take from a body.
 struct BodyUses {
@@ -40,79 +49,107 @@ struct BodyUses {
     calls_c: bool = false,
 }
 
-// How a unit uses a function, beside the function's number.
-const USE_NAMED: u32 = 1
-const USE_VALUE: u32 = 2
-const USE_REACHED: u32 = 4
-const USES: u32 = 8
-
-// One reader's part of a unit.
-struct ReadUnit {
+struct LogUnit {
     who: Asker,
-    first: usize,
-    count: usize,
-    // Whether a later check could ask all it read again, and it said nothing.
-    known: bool,
     // Of a body.
-    text: ?identity::Answer,
-    job: ?usize,
+    text: ?identity::Answer = null,
+    job: ?u32 = null,
+    visited: bool = false,
+    // Whether a later check could ask all it read again, and it said nothing.
+    known: bool = true,
+    // One more than the place of its last run.
+    runs: u32 = 0,
+    // The run that asked for it last, and how, as in `needs`.
+    asked_by: u32 = 0,
+    // Of a body, its part of the log's `uses`.
+    uses: ?checked::Range = null,
+    calls_c: bool = false,
 }
 
-// A number this far on is in no table by place.
-const MOST_ROWS: u64 = 1 << 24
-
-fn (l: mut ReadLog)->place(read: cells::Noted) u32 {
-    let next = u32(l.asked.len())
-    if read.name == 0 && read.of < MOST_ROWS {
-        for l.rows.len() <= usize(read.tag) {
-            l.rows->push(List<u32>.new())
-        }
-        let row: mut List<u32> = mut l.rows[usize(read.tag)]
-        for row.len() <= usize(read.of) {
-            row->push(0)
-        }
-        let had: u32 = row[usize(read.of)]
-        if had != 0 {
-            return had - 1
-        }
-        row[usize(read.of)] = next + 1
-    } else {
-        let had: ?u32 = l.others.get(read)
-        if had != null {
-            return had
-        }
-        l.others->put(read, next)
+// The unit of the body checked last.
+fn (m: CheckMono).body_of(job: PackageJob) Asker {
+    if job.test_ {
+        return Asker{ kind: VisitKind.Test, of: u64(m.walk.tests.len() - 1) }
     }
-    l.asked->push(read)
-    l.last->push(0)
-    return next
+    return Asker{ kind: VisitKind.Function, of: u64(job.slot) }
+}
+
+// What one reader left of its unit: its part of the kept notes, and of `needs`, each from where the
+// run before it ends.
+struct ReadRun {
+    // As `LogUnit.runs`, of the same unit.
+    before: u32,
+    notes: usize,
+    needs: usize,
+}
+
+fn (l: mut ReadLog)->place(who: Asker) usize {
+    let had: u32
+    let at = usize(who.of)
+    if who.kind == VisitKind.Format {
+        had = l.formats.get(who.of) ?? 0
+    } else {
+        let places: mut List<u32> = mut l.places[usize(who.kind.tag())]
+        for places.len() <= at {
+            places->push(0)
+        }
+        had = places[at]
+    }
+    if had != 0 {
+        return usize(had - 1)
+    }
+    l.units->push(LogUnit{ who: who, .. })
+    let next = u32(l.units.len())
+    if who.kind == VisitKind.Format {
+        l.formats->put(who.of, next)
+    } else {
+        l.places[usize(who.kind.tag())][at] = next
+    }
+    return usize(next - 1)
+}
+
+// The reader at work asks for the unit `who`.
+fn (l: mut ReadLog)->ask_for(who: Asker, skipped: bool) {
+    let at: usize = l->place(who)
+    let how = u32(skipped)
+    let by: u32 = (u32(l.runs.len()) + 1) * 2 + how
+    if l.units[at].asked_by != by {
+        l.units[at].asked_by = by
+        l.needs->push(u32(at) * 2 + how)
+    }
 }
 
 // Takes what the last reader noted, for the unit `who`. `silent` is false if it said anything.
 fn (l: mut ReadLog)->take(who: Asker, silent: bool, text: ?identity::Answer, job: ?usize) {
-    let first: usize = l.reads.len()
-    let known: bool = silent && cells::all_noted()
-    // One more than the unit's place.
-    let mark = u32(l.units.len()) + 1
-    var i: usize = 0
-    for known && i < cells::noted_reads() {
-        let k: u32 = l->place(cells::noted_read(i))
-        if l.last[usize(k)] != mark {
-            l.last[usize(k)] = mark
-            l.reads->push(k)
-        }
-        i += 1
+    let at: usize = l->place(who)
+    let u: mut LogUnit = mut l.units[at]
+    if text != null {
+        u.text = text
     }
-    l.units->push(
-        ReadUnit{
-            who: who,
-            first: first,
-            count: l.reads.len() - first,
-            known: known,
-            text: text,
-            job: job,
-        },
-    )
+    if job != null {
+        u.job = u32(job)
+    }
+    u.visited = true
+    u.known = u.known && silent && cells::all_noted()
+    l.runs->push(ReadRun{ before: u.runs, notes: cells::keep_notes(), needs: l.needs.len() })
+    u.runs = u32(l.runs.len())
+}
+
+// Keeps what the body of `who` does with functions.
+fn (l: mut ReadLog)->use(who: Asker, named: []u32, values: []u32, reached: []u32, calls_c: bool) {
+    let from = u32(l.uses.len())
+    for slot in named {
+        l.uses->push(slot * USES + USE_NAMED)
+    }
+    for slot in values {
+        l.uses->push(slot * USES + USE_VALUE)
+    }
+    for slot in reached {
+        l.uses->push(slot * USES + USE_REACHED)
+    }
+    let at: usize = l->place(who)
+    l.units[at].uses = checked::Range{ start: from, len: u32(l.uses.len()) - from }
+    l.units[at].calls_c = calls_c
 }
 
 struct Recorded {
@@ -120,20 +157,17 @@ struct Recorded {
     about: identity::Identity,
     name: u64,
     says: identity::Answer,
-    // About all that the table has.
-    whole: bool,
 }
 
 struct Unit {
     id: identity::Identity,
     text: ?identity::Answer,
-    // For messages.
-    shown: String,
-    reads: List<u32> = List<u32>.new(),
-    needs: List<u32> = List<u32>.new(),
-    // A function's number in the record times `USES`, and how it is used.
-    uses: List<u32> = List<u32>.new(),
-    calls_c: bool = false,
+    // Where its part of the record's `reads`, `needs` and `uses` ends. It begins where that of the
+    // unit before ends.
+    reads: usize,
+    needs: usize,
+    uses: usize,
+    calls_c: bool,
 }
 
 pub struct Record {
@@ -141,9 +175,51 @@ pub struct Record {
     // The functions of the package that a unit uses.
     functions: List<identity::Identity> = List<identity::Identity>.new(),
     units: List<Unit> = List<Unit>.new(),
+    // By place among the questions, and among the units.
+    reads: List<u32> = List<u32>.new(),
+    needs: List<u32> = List<u32>.new(),
+    // A function's place times `USES`, and how it is used.
+    uses: List<u32> = List<u32>.new(),
+    told: ?Told = null,
+}
+
+fn (r: Record).reads_of(i: usize) []u32 in r {
+    let from: usize
+    if i == 0 {
+        from = 0
+    } else {
+        from = r.units[i - 1].reads
+    }
+    return r.reads[from..<r.units[i].reads]
+}
+
+fn (r: Record).needs_of(i: usize) []u32 in r {
+    let from: usize
+    if i == 0 {
+        from = 0
+    } else {
+        from = r.units[i - 1].needs
+    }
+    return r.needs[from..<r.units[i].needs]
+}
+
+fn (r: Record).uses_of(i: usize) []u32 in r {
+    let from: usize
+    if i == 0 {
+        from = 0
+    } else {
+        from = r.units[i - 1].uses
+    }
+    return r.uses[from..<r.units[i].uses]
+}
+
+// For the report alone.
+struct Told {
+    // By unit, a name for messages.
+    shown: List<String> = List<String>.new(),
     // Not recorded only as nothing reaches them.
     unreached: Set<identity::Identity> = Set<identity::Identity>.new(),
-    // For the report: how many units of each kind there are, recorded or not.
+    // How many units of each kind there are, recorded or not.
     kinds: Map<String, u32> = Map<String, u32>.new(),
     left_out: Map<String, LeftOut> = Map<String, LeftOut>.new(),
 }
@@ -314,90 +390,99 @@ fn test_name(units: []tables::Unit, job: PackageJob) String {
     }
 }
 
-// A unit on its way into a record, by the numbers of this build.
-struct Draft {
-    who: Asker,
-    text: ?identity::Answer = null,
-    job: ?usize = null,
-    id: ?identity::Identity = null,
-    shown: String = "",
-    reads: List<u32> = List<u32>.new(),
-    uses: List<u32> = List<u32>.new(),
-    calls_c: bool = false,
-    // Why it can't be recorded.
-    why: ?String = null,
-}
+// Why a unit isn't recorded. From `ReadLog` on, 0 is that it is, and `ASKS` and more that it asked
+// the question of the tag that is left.
+const SAID: u32 = 1
 
-// Keeps the first reason.
-fn (d: mut Draft)->lacks(why: String) {
-    if d.why == null {
-        d.why = why.clone()
+const NO_TEXT: u32 = 2
+
+const NO_IDENTITY: u32 = 3
+
+const TWINS: u32 = 4
+
+const NO_TEMPLATE: u32 = 5
+
+const UNREACHED: u32 = 6
+
+const NO_FUNCTION: u32 = 7
+
+const ASKS: u32 = 16
+
+fn why_text(why: u32) String {
+    match why {
+        SAID => return "a message, or a read with no question"
+        NO_TEXT => return "no text"
+        NO_IDENTITY => return "no identity"
+        TWINS => return "two of one identity"
+        NO_TEMPLATE => return "no template"
+        NO_FUNCTION => return "it uses a function with no identity"
+        UNREACHED => return "nothing reaches it, and it asks for what nobody visits"
+        _ => {
+            let q = usize(why - ASKS)
+            if q < cells::QUESTIONS.len() {
+                return "the question ${cells::QUESTIONS[q]}"
+            }
+            return "question ${q}"
+        }
     }
 }
 
-fn (m: CheckMono).name_unit(
-    d: mut Draft,
+fn (m: CheckMono).unit_identity(
+    u: LogUnit,
     today: Today,
+    units: []tables::Unit,
+    functions: PackageFunctions,
+) ?identity::Identity {
+    let names: identity::Names = today.answers.names()
+    let number = u32(u.who.of & 0xFFFFFFFF)
+    var within = List<identity::Identity>.new()
+    let first: ?identity::Identity
+    match u.who.kind {
+        VisitKind.Function => return names.functions.get(number, identity::Kind.Function)
+        VisitKind.Test => {
+            if u.job == null {
+                return null
+            }
+            return today.test_id(units, functions.jobs[usize(u.job)])
+        }
+        VisitKind.Instance => {
+            first = names.functions.get(m.paths[usize(number)].slot, identity::Kind.Function)
+        }
+        VisitKind.Type => first = names.types.get(number, identity::Kind.Type)
+        VisitKind.Format => first = names.type_of(checked::Type.of_word(u.who.of))
+    }
+    if first == null {
+        return null
+    }
+    within->push(first)
+    if u.who.kind == VisitKind.Instance {
+        for t in m.walk.arguments(m.walk.instances[usize(number)].type_args) {
+            let arg: ?identity::Identity = names.type_of(t)
+            if arg == null {
+                return null
+            }
+            within->push(arg)
+        }
+    }
+    return identity::Identity.of(identity::Kind.Visit, within, "", u64(u.who.kind.tag()))
+}
+
+fn (u: LogUnit).shown(
     types: tables::TypeStore,
     units: []tables::Unit,
     functions: PackageFunctions,
-) {
-    let names: identity::Names = today.answers.names()
-    let number = u32(d.who.of & 0xFFFFFFFF)
-    var within = List<identity::Identity>.new()
-    var first: ?identity::Identity = null
-    match d.who.kind {
-        VisitKind.Function => {
-            let row: tables::SignatureRow = types.loaded_declaration(number)
-            d.shown = row.name.clone()
-            d.id = names.functions.get(number, identity::Kind.Function)
-            if d.text == null && row.callee.kind == tables::SignatureKind.Declared {
-                // What the compiler writes for a type's marks.
-                d.why = "no text"
-            }
-            return
-        }
+) String {
+    match u.who.kind {
+        VisitKind.Function => return types.loaded_declaration(u32(u.who.of)).name.clone()
         VisitKind.Test => {
-            if d.job == null {
-                return
+            if u.job == null {
+                return "a test"
             }
-            d.shown = "test ${test_name(units, functions.jobs[d.job])}"
-            d.id = today.test_id(units, functions.jobs[d.job])
-            return
+            return "test ${test_name(units, functions.jobs[usize(u.job)])}"
         }
-        VisitKind.Instance => {
-            let slot: u32 = m.paths[usize(number)].slot
-            d.shown = "instance ${number}"
-            first = names.functions.get(slot, identity::Kind.Function)
-            if first != null {
-                within->push(first)
-            }
-            for t in m.walk.arguments(m.walk.instances[usize(number)].type_args) {
-                let arg: ?identity::Identity = names.type_of(t)
-                if arg == null {
-                    first = null
-                } else {
-                    within->push(arg)
-                }
-            }
-        }
-        VisitKind.Type => {
-            d.shown = "type ${types.row(number).name}"
-            first = names.types.get(number, identity::Kind.Type)
-            if first != null {
-                within->push(first)
-            }
-        }
-        VisitKind.Format => {
-            d.shown = "format ${number}"
-            first = names.type_of(checked::Type.of_word(d.who.of))
-            if first != null {
-                within->push(first)
-            }
-        }
-    }
-    if first != null {
-        d.id = identity::Identity.of(identity::Kind.Visit, within, "", u64(d.who.kind.tag()))
+        VisitKind.Instance => return "instance ${u.who.of}"
+        VisitKind.Type => return "type ${types.row(u32(u.who.of)).name}"
+        VisitKind.Format => return "format ${u.who.of}"
     }
 }
 
@@ -412,18 +497,9 @@ fn (k: VisitKind).tag() u8 {
 }
 
 // Marks each unit that needs a marked one, directly or through others. For each marked unit, one
-// that was marked before and that it needs, or itself.
-fn spread(needs: []List<u32>, marked: mut List<bool>) List<u32> {
+// that was marked before and that it needs, or itself. The needs of unit `i` end at `ends[i]`.
+fn spread(needs: []u32, ends: []usize, marked: mut List<bool>) List<u32> {
     var root = List<u32>.new()
-    var needed_by = List<List<u32>>.new()
-    for _ in needs {
-        needed_by->push(List<u32>.new())
-    }
-    for i, all in needs {
-        for k in all {
-            needed_by[usize(k)]->push(u32(i))
-        }
-    }
     var work = List<u32>.new()
     for i, m in marked {
         root->push(u32(i))
@@ -431,8 +507,29 @@ fn spread(needs: []List<u32>, marked: mut List<bool>) List<u32> {
             work->push(u32(i))
         }
     }
+    if work.len() == 0 {
+        return root
+    }
+    // Who needs unit `k`: from `first[k]` to before `first[k + 1]`.
+    var first = List<u32>.filled(ends.len() + 2, 0)
+    for k in needs {
+        first[usize(k) + 2] += 1
+    }
+    for k in 2..<first.len() {
+        first[k] += first[k - 1]
+    }
+    var needed_by = List<u32>.filled(needs.len(), 0)
+    var at: usize = 0
+    for i, end in ends {
+        for at < end {
+            let k = usize(needs[at]) + 1
+            needed_by[usize(first[k])] = u32(i)
+            first[k] += 1
+            at += 1
+        }
+    }
     for let k = work->pop() {
-        for i in needed_by[usize(k)] {
+        for i in needed_by[usize(first[usize(k)])..<usize(first[usize(k) + 1])] {
             if !marked[usize(i)] {
                 marked[usize(i)] = true
                 root[usize(i)] = root[usize(k)]
@@ -443,14 +540,161 @@ fn spread(needs: []List<u32>, marked: mut List<bool>) List<u32> {
     return root
 }
 
-// What the reads of one kind of this build come down to: places in `asking`, or why they can't
-// be stored.
+// What the questions of this build come down to in declarations, by number: each a question again,
+// or none, or that it can't be stored.
 struct Leaves {
-    all: List<u32> = List<u32>.new(),
-    lacking: ?u32 = null,
+    // One of the below; `LEAF_MANY` and a place in `lists`; or `LEAF_ONE` more than a question's number.
+    of: List<u32> = List<u32>.new(),
+    // How many, then the numbers.
+    lists: List<u32> = List<u32>.new(),
+    // By question, one more than the last unit that has it.
+    last: List<u32> = List<u32>.new(),
+    // For `find`.
+    out: List<cells::Noted> = List<cells::Noted>.new(),
+}
+
+const LEAF_UNSEEN: u32 = 0
+
+const LEAF_NONE: u32 = 1
+
+const LEAF_LACKING: u32 = 2
+
+const LEAF_ONE: u32 = 3
+
+const LEAF_MANY: u32 = 1 << 31
+
+fn (l: mut Leaves)->widen() {
+    for l.of.len() < cells::questions_known() {
+        l.of->push(LEAF_UNSEEN)
+        l.last->push(0)
+    }
+}
+
+fn (l: mut Leaves)->find(answers: tables::Answers, types: tables::TypeStore, k: u32) u32 {
+    let read: cells::Noted = cells::question(k)
+    l.out->clear()
+    let found: u32
+    if read.tag == cells::Question.CheckedBody.tag() {
+        // A body reads its own and the library's. An instance reads its template's too, for the
+        // defaults it gives, and needs the template anyway.
+        found = LEAF_NONE
+    } else if (
+        usize(read.tag) >= cells::QUESTIONS.len()
+        || !answers.rests_on(types, cells::QUESTIONS[usize(read.tag)], read, mut l.out)
+    ) {
+        found = LEAF_LACKING
+    } else if l.out.len() == 0 {
+        found = LEAF_NONE
+    } else if l.out.len() == 1 {
+        found = LEAF_ONE + l.out[0].number()
+    } else {
+        found = LEAF_MANY | u32(l.lists.len())
+        l.lists->push(u32(l.out.len()))
+        for q in l.out {
+            l.lists->push(q.number())
+        }
+    }
+    l->widen()
+    l.of[usize(k)] = found
+    return found
+}
+
+// Adds what the unit `mark` rests on as it read `notes` to `reads`. The first question that can't
+// be stored, if there is one.
+fn (l: mut Leaves)->add(
+    answers: tables::Answers,
+    types: tables::TypeStore,
+    notes: []u32,
+    mark: u32,
+    reads: mut List<u32>,
+) ?u32 {
+    var lacking: ?u32 = null
+    for k in notes {
+        var found: u32 = l.of[usize(k)]
+        if found == LEAF_UNSEEN {
+            found = l->find(answers, types, k)
+        }
+        if found >= LEAF_MANY {
+            var at = usize(found - LEAF_MANY)
+            let end: usize = at + usize(l.lists[at])
+            for at < end {
+                at += 1
+                let leaf: u32 = l.lists[at]
+                if l.last[usize(leaf)] != mark {
+                    l.last[usize(leaf)] = mark
+                    reads->push(leaf)
+                }
+            }
+        } else if found >= LEAF_ONE {
+            let leaf: u32 = found - LEAF_ONE
+            if l.last[usize(leaf)] != mark {
+                l.last[usize(leaf)] = mark
+                reads->push(leaf)
+            }
+        } else if found == LEAF_LACKING && lacking == null {
+            lacking = k
+        }
+    }
+    return lacking
+}
+
+// Asks today's tables each question that a unit rests on. By question's number, one more than its
+// place in the record, or 0 where it has no answer.
+fn (r: mut Record)->ask_all(
+    last: []u32,
+    today: mut Today,
+    types: mut tables::TypeStore,
+    scopes: []tables::FileScope,
+    units: []tables::Unit,
+    functions: PackageFunctions,
+) List<u32> {
+    var places = List<u32>.filled(last.len(), 0)
+    // Those about the calls of a file last, one file after another.
+    var calls = List<[2]u64>.new()
+    for k, by in last {
+        if by == 0 {
+            continue
+        }
+        let read: cells::Noted = cells::question(u32(k))
+        if read.tag == cells::Question.Callee.tag() {
+            calls->push([read.of, u64(k)])
+        } else if r->ask(read, mut today, mut types, scopes, units, functions) {
+            places[k] = u32(r.questions.len())
+        }
+    }
+    calls->sort_by(first_before)
+    for c in calls {
+        let read: cells::Noted = cells::question(u32(c[1]))
+        if r->ask(read, mut today, mut types, scopes, units, functions) {
+            places[usize(c[1])] = u32(r.questions.len())
+        }
+    }
+    return places
+}
+
+fn (r: mut Record)->ask(
+    read: cells::Noted,
+    today: mut Today,
+    types: mut tables::TypeStore,
+    scopes: []tables::FileScope,
+    units: []tables::Unit,
+    functions: PackageFunctions,
+) bool {
+    let q: cells::Question = cells::QUESTIONS[usize(read.tag)]
+    let about: ?identity::Identity = today.answers.subject(types, q, read.of)
+    if about == null {
+        return false
+    }
+    let says: ?identity::Answer = today->answer(mut types, scopes, units, functions, read)
+    if says == null {
+        return false
+    }
+    r.questions->push(Recorded{ tag: read.tag, about: about, name: read.name, says: says })
+    return true
 }
 
 // Ends the log. The types that bodies made have their rows, so this comes after all of them.
+// `tell` is whether someone wants its report.
 fn (m: CheckMono).record(
     log: own ReadLog,
     today: mut Today,
@@ -458,287 +702,363 @@ fn (m: CheckMono).record(
     scopes: []tables::FileScope,
     units: []tables::Unit,
     functions: PackageFunctions,
+    tell: bool,
 ) Record {
-    var drafts = List<Draft>.new()
-    var by_who = Map<Asker, u32>.new()
-    // By place in `asked`.
-    var leaves = List<?Leaves>.filled(log.asked.len(), null)
-    var asking = List<cells::Noted>.new()
-    var asking_at = Map<cells::Noted, u32>.new()
-    for u in log.units {
-        let had: ?u32 = by_who.get(u.who)
-        let at: usize
-        if had == null {
-            at = drafts.len()
-            by_who->put(u.who, u32(at))
-            drafts->push(Draft{ who: u.who, .. })
-        } else {
-            at = usize(had)
+    var record = Record{ .. }
+    var why = List<u32>.filled(log.units.len(), 0)
+    // Until the units that aren't recorded are taken out, both hold places in the log and numbers
+    // of questions.
+    var reads = List<u32>.new()
+    var needs = List<u32>.new()
+    var reads_end = List<usize>.new()
+    var needs_end = List<usize>.new()
+    var used = UsedFunctions.of(types, functions)
+    var leaves = Leaves{ .. }
+    leaves->widen()
+    var longest: usize = 0
+    var from: usize = 0
+    for run in log.runs {
+        if run.notes - from > longest {
+            longest = run.notes - from
         }
-        let d: mut Draft = mut drafts[at]
-        if u.text != null {
-            d.text = u.text
-            d.job = u.job
-        }
+        from = run.notes
+    }
+    var notes = List<u32>.filled(longest, 0)
+    // By unit, one more than the last one that needs it.
+    var needed = List<u32>.filled(log.units.len(), 0)
+    for i, u in log.units {
+        let mark = u32(i) + 1
         if !u.known {
-            d.why = "a message, or a read with no question"
+            why[i] = SAID
+        } else if (
+            u.uses != null
+            && !used.all_named(
+                log.uses[usize(u.uses.start)..<usize(u.uses.start + u.uses.len)],
+                today,
+            )
+        ) {
+            why[i] = NO_FUNCTION
         }
-        for k in log.reads[u.first..<(u.first + u.count)] {
-            d.reads->push(k)
-            if leaves[usize(k)] != null {
-                continue
+        var next: u32 = u.runs
+        for next != 0 {
+            let run: ReadRun = log.runs[usize(next - 1)]
+            let from_note: usize
+            let from_need: usize
+            if next == 1 {
+                from_note = 0
+                from_need = 0
+            } else {
+                from_note = log.runs[usize(next - 2)].notes
+                from_need = log.runs[usize(next - 2)].needs
             }
-            let read: cells::Noted = log.asked[usize(k)]
-            var out = List<cells::Noted>.new()
-            var found = Leaves{ .. }
-            if read.tag == cells::Question.CheckedBody.tag() {
-                // A body reads its own and the library's. An instance reads its template's too, for the
-                // defaults it gives, and needs the template anyway.
-            } else if (
-                usize(read.tag) >= cells::QUESTIONS.len()
-                || !today.answers.rests_on(types, cells::QUESTIONS[usize(read.tag)], read, mut out)
-            ) {
-                found.lacking = read.tag
+            next = run.before
+            let count: usize = run.notes - from_note
+            cells::kept_notes(from_note, mut notes[..<count])
+            let lacking: ?u32 = leaves->add(today.answers, types, notes[..<count], mark, mut reads)
+            if lacking != null && why[i] == 0 {
+                why[i] = ASKS + cells::question(lacking).tag
             }
-            for leaf in out {
-                let known: ?u32 = asking_at.get(leaf)
-                if known == null {
-                    asking_at->put(leaf, u32(asking.len()))
-                    found.all->push(u32(asking.len()))
-                    asking->push(leaf)
-                } else {
-                    found.all->push(known)
+            for need in log.needs[from_need..<run.needs] {
+                let made: u32 = need / 2
+                if !log.units[usize(made)].visited {
+                    // Something may reach it one day, and what it asks for is visited then.
+                    if need % 2 != 0 && why[i] == 0 {
+                        why[i] = UNREACHED
+                    }
+                } else if needed[usize(made)] != mark && usize(made) != i {
+                    needed[usize(made)] = mark
+                    needs->push(made)
                 }
             }
-            leaves[usize(k)] = own found
         }
-    }
-    var questions = List<?Recorded>.filled(asking.len(), null)
-    // Those about the calls of a file last, one file after another.
-    var order = List<[2]u64>.new()
-    for k, read in asking {
-        if read.tag == cells::Question.Callee.tag() {
-            order->push([read.of + 1, u64(k)])
-        } else {
-            order->push([0, u64(k)])
-        }
-    }
-    order->sort_by(first_before)
-    for o in order {
-        let read: cells::Noted = asking[usize(o[1])]
-        let q: cells::Question = cells::QUESTIONS[usize(read.tag)]
-        let about: ?identity::Identity = today.answers.subject(types, q, read.of)
-        if about == null {
-            continue
-        }
-        let says: ?identity::Answer = today->answer(mut types, scopes, units, functions, read)
-        if says == null {
-            continue
-        }
-        questions[usize(o[1])] = Recorded{
-            tag: read.tag,
-            about: about,
-            name: read.name,
-            says: says,
-            whole: read.of == u64.MAX || read.name == cells::name_hash(""),
-        }
-    }
-    var record = Record{ .. }
-    var needs = List<List<u32>>.new()
-    var ids = Map<identity::Identity, u32>.new()
-    for i in 0..<drafts.len() {
-        m.name_unit(mut drafts[i], today, types, units, functions)
-        let id: ?identity::Identity = drafts[i].id
-        if id == null {
-            drafts[i]->lacks("no identity")
-        } else {
-            let twin: ?u32 = ids.get(id)
-            if twin != null {
-                drafts[i].why = "two of one identity"
-                drafts[usize(twin)].why = "two of one identity"
-            }
-            ids->put(id, u32(i))
-        }
-        needs->push(List<u32>.new())
-        if drafts[i].who.kind == VisitKind.Instance {
+        if u.who.kind == VisitKind.Instance && u.visited {
             // An instance is as good as its template.
-            let slot: u32 = m.paths[usize(drafts[i].who.of)].slot
-            let template: ?u32 = by_who.get(Asker{ kind: VisitKind.Function, of: u64(slot) })
-            if template != null {
-                needs[i]->push(template)
-            } else if slot >= types.first_signature() {
-                drafts[i]->lacks("no template")
+            let slot: u32 = m.paths[usize(u.who.of)].slot
+            let template: u32
+            if usize(slot) < log.places[0].len() {
+                template = log.places[0][usize(slot)]
+            } else {
+                template = 0
+            }
+            if template != 0 && log.units[usize(template - 1)].visited {
+                if needed[usize(template - 1)] != mark {
+                    needs->push(template - 1)
+                }
+            } else if slot >= types.first_signature() && why[i] == 0 {
+                why[i] = NO_TEMPLATE
             }
         }
+        reads_end->push(reads.len())
+        needs_end->push(needs.len())
     }
-    for e in m.edges {
-        let by: ?u32 = by_who.get(e.by)
-        let made: ?u32 = by_who.get(e.made)
-        if by != null && made != null && by != made {
-            needs[usize(by)]->push(made)
-        } else if by != null && made == null && e.skipped {
-            // Something may reach it one day, and what it asks for is visited then.
-            let d: mut Draft = mut drafts[usize(by)]
-            if d.why == null && d.id != null {
-                record.unreached->add(d.id)
+    let places: List<u32> = record->ask_all(
+        leaves.last,
+        mut today,
+        mut types,
+        scopes,
+        units,
+        functions,
+    )
+    var at: usize = 0
+    for i, end in reads_end {
+        for at < end {
+            let k: u32 = reads[at]
+            if places[usize(k)] == 0 && why[i] == 0 {
+                why[i] = ASKS + cells::question(k).tag
             }
-            d->lacks("nothing reaches it, and it asks for what nobody visits")
+            reads[at] = places[usize(k)] -% 1
+            at += 1
+        }
+    }
+    var ids = List<?identity::Identity>.new()
+    var by_id = Map<identity::Identity, u32>.new()
+    for i, u in log.units {
+        if !u.visited {
+            ids->push(null)
+            continue
+        }
+        let id: ?identity::Identity = m.unit_identity(u, today, units, functions)
+        ids->push(id)
+        if u.who.kind == VisitKind.Function && u.text == null && why[i] == 0 {
+            if (
+                types.loaded_declaration(u32(u.who.of)).callee.kind
+                == tables::SignatureKind.Declared
+            ) {
+                // What the compiler writes for a type's marks.
+                why[i] = NO_TEXT
+            }
+        }
+        if id == null {
+            if why[i] == 0 {
+                why[i] = NO_IDENTITY
+            }
+            continue
+        }
+        let twin: ?u32 = by_id.get(id)
+        if twin != null {
+            why[i] = TWINS
+            why[usize(twin)] = TWINS
+        } else {
+            by_id->put(id, u32(i))
         }
     }
     var out = List<bool>.new()
-    // By slot, for the functions with a body.
+    for w in why {
+        out->push(w != 0)
+    }
+    let root: List<u32> = spread(needs, needs_end, mut out)
+    let told: ?Told
+    if tell {
+        told = log.tell(why, root, out, ids, types, units, functions)
+    } else {
+        told = null
+    }
+    record->keep(log, out, ids, own reads, reads_end, own needs, needs_end, today, mut used)
+    record.told = own told
+    return record
+}
+
+// Takes the units that aren't `out`, each number in `needs` made that of its unit in the record, and
+// the questions they ask.
+fn (r: mut Record)->keep(
+    log: ReadLog,
+    out: []bool,
+    ids: []?identity::Identity,
+    reads: own List<u32>,
+    reads_end: []usize,
+    needs: own List<u32>,
+    needs_end: []usize,
+    today: Today,
+    used: mut UsedFunctions,
+) {
+    var unit_at = List<u32>.new()
+    var kept: u32 = 0
+    for i, lost in out {
+        unit_at->push(kept)
+        if !lost && log.units[i].visited {
+            kept += 1
+        }
+    }
+    r.units->reserve(usize(kept))
+    r.reads = own reads
+    r.needs = own needs
+    // By place among all the questions, one more than that among those kept.
+    var places = List<u32>.filled(r.questions.len(), 0)
+    var questions = List<Recorded>.new()
+    questions->reserve(r.questions.len())
+    var read: usize = 0
+    var need: usize = 0
+    var reads_kept: usize = 0
+    var needs_kept: usize = 0
+    for i, u in log.units {
+        let id: ?identity::Identity = ids[i]
+        if out[i] || id == null {
+            read = reads_end[i]
+            need = needs_end[i]
+            continue
+        }
+        for read < reads_end[i] {
+            let q = usize(r.reads[read])
+            if places[q] == 0 {
+                questions->push(r.questions[q])
+                places[q] = u32(questions.len())
+            }
+            r.reads[reads_kept] = places[q] - 1
+            reads_kept += 1
+            read += 1
+        }
+        for need < needs_end[i] {
+            r.needs[needs_kept] = unit_at[usize(r.needs[need])]
+            needs_kept += 1
+            need += 1
+        }
+        r.units->push(
+            Unit{
+                id: id,
+                text: u.text,
+                reads: reads_kept,
+                needs: needs_kept,
+                uses: r->keep_uses(log, u, today, mut used),
+                calls_c: u.calls_c,
+            },
+        )
+    }
+    r.questions = own questions
+    r.reads->keep_first(reads_kept)
+    r.needs->keep_first(needs_kept)
+}
+
+// The functions with a body, by slot from `first` on: one more than the place in the record, and
+// where in the record's `uses` the last unit that uses it says so.
+struct UsedFunctions {
+    first: u32,
+    bodied: List<bool>,
+    places: List<u32>,
+    last: List<usize>,
+}
+
+fn UsedFunctions.of(types: tables::TypeStore, functions: PackageFunctions) UsedFunctions {
     let first: u32 = types.first_signature()
-    var bodied = List<bool>.filled(types.package_signatures().len(), false)
+    let count: usize = types.package_signatures().len()
+    var bodied = List<bool>.filled(count, false)
     for job in functions.jobs {
         if !job.test_ {
             bodied[usize(job.slot - first)] = true
         }
     }
-    var used = UsedFunctions{ first: first, bodied: own bodied, .. }
-    var last = List<u32>.filled(questions.len(), 0)
-    for i in 0..<drafts.len() {
-        var reads = List<u32>.new()
-        var lacking: ?u32 = null
-        for k in drafts[i].reads {
-            let found: ?Leaves = leaves[usize(k)]
-            if found == null {
-                continue
-            }
-            if found.lacking != null {
-                lacking = found.lacking
-            }
-            for leaf in found.all {
-                if questions[usize(leaf)] == null {
-                    lacking = asking[usize(leaf)].tag
-                }
-                if last[usize(leaf)] != u32(i) + 1 {
-                    last[usize(leaf)] = u32(i) + 1
-                    reads->push(leaf)
-                }
-            }
-        }
-        if lacking != null {
-            let q: usize = usize(lacking)
-            if q < cells::QUESTIONS.len() {
-                drafts[i]->lacks("the question ${cells::QUESTIONS[q]}")
-            } else {
-                drafts[i]->lacks("question ${q}")
-            }
-        }
-        drafts[i].reads = own reads
-        let job: ?usize = drafts[i].job
-        if job != null && drafts[i].why == null {
-            let uses: ?BodyUses = log.uses.get(job)
-            if uses == null || !used->add(uses, today.answers.names(), mut drafts[i].uses) {
-                drafts[i]->lacks("it uses a function with no identity")
-            } else {
-                drafts[i].calls_c = uses.calls_c
-            }
-        }
-        out->push(drafts[i].why != null)
+    return UsedFunctions{
+        first: first,
+        bodied: own bodied,
+        places: List<u32>.filled(count, 0),
+        last: List<usize>.filled(count, 0),
     }
-    let root: List<u32> = spread(needs, mut out)
-    var unit_at = List<u32>.filled(drafts.len(), 0)
-    var question_at = List<?u32>.filled(questions.len(), null)
-    var kept: u32 = 0
-    for i in 0..<drafts.len() {
-        let kind = "${drafts[i].who.kind}"
-        record.kinds->put(kind.clone(), (record.kinds.get(kind) ?? 0) + 1)
-        if out[i] {
-            let cause: Draft = drafts[usize(root[i])]
-            record->leave_out(cause.why ?? "", cause.shown, usize(root[i]) == i)
-            continue
-        }
-        unit_at[i] = kept
-        kept += 1
-    }
-    for i in 0..<drafts.len() {
-        let id: ?identity::Identity = drafts[i].id
-        if out[i] || id == null {
-            continue
-        }
-        var unit = Unit{
-            id: id,
-            text: drafts[i].text,
-            shown: drafts[i].shown.clone(),
-            uses: drafts[i].uses.clone(),
-            calls_c: drafts[i].calls_c,
-            ..
-        }
-        for leaf in drafts[i].reads {
-            let q: ?Recorded = questions[usize(leaf)]
-            if question_at[usize(leaf)] == null && q != null {
-                question_at[usize(leaf)] = u32(record.questions.len())
-                record.questions->push(q)
-            }
-            unit.reads->push(question_at[usize(leaf)] ?? 0)
-        }
-        for k in needs[i] {
-            unit.needs->push(unit_at[usize(k)])
-        }
-        record.units->push(own unit)
-    }
-    record.functions = own used.all
-    return record
 }
 
-// The functions that a record's units use, each once.
-struct UsedFunctions {
-    first: u32,
-    bodied: List<bool>,
-    all: List<identity::Identity> = List<identity::Identity>.new(),
-    numbers: Map<u32, u32> = Map<u32, u32>.new(),
+// The library's functions and those without a body have none.
+fn (u: UsedFunctions).at(use: u32) ?usize {
+    let slot: u32 = use / USES
+    if slot < u.first || !u.bodied[usize(slot - u.first)] {
+        return null
+    }
+    return usize(slot - u.first)
 }
 
-// False if one has no identity. The library's functions and those without a body are left out.
-fn (u: mut UsedFunctions)->add(b: BodyUses, names: identity::Names, out: mut List<u32>) bool {
-    var how = Map<u32, u32>.new()
-    for use in [USE_NAMED, USE_VALUE, USE_REACHED] {
-        let slots: []u32
-        if use == USE_NAMED {
-            slots = b.named
-        } else if use == USE_VALUE {
-            slots = b.values
-        } else {
-            slots = b.reached
+// Whether each function that a body uses can be found again.
+fn (u: UsedFunctions).all_named(uses: []u32, today: Today) bool {
+    for use in uses {
+        if (
+            u.at(use) != null
+            && today.answers.names().functions.get(use / USES, identity::Kind.Function) == null
+        ) {
+            return false
         }
-        for slot in slots {
-            if slot >= u.first && u.bodied[usize(slot - u.first)] {
-                how->put(slot, (how.get(slot) ?? 0) | use)
-            }
-        }
-    }
-    for e in how.entries() {
-        let n: u32
-        let known: ?u32 = u.numbers.get(e.key)
-        if known == null {
-            let id: ?identity::Identity = names.functions.get(e.key, identity::Kind.Function)
-            if id == null {
-                return false
-            }
-            n = u32(u.all.len())
-            u.all->push(id)
-            u.numbers->put(e.key, n)
-        } else {
-            n = known
-        }
-        out->push(n * USES + e.value)
     }
     return true
+}
+
+// Adds what a unit does with functions, each once. Where it ends.
+fn (r: mut Record)->keep_uses(
+    log: ReadLog,
+    u: LogUnit,
+    today: Today,
+    used: mut UsedFunctions,
+) usize {
+    if u.uses == null {
+        return r.uses.len()
+    }
+    let from: usize = r.uses.len()
+    for use in log.uses[usize(u.uses.start)..<usize(u.uses.start + u.uses.len)] {
+        let at: ?usize = used.at(use)
+        if at == null {
+            continue
+        }
+        if used.last[at] > from {
+            r.uses[used.last[at] - 1] = r.uses[used.last[at] - 1] | (use % USES)
+            continue
+        }
+        if used.places[at] == 0 {
+            let id: ?identity::Identity = today.answers.names().functions.get(
+                use / USES,
+                identity::Kind.Function,
+            )
+            if id == null {
+                continue
+            }
+            r.functions->push(id)
+            used.places[at] = u32(r.functions.len())
+        }
+        r.uses->push((used.places[at] - 1) * USES + use % USES)
+        used.last[at] = r.uses.len()
+    }
+    return r.uses.len()
+}
+
+fn (log: ReadLog).tell(
+    why: []u32,
+    root: []u32,
+    out: []bool,
+    ids: []?identity::Identity,
+    types: tables::TypeStore,
+    units: []tables::Unit,
+    functions: PackageFunctions,
+) Told {
+    var told = Told{ .. }
+    for i, u in log.units {
+        if !u.visited {
+            continue
+        }
+        let kind = "${u.who.kind}"
+        told.kinds->put(kind.clone(), (told.kinds.get(kind) ?? 0) + 1)
+        if !out[i] {
+            told.shown->push(u.shown(types, units, functions))
+            continue
+        }
+        let id: ?identity::Identity = ids[i]
+        if why[i] == UNREACHED && id != null {
+            told.unreached->add(id)
+        }
+        let cause = usize(root[i])
+        told->leave_out(
+            why_text(why[cause]),
+            log.units[cause].shown(types, units, functions),
+            cause == i,
+        )
+    }
+    return told
 }
 
 fn first_before(a: [2]u64, b: [2]u64) bool {
     return a[0] < b[0] || (a[0] == b[0] && a[1] < b[1])
 }
 
-fn (r: mut Record)->leave_out(why: String, shown: String, itself: bool) {
-    var had: LeftOut = r.left_out->remove(why) ?? LeftOut{ first: shown.clone(), .. }
+fn (t: mut Told)->leave_out(why: String, shown: String, itself: bool) {
+    var had: LeftOut = t.left_out->remove(why) ?? LeftOut{ first: shown.clone(), .. }
     if itself {
         had.count += 1
     } else {
         had.needing += 1
     }
-    r.left_out->put(why.clone(), own had)
+    t.left_out->put(why.clone(), own had)
 }
 
 // For each unit whether its result may differ today: its text or an answer does, or it needs one
@@ -803,23 +1123,23 @@ fn (r: Record).stale(
         }
     }
     var marked = List<bool>.new()
-    var needs = List<List<u32>>.new()
-    for u in r.units {
+    var ends = List<usize>.new()
+    for i, u in r.units {
         var stale = false
         if u.text != null {
             let now: ?identity::Answer = texts.get(u.id)
             stale = now == null || now != u.text
         }
-        for k in u.reads {
+        for k in r.reads_of(i) {
             stale = stale || !same[usize(k)]
         }
-        for k in u.uses {
+        for k in r.uses_of(i) {
             stale = stale || slots[usize(k / USES)] == null
         }
         marked->push(stale)
-        needs->push(u.needs.clone())
+        ends->push(u.needs)
     }
-    spread(needs, mut marked)
+    spread(r.needs, ends, mut marked)
     var unchanged = List<?u32>.filled(functions.jobs.len(), null)
     for i, u in r.units {
         let k: ?usize = jobs.get(u.id)
@@ -841,10 +1161,9 @@ struct Compared {
 }
 
 // What a body did when it was checked, by today's slots.
-fn (r: Record).uses(unit: u32, slots: []?u32) BodyUses {
-    let u: Unit = r.units[usize(unit)]
-    var out = BodyUses{ calls_c: u.calls_c, .. }
-    for k in u.uses {
+fn (r: Record).body_uses(unit: u32, slots: []?u32) BodyUses {
+    var out = BodyUses{ calls_c: r.units[usize(unit)].calls_c, .. }
+    for k in r.uses_of(usize(unit)) {
         let slot: ?u32 = slots[usize(k / USES)]
         if slot == null {
             continue
@@ -874,49 +1193,56 @@ fn (r: Record).differences(stale: []bool, now: Record) List<String> {
         if stale[i] {
             continue
         }
+        let shown: String = r.shown_at(i)
         let k: ?u32 = at.get(u.id)
         if k == null {
             // An instance or a type is gone when nobody needs it: each unit's needs are compared.
-            if u.text != null && !now.unreached.contains(u.id) {
-                out->push("differs: ${u.shown} isn't there any more, or says something")
+            if u.text != null && (now.told == null || !now.told.unreached.contains(u.id)) {
+                out->push("differs: ${shown} isn't there any more, or says something")
             }
             continue
         }
-        let today: Unit = now.units[usize(k)]
-        if today.text != u.text {
-            out->push("differs: ${u.shown} has another text")
+        if now.units[usize(k)].text != u.text {
+            out->push("differs: ${shown} has another text")
         }
         var needs = Set<identity::Identity>.new()
-        for n in u.needs {
+        for n in r.needs_of(i) {
             needs->add(r.units[usize(n)].id)
         }
         var found = Set<identity::Identity>.new()
-        for n in today.needs {
+        for n in now.needs_of(usize(k)) {
             found->add(now.units[usize(n)].id)
             if !needs.contains(now.units[usize(n)].id) {
-                out->push("differs: ${u.shown} needs ${now.units[usize(n)].shown} too")
+                out->push("differs: ${shown} needs ${now.shown_at(usize(n))} too")
             }
         }
         if needs.len() != found.len() {
-            out->push("differs: ${u.shown} needs ${needs.len()}, not ${found.len()}")
+            out->push("differs: ${shown} needs ${needs.len()}, not ${found.len()}")
         }
     }
     return out
 }
 
+fn (r: Record).shown_at(i: usize) String {
+    if r.told == null || i >= r.told.shown.len() {
+        return r.units[i].id.shown()
+    }
+    return r.told.shown[i].clone()
+}
+
 // All that is recorded, in an order that isn't this build's.
 fn (r: Record).shown() String {
     var units = List<String>.new()
-    for u in r.units {
+    for i, u in r.units {
         var parts = List<String>.new()
-        for k in u.reads {
+        for k in r.reads_of(i) {
             let q: Recorded = r.questions[usize(k)]
             parts->push("asks ${q.tag} ${q.about.shown()} ${q.name} ${q.says.shown()}")
         }
-        for k in u.needs {
+        for k in r.needs_of(i) {
             parts->push("needs ${r.units[usize(k)].id.shown()}")
         }
-        for k in u.uses {
+        for k in r.uses_of(i) {
             parts->push("uses ${r.functions[usize(k / USES)].shown()} ${k % USES}")
         }
         if u.calls_c {
@@ -950,23 +1276,28 @@ fn (r: Record).report() List<String> {
     var out = List<String>.new()
     out->push("${r.units.len()} units and ${r.questions.len()} questions recorded")
     out->push("record ${identity::Answer.of_text(r.shown()).shown()}")
-    for e in r.kinds.entries() {
-        out->push("${e.value} of kind ${e.key}")
-    }
-    for e in r.left_out.entries() {
-        let v: LeftOut = e.value
-        out->push("${v.count} left out, and ${v.needing} that need them: ${e.key}, as `${v.first}`")
+    if r.told != null {
+        for e in r.told.kinds.entries() {
+            out->push("${e.value} of kind ${e.key}")
+        }
+        for e in r.told.left_out.entries() {
+            let v: LeftOut = e.value
+            out->push(
+                "${v.count} left out, and ${v.needing} that need them: ${e.key}, as `${v.first}`",
+            )
+        }
     }
     var askers = Map<String, u32>.new()
-    for u in r.units {
-        for k in u.reads {
-            let q: Recorded = r.questions[usize(k)]
-            var name = "${cells::QUESTIONS[usize(q.tag)]}"
-            if q.whole {
-                name = "all of ${name}"
-            }
-            askers->put(name.clone(), (askers.get(name) ?? 0) + 1)
+    let any: u64 = cells::name_hash("")
+    let all: identity::Identity = tables::any_subject()
+    for k in r.reads {
+        let q: Recorded = r.questions[usize(k)]
+        var name = "${cells::QUESTIONS[usize(q.tag)]}"
+        if q.name == any || q.about == all {
+            // About all that the table has.
+            name = "all of ${name}"
         }
+        askers->put(name.clone(), (askers.get(name) ?? 0) + 1)
     }
     for e in askers.entries() {
         out->push("asked by ${e.value}: ${e.key}")
