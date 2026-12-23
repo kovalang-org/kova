@@ -22,13 +22,14 @@ Everything follows from the seed it prints (by default the checked-out commit's)
 
 ## Units made in another order
 
-A stored function is linked when everything its code was made from is the same, so each unit of code must note all it read, whatever was made before it. `python3 tools/incremental/orders.py KOVA MODE...` builds each program three times: as usual, with its functions planned last to first (`KOVA_INTERNAL_PLAN_BACKWARDS`), and with its units made last to first (`KOVA_INTERNAL_UNITS_BACKWARDS`). The two are apart because the plan numbers the units: both at once make many of them in the usual order again. Each build writes out every unit's reads and definitions (`KOVA_INTERNAL_UNIT_READS=FILE`) under names that hold in every order. Products, output and every unit must be the same, and a unit may make only definitions named for it. So the lane fails on a read that only the first to ask notes, and on one noted for the wrong unit. It also fails where it would prove nothing: a program that builds with no image compared, units made in one order every time, one name for two things.
+A stored function is linked when everything its code was made from is the same, so each unit of code must note all it read, whatever was made before it. `python3 tools/incremental/orders.py KOVA MODE...` builds each program three times: as usual, with its functions planned last to first (`KOVA_INTERNAL_PLAN_BACKWARDS`), and with its units made last to first (`KOVA_INTERNAL_UNITS_BACKWARDS`). The two are apart because the plan numbers the units: both at once make many of them in the usual order again. Each build writes out every unit's reads and definitions (`KOVA_INTERNAL_UNIT_READS=FILE`) under names that hold in every order. Products, output and every unit must be the same, and a unit may make only definitions named for it. So the lane fails on a read that only the first to ask notes, and on one noted for the wrong unit. It also fails where it would prove nothing: a program that builds with no image compared, one name for two things, or a kind of code whose units came in one order every time in a whole mode.
 
 It can't see:
 
 - **A read that no unit notes in any order.** A planted one passes, and so does one that the first to ask loses if only one unit of the program asks. The types of `src/cells` are what makes reading note, and the reuse lanes above find what an unnoted read breaks, once a command reuses.
 - **A read that one phase notes and a later one shares.** Start-up is made first in every order, then the operators that others inline, then all else, and cleanups last; only the order within a phase changes.
-- Another order of checking bodies. The `check` pass does that.
+
+One more build checks the function bodies last to first (`KOVA_INTERNAL_CHECK_BACKWARDS`) and must end like the first, though it may print its lines in another order. Types and bodies are numbered in the order of checking, so units aren't compared there. The `check` pass over the cases compares the messages of both orders.
 
 | Mode | What it compares | Run by |
 |---|---|---|
@@ -37,7 +38,7 @@ It can't see:
 | `packages` | The Kova programs under `bench/` | `build-pairs` |
 | `cases` | Every test case | `build-pairs` |
 
-`fast`'s part takes 5 seconds and 11 CPU-seconds; every case, about 6 minutes and 15 CPU-minutes with 8 jobs. [test_order_lane.py](../test_order_lane.py) plants each kind of difference in a stand-in for the compiler.
+`fast`'s part takes 3 to 5 seconds and 11 CPU-seconds on an idle machine; every case, 10 CPU-minutes, or 2.5 minutes on 14 cores. [test_order_lane.py](../test_order_lane.py) plants each kind of difference in a stand-in for the compiler.
 
 ## Cached against uncached commands
 

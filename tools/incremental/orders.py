@@ -12,15 +12,15 @@ last to first (KOVA_INTERNAL_UNITS_BACKWARDS). All must
   - make the same units, each of which asked the same questions and made the same definitions, all of them named for it.
 
 A read that is noted only by the unit that asked first, or for a unit that happened to be made before, differs. A program
-fails too if it was built and no image was compared, if units of some scope were made in one order every time, or if a name
-stands for two things, which would hide a difference between them.
+fails too if it was built and no image was compared, or if a name stands for two things, which would hide a difference between
+them; and a mode fails if the units of some scope were made in one order every time.
 
 Not seen here:
   - a read that no unit notes in any order: the types of `src/cells` have to note it;
   - one that only start-up notes, or an operator that others inline, and others share: start-up is made first in every
     order, then those operators, and cleanups last.
 
-A third build checks the function bodies last to first (KOVA_INTERNAL_CHECK_BACKWARDS) and must end like the first. Types and
+A last build checks the function bodies last to first (KOVA_INTERNAL_CHECK_BACKWARDS) and must end like the first. Types and
 bodies are numbered in the order of checking, so its units aren't compared, nor its messages: `check_cases.py` does that.
 
 modes:
@@ -49,6 +49,7 @@ ROOT = reuse.ROOT
 COMMANDS = ('build', 'test')
 # The plan numbers the units, so both switches at once would make many of them in the usual order again.
 ORDERS = {'planned backwards': {'KOVA_INTERNAL_PLAN_BACKWARDS': '1'}, 'made backwards': {'KOVA_INTERNAL_UNITS_BACKWARDS': '1'}}
+CHECKED = 'checked backwards'
 SHOWN = 6  # of each kind of difference
 
 
@@ -93,7 +94,8 @@ def images(dump):
             found[-1].numbers[tag, name].add(number)
         elif kind == 'made':
             unit['made'].append(row[0])
-            found[-1].turns[SCOPE.match(row[0])[0]][name] = None
+            if name != 'startup':
+                found[-1].turns[SCOPE.match(row[0])[0]][name] = None
         else:
             raise ValueError(f'a line of the units: {line!r}')
     for image in found:
@@ -155,14 +157,20 @@ def untrue(images_by_order):
     for images in images_by_order.values():
         for image in images:
             found += [f'one name for two things: {clash}' for clash in some(image.clashes())]
-    usual, *others = images_by_order.values()
-    for image, *reordered in zip(usual, *others):
-        found += [f'in the same order every time: {scope}: {"; ".join(some([*turn]))}' for scope, turn in image.turns.items()
-                  if scope != 'core cleanup'  # it may be found in the code of another, and then comes after it
-                  and len(turn) > 1 and all([*turn] == [*other.turns[scope]] for other in reordered)]
-        found += [f'not its own: {line}' for line in some([
-            f'unit {name} made {made}' for name, unit in image.units.items() for made in unit['made'] if foreign(name, made)])]
+            found += [f'not its own: {line}' for line in some([
+                f'unit {name} made {made}' for name, unit in image.units.items() for made in unit['made'] if foreign(name, made)])]
     return [*dict.fromkeys(found)]
+
+
+def turned(images_by_order):
+    """For each scope with several units in one image, whether some order made them in another."""
+    usual, *others = images_by_order.values()
+    found = defaultdict(bool)
+    for image, *reordered in zip(usual, *others):
+        for scope, turn in image.turns.items():
+            if len(turn) > 1:
+                found[scope] |= any([*turn] != [*other.turns[scope]] for other in reordered)
+    return found
 
 
 class Orders:
@@ -194,20 +202,26 @@ class Orders:
         return reuse.Result(parts, ''), images(dump.read_text(errors='replace')) if dump.exists() else []
 
     def compare(self, program, command):
-        """What is wrong with one program under one command, and how many units and questions were compared."""
+        """Prints what is wrong with one program under one command. How much was compared, whether it failed, and `turned`."""
         with tempfile.TemporaryDirectory(dir=self.work) as folder:
             ran = {order: self.run(program, command, Path(folder), switches) for order, switches in {'as usual': {}, **ORDERS}.items()}
+            checked, _ = self.run(program, command, Path(folder), {'KOVA_INTERNAL_CHECK_BACKWARDS': '1'})
         usual, one = ran['as usual']
         wrong = []
         for order in ORDERS:
             result, other = ran[order]
             wrong += [f'{order}: {text}' for text in reuse.differences(usual, result, 'as usual', order)]
             wrong += differences(one, other, order, self.names)
-        wrong += untrue({order: images for order, (_, images) in ran.items()})
+        checked.parts['diagnostics'] = usual.parts['diagnostics']
+        if sorted(checked.parts['output'].splitlines()) == sorted(usual.parts['output'].splitlines()):
+            checked.parts['output'] = usual.parts['output']  # which files got types is told in the order of checking
+        wrong += [f'{CHECKED}: {text}' for text in reuse.differences(usual, checked, 'as usual', CHECKED)]
+        images_by_order = {order: found for order, (_, found) in ran.items()}
+        wrong += untrue(images_by_order)
         code = usual.parts['exit']
         if code < 0 or program.must_build and code != 0:
             wrong.append(f'exit {code}: ' + usual.parts['diagnostics'][-2000:] + usual.parts['output'][-2000:])
-        elif code == 0 and not one:
+        elif code == 0 and (program.must_build or usual.parts['products'] or usual.parts.get('functions')) and not one:
             wrong.append('no image was compared')
         counts = Counter(programs=1, images=len(one), units=sum(len(image.units) for image in one),
                          questions=sum(len(unit['asked']) for image in one for unit in image.units.values()),
@@ -215,16 +229,18 @@ class Orders:
         if wrong:
             print(f'DIFFERS {program.name}: {command}', *('  ' + line for line in wrong),
                   '  again: ' + self.repeat(program.name, command), sep='\n', flush=True)
-        return counts, bool(wrong)
+        return counts, bool(wrong), turned(images_by_order)
 
     def mode(self, name, programs):
         """Every program under every command: how many failed."""
-        failed = 0
+        failed, scopes = 0, defaultdict(bool)
         with ThreadPoolExecutor(self.jobs) as pool:
             work = [(command, pool.submit(self.compare, program, command)) for program in programs for command in self.commands]
             totals = defaultdict(Counter)
             for command, done in work:
-                counts, wrong = done.result()
+                counts, wrong, differs = done.result()
+                for scope, other in differs.items():
+                    scopes[scope] |= other
                 totals[command] += counts
                 failed += wrong
         for command in self.commands:
@@ -234,6 +250,10 @@ class Orders:
             if not n['questions']:
                 print(f'DIFFERS {name}: {command}: nothing was compared')
                 failed += 1
+        # One image may leave no choice, as where each function is found in the one before. A whole mode doesn't.
+        if stuck := sorted(scope for scope, other in scopes.items() if not other) if len(programs) > 1 else []:
+            print(f'DIFFERS {name}: in the same order every time: {", ".join(stuck)}')
+            failed += 1
         return failed
 
 
