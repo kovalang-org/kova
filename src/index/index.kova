@@ -27,10 +27,13 @@ const FILE_IMPORTS: usize = 12
 // What reading the C headers looked at, in a form that only its reader knows.
 const HEADERS: usize = 13
 
-const PARTS: usize = 14
+// The types that a body or a head has values of.
+const HELD: usize = 14
+
+const PARTS: usize = 15
 
 // The bytes of a row, by part.
-const WIDTHS: [14]usize = [32, 40, 16, 4, 56, 12, 24, 4, 4, 4, 4, 12, 8, 1]
+const WIDTHS: [15]usize = [32, 40, 16, 4, 56, 12, 24, 4, 4, 4, 4, 12, 16, 1, 4]
 
 // No row.
 pub const NONE: u32 = u32.MAX
@@ -86,11 +89,20 @@ pub const SAID: u32 = 1 << 10
 
 pub const MAIN: u32 = 1 << 11
 
+// An interface gives it its signature, and may call it.
+pub const FIXED: u32 = 1 << 12
+
+// What the types it holds and the functions it uses come to for it was checked, as what the program
+// starts, or an interface, led to it. It is still on where nothing does any more: each later change of
+// those is followed whoever leads to it. It may be off where a slice couldn't tell that something does,
+// and then a later one holds the body once more.
+pub const LIVE: u32 = 1 << 13
+
 // Of the program: a function in it is marked for C.
 pub const ANY_MARK: u32 = 1
 
-// Of a file: it imports `c`.
-pub const IMPORTS_C: u32 = 1
+// Of a file: something is said of it, or of an import, so that a later check reads it as an edited one.
+pub const FILE_SAID: u32 = 1
 
 // How a body uses a function, below the function's row.
 pub const CALLED: u32 = 1
@@ -125,6 +137,19 @@ pub struct Declaration {
 
 pub fn (d: Declaration).kind() u32 {
     return d.flags & KIND_BITS
+}
+
+// Whether what has `flags` is a type or a constant that a check says of when nothing in its module names
+// it. C reads an exported constant by its name, and an exported struct only by what a function takes or
+// gives.
+pub fn is_hidden(flags: u32) bool {
+    let kind: u32 = flags & KIND_BITS
+    return (
+        (flags & PUBLIC) == 0
+        && kind != Kind.Function.tag()
+        && kind != Kind.Test.tag()
+        && (kind == Kind.Struct.tag() || (flags & EXPORT) == 0)
+    )
 }
 
 pub fn (d: Declaration).has(flag: u32) bool {
@@ -190,6 +215,11 @@ pub fn key(scope: u64, owner: String, name: String) u64 {
     return image::wyhash(image::wyhash(scope, owner), name)
 }
 
+// `word` of its bytes.
+pub fn word_of(name: []u8) u64 {
+    return image::wyhash(0, name)
+}
+
 // The hash of a word, as `Declaration.name` has it.
 pub fn word(name: String) u64 {
     return image::wyhash(0, name)
@@ -206,6 +236,14 @@ fn put_word(out: mut List<u8>, v: u64) {
 
 fn put_number(out: mut List<u8>, v: u32) {
     out->append(u32.to_little_endian(v))
+}
+
+fn put_run(out: mut List<u8>, all: []u32, of: Span) {
+    if of.from != NONE {
+        for v in all[usize(of.from)..<usize(of.end)] {
+            put_number(mut out, v)
+        }
+    }
 }
 
 fn word_in(all: []u8, at: usize) u64 {
@@ -225,8 +263,7 @@ fn (a: Named).before(b: Named) bool {
     return a.key < b.key || (a.key == b.key && a.row < b.row)
 }
 
-// A run in a list that grows: `NONE` begins it where there is none.
-// By the bits of their keys from `shift` on, which are less than `count`; those alike in these stay in
+// In order by the bits of their keys from `shift` on, which are less than `count`; those alike in these stay in
 // order.
 fn spread(all: []Named, count: usize, shift: u64) List<Named> {
     var starts = List<u32>.filled(count + 1, 0)
@@ -245,6 +282,7 @@ fn spread(all: []Named, count: usize, shift: u64) List<Named> {
     return out
 }
 
+// A run in a list that grows: `NONE` begins it where there is none.
 struct Span {
     from: u32 = NONE,
     end: u32 = NONE,
@@ -300,10 +338,14 @@ pub struct Draft {
     uses: List<u32> = List<u32>.new(),
     // By row, where in `uses` the body at hand has it, if it does.
     placed: List<u32> = List<u32>.new(),
+    // By row, its part of `held`: the types that its body or its head has values of. `held_at` is as `placed`.
+    holders: List<Span> = List<Span>.new(),
+    held: List<u32> = List<u32>.new(),
+    held_at: List<u32> = List<u32>.new(),
     // By file, the rows that it uses of its module, for the warnings about what nothing uses.
     file_uses: List<List<u32>> = List<List<u32>>.new(),
-    // By file, its imports.
-    file_imports: List<List<u64>> = List<List<u64>>.new(),
+    // By file, its imports: the `import_word` of each, and the scope of its module.
+    file_imports: List<List<[2]u64>> = List<List<[2]u64>>.new(),
 }
 
 pub fn Draft.new() Draft {
@@ -316,11 +358,18 @@ pub fn (d: mut Draft)->reserve(n: usize) {
     d.names->reserve(n)
     d.used->reserve(n)
     d.placed->reserve(n)
+    d.holders->reserve(n)
+    d.held_at->reserve(n)
+}
+
+// Something is said of file number `file`.
+pub fn (d: mut Draft)->said(file: usize) {
+    d.files[file].flags |= FILE_SAID
 }
 
 // The files come in the order of the check, each followed by its declarations as they are written.
 // `scope` is its module's.
-pub fn (d: mut Draft)->file(who: u64, scope: u64, size: u32, rest: u64, flags: u32) {
+pub fn (d: mut Draft)->file(who: u64, scope: u64, size: u32, rest: u64) {
     let known: ?u32 = d.by_path.get(scope)
     let module: u32
     if known != null {
@@ -339,17 +388,20 @@ pub fn (d: mut Draft)->file(who: u64, scope: u64, size: u32, rest: u64, flags: u
             module: module,
             first: first,
             end: first,
-            flags: flags,
+            flags: 0,
         },
     )
     d.file_uses->push(List<u32>.new())
-    d.file_imports->push(List<u64>.new())
+    d.file_imports->push(List<[2]u64>.new())
 }
 
 // The last file imports the module of `path`, which goes by `bind` in it.
 pub fn (d: mut Draft)->imports(bind: String, path: String) {
-    d.file_imports[d.files.len() - 1]->push(import_word(bind, path))
-    let scope: u64 = scope_of(path)
+    d->import_of(import_word(bind, path), scope_of(path))
+}
+
+fn (d: mut Draft)->import_of(bound: u64, scope: u64) {
+    d.file_imports[d.files.len() - 1]->push([bound, scope])
     let module = usize(d.files[d.files.len() - 1].module)
     if !d.modules[module].imports.contains(scope) {
         d.modules[module].imports->push(scope)
@@ -393,6 +445,8 @@ pub fn (d: mut Draft)->declarations(rows: []Declaration) {
         )
         d.used->push(Span{ .. })
         d.placed->push(0)
+        d.holders->push(Span{ .. })
+        d.held_at->push(0)
     }
     let last: usize = d.files.len() - 1
     d.files[last].end = u32(d.decls.len())
@@ -401,6 +455,24 @@ pub fn (d: mut Draft)->declarations(rows: []Declaration) {
 // The digest of its text without a body.
 pub fn (d: Draft).head(row: u32) u64 {
     return d.decls[usize(row)].head
+}
+
+pub fn (d: Draft).start(row: u32) u32 {
+    return d.decls[usize(row)].start
+}
+
+pub fn (d: Draft).rows_of(file: usize) Rows {
+    return Rows{ from: usize(d.files[file].first), end: usize(d.files[file].end) }
+}
+
+// Whether a declaration of it has the flag.
+pub fn (d: Draft).any_has(flag: u32) bool {
+    for row in d.decls {
+        if (row.flags & flag) != 0 {
+            return true
+        }
+    }
+    return false
 }
 
 // The declaration of `file` in whose text `at` is.
@@ -425,6 +497,23 @@ pub fn (d: Draft).row_at(file: usize, at: u32) u32 {
 // Adds what only the tables or the body say of a declaration.
 pub fn (d: mut Draft)->flag(row: u32, flags: u32) {
     d.decls[usize(row)].flags |= flags
+}
+
+pub fn (d: Draft).file_of(row: u32) ?usize {
+    for i, f in d.files {
+        if f.first <= row && row < f.end {
+            return i
+        }
+    }
+    return null
+}
+
+pub fn (d: Draft).kind(row: u32) u32 {
+    return d.decls[usize(row)].flags & KIND_BITS
+}
+
+pub fn (d: Draft).has(row: u32, flag: u32) bool {
+    return (d.decls[usize(row)].flags & flag) != 0
 }
 
 pub fn (d: Draft).count() usize {
@@ -465,6 +554,73 @@ pub fn (d: mut Draft)->use(from: usize, u: u32) {
     }
     d.placed[of] = u32(d.uses.len())
     d.uses->push(u)
+}
+
+// The body or a head at `row` comes next, by `holding`, until `end_held`.
+pub fn (d: Draft).begin_held() usize {
+    return d.held.len()
+}
+
+// It has a value of the type at `of`.
+pub fn (d: mut Draft)->holding(from: usize, of: u32) {
+    let place = usize(d.held_at[usize(of)])
+    if place >= from && place < d.held.len() && d.held[place] == of {
+        return
+    }
+    d.held_at[usize(of)] = u32(d.held.len())
+    d.held->push(of)
+}
+
+pub fn (d: mut Draft)->end_held(row: u32, from: usize) {
+    let before: Span = d.holders[usize(row)]
+    if before.from != NONE {
+        for i in before.from..<before.end {
+            let of: u32 = d.held[usize(i)]
+            d->holding(from, of)
+        }
+    }
+    d.holders[usize(row)] = Span{ from: u32(from), end: u32(d.held.len()) }
+}
+
+// What `row` has values of, so far.
+pub fn (d: Draft).held_by(row: u32) []u32 in d {
+    let of: Span = d.holders[usize(row)]
+    if of.from == NONE {
+        return []
+    }
+    return d.held[usize(of.from)..<usize(of.end)]
+}
+
+// By the row of a type, what it holds or implements.
+pub struct Within {
+    next: Map<u32, List<u32>>,
+}
+
+pub fn (d: Draft).within() Within {
+    var next = Map<u32, List<u32>>.new()
+    for t in d.types {
+        var all = List<u32>.from(d.held_by(t.row))
+        for h in d.holds[usize(t.holds.from)..<usize(t.holds.end)] {
+            all->push(h >> 1)
+        }
+        next->put(t.row, own all)
+    }
+    return Within{ next: own next }
+}
+
+// `rows`, and what is within them at any depth.
+pub fn (w: Within).all_of(rows: []u32) Set<u32> {
+    var out = Set<u32>.from(rows)
+    var work = List<u32>.from(rows)
+    for let row = work->pop() {
+        for of in w.next.get(row).clone() ?? List<u32>.new() {
+            if !out.contains(of) {
+                out->add(of)
+                work->push(of)
+            }
+        }
+    }
+    return out
 }
 
 // What the type at `row` is by itself, and what it holds: each once, twice its row, and one more if
@@ -512,6 +668,7 @@ fn (d: Draft).row_of(sought: u64) u32 {
 pub fn (d: own Draft).parts(context: [2]u64, biggest: u32, flags: u32) List<List<u8>> {
     var draft: Draft = own d
     draft.placed = List<u32>.new()
+    draft.held_at = List<u32>.new()
     var out = List<List<u8>>.new()
     for _ in 0..<PARTS {
         out->push(List<u8>.new())
@@ -546,6 +703,7 @@ pub fn (d: own Draft).parts(context: [2]u64, biggest: u32, flags: u32) List<List
     var owned: usize = 0
     out[DECLS]->reserve((draft.decls.len() + 1) * WIDTHS[DECLS])
     out[USES]->reserve(draft.uses.len() * 4)
+    out[HELD]->reserve(draft.held.len() * 4)
     for i, row in draft.decls {
         var owner: u32 = NONE
         for owned < draft.owned.len() && usize(draft.owned[owned].row) == i {
@@ -568,19 +726,21 @@ pub fn (d: own Draft).parts(context: [2]u64, biggest: u32, flags: u32) List<List
         put_number(mut out[DECLS], owner)
         put_number(mut out[DECLS], row.flags)
         put_number(mut out[DECLS], u32(out[USES].len() / 4))
-        put_word(mut out[DECLS], 0)
-        let span: Span = draft.used[i]
-        if span.from != NONE {
-            for u in draft.uses[usize(span.from)..<usize(span.end)] {
-                put_number(mut out[USES], u)
-            }
+        put_number(mut out[DECLS], u32(out[HELD].len() / 4))
+        put_number(mut out[DECLS], 0)
+        // One with a message is checked each time. It may be a guess at what it means to use, which rests
+        // on more than what it names.
+        if (row.flags & SAID) == 0 {
+            put_run(mut out[USES], draft.uses, draft.used[i])
         }
+        put_run(mut out[HELD], draft.held, draft.holders[i])
     }
     for _ in 0..<(WIDTHS[DECLS] - 12) {
         out[DECLS]->push(0)
     }
     put_number(mut out[DECLS], u32(out[USES].len() / 4))
-    put_word(mut out[DECLS], 0)
+    put_number(mut out[DECLS], u32(out[HELD].len() / 4))
+    put_number(mut out[DECLS], 0)
     draft->types_out(spread(methods, draft.decls.len(), 0), mut out)
     return out
 }
@@ -596,7 +756,8 @@ fn (d: Draft).files_out(out: mut List<List<u8>>) {
         put_number(mut out[FILES], f.flags)
         put_number(mut out[FILES], u32(out[FILE_IMPORTS].len() / WIDTHS[FILE_IMPORTS]))
         for w in d.file_imports[i] {
-            put_word(mut out[FILE_IMPORTS], w)
+            put_word(mut out[FILE_IMPORTS], w[0])
+            put_word(mut out[FILE_IMPORTS], w[1])
         }
         var used: List<u32> = d.file_uses[i].clone()
         used->sort()
@@ -692,6 +853,8 @@ pub fn write_parts(parts: []List<u8>, headers: []u8, filler: mut reuse::Filler, 
 enum Bytes {
     Stored {
         file: reuse::File,
+        // By part, where it is in the file.
+        spans: List<[2]usize>,
     },
     Held {
         parts: List<List<u8>>,
@@ -704,13 +867,49 @@ pub struct Index {
 
 // Null for a damaged file. Every checksum is checked here, once.
 pub fn Index.open(file: own reuse::File) ?Index {
+    var spans = List<[2]usize>.new()
     for part in 0..<PARTS {
         let item: ?[]u8 = file.item(part, 0)
         if item == null || !fits(part, item.len()) {
             return null
         }
+        spans->push(file.item_span(part, 0))
     }
-    return Index{ bytes: Bytes.Stored{ file: own file } }
+    return Index{ bytes: Bytes.Stored{ file: own file, spans: own spans } }
+}
+
+// How far the program that `file` is of is from one with files of the sizes `now`, in bytes of text: that
+// of each file with another size, new or gone. An edit that leaves the size counts for nothing, which only
+// makes a poorer choice. Null if the file is damaged; with another context it's as far as can be.
+pub fn distance(file: reuse::File, context: [2]u64, now: Map<u64, usize>) ?usize {
+    let program: ?[]u8 = file.item(PROGRAM, 0)
+    let files: ?[]u8 = file.item(FILES, 0)
+    if (
+        program == null
+        || files == null
+        || !fits(PROGRAM, program.len())
+        || !fits(FILES, files.len())
+    ) {
+        return null
+    }
+    if [word_in(program, 0), word_in(program, 8)] != context {
+        return usize.MAX
+    }
+    var far: usize = 0
+    for size in now.values() {
+        far += size
+    }
+    for i in 0..<(files.len() / WIDTHS[FILES] - 1) {
+        let row: []u8 = files[(i * WIDTHS[FILES])..]
+        let size = usize(number_at(row, 4))
+        let today: ?usize = now.get(word_in(row, 0))
+        if today == null {
+            far += size
+        } else if today == size {
+            far -= size
+        }
+    }
+    return far
 }
 
 // One that was never written.
@@ -729,7 +928,7 @@ fn fits(part: usize, size: usize) bool {
 
 fn (x: Index).part(i: usize) []u8 in x {
     match x.bytes {
-        Bytes.Stored => return x.bytes.file.checked_item(i, 0)
+        Bytes.Stored => return x.bytes.file.bytes_at(x.bytes.spans[i])
         Bytes.Held => return x.bytes.parts[i]
     }
 }
@@ -774,13 +973,14 @@ pub fn (x: Index).file_uses(i: usize) []u8 in x {
     return x.run(FILE_USES, number_at(all, 7), number_at(all, 17))
 }
 
-// The `import_word` of each import of file `i`, in the order written.
-pub fn (x: Index).file_imports(i: usize) List<u64> {
+// Of each import of file `i`, in the order written, its `import_word` and its module's scope.
+pub fn (x: Index).file_imports(i: usize) List<[2]u64> {
     let all: []u8 = x.part(FILES)[(i * WIDTHS[FILES])..]
     let run: []u8 = x.run(FILE_IMPORTS, number_at(all, 9), number_at(all, 19))
-    var out = List<u64>.new()
+    var out = List<[2]u64>.new()
     for k in 0..<(run.len() / WIDTHS[FILE_IMPORTS]) {
-        out->push(word_in(run, k * WIDTHS[FILE_IMPORTS]))
+        let at: usize = k * WIDTHS[FILE_IMPORTS]
+        out->push([word_in(run, at), word_in(run, at + 8)])
     }
     return out
 }
@@ -822,6 +1022,13 @@ pub fn (x: Index).declaration(row: u32) Declaration {
 pub fn (x: Index).uses(row: u32) []u8 in x {
     let all: []u8 = x.part(DECLS)[(usize(row) * WIDTHS[DECLS])..]
     return x.run(USES, number_at(all, 11), number_at(all, 25))
+}
+
+// The rows of the types that a body has values of, each once and in no order: numbers for `number_at`.
+// Those that such a type holds aren't among them, but its arguments are.
+pub fn (x: Index).held(row: u32) []u8 in x {
+    let all: []u8 = x.part(DECLS)[(usize(row) * WIDTHS[DECLS])..]
+    return x.run(HELD, number_at(all, 12), number_at(all, 26))
 }
 
 fn (x: Index).run(part: usize, from: u32, end: u32) []u8 in x {

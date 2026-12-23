@@ -1,0 +1,210 @@
+//! An index of a program from an earlier one's and from what a check of a slice found: each edited file
+//! as the slice has it, which has all of it, and the others as they were, but for the rows in them that
+//! the slice looked at anew.
+
+// A file of the program as it is now.
+pub struct NowFile {
+    pub scope: u64,
+    // The earlier index's, if its text is what it was.
+    pub old: ?usize = null,
+    // The slice's, if that has some of it.
+    pub fresh: ?usize = null,
+    pub rows: List<NowRow>,
+}
+
+// A declaration of it.
+pub struct NowRow {
+    // What its text says, if its file was edited.
+    pub text: ?Declaration = null,
+    pub old: u32 = NONE,
+    // The slice's row if that looked at its head anew, and if at its body.
+    pub head: u32 = NONE,
+    pub body: u32 = NONE,
+}
+
+// What isn't in a declaration's own text, by its head and by its body.
+const OF_HEAD: u32 = STAYS | FIXED
+
+const OF_BODY: u32 = CALLS_C | SAID | LIVE
+
+// The rows of now for `all`, each above `bits` bits, where `now` has them by row. One without any is of
+// what is gone, which nothing that is known uses.
+fn moved(all: []u32, bits: u32, now: []u32) List<u32> {
+    var out = List<u32>.new()
+    for n in all {
+        let row: u32 = now[usize(n >> bits)]
+        if row != NONE {
+            out->push((row << bits) | (n & ((1 << bits) - 1)))
+        }
+    }
+    return out
+}
+
+fn numbers_in(all: []u8) List<u32> {
+    var out = List<u32>.new()
+    for i in 0..<(all.len() / 4) {
+        out->push(number_at(all, i))
+    }
+    return out
+}
+
+// `from_old` and `from_slice` have the rows of now by the rows of each.
+pub fn (x: Index).merged(slice: Draft, files: []NowFile, from_old: []u32, from_slice: []u32) Draft {
+    var d = Draft.new()
+    d->reserve(from_old.len() + from_slice.len())
+    let keys: List<List<u64>> = x.keys_by_row()
+    let owners: List<List<u32>> = x.owners_by_row()
+    for i, f in files {
+        let was: File
+        let imports: List<[2]u64>
+        let uses: List<u32>
+        if f.old != null {
+            was = x.file(f.old)
+            imports = x.file_imports(f.old)
+            uses = moved(numbers_in(x.file_uses(f.old)), 0, from_old)
+        } else if f.fresh != null {
+            was = slice.files[f.fresh]
+            imports = slice.file_imports[f.fresh].clone()
+            uses = List<u32>.new()
+        } else {
+            panic("an edited file that isn't in the slice")
+        }
+        d->file(was.who, f.scope, was.size, was.rest)
+        d.files[i].flags = was.flags
+        d.file_uses[i] = own uses
+        for pair in imports {
+            d->import_of(pair[0], pair[1])
+        }
+        for r in f.rows {
+            if r.text != null {
+                d->declarations([r.text])
+            } else {
+                d->declarations([x.full_declaration(r.old, keys, owners)])
+            }
+        }
+    }
+    for i, f in files {
+        // As a file named them, some were not private, or are so no more.
+        var uses: List<u32> = d.file_uses[i].clone()
+        if f.fresh != null {
+            uses->append(moved(slice.file_uses[f.fresh], 0, from_slice))
+        }
+        d.file_uses[i]->clear()
+        for row in uses {
+            if is_hidden(d.decls[usize(row)].flags) && !d.file_uses[i].contains(row) {
+                d.file_uses[i]->push(row)
+            }
+        }
+    }
+    var types = Map<u32, usize>.new()
+    for i, t in slice.types {
+        types->put(t.row, i)
+    }
+    var row: u32 = 0
+    for f in files {
+        for r in f.rows {
+            if r.head != NONE {
+                d->flag(row, slice.decls[usize(r.head)].flags & OF_HEAD)
+                let place: ?usize = types.get(r.head)
+                if place != null {
+                    let t: DraftType = slice.types[place]
+                    let holds: []u32 = slice.holds[usize(t.holds.from)..<usize(t.holds.end)]
+                    d->type_(row, t.nature, moved(holds, 1, from_slice))
+                }
+            } else {
+                d->flag(row, x.declaration(r.old).flags & OF_HEAD)
+                let t: ?Type = x.type_of(r.old)
+                if t != null {
+                    d->type_(row, t.nature, moved(numbers_in(x.holds(t)), 1, from_old))
+                }
+            }
+            if r.body != NONE {
+                d->flag(row, slice.decls[usize(r.body)].flags & OF_BODY)
+                let used: Span = slice.used[usize(r.body)]
+                if used.from != NONE {
+                    d->put_uses(
+                        row,
+                        moved(slice.uses[usize(used.from)..<usize(used.end)], HOW_BITS, from_slice),
+                    )
+                }
+                d->put_held(row, moved(slice.held_by(r.body), 0, from_slice))
+            } else {
+                d->flag(row, x.declaration(r.old).flags & OF_BODY)
+                d->put_uses(row, moved(numbers_in(x.uses(r.old)), HOW_BITS, from_old))
+                d->put_held(row, moved(numbers_in(x.held(r.old)), 0, from_old))
+            }
+            row += 1
+        }
+    }
+    return d
+}
+
+fn (d: mut Draft)->put_uses(row: u32, all: []u32) {
+    let from: usize = d.begin_body()
+    for u in all {
+        d.uses->push(u)
+    }
+    if all.len() > 1 {
+        d.uses[from..]->sort()
+    }
+    d.used[usize(row)] = Span{ from: u32(from), end: u32(d.uses.len()) }
+}
+
+fn (d: mut Draft)->put_held(row: u32, all: []u32) {
+    let from: usize = d.begin_held()
+    for of in all {
+        d.held->push(of)
+    }
+    d.holders[usize(row)] = Span{ from: u32(from), end: u32(d.held.len()) }
+}
+
+// By row, the keys that find it.
+pub fn (x: Index).keys_by_row() List<List<u64>> {
+    var out = List<List<u64>>.filled(x.declarations(), List<u64>.new())
+    for i in 0..<x.names() {
+        out[usize(x.name_row(i))]->push(x.name_key(i))
+    }
+    return out
+}
+
+// By row, the types that it is a function of.
+fn (x: Index).owners_by_row() List<List<u32>> {
+    var out = List<List<u32>>.filled(x.declarations(), List<u32>.new())
+    for i in 0..<x.types() {
+        let t: Type = x.type_at(i)
+        for row in numbers_in(x.methods(t)) {
+            out[usize(row)]->push(t.row)
+        }
+    }
+    return out
+}
+
+// The declaration at `row` with all that a draft wants to be told of it.
+fn (x: Index).full_declaration(row: u32, keys: []List<u64>, owners: []List<u32>) Declaration {
+    var d: Declaration = x.declaration(row)
+    d.flags &= ~(OF_HEAD | OF_BODY)
+    let named: []u64 = keys[usize(row)]
+    if named.len() != 0 {
+        d.key = named[0]
+    }
+    if named.len() > 1 {
+        d.export_key = named[1]
+    }
+    // The first is the row's owner.
+    if d.owner != NONE {
+        d.owners[0] = keys[usize(d.owner)][0]
+    }
+    for of in owners[usize(row)] {
+        if of != d.owner {
+            d.owners[1] = keys[usize(of)][0]
+        }
+    }
+    let t: ?Type = x.type_of(row)
+    if t != null {
+        let all: []u8 = x.members(t)
+        for i in 0..<members_in(all) {
+            d.members->push(member_at(all, i))
+        }
+    }
+    return d
+}

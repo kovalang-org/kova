@@ -29,6 +29,10 @@ const WAIT: std::Duration = 2min
 const HOUR: std::Duration = 1h
 const WEEK: std::Duration = 7 * 24h
 const COMPILERS: usize = 2
+// A worktree whose own went takes its nearest sibling's.
+const VARIANTS: usize = 16
+// How much of a file's name all variants share: the compiler and what it's for.
+const PLACE: usize = 33
 const NEW: String = ".new"
 
 // Everything a file is for. Two builds that differ in any of it have two files.
@@ -41,6 +45,8 @@ pub struct Place {
     pub target: String,
     // Whatever else changes what is made.
     pub settings: String,
+    // Which of the project's files it is, where any of them will do: the name of a worktree. Else empty.
+    pub variant: String = "",
     // The least bytes of the project's own source for which there is a file.
     pub least: usize = LEAST,
     pub wait: std::Duration = WAIT,
@@ -95,9 +101,15 @@ fn (p: Place).slot() Slot {
     key->add(p.target)
     key->add(p.settings)
     let digest: store::Key = key.finish()
+    let last: String
+    if p.variant == "" {
+        last = hex::encode(digest[8..<16])
+    } else {
+        last = hex::encode(store::blake3(p.variant)[..<8])
+    }
     return Slot{
         dir: p.dir.clone(),
-        name: "${hex::encode(p.compiler[..<8])}-${hex::encode(digest[..<16])}",
+        name: "${hex::encode(p.compiler[..<8])}-${hex::encode(digest[..<8])}${last}",
         key: digest,
     }
 }
@@ -131,6 +143,47 @@ pub fn (p: Place).open(source: usize, io: std::Io) Found {
     return Found.Fill{ filler: own filler }
 }
 
+// Where to write the file of this place, whether or not there is one. Null while another does.
+pub fn (p: Place).fill(io: std::Io) ?Filler {
+    let slot: Slot = p.slot()
+    if fs::mkdir(p.dir, io).error != null {
+        return null
+    }
+    let draft: ?Draft = claim(p.dir, slot.name, 0s, io)
+    if draft == null {
+        return null
+    }
+    return slot.fill(own draft, io)
+}
+
+// The files of all variants.
+pub fn (p: Place).variants(io: std::Io) List<File> {
+    var out = List<File>.new()
+    let slot: Slot = p.slot()
+    let dir: fs::Dir!std::IoError = fs::Dir.open(p.dir, io)
+    if dir.error != null {
+        return out
+    }
+    let all: List<fs::DirEntry>!std::IoError = dir.readdir(io)
+    if all.error != null {
+        return out
+    }
+    for entry in all {
+        let ours: bool = (
+            entry.name.starts_with(slot.name[..<PLACE]) && compiler_of(entry.name) != null
+        )
+        if entry.kind != fs::Kind.File || !ours || entry.name.ends_with(NEW) {
+            continue
+        }
+        let one = Slot{ dir: slot.dir.clone(), name: entry.name.clone(), key: slot.key }
+        let file: ?File = one.open(false, io)
+        if file != null {
+            out->push(own file)
+        }
+    }
+    return out
+}
+
 // Opening a pipe would wait for its writer.
 fn is_file(path: String, io: std::Io) bool {
     let st: ?fs::Stat!std::IoError = fs::stat(path, io)
@@ -139,6 +192,10 @@ fn is_file(path: String, io: std::Io) bool {
 
 // The slot's file, if it is whole. Marks it as used.
 fn (s: Slot).read(io: std::Io) ?File {
+    return s.open(true, io)
+}
+
+fn (s: Slot).open(use_: bool, io: std::Io) ?File {
     let path = "${s.dir}/${s.name}"
     if !is_file(path, io) {
         return null
@@ -147,7 +204,7 @@ fn (s: Slot).read(io: std::Io) ?File {
     if input.error != null {
         return null
     }
-    if input.touch_atime(io).error != null {}
+    if use_ && input.touch_atime(io).error != null {}
     let data: image::Backing!std::IoError = image::Backing.read(own input, true, io)
     if data.error != null {
         return null
@@ -260,6 +317,12 @@ pub fn (f: File).remove(io: std::Io) {
 struct Used {
     name: String,
     at: std::Timestamp,
+    // When it was written.
+    since: std::Timestamp,
+}
+
+fn (a: Used).newer(b: Used) bool {
+    return a.since > b.since
 }
 
 fn (a: Used).later(b: Used) bool {
@@ -282,7 +345,8 @@ fn compiler_of(name: String) ?String {
 
 // Removes what nobody uses: whether a project or a worktree is gone can't be seen from here, only
 // when a file was last opened. A file has a week, or an hour if two other compilers were used
-// later. Done after publishing, as only that makes the directory grow.
+// later. Who looks for the nearest of a place's variants opens all of them, so of those only the
+// `VARIANTS` newest stay. Done after publishing, as only that makes the directory grow.
 fn sweep(path: String, now: std::Timestamp, io: std::Io) !std::IoError {
     let dir: fs::Dir = try fs::Dir.open(path, io)
     var files = List<Used>.new()
@@ -298,8 +362,8 @@ fn sweep(path: String, now: std::Timestamp, io: std::Io) !std::IoError {
         }
         let st: fs::FileSnapshot = try input.snapshot(io)
         let at: std::Timestamp = math::max(st.atime, st.mtime)
-        files->push(Used{ name: entry.name.clone(), at: at })
-        compilers->push(Used{ name: own compiler, at: at })
+        files->push(Used{ name: entry.name.clone(), at: at, since: st.mtime })
+        compilers->push(Used{ name: own compiler, at: at, since: st.mtime })
     }
     compilers->sort_by(Used.later)
     var recent = List<String>.new()
@@ -308,7 +372,18 @@ fn sweep(path: String, now: std::Timestamp, io: std::Io) !std::IoError {
             recent->push(c.name.clone())
         }
     }
+    files->sort_by(Used.newer)
+    var variants = Map<String, usize>.new()
     for f in files {
+        if !f.name.ends_with(NEW) {
+            let place: String = f.name[..<PLACE].clone()
+            let newer: usize = variants.get(place) ?? 0
+            variants->put(own place, newer + 1)
+            if newer >= VARIANTS {
+                if dir.remove_file(f.name, io).error != null {}
+                continue
+            }
+        }
         let keep: std::Duration
         if recent.contains(f.name[..<16]) {
             keep = WEEK
