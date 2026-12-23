@@ -1,0 +1,162 @@
+import std::testing
+import kova_compiler::image
+
+fn made(
+    p: mut image::Packet<image::Image>,
+    permissions: image::Permissions,
+    bytes: []u8,
+) image::Section!image::WireError {
+    return image::Section{
+        permissions: permissions,
+        alignment_log: 4,
+        bytes: try p->append_bytes(bytes),
+        ..
+    }
+}
+
+fn local(section: u32, offset: u64, size: u64) image::Symbol {
+    return image::Symbol{
+        linkage: image::Linkage.Local{
+            range: image::Range{ section: section, offset: offset, size: size },
+        },
+        ..
+    }
+}
+
+fn imported(name: image::Name) image::Symbol {
+    return image::Symbol{ linkage: image::Linkage.Imported{ name: name }, .. }
+}
+
+fn definition(name: image::Name, offset: u64, size: u64) image::Definition {
+    return image::Definition{
+        name: name,
+        range: image::Range{ section: 0, offset: offset, size: size },
+    }
+}
+
+fn defined(name: image::Name, size: u64) image::Symbol {
+    return image::Symbol{
+        linkage: image::Linkage.Global{ definition: definition(name, 0, size) },
+        ..
+    }
+}
+
+fn fixup(section: u32, offset: u64, symbol: u32, kind: u16, addend: i64) image::Fixup {
+    return image::Fixup{
+        section: section,
+        offset: offset,
+        symbol: symbol,
+        kind: kind,
+        addend: addend,
+    }
+}
+
+test "links that each bring their symbol take a few bytes" {
+    var p: image::Packet<image::Image> = image::Packet<image::Image>.new(image::Image.new())
+    let a: image::Name = try p->name("kova", "a")
+    let b: image::Name = try p->name("kova", "b")
+    let panics: image::Name = try p->name("runtime", "kova_panic")
+    let sections: [2]image::Section = [
+        try made(mut p, image::Permissions.Code, "0123456789abcdef"),
+        try made(mut p, image::Permissions.ReadOnly, "first and second"),
+    ]
+    try p.rows->append_fragment(
+        sections,
+        [
+            defined(a, 16),
+            local(1, 0, 5),
+            imported(panics),
+            imported(b),
+            local(1, 10, 6),
+            local(1, 6, 3),
+        ],
+        [
+            fixup(0, 0, 1, 0, -4),
+            fixup(0, 4, 2, 7, -4),
+            fixup(0, 8, 3, 7, -4),
+            fixup(0, 12, 4, 0, -4),
+            fixup(1, 8, 5, 1, 300),
+        ],
+        [],
+        false,
+    )
+    // Data alone, and one that begins with an import.
+    let data: image::Section = try made(mut p, image::Permissions.ReadOnly, "\x01\0\0\0")
+    try p.rows->append_fragment([data], [defined(b, 4)], [], [], false)
+    let more: image::Section = try made(mut p, image::Permissions.Code, "01234567")
+    try p.rows->append_fragment([more], [imported(a)], [fixup(0, 0, 0, 0, 0)], [], false)
+    let again: image::Packet<image::Image> = try read_back(p)
+    testing::expect(again.rows.fragments().len() == 3)
+    var w = Writer.new()
+    var bytes = List<u8>.new()
+    try w->definition(p, 0, mut bytes)
+    // 32 bytes of sections and 6 of their heads, 3 counts, 5 of the definition, 13 of links and
+    // 16 of their three shapes.
+    testing::expect(bytes.len() == 75)
+}
+
+test "unusual rows come back" {
+    var p: image::Packet<image::Image> = image::Packet<image::Image>.new(image::Image.new())
+    let a: image::Name = try p->name("kova", "a")
+    let b: image::Name = try p->name("C", "b")
+    // One spelling in two scopes.
+    let same: image::Name = try p->name("runtime", "b")
+    var zeros: image::Section = try made(mut p, image::Permissions.Writable, "")
+    zeros.zero_fill = 1 << 33
+    zeros.storage = image::Storage.ThreadLocal
+    var row: image::Section = try made(mut p, image::Permissions.ReadOnly, "0123456789abcdef")
+    row.pc_table = true
+    let code: image::Section = try made(mut p, image::Permissions.Code, "0123456789abcdef")
+    var thread: image::Symbol = local(1, 8, 8)
+    thread.storage = image::Storage.ThreadLocal
+    var thread_import: image::Symbol = imported(same)
+    thread_import.storage = image::Storage.ThreadLocal
+    let exported = image::Symbol{
+        linkage: image::Linkage.Exported{ definition: definition(b, 4, 8) },
+        ..
+    }
+    // Shared, unused and out of order; five shapes.
+    try p.rows->append_fragment(
+        [code, zeros, row],
+        [defined(a, 9), thread, thread_import, exported, local(0, 4, 0)],
+        [
+            fixup(2, 0, 4, 1, 0),
+            fixup(0, 0, 3, 0, i64.MIN),
+            fixup(0, 0, 3, 2, i64.MAX),
+            fixup(2, 8, 0, 1, 0),
+            fixup(2, 9, 0, 65535, 0),
+            fixup(2, 9, 0, 1, 0),
+        ],
+        [],
+        false,
+    )
+    // In order: a symbol brought once and named again, thread-local ones, two definitions.
+    try p.rows->append_fragment(
+        [code, zeros],
+        [defined(same, 8), exported, thread_import, thread],
+        [fixup(0, 0, 2, 0, 0), fixup(0, 4, 2, 1, 0), fixup(0, 8, 3, 1, 0), fixup(0, 12, 0, 1, 0)],
+        [],
+        false,
+    )
+    // Nothing at all.
+    try p.rows->append_fragment([], [], [], [], false)
+    let again: image::Packet<image::Image> = try read_back(p)
+    testing::expect(again.rows.fragments().len() == 3)
+}
+
+test "fixups out of order have no short form" {
+    var p: image::Packet<image::Image> = image::Packet<image::Image>.new(image::Image.new())
+    let a: image::Name = try p->name("kova", "a")
+    let code: image::Section = try made(mut p, image::Permissions.Code, "0123456789abcdef")
+    try p.rows->append_fragment(
+        [code],
+        [imported(a)],
+        [fixup(0, 8, 0, 0, 0), fixup(0, 4, 0, 0, 0)],
+        [],
+        false,
+    )
+    var w = Writer.new()
+    var bytes = List<u8>.new()
+    let written: !image::WireError = w->definition(p, 0, mut bytes)
+    testing::expect(written.error == image::WireError.TooLarge)
+}
