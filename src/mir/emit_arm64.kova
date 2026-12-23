@@ -889,7 +889,7 @@ fn (w: mut ArmEmitter)->edits(m: Func, x: Allocator, run: Span) {
             k += 2
             continue
         }
-        w->edit(m, x.scan.edits[k])
+        w->edit(m, x, x.scan.edits[k])
         k += 1
     }
 }
@@ -1030,7 +1030,7 @@ fn (mem: Memory).stored_reg(src: []u8) abi::ArmReg {
     return general(v)
 }
 
-fn (w: mut ArmEmitter)->edit(m: Func, e: Edit) {
+fn (w: mut ArmEmitter)->edit(m: Func, x: Allocator, e: Edit) {
     match e.kind {
         EditKind.Move => {
             let to: u8 = e.a
@@ -1048,8 +1048,10 @@ fn (w: mut ArmEmitter)->edit(m: Func, e: Edit) {
                 w.e->mov(abi::ArmWidth.X, general(to), general(from))
             }
         }
-        EditKind.Reload => w->spill_slot(true, e.a, e.data)
-        EditKind.Spill, EditKind.Save, EditKind.Argument => w->spill_slot(false, e.a, e.data)
+        EditKind.Reload => w->spill_slot(true, e.a, e.data, x.spills_vector(m, e.data))
+        EditKind.Spill, EditKind.Save, EditKind.Argument => {
+            w->spill_slot(false, e.a, e.data, x.spills_vector(m, e.data))
+        }
         // Through the environment's scratch: three moves, no flags.
         EditKind.Swap => {
             let other = u8(e.data)
@@ -1082,10 +1084,16 @@ fn (w: mut ArmEmitter)->edit(m: Func, e: Edit) {
     }
 }
 
-fn (w: mut ArmEmitter)->spill_slot(load: bool, r: u8, slot: u32) {
+fn (w: mut ArmEmitter)->spill_slot(load: bool, r: u8, slot: u32, wide: bool) {
     let offset: i64 = w.spill_offset(slot)
     if is_vec(r) {
-        w.e->vector_memory(load, abi::ArmVectorSize.D, vreg(r), abi::ARM_FP, offset)
+        let size: abi::ArmVectorSize
+        if wide {
+            size = abi::ArmVectorSize.Q
+        } else {
+            size = abi::ArmVectorSize.D
+        }
+        w.e->vector_memory(load, size, vreg(r), abi::ARM_FP, offset)
     } else if load {
         w.e->memory(abi::ArmAccess.Load, abi::ArmSize.B8, general(r), abi::ARM_FP, offset)
     } else {
@@ -1202,6 +1210,9 @@ fn (w: mut ArmEmitter)->float_access(load: bool, mem: Memory, src: []u8, def: ab
     if mem.ty == core::Lane.F32 {
         size = abi::ArmVectorSize.S
         scale = 2
+    } else if mem.ty == core::Lane.Vec {
+        size = abi::ArmVectorSize.Q
+        scale = 4
     } else {
         size = abi::ArmVectorSize.D
         scale = 3
@@ -2494,7 +2505,7 @@ fn (w: mut ArmEmitter)->inst(
         }
         Op.Load => {
             let mem: Memory = op.mem
-            if mem.ty == core::Lane.F32 || mem.ty == core::Lane.F64 {
+            if lane_float(mem.ty) {
                 w->float_access(true, mem, src, vdst)
             } else {
                 try w->access(true, mem, src, dst)
@@ -2503,7 +2514,7 @@ fn (w: mut ArmEmitter)->inst(
         }
         Op.Store => {
             let mem: Memory = op.mem
-            if mem.ty == core::Lane.F32 || mem.ty == core::Lane.F64 {
+            if lane_float(mem.ty) {
                 w->float_access(false, mem, src, vdst)
             } else if pairs && w->pair(m, x, n) {
                 return true
@@ -2915,6 +2926,16 @@ fn (w: mut ArmEmitter)->inst(
             }
         }
         Op.FloatConst => w->float_const(arm_single(ty == core::Lane.F32), vdst, op.bits)
+        // `rn` and `rm`, where it has them.
+        Op.Vector => {
+            var fields: [2]u32 = [0, 0]
+            for k in 0..<src.len() {
+                fields[k] = u32(src[k] & 31)
+            }
+            w.e->vector_op(op.word, u32(def & 31), fields[0], fields[1], 1 << u64(def))
+            after = false
+        }
+        Op.VectorReuse => panic("a tied vector operation on arm64")
         Op.FloatSqrt => w.e->float_sqrt(op.width.arm_float(), vdst, vreg(src[0]))
         // A 32-bit `rev` clears the upper half; a u16's swapped bytes are
         // the top two of the 32-bit swap.

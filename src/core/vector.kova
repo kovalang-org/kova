@@ -73,27 +73,53 @@ fn (w: mut BodyLowering)->vector_name(v: VectorRecipe) ValueId {
     return w.graph->emit(Lane.Ptr, Op.DataAddr{ bytes: w.payloads->add_data(name) })
 }
 
+// A slice of a wrong length for the vector panics; the runtime says how, and
+// doesn't return.
 fn (w: mut BodyLowering)->vector_length(v: VectorRecipe, count: ValueId, site: ValueId) {
     let op: u64
+    var wrong: Comparison = Comparison.Gt
     match v.op {
-        VectorOp.Load => op = 0
+        VectorOp.Load => {
+            op = 0
+            wrong = Comparison.Ne
+        }
         VectorOp.LoadPadded => op = 1
-        VectorOp.Store => op = 2
+        VectorOp.Store => {
+            op = 2
+            wrong = Comparison.Ne
+        }
         VectorOp.StorePartial => op = 3
         VectorOp.LanesBelow => op = 4
         _ => panic("not a vector length operation")
     }
+    let lanes: ValueId = w.graph->constant(WORD, u64(v.shape.lane_count()))
+    let bad: BlockId = w.graph->block([])
+    let pass: BlockId = w.graph->block([])
+    let cond: ValueId = w.graph->compare(wrong, count, lanes)
+    w.graph->end(Term.Branch{ cond: cond, yes: bad, no: pass })
+    w.graph->begin(bad)
     w->runtime_value(
         null,
         runtime("vector_length"),
-        [
-            w.graph->constant(WORD, op),
-            w->vector_name(v),
-            w.graph->constant(WORD, u64(v.shape.lane_count())),
-            count,
-            site,
-        ],
+        [w.graph->constant(WORD, op), w->vector_name(v), lanes, count, site],
     )
+    w->vector_panic("a vector's slice has the wrong length")
+    w.graph->begin(pass)
+}
+
+fn (w: mut BodyLowering)->vector_panic(message: String) {
+    let at: SiteId = w.payloads->add_site(
+        Site{
+            file: w.payloads->add_data([]),
+            line: 0,
+            col: 0,
+            inherited: true,
+            untraced: false,
+            relayed: false,
+        },
+    )
+    let reason = PanicReason.Message{ text: w.payloads->add_data(message) }
+    w.graph->end(Term.Panic{ payload: w.payloads->add_panic(PanicRow{ site: at, reason: reason }) })
 }
 
 fn (w: mut BodyLowering)->vector_transfer(v: VectorRecipe, site: ValueId) {
@@ -105,28 +131,27 @@ fn (w: mut BodyLowering)->vector_transfer(v: VectorRecipe, site: ValueId) {
     w->vector_length(v, count, site)
     let items: ValueId = w->read(Lane.Ptr, descriptor)
     let n = u32(v.shape.lane_count())
+    if !padded && v.op != VectorOp.StorePartial {
+        for k in 0..<vector_parts(v.shape, v.lane) {
+            let at: u32 = k * 16
+
+            if writing {
+                w->copy_lane_at(items, vector, at, Lane.Vec)
+            } else {
+                w->copy_lane_at(vector, items, at, Lane.Vec)
+            }
+        }
+        return
+    }
     if padded {
-        for i in 0..<n {
-            w.graph->write_at(vector, i * v.lane.bytes(), entry_input(2))
-        }
+        w->fill_lanes(v, vector, entry_input(2))
     }
-    let done: ?BlockId
-    if padded || v.op == VectorOp.StorePartial {
-        done = w.graph->block([])
-    } else {
-        done = null
-    }
+    let done: BlockId = w.graph->block([])
     for i in 0..<n {
-        if done != null {
-            let next: BlockId = w.graph->block([])
-            let cond: ValueId = w.graph->compare(
-                Comparison.Lt,
-                w.graph->constant(WORD, u64(i)),
-                count,
-            )
-            w.graph->end(Term.Branch{ cond: cond, yes: next, no: done })
-            w.graph->begin(next)
-        }
+        let next: BlockId = w.graph->block([])
+        let cond: ValueId = w.graph->compare(Comparison.Lt, w.graph->constant(WORD, u64(i)), count)
+        w.graph->end(Term.Branch{ cond: cond, yes: next, no: done })
+        w.graph->begin(next)
         let offset: u32 = i * v.lane.bytes()
         if writing {
             w->copy_lane_at(items, vector, offset, v.lane)
@@ -134,9 +159,22 @@ fn (w: mut BodyLowering)->vector_transfer(v: VectorRecipe, site: ValueId) {
             w->copy_lane_at(vector, items, offset, v.lane)
         }
     }
-    if done != null {
-        w->jump_if_open(done)
-        w.graph->begin(done)
+    w->jump_if_open(done)
+    w.graph->begin(done)
+}
+
+// How many 16-byte parts the vector is.
+fn vector_parts(shape: checked::Type, lane: Lane) u32 {
+    return u32(shape.lane_count()) * lane.bytes() / 16
+}
+
+// Every lane of the vector at `home`, the scalar `x`.
+fn (w: mut BodyLowering)->fill_lanes(v: VectorRecipe, home: ValueId, x: ValueId) {
+    let all: ValueId = w->vector_op(VectorKind.Splat, v.lane, x, x)
+    for k in 0..<vector_parts(v.shape, v.lane) {
+        let at: u32 = k * 16
+
+        w.graph->write_at(home, at, all)
     }
 }
 
@@ -190,7 +228,12 @@ fn (w: mut BodyLowering)->vector_reduce(v: VectorRecipe, base: ValueId, site: Va
             if sum {
                 lanes[usize(i)] = w->arithmetic(total, Arithmetic.Add, [x, y])
             } else {
-                lanes[usize(i)] = w->min_max(v.lane, v.op == VectorOp.Min, x, y)
+                lanes[usize(i)] = w->min_max(
+                    Lanes{ lane: v.lane, whole: false },
+                    v.op == VectorOp.Min,
+                    x,
+                    y,
+                )
             }
         }
         half /= 2
@@ -198,162 +241,222 @@ fn (w: mut BodyLowering)->vector_reduce(v: VectorRecipe, base: ValueId, site: Va
     return lanes[0]
 }
 
-fn (w: mut BodyLowering)->mask_result(v: VectorRecipe, base: ValueId) ?ValueId {
-    var count: ValueId = w.graph->constant(WORD, 0)
-    let zero: ValueId = w.graph->constant(v.lane, 0)
-    var first: ValueId = count
-    let n = u32(v.shape.lane_count())
-    for offset in 0..<n {
-        let i: u32 = n - 1 - offset
-        let on: ValueId = w.graph->compare(
-            Comparison.Ne,
-            w.graph->read_at(v.lane, base, i * v.lane.bytes()),
-            zero,
-        )
-        count = w->arithmetic(
-            WORD,
-            Arithmetic.Add,
-            [count, w.graph->emit(WORD, Op.Convert{ value: on })],
-        )
-        if v.op == VectorOp.First {
-            first = w->choose_lane(WORD, on, w.graph->constant(WORD, u64(i)), first)
-        }
+fn (w: mut BodyLowering)->mask_all(v: VectorRecipe, base: ValueId) ValueId {
+    var all: ValueId = w.graph->read_at(Lane.Vec, base, 0)
+    for k in 1..<vector_parts(v.shape, v.lane) {
+        let part: ValueId = w.graph->read_at(Lane.Vec, base, k * 16)
+        all = w->vector_op(VectorKind.BitAnd, v.lane, all, part)
     }
-    match v.op {
-        VectorOp.Count => return count
-        VectorOp.All => {
-            return w.graph->compare(Comparison.Eq, count, w.graph->constant(WORD, u64(n)))
-        }
-        VectorOp.Any => return w.graph->compare(Comparison.Ne, count, w.graph->constant(WORD, 0))
-        VectorOp.First => {
-            let some: ValueId = w.graph->compare(Comparison.Ne, count, w.graph->constant(WORD, 0))
-            let home: ValueId = w.graph->storage(16, 8)
-            w->zero_bytes(home, Extent{ size: 16, alignment: 8 })
-            let yes: BlockId = w.graph->block([])
-            let no: BlockId = w.graph->block([])
-            let join: BlockId = w.graph->block([])
-            w.graph->end(Term.Branch{ cond: some, yes: yes, no: no })
-            w.graph->begin(no)
-            w->jump_if_open(join)
-            w.graph->begin(yes)
-            w->write(home, first)
-            w->set_optional_tag(home, 8)
-            w->jump_if_open(join)
-            w.graph->begin(join)
-            w->copy_lane_at(entry_input(0), home, 0, WORD)
-            w->copy_lane_at(entry_input(0), home, 8, Lane.Bool)
-            return null
-        }
-        _ => panic("not a mask reduction")
+    let off: ValueId = w->vector_op(VectorKind.Not, v.lane, all, all)
+    let some: ValueId = w->vector_op(VectorKind.Some, v.lane, off, off)
+    return w.graph->compare(Comparison.Eq, some, w.graph->constant(WORD, 0))
+}
+
+fn (w: mut BodyLowering)->mask_count(v: VectorRecipe, base: ValueId) ValueId {
+    var bytes: ValueId = w.graph->constant(WORD, 0)
+    for k in 0..<vector_parts(v.shape, v.lane) {
+        let part: ValueId = w.graph->read_at(Lane.Vec, base, k * 16)
+        let set: ValueId = w->vector_op(VectorKind.Count, v.lane, part, part)
+        bytes = w->arithmetic(WORD, Arithmetic.Add, [bytes, set])
     }
+    // `rotr` divides what has no bits below the lane's width.
+    let shift: ValueId = w.graph->constant(WORD, v.lane.width_log())
+    return w->arithmetic(WORD, Arithmetic.Rotr, [bytes, shift])
+}
+
+// The first `count` lanes set: a window on as many set lanes as the vector
+// has and then as many clear ones.
+fn (w: mut BodyLowering)->mask_below(v: VectorRecipe, home: ValueId, count: ValueId) {
+    let size: u32 = u32(v.shape.lane_count()) * v.lane.bytes()
+    var bytes = [64]u8.filled(0)
+    for i in 0..<size {
+        bytes[usize(i)] = 0xff
+    }
+    let data: Run<u8> = w.payloads->add_data(bytes[0..<usize(size * 2)])
+    let width: ValueId = w.graph->constant(WORD, u64(v.lane.bytes()))
+    let set: ValueId = w->arithmetic(WORD, Arithmetic.Mul, [count, width])
+    let from: ValueId = w->arithmetic(
+        WORD,
+        Arithmetic.Sub,
+        [w.graph->constant(WORD, u64(size)), set],
+    )
+    let row: ValueId = w.graph->emit(Lane.Ptr, Op.DataAddr{ bytes: data })
+    let window: ValueId = w.graph->emit(Lane.Ptr, Op.PtrAdd{ pair: [row, from] })
+    for k in 0..<vector_parts(v.shape, v.lane) {
+        w->copy_lane(home, window, k * 16, Lane.Vec)
+    }
+}
+
+fn (w: mut BodyLowering)->mask_any(v: VectorRecipe, base: ValueId) ValueId {
+    var any: ValueId = w.graph->read_at(Lane.Vec, base, 0)
+    for k in 1..<vector_parts(v.shape, v.lane) {
+        let part: ValueId = w.graph->read_at(Lane.Vec, base, k * 16)
+        any = w->vector_op(VectorKind.BitOr, v.lane, any, part)
+    }
+    let some: ValueId = w->vector_op(VectorKind.Some, v.lane, any, any)
+    return w.graph->compare(Comparison.Ne, some, w.graph->constant(WORD, 0))
+}
+
+// The lane's bytes as a power of two.
+fn (lane: Lane).width_log() u64 {
+    match lane.bytes() {
+        1 => return 0
+        2 => return 1
+        4 => return 2
+        _ => return 3
+    }
+}
+
+// The first true lane, as an optional in the caller's home. A part's index
+// counts bytes and is 16 where the part has none: `rotr` by the lane's
+// width counts lanes, as an index of a lane has no bits below it.
+fn (w: mut BodyLowering)->mask_first(v: VectorRecipe, base: ValueId) {
+    var index: ?ValueId = null
+    let parts: u32 = vector_parts(v.shape, v.lane)
+    for k in 0..<parts {
+        let part: ValueId = w.graph->read_at(Lane.Vec, base, (parts - 1 - k) * 16)
+        let own_first: ValueId = w->vector_op(VectorKind.First, v.lane, part, part)
+        if index == null {
+            index = own_first
+            continue
+        }
+        let sixteen: ValueId = w.graph->constant(WORD, 16)
+        let later: ValueId = w->arithmetic(WORD, Arithmetic.Add, [index, sixteen])
+        let here: ValueId = w.graph->compare(Comparison.Ne, own_first, sixteen)
+        index = w->choose_lane(WORD, here, own_first, later)
+    }
+    var first: ValueId = index ?? base
+    if v.lane.bytes() != 1 {
+        let shift: ValueId = w.graph->constant(WORD, v.lane.width_log())
+        first = w->arithmetic(WORD, Arithmetic.Rotr, [first, shift])
+    }
+    let n: ValueId = w.graph->constant(WORD, u64(v.shape.lane_count()))
+    let some: ValueId = w.graph->compare(Comparison.Lt, first, n)
+    w.graph->write_at(entry_input(0), 0, first)
+    w.graph->write_at(entry_input(0), 8, some)
 }
 
 fn (w: mut BodyLowering)->emit_vector(v: VectorRecipe, site: ValueId) ?ValueId {
     let first: ValueId = entry_input(0)
     let second: ValueId = entry_input(1)
-    let n = u32(v.shape.lane_count())
-    let lane: Lane = v.lane
     match v.op {
         VectorOp.Load, VectorOp.LoadPadded, VectorOp.Store, VectorOp.StorePartial => {
             w->vector_transfer(v, site)
         }
-        VectorOp.Filled => {
-            for i in 0..<n {
-                w.graph->write_at(first, i * lane.bytes(), second)
-            }
-        }
+        VectorOp.Filled => w->fill_lanes(v, first, second)
         VectorOp.LanesBelow => {
             w->vector_length(v, second, site)
-            for i in 0..<n {
-                let on: ValueId = w.graph->compare(
-                    Comparison.Lt,
-                    w.graph->constant(WORD, u64(i)),
-                    second,
-                )
-                let bits: ValueId = w->mask_bits(lane, on)
-                w.graph->write_at(first, i * lane.bytes(), bits)
-            }
+            w->mask_below(v, first, second)
         }
         VectorOp.Min, VectorOp.Max, VectorOp.Sum => return w->vector_reduce(v, first, site)
-        VectorOp.Any, VectorOp.All, VectorOp.Count => return w->mask_result(v, first)
-        VectorOp.First => return w->mask_result(v, second)
-        VectorOp.SaturatingAdd, VectorOp.SaturatingSub => {
-            for i in 0..<n {
-                let x: ValueId = w.graph->read_at(lane, second, i * lane.bytes())
-                let y: ValueId = w.graph->read_at(lane, entry_input(2), i * lane.bytes())
-                let value: ValueId = w->saturating(lane, v.op == VectorOp.SaturatingAdd, x, y)
-                w.graph->write_at(first, i * lane.bytes(), value)
-            }
-        }
-        _ => {
-            var math: ?MathOp = null
-            var arity: u32 = 2
-            match v.op {
-                VectorOp.Math => {
-                    math = v.op.op
-                    arity = v.op.op.arity()
-                }
-                _ => {}
-            }
-            if math == MathOp.Abs && lane.is_int() && w.graph.checked {
-                let bad: BlockId = w.graph->block([])
-                let min: ValueId = w.graph->constant(lane, u64.wrap(lane.signed_min()))
-                let pass: BlockId = w.graph->block([])
-                for i in 0..<n {
-                    var next: BlockId = pass
-                    if i + 1 != n {
-                        next = w.graph->block([])
-                    }
-                    let cond: ValueId = w.graph->compare(
-                        Comparison.Eq,
-                        w.graph->read_at(lane, second, i * lane.bytes()),
-                        min,
-                    )
-                    w.graph->end(Term.Branch{ cond: cond, yes: bad, no: next })
-                    if i + 1 != n {
-                        w.graph->begin(next)
-                    }
-                }
-                w.graph->begin(bad)
-                let name: String = checked::BUILTIN_NAMES[usize(v.shape.lane().word())]
-                let message: String = "integer overflow: `simd::abs` of a lane of `${name}.MIN`, whose magnitude no `${name}` holds"
-                let at: SiteId = w.payloads->add_site(
-                    Site{
-                        file: w.payloads->add_data([]),
-                        line: 0,
-                        col: 0,
-                        inherited: true,
-                        untraced: false,
-                        relayed: false,
-                    },
-                )
-                let reason = PanicReason.Message{ text: w.payloads->add_data(message) }
-                w.graph->end(
-                    Term.Panic{
-                        payload: w.payloads->add_panic(PanicRow{ site: at, reason: reason }),
-                    },
-                )
-                w.graph->begin(pass)
-            }
-            for i in 0..<n {
-                var args: [3]ValueId = [first, first, first]
-                for j in 0..<arity {
-                    args[usize(j)] = w->read(
-                        lane,
-                        w->item_address(entry_input(j + 1), i * lane.bytes()),
-                    )
-                }
-                let value: ValueId
-                if math != null {
-                    value = w->scalar_math(math, lane, args)
-                } else {
-                    value = w->min_max(lane, v.op == VectorOp.LaneMin, args[0], args[1])
-                }
-                w.graph->write_at(first, i * lane.bytes(), value)
-            }
-        }
+        VectorOp.Any => return w->mask_any(v, first)
+        VectorOp.All => return w->mask_all(v, first)
+        VectorOp.Count => return w->mask_count(v, first)
+        VectorOp.First => w->mask_first(v, second)
+        _ => w->vector_lanes(v)
     }
     return null
+}
+
+// An operation on each lane, of the vectors the entry's inputs after its
+// result are.
+fn (w: mut BodyLowering)->vector_lanes(v: VectorRecipe) {
+    let lane: Lane = v.lane
+    var math: ?MathOp = null
+    var arity: u32 = 2
+    var whole: bool = VectorKind.Lt.supports(lane)
+    match v.op {
+        VectorOp.Math => {
+            let op: MathOp = v.op.op
+            math = op
+            arity = op.arity()
+            whole = whole && (op == MathOp.Abs || op == MathOp.Copysign || op == MathOp.Sqrt)
+        }
+        _ => {}
+    }
+    let u = Lanes{ lane: lane, whole: whole }
+    let size: u32 = u32(v.shape.lane_count()) * lane.bytes()
+    if math == MathOp.Abs && lane.is_int() && w.graph.checked {
+        w->abs_check(v, u)
+    }
+    for k in 0..<(size / u.step()) {
+        let at: u32 = k * u.step()
+
+        var args: [3]ValueId = [entry_input(0), entry_input(0), entry_input(0)]
+        for j in 0..<arity {
+            args[usize(j)] = w->read(u.value(), w->item_address(entry_input(j + 1), at))
+        }
+        let value: ValueId
+        match v.op {
+            VectorOp.SaturatingAdd => value = w->saturating(u, true, args[0], args[1])
+            VectorOp.SaturatingSub => value = w->saturating(u, false, args[0], args[1])
+            VectorOp.LaneMin => value = w->min_max(u, true, args[0], args[1])
+            VectorOp.LaneMax => value = w->min_max(u, false, args[0], args[1])
+            VectorOp.Math => {
+                if whole {
+                    value = w->whole_math(v.op.op, u, args[0], args[1])
+                } else {
+                    value = w->scalar_math(v.op.op, lane, args)
+                }
+            }
+            _ => panic("not an operation on lanes")
+        }
+        w.graph->write_at(entry_input(0), at, value)
+    }
+}
+
+// A lane of the least value has no magnitude: a panic before any is taken.
+fn (w: mut BodyLowering)->abs_check(v: VectorRecipe, u: Lanes) {
+    let least: ValueId = w->lanes_constant(u, u64.wrap(u.lane.signed_min()))
+    let bad: BlockId = w.graph->block([])
+    let size: u32 = u32(v.shape.lane_count()) * u.lane.bytes()
+    for k in 0..<(size / u.step()) {
+        let x: ValueId = w.graph->read_at(u.value(), entry_input(1), k * u.step())
+        var cond: ValueId = w->lanes_compare(u, Comparison.Eq, x, least)
+        if u.whole {
+            let some: ValueId = w->vector_op(VectorKind.Some, u.lane, cond, cond)
+            cond = w.graph->compare(Comparison.Ne, some, w.graph->constant(WORD, 0))
+        }
+        let next: BlockId = w.graph->block([])
+        w.graph->end(Term.Branch{ cond: cond, yes: bad, no: next })
+        w.graph->begin(next)
+    }
+    let pass: ?BlockId = w.graph.current
+    if pass == null {
+        panic("a check outside a block")
+    }
+    let rest: BlockId = w.graph->block([])
+    w.graph->end(Term.Jump{ to: rest, args: Run<ValueId>{ .. } })
+    w.graph->begin(bad)
+    let name: String = checked::BUILTIN_NAMES[usize(v.shape.lane().word())]
+    w->vector_panic(
+        "integer overflow: `simd::abs` of a lane of `${name}.MIN`, whose magnitude no `${name}` holds",
+    )
+    w.graph->begin(rest)
+}
+
+// `scalar_math` on a whole part.
+fn (w: mut BodyLowering)->whole_math(op: MathOp, u: Lanes, x: ValueId, y: ValueId) ValueId {
+    if op == MathOp.Sqrt {
+        return w->vector_op(VectorKind.Sqrt, u.lane, x, x)
+    }
+    if u.lane.is_int() {
+        // A negative lane's complement and one more.
+        let negative: ValueId = w->lanes_compare(u, Comparison.Lt, x, w->lanes_constant(u, 0))
+        let flipped: ValueId = w->lanes_arithmetic(u, Arithmetic.BitXor, x, negative)
+        return w->lanes_arithmetic(u, Arithmetic.Sub, flipped, negative)
+    }
+    let sign: ValueId = w->lanes_constant(u, u.lane.sign_bit())
+    let magnitude: ValueId = w->vector_op(VectorKind.Except, u.lane, x, sign)
+    if op == MathOp.Abs {
+        return magnitude
+    }
+    let y_sign: ValueId = w->lanes_arithmetic(u, Arithmetic.BitAnd, y, sign)
+    return w->lanes_arithmetic(u, Arithmetic.BitOr, magnitude, y_sign)
+}
+
+fn (lane: Lane).sign_bit() u64 {
+    return u64(1) << u64(lane.bytes() * 8 - 1)
 }
 
 fn (w: mut BodyLowering)->mask_bits(lane: Lane, bit: ValueId) ValueId {
@@ -364,46 +467,62 @@ fn (w: mut BodyLowering)->mask_bits(lane: Lane, bit: ValueId) ValueId {
     )
 }
 
-fn (w: mut BodyLowering)->saturating(lane: Lane, add: bool, x: ValueId, y: ValueId) ValueId {
+fn (w: mut BodyLowering)->saturating(u: Lanes, add: bool, x: ValueId, y: ValueId) ValueId {
+    let lane: Lane = u.lane
+    if u.whole && VectorKind.AddSaturating.supports(lane) {
+        if add {
+            return w->vector_op(VectorKind.AddSaturating, lane, x, y)
+        }
+        return w->vector_op(VectorKind.SubSaturating, lane, x, y)
+    }
     let kind: Arithmetic
     if add {
         kind = Arithmetic.Add
     } else {
         kind = Arithmetic.Sub
     }
-    let wrapped: ValueId = w->arithmetic(lane, kind, [x, y])
+    let wrapped: ValueId = w->lanes_arithmetic(u, kind, x, y)
+    let zero: ValueId = w->lanes_constant(u, 0)
     if !lane.is_signed_int() {
-        let min: ValueId = w.graph->constant(lane, 0)
-        let max: ValueId = w.graph->constant(lane, lane.mask())
         if add {
-            return w->choose_lane(lane, w.graph->compare(Comparison.Lt, wrapped, x), max, wrapped)
+            let max: ValueId = w->lanes_constant(u, lane.mask())
+            let over: ValueId = w->lanes_compare(u, Comparison.Lt, wrapped, x)
+            return w->lanes_choose(u, over, max, wrapped)
         }
-        return w->choose_lane(lane, w.graph->compare(Comparison.Lt, x, y), min, wrapped)
+        return w->lanes_choose(u, w->lanes_compare(u, Comparison.Lt, x, y), zero, wrapped)
     }
-    let min: ValueId = w.graph->constant(lane, u64.wrap(lane.signed_min()))
-    let max: ValueId = w.graph->constant(lane, u64(lane.signed_max()))
-    let zero: ValueId = w.graph->constant(lane, 0)
-    let away: ValueId = w->arithmetic(lane, Arithmetic.BitXor, [x, wrapped])
-    var operands: ValueId = w->arithmetic(lane, Arithmetic.BitXor, [x, y])
+    let min: ValueId = w->lanes_constant(u, u64.wrap(lane.signed_min()))
+    let max: ValueId = w->lanes_constant(u, u64(lane.signed_max()))
+    let away: ValueId = w->lanes_arithmetic(u, Arithmetic.BitXor, x, wrapped)
+    let operands: ValueId
     if add {
-        operands = w->arithmetic(lane, Arithmetic.BitXor, [y, wrapped])
+        operands = w->lanes_arithmetic(u, Arithmetic.BitXor, y, wrapped)
+    } else {
+        operands = w->lanes_arithmetic(u, Arithmetic.BitXor, x, y)
     }
-    let flips: ValueId = w->arithmetic(lane, Arithmetic.BitAnd, [away, operands])
-    let over: ValueId = w.graph->compare(Comparison.Lt, flips, zero)
-    let bound: ValueId = w->choose_lane(lane, w.graph->compare(Comparison.Lt, x, zero), min, max)
-    return w->choose_lane(lane, over, bound, wrapped)
+    let flips: ValueId = w->lanes_arithmetic(u, Arithmetic.BitAnd, away, operands)
+    let over: ValueId = w->lanes_compare(u, Comparison.Lt, flips, zero)
+    let bound: ValueId = w->lanes_choose(u, w->lanes_compare(u, Comparison.Lt, x, zero), min, max)
+    return w->lanes_choose(u, over, bound, wrapped)
 }
 
-fn (w: mut BodyLowering)->min_max(lane: Lane, min: bool, x: ValueId, y: ValueId) ValueId {
+fn (w: mut BodyLowering)->min_max(u: Lanes, min: bool, x: ValueId, y: ValueId) ValueId {
     let cmp: Comparison
+    let kind: VectorKind
     if min {
         cmp = Comparison.Le
+        kind = VectorKind.Min
     } else {
         cmp = Comparison.Gt
+        kind = VectorKind.Max
     }
-    let ordered: ValueId = w.graph->compare(cmp, x, y)
-    if !lane.is_float() {
-        return w->choose_lane(lane, ordered, x, y)
+    if u.whole && kind.supports(u.lane) {
+        return w->vector_op(kind, u.lane, x, y)
+    }
+    let ordered: ValueId = w->lanes_compare(u, cmp, x, y)
+    let result: ValueId = w->lanes_choose(u, ordered, x, y)
+    if !u.lane.is_float() {
+        return result
     }
     let nan_side: ValueId
     let other: ValueId
@@ -414,11 +533,10 @@ fn (w: mut BodyLowering)->min_max(lane: Lane, min: bool, x: ValueId, y: ValueId)
         nan_side = x
         other = y
     }
-    let lone: ValueId = w->scalar_math(MathOp.IsNan, lane, [other, other, other])
-    let prefer_nan: ValueId = w->scalar_math(MathOp.IsNan, lane, [nan_side, nan_side, nan_side])
-    let result: ValueId = w->choose_lane(lane, ordered, x, y)
-    let with_other: ValueId = w->choose_lane(lane, lone, other, result)
-    return w->choose_lane(lane, prefer_nan, nan_side, with_other)
+    let lone: ValueId = w->lanes_nan(u, other)
+    let prefer_nan: ValueId = w->lanes_nan(u, nan_side)
+    let with_other: ValueId = w->lanes_choose(u, lone, other, result)
+    return w->lanes_choose(u, prefer_nan, nan_side, with_other)
 }
 
 // The scalar emitter already maps each admitted operator to its graph opcode.
@@ -446,6 +564,20 @@ fn vector_operator(op: ast::BinOp, ty: checked::Type) bool {
     }
 }
 
+// Whether the operator is an operation of whole parts.
+fn vector_whole(op: ast::BinOp, lane: Lane) bool {
+    let compare: ?Comparison = comparison(op)
+    if compare != null {
+        return compare.vector().supports(lane)
+    }
+    let kind: ?Arithmetic = arithmetic(op)
+    if kind == null {
+        return false
+    }
+    let own_kind: ?VectorKind = kind.vector()
+    return own_kind != null && own_kind.supports(lane)
+}
+
 fn (w: mut BodyLowering)->vector_binary(
     b: checked::Bodies,
     result: checked::ValueType,
@@ -467,6 +599,24 @@ fn (w: mut BodyLowering)->vector_binary(
         result.source,
         mode_index(result.mode),
     )
+    if vector_whole(op, lane) {
+        let u = Lanes{ lane: lane, whole: true }
+        let compare: ?Comparison = comparison(op)
+        for k in 0..<vector_parts(input, lane) {
+            let at: u32 = k * 16
+
+            let a: ValueId = w.graph->read_at(Lane.Vec, x, at)
+            let z: ValueId = w.graph->read_at(Lane.Vec, y, at)
+            let value: ValueId
+            if compare != null {
+                value = w->lanes_compare(u, compare, a, z)
+            } else {
+                value = w->lanes_arithmetic(u, arithmetic(op) ?? Arithmetic.Add, a, z)
+            }
+            w.graph->write_at(home, at, value)
+        }
+        return held_object(home, checked::Mode.Value)
+    }
     for i in 0..<n {
         let a: ValueId = w.graph->read_at(lane, x, i * lane.bytes())
         let z: ValueId = w.graph->read_at(lane, y, i * lane.bytes())
@@ -483,7 +633,6 @@ fn (w: mut BodyLowering)->vector_binary(
 }
 
 fn (w: mut BodyLowering)->vector_unary(
-    b: checked::Bodies,
     result: checked::ValueRow,
     op: Unary,
     input: ?ValueId,
@@ -499,11 +648,27 @@ fn (w: mut BodyLowering)->vector_unary(
         result.source,
         mode_index(result.mode),
     )
-    for i in 0..<n {
-        let offset: u32 = i * lane.bytes()
-        let value: ValueId = w.graph->read_at(lane, input, offset)
-        let out: Id<ValueKey> = try w->unary(b, op, value, lane)
-        w.graph->write_at(home, offset, out)
+    let u = Lanes{ lane: lane, whole: true }
+    for k in 0..<vector_parts(result.source, lane) {
+        let at: u32 = k * 16
+
+        let value: ValueId
+        match op {
+            Unary.BitNot => {
+                let x: ValueId = w.graph->read_at(Lane.Vec, input, at)
+                value = w->vector_op(VectorKind.Not, lane, x, x)
+            }
+            Unary.Neg => {
+                if !lane.is_float() {
+                    return LowerFault.BadFacts
+                }
+                let x: ValueId = w.graph->read_at(Lane.Vec, input, at)
+                let sign: ValueId = w->lanes_constant(u, lane.sign_bit())
+                value = w->lanes_arithmetic(u, Arithmetic.BitXor, x, sign)
+            }
+            _ => return LowerFault.BadFacts
+        }
+        w.graph->write_at(home, at, value)
     }
     return held_object(home, checked::Mode.Value)
 }

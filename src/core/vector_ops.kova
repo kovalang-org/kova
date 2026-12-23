@@ -1,0 +1,235 @@
+//! The operations of a 16-byte vector lane (`Lane.Vec`), and which lane types
+//! have them on every target.
+
+import std
+
+// `Op.Vector`'s operation. A comparison gives a lane of ones where it holds
+// and of zeros elsewhere; the reductions read such a mask by its bytes.
+pub enum VectorKind implements std::Equality {
+    // Every lane the scalar.
+    Splat,
+    BitAnd,
+    BitOr,
+    BitXor,
+    Not,
+    // The first's bits that the second lacks.
+    Except,
+    Eq,
+    Lt,
+    Le,
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Sqrt,
+    AddSaturating,
+    SubSaturating,
+    Min,
+    Max,
+    // A word that is zero where no byte is set.
+    Some,
+    // The index of the first byte set; 16 where none is.
+    First,
+    // How many bytes are set.
+    Count,
+}
+
+pub const VECTOR_KINDS: [_]VectorKind = [
+    VectorKind.Splat,
+    VectorKind.BitAnd,
+    VectorKind.BitOr,
+    VectorKind.BitXor,
+    VectorKind.Not,
+    VectorKind.Except,
+    VectorKind.Eq,
+    VectorKind.Lt,
+    VectorKind.Le,
+    VectorKind.Add,
+    VectorKind.Sub,
+    VectorKind.Mul,
+    VectorKind.Div,
+    VectorKind.Sqrt,
+    VectorKind.AddSaturating,
+    VectorKind.SubSaturating,
+    VectorKind.Min,
+    VectorKind.Max,
+    VectorKind.Some,
+    VectorKind.First,
+    VectorKind.Count,
+]
+
+pub fn (k: VectorKind).number() u32 {
+    for i, kind in VECTOR_KINDS {
+        if kind == k {
+            return u32(i)
+        }
+    }
+    panic("a vector operation without a number")
+}
+
+// Whether it reads one operand; its pair then names it twice.
+pub fn (k: VectorKind).unary() bool {
+    match k {
+        VectorKind.Splat,
+        VectorKind.Not,
+        VectorKind.Sqrt,
+        VectorKind.Some,
+        VectorKind.First,
+        VectorKind.Count => return true
+        _ => return false
+    }
+}
+
+// Whether its result is a word, not a vector.
+pub fn (k: VectorKind).reduces() bool {
+    return k == VectorKind.Some || k == VectorKind.First || k == VectorKind.Count
+}
+
+// The values an operation of this kind reads.
+pub fn (k: VectorKind).operands(pair: [2]ValueId) []ValueId in pair {
+    if k.unary() {
+        return pair[0..<1]
+    }
+    return pair[0..<2]
+}
+
+// Whether every target has the operation on lanes of this type; without it,
+// lowering goes lane by lane. Lanes are integers or floats.
+pub fn (k: VectorKind).supports(lane: Lane) bool {
+    if !lane.is_int() && !lane.is_float() {
+        return false
+    }
+    let bytes: u32 = lane.bytes()
+    match k {
+        VectorKind.Splat,
+        VectorKind.BitAnd,
+        VectorKind.BitOr,
+        VectorKind.BitXor,
+        VectorKind.Not,
+        VectorKind.Except,
+        VectorKind.Eq,
+        VectorKind.Add,
+        VectorKind.Sub,
+        VectorKind.Some,
+        VectorKind.First,
+        VectorKind.Count => return true
+        VectorKind.Lt, VectorKind.Le => return lane.is_float() || bytes < 8
+        VectorKind.Mul => return lane.is_float() || bytes == 2 || bytes == 4
+        VectorKind.Div, VectorKind.Sqrt => return lane.is_float()
+        VectorKind.AddSaturating, VectorKind.SubSaturating => return lane.is_int() && bytes <= 2
+        VectorKind.Min, VectorKind.Max => {
+            return (
+                lane.is_int()
+                && ((bytes == 1 && !lane.is_signed_int()) || (bytes == 2 && lane.is_signed_int()))
+            )
+        }
+    }
+}
+
+// A comparison as a vector operation, of the operands exchanged for `Gt` and
+// `Ge`; `Ne` is `Eq`'s complement.
+fn (c: Comparison).vector() VectorKind {
+    match c {
+        Comparison.Eq, Comparison.Ne => return VectorKind.Eq
+        Comparison.Lt, Comparison.Gt => return VectorKind.Lt
+        Comparison.Le, Comparison.Ge => return VectorKind.Le
+    }
+}
+
+fn (k: Arithmetic).vector() ?VectorKind {
+    match k {
+        Arithmetic.Add => return VectorKind.Add
+        Arithmetic.Sub => return VectorKind.Sub
+        Arithmetic.Mul => return VectorKind.Mul
+        Arithmetic.Div => return VectorKind.Div
+        Arithmetic.BitAnd => return VectorKind.BitAnd
+        Arithmetic.BitOr => return VectorKind.BitOr
+        Arithmetic.BitXor => return VectorKind.BitXor
+        _ => return null
+    }
+}
+
+// What a vector body works on at a time: a 16-byte part, or one lane where
+// the targets lack an operation the body needs.
+struct Lanes {
+    lane: Lane,
+    whole: bool,
+}
+
+fn (u: Lanes).step() u32 {
+    return u.value().bytes()
+}
+
+fn (u: Lanes).value() Lane {
+    if u.whole {
+        return Lane.Vec
+    }
+    return u.lane
+}
+
+fn (w: mut BodyLowering)->vector_op(kind: VectorKind, lane: Lane, x: ValueId, y: ValueId) ValueId {
+    let result: Lane
+    if kind.reduces() {
+        result = WORD
+    } else {
+        result = Lane.Vec
+    }
+    return w.graph->emit(result, Op.Vector{ kind: kind, lane: lane, pair: [x, y] })
+}
+
+// Lanes of the bits `bits`.
+fn (w: mut BodyLowering)->lanes_constant(u: Lanes, bits: u64) ValueId {
+    if !u.whole {
+        return w.graph->constant(u.lane, bits)
+    }
+    let raw: Lane = u.lane.float_bits()
+    let one: ValueId = w.graph->constant(raw, bits)
+    return w->vector_op(VectorKind.Splat, raw, one, one)
+}
+
+fn (w: mut BodyLowering)->lanes_arithmetic(
+    u: Lanes,
+    kind: Arithmetic,
+    x: ValueId,
+    y: ValueId,
+) ValueId {
+    if !u.whole {
+        return w->arithmetic(u.lane, kind, [x, y])
+    }
+    let own_kind: ?VectorKind = kind.vector()
+    if own_kind == null {
+        panic("an arithmetic operation no vector has")
+    }
+    return w->vector_op(own_kind, u.lane, x, y)
+}
+
+// Where the comparison holds: a mask of whole lanes, or one lane's bool.
+fn (w: mut BodyLowering)->lanes_compare(u: Lanes, c: Comparison, x: ValueId, y: ValueId) ValueId {
+    if !u.whole {
+        return w.graph->compare(c, x, y)
+    }
+    if c == Comparison.Gt || c == Comparison.Ge {
+        return w->vector_op(c.vector(), u.lane, y, x)
+    }
+    let on: ValueId = w->vector_op(c.vector(), u.lane, x, y)
+    if c == Comparison.Ne {
+        return w->vector_op(VectorKind.Not, u.lane, on, on)
+    }
+    return on
+}
+
+fn (w: mut BodyLowering)->lanes_choose(u: Lanes, cond: ValueId, yes: ValueId, no: ValueId) ValueId {
+    if !u.whole {
+        return w->choose_lane(u.lane, cond, yes, no)
+    }
+    let set: ValueId = w->vector_op(VectorKind.BitAnd, u.lane, yes, cond)
+    let kept: ValueId = w->vector_op(VectorKind.Except, u.lane, no, cond)
+    return w->vector_op(VectorKind.BitOr, u.lane, set, kept)
+}
+
+fn (w: mut BodyLowering)->lanes_nan(u: Lanes, x: ValueId) ValueId {
+    if !u.whole {
+        return w->scalar_math(MathOp.IsNan, u.lane, [x, x, x])
+    }
+    return w->lanes_compare(u, Comparison.Ne, x, x)
+}

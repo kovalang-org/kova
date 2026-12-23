@@ -167,6 +167,7 @@ pub fn (lane: Lane).bytes() u32 {
         Lane.Int => return u32(lane.bits) / 8
         Lane.F32 => return 4
         Lane.Ptr, Lane.F64 => return 8
+        Lane.Vec => return 16
     }
 }
 
@@ -182,7 +183,7 @@ fn (lane: Lane).promoted() Lane {
             return lane
         }
         Lane.F32 => return Lane.F64
-        Lane.Ptr, Lane.F64 => return lane
+        Lane.Ptr, Lane.F64, Lane.Vec => return lane
     }
 }
 
@@ -230,7 +231,9 @@ fn (g: Graph).verify_rows(
         }
         match row.op {
             Op.Iconst => {
-                if out == null || !out.int_or_bool() {
+                // A vector constant is all zeros.
+                let zeros: bool = out == Lane.Vec && row.op.bits == 0
+                if out == null || (!out.int_or_bool() && !zeros) {
                     return at
                 }
             }
@@ -265,7 +268,7 @@ fn (g: Graph).verify_rows(
             }
             Op.Store => {
                 let value: Lane = try g.use_lane(ix, at, row.op.value)
-                if out != null || value.bytes() > 8 {
+                if out != null || value.bytes() > 16 {
                     return at
                 }
                 try g.access(ix, at, row.op.pointer, row.op.disp, value.bytes())
@@ -440,7 +443,7 @@ fn (g: Graph).verify_rows(
                 let cond: Lane = try g.use_lane(ix, at, row.op.cond)
                 let yes: Lane = try g.use_lane(ix, at, row.op.yes)
                 let no: Lane = try g.use_lane(ix, at, row.op.no)
-                if cond != Lane.Bool || out != yes || out != no {
+                if cond != Lane.Bool || out != yes || out != no || out == Lane.Vec {
                     return at
                 }
             }
@@ -591,6 +594,31 @@ fn (g: Graph).verify_rows(
                 }
                 let ty: Lane = try g.pair_lane(ix, at, row.op.pair)
                 if ty == Lane.Ptr && row.op.kind != Comparison.Eq && row.op.kind != Comparison.Ne {
+                    return at
+                }
+                if ty == Lane.Vec {
+                    return at
+                }
+            }
+            Op.Vector => {
+                let kind: VectorKind = row.op.kind
+                let ty: Lane = try g.pair_lane(ix, at, row.op.pair)
+                let from: Lane
+                if kind == VectorKind.Splat {
+                    from = row.op.lane
+                } else {
+                    from = Lane.Vec
+                }
+                let to: Lane
+                if kind.reduces() {
+                    to = WORD
+                } else {
+                    to = Lane.Vec
+                }
+                if ty != from || out != to || !kind.supports(row.op.lane) {
+                    return at
+                }
+                if kind.unary() && row.op.pair[0] != row.op.pair[1] {
                     return at
                 }
             }
@@ -1342,6 +1370,7 @@ fn (op: Op).tag() String {
         Op.ByteSwap => return "byte_swap"
         Op.Arithmetic => return "arithmetic"
         Op.Compare => return "compare"
+        Op.Vector => return "vector"
     }
 }
 

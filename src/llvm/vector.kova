@@ -1,0 +1,139 @@
+//! Vector operations as LLVM's on `<n x lane>`, between bitcasts from and to
+//! the 16 bytes a vector value is.
+
+import kova_compiler::core
+
+fn (b: mut Body)->view(lanes: String, v: core::ValueId) usize {
+    let id: usize = b->temp()
+    b.out->append("  %t${id} = bitcast <16 x i8> %v${v.index} to ${lanes}\n")
+    return id
+}
+
+// A mask's sign bits, one a byte, in an `i16`.
+fn (b: mut Body)->mask_bits(v: core::ValueId) usize {
+    let signs: usize = b->temp()
+    b.out->append("  %t${signs} = icmp slt <16 x i8> %v${v.index}, zeroinitializer\n")
+    let bits: usize = b->temp()
+    b.out->append("  %t${bits} = bitcast <16 x i1> %t${signs} to i16\n")
+    return bits
+}
+
+fn (b: mut Body)->vector(
+    kind: core::VectorKind,
+    lane: core::Lane,
+    pair: [2]core::ValueId,
+    dst: u32,
+) {
+    let count: u32 = 16 / lane.bytes()
+    let item: String = ty(lane)
+    let lanes = "<${count} x ${item}>"
+    let x: u32 = pair[0].index
+    let y: u32 = pair[1].index
+    match kind {
+        core::VectorKind.Splat => {
+            let one: usize = b->temp()
+            b.out->append("  %t${one} = insertelement ${lanes} poison, ${item} %v${x}, i32 0\n")
+            let all: usize = b->temp()
+            b.out->append(
+                "  %t${all} = shufflevector ${lanes} %t${one}, ${lanes} poison, <${count} x i32> zeroinitializer\n",
+            )
+            b.out->append("  %v${dst} = bitcast ${lanes} %t${all} to <16 x i8>\n")
+        }
+        core::VectorKind.BitAnd => b.out->append("  %v${dst} = and <16 x i8> %v${x}, %v${y}\n")
+        core::VectorKind.BitOr => b.out->append("  %v${dst} = or <16 x i8> %v${x}, %v${y}\n")
+        core::VectorKind.BitXor => b.out->append("  %v${dst} = xor <16 x i8> %v${x}, %v${y}\n")
+        core::VectorKind.Not => b.out->append("  %v${dst} = xor <16 x i8> %v${x}, splat (i8 -1)\n")
+        core::VectorKind.Except => {
+            let off: usize = b->temp()
+            b.out->append("  %t${off} = xor <16 x i8> %v${y}, splat (i8 -1)\n")
+            b.out->append("  %v${dst} = and <16 x i8> %v${x}, %t${off}\n")
+        }
+        core::VectorKind.Eq => b->vector_compare(core::Comparison.Eq, lane, pair, dst)
+        core::VectorKind.Lt => b->vector_compare(core::Comparison.Lt, lane, pair, dst)
+        core::VectorKind.Le => b->vector_compare(core::Comparison.Le, lane, pair, dst)
+        core::VectorKind.Sqrt => {
+            let l: usize = b->view(lanes, pair[0])
+            let name = "llvm.sqrt.v${count}f${lane.bytes() * 8}"
+            let root: usize = b->temp()
+            b.out->append("  %t${root} = call ${lanes} @${name}(${lanes} %t${l})\n")
+            b.out->append("  %v${dst} = bitcast ${lanes} %t${root} to <16 x i8>\n")
+        }
+        core::VectorKind.Add => b->vector_arithmetic(core::Arithmetic.Add, lane, pair, dst)
+        core::VectorKind.Sub => b->vector_arithmetic(core::Arithmetic.Sub, lane, pair, dst)
+        core::VectorKind.Mul => b->vector_arithmetic(core::Arithmetic.Mul, lane, pair, dst)
+        core::VectorKind.Div => b->vector_arithmetic(core::Arithmetic.Div, lane, pair, dst)
+        core::VectorKind.AddSaturating => b->vector_call("add.sat", lane, pair, dst)
+        core::VectorKind.SubSaturating => b->vector_call("sub.sat", lane, pair, dst)
+        core::VectorKind.Min => b->vector_call("min", lane, pair, dst)
+        core::VectorKind.Max => b->vector_call("max", lane, pair, dst)
+        core::VectorKind.Count => {
+            let bits: usize = b->mask_bits(pair[0])
+            let set: usize = b->temp()
+            b.out->append("  %t${set} = call i16 @llvm.ctpop.i16(i16 %t${bits})\n")
+            b.out->append("  %v${dst} = zext i16 %t${set} to i64\n")
+        }
+        core::VectorKind.Some => {
+            let bits: usize = b->mask_bits(pair[0])
+            b.out->append("  %v${dst} = zext i16 %t${bits} to i64\n")
+        }
+        core::VectorKind.First => {
+            let bits: usize = b->mask_bits(pair[0])
+            let wide: usize = b->temp()
+            b.out->append("  %t${wide} = zext i16 %t${bits} to i64\n")
+            let bounded: usize = b->temp()
+            b.out->append("  %t${bounded} = or i64 %t${wide}, 65536\n")
+            b.out->append("  %v${dst} = call i64 @llvm.cttz.i64(i64 %t${bounded}, i1 true)\n")
+        }
+    }
+}
+
+fn (b: mut Body)->vector_compare(
+    kind: core::Comparison,
+    lane: core::Lane,
+    pair: [2]core::ValueId,
+    dst: u32,
+) {
+    let count: u32 = 16 / lane.bytes()
+    let lanes = "<${count} x ${ty(lane)}>"
+    let l: usize = b->view(lanes, pair[0])
+    let r: usize = b->view(lanes, pair[1])
+    let on: usize = b->temp()
+    b.out->append("  %t${on} = ${comparison(lane, kind)} ${lanes} %t${l}, %t${r}\n")
+    let bits = "<${count} x i${lane.bytes() * 8}>"
+    let mask: usize = b->temp()
+    b.out->append("  %t${mask} = sext <${count} x i1> %t${on} to ${bits}\n")
+    b.out->append("  %v${dst} = bitcast ${bits} %t${mask} to <16 x i8>\n")
+}
+
+fn (b: mut Body)->vector_arithmetic(
+    kind: core::Arithmetic,
+    lane: core::Lane,
+    pair: [2]core::ValueId,
+    dst: u32,
+) {
+    let lanes = "<${16 / lane.bytes()} x ${ty(lane)}>"
+    let l: usize = b->view(lanes, pair[0])
+    let r: usize = b->view(lanes, pair[1])
+    let out: usize = b->temp()
+    b.out->append("  %t${out} = ${arithmetic_op(kind, lane)} ${lanes} %t${l}, %t${r}\n")
+    b.out->append("  %v${dst} = bitcast ${lanes} %t${out} to <16 x i8>\n")
+}
+
+// An integer intrinsic whose name starts with the lanes' sign.
+fn (b: mut Body)->vector_call(name: String, lane: core::Lane, pair: [2]core::ValueId, dst: u32) {
+    let count: u32 = 16 / lane.bytes()
+    let lanes = "<${count} x ${ty(lane)}>"
+    let l: usize = b->view(lanes, pair[0])
+    let r: usize = b->view(lanes, pair[1])
+    let sign: String
+    if lane.is_signed_int() {
+        sign = "s"
+    } else {
+        sign = "u"
+    }
+    let out: usize = b->temp()
+    b.out->append(
+        "  %t${out} = call ${lanes} @llvm.${sign}${name}.v${count}i${lane.bytes() * 8}(${lanes} %t${l}, ${lanes} %t${r})\n",
+    )
+    b.out->append("  %v${dst} = bitcast ${lanes} %t${out} to <16 x i8>\n")
+}

@@ -1,0 +1,335 @@
+//! Selection of the core's vector operations: each target's instructions as
+//! data, and the few operations that take a sequence of them. An intel-64
+//! sequence keeps to SSE2.
+
+import kova_compiler::core
+
+// An operation's instruction word for a lane type, as `X86Encoder.vector_op`
+// or `ArmEncoder.vector_op` takes it. `Lt` and `Le` are arm64's `>` and `>=`,
+// whose operands are exchanged, and on intel-64 floats' alone.
+fn (isa: Isa).vector_word(kind: core::VectorKind, lane: Lane) u32 {
+    let intel: bool = isa == Isa.X8664
+    let log = u32(ctz64(u64(lane_bytes(lane))))
+    let signed: bool = lane.is_signed_int()
+    if lane.is_float() {
+        // intel-64 prefixes an operation on doubles, arm64 sets a bit.
+        let double: u32 = log - 2
+        let intel_float: u32 = double * 0x6600
+        let arm_float: u32 = double << 22
+        match kind {
+            core::VectorKind.Eq => {
+                return by_isa(intel, X86_IMM | 0xc2 | intel_float, 0x4e20_e400 | arm_float)
+            }
+            core::VectorKind.Lt => {
+                return by_isa(intel, X86_IMM | 0x1_00c2 | intel_float, 0x6ea0_e400 | arm_float)
+            }
+            core::VectorKind.Le => {
+                return by_isa(intel, X86_IMM | 0x2_00c2 | intel_float, 0x6e20_e400 | arm_float)
+            }
+            core::VectorKind.Add => {
+                return by_isa(intel, 0x58 | intel_float, 0x4e20_d400 | arm_float)
+            }
+            core::VectorKind.Sub => {
+                return by_isa(intel, 0x5c | intel_float, 0x4ea0_d400 | arm_float)
+            }
+            core::VectorKind.Mul => {
+                return by_isa(intel, 0x59 | intel_float, 0x6e20_dc00 | arm_float)
+            }
+            core::VectorKind.Div => {
+                return by_isa(intel, 0x5e | intel_float, 0x6e20_fc00 | arm_float)
+            }
+            core::VectorKind.Sqrt => {
+                return by_isa(intel, 0x51 | intel_float, 0x6ea1_f800 | arm_float)
+            }
+            _ => {}
+        }
+    }
+    let size: u32 = log << 22
+    let unsigned: u32 = u32(!signed) << 29
+    match kind {
+        core::VectorKind.BitAnd => return by_isa(intel, 0x66db, 0x4e20_1c00)
+        core::VectorKind.BitOr => return by_isa(intel, 0x66eb, 0x4ea0_1c00)
+        core::VectorKind.BitXor => return by_isa(intel, 0x66ef, 0x6e20_1c00)
+        // intel-64's complements its first operand.
+        core::VectorKind.Except => return by_isa(intel, 0x66df, 0x4e60_1c00)
+        core::VectorKind.Not => return by_isa(intel, 0x66ef, 0x6e20_5800)
+        core::VectorKind.Eq => return by_isa(intel, 0x6674 + log, 0x6e20_8c00 | size)
+        core::VectorKind.Lt => return by_isa(intel, 0x6664 + log, 0x4e20_3400 | size | unsigned)
+        core::VectorKind.Le => return by_isa(intel, 0x6664 + log, 0x4e20_3c00 | size | unsigned)
+        core::VectorKind.Add => {
+            // `paddb`, `paddw` and `paddd` follow each other, `paddq` doesn't.
+            if log == 3 {
+                return by_isa(intel, 0x66d4, 0x4ee0_8400)
+            }
+            return by_isa(intel, 0x66fc + log, 0x4e20_8400 | size)
+        }
+        core::VectorKind.Sub => return by_isa(intel, 0x66f8 + log, 0x6e20_8400 | size)
+        core::VectorKind.Mul => return by_isa(intel, 0x66d5, 0x4e20_9c00 | size)
+        core::VectorKind.AddSaturating => {
+            return by_isa(intel, 0x66dc + log + u32(signed) * 0x10, 0x4e20_0c00 | size | unsigned)
+        }
+        core::VectorKind.SubSaturating => {
+            return by_isa(intel, 0x66d8 + log + u32(signed) * 0x10, 0x4e20_2c00 | size | unsigned)
+        }
+        core::VectorKind.Min => {
+            return by_isa(intel, 0x66da + u32(signed) * 0x10, 0x4e20_6c00 | size | unsigned)
+        }
+        core::VectorKind.Max => {
+            return by_isa(intel, 0x66de + u32(signed) * 0x10, 0x4e20_6400 | size | unsigned)
+        }
+        _ => panic("a vector operation without an instruction of its own")
+    }
+}
+
+fn by_isa(intel: bool, a: u32, b: u32) u32 {
+    if intel {
+        return a
+    }
+    return b
+}
+
+// `pxor` of a register with itself; arm64's `movi`.
+fn (isa: Isa).zeros_word() u32 {
+    return by_isa(isa == Isa.X8664, 0x66ef, 0x6f00_e400)
+}
+
+const X86_IMM: u32 = 1 << 24
+
+fn (s: Selector).vector_literal(m: mut Func, word: u32, dst: ?Operand) {
+    s.add0(mut m, Op.Vector{ word: word }, dst)
+}
+
+// One instruction of one operand, into a new temporary of lane `ty`.
+fn (s: Selector).vector_step(m: mut Func, word: u32, x: ValueId, ty: Lane) ValueId {
+    let out: ValueId = Selector.temp(mut m, ty)
+    s.add1(mut m, Op.Vector{ word: word }, in_reg(x), in_reg(out), 0)
+    return out
+}
+
+// One instruction of two operands. intel-64's writes the first; of one value
+// twice it reads the copy it makes.
+fn (s: Selector).vector_pair(m: mut Func, word: u32, x: ValueId, y: ValueId, dst: Operand) {
+    if !s.env.two_address {
+        s.add2(mut m, Op.Vector{ word: word }, in_reg(x), in_reg(y), dst, 0)
+    } else if x == y {
+        s.add1(mut m, Op.VectorReuse{ word: word }, in_reg(x), dst, 0)
+    } else {
+        s.add2(mut m, Op.VectorReuse{ word: word }, in_reg(x), in_reg(y), dst, 0)
+    }
+}
+
+// `vector_pair` into a new temporary.
+fn (s: Selector).vector_pair_step(m: mut Func, word: u32, x: ValueId, y: ValueId) ValueId {
+    let out: ValueId = Selector.temp(mut m, Lane.Vec)
+    s.vector_pair(mut m, word, x, y, in_reg(out))
+    return out
+}
+
+fn (s: Selector).vector_splat(m: mut Func, g: core::Graph, lane: Lane, x: ValueId, dst: Operand) {
+    if s.is_zero(g, x) {
+        s.vector_literal(mut m, s.rules.isa.zeros_word(), dst)
+        return
+    }
+    let size = u32(lane_bytes(lane))
+    if s.rules.isa != Isa.X8664 {
+        // `dup` of a general register, or of a vector one's first lane.
+        let word: u32
+        if lane.is_float() {
+            word = 0x4e00_0400
+        } else {
+            word = 0x4e00_0c00
+        }
+        s.add1(mut m, Op.Vector{ word: word | (size << 16) }, in_reg(x), dst, 0)
+        return
+    }
+    var v: ValueId = x
+    if !lane.is_float() {
+        v = Selector.temp(mut m, Lane.Vec)
+        s.add1(mut m, Op.Canonical{ lane: Lane.Vec }, in_reg(x), in_reg(v), 0)
+    }
+    // `punpcklbw`, `pshuflw` and `pshufd` repeat a byte, a word and a
+    // doubleword; `punpcklqdq` a quadword.
+    if size == 8 {
+        s.vector_pair(mut m, 0x666c, v, v, dst)
+        return
+    }
+    if size == 1 {
+        v = s.vector_pair_step(mut m, 0x6660, v, v)
+    }
+    if size <= 2 {
+        v = s.vector_step(mut m, X86_IMM | 0xf270, v, Lane.Vec)
+    }
+    s.add1(mut m, Op.Vector{ word: X86_IMM | 0x6670 }, in_reg(v), dst, 0)
+}
+
+const X86_ONES: u32 = 0x6676
+
+fn (s: Selector).x86_not(m: mut Func, x: ValueId, dst: Operand) {
+    let ones: ValueId = Selector.temp(mut m, Lane.Vec)
+    s.vector_literal(mut m, X86_ONES, in_reg(ones))
+    s.vector_pair(mut m, 0x66ef, x, ones, dst)
+}
+
+// `x <= y` of unsigned bytes or words: nothing is left of `x` less `y`.
+fn (s: Selector).x86_unsigned_le(m: mut Func, lane: Lane, x: ValueId, y: ValueId, dst: Operand) {
+    let isa: Isa = s.rules.isa
+    let left: ValueId = s.vector_pair_step(
+        mut m,
+        isa.vector_word(core::VectorKind.SubSaturating, lane),
+        x,
+        y,
+    )
+    let zero: ValueId = Selector.temp(mut m, Lane.Vec)
+    s.vector_literal(mut m, isa.zeros_word(), in_reg(zero))
+    s.vector_pair(mut m, isa.vector_word(core::VectorKind.Eq, lane), left, zero, dst)
+}
+
+// The sequences of what SSE2 has no instruction for: whether it is one.
+fn (s: Selector).x86_sequence(
+    m: mut Func,
+    kind: core::VectorKind,
+    lane: Lane,
+    pair: [2]ValueId,
+    dst: Operand,
+) bool {
+    let size: u8 = lane_bytes(lane)
+    var x: ValueId = pair[0]
+    var y: ValueId = pair[1]
+    let isa: Isa = s.rules.isa
+    match kind {
+        core::VectorKind.Not => s.x86_not(mut m, x, dst)
+        core::VectorKind.Except => s.vector_pair(mut m, 0x66df, y, x, dst)
+        core::VectorKind.Eq => {
+            if size != 8 || lane.is_float() {
+                return false
+            }
+            // Both halves equal: each, and the two exchanged.
+            let halves: ValueId = s.vector_pair_step(mut m, 0x6676, x, y)
+            let other: ValueId = s.vector_step(mut m, X86_IMM | 0xb1_6670, halves, Lane.Vec)
+            s.vector_pair(mut m, 0x66db, halves, other, dst)
+        }
+        core::VectorKind.Lt, core::VectorKind.Le => {
+            if lane.is_float() {
+                return false
+            }
+            let less: bool = kind == core::VectorKind.Lt
+            if !lane.is_signed_int() && size != 4 {
+                if less {
+                    let not_less: ValueId = Selector.temp(mut m, Lane.Vec)
+                    s.x86_unsigned_le(mut m, lane, y, x, in_reg(not_less))
+                    s.x86_not(mut m, not_less, dst)
+                } else {
+                    s.x86_unsigned_le(mut m, lane, x, y, dst)
+                }
+                return true
+            }
+            if !lane.is_signed_int() {
+                // Signed order, of the lanes less half their range.
+                let half: ValueId = Selector.temp(mut m, word_lane())
+                s.add0(mut m, Op.Imm{ bits: 0x8000_0000 }, in_reg(half))
+                var bias: ValueId = Selector.temp(mut m, Lane.Vec)
+                s.add1(mut m, Op.Canonical{ lane: Lane.Vec }, in_reg(half), in_reg(bias), 0)
+                bias = s.vector_step(mut m, X86_IMM | 0x6670, bias, Lane.Vec)
+                x = s.vector_pair_step(mut m, 0x66ef, x, bias)
+                y = s.vector_pair_step(mut m, 0x66ef, y, bias)
+            }
+            let word: u32 = isa.vector_word(core::VectorKind.Lt, lane)
+            if less {
+                s.vector_pair(mut m, word, y, x, dst)
+            } else {
+                let more: ValueId = s.vector_pair_step(mut m, word, x, y)
+                s.x86_not(mut m, more, dst)
+            }
+        }
+        core::VectorKind.Mul => {
+            if lane.is_float() || size != 4 {
+                return false
+            }
+            // `pmuludq` multiplies the even lanes; the odd ones move there.
+            let even: ValueId = s.vector_pair_step(mut m, 0x66f4, x, y)
+            let odd_x: ValueId = s.vector_step(mut m, X86_IMM | 0xf5_6670, x, Lane.Vec)
+            let odd_y: ValueId = s.vector_step(mut m, X86_IMM | 0xf5_6670, y, Lane.Vec)
+            let odd: ValueId = s.vector_pair_step(mut m, 0x66f4, odd_x, odd_y)
+            let low: ValueId = s.vector_step(mut m, X86_IMM | 0x08_6670, even, Lane.Vec)
+            let high: ValueId = s.vector_step(mut m, X86_IMM | 0x08_6670, odd, Lane.Vec)
+            s.vector_pair(mut m, 0x6662, low, high, dst)
+        }
+        _ => return false
+    }
+    return true
+}
+
+// How many bytes of a mask are set, each -1.
+fn (s: Selector).mask_count(m: mut Func, x: ValueId, dst: Operand) {
+    let sum: ValueId
+    if s.rules.isa == Isa.X8664 {
+        let zero: ValueId = Selector.temp(mut m, Lane.Vec)
+        s.vector_literal(mut m, s.rules.isa.zeros_word(), in_reg(zero))
+        let ones: ValueId = s.vector_pair_step(mut m, 0x66f8, zero, x)
+        // `psadbw` adds up each half.
+        let halves: ValueId = s.vector_pair_step(mut m, 0x66f6, ones, zero)
+        let high: ValueId = s.vector_step(mut m, X86_IMM | 0xee_6670, halves, Lane.Vec)
+        sum = Selector.temp(mut m, Lane.F64)
+        s.vector_pair(mut m, 0x66d4, halves, high, in_reg(sum))
+    } else {
+        let ones: ValueId = s.vector_step(mut m, 0x6e20_b800, x, Lane.Vec)
+        sum = s.vector_step(mut m, 0x4e31_b800, ones, Lane.F64)
+    }
+    s.add1(mut m, Op.Canonical{ lane: word_lane() }, in_reg(sum), dst, 0)
+}
+
+// A mask's bits in a word: `pmovmskb`, one a byte (intel-64), or `shrn`, four
+// a byte (arm64).
+fn (s: Selector).mask_word(m: mut Func, x: ValueId, dst: Operand) {
+    if s.rules.isa == Isa.X8664 {
+        s.add1(mut m, Op.Vector{ word: 0x66d7 }, in_reg(x), dst, 0)
+        return
+    }
+    let narrow: ValueId = s.vector_step(mut m, 0x0f0c_8400, x, Lane.F64)
+    s.add1(mut m, Op.Canonical{ lane: word_lane() }, in_reg(narrow), dst, 0)
+}
+
+fn (s: Selector).select_vector(
+    m: mut Func,
+    g: core::Graph,
+    kind: core::VectorKind,
+    lane: Lane,
+    pair: [2]ValueId,
+    dst: Operand,
+) {
+    let intel: bool = s.rules.isa == Isa.X8664
+    match kind {
+        core::VectorKind.Splat => s.vector_splat(mut m, g, lane, pair[0], dst)
+        core::VectorKind.Some => s.mask_word(mut m, pair[0], dst)
+        core::VectorKind.First => {
+            let bits: ValueId = Selector.temp(mut m, word_lane())
+            s.mask_word(mut m, pair[0], in_reg(bits))
+            if intel {
+                // A bit past the sixteen bounds `bsf`.
+                let some: ValueId = Selector.temp(mut m, word_lane())
+                let bound = Op.AluImm{ kind: Alu.BitOr, value: 0x1_0000 }
+                s.add1(mut m, bound, in_reg(bits), in_reg(some), 0)
+                s.add1(mut m, Op.Vector{ word: 0x00bc }, in_reg(some), dst, 0)
+                return
+            }
+            // `rbit` and `clz` count trailing zeros, 64 where no bit is set.
+            let reversed: ValueId = s.vector_step(mut m, 0xdac0_0000, bits, word_lane())
+            let zeros: ValueId = s.vector_step(mut m, 0xdac0_1000, reversed, word_lane())
+            s.add1(mut m, Op.ShiftImm{ kind: Shift.Right, count: 2 }, in_reg(zeros), dst, 0)
+        }
+        core::VectorKind.Count => s.mask_count(mut m, pair[0], dst)
+        _ => {
+            if intel && s.x86_sequence(mut m, kind, lane, pair, dst) {
+                return
+            }
+            let word: u32 = s.rules.isa.vector_word(kind, lane)
+            if kind.unary() {
+                s.add1(mut m, Op.Vector{ word: word }, in_reg(pair[0]), dst, 0)
+            } else if !intel && (kind == core::VectorKind.Lt || kind == core::VectorKind.Le) {
+                s.vector_pair(mut m, word, pair[1], pair[0], dst)
+            } else {
+                s.vector_pair(mut m, word, pair[0], pair[1], dst)
+            }
+        }
+    }
+}

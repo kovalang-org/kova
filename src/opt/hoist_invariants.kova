@@ -1,5 +1,6 @@
-//! hoist-invariants: move fixed scalar reads and their IEEE arithmetic out
-//! of a natural loop into its preheader. No check, call or write moves.
+//! hoist-invariants: move fixed float and vector reads, IEEE arithmetic on
+//! them and vectors of one repeated scalar out of a natural loop into its
+//! preheader. No check, call or write moves.
 //! Speculation (including on zero trips) is limited to known-live storage
 //! and nontrapping operations in Kova images. The byte extent doesn't imply
 //! an active payload: speculative bits feed only the original, still-guarded
@@ -27,8 +28,8 @@ pub struct HoistCounts implements std::Equality {
 }
 
 // Whether `g` may have something to hoist, before building an index: a
-// float load or bitcast in a body of at least three blocks, within the
-// pass's size bounds.
+// float load or bitcast, or a repeated scalar, in a body of at least three
+// blocks, within the pass's size bounds.
 pub fn hoist_candidate(g: core::Graph) bool {
     let blocks: usize = g.block_rows().len()
     if (
@@ -47,6 +48,11 @@ pub fn hoist_candidate(g: core::Graph) bool {
         match row.op {
             Op.Load, Op.Bitcast => {
                 if g.lane(result).is_float() {
+                    return true
+                }
+            }
+            Op.Vector => {
+                if row.op.kind == core::VectorKind.Splat {
                     return true
                 }
             }
@@ -145,7 +151,7 @@ pub fn (h: mut Hoist)->run(
             for i in usize(basic.insts.start)..<basic.insts.end() {
                 let row: Inst = g.inst_rows()[i]
                 let result: ?ValueId = row.result
-                if result != null && g.lane(result).is_float() {
+                if result != null && (g.lane(result).is_float() || g.lane(result) == Lane.Vec) {
                     h->add(g, ix, row.op, result)
                 }
             }
@@ -327,8 +333,8 @@ fn (h: Hoist).invariant(ix: Index, v: ValueId) bool {
     return def != null && ix.dominates(def.block, h.pre)
 }
 
-// Invariant, or a float literal of the loop's own.
-fn (h: Hoist).float_input(g: Graph, ix: Index, v: ValueId) bool {
+// Invariant, or a literal of the loop's own.
+fn (h: Hoist).fixed_input(g: Graph, ix: Index, v: ValueId) bool {
     if h.invariant(ix, v) {
         return true
     }
@@ -338,7 +344,7 @@ fn (h: Hoist).float_input(g: Graph, ix: Index, v: ValueId) bool {
     }
     let op: ?Op = ix.op(g, v)
     match op {
-        Op.Fconst => return true
+        Op.Fconst, Op.Iconst => return true
         null, _ => return false
     }
 }
@@ -369,6 +375,20 @@ fn (h: mut Hoist)->load(g: Graph, ix: Index, r: ValueId, pointer: ValueId, disp:
         }
     }
     h->append(HoistMove{ result: r, kind: HoistMoveKind.Load{ address: addr } })
+}
+
+// Move `r`'s operation after the literals among its operands.
+fn (h: mut Hoist)->move_with(g: Graph, ix: Index, op: Op, r: ValueId, operands: [2]ValueId) {
+    for v in operands {
+        if !h.invariant(ix, v) {
+            let def_op: ?Op = ix.op(g, v)
+            if def_op == null {
+                panic("a moved operand without a definition")
+            }
+            h->append(HoistMove{ result: v, kind: HoistMoveKind.Same{ op: def_op } })
+        }
+    }
+    h->append(HoistMove{ result: r, kind: HoistMoveKind.Same{ op: op } })
 }
 
 fn (h: mut Hoist)->add(g: Graph, ix: Index, op: Op, r: ValueId) {
@@ -403,19 +423,21 @@ fn (h: mut Hoist)->add(g: Graph, ix: Index, op: Op, r: ValueId) {
             if h.map[usize(x.index)] == 0 && h.map[usize(y.index)] == 0 {
                 return
             }
-            if !h.float_input(g, ix, x) || !h.float_input(g, ix, y) {
+            if !h.fixed_input(g, ix, x) || !h.fixed_input(g, ix, y) {
                 return
             }
-            for v in op.pair {
-                if !h.invariant(ix, v) {
-                    let def_op: ?Op = ix.op(g, v)
-                    if def_op == null {
-                        panic("a moved operand without a definition")
-                    }
-                    h->append(HoistMove{ result: v, kind: HoistMoveKind.Same{ op: def_op } })
-                }
+            h->move_with(g, ix, op, r, op.pair)
+        }
+        Op.Vector => {
+            // Zeros take one instruction wherever they are.
+            let x: ValueId = op.pair[0]
+            if (
+                op.kind == core::VectorKind.Splat
+                && ix.constant(g, x) != 0
+                && h.fixed_input(g, ix, x)
+            ) {
+                h->move_with(g, ix, op, r, op.pair)
             }
-            h->append(HoistMove{ result: r, kind: HoistMoveKind.Same{ op: op } })
         }
         _ => {}
     }

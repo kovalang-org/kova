@@ -638,16 +638,27 @@ fn (w: mut Emitter)->frame_word(load: bool, reg: u8, offset: i32) {
     }
 }
 
+fn (w: mut Emitter)->spill_slot(load: bool, m: Func, x: Allocator, e: Edit) {
+    let offset: i32 = w.spill_offset(e.data)
+    if !is_xmm(e.a) {
+        w.e->frame(load, x86_reg(e.a), offset)
+    } else if x.spills_vector(m, e.data) {
+        w.e->vector_memory(load, xmm_of(e.a), x86_reg(X86_RBP), offset)
+    } else {
+        w->frame_word(load, e.a, offset)
+    }
+}
+
 fn (w: mut Emitter)->edits(m: Func, x: Allocator, run: Span) {
     for k in usize(run.start)..<usize(run.end()) {
         let e: Edit = x.scan.edits[k]
-        w->edit(m, e)
+        w->edit(m, x, e)
     }
 }
 
 // One allocation edit. Edits can fall between a compare and its flags'
 // readers: every encoding preserves the flags.
-fn (w: mut Emitter)->edit(m: Func, e: Edit) {
+fn (w: mut Emitter)->edit(m: Func, x: Allocator, e: Edit) {
     if w.reporting && e.kind != EditKind.Remat && (e.kind != EditKind.Move || u8(e.data) != e.a) {
         let kind: String
         match e.kind {
@@ -682,10 +693,8 @@ fn (w: mut Emitter)->edit(m: Func, e: Edit) {
                 w.e->mov(x86_reg(to), x86_reg(from))
             }
         }
-        EditKind.Reload => w->frame_word(true, e.a, w.spill_offset(e.data))
-        EditKind.Spill, EditKind.Save, EditKind.Argument => {
-            w->frame_word(false, e.a, w.spill_offset(e.data))
-        }
+        EditKind.Reload => w->spill_slot(true, m, x, e)
+        EditKind.Spill, EditKind.Save, EditKind.Argument => w->spill_slot(false, m, x, e)
         EditKind.Swap => {
             let other = u8(e.data)
             if is_xmm(e.a) {
@@ -1744,7 +1753,9 @@ fn (w: mut Emitter)->insts(
             Op.Load => {
                 let mem: Memory = op.mem
                 let address: abi::X86Address = w.operand_address(mem, mem.address_regs(src))
-                if is_xmm(dst) {
+                if mem.ty == Lane.Vec {
+                    w.e->vector_at(true, xmm_of(dst), address)
+                } else if is_xmm(dst) {
                     w.e->float_address(true, lane_float_width(mem.ty), xmm_of(dst), address)
                 } else {
                     w.e->lane_address(
@@ -1763,6 +1774,8 @@ fn (w: mut Emitter)->insts(
                 if regs.len() == src.len() {
                     // A constant the instruction writes.
                     w.e->store_imm(address, mem.mem_width(), mem.imm)
+                } else if mem.ty == Lane.Vec {
+                    w.e->vector_at(false, xmm_of(src[0]), address)
                 } else if is_xmm(src[0]) {
                     w.e->float_address(false, lane_float_width(mem.ty), xmm_of(src[0]), address)
                 } else {
@@ -1868,6 +1881,26 @@ fn (w: mut Emitter)->insts(
                     xmm_of(dst),
                     xmm_of(src[0]),
                 )
+            }
+            Op.Vector => {
+                // A constant is an operation of its result with itself.
+                let from: u8
+                if src.len() != 0 {
+                    from = src[0]
+                } else {
+                    from = dst
+                }
+                w.e->vector_op(op.word, dst & 15, from & 15, 1 << u64(dst))
+            }
+            Op.VectorReuse => {
+                w.e->float_copy(xmm_of(dst), xmm_of(src[0]))
+                let from: u8
+                if src.len() == 2 {
+                    from = src[1]
+                } else {
+                    from = dst
+                }
+                w.e->vector_op(op.word, dst & 15, from & 15, 1 << u64(dst))
             }
             Op.ByteSwap => {
                 w.e->mov(x86_reg(dst), x86_reg(src[0]))
