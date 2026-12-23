@@ -83,6 +83,12 @@ def main():
         wrong += [f'{f.name}: {w}' for w in more]
         used |= seen
     wrong += [f'{x} is listed here and no answer leaves it out' for x in sorted(LEFT_OUT - used)]
+    # A question reaches the tests of the answers, and a later build, by its place in the list.
+    cells = (ROOT / 'src/cells/cells.kova').read_text()
+    named = re.search(r'pub enum Question [^{]*{(.*?)\n}', cells, re.S)[1]
+    listed = re.search(r'pub const QUESTIONS: [^=]*= \[(.*?)\n\]', cells, re.S)[1]
+    unlisted = set(re.findall(r'^    (\w+),', named, re.M)) - set(re.findall(r'Question\.(\w+)', listed))
+    wrong += [f'cells.kova: add Question.{q} to QUESTIONS, at the place of its tag' for q in sorted(unlisted)]
     if wrong:
         sys.exit('whole-answers:\n' + '\n'.join(wrong))
     print(f'whole-answers: {len(files)} files, {len(used)} fields left out')
