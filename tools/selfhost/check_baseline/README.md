@@ -30,7 +30,9 @@ Retired `c-abi/c_unnamed_bitfield_records`, `memory/err_indirect`, `memory/err_p
 
 Retired `regex/regex_class_table`, `regex/regex_parse`: their files changed since the recording, as they test `std::regex`'s own tables, which are kept in another form.
 
-The retained checks cover 537 cases.
+Retired `errors/optionals`: it declares a type named `Pin`, which kept its files from being formatted and given their types. Now they are, so its sources changed.
+
+The retained checks cover 536 cases.
 
 ## Reading the index
 
@@ -39,11 +41,11 @@ The retained checks cover 537 cases.
 | Command shape | Equal | Prerequisite state |
 | --- | ---: | ---: |
 | Explicit `tests.txt` check | 3 | 16 |
-| Default release check | 40 | 463 |
+| Default release check | 40 | 462 |
 | Formatter writes | 16 | 0 |
-| Format probe | 528 | 0 |
+| Format probe | 527 | 0 |
 
-All 587 equality results and 479 prerequisites include the full reference observation. Only the resulting files are required to match at prerequisites. The two later formatter writes in `tooling/fmt_range_pattern` are health checks, not equality results. The separately pinned warm-array comparison and the rules for missing checked-body evidence still apply.
+All 586 equality results and 478 prerequisites include the full reference observation. Only the resulting files are required to match at prerequisites. The two later formatter writes in `tooling/fmt_range_pattern` are health checks, not equality results. The separately pinned warm-array comparison and the rules for missing checked-body evidence still apply.
 
 `-` means empty bytes. Other stdout, stderr and bodies cells are SHA-256 keys into `streams.tsv.xz`: each line is the key, a tab and a JSON string encoding the exact UTF-8 bytes. Only `world` and `cache` observations were removed from checked-bodies v3. To inspect a stream from this directory:
 
