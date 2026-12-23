@@ -115,7 +115,7 @@ def compiler(path, role):
 
 # The lines of a command's log that REPORT.md and test.py's receipts show verbatim.
 SUMMARY = re.compile(
-    r'^\s*(?:command comparison:|command I/O:|command ratchet:|check inventory:|check no-crash:|compiler:|front-end:|native-probes:|program pairs:|std pack:|'
+    r'^\s*(?:command comparison:|command I/O:|command ratchet:|check inventory:|check no-crash:|compiler:|front-end:|native-probes:|program pairs:|reuse: (?:passed|\d+ failed)|std pack:|'
     r'(?:checked-heap |sanitized-runtime |written-static |release-compile |check )?cases:|'
     r'(?:orders|reuse): (?:passed$|\d+ failed$)|written-static actions:|[\w-]+ (?:outcomes|runs): \d+ passed|[a-z]+-[a-z0-9_]+ cases: \d+|target (?:cases|host|pairs|ratchet|probes|units|tls-suites|times):|'
     r'core compilers:|core casebook:|core: (?:\S+ pass in |\d+/\d+ sections passed)|'

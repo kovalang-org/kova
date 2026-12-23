@@ -18,7 +18,7 @@ Everything follows from the seed it prints (by default the checked-out commit's)
 
 `fast`'s part, 54 edits, takes 2.5 seconds and 18 billion instructions for `check` alone, and 5.5 seconds and 70 billion for `check`, `build` and `test` (on a compiler with a trial store).
 
-**No command reuses a store yet, so no tier runs these modes**, only the comparer's own test ([test_reuse_lanes.py](../test_reuse_lanes.py)), which plants each kind of difference in a stand-in for the compiler. The change that makes `check` reuse adds it to `USED_BY` in [reuse.py](reuse.py), which turns the lanes on. That part of the file is all they know of the compiler: the commands, the variables that name a store, lift the threshold and ask for a report, and the report's form. The store must stay in use under `--no-cache` and `KOVA_INTERNAL_RESULT_HASHES`, or the lanes fail for lack of reuse. An edit that finds a new kind of fault belongs in `written`.
+`check` reuses a store; `build` and `test` don't yet. The change that makes one do so adds it to `USED_BY` in [reuse.py](reuse.py), which turns its lanes on. The comparer has a test of its own ([test_reuse_lanes.py](../test_reuse_lanes.py)), which plants each kind of difference in a stand-in for the compiler. That part of the file is all they know of the compiler: the commands, the variables that name a store, lift the threshold and ask for a report, and the report's form. The store must stay in use under `--no-cache` and `KOVA_INTERNAL_RESULT_HASHES`, or the lanes fail for lack of reuse. An edit that finds a new kind of fault belongs in `written`.
 
 ## Units made in another order
 

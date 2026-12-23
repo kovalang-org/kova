@@ -6,6 +6,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 
 MAIN = """import std
 import std::testing
@@ -89,7 +90,18 @@ def main(kova, top):
     package(one, MAIN.replace('x * 2', 'x + x'))
     _, [(stale, units)] = check(one)
     assert 0 < stale < units and files() == kept, (stale, units)
+    # Much of an old file is stale: the next check writes another, but not after an error.
+    old = time.time() - 7200
+    much = MAIN.replace('x * 2', 'x + x').replace('p.b\n', 'p.a\n').replace('== 3', '== 2')
+    for text, there in ((MAIN, True), (much.replace('x + x', 'y'), True), (much, False)):
+        os.utime(store / next(iter(kept)), (old, old))
+        package(one, text)
+        check(one)
+        assert bool(files()) == there, text
+    assert check(one)[1] == [] and files() != kept
+    shutil.rmtree(store)
     package(one)
+    assert check(one)[1] == [] and files() == kept
 
     # Damaged: gone after the check that sees it, and the same again after the next.
     name, whole = next(iter(kept.items()))

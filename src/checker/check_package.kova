@@ -515,31 +515,111 @@ pub fn check_package(
     input.types->seal(declaring)
     let records: bool = mono.records && !image.keep && !producing
     let earlier: ?Record = mem::replace(mut image.record, null)
+    let bodies: usize = functions.jobs.len()
     let stale: List<bool>
+    // By job, whether its body is left out.
+    var kept = List<bool>.filled(bodies, false)
     if earlier != null && !declarations_erred {
         var today: Today = Today.of(declaring, input, units)
-        stale = earlier.stale(mut today, mut input.types, files, units, functions)
-        if image.reuse_report != null {
-            var many: usize = 0
-            for s in stale {
-                many += usize(s)
-            }
-            image.reuse_report->append(own today.changed)
-            image.reuse_report->push("${many} of ${stale.len()} stale")
+        let compared: Compared = earlier.stale(mut today, mut input.types, files, units, functions)
+        image.units = compared.stale.len()
+        image.stale = 0
+        for s in compared.stale {
+            image.stale += usize(s)
         }
+        if image.reuse_report != null {
+            image.reuse_report->append(own today.changed)
+            image.reuse_report->push("${image.stale} of ${image.units} stale")
+        }
+        // A check that records needs every body: it finds what is new by comparing.
+        if !records && !image.keep && !producing {
+            for k, job in functions.jobs {
+                let same: ?u32 = compared.unchanged[k]
+                // An instance is made from its template's checked body.
+                if same == null || job.scope.len() != 0 {
+                    continue
+                }
+                let uses: BodyUses = earlier.uses(same, compared.slots)
+                if c_marked {
+                    marks->finish(
+                        job,
+                        units[job.unit].file.decls[job.decl],
+                        units[job.unit].src,
+                        "",
+                        uses.reach_body(),
+                    )
+                }
+                if job.is_main {
+                    image.main = job.slot
+                }
+                if !job.test_ {
+                    mono.walk.rows[usize(job.slot - first_slot)].visited = true
+                }
+                reach->record(
+                    job,
+                    "",
+                    job.is_root(units[job.unit].src, image.tests),
+                    uses.reached.clone(),
+                    0,
+                    0,
+                )
+                for value in uses.values {
+                    authority.function_values->add(value)
+                }
+                job.record_calls(uses.named, mut called, mut calls_itself)
+                warned->push(RulesWarned.kept(job, uses))
+                kept[k] = true
+                image.kept += 1
+            }
+        }
+        stale = own compared.stale
     } else {
         stale = List<bool>.new()
     }
     workspace.rules->exchange_job(mut input, mut image.module.bodies, mut diags)
-    let bodies: usize = functions.jobs.len()
     let backwards: bool = request.backwards && !producing
-    for turn in 0..<bodies {
+    // The second round is for the bodies left out in the first, if they are needed after all.
+    for turn in 0..<(2 * bodies) {
+        if turn == bodies {
+            if image.kept == 0 || !c_marked {
+                break
+            }
+            // A mark's declaration is read, so no file may be open.
+            if unit != null {
+                cells::open_declarations()
+                workspace.rules->close_unit(mut units[unit], unit)
+                cells::close_declarations()
+                unit = null
+            }
+            // Whether a mark is right can be told from what is known of the bodies left out only if
+            // it is.
+            let proved: bool!tables::RowError = marks.proved(
+                mut templates,
+                mut workspace.rules.input,
+                workspace.rules.out,
+                units,
+            )
+            if proved.error != null {
+                walk_error = proved.error
+                break
+            }
+            if proved {
+                break
+            }
+            image.kept = 0
+            marks->forget_kept()
+        }
+        let place: usize = turn % bodies
         let nth: usize
         if backwards {
-            nth = bodies - 1 - turn
+            nth = bodies - 1 - place
         } else {
-            nth = turn
+            nth = place
         }
+        if kept[nth] != (turn >= bodies) {
+            continue
+        }
+        image.checked += 1
         let job: PackageJob = functions.jobs[nth]
         let k: usize = job.unit
         if unit != k {
@@ -611,11 +691,8 @@ pub fn check_package(
         }
         let before: usize = workspace.rules.diags.items.len()
         let candidates: usize = authority.candidates.len()
-        let export_root: bool = (
-            job.export_entry == ExportEntry.Package
-            && !tables::is_test_file(workspace.rules.src.name)
-        )
-        let root: bool = (job.is_main && (!image.tests || workspace.rules.src.root)) || export_root
+        let root: bool = job.is_root(workspace.rules.src, image.tests)
+        var calls_c = false
         var errors_end: usize = before
         if !image.keep && !shared_arena {
             workspace.rules.out = checked::Bodies.new()
@@ -796,12 +873,14 @@ pub fn check_package(
                     }
                     // In check-only mode the next body reuses this store. Keep whether it calls
                     // before losing its anonymous functions.
-                    let kept: ?checked::BodyId
+                    let retained: ?checked::BodyId
                     if image.keep {
-                        kept = outcome.body
+                        retained = outcome.body
                     } else {
-                        kept = null
+                        retained = null
                     }
+                    let direct: bool = !image.keep && has_c_call(workspace.rules.out, outcome.body)
+                    calls_c = direct || (edges != null && edges.unknown)
                     marks->finish(
                         job,
                         workspace.rules.file.decls[job.decl],
@@ -809,9 +888,10 @@ pub fn check_package(
                         completed.name,
                         ForeignReachBody{
                             edges: edges,
-                            body: kept,
-                            direct: kept == null && has_c_call(workspace.rules.out, outcome.body),
+                            body: retained,
+                            direct: direct,
                             erred: declarations_erred || body.erred,
+                            ..
                         },
                     )
                 }
@@ -878,18 +958,14 @@ pub fn check_package(
                 }
             }
         }
-        reach->note(
-            job,
-            completed.name,
-            root,
+        let reached_here: List<u32> = reached_calls(
             workspace.called,
             recorded,
             workspace.rules.out,
             first_expr,
             first_stmt,
-            before,
-            errors_end,
         )
+        reach->record(job, completed.name, root, reached_here.clone(), before, errors_end)
         mark_calls(
             workspace.rules.out,
             first_expr,
@@ -914,6 +990,17 @@ pub fn check_package(
                     mem::replace(mut workspace.rules.out, checked::Bodies.new()),
                 )
             }
+        }
+        if records {
+            mono.log.uses->put(
+                nth,
+                BodyUses{
+                    named: workspace.called.clone(),
+                    values: workspace.function_values.clone(),
+                    reached: own reached_here,
+                    calls_c: calls_c,
+                },
+            )
         }
         job.record_usage(
             mut workspace,
@@ -1182,7 +1269,7 @@ pub fn check_package(
         let now: Record = mono.record(own log, mut today, mut input.types, files, units, functions)
         if image.reuse_report != null {
             image.reuse_report->append(now.report())
-            if earlier != null {
+            if earlier != null && stale.len() != 0 {
                 image.reuse_report->append(earlier.differences(stale, now))
             }
         }
@@ -1520,6 +1607,43 @@ fn (walk: mut WitnessReplay)->collect_job(
     return mem::replace(mut walk.c_edges, null)
 }
 
+// Whether the image, or whoever links it, starts here. `src` is the job's file.
+fn (job: PackageJob).is_root(src: diag::Source, tests: bool) bool {
+    if job.export_entry == ExportEntry.Package && !tables::is_test_file(src.name) {
+        return true
+    }
+    return job.is_main && (!tests || src.root)
+}
+
+fn (job: PackageJob).record_calls(calls: []u32, called: mut Set<u32>, calls_itself: mut Set<u32>) {
+    for target in calls {
+        if !job.test_ && target == job.slot {
+            calls_itself->add(target)
+        } else {
+            called->add(target)
+        }
+    }
+}
+
+// Of a body left out: it lacks nothing and has no warning.
+fn RulesWarned.kept(job: PackageJob, uses: BodyUses) RulesWarned {
+    let slot: ?u32
+    if job.test_ {
+        slot = null
+    } else {
+        slot = job.slot
+    }
+    return RulesWarned{
+        unit: job.unit,
+        decl: job.decl,
+        slot: slot,
+        lacks: 0,
+        calls: uses.named.clone(),
+        first: 0,
+        end: 0,
+    }
+}
+
 fn (job: PackageJob).record_usage(
     workspace: mut BodyWorkspace,
     authority: mut PackageAuthority,
@@ -1532,13 +1656,7 @@ fn (job: PackageJob).record_usage(
     for value in workspace.function_values {
         authority.function_values->add(value)
     }
-    for target in workspace.called {
-        if !job.test_ && target == job.slot {
-            calls_itself->add(target)
-        } else {
-            called->add(target)
-        }
-    }
+    job.record_calls(workspace.called, mut called, mut calls_itself)
     let slot: ?u32
     if job.test_ {
         slot = null

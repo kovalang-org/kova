@@ -46,7 +46,7 @@ ROOT = Path(__file__).resolve().parents[2]
 # ── What the lanes know of the compiler's reuse ──────────────────────────────────────────────
 # The commands that reuse. While there are none, `fast` and `build-pairs` run no lane, only the comparer's own test
 # (tools/test_reuse_lanes.py). Naming one here turns its lanes on.
-USED_BY = ()
+USED_BY = ('check',)
 FLAGS = {'check': (), 'build': ('--no-cache',), 'test': ('--no-cache',)}  # nothing else is reused
 
 
@@ -103,7 +103,7 @@ class Result:
     report: str
 
 
-def tree(root, skip=('kova-out',)):
+def tree(root, skip=('kova-out', '.git')):
     return {str(p.relative_to(root)): p.read_bytes() for p in root.rglob('*')
             if p.is_file() and not set(skip) & set(p.relative_to(root).parts)}
 
@@ -111,7 +111,7 @@ def tree(root, skip=('kova-out',)):
 def put(root, files):
     """Make `root` hold just `files`, touching only what differs."""
     files = {path: text.encode() if isinstance(text, str) else text for path, text in files.items()}
-    there = tree(root, skip=())
+    there = tree(root, skip=('.git',))
     for path in there.keys() - files.keys():
         (root / path).unlink()
         for folder in (root / path).parents:  # an empty directory is no module
@@ -146,20 +146,22 @@ class Runner:
         self.argv = [str(kova), command, *FLAGS[command], program.targets.get(command, '.')]
         kept = {name: value for name, value in os.environ.items() if not name.startswith('KOVA_INTERNAL')}
         self.env = kept | {'XDG_CACHE_HOME': str(folder / 'cache')} | program.env
-        for path in (self.first, self.other, self.store):
+        self.git = folder / 'git'  # of both directories
+        for path in (self.git, self.first, self.other, self.store):
             path.mkdir(parents=True)
 
     def run(self, edit, *, reuse, fill=False):
         """`fill`: in the directory whose build fills the store."""
         root = self.first if fill else self.other
         put(root, edit.files)  # and no products of an earlier run
+        cwd = root / edit.cwd
+        (cwd / '.git').write_text(f'gitdir: {self.git}\n')
         env = self.env | switches(self.store if reuse else None)
         if self.command == 'test':
             env['KOVA_INTERNAL_RESULT_HASHES'] = str(self.dump)
             if not self.program.run_tests:
                 env['KOVA_INTERNAL_RESULT_HASHES_ONLY'] = '1'
         self.dump.unlink(missing_ok=True)
-        cwd = root / edit.cwd
         try:
             ran = subprocess.run(self.argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True,
                                  errors='replace', timeout=TIMEOUT)

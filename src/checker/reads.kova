@@ -7,6 +7,7 @@
 //! A unit that said anything, or read what can't be asked again, isn't recorded, nor is one that
 //! needs such a unit.
 
+import std::math
 import kova_compiler::ast
 import kova_compiler::cells
 import kova_compiler::checked
@@ -24,7 +25,26 @@ struct ReadLog {
     units: List<ReadUnit> = List<ReadUnit>.new(),
     // The places of each unit's reads, one unit after another.
     reads: List<u32> = List<u32>.new(),
+    // By job, what its body does with the package's functions.
+    uses: Map<usize, BodyUses> = Map<usize, BodyUses>.new(),
 }
+
+// What the passes over the whole package take from a body.
+struct BodyUses {
+    // Functions by slot: named by a call, taken as a value, called or taken in the checked body.
+    named: List<u32> = List<u32>.new(),
+    values: List<u32> = List<u32>.new(),
+    reached: List<u32> = List<u32>.new(),
+    // Whether it proves a C mark by itself, as it calls C, or a value that may. Asked only where the
+    // package has such a mark.
+    calls_c: bool = false,
+}
+
+// How a unit uses a function, beside the function's number.
+const USE_NAMED: u32 = 1
+const USE_VALUE: u32 = 2
+const USE_REACHED: u32 = 4
+const USES: u32 = 8
 
 // One reader's part of a unit.
 struct ReadUnit {
@@ -111,10 +131,15 @@ struct Unit {
     shown: String,
     reads: List<u32> = List<u32>.new(),
     needs: List<u32> = List<u32>.new(),
+    // A function's number in the record times `USES`, and how it is used.
+    uses: List<u32> = List<u32>.new(),
+    calls_c: bool = false,
 }
 
 pub struct Record {
     questions: List<Recorded> = List<Recorded>.new(),
+    // The functions of the package that a unit uses.
+    functions: List<identity::Identity> = List<identity::Identity>.new(),
     units: List<Unit> = List<Unit>.new(),
     // Not recorded only as nothing reaches them.
     unreached: Set<identity::Identity> = Set<identity::Identity>.new(),
@@ -268,7 +293,9 @@ fn body_text(src: diag::Source, file: ast::File, job: PackageJob) identity::Answ
             start = m.start
         }
     }
-    return identity::Answer.of_text(src.text[usize(start)..<usize(job.span.end)])
+    // A body with no closing brace ends after the file.
+    let end: usize = math::min(usize(job.span.end), src.text.len())
+    return identity::Answer.of_text(src.text[usize(start)..<end])
 }
 
 fn (t: Today).test_id(units: []tables::Unit, job: PackageJob) ?identity::Identity {
@@ -295,6 +322,8 @@ struct Draft {
     id: ?identity::Identity = null,
     shown: String = "",
     reads: List<u32> = List<u32>.new(),
+    uses: List<u32> = List<u32>.new(),
+    calls_c: bool = false,
     // Why it can't be recorded.
     why: ?String = null,
 }
@@ -557,6 +586,15 @@ fn (m: CheckMono).record(
         }
     }
     var out = List<bool>.new()
+    // By slot, for the functions with a body.
+    let first: u32 = types.first_signature()
+    var bodied = List<bool>.filled(types.package_signatures().len(), false)
+    for job in functions.jobs {
+        if !job.test_ {
+            bodied[usize(job.slot - first)] = true
+        }
+    }
+    var used = UsedFunctions{ first: first, bodied: own bodied, .. }
     var last = List<u32>.filled(questions.len(), 0)
     for i in 0..<drafts.len() {
         var reads = List<u32>.new()
@@ -588,6 +626,15 @@ fn (m: CheckMono).record(
             }
         }
         drafts[i].reads = own reads
+        let job: ?usize = drafts[i].job
+        if job != null && drafts[i].why == null {
+            let uses: ?BodyUses = log.uses.get(job)
+            if uses == null || !used->add(uses, today.answers.names(), mut drafts[i].uses) {
+                drafts[i]->lacks("it uses a function with no identity")
+            } else {
+                drafts[i].calls_c = uses.calls_c
+            }
+        }
         out->push(drafts[i].why != null)
     }
     let root: List<u32> = spread(needs, mut out)
@@ -610,7 +657,14 @@ fn (m: CheckMono).record(
         if out[i] || id == null {
             continue
         }
-        var unit = Unit{ id: id, text: drafts[i].text, shown: drafts[i].shown.clone(), .. }
+        var unit = Unit{
+            id: id,
+            text: drafts[i].text,
+            shown: drafts[i].shown.clone(),
+            uses: drafts[i].uses.clone(),
+            calls_c: drafts[i].calls_c,
+            ..
+        }
         for leaf in drafts[i].reads {
             let q: ?Recorded = questions[usize(leaf)]
             if question_at[usize(leaf)] == null && q != null {
@@ -624,7 +678,53 @@ fn (m: CheckMono).record(
         }
         record.units->push(own unit)
     }
+    record.functions = own used.all
     return record
+}
+
+// The functions that a record's units use, each once.
+struct UsedFunctions {
+    first: u32,
+    bodied: List<bool>,
+    all: List<identity::Identity> = List<identity::Identity>.new(),
+    numbers: Map<u32, u32> = Map<u32, u32>.new(),
+}
+
+// False if one has no identity. The library's functions and those without a body are left out.
+fn (u: mut UsedFunctions)->add(b: BodyUses, names: identity::Names, out: mut List<u32>) bool {
+    var how = Map<u32, u32>.new()
+    for use in [USE_NAMED, USE_VALUE, USE_REACHED] {
+        let slots: []u32
+        if use == USE_NAMED {
+            slots = b.named
+        } else if use == USE_VALUE {
+            slots = b.values
+        } else {
+            slots = b.reached
+        }
+        for slot in slots {
+            if slot >= u.first && u.bodied[usize(slot - u.first)] {
+                how->put(slot, (how.get(slot) ?? 0) | use)
+            }
+        }
+    }
+    for e in how.entries() {
+        let n: u32
+        let known: ?u32 = u.numbers.get(e.key)
+        if known == null {
+            let id: ?identity::Identity = names.functions.get(e.key, identity::Kind.Function)
+            if id == null {
+                return false
+            }
+            n = u32(u.all.len())
+            u.all->push(id)
+            u.numbers->put(e.key, n)
+        } else {
+            n = known
+        }
+        out->push(n * USES + e.value)
+    }
+    return true
 }
 
 fn first_before(a: [2]u64, b: [2]u64) bool {
@@ -649,9 +749,10 @@ fn (r: Record).stale(
     scopes: []tables::FileScope,
     units: []tables::Unit,
     functions: PackageFunctions,
-) List<bool> {
+) Compared {
     var texts = Map<identity::Identity, identity::Answer>.new()
-    for job in functions.jobs {
+    var jobs = Map<identity::Identity, usize>.new()
+    for k, job in functions.jobs {
         let id: ?identity::Identity
         if job.test_ {
             id = today.test_id(units, job)
@@ -660,6 +761,16 @@ fn (r: Record).stale(
         }
         if id != null {
             texts->put(id, body_text(units[job.unit].src, units[job.unit].file, job))
+            jobs->put(id, k)
+        }
+    }
+    var slots = List<?u32>.new()
+    for id in r.functions {
+        let k: ?usize = jobs.get(id)
+        if k == null {
+            slots->push(null)
+        } else {
+            slots->push(functions.jobs[k].slot)
         }
     }
     let none: ?identity::Answer = today.answers->none()
@@ -702,11 +813,53 @@ fn (r: Record).stale(
         for k in u.reads {
             stale = stale || !same[usize(k)]
         }
+        for k in u.uses {
+            stale = stale || slots[usize(k / USES)] == null
+        }
         marked->push(stale)
         needs->push(u.needs.clone())
     }
     spread(needs, mut marked)
-    return marked
+    var unchanged = List<?u32>.filled(functions.jobs.len(), null)
+    for i, u in r.units {
+        let k: ?usize = jobs.get(u.id)
+        if k != null && u.text != null && !marked[i] {
+            unchanged[k] = u32(i)
+        }
+    }
+    return Compared{ stale: own marked, unchanged: own unchanged, slots: own slots }
+}
+
+// What a record says of today's program.
+struct Compared {
+    // By unit of the record.
+    stale: List<bool>,
+    // By job, the unit of its body, if that isn't stale.
+    unchanged: List<?u32>,
+    // By number of the record's functions, the slot each has today.
+    slots: List<?u32>,
+}
+
+// What a body did when it was checked, by today's slots.
+fn (r: Record).uses(unit: u32, slots: []?u32) BodyUses {
+    let u: Unit = r.units[usize(unit)]
+    var out = BodyUses{ calls_c: u.calls_c, .. }
+    for k in u.uses {
+        let slot: ?u32 = slots[usize(k / USES)]
+        if slot == null {
+            continue
+        }
+        if (k & USE_NAMED) != 0 {
+            out.named->push(slot)
+        }
+        if (k & USE_VALUE) != 0 {
+            out.values->push(slot)
+        }
+        if (k & USE_REACHED) != 0 {
+            out.reached->push(slot)
+        }
+    }
+    return out
 }
 
 // What a check of everything found against `r`, whose units that aren't `stale` would have been
@@ -762,6 +915,12 @@ fn (r: Record).shown() String {
         }
         for k in u.needs {
             parts->push("needs ${r.units[usize(k)].id.shown()}")
+        }
+        for k in u.uses {
+            parts->push("uses ${r.functions[usize(k / USES)].shown()} ${k % USES}")
+        }
+        if u.calls_c {
+            parts->push("calls C")
         }
         parts->sort()
         var text: String = u.id.shown()

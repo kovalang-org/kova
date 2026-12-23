@@ -455,12 +455,16 @@ fn (t: CheckTarget).check(
     }
     var trial: CheckTrial = own prepared
     var filler: ?reuse::Filler = null
+    var used: ?reuse::File = null
     let library: ?StdInputs = trial.input.std_inputs(io)
     if library != null && !inv.enabled {
         let earlier: reuse::Found = t.reuse(resolved, trial.input, library, io)
         match earlier {
             reuse::Found.Alone => {}
-            reuse::Found.Use => trial.assets.record = earlier_record(earlier.file, io)
+            reuse::Found.Use => {
+                trial.assets.record = earlier_record(earlier.file, io)
+                used = own earlier.file
+            }
             reuse::Found.Fill => {
                 cells::record_reads()
                 filler = own earlier.filler
@@ -502,6 +506,9 @@ fn (t: CheckTarget).check(
                 filler = null
             }
             var snapshot: FixSnapshot = own checked_.snapshot
+            if used != null && !checker::has_error(snapshot.diags) {
+                checked_.spared.remove_outgrown(used, io)
+            }
             let result: TestCheck = trial->compile(mut snapshot, checked_.rewrites, t.fixes, io)
             let output: String
             let status: u8
@@ -623,6 +630,12 @@ struct CheckInput {
     checked_heap: bool = false,
 }
 
+// How many units of the earlier check's record are stale, of how many.
+struct Spared {
+    stale: usize = 0,
+    units: usize = 0,
+}
+
 enum CheckAttempt {
     Checked {
         note: String,
@@ -633,6 +646,7 @@ enum CheckAttempt {
         origins: c_build::LinkOrigins,
         tables: List<c_table::Table>,
         use_packs: bool,
+        spared: Spared,
     },
     Refused {
         gap: tables::CheckGap,
@@ -978,6 +992,7 @@ fn (input: CheckInput).attempt(
                 },
                 tables: List<c_table::Table>.new(),
                 use_packs: false,
+                spared: Spared{ .. },
             }
         }
     }
@@ -1107,6 +1122,7 @@ fn (input: CheckInput).attempt(
             origins: c_build::LinkOrigins{ packages: own request.packages, c: own c, .. },
             tables: List<c_table::Table>.new(),
             use_packs: false,
+            spared: Spared{ .. },
         }
     }
     request.std_modules = stdlib.std_files().modules().clone()
@@ -1172,7 +1188,9 @@ fn (input: CheckInput).attempt(
         for line in image.reuse_report {
             stderr::print("reuse: ${line}\n", io)
         }
+        stderr::print("reuse: ${image.checked} bodies checked, ${image.kept} skipped\n", io)
     }
+    let spared = Spared{ stale: image.stale, units: image.units }
     if use_packs {
         assets.packs.written = mem::replace(mut image.pack, null)
     }
@@ -1353,6 +1371,7 @@ fn (input: CheckInput).attempt(
         origins: c_build::LinkOrigins{ packages: own request.packages, c: own c, .. },
         tables: own tables,
         use_packs: use_packs,
+        spared: spared,
     }
 }
 
