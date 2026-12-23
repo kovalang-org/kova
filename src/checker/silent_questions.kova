@@ -1,0 +1,575 @@
+//! A body that says nothing is left out of a later check unless `slice/stale.kova` finds it. This is the
+//! proof that it does, for the lanes that check every case with `KOVA_INTERNAL_RECORD_TYPES`. For each
+//! question that a silent body asked of the program's tables it is supposed that the answer changed, and
+//! the rule itself is asked which bodies are stale then: one that isn't, though it asked, stops the
+//! compiler, as an edit of that answer would go unseen.
+//!
+//! What is written by hand here is only what an edit has to change for a question to have another answer.
+
+import kova_compiler::cells
+import kova_compiler::checked
+import kova_compiler::diag
+import kova_compiler::index
+import kova_compiler::slice
+import kova_compiler::tables
+
+// What has to be edited for a question to have another answer.
+enum Answerer {
+    Edit {
+        edit: slice::Edit,
+    },
+    // Of no body the answer changes, or whoever asked is checked for another reason.
+    Nobody,
+    // Nothing is known to.
+    Unknown {
+        why: String,
+    },
+}
+
+// In place of a question's number, for who read what none names.
+const NO_QUESTION: u32 = u32.MAX
+
+// The silent units that asked what one edit answers.
+struct Askers {
+    by: Answerer,
+    // The question and the unit.
+    asked: List<[2]u32> = List<[2]u32>.new(),
+}
+
+struct SilentQuestions {
+    // The scopes of the files whose declarations the tables have without a module's name.
+    roots: List<u64>,
+    scopes: List<u64>,
+    constants: Map<u32, String>,
+    // The names of the functions that interfaces have which the program's types implement.
+    required: Set<String>,
+    first_row: u32,
+    // By a checked body, the function that it is of.
+    body_of: Map<u32, u32>,
+}
+
+fn (m: CheckMono).stop_at_unseen(
+    log: ReadLog,
+    answers: tables::Answers,
+    types: tables::TypeStore,
+    units: []tables::Unit,
+    functions: PackageFunctions,
+    draft: IndexDraft,
+) {
+    var files = List<[2]u64>.new()
+    var texts = List<diag::Source>.new()
+    for u in units {
+        files->push([file_who(u.src), module_scope(u.src)])
+        texts->push(u.src.clone())
+    }
+    var scopes = List<u64>.new()
+    for f in files {
+        scopes->push(f[1])
+    }
+    let roots: List<u64> = root_scopes(texts)
+    let whole: index::Draft = draft.draft.clone()
+    var supposing: slice::Supposing = slice::Supposing.of(
+        index::Index.of((own whole).parts([0, 0], draft.biggest, 0)),
+        files,
+        own texts,
+    )
+    let asked = SilentQuestions{
+        roots: own roots,
+        scopes: own scopes,
+        constants: answers.constant_names(types),
+        required: answers.required_names(types),
+        first_row: answers.package_rows(types)[0],
+        body_of: m.functions_of_bodies(functions, draft),
+    }
+    // By unit, its row if it is a body or an instance of one, and who asked for it.
+    let rows: List<?u32> = m.rows_of_units(log, functions, draft)
+    var for_whom = List<List<u32>>.filled(log.units.len(), List<u32>.new())
+    for i, u in log.units {
+        var next: u32 = u.runs
+        for next != 0 {
+            let run: ReadRun = log.runs[usize(next - 1)]
+            for need in log.needs[log.starts(next)[1]..<run.needs] {
+                for_whom[usize(need / 2)]->push(u32(i))
+            }
+            next = run.before
+        }
+    }
+    // By question, as many ask the same.
+    var answered = Map<u32, String>.new()
+    var edits = Map<String, Askers>.new()
+    for i, u in log.units {
+        let row: ?u32 = rows[i]
+        if !u.visited || (row != null && u.job != null && draft.draft.has(row, index::SAID)) {
+            // One that said something, or lacks a type, is checked again after any edit.
+            continue
+        }
+        if u.strayed {
+            let none = Answerer.Unknown{ why: "" }
+            add_asker(mut edits, "", none, NO_QUESTION, u32(i))
+        }
+        var next: u32 = u.runs
+        for next != 0 {
+            let run: ReadRun = log.runs[usize(next - 1)]
+            let from: usize = log.starts(next)[0]
+            var notes = List<u32>.filled(run.notes - from, 0)
+            cells::kept_notes(from, mut notes)
+            next = run.before
+            for number in notes {
+                let known: ?String = answered.get(number).clone()
+                if known != null {
+                    if known != "" {
+                        edits->at(known).asked->push([number, u32(i)])
+                    }
+                    continue
+                }
+                let by: Answerer = asked.answerer(number, answers, types, draft)
+                let key: String
+                match by {
+                    Answerer.Nobody => key = ""
+                    Answerer.Unknown => key = "unknown: ${by.why}"
+                    Answerer.Edit => key = by.edit.key()
+                }
+                answered->put(number, key.clone())
+                if key != "" {
+                    add_asker(mut edits, key, by, number, u32(i))
+                }
+            }
+        }
+    }
+    var lines = Set<String>.new()
+    for e in edits.entries() {
+        let by: Answerer = e.value.by
+        let reached: slice::Supposed
+        match by {
+            Answerer.Edit => reached = supposing->suppose(by.edit)
+            _ => reached = slice::Supposed{ bodies: List<bool>.new(), types: List<bool>.new() }
+        }
+        for one in e.value.asked {
+            let unseen: ?u32 = asked.unreached(reached, one[1], log, rows, for_whom, types, draft)
+            if unseen == null {
+                continue
+            }
+            var shown: String = log.units[usize(one[1])].shown(types, units, functions)
+            if unseen != one[1] {
+                shown->append(" for ${log.units[usize(unseen)].shown(types, units, functions)}")
+            }
+            if one[0] == NO_QUESTION {
+                lines->add("${shown} read what no question names")
+            } else {
+                lines->add("${asked.shown_question(one[0], by, types)}, asked by ${shown}")
+            }
+        }
+    }
+    if lines.len() != 0 {
+        var said = ""
+        for line in lines.items() {
+            said->append("\n  ${line}")
+        }
+        panic("a check by the index wouldn't see an edit of what these silent bodies asked:${said}")
+    }
+}
+
+fn add_asker(all: mut Map<String, Askers>, key: String, by: Answerer, number: u32, unit: u32) {
+    if !all.contains(key) {
+        all->put(key.clone(), Askers{ by: by.clone(), .. })
+    }
+    all->at(key).asked->push([number, unit])
+}
+
+fn (a: SilentQuestions).shown_question(number: u32, by: Answerer, types: tables::TypeStore) String {
+    let q: cells::Noted = cells::question(number)
+    if q.tag == cells::Question.CheckedBody.tag() {
+        let slot: ?u32 = a.body_of.get(u32(q.of & 0xFFFFFFFF))
+        if slot != null {
+            return "the checked body of ${types.loaded_declaration(slot).name}"
+        }
+        return "checked body ${q.of}"
+    }
+    if usize(q.tag) >= cells::QUESTIONS.len() {
+        return "Question ${q.tag} of ${q.of}, what a check doesn't ask"
+    }
+    var about: String = cells::question_name(number)
+    match cells::QUESTIONS[usize(q.tag)] {
+        cells::Question.TypeRow,
+        cells::Question.Members,
+        cells::Question.Fact,
+        cells::Question.Layout,
+        cells::Question.OwnerMethods,
+        cells::Question.Method,
+        cells::Question.ValueFunction,
+        cells::Question.InterfaceFunctions => {
+            about = "${about} of ${types.row(u32(q.of & 0xFFFFFFFF)).name}"
+        }
+        cells::Question.Signature => {
+            about = "of ${types.loaded_declaration(types.first_signature() + u32(q.of)).name}"
+        }
+        _ => {}
+    }
+    match by {
+        Answerer.Unknown => about->append(": ${by.why}")
+        _ => {}
+    }
+    return "${cells::QUESTIONS[usize(q.tag)]} ${about}"
+}
+
+fn (m: CheckMono).rows_of_units(
+    log: ReadLog,
+    functions: PackageFunctions,
+    draft: IndexDraft,
+) List<?u32> {
+    var by_slot = Map<u32, usize>.new()
+    for k, job in functions.jobs {
+        if !job.test_ {
+            by_slot->put(job.slot, k)
+        }
+    }
+    var out = List<?u32>.new()
+    for u in log.units {
+        let nth: ?usize
+        if u.job != null {
+            nth = usize(u.job)
+        } else if u.who.kind == VisitKind.Instance {
+            nth = by_slot.get(m.paths[usize(u.who.of)].slot)
+        } else {
+            nth = null
+        }
+        if nth != null {
+            out->push(draft.jobs[nth])
+        } else {
+            out->push(null)
+        }
+    }
+    return out
+}
+
+fn (m: CheckMono).functions_of_bodies(
+    functions: PackageFunctions,
+    draft: IndexDraft,
+) Map<u32, u32> {
+    var out = Map<u32, u32>.new()
+    for job in functions.jobs {
+        if job.test_ {
+            continue
+        }
+        let body: ?checked::BodyId = m.walk.rows[usize(job.slot - draft.first_slot)].body
+        if body != null {
+            out->put(body.index, job.slot)
+        }
+    }
+    return out
+}
+
+// The body that unit `of` is, or one that asked for it, if a check after the edit wouldn't look at the unit.
+// An instance, a type and a format are the same whoever leads to them, and a word said of one has all
+// checked: so it is enough that one who does is checked again.
+fn (a: SilentQuestions).unreached(
+    reached: slice::Supposed,
+    of: u32,
+    log: ReadLog,
+    rows: []?u32,
+    for_whom: []List<u32>,
+    types: tables::TypeStore,
+    draft: IndexDraft,
+) ?u32 {
+    var met = Set<u32>.from([of])
+    var work = List<u32>.from([of])
+    var body: ?u32 = null
+    var at: usize = 0
+    for at < work.len() {
+        let i: u32 = work[at]
+        at += 1
+        let u: LogUnit = log.units[usize(i)]
+        let type_: ?u32 = a.held_type(u.who, types, draft)
+        if type_ != null && usize(type_) < reached.types.len() && reached.types[usize(type_)] {
+            return null
+        }
+        let row: ?u32 = rows[usize(i)]
+        if (
+            row != null
+            && (
+                draft.draft.has(row, index::SAID)
+                || (usize(row) < reached.bodies.len() && reached.bodies[usize(row)])
+            )
+        ) {
+            return null
+        }
+        if u.job != null {
+            body = body ?? i
+            continue
+        }
+        for by in for_whom[usize(i)] {
+            if !met.contains(by) {
+                met->add(by)
+                work->push(by)
+            }
+        }
+    }
+    return body
+}
+
+// The row of the type whose own functions are looked at, or whose value is shown, if it has no parameters:
+// those the slice holds itself where they can be others.
+fn (a: SilentQuestions).held_type(who: Asker, types: tables::TypeStore, draft: IndexDraft) ?u32 {
+    let i: ?u32
+    if who.kind == VisitKind.Instance {
+        return null
+    } else if who.kind == VisitKind.Type {
+        i = u32(who.of)
+    } else if who.kind == VisitKind.Format {
+        i = checked::Type.of_word(who.of).named_index()
+    } else {
+        return null
+    }
+    if i == null || types.row(i).decl(i) != i {
+        return null
+    }
+    let row: u32 = a.row_of_type(types, draft, i)
+    if row == index::NONE {
+        return null
+    }
+    return row
+}
+
+// Whose edit gives question `number` another answer.
+fn (a: SilentQuestions).answerer(
+    number: u32,
+    answers: tables::Answers,
+    types: tables::TypeStore,
+    draft: IndexDraft,
+) Answerer {
+    let read: cells::Noted = cells::question(number)
+    if read.tag == cells::Question.CheckedBody.tag() {
+        // A body reads its own and the library's, and an instance its template's, for what that leaves out.
+        // Another is one of a function's that has no name, and read with that.
+        let slot: ?u32 = a.body_of.get(u32(read.of & 0xFFFFFFFF))
+        if slot == null {
+            return Answerer.Nobody
+        }
+        return draft.function_edit(slot)
+    }
+    if usize(read.tag) >= cells::QUESTIONS.len() {
+        return Answerer.Unknown{ why: "what a check doesn't ask" }
+    }
+    let q: cells::Question = cells::QUESTIONS[usize(read.tag)]
+    let of = u32(read.of & 0xFFFFFFFF)
+    let name: String = cells::question_name(number)
+    match q {
+        cells::Question.TypeNamed, cells::Question.FunctionNamed, cells::Question.ConstantNamed => {
+            if (
+                tables::is_builtin_name(tables::last_name(name))
+                || name == ""
+                || name.starts_with("std::")
+                || name.contains("<")
+                || name.contains("[")
+            ) {
+                // Whether there is any at all, one of the library, a type by its arguments, each of which is
+                // asked for too, or one that no module may declare, which is an error where it does.
+                return Answerer.Nobody
+            }
+            let found: NamedKeys = keys_named(a.roots, name)
+            return edit_of(slice::Edit.Name{ keys: found.keys.clone(), name: found.name.clone() })
+        }
+        cells::Question.Callee => {
+            if name.contains("[") || name.contains("<") {
+                return Answerer.Nobody
+            }
+            let key: u64 = index::key(a.scopes[usize(of)], "", name)
+            return edit_of(slice::Edit.Name{ keys: List<u64>.from([key]), name: name.clone() })
+        }
+        cells::Question.PairedNamed, cells::Question.ContextMethods, cells::Question.Rejected => {
+            return naming(name)
+        }
+        cells::Question.ModulePath,
+        cells::Question.ModuleNames,
+        cells::Question.Erred,
+        cells::Question.IoExport => {
+            if name == "c" || name.starts_with("std::") {
+                return Answerer.Nobody
+            }
+            return naming(name)
+        }
+        // Of a file, its module and the packages. An edited file is checked whole, a module that is new
+        // or gone is found by the names of what it declares, and other packages have the whole program
+        // checked. Where a header differs, each body is checked that names C or can hold what C
+        // declares, and only that has a layout of C's.
+        cells::Question.File,
+        cells::Question.Home,
+        cells::Question.Scope,
+        cells::Question.Module,
+        cells::Question.Packages,
+        cells::Question.FirstSource,
+        cells::Question.Header,
+        cells::Question.Layout => return Answerer.Nobody
+        // The text of a file and all that is in it: only of the own one, which is edited then.
+        cells::Question.Source => return edit_of(slice::Edit.File{ file: usize(of) })
+        cells::Question.TypeRow => {
+            let row: u32 = a.row_of_type(types, draft, of)
+            if row == index::NONE {
+                return Answerer.Nobody
+            }
+            return edit_of(slice::Edit.Kind{ row: row })
+        }
+        cells::Question.Members => {
+            let row: u32 = a.row_of_type(types, draft, of)
+            if row == index::NONE {
+                return Answerer.Nobody
+            }
+            let member: ?String
+            if name == "" {
+                member = null
+            } else {
+                member = name.clone()
+            }
+            return edit_of(slice::Edit.Member{ row: row, name: own member })
+        }
+        cells::Question.Fact, cells::Question.ValueFunction => {
+            if q == cells::Question.Fact && usize(read.of >> 32) >= tables::FACTS.len() {
+                return Answerer.Unknown{ why: "a fact that `tables::FACTS` lacks" }
+            }
+            let row: u32 = a.row_of_type(types, draft, of)
+            if row == index::NONE {
+                return Answerer.Nobody
+            }
+            return edit_of(slice::Edit.Nature{ row: row })
+        }
+        cells::Question.Constant => {
+            let found: NamedKeys = keys_named(a.roots, a.constants.get(of).clone() ?? "?")
+            return edit_of(slice::Edit.Name{ keys: found.keys.clone(), name: found.name.clone() })
+        }
+        cells::Question.Signature,
+        cells::Question.Attached,
+        cells::Question.Bound,
+        cells::Question.Candidate,
+        cells::Question.AttachedAt,
+        cells::Question.Endless,
+        cells::Question.ExportOf,
+        cells::Question.Export,
+        cells::Question.CalleeName,
+        cells::Question.Operator => {
+            if read.of == u64.MAX {
+                return Answerer.Nobody
+            }
+            let slot: ?u32 = answers.slot_asked(types, q, read.of)
+            if slot == null {
+                return Answerer.Unknown{ why: "a function that isn't there" }
+            }
+            let sig: ?tables::SignatureRow = types.package_signature(slot)
+            if sig != null && sig.operator == null {
+                let owner: ?u32 = sig.callee.owner
+                if owner != null && a.is_required(types, owner, sig.callee.short) {
+                    return Answerer.Nobody
+                }
+            }
+            return draft.function_edit(slot)
+        }
+        cells::Question.OwnerMethods, cells::Question.InterfaceFunctions, cells::Question.Alias => {
+            if read.of == u64.MAX {
+                return Answerer.Nobody
+            }
+            let row: u32 = a.row_of_type(types, draft, of)
+            if row == index::NONE {
+                return Answerer.Nobody
+            }
+            return edit_of(slice::Edit.Type{ row: row })
+        }
+        cells::Question.OperatorsOf => {
+            let i: ?u32 = tables::left_operand(read.of).base().named_index()
+            if read.of == u64.MAX || i == null {
+                return Answerer.Nobody
+            }
+            let row: u32 = a.row_of_type(types, draft, i)
+            if row == index::NONE {
+                return Answerer.Nobody
+            }
+            return edit_of(slice::Edit.Nature{ row: row })
+        }
+        cells::Question.UsedUp => return Answerer.Nobody
+        cells::Question.Method => {
+            let row: u32 = a.row_of_type(types, draft, of)
+            if read.of == u64.MAX || row == index::NONE || name == "" {
+                return Answerer.Nobody
+            }
+            if a.is_required(types, of, name) {
+                return Answerer.Nobody
+            }
+            return edit_of(slice::Edit.Method{ owner: row, name: name.clone() })
+        }
+        // Of an offset in a file, of all of a table at once, or what a message needs.
+        cells::Question.Place,
+        cells::Question.Spelling,
+        cells::Question.Entries,
+        cells::Question.EndlessSites => return Answerer.Unknown{ why: "what the rule doesn't have" }
+        _ => return Answerer.Unknown{ why: "what a check doesn't ask" }
+    }
+}
+
+// Whether an interface asks type `of` for its function `name`, or the language or `std` for any type.
+// A body that makes a value of the interface, copies one of the type or writes it as text asks about each
+// of those and names none. One that does name such a function of a value is found by the name, as by that
+// of a member (`Changes.added`), which no question tells from the others. What it can hear of an edit is
+// then said where the function or the type is:
+// - an interface that is new, gone or changed has each body checked that can hold a value of it. One
+//   that makes such a value makes it for a place whose type leads to the interface: in its text, in
+//   the head of a function it uses, or in a member it names (`Program.holders_of`);
+// - a function of a type that is new, gone or has another head has the type's own head checked, where
+//   it is an error not to meet the interface, and also to have a function of one of `std`'s that it
+//   doesn't name. Another body in it changes nothing for who makes the value, marks for C aside, which
+//   have a rule of their own;
+// - who copies, drops or writes the type by such a function has a type in the slice that is made anew
+//   (`slice/derived.kova`).
+fn (a: SilentQuestions).is_required(types: tables::TypeStore, of: u32, name: String) bool {
+    let r: tables::TypeRow = types.row(types.row(of).decl(of))
+    return (
+        slice::UNNAMED.contains(name)
+        || ((r.iface != null || r.implemented.len() != 0) && a.required.contains(name))
+    )
+}
+
+fn edit_of(edit: own slice::Edit) Answerer {
+    return Answerer.Edit{ edit: own edit }
+}
+
+fn naming(name: String) Answerer {
+    var from: usize = 0
+    for i, b in name.bytes() {
+        if (
+            !(
+                (b >= 'a' && b <= 'z')
+                || (b >= 'A' && b <= 'Z')
+                || (b >= '0' && b <= '9')
+                || b == '_'
+            )
+        ) {
+            from = i + 1
+        }
+    }
+    return edit_of(slice::Edit.Word{ name: name[from..].clone() })
+}
+
+fn (draft: IndexDraft).function_edit(slot: u32) Answerer {
+    if slot < draft.first_slot || usize(slot - draft.first_slot) >= draft.slots.len() {
+        return Answerer.Nobody
+    }
+    let row: u32 = draft.slots[usize(slot - draft.first_slot)]
+    if row == index::NONE {
+        return Answerer.Nobody
+    }
+    let kind: u32 = draft.draft.kind(row)
+    if kind != index::Kind.Function.tag() {
+        // An interface's, or one that the compiler makes for a type.
+        return edit_of(slice::Edit.Type{ row: row })
+    }
+    return edit_of(slice::Edit.Function{ row: row })
+}
+
+// Of what declares it, if the program does.
+fn (a: SilentQuestions).row_of_type(types: tables::TypeStore, draft: IndexDraft, i: u32) u32 {
+    if i < a.first_row {
+        return index::NONE
+    }
+    let r: tables::TypeRow = types.row(i)
+    if r.param {
+        return index::NONE
+    }
+    return draft.type_row(r.decl(i), types)
+}
