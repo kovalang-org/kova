@@ -6,6 +6,7 @@
 
 import std
 import kova_compiler::ast
+import kova_compiler::cells
 import kova_compiler::checked
 import kova_compiler::diag
 
@@ -216,7 +217,7 @@ pub struct IdentityHeader implements std::Equality {
     pub table: ObjectRef,
 }
 
-pub struct Field implements std::Equality {
+pub struct Field implements std::Equality, cells::Named {
     pub name: String,
     pub start: u32,
     pub type: checked::Type,
@@ -229,7 +230,7 @@ pub struct Field implements std::Equality {
     pub c: ?ObjectRef = null,
 }
 
-pub struct Variant implements std::Equality {
+pub struct Variant implements std::Equality, cells::Named {
     pub name: Name,
     pub fields: List<Field> = List<Field>.new(),
     pub tuple: bool = false,
@@ -238,24 +239,47 @@ pub struct Variant implements std::Equality {
 // The interfaces of `std` the compiler knows, in tag order.
 pub const STD_IFACES: usize = 6
 
+fn (f: Field).is_named(name: String) bool {
+    return f.name == name
+}
+
+fn (v: Variant).is_named(name: String) bool {
+    return v.name.text == name
+}
+
 // What a row says of its type beside its name, marks and shape. `TypeStore`
 // alone reads it, and answers for a type by the member asked about.
-pub struct RowParts implements std::Equality {
-    fields: List<Field> = List<Field>.new(),
-    variants: ?List<Variant> = null,
-    held: HeldState = HeldState.Unknown,
-    thread: ThreadState = ThreadState.Unknown,
+pub struct RowParts {
+    fields: cells::Members<Field>,
+    variants: ?cells::Members<Variant>,
+    held: cells::Part<HeldState>,
+    thread: cells::Part<ThreadState>,
 }
 
 pub fn RowParts.of(fields: own List<Field>, variants: own ?List<Variant>) RowParts {
-    return RowParts{ fields: own fields, variants: own variants, .. }
+    let listed: ?cells::Members<Variant>
+    if variants == null {
+        listed = null
+    } else {
+        listed = cells::Members<Variant>.of(own variants)
+    }
+    return RowParts{
+        fields: cells::Members<Field>.of(own fields),
+        variants: own listed,
+        held: cells::Part<HeldState>.of(HeldState.Unknown),
+        thread: cells::Part<ThreadState>.of(ThreadState.Unknown),
+    }
+}
+
+pub fn RowParts.none() RowParts {
+    return RowParts.of(List<Field>.new(), null)
 }
 
 // One type. The fields this store computes are its identity (`generic`,
 // `args`, `func`, `array`, `pointer`), name, openness, readiness and, for an
 // instance, the fields its declaration's give it. The rest is written by
 // declaration collection and the analyses that own it, through `edit`.
-pub struct TypeRow implements std::Equality {
+pub struct TypeRow {
     pub name: String,
     pub declared_name: ?String = null,
     pub src: SourceRef,
@@ -268,7 +292,8 @@ pub struct TypeRow implements std::Equality {
     pub decl_start: u32 = 0,
     pub line: u32 = 0,
     pub in_test_file: bool = false,
-    pub parts: RowParts = RowParts{ .. },
+    // Null in a row the store hasn't taken yet that says nothing of these.
+    pub parts: ?RowParts = null,
     pub is_error: bool = false,
     pub param: bool = false,
     // Of a generic declaration and each instance of it, the declaration's index.
@@ -310,26 +335,52 @@ pub struct TypeRow implements std::Equality {
 
 // An enum, whose variants `TypeStore.variants` gives.
 pub fn (r: TypeRow).is_enum() bool {
-    return r.parts.variants != null
+    return r.parts != null && r.parts.variants != null
 }
 
-// Gives a row being made its list `k` of fields: its own, then one a variant.
-pub fn (r: mut TypeRow)->give_fields(k: usize, fields: own List<Field>) {
+// The parts of a row of the store.
+fn (r: TypeRow).own_parts() RowParts in r {
+    if r.parts == null {
+        panic("a row of the store without its parts")
+    }
+    return r.parts
+}
+
+fn (r: mut TypeRow)->make_parts() {
+    if r.parts == null {
+        r.parts = RowParts.none()
+    }
+}
+
+// The parts of a row, made empty where it has none yet.
+fn (r: mut TypeRow)->made_parts() mut RowParts in r {
+    r->make_parts()
+    if r.parts == null {
+        panic("a row without the parts just made")
+    }
+    return r.parts
+}
+
+// Gives row `i` its list `k` of fields: its own, then one a variant.
+pub fn (r: mut TypeRow)->give_fields(i: u32, k: usize, fields: own List<Field>) {
     if k == 0 {
-        r.parts.fields = own fields
+        r->made_parts().fields = cells::Members<Field>.of(own fields)
         return
     }
-    if r.parts.variants == null {
+    if r.parts == null || r.parts.variants == null {
         panic("a variant's fields for a type that is no enum")
     }
-    r.parts.variants[k - 1].fields = own fields
+    r.parts.variants->change(cells::Question.Variants, i, k - 1).fields = own fields
 }
 
-fn (r: TypeRow).detached_list(k: usize) []Field in r {
-    if k == 0 || r.parts.variants == null {
-        return r.parts.fields[0..]
+fn (r: TypeRow).detached_list(declaring: cells::Declarations, k: usize) []Field in r {
+    if r.parts == null {
+        return []
     }
-    return r.parts.variants[k - 1].fields[0..]
+    if k == 0 || r.parts.variants == null {
+        return r.parts.fields.all(declaring)
+    }
+    return r.parts.variants.all(declaring)[k - 1].fields[0..]
 }
 
 // The declaration of type `i`, this row: its generic declaration for an instance.
@@ -644,7 +695,7 @@ pub fn (decl: TypeRow).formats_itself() bool {
 }
 
 pub fn (r: mut TypeRow)->add_field(field: own Field) {
-    r.parts.fields->push(own field)
+    r->made_parts().fields->add(own field)
 }
 
 pub fn std_iface_grants(tag: u8) String {

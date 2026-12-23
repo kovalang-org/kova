@@ -91,7 +91,7 @@ pub struct Job {
     edits: Set<u32> = Set<u32>.new(),
     edited: List<Edited> = List<Edited>.new(),
     c: HeaderUses = HeaderUses{ .. },
-    records: Map<u32, ForeignLayout> = Map<u32, ForeignLayout>.new(),
+    records: Map<u64, ForeignLayout> = Map<u64, ForeignLayout>.new(),
     // The store's anchors when the job began, which `abort` puts back: a
     // row the job appends may set them, and an aborted job leaves nothing.
     origin: ?SourceRef = null,
@@ -146,11 +146,12 @@ pub struct TypeStore {
     read: List<u32> = List<u32>.new(),
     // The prefix's decoded rows, in the order they were demanded.
     prefix_rows: List<TypeRow> = List<TypeRow>.new(),
-    rows: List<TypeRow> = List<TypeRow>.new(),
+    rows: cells::Grown<TypeRow>,
     made: MadeIndex = MadeIndex{ .. },
     jobs: List<Job> = List<Job>.new(),
     headers: List<HeaderUse> = List<HeaderUse>.new(),
-    records: Map<u32, ForeignLayout> = Map<u32, ForeignLayout>.new(),
+    // The C layout of each record and callback made here, kept as its row is made.
+    records: cells::Memo<ForeignLayout>,
     // ExportFnId back to its record, including callbacks in open jobs.
     callback_slots: List<checked::Type> = List<checked::Type>.new(),
     fn_entries: List<RulesFnEntry> = List<RulesFnEntry>.new(),
@@ -228,6 +229,8 @@ pub fn TypeStore.new(prefix: own ?Prefix) TypeStore {
         constants: PackageConsts.new(),
         defaults: PackageDefaults.new(),
         field_sites: cells::Numbered<RecordFieldSource>.new(cells::Question.DefaultSite),
+        rows: cells::Grown<TypeRow>.new(cells::Question.TypeRow, 0),
+        records: cells::Memo<ForeignLayout>.new(cells::Question.Layout),
         endless_fns: cells::Numbered<bool>.new(cells::Question.Endless),
         ..
     }
@@ -244,6 +247,7 @@ pub fn TypeStore.new(prefix: own ?Prefix) TypeStore {
         s.callback_slots = s.prefix.live[0].callback_slots.clone()
     }
     s.read = List<u32>.filled(usize(n), UNREAD)
+    s.rows = cells::Grown<TypeRow>.new(cells::Question.TypeRow, n)
     // The package's own first row places the compiler's declarations; the
     // prefix's first row, those of `std`.
     let root: ?u32 = s->demand(0)
@@ -308,12 +312,12 @@ pub fn (s: TypeStore).holds(i: u32) bool {
 }
 
 // Decodes the prefix dependencies of a row before adding it to the store.
-fn (s: mut TypeStore)->demand_named(r: TypeRow) bool {
+fn (s: mut TypeStore)->demand_named(i: u32, r: TypeRow) bool {
     if s.frozen_len() == 0 {
         return true
     }
     var todo = List<u32>.new()
-    s.unread_in(r, mut todo)
+    s.unread_in(i, r, mut todo)
     return s->decode(mut todo)
 }
 
@@ -341,7 +345,7 @@ pub fn (s: mut TypeStore)->decode(todo: mut List<u32>) bool {
             let r: TypeRow = own row
             s.read[usize(i)] = u32(s.prefix_rows.len())
             decoded->push(i)
-            s.unread_in(r, mut todo)
+            s.unread_in(i, r, mut todo)
             s.prefix_rows->push(own r)
         }
         next = todo->pop()
@@ -382,18 +386,19 @@ fn (s: TypeStore).unread_target(t: Target, out: mut List<u32>) {
 // Pushes each row of the prefix not decoded yet that `r` names: its
 // declaration, type arguments, fields' types, interfaces, and the types
 // its worked-out answers name.
-fn (s: TypeStore).unread_in(r: TypeRow, out: mut List<u32>) {
+fn (s: TypeStore).unread_in(i: u32, r: TypeRow, out: mut List<u32>) {
     if r.generic != null {
         s.unread_at(r.generic, mut out)
     }
     for a in r.args {
         s.unread_of(a, mut out)
     }
-    for f in r.parts.fields {
+    for f in r.own_parts().fields.every(cells::Question.Fields, i) {
         s.unread_of(f.type, mut out)
     }
-    if r.parts.variants != null {
-        for v in r.parts.variants {
+    let variants: ?cells::Members<Variant> = r.own_parts().variants
+    if variants != null {
+        for v in variants.every(cells::Question.Variants, i) {
             for f in v.fields {
                 s.unread_of(f.type, mut out)
             }
@@ -412,7 +417,7 @@ fn (s: TypeStore).unread_in(r: TypeRow, out: mut List<u32>) {
     for t in r.condition_errors {
         s.unread_target(t, mut out)
     }
-    let held: HeldState = r.parts.held
+    let held: HeldState = r.own_parts().held.get(cells::Question.Holding, i)
     match held {
         HeldState.Known => {
             let p: Plain = held.held.plain
@@ -424,7 +429,7 @@ fn (s: TypeStore).unread_in(r: TypeRow, out: mut List<u32>) {
         }
         _ => {}
     }
-    let thread: ThreadState = r.parts.thread
+    let thread: ThreadState = r.own_parts().thread.get(cells::Question.Sharing, i)
     match thread {
         ThreadState.Known => {
             let bound: ?ThreadBound = thread.bound
@@ -452,7 +457,7 @@ pub fn (s: TypeStore).frozen_len() u32 {
 
 // Rows in every layer: the next row's index.
 pub fn (s: TypeStore).len() u32 {
-    return s.frozen_len() + u32(s.rows.len())
+    return s.rows.next()
 }
 
 // The published rows: the prefix's and the package's, no job's.
@@ -470,11 +475,10 @@ pub fn (s: TypeStore).installed() ?Prefix in s {
 // Row `i` as the innermost open job sees it. A row of the prefix must be
 // demanded first: any row a held row names is.
 pub fn (s: TypeStore).row(i: u32) TypeRow in s {
-    let frozen: u32 = s.frozen_len()
-    if i < frozen {
+    if i < s.frozen_len() {
         return s.prefix_rows[s.decoded(i)]
     }
-    return s.rows[usize(i - frozen)]
+    return s.rows.at(i)
 }
 
 // The place of prefix row `i` in `prefix_rows`.
@@ -486,46 +490,36 @@ fn (s: TypeStore).decoded(i: u32) usize {
     return usize(at)
 }
 
+fn (s: TypeStore).parts(i: u32) RowParts in s {
+    return s.row(i).own_parts()
+}
+
 // The fields of type `i`, in declaration order.
 pub fn (s: TypeStore).fields(i: u32) []Field in s {
-    let frozen: u32 = s.frozen_len()
-    if i < frozen {
-        return s.prefix_rows[s.decoded(i)].parts.fields[0..]
-    }
-    return s.rows[usize(i - frozen)].parts.fields[0..]
+    return s.parts(i).fields.every(cells::Question.Fields, i)
 }
 
 // The place of type `i`'s field `name` among its fields.
 pub fn (s: TypeStore).field(i: u32, name: String) ?u32 {
-    for k, f in s.fields(i) {
-        if f.name == name {
-            return u32(k)
-        }
-    }
-    return null
+    return s.parts(i).fields.place(cells::Question.Fields, i, name)
 }
 
 // The variants of type `i`, in declaration order; null for a type that is no enum.
 pub fn (s: TypeStore).variants(i: u32) ?List<Variant> in s {
-    let frozen: u32 = s.frozen_len()
-    if i < frozen {
-        return s.prefix_rows[s.decoded(i)].parts.variants
+    let variants: ?cells::Members<Variant> = s.parts(i).variants
+    if variants == null {
+        return null
     }
-    return s.rows[usize(i - frozen)].parts.variants
+    return variants.every(cells::Question.Variants, i)
 }
 
 // The place of type `i`'s variant `name` among its variants.
 pub fn (s: TypeStore).variant(i: u32, name: String) ?u32 {
-    let variants: ?List<Variant> = s.variants(i)
+    let variants: ?cells::Members<Variant> = s.parts(i).variants
     if variants == null {
         return null
     }
-    for k, v in variants {
-        if v.name.text == name {
-            return u32(k)
-        }
-    }
-    return null
+    return variants.place(cells::Question.Variants, i, name)
 }
 
 // The fields of type `i`'s variant `variant`, or its own where that is null.
@@ -567,19 +561,11 @@ pub fn (s: TypeStore).list_name(i: u32, k: usize) String {
 }
 
 pub fn (s: TypeStore).held(i: u32) HeldState in s {
-    let frozen: u32 = s.frozen_len()
-    if i < frozen {
-        return s.prefix_rows[s.decoded(i)].parts.held
-    }
-    return s.rows[usize(i - frozen)].parts.held
+    return s.parts(i).held.get(cells::Question.Holding, i)
 }
 
 pub fn (s: TypeStore).thread(i: u32) ThreadState in s {
-    let frozen: u32 = s.frozen_len()
-    if i < frozen {
-        return s.prefix_rows[s.decoded(i)].parts.thread
-    }
-    return s.rows[usize(i - frozen)].parts.thread
+    return s.parts(i).thread.get(cells::Question.Sharing, i)
 }
 
 pub fn (s: TypeStore).at(t: checked::Type) ?TypeRow in s {
@@ -598,12 +584,13 @@ pub fn (s: mut TypeStore)->append(row: own TypeRow) checked::Type {
 }
 
 pub fn (s: mut TypeStore)->append_type(row: own TypeRow, standard: bool) checked::Type {
-    if !s->demand_named(row) {
+    row->make_parts()
+    let i: u32 = s.rows.next()
+    if !s->demand_named(i, row) {
         return checked::ERR
     }
-    let i: u32 = s.len()
     let src: SourceRef = row.src
-    s.rows->push(own row)
+    s.rows->add(own row)
     if s.origin == null {
         s.origin = src
     }
@@ -620,7 +607,7 @@ pub fn (s: mut TypeStore)->append_type(row: own TypeRow, standard: bool) checked
 // of the recording gives each row its recorded columns afterwards, with
 // `edit`.
 pub fn (s: mut TypeStore)->replay(r: TypeRow, i: u32) ?u32 {
-    if !s->demand_named(r) {
+    if !s->demand_named(i, r) {
         return null
     }
     if r.c_record != null || r.param {
@@ -655,7 +642,7 @@ fn (s: mut TypeStore)->change(i: u32, row: own TypeRow) {
     if i < frozen || i >= s.len() {
         panic("an edit of a row the installed prefix owns, or of no row")
     }
-    if !s->demand_named(row) {
+    if !s->demand_named(i, row) {
         return
     }
     if s.inferring && !s.rechecked {
@@ -784,14 +771,13 @@ pub fn (s: mut TypeStore)->abort(mark: JobMark) {
     s.check_open(mark)
     var job: ?Job = s.jobs->pop()
     if job != null {
-        let frozen: u32 = s.frozen_len()
-        s.rows->keep_first(usize(job.start - frozen))
+        s.rows->withdraw(job.start)
         for {
             let e: ?Edited = job.edited->pop()
             if e == null {
                 break
             }
-            s.rows[usize(e.at - frozen)] = own e.row
+            s.rows->set(e.at, own e.row)
         }
         s.callback_slots->keep_first(job.callbacks)
         s.fn_entries->keep_first(job.fn_entries)
@@ -812,7 +798,7 @@ pub fn (s: mut TypeStore)->publish(mark: JobMark) {
         (own job.made).move_into(mut s.made)
         (own job.c).publish_onto_headers(mut s.headers)
         for entry in job.records.entries() {
-            s.records->put(entry.key, entry.value.clone())
+            s.records->keep(entry.key, entry.value.clone())
         }
         return
     }
@@ -1904,23 +1890,27 @@ pub fn (s: mut TypeStore)->give_fields(i: u32) {
     if !inherited {
         s.blame = Blame{ src: d.src, at: d.name_start, .. }
     }
-    let fields: List<Field> = s->subst_fields(d.parts.fields, d.args, to)
-    let variants: ?List<Variant>
-    if d.parts.variants != null {
+    let fields: List<Field> = s->subst_fields(
+        d.own_parts().fields.every(cells::Question.Fields, g),
+        d.args,
+        to,
+    )
+    let written: ?cells::Members<Variant> = d.own_parts().variants
+    let variants: ?cells::Members<Variant>
+    if written != null {
         var vs = List<Variant>.new()
-        for v in d.parts.variants {
+        for v in written.every(cells::Question.Variants, g) {
             let vf: List<Field> = s->subst_fields(v.fields, d.args, to)
             vs->push(Variant{ name: v.name.clone(), fields: own vf, tuple: v.tuple })
         }
-        variants = own vs
+        variants = cells::Members<Variant>.of(own vs)
     } else {
         variants = null
     }
     var r: TypeRow = s.row(i).clone()
-    r.parts.fields = own fields
-    if variants != null {
-        r.parts.variants = own variants
-    }
+    let parts: mut RowParts = mut r->made_parts()
+    parts.fields = cells::Members<Field>.of(own fields)
+    parts.variants = own variants
     s->change(i, own r)
     if !inherited {
         s.blame = null

@@ -6,6 +6,7 @@
 
 import std
 import std::mem
+import kova_compiler::cells
 import kova_compiler::checked
 
 // A row that doesn't decode in this encoding, or whose check fails.
@@ -597,16 +598,20 @@ fn decode_type_row(row: []u8, form: RefForm) TypeRow!RowError {
     out.decl_start = try c->word(row)
     out.line = try c->word(row)
     out.in_test_file = try c->flag(row)
-    out.parts.fields = try c->fields(row)
+    let fields: List<Field> = try c->fields(row)
+    let variants: ?List<Variant>
     if try c->flag(row) {
-        var variants = List<Variant>.new()
+        var listed = List<Variant>.new()
         for _ in 0..<try c->count(row) {
             let vn: Name = try c->name(row)
             let vf: List<Field> = try c->fields(row)
-            variants->push(Variant{ name: own vn, fields: own vf, tuple: try c->flag(row) })
+            listed->push(Variant{ name: own vn, fields: own vf, tuple: try c->flag(row) })
         }
-        out.parts.variants = own variants
+        variants = own listed
+    } else {
+        variants = null
     }
+    var parts: RowParts = RowParts.of(own fields, own variants)
     out.is_error = try c->flag(row)
     out.param = try c->flag(row)
     out.generic = try c->maybe_word(row)
@@ -616,8 +621,9 @@ fn decode_type_row(row: []u8, form: RefForm) TypeRow!RowError {
     out.open = try c->flag(row)
     out.pending = try c->flag(row)
     out.settled = try c->flag(row)
-    out.parts.held = try c->held(row)
-    out.parts.thread = try c->thread(row)
+    parts.held = cells::Part<HeldState>.of(try c->held(row))
+    parts.thread = cells::Part<ThreadState>.of(try c->thread(row))
+    out.parts = own parts
     out.iface = try c->maybe_ref(row)
     out.constraints = try c->words(row)
     out.inherited_constraints = try c->word(row)
@@ -681,7 +687,7 @@ fn decode_type_row(row: []u8, form: RefForm) TypeRow!RowError {
 
 // The row's fields in the same encoding, without the row check.
 // `o` gives the form; its bytes are taken and it is left empty.
-pub fn (o: mut Out)->type_row(r: TypeRow) List<u8> {
+pub fn (o: mut Out)->type_row(declaring: cells::Declarations, r: TypeRow) List<u8> {
     o->text(r.name)
     o->maybe_text(r.declared_name)
     o->source(r.src)
@@ -699,11 +705,12 @@ pub fn (o: mut Out)->type_row(r: TypeRow) List<u8> {
     o->word(r.decl_start)
     o->word(r.line)
     o->flag(r.in_test_file)
-    o->fields(r.parts.fields)
+    o->fields(r.own_parts().fields.all(declaring))
     o->flag(r.is_enum())
-    if r.parts.variants != null {
-        o->word(u32(r.parts.variants.len()))
-        for v in r.parts.variants {
+    let variants: ?cells::Members<Variant> = r.own_parts().variants
+    if variants != null {
+        o->word(u32(variants.all(declaring).len()))
+        for v in variants.all(declaring) {
             o->name(v.name)
             o->fields(v.fields)
             o->flag(v.tuple)
@@ -719,8 +726,8 @@ pub fn (o: mut Out)->type_row(r: TypeRow) List<u8> {
     o->flag(r.open)
     o->flag(r.pending)
     o->flag(r.settled)
-    o->held(r.parts.held)
-    o->thread(r.parts.thread)
+    o->held(r.own_parts().held.all(declaring))
+    o->thread(r.own_parts().thread.all(declaring))
     o->maybe_ref(r.iface)
     o->words(r.constraints)
     o->word(r.inherited_constraints)
