@@ -91,7 +91,7 @@ test "whether a table has anything is a question too" {
     let r: Reader = reading()
     testing::expect(!Index<u32>.new(Question.DefaultSite).any())
     testing::expect(!Numbered<u32>.new(Question.DefaultSite).any())
-    testing::expect(!Numbered<u32>.new(Question.DefaultSite).any())
+    testing::expect(!Numbered<u32>.new(Question.TypeNamed).any())
     testing::expect(asked() == 3)
     testing::expect(r.open)
 }
@@ -114,9 +114,90 @@ test "what an answer rests on belongs to the answer, on a hit as at first" {
     m->keep(w, v)
     testing::expect(asked() == 1)
     testing::expect(storable())
+    (own r).end()
+    let next: Reader = Reader.begin()
     testing::expect(m.get(5) == 7)
-    testing::expect(asked() == 2)
-    testing::expect(r.open)
+    testing::expect(asked() == 1)
+    testing::expect(next.has_asked(Question.DefaultSite, 5))
+}
+
+test "what an answer rested on is noted again when its reader asks it" {
+    let r: Reader = reading()
+    var c = Column<u32>.new(Question.DefaultSite)
+    c->push(Declarations.new(), 7)
+    c->push(Declarations.new(), 8)
+    let x = Index<u32>.new(Question.TypeNamed)
+    var m = Numbered<u32>.new(Question.Layout)
+    testing::expect(c.at(1) == 8)
+    let w: Working = m.begin(5)
+    testing::expect(c.at(0) == 7 && c.at(1) == 8 && x.get("a") == null)
+    m->keep(w, 1)
+    testing::expect(asked() == 2 && !r.has_asked(Question.DefaultSite, 0))
+    testing::expect(c.at(0) == 7 && x.get("a") == null)
+    testing::expect(asked() == 4)
+    testing::expect(r.has_asked(Question.DefaultSite, 0) && r.has_asked(Question.DefaultSite, 1))
+}
+
+test "a reader's question is noted once, and by the next reader again" {
+    let r: Reader = reading()
+    var c = Column<u32>.new(Question.DefaultSite)
+    c->push(Declarations.new(), 7)
+    c->push(Declarations.new(), 8)
+    var x = Index<u32>.new(Question.TypeNamed)
+    x->put(Declarations.new(), "a", 1)
+    testing::expect(c.at(0) == 7 && c.at(1) == 8 && c.at(0) == 7)
+    testing::expect(x.get("a") == 1 && x.get("b") == null && x.get("a") == 1)
+    testing::expect(asked() == 4)
+    (own r).end()
+    let next: Reader = Reader.begin()
+    testing::expect(x.get("a") == 1 && c.at(1) == 8)
+    testing::expect(asked() == 2 && next.has_asked(Question.DefaultSite, 1))
+}
+
+test "rows that share a place are each noted" {
+    let r: Reader = reading()
+    let c = Column<u32>.new(Question.DefaultSite)
+    for i in [u32(1), 4097, 1, 8193] {
+        testing::expect(c.get(i) == null)
+    }
+    for i in [u64(1), 4097, 8193] {
+        testing::expect(r.has_asked(Question.DefaultSite, i))
+    }
+}
+
+test "a number of any size is noted as it is" {
+    let r: Reader = reading()
+    let n = Numbered<u32>.new(Question.EndlessSites)
+    let numbers: [6]u64 = [0, 65_536, 4_294_967_295, 4_294_967_296, u64.MAX, 65_536]
+    for i in numbers {
+        testing::expect(n.get(i) == null)
+    }
+    testing::expect(asked() == 5)
+    for i in numbers {
+        testing::expect(r.has_asked(Question.EndlessSites, i))
+    }
+}
+
+fn check_once(row: u32) usize {
+    var c = Column<u32>.new(Question.DefaultSite)
+    var x = Index<u32>.new(Question.TypeNamed)
+    c->push(Declarations.new(), row)
+    x->put(Declarations.new(), "a", row)
+    testing::expect(c.at(0) == row && x.get("a") == row)
+    close_declarations()
+    let r: Reader = Reader.begin()
+    testing::expect(c.at(0) == row && x.get("a") == row && c.at(0) == row)
+    let count: usize = asked()
+    (own r).end()
+    open_declarations()
+    testing::expect(c.at(0) == row)
+    return count
+}
+
+test "a second check in one process notes what the first one did" {
+    record_reads()
+    testing::expect(check_once(7) == 2)
+    testing::expect(check_once(8) == 2)
 }
 
 test "an answer given up leaves what was read for it with its reader" {
@@ -164,14 +245,16 @@ test "each thread has a reader of its own" (io: std::Io) {
     let r: Reader = reading()
     var c = Column<u32>.new(Question.DefaultSite)
     c->push(Declarations.new(), 7)
+    // Each thread counts its readers from 1, so the others' first has this one's number.
+    testing::expect(c.at(0) == 7)
     let cpu: std::Cpu = io.cpu()
     var counts: [2]usize = [0, 0]
     taskgroup (cpu) {
         counts[0] = spawn count_reads(c)
         counts[1] = spawn count_reads(c)
     }
-    testing::expect(counts[0] == 2 && counts[1] == 2)
-    testing::expect(asked() == 0)
+    testing::expect(counts[0] == 1 && counts[1] == 1)
+    testing::expect(c.at(0) == 7 && asked() == 1)
     testing::expect(r.open)
 }
 
@@ -229,6 +312,7 @@ test "a key that nothing has is a question too" {
     testing::expect(k.get("a") == null)
     k->put("a", 1)
     testing::expect(k.get("a") == 1)
+    testing::expect(k.get("b") == null)
     testing::expect(asked() == 2)
     testing::expect(storable())
     testing::expect(r.open)
@@ -275,4 +359,10 @@ test "to read a place, or to compare two, is a question" {
     testing::expect(asked() != 0)
     testing::expect("${p}" == "4")
     testing::expect(p.at() == 4 && r.has_asked(Question.Place, 0))
+}
+
+test "with nothing recorded no read needs a reader" {
+    close_declarations()
+    testing::expect(Place.of(4).at() == 4)
+    open_declarations()
 }
