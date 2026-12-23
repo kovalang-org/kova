@@ -871,11 +871,7 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
         # The compiler checks all of std together, including users of changed modules.
         add('std-check', extra['std-check'],
             [*heavy, dev, 'check', '--release', '--std=lib/std', 'lib/std'])
-    if ordinary_cases and 'cases' in HOST_PASSES:
-        host_pass('cases', 'cases: ' + ', '.join(sorted(set(cases))), HOST_PASSES['cases'], 'tests/cases',
-                  sorted(select(case_paths(ROOT), cases)), scratch / 'cases.jsonl',
-                  '--filter=' + ','.join(cases), *(['--update'] if update else []))
-    elif ordinary_cases:
+    if ordinary_cases:
         import check_cases
         ordinary_dir = scratch / 'ordinary-cases'
         ordinary_report = scratch / 'cases.jsonl'
@@ -893,11 +889,17 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
                 raise ValueError('missing case snapshot: ' + ', '.join(sorted(missing)))
             stage_cases(ordinary, ordinary_dir, sorted(ordinary))
 
-        add('cases', 'cases: ' + ', '.join(cases),
-            [*queued('cases'), sys.executable, '-B', CHECK_RUNNER, case_compiler, str(ordinary_dir),
-             '--mode=ordinary', *flags, f'--jobs={CASE_JOBS}', f'--report={ordinary_report}'],
-            prepare=None if update else stage_ordinary,
-            validate=partial(check_cases.validate, ordinary_report, ordinary, mode='ordinary'))
+        # In a copy: under the repository, `kova doc` reads the compiler's package too.
+        why, prepare = 'cases: ' + ', '.join(cases), None if update else stage_ordinary
+        if 'cases' in HOST_PASSES:
+            host_pass('cases', why, HOST_PASSES['cases'], ordinary_dir, sorted(ordinary), ordinary_report, *flags,
+                      prepare=prepare)
+        else:
+            add('cases', why,
+                [*queued('cases'), sys.executable, '-B', CHECK_RUNNER, case_compiler, str(ordinary_dir),
+                 '--mode=ordinary', *flags, f'--jobs={CASE_JOBS}', f'--report={ordinary_report}'],
+                prepare=prepare,
+                validate=partial(check_cases.validate, ordinary_report, ordinary, mode='ordinary'))
     if scoped_paths:
         scoped_dir = scratch / 'supplemental-cases'
         staging = threading.Lock()  # the modes' steps run at once and share one copy

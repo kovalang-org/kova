@@ -1219,11 +1219,12 @@ class MacPlan(unittest.TestCase):
         self.assertTrue(all(t.HEAVY not in step.argv for step in planned.values() if step.argv))
         cases = planned['cases']
         kova = '<scratch>/bootstrap/bin/kova'  # the whole install a machine without the staged bootstrap makes
-        only = [arg for arg in cases.argv if arg.startswith('--filter=')]
-        self.assertEqual(cases.argv, [sys.executable, '-B', t.CHECK_RUNNER, kova, 'tests/cases', '--mode=ordinary', *only,
-                                      f'--jobs={t.CASE_JOBS}', '--report=<scratch>/cases.jsonl'])
-        self.assertEqual(len(only), 1)
-        self.assertIn('=hello', only[0].removeprefix('--filter=').split(','))
+        # In a copy, as everywhere: under the repository, `kova doc` reads the compiler's package too.
+        self.assertEqual(cases.argv, [sys.executable, '-B', t.CHECK_RUNNER, kova, '<scratch>/ordinary-cases',
+                                      '--mode=ordinary', f'--jobs={t.CASE_JOBS}', '--report=<scratch>/cases.jsonl'])
+        with patch.object(t, 'stage_cases') as stage:
+            cases.prepare()
+        self.assertIn('hello', stage.call_args.args[2])
         self.assertEqual((cases.after, cases.passing), ((), (0, 1, 125)))
         self.assertEqual(cases.validate.args[0], 'macos-arm64')
         self.assertIn('hello', cases.validate.args[3])
