@@ -82,8 +82,8 @@ pub struct RulesEndless {
 }
 
 pub struct Job {
-    callbacks: usize,
-    fn_entries: usize,
+    callbacks: u32,
+    fn_entries: u32,
     endless: List<RulesEndless>,
     start: u32,
     made: MadeIndex = MadeIndex{ .. },
@@ -147,14 +147,16 @@ pub struct TypeStore {
     // The prefix's decoded rows, in the order they were demanded.
     prefix_rows: List<TypeRow> = List<TypeRow>.new(),
     rows: cells::Grown<TypeRow>,
+    // The row made for each instance, array and pointer. One found was made with what would make
+    // it now, so finding it tells nothing of the other body that made it.
     made: MadeIndex = MadeIndex{ .. },
     jobs: List<Job> = List<Job>.new(),
     headers: List<HeaderUse> = List<HeaderUse>.new(),
     // The C layout of each record and callback made here, kept as its row is made.
     records: cells::Memo<ForeignLayout>,
-    // ExportFnId back to its record, including callbacks in open jobs.
-    callback_slots: List<checked::Type> = List<checked::Type>.new(),
-    fn_entries: List<RulesFnEntry> = List<RulesFnEntry>.new(),
+    // How many C callbacks have an `ExportFnId`, those of open jobs too.
+    callbacks: u32 = 0,
+    fn_entries: cells::Grown<RulesFnEntry>,
     // Every declaration's fields are read: an instance gets its own when
     // made, not at `fill_pending`.
     pub ready: bool = false,
@@ -171,7 +173,7 @@ pub struct TypeStore {
     // The source of the first row of `std`, for arrays and for function
     // types made before any package type.
     std_origin: ?SourceRef = null,
-    endless: List<RulesEndless> = List<RulesEndless>.new(),
+    endless: cells::Grown<RulesEndless>,
     filling: List<u32> = List<u32>.new(),
     unsure: bool = false,
     refill: List<u32> = List<u32>.new(),
@@ -231,7 +233,9 @@ pub fn TypeStore.new(prefix: own ?Prefix) TypeStore {
         field_sites: cells::Numbered<RecordFieldSource>.new(cells::Question.DefaultSite),
         rows: cells::Grown<TypeRow>.new(cells::Question.TypeRow, 0),
         records: cells::Memo<ForeignLayout>.new(cells::Question.Layout),
+        fn_entries: cells::Grown<RulesFnEntry>.new(cells::Question.Entries, 0),
         endless_fns: cells::Numbered<bool>.new(cells::Question.Endless),
+        endless: cells::Grown<RulesEndless>.new(cells::Question.EndlessSites, 0),
         ..
     }
     if s.prefix == null {
@@ -244,7 +248,7 @@ pub fn TypeStore.new(prefix: own ?Prefix) TypeStore {
     // The live library and its consumer append export signatures to the same module.
     // Keep the reverse index in that same ID space, even for unread library types.
     if s.prefix.from_source() {
-        s.callback_slots = s.prefix.live[0].callback_slots.clone()
+        s.callbacks = s.prefix.live[0].callbacks
     }
     s.read = List<u32>.filled(usize(n), UNREAD)
     s.rows = cells::Grown<TypeRow>.new(cells::Question.TypeRow, n)
@@ -748,8 +752,8 @@ pub fn (s: mut TypeStore)->begin() JobMark {
     let endless: List<RulesEndless> = s.endless_sites().clone()
     s.jobs->push(
         Job{
-            callbacks: s.callback_slots.len(),
-            fn_entries: s.fn_entries.len(),
+            callbacks: s.callbacks,
+            fn_entries: s.fn_entries.next(),
             endless: own endless,
             start: start,
             origin: s.origin,
@@ -779,8 +783,8 @@ pub fn (s: mut TypeStore)->abort(mark: JobMark) {
             }
             s.rows->set(e.at, own e.row)
         }
-        s.callback_slots->keep_first(job.callbacks)
-        s.fn_entries->keep_first(job.fn_entries)
+        s.callbacks = job.callbacks
+        s.fn_entries->withdraw(job.fn_entries)
         s.origin = job.origin
         s.std_origin = job.std_origin
     }
@@ -794,7 +798,7 @@ pub fn (s: mut TypeStore)->publish(mark: JobMark) {
         panic("publish with no job open")
     }
     if s.jobs.len() == 0 {
-        s.endless = own job.endless
+        s.endless->replace(own job.endless)
         (own job.made).move_into(mut s.made)
         (own job.c).publish_onto_headers(mut s.headers)
         for entry in job.records.entries() {
