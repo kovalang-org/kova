@@ -11,7 +11,7 @@ import std::math
 // The largest code point.
 const MAX_RUNE: u32 = 0x10FFFF
 
-// A run of `RANGES`' words, one table of `tables.kova`.
+// Where one table of `tables.kova` starts and ends in `RANGES`, in bytes.
 struct Table {
     start: u32,
     end: u32,
@@ -143,41 +143,26 @@ fn append_folded_range(r: mut List<u32>, lo_in: u32, hi_in: u32) {
         append_range(mut r, MAX_FOLD + 1, hi)
         hi = MAX_FOLD
     }
-    // The range itself, then the orbit of each code point in it that folding changes: only
-    // those `SIMPLE_FOLD` lists. Go tries every code point of the range, some 120,000 for
-    // `(?i)[\x{42}-\x{1E942}]`; the set is the same, in an order a clean puts right. An orbit
-    // is walked from each of its code points in the range only up to the next one in it,
-    // whose own walk goes on from there: a pair inside the range takes no search.
+    // The range itself, then the orbit of each code point in it that folding changes, passing
+    // over the blocks where it changes none. Go tries every code point of the range, some
+    // 120,000 for `(?i)[\x{42}-\x{1E942}]`; the set is the same, in an order a clean puts
+    // right. An orbit is walked from each of its code points in the range only up to the next
+    // one in it, whose own walk goes on from there.
     append_range(mut r, lo, hi)
-    var k: usize = fold_index(lo)
-    for k < fold_count() && table_word(SIMPLE_FOLD, 2 * k) <= hi {
-        var f: u32 = table_word(SIMPLE_FOLD, 2 * k + 1)
-        for f < lo || f > hi {
+    var c: u32 = lo
+    for c <= hi {
+        let unchanged: u32 = unfolded_block(c)
+        if unchanged != 0 {
+            c += unchanged
+            continue
+        }
+        var f: u32 = simple_fold(c)
+        for f != c && (f < lo || f > hi) {
             append_range(mut r, f, f)
             f = simple_fold(f)
         }
-        k += 1
+        c += 1
     }
-}
-
-// The number of pairs in `SIMPLE_FOLD`, two words of three bytes each.
-fn fold_count() usize {
-    return SIMPLE_FOLD.len() / 6
-}
-
-// The index in `SIMPLE_FOLD`'s pairs of the first code point at or past `r`.
-fn fold_index(r: u32) usize {
-    var lo: usize = 0
-    var hi: usize = fold_count()
-    for lo < hi {
-        let m: usize = lo + (hi - lo) / 2
-        if table_word(SIMPLE_FOLD, 2 * m) < r {
-            lo = m + 1
-        } else {
-            hi = m
-        }
-    }
-    return lo
 }
 
 // Appends the clean class `x` to the class `r`.
@@ -239,55 +224,71 @@ fn append_negated_class(r: mut List<u32>, x: []u32) {
 
 // Appends the table `t` to the class `r`.
 fn append_table(r: mut List<u32>, t: Table) {
-    var i: usize = usize(t.start)
-    if r.len() == 0 {
-        // A table is clean: its words as they are.
-        r->reserve(usize(t.end - t.start))
-        for i < usize(t.end) {
-            r->push(table_word(RANGES, i))
-            i += 1
+    // A table is clean: its ranges as they are.
+    let clean: bool = r.len() == 0
+    var at: usize = usize(t.start)
+    var word: u32 = 0
+    for at < usize(t.end) {
+        word += step_at(mut at)
+        let lo: u32 = word
+        word += step_at(mut at)
+        if clean {
+            r->push(lo)
+            r->push(word)
+        } else {
+            append_range(mut r, lo, word)
         }
-        return
     }
-    for i < usize(t.end) {
-        append_range(mut r, table_word(RANGES, i), table_word(RANGES, i + 1))
-        i += 2
+}
+
+// The step at `at` in `RANGES`, from one bound of a table to the next, moving `at` past it: seven
+// bits a byte, the low ones first, the top bit set where more follow.
+fn step_at(at: mut usize) u32 {
+    var step: u32 = 0
+    var shift: u32 = 0
+    for {
+        let b: u8 = RANGES[at]
+        at.* += 1
+        step |= u32(b & 0x7F) << shift
+        if b < 0x80 {
+            return step
+        }
+        shift += 7
     }
 }
 
 // Appends the negation of the table `t` to the class `r`.
 fn append_negated_table(r: mut List<u32>, t: Table) {
-    var next_lo: u32 = 0
-    var i: usize = usize(t.start)
-    for i < usize(t.end) {
-        let lo: u32 = table_word(RANGES, i)
-        if next_lo < lo {
-            append_range(mut r, next_lo, lo - 1)
-        }
-        next_lo = table_word(RANGES, i + 1) + 1
-        i += 2
-    }
-    if next_lo <= MAX_RUNE {
-        append_range(mut r, next_lo, MAX_RUNE)
-    }
+    var table: List<u32> = List<u32>.new()
+    append_table(mut table, t)
+    append_negated_class(mut r, table)
 }
 
-// Whether the table `t` holds `r`.
-fn in_table(r: u32, t: Table) bool {
+// Whether the ranges of `words`, their bounds four bytes each, hold `r`.
+fn in_words(r: u32, words: []u8) bool {
     var lo: usize = 0
-    var hi: usize = usize(t.end - t.start) / 2
+    var hi: usize = words.len() / 8
     for lo < hi {
         let m: usize = lo + (hi - lo) / 2
-        let at: usize = usize(t.start) + 2 * m
-        if r > table_word(RANGES, at + 1) {
+        if r > word_at(words, 8 * m + 4) {
             lo = m + 1
-        } else if r < table_word(RANGES, at) {
+        } else if r < word_at(words, 8 * m) {
             hi = m
         } else {
             return true
         }
     }
     return false
+}
+
+// The word of four bytes at `at`, least significant first.
+fn word_at(words: []u8, at: usize) u32 {
+    return (
+        u32(words[at])
+        | (u32(words[at + 1]) << 8)
+        | (u32(words[at + 2]) << 16)
+        | (u32(words[at + 3]) << 24)
+    )
 }
 
 // Replaces the clean class `r` with its negation.
@@ -315,9 +316,9 @@ fn negate_class(r: mut List<u32>) {
 }
 
 // The next larger code point equivalent to `r` under Unicode's simple case folding, wrapping
-// to the smallest; `r` itself where folding changes nothing. A step read from a table, not a
-// search of `SIMPLE_FOLD`: the parser and the compiler ask for every folded literal, some
-// several times. ASCII, most of what a pattern folds, skips the table too.
+// to the smallest; `r` itself where folding changes nothing. A step read from a table: the
+// parser and the compiler ask for every folded literal, some several times. ASCII, most of what
+// a pattern folds, skips the table too.
 fn simple_fold(r: u32) u32 {
     if r < 0x80 {
         return ascii_simple_fold(r)
@@ -371,7 +372,7 @@ fn min_fold_rune(r: u32) u32 {
 
 // Whether `r` prints as itself: a letter, mark, number, punctuation, symbol or U+0020.
 fn is_print(r: u32) bool {
-    return in_table(r, PRINT)
+    return in_words(r, PRINT_RANGES)
 }
 
 // A Perl or POSIX class: its ranges, negated where `sign` is negative.
@@ -383,7 +384,7 @@ struct Group {
 // The Perl class escape `\d`, `\s`, `\w` or its negation `\D`, `\S`, `\W`, from its letter.
 // `\d` is ASCII's, as `T.parse` reads digits; `\s` is Unicode's White_Space, as `String.trim`
 // reads whitespace, and POSIX's ASCII `[[:space:]]` where `unicode` is false (`(?-u)`); `\w`
-// here is ASCII's, for `(?-u)`, as Unicode's is the table `WORD`.
+// here is ASCII's, for `(?-u)`, as Unicode's is the table `WORD_RANGES`.
 fn perl_group(letter: u8, unicode: bool) ?Group {
     var class: List<u32> = List<u32>.new()
     match letter {

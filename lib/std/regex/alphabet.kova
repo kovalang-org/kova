@@ -29,7 +29,7 @@ struct Alphabet {
     ascii: List<u32>,
     // Classes of the code points from 0x80 up: `hi_class[k]` from `hi_starts[k]` to the next
     // start. `hi_starts[0]` is 0x80. Where `word_ranges` isn't empty, the classes there are
-    // Unicode's word characters' (`WORD`), 1, and the rest's, 0: `hi_class` is `[0, 1]` and
+    // Unicode's word characters' (`WORD_RANGES`), 1, and the rest's, 0: `hi_class` is `[0, 1]` and
     // `hi_starts` empty.
     hi_starts: List<u32>,
     hi_class: List<u32>,
@@ -207,7 +207,7 @@ fn (a: Alphabet).searched_class(r: u32) u32 {
 }
 
 // The sets of code points the assertions tell apart: a line feed, and ASCII's word characters;
-// Unicode's are the table `WORD`.
+// Unicode's are the table `WORD_RANGES`.
 const NL_RANGES: [2]u32 = [0x0A, 0x0A]
 const ASCII_WORD_RANGES: [8]u32 = [0x30, 0x39, 0x41, 0x5A, 0x5F, 0x5F, 0x61, 0x7A]
 
@@ -290,14 +290,14 @@ fn build_alphabet(
     }
     // Where the code points from 0x80 up are apart only where Unicode's word characters start
     // and end (`\berror\b`, `\w+`, `\b\w+\b`), their classes are the two kinds of the stand-ins
-    // below, numbered 0 and 1, and their blocks a table made with `WORD`, copied whole: a
-    // pattern pays nothing for the word characters' 1,634 bounds.
+    // below, numbered 0 and 1, and their blocks a table made with `WORD_RANGES` (`word_blocks`): a
+    // pattern doesn't go through the word characters' 1,634 bounds.
     let word_split: bool = splits_as_word(sets, need_word)
     // Unicode's word characters, a set like the pattern's own where `\b` or `\B` reads them,
     // and one the pattern doesn't already split the code points by (`\b\w+\b`).
     var word: List<u32> = List<u32>.new()
     if need_word && !word_split {
-        append_table(mut word, WORD)
+        word = u32_words(WORD_RANGES)
         for set in sets {
             if splits_alike(set, word) {
                 word->clear()
@@ -584,7 +584,7 @@ fn build_alphabet(
     let blocks: List<u16>
     if word_split {
         block_at = u16_words(WORD_BLOCK_AT)
-        blocks = u16_words(WORD_BLOCKS)
+        blocks = word_blocks()
     } else {
         var at: List<u16> = List<u16>.filled(BLOCKS, 0)
         var grown: List<u16> = List<u16>.new()
@@ -883,7 +883,7 @@ fn splits_alike(a: []u32, b: []u32) bool {
     return a == n
 }
 
-// `stand_in` of `WORD`: its ASCII, and the second kind.
+// `stand_in` of `WORD_RANGES`: its ASCII, and the second kind.
 fn word_stand_in() List<u32> {
     var out: List<u32> = List<u32>.new()
     let ascii_word: []u32 = ASCII_WORD_RANGES
@@ -935,11 +935,10 @@ fn splits_as_word(sets: []List<u32>, need_word: bool) bool {
     if !splits {
         return need_word
     }
-    // A set of `\w`, the commonest, is `WORD` itself.
-    let word: List<u32> = u32_words(WORD_RANGES)
+    // A set of `\w`, the commonest, is `WORD_RANGES` itself.
     var bounds: List<u32> = List<u32>.new()
     for set in sets {
-        if set == word {
+        if is_word_set(set) {
             continue
         }
         bounds->clear()
@@ -948,6 +947,18 @@ fn splits_as_word(sets: []List<u32>, need_word: bool) bool {
         }
     }
     return true
+}
+
+// Whether `set` is `WORD_RANGES`, compared as bytes, a fraction of the cost of its 1,634 words
+// one by one.
+fn is_word_set(set: []u32) bool {
+    if 4 * set.len() != WORD_RANGES.len() {
+        return false
+    }
+    let word: []u8 = WORD_RANGES
+    let from: Ptr<u8> = ptr::cast(ptr::of(set[0]))
+    let bytes: List<u8> = ptr::read_bytes(from, word.len())
+    return bytes == word
 }
 
 // No bound: a set that doesn't split the code points from 0x80 up.
@@ -968,13 +979,14 @@ fn first_high_bound(set: []u32) u32 {
     return NO_BOUND
 }
 
-// Whether `bounds` are the high units' starts of `WORD` (`high_bounds`).
+// Whether `bounds` are the high units' starts of `WORD_RANGES` (`high_bounds`).
 fn word_bounds(bounds: []u32) bool {
+    let word: List<u32> = u32_words(WORD_RANGES)
     var k: usize = 0
-    var i: usize = usize(WORD.start)
-    for i < usize(WORD.end) {
-        let lo: u32 = table_word(RANGES, i)
-        let hi: u32 = table_word(RANGES, i + 1)
+    var i: usize = 0
+    for i < word.len() {
+        let lo: u32 = word[i]
+        let hi: u32 = word[i + 1]
         if lo > 0x80 {
             if k == bounds.len() || bounds[k] != lo {
                 return false
@@ -999,6 +1011,22 @@ fn u16_words(s: String) List<u16> {
     var out: List<u16> = List<u16>.filled(n, 0)
     let to: Ptr<u8> = ptr::cast(ptr::of(mut out[0]))
     ptr::move_items(to, ptr::of(s[0]), 2 * n)
+    return out
+}
+
+// `WORD_BLOCKS` as an alphabet's blocks: a class for each bit, 1 where it is set, else 0.
+fn word_blocks() List<u16> {
+    let ones: u64 = 0x0001000100010001
+    var out: List<u16> = List<u16>.filled(WORD_BLOCKS.len() * 8, 0)
+    var to: Ptr<u64> = ptr::cast(ptr::of(mut out[0]))
+    for b in WORD_BLOCKS.bytes() {
+        // Four classes at a time: `b` four times, 15 bits apart, has its bit `k`, and 4 bits up
+        // its bit `k + 4`, at the start of class `k`.
+        let spread: u64 = u64(b) *% 0x0000200040008001
+        ptr::write(to, spread & ones)
+        ptr::write(ptr::add(to, 1), (spread >> 4) & ones)
+        to = ptr::add(to, 2)
+    }
     return out
 }
 
@@ -1056,7 +1084,7 @@ fn class_flags(r: u32, word: bool) u8 {
     if r < 0x80 {
         return ASCII_FLAGS[usize(r)]
     }
-    if word && in_table(r, WORD) {
+    if word && in_words(r, WORD_RANGES) {
         return UNIT_WORD
     }
     return 0
@@ -1075,10 +1103,10 @@ fn is_word_high(r: u32) bool {
     if r < 0x10000 {
         let k: usize = 2 * usize(r >> 6)
         let block: usize = usize(WORD_BLOCK_AT[k]) | (usize(WORD_BLOCK_AT[k + 1]) << 8)
-        // A class is 0 or 1: its low byte says it.
-        return WORD_BLOCKS[2 * (block + usize(r & 63))] != 0
+        let bit: usize = block + usize(r & 63)
+        return ((WORD_BLOCKS[bit >> 3] >> u8(bit & 7)) & 1) != 0
     }
-    return in_table(r, WORD)
+    return in_words(r, WORD_RANGES)
 }
 
 // The word flags (`UNIT_WORD`, `UNIT_ASCII_WORD`) of the character of `s` that ends at `i`, its

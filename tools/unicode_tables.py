@@ -50,12 +50,15 @@ For `std::regex`, as Go's `unicode` package defines them:
   list; a one-letter category is the union of its two-letter ones, and `LC` is `Lu`, `Ll`, `Lt`.
 - A script is the code points Scripts.txt gives it.
 - Simple case folding is CaseFolding.txt's statuses C and S: an orbit is the code points that fold
-  to one, and `simple_fold(r)` is the next larger code point of `r`'s orbit, wrapping: the pairs
-  in order, which a range's folding walks, and each code point's step to its next in a table of
-  three levels, as a code point's record above, which a single code point reads.
+  to one, and `simple_fold(r)` is the next larger code point of `r`'s orbit, wrapping: each
+  code point's step to its next in a table of three levels, as a code point's record above. A
+  range's folding passes over the table's blocks where folding changes nothing.
 - A table's fold is the code points outside it whose orbit meets it; Go keeps one for every
   category but `LC` and for every script, where it isn't empty, and a table without one isn't
   folded.
+- A table's bounds are steps from one to the next, in as few bytes of seven bits as each takes.
+  The word characters, which most patterns that read a table read, are also kept as words of four
+  bytes to copy whole, and those below U+10000 as a bit each, in blocks of 64 kept once.
 - Printable is the letters, marks, numbers, punctuation and symbols, and U+0020.
 Names are kept in the form the parser looks them up in (its `canonical_name`), so a script's name
 with `_` in it, `Old_Italic`, is found as Unicode spells it.
@@ -639,14 +642,27 @@ def render_runtime(t):
     return ''.join(out)
 
 
+def blocks_of(items, shift):
+    """A level's `items` as its blocks, 2^`shift` items each."""
+    return [list(items[i:i + (1 << shift)]) for i in range(0, len(items), 1 << shift)]
+
+
 def render_regex(t):
-    ranges = []
+    ranges = bytearray()
     spans = {}
 
     def place(key, rs):
-        start = len(ranges) * 2
-        ranges.extend(rs)
-        spans[key] = (start, len(ranges) * 2)
+        """Adds the table `rs` to `RANGES`: each bound as its step from the one before."""
+        start = len(ranges)
+        before = 0
+        for bound in (w for r in rs for w in r):
+            step = bound - before
+            before = bound
+            while step >= 0x80:
+                ranges.append(step & 0x7F | 0x80)
+                step >>= 7
+            ranges.append(step)
+        spans[key] = (start, len(ranges))
 
     for name in sorted(t['categories']):
         place(('category', name), t['categories'][name])
@@ -656,12 +672,10 @@ def render_regex(t):
         place(('fold_category', name), t['fold_categories'][name])
     for name in sorted(t['fold_scripts']):
         place(('fold_script', name), t['fold_scripts'][name])
-    place(('print',), t['print'])
     # The parser's own: `\p{Any}`, and `\p{ASCII}` and what it adds under case folding.
     place(('any',), [(0, MAX_RUNE)])
     place(('ascii',), [(0, 0x7F)])
     place(('ascii_fold',), [(0x17F, 0x17F), (0x212A, 0x212A)])
-    place(('word',), t['word'])
 
     # The names the parser looks up, canonical: categories, then scripts, then the categories'
     # long names and aliases, the order Go looks them up in.
@@ -683,44 +697,50 @@ def render_regex(t):
 
     fold = t['simple_fold']
     out = [head(f'// Unicode {VERSION} tables of `std::regex`: general categories, scripts, what each adds\n'
-                '// under case folding, the simple case-folding orbits and the printable characters. Each\n'
-                '// table is a run of `RANGES`\' words, pairs of the first and last code point of a range,\n'
-                '// ascending and apart.\n'), '\n']
+                '// under case folding, the word characters, the simple case-folding orbits and the printable\n'
+                '// characters. A `Table` is a run of `RANGES`: the first and last code point of each of its\n'
+                '// ranges, ascending and apart, each bound as its step from the one before, seven bits a byte\n'
+                '// (`step_at`).\n'), '\n']
     out.append('// The smallest and largest code points that case folding changes.\n')
     out.append(f'const MIN_FOLD: u32 = 0x{fold[0][0]:X}\n')
     out.append(f'const MAX_FOLD: u32 = 0x{fold[-1][0]:X}\n\n')
-    s, e = spans[('print',)]
-    out.append('// The printable characters: letters, marks, numbers, punctuation, symbols and U+0020.\n')
-    out.append(f'const PRINT: Table = Table{{ start: {s}, end: {e} }}\n\n')
+    out.append('// The printable characters: letters, marks, numbers, punctuation, symbols and U+0020, as\n'
+               '// `WORD_RANGES` holds its ranges. Only a pattern\'s printer reads it.\n')
+    out.append(f'const PRINT_RANGES: String = {literal(width_bytes([w for r in t["print"] for w in r], 4))}\n\n')
     for key, doc in (('any', 'Every code point.'), ('ascii', 'ASCII.'),
-                     ('ascii_fold', 'What ASCII adds under case folding: U+017F (ſ) and the Kelvin sign.'),
-                     ('word', 'A word character, `\\w`: Alphabetic, Join_Control, a mark, Nd or Pc. Case folding\n'
-                      '// adds nothing to it.')):
+                     ('ascii_fold', 'What ASCII adds under case folding: U+017F (ſ) and the Kelvin sign.')):
         s, e = spans[(key,)]
         out.append(f'// {doc}\nconst {key.upper()}: Table = Table{{ start: {s}, end: {e} }}\n\n')
     out.append(render_word_blocks(t['word']))
     keys = sorted(named)
     out.append('// A category or a script by its canonical name, and the code points it adds under case\n')
     out.append('// folding (an empty fold: none, and it isn\'t folded).\n')
-    out.append('fn unicode_table_named(canonical: String) ?NamedTable {\n')
-    out.append('    let i: usize\n')
-    out.append('    match canonical {\n')
-    for i, key in enumerate(keys):
-        out.append(f'        "{key}" => i = {i}\n')
-    out.append('        _ => return null\n')
-    out.append('    }\n')
-    out.append('    return NamedTable{\n')
-    out.append('        table: Table{ start: table_word(NAMED, 4 * i), end: table_word(NAMED, 4 * i + 1) },\n')
-    out.append('        fold: Table{ start: table_word(NAMED, 4 * i + 2), end: table_word(NAMED, 4 * i + 3) },\n')
-    out.append('    }\n')
-    out.append('}\n\n')
+    out.append("""\
+fn unicode_table_named(canonical: String) ?NamedTable {
+    let named: []u8 = NAMED
+    var at: usize = 0
+    for at < named.len() {
+        let name: usize = at + 1
+        let bounds: usize = name + usize(named[at])
+        if canonical == NAMED[name..<bounds] {
+            let words: []u8 = named[bounds..]
+            return NamedTable{
+                table: Table{ start: table_word(words, 0), end: table_word(words, 1) },
+                fold: Table{ start: table_word(words, 2), end: table_word(words, 3) },
+            }
+        }
+        at = bounds + 12
+    }
+    return null
+}
+
+""")
     out.append(TABLE_WORD + '\n')
-    out.append('// The tables `unicode_table_named` gives, four bounds in `RANGES` each: the table\'s start\n')
-    out.append('// and end, then its fold\'s.\n')
-    out.append(f'const NAMED: String = {blob(w for key in keys for pair in named[key] for w in pair)}\n\n')
-    out.append('// Every code point case folding changes, each followed by the next larger one of its\n')
-    out.append('// orbit, or the smallest where it is the largest: `simple_fold`\'s answers, ascending.\n')
-    out.append(f'const SIMPLE_FOLD: String = {blob(w for pair in fold for w in pair)}\n\n')
+    out.append('// What `unicode_table_named` scans, for each name: its length, the name, and four words of three\n'
+               '// bytes, where in `RANGES` its table starts and ends, then its fold.\n')
+    entries = b''.join(bytes([len(key)]) + key.encode() + width_bytes((w for pair in named[key] for w in pair), 3)
+                       for key in keys)
+    out.append(f'const NAMED: String = {literal(entries)}\n\n')
     high, low_shift, top, mid, low, top_width, mid_width, steps = t['fold_steps']
     per = high - low_shift
     out.append('// `simple_fold`\'s step from `r`, at most `MAX_FOLD`: what takes it to the next code point of its\n'
@@ -733,17 +753,30 @@ def render_regex(t):
     out.append(f'    let mid: usize = {read("FOLD_MID", "at", mid_width)}\n')
     out.append(f'    return table_word(FOLD_STEPS, usize(FOLD_LOW[(mid << {low_shift}) | usize(r & 0x{(1 << low_shift) - 1:X})]))\n')
     out.append('}\n\n')
+    # A range's folding passes over the blocks where folding changes nothing.
+    none_low = blocks_of(low, low_shift).index([0] * (1 << low_shift))
+    none_mid = blocks_of(mid, per).index([none_low] * (1 << per))
+    out.append('// How many code points from `r` on, at most `MAX_FOLD`, folding leaves alone as a whole block\n'
+               f'// of the table: {1 << high} or {1 << low_shift} where such a block starts at `r`, else 0.\n')
+    out.append('fn unfolded_block(r: u32) u32 {\n')
+    out.append(f'    if (r & 0x{(1 << low_shift) - 1:X}) != 0 {{\n        return 0\n    }}\n')
+    out.append(f'    let top: usize = {read("FOLD_TOP", f"usize(r >> {high})", top_width)}\n')
+    out.append(f'    if top == {none_mid} && (r & 0x{(1 << high) - 1:X}) == 0 {{\n        return {1 << high}\n    }}\n')
+    out.append(f'    let at: usize = (top << {per}) | usize((r >> {low_shift}) & 0x{(1 << per) - 1:X})\n')
+    out.append(f'    let mid: usize = {read("FOLD_MID", "at", mid_width)}\n')
+    out.append(f'    if mid == {none_low} {{\n        return {1 << low_shift}\n    }}\n    return 0\n')
+    out.append('}\n\n')
     out.append(f'const FOLD_TOP: String = {literal(width_bytes(top, top_width))}\n\n')
     out.append(f'const FOLD_MID: String = {literal(width_bytes(mid, mid_width))}\n\n')
     out.append(f'const FOLD_LOW: String = {literal(bytes(low))}\n\n')
     out.append(f'const FOLD_STEPS: String = {blob(steps)}\n\n')
-    out.append(f'const RANGES: String = {blob(w for r in ranges for w in r)}\n')
+    out.append(f'const RANGES: String = {literal(bytes(ranges))}\n')
     return ''.join(out)
 
 
 def render_word_blocks(word):
-    """`WORD` from 0x80 to 0xFFFF as a regex alphabet's table of blocks (`build_alphabet`), its
-    word characters class 1 and the rest class 0."""
+    """The word characters' ranges `word`, and those from 0x80 to 0xFFFF as a regex alphabet's table
+    of blocks (`build_alphabet`), a word character in class 1 and the rest in class 0."""
     inside = bytearray(0x10000)
     for lo, hi in word:
         for c in range(lo, min(hi, 0xFFFF) + 1):
@@ -758,15 +791,17 @@ def render_word_blocks(word):
             blocks.append(block)
         block_at.append(blocks.index(block) * 64)
     flat = [w for r in word for w in r]
-    return ('// `WORD`\'s words, four bytes each, least significant first, for a set of `\\w` and an alphabet\n'
-            '// that sets the word characters apart to copy whole.\n'
+    bits = b''.join(sum(x << i for i, x in enumerate(b)).to_bytes(8, 'little') for b in blocks)
+    return ('// The word characters, `\\w`: Alphabetic, Join_Control, a mark, Nd or Pc. Case folding adds nothing\n'
+            '// to them. The bounds of their ranges, four bytes each, least significant first, for a set of `\\w`\n'
+            '// and an alphabet that sets the word characters apart to copy whole.\n'
             f'const WORD_RANGES: String = {literal(width_bytes(flat, 4))}\n\n'
-            '// The classes from 0x80 to 0xFFFF of an alphabet that sets only `WORD`\'s code points apart\n'
-            '// there, a word character in class 1 and the rest in class 0, as `Alphabet`\'s `block_at` and\n'
-            '// `blocks`: words of two bytes, least significant first. Blocks 0 and 1 are all class 0 and all\n'
-            '// class 1.\n'
+            '// The classes from 0x80 to 0xFFFF of an alphabet that sets only the word characters apart\n'
+            '// there, a word character in class 1 and the rest in class 0: `Alphabet`\'s `block_at` in words of\n'
+            '// two bytes, least significant first, and its `blocks` in a bit each, lowest first, which\n'
+            '// `word_blocks` spreads. Blocks 0 and 1 are all class 0 and all class 1.\n'
             f'const WORD_BLOCK_AT: String = {literal(width_bytes(block_at, 2))}\n'
-            f'const WORD_BLOCKS: String = {literal(b"".join(width_bytes(b, 2) for b in blocks))}\n\n'
+            f'const WORD_BLOCKS: String = {literal(bits)}\n\n'
             '// The first word character from 0x80 up.\n'
             f'const WORD_FIRST_HIGH: u32 = 0x{first_high:X}\n\n')
 

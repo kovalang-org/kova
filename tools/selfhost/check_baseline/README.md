@@ -28,7 +28,9 @@ Retired `c-abi/err_c_fn_pointers`, `c-abi/err_c_numbers`: their macOS snapshots 
 
 Retired `c-abi/c_unnamed_bitfield_records`, `memory/err_indirect`, `memory/err_pack`, `memory/indirect_plain`, `memory/narrowed_optional_array_store_bounds`, `modules/err_import_apply_words`, `native/bool_join_threading`, `native/dev_core_scalar`, `native/native_shape_bytes_optstruct_store`, `native/native_shape_optional_result_borrowed_for_let`, `tooling/err_optional_mut_parameter`: the place of an assignment is read before its value, on purpose, so `i = step(i)` visits what it uses in another order. Exit status and output are unchanged. The second check of `native/dev_core_scalar`, which reuses the first's results, still matched and went with its case.
 
-The retained checks cover 539 cases.
+Retired `regex/regex_class_table`, `regex/regex_parse`: their files changed since the recording, as they test `std::regex`'s own tables, which are kept in another form.
+
+The retained checks cover 537 cases.
 
 ## Reading the index
 
@@ -39,9 +41,9 @@ The retained checks cover 539 cases.
 | Explicit `tests.txt` check | 3 | 16 |
 | Default release check | 40 | 463 |
 | Formatter writes | 16 | 0 |
-| Format probe | 530 | 0 |
+| Format probe | 528 | 0 |
 
-All 589 equality results and 479 prerequisites include the full reference observation. Only the resulting files are required to match at prerequisites. The two later formatter writes in `tooling/fmt_range_pattern` are health checks, not equality results. The separately pinned warm-array comparison and the rules for missing checked-body evidence still apply.
+All 587 equality results and 479 prerequisites include the full reference observation. Only the resulting files are required to match at prerequisites. The two later formatter writes in `tooling/fmt_range_pattern` are health checks, not equality results. The separately pinned warm-array comparison and the rules for missing checked-body evidence still apply.
 
 `-` means empty bytes. Other stdout, stderr and bodies cells are SHA-256 keys into `streams.tsv.xz`: each line is the key, a tab and a JSON string encoding the exact UTF-8 bytes. Only `world` and `cache` observations were removed from checked-bodies v3. To inspect a stream from this directory:
 

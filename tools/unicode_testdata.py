@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Writes the data `std::unicode`'s conformance cases check it against, each a Kova file of
-constants:
+"""Writes the data `std::unicode`'s conformance cases check it against, and one of `std::regex`'s,
+each a Kova file of constants:
 
 - tests/cases/unicode/unicode_properties/src/data.kova: every code point's General_Category
   (UnicodeData.txt) and whether it is a letter, a decimal digit, White_Space (PropList.txt),
@@ -12,6 +12,8 @@ constants:
   CaseFolding.txt's statuses C and F); of seeded random texts with final sigmas, case-ignorable
   characters and broken UTF-8; whether pairs of them are equal ignoring case; and what Python's
   `str.lower`, `upper` and `casefold` give each code point they change.
+- tests/cases/regex/regex_class_table/src/data.kova: every script's code points (Scripts.txt), as
+  runs, and the orbits of simple case folding (CaseFolding.txt's statuses C and S).
 
 The Unicode files are read here by a reader of this script's own, not the generator's
 (tools/unicode_tables.py), whose download and SHA-256 pins it shares. Python's answers (its
@@ -35,6 +37,7 @@ from unicode_tables import VERSION, fetch  # noqa: E402  (the files and their pi
 
 ROOT = Path(__file__).resolve().parent.parent
 CASES = ROOT / 'tests/cases/unicode'
+REGEX_CASE = ROOT / 'tests/cases/regex/regex_class_table'
 PYTHON_UNICODE = '16.0.0'
 LONG = {
     'Lu': 'UppercaseLetter', 'Ll': 'LowercaseLetter', 'Lt': 'TitlecaseLetter', 'Lm': 'ModifierLetter',
@@ -215,6 +218,33 @@ def properties(ucd):
         else:
             runs.append([cp, cp, r])
     return [f'{lo:x} {hi:x} {name} {flags}' for lo, hi, (name, flags) in runs]
+
+
+def script_runs(ucd):
+    """The runs of code points of one script, ascending, as Scripts.txt gives them."""
+    script = [None] * 0x110000
+    for f in ucd.records('Scripts.txt'):
+        a, _, b = f[0].partition('..')
+        for cp in range(int(a, 16), int(b or a, 16) + 1):
+            script[cp] = f[1]
+    out = []
+    first = 0
+    for cp in range(1, 0x110001):
+        if cp == 0x110000 or script[cp] != script[first]:
+            if script[first]:
+                out.append(f'{first:x} {cp - 1:x} {script[first]}')
+            first = cp
+    return out
+
+
+def fold_orbits(ucd):
+    """The code points that fold to one by simple case folding, itself among them, ascending."""
+    orbits = {}
+    for f in ucd.records('CaseFolding.txt'):
+        if f[1] in ('C', 'S'):
+            to = int(f[2], 16)
+            orbits.setdefault(to, {to}).add(int(f[0], 16))
+    return [' '.join(f'{cp:x}' for cp in o) for o in sorted(map(sorted, orbits.values()))]
 
 
 def unchanged_since_python(old, new):
@@ -515,6 +545,11 @@ def files():
         f'// {tests} are GraphemeBreakTest-{VERSION}.txt\'s, their clusters as it gives them; the rest\n'
         '// samples, their clusters as UAX #29\'s rules give them, read one by one.\n'
         + raw('TEXTS', texts_),
+        REGEX_CASE / 'src/data.kova': HEAD_UCD.format(v=VERSION)
+        + '// A run of code points of one script: first, last, script.\n'
+        + raw('SCRIPTS', script_runs(new)) + '\n'
+        + '// The code points simple case folding makes equivalent, ascending.\n'
+        + raw('ORBITS', fold_orbits(new)),
     }
 
 

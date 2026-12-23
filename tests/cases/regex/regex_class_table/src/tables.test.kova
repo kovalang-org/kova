@@ -1,0 +1,176 @@
+// `std::regex`'s Unicode tables at every code point: its scripts and its case folding against
+// the Unicode Character Database's files, read by tools/unicode_testdata.py apart from the
+// generator of the tables, and what the tables are made of against each other. The categories
+// and the word characters are checked against `std::unicode`'s in the case unicode_properties.
+import std::random
+import std::regex
+import std::testing
+import std::unicode
+
+// Each code point's next in its orbit, ascending and then back to the first; itself where
+// folding changes nothing.
+fn next_in_orbit() List<u32> {
+    var next: List<u32> = List<u32>.new()
+    for r in 0..=regex::MAX_RUNE {
+        next->push(r)
+    }
+    for line in ORBITS.lines() {
+        var orbit: List<u32> = List<u32>.new()
+        for f in line.words() {
+            orbit->push(u32.parse_hex(f) ?? 0)
+        }
+        for i, r in orbit {
+            next[usize(r)] = orbit[(i + 1) % orbit.len()]
+        }
+    }
+    return next
+}
+
+fn table_ranges(t: regex::Table) List<u32> {
+    var out: List<u32> = List<u32>.new()
+    regex::append_table(mut out, t)
+    return out
+}
+
+test "each script's table holds exactly the code points Scripts.txt gives it" {
+    var scripts: Map<String, List<u32>> = Map<String, List<u32>>.new()
+    for line in SCRIPTS.lines() {
+        var f: List<String> = List<String>.new()
+        for word in line.words() {
+            f->push(word.clone())
+        }
+        if f.len() != 3 {
+            continue
+        }
+        let had: List<u32> = scripts->remove(f[2]) ?? List<u32>.new()
+        var ranges: List<u32> = own had
+        ranges->push(u32.parse_hex(f[0]) ?? 0)
+        ranges->push(u32.parse_hex(f[1]) ?? 0)
+        scripts->put(f[2].clone(), own ranges)
+    }
+    testing::expect(scripts.len() > 170)
+    var wrong: List<String> = List<String>.new()
+    for e in scripts.entries() {
+        let class: ?regex::UnicodeClass = regex::unicode_class(e.key)
+        if class == null || class.negated || table_ranges(class.table) != e.value {
+            wrong->push(e.key.clone())
+        }
+    }
+    testing::expect(wrong.join(" ") == "")
+}
+
+test "simple_fold steps through CaseFolding.txt's orbits at every code point" {
+    let next: List<u32> = next_in_orbit()
+    var bad: List<String> = List<String>.new()
+    for r in 0..=regex::MAX_RUNE {
+        let got: u32 = regex::simple_fold(r)
+        if got != next[usize(r)] && bad.len() < 10 {
+            bad->push("simple_fold(U+${r:X}) = U+${got:X}, want U+${next[usize(r)]:X}")
+        }
+    }
+    testing::expect(bad.join("\n") == "")
+}
+
+// The class `ranges` and the orbits of its code points, clean: each code point tried, as Go does.
+fn folded(ranges: []u32, next: []u32) List<u32> {
+    var out: List<u32> = List<u32>.new()
+    out->append(ranges)
+    var i: usize = 0
+    for i < ranges.len() {
+        for r in ranges[i]..=ranges[i + 1] {
+            var f: u32 = next[usize(r)]
+            for f != r {
+                regex::append_range(mut out, f, f)
+                f = next[usize(f)]
+            }
+        }
+        i += 2
+    }
+    regex::clean_class(mut out)
+    return out
+}
+
+test "every name's table is clean, and its fold adds what its code points' orbits reach" {
+    let next: List<u32> = next_in_orbit()
+    var bad: List<String> = List<String>.new()
+    var names: usize = 0
+    var at: usize = 0
+    for at < regex::NAMED.len() {
+        let end: usize = at + 1 + usize(regex::NAMED[at])
+        let name: String = regex::NAMED[(at + 1)..<end]
+        at = end + 12
+        names += 1
+        let class: ?regex::UnicodeClass = regex::unicode_class(name)
+        if class == null {
+            bad->push("${name} isn't found")
+            continue
+        }
+        let table: List<u32> = table_ranges(class.table)
+        var clean: List<u32> = table.clone()
+        regex::clean_class(mut clean)
+        if table.len() == 0 || clean != table {
+            bad->push("${name}'s table isn't clean")
+        }
+        // Go keeps no fold for `LC`, all the cased letters.
+        if name == "Lc" || name == "Casedletter" {
+            continue
+        }
+        var both: List<u32> = table.clone()
+        regex::append_table(mut both, class.fold)
+        regex::clean_class(mut both)
+        if both != folded(table, next) {
+            bad->push("${name}'s fold")
+        }
+    }
+    testing::expect(names > 250)
+    testing::expect(bad.join("\n") == "")
+}
+
+test "a folded range is its code points' orbits, wherever it starts and ends" {
+    let next: List<u32> = next_in_orbit()
+    var rng: random::PredictableGenerator = random::PredictableGenerator.new(4451)
+    var bad: List<String> = List<String>.new()
+    for k in 0..<3000 {
+        // Around the bounds of the table's blocks of 8 and 256, near code points folding
+        // changes: below U+0600, U+1C00 to U+2DFF, U+A600 to U+ABFF and U+10400 to U+1EFFF.
+        let starts: [4]u32 = [0, 0x1C00, 0xA600, 0x10400]
+        let sizes: [4]u32 = [0x600, 0x1200, 0x600, 0xEC00]
+        let part: usize = usize(k) % 4
+        let lo: u32 = starts[part] + rng->below(sizes[part])
+        let hi: u32 = lo + rng->below(u32(700))
+        var got: List<u32> = List<u32>.new()
+        regex::append_folded_range(mut got, lo, hi)
+        regex::clean_class(mut got)
+        if got != folded([_]u32([lo, hi]), next) && bad.len() < 10 {
+            bad->push("U+${lo:X} to U+${hi:X}")
+        }
+    }
+    // Nearly all of Unicode.
+    var got: List<u32> = List<u32>.new()
+    regex::append_folded_range(mut got, regex::MIN_FOLD + 1, regex::MAX_FOLD - 1)
+    regex::clean_class(mut got)
+    testing::expect(got == folded([_]u32([regex::MIN_FOLD + 1, regex::MAX_FOLD - 1]), next))
+    testing::expect(bad.join("\n") == "")
+}
+
+test "is_print is a letter, mark, number, punctuation, symbol or space at every code point" {
+    var bad: List<String> = List<String>.new()
+    for r in 0..=regex::MAX_RUNE {
+        let want: bool
+        match unicode::category(r) {
+            unicode::Category.SpaceSeparator => want = r == 0x20
+            unicode::Category.LineSeparator,
+            unicode::Category.ParagraphSeparator,
+            unicode::Category.Control,
+            unicode::Category.Format,
+            unicode::Category.Surrogate,
+            unicode::Category.PrivateUse,
+            unicode::Category.Unassigned => want = false
+            _ => want = true
+        }
+        if regex::is_print(r) != want && bad.len() < 10 {
+            bad->push("U+${r:X}")
+        }
+    }
+    testing::expect(bad.join("\n") == "")
+}
