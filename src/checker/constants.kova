@@ -15,8 +15,6 @@ pub enum ConstState implements std::Equality {
     Checked,
     // Its declaration or its value is outside the slice: nothing reads it.
     Refused,
-    // It waits for a later pass over its file.
-    Held,
 }
 
 // A constant of the file: its declaration, then what its value works out to.
@@ -80,28 +78,6 @@ fn Constant.of(d: ast::Const) Constant {
     }
 }
 
-// Leaves only the constants at `rows` to the next check.
-fn (c: mut Constants)->put_off(rows: Set<usize>) {
-    for i in 0..<c.declarations.len() {
-        if c.rows[i].state == ConstState.Unchecked && !rows.contains(i) {
-            c.rows[i].state = ConstState.Held
-        }
-    }
-}
-
-fn (c: mut Constants)->release() {
-    for row in mut c.rows {
-        if row.state == ConstState.Held {
-            row.state = ConstState.Unchecked
-        }
-    }
-}
-
-fn (c: Constants).folded(name: String) bool {
-    let slot: ?u32 = c.find(name)
-    return slot != null && c.rows[usize(slot)].state == ConstState.Checked
-}
-
 // Collect names before resolving any initializer so forward reads have slots.
 fn Constants.of(file: ast::File, src: diag::Source, _: mut BodyInput) Constants {
     var out = Constants{ .. }
@@ -131,8 +107,26 @@ fn (w: mut BodyWorkspace)->check_prepared_constants(
     input: mut BodyInput,
     diags: mut diag::DiagnosticList,
 ) List<String> {
-    let mark: checked::BodyMark = out->mark()
     let saved: PackageConsts = mem::replace(mut input.consts, PackageConsts{ .. })
+    input.consts.values = mem::replace(mut w.constants, Constants{ .. })
+    let refused: List<String> = check_constant_rows(mut out, file, null, mut input, mut diags)
+    // The package collects all folded files before constructing its table.
+    let folded: PackageConsts = mem::replace(mut input.consts, own saved)
+    w.constants = own folded.values
+    return refused
+}
+
+// Works out the constants of `file` that `input.consts` holds: all its rows,
+// or those of `run`, from its first to before its second, in a table that is
+// ready to read.
+fn check_constant_rows(
+    out: mut checked::Bodies,
+    file: usize,
+    run: ?[2]usize,
+    input: mut BodyInput,
+    diags: mut diag::DiagnosticList,
+) List<String> {
+    let mark: checked::BodyMark = out->mark()
     var c = Rules{
         src: diag::Source.empty(),
         file: ast::File{ imports: List<ast::Import>.new(), decls: List<ast::Decl>.new(), .. },
@@ -144,18 +138,25 @@ fn (w: mut BodyWorkspace)->check_prepared_constants(
         warnings: diag::DiagnosticList{ .. },
         ..
     }
-    c.input.consts.values = mem::replace(mut w.constants, Constants{ .. })
     c->select_default_file(file)
-    let setup: !BodyError = c->prepare_constant_rows()
+    var setup = true
+    let rows: [2]usize
+    if run != null {
+        rows = run
+    } else {
+        let prepared: !BodyError = c->prepare_constant_rows()
+        setup = prepared.error == null
+        rows = [0, c.input.consts.values.rows.len()]
+    }
     var refused = List<String>.new()
-    for k in 0..<c.input.consts.values.rows.len() {
+    for k in rows[0]..<rows[1] {
         if c.input.consts.values.rows[k].state != ConstState.Unchecked {
             continue
         }
         let first: usize = c.diags.items.len()
         c.refused = ""
         let result: !BodyError = c->check_constant(k)
-        if result.error != null || setup.error != null {
+        if result.error != null || !setup {
             c.diags.items->keep_first(first)
             if c.refused == "" {
                 c->unhandled("declarations:checkConstant")
@@ -166,9 +167,6 @@ fn (w: mut BodyWorkspace)->check_prepared_constants(
         }
     }
     c->select_default_file(null)
-    // The package collects all folded files before constructing its table.
-    w.constants = own c.input.consts.values
-    c.input.consts = own saved
     input.* = own c.input
     out.* = own c.out
     out->rollback(mark)
@@ -244,11 +242,130 @@ fn (c: mut Rules)->prepare_constant_rows() !BodyError {
     c.input.consts.values.qualified->clear()
 }
 
+// A constant on the way to the one being checked, with the constants its
+// value names, and how many of those have had their turn.
+struct ConstantVisit {
+    row: usize,
+    reads: List<usize>,
+    next: usize = 0,
+}
+
+// Checks what a constant reads before the constant: a long chain of them must
+// not take a call for each. A constant whose reads are being checked is
+// `Checking`, on the stack that names a cycle.
 fn (c: mut Rules)->check_constant(k: usize) !BodyError {
+    var visits = List<ConstantVisit>.new()
+    if try c->needs_value(k) {
+        visits->push(try c->visit_constant(k))
+    }
+    for visits.len() != 0 {
+        let last: usize = visits.len() - 1
+        let visit: mut ConstantVisit = mut visits[last]
+        let result: !BodyError
+        if visit.next < visit.reads.len() {
+            let read: usize = visit.reads[visit.next]
+            visit.next += 1
+            let needed: bool!BodyError = c->needs_value(read)
+            if needed.error != null {
+                result = needed.error
+            } else {
+                if needed {
+                    visits->push(try c->visit_constant(read))
+                }
+                continue
+            }
+        } else {
+            let row: usize = visit.row
+            c->leave_visit(row)
+            visits->pop()
+            result = c->evaluate_constant(row)
+        }
+        if result.error != null {
+            for visits.len() != 0 {
+                c->leave_visit(visits[visits.len() - 1].row)
+                visits->pop()
+            }
+            return result.error
+        }
+    }
+}
+
+// Whether the value of `k` is still to be checked, once its type is known. An
+// array's length takes no value from a struct or an enum.
+fn (c: mut Rules)->needs_value(k: usize) bool!BodyError {
     if c.input.consts.values.rows[k].state != ConstState.Unchecked {
-        return
+        return false
     }
     try c->const_type(k)
+    return (
+        c.input.consts.values.rows[k].state == ConstState.Unchecked
+        && !(
+            c.input.consts.values.resolving
+            && c.input.types.aggregate_const_type(c.input.consts.rows[k].type)
+        )
+    )
+}
+
+fn (c: mut Rules)->visit_constant(k: usize) ConstantVisit!BodyError {
+    let reads: List<usize> = try c.constant_value_reads(k)
+    c.input.consts.values.rows[k].state = ConstState.Checking
+    c.input.consts.values.stack->push(u32(k))
+    return ConstantVisit{ row: k, reads: own reads, .. }
+}
+
+fn (c: mut Rules)->leave_visit(row: usize) {
+    c.input.consts.values.rows[row].state = ConstState.Unchecked
+    c.input.consts.values.stack->pop()
+}
+
+// The unchecked constants of its own module that the value of `k` names.
+fn (c: Rules).constant_value_reads(k: usize) List<usize>!BodyError {
+    var out = List<usize>.new()
+    let origin: SourceRef = c.input.consts.rows[k].access.src
+    if origin == c.input.source_ref {
+        try c.value_reads(c.src, c.file, k, mut out)
+        return out
+    }
+    let home: ?u32 = origin.declaration_unit()
+    if home != null {
+        let file: usize = usize(home)
+        try c.value_reads(c.declaration_source(file), c.declaration_file(file), k, mut out)
+    }
+    return out
+}
+
+fn (c: Rules).value_reads(
+    src: diag::Source,
+    file: ast::File,
+    k: usize,
+    out: mut List<usize>,
+) !BodyError {
+    var scan = ConstantReads{ .. }
+    ast::walk(c.input.consts.values.rows[k].written, file.arena, mut scan)
+    for ref in scan.named {
+        let e: ast::Expr = file.arena.expr(ref)
+        let slot: ?u32!RowError = c.input.consts.by_name.get(
+            c.input.types.installed(),
+            key_of(src.prefix(), src.text[usize(e.start)..<usize(e.end)]),
+        )
+        if slot.error != null {
+            return BodyError.PrefixDamage
+        }
+        if slot == null || slot < c.input.consts.frozen {
+            continue
+        }
+        let read: usize = usize(slot - c.input.consts.frozen)
+        if (
+            read < c.input.consts.values.rows.len()
+            && c.input.consts.values.rows[read].state == ConstState.Unchecked
+            && (is_test_file(src.name) || !c.input.consts.rows[read].access.in_test_file)
+        ) {
+            out->push(read)
+        }
+    }
+}
+
+fn (c: mut Rules)->evaluate_constant(k: usize) !BodyError {
     let scope: ?ConstantScope = c->enter_constant(k)
     c.input.consts.values.rows[k].state = ConstState.Checking
     c.input.consts.values.stack->push(u32(k))
@@ -345,7 +462,6 @@ fn (c: mut Rules)->prepare_const_read(e: ast::ExprRef, slot: u32) !BodyError {
             let why: String = c.input.consts.values.rows[k].why.clone()
             return c->unhandled(why)
         }
-        ConstState.Held => return c->unhandled("declarations:checkConstant")
         ConstState.Checked => {}
     }
 }
@@ -374,47 +490,13 @@ fn (values: Constants).constant_cycle(
             break
         }
     }
-    var chain = List<String>.new()
-    for j in values.stack[from..] {
-        chain->push(values.cycle_name(src, j))
+    var chain: String = ""
+    for j in values.stack[(from + 1)..] {
+        chain->append("`${values.cycle_name(src, j)}`, which uses ")
     }
-    add_constant_cycle(src, at, chain, mut diags)
-}
-
-// Array lengths are worked out before the constants are checked, so a cycle
-// that one reads is met twice.
-fn cycle_reported(src: diag::Source, at: u32, items: []diag::Diagnostic) bool {
-    let place: diag::LineCol = src.line_col(at)
-    for d in items {
-        if (
-            d.name == "constant-cycle"
-            && d.file == src.name
-            && d.line == place.line
-            && d.col == place.col
-        ) {
-            return true
-        }
-    }
-    return false
-}
-
-// `chain` names the constants of the circle, each of which reads the next.
-fn add_constant_cycle(
-    src: diag::Source,
-    at: u32,
-    chain: []String,
-    diags: mut diag::DiagnosticList,
-) {
-    if cycle_reported(src, at, diags.items) {
-        return
-    }
-    let name: String = chain[0]
-    var through: String = ""
-    for next in chain[1..] {
-        through->append("`${next}`, which uses ")
-    }
+    let name: String = values.cycle_name(src, k)
     let fix: String
-    if chain.len() == 1 {
+    if values.stack.len() - from == 1 {
         fix = "write its value with literals and other constants"
     } else {
         fix = "write the value of one of them with literals alone"
@@ -423,7 +505,7 @@ fn add_constant_cycle(
         src,
         at,
         "constant-cycle",
-        "`${name}` is defined through itself: its value uses ${through}`${name}`",
+        "`${name}` is defined through itself: its value uses ${chain}`${name}`",
         own fix,
     )
 }

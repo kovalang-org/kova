@@ -1,0 +1,90 @@
+//! Folds the constants of files whose initializers read each other. Most files
+//! fold one after another, each in a table of its own, in the order
+//! `constant_order` gives. The files it leaves have no such order, though their
+//! constants can have one, so these fold in one table, as a read asks for them.
+
+import std::mem
+import kova_compiler::ast
+import kova_compiler::checked
+import kova_compiler::diag
+
+fn fold_constant_circle(
+    files: []usize,
+    units: []Unit,
+    scopes: []FileScope,
+    functions: PackageFunctions,
+    bindings: mut FunctionScopes,
+    input: mut BodyInput,
+    diags: mut diag::DiagnosticList,
+    inventory: mut CheckInventory,
+    constants: mut Map<usize, Constants>,
+) ?CheckGap!RowError {
+    let table: PackageConsts = try PackageConsts.unfolded(units, input.types.installed(), constants)
+    // The first row of each file, then the end.
+    var file_rows = List<usize>.new()
+    var rows: usize = 0
+    for u in units {
+        file_rows->push(rows)
+        rows += constant_count(u.file)
+    }
+    file_rows->push(rows)
+    let saved: PackageConsts = mem::replace(mut input.consts, own table)
+    var stopped: ?CheckGap = null
+    for k in files {
+        let u: Unit = units[k]
+        scopes[k].file_context(u, u32(k), mut input)
+        bindings->activate(k, units, functions, mut input)
+        var scratch = checked::Bodies.new()
+        let run: [2]usize = [file_rows[k], file_rows[k + 1]]
+        check_constant_rows(mut scratch, k, run, mut input, mut diags)
+        try input.types.prefix_status()
+        for row in run[0]..<run[1] {
+            let c: Constant = input.consts.values.rows[row]
+            if c.state != ConstState.Refused {
+                continue
+            }
+            let gap: CheckGap = CheckGap.of(u.src, c.name.start, c.why.clone())
+            if stopped == null && inventory->stop(gap, "constant value") {
+                stopped = own gap
+            }
+        }
+        if stopped != null {
+            break
+        }
+    }
+    let folded: PackageConsts = mem::replace(mut input.consts, own saved)
+    if stopped != null {
+        return stopped
+    }
+    for k in files {
+        let u: Unit = units[k]
+        var own_rows: Constants = Constants.of(u.file, u.src, mut input)
+        own_rows->take_rows(folded.values, file_rows[k])
+        constants->put(k, own own_rows)
+    }
+    return null
+}
+
+fn constant_count(file: ast::File) usize {
+    var count: usize = 0
+    for d in file.decls {
+        match d {
+            ast::Decl.Const => count += 1
+            _ => {}
+        }
+    }
+    return count
+}
+
+// Copies the rows of the file from `from`, where they start at `first`.
+fn (dest: mut Constants)->take_rows(from: Constants, first: usize) {
+    for i in 0..<dest.rows.len() {
+        var row: Constant = from.rows[first + i].clone()
+        let root: ?u32 = row.folded
+        if root != null {
+            row.folded = dest->copy_part(from, root)
+        }
+        dest.rows[i] = own row
+        dest.declarations[i].origin = from.declarations[first + i].origin.clone()
+    }
+}

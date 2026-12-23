@@ -13,20 +13,20 @@ pub struct LengthRead {
     gap: ?String = null,
 }
 
-// Array lengths can depend on constants of any imported module. Give the
-// scratch checker the package's slot order and fold only demanded values.
-struct LengthSources {
-    constants: PackageConsts = PackageConsts{ .. },
-    used: Set<u32> = Set<u32>.new(),
-}
-
-fn LengthSources.of(units: []Unit, prefix: ?Prefix) LengthSources!RowError {
-    var lengths = LengthSources{ .. }
-    let table: mut PackageConsts = mut lengths.constants
+// The package's constants by slot, each to be folded when a read asks for it,
+// from whatever module. Those of the files in `folded` have their values.
+fn PackageConsts.unfolded(
+    units: []Unit,
+    prefix: ?Prefix,
+    folded: Map<usize, Constants>,
+) PackageConsts!RowError {
+    var table = PackageConsts{ .. }
     if prefix != null {
         table.frozen = u32(try prefix.count(std_assets::PrefixSection.Constants))
     }
     for j, u in units {
+        let values: ?Constants = folded.get(j)
+        var local: usize = 0
         for slot, decl in u.file.decls {
             match decl {
                 ast::Decl.Const => {
@@ -35,19 +35,34 @@ fn LengthSources.of(units: []Unit, prefix: ?Prefix) LengthSources!RowError {
                     let key: String = key_of(u.src.prefix(), name)
                     let number: u32 = table.frozen + u32(table.rows.len())
                     try table.by_name->claim(prefix, key, number)
-                    var row: ConstantRow = table.values->declaration_row(u, j, d, null, 0)
-                    row.state = ConstState.Unchecked
+                    var row: ConstantRow = table.values->declaration_row(u, j, d, values, local)
+                    var read: Constant = Constant.of(d)
+                    let type_state: ConstState
+                    if values == null {
+                        row.state = ConstState.Unchecked
+                        type_state = ConstState.Unchecked
+                    } else {
+                        read.type = row.type
+                        read.state = row.state
+                        type_state = ConstState.Checked
+                    }
                     table.rows->push(own row)
                     table.values.declarations->push(
-                        ConstantDecl{ spelling: name.clone(), slot: slot, .. },
+                        ConstantDecl{
+                            spelling: name.clone(),
+                            slot: slot,
+                            type_state: type_state,
+                            ..
+                        },
                     )
-                    table.values.rows->push(Constant.of(d))
+                    table.values.rows->push(own read)
+                    local += 1
                 }
                 _ => {}
             }
         }
     }
-    return lengths
+    return table
 }
 
 fn (d: mut Declared)->length_constant(
@@ -58,7 +73,7 @@ fn (d: mut Declared)->length_constant(
     store: mut TypeStore,
     diags: mut diag::DiagnosticList,
 ) LengthRead {
-    if d.length_sources == null || d.arguments.len() == 0 {
+    if d.length_constants == null || d.arguments.len() == 0 {
         return LengthRead{ gap: "declarations:constLength", .. }
     }
     // Look up and read the name at its use site. Only the initializer and
@@ -70,9 +85,9 @@ fn (d: mut Declared)->length_constant(
         file,
         mut diags,
     )
-    // Each length starts from the same unmodified package table.
-    rules.input.consts = d.length_sources.constants.clone()
-    let frozen: u32 = rules.input.consts.frozen
+    // The lengths share one table, so that a constant folds, and reports its
+    // errors, once.
+    mem::swap(mut rules.input.consts, mut d.length_constants)
     rules.input.modules = d.modules.clone()
     rules.input.type_names = d.types.clone()
     rules.input.alias_targets = d.aliases.clone()
@@ -95,6 +110,7 @@ fn (d: mut Declared)->length_constant(
     mem::swap(mut rules.input.headers, mut d.headers)
     mem::swap(mut rules.input.file_scopes, mut d.files)
     mem::swap(mut rules.input.units, mut d.arguments[0].input.units)
+    mem::swap(mut rules.input.consts, mut d.length_constants)
     store.* = own rules.input.types
     diags.* = own rules.diags
     if value.error != null {
@@ -108,11 +124,6 @@ fn (d: mut Declared)->length_constant(
             return LengthRead{ gap: "declarations:constLength", .. }
         }
         return LengthRead{ gap: reason.clone(), .. }
-    }
-    for k, row in rules.input.consts.rows {
-        if row.used {
-            d.length_sources.used->add(frozen + u32(k))
-        }
     }
     return LengthRead{ length: value, .. }
 }
