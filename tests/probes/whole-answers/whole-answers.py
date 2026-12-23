@@ -67,7 +67,7 @@ def faults(text):
             at = f'{name}.{key}'
             if at in LEFT_OUT:
                 used.add(at)
-            elif not re.search(r'\bd->|\bmut d\b', value):
+            elif not re.search(rf'(?:\bd->|\bmut d\b).*\.{key}\b', value, re.S):
                 wrong.append(f'{at} is not given through the digest: {value.strip()}: write `d->text(r.{key})` or what '
                              'fits its type, or list it in LEFT_OUT with the reason no body can read it')
     return wrong, used
@@ -76,8 +76,8 @@ def faults(text):
 def main():
     files = sorted((ROOT / 'src/tables').glob('answers*.kova'))
     assert files, 'no answers'
-    wrong, _ = faults('fn a(d: mut Digest, r: Row) Row {\n    return Row{ a: d->text(r.a), b: r.b, .. }\n}')
-    assert len(wrong) == 2, wrong
+    wrong, _ = faults('fn a(d: mut Digest, r: Row) Row {\n    return Row{ a: d->text(r.a), b: r.b, c: d->flag(false), .. }\n}')
+    assert len(wrong) == 3, wrong
     wrong, used = [], set()
     for f in files:
         more, seen = faults(f.read_text())
