@@ -24,9 +24,8 @@ pub struct Answers {
     declaring: cells::Declarations,
     headers: List<?KnownHeader>,
     digest: identity::Digest,
-    // The type a mark belongs to, and each field by the place it is written.
+    // The type a mark belongs to.
     marked: Map<u32, identity::Identity> = Map<u32, identity::Identity>.new(),
-    fields: Map<u64, identity::Identity> = Map<u64, identity::Identity>.new(),
     // By a type's row, all that `hold_deeply` found it to hold.
     deeply: Map<u32, ?identity::Answer> = Map<u32, ?identity::Answer>.new(),
     // The parameters of the array, pointer and function types, which no source declares.
@@ -45,7 +44,7 @@ pub fn Answers.new(
         digest: identity::Digest.new(own names),
         ..
     }
-    a->index_fields(s)
+    a->index_marks(s)
     for k, r in s.rows.all(declaring) {
         if r.generic == s.frozen_len() + u32(k) && r.is_shape() {
             for t in r.args {
@@ -66,6 +65,9 @@ pub fn (a: Answers).names() identity::Names in a {
 // Null where the question can't be stored: the item, or something it speaks of, has no identity,
 // or the answer isn't known. A lookup that finds nothing has an answer like any other.
 pub fn (a: mut Answers)->answer(s: TypeStore, scopes: []FileScope, q: Asked) ?identity::Answer {
+    if q.question == cells::Question.TypeRow {
+        return a->holds(s, u32(q.of & 0xFFFFFFFF))
+    }
     a->tell(s, scopes, q)
     return a.digest->end()
 }
@@ -81,42 +83,6 @@ fn (a: mut Answers)->tell(s: TypeStore, scopes: []FileScope, q: Asked) {
     let w: cells::Declarations = a.declaring
     let i = u32(q.of & 0xFFFFFFFF)
     match q.question {
-        cells::Question.TypeRow => {
-            let r: ?TypeRow = s.declared_row(w, i)
-            d->maybe(r, type_row_answer)
-        }
-        cells::Question.Fields => {
-            let parts: ?RowParts = s.declared_parts(w, i)
-            if parts == null {
-                d->flag(false)
-                return
-            }
-            member_answers(mut d, declared_fields(parts.fields.all(w)), q.name, field_answer)
-        }
-        cells::Question.Variants => {
-            let parts: ?RowParts = s.declared_parts(w, i)
-            if parts == null || parts.variants == null {
-                d->flag(false)
-                return
-            }
-            member_answers(mut d, parts.variants.all(w), q.name, variant_answer)
-        }
-        cells::Question.Holding => {
-            let parts: ?RowParts = s.declared_parts(w, i)
-            if parts == null {
-                d->flag(false)
-                return
-            }
-            held_answer(mut d, parts.held.all(w))
-        }
-        cells::Question.Sharing => {
-            let parts: ?RowParts = s.declared_parts(w, i)
-            if parts == null {
-                d->flag(false)
-                return
-            }
-            thread_answer(mut d, parts.thread.all(w))
-        }
         cells::Question.UsedUp => row_of(mut d, s.used_up_marks.all(w), i, used_up_answer)
         cells::Question.Layout => {
             let l: ?ForeignLayout = s.records.all(w).get(q.of)
@@ -266,21 +232,6 @@ fn (a: mut Answers)->tell(s: TypeStore, scopes: []FileScope, q: Asked) {
                 }
             }
         }
-        cells::Question.DefaultSite => {
-            of_number(mut d, s.field_sites.all(w), q.of, field_source_answer)
-        }
-        cells::Question.DefaultRoot => {
-            let root: ?u32 = s.defaults.roots.all(w).get(q.of)
-            d->flag(root != null)
-            if root != null {
-                folded_answer(mut d, s.defaults.values, root)
-            }
-        }
-        cells::Question.DefaultErred => of_number(mut d, s.defaults.erred.all(w), q.of, flag_answer)
-        cells::Question.DefaultCalls => {
-            of_number(mut d, s.defaults.calls.all(w), q.of, default_calls_answer)
-        }
-        cells::Question.DefaultEnds => of_number(mut d, s.defaults.ends.all(w), q.of, types_answer)
         cells::Question.Spelling => {
             of_number(mut d, s.type_spellings.all(w), q.of, alias_spelling_answer)
         }
@@ -305,9 +256,8 @@ fn (a: mut Answers)->tell(s: TypeStore, scopes: []FileScope, q: Asked) {
         cells::Question.Source => d->spoil()
         // Where something is written: see `cells::Place`.
         cells::Question.Place => d->spoil()
-        // What checks of bodies leave behind, by the order they did, and the sizes, which are
-        // worked out after them. A reader of one isn't stored.
-        cells::Question.Entries, cells::Question.EndlessSites, cells::Question.Size => d->spoil()
+        // What checks of bodies leave behind, by the order they did. A reader of one isn't stored.
+        cells::Question.Entries, cells::Question.EndlessSites => d->spoil()
         // What is asked as code is made is no question of a check.
         _ => d->spoil()
     }
@@ -321,14 +271,6 @@ fn (s: TypeStore).declared_row(declaring: cells::Declarations, i: u32) ?TypeRow 
     return rows[usize(i - s.frozen_len())]
 }
 
-fn (s: TypeStore).declared_parts(declaring: cells::Declarations, i: u32) ?RowParts in s {
-    let r: ?TypeRow = s.declared_row(declaring, i)
-    if r == null {
-        return null
-    }
-    return r.parts
-}
-
 // Without those that bodies add for the macros of a C header, which say what the header says.
 fn declared_fields(all: []Field) List<Field> {
     var out = List<Field>.new()
@@ -338,28 +280,6 @@ fn declared_fields(all: []Field) List<Field> {
         }
     }
     return out
-}
-
-// The member `name` with its place, or all of them in order where null.
-fn member_answers<T: cells::Named>(
-    d: mut identity::Digest,
-    all: []T,
-    name: ?String,
-    one: fn(mut identity::Digest, T) T,
-) bool {
-    if name == null {
-        d->each(all, one)
-        return true
-    }
-    for k, x in all {
-        if x.known_as() == name {
-            d->flag(true)
-            d->count(u32(k))
-            one(mut d, x)
-            return true
-        }
-    }
-    return d->flag(false)
 }
 
 // Item `i` of a table by place, which has none past its end.
@@ -488,12 +408,7 @@ pub fn (a: Answers).numbers(s: TypeStore, question: cells::Question) List<u64> {
     let w: cells::Declarations = a.declaring
     let m: MethodSlots = s.signatures.methods
     match question {
-        cells::Question.TypeRow,
-        cells::Question.Fields,
-        cells::Question.Variants,
-        cells::Question.Holding,
-        cells::Question.Sharing,
-        cells::Question.Size => return numbers_from(s.frozen_len(), s.rows.all(w).len())
+        cells::Question.TypeRow => return numbers_from(s.frozen_len(), s.rows.all(w).len())
         cells::Question.Layout => return numbers_in(s.records.all(w))
         cells::Question.OwnerMethods, cells::Question.Method => return numbers_in(m.by_owner.all(w))
         cells::Question.Callee => return numbers_from(s.file_functions.file, 1)
@@ -528,11 +443,6 @@ pub fn (a: Answers).numbers(s: TypeStore, question: cells::Question) List<u64> {
             return numbers_from(0, s.modules.files.len(w))
         }
         cells::Question.Home => return numbers_from(0, s.homes.len(w))
-        cells::Question.DefaultSite => return numbers_in(s.field_sites.all(w))
-        cells::Question.DefaultRoot => return numbers_in(s.defaults.roots.all(w))
-        cells::Question.DefaultErred => return numbers_in(s.defaults.erred.all(w))
-        cells::Question.DefaultCalls => return numbers_in(s.defaults.calls.all(w))
-        cells::Question.DefaultEnds => return numbers_in(s.defaults.ends.all(w))
         cells::Question.TypeNamed,
         cells::Question.FunctionNamed,
         cells::Question.ConstantNamed,
@@ -560,20 +470,6 @@ pub fn (a: Answers).names_of(s: TypeStore, question: cells::Question, of: u64) ?
     let w: cells::Declarations = a.declaring
     let m: MethodSlots = s.signatures.methods
     match question {
-        cells::Question.Fields => {
-            let parts: ?RowParts = s.declared_parts(w, u32(of))
-            if parts == null {
-                return null
-            }
-            return known_names(parts.fields.all(w))
-        }
-        cells::Question.Variants => {
-            let parts: ?RowParts = s.declared_parts(w, u32(of))
-            if parts == null || parts.variants == null {
-                return null
-            }
-            return known_names(parts.variants.all(w))
-        }
         cells::Question.Method => {
             let names: ?cells::Index<u32> = m.by_owner.all(w).get(of)
             if names == null {
@@ -616,14 +512,6 @@ fn names_in<T>(items: Map<String, T>) List<String> {
     var out = List<String>.new()
     for e in items.entries() {
         out->push(e.key.clone())
-    }
-    return out
-}
-
-fn known_names<T: cells::Named>(all: []T) List<String> {
-    var out = List<String>.new()
-    for x in all {
-        out->push(x.known_as().clone())
     }
     return out
 }

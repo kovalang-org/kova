@@ -108,15 +108,10 @@ pub struct JobMark implements std::Equality {
 // `TypeStore.read`'s mark of a prefix row not decoded yet.
 pub const UNREAD: u32 = u32.MAX
 
-// The questions about the parts of a type's row.
+// The questions about what the store has one of.
 struct PartAsks {
-    fields: cells::Asks,
-    variants: cells::Asks,
-    held: cells::Asks,
-    thread: cells::Asks,
     packages: cells::Asks,
     origin: cells::Asks,
-    size: cells::Asks,
 }
 
 pub struct TypeStore {
@@ -246,16 +241,11 @@ pub fn TypeStore.new(prefix: own ?Prefix) TypeStore {
         signatures: SignatureTable.new(),
         constants: PackageConsts.new(),
         defaults: PackageDefaults.new(),
-        field_sites: cells::Numbered<RecordFieldSource>.new(cells::Question.DefaultSite),
+        field_sites: cells::Numbered<RecordFieldSource>.covered(),
         rows: cells::Grown<TypeRow>.new(cells::Question.TypeRow, 0),
         asks: PartAsks{
-            fields: cells::Question.Fields.asked(),
-            variants: cells::Question.Variants.asked(),
-            held: cells::Question.Holding.asked(),
-            thread: cells::Question.Sharing.asked(),
             packages: cells::Question.Packages.asked(),
             origin: cells::Question.FirstSource.asked(),
-            size: cells::Question.Size.asked(),
         },
         records: cells::Numbered<ForeignLayout>.new(cells::Question.Layout),
         fn_entries: cells::Grown<RulesFnEntry>.new(cells::Question.Entries, 0),
@@ -341,12 +331,12 @@ pub fn (s: TypeStore).holds(i: u32) bool {
 }
 
 // Decodes the prefix dependencies of a row before adding it to the store.
-fn (s: mut TypeStore)->demand_named(i: u32, r: TypeRow) bool {
+fn (s: mut TypeStore)->demand_named(r: TypeRow) bool {
     if s.frozen_len() == 0 {
         return true
     }
     var todo = List<u32>.new()
-    s.unread_in(i, r, mut todo)
+    s.unread_in(r, mut todo)
     return s->decode(mut todo)
 }
 
@@ -374,7 +364,7 @@ pub fn (s: mut TypeStore)->decode(todo: mut List<u32>) bool {
             let r: TypeRow = own row
             s.read[usize(i)] = u32(s.prefix_rows.len())
             decoded->push(i)
-            s.unread_in(i, r, mut todo)
+            s.unread_in(r, mut todo)
             s.prefix_rows->push(own r)
         }
         next = todo->pop()
@@ -415,19 +405,19 @@ fn (s: TypeStore).unread_target(t: Target, out: mut List<u32>) {
 // Pushes each row of the prefix not decoded yet that `r` names: its
 // declaration, type arguments, fields' types, interfaces, and the types
 // its worked-out answers name.
-fn (s: TypeStore).unread_in(i: u32, r: TypeRow, out: mut List<u32>) {
+fn (s: TypeStore).unread_in(r: TypeRow, out: mut List<u32>) {
     if r.generic != null {
         s.unread_at(r.generic, mut out)
     }
     for a in r.args {
         s.unread_of(a, mut out)
     }
-    for f in r.own_parts().fields.every(s.asks.fields, i) {
+    for f in r.own_parts().fields {
         s.unread_of(f.type, mut out)
     }
-    let variants: ?cells::Members<Variant> = r.own_parts().variants
+    let variants: ?List<Variant> = r.own_parts().variants
     if variants != null {
-        for v in variants.every(s.asks.variants, i) {
+        for v in variants {
             for f in v.fields {
                 s.unread_of(f.type, mut out)
             }
@@ -446,7 +436,7 @@ fn (s: TypeStore).unread_in(i: u32, r: TypeRow, out: mut List<u32>) {
     for t in r.condition_errors {
         s.unread_target(t, mut out)
     }
-    let held: HeldState = r.own_parts().held.get(s.asks.held, i)
+    let held: HeldState = r.own_parts().held
     match held {
         HeldState.Known => {
             let p: Plain = held.held.plain
@@ -458,7 +448,7 @@ fn (s: TypeStore).unread_in(i: u32, r: TypeRow, out: mut List<u32>) {
         }
         _ => {}
     }
-    let thread: ThreadState = r.own_parts().thread.get(s.asks.thread, i)
+    let thread: ThreadState = r.own_parts().thread
     match thread {
         ThreadState.Known => {
             let bound: ?ThreadBound = thread.bound
@@ -535,12 +525,11 @@ fn (s: TypeStore).decoded(i: u32) usize {
     return usize(at)
 }
 
-// The parts of row `i`, to ask one of them: the row itself isn't noted.
 fn (s: TypeStore).parts(i: u32) RowParts in s {
     if i < s.frozen_len() {
         return s.prefix_rows[s.decoded(i)].own_parts()
     }
-    return s.rows.holder(i).own_parts()
+    return s.rows.at(i).own_parts()
 }
 
 // Notes row `i` as read.
@@ -552,23 +541,22 @@ fn (s: TypeStore).ask_row(i: u32) {
 
 // The fields of type `i`, in declaration order.
 pub fn (s: TypeStore).fields(i: u32) []Field in s {
-    return s.parts(i).fields.every(s.asks.fields, i)
+    return s.parts(i).fields
 }
 
 // The place of type `i`'s field `name` among its fields.
 pub fn (s: TypeStore).field(i: u32, name: String) ?u32 {
-    return s.parts(i).fields.place(s.asks.fields, i, name)
+    return record_field(s.parts(i).fields, name)
 }
 
-// The field at `at`, where `field` or a checked body says it is: the question names it.
 pub fn (s: TypeStore).field_at(i: u32, at: u32) Field in s {
-    let field: ?Field = s.parts(i).fields.one(s.asks.fields, i, at)
-    if field != null {
-        return field
+    let own_fields: []Field = s.parts(i).fields
+    if usize(at) < own_fields.len() {
+        return own_fields[usize(at)]
     }
     // A C record's fields under macros' names follow its own.
     let layout: ?ForeignLayout = s.record_layout(checked::Type.of_named(i))
-    let k: usize = usize(at) - s.fields(i).len()
+    let k: usize = usize(at) - own_fields.len()
     if layout == null || k >= layout.macros.len() {
         panic("no field ${at} of type ${i}")
     }
@@ -577,32 +565,30 @@ pub fn (s: TypeStore).field_at(i: u32, at: u32) Field in s {
 
 // The variants of type `i`, in declaration order; null for a type that is no enum.
 pub fn (s: TypeStore).variants(i: u32) ?List<Variant> in s {
-    let variants: ?cells::Members<Variant> = s.parts(i).variants
-    if variants == null {
-        s.ask_row(i)
-        return null
-    }
-    return variants.every(s.asks.variants, i)
+    return s.parts(i).variants
 }
 
 // The place of type `i`'s variant `name` among its variants.
 pub fn (s: TypeStore).variant(i: u32, name: String) ?u32 {
-    let variants: ?cells::Members<Variant> = s.parts(i).variants
+    let variants: ?List<Variant> = s.parts(i).variants
     if variants == null {
-        s.ask_row(i)
         return null
     }
-    return variants.place(s.asks.variants, i, name)
+    for k, v in variants {
+        if v.name.text == name {
+            return u32(k)
+        }
+    }
+    return null
 }
 
-// The variant at `at`, as `field_at`; null for a type that is no enum, and past the last.
+// Null for a type that is no enum, and past the last.
 pub fn (s: TypeStore).variant_at(i: u32, at: u32) ?Variant in s {
-    let variants: ?cells::Members<Variant> = s.parts(i).variants
-    if variants == null {
-        s.ask_row(i)
+    let variants: ?List<Variant> = s.parts(i).variants
+    if variants == null || usize(at) >= variants.len() {
         return null
     }
-    return variants.one(s.asks.variants, i, at)
+    return variants[usize(at)]
 }
 
 // The fields of type `i`'s variant `variant`, or its own where that is null.
@@ -646,11 +632,11 @@ pub fn (s: TypeStore).list_name(i: u32, k: usize) String {
 }
 
 pub fn (s: TypeStore).held(i: u32) HeldState in s {
-    return s.parts(i).held.get(s.asks.held, i)
+    return s.parts(i).held
 }
 
 pub fn (s: TypeStore).thread(i: u32) ThreadState in s {
-    return s.parts(i).thread.get(s.asks.thread, i)
+    return s.parts(i).thread
 }
 
 pub fn (s: TypeStore).at(t: checked::Type) ?TypeRow in s {
@@ -671,7 +657,7 @@ pub fn (s: mut TypeStore)->append(row: own TypeRow) checked::Type {
 pub fn (s: mut TypeStore)->append_type(row: own TypeRow, standard: bool) checked::Type {
     row->make_parts()
     let i: u32 = s.rows.next()
-    if !s->demand_named(i, row) {
+    if !s->demand_named(row) {
         return checked::ERR
     }
     let src: SourceRef = row.src
@@ -692,7 +678,7 @@ pub fn (s: mut TypeStore)->append_type(row: own TypeRow, standard: bool) checked
 // of the recording gives each row its recorded columns afterwards, with
 // `edit`.
 pub fn (s: mut TypeStore)->replay(r: TypeRow, i: u32) ?u32 {
-    if !s->demand_named(i, r) {
+    if !s->demand_named(r) {
         return null
     }
     if r.c_record != null || r.param {
@@ -733,7 +719,7 @@ fn (s: mut TypeStore)->amend(i: u32, row: own TypeRow) {
     if i < frozen || i >= s.next_type() {
         panic("an edit of a row the installed prefix owns, or of no row")
     }
-    if !s->demand_named(i, row) {
+    if !s->demand_named(row) {
         return
     }
     if s.inferring && !s.rechecked {
@@ -794,7 +780,7 @@ pub fn (s: TypeStore).find(key: Made) ?u32!RowError {
 // the bodies, so each body that makes or finds an instance rests on its size.
 fn (s: TypeStore).rest_on_size(key: Made, row: u32) {
     match key {
-        Made.Instance => s.asks.size.about(u64(row))
+        Made.Instance => s.ask_row(row)
         _ => {}
     }
 }
@@ -1937,26 +1923,22 @@ pub fn (s: mut TypeStore)->give_fields(i: u32) {
     if !inherited {
         s.blame = Blame{ src: d.src, at: d.name_start, .. }
     }
-    let fields: List<Field> = s->subst_fields(
-        d.own_parts().fields.every(s.asks.fields, g),
-        d.args,
-        to,
-    )
-    let written: ?cells::Members<Variant> = d.own_parts().variants
-    let variants: ?cells::Members<Variant>
+    let fields: List<Field> = s->subst_fields(d.own_parts().fields, d.args, to)
+    let written: ?List<Variant> = d.own_parts().variants
+    let variants: ?List<Variant>
     if written != null {
         var vs = List<Variant>.new()
-        for v in written.every(s.asks.variants, g) {
+        for v in written {
             let vf: List<Field> = s->subst_fields(v.fields, d.args, to)
             vs->push(Variant{ name: v.name.clone(), fields: own vf, tuple: v.tuple })
         }
-        variants = cells::Members<Variant>.of(own vs)
+        variants = own vs
     } else {
         variants = null
     }
     var r: TypeRow = s.row(i).clone()
     let parts: mut RowParts = mut r->made_parts()
-    parts.fields = cells::Members<Field>.of(own fields)
+    parts.fields = own fields
     parts.variants = own variants
     s->change(i, own r)
     if !inherited {

@@ -1,8 +1,8 @@
 //! What the answers that a check works out come down to: what the declarations say. A later check
 //! compares before it has worked out anything, and before its bodies have made a type. So a
 //! question about a type that isn't declared, an instance or a pointer, is one about each type it
-//! is made of, and what holding a type means, whether threads may share it and how big it is are
-//! one question: all that the type holds, deeply.
+//! is made of. What a type's row says, what holding it means, whether threads may share it and how
+//! big it is are one question: all that the type holds, deeply.
 
 import kova_compiler::cells
 import kova_compiler::checked
@@ -18,13 +18,7 @@ pub fn (a: Answers).rests_on(
 ) bool {
     let i = u32(read.of & 0xFFFFFFFF)
     match q {
-        cells::Question.TypeRow,
-        cells::Question.Fields,
-        cells::Question.Variants,
-        cells::Question.Holding,
-        cells::Question.Sharing,
-        cells::Question.Size,
-        cells::Question.Layout => return a.rests_on_type(s, q, read.name, i, mut out)
+        cells::Question.TypeRow, cells::Question.Layout => return a.rests_on_type(s, i, mut out)
         cells::Question.Bound => {
             if i >= s.first_signature() {
                 out->push(read)
@@ -68,13 +62,7 @@ pub fn (a: Answers).rests_on(
     return true
 }
 
-fn (a: Answers).rests_on_type(
-    s: TypeStore,
-    q: cells::Question,
-    name: u64,
-    i: u32,
-    out: mut List<cells::Noted>,
-) bool {
+fn (a: Answers).rests_on_type(s: TypeStore, i: u32, out: mut List<cells::Noted>) bool {
     if i < s.frozen_len() || a.shape_params.contains(i) {
         return true
     }
@@ -84,19 +72,14 @@ fn (a: Answers).rests_on_type(
     }
     let made: ?MadeOf = a.made_of(s, i, r)
     if made == null {
-        match q {
-            cells::Question.TypeRow, cells::Question.Fields, cells::Question.Variants => {
-                out->push(cells::Noted{ tag: q.tag(), of: u64(i), name: name })
-            }
-            _ => out->push(all_held(i))
-        }
+        out->push(cells::Noted{ tag: cells::Question.TypeRow.tag(), of: u64(i), name: 0 })
         return true
     }
     if made.header != null {
         out->push(cells::Noted{ tag: cells::Question.Header.tag(), of: u64(made.header), name: 0 })
     }
     if made.generic != null {
-        if !a.rests_on_type(s, q, name, made.generic, mut out) {
+        if !a.rests_on_type(s, made.generic, mut out) {
             return false
         }
     } else {
@@ -104,15 +87,11 @@ fn (a: Answers).rests_on_type(
         out->push(cells::Noted{ tag: cells::Question.FirstSource.tag(), of: 0, name: 0 })
     }
     for arg in made.args {
-        if !a.rests_on_type(s, cells::Question.Holding, 0, arg, mut out) {
+        if !a.rests_on_type(s, arg, mut out) {
             return false
         }
     }
     return true
-}
-
-fn all_held(i: u32) cells::Noted {
-    return cells::Noted{ tag: cells::Question.Holding.tag(), of: u64(i), name: 0 }
 }
 
 // What a type that has no declaration in the sources is made of.
@@ -303,9 +282,20 @@ fn (a: mut Answers)->holder(s: TypeStore, row: u32, at: u32) Holder {
             type_row_answer(mut d, r)
             let parts: ?RowParts = r.parts
             if parts != null {
-                d->each(declared_fields(parts.fields.all(w)), field_answer)
+                d->each(declared_fields(parts.fields), field_answer)
                 if parts.variants != null {
-                    d->each(parts.variants.all(w), variant_answer)
+                    d->each(parts.variants, variant_answer)
+                }
+                match r.src {
+                    SourceRef.File => {
+                        s.defaults_answer(mut d, w, r.src.index, parts.fields)
+                        if parts.variants != null {
+                            for v in parts.variants {
+                                s.defaults_answer(mut d, w, r.src.index, v.fields)
+                            }
+                        }
+                    }
+                    _ => {}
                 }
             }
             let mark: ?ObjectRef = r.used_up
@@ -321,6 +311,30 @@ fn (a: mut Answers)->holder(s: TypeStore, row: u32, at: u32) Holder {
     }
     let says: ?identity::Answer = d->end()
     return Holder{ row: row, says: says, holds: own holds, low: at, .. }
+}
+
+// What the fields get that a literal leaves out.
+fn (s: TypeStore).defaults_answer(
+    d: mut identity::Digest,
+    w: cells::Declarations,
+    file: u32,
+    fields: []Field,
+) {
+    for f in fields {
+        if f.default == null {
+            continue
+        }
+        let key: u64 = f.source_key(file)
+        d->maybe(s.field_sites.all(w).get(key), field_source_answer)
+        d->flag(s.defaults.erred.all(w).contains(key))
+        d->maybe(s.defaults.calls.all(w).get(key), default_calls_answer)
+        d->maybe(s.defaults.ends.all(w).get(key), types_answer)
+        let root: ?u32 = s.defaults.roots.all(w).get(key)
+        d->flag(root != null)
+        if root != null {
+            folded_answer(mut d, s.defaults.values, root)
+        }
+    }
 }
 
 fn (a: Answers).header(number: u32) ?KnownHeader {
