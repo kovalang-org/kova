@@ -636,3 +636,374 @@ test "fast mode keeps the value other blocks read most in a preserved register a
         testing::expect(f.x.check(f.m).error == null)
     }
 }
+
+fn (s: Scan).count(kind: EditKind) usize {
+    var n: usize = 0
+    for e in s.edits {
+        if e.kind == kind {
+            n += 1
+        }
+    }
+    return n
+}
+
+test "fast mode loads a value once for its reads in a block, and again only after a call" {
+    let compare = Op.Compare{ cmp: Compare{ cond: Cond.Equal, imm: 7, .. } }
+    for isa in TEST_ISAS {
+        // entry(x): jump next; next: compare x twice, call, return x
+        var f: Planned = isa.planned(1, [0, 0, 0], [0, 2], [[0, 1], NO_RUN])
+        f->row(0, compare, NO_RUN, null)
+        f->row(0, Op.Jump{ to: to(1) }, NO_RUN, null)
+        f->row(1, compare, [0, 1], null)
+        f->row(1, compare, [1, 1], null)
+        f->row(1, call_op(), NO_RUN, null)
+        f.m.insts[4].clobbers = f.m.env().call_clobbers
+        f->row(1, Op.Ret{ record: null }, [2, 1], null)
+        testing::expect(f.x->allocate(f.m, 0, Mode.Fast) == Outcome.Fast)
+        testing::expect(f.x.scan.count(EditKind.Reload) == 2)
+        testing::expect(f.x.scan.points[2].before.size == 1)
+        testing::expect(f.x.scan.points[4].after.size == 1)
+        testing::expect(f.x.check(f.m).error == null)
+    }
+}
+
+test "fast mode reads a value from the register it was computed in until a call takes it" {
+    let compare = Op.Compare{ cmp: Compare{ cond: Cond.Equal, imm: 7, .. } }
+    for isa in TEST_ISAS {
+        // x = call; compare x; jump next; next: return x
+        var f: Planned = isa.planned(1, [0, 0], [0, 3], [NO_RUN, NO_RUN])
+        f->row(0, call_op(), NO_RUN, 0)
+        f->row(0, compare, [0, 1], null)
+        f->row(0, Op.Jump{ to: to(1) }, NO_RUN, null)
+        f->row(1, Op.Ret{ record: null }, [1, 1], null)
+        testing::expect(f.x->allocate(f.m, 0, Mode.Fast) == Outcome.Fast)
+        testing::expect(f.x.scan.count(EditKind.Spill) == 1)
+        testing::expect(f.x.scan.count(EditKind.Reload) == 1)
+        testing::expect(f.x.scan.points[1].before.size == 0)
+        testing::expect(f.x.check(f.m).error == null)
+    }
+}
+
+test "values of other blocks give up their registers when a block reads more of them than there are" {
+    let compare = Op.Compare{ cmp: Compare{ cond: Cond.Equal, imm: 7, .. } }
+    let count: usize = 40
+    for isa in TEST_ISAS {
+        // next(v0..v39): reads them all in order, twice
+        var uses = List<u32>.new()
+        for k in 0..<(2 * count) {
+            uses->push(u32(k % count))
+        }
+        var f: Planned = isa.planned(count, uses, [0, 1], [NO_RUN, [0, u32(count)]])
+        f->row(0, compare, NO_RUN, null)
+        for k in 0..<(2 * count) {
+            f->row(1, compare, [u32(k), 1], null)
+        }
+        f->row(1, Op.Ret{ record: null }, NO_RUN, null)
+        testing::expect(f.x->allocate(f.m, 0, Mode.Fast) == Outcome.Fast)
+        let loads: usize = f.x.scan.count(EditKind.Reload)
+        testing::expect(loads >= count && loads < 2 * count)
+        // None of them is worth a register the prologue saves.
+        testing::expect((f.x.scan.written & f.m.env().preserved()) == 0)
+        testing::expect(f.x.check(f.m).error == null)
+    }
+}
+
+test "fast mode reads parameters from the registers they arrive in" {
+    let compare = Op.Compare{ cmp: Compare{ cond: Cond.Equal, imm: 7, .. } }
+    for isa in TEST_ISAS {
+        // entry(x, y): compare x; compare y; jump next; next: compare x, return y
+        let env: abi::RegEnv = isa.env_of()
+        var f: Planned = isa.planned(2, [0, 1, 0, 1], [0, 5], [NO_RUN, NO_RUN])
+        for k in 0..<2 {
+            f->row(0, Op.Parameter, NO_RUN, u32(k))
+            f.m.insts[k].dst = Operand{
+                value: ValueId{ index: u32(k) },
+                fixed: env.private.arg(abi::Class.Gpr, k),
+            }
+        }
+        f->row(0, compare, [0, 1], null)
+        f->row(0, compare, [1, 1], null)
+        f->row(0, Op.Jump{ to: to(1) }, NO_RUN, null)
+        f->row(1, compare, [2, 1], null)
+        f->row(1, Op.Ret{ record: null }, [3, 1], null)
+        testing::expect(f.x->allocate(f.m, 0, Mode.Fast) == Outcome.Fast)
+        for k in 0..<2 {
+            testing::expect(f.x.scan.uses[k] == env.private.arg(abi::Class.Gpr, k).n)
+        }
+        testing::expect(f.x.scan.count(EditKind.Move) == 0)
+        testing::expect(f.x.scan.count(EditKind.Reload) == 2)
+        testing::expect(f.x.check(f.m).error == null)
+    }
+}
+
+// SplitMix64.
+struct Dice {
+    state: u64,
+}
+
+fn (d: mut Dice)->below(end: usize) usize {
+    d.state = d.state +% 0x9e3779b97f4a7c15
+    var x: u64 = d.state
+    x = (x ^ (x >> 30)) *% 0xbf58476d1ce4e5b9
+    x = (x ^ (x >> 27)) *% 0x94d049bb133111eb
+    return usize((x ^ (x >> 31)) % u64(end))
+}
+
+// A random register of `set`, which has one.
+fn (d: mut Dice)->reg(set: u64) Preg {
+    let above: u64 = set & (u64.MAX << u64(d->below(64)))
+    if above == 0 {
+        return Preg.of(low_bit(set))
+    }
+    return Preg.of(low_bit(above))
+}
+
+// Append `op` to block `b`, reading `reads`; registers no two operands share.
+fn (m: mut Func)->random_row(d: mut Dice, b: u32, op: Op, reads: []u32, pin: bool, dst: ?u32) {
+    let env: abi::RegEnv = m.env()
+    let start = u32(m.operands.len())
+    var held: u64 = 0
+    for v in reads {
+        var operand = Operand{ value: ValueId{ index: v }, .. }
+        if pin && d->below(3) == 0 {
+            let r: Preg = d->reg(env.classes[usize(lane_float(m.types[usize(v)]))] & ~held)
+            held |= r.bit()
+            operand.fixed = r
+        }
+        m.operands->push(operand)
+    }
+    let def: ?Operand
+    if dst != null {
+        let fixed: ?Preg
+        if pin && d->below(3) == 0 {
+            fixed = d->reg(env.classes[usize(lane_float(m.types[usize(dst)]))])
+        } else {
+            fixed = null
+        }
+        def = Operand{ value: ValueId{ index: dst }, fixed: fixed }
+    } else {
+        def = null
+    }
+    var clobbers: u64 = 0
+    if pin {
+        let kind: usize = d->below(8)
+        if kind == 0 {
+            clobbers = env.call_clobbers
+        } else if kind < 3 {
+            clobbers = d->reg(env.classes[0]).bit() | d->reg(env.classes[1]).bit()
+        }
+    }
+    m.insts->push(
+        Inst{
+            block: to(b),
+            op: op,
+            src: Run<Operand>{ start: start, count: u32(reads.len()) },
+            dst: def,
+            clobbers: clobbers,
+        },
+    )
+}
+
+// A random body of up to ten blocks, laid out in any order after the entry, whose reads are
+// each of a value defined on every path to them.
+fn (d: mut Dice)->random_body(isa: Isa) Func {
+    var m = Func.new()
+    m.isa = isa
+    let n: usize = 1 + d->below(10)
+    var params = List<List<u32>>.new()
+    for b in 0..<n {
+        var own_params = List<u32>.new()
+        if b != 0 && d->below(2) == 0 {
+            for _ in 0..<(1 + d->below(4)) {
+                own_params->push(u32(m.types.len()))
+                m.types->push(core::WORD)
+            }
+        }
+        let start: u32
+        if own_params.len() == 0 {
+            start = 0
+        } else {
+            start = own_params[0]
+        }
+        m.params->push(core::Run<ValueId>{ start: start, count: u32(own_params.len()) })
+        params->push(own own_params)
+    }
+    // Each block's one or two successors; block `b + 1` always follows from an earlier one.
+    var next = List<[2]usize>.new()
+    for b in 0..<n {
+        next->push([b + 1, b + 1])
+    }
+    for b in 0..<n {
+        let other: usize = 1 + d->below(n)
+        if other < n && b + 1 < n && params[other].len() == 0 && params[b + 1].len() == 0 {
+            next[b][1] = other
+        } else if b + 1 == n && other < n && d->below(2) == 0 {
+            next[b] = [other, other]
+        }
+    }
+    // Dominators, as bit sets.
+    let every: u64 = (1 << u64(n)) - 1
+    var dom = List<u64>.filled(n, every)
+    dom[0] = 1
+    var changed = true
+    for changed {
+        changed = false
+        for b in 1..<n {
+            var set: u64 = every
+            for p in 0..<n {
+                if next[p][0] == b || next[p][1] == b {
+                    set &= dom[p]
+                }
+            }
+            set |= 1 << u64(b)
+            if set != dom[b] {
+                dom[b] = set
+                changed = true
+            }
+        }
+    }
+    // The values each block defines, before any row reads one.
+    var made = List<List<u32>>.new()
+    for b in 0..<n {
+        var values: List<u32> = params[b].clone()
+        for _ in 0..<d->below(12) {
+            values->push(u32(m.types.len()))
+            m->random_type(mut d)
+        }
+        made->push(own values)
+    }
+    var order = List<usize>.new()
+    for b in 0..<n {
+        order->push(b)
+    }
+    for k in 1..<n {
+        order->swap(k, k + d->below(n - k))
+    }
+    m.blocks->append(List<u32>.filled(n, 0))
+    for b in order {
+        m.blocks[b] = u32(m.insts.len())
+        var seen = List<u32>.new()
+        for a in 0..<n {
+            if a != b && (dom[b] & (1 << u64(a))) != 0 {
+                let values: []u32 = made[a]
+                seen->append(values)
+            }
+        }
+        let own_params: []u32 = params[b]
+        seen->append(own_params)
+        var k: usize = params[b].len()
+        for k < made[b].len() || d->below(3) != 0 {
+            var reads = List<u32>.new()
+            if seen.len() != 0 {
+                // A few values are read again and again.
+                let near: usize = 1 + d->below(seen.len())
+                for _ in 0..<d->below(5) {
+                    let v: u32 = seen[seen.len() - 1 - d->below(near)]
+                    if !contains(reads, v) || d->below(4) == 0 {
+                        reads->push(v)
+                    }
+                }
+            }
+            if k == made[b].len() || d->below(4) == 0 {
+                m->random_row(mut d, u32(b), Op.HashSeed, reads, true, null)
+                continue
+            }
+            let v: u32 = made[b][k]
+            k += 1
+            let word_value: bool = !lane_float(m.types[usize(v)])
+            let choice: usize = d->below(6)
+            if word_value && choice == 0 {
+                m->random_row(mut d, u32(b), Op.Imm{ bits: 7 }, [], false, v)
+            } else if word_value && choice == 1 {
+                m->random_row(mut d, u32(b), Op.Address{ slot: SlotId{ index: 0 } }, [], false, v)
+            } else if (
+                word_value
+                && choice == 2
+                && reads.len() >= 2
+                && !lane_float(m.types[usize(reads[0])])
+                && !lane_float(m.types[usize(reads[1])])
+            ) {
+                m->random_row(mut d, u32(b), Op.Alu{ kind: Alu.Add }, reads[0..<2], false, v)
+            } else {
+                m->random_row(mut d, u32(b), Op.HashSeed, reads, true, v)
+            }
+            seen->push(v)
+        }
+        let to0: usize = next[b][0]
+        let to1: usize = next[b][1]
+        if to0 >= n {
+            m->random_row(mut d, u32(b), Op.Ret{ record: null }, [], false, null)
+        } else if to0 != to1 {
+            let fork = Op.Branch{ yes: to(u32(to0)), no: to(u32(to1)), cmp: null }
+            m->random_row(mut d, u32(b), fork, [], false, null)
+        } else {
+            m->random_jump(mut d, u32(b), u32(to0), seen)
+        }
+    }
+    return m
+}
+
+fn (m: mut Func)->random_type(d: mut Dice) {
+    if d->below(4) == 0 {
+        m.types->push(Lane.F64)
+    } else {
+        m.types->push(core::WORD)
+    }
+}
+
+// End block `b` with a jump to `target`, passing a value for each parameter.
+fn (m: mut Func)->random_jump(d: mut Dice, b: u32, target: u32, seen: []u32) {
+    let run: core::Run<ValueId> = m.params[usize(target)]
+    var words = List<u32>.new()
+    for v in seen {
+        if !lane_float(m.types[usize(v)]) {
+            words->push(v)
+        }
+    }
+    if run.count != 0 && words.len() == 0 {
+        let v = u32(m.types.len())
+        m.types->push(core::WORD)
+        m->random_row(mut d, b, Op.Imm{ bits: 9 }, [], false, v)
+        words->push(v)
+    }
+    var passed = List<u32>.new()
+    for _ in 0..<run.count {
+        passed->push(words[d->below(words.len())])
+    }
+    m->random_row(mut d, b, Op.Jump{ to: to(target) }, passed, false, null)
+}
+
+test "a rotated loop's body loads what its header defines, laid out after it" {
+    let compare = Op.Compare{ cmp: Compare{ cond: Cond.Equal, imm: 7, .. } }
+    for isa in TEST_ISAS {
+        // entry: jump header; body: compare x, jump header; header: define x, compare x,
+        // branch to body or exit; exit: return
+        var f: Planned = isa.planned(1, [0, 0], [0, 3, 1, 6], [NO_RUN, NO_RUN, NO_RUN, NO_RUN])
+        f->row(0, Op.Jump{ to: to(1) }, NO_RUN, null)
+        f->row(2, compare, [0, 1], null)
+        f->row(2, Op.Jump{ to: to(1) }, NO_RUN, null)
+        f->row(1, Op.HashSeed, NO_RUN, 0)
+        f->row(1, compare, [1, 1], null)
+        f->row(1, Op.Branch{ yes: to(2), no: to(3), cmp: null }, NO_RUN, null)
+        f->row(3, Op.Ret{ record: null }, NO_RUN, null)
+        testing::expect(f.x->allocate(f.m, 0, Mode.Fast) == Outcome.Fast)
+        testing::expect(f.x.scan.points[1].before.size == 1)
+        testing::expect(f.x.check(f.m).error == null)
+    }
+}
+
+test "fast mode keeps every value of random bodies where it is read" {
+    for isa in TEST_ISAS {
+        var x = Allocator.new()
+        for seed in 0..<400 {
+            var d = Dice{ state: u64(seed) }
+            let m: Func = d->random_body(isa)
+            testing::expect(x->allocate(m, 0, Mode.Fast) == Outcome.Fast)
+            testing::expect(x.check(m).error == null)
+            // A release body past the liveness budget.
+            x.body = x.input->classify(m, m.env(), 0, Mode.Full)
+            testing::expect(x.scan->local(x.input, x.body, false, x.live, x.assigned))
+            testing::expect(x.check(m).error == null)
+        }
+    }
+}

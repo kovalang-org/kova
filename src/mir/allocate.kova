@@ -285,16 +285,25 @@ const EMPTY_POINT: Point = Point{ before: NO_SPAN, after: NO_SPAN, def: NO_PREG 
 
 // A value during the sweep: its defining block and instruction, its slot
 // once it has one, its register while it is in one, and whether other blocks
-// recompute it.
+// recompute it. `made`: the register its definition is fixed to (a parameter,
+// a call's result), else `NO_PREG`.
 struct Info {
     block: u32,
     at: u32,
     spill: u32,
     reg: u8,
     remat: bool,
+    made: u8,
 }
 
-const EMPTY_INFO: Info = Info{ block: NONE, at: 0, spill: NONE, reg: NO_PREG, remat: false }
+const EMPTY_INFO: Info = Info{
+    block: NONE,
+    at: 0,
+    spill: NONE,
+    reg: NO_PREG,
+    remat: false,
+    made: NO_PREG,
+}
 
 // The local pass's columns and the plan it writes: points by instruction,
 // operand registers by operand, spill slots' values by slot, parameter
@@ -359,19 +368,34 @@ fn (s: mut Scan)->add(kind: EditKind, a: u8, data: u32) {
     s.edits->push(Edit{ kind: kind, a: a, data: data })
 }
 
+// The edit that gives the active register `r` its value again.
+fn (z: BlockScan).refill(s: mut Scan, r: u8) Edit {
+    let v: u32 = z.owners[usize(r)]
+    let held: Info = s.info[usize(v)]
+    if !z.full && held.remat {
+        return Edit{ kind: EditKind.Remat, a: r, data: held.at }
+    }
+    return Edit{ kind: EditKind.Reload, a: r, data: s->spill(v) }
+}
+
+// Load what the registers hold on entry to a block (fast mode): the values
+// of other blocks and the block's own parameters.
+fn (z: BlockScan).enter(s: mut Scan) {
+    var held: u64 = z.active
+    for held != 0 {
+        let e: Edit = z.refill(mut s, low_bit(held))
+        s->add(e.kind, e.a, e.data)
+        held &= held - 1
+    }
+}
+
 fn (z: mut BlockScan)->cut(s: mut Scan, r: u8) bool {
     if z.full && (z.globals & reg_bit(r)) != 0 {
         return false
     }
-    let v: u32 = z.owners[usize(r)]
-    let held: Info = s.info[usize(v)]
-    if !z.full && held.remat {
-        z.restores[z.nr] = Edit{ kind: EditKind.Remat, a: r, data: held.at }
-    } else {
-        z.restores[z.nr] = Edit{ kind: EditKind.Reload, a: r, data: s->spill(v) }
-    }
+    z.restores[z.nr] = z.refill(mut s, r)
     z.nr += 1
-    s.info[usize(v)].reg = NO_PREG
+    s.info[usize(z.owners[usize(r)])].reg = NO_PREG
     z.active &= ~reg_bit(r)
     return true
 }
@@ -395,6 +419,20 @@ fn (z: BlockScan).preserved(s: Scan, bank: u64, exclude: u64) u8 {
 fn (z: mut BlockScan)->choose(s: mut Scan, bank: u64, exclude: u64) u8 {
     let allowed: u64 = z.pool & bank & ~exclude
     let free: u64 = allowed & ~z.active
+    if !z.full && (free & (z.clobbers | s.written)) == 0 {
+        // A load costs less than a register the prologue has to save, or
+        // than a value's first store.
+        var held: u64 = allowed & z.active & z.clobbers
+        for held != 0 {
+            let r: u8 = low_bit(held)
+            let i: Info = s.info[usize(z.owners[usize(r)])]
+            if i.spill != NONE || i.remat {
+                z->cut(mut s, r)
+                return r
+            }
+            held &= held - 1
+        }
+    }
     if free != 0 {
         if (free & ~z.avoid) != 0 {
             return prefer(free & ~z.avoid, z.clobbers)
@@ -416,6 +454,14 @@ fn (z: mut BlockScan)->bind(s: mut Scan, v: u32, r: u8) {
     s.info[usize(v)].reg = r
     z.active |= reg_bit(r)
     z.owners[usize(r)] = v
+}
+
+// Forget what the registers held at the start of the block after this one.
+fn (z: mut BlockScan)->leave(s: mut Scan) {
+    for z.active != 0 {
+        s.info[usize(z.owners[usize(low_bit(z.active))])].reg = NO_PREG
+        z.active &= z.active - 1
+    }
 }
 
 fn (z: mut BlockScan)->activate(s: mut Scan, a: Act) bool {
@@ -719,6 +765,7 @@ fn (s: mut Scan)->local(m: Input, b: Body, full: bool, l: Live, a: Assigned) boo
                 spill: NONE,
                 reg: NO_PREG,
                 remat: !full && (i.kind == ADDRESS || i.kind == IMM),
+                made: i.fixed,
             }
         }
     }
@@ -750,7 +797,8 @@ fn (s: mut Scan)->local(m: Input, b: Body, full: bool, l: Live, a: Assigned) boo
     for k in 0..<b.nb {
         let ps: Span = m.params[k]
         for v in usize(ps.start)..<usize(ps.end()) {
-            s.info[v] = Info{ block: u32(k), at: 0, spill: NONE, reg: NO_PREG, remat: false }
+            s.info[v] = EMPTY_INFO
+            s.info[v].block = u32(k)
         }
     }
     if full {
@@ -790,10 +838,17 @@ fn (s: mut Scan)->local(m: Input, b: Body, full: bool, l: Live, a: Assigned) boo
     var stop: usize = b.ni
     var first_edit: usize = 0
     var n: usize = b.ni
+    // Whether the row is its block's first.
+    var first = true
     for n != 0 {
         n -= 1
         let i: Row = m.rows[n]
-        if n + 1 == b.ni || m.rows[n + 1].block != i.block {
+        let last: bool = first
+        first = n == 0 || m.rows[n - 1].block != i.block
+        if last {
+            if !full {
+                z->leave(mut s)
+            }
             if z.without_globals(z.active) != 0 {
                 return false
             }
@@ -840,6 +895,9 @@ fn (s: mut Scan)->local(m: Input, b: Body, full: bool, l: Live, a: Assigned) boo
                     act += 1
                 }
                 let start: usize = s.edits.len()
+                if first && !full {
+                    z.enter(mut s)
+                }
                 z.restore(mut s)
                 s.points[n] = Point{
                     before: NO_SPAN,
@@ -852,6 +910,12 @@ fn (s: mut Scan)->local(m: Input, b: Body, full: bool, l: Live, a: Assigned) boo
             dst_home = NO_PREG
         }
         if dst_home != NO_PREG {
+            if !full && (z.active & reg_bit(dst_home)) != 0 {
+                // A rotated loop's body is laid out before the header that
+                // defines what it reads: the sweep still has reads to come,
+                // and none of them finds the value here.
+                s.info[dst].reg = NO_PREG
+            }
             z.active &= ~reg_bit(dst_home)
             z.globals &= ~reg_bit(dst_home)
         }
@@ -924,6 +988,9 @@ fn (s: mut Scan)->local(m: Input, b: Body, full: bool, l: Live, a: Assigned) boo
             dst_mask = 0
         }
         let before: usize = s.edits.len()
+        if first && !full {
+            z.enter(mut s)
+        }
         if saved != 0 {
             for x in a.saves[saves_here..<save] {
                 if x.store {
@@ -990,6 +1057,13 @@ fn (s: mut Scan)->local(m: Input, b: Body, full: bool, l: Live, a: Assigned) boo
             if r == NO_PREG && crossed {
                 r = z.preserved(s, bank, taken)
             }
+            if r == NO_PREG && !full && v.block == i.block && v.made != NO_PREG {
+                // Where it was made it needs no move, and no load after the
+                // definitions fixed to other registers.
+                if (z.pool & bank & ~taken & ~z.active & reg_bit(v.made)) != 0 {
+                    r = v.made
+                }
+            }
             if r == NO_PREG {
                 r = z->choose(mut s, bank, taken)
                 if r == NO_PREG {
@@ -1001,16 +1075,23 @@ fn (s: mut Scan)->local(m: Input, b: Body, full: bool, l: Live, a: Assigned) boo
             if dup == r {
                 continue
             }
+            // Fast mode loads here what it can't leave to an earlier row: the
+            // block has none, or no value lives in `r`.
+            let now: bool = !full && (first || (b.pool & bank & reg_bit(r)) == 0)
             if v_home != NO_PREG {
                 s->add(EditKind.Move, r, u32(v_home))
             } else if full && v.remat && v.block != i.block {
                 s->add(EditKind.Remat, r, l.def_at[usize(u.value)])
-            } else if !full && v.remat && v.block != i.block {
+            } else if now && v.remat && v.block != i.block {
                 s->add(EditKind.Remat, r, v.at)
-            } else if v.spill != NONE {
+            } else if v.spill != NONE && (full || now) {
                 s->add(EditKind.Reload, r, v.spill)
             } else {
                 if u.fixed != NO_PREG && z.without_globals(b.pool & bank & ~taken) == 0 {
+                    if !full && v.remat {
+                        s->add(EditKind.Remat, r, v.at)
+                        continue
+                    }
                     let slot: u32 = s->spill(u.value)
                     s->add(EditKind.Reload, r, slot)
                     continue
@@ -1031,6 +1112,9 @@ fn (s: mut Scan)->local(m: Input, b: Body, full: bool, l: Live, a: Assigned) boo
                         }
                     }
                 }
+                // Fast mode loads a value of another block, or one a later
+                // instruction cut, no sooner than its register is needed
+                // for something else: earlier uses in the block share it.
                 z->bind(mut s, u.value, h)
                 taken |= reg_bit(h)
                 if h != r {
@@ -1057,6 +1141,9 @@ fn (s: mut Scan)->local(m: Input, b: Body, full: bool, l: Live, a: Assigned) boo
             after: Span{ start: u32(after), size: u32(s.edits.len() - after) },
             def: def,
         }
+    }
+    if !full {
+        z->leave(mut s)
     }
     if z.without_globals(z.active) != 0 {
         return false
