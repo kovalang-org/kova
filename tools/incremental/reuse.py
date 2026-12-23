@@ -483,6 +483,22 @@ def refused():
     return Program('refused', files, [Edit('nothing, where errors were', files)])
 
 
+def unreached():
+    """An error that nothing reaches, which is only a warning, keeps the check from asking for a type left out after it."""
+    source = ('fn unused() i32 {\n    return "x"\n}\n\nfn number() i32 {\n    return 3\n}\n\n'
+              'pub fn later() i32 {\n    let x = number()\n    return x + 1\n}\n')
+    files = {'kova.toml': 'name = "unreached"\nversion = "0.1.0"\n', 'src/main.kova': source}
+    return Program('unreached', files, [Edit('the error goes', dict(files, **{'src/main.kova': source.replace('"x"', '1')}))])
+
+
+def sized():
+    """An error about a type that a body made, which no body reports."""
+    files = {'kova.toml': 'name = "sized"\nversion = "0.1.0"\n',
+             'src/main.kova': 'struct Big<T> {\n    a: [1125899906842624]T,\n}\n\n'
+             'fn main() {\n    let x = List<Big<u8>>.new()\n    if x.len() != 0 {\n        panic("full")\n    }\n}\n'}
+    return Program('sized', files, [Edit('nothing, where a type is too big', files)])
+
+
 def written(kova, **_):
     description = reuse_programs.described()
     for name, c, texts, changes in (('kit', False, text_edits(), described_edits()), ('kit with C', True, c_edits(), [])):
@@ -495,6 +511,8 @@ def written(kova, **_):
     yield passes()
     yield endless()
     yield refused()
+    yield unreached()
+    yield sized()
 
 
 def programs(kova, seed, n, only, **_):
