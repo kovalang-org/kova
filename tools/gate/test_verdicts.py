@@ -99,8 +99,10 @@ class Verdicts(unittest.TestCase):
         for listing in (rows[:1], rows[1:], rows * 2):
             self.assertTrue(verdicts.unit_selection(source, listing, files))
         target = source / files[1]
-        target.write_text('')
-        self.assertTrue(verdicts.unit_selection(source, rows[:1], files))
+        target.write_text('fn shared() {}\n')
+        self.assertEqual(verdicts.unit_selection(source, rows[:1], files), [])
+        self.assertTrue(verdicts.unit_selection(source, rows, files))
+        self.assertTrue(verdicts.unit_selection(source, rows[:1], files[1:]))
         target.write_text('test "same title" {}\ntest "" {}')
         self.assertTrue(verdicts.unit_selection(source, rows, files))
         target.write_text('test "same title" {}\n' * 2)

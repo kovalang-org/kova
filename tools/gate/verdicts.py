@@ -50,6 +50,7 @@ def unit_selection(source, rows, files):
     # shrink the suite. Read the originals, not the compiler's working copy.
     if not files or len(set(files)) != len(files):
         return ['empty or duplicate unit test selection']
+    tests = 0
     for relative in files:
         path = source / relative
         if not relative.endswith('.test.kova') or not path.is_file():
@@ -63,9 +64,12 @@ def unit_selection(source, rows, files):
                 declared.append(f'{relative}: {match[1]}')
         if len(set(declared)) != len(declared):
             return [f'duplicate test declaration in {relative}']
-        if errors := completed(f'tests in {relative}', declared, file_listing(rows, relative)):
+        listed = file_listing(rows, relative)
+        # A file can hold only what other tests use.
+        if (declared or listed) and (errors := completed(f'tests in {relative}', declared, listed)):
             return errors
-    return []
+        tests += len(declared)
+    return [] if tests else ['no test in the selected files']
 
 
 def package_results(rows, lines, *, selector=None):
