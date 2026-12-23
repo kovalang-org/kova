@@ -7,6 +7,9 @@ import kova_compiler::tables
 
 struct FingerprintWriter {
     h: store::Blake3,
+    // The header's directory. C spells a type with no name by its place, `(anonymous struct at
+    // <path>:<line>:<column>)`, and a copy of the package elsewhere declares the same types.
+    root: String,
     edges: List<u32> = List<u32>.new(),
 }
 
@@ -36,6 +39,24 @@ fn (w: mut FingerprintWriter)->text(bytes: []u8) {
     w.h->update(bytes)
 }
 
+// Of a type. Any other text is the program's own, as a string that names the directory.
+fn (w: mut FingerprintWriter)->spelling(bytes: []u8) {
+    let spelled: String = String.over(bytes)
+    if w.root.len() > 1 && spelled.contains(w.root) {
+        let anywhere: String = spelled.replace_all(w.root, "")
+        w->text(anywhere)
+        return
+    }
+    w->text(bytes)
+}
+
+fn (w: mut FingerprintWriter)->optional_spelling(t: c_table::Table, span: ?c_table::Span) {
+    w.h->update([fp_bit(span != null)])
+    if span != null {
+        w->spelling(t.bytes(span))
+    }
+}
+
 fn (w: mut FingerprintWriter)->optional_span(t: c_table::Table, span: ?c_table::Span) {
     w.h->update([fp_bit(span != null)])
     if span != null {
@@ -55,8 +76,8 @@ fn (w: mut FingerprintWriter)->signature(t: c_table::Table, slot: u32) {
     w->params(t, s.params, s.result, s.c_params, s.c_result)
     w->strings(t, s.names)
     w.h->update([fp_bit(s.variadic)])
-    w->text(t.bytes(s.spelling))
-    w->text(t.bytes(s.declarator))
+    w->spelling(t.bytes(s.spelling))
+    w->spelling(t.bytes(s.declarator))
     w.h->update([fp_bit(s.convention), fp_bit(s.primitive_abi)])
 }
 
@@ -73,7 +94,7 @@ fn (w: mut FingerprintWriter)->params(
     }
     w->c_type(t, result)
     w->strings(t, names)
-    w->text(t.bytes(spelling))
+    w->spelling(t.bytes(spelling))
 }
 
 fn (w: mut FingerprintWriter)->c_type(t: c_table::Table, id: c_table::TypeId) {
@@ -93,7 +114,7 @@ fn (w: mut FingerprintWriter)->c_type(t: c_table::Table, id: c_table::TypeId) {
             w.h->update([4])
             w->c_type(t, v.to)
             w.h->update([fp_bit(v.const_)])
-            w->text(t.bytes(v.to_c))
+            w->spelling(t.bytes(v.to_c))
         }
         c_table::Ctype.Record => {
             w.h->update([5])
@@ -110,7 +131,7 @@ fn (w: mut FingerprintWriter)->c_type(t: c_table::Table, id: c_table::TypeId) {
         }
         c_table::Ctype.Unsupported => {
             w.h->update([8])
-            w->text(t.bytes(v.spelling))
+            w->spelling(t.bytes(v.spelling))
         }
     }
 }
@@ -119,7 +140,7 @@ fn (w: mut FingerprintWriter)->function(t: c_table::Table, f: c_table::Function)
     w->params(t, f.params, f.result, f.c_params, f.c_result)
     w.h->update([fp_bit(f.variadic), fp_bit(f.old_style), fp_bit(f.defined)])
     w->text(t.bytes(f.symbol))
-    w->text(t.bytes(f.c_type))
+    w->spelling(t.bytes(f.c_type))
     w->signature(t, f.signature)
 }
 
@@ -140,14 +161,14 @@ fn (w: mut FingerprintWriter)->record(t: c_table::Table, r: c_table::Record) {
         w->number(f.size)
         w->number(f.alignment)
         w.h->update([fp_bit(f.volatile_)])
-        w->text(t.bytes(f.c_type))
+        w->spelling(t.bytes(f.c_type))
         w->optional_span(t, f.plain)
     }
-    w->optional_span(t, r.c_type)
+    w->optional_spelling(t, r.c_type)
 }
 
 fn header_fingerprint(t: c_table::Table) [16]u8 {
-    var w = FingerprintWriter{ h: store::Blake3.new(), .. }
+    var w = FingerprintWriter{ h: store::Blake3.new(), root: t.directory().clone(), .. }
     w->integer(u64(t.functions().len()), 0)
     for row in t.functions() {
         w->text(t.bytes(row.name))
@@ -157,7 +178,7 @@ fn header_fingerprint(t: c_table::Table) [16]u8 {
     for row in t.typedefs() {
         w->text(t.bytes(row.name))
         w->c_type(t, row.value.type_)
-        w->text(t.bytes(row.value.c_type))
+        w->spelling(t.bytes(row.value.c_type))
     }
     w->integer(u64(t.records().len()), 0)
     for row in t.records() {
@@ -192,7 +213,7 @@ fn header_fingerprint(t: c_table::Table) [16]u8 {
             c_table::ConstantKind.Define => w.h->update([1])
         }
         w->c_type(t, row.value.type_)
-        w->text(t.bytes(row.value.c_type))
+        w->spelling(t.bytes(row.value.c_type))
     }
     w->integer(u64(t.macros().len()), 0)
     for row in t.macros() {
@@ -200,13 +221,13 @@ fn header_fingerprint(t: c_table::Table) [16]u8 {
         w.h->update([fp_bit(row.value.function_like)])
         w->strings(t, row.value.params)
         w->optional_span(t, row.value.why)
-        w->optional_span(t, row.value.c_type)
+        w->optional_spelling(t, row.value.c_type)
         w->strings(t, row.value.path)
     }
     w->integer(u64(t.globals().len()), 0)
     for row in t.globals() {
         w->text(t.bytes(row.name))
-        w->text(t.bytes(row.value.c_type))
+        w->spelling(t.bytes(row.value.c_type))
         w->optional_span(t, row.value.fixed)
         w->optional_span(t, row.value.symbol)
     }
