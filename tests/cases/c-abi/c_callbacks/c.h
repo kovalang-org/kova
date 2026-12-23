@@ -37,3 +37,11 @@ typedef struct { int calls; void *ctx; } tally;
 typedef struct { int64_t calls, first, last, sum; } wide_tally;
 tally each_tally(const int *xs, size_t n, visit_fn visit, void *ctx);
 wide_tally sum_of(int64_t (*step)(int64_t), int64_t (*last)(int64_t), int64_t n);
+
+// A callback whose context C types.
+struct counter {
+    int (*on_count)(int *seen, int code);
+};
+static inline int count_once(const struct counter *c, int *seen, int code) {
+    return c->on_count(seen, code);
+}
