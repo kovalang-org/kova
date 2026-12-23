@@ -21,19 +21,14 @@ fn (c: Rules).signature_callee(sig: RulesSignature) ?tables::Callee in c {
     match sig {
         RulesSignature.Current => {
             let slot: u32 = c.input.fact_key.ordinal
-            return c.input.sigs[usize(slot - c.input.written.start)].callee
+            return c.input.types.loaded_declaration(slot).callee
         }
         RulesSignature.ProjectedFunction => return c.rows.function_signatures[usize(sig.projection)]
-        RulesSignature.Candidate => return c.input.methods.candidates.get(sig.slot)
+        RulesSignature.Candidate => return c.input.types.candidate(sig.slot)
         RulesSignature.Named => return c.input.callees.get(String.over(c.out.text(sig.name)))
-        RulesSignature.Attached => return c.input.attached[usize(sig.slot)]
-        RulesSignature.Installed => {
-            if c.input.installed_callees.contains(sig.slot) {
-                return c.input.installed_callees.get(sig.slot)
-            }
-            return c.input.qualified.get(u64(sig.slot))
-        }
-        RulesSignature.Qualified => return c.input.qualified_callee(sig.key)
+        RulesSignature.Attached => return c.input.types.attached()[usize(sig.slot)]
+        RulesSignature.Installed => return c.input.types.bound_callee(u64(sig.slot))
+        RulesSignature.Qualified => return c.input.types.qualified_callee(sig.key)
         _ => return null
     }
 }
@@ -88,8 +83,10 @@ fn (c: mut Rules)->project_signature(sig: RulesSignature) !tables::BodyError {
         callee.type_params = List<checked::Type>.from(callee.type_params[owner_count..])
     }
     let prefix: ?tables::Prefix = c.input.types.installed()
-    callee.image_access = prefix != null && !prefix.from_source() && slot < c.input.written.start
-    c.input->cache_qualified(u64(slot), own callee)
+    callee.image_access = (
+        prefix != null && !prefix.from_source() && slot < c.input.types.first_signature()
+    )
+    c.input.types->bind_callee(u64(slot), own callee)
 }
 
 // A function value has no declaration row: its formals come from the function
@@ -144,10 +141,12 @@ fn (c: mut Rules)->signature_result(sig: RulesSignature) RulesResultType!tables:
                     // Admission also rejects slice results without a view.
                     // Anonymous functions have no declaration row of their own.
                     let slot: u32 = c.input.fact_key.ordinal
-                    if !c.ctx.anon && slot >= c.input.written.start && slot < c.input.written.end {
-                        result.view_error = (
-                            c.input.sigs[usize(slot - c.input.written.start)].view_error
-                        )
+                    if (
+                        !c.ctx.anon
+                        && slot >= c.input.types.first_signature()
+                        && slot < c.input.types.written_signatures().end
+                    ) {
+                        result.view_error = c.input.types.loaded_declaration(slot).view_error
                     }
                 }
                 _ => {}
@@ -261,29 +260,27 @@ struct RulesSigRun {
 fn (input: BodyInput).all_signatures(prefix: ?tables::Prefix) RulesSigRun!tables::BodyError {
     if prefix != null {
         var run = RulesSigRun{ start: 0, .. }
-        for i in 0..<input.written.start {
+        for i in 0..<input.types.first_signature() {
             run.rows->push(try prefix.frozen_signature(i))
         }
         return run
     }
-    return RulesSigRun{ start: input.written.start, rows: input.sigs.clone() }
+    return RulesSigRun{
+        start: input.types.first_signature(),
+        rows: input.types.package_signatures().clone(),
+    }
 }
 
 fn (c: Rules).sig_count() u32 {
-    return u32(c.input.sigs.len()) + c.input.written.start
+    return c.input.types.signatures_end()
 }
 
 fn (c: Rules).sig_scan_end() u32!tables::BodyError {
     return c.sig_count()
 }
 
-// Local rows already live in a contiguous run. Borrow them for the scan.
-fn (input: BodyInput).local_signature_rows() []tables::SignatureRow in input {
-    return input.sigs
-}
-
 fn (c: Rules).local_sigs() []tables::SignatureRow!tables::BodyError in c {
-    return c.input.local_signature_rows()
+    return c.input.types.package_signatures()
 }
 
 pub fn (c: Rules).sig_runs() [2]RulesSigRun!tables::BodyError {
@@ -299,7 +296,7 @@ pub fn (c: Rules).sig_runs() [2]RulesSigRun!tables::BodyError {
 
 // Unbound signature key for a slot in the installed or local run.
 fn (c: Rules).signature_scan_key(slot: u32) RulesSignature {
-    if slot < c.input.written.start {
+    if slot < c.input.types.first_signature() {
         return RulesSignature.Installed{ slot: slot }
     }
     return RulesSignature.Qualified{ key: u64(slot) }
@@ -311,17 +308,17 @@ fn (c: mut Rules)->signature_at(func: u32) RulesSignature!tables::BodyError {
 
 // Bind a slot to a callable when the declaration is already read.
 fn (c: mut Rules)->signature_key(func: u32) RulesSignature!tables::BodyError {
-    if func < c.input.written.start {
+    if func < c.input.types.first_signature() {
         let sig = RulesSignature.Installed{ slot: func }
         try c->project_signature(sig)
         return sig
     }
-    if c.input.methods.indexed {
+    if c.input.types.methods_indexed() {
         let name: ?String = c.input.named_by_slot.get(func)
         if name != null {
             return RulesSignature.Named{ name: c.out->intern(name) }
         }
-        let attached: ?u32 = c.input.methods.attached_by_slot.get(func)
+        let attached: ?u32 = c.input.types.attached_place(func)
         if attached != null {
             return RulesSignature.Attached{ slot: attached }
         }
@@ -332,13 +329,13 @@ fn (c: mut Rules)->signature_key(func: u32) RulesSignature!tables::BodyError {
                 return RulesSignature.Named{ name: c.out->intern(entry.key) }
             }
         }
-        for i, callee in c.input.attached {
+        for i, callee in c.input.types.attached() {
             if callee.slot == func {
                 return RulesSignature.Attached{ slot: u32(i) }
             }
         }
     }
-    if c.input.qualified_callee(u64(func)) != null {
+    if c.input.types.qualified_callee(u64(func)) != null {
         return RulesSignature.Qualified{ key: u64(func) }
     }
     if !c.input.fact_key.test_ && func == c.input.fact_key.ordinal {
@@ -346,14 +343,13 @@ fn (c: mut Rules)->signature_key(func: u32) RulesSignature!tables::BodyError {
     }
     // File call indexes omit declarations not callable by name in this
     // file, including the interface's flattened dispatch slots.
-    let local: usize = usize(func - c.input.written.start)
-    if local < c.input.sigs.len() && c.input.sigs[local].callee.slot == func {
-        let decl: tables::SignatureRow = c.input.sigs[local]
+    let decl: ?tables::SignatureRow = c.input.types.package_signature(func)
+    if decl != null && decl.callee.slot == func {
         if decl.misdeclared || decl.shape_error || decl.view_error {
             return c->unhandled("tables:Table.sigAt")
         }
         let callee: tables::Callee = decl.callee.clone()
-        c.input->cache_qualified(u64(func), own callee)
+        c.input.types->bind_callee(u64(func), own callee)
         return RulesSignature.Qualified{ key: u64(func) }
     }
     return c->unhandled("tables:Table.sigAt")
@@ -371,8 +367,8 @@ fn (c: Rules).source_file(origin: tables::SourceRef) String!tables::BodyError {
 // A dispatch slot for a std interface can be generated in the package.
 // Signature.name in the local suffix or the installed prefix.
 fn (c: mut Rules)->signature_std_name(slot: u32) String!tables::BodyError {
-    if slot >= c.input.written.start {
-        return c.input.sigs[usize(slot - c.input.written.start)].name.clone()
+    if slot >= c.input.types.first_signature() {
+        return c.input.types.loaded_declaration(slot).name.clone()
     }
     let prefix: ?tables::Prefix = c.input.types.installed()
     if prefix == null {
@@ -477,16 +473,16 @@ pub fn (c: mut Rules)->find_builtin(t: checked::Type, name: String) ?u32!tables:
     for i in 0..<count {
         let slot: u32 = (try c->indexes()).builtins[i]
         let key: ?tables::BuiltinKey
-        if c.builtin_indexes != null || slot >= c.input.written.start {
+        if c.builtin_indexes != null || slot >= c.input.types.first_signature() {
             key = null
         } else {
             key = try c.input.types->builtin_key(i)
         }
         if key == null {
             // Source, overrides and any suffix after a local slot are body-local.
-            let row: tables::SignatureRow = try c.input->declaration_at(slot)
+            let row: tables::SignatureRow = try c.input.types->declaration_at(slot)
             if row.builtin() == t {
-                if c.input.loaded_declaration(slot).callee.short == name {
+                if c.input.types.loaded_declaration(slot).callee.short == name {
                     return slot
                 }
             }
@@ -521,16 +517,13 @@ fn (c: mut Rules)->std_type(name: String) ?u32!tables::BodyError {
 
 fn (c: mut Rules)->find_attached(s: u32, name: String) ?u32!tables::BodyError {
     let decl: u32 = (try c->table_type_at(s)).decl(s)
-    if c.input.methods.indexed {
-        let bucket: ?usize = c.input.methods.owners.get(decl)
-        if bucket != null {
-            let local: ?u32 = c.input.methods.by_owner[bucket].names.get(name)
-            if local != null {
-                return local
-            }
+    if c.input.types.methods_indexed() {
+        let local: ?u32 = c.input.types.method(decl, name)
+        if local != null {
+            return local
         }
     } else {
-        for sig in c.input.sigs {
+        for sig in c.input.types.package_signatures() {
             let f: tables::Callee = sig.callee
             if f.twin || f.kind == tables::SignatureKind.Required || f.short != name {
                 continue
@@ -594,7 +587,7 @@ fn (c: mut Rules)->signature_slot(sig: RulesSignature) u32!tables::BodyError {
 // Read by key without projecting the callable.
 fn (c: mut Rules)->signature_row(sig: RulesSignature) tables::SignatureRow!tables::BodyError in c {
     let slot: u32 = try c->signature_slot(sig)
-    return try c.input->declaration_at(slot)
+    return try c.input.types->declaration_at(slot)
 }
 
 // Unbound declaration row for a signature key.
@@ -602,32 +595,7 @@ fn (c: mut Rules)->signature_declaration(
     sig: RulesSignature,
 ) tables::SignatureRow!tables::BodyError in c {
     let slot: u32 = try c->signature_slot(sig)
-    return try c.input->declaration_at(slot)
-}
-
-fn (input: mut BodyInput)->declaration_at(
-    slot: u32,
-) tables::SignatureRow!tables::BodyError in input {
-    if slot >= input.written.start {
-        let row: ?tables::SignatureRow = input.written_signature(slot)
-        if row == null {
-            return tables::BodyError.PrefixDamage
-        }
-        return row
-    }
-    return try input.types->installed_signature(slot)
-}
-
-// Reborrow a previously validated slot after mutation, without recording another read.
-fn (input: BodyInput).loaded_declaration(slot: u32) tables::SignatureRow in input {
-    if slot >= input.written.start {
-        return input.sigs[usize(slot - input.written.start)]
-    }
-    let row: ?tables::SignatureRow = input.types.kept_signature(slot)
-    if row == null {
-        panic("lost signature")
-    }
-    return row
+    return try c.input.types->declaration_at(slot)
 }
 
 fn (c: mut Rules)->iface_reaches(k: u32, to: u32) bool!tables::BodyError {
@@ -690,7 +658,7 @@ fn (c: mut Rules)->required_slot(
         }
         return header
     }
-    return tables::source_required_slot(c.input.sigs, iface, name)
+    return tables::source_required_slot(c.input.types.package_signatures(), iface, name)
 }
 
 fn count_interface_methods(slots: []tables::RulesDispatchSlot) usize {
@@ -723,7 +691,7 @@ fn (c: mut Rules)->dispatch_slots(iface: u32) List<tables::RulesDispatchSlot>!ta
     }
     var slots = List<tables::RulesDispatchSlot>.new()
     let every: bool = info.name == "std::Format" && c.input.types.is_std(info.src)
-    for decl in c.input.sigs {
+    for decl in c.input.types.package_signatures() {
         if decl.callee.owner == iface && decl.callee.kind == tables::SignatureKind.Dispatch {
             // Package signatures use an absent declaring position for implicit format.
             let automatic: bool = (

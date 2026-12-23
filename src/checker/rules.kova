@@ -97,14 +97,13 @@ pub fn (c: mut Rules)->named(sig: RulesSignature) String!tables::BodyError {
         _ => {}
     }
     let slot: u32 = try c->signature_slot(sig)
-    if slot < c.input.written.start {
+    if slot < c.input.types.first_signature() {
         return try c->signature_std_name(slot)
     }
-    let k = usize(slot - c.input.written.start)
-    if k >= c.input.sigs.len() {
+    let row: ?tables::SignatureRow = c.input.types.package_signature(slot)
+    if row == null {
         return c->missing_callee(sig)
     }
-    let row: tables::SignatureRow = c.input.sigs[k]
     let short: String = row.callee.short
     let owner: ?u32 = row.callee.owner
     if row.callee.kind != tables::SignatureKind.Declared && owner != null {
@@ -116,7 +115,7 @@ pub fn (c: mut Rules)->named(sig: RulesSignature) String!tables::BodyError {
             let op: ?ast::Operator = row.operator
             if op != null {
                 // An operator's label is made in the declaring file, not the caller.
-                return try c->operator_name(usize(source.index), op, k)
+                return try c->operator_name(usize(source.index), op, slot)
             }
             let decl: diag::Source = c.declaration_source(usize(source.index))
             let receiver: ?String = row.owner_text
@@ -139,13 +138,13 @@ pub fn (c: mut Rules)->named(sig: RulesSignature) String!tables::BodyError {
 fn (c: mut Rules)->operator_name(
     file: usize,
     op: ast::Operator,
-    k: usize,
+    slot: u32,
 ) String!tables::BodyError {
     if file == c.rows.defaults.active {
-        return try c->operator_name_scoped(op, k)
+        return try c->operator_name_scoped(op, slot)
     }
     c.input.files->exchange_source(file, mut c.src)
-    let result: String!tables::BodyError = c->operator_name_scoped(op, k)
+    let result: String!tables::BodyError = c->operator_name_scoped(op, slot)
     c.input.files->exchange_source(file, mut c.src)
     if result.error != null {
         return result.error
@@ -153,8 +152,10 @@ fn (c: mut Rules)->operator_name(
     return result
 }
 
-fn (c: mut Rules)->operator_name_scoped(op: ast::Operator, k: usize) String!tables::BodyError {
-    let params: List<tables::ParamType> = c.input.sigs[k].callee.types.params.clone()
+fn (c: mut Rules)->operator_name_scoped(op: ast::Operator, slot: u32) String!tables::BodyError {
+    let params: List<tables::ParamType> = c.input.types.loaded_declaration(
+        slot,
+    ).callee.types.params.clone()
     let left: String = try c->type_text(params[0].type)
     let name: String
     if params.len() == 1 {
@@ -180,11 +181,8 @@ pub fn (c: Rules).loc(at: u32) checked::Loc {
     var location: checked::Loc = source_loc(c.src, c.file_name, at)
     if location.in_std && !c.ctx.anon && !c.input.fact_key.test_ {
         let slot: u32 = c.input.fact_key.ordinal
-        if (
-            slot >= c.input.written.start
-            && usize(slot - c.input.written.start) < c.input.sigs.len()
-            && c.input.sigs[usize(slot - c.input.written.start)].operator != null
-        ) {
+        let row: ?tables::SignatureRow = c.input.types.package_signature(slot)
+        if row != null && row.operator != null {
             location.in_std = false
         }
     }
@@ -384,10 +382,10 @@ fn (c: mut Rules)->unused_for_lack(bodies: []RulesWarned) !tables::BodyError {
     if !any {
         return
     }
-    let first: u32 = c.input.written.start
+    let first: u32 = c.input.types.first_signature()
     var lacks = List<u64>.new()
     var callers = List<?usize>.new()
-    for _ in c.input.sigs {
+    for _ in c.input.types.package_signatures() {
         lacks->push(0)
         callers->push(null)
     }
@@ -412,8 +410,10 @@ fn (c: mut Rules)->unused_for_lack(bodies: []RulesWarned) !tables::BodyError {
                 if j >= first {
                     more = lacks[usize(j - first)] & ~lacks[i]
                 }
-                for k in 0..<c.input.sigs[i].callee.types.params.len() {
-                    let t: checked::Type = c.input.sigs[i].callee.types.params[k].type
+                for k in 0..<c.input.types.package_signatures()[i].callee.types.params.len() {
+                    let t: checked::Type = (
+                        c.input.types.package_signatures()[i].callee.types.params[k].type
+                    )
                     let cap: ?tables::RulesCapability = try c->types_capability(t)
                     if cap != null {
                         match cap {

@@ -143,8 +143,6 @@ fn pass_one(
     }
     let input: mut BodyInput = mut table.input
     input.export_facts = request.export_facts
-    input.value_fns = own signatures.value_fns
-    input.attached = own signatures.attached
     input.rejected = own signatures.rejected
     input.record_sources = own record_sources
     input.modules = own declared.modules
@@ -157,7 +155,13 @@ fn pass_one(
     if request.verify_ownership {
         input.facts_census = OwnershipCensus{ .. }
     }
-    try input->index_signatures(first_slot, functions.jobs, units, interfaces)
+    try input->index_signatures(
+        first_slot,
+        functions.jobs,
+        units,
+        interfaces,
+        own signatures.attached,
+    )
     var files: List<tables::FileScope> = own declared.files
     var arguments: List<Rules> = own declared.arguments
     table.hashing = try index_package_methods(
@@ -233,9 +237,9 @@ fn index_package_methods(
     var rules: Rules = workspace.borrow_rules(mut method_out, mut input, mut diags)
     var hashing: ?checked::Hashing = null
     if producing {
-        for k, sig in rules.input.sigs {
-            if sig.builtin() != null {
-                rules.input.types->add_builtin_slot(u32(k))
+        for slot in 0..<rules.input.types.signatures_end() {
+            if rules.input.types.loaded_declaration(slot).builtin() != null {
+                rules.input.types->add_builtin_slot(slot)
             }
         }
         let conformance: !tables::BodyError = rules->builtin_conformance(units, mut interfaces)
@@ -254,7 +258,7 @@ fn index_package_methods(
             if slot == null {
                 break
             }
-            let sig: tables::SignatureRow = rules.input.sigs[usize(slot)]
+            let sig: tables::SignatureRow = rules.input.types.loaded_declaration(slot)
             let file: u32
             match sig.callee.access.src {
                 tables::SourceRef.File => file = sig.callee.access.src.index
@@ -392,7 +396,7 @@ pub fn check_package(
     }
     let files: List<tables::FileScope> = own declared.files
     var arguments: List<Rules> = own declared.arguments
-    let first_slot: u32 = declared.input.written.start
+    let first_slot: u32 = declared.input.types.first_signature()
     image.prefix = first_slot
     let functions: PackageFunctions = own declared.functions
     let interfaces: tables::CheckedInterfaces = own declared.interfaces
@@ -466,7 +470,7 @@ pub fn check_package(
     var unit: ?usize = null
     var bindings = FunctionScopes{ .. }
     var mono = CheckMono{
-        walk: WitnessReplay.new(first_slot, input.sigs.len()),
+        walk: WitnessReplay.new(first_slot, input.types.package_signatures().len()),
         every: release,
         ..
     }
@@ -1065,11 +1069,10 @@ pub fn check_package(
     }
     if image.keep {
         var env = BodyInput.new(tables::TypeStore.new(null))
-        env.written = input.written
+        env.types->share_signatures(input.types, image.pack_hints != null)
         if image.pack_hints != null {
             // Private heap and reader checks normally read these through
             // the installed library. Here their declarations are local.
-            env.sigs = input.sigs.clone()
             env.types->share_homes(input.types)
         }
         env.files = own input.files
@@ -1080,7 +1083,6 @@ pub fn check_package(
     let image_gap: ?tables::CheckGap = image->publish_types(
         mut mono.walk,
         mut input.types,
-        input.sigs,
         units,
         input.packages,
         mut templates,
@@ -1099,8 +1101,12 @@ pub fn check_package(
         }
     }
     // Include types made by specialization, not just written declarations.
-    if input.nominal.start < input.types.len() {
-        var sizes = Sizes{ layouts: input.types.layouts(), declared: input.nominal, .. }
+    if input.types.declared_types().start < input.types.len() {
+        var sizes = Sizes{
+            layouts: input.types.layouts(),
+            declared: input.types.declared_types(),
+            ..
+        }
         var size_input = BodyInput.new(mem::replace(mut input.types, tables::TypeStore.new(null)))
         var size_out = checked::Bodies.new()
         var reader: Rules = workspace.borrow_rules(mut size_out, mut size_input, mut diags)

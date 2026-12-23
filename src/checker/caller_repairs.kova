@@ -649,9 +649,9 @@ fn (b: BodyInput).current_source() diag::Source in b {
 }
 
 // The declaration's name as this file reads it.
-fn (b: BodyInput).caller_name(local: usize) String {
+fn (b: BodyInput).caller_name(slot: u32) String {
     let src: diag::Source = b.current_source()
-    let row: tables::SignatureRow = b.sigs[local]
+    let row: tables::SignatureRow = b.types.loaded_declaration(slot)
     let short: String = row.callee.short
     let owner: ?u32 = row.callee.owner
     if row.callee.kind != tables::SignatureKind.Declared && owner != null {
@@ -688,8 +688,8 @@ fn (b: BodyInput).caller_name(local: usize) String {
 }
 
 fn (b: BodyInput).shares_method_name(sig: tables::Callee) bool!tables::RowError {
-    for slot in 0..<(b.written.start + u32(b.sigs.len())) {
-        let row: tables::SignatureRow = try b.sig_at(slot)
+    for slot in 0..<b.types.signatures_end() {
+        let row: tables::SignatureRow = try b.types.signature_at(slot)
         let other: tables::Callee = row.callee
         if other.slot != sig.slot && other.on_value && other.short == sig.short {
             return true
@@ -845,12 +845,11 @@ fn (b: mut BodyInput)->pass_at_calls(
         _ => panic("invalid capability word")
     }
     var up = RepairChain{ cap: cap, .. }
-    let local = usize(slot - b.written.start)
     up.callees->push(
-        RepairCallee{ sig: local, decl: decl.clone(), cap: name != null, fails: fails, .. },
+        RepairCallee{ sig: slot, decl: decl.clone(), cap: name != null, fails: fails, .. },
     )
     up.index->put(u64(slot), 0)
-    up.turns->push(RepairTurn{ sig: local, callee: 0, arg: name.clone(), passes: true, .. })
+    up.turns->push(RepairTurn{ sig: slot, callee: 0, arg: name.clone(), passes: true, .. })
     up.queue->push(0)
     var k: usize = 0
     for k < up.queue.len() {
@@ -861,7 +860,7 @@ fn (b: mut BodyInput)->pass_at_calls(
     return b.chain_passed(mut up)
 }
 
-// Signature indices are local to input.sigs. The ordered turns are indexed by
+// A signature is named by its slot. The ordered turns are indexed by
 // global signature slot or, for a test, its file and declaration indices.
 struct RepairChain {
     cap: tables::RulesCapability,
@@ -879,7 +878,7 @@ struct RepairChain {
 }
 
 struct RepairCallee {
-    sig: usize,
+    sig: u32,
     decl: ast::FnHeader,
     cap: bool = false,
     fails: bool = false,
@@ -889,7 +888,7 @@ struct RepairCallee {
 struct RepairTurn {
     file: usize = 0,
     test_decl: ?usize = null,
-    sig: ?usize = null,
+    sig: ?u32 = null,
     decl: ?ast::FnHeader = null,
     callee: ?usize = null,
     arg: ?String = null,
@@ -906,19 +905,19 @@ enum RepairNeed implements std::Equality {
 }
 
 fn (b: mut BodyInput)->chain_visit(up: mut RepairChain, i: usize) !tables::RowError {
-    let local: usize = up.callees[i].sig
+    let slot: u32 = up.callees[i].sig
     if up.callees[i].calls == null {
-        let on_value: bool = b.sigs[local].callee.on_value
+        let on_value: bool = b.types.loaded_declaration(slot).callee.on_value
         if on_value && up.callees[i].decl.value == null {
             up.unsure = true
         }
         if on_value {
             // Without the receiver's type, a name that two types share proves nothing.
-            if try b.shares_method_name(b.sigs[local].callee) {
+            if try b.shares_method_name(b.types.loaded_declaration(slot).callee) {
                 up.unsure = true
             }
         }
-        let sig: tables::Callee = b.sigs[local].callee.clone()
+        let sig: tables::Callee = b.types.loaded_declaration(slot).callee.clone()
         let src: tables::SourceRef = sig.access.src
         let file: usize
         match src {
@@ -962,7 +961,7 @@ fn (b: mut BodyInput)->chain_visit(up: mut RepairChain, i: usize) !tables::RowEr
         }
         let call: CallerCall = current.calls[j]
         if call.anon {
-            let short: String = b.sigs[local].callee.short
+            let short: String = b.types.loaded_declaration(slot).callee.short
             if needs_cap {
                 let param: String = up.cap.param()
                 up->chain_block(
@@ -1016,11 +1015,11 @@ fn (b: mut BodyInput)->chain_cant(
             )
         }
         ast::Decl.Func => {
-            let local: ?usize = b.chain_sig_of(call)
-            if local == null {
+            let slot: ?u32 = b.chain_sig_of(call)
+            if slot == null {
                 return
             }
-            let s: tables::SignatureRow = b.sigs[local]
+            let s: tables::SignatureRow = b.types.loaded_declaration(slot)
             let caller: ast::Decl = b.files.declaration(call.file, call.decl)
             let f: ast::Fn
             match caller {
@@ -1037,13 +1036,13 @@ fn (b: mut BodyInput)->chain_cant(
             } else if (
                 what == RepairNeed.Cap
                 && up.cap == tables::RulesCapability.Io
-                && try b->chain_capability_of(local, tables::RulesCapability.Cpu)
+                && try b->chain_capability_of(slot, tables::RulesCapability.Cpu)
             ) {
                 why = ": a function that takes `cpu` has no I/O authority"
             } else {
                 why = ""
             }
-            let name: String = b.caller_name(local)
+            let name: String = b.caller_name(slot)
             up->chain_block("`${name}` can't ${needs}${why}")
         }
         _ => panic("call outside a body")
@@ -1057,11 +1056,11 @@ fn (up: mut RepairChain)->chain_block(why: own String) {
 }
 
 fn (b: mut BodyInput)->chain_capability_of(
-    idx: usize,
+    slot: u32,
     cap: tables::RulesCapability,
 ) bool!tables::RowError {
-    for i in 0..<b.sigs[idx].callee.types.params.len() {
-        let ty: checked::Type = b.sigs[idx].callee.types.params[i].type
+    for i in 0..<b.types.loaded_declaration(slot).callee.types.params.len() {
+        let ty: checked::Type = b.types.loaded_declaration(slot).callee.types.params[i].type
         if try b->held_capability(ty) == cap {
             return true
         }
@@ -1069,7 +1068,7 @@ fn (b: mut BodyInput)->chain_capability_of(
     return false
 }
 
-fn (b: BodyInput).chain_sig_of(call: CallerCall) ?usize {
+fn (b: BodyInput).chain_sig_of(call: CallerCall) ?u32 {
     let d: ast::Decl = b.files.declaration(call.file, call.decl)
     let start: u32
     match d {
@@ -1077,28 +1076,28 @@ fn (b: BodyInput).chain_sig_of(call: CallerCall) ?usize {
         _ => panic("test has no signature")
     }
     let src = tables::SourceRef.File{ index: u32(call.file) }
-    for i, s in b.sigs {
+    for i, s in b.types.package_signatures() {
         if s.callee.access.src == src && s.name_start == start {
-            return i
+            return b.types.first_signature() + u32(i)
         }
     }
     return null
 }
 
 fn (b: BodyInput).chain_turn_of(up: mut RepairChain, call: CallerCall) ?usize {
-    let local: ?usize
+    let slot: ?u32
     let key: u64
     let d: ast::Decl = b.files.declaration(call.file, call.decl)
     match d {
         ast::Decl.Func => {
-            local = b.chain_sig_of(call)
-            if local == null {
+            slot = b.chain_sig_of(call)
+            if slot == null {
                 return null
             }
-            key = u64(b.sigs[local].callee.slot)
+            key = u64(b.types.loaded_declaration(slot).callee.slot)
         }
         ast::Decl.Test => {
-            local = null
+            slot = null
             key = ((u64(call.file) + 1) << 32) | u64(call.decl)
         }
         _ => panic("call outside a body")
@@ -1108,7 +1107,7 @@ fn (b: BodyInput).chain_turn_of(up: mut RepairChain, call: CallerCall) ?usize {
         return known
     }
     let at: usize = up.turns.len()
-    var t = RepairTurn{ file: call.file, sig: local, .. }
+    var t = RepairTurn{ file: call.file, sig: slot, .. }
     let unit: tables::Unit = b.files.unit(call.file)
     let caller: ast::Decl = unit.file.decls[call.decl]
     match caller {
@@ -1137,15 +1136,15 @@ fn (b: mut BodyInput)->chain_holds(up: mut RepairChain, call: CallerCall) ?Strin
     let d: ast::Decl = b.files.declaration(call.file, call.decl)
     match d {
         ast::Decl.Func => {
-            let idx: ?usize = up.turns[j].sig
-            if idx == null {
+            let slot: ?u32 = up.turns[j].sig
+            if slot == null {
                 panic("missing caller signature")
             }
             var held_io: ?String = null
-            for i in 0..<b.sigs[idx].callee.types.params.len() {
-                let ty: checked::Type = b.sigs[idx].callee.types.params[i].type
+            for i in 0..<b.types.loaded_declaration(slot).callee.types.params.len() {
+                let ty: checked::Type = b.types.loaded_declaration(slot).callee.types.params[i].type
                 let k: ?tables::RulesCapability = try b->held_capability(ty)
-                let p: tables::ParamType = b.sigs[idx].callee.types.params[i]
+                let p: tables::ParamType = b.types.loaded_declaration(slot).callee.types.params[i]
                 if k == null {
                     continue
                 }
@@ -1168,7 +1167,7 @@ fn (b: mut BodyInput)->chain_holds(up: mut RepairChain, call: CallerCall) ?Strin
                 }
             }
             let unit: tables::Unit = b.files.unit(call.file)
-            let s: tables::SignatureRow = b.sigs[idx]
+            let s: tables::SignatureRow = b.types.loaded_declaration(slot)
             let caller: ast::Decl = unit.file.decls[call.decl]
             let f: ast::Fn
             match caller {
@@ -1289,12 +1288,12 @@ fn (b: mut BodyInput)->chain_passes_up(
     if up.turns[j].passes {
         return true
     }
-    let idx: ?usize = up.turns[j].sig
-    if idx == null {
+    let slot: ?u32 = up.turns[j].sig
+    if slot == null {
         up.turns[j].passes = true
         return true
     }
-    let r: ?checked::Type = b.sigs[idx].callee.types.ret
+    let r: ?checked::Type = b.types.loaded_declaration(slot).callee.types.ret
     if r != null && r.base().is_union() {
         up.turns[j].passes = r.is_union() && try b->is_io_error(r.union_error())
         return up.turns[j].passes
@@ -1306,7 +1305,7 @@ fn (b: mut BodyInput)->chain_passes_up(
         ast::Decl.Func => f = d.value
         _ => panic("missing caller function")
     }
-    let s: tables::SignatureRow = b.sigs[idx]
+    let s: tables::SignatureRow = b.types.loaded_declaration(slot)
     let written_error: bool = f.ret != null && f.ret.text(unit.src).contains("!")
     if (
         s.exported
@@ -1347,7 +1346,7 @@ fn (up: mut RepairChain)->chain_grow(j: usize, src: diag::Source, f: ast::Fn, wh
     if known != null {
         i = known
     } else {
-        let sig: ?usize = up.turns[j].sig
+        let sig: ?u32 = up.turns[j].sig
         if sig == null {
             panic("missing caller signature")
         }
@@ -1493,7 +1492,7 @@ fn (b: BodyInput).chain_passed(up: mut RepairChain) PassedCapability {
         }
         let said: String
         if t.sig != null {
-            let s: tables::SignatureRow = b.sigs[t.sig]
+            let s: tables::SignatureRow = b.types.loaded_declaration(t.sig)
             if !t.param && t.ret == null {
                 said = "`${b.caller_name(t.sig)}`"
             } else {

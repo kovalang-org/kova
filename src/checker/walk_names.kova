@@ -4,14 +4,6 @@ import kova_compiler::diag
 import kova_compiler::parser
 import kova_compiler::tables
 
-fn (b: BodyInput).attached_slot(decl: u32, name: String) ?u32 {
-    let bucket: ?usize = b.methods.owners.get(decl)
-    if bucket == null {
-        return null
-    }
-    return b.methods.by_owner[bucket].names.get(name)
-}
-
 fn (s: mut Walk)->declared(
     b: mut BodyInput,
     src: diag::Source,
@@ -28,8 +20,8 @@ fn (s: mut Walk)->declared(
     // Generated methods share the declaration slot base. Derived wire
     // methods have full declaration rows; dispatch and constraint rows
     // already carry the bound receiver type.
-    if slot >= b.written.end {
-        let row: ?tables::SignatureRow = b.written_signature(slot)
+    if slot >= b.types.written_signatures().end {
+        let row: ?tables::SignatureRow = b.types.package_signature(slot)
         if (
             row == null
             || (!row.written && !row.callee.on_value && !(static_call && row.callee.bound_static()))
@@ -43,7 +35,7 @@ fn (s: mut Walk)->declared(
         }
     }
     let place: bool = arrow && s.place_expr == e.index && s.place_kind != checked::ResultPlace.None
-    if slot < b.written.start && (place || !b.types.has_kept_signature(slot)) {
+    if slot < b.types.first_signature() && (place || !b.types.has_kept_signature(slot)) {
         let prefix: ?tables::Prefix = b.types.installed()
         if prefix == null {
             return s->stop(30)
@@ -92,25 +84,29 @@ fn (s: mut Walk)->declared(
     let chosen: u32
     // A dispatch slot is already the resolved interface requirement.
     // Only a declared method can have a separate writable twin.
-    if place && !b.loaded_declaration(slot).callee.twin && b.loaded_declaration(slot).pair != null {
-        chosen = b.loaded_declaration(slot).pair ?? slot
-        if chosen < b.written.start || chosen >= b.written.end {
+    if (
+        place
+        && !b.types.loaded_declaration(slot).callee.twin
+        && b.types.loaded_declaration(slot).pair != null
+    ) {
+        chosen = b.types.loaded_declaration(slot).pair ?? slot
+        if chosen < b.types.first_signature() || chosen >= b.types.written_signatures().end {
             return s->stop(302)
         }
     } else {
         chosen = slot
     }
-    let f: tables::Callee = b.loaded_declaration(chosen).callee.clone()
+    let f: tables::Callee = b.types.loaded_declaration(chosen).callee.clone()
     // Caching a frozen signature does not load the rows used by its
     // parameters, result or bounds. Borrow fitting needs those rows too.
-    if chosen < b.written.start {
+    if chosen < b.types.first_signature() {
         b.types->demand_signature_types(f.types)
         for param in f.type_params {
             b.types->demand_type(param)
         }
     }
     s->callee_rules(f, a, e)
-    var generic = WalkGenericDecl.of(b.loaded_declaration(slot))
+    var generic = WalkGenericDecl.of(b.types.loaded_declaration(slot))
     if written == null && f.type_params.len() != 0 {
         generic->literal_result(b, src, a, s, f, args, s.demands.peer.context(a, e, want))
     }
@@ -128,7 +124,7 @@ fn (b: mut BodyInput)->borrows_record(src: diag::Source, lit: ast::StructLit, na
     if slot == null {
         return false
     }
-    let sig: tables::SignatureRow!tables::RowError = b.sig_at(slot)
+    let sig: tables::SignatureRow!tables::RowError = b.types.signature_at(slot)
     if sig.error != null || !sig.callee.on_value || sig.callee.types.params.len() == 0 {
         return false
     }
@@ -202,7 +198,7 @@ fn (s: mut Walk)->receiver_expr(
                     // No function has the name, whoever owns the value.
                     return t
                 }
-                let sig: tables::SignatureRow!tables::RowError = b.sig_at(slot)
+                let sig: tables::SignatureRow!tables::RowError = b.types.signature_at(slot)
                 if (
                     sig.error != null
                     || !sig.callee.on_value
@@ -448,12 +444,12 @@ fn (s: mut Walk)->names_expr(
                             if attached != null {
                                 // A method taken as a value can also be called directly.
                                 // Reuse its decoded declaration for both spellings.
-                                let sig: tables::SignatureRow!tables::BodyError = b->declaration_at(
+                                let sig: tables::SignatureRow!tables::BodyError = b.types->declaration_at(
                                     attached,
                                 )
                                 if sig.error == null && !sig.misdeclared && !sig.shape_error {
                                     let row: tables::SignatureRow = sig.clone()
-                                    if attached >= b.written.start {
+                                    if attached >= b.types.first_signature() {
                                         b.types->demand_signature_types(row.callee.types)
                                     }
                                     return s->function_value(
@@ -1914,7 +1910,7 @@ fn (s: mut Walk)->checked_f32(
     if slot == null {
         return s->stop(28)
     }
-    let sig: tables::SignatureRow!tables::RowError = b.sig_at(slot)
+    let sig: tables::SignatureRow!tables::RowError = b.types.signature_at(slot)
     if sig.error != null || sig.callee.types.ret != result {
         return s->stop(28)
     }
@@ -1941,7 +1937,7 @@ fn (s: mut Walk)->direct_method(b: BodyInput, t: checked::Type, name: String) ?u
 }
 
 fn (b: BodyInput).method_slot(decl: u32, name: String) ?u32 {
-    let direct: ?u32 = b.attached_slot(decl, name)
+    let direct: ?u32 = b.types.method(decl, name)
     if direct != null {
         return direct
     }
