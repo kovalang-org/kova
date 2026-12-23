@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# needs: objdump
+# needs: objdump nm
 # linux-only: reads what only an ELF executable has or the built-in ELF linker writes (readelf, objdump of a symbol, `--internal-symbols`, GNU ld options)
 set -euo pipefail
 kova=$1
@@ -8,7 +8,7 @@ cases=$here/../../cases/expressions
 cd "$3"
 cp -R "$cases/dev_operator_trace" src
 cp -R "$here/client" "$here/measures" .
-cp "$cases/dev_operator_spans/spans.kova" "$cases/dev_operator_vectors/vectors.kova" "$here/retained.kova" .
+cp "$cases/dev_operator_spans/spans.kova" "$cases/dev_operator_vectors/vectors.kova" "$here/retained.kova" "$here/lanes.kova" .
 
 build_pair() {
     "$kova" build --out-dir=inlined "$1"
@@ -68,6 +68,22 @@ if grep -Eq "[[:space:]]$call[[:space:]]" vector.asm; then
 fi
 asm inlined/vectors app::checked_sum > checked_vector.asm
 grep -Eq "$cold_call" checked_vector.asm
+
+# Vector operations have no frame of their own. The image drops a body whose every call was spliced, and keeps
+# the one that loops.
+build_pair lanes.kova
+same_panic lanes
+grep -F 'lanes.kova:5:13' inlined/err
+nm inlined/lanes > inlined.names
+nm called/lanes > called.names
+for symbol in u8x16.load u8x16.filled mask8x16.first; do
+    grep -Eq "std::vectors::$symbol\$" called.names
+    if grep -Eq "std::vectors::$symbol\$" inlined.names; then
+        echo "$symbol was left as a call" >&2
+        exit 1
+    fi
+done
+grep -Fq std::vectors::u8x16.load_padded inlined.names
 
 "$kova" build --out-dir=inlined retained.kova
 ./inlined/retained

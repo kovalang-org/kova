@@ -270,7 +270,31 @@ fn copy_needs_call(bytes: u32) bool {
     return bytes != 0 && !inline_bulk_copy(bytes)
 }
 
-// Only leaves can defer linking the operator's frame to a panic edge.
+// Whether block `b` calls anything, once selected.
+fn invokes(g: core::Graph, p: core::Payloads, b: BlockId) bool {
+    let basic: Basic = g.basic(b)
+    for inst in g.inst_rows()[usize(basic.insts.start)..<basic.insts.end()] {
+        let op: Op = inst.op
+        let calls: bool
+        match op {
+            Op.MemCopy => calls = copy_needs_call(op.bytes)
+            Op.MemFill => calls = op.bytes != 0
+            Op.Lifetime => {
+                let slot: core::SlotRow = g.slot_rows()[usize(op.slot.index)]
+                calls = !slot.bounded && slot.exposed
+            }
+            _ => calls = p.effect_of(op) == core::Effect.Call
+        }
+        if calls {
+            return true
+        }
+    }
+    return false
+}
+
+// Only leaves can defer linking the operator's frame to a panic edge. A body
+// the compiler writes has no frame of its own: what it panics with, and what
+// it calls to say so, is at its caller's line, spliced or not.
 pub fn (s: mut Store)->keep_operator(
     g: core::Graph,
     p: core::Payloads,
@@ -281,48 +305,40 @@ pub fn (s: mut Store)->keep_operator(
     calls: core::VerifyInputs,
 ) ?VariantId {
     let trace: core::Trace = g.trace
+    let framed: bool
     match trace {
+        core::Trace.None => framed = false
         core::Trace.Linked => {
             if trace.name == null {
                 return null
             }
+            framed = true
         }
         _ => return null
     }
     if !within_small(g) || g.sanitizer != core::Sanitizer.None {
         return null
     }
-    for inst in g.inst_rows() {
-        let op: Op = inst.op
-        let invokes: bool
-        match op {
-            Op.MemCopy => invokes = copy_needs_call(op.bytes)
-            Op.MemFill => invokes = op.bytes != 0
-            Op.Lifetime => {
-                let slot: core::SlotRow = g.slot_rows()[usize(op.slot.index)]
-                invokes = !slot.bounded && slot.exposed
-            }
-            _ => invokes = p.effect_of(op) == core::Effect.Call
-        }
-        if invokes {
-            return null
-        }
-    }
     for b in ix.rpo() {
         let term: Term = g.term_at(b)
+        var may_call: bool = false
         match term {
             Term.Panic => {
+                may_call = !framed
                 let row: core::PanicRow = p.panic_payload(term.payload)
                 let reason: core::PanicReason = row.reason
                 match reason {
                     core::PanicReason.Message => {}
                     _ => return null
                 }
-                if p.site(row.site).inherited {
+                if framed && p.site(row.site).inherited {
                     return null
                 }
             }
             _ => {}
+        }
+        if !may_call && invokes(g, p, b) {
+            return null
         }
         var e: u32 = 0
         for let to = p.successor(term, e) {

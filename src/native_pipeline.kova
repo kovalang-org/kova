@@ -130,6 +130,8 @@ struct ImageBuild {
     // The graph of an operator that its callers inline.
     operators: cells::Numbered<opt::VariantId>,
     operator_store: opt::Store,
+    // Kept operators without code of their own yet: most have every call spliced.
+    uncompiled: List<u32> = List<u32>.new(),
     release_entries: u32 = 0,
     producers: Set<u32> = Set<u32>.new(),
     no_splice: Set<u32> = Set<u32>.new(),
@@ -302,6 +304,7 @@ pub fn (w: mut NativePipeline)->written(
     }
     var bodies = ReleaseBodies.new()
     try w.native->emit_cleanups(w.plan, m, targets, null, pack, mut bodies, mut result)
+    try w->compile_called_operators(m, settings, targets, pack, mut result)
     try result->finish(settings.plan, roots, pack)
     return result.out
 }
@@ -387,6 +390,81 @@ fn (out: mut ImageBuild)->finish_operators(m: checked::Module, plan: core::Plan)
     if out.operators.any() {
         out.demand.layouts->include_operator_arrays(m, plan)
     }
+}
+
+// Compile the kept operators that something still calls, where a call wasn't spliced. A pack holds
+// them all, for its programs to name. One scan finds them: a kept operator calls only the runtime,
+// and neither an operator nor a vector operation is a function value, so the bodies added here
+// name no other.
+fn (w: mut NativePipeline)->compile_called_operators(
+    m: checked::Module,
+    settings: NativeSettings,
+    targets: core::CallTargets,
+    pack: ?std_assets::Pack,
+    out: mut ImageBuild,
+) !NativeFault {
+    if out.uncompiled.len() == 0 {
+        return
+    }
+    let all: bool = settings.plan.building_pack != null
+    let waiting: List<u32> = mem::replace(mut out.uncompiled, List<u32>.new())
+    // By the hash alone: two names that share one are both compiled.
+    var named = Map<u64, bool>.new()
+    for row in waiting {
+        named->put(w.native.operator_hash(row), all)
+    }
+    for f in out.out.rows.fragments() {
+        for symbol in out.out.rows.symbols(f) {
+            match symbol.linkage {
+                image::Linkage.Imported => {
+                    let hash: u64 = symbol.linkage.name.hash
+                    if named.contains(hash) {
+                        named->put(hash, true)
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    cells::close_declarations()
+    let compiled: !NativeFault = w->compile_named(
+        m,
+        settings,
+        targets,
+        pack,
+        waiting[0..],
+        named,
+        mut out,
+    )
+    cells::open_declarations()
+    if compiled.error != null {
+        return compiled.error
+    }
+}
+
+// The operators of `waiting` whose names are `named`, each made again as a unit of its own.
+fn (w: mut NativePipeline)->compile_named(
+    m: checked::Module,
+    settings: NativeSettings,
+    targets: core::CallTargets,
+    pack: ?std_assets::Pack,
+    waiting: []u32,
+    named: Map<u64, bool>,
+    out: mut ImageBuild,
+) !NativeFault {
+    for row in waiting {
+        if named.get(w.native.operator_hash(row)) == true {
+            let reader: cells::Reader = cells::Reader.begin()
+            let job: core::PlanEntry = w.plan.entry(row)
+            let f: checked::Function = planned_function(w.plan, m, job.function)
+            try w->compile_private(m, settings, targets, row, job, f, pack, reader, mut out)
+        }
+    }
+}
+
+fn (b: NativeBackend).operator_hash(row: u32) u64 {
+    let name: core::BindingName = b.bindings.name(core::BindingSpace.Private, row)
+    return image::spelling_hash(b.bindings.text_of(name.spelling))
 }
 
 // Every body is emitted: add the constants they read, and order a development image, whose
@@ -973,6 +1051,10 @@ fn (b: mut NativeBackend)->compile_verified(
             // Callers still need the verified leaf for inlining, even when
             // the pack supplies the out-of-line definition.
             if pack != null && b->request_pack(pack, space, row, mut out) {
+                return
+            }
+            if kept != null {
+                out.uncompiled->push(row)
                 return
             }
         } else if (
