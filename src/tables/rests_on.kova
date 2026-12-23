@@ -1,0 +1,331 @@
+//! What the answers that a check works out come down to: what the declarations say. A later check
+//! compares before it has worked out anything, and before its bodies have made a type. So a
+//! question about a type that isn't declared, an instance or a pointer, is one about each type it
+//! is made of, and what holding a type means, whether threads may share it and how big it is are
+//! one question: all that the type holds, deeply.
+
+import kova_compiler::cells
+import kova_compiler::checked
+import kova_compiler::identity
+
+// Adds to `out` the questions that a later check asks in the place of `q`: none where `q` is about
+// the installed library alone. False where there is no way to ask.
+pub fn (a: Answers).rests_on(
+    s: TypeStore,
+    q: cells::Question,
+    read: cells::Noted,
+    out: mut List<cells::Noted>,
+) bool {
+    let i = u32(read.of & 0xFFFFFFFF)
+    match q {
+        cells::Question.TypeRow,
+        cells::Question.Fields,
+        cells::Question.Variants,
+        cells::Question.Holding,
+        cells::Question.Sharing,
+        cells::Question.Size,
+        cells::Question.Layout => return a.rests_on_type(s, q, read.name, i, mut out)
+        cells::Question.Bound => {
+            if i >= s.first_signature() {
+                out->push(read)
+                out->push(
+                    cells::Noted{
+                        tag: cells::Question.Signature.tag(),
+                        of: u64(i - s.first_signature()),
+                        name: 0,
+                    },
+                )
+            }
+        }
+        cells::Question.CalleeName => {
+            // Null or the function's name, by whether the file means it by that.
+            if i >= s.first_signature() {
+                let rows: []SignatureRow = s.signatures.rows.all(a.declaring)
+                let short: String = rows[usize(i - s.first_signature())].callee.short
+                out->push(
+                    cells::Noted{
+                        tag: cells::Question.Callee.tag(),
+                        of: read.of >> 32,
+                        name: cells::name_hash(short),
+                    },
+                )
+            }
+        }
+        cells::Question.Header => {
+            // A file that binds none has the question which one it binds.
+            if i != u32.MAX {
+                out->push(read)
+            }
+        }
+        // By an offset in a file, by the order of the bodies, or for a message.
+        cells::Question.Place,
+        cells::Question.Spelling,
+        cells::Question.Entries,
+        cells::Question.EndlessSites,
+        cells::Question.Source => return false
+        _ => out->push(read)
+    }
+    return true
+}
+
+fn (a: Answers).rests_on_type(
+    s: TypeStore,
+    q: cells::Question,
+    name: u64,
+    i: u32,
+    out: mut List<cells::Noted>,
+) bool {
+    if i < s.frozen_len() || a.shape_params.contains(i) {
+        return true
+    }
+    let r: ?TypeRow = s.declared_row(a.declaring, i)
+    if r == null {
+        return false
+    }
+    let made: ?MadeOf = a.made_of(s, i, r)
+    if made == null {
+        match q {
+            cells::Question.TypeRow, cells::Question.Fields, cells::Question.Variants => {
+                out->push(cells::Noted{ tag: q.tag(), of: u64(i), name: name })
+            }
+            _ => out->push(all_held(i))
+        }
+        return true
+    }
+    if made.header != null {
+        out->push(cells::Noted{ tag: cells::Question.Header.tag(), of: u64(made.header), name: 0 })
+    }
+    if made.generic != null {
+        if !a.rests_on_type(s, q, name, made.generic, mut out) {
+            return false
+        }
+    } else {
+        // Its row has the file of the first type as its own.
+        out->push(cells::Noted{ tag: cells::Question.FirstSource.tag(), of: 0, name: 0 })
+    }
+    for arg in made.args {
+        if !a.rests_on_type(s, cells::Question.Holding, 0, arg, mut out) {
+            return false
+        }
+    }
+    return true
+}
+
+fn all_held(i: u32) cells::Noted {
+    return cells::Noted{ tag: cells::Question.Holding.tag(), of: u64(i), name: 0 }
+}
+
+// What a type that has no declaration in the sources is made of.
+struct MadeOf {
+    generic: ?u32 = null,
+    args: List<u32>,
+    // The C header that has it or, of a callback, its signature.
+    header: ?u32 = null,
+}
+
+// Null for a declared type, and for a type parameter.
+fn (a: Answers).made_of(s: TypeStore, i: u32, r: TypeRow) ?MadeOf {
+    let layout: ?ForeignLayout = s.records.all(a.declaring).get(u64(i))
+    let header: ?u32
+    if layout != null {
+        header = layout.header
+    } else {
+        header = null
+    }
+    if r.c_record != null {
+        return MadeOf{ args: List<u32>.new(), header: header, .. }
+    }
+    if r.param {
+        return null
+    }
+    var generic: ?u32 = r.generic
+    if generic == i {
+        generic = null
+    }
+    let shape: bool = r.is_shape()
+    if generic == null && !shape {
+        return null
+    }
+    if shape {
+        generic = null
+    }
+    var args = List<u32>.new()
+    for t in r.args {
+        rows_in(t, mut args)
+    }
+    return MadeOf{ generic: generic, args: own args, header: header }
+}
+
+fn rows_in(t: checked::Type, out: mut List<u32>) {
+    let base: checked::Type = t.base()
+    if base.is_union() {
+        rows_in(base.union_value(), mut out)
+        rows_in(base.union_error(), mut out)
+        return
+    }
+    let i: ?u32 = base.named_index()
+    if i != null {
+        out->push(i)
+    }
+}
+
+// A type on the way to what it holds. Types that hold each other have one answer, found with
+// Tarjan's algorithm: `low` is the first of `nodes` that the ones behind this lead back to.
+struct Holder {
+    row: u32,
+    says: ?identity::Answer,
+    holds: List<u32>,
+    next: usize = 0,
+    low: u32,
+    open: bool = true,
+}
+
+// The answer to all that type `root` holds: what is declared of each type that its declaration
+// speaks of, and of those that theirs do.
+pub fn (a: mut Answers)->holds(s: TypeStore, i: u32) ?identity::Answer {
+    a->hold_deeply(s, i)
+    return a.deeply.get(i) ?? null
+}
+
+fn (a: mut Answers)->hold_deeply(s: TypeStore, root: u32) {
+    if a.deeply.contains(root) {
+        return
+    }
+    var nodes = List<Holder>.new()
+    var place = Map<u32, u32>.new()
+    var path = List<u32>.new()
+    var open = List<u32>.new()
+    nodes->push(a->holder(s, root, 0))
+    place->put(root, 0)
+    path->push(0)
+    open->push(0)
+    for path.len() != 0 {
+        let n = usize(path[path.len() - 1])
+        if nodes[n].next < nodes[n].holds.len() {
+            let row: u32 = nodes[n].holds[nodes[n].next]
+            nodes[n].next += 1
+            if a.deeply.contains(row) {
+                continue
+            }
+            let seen: ?u32 = place.get(row)
+            if seen == null {
+                let at = u32(nodes.len())
+                nodes->push(a->holder(s, row, at))
+                place->put(row, at)
+                path->push(at)
+                open->push(at)
+            } else if seen < nodes[n].low {
+                nodes[n].low = seen
+            }
+            continue
+        }
+        path->pop()
+        let low: u32 = nodes[n].low
+        if path.len() != 0 {
+            let up = usize(path[path.len() - 1])
+            if low < nodes[up].low {
+                nodes[up].low = low
+            }
+        }
+        if low == u32(n) {
+            var ring = List<u32>.new()
+            for open.len() != 0 && open[open.len() - 1] >= u32(n) {
+                ring->push(open[open.len() - 1])
+                open->pop()
+            }
+            let all: ?identity::Answer = a->close_ring(nodes, ring)
+            for k in ring {
+                a.deeply->put(nodes[usize(k)].row, all)
+            }
+        }
+    }
+}
+
+fn (a: mut Answers)->close_ring(nodes: []Holder, ring: []u32) ?identity::Answer {
+    var parts = List<identity::Answer>.new()
+    for k in ring {
+        let h: Holder = nodes[usize(k)]
+        a.digest->identity(a.digest.known().types.get(h.row, identity::Kind.Type))
+        a.digest->answer(h.says)
+        for row in h.holds {
+            // Null for one of the ring itself, which the answer has anyway.
+            let known: ??identity::Answer = a.deeply.get(row)
+            a.digest->flag(known != null)
+            if known != null {
+                a.digest->answer(known)
+            }
+        }
+        let part: ?identity::Answer = a.digest->end()
+        if part == null {
+            return null
+        }
+        parts->push(part)
+    }
+    if parts.len() == 1 {
+        return parts[0]
+    }
+    parts->sort()
+    for p in parts {
+        a.digest->answer(p)
+    }
+    return a.digest->end()
+}
+
+// What is declared of the type at `row` itself, and the types that this speaks of.
+fn (a: mut Answers)->holder(s: TypeStore, row: u32, at: u32) Holder {
+    let w: cells::Declarations = a.declaring
+    var holds = List<u32>.new()
+    let r: ?TypeRow = s.declared_row(w, row)
+    let made: ?MadeOf
+    let header: ?KnownHeader
+    if r != null {
+        made = a.made_of(s, row, r)
+    } else {
+        made = null
+    }
+    if made != null && made.header != null {
+        header = a.header(made.header)
+    } else {
+        header = null
+    }
+    let d: mut identity::Digest = mut a.digest
+    if row >= s.frozen_len() && r == null {
+        d->spoil()
+    }
+    if r != null {
+        if made != null {
+            d->maybe(header, known_header_answer)
+            if made.generic != null {
+                holds->push(made.generic)
+            }
+            holds->append(made.args.clone())
+        } else {
+            type_row_answer(mut d, r)
+            let parts: ?RowParts = r.parts
+            if parts != null {
+                d->each(declared_fields(parts.fields.all(w)), field_answer)
+                if parts.variants != null {
+                    d->each(parts.variants.all(w), variant_answer)
+                }
+            }
+            let mark: ?ObjectRef = r.used_up
+            if mark != null {
+                row_of(mut d, s.used_up_marks.all(w), mark.id, used_up_answer)
+            }
+            for k in d.types_named() {
+                if k != row {
+                    holds->push(k)
+                }
+            }
+        }
+    }
+    let says: ?identity::Answer = d->end()
+    return Holder{ row: row, says: says, holds: own holds, low: at, .. }
+}
+
+fn (a: Answers).header(number: u32) ?KnownHeader {
+    if usize(number) >= a.headers.len() {
+        return null
+    }
+    return a.headers[usize(number)].clone()
+}

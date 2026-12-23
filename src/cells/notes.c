@@ -209,7 +209,10 @@ void kova_notes_answered(size_t from) {
     }
 }
 
-void kova_notes_lost(void) { notes.lost = true; }
+// Between two readers nothing is lost: the notes of the last one are still to be taken.
+void kova_notes_lost(void) {
+    if (notes.reading) notes.lost = true;
+}
 
 void kova_notes_work(void) {
     if (notes.closed) stop("a row is worked on after the declarations are closed");
@@ -275,8 +278,7 @@ static uint32_t half(const uint8_t *p) {
     return w;
 }
 
-void kova_notes_name(uint32_t kind, uint64_t a, const uint8_t *name, size_t len) {
-    if (notes.now == 0) return unread();
+uint64_t kova_notes_hash(const uint8_t *name, size_t len) {
     uint64_t h = len;
     size_t left = len;
     for (; left > 8; left -= 8, name += 8) h = mixed(h, word(name));
@@ -284,7 +286,12 @@ void kova_notes_name(uint32_t kind, uint64_t a, const uint8_t *name, size_t len)
     if (left >= 4) last = (uint64_t)half(name) << 32 | half(name + left - 4);
     else if (left > 0) last = (uint64_t)name[0] << 16 | (uint64_t)name[left / 2] << 8 | name[left - 1];
     // Never 0, which a number has.
-    note(kind, a, mixed(h, last) | 1);
+    return mixed(h, last) | 1;
+}
+
+void kova_notes_name(uint32_t kind, uint64_t a, const uint8_t *name, size_t len) {
+    if (notes.now == 0) return unread();
+    note(kind, a, kova_notes_hash(name, len));
 }
 
 size_t kova_notes_count(void) { return notes.count * 3; }

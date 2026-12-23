@@ -27,6 +27,10 @@ pub struct Answers {
     // The type a mark belongs to, and each field by the place it is written.
     marked: Map<u32, identity::Identity> = Map<u32, identity::Identity>.new(),
     fields: Map<u64, identity::Identity> = Map<u64, identity::Identity>.new(),
+    // By a type's row, all that `hold_deeply` found it to hold.
+    deeply: Map<u32, ?identity::Answer> = Map<u32, ?identity::Answer>.new(),
+    // The parameters of the array, pointer and function types, which no source declares.
+    shape_params: Set<u32> = Set<u32>.new(),
 }
 
 pub fn Answers.new(
@@ -42,6 +46,16 @@ pub fn Answers.new(
         ..
     }
     a->index_fields(s)
+    for k, r in s.rows.all(declaring) {
+        if r.generic == s.frozen_len() + u32(k) && r.is_shape() {
+            for t in r.args {
+                let param: ?u32 = t.named_index()
+                if param != null {
+                    a.shape_params->add(param)
+                }
+            }
+        }
+    }
     return a
 }
 
@@ -53,6 +67,12 @@ pub fn (a: Answers).names() identity::Names in a {
 // or the answer isn't known. A lookup that finds nothing has an answer like any other.
 pub fn (a: mut Answers)->answer(s: TypeStore, scopes: []FileScope, q: Asked) ?identity::Answer {
     a->tell(s, scopes, q)
+    return a.digest->end()
+}
+
+// The answer of a lookup that finds nothing.
+pub fn (a: mut Answers)->none() ?identity::Answer {
+    a.digest->flag(false)
     return a.digest->end()
 }
 
@@ -132,7 +152,19 @@ fn (a: mut Answers)->tell(s: TypeStore, scopes: []FileScope, q: Asked) {
         }
         cells::Question.Signature => row_of(mut d, s.signatures.rows.all(w), i, signature_answer)
         cells::Question.Attached => row_of(mut d, s.signatures.attached.all(w), i, callee_answer)
-        cells::Question.Bound => of_number(mut d, s.signatures.bound.all(w), q.of, callee_answer)
+        cells::Question.Bound => {
+            // Bodies keep one that says what the declaration says, for the next to ask.
+            let kept: ?Callee = s.signatures.bound.all(w).get(q.of)
+            let rows: []SignatureRow = s.signatures.rows.all(w)
+            let at = usize(i -% s.first_signature())
+            if kept != null {
+                d->maybe(kept, callee_answer)
+            } else if at < rows.len() {
+                d->maybe(rows[at].callee, callee_answer)
+            } else {
+                d->flag(false)
+            }
+        }
         cells::Question.Candidate => {
             of_number(mut d, s.signatures.methods.candidates.all(w), q.of, callee_answer)
         }
@@ -483,7 +515,12 @@ pub fn (a: Answers).numbers(s: TypeStore, question: cells::Question) List<u64> {
         cells::Question.Operator => return numbers_from(0, s.operators.len(w))
         cells::Question.OperatorsOf => return numbers_in(s.operator_places.all(w))
         cells::Question.Export => return numbers_from(0, s.exports.roots.len(w))
-        cells::Question.Bound => return numbers_in(s.signatures.bound.all(w))
+        // Bodies keep what the declaration says of any function, so each has an item.
+        cells::Question.Bound => {
+            var all: List<u64> = numbers_in(s.signatures.bound.all(w))
+            all->append(numbers_from(s.first_signature(), s.signatures.rows.len(w)))
+            return all
+        }
         cells::Question.UsedUp => return numbers_from(0, s.used_up_marks.len(w))
         cells::Question.Constant => return numbers_from(0, s.constants.rows.len(w))
         cells::Question.Module => return numbers_from(0, s.modules.rows.len(w))

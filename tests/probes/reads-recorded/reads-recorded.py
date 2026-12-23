@@ -1,0 +1,94 @@
+"""Checks programs one after another in one process. Each is compared with what was recorded of the one before."""
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+
+sys.path[:0] = [str(Path(__file__).resolve().parents[3] / 'tools' / 'incremental')]
+import reuse  # noqa: E402
+
+LEFT_OUT = 0.01  # the most of a program's bodies and instances that may not be stored
+
+
+# The functions of a module are looked up in one table for all its files, made for the first one checked. When that
+# file goes, what the others didn't find must still be asked again.
+MANIFEST = {'kova.toml': 'name = "calls"\nversion = "0.1.0"\n'}
+CALLS = MANIFEST | {'src/b.test.kova': """import std::testing
+
+fn same(x: i64) i64 {
+    return x
+}
+
+fn apply(f: fn(i64) i64) i64 {
+    return f(1)
+}
+
+test "apply" {
+    testing::expect(apply(same) == 1)
+}
+"""}
+NAMES = reuse.Program('names', CALLS | {'src/a.test.kova': 'fn one() i64 {\n    return 1\n}\n'}, [
+    reuse.Edit('the first file goes and a function of a parameter\'s name comes',
+               CALLS | {'src/c.test.kova': 'fn f(x: i64) i64 {\n    return x\n}\n'})])
+
+
+def reports(kova, folder, programs, permits=None):
+    """What a check says of each program: its exit code, and the report's lines."""
+    folders = []
+    for i, program in enumerate(programs):
+        root = folder / str(i)
+        root.mkdir(parents=True)
+        reuse.put(root, program.files)
+        folders.append(str(root / program.cwd))
+    env = os.environ | {'KOVA_REUSE_REPORT': '1', 'KOVA_INTERNAL_RECORD_READS': '1', 'XDG_CACHE_HOME': str(folder / 'cache')}
+    ran = subprocess.run([kova, 'check', '--internal-check-batch', *folders], input=permits or '\n' * len(folders), env=env,
+                         capture_output=True, text=True, timeout=600)
+    codes = [json.loads(line)['status'] for line in ran.stdout.splitlines()]
+    said = [part.splitlines()[1:] for part in ('\n' + ran.stderr).split('\nreuse: program ')[1:]]
+    assert ran.returncode == 0 and len(codes) == len(said) == len(folders), (ran.returncode, ran.stdout, ran.stderr)
+    return [(code, [line.removeprefix('reuse: ') for line in lines]) for code, lines in zip(codes, said)]
+
+
+def one(lines, pattern):
+    found = [match for line in lines if (match := re.fullmatch(pattern, line))]
+    assert len(found) == 1, (pattern, lines)
+    return found[0]
+
+
+def record(report):
+    return one(report[1], 'record (.*)')[1]
+
+
+def main(kova):
+    programs = [program for program in reuse.written(kova) if program.edits] + [NAMES]
+    with tempfile.TemporaryDirectory() as top:
+        top = Path(top)
+        kit, other = programs[0], programs[1]
+        first, again, _, last = reports(kova, top / 'same', [kit, kit, other, kit])
+        # A check for macOS in between. The library's own source is read there, which its installed form leaves out of a
+        # record, so the records differ, but no answer does.
+        for report in reports(kova, top / 'targets', [kit, kit, kit], '\nm\n')[1:]:
+            assert one(report[1], r'(\d+) of \d+ stale')[1] == '0', report
+        assert record(first) == record(again) == record(last), 'one program has two records'
+        assert one(again[1], r'(\d+) of \d+ stale')[1] == '0', again
+        units = int(one(first[1], r'(\d+) units .*')[1])
+        lost = sum(int(m[1]) + int(m[2]) for line in first[1]
+                   if (m := re.match(r'(\d+) left out, and (\d+) that need them', line)))
+        assert lost <= LEFT_OUT * units, first
+        compared = 0
+        for i, program in enumerate(programs):
+            pairs = [each for edit in program.edits for each in (program, edit)]
+            for edit, (code, lines) in zip(program.edits, reports(kova, top / str(i), pairs)[1::2]):
+                stale = [m for line in lines if (m := re.fullmatch(r'(\d+) of (\d+) stale', line))]
+                # Errors in the declarations: there every body is checked.
+                assert stale or code, (program.name, edit.name, lines)
+                wrong = [line for line in lines if line.startswith('differs: ')]
+                assert not wrong, (program.name, edit.name, wrong)
+                compared += bool(stale) and int(stale[0][1]) < int(stale[0][2])
+        assert compared >= 20, f'only {compared} edits kept a result'
+
+
+main(sys.argv[1])

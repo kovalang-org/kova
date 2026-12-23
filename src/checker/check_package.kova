@@ -7,6 +7,7 @@ import kova_compiler::ast
 import kova_compiler::cells
 import kova_compiler::checked
 import kova_compiler::diag
+import kova_compiler::identity
 import kova_compiler::lexer
 import kova_compiler::std_assets
 import kova_compiler::tables
@@ -512,6 +513,17 @@ pub fn check_package(
     var unparsed = false
     var walk_error: ?tables::CheckGap!tables::RowError = null
     input.types->seal(declaring)
+    let records: bool = mono.records && !image.keep && !producing
+    let earlier: ?Record = mem::replace(mut image.record, null)
+    let stale: List<bool>
+    var changed = List<String>.new()
+    if earlier != null && !declarations_erred {
+        var today: Today = Today.of(declaring, input, units)
+        stale = earlier.stale(mut today, mut input.types, files, units, functions)
+        changed = own today.changed
+    } else {
+        stale = List<bool>.new()
+    }
     workspace.rules->exchange_job(mut input, mut image.module.bodies, mut diags)
     let bodies: usize = functions.jobs.len()
     let backwards: bool = request.backwards && !producing
@@ -592,6 +604,7 @@ pub fn check_package(
             }
         }
         let before: usize = workspace.rules.diags.items.len()
+        let candidates: usize = authority.candidates.len()
         let export_root: bool = (
             job.export_entry == ExportEntry.Package
             && !tables::is_test_file(workspace.rules.src.name)
@@ -687,6 +700,7 @@ pub fn check_package(
                 BodyOutcome.Unparsed => {}
             }
         }
+        var silent: bool = workspace.rules.diags.items.len() == before
         // The written body owns shared errors. Keep writable-only errors
         // outside the call-reach ranges: they invalidate the pair even when
         // nothing calls the synthetic function.
@@ -905,6 +919,23 @@ pub fn check_package(
             errors_end,
         )
         (own reader).end()
+        if records {
+            // An inserted type rewrites the source.
+            silent = (
+                silent
+                && workspace.typed.len() == 0
+                && workspace.lacks == 0
+                && authority.candidates.len() == candidates
+            )
+            let who: Asker
+            if job.test_ {
+                who = Asker{ kind: VisitKind.Test, of: u64(mono.walk.tests.len() - 1) }
+            } else {
+                who = Asker{ kind: VisitKind.Function, of: u64(job.slot) }
+            }
+            let text: identity::Answer = body_text(workspace.rules.src, workspace.rules.file, job)
+            mono.log->take(who, silent, text, nth)
+        }
     }
     // No reader from here on, but in the pass over the instances (`CheckMono.specialize`), where each
     // instance and each type has its own. Nothing else that the passes below work out is kept for
@@ -1106,6 +1137,7 @@ pub fn check_package(
         cells::close_declarations()
         var result: !tables::BodyError = mono->specialize(mut checker, reached, mut templates)
         cells::open_declarations()
+        mono->end_visit()
         mem::swap(mut checker.out, mut image.module.bodies)
         if result.error == null && image.keep {
             let entries: checked::Run<checked::FnEntry>!tables::BodyError = checker->export_fn_entries(
@@ -1136,6 +1168,21 @@ pub fn check_package(
     }
     if image.keep && has_error(diags.items) {
         image.keep = false
+    }
+    if records && !declarations_erred {
+        var today: Today = Today.of(declaring, input, units)
+        let log: ReadLog = mem::replace(mut mono.log, ReadLog{ .. })
+        let now: Record = mono.record(own log, mut today, mut input.types, files, units, functions)
+        if image.reuse_report != null {
+            image.reuse_report->append(now.report())
+            if earlier != null {
+                image.reuse_report->append(own changed)
+                image.reuse_report->append(earlier.differences(stale, now))
+            }
+        }
+        if !has_error(diags.items) {
+            image.record = own now
+        }
     }
     if image.keep {
         var env = BodyInput.new(tables::TypeStore.new(null))

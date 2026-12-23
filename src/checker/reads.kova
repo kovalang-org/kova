@@ -1,0 +1,806 @@
+//! What a check's results rest on. A *unit* is a body, or an instance or a type that the pass over
+//! the instances visits, with all its readers. `ReadLog` takes what each reader noted when it ends,
+//! by the numbers of this build. At the end `record` makes a `Record` of it, which names each thing
+//! by its identity: what each unit read with the answer it got, and the units whose results it
+//! needs. A later check asks today's tables the same: `Record.stale`.
+//!
+//! A unit that said anything, or read what can't be asked again, isn't recorded, nor is one that
+//! needs such a unit.
+
+import kova_compiler::ast
+import kova_compiler::cells
+import kova_compiler::checked
+import kova_compiler::diag
+import kova_compiler::identity
+import kova_compiler::tables
+
+struct ReadLog {
+    asked: List<cells::Noted> = List<cells::Noted>.new(),
+    // By question and row, one more than its place in `asked`, for the reads with no name.
+    rows: List<List<u32>> = List<List<u32>>.new(),
+    others: Map<cells::Noted, u32> = Map<cells::Noted, u32>.new(),
+    // By place in `asked`, one more than the last unit that read it.
+    last: List<u32> = List<u32>.new(),
+    units: List<ReadUnit> = List<ReadUnit>.new(),
+    // The places of each unit's reads, one unit after another.
+    reads: List<u32> = List<u32>.new(),
+}
+
+// One reader's part of a unit.
+struct ReadUnit {
+    who: Asker,
+    first: usize,
+    count: usize,
+    // Whether a later check could ask all it read again, and it said nothing.
+    known: bool,
+    // Of a body.
+    text: ?identity::Answer,
+    job: ?usize,
+}
+
+// A number this far on is in no table by place.
+const MOST_ROWS: u64 = 1 << 24
+
+fn (l: mut ReadLog)->place(read: cells::Noted) u32 {
+    let next = u32(l.asked.len())
+    if read.name == 0 && read.of < MOST_ROWS {
+        for l.rows.len() <= usize(read.tag) {
+            l.rows->push(List<u32>.new())
+        }
+        let row: mut List<u32> = mut l.rows[usize(read.tag)]
+        for row.len() <= usize(read.of) {
+            row->push(0)
+        }
+        let had: u32 = row[usize(read.of)]
+        if had != 0 {
+            return had - 1
+        }
+        row[usize(read.of)] = next + 1
+    } else {
+        let had: ?u32 = l.others.get(read)
+        if had != null {
+            return had
+        }
+        l.others->put(read, next)
+    }
+    l.asked->push(read)
+    l.last->push(0)
+    return next
+}
+
+// Takes what the last reader noted, for the unit `who`. `silent` is false if it said anything.
+fn (l: mut ReadLog)->take(who: Asker, silent: bool, text: ?identity::Answer, job: ?usize) {
+    let first: usize = l.reads.len()
+    let known: bool = silent && cells::all_noted()
+    // One more than the unit's place.
+    let mark = u32(l.units.len()) + 1
+    var i: usize = 0
+    for known && i < cells::noted_reads() {
+        let k: u32 = l->place(cells::noted_read(i))
+        if l.last[usize(k)] != mark {
+            l.last[usize(k)] = mark
+            l.reads->push(k)
+        }
+        i += 1
+    }
+    l.units->push(
+        ReadUnit{
+            who: who,
+            first: first,
+            count: l.reads.len() - first,
+            known: known,
+            text: text,
+            job: job,
+        },
+    )
+}
+
+struct Recorded {
+    tag: u32,
+    about: identity::Identity,
+    name: u64,
+    says: identity::Answer,
+    // About all that the table has.
+    whole: bool,
+}
+
+struct Unit {
+    id: identity::Identity,
+    text: ?identity::Answer,
+    // For messages.
+    shown: String,
+    reads: List<u32> = List<u32>.new(),
+    needs: List<u32> = List<u32>.new(),
+}
+
+pub struct Record {
+    questions: List<Recorded> = List<Recorded>.new(),
+    units: List<Unit> = List<Unit>.new(),
+    // Not recorded only as nothing reaches them.
+    unreached: Set<identity::Identity> = Set<identity::Identity>.new(),
+    // For the report: how many units of each kind there are, recorded or not.
+    kinds: Map<String, u32> = Map<String, u32>.new(),
+    left_out: Map<String, LeftOut> = Map<String, LeftOut>.new(),
+}
+
+// Units that weren't recorded for one reason: themselves, or as they need one that has it.
+struct LeftOut {
+    count: u32 = 0,
+    needing: u32 = 0,
+    first: String,
+}
+
+// Today's tables, to answer from.
+struct Today {
+    answers: tables::Answers,
+    // By question, the number of each item it has, by identity.
+    numbers: Map<u32, Map<identity::Identity, u64>> = Map<u32, Map<identity::Identity, u64>>.new(),
+    // By question and item, its names by their hash.
+    names: Map<[2]u64, Map<u64, String>> = Map<[2]u64, Map<u64, String>>.new(),
+    // The functions a file calls by their bare names are a table of the open file, this one.
+    scopes: FunctionScopes = FunctionScopes{ .. },
+    open: ?u64 = null,
+    // For the report: the questions of a record that have another answer today.
+    changed: List<String> = List<String>.new(),
+}
+
+// A name that nothing has.
+const NAME_OF_NOTHING: String = "\n"
+
+fn Today.of(declaring: cells::Declarations, input: BodyInput, units: []tables::Unit) Today {
+    var headers = List<?tables::KnownHeader>.new()
+    for h in input.headers.all() {
+        if h == null {
+            headers->push(null)
+        } else {
+            headers->push(
+                tables::KnownHeader{ shown: h.shown.clone(), digest: header_fingerprint(h.table) },
+            )
+        }
+    }
+    let names: identity::Names = input.types.identities(declaring, units)
+    return Today{ answers: tables::Answers.new(declaring, input.types, own names, own headers), .. }
+}
+
+// The answer to a read as it is noted, null where there is none that can be stored.
+fn (t: mut Today)->answer(
+    types: mut tables::TypeStore,
+    scopes: []tables::FileScope,
+    units: []tables::Unit,
+    functions: PackageFunctions,
+    read: cells::Noted,
+) ?identity::Answer {
+    let q: cells::Question = cells::QUESTIONS[usize(read.tag)]
+    if q == cells::Question.Callee && t.open != read.of {
+        t.open = read.of
+        t.scopes->activate(cells::Declarations.new(), usize(read.of), units, functions, mut types)
+    }
+    if q == cells::Question.Holding {
+        return t.answers->holds(types, u32(read.of))
+    }
+    let name: ?String
+    if read.name != 0 {
+        name = t->name_of(types, q, read)
+    } else {
+        name = null
+    }
+    return t.answers->answer(types, scopes, tables::Asked{ question: q, of: read.of, name: name })
+}
+
+fn (t: mut Today)->name_of(
+    types: tables::TypeStore,
+    q: cells::Question,
+    read: cells::Noted,
+) String {
+    if read.name == cells::name_hash("") {
+        return ""
+    }
+    let key: [2]u64 = [u64(read.tag), read.of]
+    if !t.names.contains(key) {
+        var by_hash = Map<u64, String>.new()
+        for name in t.answers.names_of(types, q, read.of) ?? List<String>.new() {
+            by_hash->put(cells::name_hash(name), name.clone())
+        }
+        t.names->put(key, own by_hash)
+    }
+    let known: ?Map<u64, String> = t.names.get(key)
+    if known == null {
+        return NAME_OF_NOTHING
+    }
+    return known.get(read.name).clone() ?? NAME_OF_NOTHING
+}
+
+// The number that a recorded question's item has today.
+fn (t: mut Today)->number_of(types: tables::TypeStore, r: Recorded) ?u64 {
+    if !t.numbers.contains(r.tag) {
+        let q: cells::Question = cells::QUESTIONS[usize(r.tag)]
+        var by_id = Map<identity::Identity, u64>.new()
+        // The table of a file's calls is there only while the file is open.
+        let whose: cells::Question
+        if q == cells::Question.Callee {
+            whose = cells::Question.File
+        } else {
+            whose = q
+        }
+        for n in t.answers.numbers(types, whose) {
+            let id: ?identity::Identity = t.answers.subject(types, q, n)
+            if id != null {
+                by_id->put(id, n)
+            }
+        }
+        let any: ?identity::Identity = t.answers.subject(types, q, u64.MAX)
+        if any != null {
+            by_id->put(any, u64.MAX)
+        }
+        t.numbers->put(r.tag, own by_id)
+    }
+    let known: ?Map<identity::Identity, u64> = t.numbers.get(r.tag)
+    if known == null {
+        return null
+    }
+    return known.get(r.about)
+}
+
+// The text of a body with its header and its marks.
+fn body_text(src: diag::Source, file: ast::File, job: PackageJob) identity::Answer {
+    var start: u32 = job.span.start
+    let d: ast::Decl = file.decls[job.decl]
+    let marks: []ast::Mark
+    match d {
+        ast::Decl.Func => marks = d.value.marks
+        ast::Decl.Test => marks = d.value.marks
+        _ => marks = []
+    }
+    for m in marks {
+        if m.start < start {
+            start = m.start
+        }
+    }
+    return identity::Answer.of_text(src.text[usize(start)..<usize(job.span.end)])
+}
+
+fn (t: Today).test_id(units: []tables::Unit, job: PackageJob) ?identity::Identity {
+    let file: ?identity::Identity = t.answers.names().files.get(u32(job.unit), identity::Kind.File)
+    if file == null {
+        return null
+    }
+    return identity::Identity.of(identity::Kind.Test, [file], test_name(units, job), 0)
+}
+
+fn test_name(units: []tables::Unit, job: PackageJob) String {
+    let d: ast::Decl = units[job.unit].file.decls[job.decl]
+    match d {
+        ast::Decl.Test => return d.value.name.clone()
+        _ => return ""
+    }
+}
+
+// A unit on its way into a record, by the numbers of this build.
+struct Draft {
+    who: Asker,
+    text: ?identity::Answer = null,
+    job: ?usize = null,
+    id: ?identity::Identity = null,
+    shown: String = "",
+    reads: List<u32> = List<u32>.new(),
+    // Why it can't be recorded.
+    why: ?String = null,
+}
+
+// Keeps the first reason.
+fn (d: mut Draft)->lacks(why: String) {
+    if d.why == null {
+        d.why = why.clone()
+    }
+}
+
+fn (m: CheckMono).name_unit(
+    d: mut Draft,
+    today: Today,
+    types: tables::TypeStore,
+    units: []tables::Unit,
+    functions: PackageFunctions,
+) {
+    let names: identity::Names = today.answers.names()
+    let number = u32(d.who.of & 0xFFFFFFFF)
+    var within = List<identity::Identity>.new()
+    var first: ?identity::Identity = null
+    match d.who.kind {
+        VisitKind.Function => {
+            let row: tables::SignatureRow = types.loaded_declaration(number)
+            d.shown = row.name.clone()
+            d.id = names.functions.get(number, identity::Kind.Function)
+            if d.text == null && row.callee.kind == tables::SignatureKind.Declared {
+                // What the compiler writes for a type's marks.
+                d.why = "no text"
+            }
+            return
+        }
+        VisitKind.Test => {
+            if d.job == null {
+                return
+            }
+            d.shown = "test ${test_name(units, functions.jobs[d.job])}"
+            d.id = today.test_id(units, functions.jobs[d.job])
+            return
+        }
+        VisitKind.Instance => {
+            let slot: u32 = m.paths[usize(number)].slot
+            d.shown = "instance ${number}"
+            first = names.functions.get(slot, identity::Kind.Function)
+            if first != null {
+                within->push(first)
+            }
+            for t in m.walk.arguments(m.walk.instances[usize(number)].type_args) {
+                let arg: ?identity::Identity = names.type_of(t)
+                if arg == null {
+                    first = null
+                } else {
+                    within->push(arg)
+                }
+            }
+        }
+        VisitKind.Type => {
+            d.shown = "type ${types.row(number).name}"
+            first = names.types.get(number, identity::Kind.Type)
+            if first != null {
+                within->push(first)
+            }
+        }
+        VisitKind.Format => {
+            d.shown = "format ${number}"
+            first = names.type_of(checked::Type.of_word(d.who.of))
+            if first != null {
+                within->push(first)
+            }
+        }
+    }
+    if first != null {
+        d.id = identity::Identity.of(identity::Kind.Visit, within, "", u64(d.who.kind.tag()))
+    }
+}
+
+fn (k: VisitKind).tag() u8 {
+    match k {
+        VisitKind.Function => return 0
+        VisitKind.Test => return 1
+        VisitKind.Instance => return 2
+        VisitKind.Type => return 3
+        VisitKind.Format => return 4
+    }
+}
+
+// Marks each unit that needs a marked one, directly or through others. For each marked unit, one
+// that was marked before and that it needs, or itself.
+fn spread(needs: []List<u32>, marked: mut List<bool>) List<u32> {
+    var root = List<u32>.new()
+    var needed_by = List<List<u32>>.new()
+    for _ in needs {
+        needed_by->push(List<u32>.new())
+    }
+    for i, all in needs {
+        for k in all {
+            needed_by[usize(k)]->push(u32(i))
+        }
+    }
+    var work = List<u32>.new()
+    for i, m in marked {
+        root->push(u32(i))
+        if m {
+            work->push(u32(i))
+        }
+    }
+    for let k = work->pop() {
+        for i in needed_by[usize(k)] {
+            if !marked[usize(i)] {
+                marked[usize(i)] = true
+                root[usize(i)] = root[usize(k)]
+                work->push(i)
+            }
+        }
+    }
+    return root
+}
+
+// What the reads of one kind of this build come down to: places in `asking`, or why they can't
+// be stored.
+struct Leaves {
+    all: List<u32> = List<u32>.new(),
+    lacking: ?u32 = null,
+}
+
+// Ends the log. The types that bodies made have their rows, so this comes after all of them.
+fn (m: CheckMono).record(
+    log: own ReadLog,
+    today: mut Today,
+    types: mut tables::TypeStore,
+    scopes: []tables::FileScope,
+    units: []tables::Unit,
+    functions: PackageFunctions,
+) Record {
+    var drafts = List<Draft>.new()
+    var by_who = Map<Asker, u32>.new()
+    // By place in `asked`.
+    var leaves = List<?Leaves>.filled(log.asked.len(), null)
+    var asking = List<cells::Noted>.new()
+    var asking_at = Map<cells::Noted, u32>.new()
+    for u in log.units {
+        let had: ?u32 = by_who.get(u.who)
+        let at: usize
+        if had == null {
+            at = drafts.len()
+            by_who->put(u.who, u32(at))
+            drafts->push(Draft{ who: u.who, .. })
+        } else {
+            at = usize(had)
+        }
+        let d: mut Draft = mut drafts[at]
+        if u.text != null {
+            d.text = u.text
+            d.job = u.job
+        }
+        if !u.known {
+            d.why = "a message, or a read with no question"
+        }
+        for k in log.reads[u.first..<(u.first + u.count)] {
+            d.reads->push(k)
+            if leaves[usize(k)] != null {
+                continue
+            }
+            let read: cells::Noted = log.asked[usize(k)]
+            var out = List<cells::Noted>.new()
+            var found = Leaves{ .. }
+            if read.tag == cells::Question.CheckedBody.tag() {
+                // Its own, or one of the library: each body has its rows in a store of its own.
+            } else if (
+                usize(read.tag) >= cells::QUESTIONS.len()
+                || !today.answers.rests_on(types, cells::QUESTIONS[usize(read.tag)], read, mut out)
+            ) {
+                found.lacking = read.tag
+            }
+            for leaf in out {
+                let known: ?u32 = asking_at.get(leaf)
+                if known == null {
+                    asking_at->put(leaf, u32(asking.len()))
+                    found.all->push(u32(asking.len()))
+                    asking->push(leaf)
+                } else {
+                    found.all->push(known)
+                }
+            }
+            leaves[usize(k)] = own found
+        }
+    }
+    var questions = List<?Recorded>.filled(asking.len(), null)
+    // Those about the calls of a file last, one file after another.
+    var order = List<[2]u64>.new()
+    for k, read in asking {
+        if read.tag == cells::Question.Callee.tag() {
+            order->push([read.of + 1, u64(k)])
+        } else {
+            order->push([0, u64(k)])
+        }
+    }
+    order->sort_by(first_before)
+    for o in order {
+        let read: cells::Noted = asking[usize(o[1])]
+        let q: cells::Question = cells::QUESTIONS[usize(read.tag)]
+        let about: ?identity::Identity = today.answers.subject(types, q, read.of)
+        if about == null {
+            continue
+        }
+        let says: ?identity::Answer = today->answer(mut types, scopes, units, functions, read)
+        if says == null {
+            continue
+        }
+        questions[usize(o[1])] = Recorded{
+            tag: read.tag,
+            about: about,
+            name: read.name,
+            says: says,
+            whole: read.of == u64.MAX || read.name == cells::name_hash(""),
+        }
+    }
+    var record = Record{ .. }
+    var needs = List<List<u32>>.new()
+    var ids = Map<identity::Identity, u32>.new()
+    for i in 0..<drafts.len() {
+        m.name_unit(mut drafts[i], today, types, units, functions)
+        let id: ?identity::Identity = drafts[i].id
+        if id == null {
+            drafts[i]->lacks("no identity")
+        } else {
+            let twin: ?u32 = ids.get(id)
+            if twin != null {
+                drafts[i].why = "two of one identity"
+                drafts[usize(twin)].why = "two of one identity"
+            }
+            ids->put(id, u32(i))
+        }
+        needs->push(List<u32>.new())
+        if drafts[i].who.kind == VisitKind.Instance {
+            // An instance is as good as its template.
+            let slot: u32 = m.paths[usize(drafts[i].who.of)].slot
+            let template: ?u32 = by_who.get(Asker{ kind: VisitKind.Function, of: u64(slot) })
+            if template != null {
+                needs[i]->push(template)
+            } else if slot >= types.first_signature() {
+                drafts[i]->lacks("no template")
+            }
+        }
+    }
+    for e in m.edges {
+        let by: ?u32 = by_who.get(e.by)
+        let made: ?u32 = by_who.get(e.made)
+        if by != null && made != null && by != made {
+            needs[usize(by)]->push(made)
+        } else if by != null && made == null && e.skipped {
+            // Something may reach it one day, and what it asks for is visited then.
+            let d: mut Draft = mut drafts[usize(by)]
+            if d.why == null && d.id != null {
+                record.unreached->add(d.id)
+            }
+            d->lacks("nothing reaches it, and it asks for what nobody visits")
+        }
+    }
+    var out = List<bool>.new()
+    var last = List<u32>.filled(questions.len(), 0)
+    for i in 0..<drafts.len() {
+        var reads = List<u32>.new()
+        var lacking: ?u32 = null
+        for k in drafts[i].reads {
+            let found: ?Leaves = leaves[usize(k)]
+            if found == null {
+                continue
+            }
+            if found.lacking != null {
+                lacking = found.lacking
+            }
+            for leaf in found.all {
+                if questions[usize(leaf)] == null {
+                    lacking = asking[usize(leaf)].tag
+                }
+                if last[usize(leaf)] != u32(i) + 1 {
+                    last[usize(leaf)] = u32(i) + 1
+                    reads->push(leaf)
+                }
+            }
+        }
+        if lacking != null {
+            let q: usize = usize(lacking)
+            if q < cells::QUESTIONS.len() {
+                drafts[i]->lacks("the question ${cells::QUESTIONS[q]}")
+            } else {
+                drafts[i]->lacks("question ${q}")
+            }
+        }
+        drafts[i].reads = own reads
+        out->push(drafts[i].why != null)
+    }
+    let root: List<u32> = spread(needs, mut out)
+    var unit_at = List<u32>.filled(drafts.len(), 0)
+    var question_at = List<?u32>.filled(questions.len(), null)
+    var kept: u32 = 0
+    for i in 0..<drafts.len() {
+        let kind = "${drafts[i].who.kind}"
+        record.kinds->put(kind.clone(), (record.kinds.get(kind) ?? 0) + 1)
+        if out[i] {
+            let cause: Draft = drafts[usize(root[i])]
+            record->leave_out(cause.why ?? "", cause.shown, usize(root[i]) == i)
+            continue
+        }
+        unit_at[i] = kept
+        kept += 1
+    }
+    for i in 0..<drafts.len() {
+        let id: ?identity::Identity = drafts[i].id
+        if out[i] || id == null {
+            continue
+        }
+        var unit = Unit{ id: id, text: drafts[i].text, shown: drafts[i].shown.clone(), .. }
+        for leaf in drafts[i].reads {
+            let q: ?Recorded = questions[usize(leaf)]
+            if question_at[usize(leaf)] == null && q != null {
+                question_at[usize(leaf)] = u32(record.questions.len())
+                record.questions->push(q)
+            }
+            unit.reads->push(question_at[usize(leaf)] ?? 0)
+        }
+        for k in needs[i] {
+            unit.needs->push(unit_at[usize(k)])
+        }
+        record.units->push(own unit)
+    }
+    return record
+}
+
+fn first_before(a: [2]u64, b: [2]u64) bool {
+    return a[0] < b[0] || (a[0] == b[0] && a[1] < b[1])
+}
+
+fn (r: mut Record)->leave_out(why: String, shown: String, itself: bool) {
+    var had: LeftOut = r.left_out->remove(why) ?? LeftOut{ first: shown.clone(), .. }
+    if itself {
+        had.count += 1
+    } else {
+        had.needing += 1
+    }
+    r.left_out->put(why.clone(), own had)
+}
+
+// For each unit whether its result may differ today: its text or an answer does, or it needs one
+// for which that holds.
+fn (r: Record).stale(
+    today: mut Today,
+    types: mut tables::TypeStore,
+    scopes: []tables::FileScope,
+    units: []tables::Unit,
+    functions: PackageFunctions,
+) List<bool> {
+    var texts = Map<identity::Identity, identity::Answer>.new()
+    for job in functions.jobs {
+        let id: ?identity::Identity
+        if job.test_ {
+            id = today.test_id(units, job)
+        } else {
+            id = today.answers.names().functions.get(job.slot, identity::Kind.Function)
+        }
+        if id != null {
+            texts->put(id, body_text(units[job.unit].src, units[job.unit].file, job))
+        }
+    }
+    let none: ?identity::Answer = today.answers->none()
+    var order = List<[2]u64>.new()
+    for k, q in r.questions {
+        let n: ?u64 = today->number_of(types, q)
+        if n == null {
+            order->push([u64.MAX, u64(k)])
+        } else if q.tag == cells::Question.Callee.tag() {
+            order->push([n + 1, u64(k)])
+        } else {
+            order->push([0, u64(k)])
+        }
+    }
+    order->sort_by(first_before)
+    var same = List<bool>.filled(r.questions.len(), false)
+    for o in order {
+        let q: Recorded = r.questions[usize(o[1])]
+        let now: ?identity::Answer
+        let n: ?u64 = today->number_of(types, q)
+        if n == null {
+            now = none
+        } else {
+            let read = cells::Noted{ tag: q.tag, of: n, name: q.name }
+            now = today->answer(mut types, scopes, units, functions, read)
+        }
+        same[usize(o[1])] = now != null && now == q.says
+        if !same[usize(o[1])] {
+            today.changed->push("another answer: ${cells::QUESTIONS[usize(q.tag)]} of ${n ?? 0}")
+        }
+    }
+    var marked = List<bool>.new()
+    var needs = List<List<u32>>.new()
+    for u in r.units {
+        var stale = false
+        if u.text != null {
+            let now: ?identity::Answer = texts.get(u.id)
+            stale = now == null || now != u.text
+        }
+        for k in u.reads {
+            stale = stale || !same[usize(k)]
+        }
+        marked->push(stale)
+        needs->push(u.needs.clone())
+    }
+    spread(needs, mut marked)
+    return marked
+}
+
+// What a check of everything found against `r`, whose units that aren't `stale` would have been
+// left out: each of those must be there again and need the same.
+fn (r: Record).differences(stale: []bool, now: Record) List<String> {
+    var at = Map<identity::Identity, u32>.new()
+    for i, u in now.units {
+        at->put(u.id, u32(i))
+    }
+    var out = List<String>.new()
+    var many: usize = 0
+    for i, u in r.units {
+        if stale[i] {
+            many += 1
+            continue
+        }
+        let k: ?u32 = at.get(u.id)
+        if k == null {
+            // An instance or a type is gone when nobody needs it: each unit's needs are compared.
+            if u.text != null && !now.unreached.contains(u.id) {
+                out->push("differs: ${u.shown} isn't there any more, or says something")
+            }
+            continue
+        }
+        let today: Unit = now.units[usize(k)]
+        if today.text != u.text {
+            out->push("differs: ${u.shown} has another text")
+        }
+        var needs = Set<identity::Identity>.new()
+        for n in u.needs {
+            needs->add(r.units[usize(n)].id)
+        }
+        var found = Set<identity::Identity>.new()
+        for n in today.needs {
+            found->add(now.units[usize(n)].id)
+            if !needs.contains(now.units[usize(n)].id) {
+                out->push("differs: ${u.shown} needs ${now.units[usize(n)].shown} too")
+            }
+        }
+        if needs.len() != found.len() {
+            out->push("differs: ${u.shown} needs ${needs.len()}, not ${found.len()}")
+        }
+    }
+    out->push("${many} of ${r.units.len()} stale")
+    return out
+}
+
+// All that is recorded, in an order that isn't this build's.
+fn (r: Record).shown() String {
+    var units = List<String>.new()
+    for u in r.units {
+        var parts = List<String>.new()
+        for k in u.reads {
+            let q: Recorded = r.questions[usize(k)]
+            parts->push("asks ${q.tag} ${q.about.shown()} ${q.name} ${q.says.shown()}")
+        }
+        for k in u.needs {
+            parts->push("needs ${r.units[usize(k)].id.shown()}")
+        }
+        parts->sort()
+        var text: String = u.id.shown()
+        if u.text != null {
+            text->append(" ${u.text.shown()}")
+        }
+        var last = ""
+        for p in parts {
+            if p != last {
+                text->append("\n${p}")
+            }
+            last = p.clone()
+        }
+        units->push(own text)
+    }
+    units->sort()
+    var all = ""
+    for u in units {
+        all->append(u)
+        all->append("\n")
+    }
+    return all
+}
+
+// One line for each kind of unit, for each reason to leave units out, and for each question.
+fn (r: Record).report() List<String> {
+    var out = List<String>.new()
+    out->push("${r.units.len()} units and ${r.questions.len()} questions recorded")
+    out->push("record ${identity::Answer.of_text(r.shown()).shown()}")
+    for e in r.kinds.entries() {
+        out->push("${e.value} of kind ${e.key}")
+    }
+    for e in r.left_out.entries() {
+        let v: LeftOut = e.value
+        out->push("${v.count} left out, and ${v.needing} that need them: ${e.key}, as `${v.first}`")
+    }
+    var askers = Map<String, u32>.new()
+    for u in r.units {
+        for k in u.reads {
+            let q: Recorded = r.questions[usize(k)]
+            var name = "${cells::QUESTIONS[usize(q.tag)]}"
+            if q.whole {
+                name = "all of ${name}"
+            }
+            askers->put(name.clone(), (askers.get(name) ?? 0) + 1)
+        }
+    }
+    for e in askers.entries() {
+        out->push("asked by ${e.value}: ${e.key}")
+    }
+    return out
+}

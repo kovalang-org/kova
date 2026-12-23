@@ -39,7 +39,7 @@ struct InstancePath {
 
 // What the pass over the instances works through. Each has a reader of its own, one for each part
 // where others are visited in between, and rests on what those noted.
-enum VisitKind implements std::Equality {
+enum VisitKind implements std::Equality, std::Hash {
     // A body that is no template, by its slot.
     Function,
     // By its ordinal.
@@ -52,7 +52,7 @@ enum VisitKind implements std::Equality {
     Format,
 }
 
-struct Asker {
+struct Asker implements std::Equality, std::Hash {
     kind: VisitKind,
     of: u64,
 }
@@ -61,6 +61,8 @@ struct Asker {
 struct VisitEdge {
     by: Asker,
     made: Asker,
+    // Not visited for `by`, which nothing reaches.
+    skipped: bool,
 }
 
 struct CheckMono {
@@ -82,16 +84,32 @@ struct CheckMono {
     // Who asked for what, while reads are recorded.
     edges: List<VisitEdge> = List<VisitEdge>.new(),
     records: bool = false,
+    log: ReadLog = ReadLog{ .. },
 }
 
 fn (m: mut CheckMono)->begin(kind: VisitKind, of: u64) cells::Reader {
+    m->end_visit()
     m.visit = Asker{ kind: kind, of: of }
     return cells::Reader.begin()
 }
 
+// What the last visit read is noted until the next begins.
+fn (m: mut CheckMono)->end_visit() {
+    if m.records && m.visit != null {
+        m.log->take(m.visit, true, null, null)
+    }
+    m.visit = null
+}
+
 fn (m: mut CheckMono)->asks_for(kind: VisitKind, of: u64) {
     if m.records && m.visit != null {
-        m.edges->push(VisitEdge{ by: m.visit, made: Asker{ kind: kind, of: of } })
+        m.edges->push(
+            VisitEdge{
+                by: m.visit,
+                made: Asker{ kind: kind, of: of },
+                skipped: !m.reached && !m.checking,
+            },
+        )
     }
 }
 
@@ -208,6 +226,8 @@ fn (m: mut CheckMono)->call_via(
         return
     }
     if c.input.types.is_endless(slot) || c.input.types.endless_fn(sig, m.reached) {
+        // Said where the function is declared.
+        cells::reads_unknown()
         return
     }
     var args = List<checked::Type>.new()
@@ -496,6 +516,7 @@ fn (m: CheckMono).report_instance(
     message: own String,
     fix: own String,
 ) {
+    cells::reads_unknown()
     let src: diag::Source = c.input.files.source(at.unit)
     for k in 0..<c.diags.items.len() {
         let d: diag::Diagnostic = c.diags.items[k]
@@ -717,7 +738,7 @@ fn (m: mut CheckMono)->drain(c: mut Rules, templates: mut StdTemplates) !tables:
     m.to = checked::Run<checked::Type>{ .. }
     c.input.types.blame = null
     m.current = null
-    m.visit = null
+    m->end_visit()
     m.reached = was
 }
 

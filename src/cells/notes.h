@@ -40,6 +40,8 @@ void kova_notes_row(uint32_t kind, uint64_t a);
 // About a key of two words.
 void kova_notes_pair(uint32_t kind, uint64_t a, uint64_t b);
 void kova_notes_name(uint32_t kind, uint64_t a, const uint8_t *name, size_t len);
+// What a name is noted as.
+uint64_t kova_notes_hash(const uint8_t *name, size_t len);
 size_t kova_notes_count(void);
 uint64_t kova_notes_at(size_t i);
 bool kova_notes_storable(void);
