@@ -11,6 +11,7 @@ import std::stdout
 import kova_compiler::ast
 import kova_compiler::c_build
 import kova_compiler::c_table
+import kova_compiler::cells
 import kova_compiler::checked
 import kova_compiler::checker
 import kova_compiler::diag
@@ -19,6 +20,7 @@ import kova_compiler::image
 import kova_compiler::lexer
 import kova_compiler::package
 import kova_compiler::parser
+import kova_compiler::reuse
 import kova_compiler::std_assets
 import kova_compiler::store
 import kova_compiler::target
@@ -445,6 +447,20 @@ fn (t: CheckTarget).check(
         }
     }
     var trial: CheckTrial = own prepared
+    var filler: ?reuse::Filler = null
+    let library: ?StdInputs = trial.input.std_inputs(io)
+    if library != null && !inv.enabled {
+        let earlier: reuse::Found = t.reuse(resolved, trial.input, library, io)
+        match earlier {
+            reuse::Found.Alone => {}
+            reuse::Found.Use => trial.assets.record = earlier_record(earlier.file, io)
+            reuse::Found.Fill => {
+                cells::record_reads()
+                filler = own earlier.filler
+            }
+        }
+    }
+    trial.assets.inputs = own library
     let installed: ?tables::Prefix = trial.assets->take_prefix(trial.input, io)
     let checked_: CheckAttempt!tables::RowError = trial.input.attempt(
         mut trial.assets,
@@ -453,8 +469,17 @@ fn (t: CheckTarget).check(
         mut inv,
         io,
     )
+    // A trial of the fixes below is a check of another program.
+    let record: ?checker::Record = mem::replace(mut trial.assets.record, null)
     if checked_.error != null {
         return refuse("driver/diagnose:diagnoseWith", input, mut inv, io)
+    }
+    if filler != null && record != null {
+        filler->add(RECORD, record.bytes(), io)
+        // Without the file the next check fills it.
+        if (own filler).publish(io) {}
+    } else {
+        filler = null
     }
     match checked_ {
         CheckAttempt.ReadFailed => {
@@ -507,6 +532,8 @@ fn show_gap(gap: tables::CheckGap, inv: mut checker::CheckInventory, io: std::Io
 // immutable directories survive; verification and decoding are per program.
 struct CommandStd {
     loaded: bool = false,
+    // Of the installed library, if they were asked for before it is read.
+    inputs: ?StdInputs = null,
     prefix: ?tables::Prefix = null,
     packs: std_assets::InstalledPacks = std_assets::InstalledPacks{ .. },
     packs_loaded: bool = false,
@@ -517,7 +544,14 @@ struct CommandStd {
 fn (assets: mut CommandStd)->take_prefix(input: CheckInput, io: std::Io) ?tables::Prefix {
     if !assets.loaded {
         assets.loaded = true
-        return input.read_prefix(io)
+        var inputs: ?StdInputs = mem::replace(mut assets.inputs, null)
+        if inputs == null {
+            inputs = input.std_inputs(io)
+        }
+        if inputs == null {
+            return null
+        }
+        return inputs.installed_prefix(io)
     }
     if assets.prefix != null {
         assets.prefix->reset_checks()
@@ -1106,7 +1140,7 @@ fn (input: CheckInput).attempt(
         image.census = checker::FactsCensus.begin(input.dir)
     }
     image.record = mem::replace(mut assets.record, null)
-    if env::get("KOVA_REUSE_REPORT", io) != null {
+    if env::get("KOVA_INTERNAL_REUSE_REPORT", io) != null {
         image.reuse_report = List<String>.new()
     }
     let gap: ?tables::CheckGap = try checker::check_package(
@@ -1465,7 +1499,8 @@ fn diagnosed(items: []diag::Diagnostic, file: String) bool {
     return false
 }
 
-fn (input: CheckInput).read_prefix(io: std::Io) ?tables::Prefix {
+// Null where the check doesn't use the installed library.
+fn (input: CheckInput).std_inputs(io: std::Io) ?StdInputs {
     if (
         input.std_texts != null
         || input.build_for != host::running_target()
@@ -1473,12 +1508,20 @@ fn (input: CheckInput).read_prefix(io: std::Io) ?tables::Prefix {
     ) {
         return null
     }
-    return installed_std(input.fresh, io)
+    return installed_inputs(input.fresh, io)
+}
+
+fn installed_std(fresh: bool, io: std::Io) ?tables::Prefix {
+    let inputs: ?StdInputs = installed_inputs(fresh, io)
+    if inputs == null {
+        return null
+    }
+    return inputs.installed_prefix(io)
 }
 
 // The producer's build includes std. For external sources, prove that binding
 // before computing the expected stamps, never using the image as its own key.
-fn installed_std(fresh: bool, io: std::Io) ?tables::Prefix {
+fn installed_inputs(fresh: bool, io: std::Io) ?StdInputs {
     if env::get("KOVA_INTERNAL_NO_STD_PREFIX_IMAGE", io) != null {
         return null
     }
@@ -1505,6 +1548,14 @@ fn installed_std(fresh: bool, io: std::Io) ?tables::Prefix {
         env::get("KOVA_SELFHOST_RUNTIME_ID", io) != null
         && bootstrap_runtime_digest(io) != inputs.build
     ) {
+        return null
+    }
+    return inputs
+}
+
+fn (inputs: StdInputs).installed_prefix(io: std::Io) ?tables::Prefix {
+    let file: ?String = installed_prefix_path(io)
+    if file == null {
         return null
     }
     let machine: target::Target = host::running_target()

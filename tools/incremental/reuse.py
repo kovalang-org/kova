@@ -52,8 +52,8 @@ FLAGS = {'check': (), 'build': ('--no-cache',), 'test': ('--no-cache',)}  # noth
 
 def switches(store):
     """The environment of a command that fills or reuses `store`, whatever the program's size; of a clean one for None."""
-    return {'KOVA_REUSE_REPORT': '1'} | (
-        {'KOVA_REUSE': 'off'} if store is None else {'KOVA_REUSE_DIR': str(store), 'KOVA_REUSE_MIN': '0'})
+    return {'KOVA_INTERNAL_REUSE_REPORT': '1'} | (
+        {'KOVA_INTERNAL_REUSE': 'off'} if store is None else {'KOVA_INTERNAL_REUSE_DIR': str(store), 'KOVA_INTERNAL_REUSE_MIN': '0'})
 
 
 REPORT = re.compile(r'^reuse: .*\n?', re.M)  # the lines the switches add to standard error
@@ -144,7 +144,7 @@ class Runner:
         self.store, self.dump = folder / 'store', folder / 'image'
         self.program, self.command = program, command
         self.argv = [str(kova), command, *FLAGS[command], program.targets.get(command, '.')]
-        kept = {name: value for name, value in os.environ.items() if not name.startswith(('KOVA_REUSE', 'KOVA_INTERNAL'))}
+        kept = {name: value for name, value in os.environ.items() if not name.startswith('KOVA_INTERNAL')}
         self.env = kept | {'XDG_CACHE_HOME': str(folder / 'cache')} | program.env
         for path in (self.first, self.other, self.store):
             path.mkdir(parents=True)

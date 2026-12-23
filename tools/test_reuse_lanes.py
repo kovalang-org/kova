@@ -18,8 +18,8 @@ from pathlib import Path
 import sys
 import time
 command, plant = sys.argv[1], Path(__file__).with_name('plant').read_text()
-main, store = Path('main.kova'), os.environ.get('KOVA_REUSE_DIR')
-if os.environ.get('KOVA_REUSE') == 'off':
+main, store = Path('main.kova'), os.environ.get('KOVA_INTERNAL_REUSE_DIR')
+if os.environ.get('KOVA_INTERNAL_REUSE') == 'off':
     store = None
 filled = store and Path(store, 'file').exists()
 if store:

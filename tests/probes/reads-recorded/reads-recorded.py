@@ -71,7 +71,8 @@ def reports(kova, folder, programs, permits=None):
         root.mkdir(parents=True)
         reuse.put(root, program.files)
         folders.append(str(root / program.cwd))
-    env = os.environ | {'KOVA_REUSE_REPORT': '1', 'KOVA_INTERNAL_RECORD_READS': '1', 'XDG_CACHE_HOME': str(folder / 'cache')}
+    env = os.environ | {'KOVA_INTERNAL_REUSE_REPORT': '1', 'KOVA_INTERNAL_RECORD_READS': '1',
+                        'XDG_CACHE_HOME': str(folder / 'cache')}
     ran = subprocess.run([kova, 'check', '--internal-check-batch', *folders], input=permits or '\n' * len(folders), env=env,
                          capture_output=True, text=True, timeout=600)
     codes = [json.loads(line)['status'] for line in ran.stdout.splitlines()]

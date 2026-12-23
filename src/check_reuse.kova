@@ -1,0 +1,86 @@
+//! What `kova check` keeps of a program for its later checks: one record (`checker::Record`) in the
+//! program's file of `reuse`. The first check of a program writes it. Nothing is left out yet, so
+//! this is done only where `KOVA_INTERNAL_REUSE_DIR` names the directory.
+
+import std
+import std::env
+import std::fs
+import std::path
+import kova_compiler::checker
+import kova_compiler::reuse
+
+// The record is the only item.
+const RECORD: usize = 0
+
+fn (t: CheckTarget).reuse(
+    resolved: ResolvedTarget,
+    input: CheckInput,
+    library: StdInputs,
+    io: std::Io,
+) reuse::Found {
+    let dir: ?String = env::get("KOVA_INTERNAL_REUSE_DIR", io)
+    if (
+        dir == null
+        || env::get("KOVA_INTERNAL_REUSE", io) == "off"
+        || t.fixes != null
+        || t.release
+        || t.fresh
+        || resolved.root == null
+        || resolved.stem != null
+        || resolved.layout_scope != null
+    ) {
+        return reuse::Found.Alone
+    }
+    let least: usize = usize.parse(env::get("KOVA_INTERNAL_REUSE_MIN", io) ?? "") ?? reuse::LEAST
+    let size: usize = input.source_size(least, io)
+    if size < least {
+        return reuse::Found.Alone
+    }
+    let project: ?String = reuse::project_of(resolved.dir, io)
+    let producer: ?CacheProducer = cache_producer(library.build, library.digest, io)
+    if project == null || producer == null {
+        return reuse::Found.Alone
+    }
+    let place = reuse::Place{
+        dir: dir.clone(),
+        compiler: producer.key(t.build_for, "reuse"),
+        project: own project,
+        command: "check",
+        target: t.build_for.name().clone(),
+        settings: "",
+        least: least,
+        ..
+    }
+    return place.open(size, io)
+}
+
+// The bytes of the program's own source, or `enough` once there are as many.
+fn (input: CheckInput).source_size(enough: usize, io: std::Io) usize {
+    var size: usize = 0
+    for f in input.local.files {
+        if size >= enough {
+            break
+        }
+        if (f.package ?? 0) != 0 {
+            continue
+        }
+        let st: ?fs::Stat!std::IoError = fs::stat(path::resolve(f.read, input.dir), io)
+        if st.error == null && st != null {
+            size += usize(st.size)
+        }
+    }
+    return size
+}
+
+// Null for a damaged file, which the next check writes again.
+fn earlier_record(file: reuse::File, io: std::Io) ?checker::Record {
+    let bytes: ?[]u8 = file.item(RECORD, 0)
+    if bytes != null {
+        let record: ?checker::Record = checker::Record.read(bytes)
+        if record != null {
+            return record
+        }
+    }
+    file.remove(io)
+    return null
+}

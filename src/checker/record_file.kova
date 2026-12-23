@@ -1,0 +1,177 @@
+//! A record as bytes. The questions come first, then the units, whose reads and needs are numbers
+//! of those in rising order, each written as its distance from the one before. Whoever reads it
+//! trusts no number: a record that isn't whole is none.
+
+import kova_compiler::cells
+import kova_compiler::identity
+
+struct RecordWriter {
+    out: List<u8> = List<u8>.new(),
+}
+
+fn (w: mut RecordWriter)->word(v: u64) {
+    w.out->append(u64.to_little_endian(v))
+}
+
+fn (w: mut RecordWriter)->pair(v: [2]u64) {
+    w->word(v[0])
+    w->word(v[1])
+}
+
+// Seven bits a byte, the low ones first; the top bit says that more follow.
+fn (w: mut RecordWriter)->number(v: u32) {
+    var rest: u32 = v
+    for rest >= 128 {
+        w.out->push(u8(rest & 127) | 128)
+        rest = rest >> 7
+    }
+    w.out->push(u8(rest))
+}
+
+fn (w: mut RecordWriter)->numbers(all: []u32) {
+    var sorted = List<u32>.from(all)
+    sorted->sort()
+    w->number(u32(sorted.len()))
+    var last: u32 = 0
+    for v in sorted {
+        w->number(v - last)
+        last = v
+    }
+}
+
+pub fn (r: Record).bytes() List<u8> {
+    var w = RecordWriter{ .. }
+    w->number(u32(r.questions.len()))
+    for q in r.questions {
+        w.out->push(u8(q.tag))
+        w->pair(q.about.words())
+        w->word(q.name)
+        w->pair(q.says.words())
+    }
+    w->number(u32(r.units.len()))
+    for u in r.units {
+        w->pair(u.id.words())
+        if u.text != null {
+            w.out->push(1)
+            w->pair(u.text.words())
+        } else {
+            w.out->push(0)
+        }
+        w->numbers(u.reads)
+        w->numbers(u.needs)
+    }
+    return w.out
+}
+
+struct RecordCursor {
+    at: usize = 0,
+    // It ended early, or a number is too large.
+    bad: bool = false,
+}
+
+fn (r: mut RecordCursor)->byte(all: []u8) u8 {
+    if r.at >= all.len() {
+        r.bad = true
+        return 0
+    }
+    r.at += 1
+    return all[r.at - 1]
+}
+
+fn (r: mut RecordCursor)->word(all: []u8) u64 {
+    if all.len() - r.at < 8 {
+        r.bad = true
+        return 0
+    }
+    r.at += 8
+    return u64.from_little_endian(all[(r.at - 8)..<r.at])
+}
+
+fn (r: mut RecordCursor)->pair(all: []u8) [2]u64 {
+    let high: u64 = r->word(all)
+    return [high, r->word(all)]
+}
+
+fn (r: mut RecordCursor)->number(all: []u8) u32 {
+    var v: u64 = 0
+    var shift: u32 = 0
+    for shift < 35 {
+        let b: u8 = r->byte(all)
+        v = v | (u64(b & 127) << u64(shift))
+        if b < 128 {
+            if v > u64(u32.MAX) {
+                break
+            }
+            return u32(v)
+        }
+        shift += 7
+    }
+    r.bad = true
+    return 0
+}
+
+// Each below `end`.
+fn (r: mut RecordCursor)->numbers(all: []u8, end: usize) List<u32> {
+    var out = List<u32>.new()
+    var last: u64 = 0
+    for _ in 0..<r->number(all) {
+        last += u64(r->number(all))
+        if r.bad || last >= u64(end) {
+            r.bad = true
+            break
+        }
+        out->push(u32(last))
+    }
+    return out
+}
+
+pub fn Record.read(all: []u8) ?Record {
+    var r = RecordCursor{ .. }
+    var record = Record{ .. }
+    for _ in 0..<r->number(all) {
+        let tag: u8 = r->byte(all)
+        let about: [2]u64 = r->pair(all)
+        let name: u64 = r->word(all)
+        let says: [2]u64 = r->pair(all)
+        if r.bad || usize(tag) >= cells::QUESTIONS.len() {
+            return null
+        }
+        record.questions->push(
+            Recorded{
+                tag: u32(tag),
+                about: identity::Identity.from_words(about),
+                name: name,
+                says: identity::Answer.from_words(says),
+                whole: false,
+            },
+        )
+    }
+    let units: u32 = r->number(all)
+    for _ in 0..<units {
+        let id: [2]u64 = r->pair(all)
+        let text: ?identity::Answer
+        match r->byte(all) {
+            0 => text = null
+            1 => text = identity::Answer.from_words(r->pair(all))
+            _ => return null
+        }
+        let reads: List<u32> = r->numbers(all, record.questions.len())
+        let needs: List<u32> = r->numbers(all, usize(units))
+        if r.bad {
+            return null
+        }
+        record.units->push(
+            Unit{
+                id: identity::Identity.from_words(id),
+                text: text,
+                shown: "",
+                reads: own reads,
+                needs: own needs,
+            },
+        )
+    }
+    if r.bad || r.at != all.len() {
+        return null
+    }
+    return record
+}
