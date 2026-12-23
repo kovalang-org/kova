@@ -8,7 +8,8 @@ import kova_compiler::tables
 
 // The list of `e`, a call or a function named as a value. Yes: the bindings
 // have what it gives, though something may be reported. No: the call ends
-// here, with a report or a stop.
+// here, with a report or a stop. `named` is null for a call, and for a value
+// the type wanted where it goes, `ERR` if none is.
 fn (s: mut Walk)->written_arguments(
     b: mut BodyInput,
     src: diag::Source,
@@ -17,7 +18,7 @@ fn (s: mut Walk)->written_arguments(
     f: tables::Callee,
     list: ast::TypeArgs,
     bindings: mut WalkBindings,
-    value: bool,
+    named: ?checked::Type,
 ) bool {
     let first: usize = bindings.inherited
     let free: ?bool = b.unheld_parameter(f, first)
@@ -29,7 +30,10 @@ fn (s: mut Walk)->written_arguments(
     let callee: String = src.text[usize(node.start)..<usize(list.start)].trim()
     let text: String = src.text[usize(list.start)..<usize(list.end)]
     if !free {
-        if value {
+        if named != null {
+            if named == checked::ERR && s->unwanted_value(mut b, src, f, list, callee, bindings) {
+                return false
+            }
             s->list_cut(
                 src,
                 node,
@@ -67,7 +71,7 @@ fn (s: mut Walk)->written_arguments(
     }
     let params: []checked::Type = f.type_params[first..]
     if list.list.len() != params.len() {
-        s->list_length(b, src, list, params, callee, value)
+        s->list_length(b, src, list, params, callee, named != null)
         return false
     }
     for i, name in list.list {
@@ -81,6 +85,47 @@ fn (s: mut Walk)->written_arguments(
         }
         bindings.args[first + i] = t
     }
+    return true
+}
+
+// Reports the list where no function type is wanted: without it nothing tells
+// the type arguments, so the fix gives the function type it amounts to. No,
+// with nothing reported, if the list tells none, or in a larger expression,
+// where another argument may tell them.
+fn (s: mut Walk)->unwanted_value(
+    b: mut BodyInput,
+    src: diag::Source,
+    f: tables::Callee,
+    list: ast::TypeArgs,
+    callee: String,
+    bindings: WalkBindings,
+) bool {
+    let first: usize = bindings.inherited
+    // A result that is a view has no function type.
+    if s.depth != 1 || f.view != null || list.list.len() != bindings.args.len() - first {
+        return false
+    }
+    var given = WalkBindings{ args: bindings.args.clone(), .. }
+    for i, name in list.list {
+        let t: checked::Type = b->source_type(src, name)
+        let p: ?u32 = f.type_params[first + i].named_index()
+        if t == checked::ERR || p == null || !b.types.meets_param_bound(src, b.types.row(p), t) {
+            return false
+        }
+        given.args[first + i] = t
+    }
+    let t: checked::Type = given.function_type(mut b, f)
+    if t == checked::ERR {
+        return false
+    }
+    s.reports->add(
+        src,
+        list.start,
+        "type-argument-call",
+        "`${callee}` takes its type arguments from the function type wanted where it goes, so `${src.text[usize(list.start)..<usize(list.end)]}` is never written after it, and no function type is wanted here",
+        "give it one before using it, as in `let callback: ${b.table_type_name(t, src)} = ${callee}`",
+    )
+    s->reported()
     return true
 }
 
