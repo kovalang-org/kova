@@ -2,32 +2,23 @@ import std::mem
 import kova_compiler::ast
 import kova_compiler::checked
 import kova_compiler::diag
+import kova_compiler::tables
 
-// The package declaration pass has already exposed public names and reported
-// spelling errors. Resolve against that same scope here, keeping type state
-// separate from value state: an array length can demand another declaration.
-struct ConstantDecl {
-    spelling: ?String = null,
-    slot: usize,
-    type_state: ConstState = ConstState.Unchecked,
-    origin: ?ConstantOrigin = null,
-}
-
-fn (c: mut Rules)->const_type(k: usize) !BodyError {
+fn (c: mut Rules)->const_type(k: usize) !tables::BodyError {
     if (
         k >= c.input.consts.values.declarations.len()
-        || c.input.consts.values.declarations[k].type_state != ConstState.Unchecked
+        || c.input.consts.values.declarations[k].type_state != tables::ConstState.Unchecked
     ) {
         return
     }
-    c.input.consts.values.declarations[k].type_state = ConstState.Checking
+    c.input.consts.values.declarations[k].type_state = tables::ConstState.Checking
     let outer: ?ConstantScope = c->enter_constant(k)
     // A length in its type can lead back to a constant that reads this one.
     c.input.consts.values.stack->push(u32(k))
-    let result: checked::Type!BodyError = c->resolve_constant_type(k)
+    let result: checked::Type!tables::BodyError = c->resolve_constant_type(k)
     c.input.consts.values.stack->pop()
     c->leave_constant(own outer)
-    c.input.consts.values.declarations[k].type_state = ConstState.Checked
+    c.input.consts.values.declarations[k].type_state = tables::ConstState.Checked
     if result.error != null {
         return result.error
     }
@@ -35,7 +26,7 @@ fn (c: mut Rules)->const_type(k: usize) !BodyError {
     c.input.consts.rows[k].type = result
 }
 
-fn (c: mut Rules)->resolve_constant_type(k: usize) checked::Type!BodyError {
+fn (c: mut Rules)->resolve_constant_type(k: usize) checked::Type!tables::BodyError {
     let slot: usize = c.input.consts.values.declarations[k].slot
     let d: ast::Decl = c.file.decls[slot].clone()
     let decl: ast::Const
@@ -54,7 +45,7 @@ fn (c: mut Rules)->resolve_constant_type(k: usize) checked::Type!BodyError {
     }
     var names = Declared.of(c.input.modules.clone())
     names.files->push(c.input.scope.clone())
-    names.homes->push(Home.of(c.src))
+    names.homes->push(tables::Home.of(c.src))
     names.aliases = c.input.alias_targets.clone()
     // Length dependencies are resolved above. The reader can expand aliases
     // but only declaration collection claims type names, so lend the table.
@@ -80,7 +71,7 @@ fn (c: mut Rules)->resolve_constant_type(k: usize) checked::Type!BodyError {
     mem::swap(mut names.headers, mut c.input.headers)
     c.input->bind_header(number)
     if c.input.types.damaged() != null {
-        return BodyError.PrefixDamage
+        return tables::BodyError.PrefixDamage
     }
     // This pass runs after fill_pending: the complete field graph is available
     // even for instances. Reject the annotation before checking the literal.
@@ -93,7 +84,7 @@ fn (c: mut Rules)->resolve_constant_type(k: usize) checked::Type!BodyError {
     return t
 }
 
-pub fn (c: mut Rules)->const_length(name: ast::Name) ?RulesLength!BodyError {
+pub fn (c: mut Rules)->const_length(name: ast::Name) ?RulesLength!tables::BodyError {
     let text: String = name.text(c.src).clone()
     let slot: ?u32 = try c.find_const(text)
     if slot == null {
@@ -105,7 +96,7 @@ pub fn (c: mut Rules)->const_length(name: ast::Name) ?RulesLength!BodyError {
     let k: usize = usize(slot - c.input.consts.frozen)
     if (
         k < c.input.consts.values.declarations.len()
-        && c.input.consts.values.declarations[k].type_state == ConstState.Checking
+        && c.input.consts.values.declarations[k].type_state == tables::ConstState.Checking
     ) {
         c->report(
             name.start,
@@ -124,10 +115,10 @@ pub fn (c: mut Rules)->const_length(name: ast::Name) ?RulesLength!BodyError {
     if c.input.types.aggregate_const_type(t) {
         return RulesLength{ type: t, .. }
     }
-    if c.input.consts.rows[k].state != ConstState.Checked {
+    if c.input.consts.rows[k].state != tables::ConstState.Checked {
         let resolving: bool = c.input.consts.values.resolving
         c.input.consts.values.resolving = true
-        let result: !BodyError = c->check_constant(k)
+        let result: !tables::BodyError = c->check_constant(k)
         c.input.consts.values.resolving = resolving
         if result.error != null {
             return result.error
@@ -138,7 +129,7 @@ pub fn (c: mut Rules)->const_length(name: ast::Name) ?RulesLength!BodyError {
 
 // WrittenType reads decimal lengths. Resolve bracket names before handing it
 // the spelling; the lookup and diagnostics use original source positions.
-fn (c: mut Rules)->constant_lengths(text: String, start: u32) ?String!BodyError {
+fn (c: mut Rules)->constant_lengths(text: String, start: u32) ?String!tables::BodyError {
     var result: String = ""
     var first: usize = 0
     for i in 0..<text.len() {
@@ -208,78 +199,11 @@ fn (c: mut Rules)->constant_lengths(text: String, start: u32) ?String!BodyError 
     return result
 }
 
-// Whether `t`, or the item of the arrays it is, is a struct or an enum, whose
-// value is checked field by field.
-fn (s: TypeStore).aggregate_const_type(t: checked::Type) bool {
-    var item: checked::Type = t
-    for let of = s.array_item(item) {
-        item = of
-    }
-    let i: ?u32 = item.named_index()
-    if i == null {
-        return false
-    }
-    let r: TypeRow = s.row(i)
-    return (
-        !r.open
-        && !r.param
-        && !r.pointer
-        && r.iface == null
-        && r.func == null
-        && r.c_record == null
-        && r.alias == null
-        && !r.std_time("std::Duration")
-    )
-}
-
-// Whether a constant can hold `t`, a number, a `bool`, a `String`, a
-// `std::Duration`, a plain-data struct or enum, an array of those, or an empty
-// container.
-fn (s: TypeStore).holds_constant(t: checked::Type) bool {
-    if s.std_container(t) {
-        return true
-    }
-    var item: checked::Type = t
-    for let of = s.array_item(item) {
-        item = of
-    }
-    if (
-        item == checked::ERR || item.is_number() || item == checked::BOOL || item == checked::STRING
-    ) {
-        return true
-    }
-    let i: ?u32 = item.named_index()
-    if i == null {
-        return false
-    }
-    let r: TypeRow = s.row(i)
-    if r.std_time("std::Duration") {
-        return true
-    }
-    let clock: bool = r.std_time("std::Instant") || r.std_time("std::Timestamp")
-    return !clock && s.aggregate_const_type(item) && s.is_plain(item)
-}
-
-// A `List`, `Map` or `Set` of `std`.
-fn (s: TypeStore).std_container(t: checked::Type) bool {
-    let i: ?u32 = t.named_index()
-    if i == null {
-        return false
-    }
-    let r: TypeRow = s.row(i)
-    if r.param || !r.src.in_std() {
-        return false
-    }
-    let name: String = s.row(r.decl(i)).name
-    let bare: String = name.trim_prefix("std::")
-    return bare == "List" || bare == "Map" || bare == "Set"
-}
-
-fn (r: TypeRow).std_time(name: String) bool {
-    return r.src.in_std() && r.name == name
-}
-
-fn (c: mut Rules)->not_constant_type(at: u32, d: ?ast::Const, t: checked::Type) bool!BodyError {
+fn (c: mut Rules)->not_constant_type(
+    at: u32,
+    d: ?ast::Const,
+    t: checked::Type,
+) bool!tables::BodyError {
     if c.input.types.holds_constant(t) {
         return false
     }

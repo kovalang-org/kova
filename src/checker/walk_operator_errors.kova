@@ -1,15 +1,17 @@
 //! Operands an operator doesn't take, reported by the walk. Every caller has
 //! proven the fault from types it knows; an unknown one stays a stop there.
+
 import kova_compiler::ast
 import kova_compiler::checked
 import kova_compiler::diag
+import kova_compiler::tables
 
 // Reports the fault, and leaves a value of type `t` that no row holds.
 fn (s: mut Walk)->operator_fault(
     b: BodyInput,
     src: diag::Source,
     at: u32,
-    advice: own OperatorAdvice,
+    advice: own tables::OperatorAdvice,
     t: checked::Type,
 ) checked::Type {
     // An operand nothing decided explains the operation itself.
@@ -33,12 +35,12 @@ fn (s: Walk).float_comparison(
     e: ast::ExprRef,
     lhs: checked::ExprId,
     rhs: checked::ExprId,
-) ?OperatorAdvice {
+) ?tables::OperatorAdvice {
     let k: ast::ExprKind = a.expr(e).kind
     match k {
         ast::ExprKind.Binary => {
-            let math: FixModule = b.scope.fix_module(b.modules, "std::math")
-            let advice: ?OperatorAdvice = nan_advice(
+            let math: tables::FixModule = b.scope.fix_module(b.modules, "std::math")
+            let advice: ?tables::OperatorAdvice = nan_advice(
                 s.out,
                 src,
                 a,
@@ -67,7 +69,7 @@ fn (s: Walk).same_answer(
     e: ast::ExprRef,
     lhs: checked::ExprId,
     rhs: checked::ExprId,
-) ?OperatorAdvice {
+) ?tables::OperatorAdvice {
     let k: ast::ExprKind = a.expr(e).kind
     match k {
         ast::ExprKind.Binary => {
@@ -94,7 +96,7 @@ fn (s: mut Walk)->lane_fault(
         ast::ExprKind.Binary => {
             let x: String = source_of(src, a, k.lhs)
             let y: String = source_of(src, a, k.rhs)
-            let advice: ?OperatorAdvice = lane_operator_advice(
+            let advice: ?tables::OperatorAdvice = lane_operator_advice(
                 k.op,
                 t,
                 node.start,
@@ -118,28 +120,14 @@ fn (s: mut Walk)->lane_fault(
     return s->stop(18)
 }
 
-// The type parameter a type is, or holds as an argument.
-fn (types: TypeStore).held_parameter(t: checked::Type, depth: u32) ?checked::Type {
-    let id: ?u32 = t.base().named_index()
-    if id == null || !types.holds(id) || depth == 64 {
-        return null
-    }
-    let row: TypeRow = types.row(id)
-    if row.param {
-        return t.base()
-    }
-    for arg in row.args {
-        let found: ?checked::Type = types.held_parameter(arg, depth + 1)
-        if found != null {
-            return found
-        }
-    }
-    return null
-}
-
 // `op` compares `x`, whose type is or holds the parameter `param`, which has
 // no constraint that grants it.
-fn ungranted_comparison(op: ast::BinOp, x: String, ty: String, param: String) OperatorAdvice {
+fn ungranted_comparison(
+    op: ast::BinOp,
+    x: String,
+    ty: String,
+    param: String,
+) tables::OperatorAdvice {
     let constraint: String
     let grants: String
     if op == ast::BinOp.Eq || op == ast::BinOp.Ne {
@@ -155,7 +143,7 @@ fn ungranted_comparison(op: ast::BinOp, x: String, ty: String, param: String) Op
     } else {
         holds = ", which holds the type parameter `${param}`"
     }
-    return OperatorAdvice{
+    return tables::OperatorAdvice{
         code: "type-parameter",
         message: "`${op.symbol()}` can't compare `${x}`, ${diag::an(ty)}${holds}: a body can move or drop a value of a type parameter, and use what its constraints grant",
         fix: "constrain `${param}` by `${constraint}`, as in `${param}: ${constraint}` where `${param}` is declared: it grants ${grants}",
@@ -181,7 +169,7 @@ fn (b: BodyInput).unequal_advice(
     left: ast::ExprRef,
     t: checked::Type,
     bad: checked::Type,
-) OperatorAdvice {
+) tables::OperatorAdvice {
     let ty: String = b.table_type_name(t, src, b.units)
     let name: String = b.table_type_name(bad, src, b.units)
     let id: ?u32 = bad.named_index()
@@ -191,7 +179,7 @@ fn (b: BodyInput).unequal_advice(
     let whole: bool = t.base() == bad
     let symbol: String = op.symbol()
     if whole && b.types.c_function(bad) != null {
-        return OperatorAdvice{
+        return tables::OperatorAdvice{
             code: "operand-type",
             message: "`${symbol}` doesn't compare two C function pointers, `${name}`: one is tested against `null` only, as one function may have an address for each C type it is passed as",
             fix: "test each against `null`; to know which function C was given, keep that in the context beside it",
@@ -218,10 +206,10 @@ fn (b: BodyInput).unequal_advice(
         fix = b.types.field_equality_fix(b.units, bad, b.types.row(id))
     } else {
         // Read from no module, so every name keeps its own.
-        let outside = TypeRow{ name: "-", src: b.source_ref, .. }
+        let outside = tables::TypeRow{ name: "-", src: b.source_ref, .. }
         fix = b.types.field_equality_fix(b.units, bad, outside)
     }
-    return OperatorAdvice{ code: "operand-type", message: own message, fix: own fix, .. }
+    return tables::OperatorAdvice{ code: "operand-type", message: own message, fix: own fix, .. }
 }
 
 // What is wrong with one operand of an ordering or of arithmetic. Null where
@@ -233,7 +221,7 @@ fn (b: BodyInput).operand_advice(
     e: ast::ExprRef,
     t: checked::Type,
     other: ?checked::Type,
-) ?OperatorAdvice {
+) ?tables::OperatorAdvice {
     // An optional's own error depends on the tests before it.
     if t == checked::ERR || t.is_optional() || t.is_union() || t.is_lanes() || b.time_value(t) {
         return null
@@ -254,7 +242,7 @@ fn (b: BodyInput).operand_advice(
         numbers = "numbers"
     }
     if t == checked::STRING {
-        return OperatorAdvice{
+        return tables::OperatorAdvice{
             code: "operand-type",
             message: "`${symbol}` works on ${numbers} only, not on a `String`",
             fix: "to compute with a byte, write `${x}[i]`, a `u8`",
@@ -273,7 +261,7 @@ fn (b: BodyInput).operand_advice(
         } else {
             fix = "`bool`s take `&&`, `||` and `!`"
         }
-        return OperatorAdvice{
+        return tables::OperatorAdvice{
             code: "operand-type",
             message: "`${symbol}` needs ${numbers}, not ${diag::an(ty)}",
             fix: own fix,
@@ -284,29 +272,29 @@ fn (b: BodyInput).operand_advice(
     if id == null || !b.types.holds(id) {
         return null
     }
-    let row: TypeRow = b.types.row(id)
+    let row: tables::TypeRow = b.types.row(id)
     if row.param {
         if compares {
-            if b.types.ordered_of(t) != Has.No {
+            if b.types.ordered_of(t) != tables::Has.No {
                 return null
             }
             return ungranted_comparison(op, x, ty, ty)
         }
-        let grant: ?RulesGrantKey = binary_grant(op)
+        let grant: ?tables::RulesGrantKey = binary_grant(op)
         let bounds: u8 = b.types.param_numeric_bound(t)
-        if grant == null || grant_met(bounds, grant) {
+        if grant == null || tables::grant_met(bounds, grant) {
             return null
         }
         return grant.grant_advice("`${symbol}`", x, ty, bounds)
     }
-    if !b.types.holds(row.decl(id)) || (compares && b.types.ordered_of(t) != Has.No) {
+    if !b.types.holds(row.decl(id)) || (compares && b.types.ordered_of(t) != tables::Has.No) {
         return null
     }
     if !compares {
         let param: ?checked::Type = b.types.held_parameter(t, 0)
         if param != null {
             let p: String = b.table_type_name(param, src, b.units)
-            return OperatorAdvice{
+            return tables::OperatorAdvice{
                 code: "type-parameter",
                 message: "`${symbol}` can't work on `${x}`, ${diag::an(ty)}, which holds the type parameter `${p}`: a body can move or drop a value of a type parameter, and use what its constraints grant",
                 fix: "compute where the type is known, in the caller, and pass the result in; or write the function for one type, as `u32` in place of `${p}`",
@@ -316,14 +304,14 @@ fn (b: BodyInput).operand_advice(
     }
     if b.types.pointee(t) != null {
         if compares {
-            return OperatorAdvice{
+            return tables::OperatorAdvice{
                 code: "operand-type",
                 message: "`${symbol}` doesn't compare raw pointers: two addresses are equal or not, with `==` and `!=`",
                 fix: "compare with `==` or `!=`, or compare the offsets the pointers were given by",
                 ..
             }
         }
-        return OperatorAdvice{
+        return tables::OperatorAdvice{
             code: "operand-type",
             message: "`${symbol}` doesn't work on `${x}`, ${diag::an(ty)}, a raw pointer: the address `i` items on is `ptr::add(${x}, i)`, which marks its line",
             fix: "write `ptr::add(${x}, i)`, with `import std::ptr`",
@@ -338,7 +326,7 @@ fn (b: BodyInput).operand_advice(
             to = other.named_index()
         }
         if to != null && b.types.holds(to) {
-            return OperatorAdvice{
+            return tables::OperatorAdvice{
                 code: "operand-type",
                 message: "`${symbol}` is not declared for `${ty}` and `${b.table_type_name(other ?? t, src, b.units)}`",
                 fix: "work on a number it holds; or, if the type is yours, declare the operator for the two",
@@ -354,9 +342,9 @@ fn misfit_advice(
     op: ast::BinOp,
     x: String,
     ty: String,
-    row: TypeRow,
+    row: tables::TypeRow,
     numbers: String,
-) OperatorAdvice {
+) tables::OperatorAdvice {
     let symbol: String = op.symbol()
     let compares: bool = op.is_comparison()
     let message: String
@@ -389,7 +377,7 @@ fn misfit_advice(
             fix = "work on a number it holds; or, if the type is yours, declare the operator for it"
         }
     }
-    return OperatorAdvice{ code: "operand-type", message: own message, fix: own fix, .. }
+    return tables::OperatorAdvice{ code: "operand-type", message: own message, fix: own fix, .. }
 }
 
 // `"%d items" % n` fills in a format string in Python. The value beside it is
@@ -412,7 +400,7 @@ fn (s: mut Walk)->format_fault(
     let types: [2]checked::Type = [checked::STRING, t]
     let text: ?String = printed_text(src, a, "%f", sides, types, "")
     if text != null {
-        let edit = RulesEdit{ start: node.start, end: node.end, text: own text, .. }
+        let edit = tables::RulesEdit{ start: node.start, end: node.end, text: own text, .. }
         s->control_fix(b, src, at, "string-format", own message, own edit)
     } else {
         s.reports->add(src, at, "string-format", own message, FORMAT_ADVICE)
@@ -448,7 +436,7 @@ fn (s: mut Walk)->operand_fault(
                 } else {
                     what = "joins two `bool`s"
                 }
-                let edit = RulesEdit{
+                let edit = tables::RulesEdit{
                     start: node.start,
                     end: node.end,
                     text: "${source_of(src, a, k.lhs)} ${word} ${source_of(src, a, k.rhs)}",
@@ -465,11 +453,11 @@ fn (s: mut Walk)->operand_fault(
                 return true
             }
             if k.op == ast::BinOp.Add && rt != null && rt.is_int() && b.types.pointee(lt) != null {
-                let ptr: FixModule = b.scope.fix_module(b.modules, "std::ptr")
+                let ptr: tables::FixModule = b.scope.fix_module(b.modules, "std::ptr")
                 let x: String = source_of(src, a, k.lhs)
                 let y: String = source_of(src, a, k.rhs)
                 let ty: String = b.table_type_name(lt, src, b.units)
-                let edit = RulesEdit{
+                let edit = tables::RulesEdit{
                     start: node.start,
                     end: node.end,
                     text: "${ptr.name}::add(${x}, ${y})",
@@ -486,7 +474,7 @@ fn (s: mut Walk)->operand_fault(
                 )
                 return true
             }
-            let left: ?OperatorAdvice = b.operand_advice(src, a, k.op, k.lhs, lt, rt)
+            let left: ?tables::OperatorAdvice = b.operand_advice(src, a, k.op, k.lhs, lt, rt)
             if left != null {
                 s.reports->add(
                     src,
@@ -500,7 +488,7 @@ fn (s: mut Walk)->operand_fault(
             if rt == null || !b.operand_taken(k.op, lt) {
                 return false
             }
-            let right: ?OperatorAdvice = b.operand_advice(src, a, k.op, k.rhs, rt, lt)
+            let right: ?tables::OperatorAdvice = b.operand_advice(src, a, k.op, k.rhs, rt, lt)
             if right != null {
                 s.reports->add(
                     src,
@@ -583,7 +571,7 @@ fn (s: mut Walk)->beside_number(
             return false
         }
     }
-    let advice: ?OperatorAdvice = b.operand_advice(src, a, op, side, t, null)
+    let advice: ?tables::OperatorAdvice = b.operand_advice(src, a, op, side, t, null)
     if advice == null {
         return false
     }
@@ -641,8 +629,8 @@ fn (b: BodyInput).operand_taken(op: ast::BinOp, t: checked::Type) bool {
     if t.is_number() {
         return !(t.is_float() && op.is_integer_only())
     }
-    let grant: ?RulesGrantKey = binary_grant(op)
-    return grant != null && grant_met(b.types.param_numeric_bound(t), grant)
+    let grant: ?tables::RulesGrantKey = binary_grant(op)
+    return grant != null && tables::grant_met(b.types.param_numeric_bound(t), grant)
 }
 
 fn bool_operator(op: ast::BinOp) ?String {
@@ -655,20 +643,24 @@ fn bool_operator(op: ast::BinOp) ?String {
 }
 
 // No declaration pairs these operand types, whatever their arguments.
-fn (b: BodyInput).operator_undeclared(key: RulesOperatorKey) bool {
+fn (b: BodyInput).operator_undeclared(key: tables::RulesOperatorKey) bool {
     if b.types.find_operator_key(b.operators, key) != null {
         return false
     }
-    let prefix: ?Prefix = b.types.installed()
+    let prefix: ?tables::Prefix = b.types.installed()
     if prefix == null {
         return false
     }
-    let slot: ?u32!RowError = prefix.operator_slot(operator_key_tag(key.op), key.left, key.right)
+    let slot: ?u32!tables::RowError = prefix.operator_slot(
+        tables::operator_key_tag(key.op),
+        key.left,
+        key.right,
+    )
     return slot.error == null && slot == null
 }
 
 // The operator is the one whose own body this is.
-fn (b: BodyInput).own_operator(key: RulesOperatorKey) bool {
+fn (b: BodyInput).own_operator(key: tables::RulesOperatorKey) bool {
     let i: ?usize = b.types.find_operator_key(b.operators, key)
     return i != null && !b.fact_key.test_ && b.operators[i].callee.slot == b.fact_key.ordinal
 }
@@ -679,7 +671,7 @@ fn (s: mut Walk)->arithmetic_fault(
     src: diag::Source,
     a: ast::Arena,
     e: ast::ExprRef,
-    key: RulesOperatorKey,
+    key: tables::RulesOperatorKey,
     commute: bool,
     lhs: checked::ExprId,
     rhs: ?checked::ExprId,
@@ -718,11 +710,11 @@ fn (s: mut Walk)->arithmetic_fault(
         }
         return s->stop(1001)
     }
-    let sig: SignatureRow!RowError = b->operator_signature(key)
+    let sig: tables::SignatureRow!tables::RowError = b->operator_signature(key)
     if sig.error != null {
         return s->stop(1001)
     }
-    let f: Callee = sig.callee
+    let f: tables::Callee = sig.callee
     if !s.child && !b.fact_key.test_ && b.fact_key.ordinal == f.slot {
         let first: ?usize = s.own_parameter(b, src, a, left, false)
         let second: ?usize
@@ -794,7 +786,7 @@ fn (s: mut Walk)->arithmetic_fault(
 }
 
 // The type a binary operator takes on its right, with `on` on its left.
-fn (b: mut BodyInput)->operator_operand(f: Callee, on: checked::Type) checked::Type {
+fn (b: mut BodyInput)->operator_operand(f: tables::Callee, on: checked::Type) checked::Type {
     if f.type_params.len() == 0 {
         return f.types.params[1].type
     }
@@ -838,7 +830,7 @@ fn (s: mut Walk)->unary_fault(
             let x: String = expression_text(src, a, k.operand)
             if t.is_lanes() {
                 let receiver: String = test_receiver(a, k.operand, x)
-                let advice: OperatorAdvice = lane_unary_advice(k.op, t, node, x, receiver)
+                let advice: tables::OperatorAdvice = lane_unary_advice(k.op, t, node, x, receiver)
                 s->operator_fault(b, src, k.op_start, own advice, t)
                 return true
             }
@@ -860,7 +852,7 @@ fn (s: mut Walk)->unary_fault(
 }
 
 struct UnaryFault {
-    advice: OperatorAdvice,
+    advice: tables::OperatorAdvice,
     // Placed at the operand, not at the operator.
     operand: bool = false,
 }
@@ -882,16 +874,16 @@ fn (b: BodyInput).unary_advice(
         }
         if b.types.row(id).param {
             let bounds: u8 = b.types.param_numeric_bound(t)
-            let grant: RulesGrantKey
+            let grant: tables::RulesGrantKey
             let symbol: String
             if op == ast::UnaryOp.Neg {
-                grant = RulesGrantKey.Negate
+                grant = tables::RulesGrantKey.Negate
                 symbol = "`-`"
             } else {
-                grant = RulesGrantKey.Bits
+                grant = tables::RulesGrantKey.Bits
                 symbol = "`~`"
             }
-            if grant_met(bounds, grant) {
+            if tables::grant_met(bounds, grant) {
                 return null
             }
             return UnaryFault{ advice: grant.grant_advice(symbol, x, ty, bounds), .. }
@@ -913,7 +905,7 @@ fn (b: BodyInput).unary_advice(
             fix = "flip the bits of an integer computed from it"
         }
         return UnaryFault{
-            advice: OperatorAdvice{
+            advice: tables::OperatorAdvice{
                 code: "operand-type",
                 message: "`~` flips the bits of an integer, and `${x}` is ${diag::an(ty)}",
                 fix: own fix,
@@ -928,7 +920,7 @@ fn (b: BodyInput).unary_advice(
         }
         let signed: String = checked::BUILTIN_NAMES[usize(signed_for(t).word())]
         return UnaryFault{
-            advice: OperatorAdvice{
+            advice: tables::OperatorAdvice{
                 code: "unsigned-negation",
                 message: "`-` on ${diag::an(ty)} would be wrong for every value but zero, because ${diag::an(ty)} can't be negative",
                 fix: "convert it to a signed type first, as in `-${signed}(${x})`",
@@ -949,7 +941,7 @@ fn (b: BodyInput).unary_advice(
         fix = "negate a number instead"
     }
     return UnaryFault{
-        advice: OperatorAdvice{
+        advice: tables::OperatorAdvice{
             code: "operand-type",
             message: "`-` needs a number, not ${diag::an(ty)}",
             fix: own fix,
@@ -1055,16 +1047,16 @@ fn (b: BodyInput).field_comparison(
     for field in b.types.fields(id) {
         let works: bool
         if ordering {
-            works = b.types.ordered_of(field.type) == Has.Yes
+            works = b.types.ordered_of(field.type) == tables::Has.Yes
         } else {
-            let lack: ComparisonLack = b.types.unequal_but(field.type, [])
+            let lack: tables::ComparisonLack = b.types.unequal_but(field.type, [])
             works = lack.blocker == null && lack.refusal == null
         }
         if works {
             return "compare their fields, as in `${x}.${field.name} ${symbol} ${y}.${field.name}`"
         }
     }
-    let first: Field = b.types.fields(id)[0]
+    let first: tables::Field = b.types.fields(id)[0]
     let how = "compare their fields, as in `${x}.${first.name} ${symbol} ${y}.${first.name}`"
     let bound: String
     if ordering {
@@ -1117,8 +1109,8 @@ fn (s: mut Walk)->deref_fault(
     let node: ast::Expr = a.expr(e)
     let to: ?checked::Type = b.types.pointee(t)
     if to != null {
-        let ptr: FixModule = b.scope.fix_module(b.modules, "std::ptr")
-        let edit = RulesEdit{
+        let ptr: tables::FixModule = b.scope.fix_module(b.modules, "std::ptr")
+        let edit = tables::RulesEdit{
             start: node.start,
             end: node.end,
             text: "${ptr.name}::read(${x})",
@@ -1142,7 +1134,14 @@ fn (s: mut Walk)->deref_fault(
         message = "there is no dereference: a name is the value itself, a field marked `indirect` is read as any other field, and a raw pointer is read with `ptr::read(p)`"
     }
     if s->plain(b, t) {
-        s->control_fix(b, src, at, "dereference", own message, RulesEdit.of(node, x.clone()))
+        s->control_fix(
+            b,
+            src,
+            at,
+            "dereference",
+            own message,
+            tables::RulesEdit.of(node, x.clone()),
+        )
     } else {
         s.reports->add(
             src,
@@ -1305,14 +1304,19 @@ fn reaches_place(a: ast::Arena, x: ast::ExprRef) bool {
     }
 }
 
-fn whole_edit(src: diag::Source, a: ast::Arena, write: ast::Assign, target: String) RulesEdit {
+fn whole_edit(
+    src: diag::Source,
+    a: ast::Arena,
+    write: ast::Assign,
+    target: String,
+) tables::RulesEdit {
     let lhs: ast::Expr = a.expr(write.target)
     let end: u32 = a.expr(write.value).end
     let rest: String = src.text[usize(lhs.end)..<usize(end)]
     if rest.contains("\n") {
-        return RulesEdit{ start: lhs.start, end: lhs.end, text: target.clone(), .. }
+        return tables::RulesEdit{ start: lhs.start, end: lhs.end, text: target.clone(), .. }
     }
-    return RulesEdit{ start: lhs.start, end: end, text: "${target}${rest}", .. }
+    return tables::RulesEdit{ start: lhs.start, end: end, text: "${target}${rest}", .. }
 }
 
 fn (s: mut Walk)->pointer_fault(
@@ -1337,8 +1341,8 @@ fn (s: mut Walk)->pointer_fault(
         )
         return
     }
-    let ptr: FixModule = b.scope.fix_module(b.modules, "std::ptr")
-    let edit = RulesEdit{
+    let ptr: tables::FixModule = b.scope.fix_module(b.modules, "std::ptr")
+    let edit = tables::RulesEdit{
         start: start,
         end: a.expr(write.value).end,
         text: "${ptr.name}::write(${p}, ${v})",
@@ -1503,7 +1507,7 @@ fn (s: mut Walk)->cleanup_fault(
     if s.reason != 0 {
         return checked::ERR
     }
-    let sig: SignatureRow!RowError = b.sig_at(slot)
+    let sig: tables::SignatureRow!tables::RowError = b.sig_at(slot)
     if sig.error != null || sig.fixed_by != "std::Cleanup" {
         return s->stop(324)
     }
@@ -1562,7 +1566,7 @@ fn (s: mut Walk)->type_arrow(
         return
     }
     let node: ast::Expr = a.expr(e)
-    let edit = RulesEdit{
+    let edit = tables::RulesEdit{
         start: node.start,
         end: node.end,
         text: "${source_of(src, a, object)}.${src.text[usize(name.start)..<usize(node.end)]}",
@@ -1585,11 +1589,11 @@ fn (s: Walk).hands_out(b: BodyInput, a: ast::Arena, x: ast::ExprRef) ?String {
             if !s.read_arrows.contains(x) || s.called.len() == 0 {
                 return null
             }
-            let row: SignatureRow!RowError = b.sig_at(s.called[s.called.len() - 1])
+            let row: tables::SignatureRow!tables::RowError = b.sig_at(s.called[s.called.len() - 1])
             if row.error != null || row.pair == null {
                 return null
             }
-            let twin: SignatureRow!RowError = b.sig_at(row.pair)
+            let twin: tables::SignatureRow!tables::RowError = b.sig_at(row.pair)
             if twin.error != null {
                 return null
             }

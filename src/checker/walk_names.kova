@@ -2,6 +2,7 @@ import kova_compiler::ast
 import kova_compiler::checked
 import kova_compiler::diag
 import kova_compiler::parser
+import kova_compiler::tables
 
 fn (b: BodyInput).attached_slot(decl: u32, name: String) ?u32 {
     let bucket: ?usize = b.methods.owners.get(decl)
@@ -9,12 +10,6 @@ fn (b: BodyInput).attached_slot(decl: u32, name: String) ?u32 {
         return null
     }
     return b.methods.by_owner[bucket].names.get(name)
-}
-
-// A static requirement is not callable on its interface. Only the copy
-// on the type parameter has had Self substituted in the result.
-fn (f: Callee).bound_static() bool {
-    return f.kind == SignatureKind.Constraint && !f.on_value && f.owner != null
 }
 
 fn (s: mut Walk)->declared(
@@ -34,26 +29,26 @@ fn (s: mut Walk)->declared(
     // methods have full declaration rows; dispatch and constraint rows
     // already carry the bound receiver type.
     if slot >= b.written.end {
-        let row: ?SignatureRow = b.written_signature(slot)
+        let row: ?tables::SignatureRow = b.written_signature(slot)
         if (
             row == null
             || (!row.written && !row.callee.on_value && !(static_call && row.callee.bound_static()))
             || (
                 !row.written
-                && row.callee.kind != SignatureKind.Dispatch
-                && row.callee.kind != SignatureKind.Constraint
+                && row.callee.kind != tables::SignatureKind.Dispatch
+                && row.callee.kind != tables::SignatureKind.Constraint
             )
         ) {
             return s->stop(30)
         }
     }
     let place: bool = arrow && s.place_expr == e.index && s.place_kind != checked::ResultPlace.None
-    if slot < b.written.start && (place || !b.types.prefix_signatures.contains(slot)) {
-        let prefix: ?Prefix = b.types.installed()
+    if slot < b.written.start && (place || !b.types.has_kept_signature(slot)) {
+        let prefix: ?tables::Prefix = b.types.installed()
         if prefix == null {
             return s->stop(30)
         }
-        var row: SignatureRow!BodyError = prefix.frozen_signature(slot)
+        var row: tables::SignatureRow!tables::BodyError = prefix.frozen_signature(slot)
         if row.error != null {
             return s->stop(30)
         }
@@ -105,7 +100,7 @@ fn (s: mut Walk)->declared(
     } else {
         chosen = slot
     }
-    let f: Callee = b.loaded_declaration(chosen).callee.clone()
+    let f: tables::Callee = b.loaded_declaration(chosen).callee.clone()
     // Caching a frozen signature does not load the rows used by its
     // parameters, result or bounds. Borrow fitting needs those rows too.
     if chosen < b.written.start {
@@ -133,11 +128,11 @@ fn (b: mut BodyInput)->borrows_record(src: diag::Source, lit: ast::StructLit, na
     if slot == null {
         return false
     }
-    let sig: SignatureRow!RowError = b.sig_at(slot)
+    let sig: tables::SignatureRow!tables::RowError = b.sig_at(slot)
     if sig.error != null || !sig.callee.on_value || sig.callee.types.params.len() == 0 {
         return false
     }
-    let receiver: ParamType = sig.callee.types.params[0]
+    let receiver: tables::ParamType = sig.callee.types.params[0]
     return !receiver.owned && !receiver.writable
 }
 
@@ -207,7 +202,7 @@ fn (s: mut Walk)->receiver_expr(
                     // No function has the name, whoever owns the value.
                     return t
                 }
-                let sig: SignatureRow!RowError = b.sig_at(slot)
+                let sig: tables::SignatureRow!tables::RowError = b.sig_at(slot)
                 if (
                     sig.error != null
                     || !sig.callee.on_value
@@ -261,9 +256,9 @@ fn (s: mut Walk)->names_expr(
             let slot: usize = s.slot(src.spelling(k.text))
             if slot == 0 {
                 let text: String = src.spelling(k.text)
-                let constant: ?u32!RowError = b.consts.by_name.get(
+                let constant: ?u32!tables::RowError = b.consts.by_name.get(
                     b.types.installed(),
-                    key_of(src.prefix(), text),
+                    tables::key_of(src.prefix(), text),
                 )
                 if constant.error == null && constant != null {
                     if !writing && b.hides_constant(src, constant) {
@@ -407,7 +402,10 @@ fn (s: mut Walk)->names_expr(
                                 let grant: ?RulesConstantGrant = numeric_constant_grant(name)
                                 if (
                                     grant != null
-                                    && grant_met(b.types.param_numeric_bound(target), grant.grant)
+                                    && tables::grant_met(
+                                        b.types.param_numeric_bound(target),
+                                        grant.grant,
+                                    )
                                 ) {
                                     return s->emit(
                                         target,
@@ -415,7 +413,7 @@ fn (s: mut Walk)->names_expr(
                                     )
                                 }
                             }
-                            let variants: ?List<Variant> = b.types.variants(id)
+                            let variants: ?List<tables::Variant> = b.types.variants(id)
                             if variants != null {
                                 for i, v in variants {
                                     if v.name.text == name && v.fields.len() == 0 {
@@ -450,9 +448,11 @@ fn (s: mut Walk)->names_expr(
                             if attached != null {
                                 // A method taken as a value can also be called directly.
                                 // Reuse its decoded declaration for both spellings.
-                                let sig: SignatureRow!BodyError = b->declaration_at(attached)
+                                let sig: tables::SignatureRow!tables::BodyError = b->declaration_at(
+                                    attached,
+                                )
                                 if sig.error == null && !sig.misdeclared && !sig.shape_error {
-                                    let row: SignatureRow = sig.clone()
+                                    let row: tables::SignatureRow = sig.clone()
                                     if attached >= b.written.start {
                                         b.types->demand_signature_types(row.callee.types)
                                     }
@@ -555,7 +555,7 @@ fn (s: mut Walk)->names_expr(
                 remaining -= 1
                 let arm: WalkCase = s.cases[remaining]
                 if !s.view && arm.path == parent && t.named_index() == arm.owner {
-                    let variants: ?List<Variant> = b.types.variants(arm.owner)
+                    let variants: ?List<tables::Variant> = b.types.variants(arm.owner)
                     if variants != null {
                         if !s.case_live(arm) {
                             return s->lost_variant(
@@ -612,7 +612,7 @@ fn (s: mut Walk)->names_expr(
             } else if native {
                 field = b->c_member(owner, name)
             } else {
-                field = record_field(b.types.fields(owner), name)
+                field = tables::record_field(b.types.fields(owner), name)
             }
             if owner == null || field == null {
                 if name == "error" && !writing && k.arrow == null && !k.colons {
@@ -626,7 +626,7 @@ fn (s: mut Walk)->names_expr(
                 }
                 return s->stop(20)
             }
-            let f: Field = b.types.fields(owner)[usize(field)]
+            let f: tables::Field = b.types.fields(owner)[usize(field)]
             if writing && s.target != null {
                 match receiver {
                     ast::ExprKind.MethodCall, ast::ExprKind.Call, ast::ExprKind.PathCall => {
@@ -785,7 +785,10 @@ fn (s: mut Walk)->names_expr(
                 cast = b.type_parameters.get(name)
                 if (
                     cast != null
-                    && !grant_met(b.types.param_numeric_bound(cast), RulesGrantKey.Convert)
+                    && !tables::grant_met(
+                        b.types.param_numeric_bound(cast),
+                        tables::RulesGrantKey.Convert,
+                    )
                 ) {
                     return s->ungranted_conversion(b, src, a, e, k.callee.start, name, cast)
                 }
@@ -844,7 +847,7 @@ fn (s: mut Walk)->names_expr(
                 )
                 return s->fail_site(a, 25)
             }
-            let f: ?Callee = b.callees.get(name).clone()
+            let f: ?tables::Callee = b.callees.get(name).clone()
             if f == null {
                 let slot: usize = s.slot(name)
                 if slot != 0 && k.type_args == null {
@@ -957,7 +960,7 @@ fn (s: mut Walk)->names_expr(
             }
             let imported: bool = b.scope.imported(module)
             if (
-                module == ROOT_MODULE
+                module == tables::ROOT_MODULE
                 || (imported && b.scope.binds[usize(module)] != k.module.text(src))
                 || (!imported && (k.value || module == PTR_MODULE))
             ) {
@@ -1023,7 +1026,7 @@ fn (s: mut Walk)->names_expr(
                 return s->pointer_expr(mut b, src, a, k, s.pointer_input == e.index || argument)
             }
             if k.value {
-                let slot: ?u32!RowError = b.consts.by_name.in_module(
+                let slot: ?u32!tables::RowError = b.consts.by_name.in_module(
                     b.types.installed(),
                     b.modules,
                     module,
@@ -1040,7 +1043,7 @@ fn (s: mut Walk)->names_expr(
                 }
                 return s->stop(27)
             }
-            let slot: ?u32!RowError = b.function_names.in_module(
+            let slot: ?u32!tables::RowError = b.function_names.in_module(
                 b.types.installed(),
                 b.modules,
                 module,
@@ -1302,7 +1305,7 @@ fn (s: mut Walk)->names_expr(
                 }
                 return any
             }
-            if name == "cpu" && b.types.capability_of(t) == RulesCapability.Io {
+            if name == "cpu" && b.types.capability_of(t) == tables::RulesCapability.Io {
                 // The call checks the world shared with within/until.
                 if static_type != any || k.arrow || k.type_args != null || args.len() != 0 {
                     return s->stop(325)
@@ -1340,7 +1343,7 @@ fn (s: mut Walk)->names_expr(
                                         a.expr(args[0]).start,
                                         "radix-habit",
                                         RADIX_MESSAGE,
-                                        RulesEdit.of(a.expr(e), own call),
+                                        tables::RulesEdit.of(a.expr(e), own call),
                                     )
                                     return s->lookup_failure(a, 1140)
                                 }
@@ -1351,11 +1354,11 @@ fn (s: mut Walk)->names_expr(
                 }
             }
             if id != null && copy_word(name) && b.types.row(id).param {
-                let row: TypeRow = b.types.row(id)
+                let row: tables::TypeRow = b.types.row(id)
                 if (
                     name == "copy"
                     || row.constraint_error
-                    || (row.std_ifaces & std_bit(CLONE_TAG)) == 0
+                    || (row.std_ifaces & tables::std_bit(tables::CLONE_TAG)) == 0
                     || row.numeric != 0
                     || row.lanes != null
                 ) {
@@ -1487,11 +1490,17 @@ fn (s: mut Walk)->names_expr(
                     if t != checked::STRING {
                         // A recursive or damaged declaration is not proof
                         // of non-plain data, even if clone bounds hold.
-                        var walk = PlainWalk{ .. }
+                        var walk = tables::PlainWalk{ .. }
                         var seen = Set<u32>.new()
-                        let plain: Plainness = b.types.plain_at(t, mut walk)
-                        if plain != Plainness.Not || b.types.cloned_of(t, mut seen) != Has.Yes {
-                            if plain == Plainness.Unknown || plain == Plainness.Cycle {
+                        let plain: tables::Plainness = b.types.plain_at(t, mut walk)
+                        if (
+                            plain != tables::Plainness.Not
+                            || b.types.cloned_of(t, mut seen) != tables::Has.Yes
+                        ) {
+                            if (
+                                plain == tables::Plainness.Unknown
+                                || plain == tables::Plainness.Cycle
+                            ) {
                                 return s->stop(42)
                             }
                             return s->copy_error(mut b, src, a, e, k.object, t, args)
@@ -1529,7 +1538,10 @@ fn (s: mut Walk)->names_expr(
                 && (
                     t.is_int()
                     || (t == checked::TYPE_F32 && name == "checked")
-                    || grant_met(b.types.param_numeric_bound(t), RulesGrantKey.Integer)
+                    || tables::grant_met(
+                        b.types.param_numeric_bound(t),
+                        tables::RulesGrantKey.Integer,
+                    )
                 )
             ) {
                 // A conversion diagnoses a mutable argument at the call,
@@ -1558,13 +1570,19 @@ fn (s: mut Walk)->names_expr(
                 if name == "wrap" {
                     if (
                         !from.is_int()
-                        && !grant_met(b.types.param_numeric_bound(from), RulesGrantKey.Integer)
+                        && !tables::grant_met(
+                            b.types.param_numeric_bound(from),
+                            tables::RulesGrantKey.Integer,
+                        )
                     ) {
                         return s->failed_checked(mut b, src, a, e, args[0], t, from)
                     }
                 } else if (
                     !from.is_number()
-                    && !grant_met(b.types.param_numeric_bound(from), RulesGrantKey.Convert)
+                    && !tables::grant_met(
+                        b.types.param_numeric_bound(from),
+                        tables::RulesGrantKey.Convert,
+                    )
                 ) {
                     return s->failed_checked(mut b, src, a, e, args[0], t, from)
                 }
@@ -1684,7 +1702,7 @@ fn (s: mut Walk)->names_expr(
             ) {
                 // A List probes its slice methods before falling back to
                 // structural formatting, even when no method is attached.
-                let run: ?RunItems = b.types.run_items_in(t, b.units)
+                let run: ?tables::RunItems = b.types.run_items_in(t, b.units)
                 if run != null && !b.types.is_slice(t) && b->slice_type(run.item) == any {
                     return s->stop(28)
                 }
@@ -1697,7 +1715,7 @@ fn (s: mut Walk)->names_expr(
                 if s->unmarked_out(b, src, a, e, args[0]) {
                     return s->settled(b, src, a, e, 58)
                 }
-                let p = ParamType{
+                let p = tables::ParamType{
                     name: "out",
                     type: checked::STRING,
                     writable: true,
@@ -1734,7 +1752,7 @@ fn (s: mut Walk)->names_expr(
                 && !k.arrow
                 && k.type_args == null
                 && args.len() == 0
-                && b.types.hashed_of(t) == Has.Yes
+                && b.types.hashed_of(t) == tables::Has.Yes
             ) {
                 let operand: ?checked::ExprId = s.value
                 if operand == null {
@@ -1776,7 +1794,10 @@ fn (s: mut Walk)->names_expr(
             // declaration is in the current package or the installed prefix.
             let item: checked::Type = b.items_of(t)
             if static_type == any && item != any && !b.types.is_slice(t) {
-                let slice: ?u32!RowError = b.type_names.get(b.types.installed(), SLICE_DECL)
+                let slice: ?u32!tables::RowError = b.type_names.get(
+                    b.types.installed(),
+                    tables::SLICE_DECL,
+                )
                 if slice.error == null && slice != null {
                     let attached: ?u32 = b.method_slot(slice, name)
                     if attached != null {
@@ -1862,7 +1883,10 @@ fn (s: mut Walk)->checked_f32(
     var arg: checked::ExprId = operand
     s.view = false
     if from != checked::TYPE_F64 {
-        let promote: bool = grant_met(b.types.param_numeric_bound(from), RulesGrantKey.Float)
+        let promote: bool = tables::grant_met(
+            b.types.param_numeric_bound(from),
+            tables::RulesGrantKey.Float,
+        )
         let target: checked::Type
         if promote {
             target = checked::TYPE_F64
@@ -1890,7 +1914,7 @@ fn (s: mut Walk)->checked_f32(
     if slot == null {
         return s->stop(28)
     }
-    let sig: SignatureRow!RowError = b.sig_at(slot)
+    let sig: tables::SignatureRow!tables::RowError = b.sig_at(slot)
     if sig.error != null || sig.callee.types.ret != result {
         return s->stop(28)
     }
@@ -1921,9 +1945,9 @@ fn (b: BodyInput).method_slot(decl: u32, name: String) ?u32 {
     if direct != null {
         return direct
     }
-    let prefix: ?Prefix = b.types.installed()
+    let prefix: ?tables::Prefix = b.types.installed()
     if prefix != null && decl < prefix.type_count() {
-        let slot: ?u32!RowError = prefix.attached_slot(decl, name)
+        let slot: ?u32!tables::RowError = prefix.attached_slot(decl, name)
         if slot.error == null {
             return slot
         }
@@ -1969,7 +1993,7 @@ fn (s: mut Walk)->static_operator(
         want = s->item(b, t)
         if !s->plain(b, want) {
             var seen = Set<u32>.new()
-            copied = b.types.cloned_of(want, mut seen) == Has.Yes
+            copied = b.types.cloned_of(want, mut seen) == tables::Has.Yes
         }
         result = t
     } else {
@@ -2008,7 +2032,7 @@ fn (s: mut Walk)->static_operator(
     }
     s.view = false
     if !copied {
-        return s->advise(mut b, src, a, e, "", null, [], 1114, fn(c: mut Rules) !BodyError {
+        return s->advise(mut b, src, a, e, "", null, [], 1114, fn(c: mut Rules) !tables::BodyError {
             try c->failed_filled(e, want)
         })
     }
@@ -2089,13 +2113,16 @@ fn (s: Walk).parameter_constant(b: BodyInput, operand: checked::ExprId, to: chec
         checked::ExprKind.TypeConstant => {
             return (
                 to.is_int()
-                && grant_met(b.types.param_numeric_bound(row.type), RulesGrantKey.Integer)
+                && tables::grant_met(
+                    b.types.param_numeric_bound(row.type),
+                    tables::RulesGrantKey.Integer,
+                )
                 && (k.which == checked::TypeConst.Min || k.which == checked::TypeConst.Max)
             )
         }
         checked::ExprKind.Float => {
             return (
-                grant_met(b.types.param_numeric_bound(to), RulesGrantKey.Float)
+                tables::grant_met(b.types.param_numeric_bound(to), tables::RulesGrantKey.Float)
                 && (k.bits & 0x7FFFFFFFFFFFFFFF) == 0x7FF0000000000000
             )
         }
@@ -2106,7 +2133,7 @@ fn (s: Walk).parameter_constant(b: BodyInput, operand: checked::ExprId, to: chec
 // Whether an operand of constants converts to an integer parameter: each
 // instance folds it, so only a value no instance can hold is an error.
 fn (s: Walk).integer_constant(b: BodyInput, operand: checked::ExprId, to: checked::Type) bool {
-    if !grant_met(b.types.param_numeric_bound(to), RulesGrantKey.Integer) {
+    if !tables::grant_met(b.types.param_numeric_bound(to), tables::RulesGrantKey.Integer) {
         return false
     }
     let from: checked::Type = s.out.expr(operand).type
@@ -2115,7 +2142,7 @@ fn (s: Walk).integer_constant(b: BodyInput, operand: checked::ExprId, to: checke
     }
     return (
         s.parameter_constants.contains(operand.index)
-        && grant_met(b.types.param_numeric_bound(from), RulesGrantKey.Integer)
+        && tables::grant_met(b.types.param_numeric_bound(from), tables::RulesGrantKey.Integer)
     )
 }
 
@@ -2132,7 +2159,7 @@ fn (s: mut Walk)->aliased_conversion(
 ) checked::Type {
     let result: checked::Type = s->numeric_conversion(mut b, src, a, e, arg, target, at, name)
     if s.aliases.tracking && s.value != null {
-        let alias: ?u32!BodyError = b.written_alias(src, name)
+        let alias: ?u32!tables::BodyError = b.written_alias(src, name)
         if alias.error != null || alias == null {
             return s->stop(305)
         }

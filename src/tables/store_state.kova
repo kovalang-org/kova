@@ -1,0 +1,370 @@
+//! What the store keeps beside its rows: the state of the pass that writes it,
+//! the entries and layouts of C, the instances being filled, and what it has
+//! read of the installed prefix.
+
+import std::mem
+import kova_compiler::checked
+import kova_compiler::diag
+
+// The package's declarations are being read: file ordinals name `std`'s units
+// where `producing`, and each written type's spelling is kept.
+pub fn (s: mut TypeStore)->begin_declarations(producing: bool, rechecked: bool) {
+    s.producing = producing
+    s.collecting_declarations = true
+    s.rechecked = rechecked
+}
+
+pub fn (s: mut TypeStore)->end_declarations() {
+    s.collecting_declarations = false
+}
+
+pub fn (s: TypeStore).collects_declarations() bool {
+    return s.collecting_declarations
+}
+
+pub fn (s: TypeStore).is_producing() bool {
+    return s.producing
+}
+
+// Notes that a lookup outside the store met a damaged part of the prefix.
+pub fn (s: mut TypeStore)->mark_damaged() {
+    s.bad_bucket = true
+}
+
+pub fn (s: TypeStore).in_job() bool {
+    return s.jobs.len() != 0
+}
+
+// The source of the first row the store keeps.
+pub fn (s: TypeStore).first_source() ?SourceRef {
+    return s.origin
+}
+
+// The source of the first row of `std`.
+pub fn (s: TypeStore).std_source() ?SourceRef {
+    return s.std_origin
+}
+
+pub fn (s: mut TypeStore)->set_std_source(src: SourceRef) {
+    s.std_origin = src
+}
+
+pub fn (s: TypeStore).declaration_spelling(site: RulesTypeSite) ?RulesAliasSpelling in s {
+    return s.type_spellings.get(site)
+}
+
+pub fn (s: TypeStore).has_declaration_spellings() bool {
+    return s.type_spellings.len() != 0
+}
+
+// Whether names are read for a probe, whose types the source doesn't write.
+pub fn (s: TypeStore).is_inferring() bool {
+    return s.inferring
+}
+
+// Sets `is_inferring` and returns what it was.
+pub fn (s: mut TypeStore)->infer_names(inferring: bool) bool {
+    let outer: bool = s.inferring
+    s.inferring = inferring
+    return outer
+}
+
+// Whether what a probe reads is kept apart from what the source writes: only
+// a check of a fix collects annotations on the errors walk.
+pub fn (s: TypeStore).keeps_inferred_apart() bool {
+    return s.inferring && !s.rechecked
+}
+
+pub fn (s: TypeStore).builtin_lines() []RulesBuiltinLine in s {
+    return s.source_indexes.lines[0..]
+}
+
+pub fn (s: mut TypeStore)->set_builtin_lines(lines: own List<RulesBuiltinLine>) {
+    s.source_indexes.lines = own lines
+}
+
+// The slots of the functions of `std/builtin.kova`.
+pub fn (s: TypeStore).builtin_slots() []u32 in s {
+    return s.source_indexes.builtins[0..]
+}
+
+pub fn (s: TypeStore).published_layouts() Map<u32, ForeignLayout> in s {
+    return s.records
+}
+
+// The C entries made for functions used as C callbacks, in the order made.
+pub fn (s: TypeStore).callback_entries() []RulesFnEntry in s {
+    return s.fn_entries[0..]
+}
+
+// The symbol of the entry of function `slot` with signature `t`.
+pub fn (s: TypeStore).kova_entry(slot: u32, t: checked::Type) ?String in s {
+    for entry in s.fn_entries {
+        match entry.target {
+            RulesFnEntryTarget.Kova => {
+                if entry.target.func == slot && entry.type == t {
+                    return entry.symbol
+                }
+            }
+            _ => {}
+        }
+    }
+    return null
+}
+
+pub fn (s: mut TypeStore)->add_fn_entry(entry: own RulesFnEntry) {
+    s.fn_entries->push(own entry)
+}
+
+pub fn (s: mut TypeStore)->take_fn_entries() List<RulesFnEntry> {
+    return mem::replace(mut s.fn_entries, List<RulesFnEntry>.new())
+}
+
+// What was used of the C header in place `header` of the request, which counts
+// as unused from here on.
+pub fn (s: mut TypeStore)->take_header_uses(header: ?u32) ?HeaderUse {
+    if header == null || usize(header) >= s.headers.len() {
+        return null
+    }
+    return mem::replace(mut s.headers[usize(header)], HeaderUse{ .. })
+}
+
+pub fn (s: TypeStore).endless_functions() Set<u32> in s {
+    return s.endless_fns
+}
+
+pub fn (s: TypeStore).is_endless(slot: u32) bool {
+    return s.endless_fns.contains(slot)
+}
+
+pub fn (s: mut TypeStore)->take_installed() ?Prefix {
+    return mem::replace(mut s.prefix, null)
+}
+
+// A signature of the installed prefix read before, kept across body jobs.
+pub fn (s: TypeStore).kept_signature(slot: u32) ?SignatureRow in s {
+    return s.prefix_signatures.get(slot)
+}
+
+pub fn (s: TypeStore).has_kept_signature(slot: u32) bool {
+    return s.prefix_signatures.contains(slot)
+}
+
+pub fn (s: mut TypeStore)->keep_signature(slot: u32, row: own SignatureRow) {
+    s.prefix_signatures->put(slot, own row)
+}
+
+// The indexes of the installed prefix, decoded once.
+pub fn (s: mut TypeStore)->installed_indexes() RulesTypeIndexes!RowError in s {
+    if s.prefix_indexes.len() == 0 {
+        if s.prefix == null {
+            return RowError.Malformed
+        }
+        s.prefix_indexes->push(try s.prefix.type_indexes())
+    }
+    return s.prefix_indexes[0]
+}
+
+// The functions that dispatch through interface `iface` of the installed prefix.
+pub fn (s: mut TypeStore)->installed_dispatch(iface: u32) List<RulesDispatchSlot>!RowError {
+    if s.prefix_dispatch == null {
+        if s.prefix == null {
+            return RowError.Malformed
+        }
+        s.prefix_dispatch = try s.prefix.installed_dispatch_runs()
+    }
+    return s.prefix_dispatch.get(iface).clone() ?? List<RulesDispatchSlot>.new()
+}
+
+// An instance whose fields are being given.
+pub struct Fill {
+    at: u32,
+    refills: usize,
+    unsure: bool,
+}
+
+pub fn (s: TypeStore).is_filling() bool {
+    return s.filling.len() != 0
+}
+
+pub fn (s: TypeStore).fills(i: u32) bool {
+    return s.filling.contains(i)
+}
+
+// The instances being filled, outermost first.
+pub fn (s: TypeStore).filled() List<u32> in s {
+    return s.filling
+}
+
+// Notes that an answer was given without the fields of an instance still being filled.
+pub fn (s: mut TypeStore)->mark_unsure() {
+    s.unsure = true
+}
+
+pub fn (s: TypeStore).is_unsure() bool {
+    return s.unsure
+}
+
+pub fn (s: mut TypeStore)->begin_fill(i: u32) Fill {
+    var row: TypeRow = s.row(i).clone()
+    row.pending = false
+    s->edit(i, own row)
+    let fill = Fill{ at: i, refills: s.refill.len(), unsure: s.unsure }
+    s.filling->push(i)
+    s.unsure = false
+    return fill
+}
+
+pub fn (s: mut TypeStore)->abort_fill(fill: Fill) {
+    s.filling->pop()
+    s.unsure = fill.unsure
+    s.refill->keep_first(fill.refills)
+}
+
+// An instance filled while an answer was unsure is filled again at the end.
+pub fn (s: mut TypeStore)->end_fill(fill: Fill) {
+    s.filling->pop()
+    let unsure: bool = s.unsure
+    s.unsure = fill.unsure
+    var row: TypeRow = s.row(fill.at).clone()
+    row.settled = true
+    s->edit(fill.at, own row)
+    if unsure {
+        s.refill->push(fill.at)
+    }
+}
+
+// The next instance to fill again, once none is being filled.
+pub fn (s: mut TypeStore)->next_refill() ?u32 {
+    if s.filling.len() != 0 {
+        return null
+    }
+    return s.refill->pop()
+}
+
+pub fn (s: mut TypeStore)->drop_refills() {
+    s.refill->clear()
+}
+
+pub fn (s: mut TypeStore)->add_builtin_slot(slot: u32) {
+    s.source_indexes.builtins->push(slot)
+}
+
+// Growth without end `i` is reported by diagnostic `at`, whose code nothing
+// reaches; null once something does.
+pub fn (s: mut TypeStore)->set_unreached(i: usize, at: ?usize) {
+    s.endless[i].unreached = at
+}
+
+// What was decoded of the installed prefix beside its rows, which is read
+// only once a check asks for it.
+pub struct InstalledReads {
+    pub indexes: bool,
+    pub dispatch: bool,
+    pub signatures: usize,
+}
+
+pub fn (s: TypeStore).installed_reads() InstalledReads {
+    return InstalledReads{
+        indexes: s.prefix_indexes.len() != 0,
+        dispatch: s.prefix_dispatch != null,
+        signatures: s.prefix_signatures.len(),
+    }
+}
+
+// The indexes of the package's own declarations.
+pub fn (s: TypeStore).package_indexes() RulesTypeIndexes in s {
+    return s.source_indexes
+}
+
+// The first declaration of a name of `std` keeps it.
+pub fn (s: mut TypeStore)->index_std_decl(name: String, i: u32) {
+    if !s.source_indexes.std_decls.contains(name) {
+        s.source_indexes.std_decls->put(name.clone(), i)
+    }
+}
+
+pub fn (s: mut TypeStore)->add_endless(slot: u32) {
+    s.endless_fns->add(slot)
+}
+
+// Keeps the key of the next function of the prefix's `std/builtin.kova`, once
+// its signature is read.
+pub fn (s: mut TypeStore)->keep_builtin_key(key: own BuiltinKey) {
+    s.prefix_indexes[0].builtin_keys->push(own key)
+}
+
+// A store with no row of the package's names `std`'s source for the
+// declarations of the compiler's own.
+pub fn (s: mut TypeStore)->default_source() {
+    if s.origin == null {
+        s.origin = s.std_origin
+    }
+}
+
+// What was used of each C header of the request, by its place there.
+pub fn (s: TypeStore).header_uses() []HeaderUse in s {
+    return s.headers[0..]
+}
+
+// Reports the generic declaration `i` if filling its fields grew without end.
+// Every instance of it would, so this is said once, whether or not one is made.
+pub fn (store: TypeStore).report_growth(
+    i: u32,
+    src: diag::Source,
+    units: []Unit,
+    diags: mut diag::DiagnosticList,
+) {
+    let row: TypeRow = store.row(i)
+    for x in store.endless_sites() {
+        if x.src == row.src && x.at == row.name_start {
+            let name: String = field_type_name(checked::Type.of_named(i), src, units, store)
+            type_growth(mut diags, src, row.name_start, name)
+        }
+    }
+}
+
+// Rows that can no longer change. An array length can read a constant before
+// the package's rows are complete, and an open job can withdraw its own.
+pub fn (s: TypeStore).settled() u32 {
+    if s.collecting_declarations {
+        return 0
+    }
+    if s.jobs.len() != 0 {
+        return s.jobs[0].start
+    }
+    return s.len()
+}
+
+// C layout and type row belong to the same type job.
+pub fn (s: mut TypeStore)->put_layout(i: u32, data: own ForeignLayout) {
+    let job: ?usize = s.book_job()
+    if job != null {
+        s.jobs[job].records->put(i, own data)
+    } else {
+        s.records->put(i, own data)
+    }
+}
+
+// Finish a new reservation in the layer that just appended it.
+pub fn (s: mut TypeStore)->record_fields_at(i: u32, fields: own List<Field>) {
+    let k: usize = usize(i - s.frozen_len())
+    s.rows[k].parts.fields = own fields
+    s.rows[k].settled = true
+}
+
+// A row appended in this job disappears with the suffix on abort.
+pub fn (job: mut Job)->remember(e: own Edited) {
+    if e.at < job.start && !job.edits.contains(e.at) {
+        job.edits->add(e.at)
+        job.edited->push(own e)
+    }
+}
+
+pub fn (s: mut TypeStore)->replace_type_row(i: u32, row: own TypeRow) {
+    let at: usize = usize(i - s.frozen_len())
+    let old: TypeRow = mem::replace(mut s.rows[at], own row)
+    if s.jobs.len() != 0 {
+        s.jobs[s.jobs.len() - 1]->remember(Edited{ at: i, row: own old })
+    }
+}

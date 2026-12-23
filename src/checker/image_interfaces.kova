@@ -7,6 +7,7 @@ import std
 import kova_compiler::checked
 import kova_compiler::diag
 import kova_compiler::package
+import kova_compiler::tables
 
 // After the written functions, the slots of the package's interfaces, in
 // slot order: a dispatch has formal locals and its boundary signature but no
@@ -15,13 +16,13 @@ import kova_compiler::package
 fn (image: mut PackageImage)->publish_interface_slots(
     walk: mut Walk,
     input: mut BodyInput,
-    units: []Unit,
-    interfaces: CheckedInterfaces,
+    units: []tables::Unit,
+    interfaces: tables::CheckedInterfaces,
     functions: PackageFunctions,
     mono: mut CheckMono,
     diags: mut diag::DiagnosticList,
     io: std::Io,
-) ?CheckGap!RowError {
+) ?tables::CheckGap!tables::RowError {
     let emit: bool = (
         image.keep
         && (
@@ -34,33 +35,33 @@ fn (image: mut PackageImage)->publish_interface_slots(
     if interfaces.slots.len() == 0 || (!emit && interfaces.wires.len() == 0) {
         return null
     }
-    let layouts: Layouts = input.types.layouts()
-    var format: ?StdFile = try input.types.std_format_source()
+    let layouts: tables::Layouts = input.types.layouts()
+    var format: ?tables::StdFile = try input.types.std_format_source()
     if input.types.installed() == null {
         let k: ?u32 = try input.types.std_decl("std::Format")
         if k != null {
             let src: ?diag::Source = record_source(units, input.types.row(k).src)
             if src != null {
-                format = StdFile{ name: src.name.clone(), module: src.module.clone() }
+                format = tables::StdFile{ name: src.name.clone(), module: src.module.clone() }
             }
         }
     }
     for s in interfaces.slots {
-        let c: Callee = s.callee
+        let c: tables::Callee = s.callee
         let unit: usize = usize(s.unit ?? 0)
         if !emit && s.wire_owner == null {
             continue
         }
         if emit && image.keep && c.slot != image.prefix + u32(image.functions.len()) {
-            return CheckGap.of(
+            return tables::CheckGap.of(
                 units[unit].src,
                 s.name_start,
                 "interface slots after a function the image lacks",
             )
         }
         if s.wire_owner != null {
-            let scope: FileScope = input.file_scopes[unit].clone()
-            scope.file_context(units[unit], u32(unit), mut input)
+            let scope: tables::FileScope = input.file_scopes[unit].clone()
+            file_context(scope, units[unit], u32(unit), mut input)
             module_functions(
                 units[unit].src,
                 functions.by_module,
@@ -69,7 +70,7 @@ fn (image: mut PackageImage)->publish_interface_slots(
                 units,
                 mut input,
             )
-            let gap: ?CheckGap = try image->publish_wire(
+            let gap: ?tables::CheckGap = try image->publish_wire(
                 mut walk,
                 mut input,
                 units[unit].src,
@@ -98,34 +99,34 @@ fn (image: mut PackageImage)->publish_interface_slots(
             space = image_namespace(src, input.packages)
             file = src.name.clone()
             at = src.line_col(s.name_start)
-        } else if c.kind == SignatureKind.Constraint {
-            let source: ?StdFile = input.types.slot_source(c.access.src)
+        } else if c.kind == tables::SignatureKind.Constraint {
+            let source: ?tables::StdFile = input.types.slot_source(c.access.src)
             if source == null {
-                return RowError.Malformed
+                return tables::RowError.Malformed
             }
             file = source.name.clone()
             space = ""
             at = diag::LineCol{ line: 0, col: 0 }
         } else if format != null {
-            space = "S${identity_part(format.module)}"
+            space = "S${tables::identity_part(format.module)}"
             file = format.name.clone()
             at = diag::LineCol{ line: 0, col: 0 }
         } else {
-            return CheckGap.of(
+            return tables::CheckGap.of(
                 units[0].src,
                 0,
                 "the `format` slot of an interface without `std::Format`",
             )
         }
         let identity: ?String
-        if c.kind == SignatureKind.Dispatch {
-            let decl: TypeRow = input.types.row(c.owner ?? 0)
-            let nominal: String = "${image_namespace(record_source(units, decl.src) ?? units[0].src, input.packages)}${identity_part(decl.declared_name.clone() ?? decl.name.clone())}"
-            identity = "V${space}M${nominal}${identity_part(c.short)}"
+        if c.kind == tables::SignatureKind.Dispatch {
+            let decl: tables::TypeRow = input.types.row(c.owner ?? 0)
+            let nominal: String = "${image_namespace(record_source(units, decl.src) ?? units[0].src, input.packages)}${tables::identity_part(decl.declared_name.clone() ?? decl.name.clone())}"
+            identity = "V${space}M${nominal}${tables::identity_part(c.short)}"
         } else {
             identity = null
         }
-        let sig: PublishedSignature = input.types.slot_signature(c)
+        let sig: tables::PublishedSignature = input.types.slot_signature(c)
         let loc = checked::Loc{
             file: image.module->intern(file),
             line: at.line,
@@ -160,70 +161,18 @@ fn local_function(prefix: u32, written: usize, slot: u32) ?usize {
     return usize(slot - prefix)
 }
 
-// A slot's signature as the image's walk reads it: the interface names it,
-// as in `Source.bias`.
-fn (types: TypeStore).slot_signature(c: Callee) PublishedSignature {
-    var place: u8 = 0
-    for k, p in checked::RESULT_PLACES {
-        if p == c.place {
-            place = u8(k)
-        }
-    }
-    let owner: u32 = c.owner ?? 0
-    return PublishedSignature{
-        name: "${types.row(owner).name}.${c.short}",
-        short: c.short.clone(),
-        owner: c.owner,
-        on_value: c.on_value,
-        kind: c.kind,
-        params: c.types.params.clone(),
-        ret: c.types.ret,
-        view: c.view,
-        iterator_: c.iterator_,
-        place: place,
-        ..
-    }
-}
-
-// The file of `std` that declares `std::Format`.
-fn (types: TypeStore).std_format_source() ?StdFile!RowError {
-    let prefix: ?Prefix = types.installed()
-    let format: ?u32 = try types.std_decl("std::Format")
-    if prefix == null || format == null {
-        return null
-    }
-    return types.slot_source((try prefix.type_row(format)).src)
-}
-
-fn (types: TypeStore).slot_source(src: SourceRef) ?StdFile {
-    let prefix: ?Prefix = types.installed()
-    if prefix == null {
-        return null
-    }
-    match src {
-        SourceRef.Std => {
-            let files: StdFiles = prefix.std_files()
-            if usize(src.index) < files.len() {
-                return files.at(usize(src.index)).clone()
-            }
-        }
-        _ => {}
-    }
-    return null
-}
-
 // The row of a package's interface: its table's slots, by function slot,
 // and every interface it extends, nearest first. Null for any other row.
 fn local_interface_type(
     m: mut checked::Module,
-    units: []Unit,
+    units: []tables::Unit,
     packages: package::Packages,
-    types: TypeStore,
-    sigs: []PublishedSignature,
+    types: tables::TypeStore,
+    sigs: []tables::PublishedSignature,
     prefix: u32,
     slot: u32,
 ) ?checked::TypeDecl {
-    let row: TypeRow = types.row(slot)
+    let row: tables::TypeRow = types.row(slot)
     if row.iface == null || row.open || row.generic != null || row.args.len() != 0 {
         return null
     }
@@ -232,10 +181,10 @@ fn local_interface_type(
         return null
     }
     var slots = List<u32>.new()
-    for i in slots_of(sigs, slot) {
+    for i in tables::slots_of(sigs, slot) {
         slots->push(prefix + i)
     }
-    let identity: String = "N${image_namespace(src, packages)}${identity_part(row.declared_name.clone() ?? row.name.clone())}0:"
+    let identity: String = "N${image_namespace(src, packages)}${tables::identity_part(row.declared_name.clone() ?? row.name.clone())}0:"
     return checked::TypeDecl{
         identity: m->intern(identity),
         name: m->intern(row.name),

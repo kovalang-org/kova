@@ -4,6 +4,7 @@
 //! the block that declared it, and a later block may declare the name again.
 //! The warnings about locals come once the body is checked, after its errors,
 //! and only for a body without one.
+
 import std
 import std::mem
 import kova_compiler::ast
@@ -12,12 +13,7 @@ import kova_compiler::diag
 import kova_compiler::package
 import kova_compiler::parser
 import kova_compiler::std_assets
-
-pub enum BodyError implements std::Error {
-    OutsideSlice,
-    WrongDeclaration,
-    PrefixDamage,
-}
+import kova_compiler::tables
 
 // What a body reads: its function's own inputs, and the package's
 // declarations, the same for every body of a check.
@@ -49,11 +45,11 @@ pub struct BodyInput {
     pub place: checked::ResultPlace = checked::ResultPlace.None,
     // The type table: the installed prefix's rows, then the package's.
     // Body-created types stay private until their body is published.
-    pub types: TypeStore,
-    written: DeclarationRuns = DeclarationRuns{ .. },
-    nominal: DeclarationRuns = DeclarationRuns{ .. },
-    sigs: List<SignatureRow> = List<SignatureRow>.new(),
-    methods: MethodSlots = MethodSlots{ .. },
+    pub types: tables::TypeStore,
+    written: tables::DeclarationRuns = tables::DeclarationRuns{ .. },
+    nominal: tables::DeclarationRuns = tables::DeclarationRuns{ .. },
+    sigs: List<tables::SignatureRow> = List<tables::SignatureRow>.new(),
+    methods: tables::MethodSlots = tables::MethodSlots{ .. },
     // The first function declared on a value of each type, other than its
     // `cleanup`, by the type's declaration row: the function's name after
     // the dot.
@@ -62,50 +58,56 @@ pub struct BodyInput {
     // local can't take one's name.
     pub functions: Map<String, u32> = Map<String, u32>.new(),
     // The file's functions a body can call by name, by name.
-    pub callees: Map<String, Callee> = Map<String, Callee>.new(),
+    pub callees: Map<String, tables::Callee> = Map<String, tables::Callee>.new(),
     named_by_slot: Map<u32, String> = Map<u32, String>.new(),
     // The module's functions only its test files see, by name: the file
     // each is declared in.
     pub test_only_functions: Map<String, String> = Map<String, String>.new(),
     // Qualified signatures keyed by slot; a bound receiver puts its type
     // row plus one in the upper word.
-    pub installed_callees: Map<u32, Callee> = Map<u32, Callee>.new(),
-    pub qualified: Map<u64, Callee> = Map<u64, Callee>.new(),
+    pub installed_callees: Map<u32, tables::Callee> = Map<u32, tables::Callee>.new(),
+    pub qualified: Map<u64, tables::Callee> = Map<u64, tables::Callee>.new(),
     // Written package rows available for qualified lookup after indexing.
     qualified_end: u32 = 0,
     // Cache entries to discard if the current body job is abandoned.
     pub qualified_added: List<u64> = List<u64>.new(),
     // The file's functions attached to its records, in declaration order.
-    pub attached: List<Callee> = List<Callee>.new(),
+    pub attached: List<tables::Callee> = List<tables::Callee>.new(),
     rejected: List<RejectedAttachment> = List<RejectedAttachment>.new(),
     // Module identities in the package source table's order.
-    units: List<Unit> = List<Unit>.new(),
-    file_scopes: List<FileScope> = List<FileScope>.new(),
+    units: List<tables::Unit> = List<tables::Unit>.new(),
+    file_scopes: List<tables::FileScope> = List<tables::FileScope>.new(),
     pub source_modules: List<String> = List<String>.new(),
     pub source_files: List<String> = List<String>.new(),
     pub record_sources: Map<u64, RecordFieldSource> = Map<u64, RecordFieldSource>.new(),
-    declaration_values: DeclarationValues = DeclarationValues{ .. },
-    field_defaults: PackageDefaults = PackageDefaults{ .. },
-    pub modules: Modules = Modules{ .. },
+    declaration_values: tables::DeclarationValues = tables::DeclarationValues{ .. },
+    field_defaults: tables::PackageDefaults = tables::PackageDefaults{ .. },
+    pub modules: tables::Modules = tables::Modules{ .. },
     pub packages: package::Packages = package::Packages{ .. },
-    pub scope: FileScope = FileScope{ is_test_file: false, .. },
+    pub scope: tables::FileScope = tables::FileScope{ is_test_file: false, .. },
     // Qualified function names in the package and the installed prefix.
-    consts: PackageConsts = PackageConsts{ .. },
-    pub function_names: Names = Names{ closed: std_assets::PrefixSection.ByName, .. },
-    pub type_names: Names = Names{ closed: std_assets::PrefixSection.TypeByName, .. },
+    consts: tables::PackageConsts = tables::PackageConsts{ .. },
+    pub function_names: tables::Names = tables::Names{
+        closed: std_assets::PrefixSection.ByName,
+        ..
+    },
+    pub type_names: tables::Names = tables::Names{
+        closed: std_assets::PrefixSection.TypeByName,
+        ..
+    },
     // The name the file imports `std::ptr` as, where it does.
     pub ptr_bound: ?String = null,
     // The package's admitted operators, in declaration order.
-    pub operators: List<DeclaredOperator> = List<DeclaredOperator>.new(),
+    pub operators: List<tables::DeclaredOperator> = List<tables::DeclaredOperator>.new(),
     // The operators of `std` this package's bodies use (installed_operators.kova).
-    pub installed_operators: List<DeclaredOperator> = List<DeclaredOperator>.new(),
+    pub installed_operators: List<tables::DeclaredOperator> = List<tables::DeclaredOperator>.new(),
     pub alias_targets: Map<u32, checked::Type> = Map<u32, checked::Type>.new(),
     // The file's `c.h`, where it imports `c`.
-    pub c: ?ForeignHeader = null,
+    pub c: ?tables::ForeignHeader = null,
     // Signatures can refer to any package's header. The current binding
     // moves out of its numbered slot for the duration of the file.
-    headers: List<?ForeignHeader> = List<?ForeignHeader>.new(),
-    pub source_ref: SourceRef = SourceRef.File{ index: 0 },
+    headers: List<?tables::ForeignHeader> = List<?tables::ForeignHeader>.new(),
+    pub source_ref: tables::SourceRef = tables::SourceRef.File{ index: 0 },
     entries: PackageExports = PackageExports{ .. },
     // Built by the first repair that edits callers.
     callers: ?CallerIndex = null,
@@ -119,7 +121,7 @@ pub struct BodyInput {
     pub file_bindings: List<String> = List<String>.new(),
 }
 
-pub fn BodyInput.new(types: own TypeStore) BodyInput {
+pub fn BodyInput.new(types: own tables::TypeStore) BodyInput {
     return BodyInput{
         span: checked::Span{ start: 0, end: 0 },
         fact_key: checked::FactKey{ ordinal: 0, .. },
@@ -133,7 +135,7 @@ pub fn BodyInput.new(types: own TypeStore) BodyInput {
 
 // Even with a published receiver, binding the signature can intern new types
 // in the current body job.
-fn (input: mut BodyInput)->cache_qualified(key: u64, callee: own Callee) {
+fn (input: mut BodyInput)->cache_qualified(key: u64, callee: own tables::Callee) {
     input.qualified->put(key, own callee)
     input.qualified_added->push(key)
 }
@@ -222,7 +224,7 @@ pub struct BodyWorkspace {
     called: List<u32> = List<u32>.new(),
     lacks: u64 = 0,
     function_values: List<u32> = List<u32>.new(),
-    constants: Constants = Constants{ .. },
+    constants: tables::Constants = tables::Constants{ .. },
     foreign: ?ForeignAt = null,
     calls_c: bool = false,
     // The function's `#c(…)` mark.
@@ -258,7 +260,7 @@ fn (w: BodyWorkspace).borrow_rules(
         file: ast::File{ imports: List<ast::Import>.new(), decls: List<ast::Decl>.new(), .. },
         decl: 0,
         file_name: w.file,
-        input: mem::replace(mut input, BodyInput.new(TypeStore.new(null))),
+        input: mem::replace(mut input, BodyInput.new(tables::TypeStore.new(null))),
         out: mem::replace(mut out, checked::Bodies.new()),
         diags: mem::replace(mut diags, diag::DiagnosticList{ .. }),
         warnings: diag::DiagnosticList{ .. },
@@ -273,7 +275,7 @@ pub fn BodyWorkspace.new() BodyWorkspace {
             src: diag::Source.empty(),
             file: ast::File{ imports: List<ast::Import>.new(), decls: List<ast::Decl>.new(), .. },
             decl: 0,
-            input: BodyInput.new(TypeStore.new(null)),
+            input: BodyInput.new(tables::TypeStore.new(null)),
             out: checked::Bodies.new(),
             diags: diag::DiagnosticList{ .. },
             warnings: diag::DiagnosticList{ .. },
@@ -320,10 +322,10 @@ pub fn (w: mut BodyWorkspace)->check_deferred(
     input: mut BodyInput,
     diagnostics: mut diag::DiagnosticList,
     io: std::Io,
-) BodyOutcome!BodyError {
+) BodyOutcome!tables::BodyError {
     w.rules->exchange_job(mut input, mut out, mut diagnostics)
     w.rules->exchange_file(mut source, mut file)
-    let result: BodyOutcome!BodyError = w->check_bound(decl, io)
+    let result: BodyOutcome!tables::BodyError = w->check_bound(decl, io)
     w.rules->exchange_file(mut source, mut file)
     w.rules->exchange_job(mut input, mut out, mut diagnostics)
     if result.error != null {
@@ -347,7 +349,7 @@ fn (c: mut Rules)->exchange_file(source: mut diag::Source, file: mut ast::File) 
     mem::swap(mut file, mut c.file)
 }
 
-fn (w: mut BodyWorkspace)->check_bound(decl: usize, io: std::Io) BodyOutcome!BodyError {
+fn (w: mut BodyWorkspace)->check_bound(decl: usize, io: std::Io) BodyOutcome!tables::BodyError {
     w->reset()
     // Discarded jobs can reuse body indices in the next check.
     if w.rules.input.facts_census != null {
@@ -372,7 +374,7 @@ fn (w: mut BodyWorkspace)->check_bound(decl: usize, io: std::Io) BodyOutcome!Bod
     match written {
         ast::Decl.Func => {
             if written.value.bodyless || written.value.params.len() != input.params.len() {
-                return BodyError.WrongDeclaration
+                return tables::BodyError.WrongDeclaration
             }
             pending = written.value.pending
             written_exprs = written.value.body_exprs
@@ -392,7 +394,7 @@ fn (w: mut BodyWorkspace)->check_bound(decl: usize, io: std::Io) BodyOutcome!Bod
                 || input.result != null
                 || test_.params.len() != input.params.len()
             ) {
-                return BodyError.WrongDeclaration
+                return tables::BodyError.WrongDeclaration
             }
             pending = test_.pending
             written_exprs = test_.body_exprs
@@ -405,10 +407,10 @@ fn (w: mut BodyWorkspace)->check_bound(decl: usize, io: std::Io) BodyOutcome!Bod
                 end: end,
             }
         }
-        _ => return BodyError.WrongDeclaration
+        _ => return tables::BodyError.WrongDeclaration
     }
     if start != input.span.start || end + 1 != input.span.end {
-        return BodyError.WrongDeclaration
+        return tables::BodyError.WrongDeclaration
     }
     // A body the parser deferred is read now; one it read eagerly is used as read.
     let exprs: ast::Run<ast::Expr>
@@ -430,7 +432,7 @@ fn (w: mut BodyWorkspace)->check_bound(decl: usize, io: std::Io) BodyOutcome!Bod
     }
     // A body read late has its numbers of `c.h` made literals as it is read,
     // one that doesn't parse whole too: the header's row names them.
-    let header: ?ForeignHeader = input.c
+    let header: ?tables::ForeignHeader = input.c
     if pending != null && header != null {
         let uses: List<String> = header.body_literals(
             mut w.rules.src,
@@ -450,7 +452,7 @@ fn (w: mut BodyWorkspace)->check_bound(decl: usize, io: std::Io) BodyOutcome!Bod
     // installed image is damaged.
     if body == null || w.rules.input.types.prefix_status().error != null {
         w.rules.diags.items->keep_first(first_diag)
-        return BodyError.PrefixDamage
+        return tables::BodyError.PrefixDamage
     }
     try w->publish_walk(decl)
     return BodyOutcome.Published{ body: body }
@@ -584,14 +586,6 @@ fn missing_return(
             }
         }
     }
-}
-
-// `name: T`, or the name alone where its type had an error.
-pub fn typed(name: String, ty: checked::Type, written: String) String {
-    if ty == checked::ERR {
-        return name.clone()
-    }
-    return "${name}: ${written}"
 }
 
 fn error_only(t: checked::Type) bool {

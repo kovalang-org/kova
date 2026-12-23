@@ -229,7 +229,7 @@ ROUTES = (
     Route('runtime', r'lib/runtime/', cases=C_ABI, gate=RUNTIME_LANES | {'runtime-conformance'},
           fast=frozenset({'runtime-conformance', 'probe-c'}),
           hand=frozenset({'checked-heap', 'sanitized-runtime', 'written-static', 'runtime-conformance targets'})),
-    Route('value walks', r'src/(?:core/|opt/memory|checker/.*(?:format|operators))',
+    Route('value walks', r'src/(?:core/|opt/memory|(?:checker|tables)/.*(?:format|operators))',
           gate=frozenset({'runtime-probes'})),
     Route('link or std I/O', r'src/(?:link/|native_link|native/(?:static_)?link)|'
           r'lib/std/(?:net|io|fs|task|process)\b', gate=RUNTIME_LANES),
@@ -239,9 +239,9 @@ ROUTES = (
     Route('front end', r'src/(?:(?:parser|lexer|ast|diag|doc)/|format_probe|fixes|apply[._]|check_report'
           r'|check_command|test_command|source_std|std_headers)',
           fast=frozenset({'check'}), hand=frozenset({'check sample'})),
-    Route('checker', r'src/(?:checker|checked|seam)/',
+    Route('checker', r'src/(?:checker|checked|seam|tables)/',
           fast=frozenset({'check'}), hand=frozenset({'check sample'})),
-    Route('move, view or spawn rules', r'src/checker/',
+    Route('move, view or spawn rules', r'src/(?:checker|tables)/',
           gate=frozenset({'ownership-fuzz'})),
     Route('crypto, x509 or tls', r'lib/std/(?:crypto|x509|tls)/',
           gate=frozenset({'tls-suites', 'native-probes'})),  # crypto-key-wipe reads what they free

@@ -1,0 +1,492 @@
+import std
+import std::mem
+import kova_compiler::ast
+import kova_compiler::diag
+import kova_compiler::parser
+
+// A type of a module of `std`, by its index in `std`'s modules, and its name.
+pub struct Need implements std::Equality {
+    pub module: u32,
+    pub name: String,
+}
+
+// A place that could name a function: a file of `std`, and the part of it
+// the name is written in, null where the file names it outside any part.
+pub struct Writer implements std::Equality {
+    pub file: u32,
+    pub part: ?u32,
+}
+
+// A part of a file that may wait for a module: entry `entry` of
+// declaration `decl`'s line, or function `decl` where `entry` is null.
+pub struct Part implements std::Equality {
+    pub decl: u32,
+    pub entry: ?u32,
+    // An entry's interface; a function's parameter types of other modules.
+    pub needs: List<Need> = List<Need>.new(),
+    // The other modules a function's header names, beside the root.
+    pub header: List<u32> = List<u32>.new(),
+    // A function's name, which a build that writes it can call.
+    pub name: String = "",
+    pub attached: bool = false,
+    // The modules it names, reached once it is live.
+    pub names: List<u32> = List<u32>.new(),
+    pub live: bool = false,
+    // In the installed prefix, where this function can be named.
+    pub writers: ?List<Writer> = null,
+}
+
+// A file of `std`'s, as the reach reads it.
+pub struct Parts implements std::Equality {
+    // The modules the file names outside a part, and those it imports and
+    // never names before `::`: reached with the file.
+    pub always: List<u32> = List<u32>.new(),
+    pub parts: List<Part> = List<Part>.new(),
+    // The declarations by where they start, and the parts of `order[k]`,
+    // `parts[first[k]..<first[k + 1]]`. Only a file read from source has them.
+    pub order: List<u32> = List<u32>.new(),
+    pub first: List<u32> = List<u32>.new(),
+}
+
+pub fn starts_at(d: ast::Decl) u32 {
+    match d {
+        ast::Decl.Struct => return d.value.start
+        ast::Decl.Enum => return d.value.start
+        ast::Decl.Interface => return d.value.start
+        ast::Decl.Alias => return d.value.start
+        ast::Decl.Const => return d.value.start
+        ast::Decl.Func => return d.value.start
+        ast::Decl.Test => return d.value.start
+        ast::Decl.Builtin => return d.value.start
+    }
+}
+
+// Where entry `e` of `decl`'s line is written: its interface, as `std` is
+// formatted (no space inside a path), and its condition's parts.
+fn entry_span(decl: ast::Decl, e: u32) [2]u32 {
+    let p: ast::Path
+    let conditions: []ast::Condition
+    match decl {
+        ast::Decl.Struct => {
+            p = decl.value.implements_[usize(e)]
+            conditions = decl.value.conditions
+        }
+        ast::Decl.Enum => {
+            p = decl.value.implements_[usize(e)]
+            conditions = decl.value.conditions
+        }
+        ast::Decl.Builtin => {
+            p = decl.value.implements_[usize(e)]
+            conditions = decl.value.conditions
+        }
+        _ => panic("declaration without an interface line")
+    }
+    var end: u32 = p.start + u32(p.text.len())
+    for c in conditions {
+        if c.on == e && c.end > end {
+            end = c.end
+        }
+    }
+    return [p.start, end]
+}
+
+// The index in `order` of the last declaration that starts at or before `at`.
+pub fn (p: Parts).decl_at(file: ast::File, at: u32) ?usize {
+    if p.order.len() == 0 || at < starts_at(file.decls[usize(p.order[0])]) {
+        return null
+    }
+    var lo: usize = 0
+    var hi: usize = p.order.len()
+    for hi - lo > 1 {
+        let mid: usize = (lo + hi) / 2
+        if starts_at(file.decls[usize(p.order[mid])]) <= at {
+            lo = mid
+        } else {
+            hi = mid
+        }
+    }
+    return lo
+}
+
+// The part of `file` that what is written at `at` belongs to, by its index in
+// `parts`: a function's whole declaration, or an entry's interface and
+// condition. Null outside one.
+pub fn (p: Parts).part_at(file: ast::File, at: u32) ?u32 {
+    let decl: ?usize = p.decl_at(file, at)
+    if decl == null {
+        return null
+    }
+    return p.part_of(file, at, decl)
+}
+
+pub fn (p: Parts).part_of(file: ast::File, at: u32, decl: usize) ?u32 {
+    for k in usize(p.first[decl])..<usize(p.first[decl + 1]) {
+        let part: Part = p.parts[k]
+        let e: ?u32 = part.entry
+        if e == null {
+            return u32(k)
+        }
+        let span: [2]u32 = entry_span(file.decls[usize(part.decl)], e)
+        if at >= span[0] && at < span[1] {
+            return u32(k)
+        }
+    }
+    return null
+}
+
+pub fn index_in(modules: []String, path: String) ?u32 {
+    for k, m in modules {
+        if m == path {
+            return u32(k)
+        }
+    }
+    return null
+}
+
+// A file of `std`'s module `modules[own]`, with the module each of its
+// imports names.
+pub struct Scope {
+    pub home: u32,
+    // The module of each of the file's imports; null for one not of
+    // `std`'s, as `c`.
+    pub imported: List<?u32> = List<?u32>.new(),
+    // The name each import binds.
+    pub binds: List<String> = List<String>.new(),
+}
+
+pub fn Scope.of(file: ast::File, src: diag::Source, modules: []String, home: u32) Scope {
+    var s = Scope{ home: home, .. }
+    for imp in file.imports {
+        s.imported->push(index_in(modules, imp.path))
+        s.binds->push(imp.binds(src).clone())
+    }
+    return s
+}
+
+// The module of `head`, a name before `::`; null where it isn't one of `std`'s.
+pub fn (s: Scope).module(modules: []String, head: String) ?u32 {
+    if head.starts_with("std::") {
+        return index_in(modules, head)
+    }
+    for k, b in s.binds {
+        if b == head {
+            return s.imported[k]
+        }
+    }
+    return null
+}
+
+// Whether module `m` is another than the file's own and the root, which a
+// build always reaches.
+pub fn (s: Scope).other(modules: []String, m: u32) bool {
+    return m != s.home && modules[usize(m)] != "std"
+}
+
+// The module and name of `text`, a type or an interface as written, where it
+// is a type of another module, with or without type arguments: not
+// `?serde::Key` or `[]serde::Key`, nor a type parameter's constraint.
+fn (s: Scope).need_of(modules: []String, text: String) ?Need {
+    var end: usize = text.len()
+    let lt: ?usize = text.index_of("<")
+    if lt != null {
+        if !text.ends_with(">") {
+            return null
+        }
+        end = lt
+    }
+    let bare: String = text[..<end]
+    for c in bare.bytes() {
+        if !reach_name_byte(c) && c != ':' {
+            return null
+        }
+    }
+    let sep: ?usize = bare.last_index_of("::")
+    if sep == null {
+        return null
+    }
+    let m: ?u32 = s.module(modules, bare[..<sep])
+    if m == null || !s.other(modules, m) {
+        return null
+    }
+    return Need{ module: m, name: bare[(sep + 2)..].clone() }
+}
+
+// Adds to `out` each other module that `text`, a type or a constraint as
+// written, names before `::`.
+fn (s: Scope).heads_in(modules: []String, text: String, out: mut List<u32>) {
+    let bytes: []u8 = text
+    var sep: usize = 0
+    for sep + 1 < bytes.len() {
+        if bytes[sep] != ':' || bytes[sep + 1] != ':' {
+            sep += 1
+            continue
+        }
+        let at: usize = sep
+        sep += 2
+        var b: usize = at
+        for b > 0 && reach_name_byte(bytes[b - 1]) {
+            b -= 1
+        }
+        if b == at || (b > 0 && bytes[b - 1] == ':') {
+            continue
+        }
+        var e: usize = at
+        // `std::serde::Key` names `std::serde`.
+        if text[b..<at] == "std" {
+            e = at + 2
+            for e < bytes.len() && reach_name_byte(bytes[e]) {
+                e += 1
+            }
+            if !text[e..].starts_with("::") {
+                continue
+            }
+        }
+        let m: ?u32 = s.module(modules, text[b..<e])
+        if m == null {
+            continue
+        }
+        if s.other(modules, m) && !out.contains(m) {
+            out->push(m)
+        }
+    }
+}
+
+// The parts of `file`, of module `modules[home]`, and what it names outside them.
+pub fn parts_of(file: ast::File, src: diag::Source, modules: []String, home: u32) Parts {
+    let scope = Scope.of(file, src, modules, home)
+    // The declarations by where they start: a name belongs to the last one before it.
+    var by_start = List<u64>.new()
+    for k, d in file.decls {
+        by_start->push((u64(starts_at(d)) << 32) | u64(k))
+    }
+    by_start->sort()
+    var out = Parts{ .. }
+    for key in by_start {
+        let d: u32 = u32(key & 0xffffffff)
+        out.order->push(d)
+        out.first->push(u32(out.parts.len()))
+        let decl: ast::Decl = file.decls[usize(d)]
+        match decl {
+            ast::Decl.Func => {
+                let f: ast::Fn = decl.value
+                // An operator can be found from an operand alone. Keep its
+                // signature's dependencies with its module.
+                if f.is_compiler(src) || f.operator != null {
+                    continue
+                }
+                var header = List<u32>.new()
+                let owner: ?ast::Name = f.owner
+                if owner != null {
+                    scope.heads_in(modules, owner.text(src), mut header)
+                }
+                for t in f.type_params {
+                    for c in t.constraints {
+                        scope.heads_in(modules, c.text, mut header)
+                    }
+                }
+                for p in f.params {
+                    scope.heads_in(modules, p.type_name.text(src), mut header)
+                }
+                let ret: ?ast::Name = f.ret
+                if ret != null {
+                    scope.heads_in(modules, ret.text(src), mut header)
+                }
+                if header.len() == 0 {
+                    continue
+                }
+                var needs = List<Need>.new()
+                for p in f.params {
+                    let n: ?Need = scope.need_of(modules, p.type_name.text(src))
+                    if n != null {
+                        needs->push(own n)
+                    }
+                }
+                out.parts->push(
+                    Part{
+                        decl: d,
+                        entry: null,
+                        needs: own needs,
+                        header: own header,
+                        name: f.name.text(src).clone(),
+                        attached: owner != null,
+                        ..
+                    },
+                )
+            }
+            _ => {
+                let entries: []ast::Path
+                match decl {
+                    ast::Decl.Struct => entries = decl.value.implements_
+                    ast::Decl.Enum => entries = decl.value.implements_
+                    ast::Decl.Builtin => entries = decl.value.implements_
+                    _ => continue
+                }
+                for e, p in entries {
+                    let n: ?Need = scope.need_of(modules, p.text)
+                    if n != null {
+                        var needs = List<Need>.new()
+                        needs->push(own n)
+                        out.parts->push(Part{ decl: d, entry: u32(e), needs: own needs, .. })
+                    }
+                }
+            }
+        }
+    }
+    out.first->push(u32(out.parts.len()))
+    var names = List<List<u32>>.new()
+    for _ in out.parts {
+        names->push(List<u32>.new())
+    }
+    var named = List<bool>.new()
+    for _ in file.imports {
+        named->push(false)
+    }
+    for q in file.qualified {
+        let m: ?u32 = scope.module(modules, q.module)
+        if m == null {
+            continue
+        }
+        let decl: ?usize = out.decl_at(file, q.at)
+        let part: ?u32
+        if decl != null {
+            let d: ast::Decl = file.decls[usize(out.order[decl])]
+            match d {
+                ast::Decl.Func => {
+                    if d.value.is_compiler(src) {
+                        continue
+                    }
+                }
+                _ => {}
+            }
+            part = out.part_of(file, q.at, decl)
+        } else {
+            part = null
+        }
+        for i, imported in scope.imported {
+            if imported == m {
+                named[i] = true
+            }
+        }
+        if part != null {
+            if !names[usize(part)].contains(m) {
+                names[usize(part)]->push(m)
+            }
+        } else if !out.always.contains(m) {
+            out.always->push(m)
+        }
+    }
+    for i, imported in scope.imported {
+        if imported != null && !named[i] && !out.always.contains(imported) {
+            out.always->push(imported)
+        }
+    }
+    for k in 0..<out.parts.len() {
+        out.parts[k].names = mem::replace(mut names[k], List<u32>.new())
+    }
+    return out
+}
+
+pub struct Use {
+    pub file: u32,
+    pub name: ast::NameUse,
+}
+
+// Each file's parts, with the places that could name each function, as the
+// installed prefix stores them: without the declaration order, which only
+// reading the source needs.
+pub fn index(units: []Unit, modules: []String) List<Parts> {
+    var files = List<Parts>.new()
+    // Group uses once by spelling, not by scanning every file per function.
+    var names = Map<String, List<Use>>.new()
+    for i, u in units {
+        let home: ?u32 = index_in(modules, u.src.module)
+        if home == null {
+            panic("a file of std outside its modules")
+        }
+        files->push(parts_of(u.file, u.src, modules, home))
+        let listed: List<ast::NameUse> = (
+            u.file.name_uses.clone() ?? parser::index_file(u.file, null, u.src).uses
+        )
+        for x in listed {
+            if names.get(x.name) == null {
+                names->put(x.name.clone(), List<Use>.new())
+            }
+            names->at(x.name)->push(Use{ file: u32(i), name: x.clone() })
+        }
+    }
+    for i in 0..<files.len() {
+        let module: String = units[i].src.module
+        for j in 0..<files[i].parts.len() {
+            let part: Part = files[i].parts[j]
+            if part.entry != null || part.header.len() == 0 {
+                continue
+            }
+            var writers = List<Writer>.new()
+            let listed: ?List<Use> = names.get(part.name)
+            if listed != null {
+                for x in listed {
+                    let u: Unit = units[usize(x.file)]
+                    if !part.named_by(x.name, module, u.src, u.file.imports) {
+                        continue
+                    }
+                    let k: ?u32 = files[usize(x.file)].part_at(
+                        u.file,
+                        starts_at(u.file.decls[usize(x.name.decl)]),
+                    )
+                    writers->push(Writer{ file: x.file, part: k })
+                }
+            }
+            files[i].parts[j].writers = own writers
+        }
+    }
+    for i in 0..<files.len() {
+        files[i].order->clear()
+        files[i].first->clear()
+    }
+    return files
+}
+
+// Whether `x`, written in the file `src` with `imports`, could name the
+// part, of module `module`: an attached function by a selector; another by
+// its name where the file sees it bare, or after its module's path.
+pub fn (part: Part).named_by(
+    x: ast::NameUse,
+    module: String,
+    src: diag::Source,
+    imports: []ast::Import,
+) bool {
+    if part.attached {
+        return x.kind == ast::NameUseKind.Member && part.named(x.name)
+    }
+    match x.kind {
+        ast::NameUseKind.Member => return false
+        ast::NameUseKind.Bare => return part.bare(x.name, module, src)
+        ast::NameUseKind.Path => {
+            return part.named(x.name) && prefixed(x.prefix, module, src, imports)
+        }
+    }
+}
+
+pub fn (part: Part).named(name: String) bool {
+    return name == part.name
+}
+
+pub fn (part: Part).bare(name: String, module: String, src: diag::Source) bool {
+    return part.named(name) && (module == "std" || (src.in_std && src.module == module))
+}
+
+pub fn prefixed(prefix: String, module: String, src: diag::Source, imports: []ast::Import) bool {
+    if prefix == module {
+        return true
+    }
+    for imp in imports {
+        if imp.binds(src) == prefix {
+            return imp.path == module
+        }
+    }
+    return false
+}
+
+fn reach_name_byte(c: u8) bool {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'
+}

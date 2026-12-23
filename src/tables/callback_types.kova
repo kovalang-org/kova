@@ -1,0 +1,290 @@
+//! The C types of an `export fn` belong to its signature, not the imported
+//! header's table. Pointers index this signature's pointees. A function
+//! names the type row holding its imported or exported signature.
+
+import kova_compiler::c_table
+import kova_compiler::checked
+import kova_compiler::target
+
+pub enum CallbackCtype {
+    Void,
+    Bool,
+    Int {
+        value: c_table::IntType,
+    },
+    Float {
+        bits: u16,
+    },
+    Record {
+        name: String,
+    },
+    Function {
+        row: u32,
+    },
+    Pointer {
+        to: usize,
+        const_: bool,
+        to_c: String,
+    },
+}
+
+pub struct CallbackType {
+    pub ct: CallbackCtype,
+    pub text: String,
+}
+
+pub struct CallbackSignature {
+    pub pointees: List<CallbackCtype>,
+    pub params: List<CallbackType>,
+    pub result: CallbackType,
+    pub spelling: String,
+    pub primitive_abi: bool,
+}
+
+pub fn (s: TypeStore).callback_signature(
+    f: checked::Type,
+    kinds: []checked::ExportKind,
+    ret: checked::ExportRet,
+) CallbackSignature {
+    let slot: ?u32 = f.named_index()
+    if slot == null {
+        panic("a callback without a function row")
+    }
+    let ft: TypeRow = s.row(slot)
+    let shape: FuncShape = ft.shape()
+    let model: target::CdataModel = s.build_for.c_data_model()
+    let size = CallbackCtype.Int{ value: callback_abi_int(checked::USIZE, model) }
+    var pointees = List<CallbackCtype>.new()
+    var params = List<CallbackType>.new()
+    var primitive = true
+    for k, kind in kinds {
+        let t: checked::Type = ft.args[k]
+        let arg: CallbackType
+        match kind {
+            checked::ExportKind.Value => arg = s.callback_value(t, mut pointees)
+            checked::ExportKind.Raw => arg = s.callback_value(t.base(), mut pointees)
+            checked::ExportKind.Pointer => {
+                let value: CallbackType = s.callback_value(t, mut pointees)
+                arg = (own value).callback_pointer(false, mut pointees)
+            }
+            checked::ExportKind.String => {
+                let char = c_table::IntType{
+                    bits: 8,
+                    signed: model.char_signed,
+                    rank: c_table::Rank.Byte,
+                    char: true,
+                    size: false,
+                }
+                let value = CallbackType{ ct: CallbackCtype.Int{ value: char }, text: "char" }
+                arg = (own value).callback_pointer(true, mut pointees)
+            }
+            checked::ExportKind.Slice, checked::ExportKind.MutSlice => {
+                let item: checked::Type = s.row(t.named_index() ?? 0).args[0]
+                let value: CallbackType = s.callback_value(item, mut pointees)
+                arg = (own value).callback_pointer(kind == checked::ExportKind.Slice, mut pointees)
+            }
+            checked::ExportKind.Handle => {
+                let value: CallbackType = s.callback_value(t.base(), mut pointees)
+                arg = (own value).callback_pointer(shape.modes[k] == ParamMode.Borrow, mut pointees)
+            }
+        }
+        primitive = primitive && s.primitive_export_abi(arg.ct, pointees, t)
+        params->push(own arg)
+        if (
+            kind == checked::ExportKind.String
+            || kind == checked::ExportKind.Slice
+            || kind == checked::ExportKind.MutSlice
+        ) {
+            params->push(CallbackType{ ct: size.clone(), text: "size_t" })
+        }
+    }
+    let result: CallbackType
+    let result_type: checked::Type
+    if shape.ret {
+        result_type = ft.args[kinds.len()]
+        if ret == checked::ExportRet.Value {
+            result = s.callback_value(result_type, mut pointees)
+        } else {
+            let value: CallbackType = s.callback_value(result_type.base(), mut pointees)
+            result = (own value).callback_pointer(false, mut pointees)
+        }
+    } else {
+        result_type = checked::VOID
+        result = CallbackType{ ct: CallbackCtype.Void, text: "void" }
+    }
+    var spelling: String = result.text.clone()
+    if !spelling.ends_with("*") {
+        spelling->append(" ")
+    }
+    spelling->append("(*)(")
+    for k, param in params {
+        if k != 0 {
+            spelling->append(", ")
+        }
+        spelling->append(param.text)
+    }
+    if params.len() == 0 {
+        spelling->append("void")
+    }
+    spelling->append(")")
+    primitive = primitive && s.primitive_export_abi(result.ct, pointees, result_type)
+    return CallbackSignature{
+        pointees: own pointees,
+        params: own params,
+        result: own result,
+        spelling: own spelling,
+        primitive_abi: primitive,
+    }
+}
+
+pub fn (s: TypeStore).primitive_export_abi(
+    ct: CallbackCtype,
+    pointees: []CallbackCtype,
+    t: checked::Type,
+) bool {
+    var leaf: CallbackCtype = ct.clone()
+    var depth: usize = 0
+    for {
+        match leaf {
+            CallbackCtype.Pointer => {
+                leaf = pointees[leaf.to].clone()
+                depth += 1
+            }
+            CallbackCtype.Function => {
+                if depth != 1 {
+                    return false
+                }
+                let ours: ?Callback = s.exported_pointer(t)
+                return ours != null && ours.signature.primitive_abi
+            }
+            CallbackCtype.Record => return false
+            _ => return true
+        }
+    }
+}
+
+fn (to: own CallbackType).callback_pointer(
+    read_only: bool,
+    pointees: mut List<CallbackCtype>,
+) CallbackType {
+    var text = ""
+    if read_only {
+        text = "const "
+    }
+    text->append(to.text)
+    if !text.ends_with("*") {
+        text->append(" ")
+    }
+    text->append("*")
+    let slot: usize = pointees.len()
+    pointees->push(own to.ct)
+    return CallbackType{
+        ct: CallbackCtype.Pointer{ to: slot, const_: read_only, to_c: own to.text },
+        text: own text,
+    }
+}
+
+pub fn (s: TypeStore).callback_value(
+    t: checked::Type,
+    pointees: mut List<CallbackCtype>,
+) CallbackType {
+    if t == checked::VOID {
+        return CallbackType{ ct: CallbackCtype.Void, text: "void" }
+    }
+    if t == checked::BOOL {
+        return CallbackType{ ct: CallbackCtype.Bool, text: "bool" }
+    }
+    if t == checked::TYPE_F32 {
+        return CallbackType{ ct: CallbackCtype.Float{ bits: 32 }, text: "float" }
+    }
+    if t == checked::TYPE_F64 {
+        return CallbackType{ ct: CallbackCtype.Float{ bits: 64 }, text: "double" }
+    }
+    if t.is_int() {
+        return CallbackType{
+            ct: CallbackCtype.Int{ value: callback_abi_int(t, s.build_for.c_data_model()) },
+            text: callback_int_text(t),
+        }
+    }
+    let i: ?u32 = t.named_index()
+    if i == null {
+        panic("a C value without a type row")
+    }
+    let info: TypeRow = s.row(i)
+    if info.pointer {
+        let to: checked::Type = info.args[0]
+        let k: ?u32 = to.named_index()
+        if k != null {
+            let record: ?ForeignLayout = s.record_layout(to)
+            if record != null && (record.signature != null || record.callback != null) {
+                let slot: usize = pointees.len()
+                pointees->push(CallbackCtype.Function{ row: k })
+                let nested: ?Callback = record.callback
+                let text: String
+                if nested != null {
+                    text = nested.header.clone()
+                } else {
+                    text = record.spelling.clone()
+                }
+                return CallbackType{
+                    ct: CallbackCtype.Pointer{
+                        to: slot,
+                        const_: false,
+                        to_c: record.spelling.clone(),
+                    },
+                    text: own text,
+                }
+            }
+        }
+        let value: CallbackType = s.callback_value(to.base(), mut pointees)
+        return (own value).callback_pointer(false, mut pointees)
+    }
+    let record: ?ForeignLayout = s.record_layout(t)
+    if record != null {
+        return CallbackType{
+            ct: CallbackCtype.Record{ name: record.spelling.clone() },
+            text: record.spelling.clone(),
+        }
+    }
+    return CallbackType{
+        ct: CallbackCtype.Record{ name: callback_marker(i) },
+        text: last_name(info.name).clone(),
+    }
+}
+
+fn callback_marker(i: u32) String {
+    return "\x02${i}"
+}
+
+fn callback_abi_int(t: checked::Type, model: target::CdataModel) c_table::IntType {
+    let bits = u16(t.bits())
+    let size: bool = t == checked::USIZE || t == checked::ISIZE
+    return c_table::IntType{
+        bits: bits,
+        signed: t.is_signed(),
+        rank: callback_abi_rank(bits, size, model),
+        char: false,
+        size: t == checked::USIZE,
+    }
+}
+
+pub fn callback_abi_rank(bits: u16, size: bool, model: target::CdataModel) c_table::Rank {
+    match bits {
+        8 => return c_table::Rank.Byte
+        16 => return c_table::Rank.Short
+        32 => return c_table::Rank.Int
+        64 => {
+            let wide: target::Cwide
+            if size {
+                wide = model.size
+            } else {
+                wide = model.int64
+            }
+            if wide == target::Cwide.Long {
+                return c_table::Rank.Long
+            }
+            return c_table::Rank.LongLong
+        }
+        _ => panic("an integer width outside the C ABI")
+    }
+}

@@ -2,51 +2,15 @@
 //! the package or `std` (`Map<u64, Rec>`, `List<Token>`, `std::Mutex<S>`) and
 //! of function types (`fn(String) u64`).
 
-import std
 import kova_compiler::checked
-
-// Whether a type has `==`, `.hash()`, `<` or a clone: Unknown where an answer
-// needs what isn't read yet (an interface bound of a line's condition), which
-// the caller refuses rather than guesses.
-enum Has implements std::Equality {
-    Yes,
-    No,
-    Unknown,
-}
-
-fn (a: Has).and(b: Has) Has {
-    if a == Has.No || b == Has.No {
-        return Has.No
-    }
-    if a == Has.Unknown || b == Has.Unknown {
-        return Has.Unknown
-    }
-    return Has.Yes
-}
-
-fn has_of(yes: bool) Has {
-    if yes {
-        return Has.Yes
-    }
-    return Has.No
-}
-
-// The tags of the interfaces of `std` a condition or a row names.
-const EQ_TAG: u8 = 0
-const ORD_TAG: u8 = 1
-const HASH_TAG: u8 = 2
-const CLONE_TAG: u8 = 5
-
-fn std_bit(tag: u8) u8 {
-    return u8(1) << tag
-}
+import kova_compiler::tables
 
 // The row of `slot`, an instance of a generic declaration or a function type,
 // the package made; null for any other row, or where a property needs what
 // isn't read here.
 fn (w: WitnessReplay).instance_image_type(
     m: mut checked::Module,
-    types: mut TypeStore,
+    types: mut tables::TypeStore,
     slot: u32,
 ) ?checked::TypeDecl {
     let ty: checked::Type = checked::Type.of_named(slot)
@@ -54,7 +18,7 @@ fn (w: WitnessReplay).instance_image_type(
     if !w.spell_type(mut types, ty, mut identity) {
         return null
     }
-    let row: TypeRow = types.row(slot)
+    let row: tables::TypeRow = types.row(slot)
     if (
         row.open
         || row.param
@@ -65,23 +29,23 @@ fn (w: WitnessReplay).instance_image_type(
     ) {
         return null
     }
-    let shape: ?FuncShape = row.func
+    let shape: ?tables::FuncShape = row.func
     if shape != null {
         return function_image_type(mut m, types, slot, identity)
     }
     if !row.is_instance(slot) || !stored_fields(types.fields(slot)) {
         return null
     }
-    let decl: TypeRow = types.row(row.decl(slot))
+    let decl: tables::TypeRow = types.row(row.decl(slot))
     // Only library types have dedicated storage and sentinel conventions.
     let base: String
-    if types.producing || decl.src.in_std() {
+    if types.is_producing() || decl.src.in_std() {
         base = decl.name.clone()
     } else {
         base = ""
     }
     let variants: ?checked::Run<checked::Variant>
-    let declared: ?List<Variant> = types.variants(slot)
+    let declared: ?List<tables::Variant> = types.variants(slot)
     if declared != null {
         var rows = List<checked::Variant>.new()
         for v in declared {
@@ -121,12 +85,12 @@ fn (w: WitnessReplay).instance_image_type(
     }
     let null_field: ?u32
     if base == "std::Handle" {
-        null_field = named_field(row.fields, "generation")
+        null_field = named_field(types.fields(slot), "generation")
     } else {
         null_field = null
     }
-    let equality: Has = types.equality_of(ty)
-    if equality == Has.Unknown {
+    let equality: tables::Has = types.equality_of(ty)
+    if equality == tables::Has.Unknown {
         return null
     }
     let primitive: bool = types.primitive(ty)
@@ -134,9 +98,9 @@ fn (w: WitnessReplay).instance_image_type(
     return checked::TypeDecl{
         identity: m->intern(identity),
         name: m->intern(row.name),
-        fields: image_fields(mut m, row.fields),
+        fields: image_fields(mut m, types.fields(slot)),
         variants: variants,
-        equality: equality == Has.Yes,
+        equality: equality == tables::Has.Yes,
         mutex: base == "std::Mutex" || base == "std::ReadWriteMutex",
         drops: row.drops,
         drop_storage: storage,
@@ -155,12 +119,12 @@ fn (w: WitnessReplay).instance_image_type(
 // identity.
 fn function_image_type(
     m: mut checked::Module,
-    types: TypeStore,
+    types: tables::TypeStore,
     slot: u32,
     identity: String,
 ) ?checked::TypeDecl {
-    let row: TypeRow = types.row(slot)
-    let shape: ?FuncShape = row.func
+    let row: tables::TypeRow = types.row(slot)
+    let shape: ?tables::FuncShape = row.func
     if shape == null {
         return null
     }
@@ -193,243 +157,11 @@ fn function_image_type(
     }
 }
 
-fn (mode: ParamMode).image_mode() checked::ParamMode {
-    match mode {
-        ParamMode.Borrow => return checked::ParamMode.Borrow
-        ParamMode.Mut => return checked::ParamMode.Mut
-        ParamMode.Own => return checked::ParamMode.Own
-    }
-}
-
-// The fields `xs[i]` and `for x in xs` read of a `List` or a slice; null for
-// any other row, or an open one.
-fn (types: TypeStore).list_fields(i: u32, open: bool) ?checked::ListFields {
-    let row: TypeRow = types.row(i)
-    let generic: ?u32 = row.generic
-    if open || row.param || generic == null || (!types.producing && !row.src.in_std()) {
-        return null
-    }
-    let base: String = types.row(generic).name
-    if base != "List" && base != SLICE_DECL {
-        return null
-    }
-    let items: ?u32 = types.field(i, "items")
-    let count: ?u32 = types.field(i, "count")
-    if items == null || count == null || types.pointee(types.fields(i)[usize(items)].type) == null {
-        return null
-    }
-    return checked::ListFields{ items: items, count: count }
-}
-
-fn named_field(fields: []Field, name: String) ?u32 {
+fn named_field(fields: []tables::Field, name: String) ?u32 {
     for k, f in fields {
         if f.name == name {
             return u32(k)
         }
     }
     return null
-}
-
-// Whether `t` has `==`.
-fn (s: TypeStore).equality_of(t: checked::Type) Has {
-    if t == checked::ERR {
-        return Has.Yes
-    }
-    let b: checked::Type = t.base()
-    if b.is_lanes() {
-        return Has.No
-    }
-    if b.is_union() {
-        return s.equality_of(b.union_value()).and(s.equality_of(b.union_error()))
-    }
-    let i: ?u32 = b.named_index()
-    if i == null {
-        return Has.Yes
-    }
-    if !s.holds(i) {
-        return Has.Unknown
-    }
-    let row: TypeRow = s.row(i)
-    if row.param {
-        return has_of((row.std_ifaces & std_bit(EQ_TAG)) != 0)
-    }
-    if row.iface != null {
-        return Has.No
-    }
-    if row.pointer {
-        return has_of(row.generic == i || s.c_function(b) == null)
-    }
-    if row.array != null && row.generic != i {
-        return s.equality_of(row.args[0])
-    }
-    return s.condition_met(i, EQ_TAG)
-}
-
-// Whether `t` has `.hash()`.
-fn (s: TypeStore).hashed_of(t: checked::Type) Has {
-    if t == checked::ERR || t.is_int() || t == checked::BOOL || t == checked::STRING {
-        return Has.Yes
-    }
-    let i: ?u32 = t.named_index()
-    if i == null {
-        return Has.No
-    }
-    if !s.holds(i) {
-        return Has.Unknown
-    }
-    let row: TypeRow = s.row(i)
-    if row.param {
-        return has_of((row.std_ifaces & std_bit(HASH_TAG)) != 0)
-    }
-    if row.iface != null {
-        return Has.No
-    }
-    if row.array != null && row.generic != i {
-        return s.hashed_of(row.args[0])
-    }
-    return s.condition_met(i, HASH_TAG)
-}
-
-// Whether `t` has `<`.
-fn (s: TypeStore).ordered_of(t: checked::Type) Has {
-    if t.is_number() || t == checked::STRING {
-        return Has.Yes
-    }
-    let i: ?u32 = t.named_index()
-    if i == null {
-        return Has.No
-    }
-    if !s.holds(i) {
-        return Has.Unknown
-    }
-    let row: TypeRow = s.row(i)
-    if row.iface != null {
-        return Has.No
-    }
-    if row.param {
-        return has_of((row.std_ifaces & std_bit(ORD_TAG)) != 0)
-    }
-    return s.condition_met(i, ORD_TAG)
-}
-
-// Whether instance `i`'s declaration names the interface of `std` of `tag` and
-// its type arguments meet the line's conditions on it: a hash's argument may
-// be an optional, which the compiler's `hash` reads as a field.
-fn (s: TypeStore).condition_met(i: u32, tag: u8) Has {
-    let row: TypeRow = s.row(i)
-    let decl: TypeRow = s.row(row.decl(i))
-    if (decl.std_ifaces & std_bit(tag)) == 0 {
-        return Has.No
-    }
-    let on = Target.Std{ tag: tag }
-    var out: Has = Has.Yes
-    for c in decl.conditions {
-        if c.on != on || usize(c.parameter) >= row.args.len() {
-            continue
-        }
-        var arg: checked::Type = row.args[usize(c.parameter)]
-        if tag == HASH_TAG && !decl.own_hash && c.bound == on {
-            for arg != checked::ERR && arg.is_optional() {
-                arg = arg.item()
-            }
-        }
-        out = out.and(s.meets(arg, c.bound))
-        if out == Has.No {
-            return out
-        }
-    }
-    return out
-}
-
-// Whether `t` meets `bound`.
-fn (s: TypeStore).meets(t: checked::Type, bound: Target) Has {
-    match bound {
-        Target.Iface => return s.satisfies(t, bound.index)
-        Target.Std => {
-            if bound.tag == EQ_TAG {
-                return s.equality_of(t)
-            } else if bound.tag == HASH_TAG {
-                return s.hashed_of(t)
-            } else if bound.tag == ORD_TAG {
-                return s.ordered_of(t)
-            } else if bound.tag == CLONE_TAG {
-                var seen = Set<u32>.new()
-                return s.cloned_of(t, mut seen)
-            }
-            return Has.Yes
-        }
-    }
-}
-
-// Whether a value of `t` can be cloned: a type with a cleanup by its line's
-// `std::Clone` and conditions, any other by its fields; a slice, an interface
-// or a C owner can't.
-fn (s: TypeStore).cloned_of(t: checked::Type, seen: mut Set<u32>) Has {
-    if t == checked::ERR {
-        return Has.Yes
-    }
-    let b: checked::Type = t.base()
-    if b.is_union() {
-        let value: Has = s.cloned_of(b.union_value(), mut seen)
-        return value.and(s.cloned_of(b.union_error(), mut seen))
-    }
-    let i: ?u32 = b.named_index()
-    if i == null {
-        return Has.Yes
-    }
-    if !s.holds(i) {
-        return Has.Unknown
-    }
-    let row: TypeRow = s.row(i)
-    if row.param {
-        return has_of(
-            row.constraint_error
-            || (row.std_ifaces & std_bit(CLONE_TAG)) != 0
-            || row.numeric != 0
-            || row.lanes != null,
-        )
-    }
-    if row.iface != null || s.is_slice(b) {
-        return Has.No
-    }
-    if row.pointer || row.func != null || seen.contains(i) {
-        return Has.Yes
-    }
-    seen->add(i)
-    if row.drops {
-        let decl: TypeRow = s.row(row.decl(i))
-        if (decl.std_ifaces & std_bit(CLONE_TAG)) == 0 {
-            return Has.No
-        }
-        let on = Target.Std{ tag: CLONE_TAG }
-        var out: Has = Has.Yes
-        for c in decl.conditions {
-            if c.on != on || usize(c.parameter) >= row.args.len() {
-                continue
-            }
-            let arg: checked::Type = row.args[usize(c.parameter)]
-            if c.bound == on {
-                out = out.and(s.cloned_of(arg, mut seen))
-            } else {
-                out = out.and(s.meets(arg, c.bound))
-            }
-            if out == Has.No {
-                return out
-            }
-        }
-        return out
-    }
-    if s.handle(i) || s.c_owner(i) {
-        return Has.No
-    }
-    var out: Has = Has.Yes
-    for k in 0..<s.lists(i) {
-        for f in s.list(i, k) {
-            out = out.and(s.cloned_of(f.type, mut seen))
-            if out == Has.No {
-                return out
-            }
-        }
-    }
-    return out
 }

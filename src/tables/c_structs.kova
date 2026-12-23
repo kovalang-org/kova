@@ -1,0 +1,806 @@
+import std::math
+import kova_compiler::c_table
+import kova_compiler::checked
+
+// The C table owns member spellings, offsets and sizes. The type row owns
+// the fields that have a Kova type. An unbuilt record has neither fields
+// nor layout, but still has an identity for pointers to it.
+pub struct ForeignLayout {
+    pub header: u32,
+    pub spelling: String,
+    pub record: ?u32,
+    pub pointer_shown: ?String = null,
+    pub layout: ?checked::Layout = null,
+    pub union_: bool = false,
+    pub signature: ?u32 = null,
+    pub callback: ?Callback = null,
+    pub unbuilt: ?String = null,
+}
+
+pub fn (s: TypeStore).record_layout(t: checked::Type) ?ForeignLayout in s {
+    let i: ?u32 = t.named_index()
+    if i == null {
+        return null
+    }
+    var k: usize = s.jobs.len()
+    for k > 0 {
+        k -= 1
+        let record: ?ForeignLayout = s.jobs[k].records.get(i)
+        if record != null {
+            return record
+        }
+    }
+    return s.records.get(i)
+}
+
+pub fn (s: mut TypeStore)->finish_record(
+    i: u32,
+    layout: own ForeignLayout,
+    fields: own List<Field>,
+) {
+    var row: TypeRow = s.row(i).clone()
+    row.parts.fields = own fields
+    row.settled = true
+    s->edit(i, own row)
+    if s.jobs.len() == 0 {
+        s.records->put(i, own layout)
+    } else {
+        s.jobs[s.jobs.len() - 1].records->put(i, own layout)
+    }
+}
+
+// The local row that owns this record identity, if it has been published.
+pub fn (s: TypeStore).c_record_index(h: ForeignHeader, spelling: String) ?u32!RowError {
+    return try s.find(Made.ForeignRecord{ header: h.path.clone(), spelling: spelling.clone() })
+}
+
+// The first typedef of this tag without a leading underscore.
+fn (h: ForeignHeader).record_alias(spelling: String) ?String {
+    for row in h.table.typedefs() {
+        let ct: c_table::Ctype = h.table.type_at(row.value.type_)
+        match ct {
+            c_table::Ctype.Record => {
+                let name: []u8 = h.table.bytes(row.name)
+                if name.len() > 0 && name[0] != '_' && h.table.bytes(ct.name) == spelling.bytes() {
+                    return "c::${String.over(name)}"
+                }
+            }
+            _ => {}
+        }
+    }
+    return null
+}
+
+fn (h: ForeignHeader).pointer_name(spelling: String) ?String {
+    if h.record_alias(spelling) != null {
+        return null
+    }
+    for row in h.table.typedefs() {
+        let ct: c_table::Ctype = h.table.type_at(row.value.type_)
+        match ct {
+            c_table::Ctype.Pointer => {
+                let item: c_table::Ctype = h.table.type_at(ct.to)
+                match item {
+                    c_table::Ctype.Record => {
+                        let name: []u8 = h.table.bytes(row.name)
+                        if (
+                            name.len() > 0
+                            && name[0] != '_'
+                            && h.table.bytes(item.name) == spelling.bytes()
+                        ) {
+                            return "c::${String.over(name)}"
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+    return null
+}
+
+pub fn (h: ForeignHeader).logical_header() IdentityHeader {
+    let name: String
+    if h.prefix == "std" {
+        name = h.shown.clone()
+    } else {
+        name = "c.h"
+    }
+    return IdentityHeader{
+        package: h.prefix.clone(),
+        name: own name,
+        table: ObjectRef{ id: h.number },
+    }
+}
+
+pub struct RecordTurn {
+    pub row: u32,
+    pub data: ForeignLayout,
+    pub next: usize = 0,
+    pub fields: List<Field> = List<Field>.new(),
+}
+
+pub fn (s: mut TypeStore)->start_record(
+    h: ForeignHeader,
+    src: SourceRef,
+    spelling: String,
+    at: u32,
+    turns: mut List<RecordTurn>,
+) u32!BodyError {
+    let key = Made.ForeignRecord{ header: h.path.clone(), spelling: spelling.clone() }
+    let found: ?u32 = s->found(key)
+    if s.prefix_status().error != null {
+        return BodyError.PrefixDamage
+    }
+    if found != null {
+        return found
+    }
+    let i: u32 = s.len()
+    let alias: ?String = h.record_alias(spelling)
+    let name: String
+    if alias == null {
+        name = "c::${spelling.replace_all(" ", "_")}"
+    } else {
+        name = own alias
+    }
+    s->append(
+        TypeRow{
+            name: own name,
+            src: src,
+            public: true,
+            c_record: ObjectRef{ id: i },
+            identity_header: h.logical_header(),
+            seen: Seen{ src: src, at: at, written: false },
+            ..
+        },
+    )
+    s->intern(own key, i)
+    turns->push(
+        RecordTurn{
+            row: i,
+            data: ForeignLayout{
+                header: h.number,
+                spelling: spelling.clone(),
+                record: h.records.get(spelling),
+                pointer_shown: h.pointer_name(spelling),
+                ..
+            },
+            ..
+        },
+    )
+    return i
+}
+
+pub fn (d: ForeignLayout).why(h: ForeignHeader, name: String) ?String {
+    let k: ?u32 = d.record
+    if k == null {
+        return "`${name}` is a C struct `c.h` declares without its fields, so it is reached only through a pointer C hands over, and its value is"
+    }
+    let r: c_table::Record = h.table.records()[usize(k)].value
+    let kind: String
+    if r.union_ {
+        kind = "union"
+    } else {
+        kind = "struct"
+    }
+    if r.fields.len() == 0 {
+        return "`${name}` has no fields, and a C ${kind} with none is"
+    }
+    if !representable_record(r) {
+        return "C lays `${name}` out as ${r.size} bytes aligned to ${r.alignment}, which its fields' types and C's attributes don't restate; such a C ${kind} is"
+    }
+    return null
+}
+
+// For a row we can reach by value: a flexible tail and bit-fields are not
+// reachable fields. Their ABI entries are distinct from the field list.
+fn (h: ForeignHeader).is_flexible(field: c_table::Field, last: bool) bool {
+    if last && field.size == 0 {
+        match h.table.type_at(field.type_) {
+            c_table::Ctype.Unsupported => return true
+            _ => {}
+        }
+    }
+    return false
+}
+
+// Classify storage before making any Kova type. Once a declarator reaches
+// a pointer, only pointer layers may follow: a pointer to an array is
+// held as C spells it, not exposed as a pointer to a Kova array.
+pub enum MemberForm {
+    Reachable,
+    Bits,
+    Bools,
+    Pointer,
+    Volatile,
+    Opaque {
+        spelling: c_table::Span,
+    },
+    Unsupported {
+        what: String,
+    },
+    Callback,
+}
+
+fn (h: ForeignHeader).member_form(f: c_table::Field) MemberForm {
+    if f.bits != null {
+        if h.type_of(f.type_) == null {
+            return MemberForm.Unsupported{ what: "a bit-field of a type with no form here" }
+        }
+        return MemberForm.Bits
+    }
+    var ct: c_table::Ctype = h.table.type_at(f.type_)
+    var array = false
+    for {
+        match ct {
+            c_table::Ctype.Array => {
+                array = true
+                ct = h.table.type_at(ct.item)
+            }
+            _ => break
+        }
+    }
+    if f.volatile_ {
+        match ct {
+            c_table::Ctype.Pointer,
+            c_table::Ctype.Bool,
+            c_table::Ctype.Int,
+            c_table::Ctype.Float => return MemberForm.Volatile
+            _ => return MemberForm.Unsupported{ what: "a `volatile` type" }
+        }
+    }
+    match ct {
+        c_table::Ctype.Unsupported => {
+            if f.plain != null {
+                return MemberForm.Opaque{ spelling: ct.spelling }
+            }
+            return MemberForm.Unsupported{ what: h.text(ct.spelling) }
+        }
+        c_table::Ctype.Bool => {
+            if array {
+                return MemberForm.Bools
+            }
+        }
+        c_table::Ctype.Pointer => {
+            for {
+                match ct {
+                    c_table::Ctype.Pointer => ct = h.table.type_at(ct.to)
+                    c_table::Ctype.Function => return MemberForm.Callback
+                    c_table::Ctype.Array, c_table::Ctype.Unsupported => return MemberForm.Pointer
+                    _ => break
+                }
+            }
+        }
+        _ => {}
+    }
+    return MemberForm.Reachable
+}
+
+pub fn (form: MemberForm).held_why(h: ForeignHeader) ?String {
+    match form {
+        MemberForm.Bits => return "a bit-field"
+        MemberForm.Bools => return "an array of C `bool`s, and reading or assigning one is"
+        MemberForm.Pointer => {
+            return "a C pointer to a type with no form here, which is held, and reading or assigning one is"
+        }
+        MemberForm.Volatile => return "a `volatile` field"
+        MemberForm.Opaque => return "a field of ${h.text(form.spelling)}"
+        _ => return null
+    }
+}
+
+pub fn (form: MemberForm).no_form() bool {
+    match form {
+        MemberForm.Bits, MemberForm.Volatile, MemberForm.Opaque => return true
+        _ => return false
+    }
+}
+
+pub enum MemberLayer {
+    Pointer,
+    Array {
+        count: u64,
+    },
+}
+
+pub fn (types: mut TypeStore)->make_c_record(
+    h: ForeignHeader,
+    src: SourceRef,
+    spelling: String,
+    at: u32,
+    standard: bool,
+    refused: mut String,
+) checked::Type!BodyError {
+    var turns = List<RecordTurn>.new()
+    let root: u32 = try types->start_record(h, src, spelling, at, mut turns)
+    var layers = List<MemberLayer>.new()
+    for turns.len() != 0 {
+        let k: usize = turns.len() - 1
+        let row: u32 = turns[k].row
+        if turns[k].next == 0 {
+            let name: String = types.row(row).name
+            let why: ?String = turns[k].data.why(h, name)
+            if why != null {
+                var pending: ?RecordTurn = turns->pop()
+                if pending == null {
+                    panic("a C record turn was lost")
+                }
+                pending.data.unbuilt = own why
+                types->finish_record(row, own pending.data, List<Field>.new())
+                continue
+            }
+        }
+        let record: ?u32 = turns[k].data.record
+        if record == null {
+            panic("a C record without fields reached layout")
+        }
+        let r: c_table::Record = h.table.records()[usize(record)].value
+        let next: usize = turns[k].next
+        if next == r.fields.len() {
+            var pending: ?RecordTurn = turns->pop()
+            if pending == null {
+                panic("a C record turn was lost")
+            }
+            pending.data.layout = checked::Layout{ size: r.size, align: r.alignment }
+            pending.data.union_ = r.union_
+            types->finish_record(row, own pending.data, own pending.fields)
+            let name: String = types.row(row).name[3..].clone()
+            types->use_c_name(h.number, name, true)
+            continue
+        }
+        let f: c_table::Field = r.fields[next]
+        if h.is_flexible(f, next + 1 == r.fields.len()) {
+            turns[k].next += 1
+            continue
+        }
+        let form: MemberForm = h.member_form(f)
+        match form {
+            MemberForm.Reachable, MemberForm.Callback => {}
+            MemberForm.Unsupported => {
+                var pending: ?RecordTurn = turns->pop()
+                if pending == null {
+                    panic("a C record turn was lost")
+                }
+                let name: String = types.row(row).name
+                let kind: String
+                if r.union_ {
+                    kind = "union"
+                } else {
+                    kind = "struct"
+                }
+                if f.bits != null {
+                    pending.data.unbuilt = "`${name}` has a bit-field of a type with no form here, and a C ${kind} with one is"
+                } else {
+                    pending.data.unbuilt = "`${name}` has a field `${h.text(f.name)}` of ${form.what}, which has no form here, and a C ${kind} with one is"
+                }
+                types->finish_record(row, own pending.data, List<Field>.new())
+                continue
+            }
+            _ => {
+                turns[k].next += 1
+                continue
+            }
+        }
+        layers->clear()
+        var inner: c_table::TypeId = f.type_
+        var pointer = false
+        var t: ?checked::Type = null
+        for {
+            let ct: c_table::Ctype = h.table.type_at(inner)
+            match ct {
+                c_table::Ctype.Pointer => {
+                    layers->push(MemberLayer.Pointer)
+                    pointer = true
+                    inner = ct.to
+                }
+                c_table::Ctype.Array => {
+                    layers->push(MemberLayer.Array{ count: ct.len })
+                    inner = ct.item
+                }
+                c_table::Ctype.Function => {
+                    if !pointer {
+                        return BodyError.OutsideSlice
+                    }
+                    t = types->function_record(h, src, standard, ct.signature)
+                    if t == checked::ERR {
+                        refused.* = "a C callback member"
+                        return BodyError.OutsideSlice
+                    }
+                    break
+                }
+                c_table::Ctype.Record => {
+                    let named: String = h.text(ct.name)
+                    let member: u32 = try types->start_record(h, src, named, at, mut turns)
+                    t = checked::Type.of_named(member)
+                    break
+                }
+                _ => {
+                    t = h.type_of(inner)
+                    break
+                }
+            }
+        }
+        if turns.len() != k + 1 {
+            // Finish the newly discovered type before resuming this field.
+            continue
+        }
+        if t == null || (!pointer && t == checked::VOID) {
+            refused.* = "a C member of a type with no supported form"
+            return BodyError.OutsideSlice
+        }
+        var value: checked::Type = t
+        if !pointer {
+            let nested: ?ForeignLayout = types.record_layout(value)
+            if nested != null && nested.unbuilt != null {
+                var pending: ?RecordTurn = turns->pop()
+                if pending == null {
+                    panic("a C record turn was lost")
+                }
+                let name: String = types.row(row).name
+                if f.name.len == 0 {
+                    pending.data.unbuilt = "`${name}` holds a C struct or union with no name, and ${nested.unbuilt}"
+                } else {
+                    pending.data.unbuilt = "`${name}` holds a C struct in its field `${h.text(f.name)}`, and ${nested.unbuilt}"
+                }
+                types->finish_record(row, own pending.data, List<Field>.new())
+                continue
+            }
+        }
+        for l in 0..<layers.len() {
+            let layer: MemberLayer = layers[layers.len() - 1 - l]
+            match layer {
+                MemberLayer.Pointer => value = try types->c_pointer(value)
+                MemberLayer.Array => value = types->array(layer.count, value)
+            }
+        }
+        turns[k].next += 1
+        if f.name.len == 0 {
+            types.anonymous_fields(next, value, mut turns[k].fields)
+            continue
+        }
+        turns[k].fields->push(
+            Field{
+                name: h.text(f.name),
+                start: 0,
+                type: value,
+                public: true,
+                c: placed_member(next, false),
+                ..
+            },
+        )
+    }
+    return checked::Type.of_named(root)
+}
+
+// A member with no name keeps a row of its own, which no program can write,
+// then lends the record each of its named fields.
+fn (types: TypeStore).anonymous_fields(slot: usize, t: checked::Type, fields: mut List<Field>) {
+    var number: u32 = 1
+    for f in fields {
+        if f.c != null && (f.c.id & 1) != 0 {
+            number += 1
+        }
+    }
+    fields->push(
+        Field{
+            name: "kova_anon${number}",
+            start: 0,
+            type: t,
+            public: true,
+            c: placed_member(slot, true),
+            ..
+        },
+    )
+    let id: ?u32 = t.named_index()
+    if id == null {
+        panic("a C member with no name is not a record")
+    }
+    for f in types.fields(id) {
+        if f.declared_c_field() {
+            fields->push(
+                Field{
+                    name: f.name.clone(),
+                    start: 0,
+                    type: f.type,
+                    public: true,
+                    c: placed_member(slot, false),
+                    ..
+                },
+            )
+        }
+    }
+}
+
+// Project a record to the checked layout columns. Reachability and C ABI
+// entry selection are separate from this projection.
+pub fn (s: TypeStore).c_layout_row(
+    h: ForeignHeader,
+    i: u32,
+    m: mut checked::Module,
+) ?checked::TypeDecl {
+    let data: ?ForeignLayout = s.record_layout(checked::Type.of_named(i))
+    if data == null || data.header != h.number {
+        return null
+    }
+    let row: TypeRow = s.row(i)
+    let name: checked::Text = m->intern(row.name)
+    let layout: ?checked::Layout = data.layout
+    let k: ?u32 = data.record
+    if layout == null || k == null {
+        // A function pointee has no object layout, but entry diagnostics
+        // still distinguish a nullable C typedef from an ordinary pointer.
+        let signature: ?checked::FnTypeId
+        if data.signature != null {
+            signature = h.bridge_signature(mut m, data.signature)
+        } else {
+            signature = null
+        }
+        return checked::TypeDecl{
+            name: name,
+            generic: true,
+            fields: m->add_fields([]),
+            variants: null,
+            c_signature: signature,
+            ..
+        }
+    }
+    let r: c_table::Record = h.table.records()[usize(k)].value
+    var fields = List<checked::Field>.new()
+    var members = List<checked::Member>.new()
+    for j, f in r.fields {
+        if h.is_flexible(f, j + 1 == r.fields.len()) {
+            continue
+        }
+        let text: checked::Text
+        let offset: u64 = f.offset_bits / 8
+        let field: ?u32
+        let form: MemberForm = h.member_form(f)
+        let held: ?String = form.held_why(h)
+        let why: checked::Text
+        if held == null {
+            why = m->intern("")
+            field = u32(fields.len())
+            let direct: Field = s.fields(i)[usize(field)]
+            text = m->intern(direct.name)
+            fields->push(
+                checked::Field{
+                    name: text,
+                    type: direct.type,
+                    c_at: checked::FieldOffset{ offset: offset, alignment: f.alignment },
+                    ..
+                },
+            )
+            // An anonymous member also contributes its visible fields, in order.
+            if f.name.len == 0 {
+                for inner in row.parts.fields[fields.len()..] {
+                    if inner.c != placed_member(j, false) {
+                        break
+                    }
+                    let at: ?checked::FieldOffset = s.promoted_offset(
+                        h,
+                        direct.type,
+                        inner.name,
+                        offset,
+                    )
+                    if at == null {
+                        return null
+                    }
+                    fields->push(
+                        checked::Field{
+                            name: m->intern(inner.name),
+                            type: inner.type,
+                            c_at: at,
+                            ..
+                        },
+                    )
+                }
+            }
+        } else {
+            text = m->intern(h.table.bytes(f.name))
+            field = null
+            why = m->intern(held)
+        }
+        var long_double: ?checked::LongDouble = null
+        match form {
+            MemberForm.Opaque => {
+                if h.table.bytes(form.spelling) == "`long double`".bytes() {
+                    let target: c_table::Target = h.table.target()
+                    let item: u8
+                    if target.arch == c_table::Arch.Arm64 && target.os != c_table::Os.Linux {
+                        item = 8
+                    } else {
+                        item = 16
+                    }
+                    long_double = checked::LongDouble{ size: f.size, item: item }
+                }
+            }
+            _ => {}
+        }
+        let bit_shift: u8
+        if f.bits != null {
+            bit_shift = u8(f.offset_bits % 8)
+        } else {
+            bit_shift = 0
+        }
+        members->push(
+            checked::Member{
+                name: text,
+                offset: offset,
+                field: field,
+                why: why,
+                bits: f.bits,
+                bit_shift: bit_shift,
+                long_double: long_double,
+                c_type: m->intern(h.table.bytes(f.c_type)),
+                no_form: form.no_form(),
+            },
+        )
+    }
+    // Field macros extend the checked field list, not the physical ABI members.
+    for f in row.parts.fields[fields.len()..] {
+        let ref: ?ObjectRef = f.c
+        if ref == null || (ref.id & MACRO_FIELD) == 0 {
+            return null
+        }
+        let entry: HeaderItem = s.c_entry(h.number, HeaderList.MacroFields, ref.id & ~MACRO_FIELD)
+        let macro: ?RulesMacroField = entry.field
+        if macro == null {
+            return null
+        }
+        fields->push(
+            checked::Field{
+                name: m->intern(f.name),
+                type: f.type,
+                c_at: checked::FieldOffset{
+                    offset: macro.field.offset,
+                    alignment: macro.field.alignment,
+                },
+                ..
+            },
+        )
+    }
+    let shown: ?String = data.pointer_shown
+    let pointer_shown: ?checked::Text
+    if shown != null {
+        pointer_shown = m->intern(shown)
+    } else {
+        pointer_shown = null
+    }
+    let record = checked::ForeignRecord{
+        spelling: m->intern(data.spelling),
+        header: m->intern(h.path),
+        size: layout.size,
+        alignment: layout.align,
+        natural_alignment: r.natural_alignment,
+        members: m->add_members(members[0..]),
+        pointer_shown: pointer_shown,
+        union_: r.union_,
+        ..
+    }
+    return checked::TypeDecl{
+        name: name,
+        fields: m->add_fields(fields[0..]),
+        variants: null,
+        c_record: m->add_record(record),
+        ..
+    }
+}
+
+// Project the checked field through each enclosing anonymous member. Each
+// level contributes its offset; alignment is that of the final member.
+fn (s: TypeStore).promoted_offset(
+    h: ForeignHeader,
+    owner: checked::Type,
+    name: String,
+    outer: u64,
+) ?checked::FieldOffset {
+    var offset: u64 = outer
+    var t: checked::Type = owner
+    for {
+        let i: ?u32 = t.named_index()
+        let layout: ?ForeignLayout = s.record_layout(t)
+        if i == null || layout == null || layout.record == null {
+            return null
+        }
+        let fields: []Field = s.fields(i)[0..]
+        let k: ?u32 = record_field(fields, name)
+        if k == null {
+            return null
+        }
+        let ref: ?ObjectRef = fields[usize(k)].c
+        if ref == null || (ref.id & MACRO_FIELD) != 0 {
+            return null
+        }
+        let member: usize = usize(ref.id >> 1)
+        let f: c_table::Field = h.table.records()[usize(layout.record)].value.fields[member]
+        offset += f.offset_bits / 8
+        if f.name.len != 0 {
+            return checked::FieldOffset{ offset: offset, alignment: f.alignment }
+        }
+        var enclosing: ?checked::Type = null
+        for item in fields[..<usize(k)] {
+            if item.c == placed_member(member, true) {
+                enclosing = item.type
+                break
+            }
+        }
+        if enclosing == null {
+            return null
+        }
+        t = enclosing
+    }
+}
+
+// Can the native layout be restated in C as packed or unpacked, possibly
+// with explicit alignment on members or the record? Match offsets before
+// tail padding, including the offsets of named bit-fields.
+fn representable_record(r: c_table::Record) bool {
+    // This simulation counts bits. Leave room for scaling, adding and
+    // rounding the table's byte counts; the language's size limit is a
+    // separate check on the resulting layout.
+    let bound: u64 = u64.MAX / 32
+    if r.alignment == 0 || r.alignment > bound || r.size > bound {
+        return false
+    }
+    for pack in [false, true] {
+        var end: u64 = 0
+        var most: u64 = 1
+        var fits = true
+        for f in r.fields {
+            if f.alignment > bound || f.size > bound || f.offset_bits > bound * 8 {
+                return false
+            }
+            let width: ?u32 = f.bits
+            if width != null {
+                let unit: u64 = math::max(f.alignment, u64(1)) * 8
+                let offset: u64
+                if r.union_ {
+                    offset = 0
+                } else if width == 0 || (!pack && end / unit != (end + u64(width) - 1) / unit) {
+                    offset = align_forward(end, unit)
+                } else {
+                    offset = end
+                }
+                if f.name.len != 0 && offset != f.offset_bits {
+                    fits = false
+                    break
+                }
+                end = math::max(end, offset + u64(width))
+                if !pack && width > 0 && f.name.len != 0 {
+                    most = math::max(most, f.alignment)
+                }
+                continue
+            }
+            let off: u64 = f.offset_bits / 8
+            var align: u64 = 1
+            if !pack {
+                align = math::max(f.alignment, u64(1))
+            }
+            let after: u64 = (end + 7) / 8
+            let expected: u64
+            if !r.union_ {
+                expected = align_forward(after, align)
+            } else {
+                expected = 0
+            }
+            if off != expected {
+                if off < expected || r.union_ {
+                    fits = false
+                    break
+                }
+                align = off & (0 -% off)
+                if align_forward(after, align) != off {
+                    fits = false
+                    break
+                }
+            }
+            most = math::max(most, align)
+            end = math::max(end, (off + f.size) * 8)
+        }
+        if fits && r.alignment >= most && align_forward((end + 7) / 8, r.alignment) == r.size {
+            return true
+        }
+    }
+    return false
+}

@@ -6,33 +6,37 @@ import kova_compiler::ast
 import kova_compiler::checked
 import kova_compiler::diag
 import kova_compiler::package
+import kova_compiler::tables
 
 const KEEP_C_INLINE: String = "use `#c(thread_bound)` to keep the C work on the caller's thread"
 
 fn (rules: mut Rules)->check_c_transports(
-    units: []Unit,
-    types: mut TypeStore,
+    units: []tables::Unit,
+    types: mut tables::TypeStore,
     packages: package::Packages,
     jobs: []PackageJob,
-    interfaces: CheckedInterfaces,
+    interfaces: tables::CheckedInterfaces,
     diags: mut diag::DiagnosticList,
-) ?CheckGap!RowError {
+) ?tables::CheckGap!tables::RowError {
     for job in jobs {
-        let callee: ?Callee = job.callee
+        let callee: ?tables::Callee = job.callee
         if callee == null || callee.twin {
             continue
         }
-        let u: Unit = units[job.unit]
+        let u: tables::Unit = units[job.unit]
         let decl: ast::Decl = u.file.decls[job.decl]
         match decl {
             ast::Decl.Func => {
                 let f: ast::Fn = decl.value
                 if ast::CcallMark.of(f.marks, u.src) == ast::CcallMark.Blocks {
-                    let name: String = declared_name(u.src, signature_label(f, u.src, callee))
+                    let name: String = tables::declared_name(
+                        u.src,
+                        signature_label(f, u.src, callee),
+                    )
                     // Use the declaration checker: thread bounds look up the declaring
                     // source of each named type, including fields from other files.
                     mem::swap(mut rules.input.types, mut types)
-                    let result: !BodyError = rules->check_blocks_transport(
+                    let result: !tables::BodyError = rules->check_blocks_transport(
                         units,
                         name,
                         packages,
@@ -45,7 +49,7 @@ fn (rules: mut Rules)->check_c_transports(
                     mem::swap(mut rules.input.types, mut types)
                     if result.error != null {
                         match result.error {
-                            BodyError.PrefixDamage => return RowError.Malformed
+                            tables::BodyError.PrefixDamage => return tables::RowError.Malformed
                             _ => return unhandled(rules.refused.clone(), u.src, f.name.start)
                         }
                     }
@@ -57,35 +61,22 @@ fn (rules: mut Rules)->check_c_transports(
     return null
 }
 
-fn (types: TypeStore).is_io(t: checked::Type) bool {
-    let i: ?u32 = t.named_index()
-    if i == null {
-        return false
-    }
-    let row: TypeRow = types.row(i)
-    return row.src.in_std() && row.name == "std::Io"
-}
-
-fn (p: ParamType).borrowed_callback(types: TypeStore) bool {
-    return !p.owned && !p.writable && types.func_of(p.type) != null
-}
-
 fn (c: mut Rules)->check_blocks_transport(
-    units: []Unit,
+    units: []tables::Unit,
     name: String,
     packages: package::Packages,
     src: diag::Source,
     f: ast::Fn,
-    callee: Callee,
+    callee: tables::Callee,
     fixed: ?String,
     diags: mut diag::DiagnosticList,
-) !BodyError {
-    let sig: SignatureTypes = callee.types
-    let label: String = own_spelling(src, name)
+) !tables::BodyError {
+    let sig: tables::SignatureTypes = callee.types
+    let label: String = tables::own_spelling(src, name)
     for i, param in sig.params {
-        let p: ParamType = param
+        let p: tables::ParamType = param
         if c.input.types.is_io(p.type) {
-            report(
+            tables::report(
                 mut diags,
                 src,
                 p.start,
@@ -109,7 +100,7 @@ fn (c: mut Rules)->check_blocks_transport(
                 let arg: String = f.params[i].type_name.text(src)
                 fix = "${KEEP_C_INLINE}, or take `${p.name}: own ${arg}` and pass a declared function at each call"
             }
-            report(
+            tables::report(
                 mut diags,
                 src,
                 p.start,
@@ -167,7 +158,7 @@ fn (c: mut Rules)->check_blocks_transport(
 }
 
 fn (c: mut Rules)->check_blocks_part(
-    units: []Unit,
+    units: []tables::Unit,
     packages: package::Packages,
     src: diag::Source,
     at: u32,
@@ -175,23 +166,23 @@ fn (c: mut Rules)->check_blocks_part(
     what: String,
     crosses: String,
     diags: mut diag::DiagnosticList,
-) !BodyError {
-    let bound: ?ThreadBound = try c->thread_bound(t)
+) !tables::BodyError {
+    let bound: ?tables::ThreadBound = try c->thread_bound(t)
     if bound == null {
         return
     }
     let fix: String
     match bound {
-        ThreadBound.Pointer => {
+        tables::ThreadBound.Pointer => {
             fix = "pass or return data instead of a raw pointer, or ${KEEP_C_INLINE}"
         }
         _ => {
             fix = "${KEEP_C_INLINE}; or ${c.input.types.transport_fix(bound, src, units, packages)}"
         }
     }
-    let name: String = field_type_name(t, src, units, c.input.types)
+    let name: String = tables::field_type_name(t, src, units, c.input.types)
     let why: String = try c->transport_why(t, bound, src, units)
-    report(
+    tables::report(
         mut diags,
         src,
         at,
@@ -203,97 +194,49 @@ fn (c: mut Rules)->check_blocks_part(
 
 fn (c: mut Rules)->transport_why(
     t: checked::Type,
-    bound: ThreadBound,
+    bound: tables::ThreadBound,
     src: diag::Source,
-    units: []Unit,
-) String!BodyError {
+    units: []tables::Unit,
+) String!tables::BodyError {
     match bound {
-        ThreadBound.Pointer => {
-            let pointer: String = field_type_name(bound.type, src, units, c.input.types)
+        tables::ThreadBound.Pointer => {
+            let pointer: String = tables::field_type_name(bound.type, src, units, c.input.types)
             return "${diag::an(pointer)} is a raw pointer, to memory a C library may tie to its thread"
         }
-        ThreadBound.Param => {
-            return "`${field_type_name(bound.type, src, units, c.input.types)}` could be a type tied to its thread"
+        tables::ThreadBound.Param => {
+            return "`${tables::field_type_name(bound.type, src, units, c.input.types)}` could be a type tied to its thread"
         }
-        ThreadBound.Iface => {
-            return "`${field_type_name(bound.type, src, units, c.input.types)}` is an interface, which a value tied to its thread may implement"
+        tables::ThreadBound.Iface => {
+            return "`${tables::field_type_name(bound.type, src, units, c.input.types)}` is an interface, which a value tied to its thread may implement"
         }
-        ThreadBound.Handle => {
-            let holder: String = field_type_name(bound.holder, src, units, c.input.types)
+        tables::ThreadBound.Handle => {
+            let holder: String = tables::field_type_name(bound.holder, src, units, c.input.types)
             let written: ?String = bound.written
             let holds: String
             if written != null {
                 holds = "`${holder}` holds `${bound.field}: ${written}`, a type of `c.h`, which may hold a pointer on another target"
             } else {
-                holds = "`${holder}` holds `${bound.field}: ${field_type_name(bound.field_type, src, units, c.input.types)}`"
+                holds = "`${holder}` holds `${bound.field}: ${tables::field_type_name(bound.field_type, src, units, c.input.types)}`"
             }
             if t.base() == bound.holder.base() {
                 return holds
             }
-            let via: ?Field = try c->thread_via(t)
+            let via: ?tables::Field = try c->thread_via(t)
             if via == null || via.type.base() == bound.holder.base() {
                 return holds
             }
-            let field: String = field_type_name(via.type, src, units, c.input.types)
-            return "`${field_type_name(t.base(), src, units, c.input.types)}.${via.name}` is ${diag::an(field)}, and ${holds}"
+            let field: String = tables::field_type_name(via.type, src, units, c.input.types)
+            return "`${tables::field_type_name(t.base(), src, units, c.input.types)}.${via.name}` is ${diag::an(field)}, and ${holds}"
         }
     }
 }
 
-fn (types: TypeStore).transport_fix(
-    bound: ThreadBound,
-    src: diag::Source,
-    units: []Unit,
-    packages: package::Packages,
-) String {
-    match bound {
-        ThreadBound.Pointer => {
-            return "give the task the value the pointer reaches, read with `ptr::read`, or keep the pointer in this task"
-        }
-        ThreadBound.Param => {
-            let param: String = field_type_name(bound.type, src, units, types)
-            return "constrain `${param}` where it is declared, `${param}: std::AnyThread`"
-        }
-        ThreadBound.Iface => {
-            let iface: String = field_type_name(bound.type, src, units, types)
-            let pass: String = "pass the type that implements `${iface}`, or a type parameter constrained by it and `std::AnyThread`"
-            let row: TypeRow = types.row(bound.type.named_index() ?? 0)
-            if row.src.in_std() {
-                return pass
-            }
-            let file: ?u32 = row.src.declaration_unit()
-            if file == null {
-                panic("a package interface has no source")
-            }
-            let bare: String = own_spelling(units[usize(file)].src, row.name)
-            return "if every type that implements `${iface}` may go to another task, say so where it is declared: `interface ${bare} extends std::AnyThread`; or ${pass}"
-        }
-        ThreadBound.Handle => {
-            let i: u32 = bound.holder.base().named_index() ?? 0
-            let d: u32 = types.row(i).decl(i)
-            let holder: TypeRow = types.row(d)
-            let file: ?u32 = holder.src.declaration_unit()
-            var theirs = ""
-            if file != null && units[usize(file)].src.in_dependency() {
-                let home: diag::Source = units[usize(file)].src
-                let pkg: ?package::Package = packages.get(home.package)
-                if pkg != null {
-                    theirs = " (the word goes in package `${pkg.name}`)"
-                }
-            }
-            let line: String = types.implements_line(d, "std::AnyThread")
-            let name: String = holder.spelled_in(src, units)
-            return "if the C library allows one `${name}` on different threads, one at a time, say so on its line: `${line}`${theirs}; if it doesn't, keep the value in this task, and send it work on a `std::Channel`"
-        }
-    }
-}
-
-fn (c: mut Rules)->thread_via(t: checked::Type) ?Field!BodyError {
+fn (c: mut Rules)->thread_via(t: checked::Type) ?tables::Field!tables::BodyError {
     let i: ?u32 = t.base().named_index()
     if i == null {
         return null
     }
-    let row: TypeRow = try c->stored_type_at(i)
+    let row: tables::TypeRow = try c->stored_type_at(i)
     if row.src.in_std() || row.param {
         return null
     }

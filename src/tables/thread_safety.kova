@@ -1,0 +1,352 @@
+//! Which types a thread may share or take, from the rows of the store.
+
+import kova_compiler::checked
+import kova_compiler::host
+
+// First thread-bound value in field order. Visit each type at most once;
+// a cycle can only lead back to fields already on the worklist.
+pub fn (types: TypeStore).task_thread_bound(t: checked::Type) ?ThreadBound {
+    if t.base().named_index() == null && !t.is_union() {
+        return null
+    }
+    var work = List<checked::Type>.from([t])
+    var seen = Set<u32>.new()
+    for let next = work->pop() {
+        let b: checked::Type = next.base()
+        if next == checked::ERR {
+            continue
+        }
+        if b.is_union() {
+            work->push(b.union_error())
+            work->push(b.union_value())
+            continue
+        }
+        let i: ?u32 = b.named_index()
+        if i == null || seen.contains(i) {
+            continue
+        }
+        seen->add(i)
+        let r: TypeRow = types.row(i)
+        if r.param {
+            if (r.std_ifaces & ANY_THREAD) == 0 {
+                return ThreadBound.Param{ type: b }
+            }
+            continue
+        }
+        if r.pointer && r.generic != i {
+            return ThreadBound.Pointer{ type: b }
+        }
+        if types.capability(b) != null || r.func != null {
+            continue
+        }
+        if r.iface != null {
+            if (r.std_ifaces & ANY_THREAD) == 0 {
+                return ThreadBound.Iface{ type: b }
+            }
+            continue
+        }
+        let stored: ThreadState = types.thread(i)
+        match stored {
+            ThreadState.Known => {
+                if stored.bound != null {
+                    return stored.bound.clone()
+                }
+                continue
+            }
+            ThreadState.Unknown => {}
+        }
+        let item: ?checked::Type = types.array_item(b)
+        if item != null {
+            work->push(item)
+            continue
+        }
+        let decl: TypeRow = types.row(r.decl(i))
+        if !r.src.in_std() {
+            if (decl.std_ifaces & ANY_THREAD) != 0 {
+                continue
+            }
+            if !r.exported && r.c_record == null {
+                for k in 0..<types.lists(i) {
+                    for f in types.list(i, k) {
+                        var met = List<u32>.new()
+                        let pointer: bool = types.holds_pointer(f.type, mut met)
+                        if pointer || f.c_written != null {
+                            // A pointer here says enough itself.
+                            let written: ?String
+                            if pointer {
+                                written = null
+                            } else {
+                                written = f.c_written.clone()
+                            }
+                            return ThreadBound.Handle{
+                                holder: b,
+                                field: f.name.clone(),
+                                field_type: f.type,
+                                written: own written,
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        var k: usize = types.lists(i)
+        for k != 0 {
+            k -= 1
+            let fields: []Field = types.list(i, k)
+            var j: usize = fields.len()
+            for j != 0 {
+                j -= 1
+                let ft: checked::Type = fields[j].type
+                if r.src.in_std() && types.raw_pointee(types.list(r.decl(i), k)[j].type) != null {
+                    work->push(types.raw_pointee(ft) ?? ft)
+                } else {
+                    work->push(ft)
+                }
+            }
+        }
+    }
+    return null
+}
+
+pub fn (s: TypeStore).exported_pointer(t: checked::Type) ?Callback in s {
+    var p: checked::Type = t
+    if t.is_optional() && t.depth() == 1 {
+        p = t.item()
+    }
+    let i: ?u32 = p.named_index()
+    if i == null || !s.row(i).pointer || s.row(i).generic == i {
+        return null
+    }
+    let target: checked::Type = s.row(i).args[0]
+    let k: ?u32 = target.named_index()
+    if k == null || s.row(k).c_record == null {
+        return null
+    }
+    let layout: ?ForeignLayout = s.record_layout(target)
+    if layout == null {
+        return null
+    }
+    return layout.callback
+}
+
+// The first field through which `t` holds what stays on its thread.
+pub fn (types: TypeStore).thread_field(t: checked::Type) ?Field {
+    let i: ?u32 = t.base().named_index()
+    if i == null || types.row(i).src.in_std() || types.row(i).param {
+        return null
+    }
+    for k in 0..<types.lists(i) {
+        for f in types.list(i, k) {
+            if types.task_thread_bound(f.type) != null {
+                return f.clone()
+            }
+        }
+    }
+    return null
+}
+
+// Whether something can be put in a value of `t` without a write of the place
+// that holds it: in what is sent on a channel, or lies behind a lock.
+pub fn (types: TypeStore).shares(t: checked::Type, sender: checked::Type) bool {
+    var sent = Set<u32>.new()
+    if types.may_hold(t, sender, false, mut sent) != Has.No {
+        return true
+    }
+    let id: ?u32 = t.base().named_index()
+    if id == null || !types.holds(id) {
+        return id != null
+    }
+    let row: TypeRow = types.row(id)
+    // Of the standard library, a list and the ends of a channel are known.
+    return (
+        row.src.in_std()
+        && t.base() != sender.base()
+        && !types.default_list(t.base())
+        && !(types.holds(row.decl(id)) && types.row(row.decl(id)).name == "std::Channel")
+    )
+}
+
+// Whether a value of `t` may hold a sender of the type `h`. Without
+// `direct`, only one sent on a channel that `t` holds counts.
+pub fn (types: TypeStore).may_hold(
+    t: checked::Type,
+    h: checked::Type,
+    direct: bool,
+    seen: mut Set<u32>,
+) Has {
+    let base: checked::Type = t.base()
+    if base == checked::ERR {
+        return Has.Unknown
+    }
+    if base.is_union() {
+        let value: Has = types.may_hold(base.union_value(), h, direct, mut seen)
+        return value.either(types.may_hold(base.union_error(), h, direct, mut seen))
+    }
+    if direct && base == h.base() {
+        return Has.Yes
+    }
+    let id: ?u32 = base.named_index()
+    if id == null || seen.contains(id) {
+        return Has.No
+    }
+    seen->add(id)
+    if !types.holds(id) {
+        return Has.Unknown
+    }
+    let row: TypeRow = types.row(id)
+    let decl: u32 = row.decl(id)
+    if row.iface != null || !types.holds(decl) {
+        return Has.Unknown
+    }
+    let name: String = types.row(decl).name
+    if name == SLICE_DECL {
+        return Has.No
+    }
+    let channel: bool = (
+        row.src.in_std()
+        && (name == "std::Channel" || name == "std::Sender" || name == "std::Receiver")
+    )
+    var all: Has = Has.No
+    for arg in row.args {
+        if !direct && channel {
+            var carried = Set<u32>.new()
+            all = all.either(types.may_hold(arg, h, true, mut carried))
+        }
+        all = all.either(types.may_hold(arg, h, direct, mut seen))
+    }
+    for k in 0..<types.lists(id) {
+        for f in types.list(id, k) {
+            all = all.either(types.may_hold(f.type, h, direct, mut seen))
+        }
+    }
+    return all
+}
+
+// Whether a value of `t` holds a pointer or a function: what either can reach
+// has no name here.
+pub fn (types: TypeStore).holds_address(t: checked::Type, seen: mut Set<u32>) bool {
+    let base: checked::Type = t.base()
+    if base.is_union() {
+        return (
+            types.holds_address(base.union_value(), mut seen)
+            || types.holds_address(base.union_error(), mut seen)
+        )
+    }
+    let id: ?u32 = base.named_index()
+    if id == null || seen.contains(id) {
+        return false
+    }
+    seen->add(id)
+    if !types.holds(id) {
+        return true
+    }
+    let row: TypeRow = types.row(id)
+    if row.pointer || row.func != null {
+        return true
+    }
+    for arg in row.args {
+        if types.holds_address(arg, mut seen) {
+            return true
+        }
+    }
+    // What a type of the standard library keeps by address is in its arguments.
+    if row.src.in_std() {
+        return false
+    }
+    for k in 0..<types.lists(id) {
+        for f in types.list(id, k) {
+            if types.holds_address(f.type, mut seen) {
+                return true
+            }
+        }
+    }
+    return false
+}
+
+pub fn (x: Has).either(y: Has) Has {
+    if x == Has.Yes || y == Has.Yes {
+        return Has.Yes
+    }
+    if x == Has.Unknown || y == Has.Unknown {
+        return Has.Unknown
+    }
+    return Has.No
+}
+
+// What an index of `t` gives, if `t` is a list, an array or a slice.
+pub fn (s: TypeStore).place_item(t: checked::Type) ?checked::Type {
+    let id: ?u32 = t.named_index()
+    if id == null || !s.holds(id) {
+        return null
+    }
+    let r: TypeRow = s.row(id)
+    if r.args.len() != 1 || r.generic == null || !s.holds(r.generic) {
+        return null
+    }
+    let name: String = s.row(r.generic).name
+    if name == SLICE_DECL || r.array != null || name == "List" || name == "std::List" {
+        return r.args[0]
+    }
+    return null
+}
+
+// A package generic cannot hide a pointer behind a type parameter.
+// Check both written instances and instances revealed by substitution.
+pub fn (types: TypeStore).type_args_safe(decl: TypeRow, args: []checked::Type) bool {
+    if (
+        decl.src.in_std()
+        || decl.exported
+        || decl.pointer
+        || decl.array != null
+        || decl.func != null
+        || decl.iface != null
+    ) {
+        return true
+    }
+    for arg in args {
+        if arg.base().named_index() != null {
+            var seen = List<u32>.new()
+            // The address of a declared function owns nothing.
+            if types.pointer_within(arg, mut seen, true) {
+                return false
+            }
+        }
+    }
+    return true
+}
+
+// A generic return can reveal a pointer hidden in a type argument, even
+// when the operand itself was a legal pointer-bearing container.
+pub fn (types: TypeStore).result_type_safe(t: checked::Type, depth: usize) bool {
+    if depth % 16 == 15 && host::stack_low() {
+        return false
+    }
+    let base: checked::Type = t.base()
+    if base.is_union() {
+        return (
+            types.result_type_safe(base.union_value(), depth + 1)
+            && types.result_type_safe(base.union_error(), depth + 1)
+        )
+    }
+    let id: ?u32 = base.named_index()
+    if id == null {
+        return true
+    }
+    if !types.holds(id) {
+        return false
+    }
+    let row: TypeRow = types.row(id)
+    if !row.is_instance(id) || row.generic == null {
+        return true
+    }
+    let decl: TypeRow = types.row(row.generic)
+    if !types.type_args_safe(decl, row.args) {
+        return false
+    }
+    for arg in row.args {
+        if !types.result_type_safe(arg, depth + 1) {
+            return false
+        }
+    }
+    return true
+}

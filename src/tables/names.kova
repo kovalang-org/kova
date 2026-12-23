@@ -1,0 +1,523 @@
+//! The name tables a check reads: the first function and the first type of
+//! each name, and the module a name before `::` names in a file. The
+//! package's own names are a map; the installed prefix's are its closed
+//! buckets, read in place. A name is claimed by its first declaration: a
+//! later one with the same key gets the duplicate error and no entry.
+
+import std::ascii
+import kova_compiler::ast
+import kova_compiler::diag
+import kova_compiler::lexer
+import kova_compiler::package
+import kova_compiler::std_assets
+
+pub fn (scope: FileScope).std_function_fix(
+    modules: Modules,
+    called: bool,
+    exact: ?u32,
+    near: Nearest,
+    preferred: Nearest,
+) String {
+    // A better type match must not displace a closer spelling.
+    if preferred.found.len() != 0 && preferred.found[0].edits == near.found[0].edits {
+        return preferred.std_fix(scope, modules, called, exact)
+    }
+    return near.std_fix(scope, modules, called, exact)
+}
+
+fn (near: Nearest).std_fix(scope: FileScope, modules: Modules, called: bool, exact: ?u32) String {
+    if exact != null && called && near.found.len() == 1 {
+        return "`${near.name}` is in `${modules.path(exact)}`: write `${near.found[0].text}(…)`${scope.import_it(modules, exact)}"
+    }
+    let why = "`std` holds types only; its functions are in its modules"
+    let f: ?String = near.fix()
+    if f != null {
+        return "${why}: ${f}"
+    }
+    return why
+}
+
+pub fn (scope: FileScope).decl_text(modules: Modules, used: mut Set<u32>, text: String) {
+    var from: usize = 0
+    for let offset = text[from..].index_of("::") {
+        let k: usize = from + offset
+        from = k + 2
+        var a: usize = k
+        for (
+            a > 0
+            && (ascii::is_letter(text[a - 1]) || ascii::is_digit(text[a - 1]) || text[a - 1] == '_')
+        ) {
+            a -= 1
+        }
+        if a >= 2 && text[(a - 2)..<a] == "::" {
+            continue
+        }
+        if scope.std_builtin(modules, text[a..]) != null {
+            continue
+        }
+        let m: ?u32 = scope.file_scope_lookup(modules, text[a..<k])
+        if m != null && scope.imported(m) {
+            used->add(m)
+        }
+    }
+}
+
+fn (scope: FileScope).decl_fields(
+    modules: Modules,
+    used: mut Set<u32>,
+    u: Unit,
+    fields: []ast::Field,
+) {
+    for field in fields {
+        scope.decl_text(modules, mut used, field.type_name.text(u.src))
+        let value: ?ast::ExprRef = field.default
+        if value != null {
+            let e: ast::Expr = u.file.arena.expr(value)
+            scope.decl_text(modules, mut used, u.src.text[usize(e.start)..<usize(e.end)])
+        }
+    }
+}
+
+pub fn (scope: FileScope).decl_params(
+    modules: Modules,
+    used: mut Set<u32>,
+    params: []ast::TypeParam,
+) {
+    for param in params {
+        for path in param.constraints {
+            scope.decl_text(modules, mut used, path.text)
+        }
+    }
+}
+
+fn (scope: FileScope).decl_head(
+    modules: Modules,
+    used: mut Set<u32>,
+    src: diag::Source,
+    f: ast::Fn,
+) {
+    for p in f.params {
+        scope.decl_text(modules, mut used, p.type_name.text(src))
+    }
+    let ret: ?ast::Name = f.ret
+    if ret != null {
+        scope.decl_text(modules, mut used, ret.text(src))
+    }
+    let owner: ?ast::Name = f.owner
+    if owner != null {
+        scope.decl_text(modules, mut used, owner.text(src))
+    }
+    scope.decl_params(modules, mut used, f.type_params)
+}
+
+pub fn (scope: FileScope).decl_modules(u: Unit, modules: Modules, used: mut Set<u32>) {
+    for d in u.file.decls {
+        match d {
+            ast::Decl.Struct => {
+                scope.decl_fields(modules, mut used, u, d.value.fields)
+                scope.decl_params(modules, mut used, d.value.params)
+                for p in d.value.implements_ {
+                    scope.decl_text(modules, mut used, p.text)
+                }
+            }
+            ast::Decl.Enum => {
+                for variant in d.value.variants {
+                    scope.decl_fields(modules, mut used, u, variant.fields)
+                }
+                scope.decl_params(modules, mut used, d.value.params)
+                for p in d.value.implements_ {
+                    scope.decl_text(modules, mut used, p.text)
+                }
+            }
+            ast::Decl.Interface => {
+                for f in d.value.fns {
+                    scope.decl_head(modules, mut used, u.src, f)
+                }
+                for p in d.value.extends_ {
+                    scope.decl_text(modules, mut used, p.text)
+                }
+            }
+            ast::Decl.Func => scope.decl_head(modules, mut used, u.src, d.value)
+            ast::Decl.Alias => scope.decl_text(modules, mut used, d.value.target.text(u.src))
+            ast::Decl.Builtin => {
+                for p in d.value.implements_ {
+                    scope.decl_text(modules, mut used, p.text)
+                }
+                for condition in d.value.conditions {
+                    for p in condition.param.constraints {
+                        scope.decl_text(modules, mut used, p.text)
+                    }
+                }
+            }
+            ast::Decl.Const => {
+                let t: ?ast::Name = d.value.type_name
+                if t != null {
+                    scope.decl_text(modules, mut used, t.text(u.src))
+                }
+                let e: ast::Expr = u.file.arena.expr(d.value.value)
+                scope.decl_text(modules, mut used, u.src.text[usize(e.start)..<usize(e.end)])
+            }
+            ast::Decl.Test => {
+                for p in d.value.params {
+                    scope.decl_text(modules, mut used, p.type_name.text(u.src))
+                }
+            }
+        }
+    }
+}
+
+pub fn (m: Modules).sees_type(src: diag::Source, row: TypeRow, files: ?StdFiles) bool {
+    if row.public || row.param {
+        return true
+    }
+    let home: ?u32 = m.type_module(row.src, files)
+    if home == null {
+        match row.src {
+            SourceRef.File => return src.module.len() == 0
+            _ => return true
+        }
+    }
+    let in_std: bool = home < m.user
+    return (
+        (in_std == src.in_std && m.path(home) == src.module)
+        || (in_std && src.internals.contains(m.path(home)))
+    )
+}
+
+pub fn (b: FixModule).string_loop_fix(text: String) String {
+    return "loop over its bytes, `for b in ${text}.bytes() {`, or its pieces, as `for line in ${text}.lines() {`, `.split(sep)` or `.words()`; for code points write `for cp in ${b.name}::code_points(${text}) {`${b.hint()}"
+}
+
+pub fn (b: FixModule).offset_loop_fix(
+    text: String,
+    position: String,
+    item: ?String,
+    next: String,
+    u: String,
+) String {
+    let read: String
+    if item != null {
+        read = ", and `${u}.code_point` for `${item}`"
+    } else {
+        read = ""
+    }
+    return "for the byte offset each code point starts at, `${position}`, write `var ${next}: usize = 0` and `for let ${u} = ${b.name}::get(${text}, ${next}) {`, whose body starts `let ${position} = ${next}` and `${next} += ${u}.encoded_length`${read}${b.hint()}"
+}
+
+pub fn (modules: Modules).erred_key(prefix: String, name: String) bool {
+    if modules.erred.len() == 0 {
+        return false
+    }
+    if prefix.len() == 0 {
+        return modules.erred.contains(name)
+    }
+    if prefix.len() + 2 + name.len() > 256 {
+        return false
+    }
+    return modules.erred.contains("${prefix}::${name}")
+}
+
+pub fn (modules: Modules).module_erred_in(m: u32, name: String) bool {
+    return modules.erred_key(modules.prefixes[usize(m)], name)
+}
+
+pub fn (scope: FileScope).std_builtin(modules: Modules, text: String) ?String {
+    let k: ?usize = text.index_of("::")
+    if k == null {
+        return null
+    }
+    var end: usize = k + 2
+    for (
+        end < text.len()
+        && (ascii::is_letter(text[end]) || ascii::is_digit(text[end]) || text[end] == '_')
+    ) {
+        end += 1
+    }
+    let bare: String = text[(k + 2)..<end]
+    if !is_library_type_name(bare) || scope.file_scope_lookup(modules, text[..<k]) != 0 {
+        return null
+    }
+    return bare.clone()
+}
+
+// The module a name before `::` names in this file: one it imports under
+// that name, else the first whose path or last name it is.
+pub fn (f: FileScope).lookup(modules: Modules, name: String) ?u32 {
+    // Of two imports that share a name, which is an error, the first written.
+    if f.bound_modules != null {
+        for m in f.bound_modules {
+            if f.binds[usize(m)] == name {
+                return m
+            }
+        }
+        return modules.find(name)
+    }
+    var found: ?u32 = null
+    for m in 0..<f.binds.len() {
+        let bind: ?String = f.binds[m]
+        if bind == null || bind != name {
+            continue
+        }
+        let at: ?u32 = f.imports[m]
+        if at == null {
+            continue
+        }
+        if found == null {
+            found = u32(m)
+        } else {
+            let first: ?u32 = f.imports[usize(found)]
+            if first == null || at < first {
+                found = u32(m)
+            }
+        }
+    }
+    if found != null {
+        return found
+    }
+    return modules.find(name)
+}
+
+pub fn (f: FileScope).dotted_repair(at: u32) ?ast::Qualified in f {
+    for q in f.dotted_repairs {
+        if q.at == at {
+            return q
+        }
+    }
+    return null
+}
+
+// The written binding of module `m`, if it is imported in this file.
+pub fn (f: FileScope).binding(m: ?u32) ?String in f {
+    if m == null || usize(m) >= f.binds.len() {
+        return null
+    }
+    return f.binds[usize(m)]
+}
+
+// The qualifier a fix writes and the import line it needs, if any.
+pub struct FixModule {
+    pub name: String,
+    pub import_line: ?String = null,
+}
+
+fn (f: FileScope).binds_name(name: String) bool {
+    if name == "c" && f.c_import != null {
+        return true
+    }
+    return f.binds.contains(name)
+}
+
+// Keep the written binding, or choose a qualifier that no other import binds.
+// Values and unimported modules do not occupy a file's import names.
+pub fn (f: FileScope).fix_module(modules: Modules, path: String) FixModule {
+    let existing: ?String = f.binding(modules.find(path))
+    if existing != null {
+        return FixModule{ name: existing.clone(), .. }
+    }
+    let last: String = last_name(path)
+    if !f.binds_name(last) {
+        return FixModule{ name: last.clone(), import_line: "import ${path}" }
+    }
+    let base: String = import_alias(path)
+    var name: String = base.clone()
+    let sep: String
+    if ascii::is_digit(base[base.len() - 1]) {
+        sep = "_"
+    } else {
+        sep = ""
+    }
+    var k: u32 = 2
+    for f.binds_name(name) || lexer::word_tag(name) != lexer::Tag.Ident {
+        name = "${base}${sep}${k}"
+        k += 1
+    }
+    let line: String = "import ${path} as ${name}"
+    return FixModule{ name: own name, import_line: own line }
+}
+
+// The import edit is only automatic when the module's last name is unambiguous.
+pub fn (f: FileScope).habit_missing_import(
+    modules: Modules,
+    packages: package::Packages,
+    src: diag::Source,
+    at: u32,
+    written: String,
+    m: u32,
+    diags: mut diag::DiagnosticList,
+) {
+    f.missing_import(
+        src,
+        at,
+        "`${written}` is not imported in this file",
+        m,
+        modules,
+        packages,
+        mut diags,
+    )
+}
+
+pub fn (f: FileScope).rejected_import(name: String) ?RejectedImport in f {
+    for bad in f.bad_imports {
+        if bad.name == name {
+            return bad
+        }
+    }
+    return null
+}
+
+pub fn (f: FileScope).missing_import(
+    src: diag::Source,
+    at: u32,
+    message: own String,
+    m: ?u32,
+    modules: ?Modules,
+    packages: ?package::Packages,
+    diags: mut diag::DiagnosticList,
+) {
+    let path: String
+    let words: bool
+    if m != null {
+        if modules == null || packages == null {
+            panic("a module import without its module table")
+        }
+        path = modules.path(m).clone()
+        words = modules.shares_last(m, packages) || modules.of_file(src) == m
+    } else {
+        path = "c"
+        words = false
+    }
+    let fix: String = "add `import ${path}` at the top of the file"
+    if words || src.source_index != f.source_index {
+        diags->add(src, at, "missing-import", own message, own fix)
+        return
+    }
+    var pieces = List<diag::Piece>.new()
+    pieces->push(f.import_piece(src, "import ${path}"))
+    diags->add_edit(src, at, "missing-import", own message, own fix, own pieces)
+}
+
+pub fn (f: FileScope).import_piece(src: diag::Source, line: String) diag::Piece {
+    return src.import_piece(f.last_import, line)
+}
+
+// A name the package's declarations claimed, and the closed bucket section
+// the installed prefix's are in.
+pub struct Names {
+    pub package: Map<String, u32> = Map<String, u32>.new(),
+    pub closed: std_assets::PrefixSection,
+}
+
+pub fn Names.over(closed: std_assets::PrefixSection) Names {
+    return Names{ closed: closed, .. }
+}
+
+pub fn (n: Names).get(prefix: ?Prefix, key: String) ?u32!RowError {
+    let mine: ?u32 = n.package.get(key)
+    if mine != null || prefix == null {
+        return mine
+    }
+    return try prefix.name(n.closed, key)
+}
+
+// Claims `key` for `value` unless a declaration has it: then its value,
+// the first winner, and nothing changes.
+pub fn (n: mut Names)->claim(prefix: ?Prefix, key: String, value: u32) ?u32!RowError {
+    let first: ?u32 = try n.get(prefix, key)
+    if first != null {
+        return first
+    }
+    n.package->put(key.clone(), value)
+    return null
+}
+
+// The function `name` in module `m`, by its key in the function name table.
+pub fn (n: Names).in_module(prefix: ?Prefix, modules: Modules, m: u32, name: String) ?u32!RowError {
+    let home: String = modules.prefixes[usize(m)]
+    if home.len() == 0 {
+        return try n.get(prefix, name)
+    }
+    // A qualified lookup uses the same bounded key as ordinary call lookup.
+    if home.len() + 2 + name.len() > 256 {
+        return null
+    }
+    return try n.get(prefix, key_of(home, name))
+}
+
+// The struct or enum `text` names in the file `src`, whose imports are
+// `file`: of a module of `std`, by its whole name, and in `std`'s own
+// source also bare; a built-in container bare in every file; one of
+// another module through the file's imports; one of the file's own
+// module, bare.
+pub fn (types: Names).type_index(
+    prefix: ?Prefix,
+    modules: Modules,
+    src: diag::Source,
+    file: FileScope,
+    text: String,
+) ?u32!RowError {
+    return try types.type_in(prefix, modules, Home.of(src), file, text)
+}
+
+// The module a file is in, as its names are read: what of its source
+// `type_index` needs.
+pub struct Home {
+    pub in_std: bool,
+    pub module: String,
+    pub root: bool,
+}
+
+pub fn Home.of(src: diag::Source) Home {
+    return Home{ in_std: src.in_std, module: src.module.clone(), root: src.root }
+}
+
+// What the module's declarations are known by before their names, as
+// `diag::Source.prefix`.
+pub fn (h: Home).prefix() String in h {
+    if h.root {
+        return ""
+    }
+    return h.module
+}
+
+// `type_index` for a file of `home`.
+pub fn (types: Names).type_in(
+    prefix: ?Prefix,
+    modules: Modules,
+    home: Home,
+    file: FileScope,
+    text: String,
+) ?u32!RowError {
+    let sep: ?usize = text.last_index_of("::")
+    if sep == null {
+        if home.in_std {
+            let in_module: ?u32 = try types.get(prefix, "${home.module}::${text}")
+            if in_module != null {
+                return in_module
+            }
+            return try types.get(prefix, "std::${text}")
+        }
+        let mine: ?u32 = try types.get(prefix, key_of(home.prefix(), text))
+        if mine == null && is_builtin_name(text) {
+            return try types.get(prefix, "std::${text}")
+        }
+        return mine
+    }
+    // A program writes a slice `[]T`, never by the name of its declaration.
+    if text == SLICE_DECL {
+        return null
+    }
+    let head: String = text[..<sep]
+    let rest: String = text[(sep + 2)..]
+    if head == "std" {
+        return try types.get(prefix, text)
+    }
+    let m: ?u32 = file.lookup(modules, head)
+    if m == null {
+        return null
+    }
+    let module_prefix: String = modules.prefixes[usize(m)]
+    if module_prefix.len() == 0 {
+        return try types.get(prefix, rest)
+    }
+    return try types.get(prefix, "${module_prefix}::${rest}")
+}

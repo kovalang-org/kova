@@ -1,9 +1,11 @@
 //! Diagnostic specialization of package templates. Save the edges before
 //! the body store is recycled;
 //! only emission needs a concrete body copy.
+
 import kova_compiler::ast
 import kova_compiler::checked
 import kova_compiler::diag
+import kova_compiler::tables
 
 struct InstanceSite {
     unit: usize,
@@ -29,7 +31,7 @@ struct InstanceRoot {
 struct InstancePath {
     slot: u32,
     parent: ?u32,
-    via: ?BlameRoute,
+    via: ?tables::BlameRoute,
     root: ?InstanceRoot,
 }
 
@@ -49,16 +51,7 @@ struct CheckMono {
     unformatted: List<checked::Type> = List<checked::Type>.new(),
 }
 
-fn (types: TypeStore).endless_fn(sig: SignatureRow, reached: bool) bool {
-    for x in types.endless_sites() {
-        if x.src == sig.callee.access.src && x.at == sig.name_start {
-            return x.unreached == null || !reached
-        }
-    }
-    return false
-}
-
-fn (m: CheckMono).growing(c: mut Rules, at_instance: usize) bool!BodyError {
+fn (m: CheckMono).growing(c: mut Rules, at_instance: usize) bool!tables::BodyError {
     let x: WitnessInstance = m.walk.instances[at_instance]
     var parent: ?u32 = m.paths[at_instance].parent
     var first: ?usize = null
@@ -108,7 +101,7 @@ fn (m: mut CheckMono)->add_format(t: checked::Type) {
     }
 }
 
-fn (m: mut CheckMono)->ty(c: mut Rules, t: checked::Type) checked::Type!BodyError {
+fn (m: mut CheckMono)->ty(c: mut Rules, t: checked::Type) checked::Type!tables::BodyError {
     if m.from.count == 0 {
         m->use_type(t)
         return t
@@ -123,37 +116,37 @@ fn (m: mut CheckMono)->call_via(
     slot: u32,
     given: []checked::Type,
     site: ?InstanceSite,
-    via: ?BlameRoute,
-) !BodyError {
+    via: ?tables::BlameRoute,
+) !tables::BodyError {
     if slot < m.walk.prefix && given.len() == 0 && m.current == null {
         return
     }
     // A plain call only reaches its target. Keep the tracked read, but
     // copy the declaration only if substitution can outlive the borrow.
-    let row: SignatureRow = try c->signature_row(c.signature_scan_key(slot))
-    if given.len() == 0 && row.callee.kind != SignatureKind.Constraint {
+    let row: tables::SignatureRow = try c->signature_row(c.signature_scan_key(slot))
+    if given.len() == 0 && row.callee.kind != tables::SignatureKind.Constraint {
         if m.reached && row.callee.type_params.len() == 0 && slot >= m.walk.prefix {
             m.walk->reach(usize(slot - m.walk.prefix))
         }
         return
     }
-    let sig: SignatureRow = row.clone()
-    let f: Callee = sig.callee
-    if f.kind == SignatureKind.Constraint {
+    let sig: tables::SignatureRow = row.clone()
+    let f: tables::Callee = sig.callee
+    if f.kind == tables::SignatureKind.Constraint {
         let owner: ?u32 = f.owner
         if owner == null {
-            return BodyError.WrongDeclaration
+            return tables::BodyError.WrongDeclaration
         }
         let t: checked::Type = try m->ty(mut c, checked::Type.of_named(owner))
         let on: ?u32 = t.named_index()
         if on == null {
-            try m->instantiate_builtin(mut c, t, slot, site, BlameRoute.Constraint)
+            try m->instantiate_builtin(mut c, t, slot, site, tables::BlameRoute.Constraint)
         } else if !(try c->table_type_at(on)).param {
-            try m->implementation(mut c, on, sig, site, BlameRoute.Constraint)
+            try m->implementation(mut c, on, sig, site, tables::BlameRoute.Constraint)
         }
         return
     }
-    if c.input.types.endless_fns.contains(slot) || c.input.types.endless_fn(sig, m.reached) {
+    if c.input.types.is_endless(slot) || c.input.types.endless_fn(sig, m.reached) {
         return
     }
     var args = List<checked::Type>.new()
@@ -254,8 +247,8 @@ fn (m: mut CheckMono)->instantiate_builtin(
     t: checked::Type,
     missing: u32,
     site: ?InstanceSite,
-    via: BlameRoute,
-) !BodyError {
+    via: tables::BlameRoute,
+) !tables::BodyError {
     let f: ?u32 = try c->builtin_implementation(t, missing)
     if f != null && t.is_optional() {
         try m->call_via(mut c, f, [t.item()], site, via)
@@ -265,17 +258,17 @@ fn (m: mut CheckMono)->instantiate_builtin(
 fn (m: mut CheckMono)->implementation(
     c: mut Rules,
     i: u32,
-    want: SignatureRow,
+    want: tables::SignatureRow,
     site: ?InstanceSite,
-    via: BlameRoute,
-) !BodyError {
+    via: tables::BlameRoute,
+) !tables::BodyError {
     let written: ?u32 = try c->find_attached(i, want.callee.short)
     if written == null {
         return
     }
     let slot: u32
-    if want.callee.kind != SignatureKind.Declared {
-        let row: SignatureRow = try c->signature_row(c.signature_scan_key(written))
+    if want.callee.kind != tables::SignatureKind.Declared {
+        let row: tables::SignatureRow = try c->signature_row(c.signature_scan_key(written))
         slot = row.for_mark(written, want.arrow())
     } else {
         slot = written
@@ -288,8 +281,8 @@ fn (m: mut CheckMono)->instantiate_implementation(
     i: u32,
     slot: u32,
     site: ?InstanceSite,
-    via: BlameRoute,
-) !BodyError {
+    via: tables::BlameRoute,
+) !tables::BodyError {
     let count: usize = (try c->signature_row(c.signature_scan_key(slot))).callee.type_params.len()
     if count == 0 {
         if m.reached && slot >= m.walk.prefix {
@@ -308,7 +301,7 @@ fn (m: mut CheckMono)->table_of(
     impl: checked::Type,
     iface: u32,
     site: ?InstanceSite,
-) !BodyError {
+) !tables::BodyError {
     if impl == checked::ERR {
         return
     }
@@ -318,16 +311,18 @@ fn (m: mut CheckMono)->table_of(
     }
     m->add_format(impl)
     let on: ?u32 = impl.named_index()
-    let slots: List<RulesDispatchSlot> = try c->dispatch_slots(iface)
+    let slots: List<tables::RulesDispatchSlot> = try c->dispatch_slots(iface)
     for x in slots {
         if x.format {
             continue
         }
         if on == null {
-            try m->instantiate_builtin(mut c, impl, x.sig, site, BlameRoute.Table)
+            try m->instantiate_builtin(mut c, impl, x.sig, site, tables::BlameRoute.Table)
         } else {
-            let want: SignatureRow = (try c->signature_row(c.signature_scan_key(x.sig))).clone()
-            try m->implementation(mut c, on, want, site, BlameRoute.Table)
+            let want: tables::SignatureRow = (
+                try c->signature_row(c.signature_scan_key(x.sig))
+            ).clone()
+            try m->implementation(mut c, on, want, site, tables::BlameRoute.Table)
         }
     }
 }
@@ -336,9 +331,9 @@ fn (m: CheckMono).instance_name(
     c: mut Rules,
     slot: u32,
     run: checked::Range,
-    reader: SourceRef,
-) String!BodyError {
-    let sig: SignatureRow = (try c->signature_row(c.signature_scan_key(slot))).clone()
+    reader: tables::SourceRef,
+) String!tables::BodyError {
+    let sig: tables::SignatureRow = (try c->signature_row(c.signature_scan_key(slot))).clone()
     let args: []checked::Type = m.walk.arguments(run)
     let o: ?checked::Type = sig.owner_type
     let name: String
@@ -349,7 +344,7 @@ fn (m: CheckMono).instance_name(
         name = "${try c->type_name_in(owner, reader)}.${sig.callee.short}"
     } else {
         name = c.spelled_in(
-            TypeRow{
+            tables::TypeRow{
                 name: ast::without_type_constraints(sig.name),
                 src: sig.callee.access.src,
                 ..
@@ -366,14 +361,14 @@ fn (m: CheckMono).instance_name(
 
 fn (m: CheckMono).maybe_of_optional(
     c: mut Rules,
-    sig: SignatureRow,
+    sig: tables::SignatureRow,
     args: []checked::Type,
     at_instance: usize,
     inner: InstanceSite,
-) !BodyError {
+) !tables::BodyError {
     let result: ?checked::Type = sig.callee.types.ret
     if result == null {
-        return BodyError.WrongDeclaration
+        return tables::BodyError.WrongDeclaration
     }
     let from: checked::Run<checked::Type> = c.out->add_types(sig.callee.type_params)
     let to: checked::Run<checked::Type> = c.out->add_types(args)
@@ -390,7 +385,7 @@ fn (m: CheckMono).maybe_of_optional(
     } else {
         at = inner
     }
-    let reader = SourceRef.File{ index: u32(at.unit) }
+    let reader = tables::SourceRef.File{ index: u32(at.unit) }
     let hands: String = try c->type_name_in(result, reader)
     let name: String = try m.instance_name(mut c, slot, instance.type_args, reader)
     let how: String
@@ -408,7 +403,11 @@ fn (m: CheckMono).maybe_of_optional(
         how = "in `${name}`"
     }
     let called: String = c.spelled_in(
-        TypeRow{ name: ast::without_type_constraints(sig.name), src: sig.callee.access.src, .. },
+        tables::TypeRow{
+            name: ast::without_type_constraints(sig.name),
+            src: sig.callee.access.src,
+            ..
+        },
         reader,
     )
     let message = "`${called}` hands out `?mut ${hands[1..]}`, and ${how} it is `?mut ${try c->type_name_in(ret.item(), reader)}`: a place that may be absent and holds an optional is not built"
@@ -459,9 +458,9 @@ fn (m: CheckMono).report_instance(
     if !m.reached {
         let caller: String
         if root != null && root.caller != null {
-            let outer: SignatureRow = c.input.sigs[usize(root.caller - m.walk.prefix)]
+            let outer: tables::SignatureRow = c.input.sigs[usize(root.caller - m.walk.prefix)]
             caller = c.spelled_in(
-                TypeRow{
+                tables::TypeRow{
                     name: ast::without_type_constraints(outer.name),
                     src: outer.callee.access.src,
                     ..
@@ -483,11 +482,11 @@ fn (m: mut CheckMono)->func_value(
     args: []checked::Type,
     site: ?InstanceSite,
     t: checked::Type,
-) !BodyError {
+) !tables::BodyError {
     try m->call_via(mut c, slot, args, site, null)
-    let ft: ?RulesTypesFuncOf = try c->types_func_of(t)
+    let ft: ?tables::RulesTypesFuncOf = try c->types_func_of(t)
     if ft == null {
-        return BodyError.WrongDeclaration
+        return tables::BodyError.WrongDeclaration
     }
     // Record the signature read even outside an instance. The comparison
     // uses the original parameter modes, not a bound call signature.
@@ -504,19 +503,19 @@ fn (m: CheckMono).check_callback_value(
     c: mut Rules,
     current: usize,
     target: u32,
-    ft: RulesTypesFuncOf,
-) !BodyError {
+    ft: tables::RulesTypesFuncOf,
+) !tables::BodyError {
     for i in 0..<ft.count {
-        let row: TypeRow = c.input.types.row(ft.index)
-        let shape: ?FuncShape = row.func
+        let row: tables::TypeRow = c.input.types.row(ft.index)
+        let shape: ?tables::FuncShape = row.func
         if shape == null {
-            return BodyError.WrongDeclaration
+            return tables::BodyError.WrongDeclaration
         }
-        if shape.modes[i] != ParamMode.Borrow {
+        if shape.modes[i] != tables::ParamMode.Borrow {
             continue
         }
         let t: checked::Type = row.args[i]
-        let p: ParamType = c.input.loaded_declaration(target).callee.types.params[i]
+        let p: tables::ParamType = c.input.loaded_declaration(target).callee.types.params[i]
         let ty: checked::Type = p.type
         let writable: bool = p.writable
         if !try c->borrowed_callback_changes(ty, writable, t) {
@@ -524,27 +523,27 @@ fn (m: CheckMono).check_callback_value(
         }
         let instance: WitnessInstance = m.walk.instances[current]
         let slot: u32 = m.paths[current].slot
-        let enclosing: SignatureRow = try c->signature_row(c.signature_scan_key(slot))
+        let enclosing: tables::SignatureRow = try c->signature_row(c.signature_scan_key(slot))
         let root: ?InstanceRoot = m.paths[current].root
         let at: InstanceSite
         if root != null {
             at = root.site
         } else {
-            let src: SourceRef = enclosing.callee.access.src
+            let src: tables::SourceRef = enclosing.callee.access.src
             match src {
-                SourceRef.File => {
+                tables::SourceRef.File => {
                     let unit = usize(src.index)
                     let lc: diag::LineCol = c.input.units[unit].src.line_col(enclosing.name_start)
                     at = InstanceSite{ unit: unit, line: lc.line, col: lc.col }
                 }
-                _ => return BodyError.WrongDeclaration
+                _ => return tables::BodyError.WrongDeclaration
             }
         }
-        let reader = SourceRef.File{ index: u32(at.unit) }
+        let reader = tables::SourceRef.File{ index: u32(at.unit) }
         let inside: String = try m.instance_name(mut c, slot, instance.type_args, reader)
-        let decl: SignatureRow = c.input.loaded_declaration(target).clone()
+        let decl: tables::SignatureRow = c.input.loaded_declaration(target).clone()
         let name: String = c.spelled_in(
-            TypeRow{
+            tables::TypeRow{
                 name: ast::without_type_constraints(decl.name),
                 src: decl.callee.access.src,
                 ..
@@ -576,7 +575,7 @@ fn (m: mut CheckMono)->visit_edges(
     c: mut Rules,
     run: checked::Range,
     ret: ?checked::Type,
-) !BodyError {
+) !tables::BodyError {
     // A template can hold the same type at many sites. Within this run the
     // substitution and reach mode are fixed, and holding is a set insertion.
     // Remember only successful reads.
@@ -636,10 +635,10 @@ fn (m: mut CheckMono)->visit_edges(
 }
 
 // The validation queue. The image walk copies bodies.
-fn (m: mut CheckMono)->drain(c: mut Rules, templates: mut StdTemplates) !BodyError {
+fn (m: mut CheckMono)->drain(c: mut Rules, templates: mut StdTemplates) !tables::BodyError {
     let was: bool = m.reached
     for let i = m.walk.pending->pop() {
-        let result: !BodyError = m->visit_instance(mut c, mut templates, i)
+        let result: !tables::BodyError = m->visit_instance(mut c, mut templates, i)
         if result.error != null {
             m.reached = was
             return result.error
@@ -656,27 +655,27 @@ fn (m: mut CheckMono)->visit_instance(
     c: mut Rules,
     templates: mut StdTemplates,
     i: usize,
-) !BodyError {
+) !tables::BodyError {
     let x: WitnessInstance = m.walk.instances[i]
     let slot: u32 = m.paths[i].slot
-    let sig: SignatureRow = (try c->signature_row(c.signature_scan_key(slot))).clone()
+    let sig: tables::SignatureRow = (try c->signature_row(c.signature_scan_key(slot))).clone()
     m.from = c.out->add_types(sig.callee.type_params)
     let args: []checked::Type = m.walk.arguments(x.type_args)
     m.to = c.out->add_types(args)
     m.reached = x.reached
-    let origin: SourceRef = sig.callee.access.src
+    let origin: tables::SourceRef = sig.callee.access.src
     let name: String = c.spelled_in(
-        TypeRow{ name: ast::without_type_constraints(sig.name), src: origin, .. },
+        tables::TypeRow{ name: ast::without_type_constraints(sig.name), src: origin, .. },
         origin,
     )
-    let blame = Blame{
+    let blame = tables::Blame{
         src: origin,
         at: sig.name_start,
         name: own name,
-        kind: BlameKind.Function,
+        kind: tables::BlameKind.Function,
         made_by: u32(i),
         reached: x.reached,
-        via: m.paths[i].via ?? BlameRoute.Constraint,
+        via: m.paths[i].via ?? tables::BlameRoute.Constraint,
     }
     c.input.types.blame = blame.clone()
     if m.paths[i].via != null && try m.growing(mut c, i) {
@@ -686,9 +685,9 @@ fn (m: mut CheckMono)->visit_instance(
     m.current = i
     try m->validate_defaults(mut c, x, sig.callee.type_params)
     if slot < m.walk.prefix && !m.walk.rows[x.signature].visited {
-        let library: ?Prefix = c.input.types.installed()
+        let library: ?tables::Prefix = c.input.types.installed()
         if library == null {
-            return BodyError.PrefixDamage
+            return tables::BodyError.PrefixDamage
         }
         m.walk.source_unit = null
         if library.from_source() {
@@ -713,7 +712,7 @@ fn (m: mut CheckMono)->visit_declared(
     c: mut Rules,
     i: usize,
     templates: mut StdTemplates,
-) !BodyError {
+) !tables::BodyError {
     if m.walk.rows[i].visited || c.input.sigs[i].callee.type_params.len() != 0 {
         return
     }
@@ -729,7 +728,7 @@ fn (m: mut CheckMono)->visit_body(
     i: usize,
     slot: u32,
     templates: mut StdTemplates,
-) !BodyError {
+) !tables::BodyError {
     m.walk.rows[i].visited = true
     m.reached = m.walk.rows[i].reached
     let ret: ?checked::Type = (try c->signature_row(c.signature_scan_key(slot))).callee.types.ret
@@ -743,7 +742,11 @@ fn (m: mut CheckMono)->visit_body(
     try m->drain(mut c, mut templates)
 }
 
-fn (m: mut CheckMono)->visit_test(c: mut Rules, i: usize, templates: mut StdTemplates) !BodyError {
+fn (m: mut CheckMono)->visit_test(
+    c: mut Rules,
+    i: usize,
+    templates: mut StdTemplates,
+) !tables::BodyError {
     let run: checked::Range = m.walk.tests[i].demands
     try m->visit_edges(mut c, run, null)
     try m->drain(mut c, mut templates)
@@ -753,7 +756,7 @@ fn (m: mut CheckMono)->format_type(
     c: mut Rules,
     t: checked::Type,
     templates: mut StdTemplates,
-) !BodyError {
+) !tables::BodyError {
     if t.is_optional() {
         m->add_format(t.item())
         return
@@ -767,15 +770,15 @@ fn (m: mut CheckMono)->format_type(
     if k == null {
         return
     }
-    let info: TypeRow = (try c->table_type_at(k)).clone()
+    let info: tables::TypeRow = (try c->table_type_at(k)).clone()
     if info.pointer || info.iface != null {
         return
     }
-    let d: TypeRow = (try c->table_type_at(info.decl(k))).clone()
+    let d: tables::TypeRow = (try c->table_type_at(info.decl(k))).clone()
     if d.formats_itself() {
         let f: ?u32 = try c->find_attached(k, "format")
         if f != null {
-            try m->instantiate_implementation(mut c, k, f, null, BlameRoute.Format)
+            try m->instantiate_implementation(mut c, k, f, null, tables::BlameRoute.Format)
             try m->drain(mut c, mut templates)
             if c.input.types.format_is_literal(info.decl(k)) {
                 return
@@ -794,9 +797,9 @@ fn (m: mut CheckMono)->format_type(
     }
 }
 
-fn (m: mut CheckMono)->hold_all(c: mut Rules) !BodyError {
+fn (m: mut CheckMono)->hold_all(c: mut Rules) !tables::BodyError {
     for let k = m.walk.pending_types->pop() {
-        let info: TypeRow = try c->table_type_at(k)
+        let info: tables::TypeRow = try c->table_type_at(k)
         if info.open || info.param || info.pointer {
             continue
         }
@@ -811,46 +814,50 @@ fn (m: mut CheckMono)->hold_all(c: mut Rules) !BodyError {
     }
 }
 
-fn (m: mut CheckMono)->held_methods(c: mut Rules, k: u32, templates: mut StdTemplates) !BodyError {
-    let info: TypeRow = try c->table_type_at(k)
+fn (m: mut CheckMono)->held_methods(
+    c: mut Rules,
+    k: u32,
+    templates: mut StdTemplates,
+) !tables::BodyError {
+    let info: tables::TypeRow = try c->table_type_at(k)
     if info.open || info.param || info.iface != null {
         return
     }
     let decl: u32 = info.decl(k)
-    let d: TypeRow = try c->table_type_at(decl)
+    let d: tables::TypeRow = try c->table_type_at(decl)
     let tags: u8 = d.std_ifaces
     let drops: bool = d.drops
     let t: checked::Type = checked::Type.of_named(k)
-    for tag in [EQ_TAG, ORD_TAG, HASH_TAG] {
-        if (tags & std_bit(tag)) == 0 {
+    for tag in [tables::EQ_TAG, tables::ORD_TAG, tables::HASH_TAG] {
+        if (tags & tables::std_bit(tag)) == 0 {
             continue
         }
-        if tag == EQ_TAG && try c->unequal(t) != null {
+        if tag == tables::EQ_TAG && try c->unequal(t) != null {
             continue
         }
-        if tag == HASH_TAG && !try c->hashed(t) {
+        if tag == tables::HASH_TAG && !try c->hashed(t) {
             continue
         }
-        if tag == ORD_TAG && !try c->ordered(t) {
+        if tag == tables::ORD_TAG && !try c->ordered(t) {
             continue
         }
         let slot: u32
-        let via: BlameRoute
-        if tag == HASH_TAG {
+        let via: tables::BlameRoute
+        if tag == tables::HASH_TAG {
             let f: ?u32 = try c->find_attached(k, "hash")
             if f == null {
                 continue
             }
             slot = f
-            via = BlameRoute.Hash
+            via = tables::BlameRoute.Hash
         } else {
             let op: ast::Operator
-            if tag == EQ_TAG {
+            if tag == tables::EQ_TAG {
                 op = ast::Operator.Eq
-                via = BlameRoute.Eq
+                via = tables::BlameRoute.Eq
             } else {
                 op = ast::Operator.Lt
-                via = BlameRoute.Ord
+                via = tables::BlameRoute.Ord
             }
             let at: ?usize = c.input.types.find_operator(c.input.operators, op, t, t)
             if at == null {
@@ -863,14 +870,14 @@ fn (m: mut CheckMono)->held_methods(c: mut Rules, k: u32, templates: mut StdTemp
     }
     if drops {
         for name in ["cleanup", "clone"] {
-            let via: BlameRoute
+            let via: tables::BlameRoute
             if name == "clone" {
                 if try c->types_uncloned(t) != null {
                     continue
                 }
-                via = BlameRoute.Clone
+                via = tables::BlameRoute.Clone
             } else {
-                via = BlameRoute.Drop
+                via = tables::BlameRoute.Drop
             }
             let slot: ?u32 = try c->find_attached(k, name)
             if slot != null {
@@ -885,7 +892,7 @@ fn (m: mut CheckMono)->specialize(
     c: mut Rules,
     reached: Set<u32>,
     templates: mut StdTemplates,
-) !BodyError {
+) !tables::BodyError {
     for i in 0..<m.walk.declared {
         m.walk.rows[i].reached = reached.contains(m.walk.prefix + u32(i))
     }

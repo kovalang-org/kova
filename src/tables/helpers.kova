@@ -1,0 +1,217 @@
+//! Small checker helpers shared by declaration collection and body checks.
+
+import std::ascii
+
+// A candidate a fix may suggest: its distance from the written name and its spelling.
+pub struct Near {
+    pub edits: usize,
+    pub text: String,
+}
+
+// The three names nearest a misspelled one, for a fix's "did you mean …?".
+pub struct Nearest {
+    pub name: String,
+    pub found: List<Near> = List<Near>.new(),
+}
+
+// How `fix` starts, so a caller can tell a near name from no name.
+pub const NEAREST_LEAD: String = "did you mean "
+
+const NEAREST_KEPT: usize = 3
+
+pub fn Nearest.of(name: String) Nearest {
+    return Nearest{ name: name.clone(), .. }
+}
+
+// Considers a candidate whose name is `key`, written `text` in the fix.
+pub fn (n: mut Nearest)->add(key: String, text: String) {
+    if key == n.name {
+        return
+    }
+    var limit: usize = 0
+    if n.name.len() >= 2 {
+        limit = n.name.len() / 3
+        if limit < 1 {
+            limit = 1
+        }
+    }
+    let d: ?usize = edits(n.name, key, limit)
+    if d != null {
+        n->add_at(d, text)
+    } else if abbreviates(n.name, key) {
+        n->add_at(limit + 1, text)
+    }
+}
+
+// A known distance, including zero for the right name in another module.
+pub fn (n: mut Nearest)->add_at(d: usize, text: String) {
+    for f in n.found {
+        if f.text == text {
+            return
+        }
+    }
+    // Nearest first; at one distance, in the order of the text, so the fix doesn't
+    // depend on the order of the files.
+    var i: usize = n.found.len()
+    for (
+        i > 0
+        && (n.found[i - 1].edits > d || (n.found[i - 1].edits == d && n.found[i - 1].text > text))
+    ) {
+        i -= 1
+    }
+    if i == NEAREST_KEPT {
+        return
+    }
+    n.found->insert_at(i, Near{ edits: d, text: text.clone() })
+    if n.found.len() > NEAREST_KEPT {
+        n.found->pop()
+    }
+}
+
+// "did you mean `a`?", "… `a` or `b`?" or "… `a`, `b` or `c`?", or null when no name
+// is near.
+pub fn (n: Nearest).fix() ?String {
+    if n.found.len() == 0 {
+        return null
+    }
+    var out: String = NEAREST_LEAD.clone()
+    for i, f in n.found {
+        if i == 0 {} else if i + 1 == n.found.len() {
+            out->append(" or ")
+        } else {
+            out->append(", ")
+        }
+        out->append("`${f.text}`")
+    }
+    out->append("?")
+    return out
+}
+
+fn lower_byte(b: u8) u8 {
+    if b >= 'A' && b <= 'Z' {
+        return b + 32
+    }
+    return b
+}
+
+// The next word of `text` from `at`: split at `_` and before a capital after a
+// small letter or a digit. Returns the word's span, or null at the end.
+fn next_word(text: String, at: mut usize) ?[2]usize {
+    var i: usize = at
+    for i < text.len() && text[i] == '_' {
+        i += 1
+    }
+    if i == text.len() {
+        at.* = i
+        return null
+    }
+    let start: usize = i
+    i += 1
+    for (
+        i < text.len()
+        && text[i] != '_'
+        && !(text[i] >= 'A' && text[i] <= 'Z' && (text[i - 1] < 'A' || text[i - 1] > 'Z'))
+    ) {
+        i += 1
+    }
+    at.* = i
+    return [start, i]
+}
+
+// Whether `a` is `b` with words shortened, as `SimClock` is `SimulatedClock`: as many
+// words, each of `a`'s the start of `b`'s, case ignored, and one shortened to 3 bytes
+// or more, never fewer, which would match too much.
+pub fn abbreviates(a: String, b: String) bool {
+    var x: usize = 0
+    var y: usize = 0
+    var shortened = false
+    for {
+        let wa: ?[2]usize = next_word(a, mut x)
+        if wa == null {
+            break
+        }
+        let wb: ?[2]usize = next_word(b, mut y)
+        if wb == null {
+            return false
+        }
+        let la: usize = wa[1] - wa[0]
+        let lb: usize = wb[1] - wb[0]
+        if la > lb || !ascii::equal_ignore_case(a[wa[0]..<wa[1]], b[wb[0]..<(wb[0] + la)]) {
+            return false
+        }
+        if la == lb {
+            continue
+        }
+        if la < 3 {
+            return false
+        }
+        shortened = true
+    }
+    return shortened && next_word(b, mut y) == null
+}
+
+// The edits from `a` to `b` (insert, delete, change or swap two, case ignored), or
+// null past `limit`.
+pub fn edits(a: String, b: String, limit: usize) ?usize {
+    let max: usize = 64
+    if a.len() > max || b.len() > max {
+        return null
+    }
+    let gap: usize
+    if a.len() >= b.len() {
+        gap = a.len() - b.len()
+    } else {
+        gap = b.len() - a.len()
+    }
+    if gap > limit {
+        return null
+    }
+    // Three rows of the table of edits between prefixes, for the swap.
+    let width: usize = b.len() + 1
+    var rows = [195]usize.filled(0)
+    for j in 0..<width {
+        rows[j] = j
+    }
+    for i in 1..<(a.len() + 1) {
+        let x: String = a[(i - 1)..<i]
+        let prev2: usize = ((i + 1) % 3) * width
+        let prev: usize = ((i + 2) % 3) * width
+        let row: usize = (i % 3) * width
+        rows[row] = i
+        for j in 1..<width {
+            let y: String = b[(j - 1)..<j]
+            let cost: usize
+            if ascii::equal_ignore_case(x, y) {
+                cost = 0
+            } else {
+                cost = 1
+            }
+            var v: usize = rows[prev + j] + 1
+            if rows[row + j - 1] + 1 < v {
+                v = rows[row + j - 1] + 1
+            }
+            if rows[prev + j - 1] + cost < v {
+                v = rows[prev + j - 1] + cost
+            }
+            if (
+                i > 1
+                && j > 1
+                && ascii::equal_ignore_case(x, b[(j - 2)..<(j - 1)])
+                && ascii::equal_ignore_case(a[(i - 2)..<(i - 1)], y)
+                && rows[prev2 + j - 2] + 1 < v
+            ) {
+                v = rows[prev2 + j - 2] + 1
+            }
+            rows[row + j] = v
+        }
+    }
+    let d: usize = rows[(a.len() % 3) * width + b.len()]
+    if d <= limit {
+        return d
+    }
+    return null
+}
+
+pub fn helpers_is_name_byte(b: u8) bool {
+    return ascii::is_letter(b) || ascii::is_digit(b) || b == '_'
+}

@@ -2,6 +2,7 @@ import kova_compiler::ast
 import kova_compiler::checked
 import kova_compiler::diag
 import kova_compiler::parser
+import kova_compiler::tables
 
 fn (b: mut BodyInput)->resolve_written_name(src: diag::Source, name: String) checked::Type {
     return b->resolve_type_at(src, name, 0, null)
@@ -56,14 +57,14 @@ fn (b: mut BodyInput)->type_with_value(
 }
 
 fn (b: mut BodyInput)->array_type(n: usize, item: checked::Type) checked::Type {
-    if item == checked::ERR || b.types.std_origin == null {
+    if item == checked::ERR || b.types.std_source() == null {
         return checked::ERR
     }
     return b.types->array(u64(n), item)
 }
 
 fn (b: mut BodyInput)->slice_type(item: checked::Type) checked::Type {
-    let decl: ?u32!RowError = b.type_names.get(b.types.installed(), SLICE_DECL)
+    let decl: ?u32!tables::RowError = b.type_names.get(b.types.installed(), tables::SLICE_DECL)
     if decl.error != null || decl == null {
         return checked::ERR
     }
@@ -92,15 +93,14 @@ fn (b: mut BodyInput)->spelled_type(src: diag::Source, name: String, at: u32) ch
 // also name one with a typedef, which this doesn't count as a use of. A
 // probe, so the type stays first seen where the source uses it.
 fn (b: mut BodyInput)->named_type(src: diag::Source, name: String, at: u32) checked::Type {
-    let outer: bool = b.types.inferring
-    b.types.inferring = true
+    let outer: bool = b.types->infer_names(true)
     let t: checked::Type
     if name.starts_with("c::") && b.c != null && b.c.record_spelling(name[3..]) == null {
         t = b->typedef_type(src, name[3..], at)
     } else {
         t = b->spelled_type(src, name, at)
     }
-    b.types.inferring = outer
+    b.types->infer_names(outer)
     return t
 }
 
@@ -109,23 +109,6 @@ fn type_offset(at: ?u32, skip: usize) ?u32 {
         return null
     }
     return at + u32(skip)
-}
-
-// A pointer obtained from a local place may be legal to hold even when
-// its pointee cannot be named in a written Ptr<T> outside std.
-fn (types: TypeStore).written_pointee(to: checked::Type) bool {
-    if to.is_number() || to == checked::BOOL || to == checked::VOID {
-        return true
-    }
-    let id: ?u32 = to.base().named_index()
-    if id == null || !types.holds(id) {
-        return false
-    }
-    let row: TypeRow = types.row(id)
-    if to.is_optional() {
-        return to.depth() == 1 && row.pointer
-    }
-    return row.param || row.pointer || row.exported || row.c_record != null
 }
 
 // Whether this file imports the module that the type `name` is written with.
@@ -260,7 +243,10 @@ fn (b: mut BodyInput)->resolve_type_name(
         let generic: ?u32
         var args = List<checked::Type>.new()
         if text.starts_with("[]") {
-            let decl: ?u32!RowError = b.type_names.get(b.types.installed(), SLICE_DECL)
+            let decl: ?u32!tables::RowError = b.type_names.get(
+                b.types.installed(),
+                tables::SLICE_DECL,
+            )
             if decl.error != null {
                 return checked::ERR
             }
@@ -281,7 +267,7 @@ fn (b: mut BodyInput)->resolve_type_name(
             ) {
                 return checked::ERR
             }
-            let decl: ?u32!RowError = b.type_names.type_index(
+            let decl: ?u32!tables::RowError = b.type_names.type_index(
                 b.types.installed(),
                 b.modules,
                 src,
@@ -325,7 +311,7 @@ fn (b: mut BodyInput)->resolve_type_name(
         if generic == null || generic >= b.types.len() || b.types->demand(generic) == null {
             return checked::ERR
         }
-        let row: TypeRow = b.types.row(generic)
+        let row: tables::TypeRow = b.types.row(generic)
         if !text.starts_with("[]") && !row.public && !b.sees_source(src, row.src) {
             return checked::ERR
         }
@@ -334,7 +320,7 @@ fn (b: mut BodyInput)->resolve_type_name(
         }
         if (
             written != null
-            && !b.types.inferring
+            && !b.types.is_inferring()
             && !text.starts_with("[]")
             && !b.meets_parameters(src, row, args)
         ) {
@@ -356,7 +342,7 @@ fn (b: mut BodyInput)->resolve_type_name(
             }
             return t
         }
-        let id: ?u32!RowError = b.type_names.type_index(
+        let id: ?u32!tables::RowError = b.type_names.type_index(
             b.types.installed(),
             b.modules,
             src,
@@ -366,7 +352,7 @@ fn (b: mut BodyInput)->resolve_type_name(
         if id.error != null || id == null || id >= b.types.len() || b.types->demand(id) == null {
             return checked::ERR
         }
-        let row: TypeRow = b.types.row(id)
+        let row: tables::TypeRow = b.types.row(id)
         if !row.public && !b.sees_source(src, row.src) {
             return checked::ERR
         }
@@ -376,7 +362,7 @@ fn (b: mut BodyInput)->resolve_type_name(
         if row.in_test_file && !b.scope.is_test_file {
             return checked::ERR
         }
-        if written != null && !b.types.inferring && row.args.len() != 0 {
+        if written != null && !b.types.is_inferring() && row.args.len() != 0 {
             // The name of a generic type without its arguments is no type.
             return checked::ERR
         }
@@ -630,7 +616,7 @@ fn (s: mut Walk)->types_expr(
                 }
                 let value = Exact.literal(k.magnitude, k.negative)
                 for member in checked::INTEGERS {
-                    if numeric_admits(bounds, member) && !value.fits(member) {
+                    if tables::numeric_admits(bounds, member) && !value.fits(member) {
                         return s->parameter_misfit(b, src, a, e, t, bounds, member, value)
                     }
                 }
@@ -672,13 +658,13 @@ fn (s: mut Walk)->types_expr(
                 return s->float_value(t, value, k.negative)
             }
             let bounds: u8 = b.types.param_numeric_bound(t)
-            if grant_met(bounds, RulesGrantKey.Float) {
+            if tables::grant_met(bounds, tables::RulesGrantKey.Float) {
                 // Parse independently: rounding via f64 can change the f32 value.
                 var wide: f64 = f64.parse(digits) ?? f64.INF
                 var narrow: f64 = f64(f32.parse(digits) ?? f32.INF)
                 if wide == f64.INF || narrow == f64.INF {
                     let x: String = source_of(src, a, e)
-                    let now: String = spelled_in(bounds)
+                    let now: String = tables::spelled_in(bounds)
                     let holds: String
                     let fix: String
                     if wide == f64.INF {
@@ -798,7 +784,7 @@ fn (s: mut Walk)->types_expr(
             }
             if (
                 k.op == ast::UnaryOp.BitNot
-                && grant_met(b.types.param_numeric_bound(t), RulesGrantKey.Bits)
+                && tables::grant_met(b.types.param_numeric_bound(t), tables::RulesGrantKey.Bits)
             ) {
                 s->emit(t, checked::ExprKind.BitNot{ operand: operand })
                 if !s.constant && !s.runtime_number(operand) {
@@ -812,7 +798,10 @@ fn (s: mut Walk)->types_expr(
                     t.is_float()
                     || (t.is_vector() && t.lane().is_float())
                     || (t.is_int() && t.is_signed())
-                    || grant_met(b.types.param_numeric_bound(t), RulesGrantKey.Negate)
+                    || tables::grant_met(
+                        b.types.param_numeric_bound(t),
+                        tables::RulesGrantKey.Negate,
+                    )
                 )
             ) {
                 let loc: checked::Loc = s->location(src, k.op_start)
@@ -858,7 +847,7 @@ fn (s: mut Walk)->types_expr(
                     return s->span_of_nanos(t, loc)
                 }
                 if b.time_value(t) {
-                    let sig: SignatureRow!RowError = b->time_operator(
+                    let sig: tables::SignatureRow!tables::RowError = b->time_operator(
                         ast::Operator.Neg,
                         t,
                         checked::VOID,
@@ -881,7 +870,7 @@ fn (s: mut Walk)->types_expr(
                         checked::Run<checked::Type>{ .. },
                     )
                 }
-                let key: RulesOperatorKey = b.types.operator_key(
+                let key: tables::RulesOperatorKey = b.types.operator_key(
                     ast::Operator.Neg,
                     t,
                     b.types.operator_right_key(checked::VOID),
@@ -1644,7 +1633,7 @@ fn (s: mut Walk)->types_expr(
                 if rhs_id == null || s.out.expr(rhs_id).type != left {
                     return s->stop(18)
                 }
-                if !lane_operator(left, op) {
+                if !tables::lane_operator(left, op) {
                     return s->lane_fault(b, src, a, e, left)
                 }
                 if op.is_comparison() {
@@ -1666,7 +1655,7 @@ fn (s: mut Walk)->types_expr(
                                     return any
                                 }
                             }
-                            let lack: ComparisonLack = b.types.unequal_but(compared, [])
+                            let lack: tables::ComparisonLack = b.types.unequal_but(compared, [])
                             if lack.refusal != null {
                                 return s->stop(34)
                             }
@@ -1682,7 +1671,7 @@ fn (s: mut Walk)->types_expr(
                                 ) {
                                     return s->stop(34)
                                 }
-                                let advice: OperatorAdvice = b.unequal_advice(
+                                let advice: tables::OperatorAdvice = b.unequal_advice(
                                     src,
                                     a,
                                     op,
@@ -1694,7 +1683,7 @@ fn (s: mut Walk)->types_expr(
                                 return s->operator_fault(b, src, at, own advice, checked::BOOL)
                             }
                             if id != null {
-                                let row: TypeRow = b.types.row(id)
+                                let row: tables::TypeRow = b.types.row(id)
                                 let decl: u32 = row.decl(id)
                                 if !b.types.holds(decl) || row.alias != null {
                                     return s->stop(1001)
@@ -1730,7 +1719,7 @@ fn (s: mut Walk)->types_expr(
                         id == null
                         || !b.types.holds(id)
                         || !b.types.holds(b.types.row(id).decl(id))
-                        || b.types.ordered_of(left) != Has.Yes
+                        || b.types.ordered_of(left) != tables::Has.Yes
                     ) {
                         if s->operand_fault(b, src, a, e, left, null) {
                             return s->missing_value(checked::BOOL)
@@ -1856,7 +1845,11 @@ fn (s: mut Walk)->types_expr(
             }
             // What a reported operand works out to says nothing more.
             let told: bool = s.reported_in(src, a, e)
-            if !told && (left.is_float() || (numeric & FLOAT_BOUND) != 0) && op.is_comparison() {
+            if (
+                !told
+                && (left.is_float() || (numeric & tables::FLOAT_BOUND) != 0)
+                && op.is_comparison()
+            ) {
                 if (
                     !s.comparable_float(lhs_id)
                     || !s.comparable_float(rhs_id)
@@ -1866,7 +1859,14 @@ fn (s: mut Walk)->types_expr(
                         && same_float_place(src, a, k.lhs, k.rhs)
                     )
                 ) {
-                    let advice: ?OperatorAdvice = s.float_comparison(b, src, a, e, lhs_id, rhs_id)
+                    let advice: ?tables::OperatorAdvice = s.float_comparison(
+                        b,
+                        src,
+                        a,
+                        e,
+                        lhs_id,
+                        rhs_id,
+                    )
                     if advice != null {
                         return s->operator_fault(b, src, k.op_start, own advice, checked::BOOL)
                     }
@@ -1878,14 +1878,21 @@ fn (s: mut Walk)->types_expr(
             }
             if (
                 !told
-                && (left.is_int() || (numeric & INTEGER_BOUND) != 0)
+                && (left.is_int() || (numeric & tables::INTEGER_BOUND) != 0)
                 && op.is_comparison()
                 && op != ast::BinOp.Eq
                 && op != ast::BinOp.Ne
             ) {
                 let upper: bool = op == ast::BinOp.Lt || op == ast::BinOp.Ge
                 if s.fixed_bound(lhs_id, upper) || s.fixed_bound(rhs_id, !upper) {
-                    let advice: ?OperatorAdvice = s.same_answer(b, src, a, e, lhs_id, rhs_id)
+                    let advice: ?tables::OperatorAdvice = s.same_answer(
+                        b,
+                        src,
+                        a,
+                        e,
+                        lhs_id,
+                        rhs_id,
+                    )
                     if advice == null {
                         return s->stop(334)
                     }
@@ -1999,7 +2006,7 @@ fn (s: mut Walk)->types_expr(
                 if id == null || !b.types.holds(id) {
                     return s->unfit(37)
                 }
-                let row: TypeRow = b.types.row(id)
+                let row: tables::TypeRow = b.types.row(id)
                 if row.args.len() != 1 || row.generic == null || !b.types.holds(row.generic) {
                     return s->unfit(37)
                 }
@@ -2311,7 +2318,7 @@ fn (s: mut Walk)->item_index(
     known: checked::ExprId,
     open: u32,
 ) ?checked::Index {
-    let row: TypeRow = b.types.row(id)
+    let row: tables::TypeRow = b.types.row(id)
     let of: checked::IndexOf
     if row.array != null {
         let literal: checked::ExprKind = s.out.expr(known).kind
@@ -2369,7 +2376,7 @@ fn (b: mut BodyInput)->inferred_item(item: checked::Type) bool {
     if id == null || !b.types.holds(id) {
         return false
     }
-    let row: TypeRow = b.types.row(id)
+    let row: tables::TypeRow = b.types.row(id)
     if row.iface != null {
         return false
     }
@@ -2439,7 +2446,7 @@ fn (s: mut Walk)->fit_items(
         return s->stop(1011)
     }
     let intent: checked::ItemsIntent
-    let collection: TypeRow = b.types.row(id)
+    let collection: tables::TypeRow = b.types.row(id)
     if collection.array != null {
         intent = checked::ItemsIntent.Array
     } else if (
@@ -2537,7 +2544,7 @@ fn (s: mut Walk)->declared_operator(
         result = checked::BOOL
     }
     for d in b.operators {
-        let f: Callee = d.callee
+        let f: tables::Callee = d.callee
         if d.op != op || f.types.params.len() == 0 || f.types.params[0].type != t {
             continue
         }
@@ -2701,14 +2708,9 @@ fn (s: mut Walk)->leading_null(
     )
 }
 
-fn (types: TypeStore).generic_operand(t: checked::Type) bool {
-    let id: ?u32 = t.named_index()
-    return id != null && types.holds(id) && types.row(id).generic != null
-}
-
 fn (s: mut Walk)->operator_call(
     b: BodyInput,
-    f: Callee,
+    f: tables::Callee,
     args: checked::ExprRun,
     result: checked::Type,
     loc: checked::Loc,
@@ -2747,14 +2749,6 @@ fn (s: mut Walk)->operator_call(
     return result
 }
 
-fn (types: TypeStore).param_numeric_bound(t: checked::Type) u8 {
-    let id: ?u32 = t.named_index()
-    if id == null || !types.holds(id) || !types.row(id).param {
-        return 0
-    }
-    return types.row(id).numeric
-}
-
 fn (s: Walk).runtime_number(id: checked::ExprId) bool {
     match s.out.expr(id).kind {
         // Generic binary and negation nodes have a runtime input unless they
@@ -2780,12 +2774,12 @@ fn (s: Walk).runtime_number(id: checked::ExprId) bool {
 // step from overflowing at *all* widths. Do not extend that proof to a
 // wrapping conversion, or one whose operand fits every admitted type.
 fn width_dependent_cast(bounds: u8, value: Exact) bool {
-    if !grant_met(bounds, RulesGrantKey.Integer) {
+    if !tables::grant_met(bounds, tables::RulesGrantKey.Integer) {
         return false
     }
     var fits: ?bool = null
     for t in checked::INTEGERS {
-        if !numeric_admits(bounds, t) {
+        if !tables::numeric_admits(bounds, t) {
             continue
         }
         let here: bool = Range.of(t).holds(value)
@@ -2829,10 +2823,10 @@ fn (s: Walk).parameter_arithmetic(
             if !runtime {
                 return false
             }
-            if grant_met(bounds, RulesGrantKey.Float) {
+            if tables::grant_met(bounds, tables::RulesGrantKey.Float) {
                 return true
             }
-            if !grant_met(bounds, RulesGrantKey.Integer) {
+            if !tables::grant_met(bounds, tables::RulesGrantKey.Integer) {
                 return false
             }
             let k: checked::ExprKind = s.out.expr(rhs).kind
@@ -2841,29 +2835,6 @@ fn (s: Walk).parameter_arithmetic(
                 _ => return s.runtime_number(rhs)
             }
         }
-        _ => return false
-    }
-}
-
-// Lane arithmetic never promotes a scalar or changes the width. A comparison
-// produces one bit per lane rather than a scalar condition.
-fn lane_operator(t: checked::Type, op: ast::BinOp) bool {
-    if t.is_mask() {
-        return op == ast::BinOp.BitAnd || op == ast::BinOp.BitOr
-    }
-    if op.is_comparison() {
-        return true
-    }
-    match op {
-        ast::BinOp.Add, ast::BinOp.Sub, ast::BinOp.Mul, ast::BinOp.Div => return t.lane().is_float()
-        ast::BinOp.AddWrap,
-        ast::BinOp.SubWrap,
-        ast::BinOp.MulWrap,
-        ast::BinOp.BitAnd,
-        ast::BinOp.BitOr,
-        ast::BinOp.BitXor,
-        ast::BinOp.Shl,
-        ast::BinOp.Shr => return t.lane().is_int()
         _ => return false
     }
 }

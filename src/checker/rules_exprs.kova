@@ -1,11 +1,12 @@
-import kova_compiler::parser
-import kova_compiler::diag
-import kova_compiler::host
 import kova_compiler::ast
 import kova_compiler::checked
+import kova_compiler::diag
+import kova_compiler::host
+import kova_compiler::parser
+import kova_compiler::tables
 
 // An operand a rule asks about: the walk has checked it and lent its type.
-fn (c: mut Rules)->expr_any(e: ast::ExprRef, _: ?checked::Type) checked::ExprId!BodyError {
+fn (c: mut Rules)->expr_any(e: ast::ExprRef, _: ?checked::Type) checked::ExprId!tables::BodyError {
     return try c->lent_value(e)
 }
 
@@ -14,7 +15,7 @@ pub fn (c: mut Rules)->all_overflow_deep(
     types: RulesFoldTypes,
     param: checked::Type,
     budget: mut usize,
-) bool!BodyError {
+) bool!tables::BodyError {
     if host::stack_low() {
         let turn = RulesTurn.AllOverflow{ v: v, types: types, param: param, budget: budget }
         let reply: RulesAnswer = try c->fresh_stack(turn)
@@ -29,7 +30,7 @@ fn (c: mut Rules)->all_overflow_inner(
     types: RulesFoldTypes,
     param: checked::Type,
     budget: mut usize,
-) bool!BodyError {
+) bool!tables::BodyError {
     let i: ?u32 = param.named_index()
     if i == null {
         return false
@@ -54,52 +55,53 @@ fn signed_for(t: checked::Type) checked::Type {
     return t
 }
 
-pub fn (c: mut Rules)->reaches(i: RulesSignature) bool!BodyError {
+pub fn (c: mut Rules)->reaches(i: RulesSignature) bool!tables::BodyError {
     let slot: u32 = try c->signature_slot(i)
     let sig: SignatureAccess = try c.input->signature_access(slot)
-    let access: MemberAccess = sig.access
+    let access: tables::MemberAccess = sig.access
     return (
         (c.input.scope.is_test_file || !access.in_test_file)
         && (
             access.public
-            || sig.kind != SignatureKind.Declared
+            || sig.kind != tables::SignatureKind.Declared
             || try c->sees_own(access.src)
             || (c.src.in_std && c.source_in_std(access.src))
         )
     )
 }
 
-pub fn (c: mut Rules)->sees_field(s: u32, k: u32) bool!BodyError {
-    if (try c->table_type_at(s)).fields[usize(k)].public {
+pub fn (c: mut Rules)->sees_field(s: u32, k: u32) bool!tables::BodyError {
+    try c->table_type_at(s)
+    if c.input.types.fields(s)[usize(k)].public {
         return true
     }
-    let source: SourceRef = c.input.types.row(s).src
+    let source: tables::SourceRef = c.input.types.row(s).src
     return try c->sees_own(source)
 }
 
-pub fn (c: mut Rules)->private_fn(at: u32, i: RulesSignature) !BodyError {
-    let sig: SignatureRow = (try c->signature_row(i)).clone()
-    let origin: SourceRef = sig.callee.access.src
+pub fn (c: mut Rules)->private_fn(at: u32, i: RulesSignature) !tables::BodyError {
+    let sig: tables::SignatureRow = (try c->signature_row(i)).clone()
+    let origin: tables::SourceRef = sig.callee.access.src
     let file: String
     let module: String
     let external: bool
     match origin {
-        SourceRef.File => {
+        tables::SourceRef.File => {
             let src: diag::Source = c.declaration_source(usize(origin.index))
             module = src.module.clone()
             file = src.name.clone()
             external = src.in_std || of_dep(src)
         }
-        SourceRef.Std => {
-            let prefix: ?Prefix = c.input.types.installed()
+        tables::SourceRef.Std => {
+            let prefix: ?tables::Prefix = c.input.types.installed()
             if prefix == null || usize(origin.index) >= prefix.std_files().len() {
-                return BodyError.PrefixDamage
+                return tables::BodyError.PrefixDamage
             }
             module = prefix.std_files().at(usize(origin.index)).module.clone()
             file = prefix.std_files().at(usize(origin.index)).name.clone()
             external = true
         }
-        SourceRef.Object => return c->unhandled("tables:Table.sigAt")
+        tables::SourceRef.Object => return c->unhandled("tables:Table.sigAt")
     }
     let fix: String
     if external {
@@ -139,7 +141,7 @@ pub fn (c: mut Rules)->private_fn(at: u32, i: RulesSignature) !BodyError {
     )
 }
 
-pub fn (c: Rules).const_of(e: ast::ExprRef) ?u32!BodyError {
+pub fn (c: Rules).const_of(e: ast::ExprRef) ?u32!tables::BodyError {
     var root: ast::ExprRef = parser::strip_parens(e, c.file.arena)
     for {
         let k: ast::ExprKind = c.file.arena.expr(root).kind
@@ -168,7 +170,7 @@ pub fn (c: Rules).const_of(e: ast::ExprRef) ?u32!BodyError {
     }
 }
 
-pub fn (c: mut Rules)->unknown_module_const(e: ast::ExprRef, m: u32) bool!BodyError {
+pub fn (c: mut Rules)->unknown_module_const(e: ast::ExprRef, m: u32) bool!tables::BodyError {
     let call: ast::ExprKind = c.file.arena.expr(e).kind
     let member: ast::Name
     let qualifier: ast::Name
@@ -189,7 +191,7 @@ pub fn (c: mut Rules)->unknown_module_const(e: ast::ExprRef, m: u32) bool!BodyEr
             member.start,
             "unknown-name",
             "`${path}` has no `${name}`: a constant's name is in capitals, `${spelled}`",
-            RulesEdit{ start: member.start, end: end, text: own spelled, .. },
+            tables::RulesEdit{ start: member.start, end: end, text: own spelled, .. },
         )
         return true
     }
@@ -208,13 +210,13 @@ pub fn (c: mut Rules)->unknown_module_const(e: ast::ExprRef, m: u32) bool!BodyEr
     var list: String = ""
     let runs: RulesConstRuns = try c.const_runs()
     for k in 0..<runs.end {
-        let access: MemberAccess
+        let access: tables::MemberAccess
         if k < c.input.consts.frozen {
             access = runs.installed[usize(k)].access
         } else {
             access = c.input.consts.rows[usize(k - c.input.consts.frozen)].access
         }
-        let src: SourceRef = access.src
+        let src: tables::SourceRef = access.src
         if (
             c.source_module(src) != path
             || c.source_in_std(src) != (m < c.input.modules.user)
@@ -227,19 +229,19 @@ pub fn (c: mut Rules)->unknown_module_const(e: ast::ExprRef, m: u32) bool!BodyEr
         if k < c.input.consts.frozen {
             let installed: ?String = runs.installed[usize(k)].installed_name
             if installed == null {
-                return BodyError.PrefixDamage
+                return tables::BodyError.PrefixDamage
             }
             word = installed.clone()
         } else {
             let decl: ?ast::Const = c.input.consts.rows[usize(k - c.input.consts.frozen)].decl
             if decl == null {
-                return BodyError.PrefixDamage
+                return tables::BodyError.PrefixDamage
             }
             match src {
-                SourceRef.File => {
+                tables::SourceRef.File => {
                     word = decl.name.text(c.declaration_source(usize(src.index))).clone()
                 }
-                _ => return BodyError.PrefixDamage
+                _ => return tables::BodyError.PrefixDamage
             }
         }
         if list.len() != 0 {
@@ -258,16 +260,16 @@ pub fn (c: mut Rules)->unknown_module_const(e: ast::ExprRef, m: u32) bool!BodyEr
     return true
 }
 
-pub fn (_: mut Rules)->float_to_int(f: f64, t: checked::Type) ?checked::Int128!BodyError {
+pub fn (_: mut Rules)->float_to_int(f: f64, t: checked::Type) ?checked::Int128!tables::BodyError {
     return float_to_int(f, t)
 }
 
 // An operand a rule asks about: the walk has checked it and lent its type.
-fn (c: mut Rules)->expr(e: ast::ExprRef, _: ?checked::Type) checked::ExprId!BodyError {
+fn (c: mut Rules)->expr(e: ast::ExprRef, _: ?checked::Type) checked::ExprId!tables::BodyError {
     return try c->lent_value(e)
 }
 
-pub fn (c: mut Rules)->literal_default(e: ast::ExprRef) ?checked::Type!BodyError {
+pub fn (c: mut Rules)->literal_default(e: ast::ExprRef) ?checked::Type!tables::BodyError {
     match c.file.arena.expr(e).kind {
         ast::ExprKind.Name, ast::ExprKind.Field => return null
         _ => {}
@@ -297,7 +299,7 @@ fn (c: mut Rules)->unknown_value(
     e: ast::ExprRef,
     name: String,
     want: ?checked::Type,
-) checked::ExprId!BodyError {
+) checked::ExprId!tables::BodyError {
     let start: u32 = c.file.arena.expr(e).start
     let t: ?checked::Type = checked::Type.from_name(name)
     if t != null {
@@ -322,7 +324,7 @@ fn (c: mut Rules)->unknown_value(
             fix = "`${name}` is a type parameter: a value of it comes from a parameter, as `x` in `x: ${name}`"
         } else if id == null {
             fix = "give a value of `${try c->type_text(ty)}`, not its type"
-        } else if (try c->table_type_at(id)).variants != null {
+        } else if (try c->table_type_at(id)).is_enum() {
             let example: String = try c->literal_example(ty)
             fix = "a value of an enum is one of its variants, as in `${example}`"
         } else if try c->array_of(ty) != null || try c->has_hidden_field(id) {
@@ -353,7 +355,7 @@ fn (c: mut Rules)->unknown_value(
     }
     if (
         ast::is_type_shaped(name)
-        && !c.input.modules.erred.contains(key_of(c.src.prefix(), name))
+        && !c.input.modules.erred.contains(tables::key_of(c.src.prefix(), name))
         && (try c->variant_fix(name, want)) != null
     ) {
         try c->match_bare_variant(e, name, want)
@@ -377,7 +379,7 @@ fn (c: mut Rules)->called_variant(
     e: ast::ExprRef,
     name: String,
     want: ?checked::Type,
-) bool!BodyError {
+) bool!tables::BodyError {
     let start: u32 = c.file.arena.expr(e).start
     let dotted: bool = c.src.text[usize(start)] == '.'
     let k: ast::ExprKind = c.file.arena.expr(e).kind
@@ -411,7 +413,7 @@ fn (c: mut Rules)->called_variant(
                 if of != null {
                     try c->table_type_at(of)
                     let variant: ?u32 = try c->variant_at(of, name)
-                    let r = RulesRecordKey{ index: of, variant: variant }
+                    let r = tables::RulesRecordKey{ index: of, variant: variant }
                     let text: String = c.src.text[usize(start)..<(
                         usize(k.callee.start) + name.len()
                     )].clone()
@@ -440,7 +442,7 @@ fn (c: mut Rules)->wrapped_value(
     callee: ast::Name,
     args: ast::Run<ast::ExprRef>,
     want: ?checked::Type,
-) ?checked::ExprId!BodyError {
+) ?checked::ExprId!tables::BodyError {
     if name == "Some" && (try c->find_fn("Some")) == null && args.len() == 1 {
         let arg: ast::ExprRef = c.file.arena.operands.get(args)[0]
         let fix = "write `${c.source(arg)}`"
@@ -498,7 +500,7 @@ pub fn (c: mut Rules)->struct_call(
     ty: checked::Type,
     callee: ast::Name,
     args: ast::Run<ast::ExprRef>,
-) checked::ExprId!BodyError {
+) checked::ExprId!tables::BodyError {
     if ty == checked::ERR {
         for j in 0..<args.len() {
             let arg: ast::ExprRef = c.file.arena.operands.get(args)[j]
@@ -520,8 +522,8 @@ pub fn (c: mut Rules)->struct_call(
         )
         return c->err_expr()
     }
-    let origin: SourceRef = (try c->table_type_at(s)).src
-    let key = RulesRecordKey{ index: s, .. }
+    let origin: tables::SourceRef = (try c->table_type_at(s)).src
+    let key = tables::RulesRecordKey{ index: s, .. }
     if c.input.types.row(s).is_enum() {
         for j in 0..<args.len() {
             let arg: ast::ExprRef = c.file.arena.operands.get(args)[j]
@@ -536,10 +538,10 @@ pub fn (c: mut Rules)->struct_call(
             maker = ""
         } else {
             match origin {
-                SourceRef.File => {
+                tables::SourceRef.File => {
                     let module: String = c.declaration_source(usize(origin.index)).module
                     let name: String = c.input.types.row(s).name
-                    maker = ", or a function of `${module}` that makes one, declared there as `fn ${path_last(name)}.from_code(n: u8) ${path_last(name)}`"
+                    maker = ", or a function of `${module}` that makes one, declared there as `fn ${tables::path_last(name)}.from_code(n: u8) ${tables::path_last(name)}`"
                 }
                 _ => panic("editable source must be a file")
             }
@@ -558,7 +560,7 @@ pub fn (c: mut Rules)->struct_call(
         let name: String = try c->record_named(key)
         let message: String
         match origin {
-            SourceRef.File => {
+            tables::SourceRef.File => {
                 let src: diag::Source = c.declaration_source(usize(origin.index))
                 if src.in_std {
                     message = "`${name}` is a type of `std`, which is not called: it is made by a function of its own"
@@ -566,7 +568,7 @@ pub fn (c: mut Rules)->struct_call(
                     message = "`${name}` is a struct, which is not called, and a field of it has no `pub`, so a literal of it compiles only in its own module, `${module_name(src)}`"
                 }
             }
-            SourceRef.Std, SourceRef.Object => {
+            tables::SourceRef.Std, tables::SourceRef.Object => {
                 message = "`${name}` is a type of `std`, which is not called: it is made by a function of its own"
             }
         }
@@ -600,7 +602,7 @@ pub fn (c: mut Rules)->struct_call(
                         let end: u32 = c.file.arena.expr(values[args.len() - 1]).end
                         written = c.src.text[usize(start)..<usize(end)].clone()
                     }
-                    let edit = RulesEdit.of(
+                    let edit = tables::RulesEdit.of(
                         c.file.arena.expr(e),
                         "${callee.text(c.src)}.new(${written})",
                     )
@@ -616,7 +618,7 @@ pub fn (c: mut Rules)->struct_call(
     }
     let name: String = try c->record_named(key)
     let text: String = callee.text(c.src).clone()
-    let record: RulesRecordKey = types_record(s)
+    let record: tables::RulesRecordKey = tables::types_record(s)
     let fix: RulesFix = try c->positional_literal(e, text, record, args)
     c->report_fix(
         callee.start,
@@ -627,7 +629,7 @@ pub fn (c: mut Rules)->struct_call(
     return c->err_expr()
 }
 
-pub fn (c: mut Rules)->guard_fix(e: ast::ExprRef, after: [2]String) String!BodyError {
+pub fn (c: mut Rules)->guard_fix(e: ast::ExprRef, after: [2]String) String!tables::BodyError {
     let x: String = try c->text(e)
     let inner: ast::ExprRef = c.past_own(e)
     let tested: String = try c->text(inner)
@@ -667,7 +669,7 @@ pub fn (c: mut Rules)->guard_fix(e: ast::ExprRef, after: [2]String) String!BodyE
     return "bind it and test it first, as in `let ${y} = ${place}${x}`, then `if ${y} == null { ${leave} }`, then ${after[0]}${given}${after[1]}"
 }
 
-pub fn (c: mut Rules)->receiver_text(e: ast::ExprRef) String!BodyError {
+pub fn (c: mut Rules)->receiver_text(e: ast::ExprRef) String!tables::BodyError {
     let x: String = try c->text(e)
     match c.file.arena.expr(parser::strip_parens(e, c.file.arena)).kind {
         ast::ExprKind.Unary, ast::ExprKind.Binary, ast::ExprKind.Try => return "(${x})"
@@ -675,7 +677,7 @@ pub fn (c: mut Rules)->receiver_text(e: ast::ExprRef) String!BodyError {
     }
 }
 
-pub fn (c: mut Rules)->default_side(e: ast::ExprRef) String!BodyError {
+pub fn (c: mut Rules)->default_side(e: ast::ExprRef) String!tables::BodyError {
     let x: String = try c->text(e)
     match c.file.arena.expr(parser::strip_parens(e, c.file.arena)).kind {
         ast::ExprKind.Binary => return "(${x})"
@@ -683,7 +685,10 @@ pub fn (c: mut Rules)->default_side(e: ast::ExprRef) String!BodyError {
     }
 }
 
-pub fn (c: mut Rules)->guard_leave(subject: String, failure: RulesGuardLeave) String!BodyError {
+pub fn (c: mut Rules)->guard_leave(
+    subject: String,
+    failure: RulesGuardLeave,
+) String!tables::BodyError {
     if !c.input.scope.is_test_file {
         return try c->leave_word()
     }
@@ -718,7 +723,7 @@ pub fn (c: mut Rules)->guard_leave(subject: String, failure: RulesGuardLeave) St
     return "panic(\"${subject} ${reason}\")"
 }
 
-pub fn (c: mut Rules)->leave_word() String!BodyError {
+pub fn (c: mut Rules)->leave_word() String!tables::BodyError {
     if !c.input.fact_key.test_ || c.ctx.anon {
         let result: RulesResultType = try c->signature_result(RulesSignature.Current)
         if result.ret != null && c.ctx.iter_sig == null {
@@ -734,7 +739,7 @@ pub fn (c: mut Rules)->optional_use(
     so: String,
     after: [2]String,
     reads: bool,
-) !BodyError {
+) !tables::BodyError {
     if try c->not_narrowed(e, t) {
         return
     }
@@ -755,7 +760,7 @@ pub fn (c: mut Rules)->optional_use(
     )
 }
 
-pub fn (c: mut Rules)->result_use(e: ast::ExprRef, t: checked::Type) !BodyError {
+pub fn (c: mut Rules)->result_use(e: ast::ExprRef, t: checked::Type) !tables::BodyError {
     if try c->not_narrowed(e, t) {
         return
     }
@@ -783,7 +788,7 @@ pub fn (c: mut Rules)->result_use(e: ast::ExprRef, t: checked::Type) !BodyError 
     c->report(node.start, "result-value", own message, own fix)
 }
 
-pub fn (c: mut Rules)->result_guard(e: ast::ExprRef, t: checked::Type) String!BodyError {
+pub fn (c: mut Rules)->result_guard(e: ast::ExprRef, t: checked::Type) String!tables::BodyError {
     let x: String = try c->text(e)
     match c.file.arena.expr(e).kind {
         ast::ExprKind.Spawn => {
@@ -836,7 +841,7 @@ pub fn (c: mut Rules)->result_guard(e: ast::ExprRef, t: checked::Type) String!Bo
     return "bind it and test its error first, as in `let ${y} = ${x}`, then `if ${y}.error != null { ${leave} }`, after which `${y}` is the `${try c->type_text(t.union_value())}`"
 }
 
-pub fn (c: mut Rules)->place_around(e: ast::ExprRef) ?ast::ExprRef!BodyError {
+pub fn (c: mut Rules)->place_around(e: ast::ExprRef) ?ast::ExprRef!tables::BodyError {
     if try c.in_borrowed_place(e) {
         return c.ctx.borrowed_place
     }
@@ -873,7 +878,7 @@ pub fn (c: mut Rules)->no_error(
     object: ast::ExprRef,
     t: checked::Type,
     name: ast::Name,
-) !BodyError {
+) !tables::BodyError {
     let x: String = try c->text(object)
     if t.is_optional() && t.base().is_union() {
         return try c->optional_use(
@@ -934,16 +939,16 @@ pub fn (c: mut Rules)->no_error(
     )
 }
 
-pub fn (c: mut Rules)->arg_alone(a: ast::ExprRef) !BodyError {
+pub fn (c: mut Rules)->arg_alone(a: ast::ExprRef) !tables::BodyError {
     try c->arg_alone_type(a)
 }
 
-pub fn (c: mut Rules)->arg_alone_type(a: ast::ExprRef) checked::Type!BodyError {
+pub fn (c: mut Rules)->arg_alone_type(a: ast::ExprRef) checked::Type!tables::BodyError {
     let v: checked::ExprId = try c->arg_alone_value(a)
     return c.out.expr(v).type
 }
 
-pub fn (c: mut Rules)->arg_alone_value(a: ast::ExprRef) checked::ExprId!BodyError {
+pub fn (c: mut Rules)->arg_alone_value(a: ast::ExprRef) checked::ExprId!tables::BodyError {
     match c.file.arena.expr(parser::strip_parens(a, c.file.arena)).kind {
         ast::ExprKind.Anon => return c->err_expr()
         _ => {}
@@ -960,7 +965,7 @@ pub fn (c: mut Rules)->arg_alone_value(a: ast::ExprRef) checked::ExprId!BodyErro
     }
     let outer: bool = c.ctx.callback_ok
     c.ctx.callback_ok = true
-    let result: checked::ExprId!BodyError = c->arg_alone_scoped(v)
+    let result: checked::ExprId!tables::BodyError = c->arg_alone_scoped(v)
     c.ctx.borrowed_place = borrowed
     c.ctx.callback_ok = outer
     if result.error != null {
@@ -969,7 +974,7 @@ pub fn (c: mut Rules)->arg_alone_value(a: ast::ExprRef) checked::ExprId!BodyErro
     return result
 }
 
-fn (c: mut Rules)->arg_alone_scoped(v: ast::ExprRef) checked::ExprId!BodyError {
+fn (c: mut Rules)->arg_alone_scoped(v: ast::ExprRef) checked::ExprId!tables::BodyError {
     if try c.takes_type(v) {
         return try c->expr(v, checked::ERR)
     }
@@ -983,7 +988,7 @@ fn (c: mut Rules)->optional_call_told(
     name: ast::Name,
     args: ast::Run<ast::ExprRef>,
     arrow: bool,
-) !BodyError {
+) !tables::BodyError {
     let x: String = try c->text(object)
     let word: String = name.text(c.src).clone()
     if word == "unwrap" || word == "expect" {
@@ -1034,7 +1039,11 @@ fn (c: mut Rules)->optional_call_told(
     }
 }
 
-pub fn (c: mut Rules)->null_word(e: ast::ExprRef, name: String, want: ?checked::Type) !BodyError {
+pub fn (c: mut Rules)->null_word(
+    e: ast::ExprRef,
+    name: String,
+    want: ?checked::Type,
+) !tables::BodyError {
     let absent = "there is no `${name}`: the absent value of an optional is `null`"
     let unset: bool = name == "undefined" && c.starts_variable(e)
     let w: checked::Type = want ?? checked::ERR
@@ -1053,7 +1062,7 @@ pub fn (c: mut Rules)->null_word(e: ast::ExprRef, name: String, want: ?checked::
         return
     }
     if w.is_optional() {
-        try c->report_edit(node.start, "null-word", own absent, RulesEdit.of(node, "null"))
+        try c->report_edit(node.start, "null-word", own absent, tables::RulesEdit.of(node, "null"))
         return
     }
     let t: String = try c->type_text(w)
@@ -1068,7 +1077,12 @@ pub fn (c: mut Rules)->null_word(e: ast::ExprRef, name: String, want: ?checked::
         let message = "there is no `undefined`: a value is never left unset, and ${diag::an(t)} can't be `null`"
         let v: ?String = try c->start_value(w)
         if v != null {
-            try c->report_edit(node.start, "null-word", own message, RulesEdit.of(node, own v))
+            try c->report_edit(
+                node.start,
+                "null-word",
+                own message,
+                tables::RulesEdit.of(node, own v),
+            )
             return
         }
         c->report(node.start, "null-word", own message, "give a starting value${example}")
@@ -1095,7 +1109,7 @@ pub fn (c: Rules).starts_variable(e: ast::ExprRef) bool {
     }
 }
 
-pub fn (c: mut Rules)->value_of(t: checked::Type) ?String!BodyError {
+pub fn (c: mut Rules)->value_of(t: checked::Type) ?String!tables::BodyError {
     let i: ?u32 = t.named_index()
     if (
         i != null
@@ -1112,7 +1126,7 @@ pub fn (c: mut Rules)->value_of(t: checked::Type) ?String!BodyError {
     return v
 }
 
-pub fn (c: mut Rules)->start_value(t: checked::Type) ?String!BodyError {
+pub fn (c: mut Rules)->start_value(t: checked::Type) ?String!tables::BodyError {
     if host::stack_low() {
         let answer: RulesAnswer = try c->fresh_stack(RulesTurn.StartValue{ type: t })
         let text: ?checked::Text = answer.example
@@ -1163,9 +1177,9 @@ pub fn (c: mut Rules)->variant_called(
     at: u32,
     written: String,
     full: String,
-    r: RulesRecordKey,
+    r: tables::RulesRecordKey,
     args: ast::Run<ast::ExprRef>,
-) !BodyError {
+) !tables::BodyError {
     if c.record_fields(r).len() > 0 {
         let message = "`${written}` is a variant, not a function: its value is a literal that gives each field by name"
         let fix: RulesFix = try c->positional_literal(e, full, r, args)
@@ -1175,7 +1189,7 @@ pub fn (c: mut Rules)->variant_called(
     for i in 0..<args.len() {
         try c->arg_alone(c.file.arena.operands.get(args)[i])
     }
-    let edit = RulesEdit.of(c.file.arena.expr(e), full.clone())
+    let edit = tables::RulesEdit.of(c.file.arena.expr(e), full.clone())
     try c->report_edit(
         at,
         "variant-call",
@@ -1187,9 +1201,9 @@ pub fn (c: mut Rules)->variant_called(
 pub fn (c: mut Rules)->positional_literal(
     e: ast::ExprRef,
     name: String,
-    r: RulesRecordKey,
+    r: tables::RulesRecordKey,
     args: ast::Run<ast::ExprRef>,
-) RulesFix!BodyError {
+) RulesFix!tables::BodyError {
     let n: usize = c.record_fields(r).len()
     var values = List<ast::ExprRef>.new()
     var named = false
@@ -1205,7 +1219,7 @@ pub fn (c: mut Rules)->positional_literal(
     }
     let arm: ?u32 = r.variant
     if arm != null {
-        let variants: ?List<Variant> = c.input.types.variants(r.index)
+        let variants: ?List<tables::Variant> = c.input.types.variants(r.index)
         if variants == null {
             panic("variant of a non-enum")
         }
@@ -1216,7 +1230,7 @@ pub fn (c: mut Rules)->positional_literal(
                 texts->push(c.source(a))
             }
             let text: String = write_fields(name, c.record_fields(r), texts)
-            return try c->fix_of(RulesEdit.of(c.file.arena.expr(e), own text))
+            return try c->fix_of(tables::RulesEdit.of(c.file.arena.expr(e), own text))
         }
     }
     var fits = List<bool>.new()
@@ -1285,10 +1299,10 @@ pub fn (c: mut Rules)->ordered_fix(
     values: []ast::ExprRef,
     taken: []?usize,
     why: String,
-) RulesFix!BodyError {
+) RulesFix!tables::BodyError {
     let order: RulesOrder = try c->order_of(values, taken)
     if order.order_kept() {
-        return try c->fix_of(RulesEdit.of(c.file.arena.expr(e), text.clone()))
+        return try c->fix_of(tables::RulesEdit.of(c.file.arena.expr(e), text.clone()))
     }
     let clash: ?RulesClash = c.order_clash(order)
     if clash != null {
@@ -1321,7 +1335,10 @@ pub fn (c: mut Rules)->ordered_fix(
     }
 }
 
-pub fn (c: mut Rules)->order_of(values: []ast::ExprRef, taken: []?usize) RulesOrder!BodyError {
+pub fn (c: mut Rules)->order_of(
+    values: []ast::ExprRef,
+    taken: []?usize,
+) RulesOrder!tables::BodyError {
     var order = RulesOrder{ .. }
     for value in values {
         var walk = RulesUseWalk{ .. }
@@ -1560,7 +1577,7 @@ fn (c: Rules).reads_only(a: ast::ExprRef) bool {
     }
 }
 
-pub fn (c: Rules).fixed_value(a: ast::ExprRef) bool!BodyError {
+pub fn (c: Rules).fixed_value(a: ast::ExprRef) bool!tables::BodyError {
     let x: ast::ExprRef = parser::strip_parens(a, c.file.arena)
     if try c.takes_type(x) {
         return true
@@ -1575,7 +1592,7 @@ pub fn (c: mut Rules)->fits_field(
     a: ast::ExprRef,
     v: checked::ExprId,
     t: checked::Type,
-) bool!BodyError {
+) bool!tables::BodyError {
     if t == checked::ERR || try c->types_is_open(t) {
         return true
     }

@@ -1,12 +1,14 @@
 //! A failed lookup has many possible causes, each with its own words and
 //! edit. The rules that choose one read declarations and spellings, and need
 //! only the types of the arguments from the walk, which lends them here.
+
 import std::math
 import std::mem
 import kova_compiler::ast
 import kova_compiler::checked
 import kova_compiler::diag
 import kova_compiler::parser
+import kova_compiler::tables
 
 // What the walk knows of an argument. Without a type, only a rule that does
 // not ask for one applies.
@@ -22,7 +24,7 @@ struct LentValue {
 }
 
 // The expressions that a rule may ask about, each checked already.
-fn (c: mut Rules)->lent_value(e: ast::ExprRef) checked::ExprId!BodyError {
+fn (c: mut Rules)->lent_value(e: ast::ExprRef) checked::ExprId!tables::BodyError {
     let v: ?LentValue = c.lent_at(e)
     if v == null || v.argument {
         c.lent_read = true
@@ -31,16 +33,16 @@ fn (c: mut Rules)->lent_value(e: ast::ExprRef) checked::ExprId!BodyError {
         match c.file.arena.expr(e).kind {
             // Zig's `.{…}` has no type: its items are lent one by one.
             ast::ExprKind.Tuple => return c->err_expr()
-            _ => return BodyError.OutsideSlice
+            _ => return tables::BodyError.OutsideSlice
         }
     }
     let t: ?checked::Type = v.type
     if t == null {
-        return BodyError.OutsideSlice
+        return tables::BodyError.OutsideSlice
     }
     let slot: ?u32 = v.call
     if slot != null {
-        let row: SignatureRow!RowError = c.input.sig_at(slot)
+        let row: tables::SignatureRow!tables::RowError = c.input.sig_at(slot)
         if row.error == null && row.callee.place != checked::ResultPlace.None {
             let text: String = c.source(e)
             let place = RulesPath{ text: c.out->intern(text), .. }
@@ -101,7 +103,7 @@ fn (s: Walk).advice_state(
     a: ast::Arena,
     values: own List<LentValue>,
 ) ?Rules {
-    let unit: Unit = b.units[usize(b.source_file())]
+    let unit: tables::Unit = b.units[usize(b.source_file())]
     let decl: ?usize = b.body_decl(unit.file.decls)
     if decl == null {
         return null
@@ -118,7 +120,7 @@ fn (s: Walk).advice_state(
         },
         decl: decl,
         file_name: name,
-        input: BodyInput.new(TypeStore.new(null)),
+        input: BodyInput.new(tables::TypeStore.new(null)),
         out: own bodies,
         diags: diag::DiagnosticList{ .. },
         warnings: diag::DiagnosticList{ .. },
@@ -192,15 +194,15 @@ fn (c: mut Rules)->lend_locals(s: Walk) {
         if local.lock_data {
             continue
         }
-        let param: ?ParamMode
+        let param: ?tables::ParamMode
         if i >= s.parameters {
             param = null
         } else if local.owned {
-            param = ParamMode.Own
+            param = tables::ParamMode.Own
         } else if local.writable {
-            param = ParamMode.Mut
+            param = tables::ParamMode.Mut
         } else {
-            param = ParamMode.Borrow
+            param = tables::ParamMode.Borrow
         }
         let row: checked::Local = s.out.local_row(
             checked::LocalId{ index: s.local_base + local.index },
@@ -357,7 +359,7 @@ fn (s: mut Walk)->explain(
     name: String,
     values: own List<LentValue>,
     given: usize,
-    ask: fn(mut Rules) !BodyError,
+    ask: fn(mut Rules) !tables::BodyError,
 ) bool {
     let state: ?Rules = s.advice_state(b, src, a, own values)
     if state == null {
@@ -367,14 +369,14 @@ fn (s: mut Walk)->explain(
     if !lent->lend_past(s, b.span, name, at) {
         return false
     }
-    lent.input = mem::replace(mut b, BodyInput.new(TypeStore.new(null)))
+    lent.input = mem::replace(mut b, BodyInput.new(tables::TypeStore.new(null)))
     lent->lend_locals(s)
     lent.ctx.lacks = s.lacks
     if s.c_marked {
         // A fix that calls C asks for a mark only where there is none.
         lent.ctx.test_c_mark = ast::CcallMark.ThreadBound
     }
-    var asked: !BodyError = ask(mut lent)
+    var asked: !tables::BodyError = ask(mut lent)
     if asked.error == null && lent.rows.taken_over.len() != 0 {
         // The rule offers to take a list over, for it knows no later line.
         for j in 0..<lent.rows.taken_over.len() {
@@ -439,7 +441,7 @@ fn (s: mut Walk)->advise(
     object: ?LentValue,
     args: []ast::ExprRef,
     reason: usize,
-    ask: fn(mut Rules) !BodyError,
+    ask: fn(mut Rules) !tables::BodyError,
 ) checked::Type {
     // The value of a constant is no statement of a body, and its errors are
     // reported by its declaration.
@@ -570,7 +572,7 @@ fn (s: mut Walk)->left_unheld(b: BodyInput, src: diag::Source, a: ast::Arena, e:
     if s.child {
         return
     }
-    let line: u32 = stmt_start(a, s.drops.scopes[s.drops.scopes.len() - 1].statement)
+    let line: u32 = tables::stmt_start(a, s.drops.scopes[s.drops.scopes.len() - 1].statement)
     let from: u32 = a.expr(e).start
     var to: u32 = from
     let k: ast::ExprKind = a.expr(e).kind
@@ -635,7 +637,7 @@ fn named_object(a: ast::Arena, e: ast::ExprRef) bool {
 
 fn (b: BodyInput).source_file() u32 {
     match b.source_ref {
-        SourceRef.File => return b.source_ref.index
+        tables::SourceRef.File => return b.source_ref.index
         _ => panic("a checked body is in a package file")
     }
 }
@@ -732,7 +734,7 @@ fn (s: mut Walk)->unknown_local(
         null,
         given.args,
         14,
-        fn(c: mut Rules) !BodyError {
+        fn(c: mut Rules) !tables::BodyError {
             if writing {
                 c.ctx.borrowed_place = e
             }
@@ -763,9 +765,19 @@ fn (s: mut Walk)->unknown_call(
         hint = want
     }
     let given: PrintedArgs = PrintedArgs.of(a, args)
-    return s->advise(mut b, src, a, e, "", null, given.args, 26, fn(c: mut Rules) !BodyError {
-        try c->failed_call(e, hint)
-    })
+    return s->advise(
+        mut b,
+        src,
+        a,
+        e,
+        "",
+        null,
+        given.args,
+        26,
+        fn(c: mut Rules) !tables::BodyError {
+            try c->failed_call(e, hint)
+        },
+    )
 }
 
 // A module that isn't there or isn't imported, or a member it lacks.
@@ -777,9 +789,19 @@ fn (s: mut Walk)->unknown_path(
     args: []ast::ExprRef,
 ) checked::Type {
     let given: PrintedArgs = PrintedArgs.of(a, args)
-    return s->advise(mut b, src, a, e, "", null, given.args, 27, fn(c: mut Rules) !BodyError {
-        try c->failed_path(e)
-    })
+    return s->advise(
+        mut b,
+        src,
+        a,
+        e,
+        "",
+        null,
+        given.args,
+        27,
+        fn(c: mut Rules) !tables::BodyError {
+            try c->failed_path(e)
+        },
+    )
 }
 
 // Whether `k` is a name after `c::`, not called, that no function of `c.h` has.
@@ -807,7 +829,7 @@ fn (s: mut Walk)->unknown_c_name(
     args: []ast::ExprRef,
     reason: usize,
 ) checked::Type {
-    return s->advise(mut b, src, a, e, "", null, args, reason, fn(c: mut Rules) !BodyError {
+    return s->advise(mut b, src, a, e, "", null, args, reason, fn(c: mut Rules) !tables::BodyError {
         try c->failed_c_name(e)
     })
 }
@@ -829,9 +851,9 @@ fn (s: mut Walk)->no_pointer_form(
     if b.scope.bad_imports.len() != 0 {
         return s->stop(1803)
     }
-    return s->advise(mut b, src, a, e, "", null, args, 1802, fn(c: mut Rules) !BodyError {
+    return s->advise(mut b, src, a, e, "", null, args, 1802, fn(c: mut Rules) !tables::BodyError {
         if try c->form_of(e) != null {
-            return BodyError.OutsideSlice
+            return tables::BodyError.OutsideSlice
         }
     })
 }
@@ -844,7 +866,7 @@ fn (s: mut Walk)->valueless_pointer(
     e: ast::ExprRef,
     args: []ast::ExprRef,
 ) checked::Type {
-    return s->advise(mut b, src, a, e, "", null, args, 1802, fn(c: mut Rules) !BodyError {
+    return s->advise(mut b, src, a, e, "", null, args, 1802, fn(c: mut Rules) !tables::BodyError {
         let node: ast::Expr = c.file.arena.expr(e)
         match node.kind {
             ast::ExprKind.PathCall => {
@@ -855,7 +877,7 @@ fn (s: mut Walk)->valueless_pointer(
                     "call it on a line of its own",
                 )
             }
-            _ => return BodyError.OutsideSlice
+            _ => return tables::BodyError.OutsideSlice
         }
     })
 }
@@ -868,7 +890,7 @@ fn (s: mut Walk)->hidden_constant(
     e: ast::ExprRef,
     slot: u32,
 ) checked::Type {
-    return s->advise(mut b, src, a, e, "", null, [], 1110, fn(c: mut Rules) !BodyError {
+    return s->advise(mut b, src, a, e, "", null, [], 1110, fn(c: mut Rules) !tables::BodyError {
         try c->failed_constant(e, slot)
     })
 }
@@ -882,7 +904,7 @@ fn (s: mut Walk)->called_variant(
     id: u32,
     args: []ast::ExprRef,
 ) checked::Type {
-    return s->advise(mut b, src, a, e, "", null, args, 28, fn(c: mut Rules) !BodyError {
+    return s->advise(mut b, src, a, e, "", null, args, 28, fn(c: mut Rules) !tables::BodyError {
         try c->failed_variant(e, id)
     })
 }
@@ -916,7 +938,7 @@ fn (s: mut Walk)->wrong_count(
         null,
         a.operands.get(args),
         31,
-        fn(c: mut Rules) !BodyError {
+        fn(c: mut Rules) !tables::BodyError {
             try c->failed_count(e, slot, on_value, args)
         },
     )
@@ -955,7 +977,17 @@ fn (s: mut Walk)->misused(
         _ => return s->stop(reason)
     }
     let walked: bool = s.iteration.depth == s.depth && s.iteration.header != null
-    return s->advise(mut b, src, a, e, "", object, args, reason, fn(c: mut Rules) !BodyError {
-        try c->failed_use(e, slot, on_type, walked)
-    })
+    return s->advise(
+        mut b,
+        src,
+        a,
+        e,
+        "",
+        object,
+        args,
+        reason,
+        fn(c: mut Rules) !tables::BodyError {
+            try c->failed_use(e, slot, on_type, walked)
+        },
+    )
 }

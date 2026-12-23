@@ -1,0 +1,387 @@
+import kova_compiler::ast
+import kova_compiler::diag
+import kova_compiler::package
+
+// The module only std's own source imports, what it holds and what to use instead.
+pub struct StdOnly {
+    pub path: String,
+    pub holds: String,
+    pub verb: String,
+    pub instead: String,
+}
+
+// The module only std imports whose path is `path`, null for any other.
+pub fn std_only_of(path: String) ?StdOnly {
+    match path {
+        "std::os" => {
+            return StdOnly{
+                path: "std::os",
+                holds: "the calls to the OS that `std` makes",
+                verb: "makes",
+                instead: "I/O is a function of a module that takes `io`, as `stdout::print(text, io)`",
+            }
+        }
+        "std::vectors" => {
+            return StdOnly{
+                path: "std::vectors",
+                holds: "the functions of the vector and mask types",
+                verb: "attaches",
+                instead: "a vector's functions are called on it or its type, as `v.sum()` and `f32x8.load(xs)`, with no import",
+            }
+        }
+        "std::der" => {
+            return StdOnly{
+                path: "std::der",
+                holds: "the DER reader that `std::x509` and `std::crypto` share",
+                verb: "calls",
+                instead: "a certificate is read through `x509::Certificate.parse(bytes)`, an ECDSA signature through `key.verify(crypto::SignatureAlgorithm.EcdsaSha256Der, message, signature)`",
+            }
+        }
+        "std::radix" => {
+            return StdOnly{
+                path: "std::radix",
+                holds: "the shared machinery of `std::base32`, `std::base64` and `std::base64url`",
+                verb: "calls",
+                instead: "import the encoding by name, as `import std::base64`, then call `base64::encode(bytes)` or `base64::decode(text)`",
+            }
+        }
+        "std::password_kdf" => {
+            return StdOnly{
+                path: "std::password_kdf",
+                holds: "the Argon2id backend for `std::crypto`",
+                verb: "calls",
+                instead: "import `std::crypto` and call `crypto::hash_password(pw, io)`, `crypto::verify_password(pw, stored)` or `crypto::password_needs_rehash(stored)`",
+            }
+        }
+        _ => return null
+    }
+}
+
+// The last name of module path `p`: `testing` of `std::testing`.
+pub fn last_name(p: String) String in p {
+    let k: ?usize = p.last_index_of("::")
+    if k != null {
+        return p[(k + 2)..]
+    }
+    return p
+}
+
+// The key of `name` declared with `prefix`: `name` itself in the root module, else
+// `prefix::name`, as `std::testing::expect`.
+pub fn key_of(prefix: String, name: String) String {
+    if prefix.len() == 0 {
+        return name.clone()
+    }
+    return "${prefix}::${name}"
+}
+
+// How many of their last names paths `a` and `b` share: 2 of `shop::old::http` and
+// `old::http`, 1 of `shop::net::http` and `old::http`.
+fn shared_names(a: String, b: String) usize {
+    var x: String = a.clone()
+    var y: String = b.clone()
+    var n: usize = 0
+    for {
+        let lx: String = last_name(x).clone()
+        let ly: String = last_name(y).clone()
+        if lx != ly {
+            return n
+        }
+        n += 1
+        if lx.len() == x.len() || ly.len() == y.len() {
+            return n
+        }
+        x = x[..<(x.len() - lx.len() - 2)].clone()
+        y = y[..<(y.len() - ly.len() - 2)].clone()
+    }
+}
+
+// Whether file `name` is a test file, as `scan.test.kova`.
+pub fn is_test_file(name: String) bool {
+    let k: ?usize = name.last_index_of("/")
+    if k != null {
+        return name[(k + 1)..].contains(".test.")
+    }
+    return name.contains(".test.")
+}
+
+// Whether the files `a` and `b` are in one module, which sees all that either declares.
+pub fn same_module(a: diag::Source, b: diag::Source) bool {
+    return a.in_std == b.in_std && a.module == b.module
+}
+
+// A type row keeps its declaration unit even when the reader has only its
+// own file scope. Keep the file names together, not a source copy per row.
+pub struct UnitOrigin {
+    pub module: ?u32,
+    pub start: usize,
+    pub end: usize,
+}
+
+pub struct Modules {
+    pub origins: List<UnitOrigin> = List<UnitOrigin>.new(),
+    pub file_names: String = "",
+    // The path an `import` writes, as `std::testing`.
+    pub paths: List<String> = List<String>.new(),
+    // What each module's names are known by in the table, before `::`: its path, but
+    // empty for the package's root module.
+    pub prefixes: List<String> = List<String>.new(),
+    // The package row of each module: null in std and with no manifest.
+    pub packages: List<?u32> = List<?u32>.new(),
+    // The first module of the package being built; its dependencies' follow.
+    pub user: u32 = 0,
+    pub by_path: Map<String, u32> = Map<String, u32>.new(),
+    pub by_names: Map<String, u32> = Map<String, u32>.new(),
+    // The declarations that failed to parse, each by its key (`key_of`).
+    pub erred: Set<String> = Set<String>.new(),
+}
+
+pub const ROOT_MODULE: u32 = 0
+
+pub fn (m: mut Modules)->append(path: String, prefix: String, owner: ?u32) {
+    m.paths->push(path.clone())
+    m.prefixes->push(prefix.clone())
+    m.packages->push(owner)
+}
+
+// The modules of `std_modules`, each module of std's source whether `units` holds its
+// files or not, then those of `units`.
+pub fn Modules.of(std_modules: []String, units: []Unit) Modules {
+    var m = Modules{ .. }
+    m->append("std", "std", null)
+    m->append("std::ptr", "std::ptr", null)
+    for p in std_modules {
+        if p != "std" && p != "std::ptr" {
+            m->append(p, p, null)
+        }
+    }
+    for in_std in [true, false] {
+        if !in_std {
+            m.user = u32(m.paths.len())
+        }
+        for u in units {
+            if u.src.in_std != in_std || u.src.module.len() == 0 {
+                continue
+            }
+            var known = false
+            for p in m.paths {
+                if p == u.src.module {
+                    known = true
+                    break
+                }
+            }
+            if !known {
+                m->append(u.src.module, u.src.prefix(), u.src.package)
+            }
+        }
+    }
+    for i, p in m.paths {
+        m.by_path->put(p.clone(), u32(i))
+        var names: String = p.clone()
+        for {
+            if m.by_names.get(names) == null {
+                m.by_names->put(names.clone(), u32(i))
+            }
+            let k: ?usize = names.index_of("::")
+            if k == null {
+                break
+            }
+            names = names[(k + 2)..].clone()
+        }
+    }
+    for u in units {
+        let start: usize = m.file_names.len()
+        m.file_names->append(u.src.name)
+        m.origins->push(
+            UnitOrigin{ module: m.of_file(u.src), start: start, end: m.file_names.len() },
+        )
+        for name in u.file.erred {
+            m.erred->add(key_of(u.src.prefix(), name.text(u.src)))
+        }
+    }
+    return m
+}
+
+// Whether module `m`'s declaration `name` failed to parse.
+pub fn (m: Modules).erred_in(k: u32, name: String) bool {
+    return m.erred.contains(key_of(m.prefixes[usize(k)], name))
+}
+
+// The module whose path is `p`, else the first whose path ends in `p`'s names.
+pub fn (m: Modules).find(p: String) ?u32 {
+    let exact: ?u32 = m.by_path.get(p)
+    if exact != null {
+        return exact
+    }
+    return m.by_names.get(p)
+}
+
+pub fn (m: Modules).path(i: u32) String in m {
+    return m.paths[usize(i)]
+}
+
+// The name a call writes before `::`, as `testing`.
+pub fn (m: Modules).last(i: u32) String in m {
+    return last_name(m.paths[usize(i)])
+}
+
+// Whether module `i` is one only std's own source imports.
+pub fn (m: Modules).std_only(i: u32) bool {
+    return std_only_of(m.paths[usize(i)]) != null
+}
+
+// Whether a file outside std may import module `i`: not a std-only module, nor a
+// dependency's module that it doesn't make public, nor a program's.
+pub fn (m: Modules).importable(i: u32, rows: package::Packages) bool {
+    let path: String = m.paths[usize(i)]
+    if path.starts_with("cmd/") || m.std_only(i) {
+        return false
+    }
+    let pkg: ?package::Package = rows.get(m.packages[usize(i)])
+    return pkg == null || !pkg.dep || pkg.exports(path)
+}
+
+// The module of `src`, null for the one module of a directory with no manifest.
+pub fn (m: Modules).of_file(src: diag::Source) ?u32 {
+    return m.of_module(src.module, src.in_std)
+}
+
+// The module of a file of module `path`, of `std` or of the package.
+pub fn (m: Modules).of_module(path: String, in_std: bool) ?u32 {
+    var from: usize = usize(m.user)
+    var to: usize = m.paths.len()
+    if in_std {
+        from = 0
+        to = usize(m.user)
+    }
+    for k in from..<to {
+        if m.paths[k] == path {
+            return u32(k)
+        }
+    }
+    return null
+}
+
+// Whether another module a file may import has module `i`'s last name.
+fn (m: Modules).shares_last(i: u32, rows: package::Packages) bool {
+    for j, p in m.paths {
+        if u32(j) != i && m.importable(u32(j), rows) && last_name(p) == m.last(i) {
+            return true
+        }
+    }
+    return false
+}
+
+// The fix of an import of `p`, which names no module: the modules a file may import whose
+// paths end in the most of `p`'s names, its last at least, each as an import with the
+// `alias` written. Null where no module's last name is `p`'s.
+pub fn (m: Modules).import_fix(p: String, alias: ?String, rows: package::Packages) ?String {
+    var best: usize = 1
+    var found = List<String>.new()
+    for i, x in m.paths {
+        if !m.importable(u32(i), rows) {
+            continue
+        }
+        let n: usize = shared_names(x, p)
+        if n < best {
+            continue
+        }
+        if n > best {
+            found->clear()
+        }
+        best = n
+        found->push(x.clone())
+    }
+    if found.len() == 0 {
+        return null
+    }
+    found->sort()
+    var out: String = "write "
+    for i, x in found {
+        if i == 0 {} else if i + 1 == found.len() {
+            out->append(" or ")
+        } else {
+            out->append(", ")
+        }
+        out->append("`import ${x}")
+        if alias != null {
+            out->append(" as ${alias}")
+        }
+        out->append("`")
+    }
+    return out
+}
+
+// The modules a file may import nearest `name` by spelling, by their last names, among
+// those that start with its first letter.
+pub fn (m: Modules).near(name: String, rows: package::Packages) ?String {
+    var found = Nearest.of(last_name(name))
+    if found.name.len() == 0 {
+        return null
+    }
+    for i, p in m.paths {
+        let n: String = last_name(p)
+        if (
+            n.len() > 0
+            && lower_byte(n[0]) == lower_byte(found.name[0])
+            && m.importable(u32(i), rows)
+        ) {
+            found->add(n, p)
+        }
+    }
+    return found.fix()
+}
+
+// An import whose uses the check still reads, or that a later rule reports again.
+pub struct RejectedImport {
+    pub name: String,
+    // The import diagnostic explains how to repair its qualified uses.
+    pub handles_uses: bool = false,
+}
+
+// What a body check knows of its file's imports. It doesn't change once the
+// imports are checked.
+pub struct FileScope {
+    // The diagnostic source slot of this scope, not the use being checked.
+    pub source_index: ?usize = null,
+    pub is_test_file: bool,
+    // Dotted type repairs, in parser order, for the written-type reader.
+    pub dotted_repairs: List<ast::Qualified> = List<ast::Qualified>.new(),
+    // Names bound by imports that were rejected. Their calls are not reported again.
+    pub bad_imports: List<RejectedImport> = List<RejectedImport>.new(),
+    // Imports with an alias that no other import's last name calls for, by their
+    // position in the file's imports: an unused one gets the error an unused import has.
+    pub lone_aliases: List<u32> = List<u32>.new(),
+    // Where each module is first imported, if it is, by index in `Modules`.
+    pub imports: List<?u32> = List<?u32>.new(),
+    // The name each module imported goes by in the file: its last name, or its alias.
+    pub binds: List<?String> = List<?String>.new(),
+    // Source scopes also keep the bound module IDs in import order. Decoded
+    // scopes and standalone readers can use the full module table instead.
+    pub bound_modules: ?List<u32> = null,
+    // The package's C header, by its row, which `import c` binds.
+    pub c: ?u32 = null,
+    pub exported_module: bool = false,
+    // Where `import c` is, when it binds `c`.
+    pub c_import: ?u32 = null,
+    // Where the file's last import is, any import: a fix's import goes after it.
+    pub last_import: ?u32 = null,
+}
+
+// Record each binding once. Written imports arrive in source order, and
+// generated bindings use a fresh spelling so they cannot hide an earlier one.
+pub fn (f: mut FileScope)->bind_module(m: u32, at: u32, name: String) {
+    f.imports[usize(m)] = at
+    f.binds[usize(m)] = name.clone()
+    if f.bound_modules != null {
+        f.bound_modules->push(m)
+    }
+}
+
+pub fn (f: FileScope).imported(m: u32) bool {
+    return f.imports[usize(m)] != null
+}
+
+pub fn is_name_byte(c: u8) bool {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'
+}

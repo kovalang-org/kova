@@ -1,48 +1,19 @@
-// Interface declarations and the obligations they put on a record's methods.
-
 import std
 import std::mem
 import kova_compiler::ast
 import kova_compiler::checked
 import kova_compiler::diag
-import kova_compiler::std_assets
+import kova_compiler::tables
 
-struct CheckedInterfaces {
-    members: Map<u32, List<InterfaceMember>> = Map<u32, List<InterfaceMember>>.new(),
-    wires: List<Wire> = List<Wire>.new(),
-    gap: ?CheckGap = null,
-    fixed_by: Map<u32, String> = Map<u32, String>.new(),
-    // The body-less slots of the package's interfaces, in slot order.
-    slots: List<InterfaceSlot> = List<InterfaceSlot>.new(),
-}
-
-// A slot of an interface's table, or a function it requires of the type
-// itself, with the declaration its signature is from: `unit` and
-// `name_start`, or null for the `format` of `std::Format`.
-struct InterfaceSlot {
-    callee: Callee,
-    unit: ?u32,
-    name_start: u32,
-    wire_owner: ?checked::Type = null,
-}
-
-struct InterfaceMember {
-    ret_at: ?u32 = null,
-    reader_read: bool = false,
-    slot: u32 = 0,
-    decl: ast::Fn,
-    sig: PublishedSignature,
-    // The unit that declares it: an inherited member's is its interface's.
-    unit: u32,
-}
+// Interface declarations and the obligations they put on a record's methods.
 
 // Index the admitted, written methods, not the function's short name alone.
 // Body-less interface members are collected separately and cannot satisfy one
 // another. The job gives the method's source even in another file of the module.
-fn interface_method_index(jobs: []PackageJob, units: []Unit) Map<String, usize> {
+fn interface_method_index(jobs: []PackageJob, units: []tables::Unit) Map<String, usize> {
     var out = Map<String, usize>.new()
     for j, job in jobs {
-        let c: ?Callee = job.callee
+        let c: ?tables::Callee = job.callee
         if c == null || c.owner == null {
             continue
         }
@@ -67,7 +38,11 @@ fn interface_method_index(jobs: []PackageJob, units: []Unit) Map<String, usize> 
     return out
 }
 
-fn method_for_mark(methods: Map<String, usize>, owner: u32, want: PublishedSignature) ?usize {
+fn method_for_mark(
+    methods: Map<String, usize>,
+    owner: u32,
+    want: tables::PublishedSignature,
+) ?usize {
     if want.on_value && want.params.len() > 0 && want.params[0].writable {
         let twin: ?usize = methods.get("${owner}->${want.short}")
         if twin != null {
@@ -77,100 +52,22 @@ fn method_for_mark(methods: Map<String, usize>, owner: u32, want: PublishedSigna
     return methods.get("${owner}:${want.short}")
 }
 
-// The frozen interface carries the written headers in dispatch and static
-// order. Their names refer to spellings owned by this one source.
-struct InstalledMember {
-    callee: Callee,
-    start: u32,
-    header: ast::FnHeader,
-}
-
-struct InstalledMembers {
-    src: diag::Source,
-    slots: List<InstalledMember> = List<InstalledMember>.new(),
-}
-
-fn (library: Prefix).conformance_slots(iface: u32, object: ?ObjectRef) InstalledMembers!RowError {
-    if object == null {
-        return RowError.Malformed
-    }
-    if library.from_source() {
-        let members: ?InstalledMembers = library.live[0].interfaces.get(iface)
-        if members == null {
-            return RowError.Malformed
-        }
-        return members.clone()
-    }
-    let objects: []u8 = library.section(std_assets::PrefixSection.Objects)
-    let row: []u8 = try object_at(objects, [], object.id, row_kind("checker.tables.Iface"))
-    var out = InstalledMembers{ src: diag::Source.init("", ""), .. }
-    var c = In{ form: RefForm.Image, .. }
-    try c->word(row)  // declaration start
-    try c->flag(row)  // public
-    try c->name(row)
-    try c->paths(row)
-    for _ in 0..<try c->count(row) {
-        try c->frozen_iface_fn(row, mut out.src)
-    }
-    try c->word(row)  // end
-    try c->skip_frozen_iface_slots(row, mut out.src)  // own
-    for _ in 0..<2 {  // parents and ancestors
-        for _ in 0..<try c->count(row) {
-            try c->word(row)
-        }
-    }
-    for _ in 0..<2 {  // dispatch, then statics
-        for _ in 0..<try c->count(row) {
-            let id: u32 = try c->word(row)
-            let header: ast::FnHeader = try c->frozen_iface_fn(row, mut out.src)
-            if try c->flag(row) {  // automatic format
-                continue
-            }
-            let sig: SignatureRow = try library.signature_row(id)
-            out.slots->push(
-                InstalledMember{
-                    callee: own sig.callee,
-                    start: sig.name_start,
-                    header: own header,
-                },
-            )
-        }
-    }
-    try c->flag(row)  // every
-    try c->flag(row)  // errors
-    try c->flag(row)  // threads
-    if c.at != row.len() {
-        return RowError.Malformed
-    }
-    return out
-}
-
-struct InterfaceMarks {
-    must_use: Set<u32> = Set<u32>.new(),
-    reader_read: Set<u32> = Set<u32>.new(),
-}
-
-fn (c: mut Callee)->inherit_marks(marks: InterfaceMarks) {
-    c.must_use = c.must_use || marks.must_use.contains(c.slot)
-    c.reader_read = c.reader_read || marks.reader_read.contains(c.slot)
-}
-
 fn check_package_interfaces(
-    units: []Unit,
+    units: []tables::Unit,
     first_slot: u32,
     declared: mut Declared,
-    types: mut TypeStore,
+    types: mut tables::TypeStore,
     signatures: mut PackageSignatures,
     diags: mut diag::DiagnosticList,
     inventory: mut CheckInventory,
-) CheckedInterfaces!RowError {
-    var out = CheckedInterfaces{ .. }
+) tables::CheckedInterfaces!tables::RowError {
+    var out = tables::CheckedInterfaces{ .. }
     let first: u32 = types.frozen_len()
-    let at: List<DeclAt> = declared_at(units)
-    var members = Map<u32, List<InterfaceMember>>.new()
+    let at: List<tables::DeclAt> = declared_at(units)
+    var members = Map<u32, List<tables::InterfaceMember>>.new()
     // A replacement library need not supply the usual automatic slot.
     // When building it, look at Format's own members, not just the type name.
-    var inherit_format: bool = !types.producing
+    var inherit_format: bool = !types.is_producing()
     if types.installed() != null {
         inherit_format = try types.std_decl("std::Format") != null
     }
@@ -181,14 +78,14 @@ fn check_package_interfaces(
         }
     }
     for j, a in at {
-        let u: Unit = units[a.unit]
+        let u: tables::Unit = units[a.unit]
         let d: ast::Decl = u.file.decls[a.index]
         match d {
             ast::Decl.Interface => {
                 let owner: u32 = first + u32(j)
                 let before: usize = diags.items.len()
-                var list = List<InterfaceMember>.new()
-                let gap: ?CheckGap = try interface_members(
+                var list = List<tables::InterfaceMember>.new()
+                let gap: ?tables::CheckGap = try interface_members(
                     units,
                     u.src,
                     u32(a.unit),
@@ -215,14 +112,15 @@ fn check_package_interfaces(
                         ) {
                             inherit_format = true
                         }
-                        let callee: Callee = member.dispatch(
+                        let callee: tables::Callee = member.dispatch(
                             next_slot,
                             owner,
                             d.value.public,
                             u32(a.unit),
                             u.src,
                         )
-                        out->add_slot(
+                        add_interface_slot(
+                            mut out,
                             mut signatures,
                             own callee,
                             member.unit,
@@ -238,7 +136,7 @@ fn check_package_interfaces(
     }
     // Inherited members are called on a value of the interface that
     // inherits them, so each has its slot there too.
-    var full: Map<u32, List<InterfaceMember>> = inherit_members(
+    var full: Map<u32, List<tables::InterfaceMember>> = inherit_members(
         units,
         first,
         at,
@@ -251,41 +149,52 @@ fn check_package_interfaces(
     // the implementor has to write.
     for j, a in at {
         let k: u32 = first + u32(j)
-        let mine: ?List<InterfaceMember> = members.get(k)
+        let mine: ?List<tables::InterfaceMember> = members.get(k)
         if mine == null {
             continue
         }
         if full.contains(k) {
-            let all: mut List<InterfaceMember> = mut full->at(k)
+            let all: mut List<tables::InterfaceMember> = mut full->at(k)
             for member in mut all[mine.len()..] {
                 member.slot = next_slot
-                let callee: Callee = member.dispatch(
+                let callee: tables::Callee = member.dispatch(
                     next_slot,
                     k,
                     types.row(k).public,
                     member.unit,
                     units[usize(member.unit)].src,
                 )
-                out->add_slot(mut signatures, own callee, member.unit, member.decl.name.start)
+                add_interface_slot(
+                    mut out,
+                    mut signatures,
+                    own callee,
+                    member.unit,
+                    member.decl.name.start,
+                )
                 next_slot += 1
             }
         }
         if !inherit_format {
             continue
         }
-        let all: ?List<InterfaceMember> = full.get(k)
-        let format: Callee = default_format_slot(next_slot, k, u32(a.unit), units[a.unit].src)
+        let all: ?List<tables::InterfaceMember> = full.get(k)
+        let format: tables::Callee = default_format_slot(
+            next_slot,
+            k,
+            u32(a.unit),
+            units[a.unit].src,
+        )
         if (
             all != null
             && has_format_slot(all, mine.len(), format, types.row(k), units[a.unit].src, mut diags)
         ) {
             continue
         }
-        out->add_slot(mut signatures, own format, null, 0)
+        add_interface_slot(mut out, mut signatures, own format, null, 0)
         next_slot += 1
     }
     let before_constraints: usize = out.slots.len()
-    let constraints: ?CheckGap = try constraint_sigs(
+    let constraints: ?tables::CheckGap = try constraint_sigs(
         units,
         mut types,
         full,
@@ -299,13 +208,13 @@ fn check_package_interfaces(
         return out
     }
     let wire_slot: u32 = next_slot + u32(out.slots.len() - before_constraints)
-    let whole: []Unit
+    let whole: []tables::Unit
     if declared.arguments.len() != 0 {
         whole = declared.arguments[0].input.units[0..]
     } else {
         whole = units
     }
-    let wire: ?CheckGap = try validate_wire(
+    let wire: ?tables::CheckGap = try validate_wire(
         whole,
         first,
         at,
@@ -320,8 +229,8 @@ fn check_package_interfaces(
         out.gap = wire.clone()
         return out
     }
-    var marks = InterfaceMarks{ .. }
-    var result: CheckedInterfaces = try package_conformance(
+    var marks = tables::InterfaceMarks{ .. }
+    var result: tables::CheckedInterfaces = try package_conformance(
         units,
         first,
         at,
@@ -338,7 +247,7 @@ fn check_package_interfaces(
     try types.prefix_status()
     if declared.arguments.len() != 0 && declared.arguments[0].refused != "" {
         let c: Rules = declared.arguments[0]
-        let gap: CheckGap = unhandled(c.refused.clone(), c.src, 0)
+        let gap: tables::CheckGap = unhandled(c.refused.clone(), c.src, 0)
         if inventory->stop(gap, "written type arguments and derived comparisons") {
             result.gap = own gap
             return result
@@ -346,7 +255,7 @@ fn check_package_interfaces(
     }
     if marks.must_use.len() != 0 || marks.reader_read.len() != 0 {
         for k in 0..<signatures.functions.jobs.len() {
-            var c: ?Callee = signatures.functions.jobs[k].callee.clone()
+            var c: ?tables::Callee = signatures.functions.jobs[k].callee.clone()
             if c != null {
                 c->inherit_marks(marks)
                 signatures.functions.jobs[k].callee = own c
@@ -363,47 +272,47 @@ fn check_package_interfaces(
 }
 
 // A gap at the declaration is reported before there is a `Rules` for a body.
-fn unhandled(name: own String, src: diag::Source, at: u32) CheckGap {
-    return CheckGap.of(src, at, own name)
+fn unhandled(name: own String, src: diag::Source, at: u32) tables::CheckGap {
+    return tables::CheckGap.of(src, at, own name)
 }
 
 fn package_conformance(
-    units: []Unit,
+    units: []tables::Unit,
     first: u32,
-    at: []DeclAt,
-    full: Map<u32, List<InterfaceMember>>,
+    at: []tables::DeclAt,
+    full: Map<u32, List<tables::InterfaceMember>>,
     declared: mut Declared,
-    types: mut TypeStore,
+    types: mut tables::TypeStore,
     jobs: []PackageJob,
-    operators: []DeclaredOperator,
+    operators: []tables::DeclaredOperator,
     diags: mut diag::DiagnosticList,
     inventory: mut CheckInventory,
-    marks: mut InterfaceMarks,
-    initial: own CheckedInterfaces,
-) CheckedInterfaces!RowError {
-    var out: CheckedInterfaces = own initial
+    marks: mut tables::InterfaceMarks,
+    initial: own tables::CheckedInterfaces,
+) tables::CheckedInterfaces!tables::RowError {
+    var out: tables::CheckedInterfaces = own initial
     let methods: Map<String, usize> = interface_method_index(jobs, units)
     for j, a in at {
         let owner: u32 = first + u32(j)
-        let row: TypeRow = types.row(owner).clone()
+        let row: tables::TypeRow = types.row(owner).clone()
         let src: diag::Source = units[a.unit].src
         for n, k in row.implemented {
             // An interface's list is what it extends.
             if row.iface != null {
                 break
             }
-            let line: Path = row.implements_at[n]
-            let on = Target.Iface{ index: k }
+            let line: tables::Path = row.implements_at[n]
+            let on = tables::Target.Iface{ index: k }
             let iface: String = types.line_name(on, row)
-            var needed = List<LineNeed>.new()
+            var needed = List<tables::LineNeed>.new()
             var complete = true
-            let slots: ?List<InterfaceMember> = full.get(k)
+            let slots: ?List<tables::InterfaceMember> = full.get(k)
             let home: ?u32 = types.row(k).src.declaration_unit()
-            let library: ?Prefix = types.installed()
+            let library: ?tables::Prefix = types.installed()
             if k < first && library != null {
-                let wire: ?ObjectRef = row.wire
+                let wire: ?tables::ObjectRef = row.wire
                 if wire != null {
-                    let written: Wire = out.wires[usize(wire.id)]
+                    let written: tables::Wire = out.wires[usize(wire.id)]
                     if (
                         (iface == "serde::Serialize" && written.serialize)
                         || (iface == "serde::Deserialize" && written.deserialize)
@@ -411,14 +320,14 @@ fn package_conformance(
                         continue
                     }
                 }
-                let installed: InstalledMembers = try library.conformance_slots(
+                let installed: tables::InstalledMembers = try library.conformance_slots(
                     k,
                     types.row(k).iface,
                 )
                 for sig in installed.slots {
                     types->demand_signature_types(sig.callee.types)
                     try types.prefix_status()
-                    let want: PublishedSignature = sig.callee.conformance_shape()
+                    let want: tables::PublishedSignature = sig.callee.conformance_shape()
                     let found: ?usize = method_for_mark(methods, owner, want)
                     let job: ?PackageJob
                     if found == null {
@@ -459,7 +368,7 @@ fn package_conformance(
             }
             if slots == null || home == null {
                 // An omitted interface cannot be treated as empty.
-                let gap: CheckGap = unhandled("interfaces:interfaceSigs", src, line.start)
+                let gap: tables::CheckGap = unhandled("interfaces:interfaceSigs", src, line.start)
                 if inventory->stop(gap, "interface conformance and dependent checks") {
                     out.gap = gap.clone()
                     return out
@@ -505,7 +414,7 @@ fn package_conformance(
                 line_exact(src, types, row, on, needed, null, mut diags)
             }
         }
-        let gap: ?CheckGap = check_compiler_requirements(
+        let gap: ?tables::CheckGap = check_compiler_requirements(
             units,
             src,
             owner,
@@ -540,18 +449,21 @@ fn package_conformance(
             mut declared.arguments[0].deferred_args,
             null,
         )
-        let result: !BodyError = package_conformance_scoped(mut pending, mut declared.arguments[0])
+        let result: !tables::BodyError = package_conformance_scoped(
+            mut pending,
+            mut declared.arguments[0],
+        )
         mem::swap(mut declared.arguments[0].diags, mut diags)
         mem::swap(mut declared.arguments[0].input.types, mut types)
         if result.error != null {
             match result.error {
-                BodyError.PrefixDamage => types.bad_bucket = true
+                tables::BodyError.PrefixDamage => types->mark_damaged()
                 _ => {}
             }
             return out
         }
     }
-    let derived: ?CheckGap = derived_fields(units, first, at, types, mut diags)
+    let derived: ?tables::CheckGap = derived_fields(units, first, at, types, mut diags)
     if derived != null && inventory->stop(derived, "derived comparisons and dependent bodies") {
         out.gap = derived.clone()
         return out
@@ -559,11 +471,11 @@ fn package_conformance(
     if at.len() != 0 {
         let checker: mut Rules = mut declared.arguments[0]
         mem::swap(mut checker.input.types, mut types)
-        let result: !BodyError = checker->check_any_thread(units, first, at, mut diags)
+        let result: !tables::BodyError = checker->check_any_thread(units, first, at, mut diags)
         mem::swap(mut checker.input.types, mut types)
         if result.error != null {
             match result.error {
-                BodyError.PrefixDamage => return RowError.Malformed
+                tables::BodyError.PrefixDamage => return tables::RowError.Malformed
                 _ => out.gap = unhandled(checker.refused.clone(), checker.src, 0)
             }
         }
@@ -572,18 +484,18 @@ fn package_conformance(
 }
 
 fn constraint_sigs(
-    units: []Unit,
-    types: mut TypeStore,
-    members: Map<u32, List<InterfaceMember>>,
+    units: []tables::Unit,
+    types: mut tables::TypeStore,
+    members: Map<u32, List<tables::InterfaceMember>>,
     signatures: mut PackageSignatures,
-    out: mut CheckedInterfaces,
+    out: mut tables::CheckedInterfaces,
     next: u32,
     diags: mut diag::DiagnosticList,
-) ?CheckGap!RowError {
+) ?tables::CheckGap!tables::RowError {
     let start: usize = out.slots.len()
     for k in types.frozen_len()..<types.len() {
         let slot: u32 = next + u32(out.slots.len() - start)
-        let gap: ?CheckGap = try constraint_sigs_of(
+        let gap: ?tables::CheckGap = try constraint_sigs_of(
             units,
             k,
             mut types,
@@ -601,33 +513,33 @@ fn constraint_sigs(
 }
 
 struct ConstraintMember {
-    callee: Callee,
+    callee: tables::Callee,
     unit: ?u32,
     start: u32,
     header: ?String,
 }
 
 fn constraint_sigs_of(
-    units: []Unit,
+    units: []tables::Unit,
     k: u32,
-    types: mut TypeStore,
-    members: Map<u32, List<InterfaceMember>>,
+    types: mut tables::TypeStore,
+    members: Map<u32, List<tables::InterfaceMember>>,
     signatures: mut PackageSignatures,
-    out: mut CheckedInterfaces,
+    out: mut tables::CheckedInterfaces,
     first: u32,
     diags: mut diag::DiagnosticList,
-) ?CheckGap!RowError {
+) ?tables::CheckGap!tables::RowError {
     if !types.row(k).param || types.row(k).constraints.len() == 0 {
         return null
     }
-    let t: TypeRow = types.row(k).clone()
+    let t: tables::TypeRow = types.row(k).clone()
     let file: u32 = t.src.declaration_unit() ?? 0
     let src: diag::Source = units[usize(file)].src
     var from = Map<String, ConstraintMember>.new()
     for ci, c in t.constraints {
         var slots = List<ConstraintMember>.new()
-        let local: ?List<InterfaceMember> = members.get(c)
-        let library: ?Prefix = types.installed()
+        let local: ?List<tables::InterfaceMember> = members.get(c)
+        let library: ?tables::Prefix = types.installed()
         if local != null {
             for on_value in [true, false] {
                 for x in local {
@@ -646,7 +558,10 @@ fn constraint_sigs_of(
                 }
             }
         } else if c < types.frozen_len() && library != null {
-            let installed: InstalledMembers = try library.conformance_slots(c, types.row(c).iface)
+            let installed: tables::InstalledMembers = try library.conformance_slots(
+                c,
+                types.row(c).iface,
+            )
             for x in installed.slots {
                 slots->push(
                     ConstraintMember{
@@ -664,8 +579,8 @@ fn constraint_sigs_of(
             let name: String = x.callee.short
             let known: ?ConstraintMember = from.get(name)
             if known != null {
-                let a: PublishedSignature = known.callee.conformance_shape()
-                let b: PublishedSignature = x.callee.conformance_shape()
+                let a: tables::PublishedSignature = known.callee.conformance_shape()
+                let b: tables::PublishedSignature = x.callee.conformance_shape()
                 if (
                     u32(ci) >= t.inherited_constraints
                     && !a.same_shape(b, b.ret)
@@ -676,10 +591,10 @@ fn constraint_sigs_of(
                         return unhandled("interfaces:constraintSigsOf", src, t.name_start)
                     }
                     let left: String = types.line_name(
-                        Target.Iface{ index: known.callee.owner ?? c },
+                        tables::Target.Iface{ index: known.callee.owner ?? c },
                         t,
                     )
-                    let right: String = types.line_name(Target.Iface{ index: c }, t)
+                    let right: String = types.line_name(tables::Target.Iface{ index: c }, t)
                     diags->add(
                         src,
                         t.name_start,
@@ -690,7 +605,7 @@ fn constraint_sigs_of(
                 }
                 continue
             }
-            var sig: Callee = x.callee.clone()
+            var sig: tables::Callee = x.callee.clone()
             sig.slot = first + u32(from.len())
             from->put(name.clone(), x.clone())
             if sig.on_value {
@@ -699,43 +614,25 @@ fn constraint_sigs_of(
                 sig.types.ret = types->bind_self(sig.types.ret, checked::Type.of_named(k))
             }
             sig.owner = k
-            sig.kind = SignatureKind.Constraint
+            sig.kind = tables::SignatureKind.Constraint
             types->demand_signature_types(sig.types)
-            out->add_slot(mut signatures, own sig, x.unit, x.start)
+            add_interface_slot(mut out, mut signatures, own sig, x.unit, x.start)
         }
     }
     return null
 }
 
-fn (types: mut TypeStore)->bind_self(t: ?checked::Type, to: checked::Type) ?checked::Type {
-    if t == null {
-        return null
-    }
-    // Only Self and Self!E can name Self. Read its row from the result:
-    // the installed prefix's Self need not be a local type.
-    let result: checked::Type = types->demand_type(t)
-    var value: checked::Type = result.base()
-    if value.is_union() {
-        value = value.union_value()
-    }
-    let i: ?u32 = value.named_index()
-    if i != null && types.row(i).param && types.row(i).name == "Self" {
-        return types->subst(result, [value], [to])
-    }
-    return t
-}
-
 fn interface_members(
-    units: []Unit,
+    units: []tables::Unit,
     src: diag::Source,
     file: u32,
     owner: u32,
     it: ast::Interface,
     declared: mut Declared,
-    types: mut TypeStore,
+    types: mut tables::TypeStore,
     diags: mut diag::DiagnosticList,
-    out: mut List<InterfaceMember>,
-) ?CheckGap!RowError {
+    out: mut List<tables::InterfaceMember>,
+) ?tables::CheckGap!tables::RowError {
     let name: String = it.name.text(src)
     let self_type: checked::Type = checked::Type.of_named(owner)
     var seen = Map<String, u32>.new()
@@ -825,20 +722,20 @@ fn interface_members(
         if reader.gap != null {
             return reader.gap
         }
-        let sig: SignatureTypes = resolved.types
+        let sig: tables::SignatureTypes = resolved.types
         if it.public {
             var e = Exposer{ name: name.clone(), part: "the signature of `${name}.${short}`", .. }
             try e->signature(f, file, units, declared, types, mut diags)
         }
         seen->put(short.clone(), f.name.start)
         out->push(
-            InterfaceMember{
+            tables::InterfaceMember{
                 ret_at: sig.ret_at,
                 reader_read: src.in_std
                 && types.row(owner).name == "std::Reader"
                 && short == "read",
                 decl: f.clone(),
-                sig: PublishedSignature{
+                sig: tables::PublishedSignature{
                     name: "${name}.${short}",
                     short: short.clone(),
                     on_value: f.on_value,
@@ -846,7 +743,7 @@ fn interface_members(
                     ret: sig.ret,
                     view: resolved.view,
                     iterator_: f.iterator_,
-                    place: result_place_tag(resolved.place),
+                    place: tables::result_place_tag(resolved.place),
                     ..
                 },
                 unit: file,
@@ -857,62 +754,26 @@ fn interface_members(
     return null
 }
 
-fn (member: InterfaceMember).dispatch(
-    slot: u32,
-    owner: u32,
-    public: bool,
-    file: u32,
-    src: diag::Source,
-) Callee {
-    let m: PublishedSignature = member.sig
-    let kind: SignatureKind
-    let header: ?String
-    if m.on_value {
-        kind = SignatureKind.Dispatch
-        header = null
-    } else {
-        kind = SignatureKind.Required
-        header = ast::FnHeader.of(member.decl, src).render(src)
-    }
-    return Callee{
-        slot: slot,
-        types: SignatureTypes{ params: m.params.clone(), ret: m.ret, ret_at: member.ret_at },
-        short: m.short.clone(),
-        owner: owner,
-        on_value: m.on_value,
-        iterator_: m.iterator_,
-        view: m.view,
-        place: checked::RESULT_PLACES[usize(m.place)],
-        must_use: member.reader_read,
-        reader_read: member.reader_read,
-        kind: kind,
-        required_header: own header,
-        access: MemberAccess{
-            src: SourceRef.File{ index: file },
-            public: public,
-            in_test_file: is_test_file(src.name),
-        },
-        ..
-    }
-}
-
-fn (out: mut CheckedInterfaces)->add_slot(
+fn add_interface_slot(
+    out: mut tables::CheckedInterfaces,
     signatures: mut PackageSignatures,
-    callee: own Callee,
+    callee: own tables::Callee,
     unit: ?u32,
     name_start: u32,
 ) {
     signatures.attached->push(callee.clone())
-    out.slots->push(InterfaceSlot{ callee: own callee, unit: unit, name_start: name_start, .. })
+    out.slots->push(
+        tables::InterfaceSlot{ callee: own callee, unit: unit, name_start: name_start, .. },
+    )
 }
 
 // A name that clashes with `std::Format`'s. An inherited clash is reported at
 // its declaration, not on each interface that extends it.
 fn has_format_slot(
-    slots: []InterfaceMember,
+    slots: []tables::InterfaceMember,
     own_count: usize,
-    format: Callee,
-    row: TypeRow,
+    format: tables::Callee,
+    row: tables::TypeRow,
     src: diag::Source,
     diags: mut diag::DiagnosticList,
 ) bool {
@@ -936,19 +797,19 @@ fn has_format_slot(
     return false
 }
 
-fn default_format_slot(slot: u32, owner: u32, file: u32, src: diag::Source) Callee {
-    return Callee{
+fn default_format_slot(slot: u32, owner: u32, file: u32, src: diag::Source) tables::Callee {
+    return tables::Callee{
         slot: slot,
-        types: SignatureTypes{
-            params: List<ParamType>.from([
-                ParamType{
+        types: tables::SignatureTypes{
+            params: List<tables::ParamType>.from([
+                tables::ParamType{
                     name: "x",
                     type: checked::Type.of_named(owner),
                     writable: false,
                     owned: false,
                     start: 0,
                 },
-                ParamType{
+                tables::ParamType{
                     name: "out",
                     type: checked::STRING,
                     writable: true,
@@ -961,11 +822,11 @@ fn default_format_slot(slot: u32, owner: u32, file: u32, src: diag::Source) Call
         short: "format",
         owner: owner,
         on_value: true,
-        kind: SignatureKind.Dispatch,
-        access: MemberAccess{
-            src: SourceRef.File{ index: file },
+        kind: tables::SignatureKind.Dispatch,
+        access: tables::MemberAccess{
+            src: tables::SourceRef.File{ index: file },
             public: true,
-            in_test_file: is_test_file(src.name),
+            in_test_file: tables::is_test_file(src.name),
         },
         ..
     }
@@ -1025,41 +886,19 @@ fn report_interface_receiver(
     )
 }
 
-fn result_place_tag(place: checked::ResultPlace) u8 {
-    match place {
-        checked::ResultPlace.None => return 0
-        checked::ResultPlace.Whole => return 1
-        checked::ResultPlace.Maybe => return 2
-    }
-}
-
-fn (c: Callee).conformance_shape() PublishedSignature {
-    return PublishedSignature{
-        name: c.short.clone(),
-        short: c.short.clone(),
-        on_value: c.on_value,
-        params: c.types.params.clone(),
-        ret: c.types.ret,
-        view: c.view,
-        iterator_: c.iterator_,
-        place: result_place_tag(c.place),
-        ..
-    }
-}
-
 fn check_interface_member(
-    units: []Unit,
+    units: []tables::Unit,
     src: diag::Source,
     owner: u32,
-    row: TypeRow,
-    line: Path,
+    row: tables::TypeRow,
+    line: tables::Path,
     iface_src: diag::Source,
     header: ast::FnHeader,
-    want: PublishedSignature,
+    want: tables::PublishedSignature,
     job: ?PackageJob,
     iface: String,
-    needed: mut List<LineNeed>,
-    types: mut TypeStore,
+    needed: mut List<tables::LineNeed>,
+    types: mut tables::TypeStore,
     fixed_by: mut Map<u32, String>,
     diags: mut diag::DiagnosticList,
 ) {
@@ -1070,15 +909,15 @@ fn check_interface_member(
         result = want.ret
     }
     let name: String = row.declared_name.clone() ?? row.name.clone()
-    var shown_value: String = value_name(name)
-    let c: ?Callee
+    var shown_value: String = tables::value_name(name)
+    let c: ?tables::Callee
     if job == null {
         c = null
     } else {
         c = job.callee.clone()
     }
     if c != null && job != null {
-        let u: Unit = units[job.unit]
+        let u: tables::Unit = units[job.unit]
         let d: ast::Decl = u.file.decls[job.decl]
         match d {
             ast::Decl.Func => {
@@ -1097,7 +936,7 @@ fn check_interface_member(
             _ => panic("a method job has a declaration")
         }
         fixed_by->put(c.slot, iface.clone())
-        let got: PublishedSignature = c.conformance_shape()
+        let got: tables::PublishedSignature = c.conformance_shape()
         let bound: ?checked::Type
         if !want.on_value {
             bound = types->bind_self(want.ret, job.owner_type ?? checked::ERR)
@@ -1155,7 +994,7 @@ fn check_interface_member(
             "declare it: `${expected} { … }`",
         )
     } else {
-        let u: Unit = units[job.unit]
+        let u: tables::Unit = units[job.unit]
         let actual_decl: ast::Decl = u.file.decls[job.decl]
         match actual_decl {
             ast::Decl.Func => {
@@ -1184,8 +1023,8 @@ fn check_interface_member(
 fn mismatch_fix(
     src: diag::Source,
     f: ast::Fn,
-    c: ?Callee,
-    want: PublishedSignature,
+    c: ?tables::Callee,
+    want: tables::PublishedSignature,
     result: ?checked::Type,
     expected: String,
 ) String {
@@ -1207,7 +1046,7 @@ fn mismatch_fix(
         if header != null && c.types.params.len() > 0 {
             let place: ?ast::Place = header.place
             if place != null {
-                var writable: PublishedSignature = c.conformance_shape()
+                var writable: tables::PublishedSignature = c.conformance_shape()
                 writable.params[0].writable = true
                 writable.place = 1 + u8(place.maybe)
                 if writable.same_shape(want, result) {
@@ -1222,8 +1061,8 @@ fn mismatch_fix(
 // The comparison index and the method index both lead to the declaring job.
 fn comparison_job(
     jobs: []PackageJob,
-    operators: []DeclaredOperator,
-    types: TypeStore,
+    operators: []tables::DeclaredOperator,
+    types: tables::TypeStore,
     owner: u32,
     op: ast::Operator,
 ) ?usize {
@@ -1242,38 +1081,38 @@ fn comparison_job(
 }
 
 fn check_std_functions(
-    units: []Unit,
+    units: []tables::Unit,
     file: u32,
     declared: Declared,
     owner: u32,
     jobs: []PackageJob,
     methods: Map<String, usize>,
-    operators: []DeclaredOperator,
-    types: mut TypeStore,
+    operators: []tables::DeclaredOperator,
+    types: mut tables::TypeStore,
     fixed_by: mut Map<u32, String>,
     diags: mut diag::DiagnosticList,
 ) {
-    let row: TypeRow = types.row(owner)
+    let row: tables::TypeRow = types.row(owner)
     if row.iface != null || row.alias != null {
         return
     }
     let src: diag::Source = units[usize(file)].src
     let name: String = row.own_name()
     let eq: ?usize = comparison_job(jobs, operators, types, owner, ast::Operator.Eq)
-    let own_eq: bool = eq != null && (row.std_ifaces & EQUALITY_IFACE) != 0
+    let own_eq: bool = eq != null && (row.std_ifaces & tables::EQUALITY_IFACE) != 0
     var own_hash = false
     for j, short in ["==", "<", "hash", "format"] {
         let tag = u8(j)
-        let iface: String = STD_TAG_NAMES[j]
+        let iface: String = tables::STD_TAG_NAMES[j]
         let found: ?usize
-        if tag == EQ_TAG {
+        if tag == tables::EQ_TAG {
             found = eq
-        } else if tag == ORD_TAG {
+        } else if tag == tables::ORD_TAG {
             found = comparison_job(jobs, operators, types, owner, ast::Operator.Lt)
         } else {
             found = methods.get("${owner}:${short}")
         }
-        if (row.std_ifaces & std_bit(tag)) == 0 {
+        if (row.std_ifaces & tables::std_bit(tag)) == 0 {
             if found == null {
                 continue
             }
@@ -1281,7 +1120,7 @@ fn check_std_functions(
             if fixed_by.contains(job.slot) && short != "format" {
                 continue
             }
-            let u: Unit = units[job.unit]
+            let u: tables::Unit = units[job.unit]
             let decl: ast::Decl = u.file.decls[job.decl]
             let start: u32
             match decl {
@@ -1289,7 +1128,7 @@ fn check_std_functions(
                 _ => panic("method without its declaration")
             }
             let line: String = types.implements_line(owner, iface)
-            if tag == EQ_TAG || tag == ORD_TAG {
+            if tag == tables::EQ_TAG || tag == tables::ORD_TAG {
                 let suffix: String
                 if declared.imported(file, "std") {
                     suffix = ""
@@ -1305,7 +1144,7 @@ fn check_std_functions(
                 )
             } else {
                 let calls: String
-                if tag == HASH_TAG {
+                if tag == tables::HASH_TAG {
                     calls = "`.hash()` calls"
                 } else {
                     calls = "`\${…}` and `.format(mut out)` call"
@@ -1322,13 +1161,13 @@ fn check_std_functions(
         }
         let at: u32 = row.std_at[j]
         let header: String = row.std_fn_header(types, tag)
-        if tag == HASH_TAG && (row.std_ifaces & EQUALITY_IFACE) == 0 {
+        if tag == tables::HASH_TAG && (row.std_ifaces & tables::EQUALITY_IFACE) == 0 {
             let line: String = types.implements_line(owner, "std::Equality")
             let fix: String
             if found != null && eq != null {
                 fix = "add `std::Equality` to `${name}`'s line: `${line}`, which names the `==` it writes"
             } else if found != null {
-                fix = "add `std::Equality` to `${name}`'s line: `${line}`, and write `${row.std_fn_header(types, EQ_TAG)} { … }`, which compares the fields its `hash` reads; or remove `${name}.hash` too, and the compiler writes both from the fields"
+                fix = "add `std::Equality` to `${name}`'s line: `${line}`, and write `${row.std_fn_header(types, tables::EQ_TAG)} { … }`, which compares the fields its `hash` reads; or remove `${name}.hash` too, and the compiler writes both from the fields"
             } else if eq != null {
                 fix = "add `std::Equality` to `${name}`'s line: `${line}`, which names the `==` it writes, and write `${header} { … }`, ${types.hash_how(owner)}"
             } else {
@@ -1342,9 +1181,9 @@ fn check_std_functions(
                 own fix,
             )
         }
-        let on = Target.Std{ tag: tag }
+        let on = tables::Target.Std{ tag: tag }
         if found == null {
-            if tag == ORD_TAG {
+            if tag == tables::ORD_TAG {
                 diags->add(
                     src,
                     at,
@@ -1360,7 +1199,7 @@ fn check_std_functions(
                     "`${name}` names `std::Format`, which a type names only to write its own `format`, and `${name}` has none",
                     "declare it: `${header} { … }`, which appends the bytes to `out`; or remove `std::Format` from `${name}`'s line, and the compiler writes `${name}` as a literal",
                 )
-            } else if tag == HASH_TAG && own_eq {
+            } else if tag == tables::HASH_TAG && own_eq {
                 diags->add(
                     src,
                     at,
@@ -1374,41 +1213,41 @@ fn check_std_functions(
             continue
         }
         let job: PackageJob = jobs[found]
-        let c: ?Callee = job.callee
+        let c: ?tables::Callee = job.callee
         if c == null {
             panic("method without its signature")
         }
         fixed_by->put(c.slot, iface.clone())
-        let u: Unit = units[job.unit]
+        let u: tables::Unit = units[job.unit]
         let decl: ast::Decl = u.file.decls[job.decl]
         let f: ast::Fn
         match decl {
             ast::Decl.Func => f = decl.value
             _ => panic("method without its declaration")
         }
-        if tag == HASH_TAG {
+        if tag == tables::HASH_TAG {
             own_hash = true
-            if (row.std_ifaces & EQUALITY_IFACE) != 0 && !own_eq {
+            if (row.std_ifaces & tables::EQUALITY_IFACE) != 0 && !own_eq {
                 diags->add(
                     u.src,
                     f.name.start,
                     "own-hash",
                     "`${name}` writes its own `hash`, and the compiler writes its `==` from the fields: the two could disagree, and values `==` finds equal must hash alike",
-                    "remove `${name}.hash`: the compiler writes it from the fields its `==` compares; or write `==` too: `${row.std_fn_header(types, EQ_TAG)} { … }`, which compares the fields `hash` reads",
+                    "remove `${name}.hash`: the compiler writes it from the fields its `==` compares; or write `==` too: `${row.std_fn_header(types, tables::EQ_TAG)} { … }`, which compares the fields `hash` reads",
                 )
             }
         }
         if short == "format" {
             added_constraint(u.src, f.name.start, types, row, c, iface, mut diags)
         } else {
-            var needed = List<LineNeed>.new()
+            var needed = List<tables::LineNeed>.new()
             added_needs(u.src, f.name.start, types, row, c, short, iface, mut needed, mut diags)
             line_exact(src, types, row, on, needed, null, mut diags)
         }
-        if tag == EQ_TAG || tag == ORD_TAG || c.conformance_shape().erred() {
+        if tag == tables::EQ_TAG || tag == tables::ORD_TAG || c.conformance_shape().erred() {
             continue
         }
-        let params: []ParamType = c.types.params
+        let params: []tables::ParamType = c.types.params
         let ok: bool = (
             c.type_params.len() == job.owner_count
             && c.on_value
@@ -1418,7 +1257,7 @@ fn check_std_functions(
             && !params[0].owned
         )
         let wanted: String
-        if tag == HASH_TAG {
+        if tag == tables::HASH_TAG {
             if ok && params.len() == 1 && c.types.ret == checked::TYPE_U64 {
                 continue
             }
@@ -1446,7 +1285,7 @@ fn check_std_functions(
         )
     }
     if own_eq || own_hash {
-        var updated: TypeRow = row.clone()
+        var updated: tables::TypeRow = row.clone()
         updated.own_eq = own_eq
         updated.own_hash = own_hash
         types->edit(owner, own updated)
@@ -1455,13 +1294,13 @@ fn check_std_functions(
 
 // The cleanup hook is fixed by the compiler, independently of the clone line.
 fn check_cleanups(
-    units: []Unit,
+    units: []tables::Unit,
     src: diag::Source,
     owner: u32,
-    row: TypeRow,
+    row: tables::TypeRow,
     jobs: []PackageJob,
     methods: Map<String, usize>,
-    types: TypeStore,
+    types: tables::TypeStore,
     fixed_by: mut Map<u32, String>,
     diags: mut diag::DiagnosticList,
 ) {
@@ -1480,11 +1319,11 @@ fn check_cleanups(
             return
         }
         let job: PackageJob = jobs[at]
-        let c: ?Callee = job.callee
+        let c: ?tables::Callee = job.callee
         if c == null {
             panic("a method job has a signature")
         }
-        let u: Unit = units[job.unit]
+        let u: tables::Unit = units[job.unit]
         let decl: ast::Decl = u.file.decls[job.decl]
         match decl {
             ast::Decl.Func => {
@@ -1500,7 +1339,7 @@ fn check_cleanups(
         return
     }
     let job: PackageJob = jobs[at]
-    let u: Unit = units[job.unit]
+    let u: tables::Unit = units[job.unit]
     let d: ast::Decl = u.file.decls[job.decl]
     match d {
         ast::Decl.Func => {
@@ -1518,16 +1357,16 @@ fn check_cleanups(
 }
 
 fn check_compiler_requirements(
-    units: []Unit,
+    units: []tables::Unit,
     src: diag::Source,
     owner: u32,
-    row: TypeRow,
+    row: tables::TypeRow,
     jobs: []PackageJob,
     methods: Map<String, usize>,
-    types: TypeStore,
+    types: tables::TypeStore,
     fixed_by: mut Map<u32, String>,
     diags: mut diag::DiagnosticList,
-) ?CheckGap {
+) ?tables::CheckGap {
     if row.iface != null || row.param || row.func != null {
         return null
     }
@@ -1536,9 +1375,9 @@ fn check_compiler_requirements(
         return null
     }
     let name: String = row.own_name()
-    let on = Target.Std{ tag: CLONE_TAG }
-    let path: ?Path
-    if (row.std_ifaces & CLONE_BOUND) != 0 {
+    let on = tables::Target.Std{ tag: tables::CLONE_TAG }
+    let path: ?tables::Path
+    if (row.std_ifaces & tables::CLONE_BOUND) != 0 {
         path = row.target_path(on)
     } else {
         path = null
@@ -1554,18 +1393,18 @@ fn check_compiler_requirements(
         return null
     }
     let job: PackageJob = jobs[clone_at]
-    let c: ?Callee = job.callee
+    let c: ?tables::Callee = job.callee
     if c == null {
         panic("a method job has a signature")
     }
-    let u: Unit = units[job.unit]
+    let u: tables::Unit = units[job.unit]
     let decl: ast::Decl = u.file.decls[job.decl]
     let at: u32
     match decl {
         ast::Decl.Func => at = decl.value.name.start
         _ => panic("a method job has a declaration")
     }
-    let params: []ParamType = c.types.params
+    let params: []tables::ParamType = c.types.params
     let ret: ?checked::Type = c.types.ret
     let receiver: bool = c.on_value && params.len() == 1 && !params[0].writable && !params[0].owned
     let returns_self: bool = (
@@ -1593,7 +1432,7 @@ fn check_compiler_requirements(
         )
         return null
     }
-    var needed = List<LineNeed>.new()
+    var needed = List<tables::LineNeed>.new()
     added_needs(u.src, at, types, row, c, "clone", "std::Clone", mut needed, mut diags)
     if path != null {
         fixed_by->put(c.slot, "std::Clone")
@@ -1642,13 +1481,6 @@ fn check_compiler_requirements(
     return null
 }
 
-fn (row: TypeRow).at_or_name(unit: usize, at: u32) u32 {
-    if row.src == SourceRef.File{ index: u32(unit) } {
-        return at
-    }
-    return row.name_start
-}
-
 fn and_it(wrong: String) String {
     if wrong.len() > 0 {
         return "; and it "
@@ -1659,10 +1491,10 @@ fn and_it(wrong: String) String {
 fn report_cleanup_shape(
     src: diag::Source,
     f: ast::Fn,
-    c: Callee,
+    c: tables::Callee,
     name: String,
     written: String,
-    types: TypeStore,
+    types: tables::TypeStore,
     diags: mut diag::DiagnosticList,
 ) {
     var wrong = List<String>.new()
@@ -1716,13 +1548,6 @@ fn report_cleanup_shape(
     )
 }
 
-fn (c: Callee).hook_value_name() String {
-    if c.on_value {
-        return c.types.params[0].name.clone()
-    }
-    return "x"
-}
-
 fn interface_uses(fixed: Map<u32, String>) Set<u32> {
     var used = Set<u32>.new()
     for entry in fixed.entries() {
@@ -1734,9 +1559,9 @@ fn interface_uses(fixed: Map<u32, String>) Set<u32> {
 fn added_constraint(
     src: diag::Source,
     at: u32,
-    types: TypeStore,
-    row: TypeRow,
-    g: Callee,
+    types: tables::TypeStore,
+    row: tables::TypeRow,
+    g: tables::Callee,
     iface: String,
     diags: mut diag::DiagnosticList,
 ) {
@@ -1744,22 +1569,22 @@ fn added_constraint(
         return
     }
     for p, arg in row.args {
-        let theirs: TypeRow = types.row(generic_parameter_index(arg))
+        let theirs: tables::TypeRow = types.row(tables::generic_parameter_index(arg))
         let i: ?u32 = g.type_params[p].named_index()
         if i == null {
             continue
         }
-        let mine: TypeRow = types.row(i)
+        let mine: tables::TypeRow = types.row(i)
         var added: ?String = null
-        for j, text in STD_TAG_NAMES {
-            let bit: u8 = std_bit(u8(j))
+        for j, text in tables::STD_TAG_NAMES {
+            let bit: u8 = tables::std_bit(u8(j))
             if (mine.std_ifaces & bit) != 0 && (theirs.std_ifaces & bit) == 0 {
                 added = text.clone()
             }
         }
         for k in mine.constraints {
             if !theirs.constraints.contains(k) {
-                added = types.line_name(Target.Iface{ index: k }, row)
+                added = types.line_name(tables::Target.Iface{ index: k }, row)
             }
         }
         if mine.is_error && !theirs.is_error {
@@ -1779,22 +1604,6 @@ fn added_constraint(
     }
 }
 
-fn named_twice(
-    diags: mut diag::DiagnosticList,
-    src: diag::Source,
-    name: String,
-    p: ast::Path,
-    keyword: String,
-) {
-    diags->add(
-        src,
-        p.start,
-        "duplicate-interface",
-        "`${name}` names `${p.text}` twice after `${keyword}`",
-        "remove the second",
-    )
-}
-
 fn interface_habit(text: String) ?String {
     let name: String
     match text.trim_prefix("std::") {
@@ -1812,22 +1621,13 @@ fn interface_habit(text: String) ?String {
     return name
 }
 
-fn capability_source(name: String) ?String {
-    match name {
-        "std::Io" => return "start-up gives `main` one, and the test runner a test that takes one"
-        "std::Cpu" => return "a program derives one with `let cpu = io.cpu()`"
-        "std::Capability" => return "a program uses `io: std::Io` or derives `let cpu = io.cpu()`"
-        _ => return null
-    }
-}
-
 fn (d: Declared).std_stream(
-    units: []Unit,
+    units: []tables::Unit,
     file: u32,
     text: String,
-    types: mut TypeStore,
-) bool!RowError {
-    if !text.starts_with("std::") || capability_source(text) != null {
+    types: mut tables::TypeStore,
+) bool!tables::RowError {
+    if !text.starts_with("std::") || tables::capability_source(text) != null {
         return false
     }
     let i: ?u32 = try d.lookup(types.installed(), file, text)
@@ -1835,25 +1635,33 @@ fn (d: Declared).std_stream(
         return false
     }
     if types->demand(i) == null {
-        return RowError.Malformed
+        return tables::RowError.Malformed
     }
-    let source: SourceRef = types.row(i).src
+    let source: tables::SourceRef = types.row(i).src
     let standard: bool
     match source {
-        SourceRef.File => standard = units[usize(source.index)].src.in_std
+        tables::SourceRef.File => standard = units[usize(source.index)].src.in_std
         _ => standard = true
     }
     return standard && types.row(i).iface != null
 }
 
-fn (d: Declared).names_copy(file: u32, text: String, types: TypeStore) bool!RowError {
+fn (d: Declared).names_copy(
+    file: u32,
+    text: String,
+    types: tables::TypeStore,
+) bool!tables::RowError {
     return (
         text == "std::Copy"
         || (text == "Copy" && (try d.lookup(types.installed(), file, text)) == null)
     )
 }
 
-fn (d: Declared).names_drop(file: u32, p: ast::Path, types: TypeStore) bool!RowError {
+fn (d: Declared).names_drop(
+    file: u32,
+    p: ast::Path,
+    types: tables::TypeStore,
+) bool!tables::RowError {
     return p.text == "Drop" && (try d.lookup(types.installed(), file, p.text)) == null
 }
 
@@ -1862,9 +1670,9 @@ fn (d: Declared).send_sync(
     src: diag::Source,
     p: ast::Path,
     what: String,
-    types: TypeStore,
+    types: tables::TypeStore,
     diags: mut diag::DiagnosticList,
-) bool!RowError {
+) bool!tables::RowError {
     let bare: String = p.text.trim_prefix("std::")
     if bare != "Send" && bare != "Sync" {
         return false
@@ -1892,47 +1700,6 @@ fn (d: Declared).send_sync(
     return true
 }
 
-fn (types: mut TypeStore)->near_std_ifaces(text: String) ?String {
-    var near = Nearest{ name: last_name(text).clone(), .. }
-    for s in STD_TAG_NAMES {
-        near->add(last_name(s), s)
-    }
-    for s in NUMERIC_NAMES {
-        near->add(last_name(s), s)
-    }
-    types->demand_all()
-    for i in 0..<types.len() {
-        if !types.holds(i) {
-            continue
-        }
-        let t: TypeRow = types.row(i)
-        if (
-            t.iface != null
-            && t.public
-            && t.src.in_std()
-            && t.name.starts_with("std::")
-            && !t.name[5..].contains("::")
-            && capability_source(t.name) == null
-        ) {
-            near->add(last_name(t.name), t.name)
-        }
-    }
-    return near.fix()
-}
-
-fn (row: TypeRow).declaration_kind() String {
-    if row.alias != null {
-        return "a type alias"
-    }
-    if row.iface != null {
-        return "an interface"
-    }
-    if row.is_enum() {
-        return "an enum"
-    }
-    return "a struct"
-}
-
 fn (d: Declared).require_std(
     file: u32,
     src: diag::Source,
@@ -1953,14 +1720,18 @@ fn (d: Declared).require_std(
     }
 }
 
-fn (d: Declared).aliases_interface(i: u32, units: []Unit, types: mut TypeStore) bool!RowError {
+fn (d: Declared).aliases_interface(
+    i: u32,
+    units: []tables::Unit,
+    types: mut tables::TypeStore,
+) bool!tables::RowError {
     var k: u32 = i
     for _ in 0..<types.len() {
         if types->demand(k) == null {
-            return RowError.Malformed
+            return tables::RowError.Malformed
         }
-        let info: TypeRow = types.row(k)
-        let alias: ?ObjectRef = info.alias
+        let info: tables::TypeRow = types.row(k)
+        let alias: ?tables::ObjectRef = info.alias
         if alias == null {
             return info.iface != null
         }
@@ -1968,7 +1739,7 @@ fn (d: Declared).aliases_interface(i: u32, units: []Unit, types: mut TypeStore) 
         if file == null {
             return false
         }
-        let u: Unit = units[usize(file)]
+        let u: tables::Unit = units[usize(file)]
         let decl: ast::Decl = u.file.decls[usize(alias.id)]
         match decl {
             ast::Decl.Alias => {
@@ -2008,16 +1779,16 @@ enum LineKind implements std::Equality {
 // Classify the entire line before reporting: a single repair removes all
 // rejected names, not just the one the error points to.
 fn check_implements(
-    units: []Unit,
+    units: []tables::Unit,
     builtin: bool,
     file: u32,
     paths: []ast::Path,
     d: mut Declared,
-    types: mut TypeStore,
-    row: mut TypeRow,
+    types: mut tables::TypeStore,
+    row: mut tables::TypeRow,
     diags: mut diag::DiagnosticList,
     inventory: mut CheckInventory,
-) ?CheckGap!RowError {
+) ?tables::CheckGap!tables::RowError {
     let src: diag::Source = units[usize(file)].src
     let name: String = row.own_name()
     let keyword: String
@@ -2047,9 +1818,9 @@ fn check_implements(
             kind = LineKind.BareDrop
         } else if try d.names_drop(file, p, types) {
             kind = LineKind.RustDrop
-        } else if !src.in_std && capability_source(p.text) != null {
+        } else if !src.in_std && tables::capability_source(p.text) != null {
             kind = LineKind.Capability
-        } else if numeric_constraint(p.text) != 0 {
+        } else if tables::numeric_constraint(p.text) != 0 {
             kind = LineKind.Numeric
         } else if [
             "std::Vector",
@@ -2063,7 +1834,7 @@ fn check_implements(
             && p.text != "std::Error"
             && !is_std_iface(p.text)
             && interface_habit(p.text) == null
-            && !(src.in_std && capability_source(p.text) != null)
+            && !(src.in_std && tables::capability_source(p.text) != null)
             && !try d.std_stream(units, file, p.text, mut types)
         ) {
             kind = LineKind.StdOther
@@ -2107,7 +1878,7 @@ fn check_implements(
     row.drops = false
     for n, p in paths {
         row.written_implements->push(
-            Path{ start: p.start, text: p.text.clone(), segments: p.segments },
+            tables::Path{ start: p.start, text: p.text.clone(), segments: p.segments },
         )
         match kinds[n] {
             LineKind.SendSync => try d.send_sync(file, src, p, "`implements`", types, mut diags)
@@ -2149,7 +1920,7 @@ fn check_implements(
                 )
             }
             LineKind.Capability => {
-                let source: String = capability_source(p.text) ?? ""
+                let source: String = tables::capability_source(p.text) ?? ""
                 diags->add(
                     src,
                     p.start,
@@ -2160,7 +1931,7 @@ fn check_implements(
             }
             LineKind.Drop => {
                 if row.drops {
-                    named_twice(mut diags, src, name, p, "implements")
+                    tables::named_twice(mut diags, src, name, p, "implements")
                 } else {
                     row.drops = true
                     d.require_std(file, src, p.start, mut diags)
@@ -2207,7 +1978,7 @@ fn check_implements(
                     )
                     continue
                 }
-                let gap: ?CheckGap = try d->implemented_name(
+                let gap: ?tables::CheckGap = try d->implemented_name(
                     units,
                     file,
                     p,
@@ -2226,15 +1997,15 @@ fn check_implements(
 }
 
 struct InterfaceName {
-    target: ?Target = null,
+    target: ?tables::Target = null,
     is_error: bool = false,
-    gap: ?CheckGap = null,
+    gap: ?tables::CheckGap = null,
 }
 
-fn std_target(text: String) ?Target {
-    for n, name in STD_TAG_NAMES {
+fn std_target(text: String) ?tables::Target {
+    for n, name in tables::STD_TAG_NAMES {
         if name == text {
-            return Target.Std{ tag: u8(n) }
+            return tables::Target.Std{ tag: u8(n) }
         }
     }
     return null
@@ -2242,7 +2013,7 @@ fn std_target(text: String) ?Target {
 
 fn line_numeric(text: String) bool {
     return (
-        numeric_constraint(text) != 0
+        tables::numeric_constraint(text) != 0
         || ["std::Vector", "std::FloatVector", "std::SignedVector", "std::IntegerVector"].contains(
             text,
         )
@@ -2255,7 +2026,7 @@ fn (d: mut Declared)->alias(
     i: u32,
     src: diag::Source,
     path: ast::Path,
-    types: mut TypeStore,
+    types: mut tables::TypeStore,
     diags: mut diag::DiagnosticList,
 ) ?u32 {
     let target: ?checked::Type = d->expand_alias(i, src, path.start, mut types, mut diags)
@@ -2266,13 +2037,13 @@ fn (d: mut Declared)->alias(
 }
 
 fn (d: mut Declared)->interface_named(
-    units: []Unit,
+    units: []tables::Unit,
     file: u32,
     p: ast::Path,
     what: String,
-    types: mut TypeStore,
+    types: mut tables::TypeStore,
     diags: mut diag::DiagnosticList,
-) InterfaceName!RowError {
+) InterfaceName!tables::RowError {
     let src: diag::Source = units[usize(file)].src
     let none = InterfaceName{ .. }
     if try d.send_sync(file, src, p, what, types, mut diags) {
@@ -2298,7 +2069,7 @@ fn (d: mut Declared)->interface_named(
         )
         return none
     }
-    if numeric_constraint(p.text) != 0 {
+    if tables::numeric_constraint(p.text) != 0 {
         diags->add(
             src,
             p.start,
@@ -2318,13 +2089,13 @@ fn (d: mut Declared)->interface_named(
         )
         return none
     }
-    let known: ?Target = std_target(p.text)
+    let known: ?tables::Target = std_target(p.text)
     if p.text == "std::Error" || known != null {
         d.require_std(file, src, p.start, mut diags)
         return InterfaceName{ target: known, is_error: p.text == "std::Error", .. }
     }
     let bare: String = p.text.trim_prefix("std::")
-    if is_builtin_name(bare) {
+    if tables::is_builtin_name(bare) {
         let local: ?u32 = try d.lookup(types.installed(), file, p.text)
         if (
             bare != p.text
@@ -2353,7 +2124,7 @@ fn (d: mut Declared)->interface_named(
         )
         return none
     }
-    let cap: ?String = capability_source(p.text)
+    let cap: ?String = tables::capability_source(p.text)
     if !src.in_std && cap != null {
         diags->add(
             src,
@@ -2389,8 +2160,8 @@ fn (d: mut Declared)->interface_named(
         return none
     }
     if p.segments > 1 {
-        var c: Rules = types->take_signature_reader(src, file, mut d, mut diags)
-        let found: ?checked::Type!BodyError = c->module_type(
+        var c: Rules = take_signature_reader(mut types, src, file, mut d, mut diags)
+        let found: ?checked::Type!tables::BodyError = c->module_type(
             p.start,
             p.text,
             RulesNameDiagnostics.All,
@@ -2400,7 +2171,7 @@ fn (d: mut Declared)->interface_named(
         diags.* = own c.diags
         if found.error != null {
             match found.error {
-                BodyError.PrefixDamage => return RowError.Malformed
+                tables::BodyError.PrefixDamage => return tables::RowError.Malformed
                 _ => return InterfaceName{ gap: unhandled(own c.refused, src, p.start), .. }
             }
         }
@@ -2410,13 +2181,13 @@ fn (d: mut Declared)->interface_named(
     }
     let i: ?u32 = try d.lookup(types.installed(), file, p.text)
     if i == null {
-        var near = Nearest.of(p.text)
+        var near = tables::Nearest.of(p.text)
         types->demand_all()
         for j in 0..<types.len() {
             if !types.holds(j) || types.row(j).iface == null {
                 continue
             }
-            let t: TypeRow = types.row(j)
+            let t: tables::TypeRow = types.row(j)
             let home: ?u32 = t.src.declaration_unit()
             if (
                 home != null
@@ -2453,19 +2224,19 @@ fn (d: mut Declared)->interface_named(
         return none
     }
     if types->demand(i) == null {
-        return RowError.Malformed
+        return tables::RowError.Malformed
     }
     let alias: bool = types.row(i).alias != null && (try d.aliases_interface(i, units, mut types))
-    let info: TypeRow = types.row(i)
+    let info: tables::TypeRow = types.row(i)
     let unit: ?u32 = info.src.declaration_unit()
     if !alias && info.iface == null {
         let home: String
         if unit != null {
             home = units[usize(unit)].src.name.clone()
         } else {
-            let installed: ?StdFile = types.slot_source(info.src)
+            let installed: ?tables::StdFile = types.slot_source(info.src)
             if installed == null {
-                return RowError.Malformed
+                return tables::RowError.Malformed
             }
             home = installed.name.clone()
         }
@@ -2478,7 +2249,7 @@ fn (d: mut Declared)->interface_named(
         )
         return none
     }
-    if unit != null && info.in_test_file && !is_test_file(src.name) {
+    if unit != null && info.in_test_file && !tables::is_test_file(src.name) {
         d.modules.test_only_type(src, p.start, info, unit, mut diags)
     }
     if !d.modules.sees_type(src, info, types.installed_files()) {
@@ -2495,7 +2266,7 @@ fn (d: mut Declared)->interface_named(
         }
         k = target
         let text: String = types.row(k).name
-        let source: ?String = capability_source(text)
+        let source: ?String = tables::capability_source(text)
         if source != null && !src.in_std {
             diags->add(
                 src,
@@ -2512,17 +2283,17 @@ fn (d: mut Declared)->interface_named(
     } else {
         k = i
     }
-    return InterfaceName{ target: Target.Iface{ index: k }, .. }
+    return InterfaceName{ target: tables::Target.Iface{ index: k }, .. }
 }
 
 fn (d: mut Declared)->implemented_name(
-    units: []Unit,
+    units: []tables::Unit,
     file: u32,
     p: ast::Path,
-    types: mut TypeStore,
-    row: mut TypeRow,
+    types: mut tables::TypeStore,
+    row: mut tables::TypeRow,
     diags: mut diag::DiagnosticList,
-) ?CheckGap!RowError {
+) ?tables::CheckGap!tables::RowError {
     let src: diag::Source = units[usize(file)].src
     let found: InterfaceName = try d->interface_named(
         units,
@@ -2535,59 +2306,41 @@ fn (d: mut Declared)->implemented_name(
     if found.is_error {
         row.is_error = true
     }
-    let target: ?Target = found.target
+    let target: ?tables::Target = found.target
     if target == null {
         return found.gap.clone()
     }
     let k: u32
     match target {
-        Target.Std => {
-            row->add_std_interface(src, p, STD_TAG_NAMES[usize(target.tag)], mut diags)
+        tables::Target.Std => {
+            row->add_std_interface(src, p, tables::STD_TAG_NAMES[usize(target.tag)], mut diags)
             return null
         }
-        Target.Iface => k = target.index
+        tables::Target.Iface => k = target.index
     }
     if row.implemented.contains(k) {
-        named_twice(mut diags, src, row.own_name(), p, "implements")
+        tables::named_twice(mut diags, src, row.own_name(), p, "implements")
     } else {
         row.implemented->push(k)
-        row.implements_at->push(Path{ start: p.start, text: p.text.clone(), segments: p.segments })
+        row.implements_at->push(
+            tables::Path{ start: p.start, text: p.text.clone(), segments: p.segments },
+        )
     }
     return null
 }
 
-fn (row: mut TypeRow)->add_std_interface(
-    src: diag::Source,
-    p: ast::Path,
-    text: String,
-    diags: mut diag::DiagnosticList,
-) {
-    for n, tag in STD_TAG_NAMES {
-        if tag == text {
-            let bit: u8 = u8(1) << u8(n)
-            if (row.std_ifaces & bit) != 0 {
-                named_twice(mut diags, src, row.own_name(), p, "implements")
-            } else {
-                row.std_ifaces |= bit
-                row.std_at[n] = p.start
-            }
-            return
-        }
-    }
-}
-
-fn (c: mut Rules)->conditioned_threads(owner: u32, iface: u32) checked::Type!BodyError {
-    let row: TypeRow = (try c->stored_type_at(owner)).clone()
+fn (c: mut Rules)->conditioned_threads(owner: u32, iface: u32) checked::Type!tables::BodyError {
+    let row: tables::TypeRow = (try c->stored_type_at(owner)).clone()
     var args: ?List<checked::Type> = null
     for condition in row.conditions {
-        if condition.on != Target.Iface{ index: iface } {
+        if condition.on != tables::Target.Iface{ index: iface } {
             continue
         }
-        let bound: Target = condition.bound
+        let bound: tables::Target = condition.bound
         match bound {
-            Target.Std => continue
-            Target.Iface => {
-                if ((try c->stored_type_at(bound.index)).std_ifaces & ANY_THREAD) == 0 {
+            tables::Target.Std => continue
+            tables::Target.Iface => {
+                if ((try c->stored_type_at(bound.index)).std_ifaces & tables::ANY_THREAD) == 0 {
                     continue
                 }
             }
@@ -2601,10 +2354,10 @@ fn (c: mut Rules)->conditioned_threads(owner: u32, iface: u32) checked::Type!Bod
         }
         let parameter: ?u32 = row.args[i].named_index()
         if parameter == null {
-            return BodyError.PrefixDamage
+            return tables::BodyError.PrefixDamage
         }
-        var fresh: TypeRow = (try c->stored_type_at(parameter)).clone()
-        fresh.std_ifaces |= ANY_THREAD
+        var fresh: tables::TypeRow = (try c->stored_type_at(parameter)).clone()
+        fresh.std_ifaces |= tables::ANY_THREAD
         let standard: bool = c.source_in_std(fresh.src)
         args[i] = c.input.types->append_type(own fresh, standard)
     }
@@ -2615,31 +2368,31 @@ fn (c: mut Rules)->conditioned_threads(owner: u32, iface: u32) checked::Type!Bod
 }
 
 fn (c: mut Rules)->check_any_thread(
-    units: []Unit,
+    units: []tables::Unit,
     first: u32,
-    at: []DeclAt,
+    at: []tables::DeclAt,
     diags: mut diag::DiagnosticList,
-) !BodyError {
+) !tables::BodyError {
     for j, a in at {
         let owner: u32 = first + u32(j)
         let src: diag::Source = units[a.unit].src
-        let row: TypeRow = (try c->stored_type_at(owner)).clone()
+        let row: tables::TypeRow = (try c->stored_type_at(owner)).clone()
         if src.in_std || row.iface != null {
             continue
         }
-        let name: String = own_spelling(src, row.name)
+        let name: String = tables::own_spelling(src, row.name)
         for n, iface in row.implemented {
-            if ((try c->stored_type_at(iface)).std_ifaces & ANY_THREAD) == 0 {
+            if ((try c->stored_type_at(iface)).std_ifaces & tables::ANY_THREAD) == 0 {
                 continue
             }
             let held: checked::Type = try c->conditioned_threads(owner, iface)
-            let b: ?ThreadBound = try c->thread_bound(held)
+            let b: ?tables::ThreadBound = try c->thread_bound(held)
             if b == null {
                 break
             }
             let own_pointer: bool
             match b {
-                ThreadBound.Handle => {
+                tables::ThreadBound.Handle => {
                     own_pointer = b.holder.base().named_index() == held.named_index()
                 }
                 _ => own_pointer = false
@@ -2647,18 +2400,24 @@ fn (c: mut Rules)->check_any_thread(
             let fix: String
             if own_pointer {
                 let line: String = try c->implements_line(owner, "std::AnyThread")
-                let origin: SourceRef = (try c->info_at(iface)).src
+                let origin: tables::SourceRef = (try c->info_at(iface)).src
                 let full: String = (try c->info_at(iface)).name.clone()
-                let target: String = c.spelled_in(TypeRow{ name: full, src: origin, .. }, row.src)
+                let target: String = c.spelled_in(
+                    tables::TypeRow{ name: full, src: origin, .. },
+                    row.src,
+                )
                 fix = "if the C library allows one `${name}` on different threads, one at a time, say so on its line: `${line}`; if it doesn't, `${name}` can't implement `${target}`: keep ${diag::an(name)} in one task, and send it work on a `std::Channel`"
             } else {
                 fix = c.input.types.transport_fix(b, src, units, c.input.packages)
             }
-            let origin: SourceRef = (try c->info_at(iface)).src
+            let origin: tables::SourceRef = (try c->info_at(iface)).src
             let full: String = (try c->info_at(iface)).name.clone()
-            let target: String = c.spelled_in(TypeRow{ name: full, src: origin, .. }, row.src)
+            let target: String = c.spelled_in(
+                tables::TypeRow{ name: full, src: origin, .. },
+                row.src,
+            )
             let why: String = try c->transport_why(held, b, src, units)
-            report(
+            tables::report(
                 mut diags,
                 src,
                 row.implements_at[n].start,
@@ -2668,12 +2427,12 @@ fn (c: mut Rules)->check_any_thread(
             )
             break
         }
-        if (row.std_ifaces & ANY_THREAD) == 0 {
+        if (row.std_ifaces & tables::ANY_THREAD) == 0 {
             continue
         }
-        let site: u32 = row.std_at[usize(THREAD_TAG)]
+        let site: u32 = row.std_at[usize(tables::THREAD_TAG)]
         if try c->handle_pointer(owner) == null && try c->c_owner(owner) == null {
-            report(
+            tables::report(
                 mut diags,
                 src,
                 site,
@@ -2687,11 +2446,11 @@ fn (c: mut Rules)->check_any_thread(
             for arg in row.args {
                 let parameter: ?u32 = arg.named_index()
                 if parameter == null {
-                    return BodyError.PrefixDamage
+                    return tables::BodyError.PrefixDamage
                 }
-                let t: TypeRow = try c->info_at(parameter)
-                if (t.std_ifaces & ANY_THREAD) == 0 {
-                    report(
+                let t: tables::TypeRow = try c->info_at(parameter)
+                if (t.std_ifaces & tables::ANY_THREAD) == 0 {
+                    tables::report(
                         mut diags,
                         src,
                         site,
@@ -2707,17 +2466,17 @@ fn (c: mut Rules)->check_any_thread(
                 if try c->holds_pointer(f.type) || f.c_written != null {
                     continue
                 }
-                let b: ?ThreadBound = try c->thread_bound(f.type)
+                let b: ?tables::ThreadBound = try c->thread_bound(f.type)
                 if b == null {
                     continue
                 }
                 match b {
-                    ThreadBound.Param => continue
+                    tables::ThreadBound.Param => continue
                     _ => {}
                 }
-                let field: String = field_type_name(f.type, src, units, c.input.types)
+                let field: String = tables::field_type_name(f.type, src, units, c.input.types)
                 let why: String = try c->transport_why(f.type, b, src, units)
-                report(
+                tables::report(
                     mut diags,
                     src,
                     site,
@@ -2731,15 +2490,15 @@ fn (c: mut Rules)->check_any_thread(
 }
 
 pub fn line_conditions(
-    units: []Unit,
+    units: []tables::Unit,
     file: u32,
     paths: []ast::Path,
     parts: []ast::Condition,
     d: mut Declared,
-    types: mut TypeStore,
-    row: mut TypeRow,
+    types: mut tables::TypeStore,
+    row: mut tables::TypeRow,
     diags: mut diag::DiagnosticList,
-) ?CheckGap!RowError {
+) ?tables::CheckGap!tables::RowError {
     let read: LineConditions = try conditions_of_line(
         units,
         file,
@@ -2757,63 +2516,37 @@ pub fn line_conditions(
 }
 
 struct LineConditions {
-    conditions: List<Condition> = List<Condition>.new(),
-    failed: List<Target> = List<Target>.new(),
-    written: List<WrittenCondition> = List<WrittenCondition>.new(),
-    gap: ?CheckGap = null,
-}
-
-fn (t: Target).conditional() bool {
-    match t {
-        Target.Iface => return true
-        Target.Std => return t.tag != 3 && t.tag != 4
-    }
-}
-
-fn (r: TypeRow).line_target(path: ast::Path) ?Target {
-    for j, at in r.implements_at {
-        if at.start == path.start {
-            return Target.Iface{ index: r.implemented[j] }
-        }
-    }
-    for j, name in STD_TAG_NAMES {
-        if (
-            name == path.text && (r.std_ifaces & (u8(1) << u8(j))) != 0 && r.std_at[j] == path.start
-        ) {
-            let t = Target.Std{ tag: u8(j) }
-            if t.conditional() {
-                return t
-            }
-        }
-    }
-    return null
+    conditions: List<tables::Condition> = List<tables::Condition>.new(),
+    failed: List<tables::Target> = List<tables::Target>.new(),
+    written: List<tables::WrittenCondition> = List<tables::WrittenCondition>.new(),
+    gap: ?tables::CheckGap = null,
 }
 
 fn conditions_of_line(
-    units: []Unit,
+    units: []tables::Unit,
     file: u32,
-    info: TypeRow,
+    info: tables::TypeRow,
     paths: []ast::Path,
     parts: []ast::Condition,
     d: mut Declared,
-    types: mut TypeStore,
+    types: mut tables::TypeStore,
     diags: mut diag::DiagnosticList,
-) LineConditions!RowError {
+) LineConditions!tables::RowError {
     let src: diag::Source = units[usize(file)].src
     let name: String = info.own_name()
     var out = LineConditions{ .. }
     for j, part in parts {
         let param: String = part.param.name.text(src)
         let start: u32 = part.param.name.start
-        var bounds = List<Path>.new()
+        var bounds = List<tables::Path>.new()
         for b in part.param.constraints {
-            bounds->push(Path{ start: b.start, text: b.text.clone(), segments: b.segments })
+            bounds->push(tables::Path{ start: b.start, text: b.text.clone(), segments: b.segments })
         }
         out.written->push(
-            WrittenCondition{
+            tables::WrittenCondition{
                 on: part.on,
-                param: WrittenParam{
-                    name: Name{ text: param.clone(), start: start },
+                param: tables::WrittenParam{
+                    name: tables::Name{ text: param.clone(), start: start },
                     constraints: own bounds,
                 },
                 start: part.start,
@@ -2822,7 +2555,7 @@ fn conditions_of_line(
             },
         )
         let path: ast::Path = paths[usize(part.on)]
-        let on: ?Target = info.line_target(path)
+        let on: ?tables::Target = info.line_target(path)
         if on == null {
             let every: bool = (
                 path.text == "std::Cleanup" || path.text == "std::Error" || is_std_iface(path.text)
@@ -2861,7 +2594,7 @@ fn conditions_of_line(
         for k, a in info.args {
             let i: ?u32 = a.named_index()
             if i == null {
-                return RowError.Malformed
+                return tables::RowError.Malformed
             }
             let text: String = types.row(i).name
             if text == param {
@@ -2942,14 +2675,14 @@ fn conditions_of_line(
                 )
                 continue
             }
-            let bound: ?Target = found.target
+            let bound: ?tables::Target = found.target
             if bound == null {
                 continue
             }
             if !bound.conditional() {
                 match bound {
-                    Target.Std => {
-                        let text: String = STD_TAG_NAMES[usize(bound.tag)]
+                    tables::Target.Std => {
+                        let text: String = tables::STD_TAG_NAMES[usize(bound.tag)]
                         diags->add(
                             src,
                             b.start,
@@ -2958,17 +2691,17 @@ fn conditions_of_line(
                             "remove `${text}` here",
                         )
                     }
-                    Target.Iface => {}
+                    tables::Target.Iface => {}
                 }
                 continue
             }
             out.conditions->push(
-                Condition{
+                tables::Condition{
                     on: on,
                     parameter: parameter,
                     bound: bound,
                     at: b.start,
-                    part: ObjectRef{ id: u32(j) },
+                    part: tables::ObjectRef{ id: u32(j) },
                 },
             )
         }
@@ -2979,14 +2712,14 @@ fn conditions_of_line(
     return out
 }
 
-fn package_conformance_scoped(pending: mut ?RulesDeferredArgs, c: mut Rules) !BodyError {
+fn package_conformance_scoped(pending: mut ?RulesDeferredArgs, c: mut Rules) !tables::BodyError {
     if pending == null {
         return
     }
     c.refused = ""
-    try c->check_std_later(mut pending.standard, HASH_TAG)
-    try c->check_std_later(mut pending.standard, EQ_TAG)
-    try c->check_std_later(mut pending.standard, THREAD_TAG)
-    try c->check_std_later(mut pending.standard, CLONE_TAG)
+    try c->check_std_later(mut pending.standard, tables::HASH_TAG)
+    try c->check_std_later(mut pending.standard, tables::EQ_TAG)
+    try c->check_std_later(mut pending.standard, tables::THREAD_TAG)
+    try c->check_std_later(mut pending.standard, tables::CLONE_TAG)
     try c->check_pointer_args(pending.pointers)
 }

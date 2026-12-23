@@ -1,11 +1,12 @@
-import kova_compiler::ast
 import c
 import std
 import std::math
-import kova_compiler::host
-import kova_compiler::diag
-import kova_compiler::parser
+import kova_compiler::ast
 import kova_compiler::checked
+import kova_compiler::diag
+import kova_compiler::host
+import kova_compiler::parser
+import kova_compiler::tables
 
 // `own x` at a value written `value`: the `own` node, or null.
 fn own_mark(arena: ast::Arena, value: ast::ExprRef) ?ast::ExprRef {
@@ -29,9 +30,6 @@ fn past_own(arena: ast::Arena, value: ast::ExprRef) ast::ExprRef {
     }
 }
 
-// The bit of `std::AnyThread` among a row's interfaces of `std`.
-const ANY_THREAD: u8 = 16
-
 fn (c: mut Rules)->new_expr(t: checked::Type, kind: checked::ExprKind) checked::ExprId {
     var intent = checked::Intent{ .. }
     match kind {
@@ -44,7 +42,7 @@ fn (c: mut Rules)->new_expr(t: checked::Type, kind: checked::ExprKind) checked::
         checked::ExprKind.Call => {
             if c.input.field_defaults.collecting {
                 c.rows.default_calls->push(
-                    DefaultCall{ ordinal: c.out.expr_count(), slot: kind.call.func },
+                    tables::DefaultCall{ ordinal: c.out.expr_count(), slot: kind.call.func },
                 )
             }
         }
@@ -58,20 +56,23 @@ fn (c: mut Rules)->new_expr(t: checked::Type, kind: checked::ExprKind) checked::
     return c.out->add_expr(checked::Expr{ type: t, kind: kind, intent: intent, .. })
 }
 
-fn (c: mut Rules)->stands_for(from: checked::Type, to: checked::Type) bool!BodyError {
-    let f: ?RulesTypesFuncOf = try c->types_func_of(from)
+fn (c: mut Rules)->stands_for(from: checked::Type, to: checked::Type) bool!tables::BodyError {
+    let f: ?tables::RulesTypesFuncOf = try c->types_func_of(from)
     if f == null {
         return false
     }
-    let t: ?RulesTypesFuncOf = try c->types_func_of(to)
+    let t: ?tables::RulesTypesFuncOf = try c->types_func_of(to)
     if t == null || f.count != t.count || f.ret != t.ret {
         return false
     }
-    let a: TypeRow = c.input.types.row(f.index)
-    let b: TypeRow = c.input.types.row(t.index)
+    let a: tables::TypeRow = c.input.types.row(f.index)
+    let b: tables::TypeRow = c.input.types.row(t.index)
     for k, m in a.shape().modes {
-        let n: ParamMode = b.shape().modes[k]
-        if a.args[k] != b.args[k] || !(m == n || (m != ParamMode.Own && n == ParamMode.Own)) {
+        let n: tables::ParamMode = b.shape().modes[k]
+        if (
+            a.args[k] != b.args[k]
+            || !(m == n || (m != tables::ParamMode.Own && n == tables::ParamMode.Own))
+        ) {
             return false
         }
     }
@@ -83,7 +84,10 @@ enum RulesBorrowAs implements std::Equality {
     Upcast,
 }
 
-fn (c: mut Rules)->borrow_kind(t: checked::Type, want: checked::Type) ?RulesBorrowAs!BodyError {
+fn (c: mut Rules)->borrow_kind(
+    t: checked::Type,
+    want: checked::Type,
+) ?RulesBorrowAs!tables::BodyError {
     if t == want {
         return null
     }
@@ -100,14 +104,14 @@ fn (c: mut Rules)->borrow_kind(t: checked::Type, want: checked::Type) ?RulesBorr
         if w == null {
             panic("the target interface must still exist")
         }
-        let info: TypeRow = c.input.types.row(w)
+        let info: tables::TypeRow = c.input.types.row(w)
         if (
             c.source_in_std(info.src)
             && (
                 info.name == "std::Format"
                 || (
                     info.name == "std::AnyThread"
-                    && ((try c->table_type_at(from)).std_ifaces & ANY_THREAD) != 0
+                    && ((try c->table_type_at(from)).std_ifaces & tables::ANY_THREAD) != 0
                 )
             )
         ) {
@@ -121,7 +125,10 @@ fn (c: mut Rules)->borrow_kind(t: checked::Type, want: checked::Type) ?RulesBorr
     return null
 }
 
-fn (c: mut Rules)->coerce(v: checked::ExprId, want: ?checked::Type) checked::ExprId!BodyError {
+fn (c: mut Rules)->coerce(
+    v: checked::ExprId,
+    want: ?checked::Type,
+) checked::ExprId!tables::BodyError {
     let t: checked::Type = c.out.expr(v).type
     if want == null || t == checked::ERR || t == want {
         return v
@@ -253,22 +260,22 @@ fn closed_into(into: String) bool {
 pub fn (c: mut Rules)->sig_type(
     sig: RulesSignature,
     type_args: checked::Run<checked::Type>,
-) checked::Type!BodyError {
+) checked::Type!tables::BodyError {
     // A call projection can omit parameters supplied by the receiver.
     // A function value substitutes the whole declaration, including those.
-    let row: SignatureRow = (try c->signature_declaration(sig)).clone()
-    let s: Callee = row.callee
+    let row: tables::SignatureRow = (try c->signature_declaration(sig)).clone()
+    let s: tables::Callee = row.callee
     let ret: ?checked::Type = s.types.ret
     let params: checked::Run<checked::Type> = c.out->add_types(s.type_params)
-    var modes = List<ParamMode>.new()
+    var modes = List<tables::ParamMode>.new()
     var args = List<checked::Type>.new()
     for param in s.types.params {
         if param.writable {
-            modes->push(ParamMode.Mut)
+            modes->push(tables::ParamMode.Mut)
         } else if param.owned {
-            modes->push(ParamMode.Own)
+            modes->push(tables::ParamMode.Own)
         } else {
-            modes->push(ParamMode.Borrow)
+            modes->push(tables::ParamMode.Borrow)
         }
         let t: checked::Type = param.type
         let a: checked::Type = try c->types_subst(t, params, type_args)
@@ -284,16 +291,16 @@ pub fn (c: mut Rules)->sig_type(
         }
         args->push(r)
     }
-    return try c->types_function(FuncShape{ modes: own modes, ret: ret != null }, args)
+    return try c->types_function(tables::FuncShape{ modes: own modes, ret: ret != null }, args)
 }
 
-pub fn (c: mut Rules)->fn_example(t: checked::Type) String!BodyError {
-    let f: ?RulesTypesFuncOf = try c->types_func_of(t)
+pub fn (c: mut Rules)->fn_example(t: checked::Type) String!tables::BodyError {
+    let f: ?tables::RulesTypesFuncOf = try c->types_func_of(t)
     if f == null {
         panic("expected a function type")
     }
-    let row: TypeRow = c.input.types.row(f.index).clone()
-    let shape: ?FuncShape = row.func
+    let row: tables::TypeRow = c.input.types.row(f.index).clone()
+    let shape: ?tables::FuncShape = row.func
     if shape == null {
         panic("expected function parameters")
     }
@@ -304,7 +311,7 @@ pub fn (c: mut Rules)->fn_example(t: checked::Type) String!BodyError {
             out->append(", ")
         }
         let i: usize = math::min(k, 25)
-        let mode: ParamMode = shape.modes[k]
+        let mode: tables::ParamMode = shape.modes[k]
         out->append("${letters[i..<(i + 1)]}: ${mode.mode_word()}${try c->type_text(row.args[k])}")
     }
     out->append(")")
@@ -331,7 +338,7 @@ fn part_eql_path(a: []checked::Part, b: []checked::Part) bool {
     return true
 }
 
-pub fn (c: mut Rules)->no_copy(t: checked::Type) ?String!BodyError {
+pub fn (c: mut Rules)->no_copy(t: checked::Type) ?String!tables::BodyError {
     if t == checked::ERR {
         return null
     }
@@ -475,7 +482,7 @@ fn (u: mut RulesViewUses)->ret(r: ast::Return, arena: ast::Arena) ast::Walked {
     return ast::Walked.Next
 }
 
-pub fn (c: mut Rules)->copy_of(written: String, t: ?checked::Type) ?String!BodyError {
+pub fn (c: mut Rules)->copy_of(written: String, t: ?checked::Type) ?String!tables::BodyError {
     let start: usize
     if written.starts_with("own ") {
         start = 4
@@ -540,14 +547,14 @@ fn moved_text(text: String, span: [2]u32, start: u32, end: u32, middle: String) 
     if (
         a >= lo + 4
         && text[(a - 4)..<a] == "own "
-        && (a == lo + 4 || !helpers_is_name_byte(text[a - 5]))
+        && (a == lo + 4 || !tables::helpers_is_name_byte(text[a - 5]))
     ) {
         a -= 4
         // Remove the grouping in `(own x).f()`, not the arguments of `f(own x)`.
         let opened: bool = (
             a > lo
             && text[a - 1] == '('
-            && (a - 1 == lo || !(helpers_is_name_byte(text[a - 2]) || text[a - 2] == '>'))
+            && (a - 1 == lo || !(tables::helpers_is_name_byte(text[a - 2]) || text[a - 2] == '>'))
         )
         if opened && b + 1 < hi && text[b] == ')' && text[b + 1] == '.' {
             a -= 1

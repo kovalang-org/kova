@@ -1,10 +1,11 @@
 import std
-import kova_compiler::std_assets
 import std::testing
 import kova_compiler::ast
 import kova_compiler::checked
 import kova_compiler::diag
 import kova_compiler::parser
+import kova_compiler::std_assets
+import kova_compiler::tables
 
 test "conditions keep the resolved bound and isolate a failed target" (io: std::Io) {
     var src = diag::Source.init(
@@ -13,24 +14,26 @@ test "conditions keep the resolved bound and isolate a failed target" (io: std::
     )
     var diags = diag::DiagnosticList{ .. }
     let file: ast::File = try parser::parse(mut src, mut diags, io)
-    var units: [_]Unit = [Unit{ src: own src, file: own file, .. }]
-    var d: Declared = try collect_scopes(units, Request{ .. }, null, mut diags)
-    var types = TypeStore.new(null)
+    var units: [_]tables::Unit = [tables::Unit{ src: own src, file: own file, .. }]
+    var d: Declared = try collect_scopes(units, tables::Request{ .. }, null, mut diags)
+    var types = tables::TypeStore.new(null)
     var inventory = CheckInventory{ .. }
-    let gap: ?CheckGap = try check_declaration_types(
+    let gap: ?tables::CheckGap = try check_declaration_types(
         mut units,
         mut d,
         mut types,
         mut diags,
         mut inventory,
     )
-    let row: TypeRow = types.row(0)
+    let row: tables::TypeRow = types.row(0)
     testing::expect(gap == null && row.written_conditions.len() == 2)
     testing::expect(
-        row.conditions.len() == 1 && row.conditions[0].bound == Target.Std{ tag: EQ_TAG },
+        row.conditions.len() == 1
+        && row.conditions[0].bound == tables::Target.Std{ tag: tables::EQ_TAG },
     )
     testing::expect(
-        row.condition_errors.len() == 1 && row.condition_errors[0] == Target.Std{ tag: HASH_TAG },
+        row.condition_errors.len() == 1
+        && row.condition_errors[0] == tables::Target.Std{ tag: tables::HASH_TAG },
     )
     testing::expect(diags.items.len() == 1 && diags.items[0].name == "unknown-type-parameter")
     testing::expect(diags.items[0].edit[0].text == "T")
@@ -41,33 +44,41 @@ test "an extra clone bound needs a condition at the interface" {
         "main.kova",
         "pub struct Resource<T> implements std::Cleanup, std::Clone {\n",
     )
-    let origin = SourceRef.File{ index: 0 }
-    var types = TypeStore.new(null)
-    let t: checked::Type = types->append(TypeRow{ name: "T", src: origin, param: true, .. })
+    let origin = tables::SourceRef.File{ index: 0 }
+    var types = tables::TypeStore.new(null)
+    let t: checked::Type = types->append(tables::TypeRow{ name: "T", src: origin, param: true, .. })
     let p: checked::Type = types->append(
-        TypeRow{ name: "T", src: origin, param: true, std_ifaces: CLONE_BOUND, .. },
+        tables::TypeRow{ name: "T", src: origin, param: true, std_ifaces: tables::CLONE_BOUND, .. },
     )
-    let base: checked::Type = types->append(TypeRow{ name: "Resource", src: origin, .. })
-    var row = TypeRow{
+    let base: checked::Type = types->append(tables::TypeRow{ name: "Resource", src: origin, .. })
+    var row = tables::TypeRow{
         name: "Resource<T>",
         src: origin,
         generic: base.named_index(),
         args: List<checked::Type>.from([t]),
-        std_ifaces: CLONE_BOUND,
+        std_ifaces: tables::CLONE_BOUND,
         ..
     }
-    row.std_at[usize(CLONE_TAG)] = 48
-    let g = Callee{
+    row.std_at[usize(tables::CLONE_TAG)] = 48
+    let g = tables::Callee{
         slot: 1,
-        types: SignatureTypes{ .. },
+        types: tables::SignatureTypes{ .. },
         type_params: List<checked::Type>.from([p]),
         short: "clone",
         ..
     }
-    var needs = List<LineNeed>.new()
+    var needs = List<tables::LineNeed>.new()
     var diags = diag::DiagnosticList{ .. }
     added_needs(src, 0, types, row, g, g.short, "std::Clone", mut needs, mut diags)
-    line_exact(src, types, row, Target.Std{ tag: CLONE_TAG }, needs, null, mut diags)
+    line_exact(
+        src,
+        types,
+        row,
+        tables::Target.Std{ tag: tables::CLONE_TAG },
+        needs,
+        null,
+        mut diags,
+    )
     testing::expect(diags.items.len() == 1 && diags.items[0].name == "unstated-condition")
     testing::expect(
         diags.items[0].message.contains(
@@ -84,25 +95,27 @@ test "derived comparisons distinguish field failures from a written equality" (i
     )
     var diags = diag::DiagnosticList{ .. }
     let file: ast::File = try parser::parse(mut src, mut diags, io)
-    let units: [_]Unit = [Unit{ src: own src, file: own file, .. }]
-    let d: Declared = try collect_scopes(units, Request{ .. }, null, mut diags)
-    var types = TypeStore.new(null)
-    var row = TypeRow{ name: "Key", src: SourceRef.File{ index: 0 }, .. }
+    let units: [_]tables::Unit = [tables::Unit{ src: own src, file: own file, .. }]
+    let d: Declared = try collect_scopes(units, tables::Request{ .. }, null, mut diags)
+    var types = tables::TypeStore.new(null)
+    var row = tables::TypeRow{ name: "Key", src: tables::SourceRef.File{ index: 0 }, .. }
     for path in implements_of(units[0].file.decls[0]) {
         row->add_std_interface(units[0].src, path, path.text, mut diags)
     }
-    row.fields->push(Field{ name: "amount", start: 63, type: checked::TYPE_F64.optional(), .. })
+    row->add_field(
+        tables::Field{ name: "amount", start: 63, type: checked::TYPE_F64.optional(), .. },
+    )
     let t: checked::Type = types->append(own row)
-    let at: List<DeclAt> = declared_at(units)
+    let at: List<tables::DeclAt> = declared_at(units)
     testing::expect(derived_fields(units, 0, at, types, mut diags) == null)
     testing::expect(diags.items.len() == 1 && diags.items[0].name == "field-hash")
     diags.items->clear()
-    let a = ParamType{ name: "a", type: t, writable: false, owned: false, start: 0 }
-    let b = ParamType{ name: "b", type: t, writable: false, owned: false, start: 0 }
-    let c = Callee{
+    let a = tables::ParamType{ name: "a", type: t, writable: false, owned: false, start: 0 }
+    let b = tables::ParamType{ name: "b", type: t, writable: false, owned: false, start: 0 }
+    let c = tables::Callee{
         slot: 3,
-        types: SignatureTypes{
-            params: List<ParamType>.from([own a, own b]),
+        types: tables::SignatureTypes{
+            params: List<tables::ParamType>.from([own a, own b]),
             ret: checked::BOOL,
             ..
         },
@@ -118,8 +131,8 @@ test "derived comparisons distinguish field failures from a written equality" (i
             ..
         },
     ]
-    let operators: [_]DeclaredOperator = [
-        DeclaredOperator{ op: ast::Operator.Eq, name: "Key == Key", callee: own c, .. },
+    let operators: [_]tables::DeclaredOperator = [
+        tables::DeclaredOperator{ op: ast::Operator.Eq, name: "Key == Key", callee: own c, .. },
     ]
     var fixed = Map<u32, String>.new()
     check_std_functions(
@@ -141,12 +154,12 @@ test "derived comparisons distinguish field failures from a written equality" (i
 }
 
 test "a static requirement binds Self in the success of a fallible result only" {
-    var types = TypeStore.new(null)
-    let origin = SourceRef.File{ index: 0 }
+    var types = tables::TypeStore.new(null)
+    let origin = tables::SourceRef.File{ index: 0 }
     let self_type: checked::Type = types->static_self(0)
-    let owner: checked::Type = types->append(TypeRow{ name: "Page", src: origin, .. })
+    let owner: checked::Type = types->append(tables::TypeRow{ name: "Page", src: origin, .. })
     let failure: checked::Type = types->append(
-        TypeRow{ name: "Missing", src: origin, is_error: true, .. },
+        tables::TypeRow{ name: "Missing", src: origin, is_error: true, .. },
     )
     testing::expect(types->bind_self(self_type, owner) == owner)
     testing::expect(
@@ -159,26 +172,37 @@ test "a static requirement binds Self in the success of a fallible result only" 
 }
 
 test "an owner argument needs every interface in its bound, including inherited ones" {
-    var types = TypeStore.new(null)
-    let origin = SourceRef.File{ index: 0 }
+    var types = tables::TypeStore.new(null)
+    let origin = tables::SourceRef.File{ index: 0 }
     for name in ["Read", "Write", "ReadWrite"] {
-        var row = TypeRow{ name: name.clone(), src: origin, iface: ObjectRef{ id: 0 }, .. }
+        var row = tables::TypeRow{
+            name: name.clone(),
+            src: origin,
+            iface: tables::ObjectRef{ id: 0 },
+            ..
+        }
         if name == "ReadWrite" {
             row.implemented = List<u32>.from([0, 1])
         }
         types->append(own row)
     }
     let param: checked::Type = types->append(
-        TypeRow{ name: "T", src: origin, param: true, constraints: List<u32>.from([0, 1]), .. },
+        tables::TypeRow{
+            name: "T",
+            src: origin,
+            param: true,
+            constraints: List<u32>.from([0, 1]),
+            ..
+        },
     )
     let reader: checked::Type = types->append(
-        TypeRow{ name: "Reader", src: origin, implemented: List<u32>.from([0]), .. },
+        tables::TypeRow{ name: "Reader", src: origin, implemented: List<u32>.from([0]), .. },
     )
     let file: checked::Type = types->append(
-        TypeRow{ name: "File", src: origin, implemented: List<u32>.from([2]), .. },
+        tables::TypeRow{ name: "File", src: origin, implemented: List<u32>.from([2]), .. },
     )
-    testing::expect(!types.installed_owner_argument(param, reader))
-    testing::expect(types.installed_owner_argument(param, file))
+    testing::expect(!installed_owner_argument(types, param, reader))
+    testing::expect(installed_owner_argument(types, param, file))
 }
 
 test "implements and constraints resolve interface aliases before fields" (io: std::Io) {
@@ -200,17 +224,17 @@ test "implements and constraints resolve interface aliases before fields" (io: s
     let items: ast::File = try parser::parse(mut src, mut diags, io)
     let aliases: ast::File = try parser::parse(mut names, mut diags, io)
     let display: ast::File = try parser::parse(mut home, mut diags, io)
-    let units: [_]Unit = [
-        Unit{ src: own src, file: own items, .. },
-        Unit{ src: own names, file: own aliases, .. },
-        Unit{ src: own home, file: own display, .. },
+    let units: [_]tables::Unit = [
+        tables::Unit{ src: own src, file: own items, .. },
+        tables::Unit{ src: own names, file: own aliases, .. },
+        tables::Unit{ src: own home, file: own display, .. },
     ]
-    var d: Declared = try collect_scopes(units, Request{ .. }, null, mut diags)
-    var types = TypeStore.new(null)
+    var d: Declared = try collect_scopes(units, tables::Request{ .. }, null, mut diags)
+    var types = tables::TypeStore.new(null)
     try d->collect_types(units, mut types, mut diags)
     testing::expect(d.collection_gap == null && diags.items.len() == 0)
-    let item: TypeRow = types.row(0)
-    let param: TypeRow = types.row(generic_parameter_index(types.row(1).args[0]))
+    let item: tables::TypeRow = types.row(0)
+    let param: tables::TypeRow = types.row(tables::generic_parameter_index(types.row(1).args[0]))
     testing::expect(item.implemented.len() == 1 && item.implemented[0] == 4)
     testing::expect(item.implements_at[0].text == "Printable")
     testing::expect(param.constraints.len() == 1 && param.constraints[0] == 4)
@@ -220,19 +244,19 @@ test "a mismatched writable twin is named by its arrow" (io: std::Io) {
     var src = diag::Source.init("box.kova", "fn (b: mut Box)->get() mut u32 in b { return b.n }\n")
     var diags = diag::DiagnosticList{ .. }
     let file: ast::File = try parser::parse(mut src, mut diags, io)
-    let units: [_]Unit = [Unit{ src: src.clone(), file: own file, .. }]
+    let units: [_]tables::Unit = [tables::Unit{ src: src.clone(), file: own file, .. }]
     let decl: ast::Decl = units[0].file.decls[0]
     let header: ast::FnHeader
     match decl {
         ast::Decl.Func => header = ast::FnHeader.of(decl.value, src)
         _ => panic("expected a method")
     }
-    let row = TypeRow{ name: "Box", src: SourceRef.File{ index: 0 }, .. }
-    var types = TypeStore.new(null)
+    let row = tables::TypeRow{ name: "Box", src: tables::SourceRef.File{ index: 0 }, .. }
+    var types = tables::TypeStore.new(null)
     let t: checked::Type = types->append(row.clone())
-    var c = Callee{
+    var c = tables::Callee{
         slot: 1,
-        types: SignatureTypes{ ret: checked::TYPE_U32, .. },
+        types: tables::SignatureTypes{ ret: checked::TYPE_U32, .. },
         short: "get",
         on_value: true,
         view: 0,
@@ -240,17 +264,19 @@ test "a mismatched writable twin is named by its arrow" (io: std::Io) {
         twin: true,
         ..
     }
-    c.types.params->push(ParamType{ name: "b", type: t, writable: true, owned: false, start: 4 })
-    var want: PublishedSignature = c.conformance_shape()
+    c.types.params->push(
+        tables::ParamType{ name: "b", type: t, writable: true, owned: false, start: 4 },
+    )
+    var want: tables::PublishedSignature = c.conformance_shape()
     want.place = 0
-    var needs = List<LineNeed>.new()
+    var needs = List<tables::LineNeed>.new()
     var fixed = Map<u32, String>.new()
     check_interface_member(
         units,
         src,
         0,
         row,
-        Path{ start: 0, text: "View", segments: 1 },
+        tables::Path{ start: 0, text: "View", segments: 1 },
         src,
         header,
         want,
@@ -279,10 +305,10 @@ test "extends reports constraints and capabilities through the common name resol
     )
     var diags = diag::DiagnosticList{ .. }
     let file: ast::File = try parser::parse(mut src, mut diags, io)
-    let units: [_]Unit = [Unit{ src: own src, file: own file, .. }]
-    var d: Declared = try collect_scopes(units, Request{ .. }, null, mut diags)
-    var types = TypeStore.new(null)
-    types.collecting_declarations = true
+    let units: [_]tables::Unit = [tables::Unit{ src: own src, file: own file, .. }]
+    var d: Declared = try collect_scopes(units, tables::Request{ .. }, null, mut diags)
+    var types = tables::TypeStore.new(null)
+    types->begin_declarations(false, false)
     try d->collect_types(units, mut types, mut diags)
     testing::expect(d.collection_gap == null && diags.items.len() == 2)
     testing::expect(diags.items[0].name == "numeric-implements")
@@ -298,11 +324,11 @@ test "an explicit format takes the inherited slot and only its declaration repor
     )
     var diags = diag::DiagnosticList{ .. }
     let file: ast::File = try parser::parse(mut src, mut diags, io)
-    var units: [_]Unit = [Unit{ src: own src, file: own file, .. }]
-    var d: Declared = try collect_scopes(units, Request{ .. }, null, mut diags)
-    var types = TypeStore.new(null)
+    var units: [_]tables::Unit = [tables::Unit{ src: own src, file: own file, .. }]
+    var d: Declared = try collect_scopes(units, tables::Request{ .. }, null, mut diags)
+    var types = tables::TypeStore.new(null)
     var inventory = CheckInventory{ .. }
-    let gap: ?CheckGap = try check_declaration_types(
+    let gap: ?tables::CheckGap = try check_declaration_types(
         mut units,
         mut d,
         mut types,
@@ -311,10 +337,10 @@ test "an explicit format takes the inherited slot and only its declaration repor
     )
     testing::expect(gap == null)
     var signatures = PackageSignatures{
-        function_names: Names.over(std_assets::PrefixSection.ByName),
+        function_names: tables::Names.over(std_assets::PrefixSection.ByName),
         ..
     }
-    let interfaces: CheckedInterfaces = try check_package_interfaces(
+    let interfaces: tables::CheckedInterfaces = try check_package_interfaces(
         units,
         0,
         mut d,
@@ -334,11 +360,11 @@ test "only the conditioned instance gains the thread promise" (io: std::Io) {
     )
     var diags = diag::DiagnosticList{ .. }
     let file: ast::File = try parser::parse(mut src, mut diags, io)
-    var units: [_]Unit = [Unit{ src: own src, file: own file, .. }]
-    var d: Declared = try collect_scopes(units, Request{ .. }, null, mut diags)
+    var units: [_]tables::Unit = [tables::Unit{ src: own src, file: own file, .. }]
+    var d: Declared = try collect_scopes(units, tables::Request{ .. }, null, mut diags)
     var c: Rules = trial_rules()
     var inventory = CheckInventory{ .. }
-    let gap: ?CheckGap = try check_declaration_types(
+    let gap: ?tables::CheckGap = try check_declaration_types(
         mut units,
         mut d,
         mut c.input.types,
@@ -346,7 +372,7 @@ test "only the conditioned instance gains the thread promise" (io: std::Io) {
         mut inventory,
     )
     testing::expect(gap == null)
-    c.input.units = List<Unit>.from(own units)
+    c.input.units = List<tables::Unit>.from(own units)
     let batch: checked::Type = checked::Type.of_named(1)
     let held: checked::Type = try c->conditioned_threads(1, 0)
     testing::expect(held != batch && try c->thread_bound(held) == null)
@@ -365,16 +391,16 @@ test "a cleanup clone declared in another file adds its condition at the type" (
     var diags = diag::DiagnosticList{ .. }
     let file: ast::File = try parser::parse(mut src, mut diags, io)
     let methods: ast::File = try parser::parse(mut hooks, mut diags, io)
-    var units: [_]Unit = [
-        Unit{ src: own src, file: own file, .. },
-        Unit{ src: own hooks, file: own methods, .. },
+    var units: [_]tables::Unit = [
+        tables::Unit{ src: own src, file: own file, .. },
+        tables::Unit{ src: own hooks, file: own methods, .. },
     ]
-    let request = Request{ .. }
+    let request = tables::Request{ .. }
     var names: Declared = try collect_scopes(units, request, null, mut diags)
-    var types = TypeStore.new(null)
+    var types = tables::TypeStore.new(null)
     var inventory = CheckInventory{ .. }
     var signatures = PackageSignatures{
-        function_names: Names.over(std_assets::PrefixSection.ByName),
+        function_names: tables::Names.over(std_assets::PrefixSection.ByName),
         ..
     }
     testing::expect(
@@ -395,7 +421,7 @@ test "a cleanup clone declared in another file adds its condition at the type" (
         )
         == null,
     )
-    let result: CheckedInterfaces = try check_package_interfaces(
+    let result: tables::CheckedInterfaces = try check_package_interfaces(
         units,
         0,
         mut names,
@@ -413,49 +439,49 @@ test "a cleanup clone declared in another file adds its condition at the type" (
 
 // Accept only constraints with positive evidence; failure still needs the
 // binding diagnostic at the call or written type that supplied the argument.
-fn (s: TypeStore).installed_owner_argument(param: checked::Type, arg: checked::Type) bool {
-    return s.bounds_met(param, arg) == Has.Yes
+fn installed_owner_argument(s: tables::TypeStore, param: checked::Type, arg: checked::Type) bool {
+    return bounds_met(s, param, arg) == tables::Has.Yes
 }
 
 // Whether type argument `arg` meets all bounds of type parameter `param`:
 // Yes, No, or Unknown where a proof isn't available. An argument that is
 // an interface, a slice or a capability gets its own error.
-fn (s: TypeStore).bounds_met(param: checked::Type, arg: checked::Type) Has {
+fn bounds_met(s: tables::TypeStore, param: checked::Type, arg: checked::Type) tables::Has {
     if (
         arg == checked::ERR
         || s.iface_in(arg) != null
         || s.slice_in(arg) != null
         || s.capability_in(arg) != null
     ) {
-        return Has.Unknown
+        return tables::Has.Unknown
     }
-    if s.unconstrained_param(param) {
-        return Has.Yes
+    if unconstrained_param(s, param) {
+        return tables::Has.Yes
     }
-    let bound: ?TypeRow = s.at(param)
+    let bound: ?tables::TypeRow = s.at(param)
     if bound == null || !bound.param || bound.constraint_error {
-        return Has.Unknown
+        return tables::Has.Unknown
     }
-    if !s.lanes_met(bound, arg) {
-        return Has.No
+    if !lanes_met(s, bound, arg) {
+        return tables::Has.No
     }
-    if bound.numeric != 0 && !numeric_meets(bound.numeric, arg, s.numeric_bounds(arg)) {
-        return Has.No
+    if bound.numeric != 0 && !tables::numeric_meets(bound.numeric, arg, numeric_bounds(s, arg)) {
+        return tables::Has.No
     }
     for k in bound.constraints {
-        let met: Has = s.satisfies(arg, k)
-        if met != Has.Yes {
+        let met: tables::Has = s.satisfies(arg, k)
+        if met != tables::Has.Yes {
             return met
         }
     }
-    var out: Has = Has.Yes
-    for tag in STD_ORDER {
-        if (bound.std_ifaces & std_bit(tag)) != 0 {
-            out = out.and(s.std_bound_met(arg, tag))
+    var out: tables::Has = tables::Has.Yes
+    for tag in tables::STD_ORDER {
+        if (bound.std_ifaces & tables::std_bit(tag)) != 0 {
+            out = out.and(std_bound_met(s, arg, tag))
         }
     }
     if bound.is_error && !s.is_error(arg) {
-        return Has.No
+        return tables::Has.No
     }
     return out
 }
@@ -463,24 +489,24 @@ fn (s: TypeStore).bounds_met(param: checked::Type, arg: checked::Type) Has {
 // Whether `arg` has the interface of `std` of `tag`: by what the type is, a
 // type parameter by its constraints, any other type by its line and its type
 // arguments.
-fn (s: TypeStore).std_bound_met(arg: checked::Type, tag: u8) Has {
-    if tag == FORMAT_TAG {
-        return Has.Yes
+fn std_bound_met(s: tables::TypeStore, arg: checked::Type, tag: u8) tables::Has {
+    if tag == tables::FORMAT_TAG {
+        return tables::Has.Yes
     }
-    if tag == THREAD_TAG {
-        return has_of(s.task_thread_bound(arg) == null)
+    if tag == tables::THREAD_TAG {
+        return tables::has_of(s.task_thread_bound(arg) == null)
     }
-    return s.meets(arg, Target.Std{ tag: tag })
+    return s.meets(arg, tables::Target.Std{ tag: tag })
 }
 
 // Whether `arg` meets the vector constraint of `bound`, if it has one: every
 // vector, the float ones, the float and signed ones, or the integer ones.
-fn (types: TypeStore).lanes_met(bound: TypeRow, arg: checked::Type) bool {
+fn lanes_met(types: tables::TypeStore, bound: tables::TypeRow, arg: checked::Type) bool {
     let l: ?u8 = bound.lanes
     if l == null {
         return true
     }
-    let have: ?TypeRow = types.at(arg)
+    let have: ?tables::TypeRow = types.at(arg)
     if have != null && have.param && have.lanes != null {
         let h: u8 = have.lanes
         return l == h || l == 0 || (l == 2 && h == 1)
@@ -500,8 +526,8 @@ fn (types: TypeStore).lanes_met(bound: TypeRow, arg: checked::Type) bool {
 }
 
 // The cold scalar slice does not resolve constraints or error parameters.
-fn (types: TypeStore).unconstrained_param(t: checked::Type) bool {
-    let row: ?TypeRow = types.at(t)
+fn unconstrained_param(types: tables::TypeStore, t: checked::Type) bool {
+    let row: ?tables::TypeRow = types.at(t)
     return (
         t.depth() == 0
         && row != null
@@ -515,12 +541,12 @@ fn (types: TypeStore).unconstrained_param(t: checked::Type) bool {
     )
 }
 
-fn (s: TypeStore).numeric_bounds(t: checked::Type) u8 {
+fn numeric_bounds(s: tables::TypeStore, t: checked::Type) u8 {
     let i: ?u32 = t.named_index()
     if i == null {
         return 0
     }
-    let row: TypeRow = s.row(i)
+    let row: tables::TypeRow = s.row(i)
     if row.param {
         return row.numeric
     }
@@ -543,13 +569,13 @@ test "a failed qualified interface read leaves the next file its own imports" (i
     let first: ast::File = try parser::parse(mut bad, mut diags, io)
     let second: ast::File = try parser::parse(mut good, mut diags, io)
     let display: ast::File = try parser::parse(mut home, mut diags, io)
-    let units: [_]Unit = [
-        Unit{ src: own bad, file: own first, .. },
-        Unit{ src: own good, file: own second, .. },
-        Unit{ src: own home, file: own display, .. },
+    let units: [_]tables::Unit = [
+        tables::Unit{ src: own bad, file: own first, .. },
+        tables::Unit{ src: own good, file: own second, .. },
+        tables::Unit{ src: own home, file: own display, .. },
     ]
-    var d: Declared = try collect_scopes(units, Request{ .. }, null, mut diags)
-    var types = TypeStore.new(null)
+    var d: Declared = try collect_scopes(units, tables::Request{ .. }, null, mut diags)
+    var types = tables::TypeStore.new(null)
     try d->collect_types(units, mut types, mut diags)
     testing::expect(d.collection_gap == null && diags.items.len() == 1)
     testing::expect(diags.items[0].file == "bad.kova")
@@ -577,14 +603,14 @@ test "the same qualified interface follows each file's imports and test visibili
     other.module = "other::display"
     other.root = false
     var diags = diag::DiagnosticList{ .. }
-    var units = List<Unit>.new()
+    var units = List<tables::Unit>.new()
     for source in [first, second, third, shop, other] {
         var src: diag::Source = source.clone()
         let file: ast::File = try parser::parse(mut src, mut diags, io)
-        units->push(Unit{ src: own src, file: own file, .. })
+        units->push(tables::Unit{ src: own src, file: own file, .. })
     }
-    var d: Declared = try collect_scopes(units, Request{ .. }, null, mut diags)
-    var types = TypeStore.new(null)
+    var d: Declared = try collect_scopes(units, tables::Request{ .. }, null, mut diags)
+    var types = tables::TypeStore.new(null)
     try d->collect_types(units, mut types, mut diags)
     testing::expect(d.collection_gap == null && diags.items.len() == 1)
     testing::expect(diags.items[0].file == "second.kova" && diags.items[0].name == "test-only")

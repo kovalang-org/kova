@@ -1,38 +1,10 @@
 //! Packets exchanged by distinct checker walks. Private declarations live beside their functions.
+
 import std
-import kova_compiler::c_table
 import kova_compiler::ast
+import kova_compiler::c_table
 import kova_compiler::checked
-
-enum RulesCapability implements std::Equality {
-    Io,
-    Cpu,
-    Capability,
-}
-
-struct RulesDefaultKey implements std::Equality {
-    decl: u32,
-    field: usize,
-    expr: ObjectRef,
-}
-
-struct RulesTypeSite implements std::Equality, std::Hash {
-    src: SourceRef,
-    start: u32,
-}
-
-struct RulesAliasReference {
-    text: String,
-    index: u32,
-    constant: bool,
-}
-
-struct RulesAliasSpelling {
-    text: String,
-    declaration: ?u32,
-    references: List<RulesAliasReference> = List<RulesAliasReference>.new(),
-    repeatable: bool = true,
-}
+import kova_compiler::tables
 
 enum RulesCparam {
     Number {
@@ -56,7 +28,7 @@ struct RulesRawIo {
 
 struct RulesCloneBlocker {
     type: checked::Type,
-    bound: Target = Target.Std{ tag: CLONE_TAG },
+    bound: tables::Target = tables::Target.Std{ tag: tables::CLONE_TAG },
 }
 
 enum RulesSignatureMismatch {
@@ -67,77 +39,50 @@ enum RulesSignatureMismatch {
     Result,
 }
 
-struct RulesCallback {
-    func: u32,
-    symbol: String,
-}
-
-struct RulesBridge {
-    symbol: String,
-    native: ?String,
-    params: List<checked::ExternType>,
-    ret: checked::ExternType,
-}
-
-struct RulesMacroField {
-    holder: String,
-    field: RulesCfieldKey,
-}
-
-// A direct member uses a slot in the immutable table. A macro refers to
-// the derived place in the header's MacroFields list instead.
-const MACRO_FIELD: u32 = 0x8000_0000
-
-struct RulesCfieldKey {
-    place: List<String>,
-    offset: u64,
-    size: u64,
-    alignment: u64,
-    anonymous: bool = false,
-    macro: ?String = null,
-}
-
 // Resolve the stored C member path against the immutable header. Rows made
 // during declaration collection have no member reference; those fields are
 // direct and retain their C name, even when held members precede them. Decode
 // the C field reference and its chain of enclosing member slots.
-fn (c: mut Rules)->record_field_place(holder: u32, slot: usize) ?RulesCfieldKey!BodyError {
+fn (c: mut Rules)->record_field_place(
+    holder: u32,
+    slot: usize,
+) ?tables::RulesCfieldKey!tables::BodyError {
     var s: u32 = holder
     var k: usize = slot
     var path = List<String>.new()
     var offset: u64 = 0
     for {
         try c->stored_type_at(s)
-        let data: ?ForeignLayout = c.input.types.record_layout(checked::Type.of_named(s))
+        let data: ?tables::ForeignLayout = c.input.types.record_layout(checked::Type.of_named(s))
         if data == null || data.record == null {
             return null
         }
-        let h: ForeignHeader = c.abi_header(data.header)
+        let h: tables::ForeignHeader = c.abi_header(data.header)
         let rec: c_table::Record = h.table.records()[usize(data.record)].value
-        let field: Field = c.input.types.fields(s)[k]
-        var ref: ?ObjectRef = field.c
+        let field: tables::Field = c.input.types.fields(s)[k]
+        var ref: ?tables::ObjectRef = field.c
         if ref == null {
             for j, f in rec.fields {
                 if h.table.bytes(f.name) == field.name.bytes() {
-                    ref = placed_member(j, false)
+                    ref = tables::placed_member(j, false)
                     break
                 }
             }
         }
         if ref == null {
-            return BodyError.PrefixDamage
+            return tables::BodyError.PrefixDamage
         }
-        if (ref.id & MACRO_FIELD) != 0 {
+        if (ref.id & tables::MACRO_FIELD) != 0 {
             let header: u32 = data.header
-            let item: HeaderItem = c.input.types.c_entry(
+            let item: tables::HeaderItem = c.input.types.c_entry(
                 header,
-                HeaderList.MacroFields,
-                ref.id & ~MACRO_FIELD,
+                tables::HeaderList.MacroFields,
+                ref.id & ~tables::MACRO_FIELD,
             )
             if item.field == null {
-                return BodyError.PrefixDamage
+                return tables::BodyError.PrefixDamage
             }
-            var result: RulesCfieldKey = item.field.field.clone()
+            var result: tables::RulesCfieldKey = item.field.field.clone()
             if path.len() > 0 {
                 path->append(own result.place)
                 result.place = own path
@@ -150,7 +95,7 @@ fn (c: mut Rules)->record_field_place(holder: u32, slot: usize) ?RulesCfieldKey!
         offset += f.offset_bits / 8
         var direct: usize = k
         if f.name.len == 0 && (ref.id & 1) == 0 {
-            let outer = ObjectRef{ id: ref.id | 1 }
+            let outer = tables::ObjectRef{ id: ref.id | 1 }
             for j in 0..<k {
                 if c.input.types.fields(s)[j].c == outer {
                     direct = j
@@ -165,7 +110,7 @@ fn (c: mut Rules)->record_field_place(holder: u32, slot: usize) ?RulesCfieldKey!
             path->push(own word)
         }
         if direct == k {
-            return RulesCfieldKey{
+            return tables::RulesCfieldKey{
                 place: own path,
                 offset: offset,
                 size: f.size,
@@ -176,14 +121,14 @@ fn (c: mut Rules)->record_field_place(holder: u32, slot: usize) ?RulesCfieldKey!
         }
         let child: ?u32 = c.input.types.fields(s)[direct].type.named_index()
         if child == null {
-            return BodyError.PrefixDamage
+            return tables::BodyError.PrefixDamage
         }
         let name: String = field.name.clone()
         s = child
         try c->stored_type_at(s)
         let next: ?u32 = c.types_field(s, name)
         if next == null {
-            return BodyError.PrefixDamage
+            return tables::BodyError.PrefixDamage
         }
         k = usize(next)
     }
@@ -252,62 +197,6 @@ struct RulesDrainEnd {
     entry: RulesDrainPass,
 }
 
-// A named declaration and a pointer's native signature have distinct type
-// runs. Keep the spans in the table while checking the arguments.
-enum RulesPrototype {
-    Declared {
-        index: u32,
-    },
-    Indirect {
-        signature: u32,
-    },
-}
-
-struct RulesPrototypeRow {
-    params: c_table::TypeRun,
-    result: c_table::TypeId,
-    c_result: c_table::Span,
-    old_style: bool,
-    defined: bool,
-    variadic: bool,
-}
-
-// The fields of a C function or function type that a call uses.
-fn (h: ForeignHeader).prototype(f: RulesPrototype) RulesPrototypeRow {
-    match f {
-        RulesPrototype.Declared => {
-            let row: c_table::Function = h.table.functions()[usize(f.index)].value
-            return RulesPrototypeRow{
-                params: row.params,
-                result: row.result,
-                c_result: row.c_result,
-                old_style: row.old_style,
-                defined: row.defined,
-                variadic: row.variadic,
-            }
-        }
-        RulesPrototype.Indirect => {
-            let row: c_table::Signature = h.table.signature(f.signature)
-            return RulesPrototypeRow{
-                params: row.params,
-                result: row.result,
-                c_result: row.c_result,
-                old_style: false,
-                defined: false,
-                variadic: false,
-            }
-        }
-    }
-}
-
-// The parameter spellings are parallel to the selected type run.
-fn (h: ForeignHeader).prototype_params(f: RulesPrototype) []c_table::Span in h {
-    match f {
-        RulesPrototype.Declared => return h.table.functions()[usize(f.index)].value.c_params
-        RulesPrototype.Indirect => return h.table.signature(f.signature).c_params
-    }
-}
-
 // Before interning, a function type is a signature in its own header table.
 struct RulesHeaderFnType {
     header: u32,
@@ -315,13 +204,13 @@ struct RulesHeaderFnType {
 }
 
 // Qualify a table-local function signature with its declaring header.
-pub fn RulesHeaderFnType.of(h: ForeignHeader, signature: u32) RulesHeaderFnType {
+pub fn RulesHeaderFnType.of(h: tables::ForeignHeader, signature: u32) RulesHeaderFnType {
     return RulesHeaderFnType{ header: h.number, signature: signature }
 }
 
 // A native callback is indexed by the header that owns the type run.
 fn (c: Rules).native_callback(ft: RulesFnTypeKey) RulesHeaderFnType {
-    let r: ?ForeignLayout = c.input.types.record_layout(ft.record)
+    let r: ?tables::ForeignLayout = c.input.types.record_layout(ft.record)
     if r == null || r.signature == null {
         panic("expected a C callback")
     }
@@ -330,17 +219,17 @@ fn (c: Rules).native_callback(ft: RulesFnTypeKey) RulesHeaderFnType {
 
 struct RulesCallbackParams {
     short: String,
-    params: List<ParamType>,
+    params: List<tables::ParamType>,
     ret: ?checked::Type,
 }
 
 // Keep only the type, mode and name across a call that can intern a pointee.
-fn (c: mut Rules)->callback_params(sig: RulesSignature) RulesCallbackParams!BodyError {
-    let decl: SignatureRow = try c->signature_declaration(sig)
-    var out = List<ParamType>.new()
+fn (c: mut Rules)->callback_params(sig: RulesSignature) RulesCallbackParams!tables::BodyError {
+    let decl: tables::SignatureRow = try c->signature_declaration(sig)
+    var out = List<tables::ParamType>.new()
     for p in decl.callee.types.params {
         out->push(
-            ParamType{
+            tables::ParamType{
                 name: p.name.clone(),
                 type: p.type,
                 writable: p.writable,
@@ -357,8 +246,8 @@ fn (c: mut Rules)->callback_params(sig: RulesSignature) RulesCallbackParams!Body
 }
 
 // ExportFn's parameters and result live on the callback's function row.
-fn (c: Rules).export_shape(record: checked::Type) RulesTypesFuncOf {
-    let r: ?ForeignLayout = c.input.types.record_layout(record)
+fn (c: Rules).export_shape(record: checked::Type) tables::RulesTypesFuncOf {
+    let r: ?tables::ForeignLayout = c.input.types.record_layout(record)
     if r == null || r.callback == null {
         panic("expected an export callback")
     }
@@ -366,8 +255,8 @@ fn (c: Rules).export_shape(record: checked::Type) RulesTypesFuncOf {
     if i == null {
         panic("missing export function type")
     }
-    let info: TypeRow = c.input.types.row(i)
-    let shape: ?FuncShape = info.func
+    let info: tables::TypeRow = c.input.types.row(i)
+    let shape: ?tables::FuncShape = info.func
     if shape == null || info.generic == i {
         panic("missing export function shape")
     }
@@ -399,12 +288,12 @@ struct RulesAbiSignature {
 }
 
 // Header owning a type, independent of the current file's namespace.
-fn (c: Rules).abi_header(number: u32) ForeignHeader in c {
-    let bound: ?ForeignHeader = c.input.c
+fn (c: Rules).abi_header(number: u32) tables::ForeignHeader in c {
+    let bound: ?tables::ForeignHeader = c.input.c
     if bound != null && bound.number == number {
         return bound
     }
-    let unbound: ?ForeignHeader = c.input.headers[usize(number)]
+    let unbound: ?tables::ForeignHeader = c.input.headers[usize(number)]
     if unbound != null && unbound.number == number {
         return unbound
     }
@@ -413,7 +302,7 @@ fn (c: Rules).abi_header(number: u32) ForeignHeader in c {
 
 // Native signature slot or written callback on a function pointee.
 fn (c: Rules).abi_key(record: checked::Type) RulesAbiKey {
-    let layout: ?ForeignLayout = c.input.types.record_layout(record)
+    let layout: ?tables::ForeignLayout = c.input.types.record_layout(record)
     if layout == null {
         panic("a function pointee must have a layout")
     }
@@ -426,10 +315,10 @@ fn (c: Rules).abi_key(record: checked::Type) RulesAbiKey {
 
 // Written callback signature, whose type and mode lists belong to the type
 // store.
-fn (c: Rules).written_abi(record: checked::Type) CallbackSignature in c {
-    let layout: ?ForeignLayout = c.input.types.record_layout(record)
+fn (c: Rules).written_abi(record: checked::Type) tables::CallbackSignature in c {
+    let layout: ?tables::ForeignLayout = c.input.types.record_layout(record)
     if layout != null {
-        let callback: ?Callback = layout.callback
+        let callback: ?tables::Callback = layout.callback
         if callback != null {
             return callback.signature
         }
@@ -452,7 +341,7 @@ fn (c: Rules).abi_signature(key: RulesAbiKey) RulesAbiSignature {
             }
         }
         RulesAbiKey.Written => {
-            let ft: CallbackSignature = c.written_abi(key.record)
+            let ft: tables::CallbackSignature = c.written_abi(key.record)
             return RulesAbiSignature{ count: ft.params.len(), primitive_abi: ft.primitive_abi, .. }
         }
     }
@@ -477,7 +366,7 @@ enum RulesAbiPart {
 fn (c: Rules).abi_spelling(key: RulesAbiKey) String {
     match key {
         RulesAbiKey.Native => {
-            let h: ForeignHeader = c.abi_header(key.header)
+            let h: tables::ForeignHeader = c.abi_header(key.header)
             return h.text(h.table.signature(key.signature).spelling)
         }
         RulesAbiKey.Written => return c.written_abi(key.record).spelling.clone()
@@ -488,7 +377,7 @@ fn (c: Rules).abi_spelling(key: RulesAbiKey) String {
 fn (c: Rules).native_param_name(key: RulesAbiKey, k: usize) String {
     match key {
         RulesAbiKey.Native => {
-            let h: ForeignHeader = c.abi_header(key.header)
+            let h: tables::ForeignHeader = c.abi_header(key.header)
             return h.text(h.table.signature(key.signature).names[k])
         }
         RulesAbiKey.Written => panic("a named import must have a native signature")
@@ -553,7 +442,7 @@ enum RulesAbiType {
 // Read one node of the C table or the callback's private pointee run.
 fn (c: Rules).abi_type(part: RulesAbiPart) RulesAbiType {
     let record: checked::Type
-    let ct: CallbackCtype
+    let ct: tables::CallbackCtype
     match part {
         RulesAbiPart.Native => {
             let table: c_table::Table = c.abi_header(part.header).table
@@ -588,7 +477,7 @@ fn (c: Rules).abi_type(part: RulesAbiPart) RulesAbiType {
         }
         RulesAbiPart.Written => {
             record = part.record
-            let ft: CallbackSignature = c.written_abi(record)
+            let ft: tables::CallbackSignature = c.written_abi(record)
             let param: ?usize = part.param
             if param == null {
                 ct = ft.result.ct
@@ -602,31 +491,20 @@ fn (c: Rules).abi_type(part: RulesAbiPart) RulesAbiType {
         }
     }
     match ct {
-        CallbackCtype.Void => return RulesAbiType.Void
-        CallbackCtype.Bool => return RulesAbiType.Bool
-        CallbackCtype.Int => return RulesAbiType.Int{ value: ct.value }
-        CallbackCtype.Float => return RulesAbiType.Float{ bits: ct.bits }
-        CallbackCtype.Pointer => {
+        tables::CallbackCtype.Void => return RulesAbiType.Void
+        tables::CallbackCtype.Bool => return RulesAbiType.Bool
+        tables::CallbackCtype.Int => return RulesAbiType.Int{ value: ct.value }
+        tables::CallbackCtype.Float => return RulesAbiType.Float{ bits: ct.bits }
+        tables::CallbackCtype.Pointer => {
             return RulesAbiType.Pointer{
                 to: RulesAbiPart.Pointee{ record: record, index: ct.to },
                 const_: ct.const_,
             }
         }
-        CallbackCtype.Record => return RulesAbiType.Record{ name: ct.name.clone() }
-        CallbackCtype.Function => {
+        tables::CallbackCtype.Record => return RulesAbiType.Record{ name: ct.name.clone() }
+        tables::CallbackCtype.Function => {
             return RulesAbiType.Function{ key: c.abi_key(checked::Type.of_named(ct.row)) }
         }
-    }
-}
-
-// The C integer rank in the equality-capable checked representation.
-fn abi_rank(r: c_table::Rank) checked::ForeignRank {
-    match r {
-        c_table::Rank.Byte => return checked::ForeignRank.Byte
-        c_table::Rank.Short => return checked::ForeignRank.Short
-        c_table::Rank.Int => return checked::ForeignRank.Int
-        c_table::Rank.Long => return checked::ForeignRank.Long
-        c_table::Rank.LongLong => return checked::ForeignRank.LongLong
     }
 }
 
@@ -644,23 +522,4 @@ fn (op: RulesOpKey).tag_name() String {
         RulesOpKey.FromBigEndian => return "from_big_endian"
         RulesOpKey.ToBigEndian => return "to_big_endian"
     }
-}
-
-// Project a function shape from its row and parameter modes.
-fn (info: TypeRow).func_shape(i: u32, shape: FuncShape) RulesTypesFuncOf {
-    let n: usize = shape.modes.len()
-    let ret: ?checked::Type
-    if shape.ret {
-        ret = info.args[n]
-    } else {
-        ret = null
-    }
-    return RulesTypesFuncOf{ index: i, count: n, ret: ret }
-}
-
-// Export signatures are published in the order of their type rows.
-fn (s: mut TypeStore)->append_callback(slot: u32) checked::ExportFnId {
-    let id = checked::ExportFnId{ index: u32(s.callback_slots.len()) }
-    s.callback_slots->push(checked::Type.of_named(slot))
-    return id
 }

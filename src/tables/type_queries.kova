@@ -1,0 +1,241 @@
+import kova_compiler::checked
+import kova_compiler::diag
+
+pub fn (types: TypeStore).satisfies(t: checked::Type, to: u32) Has {
+    return types.satisfies_but(t, to, [])
+}
+
+pub fn (types: TypeStore).satisfies_but(t: checked::Type, to: u32, met: []checked::Type) Has {
+    let target: TypeRow = types.row(to)
+    if target.name == "std::Format" || target.name == "std::AnyThread" {
+        return has_of(
+            t != checked::ERR
+            && !t.is_union()
+            && types.iface_in(t) == null
+            && (target.name == "std::Format" || types.task_thread_bound(t) == null),
+        )
+    }
+    let i: ?u32 = t.named_index()
+    if i == null {
+        // Built-in implementation lines are not part of a type row.
+        if (
+            t != checked::ERR
+            && (target.name == "serde::Serialize" || target.name == "serde::Deserialize")
+        ) {
+            return Has.Unknown
+        }
+        return Has.No
+    }
+    let r: TypeRow = types.row(i)
+    if r.iface != null {
+        return Has.No
+    }
+    if target.name == "std::Error" {
+        return has_of(r.is_error)
+    }
+    if r.param {
+        for p in met {
+            if p == t {
+                return Has.Yes
+            }
+        }
+        for k in r.constraints {
+            if types.reaches(k, to) {
+                return Has.Yes
+            }
+        }
+        return Has.No
+    }
+    let d: TypeRow = types.row(r.decl(i))
+    var answer: Has = Has.No
+    for k in d.implemented {
+        if !types.reaches(k, to) {
+            continue
+        }
+        var ok: Has = Has.Yes
+        for cond in d.conditions {
+            if cond.on != Target.Iface{ index: k } || usize(cond.parameter) >= r.args.len() {
+                continue
+            }
+            let arg: checked::Type = r.args[usize(cond.parameter)]
+            let bound: Target = cond.bound
+            match bound {
+                Target.Iface => ok = ok.and(types.satisfies_but(arg, bound.index, met))
+                Target.Std => ok = ok.and(types.meets(arg, bound))
+            }
+        }
+        if ok == Has.Yes {
+            return Has.Yes
+        }
+        if ok == Has.Unknown {
+            answer = Has.Unknown
+        }
+    }
+    return answer
+}
+
+pub fn (info: TypeRow).types_decl(i: u32) u32 {
+    return info.generic ?? i
+}
+
+pub fn types_record(i: u32) RulesRecordKey {
+    return RulesRecordKey{ index: i, .. }
+}
+
+pub fn record_field(fields: []Field, name: String) ?u32 {
+    for i, f in fields {
+        if f.name == name {
+            return u32(i)
+        }
+    }
+    return null
+}
+
+pub fn types_variant_record(i: u32, v: u32) RulesRecordKey {
+    return RulesRecordKey{ index: i, variant: v }
+}
+
+// Modes and parameter types are the first count entries of func.modes and args at index.
+pub struct RulesTypesFuncOf {
+    pub index: u32,
+    pub count: usize,
+    pub ret: ?checked::Type,
+}
+
+pub fn (k: RulesCapability).capability_type_name() String {
+    match k {
+        RulesCapability.Io => return "std::Io"
+        RulesCapability.Cpu => return "std::Cpu"
+        RulesCapability.Capability => return "std::Capability"
+    }
+}
+
+pub fn (k: RulesCapability).word() String {
+    match k {
+        RulesCapability.Io => return "io"
+        RulesCapability.Cpu => return "cpu"
+        RulesCapability.Capability => return "capability"
+    }
+}
+
+pub fn (k: RulesCapability).param() String {
+    match k {
+        RulesCapability.Io => return "io: std::Io"
+        RulesCapability.Cpu => return "cpu: std::Cpu"
+        RulesCapability.Capability => return "capability: std::Capability"
+    }
+}
+
+pub fn (a: Target).target_eql(b: Target) bool {
+    return a == b
+}
+
+pub fn (s: mut TypeStore)->types_claim(src: SourceRef, at: u32) bool {
+    for x in s.endless_sites() {
+        if x.src == src && x.at == at {
+            return false
+        }
+    }
+    let job: ?usize = s.book_job()
+    let entry = RulesEndless{ src: src, at: at, .. }
+    if job != null {
+        s.jobs[job].endless->push(entry)
+    } else {
+        s.endless->push(entry)
+    }
+    return true
+}
+
+pub fn (via: BlameRoute).held() ?String {
+    match via {
+        BlameRoute.Eq => return "`==`"
+        BlameRoute.Ord => return "`<`"
+        BlameRoute.Hash => return "`.hash()`"
+        BlameRoute.Drop => return "drop"
+        BlameRoute.Clone => return "`.clone()`"
+        BlameRoute.Index => return "`[]`"
+        BlameRoute.Constraint, BlameRoute.Format, BlameRoute.Table => return null
+    }
+}
+
+pub fn type_growth(diags: mut diag::DiagnosticList, src: diag::Source, at: u32, name: String) {
+    diags->add(
+        src,
+        at,
+        "endless-instance",
+        "`${name}` holds an instance of a generic type whose type arguments hold its own, which holds a bigger one, and so on without end",
+        "hold `${name}` itself, with its own type parameters, where it holds an instance of itself",
+    )
+}
+
+pub fn (k: RulesCapability).pass_fix() String {
+    let from: String
+    match k {
+        RulesCapability.Io => from = " from `main`"
+        _ => from = ""
+    }
+    return "take `${k.param()}` as the last parameter of each function that needs it, and pass `${k.word()}` down${from}"
+}
+
+// The job owns its scratch entries; without a job they belong to the store.
+fn (s: TypeStore).book_job() ?usize {
+    if s.jobs.len() == 0 {
+        return null
+    }
+    return s.jobs.len() - 1
+}
+
+pub fn (s: mut TypeStore)->mark_c_name(header: u32, name: String, declares: bool) {
+    let old: ?bool = s.c_name_use(header, name)
+    if old != null && (old || !declares) {
+        return
+    }
+    let job: ?usize = s.book_job()
+    if job != null {
+        let at: usize = s->usage(job, header)
+        s.jobs[job].c.layer[at].used->put_name(name, declares)
+    } else {
+        for s.headers.len() <= usize(header) {
+            s.headers->push(HeaderUse{ .. })
+        }
+        s.headers[usize(header)].used->put_name(name, declares)
+    }
+}
+
+pub fn (s: mut TypeStore)->usage(job: usize, header: u32) usize {
+    for at, entry in s.jobs[job].c.layer {
+        if entry.header == header {
+            return at
+        }
+    }
+    // No entry here yet: all three counts still come from the input.
+    let from: [3]u32 = [
+        s.c_count(header, HeaderList.MacroFields),
+        s.c_count(header, HeaderList.Callbacks),
+        s.c_count(header, HeaderList.PointerCalls),
+    ]
+    let at: usize = s.jobs[job].c.layer.len()
+    s.jobs[job].c.layer->push(Usage{ header: header, from: from, .. })
+    return at
+}
+
+pub fn (s: mut TypeStore)->add_c_entry(header: u32, list: HeaderList, item: own HeaderItem) u32 {
+    let k: u32 = s.c_count(header, list)
+    let job: ?usize = s.book_job()
+    let column: usize
+    match list {
+        HeaderList.MacroFields => column = 0
+        HeaderList.Callbacks => column = 1
+        HeaderList.PointerCalls => column = 2
+    }
+    if job != null {
+        let at: usize = s->usage(job, header)
+        s.jobs[job].c.layer[at].added[column]->push(own item)
+    } else {
+        for s.headers.len() <= usize(header) {
+            s.headers->push(HeaderUse{ .. })
+        }
+        s.headers[usize(header)].lists[column]->push(own item)
+    }
+    return k
+}

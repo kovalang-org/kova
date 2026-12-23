@@ -1,11 +1,13 @@
 //! Arithmetic on constants of a type parameter: `T.MAX / 2`, `(1 << 7) +% 1`.
 //! It overflows or not by the type each instance gives, so it is an error only
 //! where no admitted type holds the result, or a float width isn't finite.
+
 import std::math
 import std::mem
 import kova_compiler::ast
 import kova_compiler::checked
 import kova_compiler::diag
+import kova_compiler::tables
 
 // What working out constants of a type parameter for each type it admits shows.
 enum ParameterFault {
@@ -29,7 +31,7 @@ fn (s: mut Walk)->lend(b: mut BodyInput, src: diag::Source) Rules {
         file: ast::File{ imports: List<ast::Import>.new(), decls: List<ast::Decl>.new(), .. },
         decl: 0,
         file_name: checked::EMPTY_TEXT,
-        input: mem::replace(mut b, BodyInput.new(TypeStore.new(null))),
+        input: mem::replace(mut b, BodyInput.new(tables::TypeStore.new(null))),
         out: mem::replace(mut s.out, checked::Bodies.new()),
         diags: diag::DiagnosticList{ .. },
         warnings: diag::DiagnosticList{ .. },
@@ -56,9 +58,11 @@ fn (s: Walk).parameter_operator(
     }
     match op {
         ast::BinOp.Add, ast::BinOp.Sub, ast::BinOp.Mul => return true
-        ast::BinOp.Div, ast::BinOp.Rem => return grant_met(bounds, RulesGrantKey.Divide)
+        ast::BinOp.Div, ast::BinOp.Rem => {
+            return tables::grant_met(bounds, tables::RulesGrantKey.Divide)
+        }
         ast::BinOp.Shl, ast::BinOp.Shr => {
-            if !grant_met(bounds, RulesGrantKey.Bits) {
+            if !tables::grant_met(bounds, tables::RulesGrantKey.Bits) {
                 return false
             }
             // A written amount has to be one the narrowest type shifts by.
@@ -69,7 +73,7 @@ fn (s: Walk).parameter_operator(
                 _ => return true
             }
         }
-        _ => return op.is_arithmetic() && grant_met(bounds, RulesGrantKey.Bits)
+        _ => return op.is_arithmetic() && tables::grant_met(bounds, tables::RulesGrantKey.Bits)
     }
 }
 
@@ -82,7 +86,7 @@ fn (s: mut Walk)->parameter_step(
     let t: checked::Type = s.out.expr(id).type
     let bounds: u8 = b.types.param_numeric_bound(t)
     var c: Rules = s->lend(mut b, src)
-    let found: ParameterFault!BodyError = c->parameter_value(id, t, bounds)
+    let found: ParameterFault!tables::BodyError = c->parameter_value(id, t, bounds)
     s->reclaim(mut b, mut c)
     s.parameter_constants->add(id.index)
     if found.error != null {
@@ -95,7 +99,7 @@ fn (c: mut Rules)->parameter_value(
     id: checked::ExprId,
     t: checked::Type,
     bounds: u8,
-) ParameterFault!BodyError {
+) ParameterFault!tables::BodyError {
     let types = RulesFoldTypes{ body: true, .. }
     let folded: ?RulesFolded = try c->fold_step(false, id, types)
     if folded == null {
@@ -113,7 +117,7 @@ fn (c: mut Rules)->parameter_value(
     var narrow: ?f64 = null
     var wide: ?f64 = null
     for member in checked::FLOATS {
-        if !numeric_admits(bounds, member) {
+        if !tables::numeric_admits(bounds, member) {
             continue
         }
         c.rows.fold_bindings->push(RulesFoldBinding{ parent: 0, param: t, member: member })
@@ -144,7 +148,7 @@ fn (c: mut Rules)->parameter_float(
     member: checked::Type,
     at: RulesFoldTypes,
     depth: u32,
-) ?f64!BodyError {
+) ?f64!tables::BodyError {
     let value: ?RulesFolded = try c->fold_value(false, id, at)
     if value != null {
         match value {
@@ -241,11 +245,6 @@ fn (s: mut Walk)->drop_inner(src: diag::Source, node: ast::Expr) {
     }
 }
 
-// Any float, or a parameter that only a float is given for.
-fn (types: TypeStore).floats(t: checked::Type) bool {
-    return t.is_float() || grant_met(types.param_numeric_bound(t), RulesGrantKey.Float)
-}
-
 // Whether a step on `lhs` and `rhs` differs with a parameter's width. It is
 // worked out only where the other side is a constant, too.
 fn (s: Walk).width_step(lhs: checked::ExprId, rhs: checked::ExprId) bool {
@@ -276,7 +275,7 @@ fn (s: mut Walk)->width_constant(
     s.width_constants->add(made.index)
     var c: Rules = s->lend(mut b, src)
     c.file.arena = a.clone()
-    let found: bool!BodyError = c->scan_in(e, made, false)
+    let found: bool!tables::BodyError = c->scan_in(e, made, false)
     s->reclaim(mut b, mut c)
     if found.error != null {
         return s->stop(25)
@@ -352,7 +351,14 @@ fn (s: mut Walk)->parameter_fault(
             let message: String = float_message(x, ty)
             let both: bool = fault.narrow != null && fault.wide != null
             if both && float_name(fault.wide ?? 0, ty) == name {
-                s->control_fix(b, src, at, "not-finite", own message, RulesEdit.of(node, own name))
+                s->control_fix(
+                    b,
+                    src,
+                    at,
+                    "not-finite",
+                    own message,
+                    tables::RulesEdit.of(node, own name),
+                )
             } else {
                 let width: String
                 if fault.narrow != null {
@@ -412,9 +418,9 @@ fn (s: mut Walk)->parameter_literal(
         return true
     }
     let p: String = b.table_type_name(t, src, b.units)
-    let spelled: String = spelled_in(bounds)
+    let spelled: String = tables::spelled_in(bounds)
     for member in checked::INTEGERS {
-        if numeric_admits(bounds, member) && !value.fits(member) {
+        if tables::numeric_admits(bounds, member) && !value.fits(member) {
             let floor: String
             if value.negative {
                 floor = "i32"
@@ -426,7 +432,7 @@ fn (s: mut Walk)->parameter_literal(
                 src,
                 at,
                 "literal-range",
-                "`${text}` is ${value.text()}, which doesn't fit every type `${spelled}` admits: `${SPELLINGS[usize(member.word())]}`, given for `${p}`, ${holds}",
+                "`${text}` is ${value.text()}, which doesn't fit every type `${spelled}` admits: `${tables::SPELLINGS[usize(member.word())]}`, given for `${p}`, ${holds}",
                 numeric_convert_fix(bounds, p, "${floor}(${source_of(src, a, e)})"),
             )
             return true
@@ -444,7 +450,7 @@ fn (s: mut Walk)->parameter_shift(
     t: checked::Type,
 ) bool {
     let bounds: u8 = b.types.param_numeric_bound(t)
-    if !grant_met(bounds, RulesGrantKey.Bits) {
+    if !tables::grant_met(bounds, tables::RulesGrantKey.Bits) {
         return false
     }
     let k: ast::ExprKind = a.expr(e).kind
@@ -459,9 +465,9 @@ fn (s: mut Walk)->parameter_shift(
                     if amount.negative || amount.magnitude < 8 {
                         return false
                     }
-                    let spelled: String = spelled_in(bounds)
+                    let spelled: String = tables::spelled_in(bounds)
                     let narrow: String
-                    if (bounds & SIGNED_BOUND) != 0 {
+                    if (bounds & tables::SIGNED_BOUND) != 0 {
                         narrow = "i8"
                     } else {
                         narrow = "u8"
@@ -493,12 +499,12 @@ fn (s: mut Walk)->parameter_zero(
     divisor: ast::ExprRef,
     bounds: u8,
 ) bool {
-    if (op != ast::BinOp.Div && op != ast::BinOp.Rem) || (bounds & INTEGER_BOUND) == 0 {
+    if (op != ast::BinOp.Div && op != ast::BinOp.Rem) || (bounds & tables::INTEGER_BOUND) == 0 {
         return false
     }
     var work = FoldWork.new()
     for member in checked::INTEGERS {
-        if !numeric_admits(bounds, member) {
+        if !tables::numeric_admits(bounds, member) {
             continue
         }
         let value: ?Exact = work->literal(a, divisor, Range.of(member))

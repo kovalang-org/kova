@@ -1,0 +1,262 @@
+import c
+import kova_compiler::c_table
+import kova_compiler::host
+
+pub struct RulesIdentityResult {
+    pub text: String = "",
+    pub yes: bool = false,
+    pub failure: ?BodyError = null,
+}
+
+pub fn (h: ForeignHeader).foreign_record_name(w: mut String, spelling: String) {
+    if spelling.starts_with("struct ") || spelling.starts_with("union ") {
+        w->append(identity_part(spelling))
+        return
+    }
+    let end: usize = spelling.index_of(".") ?? spelling.len()
+    let root: String = spelling[..<end]
+    var canonical: String = root.clone()
+    for td in h.table.typedefs() {
+        let t: c_table::Ctype = h.table.type_at(td.value.type_)
+        match t {
+            c_table::Ctype.Record => {
+                if h.table.bytes(t.name) != root.bytes() {
+                    continue
+                }
+                let name: String = h.text(td.name)
+                if name < canonical {
+                    canonical = own name
+                }
+            }
+            _ => {}
+        }
+    }
+    let path: String = spelling[end..]
+    w->append("${canonical.len() + path.len()}:${canonical}${path}")
+}
+
+pub fn (h: ForeignHeader).opaque_callback(w: mut String, ft: u32) {
+    for td in h.table.typedefs() {
+        if h.callback_path(mut w, h.table.type_at(td.value.type_), ft) {
+            let name: String = h.text(td.name)
+            w->append("T${name.len()}:${name}")
+            return
+        }
+    }
+    for record in h.table.records() {
+        for field in record.value.fields {
+            if h.callback_path(mut w, h.table.type_at(field.type_), ft) {
+                w->append("M")
+                h.foreign_record_name(mut w, h.text(record.name))
+                w->append(identity_part(h.text(field.name)))
+                return
+            }
+        }
+    }
+    for f in h.table.functions() {
+        let t = c_table::Ctype.Function{ signature: f.value.signature }
+        let name: String = h.text(f.name)
+        if h.callback_path(mut w, t, ft) {
+            w->append("F${name.len()}:${name}")
+            return
+        }
+        if h.signature_path(mut w, f.value.params, f.value.result, ft) {
+            w->append("D${name.len()}:${name}")
+            return
+        }
+    }
+    panic("a callback has no declaration in its header")
+}
+
+pub struct RulesForeignIdentity {
+    pub t: c_table::Ctype,
+    pub path: ?u32,
+    pub yes: bool = false,
+}
+
+export fn rules_foreign_identity_continue(
+    out: mut RulesIdentityResult,
+    h: ForeignHeader,
+    turn: mut RulesForeignIdentity,
+) {
+    if turn.path != null {
+        turn.yes = h.callback_path(mut out.text, turn.t, turn.path)
+    } else {
+        var seen = Map<u32, EncodedFunction>.new()
+        turn.yes = h.write_foreign_type(mut out.text, turn.t, mut seen)
+    }
+}
+
+#c(blocks)
+fn (h: ForeignHeader).callback_path(w: mut String, t: c_table::Ctype, ft: u32) bool {
+    if host::stack_low() {
+        var out = RulesIdentityResult{ .. }
+        var turn = RulesForeignIdentity{ t: t, path: ft, .. }
+        let err: i32 = c::kova_host_fresh_stack(
+            rules_foreign_identity_continue,
+            mut out,
+            h,
+            mut turn,
+        )
+        if err != 0 {
+            panic("could not start a thread for a deeply nested check: ${err}")
+        }
+        w->append(out.text)
+        return turn.yes
+    }
+    match t {
+        c_table::Ctype.Pointer => return h.callback_path(mut w, h.table.type_at(t.to), ft)
+        c_table::Ctype.Array => return h.callback_path(mut w, h.table.type_at(t.item), ft)
+        c_table::Ctype.Function => {
+            let f: c_table::Signature = h.table.signature(t.signature)
+            return t.signature == ft || h.signature_path(mut w, f.params, f.result, ft)
+        }
+        _ => return false
+    }
+}
+
+fn (h: ForeignHeader).signature_path(
+    w: mut String,
+    params: c_table::TypeRun,
+    result: c_table::TypeId,
+    ft: u32,
+) bool {
+    for i, param in h.table.parameters(params) {
+        if h.callback_path(mut w, h.table.type_at(param), ft) {
+            w->append("p${i}:")
+            return true
+        }
+    }
+    if !h.callback_path(mut w, h.table.type_at(result), ft) {
+        return false
+    }
+    w->append("r")
+    return true
+}
+
+pub fn (h: ForeignHeader).write_foreign_function(w: mut String, id: u32) bool {
+    var seen = Map<u32, EncodedFunction>.new()
+    return h.write_signature(mut w, id, mut seen)
+}
+
+// A subtree can appear at many different table indices. Node count
+// selects a candidate; only byte-identical wire trees share output.
+// Remember offsets, not a copy of every expanded suffix of a chain.
+pub struct EncodedFunction {
+    pub wire: c_table::Span,
+    pub start: usize,
+    pub end: usize,
+}
+
+fn (h: ForeignHeader).write_signature(
+    w: mut String,
+    id: u32,
+    seen: mut Map<u32, EncodedFunction>,
+) bool {
+    let ft: c_table::Signature = h.table.signature(id)
+    if ft.convention {
+        w->append("A")
+    } else {
+        w->append("C")
+    }
+    if ft.variadic {
+        w->append("V")
+    } else {
+        w->append("F")
+    }
+    w->append("${ft.params.len}:")
+    for param in h.table.parameters(ft.params) {
+        if !h.write_foreign_type(mut w, h.table.type_at(param), mut seen) {
+            return false
+        }
+    }
+    return h.write_foreign_type(mut w, h.table.type_at(ft.result), mut seen)
+}
+
+#c(blocks)
+fn (h: ForeignHeader).write_foreign_type(
+    w: mut String,
+    t: c_table::Ctype,
+    seen: mut Map<u32, EncodedFunction>,
+) bool {
+    if host::stack_low() {
+        var out = RulesIdentityResult{ .. }
+        var turn = RulesForeignIdentity{ t: t, path: null, .. }
+        let err: i32 = c::kova_host_fresh_stack(
+            rules_foreign_identity_continue,
+            mut out,
+            h,
+            mut turn,
+        )
+        if err != 0 {
+            panic("could not start a thread for a deeply nested check: ${err}")
+        }
+        w->append(out.text)
+        return turn.yes
+    }
+    // Fixed identity parts include their byte counts. Append them directly
+    // instead of allocating a temporary string per tag and integer rank.
+    match t {
+        c_table::Ctype.Void => w->append("4:void")
+        c_table::Ctype.Bool => w->append("4:bool")
+        c_table::Ctype.Int => {
+            w->append("3:int${t.value.bits}:")
+            if t.value.signed {
+                w->append("S")
+            } else {
+                w->append("U")
+            }
+            if t.value.char {
+                w->append("C")
+            } else {
+                w->append("I")
+            }
+            match t.value.rank {
+                c_table::Rank.Byte => w->append("4:byte")
+                c_table::Rank.Short => w->append("5:short")
+                c_table::Rank.Int => w->append("3:int")
+                c_table::Rank.Long => w->append("4:long")
+                c_table::Rank.LongLong => w->append("9:long_long")
+            }
+        }
+        c_table::Ctype.Float => w->append("5:float${t.bits}:")
+        c_table::Ctype.Record => {
+            w->append("6:record")
+            h.foreign_record_name(mut w, h.text(t.name))
+        }
+        c_table::Ctype.Array => {
+            w->append("5:array${t.len}:")
+            return h.write_foreign_type(mut w, h.table.type_at(t.item), mut seen)
+        }
+        c_table::Ctype.Pointer => {
+            w->append("7:pointer")
+            if t.const_ {
+                w->append("C")
+            } else {
+                w->append("M")
+            }
+            return h.write_foreign_type(mut w, h.table.type_at(t.to), mut seen)
+        }
+        c_table::Ctype.Function => {
+            w->append("8:function")
+            let ft: c_table::Signature = h.table.signature(t.signature)
+            let prior: ?EncodedFunction = seen.get(ft.nodes)
+            if prior != null && h.table.bytes(prior.wire) == h.table.bytes(ft.wire) {
+                let text: String = w[prior.start..<prior.end].clone()
+                w->append(text)
+                return true
+            }
+            let start: usize = w.len()
+            if !h.write_signature(mut w, t.signature, mut seen) {
+                return false
+            }
+            seen->put(ft.nodes, EncodedFunction{ wire: ft.wire, start: start, end: w.len() })
+            return true
+        }
+        c_table::Ctype.Unsupported => {
+            w->append("11:unsupported")
+            return false
+        }
+    }
+    return true
+}

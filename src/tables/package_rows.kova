@@ -1,0 +1,237 @@
+import kova_compiler::ast
+import kova_compiler::checked
+
+pub struct DeclarationRuns {
+    pub prefix_end: u32 = 0,
+    pub start: u32 = 0,
+    pub end: u32 = 0,
+}
+
+pub fn (r: DeclarationRuns).id_at(k: u32) u32 {
+    let n: u32 = r.end - r.start
+    if k < n {
+        return r.start + k
+    }
+    return k - n
+}
+
+pub struct SingleTypeParam {
+    pub diagnostic: usize,
+    pub parameter: usize,
+    pub argument: usize,
+    pub has_callback: bool,
+    pub concrete: ?checked::Type,
+}
+
+pub struct SignatureRow {
+    pub callee: Callee,
+    pub name: String,
+    // Installed and generated rows already use the declaration spelling.
+    pub declaration_name: ?String = null,
+    pub name_start: u32,
+    pub line: u32,
+    pub exported: bool = false,
+    pub is_main: bool = false,
+    pub operator: ?ast::Operator = null,
+    pub owner_text: ?String = null,
+    pub misdeclared: bool = false,
+    pub shape_error: bool = false,
+    pub view_error: bool = false,
+    pub c_call_mark: ?ast::CcallMark = null,
+    pub owner_type_params: usize = 0,
+    pub single_type_params: List<SingleTypeParam> = List<SingleTypeParam>.new(),
+    pub scope: List<Scoped> = List<Scoped>.new(),
+    pub owner_type: ?checked::Type = null,
+    pub fixed_by: ?String = null,
+    pub written: bool = false,
+    pub pair: ?u32 = null,
+}
+
+pub fn (sig: SignatureRow).any_shape() bool {
+    return sig.misdeclared || sig.shape_error
+}
+
+// Generated rows occupy installed slots but aren't declarations to suggest.
+pub fn (types: TypeStore).nominal_runs(count: u32) DeclarationRuns!RowError {
+    let base: u32 = types.frozen_len()
+    let prefix: ?Prefix = types.installed()
+    let nominal: u32
+    if prefix != null {
+        if prefix.live.len() != 0 {
+            nominal = prefix.live[0].nominal
+        } else {
+            nominal = u32(try le(try prefix.index_bytes(), 20))
+        }
+        if nominal > base {
+            return RowError.Malformed
+        }
+    } else {
+        nominal = 0
+    }
+    return DeclarationRuns{ prefix_end: nominal, start: base, end: base + count }
+}
+
+pub fn (p: Prefix).signature_row(slot: u32) SignatureRow!RowError {
+    if p.live.len() != 0 {
+        if usize(slot) >= p.live[0].sigs.len() {
+            return RowError.Malformed
+        }
+        return p.live[0].sigs[usize(slot)].clone()
+    }
+    let row: []u8 = try p.signature_bytes(slot)
+    var c = In{ form: RefForm.Image, .. }
+    let full: String = try c->text(row)
+    let public: bool = try c->flag(row)
+    let exported: bool = try c->flag(row)
+    let short: String = try c->text(row)
+    let entry: bool = try c->flag(row)
+    let op: ?ast::Operator
+    if try c->flag(row) {
+        let ops: [_]ast::Operator = [
+            ast::Operator.Neg,
+            ast::Operator.Add,
+            ast::Operator.Sub,
+            ast::Operator.Mul,
+            ast::Operator.Div,
+            ast::Operator.Eq,
+            ast::Operator.Lt,
+        ]
+        let tag: u8 = try c->byte(row)
+        if tag >= 7 {
+            return RowError.Malformed
+        }
+        op = ops[usize(tag)]
+    } else {
+        op = null
+    }
+    let owner: ?u32 = try c->maybe_word(row)
+    let owner_text: ?String = try c->maybe_text(row)
+    let on_value: bool = try c->flag(row)
+    let misdeclared: bool = try c->flag(row)
+    let shape_error: bool = try c->flag(row)
+    let src: SourceRef = try c->source(row)
+    let start_name: u32 = try c->word(row)
+    let line: u32 = try c->word(row)
+    let in_test_file: bool = try c->flag(row)
+    var signature = SignatureTypes{ .. }
+    let count: usize = try c->count(row)
+    for _ in 0..<count {
+        let name: String = try c->text(row)
+        let ty: checked::Type = try c->type(row)
+        let writable: bool = try c->flag(row)
+        let owned: bool = try c->flag(row)
+        let start: u32 = (try c->maybe_word(row)) ?? 0
+        signature.params->push(
+            ParamType{ name: own name, type: ty, writable: writable, owned: owned, start: start },
+        )
+    }
+    if try c->flag(row) {
+        signature.ret = try c->type(row)
+    }
+    signature.ret_at = try c->maybe_word(row)
+    let iterates: bool = try c->flag(row)
+    let view: ?u32 = try c->maybe_word(row)
+    let view_error: bool = try c->flag(row)
+    let place: u8 = try c->byte(row)
+    let must_use: bool = try c->flag(row)
+    let c_mark: ?u8
+    if try c->flag(row) {
+        c_mark = try c->byte(row)
+    } else {
+        c_mark = null
+    }
+    let reader: bool = try c->flag(row)
+    let parameters: usize = try c->count(row)
+    var params = List<checked::Type>.new()
+    for _ in 0..<parameters {
+        params->push(try c->type(row))
+    }
+    // The signature records which parameters come from the owner, even
+    // when the method strengthens their constraints under its own names.
+    let owner_count: u64 = try c->wide(row)
+    if owner_count > u64(parameters) || place >= 3 {
+        return RowError.Malformed
+    }
+    let mark: ?ast::CcallMark
+    if c_mark != null {
+        let marks: [_]ast::CcallMark = [
+            ast::CcallMark.NeverBlocks,
+            ast::CcallMark.Blocks,
+            ast::CcallMark.ThreadBound,
+        ]
+        if c_mark >= 3 {
+            return RowError.Malformed
+        }
+        mark = marks[usize(c_mark)]
+    } else {
+        mark = null
+    }
+    var result = SignatureRow{
+        callee: Callee{
+            slot: slot,
+            types: own signature,
+            type_params: own params,
+            short: own short,
+            owner: owner,
+            on_value: on_value,
+            iterator_: iterates,
+            view: view,
+            place: checked::RESULT_PLACES[usize(place)],
+            must_use: must_use,
+            reader_read: reader,
+            access: MemberAccess{ src: src, public: public, in_test_file: in_test_file },
+            ..
+        },
+        name: own full,
+        name_start: start_name,
+        line: line,
+        exported: exported,
+        is_main: entry,
+        operator: op,
+        owner_text: own owner_text,
+        misdeclared: misdeclared,
+        shape_error: shape_error,
+        view_error: view_error,
+        c_call_mark: mark,
+        owner_type_params: usize(owner_count),
+        ..
+    }
+    for _ in 0..<try c->count(row) {
+        var single = SingleTypeParam{
+            diagnostic: usize(try c->wide(row)),
+            parameter: usize(try c->wide(row)),
+            argument: usize(try c->wide(row)),
+            has_callback: try c->flag(row),
+            concrete: null,
+        }
+        if try c->flag(row) {
+            single.concrete = try c->type(row)
+        }
+        result.single_type_params->push(single)
+    }
+    for _ in 0..<try c->count(row) {
+        result.scope->push(Scoped{ name: try c->text(row), type: try c->type(row) })
+    }
+    if try c->flag(row) {
+        result.owner_type = try c->type(row)
+    }
+    let kinds: [_]SignatureKind = [
+        SignatureKind.Declared,
+        SignatureKind.Dispatch,
+        SignatureKind.Constraint,
+        SignatureKind.Required,
+    ]
+    let kind: u8 = try c->byte(row)
+    if kind >= 4 {
+        return RowError.Malformed
+    }
+    result.callee.kind = kinds[usize(kind)]
+    result.fixed_by = try c->maybe_text(row)
+    result.callee.twin = try c->flag(row)
+    result.written = try c->flag(row)
+    result.pair = try c->maybe_word(row)
+    if c.at != row.len() {
+        return RowError.Malformed
+    }
+    return result
+}

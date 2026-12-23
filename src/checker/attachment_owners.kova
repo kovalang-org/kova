@@ -6,13 +6,14 @@ import std::ascii
 import kova_compiler::ast
 import kova_compiler::checked
 import kova_compiler::diag
+import kova_compiler::tables
 
 const ATTACHMENT_PARTIAL: String = "attachment lookup in a partial type table"
 
 struct Attachment {
     decl: ?u32 = null,
     receiver: checked::Type = checked::ERR,
-    scope: List<Scoped> = List<Scoped>.new(),
+    scope: List<tables::Scoped> = List<tables::Scoped>.new(),
     rejected: bool = false,
     gap: ?String = null,
 }
@@ -49,7 +50,7 @@ fn optional_item(owner: String) ?OptionalItem {
             return null
         }
     }
-    if is_library_type_name(name) || checked::Type.from_name(name) != null {
+    if tables::is_library_type_name(name) || checked::Type.from_name(name) != null {
         return null
     }
     let constraints: String
@@ -62,16 +63,16 @@ fn optional_item(owner: String) ?OptionalItem {
 }
 
 fn resolve_attachment(
-    units: []Unit,
+    units: []tables::Unit,
     src: diag::Source,
     file: u32,
     f: ast::Fn,
     o: ast::Name,
     partial: bool,
     names: mut Declared,
-    types: mut TypeStore,
+    types: mut tables::TypeStore,
     diags: mut diag::DiagnosticList,
-) Attachment!RowError {
+) Attachment!tables::RowError {
     let text: String = o.text(src)
     let base: String = ast::attachment_base(text)
     let id: ?u32 = try names.lookup(types.installed(), file, base)
@@ -104,7 +105,7 @@ fn resolve_attachment(
                     }
                 }
                 let params: [_]ast::TypeParam = [own param]
-                let scope: List<Scoped> = try names.checked_params(
+                let scope: List<tables::Scoped> = try names.checked_params(
                     units,
                     file,
                     params,
@@ -113,7 +114,7 @@ fn resolve_attachment(
                     mut diags,
                 )
                 var exposure = Exposer{ name: "", part: "", public: false, .. }
-                let gap: ?CheckGap = try names->constrain(
+                let gap: ?tables::CheckGap = try names->constrain(
                     units,
                     file,
                     params,
@@ -132,8 +133,8 @@ fn resolve_attachment(
             return Attachment{ rejected: true, .. }
         }
         if base == "Self" {
-            var c: Rules = types->take_signature_reader(src, file, mut names, mut diags)
-            let known: ?String!BodyError = c->returned_type(f)
+            var c: Rules = take_signature_reader(mut types, src, file, mut names, mut diags)
+            let known: ?String!tables::BodyError = c->returned_type(f)
             if known.error == null {
                 c->self_owner(f, known)
             }
@@ -142,30 +143,30 @@ fn resolve_attachment(
             diags.* = own c.diags
             if known.error != null {
                 match known.error {
-                    BodyError.PrefixDamage => return RowError.Malformed
+                    tables::BodyError.PrefixDamage => return tables::RowError.Malformed
                     _ => return attachment_gap(own c.refused)
                 }
             }
-            var scope = List<Scoped>.new()
+            var scope = List<tables::Scoped>.new()
             if text == "Self" {
-                scope->push(Scoped{ name: "Self", type: checked::ERR })
+                scope->push(tables::Scoped{ name: "Self", type: checked::ERR })
             }
             return Attachment{ scope: own scope, rejected: true, .. }
         }
         return try missing_attachment(src, file, units, f, o, names, types, mut diags)
     }
     if types->demand(id) == null {
-        return RowError.Malformed
+        return tables::RowError.Malformed
     }
-    let row: TypeRow = types.row(id)
+    let row: tables::TypeRow = types.row(id)
     if !row.is_decl(id) || row.declared_name == null {
         return attachment_gap("attachment to a type without a nominal declaration")
     }
     let short: String = f.name.text(src)
-    if row.in_test_file && !is_test_file(src.name) {
+    if row.in_test_file && !tables::is_test_file(src.name) {
         let site: ?u32 = row.src.declaration_unit()
         if site == null {
-            return RowError.Malformed
+            return tables::RowError.Malformed
         }
         names.modules.test_only_type(src, o.start, row, site, mut diags)
     }
@@ -190,11 +191,11 @@ fn resolve_attachment(
         )
         return Attachment{ rejected: true, .. }
     }
-    let args: List<OperatorParam>
+    let args: List<tables::OperatorParam>
     if base.len() < text.len() {
-        args = operand_type_params(src, o.start, text[(base.len() + 1)..<(text.len() - 1)])
+        args = tables::operand_type_params(src, o.start, text[(base.len() + 1)..<(text.len() - 1)])
     } else {
-        args = List<OperatorParam>.new()
+        args = List<tables::OperatorParam>.new()
     }
     var fresh = List<ast::TypeParam>.new()
     for arg in args {
@@ -213,11 +214,11 @@ fn resolve_attachment(
         fresh->push(own p)
     }
     let public: bool = f.public && row.public
-    let from: SourceRef = row.src
+    let from: tables::SourceRef = row.src
     if !types.operator_home(units, src, id) {
         let home: String
         match from {
-            SourceRef.File => {
+            tables::SourceRef.File => {
                 let other: diag::Source = units[usize(from.index)].src
                 if other.in_std {
                     home = "std"
@@ -255,14 +256,21 @@ fn resolve_attachment(
         } else {
             message = "`${base}` is generic, so a function attached to it names a type parameter for each of its ${params.len()} after it, as its declaration does"
         }
-        report(mut diags, src, o.start, "type-arguments", own message, "write `${fix}`")
+        tables::report(mut diags, src, o.start, "type-arguments", own message, "write `${fix}`")
         return Attachment{ decl: id, receiver: decl, scope: attachment_fallback(params, types), .. }
     }
     if args.len() == 0 {
         return Attachment{ decl: id, receiver: decl, .. }
     }
     let inherited: List<checked::Type> = List<checked::Type>.from(params)
-    let scope: List<Scoped> = try names.checked_params(units, file, fresh, [], mut types, mut diags)
+    let scope: List<tables::Scoped> = try names.checked_params(
+        units,
+        file,
+        fresh,
+        [],
+        mut types,
+        mut diags,
+    )
     let receiver: checked::Type
     if fresh.len() != args.len() {
         let header: String = attachment_header(f, src, base, types.args_text(inherited))
@@ -293,7 +301,7 @@ fn resolve_attachment(
         receiver = read
     } else {
         var e = Exposer{ name: shown_name(f, src), part: "its signature", public: public, .. }
-        let gap: ?CheckGap = try names->constrain(
+        let gap: ?tables::CheckGap = try names->constrain(
             units,
             file,
             fresh,
@@ -314,7 +322,12 @@ fn resolve_attachment(
     return Attachment{ decl: id, receiver: receiver, scope: own scope, .. }
 }
 
-fn fresh_attachment_name(name: String, file: u32, names: Declared, types: TypeStore) bool!RowError {
+fn fresh_attachment_name(
+    name: String,
+    file: u32,
+    names: Declared,
+    types: tables::TypeStore,
+) bool!tables::RowError {
     return (
         !name.contains(":")
         && !name.contains("<")
@@ -324,15 +337,20 @@ fn fresh_attachment_name(name: String, file: u32, names: Declared, types: TypeSt
         && !name.contains(")")
         && !name.contains("!")
         && checked::Type.from_name(name) == null
-        && !is_builtin_name(name)
+        && !tables::is_builtin_name(name)
         && (try names.lookup(types.installed(), file, name)) == null
     )
 }
 
-fn attachment_fallback(params: []checked::Type, types: TypeStore) List<Scoped> {
-    var scope = List<Scoped>.new()
+fn attachment_fallback(params: []checked::Type, types: tables::TypeStore) List<tables::Scoped> {
+    var scope = List<tables::Scoped>.new()
     for t in params {
-        scope->push(Scoped{ name: types.row(generic_parameter_index(t)).name.clone(), type: t })
+        scope->push(
+            tables::Scoped{
+                name: types.row(tables::generic_parameter_index(t)).name.clone(),
+                type: t,
+            },
+        )
     }
     return scope
 }
@@ -344,19 +362,22 @@ fn foreign_attachment(
     o: ast::Name,
     base: String,
     home: String,
-    args: []OperatorParam,
+    args: []tables::OperatorParam,
     fresh: []ast::TypeParam,
-    units: []Unit,
+    units: []tables::Unit,
     names: mut Declared,
-    types: mut TypeStore,
+    types: mut tables::TypeStore,
     diags: mut diag::DiagnosticList,
-) Attachment!RowError {
+) Attachment!tables::RowError {
     let short: String = f.name.text(src)
     var shown: String = base.clone()
     let sep: ?usize = base.index_of("::")
-    if sep != null && names.files[usize(file)].lookup(names.modules, base[..<sep]) == ROOT_MODULE {
+    if (
+        sep != null
+        && names.files[usize(file)].lookup(names.modules, base[..<sep]) == tables::ROOT_MODULE
+    ) {
         let bare: String = base[(sep + 2)..]
-        if is_builtin_name(bare) {
+        if tables::is_builtin_name(bare) {
             shown = bare.clone()
         }
     }
@@ -380,9 +401,16 @@ fn foreign_attachment(
         "`${shown}` is a type of `${home}`, and only `${home}` attaches functions to it: `x.${short}()` resolves to the module that declares the type of `x`",
         "write a plain function: `${fix}`",
     )
-    let scope: List<Scoped> = try names.checked_params(units, file, fresh, [], mut types, mut diags)
+    let scope: List<tables::Scoped> = try names.checked_params(
+        units,
+        file,
+        fresh,
+        [],
+        mut types,
+        mut diags,
+    )
     var e = Exposer{ name: shown_name(f, src), part: "its signature", public: false, .. }
-    let gap: ?CheckGap = try names->constrain(
+    let gap: ?tables::CheckGap = try names->constrain(
         units,
         file,
         fresh,
@@ -400,20 +428,20 @@ fn foreign_attachment(
 fn missing_attachment(
     src: diag::Source,
     file: u32,
-    units: []Unit,
+    units: []tables::Unit,
     f: ast::Fn,
     o: ast::Name,
     names: Declared,
-    types: TypeStore,
+    types: tables::TypeStore,
     diags: mut diag::DiagnosticList,
-) Attachment!RowError {
+) Attachment!tables::RowError {
     let text: String = o.text(src)
     let base: String = ast::attachment_base(text)
     let builtin: ?checked::Type = checked::Type.from_name(text)
     let short: String = f.name.text(src)
     if (
         builtin != null
-        || is_builtin_name(base)
+        || tables::is_builtin_name(base)
         || base == "Ptr"
         || base == "AnyPtr"
         || text.contains("::")
@@ -426,7 +454,7 @@ fn missing_attachment(
                 item = item[1..<(item.len() - 1)].clone()
             }
             if try fresh_attachment_name(item, file, names, types) && plain_type_name(item) {
-                let start: u32 = operator_name_in(src.text, o.start, item)
+                let start: u32 = tables::operator_name_in(src.text, o.start, item)
                 params->push(
                     ast::TypeParam{ name: ast::Name.span(start, start + u32(item.len())), .. },
                 )
@@ -443,16 +471,16 @@ fn missing_attachment(
         return Attachment{ receiver: builtin ?? checked::ERR, rejected: true, .. }
     }
     if f.on_value {
-        var near = Nearest.of(text)
+        var near = tables::Nearest.of(text)
         for i in types.frozen_len()..<types.len() {
-            let candidate: TypeRow = types.row(i)
-            let from: SourceRef = candidate.src
+            let candidate: tables::TypeRow = types.row(i)
+            let from: tables::SourceRef = candidate.src
             match from {
-                SourceRef.File => {
+                tables::SourceRef.File => {
                     let declared: ?String = candidate.declared_name
                     let other: diag::Source = units[usize(from.index)].src
                     if declared != null && candidate.is_decl(i) && !other.in_std {
-                        if same_module(src, other) {
+                        if tables::same_module(src, other) {
                             near->add(declared, declared)
                         } else {
                             near->add(candidate.name, candidate.name)
@@ -539,7 +567,10 @@ fn interface_attachment_fix(f: ast::Fn, src: diag::Source, base: String) String 
     }
     var rendering: diag::Source = src.clone()
     let p = ast::Param{
-        name: ast::Name{ start: 0, spelling: rendering->synthesize_spelling(value_name(base)) },
+        name: ast::Name{
+            start: 0,
+            spelling: rendering->synthesize_spelling(tables::value_name(base)),
+        },
         mode: ast::Mode{ kind: ast::ModeKind.Mut, start: 0 },
         type_name: ast::Name{ start: 0, spelling: rendering->synthesize_spelling(base) },
     }
@@ -550,7 +581,7 @@ fn interface_attachment_fix(f: ast::Fn, src: diag::Source, base: String) String 
 fn attachment_owner_erred(base: String, file: u32, src: diag::Source, names: Declared) bool {
     let sep: ?usize = base.last_index_of("::")
     if sep == null {
-        return names.modules.erred.contains(key_of(src.prefix(), base))
+        return names.modules.erred.contains(tables::key_of(src.prefix(), base))
     }
     let module: ?u32 = names.files[usize(file)].lookup(names.modules, base[..<sep])
     return module != null && names.modules.erred_in(module, base[(sep + 2)..])
@@ -559,7 +590,7 @@ fn attachment_owner_erred(base: String, file: u32, src: diag::Source, names: Dec
 fn reserved_copy_method(
     src: diag::Source,
     f: ast::Fn,
-    row: TypeRow,
+    row: tables::TypeRow,
     diags: mut diag::DiagnosticList,
 ) {
     let name: String = f.name.text(src)
@@ -574,26 +605,26 @@ fn reserved_copy_method(
         f.name.start,
         "reserved-name",
         "the compiler writes `clone`, and `copy` is no function, so a function attached to ${kind} can't be named `${name}`",
-        "rename it, or remove it: plain data is copied without a word, and `${value_name(row.name)}.clone()` copies any other value",
+        "rename it, or remove it: plain data is copied without a word, and `${tables::value_name(row.name)}.clone()` copies any other value",
     )
 }
 
 fn numeric_bound_name(tag: usize) String {
-    return NUMERIC_NAMES[tag].clone()
+    return tables::NUMERIC_NAMES[tag].clone()
 }
 
 fn std_bound_name(tag: usize) String {
-    return STD_TAG_NAMES[tag].clone()
+    return tables::STD_TAG_NAMES[tag].clone()
 }
 
 fn inherit_constraints(
-    units: []Unit,
+    units: []tables::Unit,
     src: diag::Source,
     base: String,
-    scope: []Scoped,
+    scope: []tables::Scoped,
     params: []checked::Type,
     fresh: []ast::TypeParam,
-    types: mut TypeStore,
+    types: mut tables::TypeStore,
     diags: mut diag::DiagnosticList,
 ) {
     for i, x in scope {
@@ -603,11 +634,11 @@ fn inherit_constraints(
         if at == null || parent == null {
             panic("a named type parameter")
         }
-        var mine: TypeRow = types.row(at).clone()
-        let theirs: TypeRow = types.row(parent)
+        var mine: tables::TypeRow = types.row(at).clone()
+        let theirs: tables::TypeRow = types.row(parent)
         mine.is_error = mine.is_error || theirs.is_error
         let implied: bool = mine.numeric != 0
-        for tag in 0..<NUMERIC_NAMES.len() {
+        for tag in 0..<tables::NUMERIC_NAMES.len() {
             if (mine.numeric & theirs.numeric & (1 << u8(tag))) != 0 {
                 let name: String = numeric_bound_name(tag)
                 var start: u32 = n.name.start
@@ -617,7 +648,7 @@ fn inherit_constraints(
                         break
                     }
                 }
-                report(
+                tables::report(
                     mut diags,
                     src,
                     start,
@@ -628,9 +659,12 @@ fn inherit_constraints(
             }
         }
         mine.numeric |= theirs.numeric
-        for tag in 0..<STD_IFACES {
+        for tag in 0..<tables::STD_IFACES {
             let bit: u8 = 1 << u8(tag)
-            if (mine.std_ifaces & theirs.std_ifaces & bit) == 0 || (implied && bit != ANY_THREAD) {
+            if (
+                (mine.std_ifaces & theirs.std_ifaces & bit) == 0
+                || (implied && bit != tables::ANY_THREAD)
+            ) {
                 continue
             }
             let name: String = std_bound_name(tag)
@@ -641,10 +675,10 @@ fn inherit_constraints(
                     break
                 }
             }
-            if written == null && bit == ANY_THREAD && !implied {
+            if written == null && bit == tables::ANY_THREAD && !implied {
                 continue
             }
-            report(
+            tables::report(
                 mut diags,
                 src,
                 written ?? n.name.start,
@@ -661,7 +695,7 @@ fn inherit_constraints(
                     if !types.reaches(k, c) {
                         continue
                     }
-                    let constraint: TypeRow = types.row(c)
+                    let constraint: tables::TypeRow = types.row(c)
                     let name: String = constraint.spelled_in(src, units)
                     var start: u32 = n.name.start
                     for q in n.constraints {
@@ -676,7 +710,7 @@ fn inherit_constraints(
                     } else {
                         via = ", which `${types.row(k).spelled_in(src, units)}` extends"
                     }
-                    report(
+                    tables::report(
                         mut diags,
                         src,
                         start,
@@ -697,7 +731,7 @@ fn inherit_constraints(
     }
 }
 
-fn (c: mut Rules)->returned_type(f: ast::Fn) ?String!BodyError {
+fn (c: mut Rules)->returned_type(f: ast::Fn) ?String!tables::BodyError {
     let r: ?ast::Name = f.ret
     if r == null {
         return null
@@ -706,13 +740,13 @@ fn (c: mut Rules)->returned_type(f: ast::Fn) ?String!BodyError {
     let text: String = result[..<(result.index_of("!") ?? result.len())]
     let lt: ?usize = text.index_of("<")
     let base: String = text[..<(lt ?? text.len())]
-    let source: SourceRef = c.input.source_ref
+    let source: tables::SourceRef = c.input.source_ref
     try c->file_of(source)
     let id: ?u32 = try c.type_index(base)
     if id == null {
         return null
     }
-    let info: TypeRow = try c->stored_type_at(id)
+    let info: tables::TypeRow = try c->stored_type_at(id)
     if info.iface != null || info.alias != null {
         return null
     }
@@ -722,7 +756,7 @@ fn (c: mut Rules)->returned_type(f: ast::Fn) ?String!BodyError {
     } else {
         count = 0
     }
-    let from: SourceRef = info.src
+    let from: tables::SourceRef = info.src
     if !try c->same_module(from) {
         return null
     }
@@ -759,7 +793,7 @@ fn (c: mut Rules)->returned_type(f: ast::Fn) ?String!BodyError {
         }
         if (
             checked::Type.from_name(name) != null
-            || is_library_type_name(name)
+            || tables::is_library_type_name(name)
             || (try c.type_index(name)) != null
         ) {
             return null

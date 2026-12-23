@@ -7,19 +7,24 @@ import std::mem
 import kova_compiler::ast
 import kova_compiler::checked
 import kova_compiler::diag
+import kova_compiler::tables
 
 fn fold_constant_circle(
     files: []usize,
-    units: []Unit,
-    scopes: []FileScope,
+    units: []tables::Unit,
+    scopes: []tables::FileScope,
     functions: PackageFunctions,
     bindings: mut FunctionScopes,
     input: mut BodyInput,
     diags: mut diag::DiagnosticList,
     inventory: mut CheckInventory,
-    constants: mut Map<usize, Constants>,
-) ?CheckGap!RowError {
-    let table: PackageConsts = try PackageConsts.unfolded(units, input.types.installed(), constants)
+    constants: mut Map<usize, tables::Constants>,
+) ?tables::CheckGap!tables::RowError {
+    let table: tables::PackageConsts = try tables::PackageConsts.unfolded(
+        units,
+        input.types.installed(),
+        constants,
+    )
     // The first row of each file, then the end.
     var file_rows = List<usize>.new()
     var rows: usize = 0
@@ -28,22 +33,22 @@ fn fold_constant_circle(
         rows += constant_count(u.file)
     }
     file_rows->push(rows)
-    let saved: PackageConsts = mem::replace(mut input.consts, own table)
-    var stopped: ?CheckGap = null
+    let saved: tables::PackageConsts = mem::replace(mut input.consts, own table)
+    var stopped: ?tables::CheckGap = null
     for k in files {
-        let u: Unit = units[k]
-        scopes[k].file_context(u, u32(k), mut input)
+        let u: tables::Unit = units[k]
+        file_context(scopes[k], u, u32(k), mut input)
         bindings->activate(k, units, functions, mut input)
         var scratch = checked::Bodies.new()
         let run: [2]usize = [file_rows[k], file_rows[k + 1]]
         check_constant_rows(mut scratch, k, run, mut input, mut diags)
         try input.types.prefix_status()
         for row in run[0]..<run[1] {
-            let c: Constant = input.consts.values.rows[row]
-            if c.state != ConstState.Refused {
+            let c: tables::Constant = input.consts.values.rows[row]
+            if c.state != tables::ConstState.Refused {
                 continue
             }
-            let gap: CheckGap = CheckGap.of(u.src, c.name.start, c.why.clone())
+            let gap: tables::CheckGap = tables::CheckGap.of(u.src, c.name.start, c.why.clone())
             if stopped == null && inventory->stop(gap, "constant value") {
                 stopped = own gap
             }
@@ -52,13 +57,13 @@ fn fold_constant_circle(
             break
         }
     }
-    let folded: PackageConsts = mem::replace(mut input.consts, own saved)
+    let folded: tables::PackageConsts = mem::replace(mut input.consts, own saved)
     if stopped != null {
         return stopped
     }
     for k in files {
-        let u: Unit = units[k]
-        var own_rows: Constants = Constants.of(u.file, u.src, mut input)
+        let u: tables::Unit = units[k]
+        var own_rows: tables::Constants = tables::Constants.of(u.file, u.src)
         own_rows->take_rows(folded.values, file_rows[k])
         constants->put(k, own own_rows)
     }
@@ -74,17 +79,4 @@ fn constant_count(file: ast::File) usize {
         }
     }
     return count
-}
-
-// Copies the rows of the file from `from`, where they start at `first`.
-fn (dest: mut Constants)->take_rows(from: Constants, first: usize) {
-    for i in 0..<dest.rows.len() {
-        var row: Constant = from.rows[first + i].clone()
-        let root: ?u32 = row.folded
-        if root != null {
-            row.folded = dest->copy_part(from, root)
-        }
-        dest.rows[i] = own row
-        dest.declarations[i].origin = from.declarations[first + i].origin.clone()
-    }
 }

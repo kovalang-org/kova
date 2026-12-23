@@ -1,33 +1,27 @@
 import std::testing
 import kova_compiler::checked
 import kova_compiler::std_assets
+import kova_compiler::tables
 
-test "missing live rows and unbound dispatch slots refuse prefix production" {
-    var library = Prefix{ files: StdFiles.of(["example.kova"]), .. }
-    var m = checked::Module.new()
-    testing::expect(library->prepare_prefix(mut m).error != null)
-    library.live->push(LivePrefix{ .. })
-    testing::expect(library->prepare_prefix(mut m).error != null)
-    var p = LivePrefix{ .. }
-    p.sigs->push(dispatch_row(0, 0, "read", SignatureKind.Dispatch, 12))
-    testing::expect(p->close_signatures().error != null)
-}
-
-fn example_prefix(owner_type_params: usize) Prefix!RowError {
-    var p = LivePrefix{ written: 1, .. }
-    var scope = FileScope{ is_test_file: false, .. }
+fn example_prefix(owner_type_params: usize) tables::Prefix!tables::RowError {
+    var p = tables::LivePrefix{ written: 1, .. }
+    var scope = tables::FileScope{ is_test_file: false, .. }
     scope.imports->push(null)
     scope.binds->push(null)
-    p.scopes->push(BoundFile{ line_starts: List<u32>.from([0, 10]), scope: own scope })
-    p.link->push(Parts{ .. })
+    p.scopes->push(tables::BoundFile{ line_starts: List<u32>.from([0, 10]), scope: own scope })
+    p.link->push(tables::Parts{ .. })
     p.function_names->put("std::example", 0)
     p.sigs->push(
-        SignatureRow{
-            callee: Callee{
+        tables::SignatureRow{
+            callee: tables::Callee{
                 slot: 0,
-                types: SignatureTypes{ .. },
+                types: tables::SignatureTypes{ .. },
                 short: "example",
-                access: MemberAccess{ src: SourceRef.Std{ index: 0 }, public: true, .. },
+                access: tables::MemberAccess{
+                    src: tables::SourceRef.Std{ index: 0 },
+                    public: true,
+                    ..
+                },
                 ..
             },
             name: "std::example",
@@ -45,39 +39,44 @@ fn example_prefix(owner_type_params: usize) Prefix!RowError {
     let body: checked::BodyId = m.bodies->add_body(
         checked::Body{ locals: locals, stmts: checked::Run<checked::Stmt>{ .. }, .. },
     )
-    var formal = PublishedSignature{ name: "std::example", short: "example", .. }
+    var formal = tables::PublishedSignature{ name: "std::example", short: "example", .. }
     formal.params->push(
-        ParamType{ name: "x", type: checked::TYPE_U8, writable: true, owned: false, start: 0 },
+        tables::ParamType{
+            name: "x",
+            type: checked::TYPE_U8,
+            writable: true,
+            owned: false,
+            start: 0,
+        },
     )
     p.sigs[0].callee.types.params = formal.params.clone()
     p.published->push(own formal)
     p.functions->push(
         checked::Function{ name: text, file: text, params: 1, ret: null, body: body, .. },
     )
-    p.templates->put(0, LiveTemplate{ calls: List<u32>.new(), .. })
+    p.templates->put(0, tables::LiveTemplate{ calls: List<u32>.new(), .. })
     let paths: [_]String = ["example.kova"]
-    var library = Prefix{ files: StdFiles.of(paths), .. }
-    library.live->push(own p)
+    let library = tables::Prefix.of_library(tables::StdFiles.of(paths), own p)
     let stub: checked::Function = try library.source_stub(0, mut m)
     let param: checked::Local = m.bodies.local(m.bodies.body(stub.body), 0)
     testing::expect(
         param.by_ref && !param.mutable && m.bodies.local(m.bodies.body(body), 0).mutable,
     )
-    var objects = Out{ .. }
+    var objects = tables::Out{ .. }
     var sections: List<String> = try library.declaration_sections(
         mut objects,
-        PrefixValues{ .. },
+        tables::PrefixValues{ .. },
         [],
     )
     // The checker does not read the checked body rows. Supply an opaque
     // stub and mark the template present, as in the slot directory.
-    let layouts = PrefixRows.new(0, 0)
+    let layouts = tables::PrefixRows.new(0, 0)
     sections->push((own layouts).finish())
-    var stubs = PrefixRows.new(1, row_kind("checked.Function"))
+    var stubs = tables::PrefixRows.new(1, tables::row_kind("checked.Function"))
     stubs->add([])
     sections->push((own stubs).finish())
     sections->push(String.from(own objects.bytes))
-    var templates = PrefixRows.new(1, row_kind("?checker.std_prefix.Template"))
+    var templates = tables::PrefixRows.new(1, tables::row_kind("?checker.std_prefix.Template"))
     templates->add([1])
     sections->push((own templates).finish())
     let stamp = [32]u8.filled(7)
@@ -85,65 +84,75 @@ fn example_prefix(owner_type_params: usize) Prefix!RowError {
     if bytes == null {
         panic("missing prefix")
     }
-    return try Prefix.read(String.from(own bytes), stamp, paths)
+    return try tables::Prefix.read(String.from(own bytes), stamp, paths)
 }
 
 test "installed access checks validate the signature past its visibility flags" {
     var c: Rules = trial_rules()
-    c.input.written = DeclarationRuns{ start: 1, end: 1, .. }
+    c.input.written = tables::DeclarationRuns{ start: 1, end: 1, .. }
     let scan_key: RulesSignature = c.signature_scan_key(0)
-    c.input.types = TypeStore.new(try example_prefix(0))
+    c.input.types = tables::TypeStore.new(try example_prefix(0))
     testing::expect(try c->sees_function(scan_key))
     // The signature has no type parameters, so none can come from its owner.
-    c.input.types = TypeStore.new(try example_prefix(1))
+    c.input.types = tables::TypeStore.new(try example_prefix(1))
     testing::expect(c->sees_function(scan_key).error != null)
 }
 
 test "a closed prefix keeps source ordinals, lookups and signature slots" {
-    let read: Prefix = try example_prefix(0)
-    let bound: BoundFile = try read.scope(0)
+    let read: tables::Prefix = try example_prefix(0)
+    let bound: tables::BoundFile = try read.scope(0)
     testing::expect(bound.line_starts.len() == 2 && bound.line_starts[1] == 10)
     testing::expect(try read.name(std_assets::PrefixSection.ByName, "std::example") == 0)
     testing::expect(try read.name(std_assets::PrefixSection.ByName, "std::absent") == null)
-    let sig: SignatureRow = try read.signature_row(0)
+    let sig: tables::SignatureRow = try read.signature_row(0)
     testing::expect(sig.callee.short == "example" && sig.callee.access.public)
-    testing::expect(sig.callee.access.src == SourceRef.Std{ index: 0 })
+    testing::expect(sig.callee.access.src == tables::SourceRef.Std{ index: 0 })
 }
 
 test "a source prefix binds dispatch receivers and automatic format without writing an image" {
     var c: Rules = trial_rules()
     for name in ["std::Format", "std::Reader"] {
-        c.input.types->append(TypeRow{ name: name.clone(), src: SourceRef.File{ index: 0 }, .. })
+        c.input.types->append(
+            tables::TypeRow{ name: name.clone(), src: tables::SourceRef.File{ index: 0 }, .. },
+        )
     }
-    c.input.sigs->push(dispatch_row(0, 0, "format", SignatureKind.Dispatch, 8))
-    c.input.sigs->push(dispatch_row(1, 1, "read", SignatureKind.Dispatch, 12))
-    c.input.sigs->push(dispatch_row(2, 1, "format", SignatureKind.Dispatch, 0))
-    var live = LivePrefix{ .. }
+    c.input.sigs->push(dispatch_row(0, 0, "format", tables::SignatureKind.Dispatch, 8))
+    c.input.sigs->push(dispatch_row(1, 1, "read", tables::SignatureKind.Dispatch, 12))
+    c.input.sigs->push(dispatch_row(2, 1, "format", tables::SignatureKind.Dispatch, 0))
+    var live = tables::LivePrefix{ .. }
     var image = PackageImage.new(true, false)
-    var units = List<Unit>.new()
-    try live->publish_table(mut image, mut c.input, mut units, [], CheckedInterfaces{ .. })
-    let library: ?Prefix = image.library
+    var units = List<tables::Unit>.new()
+    try publish_library(
+        mut live,
+        mut image,
+        mut c.input,
+        mut units,
+        [],
+        tables::CheckedInterfaces{ .. },
+    )
+    let library: ?tables::Prefix = image.library
     if library == null {
         panic("missing source prefix")
     }
-    let p: LivePrefix = library.live[0]
-    testing::expect(p.sigs[1].owner_type == checked::Type.of_named(1))
-    testing::expect(p.sigs[1].name == "std::Reader.read")
-    testing::expect(p.sigs[2].name == "std::Reader.format")
-    testing::expect(p.sigs[2].name_start == 8 && p.sigs[2].line == 8)
+    let read: tables::SignatureRow = try library.signature_row(1)
+    let format: tables::SignatureRow = try library.signature_row(2)
+    testing::expect(read.owner_type == checked::Type.of_named(1))
+    testing::expect(read.name == "std::Reader.read")
+    testing::expect(format.name == "std::Reader.format")
+    testing::expect(format.name_start == 8 && format.line == 8)
 }
 
 test "prefix keys match the wire type names" {
-    testing::expect(SIGNATURE_KEY == row_kind("checker.tables.Signature"))
+    testing::expect(tables::SIGNATURE_KEY == tables::row_kind("checker.tables.Signature"))
     testing::expect(
-        ATTACHED_BUCKET
-        == row_kind(
+        tables::ATTACHED_BUCKET
+        == tables::row_kind(
             "[]const hash_map.Custom(checker.tables.Table.AttachedKey,u32,checker.tables.Table.AttachedKey.Context,80).KV",
         ),
     )
     testing::expect(
-        SLOTS_BUCKET
-        == row_kind(
+        tables::SLOTS_BUCKET
+        == tables::row_kind(
             "[]const hash_map.Custom([]const u8,array_list.Aligned(u32,null),hash_map.StringContext,80).KV",
         ),
     )
@@ -155,30 +164,30 @@ test "a prefix row directory must leave room for every check and end at the sect
     bytes[1] = 2
     bytes[5] = 20
     bytes[9] = 28
-    testing::expect(try row_section(bytes[1..]) == 2)
+    testing::expect(try tables::row_section(bytes[1..]) == 2)
     for end in 1..<bytes.len() {
-        testing::expect(row_section(bytes[1..<end]).error != null)
+        testing::expect(tables::row_section(bytes[1..<end]).error != null)
     }
     for end in [u32(19), 21, 29, 0xffff_ffff] {
         bytes[5..<9] = u32.to_little_endian(end)
-        testing::expect(row_section(bytes[1..]).error != null)
+        testing::expect(tables::row_section(bytes[1..]).error != null)
     }
     bytes[5..<9] = u32.to_little_endian(20)
     bytes[9] = 29
-    testing::expect(row_section(bytes[1..]).error != null)
+    testing::expect(tables::row_section(bytes[1..]).error != null)
     bytes[9] = 28
     bytes[1..<5] = u32.to_little_endian(0xffff_ffff)
-    testing::expect(row_section(bytes[1..]).error != null)
+    testing::expect(tables::row_section(bytes[1..]).error != null)
 }
 
 test "only a successful check of the same prefix row and key is reusable" {
-    let p: Prefix = try example_prefix(0)
+    let p: tables::Prefix = try example_prefix(0)
     let s = std_assets::PrefixSection.Signatures
     try p.row(s, 0, 0)
-    testing::expect(p.row(s, 0, NAME_BUCKET).error != null)
-    testing::expect(p.row(s, 0, NAME_BUCKET).error != null)
-    try p.row(s, 0, SIGNATURE_KEY)
-    try p.row(s, 0, SIGNATURE_KEY)
-    testing::expect(p.row(s, 0, NAME_BUCKET).error != null)
-    testing::expect(p.row(std_assets::PrefixSection.Stubs, 0, SIGNATURE_KEY).error != null)
+    testing::expect(p.row(s, 0, tables::NAME_BUCKET).error != null)
+    testing::expect(p.row(s, 0, tables::NAME_BUCKET).error != null)
+    try p.row(s, 0, tables::SIGNATURE_KEY)
+    try p.row(s, 0, tables::SIGNATURE_KEY)
+    testing::expect(p.row(s, 0, tables::NAME_BUCKET).error != null)
+    testing::expect(p.row(std_assets::PrefixSection.Stubs, 0, tables::SIGNATURE_KEY).error != null)
 }

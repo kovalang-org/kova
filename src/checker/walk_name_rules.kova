@@ -2,6 +2,7 @@ import kova_compiler::ast
 import kova_compiler::checked
 import kova_compiler::diag
 import kova_compiler::parser
+import kova_compiler::tables
 
 // Equality observes each handle field in place. Do not extend that
 // permission to a nested receiver, call argument, or stored copy.
@@ -34,15 +35,6 @@ fn names_item(a: ast::Arena, at: ?u32, e: ast::ExprRef) bool {
     return at != null && item_of(a, ast::ExprRef{ index: at }, e)
 }
 
-// Whether `t` is a raw pointer, or an array of them at any depth.
-fn (types: TypeStore).pointer_items(t: checked::Type) bool {
-    let item: ?checked::Type = types.array_item(t)
-    if item != null {
-        return types.pointer_items(item)
-    }
-    return types.pointee(t.base()) != null
-}
-
 struct WalkHandleField {
     expr: ast::ExprRef,
     owner: checked::Type,
@@ -63,7 +55,7 @@ fn (s: mut Walk)->handle_read(
     if id == null || !b.types.holds(id) || b.is_from_std(b.types.row(id).src) {
         return
     }
-    let row: TypeRow = b.types.row(id)
+    let row: tables::TypeRow = b.types.row(id)
     if row.exported || row.param || row.c_record != null {
         return
     }
@@ -91,7 +83,7 @@ fn (s: mut Walk)->handle_argument(
     src: diag::Source,
     a: ast::Arena,
     arg: ast::ExprRef,
-    f: Callee,
+    f: tables::Callee,
 ) {
     let h: ?WalkHandleField = s.handle_field
     if (
@@ -176,7 +168,7 @@ fn (s: mut Walk)->held_in_place(
     a: ast::Arena,
     e: ast::ExprRef,
     object: checked::ExprId,
-    field: ?Field,
+    field: ?tables::Field,
 ) {
     let at: u32 = e.index
     if (
@@ -246,7 +238,7 @@ fn (s: mut Walk)->held_in_place(
     }
 }
 
-fn (b: BodyInput).held_type(object: checked::Type, field: ?Field) checked::Type {
+fn (b: BodyInput).held_type(object: checked::Type, field: ?tables::Field) checked::Type {
     if field == null {
         return b.items_of(object)
     }
@@ -337,7 +329,7 @@ fn (s: Walk).holder_of(b: BodyInput, object: checked::ExprId) ?checked::Type {
 }
 
 fn (b: BodyInput).handle_row(id: u32) bool {
-    let row: TypeRow = b.types.row(id)
+    let row: tables::TypeRow = b.types.row(id)
     if row.exported || row.param || row.c_record != null || b.is_from_std(row.src) {
         return false
     }
@@ -351,55 +343,10 @@ fn (b: BodyInput).handle_row(id: u32) bool {
     return false
 }
 
-// A raw pointer, or an array, a C struct or an `export struct` that holds one.
-// None of them holds itself, so this ends.
-fn (types: TypeStore).reaches_c(t: checked::Type) bool {
-    let id: ?u32 = t.base().named_index()
-    if id == null || !types.holds(id) {
-        return false
-    }
-    let row: TypeRow = types.row(id)
-    if row.args.len() == 1 && row.generic != id {
-        if row.pointer {
-            return types.c_function(t.base()) == null
-        }
-        if row.array != null {
-            return types.reaches_c(row.args[0])
-        }
-    }
-    if !row.exported && row.c_record == null {
-        return false
-    }
-    for f in types.fields(id) {
-        if types.reaches_c(f.type) {
-            return true
-        }
-    }
-    return false
-}
-
-// A field of the C type that can be read on its own, for a fix to name.
-fn (types: TypeStore).first_part(t: checked::Type) String {
-    var id: ?u32 = t.base().named_index()
-    for id != null && types.holds(id) {
-        let row: TypeRow = types.row(id)
-        if row.array == null || row.generic == id {
-            for f in types.fields(id) {
-                if !types.reaches_c(f.type) && types.c_function(f.type) == null {
-                    return f.name.clone()
-                }
-            }
-            break
-        }
-        id = row.args[0].base().named_index()
-    }
-    return "field"
-}
-
 fn (s: mut Walk)->field_rules(b: BodyInput, t: checked::Type) {
     let id: ?u32 = t.base().named_index()
     if id != null && b.types.holds(id) {
-        let row: TypeRow = b.types.row(id)
+        let row: tables::TypeRow = b.types.row(id)
         // A C function address is a value, not a pointer into the handle.
         if row.pointer && b.types.c_function(t) == null {
             s->stop(302)
@@ -421,7 +368,7 @@ fn (s: mut Walk)->copy_error(
     args: []ast::ExprRef,
 ) checked::Type {
     let value = LentValue{ expr: object, type: t, .. }
-    return s->advise(mut b, src, a, e, "", value, args, 323, fn(c: mut Rules) !BodyError {
+    return s->advise(mut b, src, a, e, "", value, args, 323, fn(c: mut Rules) !tables::BodyError {
         try c->failed_copy(e, object)
     })
 }
@@ -528,10 +475,10 @@ fn (s: mut Walk)->float_member_error(
 
 // A source build of std has package file references, not installed ones.
 // A module spelling alone cannot distinguish the two source spaces.
-fn (b: BodyInput).sees_source(src: diag::Source, origin: SourceRef) bool {
+fn (b: BodyInput).sees_source(src: diag::Source, origin: tables::SourceRef) bool {
     if src.in_std {
         match origin {
-            SourceRef.File => {
+            tables::SourceRef.File => {
                 if origin == b.source_ref {
                     return true
                 }
@@ -548,28 +495,18 @@ fn (b: BodyInput).sees_source(src: diag::Source, origin: SourceRef) bool {
     return b.sees_module(src, origin)
 }
 
-fn (b: BodyInput).is_from_std(origin: SourceRef) bool {
+fn (b: BodyInput).is_from_std(origin: tables::SourceRef) bool {
     return origin.in_std_units(b.units)
-}
-
-fn (origin: SourceRef).in_std_units(units: []Unit) bool {
-    match origin {
-        SourceRef.File => {
-            let i = usize(origin.index)
-            return i < units.len() && units[i].src.in_std
-        }
-        _ => return origin.in_std()
-    }
 }
 
 // Unlike fields and types, functions may be called across std modules.
 // A dispatch slot has already been checked against its interface.
-fn (b: BodyInput).can_call(src: diag::Source, f: Callee) bool {
+fn (b: BodyInput).can_call(src: diag::Source, f: tables::Callee) bool {
     return (
         (b.scope.is_test_file || !f.access.in_test_file)
         && (
             f.access.public
-            || f.kind != SignatureKind.Declared
+            || f.kind != tables::SignatureKind.Declared
             || b.sees_source(src, f.access.src)
             || (src.in_std && b.is_from_std(f.access.src))
         )
@@ -595,20 +532,6 @@ fn (s: Walk).wait_source(src: diag::Source, k: ast::ExprKind, ordinary_parameter
         }
         _ => return false
     }
-}
-
-// Number alone cannot choose between integer and floating conversion.
-// Conversions between two parameters need a grant on both sides.
-fn (types: TypeStore).parameter_conversion(from: checked::Type, to: checked::Type) bool {
-    let bounds: u8 = types.param_numeric_bound(to)
-    if bounds != 0 {
-        if from.is_number() || (from == checked::BOOL && (bounds & INTEGER_BOUND) != 0) {
-            return true
-        }
-    } else if !to.is_number() {
-        return false
-    }
-    return grant_met(types.param_numeric_bound(from), RulesGrantKey.Convert)
 }
 
 // The initializer has checked the call and all its arguments. It cannot
@@ -665,7 +588,7 @@ fn (s: mut Walk)->void_call(b: BodyInput, src: diag::Source, a: ast::Arena, e: a
         }
         _ => return false
     }
-    let row: SignatureRow!RowError = b.sig_at(slot)
+    let row: tables::SignatureRow!tables::RowError = b.sig_at(slot)
     if row.error != null || row.callee.types.ret != null {
         return false
     }
@@ -868,7 +791,7 @@ fn (s: mut Walk)->text_format(
                 return s->stop(28)
             }
             let node: ast::Expr = a.expr(e)
-            let edit = RulesEdit{
+            let edit = tables::RulesEdit{
                 start: node.start,
                 end: node.end,
                 text: "${source_of(src, a, given.value)}->append(${source_of(src, a, object)})",
@@ -914,7 +837,7 @@ fn (s: mut Walk)->missing_method(
         if name == "clone" && !on_type {
             var seen = Set<u32>.new()
             let arrow: bool = arrow_call(a, e)
-            if (arrow || args.len() != 0) && b.types.cloned_of(t, mut seen) == Has.Yes {
+            if (arrow || args.len() != 0) && b.types.cloned_of(t, mut seen) == tables::Has.Yes {
                 return s->reader_word(src, word, arrow, args.len())
             }
         }
@@ -934,7 +857,7 @@ fn (s: mut Walk)->missing_method(
         value = LentValue{ expr: object, type: t, .. }
     }
     let range: ?ast::Range = s.range_ending(a, e)
-    return s->advise(mut b, src, a, e, "", value, args, 28, fn(c: mut Rules) !BodyError {
+    return s->advise(mut b, src, a, e, "", value, args, 28, fn(c: mut Rules) !tables::BodyError {
         c.ctx.range_end = range
         try c->failed_method(e, type)
     })

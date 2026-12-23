@@ -1,143 +1,18 @@
 //! Usage and rewrite gaps after cold package body checking.
 
-import std::ascii
 import kova_compiler::ast
 import kova_compiler::checked
 import kova_compiler::diag
 import kova_compiler::lexer
-
-fn (scope: FileScope).decl_text(modules: Modules, used: mut Set<u32>, text: String) {
-    var from: usize = 0
-    for let offset = text[from..].index_of("::") {
-        let k: usize = from + offset
-        from = k + 2
-        var a: usize = k
-        for (
-            a > 0
-            && (ascii::is_letter(text[a - 1]) || ascii::is_digit(text[a - 1]) || text[a - 1] == '_')
-        ) {
-            a -= 1
-        }
-        if a >= 2 && text[(a - 2)..<a] == "::" {
-            continue
-        }
-        if scope.std_builtin(modules, text[a..]) != null {
-            continue
-        }
-        let m: ?u32 = scope.file_scope_lookup(modules, text[a..<k])
-        if m != null && scope.imported(m) {
-            used->add(m)
-        }
-    }
-}
-
-fn (scope: FileScope).decl_fields(
-    modules: Modules,
-    used: mut Set<u32>,
-    u: Unit,
-    fields: []ast::Field,
-) {
-    for field in fields {
-        scope.decl_text(modules, mut used, field.type_name.text(u.src))
-        let value: ?ast::ExprRef = field.default
-        if value != null {
-            let e: ast::Expr = u.file.arena.expr(value)
-            scope.decl_text(modules, mut used, u.src.text[usize(e.start)..<usize(e.end)])
-        }
-    }
-}
-
-fn (scope: FileScope).decl_params(modules: Modules, used: mut Set<u32>, params: []ast::TypeParam) {
-    for param in params {
-        for path in param.constraints {
-            scope.decl_text(modules, mut used, path.text)
-        }
-    }
-}
-
-fn (scope: FileScope).decl_head(
-    modules: Modules,
-    used: mut Set<u32>,
-    src: diag::Source,
-    f: ast::Fn,
-) {
-    for p in f.params {
-        scope.decl_text(modules, mut used, p.type_name.text(src))
-    }
-    let ret: ?ast::Name = f.ret
-    if ret != null {
-        scope.decl_text(modules, mut used, ret.text(src))
-    }
-    let owner: ?ast::Name = f.owner
-    if owner != null {
-        scope.decl_text(modules, mut used, owner.text(src))
-    }
-    scope.decl_params(modules, mut used, f.type_params)
-}
-
-fn (scope: FileScope).decl_modules(u: Unit, modules: Modules, used: mut Set<u32>) {
-    for d in u.file.decls {
-        match d {
-            ast::Decl.Struct => {
-                scope.decl_fields(modules, mut used, u, d.value.fields)
-                scope.decl_params(modules, mut used, d.value.params)
-                for p in d.value.implements_ {
-                    scope.decl_text(modules, mut used, p.text)
-                }
-            }
-            ast::Decl.Enum => {
-                for variant in d.value.variants {
-                    scope.decl_fields(modules, mut used, u, variant.fields)
-                }
-                scope.decl_params(modules, mut used, d.value.params)
-                for p in d.value.implements_ {
-                    scope.decl_text(modules, mut used, p.text)
-                }
-            }
-            ast::Decl.Interface => {
-                for f in d.value.fns {
-                    scope.decl_head(modules, mut used, u.src, f)
-                }
-                for p in d.value.extends_ {
-                    scope.decl_text(modules, mut used, p.text)
-                }
-            }
-            ast::Decl.Func => scope.decl_head(modules, mut used, u.src, d.value)
-            ast::Decl.Alias => scope.decl_text(modules, mut used, d.value.target.text(u.src))
-            ast::Decl.Builtin => {
-                for p in d.value.implements_ {
-                    scope.decl_text(modules, mut used, p.text)
-                }
-                for condition in d.value.conditions {
-                    for p in condition.param.constraints {
-                        scope.decl_text(modules, mut used, p.text)
-                    }
-                }
-            }
-            ast::Decl.Const => {
-                let t: ?ast::Name = d.value.type_name
-                if t != null {
-                    scope.decl_text(modules, mut used, t.text(u.src))
-                }
-                let e: ast::Expr = u.file.arena.expr(d.value.value)
-                scope.decl_text(modules, mut used, u.src.text[usize(e.start)..<usize(e.end)])
-            }
-            ast::Decl.Test => {
-                for p in d.value.params {
-                    scope.decl_text(modules, mut used, p.type_name.text(u.src))
-                }
-            }
-        }
-    }
-}
+import kova_compiler::tables
 
 // The body checker still uses code tokens for body references. Do not
 // reinterpret declaration paths here: a declaration uses the first segment.
 fn body_imports(
     text: String,
     tokens: []lexer::Token,
-    scope: FileScope,
-    modules: Modules,
+    scope: tables::FileScope,
+    modules: tables::Modules,
     used: mut Set<u32>,
 ) {
     var prev: lexer::Tag = lexer::Tag.Eof
@@ -168,7 +43,7 @@ fn body_imports(
                 if full != null && modules.path(full) == path {
                     m = full
                 }
-            } else if m == ROOT_MODULE && is_builtin_name(name) {
+            } else if m == tables::ROOT_MODULE && tables::is_builtin_name(name) {
                 // The bare built-in is what the error's fix writes.
                 continue
             }
@@ -189,11 +64,15 @@ fn next_import_token(tokens: []lexer::Token, from: usize) usize {
 
 // Read the bodies while the parser runs are available. Reporting waits for
 // body errors: those can suppress warnings or change the suggested edit.
-fn import_uses(units: []Unit, files: []FileScope, modules: Modules) List<Set<u32>> {
+fn import_uses(
+    units: []tables::Unit,
+    files: []tables::FileScope,
+    modules: tables::Modules,
+) List<Set<u32>> {
     var uses = List<Set<u32>>.new()
     uses->reserve(units.len())
     for k, u in units {
-        let scope: FileScope = files[k]
+        let scope: tables::FileScope = files[k]
         uses->push(Set<u32>.new())
         if scope.last_import == null || u.src.in_std {
             continue
@@ -234,15 +113,15 @@ fn import_uses(units: []Unit, files: []FileScope, modules: Modules) List<Set<u32
 }
 
 fn check_import_usage(
-    units: []Unit,
-    files: []FileScope,
-    modules: Modules,
+    units: []tables::Unit,
+    files: []tables::FileScope,
+    modules: tables::Modules,
     uses: []Set<u32>,
     diags: mut diag::DiagnosticList,
 ) {
     var warnings = diag::DiagnosticList{ .. }
     for k, u in units {
-        let scope: FileScope = files[k]
+        let scope: tables::FileScope = files[k]
         if scope.last_import == null || u.src.in_std {
             continue
         }
@@ -267,7 +146,7 @@ fn check_import_usage(
                 )
             }
         }
-        if scope.imported(ROOT_MODULE) && !used.contains(ROOT_MODULE) {
+        if scope.imported(tables::ROOT_MODULE) && !used.contains(tables::ROOT_MODULE) {
             u.unused_std_fix(scope, mut diags)
         }
         if has_check_error(diags.items) {
@@ -298,7 +177,7 @@ fn check_import_usage(
 }
 
 fn unused_import(src: diag::Source, diags: mut diag::DiagnosticList, at: u32, message: own String) {
-    let removal: RulesRemovedImport = remove_import(src, at, [])
+    let removal: tables::RulesRemovedImport = tables::remove_import(src, at, [])
     diags->add_edit(
         src,
         at,
@@ -308,37 +187,6 @@ fn unused_import(src: diag::Source, diags: mut diag::DiagnosticList, at: u32, me
         List<diag::Piece>.from([own removal.piece]),
     )
     diags.items[diags.items.len() - 1].warning = true
-}
-
-fn (u: Unit).unused_std_fix(scope: FileScope, diags: mut diag::DiagnosticList) {
-    let at: ?u32 = scope.imports[usize(ROOT_MODULE)]
-    let bind: ?String = scope.binds[usize(ROOT_MODULE)]
-    if at == null || bind == null {
-        return
-    }
-    let prefix = "${bind}::"
-    var import_line = "import std"
-    for imp in u.file.imports {
-        if imp.start == at && imp.alias != null {
-            import_line = "import std as ${bind}"
-            break
-        }
-    }
-    for d in mut diags.items {
-        let fix: ?String = d.fix
-        if d.file != u.src.name || fix == null {
-            continue
-        }
-        match d.name {
-            "builtin-path", "string-call", "not-built", "foreign-attach" => {}
-            _ => continue
-        }
-        let line: String = u.src.line_text(d.line)
-        let col: usize = usize(d.col - 1)
-        if col <= line.len() && line[col..].starts_with(prefix) {
-            d.fix = "${fix}, and remove `${import_line}`: nothing else in this file uses `${bind}`"
-        }
-    }
 }
 
 fn mark_calls(
@@ -384,18 +232,18 @@ fn mark_call(call: checked::Call, bodies: checked::Bodies, input: mut BodyInput)
 // Only written functions have jobs. Interface and constraint slots are
 // implicitly called, and tests have no signature to warn about.
 fn warn_unused_functions(
-    units: []Unit,
+    units: []tables::Unit,
     jobs: []PackageJob,
     called: Set<u32>,
     calls_itself: Set<u32>,
     diags: mut diag::DiagnosticList,
 ) {
     for job in jobs {
-        let callee: ?Callee = job.callee
+        let callee: ?tables::Callee = job.callee
         if callee == null || called.contains(job.slot) {
             continue
         }
-        let u: Unit = units[job.unit]
+        let u: tables::Unit = units[job.unit]
         let decl: ast::Decl = u.file.decls[job.decl]
         match decl {
             ast::Decl.Func => {

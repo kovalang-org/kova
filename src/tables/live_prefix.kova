@@ -1,0 +1,237 @@
+import std::mem
+import kova_compiler::ast
+import kova_compiler::checked
+import kova_compiler::diag
+
+pub struct LivePrefix {
+    pub durable: PrefixDeclarations = PrefixDeclarations{ .. },
+    // Set once the rows are complete.
+    pub headers: ?List<?[16]u8> = null,
+    pub interfaces: Map<u32, InstalledMembers> = Map<u32, InstalledMembers>.new(),
+    pub defaults: PackageDefaults = PackageDefaults{ .. },
+    pub types: List<TypeRow> = List<TypeRow>.new(),
+    pub callback_slots: List<checked::Type> = List<checked::Type>.new(),
+    pub made: MadeIndex = MadeIndex{ .. },
+    pub marks: List<UsedUp> = List<UsedUp>.new(),
+    pub indexes: RulesTypeIndexes = RulesTypeIndexes{ .. },
+    pub sigs: List<SignatureRow> = List<SignatureRow>.new(),
+    pub published: List<PublishedSignature> = List<PublishedSignature>.new(),
+    pub functions: List<checked::Function> = List<checked::Function>.new(),
+    pub layouts: List<checked::TypeDecl> = List<checked::TypeDecl>.new(),
+    pub templates: Map<u32, LiveTemplate> = Map<u32, LiveTemplate>.new(),
+    pub c_files: Map<usize, u32> = Map<usize, u32>.new(),
+    pub nominal: u32 = 0,
+    pub written: u32 = 0,
+    pub methods: MethodSlots = MethodSlots{ .. },
+    pub type_names: Map<String, u32> = Map<String, u32>.new(),
+    pub function_names: Map<String, u32> = Map<String, u32>.new(),
+    pub constants: PackageConsts = PackageConsts{ .. },
+    pub operators: List<LiveOperator> = List<LiveOperator>.new(),
+    pub hashing: ?checked::Hashing = null,
+    pub scopes: List<BoundFile> = List<BoundFile>.new(),
+    pub link: List<Parts> = List<Parts>.new(),
+    pub imports: List<ImportMember> = List<ImportMember>.new(),
+    pub sources: Map<String, u32> = Map<String, u32>.new(),
+}
+
+pub struct LiveOperator {
+    pub op: u8,
+    pub left: checked::Type,
+    pub right: checked::Type,
+    pub slot: u32,
+}
+
+pub struct LiveTemplate {
+    pub names: List<LiveName> = List<LiveName>.new(),
+    pub header: ?u32 = null,
+    pub entries: List<RulesFnEntry> = List<RulesFnEntry>.new(),
+    pub calls: List<u32>,
+}
+
+pub struct LiveName {
+    pub kind: u8,
+    pub position: u32,
+    pub declares: bool,
+}
+
+pub fn LiveName.of(h: ForeignHeader, use: UsedName) LiveName {
+    let f: ?u32 = h.functions.get(use.name)
+    if f != null {
+        return LiveName{ kind: 0, position: f, declares: use.declares }
+    }
+    let k: ?u32 = h.constants.get(use.name)
+    if k != null {
+        return LiveName{ kind: 1, position: k, declares: use.declares }
+    }
+    let t: ?u32 = h.typedefs.get(use.name)
+    if t != null {
+        return LiveName{ kind: 2, position: t, declares: use.declares }
+    }
+    panic("unknown name in checked C header")
+}
+
+// translate a source ordinal at the boundary between the two tables.
+pub fn (src: SourceRef).frozen_source() SourceRef {
+    match src {
+        SourceRef.File => return SourceRef.Std{ index: src.index }
+        _ => return src
+    }
+}
+
+// A flattened interface may inherit headers from several source files.
+// Keep just the spellings those headers borrow, in one source per table.
+fn live_param(param: ast::Param, src: diag::Source, dest: mut diag::Source) ast::Param {
+    var copy: ast::Param = param
+    copy.name.spelling = dest->synthesize_spelling(param.name.text(src))
+    copy.type_name.spelling = dest->synthesize_spelling(param.type_name.text(src))
+    return copy
+}
+
+pub fn (p: mut LivePrefix)->publish_interfaces(interfaces: CheckedInterfaces, units: []Unit) {
+    for entry in interfaces.members.entries() {
+        var table = InstalledMembers{ src: diag::Source.init("", ""), .. }
+        for value in [true, false] {
+            for member in entry.value {
+                if member.sig.on_value != value {
+                    continue
+                }
+                let src: diag::Source = units[usize(member.unit)].src
+                var header = ast::FnHeader.of(member.decl, src)
+                if header.value != null {
+                    header.value = live_param(header.value, src, mut table.src)
+                }
+                for param in mut header.params {
+                    param.* = live_param(param, src, mut table.src)
+                }
+                for t in mut header.type_params {
+                    t.name.spelling = table.src->synthesize_spelling(t.name.text(src))
+                }
+                let sig: SignatureRow = p.sigs[usize(member.slot)]
+                table.slots->push(
+                    InstalledMember{
+                        callee: sig.callee.clone(),
+                        start: sig.name_start,
+                        header: own header,
+                    },
+                )
+            }
+        }
+        p.interfaces->put(entry.key, own table)
+    }
+}
+
+pub fn (p: Prefix).from_source() bool {
+    return p.live.len() != 0
+}
+
+pub fn (p: Prefix).source_layout(slot: u32) checked::TypeDecl {
+    return p.live[0].layouts[usize(slot)]
+}
+
+pub fn (p: Prefix).source_function(slot: u32) checked::Function {
+    return p.live[0].functions[usize(slot)]
+}
+
+pub fn (p: Prefix).source_template(slot: u32) ?LiveTemplate in p {
+    return p.live[0].templates.get(slot)
+}
+
+pub fn (t: LiveTemplate).callbacks(m: mut checked::Module) List<PrefixEntry> {
+    var rows = List<PrefixEntry>.new()
+    for x in t.entries {
+        rows->push(
+            PrefixEntry{
+                target: x.checked_target(mut m),
+                type: x.type,
+                symbol: m->intern(x.symbol),
+            },
+        )
+    }
+    return rows
+}
+
+// Takes the rows and indexes of the library's store. Its sources change to
+// the installed domain; type ordinals don't change.
+pub fn (p: mut LivePrefix)->take_types(s: mut TypeStore) {
+    p.made = mem::replace(mut s.made, MadeIndex{ .. })
+    p.types = mem::replace(mut s.rows, List<TypeRow>.new())
+    p.callback_slots = mem::replace(mut s.callback_slots, List<checked::Type>.new())
+    for k in 0..<p.types.len() {
+        p.types[k].src = p.types[k].src.frozen_source()
+        let seen: ?Seen = p.types[k].seen
+        if seen != null {
+            p.types[k].seen = Seen{
+                src: seen.src.frozen_source(),
+                at: seen.at,
+                written: seen.written,
+            }
+        }
+    }
+    p.marks = mem::replace(mut s.used_up_marks, List<UsedUp>.new())
+    p.indexes = mem::replace(mut s.source_indexes, RulesTypeIndexes{ .. })
+    for k in 0..<p.indexes.lines.len() {
+        p.indexes.lines[k].src = p.indexes.lines[k].src.frozen_source()
+    }
+}
+
+// The prefix that hands on the tables of a library checked in this process.
+pub fn Prefix.of_library(files: own StdFiles, library: own LivePrefix) Prefix {
+    var p = Prefix{ files: own files, n_types: u32(library.types.len()), .. }
+    if library.headers != null {
+        p.header_fingerprints = library.headers.clone()
+    }
+    p.live->push(own library)
+    return p
+}
+
+// The value of field `pos` of type `owner` left out, where the library was
+// checked in this process.
+pub fn (p: Prefix).library_default(
+    out: mut checked::Bodies,
+    owner: u32,
+    pos: usize,
+) ?checked::ExprId {
+    let row: TypeRow = p.live[0].types[usize(owner)]
+    match row.src {
+        SourceRef.Std => {
+            let key: u64 = row.parts.fields[pos].source_key(row.src.index)
+            let root: ?u32 = p.live[0].defaults.roots.get(key)
+            if root == null {
+                return null
+            }
+            return p.live[0].defaults.values.literal(mut out, root)
+        }
+        _ => return null
+    }
+}
+
+pub fn (p: Prefix).library_constant(out: mut checked::Bodies, root: u32) checked::ExprId {
+    return p.live[0].constants.values.literal(mut out, root)
+}
+
+pub fn (p: Prefix).library_methods() MethodSlots in p {
+    return p.live[0].methods
+}
+
+// How many functions the library declares.
+pub fn (p: Prefix).library_signatures() u32 {
+    return p.live[0].written
+}
+
+// The slots of the library's `std/builtin.kova`.
+pub fn (p: Prefix).library_builtins() []u32 in p {
+    return p.live[0].indexes.builtins[0..]
+}
+
+pub fn (p: Prefix).library_signature(slot: u32) ?SignatureRow in p {
+    if usize(slot) >= p.live[0].sigs.len() {
+        return null
+    }
+    return p.live[0].sigs[usize(slot)]
+}
+
+// A prefix that says it holds `types` types and holds no row, as a damaged
+// image does.
+pub fn Prefix.unread(files: own StdFiles, types: u32) Prefix {
+    return Prefix{ files: own files, n_types: types, .. }
+}

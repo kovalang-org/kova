@@ -4,6 +4,7 @@ import kova_compiler::ast
 import kova_compiler::checked
 import kova_compiler::diag
 import kova_compiler::parser
+import kova_compiler::tables
 
 test "checked local ordinals survive discard parameters and lexical slot reuse" (io: std::Io) {
     var c: Rules = trial_rules()
@@ -172,13 +173,16 @@ test "branch stores in sibling arms share a candidate but a later store rules it
 test "taking a field publishes one path in the current body and keeps its sibling live" {
     var c: Rules = trial_rules()
     let t: checked::Type = c.input.types->append(
-        TypeRow{
+        tables::TypeRow{
             name: "Pair",
-            src: SourceRef.Std{ index: 0 },
-            fields: List<Field>.from([
-                Field{ name: "left", start: 0, type: checked::STRING, .. },
-                Field{ name: "right", start: 0, type: checked::STRING, .. },
-            ]),
+            src: tables::SourceRef.Std{ index: 0 },
+            parts: tables::RowParts.of(
+                List<tables::Field>.from([
+                    tables::Field{ name: "left", start: 0, type: checked::STRING, .. },
+                    tables::Field{ name: "right", start: 0, type: checked::STRING, .. },
+                ]),
+                null,
+            ),
             ..
         },
     )
@@ -350,16 +354,21 @@ test "a payload moves its source without taking a contextual wrap" {
 
 test "moving a variant field preserves the matched projection" {
     var c: Rules = trial_rules()
-    let arm = Variant{
-        name: Name{ text: "Label", start: 0 },
-        fields: List<Field>.from([Field{ name: "text", start: 0, type: checked::STRING, .. }]),
+    let arm = tables::Variant{
+        name: tables::Name{ text: "Label", start: 0 },
+        fields: List<tables::Field>.from([
+            tables::Field{ name: "text", start: 0, type: checked::STRING, .. },
+        ]),
         ..
     }
     let t: checked::Type = c.input.types->append(
-        TypeRow{
+        tables::TypeRow{
             name: "Item",
-            src: SourceRef.Std{ index: 0 },
-            variants: List<Variant>.from([own arm]),
+            src: tables::SourceRef.Std{ index: 0 },
+            parts: tables::RowParts.of(
+                List<tables::Field>.new(),
+                List<tables::Variant>.from([own arm]),
+            ),
             ..
         },
     )
@@ -437,18 +446,26 @@ test "own moves the named value before an optional binding lifts it" (io: std::I
 test "a taken temporary member has its own unwind duty until transfer" {
     var c: Rules = trial_rules()
     let t: checked::Type = c.input.types->append(
-        TypeRow{
+        tables::TypeRow{
             name: "Label",
-            src: SourceRef.Std{ index: 0 },
-            fields: List<Field>.from([Field{ name: "text", start: 0, type: checked::STRING, .. }]),
+            src: tables::SourceRef.Std{ index: 0 },
+            parts: tables::RowParts.of(
+                List<tables::Field>.from([
+                    tables::Field{ name: "text", start: 0, type: checked::STRING, .. },
+                ]),
+                null,
+            ),
             ..
         },
     )
     let wrapper: checked::Type = c.input.types->append(
-        TypeRow{
+        tables::TypeRow{
             name: "Wrapper",
-            src: SourceRef.Std{ index: 0 },
-            fields: List<Field>.from([Field{ name: "label", start: 0, type: t, .. }]),
+            src: tables::SourceRef.Std{ index: 0 },
+            parts: tables::RowParts.of(
+                List<tables::Field>.from([tables::Field{ name: "label", start: 0, type: t, .. }]),
+                null,
+            ),
             ..
         },
     )
@@ -499,7 +516,7 @@ test "range copy checks inclusive length and preserves destination and backing" 
         ast::Decl.Func => stmt = c.file.arena.stmts(d.value.body)[0].clone()
         _ => panic("expected a function")
     }
-    c.input.types.std_origin = SourceRef.Std{ index: 0 }
+    c.input.types->set_std_source(tables::SourceRef.Std{ index: 0 })
     let slice: checked::Type = c->call_bytes()
     let dest: checked::Type = c.input.types->array(4, checked::TYPE_U8)
     let source: checked::Type = c.input.types->array(3, checked::TYPE_U8)
@@ -536,12 +553,15 @@ test "range copy checks inclusive length and preserves destination and backing" 
 test "a narrowed error consumes the result, not a separately droppable field" {
     var c: Rules = trial_rules()
     let failure: checked::Type = c.input.types->append(
-        TypeRow{
+        tables::TypeRow{
             name: "Failure",
-            src: SourceRef.Std{ index: 0 },
-            fields: List<Field>.from([
-                Field{ name: "message", start: 0, type: checked::STRING, .. },
-            ]),
+            src: tables::SourceRef.Std{ index: 0 },
+            parts: tables::RowParts.of(
+                List<tables::Field>.from([
+                    tables::Field{ name: "message", start: 0, type: checked::STRING, .. },
+                ]),
+                null,
+            ),
             is_error: true,
             ..
         },
@@ -619,7 +639,7 @@ test "a later moved read reports the declaration or assignment and cause" (io: s
 test "an effectful call nested in a branch initializer survives either arm" (io: std::Io) {
     var c: Rules = trial_rules()
     let e: ast::ExprRef = try c->parse_name_call("flip(false)", io)
-    var flip: Callee = call_reader(checked::BOOL)
+    var flip: tables::Callee = call_reader(checked::BOOL)
     flip.types.ret = checked::BOOL
     c.input.callees->put("flip", own flip)
     c->call_table()
@@ -743,7 +763,7 @@ test "only the sole borrower can take an inlined array of parameters" (io: std::
         "fn main(x: String) usize {\n    let xs = [x]\n    return xs.len() + xs.len()\n}",
     ] {
         var c: Rules = trial_rules()
-        c.input.types.std_origin = SourceRef.Std{ index: 0 }
+        c.input.types->set_std_source(tables::SourceRef.Std{ index: 0 })
         c.src = diag::Source.init("body.kova", text.clone())
         c.input.span.end = u32(text.len())
         c.input.params->push(checked::STRING)
@@ -789,7 +809,7 @@ test "string joins and invalidated views report at the operation, not a later re
         "fn main(x: String) usize { var y = x.clone()\nlet z: String\nif x == \"\" { z = y }\nelse { z = x }\ny = \"new\"\nreturn z.len() }",
     ] {
         var c: Rules = trial_rules()
-        c.input.types.std_origin = SourceRef.Std{ index: 0 }
+        c.input.types->set_std_source(tables::SourceRef.Std{ index: 0 })
         c.src = diag::Source.init("body.kova", text.clone())
         c.input.span.end = u32(text.len())
         c.input.params->push(checked::STRING)
@@ -847,7 +867,7 @@ test "a view escaping its branch only suggests rebinding there for branch-local 
     ] {
         var c: Rules = trial_rules()
         c.src = diag::Source.init("body.kova", text.clone())
-        c.input.types.std_origin = SourceRef.Std{ index: 0 }
+        c.input.types->set_std_source(tables::SourceRef.Std{ index: 0 })
         c.input.span.end = u32(text.len())
         c.input.params->push(checked::STRING)
         c.input.result = checked::USIZE
@@ -944,7 +964,7 @@ test "what an assignment writes meets a writable name only after its right side"
         "a[1] += w\nw.* = 1",
     ] {
         var c: Rules = trial_rules()
-        c.input.types.std_origin = SourceRef.Std{ index: 0 }
+        c.input.types->set_std_source(tables::SourceRef.Std{ index: 0 })
         c.input.params->push(c.input.types->array(4, checked::USIZE))
         c.input.result = null
         c->call_table()
@@ -976,12 +996,12 @@ test "a view read beside a change of its place is refused through a writable nam
         "let w: mut String = mut p\nlet v: usize = size(w) + size(q)\ntake(v, mut w)",
     ] {
         var c: Rules = trial_rules()
-        c.input.types.std_origin = SourceRef.Std{ index: 0 }
+        c.input.types->set_std_source(tables::SourceRef.Std{ index: 0 })
         c.input.params->push(checked::STRING)
         c.input.params->push(checked::STRING)
         c.input.result = null
         for name in ["two", "take", "size"] {
-            var f: Callee = call_reader(checked::STRING)
+            var f: tables::Callee = call_reader(checked::STRING)
             if name == "take" {
                 f = call_reader(checked::USIZE)
             }
@@ -1013,12 +1033,12 @@ test "an item of a named view lies in what the view borrows" (io: std::Io) {
         "let v: [4]String = b\nset(mut a, v[0])",
     ] {
         var c: Rules = trial_rules()
-        c.input.types.std_origin = SourceRef.Std{ index: 0 }
+        c.input.types->set_std_source(tables::SourceRef.Std{ index: 0 })
         let row: checked::Type = c.input.types->array(4, checked::STRING)
         c.input.params->push(row)
         c.input.params->push(row)
         c.input.result = null
-        var set: Callee = call_reader(row)
+        var set: tables::Callee = call_reader(row)
         if i == 1 {
             set = call_reader(checked::STRING)
         }
@@ -1047,17 +1067,28 @@ test "a call's conflict isn't reported between the members of one C union" (io: 
         var c: Rules = trial_rules()
         let call: ast::ExprRef = try c->parse_name_call(text, io)
         let t: checked::Type = c.input.types->append(
-            TypeRow{ name: "c::N", src: c.input.source_ref, c_record: ObjectRef{ id: 0 }, .. },
+            tables::TypeRow{
+                name: "c::N",
+                src: c.input.source_ref,
+                c_record: tables::ObjectRef{ id: 0 },
+                ..
+            },
         )
-        var members = List<Field>.new()
+        var members = List<tables::Field>.new()
         for name in ["i", "d"] {
             members->push(
-                Field{ name: name.clone(), start: 0, type: checked::TYPE_U32, public: true, .. },
+                tables::Field{
+                    name: name.clone(),
+                    start: 0,
+                    type: checked::TYPE_U32,
+                    public: true,
+                    ..
+                },
             )
         }
-        let layout = ForeignLayout{ header: 0, spelling: "N", record: 0, union_: true, .. }
+        let layout = tables::ForeignLayout{ header: 0, spelling: "N", record: 0, union_: true, .. }
         c.input.types->finish_record(0, own layout, own members)
-        var bump: Callee = call_reader(checked::TYPE_U32)
+        var bump: tables::Callee = call_reader(checked::TYPE_U32)
         bump.types.params[0].writable = true
         bump.types.params->push(call_param(checked::TYPE_U32, true))
         c.input.callees->put("bump", bump.clone())
@@ -1296,7 +1327,7 @@ test "a call's own conflict takes the place of an argument's error, but not of a
         c.input.params->push(checked::STRING)
         c.input.result = checked::USIZE
         for j, name in ["two", "take", "last"] {
-            var f: Callee = call_reader(checked::STRING)
+            var f: tables::Callee = call_reader(checked::STRING)
             f.slot = u32(j + 1)
             f.types.params[0].writable = j == 0
             f.types.params[0].owned = j == 1
@@ -1325,7 +1356,7 @@ test "a change in a loop ends a view for the next pass only if one follows" (io:
             var c: Rules = trial_rules()
             c.input.params->push(checked::STRING)
             c.input.result = checked::USIZE
-            var f: Callee = call_reader(checked::STRING)
+            var f: tables::Callee = call_reader(checked::STRING)
             f.slot = 1
             f.types.params[0].writable = true
             f.types.ret = checked::USIZE
@@ -1354,25 +1385,40 @@ test "a name for a list lends its items to a record that a `let` holds, as a nam
         "let ys = xs\nvar d = ${held}",
     ] {
         var c: Rules = trial_rules()
-        let text = Field{ name: "name", start: 0, type: checked::STRING, public: true, .. }
+        let text = tables::Field{ name: "name", start: 0, type: checked::STRING, public: true, .. }
         let named: checked::Type = c.input.types->append(
-            TypeRow{
+            tables::TypeRow{
                 name: "Named",
                 src: c.input.source_ref,
                 public: true,
-                fields: List<Field>.from([own text]),
+                parts: tables::RowParts.of(List<tables::Field>.from([own text]), null),
                 ..
             },
         )
         let duo: checked::Type = c.input.types->append(
-            TypeRow{
+            tables::TypeRow{
                 name: "Duo",
                 src: c.input.source_ref,
                 public: true,
-                fields: List<Field>.from([
-                    Field{ name: "a", start: 0, type: checked::STRING, public: true, .. },
-                    Field{ name: "b", start: 0, type: checked::STRING, public: true, .. },
-                ]),
+                parts: tables::RowParts.of(
+                    List<tables::Field>.from([
+                        tables::Field{
+                            name: "a",
+                            start: 0,
+                            type: checked::STRING,
+                            public: true,
+                            ..
+                        },
+                        tables::Field{
+                            name: "b",
+                            start: 0,
+                            type: checked::STRING,
+                            public: true,
+                            ..
+                        },
+                    ]),
+                    null,
+                ),
                 ..
             },
         )
@@ -1380,17 +1426,25 @@ test "a name for a list lends its items to a record that a `let` holds, as a nam
             let id: u32 = row.named_index() ?? 0
             try c.input.type_names->claim(null, c.input.types.row(id).name.clone(), id)
         }
-        let origin = SourceRef.Std{ index: 0 }
+        let origin = tables::SourceRef.Std{ index: 0 }
         let decl: u32 = c.input.types.len()
-        c.input.types->append(TypeRow{ name: SLICE_DECL, src: origin, .. })
+        c.input.types->append(tables::TypeRow{ name: tables::SLICE_DECL, src: origin, .. })
         let slice: checked::Type = c.input.types->append(
-            TypeRow{
+            tables::TypeRow{
                 name: "[]Named",
                 src: origin,
-                fields: List<Field>.from([
-                    Field{ name: "items", start: 0, type: c.input.types->pointer(named), .. },
-                    Field{ name: "count", start: 0, type: checked::USIZE, .. },
-                ]),
+                parts: tables::RowParts.of(
+                    List<tables::Field>.from([
+                        tables::Field{
+                            name: "items",
+                            start: 0,
+                            type: c.input.types->pointer(named),
+                            ..
+                        },
+                        tables::Field{ name: "count", start: 0, type: checked::USIZE, .. },
+                    ]),
+                    null,
+                ),
                 generic: decl,
                 args: List<checked::Type>.from([named]),
                 ..
@@ -1426,11 +1480,11 @@ test "a value changed by a later part is refused only where it is still to be re
         "size(two(p.title.clone(), grow(mut p)))",
     ] {
         var c: Rules = trial_rules()
-        c.input.types.std_origin = SourceRef.Std{ index: 0 }
-        var row = TypeRow{ name: "Page", src: SourceRef.File{ index: 0 }, .. }
+        c.input.types->set_std_source(tables::SourceRef.Std{ index: 0 })
+        var row = tables::TypeRow{ name: "Page", src: tables::SourceRef.File{ index: 0 }, .. }
         for k, name in ["title", "n"] {
             let t: checked::Type = [checked::STRING, checked::USIZE][k]
-            row.fields->push(Field{ name: name.clone(), start: 0, type: t, public: true, .. })
+            row->add_field(tables::Field{ name: name.clone(), start: 0, type: t, public: true, .. })
         }
         let page: checked::Type = c.input.types->append(own row)
         let array: checked::Type = c.input.types->array(4, checked::USIZE)
@@ -1439,7 +1493,7 @@ test "a value changed by a later part is refused only where it is still to be re
         }
         c.input.result = checked::BOOL
         for j, name in ["size", "grow", "name", "pick", "one", "two", "set"] {
-            var f: Callee = call_reader(
+            var f: tables::Callee = call_reader(
                 [
                     checked::USIZE,
                     page,
@@ -1554,7 +1608,7 @@ test "a name keeps its declared type when its value is refused" (io: std::Io) {
         c.input.params->push(checked::STRING)
         c.input.params->push(checked::STRING)
         c.input.result = checked::USIZE
-        var f: Callee = call_reader(checked::STRING)
+        var f: tables::Callee = call_reader(checked::STRING)
         f.slot = 1
         f.types.params[0].writable = true
         f.types.params->push(call_param(checked::STRING, false))
@@ -1583,7 +1637,7 @@ test "a call's conflict comes before an argument of a wrong type" (io: std::Io) 
         c.input.params->push(checked::STRING)
         c.input.params->push(checked::STRING)
         c.input.result = checked::USIZE
-        var f: Callee = call_reader(checked::STRING)
+        var f: tables::Callee = call_reader(checked::STRING)
         f.slot = 1
         f.types.params[0].writable = true
         f.types.params->push(call_param(checked::STRING, false))
@@ -1618,14 +1672,29 @@ test "a writable name ends when a call changes its place, not while the argument
     ] {
         var c: Rules = trial_rules()
         let duo: checked::Type = c.input.types->append(
-            TypeRow{
+            tables::TypeRow{
                 name: "Duo",
                 src: c.input.source_ref,
                 public: true,
-                fields: List<Field>.from([
-                    Field{ name: "a", start: 0, type: checked::STRING, public: true, .. },
-                    Field{ name: "b", start: 0, type: checked::STRING, public: true, .. },
-                ]),
+                parts: tables::RowParts.of(
+                    List<tables::Field>.from([
+                        tables::Field{
+                            name: "a",
+                            start: 0,
+                            type: checked::STRING,
+                            public: true,
+                            ..
+                        },
+                        tables::Field{
+                            name: "b",
+                            start: 0,
+                            type: checked::STRING,
+                            public: true,
+                            ..
+                        },
+                    ]),
+                    null,
+                ),
                 ..
             },
         )
@@ -1633,7 +1702,7 @@ test "a writable name ends when a call changes its place, not while the argument
         c.input.params->push(duo)
         c.input.result = checked::USIZE
         for j, name in ["put", "pair"] {
-            var f: Callee = call_reader(checked::STRING)
+            var f: tables::Callee = call_reader(checked::STRING)
             f.slot = u32(j + 1)
             f.types.params[0].writable = true
             f.types.params->push(call_param([checked::USIZE, checked::STRING][j], false))

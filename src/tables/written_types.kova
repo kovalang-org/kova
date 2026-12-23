@@ -1,0 +1,471 @@
+import kova_compiler::checked
+import kova_compiler::diag
+
+// A type parameter in scope: its name and its type.
+pub struct Scoped {
+    pub name: String,
+    pub type: checked::Type,
+}
+
+pub fn starts(text: String, a: usize, b: usize, prefix: String) bool {
+    return b - a >= prefix.len() && text[a..<(a + prefix.len())] == prefix
+}
+
+pub fn ident_byte(c: u8) bool {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'
+}
+
+// Whether `t` declares `implements std::Error`.
+pub fn (s: TypeStore).is_error(t: checked::Type) bool {
+    let i: ?u32 = t.named_index()
+    return i != null && s.row(i).is_error
+}
+
+pub fn (r: TypeRow).declaration_name(s: TypeStore, i: u32) String {
+    let d: u32 = r.decl(i)
+    if d == i {
+        return r.name.clone()
+    }
+    return s.row(d).name.clone()
+}
+
+// A declaration can name itself while its fields are being resolved.
+fn (s: TypeStore).declared_slice_item(t: checked::Type) ?checked::Type {
+    let i: ?u32 = t.named_index()
+    if i == null {
+        return null
+    }
+    let info: TypeRow = s.row(i)
+    if info.param || info.declaration_name(s, i) != SLICE_DECL {
+        return null
+    }
+    return info.args[0]
+}
+
+// The items of `t`, a slice, or null for any other type.
+pub fn (s: TypeStore).slice_item(t: checked::Type) ?checked::Type {
+    if !s.is_slice(t) {
+        return null
+    }
+    return s.row(t.named_index() ?? 0).args[0]
+}
+
+// The items of the slice `t` is, or holds as `?` or as the value of a
+// result.
+pub fn (s: TypeStore).slice_in(t: checked::Type) ?checked::Type {
+    if t == checked::ERR {
+        return null
+    }
+    let b: checked::Type = t.base()
+    if b.is_union() {
+        return s.slice_item(b.union_value().base())
+    }
+    return s.slice_item(b)
+}
+
+// The fix of a returned slice, `ret`, of `item`: return an owner.
+pub fn (s: TypeStore).slice_return_owner(ret: checked::Type, item: checked::Type) String {
+    let name: String = s.type_name(item)
+    if s.is_slice(ret) {
+        return "return an owner, `List<${name}>`, and `.clone()` of the slice"
+    }
+    if ret.is_optional() && s.is_slice(ret.item()) {
+        return "if the items can be cloned, return `?List<${name}>`: clone the present slice and return `null` unchanged"
+    }
+    return "if the items can be cloned, return `List<${name}>` in place of the slice: clone the slice itself and keep any absence or error unchanged"
+}
+
+pub fn named_capability(name: String) ?RulesCapability {
+    match name {
+        "std::Io" => return RulesCapability.Io
+        "std::Cpu" => return RulesCapability.Cpu
+        "std::Capability" => return RulesCapability.Capability
+        _ => return null
+    }
+}
+
+pub fn (r: TypeRow).row_capability() ?RulesCapability {
+    if r.param || !r.src.in_std() {
+        return null
+    }
+    return named_capability(r.name)
+}
+
+pub fn (s: TypeStore).capability_of(t: checked::Type) ?RulesCapability {
+    let i: ?u32 = t.named_index()
+    if i == null {
+        return null
+    }
+    let row: TypeRow = s.row(i)
+    return row.row_capability()
+}
+
+// The name of the capability, for a diagnostic or a source lookup.
+pub fn (s: TypeStore).capability(t: checked::Type) ?String {
+    if s.capability_of(t) == null {
+        return null
+    }
+    return s.row(t.named_index() ?? 0).name.clone()
+}
+
+// The capability `t` is or holds as an optional, result or type argument.
+// A function's signature describes a call, not a capability it holds.
+pub fn (s: TypeStore).capability_in(t: checked::Type) ?String {
+    let b: checked::Type = t.base()
+    if b.is_union() {
+        let value: ?String = s.capability_in(b.union_value())
+        if value != null {
+            return value
+        }
+        return s.capability_in(b.union_error())
+    }
+    let i: ?u32 = b.named_index()
+    if i == null {
+        return null
+    }
+    let cap: ?String = s.capability(b)
+    if cap != null {
+        return cap
+    }
+    let r: TypeRow = s.row(i)
+    if r.generic != i && r.func == null {
+        for a in r.args {
+            let held: ?String = s.capability_in(a)
+            if held != null {
+                return held
+            }
+        }
+    }
+    return null
+}
+
+pub fn (s: TypeStore).written_capability(t: checked::Type, src: diag::Source) ?String {
+    if src.in_std {
+        return null
+    }
+    return s.capability_in(t)
+}
+
+// Adds the types a file names without a module of its own: the language's,
+// as `u32` and `List`, and those of `std`'s root, as `std::Duration`.
+pub fn (near: mut Nearest)->add_std_types(store: TypeStore) {
+    for t in checked::INTEGERS {
+        near->add(builtin_name(t) ?? "", builtin_name(t) ?? "")
+    }
+    for t in checked::FLOATS {
+        near->add(builtin_name(t) ?? "", builtin_name(t) ?? "")
+    }
+    near->add("bool", "bool")
+    near->add("String", "String")
+    for k in 0..<store.len() {
+        if !store.holds(k) {
+            continue
+        }
+        let h: TypeRow = store.row(k)
+        if !h.is_decl(k) || !h.src.in_std() || !h.public || h.name == SLICE_DECL {
+            continue
+        }
+        let name: String = h.name
+        if name.contains("::") && !(name.starts_with("std::") && !name[5..].contains("::")) {
+            continue
+        }
+        let short: String = last_name(name)
+        if is_builtin_name(short) {
+            near->add(short, short)
+        } else {
+            near->add(short, name)
+        }
+    }
+}
+
+pub fn (h: TypeRow).decl_keyword() String {
+    if h.is_enum() {
+        return "enum"
+    }
+    return "struct"
+}
+
+// A callback's function type already owns its parameter modes, types and
+// result. Keep the ABI decisions beside it in the C record journal, not in
+// the imported header's signature number space.
+pub struct Callback {
+    pub id: checked::ExportFnId,
+    pub func: checked::Type,
+    pub kinds: List<checked::ExportKind>,
+    pub ret_kind: checked::ExportRet,
+    pub header: String,
+    pub signature: CallbackSignature,
+}
+
+pub fn (s: mut TypeStore)->written_callback(
+    src: diag::Source,
+    file: u32,
+    at: u32,
+    text: String,
+    f: checked::Type,
+    diags: mut diag::DiagnosticList,
+) checked::Type {
+    let slot: u32 = generic_parameter_index(f)
+    let ft: TypeRow = s.row(slot)
+    let shape: FuncShape = ft.shape()
+    var kinds = List<checked::ExportKind>.new()
+    var ok = true
+    var open = false
+    for k, mode in shape.modes {
+        let t: checked::Type = ft.args[k]
+        if !s.callback_allowed(src, at, text, t, mut open, mut diags) {
+            ok = false
+            continue
+        }
+        let kind: ?checked::ExportKind = s.callback_kind(mode, t)
+        if kind == null {
+            ok = false
+            diags->add(
+                src,
+                at,
+                "export-type",
+                "an `export fn` type takes what an `export fn` takes, and C can't pass `${mode.word()}${s.type_name(t)}`, in `${text}`",
+                "take numbers, `bool`, `String`, slices of numbers, an `export struct`, or a struct or an enum of this package, which C holds as a handle; each but `String` may be borrowed with `mut` to change; or a raw pointer, as `?AnyPtr` for a context C hands back",
+            )
+            continue
+        }
+        kinds->push(kind)
+    }
+    var ret = checked::ExportRet.Value
+    if shape.ret {
+        let r: checked::Type = ft.args[shape.modes.len()]
+        if !s.callback_allowed(src, at, text, r, mut open, mut diags) {
+            ok = false
+        } else {
+            let kind: ?checked::ExportRet = s.callback_result(r)
+            if kind != null {
+                ret = kind
+            } else {
+                ok = false
+                diags->add(
+                    src,
+                    at,
+                    "export-type",
+                    "an `export fn` type returns what an `export fn` returns, and C can't be given `${s.type_name(r)}`, in `${text}`",
+                    "return a number, a `bool`, an `export struct`, a struct or an enum of this package, which C gets a handle to, or nothing",
+                )
+            }
+        }
+    }
+    if !ok {
+        return checked::ERR
+    }
+    let key = Made.ExportFn{ func: f }
+    let found: ?u32 = s->found(key)
+    if found != null {
+        return s->pointer(checked::Type.of_named(found))
+    }
+    let shown: String = "export ${s.type_name(f)}"
+    let signature: CallbackSignature = s.callback_signature(f, kinds, ret)
+    let i: u32 = s.len()
+    s->append(
+        TypeRow{
+            name: shown.clone(),
+            src: SourceRef.File{ index: file },
+            public: true,
+            c_record: ObjectRef{ id: i },
+            ..
+        },
+    )
+    s->intern(own key, i)
+    s->finish_record(
+        i,
+        ForeignLayout{
+            header: 0,
+            spelling: signature.spelling.clone(),
+            record: null,
+            pointer_shown: own shown,
+            callback: Callback{
+                id: s->append_callback(i),
+                func: f,
+                kinds: own kinds,
+                ret_kind: ret,
+                header: signature.spelling.clone(),
+                signature: own signature,
+            },
+            unbuilt: "an `export fn` type points to a C function, which no value of the program is, and reading through one is",
+            ..
+        },
+        List<Field>.new(),
+    )
+    return s->pointer(checked::Type.of_named(i))
+}
+
+fn (s: TypeStore).callback_allowed(
+    src: diag::Source,
+    at: u32,
+    text: String,
+    t: checked::Type,
+    open: mut bool,
+    diags: mut diag::DiagnosticList,
+) bool {
+    if t == checked::ERR {
+        return false
+    }
+    if s.capability_in(t) != null {
+        diags->add(
+            src,
+            at,
+            "export-type",
+            "`${s.type_name(t)}` stands in no `export fn` type, `${text}`: C's call through a pointer gives no `io`, so a function C calls back does no I/O",
+            "remove it; the callback records what it is given in its context, and its caller does the I/O after the `c::` call returns",
+        )
+        return false
+    }
+    let i: ?u32 = t.base().named_index()
+    if i == null || (!s.row(i).open && !s.row(i).param) {
+        return true
+    }
+    if !open {
+        open.* = true
+        diags->add(
+            src,
+            at,
+            "export-type",
+            "an `export fn` type is the type of a C function pointer, whose types C fixes, and `${s.type_name(t)}` holds a type parameter, in `${text}`",
+            "name the type C passes, as `?AnyPtr` for a context it hands back",
+        )
+    }
+    return false
+}
+
+pub fn (s: TypeStore).callback_handle(t: checked::Type) bool {
+    if t.is_optional() {
+        return t.depth() == 1 && s.export_handle(t.item()) != null
+    }
+    return s.export_handle(t) != null
+}
+
+pub fn (s: TypeStore).export_handle(t: checked::Type) ?u32 {
+    let i: ?u32 = t.named_index()
+    if i == null {
+        return null
+    }
+    let r: TypeRow = s.row(i)
+    if (
+        r.src.in_std()
+        || r.generic != null
+        || r.param
+        || r.iface != null
+        || r.exported
+        || r.c_record != null
+    ) {
+        return null
+    }
+    return i
+}
+
+pub fn (s: TypeStore).export_struct(t: checked::Type) bool {
+    let i: ?u32 = t.named_index()
+    return i != null && (s.row(i).exported || s.row(i).c_record != null)
+}
+
+pub fn (s: TypeStore).callback_kind(mode: ParamMode, t: checked::Type) ?checked::ExportKind {
+    if s.callback_handle(t) {
+        if t.is_optional() && mode == ParamMode.Mut {
+            return null
+        }
+        return checked::ExportKind.Handle
+    }
+    if mode == ParamMode.Own {
+        return null
+    }
+    if t.depth() <= 1 && s.pointee(t.base()) != null {
+        if mode == ParamMode.Mut {
+            return null
+        }
+        return checked::ExportKind.Raw
+    }
+    if export_scalar(t) || s.export_struct(t) {
+        if mode == ParamMode.Mut {
+            return checked::ExportKind.Pointer
+        }
+        return checked::ExportKind.Value
+    }
+    if t == checked::STRING && mode != ParamMode.Mut {
+        return checked::ExportKind.String
+    }
+    let item: ?checked::Type = s.slice_item(t)
+    if item != null && export_scalar(item) {
+        if mode == ParamMode.Mut {
+            return checked::ExportKind.MutSlice
+        }
+        return checked::ExportKind.Slice
+    }
+    return null
+}
+
+pub fn (s: TypeStore).callback_result(t: checked::Type) ?checked::ExportRet {
+    if export_scalar(t) || s.export_struct(t) {
+        return checked::ExportRet.Value
+    }
+    if s.callback_handle(t) {
+        if t.is_optional() {
+            return checked::ExportRet.Optional
+        }
+        return checked::ExportRet.Handle
+    }
+    return null
+}
+
+fn callback_int_text(t: checked::Type) String {
+    if t == checked::USIZE {
+        return "size_t"
+    }
+    if t == checked::ISIZE {
+        return "ptrdiff_t"
+    }
+    if t.is_signed() {
+        return "int${t.bits()}_t"
+    }
+    return "uint${t.bits()}_t"
+}
+
+fn (m: Modules).same_origin(src: diag::Source, home: u32) bool {
+    return src.in_std == (home < m.user) && src.module == m.paths[usize(home)]
+}
+
+fn (m: Modules).spelled_at(src: diag::Source, home: ?u32, full: String) String in full {
+    if (
+        home == null
+        || m.prefixes[usize(home)].len() == 0
+        || home < m.user
+        || !m.same_origin(src, home)
+    ) {
+        return full
+    }
+    let last: String = last_name(m.paths[usize(home)])
+    if (
+        full.len() > last.len() + 2
+        && full.starts_with(last)
+        && full[last.len()..].starts_with("::")
+    ) {
+        return full[(last.len() + 2)..]
+    }
+    return full
+}
+
+pub fn (m: Modules).test_only_type(
+    src: diag::Source,
+    at: u32,
+    info: TypeRow,
+    unit: u32,
+    diags: mut diag::DiagnosticList,
+) {
+    let origin: UnitOrigin = m.origins[usize(unit)]
+    let path: String = m.file_names[origin.start..<origin.end]
+    let shown: String = m.spelled_at(src, origin.module, info.name)
+    report(
+        mut diags,
+        src,
+        at,
+        "test-only",
+        "`${shown}` is declared in the test file ${path}, and an ordinary file can't use what a test file declares",
+        "move `${shown}` to an ordinary file of the module",
+    )
+}

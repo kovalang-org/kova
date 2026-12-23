@@ -1,0 +1,178 @@
+//! Which types the compiler writes a wire format for, by the interfaces their lines name.
+
+import kova_compiler::ast
+import kova_compiler::checked
+
+pub struct Wire {
+    pub serialize: bool,
+    pub deserialize: bool,
+    pub decl: DeclAt,
+    pub erred: bool = false,
+}
+
+pub fn (w: Wire).written() String {
+    if w.serialize && w.deserialize {
+        return "`serialize` and `deserialize`"
+    }
+    if w.serialize {
+        return "`serialize`"
+    }
+    return "`deserialize`"
+}
+
+pub fn marks_whole(d: ast::Decl) bool {
+    match d {
+        ast::Decl.Struct => {
+            for f in d.value.fields {
+                if f.key == null {
+                    return false
+                }
+            }
+        }
+        ast::Decl.Enum => {
+            for x in d.value.variants {
+                if x.value == null || (x.fields.len() != 0 && d.value.key == null) {
+                    return false
+                }
+                for f in x.fields {
+                    if f.key == null {
+                        return false
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    return true
+}
+
+pub fn (types: TypeStore).wire_marks_of(i: u32) String {
+    if types.row(i).marks_whole {
+        return ""
+    }
+    return types.marks_needed(i)
+}
+
+fn (types: TypeStore).marks_needed(i: u32) String {
+    let variants: ?List<Variant> = types.variants(i)
+    if variants == null {
+        return ", and a `#key` after each of its fields"
+    }
+    for x in variants {
+        if x.fields.len() > 0 {
+            return ", and a `#key(\"type\")` above it, a `#value` after each of its variants' names and a `#key` after each of their fields"
+        }
+    }
+    return ", and a `#value` after each of its variants' names"
+}
+
+pub fn (types: TypeStore).presence_of(t: checked::Type) ?checked::Type {
+    let k: ?u32 = t.named_index()
+    if k == null || types.row(k).param {
+        return null
+    }
+    let row: TypeRow = types.row(k)
+    let d: TypeRow = types.row(row.decl(k))
+    if !d.src.in_std() || d.name != "serde::Presence" {
+        return null
+    }
+    return row.args[0]
+}
+
+pub fn (types: TypeStore).wire_extends(c: u32, i: u32) bool {
+    let it: TypeRow = types.row(c)
+    return it.iface != null && it.implemented.contains(i)
+}
+
+// Builtin lines and closed declarations both attach conditions to a
+// specific implementation. Follow direct interface bounds down the
+// actual type arguments, including Map's separate key and value bounds.
+pub fn (types: TypeStore).wire_proof(t: checked::Type, to: u32) bool {
+    if t == checked::ERR || t.depth() > 1 {
+        return false
+    }
+    let id: ?u32 = t.named_index()
+    if id == null {
+        let prefix: ?Prefix = types.installed()
+        if prefix == null {
+            return types.line_proof(t, to, types.source_indexes)
+        }
+        if types.prefix_indexes.len() != 0 {
+            return types.line_proof(t, to, types.prefix_indexes[0])
+        }
+        // A first builtin use may be an interface conversion, including a
+        // condition on a nested argument. Do not prime the old lookup cache.
+        if prefix.live.len() != 0 {
+            return types.line_proof(t, to, prefix.live[0].indexes)
+        }
+        let indexes: RulesTypeIndexes!RowError = prefix.type_indexes()
+        return indexes.error == null && types.line_proof(t, to, indexes)
+    }
+    if !types.holds(id) {
+        return false
+    }
+    let row: TypeRow = types.row(id)
+    if row.iface != null {
+        return false
+    }
+    if row.param {
+        for bound in row.constraints {
+            if types.holds(bound) && types.reaches(bound, to) {
+                return true
+            }
+        }
+        return false
+    }
+    let decl: u32 = row.decl(id)
+    if !types.holds(decl) {
+        return false
+    }
+    for k in types.row(decl).implemented {
+        if (
+            types.holds(k)
+            && types.reaches(k, to)
+            && types.wire_bounds(types.row(decl).conditions, row.args, k)
+        ) {
+            return true
+        }
+    }
+    return false
+}
+
+fn (types: TypeStore).line_proof(t: checked::Type, to: u32, indexes: RulesTypeIndexes) bool {
+    let line: ?RulesLineOf = indexes.line_of(t)
+    if line == null {
+        return false
+    }
+    let row: RulesBuiltinLine = indexes.lines[usize(line.line)]
+    if !row.implemented.contains(to) {
+        return false
+    }
+    return line.arg == null || types.wire_bounds(row.conditions, [line.arg], to)
+}
+
+fn (types: TypeStore).wire_bounds(conditions: []Condition, args: []checked::Type, to: u32) bool {
+    for cond in conditions {
+        if cond.on != Target.Iface{ index: to } {
+            continue
+        }
+        let i = usize(cond.parameter)
+        if i >= args.len() || args[i] == checked::ERR {
+            return false
+        }
+        let bound: Target = cond.bound
+        match bound {
+            Target.Iface => {
+                if !types.holds(bound.index) || !types.wire_proof(args[i], bound.index) {
+                    return false
+                }
+            }
+            Target.Std => {
+                if types.meets(args[i], bound) != Has.Yes {
+                    return false
+                }
+            }
+        }
+    }
+    return true
+}

@@ -5,28 +5,7 @@
 import kova_compiler::ast
 import kova_compiler::checked
 import kova_compiler::diag
-
-fn numeric_habit(text: String) ?String {
-    if numeric_constraint(text) != 0 {
-        return null
-    }
-    let colon: ?usize = text.last_index_of("::")
-    let start: usize
-    if colon == null {
-        start = 0
-    } else {
-        start = colon + 2
-    }
-    match text[start..] {
-        "Number", "Num", "Numeric" => return "std::Number"
-        "Integer", "Int", "PrimInt", "Integral", "BinaryInteger", "Unsigned" => {
-            return "std::Integer"
-        }
-        "Float", "Real", "FloatingPoint" => return "std::Float"
-        "Signed", "SignedNumeric" => return "std::Signed"
-        _ => return null
-    }
-}
+import kova_compiler::tables
 
 fn lane_bound(text: String) ?u8 {
     match text {
@@ -38,108 +17,15 @@ fn lane_bound(text: String) ?u8 {
     }
 }
 
-fn (row: mut TypeRow)->numeric_on(bound: u8) {
-    row.numeric |= bound
-    row.std_ifaces |= EQUALITY_IFACE | ORDER_IFACE
-    if bound == INTEGER_BOUND {
-        row.std_ifaces |= HASH_BOUND
-    }
-}
-
-fn (row: mut TypeRow)->numeric_met(
-    units: []Unit,
-    src: diag::Source,
-    p: ast::TypeParam,
-    types: TypeStore,
-    diags: mut diag::DiagnosticList,
-) {
-    if row.numeric == 0 || row.constraint_error {
-        return
-    }
-    var first: ?usize = null
-    for k, c in p.constraints {
-        if numeric_constraint(c.text) != 0 || numeric_habit(c.text) != null {
-            first = k
-            break
-        }
-    }
-    // A bound the type's declaration gives is no part of what is written here.
-    if first == null {
-        return
-    }
-    let bound: ast::Path = p.constraints[first]
-    var integers: bool = false
-    var any: bool = false
-    for t in checked::INTEGERS {
-        if numeric_admits(row.numeric, t) {
-            integers = true
-            any = true
-            break
-        }
-    }
-    for t in checked::FLOATS {
-        if numeric_admits(row.numeric, t) {
-            any = true
-            break
-        }
-    }
-    let other: ?String
-    if row.is_error {
-        other = "std::Error"
-    } else if row.constraints.len() != 0 {
-        let info: TypeRow = types.row(row.constraints[0])
-        other = info.spelled_in(src, units)
-    } else {
-        other = null
-    }
-    let name: String = p.name.text(src)
-    if any && other == null {
-        if !integers {
-            for c in p.constraints {
-                if c.text == "std::Hash" {
-                    row.constraint_error = true
-                    diags->add(
-                        src,
-                        c.start,
-                        "unmet-constraint",
-                        "no type meets both `std::Float` and `std::Hash`: a float has no `std::Hash`, as it isn't equal to itself when it is NaN",
-                        "remove `std::Hash`; for a map's key, constrain `${name}` by `std::Integer` in place of `std::Float`, which extends it",
-                    )
-                    break
-                }
-            }
-        }
-        return
-    }
-    row.constraint_error = true
-    if other != null {
-        diags->add(
-            src,
-            bound.start,
-            "unmet-constraint",
-            "no type meets both `${bound.text}` and `${other}`: only the built-in numbers meet `${bound.text}`, and a number implements no interface",
-            "remove `${other}` or `${bound.text}` from `${name}`'s constraints",
-        )
-    } else {
-        diags->add(
-            src,
-            bound.start,
-            "unmet-constraint",
-            "no number meets all of `${name}`'s constraints: an integer is no float",
-            "keep `std::Integer` or `std::Float`, and remove the other from `${name}`'s constraints",
-        )
-    }
-}
-
 fn (d: mut Declared)->constrain(
-    units: []Unit,
+    units: []tables::Unit,
     file: u32,
     params: []ast::TypeParam,
-    scope: []Scoped,
+    scope: []tables::Scoped,
     exposure: mut Exposer,
-    types: mut TypeStore,
+    types: mut tables::TypeStore,
     diags: mut diag::DiagnosticList,
-) ?CheckGap!RowError {
+) ?tables::CheckGap!tables::RowError {
     let src: diag::Source = units[usize(file)].src
     let what = "a type parameter's constraint"
     for j, p in params {
@@ -147,12 +33,12 @@ fn (d: mut Declared)->constrain(
             continue
         }
         let name: String = p.name.text(src)
-        let i: u32 = generic_parameter_index(scope[j].type)
-        var row: TypeRow = types.row(i).clone()
+        let i: u32 = tables::generic_parameter_index(scope[j].type)
+        var row: tables::TypeRow = types.row(i).clone()
         row.constraints->clear()
         for c in p.constraints {
             let text: String = c.text
-            if !src.in_std && capability_source(text) != null {
+            if !src.in_std && tables::capability_source(text) != null {
                 diags->add(
                     src,
                     c.start,
@@ -203,13 +89,13 @@ fn (d: mut Declared)->constrain(
                 }
                 continue
             }
-            let numeric: u8 = numeric_constraint(text)
+            let numeric: u8 = tables::numeric_constraint(text)
             if numeric != 0 {
                 d.require_std(file, src, c.start, mut diags)
                 row->numeric_on(numeric)
                 continue
             }
-            let habit: ?String = numeric_habit(text)
+            let habit: ?String = tables::numeric_habit(text)
             if habit != null && (try d.lookup(types.installed(), file, text)) == null {
                 let message: String
                 if text.ends_with("Unsigned") {
@@ -244,7 +130,7 @@ fn (d: mut Declared)->constrain(
                         "write `${habit}`, with `import std` at the top of the file",
                     )
                 }
-                row->numeric_on(numeric_constraint(habit))
+                row->numeric_on(tables::numeric_constraint(habit))
                 continue
             }
             if (
@@ -300,17 +186,19 @@ fn (d: mut Declared)->constrain(
             if found.gap != null {
                 return found.gap.clone()
             }
-            let target: ?Target = found.target
+            let target: ?tables::Target = found.target
             if found.is_error {
                 row.is_error = true
             } else if target == null {
                 row.constraint_error = true
             } else {
                 match target {
-                    Target.Std => {
-                        row.std_ifaces |= compiler_interface_bound(STD_TAG_NAMES[usize(target.tag)])
+                    tables::Target.Std => {
+                        row.std_ifaces |= tables::compiler_interface_bound(
+                            tables::STD_TAG_NAMES[usize(target.tag)],
+                        )
                     }
-                    Target.Iface => {
+                    tables::Target.Iface => {
                         let k: u32 = target.index
                         if exposure.public && (try d.lookup(types.installed(), file, text)) == k {
                             exposure->exposes(src, text, c.start, k, units, types, mut diags)
@@ -318,7 +206,7 @@ fn (d: mut Declared)->constrain(
                         if !row.constraints.contains(k) {
                             row.constraints->push(k)
                         }
-                        row.std_ifaces |= types.row(k).std_ifaces & ANY_THREAD
+                        row.std_ifaces |= types.row(k).std_ifaces & tables::ANY_THREAD
                     }
                 }
             }
@@ -329,7 +217,7 @@ fn (d: mut Declared)->constrain(
     return null
 }
 
-fn generic_scope_types(scope: []Scoped) List<checked::Type> {
+fn generic_scope_types(scope: []tables::Scoped) List<checked::Type> {
     var params = List<checked::Type>.new()
     for p in scope {
         params->push(p.type)
@@ -337,21 +225,13 @@ fn generic_scope_types(scope: []Scoped) List<checked::Type> {
     return params
 }
 
-fn generic_parameter_index(t: checked::Type) u32 {
-    let i: ?u32 = t.named_index()
-    if i == null {
-        panic("a type parameter has no row")
-    }
-    return i
-}
-
-fn (input: mut BodyInput)->template_scope(callee: ?Callee) {
+fn (input: mut BodyInput)->template_scope(callee: ?tables::Callee) {
     input.type_parameters->clear()
     if callee == null {
         return
     }
     for t in callee.type_params {
-        let i: u32 = generic_parameter_index(t)
+        let i: u32 = tables::generic_parameter_index(t)
         input.type_parameters->put(input.types.row(i).name.clone(), t)
     }
 }

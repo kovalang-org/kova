@@ -2,101 +2,12 @@
 //! Only folded literal trees survive rollback of the scratch body.
 
 import std::mem
-import kova_compiler::std_assets
-import kova_compiler::parser
-import std
 import kova_compiler::ast
 import kova_compiler::checked
 import kova_compiler::diag
-
-pub enum ConstState implements std::Equality {
-    Unchecked,
-    Checking,
-    Checked,
-    // Its declaration or its value is outside the slice: nothing reads it.
-    Refused,
-}
-
-// A constant of the file: its declaration, then what its value works out to.
-// A `bool`'s value is 0 or 1; a constant with an error has type `ERR`.
-pub struct Constant {
-    pub name: ast::Name,
-    // Its value as written.
-    pub written: ast::ExprRef,
-    annotation: ?ast::Name = null,
-    pub type: checked::Type,
-    pub value: checked::Int128 = checked::Int128{ .. },
-    text: ?String = null,
-    // The root of its folded value in `Constants.parts`, for an array or a
-    // record.
-    folded: ?u32 = null,
-    // Location of the constructor of an empty `List` constant.
-    empty_at: ?u32 = null,
-    pub state: ConstState = ConstState.Unchecked,
-    // Why it is outside the slice.
-    pub why: String = "",
-    // Declared `pub`.
-    pub public: bool = false,
-    // Another constant's value reads it.
-    pub read_by_constant: bool = false,
-}
-
-// The file's constants in declaration order, and the ones being worked
-// out, innermost last.
-pub struct Constants {
-    pub rows: List<Constant> = List<Constant>.new(),
-    qualified: List<ConstantRow> = List<ConstantRow>.new(),
-    used_types: List<u32> = List<u32>.new(),
-    declarations: List<ConstantDecl> = List<ConstantDecl>.new(),
-    resolving: bool = false,
-    by_name: Map<String, u32> = Map<String, u32>.new(),
-    stack: List<u32> = List<u32>.new(),
-    // The folded values of array and record constants (see `ConstPart`).
-    parts: List<ConstPart> = List<ConstPart>.new(),
-    kids: List<u32> = List<u32>.new(),
-    // The root part of each installed constant read, by its slot.
-    installed: Map<u32, u32> = Map<u32, u32>.new(),
-    // Reads create separate literal nodes, sharing the constant's item run within one job.
-    read_fields: Map<u32, checked::ExprRun> = Map<u32, checked::ExprRun>.new(),
-    // The constants the current top-level check has started.
-    started: List<u32> = List<u32>.new(),
-}
-
-// The constant named `name`.
-pub fn (c: Constants).find(name: String) ?u32 {
-    return c.by_name.get(name)
-}
-
-fn Constant.of(d: ast::Const) Constant {
-    return Constant{
-        name: d.name,
-        written: d.value,
-        annotation: d.type_name,
-        type: checked::ERR,
-        public: d.public,
-        ..
-    }
-}
-
-// Collect names before resolving any initializer so forward reads have slots.
-fn Constants.of(file: ast::File, src: diag::Source, _: mut BodyInput) Constants {
-    var out = Constants{ .. }
-    for slot, d in file.decls {
-        match d {
-            ast::Decl.Const => {
-                let name: String = src.spelling(d.value.name.spelling)
-                let row: Constant = Constant.of(d.value)
-                out.declarations->push(ConstantDecl{ slot: slot, .. })
-                if out.by_name.get(name) == null {
-                    out.by_name->put(name.clone(), u32(out.rows.len()))
-                }
-                out.rows->push(own row)
-            }
-            _ => {}
-        }
-    }
-    return out
-}
+import kova_compiler::parser
+import kova_compiler::std_assets
+import kova_compiler::tables
 
 // Works out every constant of `file`, whose tree `input.units` holds, in
 // declaration order, reporting each error of their values. Returns each
@@ -107,11 +18,11 @@ fn (w: mut BodyWorkspace)->check_prepared_constants(
     input: mut BodyInput,
     diags: mut diag::DiagnosticList,
 ) List<String> {
-    let saved: PackageConsts = mem::replace(mut input.consts, PackageConsts{ .. })
-    input.consts.values = mem::replace(mut w.constants, Constants{ .. })
+    let saved: tables::PackageConsts = mem::replace(mut input.consts, tables::PackageConsts{ .. })
+    input.consts.values = mem::replace(mut w.constants, tables::Constants{ .. })
     let refused: List<String> = check_constant_rows(mut out, file, null, mut input, mut diags)
     // The package collects all folded files before constructing its table.
-    let folded: PackageConsts = mem::replace(mut input.consts, own saved)
+    let folded: tables::PackageConsts = mem::replace(mut input.consts, own saved)
     w.constants = own folded.values
     return refused
 }
@@ -132,7 +43,7 @@ fn check_constant_rows(
         file: ast::File{ imports: List<ast::Import>.new(), decls: List<ast::Decl>.new(), .. },
         decl: 0,
         file_name: out->intern(input.units[file].src.name),
-        input: mem::replace(mut input, BodyInput.new(TypeStore.new(null))),
+        input: mem::replace(mut input, BodyInput.new(tables::TypeStore.new(null))),
         out: mem::replace(mut out, checked::Bodies.new()),
         diags: mem::replace(mut diags, diag::DiagnosticList{ .. }),
         warnings: diag::DiagnosticList{ .. },
@@ -144,24 +55,24 @@ fn check_constant_rows(
     if run != null {
         rows = run
     } else {
-        let prepared: !BodyError = c->prepare_constant_rows()
+        let prepared: !tables::BodyError = c->prepare_constant_rows()
         setup = prepared.error == null
         rows = [0, c.input.consts.values.rows.len()]
     }
     var refused = List<String>.new()
     for k in rows[0]..<rows[1] {
-        if c.input.consts.values.rows[k].state != ConstState.Unchecked {
+        if c.input.consts.values.rows[k].state != tables::ConstState.Unchecked {
             continue
         }
         let first: usize = c.diags.items.len()
         c.refused = ""
-        let result: !BodyError = c->check_constant(k)
+        let result: !tables::BodyError = c->check_constant(k)
         if result.error != null || !setup {
             c.diags.items->keep_first(first)
             if c.refused == "" {
                 c->unhandled("declarations:checkConstant")
             }
-            c.input.consts.values.rows[k].state = ConstState.Refused
+            c.input.consts.values.rows[k].state = tables::ConstState.Refused
             c.input.consts.values.rows[k].why = c.refused.clone()
             refused->push(c.refused.clone())
         }
@@ -175,30 +86,34 @@ fn check_constant_rows(
 }
 
 // Use the same slot namespace as body reads, including the installed prefix.
-fn (c: mut Rules)->prepare_constant_rows() !BodyError {
-    let prefix: ?Prefix = c.input.types.installed()
+fn (c: mut Rules)->prepare_constant_rows() !tables::BodyError {
+    let prefix: ?tables::Prefix = c.input.types.installed()
     if prefix != null {
-        let n: usize!RowError = prefix.count(std_assets::PrefixSection.Constants)
+        let n: usize!tables::RowError = prefix.count(std_assets::PrefixSection.Constants)
         if n.error != null {
-            return BodyError.PrefixDamage
+            return tables::BodyError.PrefixDamage
         }
         c.input.consts.frozen = u32(n)
     }
     for i, row in c.input.consts.values.rows {
-        let key: String = key_of(c.src.prefix(), row.name.text(c.src))
+        let key: String = tables::key_of(c.src.prefix(), row.name.text(c.src))
         let slot: u32 = c.input.consts.frozen + u32(i)
-        let claimed: ?u32!RowError = c.input.consts.by_name->claim(prefix, key, slot)
+        let claimed: ?u32!tables::RowError = c.input.consts.by_name->claim(prefix, key, slot)
         if claimed.error != null {
-            return BodyError.PrefixDamage
+            return tables::BodyError.PrefixDamage
         }
         let root: ?u32
-        if row.state == ConstState.Checked && row.type != checked::ERR && row.folded == null {
+        if (
+            row.state == tables::ConstState.Checked
+            && row.type != checked::ERR
+            && row.folded == null
+        ) {
             let text: ?String = row.text
             if text != null {
-                c.input.consts.values.parts->push(ConstPart.Text{ bytes: text.clone() })
+                c.input.consts.values.parts->push(tables::ConstPart.Text{ bytes: text.clone() })
             } else {
                 c.input.consts.values.parts->push(
-                    ConstPart.Scalar{ type: row.type, bits: row.value },
+                    tables::ConstPart.Scalar{ type: row.type, bits: row.value },
                 )
             }
             root = u32(c.input.consts.values.parts.len() - 1)
@@ -206,10 +121,10 @@ fn (c: mut Rules)->prepare_constant_rows() !BodyError {
             root = row.folded
         }
         c.input.consts.rows->push(
-            ConstantRow{
+            tables::ConstantRow{
                 start: row.name.start,
                 name_start: row.name.start,
-                access: MemberAccess{
+                access: tables::MemberAccess{
                     src: c.input.source_ref,
                     public: row.public,
                     in_test_file: c.input.scope.is_test_file,
@@ -231,11 +146,11 @@ fn (c: mut Rules)->prepare_constant_rows() !BodyError {
             panic("expected a source constant")
         }
         let src: diag::Source = c.input.units[usize(file)].src
-        let key: String = key_of(src.prefix(), decl.name.text(src))
+        let key: String = tables::key_of(src.prefix(), decl.name.text(src))
         let slot: u32 = c.input.consts.frozen + u32(c.input.consts.rows.len())
-        let claimed: ?u32!RowError = c.input.consts.by_name->claim(prefix, key, slot)
+        let claimed: ?u32!tables::RowError = c.input.consts.by_name->claim(prefix, key, slot)
         if claimed.error != null {
-            return BodyError.PrefixDamage
+            return tables::BodyError.PrefixDamage
         }
         c.input.consts.rows->push(row.clone())
     }
@@ -253,7 +168,7 @@ struct ConstantVisit {
 // Checks what a constant reads before the constant: a long chain of them must
 // not take a call for each. A constant whose reads are being checked is
 // `Checking`, on the stack that names a cycle.
-fn (c: mut Rules)->check_constant(k: usize) !BodyError {
+fn (c: mut Rules)->check_constant(k: usize) !tables::BodyError {
     var visits = List<ConstantVisit>.new()
     if try c->needs_value(k) {
         visits->push(try c->visit_constant(k))
@@ -261,11 +176,11 @@ fn (c: mut Rules)->check_constant(k: usize) !BodyError {
     for visits.len() != 0 {
         let last: usize = visits.len() - 1
         let visit: mut ConstantVisit = mut visits[last]
-        let result: !BodyError
+        let result: !tables::BodyError
         if visit.next < visit.reads.len() {
             let read: usize = visit.reads[visit.next]
             visit.next += 1
-            let needed: bool!BodyError = c->needs_value(read)
+            let needed: bool!tables::BodyError = c->needs_value(read)
             if needed.error != null {
                 result = needed.error
             } else {
@@ -292,13 +207,13 @@ fn (c: mut Rules)->check_constant(k: usize) !BodyError {
 
 // Whether the value of `k` is still to be checked, once its type is known. An
 // array's length takes no value from a struct or an enum.
-fn (c: mut Rules)->needs_value(k: usize) bool!BodyError {
-    if c.input.consts.values.rows[k].state != ConstState.Unchecked {
+fn (c: mut Rules)->needs_value(k: usize) bool!tables::BodyError {
+    if c.input.consts.values.rows[k].state != tables::ConstState.Unchecked {
         return false
     }
     try c->const_type(k)
     return (
-        c.input.consts.values.rows[k].state == ConstState.Unchecked
+        c.input.consts.values.rows[k].state == tables::ConstState.Unchecked
         && !(
             c.input.consts.values.resolving
             && c.input.types.aggregate_const_type(c.input.consts.rows[k].type)
@@ -306,22 +221,22 @@ fn (c: mut Rules)->needs_value(k: usize) bool!BodyError {
     )
 }
 
-fn (c: mut Rules)->visit_constant(k: usize) ConstantVisit!BodyError {
+fn (c: mut Rules)->visit_constant(k: usize) ConstantVisit!tables::BodyError {
     let reads: List<usize> = try c.constant_value_reads(k)
-    c.input.consts.values.rows[k].state = ConstState.Checking
+    c.input.consts.values.rows[k].state = tables::ConstState.Checking
     c.input.consts.values.stack->push(u32(k))
     return ConstantVisit{ row: k, reads: own reads, .. }
 }
 
 fn (c: mut Rules)->leave_visit(row: usize) {
-    c.input.consts.values.rows[row].state = ConstState.Unchecked
+    c.input.consts.values.rows[row].state = tables::ConstState.Unchecked
     c.input.consts.values.stack->pop()
 }
 
 // The unchecked constants of its own module that the value of `k` names.
-fn (c: Rules).constant_value_reads(k: usize) List<usize>!BodyError {
+fn (c: Rules).constant_value_reads(k: usize) List<usize>!tables::BodyError {
     var out = List<usize>.new()
-    let origin: SourceRef = c.input.consts.rows[k].access.src
+    let origin: tables::SourceRef = c.input.consts.rows[k].access.src
     if origin == c.input.source_ref {
         try c.value_reads(c.src, c.file, k, mut out)
         return out
@@ -339,17 +254,17 @@ fn (c: Rules).value_reads(
     file: ast::File,
     k: usize,
     out: mut List<usize>,
-) !BodyError {
+) !tables::BodyError {
     var scan = ConstantReads{ .. }
     ast::walk(c.input.consts.values.rows[k].written, file.arena, mut scan)
     for ref in scan.named {
         let e: ast::Expr = file.arena.expr(ref)
-        let slot: ?u32!RowError = c.input.consts.by_name.get(
+        let slot: ?u32!tables::RowError = c.input.consts.by_name.get(
             c.input.types.installed(),
-            key_of(src.prefix(), src.text[usize(e.start)..<usize(e.end)]),
+            tables::key_of(src.prefix(), src.text[usize(e.start)..<usize(e.end)]),
         )
         if slot.error != null {
-            return BodyError.PrefixDamage
+            return tables::BodyError.PrefixDamage
         }
         if slot == null || slot < c.input.consts.frozen {
             continue
@@ -357,17 +272,17 @@ fn (c: Rules).value_reads(
         let read: usize = usize(slot - c.input.consts.frozen)
         if (
             read < c.input.consts.values.rows.len()
-            && c.input.consts.values.rows[read].state == ConstState.Unchecked
-            && (is_test_file(src.name) || !c.input.consts.rows[read].access.in_test_file)
+            && c.input.consts.values.rows[read].state == tables::ConstState.Unchecked
+            && (tables::is_test_file(src.name) || !c.input.consts.rows[read].access.in_test_file)
         ) {
             out->push(read)
         }
     }
 }
 
-fn (c: mut Rules)->evaluate_constant(k: usize) !BodyError {
+fn (c: mut Rules)->evaluate_constant(k: usize) !tables::BodyError {
     let scope: ?ConstantScope = c->enter_constant(k)
-    c.input.consts.values.rows[k].state = ConstState.Checking
+    c.input.consts.values.rows[k].state = tables::ConstState.Checking
     c.input.consts.values.stack->push(u32(k))
     let outer: usize = c.decl
     c.decl = c.input.consts.values.declarations[k].slot
@@ -379,7 +294,7 @@ fn (c: mut Rules)->evaluate_constant(k: usize) !BodyError {
     c.rows.flows->push(RulesFlow{ .. })
     c.ctx.spot = c.input.consts.values.rows[k].name.start
     let d: ast::Decl = c.file.decls[c.decl].clone()
-    let result: checked::ExprId!BodyError
+    let result: checked::ExprId!tables::BodyError
     let declared_type: checked::Type = c.input.consts.rows[k].type
     match d {
         ast::Decl.Const => result = c->declaration_constant(d.value, declared_type)
@@ -395,7 +310,7 @@ fn (c: mut Rules)->evaluate_constant(k: usize) !BodyError {
     mem::swap(mut rows.defaults, mut c.rows.defaults)
     c.rows = own rows
     if result.error != null {
-        c.input.consts.values.rows[k].state = ConstState.Unchecked
+        c.input.consts.values.rows[k].state = tables::ConstState.Unchecked
         return result.error
     }
     let t: checked::Type = c.out.expr(result).type
@@ -407,7 +322,7 @@ fn (c: mut Rules)->evaluate_constant(k: usize) !BodyError {
     }
     c.input.consts.rows[k].type = t
     c.input.consts.rows[k].value = root
-    c.input.consts.rows[k].state = ConstState.Checked
+    c.input.consts.rows[k].state = tables::ConstState.Checked
     c.input.consts.values.rows[k].type = t
     let kind: checked::ExprKind = c.out.expr(result).kind
     match kind {
@@ -422,11 +337,11 @@ fn (c: mut Rules)->evaluate_constant(k: usize) !BodyError {
         }
         _ => c.input.consts.values.rows[k].folded = root
     }
-    c.input.consts.values.rows[k].state = ConstState.Checked
+    c.input.consts.values.rows[k].state = tables::ConstState.Checked
 }
 
 // Prepare a dependency before expr constructs its read with constant_named.
-fn (c: mut Rules)->prepare_const_read(e: ast::ExprRef, slot: u32) !BodyError {
+fn (c: mut Rules)->prepare_const_read(e: ast::ExprRef, slot: u32) !tables::BodyError {
     if slot < c.input.consts.frozen || !(try c.const_visible(slot)) {
         return
     }
@@ -449,8 +364,8 @@ fn (c: mut Rules)->prepare_const_read(e: ast::ExprRef, slot: u32) !BodyError {
     }
     c.input.consts.values.rows[k].read_by_constant = true
     match c.input.consts.values.rows[k].state {
-        ConstState.Unchecked => try c->check_constant(k)
-        ConstState.Checking => {
+        tables::ConstState.Unchecked => try c->check_constant(k)
+        tables::ConstState.Checking => {
             c.input.consts.values.constant_cycle(
                 c.src,
                 u32(k),
@@ -458,63 +373,22 @@ fn (c: mut Rules)->prepare_const_read(e: ast::ExprRef, slot: u32) !BodyError {
                 mut c.diags,
             )
         }
-        ConstState.Refused => {
+        tables::ConstState.Refused => {
             let why: String = c.input.consts.values.rows[k].why.clone()
             return c->unhandled(why)
         }
-        ConstState.Checked => {}
+        tables::ConstState.Checked => {}
     }
-}
-
-fn (values: Constants).cycle_name(src: diag::Source, slot: u32) String {
-    let k = usize(slot)
-    if k < values.declarations.len() {
-        let spelling: ?String = values.declarations[k].spelling
-        if spelling != null {
-            return spelling.clone()
-        }
-    }
-    return values.rows[k].name.text(src).clone()
-}
-
-fn (values: Constants).constant_cycle(
-    src: diag::Source,
-    k: u32,
-    at: u32,
-    diags: mut diag::DiagnosticList,
-) {
-    var from: usize = 0
-    for i, held in values.stack {
-        if held == k {
-            from = i
-            break
-        }
-    }
-    var chain: String = ""
-    for j in values.stack[(from + 1)..] {
-        chain->append("`${values.cycle_name(src, j)}`, which uses ")
-    }
-    let name: String = values.cycle_name(src, k)
-    let fix: String
-    if values.stack.len() - from == 1 {
-        fix = "write its value with literals and other constants"
-    } else {
-        fix = "write the value of one of them with literals alone"
-    }
-    diags->add(
-        src,
-        at,
-        "constant-cycle",
-        "`${name}` is defined through itself: its value uses ${chain}`${name}`",
-        own fix,
-    )
 }
 
 const CONST_CALL_FIX: String = "write a literal and pin it with a test that computes the value; or make it once, in `main` or in a constructor, and pass it to what needs it"
 const CONST_FIX: String = "write the value itself; or compute it where it is needed, with a `let` in the function"
 const DEFAULT_FIX: String = "write a constant, or remove the default and give the field in the literal"
 
-fn (c: mut Rules)->declaration_constant(d: ast::Const, t: checked::Type) checked::ExprId!BodyError {
+fn (c: mut Rules)->declaration_constant(
+    d: ast::Const,
+    t: checked::Type,
+) checked::ExprId!tables::BodyError {
     c.ctx.in_constant = true
     if d.missing_type {
         try c->missing_type(d)
@@ -616,7 +490,7 @@ fn (c: mut Rules)->declaration_constant(d: ast::Const, t: checked::Type) checked
     return c->err_expr()
 }
 
-fn (c: mut Rules)->fold_initializer(v: checked::ExprId) ?checked::ExprId!BodyError {
+fn (c: mut Rules)->fold_initializer(v: checked::ExprId) ?checked::ExprId!tables::BodyError {
     var needed: ?checked::Type = null
     return try c->fold_constant(v, RulesFoldTypes{ .. }, mut needed)
 }
@@ -626,7 +500,10 @@ fn constant_function_fix(name: String, ty: String) String {
     return "make it once, as `let ${local}: ${ty} = …` in `main` or in a constructor, and pass `${local}` to what needs it"
 }
 
-fn (c: mut Rules)->constant_expr(e: ast::ExprRef, t: checked::Type) checked::ExprId!BodyError {
+fn (c: mut Rules)->constant_expr(
+    e: ast::ExprRef,
+    t: checked::Type,
+) checked::ExprId!tables::BodyError {
     var scan = ConstantReads{ .. }
     ast::walk(e, c.file.arena, mut scan)
     let before: usize = c.diags.items.len()
@@ -648,14 +525,18 @@ fn (c: mut Rules)->constant_expr(e: ast::ExprRef, t: checked::Type) checked::Exp
     let value: checked::ExprId = try c->initializer(e, t)
     if c.input.consts.values.stack.len() != 0 {
         let k: usize = usize(c.input.consts.values.stack[c.input.consts.values.stack.len() - 1])
-        let origin: ?ConstantOrigin = try c.constant_origin(scan.direct)
+        let origin: ?tables::ConstantOrigin = try c.constant_origin(scan.direct)
         c.input.consts.rows[k].c_from = origin.clone()
         c.input.consts.values.declarations[k].origin = own origin
     }
     return value
 }
 
-fn (c: mut Rules)->constant_form(e: ast::ExprRef, want: checked::Type, field: bool) bool!BodyError {
+fn (c: mut Rules)->constant_form(
+    e: ast::ExprRef,
+    want: checked::Type,
+    field: bool,
+) bool!tables::BodyError {
     let node: ast::Expr = c.file.arena.expr(e)
     let k: ast::ExprKind = node.kind
     match k {
@@ -719,14 +600,14 @@ fn (c: mut Rules)->constant_form(e: ast::ExprRef, want: checked::Type, field: bo
                 }
                 let m: ?u32 = c.input.scope.lookup(c.input.modules, module)
                 if m != null {
-                    let found: ?u32!RowError = c.input.consts.by_name.in_module(
+                    let found: ?u32!tables::RowError = c.input.consts.by_name.in_module(
                         c.input.types.installed(),
                         c.input.modules,
                         m,
                         k.name.text(c.src),
                     )
                     if found.error != null {
-                        return BodyError.PrefixDamage
+                        return tables::BodyError.PrefixDamage
                     }
                     if found != null {
                         return true
@@ -802,7 +683,7 @@ fn (c: mut Rules)->constant_form(e: ast::ExprRef, want: checked::Type, field: bo
             node.start,
             "constant-value",
             "${of} calls no function, and `${x}` calls one: an empty list is `${empty}`, which allocates nothing and is a constant",
-            RulesEdit.of(node, own empty),
+            tables::RulesEdit.of(node, own empty),
         )
         return false
     }

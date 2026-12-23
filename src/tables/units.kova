@@ -1,0 +1,268 @@
+import std
+import kova_compiler::ast
+import kova_compiler::diag
+import kova_compiler::lexer
+import kova_compiler::package
+import kova_compiler::parser
+import kova_compiler::std_assets
+import kova_compiler::target
+
+// Which entry points the check treats as programs.
+pub enum MainRoots implements std::Equality {
+    All,
+    Root,
+    Commands,
+    None,
+}
+
+// What the check is for: stop at the first error, or check every selected body.
+pub enum Purpose implements std::Equality {
+    Fast,
+    Complete,
+}
+
+pub struct Request {
+    pub write_prefix: bool = false,
+    pub build_for: target::Target = target::LINUX_X86_64,
+    pub purpose: Purpose = Purpose.Fast,
+    pub main_roots: MainRoots = MainRoots.All,
+    pub require_std: bool = false,
+    pub export_facts: bool = false,
+    pub verify_ownership: bool = false,
+    pub every: bool = false,
+    pub emit: bool = false,
+    // The directory checked, which names a library with no manifest.
+    pub library: String = "",
+    // Each module of std's source, whether the units hold its files or not.
+    pub std_modules: List<String> = List<String>.new(),
+    pub std_headers: ?std_assets::HeaderSlots = null,
+    // The modules of std the build links, when it emits or checks completely.
+    pub std_link: List<String> = List<String>.new(),
+    pub packages: package::Packages = package::Packages{ .. },
+    // For each C header row, whether its declaration table was read.
+    pub c_tables: List<bool> = List<bool>.new(),
+}
+
+// One source file to check: its snapshot and its tree, which spells its names
+// through that snapshot, so the two live and go together.
+pub struct Unit {
+    pub src: diag::Source,
+    pub file: ast::File,
+    // Whole-file spans, including interpolation expressions, after formatting.
+    pub code: List<lexer::Token> = List<lexer::Token>.new(),
+    // The package's C header, by its row in the request's header list.
+    pub header: ?u32 = null,
+    // The file's `let`s and `var`s without a written type are reported for the
+    // formatter to write.
+    pub typed: bool = false,
+}
+
+// Where declaration `k`'s body was left unread: its pending entry, the start of the
+// declaration and its closing `}`. Null for a declaration whose body was read with it.
+fn (u: Unit).pending_at(k: usize) ?PendingBody {
+    return pending_body_at(u.file.decls[k])
+}
+
+fn pending_body_at(d: ast::Decl) ?PendingBody {
+    match d {
+        ast::Decl.Func => {
+            let p: ?ast::Ref<ast::Pending> = d.value.pending
+            if p != null {
+                return PendingBody{ pending: p, start: d.value.start, end: d.value.end }
+            }
+        }
+        ast::Decl.Test => {
+            let p: ?ast::Ref<ast::Pending> = d.value.pending
+            if p != null {
+                return PendingBody{ pending: p, start: d.value.start, end: d.value.end }
+            }
+        }
+        _ => {}
+    }
+    return null
+}
+
+pub struct PendingBody {
+    pub pending: ast::Ref<ast::Pending>,
+    pub start: u32,
+    pub end: u32,
+}
+
+// Reads declaration `k`'s deferred body, once, into the unit's tree: with the
+// imports and kind its declaration was read with, its tokens at their file
+// offsets. A second read returns the first. Null where the body was read with
+// its declaration.
+pub fn (u: mut Unit)->read_body(
+    k: usize,
+    diags: mut diag::DiagnosticList,
+    io: std::Io,
+) ?ast::Block {
+    let at: ?PendingBody = u.pending_at(k)
+    if at == null {
+        return null
+    }
+    return parser::pending_body(mut u.file, mut u.src, at.pending, at.start, at.end, mut diags, io)
+}
+
+pub fn (unit: Unit).chain_let_of(body: ast::Stmts, name: String) ?u32 {
+    let arena: ast::Arena = unit.file.arena
+    for i, s in arena.stmts(body) {
+        match s {
+            ast::Stmt.Local => {
+                if s.value.name.text(unit.src) == name {
+                    return stmt_start(arena, body.start + u32(i))
+                }
+            }
+            _ => {}
+        }
+    }
+    return null
+}
+
+// Units built directly from a syntax tree have no retained parser run.
+pub fn (u: mut Unit)->ensure_code() {
+    if u.code.len() == 0 {
+        u.code = declaration_code_tokens(u.src.text, lexer::tokenize(u.src.text).tokens)
+    }
+}
+
+// Interpolation counts (`WIDTH$` and `.PLACES$`) are references too. The
+// lexer scans the expression before the colon; add the names after it as
+// separate token runs so they never inherit a qualifier from surrounding code.
+pub fn declaration_code_tokens(text: String, raw: own List<lexer::Token>) List<lexer::Token> {
+    var tokens: List<lexer::Token> = lexer::expand_code(text, own raw)
+    if !text.contains("$") {
+        return tokens
+    }
+    var counts = List<lexer::Token>.new()
+    for token in tokens {
+        if token.tag != lexer::Tag.String {
+            continue
+        }
+        let quoted: String = token_text(text, token)
+        if lexer::is_raw(quoted) || !quoted.contains(r"${") {
+            continue
+        }
+        match lexer::string_layout(quoted) {
+            lexer::LayoutOrError.Invalid => continue
+            _ => {}
+        }
+        for seg in lexer::split_string(quoted) {
+            match seg {
+                lexer::Segment.Value => {
+                    let colon: ?u32 = seg.colon
+                    if colon != null {
+                        format_count_tokens(
+                            text,
+                            token.start + colon + 1,
+                            token.start + seg.end,
+                            mut counts,
+                        )
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    tokens->append(own counts)
+    return tokens
+}
+
+fn format_count_tokens(text: String, from: u32, end: u32, counts: mut List<lexer::Token>) {
+    for k in usize(from)..<usize(end) {
+        if text[k] != '$' {
+            continue
+        }
+        var start: usize = k
+        for start > usize(from) && ident_byte(text[start - 1]) {
+            start -= 1
+        }
+        // A numeric interpolation may request zero padding before the width.
+        if start < k && text[start] == '0' {
+            start += 1
+        }
+        if ast::is_constant_name(text[start..<k]) {
+            counts->push(lexer::Token{ tag: lexer::Tag.Ident, start: u32(start), end: u32(k) })
+            counts->push(lexer::Token{ tag: lexer::Tag.Eof, start: u32(k), end: u32(k) })
+        }
+    }
+}
+
+pub fn token_text(text: String, token: lexer::Token) String in text {
+    return text[usize(token.start)..<usize(token.end)]
+}
+
+pub fn (row: SourceRef).declaration_unit() ?u32 {
+    match row {
+        SourceRef.File => return row.index
+        _ => return null
+    }
+}
+
+pub fn (u: Unit).unused_std_fix(scope: FileScope, diags: mut diag::DiagnosticList) {
+    let at: ?u32 = scope.imports[usize(ROOT_MODULE)]
+    let bind: ?String = scope.binds[usize(ROOT_MODULE)]
+    if at == null || bind == null {
+        return
+    }
+    let prefix = "${bind}::"
+    var import_line = "import std"
+    for imp in u.file.imports {
+        if imp.start == at && imp.alias != null {
+            import_line = "import std as ${bind}"
+            break
+        }
+    }
+    for d in mut diags.items {
+        let fix: ?String = d.fix
+        if d.file != u.src.name || fix == null {
+            continue
+        }
+        match d.name {
+            "builtin-path", "string-call", "not-built", "foreign-attach" => {}
+            _ => continue
+        }
+        let line: String = u.src.line_text(d.line)
+        let col: usize = usize(d.col - 1)
+        if col <= line.len() && line[col..].starts_with(prefix) {
+            d.fix = "${fix}, and remove `${import_line}`: nothing else in this file uses `${bind}`"
+        }
+    }
+}
+
+// A declared type's declaration: its unit, and its place among the unit's
+// declarations.
+pub struct DeclAt {
+    pub unit: usize,
+    pub index: usize,
+}
+
+pub fn stmt_start(arena: ast::Arena, slot: u32) u32 {
+    let s: ast::Stmt = arena.all_statements()[usize(slot)]
+    match s {
+        ast::Stmt.Local => return s.value.start
+        ast::Stmt.Assign => return arena.expr(s.value.target).start
+        ast::Stmt.Ret => return s.value.start
+        ast::Stmt.Yield => return s.value.start
+        ast::Stmt.Expr => return arena.expr(s.value).start
+        ast::Stmt.For => return s.value.start
+        ast::Stmt.Break => return s.start
+        ast::Stmt.Continue => return s.start
+        ast::Stmt.Panic => return s.value.start
+        ast::Stmt.DebugPrint => return s.value.start
+        ast::Stmt.Unsafe => return s.value.start
+        ast::Stmt.Taskgroup => return s.value.start
+        ast::Stmt.Lock => return s.value.start
+        ast::Stmt.Hold => return s.value.start
+    }
+}
+
+pub fn (origin: SourceRef).in_std_units(units: []Unit) bool {
+    match origin {
+        SourceRef.File => {
+            let i = usize(origin.index)
+            return i < units.len() && units[i].src.in_std
+        }
+        _ => return origin.in_std()
+    }
+}

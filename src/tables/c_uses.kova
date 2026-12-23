@@ -1,0 +1,195 @@
+//! What checking adds to a `c.h`: the names it uses, first-use order kept,
+//! and three lists numbered in the order they grow. A job writes these in
+//! its own layer; publishing appends a name new to the layer below, turns a
+//! name below into one that declares in its place, and never turns a
+//! declaring name back. A dropped job leaves the layers below as they were.
+
+import std
+
+// The lists of a header that a check adds to.
+pub enum HeaderList implements std::Equality {
+    MacroFields,
+    Callbacks,
+    PointerCalls,
+}
+
+pub fn (l: HeaderList).index() usize {
+    match l {
+        HeaderList.MacroFields => return 0
+        HeaderList.Callbacks => return 1
+        HeaderList.PointerCalls => return 2
+    }
+}
+
+pub struct UsedName implements std::Equality {
+    pub name: String,
+    pub declares: bool,
+}
+
+// One header's names in first-use order.
+pub struct UsedNames {
+    pub names: List<UsedName> = List<UsedName>.new(),
+    pub by_name: Map<String, u32> = Map<String, u32>.new(),
+}
+
+pub fn (u: UsedNames).get(name: String) ?bool {
+    let at: ?u32 = u.by_name.get(name)
+    if at == null {
+        return null
+    }
+    return u.names[usize(at)].declares
+}
+
+// A new name goes last; an existing one changes in its place.
+pub fn (u: mut UsedNames)->set(name: String, declares: bool) {
+    let at: ?u32 = u.by_name.get(name)
+    if at != null {
+        u.names[usize(at)].declares = declares
+        return
+    }
+    u.by_name->put(name.clone(), u32(u.names.len()))
+    u.names->push(UsedName{ name: name.clone(), declares: declares })
+}
+
+pub fn (u: UsedNames).in_order() []UsedName in u {
+    return u.names
+}
+
+// The header table supplies the declaration at id. A body that needs a
+// bridge, a callback or a macro field keeps its data in the same journal entry.
+pub struct HeaderItem {
+    pub id: u32,
+    pub bridge: ?RulesBridge = null,
+    pub field: ?RulesMacroField = null,
+    pub callback: ?RulesCallback = null,
+}
+
+// One header's published use. List items are their owners' payloads, by
+// reference.
+pub struct HeaderUse {
+    pub used: UsedNames = UsedNames{ .. },
+    pub lists: [3]List<HeaderItem> = [
+        List<HeaderItem>.new(),
+        List<HeaderItem>.new(),
+        List<HeaderItem>.new(),
+    ],
+}
+
+pub fn (h: HeaderUse).list(l: HeaderList) []HeaderItem in h {
+    return h.lists[l.index()]
+}
+
+// What one job adds to one header over the layers below it: names new to
+// them or upgraded to declare, and each list's new entries, numbered from
+// `from`, the count below when the job first wrote to the header.
+pub struct Usage {
+    pub header: u32,
+    pub used: UsedNames = UsedNames{ .. },
+    pub from: [3]u32 = [0, 0, 0],
+    pub added: [3]List<HeaderItem> = [
+        List<HeaderItem>.new(),
+        List<HeaderItem>.new(),
+        List<HeaderItem>.new(),
+    ],
+}
+
+pub struct HeaderUses {
+    pub layer: List<Usage> = List<Usage>.new(),
+}
+
+pub fn (c: HeaderUses).find(header: u32) ?u32 {
+    for k in 0..<c.layer.len() {
+        if c.layer[k].header == header {
+            return u32(k)
+        }
+    }
+    return null
+}
+
+fn (c: HeaderUses).name_use(header: u32, name: String) ?bool {
+    let k: ?u32 = c.find(header)
+    if k == null {
+        return null
+    }
+    return c.layer[usize(k)].used.get(name)
+}
+
+pub fn (c: HeaderUses).count(header: u32, l: HeaderList) ?u32 {
+    let k: ?u32 = c.find(header)
+    if k == null {
+        return null
+    }
+    let u: Usage = c.layer[usize(k)]
+    return u.from[l.index()] + u32(u.added[l.index()].len())
+}
+
+// Entry `k` when this layer added it.
+pub fn (c: HeaderUses).entry(header: u32, l: HeaderList, k: u32) ?HeaderItem in c {
+    let at: ?u32 = c.find(header)
+    if at == null {
+        return null
+    }
+    let u: Usage = c.layer[usize(at)]
+    if k < u.from[l.index()] {
+        return null
+    }
+    return u.added[l.index()][usize(k - u.from[l.index()])]
+}
+
+// This layer's usage of `header`, made with the counts below on its first write.
+pub fn (c: mut HeaderUses)->usage(header: u32, below: [3]u32) u32 {
+    let k: ?u32 = c.find(header)
+    if k != null {
+        return k
+    }
+    c.layer->push(Usage{ header: header, from: below, .. })
+    return u32(c.layer.len() - 1)
+}
+
+// Moves this layer onto the layer below.
+fn (c: own HeaderUses).publish_onto(below: mut HeaderUses) {
+    for u in c.layer {
+        let k: u32 = below->usage(u.header, u.from)
+        for name in u.used.in_order() {
+            let old: ?bool = below.layer[usize(k)].used.get(name.name)
+            if old == null || name.declares {
+                below.layer[usize(k)].used->set(name.name, name.declares)
+            }
+        }
+        for l in 0..<3 {
+            let have: u32 = (
+                below.layer[usize(k)].from[l] + u32(below.layer[usize(k)].added[l].len())
+            )
+            if have != u.from[l] {
+                panic("a C list grew under an open job")
+            }
+            for item in u.added[l] {
+                below.layer[usize(k)].added[l]->push(item.clone())
+            }
+        }
+    }
+}
+
+// Moves a top layer onto the published headers.
+fn (c: own HeaderUses).publish_onto_headers(headers: mut List<HeaderUse>) {
+    for u in c.layer {
+        let h = usize(u.header)
+        for headers.len() <= h {
+            headers->push(HeaderUse{ .. })
+        }
+        for name in u.used.in_order() {
+            let old: ?bool = headers[h].used.get(name.name)
+            if old == null || name.declares {
+                headers[h].used->set(name.name, name.declares)
+            }
+        }
+        for l in 0..<3 {
+            if u32(headers[h].lists[l].len()) != u.from[l] {
+                panic("a C list grew under an open job")
+            }
+            for item in u.added[l] {
+                headers[h].lists[l]->push(item.clone())
+            }
+        }
+    }
+}

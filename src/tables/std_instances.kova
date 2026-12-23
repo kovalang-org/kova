@@ -1,0 +1,168 @@
+import kova_compiler::checked
+
+// A template stores the pointer type, not the final image's export signature.
+pub struct PrefixEntry {
+    pub target: checked::FnEntryTarget,
+    pub type: checked::Type,
+    pub symbol: checked::Text,
+}
+
+// The signature of std template `slot`, as instantiation reads it, in the
+// field order `installed_signature` reads. Null for one outside the copier's
+// reach: an entry point or a misdeclared one. A declared operator's is
+// loaded for the functions of the types it compares (type_functions).
+pub fn (p: Prefix).template_signature(slot: u32) ?PublishedSignature!RowError {
+    let sig: ?PublishedSignature = try p.std_signature(slot)
+    if sig == null || sig.type_params.len() == 0 {
+        return null
+    }
+    return sig
+}
+
+// The signature of std function `slot`, generic or not, as the walk reads
+// it. Null for an entry point or a misdeclared one.
+pub fn (p: Prefix).std_signature(slot: u32) ?PublishedSignature!RowError {
+    if p.live.len() != 0 {
+        let row: SignatureRow = p.live[0].sigs[usize(slot)]
+        if row.is_main || row.any_shape() {
+            return null
+        }
+        return p.live[0].published[usize(slot)].clone()
+    }
+    return try installed_signature(try p.signature_bytes(slot), false)
+}
+
+pub fn installed_signature(row: []u8, table: bool) ?PublishedSignature!RowError {
+    var c = In{ form: RefForm.Image, .. }
+    let name: String = try c->text(row)
+    let public: bool = try c->flag(row)
+    try c->flag(row)  // exported
+    let short: String = try c->text(row)
+    if try c->flag(row) && !table {
+        return null
+    }
+    if try c->flag(row) {
+        try c->byte(row)  // operator
+    }
+    let owner: ?u32 = try c->maybe_word(row)
+    try c->maybe_text(row)  // owner text
+    let on_value: bool = try c->flag(row)
+    let misdeclared: bool = try c->flag(row)
+    let shape_error: bool = try c->flag(row)
+    if !table && (misdeclared || shape_error) {
+        return null
+    }
+    try c->source(row)
+    let name_start: u32 = try c->word(row)
+    try c->word(row)  // line
+    try c->flag(row)  // in a test file
+    var params = List<ParamType>.new()
+    for _ in 0..<try c->count(row) {
+        let param: String = try c->text(row)
+        let ty: checked::Type = try c->type(row)
+        let writable: bool = try c->flag(row)
+        let owned: bool = try c->flag(row)
+        let start: u32 = (try c->maybe_word(row)) ?? 0
+        params->push(
+            ParamType{ name: own param, type: ty, writable: writable, owned: owned, start: start },
+        )
+    }
+    let ret: ?checked::Type
+    if try c->flag(row) {
+        ret = try c->type(row)
+    } else {
+        ret = null
+    }
+    try c->maybe_word(row)  // result start
+    let iterates: bool = try c->flag(row)
+    let view: ?u32 = try c->maybe_word(row)
+    try c->flag(row)  // view error
+    let place: u8 = try c->byte(row)
+    try c->flag(row)  // must use
+    if try c->flag(row) {
+        try c->byte(row)  // C call mark
+    }
+    try c->flag(row)  // reader
+    var generic_params = List<checked::Type>.new()
+    for _ in 0..<try c->count(row) {
+        generic_params->push(try c->type(row))
+    }
+    let owner_type_params: u64 = try c->wide(row)
+    for _ in 0..<try c->count(row) {
+        try c->wide(row)  // diagnostic
+        try c->wide(row)  // parameter
+        try c->wide(row)  // argument
+        try c->flag(row)  // has a callback
+        if try c->flag(row) {
+            try c->type(row)  // concrete
+        }
+    }
+    for _ in 0..<try c->count(row) {
+        try c->bytes(row)  // scoped name
+        try c->type(row)
+    }
+    let receiver: ?checked::Type
+    if try c->flag(row) {
+        receiver = try c->type(row)
+    } else {
+        receiver = null
+    }
+    // Local constraint lookup must not see installed owners. Specialization
+    // still needs the full receiver, not its nominal declaration index.
+    var sig = PublishedSignature{
+        name: own name,
+        short: own short,
+        public: public,
+        template_owner: receiver,
+        on_value: on_value,
+        params: own params,
+        ret: ret,
+        view: view,
+        iterator_: iterates,
+        place: place,
+        type_params: own generic_params,
+        in_file: false,
+        ..
+    }
+    if !table {
+        return sig
+    }
+    let kind: ?SignatureKind = SignatureKind.of_tag(try c->byte(row))
+    try c->maybe_text(row)  // fixed by
+    let twin: bool = try c->flag(row)
+    let written: bool = try c->flag(row)
+    let pair: ?u32 = try c->maybe_word(row)
+    if kind == null || c.at != row.len() {
+        return RowError.Malformed
+    }
+    sig.owner = owner
+    sig.kind = kind
+    sig.misdeclared = misdeclared
+    sig.owner_type_params = owner_type_params
+    sig.twin = twin
+    sig.pair = pair
+    sig.written = written
+    sig.name_start = name_start
+    return sig
+}
+
+fn (c: mut In)->template_owner_word(row: []u8) ?u32!RowError {
+    try c->bytes(row)  // name
+    try c->flag(row)  // public
+    try c->flag(row)  // exported
+    try c->bytes(row)  // short name
+    try c->flag(row)  // entry point
+    if try c->flag(row) {
+        try c->byte(row)  // operator
+    }
+    return try c->maybe_word(row)
+}
+
+// A parameter's mode as an identity spells it: its tag's name.
+pub fn (mode: ParamMode).part() String {
+    match mode {
+        ParamMode.Borrow => return "6:borrow"
+        ParamMode.Mut => return "3:mut"
+        ParamMode.Own => return "3:own"
+    }
+}

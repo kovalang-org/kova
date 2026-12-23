@@ -6,27 +6,11 @@
 
 import std
 import std::mem
-import kova_compiler::std_assets
 import kova_compiler::ast
 import kova_compiler::diag
 import kova_compiler::lexer
-import kova_compiler::package
 import kova_compiler::parser
-import kova_compiler::target
-
-// Which entry points the check treats as programs.
-pub enum MainRoots implements std::Equality {
-    All,
-    Root,
-    Commands,
-    None,
-}
-
-// What the check is for: stop at the first error, or check every selected body.
-pub enum Purpose implements std::Equality {
-    Fast,
-    Complete,
-}
+import kova_compiler::tables
 
 // Whether a body publishes its facts, or its tree alone.
 pub enum BodyDemand implements std::Equality {
@@ -34,51 +18,15 @@ pub enum BodyDemand implements std::Equality {
     Tree,
 }
 
-pub struct Request {
-    pub write_prefix: bool = false,
-    pub build_for: target::Target = target::LINUX_X86_64,
-    pub purpose: Purpose = Purpose.Fast,
-    pub main_roots: MainRoots = MainRoots.All,
-    pub require_std: bool = false,
-    pub export_facts: bool = false,
-    pub verify_ownership: bool = false,
-    pub every: bool = false,
-    pub emit: bool = false,
-    // The directory checked, which names a library with no manifest.
-    pub library: String = "",
-    // Each module of std's source, whether the units hold its files or not.
-    pub std_modules: List<String> = List<String>.new(),
-    pub std_headers: ?std_assets::HeaderSlots = null,
-    // The modules of std the build links, when it emits or checks completely.
-    pub std_link: List<String> = List<String>.new(),
-    pub packages: package::Packages = package::Packages{ .. },
-    // For each C header row, whether its declaration table was read.
-    pub c_tables: List<bool> = List<bool>.new(),
-}
-
-// One source file to check: its snapshot and its tree, which spells its names
-// through that snapshot, so the two live and go together.
-pub struct Unit {
-    pub src: diag::Source,
-    pub file: ast::File,
-    // Whole-file spans, including interpolation expressions, after formatting.
-    pub code: List<lexer::Token> = List<lexer::Token>.new(),
-    // The package's C header, by its row in the request's header list.
-    pub header: ?u32 = null,
-    // The file's `let`s and `var`s without a written type are reported for the
-    // formatter to write.
-    pub typed: bool = false,
-}
-
 // Splits the package's trees between two tables: the result holds each whole
 // file, and `units` keeps its source and declarations but no expression or
 // statement. A checker changes its own table while it reads the package's, so
 // each needs one, and the arenas, most of a tree, are not copied for it.
-fn take_syntax(units: mut []Unit) List<Unit> {
-    var whole = List<Unit>.new()
+fn take_syntax(units: mut []tables::Unit) List<tables::Unit> {
+    var whole = List<tables::Unit>.new()
     for u in mut units {
         let arena: ast::Arena = mem::replace(mut u.file.arena, ast::Arena.new())
-        var full: Unit = u.clone()
+        var full: tables::Unit = u.clone()
         full.file.arena = own arena
         whole->push(own full)
     }
@@ -90,10 +38,10 @@ pub fn read_units(
     sources: mut List<diag::Source>,
     diags: mut diag::DiagnosticList,
     io: std::Io,
-) List<Unit>!parser::Error {
+) List<tables::Unit>!parser::Error {
     var declared = parser::Habits.new()
     var lexed = List<lexer::Lexed>.new()
-    var units: List<Unit> = try read_units_declared(
+    var units: List<tables::Unit> = try read_units_declared(
         mut sources,
         mut lexed,
         mut declared,
@@ -112,7 +60,7 @@ pub fn read_units_declared(
     declared: mut parser::Habits,
     diags: mut diag::DiagnosticList,
     io: std::Io,
-) List<Unit>!parser::Error {
+) List<tables::Unit>!parser::Error {
     if lexed.len() == 0 {
         lexed->reserve(sources.len())
         for s in sources {
@@ -123,14 +71,14 @@ pub fn read_units_declared(
     for i, s in sources {
         declared->merge(parser::declared_habits(s.text, lexed[i].tokens))
     }
-    var units = List<Unit>.new()
+    var units = List<tables::Unit>.new()
     var k: usize = 0
     for k < sources.len() {
         var src: diag::Source = mem::replace(mut sources[k], diag::Source.empty())
         let tokens: mut List<lexer::Token> = mut lexed[k].tokens
         k += 1
         let file: ast::File = try parser::parse_in(mut src, mut tokens, mut diags, declared, io)
-        units->push(Unit{ src: own src, file: own file, .. })
+        units->push(tables::Unit{ src: own src, file: own file, .. })
     }
     return units
 }
@@ -147,7 +95,7 @@ pub fn imports_c(file: ast::File) bool {
 // Gives each unit whose file imports `c` its C header, numbered in unit order
 // by first use, as the command makes them: one per module of std, one per
 // package otherwise. Returns how many there are.
-pub fn attach_headers(units: mut List<Unit>) usize {
+pub fn attach_headers(units: mut List<tables::Unit>) usize {
     // A header's owner: a std module's name, or a package's row.
     var modules = List<?String>.new()
     var packages = List<?u32>.new()
@@ -180,51 +128,4 @@ pub fn attach_headers(units: mut List<Unit>) usize {
         u.header = found
     }
     return modules.len()
-}
-
-// Where declaration `k`'s body was left unread: its pending entry, the start of the
-// declaration and its closing `}`. Null for a declaration whose body was read with it.
-pub fn (u: Unit).pending_at(k: usize) ?PendingBody {
-    return pending_body_at(u.file.decls[k])
-}
-
-fn pending_body_at(d: ast::Decl) ?PendingBody {
-    match d {
-        ast::Decl.Func => {
-            let p: ?ast::Ref<ast::Pending> = d.value.pending
-            if p != null {
-                return PendingBody{ pending: p, start: d.value.start, end: d.value.end }
-            }
-        }
-        ast::Decl.Test => {
-            let p: ?ast::Ref<ast::Pending> = d.value.pending
-            if p != null {
-                return PendingBody{ pending: p, start: d.value.start, end: d.value.end }
-            }
-        }
-        _ => {}
-    }
-    return null
-}
-
-pub struct PendingBody {
-    pub pending: ast::Ref<ast::Pending>,
-    pub start: u32,
-    pub end: u32,
-}
-
-// Reads declaration `k`'s deferred body, once, into the unit's tree: with the
-// imports and kind its declaration was read with, its tokens at their file
-// offsets. A second read returns the first. Null where the body was read with
-// its declaration.
-pub fn (u: mut Unit)->read_body(
-    k: usize,
-    diags: mut diag::DiagnosticList,
-    io: std::Io,
-) ?ast::Block {
-    let at: ?PendingBody = u.pending_at(k)
-    if at == null {
-        return null
-    }
-    return parser::pending_body(mut u.file, mut u.src, at.pending, at.start, at.end, mut diags, io)
 }

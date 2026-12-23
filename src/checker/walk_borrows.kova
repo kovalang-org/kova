@@ -1,7 +1,9 @@
 //! Call argument lifetimes, moves, invalidation and stored views.
+
 import kova_compiler::ast
 import kova_compiler::checked
 import kova_compiler::diag
+import kova_compiler::tables
 
 // Arguments of the same call overlap. A nested reader finishes before
 // the enclosing call starts. Iteration loans span the entire body.
@@ -255,19 +257,6 @@ fn (s: mut Walk)->in_list(path: u32, list: u32) u32 {
     }
 }
 
-// Before held rows have been memoized, use the body classifier's distinction
-// between a raw data pointer and an exported function address.
-// A failed plain check alone does not prove a move: damaged and recursive
-// declarations also return false. Move diagnostics require Plainness.Not.
-fn (types: TypeStore).body_plainness(t: checked::Type) Plainness {
-    var walk = PlainWalk{ callbacks: true, .. }
-    return types.plain_at(t, mut walk)
-}
-
-fn (types: TypeStore).body_plain(t: checked::Type) bool {
-    return types.body_plainness(t) == Plainness.Plain
-}
-
 fn (s: mut Walk)->plain(b: BodyInput, t: checked::Type) bool {
     let base: checked::Type = t.base()
     if base.is_union() {
@@ -288,22 +277,6 @@ fn (s: mut Walk)->plain(b: BodyInput, t: checked::Type) bool {
     let plain: bool = b.types.body_plain(base)
     s.records[usize(id)] = plain
     return plain
-}
-
-// Whether a type holds one its own declaration rejected. Nothing then says
-// who owns the value: it is moved and dropped as an owner, with no error for
-// where it came from or for a later use. Only a check that failed asks.
-fn (types: TypeStore).unjudged(t: checked::Type) bool {
-    let base: checked::Type = t.base()
-    if base.is_union() {
-        return types.unjudged(base.union_value()) || types.unjudged(base.union_error())
-    }
-    let id: ?u32 = base.named_index()
-    if id == null || !types.holds(id) {
-        return false
-    }
-    let known: Plainness = types.body_plainness(base)
-    return known == Plainness.Unknown || known == Plainness.Cycle
 }
 
 // A single missing field is its (odd) projection. Even nonzero handles
@@ -1146,7 +1119,7 @@ fn (s: Walk).move_path(
     if id == null || usize(id) >= s.records.len() || !b.types.holds(id) || b.types.row(id).drops {
         return checked::ERR
     }
-    let variants: ?List<Variant> = b.types.variants(id)
+    let variants: ?List<tables::Variant> = b.types.variants(id)
     if variants != null {
         var remaining: usize = s.cases.len()
         for remaining != 0 {
@@ -1655,7 +1628,7 @@ fn (s: mut Walk)->copies_items(
     if id == null || !b.types.holds(id) {
         return false
     }
-    let row: TypeRow = b.types.row(id)
+    let row: tables::TypeRow = b.types.row(id)
     if row.generic == null || !b.types.holds(row.generic) || !b.types.is_slice(t) {
         return false
     }
@@ -1725,7 +1698,7 @@ fn (s: mut Walk)->argument(
     a: ast::Arena,
     arg: ast::ExprRef,
     t: checked::Type,
-    p: ParamType,
+    p: tables::ParamType,
     source: bool,
 ) checked::Type {
     return s->argument_for(mut b, src, a, arg, t, p, source, null)
@@ -1737,7 +1710,7 @@ fn (s: mut Walk)->argument_for(
     a: ast::Arena,
     arg: ast::ExprRef,
     t: checked::Type,
-    p: ParamType,
+    p: tables::ParamType,
     source: bool,
     callee: ?u32,
 ) checked::Type {
@@ -1750,7 +1723,7 @@ fn (s: mut Walk)->call_argument(
     a: ast::Arena,
     arg: ast::ExprRef,
     t: checked::Type,
-    p: ParamType,
+    p: tables::ParamType,
     source: bool,
     callee: ?u32,
     call: ?ast::ExprRef,
@@ -1771,7 +1744,7 @@ fn (s: mut Walk)->call_argument(
                 if callee == null || p.writable || s.spawn_depth == s.depth {
                     return s->stop(58)
                 }
-                let sig: SignatureRow!RowError = b.sig_at(callee)
+                let sig: tables::SignatureRow!tables::RowError = b.sig_at(callee)
                 if sig.error != null {
                     return s->stop(58)
                 }
@@ -1837,7 +1810,7 @@ fn (s: mut Walk)->call_argument(
     s.borrow_formal = formal
     s.borrow_depth = outer_depth
     if (s.reason == 55 || s.reason == 56) && p.owned && call != null && callee != null {
-        let sig: SignatureRow!RowError = b.sig_at(callee)
+        let sig: tables::SignatureRow!tables::RowError = b.sig_at(callee)
         if sig.error == null {
             let sink: OwnerSink = call_sink(a, call, sig.name)
             if items {
@@ -1873,7 +1846,7 @@ fn (s: mut Walk)->call_argument(
             }
         } else if p.owned {
             if actual == checked::STRING && s.path != 0 && callee != null {
-                let sig: SignatureRow!RowError = b.sig_at(callee)
+                let sig: tables::SignatureRow!tables::RowError = b.sig_at(callee)
                 if sig.error == null && s.unmarked_string(a, arg) {
                     if s.reports.items.len() == 0 && sig.callee.types.params.len() == 1 {
                         s.missing_sink = call
@@ -1891,13 +1864,13 @@ fn (s: mut Walk)->call_argument(
             // An `own []T` parameter is no view: it only misses its own word.
             let owner: bool = !s.view && s.in_own_items(b) && s.path == u32(s.root(s.path)) * 2
             if s.reason == 57 && items && !owner && call != null && callee != null {
-                let sig: SignatureRow!RowError = b.sig_at(callee)
+                let sig: tables::SignatureRow!tables::RowError = b.sig_at(callee)
                 if sig.error == null {
                     s->items_view(b, src, a, arg, actual, call_sink(a, call, sig.name), sig.name)
                 }
             }
             if s.reason == 57 && callee != null {
-                let sig: SignatureRow!RowError = b.sig_at(callee)
+                let sig: tables::SignatureRow!tables::RowError = b.sig_at(callee)
                 if sig.error == null {
                     let sink: KeptSink
                     if items {

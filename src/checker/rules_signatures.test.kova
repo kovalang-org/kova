@@ -1,15 +1,16 @@
 import std::testing
-import kova_compiler::checked
 import kova_compiler::ast
+import kova_compiler::checked
 import kova_compiler::diag
 import kova_compiler::std_assets
+import kova_compiler::tables
 
 test "private declarations are visible in the same module and named std internals only" {
     var c: Rules = trial_rules()
     let file = ast::File{ imports: List<ast::Import>.new(), decls: List<ast::Decl>.new(), .. }
     c.src.module = "same"
-    c.input.units->push(Unit{ src: c.src.clone(), file: own file, .. })
-    let src = SourceRef.File{ index: 0 }
+    c.input.units->push(tables::Unit{ src: c.src.clone(), file: own file, .. })
+    let src = tables::SourceRef.File{ index: 0 }
     testing::expect(try c->sees_own(src))
     c.input.units[0].src.in_std = true
     testing::expect(!try c->same_module(src))
@@ -25,8 +26,8 @@ test "private declarations are visible in the same module and named std internal
 test "an edit belongs to a local declaration outside std" {
     var c: Rules = trial_rules()
     let file = ast::File{ imports: List<ast::Import>.new(), decls: List<ast::Decl>.new(), .. }
-    c.input.units->push(Unit{ src: c.src.clone(), file: own file, .. })
-    let src = SourceRef.File{ index: 0 }
+    c.input.units->push(tables::Unit{ src: c.src.clone(), file: own file, .. })
+    let src = tables::SourceRef.File{ index: 0 }
     testing::expect(c.editable_source(src))
     c.input.units[0].src.package = 0
     testing::expect(c.editable_source(src))
@@ -35,18 +36,24 @@ test "an edit belongs to a local declaration outside std" {
     c.input.units[0].src.package = null
     c.input.units[0].src.in_std = true
     testing::expect(!c.editable_source(src))
-    testing::expect(!c.editable_source(SourceRef.Std{ index: 0 }))
-    testing::expect(!c.editable_source(SourceRef.Object{ index: 0 }))
+    testing::expect(!c.editable_source(tables::SourceRef.Std{ index: 0 }))
+    testing::expect(!c.editable_source(tables::SourceRef.Object{ index: 0 }))
 }
 
-fn dispatch_row(slot: u32, owner: u32, short: String, kind: SignatureKind, line: u32) SignatureRow {
-    return SignatureRow{
-        callee: Callee{
+fn dispatch_row(
+    slot: u32,
+    owner: u32,
+    short: String,
+    kind: tables::SignatureKind,
+    line: u32,
+) tables::SignatureRow {
+    return tables::SignatureRow{
+        callee: tables::Callee{
             slot: slot,
-            types: SignatureTypes{ .. },
+            types: tables::SignatureTypes{ .. },
             short: short.clone(),
             owner: owner,
-            on_value: kind == SignatureKind.Dispatch,
+            on_value: kind == tables::SignatureKind.Dispatch,
             kind: kind,
             ..
         },
@@ -59,9 +66,15 @@ fn dispatch_row(slot: u32, owner: u32, short: String, kind: SignatureKind, line:
 
 test "a std dispatch signature reads its name from the package suffix" {
     var c: Rules = trial_rules()
-    c.input.written = DeclarationRuns{ prefix_end: 1, start: 3, end: 3 }
-    var row: SignatureRow = dispatch_row(3, 0, "read_text", SignatureKind.Dispatch, 1)
-    row.callee.access.src = SourceRef.Std{ index: 0 }
+    c.input.written = tables::DeclarationRuns{ prefix_end: 1, start: 3, end: 3 }
+    var row: tables::SignatureRow = dispatch_row(
+        3,
+        0,
+        "read_text",
+        tables::SignatureKind.Dispatch,
+        1,
+    )
+    row.callee.access.src = tables::SourceRef.Std{ index: 0 }
     row.name = "serde::Deserializer.read_text"
     c.input.sigs->push(own row)
     testing::expect(try c->signature_std_name(3) == "serde::Deserializer.read_text")
@@ -71,10 +84,10 @@ test "interface reachability uses all ancestors, not only the direct parents" {
     var c: Rules = trial_rules()
     let i: u32 = c.input.types.len()
     c.input.types->append(
-        TypeRow{
+        tables::TypeRow{
             name: "Child",
-            src: SourceRef.File{ index: 0 },
-            iface: ObjectRef{ id: 0 },
+            src: tables::SourceRef.File{ index: 0 },
+            iface: tables::ObjectRef{ id: 0 },
             implemented: List<u32>.from([i + 1, i + 2]),
             ..
         },
@@ -83,17 +96,17 @@ test "interface reachability uses all ancestors, not only the direct parents" {
     testing::expect(try c->iface_reaches(i, i + 2))
     testing::expect(!try c->iface_reaches(i, i + 3))
 
-    var row = Out{ form: RefForm.Image, .. }
+    var row = tables::Out{ form: tables::RefForm.Image, .. }
     row->word(0)
     row->flag(true)
-    row->name(Name{ text: "Child", start: 0 })
+    row->name(tables::Name{ text: "Child", start: 0 })
     row->word(0)  // paths
     row->word(0)  // declarations
     row->word(10)  // end
     row->word(0)  // own slots
     row->words(List<u32>.from([7]))
     row->words(List<u32>.from([7, 5]))
-    var reader = In{ form: RefForm.Image, .. }
+    var reader = tables::In{ form: tables::RefForm.Image, .. }
     var src: diag::Source = diag::Source.init("", "")
     let ids: List<u32> = try reader->frozen_iface_ancestors(row.bytes, mut src)
     testing::expect(ids.len() == 2 && ids[0] == 7 && ids[1] == 5)
@@ -101,24 +114,36 @@ test "interface reachability uses all ancestors, not only the direct parents" {
 
 test "a C wrapper keeps its scheduling mark on the declaration across projection" {
     var c: Rules = trial_rules()
-    c.input.sigs->push(dispatch_row(0, 0, "format", SignatureKind.Dispatch, 0))
+    c.input.sigs->push(dispatch_row(0, 0, "format", tables::SignatureKind.Dispatch, 0))
     for mark in [ast::CcallMark.Blocks, ast::CcallMark.ThreadBound] {
         let slot = u32(c.input.sigs.len())
-        var row: SignatureRow = dispatch_row(slot, 0, "wrap", SignatureKind.Declared, 2)
+        var row: tables::SignatureRow = dispatch_row(
+            slot,
+            0,
+            "wrap",
+            tables::SignatureKind.Declared,
+            2,
+        )
         row.callee.owner = null
         row.c_call_mark = mark
         testing::expect(!row.arrow())
         c.input.sigs->push(own row)
         let sig: RulesSignature = try c->signature_at(slot)
-        let decl: SignatureRow = try c->signature_declaration(sig)
+        let decl: tables::SignatureRow = try c->signature_declaration(sig)
         testing::expect(decl.c_call_mark == mark)
     }
 }
 
 test "arrow requires a writable value receiver" {
-    var row: SignatureRow = dispatch_row(0, 0, "write", SignatureKind.Dispatch, 0)
+    var row: tables::SignatureRow = dispatch_row(0, 0, "write", tables::SignatureKind.Dispatch, 0)
     row.callee.types.params->push(
-        ParamType{ name: "x", type: checked::BOOL, writable: false, owned: false, start: 0 },
+        tables::ParamType{
+            name: "x",
+            type: checked::BOOL,
+            writable: false,
+            owned: false,
+            start: 0,
+        },
     )
     testing::expect(!row.arrow())
     row.callee.types.params[0].writable = true
@@ -130,16 +155,23 @@ test "arrow requires a writable value receiver" {
 test "indexed attachments keep the first written method on the generic declaration" {
     var c: Rules = trial_rules()
     let owner: u32 = c.input.types.len()
-    c.input.types->append(TypeRow{ name: "Box", src: SourceRef.File{ index: 0 }, .. })
+    c.input.types->append(
+        tables::TypeRow{ name: "Box", src: tables::SourceRef.File{ index: 0 }, .. },
+    )
     let instance: u32 = c.input.types.len()
     c.input.types->append(
-        TypeRow{ name: "Box<u8>", src: SourceRef.File{ index: 0 }, generic: owner, .. },
+        tables::TypeRow{
+            name: "Box<u8>",
+            src: tables::SourceRef.File{ index: 0 },
+            generic: owner,
+            ..
+        },
     )
-    c.input.sigs->push(dispatch_row(0, owner, "get", SignatureKind.Required, 0))
-    c.input.sigs->push(dispatch_row(1, owner, "get", SignatureKind.Declared, 1))
+    c.input.sigs->push(dispatch_row(0, owner, "get", tables::SignatureKind.Required, 0))
+    c.input.sigs->push(dispatch_row(1, owner, "get", tables::SignatureKind.Declared, 1))
     c.input.sigs[1].callee.twin = true
-    c.input.sigs->push(dispatch_row(2, instance, "get", SignatureKind.Declared, 2))
-    c.input.sigs->push(dispatch_row(3, owner, "get", SignatureKind.Declared, 3))
+    c.input.sigs->push(dispatch_row(2, instance, "get", tables::SignatureKind.Declared, 2))
+    c.input.sigs->push(dispatch_row(3, owner, "get", tables::SignatureKind.Declared, 3))
     testing::expect(try c->find_attached(owner, "get") == 2)
     try c->index_methods()
     testing::expect(c.input.methods.indexed)
@@ -151,17 +183,29 @@ test "indexed attachments keep the first written method on the generic declarati
 test "only a value method besides cleanup gives a resource a use beyond its drop" {
     var c: Rules = trial_rules()
     let resource: checked::Type = c.input.types->append(
-        TypeRow{ name: "Reader", src: SourceRef.File{ index: 0 }, drops: true, .. },
+        tables::TypeRow{ name: "Reader", src: tables::SourceRef.File{ index: 0 }, drops: true, .. },
     )
     let owner: u32 = resource.named_index() ?? 0
-    var cleanup: SignatureRow = dispatch_row(0, owner, "cleanup", SignatureKind.Declared, 1)
+    var cleanup: tables::SignatureRow = dispatch_row(
+        0,
+        owner,
+        "cleanup",
+        tables::SignatureKind.Declared,
+        1,
+    )
     cleanup.callee.on_value = true
     cleanup.fixed_by = "std::Cleanup"
     c.input.sigs->push(own cleanup)
     try c->index_methods()
     testing::expect(try c->held_only(resource))
 
-    var read: SignatureRow = dispatch_row(1, owner, "read", SignatureKind.Declared, 2)
+    var read: tables::SignatureRow = dispatch_row(
+        1,
+        owner,
+        "read",
+        tables::SignatureKind.Declared,
+        2,
+    )
     read.callee.on_value = true
     c.input.sigs->push(own read)
     try c->index_methods()
@@ -170,15 +214,15 @@ test "only a value method besides cleanup gives a resource a use beyond its drop
 
 test "signature at projects a local dispatch slot absent from the file call indexes" {
     var c: Rules = trial_rules()
-    c.input.sigs->push(dispatch_row(0, 0, "format", SignatureKind.Dispatch, 0))
-    c.input.sigs->push(dispatch_row(1, 0, "width", SignatureKind.Dispatch, 2))
+    c.input.sigs->push(dispatch_row(0, 0, "format", tables::SignatureKind.Dispatch, 0))
+    c.input.sigs->push(dispatch_row(1, 0, "width", tables::SignatureKind.Dispatch, 2))
     let sig: RulesSignature = try c->signature_at(1)
-    let decl: ?Callee = c.signature_callee(sig)
+    let decl: ?tables::Callee = c.signature_callee(sig)
     testing::expect(decl != null && decl.slot == 1 && decl.short == "width")
 }
 
 test "attachment distinguishes declared, misplaced and builtin receivers" {
-    var row: SignatureRow = dispatch_row(0, 7, "size", SignatureKind.Declared, 1)
+    var row: tables::SignatureRow = dispatch_row(0, 7, "size", tables::SignatureKind.Declared, 1)
     row.owner_type = checked::Type.of_named(7)
     testing::expect(row.attached_to() == 7 && row.builtin() == null)
     row.callee.owner = null
@@ -187,7 +231,7 @@ test "attachment distinguishes declared, misplaced and builtin receivers" {
     row.owner_type = null
     row.misdeclared = true
     row.callee.types.params->push(
-        ParamType{
+        tables::ParamType{
             name: "value",
             type: checked::Type.of_named(9),
             writable: false,
@@ -201,7 +245,7 @@ test "attachment distinguishes declared, misplaced and builtin receivers" {
 }
 
 test "only the cleanup interface makes a method a drop" {
-    var row: SignatureRow = dispatch_row(0, 0, "cleanup", SignatureKind.Declared, 1)
+    var row: tables::SignatureRow = dispatch_row(0, 0, "cleanup", tables::SignatureKind.Declared, 1)
     testing::expect(!row.drops())
     row.fixed_by = "pkg::Cleanup"
     testing::expect(!row.drops())
@@ -211,9 +255,9 @@ test "only the cleanup interface makes a method a drop" {
 
 test "table lookup keeps the current declaration even outside the call indexes" {
     var c: Rules = trial_rules()
-    c.input.written = DeclarationRuns{ start: 3, end: 4, .. }
+    c.input.written = tables::DeclarationRuns{ start: 3, end: 4, .. }
     c.input.fact_key = checked::FactKey{ ordinal: 3, .. }
-    c.input.sigs->push(dispatch_row(3, 0, "current", SignatureKind.Declared, 1))
+    c.input.sigs->push(dispatch_row(3, 0, "current", tables::SignatureKind.Declared, 1))
     let sig: RulesSignature = try c->signature_at(3)
     testing::expect(c.table_callee(sig).short == "current")
 }
@@ -221,9 +265,15 @@ test "table lookup keeps the current declaration even outside the call indexes" 
 test "a function value uses receiver parameters omitted from the call projection" {
     var c: Rules = trial_rules()
     let t: checked::Type = c.input.types->append(
-        TypeRow{ name: "T", src: SourceRef.Std{ index: 0 }, param: true, open: true, .. },
+        tables::TypeRow{
+            name: "T",
+            src: tables::SourceRef.Std{ index: 0 },
+            param: true,
+            open: true,
+            ..
+        },
     )
-    var row: SignatureRow = dispatch_row(0, 0, "read", SignatureKind.Declared, 1)
+    var row: tables::SignatureRow = dispatch_row(0, 0, "read", tables::SignatureKind.Declared, 1)
     row.callee.types.ret = t
     c.input.qualified->put(0, row.callee.clone())
     row.owner_type_params = 1
@@ -231,30 +281,26 @@ test "a function value uses receiver parameters omitted from the call projection
     c.input.sigs->push(own row)
     let actual: checked::Run<checked::Type> = c.out->add_types([checked::STRING])
     let f: checked::Type = try c->sig_type(RulesSignature.Qualified{ key: 0 }, actual)
-    let result: ?RulesTypesFuncOf = try c->types_func_of(f)
+    let result: ?tables::RulesTypesFuncOf = try c->types_func_of(f)
     testing::expect(result != null && result.ret == checked::STRING)
 }
 
 test "a damaged trailing non-dispatch signature leaves no installed runs" {
-    var live = LivePrefix{ .. }
-    live.sigs->push(dispatch_row(0, 0, "read", SignatureKind.Dispatch, 1))
-    live.sigs->push(dispatch_row(1, 1, "other", SignatureKind.Declared, 2))
+    var live = tables::LivePrefix{ .. }
+    live.sigs->push(dispatch_row(0, 0, "read", tables::SignatureKind.Dispatch, 1))
+    live.sigs->push(dispatch_row(1, 1, "other", tables::SignatureKind.Declared, 2))
     for sig in mut live.sigs {
-        sig.callee.access.src = SourceRef.Std{ index: 0 }
+        sig.callee.access.src = tables::SourceRef.Std{ index: 0 }
     }
     live.sigs[1].owner_type_params = 1  // No type parameters to inherit.
-    let p: Prefix = live.signature_image()
-    testing::expect((try p.signature_row(0)).callee.kind == SignatureKind.Dispatch)
-    var c: Rules = trial_rules()
-    c.input.types = TypeStore{ prefix: own p, read: List<u32>.from([0]), .. }
-    c.input.types.prefix_rows->push(
-        TypeRow{ name: "I", src: SourceRef.Std{ index: 0 }, iface: ObjectRef{ id: 0 }, .. },
-    )
-    testing::expect(c->dispatch_slots(0).error != null)
-    testing::expect(c.input.types.prefix_dispatch == null)
+    let p: tables::Prefix = signature_image(live)
+    testing::expect((try p.signature_row(0)).callee.kind == tables::SignatureKind.Dispatch)
+    var types = tables::TypeStore.new(own p)
+    testing::expect(types->installed_dispatch(0).error != null)
+    testing::expect(!types.installed_reads().dispatch)
 }
 
-fn (live: LivePrefix).signature_image() Prefix {
+fn signature_image(live: tables::LivePrefix) tables::Prefix {
     var sections = List<String>.new()
     for section in std_assets::PREFIX_SECTIONS {
         // Only the signature bodies matter. Supply the matching directory
@@ -275,7 +321,7 @@ fn (live: LivePrefix).signature_image() Prefix {
             }
             _ => n = 0
         }
-        var rows = PrefixRows.new(n, 0)
+        var rows = tables::PrefixRows.new(n, 0)
         for _ in 0..<n {
             rows->add([])
         }
@@ -286,7 +332,11 @@ fn (live: LivePrefix).signature_image() Prefix {
     if bytes == null {
         panic("missing prefix")
     }
-    let p: Prefix!RowError = Prefix.read(String.from(own bytes), stamp, ["example.kova"])
+    let p: tables::Prefix!tables::RowError = tables::Prefix.read(
+        String.from(own bytes),
+        stamp,
+        ["example.kova"],
+    )
     if p.error != null {
         panic("malformed signature fixture")
     }
@@ -294,29 +344,35 @@ fn (live: LivePrefix).signature_image() Prefix {
 }
 
 fn declaration_reader() Rules {
-    var live = LivePrefix{ .. }
+    var live = tables::LivePrefix{ .. }
     for i in 0..<33 {
-        var row: SignatureRow = dispatch_row(u32(i), 0, "read", SignatureKind.Declared, 1)
+        var row: tables::SignatureRow = dispatch_row(
+            u32(i),
+            0,
+            "read",
+            tables::SignatureKind.Declared,
+            1,
+        )
         row.callee.owner = null
-        row.callee.access.src = SourceRef.Std{ index: 0 }
+        row.callee.access.src = tables::SourceRef.Std{ index: 0 }
         live.sigs->push(own row)
     }
     // The last row claims an owner parameter but has no type parameters.
     live.sigs[32].owner_type_params = 1
     var c: Rules = trial_rules()
-    c.input.types = TypeStore{ prefix: live.signature_image(), read: List<u32>.from([UNREAD]), .. }
-    c.input.written = DeclarationRuns{ start: 33, end: 33, .. }
+    c.input.types = tables::TypeStore.new(signature_image(live))
+    c.input.written = tables::DeclarationRuns{ start: 33, end: 33, .. }
     return c
 }
 
 test "a declaration slot can be reborrowed after growing the prefix table" {
     var c: Rules = declaration_reader()
     let slot: u32 = (try c.input->declaration_at(0)).callee.slot
-    testing::expect(c.input.types.prefix_signatures.len() == 1)
+    testing::expect(c.input.types.installed_reads().signatures == 1)
     for i in 1..<32 {
         try c.input->declaration_at(u32(i))
     }
-    let first: SignatureRow = c.input.loaded_declaration(slot)
+    let first: tables::SignatureRow = c.input.loaded_declaration(slot)
     testing::expect(first.callee.slot == 0 && first.callee.short == "read")
 }
 
@@ -324,7 +380,7 @@ test "a failed declaration decode never installs a row" {
     var c: Rules = declaration_reader()
     for _ in 0..<2 {
         testing::expect(c.input->declaration_at(32).error != null)
-        testing::expect(c.input.types.prefix_signatures.len() == 0)
+        testing::expect(c.input.types.installed_reads().signatures == 0)
     }
 }
 
@@ -332,14 +388,14 @@ test "signature scans include generated slots after written declarations" {
     var c: Rules = trial_rules()
     let empty: [2]RulesSigRun = try c.sig_runs()
     testing::expect(empty[0].rows.len() == 0 && empty[1].rows.len() == 0)
-    c.input.written = DeclarationRuns{ end: 1, .. }
-    c.input.sigs->push(dispatch_row(0, 0, "get", SignatureKind.Declared, 1))
-    c.input.sigs->push(dispatch_row(1, 0, "get", SignatureKind.Dispatch, 1))
+    c.input.written = tables::DeclarationRuns{ end: 1, .. }
+    c.input.sigs->push(dispatch_row(0, 0, "get", tables::SignatureKind.Declared, 1))
+    c.input.sigs->push(dispatch_row(1, 0, "get", tables::SignatureKind.Dispatch, 1))
     let runs: [2]RulesSigRun = try c.sig_runs()
     testing::expect(runs[0].rows.len() == 0 && runs[1].start == 0)
     testing::expect(runs[1].rows.len() == 2 && runs[1].rows[1].callee.slot == 1)
     testing::expect(try c.sig_scan_end() == 2)
-    c.input.written = DeclarationRuns{ prefix_end: 1, start: 3, end: 4 }
+    c.input.written = tables::DeclarationRuns{ prefix_end: 1, start: 3, end: 4 }
     testing::expect(c.input.written.count() == 2)
     testing::expect(c.input.written.id_at(0) == 3 && c.input.written.id_at(1) == 0)
     testing::expect(try c.sig_scan_end() == 5)
@@ -348,15 +404,20 @@ test "signature scans include generated slots after written declarations" {
 test "interface method count keeps written format and inherited instance slots" {
     var c: Rules = trial_rules()
     let iface: checked::Type = c.input.types->append(
-        TypeRow{ name: "Shape", src: SourceRef.File{ index: 0 }, iface: ObjectRef{ id: 0 }, .. },
+        tables::TypeRow{
+            name: "Shape",
+            src: tables::SourceRef.File{ index: 0 },
+            iface: tables::ObjectRef{ id: 0 },
+            ..
+        },
     )
     let owner: u32 = iface.named_index() ?? 0
-    c.input.sigs->push(dispatch_row(0, owner, "format", SignatureKind.Dispatch, 0))
-    c.input.sigs->push(dispatch_row(1, owner, "format", SignatureKind.Dispatch, 2))
-    c.input.sigs->push(dispatch_row(2, owner, "width", SignatureKind.Dispatch, 3))
-    c.input.sigs->push(dispatch_row(3, owner, "new", SignatureKind.Required, 4))
-    c.input.sigs->push(dispatch_row(4, owner + 1, "area", SignatureKind.Dispatch, 5))
-    let slots: List<RulesDispatchSlot> = try c->dispatch_slots(owner)
+    c.input.sigs->push(dispatch_row(0, owner, "format", tables::SignatureKind.Dispatch, 0))
+    c.input.sigs->push(dispatch_row(1, owner, "format", tables::SignatureKind.Dispatch, 2))
+    c.input.sigs->push(dispatch_row(2, owner, "width", tables::SignatureKind.Dispatch, 3))
+    c.input.sigs->push(dispatch_row(3, owner, "new", tables::SignatureKind.Required, 4))
+    c.input.sigs->push(dispatch_row(4, owner + 1, "area", tables::SignatureKind.Dispatch, 5))
+    let slots: List<tables::RulesDispatchSlot> = try c->dispatch_slots(owner)
     testing::expect(slots.len() == 3 && slots[0].format && slots[1].sig == 1 && slots[2].sig == 2)
     testing::expect(count_interface_methods(slots) == 2)
 }
@@ -364,11 +425,22 @@ test "interface method count keeps written format and inherited instance slots" 
 test "static requirement reads the declaration header for the requested interface" {
     var c: Rules = trial_rules()
     let iface: checked::Type = c.input.types->append(
-        TypeRow{ name: "Parse", src: SourceRef.File{ index: 0 }, iface: ObjectRef{ id: 0 }, .. },
+        tables::TypeRow{
+            name: "Parse",
+            src: tables::SourceRef.File{ index: 0 },
+            iface: tables::ObjectRef{ id: 0 },
+            ..
+        },
     )
     let owner: u32 = iface.named_index() ?? 0
-    c.input.sigs->push(dispatch_row(0, owner, "read", SignatureKind.Dispatch, 1))
-    var row: SignatureRow = dispatch_row(1, owner, "read", SignatureKind.Required, 2)
+    c.input.sigs->push(dispatch_row(0, owner, "read", tables::SignatureKind.Dispatch, 1))
+    var row: tables::SignatureRow = dispatch_row(
+        1,
+        owner,
+        "read",
+        tables::SignatureKind.Required,
+        2,
+    )
     row.callee.required_header = "fn Self.read<T: Filter>(v: T) Self!Problem"
     c.input.sigs->push(own row)
     testing::expect(
@@ -383,16 +455,16 @@ test "a declaration head spells an inferred receiver in its own module" {
     src.module = "shop::items"
     src.root = false
     let file = ast::File{ imports: List<ast::Import>.new(), decls: List<ast::Decl>.new(), .. }
-    c.input.units->push(Unit{ src: own src, file: own file, .. })
-    c.input.units->push(Unit{ src: c.src.clone(), file: c.file.clone(), .. })
-    c.input.source_ref = SourceRef.File{ index: 1 }
+    c.input.units->push(tables::Unit{ src: own src, file: own file, .. })
+    c.input.units->push(tables::Unit{ src: c.src.clone(), file: c.file.clone(), .. })
+    c.input.source_ref = tables::SourceRef.File{ index: 1 }
     let t: checked::Type = c.input.types->append(
-        TypeRow{ name: "items::Item", src: SourceRef.File{ index: 0 }, .. },
+        tables::TypeRow{ name: "items::Item", src: tables::SourceRef.File{ index: 0 }, .. },
     )
-    var row: SignatureRow = dispatch_row(0, 0, "take", SignatureKind.Declared, 1)
+    var row: tables::SignatureRow = dispatch_row(0, 0, "take", tables::SignatureKind.Declared, 1)
     row.callee.on_value = true
     row.callee.types.params->push(
-        ParamType{ name: "item", type: t, writable: false, owned: true, start: 0 },
+        tables::ParamType{ name: "item", type: t, writable: false, owned: true, start: 0 },
     )
     c.input.sigs->push(own row)
     let sig = RulesSignature.Current
@@ -411,11 +483,11 @@ test "a declaration head spells an inferred receiver in its own module" {
 
 test "current and scanned access use the written declaration, not a projected callee" {
     var c: Rules = trial_rules()
-    c.input.written = DeclarationRuns{ start: 3, end: 4, .. }
+    c.input.written = tables::DeclarationRuns{ start: 3, end: 4, .. }
     c.input.fact_key = checked::FactKey{ ordinal: 3, .. }
     let file = ast::File{ imports: List<ast::Import>.new(), decls: List<ast::Decl>.new(), .. }
-    c.input.units->push(Unit{ src: c.src.clone(), file: own file, .. })
-    var row: SignatureRow = dispatch_row(3, 0, "helper", SignatureKind.Declared, 1)
+    c.input.units->push(tables::Unit{ src: c.src.clone(), file: own file, .. })
+    var row: tables::SignatureRow = dispatch_row(3, 0, "helper", tables::SignatureKind.Declared, 1)
     row.callee.access.public = false
     c.input.sigs->push(own row)
     let scan_key: RulesSignature = c.signature_scan_key(3)
@@ -426,13 +498,13 @@ test "current and scanned access use the written declaration, not a projected ca
     testing::expect(try c->reaches(scan_key))
     c.input.sigs[0].callee.access.in_test_file = true
     testing::expect(!try c->sees_function(RulesSignature.Current))
-    let missing: bool!BodyError = c->reaches(c.signature_scan_key(4))
+    let missing: bool!tables::BodyError = c->reaches(c.signature_scan_key(4))
     testing::expect(missing.error != null)
 }
 
 test "only a test caller reaches a function of a test file" {
     var c: Rules = trial_rules()
-    var row: SignatureRow = dispatch_row(0, 0, "helper", SignatureKind.Declared, 1)
+    var row: tables::SignatureRow = dispatch_row(0, 0, "helper", tables::SignatureKind.Declared, 1)
     row.callee.access.public = true
     row.callee.access.in_test_file = true
     c.input.sigs->push(own row)
@@ -444,60 +516,60 @@ test "only a test caller reaches a function of a test file" {
 }
 
 test "receipt signatures read a live library without an installed image" {
-    var p = Prefix{ files: StdFiles.of(["testing/testing.kova"]), .. }
-    var live = LivePrefix{ .. }
-    var row: SignatureRow = dispatch_row(0, 0, "read", SignatureKind.Dispatch, 17)
-    row.callee.access.src = SourceRef.Std{ index: 0 }
+    var live = tables::LivePrefix{ .. }
+    var row: tables::SignatureRow = dispatch_row(0, 0, "read", tables::SignatureKind.Dispatch, 17)
+    row.callee.access.src = tables::SourceRef.Std{ index: 0 }
     row.callee.access.public = false
     row.owner_type = checked::STRING
     row.callee.twin = true
     live.sigs->push(own row)
-    p.live->push(own live)
-    let sig: SignatureRow = try p.signature_row(0)
+    let p = tables::Prefix.of_library(tables::StdFiles.of(["testing/testing.kova"]), own live)
+    let sig: tables::SignatureRow = try p.signature_row(0)
     testing::expect(sig.callee.short == "read" && sig.name_start == 17)
     testing::expect(sig.callee.twin && sig.owner_type == checked::STRING)
-    testing::expect(sig.callee.access.src == SourceRef.Std{ index: 0 })
-    let missing: SignatureRow!RowError = p.signature_row(1)
+    testing::expect(sig.callee.access.src == tables::SourceRef.Std{ index: 0 })
+    let missing: tables::SignatureRow!tables::RowError = p.signature_row(1)
     testing::expect(missing.error != null)
 
     var c: Rules = trial_rules()
-    c.input.types = TypeStore.new(own p)
-    c.input.written = DeclarationRuns{ start: 2, end: 2, .. }
+    c.input.types = tables::TypeStore.new(own p)
+    c.input.written = tables::DeclarationRuns{ start: 2, end: 2, .. }
     testing::expect(try c->reaches(c.signature_scan_key(0)))
-    let damaged: bool!BodyError = c->sees_function(c.signature_scan_key(1))
+    let damaged: bool!tables::BodyError = c->sees_function(c.signature_scan_key(1))
     testing::expect(damaged.error != null)
 }
 
 test "live dispatch keeps inherited order and identifies format by source and position" {
-    var live = LivePrefix{ .. }
-    let src = SourceRef.Std{ index: 0 }
+    var live = tables::LivePrefix{ .. }
+    let src = tables::SourceRef.Std{ index: 0 }
     for i in 0..<5 {
-        live.types->push(TypeRow{ name: "I", src: src, iface: ObjectRef{ id: u32(i) }, .. })
+        live.types->push(
+            tables::TypeRow{ name: "I", src: src, iface: tables::ObjectRef{ id: u32(i) }, .. },
+        )
     }
     live.types[1].implemented->push(0)
-    live.sigs->push(dispatch_row(0, 1, "own_method", SignatureKind.Dispatch, 1))
-    live.sigs->push(dispatch_row(1, 0, "base", SignatureKind.Dispatch, 2))
-    live.sigs->push(dispatch_row(2, 1, "base", SignatureKind.Dispatch, 2))
-    live.sigs->push(dispatch_row(3, 1, "format", SignatureKind.Dispatch, 10))
-    live.sigs->push(dispatch_row(4, 0, "format", SignatureKind.Dispatch, 10))
-    live.sigs->push(dispatch_row(5, 2, "format", SignatureKind.Dispatch, 10))
-    live.sigs->push(dispatch_row(6, 3, "format", SignatureKind.Dispatch, 10))
-    live.sigs->push(dispatch_row(7, 4, "new", SignatureKind.Required, 1))
+    live.sigs->push(dispatch_row(0, 1, "own_method", tables::SignatureKind.Dispatch, 1))
+    live.sigs->push(dispatch_row(1, 0, "base", tables::SignatureKind.Dispatch, 2))
+    live.sigs->push(dispatch_row(2, 1, "base", tables::SignatureKind.Dispatch, 2))
+    live.sigs->push(dispatch_row(3, 1, "format", tables::SignatureKind.Dispatch, 10))
+    live.sigs->push(dispatch_row(4, 0, "format", tables::SignatureKind.Dispatch, 10))
+    live.sigs->push(dispatch_row(5, 2, "format", tables::SignatureKind.Dispatch, 10))
+    live.sigs->push(dispatch_row(6, 3, "format", tables::SignatureKind.Dispatch, 10))
+    live.sigs->push(dispatch_row(7, 4, "new", tables::SignatureKind.Required, 1))
     for sig in mut live.sigs {
         sig.callee.access.src = src
     }
     live.sigs[4].name_start = 11  // Same file and line, different declaration.
-    live.sigs[5].callee.access.src = SourceRef.Std{ index: 1 }
+    live.sigs[5].callee.access.src = tables::SourceRef.Std{ index: 1 }
     live.sigs[6].name = "std::Format.format"
-    var p = Prefix{ files: StdFiles.of(["a.kova", "b.kova"]), n_types: 5, .. }
-    p.live->push(own live)
+    let p = tables::Prefix.of_library(tables::StdFiles.of(["a.kova", "b.kova"]), own live)
     var c: Rules = trial_rules()
-    c.input.types = TypeStore.new(own p)
-    testing::expect(c.input.types.prefix_dispatch == null)
-    let slots: List<RulesDispatchSlot> = try c->dispatch_slots(1)
+    c.input.types = tables::TypeStore.new(own p)
+    testing::expect(!c.input.types.installed_reads().dispatch)
+    let slots: List<tables::RulesDispatchSlot> = try c->dispatch_slots(1)
     testing::expect(slots.len() == 3 && slots[0].sig == 0 && slots[1].sig == 2)
     testing::expect(slots[2].sig == 3 && slots[2].format)
-    testing::expect(c.input.types.prefix_dispatch != null && !c.input.types.holds(4))
+    testing::expect(c.input.types.installed_reads().dispatch && !c.input.types.holds(4))
     testing::expect((try c->dispatch_slots(4)).len() == 0 && c.input.types.holds(4))
     testing::expect(!(try c->dispatch_slots(0))[1].format)
     testing::expect(!(try c->dispatch_slots(2))[0].format)

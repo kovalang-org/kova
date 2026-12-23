@@ -1,74 +1,11 @@
 //! Numeric bounds from the declaration table, in their recorded tag order.
 
 import kova_compiler::checked
-import std
 import kova_compiler::diag
+import kova_compiler::tables
 
-const NUMERIC_NAMES: [4]String = ["std::Number", "std::Integer", "std::Float", "std::Signed"]
-
-const INTEGER_BOUND: u8 = 1 << 1
-const FLOAT_BOUND: u8 = 1 << 2
-const SIGNED_BOUND: u8 = 1 << 3
-const HASH_BOUND: u8 = 1 << 2
-
-// The intersection of the numeric bounds. `Number` is implicit for any
-// candidate; `Signed` admits all floats as well as signed integers.
-fn numeric_admits(bounds: u8, t: checked::Type) bool {
-    return (
-        t.is_number()
-        && ((bounds & INTEGER_BOUND) == 0 || t.is_int())
-        && ((bounds & FLOAT_BOUND) == 0 || t.is_float())
-        && ((bounds & SIGNED_BOUND) == 0 || t.is_signed() || t.is_float())
-    )
-}
-
-fn numeric_constraint(name: String) u8 {
-    for i, written in NUMERIC_NAMES {
-        if written == name {
-            return 1 << u8(i)
-        }
-    }
-    return 0
-}
-
-fn builtin_number(k: usize) checked::Type {
-    if k < checked::INTEGERS.len() {
-        return checked::INTEGERS[k]
-    }
-    return checked::FLOATS[k - checked::INTEGERS.len()]
-}
-
-fn numeric_meets(wanted: u8, actual: checked::Type, provided: u8) bool {
-    if provided == 0 {
-        return numeric_admits(wanted, actual)
-    }
-    for k in 0..<(checked::INTEGERS.len() + checked::FLOATS.len()) {
-        let ty: checked::Type = builtin_number(k)
-        if numeric_admits(provided, ty) && !numeric_admits(wanted, ty) {
-            return false
-        }
-    }
-    return true
-}
-
-const RULES_NUMERICS: [4]RulesNumeric = [
-    RulesNumeric.Number,
-    RulesNumeric.Integer,
-    RulesNumeric.Float,
-    RulesNumeric.Signed,
-]
-
-fn (n: RulesNumeric).numeric_name() String {
-    match n {
-        RulesNumeric.Number => return "std::Number"
-        RulesNumeric.Integer => return "std::Integer"
-        RulesNumeric.Float => return "std::Float"
-        RulesNumeric.Signed => return "std::Signed"
-    }
-}
-
-fn numeric_of(text: String) ?RulesNumeric {
-    for n in RULES_NUMERICS {
+fn numeric_of(text: String) ?tables::RulesNumeric {
+    for n in tables::RULES_NUMERICS {
         if text == n.numeric_name() {
             return n
         }
@@ -76,17 +13,8 @@ fn numeric_of(text: String) ?RulesNumeric {
     return null
 }
 
-fn (n: RulesNumeric).numeric_meets(t: checked::Type) bool {
-    match n {
-        RulesNumeric.Number => return t.is_number()
-        RulesNumeric.Integer => return t.is_int()
-        RulesNumeric.Float => return t.is_float()
-        RulesNumeric.Signed => return t.is_signed() || t.is_float()
-    }
-}
-
 pub fn (_: Rules).admits(s: u8, t: checked::Type) bool {
-    for i, n in RULES_NUMERICS {
+    for i, n in tables::RULES_NUMERICS {
         if (s & (1 << u8(i))) != 0 && !n.numeric_meets(t) {
             return false
         }
@@ -94,72 +22,60 @@ pub fn (_: Rules).admits(s: u8, t: checked::Type) bool {
     return t.is_number()
 }
 
-pub fn (c: mut Rules)->set_of(t: checked::Type) u8!BodyError {
+pub fn (c: mut Rules)->set_of(t: checked::Type) u8!tables::BodyError {
     let i: ?u32 = t.named_index()
     if i == null {
         return 0
     }
     // The installed part of the type table is decoded on first read.
-    let row: TypeRow = try c->info_at(i)
+    let row: tables::TypeRow = try c->info_at(i)
     if row.param {
         return (try c->info_at(i)).numeric
     }
     return 0
 }
 
-pub fn (_: mut Rules)->reduced(s: u8) u8!BodyError {
-    return numeric_reduced(s)
-}
-
-fn numeric_reduced(s: u8) u8 {
-    var r: u8 = s
-    if s != 0 && (s & (s - 1)) != 0 {
-        r &= ~u8(1)
-    }
-    if (s & FLOAT_BOUND) != 0 {
-        r &= ~SIGNED_BOUND
-    }
-    return r
-}
-
-fn spelled_in(s: u8) String {
-    var text: String = ""
-    for i, n in RULES_NUMERICS {
-        if (s & (1 << u8(i))) != 0 {
-            if text != "" {
-                text->append(" & ")
-            }
-            text->append(n.numeric_name())
-        }
-    }
-    return text
+pub fn (_: mut Rules)->reduced(s: u8) u8!tables::BodyError {
+    return tables::numeric_reduced(s)
 }
 
 fn hash_fix(s: u8, p: String) String {
-    if (s & FLOAT_BOUND) != 0 {
+    if (s & tables::FLOAT_BOUND) != 0 {
         return "`${p}` under `std::Float` is a float, which has no `std::Hash`, as it isn't equal to itself when it is NaN: key by an integer that counts what the float measures, computed in the caller, where the type is known"
     }
-    let to: u8 = (s & ~u8(1)) | INTEGER_BOUND
-    return "constrain `${p}` by `${spelled_in(to)}` in place of `${spelled_in(s)}`: `std::Integer` extends `std::Hash`, which a float has none of, as it isn't equal to itself when it is NaN"
+    let to: u8 = (s & ~u8(1)) | tables::INTEGER_BOUND
+    return "constrain `${p}` by `${tables::spelled_in(to)}` in place of `${tables::spelled_in(s)}`: `std::Integer` extends `std::Hash`, which a float has none of, as it isn't equal to itself when it is NaN"
 }
 
 fn numeric_constant_grant(name: String) ?RulesConstantGrant {
     match name {
         "MIN" => {
-            return RulesConstantGrant{ grant: RulesGrantKey.Integer, value: checked::TypeConst.Min }
+            return RulesConstantGrant{
+                grant: tables::RulesGrantKey.Integer,
+                value: checked::TypeConst.Min,
+            }
         }
         "MAX" => {
-            return RulesConstantGrant{ grant: RulesGrantKey.Max, value: checked::TypeConst.Max }
+            return RulesConstantGrant{
+                grant: tables::RulesGrantKey.Max,
+                value: checked::TypeConst.Max,
+            }
         }
         "INF" => {
-            return RulesConstantGrant{ grant: RulesGrantKey.Float, value: checked::TypeConst.Inf }
+            return RulesConstantGrant{
+                grant: tables::RulesGrantKey.Float,
+                value: checked::TypeConst.Inf,
+            }
         }
         "NAN" => {
-            return RulesConstantGrant{ grant: RulesGrantKey.Float, value: checked::TypeConst.Nan }
+            return RulesConstantGrant{
+                grant: tables::RulesGrantKey.Float,
+                value: checked::TypeConst.Nan,
+            }
         }
         "EPSILON" => {
             return RulesConstantGrant{
-                grant: RulesGrantKey.Float,
+                grant: tables::RulesGrantKey.Float,
                 value: checked::TypeConst.Epsilon,
             }
         }
@@ -167,19 +83,7 @@ fn numeric_constant_grant(name: String) ?RulesConstantGrant {
     }
 }
 
-fn grant_met(s: u8, g: RulesGrantKey) bool {
-    match g {
-        RulesGrantKey.Arithmetic => return s != 0
-        RulesGrantKey.Divide, RulesGrantKey.Convert, RulesGrantKey.Max => {
-            return (s & (INTEGER_BOUND | FLOAT_BOUND)) != 0
-        }
-        RulesGrantKey.Bits, RulesGrantKey.Integer => return (s & INTEGER_BOUND) != 0
-        RulesGrantKey.Float => return (s & FLOAT_BOUND) != 0
-        RulesGrantKey.Negate => return (s & (SIGNED_BOUND | FLOAT_BOUND)) != 0
-    }
-}
-
-pub fn (c: mut Rules)->meets_all(s: u8, a: checked::Type) bool!BodyError {
+pub fn (c: mut Rules)->meets_all(s: u8, a: checked::Type) bool!tables::BodyError {
     if a.is_number() {
         return c.admits(s, a)
     }
@@ -196,7 +100,7 @@ pub fn (c: mut Rules)->meets_all(s: u8, a: checked::Type) bool!BodyError {
     return true
 }
 
-pub fn (c: Rules).numeric_example_type(s: u8) ?checked::Type!BodyError {
+pub fn (c: Rules).numeric_example_type(s: u8) ?checked::Type!tables::BodyError {
     for t in [checked::TYPE_F64, checked::TYPE_I64, checked::TYPE_U64] {
         if c.admits(s, t) {
             return t
@@ -222,7 +126,7 @@ pub fn (c: mut Rules)->numeric_unmet(
     a: checked::Type,
     a_name: String,
     arg_is: String,
-) RulesNumericUnmet!BodyError {
+) RulesNumericUnmet!tables::BodyError {
     // The first built-in words are the integers followed by the floats.
     let count: usize = checked::INTEGERS.len() + checked::FLOATS.len()
     var n: usize = 0
@@ -254,7 +158,7 @@ pub fn (c: mut Rules)->numeric_unmet(
     }
     let example: checked::Type = (try c.numeric_example_type(s)) ?? checked::TYPE_F64
     let name: String = checked::BUILTIN_NAMES[usize(example.word())]
-    let now: String = spelled_in(s)
+    let now: String = tables::spelled_in(s)
     let i: ?u32 = a.named_index()
     let is_param: bool
     if i != null {
@@ -276,12 +180,12 @@ pub fn (c: mut Rules)->numeric_unmet(
             }
         }
         if !any {
-            let to: String = spelled_in(theirs)
+            let to: String = tables::spelled_in(theirs)
             fix = "no type meets both `${to}` and `${now}`: call `${of}` where the type is known, in the caller of this function"
         } else {
-            let to: String = spelled_in(both)
+            let to: String = tables::spelled_in(both)
             if (both & theirs) != theirs {
-                fix = "constrain `${a_name}` by `${to}` in place of `${spelled_in(theirs)}`, where the caller declares it"
+                fix = "constrain `${a_name}` by `${to}` in place of `${tables::spelled_in(theirs)}`, where the caller declares it"
             } else {
                 fix = "constrain `${a_name}` by `${now}` too, as in `${a_name}: ${to}` where the caller declares it"
             }
@@ -295,8 +199,8 @@ pub fn (c: mut Rules)->numeric_unmet(
     }
 }
 
-pub fn (c: mut Rules)->param_named(name: String) ?checked::Type!BodyError {
-    let scope: List<Scoped> = try c->type_scope()
+pub fn (c: mut Rules)->param_named(name: String) ?checked::Type!tables::BodyError {
+    let scope: List<tables::Scoped> = try c->type_scope()
     for param in scope {
         if param.name == name {
             return param.type
@@ -306,13 +210,6 @@ pub fn (c: mut Rules)->param_named(name: String) ?checked::Type!BodyError {
 }
 
 struct RulesConstantGrant {
-    grant: RulesGrantKey,
+    grant: tables::RulesGrantKey,
     value: checked::TypeConst,
-}
-
-enum RulesNumeric implements std::Equality {
-    Number,
-    Integer,
-    Float,
-    Signed,
 }

@@ -1,0 +1,168 @@
+//! The installed prefix's rows of `std`'s files, each decoded where it is
+//! read: a file's scope, its parts for the reach, and the declarations an
+//! import may name in place of its module.
+
+import kova_compiler::std_assets
+
+const SCOPE: String = "checker.std_prefix_rows.Scope"
+
+const PARTS: String = "std_reach.Parts"
+
+const IMPORT_MEMBER: String = "checker.declarations.ImportMember"
+
+// A file of `std` as the installed prefix binds it: its lines and its
+// imports, as declaration collection gave them.
+pub struct BoundFile {
+    pub line_starts: List<u32>,
+    pub scope: FileScope,
+}
+
+// A declaration of `std` an import may name in place of its module, as
+// `import std::testing::expect`, in source order.
+pub struct ImportMember {
+    // The file declaring it, by its index in `std`'s files.
+    pub file: u32,
+    pub name: Name,
+    pub public: bool,
+    // `function`, `type`, `interface` or `constant`.
+    pub kind: String,
+}
+
+pub fn (c: mut In)->words_of(row: []u8) List<u32>!RowError {
+    var out = List<u32>.new()
+    for _ in 0..<try c->count(row) {
+        out->push(try c->word(row))
+    }
+    return out
+}
+
+// File `k`'s scope row. Its import lists have one slot per module of `std`.
+pub fn (p: Prefix).scope(k: usize) BoundFile!RowError {
+    if p.live.len() != 0 {
+        return p.live[0].scopes[k].clone()
+    }
+    let row: []u8 = try p.row(std_assets::PrefixSection.Scopes, k, row_kind(SCOPE))
+    var c = In{ form: RefForm.Image, .. }
+    let lines: List<u32> = try c->words_of(row)
+    var scope = FileScope{ is_test_file: false, .. }
+    for _ in 0..<try c->count(row) {
+        scope.imports->push(try c->maybe_word(row))
+    }
+    for _ in 0..<try c->count(row) {
+        scope.binds->push(try c->maybe_text(row))
+    }
+    scope.c_import = try c->maybe_word(row)
+    scope.last_import = try c->maybe_word(row)
+    let modules: usize = p.std_files().modules().len()
+    if (
+        c.at != row.len()
+        || scope.imports.len() != modules
+        || scope.binds.len() != modules
+        || lines.len() == 0
+        || lines[0] != 0
+    ) {
+        return RowError.Malformed
+    }
+    return BoundFile{ line_starts: own lines, scope: own scope }
+}
+
+// File `k`'s parts, as the reach reads them.
+pub fn (p: Prefix).parts(k: usize) Parts!RowError {
+    if p.live.len() != 0 {
+        return p.live[0].link[k].clone()
+    }
+    let row: []u8 = try p.row(std_assets::PrefixSection.Link, k, row_kind(PARTS))
+    var c = In{ form: RefForm.Image, .. }
+    var out = Parts{ always: try c->words_of(row), .. }
+    let modules = u32(p.std_files().modules().len())
+    for _ in 0..<try c->count(row) {
+        let decl: u32 = try c->word(row)
+        var part = Part{ decl: decl, entry: try c->maybe_word(row), .. }
+        for _ in 0..<try c->count(row) {
+            let m: u32 = try c->word(row)
+            part.needs->push(Need{ module: m, name: try c->text(row) })
+        }
+        part.header = try c->words_of(row)
+        part.name = try c->text(row)
+        part.attached = try c->flag(row)
+        part.names = try c->words_of(row)
+        part.live = try c->flag(row)
+        if try c->flag(row) {
+            var writers = List<Writer>.new()
+            for _ in 0..<try c->count(row) {
+                let file: u32 = try c->word(row)
+                writers->push(Writer{ file: file, part: try c->maybe_word(row) })
+            }
+            part.writers = own writers
+        }
+        // An entry waits for one interface; every module is one of `std`'s.
+        if part.entry != null && part.needs.len() != 1 {
+            return RowError.Malformed
+        }
+        for n in part.needs {
+            if n.module >= modules {
+                return RowError.Malformed
+            }
+        }
+        for m in part.header {
+            if m >= modules {
+                return RowError.Malformed
+            }
+        }
+        for m in part.names {
+            if m >= modules {
+                return RowError.Malformed
+            }
+        }
+        out.parts->push(own part)
+    }
+    out.order = try c->words_of(row)
+    out.first = try c->words_of(row)
+    if c.at != row.len() {
+        return RowError.Malformed
+    }
+    for m in out.always {
+        if m >= modules {
+            return RowError.Malformed
+        }
+    }
+    let n_files = u32(p.std_files().len())
+    for part in out.parts {
+        let writers: ?List<Writer> = part.writers
+        if writers != null {
+            for w in writers {
+                if w.file >= n_files {
+                    return RowError.Malformed
+                }
+            }
+        }
+    }
+    return out
+}
+
+// The declarations of `std` an import may name in place of its module, in
+// source order: read only for an import's repair.
+pub fn (p: Prefix).import_members() List<ImportMember>!RowError {
+    if p.live.len() != 0 {
+        return p.live[0].imports.clone()
+    }
+    let n: usize = try p.count(std_assets::PrefixSection.ImportMembers)
+    let key: u64 = row_kind(IMPORT_MEMBER)
+    let n_files = u32(p.std_files().len())
+    var out = List<ImportMember>.new()
+    out->reserve(n)
+    for i in 0..<n {
+        let row: []u8 = try p.row(std_assets::PrefixSection.ImportMembers, i, key)
+        var c = In{ form: RefForm.Image, .. }
+        let file: u32 = try c->word(row)
+        let text: String = try c->text(row)
+        let name = Name{ text: own text, start: try c->word(row) }
+        let public: bool = try c->flag(row)
+        let kind: String = try c->text(row)
+        if c.at != row.len() || file >= n_files {
+            return RowError.Malformed
+        }
+        out->push(ImportMember{ file: file, name: own name, public: public, kind: own kind })
+    }
+    return out
+}

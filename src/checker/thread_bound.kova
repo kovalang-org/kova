@@ -1,25 +1,30 @@
 //! AnyThread follows fields in declaration order. A cycle may hide the
 //! first offending field, so only keep an answer independent of its path.
+
 import c
 import kova_compiler::checked
 import kova_compiler::host
+import kova_compiler::tables
 
 struct ThreadWalk {
     path: List<u32> = List<u32>.new(),
     walked: Set<u32> = Set<u32>.new(),
     settled: bool = true,
     met: ?usize = null,
-    answer: ?ThreadBound = null,
-    failure: ?BodyError = null,
+    answer: ?tables::ThreadBound = null,
+    failure: ?tables::BodyError = null,
 }
 
-fn (c: mut Rules)->thread_bound(t: checked::Type) ?ThreadBound!BodyError {
+fn (c: mut Rules)->thread_bound(t: checked::Type) ?tables::ThreadBound!tables::BodyError {
     var walk = ThreadWalk{ .. }
     return try c->thread_bound_in(t, mut walk)
 }
 
 #c(blocks)
-fn (c: mut Rules)->thread_bound_in(t: checked::Type, walk: mut ThreadWalk) ?ThreadBound!BodyError {
+fn (c: mut Rules)->thread_bound_in(
+    t: checked::Type,
+    walk: mut ThreadWalk,
+) ?tables::ThreadBound!tables::BodyError {
     if host::stack_low() {
         let options = ThreadOperand{ type: t }
         let err: i32 = c::kova_host_fresh_stack(thread_bound_continue, mut c, options, mut walk)
@@ -39,7 +44,10 @@ struct ThreadOperand {
 }
 
 export fn thread_bound_continue(c: mut Rules, arg: ThreadOperand, walk: mut ThreadWalk) {
-    let result: ?ThreadBound!BodyError = c->thread_bound_in_inner(arg.type, mut walk)
+    let result: ?tables::ThreadBound!tables::BodyError = c->thread_bound_in_inner(
+        arg.type,
+        mut walk,
+    )
     walk.failure = result.error
     if result.error == null {
         walk.answer = own result
@@ -49,13 +57,13 @@ export fn thread_bound_continue(c: mut Rules, arg: ThreadOperand, walk: mut Thre
 fn (c: mut Rules)->thread_bound_in_inner(
     t: checked::Type,
     walk: mut ThreadWalk,
-) ?ThreadBound!BodyError {
+) ?tables::ThreadBound!tables::BodyError {
     if t == checked::ERR {
         return null
     }
     let b: checked::Type = t.base()
     if b.is_union() {
-        let value: ?ThreadBound = try c->thread_bound_in(b.union_value(), mut walk)
+        let value: ?tables::ThreadBound = try c->thread_bound_in(b.union_value(), mut walk)
         if value != null {
             return value
         }
@@ -65,34 +73,34 @@ fn (c: mut Rules)->thread_bound_in_inner(
     if i == null {
         return null
     }
-    let info: TypeRow = try c->stored_type_at(i)
+    let info: tables::TypeRow = try c->stored_type_at(i)
     if info.param {
         walk.settled = false
-        if (info.std_ifaces & ANY_THREAD) != 0 {
+        if (info.std_ifaces & tables::ANY_THREAD) != 0 {
             return null
         }
-        return ThreadBound.Param{ type: b }
+        return tables::ThreadBound.Param{ type: b }
     }
     if info.pointer && info.generic != i {
         if try c->export_fn_record(b) != null {
             return null
         }
-        return ThreadBound.Pointer{ type: b }
+        return tables::ThreadBound.Pointer{ type: b }
     }
     if try c->types_capability(b) != null || c.input.types.row(i).func != null {
         return null
     }
     if c.input.types.row(i).iface != null {
-        if (c.input.types.row(i).std_ifaces & ANY_THREAD) != 0 {
+        if (c.input.types.row(i).std_ifaces & tables::ANY_THREAD) != 0 {
             return null
         }
-        return ThreadBound.Iface{ type: b }
+        return tables::ThreadBound.Iface{ type: b }
     }
-    let current: TypeRow = c.input.types.row(i)
-    let known: ThreadState = c.input.types.thread(i)
+    let current: tables::TypeRow = c.input.types.row(i)
+    let known: tables::ThreadState = c.input.types.thread(i)
     match known {
-        ThreadState.Known => return known.bound.clone()
-        ThreadState.Unknown => {}
+        tables::ThreadState.Known => return known.bound.clone()
+        tables::ThreadState.Unknown => {}
     }
     if walk.walked.contains(i) {
         walk.met = 0
@@ -112,13 +120,12 @@ fn (c: mut Rules)->thread_bound_in_inner(
     walk.path->push(i)
     walk.settled = current.settled
     walk.met = null
-    let bound: ?ThreadBound = try c->thread_fields(i, mut walk)
+    let bound: ?tables::ThreadBound = try c->thread_fields(i, mut walk)
     walk.path->pop()
     let anywhere: bool = walk.met == null || (bound == null && walk.met >= depth)
     if i >= c.input.types.frozen_len() && c.input.types.ready && walk.settled && anywhere {
-        var row: TypeRow = (try c->stored_type_at(i)).clone()
-        row.thread = ThreadState.Known{ bound: bound.clone() }
-        c.input.types->edit(i, own row)
+        try c->stored_type_at(i)
+        c.input.types->mark_thread(i, tables::ThreadState.Known{ bound: bound.clone() })
     } else if bound == null {
         walk.walked->add(i)
     }
@@ -129,22 +136,25 @@ fn (c: mut Rules)->thread_bound_in_inner(
     return bound
 }
 
-fn (c: mut Rules)->thread_fields(i: u32, walk: mut ThreadWalk) ?ThreadBound!BodyError {
-    let info: TypeRow = try c->stored_type_at(i)
+fn (c: mut Rules)->thread_fields(
+    i: u32,
+    walk: mut ThreadWalk,
+) ?tables::ThreadBound!tables::BodyError {
+    let info: tables::TypeRow = try c->stored_type_at(i)
     let b: checked::Type = checked::Type.of_named(i)
     let d: u32 = info.decl(i)
     let std_: bool = c.source_in_std(info.src)
     let local: bool = !std_ && !info.exported && info.c_record == null
     let count: usize = c.input.types.lists(i)
-    let decl: TypeRow = try c->stored_type_at(d)
-    if !std_ && (decl.std_ifaces & ANY_THREAD) != 0 {
+    let decl: tables::TypeRow = try c->stored_type_at(d)
+    if !std_ && (decl.std_ifaces & tables::ANY_THREAD) != 0 {
         return null
     }
     for direct in [true, false] {
         for k in 0..<count {
             let size: usize = c.input.types.list(i, k).len()
             for j in 0..<size {
-                let f: Field = c.input.types.list(i, k)[j]
+                let f: tables::Field = c.input.types.list(i, k)[j]
                 var ft: checked::Type = f.type
                 if std_ {
                     let declared: checked::Type = c.input.types.list(d, k)[j].type
@@ -163,7 +173,7 @@ fn (c: mut Rules)->thread_fields(i: u32, walk: mut ThreadWalk) ?ThreadBound!Body
                             walk.settled = false
                         }
                         let pointer: bool = try c->holds_pointer(ft)
-                        let field: Field = c.input.types.list(i, k)[j]
+                        let field: tables::Field = c.input.types.list(i, k)[j]
                         if pointer || field.c_written != null {
                             let written: ?String
                             if !pointer {
@@ -171,7 +181,7 @@ fn (c: mut Rules)->thread_fields(i: u32, walk: mut ThreadWalk) ?ThreadBound!Body
                             } else {
                                 written = null
                             }
-                            return ThreadBound.Handle{
+                            return tables::ThreadBound.Handle{
                                 holder: b,
                                 field: field.name.clone(),
                                 field_type: field.type,
@@ -181,7 +191,7 @@ fn (c: mut Rules)->thread_fields(i: u32, walk: mut ThreadWalk) ?ThreadBound!Body
                     }
                     continue
                 }
-                let bound: ?ThreadBound = try c->thread_bound_in(ft, mut walk)
+                let bound: ?tables::ThreadBound = try c->thread_bound_in(ft, mut walk)
                 if bound != null {
                     return bound
                 }
@@ -191,30 +201,9 @@ fn (c: mut Rules)->thread_fields(i: u32, walk: mut ThreadWalk) ?ThreadBound!Body
     return null
 }
 
-fn (c: mut Rules)->is_raw(t: checked::Type) bool!BodyError {
+fn (c: mut Rules)->is_raw(t: checked::Type) bool!tables::BodyError {
     let i: ?u32 = t.base().named_index()
     return (
         i != null && (try c->stored_type_at(i)).pointer && (try c->stored_type_at(i)).generic != i
     )
-}
-
-fn (s: TypeStore).exported_pointer(t: checked::Type) ?Callback in s {
-    var p: checked::Type = t
-    if t.is_optional() && t.depth() == 1 {
-        p = t.item()
-    }
-    let i: ?u32 = p.named_index()
-    if i == null || !s.row(i).pointer || s.row(i).generic == i {
-        return null
-    }
-    let target: checked::Type = s.row(i).args[0]
-    let k: ?u32 = target.named_index()
-    if k == null || s.row(k).c_record == null {
-        return null
-    }
-    let layout: ?ForeignLayout = s.record_layout(target)
-    if layout == null {
-        return null
-    }
-    return layout.callback
 }

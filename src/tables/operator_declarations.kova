@@ -1,0 +1,542 @@
+import kova_compiler::ast
+import kova_compiler::checked
+import kova_compiler::diag
+
+pub const NAMED_OPERATOR_FIX: String = "use a named function for an operation that needs this signature"
+
+// One parameter introduced by the operands, before it is paired with a
+// resolved signature slot. Bounds come from the header and the two type
+// declarations, never from the operator signature's parameter rows.
+pub struct OperatorParam {
+    pub name: String,
+    pub numeric: u8 = 0,
+    pub std_ifaces: u8 = 0,
+    pub interfaces: List<u32> = List<u32>.new(),
+    pub is_error: bool = false,
+    // Its bounds take the declarations' own reader (constrain_operand), for an
+    // interface of another module or a name that is none.
+    pub unresolved: bool = false,
+    pub start: u32 = 0,
+    pub written: List<Path> = List<Path>.new(),
+    pub inherited: u32 = 0,
+    pub constraint_error: bool = false,
+}
+
+pub struct OperatorScopeOrigin {
+    pub declaration: u32,
+    pub parameters: List<usize>,
+}
+
+pub fn (types: TypeStore).operator_scope(
+    src: diag::Source,
+    f: ast::Fn,
+    units: []Unit,
+    modules: Modules,
+    names: Names,
+    scope: FileScope,
+    diags: mut diag::DiagnosticList,
+) List<OperatorParam>!RowError {
+    var params = List<OperatorParam>.new()
+    var by_name = Map<String, usize>.new()
+    var origins = List<OperatorScopeOrigin>.new()
+    for p in f.params {
+        let written: String = p.type_name.text(src)
+        let base: String = ast::attachment_base(written)
+        if base.len() == written.len() {
+            continue
+        }
+        let i: ?u32 = try names.type_index(types.installed(), modules, src, scope, base)
+        if (
+            i == null
+            || !types.holds(i)
+            || types.row(i).generic != i
+            || !types.operator_home(units, src, i)
+        ) {
+            if written.contains(": ") {
+                diags->add(
+                    src,
+                    p.type_name.start,
+                    "operator-constraint",
+                    "an operator can add constraints only to a local generic operand's own parameters",
+                    "write `${ast::without_type_constraints(written)}` without constraints, using concrete type arguments for a type declared in another module",
+                )
+            }
+            continue
+        }
+        let args: []checked::Type = types.row(i).args
+        let listed: String = written[(base.len() + 1)..<(written.len() - 1)]
+        if !types.same_operand_parameters(args, listed) {
+            diags->add(
+                src,
+                p.type_name.start,
+                "operator-specialisation",
+                "an operator on its module's generic type is declared for the type's own parameters, not for one instance",
+                "write `${base}<${types.args_text(args)}>`, or use a named function for a particular instance",
+            )
+            continue
+        }
+        var origin = OperatorScopeOrigin{ declaration: i, parameters: List<usize>.new() }
+        let written_params: List<OperatorParam> = operand_type_params(
+            src,
+            p.type_name.start,
+            listed,
+        )
+        for param in written_params {
+            let slot: ?usize = by_name.get(param.name)
+            if slot == null {
+                origin.parameters->push(params.len())
+                by_name->put(param.name.clone(), params.len())
+                params->push(param.clone())
+                continue
+            }
+            origin.parameters->push(slot)
+            for path in param.written {
+                var seen = false
+                for earlier in params[slot].written {
+                    if earlier.text == path.text {
+                        seen = true
+                        break
+                    }
+                }
+                if !seen {
+                    params[slot].written->push(path.clone())
+                }
+            }
+        }
+        // At most two operands; each declaration contributes bounds once.
+        if origins.len() == 0 || origins[0].declaration != i {
+            origins->push(own origin)
+        }
+    }
+    for k in 0..<params.len() {
+        try types.constrain_operator(src, modules, names, scope, mut params[k], mut diags)
+    }
+    for origin in origins {
+        for j, t in types.row(origin.declaration).args {
+            let inherited: TypeRow = types.row(generic_parameter_index(t))
+            params[origin.parameters[j]]->inherit_operator_bounds(inherited)
+        }
+    }
+    return params
+}
+
+pub fn operator_name_in(text: String, from: u32, name: String) u32 {
+    var i = usize(from)
+    for i < text.len() {
+        let found: ?usize = text[i..].index_of(name)
+        if found == null {
+            break
+        }
+        let k: usize = i + found
+        let end: usize = k + name.len()
+        if (
+            (end == text.len() || !is_name_byte(text[end]))
+            && (k == 0 || !is_name_byte(text[k - 1]))
+        ) {
+            return u32(k)
+        }
+        i = k + 1
+    }
+    return from
+}
+
+pub fn operand_type_params(src: diag::Source, start: u32, listed: String) List<OperatorParam> {
+    var params = List<OperatorParam>.new()
+    var from: u32 = start
+    for part in listed.split(", ") {
+        let colon: usize = part.index_of(": ") ?? part.len()
+        let name: String = part[..<colon]
+        let at: u32 = operator_name_in(src.text, from, name)
+        from = at + u32(name.len())
+        var p = OperatorParam{ name: name.clone(), start: at, .. }
+        if colon != part.len() {
+            for text in part[(colon + 2)..].split(" & ") {
+                let offset: u32 = operator_name_in(src.text, from, text)
+                from = offset + u32(text.len())
+                p.written->push(
+                    Path{ start: offset, text: text.clone(), segments: u32(text.count("::")) + 1 },
+                )
+            }
+        }
+        params->push(own p)
+    }
+    return params
+}
+
+// An operator inherits with no fresh names, so an overlap with its
+// declaration isn't a repeated constraint.
+fn (p: mut OperatorParam)->inherit_operator_bounds(parent: TypeRow) {
+    p.numeric |= parent.numeric
+    p.std_ifaces |= parent.std_ifaces
+    p.is_error = p.is_error || parent.is_error
+    if parent.constraints.len() == 0 {
+        return
+    }
+    var combined: List<u32> = parent.constraints.clone()
+    for iface in p.interfaces {
+        if !combined.contains(iface) {
+            combined->push(iface)
+        }
+    }
+    p.interfaces = own combined
+    p.inherited = u32(parent.constraints.len())
+}
+
+pub fn (types: TypeStore).constrain_operator(
+    src: diag::Source,
+    modules: Modules,
+    names: Names,
+    scope: FileScope,
+    p: mut OperatorParam,
+    diags: mut diag::DiagnosticList,
+) !RowError {
+    for path in p.written {
+        let bound: String = path.text
+        if (
+            numeric_constraint(bound) != 0
+            || compiler_interface_bound(bound) != 0
+            || ["std::Error", "std::Copy", "std::Format", "std::Cleanup"].contains(bound)
+        ) {
+            continue
+        }
+        let iface: ?u32 = try names.type_index(types.installed(), modules, src, scope, bound)
+        if iface == null {
+            p.unresolved = bound != "Copy"
+        } else {
+            p.unresolved = (
+                !types.holds(iface) || types.row(iface).iface == null || path.segments != 1
+            )
+        }
+        if p.unresolved {
+            return
+        }
+    }
+    var first: ?usize = null
+    var hash: ?u32 = null
+    for k in 0..<p.written.len() {
+        let path: Path = p.written[k]
+        let bound: String = path.text
+        let n: u8 = numeric_constraint(bound)
+        let bit: u8 = compiler_interface_bound(bound)
+        if n != 0 || bit != 0 || bound == "std::Error" {
+            if !scope.imported(ROOT_MODULE) {
+                var pieces = List<diag::Piece>.new()
+                pieces->push(src.import_piece(scope.last_import, "import std"))
+                diags->add_edit(
+                    src,
+                    path.start,
+                    "missing-import",
+                    "`std` is not imported in this file",
+                    "add `import std` at the top of the file",
+                    own pieces,
+                )
+            }
+            if n != 0 {
+                if first == null {
+                    first = k
+                }
+                p->operator_numeric(n)
+            } else if bound == "std::Error" {
+                p.is_error = true
+            } else {
+                p.std_ifaces |= bit
+                if bit == HASH_BOUND {
+                    hash = path.start
+                }
+            }
+            continue
+        }
+        let iface: ?u32 = try names.type_index(types.installed(), modules, src, scope, bound)
+        if bound == "std::Copy" || (bound == "Copy" && iface == null) {
+            diags->add(
+                src,
+                path.start,
+                "plain-constraint",
+                "no constraint names plain data, so `${bound}` is no interface: `${p.name}` always moves, whatever type it is given",
+                "remove `${bound}` from `${p.name}`'s constraints; if the body needs a second value, use `std::Clone` and write `x.clone()`, which copies plain data without allocating",
+            )
+        } else if bound == "std::Format" {
+            diags->add(
+                src,
+                path.start,
+                "format-constraint",
+                "every type implements `std::Format`, so `${p.name}` has it already: `\${x}` and `x.format(mut out)` work on a value of any type",
+                "remove `${bound}` from `${p.name}`'s constraints",
+            )
+        } else if bound == "std::Cleanup" {
+            diags->add(
+                src,
+                path.start,
+                "not-built",
+                "`std::Cleanup` in a type parameter's constraint is not built yet: a type implements it, and nothing else names it",
+                "remove `std::Cleanup` there: a value of any type is freed as it goes out of scope already, and its `cleanup` runs then if it has one",
+            )
+            p.constraint_error = true
+        } else if iface != null {
+            p.std_ifaces |= types.row(iface).std_ifaces & ANY_THREAD
+            if !p.interfaces.contains(iface) {
+                p.interfaces->push(iface)
+            }
+        }
+    }
+    if first != null && !p.constraint_error {
+        types.operator_numeric_met(src, mut p, first, hash, mut diags)
+    }
+}
+
+fn (p: mut OperatorParam)->operator_numeric(n: u8) {
+    p.numeric |= n
+    p.std_ifaces |= EQUALITY_IFACE | ORDER_IFACE
+    if n == INTEGER_BOUND {
+        p.std_ifaces |= HASH_BOUND
+    }
+}
+
+fn (types: TypeStore).operator_numeric_met(
+    src: diag::Source,
+    p: mut OperatorParam,
+    first: usize,
+    hash: ?u32,
+    diags: mut diag::DiagnosticList,
+) {
+    let at: Path = p.written[first]
+    let both: bool = (p.numeric & (INTEGER_BOUND | FLOAT_BOUND)) == (INTEGER_BOUND | FLOAT_BOUND)
+    let other: ?String
+    if p.is_error {
+        other = "std::Error"
+    } else if p.interfaces.len() != 0 {
+        other = types.row(p.interfaces[0]).own_name()
+    } else {
+        other = null
+    }
+    if !both && other == null && (hash == null || (p.numeric & FLOAT_BOUND) == 0) {
+        return
+    }
+    p.constraint_error = true
+    if !both && other == null && hash != null {
+        diags->add(
+            src,
+            hash,
+            "unmet-constraint",
+            "no type meets both `std::Float` and `std::Hash`: a float has no `std::Hash`, as it isn't equal to itself when it is NaN",
+            "remove `std::Hash`; for a map's key, constrain `${p.name}` by `std::Integer` in place of `std::Float`, which extends it",
+        )
+    } else if other != null {
+        diags->add(
+            src,
+            at.start,
+            "unmet-constraint",
+            "no type meets both `${at.text}` and `${other}`: only the built-in numbers meet `${at.text}`, and a number implements no interface",
+            "remove `${other}` or `${at.text}` from `${p.name}`'s constraints",
+        )
+    } else {
+        diags->add(
+            src,
+            at.start,
+            "unmet-constraint",
+            "no number meets all of `${p.name}`'s constraints: an integer is no float",
+            "keep `std::Integer` or `std::Float`, and remove the other from `${p.name}`'s constraints",
+        )
+    }
+}
+
+pub fn (types: mut TypeStore)->operator_parameters(
+    params: []OperatorParam,
+    file: u32,
+    src: diag::Source,
+) List<Scoped> {
+    var scope = List<Scoped>.new()
+    for p in params {
+        let t: checked::Type = types->append(
+            TypeRow{
+                name: p.name.clone(),
+                src: SourceRef.File{ index: file },
+                name_start: p.start,
+                line: src.line_col(p.start).line,
+                in_test_file: is_test_file(src.name),
+                is_error: p.is_error,
+                param: true,
+                open: true,
+                constraints: p.interfaces.clone(),
+                inherited_constraints: p.inherited,
+                constraint_error: p.constraint_error,
+                std_ifaces: p.std_ifaces,
+                numeric: p.numeric,
+                ..
+            },
+        )
+        scope->push(Scoped{ name: p.name.clone(), type: t })
+    }
+    return scope
+}
+
+pub fn compiler_interface_bound(written: String) u8 {
+    match written {
+        "std::Equality" => return EQUALITY_IFACE
+        "std::Order" => return ORDER_IFACE
+        "std::Hash" => return HASH_BOUND
+        "std::AnyThread" => return ANY_THREAD
+        "std::Clone" => return CLONE_BOUND
+        _ => return 0
+    }
+}
+
+pub fn (types: TypeStore).type_alias(
+    src: diag::Source,
+    name: String,
+    modules: Modules,
+    names: Names,
+    scope: FileScope,
+) ?u32!RowError {
+    let i: ?u32 = try names.type_index(types.installed(), modules, src, scope, name)
+    if i != null && types.holds(i) && types.row(i).alias != null {
+        return i
+    }
+    return null
+}
+
+fn (types: TypeStore).same_operand_parameters(args: []checked::Type, written: String) bool {
+    var n: usize = 0
+    for parameter in written.split(", ") {
+        if n == args.len() {
+            return false
+        }
+        let colon: usize = parameter.index_of(": ") ?? parameter.len()
+        let id: u32 = args[n].named_index() ?? 0
+        if parameter[..<colon] != types.row(id).name {
+            return false
+        }
+        n += 1
+    }
+    return n == args.len()
+}
+
+fn (types: TypeStore).operator_nominal(t: checked::Type) ?u32 {
+    let i: ?u32 = t.named_index()
+    if i == null {
+        return null
+    }
+    let row: TypeRow = types.row(i)
+    if (
+        row.param
+        || row.iface != null
+        || row.array != null
+        || row.pointer
+        || row.func != null
+        || row.c_record != null
+        || (
+            types.declared_slice_item(t) != null
+            && !row.src.in_std()
+            && types.source_indexes.std_decls.get(SLICE_DECL) != row.decl(i)
+        )
+    ) {
+        return null
+    }
+    return row.decl(i)
+}
+
+pub fn (types: TypeStore).operator_number(t: checked::Type) bool {
+    if t.is_number() {
+        return true
+    }
+    let i: ?u32 = t.named_index()
+    return i != null && types.row(i).param && types.row(i).numeric != 0
+}
+
+pub fn (types: TypeStore).operator_plain(t: checked::Type) bool {
+    return (
+        t != checked::VOID
+        && !t.is_optional()
+        && !t.is_union()
+        && types.iface_in(t) == null
+        && types.capability_in(t) == null
+        && types.is_plain(t)
+    )
+}
+
+pub fn (types: TypeStore).operator_bare(t: checked::Type) checked::Type {
+    let nominal: ?u32 = types.operator_nominal(t)
+    if nominal != null {
+        return checked::Type.of_named(nominal)
+    }
+    let i: ?u32 = t.named_index()
+    if i != null {
+        let row: TypeRow = types.row(i)
+        // Ptr<T> is a family without a source declaration. AnyPtr is distinct.
+        if row.pointer && row.args[0] != checked::VOID {
+            return checked::Type.of_named(row.decl(i))
+        }
+    }
+    return t
+}
+
+pub fn (types: TypeStore).local_operand(units: []Unit, src: diag::Source, t: checked::Type) ?u32 {
+    let i: ?u32 = types.operator_nominal(t)
+    if i != null && types.operator_home(units, src, i) {
+        return i
+    }
+    return null
+}
+
+pub fn (types: TypeStore).operator_home(units: []Unit, src: diag::Source, i: u32) bool {
+    let origin: SourceRef = types.row(i).src
+    match origin {
+        SourceRef.File => return same_module(src, units[usize(origin.index)].src)
+        SourceRef.Std => {
+            let prefix: ?Prefix = types.installed()
+            if prefix != null {
+                return src.in_std && src.module == prefix.std_files().at(usize(origin.index)).module
+            }
+            return false
+        }
+        _ => return false
+    }
+}
+
+pub fn right_operand(params: []ParamType) checked::Type {
+    if params.len() == 1 {
+        return checked::VOID
+    }
+    return params[1].type
+}
+
+pub fn (types: TypeStore).operator_right_key(t: checked::Type) checked::Type {
+    if types.operator_number(t) {
+        return checked::ERR
+    }
+    return types.operator_bare(t)
+}
+
+pub fn (types: TypeStore).operator_operand_scope(
+    src: diag::Source,
+    written: ast::Param,
+    t: checked::Type,
+    local: ?u32,
+    diags: mut diag::DiagnosticList,
+) bool {
+    let open: bool = types.is_open(t)
+    if local != null {
+        let row: TypeRow = types.row(local)
+        let spelling: String = written.type_name.text(src)
+        if row.generic != null && !open && ast::attachment_base(spelling) == spelling {
+            diags->add(
+                src,
+                written.type_name.start,
+                "operator-specialisation",
+                "a type alias can't specialise an operator on its module's generic type",
+                "write `${row.name}` with its own type parameters, or use a named function for the concrete instance",
+            )
+            return false
+        }
+    } else if open && !types.operator_number(t) {
+        diags->add(
+            src,
+            written.type_name.start,
+            "operator-specialisation",
+            "a generic operand can use type parameters only on a type this module declares",
+            "give that operand a concrete type, or ${NAMED_OPERATOR_FIX}",
+        )
+        return false
+    }
+    return true
+}

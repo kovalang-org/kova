@@ -1,14 +1,16 @@
 //! Source for a compiler-written serde method. The declaration supplies the
 //! spelling of marks; the resolved fields decide how to write each value.
+
 import c
 import std::mem
 import kova_compiler::ast
 import kova_compiler::checked
 import kova_compiler::diag
 import kova_compiler::host
+import kova_compiler::tables
 
 struct WireWriter {
-    info: TypeRow,
+    info: tables::TypeRow,
     owner: u32,
     serde: String,
     out: String = "",
@@ -21,23 +23,23 @@ struct WireWriter {
     reader_text: String = "",
     named: List<String> = List<String>.new(),
     slots: u32 = 0,
-    failure: ?BodyError = null,
+    failure: ?tables::BodyError = null,
 }
 
 // `Rules` owns a private copy of the type's file scope and source.
-fn (c: mut Rules)->wire_file(wires: []Wire) bool!BodyError {
-    let sig: SignatureRow = (try c->signature_row(RulesSignature.Current)).clone()
-    let ref: ?ObjectRef = (try c->table_type_at(sig.callee.owner ?? 0)).wire
+fn (c: mut Rules)->wire_file(wires: []tables::Wire) bool!tables::BodyError {
+    let sig: tables::SignatureRow = (try c->signature_row(RulesSignature.Current)).clone()
+    let ref: ?tables::ObjectRef = (try c->table_type_at(sig.callee.owner ?? 0)).wire
     if ref == null {
         panic("missing wire declaration")
     }
-    let wire: Wire = wires[usize(ref.id)]
+    let wire: tables::Wire = wires[usize(ref.id)]
     if wire.erred {
         return false
     }
     let m: ?u32 = c.input.modules.modules_find("std::serde")
     if m == null {
-        return BodyError.PrefixDamage
+        return tables::BodyError.PrefixDamage
     }
     if c.input.scope.binds[usize(m)] == null {
         var name = "serde"
@@ -58,13 +60,13 @@ fn (c: mut Rules)->wire_file(wires: []Wire) bool!BodyError {
     return true
 }
 
-fn (c: mut Rules)->wire_source(at: DeclAt) String!BodyError {
-    let sig: SignatureRow = (try c->signature_row(RulesSignature.Current)).clone()
+fn (c: mut Rules)->wire_source(at: tables::DeclAt) String!tables::BodyError {
+    let sig: tables::SignatureRow = (try c->signature_row(RulesSignature.Current)).clone()
     let k: u32 = sig.callee.owner ?? 0
-    let info: TypeRow = (try c->table_type_at(k)).clone()
+    let info: tables::TypeRow = (try c->table_type_at(k)).clone()
     let m: ?u32 = c.input.modules.modules_find("std::serde")
     if m == null {
-        return BodyError.PrefixDamage
+        return tables::BodyError.PrefixDamage
     }
     let serde: ?String = c.input.scope.binds[usize(m)]
     if serde == null || sig.owner_text == null {
@@ -90,7 +92,7 @@ fn (c: mut Rules)->wire_source(at: DeclAt) String!BodyError {
         )
         match d {
             ast::Decl.Struct => {
-                let fields: List<Field> = c.input.types.fields(w.owner).clone()
+                let fields: List<tables::Field> = c.input.types.fields(w.owner).clone()
                 try w->struct_body(mut c, 1, d.value.fields, fields, null)
             }
             ast::Decl.Enum => try w->enum_body(mut c, d.value, k)
@@ -106,7 +108,7 @@ fn (c: mut Rules)->wire_source(at: DeclAt) String!BodyError {
         )
         match d {
             ast::Decl.Struct => {
-                let fields: List<Field> = c.input.types.fields(w.owner).clone()
+                let fields: List<tables::Field> = c.input.types.fields(w.owner).clone()
                 try w->read_struct(mut c, 1, d.value.fields, fields, sig.owner_text, null)
             }
             ast::Decl.Enum => try w->read_enum(mut c, d.value, sig.owner_text)
@@ -125,13 +127,13 @@ fn (w: mut WireWriter)->line(depth: usize, text: String) {
     w.out->append("\n")
 }
 
-fn (w: mut WireWriter)->fresh(c: Rules, base: String) String!BodyError {
+fn (w: mut WireWriter)->fresh(c: Rules, base: String) String!tables::BodyError {
     let name: String = try c.file_scope_fresh_name(checked::Span{ start: 0, end: 0 }, w.named, base)
     w.named->push(name.clone())
     return name
 }
 
-fn (w: mut WireWriter)->slot(c: Rules) String!BodyError {
+fn (w: mut WireWriter)->slot(c: Rules) String!tables::BodyError {
     let name: String = try w->fresh(c, "slot_${w.slots}")
     w.slots += 1
     return name
@@ -141,9 +143,9 @@ fn (w: mut WireWriter)->struct_body(
     c: mut Rules,
     depth: usize,
     asts: []ast::Field,
-    fields: []Field,
+    fields: []tables::Field,
     tag: ?[2]String,
-) !BodyError {
+) !tables::BodyError {
     var count = ""
     var fixed = usize(tag != null)
     for i, f in asts {
@@ -216,7 +218,7 @@ fn (w: mut WireWriter)->field(
     key: String,
     expr: String,
     t: checked::Type,
-) !BodyError {
+) !tables::BodyError {
     if try w.wire_implements(mut c, t, "serde::Serialize") {
         w->line(depth, "try ${w.serde}::write_field(mut ${w.s}, ${key}, ${expr})")
         return
@@ -225,15 +227,19 @@ fn (w: mut WireWriter)->field(
     try w->value(mut c, depth, expr, t)
 }
 
-fn (w: WireWriter).wire_implements(c: mut Rules, t: checked::Type, name: String) bool!BodyError {
-    let indexes: RulesTypeIndexes = try c->indexes()
+fn (w: WireWriter).wire_implements(
+    c: mut Rules,
+    t: checked::Type,
+    name: String,
+) bool!tables::BodyError {
+    let indexes: tables::RulesTypeIndexes = try c->indexes()
     let i: ?u32 = indexes.std_decls.get(name)
     if i == null {
         return false
     }
     var met = List<checked::Type>.new()
     for condition in w.info.conditions {
-        if condition.on == Target.Iface{ index: i } {
+        if condition.on == tables::Target.Iface{ index: i } {
             met->push(w.info.args[usize(condition.parameter)])
         }
     }
@@ -251,7 +257,7 @@ struct WireValue {
 }
 
 export fn rules_wire_continue(c: mut Rules, job: WireValue, w: mut WireWriter) {
-    let r: !BodyError = w->value(mut c, job.depth, job.expr, job.type)
+    let r: !tables::BodyError = w->value(mut c, job.depth, job.expr, job.type)
     w.failure = r.error
 }
 
@@ -261,7 +267,7 @@ fn (w: mut WireWriter)->value(
     depth: usize,
     expr: String,
     t: checked::Type,
-) !BodyError {
+) !tables::BodyError {
     if host::stack_low() {
         let job = WireValue{ depth: depth, expr: expr.clone(), type: t }
         let err: i32 = c::kova_host_fresh_stack(rules_wire_continue, mut c, job, mut w)
@@ -289,8 +295,8 @@ fn (w: mut WireWriter)->value(
     if k == null {
         panic("missing wire value type")
     }
-    let info: TypeRow = (try c->table_type_at(k)).clone()
-    let decl: TypeRow = try c->table_type_at(info.types_decl(k))
+    let info: tables::TypeRow = (try c->table_type_at(k)).clone()
+    let decl: tables::TypeRow = try c->table_type_at(info.types_decl(k))
     if !info.param && c.source_in_std(decl.src) && decl.name == "List" {
         if info.args[0] == checked::TYPE_U8 {
             w->line(depth, "try ${w.s}->write_bytes(${expr})")
@@ -317,24 +323,24 @@ fn (w: mut WireWriter)->value(
     w->line(depth, "try ${expr}.serialize(mut ${w.s})")
 }
 
-fn (_: WireWriter).presence(c: mut Rules, t: checked::Type) ?checked::Type!BodyError {
+fn (_: WireWriter).presence(c: mut Rules, t: checked::Type) ?checked::Type!tables::BodyError {
     let k: ?u32 = t.named_index()
     if k == null {
         return null
     }
-    let info: TypeRow = try c->table_type_at(k)
+    let info: tables::TypeRow = try c->table_type_at(k)
     if info.param {
         return null
     }
     let d: u32 = info.types_decl(k)
-    let decl: TypeRow = try c->table_type_at(d)
+    let decl: tables::TypeRow = try c->table_type_at(d)
     if !c.source_in_std(decl.src) || decl.name != "serde::Presence" {
         return null
     }
     return c.input.types.row(k).args[0]
 }
 
-fn (c: mut Rules)->wire_owned_text(k: u32, scope: []Scoped) String!BodyError {
+fn (c: mut Rules)->wire_owned_text(k: u32, scope: []tables::Scoped) String!tables::BodyError {
     var name: String = try c->own_name(RulesOwnNameArg0Key{ index: k })
     if scope.len() == 0 {
         return name
@@ -351,7 +357,7 @@ fn (c: mut Rules)->wire_owned_text(k: u32, scope: []Scoped) String!BodyError {
     return name
 }
 
-fn (w: mut WireWriter)->enum_body(c: mut Rules, en: ast::Enum, k: u32) !BodyError {
+fn (w: mut WireWriter)->enum_body(c: mut Rules, en: ast::Enum, k: u32) !tables::BodyError {
     var shown: String = try c->wire_owned_text(k, [])
     for i, p in en.params {
         if i == 0 {
@@ -375,7 +381,7 @@ fn (w: mut WireWriter)->enum_body(c: mut Rules, en: ast::Enum, k: u32) !BodyErro
             w->line(2, "${shown}.${name} => try ${w.s}->write_text(${literal})")
             continue
         }
-        let fields: List<Field> = c.input.types.members(w.owner, u32(i)).clone()
+        let fields: List<tables::Field> = c.input.types.members(w.owner, u32(i)).clone()
         w->line(2, "${shown}.${name} => {")
         try w->struct_body(
             mut c,
@@ -389,17 +395,17 @@ fn (w: mut WireWriter)->enum_body(c: mut Rules, en: ast::Enum, k: u32) !BodyErro
     w->line(1, "}")
 }
 
-fn (w: WireWriter).type_text(c: mut Rules, t: checked::Type) String!BodyError {
+fn (w: WireWriter).type_text(c: mut Rules, t: checked::Type) String!tables::BodyError {
     return try c->type_name_in(t, w.info.src)
 }
 
 struct WireInPlace {
     value: bool = false,
-    failure: ?BodyError = null,
+    failure: ?tables::BodyError = null,
 }
 
 export fn rules_wire_in_place_continue(c: mut Rules, t: checked::Type, out: mut WireInPlace) {
-    let result: bool!BodyError = c->wire_read_in_place(t)
+    let result: bool!tables::BodyError = c->wire_read_in_place(t)
     out.failure = result.error
     if result.error == null {
         out.value = result
@@ -407,7 +413,7 @@ export fn rules_wire_in_place_continue(c: mut Rules, t: checked::Type, out: mut 
 }
 
 #c(blocks)
-fn (c: mut Rules)->wire_read_in_place(t: checked::Type) bool!BodyError {
+fn (c: mut Rules)->wire_read_in_place(t: checked::Type) bool!tables::BodyError {
     if host::stack_low() {
         var out = WireInPlace{ .. }
         let err: i32 = c::kova_host_fresh_stack(rules_wire_in_place_continue, mut c, t, mut out)
@@ -423,12 +429,12 @@ fn (c: mut Rules)->wire_read_in_place(t: checked::Type) bool!BodyError {
     if k == null {
         return false
     }
-    let info: TypeRow = try c->table_type_at(k)
+    let info: tables::TypeRow = try c->table_type_at(k)
     if info.param {
         return true
     }
     let d: u32 = info.types_decl(k)
-    let decl: TypeRow = try c->table_type_at(d)
+    let decl: tables::TypeRow = try c->table_type_at(d)
     if !c.source_in_std(decl.src) || decl.name == "Map" {
         return true
     }
@@ -445,10 +451,10 @@ fn (w: mut WireWriter)->read_struct(
     c: mut Rules,
     depth: usize,
     asts: []ast::Field,
-    fields: []Field,
+    fields: []tables::Field,
     lit: String,
     tag: ?String,
-) !BodyError {
+) !tables::BodyError {
     w->line(depth, "try ${w.d}->begin_struct()")
     let first = usize(tag != null)
     let n: usize = asts.len() + first
@@ -531,7 +537,7 @@ fn (w: mut WireWriter)->read_struct(
     var given = ""
     var later = false
     for i, a in asts {
-        let f: Field = fields[i]
+        let f: tables::Field = fields[i]
         let move: String
         if try c->is_plain_in(f.type) {
             move = ""
@@ -562,7 +568,7 @@ fn (w: mut WireWriter)->read_struct(
     }
     w->line(depth, "var ${value} = ${lit}{ ${given}.. }")
     for i, a in asts {
-        let f: Field = fields[i]
+        let f: tables::Field = fields[i]
         if f.default == null || try w.presence(mut c, f.type) != null || w.null_default(c, f) {
             continue
         }
@@ -585,13 +591,13 @@ fn (w: mut WireWriter)->read_struct(
     w->line(depth, "return ${value}")
 }
 
-fn (w: WireWriter).null_default(c: Rules, f: Field) bool {
+fn (w: WireWriter).null_default(c: Rules, f: tables::Field) bool {
     if f.default == null {
         return false
     }
     let file: u32
     match w.info.src {
-        SourceRef.File => file = w.info.src.index
+        tables::SourceRef.File => file = w.info.src.index
         _ => return false
     }
     // Admission keeps leaves at the field site. Other closed folds live in the package store.
@@ -608,7 +614,7 @@ fn (w: WireWriter).null_default(c: Rules, f: Field) bool {
         return false
     }
     match c.input.field_defaults.values.parts[usize(root)] {
-        ConstPart.Null => return true
+        tables::ConstPart.Null => return true
         _ => return false
     }
 }
@@ -639,7 +645,7 @@ fn (w: mut WireWriter)->arm(
     slot: String,
     t: checked::Type,
     key: String,
-) !BodyError {
+) !tables::BodyError {
     let in_place: bool = try c->wire_container(t) != null && try c->wire_read_in_place(t)
     if !in_place && try w.wire_implements(mut c, t, "serde::Deserialize") {
         let shown: String = try w.type_text(mut c, t)
@@ -676,7 +682,7 @@ struct WireContainer {
     item: checked::Type,
 }
 
-fn (c: mut Rules)->wire_container(t: checked::Type) ?WireContainer!BodyError {
+fn (c: mut Rules)->wire_container(t: checked::Type) ?WireContainer!tables::BodyError {
     if t.is_optional() {
         return WireContainer{ helper: "optional", item: t.item() }
     }
@@ -684,12 +690,12 @@ fn (c: mut Rules)->wire_container(t: checked::Type) ?WireContainer!BodyError {
     if k == null {
         return null
     }
-    let info: TypeRow = try c->table_type_at(k)
+    let info: tables::TypeRow = try c->table_type_at(k)
     if info.param {
         return null
     }
     let d: u32 = info.types_decl(k)
-    let decl: TypeRow = try c->table_type_at(d)
+    let decl: tables::TypeRow = try c->table_type_at(d)
     if !c.source_in_std(decl.src) {
         return null
     }
@@ -709,7 +715,7 @@ struct WireReader {
 }
 
 export fn rules_wire_reader_continue(c: mut Rules, job: WireReader, w: mut WireWriter) {
-    let result: String!BodyError = w->reader(mut c, job.type, job.depth)
+    let result: String!tables::BodyError = w->reader(mut c, job.type, job.depth)
     w.failure = result.error
     if result.error == null {
         w.reader_text = own result
@@ -717,7 +723,11 @@ export fn rules_wire_reader_continue(c: mut Rules, job: WireReader, w: mut WireW
 }
 
 #c(blocks)
-fn (w: mut WireWriter)->reader(c: mut Rules, t: checked::Type, depth: usize) String!BodyError {
+fn (w: mut WireWriter)->reader(
+    c: mut Rules,
+    t: checked::Type,
+    depth: usize,
+) String!tables::BodyError {
     if host::stack_low() {
         let job = WireReader{ type: t, depth: depth }
         let err: i32 = c::kova_host_fresh_stack(rules_wire_reader_continue, mut c, job, mut w)
@@ -748,7 +758,7 @@ fn (w: mut WireWriter)->in_place(
     t: checked::Type,
     depth: usize,
     container: WireContainer,
-) String!BodyError {
+) String!tables::BodyError {
     w.readers += 1
     let d: String = try w->fresh(c, "${w.d}_${w.readers}")
     let shown: String = try w.type_text(mut c, t)
@@ -765,7 +775,7 @@ fn (w: mut WireWriter)->in_place(
     return out
 }
 
-fn (w: mut WireWriter)->read_enum(c: mut Rules, en: ast::Enum, self: String) !BodyError {
+fn (w: mut WireWriter)->read_enum(c: mut Rules, en: ast::Enum, self: String) !tables::BodyError {
     let tag: String = try w->slot(c)
     if en.key != null {
         w->line(1, "let ${tag}: String = try ${w.serde}::tag(mut ${w.d}, ${en.key.literal})")
@@ -779,7 +789,7 @@ fn (w: mut WireWriter)->read_enum(c: mut Rules, en: ast::Enum, self: String) !Bo
         }
         let lit = "${self}.${variant.name.text(c.src)}"
         if en.key != null {
-            let fields: List<Field> = c.input.types.members(w.owner, u32(i)).clone()
+            let fields: List<tables::Field> = c.input.types.members(w.owner, u32(i)).clone()
             w->line(2, "${variant.value.literal} => {")
             try w->read_struct(mut c, 3, variant.fields, fields, lit, en.key.literal)
             w->line(2, "}")

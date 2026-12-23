@@ -1,0 +1,447 @@
+//! The installed std prefix: the image `std_assets::PrefixImage` checked the
+//! frame and directory of, read as the checker's rows. Each section but the
+//! objects is a counted row section: its row count, each row's exclusive end,
+//! then the rows, each after an eight-byte check of its type and position.
+//! Opening checks the sections' shapes and that their counts agree, without
+//! reading a row; an image that fails is another build's, and the caller
+//! produces the library instead. A row is checked when it is first read; a
+//! row that fails returns `RowError`, so the check can retry from source.
+
+import std
+import kova_compiler::image
+import kova_compiler::std_assets
+import kova_compiler::store
+
+pub const SIGNATURE_KEY: u64 = 0xd232a37f23ec0e29
+
+const TYPE_INFO: String = "checker.types.TypeInfo"
+
+// Wyhash of the writer's wire type names for the closed buckets:
+// []const hash_map.Custom(checker.types.Types.Made,u32,checker.types.Types.Made.Context,80).KV
+const MADE_BUCKET: u64 = 0x7e5941b4ca7672a2
+
+// []const hash_map.Custom([]const u8,u32,hash_map.StringContext,80).KV
+pub const NAME_BUCKET: u64 = 0xeab47c2083fd35f6
+
+// The frozen prefix over the files of `std` it was written from. Each row is
+// decoded where it is read, its check with it; the type store keeps the
+// type rows it decodes. Only the record of successful checks changes.
+pub struct Prefix {
+    pub pack_stamps: ?std_assets::PackStamps = null,
+    header_fingerprints: List<?[16]u8> = List<?[16]u8>.new(),
+    image: ?std_assets::PrefixImage = null,
+    // Per section and row, the verified wire key. Zero never grants trust.
+    verified: List<RowChecks> = List<RowChecks>.new(),
+    live: List<LivePrefix> = List<LivePrefix>.new(),
+    files: StdFiles,
+    n_types: u32 = 0,
+}
+
+// Only the frame and immutable directories travel to the next program.
+pub fn (p: mut Prefix)->reset_checks() {
+    p.verified = p.verified.clone()
+}
+
+pub struct RowChecks implements std::Cleanup, std::Clone {
+    pub count: usize,
+    pub keys: std::Mutex<List<u64>>,
+}
+
+pub fn RowChecks.new(count: usize) RowChecks {
+    return RowChecks{ count: count, keys: std::Mutex<List<u64>>.new(List<u64>.filled(count, 0)) }
+}
+
+pub fn (_: mut RowChecks)->cleanup() {}
+
+pub fn (r: RowChecks).clone() RowChecks {
+    return RowChecks.new(r.count)
+}
+
+pub fn le(bytes: []u8, at: usize) usize!RowError {
+    var c = In{ at: at, .. }
+    return usize(try c->word(bytes))
+}
+
+// Whether `data` is a counted row section: a count, that many ends, each
+// past the last and the directory, the last at the section's end.
+pub fn row_section(data: []u8) usize!RowError {
+    if data.len() < 4 {
+        return RowError.Malformed
+    }
+    let n: usize = try le(data, 0)
+    if n > (data.len() - 4) / 12 {
+        return RowError.Malformed
+    }
+    var last: usize = 4 + 4 * n
+    for i in 0..<n {
+        let end: usize = try le(data, 4 + 4 * i)
+        if end < last + 8 {
+            return RowError.Malformed
+        }
+        last = end
+    }
+    if last != data.len() {
+        return RowError.Malformed
+    }
+    return n
+}
+
+// The prefix in `image`, written from `files`: refused unless every row
+// section is whole, there is one index row, one scope row and one link row
+// per file, one layout per type, and one stub and one template per
+// signature.
+pub fn Prefix.open(image: own std_assets::PrefixImage, files: own StdFiles) Prefix!RowError {
+    var p = Prefix{
+        header_fingerprints: image.header_fingerprints(),
+        image: own image,
+        files: own files,
+        ..
+    }
+    // Every section but the objects is a counted row section.
+    p.verified->reserve(std_assets::PREFIX_SECTIONS.len())
+    for s in std_assets::PREFIX_SECTIONS {
+        let count: usize
+        if s != std_assets::PrefixSection.Objects {
+            count = try row_section(p.section(s))
+        } else {
+            count = 0
+        }
+        p.verified->push(RowChecks.new(count))
+    }
+    let n_files: usize = p.files.len()
+    let signatures: usize = try p.count(std_assets::PrefixSection.Signatures)
+    if (
+        try p.count(std_assets::PrefixSection.Indexes) != 1
+        || try p.count(std_assets::PrefixSection.Scopes) != n_files
+        || try p.count(std_assets::PrefixSection.Link) != n_files
+        || try p.count(std_assets::PrefixSection.Types)
+            != try p.count(std_assets::PrefixSection.Layouts)
+        || try p.count(std_assets::PrefixSection.Stubs) != signatures
+        || try p.count(std_assets::PrefixSection.Templates) != signatures
+    ) {
+        return RowError.Malformed
+    }
+    p.n_types = u32(try p.count(std_assets::PrefixSection.Types))
+    return p
+}
+
+// The prefix in `bytes`, stamped `stamp`, written from `std`'s files
+// `paths`, each relative to `std`'s directory (`testing/testing.kova`): its
+// `.kova` files number the prefix's files, and its `c.h` files place the
+// frame's header fingerprints. Refused as `open` refuses, or when the frame
+// isn't `std_assets::PrefixImage`'s.
+pub fn Prefix.read(bytes: own String, stamp: store::Key, paths: []String) Prefix!RowError {
+    return try Prefix.decode(image::Backing.of(own bytes), stamp, paths)
+}
+
+pub fn Prefix.decode(
+    bytes: own image::Backing,
+    stamp: store::Key,
+    paths: []String,
+) Prefix!RowError {
+    let image: ?std_assets::PrefixImage = std_assets::PrefixImage.decode(
+        own bytes,
+        stamp,
+        header_slots(paths),
+    )
+    if image == null {
+        return RowError.Malformed
+    }
+    return try Prefix.open(own image, StdFiles.of(paths))
+}
+
+// The header slots of `std`'s files `paths`, each relative to `std`'s
+// directory: one per module whose directory holds a `c.h`, in path order.
+pub fn header_slots(paths: []String) std_assets::HeaderSlots {
+    var sorted: List<String> = paths.clone()
+    sorted->sort()
+    return std_assets::HeaderSlots.of(sorted)
+}
+
+pub fn (p: Prefix).section(s: std_assets::PrefixSection) []u8 in p {
+    if p.image == null {
+        return []
+    }
+    return p.image.section(s)
+}
+
+// The files of `std` the prefix was written from.
+pub fn (p: Prefix).std_files() StdFiles in p {
+    return p.files
+}
+
+pub fn (p: Prefix).count(s: std_assets::PrefixSection) usize!RowError {
+    if p.live.len() != 0 {
+        let l: LivePrefix = p.live[0]
+        match s {
+            std_assets::PrefixSection.Scopes => return l.scopes.len()
+            std_assets::PrefixSection.Link => return l.link.len()
+            std_assets::PrefixSection.Signatures => return l.sigs.len()
+            std_assets::PrefixSection.Constants => return l.constants.rows.len()
+            std_assets::PrefixSection.Types => return l.types.len()
+            std_assets::PrefixSection.Stubs, std_assets::PrefixSection.Templates => {
+                return l.functions.len()
+            }
+            std_assets::PrefixSection.Layouts => return l.layouts.len()
+            std_assets::PrefixSection.ImportMembers => return l.imports.len()
+            std_assets::PrefixSection.TypeByName => return 1
+            _ => return RowError.Malformed
+        }
+    }
+    if s == std_assets::PrefixSection.Objects {
+        return try le(p.section(s), 0)
+    }
+    if p.image == null {
+        return RowError.Malformed
+    }
+    return p.verified[s.index()].count
+}
+
+// Row `i` of section `s`, past its check, which must name `key` when it isn't 0.
+pub fn (p: Prefix).row(s: std_assets::PrefixSection, i: usize, key: u64) []u8!RowError in p {
+    if p.image == null || s == std_assets::PrefixSection.Objects {
+        return RowError.Malformed
+    }
+    let checks: RowChecks = p.verified[s.index()]
+    let n: usize = checks.count
+    if i >= n {
+        return RowError.Malformed
+    }
+    // Opening checked the entire offset directory against this immutable image.
+    let data: []u8 = p.image.section(s)
+    let base: usize = 4 + 4 * n
+    let start: usize
+    if i != 0 {
+        start = usize(std_assets::asset_word(data, 4 * i))
+    } else {
+        start = base
+    }
+    let end: usize = usize(std_assets::asset_word(data, 4 * i + 4))
+    if start < base || end < start + 8 || end > data.len() {
+        return RowError.Malformed
+    }
+    let body: []u8 = data[(start + 8)..<end]
+    if key != 0 {
+        let verified: std::Mutex<List<u64>> = checks.keys
+        lock mut verified {
+            if verified[i] != key {
+                var c = In{ at: start, .. }
+                if try c->wide(data) != image::wyhash(key ^ u64(i), body) {
+                    return RowError.Malformed
+                }
+                verified[i] = key
+            }
+        }
+    }
+    return body
+}
+
+pub fn (p: Prefix).type_count() u32 {
+    return p.n_types
+}
+
+// Type row `i`, decoded from the image.
+pub fn (p: Prefix).type_row(i: u32) TypeRow!RowError {
+    if p.live.len() != 0 {
+        return p.live[0].types[usize(i)].clone()
+    }
+    let row: []u8 = try p.row(std_assets::PrefixSection.Types, usize(i), row_kind(TYPE_INFO))
+    return try decode_type_row(row, RefForm.Image)
+}
+
+// The row a key was interned at in the prefix: its bucket, decoded, compared in full.
+pub fn (p: Prefix).made(key: Made, hash: u64) ?u32!RowError {
+    if p.live.len() != 0 {
+        return p.live[0].made.get(key, hash)
+    }
+    let n: usize = try p.count(std_assets::PrefixSection.Made)
+    if n == 0 {
+        return null
+    }
+    let bucket: []u8 = try p.row(std_assets::PrefixSection.Made, usize(hash % u64(n)), MADE_BUCKET)
+    let objects: []u8 = p.section(std_assets::PrefixSection.Objects)
+    var c = In{ form: RefForm.Image, .. }
+    var found: ?u32 = null
+    for _ in 0..<try c->count(bucket) {
+        let k: Made = try c->made(bucket, objects, [])
+        let value: u32 = try c->word(bucket)
+        if value >= p.n_types {
+            return RowError.Malformed
+        }
+        if found == null && k == key {
+            found = value
+        }
+    }
+    if c.at != bucket.len() {
+        return RowError.Malformed
+    }
+    return found
+}
+
+// The value a closed name index gives `key`.
+pub fn (p: Prefix).name(s: std_assets::PrefixSection, key: []u8) ?u32!RowError {
+    if p.live.len() != 0 {
+        let l: LivePrefix = p.live[0]
+        let text = String.over(key)
+        match s {
+            std_assets::PrefixSection.TypeByName => return l.type_names.get(text)
+            std_assets::PrefixSection.ByName => return l.function_names.get(text)
+            std_assets::PrefixSection.FirstPaired => return l.methods.first_paired.package.get(text)
+            std_assets::PrefixSection.ConstantsIndex => return l.constants.by_name.package.get(text)
+            _ => return RowError.Malformed
+        }
+    }
+    let values: std_assets::PrefixSection
+    match s {
+        std_assets::PrefixSection.TypeByName => values = std_assets::PrefixSection.Types
+        std_assets::PrefixSection.ByName => values = std_assets::PrefixSection.Signatures
+        std_assets::PrefixSection.FirstPaired => values = std_assets::PrefixSection.Signatures
+        std_assets::PrefixSection.ConstantsIndex => values = std_assets::PrefixSection.Constants
+        _ => return RowError.Malformed
+    }
+    let n: usize = try p.count(s)
+    if n == 0 {
+        return null
+    }
+    let limit: usize = try p.count(values)
+    let bucket: []u8 = try p.row(s, usize(image::wyhash(0, key) % u64(n)), NAME_BUCKET)
+    var c = In{ form: RefForm.Image, .. }
+    var found: ?u32 = null
+    for _ in 0..<try c->count(bucket) {
+        let k: []u8 = try c->bytes(bucket)
+        let value: u32 = try c->word(bucket)
+        if usize(value) >= limit {
+            return RowError.Malformed
+        }
+        if found == null && k == key {
+            found = value
+        }
+    }
+    if c.at != bucket.len() {
+        return RowError.Malformed
+    }
+    return found
+}
+
+// The template function slot in the closed index, keyed by declaration ID.
+pub fn (p: Prefix).attached_slot(owner: u32, name: String) ?u32!RowError {
+    if p.live.len() != 0 {
+        let methods: MethodSlots = p.live[0].methods
+        let k: ?usize = methods.owners.get(owner)
+        if k == null {
+            return null
+        }
+        return methods.by_owner[k].names.get(name)
+    }
+    let section: std_assets::PrefixSection = std_assets::PrefixSection.Attached
+    let n: usize = try p.count(section)
+    if n == 0 {
+        return null
+    }
+    let hash: u64 = image::wyhash(u64(owner), name)
+    let bucket: []u8 = try p.row(section, usize(hash % u64(n)), ATTACHED_BUCKET)
+    var c = In{ .. }
+    var slot: ?u32 = null
+    for _ in 0..<try c->count(bucket) {
+        let declared: u32 = try c->word(bucket)
+        let short: []u8 = try c->bytes(bucket)
+        let candidate: u32 = try c->word(bucket)
+        if declared == owner && short == name.bytes() {
+            if slot != null {
+                return RowError.Malformed
+            }
+            slot = candidate
+        }
+    }
+    if c.at != bucket.len() {
+        return RowError.Malformed
+    }
+    return slot
+}
+
+fn (p: Prefix).signature_bytes(slot: u32) []u8!RowError in p {
+    return try p.row(std_assets::PrefixSection.Signatures, usize(slot), SIGNATURE_KEY)
+}
+
+// The parameter the result of installed function `slot` is a view into, as
+// its `in` names it; null when the result is not a view. The fields before
+// it are read in the order `installed_signature` reads them.
+pub fn (p: Prefix).view_formal(slot: u32) ?u32!RowError {
+    if p.live.len() != 0 {
+        return p.live[0].sigs[usize(slot)].callee.view
+    }
+    let row: []u8 = try p.signature_bytes(slot)
+    var c = In{ form: RefForm.Image, .. }
+    try c->bytes(row)  // name
+    try c->flag(row)  // public
+    try c->flag(row)  // exported
+    try c->bytes(row)  // short name
+    try c->flag(row)
+    try c->flag(row)
+    try c->maybe_word(row)  // owner
+    try c->maybe_text(row)
+    try c->flag(row)  // on a value
+    try c->flag(row)
+    try c->flag(row)
+    try c->source(row)
+    try c->word(row)  // name start
+    try c->word(row)  // line
+    try c->flag(row)  // in a test file
+    for _ in 0..<try c->count(row) {
+        try c->bytes(row)
+        try c->type(row)
+        try c->flag(row)
+        try c->flag(row)
+        try c->maybe_word(row)
+    }
+    if try c->flag(row) {
+        try c->type(row)
+    }
+    try c->maybe_word(row)  // result start
+    try c->flag(row)  // iterator
+    return try c->maybe_word(row)
+}
+
+pub struct AttachedHeader {
+    pub access: MemberAccess,
+    pub static_: bool,
+}
+
+pub struct SignatureOwner {
+    pub public: bool,
+    pub owner: ?u32,
+}
+
+// Check the owner before decoding parameters, constraints and results
+// when only a particular type's declarations can be relevant.
+pub fn (sig: mut In)->signature_head(row: []u8, name: ?String) SignatureOwner!RowError {
+    try sig->bytes(row)  // name
+    let public: bool = try sig->flag(row)
+    try sig->flag(row)  // exported
+    let short: []u8 = try sig->bytes(row)
+    if name != null && short != name.bytes() {
+        return RowError.Malformed
+    }
+    try sig->flag(row)  // is_main
+    if try sig->flag(row) {  // operator
+        try sig->byte(row)
+    }
+    return SignatureOwner{ public: public, owner: try sig->maybe_word(row) }
+}
+
+pub fn (p: Prefix).signature_owner(slot: u32) ?u32!RowError {
+    if p.live.len() != 0 {
+        return p.live[0].sigs[usize(slot)].callee.owner
+    }
+    var cursor = In{ form: RefForm.Image, .. }
+    let head: SignatureOwner = try cursor->signature_head(try p.signature_bytes(slot), null)
+    return head.owner
+}
+
+pub fn (p: Prefix).index_bytes() []u8!RowError in p {
+    return try p.row(
+        std_assets::PrefixSection.Indexes,
+        0,
+        row_kind("checker.std_prefix_rows.Indexes"),
+    )
+}

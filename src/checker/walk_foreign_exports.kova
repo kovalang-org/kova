@@ -1,18 +1,20 @@
 //! A named export passed to a native C prototype is a side-file symbol,
 //! not an indirect call through a module-owned export signature.
+
 import std
 import std::hex
 import kova_compiler::ast
 import kova_compiler::c_table
 import kova_compiler::checked
 import kova_compiler::diag
+import kova_compiler::tables
 
 fn (b: BodyInput).callback_handle(t: checked::Type) bool {
     let id: ?u32 = t.named_index()
     if id == null || !b.types.holds(id) {
         return false
     }
-    let row: TypeRow = b.types.row(id)
+    let row: tables::TypeRow = b.types.row(id)
     if (
         row.generic != null
         || row.param
@@ -23,7 +25,7 @@ fn (b: BodyInput).callback_handle(t: checked::Type) bool {
         return false
     }
     match row.src {
-        SourceRef.File => {
+        tables::SourceRef.File => {
             let i = usize(row.src.index)
             return i < b.units.len() && !b.units[i].src.in_std
         }
@@ -37,7 +39,7 @@ fn (b: BodyInput).exported_struct(t: checked::Type) bool {
     if id == null || !b.types.holds(id) {
         return false
     }
-    let row: TypeRow = b.types.row(id)
+    let row: tables::TypeRow = b.types.row(id)
     return row.exported && !b.types.row(id).is_enum() && row.generic == null && !row.param
 }
 
@@ -56,7 +58,7 @@ fn (b: BodyInput).qualified_callback(src: diag::Source, k: ast::ExprKind) ?u32 {
             ) {
                 return null
             }
-            let slot: ?u32!RowError = b.function_names.in_module(
+            let slot: ?u32!tables::RowError = b.function_names.in_module(
                 b.types.installed(),
                 b.modules,
                 m,
@@ -77,10 +79,10 @@ fn (b: BodyInput).adapter_slot(src: diag::Source, slot: u32, signature: u32) ?u3
     if slot < b.written.start || slot >= b.written.end || !b.loaded_declaration(slot).exported {
         return null
     }
-    let f: Callee = b.loaded_declaration(slot).callee
+    let f: tables::Callee = b.loaded_declaration(slot).callee
     if (
         !b.can_call(src, f)
-        || f.kind != SignatureKind.Declared
+        || f.kind != tables::SignatureKind.Declared
         || f.owner != null
         || f.iterator_
         || f.type_params.len() != 0
@@ -88,7 +90,7 @@ fn (b: BodyInput).adapter_slot(src: diag::Source, slot: u32, signature: u32) ?u3
     ) {
         return null
     }
-    let h: ForeignHeader = ForeignHeader.bound(b.c)
+    let h: tables::ForeignHeader = tables::ForeignHeader.bound(b.c)
     let sig: c_table::Signature = h.table.signature(signature)
     if (
         sig.variadic
@@ -164,12 +166,12 @@ fn (b: BodyInput).adapter_slot(src: diag::Source, slot: u32, signature: u32) ?u3
                                 8, 16, 32, 64 => {}
                                 _ => return null
                             }
-                            let rank: c_table::Rank = callback_abi_rank(
+                            let rank: c_table::Rank = tables::callback_abi_rank(
                                 n.bits,
                                 n.size,
                                 b.types.build_for.c_data_model(),
                             )
-                            if abi_rank(n.rank) != abi_rank(rank) {
+                            if tables::abi_rank(n.rank) != tables::abi_rank(rank) {
                                 return null
                             }
                         }
@@ -213,79 +215,13 @@ fn (b: BodyInput).adapter_slot(src: diag::Source, slot: u32, signature: u32) ?u3
     return null
 }
 
-// Keep the first equivalent row, not necessarily the same typedef or
-// declaration. A match never needs the expanded symbol spelling.
-fn (h: ForeignHeader).prior_callback(records: Map<u32, ForeignLayout>, signature: u32) ?u32 {
-    for entry in records.entries() {
-        let prior: ?u32 = entry.value.signature
-        if prior == null || entry.value.header != h.number {
-            continue
-        }
-        if h.table.same_signature(prior, signature) {
-            return entry.key
-        }
-    }
-    return null
-}
-
-fn (types: TypeStore).native_record(h: ForeignHeader, signature: u32) ?u32 {
-    let known: ?u32 = h.prior_callback(types.records, signature)
-    if known != null {
-        return known
-    }
-    for job in types.jobs {
-        let id: ?u32 = h.prior_callback(job.records, signature)
-        if id != null {
-            return id
-        }
-    }
-    return null
-}
-
 fn (b: mut BodyInput)->native_pointee(src: diag::Source, signature: u32) checked::Type {
-    return b.types->function_record(ForeignHeader.bound(b.c), b.source_ref, src.in_std, signature)
-}
-
-fn (types: mut TypeStore)->function_record(
-    h: ForeignHeader,
-    src: SourceRef,
-    standard: bool,
-    signature: u32,
-) checked::Type {
-    if types.jobs.len() == 0 {
-        return checked::ERR
-    }
-    let known: ?u32 = types.native_record(h, signature)
-    if known != null {
-        return checked::Type.of_named(known)
-    }
-    let shown: String = h.shown_name(signature)
-    let layout = ForeignLayout{
-        header: h.number,
-        spelling: h.text(h.table.signature(signature).spelling),
-        record: null,
-        pointer_shown: shown.clone(),
-        signature: signature,
-        unbuilt: "`${shown}` is a pointer to a C function, which no value of the program is, and reading through one is",
-        ..
-    }
-    let id: u32 = types.len()
-    let row = TypeRow{
-        name: own shown,
-        src: src,
-        public: true,
-        c_record: ObjectRef{ id: id },
-        identity_header: h.logical_header(),
-        settled: true,
-        ..
-    }
-    let t: checked::Type = types->append_type(own row, standard)
-    if t == checked::ERR {
-        return t
-    }
-    let last: usize = types.jobs.len() - 1
-    types.jobs[last].records->put(id, own layout)
-    return t
+    return b.types->function_record(
+        tables::ForeignHeader.bound(b.c),
+        b.source_ref,
+        src.in_std,
+        signature,
+    )
 }
 
 fn (b: mut BodyInput)->callback_symbol(
@@ -294,12 +230,12 @@ fn (b: mut BodyInput)->callback_symbol(
     slot: u32,
     signature: u32,
 ) ?String {
-    let h: ForeignHeader = ForeignHeader.bound(b.c)
+    let h: tables::ForeignHeader = tables::ForeignHeader.bound(b.c)
     let number: u32 = h.number
     let spelling: c_table::Span = h.table.signature(signature).spelling
-    let count: u32 = b.types.c_count(number, HeaderList.Callbacks)
+    let count: u32 = b.types.c_count(number, tables::HeaderList.Callbacks)
     for i in 0..<count {
-        let item: HeaderItem = b.types.c_entry(number, HeaderList.Callbacks, i)
+        let item: tables::HeaderItem = b.types.c_entry(number, tables::HeaderList.Callbacks, i)
         if (
             item.callback != null
             && item.callback.func == slot
@@ -312,19 +248,19 @@ fn (b: mut BodyInput)->callback_symbol(
     if !h.write_foreign_function(mut key, signature) {
         return null
     }
-    let header: IdentityHeader = h.logical_header()
-    let identity = "*Q${identity_part(header.package)}${identity_part(header.name)}${key}"
+    let header: tables::IdentityHeader = h.logical_header()
+    let identity = "*Q${tables::identity_part(header.package)}${tables::identity_part(header.name)}${key}"
     let symbol: String = c_table::SymbolRole.CallbackSide.internal_symbol([
         h.prefix,
         c_module(module),
         name,
         hex::encode(identity),
     ])
-    let callback = RulesCallback{ func: slot, symbol: symbol.clone() }
+    let callback = tables::RulesCallback{ func: slot, symbol: symbol.clone() }
     b.types->add_c_item(
         number,
-        HeaderList.Callbacks,
-        HeaderItem{ id: signature, callback: own callback, .. },
+        tables::HeaderList.Callbacks,
+        tables::HeaderItem{ id: signature, callback: own callback, .. },
     )
     return symbol
 }
@@ -340,12 +276,12 @@ fn (s: mut Walk)->native_argument(
     let slot: ?u32 = b.adapter_slot(src, named, signature)
     // Check the formal above, but name the adapter by the interned
     // pointee. Equivalent C declarations can have different table slots.
-    let layout: ?ForeignLayout = b.types.c_function(pointer)
+    let layout: ?tables::ForeignLayout = b.types.c_function(pointer)
     if slot == null || layout == null || layout.signature == null {
         return null
     }
     // A prototype stores the symbol, not the slot used for package reachability.
-    let f: Callee = b.loaded_declaration(slot).callee
+    let f: tables::Callee = b.loaded_declaration(slot).callee
     let file: ?u32 = f.access.src.declaration_unit()
     if file == null || usize(file) >= b.units.len() {
         return null
@@ -420,7 +356,7 @@ fn (s: Walk).context_taken(
         if slot == null {
             continue
         }
-        let sig: SignatureRow!RowError = b.sig_at(slot)
+        let sig: tables::SignatureRow!tables::RowError = b.sig_at(slot)
         if sig.error != null {
             return WalkContext.Unknown
         }

@@ -1,10 +1,12 @@
 //! Which locals hold a sender of the channel a receive waits on. Found from
 //! the checked values the locals were bound to, only when such a receive
 //! can't be proven to end, so that a valid body pays nothing.
+
+import std
 import kova_compiler::ast
 import kova_compiler::checked
 import kova_compiler::diag
-import std
+import kova_compiler::tables
 
 // The local's place `at` holds an end that was made as `origin`, or a clone
 // of it. With `collection`, one of the items of `at` does.
@@ -114,7 +116,7 @@ fn (s: mut Walk)->end_place(b: BodyInput, v: checked::ExprId) u32 {
                 if part.variant != null || id == null || !b.types.holds(id) {
                     return 0
                 }
-                let field: Field = b.types.fields(id)[usize(part.field)]
+                let field: tables::Field = b.types.fields(id)[usize(part.field)]
                 path = s->member_path(b, t, field, path)
                 t = field.type
             }
@@ -219,7 +221,7 @@ fn (s: mut Walk)->value_ends(
             let arg: checked::ExprKind = s.out.expr(s.out.item_run(k.call.args)[0]).kind
             match arg {
                 checked::ExprKind.OwnItems => {
-                    let sig: SignatureRow!RowError = b.sig_at(k.call.func)
+                    let sig: tables::SignatureRow!tables::RowError = b.sig_at(k.call.func)
                     if (
                         sig.error == null
                         && sig.callee.short == "from"
@@ -1138,19 +1140,19 @@ fn (s: Walk).pass_gains(
         }
         let written: bool = l.changed && !s.changed_before[holder.first + slot - 1].changed
         var seen = Set<u32>.new()
-        let holds: Has = b.types.may_hold(l.type, sender, l.changed, mut seen)
-        if holds == Has.No && (written || !l.changed) {
+        let holds: tables::Has = b.types.may_hold(l.type, sender, l.changed, mut seen)
+        if holds == tables::Has.No && (written || !l.changed) {
             continue
         }
-        if holds == Has.No {
+        if holds == tables::Has.No {
             var again = Set<u32>.new()
-            if b.types.may_hold(l.type, sender, false, mut again) == Has.No {
+            if b.types.may_hold(l.type, sender, false, mut again) == tables::Has.No {
                 continue
             }
             return false
         }
         if (
-            holds == Has.Unknown
+            holds == tables::Has.Unknown
             || (l.changed && !written && !kept)
             || (use == WalkPassUse.Cleared && !kept)
             || !l.state.live
@@ -1223,7 +1225,7 @@ fn (s: mut Walk)->all_empty(
     if t.is_optional() || id == null || !b.types.holds(id) {
         return false
     }
-    let row: TypeRow = b.types.row(id)
+    let row: tables::TypeRow = b.types.row(id)
     if row.src.in_std() || row.array != null || row.iface != null || b.types.lists(id) != 1 {
         return false
     }
@@ -1243,29 +1245,8 @@ fn (b: BodyInput).can_contain(t: checked::Type, sender: checked::Type) bool {
     var direct = Set<u32>.new()
     var sent = Set<u32>.new()
     return (
-        b.types.may_hold(t, sender, true, mut direct) != Has.No
-        || b.types.may_hold(t, sender, false, mut sent) != Has.No
-    )
-}
-
-// Whether something can be put in a value of `t` without a write of the place
-// that holds it: in what is sent on a channel, or lies behind a lock.
-fn (types: TypeStore).shares(t: checked::Type, sender: checked::Type) bool {
-    var sent = Set<u32>.new()
-    if types.may_hold(t, sender, false, mut sent) != Has.No {
-        return true
-    }
-    let id: ?u32 = t.base().named_index()
-    if id == null || !types.holds(id) {
-        return id != null
-    }
-    let row: TypeRow = types.row(id)
-    // Of the standard library, a list and the ends of a channel are known.
-    return (
-        row.src.in_std()
-        && t.base() != sender.base()
-        && !types.default_list(t.base())
-        && !(types.holds(row.decl(id)) && types.row(row.decl(id)).name == "std::Channel")
+        b.types.may_hold(t, sender, true, mut direct) != tables::Has.No
+        || b.types.may_hold(t, sender, false, mut sent) != tables::Has.No
     )
 }
 
@@ -1403,8 +1384,8 @@ fn (s: Walk).may_escape(
         var sent = Set<u32>.new()
         if (
             b.types.holds_address(t, mut met)
-            || b.types.may_hold(t, sender, true, mut direct) != Has.No
-            || b.types.may_hold(t, sender, false, mut sent) != Has.No
+            || b.types.may_hold(t, sender, true, mut direct) != tables::Has.No
+            || b.types.may_hold(t, sender, false, mut sent) != tables::Has.No
         ) {
             return true
         }
@@ -1464,111 +1445,4 @@ fn pass_use(src: diag::Source, a: ast::Arena, body: ast::Block, name: String) Wa
         }
     }
     return found
-}
-
-// Whether a value of `t` may hold a sender of the type `h`. Without
-// `direct`, only one sent on a channel that `t` holds counts.
-fn (types: TypeStore).may_hold(
-    t: checked::Type,
-    h: checked::Type,
-    direct: bool,
-    seen: mut Set<u32>,
-) Has {
-    let base: checked::Type = t.base()
-    if base == checked::ERR {
-        return Has.Unknown
-    }
-    if base.is_union() {
-        let value: Has = types.may_hold(base.union_value(), h, direct, mut seen)
-        return value.either(types.may_hold(base.union_error(), h, direct, mut seen))
-    }
-    if direct && base == h.base() {
-        return Has.Yes
-    }
-    let id: ?u32 = base.named_index()
-    if id == null || seen.contains(id) {
-        return Has.No
-    }
-    seen->add(id)
-    if !types.holds(id) {
-        return Has.Unknown
-    }
-    let row: TypeRow = types.row(id)
-    let decl: u32 = row.decl(id)
-    if row.iface != null || !types.holds(decl) {
-        return Has.Unknown
-    }
-    let name: String = types.row(decl).name
-    if name == SLICE_DECL {
-        return Has.No
-    }
-    let channel: bool = (
-        row.src.in_std()
-        && (name == "std::Channel" || name == "std::Sender" || name == "std::Receiver")
-    )
-    var all: Has = Has.No
-    for arg in row.args {
-        if !direct && channel {
-            var carried = Set<u32>.new()
-            all = all.either(types.may_hold(arg, h, true, mut carried))
-        }
-        all = all.either(types.may_hold(arg, h, direct, mut seen))
-    }
-    for k in 0..<types.lists(id) {
-        for f in types.list(id, k) {
-            all = all.either(types.may_hold(f.type, h, direct, mut seen))
-        }
-    }
-    return all
-}
-
-// Whether a value of `t` holds a pointer or a function: what either can reach
-// has no name here.
-fn (types: TypeStore).holds_address(t: checked::Type, seen: mut Set<u32>) bool {
-    let base: checked::Type = t.base()
-    if base.is_union() {
-        return (
-            types.holds_address(base.union_value(), mut seen)
-            || types.holds_address(base.union_error(), mut seen)
-        )
-    }
-    let id: ?u32 = base.named_index()
-    if id == null || seen.contains(id) {
-        return false
-    }
-    seen->add(id)
-    if !types.holds(id) {
-        return true
-    }
-    let row: TypeRow = types.row(id)
-    if row.pointer || row.func != null {
-        return true
-    }
-    for arg in row.args {
-        if types.holds_address(arg, mut seen) {
-            return true
-        }
-    }
-    // What a type of the standard library keeps by address is in its arguments.
-    if row.src.in_std() {
-        return false
-    }
-    for k in 0..<types.lists(id) {
-        for f in types.list(id, k) {
-            if types.holds_address(f.type, mut seen) {
-                return true
-            }
-        }
-    }
-    return false
-}
-
-fn (x: Has).either(y: Has) Has {
-    if x == Has.Yes || y == Has.Yes {
-        return Has.Yes
-    }
-    if x == Has.Unknown || y == Has.Unknown {
-        return Has.Unknown
-    }
-    return Has.No
 }

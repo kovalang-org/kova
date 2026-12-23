@@ -2,6 +2,7 @@ import std::mem
 import kova_compiler::ast
 import kova_compiler::checked
 import kova_compiler::diag
+import kova_compiler::tables
 
 struct RulesFixFlag {
     index: usize,
@@ -43,18 +44,18 @@ struct RulesDefaultState {
     // The package slot whose source, tree and scope are in the active `Rules`.
     active: ?usize = null,
     // Scoped to the declaration call, including nested literal checks.
-    checking: List<RulesDefaultKey> = List<RulesDefaultKey>.new(),
+    checking: List<tables::RulesDefaultKey> = List<tables::RulesDefaultKey>.new(),
     values: List<RulesDefaultValue> = List<RulesDefaultValue>.new(),
-    uses: List<RulesDefaultUse> = List<RulesDefaultUse>.new(),
+    uses: List<tables::RulesDefaultUse> = List<tables::RulesDefaultUse>.new(),
     specialize: RulesColumn<RulesDefaultSpecialize> = RulesColumn<RulesDefaultSpecialize>{ .. },
 }
 
 struct RulesDefaultSpecialize {
-    key: RulesDefaultKey,
+    key: tables::RulesDefaultKey,
     value: bool,
 }
 
-fn (state: RulesDefaultState).specialize_index(key: RulesDefaultKey) ?u32 {
+fn (state: RulesDefaultState).specialize_index(key: tables::RulesDefaultKey) ?u32 {
     for i, row in state.specialize.rows {
         if row.key == key {
             return u32(i)
@@ -64,13 +65,13 @@ fn (state: RulesDefaultState).specialize_index(key: RulesDefaultKey) ?u32 {
 }
 
 // Read the field default’s specialization bit by declaration key.
-fn (c: Rules).default_specialize(key: RulesDefaultKey) bool {
+fn (c: Rules).default_specialize(key: tables::RulesDefaultKey) bool {
     let slot: ?u32 = c.rows.defaults.specialize_index(key)
     // The declaration's flag starts false, until its defining check sets it.
     return slot != null && c.rows.defaults.specialize.rows[usize(slot)].value
 }
 
-fn (c: mut Rules)->set_default_specialize(key: RulesDefaultKey, value: bool) {
+fn (c: mut Rules)->set_default_specialize(key: tables::RulesDefaultKey, value: bool) {
     let slot: ?u32 = c.rows.defaults.specialize_index(key)
     let row = RulesDefaultSpecialize{ key: key, value: value }
     if slot != null {
@@ -82,8 +83,8 @@ fn (c: mut Rules)->set_default_specialize(key: RulesDefaultKey, value: bool) {
 }
 
 struct RulesTypeSpelling {
-    site: RulesTypeSite,
-    spelling: checked::Id<RulesAliasSpelling>,
+    site: tables::RulesTypeSite,
+    spelling: checked::Id<tables::RulesAliasSpelling>,
 }
 
 pub fn (c: Rules).constant_template(slot: u32) ?checked::ExprId {
@@ -101,15 +102,17 @@ pub fn (c: mut Rules)->cache_constant_template(slot: u32, root: checked::ExprId)
 
 // Append an immutable alias spelling and return its body-local ID.
 pub fn (c: mut Rules)->add_alias_spelling(
-    spelling: own RulesAliasSpelling,
-) checked::Id<RulesAliasSpelling> {
-    let key = checked::Id<RulesAliasSpelling>{ index: u32(c.rows.alias_spellings.len()) }
+    spelling: own tables::RulesAliasSpelling,
+) checked::Id<tables::RulesAliasSpelling> {
+    let key = checked::Id<tables::RulesAliasSpelling>{ index: u32(c.rows.alias_spellings.len()) }
     c.rows.alias_spellings->push(own spelling)
     return key
 }
 
 // Read the immutable alias spelling at its body-local ID.
-pub fn (c: Rules).alias_spelling_row(key: checked::Id<RulesAliasSpelling>) RulesAliasSpelling in c {
+pub fn (c: Rules).alias_spelling_row(
+    key: checked::Id<tables::RulesAliasSpelling>,
+) tables::RulesAliasSpelling in c {
     return c.rows.alias_spellings[usize(key.index)]
 }
 
@@ -117,13 +120,15 @@ pub fn (c: Rules).alias_spelling_row(key: checked::Id<RulesAliasSpelling>) Rules
 pub fn (c: Rules).has_body_type_spellings() bool {
     return (
         c.rows.type_spellings.len() != 0
-        || (c.input.types.inferring && c.rows.inferred_spellings.len() != 0)
+        || (c.input.types.is_inferring() && c.rows.inferred_spellings.len() != 0)
     )
 }
 
 // Read the most recent spelling ID for a source and offset.
-pub fn (c: Rules).body_type_spelling(site: RulesTypeSite) ?checked::Id<RulesAliasSpelling> {
-    if c.input.types.inferring {
+pub fn (c: Rules).body_type_spelling(
+    site: tables::RulesTypeSite,
+) ?checked::Id<tables::RulesAliasSpelling> {
+    if c.input.types.is_inferring() {
         for row in c.rows.inferred_spellings.reversed() {
             if row.site == site {
                 return row.spelling
@@ -139,13 +144,13 @@ pub fn (c: Rules).body_type_spelling(site: RulesTypeSite) ?checked::Id<RulesAlia
 }
 
 pub fn (c: mut Rules)->set_body_type_spelling(
-    site: RulesTypeSite,
-    spelling: checked::Id<RulesAliasSpelling>,
+    site: tables::RulesTypeSite,
+    spelling: checked::Id<tables::RulesAliasSpelling>,
 ) {
     let row = RulesTypeSpelling{ site: site, spelling: spelling }
     // Only a repair collects annotations on the errors walk. Otherwise a
     // proposed annotation is visible to later inference, not diagnostics.
-    if c.input.types.inferring && !c.input.types.rechecked {
+    if c.input.types.keeps_inferred_apart() {
         c.rows.inferred_spellings->push(row)
     } else {
         c.rows.type_spellings->push(row)
@@ -153,7 +158,9 @@ pub fn (c: mut Rules)->set_body_type_spelling(
 }
 
 // Read the latest spelling ID for a checked constant occurrence.
-pub fn (c: Rules).constant_spelling(read: checked::ExprId) ?checked::Id<RulesAliasSpelling> {
+pub fn (c: Rules).constant_spelling(
+    read: checked::ExprId,
+) ?checked::Id<tables::RulesAliasSpelling> {
     for row in c.rows.constant_spellings.reversed() {
         if row.key == read.index {
             return row.value
@@ -164,10 +171,10 @@ pub fn (c: Rules).constant_spelling(read: checked::ExprId) ?checked::Id<RulesAli
 
 pub fn (c: mut Rules)->set_constant_spelling(
     read: checked::ExprId,
-    spelling: checked::Id<RulesAliasSpelling>,
+    spelling: checked::Id<tables::RulesAliasSpelling>,
 ) {
     c.rows.constant_spellings->push(
-        RulesEntry<checked::Id<RulesAliasSpelling>>{ key: read.index, value: spelling },
+        RulesEntry<checked::Id<tables::RulesAliasSpelling>>{ key: read.index, value: spelling },
     )
 }
 
@@ -215,9 +222,9 @@ struct RulesRows {
     drain_uses: List<RulesDrainUses> = List<RulesDrainUses>.new(),
     drain_tracked: List<bool> = List<bool>.new(),
     calls: List<u32> = List<u32>.new(),
-    default_calls: List<DefaultCall> = List<DefaultCall>.new(),
+    default_calls: List<tables::DefaultCall> = List<tables::DefaultCall>.new(),
     enclosing: List<RulesOuter> = List<RulesOuter>.new(),
-    function_signatures: List<Callee> = List<Callee>.new(),
+    function_signatures: List<tables::Callee> = List<tables::Callee>.new(),
     function_values: List<u32> = List<u32>.new(),
     generic_uses: List<RulesGenericUse> = List<RulesGenericUse>.new(),
     types: List<u32> = List<u32>.new(),
@@ -226,10 +233,10 @@ struct RulesRows {
     consts: List<u32> = List<u32>.new(),
     constant_templates: Map<u32, checked::ExprId> = Map<u32, checked::ExprId>.new(),
     cached_constants: List<u32> = List<u32>.new(),
-    alias_spellings: List<RulesAliasSpelling> = List<RulesAliasSpelling>.new(),
+    alias_spellings: List<tables::RulesAliasSpelling> = List<tables::RulesAliasSpelling>.new(),
     type_spellings: List<RulesTypeSpelling> = List<RulesTypeSpelling>.new(),
     inferred_spellings: List<RulesTypeSpelling> = List<RulesTypeSpelling>.new(),
-    constant_spellings: List<RulesEntry<checked::Id<RulesAliasSpelling>>> = List<RulesEntry<checked::Id<RulesAliasSpelling>>>.new(),
+    constant_spellings: List<RulesEntry<checked::Id<tables::RulesAliasSpelling>>> = List<RulesEntry<checked::Id<tables::RulesAliasSpelling>>>.new(),
     defaults: RulesDefaultState = RulesDefaultState{ .. },
     locks: List<RulesLock> = List<RulesLock>.new(),
     compute_uses: List<ast::ExprRef> = List<ast::ExprRef>.new(),
@@ -273,48 +280,4 @@ struct RulesRows {
     read_views: List<u32> = List<u32>.new(),
     writable_items: List<u32> = List<u32>.new(),
     contracts: List<RulesEntry<CallFlow>> = List<RulesEntry<CallFlow>>.new(),
-}
-
-// Update the declaration bit in place or append a first use in header order.
-fn (u: mut UsedNames)->put_name(name: String, declares: bool) {
-    let at: ?u32 = u.by_name.get(name)
-    if at != null {
-        u.names[usize(at)].declares = declares
-        return
-    }
-    u.by_name->put(name.clone(), u32(u.names.len()))
-    u.names->push(UsedName{ name: name.clone(), declares: declares })
-}
-
-// C layout and type row belong to the same type job.
-fn (s: mut TypeStore)->put_layout(i: u32, data: own ForeignLayout) {
-    let job: ?usize = s.book_job()
-    if job != null {
-        s.jobs[job].records->put(i, own data)
-    } else {
-        s.records->put(i, own data)
-    }
-}
-
-// Finish a new reservation in the layer that just appended it.
-fn (s: mut TypeStore)->record_fields_at(i: u32, fields: own List<Field>) {
-    let k: usize = usize(i - s.frozen_len())
-    s.rows[k].fields = own fields
-    s.rows[k].settled = true
-}
-
-// A row appended in this job disappears with the suffix on abort.
-fn (job: mut Job)->remember(e: own Edited) {
-    if e.at < job.start && !job.edits.contains(e.at) {
-        job.edits->add(e.at)
-        job.edited->push(own e)
-    }
-}
-
-fn (s: mut TypeStore)->replace_type_row(i: u32, row: own TypeRow) {
-    let at: usize = usize(i - s.frozen_len())
-    let old: TypeRow = mem::replace(mut s.rows[at], own row)
-    if s.jobs.len() != 0 {
-        s.jobs[s.jobs.len() - 1]->remember(Edited{ at: i, row: own old })
-    }
 }

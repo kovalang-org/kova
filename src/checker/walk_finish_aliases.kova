@@ -1,8 +1,10 @@
 //! A type alias survives a primitive operator only when all operands name
 //! the same alias. Track just the inferred initializer, not every expression.
+
 import kova_compiler::ast
 import kova_compiler::checked
 import kova_compiler::diag
+import kova_compiler::tables
 
 enum WalkAlias {
     Named {
@@ -12,7 +14,7 @@ enum WalkAlias {
         spelling: diag::Spelling,
     },
     Declared {
-        site: RulesTypeSite,
+        site: tables::RulesTypeSite,
     },
     Unknown,
 }
@@ -84,7 +86,7 @@ fn (r: WalkAliases).local_alias(b: BodyInput, src: diag::Source, local: u32) ?Wa
     if leaf.contains("<") || leaf.contains("!") || leaf.contains("(") {
         return WalkAlias.Unknown
     }
-    let alias: ?u32!BodyError = b.written_alias(src, leaf)
+    let alias: ?u32!tables::BodyError = b.written_alias(src, leaf)
     if alias.error != null {
         return WalkAlias.Unknown
     }
@@ -105,7 +107,7 @@ fn (r: mut WalkAliases)->static_alias(
     a: ast::Arena,
     e: ast::ExprRef,
     value: u32,
-    f: Callee,
+    f: tables::Callee,
     result: checked::Type,
 ) {
     let kind: ast::ExprKind = a.expr(e).kind
@@ -114,7 +116,10 @@ fn (r: mut WalkAliases)->static_alias(
             let object: ast::ExprKind = a.expr(kind.object).kind
             match object {
                 ast::ExprKind.Name => {
-                    let alias: ?u32!BodyError = b.written_alias(src, src.spelling(object.text))
+                    let alias: ?u32!tables::BodyError = b.written_alias(
+                        src,
+                        src.spelling(object.text),
+                    )
                     if alias.error != null {
                         r.values->put(value, WalkAlias.Unknown)
                         return
@@ -134,14 +139,19 @@ fn (r: mut WalkAliases)->static_alias(
     }
 }
 
-fn (r: mut WalkAliases)->declared_alias(b: BodyInput, value: u32, src: SourceRef, at: ?u32) {
+fn (r: mut WalkAliases)->declared_alias(
+    b: BodyInput,
+    value: u32,
+    src: tables::SourceRef,
+    at: ?u32,
+) {
     if at == null {
         return
     }
     match src {
-        SourceRef.File => {
-            let site = RulesTypeSite{ src: src, start: at }
-            let spelling: ?RulesAliasSpelling = b.types.type_spellings.get(site)
+        tables::SourceRef.File => {
+            let site = tables::RulesTypeSite{ src: src, start: at }
+            let spelling: ?tables::RulesAliasSpelling = b.types.declaration_spelling(site)
             if spelling != null {
                 if spelling.declaration != null {
                     r.values->put(value, WalkAlias.Named{ id: spelling.declaration })
@@ -161,37 +171,11 @@ fn (r: mut WalkAliases)->declared_alias(b: BodyInput, value: u32, src: SourceRef
     }
 }
 
-// A prefix return spelling wins over the operands. Probe without warming
-// the installed indexes on a speculative job; unknown is not absence.
-fn (types: TypeStore).plain_return(src: SourceRef, at: ?u32) bool {
-    if at == null {
-        return true
-    }
-    match src {
-        SourceRef.Std => {
-            let key: u64 = (u64(src.index) << 32) | u64(at)
-            let prefix: ?Prefix = types.installed()
-            if prefix == null {
-                return !types.source_indexes.type_spellings.contains(key)
-            }
-            if types.prefix_indexes.len() != 0 {
-                return !types.prefix_indexes[0].type_spellings.contains(key)
-            }
-            if prefix.live.len() != 0 {
-                return !prefix.live[0].indexes.type_spellings.contains(key)
-            }
-            let indexes: RulesTypeIndexes!RowError = prefix.type_indexes()
-            return indexes.error == null && !indexes.type_spellings.contains(key)
-        }
-        _ => return false
-    }
-}
-
 fn (r: mut WalkAliases)->operator_alias(
     b: BodyInput,
     out: checked::Bodies,
     value: checked::ExprId,
-    f: Callee,
+    f: tables::Callee,
     args: checked::ExprRun,
     result: checked::Type,
 ) {
@@ -257,7 +241,7 @@ fn (r: mut WalkAliases)->record(
         checked::ExprKind.Field => {
             let parent: ?u32 = out.expr(k.object).type.base().named_index()
             if parent != null && b.types.holds(parent) && k.arm == null {
-                let row: TypeRow = b.types.row(parent)
+                let row: tables::TypeRow = b.types.row(parent)
                 r->declared_alias(
                     b,
                     id.index,

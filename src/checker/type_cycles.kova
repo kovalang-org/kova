@@ -6,6 +6,7 @@
 import std
 import kova_compiler::checked
 import kova_compiler::diag
+import kova_compiler::tables
 
 // A field of row `s`: list 0 holds a struct's fields, list `k` the fields of
 // an enum's variant `k - 1`.
@@ -26,17 +27,17 @@ struct CycleWalk {
     path: List<CycleEdge> = List<CycleEdge>.new(),
     first: u32,
     // A cycle this check cannot name as the reader's file writes it.
-    gap: ?CheckGap = null,
+    gap: ?tables::CheckGap = null,
 }
 
 const FINITE_EXPORT_FIX: String = "keep the `export struct` finite, with numbers, `bool` or other finite `export struct`s; if C needs the recursive value, keep it in a separate Kova type and name that type directly in `export fn` signatures: C sees an opaque pointer"
 
 fn report_cycles(
-    units: []Unit,
+    units: []tables::Unit,
     first: u32,
-    types: mut TypeStore,
+    types: mut tables::TypeStore,
     diags: mut diag::DiagnosticList,
-) ?CheckGap {
+) ?tables::CheckGap {
     var w = CycleWalk{ turns: List<CycleTurn>.new(), first: first, .. }
     for i in 0..<types.len() {
         if i < first {
@@ -58,8 +59,8 @@ fn report_cycles(
 
 fn (w: mut CycleWalk)->visit(
     s: u32,
-    units: []Unit,
-    types: mut TypeStore,
+    units: []tables::Unit,
+    types: mut tables::TypeStore,
     diags: mut diag::DiagnosticList,
 ) {
     w.turns[usize(s)] = CycleTurn.Open
@@ -86,14 +87,7 @@ fn (w: mut CycleWalk)->visit(
     w.turns[usize(s)] = CycleTurn.Done
 }
 
-fn (f: Field).held_in_place() ?u32 {
-    if f.is_indirect {
-        return null
-    }
-    return f.type.base().named_index()
-}
-
-fn (e: CycleEdge).of(types: TypeStore) Field {
+fn (e: CycleEdge).of(types: tables::TypeStore) tables::Field {
     return types.list(e.s, e.list)[e.field].clone()
 }
 
@@ -107,8 +101,8 @@ fn (e: CycleEdge).variant() ?usize {
 // Reports the cycle that ends at the last edge of the path and starts at `t`.
 fn (w: mut CycleWalk)->cycle(
     t: u32,
-    units: []Unit,
-    types: mut TypeStore,
+    units: []tables::Unit,
+    types: mut tables::TypeStore,
     diags: mut diag::DiagnosticList,
 ) {
     var start: usize = w.path.len() - 1
@@ -117,11 +111,11 @@ fn (w: mut CycleWalk)->cycle(
     }
     let edges: List<CycleEdge> = List<CycleEdge>.from(w.path[start..])
     // The error is reported in the file of the first type of the cycle.
-    let head: TypeRow = types.row(edges[0].s)
-    let origin: SourceRef = head.src
+    let head: tables::TypeRow = types.row(edges[0].s)
+    let origin: tables::SourceRef = head.src
     let reader: diag::Source
     match origin {
-        SourceRef.File => reader = units[usize(origin.index)].src
+        tables::SourceRef.File => reader = units[usize(origin.index)].src
         _ => {
             w.gap = recursion_gap(units, w.first, types)
             return
@@ -129,11 +123,11 @@ fn (w: mut CycleWalk)->cycle(
     }
     var how = ""
     for k, e in edges {
-        let row: TypeRow = types.row(e.s)
-        let from: SourceRef = row.src
+        let row: tables::TypeRow = types.row(e.s)
+        let from: tables::SourceRef = row.src
         match from {
-            SourceRef.File => {
-                if !same_module(reader, units[usize(from.index)].src) {
+            tables::SourceRef.File => {
+                if !tables::same_module(reader, units[usize(from.index)].src) {
                     w.gap = recursion_gap(units, w.first, types)
                     return
                 }
@@ -146,7 +140,7 @@ fn (w: mut CycleWalk)->cycle(
             w.gap = recursion_gap(units, w.first, types)
             return
         }
-        let f: Field = e.of(types)
+        let f: tables::Field = e.of(types)
         let sep: String
         if k == 0 {
             sep = ""
@@ -155,7 +149,7 @@ fn (w: mut CycleWalk)->cycle(
         } else {
             sep = ", "
         }
-        let held: String = field_type_name(f.type, reader, units, types)
+        let held: String = tables::field_type_name(f.type, reader, units, types)
         if row.array != null {
             how->append("${sep}`${owner}` holds `${held}`s in place")
         } else {
@@ -174,16 +168,7 @@ fn (w: mut CycleWalk)->cycle(
     // The field that closes the cycle has had its error, and has no type from
     // here on, so a walk of the fields ends.
     let last: CycleEdge = edges[edges.len() - 1]
-    var row: TypeRow = types.row(last.s).clone()
-    let variants: ?List<Variant> = types.variants(last.s)
-    if variants == null || last.list == 0 {
-        row.fields[last.field].type = checked::ERR
-    } else {
-        var vs: List<Variant> = variants.clone()
-        vs[last.list - 1].fields[last.field].type = checked::ERR
-        row.variants = own vs
-    }
-    types->edit(last.s, own row)
+    types->give_type(last.s, last.list, last.field, checked::ERR)
 }
 
 enum CycleRepair implements std::Equality {
@@ -214,8 +199,8 @@ fn cycle_fix(
     edges: []CycleEdge,
     reader: diag::Source,
     at: u32,
-    units: []Unit,
-    types: TypeStore,
+    units: []tables::Unit,
+    types: tables::TypeStore,
 ) ?String {
     for e in edges {
         // C reads an export struct by value. Breaking a cycle at another edge
@@ -230,9 +215,9 @@ fn cycle_fix(
     for e in edges {
         // Only written fields can change. Inspect the declaration, not an
         // instance whose field type might stand for a parameter.
-        let owner: TypeRow = types.row(e.s)
+        let owner: tables::TypeRow = types.row(e.s)
         let decl = CycleEdge{ s: owner.generic ?? e.s, list: e.list, field: e.field }
-        let declared: TypeRow = types.row(decl.s)
+        let declared: tables::TypeRow = types.row(decl.s)
         if declared.array != null || declared.c_record != null {
             continue
         }
@@ -241,7 +226,7 @@ fn cycle_fix(
         if i == null {
             continue
         }
-        let held: TypeRow = types.row(i)
+        let held: tables::TypeRow = types.row(i)
         if held.c_record != null {
             return null
         }
@@ -274,18 +259,25 @@ fn cycle_fix(
     if best == null {
         return "change a field on the cycle to hold its values elsewhere, for example in a `List`"
     }
-    let owner: TypeRow = types.row(chosen.s)
-    let f: Field = chosen.of(types)
+    let owner: tables::TypeRow = types.row(chosen.s)
+    let f: tables::Field = chosen.of(types)
     var here = false
-    let from: SourceRef = owner.src
+    let from: tables::SourceRef = owner.src
     match from {
-        SourceRef.File => here = units[usize(from.index)].src.name == reader.name && at == f.start
+        tables::SourceRef.File => {
+            here = units[usize(from.index)].src.name == reader.name && at == f.start
+        }
         _ => {}
     }
     let field_owner: String = types.named_in(chosen.s, reader, units, chosen.variant())
     match best {
         CycleRepair.List => {
-            let item: String = field_type_name(types.row(target).args[0], reader, units, types)
+            let item: String = tables::field_type_name(
+                types.row(target).args[0],
+                reader,
+                units,
+                types,
+            )
             let where_: String
             if here {
                 where_ = ""
@@ -301,14 +293,14 @@ fn cycle_fix(
             return "${where_}hold the items elsewhere with `${f.name}: List<${item}>`; a list has no fixed length${null_note}"
         }
         CycleRepair.Indirect => {
-            let type_name: String = field_type_name(f.type, reader, units, types)
+            let type_name: String = tables::field_type_name(f.type, reader, units, types)
             if here {
                 return "mark the field `indirect`, so it holds its value elsewhere and the cycle ends: `${f.name}: indirect ${type_name}`"
             }
             return "mark `${field_owner}.${f.name}` `indirect`, so it holds its value elsewhere and the cycle ends: `${f.name}: indirect ${type_name}`"
         }
         CycleRepair.Tail => {
-            let item: String = field_type_name(f.type.base(), reader, units, types)
+            let item: String = tables::field_type_name(f.type.base(), reader, units, types)
             let tail: String
             if owner.generic == chosen.s {
                 tail = "Tail<${types.arguments_in(owner.args, reader, units)}>"
@@ -320,13 +312,13 @@ fn cycle_fix(
     }
 }
 
-fn recursion_gap(units: []Unit, first: u32, types: TypeStore) CheckGap {
+fn recursion_gap(units: []tables::Unit, first: u32, types: tables::TypeStore) tables::CheckGap {
     for i in first..<types.len() {
-        let row: TypeRow = types.row(i)
-        let origin: SourceRef = row.src
+        let row: tables::TypeRow = types.row(i)
+        let origin: tables::SourceRef = row.src
         match origin {
-            SourceRef.File => {
-                return CheckGap.of(
+            tables::SourceRef.File => {
+                return tables::CheckGap.of(
                     units[usize(origin.index)].src,
                     row.name_start,
                     "recursive type layout diagnostics",
@@ -335,5 +327,5 @@ fn recursion_gap(units: []Unit, first: u32, types: TypeStore) CheckGap {
             _ => {}
         }
     }
-    return CheckGap.of(units[0].src, 0, "recursive type layout diagnostics")
+    return tables::CheckGap.of(units[0].src, 0, "recursive type layout diagnostics")
 }

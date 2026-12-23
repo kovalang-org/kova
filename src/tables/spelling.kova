@@ -1,0 +1,220 @@
+//! Names as a message or a fix writes them.
+
+import kova_compiler::ast
+import kova_compiler::checked
+import kova_compiler::diag
+import kova_compiler::package
+
+// `name: T`, or the name alone where its type had an error.
+pub fn typed(name: String, ty: checked::Type, written: String) String {
+    if ty == checked::ERR {
+        return name.clone()
+    }
+    return "${name}: ${written}"
+}
+
+pub fn (store: TypeStore).named_in(
+    i: u32,
+    src: diag::Source,
+    units: []Unit,
+    variant: ?usize,
+) String {
+    if variant != null {
+        let of: String = store.named_in(i, src, units, null)
+        let variants: ?List<Variant> = store.variants(i)
+        if variants == null {
+            panic("a variant belongs to an enum")
+        }
+        return "${of}.${variants[variant].name.text}"
+    }
+    let r: TypeRow = store.row(i)
+    let g: ?u32 = r.generic
+    if g != null && store.row(g).args != r.args {
+        let decl: TypeRow = store.row(g)
+        return decl.instance_in(r.args, src, units, store)
+    }
+    return r.spelled_in(src, units)
+}
+
+pub fn field_type_name(
+    t: checked::Type,
+    src: diag::Source,
+    units: []Unit,
+    store: TypeStore,
+) String {
+    let b: checked::Type = t.base()
+    let i: ?u32 = b.named_index()
+    let name: String
+    if i != null {
+        let r: TypeRow = store.row(i)
+        if r.generic == i && r.name == SLICE_DECL {
+            name = "[]${store.arguments_in(r.args, src, units)}"
+        } else if r.generic == i && r.array != null {
+            name = "${r.name}${store.arguments_in(r.args, src, units)}"
+        } else if r.generic == i {
+            name = "${r.spelled_in(src, units)}<${store.arguments_in(r.args, src, units)}>"
+        } else {
+            name = store.named_in(i, src, units, null)
+        }
+        if t.depth() <= 1 && r.pointer && r.generic != i {
+            let layout: ?ForeignLayout = store.record_layout(r.args[0])
+            if layout != null && (layout.signature != null || layout.callback != null) {
+                let target: TypeRow = store.row(r.args[0].named_index() ?? 0)
+                if layout.callback != null && t.is_optional() {
+                    return "?${target.name}"
+                }
+                return target.name.clone()
+            }
+            if t.is_optional() && layout != null && layout.pointer_shown != null {
+                return layout.pointer_shown.clone()
+            }
+        }
+    } else if b.is_union() {
+        let v: checked::Type = b.union_value()
+        let value: String = field_type_name(v, src, units, store)
+        let err: TypeRow = store.row(b.union_error().named_index() ?? 0)
+        let result: String = result_spelling(v, value, err.spelled_in(src, units))
+        if t.is_optional() {
+            name = "(${result})"
+        } else {
+            name = own result
+        }
+    } else {
+        if b == checked::VOID {
+            name = "void"
+        } else if b == checked::ERR {
+            name = "err"
+        } else {
+            name = SPELLINGS[usize(b.word())].clone()
+        }
+    }
+    if !t.is_optional() {
+        return name
+    }
+    var prefix: String = ""
+    for _ in 0..<t.depth() {
+        prefix->append("?")
+    }
+    return "${prefix}${name}"
+}
+
+pub fn own_header(src: diag::Source, pkg: ?package::Package) bool {
+    return pkg == null || pkg.exports(src.module)
+}
+
+pub fn of_dependency(src: diag::Source) bool {
+    return src.in_dependency()
+}
+
+pub fn named_twice(
+    diags: mut diag::DiagnosticList,
+    src: diag::Source,
+    name: String,
+    p: ast::Path,
+    keyword: String,
+) {
+    diags->add(
+        src,
+        p.start,
+        "duplicate-interface",
+        "`${name}` names `${p.text}` twice after `${keyword}`",
+        "remove the second",
+    )
+}
+
+// The name a type declared in `src` is known by in other modules' files.
+pub fn declared_name(src: diag::Source, name: String) String {
+    if src.root {
+        return name.clone()
+    }
+    return "${last_name(src.module)}::${name}"
+}
+
+pub fn type_params(
+    params: []ast::TypeParam,
+    src: diag::Source,
+    unit: usize,
+    store: mut TypeStore,
+) List<Scoped> {
+    var out = List<Scoped>.new()
+    for p in params {
+        let name: String = p.name.text(src)
+        let t: checked::Type = store->append(
+            TypeRow{
+                name: name.clone(),
+                src: SourceRef.File{ index: u32(unit) },
+                name_start: p.name.start,
+                line: src.line_col(p.name.start).line,
+                in_test_file: is_test_file(src.name),
+                is_error: declares_error_bound(p.constraints),
+                param: true,
+                open: true,
+                ..
+            },
+        )
+        out->push(Scoped{ name: name.clone(), type: t })
+    }
+    return out
+}
+
+fn declares_error_bound(paths: []ast::Path) bool {
+    for p in paths {
+        if p.text == "std::Error" {
+            return true
+        }
+    }
+    return false
+}
+
+// The written name of a built-in type, as a message spells it.
+pub fn number_name(t: checked::Type) String {
+    let name: ?String = builtin_name(t)
+    if name == null {
+        panic("a number's message names a type with no built-in name")
+    }
+    return name
+}
+
+pub fn identity_part(s: String) String {
+    return "${s.len()}:${s}"
+}
+
+// A field of the C type that can be read on its own, for a fix to name.
+pub fn (types: TypeStore).first_part(t: checked::Type) String {
+    var id: ?u32 = t.base().named_index()
+    for id != null && types.holds(id) {
+        let row: TypeRow = types.row(id)
+        if row.array == null || row.generic == id {
+            for f in types.fields(id) {
+                if !types.reaches_c(f.type) && types.c_function(f.type) == null {
+                    return f.name.clone()
+                }
+            }
+            break
+        }
+        id = row.args[0].base().named_index()
+    }
+    return "field"
+}
+
+pub fn own_spelling(src: diag::Source, full: String) String {
+    return spelled_name(src, src, full)
+}
+
+pub fn result_spelling(v: checked::Type, value: String, err: String) String {
+    if v == checked::VOID {
+        return "!${err}"
+    }
+    return "${value}!${err}"
+}
+
+pub fn spelled_name(reader: diag::Source, decl: diag::Source, full: String) String {
+    if decl.root || decl.in_std || !same_module(reader, decl) {
+        return full.clone()
+    }
+    let prefix: String = "${last_name(decl.module)}::"
+    if full.len() > prefix.len() && full.starts_with(prefix) {
+        return full[prefix.len()..].clone()
+    }
+    return full.clone()
+}

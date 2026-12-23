@@ -4,6 +4,7 @@ import kova_compiler::ast
 import kova_compiler::checked
 import kova_compiler::diag
 import kova_compiler::parser
+import kova_compiler::tables
 
 test "match shares blocks for alternatives and keeps null separate" {
     var out: checked::Bodies = checked::Bodies.new()
@@ -59,8 +60,10 @@ test "optional fit wraps the actual value exactly once" {
 
 test "erasing a data pointer never drops null or adds a second wrapper" {
     var c: Rules = trial_rules()
-    c.input.types.std_origin = SourceRef.Std{ index: 0 }
-    c.input.types->append(TypeRow{ name: SLICE_DECL, src: SourceRef.Std{ index: 0 }, .. })
+    c.input.types->set_std_source(tables::SourceRef.Std{ index: 0 })
+    c.input.types->append(
+        tables::TypeRow{ name: tables::SLICE_DECL, src: tables::SourceRef.Std{ index: 0 }, .. },
+    )
     let raw: checked::Type = c.input.types->pointer(checked::TYPE_U32)
     let erased: checked::Type = c.input.types->pointer(checked::VOID)
     for source in [raw, raw.optional()] {
@@ -224,20 +227,22 @@ test "a field moved on either live arm cannot be read after the join" {
 
 test "an item view follows the written payload but not its hidden optional field" (io: std::Io) {
     var c: Rules = trial_rules()
-    let src = SourceRef.File{ index: 0 }
-    var more = TypeRow{ name: "More", src: src, .. }
-    more.fields->push(Field{ name: "ok", start: 0, type: checked::BOOL, public: true, .. })
+    let src = tables::SourceRef.File{ index: 0 }
+    var more = tables::TypeRow{ name: "More", src: src, .. }
+    more->add_field(tables::Field{ name: "ok", start: 0, type: checked::BOOL, public: true, .. })
     let inner: checked::Type = c.input.types->append(own more)
-    var row = TypeRow{ name: "Row", src: src, .. }
-    row.fields->push(Field{ name: "more", start: 0, type: inner.optional(), public: true, .. })
+    var row = tables::TypeRow{ name: "Row", src: src, .. }
+    row->add_field(
+        tables::Field{ name: "more", start: 0, type: inner.optional(), public: true, .. },
+    )
     let item: checked::Type = c.input.types->append(own row)
-    let origin = SourceRef.Std{ index: 0 }
+    let origin = tables::SourceRef.Std{ index: 0 }
     let decl: u32 = c.input.types.len()
-    c.input.types->append(TypeRow{ name: SLICE_DECL, src: origin, .. })
-    var run = TypeRow{ name: "[]Row", src: origin, generic: decl, .. }
+    c.input.types->append(tables::TypeRow{ name: tables::SLICE_DECL, src: origin, .. })
+    var run = tables::TypeRow{ name: "[]Row", src: origin, generic: decl, .. }
     run.args->push(item)
     for name in ["items", "count"] {
-        run.fields->push(Field{ name: name.clone(), start: 0, type: checked::USIZE, .. })
+        run->add_field(tables::Field{ name: name.clone(), start: 0, type: checked::USIZE, .. })
     }
     let rows: checked::Type = c.input.types->append(own run)
     c.input.params->push(rows)
@@ -386,10 +391,10 @@ test "mixed equality borrows only the array operand" {
 
 test "a field take clears its own part and leaves the binding drop installed" (io: std::Io) {
     var c: Rules = trial_rules()
-    var row = TypeRow{ name: "Pair", src: SourceRef.File{ index: 0 }, .. }
+    var row = tables::TypeRow{ name: "Pair", src: tables::SourceRef.File{ index: 0 }, .. }
     for name in ["a", "b"] {
-        row.fields->push(
-            Field{ name: name.clone(), start: 0, type: checked::STRING, public: true, .. },
+        row->add_field(
+            tables::Field{ name: name.clone(), start: 0, type: checked::STRING, public: true, .. },
         )
     }
     let pair: checked::Type = c.input.types->append(own row)
@@ -571,7 +576,7 @@ test "a narrowed optional supplies the inner tag of a nested success" (io: std::
     c.input.params->push(checked::TYPE_U8)
     let payload: checked::Type = checked::TYPE_U8.optional().optional()
     c.input.types->append(
-        TypeRow{ name: "Miss", src: SourceRef.File{ index: 0 }, settled: true, .. },
+        tables::TypeRow{ name: "Miss", src: tables::SourceRef.File{ index: 0 }, settled: true, .. },
     )
     c.input.result = payload.error_union(checked::Type.of_named(0))
     let text = "fn main(n: u8) ??u8!Miss { let x: ?u8 = n\nreturn x }"
@@ -673,10 +678,13 @@ test "a callback captures a wrapper and reads its proven payload" (io: std::Io) 
     c.input.types = boxed()
     let e: ast::ExprRef = try c->parse_name_call("apply(fn(x: bool) bool { return n && x })", io)
     let t: checked::Type = c.input.types->function(
-        FuncShape{ modes: List<ParamMode>.from([ParamMode.Borrow]), ret: true },
+        tables::FuncShape{
+            modes: List<tables::ParamMode>.from([tables::ParamMode.Borrow]),
+            ret: true,
+        },
         [checked::BOOL, checked::BOOL],
     )
-    var apply: Callee = call_reader(t)
+    var apply: tables::Callee = call_reader(t)
     apply.types.ret = checked::BOOL
     c.input.callees->put("apply", own apply)
     c->call_table()
@@ -838,17 +846,22 @@ test "a non-iterable loop can still run zero passes" (io: std::Io) {
 
 test "a recovered if-let publishes a source fix without changing the parser" (io: std::Io) {
     var c: Rules = trial_rules()
-    let held = Variant{
-        name: Name{ text: "Held", start: 0 },
-        fields: List<Field>.from([Field{ name: "count", start: 0, type: checked::TYPE_U32, .. }]),
+    let held = tables::Variant{
+        name: tables::Name{ text: "Held", start: 0 },
+        fields: List<tables::Field>.from([
+            tables::Field{ name: "count", start: 0, type: checked::TYPE_U32, .. },
+        ]),
         ..
     }
-    let empty = Variant{ name: Name{ text: "Empty", start: 0 }, .. }
+    let empty = tables::Variant{ name: tables::Name{ text: "Empty", start: 0 }, .. }
     let t: checked::Type = c.input.types->append(
-        TypeRow{
+        tables::TypeRow{
             name: "Slot",
             src: c.input.source_ref,
-            variants: List<Variant>.from([own held, own empty]),
+            parts: tables::RowParts.of(
+                List<tables::Field>.new(),
+                List<tables::Variant>.from([own held, own empty]),
+            ),
             ..
         },
     )

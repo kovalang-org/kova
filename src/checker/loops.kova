@@ -2,6 +2,7 @@ import kova_compiler::ast
 import kova_compiler::checked
 import kova_compiler::diag
 import kova_compiler::parser
+import kova_compiler::tables
 
 // The range a counter counts over, as written, for a warning's fix.
 struct Counter {
@@ -25,60 +26,6 @@ fn range_op(inclusive: bool) String {
         return "..="
     }
     return "..<"
-}
-
-// The fields that hold a `List` or slice's items and their count.
-struct RunItems {
-    item: checked::Type,
-    items: u32,
-    count: u32,
-}
-
-fn (types: TypeStore).run_items(t: checked::Type) ?RunItems {
-    return types.run_items_in(t, [])
-}
-
-// In a source build of std the List declaration belongs to a file.
-fn (types: TypeStore).run_items_in(t: checked::Type, units: []Unit) ?RunItems {
-    let i: ?u32 = t.named_index()
-    if i == null {
-        return null
-    }
-    let r: TypeRow = types.row(i)
-    let g: ?u32 = r.generic
-    if g == null || !r.is_instance(i) {
-        return null
-    }
-    let decl: TypeRow = types.row(g)
-    if !types.is_slice(t) && !(decl.name == "List" && decl.src.in_std_units(units)) {
-        return null
-    }
-    var items: ?u32 = null
-    var count: ?u32 = null
-    for k, f in types.fields(i) {
-        if f.name == "items" {
-            items = u32(k)
-        } else if f.name == "count" {
-            count = u32(k)
-        }
-    }
-    if items == null || count == null || r.args.len() != 1 {
-        return null
-    }
-    return RunItems{ item: r.args[0], items: items, count: count }
-}
-
-// The items of a fixed array; unlike a slice or `List`, it holds them inline.
-fn (types: TypeStore).array_item(t: checked::Type) ?checked::Type {
-    let i: ?u32 = t.named_index()
-    if i == null {
-        return null
-    }
-    let row: TypeRow = types.row(i)
-    if row.array == null || !row.is_instance(i) {
-        return null
-    }
-    return row.args[0]
 }
 
 fn unused_item(
@@ -155,7 +102,13 @@ fn two_indices_fix(first_text: String, fresh: String, text: String) String {
     return "give the item a name that doesn't read as an index, as in `for ${first_text}, ${fresh} in ${text}`: `${first_text}` reads as one too"
 }
 
-fn count_alone_edit(start: u32, end: u32, name: String, text: String, counted: bool) RulesEdit {
+fn count_alone_edit(
+    start: u32,
+    end: u32,
+    name: String,
+    text: String,
+    counted: bool,
+) tables::RulesEdit {
     let fix: String
     let note: String
     if counted {
@@ -165,7 +118,7 @@ fn count_alone_edit(start: u32, end: u32, name: String, text: String, counted: b
         fix = "for ${name} in 0..<${text}.len()"
         note = ", for the indices alone"
     }
-    return RulesEdit{ start: start, end: end, text: own fix, note: own note, .. }
+    return tables::RulesEdit{ start: start, end: end, text: own fix, note: own note, .. }
 }
 
 fn go_range_message(x: ast::Each, reason: String) String {
@@ -194,7 +147,7 @@ fn set_loop_edit(
     x: ast::Each,
     item: String,
     text: String,
-) RulesEdit {
+) tables::RulesEdit {
     let note: String
     if x.position != null {
         note = ", whose first name counts the passes"
@@ -209,7 +162,7 @@ fn set_loop_edit(
         } else {
             prefix = ""
         }
-        let edit = RulesEdit{
+        let edit = tables::RulesEdit{
             start: start,
             end: end,
             text: "for ${prefix}${item} in ${text}.items()",
@@ -219,7 +172,7 @@ fn set_loop_edit(
         }
         return edit
     }
-    let edit = RulesEdit{
+    let edit = tables::RulesEdit{
         start: at,
         end: end,
         text: "${text}.items()",
@@ -236,14 +189,14 @@ fn receiver_loop_edit(
     item: String,
     text: String,
     capability: String,
-) RulesEdit {
+) tables::RulesEdit {
     let head: String
     if item == "_" {
         head = "for ${text}.receive(${capability}) != null"
     } else {
         head = "for let ${item} = ${text}.receive(${capability})"
     }
-    let edit = RulesEdit{
+    let edit = tables::RulesEdit{
         start: start,
         end: end,
         text: own head,
@@ -307,7 +260,7 @@ fn entries_loop_edit(
     text: String,
     e: String,
     uses: RulesEntryUses,
-) RulesEdit {
+) tables::RulesEdit {
     let key: ?String = uses.key
     let value: ?String = uses.value
     let both: String
@@ -349,7 +302,7 @@ fn entries_loop_edit(
         }
         note = ", then ${k}${both}${v} in the body"
     }
-    return RulesEdit{
+    return tables::RulesEdit{
         start: start,
         end: end,
         text: own fixed,
@@ -459,33 +412,13 @@ fn (_: mut RulesEntryUses)->loop(_: ast::For, _: ast::Arena) ast::Walked {
     return ast::Walked.Descend
 }
 
-fn (b: FixModule).string_loop_fix(text: String) String {
-    return "loop over its bytes, `for b in ${text}.bytes() {`, or its pieces, as `for line in ${text}.lines() {`, `.split(sep)` or `.words()`; for code points write `for cp in ${b.name}::code_points(${text}) {`${b.hint()}"
-}
-
-fn (b: FixModule).offset_loop_fix(
-    text: String,
-    position: String,
-    item: ?String,
-    next: String,
-    u: String,
-) String {
-    let read: String
-    if item != null {
-        read = ", and `${u}.code_point` for `${item}`"
-    } else {
-        read = ""
-    }
-    return "for the byte offset each code point starts at, `${position}`, write `var ${next}: usize = 0` and `for let ${u} = ${b.name}::get(${text}, ${next}) {`, whose body starts `let ${position} = ${next}` and `${next} += ${u}.encoded_length`${read}${b.hint()}"
-}
-
 fn go_string_message(text: String) String {
     return "a loop over `${text}`, a `String`, says whether it walks its bytes or its code points, and Go's walks its code points"
 }
 
-fn single_entry_edit(start: u32, end: u32, item: String, text: String) RulesEdit {
+fn single_entry_edit(start: u32, end: u32, item: String, text: String) tables::RulesEdit {
     let fixed: String = "for ${item} in ${text}.entries()"
-    return RulesEdit{
+    return tables::RulesEdit{
         start: start,
         end: end,
         text: own fixed,
@@ -494,7 +427,13 @@ fn single_entry_edit(start: u32, end: u32, item: String, text: String) RulesEdit
     }
 }
 
-fn offer_walk(walks: mut String, count: usize, callee: Callee, item: String, text: String) bool {
+fn offer_walk(
+    walks: mut String,
+    count: usize,
+    callee: tables::Callee,
+    item: String,
+    text: String,
+) bool {
     if count == 3 {
         walks->append(", or another of its iterators")
         return false

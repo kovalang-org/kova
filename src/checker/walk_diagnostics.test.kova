@@ -4,10 +4,11 @@ import kova_compiler::ast
 import kova_compiler::checked
 import kova_compiler::diag
 import kova_compiler::parser
+import kova_compiler::tables
 
 test "warning publication preserves insertion order and structured edits" {
     let src: diag::Source = diag::Source.init("body.kova", "a\nb\n")
-    var b: BodyInput = BodyInput.new(TypeStore.new(null))
+    var b: BodyInput = BodyInput.new(tables::TypeStore.new(null))
     b.span = checked::Span{ start: 0, end: 4 }
     var s = Walk{ out: checked::Bodies.new(), .. }
     let cut = diag::Piece{ start: 2, end: 4, text: "", .. }
@@ -33,7 +34,7 @@ test "warning publication preserves insertion order and structured edits" {
 
 test "prior errors suppress warnings and body errors take precedence" {
     let src: diag::Source = diag::Source.init("body.kova", "x")
-    var b: BodyInput = BodyInput.new(TypeStore.new(null))
+    var b: BodyInput = BodyInput.new(tables::TypeStore.new(null))
     b.span = checked::Span{ start: 0, end: 1 }
     var prior = diag::DiagnosticList{ .. }
     prior->add(src, 0, "naming", "bad parameter", null)
@@ -385,20 +386,33 @@ test "unused values inherit match wording only inside an arm" (io: std::Io) {
 }
 
 test "a borrowed interface has no writable copy alternative" {
-    var b: BodyInput = BodyInput.new(TypeStore.new(null))
+    var b: BodyInput = BodyInput.new(tables::TypeStore.new(null))
     let writer: checked::Type = b.types->append(
-        TypeRow{ name: "Writer", src: SourceRef.File{ index: 0 }, iface: ObjectRef{ id: 1 }, .. },
+        tables::TypeRow{
+            name: "Writer",
+            src: tables::SourceRef.File{ index: 0 },
+            iface: tables::ObjectRef{ id: 1 },
+            ..
+        },
     )
     testing::expect(!b.suggest_parameter_copy(writer))
 }
 
 test "only the standard generator suppresses the copy alternative" {
-    var b: BodyInput = BodyInput.new(TypeStore.new(null))
+    var b: BodyInput = BodyInput.new(tables::TypeStore.new(null))
     let generator: checked::Type = b.types->append(
-        TypeRow{ name: "random::PredictableGenerator", src: SourceRef.Std{ index: 0 }, .. },
+        tables::TypeRow{
+            name: "random::PredictableGenerator",
+            src: tables::SourceRef.Std{ index: 0 },
+            ..
+        },
     )
     let other: checked::Type = b.types->append(
-        TypeRow{ name: "random::PredictableGenerator", src: SourceRef.File{ index: 0 }, .. },
+        tables::TypeRow{
+            name: "random::PredictableGenerator",
+            src: tables::SourceRef.File{ index: 0 },
+            ..
+        },
     )
     testing::expect(!b.suggest_parameter_copy(generator))
     testing::expect(b.suggest_parameter_copy(other))
@@ -424,18 +438,18 @@ test "a borrowed item of a returned view is not a write to the backing parameter
     var c: Rules = trial_rules()
     let e: ast::ExprRef = try c->parse_name_call("change(mut s.bytes()[1])", io)
     c.input.export_facts = false
-    c.input.types.std_origin = SourceRef.Std{ index: 0 }
+    c.input.types->set_std_source(tables::SourceRef.Std{ index: 0 })
     let slice: checked::Type = c->call_bytes()
     let id: ?u32 = slice.named_index()
     if id == null {
         panic("expected a slice")
     }
     let ptr: checked::Type = c.input.types->pointer(checked::TYPE_U8)
-    var row: TypeRow = c.input.types.row(id).clone()
-    row.fields->push(Field{ name: "items", start: 0, type: ptr, .. })
-    row.fields->push(Field{ name: "count", start: 0, type: checked::USIZE, .. })
+    var row: tables::TypeRow = c.input.types.row(id).clone()
+    row->add_field(tables::Field{ name: "items", start: 0, type: ptr, .. })
+    row->add_field(tables::Field{ name: "count", start: 0, type: checked::USIZE, .. })
     c.input.types->edit(id, own row)
-    var change: Callee = call_reader(checked::TYPE_U8)
+    var change: tables::Callee = call_reader(checked::TYPE_U8)
     change.types.params[0].writable = true
     change.types.ret = checked::BOOL
     c.input.callees->put("change", own change)
@@ -464,12 +478,12 @@ test "poisoned comparisons refine a literal without manufacturing a call result"
         c.input.demand = BodyDemand.Tree
         c.src = diag::Source.init("body.kova", "fn f() {\n    let x = 5\n    ${text}\n}\n")
         c.file = try parser::parse(mut c.src, mut c.diags, io)
-        var byte: Callee = call_reader(checked::TYPE_U8)
+        var byte: tables::Callee = call_reader(checked::TYPE_U8)
         byte.types.ret = checked::TYPE_U8
-        var long: Callee = call_reader(checked::TYPE_I64)
+        var long: tables::Callee = call_reader(checked::TYPE_I64)
         long.slot = 2
         long.types.ret = checked::TYPE_I64
-        var check: Callee = call_reader(checked::BOOL)
+        var check: tables::Callee = call_reader(checked::BOOL)
         check.slot = 3
         c.input.callees->put("byte", own byte)
         c.input.callees->put("long", own long)
@@ -491,7 +505,7 @@ test "sibling formals may revoke the first literal edit" (io: std::Io) {
     c.input.result = checked::TYPE_U8
     c.src = diag::Source.init("body.kova", "fn f() u8 {\n    let x = 5\n    return both(x, x)\n}\n")
     c.file = try parser::parse(mut c.src, mut c.diags, io)
-    var both: Callee = call_reader(checked::TYPE_U8)
+    var both: tables::Callee = call_reader(checked::TYPE_U8)
     both.types.params->push(call_param(checked::TYPE_I64, false))
     both.types.ret = checked::TYPE_U8
     c.input.callees->put("both", own both)
@@ -508,7 +522,7 @@ test "a misnamed capability keeps its type and later reports stay in order" (io:
     c.input.export_facts = false
     c.input.demand = BodyDemand.Tree
     let pool: checked::Type = c.input.types->append(
-        TypeRow{ name: "std::Cpu", src: SourceRef.Std{ index: 0 }, .. },
+        tables::TypeRow{ name: "std::Cpu", src: tables::SourceRef.Std{ index: 0 }, .. },
     )
     c.input.params->push(pool)
     c.src = diag::Source.init("body.kova", "fn f(pool: std::Cpu) {\n    let Bad = true\n}\n")
@@ -525,9 +539,9 @@ test "an assignment subscript reads the variable it passes with mut" (io: std::I
     var c: Rules = trial_rules()
     let e: ast::ExprRef = try c->parse_name_call("xs[next(mut n)]", io)
     c.input.export_facts = false
-    c.input.types.std_origin = SourceRef.Std{ index: 0 }
+    c.input.types->set_std_source(tables::SourceRef.Std{ index: 0 })
     let array: checked::Type = c.input.types->array(4, checked::TYPE_U8)
-    var next: Callee = call_reader(checked::USIZE)
+    var next: tables::Callee = call_reader(checked::USIZE)
     next.types.params[0].writable = true
     next.types.ret = checked::USIZE
     c.input.callees->put("next", own next)
@@ -551,10 +565,13 @@ test "a shadowing callback parameter does not capture or consume the outer name"
     c.input.types = boxed()
     let e: ast::ExprRef = try c->parse_name_call("apply(fn(x: bool) bool { return x })", io)
     let t: checked::Type = c.input.types->function(
-        FuncShape{ modes: List<ParamMode>.from([ParamMode.Borrow]), ret: true },
+        tables::FuncShape{
+            modes: List<tables::ParamMode>.from([tables::ParamMode.Borrow]),
+            ret: true,
+        },
         [checked::BOOL, checked::BOOL],
     )
-    var apply: Callee = call_reader(t)
+    var apply: tables::Callee = call_reader(t)
     apply.types.ret = checked::BOOL
     c.input.callees->put("apply", own apply)
     c->call_table()

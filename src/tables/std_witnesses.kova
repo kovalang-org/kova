@@ -1,0 +1,84 @@
+import kova_compiler::checked
+import kova_compiler::std_assets
+
+// A signature row of the prefix read through `pair`, its last field: what
+// a table reads of a slot and of the function that fills it.
+pub fn (p: Prefix).table_signature(slot: u32) PublishedSignature!RowError {
+    if p.live.len() != 0 {
+        return p.live[0].published[usize(slot)].clone()
+    }
+    let sig: ?PublishedSignature = try installed_signature(try p.signature_bytes(slot), true)
+    if sig == null {
+        return RowError.Malformed
+    }
+    return sig
+}
+
+// The slots of `std` interface `iface`: its dispatch signatures, in order.
+pub fn (p: Prefix).dispatch_slots(iface: u32) List<u32>!RowError {
+    var out = List<u32>.new()
+    let n: usize = try p.count(std_assets::PrefixSection.Signatures)
+    for k in 0..<n {
+        let slot = u32(k)
+        var c = In{ form: RefForm.Image, .. }
+        if p.live.len() != 0 {
+            if p.live[0].sigs[k].callee.owner != iface {
+                continue
+            }
+        } else if try c->template_owner_word(try p.signature_bytes(slot)) != iface {
+            continue
+        }
+        let sig: PublishedSignature = try p.table_signature(slot)
+        if sig.kind == SignatureKind.Dispatch {
+            out->push(slot)
+        }
+    }
+    return out
+}
+
+// Resolve an installed method by its declaring type. Built-ins have no
+// nominal owner; an optional contributes its item as the method argument.
+pub fn (p: Prefix).witness_method(
+    types: TypeStore,
+    impl: checked::Type,
+    want: PublishedSignature,
+) ?u32!RowError {
+    let owner: ?u32 = impl.named_index()
+    var found: ?u32 = null
+    if owner != null {
+        if types.holds(owner) {
+            found = try p.attached_slot(types.row(owner).decl(owner), want.short)
+        } else {
+            let row: TypeRow = try p.type_row(owner)
+            found = try p.attached_slot(row.decl(owner), want.short)
+        }
+    } else {
+        let indexes: RulesTypeIndexes = try p.type_indexes()
+        for slot in indexes.builtins {
+            let sig: PublishedSignature = try p.table_signature(slot)
+            if sig.builtin_method(impl, want.short) {
+                found = slot
+                break
+            }
+        }
+    }
+    if found == null {
+        return null
+    }
+    let given: PublishedSignature = try p.table_signature(found)
+    if given.pair != null && given.twin != (want.on_value && want.params[0].writable) {
+        return given.pair
+    }
+    return found
+}
+
+pub fn (sig: PublishedSignature).builtin_method(impl: checked::Type, short: String) bool {
+    let receiver: ?checked::Type = sig.template_owner
+    if sig.short != short || receiver == null {
+        return false
+    }
+    if impl.is_optional() {
+        return receiver.is_optional() && sig.owner_type_params == 1
+    }
+    return receiver == impl
+}

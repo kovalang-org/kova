@@ -8,21 +8,12 @@ import kova_compiler::checked
 import kova_compiler::diag
 import kova_compiler::lexer
 import kova_compiler::std_assets
-
-pub struct CheckGap {
-    pub reason: String,
-    pub file: String,
-    pub at: diag::LineCol,
-}
-
-pub fn CheckGap.of(src: diag::Source, offset: u32, reason: own String) CheckGap {
-    return CheckGap{ reason: own reason, file: src.name.clone(), at: src.line_col(offset) }
-}
+import kova_compiler::tables
 
 enum Pass {
     Diagnosed,
     Refused {
-        gap: CheckGap,
+        gap: tables::CheckGap,
     },
     Ready,
 }
@@ -30,10 +21,10 @@ enum Pass {
 struct Collected {
     input: BodyInput,
     workspace: BodyWorkspace,
-    files: List<FileScope> = List<FileScope>.new(),
+    files: List<tables::FileScope> = List<tables::FileScope>.new(),
     arguments: List<Rules> = List<Rules>.new(),
     functions: PackageFunctions = PackageFunctions{ .. },
-    interfaces: CheckedInterfaces = CheckedInterfaces{ .. },
+    interfaces: tables::CheckedInterfaces = tables::CheckedInterfaces{ .. },
     hashing: ?checked::Hashing = null,
     imports_used: List<Set<u32>> = List<Set<u32>>.new(),
     unused_decls: diag::DiagnosticList = diag::DiagnosticList{ .. },
@@ -41,17 +32,17 @@ struct Collected {
 
 // Stop before body checking so documentation can inspect even unreached methods.
 fn pass_one(
-    units: mut List<Unit>,
-    request: Request,
-    headers: own List<?ForeignHeader>,
+    units: mut List<tables::Unit>,
+    request: tables::Request,
+    headers: own List<?tables::ForeignHeader>,
     table: mut Collected,
     diags: mut diag::DiagnosticList,
     inventory: mut CheckInventory,
     rechecked: bool,
     io: std::Io,
-) Pass!RowError {
+) Pass!tables::RowError {
     let first_diag: usize = diags.items.len()
-    let prefix: ?Prefix = table.input.types.prefix
+    let prefix: ?tables::Prefix = table.input.types.installed()
     var declared: Declared = try collect_scopes(units, request, prefix, mut diags)
     expand_twins(mut units, mut diags)
     let first_slot: u32
@@ -61,13 +52,11 @@ fn pass_one(
         first_slot = 0
     }
     let producing: bool = prefix == null
-    let types: mut TypeStore = mut table.input.types
+    let types: mut tables::TypeStore = mut table.input.types
     types.build_for = request.build_for
-    types.producing = producing
-    types.collecting_declarations = true
-    types.rechecked = rechecked
+    types->begin_declarations(producing, rechecked)
     var cross_constants = List<CrossConstant>.new()
-    let decl_gap: ?CheckGap = try declaration_gap(
+    let decl_gap: ?tables::CheckGap = try declaration_gap(
         mut units,
         mut diags,
         mut cross_constants,
@@ -88,7 +77,7 @@ fn pass_one(
     if request.require_std && producing {
         declared.std_names = StdNames.Required
     }
-    let types_gap: ?CheckGap = try check_declaration_types(
+    let types_gap: ?tables::CheckGap = try check_declaration_types(
         mut units,
         mut declared,
         mut types,
@@ -102,10 +91,10 @@ fn pass_one(
         return Pass.Refused{ gap: own types_gap }
     }
     var signatures = PackageSignatures{
-        function_names: Names.over(std_assets::PrefixSection.ByName),
+        function_names: tables::Names.over(std_assets::PrefixSection.ByName),
         ..
     }
-    let function_refusal: ?CheckGap = try collect_package_signatures(
+    let function_refusal: ?tables::CheckGap = try collect_package_signatures(
         units,
         first_slot,
         request.packages,
@@ -119,7 +108,7 @@ fn pass_one(
     if function_refusal != null {
         return Pass.Refused{ gap: own function_refusal }
     }
-    var interfaces: CheckedInterfaces = try check_package_interfaces(
+    var interfaces: tables::CheckedInterfaces = try check_package_interfaces(
         units,
         first_slot,
         mut declared,
@@ -131,8 +120,8 @@ fn pass_one(
     if interfaces.gap != null {
         return Pass.Refused{ gap: interfaces.gap.clone() }
     }
-    if signatures.functions.jobs.len() != 0 {
-        let transport_gap: ?CheckGap = try declared.arguments[0]->check_c_transports(
+    if signatures.functions.jobs.len() > 0 {
+        let transport_gap: ?tables::CheckGap = try declared.arguments[0]->check_c_transports(
             units,
             mut types,
             request.packages,
@@ -144,7 +133,7 @@ fn pass_one(
             return Pass.Refused{ gap: own transport_gap }
         }
     }
-    types.collecting_declarations = false
+    types->end_declarations()
     let functions: PackageFunctions = own signatures.functions
     let record_sources: Map<u64, RecordFieldSource>
     if declared.arguments.len() != 0 {
@@ -169,7 +158,7 @@ fn pass_one(
         input.facts_census = OwnershipCensus{ .. }
     }
     try input->index_signatures(first_slot, functions.jobs, units, interfaces)
-    var files: List<FileScope> = own declared.files
+    var files: List<tables::FileScope> = own declared.files
     var arguments: List<Rules> = own declared.arguments
     table.hashing = try index_package_methods(
         mut units,
@@ -192,9 +181,9 @@ fn pass_one(
         mem::swap(mut input.units, mut arguments[0].input.units)
     }
     input.file_scopes = files.clone()
-    var constants = Map<usize, Constants>.new()
+    var constants = Map<usize, tables::Constants>.new()
     let said: usize = diags.items.len()
-    let constant_gap: ?CheckGap = try check_package_constants(
+    let constant_gap: ?tables::CheckGap = try check_package_constants(
         units,
         files,
         functions,
@@ -219,7 +208,7 @@ fn pass_one(
         }
     }
     if defaults {
-        let gap: ?CheckGap = try input->check_package_defaults(mut diags, mut inventory)
+        let gap: ?tables::CheckGap = try input->check_package_defaults(mut diags, mut inventory)
         if gap != null {
             return Pass.Refused{ gap: own gap }
         }
@@ -235,27 +224,27 @@ fn pass_one(
 // resumes with the same input and diagnostic stream for constants and
 // defaults.
 fn index_package_methods(
-    units: mut List<Unit>,
-    files: mut List<FileScope>,
-    interfaces: mut CheckedInterfaces,
+    units: mut List<tables::Unit>,
+    files: mut List<tables::FileScope>,
+    interfaces: mut tables::CheckedInterfaces,
     input: mut BodyInput,
     workspace: BodyWorkspace,
     diags: mut diag::DiagnosticList,
     producing: bool,
     first_diag: usize,
-) ?checked::Hashing!RowError {
+) ?checked::Hashing!tables::RowError {
     var method_out = checked::Bodies.new()
     var rules: Rules = workspace.borrow_rules(mut method_out, mut input, mut diags)
     var hashing: ?checked::Hashing = null
     if producing {
         for k, sig in rules.input.sigs {
             if sig.builtin() != null {
-                rules.input.types.source_indexes.builtins->push(u32(k))
+                rules.input.types->add_builtin_slot(u32(k))
             }
         }
-        let conformance: !BodyError = rules->builtin_conformance(units, mut interfaces)
+        let conformance: !tables::BodyError = rules->builtin_conformance(units, mut interfaces)
         if conformance.error != null {
-            return RowError.Malformed
+            return tables::RowError.Malformed
         }
         var fns = List<u32>.new()
         for key in [
@@ -269,10 +258,10 @@ fn index_package_methods(
             if slot == null {
                 break
             }
-            let sig: SignatureRow = rules.input.sigs[usize(slot)]
+            let sig: tables::SignatureRow = rules.input.sigs[usize(slot)]
             let file: u32
             match sig.callee.access.src {
-                SourceRef.File => file = sig.callee.access.src.index
+                tables::SourceRef.File => file = sig.callee.access.src.index
                 _ => panic("not source")
             }
             if !units[usize(file)].src.in_std {
@@ -297,12 +286,12 @@ fn index_package_methods(
         mem::swap(mut rules.src, mut units[k].src)
         mem::swap(mut rules.file, mut units[k].file)
         mem::swap(mut rules.input.scope, mut files[k])
-        let result: !BodyError = rules->check_cast_targets(first_diag)
+        let result: !tables::BodyError = rules->check_cast_targets(first_diag)
         mem::swap(mut rules.input.scope, mut files[k])
         mem::swap(mut rules.file, mut units[k].file)
         mem::swap(mut rules.src, mut units[k].src)
         if result.error != null {
-            return RowError.Malformed
+            return tables::RowError.Malformed
         }
     }
     try rules->index_methods()
@@ -314,20 +303,21 @@ fn index_package_methods(
 // check changes the input that holds the table, and a default or a caller's
 // repair can read `k` there too: the open file gets a copy of the arena, so
 // one file at a time has two.
-fn (c: mut Rules)->open_unit(u: mut Unit, k: usize) {
+fn (c: mut Rules)->open_unit(u: mut tables::Unit, k: usize) {
     u.file.arena = c.input.units[k].file.arena.clone()
     c->exchange_file(mut u.src, mut u.file)
 }
 
 // The table keeps the checked tree; the declarations go back to `u`.
-fn (c: mut Rules)->close_unit(u: mut Unit, k: usize) {
+fn (c: mut Rules)->close_unit(u: mut tables::Unit, k: usize) {
     c->exchange_file(mut u.src, mut u.file)
     mem::swap(mut u.file, mut c.input.units[k].file)
     u.file.arena = ast::Arena.new()
 }
 
 // Resolve packet consumers once, independently of which producer is selected.
-fn (request: Request).body_demand(
+fn body_demand(
+    request: tables::Request,
     image: PackageImage,
     inventory: CheckInventory,
     producing: bool,
@@ -339,7 +329,7 @@ fn (request: Request).body_demand(
     if producing || request.write_prefix || image.pack_hints != null || shared_arena {
         return BodyDemand.Packet
     }
-    if image.keep || inventory.enabled || request.purpose != Purpose.Fast {
+    if image.keep || inventory.enabled || request.purpose != tables::Purpose.Fast {
         return BodyDemand.Packet
     }
     return BodyDemand.Tree
@@ -349,37 +339,37 @@ fn (request: Request).body_demand(
 // library and type store have one owner throughout. A caller publishes no
 // diagnostics if the attempt encounters an unhandled form or damaged image.
 pub fn check_package(
-    units: mut List<Unit>,
-    request: Request,
-    headers: own List<?ForeignHeader>,
+    units: mut List<tables::Unit>,
+    request: tables::Request,
+    headers: own List<?tables::ForeignHeader>,
     release: bool,
-    prefix: own ?Prefix,
+    prefix: own ?tables::Prefix,
     diags: mut diag::DiagnosticList,
     inventory: mut CheckInventory,
     image: mut PackageImage,
     templates: mut StdTemplates,
     annotations: mut Typed,
     io: std::Io,
-) ?CheckGap!RowError {
+) ?tables::CheckGap!tables::RowError {
     let first_diag: usize = diags.items.len()
     let producing: bool = (
-        prefix == null && request.purpose == Purpose.Fast && image.pack_hints == null
+        prefix == null && request.purpose == tables::Purpose.Fast && image.pack_hints == null
     )
-    let shared_arena: bool = prefix != null && prefix.live.len() != 0
-    var library = LivePrefix{ .. }
-    let originals: List<Unit>
+    let shared_arena: bool = prefix != null && prefix.from_source()
+    var library = tables::LivePrefix{ .. }
+    let originals: List<tables::Unit>
     if producing {
         // The span index names declarations before compiler-only functions
         // are stripped and before writable twins are inserted.
         originals = units.clone()
     } else {
-        originals = List<Unit>.new()
+        originals = List<tables::Unit>.new()
     }
     if prefix != null && image.keep {
         image.hashing = try prefix.hashing_slots()
     }
     var declared = Collected{
-        input: BodyInput.new(TypeStore.new(own prefix)),
+        input: BodyInput.new(tables::TypeStore.new(own prefix)),
         workspace: BodyWorkspace.new(),
         ..
     }
@@ -395,7 +385,7 @@ pub fn check_package(
     )
     match pass {
         Pass.Diagnosed => {
-            image.library = mem::replace(mut declared.input.types.prefix, null)
+            image.library = declared.input.types->take_installed()
             return null
         }
         Pass.Refused => return pass.gap
@@ -404,23 +394,28 @@ pub fn check_package(
     if producing || image.pack_hints != null {
         image.hashing = declared.hashing
     }
-    let files: List<FileScope> = own declared.files
+    let files: List<tables::FileScope> = own declared.files
     var arguments: List<Rules> = own declared.arguments
     let first_slot: u32 = declared.input.written.start
     image.prefix = first_slot
     let functions: PackageFunctions = own declared.functions
-    let interfaces: CheckedInterfaces = own declared.interfaces
+    let interfaces: tables::CheckedInterfaces = own declared.interfaces
     var input: BodyInput = own declared.input
     var workspace: BodyWorkspace = own declared.workspace
     workspace.walk.builtins->index_package_builtins(input)
-    input.demand = request.body_demand(image, inventory, producing, shared_arena)
-    let exports_gap: ?CheckGap = image->export_constants(units, input, request.library, mut diags)
+    input.demand = body_demand(request, image, inventory, producing, shared_arena)
+    let exports_gap: ?tables::CheckGap = image->export_constants(
+        units,
+        input,
+        request.library,
+        mut diags,
+    )
     if exports_gap != null {
         return exports_gap
     }
     // Only the errors pass continues into bodies after declaration errors.
     if producing {
-        if has_error(diags.items[first_diag..]) || input.types.fn_entries.len() != 0 {
+        if has_error(diags.items[first_diag..]) || input.types.callback_entries().len() != 0 {
             return null
         }
         for i, u in units {
@@ -444,9 +439,9 @@ pub fn check_package(
         image.pack_headers = header_hashes(units, input.headers, request.std_headers)
     }
     if request.write_prefix {
-        library.durable->capture(units, interfaces, mut input)
+        capture_declarations(mut library.durable, units, interfaces, mut input)
     }
-    input.declaration_values = DeclarationValues{ .. }
+    input.declaration_values = tables::DeclarationValues{ .. }
     // The fast walk ends at its first error. Only a fix trial asks the errors walk
     // for further local types.
     var fast: bool = !has_error(diags.items[first_diag..])
@@ -491,7 +486,7 @@ pub fn check_package(
     // Even a refusal must return the active file to the caller.
     var template_error = false
     var unparsed = false
-    var walk_error: ?CheckGap!RowError = null
+    var walk_error: ?tables::CheckGap!tables::RowError = null
     workspace.rules->exchange_job(mut input, mut image.module.bodies, mut diags)
     for job in functions.jobs {
         let k: usize = job.unit
@@ -501,12 +496,12 @@ pub fn check_package(
             }
             unit = k
             reported_missing->clear()
-            let u: Unit = units[k]
+            let u: tables::Unit = units[k]
             if reported_std_import(u.src, workspace.rules.diags) {
                 reported_missing->add("`std` is not imported in this file")
             }
             let active: mut BodyInput = mut workspace.rules.input
-            files[k].file_context(u, u32(k), mut active)
+            file_context(files[k], u, u32(k), mut active)
             bindings->activate(k, units, functions, mut active)
             workspace.rules->open_unit(mut units[k], k)
         }
@@ -522,7 +517,7 @@ pub fn check_package(
         active.fixed_by = interfaces.fixed_by.get(job.slot).clone()
         active.place = checked::ResultPlace.None
         active.name = ""
-        let callee: ?Callee = job.callee
+        let callee: ?tables::Callee = job.callee
         // A recovered name such as Self can bind ERR, which has no type row.
         active.type_parameters->clear()
         for param in job.scope {
@@ -555,7 +550,8 @@ pub fn check_package(
         }
         let before: usize = workspace.rules.diags.items.len()
         let export_root: bool = (
-            job.export_entry == ExportEntry.Package && !is_test_file(workspace.rules.src.name)
+            job.export_entry == ExportEntry.Package
+            && !tables::is_test_file(workspace.rules.src.name)
         )
         let root: bool = (job.is_main && (!image.tests || workspace.rules.src.root)) || export_root
         var errors_end: usize = before
@@ -567,10 +563,11 @@ pub fn check_package(
         if inventory.enabled {
             inventory.bodies_reached += 1
         }
-        let r: BodyOutcome!BodyError
+        let r: BodyOutcome!tables::BodyError
         if producing {
             var later = Unchecked{ .. }
-            let gap: ?CheckGap!RowError = library->check_template(
+            let gap: ?tables::CheckGap!tables::RowError = check_library_template(
+                mut library,
                 mut workspace,
                 mut later,
                 job,
@@ -594,24 +591,28 @@ pub fn check_package(
         let src: diag::Source = workspace.rules.src
         if r.error != null {
             match r.error {
-                BodyError.PrefixDamage => {
-                    walk_error = RowError.Malformed
+                tables::BodyError.PrefixDamage => {
+                    walk_error = tables::RowError.Malformed
                     break
                 }
-                BodyError.OutsideSlice => {
+                tables::BodyError.OutsideSlice => {
                     var why: String = workspace.refused.clone()
                     if why == "" {
                         why = "body form outside the checker"
                     }
-                    let gap: CheckGap = CheckGap.of(src, job.span.start, own why)
+                    let gap: tables::CheckGap = tables::CheckGap.of(src, job.span.start, own why)
                     if inventory->stop(gap, "rest of body") {
                         walk_error = own gap
                         break
                     }
                     continue
                 }
-                BodyError.WrongDeclaration => {
-                    let gap: CheckGap = CheckGap.of(src, job.span.start, "body declaration shape")
+                tables::BodyError.WrongDeclaration => {
+                    let gap: tables::CheckGap = tables::CheckGap.of(
+                        src,
+                        job.span.start,
+                        "body declaration shape",
+                    )
                     if inventory->stop(gap, "function or test body") {
                         walk_error = own gap
                         break
@@ -694,7 +695,7 @@ pub fn check_package(
                 )
                 if (
                     callee != null
-                    && callee.kind == SignatureKind.Declared
+                    && callee.kind == tables::SignatureKind.Declared
                     && callee.type_params.len() != 0
                 ) {
                     let function_decl: ast::Decl = workspace.rules.file.decls[job.decl]
@@ -703,7 +704,7 @@ pub fn check_package(
                             endless->record(
                                 job,
                                 callee,
-                                declared_name(workspace.rules.src, completed.name),
+                                tables::declared_name(workspace.rules.src, completed.name),
                                 function_decl.value.name.start,
                                 workspace,
                                 workspace.rules.out,
@@ -715,7 +716,7 @@ pub fn check_package(
                 if c_marked {
                     let edges: ?ForeignEdges
                     if scoped && callee != null {
-                        if callee.kind == SignatureKind.Declared {
+                        if callee.kind == tables::SignatureKind.Declared {
                             edges = mark_edges(
                                 workspace.rules.out,
                                 outcome.body,
@@ -766,13 +767,20 @@ pub fn check_package(
                 for d in workspace.rules.diags.items[before..] {
                     if partial_scope && (d.name == "unknown-name" || d.name == "unknown-function") {
                         // An omitted declaration may be the name this body needs.
-                        let gap: CheckGap = diagnostic_gap(d, "unresolved name and its fixes")
+                        let gap: tables::CheckGap = diagnostic_gap(
+                            d,
+                            "unresolved name and its fixes",
+                        )
                         inventory->unreached(gap.site(), "name resolution and dependent checks")
                     }
                 }
                 let gap: ?String = workspace.fact_gap
                 if gap != null {
-                    let reason: CheckGap = CheckGap.of(src, job.span.start, gap.clone())
+                    let reason: tables::CheckGap = tables::CheckGap.of(
+                        src,
+                        job.span.start,
+                        gap.clone(),
+                    )
                     if inventory->stop(reason, "body facts") {
                         walk_error = own reason
                         break
@@ -793,7 +801,7 @@ pub fn check_package(
                     workspace.rules.diags.items.len() == before
                     && !has_file_error(workspace.rules.diags.items, src.name)
                 ) {
-                    let gap: CheckGap = CheckGap.of(
+                    let gap: tables::CheckGap = tables::CheckGap.of(
                         src,
                         job.span.start,
                         "incomplete body without a parser diagnostic",
@@ -884,13 +892,17 @@ pub fn check_package(
     }
     // The library also needs export descriptors for callbacks into std.
     if image.keep {
-        let export_gap: ?CheckGap = image->publish_exports(input.entries, functions.jobs, units)
+        let export_gap: ?tables::CheckGap = image->publish_exports(
+            input.entries,
+            functions.jobs,
+            units,
+        )
         if export_gap != null {
             return export_gap
         }
     }
     if producing {
-        let slots: ?CheckGap = try image->publish_interface_slots(
+        let slots: ?tables::CheckGap = try image->publish_interface_slots(
             mut workspace.walk,
             mut input,
             units,
@@ -912,13 +924,20 @@ pub fn check_package(
                 mono.walk->note_foreign_types(input.types, h)
             }
         }
-        let rows: ?CheckGap = library->layout_rows(mut image, mut input, units, mono.walk)
+        let rows: ?tables::CheckGap = layout_library(
+            mut library,
+            mut image,
+            mut input,
+            units,
+            mono.walk,
+        )
         if rows != null {
             return rows
         }
         var storage = checked::Bodies.new()
         var producer: Rules = workspace.borrow_rules(mut storage, mut input, mut diags)
-        let frozen: ?CheckGap = try library->freeze(
+        let frozen: ?tables::CheckGap = try freeze_library(
+            mut library,
             mut image,
             mut producer,
             mut units,
@@ -928,7 +947,8 @@ pub fn check_package(
         )
         producer->exchange_job(mut input, mut storage, mut diags)
         if frozen == null && library.headers != null {
-            try library->publish_table(
+            try publish_library(
+                mut library,
                 mut image,
                 mut input,
                 mut units,
@@ -940,7 +960,7 @@ pub fn check_package(
     }
     let reached: Set<u32> = reach.mark(mut diags.items, mut image, interfaces)
     endless.endless_calls(mut input.types, units, reached, mut diags)
-    var mark_gaps = List<CheckGap>.new()
+    var mark_gaps = List<tables::CheckGap>.new()
     try marks.validate(
         mut templates,
         mut input,
@@ -956,7 +976,11 @@ pub fn check_package(
         }
     }
     try input.types.prefix_status()
-    let instance_gap: ?CheckGap = declaration_instance_gap(units, input.types, mut inventory)
+    let instance_gap: ?tables::CheckGap = declaration_instance_gap(
+        units,
+        input.types,
+        mut inventory,
+    )
     if instance_gap != null {
         return instance_gap
     }
@@ -971,13 +995,13 @@ pub fn check_package(
         let checker: mut Rules = mut arguments[0]
         mem::swap(mut checker.input, mut input)
         mem::swap(mut checker.diags, mut diags)
-        let filtered: !BodyError = checker->unused_for_lack(warned)
+        let filtered: !tables::BodyError = checker->unused_for_lack(warned)
         mem::swap(mut checker.diags, mut diags)
         mem::swap(mut checker.input, mut input)
         if filtered.error != null {
             match filtered.error {
-                BodyError.PrefixDamage => return RowError.Malformed
-                _ => return CheckGap.of(units[0].src, 0, checker.refused.clone())
+                tables::BodyError.PrefixDamage => return tables::RowError.Malformed
+                _ => return tables::CheckGap.of(units[0].src, 0, checker.refused.clone())
             }
         }
     }
@@ -992,7 +1016,7 @@ pub fn check_package(
         diags.items->append(own declared.unused_decls.items)
     }
     once_each_import(mut diags.items)
-    let slot_gap: ?CheckGap = try image->publish_interface_slots(
+    let slot_gap: ?tables::CheckGap = try image->publish_interface_slots(
         mut workspace.walk,
         mut input,
         units,
@@ -1010,12 +1034,12 @@ pub fn check_package(
         mem::swap(mut checker.input, mut input)
         mem::swap(mut checker.diags, mut diags)
         checker.src = checker.input.units[0].src.clone()
-        checker.input.source_ref = SourceRef.File{ index: 0 }
+        checker.input.source_ref = tables::SourceRef.File{ index: 0 }
         mem::swap(mut checker.out, mut image.module.bodies)
-        var result: !BodyError = mono->specialize(mut checker, reached, mut templates)
+        var result: !tables::BodyError = mono->specialize(mut checker, reached, mut templates)
         mem::swap(mut checker.out, mut image.module.bodies)
         if result.error == null && image.keep {
-            let entries: checked::Run<checked::FnEntry>!BodyError = checker->export_fn_entries(
+            let entries: checked::Run<checked::FnEntry>!tables::BodyError = checker->export_fn_entries(
                 mut image.module,
             )
             if entries.error != null {
@@ -1028,8 +1052,8 @@ pub fn check_package(
         mem::swap(mut checker.input, mut input)
         if result.error != null {
             match result.error {
-                BodyError.PrefixDamage => return RowError.Malformed
-                _ => return CheckGap.of(units[0].src, 0, checker.refused.clone())
+                tables::BodyError.PrefixDamage => return tables::RowError.Malformed
+                _ => return tables::CheckGap.of(units[0].src, 0, checker.refused.clone())
             }
         }
     }
@@ -1044,7 +1068,7 @@ pub fn check_package(
         image.keep = false
     }
     if image.keep {
-        var env = BodyInput.new(TypeStore.new(null))
+        var env = BodyInput.new(tables::TypeStore.new(null))
         env.written = input.written
         if image.pack_hints != null {
             // Private heap and reader checks normally read these through
@@ -1057,7 +1081,7 @@ pub fn check_package(
         var scratch = checked::Bodies.new()
         mono.walk.defaults.checker->push(workspace.borrow_rules(mut scratch, mut env, mut diags))
     }
-    let image_gap: ?CheckGap = image->publish_types(
+    let image_gap: ?tables::CheckGap = image->publish_types(
         mut mono.walk,
         mut input.types,
         input.sigs,
@@ -1070,38 +1094,38 @@ pub fn check_package(
     if image.keep {
         let resolver: mut Rules = mut mono.walk.defaults.checker[0]
         mem::swap(mut diags, mut resolver.diags)
-        let failure: ?BodyError = mono.walk.defaults.failure
+        let failure: ?tables::BodyError = mono.walk.defaults.failure
         if failure != null {
             match failure {
-                BodyError.PrefixDamage => return RowError.Malformed
-                _ => return CheckGap.of(units[0].src, 0, resolver.refused.clone())
+                tables::BodyError.PrefixDamage => return tables::RowError.Malformed
+                _ => return tables::CheckGap.of(units[0].src, 0, resolver.refused.clone())
             }
         }
     }
     // Include types made by specialization, not just written declarations.
     if input.nominal.start < input.types.len() {
         var sizes = Sizes{ layouts: input.types.layouts(), declared: input.nominal, .. }
-        var size_input = BodyInput.new(mem::replace(mut input.types, TypeStore.new(null)))
+        var size_input = BodyInput.new(mem::replace(mut input.types, tables::TypeStore.new(null)))
         var size_out = checked::Bodies.new()
         var reader: Rules = workspace.borrow_rules(mut size_out, mut size_input, mut diags)
         mem::swap(mut sizes.units, mut units)
-        let size_result: !BodyError = reader->report_sizes(mut sizes)
+        let size_result: !tables::BodyError = reader->report_sizes(mut sizes)
         mem::swap(mut sizes.units, mut units)
         input.types = own reader.input.types
         diags.* = own reader.diags
         if size_result.error != null {
             match size_result.error {
-                BodyError.PrefixDamage => return RowError.Malformed
-                _ => return CheckGap.of(units[0].src, 0, reader.refused.clone())
+                tables::BodyError.PrefixDamage => return tables::RowError.Malformed
+                _ => return tables::CheckGap.of(units[0].src, 0, reader.refused.clone())
             }
         }
     }
     // Keep the installed slot space intact until the final layout walk.
     if image.walk != null {
-        image.library = mem::replace(mut input.types.prefix, null)
+        image.library = input.types->take_installed()
     }
     if image_gap == null && image.keep {
-        let header_gap: ?CheckGap = image->publish_headers(
+        let header_gap: ?tables::CheckGap = image->publish_headers(
             mut input.headers,
             input.types,
             units,
@@ -1112,18 +1136,18 @@ pub fn check_package(
         }
     }
     if image.walk == null && !producing {
-        image.library = mem::replace(mut input.types.prefix, null)
+        image.library = input.types->take_installed()
     }
     return image_gap
 }
 
 // The first successful import supplies the source line for link diagnostics.
 fn (image: mut PackageImage)->publish_headers(
-    headers: mut List<?ForeignHeader>,
-    types: TypeStore,
-    units: []Unit,
-    scopes: []FileScope,
-) ?CheckGap {
+    headers: mut List<?tables::ForeignHeader>,
+    types: tables::TypeStore,
+    units: []tables::Unit,
+    scopes: []tables::FileScope,
+) ?tables::CheckGap {
     for i, scope in scopes {
         let at: ?u32 = scope.c_import
         let number: ?u32 = scope.c
@@ -1131,7 +1155,7 @@ fn (image: mut PackageImage)->publish_headers(
             continue
         }
         // Taking the table marks this header seen for later files.
-        let h: ?ForeignHeader = mem::replace(mut headers[usize(number)], null)
+        let h: ?tables::ForeignHeader = mem::replace(mut headers[usize(number)], null)
         if h == null {
             continue
         }
@@ -1143,9 +1167,9 @@ fn (image: mut PackageImage)->publish_headers(
             col: lc.col,
             text: image.module->intern(src.line_text(lc.line)),
         }
-        let published: !BodyError = image->append_header(own h, types, asked)
+        let published: !tables::BodyError = image->append_header(own h, types, asked)
         if published.error != null {
-            return CheckGap.of(src, at, "checker/c_names:headers")
+            return tables::CheckGap.of(src, at, "checker/c_names:headers")
         }
     }
     return null
@@ -1154,10 +1178,10 @@ fn (image: mut PackageImage)->publish_headers(
 // Each package or installed module supplies one local header. Its public
 // table number is the position among all headers actually published.
 pub fn (image: mut PackageImage)->append_header(
-    h: own ForeignHeader,
-    types: TypeStore,
+    h: own tables::ForeignHeader,
+    types: tables::TypeStore,
     asked: checked::Where,
-) !BodyError {
+) !tables::BodyError {
     let made: List<checked::HeaderUse> = try header_rows(mut image.module, [h], types, [asked])
     for row in made {
         image.module->add_header(row)
@@ -1201,7 +1225,7 @@ fn once_each_import(all: mut List<diag::Diagnostic>) {
 // The parser reports these before a body is checked. Apply only the
 // replacements left by committed trials, after every body's error span
 // has been read. In particular a pattern can remove a parser error.
-fn refine_parse_errors(units: []Unit, first: usize, items: mut List<diag::Diagnostic>) {
+fn refine_parse_errors(units: []tables::Unit, first: usize, items: mut List<diag::Diagnostic>) {
     // Apply edits to the initial prefix before range claims shorten it.
     if first > 0 {
         apply_if_let_edits(units, mut items[..<first])

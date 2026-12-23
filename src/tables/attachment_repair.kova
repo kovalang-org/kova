@@ -1,0 +1,280 @@
+import std
+import kova_compiler::ast
+import kova_compiler::diag
+import kova_compiler::parser
+
+pub struct AttachCall {
+    pub site: ast::Expr,
+    pub args: List<ast::ExprRef>,
+}
+
+pub struct AttachReceiver {
+    pub first: ast::Expr,
+    pub wrap: bool,
+}
+
+pub struct AttachValue {
+    pub start: u32,
+    pub end: u32,
+}
+
+pub struct AttachWalk implements ast::Visitor {
+    pub source: diag::Source,
+    pub arena: ast::Arena,
+    pub prefix: String,
+    pub name: String,
+    pub owner: ?String,
+    pub arity: usize,
+    pub arrow: bool,
+    pub calls: List<AttachCall> = List<AttachCall>.new(),
+    pub values: List<AttachValue> = List<AttachValue>.new(),
+}
+
+pub fn (w: mut AttachWalk)->expr(ref: ast::ExprRef, arena: ast::Arena) ast::Walked {
+    let e: ast::Expr = arena.expr(ref)
+    let name: String = w.name
+    let owner: ?String = w.owner
+    let prefix: String = w.prefix
+    let plain: bool = owner == null
+    let kind: ast::ExprKind = e.kind
+    match kind {
+        ast::ExprKind.Name => {
+            if plain && w.names(w.source.spelling(kind.text), name) {
+                w->value(e)
+            }
+        }
+        ast::ExprKind.Call => {
+            if plain && w.names(kind.callee.text(w.source), name) {
+                w->add(e, arena.operands.get(kind.args))
+            }
+        }
+        ast::ExprKind.PathCall => {
+            if (
+                plain
+                && prefix != ""
+                && kind.module.text(w.source) == prefix
+                && kind.name.text(w.source) == name
+            ) {
+                if kind.value {
+                    w->value(e)
+                } else {
+                    w->add(e, arena.operands.get(kind.args))
+                }
+            }
+        }
+        ast::ExprKind.MethodCall => {
+            if owner != null && kind.name.text(w.source) == name {
+                let base: ast::ExprKind = arena.expr(parser::strip_parens(kind.object, arena)).kind
+                match base {
+                    ast::ExprKind.Name => {
+                        if w.names(unargued(w.source.spelling(base.text)), unargued(owner)) {
+                            w->add(e, arena.operands.get(kind.args))
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        _ => {}
+    }
+    return ast::Walked.Descend
+}
+
+pub fn (_: mut AttachWalk)->assign(_: ast::Assign, _: ast::Arena) ast::Walked {
+    return ast::Walked.Descend
+}
+
+pub fn (_: mut AttachWalk)->ret(_: ast::Return, _: ast::Arena) ast::Walked {
+    return ast::Walked.Descend
+}
+
+pub fn (_: mut AttachWalk)->loop(_: ast::For, _: ast::Arena) ast::Walked {
+    return ast::Walked.Descend
+}
+
+pub fn (w: AttachWalk).names(written: String, bare: String) bool {
+    if w.prefix == "" {
+        return written == bare
+    }
+    return written == "${w.prefix}::${bare}"
+}
+
+fn unargued(s: String) String in s {
+    return s[..<(s.index_of("<") ?? s.len())]
+}
+
+pub fn (w: mut AttachWalk)->value(e: ast::Expr) {
+    w.values->push(AttachValue{ start: e.start, end: e.end })
+}
+
+pub fn (w: mut AttachWalk)->add(e: ast::Expr, args: []ast::ExprRef) {
+    if args.len() == w.arity {
+        w.calls->push(AttachCall{ site: e, args: args.clone() })
+    }
+}
+
+pub fn (call: AttachCall).value_of(arena: ast::Arena) AttachReceiver {
+    let e: ast::Expr = arena.expr(call.args[0])
+    let first: ast::Expr
+    match e.kind {
+        ast::ExprKind.BorrowMut => first = arena.expr(e.kind.value)
+        _ => first = e
+    }
+    let wrap: bool
+    match first.kind {
+        ast::ExprKind.Unary,
+        ast::ExprKind.Binary,
+        ast::ExprKind.If,
+        ast::ExprKind.Match,
+        ast::ExprKind.Int,
+        ast::ExprKind.Float,
+        ast::ExprKind.Try,
+        ast::ExprKind.Give => wrap = true
+        _ => wrap = false
+    }
+    return AttachReceiver{ first: first, wrap: wrap }
+}
+
+pub fn (call: AttachCall).on_value(w: AttachWalk) String {
+    let value: AttachReceiver = call.value_of(w.arena)
+    let first: ast::Expr = value.first
+    let source: String = w.source.text
+    let receiver: String = source[usize(first.start)..<usize(first.end)]
+    var s: String = ""
+    if value.wrap {
+        s->append("(${receiver})")
+    } else {
+        s->append(receiver)
+    }
+    if w.arrow {
+        s->append("->")
+    } else {
+        s->append(".")
+    }
+    s->append("${w.name}(")
+    for i, a in call.args[1..] {
+        if i != 0 {
+            s->append(", ")
+        }
+        let e: ast::Expr = w.arena.expr(a)
+        s->append(source[usize(e.start)..<usize(e.end)])
+    }
+    s->append(")")
+    return s
+}
+
+pub fn (call: AttachCall).on_value_pieces(
+    w: AttachWalk,
+    file: ?String,
+    pieces: mut List<diag::Piece>,
+) {
+    let value: AttachReceiver = call.value_of(w.arena)
+    let start: String
+    let close: String
+    if value.wrap {
+        start = "("
+        close = ")"
+    } else {
+        start = ""
+        close = ""
+    }
+    let dot: String
+    if w.arrow {
+        dot = "${close}->${w.name}("
+    } else {
+        dot = "${close}.${w.name}("
+    }
+    pieces->push(
+        diag::Piece{
+            start: call.site.start,
+            end: value.first.start,
+            text: own start,
+            file: file.clone(),
+        },
+    )
+    if call.args.len() == 1 {
+        pieces->push(
+            diag::Piece{
+                start: value.first.end,
+                end: call.site.end,
+                text: "${dot})",
+                file: file.clone(),
+            },
+        )
+    } else {
+        let after: u32 = w.arena.expr(call.args[1]).start
+        let gap: String = w.source.text[usize(value.first.end)..<usize(after)]
+        let line: String = gap[(gap.index_of("\n") ?? gap.len())..]
+        pieces->push(
+            diag::Piece{
+                start: value.first.end,
+                end: after,
+                text: "${dot}${line}",
+                file: file.clone(),
+            },
+        )
+    }
+}
+
+pub fn (u: Unit).attachment_calls(defining: diag::Source, f: ast::Fn, io: std::Io) ?AttachWalk {
+    if u.src.in_std != defining.in_std {
+        return null
+    }
+    var prefix = ""
+    if u.src.module != defining.module {
+        if !f.public {
+            return null
+        }
+        for imp in u.file.imports {
+            let i: ast::Import = imp
+            if i.path == defining.module {
+                prefix = i.binds(u.src).clone()
+                break
+            }
+        }
+        if prefix == "" {
+            return null
+        }
+    }
+    var src: diag::Source = u.src.clone()
+    var ignored = diag::DiagnosticList{ .. }
+    let read: ast::File!parser::Error
+    if src.in_std {
+        read = parser::parse_std(mut src, mut ignored, io)
+    } else {
+        read = parser::parse(mut src, mut ignored, io)
+    }
+    if read.error != null {
+        return null
+    }
+    let owner: ?ast::Name = f.owner
+    let owner_text: ?String
+    if owner != null {
+        owner_text = owner.text(defining).clone()
+    } else {
+        owner_text = null
+    }
+    var w = AttachWalk{
+        source: own src,
+        arena: ast::Arena.new(),
+        prefix: own prefix,
+        name: f.name.text(defining).clone(),
+        owner: own owner_text,
+        arity: f.params.len(),
+        arrow: f.params[0].is_mut(),
+        ..
+    }
+    for d in read.decls {
+        match d {
+            ast::Decl.Func => {
+                if !d.value.synthetic_twin {
+                    ast::walk(d.value.body, read.arena, mut w)
+                }
+            }
+            ast::Decl.Test => ast::walk(d.value.body, read.arena, mut w)
+            _ => {}
+        }
+    }
+    w.arena = own read.arena
+    return w
+}

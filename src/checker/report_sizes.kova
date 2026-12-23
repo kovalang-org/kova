@@ -1,10 +1,12 @@
 //! Report the first oversized written type, not every enclosing value or
 //! the implementation types created while instantiating a generic field.
+
 import c
 import std
-import kova_compiler::host
 import kova_compiler::checked
 import kova_compiler::diag
+import kova_compiler::host
+import kova_compiler::tables
 
 const SIZE_LIMIT: String = "2^50 bytes (1 PiB) or more, past any machine's memory, and no value may"
 
@@ -27,15 +29,15 @@ fn size_held(i: u32) SizeWalk {
     return SizeWalk{ index: i, .. }
 }
 
-fn (h: mut SizeWalk)->next_part(store: TypeStore) ?u32 {
+fn (h: mut SizeWalk)->next_part(store: tables::TypeStore) ?u32 {
     for h.variant < store.lists(h.index) {
-        let fields: []Field = store.list(h.index, h.variant)
+        let fields: []tables::Field = store.list(h.index, h.variant)
         if h.field == fields.len() {
             h.variant += 1
             h.field = 0
             continue
         }
-        let f: Field = fields[h.field]
+        let f: tables::Field = fields[h.field]
         let b: checked::Type = f.type.base()
         var t: checked::Type = b
         if b.is_union() && !h.error_side {
@@ -55,29 +57,21 @@ fn (h: mut SizeWalk)->next_part(store: TypeStore) ?u32 {
     return null
 }
 
-fn (r: DeclarationRuns).contains_declaration(i: u32) bool {
-    return i < r.prefix_end || (r.start <= i && i < r.end)
-}
-
-fn (layouts: Layouts).size_of(t: checked::Type) u64 {
-    return layouts.of(t).size
-}
-
 struct Sizes {
-    layouts: Layouts,
-    declared: DeclarationRuns,
+    layouts: tables::Layouts,
+    declared: tables::DeclarationRuns,
     states: List<SizeState> = List<SizeState>.new(),
-    units: List<Unit> = List<Unit>.new(),
+    units: List<tables::Unit> = List<tables::Unit>.new(),
     answer: SizeState = SizeState.Unknown,
-    failure: ?BodyError = null,
+    failure: ?tables::BodyError = null,
 }
 
 struct SizeIndex {
     slot: u32,
 }
 
-fn (c: mut Rules)->report_sizes(s: mut Sizes) !BodyError {
-    let declared: DeclarationRuns = s.declared
+fn (c: mut Rules)->report_sizes(s: mut Sizes) !tables::BodyError {
+    let declared: tables::DeclarationRuns = s.declared
     let end: u32 = c.input.types.len()
     var big = false
     for i in declared.start..<end {
@@ -104,7 +98,7 @@ fn (c: mut Rules)->report_sizes(s: mut Sizes) !BodyError {
     }
     for i in 0..<end {
         if s.states[usize(i)] == SizeState.Uncovered && !inner[usize(i)] {
-            var seen: ?Seen = (try c->info_at(i)).seen
+            var seen: ?tables::Seen = (try c->info_at(i)).seen
             if seen == null {
                 let fallback: u32
                 if declared.start < end {
@@ -112,7 +106,7 @@ fn (c: mut Rules)->report_sizes(s: mut Sizes) !BodyError {
                 } else {
                     fallback = 0
                 }
-                seen = Seen{ src: (try c->info_at(fallback)).src, at: 0, written: false }
+                seen = tables::Seen{ src: (try c->info_at(fallback)).src, at: 0, written: false }
             }
             try c->too_big_error(i, s.layouts, s.units, seen.src, seen.at)
             c->cover_size(i, mut s)
@@ -121,7 +115,7 @@ fn (c: mut Rules)->report_sizes(s: mut Sizes) !BodyError {
 }
 
 export fn size_state_continue(c: mut Rules, at: SizeIndex, s: mut Sizes) {
-    let result: SizeState!BodyError = c->size_state(at.slot, mut s)
+    let result: SizeState!tables::BodyError = c->size_state(at.slot, mut s)
     s.failure = result.error
     if result.error == null {
         s.answer = result
@@ -129,7 +123,7 @@ export fn size_state_continue(c: mut Rules, at: SizeIndex, s: mut Sizes) {
 }
 
 #c(blocks)
-fn (c: mut Rules)->size_state(i: u32, s: mut Sizes) SizeState!BodyError {
+fn (c: mut Rules)->size_state(i: u32, s: mut Sizes) SizeState!tables::BodyError {
     if host::stack_low() {
         let at = SizeIndex{ slot: i }
         let err: i32 = c::kova_host_fresh_stack(size_state_continue, mut c, at, mut s)
@@ -160,13 +154,13 @@ fn (c: mut Rules)->size_state(i: u32, s: mut Sizes) SizeState!BodyError {
             covered = true
         }
     }
-    let row: TypeRow = try c->info_at(i)
-    let seen: ?Seen = row.seen
+    let row: tables::TypeRow = try c->info_at(i)
+    let seen: ?tables::Seen = row.seen
     s.states[usize(i)] = SizeState.Uncovered
     if covered {
         s.states[usize(i)] = SizeState.Covered
     } else if s.declared.contains_declaration(i) {
-        let origin: SourceRef = row.src
+        let origin: tables::SourceRef = row.src
         let at: u32 = row.name_start
         try c->too_big_error(i, s.layouts, s.units, origin, at)
         c->cover_size(i, mut s)
@@ -200,33 +194,22 @@ fn (c: mut Rules)->cover_size(i: u32, s: mut Sizes) {
     }
 }
 
-fn (layouts: Layouts).size_text(t: checked::Type) String {
-    if layouts.too_big(t) {
-        return "2^50 bytes or more"
-    }
-    let size: u64 = layouts.size_of(t)
-    if size == 1 {
-        return "1 byte"
-    }
-    return "${size} bytes"
-}
-
 fn (c: mut Rules)->too_big_error(
     i: u32,
-    layouts: Layouts,
-    units: []Unit,
-    origin: SourceRef,
+    layouts: tables::Layouts,
+    units: []tables::Unit,
+    origin: tables::SourceRef,
     at: u32,
-) !BodyError {
+) !tables::BodyError {
     let src: diag::Source
     match origin {
-        SourceRef.File => src = units[usize(origin.index)].src
+        tables::SourceRef.File => src = units[usize(origin.index)].src
         _ => panic("oversized type without a package source")
     }
-    let row: TypeRow = c.input.types.row(i)
+    let row: tables::TypeRow = c.input.types.row(i)
     let t: checked::Type = checked::Type.of_named(i)
-    let name: String = field_type_name(t, src, units, c.input.types)
-    let record: ?ForeignLayout = c.input.types.record_layout(t)
+    let name: String = tables::field_type_name(t, src, units, c.input.types)
+    let record: ?tables::ForeignLayout = c.input.types.record_layout(t)
     if record != null && record.layout != null {
         c.diags->add(
             src,
@@ -240,7 +223,7 @@ fn (c: mut Rules)->too_big_error(
     let count: ?u64 = row.array
     if count != null {
         let item: checked::Type = c.input.types.fields(i)[0].type
-        let item_name: String = field_type_name(item, src, units, c.input.types)
+        let item_name: String = tables::field_type_name(item, src, units, c.input.types)
         c.diags->add(
             src,
             at,
@@ -272,14 +255,14 @@ fn (c: mut Rules)->too_big_error(
         c.diags->add(src, at, "type-too-big", "`${name}` takes ${SIZE_LIMIT}", null)
         return
     }
-    let fields: []Field = c.input.types.list(i, variant)
-    let f: Field = fields[big_index]
+    let fields: []tables::Field = c.input.types.list(i, variant)
+    let f: tables::Field = fields[big_index]
     var field: String = "`${f.name}`"
-    let variants: ?List<Variant> = c.input.types.variants(i)
+    let variants: ?List<tables::Variant> = c.input.types.variants(i)
     if variant != 0 && variants != null {
         field->append(" of `${variants[variant - 1].name.text}`")
     }
-    let message = "`${name}` takes ${SIZE_LIMIT}: its biggest field, ${field}, ${diag::an(field_type_name(f.type, src, units, c.input.types))}, takes ${layouts.size_text(f.type)}"
+    let message = "`${name}` takes ${SIZE_LIMIT}: its biggest field, ${field}, ${diag::an(tables::field_type_name(f.type, src, units, c.input.types))}, takes ${layouts.size_text(f.type)}"
     var same: usize = 0
     for other in fields {
         if !other.is_indirect && other.type == f.type {
@@ -292,19 +275,19 @@ fn (c: mut Rules)->too_big_error(
     let written: checked::Type = c.input.types.list(g, variant)[big_index].type
     if g != i {
         field->append(
-            ", where `${field_type_name(checked::Type.of_named(g), src, units, c.input.types)}` declares it,",
+            ", where `${tables::field_type_name(checked::Type.of_named(g), src, units, c.input.types)}` declares it,",
         )
     }
     var item: ?checked::Type = null
     if !is_indirect {
         let k: ?u32 = written.base().named_index()
         if k != null && (try c->info_at(k)).array != null {
-            item = (try c->info_at(k)).fields[0].type
+            item = c.input.types.fields(k)[0].type
         }
     }
     let fix: String
     if item != null {
-        fix = "make ${field} a `List<${field_type_name(item, src, units, c.input.types)}>`, which grows as the program runs"
+        fix = "make ${field} a `List<${tables::field_type_name(item, src, units, c.input.types)}>`, which grows as the program runs"
     } else if same > 1 {
         fix = "hold ${field} `indirect`, on the heap; a tree is one type that holds its branches through `indirect` fields, not a type for each level"
     } else {

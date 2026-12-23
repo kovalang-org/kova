@@ -1,9 +1,10 @@
 import std
-import kova_compiler::parser
 import std::testing
 import kova_compiler::ast
 import kova_compiler::checked
 import kova_compiler::diag
+import kova_compiler::parser
+import kova_compiler::tables
 
 test "a chained initializer must still begin with its resulting type" {
     var c: Rules = trial_rules()
@@ -235,7 +236,7 @@ test "a method that never reads its receiver is told to go on the type" (io: std
     var c: Rules = trial_rules()
     c.input.name = "peek"
     let t: checked::Type = c.input.types->append(
-        TypeRow{ name: "Bucket", src: SourceRef.Std{ index: 0 }, .. },
+        tables::TypeRow{ name: "Bucket", src: tables::SourceRef.Std{ index: 0 }, .. },
     )
     c.input.params->push(t)
     c.src = diag::Source.init("job.kova", "fn (b: Bucket).peek() {}")
@@ -322,11 +323,11 @@ test "borrowed callback calls use an indirect callee and a return cannot keep it
         var c: Rules = trial_rules()
         c.input.request_types = true
         let callback: checked::Type = c.input.types->append(
-            TypeRow{
+            tables::TypeRow{
                 name: "fn() bool",
-                src: SourceRef.File{ index: 0 },
+                src: tables::SourceRef.File{ index: 0 },
                 args: List<checked::Type>.from([checked::BOOL]),
-                func: FuncShape{ modes: List<ParamMode>.new(), ret: true },
+                func: tables::FuncShape{ modes: List<tables::ParamMode>.new(), ret: true },
                 ..
             },
         )
@@ -367,7 +368,12 @@ test "taking a cleanup owner is useful even when it is never read" (io: std::Io)
     for cleanup in [false, true] {
         var c: Rules = trial_rules()
         let t: checked::Type = c.input.types->append(
-            TypeRow{ name: "Token", src: SourceRef.File{ index: 0 }, drops: cleanup, .. },
+            tables::TypeRow{
+                name: "Token",
+                src: tables::SourceRef.File{ index: 0 },
+                drops: cleanup,
+                ..
+            },
         )
         c.input.params->push(t)
         var s = Walk{ out: checked::Bodies.new(), .. }
@@ -422,7 +428,7 @@ test "main warnings render the signature without just the unused parameter" (io:
 
 test "array constructors show the full length; literals need a hole" (io: std::Io) {
     var c: Rules = trial_rules()
-    c.input.types.std_origin = SourceRef.Std{ index: 0 }
+    c.input.types->set_std_source(tables::SourceRef.Std{ index: 0 })
     let t: checked::Type = c.input.types->array(2, checked::BOOL)
     c.input.request_types = true
     c.input.result = t
@@ -585,7 +591,7 @@ test "a read is only offered above a writable name when its own names are bound 
         "let a = mut x[0]\nvar n: u32 = 0\nif true {\nlet k: usize = 1\nn = x[k]\n}\na.* = 2\nreturn n",
     ] {
         var c: Rules = trial_rules()
-        c.input.types.std_origin = SourceRef.Std{ index: 0 }
+        c.input.types->set_std_source(tables::SourceRef.Std{ index: 0 })
         c.input.params->push(c.input.types->array(4, checked::TYPE_U32))
         c.input.result = checked::TYPE_U32
         var s = Walk{ out: checked::Bodies.new(), .. }
@@ -632,10 +638,14 @@ test "an owner is copied above a writable name, and moving it is no read" (io: s
     ]
     for i, text in bodies {
         var c: Rules = trial_rules()
-        c.input.types.std_origin = SourceRef.Std{ index: 0 }
-        var holder = TypeRow{ name: "Holder", src: c.input.source_ref, .. }
-        holder.fields->push(Field{ name: "v", start: 0, type: checked::STRING, public: true, .. })
-        holder.fields->push(Field{ name: "n", start: 0, type: checked::TYPE_U32, public: true, .. })
+        c.input.types->set_std_source(tables::SourceRef.Std{ index: 0 })
+        var holder = tables::TypeRow{ name: "Holder", src: c.input.source_ref, .. }
+        holder->add_field(
+            tables::Field{ name: "v", start: 0, type: checked::STRING, public: true, .. },
+        )
+        holder->add_field(
+            tables::Field{ name: "n", start: 0, type: checked::TYPE_U32, public: true, .. },
+        )
         c.input.params->push(c.input.types->append(own holder))
         for j, name in ["size", "put", "take"] {
             let t: checked::Type
@@ -644,7 +654,7 @@ test "an owner is copied above a writable name, and moving it is no read" (io: s
             } else {
                 t = checked::STRING
             }
-            var f: Callee = call_reader(checked::TYPE_U32)
+            var f: tables::Callee = call_reader(checked::TYPE_U32)
             f.slot = u32(j + 1)
             f.types.params->push(call_param(t, false))
             f.types.params[1].owned = j == 2
@@ -687,7 +697,7 @@ test "a narrowed optional in a writable success lends the slot, not the error" (
     c.input.export_facts = true
     c.input.demand = BodyDemand.Packet
     let failure: checked::Type = c.input.types->append(
-        TypeRow{ name: "Bad", src: SourceRef.File{ index: 0 }, .. },
+        tables::TypeRow{ name: "Bad", src: tables::SourceRef.File{ index: 0 }, .. },
     )
     c.input.params->push(failure.optional())
     c.input.result = failure.optional().error_union(failure)
@@ -744,9 +754,9 @@ test "a predicate cast depends on the first test, not a skipped operand" (io: st
 test "reading a temporary error borrows its owned result for the statement" (io: std::Io) {
     var c: Rules = trial_rules()
     let failure: checked::Type = c.input.types->append(
-        TypeRow{ name: "Bad", src: SourceRef.File{ index: 0 }, .. },
+        tables::TypeRow{ name: "Bad", src: tables::SourceRef.File{ index: 0 }, .. },
     )
-    var get: Callee = call_reader(checked::BOOL)
+    var get: tables::Callee = call_reader(checked::BOOL)
     get.types.ret = checked::STRING.error_union(failure)
     c.input.callees->put("get", own get)
     c.input.demand = BodyDemand.Packet
@@ -781,7 +791,7 @@ test "a free call borrows a later argument and carries its writable mode on the 
     c.input.demand = BodyDemand.Packet
     c.input.params->push(checked::TYPE_U32)
     c.input.result = checked::TYPE_U32
-    var f: Callee = call_reader(checked::BOOL)
+    var f: tables::Callee = call_reader(checked::BOOL)
     f.types.params->push(call_param(checked::TYPE_U32, true))
     f.types.ret = checked::TYPE_U32
     f.place = checked::ResultPlace.Whole
@@ -816,9 +826,9 @@ test "only failure cleanup may leave a live writer" {
 
 test "an installed tag calculation is guarded only under comparison" {
     let c: Rules = trial_rules()
-    var f: Callee = call_reader(checked::STRING)
+    var f: tables::Callee = call_reader(checked::STRING)
     f.short = "hmac"
-    f.access.src = SourceRef.Std{ index: 0 }
+    f.access.src = tables::SourceRef.Std{ index: 0 }
     var s = Walk{ out: checked::Bodies.new(), .. }
     let e = ast::ExprRef{ index: 1 }
     s->callee_rules(f, c.file.arena, e)
@@ -852,7 +862,7 @@ test "an optional place returned by a branch wraps the called place" (io: std::I
     c.input.result = checked::STRING.optional()
     c.input.place = checked::ResultPlace.Maybe
     c.input.view = 0
-    var f: Callee = call_reader(checked::STRING)
+    var f: tables::Callee = call_reader(checked::STRING)
     f.types.params[0].writable = true
     f.types.ret = checked::STRING
     f.place = checked::ResultPlace.Whole
@@ -873,13 +883,13 @@ test "a writable return propagates the lending call's failure before lending suc
     c.input.export_facts = true
     c.input.demand = BodyDemand.Packet
     let failure: checked::Type = c.input.types->append(
-        TypeRow{ name: "Bad", src: SourceRef.File{ index: 0 }, .. },
+        tables::TypeRow{ name: "Bad", src: tables::SourceRef.File{ index: 0 }, .. },
     )
     c.input.params->push(checked::STRING)
     c.input.result = checked::STRING.error_union(failure)
     c.input.place = checked::ResultPlace.Whole
     c.input.view = 0
-    var f: Callee = call_reader(checked::STRING)
+    var f: tables::Callee = call_reader(checked::STRING)
     f.types.params[0].writable = true
     f.types.ret = c.input.result
     f.place = checked::ResultPlace.Whole
@@ -900,15 +910,15 @@ test "a projected store tries only the lending call" (io: std::Io) {
     var c: Rules = trial_rules()
     c.input.export_facts = true
     c.input.demand = BodyDemand.Packet
-    var row = TypeRow{ name: "Cell", src: SourceRef.File{ index: 0 }, .. }
-    row.fields->push(Field{ name: "n", start: 0, type: checked::TYPE_U32, public: true, .. })
+    var row = tables::TypeRow{ name: "Cell", src: tables::SourceRef.File{ index: 0 }, .. }
+    row->add_field(tables::Field{ name: "n", start: 0, type: checked::TYPE_U32, public: true, .. })
     let cell: checked::Type = c.input.types->append(own row)
     let failure: checked::Type = c.input.types->append(
-        TypeRow{ name: "Bad", src: SourceRef.File{ index: 0 }, .. },
+        tables::TypeRow{ name: "Bad", src: tables::SourceRef.File{ index: 0 }, .. },
     )
     c.input.params->push(cell)
     c.input.result = checked::VOID.error_union(failure)
-    var f: Callee = call_reader(cell)
+    var f: tables::Callee = call_reader(cell)
     f.types.params[0].writable = true
     f.types.ret = cell.error_union(failure)
     f.place = checked::ResultPlace.Whole
@@ -970,13 +980,13 @@ test "folded conversions preserve width and do not hide zero divisors" (io: std:
 test "new first records written dependencies" (io: std::Io) {
     var w = BodyWorkspace.new()
     var c: Rules = trial_rules()
-    let n = Field{ name: "n", start: 3, type: checked::TYPE_U32, public: true, .. }
+    let n = tables::Field{ name: "n", start: 3, type: checked::TYPE_U32, public: true, .. }
     c.input.types->append(
-        TypeRow{
+        tables::TypeRow{
             name: "Crate",
-            src: SourceRef.File{ index: 0 },
+            src: tables::SourceRef.File{ index: 0 },
             public: true,
-            fields: List<Field>.from([own n]),
+            parts: tables::RowParts.of(List<tables::Field>.from([own n]), null),
             settled: true,
             ..
         },
@@ -990,7 +1000,7 @@ test "new first records written dependencies" (io: std::Io) {
     for _ in 0..<2 {
         try w->check_deferred(mut c.out, mut c.src, mut c.file, 0, mut c.input, mut c.diags, io)
         testing::expect(w.walk.accepted != null)
-        let seen: ?Seen = c.input.types.row(0).seen
+        let seen: ?tables::Seen = c.input.types.row(0).seen
         testing::expect(seen != null && seen.written && seen.at == 25)
     }
 }
@@ -1000,7 +1010,7 @@ test "inferred writable edits distinguish an optional slot from an optional plac
     c.input.request_types = true
     c.input.params->push(checked::TYPE_U32.optional())
     c.input.params->push(checked::TYPE_U32)
-    var f: Callee = call_reader(checked::TYPE_U32)
+    var f: tables::Callee = call_reader(checked::TYPE_U32)
     f.types.params[0].writable = true
     f.types.ret = checked::TYPE_U32.optional()
     f.place = checked::ResultPlace.Maybe
@@ -1026,9 +1036,15 @@ test "an inferred borrow of a narrowed field names it as declared" (io: std::Io)
     ]
     for i, text in texts {
         var c: Rules = trial_rules()
-        var row = TypeRow{ name: "Cell", src: SourceRef.File{ index: 0 }, .. }
-        row.fields->push(
-            Field{ name: "n", start: 0, type: checked::TYPE_U32.optional(), public: true, .. },
+        var row = tables::TypeRow{ name: "Cell", src: tables::SourceRef.File{ index: 0 }, .. }
+        row->add_field(
+            tables::Field{
+                name: "n",
+                start: 0,
+                type: checked::TYPE_U32.optional(),
+                public: true,
+                ..
+            },
         )
         let cell: checked::Type = c.input.types->append(own row)
         c.input.params->push(cell)
@@ -1068,7 +1084,7 @@ test "returning a nullable loan requires its present payload" (io: std::Io) {
         c.input.result = checked::TYPE_U32.optional()
         c.input.place = checked::ResultPlace.Maybe
         c.input.view = 0
-        var f: Callee = call_reader(checked::TYPE_U32)
+        var f: tables::Callee = call_reader(checked::TYPE_U32)
         f.types.params[0].writable = true
         f.types.ret = c.input.result
         f.place = checked::ResultPlace.Maybe
@@ -1092,9 +1108,9 @@ test "an inferred annotation repeats only the original alias and array bound" {
     var c: Rules = trial_rules()
     try c.input.type_names->claim(null, "Amount", 3)
     try c.input.consts.by_name->claim(null, "N", 5)
-    var w = RulesAliasSpelling{ text: "[N]Amount", declaration: null, .. }
-    w.references->push(RulesAliasReference{ text: "Amount", index: 3, constant: false })
-    w.references->push(RulesAliasReference{ text: "N", index: 5, constant: true })
+    var w = tables::RulesAliasSpelling{ text: "[N]Amount", declaration: null, .. }
+    w.references->push(tables::RulesAliasReference{ text: "Amount", index: 3, constant: false })
+    w.references->push(tables::RulesAliasReference{ text: "N", index: 5, constant: true })
     testing::expect(c.input.can_repeat(c.src, w))
     w.references[0].index = 7
     testing::expect(!c.input.can_repeat(c.src, w))
@@ -1140,10 +1156,15 @@ test "a short declaration chooses its replacement at the last write" (io: std::I
 test "writer exits report in declaration order without changing failed exits" (io: std::Io) {
     var c: Rules = trial_rules()
     let t: checked::Type = c.input.types->append(
-        TypeRow{ name: "Sink", src: SourceRef.File{ index: 0 }, used_up: ObjectRef{ id: 0 }, .. },
+        tables::TypeRow{
+            name: "Sink",
+            src: tables::SourceRef.File{ index: 0 },
+            used_up: tables::ObjectRef{ id: 0 },
+            ..
+        },
     )
-    c.input.types.used_up_marks->push(
-        UsedUp{
+    c.input.types->add_used_up(
+        tables::UsedUp{
             ends: List<String>.from(["end"]),
             what: "a sink",
             lost: "writes would be lost",
@@ -1178,7 +1199,7 @@ test "a lane comparison inserts the mask type, not its operand alias" (io: std::
 }
 
 test "a marked worker publishes its value but a dropped call still needs a report" {
-    var f: Callee = call_reader(checked::TYPE_U32)
+    var f: tables::Callee = call_reader(checked::TYPE_U32)
     f.types.ret = checked::TYPE_U32
     f.must_use = true
     var s = Walk{ out: checked::Bodies.new(), discard_depth: 1, spawn_depth: 1, depth: 1, .. }
@@ -1286,12 +1307,23 @@ test "a writable optional is not an optional place" (io: std::Io) {
 test "unused parameter warnings spell nullable C data pointers by their handle" {
     var c: Rules = trial_rules()
     let target: checked::Type = c.input.types->append(
-        TypeRow{ name: "c::File", src: c.input.source_ref, c_record: ObjectRef{ id: 0 }, .. },
+        tables::TypeRow{
+            name: "c::File",
+            src: c.input.source_ref,
+            c_record: tables::ObjectRef{ id: 0 },
+            ..
+        },
     )
     c.input.types->finish_record(
         0,
-        ForeignLayout{ header: 0, spelling: "File", record: 0, pointer_shown: "c::Handle", .. },
-        List<Field>.new(),
+        tables::ForeignLayout{
+            header: 0,
+            spelling: "File",
+            record: 0,
+            pointer_shown: "c::Handle",
+            ..
+        },
+        List<tables::Field>.new(),
     )
     let p: checked::Type = c.input.types->pointer(target)
     testing::expect(c.input.warning_spelling(c.src, p.optional()) == "c::Handle")

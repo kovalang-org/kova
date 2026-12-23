@@ -1,0 +1,1023 @@
+//! What the checker asks of a type beside its row: answers made from the rows of the store.
+
+import std
+import kova_compiler::ast
+import kova_compiler::checked
+import kova_compiler::diag
+import kova_compiler::image
+
+// One report of each missing capability in a body.
+pub fn (k: RulesCapability).lacked_bit() u64 {
+    match k {
+        RulesCapability.Io => return 1
+        RulesCapability.Cpu => return 2
+        RulesCapability.Capability => return 4
+    }
+}
+
+pub fn (types: TypeStore).implements_cleanup(t: checked::Type) bool {
+    let i: ?u32 = t.named_index()
+    return i != null && types.row(i).drops
+}
+
+pub fn numeric_habit(text: String) ?String {
+    if numeric_constraint(text) != 0 {
+        return null
+    }
+    let colon: ?usize = text.last_index_of("::")
+    let start: usize
+    if colon == null {
+        start = 0
+    } else {
+        start = colon + 2
+    }
+    match text[start..] {
+        "Number", "Num", "Numeric" => return "std::Number"
+        "Integer", "Int", "PrimInt", "Integral", "BinaryInteger", "Unsigned" => {
+            return "std::Integer"
+        }
+        "Float", "Real", "FloatingPoint" => return "std::Float"
+        "Signed", "SignedNumeric" => return "std::Signed"
+        _ => return null
+    }
+}
+
+pub fn capability_source(name: String) ?String {
+    match name {
+        "std::Io" => return "start-up gives `main` one, and the test runner a test that takes one"
+        "std::Cpu" => return "a program derives one with `let cpu = io.cpu()`"
+        "std::Capability" => return "a program uses `io: std::Io` or derives `let cpu = io.cpu()`"
+        _ => return null
+    }
+}
+
+// A `List`, `Map` or `Set` of `std`.
+pub fn (s: TypeStore).std_container(t: checked::Type) bool {
+    let i: ?u32 = t.named_index()
+    if i == null {
+        return false
+    }
+    let r: TypeRow = s.row(i)
+    if r.param || !r.src.in_std() {
+        return false
+    }
+    let name: String = s.row(r.decl(i)).name
+    let bare: String = name.trim_prefix("std::")
+    return bare == "List" || bare == "Map" || bare == "Set"
+}
+
+pub fn (types: TypeStore).holds_param(t: checked::Type, p: checked::Type) bool {
+    var pending = List<checked::Type>.new()
+    pending->push(t)
+    for let item = pending->pop() {
+        if item == checked::ERR {
+            continue
+        }
+        let b: checked::Type = item.base()
+        if b.is_union() {
+            pending->push(b.union_error())
+            pending->push(b.union_value())
+            continue
+        }
+        if b == p {
+            return true
+        }
+        let i: ?u32 = b.named_index()
+        if i != null {
+            let info: TypeRow = types.row(i)
+            if info.open && !info.param && info.generic != i {
+                var j: usize = info.args.len()
+                for j != 0 {
+                    j -= 1
+                    pending->push(info.args[j])
+                }
+            }
+        }
+    }
+    return false
+}
+
+pub enum RulesWriterExit implements std::Equality {
+    End,
+    Return,
+    Break,
+    Continue,
+    Assign,
+    NextPass,
+}
+
+pub fn (types: TypeStore).literal_formatter(decl: u32) bool {
+    let d: TypeRow = types.row(decl)
+    return d.src.in_std() && !d.is_error && !types.open_struct(decl)
+}
+
+pub fn (types: TypeStore).mentions_parameter(t: checked::Type, parameter: checked::Type) bool {
+    let base: checked::Type = t.base()
+    if base == parameter {
+        return true
+    }
+    if !types.is_open(base) {
+        return false
+    }
+    if base.is_union() {
+        return (
+            types.mentions_parameter(base.union_value(), parameter)
+            || types.mentions_parameter(base.union_error(), parameter)
+        )
+    }
+    let row: ?TypeRow = types.at(base)
+    if row != null {
+        for item in row.args {
+            if types.mentions_parameter(item, parameter) {
+                return true
+            }
+        }
+    }
+    return false
+}
+
+// The most structs and enums `view_copies` goes into past the first.
+const COPIES_DEPTH: u32 = 16
+
+// Whether a view of `t`, a struct or an enum, is held as a copy, not by
+// address: each field is a number, a `bool`, a `String`, a slice, an optional
+// of one, or such a struct or enum, at most `COPIES_DEPTH` deep.
+pub fn (s: TypeStore).view_copies(t: checked::Type, depth: u32) bool {
+    if depth > COPIES_DEPTH {
+        return false
+    }
+    let i: ?u32 = t.named_index()
+    if i == null {
+        return false
+    }
+    let r: TypeRow = s.row(i)
+    let held: HeldState = s.held(i)
+    match held {
+        HeldState.Known => return held.held.copies && depth + held.held.copies_depth <= COPIES_DEPTH
+        _ => {}
+    }
+    if (
+        r.open
+        || r.param
+        || r.pointer
+        || r.iface != null
+        || r.func != null
+        || r.array != null
+        || r.c_record != null
+        || r.drops
+        || r.used_up != null
+        || s.row(r.decl(i)).name == SLICE_DECL
+        || s.handle(i)
+        || s.c_owner(i)
+    ) {
+        return false
+    }
+    for k in 0..<s.lists(i) {
+        for f in s.list(i, k) {
+            if !s.field_copies(f, depth) {
+                return false
+            }
+        }
+    }
+    return true
+}
+
+fn (s: TypeStore).field_copies(f: Field, depth: u32) bool {
+    let b: checked::Type = f.type.base()
+    if f.is_indirect || b.is_union() {
+        return false
+    }
+    let i: ?u32 = b.named_index()
+    if b == checked::STRING || i == null {
+        return true
+    }
+    let r: TypeRow = s.row(i)
+    if s.row(r.decl(i)).name == SLICE_DECL && !r.param {
+        return true
+    }
+    return s.view_copies(b, depth + 1)
+}
+
+// The operator's tag, as the prefix's operator table keys it.
+pub fn operator_key_tag(op: ast::Operator) u8 {
+    match op {
+        ast::Operator.Neg => return 0
+        ast::Operator.Add => return 1
+        ast::Operator.Sub => return 2
+        ast::Operator.Mul => return 3
+        ast::Operator.Div => return 4
+        ast::Operator.Eq => return 5
+        ast::Operator.Lt => return 6
+    }
+}
+
+// The fields that hold a `List` or slice's items and their count.
+pub struct RunItems {
+    pub item: checked::Type,
+    pub items: u32,
+    pub count: u32,
+}
+
+pub fn (types: TypeStore).run_items(t: checked::Type) ?RunItems {
+    return types.run_items_in(t, [])
+}
+
+// In a source build of std the List declaration belongs to a file.
+pub fn (types: TypeStore).run_items_in(t: checked::Type, units: []Unit) ?RunItems {
+    let i: ?u32 = t.named_index()
+    if i == null {
+        return null
+    }
+    let r: TypeRow = types.row(i)
+    let g: ?u32 = r.generic
+    if g == null || !r.is_instance(i) {
+        return null
+    }
+    let decl: TypeRow = types.row(g)
+    if !types.is_slice(t) && !(decl.name == "List" && decl.src.in_std_units(units)) {
+        return null
+    }
+    var items: ?u32 = null
+    var count: ?u32 = null
+    for k, f in types.fields(i) {
+        if f.name == "items" {
+            items = u32(k)
+        } else if f.name == "count" {
+            count = u32(k)
+        }
+    }
+    if items == null || count == null || r.args.len() != 1 {
+        return null
+    }
+    return RunItems{ item: r.args[0], items: items, count: count }
+}
+
+// The items of a fixed array; unlike a slice or `List`, it holds them inline.
+pub fn (types: TypeStore).array_item(t: checked::Type) ?checked::Type {
+    let i: ?u32 = t.named_index()
+    if i == null {
+        return null
+    }
+    let row: TypeRow = types.row(i)
+    if row.array == null || !row.is_instance(i) {
+        return null
+    }
+    return row.args[0]
+}
+
+pub fn (types: TypeStore).indirect_part(root: checked::Type, fields: []checked::Part) bool {
+    var t: checked::Type = root
+    var is_indirect = false
+    for part in fields {
+        for t.is_optional() || t.is_union() {
+            if t.is_optional() {
+                t = t.item()
+            } else {
+                t = t.union_value()
+            }
+        }
+        let row_id: ?u32 = t.named_index()
+        if row_id == null {
+            return false
+        }
+        let list: usize
+        if part.variant != null {
+            list = usize(part.variant) + 1
+        } else {
+            list = 0
+        }
+        let field: Field = types.list(row_id, list)[usize(part.field)]
+        t = field.type
+        is_indirect = field.is_indirect
+    }
+    return is_indirect
+}
+
+// The key of a recorded row type, from its name in the writer.
+pub fn row_kind(name: String) u64 {
+    return image::wyhash(0, name)
+}
+
+pub fn (site: FieldSite).plain_record(i: u32) RulesRecordKey {
+    if site.list == 0 {
+        return types_record(i)
+    }
+    return types_variant_record(i, site.list - 1)
+}
+
+// The installed List identity is shared by item transport and construction.
+pub fn (s: TypeStore).list_item(t: checked::Type) ?checked::Type {
+    if s.is_slice(t) {
+        return null
+    }
+    let run: ?RunItems = s.run_items(t)
+    if run == null {
+        return null
+    }
+    return run.item
+}
+
+pub struct ListConstructor {
+    pub slot: u32,
+    pub param: ?checked::Type,
+    pub result: checked::Type,
+}
+
+pub fn (types: TypeStore).count_parameter(t: checked::Type, param: checked::Type) u32 {
+    if t == checked::ERR {
+        return 0
+    }
+    let b: checked::Type = t.base()
+    if b.is_union() {
+        return (
+            types.count_parameter(b.union_value(), param)
+            + types.count_parameter(b.union_error(), param)
+        )
+    }
+    let i: ?u32 = b.named_index()
+    if i == null {
+        return 0
+    }
+    if b == param {
+        return 1
+    }
+    let row: TypeRow = types.row(i)
+    var count: u32 = 0
+    if row.generic != i {
+        for a in row.args {
+            count += types.count_parameter(a, param)
+        }
+    }
+    return count
+}
+
+// Parentheses around new text with an operator, where an operator beside it
+// would take part of it.
+pub fn (e: mut RulesEdit)->group(file: String, left: String, kept: String) {
+    let right: String = trim_spaces_start(file[usize(e.end)..])
+    let wrap: bool
+    if e.product {
+        let last: u8 = byte_before(left, 1)
+        wrap = (
+            last == '*'
+            || last == '/'
+            || last == '%'
+            || right.starts_with(".")
+            || right.starts_with("[")
+            || bitwise_beside(left, right)
+        )
+    } else {
+        wrap = after_operator(left) || before_operator(right)
+    }
+    if !e.fragment && wrap && writes_operator(e.text, kept, e.keep != null, e.after) {
+        if e.keep != null {
+            e.text = "(${e.text}"
+            e.after = "${e.after})"
+        } else {
+            e.text = "(${e.text})"
+        }
+    }
+}
+
+pub fn (f: Field).held_in_place() ?u32 {
+    if f.is_indirect {
+        return null
+    }
+    return f.type.base().named_index()
+}
+
+// A type of `std`, other than an error, whose own `format` writes even its
+// literal form, unless it is a struct whose fields are all public.
+pub fn (types: TypeStore).format_is_literal(i: u32) bool {
+    let decl: TypeRow = types.row(i)
+    return (types.producing || decl.src.in_std()) && !decl.is_error && !types.open_struct(i)
+}
+
+// A struct with fields, each of them public.
+fn (types: TypeStore).open_struct(i: u32) bool {
+    if types.row(i).is_enum() || types.fields(i).len() == 0 {
+        return false
+    }
+    for f in types.fields(i) {
+        if !f.public {
+            return false
+        }
+    }
+    return true
+}
+
+// Whether `k`, made from a generic declaration of `std`, has functions its
+// values may need: a cleanup, or `==`, `<` or `hash` it may declare.
+pub fn (types: TypeStore).has_functions(k: u32) bool {
+    let row: TypeRow = types.row(k)
+    if row.open || row.param || row.iface != null || !row.is_instance(k) || !row.src.in_std() {
+        return false
+    }
+    let decl: TypeRow = types.row(row.decl(k))
+    let compared: u8 = std_bit(EQ_TAG) | std_bit(ORD_TAG) | std_bit(HASH_TAG)
+    return decl.drops || (decl.std_ifaces & compared) != 0
+}
+
+pub fn is_library_type_name(name: String) bool {
+    for b in ["String", "List", "Map", "Set"] {
+        if b == name {
+            return true
+        }
+    }
+    return false
+}
+
+pub fn (k: RulesCapability).capability_source() String {
+    match k {
+        RulesCapability.Io => {
+            return "start-up gives `main` one, and the test runner a test that takes one"
+        }
+        RulesCapability.Cpu => return "a program derives one with `let cpu = io.cpu()`"
+        RulesCapability.Capability => {
+            return "a program uses `io: std::Io` or derives `let cpu = io.cpu()`"
+        }
+    }
+}
+
+pub struct RulesTypeNameEntry {
+    pub key: String,
+    pub value: u32,
+}
+
+// Update the declaration bit in place or append a first use in header order.
+fn (u: mut UsedNames)->put_name(name: String, declares: bool) {
+    let at: ?u32 = u.by_name.get(name)
+    if at != null {
+        u.names[usize(at)].declares = declares
+        return
+    }
+    u.by_name->put(name.clone(), u32(u.names.len()))
+    u.names->push(UsedName{ name: name.clone(), declares: declares })
+}
+
+pub fn (types: TypeStore).builtin_compound_assignment(t: checked::Type, op: ast::BinOp) bool {
+    if t.is_number() {
+        return t.is_int() || !op.is_integer_only()
+    }
+    if t.is_lanes() {
+        return lane_operator(t, op)
+    }
+    match op {
+        ast::BinOp.Add, ast::BinOp.Sub, ast::BinOp.Mul => return types.param_numeric_bound(t) != 0
+        _ => return false
+    }
+}
+
+// Before held rows have been memoized, use the body classifier's distinction
+// between a raw data pointer and an exported function address.
+// A failed plain check alone does not prove a move: damaged and recursive
+// declarations also return false. Move diagnostics require Plainness.Not.
+pub fn (types: TypeStore).body_plainness(t: checked::Type) Plainness {
+    var walk = PlainWalk{ callbacks: true, .. }
+    return types.plain_at(t, mut walk)
+}
+
+pub fn (types: TypeStore).body_plain(t: checked::Type) bool {
+    return types.body_plainness(t) == Plainness.Plain
+}
+
+// Whether a type holds one its own declaration rejected. Nothing then says
+// who owns the value: it is moved and dropped as an owner, with no error for
+// where it came from or for a later use. Only a check that failed asks.
+pub fn (types: TypeStore).unjudged(t: checked::Type) bool {
+    let base: checked::Type = t.base()
+    if base.is_union() {
+        return types.unjudged(base.union_value()) || types.unjudged(base.union_error())
+    }
+    let id: ?u32 = base.named_index()
+    if id == null || !types.holds(id) {
+        return false
+    }
+    let known: Plainness = types.body_plainness(base)
+    return known == Plainness.Unknown || known == Plainness.Cycle
+}
+
+// A prefix return spelling wins over the operands. Probe without warming
+// the installed indexes on a speculative job; unknown is not absence.
+pub fn (types: TypeStore).plain_return(src: SourceRef, at: ?u32) bool {
+    if at == null {
+        return true
+    }
+    match src {
+        SourceRef.Std => {
+            let key: u64 = (u64(src.index) << 32) | u64(at)
+            let prefix: ?Prefix = types.installed()
+            if prefix == null {
+                return !types.source_indexes.type_spellings.contains(key)
+            }
+            if types.prefix_indexes.len() != 0 {
+                return !types.prefix_indexes[0].type_spellings.contains(key)
+            }
+            if prefix.live.len() != 0 {
+                return !prefix.live[0].indexes.type_spellings.contains(key)
+            }
+            let indexes: RulesTypeIndexes!RowError = prefix.type_indexes()
+            return indexes.error == null && !indexes.type_spellings.contains(key)
+        }
+        _ => return false
+    }
+}
+
+// An unread owner can be intentional: taking it runs cleanup. This is a
+// cold query over the reachable declarations, including variant fields,
+// never a scan of the type table. A slice owns none of its elements.
+pub fn (types: TypeStore).owner_cleanup(t: checked::Type) ?bool {
+    return types.runs_cleanup(t, false)
+}
+
+pub fn (types: TypeStore).runs_cleanup(t: checked::Type, items: bool) ?bool {
+    if t.base().named_index() == null && !t.base().is_union() {
+        return false
+    }
+    var pending = List<checked::Type>.from([t])
+    var seen = Set<u32>.new()
+    for {
+        let next: ?checked::Type = pending->pop()
+        if next == null {
+            return false
+        }
+        let base: checked::Type = next.base()
+        if base.is_union() {
+            if !items {
+                pending->push(base.union_value())
+                pending->push(base.union_error())
+            }
+            continue
+        }
+        let id: ?u32 = base.named_index()
+        if id == null || seen.contains(id) {
+            continue
+        }
+        seen->add(id)
+        if !types.holds(id) {
+            return null
+        }
+        let row: TypeRow = types.row(id)
+        let decl: u32 = row.decl(id)
+        if !types.holds(decl) {
+            return null
+        }
+        if types.row(decl).name == SLICE_DECL {
+            continue
+        }
+        if items && row.cleanup_through_items(types.row(decl).name) {
+            for arg in row.args {
+                pending->push(arg)
+            }
+            continue
+        }
+        if row.drops || row.param {
+            return true
+        }
+        for k in 0..<types.lists(id) {
+            for field in types.list(id, k) {
+                pending->push(field.type)
+            }
+        }
+    }
+}
+
+pub fn (types: TypeStore).meets_param_bound(src: diag::Source, p: TypeRow, t: checked::Type) bool {
+    if (
+        !p.param
+        || p.constraint_error
+        || t == checked::ERR
+        || t == checked::VOID
+        || t.base().is_union()
+    ) {
+        return false
+    }
+    var numeric: u8 = 0
+    var lanes: ?u8 = null
+    var is_error = false
+    let id: ?u32 = t.base().named_index()
+    if id != null {
+        if !types.holds(id) {
+            return false
+        }
+        let row: TypeRow = types.row(id)
+        if row.c_record != null {
+            let record: ?ForeignLayout = types.record_layout(t.base())
+            if record == null || record.unbuilt != null {
+                return false
+            }
+        }
+        // Scalar fields of an exported record carry no hidden pointer
+        // or ownership restriction. Keep other C layouts out of inference.
+        if row.exported {
+            for field in types.fields(id) {
+                if !field.type.is_number() && field.type != checked::BOOL {
+                    return false
+                }
+            }
+        }
+        if (
+            types.written_capability(t, src) != null
+            || types.iface_in(t) != null
+            || types.slice_in(t) != null
+        ) {
+            return false
+        }
+        if !t.is_optional() {
+            numeric = row.numeric
+            lanes = row.lanes
+            is_error = row.is_error
+        }
+    }
+    if (p.is_error && !is_error) || (p.numeric != 0 && !numeric_meets(p.numeric, t, numeric)) {
+        return false
+    }
+    if p.lanes != null && !lanes_admit(p.lanes, t, lanes) {
+        return false
+    }
+    for target in p.constraints {
+        if !types.holds(target) {
+            return false
+        }
+        // Builtin implementations and conditions on their arguments also
+        // need the line index, not just the nominal declaration.
+        if types.satisfies(t, target) != Has.Yes && !types.wire_proof(t, target) {
+            return false
+        }
+    }
+    for tag in STD_ORDER {
+        if (p.std_ifaces & std_bit(tag)) == 0 {
+            continue
+        }
+        if tag == THREAD_TAG {
+            if types.task_thread_bound(t) != null {
+                return false
+            }
+        } else if types.meets(t, Target.Std{ tag: tag }) != Has.Yes {
+            return false
+        }
+    }
+    return true
+}
+
+pub fn lanes_admit(want: u8, t: checked::Type, have: ?u8) bool {
+    if have != null {
+        return want == have || want == 0 || (want == 2 && have == 1)
+    }
+    if !t.is_vector() {
+        return false
+    }
+    let lane: checked::Type = t.lane()
+    match want {
+        0 => return true
+        1 => return lane.is_float()
+        2 => return lane.is_float() || lane.is_signed()
+        3 => return lane.is_int()
+        _ => return false
+    }
+}
+
+pub fn (types: TypeStore).is_known_type(t: checked::Type) bool {
+    let base: checked::Type = t.base()
+    if base.is_union() {
+        return types.is_known_type(base.union_value()) && types.is_known_type(base.union_error())
+    }
+    let id: ?u32 = base.named_index()
+    return t != checked::ERR && (id == null || types.holds(id))
+}
+
+pub fn (types: TypeStore).uncloned(t: checked::Type, seen: mut List<u32>) ?checked::Type {
+    if t == checked::ERR {
+        return null
+    }
+    let base: checked::Type = t.base()
+    if base.is_union() {
+        let part: ?checked::Type = types.uncloned(base.union_value(), mut seen)
+        if part != null {
+            return part
+        }
+        return types.uncloned(base.union_error(), mut seen)
+    }
+    let id: ?u32 = base.named_index()
+    if id == null || !types.holds(id) || seen.contains(id) {
+        return null
+    }
+    seen->push(id)
+    if types.meets(base, Target.Std{ tag: CLONE_TAG }) != Has.No {
+        return null
+    }
+    let row: TypeRow = types.row(id)
+    // `List<T>` has its own `clone`, for a `T` that has one.
+    if (types.row(row.decl(id)).std_ifaces & std_bit(CLONE_TAG)) != 0 {
+        for arg in row.args {
+            let part: ?checked::Type = types.uncloned(arg, mut seen)
+            if part != null {
+                return part
+            }
+        }
+    } else if !row.drops && !row.param {
+        for i in 0..<types.lists(id) {
+            for f in types.list(id, i) {
+                let part: ?checked::Type = types.uncloned(f.type, mut seen)
+                if part != null {
+                    return part
+                }
+            }
+        }
+    }
+    return base
+}
+
+// Any float, or a parameter that only a float is given for.
+pub fn (types: TypeStore).floats(t: checked::Type) bool {
+    return t.is_float() || grant_met(types.param_numeric_bound(t), RulesGrantKey.Float)
+}
+
+// Whether some instance of `f` has the type `want`. A type that takes with
+// `own` also takes a function that borrows or changes its argument.
+pub fn (types: mut TypeStore)->function_match(
+    f: Callee,
+    want: checked::Type,
+    owner: []checked::Type,
+) Has {
+    let row: ?TypeRow = types.func_of(want).clone()
+    if row == null || row.func == null {
+        return Has.Unknown
+    }
+    let ret: ?checked::Type = f.types.ret
+    if row.func.modes.len() != f.types.params.len() || row.func.ret != (ret != null) {
+        return Has.No
+    }
+    var bound = List<checked::Type>.filled(f.type_params.len(), checked::ERR)
+    for i, t in owner {
+        bound[i] = t
+    }
+    for i, p in f.types.params {
+        let mode: ParamMode = row.func.modes[i]
+        let t: checked::Type = row.args[i]
+        if !types.is_known_type(t) || !types.is_known_type(p.type) {
+            return Has.Unknown
+        }
+        if mode != ParamMode.Own && p.writable != (mode == ParamMode.Mut) {
+            return Has.No
+        }
+        if mode == ParamMode.Borrow && p.owned {
+            // Plain data is taken alike with and without `own`.
+            let unsure: bool = types.unsure
+            if !types->own_means_nothing(t) {
+                if !types.ready || (types.unsure && !unsure) {
+                    return Has.Unknown
+                }
+                return Has.No
+            }
+        }
+        let same: Has = types.type_match(f.type_params, mut bound, p.type, t)
+        if same != Has.Yes {
+            return same
+        }
+    }
+    if ret == null {
+        return Has.Yes
+    }
+    return types.type_match(f.type_params, mut bound, ret, row.args[f.types.params.len()])
+}
+
+fn (types: TypeStore).type_match(
+    params: []checked::Type,
+    bound: mut List<checked::Type>,
+    written: checked::Type,
+    wanted: checked::Type,
+) Has {
+    if !types.is_known_type(written) || !types.is_known_type(wanted) {
+        return Has.Unknown
+    }
+    if written.is_optional() {
+        if !wanted.is_optional() {
+            return Has.No
+        }
+        return types.type_match(params, mut bound, written.item(), wanted.item())
+    }
+    if written.is_union() {
+        if !wanted.is_union() {
+            return Has.No
+        }
+        let value: Has = types.type_match(
+            params,
+            mut bound,
+            written.union_value(),
+            wanted.union_value(),
+        )
+        if value != Has.Yes {
+            return value
+        }
+        return types.type_match(params, mut bound, written.union_error(), wanted.union_error())
+    }
+    if wanted.is_union() {
+        return Has.No
+    }
+    for k, p in params {
+        if p == written {
+            if bound[k] == checked::ERR {
+                bound[k] = wanted
+            }
+            return has_of(bound[k] == wanted)
+        }
+    }
+    let x: ?u32 = written.named_index()
+    let y: ?u32 = wanted.named_index()
+    if wanted.is_optional() || x == null || y == null {
+        return has_of(written == wanted)
+    }
+    let from: TypeRow = types.row(x)
+    let to: TypeRow = types.row(y)
+    if from.generic == null {
+        return has_of(written == wanted)
+    }
+    if from.generic != to.generic || from.args.len() != to.args.len() {
+        return Has.No
+    }
+    if from.pointer && to.args[0] == checked::VOID {
+        return Has.No
+    }
+    for i, arg in from.args {
+        let same: Has = types.type_match(params, mut bound, arg, to.args[i])
+        if same != Has.Yes {
+            return same
+        }
+    }
+    return Has.Yes
+}
+
+pub fn (types: TypeStore).without_value(t: checked::Type) bool {
+    let id: ?u32 = t.named_index()
+    if id == null || types.row(id).c_record == null {
+        return false
+    }
+    let record: ?ForeignLayout = types.record_layout(t)
+    return record != null && record.unbuilt != null
+}
+
+// Whether `t` mentions `p` as something a pointer points at.
+pub fn (types: TypeStore).mentions_under(t: checked::Type, p: checked::Type, under: bool) bool {
+    if t == checked::ERR {
+        return false
+    }
+    let base: checked::Type = t.base()
+    if base.is_union() {
+        return (
+            types.mentions_under(base.union_value(), p, under)
+            || types.mentions_under(base.union_error(), p, under)
+        )
+    }
+    if base == p {
+        return under
+    }
+    let id: ?u32 = base.named_index()
+    if id == null || !types.holds(id) {
+        return false
+    }
+    let row: TypeRow = types.row(id)
+    let inside: bool = under || (row.pointer && row.generic != id)
+    for arg in row.args {
+        if types.mentions_under(arg, p, inside) {
+            return true
+        }
+    }
+    return false
+}
+
+pub fn (types: TypeStore).counts(t: checked::Type) bool {
+    return t.is_int() || grant_met(types.param_numeric_bound(t), RulesGrantKey.Integer)
+}
+
+pub fn (types: TypeStore).untyped(t: checked::Type) bool {
+    return types.pointee(t) == checked::VOID
+}
+
+// An interface may be implemented on a condition over any type inside `t`.
+pub fn (types: TypeStore).wholly_known(t: checked::Type) bool {
+    if !types.is_known_type(t) {
+        return false
+    }
+    let base: checked::Type = t.base()
+    if base.is_union() {
+        return types.wholly_known(base.union_value()) && types.wholly_known(base.union_error())
+    }
+    let id: ?u32 = base.named_index()
+    if id != null {
+        for arg in types.row(id).args {
+            if !types.wholly_known(arg) {
+                return false
+            }
+        }
+    }
+    return true
+}
+
+// Whether `t` is a raw pointer, or an array of them at any depth.
+pub fn (types: TypeStore).pointer_items(t: checked::Type) bool {
+    let item: ?checked::Type = types.array_item(t)
+    if item != null {
+        return types.pointer_items(item)
+    }
+    return types.pointee(t.base()) != null
+}
+
+// Number alone cannot choose between integer and floating conversion.
+// Conversions between two parameters need a grant on both sides.
+pub fn (types: TypeStore).parameter_conversion(from: checked::Type, to: checked::Type) bool {
+    let bounds: u8 = types.param_numeric_bound(to)
+    if bounds != 0 {
+        if from.is_number() || (from == checked::BOOL && (bounds & INTEGER_BOUND) != 0) {
+            return true
+        }
+    } else if !to.is_number() {
+        return false
+    }
+    return grant_met(types.param_numeric_bound(from), RulesGrantKey.Convert)
+}
+
+pub fn (types: TypeStore).variant_field(id: u32, name: String) bool {
+    let variants: ?List<Variant> = types.variants(id)
+    if variants != null {
+        for v in variants {
+            for f in v.fields {
+                if f.name == name {
+                    return true
+                }
+            }
+        }
+    }
+    return false
+}
+
+// The type parameter a type is, or holds as an argument.
+pub fn (types: TypeStore).held_parameter(t: checked::Type, depth: u32) ?checked::Type {
+    let id: ?u32 = t.base().named_index()
+    if id == null || !types.holds(id) || depth == 64 {
+        return null
+    }
+    let row: TypeRow = types.row(id)
+    if row.param {
+        return t.base()
+    }
+    for arg in row.args {
+        let found: ?checked::Type = types.held_parameter(arg, depth + 1)
+        if found != null {
+            return found
+        }
+    }
+    return null
+}
+
+pub struct RulesRecordKey {
+    pub index: u32,
+    pub variant: ?u32 = null,
+}
+
+pub enum RulesGrantKey implements std::Equality {
+    Arithmetic,
+    Divide,
+    Convert,
+    Max,
+    Bits,
+    Integer,
+    Float,
+    Negate,
+}
+
+pub fn (types: TypeStore).generic_operand(t: checked::Type) bool {
+    let id: ?u32 = t.named_index()
+    return id != null && types.holds(id) && types.row(id).generic != null
+}
+
+pub fn (types: TypeStore).param_numeric_bound(t: checked::Type) u8 {
+    let id: ?u32 = t.named_index()
+    if id == null || !types.holds(id) || !types.row(id).param {
+        return 0
+    }
+    return types.row(id).numeric
+}
+
+// Lane arithmetic never promotes a scalar or changes the width. A comparison
+// produces one bit per lane rather than a scalar condition.
+pub fn lane_operator(t: checked::Type, op: ast::BinOp) bool {
+    if t.is_mask() {
+        return op == ast::BinOp.BitAnd || op == ast::BinOp.BitOr
+    }
+    if op.is_comparison() {
+        return true
+    }
+    match op {
+        ast::BinOp.Add, ast::BinOp.Sub, ast::BinOp.Mul, ast::BinOp.Div => return t.lane().is_float()
+        ast::BinOp.AddWrap,
+        ast::BinOp.SubWrap,
+        ast::BinOp.MulWrap,
+        ast::BinOp.BitAnd,
+        ast::BinOp.BitOr,
+        ast::BinOp.BitXor,
+        ast::BinOp.Shl,
+        ast::BinOp.Shr => return t.lane().is_int()
+        _ => return false
+    }
+}

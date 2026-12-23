@@ -1,0 +1,920 @@
+import std::ascii
+import std::math
+import kova_compiler::ast
+import kova_compiler::c_table
+import kova_compiler::checked
+import kova_compiler::diag
+
+// A package's `c.h` as one check reads it: the table the header reader
+// made, indexed by name, and what its published row names. `number` is its
+// position among the check's headers (`attach_headers`).
+pub struct ForeignHeader {
+    pub number: u32,
+    // What its functions' private names start with: the package's name.
+    pub prefix: String,
+    pub path: String,
+    // As messages name it: `c.h`, or a dependency's `json@1.2.0/c.h`.
+    pub shown: String,
+    pub dep: ?u32,
+    pub table: c_table::Table,
+    pub functions: Map<String, u32> = Map<String, u32>.new(),
+    pub typedefs: Map<String, u32> = Map<String, u32>.new(),
+    pub constants: Map<String, u32> = Map<String, u32>.new(),
+    pub macros: Map<String, u32> = Map<String, u32>.new(),
+    pub globals: Map<String, u32> = Map<String, u32>.new(),
+    pub enums: Map<String, u32> = Map<String, u32>.new(),
+    pub records: Map<String, u32> = Map<String, u32>.new(),
+}
+
+pub fn ForeignHeader.of(
+    number: u32,
+    prefix: own String,
+    path: own String,
+    shown: own String,
+    dep: ?u32,
+    table: own c_table::Table,
+) ForeignHeader {
+    var h = ForeignHeader{
+        number: number,
+        prefix: own prefix,
+        path: own path,
+        shown: own shown,
+        dep: dep,
+        table: own table,
+        ..
+    }
+    for k, row in h.table.functions() {
+        h.functions->put(h.text(row.name), u32(k))
+    }
+    for k, row in h.table.typedefs() {
+        h.typedefs->put(h.text(row.name), u32(k))
+    }
+    for k, row in h.table.constants() {
+        h.constants->put(h.text(row.name), u32(k))
+    }
+    for k, row in h.table.macros() {
+        h.macros->put(h.text(row.name), u32(k))
+    }
+    for k, row in h.table.globals() {
+        h.globals->put(h.text(row.name), u32(k))
+    }
+    for k, row in h.table.enums() {
+        h.enums->put(h.text(row.name), u32(k))
+    }
+    for k, row in h.table.records() {
+        h.records->put(h.text(row.name), u32(k))
+    }
+    return h
+}
+
+// The table's bytes at `span`, as text.
+pub fn (h: ForeignHeader).text(span: c_table::Span) String {
+    return String.over(h.table.bytes(span)).clone()
+}
+
+// The type of C type `id` here: an integer of its width and sign, `usize`
+// for a `size_t`, `u8` for C's `char`, `f32`, `f64`, `bool`, and `void` for a
+// result of none. Null for one with no number type here: a pointer, a
+// struct, a function, or an unsupported C type.
+pub fn (h: ForeignHeader).type_of(id: c_table::TypeId) ?checked::Type {
+    let ct: c_table::Ctype = h.table.type_at(id)
+    match ct {
+        c_table::Ctype.Void => return checked::VOID
+        c_table::Ctype.Bool => return checked::BOOL
+        c_table::Ctype.Int => {
+            if ct.value.size {
+                return checked::USIZE
+            }
+            if ct.value.char {
+                return checked::TYPE_U8
+            }
+            return checked::Type.int_of(ct.value.bits, ct.value.signed)
+        }
+        c_table::Ctype.Float => {
+            if ct.bits == 32 {
+                return checked::TYPE_F32
+            }
+            if ct.bits == 64 {
+                return checked::TYPE_F64
+            }
+            return null
+        }
+        _ => return null
+    }
+}
+
+pub fn c_type_edit(at: u32, text: String, here: String) List<diag::Piece> {
+    var edit = List<diag::Piece>.new()
+    edit->push(diag::Piece{ start: at, end: at + u32(text.len()), text: here.clone(), .. })
+    return edit
+}
+
+pub fn (types: TypeStore).c_in_export(
+    h: ?ForeignHeader,
+    headers: []?ForeignHeader,
+    src: diag::Source,
+    at: u32,
+    text: String,
+    t: checked::Type,
+    what: String,
+    header: String,
+    field: bool,
+    diags: mut diag::DiagnosticList,
+) {
+    let message: String = "${what}, a name of this package's `c.h`, which ${header} can't include: the header is one file for every target"
+    if t.named_index() != null {
+        diags->add(
+            src,
+            at,
+            "c-in-export",
+            own message,
+            "declare an `export struct` of the fields C's callers need, and copy them from the `${text}`",
+        )
+    } else if !t.is_number() {
+        let ft: ?ForeignLayout = types.c_function(t)
+        if ft != null {
+            if field {
+                diags->add(
+                    src,
+                    at,
+                    "c-in-export",
+                    own message,
+                    "an `export struct` holds no function pointer yet: keep the struct C reads to numbers, and take the callback as a parameter of an `export fn`, of an `export fn` type",
+                )
+                return
+            }
+            let signature: ?u32 = ft.signature
+            if signature == null {
+                panic("a C typedef must have a native signature")
+            }
+            let owner: ?ForeignHeader
+            if h != null && h.number == ft.header {
+                owner = h
+            } else {
+                owner = headers[usize(ft.header)]
+            }
+            if owner == null {
+                panic("missing callback header")
+            }
+            let written: ?String = owner.written_for(signature, types.build_for.c_data_model())
+            if written == null {
+                diags->add(
+                    src,
+                    at,
+                    "c-in-export",
+                    own message,
+                    "an `export fn` type has no form yet for `${text}`, `${ft.spelling}`: keep the pointer inside the package, set by an `export fn` C passes it to in a form it has",
+                )
+            } else {
+                diags->add_edit(
+                    src,
+                    at,
+                    "c-in-export",
+                    own message,
+                    "`${text}` is `${ft.spelling}`: write the `export fn` type of that signature, `${written}`, which the header writes out",
+                    List<diag::Piece>.from([
+                        diag::Piece{
+                            start: at,
+                            end: at + u32(text.len()),
+                            text: written.clone(),
+                            ..
+                        },
+                    ]),
+                )
+            }
+            return
+        }
+        diags->add(
+            src,
+            at,
+            "c-in-export",
+            own message,
+            "keep the C pointer inside the package: hold it in a struct of the package's, which the header shows as a handle",
+        )
+    } else {
+        let here: String = number_name(t)
+        diags->add_edit(
+            src,
+            at,
+            "c-in-export",
+            own message,
+            "`${text}` is `${here}` on this target: write `${here}`",
+            c_type_edit(at, text, here),
+        )
+    }
+}
+
+// The name a type of `type_of` has, as a literal's C type records it.
+fn type_tag(t: checked::Type) String {
+    if t == checked::VOID {
+        return "void"
+    }
+    if t == checked::BOOL {
+        return "bool"
+    }
+    return number_name(t)
+}
+
+// The record a typedef or a `struct_x`/`union_x` name of `h` names, by its
+// spelling, `struct stat`; null for any other name.
+pub fn (h: ForeignHeader).record_spelling(name: String) ?String {
+    let td: ?u32 = h.typedefs.get(name)
+    if td != null {
+        let ct: c_table::Ctype = h.table.type_at(h.table.typedefs()[usize(td)].value.type_)
+        match ct {
+            c_table::Ctype.Record => return h.text(ct.name)
+            _ => return null
+        }
+    }
+    for keyword in ["struct", "union"] {
+        if (
+            name.len() > keyword.len() + 1
+            && name.starts_with(keyword)
+            && name[keyword.len()] == '_'
+        ) {
+            let rest: String = name[(keyword.len() + 1)..]
+            for row in h.table.records() {
+                let k: String = h.text(row.name)
+                if spells(k, keyword, rest) {
+                    return k
+                }
+            }
+            for row in h.table.typedefs() {
+                let ct: c_table::Ctype = h.table.type_at(row.value.type_)
+                match ct {
+                    c_table::Ctype.Record => {
+                        let k: String = h.text(ct.name)
+                        if spells(k, keyword, rest) {
+                            return k
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    return null
+}
+
+// Whether `k` is `keyword rest`, as `struct stat`.
+pub fn spells(k: String, keyword: String, rest: String) bool {
+    return (
+        k.len() == keyword.len() + 1 + rest.len()
+        && k.starts_with(keyword)
+        && k[keyword.len()] == ' '
+        && k.ends_with(rest)
+    )
+}
+
+// The `c::NAME` value paths a walk meets, a match pattern's included, in
+// walk order.
+pub struct LiteralSites implements ast::Visitor {
+    pub found: List<ast::ExprRef> = List<ast::ExprRef>.new(),
+}
+
+pub fn (v: mut LiteralSites)->expr(e: ast::ExprRef, arena: ast::Arena) ast::Walked {
+    let kind: ast::ExprKind = arena.expr(e).kind
+    match kind {
+        ast::ExprKind.PathCall => {
+            if kind.value {
+                v.found->push(e)
+            }
+        }
+        // The walk doesn't enter a pattern, which holds no statement: its
+        // values come before the match's own parts.
+        ast::ExprKind.Match => {
+            for arm in arena.arms.get(kind.value.arms) {
+                for p in arena.patterns.get(arm.patterns) {
+                    match p.kind {
+                        ast::PatternKind.Value => ast::walk(p.kind.value, arena, mut v)
+                        ast::PatternKind.Range => {
+                            let start: ?ast::ExprRef = p.kind.value.start
+                            if start != null {
+                                ast::walk(start, arena, mut v)
+                            }
+                            let end: ?ast::ExprRef = p.kind.value.end
+                            if end != null {
+                                ast::walk(end, arena, mut v)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    return ast::Walked.Descend
+}
+
+pub fn (_: mut LiteralSites)->assign(_: ast::Assign, _: ast::Arena) ast::Walked {
+    return ast::Walked.Descend
+}
+
+pub fn (_: mut LiteralSites)->ret(_: ast::Return, _: ast::Arena) ast::Walked {
+    return ast::Walked.Descend
+}
+
+pub fn (_: mut LiteralSites)->loop(_: ast::For, _: ast::Arena) ast::Walked {
+    return ast::Walked.Descend
+}
+
+// Makes each number of `c.h` the file's declarations read, `c::NAME`, the
+// literal of its value before the file is checked; returns the names made
+// literals, in walk order, which the header's published row uses.
+pub fn (h: ForeignHeader).file_literals(src: mut diag::Source, file: mut ast::File) List<String> {
+    var sites = LiteralSites{ .. }
+    ast::walk_list(file.decls, file.arena, mut sites)
+    return h.rewrite(mut src, mut file.arena, sites.found)
+}
+
+// `file_literals` of a body read late.
+pub fn (h: ForeignHeader).body_literals(
+    src: mut diag::Source,
+    arena: mut ast::Arena,
+    stmts: ast::Stmts,
+) List<String> {
+    var sites = LiteralSites{ .. }
+    ast::walk(stmts, arena, mut sites)
+    return h.rewrite(mut src, mut arena, sites.found)
+}
+
+// A number keeps its name and C's type (`ast::FromC`) for the errors that
+// name them. One no literal holds, as past 64 bits or an infinity, is left
+// for the check's error.
+pub fn (h: ForeignHeader).rewrite(
+    src: mut diag::Source,
+    arena: mut ast::Arena,
+    sites: []ast::ExprRef,
+) List<String> {
+    var used = List<String>.new()
+    for e in sites {
+        let kind: ast::ExprKind = arena.expr(e).kind
+        let name: String
+        match kind {
+            ast::ExprKind.PathCall => {
+                if kind.module.text(src) != "c" {
+                    continue
+                }
+                name = kind.name.text(src).clone()
+            }
+            _ => panic("a literal site that is no path")
+        }
+        let at: ?u32 = h.constants.get(name)
+        if at == null {
+            continue
+        }
+        let k: c_table::Constant = h.table.constants()[usize(at)].value
+        let t: ?checked::Type = h.type_of(k.type_)
+        let shown: ?String
+        if t != null {
+            shown = type_tag(t)
+        } else {
+            shown = null
+        }
+        let made: ?ast::ExprKind = literal_of(
+            mut src,
+            mut arena,
+            k.value,
+            h.table,
+            name,
+            h.text(k.c_type),
+            shown,
+        )
+        if made == null {
+            continue
+        }
+        arena->expr(e).kind = made
+        used->push(own name)
+    }
+    return used
+}
+
+pub fn literal_of(
+    src: mut diag::Source,
+    arena: mut ast::Arena,
+    value: c_table::Value,
+    table: c_table::Table,
+    name: String,
+    c_type: String,
+    type_name: ?String,
+) ?ast::ExprKind {
+    match value {
+        c_table::Value.Int => {
+            // Its magnitude as a `u64`, else none: past 64 bits, as an
+            // `__int128` shift, no literal holds it.
+            let magnitude: u64
+            var negative = false
+            if value.high == 0 {
+                magnitude = value.low
+            } else if value.high == -1 && value.low != 0 {
+                magnitude = 0 -% value.low
+                negative = true
+            } else {
+                return null
+            }
+            let from: ast::Ref<ast::FromC> = arena.from_c->add(
+                ast::FromC{ name: name.clone(), c_type: c_type.clone(), type: type_name.clone() },
+            )
+            return ast::ExprKind.Int{ magnitude: magnitude, negative: negative, c: from }
+        }
+        c_table::Value.Float => {
+            let x: f64 = f64.from_bits(value.bits)
+            if math::is_nan(x) || x - x != 0.0 {
+                return null
+            }
+            let magnitude: f64
+            if x < 0.0 {
+                magnitude = -x
+            } else {
+                magnitude = x
+            }
+            let digits: diag::Spelling = src->synthesize_spelling(scientific(magnitude))
+            let from: ast::Ref<ast::FromC> = arena.from_c->add(
+                ast::FromC{ name: name.clone(), c_type: c_type.clone(), type: type_name.clone() },
+            )
+            return ast::ExprKind.Float{ digits: digits, negative: x < 0.0, c: from }
+        }
+        c_table::Value.String => {
+            let bytes: diag::Spelling = src->synthesize_spelling(
+                String.over(table.bytes(value.bytes)).clone(),
+            )
+            return ast::ExprKind.String{ bytes: bytes }
+        }
+    }
+}
+
+// Finite `x` ≥ 0 in scientific notation, its shortest digits that read
+// back to it: `2.5e-1`, `1e0`, `1.23456e5`, `0e0`.
+pub fn scientific(x: f64) String {
+    // `${x}` is those digits, with an exponent or without.
+    let shown: String = "${x}"
+    var mantissa: String = shown.clone()
+    var exponent: i64 = 0
+    let e: ?usize = shown.index_of("e")
+    if e != null {
+        mantissa = shown[..<e].clone()
+        let parsed: ?i64 = i64.parse(shown[(e + 1)..])
+        if parsed == null {
+            panic("a float shown with no exponent after its `e`: ${shown}")
+        }
+        exponent = parsed
+    }
+    var digits = ""
+    var whole: i64 = 0
+    var point = false
+    for b in mantissa.bytes() {
+        if b == '.' {
+            point = true
+            continue
+        }
+        if !point {
+            whole += 1
+        }
+        digits->push(b)
+    }
+    // The first digit stands before the point.
+    exponent += whole - 1
+    var first: usize = 0
+    for first < digits.len() && digits[first] == '0' {
+        first += 1
+        exponent -= 1
+    }
+    var last: usize = digits.len()
+    for last > first && digits[last - 1] == '0' {
+        last -= 1
+    }
+    if first == last {
+        return "0e0"
+    }
+    var out: String = digits[first..<(first + 1)].clone()
+    if last > first + 1 {
+        out->append(".${digits[(first + 1)..<last]}")
+    }
+    out->append("e${exponent}")
+    return out
+}
+
+// An error held until the arguments before it are checked.
+fn held_error(
+    src: diag::Source,
+    at: u32,
+    name: String,
+    message: String,
+    fix: own ?String,
+) diag::Diagnostic {
+    var one = diag::DiagnosticList{ .. }
+    one->add(src, at, name.clone(), message.clone(), own fix)
+    return one.items[0].clone()
+}
+
+// Whether C type `id`, which `name`, written at `at`, takes, gives or stands
+// for, has a type here; else false after the error that says what isn't
+// built yet, or isn't in the first version.
+pub fn (h: ForeignHeader).allowed(
+    src: diag::Source,
+    at: u32,
+    name: String,
+    id: c_table::TypeId,
+    diags: mut diag::DiagnosticList,
+) bool {
+    if h.type_of(id) != null {
+        return true
+    }
+    let ct: c_table::Ctype = h.table.type_at(id)
+    match ct {
+        c_table::Ctype.Pointer => {
+            diags->add(
+                src,
+                at,
+                "not-built",
+                "`c::${name}` has a C pointer in its type, and a C pointer is not built yet",
+                "until it is, use the C functions whose parameters and result are numbers",
+            )
+        }
+        c_table::Ctype.Record => {
+            diags->add(
+                src,
+                at,
+                "c-type",
+                "`c::${name}` has `${h.text(ct.name)}` in its type, a C struct, where only a number goes",
+                "give it a `static inline` function in `c.h` that returns the number wanted, and call that",
+            )
+        }
+        c_table::Ctype.Array => {
+            diags->add(
+                src,
+                at,
+                "c-type",
+                "`c::${name}` has a C array in its type, which C passes as a pointer to its first item",
+                "declare it in `c.h` with a pointer",
+            )
+        }
+        c_table::Ctype.Function => {
+            diags->add(
+                src,
+                at,
+                "not-built",
+                "`c::${name}` has a C function in its type, and a C function pointer is not built yet",
+                "until it is, use the C functions whose parameters and result are numbers",
+            )
+        }
+        c_table::Ctype.Unsupported => {
+            diags->add(
+                src,
+                at,
+                "c-type",
+                "`c::${name}` has ${h.text(ct.spelling)} in its type, which is not in the first version",
+                "give it a `static inline` function in `c.h` that takes and returns the numbers the language has, as `double` for a `long double`, and call that",
+            )
+        }
+        _ => {
+            diags->add(
+                src,
+                at,
+                "c-type",
+                "`c::${name}` stands for `void`, which holds no value",
+                "name a C type that holds one",
+            )
+        }
+    }
+    return false
+}
+
+// C type `c_type` declaring `decl`: `int x`, `char *x`, `int (*x)(int)`.
+pub fn c_named(c_type: String, decl: String) String {
+    let k: ?usize = c_type.index_of("(*)")
+    if k != null {
+        return "${c_type[..<(k + 2)]}${decl}${c_type[(k + 2)..]}"
+    }
+    if c_type.ends_with("*") {
+        return "${c_type}${decl}"
+    }
+    return "${c_type} ${decl}"
+}
+
+// The name of the function that reads C variable or macro `name`: its name
+// lowercase, or `get_` before a lowercase name.
+pub fn getter_of(name: String) String {
+    let lower: String = ascii::lower(name)
+    if lower == name {
+        return "get_${name}"
+    }
+    return lower
+}
+
+// `name` lowercase, without its leading `_`s.
+fn trimmed_lower(name: String) String {
+    let lower: String = ascii::lower(name)
+    var k: usize = 0
+    for k < lower.len() && lower[k] == '_' {
+        k += 1
+    }
+    return lower[k..].clone()
+}
+
+// The fix of C variable or macro `name`, of C type `c_type` (null: unknown):
+// the typed `static inline` functions to add to `c.h` that read it and,
+// where `set`, write it. Where it is assigned the value `given`, writing it
+// comes first.
+fn access_fix(name: String, c_type: ?String, set: bool, given: ?String, note: String) String {
+    let getter: String = getter_of(name)
+    let setter: String = "set_${trimmed_lower(name)}"
+    let ty: String
+    let unknown: String
+    if c_type != null {
+        ty = c_type.clone()
+        unknown = ""
+    } else {
+        ty = "T"
+        unknown = ", with its C type for `T`,"
+    }
+    let reader: String = "`static inline ${c_named(ty, "${getter}(void)")} { return ${name}; }`"
+    let writer: String = "`static inline void ${setter}(${c_named(ty, "v")}) { ${name} = v; }`"
+    if given != null {
+        return "add to `c.h` ${writer}${unknown} and write `c::${setter}(${given})`; to read it, ${reader} and `c::${getter}()`${note}"
+    }
+    if !set {
+        return "add to `c.h` ${reader}${unknown} and write `c::${getter}()`${note}"
+    }
+    return "add to `c.h` ${reader}${unknown} and write `c::${getter}()`; to assign it, ${writer} and `c::${setter}(…)`${note}"
+}
+
+// The message of `c-global` for C variable `name`.
+pub fn global_message(name: String) String {
+    return "`c::${name}` is a C variable, and after `c::` stands a function, a type or a constant: a variable in one C library is a macro in another, so it is read and written through functions of `c.h`"
+}
+
+// The error of `name`, written at `at`, which the table holds as nothing it
+// can be used as here, or doesn't hold: the nearest names when it holds
+// none. Null where the header has errors, which have been reported and may
+// be why. `body`: written in a body, not as a type; `called`, of a name
+// written as a call, the number of its arguments.
+pub fn (h: ForeignHeader).not_found(
+    src: diag::Source,
+    at: u32,
+    name: String,
+    body: bool,
+    value: bool,
+    args: u32,
+    note: String,
+    refused: mut String,
+) ?diag::Diagnostic!BodyError {
+    let mark: String
+    if body {
+        mark = note.clone()
+    } else {
+        mark = ""
+    }
+    // A variable first: glibc's `stderr` is a macro of itself too.
+    let g: ?u32 = h.globals.get(name)
+    if g != null {
+        let global: c_table::Global = h.table.globals()[usize(g)].value
+        return held_error(
+            src,
+            at,
+            "c-global",
+            global_message(name),
+            access_fix(name, h.text(global.c_type), global.fixed == null, null, mark),
+        )
+    }
+    let m: ?u32 = h.macros.get(name)
+    if m != null {
+        let macro: c_table::Macro = h.table.macros()[usize(m)].value
+        if macro.function_like {
+            var params = List<String>.new()
+            for p in macro.params {
+                params->push(h.text(p))
+            }
+            return held_error(
+                src,
+                at,
+                "c-macro",
+                "`c::${name}` is a function-like macro of `c.h`, which only C can expand",
+                wrapper_fix(name, params[0..], mark),
+            )
+        }
+        // A field's name, `#define st_mtime st_mtim.tv_sec`: written after a value's
+        // `.`, which isn't shown yet.
+        if macro.path.len() > 0 {
+            refused.* = "a macro of `c.h` that names a field"
+            return BodyError.OutsideSlice
+        }
+        let why: String
+        let given: ?c_table::Span = macro.why
+        if given != null {
+            why = h.text(given)
+        } else {
+            why = "not an expression"
+        }
+        // A flag, as `#define _GNU_SOURCE`: only whether it is defined.
+        if why == "empty" {
+            let has: String = "has_${trimmed_lower(name)}"
+            return held_error(
+                src,
+                at,
+                "c-macro",
+                "`c::${name}` is a macro of `c.h` defined as nothing, which holds no value, only whether it is defined",
+                "add to `c.h`, under `#ifdef ${name}`, `static inline int ${has}(void) { return 1; }`, and under `#else` one that returns 0; then write `c::${has}()`${mark}",
+            )
+        }
+        let said: String
+        if why == "a pointer" {
+            said = "its value is a pointer"
+        } else if why == "a function pointer" {
+            said = "its value is a function pointer"
+        } else if why == "not a constant" {
+            said = "its value is worked out as the program runs"
+        } else if why == "not an expression" {
+            said = "it is not an expression"
+        } else {
+            said = "its value is neither"
+        }
+        let c_type: ?String
+        let spelled: ?c_table::Span = macro.c_type
+        if spelled != null {
+            c_type = h.text(spelled)
+        } else {
+            c_type = null
+        }
+        // Called with arguments, or with none and a function or a function
+        // pointer: C calls it, passing them on.
+        if !value && (args > 0 || c_type == null || why == "a function pointer") {
+            var params = List<String>.new()
+            for k in 0..<usize(args) {
+                if k < 26 {
+                    params->push(LETTERS[k..<(k + 1)].clone())
+                } else {
+                    params->push("x${k}")
+                }
+            }
+            return held_error(
+                src,
+                at,
+                "c-macro",
+                "`c::${name}` is a macro of `c.h` that names no function `c.h` declares: only C can expand it, and call what it stands for",
+                wrapper_fix(name, params[0..], mark),
+            )
+        }
+        return held_error(
+            src,
+            at,
+            "c-macro",
+            "`c::${name}` is a macro of `c.h` that isn't a number or a string: ${said}",
+            access_fix(name, c_type, why == "not a constant", null, mark),
+        )
+    }
+    if h.table.errors().len() > 0 {
+        return null
+    }
+    var near = Nearest.of(name)
+    for row in h.table.functions() {
+        h.near(mut near, row.name)
+    }
+    for row in h.table.typedefs() {
+        h.near(mut near, row.name)
+    }
+    for row in h.table.constants() {
+        h.near(mut near, row.name)
+    }
+    for row in h.table.macros() {
+        h.near(mut near, row.name)
+    }
+    for row in h.table.globals() {
+        h.near(mut near, row.name)
+    }
+    // A struct or a union by its tag: `c::struct_stat` for `struct stat`.
+    for row in h.table.records() {
+        let k: String = h.text(row.name)
+        let sp: ?usize = k.index_of(" ")
+        if sp != null && !k.contains(".") {
+            let tagged: String = "${k[..<sp]}_${k[(sp + 1)..]}"
+            if k[sp + 1] != '_' {
+                near->add(tagged, "c::${tagged}")
+            }
+        }
+    }
+    for prefix in ["struct_", "union_"] {
+        if name.starts_with(prefix) {
+            var fix: ?String = near.fix()
+            if fix == null {
+                fix = "`#include` in `c.h` the header that defines it"
+            }
+            return held_error(
+                src,
+                at,
+                "unknown-type",
+                "`c.h` declares no `${prefix[..<(prefix.len() - 1)]} ${name[prefix.len()..]}`, and nothing it includes does",
+                own fix,
+            )
+        }
+    }
+    var fix: ?String = near.fix()
+    if fix == null {
+        fix = "declare it in `c.h`, or `#include` there the header that declares it"
+    }
+    if body {
+        return held_error(
+            src,
+            at,
+            "unknown-name",
+            "`c.h` declares no `${name}`, and nothing it includes does",
+            own fix,
+        )
+    }
+    return held_error(
+        src,
+        at,
+        "unknown-type",
+        "`c.h` declares no type `${name}`, and nothing it includes does",
+        own fix,
+    )
+}
+
+// Offers `c::k` for a misspelled name, unless `k` starts with `_`.
+pub fn (h: ForeignHeader).near(near: mut Nearest, span: c_table::Span) {
+    let k: String = h.text(span)
+    if k.len() > 0 && k[0] != '_' {
+        near->add(k, "c::${k}")
+    }
+}
+
+// C type `id`, of a function the program calls, as lowering sees it.
+pub fn (h: ForeignHeader).extern_type(
+    id: c_table::TypeId,
+    store: TypeStore,
+) checked::ExternType!BodyError {
+    let ct: c_table::Ctype = h.table.type_at(id)
+    match ct {
+        c_table::Ctype.Pointer => return checked::ExternType.Pointer{ read_only: ct.const_ }
+        c_table::Ctype.Record => {
+            // Calls have already interned their records. Publication must use
+            // those same slots, even for equal spellings in different headers.
+            let slot: ?u32!RowError = store.c_record_index(h, h.text(ct.name))
+            if slot.error != null {
+                return BodyError.PrefixDamage
+            }
+            if slot == null {
+                return BodyError.OutsideSlice
+            }
+            return checked::ExternType.Value{ type: checked::Type.of_named(slot) }
+        }
+        c_table::Ctype.Int => return checked::ExternType.Int{ int: foreign_int(ct.value) }
+        _ => {
+            let here: ?checked::Type = h.type_of(id)
+            if here != null {
+                return checked::ExternType.Value{ type: here }
+            }
+            return checked::ExternType.Value{ type: checked::ERR }
+        }
+    }
+}
+
+pub fn rank_of(r: c_table::Rank) checked::ForeignRank {
+    match r {
+        c_table::Rank.Byte => return checked::ForeignRank.Byte
+        c_table::Rank.Short => return checked::ForeignRank.Short
+        c_table::Rank.Int => return checked::ForeignRank.Int
+        c_table::Rank.Long => return checked::ForeignRank.Long
+        c_table::Rank.LongLong => return checked::ForeignRank.LongLong
+    }
+}
+
+fn foreign_int(i: c_table::IntType) checked::ForeignInt {
+    return checked::ForeignInt{
+        bits: i.bits,
+        signed: i.signed,
+        rank: rank_of(i.rank),
+        char: i.char,
+        size: i.size,
+    }
+}
+
+// Bound C names carry the active file’s header number; the table stays in the file.
+pub fn ForeignHeader.bound(h: ?ForeignHeader) ForeignHeader in h {
+    if h == null {
+        panic("bound C header is missing")
+    }
+    return h
+}
+
+// The fix for a call of macro `name`: a function of `c.h` that calls it,
+// passing on `params`, the call's.
+fn wrapper_fix(name: String, params: []String, note: String) String {
+    var each = ""
+    var args = ""
+    for k, p in params {
+        if k != 0 {
+            each->append(", ")
+            args->append(", ")
+        }
+        each->append("T ${p}")
+        args->append(p)
+    }
+    if params.len() == 0 {
+        each = "void"
+    }
+    let call: String = "call_${name}"
+    return "add to `c.h` `static inline T ${call}(${each}) { return ${name}(${args}); }`, with its C types for `T`, and write `c::${call}(…)`${note}"
+}
+
+pub const LETTERS: String = "abcdefghijklmnopqrstuvwxyz"

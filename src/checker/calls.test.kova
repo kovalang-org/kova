@@ -1,12 +1,13 @@
 import std
 import std::testing
+import kova_compiler::ast
 import kova_compiler::checked
 import kova_compiler::diag
 import kova_compiler::parser
-import kova_compiler::ast
+import kova_compiler::tables
 
 // Set the boundary between installed and source slots before resolving calls.
-fn (input: mut BodyInput)->start_call_rows(units: own List<Unit>, first: u32) {
+fn (input: mut BodyInput)->start_call_rows(units: own List<tables::Unit>, first: u32) {
     input.request_types = true
     input.source_files->clear()
     for u in units {
@@ -16,9 +17,9 @@ fn (input: mut BodyInput)->start_call_rows(units: own List<Unit>, first: u32) {
     input.entries.io->clear()
     input.sigs->clear()
     input.written.end = first
-    let header: ?ForeignHeader = input.c
+    let header: ?tables::ForeignHeader = input.c
     if header != null {
-        input.headers = List<?ForeignHeader>.filled(usize(header.number) + 1, null)
+        input.headers = List<?tables::ForeignHeader>.filled(usize(header.number) + 1, null)
         input.scope.c = header.number
     }
     input.written.start = first
@@ -27,10 +28,10 @@ fn (input: mut BodyInput)->start_call_rows(units: own List<Unit>, first: u32) {
 // These standalone call inputs use consecutive slots after main.
 fn (c: mut Rules)->call_table() {
     c.input->start_call_rows(
-        List<Unit>.from([Unit{ src: c.src.clone(), file: c.file.clone(), .. }]),
+        List<tables::Unit>.from([tables::Unit{ src: c.src.clone(), file: c.file.clone(), .. }]),
         1,
     )
-    let callees: Map<String, Callee> = c.input.callees.clone()
+    let callees: Map<String, tables::Callee> = c.input.callees.clone()
     for i in 0..<callees.len() {
         for e in callees.entries() {
             if e.value.slot == u32(i + 1) {
@@ -40,19 +41,19 @@ fn (c: mut Rules)->call_table() {
     }
 }
 
-fn (input: mut BodyInput)->add_call_row(callee: own Callee, name: own String) {
+fn (input: mut BodyInput)->add_call_row(callee: own tables::Callee, name: own String) {
     if callee.slot != input.written.start + u32(input.sigs.len()) {
         panic("nonconsecutive call rows")
     }
-    var scope = List<Scoped>.new()
+    var scope = List<tables::Scoped>.new()
     for t in callee.type_params {
         let i: ?u32 = t.named_index()
         if i != null {
-            scope->push(Scoped{ name: input.types.row(i).name.clone(), type: t })
+            scope->push(tables::Scoped{ name: input.types.row(i).name.clone(), type: t })
         }
     }
     input.sigs->push(
-        SignatureRow{
+        tables::SignatureRow{
             callee: own callee,
             name: own name,
             name_start: 0,
@@ -64,11 +65,11 @@ fn (input: mut BodyInput)->add_call_row(callee: own Callee, name: own String) {
     input.written.end = input.written.start + u32(input.sigs.len())
 }
 
-fn call_param(t: checked::Type, writable: bool) ParamType {
-    return ParamType{ name: "x", type: t, writable: writable, owned: false, start: 0 }
+fn call_param(t: checked::Type, writable: bool) tables::ParamType {
+    return tables::ParamType{ name: "x", type: t, writable: writable, owned: false, start: 0 }
 }
 
-fn (c: mut Rules)->last_statement(text: own String, io: std::Io) checked::Stmt!BodyError {
+fn (c: mut Rules)->last_statement(text: own String, io: std::Io) checked::Stmt!tables::BodyError {
     c.input.span = checked::Span{ start: 0, end: u32(text.len()) }
     c.src = diag::Source.init("calls.kova", own text)
     let parsed: ast::File!parser::Error = parser::parse(mut c.src, mut c.diags, io)
@@ -97,7 +98,7 @@ fn (c: mut Rules)->last_statement(text: own String, io: std::Io) checked::Stmt!B
     }
 }
 
-fn (c: mut Rules)->check_call(text: own String, io: std::Io) checked::Call!BodyError {
+fn (c: mut Rules)->check_call(text: own String, io: std::Io) checked::Call!tables::BodyError {
     let last: checked::Stmt = try c->last_statement(own text, io)
     match last {
         checked::Stmt.Call => return last.call
@@ -105,18 +106,24 @@ fn (c: mut Rules)->check_call(text: own String, io: std::Io) checked::Call!BodyE
     }
 }
 
-fn call_reader(t: checked::Type) Callee {
-    var sig = SignatureTypes{ .. }
+fn call_reader(t: checked::Type) tables::Callee {
+    var sig = tables::SignatureTypes{ .. }
     sig.params->push(call_param(t, false))
-    return Callee{ slot: 1, types: own sig, .. }
+    return tables::Callee{ slot: 1, types: own sig, .. }
 }
 
 test "a generic value call keeps its substituted type on the expression alone" (io: std::Io) {
     var c: Rules = trial_rules()
     let t: checked::Type = c.input.types->append(
-        TypeRow{ name: "T", src: SourceRef.File{ index: 0 }, param: true, open: true, .. },
+        tables::TypeRow{
+            name: "T",
+            src: tables::SourceRef.File{ index: 0 },
+            param: true,
+            open: true,
+            ..
+        },
     )
-    var identity: Callee = call_reader(t)
+    var identity: tables::Callee = call_reader(t)
     identity.slot = 2
     identity.type_params->push(t)
     identity.types.ret = t
@@ -136,7 +143,7 @@ test "a generic value call keeps its substituted type on the expression alone" (
 
 test "a read-only fixed array parameter borrows the literal's items" (io: std::Io) {
     var c: Rules = trial_rules()
-    c.input.types.std_origin = SourceRef.Std{ index: 0 }
+    c.input.types->set_std_source(tables::SourceRef.Std{ index: 0 })
     let array: checked::Type = c.input.types->array(2, checked::TYPE_U8)
     c.input.callees->put("read", call_reader(array))
     let call: checked::Call = try c->check_call("fn main() { read([1, 2]) }", io)
@@ -152,7 +159,7 @@ test "a read before an overlapping write marks the copy only for fact export" (i
     for export_ in [false, true] {
         var c: Rules = trial_rules()
         c.input.export_facts = export_
-        var update: Callee = call_reader(checked::TYPE_U8)
+        var update: tables::Callee = call_reader(checked::TYPE_U8)
         update.types.params->push(call_param(checked::TYPE_U8, true))
         c.input.callees->put("update", own update)
         let call: checked::Call = try c->check_call(
@@ -166,12 +173,12 @@ test "a read before an overlapping write marks the copy only for fact export" (i
 
 test "only String.append writes interpolation pieces directly into the receiver" {
     var c: Rules = trial_rules()
-    var append = Callee{
+    var append = tables::Callee{
         slot: 1,
-        types: SignatureTypes{ .. },
+        types: tables::SignatureTypes{ .. },
         short: "append",
         on_value: true,
-        access: MemberAccess{ src: SourceRef.Std{ index: 0 }, .. },
+        access: tables::MemberAccess{ src: tables::SourceRef.Std{ index: 0 }, .. },
         ..
     }
     let dest: checked::ExprId = c->new_expr(checked::STRING, checked::ExprKind.Local{ local: 0 })
@@ -201,7 +208,7 @@ test "only String.append writes interpolation pieces directly into the receiver"
         }
         _ => panic("expected evaluation instead of a call")
     }
-    append.access.src = SourceRef.File{ index: 0 }
+    append.access.src = tables::SourceRef.File{ index: 0 }
     testing::expect(append_interpolation(mut c.out, append, args) == null)
 }
 
@@ -211,9 +218,9 @@ test "iterator resolution does not depend on exported call facts" (io: std::Io) 
         c.input.export_facts = export_
         c.input.callees->put(
             "numbers",
-            Callee{
+            tables::Callee{
                 slot: 1,
-                types: SignatureTypes{ ret: checked::TYPE_U8, .. },
+                types: tables::SignatureTypes{ ret: checked::TYPE_U8, .. },
                 iterator_: true,
                 ..
             },
@@ -232,7 +239,7 @@ test "iterator resolution does not depend on exported call facts" (io: std::Io) 
 // straight into the receiver instead of passing a temporary String.
 fn append_interpolation(
     out: mut checked::Bodies,
-    callee: ?Callee,
+    callee: ?tables::Callee,
     args: checked::ExprRun,
 ) ?checked::Stmt {
     if (

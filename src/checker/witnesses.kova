@@ -10,6 +10,7 @@ import kova_compiler::ast
 import kova_compiler::checked
 import kova_compiler::diag
 import kova_compiler::std_assets
+import kova_compiler::tables
 import kova_compiler::work
 
 // A direct target in the witness walk. A function value has a site but no operands.
@@ -182,21 +183,23 @@ pub fn WitnessReplay.new(prefix: u32, signatures: usize) WitnessReplay {
 
 // Index the committed recipes before collecting Prototype demands. The checked
 // module's headers aren't published until after image specialization.
-fn (w: mut WitnessReplay)->note_c_addresses(types: TypeStore) {
-    for entry in types.fn_entries[w.noted_entries..] {
+fn (w: mut WitnessReplay)->note_c_addresses(types: tables::TypeStore) {
+    for entry in types.callback_entries()[w.noted_entries..] {
         match entry.target {
-            RulesFnEntryTarget.Kova => w.c_targets->put(entry.symbol.clone(), entry.target.func)
+            tables::RulesFnEntryTarget.Kova => {
+                w.c_targets->put(entry.symbol.clone(), entry.target.func)
+            }
             _ => {}
         }
     }
-    w.noted_entries = types.fn_entries.len()
-    for i, header in types.headers {
+    w.noted_entries = types.callback_entries().len()
+    for i, header in types.header_uses() {
         if i == w.noted_callbacks.len() {
             w.noted_callbacks->push(0)
         }
-        let callbacks: []HeaderItem = header.list(HeaderList.Callbacks)
+        let callbacks: []tables::HeaderItem = header.list(tables::HeaderList.Callbacks)
         for item in callbacks[w.noted_callbacks[i]..] {
-            let cb: ?RulesCallback = item.callback
+            let cb: ?tables::RulesCallback = item.callback
             if cb != null {
                 w.c_targets->put(cb.symbol.clone(), cb.func)
             }
@@ -209,21 +212,23 @@ fn (w: mut WitnessReplay)->note_c_addresses(types: TypeStore) {
 pub fn (w: mut WitnessReplay)->note_interfaces(
     file: ast::File,
     file_index: u32,
-    types: TypeStore,
-    sigs: []PublishedSignature,
+    types: tables::TypeStore,
+    sigs: []tables::PublishedSignature,
 ) {
     for sig in sigs {
         let owner: ?u32 = sig.owner
         if (
-            sig.kind != SignatureKind.Dispatch || owner == null || w.flat_interfaces.contains(owner)
+            sig.kind != tables::SignatureKind.Dispatch
+            || owner == null
+            || w.flat_interfaces.contains(owner)
         ) {
             continue
         }
-        let row: TypeRow = types.row(owner)
+        let row: tables::TypeRow = types.row(owner)
         match row.src {
-            SourceRef.File => {
+            tables::SourceRef.File => {
                 if row.src.index == file_index {
-                    let decl: ?ast::Interface = declared_iface(file, row.name_start)
+                    let decl: ?ast::Interface = tables::declared_iface(file, row.name_start)
                     if decl != null && decl.extends_.len() == 0 {
                         w.flat_interfaces->add(owner)
                     }
@@ -241,12 +246,16 @@ pub fn (w: WitnessReplay).witness_tables() []WitnessTable in w {
 // Every interface of the package has its table built, after the tables of
 // the interfaces it extends.
 pub fn (w: mut WitnessReplay)->note_package_interfaces(
-    types: TypeStore,
-    sigs: []PublishedSignature,
+    types: tables::TypeStore,
+    sigs: []tables::PublishedSignature,
 ) {
     for sig in sigs {
         let owner: ?u32 = sig.owner
-        if sig.kind == SignatureKind.Dispatch && owner != null && owner >= types.frozen_len() {
+        if (
+            sig.kind == tables::SignatureKind.Dispatch
+            && owner != null
+            && owner >= types.frozen_len()
+        ) {
             w.flat_interfaces->add(owner)
         }
     }
@@ -292,10 +301,10 @@ enum FunctionUse implements std::Equality {
 // can use a function, even when neither body is reachable. Only warn when
 // all bodies and conformance have been checked and no error can hide a use.
 pub fn (w: WitnessReplay).warn_unused_functions(
-    sigs: []PublishedSignature,
+    sigs: []tables::PublishedSignature,
     external: []usize,
-    conformed: Conformance,
-    types: TypeStore,
+    conformed: tables::Conformance,
+    types: tables::TypeStore,
     src: diag::Source,
     complete_selection: bool,
     diagnostics: mut diag::DiagnosticList,
@@ -333,7 +342,7 @@ pub fn (w: WitnessReplay).warn_unused_functions(
         if (
             sig.public
             || !sig.in_file
-            || sig.kind != SignatureKind.Declared
+            || sig.kind != tables::SignatureKind.Declared
             || used == FunctionUse.Other
         ) {
             continue
@@ -424,8 +433,8 @@ fn (w: mut WitnessReplay)->reach_calls(run: checked::Range) {
 // The whole walk, with no type's functions made between its halves.
 pub fn (w: mut WitnessReplay)->resolve(
     out: mut checked::Bodies,
-    types: mut TypeStore,
-    sigs: []PublishedSignature,
+    types: mut tables::TypeStore,
+    sigs: []tables::PublishedSignature,
     roots: []usize,
 ) {
     w->resolve_reached(mut out, mut types, sigs, roots)
@@ -438,8 +447,8 @@ pub fn (w: mut WitnessReplay)->resolve(
 // of the types it holds (type_functions) before `resolve_rest`.
 pub fn (w: mut WitnessReplay)->resolve_reached(
     out: mut checked::Bodies,
-    types: mut TypeStore,
-    sigs: []PublishedSignature,
+    types: mut tables::TypeStore,
+    sigs: []tables::PublishedSignature,
     roots: []usize,
 ) {
     w->close_calls(roots)
@@ -461,8 +470,8 @@ pub fn (w: mut WitnessReplay)->resolve_reached(
 // exclusive access to both the checked bodies and the signature list.
 pub fn (w: mut WitnessReplay)->drain(
     out: mut checked::Bodies,
-    types: mut TypeStore,
-    sigs: []PublishedSignature,
+    types: mut tables::TypeStore,
+    sigs: []tables::PublishedSignature,
 ) ?u32 {
     w->visit_instances(mut out, mut types, sigs)
     for {
@@ -487,8 +496,8 @@ pub fn (w: mut WitnessReplay)->drain(
 // call sites rewritten to the instances.
 pub fn (w: mut WitnessReplay)->resolve_rest(
     out: mut checked::Bodies,
-    types: mut TypeStore,
-    sigs: []PublishedSignature,
+    types: mut tables::TypeStore,
+    sigs: []tables::PublishedSignature,
 ) {
     // Finish emission reach first. Instances requested only for diagnostics
     // may refer to a table already admitted, but cannot add or reach one.
@@ -603,8 +612,8 @@ fn resolve_direct_site(out: mut checked::Bodies, site: DirectSite, slot: u32) {
 
 fn (w: mut WitnessReplay)->visit(
     out: mut checked::Bodies,
-    types: TypeStore,
-    sigs: []PublishedSignature,
+    types: tables::TypeStore,
+    sigs: []tables::PublishedSignature,
     i: usize,
 ) {
     if w.rows[i].visited || sigs[i].type_params.len() != 0 {
@@ -613,7 +622,7 @@ fn (w: mut WitnessReplay)->visit(
     w.rows[i].visited = true
     let live: bool = w.reached(i)
     let ret: ?checked::Type = sigs[i].ret
-    if live && ret != null && sigs[i].kind == SignatureKind.Declared {
+    if live && ret != null && sigs[i].kind == tables::SignatureKind.Declared {
         w->hold_type(ret)
     }
     let run: checked::Range = w.rows[i].demands
@@ -622,8 +631,8 @@ fn (w: mut WitnessReplay)->visit(
 
 fn (w: mut WitnessReplay)->visit_demands(
     out: mut checked::Bodies,
-    types: TypeStore,
-    sigs: []PublishedSignature,
+    types: tables::TypeStore,
+    sigs: []tables::PublishedSignature,
     run: checked::Range,
     live: bool,
 ) {
@@ -742,12 +751,12 @@ fn (w: mut WitnessReplay)->hold_named(i: ?u32) {
     }
 }
 
-// The Clone bit of the std-interface tags carried by a declaration row.
-const CLONE_BOUND: u8 = 1 << 5
-
 // A value may call a cleanup or clone hook without naming it. Follow what
 // it holds, including indirect fields and container items, not raw pointees.
-fn (w: mut WitnessReplay)->reach_held_hooks(types: TypeStore, sigs: []PublishedSignature) {
+fn (w: mut WitnessReplay)->reach_held_hooks(
+    types: tables::TypeStore,
+    sigs: []tables::PublishedSignature,
+) {
     for {
         let i: ?u32 = w.pending_types->pop()
         if i == null {
@@ -756,18 +765,18 @@ fn (w: mut WitnessReplay)->reach_held_hooks(types: TypeStore, sigs: []PublishedS
         if i >= types.published_len() || !types.holds(i) {
             continue
         }
-        let r: TypeRow = types.row(i)
+        let r: tables::TypeRow = types.row(i)
         if r.open || r.param || r.pointer {
             continue
         }
         let owner: u32 = r.decl(i)
-        let decl: TypeRow = types.row(owner)
+        let decl: tables::TypeRow = types.row(owner)
         // The pack publishes all held types through type_functions, which
         // checks conditional Clone bounds before admitting a concrete hook.
         if decl.drops && !w.building_pack {
-            w->admit_hook(sigs, method(sigs, owner, "cleanup"), r.args)
-            if (decl.std_ifaces & CLONE_BOUND) != 0 {
-                w->admit_hook(sigs, method(sigs, owner, "clone"), r.args)
+            w->admit_hook(sigs, tables::method(sigs, owner, "cleanup"), r.args)
+            if (decl.std_ifaces & tables::CLONE_BOUND) != 0 {
+                w->admit_hook(sigs, tables::method(sigs, owner, "clone"), r.args)
             }
         }
         for a in r.args {
@@ -782,7 +791,7 @@ fn (w: mut WitnessReplay)->reach_held_hooks(types: TypeStore, sigs: []PublishedS
 }
 
 fn (w: mut WitnessReplay)->admit_hook(
-    sigs: []PublishedSignature,
+    sigs: []tables::PublishedSignature,
     slot: ?u32,
     args: []checked::Type,
 ) {
@@ -808,8 +817,11 @@ fn (w: mut WitnessReplay)->save_arguments(args: []checked::Type) checked::Range 
 
 // Replay has slots, not source locations. Project both kinds of growth
 // report after diagnostic specialization has promoted any reached errors.
-fn (w: mut WitnessReplay)->note_endless(types: TypeStore, signatures: []SignatureRow) {
-    w.endless_fns = types.endless_fns.clone()
+fn (w: mut WitnessReplay)->note_endless(
+    types: tables::TypeStore,
+    signatures: []tables::SignatureRow,
+) {
+    w.endless_fns = types.endless_functions().clone()
     if types.endless_sites().len() == 0 {
         return
     }
@@ -823,7 +835,7 @@ fn (w: mut WitnessReplay)->note_endless(types: TypeStore, signatures: []Signatur
 }
 
 fn (w: mut WitnessReplay)->admit_call(
-    sigs: []PublishedSignature,
+    sigs: []tables::PublishedSignature,
     slot: u32,
     run: checked::Range,
     live: bool,
@@ -878,8 +890,8 @@ fn (w: mut WitnessReplay)->admit_call(
 // or the separate LIFO worklist.
 fn (w: mut WitnessReplay)->visit_instances(
     out: mut checked::Bodies,
-    types: mut TypeStore,
-    sigs: []PublishedSignature,
+    types: mut tables::TypeStore,
+    sigs: []tables::PublishedSignature,
 ) {
     for w.defaults.failure == null {
         let next: ?usize = w.pending->pop()
@@ -890,8 +902,8 @@ fn (w: mut WitnessReplay)->visit_instances(
         if f.body != null || f.gap != null || w->link_std_instance(mut out, mut types, sigs, next) {
             continue
         }
-        let sig: PublishedSignature = sigs[f.signature]
-        let defaults: RulesDefaultBindings!BodyError = w.defaults->bindings(
+        let sig: tables::PublishedSignature = sigs[f.signature]
+        let defaults: RulesDefaultBindings!tables::BodyError = w.defaults->bindings(
             f.signature,
             mut out,
             mut types,
@@ -931,7 +943,7 @@ fn (w: mut WitnessReplay)->visit_instances(
                         && d.call.type_args.len == 1
                         && site != null
                     ) {
-                        let skip: ?checked::StmtId!BodyError = w.defaults->omit_stmt(
+                        let skip: ?checked::StmtId!tables::BodyError = w.defaults->omit_stmt(
                             out,
                             mut types,
                             sig.type_params,
@@ -949,7 +961,7 @@ fn (w: mut WitnessReplay)->visit_instances(
                             continue
                         }
                     }
-                    let target: ResolvedWitnessCall!BodyError = w->resolve_instance_call(
+                    let target: ResolvedWitnessCall!tables::BodyError = w->resolve_instance_call(
                         mut types,
                         sigs,
                         f,
@@ -1108,11 +1120,11 @@ fn (w: mut WitnessReplay)->close_publications() {
 // A constraint slot is owned by its formal type parameter. Resolve it in
 // the calling instance before looking up an attached or built-in method.
 fn (w: mut WitnessReplay)->resolve_constraint(
-    types: mut TypeStore,
-    sigs: []PublishedSignature,
+    types: mut tables::TypeStore,
+    sigs: []tables::PublishedSignature,
     f: WitnessInstance,
     call: WitnessCall,
-    want: PublishedSignature,
+    want: tables::PublishedSignature,
 ) ResolvedWitnessCall {
     var target: ?u32 = null
     if want.owner != null {
@@ -1136,20 +1148,20 @@ fn (w: mut WitnessReplay)->resolve_constraint(
 // Resolve the symbolic head once, then admit it on the same path as a
 // written or inferred generic call.
 fn (w: mut WitnessReplay)->resolve_instance_call(
-    types: mut TypeStore,
-    sigs: []PublishedSignature,
+    types: mut tables::TypeStore,
+    sigs: []tables::PublishedSignature,
     f: WitnessInstance,
     call: WitnessCall,
-) ResolvedWitnessCall!BodyError {
+) ResolvedWitnessCall!tables::BodyError {
     let local: ?usize = w.local_slot(call.slot)
     let params: []checked::Type = sigs[f.signature].type_params
-    if local != null && sigs[local].kind == SignatureKind.Constraint {
+    if local != null && sigs[local].kind == tables::SignatureKind.Constraint {
         return w->resolve_constraint(mut types, sigs, f, call, sigs[local])
     }
     let reader_hook: bool
-    let library: ?Prefix = types.installed()
+    let library: ?tables::Prefix = types.installed()
     if call.slot < w.prefix && library != null {
-        let want: PublishedSignature!RowError = library.table_signature(call.slot)
+        let want: tables::PublishedSignature!tables::RowError = library.table_signature(call.slot)
         if want.error != null {
             return ResolvedWitnessCall{
                 slot: null,
@@ -1158,7 +1170,7 @@ fn (w: mut WitnessReplay)->resolve_instance_call(
                 constraint: true,
             }
         }
-        if want.kind == SignatureKind.Constraint {
+        if want.kind == tables::SignatureKind.Constraint {
             return w->resolve_constraint(mut types, sigs, f, call, want)
         }
         reader_hook = want.short == "check_reader_time"
@@ -1176,7 +1188,7 @@ fn (w: mut WitnessReplay)->resolve_instance_call(
         if reader_hook && concrete.len() == 1 {
             let c: mut Rules = mut w.defaults.checker[0]
             mem::swap(mut c.input.types, mut types)
-            let target: u32!BodyError = c->reader_check_target(call.slot, mut concrete)
+            let target: u32!tables::BodyError = c->reader_check_target(call.slot, mut concrete)
             mem::swap(mut c.input.types, mut types)
             if target.error != null {
                 return target.error
@@ -1308,8 +1320,8 @@ pub fn (w: WitnessReplay).borrow_sites(signature: usize) List<checked::ExprId> {
 }
 
 fn (w: mut WitnessReplay)->table_for(
-    types: TypeStore,
-    sigs: []PublishedSignature,
+    types: tables::TypeStore,
+    sigs: []tables::PublishedSignature,
     iface: u32,
     impl: checked::Type,
     live: bool,
@@ -1341,17 +1353,17 @@ fn (w: mut WitnessReplay)->table_for(
     var methods = List<?u32>.new()
     var dispatch = List<u32>.new()
     if installed {
-        let library: ?Prefix = types.installed()
+        let library: ?tables::Prefix = types.installed()
         if library == null {
             panic("a frozen interface without its prefix")
         }
-        let slots: List<u32>!RowError = library.dispatch_slots(iface)
+        let slots: List<u32>!tables::RowError = library.dispatch_slots(iface)
         if slots.error != null {
             w.incomplete_tables = true
         } else {
             dispatch = own slots
             for x in dispatch {
-                let want: PublishedSignature!RowError = library.table_signature(x)
+                let want: tables::PublishedSignature!tables::RowError = library.table_signature(x)
                 if want.error != null {
                     w.incomplete_tables = true
                     break
@@ -1360,7 +1372,7 @@ fn (w: mut WitnessReplay)->table_for(
             }
         }
     } else {
-        for x in slots_of(sigs, iface) {
+        for x in tables::slots_of(sigs, iface) {
             w->table_slot(types, sigs, impl, sigs[usize(x)], mut methods)
         }
     }

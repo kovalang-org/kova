@@ -1,13 +1,12 @@
 //! Resolve qualified calls against the installed declarations or the package's
 //! collected signatures before handing them to the ordinary call worklist.
 
-import kova_compiler::std_assets
 import kova_compiler::ast
-import kova_compiler::checked
+import kova_compiler::tables
 
-fn (input: mut BodyInput)->package_call_signatures(jobs: []PackageJob, units: []Unit) {
+fn (input: mut BodyInput)->package_call_signatures(jobs: []PackageJob, units: []tables::Unit) {
     for job in jobs {
-        let given: ?Callee = job.callee
+        let given: ?tables::Callee = job.callee
         if given == null || job.is_main {
             continue
         }
@@ -19,7 +18,7 @@ fn (input: mut BodyInput)->package_call_signatures(jobs: []PackageJob, units: []
                 if given.access.public == d.value.public {
                     continue
                 }
-                var callee: Callee = given.clone()
+                var callee: tables::Callee = given.clone()
                 callee.access.public = d.value.public
                 input.qualified->put(u64(job.slot), own callee)
             }
@@ -32,105 +31,16 @@ fn (input: mut BodyInput)->package_call_signatures(jobs: []PackageJob, units: []
 // Installed, bound and visibility-adjusted callees live in the sparse map.
 // Reuse the package slot for ordinary declarations, excluding main and the
 // generated dispatch slots which follow the written run.
-fn (input: BodyInput).qualified_callee(key: u64) ?Callee in input {
-    let cached: ?Callee = input.qualified.get(key)
+fn (input: BodyInput).qualified_callee(key: u64) ?tables::Callee in input {
+    let cached: ?tables::Callee = input.qualified.get(key)
     if cached != null {
         return cached
     }
     if key >= u64(input.written.start) && key < u64(input.qualified_end) {
-        let sig: SignatureRow = input.sigs[usize(u32(key) - input.written.start)]
+        let sig: tables::SignatureRow = input.sigs[usize(u32(key) - input.written.start)]
         if !sig.is_main {
             return sig.callee
         }
     }
     return null
-}
-
-// The installed prefix of declaration data is read lazily from the image.
-struct ConstantOrigin {
-    name: String,
-    through: ?String,
-}
-
-struct ConstantRow {
-    start: u32,
-    name_start: u32,
-    // Installed declarations have no local AST from which to read the name.
-    installed_name: ?String = null,
-    // Local AST references are relative to access.src, never the reading file.
-    decl: ?ast::Const = null,
-    installed_type_start: ?u32 = null,
-    written_var: bool = false,
-    access: MemberAccess,
-    type: checked::Type,
-    // Image object offset in the prefix, otherwise a package ConstPart.
-    value: ?u32,
-    state: ConstState = ConstState.Unchecked,
-    used: bool = false,
-    empty_at: ?u32 = null,
-    c_from: ?ConstantOrigin = null,
-    line: u32,
-}
-
-fn (p: Prefix).constant_row(slot: u32) ConstantRow!RowError {
-    if p.live.len() != 0 {
-        return p.live[0].constants.rows[usize(slot)].clone()
-    }
-    let row: []u8 = try p.row(
-        std_assets::PrefixSection.Constants,
-        usize(slot),
-        row_kind("checker.tables.Constant"),
-    )
-    var c = In{ form: RefForm.Image, .. }
-    let start: u32 = try c->word(row)
-    try c->flag(row)  // declaration visibility
-    try c->maybe_word(row)  // export mark
-    let name: String = try c->text(row)
-    let name_start: u32 = try c->word(row)
-    try c->flag(row)  // name already reported
-    try c->flag(row)  // missing type
-    let type_start: ?u32
-    if try c->flag(row) {
-        try c->bytes(row)  // written type
-        type_start = try c->word(row)
-    } else {
-        type_start = null
-    }
-    try c->word(row)  // written AST object
-    let public: bool = try c->flag(row)
-    let source: SourceRef = try c->source(row)
-    try c->word(row)  // file scope
-    let line: u32 = try c->word(row)
-    let test_only: bool = try c->flag(row)
-    let t: checked::Type = try c->type(row)
-    let resolved: u8 = try c->byte(row)
-    let state: u8 = try c->byte(row)
-    let value: ?u32 = try c->maybe_word(row)
-    let folded: ?u32
-    if resolved == 2 && state == 2 {
-        folded = value
-    } else {
-        folded = null
-    }
-    let used: bool = try c->flag(row)
-    let origin: ?ConstantOrigin
-    if try c->flag(row) {
-        origin = ConstantOrigin{ name: try c->text(row), through: try c->maybe_text(row) }
-    } else {
-        origin = null
-    }
-    return ConstantRow{
-        start: start,
-        name_start: name_start,
-        installed_name: own name,
-        installed_type_start: type_start,
-        access: MemberAccess{ src: source, public: public, in_test_file: test_only },
-        type: t,
-        value: folded,
-        state: ConstState.Checked,
-        used: used,
-        c_from: own origin,
-        line: line,
-        ..
-    }
 }

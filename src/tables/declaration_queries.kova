@@ -1,0 +1,280 @@
+import kova_compiler::checked
+
+// The installed portion of Types.lines and Types.type_spellings. The line's
+// ordinal identifies it even when the optional argument varies between uses.
+pub struct RulesTypeIndexes {
+    pub std_decls: Map<String, u32> = Map<String, u32>.new(),
+    pub builtins: List<u32> = List<u32>.new(),
+    // Only the installed index retains the validated prefix of the builtin scan.
+    pub builtin_keys: List<BuiltinKey> = List<BuiltinKey>.new(),
+    pub default_uses: Map<u32, List<RulesDefaultUse>> = Map<u32, List<RulesDefaultUse>>.new(),
+    pub lines: List<RulesBuiltinLine> = List<RulesBuiltinLine>.new(),
+    pub type_spellings: Map<u64, RulesAliasSpelling> = Map<u64, RulesAliasSpelling>.new(),
+}
+
+pub struct BuiltinKey {
+    pub type: ?checked::Type,
+    pub short: String,
+}
+
+pub struct RulesBuiltinLine {
+    pub of: checked::Type,
+    pub param: ?checked::Type = null,
+    pub src: SourceRef,
+    pub at: u32,
+    pub name: String,
+    pub implemented: List<u32>,
+    pub implements_at: List<Path>,
+    pub std_ifaces: u8,
+    pub std_at: [6]u32 = [0, 0, 0, 0, 0, 0],
+    pub conditions: List<Condition> = List<Condition>.new(),
+}
+
+pub struct RulesLineOf {
+    pub line: u32,
+    pub arg: ?checked::Type,
+}
+
+pub fn (indexes: RulesTypeIndexes).line_of(t: checked::Type) ?RulesLineOf {
+    if t == checked::ERR {
+        return null
+    }
+    for i, line in indexes.lines {
+        if line.param != null {
+            if t.is_optional() {
+                return RulesLineOf{ line: u32(i), arg: t.item() }
+            }
+        } else if line.of == t {
+            return RulesLineOf{ line: u32(i), arg: null }
+        }
+    }
+    return null
+}
+
+// The builtin slot run precedes the remaining type indexes. A lookup can
+// read it without materializing aliases, defaults or conformance lines.
+pub fn (r: mut In)->builtin_slots(row: []u8) List<u32>!RowError {
+    for _ in 0..<6 {
+        try r->word(row)  // written and nominal
+    }
+    return try r->words(row)
+}
+
+// Read the two runs of the installed indexes in wire order. A source in the
+// installed image is a std file ordinal, not a package file index.
+pub fn (p: Prefix).type_indexes() RulesTypeIndexes!RowError {
+    if p.live.len() != 0 {
+        return p.live[0].indexes.clone()
+    }
+    let row: []u8 = try p.index_bytes()
+    var r = In{ form: RefForm.Image, .. }
+    var out = RulesTypeIndexes{ builtins: try r->builtin_slots(row), .. }
+    if try r->flag(row) {
+        for _ in 0..<5 {
+            try r->word(row)  // hashing
+        }
+    }
+    try r->maybe_word(row)  // format_iface
+    if try r->flag(row) {
+        try r->type(row)  // static_self
+    }
+    for _ in 0..<try r->count(row) {
+        out.lines->push(try r->builtin_line(row))
+    }
+    try r->maybe_word(row)  // std_origin
+    for _ in 0..<try r->count(row) {
+        let name: String = try r->text(row)
+        out.std_decls->put(own name, try r->word(row))
+    }
+    for _ in 0..<try r->count(row) {
+        // Image sources are all Std ordinals. Keep both words of the site.
+        let file: u32 = try r->word(row)
+        let site: u64 = (u64(file) << 32) | u64(try r->word(row))
+        let spelling: RulesAliasSpelling = try r->index_spelling(row)
+        out.type_spellings->put(site, own spelling)
+    }
+    out.default_uses = try r->index_default_uses(row)
+    return out
+}
+
+fn (r: mut In)->index_spelling(row: []u8) RulesAliasSpelling!RowError {
+    var spelling = RulesAliasSpelling{
+        text: try r->text(row),
+        declaration: try r->maybe_word(row),
+        ..
+    }
+    for _ in 0..<try r->count(row) {
+        spelling.references->push(
+            RulesAliasReference{
+                text: try r->text(row),
+                index: try r->word(row),
+                constant: try r->flag(row),
+            },
+        )
+    }
+    spelling.repeatable = try r->flag(row)
+    return spelling
+}
+
+// The maps after type_spellings are constant_spellings, defaults.values,
+// and defaults.uses. A use retains the original open expression's offset.
+pub fn (r: mut In)->index_default_uses(row: []u8) Map<u32, List<RulesDefaultUse>>!RowError {
+    for _ in 0..<try r->count(row) {
+        try r->word(row)
+        try r->index_spelling(row)
+    }
+    for _ in 0..<try r->count(row) {
+        try r->type(row)
+        try r->word(row)
+        try r->word(row)
+    }
+    var uses = Map<u32, List<RulesDefaultUse>>.new()
+    for _ in 0..<try r->count(row) {
+        let id: u32 = try r->word(row)
+        var run = List<RulesDefaultUse>.new()
+        for _ in 0..<try r->count(row) {
+            run->push(
+                RulesDefaultUse{
+                    signature: id,
+                    owner: try r->type(row),
+                    site: RulesDefaultSite.Installed{
+                        key: ObjectRef{ id: try r->word(row) },
+                        value: ObjectRef{ id: try r->word(row) },
+                    },
+                },
+            )
+        }
+        uses->put(id, own run)
+    }
+    return uses
+}
+
+fn (r: mut In)->builtin_line(row: []u8) RulesBuiltinLine!RowError {
+    let of: checked::Type = try r->type(row)
+    let param: ?checked::Type
+    if try r->flag(row) {
+        param = try r->type(row)
+    } else {
+        param = null
+    }
+    var line = RulesBuiltinLine{
+        of: of,
+        param: param,
+        src: try r->source(row),
+        at: try r->word(row),
+        name: try r->text(row),
+        implemented: try r->words(row),
+        implements_at: try r->paths(row),
+        std_ifaces: try r->byte(row),
+        ..
+    }
+    for i in 0..<STD_IFACES {
+        line.std_at[i] = try r->word(row)
+    }
+    for _ in 0..<try r->count(row) {
+        line.conditions->push(
+            Condition{
+                on: try r->target(row),
+                parameter: try r->word(row),
+                bound: try r->target(row),
+                at: try r->word(row),
+                part: ObjectRef{ id: try r->word(row) },
+            },
+        )
+    }
+    return line
+}
+
+pub fn (cap: RulesCapability).public_method(name: String) bool {
+    match name {
+        "format", "cancelled", "timed_out" => return true
+        _ => {}
+    }
+    match cap {
+        RulesCapability.Io => return name == "within" || name == "until" || name == "cpu"
+        RulesCapability.Cpu => return name == "until" || name == "parallelism"
+        RulesCapability.Capability => return false
+    }
+}
+
+pub fn (s: mut TypeStore)->mark_held(i: u32, h: HeldState) {
+    // A cycle guard adds no type references. Once this job owns the row
+    // or has saved its original, toggle just the guard, not a clone of
+    // every field. A new answer still goes through edit's demand check.
+    if s.jobs.len() != 0 && (h == HeldState.Walking || h == HeldState.Unknown) {
+        let job: Job = s.jobs[s.jobs.len() - 1]
+        if i >= job.start || job.edits.contains(i) {
+            s.rows[usize(i - s.frozen_len())].parts.held = h
+            return
+        }
+    }
+    var row: TypeRow = s.row(i).clone()
+    row.parts.held = h
+    s->edit(i, own row)
+}
+
+pub fn narrowed_type(t: checked::Type) ?checked::Type {
+    if t.is_optional() {
+        return t.item()
+    }
+    if t.is_union() {
+        return t.union_value()
+    }
+    return null
+}
+
+pub fn (mode: ParamMode).mode_said() String {
+    match mode {
+        ParamMode.Borrow => return "read-only, with no word"
+        ParamMode.Mut => return "with `mut`"
+        ParamMode.Own => return "with `own`"
+    }
+}
+
+pub fn (mode: ParamMode).mode_word() String {
+    match mode {
+        ParamMode.Borrow => return ""
+        ParamMode.Mut => return "mut "
+        ParamMode.Own => return "own "
+    }
+}
+
+// The current type job's copy of reported sites, or the published sites.
+pub fn (s: TypeStore).endless_sites() List<RulesEndless> in s {
+    if s.jobs.len() > 0 {
+        return s.jobs[s.jobs.len() - 1].endless
+    }
+    return s.endless
+}
+
+// A used-up reference indexes the producing check's marks or the frozen object
+// table.
+pub fn (types: TypeStore).used_up_mark(ref: ObjectRef) UsedUp!RowError {
+    if types.prefix != null {
+        return try types.prefix.used_up_mark(ref)
+    }
+    if usize(ref.id) >= types.used_up_marks.len() {
+        return RowError.Malformed
+    }
+    return types.used_up_marks[usize(ref.id)].clone()
+}
+
+pub fn (s: mut TypeStore)->mark_thread(i: u32, thread: own ThreadState) {
+    var row: TypeRow = s.row(i).clone()
+    row.parts.thread = own thread
+    s->edit(i, own row)
+}
+
+// Gives type `i` its list `k` of fields: its own, then one a variant.
+pub fn (s: mut TypeStore)->give_list(i: u32, k: usize, fields: own List<Field>) {
+    var row: TypeRow = s.row(i).clone()
+    row->give_fields(k, own fields)
+    s->edit(i, own row)
+}
+
+// Gives field `field` of list `k` of type `i` another type.
+pub fn (s: mut TypeStore)->give_type(i: u32, k: usize, field: usize, t: checked::Type) {
+    var fields: List<Field> = List<Field>.from(s.list(i, k).clone())
+    fields[field].type = t
+    s->give_list(i, k, own fields)
+}

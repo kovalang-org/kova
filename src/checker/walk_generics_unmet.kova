@@ -1,9 +1,11 @@
 //! A type argument that its parameter can't take, wherever the call
 //! stands. The tailored repairs of the other files come first.
+
 import std::ascii
 import kova_compiler::ast
 import kova_compiler::checked
 import kova_compiler::diag
+import kova_compiler::tables
 
 struct WalkUnmet {
     code: String = "unmet-constraint",
@@ -18,7 +20,7 @@ fn (s: mut Walk)->unmet_error(
     src: diag::Source,
     a: ast::Arena,
     e: ?ast::ExprRef,
-    f: Callee,
+    f: tables::Callee,
     bindings: WalkBindings,
 ) bool {
     if e == null {
@@ -43,7 +45,7 @@ fn (s: mut Walk)->unmet_error(
     }
     var valueless = false
     for i, p in f.type_params {
-        let row: TypeRow = b.types.row(p.named_index() ?? 0)
+        let row: tables::TypeRow = b.types.row(p.named_index() ?? 0)
         let given: checked::Type = bindings.args[i]
         if b.types.meets_param_bound(src, row, given) {
             continue
@@ -120,12 +122,16 @@ fn unmet_site(a: ast::Arena, e: ast::ExprRef, i: usize, bindings: WalkBindings) 
     return node.start
 }
 
-fn (b: BodyInput).unmet_name(f: Callee) ?String {
-    let sig: SignatureRow!RowError = b.sig_at(f.slot)
+fn (b: BodyInput).unmet_name(f: tables::Callee) ?String {
+    let sig: tables::SignatureRow!tables::RowError = b.sig_at(f.slot)
     if sig.error != null {
         return null
     }
-    if sig.operator == null && f.kind == SignatureKind.Declared && f.slot >= b.written.start {
+    if (
+        sig.operator == null
+        && f.kind == tables::SignatureKind.Declared
+        && f.slot >= b.written.start
+    ) {
         let owner: ?String = sig.owner_text
         if owner != null {
             return "${ast::without_type_constraints(owner)}.${f.short}"
@@ -135,21 +141,12 @@ fn (b: BodyInput).unmet_name(f: Callee) ?String {
     return sig.name.clone()
 }
 
-fn (types: TypeStore).without_value(t: checked::Type) bool {
-    let id: ?u32 = t.named_index()
-    if id == null || types.row(id).c_record == null {
-        return false
-    }
-    let record: ?ForeignLayout = types.record_layout(t)
-    return record != null && record.unbuilt != null
-}
-
 // What `given` lacks for `p`, in the order the constraints are shown. Null
 // when nothing is proven, though `given` may still be wrong.
 fn (b: BodyInput).unmet_bound(
     src: diag::Source,
     name: String,
-    p: TypeRow,
+    p: tables::TypeRow,
     given: checked::Type,
     use: RulesCallUse,
 ) ?WalkUnmet {
@@ -199,7 +196,7 @@ fn (b: BodyInput).unmet_bound(
     var caller = false
     var own_type = false
     if id != null {
-        let row: TypeRow = b.types.row(id)
+        let row: tables::TypeRow = b.types.row(id)
         if row.constraint_error {
             return null
         }
@@ -221,11 +218,11 @@ fn (b: BodyInput).unmet_bound(
         lanes = null
         is_error = false
     }
-    if p.lanes != null && !lanes_admit(p.lanes, given, lanes) {
+    if p.lanes != null && !tables::lanes_admit(p.lanes, given, lanes) {
         let issue: RulesNumericUnmet = lanes_unmet(name, p.name, p.lanes, actual)
         return WalkUnmet{ message: own issue.message, fix: own issue.fix, .. }
     }
-    if p.numeric != 0 && !numeric_meets(p.numeric, given, numeric ?? 0) {
+    if p.numeric != 0 && !tables::numeric_meets(p.numeric, given, numeric ?? 0) {
         let issue: RulesNumericUnmet = numeric_bound_unmet(
             name,
             p.name,
@@ -252,11 +249,11 @@ fn (b: BodyInput).unmet_bound(
         if !b.types.holds(target) {
             return null
         }
-        let has: Has = b.types.satisfies(given, target)
-        if has == Has.Yes || b.types.wire_proof(given, target) {
+        let has: tables::Has = b.types.satisfies(given, target)
+        if has == tables::Has.Yes || b.types.wire_proof(given, target) {
             continue
         }
-        if has != Has.No {
+        if has != tables::Has.No {
             return null
         }
         bound_name = b.table_type_name(checked::Type.of_named(target), src, b.units)
@@ -264,20 +261,21 @@ fn (b: BodyInput).unmet_bound(
         break
     }
     if lacked == null {
-        for tag in STD_ORDER {
-            if (p.std_ifaces & std_bit(tag)) == 0 {
+        for tag in tables::STD_ORDER {
+            if (p.std_ifaces & tables::std_bit(tag)) == 0 {
                 continue
             }
             // A hash needs an `==` too, so a key that lacks both lacks a hash.
             if (
-                tag == EQ_TAG
-                && (p.std_ifaces & HASH_BOUND) != 0
-                && b.types.meets(given, Target.Std{ tag: HASH_TAG }) == Has.No
+                tag == tables::EQ_TAG
+                && (p.std_ifaces & tables::HASH_BOUND) != 0
+                && b.types.meets(given, tables::Target.Std{ tag: tables::HASH_TAG })
+                    == tables::Has.No
             ) {
                 continue
             }
-            if tag == THREAD_TAG {
-                let bound: ?ThreadBound = b.types.task_thread_bound(given)
+            if tag == tables::THREAD_TAG {
+                let bound: ?tables::ThreadBound = b.types.task_thread_bound(given)
                 if bound == null {
                     continue
                 }
@@ -287,17 +285,17 @@ fn (b: BodyInput).unmet_bound(
                 why = ": ${b.thread_why(src, given, bound)}"
                 given_fix = b.types.transport_fix(bound, src, b.units, b.packages)
             } else {
-                let has: Has = b.types.meets(given, Target.Std{ tag: tag })
-                if has == Has.Yes {
+                let has: tables::Has = b.types.meets(given, tables::Target.Std{ tag: tag })
+                if has == tables::Has.Yes {
                     continue
                 }
-                if has != Has.No {
+                if has != tables::Has.No {
                     return null
                 }
             }
             lacked = std_meeting(tag)
             bound_name = std_iface_name(tag)
-            if tag == CLONE_TAG && id != null && !caller {
+            if tag == tables::CLONE_TAG && id != null && !caller {
                 given_fix = "pass a value that has `clone`, or borrow or move the original where it is needed instead of copying it"
                 let reason: ?String = b.clone_failure(src, given, id)
                 if reason != null {
@@ -345,7 +343,7 @@ fn (b: BodyInput).unmet_bound(
 // The fix of a type parameter that comes with the type a function is on: each
 // function names again what its own body needs of it.
 fn (b: BodyInput).owner_bound_fix(src: diag::Source, t: checked::Type, iface: String) ?String {
-    let sig: ?SignatureRow = b.written_signature(b.fact_key.ordinal)
+    let sig: ?tables::SignatureRow = b.written_signature(b.fact_key.ordinal)
     if sig == null || b.fact_key.test_ || b.deferred_header != null {
         return null
     }
@@ -371,7 +369,7 @@ fn (b: BodyInput).owner_bound_fix(src: diag::Source, t: checked::Type, iface: St
 fn (b: BodyInput).valueless_argument(
     src: diag::Source,
     name: String,
-    f: Callee,
+    f: tables::Callee,
     p: checked::Type,
     given: checked::Type,
     use: RulesCallUse,
@@ -397,7 +395,7 @@ fn (b: BodyInput).valueless_argument(
     if use == RulesCallUse.Value {
         fix = "declare a function that takes the pointer to `${shown}` itself instead of a type parameter, and pass its name here"
     } else {
-        let record: ?ForeignLayout = b.types.record_layout(given)
+        let record: ?tables::ForeignLayout = b.types.record_layout(given)
         let pointer: String
         if record != null && record.pointer_shown != null {
             pointer = record.pointer_shown.clone()
@@ -413,47 +411,18 @@ fn (b: BodyInput).valueless_argument(
     }
 }
 
-// Whether `t` mentions `p` as something a pointer points at.
-fn (types: TypeStore).mentions_under(t: checked::Type, p: checked::Type, under: bool) bool {
-    if t == checked::ERR {
-        return false
-    }
-    let base: checked::Type = t.base()
-    if base.is_union() {
-        return (
-            types.mentions_under(base.union_value(), p, under)
-            || types.mentions_under(base.union_error(), p, under)
-        )
-    }
-    if base == p {
-        return under
-    }
-    let id: ?u32 = base.named_index()
-    if id == null || !types.holds(id) {
-        return false
-    }
-    let row: TypeRow = types.row(id)
-    let inside: bool = under || (row.pointer && row.generic != id)
-    for arg in row.args {
-        if types.mentions_under(arg, p, inside) {
-            return true
-        }
-    }
-    return false
-}
-
 // An argument whose shape can't be the one `formal` writes, whatever its type
 // parameters are, as a `String` for a `List<T>`.
 fn (s: mut Walk)->shape_misfit(
     b: BodyInput,
     src: diag::Source,
     a: ast::Arena,
-    f: Callee,
+    f: tables::Callee,
     arg: ast::ExprRef,
     at: usize,
     actual: checked::Type,
 ) bool {
-    let p: ParamType = f.types.params[at]
+    let p: tables::ParamType = f.types.params[at]
     let inner: ast::ExprRef = written_value(a, arg)
     let missing: bool = (
         actual.is_optional()
@@ -555,7 +524,7 @@ fn (b: BodyInput).never_shaped(
     if want == null {
         return false
     }
-    let w: TypeRow = b.types.row(want)
+    let w: tables::TypeRow = b.types.row(want)
     if w.generic == null || w.iface != null {
         return false
     }
@@ -566,7 +535,7 @@ fn (b: BodyInput).never_shaped(
     if b.types.pointee(to) != null && b.types.pointee(from) != null {
         return b.types.untyped(from)
     }
-    let h: TypeRow = b.types.row(have)
+    let h: tables::TypeRow = b.types.row(have)
     if h.generic != w.generic {
         if b.types.is_slice(to) {
             return b.run_item(from) == checked::ERR || from == checked::STRING
@@ -586,7 +555,7 @@ fn (s: mut Walk)->too_optional(
     src: diag::Source,
     a: ast::Arena,
     e: ?ast::ExprRef,
-    f: Callee,
+    f: tables::Callee,
     bindings: WalkBindings,
 ) bool {
     let ret: ?checked::Type = f.types.ret
@@ -621,7 +590,7 @@ fn (s: mut Walk)->pointer_given(
     src: diag::Source,
     a: ast::Arena,
     e: ?ast::ExprRef,
-    f: Callee,
+    f: tables::Callee,
     bindings: WalkBindings,
 ) bool {
     let ret: ?checked::Type = f.types.ret
@@ -632,7 +601,7 @@ fn (s: mut Walk)->pointer_given(
     if id == null || !b.types.holds(id) {
         return false
     }
-    let row: TypeRow = b.types.row(id)
+    let row: tables::TypeRow = b.types.row(id)
     let generic: ?u32 = row.generic
     if generic == null || !b.types.holds(generic) {
         return false
@@ -656,7 +625,7 @@ fn (s: mut Walk)->pointer_given(
         given->append(b.table_type_name(t, src, b.units))
         args->push(t)
     }
-    let decl: TypeRow = b.types.row(generic)
+    let decl: tables::TypeRow = b.types.row(generic)
     if b.types.type_args_safe(decl, args) {
         return false
     }

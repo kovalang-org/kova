@@ -1,0 +1,334 @@
+import kova_compiler::ast
+import kova_compiler::diag
+import kova_compiler::lexer
+
+pub fn (m: Modules).module_path(i: u32) String in m {
+    return m.paths[usize(i)]
+}
+
+pub fn path_last(p: String) String in p {
+    let sep: ?usize = p.last_index_of("::")
+    if sep == null {
+        return p
+    }
+    return p[(sep + 2)..]
+}
+
+pub fn (m: Modules).module_last(i: u32) String in m {
+    return path_last(m.paths[usize(i)])
+}
+
+// The binding decision already rendered the line with its optional alias.
+pub fn (b: FixModule).written_import() ?String in b {
+    return b.import_line
+}
+
+pub fn (b: FixModule).hint() String {
+    let line: ?String = b.written_import()
+    if line == null {
+        return ""
+    }
+    return ", with `${line}` at the top of the file"
+}
+
+pub fn (scope: FileScope).import_it(modules: Modules, m: u32) String {
+    if scope.imported(m) {
+        return ""
+    }
+    let path: String = modules.module_path(m)
+    return ", with `import ${path}` at the top of the file"
+}
+
+pub struct RulesEdit {
+    pub start: u32,
+    pub end: u32,
+    pub text: String,
+    pub import_: ?String = null,
+    pub import_also: ?String = null,
+    pub io: bool = false,
+    pub cpu: bool = false,
+    pub fails: bool = false,
+    pub lead: String = "write ",
+    pub note: String = "",
+    pub also: List<diag::Piece> = List<diag::Piece>.new(),
+    pub product: bool = false,
+    pub fragment: bool = false,
+    pub typed: bool = false,
+    pub keep: ?[2]u32 = null,
+    pub after: String = "",
+}
+
+pub fn RulesEdit.of(e: ast::Expr, written: own String) RulesEdit {
+    return RulesEdit{ start: e.start, end: e.end, text: own written, .. }
+}
+
+pub fn RulesEdit.around(
+    e: ast::Expr,
+    before: own String,
+    kept: ast::Expr,
+    after: own String,
+) RulesEdit {
+    return RulesEdit{
+        start: e.start,
+        end: e.end,
+        text: own before,
+        keep: [kept.start, kept.end],
+        after: own after,
+        ..
+    }
+}
+
+fn bitwise_beside(before: String, after: String) bool {
+    let n: usize = before.len()
+    if n > 0 {
+        let last: u8 = before[n - 1]
+        let prev: u8 = byte_before(before, 2)
+        if (
+            last == '^'
+            || last == '~'
+            || (last == '&' && prev != '&')
+            || (last == '|' && prev != '|')
+            || ((last == '<' || last == '>') && prev == last)
+        ) {
+            return true
+        }
+    }
+    return (
+        after.starts_with("^")
+        || (after.starts_with("&") && !after.starts_with("&&"))
+        || (after.starts_with("|") && !after.starts_with("||"))
+        || after.starts_with("<<")
+        || after.starts_with(">>")
+    )
+}
+
+pub struct RulesRemovedImport {
+    pub piece: diag::Piece,
+    pub line: String,
+}
+
+pub fn remove_import(src: diag::Source, at: u32, pieces: []diag::Piece) RulesRemovedImport {
+    let file: String = src.text
+    let span: [2]u32 = src.line_span(at)
+    var start: u32 = span[0]
+    var end: u32 = span[1]
+    let text: String = file[usize(start)..<usize(end)]
+    let line: String = text[..<(text.index_of("\n") ?? text.len())]
+    let alone: bool = start == 0 || (start >= 2 && file[usize(start - 2)] == '\n')
+    if usize(end) < file.len() && file[usize(end)] == '\n' {
+        if !alone {
+            start -= 1
+            end -= 1
+        } else {
+            var shared = false
+            for p in pieces {
+                if p.file == null && p.start == end {
+                    shared = true
+                    break
+                }
+            }
+            if !shared {
+                end += 1
+            }
+        }
+    }
+    return RulesRemovedImport{
+        piece: diag::Piece{ start: start, end: end, text: "", .. },
+        line: line.clone(),
+    }
+}
+
+pub fn (scope: FileScope).left_unused(src: diag::Source, pieces: mut List<diag::Piece>) String {
+    for m, at in scope.imports {
+        if at == null || u32(m) == ROOT_MODULE {
+            continue
+        }
+        let bind: ?String = scope.binds[m]
+        if bind == null {
+            continue
+        }
+        let uses: List<usize> = import_use_offsets(src.text, bind)
+        if uses.len() == 0 {
+            continue
+        }
+        var gone: usize = 0
+        for p in pieces {
+            if p.file == null {
+                for k in uses {
+                    if usize(p.start) <= k && k < usize(p.end) {
+                        gone += 1
+                    }
+                }
+            }
+        }
+        if gone < uses.len() {
+            continue
+        }
+        var written = false
+        for p in pieces {
+            if p.file == null && import_use_offsets(p.text, bind).len() > 0 {
+                written = true
+                break
+            }
+        }
+        if written {
+            continue
+        }
+        let removal: RulesRemovedImport = remove_import(src, at, pieces)
+        pieces->push(own removal.piece)
+        return ", and remove `${removal.line}`: nothing else in this file uses `${bind}`"
+    }
+    return ""
+}
+
+fn import_use_offsets(text: String, bind: String) List<usize> {
+    var uses = List<usize>.new()
+    var k: usize = 0
+    var quote_end: usize = 0
+    var at_start: bool = true
+    for k < text.len() {
+        let ch: u8 = text[k]
+        if ch == '\n' {
+            quote_end = 0
+            at_start = true
+        } else if at_start && (ch == ' ' || ch == '\t') {
+            // The import keyword can follow indentation.
+        } else if (
+            (at_start && text[k..].starts_with("import "))
+            || (k >= quote_end && text[k..].starts_with("//"))
+        ) {
+            k += text[k..].index_of("\n") ?? (text.len() - k)
+            continue
+        } else {
+            at_start = false
+            if k >= quote_end && ch == '"' {
+                quote_end = (
+                    lexer::string_end(text, k)
+                    ?? (k + (text[k..].index_of("\n") ?? (text.len() - k)))
+                )
+            } else if k >= quote_end && ch == '\'' {
+                k += 1
+                for k < text.len() && text[k] != '\'' && text[k] != '\n' {
+                    if text[k] == '\\' && k + 1 < text.len() && text[k + 1] != '\n' {
+                        k += 1
+                    }
+                    k += 1
+                }
+                if k < text.len() && text[k] == '\'' {
+                    k += 1
+                }
+                continue
+            } else if (k == 0 || !name_byte(text[k - 1])) && text[k..].starts_with(bind) {
+                let after: String = text[(k + bind.len())..]
+                if (
+                    after.starts_with("::")
+                    || (after.starts_with(".") && (k == 0 || text[k - 1] != '.'))
+                ) {
+                    uses->push(k)
+                    k += bind.len()
+                    continue
+                }
+            }
+        }
+        k += 1
+    }
+    return uses
+}
+
+pub fn trim_spaces_start(text: String) String in text {
+    var k: usize = 0
+    for k < text.len() && text[k] == ' ' {
+        k += 1
+    }
+    return text[k..]
+}
+
+fn name_byte(c: u8) bool {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'
+}
+
+pub fn writes_operator(text: String, kept: String, keeps: bool, after: String) bool {
+    var scan = OperatorScan{ .. }
+    let first: ?bool = scan->next(text)
+    if first != null {
+        return first
+    }
+    if keeps && scan.depth == 0 {
+        let second: ?bool = scan->next(kept)
+        if second != null {
+            return second
+        }
+    }
+    return scan->next(after) ?? false
+}
+
+pub struct OperatorScan {
+    pub depth: usize = 0,
+    // The part before ended in a space outside any brackets.
+    pub space: bool = false,
+}
+
+const OPERATOR_BYTES: String = "+-*/%<>=!&|^"
+
+pub fn (s: mut OperatorScan)->next(text: String) ?bool {
+    if s.space && s.depth == 0 && text.len() > 0 && OPERATOR_BYTES.contains(text[..<1]) {
+        return true
+    }
+    s.space = false
+    var k: usize = 0
+    for k < text.len() {
+        let c: u8 = text[k]
+        if c == '"' {
+            let close: ?usize = lexer::string_end(text, k)
+            if close == null {
+                return false
+            }
+            k = close - 1
+        } else if c == '(' || c == '[' || c == '{' {
+            s.depth += 1
+        } else if c == ')' || c == ']' || c == '}' {
+            if s.depth > 0 {
+                s.depth -= 1
+            }
+        } else if c == ' ' && s.depth == 0 {
+            if k + 1 == text.len() {
+                s.space = true
+            } else if OPERATOR_BYTES.contains(text[(k + 1)..<(k + 2)]) {
+                return true
+            }
+        }
+        k += 1
+    }
+    return null
+}
+
+pub fn after_operator(before: String) bool {
+    if before.len() == 0 || before.ends_with("=>") {
+        return false
+    }
+    let last: u8 = before[before.len() - 1]
+    if last == '=' {
+        let prev: u8 = byte_before(before, 2)
+        let prev2: u8 = byte_before(before, 3)
+        return prev == '=' || prev == '!' || ((prev == '<' || prev == '>') && prev2 != prev)
+    }
+    return before.ends_with("??") || "!~+-*/%<>&|^".contains(before[(before.len() - 1)..])
+}
+
+fn byte_before(text: String, k: usize) u8 {
+    if text.len() >= k {
+        return text[text.len() - k]
+    }
+    return ' '
+}
+
+pub fn before_operator(after: String) bool {
+    // A comment after the edit is no operator.
+    if after.len() == 0 || after.starts_with("//") {
+        return false
+    }
+    if after[0] == '=' {
+        return after.len() > 1 && after[1] == '='
+    }
+    return ".[?+-*/%<>&|^!".contains(after[..<1])
+}

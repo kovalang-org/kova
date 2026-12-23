@@ -1,0 +1,126 @@
+import kova_compiler::ast
+import kova_compiler::diag
+
+pub fn report(
+    diags: mut diag::DiagnosticList,
+    src: diag::Source,
+    at: u32,
+    name: String,
+    message: own String,
+    fix: own ?String,
+) {
+    diags->add(src, at, name.clone(), own message, own fix)
+}
+
+pub fn is_builtin_name(name: String) bool {
+    return name == "String" || name == "List" || name == "Map" || name == "Set"
+}
+
+pub fn (unit: Unit).sibling_declares(name: String) bool {
+    for d in unit.file.decls {
+        let decl_name: ?ast::Name
+        match d {
+            ast::Decl.Struct => decl_name = d.value.name
+            ast::Decl.Enum => decl_name = d.value.name
+            ast::Decl.Interface => decl_name = d.value.name
+            ast::Decl.Alias => decl_name = d.value.name
+            ast::Decl.Const => decl_name = d.value.name
+            ast::Decl.Func => {
+                if d.value.owner == null {
+                    decl_name = d.value.name
+                } else {
+                    decl_name = null
+                }
+            }
+            _ => decl_name = null
+        }
+        if decl_name != null && decl_name.text(unit.src) == name {
+            return true
+        }
+    }
+    return false
+}
+
+// Whether another import of the file binds the same name to a module or to `c`.
+pub fn (unit: Unit).other_binding(modules: Modules, imp: ast::Import) bool {
+    for other in unit.file.imports {
+        if other.start == imp.start || other.binds(unit.src) != imp.binds(unit.src) {
+            continue
+        }
+        if other.path == "c" {
+            return true
+        }
+        let m: ?u32 = modules.find(other.path)
+        if m != null && modules.path(m) == other.path {
+            return true
+        }
+    }
+    return false
+}
+
+// `import c`: whether it binds the package's header.
+pub fn (unit: Unit).import_c(
+    request: Request,
+    imp: ast::Import,
+    again: bool,
+    diags: mut diag::DiagnosticList,
+) bool {
+    let src: diag::Source = unit.src
+    let alias: ?ast::Name = imp.alias
+    if alias != null {
+        report(
+            mut diags,
+            src,
+            alias.start,
+            "import-alias",
+            "`c` is the package's C declarations, always named `c::`, and takes no other name",
+            "write `import c`",
+        )
+        return false
+    }
+    if again {
+        report(
+            mut diags,
+            src,
+            imp.start,
+            "duplicate-import",
+            "`c` is already imported in this file",
+            "remove this line",
+        )
+        return true
+    }
+    if unit.header == null {
+        return false
+    }
+    if !request.c_tables[usize(unit.header)] {
+        let beside: String
+        if src.package != null {
+            beside = "beside `kova.toml`"
+        } else {
+            beside = "beside the module's files"
+        }
+        report(
+            mut diags,
+            src,
+            imp.start,
+            "c-header-missing",
+            "`import c` binds the C declarations of the package's `c.h`, and there is no `c.h` ${beside}",
+            "create `c.h` ${beside}, with an `#include` line for each C header the package uses, as `#include <stdlib.h>`",
+        )
+        return false
+    }
+    return true
+}
+
+// The alias suggested when two imports share a last name, as `std_fs` for `std::fs`.
+pub fn import_alias(path: String) String {
+    let last: String = last_name(path)
+    // A package's root module, as `testing` beside `std::testing`, has no parent.
+    let parent: String
+    if path.len() != last.len() {
+        parent = last_name(path[..<(path.len() - last.len() - 2)]).clone()
+    } else {
+        parent = "root"
+    }
+    return "${parent}_${last}"
+}

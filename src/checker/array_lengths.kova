@@ -6,63 +6,11 @@ import std::mem
 import kova_compiler::ast
 import kova_compiler::checked
 import kova_compiler::diag
-import kova_compiler::std_assets
+import kova_compiler::tables
 
 pub struct LengthRead {
     length: ?RulesLength = null,
     gap: ?String = null,
-}
-
-// The package's constants by slot, each to be folded when a read asks for it,
-// from whatever module. Those of the files in `folded` have their values.
-fn PackageConsts.unfolded(
-    units: []Unit,
-    prefix: ?Prefix,
-    folded: Map<usize, Constants>,
-) PackageConsts!RowError {
-    var table = PackageConsts{ .. }
-    if prefix != null {
-        table.frozen = u32(try prefix.count(std_assets::PrefixSection.Constants))
-    }
-    for j, u in units {
-        let values: ?Constants = folded.get(j)
-        var local: usize = 0
-        for slot, decl in u.file.decls {
-            match decl {
-                ast::Decl.Const => {
-                    let d: ast::Const = decl.value
-                    let name: String = d.name.text(u.src)
-                    let key: String = key_of(u.src.prefix(), name)
-                    let number: u32 = table.frozen + u32(table.rows.len())
-                    try table.by_name->claim(prefix, key, number)
-                    var row: ConstantRow = table.values->declaration_row(u, j, d, values, local)
-                    var read: Constant = Constant.of(d)
-                    let type_state: ConstState
-                    if values == null {
-                        row.state = ConstState.Unchecked
-                        type_state = ConstState.Unchecked
-                    } else {
-                        read.type = row.type
-                        read.state = row.state
-                        type_state = ConstState.Checked
-                    }
-                    table.rows->push(own row)
-                    table.values.declarations->push(
-                        ConstantDecl{
-                            spelling: name.clone(),
-                            slot: slot,
-                            type_state: type_state,
-                            ..
-                        },
-                    )
-                    table.values.rows->push(own read)
-                    local += 1
-                }
-                _ => {}
-            }
-        }
-    }
-    return table
 }
 
 fn (d: mut Declared)->length_constant(
@@ -70,7 +18,7 @@ fn (d: mut Declared)->length_constant(
     src: diag::Source,
     text: String,
     at: u32,
-    store: mut TypeStore,
+    store: mut tables::TypeStore,
     diags: mut diag::DiagnosticList,
 ) LengthRead {
     if d.length_constants == null || d.arguments.len() == 0 {
@@ -79,7 +27,8 @@ fn (d: mut Declared)->length_constant(
     // Look up and read the name at its use site. Only the initializer and
     // its written type switch to the defining file, like any dependency.
     let first: usize = diags.items.len()
-    var rules: Rules = store->take_type_reader(
+    var rules: Rules = take_type_reader(
+        mut store,
         src.clone(),
         ast::File{ imports: List<ast::Import>.new(), decls: List<ast::Decl>.new(), .. },
         file,
@@ -103,7 +52,7 @@ fn (d: mut Declared)->length_constant(
         rules.input.source_files->push(u.src.name.clone())
         rules.input.source_modules->push(u.src.module.clone())
     }
-    let value: ?RulesLength!BodyError = rules->const_length(name)
+    let value: ?RulesLength!tables::BodyError = rules->const_length(name)
     rules.input->bind_header(null)
     rules.src->restore_spellings(spellings)
     rules->select_default_file(null)
@@ -116,7 +65,7 @@ fn (d: mut Declared)->length_constant(
     if value.error != null {
         diags.items->keep_first(first)
         match value.error {
-            BodyError.PrefixDamage => store.bad_bucket = true
+            tables::BodyError.PrefixDamage => store->mark_damaged()
             _ => {}
         }
         let reason: String = rules.refused
@@ -130,14 +79,15 @@ fn (d: mut Declared)->length_constant(
 
 // Bind a declaration reader before body inputs are available. The caller
 // returns the store, diagnostics and (when bound) header on every exit.
-fn (store: mut TypeStore)->take_declaration_file(
+fn take_declaration_file(
+    store: mut tables::TypeStore,
     source: own diag::Source,
     parsed: own ast::File,
     home: u32,
     d: Declared,
     diags: mut diag::DiagnosticList,
 ) Rules {
-    var c: Rules = store->take_type_reader(own source, own parsed, home, mut diags)
+    var c: Rules = take_type_reader(mut store, own source, own parsed, home, mut diags)
     c.input.units = d.module_units()
     c.input.scope = d.files[usize(home)].clone()
     c.input.modules = d.modules.clone()
@@ -147,14 +97,15 @@ fn (store: mut TypeStore)->take_declaration_file(
     return c
 }
 
-fn (store: mut TypeStore)->take_type_reader(
+fn take_type_reader(
+    store: mut tables::TypeStore,
     source: own diag::Source,
     parsed: own ast::File,
     home: u32,
     diags: mut diag::DiagnosticList,
 ) Rules {
-    var input = BodyInput.new(mem::replace(mut store, TypeStore.new(null)))
-    input.source_ref = SourceRef.File{ index: home }
+    var input = BodyInput.new(mem::replace(mut store, tables::TypeStore.new(null)))
+    input.source_ref = tables::SourceRef.File{ index: home }
     var bodies = checked::Bodies.new()
     let file_name: checked::Text = bodies->intern(source.name)
     return Rules{

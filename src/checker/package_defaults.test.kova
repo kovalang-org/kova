@@ -5,19 +5,20 @@ import kova_compiler::ast
 import kova_compiler::checked
 import kova_compiler::diag
 import kova_compiler::parser
+import kova_compiler::tables
 
-fn default_input(text: own String, io: std::Io) BodyInput!RowError {
+fn default_input(text: own String, io: std::Io) BodyInput!tables::RowError {
     var src = diag::Source.init("config.kova", own text)
     var diags = diag::DiagnosticList{ .. }
     let file: ast::File!parser::Error = parser::parse(mut src, mut diags, io)
     if file.error != null {
         panic("default source did not parse")
     }
-    var units: [_]Unit = [Unit{ src: own src, file: own file, .. }]
-    var declared: Declared = try collect_scopes(units, Request{ .. }, null, mut diags)
-    var types = TypeStore.new(null)
+    var units: [_]tables::Unit = [tables::Unit{ src: own src, file: own file, .. }]
+    var declared: Declared = try collect_scopes(units, tables::Request{ .. }, null, mut diags)
+    var types = tables::TypeStore.new(null)
     var inventory = CheckInventory{ .. }
-    let types_gap: ?CheckGap = try check_declaration_types(
+    let types_gap: ?tables::CheckGap = try check_declaration_types(
         mut units,
         mut declared,
         mut types,
@@ -26,14 +27,14 @@ fn default_input(text: own String, io: std::Io) BodyInput!RowError {
     )
     testing::expect(types_gap == null)
     var input = BodyInput.new(own types)
-    input.nominal = DeclarationRuns{ start: 0, end: input.types.len(), .. }
+    input.nominal = tables::DeclarationRuns{ start: 0, end: input.types.len(), .. }
     input.type_names = own declared.types
     input.modules = own declared.modules
     mem::swap(mut input.units, mut declared.arguments[0].input.units)
     input.record_sources = record_field_sources(input.units, input.types)
     input.file_scopes = own declared.files
     input.source_modules->push("")
-    let gap: ?CheckGap = try input->check_package_defaults(mut diags, mut inventory)
+    let gap: ?tables::CheckGap = try input->check_package_defaults(mut diags, mut inventory)
     testing::expect(gap == null && diags.items.len() == 0)
     return input
 }
@@ -83,20 +84,21 @@ test "interleaved generic defaults share one fold per owner and body" (io: std::
 // shared checker's declaration cache once per body for its closed folds.
 fn (w: mut BodyWorkspace)->load_package_default(
     out: mut checked::Bodies,
-    defaults: PackageDefaults,
-    info: TypeRow,
+    defaults: tables::PackageDefaults,
+    types: tables::TypeStore,
     row: u32,
     pos: usize,
 ) {
-    let field: Field = info.fields[pos]
+    let info: tables::TypeRow = types.row(row)
+    let field: tables::Field = types.fields(row)[pos]
     let file: ?u32 = info.src.declaration_unit()
-    let ref: ?ObjectRef = field.default
+    let ref: ?tables::ObjectRef = field.default
     if file == null || ref == null {
         return
     }
     let decl: u32 = info.decl(row)
     let owner = checked::Type.of_named(decl)
-    let default_key = RulesDefaultKey{ decl: decl, field: pos, expr: ref }
+    let default_key = tables::RulesDefaultKey{ decl: decl, field: pos, expr: ref }
     if w.defaults.cached(owner, default_key) != null {
         return
     }
@@ -104,7 +106,7 @@ fn (w: mut BodyWorkspace)->load_package_default(
     let part: ?u32 = defaults.roots.get(site)
     let id: checked::ExprId
     if part != null {
-        let values: Constants = defaults.values
+        let values: tables::Constants = defaults.values
         let run: checked::ExprRun = values.made_kids(mut out, part)
         let expr: checked::Expr = values.made_part(mut out, part, run)
         id = out->add_expr(expr)
@@ -123,14 +125,19 @@ fn (w: mut BodyWorkspace)->literal_default(
     pos: usize,
     at: u32,
     diags: mut diag::DiagnosticList,
-) checked::ExprId!BodyError {
-    let info: TypeRow = input.types.row(row)
-    let field: Field = input.types.fields(row)[pos].clone()
-    w->load_package_default(mut out, input.field_defaults, info, row, pos)
+) checked::ExprId!tables::BodyError {
+    let field: tables::Field = input.types.fields(row)[pos].clone()
+    w->load_package_default(mut out, input.field_defaults, input.types, row, pos)
     var c: Rules = w.borrow_rules(mut out, mut input, mut diags)
     mem::swap(mut c.rows.defaults, mut w.defaults)
     var slot = checked::ExprId.of(0)
-    let result: !BodyError = c->use_default(checked::Type.of_named(row), field, pos, at, mut slot)
+    let result: !tables::BodyError = c->use_default(
+        checked::Type.of_named(row),
+        field,
+        pos,
+        at,
+        mut slot,
+    )
     mem::swap(mut c.rows.defaults, mut w.defaults)
     c->exchange_job(mut input, mut out, mut diags)
     if result.error != null {

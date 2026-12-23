@@ -1,10 +1,12 @@
 //! Flow joins, guarded places, contextual fit and interpolation.
+
 import std
 import std::mem
 import kova_compiler::ast
 import kova_compiler::checked
 import kova_compiler::diag
 import kova_compiler::parser
+import kova_compiler::tables
 
 // An uninitialized let can be declared before its backing in the same
 // block. Neither may escape the block; invalidation must also look back.
@@ -601,101 +603,8 @@ fn (s: mut Walk)->recover_optional(want: checked::Type) checked::Type {
     return s->stop(11)
 }
 
-// Builtin lines and closed declarations both attach conditions to a
-// specific implementation. Follow direct interface bounds down the
-// actual type arguments, including Map's separate key and value bounds.
-fn (types: TypeStore).wire_proof(t: checked::Type, to: u32) bool {
-    if t == checked::ERR || t.depth() > 1 {
-        return false
-    }
-    let id: ?u32 = t.named_index()
-    if id == null {
-        let prefix: ?Prefix = types.installed()
-        if prefix == null {
-            return types.line_proof(t, to, types.source_indexes)
-        }
-        if types.prefix_indexes.len() != 0 {
-            return types.line_proof(t, to, types.prefix_indexes[0])
-        }
-        // A first builtin use may be an interface conversion, including a
-        // condition on a nested argument. Do not prime the old lookup cache.
-        if prefix.live.len() != 0 {
-            return types.line_proof(t, to, prefix.live[0].indexes)
-        }
-        let indexes: RulesTypeIndexes!RowError = prefix.type_indexes()
-        return indexes.error == null && types.line_proof(t, to, indexes)
-    }
-    if !types.holds(id) {
-        return false
-    }
-    let row: TypeRow = types.row(id)
-    if row.iface != null {
-        return false
-    }
-    if row.param {
-        for bound in row.constraints {
-            if types.holds(bound) && types.reaches(bound, to) {
-                return true
-            }
-        }
-        return false
-    }
-    let decl: u32 = row.decl(id)
-    if !types.holds(decl) {
-        return false
-    }
-    for k in types.row(decl).implemented {
-        if (
-            types.holds(k)
-            && types.reaches(k, to)
-            && types.wire_bounds(types.row(decl).conditions, row.args, k)
-        ) {
-            return true
-        }
-    }
-    return false
-}
-
-fn (types: TypeStore).line_proof(t: checked::Type, to: u32, indexes: RulesTypeIndexes) bool {
-    let line: ?RulesLineOf = indexes.line_of(t)
-    if line == null {
-        return false
-    }
-    let row: RulesBuiltinLine = indexes.lines[usize(line.line)]
-    if !row.implemented.contains(to) {
-        return false
-    }
-    return line.arg == null || types.wire_bounds(row.conditions, [line.arg], to)
-}
-
-fn (types: TypeStore).wire_bounds(conditions: []Condition, args: []checked::Type, to: u32) bool {
-    for cond in conditions {
-        if cond.on != Target.Iface{ index: to } {
-            continue
-        }
-        let i = usize(cond.parameter)
-        if i >= args.len() || args[i] == checked::ERR {
-            return false
-        }
-        let bound: Target = cond.bound
-        match bound {
-            Target.Iface => {
-                if !types.holds(bound.index) || !types.wire_proof(args[i], bound.index) {
-                    return false
-                }
-            }
-            Target.Std => {
-                if types.meets(args[i], bound) != Has.Yes {
-                    return false
-                }
-            }
-        }
-    }
-    return true
-}
-
 fn (b: BodyInput).interface_borrow(t: checked::Type, to: u32) ?RulesBorrowAs {
-    let target: TypeRow = b.types.row(to)
+    let target: tables::TypeRow = b.types.row(to)
     let standard: bool = b.is_from_std(target.src)
     let from: ?u32 = t.named_index()
     if from != null && b.types.holds(from) && b.types.row(from).iface != null {
@@ -708,7 +617,7 @@ fn (b: BodyInput).interface_borrow(t: checked::Type, to: u32) ?RulesBorrowAs {
                 target.name == "std::Format"
                 || (
                     target.name == "std::AnyThread"
-                    && (b.types.row(from).std_ifaces & ANY_THREAD) != 0
+                    && (b.types.row(from).std_ifaces & tables::ANY_THREAD) != 0
                 )
             )
         ) {
@@ -723,7 +632,7 @@ fn (b: BodyInput).interface_borrow(t: checked::Type, to: u32) ?RulesBorrowAs {
         if (
             !t.base().is_union()
             && (base == null || b.types.holds(base))
-            && b.types.satisfies(t, to) == Has.Yes
+            && b.types.satisfies(t, to) == tables::Has.Yes
         ) {
             return RulesBorrowAs.Dyn
         }
@@ -839,7 +748,7 @@ fn (s: mut Walk)->fit_value(
                         return s->emit(want, checked::ExprKind.StrBytes{ operand: value })
                     }
                     if id != null && b.types.holds(id) {
-                        let row: TypeRow = b.types.row(id)
+                        let row: tables::TypeRow = b.types.row(id)
                         if b.is_from_std(row.src) && !b.types.is_slice(t) {
                             s.view = true
                             return s->emit(want, checked::ExprKind.AsSlice{ operand: value })
@@ -876,7 +785,7 @@ fn (s: mut Walk)->restore(mark: usize) {
 fn (b: BodyInput).run_item(t: checked::Type) checked::Type {
     let id: ?u32 = t.named_index()
     if id != null && b.types.holds(id) {
-        let row: TypeRow = b.types.row(id)
+        let row: tables::TypeRow = b.types.row(id)
         if (
             row.args.len() == 1
             && row.generic != null
@@ -1101,7 +1010,7 @@ fn (s: mut Walk)->dotted_extension(
             if value.call.through != null {
                 return
             }
-            let sig: SignatureRow!RowError = b.sig_at(value.call.func)
+            let sig: tables::SignatureRow!tables::RowError = b.sig_at(value.call.func)
             if sig.error != null {
                 s->stop(201)
                 return
@@ -1155,7 +1064,7 @@ fn (s: mut Walk)->dotted_extension(
         receiver = null
     }
     let message: String = dotted_message(source_of(src, a, e), op, receiver != null)
-    let edit: RulesEdit = dotted_edit(
+    let edit: tables::RulesEdit = dotted_edit(
         a.expr(e),
         node,
         source_of(src, a, lit),
@@ -1764,7 +1673,7 @@ fn (s: mut Walk)->match_choice(
     let id: ?u32 = t.base().named_index()
     var variants: usize = 0
     if id != null && b.types.holds(id) {
-        let choices: ?List<Variant> = b.types.variants(id)
+        let choices: ?List<tables::Variant> = b.types.variants(id)
         if choices != null {
             variants = choices.len()
         }
@@ -2082,7 +1991,7 @@ fn (s: mut Walk)->match_choice(
                             }
                             let line: u32 = src.line_col(seen[which]).line
                             let name: String = b.table_type_name(base, src, b.units)
-                            let choices: ?List<Variant> = b.types.variants(id)
+                            let choices: ?List<tables::Variant> = b.types.variants(id)
                             if choices == null {
                                 return s->stop(38)
                             }
@@ -2544,7 +2453,7 @@ fn (s: mut Walk)->variant(
                 }
                 _ => return null
             }
-            let variants: ?List<Variant> = b.types.variants(id)
+            let variants: ?List<tables::Variant> = b.types.variants(id)
             if variants != null {
                 for i, v in variants {
                     if v.name.text == value.name.text(src) {
@@ -2633,7 +2542,7 @@ fn (b: BodyInput).is_unit_enum(t: checked::Type) bool {
     if id == null || !b.types.holds(id) {
         return false
     }
-    let variants: ?List<Variant> = b.types.variants(id)
+    let variants: ?List<tables::Variant> = b.types.variants(id)
     if variants == null {
         return false
     }
@@ -2666,7 +2575,7 @@ fn (b: BodyInput).display_safe(t: checked::Type, text: bool) bool {
         if !b.types.holds(id) {
             return false
         }
-        let row: TypeRow = b.types.row(id)
+        let row: tables::TypeRow = b.types.row(id)
         // The generic body records the formal; its instantiation checks
         // the concrete formatter. A parameter has no fields to traverse.
         if row.param {
@@ -2697,7 +2606,7 @@ fn (b: BodyInput).display_safe(t: checked::Type, text: bool) bool {
                 return false
             }
         }
-        let variants: ?List<Variant> = b.types.variants(id)
+        let variants: ?List<tables::Variant> = b.types.variants(id)
         if variants != null {
             for variant in variants {
                 for field in variant.fields {
@@ -2947,9 +2856,9 @@ fn (b: BodyInput).has_format(t: checked::Type) bool {
     if bucket != null && b.methods.by_owner[bucket].names.get("format") != null {
         return true
     }
-    let prefix: ?Prefix = b.types.installed()
+    let prefix: ?tables::Prefix = b.types.installed()
     if prefix != null && decl < prefix.type_count() {
-        let attached: ?u32!RowError = prefix.attached_slot(decl, "format")
+        let attached: ?u32!tables::RowError = prefix.attached_slot(decl, "format")
         return attached.error == null && attached != null
     }
     return false

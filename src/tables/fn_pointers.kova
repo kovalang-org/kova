@@ -1,0 +1,220 @@
+import kova_compiler::c_table
+import kova_compiler::checked
+
+// The C function (not a data pointee) that `t` can hold.
+pub fn (s: TypeStore).c_function(t: checked::Type) ?ForeignLayout in s {
+    if t.depth() > 1 {
+        return null
+    }
+    let to: ?checked::Type = s.pointee(t.base())
+    if to == null {
+        return null
+    }
+    return s.callback_function(to)
+}
+
+fn (s: TypeStore).callback_function(to: checked::Type) ?ForeignLayout in s {
+    let r: ?ForeignLayout = s.record_layout(to)
+    if r != null && (r.signature != null || r.callback != null) {
+        return r
+    }
+    return null
+}
+
+pub fn (h: ForeignHeader).call_symbol(name: String) String {
+    return c_table::SymbolRole.Call.internal_symbol([h.prefix.clone(), name.clone()])
+}
+
+pub fn (h: ForeignHeader).bridge_symbol(i: u32) String {
+    return c_table::SymbolRole.PointerCall.internal_symbol([h.prefix.clone(), "${i}"])
+}
+
+// The argument reader revisits the exact table slot after `callable_prototype`
+// has checked it. This is an index into the result, not C type identity.
+pub fn (h: ForeignHeader).callback_slot(signature: u32) Made {
+    return Made.ForeignRecord{ header: h.path.clone(), spelling: "fn:${signature}" }
+}
+
+// Assemble the checked side-file rows in the order calls requested them.
+pub fn (h: ForeignHeader).pointer_bridges(
+    m: mut checked::Module,
+    store: TypeStore,
+    count: u32,
+) List<checked::PointerCall>!BodyError {
+    var rows = List<checked::PointerCall>.new()
+    var signatures = Map<u32, checked::FnTypeId>.new()
+    for i in 0..<count {
+        let item: HeaderItem = store.c_entry(h.number, HeaderList.PointerCalls, i)
+        let ft: c_table::Signature = h.table.signature(item.id)
+        var ty: ?checked::FnTypeId = signatures.get(item.id)
+        if ty == null {
+            ty = h.bridge_signature(mut m, item.id)
+            signatures->put(item.id, ty)
+        }
+        let bridge: ?RulesBridge = item.bridge
+        let symbol: checked::Text
+        var native: ?checked::Text = null
+        let params: checked::Run<checked::ExternType>
+        let ret: checked::ExternType
+        if bridge != null {
+            symbol = m->intern(bridge.symbol)
+            if bridge.native != null {
+                native = m->intern(bridge.native)
+            }
+            params = m->add_extern_types(bridge.params[0..])
+            ret = bridge.ret
+        } else {
+            // Declaration-only entries are indirect scalar calls.
+            symbol = m->intern(h.bridge_symbol(i))
+            var abi = List<checked::ExternType>.new()
+            for p in h.table.parameters(ft.params) {
+                abi->push(try h.extern_type(p, store))
+            }
+            params = m->add_extern_types(abi[0..])
+            ret = try h.extern_type(ft.result, store)
+        }
+        rows->push(
+            checked::PointerCall{
+                symbol: symbol,
+                type: ty,
+                native: native,
+                params: params,
+                ret: ret,
+            },
+        )
+    }
+    return rows
+}
+
+// A signature can contain another callback under a pointer. Finish children
+// before installing their parent, keeping each parameter run contiguous.
+pub struct BridgeNode {
+    pub value: c_table::Ctype,
+    pub finish: bool = false,
+}
+
+pub fn (h: ForeignHeader).bridge_signature(
+    m: mut checked::Module,
+    signature: u32,
+) checked::FnTypeId {
+    var pending = List<BridgeNode>.from([
+        BridgeNode{ value: c_table::Ctype.Function{ signature: signature }, .. },
+    ])
+    var values = List<checked::ForeignType>.new()
+    for let node = pending->pop() {
+        let t: c_table::Ctype = node.value
+        let value: checked::ForeignType
+        match t {
+            c_table::Ctype.Void => value = checked::ForeignType.Void
+            c_table::Ctype.Bool => value = checked::ForeignType.Bool
+            c_table::Ctype.Float => value = checked::ForeignType.Float{ bits: t.bits }
+            c_table::Ctype.Int => value = checked::ForeignType.Int{ int: foreign_int(t.value) }
+            c_table::Ctype.Record => {
+                value = checked::ForeignType.Record{ name: m->intern(h.table.bytes(t.name)) }
+            }
+            c_table::Ctype.Unsupported => {
+                value = checked::ForeignType.Unsupported{
+                    why: m->intern(h.table.bytes(t.spelling)),
+                }
+            }
+            c_table::Ctype.Pointer, c_table::Ctype.Array => {
+                if !node.finish {
+                    pending->push(BridgeNode{ value: t, finish: true })
+                    let child: c_table::TypeId
+                    match t {
+                        c_table::Ctype.Pointer => child = t.to
+                        c_table::Ctype.Array => child = t.item
+                        _ => panic("expected a C element type")
+                    }
+                    pending->push(BridgeNode{ value: h.table.type_at(child), .. })
+                    continue
+                }
+                let child: ?checked::ForeignType = values->pop()
+                if child == null {
+                    panic("missing C element type")
+                }
+                let id: checked::ForeignTypeId = m->add_foreign_type(child)
+                match t {
+                    c_table::Ctype.Pointer => {
+                        value = checked::ForeignType.Pointer{
+                            to: id,
+                            const_: t.const_,
+                            to_c: m->intern(h.table.bytes(t.to_c)),
+                        }
+                    }
+                    c_table::Ctype.Array => {
+                        value = checked::ForeignType.Array{ len: t.len, item: id }
+                    }
+                    _ => panic("expected a C element type")
+                }
+            }
+            c_table::Ctype.Function => {
+                let ft: c_table::Signature = h.table.signature(t.signature)
+                if !node.finish {
+                    pending->push(BridgeNode{ value: t, finish: true })
+                    pending->push(BridgeNode{ value: h.table.type_at(ft.result), .. })
+                    let args: []c_table::TypeId = h.table.parameters(ft.params)
+                    var j: usize = args.len()
+                    for j > 0 {
+                        j -= 1
+                        pending->push(BridgeNode{ value: h.table.type_at(args[j]), .. })
+                    }
+                    continue
+                }
+                let result: ?checked::ForeignType = values->pop()
+                if result == null {
+                    panic("missing C signature result")
+                }
+                let start: usize = values.len() - ft.params.len
+                var c_params = List<checked::Text>.new()
+                var names = List<checked::Text>.new()
+                for p in ft.c_params {
+                    c_params->push(m->intern(h.table.bytes(p)))
+                }
+                for n in ft.names {
+                    names->push(m->intern(h.table.bytes(n)))
+                }
+                let ty: checked::FnTypeId = m->add_fn_type(
+                    checked::FnType{
+                        params: m->add_foreign_types(values[start..]),
+                        result: result,
+                        c_params: m.bodies->add_text_run(c_params[0..]),
+                        c_result: m->intern(h.table.bytes(ft.c_result)),
+                        names: m.bodies->add_text_run(names[0..]),
+                        variadic: ft.variadic,
+                        spelling: m->intern(h.table.bytes(ft.spelling)),
+                        declarator: m->intern(h.table.bytes(ft.declarator)),
+                        convention: ft.convention,
+                        primitive_abi: ft.primitive_abi,
+                    },
+                )
+                values->keep_first(start)
+                if pending.len() == 0 {
+                    return ty
+                }
+                value = checked::ForeignType.Function{ type: ty }
+            }
+        }
+        values->push(value)
+    }
+    panic("missing C bridge signature")
+}
+
+fn (s: TypeStore).c_function_name(t: checked::Type) ?String {
+    let callback: ?ForeignLayout = s.c_function(t)
+    if callback == null {
+        return null
+    }
+    let to: ?checked::Type = s.pointee(t.base())
+    if to == null {
+        panic("a C function pointer without a pointee")
+    }
+    let i: ?u32 = to.named_index()
+    if i == null {
+        panic("an unnamed C function pointee")
+    }
+    if callback.callback != null && t.is_optional() {
+        return "?${s.row(i).name}"
+    }
+    return s.row(i).name.clone()
+}

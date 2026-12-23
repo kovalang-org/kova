@@ -1,10 +1,11 @@
 import std
-import kova_compiler::ast
-import kova_compiler::diag
-import kova_compiler::parser
 import std::testing
+import kova_compiler::ast
 import kova_compiler::c_table
 import kova_compiler::checked
+import kova_compiler::diag
+import kova_compiler::parser
+import kova_compiler::tables
 
 test "callback names use the first public typedef of the same spelling in this header" {
     // KCR1: four pointers to void functions, then a pointer to void and a bool.
@@ -25,7 +26,7 @@ test "callback names use the first public typedef of the same spelling in this h
     let size: usize = wire.len()
     let target = c_table::Target{ arch: c_table::Arch.X8664, os: c_table::Os.Linux }
     let table: c_table::Table = try c_table::decode(".", target, own wire, size)
-    let h: ForeignHeader = ForeignHeader.of(7, "pkg", "c.h", "c.h", null, own table)
+    let h: tables::ForeignHeader = tables::ForeignHeader.of(7, "pkg", "c.h", "c.h", null, own table)
     let rows: []c_table::Named<c_table::Typedef> = h.table.typedefs()
     let signature: ?u32 = h.typedef_signature(rows[2].value)
     if signature == null {
@@ -41,18 +42,18 @@ test "callback names use the first public typedef of the same spelling in this h
 
     var c: Rules = trial_rules()
     c.input.c = own h
-    let before: JobMark = c.input.types->begin()
-    let src = SourceRef.Std{ index: 0 }
+    let before: tables::JobMark = c.input.types->begin()
+    let src = tables::SourceRef.Std{ index: 0 }
     let t: checked::Type = try c->fn_type(ft, src)
-    let layout: ?ForeignLayout = c.input.types.record_layout(t)
+    let layout: ?tables::ForeignLayout = c.input.types.record_layout(t)
     testing::expect(layout != null && layout.signature == 2 && layout.header == 7)
     testing::expect(layout != null && layout.pointer_shown == "c::a" && layout.spelling == "y")
-    let row: TypeRow = c.input.types.row(0)
+    let row: tables::TypeRow = c.input.types.row(0)
     testing::expect(row.public && row.name == "c::a" && row.src == src)
     testing::expect(row.identity_header != null && row.identity_header.package == "pkg")
     var m = checked::Module.new()
     let decl: ?checked::TypeDecl = c.input.types.c_layout_row(
-        ForeignHeader.bound(c.input.c),
+        tables::ForeignHeader.bound(c.input.c),
         0,
         mut m,
     )
@@ -64,8 +65,8 @@ test "callback names use the first public typedef of the same spelling in this h
     )
     testing::expect(String.over(m.text(m.fn_type(decl.c_signature).spelling)) == "y")
     // Distinct table slots and spellings, but the same void(void) ABI.
-    testing::expect(ForeignHeader.bound(c.input.c).table.same_signature(2, 3))
-    testing::expect(c.input.types.native_record(ForeignHeader.bound(c.input.c), 3) == 0)
+    testing::expect(tables::ForeignHeader.bound(c.input.c).table.same_signature(2, 3))
+    testing::expect(c.input.types.native_record(tables::ForeignHeader.bound(c.input.c), 3) == 0)
     let alias = RulesHeaderFnType{ header: 7, signature: 3 }
     testing::expect(try c->fn_type(alias, src) == t)
     testing::expect(try c->fn_type(ft, src) == t)
@@ -98,15 +99,15 @@ fn counted_callback(signed: bool, rank: u8) Rules!c_table::ReadError {
     let target = c_table::Target{ arch: c_table::Arch.X8664, os: c_table::Os.Linux }
     let table: c_table::Table = try c_table::decode(".", target, own wire, size)
     var c: Rules = trial_rules()
-    c.input.c = ForeignHeader.of(0, "pkg", "c.h", "c.h", null, own table)
+    c.input.c = tables::ForeignHeader.of(0, "pkg", "c.h", "c.h", null, own table)
     return c
 }
 
 test "C callback spelling preserves nested pointer stars and handle qualifiers" {
     var c: Rules = trial_rules()
-    c.input.units->push(Unit{ src: c.src.clone(), file: c.file.clone(), .. })
+    c.input.units->push(tables::Unit{ src: c.src.clone(), file: c.file.clone(), .. })
     let t: checked::Type = c.input.types->append(
-        TypeRow{ name: "pkg::Sink", src: SourceRef.File{ index: 0 }, .. },
+        tables::TypeRow{ name: "pkg::Sink", src: tables::SourceRef.File{ index: 0 }, .. },
     )
     testing::expect((try c->c_text(t.optional(), false, true)) == "const Sink *")
     let ptr: checked::Type = c.input.types->pointer(checked::TYPE_I16)
@@ -117,8 +118,10 @@ test "C callback spelling preserves nested pointer stars and handle qualifiers" 
 
 test "a deeply nested callback pointer keeps all its stars across stack changes" {
     var c: Rules = trial_rules()
-    c.input.units->push(Unit{ src: c.src.clone(), file: c.file.clone(), .. })
-    c.input.types->append(TypeRow{ name: "Seed", src: SourceRef.File{ index: 0 }, .. })
+    c.input.units->push(tables::Unit{ src: c.src.clone(), file: c.file.clone(), .. })
+    c.input.types->append(
+        tables::TypeRow{ name: "Seed", src: tables::SourceRef.File{ index: 0 }, .. },
+    )
     var t: checked::Type = checked::TYPE_U8
     for _ in 0..<1500 {
         t = c.input.types->pointer(t)
@@ -129,23 +132,23 @@ test "a deeply nested callback pointer keeps all its stars across stack changes"
 
 test "a declaration and a body share the callback with a pointer parameter" {
     var c: Rules = try counted_callback(false, 4)
-    let h: ForeignHeader = ForeignHeader.bound(c.input.c)
-    let src = SourceRef.File{ index: 3 }
-    var types = TypeStore.new(null)
+    let h: tables::ForeignHeader = tables::ForeignHeader.bound(c.input.c)
+    let src = tables::SourceRef.File{ index: 3 }
+    var types = tables::TypeStore.new(null)
     let ft: RulesHeaderFnType = RulesHeaderFnType.of(h, 0)
-    let t: checked::Type = try types->c_function_pointer(h, src, false, 0)
+    let t: checked::Type = try c_function_pointer(mut types, h, src, false, 0)
     let to: ?checked::Type = types.pointee(t.base())
     if to == null {
         panic("missing callback pointee")
     }
     testing::expect(t.is_optional())
-    testing::expect(types.c_parameter_row(h.callback_slot(0)) == to.named_index())
+    testing::expect(c_parameter_row(types, h.callback_slot(0)) == to.named_index())
     c.input.types = own types
     testing::expect(try c->fn_type(ft, src) == to)
 }
 
-fn (types: TypeStore).c_parameter_row(parameter_key: Made) u32 {
-    let found: ?u32!RowError = types.find(parameter_key)
+fn c_parameter_row(types: tables::TypeStore, parameter_key: tables::Made) u32 {
+    let found: ?u32!tables::RowError = types.find(parameter_key)
     if found.error != null || found == null {
         panic("a C pointer parameter was not interned")
     }
@@ -174,7 +177,7 @@ test "nested C callback parameters keep each nullable function boundary" {
     let size: usize = wire.len()
     let target = c_table::Target{ arch: c_table::Arch.X8664, os: c_table::Os.Linux }
     let table: c_table::Table = try c_table::decode(".", target, own wire, size)
-    let h: ForeignHeader = ForeignHeader.of(0, "pkg", "c.h", "c.h", null, own table)
+    let h: tables::ForeignHeader = tables::ForeignHeader.of(0, "pkg", "c.h", "c.h", null, own table)
     let c: Rules = trial_rules()
     testing::expect(h.written_for(139, c.model()) == expected)
 }
@@ -184,12 +187,18 @@ test "dependency export recipes are visible to the callback reader" (io: std::Io
     src.package = 1
     var diags = diag::DiagnosticList{ .. }
     let file: ast::File = try parser::parse(mut src, mut diags, io)
-    let units: [_]Unit = [Unit{ src: own src, file: own file, .. }]
-    var types = SignatureTypes{ ret: checked::TYPE_U8, .. }
+    let units: [_]tables::Unit = [tables::Unit{ src: own src, file: own file, .. }]
+    var types = tables::SignatureTypes{ ret: checked::TYPE_U8, .. }
     types.params->push(
-        ParamType{ name: "n", type: checked::TYPE_U8, writable: false, owned: false, start: 0 },
+        tables::ParamType{
+            name: "n",
+            type: checked::TYPE_U8,
+            writable: false,
+            owned: false,
+            start: 0,
+        },
     )
-    let callee = Callee{ slot: 7, types: own types, .. }
+    let callee = tables::Callee{ slot: 7, types: own types, .. }
     let job = PackageJob{
         unit: 0,
         decl: 0,
@@ -208,9 +217,15 @@ test "dependency export recipes are visible to the callback reader" (io: std::Io
 
 test "a callback string consumes a pointer and an unsigned length regardless of rank" {
     let ft = RulesHeaderFnType{ header: 0, signature: 0 }
-    var sig = RulesCallbackParams{ short: "send", params: List<ParamType>.new(), ret: null }
+    var sig = RulesCallbackParams{ short: "send", params: List<tables::ParamType>.new(), ret: null }
     sig.params->push(
-        ParamType{ name: "s", type: checked::STRING, writable: false, owned: false, start: 0 },
+        tables::ParamType{
+            name: "s",
+            type: checked::STRING,
+            writable: false,
+            owned: false,
+            start: 0,
+        },
     )
     var c: Rules = try counted_callback(false, 4)
     testing::expect((try c->mismatch(ft, sig)) == null)
@@ -230,7 +245,7 @@ test "a callback string consumes a pointer and an unsigned length regardless of 
 
 test "native calls keep parameter rank and constness when the Kova types coincide" {
     var c: Rules = try counted_callback(false, 4)
-    let h: ForeignHeader = ForeignHeader.bound(c.input.c)
+    let h: tables::ForeignHeader = tables::ForeignHeader.bound(c.input.c)
     let row: c_table::Signature = h.table.signature(0)
     let ids: []c_table::TypeId = h.table.parameters(row.params)
     let first: c_table::TypeId = ids[0]
@@ -257,7 +272,7 @@ test "native calls keep parameter rank and constness when the Kova types coincid
 
 test "an indirect prototype reads its parameter spans without a named function" {
     var c: Rules = try counted_callback(false, 4)
-    let f = RulesPrototype.Indirect{ signature: 0 }
+    let f = tables::RulesPrototype.Indirect{ signature: 0 }
     var params = List<RulesCparam>.new()
     let ret: ?checked::Type = try c->callable_prototype(0, 0, "f", f, mut params, false)
     testing::expect(ret == checked::VOID && params.len() == 2)
@@ -266,7 +281,7 @@ test "an indirect prototype reads its parameter spans without a named function" 
         RulesCparam.Pointer => {
             testing::expect(first.pointer.read_only && first.pointer.chars)
             testing::expect(
-                ForeignHeader.bound(c.input.c).text(first.pointer.c_type) == "const char *",
+                tables::ForeignHeader.bound(c.input.c).text(first.pointer.c_type) == "const char *",
             )
         }
         _ => panic("expected a pointer")

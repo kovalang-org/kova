@@ -4,6 +4,7 @@ import kova_compiler::ast
 import kova_compiler::checked
 import kova_compiler::diag
 import kova_compiler::parser
+import kova_compiler::tables
 
 fn (c: mut Rules)->parse_name_call(text: String, io: std::Io) ast::ExprRef!parser::Error {
     c.src = diag::Source.init("calls.kova", "fn main() { ${text} }")
@@ -24,9 +25,9 @@ fn (c: mut Rules)->parse_name_call(text: String, io: std::Io) ast::ExprRef!parse
 test "nested calls keep argument order and record demands before operands" (io: std::Io) {
     var c: Rules = trial_rules()
     let e: ast::ExprRef = try c->parse_name_call("pair(true, flip(false))", io)
-    var flip: Callee = call_reader(checked::BOOL)
+    var flip: tables::Callee = call_reader(checked::BOOL)
     flip.types.ret = checked::BOOL
-    var pair: Callee = flip.clone()
+    var pair: tables::Callee = flip.clone()
     pair.slot = 2
     pair.types.params->push(call_param(checked::BOOL, false))
     c.input.callees->put("flip", own flip)
@@ -70,7 +71,7 @@ test "bad argument count, argument type and argument mode never publish a call" 
     for text in ["flip()", "flip(true, false)", "flip(u8(1))", "flip(mut x)"] {
         var c: Rules = trial_rules()
         let e: ast::ExprRef = try c->parse_name_call(text, io)
-        var flip: Callee = call_reader(checked::BOOL)
+        var flip: tables::Callee = call_reader(checked::BOOL)
         flip.types.ret = checked::BOOL
         c.input.callees->put("flip", own flip)
         c->call_table()
@@ -89,7 +90,7 @@ test "bad argument count, argument type and argument mode never publish a call" 
 
 test "static operators type the operand and emit no call demand" (io: std::Io) {
     var c: Rules = trial_rules()
-    c.input.types.std_origin = SourceRef.Std{ index: 0 }
+    c.input.types->set_std_source(tables::SourceRef.Std{ index: 0 })
     let array: checked::Type = c.input.types->array(2, checked::BOOL)
     let cases: [_]String = [
         "f64.to_bits(x)",
@@ -139,7 +140,7 @@ test "static operators type the operand and emit no call demand" (io: std::Io) {
 test "writable arguments point to their local rather than passing a read" (io: std::Io) {
     var c: Rules = trial_rules()
     let e: ast::ExprRef = try c->parse_name_call("change(mut x)", io)
-    var change: Callee = call_reader(checked::BOOL)
+    var change: tables::Callee = call_reader(checked::BOOL)
     change.types.params[0].writable = true
     change.types.ret = checked::BOOL
     c.input.callees->put("change", own change)
@@ -173,8 +174,8 @@ test "a recursive record is not evidence that a clone is legal" (io: std::Io) {
     var c: Rules = trial_rules()
     let e: ast::ExprRef = try c->parse_name_call("x.clone()", io)
     let t: checked::Type = checked::Type.of_named(c.input.types.len())
-    var node = TypeRow{ name: "Node", src: SourceRef.File{ index: 0 }, .. }
-    node.fields->push(Field{ name: "next", start: 0, type: t, .. })
+    var node = tables::TypeRow{ name: "Node", src: tables::SourceRef.File{ index: 0 }, .. }
+    node->add_field(tables::Field{ name: "next", start: 0, type: t, .. })
     c.input.types->append(own node)
     var s = Walk{ out: checked::Bodies.new(), .. }
     s.file = s.out->intern(c.src.name)
@@ -188,14 +189,14 @@ test "a writable field uses the field ordinal, not the interned name" (io: std::
     var c: Rules = trial_rules()
     let e: ast::ExprRef = try c->parse_name_call("change(mut x.flag)", io)
     let t: checked::Type = checked::Type.of_named(c.input.types.len())
-    var pair = TypeRow{ name: "Pair", src: SourceRef.File{ index: 0 }, .. }
+    var pair = tables::TypeRow{ name: "Pair", src: tables::SourceRef.File{ index: 0 }, .. }
     for name in ["first", "flag"] {
-        pair.fields->push(
-            Field{ name: name.clone(), start: 0, type: checked::BOOL, public: true, .. },
+        pair->add_field(
+            tables::Field{ name: name.clone(), start: 0, type: checked::BOOL, public: true, .. },
         )
     }
     c.input.types->append(own pair)
-    var change: Callee = call_reader(checked::BOOL)
+    var change: tables::Callee = call_reader(checked::BOOL)
     change.types.params[0].writable = true
     change.types.ret = checked::BOOL
     c.input.callees->put("change", own change)
@@ -241,7 +242,7 @@ test "a borrowed byte argument keeps its string backing through the call" (io: s
     var c: Rules = trial_rules()
     let e: ast::ExprRef = try c->parse_name_call("read(x)", io)
     let slice: checked::Type = c->call_bytes()
-    var read: Callee = call_reader(slice)
+    var read: tables::Callee = call_reader(slice)
     read.types.ret = checked::BOOL
     c.input.callees->put("read", own read)
     c->call_table()
@@ -263,10 +264,10 @@ test "streaming append writes the checked destination during each hole" (io: std
     for i, text in ["x->append(\"a\${true}\")", "x->append(\"a\${x}\")"] {
         var c: Rules = trial_rules()
         let e: ast::ExprRef = try c->parse_name_call(text, io)
-        var append: Callee = call_reader(checked::STRING)
+        var append: tables::Callee = call_reader(checked::STRING)
         append.on_value = true
         append.short = "append"
-        append.access.src = SourceRef.Std{ index: 0 }
+        append.access.src = tables::SourceRef.Std{ index: 0 }
         append.access.public = true
         append.types.params[0].writable = true
         append.types.params->push(call_param(checked::STRING, false))
@@ -274,7 +275,7 @@ test "streaming append writes the checked destination during each hole" (io: std
         append.slot = slot
         c.input->add_call_row(own append, "append")
         c.input.sigs[0].owner_type = checked::STRING
-        c.input.types.source_indexes.builtins->push(slot)
+        c.input.types->add_builtin_slot(slot)
         var s = Walk{ out: checked::Bodies.new(), .. }
         s.builtins->index_package_builtins(c.input)
         s.file = s.out->intern(c.src.name)
@@ -302,7 +303,7 @@ test "streaming append writes the checked destination during each hole" (io: std
 test "plain arity errors use the formal's writable spelling" (io: std::Io) {
     var c: Rules = trial_rules()
     let e: ast::ExprRef = try c->parse_name_call("change()", io)
-    var change: Callee = call_reader(checked::BOOL)
+    var change: tables::Callee = call_reader(checked::BOOL)
     change.types.params[0].writable = true
     change.types.ret = checked::BOOL
     c.input.callees->put("change", own change)
@@ -327,8 +328,8 @@ test "a number type's name converts even where a function takes its name" (io: s
         let into: checked::Type = [checked::TYPE_F32, checked::BOOL][i]
         var c: Rules = trial_rules()
         let e: ast::ExprRef = try c->parse_name_call(text, io)
-        var pair: Callee = call_reader(checked::BOOL)
-        let first: ParamType = pair.types.params[0].clone()
+        var pair: tables::Callee = call_reader(checked::BOOL)
+        let first: tables::ParamType = pair.types.params[0].clone()
         pair.types.params->push(first.clone())
         pair.types.ret = into
         c.input.callees->put("f32", own pair)
@@ -380,9 +381,9 @@ test "a nested block discards only its statement call, never its arguments" (io:
 test "a writable item retains its single evaluated index in the reference" (io: std::Io) {
     var c: Rules = trial_rules()
     let e: ast::ExprRef = try c->parse_name_call("change(mut xs[i])", io)
-    c.input.types.std_origin = SourceRef.Std{ index: 0 }
+    c.input.types->set_std_source(tables::SourceRef.Std{ index: 0 })
     let t: checked::Type = c.input.types->array(2, checked::BOOL)
-    var change: Callee = call_reader(checked::BOOL)
+    var change: tables::Callee = call_reader(checked::BOOL)
     change.types.params[0].writable = true
     change.types.ret = checked::BOOL
     c.input.callees->put("change", own change)
@@ -409,14 +410,14 @@ test "a writable item retains its single evaluated index in the reference" (io: 
 }
 
 fn (c: mut Rules)->call_bytes() checked::Type {
-    let origin = SourceRef.Std{ index: 0 }
+    let origin = tables::SourceRef.Std{ index: 0 }
     let item: checked::Type = c.input.types->append(
-        TypeRow{ name: "T", src: origin, param: true, open: true, .. },
+        tables::TypeRow{ name: "T", src: origin, param: true, open: true, .. },
     )
     let decl: u32 = c.input.types.len()
     c.input.types->append(
-        TypeRow{
-            name: SLICE_DECL,
+        tables::TypeRow{
+            name: tables::SLICE_DECL,
             src: origin,
             generic: decl,
             args: List<checked::Type>.from([item]),
@@ -424,7 +425,7 @@ fn (c: mut Rules)->call_bytes() checked::Type {
             ..
         },
     )
-    c.input.type_names.package->put(SLICE_DECL, decl)
+    c.input.type_names.package->put(tables::SLICE_DECL, decl)
     return c.input.types->instance(decl, [checked::TYPE_U8])
 }
 
@@ -432,10 +433,10 @@ test "a writable slice borrows the evaluated collection, not its header" (io: st
     var c: Rules = trial_rules()
     let e: ast::ExprRef = try c->parse_name_call("change(mut xs)", io)
     c.input.export_facts = false
-    c.input.types.std_origin = SourceRef.Std{ index: 0 }
+    c.input.types->set_std_source(tables::SourceRef.Std{ index: 0 })
     let slice: checked::Type = c->call_bytes()
     let array: checked::Type = c.input.types->array(2, checked::TYPE_U8)
-    var change: Callee = call_reader(slice)
+    var change: tables::Callee = call_reader(slice)
     change.types.params[0].writable = true
     change.types.ret = checked::BOOL
     c.input.callees->put("change", own change)
@@ -477,7 +478,7 @@ test "String.over keeps the collection behind the byte view" (io: std::Io) {
     var c: Rules = trial_rules()
     let e: ast::ExprRef = try c->parse_name_call("String.over(xs)", io)
     c.input.export_facts = false
-    c.input.types.std_origin = SourceRef.Std{ index: 0 }
+    c.input.types->set_std_source(tables::SourceRef.Std{ index: 0 })
     let slice: checked::Type = c->call_bytes()
     let array: checked::Type = c.input.types->array(2, checked::TYPE_U8)
     for i, t in [array, slice, checked::STRING] {
@@ -534,13 +535,13 @@ test "an assertion helper receives the operands, operator and source labels" (io
         var c: Rules = trial_rules()
         let e: ast::ExprRef = try c->parse_name_call(text, io)
         c.input.export_facts = false
-        var f: Callee = call_reader(checked::BOOL)
+        var f: tables::Callee = call_reader(checked::BOOL)
         f.short = "expect"
-        f.access.src = SourceRef.Std{ index: 0 }
+        f.access.src = tables::SourceRef.Std{ index: 0 }
         f.access.public = true
         c.input.callees->put("check", own f)
         c->call_table()
-        c.input.modules = Modules.of(["std::testing"], c.input.units)
+        c.input.modules = tables::Modules.of(["std::testing"], c.input.units)
         c.input.function_names.package->put("std::testing::expect_equality", 2)
         c.input.function_names.package->put("std::testing::expect_order", 3)
         var s = Walk{ out: checked::Bodies.new(), .. }
@@ -580,7 +581,7 @@ test "a borrowed result names the call expression, not the call occurrence" (io:
     var c: Rules = trial_rules()
     c.input.params->push(checked::STRING)
     c.input.result = checked::USIZE
-    var part: Callee = call_reader(checked::STRING)
+    var part: tables::Callee = call_reader(checked::STRING)
     part.types.ret = checked::STRING
     part.view = 0
     c.input.callees->put("part", own part)
@@ -600,7 +601,9 @@ test "a borrowed result names the call expression, not the call occurrence" (io:
 test "an inferred length cast gives the array one site at the written type" (io: std::Io) {
     var c: Rules = trial_rules()
     let e: ast::ExprRef = try c->parse_name_call("[_]u32([1, 2])", io)
-    c.input.types->append(TypeRow{ name: "Origin", src: SourceRef.Std{ index: 0 }, .. })
+    c.input.types->append(
+        tables::TypeRow{ name: "Origin", src: tables::SourceRef.Std{ index: 0 }, .. },
+    )
     let array: checked::Type = c.input.types->array(2, checked::TYPE_U32)
     var s = Walk{ out: checked::Bodies.new(), .. }
     s.file = s.out->intern(c.src.name)
@@ -614,7 +617,9 @@ test "an inferred length cast gives the array one site at the written type" (io:
 test "an empty array loses static backing only when its elements move" (io: std::Io) {
     var c: Rules = trial_rules()
     let e: ast::ExprRef = try c->parse_name_call("[]", io)
-    c.input.types->append(TypeRow{ name: "Origin", src: SourceRef.Std{ index: 0 }, .. })
+    c.input.types->append(
+        tables::TypeRow{ name: "Origin", src: tables::SourceRef.Std{ index: 0 }, .. },
+    )
     c.input.types.ready = true
     var s = Walk{ out: checked::Bodies.new(), .. }
     s.file = s.out->intern(c.src.name)
@@ -646,20 +651,20 @@ test "a source std file can see sibling declarations but not another module" {
     var c: Rules = trial_rules()
     c.src.module = "std::text"
     c.src.in_std = true
-    c.input.units->push(Unit{ src: c.src.clone(), file: c.file.clone(), .. })
-    let other = SourceRef.File{ index: 1 }
-    c.input.units->push(Unit{ src: c.src.clone(), file: c.file.clone(), .. })
+    c.input.units->push(tables::Unit{ src: c.src.clone(), file: c.file.clone(), .. })
+    let other = tables::SourceRef.File{ index: 1 }
+    c.input.units->push(tables::Unit{ src: c.src.clone(), file: c.file.clone(), .. })
     testing::expect(c.input.sees_source(c.src, other))
     c.src.module = "std::net"
     testing::expect(!c.input.sees_source(c.src, other))
-    var callee: Callee = call_reader(checked::BOOL)
+    var callee: tables::Callee = call_reader(checked::BOOL)
     callee.access.src = other
     callee.access.public = false
     testing::expect(c.input.can_call(c.src, callee))
     c.src.in_std = false
     testing::expect(!c.input.sees_source(c.src, other))
     testing::expect(!c.input.can_call(c.src, callee))
-    callee.kind = SignatureKind.Dispatch
+    callee.kind = tables::SignatureKind.Dispatch
     testing::expect(c.input.can_call(c.src, callee))
 }
 
@@ -668,16 +673,16 @@ test "a byte-order read takes a whole array with its written origin" (io: std::I
     let e: ast::ExprRef = try c->parse_name_call("u16.from_big_endian([1, 2])", io)
     let slice: checked::Type = c->call_bytes()
     c.input.types->array(2, checked::TYPE_U8)
-    var read: Callee = call_reader(slice)
+    var read: tables::Callee = call_reader(slice)
     read.short = "from_big_endian"
-    read.access.src = SourceRef.Std{ index: 0 }
+    read.access.src = tables::SourceRef.Std{ index: 0 }
     read.access.public = true
     read.types.ret = checked::TYPE_U16
     let slot: u32 = c.input.written.start
     read.slot = slot
     c.input->add_call_row(own read, "from_big_endian")
     c.input.sigs[0].owner_type = checked::TYPE_U16
-    c.input.types.source_indexes.builtins->push(slot)
+    c.input.types->add_builtin_slot(slot)
     var s = Walk{ out: checked::Bodies.new(), .. }
     s.builtins->index_package_builtins(c.input)
     s.file = s.out->intern(c.src.name)
@@ -695,7 +700,7 @@ test "a read view can originate in a writable argument" (io: std::Io) {
     var c: Rules = trial_rules()
     c.input.params->push(checked::STRING)
     c.input.result = checked::USIZE
-    var part: Callee = call_reader(checked::STRING)
+    var part: tables::Callee = call_reader(checked::STRING)
     part.types.params[0].writable = true
     part.types.ret = checked::STRING
     part.view = 0
@@ -720,7 +725,7 @@ test "a lending optional argument uses a cell for a copy but not for null" (io: 
     ] {
         var c: Rules = trial_rules()
         c.input.result = checked::USIZE
-        var part: Callee = call_reader(checked::STRING.optional())
+        var part: tables::Callee = call_reader(checked::STRING.optional())
         part.types.ret = checked::STRING
         part.view = 0
         c.input.callees->put("part", own part)
@@ -741,28 +746,32 @@ test "a lending optional argument uses a cell for a copy but not for null" (io: 
 
 test "an optional projection of a constant array needs no argument cell" (io: std::Io) {
     var c: Rules = trial_rules()
-    c.input.types.std_origin = SourceRef.Std{ index: 0 }
+    c.input.types->set_std_source(tables::SourceRef.Std{ index: 0 })
     let t: checked::Type = c.input.types->array(1, checked::TYPE_U32)
     c.input.consts.values.parts->push(
-        ConstPart.Scalar{ type: checked::TYPE_U32, bits: checked::Int128.of_u64(7) },
+        tables::ConstPart.Scalar{ type: checked::TYPE_U32, bits: checked::Int128.of_u64(7) },
     )
     c.input.consts.values.kids->push(0)
-    c.input.consts.values.parts->push(ConstPart.Array{ type: t, first: 0, count: 1 })
+    c.input.consts.values.parts->push(tables::ConstPart.Array{ type: t, first: 0, count: 1 })
     c.input.consts.by_name.package->put("NUMBERS", 0)
     c.input.consts.rows->push(
-        ConstantRow{
+        tables::ConstantRow{
             start: 0,
             name_start: 0,
-            access: MemberAccess{ src: SourceRef.File{ index: 0 }, public: true, .. },
+            access: tables::MemberAccess{
+                src: tables::SourceRef.File{ index: 0 },
+                public: true,
+                ..
+            },
             type: t,
             value: 1,
-            state: ConstState.Checked,
+            state: tables::ConstState.Checked,
             line: 1,
             ..
         },
     )
     c.input.result = checked::USIZE
-    var part: Callee = call_reader(checked::TYPE_U32.optional())
+    var part: tables::Callee = call_reader(checked::TYPE_U32.optional())
     part.types.ret = checked::STRING
     part.view = 0
     c.input.callees->put("part", own part)
@@ -812,19 +821,19 @@ test "parameter conversions and bounds retain their generic result" (io: std::Io
     ] {
         let bounds: u8
         if !text.starts_with("T.MAX +") {
-            bounds = FLOAT_BOUND
+            bounds = tables::FLOAT_BOUND
         } else {
-            bounds = INTEGER_BOUND
+            bounds = tables::INTEGER_BOUND
         }
         var c: Rules = trial_rules()
         let e: ast::ExprRef = try c->parse_name_call(text, io)
         let t: checked::Type = c.input.types->append(
-            TypeRow{
+            tables::TypeRow{
                 name: "T",
-                src: SourceRef.File{ index: 0 },
+                src: tables::SourceRef.File{ index: 0 },
                 param: true,
                 open: true,
-                std_ifaces: EQUALITY_IFACE,
+                std_ifaces: tables::EQUALITY_IFACE,
                 numeric: bounds,
                 ..
             },
@@ -855,8 +864,8 @@ test "a comparison of a float parameter is refused only beside a NaN" (io: std::
         ["1 <= n", "n <= n"],
         ["n == -(4 - T(1))", "n == -(T.NAN)"],
     ] {
-        let good: String = try parameter_error(FLOAT_BOUND, row[0], io)
-        let bad: String = try parameter_error(FLOAT_BOUND, row[1], io)
+        let good: String = try parameter_error(tables::FLOAT_BOUND, row[0], io)
+        let bad: String = try parameter_error(tables::FLOAT_BOUND, row[1], io)
         if good != "discard" || bad == "discard" {
             panic("${row[0]}: ${good}, ${row[1]}: ${bad}")
         }
@@ -868,7 +877,7 @@ test "an operand that was reported gives no second error" (io: std::Io) {
     for row in [["(n << n) < n", "type-parameter"], ["T.NAN <= -(T.NAN)", "not-finite"]] {
         let bounds: u8
         if row[1] == "not-finite" {
-            bounds = FLOAT_BOUND
+            bounds = tables::FLOAT_BOUND
         } else {
             bounds = 1
         }
@@ -884,7 +893,7 @@ test "a constant converted to a parameter is worked out for each type" (io: std:
         ["T.MAX + T(i8.MAX)", "constant-range"],
         ["n % T(u8(2) - 1)", "discard"],
     ] {
-        let found: String = try parameter_error(INTEGER_BOUND, row[0], io)
+        let found: String = try parameter_error(tables::INTEGER_BOUND, row[0], io)
         if found != row[1] {
             panic("${row[0]}: ${found}")
         }
@@ -893,7 +902,11 @@ test "a constant converted to a parameter is worked out for each type" (io: std:
 
 test "a parameter shifts by a negation of what the program computes" (io: std::Io) {
     for row in [["n << -(n)", "discard"], ["n >> ~n", "discard"], ["n << 8", "shift-amount"]] {
-        let found: String = try parameter_error(INTEGER_BOUND | SIGNED_BOUND, row[0], io)
+        let found: String = try parameter_error(
+            tables::INTEGER_BOUND | tables::SIGNED_BOUND,
+            row[0],
+            io,
+        )
         if found != row[1] {
             panic("${row[0]}: ${found}")
         }
@@ -908,12 +921,12 @@ fn parameter_error(bounds: u8, value: String, io: std::Io) String!parser::Error 
     c.input.export_facts = false
     c.input.demand = BodyDemand.Tree
     let t: checked::Type = c.input.types->append(
-        TypeRow{
+        tables::TypeRow{
             name: "T",
-            src: SourceRef.File{ index: 0 },
+            src: tables::SourceRef.File{ index: 0 },
             param: true,
             open: true,
-            std_ifaces: EQUALITY_IFACE | ORDER_IFACE,
+            std_ifaces: tables::EQUALITY_IFACE | tables::ORDER_IFACE,
             numeric: bounds,
             ..
         },
@@ -943,8 +956,8 @@ test "constants of a parameter are refused only where no instance or a float wid
         ["n << 8", "shift-amount", "n << 7"],
     ]
     for row in integers {
-        testing::expect(try parameter_error(INTEGER_BOUND, row[0], io) == row[1])
-        testing::expect(try parameter_error(INTEGER_BOUND, row[2], io) == "discard")
+        testing::expect(try parameter_error(tables::INTEGER_BOUND, row[0], io) == row[1])
+        testing::expect(try parameter_error(tables::INTEGER_BOUND, row[2], io) == "discard")
     }
     let floats: [_][3]String = [
         ["n + 1.0 / 0.0", "not-finite", "n + 1.0 / 0.5"],
@@ -952,15 +965,15 @@ test "constants of a parameter are refused only where no instance or a float wid
         ["n * (T.INF - T.INF)", "not-finite", "n * T.INF"],
     ]
     for row in floats {
-        testing::expect(try parameter_error(FLOAT_BOUND, row[0], io) == row[1])
-        testing::expect(try parameter_error(FLOAT_BOUND, row[2], io) == "discard")
+        testing::expect(try parameter_error(tables::FLOAT_BOUND, row[0], io) == row[1])
+        testing::expect(try parameter_error(tables::FLOAT_BOUND, row[2], io) == "discard")
     }
 }
 
 test "stored function types keep nested argument lists together" (io: std::Io) {
     var c: Rules = trial_rules()
     let e: ast::ExprRef = try c->parse_name_call("apply(true, false)", io)
-    c.input.types.std_origin = SourceRef.Std{ index: 0 }
+    c.input.types->set_std_source(tables::SourceRef.Std{ index: 0 })
     let t: checked::Type = c.input->resolve_written_name(c.src, "fn(bool, bool) u32")
     let nested: checked::Type = c.input->resolve_written_name(
         c.src,
@@ -970,9 +983,9 @@ test "stored function types keep nested argument lists together" (io: std::Io) {
     if id == null {
         panic("missing function type")
     }
-    let row: TypeRow = c.input.types.row(id)
+    let row: tables::TypeRow = c.input.types.row(id)
     testing::expect(
-        row.args.len() == 2 && row.args[0] == t && row.shape().modes[1] == ParamMode.Mut,
+        row.args.len() == 2 && row.args[0] == t && row.shape().modes[1] == tables::ParamMode.Mut,
     )
     var s = Walk{ out: checked::Bodies.new(), .. }
     s.file = s.out->intern(c.src.name)
@@ -987,12 +1000,12 @@ test "a view of a temporary literal keeps its parts borrowed through the consumi
     for text in ["pair(first([x]), mut x)", "pair(first([x]), mut y)"] {
         var c: Rules = trial_rules()
         let e: ast::ExprRef = try c->parse_name_call(text, io)
-        c.input.types.std_origin = SourceRef.Std{ index: 0 }
+        c.input.types->set_std_source(tables::SourceRef.Std{ index: 0 })
         let array: checked::Type = c.input.types->array(1, checked::STRING)
-        var first: Callee = call_reader(array)
+        var first: tables::Callee = call_reader(array)
         first.view = 0
         first.types.ret = checked::STRING
-        var pair: Callee = call_reader(checked::STRING)
+        var pair: tables::Callee = call_reader(checked::STRING)
         pair.slot = 2
         pair.types.params->push(call_param(checked::STRING, true))
         pair.types.ret = checked::BOOL
@@ -1017,7 +1030,7 @@ test "only an Io from a known root has no time limit" (io: std::Io) {
     var c: Rules = trial_rules()
     var s = Walk{ out: checked::Bodies.new(), .. }
     let t: checked::Type = c.input.types->append(
-        TypeRow{ name: "std::Io", src: SourceRef.Std{ index: 0 }, .. },
+        tables::TypeRow{ name: "std::Io", src: tables::SourceRef.Std{ index: 0 }, .. },
     )
     s->bind(c.input, "io_root", 0, t, false, false, true, 0)
     s.parameters = 1
@@ -1087,7 +1100,7 @@ test "a borrowed byte default takes a view of its string fallback" (io: std::Io)
     var c: Rules = trial_rules()
     let e: ast::ExprRef = try c->parse_name_call("String.over(bytes ?? text)", io)
     c.input.export_facts = false
-    c.input.types.std_origin = SourceRef.Std{ index: 0 }
+    c.input.types->set_std_source(tables::SourceRef.Std{ index: 0 })
     let slice: checked::Type = c->call_bytes()
     var s = Walk{ out: checked::Bodies.new(), .. }
     s.file = s.out->intern(c.src.name)
@@ -1204,10 +1217,10 @@ test "extension warnings require a dotted literal and the extension call" (io: s
 test "numeric parser records its implementation after the text provider" (io: std::Io) {
     var c: Rules = trial_rules()
     let e: ast::ExprRef = try c->parse_name_call("u32.parse(text(true))", io)
-    var text: Callee = call_reader(checked::BOOL)
+    var text: tables::Callee = call_reader(checked::BOOL)
     text.types.ret = checked::STRING
     c.input.callees->put("text", own text)
-    var parse: Callee = call_reader(checked::STRING)
+    var parse: tables::Callee = call_reader(checked::STRING)
     parse.short = "parse"
     parse.slot = 2
     parse.types.ret = checked::TYPE_U32.optional()
@@ -1250,16 +1263,21 @@ test "a matched variant's field is read until its proof is lost" (io: std::Io) {
     for i in 0..<2 {
         var c: Rules = trial_rules()
         let e: ast::ExprRef = try c->parse_name_call("x.flag", io)
-        let arm = Variant{
-            name: Name{ text: "Full", start: 0 },
-            fields: List<Field>.from([Field{ name: "flag", start: 0, type: checked::BOOL, .. }]),
+        let arm = tables::Variant{
+            name: tables::Name{ text: "Full", start: 0 },
+            fields: List<tables::Field>.from([
+                tables::Field{ name: "flag", start: 0, type: checked::BOOL, .. },
+            ]),
             ..
         }
         let t: checked::Type = c.input.types->append(
-            TypeRow{
+            tables::TypeRow{
                 name: "Item",
-                src: SourceRef.File{ index: 0 },
-                variants: List<Variant>.from([own arm]),
+                src: tables::SourceRef.File{ index: 0 },
+                parts: tables::RowParts.of(
+                    List<tables::Field>.new(),
+                    List<tables::Variant>.from([own arm]),
+                ),
                 ..
             },
         )
@@ -1299,16 +1317,21 @@ test "a matched variant's field is read until its proof is lost" (io: std::Io) {
 test "a pending enum argument retires the matched arm at invocation" (io: std::Io) {
     var c: Rules = trial_rules()
     let e: ast::ExprRef = try c->parse_name_call("replace(mut x, x.flag)", io)
-    let arm = Variant{
-        name: Name{ text: "Full", start: 0 },
-        fields: List<Field>.from([Field{ name: "flag", start: 0, type: checked::BOOL, .. }]),
+    let arm = tables::Variant{
+        name: tables::Name{ text: "Full", start: 0 },
+        fields: List<tables::Field>.from([
+            tables::Field{ name: "flag", start: 0, type: checked::BOOL, .. },
+        ]),
         ..
     }
     let t: checked::Type = c.input.types->append(
-        TypeRow{
+        tables::TypeRow{
             name: "Item",
-            src: SourceRef.Std{ index: 0 },
-            variants: List<Variant>.from([own arm]),
+            src: tables::SourceRef.Std{ index: 0 },
+            parts: tables::RowParts.of(
+                List<tables::Field>.new(),
+                List<tables::Variant>.from([own arm]),
+            ),
             ..
         },
     )
@@ -1316,7 +1339,7 @@ test "a pending enum argument retires the matched arm at invocation" (io: std::I
     if owner == null {
         panic("missing item type")
     }
-    var f: Callee = call_reader(t)
+    var f: tables::Callee = call_reader(t)
     f.types.params[0].writable = true
     f.types.params->push(call_param(checked::BOOL, false))
     f.types.ret = checked::BOOL
@@ -1341,9 +1364,9 @@ test "a pending enum argument retires the matched arm at invocation" (io: std::I
 test "a redundant error match still checks its arms and never publishes" (io: std::Io) {
     var c: Rules = trial_rules()
     let failure: checked::Type = c.input.types->append(
-        TypeRow{ name: "Bad", src: SourceRef.File{ index: 0 }, .. },
+        tables::TypeRow{ name: "Bad", src: tables::SourceRef.File{ index: 0 }, .. },
     )
-    var get: Callee = call_reader(checked::BOOL)
+    var get: tables::Callee = call_reader(checked::BOOL)
     get.types.ret = checked::TYPE_U32.error_union(failure)
     c.input.callees->put("get", own get)
     c.input.demand = BodyDemand.Tree
@@ -1379,9 +1402,9 @@ test "a redundant error match still checks its arms and never publishes" (io: st
 test "an error read is refused only once a test has shown there is none" (io: std::Io) {
     var c: Rules = trial_rules()
     let failure: checked::Type = c.input.types->append(
-        TypeRow{ name: "Bad", src: SourceRef.File{ index: 0 }, .. },
+        tables::TypeRow{ name: "Bad", src: tables::SourceRef.File{ index: 0 }, .. },
     )
-    var get: Callee = call_reader(checked::BOOL)
+    var get: tables::Callee = call_reader(checked::BOOL)
     get.types.ret = checked::TYPE_U32.error_union(failure)
     c.input.callees->put("get", own get)
     c.input.demand = BodyDemand.Tree
@@ -1452,9 +1475,9 @@ test "a failed call in a condition is reported before its argument" (io: std::Io
 test "positional record repairs do not guess a field by elimination" (io: std::Io) {
     var c: Rules = trial_rules()
     let e: ast::ExprRef = try c->parse_name_call("Reading(1.5, 2)", io)
-    var row = TypeRow{ name: "Reading", src: SourceRef.File{ index: 0 }, .. }
-    row.fields->push(Field{ name: "count", start: 0, type: checked::TYPE_I32, .. })
-    row.fields->push(Field{ name: "mean", start: 0, type: checked::TYPE_F64, .. })
+    var row = tables::TypeRow{ name: "Reading", src: tables::SourceRef.File{ index: 0 }, .. }
+    row->add_field(tables::Field{ name: "count", start: 0, type: checked::TYPE_I32, .. })
+    row->add_field(tables::Field{ name: "mean", start: 0, type: checked::TYPE_F64, .. })
     let t: checked::Type = c.input.types->append(own row)
     c->call_table()
     c.input.type_names.package->put("Reading", t.named_index() ?? 0)
@@ -1554,8 +1577,10 @@ test "only a C call on numbers alone lends nothing to a raw pointer" (io: std::I
 
 test "a type the direct reader leaves is read as declared, and a wrong one is not" {
     var c: Rules = trial_rules()
-    c.input.types->append(TypeRow{ name: "Item", src: SourceRef.File{ index: 0 }, .. })
-    c.input.source_ref = SourceRef.File{ index: 0 }
+    c.input.types->append(
+        tables::TypeRow{ name: "Item", src: tables::SourceRef.File{ index: 0 }, .. },
+    )
+    c.input.source_ref = tables::SourceRef.File{ index: 0 }
     let s = Walk{ out: checked::Bodies.new(), .. }
     for i, text in ["export fn(?AnyPtr) bool", "export fn(Missing) bool", "Missing"] {
         c.src = diag::Source.init("body.kova", text.clone())

@@ -7,21 +7,7 @@ import std
 import kova_compiler::ast
 import kova_compiler::diag
 import kova_compiler::package
-
-fn report(
-    diags: mut diag::DiagnosticList,
-    src: diag::Source,
-    at: u32,
-    name: String,
-    message: own String,
-    fix: own ?String,
-) {
-    diags->add(src, at, name.clone(), own message, own fix)
-}
-
-fn is_builtin_name(name: String) bool {
-    return name == "String" || name == "List" || name == "Map" || name == "Set"
-}
+import kova_compiler::tables
 
 // The interfaces the compiler gives through `std`, which std's source doesn't declare.
 fn is_std_iface(path: String) bool {
@@ -38,7 +24,12 @@ fn is_std_iface(path: String) bool {
 
 // Whether file `src` may import module `m`: one of std, of its own package, or a
 // public one of a package it lists under `[deps]`.
-pub fn can_import(src: diag::Source, modules: Modules, m: u32, rows: package::Packages) bool {
+pub fn can_import(
+    src: diag::Source,
+    modules: tables::Modules,
+    m: u32,
+    rows: package::Packages,
+) bool {
     let to_id: ?u32 = modules.packages[usize(m)]
     let to: ?package::Package = rows.get(to_id)
     let from: ?package::Package = rows.get(src.package)
@@ -60,7 +51,7 @@ pub fn can_import(src: diag::Source, modules: Modules, m: u32, rows: package::Pa
 // whether it did.
 pub fn foreign_module(
     src: diag::Source,
-    modules: Modules,
+    modules: tables::Modules,
     m: u32,
     at: u32,
     rows: package::Packages,
@@ -85,7 +76,7 @@ pub fn foreign_module(
         } else {
             message = "`${to.name}` is a dependency of a dependency, and ${missing}"
         }
-        report(mut diags, src, at, "not-a-dependency", own message, from.dependency_fix(to))
+        tables::report(mut diags, src, at, "not-a-dependency", own message, from.dependency_fix(to))
         return true
     }
     if to.exports(path) {
@@ -107,7 +98,7 @@ pub fn foreign_module(
         fix = "import one of its public modules, ${list}, and use what they mark `pub`"
     }
     if same {
-        report(
+        tables::report(
             mut diags,
             src,
             at,
@@ -118,7 +109,7 @@ pub fn foreign_module(
         return true
     }
     let inner: String = path[(to.name.len() + 2)..]
-    report(
+    tables::report(
         mut diags,
         src,
         at,
@@ -153,48 +144,6 @@ fn base_name(name: String) String in name {
     return name
 }
 
-fn (unit: Unit).sibling_declares(name: String) bool {
-    for d in unit.file.decls {
-        let decl_name: ?ast::Name
-        match d {
-            ast::Decl.Struct => decl_name = d.value.name
-            ast::Decl.Enum => decl_name = d.value.name
-            ast::Decl.Interface => decl_name = d.value.name
-            ast::Decl.Alias => decl_name = d.value.name
-            ast::Decl.Const => decl_name = d.value.name
-            ast::Decl.Func => {
-                if d.value.owner == null {
-                    decl_name = d.value.name
-                } else {
-                    decl_name = null
-                }
-            }
-            _ => decl_name = null
-        }
-        if decl_name != null && decl_name.text(unit.src) == name {
-            return true
-        }
-    }
-    return false
-}
-
-// Whether another import of the file binds the same name to a module or to `c`.
-fn (unit: Unit).other_binding(modules: Modules, imp: ast::Import) bool {
-    for other in unit.file.imports {
-        if other.start == imp.start || other.binds(unit.src) != imp.binds(unit.src) {
-            continue
-        }
-        if other.path == "c" {
-            return true
-        }
-        let m: ?u32 = modules.find(other.path)
-        if m != null && modules.path(m) == other.path {
-            return true
-        }
-    }
-    return false
-}
-
 fn is_word_byte(c: u8) bool {
     return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'
 }
@@ -206,14 +155,14 @@ fn is_space(c: u8) bool {
 // An import of another file in this module. Null if not a sibling, otherwise whether
 // the qualifier belongs to another import and its uses should still be checked.
 fn sibling_import(
-    units: []Unit,
+    units: []tables::Unit,
     k: usize,
-    modules: Modules,
+    modules: tables::Modules,
     rows: package::Packages,
     imp: ast::Import,
     diags: mut diag::DiagnosticList,
 ) ?bool {
-    let unit: Unit = units[k]
+    let unit: tables::Unit = units[k]
     let src: diag::Source = unit.src
     let last: String = imp.last.text(src)
     if imp.path.len() == last.len() {
@@ -239,7 +188,7 @@ fn sibling_import(
     }
     var sibling: ?usize = null
     for j, u in units {
-        if j == k || !same_module(u.src, src) {
+        if j == k || !tables::same_module(u.src, src) {
             continue
         }
         let name: String = base_name(u.src.name)
@@ -251,11 +200,11 @@ fn sibling_import(
     if sibling == null {
         return null
     }
-    let other: Unit = units[usize(sibling)]
+    let other: tables::Unit = units[usize(sibling)]
     let base: String = base_name(other.src.name)
     let bind: String = imp.binds(src)
     if unit.other_binding(modules, imp) {
-        report(
+        tables::report(
             mut diags,
             src,
             imp.start,
@@ -348,7 +297,7 @@ fn sibling_import(
     }
     let message: String = "`${base}` is in this file's module, which needs no import"
     if !sure {
-        report(
+        tables::report(
             mut diags,
             src,
             imp.start,
@@ -384,9 +333,9 @@ struct Member {
 
 // Unit `k`'s declaration `name`.
 fn Member.declared(
-    u: Unit,
+    u: tables::Unit,
     k: usize,
-    modules: Modules,
+    modules: tables::Modules,
     name: ast::Name,
     public: bool,
     kind: String,
@@ -394,7 +343,7 @@ fn Member.declared(
     return Member{
         unit: k,
         module: modules.of_file(u.src),
-        test_file: is_test_file(u.src.name),
+        test_file: tables::is_test_file(u.src.name),
         in_std: u.src.in_std,
         name: name.text(u.src).clone(),
         at: name.start,
@@ -403,7 +352,7 @@ fn Member.declared(
     }
 }
 
-fn members_of(units: []Unit, modules: Modules) List<Member> {
+fn members_of(units: []tables::Unit, modules: tables::Modules) List<Member> {
     var out = List<Member>.new()
     for k, u in units {
         for d in u.file.decls {
@@ -451,20 +400,25 @@ fn members_of(units: []Unit, modules: Modules) List<Member> {
 // The declarations a repair of an import of module `m` may name: for a module of
 // `std` with an installed library, the library's (its files are not units here);
 // else the units'.
-fn repair_members(units: []Unit, library: ?Prefix, modules: Modules, m: u32) List<Member>!RowError {
+fn repair_members(
+    units: []tables::Unit,
+    library: ?tables::Prefix,
+    modules: tables::Modules,
+    m: u32,
+) List<Member>!tables::RowError {
     if m >= modules.user || library == null {
         return members_of(units, modules)
     }
-    let items: List<ImportMember> = try library.import_members()
-    let files: StdFiles = library.std_files()
+    let items: List<tables::ImportMember> = try library.import_members()
+    let files: tables::StdFiles = library.std_files()
     var out = List<Member>.new()
     for item in items {
-        let f: StdFile = files.at(usize(item.file))
+        let f: tables::StdFile = files.at(usize(item.file))
         out->push(
             Member{
                 unit: null,
                 module: modules.of_module(f.module, true),
-                test_file: is_test_file(f.name),
+                test_file: tables::is_test_file(f.name),
                 in_std: true,
                 name: item.name.text.clone(),
                 at: item.name.start,
@@ -481,15 +435,15 @@ fn repair_members(units: []Unit, library: ?Prefix, modules: Modules, m: u32) Lis
 // Returns whether it did. The candidates are the units' declarations, and for a
 // module of `std` with an installed library, the library's (`repair_members`).
 fn import_member(
-    units: []Unit,
+    units: []tables::Unit,
     k: usize,
-    modules: Modules,
+    modules: tables::Modules,
     rows: package::Packages,
-    library: ?Prefix,
+    library: ?tables::Prefix,
     imp: ast::Import,
     diags: mut diag::DiagnosticList,
-) bool!RowError {
-    let unit: Unit = units[k]
+) bool!tables::RowError {
+    let unit: tables::Unit = units[k]
     let src: diag::Source = unit.src
     let name: String = imp.last.text(src)
     let whole: bool = imp.path.len() == name.len()
@@ -501,10 +455,10 @@ fn import_member(
         }
         m = found
     } else {
-        m = ROOT_MODULE
+        m = tables::ROOT_MODULE
     }
-    if m == ROOT_MODULE && is_builtin_name(name) {
-        report(
+    if m == tables::ROOT_MODULE && tables::is_builtin_name(name) {
+        tables::report(
             mut diags,
             src,
             imp.start,
@@ -514,7 +468,7 @@ fn import_member(
         )
         return true
     }
-    if whole || (m == ROOT_MODULE && name == "Slice") {
+    if whole || (m == tables::ROOT_MODULE && name == "Slice") {
         return false
     }
     let own_module: bool = modules.of_file(src) == m
@@ -522,7 +476,7 @@ fn import_member(
     var public: bool = true
     var at_unit: ?usize = null
     var at: u32 = 0
-    if m == ROOT_MODULE && is_std_iface(imp.path) {
+    if m == tables::ROOT_MODULE && is_std_iface(imp.path) {
         kind = "interface"
     } else {
         var found = false
@@ -553,7 +507,7 @@ fn import_member(
     }
     let message: String = "`${name}` is ${diag::article(kind)} ${kind} of `${path}`${private_note}; an import names a module"
     if own_module {
-        report(
+        tables::report(
             mut diags,
             src,
             imp.start,
@@ -602,21 +556,21 @@ fn import_member(
         let declared: diag::Source = units[at_unit ?? 0].src
         fix = "${head}, ${use}, and write `pub` before its declaration, at ${declared.name}:${declared.line_col(at).line}"
     }
-    report(mut diags, src, imp.start, "import-member", own message, own fix)
+    tables::report(mut diags, src, imp.start, "import-member", own message, own fix)
     return true
 }
 
 // Reports `imp` when it names, after a module other than a package's root, a name the
 // module doesn't declare, as `import std::testing::nothing`. Returns whether it did.
 fn unknown_member(
-    units: []Unit,
+    units: []tables::Unit,
     k: usize,
-    modules: Modules,
+    modules: tables::Modules,
     rows: package::Packages,
-    library: ?Prefix,
+    library: ?tables::Prefix,
     imp: ast::Import,
     diags: mut diag::DiagnosticList,
-) bool!RowError {
+) bool!tables::RowError {
     let src: diag::Source = units[k].src
     let last: String = imp.last.text(src)
     if imp.path.len() == last.len() {
@@ -638,7 +592,7 @@ fn unknown_member(
     let own_module: bool = modules.of_file(src) == m
     var names = List<String>.new()
     for item in try repair_members(units, library, modules, m) {
-        if item.module != m || (item.test_file && !is_test_file(src.name)) {
+        if item.module != m || (item.test_file && !tables::is_test_file(src.name)) {
             continue
         }
         if !item.public && !own_module {
@@ -655,7 +609,7 @@ fn unknown_member(
     } else {
         fix = "write `import ${path}`, and name what it has through `${modules.last(m)}::`: ${write_names(names)}"
     }
-    report(mut diags, src, imp.start, "unknown-module", own message, own fix)
+    tables::report(mut diags, src, imp.start, "unknown-module", own message, own fix)
     diags->suggest_std(path, last)
     return true
 }
@@ -700,76 +654,22 @@ fn stream_import(src: diag::Source, imp: ast::Import, diags: mut diag::Diagnosti
     return true
 }
 
-// `import c`: whether it binds the package's header.
-fn (unit: Unit).import_c(
-    request: Request,
-    imp: ast::Import,
-    again: bool,
-    diags: mut diag::DiagnosticList,
-) bool {
-    let src: diag::Source = unit.src
-    let alias: ?ast::Name = imp.alias
-    if alias != null {
-        report(
-            mut diags,
-            src,
-            alias.start,
-            "import-alias",
-            "`c` is the package's C declarations, always named `c::`, and takes no other name",
-            "write `import c`",
-        )
-        return false
-    }
-    if again {
-        report(
-            mut diags,
-            src,
-            imp.start,
-            "duplicate-import",
-            "`c` is already imported in this file",
-            "remove this line",
-        )
-        return true
-    }
-    if unit.header == null {
-        return false
-    }
-    if !request.c_tables[usize(unit.header)] {
-        let beside: String
-        if src.package != null {
-            beside = "beside `kova.toml`"
-        } else {
-            beside = "beside the module's files"
-        }
-        report(
-            mut diags,
-            src,
-            imp.start,
-            "c-header-missing",
-            "`import c` binds the C declarations of the package's `c.h`, and there is no `c.h` ${beside}",
-            "create `c.h` ${beside}, with an `#include` line for each C header the package uses, as `#include <stdlib.h>`",
-        )
-        return false
-    }
-    return true
-}
-
 // The scope of unit `k`'s imports, reporting each import that binds no module.
 pub fn check_imports(
-    units: []Unit,
+    units: []tables::Unit,
     k: usize,
-    modules: Modules,
-    request: Request,
-    library: ?Prefix,
+    modules: tables::Modules,
+    request: tables::Request,
+    library: ?tables::Prefix,
     diags: mut diag::DiagnosticList,
-) FileScope!RowError {
-    let unit: Unit = units[k]
+) tables::FileScope!tables::RowError {
+    let unit: tables::Unit = units[k]
     let src: diag::Source = unit.src
     let rows: package::Packages = request.packages
     let pkg: ?package::Package = rows.get(src.package)
-    var scope = FileScope{
+    var scope = tables::FileScope{
         source_index: src.source_index,
-        is_test_file: is_test_file(src.name),
+        is_test_file: tables::is_test_file(src.name),
         bound_modules: List<u32>.new(),
         exported_module: pkg != null && pkg.exports(src.module),
         ..
@@ -794,7 +694,7 @@ pub fn check_imports(
         let bind: String = imp.binds(src)
         if imp.path == "c" {
             if !unit.import_c(request, imp, scope.c != null, mut diags) {
-                scope.bad_imports->push(RejectedImport{ name: "c", .. })
+                scope.bad_imports->push(tables::RejectedImport{ name: "c", .. })
             } else if scope.c == null {
                 scope.c = unit.header
                 scope.c_import = imp.start
@@ -804,10 +704,10 @@ pub fn check_imports(
         }
         let known: ?u32 = modules.find(imp.path)
         let alias: ?ast::Name = imp.alias
-        let only: ?StdOnly = std_only_of(imp.path)
+        let only: ?tables::StdOnly = tables::std_only_of(imp.path)
         if known == PTR_MODULE && alias != null && imp.path == "std::ptr" {
             // Keeping `ptr::` unaliased makes raw pointer operations searchable.
-            report(
+            tables::report(
                 mut diags,
                 src,
                 alias.start,
@@ -815,9 +715,9 @@ pub fn check_imports(
                 "`std::ptr` takes no alias: `ptr::` marks each line that follows a raw pointer, and a reviewer searches for it",
                 "write `import std::ptr`, and `ptr::` before each of its calls",
             )
-            scope.bad_imports->push(RejectedImport{ name: bind.clone(), .. })
+            scope.bad_imports->push(tables::RejectedImport{ name: bind.clone(), .. })
         } else if known != null && !src.in_std && only != null {
-            report(
+            tables::report(
                 mut diags,
                 src,
                 imp.start,
@@ -825,12 +725,12 @@ pub fn check_imports(
                 "`${only.path}` holds ${only.holds}, which only `std` imports so far",
                 "remove this line: ${only.instead}",
             )
-            scope.bad_imports->push(RejectedImport{ name: bind.clone(), .. })
+            scope.bad_imports->push(tables::RejectedImport{ name: bind.clone(), .. })
         } else if known != null && imp.path == modules.path(known) {
             let m: u32 = known
             // std's own files import `std`, to name its types as other modules do.
             if own_module == m && !src.in_std {
-                report(
+                tables::report(
                     mut diags,
                     src,
                     imp.start,
@@ -838,9 +738,9 @@ pub fn check_imports(
                     "this file is in `${imp.path}`, whose names it sees bare, as `name`",
                     "remove this line",
                 )
-                scope.bad_imports->push(RejectedImport{ name: bind.clone(), .. })
+                scope.bad_imports->push(tables::RejectedImport{ name: bind.clone(), .. })
             } else if scope.imports[usize(m)] != null {
-                report(
+                tables::report(
                     mut diags,
                     src,
                     imp.start,
@@ -849,7 +749,7 @@ pub fn check_imports(
                     "remove this line",
                 )
             } else if foreign_module(src, modules, m, imp.start, rows, mut diags) {
-                scope.bad_imports->push(RejectedImport{ name: bind.clone(), .. })
+                scope.bad_imports->push(tables::RejectedImport{ name: bind.clone(), .. })
             } else {
                 scope->bind_module(m, imp.start, bind)
             }
@@ -859,17 +759,17 @@ pub fn check_imports(
                 removed = true
                 if !shared {
                     scope.bad_imports->push(
-                        RejectedImport{ name: bind.clone(), handles_uses: true },
+                        tables::RejectedImport{ name: bind.clone(), handles_uses: true },
                     )
                 }
             } else if try import_member(units, k, modules, rows, library, imp, mut diags) {
-                scope.bad_imports->push(RejectedImport{ name: bind.clone(), .. })
+                scope.bad_imports->push(tables::RejectedImport{ name: bind.clone(), .. })
             } else if !src.in_std && stream_import(src, imp, mut diags) {
                 removed = true
             } else {
                 let rule: ?LookupRule = lookup_rule("module", imp.path)
                 if rule != null {
-                    report(
+                    tables::report(
                         mut diags,
                         src,
                         imp.start,
@@ -877,7 +777,7 @@ pub fn check_imports(
                         "there is no module `${imp.path}`",
                         own rule.answer,
                     )
-                    scope.bad_imports->push(RejectedImport{ name: bind.clone(), .. })
+                    scope.bad_imports->push(tables::RejectedImport{ name: bind.clone(), .. })
                     rejected->push(true)
                     continue
                 }
@@ -889,7 +789,7 @@ pub fn check_imports(
                 }
                 var fix: ?String = modules.import_fix(imp.path, alias_text, rows)
                 if fix == null {
-                    let by_last: ?StdOnly = std_only_by_last(imp.last.text(src))
+                    let by_last: ?tables::StdOnly = std_only_by_last(imp.last.text(src))
                     if by_last != null {
                         fix = "remove this line: `${by_last.path}` holds ${by_last.holds}, which only `std` imports so far, and ${by_last.instead}"
                     }
@@ -902,7 +802,7 @@ pub fn check_imports(
                     if generic {
                         fix = modules.near(imp.path, rows)
                     }
-                    report(
+                    tables::report(
                         mut diags,
                         src,
                         imp.start,
@@ -914,7 +814,7 @@ pub fn check_imports(
                         diags->suggest_std("", imp.path)
                     }
                 }
-                scope.bad_imports->push(RejectedImport{ name: bind.clone(), .. })
+                scope.bad_imports->push(tables::RejectedImport{ name: bind.clone(), .. })
             }
         }
         rejected->push(removed || scope.bad_imports.len() > before)
@@ -939,7 +839,7 @@ pub fn check_imports(
             } else {
                 for j in 0..<i {
                     if !rejected[j] && imports[j].binds(src) == alias.text(src) {
-                        report(
+                        tables::report(
                             mut diags,
                             src,
                             alias.start,
@@ -967,8 +867,8 @@ pub fn check_imports(
                     }
                 }
                 if first {
-                    let alias_name: String = import_alias(imp.path)
-                    report(
+                    let alias_name: String = tables::import_alias(imp.path)
+                    tables::report(
                         mut diags,
                         src,
                         imp.start,
@@ -984,19 +884,6 @@ pub fn check_imports(
         scope.last_import = imports[imports.len() - 1].start
     }
     return scope
-}
-
-// The alias suggested when two imports share a last name, as `std_fs` for `std::fs`.
-pub fn import_alias(path: String) String {
-    let last: String = last_name(path)
-    // A package's root module, as `testing` beside `std::testing`, has no parent.
-    let parent: String
-    if path.len() != last.len() {
-        parent = last_name(path[..<(path.len() - last.len() - 2)]).clone()
-    } else {
-        parent = "root"
-    }
-    return "${parent}_${last}"
 }
 
 // An import of a package module by a module, with where the first is written.
@@ -1022,9 +909,9 @@ struct Turn {
 // import in it: the build is a graph of modules with no cycle. The walk keeps its
 // path on a list, not the native stack.
 pub fn check_import_cycles(
-    units: []Unit,
-    files: []FileScope,
-    modules: Modules,
+    units: []tables::Unit,
+    files: []tables::FileScope,
+    modules: tables::Modules,
     rows: package::Packages,
     diags: mut diag::DiagnosticList,
 ) {
@@ -1053,7 +940,10 @@ pub fn check_import_cycles(
                     continue
                 }
                 seen = true
-                if is_test_file(units[e.file].src.name) && !is_test_file(unit.src.name) {
+                if (
+                    tables::is_test_file(units[e.file].src.name)
+                    && !tables::is_test_file(unit.src.name)
+                ) {
                     e.* = edge
                 }
                 break
@@ -1103,8 +993,8 @@ pub fn check_import_cycles(
 }
 
 fn report_circle(
-    units: []Unit,
-    modules: Modules,
+    units: []tables::Unit,
+    modules: tables::Modules,
     rows: package::Packages,
     path: []Edge,
     e: Edge,
@@ -1148,7 +1038,7 @@ fn report_circle(
     var in_test: ?usize = null
     if own_edge == null && !units[e.file].src.in_dependency() {
         for i, x in circle {
-            if is_test_file(units[x.file].src.name) {
+            if tables::is_test_file(units[x.file].src.name) {
                 in_test = i
                 break
             }
@@ -1160,7 +1050,7 @@ fn report_circle(
         let from: String = modules.path(circle[(i + circle.len() - 1) % circle.len()].to)
         let into: String = modules.path(x.to)
         let dir: String = directory_of(units[circle[(i + 1) % circle.len()].file].src.name)
-        report(
+        tables::report(
             mut diags,
             units[x.file].src,
             x.at,
@@ -1196,7 +1086,7 @@ fn report_circle(
     } else {
         fix = "move what they share into one of them, or into a module of its own that each imports"
     }
-    report(
+    tables::report(
         mut diags,
         units[at.file].src,
         at.at,

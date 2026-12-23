@@ -3,6 +3,7 @@ import kova_compiler::c_table
 import kova_compiler::checked
 import kova_compiler::diag
 import kova_compiler::parser
+import kova_compiler::tables
 
 fn (b: BodyInput).may_be_io_export(src: diag::Source, name: String) bool {
     for entry in b.entries.io {
@@ -44,7 +45,7 @@ fn (s: Walk).unreached_c(
                 ) {
                     continue
                 }
-                let h: ForeignHeader = ForeignHeader.bound(b.c)
+                let h: tables::ForeignHeader = tables::ForeignHeader.bound(b.c)
                 let slot: ?u32 = h.functions.get(name.text(src))
                 if slot == null {
                     continue
@@ -133,11 +134,11 @@ fn (s: mut Walk)->require_c_mark(
 
 // Reuse a declaration's published pointee. A function pointer is a
 // pointer to the signature's opaque row, not a function value.
-fn (b: BodyInput).c_pointee(h: ForeignHeader, id: c_table::TypeId) ?checked::Type {
+fn (b: BodyInput).c_pointee(h: tables::ForeignHeader, id: c_table::TypeId) ?checked::Type {
     let t: c_table::Ctype = h.table.type_at(id)
     match t {
         c_table::Ctype.Record => {
-            let slot: ?u32!RowError = b.types.c_record_index(h, h.text(t.name))
+            let slot: ?u32!tables::RowError = b.types.c_record_index(h, h.text(t.name))
             if slot.error != null || slot == null || !b.types.holds(slot) {
                 return null
             }
@@ -157,10 +158,10 @@ fn (b: BodyInput).c_pointee(h: ForeignHeader, id: c_table::TypeId) ?checked::Typ
 // A call can be the first to reach a record or a callback, through a pointer
 // it takes or returns: the row is made there, a record's without a layout too.
 fn (b: mut BodyInput)->reached(id: c_table::TypeId) ?checked::Type {
-    let h: ForeignHeader = ForeignHeader.bound(b.c)
+    let h: tables::ForeignHeader = tables::ForeignHeader.bound(b.c)
     let known: ?checked::Type = b.c_pointee(h, id)
-    let spot: ?Spot = b.types.spot
-    if known != null || spot == null || b.types.jobs.len() == 0 {
+    let spot: ?tables::Spot = b.types.spot
+    if known != null || spot == null || !b.types.in_job() {
         return known
     }
     let t: c_table::Ctype = h.table.type_at(id)
@@ -202,7 +203,7 @@ fn (b: mut BodyInput)->reached(id: c_table::TypeId) ?checked::Type {
 
 // Only pass a record by value when its header and complete layout are
 // already published. An opaque row is sufficient for a pointer, not here.
-fn (b: BodyInput).c_value(h: ForeignHeader, id: c_table::TypeId) ?checked::Type {
+fn (b: BodyInput).c_value(h: tables::ForeignHeader, id: c_table::TypeId) ?checked::Type {
     let t: c_table::Ctype = h.table.type_at(id)
     match t {
         c_table::Ctype.Record => {
@@ -217,7 +218,7 @@ fn (b: BodyInput).c_value(h: ForeignHeader, id: c_table::TypeId) ?checked::Type 
 }
 
 fn (b: mut BodyInput)->c_result(id: c_table::TypeId, discarded: bool) ?checked::Type {
-    let h: ForeignHeader = ForeignHeader.bound(b.c)
+    let h: tables::ForeignHeader = tables::ForeignHeader.bound(b.c)
     let result: c_table::Ctype = h.table.type_at(id)
     match result {
         c_table::Ctype.Pointer => {
@@ -235,8 +236,8 @@ fn (b: mut BodyInput)->c_result(id: c_table::TypeId, discarded: bool) ?checked::
             return pointer.optional()
         }
         c_table::Ctype.Record => {
-            let spot: ?Spot = b.types.spot
-            if spot == null || b.types.jobs.len() == 0 {
+            let spot: ?tables::Spot = b.types.spot
+            if spot == null || !b.types.in_job() {
                 return b.c_value(h, id)
             }
             let t: checked::Type = b->build_record(h.text(result.name), spot.at)
@@ -258,7 +259,7 @@ struct WalkCparam {
 }
 
 fn (b: mut BodyInput)->c_param(src: diag::Source, params: c_table::TypeRun, i: usize) ?WalkCparam {
-    let h: ForeignHeader = ForeignHeader.bound(b.c)
+    let h: tables::ForeignHeader = tables::ForeignHeader.bound(b.c)
     let id: c_table::TypeId = h.table.parameters(params)[i]
     let p: c_table::Ctype = h.table.type_at(id)
     match p {
@@ -305,20 +306,6 @@ fn c_numeric_literal(k: ast::ExprKind) bool {
         ast::ExprKind.Int, ast::ExprKind.Float => return true
         _ => return false
     }
-}
-
-// A void pointer erases the pointee, not the requirement that C can
-// read its layout. Never treat a compiler-owned descriptor as a record.
-fn (types: TypeStore).c_readable(t: checked::Type) bool {
-    if t.is_number() || t == checked::BOOL {
-        return true
-    }
-    let id: ?u32 = t.named_index()
-    if id == null || !types.holds(id) {
-        return false
-    }
-    let row: TypeRow = types.row(id)
-    return row.exported || row.c_record != null
 }
 
 // A C out parameter and ptr::of take the same stable place. Retain the
@@ -532,7 +519,7 @@ fn (s: mut Walk)->foreign_place(
         s->immutable(b, src, a, s.path, a.expr(place.strip_parens(a)).start, "mut", false)
         s->reserve(s.path, false, s.depth)
     }
-    let layout: ?ForeignLayout = b.types.record_layout(got)
+    let layout: ?tables::ForeignLayout = b.types.record_layout(got)
     if (
         address
         || got.is_number()
@@ -628,17 +615,17 @@ fn (b: BodyInput).checked_text(t: checked::Type) bool {
     if id == null || !b.types.holds(id) {
         return false
     }
-    let row: TypeRow = b.types.row(id)
+    let row: tables::TypeRow = b.types.row(id)
     if row.name != "ptr::CString" {
         return false
     }
     match row.src {
-        SourceRef.File => {
+        tables::SourceRef.File => {
             let i = usize(row.src.index)
             return i < b.units.len() && b.units[i].src.in_std && b.units[i].src.module == "std::ptr"
         }
-        SourceRef.Std => {
-            let prefix: ?Prefix = b.types.installed()
+        tables::SourceRef.Std => {
+            let prefix: ?tables::Prefix = b.types.installed()
             let i = usize(row.src.index)
             return (
                 prefix != null
@@ -657,7 +644,7 @@ fn (s: Walk).c_string_operand(b: BodyInput, src: diag::Source, kind: ast::ExprKi
             return slot != 0 && b.checked_text(s.locals[slot - 1].type)
         }
         ast::ExprKind.Call => {
-            let f: ?Callee = b.callees.get(kind.callee.text(src))
+            let f: ?tables::Callee = b.callees.get(kind.callee.text(src))
             return f != null && b.checked_text(f.types.ret ?? checked::ERR)
         }
         _ => return false
@@ -845,7 +832,7 @@ fn (s: mut Walk)->c_argument(
 // The header is immutable during the trial. Remember text IDs rather than
 // holding header views through argument inference or publishing failed uses.
 fn (b: BodyInput).c_numeric_alias(name: String) ?checked::Type {
-    let h: ?ForeignHeader = b.c
+    let h: ?tables::ForeignHeader = b.c
     if h == null {
         return null
     }
@@ -858,14 +845,6 @@ fn (b: BodyInput).c_numeric_alias(name: String) ?checked::Type {
         return null
     }
     return t
-}
-
-fn (h: ForeignHeader).callback_typedef(name: String) ?u32 {
-    let td: ?u32 = h.typedefs.get(name)
-    if td == null {
-        return null
-    }
-    return h.typedef_signature(h.table.typedefs()[usize(td)].value)
 }
 
 // The type changes nothing in its value, so the two are one occurrence.
@@ -928,14 +907,14 @@ fn (s: mut Walk)->c_call(
     if b.c == null || b.may_be_io_export(src, name) {
         return s->c_call_refused(mut b, src, a, whole, args, 1810)
     }
-    let slot: ?u32 = ForeignHeader.bound(b.c).functions.get(name)
+    let slot: ?u32 = tables::ForeignHeader.bound(b.c).functions.get(name)
     if slot == null && args.len() == 1 && s.discard_depth != s.depth {
         let cast: ?checked::Type = b.c_numeric_alias(name)
         if cast != null {
             s->header_name(mut b, name)
             return s->numeric_conversion(mut b, src, a, whole, args[0], cast, at, name)
         }
-        let signature: ?u32 = ForeignHeader.bound(b.c).callback_typedef(name)
+        let signature: ?u32 = tables::ForeignHeader.bound(b.c).callback_typedef(name)
         if signature != null {
             return s->callback_typed(mut b, src, a, args[0], name, signature)
         }
@@ -943,7 +922,9 @@ fn (s: mut Walk)->c_call(
     if slot == null {
         return s->c_call_refused(mut b, src, a, whole, args, 1812)
     }
-    let fun: c_table::Function = ForeignHeader.bound(b.c).table.functions()[usize(slot)].value
+    let fun: c_table::Function = (
+        tables::ForeignHeader.bound(b.c).table.functions()[usize(slot)].value
+    )
     if (
         fun.old_style
         || (fun.variadic && fun.defined)
@@ -961,7 +942,7 @@ fn (s: mut Walk)->c_call(
         a,
         whole,
         name,
-        RulesPrototype.Declared{ index: slot },
+        tables::RulesPrototype.Declared{ index: slot },
         params,
         ret,
         args,
@@ -980,7 +961,7 @@ fn (s: mut Walk)->c_call(
     if s.foreign_call == null || at < s.foreign_call.at {
         s.foreign_call = checked::ForeignCall{ at: at, name: text }
     }
-    let symbol: String = ForeignHeader.bound(b.c).call_symbol(name)
+    let symbol: String = tables::ForeignHeader.bound(b.c).call_symbol(name)
     let target: checked::Text = s.out->intern(symbol)
     let run: checked::Run<checked::ForeignArg> = s.out->add_foreign_args(values)
     return s->emit(result, checked::ExprKind.ForeignCall{ name: target, args: run })
@@ -994,7 +975,7 @@ fn (s: mut Walk)->native_call(
     a: ast::Arena,
     whole: ast::ExprRef,
     name: String,
-    prototype: RulesPrototype,
+    prototype: tables::RulesPrototype,
     params: c_table::TypeRun,
     ret: c_table::TypeId,
     args: []ast::ExprRef,
@@ -1012,7 +993,7 @@ fn (s: mut Walk)->native_call(
         formals->push(param)
     }
     let result: ?checked::Type
-    if params.len == 0 && s.discard_depth != s.depth && b.types.jobs.len() != 0 {
+    if params.len == 0 && s.discard_depth != s.depth && b.types.in_job() {
         result = b->declared_result(src, ret)
         if result == checked::ERR {
             return s->c_call_refused(mut b, src, a, whole, args, 1814)
@@ -1066,7 +1047,7 @@ fn (s: mut Walk)->native_call(
                     if s.slot(short) != 0 {
                         named = null
                     } else {
-                        let f: ?Callee = b.callees.get(short)
+                        let f: ?tables::Callee = b.callees.get(short)
                         if f == null || !b.sees_module(src, f.access.src) {
                             // The name has an error of its own.
                             s->expr(mut b, src, a, arg, checked::ERR)
@@ -1229,7 +1210,7 @@ fn (w: mut BodyWorkspace)->publish_foreign() {
 // checking an operand. The type job already rolls back all three.
 fn (s: mut Walk)->header_name(b: mut BodyInput, name: String) {
     s.c_name_count += 1
-    let number: u32 = ForeignHeader.bound(b.c).number
+    let number: u32 = tables::ForeignHeader.bound(b.c).number
     b.types->use_c_name(number, name, true)
 }
 
@@ -1513,7 +1494,7 @@ fn (s: mut Walk)->views_where_it_lies(b: mut BodyInput, t: checked::Type) bool {
     if id == null {
         return false
     }
-    let held: ?Held = s->held_of_record(mut b, id)
+    let held: ?tables::Held = s->held_of_record(mut b, id)
     return held != null && !held.copies
 }
 
@@ -1569,7 +1550,7 @@ fn (s: mut Walk)->union_operands(
     if !s.unions || args.len() < 2 {
         return
     }
-    var params = List<ParamType>.new()
+    var params = List<tables::ParamType>.new()
     for i, arg in args {
         var writes = false
         match a.expr(arg).kind {
@@ -1582,7 +1563,9 @@ fn (s: mut Walk)->union_operands(
         } else {
             item = checked::ERR
         }
-        params->push(ParamType{ name: "_", type: item, writable: writes, owned: false, start: 0 })
+        params->push(
+            tables::ParamType{ name: "_", type: item, writable: writes, owned: false, start: 0 },
+        )
     }
     let named: String
     if name == "" {

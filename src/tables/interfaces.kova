@@ -1,0 +1,1364 @@
+import std
+import kova_compiler::ast
+import kova_compiler::checked
+import kova_compiler::diag
+
+// What declaration collection made a signature for.
+pub enum SignatureKind implements std::Equality {
+    // A function the file declares.
+    Declared,
+    // An interface's function on a value, called through the table.
+    Dispatch,
+    // A constraint's copy on a type parameter.
+    Constraint,
+    // One an interface requires of the type itself, `fn Self.new()`.
+    Required,
+}
+
+// The recorded tags of `SignatureKind`, in order.
+pub fn SignatureKind.of_tag(tag: u8) ?SignatureKind {
+    match tag {
+        0 => return SignatureKind.Declared
+        1 => return SignatureKind.Dispatch
+        2 => return SignatureKind.Constraint
+        3 => return SignatureKind.Required
+        _ => return null
+    }
+}
+
+// A signature as declaration collection published it, as conformance reads
+// it, by its position in the package's signatures.
+pub struct PublishedSignature {
+    // As messages name it: `Circle.area`.
+    pub name: String,
+    // After the dot, of one attached to a type.
+    pub short: String,
+    // Visible to other modules, whether or not they call it in this build.
+    pub public: bool = false,
+    // The type it is attached to, by its declaration's index.
+    pub owner: ?u32 = null,
+    // The receiver type to substitute, distinct from the declaration used for lookup.
+    pub template_owner: ?checked::Type = null,
+    pub on_value: bool = false,
+    // The operator it declares.
+    pub operator: ?ast::Operator = null,
+    pub kind: SignatureKind = SignatureKind.Declared,
+    pub params: List<ParamType> = List<ParamType>.new(),
+    pub ret: ?checked::Type = null,
+    pub view: ?u32 = null,
+    pub iterator_: bool = false,
+    // Its result is a place: none (0), whole (1) or maybe (2).
+    pub place: u8 = 0,
+    // It took a value it isn't declared on, which collection reported.
+    pub misdeclared: bool = false,
+    pub type_params: List<checked::Type> = List<checked::Type>.new(),
+    pub owner_type_params: u64 = 0,
+    pub twin: bool = false,
+    pub pair: ?u32 = null,
+    // The compiler writes it from a type's declaration.
+    pub written: bool = false,
+    // Declared in the file checked, at `name_start`; else in `std`.
+    pub in_file: bool = true,
+    pub name_start: u32 = 0,
+}
+
+pub fn param_locals(m: mut checked::Module, sig: PublishedSignature) {
+    for i, p in sig.params {
+        let is_origin: bool = sig.view == u32(i)
+        let name: checked::Text = m->intern(p.name)
+        m.bodies->add_local(
+            checked::Local{
+                name: name,
+                type: p.type,
+                by_ref: p.writable || is_origin,
+                read_only: !p.writable && is_origin,
+                own_: p.owned,
+                ..
+            },
+        )
+    }
+}
+
+// Its type or its result's had an error: that error is the mistake.
+pub fn (g: PublishedSignature).erred() bool {
+    if g.ret == checked::ERR {
+        return true
+    }
+    for p in g.params {
+        if p.type == checked::ERR {
+            return true
+        }
+    }
+    return false
+}
+
+// Declared with the shape `want` gives: on a value or not, each parameter's
+// mode and type (the value's own aside), the result and its view.
+pub fn (g: PublishedSignature).same_shape(want: PublishedSignature, result: ?checked::Type) bool {
+    if g.on_value != want.on_value || g.misdeclared || g.params.len() != want.params.len() {
+        return false
+    }
+    if g.iterator_ != want.iterator_ || g.place != want.place {
+        return false
+    }
+    for k, a in g.params {
+        let b: ParamType = want.params[k]
+        if a.writable != b.writable || a.owned != b.owned {
+            return false
+        }
+        if (k > 0 || !g.on_value) && a.type != b.type {
+            return false
+        }
+    }
+    return g.ret == result && g.view == want.view
+}
+
+// What conformance found, by signature position.
+pub struct Conformance {
+    // The interface each function gives its signature for, as the file
+    // names it.
+    pub fixed_by: List<?String> = List<?String>.new(),
+    // The records conformance leaves to a later step, each with its reason.
+    pub left_out: List<String> = List<String>.new(),
+}
+
+// The interfaces of `std` the compiler knows that a record names or writes
+// a function of: `std::Equality`, `std::Order`, `std::Hash`, `std::Format`
+// and `std::Clone`, by their bits.
+const STD_FUNCTION_IFACES: u8 = 1 | 2 | 4 | 8 | 32
+
+// Why conformance leaves record `s` out, or null when it checks it.
+fn (types: TypeStore).outside_conformance(
+    sigs: []PublishedSignature,
+    src: diag::Source,
+    file: ast::File,
+    s: u32,
+) ?String {
+    let r: TypeRow = types.row(s)
+    if (r.std_ifaces & STD_FUNCTION_IFACES) != 0 {
+        return "it names `std::Equality`, `std::Order`, `std::Hash`, `std::Format` or `std::Clone`"
+    }
+    for g in sigs {
+        if g.owner != s || g.kind != SignatureKind.Declared {
+            continue
+        }
+        if g.short == "hash" || g.short == "format" || (r.drops && g.short == "clone") {
+            return "it writes a function of an interface of `std`, `${g.short}`"
+        }
+        if g.twin || g.pair != null || g.written {
+            return "a function of it has `#also_mut` or is written by the compiler"
+        }
+    }
+    // `==` and `<` written for it are the functions of `std::Equality` and
+    // `std::Order`.
+    for g in sigs {
+        let op: ?ast::Operator = g.operator
+        if op == null || (op != ast::Operator.Eq && op != ast::Operator.Lt) {
+            continue
+        }
+        for p in g.params {
+            if p.type.named_index() == s {
+                return "it writes `==` or `<`"
+            }
+        }
+    }
+    if r.implemented.len() == 0 {
+        return null
+    }
+    if r.generic != null {
+        return "a generic record that implements an interface"
+    }
+    if r.written_conditions.len() != 0 || r.conditions.len() != 0 {
+        return "its line has a condition"
+    }
+    for k in r.implemented {
+        if k < types.frozen_len() {
+            return "it implements an interface of `std`"
+        }
+        let it: TypeRow = types.row(k)
+        let decl: ?ast::Interface = declared_iface(file, it.name_start)
+        if decl == null {
+            return "it implements an interface of another file"
+        }
+        if decl.extends_.len() != 0 {
+            return "it implements an interface that extends another"
+        }
+        for f in decl.fns {
+            if f.marks.len() != 0 || f.iterator_ || f.place != null || f.operator != null {
+                return "it implements an interface with a function that has a mark, a place or an operator, or is an iterator"
+            }
+            // Bare `Self` on an associated result binds to this record.
+            let ret: ?ast::Name = f.ret
+            if (
+                ret != null
+                && ret.text(src).contains("Self")
+                && !(f.on_self(src) && ret.text(src) == "Self")
+            ) {
+                return "it implements an interface with a result that embeds `Self`"
+            }
+            for i in usize(f.on_value)..<f.params.len() {
+                if f.params[i].type_name.text(src).contains("Self") {
+                    return "it implements an interface with a function whose parameter names `Self`"
+                }
+            }
+        }
+    }
+    return null
+}
+
+// Check that every record of the file gives each interface of the file it
+// implements every function, with its signature: `sigs` are the package's
+// signatures in their recorded order, and record `s` of `types` the type
+// row of index `s`. Records are checked in their table order, each
+// interface in the order its line names them, each function in table
+// order.
+pub fn (types: TypeStore).conformance(
+    sigs: []PublishedSignature,
+    src: diag::Source,
+    file: ast::File,
+    diags: mut diag::DiagnosticList,
+) Conformance {
+    var out = Conformance{ .. }
+    for _ in sigs {
+        out.fixed_by->push(null)
+    }
+    for s in types.frozen_len()..<types.published_len() {
+        let r: TypeRow = types.row(s)
+        // A struct or an enum the file declares.
+        if (
+            !r.is_decl(s)
+            || r.iface != null
+            || r.func != null
+            || r.pointer
+            || r.array != null
+            || r.alias != null
+            || r.c_record != null
+        ) {
+            continue
+        }
+        let why: ?String = types.outside_conformance(sigs, src, file, s)
+        if why != null {
+            out.left_out->push("`${r.name}`: ${why}")
+            continue
+        }
+        let t_name: String = r.name
+        for j, k in r.implemented {
+            let at: Path = r.implements_at[j]
+            let iface: String = types.row(k).name
+            for x in requirements(sigs, k) {
+                let want: PublishedSignature = sigs[usize(x)]
+                // Every type has a `format`, its own or the compiler's.
+                if !want.in_file {
+                    continue
+                }
+                let slot: ?ast::Fn = declared_fn(file, want.name_start)
+                if slot == null {
+                    panic("an interface's function the file doesn't declare")
+                }
+                // The function as `t` would declare it, its types as its
+                // file writes them.
+                let found: ?u32 = method(sigs, s, want.short)
+                var expected = HeaderText{ owner: t_name.clone(), name: want.short.clone(), .. }
+                if want.on_value {
+                    let value_param: ast::Param = slot.params[0]
+                    var shown_value: String = value_name(t_name)
+                    if found != null && sigs[usize(found)].on_value {
+                        shown_value = sigs[usize(found)].params[0].name.clone()
+                    }
+                    expected.value = param_text(value_param, shown_value, t_name)
+                    expected.arrow = value_param.is_mut()
+                    if want.view == 0 {
+                        expected.view = own shown_value
+                    }
+                }
+                for i in usize(want.on_value)..<slot.params.len() {
+                    let p: ast::Param = slot.params[i]
+                    let q: ParamType = want.params[i]
+                    var shown: String = p.type_name.text(src).clone()
+                    if q.type != checked::ERR {
+                        shown = types.type_name(q.type)
+                    }
+                    expected.params->push(param_text(p, p.name.text(src).clone(), shown))
+                }
+                let ret_written: ?ast::Name = slot.ret
+                var result: ?checked::Type = want.ret
+                if ret_written != null {
+                    if !want.on_value && ret_written.text(src) == "Self" {
+                        result = checked::Type.of_named(s)
+                    }
+                    if result != null && result != checked::ERR {
+                        expected.ret = types.type_name(result)
+                    } else {
+                        expected.ret = ret_written.text(src).clone()
+                    }
+                }
+                if found == null {
+                    // A function whose signature had an error has that error.
+                    if !want.erred() {
+                        diags->add(
+                            src,
+                            at.start,
+                            "missing-function",
+                            "`${t_name}` implements `${iface}`, which has a function `${want.short}`, and `${t_name}` has none",
+                            "declare it: `${expected.requirement_header()} { … }`",
+                        )
+                    }
+                    continue
+                }
+                out.fixed_by[usize(found)] = iface.clone()
+                let g: PublishedSignature = sigs[usize(found)]
+                // A call through the interface writes no type arguments, so
+                // the function has none of its own.
+                if g.same_shape(want, result) && u64(g.type_params.len()) == g.owner_type_params {
+                    continue
+                }
+                if g.erred() || want.erred() {
+                    continue
+                }
+                let decl: ?ast::Fn = declared_fn(file, g.name_start)
+                if decl == null {
+                    panic("a record's function the file doesn't declare")
+                }
+                let line: u32 = src.line_col(at.start).line
+                diags->add(
+                    src,
+                    g.name_start,
+                    "mismatched-function",
+                    "`${g.name}` is declared `${ast::FnHeader.of(decl, src).render(src)}`, and `${iface}`, which `${t_name}` implements at ${src.name}:${line}, gives `${ast::FnHeader.of(slot, src).render(src)}`",
+                    "declare it `${expected.requirement_header()}`",
+                )
+            }
+        }
+    }
+    return out
+}
+
+// A requirement on one argument, with the function or field that needs it.
+pub struct LineNeed {
+    pub parameter: u32,
+    pub bound: Target,
+    pub by: String,
+    pub field: bool = false,
+}
+
+pub fn (row: TypeRow).line_type(types: TypeStore) String {
+    let generic: ?u32 = row.generic
+    if generic == null {
+        return row.own_name()
+    }
+    return "${types.row(generic).own_name()}<${types.args_text(row.args)}>"
+}
+
+// TypeStore keeps qualified names. Inside the declaring module the same
+// prefix is absent, including within an argument, an optional or a result.
+pub fn (row: TypeRow).line_spelling(text: String) String {
+    let prefix: String = row.name.trim_suffix(row.own_name())
+    if prefix.len() == 0 || row.src.in_std() || !text.contains(prefix) {
+        return text.clone()
+    }
+    var out = ""
+    var start: usize = 0
+    for start < text.len() {
+        let pos: ?usize = text[start..].index_of(prefix)
+        if pos == null {
+            break
+        }
+        let at: usize = start + pos
+        let end: usize = at + prefix.len()
+        out->append(text[start..<at])
+        if at > 0 && !" ,<[(?!]".contains(text[(at - 1)..<at]) {
+            out->append(prefix)
+        }
+        start = end
+    }
+    out->append(text[start..])
+    return out
+}
+
+pub fn (types: TypeStore).line_name(on: Target, row: TypeRow) String {
+    match on {
+        Target.Std => return STD_TAG_NAMES[usize(on.tag)].clone()
+        Target.Iface => return row.line_spelling(types.row(on.index).name)
+    }
+}
+
+pub fn (types: TypeStore).implies(a: Target, b: Target) bool {
+    match a {
+        Target.Std => return a == b
+        Target.Iface => {
+            match b {
+                Target.Std => return false
+                Target.Iface => return types.reaches(a.index, b.index)
+            }
+        }
+    }
+}
+
+pub fn (types: TypeStore).given_by(p: checked::Type, bound: Target) bool {
+    let param: TypeRow = types.row(generic_parameter_index(p))
+    match bound {
+        Target.Std => return (param.std_ifaces & std_bit(bound.tag)) != 0
+        Target.Iface => {
+            for c in param.constraints {
+                if types.reaches(c, bound.index) {
+                    return true
+                }
+            }
+            return false
+        }
+    }
+}
+
+pub fn (row: TypeRow).said_text(types: TypeStore, on: Target) String {
+    var text = ""
+    var last: ?u32 = null
+    for c in row.conditions {
+        if c.on != on {
+            continue
+        }
+        if last != c.parameter {
+            if last != null {
+                text->append(" && ")
+            }
+            let arg: checked::Type = row.args[usize(c.parameter)]
+            text->append("${types.type_name(arg)}:")
+        } else {
+            text->append(" &")
+        }
+        text->append(" ${types.line_name(c.bound, row)}")
+        last = c.parameter
+    }
+    return text
+}
+
+pub fn (p: Path).written_in(src: diag::Source) bool {
+    let end: usize = usize(p.start) + p.text.len()
+    return end <= src.text.len() && src.text[usize(p.start)..<end] == p.text
+}
+
+pub fn (row: TypeRow).condition_removal(src: diag::Source, c: Condition) ?diag::Piece {
+    let part: WrittenCondition = row.written_conditions[usize(c.part.id)]
+    let bounds: []Path = part.param.constraints
+    var at: ?usize = null
+    for j, b in bounds {
+        if !b.written_in(src) {
+            return null
+        }
+        if b.start == c.at {
+            at = j
+        }
+    }
+    if at == null {
+        return null
+    }
+    if bounds.len() > 1 {
+        if at > 0 {
+            let prev: Path = bounds[at - 1]
+            return diag::Piece{
+                start: prev.start + u32(prev.text.len()),
+                end: c.at + u32(bounds[at].text.len()),
+                text: "",
+                ..
+            }
+        }
+        return diag::Piece{ start: bounds[0].start, end: bounds[1].start, text: "", .. }
+    }
+    for x in row.conditions {
+        let other: WrittenCondition = row.written_conditions[usize(x.part.id)]
+        if other.on == part.on && x.part != c.part {
+            if other.start < part.start {
+                break
+            }
+            return diag::Piece{
+                start: part.param.name.start,
+                end: other.param.name.start,
+                text: "",
+                ..
+            }
+        }
+    }
+    return diag::Piece{ start: part.after, end: part.end, text: "", .. }
+}
+
+pub fn (row: TypeRow).target_path(on: Target) ?Path {
+    match on {
+        Target.Iface => {
+            for j, k in row.implemented {
+                if k == on.index {
+                    return row.implements_at[j].clone()
+                }
+            }
+            return null
+        }
+        Target.Std => {
+            return Path{
+                start: row.std_at[usize(on.tag)],
+                text: STD_TAG_NAMES[usize(on.tag)].clone(),
+                segments: 2,
+            }
+        }
+    }
+}
+
+pub fn (types: TypeStore).needs_include(needs: []LineNeed, parameter: u32, bound: Target) bool {
+    for n in needs {
+        if n.parameter == parameter && types.implies(n.bound, bound) {
+            return true
+        }
+    }
+    return false
+}
+
+pub fn (types: TypeStore).field_requirements(
+    t: checked::Type,
+    params: []checked::Type,
+    bound: Target,
+    owner: u32,
+    by: String,
+    out: mut List<LineNeed>,
+    seen: mut Set<u32>,
+) {
+    if t == checked::ERR {
+        return
+    }
+    let b: checked::Type = t.base()
+    if b.is_union() {
+        types.field_requirements(b.union_value(), params, bound, owner, by, mut out, mut seen)
+        types.field_requirements(b.union_error(), params, bound, owner, by, mut out, mut seen)
+        return
+    }
+    let i: ?u32 = b.named_index()
+    if i == null {
+        return
+    }
+    let info: TypeRow = types.row(i)
+    if info.param {
+        for k, p in params {
+            if p == b {
+                for n in out {
+                    if n.parameter == u32(k) && n.bound == bound {
+                        return
+                    }
+                }
+                out->push(LineNeed{ parameter: u32(k), bound: bound, by: by.clone(), field: true })
+                return
+            }
+        }
+        return
+    }
+    if info.iface != null || info.pointer {
+        return
+    }
+    if info.array != null && info.generic != i {
+        types.field_requirements(info.args[0], params, bound, owner, by, mut out, mut seen)
+        return
+    }
+    let decl: u32 = info.decl(i)
+    let d: TypeRow = types.row(decl)
+    if bound == Target.Std{ tag: CLONE_TAG } {
+        if seen.contains(i) {
+            return
+        }
+        seen->add(i)
+        if !info.drops {
+            if info.func != null || d.name == SLICE_DECL || types.handle(i) || types.c_owner(i) {
+                return
+            }
+            for k in 0..<types.lists(i) {
+                for f in types.list(i, k) {
+                    types.field_requirements(f.type, params, bound, owner, by, mut out, mut seen)
+                }
+            }
+            return
+        }
+    } else if decl == owner && same_types(info.args, params) {
+        return
+    }
+    var on: ?Target = null
+    match bound {
+        Target.Std => {
+            if (d.std_ifaces & std_bit(bound.tag)) != 0 {
+                on = bound
+            }
+        }
+        Target.Iface => {
+            for k in d.implemented {
+                if types.reaches(k, bound.index) {
+                    on = Target.Iface{ index: k }
+                    break
+                }
+            }
+        }
+    }
+    for c in d.conditions {
+        if c.on == on && usize(c.parameter) < info.args.len() {
+            types.field_requirements(
+                info.args[usize(c.parameter)],
+                params,
+                c.bound,
+                owner,
+                by,
+                mut out,
+                mut seen,
+            )
+        }
+    }
+}
+
+pub fn (types: TypeStore).field_needs(owner: u32, tag: u8) List<LineNeed> {
+    let row: TypeRow = types.row(owner)
+    var out = List<LineNeed>.new()
+    if row.generic != null {
+        for k in 0..<types.lists(owner) {
+            for f in types.list(owner, k) {
+                var seen = Set<u32>.new()
+                let by: String = "`${types.list_name(owner, k)}.${f.name}`, ${diag::an(row.line_spelling(types.type_name(f.type)))}"
+                types.field_requirements(
+                    f.type,
+                    row.args,
+                    Target.Std{ tag: tag },
+                    owner,
+                    by,
+                    mut out,
+                    mut seen,
+                )
+            }
+        }
+    }
+    return out
+}
+
+pub fn (types: TypeStore).needed_if(owner: u32, tag: u8) String {
+    let row: TypeRow = types.row(owner)
+    if (
+        row.generic == null
+        || !((tag == EQ_TAG && !row.own_eq) || (tag == HASH_TAG && !row.own_hash))
+    ) {
+        return ""
+    }
+    let needs: List<LineNeed> = types.field_needs(owner, tag)
+    var text = ""
+    for j, p in row.args {
+        var first = true
+        for n in needs {
+            if n.parameter != u32(j) || types.given_by(p, n.bound) {
+                continue
+            }
+            if first {
+                if text.len() == 0 {
+                    text->append(" if ")
+                } else {
+                    text->append(" && ")
+                }
+                text->append("${types.type_name(p)}:")
+                first = false
+            } else {
+                text->append(" &")
+            }
+            text->append(" ${types.line_name(n.bound, row)}")
+        }
+    }
+    return text
+}
+
+pub fn (row: TypeRow).said_if(types: TypeStore, on: Target) String {
+    let text: String = row.said_text(types, on)
+    if text.len() == 0 {
+        return ""
+    }
+    return " if ${text}"
+}
+
+pub fn (types: TypeStore).implements_line(owner: u32, add: String) String {
+    let row: TypeRow = types.row(owner)
+    var bits: u8 = row.std_ifaces
+    var error_type: bool = row.is_error
+    var others = ""
+    for text in add.split(", ") {
+        if text == "std::Error" {
+            error_type = true
+            continue
+        }
+        var known = false
+        for n, name in STD_TAG_NAMES {
+            if text == name {
+                bits |= std_bit(u8(n))
+                known = true
+                break
+            }
+        }
+        if !known {
+            others->append(", ${text}")
+        }
+    }
+    var list = ""
+    if error_type {
+        list->append(", std::Error")
+    }
+    if row.drops {
+        list->append(", std::Cleanup")
+    }
+    for j, k in row.implemented {
+        let on = Target.Iface{ index: k }
+        list->append(", ${row.implements_at[j].text}${row.said_if(types, on)}")
+    }
+    for j, name in STD_TAG_NAMES {
+        let bit: u8 = std_bit(u8(j))
+        if (bits & bit) == 0 {
+            continue
+        }
+        list->append(", ${name}")
+        if (row.std_ifaces & bit) != 0 {
+            list->append(row.said_if(types, Target.Std{ tag: u8(j) }))
+        } else {
+            list->append(types.needed_if(owner, u8(j)))
+        }
+    }
+    list->append(others)
+    var header = ""
+    if row.public {
+        header->append("pub ")
+    }
+    if !types.row(owner).is_enum() {
+        header->append("struct")
+    } else {
+        header->append("enum")
+    }
+    return "${header} ${row.line_type(types)} implements ${list[2..]} {"
+}
+
+pub fn (row: TypeRow).std_fn_header(types: TypeStore, tag: u8) String {
+    let t: String = row.line_type(types)
+    match tag {
+        HASH_TAG => return "fn (a: ${t}).hash() u64"
+        3 => return "fn (x: ${t}).format(out: mut String)"
+        EQ_TAG => return "fn (a: ${t}) == (b: ${t}) bool"
+        _ => return "fn (a: ${t}) < (b: ${t}) bool"
+    }
+}
+
+pub fn (types: TypeStore).hash_how(i: u32) String {
+    let fields: []Field = types.fields(i)
+    let what: String = "equal for the values its `==` finds equal, so from the fields it compares and no others"
+    if types.row(i).is_enum() {
+        return "${what}, as a `match` that returns another number's `.hash()` in each arm"
+    }
+    if fields.len() == 1 {
+        return "${what}, as `a.${fields[0].name}.hash()`"
+    }
+    if fields.len() > 1 {
+        return "${what}, as `a.${fields[0].name}.hash() / 2 + a.${fields[1].name}.hash() / 2` where it compares those two: halved, since a sum of two hashes may overflow, which panics"
+    }
+    return what
+}
+
+// A failed condition points at the argument that blocked the comparison,
+// not necessarily the type of the field itself.
+pub struct ComparisonLack {
+    pub blocker: ?checked::Type = null,
+    pub refusal: ?String = null,
+}
+
+pub fn (types: TypeStore).comparison_condition(
+    i: u32,
+    tag: u8,
+    met: []checked::Type,
+) ComparisonLack {
+    let row: TypeRow = types.row(i)
+    let decl: TypeRow = types.row(row.decl(i))
+    let on = Target.Std{ tag: tag }
+    for c in decl.conditions {
+        if c.on != on || usize(c.parameter) >= row.args.len() {
+            continue
+        }
+        let arg: checked::Type = row.args[usize(c.parameter)]
+        let bound: Target = c.bound
+        let lack: ComparisonLack
+        match bound {
+            Target.Iface => {
+                let has: Has = types.satisfies_but(arg, bound.index, met)
+                if has == Has.Unknown {
+                    return ComparisonLack{ refusal: "types:satisfiesBut", .. }
+                }
+                if has == Has.No {
+                    return ComparisonLack{ blocker: arg, .. }
+                }
+                continue
+            }
+            Target.Std => {
+                if bound.tag == EQ_TAG {
+                    lack = types.unequal_but(arg, met)
+                } else if bound.tag == HASH_TAG {
+                    if tag == HASH_TAG && !decl.own_hash {
+                        lack = types.unhashed_field(arg, met)
+                    } else {
+                        lack = types.unhashed_but(arg, met)
+                    }
+                } else {
+                    if met.contains(arg) {
+                        continue
+                    }
+                    let has: Has = types.meets(arg, bound)
+                    if has == Has.Unknown {
+                        return ComparisonLack{ refusal: "types:lacking", .. }
+                    }
+                    if has == Has.No {
+                        if bound.tag == CLONE_TAG {
+                            return ComparisonLack{ refusal: "types:cloneBlocker", .. }
+                        }
+                        return ComparisonLack{ blocker: arg, .. }
+                    }
+                    continue
+                }
+            }
+        }
+        if lack.blocker != null || lack.refusal != null {
+            return lack
+        }
+    }
+    return ComparisonLack{ .. }
+}
+
+pub fn (types: TypeStore).unequal_but(t: checked::Type, met: []checked::Type) ComparisonLack {
+    let ok = ComparisonLack{ .. }
+    if t == checked::ERR {
+        return ok
+    }
+    let b: checked::Type = t.base()
+    let missing = ComparisonLack{ blocker: b, .. }
+    if b.is_lanes() {
+        return missing
+    }
+    if b.is_union() {
+        let value: ComparisonLack = types.unequal_but(b.union_value(), met)
+        if value.blocker != null || value.refusal != null {
+            return value
+        }
+        return types.unequal_but(b.union_error(), met)
+    }
+    let i: ?u32 = b.named_index()
+    if i == null {
+        return ok
+    }
+    let info: TypeRow = types.row(i)
+    if info.param {
+        if (info.std_ifaces & EQUALITY_IFACE) != 0 || met.contains(b) {
+            return ok
+        }
+        return missing
+    }
+    if info.iface != null {
+        return missing
+    }
+    if info.pointer {
+        if info.generic != i && types.c_function(b) != null {
+            return missing
+        }
+        return ok
+    }
+    if info.array != null && info.generic != i {
+        return types.unequal_but(info.args[0], met)
+    }
+    if (types.row(info.decl(i)).std_ifaces & EQUALITY_IFACE) == 0 {
+        return missing
+    }
+    return types.comparison_condition(i, EQ_TAG, met)
+}
+
+pub fn (types: TypeStore).unhashed_field(t: checked::Type, met: []checked::Type) ComparisonLack {
+    if t == checked::ERR {
+        return ComparisonLack{ .. }
+    }
+    if t.is_optional() {
+        return types.unhashed_field(t.item(), met)
+    }
+    return types.unhashed_but(t, met)
+}
+
+pub fn (types: TypeStore).unhashed_but(t: checked::Type, met: []checked::Type) ComparisonLack {
+    if t == checked::ERR || t.is_int() || t == checked::BOOL || t == checked::STRING {
+        return ComparisonLack{ .. }
+    }
+    let missing = ComparisonLack{ blocker: t, .. }
+    let i: ?u32 = t.named_index()
+    if i == null {
+        return missing
+    }
+    let info: TypeRow = types.row(i)
+    if info.param {
+        if (info.std_ifaces & HASH_BOUND) != 0 || met.contains(t) {
+            return ComparisonLack{ .. }
+        }
+        return missing
+    }
+    if info.iface != null {
+        return missing
+    }
+    if info.array != null && info.generic != i {
+        return types.unhashed_but(info.args[0], met)
+    }
+    if (types.row(info.decl(i)).std_ifaces & HASH_BOUND) == 0 {
+        return missing
+    }
+    return types.comparison_condition(i, HASH_TAG, met)
+}
+
+pub fn (r: TypeRow).editable(units: []Unit) bool {
+    let file: ?u32 = r.src.declaration_unit()
+    return file != null && !units[usize(file)].src.in_std && !units[usize(file)].src.in_dependency()
+}
+
+pub fn (types: TypeStore).field_equality_fix(
+    units: []Unit,
+    t: checked::Type,
+    reader: TypeRow,
+) String {
+    if t.is_lanes() {
+        return "${diag::an(types.type_name(t))}'s `==` gives a mask, one `bool` per lane: two are equal where `(a == b).all()`"
+    }
+    let i: ?u32 = t.named_index()
+    if i == null {
+        return "`==` works on the numbers, `bool`, `String`, and each struct or enum that names `std::Equality`: pass one of those"
+    }
+    let info: TypeRow = types.row(i)
+    let name: String = reader.line_spelling(info.name)
+    if info.func != null {
+        return "`${name}` is a function type, which has no `==`: to tell functions apart, hold an enum with a variant for each, and `match` on it"
+    }
+    if info.c_record != null {
+        if types.fields(i).len() > 0 {
+            let field: String = types.fields(i)[0].name
+            return "a C struct has no `==`, its padding being whatever C left there: compare the fields that decide, as `a.${field} == b.${field}`"
+        }
+        return "a C struct has no `==`, its padding being whatever C left there: compare what decides"
+    }
+    let d: u32 = info.decl(i)
+    let decl: TypeRow = types.row(d)
+    if info.iface != null {
+        return "`${name}` is an interface, whose value has only its functions: compare what one of them gives"
+    }
+    let variants: ?List<Variant> = types.variants(d)
+    if decl.src.in_std() && variants != null && variants.len() > 0 {
+        return "`${name}` has no `==`: tell its variants apart with `match`, an arm for each, as `match x { ${name}.${variants[0].name.text} => … }`"
+    }
+    if !decl.editable(units) {
+        return "`${name}` has no `==`: compare what its functions give"
+    }
+    var how = "the fields"
+    if variants != null {
+        how = "the variants"
+        for v in variants {
+            if v.fields.len() > 0 {
+                how = "the variants and their fields"
+                break
+            }
+        }
+    }
+    let target: String = reader.line_spelling(decl.name)
+    let line: String = types.implements_line(d, "std::Equality")
+    return "add `std::Equality` to `${target}`'s line: `${line}`; the compiler then writes its `==`, which compares ${how}"
+}
+
+pub fn (types: TypeStore).field_hash_fix(units: []Unit, t: checked::Type, reader: TypeRow) String {
+    let pass: String = "`std::Hash` is implemented by the integers, `bool`, `String`, each struct or enum that names it, and arrays of these"
+    if t.is_float() {
+        return "${pass}; not by a float, which isn't equal to itself when it is NaN: pass one of those, as an integer that counts what the float measures"
+    }
+    if t.is_lanes() {
+        return "${diag::an(types.type_name(t))} is no key: its `==` gives a mask, one `bool` per lane; key on what decides, a number of its lanes, or a struct of the package's whose fields hold them"
+    }
+    if t.is_optional() {
+        return "an optional has no hash of its own, but a field of one hashes its item: hold it in a struct that names `std::Hash`, as `struct Slot implements std::Equality, std::Hash { value: ${types.type_name(t)} }`"
+    }
+    let i: ?u32 = t.named_index()
+    if i == null {
+        return "${pass}: pass one of those"
+    }
+    let info: TypeRow = types.row(i)
+    if info.c_record != null {
+        if types.fields(i).len() > 0 {
+            return "a C struct has no hash, its padding being whatever C left there: key on the fields that decide, as `${types.fields(i)[0].name}`, or on a struct of the package's that holds them"
+        }
+        return "a C struct has no hash, its padding being whatever C left there: key on what decides"
+    }
+    let d: u32 = info.decl(i)
+    let decl: TypeRow = types.row(d)
+    if decl.src.in_std() && decl.name == "List" && info.generic != i {
+        let item: checked::Type = info.args[0]
+        var fix: String = "a `List` has no hash: hold the items in an array, `[N]${reader.line_spelling(types.type_name(item))}`, when every value has the same count, N"
+        if item == checked::TYPE_U8 {
+            fix->append("; or in a `String` when they are text")
+        }
+        return fix
+    }
+    if !decl.editable(units) || info.iface != null || info.func != null {
+        return "${pass}: pass one of those"
+    }
+    let name: String = reader.line_spelling(decl.name)
+    if decl.own_eq {
+        let line: String = types.implements_line(d, "std::Hash")
+        return "give `${name}` a hash: `${line}`, and, since it writes its own `==`, `${decl.std_fn_header(types, HASH_TAG)} { … }`, ${types.hash_how(d)}"
+    }
+    let add: String
+    let what: String
+    if (decl.std_ifaces & EQUALITY_IFACE) != 0 {
+        add = "std::Hash"
+        what = "hash"
+    } else {
+        add = "std::Equality, std::Hash"
+        what = "==` and `hash"
+    }
+    return "add `${add}` to `${name}`'s line: `${types.implements_line(d, add)}`; the compiler then writes its `${what}` from the fields"
+}
+
+pub fn (types: TypeStore).field_comparison_lack(
+    reader: TypeRow,
+    t: checked::Type,
+    what: String,
+) String {
+    let i: ?u32 = t.base().named_index()
+    if i != null && types.row(i).array != null && types.row(i).is_instance(i) {
+        return "whose items are `${reader.line_spelling(types.type_name(types.row(i).args[0]))}`s, which have no ${what}"
+    }
+    return "which has no ${what}"
+}
+
+// The interface the file declares at `name_start`.
+pub fn declared_iface(file: ast::File, name_start: u32) ?ast::Interface in file {
+    for d in file.decls {
+        match d {
+            ast::Decl.Interface => {
+                if d.value.name.start == name_start {
+                    return d.value
+                }
+            }
+            _ => {}
+        }
+    }
+    return null
+}
+
+// Conformance checks table slots first, then associated requirements.
+pub fn requirements(sigs: []PublishedSignature, k: u32) List<u32> {
+    var out: List<u32> = slots_of(sigs, k)
+    for i, g in sigs {
+        if g.owner == k && g.kind == SignatureKind.Required {
+            out->push(u32(i))
+        }
+    }
+    return out
+}
+
+// The function the file declares at `name_start`.
+fn declared_fn(file: ast::File, name_start: u32) ?ast::Fn in file {
+    for d in file.decls {
+        match d {
+            ast::Decl.Func => {
+                if d.value.name.start == name_start {
+                    return d.value
+                }
+            }
+            ast::Decl.Interface => {
+                for f in d.value.fns {
+                    if f.name.start == name_start {
+                        return f
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    return null
+}
+
+// The functions of interface `k`'s table a value calls, by signature
+// position, in table order.
+pub fn slots_of(sigs: []PublishedSignature, k: u32) List<u32> {
+    var out = List<u32>.new()
+    for i, g in sigs {
+        if g.owner == k && g.kind == SignatureKind.Dispatch {
+            out->push(u32(i))
+        }
+    }
+    return out
+}
+
+// The function of type `s` named `short`, declared on it or on its value.
+pub fn method(sigs: []PublishedSignature, s: u32, short: String) ?u32 {
+    for i, g in sigs {
+        if g.owner == s && g.kind == SignatureKind.Declared && g.short == short {
+            return u32(i)
+        }
+    }
+    return null
+}
+
+// A header as a fix writes it, from its parts' texts.
+pub struct HeaderText {
+    pub value: ?String = null,
+    pub owner: String,
+    pub arrow: bool = false,
+    pub name: String,
+    pub params: List<String> = List<String>.new(),
+    pub ret: ?String = null,
+    pub view: ?String = null,
+}
+
+fn (h: HeaderText).requirement_header() String {
+    let value: ?String = h.value
+    let start: String
+    if value == null {
+        start = "fn ${h.owner}."
+    } else if h.arrow {
+        start = "fn (${value})->"
+    } else {
+        start = "fn (${value})."
+    }
+    var out: String = "${start}${h.name}("
+    for k, p in h.params {
+        if k > 0 {
+            out->append(", ")
+        }
+        out->append(p)
+    }
+    out->append(")")
+    let r: ?String = h.ret
+    if r != null {
+        out->append(" ${r}")
+        let v: ?String = h.view
+        if v != null {
+            out->append(" in ${v}")
+        }
+    }
+    return out
+}
+
+// The name a fix gives a value of the type `type_name`: its first letter,
+// lowercase.
+pub fn value_name(type_name: String) String {
+    if type_name.len() == 0 {
+        return "x"
+    }
+    let first: u8 = type_name[0]
+    if first >= 'a' && first <= 'z' {
+        return String.over([first]).clone()
+    }
+    if first >= 'A' && first <= 'Z' {
+        return String.over([first + 32]).clone()
+    }
+    return "x"
+}
+
+// `name: mut T`, with the mode its declaration writes.
+pub fn param_text(p: ast::Param, name: String, type_text: String) String {
+    let mode: String
+    let m: ?ast::Mode = p.mode
+    if m == null {
+        mode = ""
+    } else if m.kind == ast::ModeKind.Mut {
+        mode = "mut "
+    } else {
+        mode = "own "
+    }
+    return "${name}: ${mode}${type_text}"
+}
+
+// The interfaces of `std` in the order they are checked.
+pub const FORMAT_TAG: u8 = 3
+
+pub const THREAD_TAG: u8 = 4
+
+pub const STD_ORDER: [6]u8 = [0, 1, 2, 3, 4, 5]
+
+pub struct CheckedInterfaces {
+    pub members: Map<u32, List<InterfaceMember>> = Map<u32, List<InterfaceMember>>.new(),
+    pub wires: List<Wire> = List<Wire>.new(),
+    pub gap: ?CheckGap = null,
+    pub fixed_by: Map<u32, String> = Map<u32, String>.new(),
+    // The body-less slots of the package's interfaces, in slot order.
+    pub slots: List<InterfaceSlot> = List<InterfaceSlot>.new(),
+}
+
+// A slot of an interface's table, or a function it requires of the type
+// itself, with the declaration its signature is from: `unit` and
+// `name_start`, or null for the `format` of `std::Format`.
+pub struct InterfaceSlot {
+    pub callee: Callee,
+    pub unit: ?u32,
+    pub name_start: u32,
+    pub wire_owner: ?checked::Type = null,
+}
+
+pub struct InterfaceMember {
+    pub ret_at: ?u32 = null,
+    pub reader_read: bool = false,
+    pub slot: u32 = 0,
+    pub decl: ast::Fn,
+    pub sig: PublishedSignature,
+    // The unit that declares it: an inherited member's is its interface's.
+    pub unit: u32,
+}
+
+// The frozen interface carries the written headers in dispatch and static
+// order. Their names refer to spellings owned by this one source.
+pub struct InstalledMember {
+    pub callee: Callee,
+    pub start: u32,
+    pub header: ast::FnHeader,
+}
+
+pub struct InstalledMembers {
+    pub src: diag::Source,
+    pub slots: List<InstalledMember> = List<InstalledMember>.new(),
+}
+
+pub struct InterfaceMarks {
+    pub must_use: Set<u32> = Set<u32>.new(),
+    pub reader_read: Set<u32> = Set<u32>.new(),
+}
+
+pub fn (types: mut TypeStore)->bind_self(t: ?checked::Type, to: checked::Type) ?checked::Type {
+    if t == null {
+        return null
+    }
+    // Only Self and Self!E can name Self. Read its row from the result:
+    // the installed prefix's Self need not be a local type.
+    let result: checked::Type = types->demand_type(t)
+    var value: checked::Type = result.base()
+    if value.is_union() {
+        value = value.union_value()
+    }
+    let i: ?u32 = value.named_index()
+    if i != null && types.row(i).param && types.row(i).name == "Self" {
+        return types->subst(result, [value], [to])
+    }
+    return t
+}
+
+pub fn (member: InterfaceMember).dispatch(
+    slot: u32,
+    owner: u32,
+    public: bool,
+    file: u32,
+    src: diag::Source,
+) Callee {
+    let m: PublishedSignature = member.sig
+    let kind: SignatureKind
+    let header: ?String
+    if m.on_value {
+        kind = SignatureKind.Dispatch
+        header = null
+    } else {
+        kind = SignatureKind.Required
+        header = ast::FnHeader.of(member.decl, src).render(src)
+    }
+    return Callee{
+        slot: slot,
+        types: SignatureTypes{ params: m.params.clone(), ret: m.ret, ret_at: member.ret_at },
+        short: m.short.clone(),
+        owner: owner,
+        on_value: m.on_value,
+        iterator_: m.iterator_,
+        view: m.view,
+        place: checked::RESULT_PLACES[usize(m.place)],
+        must_use: member.reader_read,
+        reader_read: member.reader_read,
+        kind: kind,
+        required_header: own header,
+        access: MemberAccess{
+            src: SourceRef.File{ index: file },
+            public: public,
+            in_test_file: is_test_file(src.name),
+        },
+        ..
+    }
+}
+
+pub fn (types: mut TypeStore)->near_std_ifaces(text: String) ?String {
+    var near = Nearest{ name: last_name(text).clone(), .. }
+    for s in STD_TAG_NAMES {
+        near->add(last_name(s), s)
+    }
+    for s in NUMERIC_NAMES {
+        near->add(last_name(s), s)
+    }
+    types->demand_all()
+    for i in 0..<types.len() {
+        if !types.holds(i) {
+            continue
+        }
+        let t: TypeRow = types.row(i)
+        if (
+            t.iface != null
+            && t.public
+            && t.src.in_std()
+            && t.name.starts_with("std::")
+            && !t.name[5..].contains("::")
+            && capability_source(t.name) == null
+        ) {
+            near->add(last_name(t.name), t.name)
+        }
+    }
+    return near.fix()
+}
+
+pub fn (t: Target).conditional() bool {
+    match t {
+        Target.Iface => return true
+        Target.Std => return t.tag != 3 && t.tag != 4
+    }
+}
+
+pub fn (types: TypeStore).attachable_auto(
+    i: u32,
+    src: diag::Source,
+    units: []Unit,
+    params: []checked::Type,
+) bool {
+    let row: TypeRow = types.row(i)
+    if (
+        row.param
+        || row.iface != null
+        || row.func != null
+        || row.c_record != null
+        || row.array != null
+        || row.pointer
+    ) {
+        return false
+    }
+    let from: SourceRef = row.src
+    match from {
+        SourceRef.File => {
+            return same_module(units[usize(from.index)].src, src) && same_type_set(row.args, params)
+        }
+        _ => return false
+    }
+}
+
+fn same_type_set(a: []checked::Type, b: []checked::Type) bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for k, t in a {
+        if !b.contains(t) || a[..<k].contains(t) {
+            return false
+        }
+    }
+    return true
+}
+
+// The interfaces of `std` a line names by a bit, in tag order.
+pub const STD_TAG_NAMES: [6]String = [
+    "std::Equality",
+    "std::Order",
+    "std::Hash",
+    "std::Format",
+    "std::AnyThread",
+    "std::Clone",
+]
+
+// The bit of `std::AnyThread` among a row's interfaces of `std`.
+pub const ANY_THREAD: u8 = 16
+
+// The Clone bit of the std-interface tags carried by a declaration row.
+pub const CLONE_BOUND: u8 = 1 << 5

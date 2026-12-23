@@ -1,9 +1,9 @@
-import kova_compiler::host
 import kova_compiler::ast
 import kova_compiler::checked
 import kova_compiler::diag
+import kova_compiler::tables
 
-fn (s: mut Walk)->marked_call(f: Callee, a: ast::Arena, e: ast::ExprRef) {
+fn (s: mut Walk)->marked_call(f: tables::Callee, a: ast::Arena, e: ast::ExprRef) {
     let read: ?u32 = s.base_expr
     if read != null {
         // Only a field read of the call itself drops the rest of its value.
@@ -59,7 +59,7 @@ fn (s: mut Walk)->marked_call(f: Callee, a: ast::Arena, e: ast::ExprRef) {
     s.marked_drop = f.slot
 }
 
-fn (s: mut Walk)->callee_rules(f: Callee, a: ast::Arena, e: ast::ExprRef) {
+fn (s: mut Walk)->callee_rules(f: tables::Callee, a: ast::Arena, e: ast::ExprRef) {
     if s.comparing && f.short == "hmac" && f.access.src.in_std() {
         if f.owner == null || !f.on_value || s.tagged != null {
             s->stop(329)
@@ -154,7 +154,7 @@ fn (s: mut Walk)->finish_generics(
     src: diag::Source,
     a: ast::Arena,
     e: ?ast::ExprRef,
-    f: Callee,
+    f: tables::Callee,
     bindings: WalkBindings,
     result: checked::Type,
 ) checked::Run<checked::Type> {
@@ -190,7 +190,7 @@ fn (s: mut Walk)->finish_generics(
             if (
                 !bindings.value
                 && f.type_params.len() == 1
-                && b.types.row(id).std_ifaces == std_bit(CLONE_TAG)
+                && b.types.row(id).std_ifaces == tables::std_bit(tables::CLONE_TAG)
             ) {
                 s->clone_call_error(b, src, a, f, b.types.row(id), bindings.args[i])
             } else if !bindings.value && !f.on_value && i == 0 && i < bindings.inherited {
@@ -221,7 +221,7 @@ fn (s: mut Walk)->finish_generics(
     if s.child {
         s.forwarded_types = args
     }
-    if f.kind == SignatureKind.Declared {
+    if f.kind == tables::SignatureKind.Declared {
         let use = RulesGenericUse{
             callee: f.slot,
             args: args,
@@ -249,168 +249,12 @@ fn (s: mut Walk)->confirm_use(use: RulesGenericUse) bool {
     return true
 }
 
-fn (types: TypeStore).meets_param_bound(src: diag::Source, p: TypeRow, t: checked::Type) bool {
-    if (
-        !p.param
-        || p.constraint_error
-        || t == checked::ERR
-        || t == checked::VOID
-        || t.base().is_union()
-    ) {
-        return false
-    }
-    var numeric: u8 = 0
-    var lanes: ?u8 = null
-    var is_error = false
-    let id: ?u32 = t.base().named_index()
-    if id != null {
-        if !types.holds(id) {
-            return false
-        }
-        let row: TypeRow = types.row(id)
-        if row.c_record != null {
-            let record: ?ForeignLayout = types.record_layout(t.base())
-            if record == null || record.unbuilt != null {
-                return false
-            }
-        }
-        // Scalar fields of an exported record carry no hidden pointer
-        // or ownership restriction. Keep other C layouts out of inference.
-        if row.exported {
-            for field in types.fields(id) {
-                if !field.type.is_number() && field.type != checked::BOOL {
-                    return false
-                }
-            }
-        }
-        if (
-            types.written_capability(t, src) != null
-            || types.iface_in(t) != null
-            || types.slice_in(t) != null
-        ) {
-            return false
-        }
-        if !t.is_optional() {
-            numeric = row.numeric
-            lanes = row.lanes
-            is_error = row.is_error
-        }
-    }
-    if (p.is_error && !is_error) || (p.numeric != 0 && !numeric_meets(p.numeric, t, numeric)) {
-        return false
-    }
-    if p.lanes != null && !lanes_admit(p.lanes, t, lanes) {
-        return false
-    }
-    for target in p.constraints {
-        if !types.holds(target) {
-            return false
-        }
-        // Builtin implementations and conditions on their arguments also
-        // need the line index, not just the nominal declaration.
-        if types.satisfies(t, target) != Has.Yes && !types.wire_proof(t, target) {
-            return false
-        }
-    }
-    for tag in STD_ORDER {
-        if (p.std_ifaces & std_bit(tag)) == 0 {
-            continue
-        }
-        if tag == THREAD_TAG {
-            if types.task_thread_bound(t) != null {
-                return false
-            }
-        } else if types.meets(t, Target.Std{ tag: tag }) != Has.Yes {
-            return false
-        }
-    }
-    return true
-}
-
-fn lanes_admit(want: u8, t: checked::Type, have: ?u8) bool {
-    if have != null {
-        return want == have || want == 0 || (want == 2 && have == 1)
-    }
-    if !t.is_vector() {
-        return false
-    }
-    let lane: checked::Type = t.lane()
-    match want {
-        0 => return true
-        1 => return lane.is_float()
-        2 => return lane.is_float() || lane.is_signed()
-        3 => return lane.is_int()
-        _ => return false
-    }
-}
-
-// A package generic cannot hide a pointer behind a type parameter.
-// Check both written instances and instances revealed by substitution.
-fn (types: TypeStore).type_args_safe(decl: TypeRow, args: []checked::Type) bool {
-    if (
-        decl.src.in_std()
-        || decl.exported
-        || decl.pointer
-        || decl.array != null
-        || decl.func != null
-        || decl.iface != null
-    ) {
-        return true
-    }
-    for arg in args {
-        if arg.base().named_index() != null {
-            var seen = List<u32>.new()
-            // The address of a declared function owns nothing.
-            if types.pointer_within(arg, mut seen, true) {
-                return false
-            }
-        }
-    }
-    return true
-}
-
-// A generic return can reveal a pointer hidden in a type argument, even
-// when the operand itself was a legal pointer-bearing container.
-fn (types: TypeStore).result_type_safe(t: checked::Type, depth: usize) bool {
-    if depth % 16 == 15 && host::stack_low() {
-        return false
-    }
-    let base: checked::Type = t.base()
-    if base.is_union() {
-        return (
-            types.result_type_safe(base.union_value(), depth + 1)
-            && types.result_type_safe(base.union_error(), depth + 1)
-        )
-    }
-    let id: ?u32 = base.named_index()
-    if id == null {
-        return true
-    }
-    if !types.holds(id) {
-        return false
-    }
-    let row: TypeRow = types.row(id)
-    if !row.is_instance(id) || row.generic == null {
-        return true
-    }
-    let decl: TypeRow = types.row(row.generic)
-    if !types.type_args_safe(decl, row.args) {
-        return false
-    }
-    for arg in row.args {
-        if !types.result_type_safe(arg, depth + 1) {
-            return false
-        }
-    }
-    return true
-}
-
 // No operand can contribute another report to a nullary call. For larger
 // calls the missing or excess types can be followed by operand diagnostics.
 fn (s: mut Walk)->type_count_error(
     b: BodyInput,
     src: diag::Source,
-    f: Callee,
+    f: tables::Callee,
     name: String,
     written: ast::TypeArgs,
 ) {

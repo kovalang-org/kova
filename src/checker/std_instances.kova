@@ -9,27 +9,21 @@
 import kova_compiler::checked
 import kova_compiler::image
 import kova_compiler::std_assets
-
-// A template stores the pointer type, not the final image's export signature.
-pub struct PrefixEntry {
-    pub target: checked::FnEntryTarget,
-    pub type: checked::Type,
-    pub symbol: checked::Text,
-}
+import kova_compiler::tables
 
 // Reads an installed std function's checked template into the image's
 // module: its stub row, with the template's body. The checker can't decode
 // the prefix's checked wire form itself (the reader is the seam's), so the
 // command supplies it. Null when the function has no template body.
 pub interface StdTemplates {
-    fn (t: Self).callback_entries(slot: u32) []PrefixEntry in t
+    fn (t: Self).callback_entries(slot: u32) []tables::PrefixEntry in t
     fn (t: Self).expression(offset: u32) ?checked::ExprId
 
     // Only ordinary declarations can stop at a written pack boundary.
     // Pass null when the caller needs the template itself.
     fn (t: mut Self)->load(
         m: mut checked::Module,
-        library: Prefix,
+        library: tables::Prefix,
         slot: u32,
         pack: ?std_assets::Pack,
     ) ?checked::Function
@@ -48,145 +42,6 @@ struct StdLink {
     parent: ?String,
     params: List<checked::Local>,
     function: checked::Function,
-}
-
-// The signature of std template `slot`, as instantiation reads it, in the
-// field order `installed_signature` reads. Null for one outside the copier's
-// reach: an entry point or a misdeclared one. A declared operator's is
-// loaded for the functions of the types it compares (type_functions).
-pub fn (p: Prefix).template_signature(slot: u32) ?PublishedSignature!RowError {
-    let sig: ?PublishedSignature = try p.std_signature(slot)
-    if sig == null || sig.type_params.len() == 0 {
-        return null
-    }
-    return sig
-}
-
-// The signature of std function `slot`, generic or not, as the walk reads
-// it. Null for an entry point or a misdeclared one.
-fn (p: Prefix).std_signature(slot: u32) ?PublishedSignature!RowError {
-    if p.live.len() != 0 {
-        let row: SignatureRow = p.live[0].sigs[usize(slot)]
-        if row.is_main || row.any_shape() {
-            return null
-        }
-        return p.live[0].published[usize(slot)].clone()
-    }
-    return try installed_signature(try p.signature_bytes(slot), false)
-}
-
-fn installed_signature(row: []u8, table: bool) ?PublishedSignature!RowError {
-    var c = In{ form: RefForm.Image, .. }
-    let name: String = try c->text(row)
-    let public: bool = try c->flag(row)
-    try c->flag(row)  // exported
-    let short: String = try c->text(row)
-    if try c->flag(row) && !table {
-        return null
-    }
-    if try c->flag(row) {
-        try c->byte(row)  // operator
-    }
-    let owner: ?u32 = try c->maybe_word(row)
-    try c->maybe_text(row)  // owner text
-    let on_value: bool = try c->flag(row)
-    let misdeclared: bool = try c->flag(row)
-    let shape_error: bool = try c->flag(row)
-    if !table && (misdeclared || shape_error) {
-        return null
-    }
-    try c->source(row)
-    let name_start: u32 = try c->word(row)
-    try c->word(row)  // line
-    try c->flag(row)  // in a test file
-    var params = List<ParamType>.new()
-    for _ in 0..<try c->count(row) {
-        let param: String = try c->text(row)
-        let ty: checked::Type = try c->type(row)
-        let writable: bool = try c->flag(row)
-        let owned: bool = try c->flag(row)
-        let start: u32 = (try c->maybe_word(row)) ?? 0
-        params->push(
-            ParamType{ name: own param, type: ty, writable: writable, owned: owned, start: start },
-        )
-    }
-    let ret: ?checked::Type
-    if try c->flag(row) {
-        ret = try c->type(row)
-    } else {
-        ret = null
-    }
-    try c->maybe_word(row)  // result start
-    let iterates: bool = try c->flag(row)
-    let view: ?u32 = try c->maybe_word(row)
-    try c->flag(row)  // view error
-    let place: u8 = try c->byte(row)
-    try c->flag(row)  // must use
-    if try c->flag(row) {
-        try c->byte(row)  // C call mark
-    }
-    try c->flag(row)  // reader
-    var generic_params = List<checked::Type>.new()
-    for _ in 0..<try c->count(row) {
-        generic_params->push(try c->type(row))
-    }
-    let owner_type_params: u64 = try c->wide(row)
-    for _ in 0..<try c->count(row) {
-        try c->wide(row)  // diagnostic
-        try c->wide(row)  // parameter
-        try c->wide(row)  // argument
-        try c->flag(row)  // has a callback
-        if try c->flag(row) {
-            try c->type(row)  // concrete
-        }
-    }
-    for _ in 0..<try c->count(row) {
-        try c->bytes(row)  // scoped name
-        try c->type(row)
-    }
-    let receiver: ?checked::Type
-    if try c->flag(row) {
-        receiver = try c->type(row)
-    } else {
-        receiver = null
-    }
-    // Local constraint lookup must not see installed owners. Specialization
-    // still needs the full receiver, not its nominal declaration index.
-    var sig = PublishedSignature{
-        name: own name,
-        short: own short,
-        public: public,
-        template_owner: receiver,
-        on_value: on_value,
-        params: own params,
-        ret: ret,
-        view: view,
-        iterator_: iterates,
-        place: place,
-        type_params: own generic_params,
-        in_file: false,
-        ..
-    }
-    if !table {
-        return sig
-    }
-    let kind: ?SignatureKind = SignatureKind.of_tag(try c->byte(row))
-    try c->maybe_text(row)  // fixed by
-    let twin: bool = try c->flag(row)
-    let written: bool = try c->flag(row)
-    let pair: ?u32 = try c->maybe_word(row)
-    if kind == null || c.at != row.len() {
-        return RowError.Malformed
-    }
-    sig.owner = owner
-    sig.kind = kind
-    sig.misdeclared = misdeclared
-    sig.owner_type_params = owner_type_params
-    sig.twin = twin
-    sig.pair = pair
-    sig.written = written
-    sig.name_start = name_start
-    return sig
 }
 
 // A built-in type argument an instance is keyed and copied by: an integer,
@@ -217,7 +72,7 @@ fn (w: WitnessReplay).std_template_calls(run: checked::Range, out: mut List<u32>
 // refuses it, as before.
 fn (image: mut PackageImage)->load_std_templates(
     reach: mut WitnessReplay,
-    library: Prefix,
+    library: tables::Prefix,
     templates: mut StdTemplates,
     checked_walk: WitnessReplay,
 ) {
@@ -241,7 +96,7 @@ fn (image: mut PackageImage)->load_std_templates(
 // aren't loaded yet.
 fn (image: mut PackageImage)->load_templates(
     reach: mut WitnessReplay,
-    library: Prefix,
+    library: tables::Prefix,
     templates: mut StdTemplates,
     calls: own List<u32>,
 ) {
@@ -253,11 +108,11 @@ fn (image: mut PackageImage)->load_templates(
             continue
         }
         reach.tried->add(slot)
-        let read: ?PublishedSignature!RowError = library.template_signature(slot)
+        let read: ?tables::PublishedSignature!tables::RowError = library.template_signature(slot)
         if read.error != null {
             continue
         }
-        let sig: ?PublishedSignature = own read
+        let sig: ?tables::PublishedSignature = own read
         if sig == null {
             continue
         }
@@ -273,7 +128,12 @@ fn (image: mut PackageImage)->load_templates(
             continue
         }
         let signature: usize = image.sigs.len()
-        let saved: !BodyError = reach.defaults->installed(signature, slot, library, templates)
+        let saved: !tables::BodyError = reach.defaults->installed(
+            signature,
+            slot,
+            library,
+            templates,
+        )
         if saved.error != null {
             reach.defaults.failure = saved.error
             return
@@ -290,7 +150,7 @@ fn (image: mut PackageImage)->load_templates(
 }
 
 // The installed rows the walk reads of each loaded template's signature.
-fn (image: PackageImage).demand_template_types(types: mut TypeStore, first: usize) {
+fn (image: PackageImage).demand_template_types(types: mut tables::TypeStore, first: usize) {
     for sig in image.sigs[first..] {
         for p in sig.type_params {
             types->demand_type(p)
@@ -305,20 +165,8 @@ fn (image: PackageImage).demand_template_types(types: mut TypeStore, first: usiz
     }
 }
 
-fn (c: mut In)->template_owner_word(row: []u8) ?u32!RowError {
-    try c->bytes(row)  // name
-    try c->flag(row)  // public
-    try c->flag(row)  // exported
-    try c->bytes(row)  // short name
-    try c->flag(row)  // entry point
-    if try c->flag(row) {
-        try c->byte(row)  // operator
-    }
-    return try c->maybe_word(row)
-}
-
 // Name each instance and its substituted receiver while the type store is alive.
-fn (image: mut PackageImage)->name_instances(types: mut TypeStore, walk: WitnessReplay) {
+fn (image: mut PackageImage)->name_instances(types: mut tables::TypeStore, walk: WitnessReplay) {
     for i, instance in walk.instance_rows() {
         let key: ?String = walk.instance_argument_key(mut types, walk.arguments(instance.type_args))
         image.instance_keys->push(own key)
@@ -341,7 +189,7 @@ fn (image: mut PackageImage)->name_instances(types: mut TypeStore, walk: Witness
 fn (image: PackageImage).std_link(
     slot: u32,
     f: checked::Function,
-    sig: PublishedSignature,
+    sig: tables::PublishedSignature,
 ) StdLink {
     let identity: ?checked::Text = f.identity
     let parent: ?String
@@ -383,13 +231,13 @@ fn (w: WitnessReplay).hash_demands(slots: mut Set<u32>) {
 
 // Before looking up any instances in the pack, spell the imported leaves
 // against their own table. Replay need not own the header or copy its table.
-fn (w: mut WitnessReplay)->note_foreign_types(types: TypeStore, h: ForeignHeader) {
-    for entry in types.records.entries() {
-        let r: ForeignLayout = entry.value
+fn (w: mut WitnessReplay)->note_foreign_types(types: tables::TypeStore, h: tables::ForeignHeader) {
+    for entry in types.published_layouts().entries() {
+        let r: tables::ForeignLayout = entry.value
         if r.callback != null || r.header != h.number {
             continue
         }
-        let header: ?IdentityHeader = types.row(entry.key).identity_header
+        let header: ?tables::IdentityHeader = types.row(entry.key).identity_header
         if header == null || header.table.id != h.number {
             continue
         }
@@ -398,8 +246,8 @@ fn (w: mut WitnessReplay)->note_foreign_types(types: TypeStore, h: ForeignHeader
         if ft != null {
             name = "Q"
         }
-        name->append(identity_part(header.package))
-        name->append(identity_part(header.name))
+        name->append(tables::identity_part(header.package))
+        name->append(tables::identity_part(header.name))
         if ft != null {
             if !h.write_foreign_function(mut name, ft) {
                 h.opaque_callback(mut name, ft)
@@ -413,7 +261,10 @@ fn (w: mut WitnessReplay)->note_foreign_types(types: TypeStore, h: ForeignHeader
 
 // `args` as an instance identity spells them. Null when one has no spelling
 // there: an open type, a parameter, an unbound C type, or `err`.
-fn (w: WitnessReplay).instance_argument_key(types: mut TypeStore, args: []checked::Type) ?String {
+fn (w: WitnessReplay).instance_argument_key(
+    types: mut tables::TypeStore,
+    args: []checked::Type,
+) ?String {
     var key: String = "${args.len()}:"
     for t in args {
         if !w.spell_type(mut types, t, mut key) {
@@ -425,7 +276,11 @@ fn (w: WitnessReplay).instance_argument_key(types: mut TypeStore, args: []checke
 
 // The identity of `t`: a built-in by name, a named type by its declaration's
 // namespace and name, then its arguments.
-fn (w: WitnessReplay).spell_type(types: mut TypeStore, t: checked::Type, out: mut String) bool {
+fn (w: WitnessReplay).spell_type(
+    types: mut tables::TypeStore,
+    t: checked::Type,
+    out: mut String,
+) bool {
     if t.is_optional() {
         out->append("?")
         return w.spell_type(mut types, t.item(), mut out)
@@ -449,12 +304,12 @@ fn (w: WitnessReplay).spell_type(types: mut TypeStore, t: checked::Type, out: mu
     if types->demand_type(t) == checked::ERR {
         return false
     }
-    let row: TypeRow = types.row(i)
+    let row: tables::TypeRow = types.row(i)
     if row.open || row.param {
         return false
     }
     if row.c_record != null {
-        let r: ?ForeignLayout = types.record_layout(t)
+        let r: ?tables::ForeignLayout = types.record_layout(t)
         if r != null && r.callback != null {
             let func: checked::Type = r.callback.func
             out->append("E")
@@ -468,7 +323,7 @@ fn (w: WitnessReplay).spell_type(types: mut TypeStore, t: checked::Type, out: mu
         return true
     }
     let args: List<checked::Type> = row.args.clone()
-    let shape: ?FuncShape = row.func
+    let shape: ?tables::FuncShape = row.func
     if shape != null {
         let ret: String
         if shape.ret {
@@ -502,7 +357,7 @@ fn (w: WitnessReplay).spell_type(types: mut TypeStore, t: checked::Type, out: mu
     if types->demand_type(checked::Type.of_named(decl)) == checked::ERR {
         return false
     }
-    let origin: TypeRow = types.row(decl)
+    let origin: tables::TypeRow = types.row(decl)
     let name: String = origin.declared_name.clone() ?? origin.name.clone()
     let space: ?String = w.type_namespace(types, origin.src)
     if space == null {
@@ -517,32 +372,23 @@ fn (w: WitnessReplay).spell_type(types: mut TypeStore, t: checked::Type, out: mu
     return true
 }
 
-// A parameter's mode as an identity spells it: its tag's name.
-fn (mode: ParamMode).part() String {
-    match mode {
-        ParamMode.Borrow => return "6:borrow"
-        ParamMode.Mut => return "3:mut"
-        ParamMode.Own => return "3:own"
-    }
-}
-
 // The namespace of a declaration's file: `S` and the module for a file of
 // `std`, the package's own (`namespaces`) for one of the package's files.
-fn (w: WitnessReplay).type_namespace(types: TypeStore, src: SourceRef) ?String {
+fn (w: WitnessReplay).type_namespace(types: tables::TypeStore, src: tables::SourceRef) ?String {
     match src {
-        SourceRef.File => {
+        tables::SourceRef.File => {
             if usize(src.index) < w.namespaces.len() {
                 return w.namespaces[usize(src.index)].clone()
             }
         }
-        SourceRef.Std => {
-            let prefix: ?Prefix = types.installed()
+        tables::SourceRef.Std => {
+            let prefix: ?tables::Prefix = types.installed()
             if prefix != null && usize(src.index) < prefix.std_files().len() {
                 let module: String = prefix.std_files().at(usize(src.index)).module.clone()
                 return "S${module.len()}:${module}"
             }
         }
-        SourceRef.Object => {}
+        tables::SourceRef.Object => {}
     }
     return null
 }
@@ -554,8 +400,8 @@ fn (w: WitnessReplay).type_namespace(types: TypeStore, src: SourceRef) ?String {
 // pack's (or the pack has it and no test or `main` reaches it yet).
 fn (w: mut WitnessReplay)->link_std_instance(
     out: mut checked::Bodies,
-    types: mut TypeStore,
-    sigs: []PublishedSignature,
+    types: mut tables::TypeStore,
+    sigs: []tables::PublishedSignature,
     at: usize,
 ) bool {
     let f: WitnessInstance = w.instances[at]
@@ -585,13 +431,13 @@ fn (w: mut WitnessReplay)->link_std_instance(
     if !f.reached {
         return true
     }
-    let sig: PublishedSignature = sigs[f.signature]
+    let sig: tables::PublishedSignature = sigs[f.signature]
     let args: []checked::Type = w.arguments(f.type_args)
     let modes: List<u8> = pack.modes(record).clone()
-    let library: ?Prefix = types.installed()
+    let library: ?tables::Prefix = types.installed()
     var view: ?u32 = null
     if library != null {
-        let read: ?u32!RowError = library.view_formal(link.slot)
+        let read: ?u32!tables::RowError = library.view_formal(link.slot)
         if read.error == null {
             view = read
         }
@@ -701,7 +547,7 @@ pub fn packed_boundary(
 
 // Record the target before collecting the body's Prototype edges. As with
 // local adapters, the type is resolved only when emitting the entry table.
-fn (w: mut WitnessReplay)->note_prefix_entries(m: checked::Module, entries: []PrefixEntry) {
+fn (w: mut WitnessReplay)->note_prefix_entries(m: checked::Module, entries: []tables::PrefixEntry) {
     for entry in entries {
         match entry.target {
             checked::FnEntryTarget.Kova => {
@@ -712,7 +558,7 @@ fn (w: mut WitnessReplay)->note_prefix_entries(m: checked::Module, entries: []Pr
     }
 }
 
-fn prefix_export(m: checked::Module, t: checked::Type) checked::ExportFnId!RowError {
+fn prefix_export(m: checked::Module, t: checked::Type) checked::ExportFnId!tables::RowError {
     let pointer: ?u32 = t.base().named_index()
     for row in m.prefix_type_rows() {
         let pointee: ?checked::Type = row.row.pointee
@@ -726,12 +572,14 @@ fn prefix_export(m: checked::Module, t: checked::Type) checked::ExportFnId!RowEr
             }
         }
     }
-    return RowError.Malformed
+    return tables::RowError.Malformed
 }
 
 // Only lowered templates contribute entries. Pack hits can have been read
 // speculatively, and their adapters belong to the pack itself.
-pub fn (image: mut PackageImage)->publish_prefix_entries(templates: StdTemplates) !RowError {
+pub fn (image: mut PackageImage)->publish_prefix_entries(
+    templates: StdTemplates,
+) !tables::RowError {
     let slots: Set<u32> = image.lowered_std_slots()
     var rows = List<checked::FnEntry>.from(image.module.fn_entry_run(image.fn_entries))
     for slot in slots.items() {

@@ -1,14 +1,15 @@
-import kova_compiler::parser
-import kova_compiler::diag
 import kova_compiler::ast
 import kova_compiler::checked
+import kova_compiler::diag
+import kova_compiler::parser
+import kova_compiler::tables
 
 pub fn (c: mut Rules)->expr_in_place(
     e: ast::ExprRef,
     want: ?checked::Type,
-) checked::ExprId!BodyError {
+) checked::ExprId!tables::BodyError {
     try c->pointers_enter(e)
-    let result: checked::ExprId!BodyError = c->expr(e, want)
+    let result: checked::ExprId!tables::BodyError = c->expr(e, want)
     try c->pointers_leave()
     if result.error != null {
         return result.error
@@ -16,15 +17,15 @@ pub fn (c: mut Rules)->expr_in_place(
     return result
 }
 
-pub fn (c: mut Rules)->pointers_enter(e: ast::ExprRef) !BodyError {
+pub fn (c: mut Rules)->pointers_enter(e: ast::ExprRef) !tables::BodyError {
     c.rows.in_place->push(parser::strip_parens(e, c.file.arena))
 }
 
-pub fn (c: mut Rules)->pointers_leave() !BodyError {
+pub fn (c: mut Rules)->pointers_leave() !tables::BodyError {
     c.rows.in_place->pop()
 }
 
-pub fn (c: mut Rules)->handle_read(v: checked::ExprId) ?RulesHeldPointer!BodyError {
+pub fn (c: mut Rules)->handle_read(v: checked::ExprId) ?RulesHeldPointer!tables::BodyError {
     var at: checked::ExprId = v
     for {
         let row: checked::Expr = c.out.expr(at)
@@ -50,7 +51,7 @@ pub fn (c: mut Rules)->handle_read(v: checked::ExprId) ?RulesHeldPointer!BodyErr
     return try c->holder_of(at)
 }
 
-pub fn (c: mut Rules)->holder_of(v: checked::ExprId) ?RulesHeldPointer!BodyError {
+pub fn (c: mut Rules)->holder_of(v: checked::ExprId) ?RulesHeldPointer!tables::BodyError {
     var at: checked::ExprId = v
     for {
         let kind: checked::ExprKind = c.out.expr(at).kind
@@ -65,7 +66,7 @@ pub fn (c: mut Rules)->holder_of(v: checked::ExprId) ?RulesHeldPointer!BodyError
         let k: ?u32 = holder.base().named_index()
         if k != null {
             try c->info_at(k)
-            let field: ?FieldSite = try c->handle_pointer(k)
+            let field: ?tables::FieldSite = try c->handle_pointer(k)
             if field != null {
                 return RulesHeldPointer{ holder: holder, field: field }
             }
@@ -74,14 +75,18 @@ pub fn (c: mut Rules)->holder_of(v: checked::ExprId) ?RulesHeldPointer!BodyError
     }
 }
 
-pub fn (c: mut Rules)->whole_read(e: ast::ExprRef, v: checked::ExprId) checked::ExprId!BodyError {
+pub fn (c: mut Rules)->whole_read(
+    e: ast::ExprRef,
+    v: checked::ExprId,
+) checked::ExprId!tables::BodyError {
     let value: checked::Expr = c.out.expr(v)
     let kind: checked::ExprKind = value.kind
     match kind {
         checked::ExprKind.Field => {
             let s: ?u32 = c.out.expr(kind.object).type.base().named_index()
             if s != null {
-                let fields: []Field = (try c->info_at(s)).fields
+                try c->info_at(s)
+                let fields: []tables::Field = c.input.types.fields(s)
                 let inner: ast::ExprRef = parser::strip_parens(e, c.file.arena)
                 let borrowed: bool = c.rows.borrowed_pointers.contains(inner)
                 let k: usize = usize(kind.index)
@@ -148,12 +153,12 @@ pub fn (c: Rules).pointers_root_name(e: ast::ExprRef) String {
     }
 }
 
-fn (c: mut Rules)->first_field(t: checked::Type) String!BodyError {
+fn (c: mut Rules)->first_field(t: checked::Type) String!tables::BodyError {
     var i: ?u32 = t.base().named_index()
     for i != null {
-        let row: TypeRow = try c->info_at(i)
+        let row: tables::TypeRow = try c->info_at(i)
         if row.array == null || (try c->info_at(i)).generic == i {
-            let count: usize = (try c->info_at(i)).fields.len()
+            let count: usize = c.input.types.fields(i).len()
             for k in 0..<count {
                 let ty: checked::Type = c.input.types.fields(i)[k].type
                 if !try c->holds_pointer(ty) && (try c->c_function(ty)) == null {
@@ -170,7 +175,7 @@ fn (c: mut Rules)->first_field(t: checked::Type) String!BodyError {
 pub fn (c: mut Rules)->pointers_in_place(
     e: ast::ExprRef,
     v: checked::ExprId,
-) checked::ExprId!BodyError {
+) checked::ExprId!tables::BodyError {
     if c.src.in_std || c.out.expr(v).type == checked::ERR {
         return v
     }
@@ -198,7 +203,7 @@ pub fn (c: mut Rules)->pointee_may_change(
     a: ast::ExprRef,
     v: checked::ExprId,
     cause: String,
-) bool!BodyError {
+) bool!tables::BodyError {
     if c.src.in_std || c.out.expr(v).type == checked::ERR {
         return true
     }
@@ -263,14 +268,14 @@ pub fn (c: mut Rules)->changes_local(
     root: ?ast::ExprRef,
     holder_type: checked::Type,
     cause: String,
-) bool!BodyError {
+) bool!tables::BodyError {
     let l: RulesLocal = c.rows.locals.rows[usize(i)]
     let at: u32 = c.file.arena.expr(a).start
     if l.locked_data != null && l.locked_data.mut_ == null {
         try c->lock_read(at, l, "be changed: ${cause}")
         return false
     }
-    let param: bool = l.param == ParamMode.Borrow || l.param == ParamMode.Mut
+    let param: bool = l.param == tables::ParamMode.Borrow || l.param == tables::ParamMode.Mut
     if param && !l.mutable {
         let name: String = c.local_name(l)
         let message = "${cause}, and `${name}` is read-only here"
@@ -327,7 +332,11 @@ pub fn (c: mut Rules)->changes_local(
     return true
 }
 
-fn (c: mut Rules)->void_fix(a: ast::ExprRef, named: checked::Type, nonnull: bool) String!BodyError {
+fn (c: mut Rules)->void_fix(
+    a: ast::ExprRef,
+    named: checked::Type,
+    nonnull: bool,
+) String!tables::BodyError {
     let name: String = try c.fresh_named("typed")
     let binding = "let ${name}: ${try c->type_text(named)} = ptr::cast(${c.source(a)})"
     if named.is_optional() && nonnull {
@@ -336,7 +345,7 @@ fn (c: mut Rules)->void_fix(a: ast::ExprRef, named: checked::Type, nonnull: bool
     return "bind the cast on its own line, `${binding}`, and use that pointer"
 }
 
-pub fn (c: mut Rules)->cast_target(bare: checked::Type) bool!BodyError {
+pub fn (c: mut Rules)->cast_target(bare: checked::Type) bool!tables::BodyError {
     let to: ?checked::Type = try c->types_pointee(bare)
     if to == null {
         return false
@@ -361,7 +370,7 @@ pub fn (c: mut Rules)->ptr_cast(
     e: ast::ExprRef,
     arg: ast::ExprRef,
     want: ?checked::Type,
-) checked::ExprId!BodyError {
+) checked::ExprId!tables::BodyError {
     let p: checked::ExprId = try c->expr_in_place(arg, null)
     let pt: checked::Type = c.out.expr(p).type
     if pt == checked::ERR {
@@ -412,7 +421,7 @@ pub fn (c: mut Rules)->ptr_cast(
                 node.start,
                 "type-mismatch",
                 own message,
-                RulesEdit{ start: node.start, end: node.end, text: c.source(arg), .. },
+                tables::RulesEdit{ start: node.start, end: node.end, text: c.source(arg), .. },
             )
         } else {
             c->report(
@@ -521,7 +530,7 @@ pub fn (c: mut Rules)->ptr_cast(
             node.start,
             "pointer-cast-unneeded",
             "this pointer already fits without `ptr::cast`",
-            RulesEdit{ start: node.start, end: node.end, text: c.source(arg), .. },
+            tables::RulesEdit{ start: node.start, end: node.end, text: c.source(arg), .. },
         )
         return c->err_expr()
     }
@@ -530,11 +539,11 @@ pub fn (c: mut Rules)->ptr_cast(
 
 const RULES_POINTER_PACKAGE_FORMS: String = "a package's are `ptr::read(p)`, `ptr::write(p, x)`, `ptr::copy(mut buf, p)` and `ptr::copy(p, items)`, `ptr::add(p, i)`, `ptr::of(place)` or `ptr::of(mut place)`, `ptr::read_string(p)`, `ptr::read_bytes(p, n)`, `ptr::cast(p)`, and `ptr::call(f, …)` of a C function pointer"
 
-pub fn (_: mut Rules)->is_form(name: String) bool!BodyError {
+pub fn (_: mut Rules)->is_form(name: String) bool!tables::BodyError {
     return name == "call" || pointer_form(name) != null
 }
 
-pub fn (c: mut Rules)->form_of(e: ast::ExprRef) ?RulesForm!BodyError {
+pub fn (c: mut Rules)->form_of(e: ast::ExprRef) ?RulesForm!tables::BodyError {
     let node: ast::Expr = c.file.arena.expr(e)
     let written: ast::ExprKind = node.kind
     match written {
@@ -609,7 +618,7 @@ pub fn (c: mut Rules)->form_of(e: ast::ExprRef) ?RulesForm!BodyError {
                         }
                         parts[i] = c.source(parser::strip_parens(a, c.file.arena))
                     }
-                    let edit: RulesEdit = private_pointer_edit(node, name, parts)
+                    let edit: tables::RulesEdit = private_pointer_edit(node, name, parts)
                     try c->report_edit(
                         written.name.start,
                         "unknown-function",
@@ -651,7 +660,7 @@ pub fn (c: mut Rules)->form_of(e: ast::ExprRef) ?RulesForm!BodyError {
 pub fn (c: mut Rules)->pointers_call(
     e: ast::ExprRef,
     want: ?checked::Type,
-) checked::ExprId!BodyError {
+) checked::ExprId!tables::BodyError {
     let node: ast::Expr = c.file.arena.expr(e)
     let written: ast::ExprKind = node.kind
     match written {
@@ -772,7 +781,7 @@ pub fn (c: mut Rules)->read_bytes(
     e: ast::ExprRef,
     arg: ast::ExprRef,
     length: ast::ExprRef,
-) checked::ExprId!BodyError {
+) checked::ExprId!tables::BodyError {
     let void_ptr: checked::Type = try c->c_pointer(checked::VOID)
     let p: checked::ExprId = try c->expr_in_place(arg, void_ptr.optional())
     let n: checked::ExprId = try c->expr(length, checked::USIZE)
@@ -833,7 +842,7 @@ pub fn (c: mut Rules)->read_bytes(
     return c->new_expr(bytes, checked::ExprKind.PtrReadBytes{ ptr: p, count: n, loc: loc })
 }
 
-pub fn (c: mut Rules)->pointers_stmt(e: ast::ExprRef) ?checked::Stmt!BodyError {
+pub fn (c: mut Rules)->pointers_stmt(e: ast::ExprRef) ?checked::Stmt!tables::BodyError {
     let node: ast::Expr = c.file.arena.expr(e)
     let written: ast::ExprKind = node.kind
     match written {
@@ -924,7 +933,7 @@ pub fn (c: mut Rules)->pointers_stmt(e: ast::ExprRef) ?checked::Stmt!BodyError {
 pub fn (c: mut Rules)->pointers_pointer_arg(
     arg: ast::ExprRef,
     name: String,
-) ?checked::ExprId!BodyError {
+) ?checked::ExprId!tables::BodyError {
     let p: checked::ExprId = try c->expr_in_place(arg, null)
     let t: checked::Type = c.out.expr(p).type
     if t == checked::ERR {
@@ -983,14 +992,14 @@ pub fn (c: mut Rules)->pointee_sized(
     arg: ast::ExprRef,
     to: checked::Type,
     name: String,
-) bool!BodyError {
+) bool!tables::BodyError {
     let x: String = c.source(arg)
     let k: ?u32 = to.named_index()
     if k == null {
         return true
     }
     try c->table_type_at(k)
-    let record: ?ForeignLayout = c.input.types.record_layout(to)
+    let record: ?tables::ForeignLayout = c.input.types.record_layout(to)
     if record == null || record.unbuilt == null {
         return true
     }
@@ -1021,7 +1030,7 @@ pub fn (c: mut Rules)->pointee_copies(
     arg: ast::ExprRef,
     to: checked::Type,
     name: String,
-) bool!BodyError {
+) bool!tables::BodyError {
     if !try c->pointee_sized(e, arg, to, name) {
         return false
     }
@@ -1074,7 +1083,7 @@ pub fn (c: mut Rules)->pointee_copies(
                     node.start,
                     "pointer-owner",
                     own message,
-                    RulesEdit{
+                    tables::RulesEdit{
                         start: written.module.start,
                         end: written.name.start + u32(name.len()),
                         text: own move,
@@ -1113,7 +1122,7 @@ pub fn (c: mut Rules)->address_of(
     e: ast::ExprRef,
     arg: ast::ExprRef,
     want: ?checked::Type,
-) checked::ExprId!BodyError {
+) checked::ExprId!tables::BodyError {
     let kind: ast::ExprKind = c.file.arena.expr(arg).kind
     let with_mut: bool
     let place: ast::ExprRef
@@ -1140,7 +1149,7 @@ pub fn (c: mut Rules)->address_of(
     if !with_mut {
         c.ctx.read_address = place
     }
-    let result: checked::ExprId!BodyError = c->place_expr(place)
+    let result: checked::ExprId!tables::BodyError = c->place_expr(place)
     c.ctx.read_address = outer
     try c->pointers_leave()
     if result.error != null {
@@ -1236,7 +1245,7 @@ pub fn (c: mut Rules)->refuse_buffer_address(
     t: checked::Type,
     want: checked::Type,
     borrows: bool,
-) bool!BodyError {
+) bool!tables::BodyError {
     let w: checked::Type
     if want.is_optional() && want.depth() == 1 {
         w = want.item()
@@ -1275,7 +1284,13 @@ pub fn (c: mut Rules)->refuse_buffer_address(
         node.start,
         "type-mismatch",
         own message,
-        RulesEdit{ start: node.start, end: node.end, text: own first, import_: "std::ptr", .. },
+        tables::RulesEdit{
+            start: node.start,
+            end: node.end,
+            text: own first,
+            import_: "std::ptr",
+            ..
+        },
     )
     return true
 }
@@ -1284,7 +1299,7 @@ pub fn (c: mut Rules)->pointee_stays(
     place: ast::ExprRef,
     v: checked::ExprId,
     with_mut: bool,
-) bool!BodyError {
+) bool!tables::BodyError {
     let inner: ast::ExprRef = parser::strip_parens(place, c.file.arena)
     let x: String = c.source(inner)
     var at: checked::ExprId = v
@@ -1372,7 +1387,7 @@ pub fn (c: mut Rules)->pointee_stays(
         )
         return false
     }
-    if with_mut || !l.caller_param() || l.param == ParamMode.Mut || heap {
+    if with_mut || !l.caller_param() || l.param == tables::ParamMode.Mut || heap {
         return true
     }
     let t: String = try c->type_text(l.type)
@@ -1392,7 +1407,7 @@ pub fn (c: mut Rules)->made_here(
     t: checked::Type,
     array: ?RulesArrayKey,
     with_mut: bool,
-) bool!BodyError {
+) bool!tables::BodyError {
     let inner: ast::ExprRef = parser::strip_parens(place, c.file.arena)
     if with_mut && base == inner {
         return true
@@ -1409,7 +1424,7 @@ pub fn (c: mut Rules)->address_fix(
     t: checked::Type,
     array: ?RulesArrayKey,
     with_mut: bool,
-) String!BodyError {
+) String!tables::BodyError {
     let within: ?checked::Run<RulesPath> = try c->view_in(base, t)
     if within != null {
         if with_mut {
@@ -1473,7 +1488,7 @@ pub fn (c: mut Rules)->pointer_field(
     e: ast::ExprRef,
     t: checked::Type,
     write: bool,
-) bool!BodyError {
+) bool!tables::BodyError {
     let optional: bool = t.is_optional() && t.depth() == 1 && try c->types_pointee(t.item()) != null
     if !optional && try c->types_pointee(t) == null {
         return false
@@ -1507,7 +1522,7 @@ pub fn (c: mut Rules)->pointer_field(
         name.start,
         "pointer-field",
         own message,
-        RulesEdit{
+        tables::RulesEdit{
             start: node.start,
             end: node.end,
             text: own read,
@@ -1521,7 +1536,7 @@ pub fn (c: mut Rules)->pointer_field(
 
 struct RulesHeldPointer {
     holder: checked::Type,
-    field: FieldSite,
+    field: tables::FieldSite,
 }
 
 struct RulesArrayKey {

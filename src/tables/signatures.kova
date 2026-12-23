@@ -1,0 +1,1013 @@
+import kova_compiler::ast
+import kova_compiler::checked
+import kova_compiler::diag
+import kova_compiler::std_assets
+
+pub fn (sig: SignatureRow).drops() bool {
+    return sig.fixed_by == "std::Cleanup"
+}
+
+pub fn (sig: SignatureRow).arrow() bool {
+    return sig.callee.on_value && sig.callee.types.params[0].writable
+}
+
+pub fn fn_word(iterator_: bool) String {
+    if iterator_ {
+        return "iterator"
+    }
+    return "fn"
+}
+
+pub fn (s: mut TypeStore)->frozen_info(i: u32) TypeRow!BodyError in s {
+    if s->demand(i) == null {
+        return BodyError.PrefixDamage
+    }
+    return s.row(i)
+}
+
+pub fn (s: mut TypeStore)->frozen_infos(end: u32) !BodyError {
+    for i in 0..<end {
+        try s->frozen_info(i)
+    }
+}
+
+pub fn (p: Prefix).frozen_signature(slot: u32) SignatureRow!BodyError {
+    let row: SignatureRow!RowError = p.signature_row(slot)
+    if row.error != null {
+        return BodyError.PrefixDamage
+    }
+    return row
+}
+
+pub fn (r: DeclarationRuns).count() u32 {
+    return r.end - r.start + r.prefix_end
+}
+
+// A spelling probe must not decode the full parameter and result rows.
+pub fn (p: Prefix).signature_spelling_at(slot: u32) String!RowError in p {
+    if p.live.len() != 0 {
+        if usize(slot) >= p.live[0].sigs.len() {
+            return RowError.Malformed
+        }
+        return p.live[0].sigs[usize(slot)].name
+    }
+    let row: []u8 = try p.signature_bytes(slot)
+    var reader = In{ form: RefForm.Image, .. }
+    return String.over(try reader->bytes(row))
+}
+
+// Source files of the installed type prefix, absent for source-only stores.
+pub fn (store: TypeStore).installed_files() ?StdFiles in store {
+    let prefix: ?Prefix = store.installed()
+    if prefix == null {
+        return null
+    }
+    return prefix.std_files()
+}
+
+// Module path at an installed file index.
+pub fn installed_module(files: ?StdFiles, file: u32) ?String in files {
+    if files == null || usize(file) >= files.files.len() {
+        return null
+    }
+    return files.files[usize(file)].module
+}
+
+// Module ID of a package unit or an installed file, in separate file index
+// spaces.
+pub fn (m: Modules).type_module(origin: SourceRef, files: ?StdFiles) ?u32 {
+    match origin {
+        SourceRef.File => return m.origins[usize(origin.index)].module
+        SourceRef.Std => {
+            let module: ?String = installed_module(files, origin.index)
+            if module != null {
+                return m.by_path.get(module)
+            }
+            return null
+        }
+        SourceRef.Object => return null
+    }
+}
+
+pub fn (m: Modules).modules_find(path: String) ?u32 {
+    let exact: ?u32 = m.by_path.get(path)
+    if exact != null {
+        return exact
+    }
+    return m.by_names.get(path)
+}
+
+pub fn (f: FileScope).file_scope_lookup(modules: Modules, name: String) ?u32 {
+    if f.bound_modules != null {
+        return f.lookup(modules, name)
+    }
+    var found: ?u32 = null
+    for i, binding in f.binds {
+        if binding != name {
+            continue
+        }
+        if found == null {
+            found = u32(i)
+        } else {
+            let here: ?u32 = f.imports[i]
+            let first: ?u32 = f.imports[usize(found)]
+            if here == null || first == null {
+                panic("an import binding has no source position")
+            }
+            if here < first {
+                found = u32(i)
+            }
+        }
+    }
+    if found != null {
+        return found
+    }
+    return modules.modules_find(name)
+}
+
+// The lookup limit lets us borrow the qualified key without allocating a string.
+pub fn (names: Names).qualified_slot(
+    installed: ?Prefix,
+    prefix: String,
+    name: String,
+) ?u32!BodyError {
+    var key = [256]u8.filled(0)
+    let split: usize = prefix.len()
+    let end: usize = split + 2 + name.len()
+    key[..<split] = prefix
+    key[split..<(split + 2)] = "::"
+    key[(split + 2)..<end] = name
+    return try names.slot(installed, String.over(key[..<end]))
+}
+
+pub fn (names: Names).slot(installed: ?Prefix, key: String) ?u32!BodyError {
+    let slot: ?u32!RowError = names.get(installed, key)
+    if slot.error != null {
+        return BodyError.PrefixDamage
+    }
+    return slot
+}
+
+pub fn (sig: SignatureRow).attached_to() ?u32 {
+    if sig.callee.owner != null {
+        return sig.callee.owner
+    }
+    if sig.misdeclared {
+        return sig.callee.types.params[0].type.named_index()
+    }
+    return null
+}
+
+pub fn (sig: SignatureRow).builtin() ?checked::Type {
+    if sig.callee.owner == null {
+        return sig.owner_type
+    }
+    return null
+}
+
+pub fn (row: SignatureRow).std_runtime_body(module: String, installed: bool) ?checked::Runtime {
+    if module == "std" {
+        if row.name == "[]T.sum" {
+            return checked::Runtime.Sum
+        }
+        // The source row keeps the receiver's spelling, before Slice<T> becomes []T
+        // and loses its constraints.
+        let receiver: ?String = row.owner_text
+        if (
+            !installed
+            && row.operator == null
+            && row.callee.short == "sum"
+            && receiver != null
+            && ast::without_type_constraints(receiver) == "Slice<T>"
+        ) {
+            return checked::Runtime.Sum
+        }
+    }
+    if row.callee.owner != null {
+        return null
+    }
+    let builtin: ?checked::Type = row.builtin()
+    if builtin != null && builtin.is_lanes() {
+        return checked::Runtime.Simd
+    }
+    if module == "std::os" {
+        return checked::Runtime.Os
+    }
+    if module == "std::math" {
+        match row.callee.short {
+            "abs",
+            "sqrt",
+            "floor",
+            "ceil",
+            "round",
+            "round_even",
+            "trunc",
+            "copysign",
+            "fma",
+            "is_nan",
+            "is_inf",
+            "is_finite",
+            "checked_add",
+            "checked_sub",
+            "checked_mul",
+            "checked_div",
+            "rotate_left",
+            "rotate_right" => return checked::Runtime.Math
+            _ => {}
+        }
+    }
+    if module == "std::simd" {
+        return checked::Runtime.Lanes
+    }
+    return null
+}
+
+pub fn (p: Prefix).installed_iface_ancestors(object: ObjectRef) List<u32>!RowError {
+    let objects: []u8 = p.section(std_assets::PrefixSection.Objects)
+    let row: []u8 = try object_at(objects, [], object.id, row_kind("checker.tables.Iface"))
+    var reader = In{ form: RefForm.Image, .. }
+    var src: diag::Source = diag::Source.init("", "")
+    return try reader->frozen_iface_ancestors(row, mut src)
+}
+
+pub struct RulesRequiredSlot {
+    pub iface: u32,
+    pub slot: u32,
+    pub name: String,
+    pub header: ?String,
+}
+
+pub fn source_required_slot(sigs: []SignatureRow, iface: u32, name: ?String) ?RulesRequiredSlot {
+    for decl in sigs {
+        if (
+            decl.callee.owner == iface
+            && decl.callee.kind == SignatureKind.Required
+            && (name == null || decl.callee.short == name)
+        ) {
+            return RulesRequiredSlot{
+                iface: iface,
+                slot: decl.callee.slot,
+                name: decl.callee.short.clone(),
+                header: decl.callee.required_header.clone(),
+            }
+        }
+    }
+    return null
+}
+
+pub fn (p: Prefix).required_slot(
+    iface: u32,
+    object: ObjectRef,
+    name: ?String,
+) ?RulesRequiredSlot!RowError {
+    if p.from_source() {
+        return source_required_slot(p.live[0].sigs, iface, name)
+    }
+    let objects: []u8 = p.section(std_assets::PrefixSection.Objects)
+    let row: []u8 = try object_at(objects, [], object.id, row_kind("checker.tables.Iface"))
+    return try frozen_required_slot(iface, row, name)
+}
+
+// Leave the reader at the flattened dispatch slots for header lookups.
+pub fn (reader: mut In)->frozen_iface_ancestors(
+    row: []u8,
+    src: mut diag::Source,
+) List<u32>!RowError {
+    // The interface's written declaration precedes its table of slots.
+    try reader->word(row)  // start
+    try reader->flag(row)  // public
+    try reader->name(row)
+    try reader->paths(row)
+    for _ in 0..<try reader->count(row) {
+        try reader->frozen_iface_fn(row, mut src)
+    }
+    try reader->word(row)  // end
+    try reader->skip_frozen_iface_slots(row, mut src)  // own
+    for _ in 0..<try reader->count(row) {  // extends
+        try reader->word(row)
+    }
+    return try reader->words(row)
+}
+
+fn frozen_required_slot(iface: u32, row: []u8, name: ?String) ?RulesRequiredSlot!RowError {
+    var reader = In{ form: RefForm.Image, .. }
+    var src: diag::Source = diag::Source.init("", "")
+    try reader->frozen_iface_ancestors(row, mut src)
+    try reader->skip_frozen_iface_slots(row, mut src)  // dispatch slots
+    for _ in 0..<try reader->count(row) {
+        let slot: u32 = try reader->word(row)
+        let header: ast::FnHeader = try reader->frozen_iface_fn(row, mut src)
+        try reader->flag(row)  // automatic format
+        if name == null || header.name == name {
+            let text: String = header.render(src)
+            return RulesRequiredSlot{
+                iface: iface,
+                slot: slot,
+                name: own header.name,
+                header: own text,
+            }
+        }
+    }
+    try reader->flag(row)  // every
+    try reader->flag(row)  // errors
+    try reader->flag(row)  // threads
+    if reader.at != row.len() {
+        return RowError.Malformed
+    }
+    return null
+}
+
+fn (r: mut In)->skip_frozen_iface_slots(row: []u8, src: mut diag::Source) !RowError {
+    for _ in 0..<try r->count(row) {
+        try r->word(row)  // sig
+        try r->frozen_iface_fn(row, mut src)
+        try r->flag(row)  // automatic format
+    }
+}
+
+// The object stores the written ast.Fn, not just its evaluated signature.
+// A declaration here is bodyless; decode the header and consume its marks.
+fn (r: mut In)->frozen_iface_fn(row: []u8, src: mut diag::Source) ast::FnHeader!RowError {
+    try r->word(row)  // start
+    try r->flag(row)  // public
+    try r->maybe_word(row)  // export
+    let owner: ?String = try r->frozen_header_name(row)
+    let on_value: bool = try r->flag(row)
+    let iterates: bool = try r->flag(row)
+    try r->word(row)  // separator
+    try r->flag(row)  // arrow
+    let op: ?ast::Operator
+    if try r->flag(row) {
+        let ops: [_]ast::Operator = [
+            ast::Operator.Neg,
+            ast::Operator.Add,
+            ast::Operator.Sub,
+            ast::Operator.Mul,
+            ast::Operator.Div,
+            ast::Operator.Eq,
+            ast::Operator.Lt,
+        ]
+        let tag: usize = usize(try r->byte(row))
+        if tag >= ops.len() {
+            return RowError.Malformed
+        }
+        op = ops[tag]
+    } else {
+        op = null
+    }
+    let name: Name = try r->name(row)
+    var types = List<ast::TypeParam>.new()
+    for _ in 0..<try r->count(row) {
+        let written: ast::Name = try r->frozen_ast_name(row, mut src)
+        var paths = List<ast::Path>.new()
+        for _ in 0..<try r->count(row) {
+            let path: Path = try r->path(row)
+            paths->push(
+                ast::Path{ start: path.start, text: path.text.clone(), segments: path.segments },
+            )
+        }
+        types->push(ast::TypeParam{ name: written, constraints: own paths })
+    }
+    var params = List<ast::Param>.new()
+    var receiver: ?ast::Param = null
+    for i in 0..<try r->count(row) {
+        let written: ast::Name = try r->frozen_ast_name(row, mut src)
+        let mode: ?ast::Mode
+        if try r->flag(row) {
+            let tag: u8 = try r->byte(row)
+            let at: u32 = try r->word(row)
+            match tag {
+                0 => mode = ast::Mode{ kind: ast::ModeKind.Own, start: at }
+                1 => mode = ast::Mode{ kind: ast::ModeKind.Mut, start: at }
+                _ => return RowError.Malformed
+            }
+        } else {
+            mode = null
+        }
+        let ty: ast::Name = try r->frozen_ast_name(row, mut src)
+        let param = ast::Param{ name: written, mode: mode, type_name: ty }
+        if on_value && i == 0 {
+            receiver = param
+        } else {
+            params->push(param)
+        }
+    }
+    let ret: ?String = try r->frozen_header_name(row)
+    let view: ?String = try r->frozen_header_name(row)
+    let place: ?ast::Place
+    if try r->flag(row) {
+        place = ast::Place{ start: try r->word(row), maybe: try r->flag(row) }
+    } else {
+        place = null
+    }
+    if (on_value && receiver == null) || try r->count(row) != 0 {  // body
+        return RowError.Malformed
+    }
+    try r->flag(row)  // body incomplete
+    if try r->flag(row) {  // pending body
+        return RowError.Malformed
+    }
+    try r->word(row)  // open
+    try r->word(row)  // end
+    try r->flag(row)  // bodyless
+    try r->flag(row)  // synthetic twin
+    for _ in 0..<try r->count(row) {
+        try r->word(row)  // mark start
+        try r->name(row)
+        for _ in 0..<try r->count(row) {
+            try r->name(row)
+            try r->maybe_text(row)
+        }
+        try r->flag(row)  // parentheses
+        if try r->flag(row) {  // wire mark
+            try r->word(row)
+            try r->word(row)
+            try r->bytes(row)
+            try r->bytes(row)
+            try r->flag(row)
+            try r->word(row)
+        }
+        try r->flag(row)  // wire error
+    }
+    if try r->flag(row) {  // hoisted local function
+        return RowError.Malformed
+    }
+    let shown_owner: ?String
+    if on_value {
+        shown_owner = null
+    } else {
+        shown_owner = owner.clone()
+    }
+    return ast::FnHeader{
+        owner: own shown_owner,
+        value: receiver,
+        operator: op,
+        name: name.text.clone(),
+        type_params: own types,
+        params: own params,
+        ret: own ret,
+        view: own view,
+        place: place,
+        iterator_: iterates,
+        ..
+    }
+}
+
+fn (r: mut In)->frozen_header_name(row: []u8) ?String!RowError {
+    if !try r->flag(row) {
+        return null
+    }
+    let name: Name = try r->name(row)
+    return name.text.clone()
+}
+
+fn (r: mut In)->frozen_ast_name(row: []u8, src: mut diag::Source) ast::Name!RowError {
+    let n: Name = try r->name(row)
+    return ast::Name{ start: n.start, spelling: src->synthesize_spelling(n.text) }
+}
+
+pub struct RulesDispatchSlot {
+    pub sig: u32,
+    pub format: bool,
+}
+
+pub struct DispatchFormat {
+    pub owner: ?u32,
+    pub src: SourceRef,
+    pub start: u32,
+    pub at: usize = 0,
+}
+
+// Rebound slots keep the declaring source position. The original format
+// may come later, so resolve the last format of each interface only after
+// every signature (including non-dispatch rows) has decoded successfully.
+fn (p: Prefix).installed_dispatch_runs() Map<u32, List<RulesDispatchSlot>>!RowError {
+    var runs = Map<u32, List<RulesDispatchSlot>>.new()
+    var rebound = Map<u32, DispatchFormat>.new()
+    var originals = List<DispatchFormat>.new()
+    for j in 0..<try p.count(std_assets::PrefixSection.Signatures) {
+        let decl: SignatureRow = try p.signature_row(u32(j))
+        if decl.callee.kind != SignatureKind.Dispatch {
+            continue
+        }
+        let owner: ?u32 = decl.callee.owner
+        let original: bool = decl.name == "std::Format.format"
+        var site = DispatchFormat{
+            owner: owner,
+            src: decl.callee.access.src,
+            start: decl.name_start,
+            ..
+        }
+        if original {
+            originals->push(site)
+        }
+        if owner == null {
+            continue
+        }
+        if !runs.contains(owner) {
+            runs->put(owner, List<RulesDispatchSlot>.new())
+        }
+        let slots: mut List<RulesDispatchSlot> = mut runs->at(owner)
+        if !original && decl.callee.short == "format" {
+            site.at = slots.len()
+            rebound->put(owner, site)
+        }
+        slots->push(RulesDispatchSlot{ sig: u32(j), format: original })
+    }
+    for entry in rebound.entries() {
+        let site: DispatchFormat = entry.value
+        for original in originals {
+            if original.owner != entry.key {
+                runs->at(entry.key)[site.at].format = (
+                    site.src == original.src && site.start == original.start
+                )
+            }
+        }
+    }
+    return runs
+}
+
+pub fn (p: Prefix).frozen_constant(slot: u32) ConstantRow!BodyError {
+    let row: ConstantRow!RowError = p.constant_row(slot)
+    if row.error != null {
+        return BodyError.PrefixDamage
+    }
+    return row
+}
+
+pub fn (p: ParamType).borrowed_callback(types: TypeStore) bool {
+    return !p.owned && !p.writable && types.func_of(p.type) != null
+}
+
+fn (shape: FuncShape).function_in(
+    args: []checked::Type,
+    src: diag::Source,
+    units: []Unit,
+    store: TypeStore,
+) String {
+    var text = "fn("
+    for k, m in shape.modes {
+        if k != 0 {
+            text->append(", ")
+        }
+        let mode: ParamMode = m
+        text->append(mode.word())
+        text->append(field_type_name(args[k], src, units, store))
+    }
+    text->append(")")
+    if shape.ret {
+        text->append(" ${field_type_name(args[shape.modes.len()], src, units, store)}")
+    }
+    return text
+}
+
+pub fn (sig: SignatureTypes).takes_io(types: TypeStore) bool {
+    let n: usize = sig.params.len()
+    return n != 0 && types.capability(sig.params[n - 1].type) == "std::Io"
+}
+
+pub fn (c: mut Callee)->inherit_marks(marks: InterfaceMarks) {
+    c.must_use = c.must_use || marks.must_use.contains(c.slot)
+    c.reader_read = c.reader_read || marks.reader_read.contains(c.slot)
+}
+
+pub fn (c: Callee).conformance_shape() PublishedSignature {
+    return PublishedSignature{
+        name: c.short.clone(),
+        short: c.short.clone(),
+        on_value: c.on_value,
+        params: c.types.params.clone(),
+        ret: c.types.ret,
+        view: c.view,
+        iterator_: c.iterator_,
+        place: result_place_tag(c.place),
+        ..
+    }
+}
+
+pub fn (c: Callee).hook_value_name() String {
+    if c.on_value {
+        return c.types.params[0].name.clone()
+    }
+    return "x"
+}
+
+// Check the declaration even when the body does not read its capability.
+pub fn (sig: SignatureTypes).check_capability_parameters(
+    f: ast::Fn,
+    src: diag::Source,
+    types: TypeStore,
+    diags: mut diag::DiagnosticList,
+) {
+    let first: usize = usize(f.on_value)
+    var saw_capability = false
+    for k in first..<sig.params.len() {
+        if sig.params[k].ordered_as_capability(types) {
+            saw_capability = true
+        } else if saw_capability {
+            sig.report_parameter_order(f, src, types, k, mut diags)
+            break
+        }
+    }
+    if src.in_std {
+        return
+    }
+    var world: ?usize = null
+    var scheduler: ?usize = null
+    var first_io: ?usize = null
+    var second_io: ?usize = null
+    var bare_io: ?usize = null
+    for k, p in sig.params {
+        let cap: ?String = types.capability(p.type)
+        if cap == "std::Io" {
+            world = world ?? k
+            if k >= first {
+                if first_io == null {
+                    first_io = k
+                } else {
+                    second_io = second_io ?? k
+                }
+                if p.name == "io" {
+                    bare_io = bare_io ?? k
+                }
+            }
+        } else if cap == "std::Cpu" {
+            if scheduler == null {
+                scheduler = k
+            } else if world == null {
+                let keep: String = sig.params[scheduler].name
+                diags->add(
+                    src,
+                    p.start,
+                    "second-capability",
+                    "a function takes at most one capability, and this is a second `std::Cpu`",
+                    "keep `${keep}` and take a `std::Stop` before it; narrow with `${keep}.until(stop)` where needed",
+                )
+            }
+        }
+    }
+    if world != null && scheduler != null {
+        let world_name: String = capability_param_name(sig.params[world].name, "io")
+        let scheduler_name: String = capability_param_name(sig.params[scheduler].name, "cpu")
+        let written: String = f.params[world].type_name.text(src)
+        diags->add(
+            src,
+            sig.params[scheduler].start,
+            "second-capability",
+            "a function takes at most one capability: `std::Io` or `std::Cpu`, not both",
+            "take only `${world_name}: ${written}`, last, and derive `let ${scheduler_name} = ${world_name}.cpu()` in the body",
+        )
+    } else if first_io != null && second_io != null {
+        // Keep the bare `io` if there is one; otherwise keep the first.
+        let keep: usize = bare_io ?? first_io
+        let remove: usize
+        if keep == first_io {
+            remove = second_io
+        } else {
+            remove = first_io
+        }
+        sig.second_io(f, src, types, remove, mut diags)
+    }
+}
+
+fn (sig: SignatureTypes).report_parameter_order(
+    f: ast::Fn,
+    src: diag::Source,
+    types: TypeStore,
+    out_of_order: usize,
+    diags: mut diag::DiagnosticList,
+) {
+    let first: usize = usize(f.on_value)
+    var fixed = ast::FnHeader.of(f, src)
+    fixed.params->clear()
+    for rank in 0..<2 {
+        for k in first..<sig.params.len() {
+            if usize(sig.params[k].ordered_as_capability(types)) == rank {
+                fixed.params->push(f.params[k])
+            }
+        }
+    }
+    let p: ast::Param = f.params[out_of_order]
+    diags->add(
+        src,
+        p.name.start,
+        "parameter-order",
+        "`${p.render(src)}` is an ordinary parameter, after a capability: a function takes its capability last",
+        "write `${fixed.render(src)}`, and each call in that order",
+    )
+}
+
+// If reading the type failed, the reserved name still says where the
+// capability belongs in the header. It does not make the type a capability.
+fn (p: ParamType).ordered_as_capability(types: TypeStore) bool {
+    if p.type == checked::ERR {
+        let word: ?String = ast::capability_word(p.name)
+        return word == "io" || word == "cpu" || word == "capability"
+    }
+    return types.capability(p.type) != null
+}
+
+fn (sig: SignatureTypes).second_io(
+    f: ast::Fn,
+    src: diag::Source,
+    types: TypeStore,
+    remove: usize,
+    diags: mut diag::DiagnosticList,
+) {
+    let p: ast::Param = f.params[remove]
+    let name: String = sig.params[remove].name
+    let stop: String
+    if name.starts_with("io_") && name.len() > 3 && name != "io_stop" {
+        stop = name[3..].clone()
+    } else {
+        stop = "stop"
+    }
+    var rendered: diag::Source = src.clone()
+    let stop_name: diag::Spelling = rendered->synthesize_spelling(stop)
+    let stop_type: diag::Spelling = rendered->synthesize_spelling("std::Stop")
+    let replacement = ast::Param{
+        name: ast::Name{ start: 0, spelling: stop_name },
+        mode: null,
+        type_name: ast::Name{ start: 0, spelling: stop_type },
+    }
+    var fixed = ast::FnHeader.of(f, src)
+    fixed.params->clear()
+    var inserted = false
+    for k in usize(f.on_value)..<sig.params.len() {
+        if k != remove {
+            if !inserted && types.capability(sig.params[k].type) != null {
+                fixed.params->push(replacement)
+                inserted = true
+            }
+            fixed.params->push(f.params[k])
+        }
+    }
+    if !inserted {
+        fixed.params->push(replacement)
+    }
+    let header: String = fixed.render(rendered)
+    diags->add(
+        src,
+        p.name.start,
+        "second-io",
+        "`${p.render(src)}` is a second `std::Io`: a function takes one, the world, and what its caller decides about part of its waits arrives as a `std::Stop` or a `std::Duration`, by which the function narrows its `io` where the wait is",
+        "take a `std::Stop` in its place, before the capabilities, `${header}`, and narrow `io` where a wait ends at it, `io.until(${stop})`; for a time limit, take `limit: std::Duration` and pass `io.within(limit)`; a function that needs two worlds is two functions",
+    )
+}
+
+pub fn (sig: Callee).declaration_arrow(on_value: bool) bool {
+    return on_value && sig.types.params[0].writable
+}
+
+pub fn (sig: Callee).writable_shape(place: ast::Place) Callee {
+    var twin: Callee = sig.clone()
+    twin.types.params[0].writable = true
+    if place.maybe {
+        twin.place = checked::ResultPlace.Maybe
+    } else {
+        twin.place = checked::ResultPlace.Whole
+    }
+    return twin
+}
+
+pub fn (sig: SignatureRow).for_mark(i: u32, arrow: bool) u32 {
+    let other: ?u32 = sig.pair
+    if other == null {
+        return i
+    }
+    if arrow == sig.arrow() {
+        return i
+    }
+    return other
+}
+
+// How a message names the parameter `p` at place `i`.
+pub fn (p: ParamType).parameter_label(i: usize) String {
+    if p.name == "_" {
+        return "its parameter ${i + 1}"
+    }
+    return "`${p.name}`"
+}
+
+pub fn (f: Callee).fn_shape() FuncShape {
+    var modes = List<ParamMode>.new()
+    for p in f.types.params {
+        if p.writable {
+            modes->push(ParamMode.Mut)
+        } else if p.owned {
+            modes->push(ParamMode.Own)
+        } else {
+            modes->push(ParamMode.Borrow)
+        }
+    }
+    return FuncShape{ modes: own modes, ret: f.types.ret != null }
+}
+
+pub fn (f: Callee).export_matches(target: TypeRow) bool {
+    let shape: FuncShape = target.shape()
+    if shape.modes.len() != f.types.params.len() || shape.ret != (f.types.ret != null) {
+        return false
+    }
+    for i, p in f.types.params {
+        let mode: ParamMode = shape.modes[i]
+        if (
+            p.type != target.args[i]
+            || p.writable != (mode == ParamMode.Mut)
+            || p.owned != (mode == ParamMode.Own)
+        ) {
+            return false
+        }
+    }
+    return !shape.ret || f.types.ret == target.args[shape.modes.len()]
+}
+
+// The declaration up to its parameters, as written.
+pub fn (sig: SignatureRow).written_head() String {
+    let f: Callee = sig.callee
+    let word: String = fn_word(f.iterator_)
+    let owner: ?String = sig.owner_text
+    if owner == null {
+        return "${word} ${f.short}"
+    }
+    if !f.on_value {
+        return "${word} ${owner}.${f.short}"
+    }
+    let p: ParamType = f.types.params[0]
+    if p.writable {
+        return "${word} (${p.name}: mut ${owner})->${f.short}"
+    }
+    if p.owned {
+        return "${word} (${p.name}: own ${owner}).${f.short}"
+    }
+    return "${word} (${p.name}: ${owner}).${f.short}"
+}
+
+// A static requirement is not callable on its interface. Only the copy
+// on the type parameter has had Self substituted in the result.
+pub fn (f: Callee).bound_static() bool {
+    return f.kind == SignatureKind.Constraint && !f.on_value && f.owner != null
+}
+
+fn capability_param_name(name: String, fallback: String) String {
+    if ast::capability_word(name) == null {
+        return fallback.clone()
+    }
+    return name.clone()
+}
+
+// A function of the file a body can call: its slot in the image's function
+// space, its signature as declaration collection published it, and, for
+// one attached to a record, the record and its own name.
+pub struct Callee {
+    pub slot: u32,
+    pub types: SignatureTypes,
+    pub type_params: List<checked::Type> = List<checked::Type>.new(),
+    // The name a call writes after the dot, of one attached to a record.
+    pub short: String = "",
+    // The record it is attached to, by its declaration's index.
+    pub owner: ?u32 = null,
+    // Declared on a value of `owner`, which it takes first.
+    pub on_value: bool = false,
+    pub iterator_: bool = false,
+    pub view: ?u32 = null,
+    pub place: checked::ResultPlace = checked::ResultPlace.None,
+    // Marked `#must_use` by `std`; `reader_read`: `std::Reader.read`.
+    pub must_use: bool = false,
+    pub reader_read: bool = false,
+    pub twin: bool = false,
+    // Only a projection of a decoded image declaration can stand in for
+    // that declaration's access and kind, not a restricted call signature.
+    pub image_access: bool = false,
+    pub kind: SignatureKind = SignatureKind.Declared,
+    pub required_header: ?String = null,
+    pub access: MemberAccess = MemberAccess{ .. },
+}
+
+pub fn (store: TypeStore).arguments_in(
+    args: []checked::Type,
+    src: diag::Source,
+    units: []Unit,
+) String {
+    var text = ""
+    for k, arg in args {
+        if k != 0 {
+            text->append(", ")
+        }
+        text->append(field_type_name(arg, src, units, store))
+    }
+    return text
+}
+
+pub fn generic_parameter_index(t: checked::Type) u32 {
+    let i: ?u32 = t.named_index()
+    if i == null {
+        panic("a type parameter has no row")
+    }
+    return i
+}
+
+pub fn result_place_tag(place: checked::ResultPlace) u8 {
+    match place {
+        checked::ResultPlace.None => return 0
+        checked::ResultPlace.Whole => return 1
+        checked::ResultPlace.Maybe => return 2
+    }
+}
+
+// A slot's signature as the image's walk reads it: the interface names it,
+// as in `Source.bias`.
+pub fn (types: TypeStore).slot_signature(c: Callee) PublishedSignature {
+    var place: u8 = 0
+    for k, p in checked::RESULT_PLACES {
+        if p == c.place {
+            place = u8(k)
+        }
+    }
+    let owner: u32 = c.owner ?? 0
+    return PublishedSignature{
+        name: "${types.row(owner).name}.${c.short}",
+        short: c.short.clone(),
+        owner: c.owner,
+        on_value: c.on_value,
+        kind: c.kind,
+        params: c.types.params.clone(),
+        ret: c.types.ret,
+        view: c.view,
+        iterator_: c.iterator_,
+        place: place,
+        ..
+    }
+}
+
+// The file of `std` that declares `std::Format`.
+pub fn (types: TypeStore).std_format_source() ?StdFile!RowError {
+    let prefix: ?Prefix = types.installed()
+    let format: ?u32 = try types.std_decl("std::Format")
+    if prefix == null || format == null {
+        return null
+    }
+    return types.slot_source((try prefix.type_row(format)).src)
+}
+
+pub fn (types: TypeStore).slot_source(src: SourceRef) ?StdFile {
+    let prefix: ?Prefix = types.installed()
+    if prefix == null {
+        return null
+    }
+    match src {
+        SourceRef.Std => {
+            let files: StdFiles = prefix.std_files()
+            if usize(src.index) < files.len() {
+                return files.at(usize(src.index)).clone()
+            }
+        }
+        _ => {}
+    }
+    return null
+}
+
+// Access information used before selecting a missing-member habit.
+pub struct MemberAccess {
+    pub src: SourceRef = SourceRef.File{ index: 0 },
+    pub public: bool = true,
+    pub in_test_file: bool = false,
+}
+
+pub fn (access: MemberAccess).visible_from(src: diag::Source) bool {
+    return !access.in_test_file || is_test_file(src.name)
+}
+
+pub struct OwnerMethods {
+    pub names: Map<String, u32> = Map<String, u32>.new(),
+}
+
+pub struct MethodSlots {
+    pub indexed: bool = false,
+    pub owners: Map<u32, usize> = Map<u32, usize>.new(),
+    pub by_owner: List<OwnerMethods> = List<OwnerMethods>.new(),
+    pub attached_by_slot: Map<u32, u32> = Map<u32, u32>.new(),
+    pub context_methods: Map<String, List<u32>> = Map<String, List<u32>>.new(),
+    pub candidates: Map<u32, Callee> = Map<u32, Callee>.new(),
+    pub first_paired: Names = Names{ closed: std_assets::PrefixSection.FirstPaired, .. },
+    pub value_fns: Map<u32, u32> = Map<u32, u32>.new(),
+}
+
+pub fn (s: mut MethodSlots)->candidate(f: Callee) {
+    var run: List<u32> = s.context_methods.get(f.short).clone() ?? List<u32>.new()
+    run->push(f.slot)
+    s.context_methods->put(f.short.clone(), own run)
+    s.candidates->put(f.slot, f.clone())
+}
+
+pub fn (r: DeclarationRuns).contains_declaration(i: u32) bool {
+    return i < r.prefix_end || (r.start <= i && i < r.end)
+}
+
+pub fn (types: TypeStore).endless_fn(sig: SignatureRow, reached: bool) bool {
+    for x in types.endless_sites() {
+        if x.src == sig.callee.access.src && x.at == sig.name_start {
+            return x.unreached == null || !reached
+        }
+    }
+    return false
+}

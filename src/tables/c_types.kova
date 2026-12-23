@@ -1,0 +1,524 @@
+//! What the checker asks of a type that C reads or writes.
+
+import kova_compiler::c_table
+import kova_compiler::checked
+import kova_compiler::diag
+import kova_compiler::package
+
+// The nullable raw pointer a C result gives or a parameter hints.
+pub fn (types: mut TypeStore)->c_pointer(to: checked::Type) checked::Type!BodyError {
+    let pointer: checked::Type = types->pointer(to)
+    if types.prefix_status().error != null {
+        return BodyError.PrefixDamage
+    }
+    return pointer.optional()
+}
+
+pub fn (h: ForeignHeader).shown_name(signature: u32) String {
+    let spelling: []u8 = h.table.bytes(h.table.signature(signature).spelling)
+    for row in h.table.typedefs() {
+        let name: []u8 = h.table.bytes(row.name)
+        if name.len() == 0 || name[0] == '_' {
+            continue
+        }
+        let f: ?u32 = h.typedef_signature(row.value)
+        if f == null {
+            continue
+        }
+        if h.table.bytes(h.table.signature(f).spelling) == spelling {
+            return "c::${String.over(name)}"
+        }
+    }
+    return String.over(spelling).clone()
+}
+
+pub fn (h: ForeignHeader).typedef_signature(td: c_table::Typedef) ?u32 {
+    let t: c_table::Ctype = h.table.type_at(td.type_)
+    match t {
+        c_table::Ctype.Pointer => {
+            let to: c_table::Ctype = h.table.type_at(t.to)
+            match to {
+                c_table::Ctype.Function => return to.signature
+                _ => return null
+            }
+        }
+        _ => return null
+    }
+}
+
+pub fn (h: ForeignHeader).is_length(id: c_table::TypeId) bool {
+    let ct: c_table::Ctype = h.table.type_at(id)
+    match ct {
+        c_table::Ctype.Int => return !ct.value.signed && ct.value.bits == u16(checked::USIZE.bits())
+        _ => return false
+    }
+}
+
+pub fn (ct: CallbackCtype).type_of() ?checked::Type {
+    match ct {
+        CallbackCtype.Void => return checked::VOID
+        CallbackCtype.Bool => return checked::BOOL
+        CallbackCtype.Int => {
+            if ct.value.size {
+                return checked::USIZE
+            }
+            if ct.value.char {
+                return checked::TYPE_U8
+            }
+            return checked::Type.int_of(ct.value.bits, ct.value.signed)
+        }
+        CallbackCtype.Float => {
+            match ct.bits {
+                32 => return checked::TYPE_F32
+                64 => return checked::TYPE_F64
+                _ => return null
+            }
+        }
+        _ => return null
+    }
+}
+
+pub fn (types: TypeStore).is_io(t: checked::Type) bool {
+    let i: ?u32 = t.named_index()
+    if i == null {
+        return false
+    }
+    let row: TypeRow = types.row(i)
+    return row.src.in_std() && row.name == "std::Io"
+}
+
+pub fn (types: TypeStore).transport_fix(
+    bound: ThreadBound,
+    src: diag::Source,
+    units: []Unit,
+    packages: package::Packages,
+) String {
+    match bound {
+        ThreadBound.Pointer => {
+            return "give the task the value the pointer reaches, read with `ptr::read`, or keep the pointer in this task"
+        }
+        ThreadBound.Param => {
+            let param: String = field_type_name(bound.type, src, units, types)
+            return "constrain `${param}` where it is declared, `${param}: std::AnyThread`"
+        }
+        ThreadBound.Iface => {
+            let iface: String = field_type_name(bound.type, src, units, types)
+            let pass: String = "pass the type that implements `${iface}`, or a type parameter constrained by it and `std::AnyThread`"
+            let row: TypeRow = types.row(bound.type.named_index() ?? 0)
+            if row.src.in_std() {
+                return pass
+            }
+            let file: ?u32 = row.src.declaration_unit()
+            if file == null {
+                panic("a package interface has no source")
+            }
+            let bare: String = own_spelling(units[usize(file)].src, row.name)
+            return "if every type that implements `${iface}` may go to another task, say so where it is declared: `interface ${bare} extends std::AnyThread`; or ${pass}"
+        }
+        ThreadBound.Handle => {
+            let i: u32 = bound.holder.base().named_index() ?? 0
+            let d: u32 = types.row(i).decl(i)
+            let holder: TypeRow = types.row(d)
+            let file: ?u32 = holder.src.declaration_unit()
+            var theirs = ""
+            if file != null && units[usize(file)].src.in_dependency() {
+                let home: diag::Source = units[usize(file)].src
+                let pkg: ?package::Package = packages.get(home.package)
+                if pkg != null {
+                    theirs = " (the word goes in package `${pkg.name}`)"
+                }
+            }
+            let line: String = types.implements_line(d, "std::AnyThread")
+            let name: String = holder.spelled_in(src, units)
+            return "if the C library allows one `${name}` on different threads, one at a time, say so on its line: `${line}`${theirs}; if it doesn't, keep the value in this task, and send it work on a `std::Channel`"
+        }
+    }
+}
+
+// A void pointer erases the pointee, not the requirement that C can
+// read its layout. Never treat a compiler-owned descriptor as a record.
+pub fn (types: TypeStore).c_readable(t: checked::Type) bool {
+    if t.is_number() || t == checked::BOOL {
+        return true
+    }
+    let id: ?u32 = t.named_index()
+    if id == null || !types.holds(id) {
+        return false
+    }
+    let row: TypeRow = types.row(id)
+    return row.exported || row.c_record != null
+}
+
+pub fn (h: ForeignHeader).callback_typedef(name: String) ?u32 {
+    let td: ?u32 = h.typedefs.get(name)
+    if td == null {
+        return null
+    }
+    return h.typedef_signature(h.table.typedefs()[usize(td)].value)
+}
+
+// In particular, plain char does not match an unsigned byte, even when
+// both use the same Kova representation on this target.
+pub fn (x: CallbackCtype).same_scalar(y: c_table::Ctype) bool {
+    match x {
+        CallbackCtype.Void => {
+            match y {
+                c_table::Ctype.Void => return true
+                _ => return false
+            }
+        }
+        CallbackCtype.Bool => {
+            match y {
+                c_table::Ctype.Bool => return true
+                _ => return false
+            }
+        }
+        CallbackCtype.Float => {
+            match y {
+                c_table::Ctype.Float => return x.bits == y.bits
+                _ => return false
+            }
+        }
+        CallbackCtype.Int => {
+            match y {
+                c_table::Ctype.Int => return same_int(x.value, y.value, true, false)
+                _ => return false
+            }
+        }
+        _ => return false
+    }
+}
+
+// Keep the first equivalent row, not necessarily the same typedef or
+// declaration. A match never needs the expanded symbol spelling.
+fn (h: ForeignHeader).prior_callback(records: Map<u32, ForeignLayout>, signature: u32) ?u32 {
+    for entry in records.entries() {
+        let prior: ?u32 = entry.value.signature
+        if prior == null || entry.value.header != h.number {
+            continue
+        }
+        if h.table.same_signature(prior, signature) {
+            return entry.key
+        }
+    }
+    return null
+}
+
+pub fn (types: TypeStore).native_record(h: ForeignHeader, signature: u32) ?u32 {
+    let known: ?u32 = h.prior_callback(types.records, signature)
+    if known != null {
+        return known
+    }
+    for job in types.jobs {
+        let id: ?u32 = h.prior_callback(job.records, signature)
+        if id != null {
+            return id
+        }
+    }
+    return null
+}
+
+pub fn (types: mut TypeStore)->function_record(
+    h: ForeignHeader,
+    src: SourceRef,
+    standard: bool,
+    signature: u32,
+) checked::Type {
+    if types.jobs.len() == 0 {
+        return checked::ERR
+    }
+    let known: ?u32 = types.native_record(h, signature)
+    if known != null {
+        return checked::Type.of_named(known)
+    }
+    let shown: String = h.shown_name(signature)
+    let layout = ForeignLayout{
+        header: h.number,
+        spelling: h.text(h.table.signature(signature).spelling),
+        record: null,
+        pointer_shown: shown.clone(),
+        signature: signature,
+        unbuilt: "`${shown}` is a pointer to a C function, which no value of the program is, and reading through one is",
+        ..
+    }
+    let id: u32 = types.len()
+    let row = TypeRow{
+        name: own shown,
+        src: src,
+        public: true,
+        c_record: ObjectRef{ id: id },
+        identity_header: h.logical_header(),
+        settled: true,
+        ..
+    }
+    let t: checked::Type = types->append_type(own row, standard)
+    if t == checked::ERR {
+        return t
+    }
+    let last: usize = types.jobs.len() - 1
+    types.jobs[last].records->put(id, own layout)
+    return t
+}
+
+// A raw pointer, null or not, to data or to a C function.
+pub fn (types: TypeStore).raw_pointer(t: checked::Type) bool {
+    return !t.is_union() && t.depth() <= 1 && types.pointee(t.base()) != null
+}
+
+// Whether `ptr::cast` may give the type: C reads what it points to.
+pub fn (types: TypeStore).cast_target(t: checked::Type) bool {
+    if !types.raw_pointer(t) || !types.is_known_type(t) || types.c_function(t) != null {
+        return false
+    }
+    var item: checked::Type = types.pointee(t.base()) ?? checked::ERR
+    if item == checked::VOID || item == checked::BOOL || item.is_number() {
+        return true
+    }
+    let id: ?u32 = item.base().named_index()
+    if id == null || !types.holds(id) {
+        return false
+    }
+    let row: TypeRow = types.row(id)
+    if item.depth() > 0 {
+        if item.depth() != 1 || !row.pointer {
+            return false
+        }
+    } else if !row.pointer && !row.exported && row.c_record == null {
+        return false
+    }
+    for {
+        let next: ?checked::Type = types.pointee(item.base())
+        if next == null {
+            let last: ?u32 = item.base().named_index()
+            return last == null || !types.holds(last) || !types.row(last).param
+        }
+        item = next
+    }
+}
+
+// The names a field macro stands for, each macro among them expanded too. A
+// macro hides its own name while it expands. False if they nest too deep.
+pub fn (h: ForeignHeader).expand_member(slot: u32, hidden: []u32, out: mut List<String>) bool {
+    if hidden.len() == 32 {
+        return false
+    }
+    var hide = List<u32>.from(hidden)
+    hide->push(slot)
+    for part in h.table.macros()[usize(slot)].value.path {
+        let name: String = h.text(part)
+        let inner: ?u32 = h.macros.get(name)
+        if inner != null && !hide.contains(inner) {
+            let m: c_table::Macro = h.table.macros()[usize(inner)].value
+            if !m.function_like && m.path.len() != 0 {
+                if !h.expand_member(inner, hide, mut out) {
+                    return false
+                }
+                continue
+            }
+        }
+        out->push(name.clone())
+    }
+    return true
+}
+
+pub fn (h: ForeignHeader).direct_field(record: u32, name: String) ?c_table::Field in h {
+    for f in h.table.records()[usize(record)].value.fields {
+        if h.table.bytes(f.name) == name.bytes() {
+            return f
+        }
+    }
+    return null
+}
+
+// A projection of this record can only yield a scalar, never a view of
+// the aligned temporary used to read an unaligned field.
+pub fn (types: TypeStore).scalar_record(t: checked::Type) bool {
+    let id: ?u32 = t.named_index()
+    if id == null || !types.holds(id) || types.row(id).c_record == null {
+        return false
+    }
+    for f in types.fields(id) {
+        if !f.type.is_number() && f.type != checked::BOOL {
+            return false
+        }
+    }
+    return true
+}
+
+// A struct of C's, whose fields don't share their bytes.
+pub fn (types: TypeStore).plain_struct(t: checked::Type) bool {
+    let layout: ?ForeignLayout = types.record_layout(t)
+    return layout != null && !layout.union_
+}
+
+// Whether every part of a C record is a number or an array of numbers, so that
+// no part can be a pointer that a test proved.
+pub fn (types: TypeStore).numbers_only(t: checked::Type) bool {
+    let id: ?u32 = t.named_index()
+    if types.record_layout(t) == null || id == null {
+        return false
+    }
+    for f in types.fields(id) {
+        let item: checked::Type = types.array_item(f.type) ?? f.type
+        if !item.is_number() {
+            return false
+        }
+    }
+    return true
+}
+
+// All members of a union share a path. A null proof for one pointer
+// must never narrow a second pointer with the same path.
+pub fn (types: TypeStore).single_pointer_union(t: checked::Type) bool {
+    let layout: ?ForeignLayout = types.record_layout(t)
+    let id: ?u32 = t.named_index()
+    if layout == null || !layout.union_ || id == null {
+        return false
+    }
+    var found = false
+    for f in types.fields(id) {
+        if !f.type.is_number() && f.type != checked::BOOL {
+            if found || !types.foreign_pointer(f.type) {
+                return false
+            }
+            found = true
+        }
+    }
+    return found
+}
+
+pub fn (types: TypeStore).copy_argument(t: checked::Type) bool {
+    if t.is_number() {
+        return true
+    }
+    let id: ?u32 = t.named_index()
+    if id == null || !types.holds(id) {
+        return false
+    }
+    let item: ?checked::Type = types.array_item(t)
+    return (item != null && item.is_number()) || types.scalar_record(t)
+}
+
+pub fn (prototype: RulesPrototype).written_for(named: bool) ?RulesPrototype {
+    if named {
+        return prototype
+    }
+    return null
+}
+
+pub fn (types: TypeStore).c_fields(
+    src: diag::Source,
+    pkg: ?package::Package,
+    i: u32,
+    diags: mut diag::DiagnosticList,
+) {
+    let header: String
+    if pkg == null {
+        header = "the library's header"
+    } else {
+        header = "${pkg.name}.h"
+    }
+    for field in types.fields(i) {
+        let c: ?Name = field.c_name
+        if c == null {
+            continue
+        }
+        let what: String = "`${last_name(types.row(i).name)}` is an `export struct` ${header} defines, and its field `${field.name}` is a `${c.text}`"
+        types.c_in_export(null, [], src, c.start, c.text, field.type, what, header, true, mut diags)
+    }
+}
+
+// What a raw data pointer, nullable or not, points to. `void` is `AnyPtr`.
+fn (types: TypeStore).raw_pointee(t: checked::Type) ?checked::Type {
+    if t.depth() > 1 {
+        return null
+    }
+    let item: ?checked::Type = types.pointee(t.base())
+    if item != null {
+        let shell: ?ForeignLayout = types.record_layout(item)
+        if shell != null && (shell.signature != null || shell.callback != null) {
+            return null
+        }
+    }
+    return item
+}
+
+pub fn (h: ForeignHeader).extern_name(name: String) String {
+    return c_table::SymbolRole.Call.internal_symbol([h.prefix.clone(), name.clone()])
+}
+
+pub fn (types: TypeStore).c_row(t: checked::Type) bool {
+    let id: ?u32 = t.named_index()
+    return id != null && types.holds(id) && types.row(id).c_record != null
+}
+
+// A raw pointer, or an array, a C struct or an `export struct` that holds one.
+// None of them holds itself, so this ends.
+pub fn (types: TypeStore).reaches_c(t: checked::Type) bool {
+    let id: ?u32 = t.base().named_index()
+    if id == null || !types.holds(id) {
+        return false
+    }
+    let row: TypeRow = types.row(id)
+    if row.args.len() == 1 && row.generic != id {
+        if row.pointer {
+            return types.c_function(t.base()) == null
+        }
+        if row.array != null {
+            return types.reaches_c(row.args[0])
+        }
+    }
+    if !row.exported && row.c_record == null {
+        return false
+    }
+    for f in types.fields(id) {
+        if types.reaches_c(f.type) {
+            return true
+        }
+    }
+    return false
+}
+
+// A pointer obtained from a local place may be legal to hold even when
+// its pointee cannot be named in a written Ptr<T> outside std.
+pub fn (types: TypeStore).written_pointee(to: checked::Type) bool {
+    if to.is_number() || to == checked::BOOL || to == checked::VOID {
+        return true
+    }
+    let id: ?u32 = to.base().named_index()
+    if id == null || !types.holds(id) {
+        return false
+    }
+    let row: TypeRow = types.row(id)
+    if to.is_optional() {
+        return to.depth() == 1 && row.pointer
+    }
+    return row.param || row.pointer || row.exported || row.c_record != null
+}
+
+// A complete C record, like a scalar, has its native representation
+// at the local or indexed storage. A container of records need not.
+pub fn (types: TypeStore).native_storage(t: checked::Type) bool {
+    let id: ?u32 = t.named_index()
+    return t.is_number() || (id != null && types.holds(id) && types.row(id).c_record != null)
+}
+
+pub fn (types: TypeStore).foreign_pointer(t: checked::Type) bool {
+    let id: ?u32 = t.base().named_index()
+    if id == null || t.depth() > 1 || !types.holds(id) {
+        return false
+    }
+    let item: ?checked::Type = types.pointee(t.base())
+    return item != null && (item == checked::VOID || item == checked::BOOL || item.is_number())
+}
+
+// Pointers to opaque C records are valid parameters, but dereferencing
+// one requires a complete layout as well as a plain payload.
+pub fn (types: TypeStore).sized_record(t: checked::Type) bool {
+    let layout: ?ForeignLayout = types.record_layout(t)
+    if layout != null {
+        return layout.unbuilt == null
+    }
+    let id: ?u32 = t.named_index()
+    return id != null && types.holds(id) && types.row(id).exported
+}

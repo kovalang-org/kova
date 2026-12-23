@@ -1,0 +1,92 @@
+import kova_compiler::ast
+import kova_compiler::checked
+import kova_compiler::std_assets
+
+// The installed prefix of declaration data is read lazily from the image.
+pub struct ConstantOrigin {
+    pub name: String,
+    pub through: ?String,
+}
+
+pub struct ConstantRow {
+    pub start: u32,
+    pub name_start: u32,
+    // Installed declarations have no local AST from which to read the name.
+    pub installed_name: ?String = null,
+    // Local AST references are relative to access.src, never the reading file.
+    pub decl: ?ast::Const = null,
+    pub installed_type_start: ?u32 = null,
+    pub written_var: bool = false,
+    pub access: MemberAccess,
+    pub type: checked::Type,
+    // Image object offset in the prefix, otherwise a package ConstPart.
+    pub value: ?u32,
+    pub state: ConstState = ConstState.Unchecked,
+    pub used: bool = false,
+    pub empty_at: ?u32 = null,
+    pub c_from: ?ConstantOrigin = null,
+    pub line: u32,
+}
+
+pub fn (p: Prefix).constant_row(slot: u32) ConstantRow!RowError {
+    if p.live.len() != 0 {
+        return p.live[0].constants.rows[usize(slot)].clone()
+    }
+    let row: []u8 = try p.row(
+        std_assets::PrefixSection.Constants,
+        usize(slot),
+        row_kind("checker.tables.Constant"),
+    )
+    var c = In{ form: RefForm.Image, .. }
+    let start: u32 = try c->word(row)
+    try c->flag(row)  // declaration visibility
+    try c->maybe_word(row)  // export mark
+    let name: String = try c->text(row)
+    let name_start: u32 = try c->word(row)
+    try c->flag(row)  // name already reported
+    try c->flag(row)  // missing type
+    let type_start: ?u32
+    if try c->flag(row) {
+        try c->bytes(row)  // written type
+        type_start = try c->word(row)
+    } else {
+        type_start = null
+    }
+    try c->word(row)  // written AST object
+    let public: bool = try c->flag(row)
+    let source: SourceRef = try c->source(row)
+    try c->word(row)  // file scope
+    let line: u32 = try c->word(row)
+    let test_only: bool = try c->flag(row)
+    let t: checked::Type = try c->type(row)
+    let resolved: u8 = try c->byte(row)
+    let state: u8 = try c->byte(row)
+    let value: ?u32 = try c->maybe_word(row)
+    let folded: ?u32
+    if resolved == 2 && state == 2 {
+        folded = value
+    } else {
+        folded = null
+    }
+    let used: bool = try c->flag(row)
+    let origin: ?ConstantOrigin
+    if try c->flag(row) {
+        origin = ConstantOrigin{ name: try c->text(row), through: try c->maybe_text(row) }
+    } else {
+        origin = null
+    }
+    return ConstantRow{
+        start: start,
+        name_start: name_start,
+        installed_name: own name,
+        installed_type_start: type_start,
+        access: MemberAccess{ src: source, public: public, in_test_file: test_only },
+        type: t,
+        value: folded,
+        state: ConstState.Checked,
+        used: used,
+        c_from: own origin,
+        line: line,
+        ..
+    }
+}

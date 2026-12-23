@@ -1,0 +1,163 @@
+//! Sections of the installed prefix read or written for one table each.
+
+import kova_compiler::ast
+import kova_compiler::checked
+import kova_compiler::diag
+import kova_compiler::std_assets
+
+pub fn (library: Prefix).conformance_slots(
+    iface: u32,
+    object: ?ObjectRef,
+) InstalledMembers!RowError {
+    if object == null {
+        return RowError.Malformed
+    }
+    if library.from_source() {
+        let members: ?InstalledMembers = library.live[0].interfaces.get(iface)
+        if members == null {
+            return RowError.Malformed
+        }
+        return members.clone()
+    }
+    let objects: []u8 = library.section(std_assets::PrefixSection.Objects)
+    let row: []u8 = try object_at(objects, [], object.id, row_kind("checker.tables.Iface"))
+    var out = InstalledMembers{ src: diag::Source.init("", ""), .. }
+    var c = In{ form: RefForm.Image, .. }
+    try c->word(row)  // declaration start
+    try c->flag(row)  // public
+    try c->name(row)
+    try c->paths(row)
+    for _ in 0..<try c->count(row) {
+        try c->frozen_iface_fn(row, mut out.src)
+    }
+    try c->word(row)  // end
+    try c->skip_frozen_iface_slots(row, mut out.src)  // own
+    for _ in 0..<2 {  // parents and ancestors
+        for _ in 0..<try c->count(row) {
+            try c->word(row)
+        }
+    }
+    for _ in 0..<2 {  // dispatch, then statics
+        for _ in 0..<try c->count(row) {
+            let id: u32 = try c->word(row)
+            let header: ast::FnHeader = try c->frozen_iface_fn(row, mut out.src)
+            if try c->flag(row) {  // automatic format
+                continue
+            }
+            let sig: SignatureRow = try library.signature_row(id)
+            out.slots->push(
+                InstalledMember{
+                    callee: own sig.callee,
+                    start: sig.name_start,
+                    header: own header,
+                },
+            )
+        }
+    }
+    try c->flag(row)  // every
+    try c->flag(row)  // errors
+    try c->flag(row)  // threads
+    if c.at != row.len() {
+        return RowError.Malformed
+    }
+    return out
+}
+
+pub fn (r: mut In)->folded_loc(row: []u8, out: mut checked::Bodies) checked::Loc!RowError {
+    return checked::Loc{
+        file: out->intern(try r->text(row)),
+        line: try r->word(row),
+        col: try r->word(row),
+        in_std: try r->flag(row),
+    }
+}
+
+// The installed function std declares for `op` on the bare operand pair
+// `left`, `right`. Null when std declares none.
+pub fn (p: Prefix).operator_slot(op: u8, left: checked::Type, right: checked::Type) ?u32!RowError {
+    if p.live.len() != 0 {
+        for d in p.live[0].operators {
+            if d.op == op && d.left == left && d.right == right {
+                return d.slot
+            }
+        }
+        return null
+    }
+    let section: std_assets::PrefixSection = std_assets::PrefixSection.Operators
+    for i in 0..<try p.count(section) {
+        let bucket: []u8 = try p.row(section, i, 0)
+        var c = In{ .. }
+        for _ in 0..<try c->count(bucket) {
+            let tag: u8 = try c->byte(bucket)
+            let l: checked::Type = try c->type(bucket)
+            let r: checked::Type = try c->type(bucket)
+            let slot: u32 = try c->word(bucket)
+            if tag == op && l == left && r == right {
+                return slot
+            }
+        }
+        if c.at != bucket.len() {
+            return RowError.Malformed
+        }
+    }
+    return null
+}
+
+// Only the short name is needed to exclude unrelated installed methods.
+// The receiver is near the end of the row; defer decoding until a match.
+pub fn (p: Prefix).builtin_name(slot: u32) String!RowError {
+    let row: []u8 = try p.signature_bytes(slot)
+    var r = In{ form: RefForm.Image, .. }
+    try r->bytes(row)
+    try r->flag(row)
+    try r->flag(row)
+    return try r->text(row)
+}
+
+pub fn (p: Prefix).hashing_slots() ?checked::Hashing!RowError {
+    if p.live.len() != 0 {
+        return p.live[0].hashing
+    }
+    let section: std_assets::PrefixSection = std_assets::PrefixSection.ByName
+    let int: ?u32 = try p.name(section, "std::hash_u64")
+    let string: ?u32 = try p.name(section, "std::hash_string")
+    let mix: ?u32 = try p.name(section, "std::hash_mix")
+    let seed: ?u32 = try p.name(section, "std::os::hash_seed")
+    let bytes: ?u32 = try p.name(section, "std::os::hash_bytes")
+    if int == null || string == null || mix == null || seed == null || bytes == null {
+        return null
+    }
+    return checked::Hashing{ int: int, string: string, mix: mix, seed: seed, bytes: bytes }
+}
+
+// Std's declared `==` or `<` (`op`, an operator's tag) on its declaration
+// `decl`: both operands the declaration. Null when std declares none.
+pub fn (p: Prefix).comparison_slot(op: u8, decl: u32) ?u32!RowError {
+    let t: checked::Type = checked::Type.of_named(decl)
+    return try p.operator_slot(op, t, t)
+}
+
+pub fn (p: Prefix).type_name_bucket(b: usize) List<RulesTypeNameEntry>!RowError {
+    if p.live.len() != 0 {
+        var out = List<RulesTypeNameEntry>.new()
+        for e in p.live[0].type_names.entries() {
+            out->push(RulesTypeNameEntry{ key: e.key.clone(), value: e.value })
+        }
+        return out
+    }
+    let bucket: []u8 = try p.row(std_assets::PrefixSection.TypeByName, b, NAME_BUCKET)
+    var cursor = In{ form: RefForm.Image, .. }
+    var entries = List<RulesTypeNameEntry>.new()
+    for _ in 0..<try cursor->count(bucket) {
+        let key: []u8 = try cursor->bytes(bucket)
+        let value: u32 = try cursor->word(bucket)
+        if value >= p.type_count() {
+            return RowError.Malformed
+        }
+        entries->push(RulesTypeNameEntry{ key: String.over(key).clone(), value: value })
+    }
+    if cursor.at != bucket.len() {
+        return RowError.Malformed
+    }
+    return entries
+}

@@ -3,6 +3,7 @@ import kova_compiler::ast
 import kova_compiler::checked
 import kova_compiler::diag
 import kova_compiler::std_assets
+import kova_compiler::tables
 
 // Both source and declaration order must agree. Walk the declarations
 // once, filling only gaps allowed by an explicit `..` from admitted values.
@@ -28,7 +29,7 @@ fn (s: mut Walk)->record_literal(
     if lit.variant == null {
         s->held_of_record(mut b, id)
     }
-    let row: TypeRow = b.types.row(id)
+    let row: tables::TypeRow = b.types.row(id)
     if row.param || row.iface != null || row.c_record != null {
         return s->no_literal(mut b, src, a, e, lit.type_name, t)
     }
@@ -64,7 +65,7 @@ fn (s: mut Walk)->record_literal(
             )
             return s->proven_part(b, src, a, e, 320)
         }
-        let variants: ?List<Variant> = b.types.variants(id)
+        let variants: ?List<tables::Variant> = b.types.variants(id)
         if variant == null && variants != null && !src.in_std && !s.constant && !s.child {
             s->unknown_variant(src, lit.variant, b.table_type_name(t, src, b.units), variants)
             return s->proven_part(b, src, a, e, 320)
@@ -159,8 +160,8 @@ fn (s: mut Walk)->record_literal(
     var loans = List<checked::Type>.new()
     var values = List<checked::ExprId>.new()
     for i in 0..<count {
-        let source: SourceRef = b.types.row(id).src
-        let field: Field = b.types.members(id, variant)[i]
+        let source: tables::SourceRef = b.types.row(id).src
+        let field: tables::Field = b.types.members(id, variant)[i]
         // A rejected field type is not an inference hole. Without its
         // storage contract a borrowed initializer could escape as owned.
         if field.type == checked::ERR {
@@ -390,7 +391,7 @@ fn (s: mut Walk)->record_literal(
                         s.end_proofs->push(dt)
                         let file: ?u32 = source.declaration_unit()
                         if file != null {
-                            let key: u64 = record_field_key(file, start)
+                            let key: u64 = tables::record_field_key(file, start)
                             let run: ?checked::Run<checked::Type> = b.field_defaults.ends.get(key)
                             if run != null {
                                 for pos in run.start..<run.end() {
@@ -511,10 +512,12 @@ fn (s: mut Walk)->record_literal(
     return t
 }
 
-fn (s: mut Walk)->default_effects(b: BodyInput, source: SourceRef, start: u32) {
+fn (s: mut Walk)->default_effects(b: BodyInput, source: tables::SourceRef, start: u32) {
     let file: ?u32 = source.declaration_unit()
     if file != null {
-        let calls: ?Set<DefaultCall> = b.field_defaults.calls.get(record_field_key(file, start))
+        let calls: ?Set<tables::DefaultCall> = b.field_defaults.calls.get(
+            tables::record_field_key(file, start),
+        )
         if calls != null {
             s.demands->default_reach(calls)
         }
@@ -538,21 +541,21 @@ fn (s: mut Walk)->record_default(
     if !b.types.holds(owner) {
         return null
     }
-    let row: TypeRow = b.types.row(owner)
+    let row: tables::TypeRow = b.types.row(owner)
     if pos >= b.types.fields(owner).len() {
         return null
     }
     if b.types.fields(owner)[pos].type != t {
         return s->container_default(b, instance, owner, pos, t)
     }
-    let field: Field = b.types.fields(owner)[pos]
+    let field: tables::Field = b.types.fields(owner)[pos]
     if field.default == null {
         return null
     }
     // Replay keeps every declaration value, even a closed sibling of an
     // open container default. Share the replay cache rather than a second map.
     let base: checked::Type = checked::Type.of_named(owner)
-    let key = RulesDefaultKey{ decl: owner, field: pos, expr: field.default }
+    let key = tables::RulesDefaultKey{ decl: owner, field: pos, expr: field.default }
     let prior: ?checked::ExprId = s.defaults.cached(base, key)
     if prior != null {
         let slot: ?u32 = s.defaults.specialize_index(key)
@@ -562,14 +565,14 @@ fn (s: mut Walk)->record_default(
         }
         return prior
     }
-    let src: SourceRef = row.src
+    let src: tables::SourceRef = row.src
     let generic: bool = row.generic != null
     if generic && (src.in_std() || t.base().named_index() != null || t.base().is_union()) {
         return null
     }
     let id: ?checked::ExprId
     match src {
-        SourceRef.File => {
+        tables::SourceRef.File => {
             id = s->source_default(b, field.source_key(src.index), field.type, generic)
         }
         _ => id = s->prefix_default(b, owner, pos, field.default)
@@ -582,47 +585,19 @@ fn (s: mut Walk)->record_default(
     return id
 }
 
-fn (types: TypeStore).default_list(t: checked::Type) bool {
-    let id: ?u32 = t.named_index()
-    if id == null || !types.holds(id) {
-        return false
-    }
-    let row: TypeRow = types.row(id)
-    return (
-        row.src.in_std()
-        && row.generic != null
-        && types.holds(row.generic)
-        && types.row(row.generic).name == "List"
-        && types.list_fields(id, false) != null
-    )
-}
-
-fn (types: TypeStore).default_container(t: checked::Type) bool {
-    let id: ?u32 = t.named_index()
-    if id == null || !types.holds(id) {
-        return false
-    }
-    let row: TypeRow = types.row(id)
-    if !row.src.in_std() || row.generic == null || !types.holds(row.generic) {
-        return false
-    }
-    let name: String = types.row(row.generic).name.trim_prefix("std::")
-    return name == "List" || name == "Map" || name == "Set"
-}
-
 // Empty constructors have already folded to a tree of records, integer
 // zeros and null pointers. Specialize its fields from the concrete layout
 // while emitting them, including the nested lists of a Map or Set.
 fn (s: mut Walk)->container_part(
-    types: TypeStore,
-    values: Constants,
+    types: tables::TypeStore,
+    values: tables::Constants,
     at: u32,
     t: checked::Type,
 ) ?checked::ExprId {
-    let part: ConstPart = values.parts[usize(at)]
+    let part: tables::ConstPart = values.parts[usize(at)]
     var fields = List<checked::ExprId>.new()
     match part {
-        ConstPart.Record => {
+        tables::ConstPart.Record => {
             let id: ?u32 = t.named_index()
             if id == null || !types.holds(id) || types.fields(id).len() != usize(part.count) {
                 return null
@@ -636,13 +611,13 @@ fn (s: mut Walk)->container_part(
                 fields->push(value)
             }
         }
-        ConstPart.Pointer => {
+        tables::ConstPart.Pointer => {
             let id: ?u32 = t.named_index()
             if id == null || !types.holds(id) || types.pointee(t) == null {
                 return null
             }
         }
-        ConstPart.Scalar => {
+        tables::ConstPart.Scalar => {
             if part.type != t {
                 return null
             }
@@ -679,8 +654,8 @@ fn (s: mut Walk)->container_default(
     pos: usize,
     t: checked::Type,
 ) ?checked::ExprId {
-    let row: TypeRow = b.types.row(decl)
-    let field: Field = b.types.fields(decl)[pos]
+    let row: tables::TypeRow = b.types.row(decl)
+    let field: tables::Field = b.types.fields(decl)[pos]
     let file: ?u32 = row.src.declaration_unit()
     if (
         file == null
@@ -694,9 +669,9 @@ fn (s: mut Walk)->container_default(
     if root == null {
         return null
     }
-    let key = RulesDefaultKey{ decl: decl, field: pos, expr: field.default }
+    let key = tables::RulesDefaultKey{ decl: decl, field: pos, expr: field.default }
     let owner: checked::Type = checked::Type.of_named(instance)
-    let values: Constants = b.field_defaults.values
+    let values: tables::Constants = b.field_defaults.values
     if !b.types.row(instance).open {
         let prior: ?checked::ExprId = s.defaults.cached(owner, key)
         if prior != null {
@@ -726,10 +701,10 @@ fn (s: mut Walk)->container_default(
         checked::Expr{ type: t, kind: s.out.expr(declared).kind, .. },
     )
     s.defaults.uses->push(
-        RulesDefaultUse{
+        tables::RulesDefaultUse{
             signature: b.fact_key.ordinal,
             owner: owner,
-            site: RulesDefaultSite.Local{ key: key, value: value },
+            site: tables::RulesDefaultSite.Local{ key: key, value: value },
         },
     )
     return value
@@ -747,12 +722,12 @@ fn (s: mut Walk)->dependent_default(
     if s.reason != 0 || (b.types.row(instance).open && !s.events.enabled) {
         return null
     }
-    let field: Field = b.types.fields(instance)[pos].clone()
+    let field: tables::Field = b.types.fields(instance)[pos].clone()
     var c: Rules = s->lend(mut b, src)
     c.ctx.anon = true
     mem::swap(mut c.rows.defaults, mut s.defaults)
     var value: checked::ExprId = c->err_expr()
-    let made: !BodyError = c->use_default(
+    let made: !tables::BodyError = c->use_default(
         checked::Type.of_named(instance),
         field,
         pos,
@@ -772,33 +747,21 @@ fn (s: mut Walk)->prefix_default(
     b: BodyInput,
     owner: u32,
     pos: usize,
-    ref: ?ObjectRef,
+    ref: ?tables::ObjectRef,
 ) ?checked::ExprId {
-    let prefix: ?Prefix = b.types.installed()
+    let prefix: ?tables::Prefix = b.types.installed()
     if prefix == null || owner >= prefix.type_count() || ref == null {
         return null
     }
     if prefix.from_source() {
-        let row: TypeRow = prefix.live[0].types[usize(owner)]
-        let defaults: PackageDefaults = prefix.live[0].defaults
-        let src: SourceRef = row.src
-        match src {
-            SourceRef.Std => {
-                let root: ?u32 = defaults.roots.get(row.fields[pos].source_key(src.index))
-                if root == null {
-                    return null
-                }
-                return defaults.values.literal(mut s.out, root)
-            }
-            _ => return null
-        }
+        return prefix.library_default(mut s.out, owner, pos)
     }
     let objects: []u8 = prefix.section(std_assets::PrefixSection.Objects)
-    let d: RulesImageDefault!RowError = image_default(objects, ref.id)
+    let d: RulesImageDefault!tables::RowError = image_default(objects, ref.id)
     if d.error != null || d.specialize {
         return null
     }
-    let value: ?checked::ExprId!RowError = folded_image(mut s.out, objects, d.value)
+    let value: ?checked::ExprId!tables::RowError = folded_image(mut s.out, objects, d.value)
     if value.error != null {
         return null
     }
@@ -826,7 +789,7 @@ fn (s: mut Walk)->source_default(
         return null
     }
     // Unlike constant references, a default array has no static-array flag.
-    let values: Constants = b.field_defaults.values
+    let values: tables::Constants = b.field_defaults.values
     let run: checked::ExprRun = values.made_kids(mut s.out, root)
     let made: checked::Expr = values.made_part(mut s.out, root, run)
     return s->put_expr(made)
@@ -898,7 +861,7 @@ fn (s: mut Walk)->no_literal(
     }
     let name: String = written.text(src)
     let id: ?u32 = t.named_index()
-    let variants: ?List<Variant>
+    let variants: ?List<tables::Variant>
     if id != null && b.types.holds(id) {
         variants = b.types.variants(id)
     } else {
@@ -943,7 +906,7 @@ fn (s: mut Walk)->no_literal(
 
 // Whether a literal of type `id` would name a field that `src` can't see.
 fn (b: BodyInput).hides_field(src: diag::Source, id: u32) bool {
-    let row: TypeRow = b.types.row(id)
+    let row: tables::TypeRow = b.types.row(id)
     if b.sees_source(src, row.src) || (src.in_std && b.is_from_std(row.src)) {
         return false
     }

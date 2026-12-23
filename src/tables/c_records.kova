@@ -1,0 +1,102 @@
+import kova_compiler::c_table
+import kova_compiler::checked
+
+pub fn (h: ForeignHeader).pointer_shown(spelling: String) ?String {
+    for row in h.table.typedefs() {
+        let t: c_table::Ctype = h.table.type_at(row.value.type_)
+        match t {
+            c_table::Ctype.Record => {
+                let name: []u8 = h.table.bytes(row.name)
+                if h.table.bytes(t.name) == spelling.bytes() && name.len() > 0 && name[0] != '_' {
+                    return null
+                }
+            }
+            _ => {}
+        }
+    }
+    for row in h.table.typedefs() {
+        let t: c_table::Ctype = h.table.type_at(row.value.type_)
+        match t {
+            c_table::Ctype.Pointer => {
+                let name: []u8 = h.table.bytes(row.name)
+                if name.len() == 0 || name[0] == '_' {
+                    continue
+                }
+                let to: c_table::Ctype = h.table.type_at(t.to)
+                match to {
+                    c_table::Ctype.Record => {
+                        if h.table.bytes(to.name) == spelling.bytes() {
+                            return "c::${String.over(name)}"
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+    return null
+}
+
+// The header owns the immutable place step, offset, size and alignment. Keep
+// the member slot and the anonymous bit together: a promoted field starts at
+// the same step but is itself visible. KCR1 uses at least 36 bytes per member
+// in a u32-sized wire, so the slot always fits in 31 bits.
+pub fn placed_member(slot: usize, anonymous: bool) ObjectRef {
+    var id: u32 = u32(slot) << 1
+    if anonymous {
+        id |= 1
+    }
+    return ObjectRef{ id: id }
+}
+
+// Neither anonymous containers nor cached macro expansions are named members.
+pub fn (field: Field).declared_c_field() bool {
+    let ref: ?ObjectRef = field.c
+    return ref == null || (ref.id & (MACRO_FIELD | 1)) == 0
+}
+
+pub fn (h: ForeignHeader).macro_holder(r: ForeignLayout, record: u32) String {
+    let c_type: ?c_table::Span = h.table.records()[usize(record)].value.c_type
+    let holder: String
+    if c_type == null {
+        holder = r.spelling.clone()
+    } else {
+        holder = h.text(c_type)
+    }
+    return holder
+}
+
+// Register the synthetic ordinal and its physical C place together. Both
+// mutations belong to the active body transaction.
+pub fn (types: mut TypeStore)->install_macro_field(
+    s: u32,
+    source: own TypeRow,
+    number: u32,
+    slot: u32,
+    holder: own String,
+    word: own String,
+    last: checked::Type,
+    cf: own RulesCfieldKey,
+) u32 {
+    var changed: TypeRow = own source
+    let result: u32 = u32(changed.parts.fields.len())
+    let entry: u32 = types.c_count(number, HeaderList.MacroFields)
+    changed.parts.fields->push(
+        Field{
+            name: own word,
+            start: 0,
+            type: last,
+            public: true,
+            c: ObjectRef{ id: MACRO_FIELD | entry },
+            ..
+        },
+    )
+    types->replace_type_row(s, own changed)
+    types->add_c_entry(
+        number,
+        HeaderList.MacroFields,
+        HeaderItem{ id: slot, field: RulesMacroField{ holder: own holder, field: own cf }, .. },
+    )
+    return result
+}

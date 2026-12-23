@@ -1,36 +1,45 @@
 import std::testing
-import kova_compiler::checked
 import kova_compiler::c_table
+import kova_compiler::checked
 import kova_compiler::diag
+import kova_compiler::tables
 
 test "callback signatures expand strings and rewind the record and pointer together" {
     var c: Rules = trial_rules()
-    c.input.types->append(TypeRow{ name: "Start", src: SourceRef.Std{ index: 0 }, .. })
-    let shape = FuncShape{
-        modes: List<ParamMode>.from([ParamMode.Borrow, ParamMode.Mut]),
+    c.input.types->append(
+        tables::TypeRow{ name: "Start", src: tables::SourceRef.Std{ index: 0 }, .. },
+    )
+    let shape = tables::FuncShape{
+        modes: List<tables::ParamMode>.from([tables::ParamMode.Borrow, tables::ParamMode.Mut]),
         ret: true,
     }
     let f: checked::Type = try c->types_function(
         own shape,
         [checked::STRING, checked::TYPE_U32, checked::BOOL],
     )
-    let before: JobMark = c.input.types->begin()
+    let before: tables::JobMark = c.input.types->begin()
     let i: u32 = c.input.types.len()
     let text = "export fn(String, mut u32) bool"
     let pointer: checked::Type = try c->fn_pointers_written(0, text, f)
     let record: checked::Type = checked::Type.of_named(i)
     testing::expect(try c->types_pointee(pointer) == record)
-    let layout: ?ForeignLayout = c.input.types.record_layout(record)
+    let layout: ?tables::ForeignLayout = c.input.types.record_layout(record)
     testing::expect(
         layout != null && layout.spelling == "bool (*)(const char *, size_t, uint32_t *)",
     )
     testing::expect(
         layout != null && layout.callback != null && layout.callback.signature.primitive_abi,
     )
+    if layout == null || layout.callback == null {
+        panic("a written callback has a record")
+    }
+    let entry: checked::ExportFnId = layout.callback.id
     testing::expect(try c->fn_pointers_written(0, text, f) == pointer)
     c.input.types->abort(before)
-    testing::expect(c.input.types.len() == i && c.input.types.callback_slots.len() == 0)
+    testing::expect(c.input.types.len() == i)
     testing::expect(try c->fn_pointers_written(0, text, f) == pointer)
+    let again: ?tables::ForeignLayout = c.input.types.record_layout(record)
+    testing::expect(again != null && again.callback != null && again.callback.id == entry)
 }
 
 test "callback pointer values retain the pointee chain across a stack change" {
@@ -38,17 +47,17 @@ test "callback pointer values retain the pointee chain across a stack change" {
     var t: checked::Type = checked::TYPE_U8
     for _ in 0..<1500 {
         t = c.input.types->append(
-            TypeRow{
+            tables::TypeRow{
                 name: "Ptr",
-                src: SourceRef.Std{ index: 0 },
+                src: tables::SourceRef.Std{ index: 0 },
                 args: List<checked::Type>.from([t]),
                 pointer: true,
                 ..
             },
         )
     }
-    var pointees = List<CallbackCtype>.new()
-    let value: CallbackType = try c->fn_pointers_value_of(t, mut pointees)
+    var pointees = List<tables::CallbackCtype>.new()
+    let value: tables::CallbackType = try c->fn_pointers_value_of(t, mut pointees)
     testing::expect(pointees.len() == 1500 && value.text.len() == 1508)
     testing::expect(try c->primitive_export_abi(value.ct, pointees, t))
     let suffix: String = try c->adapter_suffix(t)
@@ -61,27 +70,32 @@ test "C adapter symbols use logical header identity, type arguments and framed m
     for package in ["p", "p", "q"] {
         let i: u32 = c.input.types.len()
         let t: checked::Type = c.input.types->append(
-            TypeRow{
+            tables::TypeRow{
                 name: "c::struct_counter",
-                src: SourceRef.Std{ index: 0 },
-                c_record: ObjectRef{ id: i },
-                identity_header: IdentityHeader{
+                src: tables::SourceRef.Std{ index: 0 },
+                c_record: tables::ObjectRef{ id: i },
+                identity_header: tables::IdentityHeader{
                     package: package.clone(),
                     name: "c.h",
-                    table: ObjectRef{ id: i },
+                    table: tables::ObjectRef{ id: i },
                 },
                 ..
             },
         )
-        let layout = ForeignLayout{ header: i, spelling: "struct counter", record: null, .. }
-        c.input.types->finish_record(i, own layout, List<Field>.new())
+        let layout = tables::ForeignLayout{
+            header: i,
+            spelling: "struct counter",
+            record: null,
+            ..
+        }
+        c.input.types->finish_record(i, own layout, List<tables::Field>.new())
         names->push(try c->adapter_suffix(t))
     }
     testing::expect(names[0] == names[1] && names[1] != names[2])
     testing::expect(names[0].len() == 32 && names[0].ends_with("_struct_counter"))
     testing::expect(c_module("p::a_12::b") == "1p4a_121b")
-    let shape = FuncShape{
-        modes: List<ParamMode>.from([ParamMode.Borrow, ParamMode.Mut]),
+    let shape = tables::FuncShape{
+        modes: List<tables::ParamMode>.from([tables::ParamMode.Borrow, tables::ParamMode.Mut]),
         ret: true,
     }
     let f: checked::Type = try c->types_function(
@@ -94,7 +108,10 @@ test "C adapter symbols use logical header identity, type arguments and framed m
 fn (c: mut Rules)->callback_record() checked::Type {
     c.input.types = boxed()
     let f: checked::Type = c.input.types->function(
-        FuncShape{ modes: List<ParamMode>.from([ParamMode.Borrow]), ret: false },
+        tables::FuncShape{
+            modes: List<tables::ParamMode>.from([tables::ParamMode.Borrow]),
+            ret: false,
+        },
         [checked::BOOL],
     )
     let src = diag::Source.init("callback.kova", "export fn(bool)")
@@ -107,12 +124,12 @@ fn (c: mut Rules)->callback_record() checked::Type {
 test "callback adaptation allows char under a pointer across fresh stacks" {
     var c: Rules = trial_rules()
     let record: checked::Type = c->callback_record()
-    let layout: ?ForeignLayout = c.input.types.record_layout(record)
+    let layout: ?tables::ForeignLayout = c.input.types.record_layout(record)
     if layout == null || layout.callback == null {
         panic("expected a callback")
     }
-    var changed: ForeignLayout = layout.clone()
-    var callback: Callback = layout.callback.clone()
+    var changed: tables::ForeignLayout = layout.clone()
+    var callback: tables::Callback = layout.callback.clone()
     var ends = List<RulesAbiPart>.new()
     for char in [true, false] {
         let byte = c_table::IntType{
@@ -122,11 +139,11 @@ test "callback adaptation allows char under a pointer across fresh stacks" {
             char: char,
             size: false,
         }
-        callback.signature.pointees->push(CallbackCtype.Int{ value: byte })
+        callback.signature.pointees->push(tables::CallbackCtype.Int{ value: byte })
         for _ in 0..<1500 {
             let to: usize = callback.signature.pointees.len() - 1
             callback.signature.pointees->push(
-                CallbackCtype.Pointer{ to: to, const_: false, to_c: "" },
+                tables::CallbackCtype.Pointer{ to: to, const_: false, to_c: "" },
             )
         }
         ends->push(
@@ -134,33 +151,42 @@ test "callback adaptation allows char under a pointer across fresh stacks" {
         )
     }
     changed.callback = own callback
-    c.input.types.records->put(generic_parameter_index(record), own changed)
+    c.input.types->put_layout(tables::generic_parameter_index(record), own changed)
     testing::expect(!try c->same_type(ends[0], ends[1], true, false))
     testing::expect(try c->same_type(ends[0], ends[1], true, true))
 }
 
 test "published callback entries retain their targets and export signature in job order" {
     var c: Rules = trial_rules()
-    c.input.types->append(TypeRow{ name: "Start", src: SourceRef.Std{ index: 0 }, .. })
+    c.input.types->append(
+        tables::TypeRow{ name: "Start", src: tables::SourceRef.Std{ index: 0 }, .. },
+    )
     let f: checked::Type = try c->types_function(
-        FuncShape{ modes: List<ParamMode>.from([ParamMode.Borrow]), ret: false },
+        tables::FuncShape{
+            modes: List<tables::ParamMode>.from([tables::ParamMode.Borrow]),
+            ret: false,
+        },
         [checked::BOOL],
     )
     let t: checked::Type = try c->fn_pointers_written(0, "export fn(bool)", f)
-    let job: JobMark = c.input.types->begin()
-    c.input.types.fn_entries->push(
-        RulesFnEntry{ target: RulesFnEntryTarget.Kova{ func: 4 }, type: t, symbol: "local" },
+    let job: tables::JobMark = c.input.types->begin()
+    c.input.types->add_fn_entry(
+        tables::RulesFnEntry{
+            target: tables::RulesFnEntryTarget.Kova{ func: 4 },
+            type: t,
+            symbol: "local",
+        },
     )
-    c.input.types.fn_entries->push(
-        RulesFnEntry{
-            target: RulesFnEntryTarget.Imported{ name: "f", bridge: "bridge" },
+    c.input.types->add_fn_entry(
+        tables::RulesFnEntry{
+            target: tables::RulesFnEntryTarget.Imported{ name: "f", bridge: "bridge" },
             type: t,
             symbol: "import",
         },
     )
-    c.input.types.fn_entries->push(
-        RulesFnEntry{
-            target: RulesFnEntryTarget.ExternAlias{ name: "g", symbol: "exact" },
+    c.input.types->add_fn_entry(
+        tables::RulesFnEntry{
+            target: tables::RulesFnEntryTarget.ExternAlias{ name: "g", symbol: "exact" },
             type: t,
             symbol: "alias",
         },
