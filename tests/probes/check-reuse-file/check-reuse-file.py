@@ -137,8 +137,15 @@ def main(kova, top):
     # Behind the format's name and the key.
     assert len({data[40:-12] for data in files().values()}) == 1, 'two directories, two records'
 
-    # Nowhere to keep it.
+    # A library that isn't the installed one is told of once, and leaves no file.
     shutil.rmtree(store)
+    library = shutil.copytree(Path(__file__).resolve().parents[3] / 'lib/std', top / 'std')
+    with (library / 'ascii/ascii.kova').open('a') as out:
+        out.write('// Changed.\n')
+    result, _ = check(one, KOVA_SELFHOST_STD_SOURCE=str(library))
+    assert result[0] == 0 and result[2].count('installed std does not match') == 1 and not files(), result
+
+    # Nowhere to keep it.
     store.write_text('')
     assert check(one) == (clean, [])
 
