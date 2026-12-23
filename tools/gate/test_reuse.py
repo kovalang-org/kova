@@ -182,7 +182,7 @@ class DryRun(unittest.TestCase):
     def test_full_lists_the_lanes_it_reuses_and_main_or_a_lane_never_does(self):
         with TemporaryDirectory(prefix='kova-gate-tests.', dir='/var/tmp') as tmp:
             root = Path(tmp)
-            builder = {'manifest': 'pin', 'darwin': None}
+            builder = {'manifest': 'pin', 'darwin': os.environ.get('DARWIN_MANIFEST')}
             main_run(root / 'main' / SHA, options=dict(development_roles(None), builder=builder))
             with (patch.object(seed_build, 'main_builder', return_value=builder),
                   patch.object(t, 'receipt_root', return_value=root), patch.object(t, 'commit', return_value=SHA),
