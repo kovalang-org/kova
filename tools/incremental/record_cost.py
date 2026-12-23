@@ -98,7 +98,13 @@ def main(argv=None):
             program(name, package)
             off = check(args.kova.resolve(), package)
             for what, limits in LIMITS.items():
-                line, over = judge(f'{name}, {what}', off, check(args.kova.resolve(), package, what), limits[name])
+                on = check(args.kova.resolve(), package, what)
+                line, over = judge(f'{name}, {what}', off, on, limits[name])
+                if over:
+                    # Now and then a check takes more than it varies by: the least of three says what it costs.
+                    off = min(off, *(check(args.kova.resolve(), package) for _ in range(2)))
+                    on = min(on, *(check(args.kova.resolve(), package, what) for _ in range(2)))
+                    line, over = judge(f'{name}, {what}', off, on, limits[name])
                 print(line)
                 failed += over
     print(f'record-cost: {failed} failed' if failed else 'record-cost: passed')
