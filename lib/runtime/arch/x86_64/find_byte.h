@@ -35,8 +35,9 @@
 
 #ifndef KOVA_FIND_BYTE_LIBC
 // For the search of one to three bytes (`kova_find_byte`, `kova_find_any`, `kova_find_last_any`,
-// under `core/find.h`): the bytes, each in every lane; the compare of an aligned block with
-// them, all ones in a lane that is one of them; and its mask, `KOVA_FIND_LANE_BITS` a byte.
+// under `core/find.h`), and of two bytes and the control bytes (`kova_find_control`): the bytes, each
+// in every lane; the compare of an aligned block with them, all ones in a lane that is one of them;
+// and its mask, `KOVA_FIND_LANE_BITS` a byte.
 #define KOVA_FIND_LANE_BITS 1
 typedef struct {
     __m128i b0, b1, b2;
@@ -45,13 +46,21 @@ static inline __attribute__((unused)) kova_find_set kova_find_set_of(uint8_t b0,
     return (kova_find_set){_mm_set1_epi8((char)b0), _mm_set1_epi8((char)b1), _mm_set1_epi8((char)b2)};
 }
 typedef __m128i kova_find_eqs;
-// The compare of the block at `at` with the first `n` bytes, `n` a constant where inlined.
-static inline __attribute__((unused, always_inline)) kova_find_eqs kova_find_set_eq(const uint8_t *at, kova_find_set w, int n) {
-    const __m128i x = _mm_load_si128((const __m128i *)at);
+// The compare of the 16 bytes `x` with the first `n` bytes, `n` a constant where inlined; of 4,
+// with the first two and every byte below 0x20.
+static inline __attribute__((unused, always_inline)) kova_find_eqs kova_find_block_eq(__m128i x, kova_find_set w, int n) {
     __m128i eq = _mm_cmpeq_epi8(x, w.b0);
     if (n > 1) eq = _mm_or_si128(eq, _mm_cmpeq_epi8(x, w.b1));
-    if (n > 2) eq = _mm_or_si128(eq, _mm_cmpeq_epi8(x, w.b2));
+    if (n == 3) eq = _mm_or_si128(eq, _mm_cmpeq_epi8(x, w.b2));
+    if (n == 4) eq = _mm_or_si128(eq, _mm_cmpeq_epi8(_mm_min_epu8(x, _mm_set1_epi8(0x1f)), x));
     return eq;
+}
+// The same of the aligned block at `at`, and of the 16 bytes at `at`, aligned or not.
+static inline __attribute__((unused, always_inline)) kova_find_eqs kova_find_set_eq(const uint8_t *at, kova_find_set w, int n) {
+    return kova_find_block_eq(_mm_load_si128((const __m128i *)at), w, n);
+}
+static inline __attribute__((unused, always_inline)) kova_find_eqs kova_find_set_eq_any(const uint8_t *at, kova_find_set w, int n) {
+    return kova_find_block_eq(_mm_loadu_si128((const __m128i *)at), w, n);
 }
 static inline __attribute__((unused, always_inline)) kova_find_eqs kova_find_eqs_or(kova_find_eqs a, kova_find_eqs b) {
     return _mm_or_si128(a, b);

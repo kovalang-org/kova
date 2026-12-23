@@ -1,9 +1,9 @@
-// `kova_find_byte` (`arch/<processor>/find_byte.h`), `kova_find_any`, `kova_find_last_any` and
-// `kova_find` (`find.h`) against byte loops: every alignment and length 0..64 (and lengths about
-// each multiple of 32 to 800) with the byte or part at each place and outside the range, ranges
-// that end or start at a page with no access beside it, random ranges, and a part whose rare
-// bytes are everywhere; on x86-64 with SSE2 alone and with AVX2. `system_cc.test.kova`'s test
-// compiles and runs it.
+// `kova_find_byte` (`arch/<processor>/find_byte.h`), `kova_find_any`, `kova_find_last_any`,
+// `kova_find_control` and `kova_find` (`find.h`) against byte loops: every alignment and
+// length 0..64 (and lengths about each multiple of 32 to 800) with the byte or part at each
+// place and outside the range, ranges that end or start at a page with no access beside it,
+// random ranges, and a part whose rare bytes are everywhere; on x86-64 with SSE2 alone and with
+// AVX2. `system_cc.test.kova`'s test compiles and runs it.
 #define _GNU_SOURCE
 // The wider blocks from 256 bytes in, not a KB, so the lengths below reach them.
 #define KOVA_FIND_WIDE_FROM 256
@@ -68,12 +68,36 @@ static void check_set(const uint8_t *items, size_t count, uint32_t set, const ch
                 (size_t)((uintptr_t)items & 63), count, set, got, want);
 }
 
+// `kova_find_control` for the bytes below 0x20, `a` and `b`.
+static void check_control(const uint8_t *items, size_t count, uint8_t a, uint8_t b, const char *what) {
+    size_t want = 0;
+    while (want < count && items[want] >= 0x20 && items[want] != a && items[want] != b) want++;
+    const size_t got = kova_find_control(items, count, a, b);
+    if (got != want && failures++ < 20)
+        fprintf(stderr, "%s, control: offset %zu count %zu bytes %02x, %02x: got %zu, want %zu\n", what,
+                (size_t)((uintptr_t)items & 63), count, a, b, got, want);
+}
+
+// The search for a control byte with each byte alone in bytes it passes.
+static void controls(void) {
+    static _Alignas(16) uint8_t buf[128];
+    for (int b = 0; b < 256; b++)
+        for (size_t at = 0; at < 100; at++) {
+            memset(buf, at & 1 ? 0x20 : 0xff, sizeof buf);
+            buf[at + 3] = (uint8_t)b;
+            check_control(buf + 3, 100, '"', '\\', "each byte");
+            check_control(buf + 3, 100, 0x7f, 0x7f, "each byte");
+        }
+}
+
 // `kova_find_any` and `kova_find_last_any` for `b` with two other bytes, the same byte three
 // times, and `b` twice with another.
 static void check_any(const uint8_t *items, size_t count, uint8_t b, const char *what) {
     check_set(items, count, b | 0x7a7900u, what);
     check_set(items, count, b * 0x010101u, what);
     check_set(items, count, (uint32_t)b << 16 | (uint32_t)b << 8 | 0x7a, what);
+    check_control(items, count, b, 0x7a, what);
+    check_control(items, count, 0x7a, b, what);
 }
 
 // The places of a range of `count` bytes at `items` a search is tried with its byte at: every
@@ -434,6 +458,7 @@ int main(void) {
     byte_all();
     part_all();
 #endif
+    controls();
     two_way();
     if (failures != 0) {
         fprintf(stderr, "%lu failures\n", failures);

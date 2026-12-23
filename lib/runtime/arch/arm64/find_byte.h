@@ -55,8 +55,9 @@ static inline __attribute__((unused)) uint64_t kova_find_lanes(kova_u8x16 eq) {
 
 #ifndef KOVA_FIND_BYTE_LIBC
 // For the search of one to three bytes (`kova_find_byte`, `kova_find_any`, `kova_find_last_any`,
-// under `core/find.h`): the bytes, each in every lane; the compare of an aligned block with
-// them, all ones in a lane that is one of them; and its mask, `KOVA_FIND_LANE_BITS` a byte.
+// under `core/find.h`), and of two bytes and the control bytes (`kova_find_control`): the bytes, each
+// in every lane; the compare of an aligned block with them, all ones in a lane that is one of them;
+// and its mask, `KOVA_FIND_LANE_BITS` a byte.
 #define KOVA_FIND_LANE_BITS 4
 typedef struct {
     kova_u8x16 b0, b1, b2;
@@ -65,13 +66,19 @@ static inline __attribute__((unused)) kova_find_set kova_find_set_of(uint8_t b0,
     return (kova_find_set){(kova_u8x16){0} + b0, (kova_u8x16){0} + b1, (kova_u8x16){0} + b2};
 }
 typedef kova_u8x16 kova_find_eqs;
-// The compare of the block at `at` with the first `n` bytes, `n` a constant where inlined.
+// The compare of the block at `at` with the first `n` bytes, `n` a constant where inlined; of 4,
+// with the first two and every byte below 0x20.
 static inline __attribute__((unused, always_inline)) kova_find_eqs kova_find_set_eq(const uint8_t *at, kova_find_set w, int n) {
     const kova_u8x16 x = kova_find_load(at);
     kova_u8x16 eq = (kova_u8x16)(x == w.b0);
     if (n > 1) eq |= (kova_u8x16)(x == w.b1);
-    if (n > 2) eq |= (kova_u8x16)(x == w.b2);
+    if (n == 3) eq |= (kova_u8x16)(x == w.b2);
+    if (n == 4) eq |= (kova_u8x16)(x < 0x20);
     return eq;
+}
+// The same of the 16 bytes at `at`, aligned or not: the same load.
+static inline __attribute__((unused, always_inline)) kova_find_eqs kova_find_set_eq_any(const uint8_t *at, kova_find_set w, int n) {
+    return kova_find_set_eq(at, w, n);
 }
 static inline __attribute__((unused, always_inline)) kova_find_eqs kova_find_eqs_or(kova_find_eqs a, kova_find_eqs b) {
     return a | b;

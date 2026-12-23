@@ -229,7 +229,8 @@ static inline __attribute__((unused)) int kova_find_in_set(uint8_t x, uint32_t s
 // `kova_find_byte`, `kova_find_any` and `kova_find_last_any` for `n` different bytes, 1 to 3:
 // those of `set`'s low three, its first `n`, `n` a constant where inlined. Each of the three is
 // one of them (a byte repeated, never a filler): the search that asks the processor first
-// searches again by `set` alone (`kova_find_any_ask`).
+// searches again by `set` alone (`kova_find_any_ask`). Forward, `n` may also be 4, the set of
+// `kova_find_control`, 16 bytes at a time throughout.
 #ifdef KOVA_FIND_LANE_BITS
 // A bit for each of the 16 bytes of the aligned block at `at` (`KOVA_FIND_LANE_BITS` a byte),
 // set where it is one of `w`'s first `n`.
@@ -271,7 +272,7 @@ static inline __attribute__((unused, always_inline)) size_t kova_find_any_n(cons
     // way.
     size_t to = count;
 #ifdef KOVA_FIND_WIDE
-    if (count >= KOVA_FIND_WIDE_FROM + 128) to = KOVA_FIND_WIDE_FROM;
+    if (n < 4 && count >= KOVA_FIND_WIDE_FROM + 128) to = KOVA_FIND_WIDE_FROM;
 again:
 #endif
     for (; to - done >= 64; done += 64, at += 64) {
@@ -389,6 +390,26 @@ static inline __attribute__((unused)) size_t kova_find_any(const uint8_t *items,
 #else
     for (size_t i = 0; i < count; i++)
         if (kova_find_in_set(items[i], set)) return i;
+    return count;
+#endif
+}
+
+// The index of the first of the `count` bytes at `items` that is below 0x20, `a` or `b`, or
+// `count` when there is none. `items` may be NULL when `count` is 0.
+//
+// Where the range holds 16 bytes, the first 16 are one load inside it, with nothing to mask: most
+// of a JSON document's strings end there, and an aligned block costs a dozen instructions more.
+static inline __attribute__((unused)) size_t kova_find_control(const uint8_t *items, size_t count, uint8_t a, uint8_t b) {
+#ifdef KOVA_FIND_LANE_BITS
+    const uint32_t set = (uint32_t)a | (uint32_t)b << 8;
+    if (count < 16) return count == 0 ? 0 : kova_find_any_n(items, count, set, 4);
+    const uint64_t mask = kova_find_eqs_mask(kova_find_set_eq_any(items, kova_find_set_of(a, b, 0), 4));
+    if (mask != 0) return (size_t)__builtin_ctzll(mask) / KOVA_FIND_LANE_BITS;
+    if (count == 16) return count;
+    return 16 + kova_find_any_n(items + 16, count - 16, set, 4);
+#else
+    for (size_t i = 0; i < count; i++)
+        if (items[i] < 0x20 || items[i] == a || items[i] == b) return i;
     return count;
 #endif
 }

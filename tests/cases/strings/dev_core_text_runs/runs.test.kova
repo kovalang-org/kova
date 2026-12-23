@@ -1,0 +1,99 @@
+import std::json
+import std::serde
+import std::testing
+
+// The searches these functions make take 16 bytes at a time. Every length around that, with the
+// byte searched for at every place, must give what a plain loop gives.
+
+// `len` bytes of text, with `byte` at `at`.
+fn text_with(len: usize, at: usize, byte: u8) String {
+    var out = ""
+    for i in 0..<len {
+        if i == at {
+            out->push(byte)
+        } else {
+            out->push('a' + u8(i % 26))
+        }
+    }
+    return out
+}
+
+test "the last of a byte, at every place in runs of 0 to 65 bytes" {
+    let none: ?usize = null  // a search that finds nothing; `== null` would ask for `contains`
+    for len in 0..=65 {
+        for start in 0..<17 {
+            // The byte lies just outside the run on both sides, where a search must not look.
+            var held = List<u8>.filled(start + len + 2, 'x')
+            held[start] = '/'
+            held[start + len + 1] = '/'
+            testing::expect(
+                String.over(held[(start + 1)..<(start + 1 + len)]).last_index_of("/") == none,
+            )
+            for at in 0..<len {
+                held[start + 1] = '/'
+                held[start + 1 + at] = '/'
+                let run = String.over(held[(start + 1)..<(start + 1 + len)])
+                testing::expect(run.last_index_of("/") == at)
+                held[start + 1] = 'x'
+                held[start + 1 + at] = 'x'
+            }
+        }
+    }
+    let long = "/${"x".repeat(5000)}"
+    testing::expect(long.last_index_of("/") == 0 && long[1..].last_index_of("/") == none)
+}
+
+// How JSON writes `byte` in a string.
+fn written(byte: u8) String {
+    match byte {
+        '"' => return "\\\""
+        '\\' => return "\\\\"
+        '\n' => return "\\n"
+        '\r' => return "\\r"
+        '\t' => return "\\t"
+        0x08 => return "\\b"
+        0x0c => return "\\f"
+        0..=0x07, 0x0b, 0x0e..=0x1f => return "\\u${byte:04X}"
+        _ => {
+            var one = ""
+            one->push(byte)
+            return one
+        }
+    }
+}
+
+test "each ASCII byte in a JSON string, written, read back and refused where it is bare" {
+    for len in [_]usize([1, 2, 5, 6, 15, 16, 17, 33, 65]) {
+        for at in [_]usize([0, len / 2, len - 1]) {
+            for b in 0..<128 {
+                let byte = u8(b)
+                let text: String = text_with(len, at, byte)
+                let json: String = try json::serialize(text)
+                testing::expect(json == "\"${text[..<at]}${written(byte)}${text[(at + 1)..]}\"")
+                testing::expect(try json::deserialize<String>(own json) == text)
+                if byte < 0x20 {
+                    let bare: String!serde::DocumentError = json::deserialize<String>("\"${text}\"")
+                    testing::expect(bare.error != null && bare.error.offset == at + 1)
+                }
+            }
+        }
+    }
+}
+
+test "escapes side by side, an open string and broken UTF-8 in JSON" {
+    let dense = "\"\"\\\\\n\n\x01é\"é\\"
+    let json: String = try json::serialize(dense)
+    testing::expect(json == "\"\\\"\\\"\\\\\\\\\\n\\n\\u0001é\\\"é\\\\\"")
+    testing::expect(try json::deserialize<String>(own json) == dense)
+    for len in 0..=33 {
+        let text: String = text_with(len, len, 0)
+        let open: String!serde::DocumentError = json::deserialize<String>("\"${text}")
+        testing::expect(open.error != null && open.error.offset == len + 1)
+        for at in 0..<len {
+            let broken: String!serde::DocumentError = json::deserialize<String>(
+                "\"${text_with(len, at, 0xff)}\"",
+            )
+            testing::expect(broken.error != null && broken.error.offset == at + 1)
+        }
+    }
+}

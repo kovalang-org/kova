@@ -313,6 +313,13 @@ KOVA_RT size_t kova_os_find_byte(const uint8_t *items, size_t count, uint8_t b, 
     return kova_find_byte(items, count, b);
 }
 
+// `os::find_control(bytes, a, b)`: the index of the first of the `count` bytes at `items` that
+// is a control byte, below 0x20, or `a` or `b`; `count` when there is none.
+KOVA_RT size_t kova_os_find_control(const uint8_t *items, size_t count, uint8_t a, uint8_t b, const char *at) {
+    (void)at;
+    return kova_find_control(items, count, a, b);
+}
+
 // `os::find(bytes, part)`: where the first match of the `n` bytes at `part`, one or more,
 // starts in the `count` at `items`, or `count` when there is none (`find.h`).
 KOVA_RT size_t kova_os_find(const uint8_t *items, size_t count, const uint8_t *part, size_t n, const char *at) {
@@ -320,14 +327,16 @@ KOVA_RT size_t kova_os_find(const uint8_t *items, size_t count, const uint8_t *p
     return kova_find(items, count, part, n);
 }
 
-// `os::find_last(bytes, part)`: where the last match starts, else `count`. A loop for one
-// byte (`memrchr` is GNU's alone); for more, Go's `LastIndex`: a rolling hash of the window
-// from the end, compared with the part's where the hashes agree, linear in `count` but for
-// collisions. The hash is `uint32_t`, whose overflow wraps, as Go's does.
+// `os::find_last(bytes, part)`: where the last match starts, else `count`. For one byte, a loop
+// over up to 16, where it costs no more than the search of `find.h`, and that search over more;
+// for more bytes, Go's `LastIndex`: a rolling hash of the window from the end, compared with
+// the part's where the hashes agree, linear in `count` but for collisions. The hash is
+// `uint32_t`, whose overflow wraps, as Go's does.
 KOVA_RT size_t kova_os_find_last(const uint8_t *items, size_t count, const uint8_t *part, size_t n, const char *at) {
     (void)at;
     if (count < n) return count;
     if (n == 1) {
+        if (count > 16) return kova_find_last_any(items, count, part[0] * 0x010101u);
         for (size_t i = count; i > 0; i--)
             if (items[i - 1] == part[0]) return i - 1;
         return count;
