@@ -2,7 +2,3 @@
 struct big {
     char bytes[1ULL << 55];
 };
-
-struct refused {
-    char bytes[1ULL << 61];
-};

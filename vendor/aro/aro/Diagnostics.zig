@@ -316,6 +316,8 @@ output: union(enum) {
     to_list: struct {
         messages: std.ArrayList(Message) = .empty,
         arena: std.heap.ArenaAllocator,
+        /// kova: whether a message, once in the list, ends the reading, as a fatal error does.
+        last: ?*const fn (Message) bool = null,
     },
     ignore,
 },
@@ -585,6 +587,7 @@ fn addMessage(d: *Diagnostics, msg: Message) Compilation.Error!void {
                 .extension = msg.extension,
                 .location = msg.location,
             });
+            if (list.last) |last| if (last(msg)) return error.FatalError;
         },
     }
 }

@@ -1398,7 +1398,8 @@ fn decl(p: *Parser) Error!bool {
         switch (p.tok_ids[decl_spec_start]) {
             .asterisk, .l_paren => {},
             .identifier, .extended_identifier => switch (p.tok_ids[decl_spec_start + 1]) {
-                .identifier, .extended_identifier => {
+                // kova: `FILE *f(void);` too.
+                .identifier, .extended_identifier, .asterisk => {
                     // The most likely reason for `identifier identifier` is
                     // an unknown type name.
                     try p.err(p.tok_i, .unknown_type_name, .{p.tokSlice(p.tok_i)});
@@ -4234,12 +4235,18 @@ fn directDeclarator(
                 .old_style;
         } else if (p.tok_ids[p.tok_i] == .identifier or p.tok_ids[p.tok_i] == .extended_identifier) {
             base_declarator.old_style_func = p.tok_i;
+            const first_name = p.tok_i; // kova
             try p.syms.pushScope(p);
             defer p.syms.popScope();
 
             func_ty.kind = .old_style;
             while (true) {
                 const name_tok = try p.expectIdentifier();
+                // kova: `uint64_t x` is a parameter of an unknown type, no name in a list.
+                switch (p.tok_ids[p.tok_i]) {
+                    .comma, .r_paren => {},
+                    else => try p.err(name_tok, .unknown_type_name, .{p.tokSlice(name_tok)}),
+                }
                 const interned_name = try p.comp.internString(p.tokSlice(name_tok));
                 const param_node = try p.addNode(.{ .param = .{
                     .name_tok = name_tok,
@@ -4257,6 +4264,12 @@ fn directDeclarator(
                 if (p.eatToken(.comma) == null) break;
             }
             func_ty.params = p.param_buf.items[param_buf_top..];
+            // kova: a list of names without types stands only before a function's body.
+            const bodyless = kind == .param or (p.tok_ids[p.tok_i] == .r_paren and switch (p.tok_ids[p.tok_i + 1]) {
+                .semicolon, .comma, .equal => true,
+                else => false,
+            });
+            if (bodyless) try p.err(first_name, .unknown_type_name, .{p.tokSlice(first_name)});
         } else {
             try p.err(p.tok_i, .expected_param_decl, .{});
         }
@@ -4310,7 +4323,11 @@ fn paramDecls(p: *Parser) Error!?[]Type.Func.Param {
         } else if (p.param_buf.items.len == param_buf_top) {
             return null;
         } else blk: {
-            try p.err(p.tok_i, .missing_type_specifier, .{});
+            // kova: named where it can only be a type.
+            switch (p.tok_ids[p.tok_i]) {
+                .identifier, .extended_identifier => try p.err(p.tok_i, .unknown_type_name, .{p.tokSlice(p.tok_i)}),
+                else => try p.err(p.tok_i, .missing_type_specifier, .{}),
+            }
             break :blk DeclSpec{ .qt = .int };
         };
 
@@ -7491,7 +7508,8 @@ pub const Result = struct {
 
     fn shouldEval(a: *Result, b: *Result, p: *Parser, eval: bool) Error!bool {
         if (!eval) return false;
-        if (a.val.opt_ref != .none and b.val.opt_ref != .none)
+        // kova: an invalid result has no size to fold at.
+        if (!a.qt.isInvalid() and a.val.opt_ref != .none and b.val.opt_ref != .none)
             return true;
 
         try a.saveValue(p);
@@ -8958,7 +8976,9 @@ fn computeOffsetExtra(p: *Parser, node: Node.Index, offset_so_far: *Value) !Valu
         .decl_ref_expr => return p.pointerValue(node, offset_so_far.*),
         .array_access_expr => |access| {
             const index_val = p.tree.value_map.get(access.index) orelse return .{};
-            var size = try Value.int(access.qt.sizeof(p.comp), p.comp);
+            // kova: an index that is no integer and items of an incomplete type, both reported, give no offset.
+            if (p.comp.interner.get(index_val.ref()) != .int) return .{};
+            var size = try Value.int(access.qt.sizeofOrNull(p.comp) orelse return .{}, p.comp);
             const mul_overflow = try size.mul(size, index_val, p.comp.type_store.ptrdiff, p.comp);
 
             const add_overflow = try offset_so_far.add(size, offset_so_far.*, p.comp.type_store.ptrdiff, p.comp);

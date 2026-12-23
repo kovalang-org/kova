@@ -210,7 +210,9 @@ pub const QualType = packed struct(u32) {
 
     pub fn @"type"(qt: QualType, comp: *const Compilation) Type {
         switch (qt._index) {
-            .invalid => unreachable,
+            // kova: what an expression has after an error in it, as in the probe of a macro. Aro parses on, and
+            // asks for the type in more places than check `isInvalid` first: `void` has no parts to ask for.
+            .invalid => return .void,
             .auto_type => unreachable,
             .c23_auto => unreachable,
             .declarator_combine => unreachable,
@@ -2931,6 +2933,22 @@ pub const Builder = struct {
     pub fn finish(b: Builder) Parser.Error!QualType {
         const qt: QualType = switch (b.type) {
             .none => blk: {
+                // kova: what stands before a declared name or a `*` is a type, as in `const uint64_t *x`.
+                const toks = b.parser.tok_ids[b.parser.tok_i..];
+                if (toks.len > 1) switch (toks[0]) {
+                    .identifier, .extended_identifier => switch (toks[1]) {
+                        .identifier, .extended_identifier, .asterisk, .r_paren => {
+                            try b.parser.err(b.parser.tok_i, .unknown_type_name, .{b.parser.tokSlice(b.parser.tok_i)});
+                            break :blk .invalid;
+                        },
+                        .l_paren => if (toks.len > 2 and toks[2] == .asterisk) {
+                            try b.parser.err(b.parser.tok_i, .unknown_type_name, .{b.parser.tokSlice(b.parser.tok_i)});
+                            break :blk .invalid;
+                        },
+                        else => {},
+                    },
+                    else => {},
+                };
                 if (b.parser.comp.langopts.standard.atLeast(.c23)) {
                     try b.parser.err(b.parser.tok_i, .missing_type_specifier_c23, .{});
                 } else {

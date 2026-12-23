@@ -68,7 +68,9 @@ pub const Environment = struct {
 /// Both the table and Aro's scratch live until the caller has encoded the result.
 pub fn read(arena: Allocator, io: Io, environment: ?Environment, target: Target, path: []const u8, text: ?[]const u8, names: []const []const u8, trace: ?InputTrace, used: ?*Profile) !Table {
     const native = environment != null and target.eql(host.target);
-    var diagnostics: aro.Diagnostics = .{ .output = .{ .to_list = .{ .arena = .init(arena) } } };
+    // The first error in the header ends the reading: Aro's guesses after one give errors that the
+    // fix of the first removes, and types that nothing here could use.
+    var diagnostics: aro.Diagnostics = .{ .output = .{ .to_list = .{ .arena = .init(arena), .last = headerError } } };
     var comp = try aro.Compilation.init(.{ .gpa = arena, .arena = arena, .io = io, .diagnostics = &diagnostics, .environ_map = null });
     if (environment) |env| comp.environment.source_date_epoch = env.source_date_epoch;
     comp.input_trace = trace;
@@ -94,58 +96,38 @@ pub fn read(arena: Allocator, io: Io, environment: ?Environment, target: Target,
         .dynamic_linker = comp.target.dynamic_linker,
     } else null);
     try searchPath(&comp, arena, environment, native, if (used) |p| p.includes else null);
-    const builtin_macros = try comp.generateBuiltinMacros(driver.system_defines);
 
     var r: Reader = .{ .arena = arena, .comp = &comp, .table = .{ .target = target } };
-    var pp = try aro.Preprocessor.init(&comp, .{ .base_file = source.id });
-    preprocess(&pp, source, builtin_macros, command_line) catch |err| switch (err) {
-        error.FatalError => return r.finish(&diagnostics, null),
+    // Null where an error ended the reading.
+    const probed = r.declarations(&diagnostics, driver.system_defines, source, command_line, names) catch |err| switch (err) {
+        error.FatalError => null,
         else => |e| return e,
     };
+    return r.finish(&diagnostics, probed);
+}
 
-    // Every macro the files define; the probe for those named.
-    var probed: std.ArrayList([]const u8) = .empty;
-    var probe: Io.Writer.Allocating = .init(arena);
-    for (pp.defines.keys(), pp.defines.values()) |name, *macro| {
-        if (macro.isBuiltin()) continue;
-        const id = macro.loc.id;
-        if (id == aro.Source.Id.generated or id == builtin_macros.id or id == command_line.id) continue;
-        var m: Macro = .{ .function_like = macro.is_func, .params = &.{}, .at = whereOf(&comp, macro.loc) };
-        if (macro.is_func) {
-            const params = try arena.alloc([]const u8, macro.params.len);
-            for (params, macro.params) |*p, q| p.* = try arena.dupe(u8, q);
-            m.params = params;
-        } else m.path = try fieldPath(arena, &pp, macro.tokens);
-        if (!macro.is_func and named(names, name)) {
-            if (try expressionless(macro.tokens)) |why| {
-                m.why = why;
-            } else {
-                try probe.writer.print("static const __typeof__({s}) " ++ probe_prefix ++ "{d} = {s};\n", .{ name, probed.items.len, name });
-                try probed.append(arena, name);
-            }
-        }
-        try r.table.macros.put(arena, name, m);
-    }
-    const probe_src = try comp.addSourceFromBuffer(probe_path, probe.written());
-    try pp.addIncludeStart(probe_src.id);
-    // The probe's tokens follow the header's.
-    const probe_start: u32 = @intCast(pp.tokens.len);
-    const eof = pp.preprocess(probe_src) catch |err| switch (err) {
-        error.FatalError => return r.finish(&diagnostics, null),
-        else => |e| return e,
-    };
+/// Whether an error in a probe is the header's: a declaration it doesn't finish runs on into the
+/// probe. After one the header is parsed again without the probe, and if that fails, its error, at
+/// the header's end, takes the place of the probe's.
+fn unfinished(pp: *aro.Preprocessor, diagnostics: *aro.Diagnostics, probe_start: u32, eof: anytype) !bool {
+    const messages = &diagnostics.output.to_list.messages;
+    for (messages.items) |msg| {
+        if (isError(msg)) break;
+    } else return false;
+    const probed = messages.*;
+    messages.* = .empty;
+    // The tree in hand reads the tokens it was parsed from.
+    const tokens = pp.tokens;
+    pp.tokens = try tokens.clone(pp.comp.gpa);
+    defer pp.tokens = tokens;
+    pp.tokens.shrinkRetainingCapacity(probe_start);
     try pp.addToken(eof);
-    pp.clearBuffers();
-
-    var tree = aro.Parser.parse(&pp) catch |err| switch (err) {
-        error.FatalError => return r.finish(&diagnostics, null),
+    _ = aro.Parser.parse(pp) catch |err| switch (err) {
+        error.FatalError => return true,
         else => |e| return e,
     };
-    r.tree = &tree;
-    try r.decls();
-    try r.renamed(names, probed.items, probe_start);
-    try r.macroValues(probed.items);
-    return r.finish(&diagnostics, probed.items);
+    messages.* = probed;
+    return false;
 }
 
 /// Preprocesses `source`, after the builtin macros and the command line's, as
@@ -591,6 +573,8 @@ const Reader = struct {
                 const name = probed[k];
                 const m = r.table.macros.getPtr(name).?;
                 if (m.why != null) continue;
+                // An error in the probe, which `finish` gives as the reason.
+                if (v.qt.isInvalid()) continue;
                 const qt = switch (v.qt.type(comp)) {
                     .typeof => |t| t.base,
                     else => v.qt,
@@ -734,20 +718,77 @@ const Reader = struct {
         };
     }
 
+    /// Reads what `source` declares. Gives the macros a probe asked the value of, by the probe's
+    /// lines; null if the probe has the header's error.
+    fn declarations(r: *Reader, diagnostics: *aro.Diagnostics, system_defines: @FieldType(aro.Driver, "system_defines"), source: aro.Source, command_line: aro.Source, names: []const []const u8) !?[]const []const u8 {
+        const arena = r.arena;
+        const comp = r.comp;
+        const builtin_macros = try comp.generateBuiltinMacros(system_defines);
+        var pp = try aro.Preprocessor.init(comp, .{ .base_file = source.id });
+        try preprocess(&pp, source, builtin_macros, command_line);
+
+        // Every macro the files define; the probe for those named.
+        var probed: std.ArrayList([]const u8) = .empty;
+        var probe: Io.Writer.Allocating = .init(arena);
+        // A header that ends in the middle of a declaration fails at this one, which nothing can
+        // come before, instead of taking the first probe's `static const` as its own.
+        try probe.writer.writeAll("_Static_assert(1, \"\"); ");
+        for (pp.defines.keys(), pp.defines.values()) |name, *macro| {
+            if (macro.isBuiltin()) continue;
+            const id = macro.loc.id;
+            if (id == aro.Source.Id.generated or id == builtin_macros.id or id == command_line.id) continue;
+            var m: Macro = .{ .function_like = macro.is_func, .params = &.{}, .at = whereOf(comp, macro.loc) };
+            if (macro.is_func) {
+                const params = try arena.alloc([]const u8, macro.params.len);
+                for (params, macro.params) |*p, q| p.* = try arena.dupe(u8, q);
+                m.params = params;
+            } else m.path = try fieldPath(arena, &pp, macro.tokens);
+            if (!macro.is_func and named(names, name)) {
+                if (try expressionless(macro.tokens)) |why| {
+                    m.why = why;
+                } else {
+                    try probe.writer.print("static const __typeof__({s}) " ++ probe_prefix ++ "{d} = {s};\n", .{ name, probed.items.len, name });
+                    try probed.append(arena, name);
+                }
+            }
+            try r.table.macros.put(arena, name, m);
+        }
+        const probe_src = try comp.addSourceFromBuffer(probe_path, probe.written());
+        try pp.addIncludeStart(probe_src.id);
+        // The probe's tokens follow the header's.
+        const probe_start: u32 = @intCast(pp.tokens.len);
+        const eof = try pp.preprocess(probe_src);
+        try pp.addToken(eof);
+        pp.clearBuffers();
+
+        const tree = try aro.Parser.parse(&pp);
+        if (try unfinished(&pp, diagnostics, probe_start, eof)) return null;
+        r.tree = &tree;
+        try r.decls();
+        try r.renamed(names, probed.items, probe_start);
+        try r.macroValues(probed.items);
+        return probed.items;
+    }
+
     /// The table, with `diagnostics`' errors that aren't on a line of the probe; an error on
     /// one is the reason its macro has no value. `probed` is null when the read stopped.
     fn finish(r: *Reader, diagnostics: *aro.Diagnostics, probed: ?[]const []const u8) !Table {
         var errors: std.ArrayList(Error) = .empty;
         for (diagnostics.output.to_list.messages.items) |msg| {
-            if (msg.kind != .@"error" and msg.kind != .@"fatal error") continue;
-            if (msg.location) |loc| if (std.mem.eql(u8, loc.path, probe_path)) {
+            if (!isError(msg)) continue;
+            if (onProbe(msg)) {
+                const loc = msg.location.?;
                 if (probed) |p| if (loc.line_no >= 1 and loc.line_no <= p.len) {
                     const m = r.table.macros.getPtr(p[loc.line_no - 1]).?;
-                    if (m.why == null) m.why = "not an expression";
+                    // One that may name a field, as `st_mtim.tv_sec`, declares nothing it should.
+                    if (m.why == null) m.why = if (m.path.len == 0 and std.mem.startsWith(u8, msg.text, "use of undeclared identifier"))
+                        try r.arena.dupe(u8, msg.text)
+                    else
+                        "not an expression";
                     _ = r.table.constants.swapRemove(p[loc.line_no - 1]);
                 };
                 continue;
-            };
+            }
             const loc = msg.location orelse std.mem.zeroes(aro.Source.ExpandedLocation);
             try errors.append(r.arena, .{
                 .file = try r.arena.dupe(u8, if (loc.path.len == 0) "c.h" else loc.path),
@@ -768,6 +809,19 @@ const Reader = struct {
         return r.table;
     }
 };
+
+fn headerError(msg: aro.Diagnostics.Message) bool {
+    return isError(msg) and !onProbe(msg);
+}
+
+fn isError(msg: aro.Diagnostics.Message) bool {
+    return msg.kind == .@"error" or msg.kind == .@"fatal error";
+}
+
+/// Whether `msg` is about the probe, not the header.
+fn onProbe(msg: aro.Diagnostics.Message) bool {
+    return if (msg.location) |loc| std.mem.eql(u8, loc.path, probe_path) else false;
+}
 
 /// Of the probe's name `name_tok`, the index of its macro; null for any other token.
 fn probeIndex(tree: *const aro.Tree, name_tok: aro.Tree.TokenIndex) ?usize {

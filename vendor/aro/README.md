@@ -44,6 +44,17 @@ Each is marked `kova:` in the code. `diff -ru LIB/compiler/aro vendor/aro` shows
 9. `aro/TypeStore.zig`, `Type.Record.Layout`, and `aro/record_layout.zig`, `compute`: a record's layout keeps
    `natural_alignment_bits`, its alignment before its own alignment attribute (its fields' greatest as placed:
    Clang's unadjusted alignment), which AAPCS64 places a record by. Aro folded the attribute in first.
+10. `aro/Diagnostics.zig`, `to_list.last`: ends the reading at a message the caller chooses, as at a fatal error. The
+    reader stops at a header's first error: the rest were Aro's guesses after it, often a dozen for one missing `;`.
+11. `aro/TypeStore.zig`, `type`: an invalid type, what an expression has after an error in it, is `void`. It was
+    undefined behaviour, which crashed `kova` on a macro such as `(*f())` whose call lacks an argument.
+12. `aro/Value.zig`, `realPart`, `imaginaryPart`, `add`, `sub` and `mul`, and `aro/Parser.zig`, `shouldEval` and
+    `computeOffsetExtra`: an operand of a wrong or incomplete type, which has had its error, folds to no value. It was
+    undefined behaviour, as in `&((struct s *)0)[1]` where the header only declares `struct s`.
+13. `aro/Parser.zig`, `decl`, `paramDecls` and `directDeclarator`, and `aro/TypeStore.zig`, `Builder.finish`: a name
+    that can only be a type is `unknown type name 'uint64_t'` wherever it stands, as in Clang. Aro said that `int` was
+    assumed or that a `)` was missing, and took `void (*f)(uint64_t)` for a list of names, which only a function's body
+    may follow.
 
 Added: `build_options.zig` and `system_defaults.zig` (what Zig's build gives Aro: no Tracy, linker defaults
 reading never uses), `builtin_headers.zig` (the builtin headers embedded in `kova`).

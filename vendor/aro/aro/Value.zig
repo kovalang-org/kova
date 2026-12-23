@@ -345,7 +345,7 @@ pub fn realPart(v: Value, comp: *Compilation) !Value {
             .cf80 => |components| .{ .float = .{ .f80 = components[0] } },
             .cf128 => |components| .{ .float = .{ .f128 = components[0] } },
         }),
-        else => unreachable,
+        else => .{}, // kova: a string or a function, already reported
     };
 }
 
@@ -360,7 +360,7 @@ pub fn imaginaryPart(v: Value, comp: *Compilation) !Value {
             .cf80 => |components| .{ .float = .{ .f80 = components[1] } },
             .cf128 => |components| .{ .float = .{ .f128 = components[1] } },
         }),
-        else => unreachable,
+        else => .{}, // kova: a string or a function, already reported
     };
 }
 
@@ -561,6 +561,11 @@ pub fn add(res: *Value, lhs: Value, rhs: Value, qt: QualType, comp: *Compilation
         return mul_overflow or add_overflow;
     }
 
+    // kova: no number, as a pointer with something it can't be added to, folds to no value.
+    if (lhs_key != .int or rhs_key != .int) {
+        res.* = .{};
+        return false;
+    }
     var lhs_space: BigIntSpace = undefined;
     var rhs_space: BigIntSpace = undefined;
     const lhs_bigint = lhs_key.toBigInt(&lhs_space);
@@ -645,6 +650,11 @@ pub fn sub(res: *Value, lhs: Value, rhs: Value, qt: QualType, elem_size: u64, co
         return mul_overflow or add_overflow;
     }
 
+    // kova: no number, as a pointer with something it can't be added to, folds to no value.
+    if (lhs_key != .int or rhs_key != .int) {
+        res.* = .{};
+        return false;
+    }
     var lhs_space: BigIntSpace = undefined;
     var rhs_space: BigIntSpace = undefined;
     const lhs_bigint = lhs_key.toBigInt(&lhs_space);
@@ -689,6 +699,11 @@ pub fn mul(res: *Value, lhs: Value, rhs: Value, qt: QualType, comp: *Compilation
         res.* = try intern(comp, .{ .float = f });
         return false;
     } else {
+        // kova: as in `add`.
+        if (comp.interner.get(lhs.ref()) != .int or comp.interner.get(rhs.ref()) != .int) {
+            res.* = .{};
+            return false;
+        }
         var lhs_space: BigIntSpace = undefined;
         var rhs_space: BigIntSpace = undefined;
         const lhs_bigint = lhs.toBigInt(&lhs_space, comp);
