@@ -112,6 +112,8 @@ pub const UNREAD: u32 = u32.MAX
 struct PartAsks {
     packages: cells::Asks,
     origin: cells::Asks,
+    members: cells::Asks,
+    fact: cells::Asks,
 }
 
 pub struct TypeStore {
@@ -246,6 +248,8 @@ pub fn TypeStore.new(prefix: own ?Prefix) TypeStore {
         asks: PartAsks{
             packages: cells::Question.Packages.asked(),
             origin: cells::Question.FirstSource.asked(),
+            members: cells::Question.Members.asked(),
+            fact: cells::Question.Fact.asked(),
         },
         records: cells::Numbered<ForeignLayout>.new(cells::Question.Layout),
         fn_entries: cells::Grown<RulesFnEntry>.new(cells::Question.Entries, 0),
@@ -525,11 +529,50 @@ fn (s: TypeStore).decoded(i: u32) usize {
     return usize(at)
 }
 
+// The parts of type `i`, whose members are asked for.
 fn (s: TypeStore).parts(i: u32) RowParts in s {
     if i < s.frozen_len() {
         return s.prefix_rows[s.decoded(i)].own_parts()
     }
-    return s.rows.at(i).own_parts()
+    s.asks.members.about(u64(i))
+    return s.rows.at_unasked(i).own_parts()
+}
+
+// The parts of type `i`, for who notes what is asked of them.
+fn (s: TypeStore).unasked_parts(i: u32) RowParts in s {
+    if i < s.frozen_len() {
+        return s.prefix_rows[s.decoded(i)].own_parts()
+    }
+    return s.rows.at_unasked(i).own_parts()
+}
+
+fn (s: TypeStore).ask_members(i: u32) {
+    if i >= s.frozen_len() {
+        s.asks.members.about(u64(i))
+    }
+}
+
+// Notes that member `name` of type `i` is asked for: only its own text can be another then.
+fn (s: TypeStore).ask_member(i: u32, name: String) {
+    if i >= s.frozen_len() {
+        s.asks.members.about_name(u64(i), name)
+    }
+}
+
+// The same for who works out `fact`, by which alone the answer can differ.
+fn (s: TypeStore).parts_for(fact: TypeFact, i: u32) RowParts in s {
+    if i < s.frozen_len() {
+        return s.prefix_rows[s.decoded(i)].own_parts()
+    }
+    s.ask_fact(fact, i)
+    return s.rows.at_unasked(i).own_parts()
+}
+
+// Notes that `fact` of type `i` is asked for, also by who has it from an answer that was kept.
+pub fn (s: TypeStore).ask_fact(fact: TypeFact, i: u32) {
+    if i >= s.frozen_len() && s.asks.fact.noted() {
+        s.asks.fact.about(u64(i) | (fact.tag() << 32))
+    }
 }
 
 // Notes row `i` as read.
@@ -546,12 +589,14 @@ pub fn (s: TypeStore).fields(i: u32) []Field in s {
 
 // The place of type `i`'s field `name` among its fields.
 pub fn (s: TypeStore).field(i: u32, name: String) ?u32 {
-    return record_field(s.parts(i).fields, name)
+    s.ask_member(i, name)
+    return record_field(s.unasked_parts(i).fields, name)
 }
 
 pub fn (s: TypeStore).field_at(i: u32, at: u32) Field in s {
-    let own_fields: []Field = s.parts(i).fields
+    let own_fields: []Field = s.unasked_parts(i).fields
     if usize(at) < own_fields.len() {
+        s.ask_member(i, own_fields[usize(at)].name)
         return own_fields[usize(at)]
     }
     // A C record's fields under macros' names follow its own.
@@ -560,6 +605,7 @@ pub fn (s: TypeStore).field_at(i: u32, at: u32) Field in s {
     if layout == null || k >= layout.macros.len() {
         panic("no field ${at} of type ${i}")
     }
+    s.ask_member(i, layout.macros[k].field.name)
     return layout.macros[k].field
 }
 
@@ -570,7 +616,8 @@ pub fn (s: TypeStore).variants(i: u32) ?List<Variant> in s {
 
 // The place of type `i`'s variant `name` among its variants.
 pub fn (s: TypeStore).variant(i: u32, name: String) ?u32 {
-    let variants: ?List<Variant> = s.parts(i).variants
+    s.ask_member(i, name)
+    let variants: ?List<Variant> = s.unasked_parts(i).variants
     if variants == null {
         return null
     }
@@ -584,10 +631,13 @@ pub fn (s: TypeStore).variant(i: u32, name: String) ?u32 {
 
 // Null for a type that is no enum, and past the last.
 pub fn (s: TypeStore).variant_at(i: u32, at: u32) ?Variant in s {
-    let variants: ?List<Variant> = s.parts(i).variants
+    let variants: ?List<Variant> = s.unasked_parts(i).variants
     if variants == null || usize(at) >= variants.len() {
+        // There is none: all of them say so.
+        s.ask_members(i)
         return null
     }
+    s.ask_member(i, variants[usize(at)].name.text)
     return variants[usize(at)]
 }
 
@@ -612,6 +662,23 @@ pub fn (s: TypeStore).lists(i: u32) usize {
     return 1 + variants.len()
 }
 
+// As `lists` and `list`, for who works out `fact` and doesn't need the type to be named for it.
+pub fn (s: TypeStore).lists_for(fact: TypeFact, i: u32) usize {
+    let variants: ?List<Variant> = s.parts_for(fact, i).variants
+    if variants == null {
+        return 1
+    }
+    return 1 + variants.len()
+}
+
+pub fn (s: TypeStore).list_for(fact: TypeFact, i: u32, k: usize) []Field in s {
+    let parts: RowParts = s.parts_for(fact, i)
+    if k == 0 || parts.variants == null {
+        return parts.fields
+    }
+    return parts.variants[k - 1].fields
+}
+
 pub fn (s: TypeStore).list(i: u32, k: usize) []Field in s {
     if k == 0 || !s.row(i).is_enum() {
         return s.fields(i)
@@ -631,12 +698,14 @@ pub fn (s: TypeStore).list_name(i: u32, k: usize) String {
     return "${s.row(i).own_name()}.${variant.name.text}"
 }
 
+// What was kept of type `i`: whether it is plain. Who takes from it whether a view copies asks
+// for `ViewDepth` as well.
 pub fn (s: TypeStore).held(i: u32) HeldState in s {
-    return s.parts(i).held
+    return s.parts_for(TypeFact.Plain, i).held
 }
 
 pub fn (s: TypeStore).thread(i: u32) ThreadState in s {
-    return s.parts(i).thread
+    return s.parts_for(TypeFact.ThreadBound, i).thread
 }
 
 pub fn (s: TypeStore).at(t: checked::Type) ?TypeRow in s {
@@ -1293,8 +1362,8 @@ pub fn (s: TypeStore).plain_named(i: u32, walk: mut PlainWalk) Plainness {
     if r.drops || s.row(r.decl(i)).name == SLICE_DECL {
         return Plainness.Not
     }
-    for k in 0..<s.lists(i) {
-        for f in s.list(i, k) {
+    for k in 0..<s.lists_for(TypeFact.Plain, i) {
+        for f in s.list_for(TypeFact.Plain, i, k) {
             if f.is_indirect {
                 return Plainness.Not
             }
@@ -1304,8 +1373,8 @@ pub fn (s: TypeStore).plain_named(i: u32, walk: mut PlainWalk) Plainness {
         return Plainness.Not
     }
     var unknown = false
-    for k in 0..<s.lists(i) {
-        for f in s.list(i, k) {
+    for k in 0..<s.lists_for(TypeFact.Plain, i) {
+        for f in s.list_for(TypeFact.Plain, i, k) {
             if f.type == checked::ERR {
                 unknown = true
                 continue
@@ -1337,8 +1406,8 @@ pub fn (s: TypeStore).has_handle(i: u32, callbacks: bool) bool {
     }
     // One that was met in a field before has none.
     var met = List<u32>.new()
-    for k in 0..<s.lists(i) {
-        for f in s.list(i, k) {
+    for k in 0..<s.lists_for(TypeFact.Handle, i) {
+        for f in s.list_for(TypeFact.Handle, i, k) {
             if s.pointer_within(f.type, mut met, callbacks) {
                 return true
             }
@@ -1370,7 +1439,7 @@ pub fn (s: TypeStore).pointer_within(t: checked::Type, met: mut List<u32>, callb
     if !r.exported && r.c_record == null {
         return false
     }
-    for f in s.fields(i) {
+    for f in s.list_for(TypeFact.Pointer, i, 0) {
         if s.pointer_within(f.type, mut met, callbacks) {
             return true
         }
@@ -1395,8 +1464,8 @@ pub fn (s: TypeStore).c_owner(i: u32) bool {
     ) {
         return false
     }
-    for k in 0..<s.lists(i) {
-        for f in s.list(i, k) {
+    for k in 0..<s.lists_for(TypeFact.ForeignOwner, i) {
+        for f in s.list_for(TypeFact.ForeignOwner, i, k) {
             if f.c_written != null {
                 return true
             }
@@ -1623,7 +1692,7 @@ pub fn (s: mut TypeStore)->instance(generic: u32, args: []checked::Type) checked
     let name: String = s.instance_name(g, args)
     let d: TypeRow = s.row(g)
     let variants: ?List<Variant>
-    let declared: ?List<Variant> = s.variants(g)
+    let declared: ?List<Variant> = s.unasked_parts(g).variants
     if declared != null {
         var vs = List<Variant>.new()
         for v in declared {

@@ -7,50 +7,106 @@ import kova_compiler::cells
 import kova_compiler::checked
 import kova_compiler::image
 
-// A value moves: it isn't plain data, or that can't be told. For a body a pointer to a C function is
-// plain, for a declaration it isn't.
-const NATURE_MOVES: u32 = 1 << 0
-const NATURE_BODY_MOVES: u32 = 1 << 1
-// Dropping one runs a cleanup; the second looks through a container's items and not into a result.
-const NATURE_CLEANUP: u32 = 1 << 2
-const NATURE_ITEMS_CLEANUP: u32 = 1 << 3
-const NATURE_NO_CLONE: u32 = 1 << 4
-const NATURE_THREAD_BOUND: u32 = 1 << 5
-// It holds a pointer or a function, anywhere, or a pointer in place, as an exported struct may.
-const NATURE_ADDRESS: u32 = 1 << 6
-const NATURE_POINTER: u32 = 1 << 7
-const NATURE_DATA_POINTER: u32 = 1 << 8
-const NATURE_PUBLIC_FIELD: u32 = 1 << 9
-// It has a function on a value besides `cleanup`.
-const NATURE_VALUE_FUNCTION: u32 = 1 << 10
-// Exported, with numbers and `bool`s alone.
-const NATURE_EXPORTED_NUMBERS: u32 = 1 << 11
-// It holds a lock, or an end of a channel.
-const NATURE_LOCK: u32 = 1 << 12
-const NATURE_CHANNEL: u32 = 1 << 13
-const NATURE_ENUM: u32 = 1 << 14
-// A pointer in a field of it makes a value its owner; the second leaves out pointers to C functions.
-const NATURE_HANDLE: u32 = 1 << 15
-const NATURE_DATA_HANDLE: u32 = 1 << 16
-
-// How deep the types lie that a view of it copies, and one more; 0 if a view of it has its address.
-const NATURE_DEPTH: u32 = 17
-
-// It is or holds what a block must hold, to who doesn't see its fields; the second to everyone.
-const NATURE_GUARD: u32 = 1 << 22
-const NATURE_BARE_GUARD: u32 = 1 << 23
-
-// Its size: 0 for no bytes, else one more than the power of two at or above it. Unknown of an
-// interface, and of a type with parameters: a parameter may be anything, so the bits of such a type
-// are set by that alone and don't show what else it holds. A change of its declaration may be any.
-const NATURE_SIZE: u32 = 24
-const SIZE_UNKNOWN: u32 = 255
-
-pub struct Nature {
-    pub bits: u32,
-    // Of the interfaces it implements, whoever says so, or extends, and of whether it holds a clock.
-    pub interfaces: u32,
+// What a check can learn of a type without the name of a member of it. A later check compares each of
+// them, so one that is new here is compared from then on.
+pub enum TypeFact {
+    Kind,
+    // Whether a value is plain data, or that can't be told.
+    Plain,
+    // Dropping one runs a cleanup; the second looks through a container's items and not into a result.
+    Cleanup,
+    ItemsCleanup,
+    Clones,
+    ThreadBound,
+    // It holds a pointer or a function, anywhere, or a pointer in place, as an exported struct may.
+    Address,
+    Pointer,
+    // A pointer in a field of it makes a value its owner.
+    Handle,
+    // It has a C struct in a field, so a value is its owner.
+    ForeignOwner,
+    // How deep the types lie that a view of it copies.
+    ViewDepth,
+    ValueFunction,
+    // Those it implements, whoever says so, or extends.
+    Interfaces,
+    // Which ends of channels it holds.
+    ChannelEnds,
+    // What a block must hold, and who sees its fields.
+    Guards,
+    Clock,
+    // Its values have no bytes: however many there are in an array, it isn't too big.
+    Empty,
+    // It is, or has a field that is, what C can reach.
+    ReachesC,
+    KeepsC,
+    // An enum whose variants hold nothing.
+    NamesAlone,
+    // All that it holds can be shown.
+    Shown,
 }
+
+// Each at the place of its tag.
+pub const FACTS: [_]TypeFact = [
+    TypeFact.Kind,
+    TypeFact.Plain,
+    TypeFact.Cleanup,
+    TypeFact.ItemsCleanup,
+    TypeFact.Clones,
+    TypeFact.ThreadBound,
+    TypeFact.Address,
+    TypeFact.Pointer,
+    TypeFact.Handle,
+    TypeFact.ForeignOwner,
+    TypeFact.ViewDepth,
+    TypeFact.ValueFunction,
+    TypeFact.Interfaces,
+    TypeFact.ChannelEnds,
+    TypeFact.Guards,
+    TypeFact.Clock,
+    TypeFact.Empty,
+    TypeFact.ReachesC,
+    TypeFact.KeepsC,
+    TypeFact.NamesAlone,
+    TypeFact.Shown,
+]
+
+pub fn (f: TypeFact).tag() u64 {
+    match f {
+        TypeFact.Kind => return 0
+        TypeFact.Plain => return 1
+        TypeFact.Cleanup => return 2
+        TypeFact.ItemsCleanup => return 3
+        TypeFact.Clones => return 4
+        TypeFact.ThreadBound => return 5
+        TypeFact.Address => return 6
+        TypeFact.Pointer => return 7
+        TypeFact.Handle => return 8
+        TypeFact.ForeignOwner => return 9
+        TypeFact.ViewDepth => return 10
+        TypeFact.ValueFunction => return 11
+        TypeFact.Interfaces => return 12
+        TypeFact.ChannelEnds => return 13
+        TypeFact.Guards => return 14
+        TypeFact.Clock => return 15
+        TypeFact.Empty => return 16
+        TypeFact.ReachesC => return 17
+        TypeFact.KeepsC => return 18
+        TypeFact.NamesAlone => return 19
+        TypeFact.Shown => return 20
+    }
+}
+
+// The one of the two that is asked.
+pub fn cleanup_fact(items: bool) TypeFact {
+    if items {
+        return TypeFact.ItemsCleanup
+    }
+    return TypeFact.Cleanup
+}
+
+// Of a nature: that the facts can't be told, and it is of all that the type holds.
+const HIDES: u64 = 1
 
 pub fn size_class(bytes: u64) u32 {
     if bytes == 0 {
@@ -85,6 +141,10 @@ pub struct Natures {
     met: List<Met>,
     pointers: List<u32> = List<u32>.new(),
     plain: PlainWalk = PlainWalk{ .. },
+    // By row, what its declaration says of its members; 0 if not worked out.
+    said: List<u64>,
+    // By row, the text of an interface: what it asks for isn't among its members.
+    texts: Map<u32, u64> = Map<u32, u64>.new(),
 }
 
 const IN_CLEANUP: usize = 0
@@ -92,16 +152,23 @@ const IN_ITEMS_CLEANUP: usize = 1
 const IN_THREAD_BOUND: usize = 2
 const IN_ADDRESS: usize = 3
 const NOT_CLONED: usize = 4
-const IN_SHARED: usize = 5
+const IN_ENDS: usize = 5
 const IN_GUARDS: usize = 6
 const IN_CLOCK: usize = 7
+const NOT_SHOWN: usize = 8
+const IN_C_FUNCTIONS: usize = 9
+const IN_ALL: usize = 10
 
 pub fn Natures.new(s: TypeStore) Natures {
     var met = List<Met>.new()
-    for _ in 0..=IN_CLOCK {
+    for _ in 0..=IN_ALL {
         met->push(Met{ turns: List<u32>.filled(usize(s.len()), 0), .. })
     }
-    return Natures{ met: own met, .. }
+    return Natures{ met: own met, said: List<u64>.filled(usize(s.len()), 0), .. }
+}
+
+pub fn (n: mut Natures)->interface_text(i: u32, text: u64) {
+    n.texts->put(i, text)
 }
 
 // The rows of the types that the program declares.
@@ -135,7 +202,9 @@ fn (s: TypeStore).is_within(i: u32, question: usize, n: mut Natures) bool {
         IN_ITEMS_CLEANUP => found = s.cleanup_within(t, true, mut met) ?? true
         IN_THREAD_BOUND => found = s.thread_bound_within(t, mut met) != null
         IN_ADDRESS => found = s.holds_address(t, mut met)
+        IN_C_FUNCTIONS => found = s.holds_c_function(t, mut met)
         IN_CLOCK => found = s.clock_in(t, mut met) != null
+        NOT_SHOWN => found = !s.is_shown(t, mut met)
         NOT_CLONED => found = s.cloned_within(t, mut met) != Has.Yes
         _ => panic("no such question")
     }
@@ -145,104 +214,183 @@ fn (s: TypeStore).is_within(i: u32, question: usize, n: mut Natures) bool {
     return found
 }
 
-// Of a type that the program declares. `body_moves` is what a body finds of it when it is given away.
-pub fn (s: TypeStore).nature(i: u32, body_moves: bool, size: u64, n: mut Natures) Nature {
-    let t: checked::Type = checked::Type.of_named(i)
+// All the facts of a type that the program declares, as a later check compares them: a digest of
+// them. Where they can't be told it is of all that the type holds, and `HIDES`: an edit of any of that
+// is another answer, of each type that holds it. So nobody has to ask which it is.
+pub fn (s: TypeStore).nature(i: u32, size: u64, n: mut Natures) u64 {
     let r: TypeRow = s.row(i)
-    var bits: u32 = 0
-    if body_moves {
-        bits |= NATURE_BODY_MOVES
+    // A parameter may be anything, which hides the rest; and what a value behind an interface is
+    // depends on all that the interface asks for. A pointer to a C function owns something to a
+    // declaration and nothing to a body, and what a body found is kept for who asks later.
+    if r.open || r.iface != null || s.is_within(i, IN_C_FUNCTIONS, mut n) {
+        return s.all_held(i, mut n) | HIDES
     }
-    if s.plain_at(t, mut n.plain) != Plainness.Plain {
-        bits |= NATURE_MOVES
+    var all: u64 = 0
+    for kind in FACTS {
+        all = image::wyhash(all ^ s.fact(i, kind, size, mut n), "")
     }
-    for question, bit in [
-        NATURE_CLEANUP,
-        NATURE_ITEMS_CLEANUP,
-        NATURE_THREAD_BOUND,
-        NATURE_ADDRESS,
-        NATURE_NO_CLONE,
-    ] {
-        if s.is_within(i, question, mut n) {
-            bits |= bit
-        }
-    }
-    // The narrower question finds nothing where the wider one does.
-    n.pointers->clear()
-    if s.pointer_within(t, mut n.pointers, false) {
-        bits |= NATURE_POINTER
-        n.pointers->clear()
-        if s.pointer_within(t, mut n.pointers, true) {
-            bits |= NATURE_DATA_POINTER
-        }
-    }
-    if s.has_handle(i, false) {
-        bits |= NATURE_HANDLE
-        if s.has_handle(i, true) {
-            bits |= NATURE_DATA_HANDLE
-        }
-    }
-    if s.value_function(i) != null {
-        bits |= NATURE_VALUE_FUNCTION
-    }
-    if r.is_enum() {
-        bits |= NATURE_ENUM
-    }
-    var numbers: bool = r.exported
-    for k in 0..<s.lists(i) {
-        for f in s.list(i, k) {
-            if f.public {
-                bits |= NATURE_PUBLIC_FIELD
-            }
-            if !f.type.is_number() && f.type != checked::BOOL {
-                numbers = false
-            }
-        }
-    }
-    if numbers {
-        bits |= NATURE_EXPORTED_NUMBERS
-    }
-    bits |= s.shared_within(i, mut n.met[IN_SHARED])
-    bits |= s.guard_bits(t, mut n.met[IN_GUARDS])
-    // The question takes how deep it is asked already, and says no beyond its limit.
-    if s.view_copies(t, 0) {
-        var depth: u32 = 0
-        for !s.view_copies(t, COPIES_DEPTH - depth) {
-            depth += 1
-        }
-        bits |= (depth + 1) << NATURE_DEPTH
-    }
-    let class: u32
-    if s.holds(i) && r.iface == null && !r.open {
-        class = size_class(size)
-    } else {
-        class = SIZE_UNKNOWN
-    }
-    var interfaces: u32 = s.interfaces_hash(r)
-    if s.is_within(i, IN_CLOCK, mut n) {
-        interfaces = ~interfaces
-    }
-    return Nature{ bits: bits | (class << NATURE_SIZE), interfaces: interfaces }
+    return all & ~HIDES
 }
 
-fn (s: TypeStore).guard_bits(t: checked::Type, met: mut Met) u32 {
+// The one place that works a fact out, by the function that the check itself asks.
+fn (s: TypeStore).fact(i: u32, kind: TypeFact, size: u64, n: mut Natures) u64 {
+    let t: checked::Type = checked::Type.of_named(i)
+    match kind {
+        TypeFact.Kind => return yes_or_no(s.row(i).is_enum())
+        TypeFact.Plain => return s.plain_at(t, mut n.plain).tag()
+        TypeFact.Cleanup => return yes_or_no(s.is_within(i, IN_CLEANUP, mut n))
+        TypeFact.ItemsCleanup => return yes_or_no(s.is_within(i, IN_ITEMS_CLEANUP, mut n))
+        TypeFact.Clones => return yes_or_no(!s.is_within(i, NOT_CLONED, mut n))
+        TypeFact.ThreadBound => return yes_or_no(s.is_within(i, IN_THREAD_BOUND, mut n))
+        TypeFact.Address => return yes_or_no(s.is_within(i, IN_ADDRESS, mut n))
+        TypeFact.Pointer => {
+            n.pointers->clear()
+            return yes_or_no(s.pointer_within(t, mut n.pointers, false))
+        }
+        TypeFact.Handle => return yes_or_no(s.has_handle(i, false))
+        TypeFact.ForeignOwner => return yes_or_no(s.c_owner(i))
+        TypeFact.ViewDepth => return u64(s.view_depth(t))
+        TypeFact.ValueFunction => return yes_or_no(s.value_function(i) != null)
+        TypeFact.Interfaces => return s.interfaces_hash(s.row(i))
+        TypeFact.ChannelEnds => return s.ends_within(i, mut n.met[IN_ENDS])
+        TypeFact.Guards => return s.guards_seen(t, mut n.met[IN_GUARDS])
+        TypeFact.Clock => return yes_or_no(s.is_within(i, IN_CLOCK, mut n))
+        TypeFact.Empty => return yes_or_no(!s.holds(i) || size == 0)
+        TypeFact.ReachesC => return yes_or_no(s.reaches_c(t))
+        TypeFact.KeepsC => return yes_or_no(s.keeps_c(i))
+        TypeFact.NamesAlone => return yes_or_no(s.names_alone(i))
+        TypeFact.Shown => return yes_or_no(!s.is_within(i, NOT_SHOWN, mut n))
+    }
+}
+
+fn yes_or_no(yes: bool) u64 {
+    return u64(u32(yes))
+}
+
+fn (p: Plainness).tag() u64 {
+    match p {
+        Plainness.Plain => return 0
+        Plainness.Unknown => return 1
+        Plainness.Cycle => return 2
+        Plainness.Not => return 3
+    }
+}
+
+// 0 if a view of it has its address. The question takes how deep it is asked already, and says no
+// beyond its limit.
+fn (s: TypeStore).view_depth(t: checked::Type) u32 {
+    if !s.view_copies(t, 0) {
+        return 0
+    }
+    var depth: u32 = 0
+    for !s.view_copies(t, COPIES_DEPTH - depth) {
+        depth += 1
+    }
+    return depth + 1
+}
+
+// Of each guard, the module that sees its fields, or that it has none. In any order.
+fn (s: TypeStore).guards_seen(t: checked::Type, met: mut Met) u64 {
     met->next_turn()
-    var bits: u32 = 0
+    var all: u64 = 0
     for i in s.guards_in(t, mut met) {
         match s.guard_of(i) {
             Guard.No => {}
-            Guard.Unseen => bits |= NATURE_GUARD
-            Guard.Bare => bits |= NATURE_BARE_GUARD
+            Guard.Unseen => all = all +% image::wyhash(1, s.module_of(s.row(i).src) ?? "")
+            Guard.Bare => all = all +% image::wyhash(2, "")
         }
     }
-    if bits == 0 {
+    if all == 0 {
         met->clear_turn()
     }
-    return bits
+    return all
+}
+
+// What is declared of all that type `i` holds, at any depth, in any order. Each type is hashed once,
+// whoever holds it.
+fn (s: TypeStore).all_held(i: u32, n: mut Natures) u64 {
+    let met: mut Met = mut n.met[IN_ALL]
+    met->next_turn()
+    var work = List<checked::Type>.from([checked::Type.of_named(i)])
+    var all: u64 = 0
+    for let next = work->pop() {
+        let b: checked::Type = next.base()
+        if b.is_union() {
+            work->push(b.union_value())
+            work->push(b.union_error())
+            continue
+        }
+        let at: ?u32 = b.named_index()
+        if at == null || !s.holds(at) || met.contains(at) {
+            continue
+        }
+        met->add(at)
+        let r: TypeRow = s.row(at)
+        for a in r.args {
+            work->push(a)
+        }
+        for k in r.implemented {
+            work->push(checked::Type.of_named(k))
+        }
+        let in_library: bool = r.src.in_std()
+        if !in_library {
+            for k in 0..<s.lists(at) {
+                for f in s.list(at, k) {
+                    work->push(f.type)
+                }
+            }
+        }
+        if n.said[usize(at)] == 0 {
+            n.said[usize(at)] = s.said_of(at, in_library, n.texts.get(r.decl(at)) ?? 0)
+        }
+        all = all +% n.said[usize(at)]
+    }
+    return all
+}
+
+fn (s: TypeStore).said_of(i: u32, in_library: bool, text: u64) u64 {
+    let r: TypeRow = s.row(i)
+    var all: u64 = image::wyhash(text, r.name)
+    if in_library {
+        return all
+    }
+    all = image::wyhash(all ^ s.interfaces_hash(r), s.module_of(r.src) ?? "")
+    var bits: u64 = u64(u32(r.drops)) | (u64(u32(r.exported)) << 1)
+    bits |= u64(u32(s.value_function(r.decl(i)) != null)) << 2
+    bits |= u64(u32(r.is_enum())) << 3
+    bits |= u64(u32(r.used_up != null)) << 4
+    all ^= bits
+    for k in 0..<s.lists(i) {
+        for f in s.list(i, k) {
+            bits = u64(k) << 3
+            bits |= u64(u32(f.public)) | (u64(u32(f.is_indirect)) << 1)
+            bits |= u64(u32(f.c_written != null)) << 2
+            all = image::wyhash(all ^ bits, f.name)
+            all = s.type_said(f.type, all)
+        }
+    }
+    return all
+}
+
+// The type as it is written in any check: rows are other ones in each.
+fn (s: TypeStore).type_said(t: checked::Type, so_far: u64) u64 {
+    let b: checked::Type = t.base()
+    let depth: u64 = so_far ^ u64(t.depth())
+    if b.is_union() {
+        return s.type_said(b.union_error(), s.type_said(b.union_value(), depth))
+    }
+    let i: ?u32 = b.named_index()
+    if i == null {
+        return image::wyhash(depth ^ b.word(), "plain")
+    }
+    if !s.holds(i) {
+        return image::wyhash(depth, "unread")
+    }
+    return image::wyhash(depth, s.row(i).name)
 }
 
 // In any order: a declaration's line may name them in another.
-fn (s: TypeStore).interfaces_hash(r: TypeRow) u32 {
+fn (s: TypeStore).interfaces_hash(r: TypeRow) u64 {
     var all: u64 = u64(r.std_ifaces) + 1
     if r.own_eq {
         all += 1 << 8
@@ -257,7 +405,7 @@ fn (s: TypeStore).interfaces_hash(r: TypeRow) u32 {
     for k in r.implemented {
         all = all +% image::wyhash(0, s.row(k).name)
     }
-    return u32.wrap(all)
+    return all
 }
 
 fn (s: TypeStore).target(t: Target) String {
@@ -267,12 +415,11 @@ fn (s: TypeStore).target(t: Target) String {
     }
 }
 
-// Whether a type holds what is shared between tasks: those are of the library, and its functions ask
-// for them by name.
-fn (s: TypeStore).shared_within(root: u32, met: mut Met) u32 {
+// Of each end of a channel that a type holds, its type. In any order.
+fn (s: TypeStore).ends_within(root: u32, met: mut Met) u64 {
     met->next_turn()
     var work = List<checked::Type>.from([checked::Type.of_named(root)])
-    var bits: u32 = 0
+    var ends: u64 = 0
     for let next = work->pop() {
         let b: checked::Type = next.base()
         if b.is_union() {
@@ -292,8 +439,9 @@ fn (s: TypeStore).shared_within(root: u32, met: mut Met) u32 {
         if r.src.in_std() {
             // What it holds of others is in its arguments.
             match s.row(r.decl(i)).name {
-                "std::Mutex", "std::ReadWriteMutex" => bits |= NATURE_LOCK
-                "std::Channel", "std::Sender", "std::Receiver" => bits |= NATURE_CHANNEL
+                "std::Channel", "std::Sender", "std::Receiver" => {
+                    ends = ends +% image::wyhash(1, r.name)
+                }
                 _ => {}
             }
             continue
@@ -304,10 +452,10 @@ fn (s: TypeStore).shared_within(root: u32, met: mut Met) u32 {
             }
         }
     }
-    if bits == 0 {
+    if ends == 0 {
         met->clear_turn()
     }
-    return bits
+    return ends
 }
 
 // The declarations that type `i` holds, or extends: twice the row of each, and one more where its

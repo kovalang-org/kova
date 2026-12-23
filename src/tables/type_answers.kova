@@ -153,7 +153,10 @@ pub fn (s: TypeStore).view_copies(t: checked::Type, depth: u32) bool {
     let r: TypeRow = s.row(i)
     let held: HeldState = s.held(i)
     match held {
-        HeldState.Known => return held.held.copies && depth + held.held.copies_depth <= COPIES_DEPTH
+        HeldState.Known => {
+            s.ask_fact(TypeFact.ViewDepth, i)
+            return held.held.copies && depth + held.held.copies_depth <= COPIES_DEPTH
+        }
         _ => {}
     }
     if (
@@ -172,8 +175,8 @@ pub fn (s: TypeStore).view_copies(t: checked::Type, depth: u32) bool {
     ) {
         return false
     }
-    for k in 0..<s.lists(i) {
-        for f in s.list(i, k) {
+    for k in 0..<s.lists_for(TypeFact.ViewDepth, i) {
+        for f in s.list_for(TypeFact.ViewDepth, i, k) {
             if !s.field_copies(f, depth) {
                 return false
             }
@@ -583,7 +586,7 @@ pub fn (types: TypeStore).guard_of(i: u32) Guard {
     if !types.holds(decl) || types.value_function(decl) != null {
         return Guard.No
     }
-    let fields: []Field = types.fields(i)
+    let fields: []Field = types.list_for(TypeFact.Guards, i, 0)
     if fields.len() == 0 {
         return Guard.Bare
     }
@@ -619,8 +622,8 @@ pub fn (types: TypeStore).guards_in(t: checked::Type, seen: mut Met) List<u32> {
             continue
         }
         pending->append(row.args[0..])
-        for k in 0..<types.lists(id) {
-            for f in types.list(id, k) {
+        for k in 0..<types.lists_for(TypeFact.Guards, id) {
+            for f in types.list_for(TypeFact.Guards, id, k) {
                 pending->push(f.type)
             }
         }
@@ -677,8 +680,8 @@ fn (types: TypeStore).cleanup_within(t: checked::Type, items: bool, seen: mut Me
         if row.drops || row.param {
             return true
         }
-        for k in 0..<types.lists(id) {
-            for field in types.list(id, k) {
+        for k in 0..<types.lists_for(cleanup_fact(items), id) {
+            for field in types.list_for(cleanup_fact(items), id, k) {
                 pending->push(field.type)
             }
         }
@@ -1123,4 +1126,67 @@ pub fn lane_operator(t: checked::Type, op: ast::BinOp) bool {
         ast::BinOp.Shr => return t.lane().is_int()
         _ => return false
     }
+}
+
+// Whether it is an enum whose variants hold nothing.
+pub fn (types: TypeStore).names_alone(id: u32) bool {
+    if !types.row(id).is_enum() {
+        return false
+    }
+    for k in 1..<types.lists_for(TypeFact.NamesAlone, id) {
+        if types.list_for(TypeFact.NamesAlone, id, k).len() != 0 {
+            return false
+        }
+    }
+    return true
+}
+
+// Whether all that a value of `t` holds can be shown. Literal and structural formatting can reach a
+// lock through a record, a variant, or a collection's item. `seen` gets the types looked at.
+pub fn (types: TypeStore).is_shown(t: checked::Type, seen: mut Met) bool {
+    let root: ?u32 = t.named_index()
+    if root == null {
+        return false
+    }
+    var pending = List<checked::Type>.from([t])
+    for let next = pending->pop() {
+        let base: checked::Type = next.base()
+        if base == checked::ERR || base.is_union() {
+            return false
+        }
+        let id: ?u32 = base.named_index()
+        if id == null || seen.contains(id) {
+            continue
+        }
+        seen->add(id)
+        if !types.holds(id) {
+            return false
+        }
+        let row: TypeRow = types.row(id)
+        // The generic body records the formal; its instantiation checks the concrete formatter. A
+        // parameter has no fields to traverse.
+        if row.param {
+            continue
+        }
+        let decl: u32 = row.decl(id)
+        if (row.open && !row.is_instance(id)) || row.pending || !types.holds(decl) {
+            return false
+        }
+        if row.args.len() == 1 && types.is_std(row.src) {
+            match types.row(decl).name {
+                "std::Mutex", "std::ReadWriteMutex" => return false
+                _ => {}
+            }
+        }
+        if row.pointer || row.func != null || row.iface != null {
+            continue
+        }
+        pending->append(row.args[0..])
+        for k in 0..<types.lists_for(TypeFact.Shown, id) {
+            for f in types.list_for(TypeFact.Shown, id, k) {
+                pending->push(f.type)
+            }
+        }
+    }
+    return true
 }

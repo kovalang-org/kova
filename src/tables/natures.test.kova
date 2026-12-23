@@ -36,7 +36,7 @@ fn (s: mut TypeStore)->holding(name: String, fields: []checked::Type, drops: boo
 
 // Two rings, of which the second holds the first, and what cleans up behind each: asked about any one
 // of them, a question meets others while it doesn't know yet.
-fn rings() TypeStore {
+fn rings(cleans: bool) TypeStore {
     var s = TypeStore.new(null)
     let at: fn(u32) checked::Type = checked::Type.of_named
     s->holding("A", [at(1)], false)
@@ -45,24 +45,30 @@ fn rings() TypeStore {
     s->holding("D", [at(4), at(0)], false)
     s->holding("E", [at(5), at(3)], false)
     s->holding("F", [at(3), at(6)], false)
-    s->holding("G", [], true)
+    s->holding("G", [], cleans)
     s->holding("H", [at(0), at(3)], false)
     s->holding("I", [at(2)], false)
     s.ready = true
     return s
 }
 
+fn (s: TypeStore).told(i: u32, n: mut Natures) u64 {
+    return s.nature(i, 8, mut n)
+}
+
+test "each fact is at the place of its tag" {
+    for k, f in FACTS {
+        testing::expect(f.tag() == u64(k))
+    }
+}
+
 test "a type's nature is the same whichever type is asked about first" {
-    let s: TypeStore = rings()
+    let s: TypeStore = rings(true)
     let count: u32 = s.len()
-    var alone = List<u32>.new()
+    var alone = List<u64>.new()
     for i in 0..<count {
         var fresh = Natures.new(s)
-        alone->push(s.nature(i, false, 8, mut fresh).bits)
-    }
-    testing::expect((alone[0] & NATURE_CLEANUP) == 0 && (alone[8] & NATURE_CLEANUP) == 0)
-    for i in 3..<8 {
-        testing::expect((alone[i] & NATURE_CLEANUP) != 0)
+        alone->push(s.told(i, mut fresh))
     }
     // From each type on, both ways round.
     for first in 0..<count {
@@ -70,10 +76,16 @@ test "a type's nature is the same whichever type is asked about first" {
         var down = Natures.new(s)
         for k in 0..<count {
             let i: u32 = (first + k) % count
-            testing::expect(s.nature(i, false, 8, mut up).bits == alone[usize(i)])
+            testing::expect(s.told(i, mut up) == alone[usize(i)])
             let j: u32 = (first + count - k) % count
-            testing::expect(s.nature(j, false, 8, mut down).bits == alone[usize(j)])
+            testing::expect(s.told(j, mut down) == alone[usize(j)])
         }
+    }
+    // Only what leads to the one that cleans up is another where that doesn't.
+    let bare: TypeStore = rings(false)
+    var fresh = Natures.new(bare)
+    for i in 0..<count {
+        testing::expect((bare.told(i, mut fresh) == alone[usize(i)]) == (i < 3 || i == 8))
     }
 }
 
@@ -98,28 +110,91 @@ fn with_parameter(field: checked::Type, drops: bool) TypeStore {
     return s
 }
 
-test "of a type with a parameter it says that it can't tell" {
-    let s: TypeStore = with_parameter(checked::BOOL, false)
-    var fresh = Natures.new(s)
-    for row in 1..<4 {
-        let bits: u32 = s.nature(u32(row), false, 8, mut fresh).bits
-        testing::expect(((bits >> NATURE_SIZE) == SIZE_UNKNOWN) == (row == 2))
+test "a fact that can't be told is another where anything it holds is" {
+    var natures = List<List<u64>>.new()
+    for field in [checked::BOOL, checked::TYPE_U8] {
+        let s: TypeStore = with_parameter(field, false)
+        var fresh = Natures.new(s)
+        var all = List<u64>.new()
+        for i in 1..<4 {
+            all->push(s.told(u32(i), mut fresh))
+        }
+        natures->push(own all)
+    }
+    for i in 0..<3 {
+        let hides: bool = i == 1
+        testing::expect(((natures[0][i] & HIDES) != 0) == hides)
+        testing::expect((natures[0][i] != natures[1][i]) == hides)
+    }
+}
+
+test "so is it where what it holds is marked in another way" {
+    var natures = List<u64>.new()
+    for mark in 0..<4 {
+        var s: TypeStore = with_parameter(checked::BOOL, false)
+        var held: TypeRow = s.row(1).clone()
+        if mark == 1 {
+            held.drops = true
+        } else if mark == 2 {
+            held.used_up = ObjectRef{ id: 0 }
+        } else if mark == 3 {
+            held.parts = RowParts.of(held.own_parts().fields.clone(), List<Variant>.new())
+        }
+        s->change(1, own held)
+        var fresh = Natures.new(s)
+        let told: u64 = s.told(2, mut fresh)
+        testing::expect(!natures.contains(told))
+        natures->push(told)
+    }
+}
+
+test "what holds the address of a C function can't be told" {
+    var natures = List<List<u64>>.new()
+    for other in [checked::BOOL, checked::TYPE_U8] {
+        var s = TypeStore.new(null)
+        let at: fn(u32) checked::Type = checked::Type.of_named
+        s->append(TypeRow{ name: "c::handler", src: FILE, c_record: ObjectRef{ id: 0 }, .. })
+        let shell = ForeignLayout{ header: 0, spelling: "handler", record: null, signature: 0, .. }
+        s->finish_record(0, own shell, List<Field>.new())
+        s->holding("Ptr", [], false)
+        s->append(
+            TypeRow{
+                name: "Ptr<c::handler>",
+                src: FILE,
+                generic: 1,
+                args: List<checked::Type>.from([at(0)]),
+                pointer: true,
+                ..
+            },
+        )
+        s->holding("Held", [at(2), other], false)
+        s->holding("Outer", [at(3)], false)
+        s->holding("Beside", [other], false)
+        s.ready = true
+        var fresh = Natures.new(s)
+        natures->push(
+            List<u64>.from([s.told(3, mut fresh), s.told(4, mut fresh), s.told(5, mut fresh)]),
+        )
+    }
+    for i in 0..<3 {
+        let hides: bool = i != 2
+        testing::expect(((natures[0][i] & HIDES) != 0) == hides)
+        testing::expect((natures[0][i] != natures[1][i]) == hides)
     }
 }
 
 test "a type that holds a guard says so" {
+    var natures = List<u64>.new()
     for drops in [false, true] {
         let s: TypeStore = with_parameter(checked::BOOL, drops)
-        var fresh = Natures.new(s)
-        for i in 1..<4 {
-            let bits: u32 = s.nature(u32(i), false, 8, mut fresh).bits
-            testing::expect(((bits & NATURE_GUARD) != 0) == drops)
-        }
+        var met = Met.new()
+        natures->push(s.guards_seen(checked::Type.of_named(3), mut met))
     }
+    testing::expect(natures[0] == 0 && natures[1] != 0)
 }
 
 test "a clock in what a type holds shows" {
-    var natures = List<Nature>.new()
+    var natures = List<u64>.new()
     for name in ["std::Duration", "std::Instant"] {
         var s = TypeStore.new(null)
         s->append(TypeRow{ name: name.clone(), src: SourceRef.Std{ index: 0 }, generic: 0, .. })
@@ -127,8 +202,7 @@ test "a clock in what a type holds shows" {
         s->holding("Outer", [checked::Type.of_named(1)], false)
         s.ready = true
         var fresh = Natures.new(s)
-        natures->push(s.nature(2, false, 8, mut fresh))
+        natures->push(s.told(2, mut fresh))
     }
-    testing::expect(natures[0].bits == natures[1].bits)
-    testing::expect(natures[0].interfaces != natures[1].interfaces)
+    testing::expect(natures[0] != natures[1])
 }
