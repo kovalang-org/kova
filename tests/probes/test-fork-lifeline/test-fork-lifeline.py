@@ -13,8 +13,8 @@ kova, work = Path(sys.argv[1]).resolve(), Path(sys.argv[2])
 pkg = work / 'sleepers'
 (pkg / 'src').mkdir(parents=True)
 (pkg / 'kova.toml').write_text('name = "sleepers"\nversion = "0.1.0"\n')
-# Enough code that decoding its image takes a few MiB, which the helper must not keep (`heap_resident`).
-STEPS = 600
+# Enough code that decoding its image takes about 8 MiB, which the helper must not keep in small pages (`small_pages`).
+STEPS = 2000
 (pkg / 'src/sleepers.kova').write_text('pub fn minutes() u32 {\n    return step_0(5)\n}\n' + ''.join(f'''
 fn step_{i}(n: u32) u32 {{
     if n > 1000 {{
@@ -99,23 +99,13 @@ def started(*args, **options):
     raise AssertionError(f'no forked test started: {procs}')
 
 
-def heap(pid):
-    """The heap of process `pid`, its anonymous mapping of 1 GiB: the KiB resident in it, and whether it can have
-    huge pages, as it asked for them (`hg`) and the system allows them."""
-    total, inside, found, asked = 0, False, False, False
-    for line in Path(f'/proc/{pid}/smaps').read_text().splitlines():
-        head = line.split()
-        if not head[0].endswith(':'):
-            low, high = (int(n, 16) for n in head[0].split('-'))
-            inside = high - low >= 1 << 29 and len(head) == 5
-        elif head[0] == 'Rss:' and inside:
-            total += int(head[1])
-            found = True
-        elif head[0] == 'VmFlags:' and inside:
-            asked |= 'hg' in head
-    assert found, 'no heap found'
-    allowed = Path('/sys/kernel/mm/transparent_hugepage/enabled')
-    return total, asked and not (allowed.exists() and '[never]' in allowed.read_text())
+def small_pages(pid):
+    """The KiB of its own memory process `pid` has resident in small pages: each is a page table entry a fork copies,
+    where a huge page is one entry for 2 MiB. Read over the whole process, as how the heap's mapping looks (its size,
+    flags and name) is the allocator's and the kernel's choice."""
+    lines = (line.split() for line in Path(f'/proc/{pid}/smaps_rollup').read_text().splitlines()[1:])
+    kib = {fields[0]: int(fields[1]) for fields in lines}
+    return kib['Anonymous:'] - kib['AnonHugePages:']
 
 
 def ended(p, status, within=10):
@@ -133,15 +123,13 @@ def ended(p, status, within=10):
 # Each test forks from its worker's server even with allocator options that reserve nothing.
 p, helper, servers, tests = started(mimalloc_verbose='1')
 assert len(servers) >= 1 and len(tests) >= 1, (servers, tests)
-if sys.platform == 'linux':
-    # A fork copies a page table entry for each small page: the helper has given back what loading freed. One whose
-    # heap has huge pages keeps it.
-    resident, huge = heap(helper)
-    print(f'helper heap: {resident} KiB' + (', huge pages: not checked' if huge else ''))
-    assert huge or resident <= 1024, resident
+small = small_pages(helper) if sys.platform == 'linux' else 0
 # kova killed: the helper, each server and each test die with the one that started it.
 os.kill(p.pid, signal.SIGKILL)
 ended(p, -signal.SIGKILL)
+# The helper had given back what loading freed, or had it in huge pages: about 2.5 MiB is left in small pages, and 10 MiB
+# when it keeps what it freed in them.
+assert small <= 5 << 10, f'the helper keeps {small} KiB in small pages'
 # SIGTERM to kova alone: it ends the helper, and the rest with it, then itself by the signal.
 p, *_ = started()
 os.kill(p.pid, signal.SIGTERM)
