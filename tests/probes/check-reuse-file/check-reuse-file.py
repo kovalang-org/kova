@@ -1,4 +1,5 @@
 """Checks a small program again and again, and looks at what lies in the directory that KOVA_INTERNAL_REUSE_DIR names."""
+import fcntl
 import os
 from pathlib import Path
 import re
@@ -43,10 +44,21 @@ def crc32c(data):
     return crc ^ 0xffffffff
 
 
+def index_of(whole):
+    """Where the index begins: for each item its end and its checksum, four bytes each. The record is the first item."""
+    return int.from_bytes(whole[-12:-8], 'little')
+
+
+def record_of(whole):
+    at = index_of(whole)
+    return whole[40:int.from_bytes(whole[at:at + 4], 'little')]
+
+
 def with_record(whole, record):
     """The file `whole` with another record, of the same length, and right checksums."""
-    end = whole[40 + len(record):-12 - 8] + crc32c(record).to_bytes(4, 'little') + whole[-16:-4]
-    return whole[:40] + record + end + crc32c(whole[:40] + end).to_bytes(4, 'little')
+    at = index_of(whole)
+    index = whole[at:at + 4] + crc32c(record).to_bytes(4, 'little') + whole[at + 8:-4]
+    return whole[:40] + record + whole[40 + len(record):at] + index + crc32c(whole[:40] + index).to_bytes(4, 'little')
 
 
 def package(at, text=MAIN):
@@ -116,7 +128,7 @@ def main(kova, top):
 
     # Numbers that all lead to something, yet no check asks that: the questions, each a tag and what it is about in 17
     # of its 41 bytes, are all about one thing.
-    record = whole[40:-24]
+    record = record_of(whole)
     assert with_record(whole, record) == whole and record[0] < 128
     asked = [record[at:at + 41] for at in range(1, 1 + 41 * record[0], 41)]
     for about in sorted({question[1:17] for question in asked}):
@@ -135,7 +147,14 @@ def main(kova, top):
     shutil.rmtree(store)
     package(one, MAIN.replace('x * 2', 'y'))
     assert check(one)[0][0] == 1 and not files()
-    package(one)
+    # Nor does a check wait for another that fills the file: that one may end with an error.
+    with open(store / (name + '.new'), 'w') as held:
+        fcntl.flock(held, fcntl.LOCK_EX)
+        begun = time.monotonic()
+        assert check(one)[0][0] == 1
+        package(one)
+        assert check(one) == (clean, []) and time.monotonic() - begun < 60
+    (store / (name + '.new')).unlink()
 
     # The worktrees of a repository share a file, a clone has its own, and both say the same.
     main_tree, tree, clone = (package(top / name) for name in ('main', 'tree', 'clone'))

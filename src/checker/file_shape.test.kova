@@ -1,0 +1,139 @@
+import std
+import std::testing
+import kova_compiler::ast
+import kova_compiler::diag
+import kova_compiler::identity
+import kova_compiler::lexer
+import kova_compiler::parser
+import kova_compiler::tables
+
+const TEXT: String = r"""
+    import std
+    import std::math
+    import app::deep
+
+    const WIDTH: usize = 4
+    const LIMIT: i64 = 3
+
+    struct Pair {
+        a: i64 = LIMIT,
+        b: String = "é",
+    }
+
+    fn one(n: i64, p: Pair) String {
+        // } LIMIT
+        let x: i64 = LIMIT + math::max(p.a, n)
+        return "{ ${x:>WIDTH$} ${std::math::min(x, p.LIMIT)}"
+    }
+
+    fn (p: Pair).two() i64 {
+        return (
+            deep::Kind.of(Pair{ .. }).a + LIMIT
+        )
+    }
+
+    test "three" {
+        testing::expect(one(LIMIT, Pair{ .. }) == "é")
+    }
+
+    fn four(xs: mut List<Pair>) {
+        xs->push(Pair{ .. })
+    }
+    """
+
+fn shape_of(u: tables::Unit) FileShape {
+    let shape: ?FileShape = FileShape.of(u)
+    if shape == null {
+        panic("the file has no shape")
+    }
+    return shape
+}
+
+fn whole_unit(text: String, io: std::Io) tables::Unit!parser::Error {
+    var src = diag::Source.init("src/app.test.kova", text.clone())
+    var diags = diag::DiagnosticList{ .. }
+    let file: ast::File = try parser::parse(mut src, mut diags, io)
+    testing::expect(diags.items.len() == 0)
+    var u = tables::Unit{ src: own src, file: own file, .. }
+    u->ensure_code()
+    return u
+}
+
+// What the scans over the package find in a file: each name by how it is written, and the paths.
+fn scanned(text: String, code: []lexer::Token) List<String> {
+    var reads = SiblingReads{ names: UsageNames.new(), .. }
+    for k, name in ["WIDTH", "LIMIT", "Pair", "Kind"] {
+        reads.names->add(name, k)
+        reads.constants->push(ConstantReaders{ declared_in: 7, .. })
+    }
+    reads->scan(0, text, code)
+    var out = List<String>.new()
+    for c in reads.constants {
+        for f in c.files {
+            // Of all that say the same, a message names the last.
+            let last: ast::Name = f.positions[f.positions.len() - 1]
+            out->push("read at ${last.start}")
+        }
+    }
+    return out
+}
+
+test "a file read by its shape is as one read whole" (io: std::Io) {
+    let u: tables::Unit = try whole_unit(TEXT, io)
+    let made: FileShape = shape_of(u)
+    testing::expect(made.skips.len() == 4)
+    let digest: identity::Answer = identity::Answer.of_text(TEXT)
+    let bytes: List<u8> = made.bytes(digest)
+    testing::expect(shape_text(bytes) == digest)
+    let shape: ?FileShape = FileShape.read(bytes, TEXT)
+    if shape == null {
+        panic("the shape's own bytes are none")
+    }
+    testing::expect(shape.bytes(digest) == bytes)
+
+    let heads: List<lexer::Token> = lexer::tokenize_skipping(TEXT, shape.skips).tokens
+    let code: List<lexer::Token> = shape.code(TEXT, own heads)
+    testing::expect(code.len() < u.code.len())
+    testing::expect(scanned(TEXT, code) == scanned(TEXT, u.code))
+
+    var src = diag::Source.init("src/app.test.kova", TEXT)
+    let early: ?ast::File = heads_alone(
+        mut src,
+        lexer::tokenize_skipping(TEXT, shape.skips).tokens,
+        shape,
+        io,
+    )
+    if early == null {
+        panic("the declarations weren't read")
+    }
+    testing::expect(early.decls.len() == u.file.decls.len())
+    testing::expect(early.qualified.len() == u.file.qualified.len())
+    var late = tables::Unit{ src: own src, file: own early, .. }
+    late->read_bodies()
+    // The same bodies: a second shape of it is the first.
+    late->ensure_code()
+    testing::expect(shape_of(late).bytes(digest) == bytes)
+}
+
+test "a shape with wrong numbers does no harm" (io: std::Io) {
+    let u: tables::Unit = try whole_unit(TEXT, io)
+    let all: List<u8> = shape_of(u).bytes(identity::Answer.of_text(TEXT))
+    for n in 0..<all.len() {
+        testing::expect(FileShape.read(all[..<n], TEXT) == null)
+    }
+    for i in 0..<all.len() {
+        for b in [_]u8([0, 1, 7, 127, 128, 255, all[i] ^ 1, all[i] ^ 2]) {
+            var bad: List<u8> = all.clone()
+            bad[i] = b
+            let shape: ?FileShape = FileShape.read(bad, TEXT)
+            if shape == null {
+                continue
+            }
+            let heads: lexer::Lexed = lexer::tokenize_skipping(TEXT, shape.skips)
+            var src = diag::Source.init("src/app.test.kova", TEXT)
+            if heads_alone(mut src, heads.tokens.clone(), shape, io) != null {
+                scanned(TEXT, shape.code(TEXT, heads.tokens.clone()))
+            }
+        }
+    }
+}

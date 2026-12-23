@@ -55,7 +55,9 @@ fn (t: CheckTarget).reuse(
         target: t.build_for.name().clone(),
         settings: "",
         least: least,
-        ..
+        // While another check fills the file, this one does without. If it waited, and the other found
+        // an error, it would take twice as long as with no file at all.
+        wait: 0s,
     }
     return place.open(size, io)
 }
@@ -91,8 +93,10 @@ fn earlier_record(file: reuse::File, io: std::Io) ?checker::Record {
     return null
 }
 
-// The shape of each source whose text the earlier check saw. A damaged one is read as if it were new.
-fn shapes_of(file: reuse::File, sources: []diag::Source) List<?checker::FileShape> {
+// The shape of each source whose text the earlier check saw. A source whose shape is damaged is read
+// whole, and the next check writes the file again.
+fn shapes_of(file: reuse::File, sources: []diag::Source, io: std::Io) List<?checker::FileShape> {
+    var damaged = false
     var by_text = Map<[2]u64, usize>.new()
     for i in 0..<file.count(SHAPES) {
         let item: ?[]u8 = file.item(SHAPES, i)
@@ -100,8 +104,10 @@ fn shapes_of(file: reuse::File, sources: []diag::Source) List<?checker::FileShap
             let text: ?identity::Answer = checker::shape_text(item)
             if text != null {
                 by_text->put(text.words(), i)
+                continue
             }
         }
+        damaged = true
     }
     var out = List<?checker::FileShape>.new()
     for s in sources {
@@ -111,11 +117,17 @@ fn shapes_of(file: reuse::File, sources: []diag::Source) List<?checker::FileShap
             continue
         }
         let item: ?[]u8 = file.item(SHAPES, i)
+        let shape: ?checker::FileShape
         if item == null {
-            out->push(null)
+            shape = null
         } else {
-            out->push(checker::FileShape.read(item, s.text))
+            shape = checker::FileShape.read(item, s.text)
         }
+        damaged = damaged || shape == null
+        out->push(own shape)
+    }
+    if damaged {
+        file.remove(io)
     }
     return out
 }

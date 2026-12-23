@@ -436,16 +436,20 @@ def elsewhere_with_c():
         'kova.toml': 'name = "app"\nversion = "0.1.0"\n',
         'c.h': '#include "src/pair.h"\n',
         'src/pair.h': '#include <stdint.h>\ntypedef struct {\n    int32_t left;\n    struct {\n        int32_t inner;\n    } right;\n} pair;\n'
-        'static inline int32_t left_of(pair p) { return p.left; }\n',
-        'src/main.kova': 'import std\nimport std::stdout\nimport c\n\n#c(never_blocks)\nfn left() i32 {\n    var p = c::pair.zero()\n    p.left = 3\n    return c::left_of(p)\n}\n\n'
+        'static inline int32_t left_of(pair p) { return (int32_t)p.left; }\n',
+        'src/main.kova': 'import std\nimport std::stdout\nimport c\n\n#c(never_blocks)\nfn left() i32 {\n    var p = c::pair.zero()\n    p.left = 3\n    let was: i32 = p.left\n    return c::left_of(p) + was\n}\n\n'
         'fn one() i32 {\n    return 1\n}\n\nfn two() i32 {\n    return 2\n}\n\n'
         'fn main(io: std::Io) !std::IoError {\n    try stdout::print("${left()} ${one()} ${two()}\\n", io)\n}\n'}
 
     def at(place):
         return {f'{place}/{path}': text for path, text in files.items()}
 
-    return Program('worktrees with C', at('one'), [Edit('another worktree of a package with C', at('x/y/two'), 'x/y/two')],
-                   cwd='one', must_build=True, least=3 / 4)
+    other = at('x/y/three')
+    other['x/y/three/src/pair.h'] = files['src/pair.h'].replace('int32_t left;', 'int64_t left;')
+    yield Program('worktrees with C', at('one'), [Edit('another worktree of a package with C', at('x/y/two'), 'x/y/two')],
+                  cwd='one', must_build=True, least=3 / 4)
+    yield Program('worktrees with other C', at('one'), [
+        Edit('another worktree, where a struct with no name has another member', other, 'x/y/three')], cwd='one')
 
 
 def keyed():
@@ -579,7 +583,7 @@ def written(kova, **_):
         edits += [Edit(what, formatted(kova, reuse_programs.sources(change(description), c=c))) for what, change in changes]
         yield Program(name, base, edits, run_tests=True, must_build=True, least=1 / 3)
     yield elsewhere()
-    yield elsewhere_with_c()
+    yield from elsewhere_with_c()
     yield keyed()
     yield passes()
     yield endless()
