@@ -7,6 +7,8 @@ struct Writer {
     bytes: List<u8> = List<u8>.new(),
     budget: usize = MAX_TABLES,
     limit: usize = MAX_PACKET,
+    // Bytes its owner took away already.
+    taken: usize = 0,
 }
 
 pub fn encode_fragment(p: Packet<Image>, fragment: u32) List<u8>!WireError {
@@ -38,20 +40,60 @@ pub fn encode_fragment_rows(
 }
 
 pub fn encode_request(p: Packet<Request>) List<u8>!WireError {
-    let request: Request = p.rows
+    let im: Image = p.rows.image
+    var w = try RequestWriter.of(p.data, im, p.rows.order, null)
+    for i in 0..<im.fragments().len() {
+        try w->fragment(p.data, im, u32(i))
+    }
+    return w.out.bytes
+}
+
+// A request written in parts, its order and then each fragment it counted. Whoever sends it
+// takes the bytes as they come (`bytes`, `taken`), so an image isn't held a second time.
+pub struct RequestWriter {
+    out: Writer,
+}
+
+// `selection` numbers the fragments of `im` to follow, or null for every one.
+pub fn RequestWriter.of(
+    data: []u8,
+    im: Image,
+    order: Order,
+    selection: ?[]u32,
+) RequestWriter!WireError {
+    try im.validate_order(order, selection)
     var out = Writer{ limit: MAX_REQUEST, .. }
     out.bytes->append(MAGIC)
-    out.bytes->push(u8(request.mode == RuntimeMode.Release))
-    out.bytes->push(u8(request.checked_heap))
-    try out->entry(p.data, request.entry)
-    out->put_ref(request.root)
-    let fragments: []Fragment = request.image.fragments()
-    try out->records(fragments.len(), FRAGMENT_ROW)
-    for f in fragments {
-        try out->fragment(p.data, request.image, f)
+    out.bytes->push(u8(order.mode == RuntimeMode.Release))
+    out.bytes->push(u8(order.checked_heap))
+    try out->entry(data, order.entry)
+    out->put_ref(order.root)
+    let count: usize
+    if selection != null {
+        count = selection.len()
+    } else {
+        count = im.fragments().len()
     }
-    try request.image.validate_entry(request.root, request.entry)
-    return try (own out).finish()
+    try out->records(count, FRAGMENT_ROW)
+    return RequestWriter{ out: own out }
+}
+
+pub fn (w: mut RequestWriter)->fragment(data: []u8, im: Image, fragment: u32) !WireError {
+    let fragments: []Fragment = im.fragments()
+    if usize(fragment) >= fragments.len() {
+        return WireError.BadWire
+    }
+    try w.out->fragment(data, im, fragments[usize(fragment)])
+    try w.out.room(0)
+}
+
+pub fn (w: RequestWriter).bytes() []u8 in w {
+    return w.out.bytes
+}
+
+pub fn (w: mut RequestWriter)->taken() {
+    w.out.taken += w.out.bytes.len()
+    w.out.bytes->clear()
 }
 
 pub fn encode_forked_test(p: Packet<ForkedTest>) List<u8>!WireError {
@@ -67,7 +109,8 @@ fn (out: own Writer).finish() List<u8>!WireError {
 }
 
 fn (out: Writer).room(n: usize) !WireError {
-    if out.bytes.len() > out.limit || n > out.limit - out.bytes.len() {
+    let len: usize = out.taken + out.bytes.len()
+    if len > out.limit || n > out.limit - len {
         return WireError.TooLarge
     }
 }

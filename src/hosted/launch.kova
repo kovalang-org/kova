@@ -156,7 +156,7 @@ pub fn (s: mut Shipper)->image_of(g: TestGraph, entry: image::Ref) []u32 in s {
     return s.order
 }
 
-// Materialize the rows only when sending a part, not when computing its pass key.
+// The part of an image a helper refused, to say what it lacks.
 fn select_image(im: image::Image, selection: []u32) image::Image!image::WireError {
     var part = image::Image.new()
     for i in selection {
@@ -217,7 +217,7 @@ pub fn publish(
     return try link::load_image(
         packet.pool(),
         packet.rows.image,
-        packet.rows.root,
+        packet.rows.order.root,
         machine.target.arch,
         roots,
         mut pages,
@@ -248,6 +248,72 @@ fn sealed(os: HelperSystem, bytes: []u8, report: bool) Descriptor!LaunchFailure 
     return d
 }
 
+fn wire_failure(e: image::WireError) LaunchFailure {
+    if e == image::WireError.TooLarge {
+        return LaunchFailure.NativeImageTooLarge
+    }
+    return LaunchFailure.Setup{ reason: HelperError.NativeWire }
+}
+
+const SEND_AT_ONCE: usize = 256 * 1024
+
+// The sealed file of a request for `selection` of `im`, or for all of it, written a part at a
+// time from the image the run keeps.
+#c(blocks)
+fn sealed_request(
+    os: HelperSystem,
+    data: []u8,
+    im: image::Image,
+    selection: ?[]u32,
+    order: image::Order,
+) Descriptor!LaunchFailure {
+    let begun: image::RequestWriter!image::WireError = image::RequestWriter.of(
+        data,
+        im,
+        order,
+        selection,
+    )
+    if begun.error != null {
+        return wire_failure(begun.error)
+    }
+    var w: image::RequestWriter = own begun
+    let fd: i32 = os.private_file(false)
+    if fd < 0 {
+        return LaunchFailure.NativeCapture
+    }
+    let d = Descriptor{ fd: fd }
+    let count: usize
+    if selection != null {
+        count = selection.len()
+    } else {
+        count = im.fragments().len()
+    }
+    var at: u64 = 0
+    for i in 0..<count {
+        let fragment: u32
+        if selection != null {
+            fragment = selection[i]
+        } else {
+            fragment = u32(i)
+        }
+        let put: !image::WireError = w->fragment(data, im, fragment)
+        if put.error != null {
+            return wire_failure(put.error)
+        }
+        if w.bytes().len() >= SEND_AT_ONCE || i + 1 == count {
+            if c::kova_host_write_at(fd, w.bytes(), w.bytes().len(), at) != 0 {
+                return LaunchFailure.NativeImageSeal
+            }
+            at += u64(w.bytes().len())
+            w->taken()
+        }
+    }
+    if !os.seal(fd, false) {
+        return LaunchFailure.NativeImageSeal
+    }
+    return d
+}
+
 struct Spawned {
     child: host::Child,
     report: Descriptor,
@@ -272,19 +338,15 @@ fn guard_of(entry: image::Entry) i32 {
 fn spawn_helper(
     os: HelperSystem,
     state: host::LaunchState,
-    packet: image::Packet<image::Request>,
+    data: []u8,
+    im: image::Image,
+    selection: ?[]u32,
+    order: image::Order,
     streams: ?[2]i32,
     runtime_file: ?i32,
     keep: []i32,
 ) Spawned!LaunchFailure {
-    let bytes: List<u8>!image::WireError = image::encode_request(packet)
-    if bytes.error != null {
-        if bytes.error == image::WireError.TooLarge {
-            return LaunchFailure.NativeImageTooLarge
-        }
-        return LaunchFailure.Setup{ reason: HelperError.NativeWire }
-    }
-    let file: Descriptor = try sealed(os, bytes, false)
+    let file: Descriptor = try sealed_request(os, data, im, selection, order)
     let report: Descriptor = try sealed(os, [u8(0)], true)
     var how = host::Spawn{ .. }
     how.keep->push(file.fd)
@@ -299,7 +361,7 @@ fn spawn_helper(
         how.keep->push(runtime_file)
         words->push("${runtime_file}")
     }
-    let guard: i32 = guard_of(packet.rows.entry)
+    let guard: i32 = guard_of(order.entry)
     if guard != -1 {
         how.keep->push(guard)
     }
@@ -364,7 +426,10 @@ fn check_setup(byte: u8) !LaunchFailure {
 fn launch_exec(
     os: HelperSystem,
     state: host::LaunchState,
-    packet: image::Packet<image::Request>,
+    data: []u8,
+    im: image::Image,
+    selection: ?[]u32,
+    order: image::Order,
     capture: bool,
     timeout: ?u32,
     runtime_file: ?i32,
@@ -380,7 +445,17 @@ fn launch_exec(
     } else {
         streams = null
     }
-    var process: Spawned = try spawn_helper(os, state, packet, streams, runtime_file, [])
+    var process: Spawned = try spawn_helper(
+        os,
+        state,
+        data,
+        im,
+        selection,
+        order,
+        streams,
+        runtime_file,
+        [],
+    )
     started.pid = process.child.id()
     var result = host::RunResult.empty()
     if pipes != null {
@@ -429,7 +504,18 @@ fn exec_program(
     packet: image::Packet<image::Request>,
 ) host::Term!LaunchFailure {
     var started = Launched{ .. }
-    let result: host::RunResult = try launch_exec(os, state, packet, false, null, null, mut started)
+    let result: host::RunResult = try launch_exec(
+        os,
+        state,
+        packet.pool(),
+        packet.rows.image,
+        null,
+        packet.rows.order,
+        false,
+        null,
+        null,
+        mut started,
+    )
     return result.term
 }
 
@@ -457,38 +543,13 @@ pub fn launch_test(
     return try exec_test(os, state, options, code, root, selection, test_case, mut started)
 }
 
-fn make_request(
-    code: image::Packet<image::Image>,
-    root: image::Ref,
-    selection: ?[]u32,
-    options: TestOptions,
-    entry: own image::Entry,
-) image::Packet<image::Request>!LaunchFailure {
-    let input: image::Image
-    if selection != null {
-        let part: image::Image!image::WireError = select_image(code.rows, selection)
-        if part.error != null {
-            return LaunchFailure.NativeImageTooLarge
-        }
-        input = own part
-    } else {
-        input = code.rows.clone()
-    }
-    let rows = image::Request{
-        image: own input,
+fn (options: TestOptions).order(root: image::Ref, entry: own image::Entry) image::Order {
+    return image::Order{
         root: root,
         mode: options.mode,
         checked_heap: options.checked_heap,
         entry: own entry,
     }
-    let packet: image::Packet<image::Request>!image::WireError = image::Packet<image::Request>.over(
-        own rows,
-        List<u8>.from(code.pool()),
-    )
-    if packet.error != null {
-        return LaunchFailure.NativeImageTooLarge
-    }
-    return packet
 }
 
 // A single test ships its root first. A whole image keeps its original numbering.
@@ -518,17 +579,14 @@ fn exec_test(
         guard: line.guard,
         launch: test_case,
     }
-    let packet: image::Packet<image::Request> = try make_request(
-        code,
-        single_test_root(root, selection),
-        selection,
-        options,
-        own entry,
-    )
+    let order: image::Order = options.order(single_test_root(root, selection), own entry)
     let result: host::RunResult = try launch_exec(
         os,
         state,
-        packet,
+        code.pool(),
+        code.rows,
+        selection,
+        order,
         true,
         options.timeout,
         options.runtime_file,
