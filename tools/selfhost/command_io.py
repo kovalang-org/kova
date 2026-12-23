@@ -117,6 +117,20 @@ class Commands(unittest.TestCase):
         self.assertEqual(main.read_text(), source.replace('add(a: mut Acc, ', '(a: mut Acc)->add('))
         self.assertEqual(test.read_text(), calls.replace('add(mut a, 1)', 'a->add(1)'))
 
+    def test_syntax_error_in_library(self):
+        # A build numbers the interface functions and exports that a check only reads.
+        (self.src / 'main.kova').write_text(
+            'interface Shape {\n    fn (s: Self).area() f64\n}\n\n'
+            'struct Square implements Shape {\n    side: f64,\n}\n\n'
+            'fn (s: Square).area() f64 {\n    return s.side * s.side\n}\n\n'
+            'fn total(shapes: []Square) f64 {\n    return shapes[0].area(\n}\n\n'
+            'export fn square_area(side: f64) f64 {\n    return Square{ side: side }.area()\n}\n')
+        out = self.root / 'out'
+        result = subprocess.run([kova, 'build', f'--out-dir={out}', self.pkg], env=self.env, capture_output=True)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn(b'src/main.kova:15:1: error[syntax]: ', result.stdout + result.stderr)
+        self.assertNotIn(b'unhandled', result.stdout + result.stderr)
+
     def test_missing(self):
         main = self.root / 'main.kova'
         main.write_text('fn main() {}\n')
