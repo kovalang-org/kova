@@ -52,6 +52,8 @@ int32_t segment_length2(const struct segment *s);
 
 // A typedef of a pointer to one: `.zero()` of it is null.
 typedef struct point *point_ref;
+// The same of a struct whose fields only C knows.
+typedef struct hidden *hidden_ref;
 
 // Defined here, as `static inline`: called through the side file's wrapper, a struct by value
 // both ways, and one through a pointer.
