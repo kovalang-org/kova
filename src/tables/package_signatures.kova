@@ -10,19 +10,25 @@ struct SignatureTable {
     written: DeclarationRuns = DeclarationRuns{ .. },
     // The declared types, in the store's own rows.
     nominal: DeclarationRuns = DeclarationRuns{ .. },
-    rows: List<SignatureRow> = List<SignatureRow>.new(),
+    rows: cells::Column<SignatureRow>,
     methods: MethodSlots,
     // The functions attached to the package's types, in declaration order.
-    attached: List<Callee> = List<Callee>.new(),
+    attached: cells::Column<Callee>,
     // Callees that differ from their declaration, by slot; a bound receiver
     // puts its type row plus one in the upper word.
-    bound: Map<u64, Callee> = Map<u64, Callee>.new(),
+    bound: cells::Memo<Callee>,
     // Where the slots a qualified call can name end, once they are known.
     qualified_end: u32 = 0,
 }
 
 fn SignatureTable.new() SignatureTable {
-    return SignatureTable{ methods: MethodSlots.new(), .. }
+    return SignatureTable{
+        rows: cells::Column<SignatureRow>.new(cells::Question.Signature),
+        methods: MethodSlots.new(),
+        attached: cells::Column<Callee>.new(cells::Question.Attached),
+        bound: cells::Memo<Callee>.new(cells::Question.Bound),
+        ..
+    }
 }
 
 // The slot of the package's first function: those below it are installed.
@@ -32,7 +38,7 @@ pub fn (s: TypeStore).first_signature() u32 {
 
 // One past the last slot, generated ones included.
 pub fn (s: TypeStore).signatures_end() u32 {
-    return s.signatures.written.start + u32(s.signatures.rows.len())
+    return s.signatures.written.start + u32(s.signatures.rows.every().len())
 }
 
 pub fn (s: TypeStore).written_signatures() DeclarationRuns {
@@ -45,15 +51,15 @@ pub fn (s: TypeStore).declared_types() DeclarationRuns {
 
 pub fn (s: TypeStore).package_signature(slot: u32) ?SignatureRow in s {
     let first: u32 = s.signatures.written.start
-    if slot >= first && slot - first < u32(s.signatures.rows.len()) {
-        return s.signatures.rows[usize(slot - first)]
+    if slot < first {
+        return null
     }
-    return null
+    return s.signatures.rows.get(slot - first)
 }
 
 // Every signature of the package, from `first_signature`.
 pub fn (s: TypeStore).package_signatures() []SignatureRow in s {
-    return s.signatures.rows
+    return s.signatures.rows.every()
 }
 
 pub fn (s: TypeStore).signature_at(slot: u32) SignatureRow!RowError {
@@ -81,7 +87,7 @@ pub fn (s: mut TypeStore)->declaration_at(slot: u32) SignatureRow!BodyError in s
 // Reborrow a previously validated slot after mutation, without recording another read.
 pub fn (s: TypeStore).loaded_declaration(slot: u32) SignatureRow in s {
     if slot >= s.signatures.written.start {
-        return s.signatures.rows[usize(slot - s.signatures.written.start)]
+        return s.signatures.rows.at(slot - s.signatures.written.start)
     }
     let row: ?SignatureRow = s.kept_signature(slot)
     if row == null {
@@ -100,7 +106,7 @@ pub fn (s: TypeStore).qualified_callee(key: u64) ?Callee in s {
     }
     let first: u32 = s.signatures.written.start
     if key >= u64(first) && key < u64(s.signatures.qualified_end) {
-        let sig: SignatureRow = s.signatures.rows[usize(u32(key) - first)]
+        let sig: SignatureRow = s.signatures.rows.at(u32(key) - first)
         if !sig.is_main {
             return sig.callee
         }
@@ -113,11 +119,11 @@ pub fn (s: TypeStore).bound_callee(key: u64) ?Callee in s {
 }
 
 pub fn (s: mut TypeStore)->bind_callee(key: u64, callee: own Callee) {
-    s.signatures.bound->put(key, own callee)
+    s.signatures.bound->keep(key, own callee)
 }
 
 pub fn (s: TypeStore).attached() []Callee in s {
-    return s.signatures.attached
+    return s.signatures.attached.every()
 }
 
 // Whether the functions of a type are found by name; early checks scan.
@@ -127,53 +133,50 @@ pub fn (s: TypeStore).methods_indexed() bool {
 
 // The function `name` of the declaration `decl`.
 pub fn (s: TypeStore).method(decl: u32, name: String) ?u32 {
-    let bucket: ?usize = s.signatures.methods.owners.get(decl)
-    if bucket == null {
+    let names: ?cells::Index<u32> = s.signatures.methods.by_owner.get(u64(decl))
+    if names == null {
         return null
     }
-    return s.signatures.methods.by_owner[bucket].names.get(name)
+    return names.get(name)
 }
 
 // The place in `attached` of the function at `slot`.
 pub fn (s: TypeStore).attached_place(slot: u32) ?u32 {
-    return s.signatures.methods.attached_by_slot.get(slot)
+    return s.signatures.methods.attached_by_slot.get(u64(slot))
 }
 
 // The first function, other than its `cleanup`, that takes a value of `decl`.
 pub fn (s: TypeStore).value_function(decl: u32) ?u32 {
-    return s.signatures.methods.value_fns.get(decl)
+    return s.signatures.methods.value_fns.get(u64(decl))
 }
 
 pub fn (s: TypeStore).candidate(slot: u32) ?Callee in s {
-    return s.signatures.methods.candidates.get(slot)
+    return s.signatures.methods.candidates.get(u64(slot))
 }
 
 // Types and functions the package declares; the rows follow in slot order.
 pub fn (s: mut TypeStore)->begin_signatures(
-    _: cells::Declarations,
+    declaring: cells::Declarations,
     written: DeclarationRuns,
     nominal: DeclarationRuns,
     attached: own List<Callee>,
 ) {
-    s.signatures = SignatureTable{
-        written: written,
-        nominal: nominal,
-        methods: MethodSlots.new(),
-        attached: own attached,
-        ..
-    }
+    s.signatures = SignatureTable.new()
+    s.signatures.written = written
+    s.signatures.nominal = nominal
+    s.signatures.attached->fill(declaring, own attached)
 }
 
-pub fn (s: mut TypeStore)->add_signature(_: cells::Declarations, row: own SignatureRow) {
-    s.signatures.rows->push(own row)
+pub fn (s: mut TypeStore)->add_signature(declaring: cells::Declarations, row: own SignatureRow) {
+    s.signatures.rows->push(declaring, own row)
 }
 
 pub fn (s: mut TypeStore)->replace_signature(
-    _: cells::Declarations,
+    declaring: cells::Declarations,
     slot: u32,
     row: own SignatureRow,
 ) {
-    s.signatures.rows[usize(slot - s.signatures.written.start)] = own row
+    s.signatures.rows->set(declaring, slot - s.signatures.written.start, own row)
 }
 
 pub fn (s: mut TypeStore)->index_methods(_: cells::Declarations, methods: own MethodSlots) {
@@ -192,10 +195,10 @@ pub fn (s: mut TypeStore)->suggest_types(declared: DeclarationRuns) {
 }
 
 // Hands the tables to the library made of them.
-pub fn (s: mut TypeStore)->publish_signatures(_: cells::Declarations, p: mut LivePrefix) {
+pub fn (s: mut TypeStore)->publish_signatures(declaring: cells::Declarations, p: mut LivePrefix) {
     p.nominal = s.signatures.nominal.end
     p.written = s.signatures.written.end
-    p.sigs = mem::replace(mut s.signatures.rows, List<SignatureRow>.new())
+    p.sigs = s.signatures.rows->take(declaring)
     for k in 0..<p.sigs.len() {
         p.sigs[k].callee.access.src = p.sigs[k].callee.access.src.frozen_source()
     }
@@ -203,10 +206,14 @@ pub fn (s: mut TypeStore)->publish_signatures(_: cells::Declarations, p: mut Liv
 }
 
 // Reads slots as `from` numbers them, with the rows themselves where `rows`.
-pub fn (s: mut TypeStore)->share_signatures(_: cells::Declarations, from: TypeStore, rows: bool) {
+pub fn (s: mut TypeStore)->share_signatures(
+    declaring: cells::Declarations,
+    from: TypeStore,
+    rows: bool,
+) {
     s.signatures.written = from.signatures.written
     if rows {
-        s.signatures.rows = from.signatures.rows.clone()
+        s.signatures.rows->fill(declaring, from.signatures.rows.all(declaring).clone())
     }
 }
 

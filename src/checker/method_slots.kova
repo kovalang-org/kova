@@ -1,3 +1,4 @@
+import std::mem
 import kova_compiler::cells
 import kova_compiler::std_assets
 import kova_compiler::tables
@@ -5,9 +6,11 @@ import kova_compiler::tables
 fn (rules: mut Rules)->index_methods(declaring: cells::Declarations) !tables::RowError {
     var slots: tables::MethodSlots = tables::MethodSlots.new()
     slots.indexed = true
+    var owners = Map<u32, usize>.new()
+    var names = List<Map<String, u32>>.new()
     for i, callee in rules.input.types.attached() {
-        if !slots.attached_by_slot.contains(callee.slot) {
-            slots.attached_by_slot->put(callee.slot, u32(i))
+        if slots.attached_by_slot.get(u64(callee.slot)) == null {
+            slots.attached_by_slot->put(declaring, u64(callee.slot), u32(i))
         }
     }
     let local: []tables::SignatureRow!tables::BodyError = rules.local_sigs()
@@ -25,15 +28,15 @@ fn (rules: mut Rules)->index_methods(declaring: cells::Declarations) !tables::Ro
             f.type_params.len() != sig.owner_type_params
             && (owner != null || sig.owner_type != null || sig.misdeclared)
         ) {
-            slots->candidate(f)
+            slots->candidate(declaring, f)
         }
         if (
             owner != null
             && f.on_value
             && sig.fixed_by != "std::Cleanup"
-            && slots.value_fns.get(owner) == null
+            && slots.value_fns.get(u64(owner)) == null
         ) {
-            slots.value_fns->put(owner, f.slot)
+            slots.value_fns->put(declaring, u64(owner), f.slot)
         }
         if f.twin || f.kind == tables::SignatureKind.Required {
             continue
@@ -54,33 +57,41 @@ fn (rules: mut Rules)->index_methods(declaring: cells::Declarations) !tables::Ro
         }
         let decl: u32 = row.decl(receiver)
         let written: tables::Callee = rules.input.types.package_signatures()[i].callee
-        let bucket: usize = slots.owners.get(decl) ?? slots.by_owner.len()
-        if bucket == slots.by_owner.len() {
-            slots.owners->put(decl, bucket)
-            slots.by_owner->push(tables::OwnerMethods{ .. })
+        let bucket: usize = owners.get(decl) ?? names.len()
+        if bucket == names.len() {
+            owners->put(decl, bucket)
+            names->push(Map<String, u32>.new())
         }
-        if !slots.by_owner[bucket].names.contains(written.short) {
-            slots.by_owner[bucket].names->put(written.short.clone(), written.slot)
+        if !names[bucket].contains(written.short) {
+            names[bucket]->put(written.short.clone(), written.slot)
         }
+    }
+    for e in owners.entries() {
+        let found: Map<String, u32> = mem::replace(mut names[e.value], Map<String, u32>.new())
+        slots.by_owner->put(
+            declaring,
+            u64(e.key),
+            cells::Index<u32>.within(cells::Question.Method, u64(e.key), own found),
+        )
     }
     // The local candidate run precedes the installed run for each name.
     let prefix: ?tables::Prefix = rules.input.types.installed()
     if prefix != null && prefix.from_source() {
         let methods: tables::MethodSlots = prefix.library_methods()
-        for e in methods.value_fns.entries() {
-            if !slots.value_fns.contains(e.key) {
-                slots.value_fns->put(e.key, e.value)
+        for e in methods.value_fns.all(declaring).entries() {
+            if slots.value_fns.get(e.key) == null {
+                slots.value_fns->put(declaring, e.key, e.value)
             }
         }
-        for bucket in methods.context_methods.entries() {
+        for bucket in methods.context_methods.all(declaring).entries() {
             var run: List<u32> = slots.context_methods.get(bucket.key).clone() ?? List<u32>.new()
             for slot in bucket.value {
                 run->push(slot)
             }
-            slots.context_methods->put(bucket.key.clone(), own run)
+            slots.context_methods->put(declaring, bucket.key, own run)
         }
-        for e in methods.candidates.entries() {
-            slots.candidates->put(e.key, e.value.clone())
+        for e in methods.candidates.all(declaring).entries() {
+            slots.candidates->put(declaring, e.key, e.value.clone())
         }
     } else if prefix != null {
         for section in [
@@ -100,8 +111,8 @@ fn (rules: mut Rules)->index_methods(declaring: cells::Declarations) !tables::Ro
                         ) {
                             return tables::RowError.Malformed
                         }
-                        if slots.value_fns.get(owner) == null {
-                            slots.value_fns->put(owner, slot)
+                        if slots.value_fns.get(u64(owner)) == null {
+                            slots.value_fns->put(declaring, u64(owner), slot)
                         }
                     } else {
                         let name: String = try c->text(row)
@@ -114,7 +125,7 @@ fn (rules: mut Rules)->index_methods(declaring: cells::Declarations) !tables::Ro
                             if sig.callee.short != name {
                                 return tables::RowError.Malformed
                             }
-                            slots->candidate(sig.callee)
+                            slots->candidate(declaring, sig.callee)
                         }
                     }
                 }
