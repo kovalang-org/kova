@@ -203,6 +203,7 @@ ROUTES = (
     Route('Git dependencies', r'src/(?:package|command_line|add\.)',
           cases=('deps', 'err_manifest', 'doc_deps', 'doc_written_deps', 'doc_written_partial_deps'),
           gate=frozenset({'native-probes'})),
+    Route('reuse file', r'src/reuse/', gate=frozenset({'native-probes'})),
     Route('native probe', r'tests/probes/([^/]+)/', probes=(r'\1',)),
     # C that the probes runtime-searches and password-kdf test directly.
     Route('runtime searches', r'lib/runtime/(?:core/(?:find|teddy|compare|move)|arch/[^/]+/(?:find_byte|teddy|compare))',

@@ -1,0 +1,151 @@
+//! One build's use of the reuse file, as `probe.py` directs it: the arguments are `name=value`.
+//!
+//!   dir=PATH wait=MS           where the file is, and the longest wait
+//!   items=N bytes=N            what a file written here holds: items, and how long each is
+//!   work=MS                    how long the build takes, spread over its items
+//!   stop=N                     stops for good at step N of filling: before each item, then before
+//!                              publishing, then after
+//!   end=give-up                has errors, so it writes no file
+//!   end=replace                recompiled everything
+//!   end=damaged                found a damaged item, whatever the file holds
+//!
+//! It prints what it did: `alone`, `fill`, `used PID`, the process that wrote the file,
+//! `damaged`, `published` or `failed`.
+
+import std
+import std::process
+import std::stdout
+import std::time
+import kova_compiler::reuse
+
+struct Run {
+    items: usize,
+    bytes: usize,
+    work: usize,
+    stop: usize,
+    end: String,
+}
+
+fn value(args: []String, name: String) String {
+    for a in args {
+        if a.starts_with("${name}=") {
+            return a[(name.len() + 1)..].clone()
+        }
+    }
+    return ""
+}
+
+fn number(args: []String, name: String, other: usize) usize {
+    return usize.parse(value(args, name)) ?? other
+}
+
+// Item `i` of the file process `pid` writes. Items of two processes in one file would show.
+fn item(pid: usize, i: usize, bytes: usize) List<u8> {
+    var out = List<u8>.from("${pid} ${i} ")
+    for out.len() < bytes {
+        out->push(u8.wrap(pid +% i +% out.len()))
+    }
+    return out
+}
+
+fn (r: Run).fill(f: own reuse::Filler, io: std::Io) !std::IoError {
+    var filler: reuse::Filler = own f
+    let pid = usize(process::pid(io))
+    for i in 0..<r.items {
+        try r.pause(i, io)
+        filler->add(i * 2 / r.items, item(pid, i, r.bytes), io)
+        if r.work != 0 {
+            try time::sleep(i64(r.work / r.items) * 1ms, io)
+        }
+    }
+    try r.pause(r.items, io)
+    if r.end == "give-up" {
+        (own filler).give_up(io)
+        return
+    }
+    if (own filler).publish(io) {
+        try stdout::print("published\n", io)
+    } else {
+        try stdout::print("failed\n", io)
+    }
+    try r.pause(r.items + 1, io)
+}
+
+fn (r: Run).pause(step: usize, io: std::Io) !std::IoError {
+    if step == r.stop {
+        try stdout::print("stopped\n", io)
+        try time::sleep(1h, io)
+    }
+}
+
+// Reads all of the file. False if an item is damaged.
+fn (r: Run).read(f: reuse::File, io: std::Io) bool!std::IoError {
+    let first: ?[]u8 = f.item(0, 0)
+    if first == null {
+        return false
+    }
+    let text: String = String.over(first)
+    let cut: ?std::Cut = text.cut(" ")
+    if cut == null {
+        panic("the first item is another's")
+    }
+    let pid: usize = usize.parse(cut.before) ?? 0
+    var i: usize = 0
+    for part in 0..<2 {
+        for k in 0..<f.count(part) {
+            let bytes: ?[]u8 = f.item(part, k)
+            if bytes == null {
+                return false
+            }
+            if bytes != item(pid, i, r.bytes) {
+                panic("item ${i} isn't what ${pid} wrote")
+            }
+            i += 1
+        }
+    }
+    if i != r.items {
+        panic("${i} items")
+    }
+    try stdout::print("used ${pid}\n", io)
+    return true
+}
+
+fn main(args: []String, io: std::Io) !std::IoError {
+    let place = reuse::Place{
+        dir: value(args, "dir"),
+        compiler: [32]u8.filled(1),
+        project: "project",
+        command: "check",
+        target: "here",
+        settings: "",
+        least: 0,
+        wait: i64(number(args, "wait", 60000)) * 1ms,
+    }
+    let r = Run{
+        items: number(args, "items", 8),
+        bytes: number(args, "bytes", 5000),
+        work: number(args, "work", 0),
+        stop: number(args, "stop", usize.MAX),
+        end: value(args, "end"),
+    }
+    let found: reuse::Found = place.open(1, io)
+    match found {
+        reuse::Found.Alone => try stdout::print("alone\n", io)
+        reuse::Found.Fill => {
+            try stdout::print("fill\n", io)
+            try r.fill(own found.filler, io)
+        }
+        reuse::Found.Use => {
+            if !(try r.read(found.file, io)) || r.end == "damaged" {
+                try stdout::print("damaged\n", io)
+                found.file.remove(io)
+            } else if r.end == "replace" {
+                let filler: ?reuse::Filler = found.file.replace(1, 1, io)
+                if filler != null {
+                    try stdout::print("fill\n", io)
+                    try r.fill(own filler, io)
+                }
+            }
+        }
+    }
+}

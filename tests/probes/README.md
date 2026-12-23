@@ -53,6 +53,7 @@ To update, select a fixed [Debian snapshot](https://snapshot.debian.org/) of `ma
 | Views, addressable places and function results | `nullable,nested-,view-` |
 | Closures, interfaces and function values | `generic-code` |
 | Reuse of cached C objects across builds and checkouts | `c-object-reuse` |
+| The file of an earlier build's work: many processes that write, use, damage and replace one | `reuse-file` |
 | C ABI and OS linking | `c-,overaligned,paired-c-abi,system-cc` |
 | The bundled heap (`vendor/mimalloc`, `bundleHeap`), on every mimalloc bump | `static-heap,overaligned,allocator` |
 | When a heap asks for huge pages | `compiler-huge-pages` |

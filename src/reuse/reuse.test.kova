@@ -1,0 +1,261 @@
+import std
+import std::fs
+import std::testing
+import std::time
+import kova_compiler::image
+
+const DAY: std::Duration = 24h
+
+fn place(dir: String, project: String, compiler: u8) Place {
+    return Place{
+        dir: dir.clone(),
+        compiler: [32]u8.filled(compiler),
+        project: project.clone(),
+        command: "check",
+        target: "linux-x86_64",
+        settings: "",
+        least: 0,
+        wait: 0s,
+    }
+}
+
+fn (p: Place).filler(io: std::Io) Filler {
+    let found: Found = p.open(0, io)
+    match found {
+        Found.Fill => return found.filler
+        Found.Alone => panic("expected to fill the file, not to build alone")
+        Found.Use => panic("expected to fill the file, not to use one")
+    }
+}
+
+fn (p: Place).used(io: std::Io) File {
+    let found: Found = p.open(0, io)
+    match found {
+        Found.Use => return found.file
+        Found.Alone => panic("expected a file, not to build alone")
+        Found.Fill => panic("expected a file, not to fill one")
+    }
+}
+
+fn (p: Place).is_alone(io: std::Io) bool {
+    match p.open(0, io) {
+        Found.Alone => return true
+        Found.Use, Found.Fill => return false
+    }
+}
+
+fn (p: Place).write(text: String, io: std::Io) {
+    var f: Filler = p.filler(io)
+    f->add(0, text, io)
+    testing::expect((own f).publish(io))
+}
+
+// Starts to fill, and ends without a word, as a build that is killed.
+fn (p: Place).leave(io: std::Io) {
+    var f: Filler = p.filler(io)
+    f->add(0, "half", io)
+}
+
+fn names(dir: String, io: std::Io) List<String> {
+    var out = List<String>.new()
+    let entries: ?List<fs::DirEntry>!std::IoError = fs::readdir(dir, io)
+    if entries.error != null || entries == null {
+        panic("${dir} can't be read")
+    }
+    for e in entries {
+        out->push(e.name.clone())
+    }
+    return out
+}
+
+test "items come back by part, whatever their size" (io: std::Io) {
+    let dir: String = try fs::mkdtemp(io)
+    let p: Place = place(dir, "app", 1)
+    let big = List<u8>.filled(3 * BUFFER + 7, 9)
+    var f: Filler = p.filler(io)
+    f->add(0, "one", io)
+    f->add(0, "", io)
+    f->add(2, big, io)
+    f->add(2, "last", io)
+    testing::expect((own f).publish(io))
+    let file: File = p.used(io)
+    testing::expect(file.count(0) == 2 && file.count(1) == 0 && file.count(2) == 2)
+    testing::expect(file.count(3) == 0)
+    testing::expect(file.item(0, 0) == "one".bytes())
+    testing::expect(file.item(0, 1) == "".bytes())
+    let back: ?[]u8 = file.item(2, 0)
+    testing::expect(back != null && back == big)
+    testing::expect(file.item(2, 1) == "last".bytes())
+    testing::expect(file.item(0, 2) == null)
+    try fs::remove_tree(dir, io)
+}
+
+test "any changed or missing byte is found" (io: std::Io) {
+    let dir: String = try fs::mkdtemp(io)
+    let p: Place = place(dir, "app", 1)
+    var f: Filler = p.filler(io)
+    f->add(0, "first", io)
+    f->add(1, "second", io)
+    testing::expect((own f).publish(io))
+    let slot: Slot = p.slot()
+    var input: fs::FileReader = try fs::FileReader.open("${dir}/${slot.name}", io)
+    let whole: String = try input->read_all(4096, io)
+    for i in 0..<whole.len() {
+        testing::expect(File.over(slot, image::Backing.of(whole[..<i].clone())) == null)
+        var bytes = List<u8>.from(whole)
+        bytes[i] ^= 0x10
+        let damaged: ?File = File.over(slot, image::Backing.of(String.from(own bytes)))
+        // Only an item's bytes are left to the item's own check.
+        testing::expect((damaged != null) == (i >= HEAD && i < HEAD + 11))
+        if damaged != null {
+            let first: bool = damaged.item(0, 0) == null
+            let second: bool = damaged.item(1, 0) == null
+            testing::expect(first == (i < HEAD + 5) && second == !first)
+        }
+    }
+    var longer: String = whole.clone()
+    longer->append("x")
+    testing::expect(File.over(slot, image::Backing.of(own longer)) == null)
+    try fs::remove_tree(dir, io)
+}
+
+test "each part of the key has its own file" {
+    let base: Slot = place("d", "app", 1).slot()
+    var others = List<Place>.new()
+    for _ in 0..<5 {
+        others->push(place("d", "app", 1))
+    }
+    others[0].compiler[31] = 2
+    others[1].project = "ap"
+    others[2].command = "pcheck"
+    others[3].target = "macos-arm64"
+    others[4].settings = "trace"
+    for o in others {
+        testing::expect(o.slot().name != base.name && o.slot().key != base.key)
+    }
+    testing::expect(compiler_of(base.name) == "0101010101010101")
+    testing::expect(compiler_of("${base.name}${NEW}") == "0101010101010101")
+    testing::expect(compiler_of("notes.txt") == null)
+}
+
+test "below the threshold nothing is made" (io: std::Io) {
+    let dir: String = try fs::mkdtemp(io)
+    var p: Place = place("${dir}/cache", "app", 1)
+    p.least = LEAST
+    match p.open(LEAST - 1, io) {
+        Found.Alone => {}
+        Found.Use, Found.Fill => panic("expected to build alone")
+    }
+    testing::expect(try fs::stat(p.dir, io) == null)
+    try fs::remove_tree(dir, io)
+}
+
+test "one build fills, and what it leaves decides for the next" (io: std::Io) {
+    let dir: String = try fs::mkdtemp(io)
+    let p: Place = place("${dir}/a/b", "app", 1)
+    let first: Filler = p.filler(io)
+    // Another build has the lock, and the wait is over at once.
+    testing::expect(p.is_alone(io))
+    (own first).give_up(io)
+    testing::expect(names(p.dir, io).len() == 0)
+    p.write("text", io)
+    testing::expect(names(p.dir, io) == [p.slot().name])
+    // A damaged item: the file goes, and the next build fills it.
+    p.used(io).remove(io)
+    p.write("again", io)
+    testing::expect(p.used(io).item(0, 0) == "again".bytes())
+    // A file cut short, as after a power cut, is filled at once.
+    let cut: fs::FileWriter = try fs::FileWriter.open(
+        "${p.dir}/${p.slot().name}",
+        fs::IfExists.Truncate,
+        io,
+    )
+    testing::expect((try cut.stat(io)).size == 0)
+    p.write("third", io)
+    testing::expect(p.used(io).item(0, 0) == "third".bytes())
+    try fs::remove_tree(dir, io)
+}
+
+fn (f: own Filler).unlock() {}
+
+fn (p: Place).expect_alone(io: std::Io) {
+    testing::expect(p.is_alone(io))
+}
+
+test "a build that waited for one that gave up doesn't join the next" (io: std::Io) {
+    let dir: String = try fs::mkdtemp(io)
+    let p: Place = place(dir, "app", 1)
+    let first: Filler = p.filler(io)
+    var patient: Place = p.clone()
+    patient.wait = 2s
+    let next: ?Filler
+    taskgroup (io) {
+        spawn patient.expect_alone(io)
+        try time::sleep(50ms, io)
+        // As `give_up`, but the next has begun to fill before the lock is free.
+        remove(first.dir, "${first.slot.name}${NEW}", io)
+        next = p.filler(io)
+        (own first).unlock()
+    }
+    testing::expect(next != null)
+    try fs::remove_tree(dir, io)
+}
+
+test "an old file is replaced once much of it is stale" (io: std::Io) {
+    let dir: String = try fs::mkdtemp(io)
+    let p: Place = place(dir, "app", 1)
+    p.write("old", io)
+    let path = "${dir}/${p.slot().name}"
+    let file: File = p.used(io)
+    testing::expect(file.replace(100, 100, io) == null)
+    try fs::set_mtime(path, time::now(io) - 2 * HOUR, io)
+    testing::expect(file.replace(25, 100, io) == null)
+    let failed: ?Filler = file.replace(26, 100, io)
+    if failed == null {
+        panic("expected to replace the file")
+    }
+    // Others use the old one meanwhile, and only one replaces it.
+    let other: File = p.used(io)
+    testing::expect(other.replace(100, 100, io) == null)
+    (own failed).give_up(io)
+    var again: ?Filler = other.replace(100, 100, io)
+    if again == null {
+        panic("expected to replace the file")
+    }
+    again->add(0, "new", io)
+    testing::expect((own again).publish(io))
+    testing::expect(file.replace(100, 100, io) == null)
+    testing::expect(file.item(0, 0) == "old".bytes())
+    testing::expect(p.used(io).item(0, 0) == "new".bytes())
+    testing::expect(names(dir, io) == [p.slot().name])
+    try fs::remove_tree(dir, io)
+}
+
+test "publishing removes what was not used lately" (io: std::Io) {
+    let dir: String = try fs::mkdtemp(io)
+    place(dir, "gone", 1).write("a", io)
+    place(dir, "old compiler", 2).write("b", io)
+    place(dir, "killed", 1).leave(io)
+    let running: Filler = place(dir, "running", 1).filler(io)
+    let notes: fs::FileWriter = try fs::FileWriter.open("${dir}/notes", fs::IfExists.Truncate, io)
+    testing::expect((try notes.stat(io)).size == 0)
+    let now: std::Timestamp = time::now(io)
+    let at: fs::Dir = try fs::Dir.open(dir, io)
+    testing::expect(names(dir, io).len() == 5)
+    try sweep(at, now + 30min, io)
+    testing::expect(names(dir, io).len() == 5)
+    try sweep(at, now + 6 * DAY, io)
+    testing::expect(names(dir, io).len() == 5)
+    // Two newer compilers: the oldest has only an hour.
+    place(dir, "x", 3).write("c", io)
+    place(dir, "x", 4).write("d", io)
+    try sweep(at, now + 30min, io)
+    testing::expect(names(dir, io).len() == 7)
+    try sweep(at, now + 2 * HOUR, io)
+    testing::expect(names(dir, io).len() == 4)
+    try sweep(at, now + 8 * DAY, io)
+    // A build that still runs keeps its file, whatever its age.
+    testing::expect(names(dir, io) == ["${place("", "running", 1).slot().name}${NEW}", "notes"])
+    (own running).give_up(io)
+    try fs::remove_tree(dir, io)
+}

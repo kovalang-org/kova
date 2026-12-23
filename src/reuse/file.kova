@@ -1,0 +1,165 @@
+//! An immutable file of byte strings, its items, grouped in parts. It knows nothing of what they mean.
+//!
+//!   head    the format's name and the key's digest
+//!   items   one after another, part by part
+//!   index   per item: where it ends (4 bytes) and its checksum (4); then per part: its first item (4)
+//!   tail    where the index begins (4), the number of parts (4), the checksum of all but the items (4)
+//!
+//! Numbers are little-endian, checksums CRC-32C, which most CPUs have an instruction for. The tail
+//! comes last, so a file cut short has none, and a file is written front to back with only its
+//! index held in memory. Opening one reads no item: each is checked when it is read.
+
+import std
+import std::checksum
+import std::fs
+import kova_compiler::image
+import kova_compiler::store
+
+const FORMAT: String = "KOVAUSE\x01"
+const HEAD: usize = 40
+const ROW: usize = 8
+const TAIL: usize = 12
+const BUFFER: usize = 64 << 10
+
+pub struct File {
+    slot: Slot,
+    data: image::Backing,
+    // Where the index and its list of parts begin.
+    index: usize,
+    parts: usize,
+}
+
+fn word_at(all: []u8, at: usize) usize {
+    return usize(u32.from_little_endian(all[at..<(at + 4)]))
+}
+
+fn head_of(key: store::Key) List<u8> {
+    var head = List<u8>.from(FORMAT)
+    head->append(key)
+    return head
+}
+
+// Null unless it is a whole file made for the slot's key.
+fn File.over(slot: Slot, data: own image::Backing) ?File {
+    let all: []u8 = data.bytes()
+    if all.len() < HEAD + TAIL || all[..<HEAD] != head_of(slot.key) {
+        return null
+    }
+    let tail: usize = all.len() - TAIL
+    let index: usize = word_at(all, tail)
+    let list: usize = word_at(all, tail + 4) * 4
+    if index < HEAD || index > tail || list > tail - index || (tail - index - list) % ROW != 0 {
+        return null
+    }
+    var sum: checksum::Crc32c = checksum::Crc32c.new()
+    sum->update(all[..<HEAD])
+    sum->update(all[index..<(tail + 8)])
+    if usize(sum.digest()) != word_at(all, tail + 8) {
+        return null
+    }
+    return File{ slot: slot.clone(), data: own data, index: index, parts: tail - list }
+}
+
+fn (f: File).part_count() usize {
+    return (f.data.bytes().len() - TAIL - f.parts) / 4
+}
+
+// The number of the part's first item among all.
+fn (f: File).first(part: usize) usize {
+    if part >= f.part_count() {
+        return (f.parts - f.index) / ROW
+    }
+    return word_at(f.data.bytes(), f.parts + part * 4)
+}
+
+// How many items the part has.
+pub fn (f: File).count(part: usize) usize {
+    return f.first(part + 1) - f.first(part)
+}
+
+// The item's bytes, checked at each call. Null if they are damaged: do without the item, then
+// `remove` the file.
+pub fn (f: File).item(part: usize, i: usize) ?[]u8 in f {
+    if i >= f.count(part) {
+        return null
+    }
+    let all: []u8 = f.data.bytes()
+    let row: usize = f.index + (f.first(part) + i) * ROW
+    let from: usize
+    if row != f.index {
+        from = word_at(all, row - ROW)
+    } else {
+        from = HEAD
+    }
+    let item: []u8 = all[from..<word_at(all, row)]
+    if usize(checksum::crc32c(item)) != word_at(all, row + 4) {
+        return null
+    }
+    return item
+}
+
+struct Writer {
+    out: fs::FileWriter,
+    // Bytes not written yet, and how many there are with those that are.
+    buffer: List<u8>,
+    size: usize,
+    // Of the head; `finish` adds the index.
+    sum: checksum::Crc32c,
+    rows: List<u8> = List<u8>.new(),
+    starts: List<u8> = List<u8>.new(),
+    failed: bool = false,
+}
+
+fn Writer.of(out: own fs::FileWriter, key: store::Key) Writer {
+    let head: List<u8> = head_of(key)
+    var sum: checksum::Crc32c = checksum::Crc32c.new()
+    sum->update(head)
+    return Writer{ out: own out, buffer: own head, size: HEAD, sum: sum, .. }
+}
+
+fn (w: mut Writer)->put(bytes: []u8, io: std::Io) {
+    w.size += bytes.len()
+    if w.buffer.len() + bytes.len() > BUFFER {
+        w->flush(io)
+    }
+    if bytes.len() <= BUFFER {
+        w.buffer->append(bytes)
+    } else if !w.failed && w.out->write(bytes, io).error != null {
+        w.failed = true
+    }
+}
+
+fn (w: mut Writer)->flush(io: std::Io) {
+    if !w.failed && w.out->write(w.buffer, io).error != null {
+        w.failed = true
+    }
+    w.buffer->clear()
+}
+
+fn (w: mut Writer)->add(part: usize, bytes: []u8, io: std::Io) {
+    let started: usize = w.starts.len() / 4
+    if part + 1 < started {
+        panic("an item of part ${part} after part ${started - 1} has begun")
+    }
+    for _ in started..<(part + 1) {
+        w.starts->append(u32.to_little_endian(u32(w.rows.len() / ROW)))
+    }
+    w->put(bytes, io)
+    w.rows->append(u32.to_little_endian(u32.wrap(w.size)))
+    w.rows->append(u32.to_little_endian(checksum::crc32c(bytes)))
+}
+
+// Writes the index and the tail. False if anything failed to be written.
+fn (w: mut Writer)->finish(io: std::Io) bool {
+    let index: usize = w.size
+    var end: List<u8> = w.rows.clone()
+    end->append(w.starts.clone())
+    end->append(u32.to_little_endian(u32.wrap(index)))
+    end->append(u32.to_little_endian(u32(w.starts.len() / 4)))
+    w.sum->update(end)
+    end->append(u32.to_little_endian(w.sum.digest()))
+    w->put(end, io)
+    w->flush(io)
+    // Offsets are four bytes.
+    return !w.failed && w.size <= usize(u32.MAX)
+}
