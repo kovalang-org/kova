@@ -542,6 +542,21 @@ def callers():
     return Program('callers', files, [Edit(what, edited(files, change)) for what, change in texts], must_build=True)
 
 
+def around():
+    """What no text of a source says of it: its name, and its module in the manifest."""
+    manifest = 'name = "around"\nversion = "0.1.0"\npublic = ["near"]\n'
+    files = {
+        'kova.toml': manifest,
+        'src/near/near.kova': 'pub fn one() i64 {\n    return 1\n}\n',
+        'src/near/spare.kova': 'pub fn two() i64 {\n    return one() + 1\n}\n',
+        'src/main.kova': 'import std\nimport std::stdout\nimport around::near\n\n'
+        'fn main(io: std::Io) !std::IoError {\n    try stdout::print("${near::one()}\\n", io)\n}\n'}
+    renamed = {path.replace('spare.kova', 'spare.test.kova'): text for path, text in files.items()}
+    return Program('around', files, [
+        Edit('a module is public no more', files | {'kova.toml': manifest.replace('public = ["near"]\n', '')}),
+        Edit('a file becomes one of tests', renamed)], must_build=True, least=None)
+
+
 def endless():
     """Instances without end, blamed on the function that a body that stays the same has a say in."""
     def layer(name, other):
@@ -613,6 +628,7 @@ def written(kova, **_):
     yield endless()
     yield unread()
     yield callers()
+    yield around()
     yield refused()
     yield unreached()
     yield sized()
