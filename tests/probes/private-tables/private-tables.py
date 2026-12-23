@@ -1,4 +1,4 @@
-"""The checker with functions that read its tables directly: each must be refused as a private field."""
+"""The compiler with functions that read its tables directly: each must be refused as a private field."""
 from pathlib import Path
 import re
 import subprocess
@@ -46,6 +46,43 @@ KEPT = {
 INSIDE = {name: f'fn read_{name.lower()}(s: TypeStore) bool {{\n    let _ = {table}.{"item" if name == "Part" else "items"}\n    return true\n}}'
           for name, table in KEPT.items()}
 
+# Code generation: a field of the checked program or of the plan that keeps items, read from another module,
+# and what it keeps them in, read from the module that has it.
+CHECKED = ['functions', 'prefix_functions', 'tests', 'types', 'prefix_types', 'type_slots', 'headers', 'files', 'fields',
+           'variants', 'func_params', 'tables', 'optional_slots', 'thunks', 'fn_entries', 'constants', 'callbacks']
+PLAN = ['entries', 'index', 'calls', 'referenced', 'partial_index', 'partial_ops', 'test_inputs', 'constants', 'foreign',
+        'closures', 'extents', 'outlines', 'pass_of', 'witnesses', 'tasks', 'transport', 'clones', 'keys', 'recipe_walk',
+        'visits', 'visit_of', 'runners', 'loop_text']
+IN_PLAN = ['entries', 'index', 'calls', 'referenced', 'partial_index', 'partial_ops', 'test_inputs', 'constants.index',
+           'constants.rows', 'foreign.by_name', 'foreign.declarations', 'foreign.imports', 'foreign.exports',
+           'foreign.inbound', 'foreign.public_entries', 'foreign.callbacks', 'foreign.addresses', 'foreign.bridges',
+           'foreign.lanes', 'closures.rows', 'closures.admitted', 'closures.lexical', 'closures.dynamic', 'closures.named',
+           'closures.thunks', 'closures.prototypes', 'closures.formals', 'extents.members', 'extents.local',
+           'extents.sparse', 'outlines', 'pass_of', 'witnesses.index', 'witnesses.tables', 'witnesses.methods',
+           'tasks.records', 'tasks.arguments', 'tasks.bindings', 'tasks.slots', 'tasks.detached', 'tasks.of',
+           'transport.by_shape', 'transport.homes', 'clones.known.ops', 'clones.recipes', 'keys.known.ops', 'keys.recipes',
+           'recipe_walk.nodes', 'visits', 'visit_of', 'runners', 'loop_text.of', 'loop_text.rows', 'cleanup.full',
+           'cleanup.jobs', 'cleanup.steps', 'cleanup.parts', 'cleanup.arms', 'display.index', 'display.entries',
+           'display.children', 'display.walk.nodes', 'cleanup.discovered', 'display.discovered', 'keys.known.discovered',
+           'clones.known.discovered']
+
+
+def reader(name, owner, path):
+    return f'fn read_{name.replace(".", "_")}(x: {owner}) bool {{\n    return direct_read(x.{path}, x.{path})\n}}'
+
+
+# What a function hands a table to.
+SEEN = 'fn direct_read<T>(_: T, _: T) bool {\n    return true\n}'
+
+# (a file to add, the imports it needs, its functions)
+CODE = [
+    ('src/core/direct_reads.kova', 'import kova_compiler::checked\n\n',
+     [reader('checked.' + field, 'checked::Module', field) for field in CHECKED]
+     + [reader(path, 'Plan', path + '.items') for path in IN_PLAN]),
+    ('src/direct_reads.kova', 'import kova_compiler::core\n\n', [reader(field, 'core::Plan', field) for field in PLAN]),
+    ('src/checked/direct_reads.kova', '', [reader(field, 'Module', field + '.items') for field in CHECKED]),
+]
+
 # A write of a declaration table, from a function that wasn't given the right to declare.
 WRITE = 'fn write_operators(b: mut BodyInput) {\n    b.types->declare_operators(List<tables::DeclaredOperator>.new())\n}'
 # Who makes that right: the check of a package, the search for a type's methods, and the writer of `std`'s file.
@@ -60,21 +97,34 @@ def main():
         added = package / 'src/checker/direct_reads.kova'
         added.write_text('import kova_compiler::tables\n\n' + '\n\n'.join([text for _, text in READS] + [WRITE]) + '\n')
         (package / 'src/tables/direct_reads.kova').write_text('\n\n'.join(INSIDE.values()) + '\n')
+        for name, imports, functions in CODE:
+            (package / name).write_text(imports + '\n\n'.join(functions + [SEEN]) + '\n')
         run = subprocess.run([kova, 'check'], cwd=package, capture_output=True, text=True, stdin=subprocess.DEVNULL)
     said = run.stdout + run.stderr
     refused = re.findall(r'src/checker/direct_reads\.kova:\d+:\d+: (?:error|warning)\[private-field\]: `(\w+)`', said)
     missing = [field for field, _ in READS if field not in refused]
     inside = re.findall(r'src/tables/direct_reads\.kova:\d+:\d+: (?:error|warning)\[private-field\]: `items?` is a field of `cells::(\w+)<', said)
     missing += [name for name in KEPT if name not in inside]
+    for name, _, functions in CODE:
+        lines = set(re.findall(rf'(?m)^{re.escape(name)}:(\d+):\d+: (?:error|warning)\[private-field\]', said))
+        if len(lines) != len(functions):
+            missing.append(f'{len(functions) - len(lines)} of {name}')
     if not re.search(r'direct_reads\.kova:\S+ (?:error|warning)\[argument-count\]', said):
         missing.append('a write without the right to declare')
     makers = {str(f.relative_to(ROOT)) for f in (ROOT / 'src').rglob('*.kova')
               if not f.name.endswith('.test.kova') and 'cells::Declarations.new' in f.read_text()}
     missing += sorted(makers - DECLARE)
+    # Two tables with one question would pass an item of one for an item of the other.
+    tables = {}
+    for f in (ROOT / 'src').rglob('*.kova'):
+        if not f.name.endswith('.test.kova'):
+            for kept, asks in re.findall(r'(\w+<[^\n]*>)\.(?:new|of)\(cells::Question\.(\w+)', f.read_text()):
+                tables.setdefault(asks, set()).add(kept)
+    missing += [f'the question {asks} of two tables' for asks, kept in sorted(tables.items()) if len(kept) > 1]
     if run.returncode == 0 or missing:
         print(said[-4000:])
         sys.exit(f'private-tables: a table is open: {", ".join(missing) or "all"}')
-    print(f'private-tables: {len(READS) + len(KEPT)} direct reads and a write refused')
+    print(f'private-tables: {len(READS) + len(KEPT) + sum(len(functions) for _, _, functions in CODE)} direct reads and a write refused')
 
 
 main()

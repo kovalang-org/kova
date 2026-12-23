@@ -1,0 +1,124 @@
+import std
+import std::testing
+import kova_compiler::cells
+import kova_compiler::checked
+import kova_compiler::core
+import kova_compiler::host
+import c
+
+// What the present reader has asked so far, one text for each question.
+#c(never_blocks)
+fn questions() Set<String> {
+    var out = Set<String>.new()
+    var i: usize = 0
+    for i < c::kova_notes_count() {
+        out->add("${c::kova_notes_at(i)} ${c::kova_notes_at(i + 1)} ${c::kova_notes_at(i + 2)}")
+        i += 3
+    }
+    return out
+}
+
+#c(never_blocks)
+fn record_reads(on: bool) {
+    c::kova_notes_record(on)
+}
+
+// The questions behind the adapter for a slot of table `k`, or behind its row alone.
+fn (w: mut NativePipeline)->slot_questions(
+    m: checked::Module,
+    settings: NativeSettings,
+    k: u32,
+    slot: u32,
+    whole: bool,
+) Set<String> {
+    let reader = cells::Reader.begin()
+    if whole {
+        let lowered: !core::LowerFault = w.lower->lower_witness_method(
+            m,
+            w.plan,
+            k,
+            slot,
+            settings.body_settings(),
+        )
+        testing::expect(lowered.error == null)
+    } else {
+        testing::expect(w.plan.witness_method_shape(k, slot) != null)
+    }
+    let asked: Set<String> = questions()
+    (own reader).end()
+    return asked
+}
+
+test "an interface slot's adapter asks for its own slot, and for no other" (io: std::Io) {
+    record_reads(true)
+    let m: checked::Module = try checked_source("""
+        interface Shape {
+            fn (s: Self).area() u32
+            fn (s: Self).sides() u32
+        }
+
+        struct Square implements Shape {
+            side: u32,
+        }
+
+        fn (s: Square).area() u32 {
+            return s.side * s.side
+        }
+
+        fn (s: Square).sides() u32 {
+            return 4
+        }
+
+        fn total(s: Shape) u32 {
+            return s.area() + s.sides()
+        }
+
+        fn main() {
+            if total(Square{ side: 3 }) != 13 {
+                panic("the total is wrong")
+            }
+        }
+        """, io)
+    let settings: NativeSettings = try cold_native_settings(host::running_target(), false, true, io)
+    var w = NativePipeline.new()
+    let probe: NativeProbe = try w->probe_image(m, settings, null, null, false, null, [], false)
+    testing::expect(probe.holes.len() == 0)
+    var table: ?u32 = null
+    for k in 0..<w.plan.witness_count() {
+        if w.plan.witness_name(k).contains("Square") {
+            table = k
+        }
+    }
+    if table == null {
+        panic("the interface has no table")
+    }
+    testing::expect(cells::Unit.Table{ table: table }.known())
+    var slots = List<u32>.new()
+    var rows = List<Set<String>>.new()
+    for slot in 0..<w.plan.witness_method_count(table) {
+        if w.plan.witness_method_shape(table, slot) != null {
+            slots->push(slot)
+            rows->push(w->slot_questions(m, settings, table, slot, false))
+        }
+    }
+    testing::expect(slots.len() >= 2)
+    for i, slot in slots {
+        testing::expect(cells::Unit.Method{ slot: w.plan.witness_method_row(table, slot) }.known())
+        let asked: Set<String> = w->slot_questions(m, settings, table, slot, true)
+        for k, row in rows {
+            var missing: usize = 0
+            for question in row.items() {
+                if !asked.contains(question) {
+                    missing += 1
+                }
+            }
+            // The table is asked for by each, a slot by its own adapter alone.
+            if k == i {
+                testing::expect(missing == 0)
+            } else {
+                testing::expect(missing == 1)
+            }
+        }
+    }
+    record_reads(false)
+}
