@@ -261,4 +261,5 @@ if __name__ == '__main__':
     result = unittest.main(exit=False, verbosity=2).result
     if not result.wasSuccessful():
         sys.exit(1)
-    print(f'command I/O: {result.testsRun - len(result.skipped)} passed')
+    skipped = len(result.skipped)
+    print(f'command I/O: {result.testsRun - skipped} passed, {skipped} skipped')

@@ -607,7 +607,7 @@ if [ "$FAULT" = empty ]; then : > "$out/kova_format"; fi
         smoke.with_name('command_io.py').write_text('''
 import os, sys
 assert sys.argv[1].endswith('/candidate/bin/kova')
-print('command I/O: 7 passed' if os.environ['FAULT'] == 'io-short' else 'command I/O: 8 passed')
+print('command I/O: 7 passed, 1 skipped' if os.environ['FAULT'] == 'io-short' else 'command I/O: 8 passed, 0 skipped')
 ''')
         smoke.with_name('cases_runner.py').write_text("""
 import os, sys

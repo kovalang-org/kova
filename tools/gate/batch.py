@@ -1774,7 +1774,7 @@ def compiler_package(g, candidate):
     step = g.run(lane, 'command-io', [sys.executable, '-B', g.root / 'tools/selfhost/command_io.py', candidate],
                  suite_cap=True)
     errors = step.errors()
-    if error := verdicts.require(step.summary, 'command I/O: 8 passed', candidates='command I/O:'):
+    if error := verdicts.require(step.summary, r'command I/O: [1-9]\d* passed, 0 skipped', candidates='command I/O:'):
         errors.append(error)
     if errors:
         return fail('command-io', errors)
