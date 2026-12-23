@@ -2,6 +2,7 @@
 #include "notes.h"
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 static _Thread_local struct {
     bool on, closed, reading, lost;
@@ -13,6 +14,19 @@ static _Noreturn void stop(const char *what) {
     fprintf(stderr, "the compiler's tables: %s\n", what);
     abort();
 }
+
+// What became of each unit of code of the image being made: a list for each kind, by number.
+enum { PLANNED = 1, MADE = 2, UNKNOWN = 4, KINDS = 16 };
+static _Thread_local struct {
+    uint8_t *spans;
+    size_t count;
+} units[KINDS];
+static _Thread_local struct {
+    uint32_t kind, number;
+    bool open, making;
+} unit;
+// Code of the image couldn't be made: a unit with other code that was isn't whole.
+static _Thread_local bool failed;
 
 static _Atomic int wanted = -1;
 
@@ -45,8 +59,53 @@ void kova_notes_begin(void) {
     notes.count = 0;
 }
 
+static uint8_t *spans_of(uint32_t kind, uint32_t number) {
+    if (kind >= KINDS) stop("a unit of a kind there isn't");
+    if (number >= units[kind].count) {
+        size_t count = (size_t)number * 2 + 64;
+        uint8_t *spans = realloc(units[kind].spans, count);
+        if (!spans) stop("out of memory");
+        memset(spans + units[kind].count, 0, count - units[kind].count);
+        units[kind].spans = spans;
+        units[kind].count = count;
+    }
+    return &units[kind].spans[number];
+}
+
+void kova_notes_units(void) {
+    failed = false;
+    for (int k = 0; k < KINDS; k++) {
+        free(units[k].spans);
+        units[k].spans = NULL;
+        units[k].count = 0;
+    }
+}
+
+// A unit planned in one span and made in another is one unit: what either read counts for both.
+void kova_notes_unit(uint32_t kind, uint32_t number, bool planned, bool making) {
+    if (!notes.on) return;
+    if (!notes.reading) stop("a unit is read for with no reader");
+    if (making && planned && !(*spans_of(kind, number) & PLANNED))
+        stop("code is made for a unit whose planning no reader saw");
+    unit.kind = kind;
+    unit.number = number;
+    unit.making = making;
+    unit.open = true;
+}
+
+void kova_notes_unit_failed(void) { failed = true; }
+
+bool kova_notes_unit_known(uint32_t kind, uint32_t number) {
+    return !failed && (*spans_of(kind, number) & (MADE | UNKNOWN)) == MADE;
+}
+
 void kova_notes_end(void) {
     if (!notes.on) return;
+    if (unit.open) {
+        *spans_of(unit.kind, unit.number) |=
+            (unit.making ? MADE : PLANNED) | (notes.lost ? UNKNOWN : 0);
+        unit.open = false;
+    }
     if (!notes.reading) stop("a reader ends that never began");
     notes.reading = false;
 }
