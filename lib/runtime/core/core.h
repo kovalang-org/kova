@@ -165,9 +165,10 @@ KOVA_STATE _Thread_local const struct kova_fiber_guard *volatile kova_io_guard;
 
 // A CPU runnable is either an unstarted task or a suspended stack waiting for a slot.
 struct kova_cpu_ready {
-    struct kova_cpu_ready *next;
+    struct kova_cpu_ready *next, *prev;
     struct kova_task *task;
-    uint64_t queued_at;
+    // The number of the turn that started the task before the woken stacks; 0 for none.
+    uint64_t turn;
 };
 
 struct kova_cpu_slots;
@@ -191,7 +192,7 @@ struct kova_task {
     struct kova_group *group;
     // The group's next task, in the order they were spawned.
     struct kova_task *next;
-    // The next task in its group's pending queue.
+    // The next task in its group's pending queue, or of those of its group that wait for a CPU slot.
     struct kova_task *queued;
     struct kova_cpu_ready cpu_ready;
     // The simulated world whose turns it runs in, and its place in them; NULL on a real

@@ -747,9 +747,9 @@ static void joins(void) {
         kova_group_end(&g);
         assert(p.complete && p.inner == NULL);
     }
-    pthread_mutex_lock(&kova_program_cpu.lock);
+    kova_word_lock_take(&kova_program_cpu.lock);
     assert(kova_program_cpu.ready.first == NULL && kova_program_cpu.woken.first == NULL);
-    pthread_mutex_unlock(&kova_program_cpu.lock);
+    kova_word_lock_drop(&kova_program_cpu.lock);
 }
 
 int main(void) {

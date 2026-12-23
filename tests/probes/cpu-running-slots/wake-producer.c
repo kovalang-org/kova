@@ -1,5 +1,5 @@
-// Keep a bounded queue of CPU jobs until a notified task resumes. Logical time
-// makes every admission old in absolute terms, even when the wake is older.
+// Keep a bounded queue of CPU jobs until a notified task resumes. Logical time makes every job
+// older than the wake by quanta, which must not put it first: started jobs are stacks.
 #define _GNU_SOURCE
 #include <assert.h>
 #include <stdatomic.h>
@@ -49,7 +49,7 @@ static void wait_for_notification(struct kova_task *task) {
     struct kova_waiter *me = kova_waiter_mine(SITE);
     atomic_store(&sleeper, me);
     kova_park(me, UINT64_MAX);
-    assert(atomic_load(&started) == depth && "the wake must follow the initial backlog, not its refills");
+    assert(atomic_load(&started) == 1 && "a stack that can go on must go before tasks that haven't started");
     atomic_store(&resumed, true);
 }
 
@@ -63,9 +63,9 @@ static void work(struct kova_task *task) {
         kova_notify(atomic_load(&sleeper));
         struct kova_cpu_slots *cpu = kova_cpu_slot;
         for (;;) {
-            pthread_mutex_lock(&cpu->lock);
+            kova_word_lock_take(&cpu->lock);
             const bool waiting = cpu->woken.first != NULL;
-            pthread_mutex_unlock(&cpu->lock);
+            kova_word_lock_drop(&cpu->lock);
             if (waiting) break;
             sched_yield();
         }

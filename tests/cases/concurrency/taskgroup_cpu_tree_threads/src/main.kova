@@ -1,0 +1,104 @@
+// Nested `taskgroup (cpu)` blocks use threads by the CPUs and the depth of nesting, never by the
+// number of tasks: each tree here has thousands or hundreds of groups, and a tree's joins wait on
+// stacks of their own.
+import c
+import std
+import std::testing
+
+fn main(io: std::Io) {
+    let cpu = io.cpu()
+    run(cpu)
+}
+
+fn run(cpu: std::Cpu) {
+    // The CPUs, and for a tree whose tasks run into each other's quantum a few stacks more.
+    let slots: usize = cpu.parallelism() + 4
+    let n: u64
+    taskgroup (cpu) {
+        n = spawn fib(20, cpu)
+    }
+    testing::expect(n == 6765)
+    testing::expect(take_threads() <= slots * 20)
+
+    turns(cpu)
+
+    // Each join finds its stack part used, so a thread runs its tasks. Their number isn't
+    // checked: touching 1 MiB can take over 1 ms, so it depends on the machine.
+    let leaves: usize
+    taskgroup (cpu) {
+        leaves = spawn deep_frames(9, 1200, cpu)
+    }
+    testing::expect(leaves == 512)
+}
+
+fn fib(n: u64, cpu: std::Cpu) u64 {
+    saw_thread()
+    if n < 2 {
+        return n
+    }
+    let a: u64
+    let b: u64
+    taskgroup (cpu) {
+        a = spawn fib(n - 1, cpu)
+        b = spawn fib(n - 2, cpu)
+    }
+    return a + b
+}
+
+#c(never_blocks)
+fn saw_thread() {
+    c::saw_thread()
+}
+
+// `room` calls of a frame of over 1 KB, past the 1 MiB a join may find used to run a task there.
+fn deep_frames(n: usize, room: usize, cpu: std::Cpu) usize {
+    saw_thread()
+    if room > 0 {
+        var pad = [1024]u8.filled(0)
+        pad[room % 1024] = 1
+        return deep_frames(n, room - 1, cpu) + usize(pad[(room + 1) % 1024])
+    }
+    if n == 0 {
+        return 1
+    }
+    let left: usize
+    let right: usize
+    taskgroup (cpu) {
+        left = spawn deep_frames(n - 1, 1200, cpu)
+        right = spawn deep_frames(n - 1, 1200, cpu)
+    }
+    return left + right
+}
+
+// One group of long tasks that lock often, each time a point where a task can be made to give
+// its turn: most tasks wait to start and few stacks to go on.
+fn turns(cpu: std::Cpu) {
+    let count = std::Mutex<usize>.new(0)
+    taskgroup (cpu) {
+        for _ in 0..<300 {
+            spawn add_often(count)
+        }
+    }
+    lock count {
+        testing::expect(count == 300 * 200)
+    }
+    testing::expect(take_threads() <= 150)
+}
+
+fn add_often(count: std::Mutex<usize>) {
+    saw_thread()
+    for i in 0..<200 {
+        var x: u64 = u64(i)
+        for _ in 0..<5000 {
+            x = x *% 6364136223846793005 +% 1442695040888963407
+        }
+        lock mut count {
+            count.* += 1 + usize(x & 1) * 0
+        }
+    }
+}
+
+#c(never_blocks)
+fn take_threads() usize {
+    return c::take_threads()
+}

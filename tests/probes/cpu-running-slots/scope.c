@@ -43,9 +43,9 @@ static void wake(struct kova_task *task) {
     // End only after the original stack asks for its slot.
     bool queued;
     do {
-        pthread_mutex_lock(&cpu->lock);
+        kova_word_lock_take(&cpu->lock);
         queued = cpu->woken.first != NULL;
-        pthread_mutex_unlock(&cpu->lock);
+        kova_word_lock_drop(&cpu->lock);
         if (!queued) sched_yield();
     } while (!queued);
 }

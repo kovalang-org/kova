@@ -10,6 +10,8 @@ struct kova_group {
     struct kova_word_lock lock;
     // The owner waiting for the tasks to end, parked; NULL while not subscribed.
     struct kova_waiter *parked;
+    // The same for an owner that gave up a CPU slot to wait: the scheduler wakes it, with a slot.
+    struct kova_cpu_wake *joiner;
     // Tasks not yet finished, including pending tasks and their cleanup on cancellation.
     size_t unfinished;
     // Free slots, or SIZE_MAX for an uncapped group; pending tasks have not yet been
@@ -17,6 +19,9 @@ struct kova_group {
     size_t slots;
     struct kova_task *pending;
     struct kova_task *tail;
+    // Its tasks that wait for a CPU slot, oldest first. Under the scheduler's lock.
+    struct kova_task *ready;
+    struct kova_task *ready_tail;
     // The tasks whose results its `}` writes, `kept`.
     struct kova_task *first;
     struct kova_task *last;
@@ -58,27 +63,39 @@ struct kova_cpu_queue {
     struct kova_cpu_ready *first, *last;
 };
 
+// A suspended stack, on it. The word is its thread's alone, so a slot handed over wakes
+// one thread. It is set (release, read with acquire) once the slot is the stack's.
 struct kova_cpu_wake {
     struct kova_cpu_ready ready;
-    bool granted;
+    _Alignas(4) uint32_t granted;
 };
 
 // Slots belong to the scheduler, not the thread supply. `running` includes handoffs
 // to threads that haven't reached their job yet. No path under this lock takes a group
 // or wait-source lock; a spawn or promotion can submit with its group locked.
+//
+// Every started task keeps a stack until it ends, so what starts one is what makes threads.
+// A free slot goes to a stack that waits for it, and starts a task only when none does, but
+// for the turn an unstarted task gets so that it can't starve (`kova_cpu_start_due`). With the
+// joins' part (`kova_group_wait`) that bounds a tree's threads by the slots times its depth.
 struct kova_cpu_slots {
-    pthread_mutex_t lock;
-    pthread_cond_t changed;
+    struct kova_word_lock lock;
     size_t limit, running;
+    // Unstarted tasks, and suspended stacks that can go on, each oldest first.
     struct kova_cpu_queue ready, woken;
-    // The switch-point fast path only reads this, without locking. Zero means no demand.
+    size_t woken_count;
+    // The turns unstarted tasks have had before woken stacks (`kova_cpu_start_due`): how many, the
+    // last one's number until its task ends (then 0), when its quantum is used up, and since
+    // when woken stacks have been preferred again (0 for not yet).
+    uint64_t turns, turn, turn_end, passed_at;
+    // When a running stack gives its turn, once a switch point has read the clock for it:
+    // `KOVA_CPU_UNTIMED` until then, so queueing doesn't. Zero means no demand. The
+    // switch-point fast path only reads this, without locking.
     uint64_t switch_at;
 };
 
 #ifndef KOVA_LIBRARY
-KOVA_STATE struct kova_cpu_slots kova_program_cpu = {
-    .lock = PTHREAD_MUTEX_INITIALIZER, .changed = PTHREAD_COND_INITIALIZER,
-};
+KOVA_STATE struct kova_cpu_slots kova_program_cpu = {.lock = KOVA_WORD_LOCK_INIT};
 #endif
 KOVA_STATE _Thread_local struct kova_cpu_slots *kova_cpu_slot;
 
@@ -91,10 +108,13 @@ KOVA_FN void kova_group_open(struct kova_group *g, void *self, void (*start)(voi
     g->start = start;
     g->lock = (struct kova_word_lock)KOVA_WORD_LOCK_INIT;
     g->parked = NULL;
+    g->joiner = NULL;
     g->unfinished = 0;
     g->slots = SIZE_MAX;
     g->pending = NULL;
     g->tail = NULL;
+    g->ready = NULL;
+    g->ready_tail = NULL;
     g->first = NULL;
     g->last = NULL;
     g->failed = NULL;
@@ -167,11 +187,14 @@ static size_t kova_group_discard(struct kova_task *t) {
     return n;
 }
 
+static void kova_cpu_wake_joiner(struct kova_group *g);
+
 // Once a record is counted as finished, no cleanup of its arguments can outlive the
 // group. Reuse an admitted task's place for the oldest pending record, if any. Dispatch
 // under the lock so starts cannot overtake each other or race detachment on cancellation.
 static void kova_group_done(struct kova_group *g, size_t n, bool admitted) {
     kova_word_lock_take(&g->lock);
+    bool promoted = false;
     if (admitted && g->slots != SIZE_MAX) {
         struct kova_task *next = g->pending;
         if (next != NULL) {
@@ -179,13 +202,14 @@ static void kova_group_done(struct kova_group *g, size_t n, bool admitted) {
             if (g->pending == NULL) g->tail = NULL;
             next->queued = NULL;
             kova_task_start(g, next);
+            promoted = true;
         } else g->slots++;
     }
     g->unfinished -= n;
     if (g->unfinished == 0 && g->waiter != NULL) kova_sim_wake(g->waiter);
-    // A parked joiner has given up its CPU slot. Promoted tasks are already
-    // runnable on the scheduler and do not need to wake it early.
     if (g->unfinished == 0 && g->parked != NULL) kova_notify(g->parked);
+    // A joiner waits only for tasks that have started, so a promoted one, queued, wakes it.
+    if ((g->unfinished == 0 || promoted) && g->joiner != NULL) kova_cpu_wake_joiner(g);
     kova_word_lock_drop(&g->lock);
 }
 
@@ -318,7 +342,7 @@ struct kova_thread_scope {
 // lock isn't either), so an entry makes no system call and nothing outlives `dlclose`.
 KOVA_STATE _Thread_local struct kova_thread_scope kova_export_scope = {
     .lock = PTHREAD_MUTEX_INITIALIZER, .changed = PTHREAD_COND_INITIALIZER,
-    .cpu = {.lock = PTHREAD_MUTEX_INITIALIZER, .changed = PTHREAD_COND_INITIALIZER},
+    .cpu = {.lock = KOVA_WORD_LOCK_INIT},
 };
 KOVA_STATE _Thread_local struct kova_thread_scope *kova_scope;
 KOVA_STATE _Thread_local size_t kova_export_depth;
@@ -334,6 +358,8 @@ KOVA_FN void kova_library_enter(void) {
     cpu->limit = 0;
     cpu->running = 1;
     cpu->ready = cpu->woken = (struct kova_cpu_queue){0};
+    cpu->woken_count = 0;
+    cpu->turn = cpu->turn_end = cpu->passed_at = 0;
     cpu->switch_at = 0;
     kova_cpu_slot = cpu;
 }
@@ -615,74 +641,108 @@ static struct kova_cpu_slots *kova_cpu_current(void) {
 }
 
 #define KOVA_CPU_QUANTUM_NS UINT64_C(1000000)
-
-static void kova_cpu_arm(struct kova_cpu_slots *cpu, uint64_t now) {
-    __atomic_store_n(&cpu->switch_at, now + KOVA_CPU_QUANTUM_NS, __ATOMIC_RELAXED);
-}
+#define KOVA_CPU_UNTIMED UINT64_C(1)
 
 static void kova_cpu_push(struct kova_cpu_slots *cpu, struct kova_cpu_queue *q, struct kova_cpu_ready *r) {
-    r->queued_at = kova_mono();
-    if (cpu->ready.first == NULL && cpu->woken.first == NULL) kova_cpu_arm(cpu, r->queued_at);
+    if (cpu->ready.first == NULL && cpu->woken.first == NULL)
+        __atomic_store_n(&cpu->switch_at, KOVA_CPU_UNTIMED, __ATOMIC_RELAXED);
     r->next = NULL;
+    r->prev = q->last;
     if (q->last != NULL) q->last->next = r;
     else q->first = r;
     q->last = r;
+    struct kova_task *t = r->task;
+    if (t == NULL) {
+        cpu->woken_count++;
+        return;
+    }
+    struct kova_group *g = t->group;
+    t->queued = NULL;
+    if (g->ready_tail != NULL) g->ready_tail->queued = t;
+    else g->ready = t;
+    g->ready_tail = t;
 }
 
-// With a group, skip both other groups and suspended stacks: helping must not make
-// the joiner's stack wait for work that depends on that join returning.
-static struct kova_cpu_ready *kova_cpu_take(struct kova_cpu_slots *cpu, struct kova_group *g) {
+// Whether the oldest unstarted task goes before the woken stacks. What such a turn costs is the
+// stack it adds, so the next comes once the woken have been preferred for as long as it takes to
+// give each of them a quantum: neither queue starves, and where tasks run for long, the more
+// stacks wait the slower new ones come. A turn whose task has ended added none: the rest of its
+// quantum goes to the next task, and then the woken are preferred for one quantum only. So short
+// tasks don't wait for long ones.
+static bool kova_cpu_start_due(struct kova_cpu_slots *cpu, struct kova_cpu_ready *r) {
+    const uint64_t now = kova_mono();
+    if (cpu->turn != 0 || now >= cpu->turn_end) {
+        if (cpu->passed_at == 0) cpu->passed_at = now;
+        const uint64_t quanta = 1 + (cpu->turn != 0 ? cpu->woken_count / cpu->limit : 0);
+        if (now - cpu->passed_at < quanta * KOVA_CPU_QUANTUM_NS) return false;
+        cpu->passed_at = 0;
+        cpu->turn_end = now + KOVA_CPU_QUANTUM_NS;
+    }
+    cpu->turn = r->turn = ++cpu->turns;
+    return true;
+}
+
+// The next to have a slot. With a group, an unstarted task of that group alone: helping must
+// not make the joiner's stack wait for work that depends on that join returning.
+static inline __attribute__((always_inline)) struct kova_cpu_ready *kova_cpu_take(struct kova_cpu_slots *cpu, struct kova_group *g) {
     struct kova_cpu_queue *q = &cpu->ready;
-    // Woken stacks go first unless the oldest unstarted task has waited more
-    // than a quantum longer. Comparing queue timestamps needs no clock read.
-    if (g == NULL && cpu->woken.first != NULL) {
-        const struct kova_cpu_ready *ready = q->first;
-        const uint64_t wake_at = cpu->woken.first->queued_at;
-        if (ready == NULL || wake_at <= ready->queued_at || wake_at - ready->queued_at <= KOVA_CPU_QUANTUM_NS)
-            q = &cpu->woken;
+    if (g == NULL && cpu->woken.first != NULL && (q->first == NULL || !kova_cpu_start_due(cpu, q->first))) q = &cpu->woken;
+    struct kova_cpu_ready *r = g == NULL ? q->first : g->ready != NULL ? &g->ready->cpu_ready : NULL;
+    if (r == NULL) return NULL;
+    if (r->prev != NULL) r->prev->next = r->next;
+    else q->first = r->next;
+    if (r->next != NULL) r->next->prev = r->prev;
+    else q->last = r->prev;
+    if (r->task == NULL) cpu->woken_count--;
+    else {
+        // Both lists are oldest first, so the task is its group's first.
+        g = r->task->group;
+        g->ready = r->task->queued;
+        if (g->ready == NULL) g->ready_tail = NULL;
     }
-    struct kova_cpu_ready *prev = NULL;
-    struct kova_cpu_ready *r = q->first;
-    while (r != NULL && g != NULL && r->task->group != g) {
-        prev = r;
-        r = r->next;
-    }
-    if (r != NULL) {
-        if (prev != NULL) prev->next = r->next;
-        else q->first = r->next;
-        if (q->last == r) q->last = prev;
-        if (cpu->ready.first == NULL && cpu->woken.first == NULL)
-            __atomic_store_n(&cpu->switch_at, 0, __ATOMIC_RELAXED);
-    }
+    if (cpu->ready.first == NULL && cpu->woken.first == NULL) __atomic_store_n(&cpu->switch_at, 0, __ATOMIC_RELAXED);
     return r;
 }
 
 static void kova_cpu_worker(void *job);
 
-// Transfer the caller's slot under the scheduler lock.
-// Return an unstarted task with its slot reserved, to dispatch or
-// run on this stack after unlocking.
-static struct kova_task *kova_cpu_handoff(struct kova_cpu_slots *cpu) {
+// Transfer the caller's slot under the scheduler lock, to what the caller then gives
+// `kova_cpu_dispatch` without the lock, or frees it.
+static struct kova_cpu_ready *kova_cpu_handoff(struct kova_cpu_slots *cpu) {
     struct kova_cpu_ready *r = kova_cpu_take(cpu, NULL);
     if (r == NULL) cpu->running--;
-    else if (r->task == NULL) {
-        ((struct kova_cpu_wake *)r)->granted = true;
-        pthread_cond_broadcast(&cpu->changed);
-    } else return r->task;
-    return NULL;
+    return r;
+}
+
+// The waiting stack may be gone once the word is set; a wake reads nothing at its address.
+static void kova_cpu_grant(struct kova_cpu_wake *w) {
+    __atomic_store_n(&w->granted, 1, __ATOMIC_RELEASE);
+    kova_sys_address_wake(&w->granted, 1);
+}
+
+// Run what a slot was given to: a suspended stack on its thread, a task on a thread.
+static void kova_cpu_dispatch(struct kova_cpu_ready *r) {
+    if (r == NULL) return;
+    if (r->task != NULL) kova_thread_go(kova_cpu_worker, r->task, r->task->at);
+    else kova_cpu_grant((struct kova_cpu_wake *)r);
 }
 
 static void kova_cpu_worker(void *job) {
     struct kova_cpu_slots *cpu = kova_cpu_current();
     kova_cpu_slot = cpu;
     struct kova_task *t = job;
+    struct kova_cpu_ready *next;
     do {
+        const uint64_t turn = t->cpu_ready.turn;
         kova_task_run(t);
-        pthread_mutex_lock(&cpu->lock);
-        t = kova_cpu_handoff(cpu);
-        pthread_mutex_unlock(&cpu->lock);
+        kova_word_lock_take(&cpu->lock);
+        if (turn != 0 && turn == cpu->turn) cpu->turn = 0;
+        next = kova_cpu_handoff(cpu);
+        kova_word_lock_drop(&cpu->lock);
+        t = next != NULL ? next->task : NULL;
     } while (t != NULL);
     kova_cpu_slot = NULL;
+    kova_cpu_dispatch(next);
 }
 
 // `os::task_pool(job)`: queue a CPU task and borrow a thread only for an available slot.
@@ -690,7 +750,7 @@ KOVA_RT void kova_os_task_pool(void *job, const char *at) {
     struct kova_cpu_slots *cpu = kova_cpu_current();
     if (cpu == NULL) kova_panic("a library CPU task needs an export call", at);
     struct kova_task *t = job;
-    pthread_mutex_lock(&cpu->lock);
+    kova_word_lock_take(&cpu->lock);
     if (cpu->limit == 0) cpu->limit = kova_usable_cpus();
     const bool available = cpu->running < cpu->limit;
     if (available) cpu->running++;
@@ -698,7 +758,7 @@ KOVA_RT void kova_os_task_pool(void *job, const char *at) {
         t->cpu_ready.task = t;
         kova_cpu_push(cpu, &cpu->ready, &t->cpu_ready);
     }
-    pthread_mutex_unlock(&cpu->lock);
+    kova_word_lock_drop(&cpu->lock);
     if (!available) return;
 #ifdef KOVA_INTERNAL_IO_EPOLL
     if (kova_io_defer_cpu_start(t)) return;
@@ -711,56 +771,60 @@ KOVA_FN struct kova_cpu_slots *kova_cpu_pause(void) {
     if (cpu == NULL) return NULL;
     const int saved = errno;
     kova_cpu_slot = NULL;
-    pthread_mutex_lock(&cpu->lock);
-    struct kova_task *t = kova_cpu_handoff(cpu);
-    pthread_mutex_unlock(&cpu->lock);
-    if (t != NULL) kova_thread_go(kova_cpu_worker, t, t->at);
+    kova_word_lock_take(&cpu->lock);
+    struct kova_cpu_ready *next = kova_cpu_handoff(cpu);
+    kova_word_lock_drop(&cpu->lock);
+    kova_cpu_dispatch(next);
     errno = saved;
     return cpu;
 }
 
-// A suspended stack remains on its original thread. The node lives until a handoff
-// takes it from the queue and grants the slot under the same lock as the condvar.
-static void kova_cpu_await(struct kova_cpu_slots *cpu, struct kova_cpu_wake *w) {
-    while (!w->granted) pthread_cond_wait(&cpu->changed, &cpu->lock);
+// A suspended stack remains on its original thread. The node is in a queue, or known to the
+// one that will grant it, until the slot is its own.
+static void kova_cpu_await(struct kova_cpu_wake *w) {
+    const int saved = errno;
+    while (__atomic_load_n(&w->granted, __ATOMIC_ACQUIRE) == 0) kova_sys_address_wait(&w->granted, 0);
+    errno = saved;
 }
 
 KOVA_FN void kova_cpu_resume(struct kova_cpu_slots *cpu) {
     if (cpu == NULL) return;
     const int saved = errno;
-    pthread_mutex_lock(&cpu->lock);
-    if (cpu->limit == 0 || cpu->running < cpu->limit) cpu->running++;
-    else {
-        struct kova_cpu_wake w = {0};
-        kova_cpu_push(cpu, &cpu->woken, &w.ready);
-        kova_cpu_await(cpu, &w);
-    }
-    pthread_mutex_unlock(&cpu->lock);
+    struct kova_cpu_wake w = {0};
+    kova_word_lock_take(&cpu->lock);
+    const bool available = cpu->limit == 0 || cpu->running < cpu->limit;
+    if (available) cpu->running++;
+    else kova_cpu_push(cpu, &cpu->woken, &w.ready);
+    kova_word_lock_drop(&cpu->lock);
+    if (!available) kova_cpu_await(&w);
     kova_cpu_slot = cpu;
     errno = saved;
 }
 
 // Keep the handoff frame off the common switch point with no queued work.
 __attribute__((noinline)) static void kova_cpu_switch_due(struct kova_cpu_slots *cpu, uint64_t at) {
-    if (kova_mono() < at) return;
+    const uint64_t now = kova_mono();
+    if (at == KOVA_CPU_UNTIMED) {
+        __atomic_compare_exchange_n(&cpu->switch_at, &at, now + KOVA_CPU_QUANTUM_NS, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED);
+        return;
+    }
+    if (now < at) return;
     const int saved = errno;
-    pthread_mutex_lock(&cpu->lock);
+    kova_word_lock_take(&cpu->lock);
     // Recheck under the lock: only one contender yields per quantum, and only
     // to existing work. Hand off before requeuing this stack so it cannot
     // pick itself. The yielded stack joins the same queue as waking stacks.
-    if (__atomic_load_n(&cpu->switch_at, __ATOMIC_RELAXED) == at) {
-        struct kova_task *t = kova_cpu_handoff(cpu);
+    if (__atomic_load_n(&cpu->switch_at, __ATOMIC_RELAXED) != at) {
+        kova_word_lock_drop(&cpu->lock);
+    } else {
+        struct kova_cpu_ready *next = kova_cpu_handoff(cpu);
         struct kova_cpu_wake w = {0};
         kova_cpu_push(cpu, &cpu->woken, &w.ready);
-        kova_cpu_arm(cpu, w.ready.queued_at);
-        if (t != NULL) {
-            pthread_mutex_unlock(&cpu->lock);
-            kova_thread_go(kova_cpu_worker, t, t->at);
-            pthread_mutex_lock(&cpu->lock);
-        }
-        kova_cpu_await(cpu, &w);
+        __atomic_store_n(&cpu->switch_at, now + KOVA_CPU_QUANTUM_NS, __ATOMIC_RELAXED);
+        kova_word_lock_drop(&cpu->lock);
+        kova_cpu_dispatch(next);
+        kova_cpu_await(&w);
     }
-    pthread_mutex_unlock(&cpu->lock);
     errno = saved;
 }
 
@@ -772,9 +836,9 @@ KOVA_FN void kova_cpu_switch(void) {
 }
 
 // Whether a join may run a task on its own stack: a task counts on `KOVA_STACK_SIZE`, so all
-// but 1 MiB of that must be left. Deeper, or on a smaller stack, the join parks, which gives its
-// slot to a thread for the task. Each join in a tree of groups that divide their work takes a
-// few hundred bytes to a few KiB, so those help all the way down.
+// but 1 MiB of that must be left. Deeper, or on a smaller stack, a thread takes the task. Each
+// join in a tree of groups that divide their work takes a few hundred bytes to a few KiB, so
+// those run tasks all the way down.
 static bool kova_cpu_has_room(void) {
 #if __has_feature(thread_sanitizer)
     if (kova_call_depth > KOVA_CALL_DEPTH_MAX / 8) return false;
@@ -783,21 +847,79 @@ static bool kova_cpu_has_room(void) {
 }
 
 static struct kova_task *kova_cpu_help(struct kova_cpu_slots *cpu, struct kova_group *g) {
-    if (cpu == NULL || !kova_cpu_has_room()) return NULL;
-    pthread_mutex_lock(&cpu->lock);
+    if (cpu == NULL || (kova_cpu_slot == NULL && !kova_cpu_has_room())) return NULL;
+    kova_word_lock_take(&cpu->lock);
     struct kova_cpu_ready *r = kova_cpu_slot != NULL || cpu->running < cpu->limit ? kova_cpu_take(cpu, g) : NULL;
     if (r != NULL && kova_cpu_slot == NULL) {
         cpu->running++;
         kova_cpu_slot = cpu;
     }
-    pthread_mutex_unlock(&cpu->lock);
+    kova_word_lock_drop(&cpu->lock);
     return r != NULL ? r->task : NULL;
 }
 
-// At join, help only this group's tasks, not arbitrary work that might depend on
-// the join returning. If there's nothing to help with, or no room for it on this stack, the
-// park releases the slot: a queued task waits only while others hold every slot, so it starts
-// as one of them ends or parks.
+// A join whose own stack has no room for the tasks it could run goes on on a thread's: the
+// slot goes there with it and comes back as the group ends.
+struct kova_cpu_join {
+    struct kova_group *group;
+    struct kova_task *first;
+    struct kova_cpu_wake joiner;
+};
+
+KOVA_FN void kova_group_wait(struct kova_group *g);
+
+static void kova_cpu_join_job(void *job) {
+    struct kova_cpu_join *j = job;
+    kova_cpu_slot = kova_cpu_current();
+    kova_task_run(j->first);
+    kova_group_wait(j->group);
+    kova_cpu_slot = NULL;
+    kova_cpu_grant(&j->joiner);
+}
+
+static void kova_cpu_join_apart(struct kova_group *g, struct kova_task *t) {
+    struct kova_cpu_slots *cpu = kova_cpu_slot;
+    struct kova_cpu_join j = {.group = g, .first = t};
+    kova_cpu_slot = NULL;
+    kova_thread_go(kova_cpu_join_job, &j, t->at);
+    kova_cpu_await(&j.joiner);
+    kova_cpu_slot = cpu;
+}
+
+// Park a join that holds a slot, its group locked, until `kova_cpu_wake_joiner`.
+static void kova_cpu_join_park(struct kova_group *g) {
+    struct kova_cpu_wake w = {0};
+    g->joiner = &w;
+    kova_word_lock_drop(&g->lock);
+    struct kova_cpu_slots *cpu = kova_cpu_pause();
+    kova_cpu_await(&w);
+    kova_cpu_slot = cpu;
+    kova_word_lock_take(&g->lock);
+}
+
+// Queue a parked joiner for a slot itself, not once its thread has woken: the task that ended
+// last has still to give up its slot, which the joiner then gets and no unstarted task.
+__attribute__((noinline)) static void kova_cpu_wake_joiner(struct kova_group *g) {
+    struct kova_cpu_slots *cpu = kova_cpu_current();
+    kova_word_lock_take(&cpu->lock);
+    // A promoted task that found a free slot has started.
+    if (g->unfinished != 0 && g->ready == NULL) {
+        kova_word_lock_drop(&cpu->lock);
+        return;
+    }
+    struct kova_cpu_wake *w = g->joiner;
+    g->joiner = NULL;
+    const bool available = cpu->limit == 0 || cpu->running < cpu->limit;
+    if (available) cpu->running++;
+    else kova_cpu_push(cpu, &cpu->woken, &w->ready);
+    kova_word_lock_drop(&cpu->lock);
+    if (available) kova_cpu_grant(w);
+}
+
+// At join, run this group's tasks that wait for a slot, not arbitrary work that might depend
+// on the join returning. Once none does, the park releases the slot. So a parked join waits
+// only for tasks that have started: of a tree's stacks, those that are no join's hold a slot
+// or are queued for one.
 KOVA_FN void kova_group_wait(struct kova_group *g) {
     if (g->world != NULL) {
         kova_sim_group_wait(g);
@@ -805,9 +927,11 @@ KOVA_FN void kova_group_wait(struct kova_group *g) {
     }
     kova_cpu_switch();
     struct kova_cpu_slots *cpu = g->cpu ? kova_cpu_current() : NULL;
+    bool native = true;
 #ifdef KOVA_INTERNAL_IO_EPOLL
     // The I/O dispatcher must remain free to run its other fibers.
-    if (kova_io_group != NULL) cpu = NULL;
+    native = kova_io_group == NULL;
+    if (!native) cpu = NULL;
 #endif
     const bool held = kova_cpu_slot != NULL;
     kova_word_lock_take(&g->lock);
@@ -817,12 +941,12 @@ KOVA_FN void kova_group_wait(struct kova_group *g) {
         struct kova_task *t = kova_cpu_help(cpu, g);
         if (t != NULL) {
             kova_word_lock_drop(&g->lock);
-            kova_task_run(t);
+            if (held && !kova_cpu_has_room()) kova_cpu_join_apart(g, t);
+            else kova_task_run(t);
             if (!held) kova_cpu_pause();
             kova_word_lock_take(&g->lock);
-            continue;
-        }
-        kova_park_notified(&g->lock, &g->parked, NULL, "a block's wait");
+        } else if (held && native) kova_cpu_join_park(g);
+        else kova_park_notified(&g->lock, &g->parked, NULL, "a block's wait");
     }
     kova_word_lock_drop(&g->lock);
 }

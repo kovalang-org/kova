@@ -26,10 +26,13 @@ struct queued_cpu {
 
 static void *take_slot(void *arg) {
     struct queued_cpu *cpu = arg;
-    pthread_mutex_lock(&cpu->slots.lock);
-    kova_cpu_await(&cpu->slots, &cpu->next);
-    assert(kova_cpu_handoff(&cpu->slots) == NULL);
-    pthread_mutex_unlock(&cpu->slots.lock);
+    kova_cpu_await(&cpu->next);
+    kova_word_lock_take(&cpu->slots.lock);
+    struct kova_cpu_ready *next = kova_cpu_handoff(&cpu->slots);
+    kova_word_lock_drop(&cpu->slots.lock);
+    // The channel's stack, if it waits for its slot again by now.
+    assert(next == NULL || next->task == NULL);
+    kova_cpu_dispatch(next);
     return NULL;
 }
 
@@ -37,8 +40,7 @@ int main(void) {
     struct kova_chan *c = kova_os_chan_new(1, site);
     // Even when the wake is already pending, a wait that subscribed must
     // hand its CPU slot to work queued behind it before taking it back.
-    struct queued_cpu cpu = {.slots = {.lock = PTHREAD_MUTEX_INITIALIZER,
-        .changed = PTHREAD_COND_INITIALIZER, .limit = 1, .running = 1}};
+    struct queued_cpu cpu = {.slots = {.lock = KOVA_WORD_LOCK_INIT, .limit = 1, .running = 1}};
     kova_cpu_slot = &cpu.slots;
     kova_cpu_push(&cpu.slots, &cpu.slots.woken, &cpu.next.ready);
     pthread_t next;
@@ -53,8 +55,6 @@ int main(void) {
     assert(pthread_join(next, NULL) == 0);
     assert(kova_cpu_slot == &cpu.slots && cpu.slots.running == 1);
     kova_cpu_slot = NULL;
-    pthread_cond_destroy(&cpu.slots.changed);
-    pthread_mutex_destroy(&cpu.slots.lock);
     kova_os_chan_received(c, true, site);
     assert(kova_os_chan_receive(c, NULL, NULL, site) == 0);
     assert(kova_os_chan_drop(c, false, site));
