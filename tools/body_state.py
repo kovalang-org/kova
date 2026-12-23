@@ -4,8 +4,8 @@
 One `Walk` checks every body. A mark or a list that outlives its body can
 prove something about the next one, whose expressions and places have the same
 numbers. So `start_job` sets every field of `Walk` back, and `reset` every
-field of the records in it that keep their lists; a field that must stay is
-named here, with the reason.
+field of the records in it that keep their lists, and of the workspace around
+it; a field that must stay is named here, with the reason.
 """
 import argparse
 from pathlib import Path
@@ -13,7 +13,7 @@ import re
 import sys
 
 ROOT = Path(__file__).resolve().parents[1]
-READS = r'src/checker/(?:walk|walk_facts|walk_demand|walk_cleanup|walk_iteration|walk_finish_aliases)\.kova$'
+READS = r'src/checker/(?:walk|walk_facts|walk_demand|walk_cleanup|walk_iteration|walk_finish_aliases|body)\.kova$'
 WHERE = 'src/checker'
 
 # (file, record, the function that empties it)
@@ -24,12 +24,14 @@ RECORDS = [
     ('walk_cleanup.kova', 'WalkCleanup', 'reset'),
     ('walk_iteration.kova', 'WalkIteration', 'reset'),
     ('walk_finish_aliases.kova', 'WalkAliases', 'reset'),
+    ('body.kova', 'BodyWorkspace', 'reset'),
 ]
 NAMES = 'the local of each name, taken out when its block ends, however the body ends'
 MODE = 'how this checker runs, the same for every body'
 CALLER = 'set for the body by its caller, before the start'
 PACKAGE = 'a fact of the package, set once before its bodies'
 TABLE = 'a table of the package, which only grows'
+PASS = 'filled and taken by the pass over the constants, before the bodies'
 WALK = 'carried from one walk of a body to the next, and emptied by its caller'
 STAYS = {'Walk': {
     'child': MODE, 'constant': MODE,
@@ -38,12 +40,15 @@ STAYS = {'Walk': {
     'out': TABLE, 'names': TABLE, 'builtins': TABLE, 'records': TABLE,
     'slots': NAMES,
     'rewalks': WALK, 'lost': WALK, 'learned': WALK, 'walks': WALK,
-}, 'WalkDemands': {'c_marked': PACKAGE}}
+}, 'WalkDemands': {'c_marked': PACKAGE}, 'BodyWorkspace': {
+    'walk': 'emptied by `start_job`', 'rules': 'lent the stores of the package and the open file, never a body\'s own rows',
+    'constants': PASS, 'file': 'the name of the open file',
+}}
 
 
 def fields(text, record):
-    body = re.search(r'^struct ' + record + r' \{\n(.*?)^\}', text, re.M | re.S)
-    return re.findall(r'^    (\w+): ', body[1], re.M) if body else []
+    body = re.search(r'^(?:pub )?struct ' + record + r' \{\n(.*?)^\}', text, re.M | re.S)
+    return re.findall(r'^    (?:pub )?(\w+): ', body[1], re.M) if body else []
 
 
 def emptied(text, record, function):
