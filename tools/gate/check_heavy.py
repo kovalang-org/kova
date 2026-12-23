@@ -14,7 +14,8 @@ import time
 HEAVY = Path(__file__).resolve().parents[1] / 'heavy.sh'
 # Seconds until a state that doesn't come is a failure: every process here shares one CPU, with the machine's other work.
 PATIENCE = 60
-WAIT = f'for ((i=0; i<{PATIENCE * 50}; ++i)); do [[ -e "$1" ]] && break; sleep .02; done; [[ -e "$1" ]]\n'
+# A holder waits for its file longer than the whole check takes: one that gives up early frees the token others wait for.
+WAIT = 'for ((i=0; i<30000; ++i)); do [[ -e "$1" ]] && break; sleep .02; done; [[ -e "$1" ]]\n'
 MARK = 'echo "$1" >> order'
 HANG = 'sleep 30 & printf "%s %s\\n" "$$" "$!" > child; wait'
 
@@ -135,9 +136,9 @@ def check(root, children):
     readings()
     if previous != HEAVY and '|receipts|' in Path(previous).read_text():
         # Even with headroom and no build, a legacy pool leaves just one slot.
-        legacy = start('receipts', 'exec sleep 120', gate=previous)
+        legacy = start('receipts', 'exec sleep 600', gate=previous)
         see('holding', 'candidate', legacy)
-        single = start('candidate', 'exec sleep 120', gate=probe_gate)
+        single = start('candidate', 'exec sleep 600', gate=probe_gate)
         see('holding', 'candidate', single)
         blocked = start('candidate', 'true', gate=probe_gate)
         see('waiting', 'candidate', blocked)
@@ -145,7 +146,7 @@ def check(root, children):
         assert blocked.wait(timeout=PATIENCE) == 0
         stop(single)
         eventually(lambda: not status())
-    base = [start('candidate', 'exec sleep 120', gate=previous) for _ in range(5)]
+    base = [start('candidate', 'exec sleep 600', gate=previous) for _ in range(5)]
     for proc in base:
         see('holding', 'candidate', proc)
     for pressure in (dict(gib=14), dict(used=10), dict(load='12.00'), dict(stalls='5.00')):
@@ -154,14 +155,14 @@ def check(root, children):
         see('waiting', 'candidate', blocked)
         stop(blocked)
     readings(gib=16)
-    extra = start('candidate', 'exec sleep 120', gate=probe_gate)
+    extra = start('candidate', 'exec sleep 600', gate=probe_gate)
     see('holding', 'candidate', extra)
     # The next caller must budget for the sixth even before its RSS grows.
-    seventh = start('candidate', 'exec sleep 120', gate=probe_gate)
+    seventh = start('candidate', 'exec sleep 600', gate=probe_gate)
     see('waiting', 'candidate', seventh)
     readings()
     see('holding', 'candidate', seventh)
-    burst = [extra, seventh] + [start('candidate', 'exec sleep 120', gate=probe_gate) for _ in range(3)]
+    burst = [extra, seventh] + [start('candidate', 'exec sleep 600', gate=probe_gate) for _ in range(3)]
     for proc in burst:
         see('holding', 'candidate', proc)
     # Even if both host and slice could fit an eleventh, the ceiling wins.
@@ -174,16 +175,16 @@ def check(root, children):
         # five have left, and resume once fewer than five remain.
         for proc in base:
             stop(proc)
-        old = start('candidate', 'exec sleep 120', gate=previous)
+        old = start('candidate', 'exec sleep 600', gate=previous)
         see('waiting', 'candidate', old)
         stop(burst.pop())
         see('holding', 'candidate', old)
         base = [old, *burst]
-        burst = [start('candidate', 'exec sleep 120', gate=probe_gate)]
+        burst = [start('candidate', 'exec sleep 600', gate=probe_gate)]
         see('holding', 'candidate', burst[0])
     for proc in burst[1:]:
         stop(proc)
-    build = start('build', 'exec sleep 120')
+    build = start('build', 'exec sleep 600')
     see('waiting', 'build', build)
     # Six candidates: room for another, except that the build needs to drain.
     blocked = start('candidate', 'true', gate=probe_gate)
@@ -248,7 +249,7 @@ def check(root, children):
     cancelled = start('candidate', 'true')
     see('waiting', 'candidate', cancelled)
     stop(cancelled)
-    first = start('candidate', 'exec sleep 120')
+    first = start('candidate', 'exec sleep 600')
     see('waiting', 'candidate', first)
     later = start('candidate', WAIT, 'finish-later')
     see('waiting', 'candidate', later)
