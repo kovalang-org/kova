@@ -50,7 +50,7 @@ struct Shape implements std::Equality {
     addend: i64,
 }
 
-fn put_number(out: mut List<u8>, n: u64) {
+pub fn put_number(out: mut List<u8>, n: u64) {
     var left: u64 = n
     for left > 127 {
         out->push(u8(left & 127) | 128)
@@ -59,7 +59,7 @@ fn put_number(out: mut List<u8>, n: u64) {
     out->push(u8(left))
 }
 
-fn number_from(all: []u8, at: mut usize) u64!image::WireError {
+pub fn number_from(all: []u8, at: mut usize) u64!image::WireError {
     var n: u64 = 0
     var shift: u64 = 0
     for at < all.len() && shift < 64 {
@@ -127,6 +127,20 @@ pub fn write_names(names: link::Names) List<u8> {
     return out
 }
 
+pub fn read_names(all: []u8) link::Names!image::WireError {
+    var names = link::Names.new()
+    var scopes = List<List<u8>>.new()
+    var at: usize = 0
+    for _ in 0..<try number_from(all, mut at) {
+        let k: usize = try below(scopes.len() + 1, all, mut at)
+        if k == scopes.len() {
+            scopes->push((try text_from(all, mut at)).clone())
+        }
+        names->intern(scopes[k], try text_from(all, mut at))
+    }
+    return names
+}
+
 // The rows of one definition. Kept between definitions for its room.
 struct Rows {
     sections: List<image::Section> = List<image::Section>.new(),
@@ -153,25 +167,11 @@ fn (l: mut Links)->start(sections: usize) {
 }
 
 pub struct Writer {
-    pub names: link::Names,
     links: Links = Links{ .. },
 }
 
 pub fn Writer.new() Writer {
-    return Writer{ names: link::Names.new(), .. }
-}
-
-fn (w: mut Writer)->put_name(
-    code: image::Packet<image::Image>,
-    name: image::Name,
-    out: mut List<u8>,
-) {
-    let id: u32 = w.names->intern_hashed(
-        code.bytes(name.scope),
-        code.bytes(name.spelling),
-        name.hash,
-    )
-    put_number(mut out, u64(id))
+    return Writer{ .. }
 }
 
 // Whether a link can bring such a symbol.
@@ -214,10 +214,12 @@ fn linkage_code(l: image::Linkage) u64 {
     }
 }
 
-// Appends a definition to `out`.
+// Appends a definition to `out`. `names` has a number for each of its symbols: its name's among
+// those that `write_names` writes, or any for one without.
 pub fn (w: mut Writer)->definition(
     code: image::Packet<image::Image>,
     fragment: u32,
+    names: []u32,
     out: mut List<u8>,
 ) {
     let f: image::Fragment = code.rows.fragments()[usize(fragment)]
@@ -230,8 +232,8 @@ pub fn (w: mut Writer)->definition(
     }
     let listed: usize = listed_symbols(symbols, fixups)
     put_number(mut out, u64(listed))
-    for s in symbols[..<listed] {
-        w->put_symbol(code, s, mut out)
+    for i, s in symbols[..<listed] {
+        put_symbol(s, names[i], mut out)
     }
     put_number(mut out, u64(fixups.len()))
     w.links->start(sections.len())
@@ -239,7 +241,7 @@ pub fn (w: mut Writer)->definition(
     for x in fixups {
         let brings: bool = usize(x.symbol) == next
         next += usize(brings)
-        w->put_link(code, x, symbols[usize(x.symbol)], brings, mut out)
+        w->put_link(x, symbols[usize(x.symbol)], names[usize(x.symbol)], brings, mut out)
     }
 }
 
@@ -266,19 +268,14 @@ fn put_section(out: mut List<u8>, s: image::Section, bytes: []u8) {
     put_text(mut out, bytes)
 }
 
-fn (w: mut Writer)->put_symbol(
-    code: image::Packet<image::Image>,
-    s: image::Symbol,
-    out: mut List<u8>,
-) {
+fn put_symbol(s: image::Symbol, name: u32, out: mut List<u8>) {
     var head: u64 = linkage_code(s.linkage)
     if s.storage == image::Storage.ThreadLocal {
         head |= THREAD
     }
     put_number(mut out, head)
-    let name: ?image::Name = s.name()
-    if name != null {
-        w->put_name(code, name, mut out)
+    if s.name() != null {
+        put_number(mut out, u64(name))
     }
     let range: ?image::Range = s.range()
     if range != null {
@@ -289,9 +286,9 @@ fn (w: mut Writer)->put_symbol(
 }
 
 fn (w: mut Writer)->put_link(
-    code: image::Packet<image::Image>,
     x: image::Fixup,
     s: image::Symbol,
+    name: u32,
     brings: bool,
     out: mut List<u8>,
 ) {
@@ -322,7 +319,6 @@ fn (w: mut Writer)->put_link(
         put_shape(mut out, shape)
         w.links.shapes->push(shape)
     }
-    let name: ?image::Name = s.name()
     if !brings {
         put_number(mut out, u64(x.symbol))
     } else if range != null {
@@ -330,8 +326,8 @@ fn (w: mut Writer)->put_link(
         put_number(mut out, folded(i64.wrap(range.offset -% end)))
         put_number(mut out, range.size)
         w.links.ends[usize(range.section)] = range.offset +% range.size
-    } else if name != null {
-        w->put_name(code, name, mut out)
+    } else {
+        put_number(mut out, u64(name))
     }
 }
 
@@ -539,16 +535,37 @@ fn storage_of(thread: bool) image::Storage {
     return image::Storage.Ordinary
 }
 
+// The numbers in `names` of a definition's symbols, for `Writer.definition`.
+fn symbol_names(
+    code: image::Packet<image::Image>,
+    fragment: u32,
+    names: mut link::Names,
+) List<u32> {
+    var out = List<u32>.new()
+    for s in code.rows.symbols(code.rows.fragments()[usize(fragment)]) {
+        let name: ?image::Name = s.name()
+        if name == null {
+            out->push(0)
+        } else {
+            out->push(
+                names->intern_hashed(code.bytes(name.scope), code.bytes(name.spelling), name.hash),
+            )
+        }
+    }
+    return out
+}
+
 // The image from what is written of it. `BadWire` if a definition comes back other than it was.
 pub fn read_back(code: image::Packet<image::Image>) image::Packet<image::Image>!image::WireError {
     var w = Writer.new()
+    var names = link::Names.new()
     var bytes = List<u8>.new()
     let count = u32(code.rows.fragments().len())
     for i in 0..<count {
-        w->definition(code, i, mut bytes)
+        w->definition(code, i, symbol_names(code, i, mut names), mut bytes)
     }
     var out: image::Packet<image::Image> = image::Packet<image::Image>.new(image::Image.new())
-    var r: Reader = try Reader.new(write_names(w.names), mut out)
+    var r: Reader = try Reader.new(write_names(names), mut out)
     var at: usize = 0
     for i in 0..<count {
         try r->definition(bytes, mut at, mut out)
