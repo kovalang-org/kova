@@ -809,6 +809,7 @@ def reuse_lanes(*, long=False):
 
 ORDERS = ROOT / 'tools/incremental/orders.py'
 ORDERS_QUICK = ('written', 'programs=4', '--seed=1')
+RECORD_COST = ROOT / 'tools/incremental/record_cost.py'
 
 
 def order_lanes():

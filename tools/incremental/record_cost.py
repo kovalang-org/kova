@@ -1,0 +1,98 @@
+#!/usr/bin/env python3
+"""Fail when a first check spends more on what it records for the next one than it did.
+
+  python3 tools/incremental/record_cost.py KOVA
+
+A check that finds nothing stored notes what each unit read, and writes that out: work that only a later check gains
+from. Each program is checked with recording off and into an empty store, each time with empty caches, and the
+instructions between the two are the cost. LIMITS has what it was last. They are instructions, not a share, so that a
+faster checker doesn't fail here. The aim is 3% of a released compiler's check; whoever makes recording cheaper lowers
+the limits, and a line says to.
+
+The limits are for the compiler that `fast` builds, which has the seed's runtime. While that hashes without the
+processor's SHA-256 instructions, recording costs it more than twice what it costs a released compiler.
+"""
+import argparse
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path[:0] = [str(ROOT / 'bench')]
+from build_scale.gen import write_package  # noqa: E402
+from common import counts, perf  # noqa: E402
+
+EVENT = 'instructions:u'
+# Millions of instructions.
+LIMITS = {'bench/ape': 81, '100k': 596}
+# Another build of the same compiler, or another processor, is within this.
+MARGIN = 0.03
+
+
+def program(name, where):
+    if name == '100k':
+        write_package(where, 100_000, 964)
+    else:
+        shutil.copytree(ROOT / name / 'kova', where)
+
+
+def countable():
+    ran = subprocess.run(['perf', 'stat', '-e', EVENT, 'true'], capture_output=True, text=True) if shutil.which('perf') else None
+    return bool(ran) and ran.returncode == 0 and 'not supported' not in ran.stderr and 'not counted' not in ran.stderr
+
+
+def check(kova, package, store):
+    """Millions of instructions."""
+    with tempfile.TemporaryDirectory(dir=package.parent) as work:
+        env = {k: v for k, v in os.environ.items() if not k.startswith('KOVA_INTERNAL_')} | {'XDG_CACHE_HOME': work}
+        if store:
+            env |= {'KOVA_INTERNAL_REUSE_DIR': str(store), 'KOVA_INTERNAL_REUSE_MIN': '0'}
+        else:
+            env['KOVA_INTERNAL_REUSE'] = 'off'
+        found = Path(work) / 'counts'
+        ran = subprocess.run(perf(found, (EVENT,), [str(kova), 'check', '.']), cwd=package, env=env,
+                             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        if ran.returncode != 0:
+            raise SystemExit(f'record-cost: the check failed\n{ran.stdout}')
+        return counts(found, (EVENT,))[EVENT] / 1e6
+
+
+def judge(name, off, on, limit):
+    """What to say of a program, and whether it costs too much."""
+    cost = on - off
+    line = f'record-cost: {name}: {cost:.1f} million instructions, {cost / off:.1%} of the check; limit {limit}'
+    if cost > limit * (1 + MARGIN):
+        return f'{line}: FAILED, a first check records more, or at a higher cost, than it did', True
+    if cost < limit * (1 - MARGIN):
+        return f'{line}: lower the limit to {cost:.0f}', False
+    return line, False
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument('kova', type=Path)
+    args = parser.parse_args(argv)
+    if not countable():
+        print('record-cost: passed: nothing measured, as this machine counts no instructions')
+        return 0
+    failed = 0
+    with tempfile.TemporaryDirectory() as work:
+        for name, limit in LIMITS.items():
+            package, store = (Path(work) / Path(name).name / part for part in ('program', 'store'))
+            store.mkdir(parents=True)
+            program(name, package)
+            off, on = (check(args.kova.resolve(), package, s) for s in (None, store))
+            if not any(p.is_file() for p in store.rglob('*')):
+                raise SystemExit(f'record-cost: {name}: the check stored nothing')
+            line, over = judge(name, off, on, limit)
+            print(line)
+            failed += over
+    print(f'record-cost: {failed} failed' if failed else 'record-cost: passed')
+    return failed != 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())
