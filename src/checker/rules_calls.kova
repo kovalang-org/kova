@@ -46,7 +46,7 @@ fn (c: mut Rules)->unknown_call(e: ast::ExprRef, name: String) !tables::BodyErro
     let call: ast::ExprKind = node.kind
     match call {
         ast::ExprKind.Call => {
-            if c.input.modules.erred.contains(tables::key_of(c.src.prefix(), name)) {
+            if c.input.types.declaration_erred(c.src.prefix(), name) {
                 for j in 0..<call.args.len() {
                     let a: ast::ExprRef = c.file.arena.operands.get(call.args)[j]
                     try c->arg_alone(a)
@@ -79,12 +79,12 @@ fn (c: mut Rules)->unknown_call(e: ast::ExprRef, name: String) !tables::BodyErro
                     panic("the other module has the named function")
                 }
                 let result: tables::SignatureRow = try c->signature_row(sig)
-                let message = "there is no function `${name}` in this module, and `${c.input.modules.path(m)}` has one"
+                let message = "there is no function `${name}` in this module, and `${c.input.types.module_path(m)}` has one"
                 let edit = tables::RulesEdit{
                     start: node.start,
                     end: node.end,
-                    text: "${c.input.modules.last(m)}::${c.source(e)}",
-                    import_: c.input.modules.path(m).clone(),
+                    text: "${c.input.types.module_last(m)}::${c.source(e)}",
+                    import_: c.input.types.module_path(m).clone(),
                     ..
                 }
                 let fix: RulesFix = try c->call_fix(edit, result.callee.types.ret ?? checked::VOID)
@@ -904,7 +904,7 @@ pub fn (c: mut Rules)->module_on_local(e: ast::ExprRef, mark: usize) !tables::Bo
     if d.line != lc.line || d.col != lc.col {
         return
     }
-    let m: ?u32 = c.input.scope.file_scope_lookup(c.input.modules, q)
+    let m: ?u32 = c.input.scope.lookup(c.input.types, q)
     if m == null {
         return
     }
@@ -927,7 +927,7 @@ pub fn (c: mut Rules)->module_on_local(e: ast::ExprRef, mark: usize) !tables::Bo
             var local: diag::Diagnostic = c.replacement_diagnostic(false, mark)
             let alias: String = c.input.scope.binds[usize(m)].clone() ?? q.clone()
             local.message->append(
-                "; here `${q}` is a local, and `${alias}::` the module `${c.input.modules.path(m)}`",
+                "; here `${q}` is a local, and `${alias}::` the module `${c.input.types.module_path(m)}`",
             )
             local.fix = own module.fix
             local.edit = own module.edit
@@ -988,8 +988,8 @@ pub fn (c: mut Rules)->receiver_first(e: ast::ExprRef, m: u32) bool!tables::Body
             let edit = tables::RulesEdit{
                 start: node.start,
                 end: node.end,
-                text: "${c.input.modules.last(m)}::${c.src.text[start..<open]}${q}${sep}${c.src.text[open..<usize(node.end)]}",
-                import_: c.input.modules.path(m).clone(),
+                text: "${c.input.types.module_last(m)}::${c.src.text[start..<open]}${q}${sep}${c.src.text[open..<usize(node.end)]}",
+                import_: c.input.types.module_path(m).clone(),
                 ..
             }
             let fix: RulesFix = try c->call_fix(edit, row.callee.types.ret ?? checked::VOID)
@@ -1079,9 +1079,9 @@ fn (c: mut Rules)->unknown_receiver(
     name: String,
     args: ast::Run<ast::ExprRef>,
 ) bool!tables::BodyError {
-    let module: ?u32 = c.input.scope.file_scope_lookup(c.input.modules, on)
+    let module: ?u32 = c.input.scope.lookup(c.input.types, on)
     if (
-        (module == null || (!c.src.in_std && c.input.modules.std_only(module)))
+        (module == null || (!c.src.in_std && c.input.types.std_only_module(module)))
         && try c.find_const(on) == null
         && try c->find_fn(on) == null
         && try c->call_rule(e, "call", "${on}.${name}", c.file.arena.expr(e).start, args)
@@ -1124,11 +1124,11 @@ fn (c: mut Rules)->builtin_miss(e: ast::ExprRef, t: checked::Type) !tables::Body
     let x: String = try c->text(object)
     var module_fn: ?RulesSignature = null
     var path: ?String = null
-    for m in 2..<c.input.modules.paths.len() {
+    for m in 2..<c.input.types.module_count() {
         let sig: ?RulesSignature = try c->module_fn(u32(m), name)
         if sig != null {
             module_fn = sig
-            path = c.input.modules.path(u32(m)).clone()
+            path = c.input.types.module_path(u32(m)).clone()
             break
         }
     }
@@ -1656,11 +1656,11 @@ pub fn (c: mut Rules)->no_functions(
 
 pub fn (c: mut Rules)->other_module(name: String, what: RulesLookup) ?u32!tables::BodyError {
     var found: ?u32 = null
-    for k in 0..<c.input.modules.paths.len() {
+    for k in 0..<c.input.types.module_count() {
         let m = u32(k)
         if (
-            c.input.modules.std_only(m)
-            || c.input.modules.of_file(c.src) == m
+            c.input.types.std_only_module(m)
+            || c.input.types.source_module(c.src) == m
             || !c.lookup_can_import(m)
         ) {
             continue
@@ -1722,12 +1722,7 @@ pub fn (c: mut Rules)->similar_function(name: String) ?String!tables::BodyError 
 
 pub fn (c: mut Rules)->module_fn(m: u32, name: String) ?RulesSignature!tables::BodyError {
     let prefix: ?tables::Prefix = c.input.types.installed()
-    let slot: ?u32!tables::RowError = c.input.function_names.in_module(
-        prefix,
-        c.input.modules,
-        m,
-        name,
-    )
+    let slot: ?u32!tables::RowError = c.input.types.module_function(m, name)
     if slot.error != null {
         return tables::BodyError.PrefixDamage
     }
@@ -1751,7 +1746,7 @@ pub fn (c: mut Rules)->module_fn(m: u32, name: String) ?RulesSignature!tables::B
 }
 
 pub fn (c: mut Rules)->std_fn(module: String, name: String) ?u32!tables::BodyError {
-    let m: ?u32 = c.input.modules.find(module)
+    let m: ?u32 = c.input.types.find_module(module)
     if m == null {
         return null
     }
@@ -1799,11 +1794,11 @@ pub fn (c: mut Rules)->module_dot(e: ast::ExprRef) bool!tables::BodyError {
             if try c.find_const(q) != null || try c->find_fn(q) != null {
                 return false
             }
-            let m: ?u32 = c.input.scope.file_scope_lookup(c.input.modules, q)
+            let m: ?u32 = c.input.scope.lookup(c.input.types, q)
             if (
                 m == null
                 || m == tables::ROOT_MODULE
-                || (!c.src.in_std && c.input.modules.std_only(m))
+                || (!c.src.in_std && c.input.types.std_only_module(m))
             ) {
                 return false
             }
@@ -1814,11 +1809,11 @@ pub fn (c: mut Rules)->module_dot(e: ast::ExprRef) bool!tables::BodyError {
             }
             if (
                 sig == null
-                && m < c.input.modules.user
+                && m < c.input.types.first_module()
                 && try c->call_rule(
                     e,
                     "call",
-                    "${c.input.modules.last(m)}.${name}",
+                    "${c.input.types.module_last(m)}.${name}",
                     node.start,
                     call.args,
                 )
@@ -1826,7 +1821,7 @@ pub fn (c: mut Rules)->module_dot(e: ast::ExprRef) bool!tables::BodyError {
                 return true
             }
             try c->calls_args_alone(call.args)
-            let path: String = c.input.modules.path(m).clone()
+            let path: String = c.input.types.module_path(m).clone()
             let mark: String
             if call.arrow {
                 mark = "->"
@@ -1840,7 +1835,7 @@ pub fn (c: mut Rules)->module_dot(e: ast::ExprRef) bool!tables::BodyError {
                 let edit = tables::RulesEdit{
                     start: node.start,
                     end: node.end,
-                    text: "${c.input.modules.last(m)}::${suffix}",
+                    text: "${c.input.types.module_last(m)}::${suffix}",
                     import_: own path,
                     ..
                 }
@@ -1879,7 +1874,7 @@ pub fn (c: mut Rules)->module_dot_name(e: ast::ExprRef) bool!tables::BodyError {
             if c.find_local(q) != null || try c.find_const(q) != null || try c->find_fn(q) != null {
                 return false
             }
-            let m: ?u32 = c.input.scope.file_scope_lookup(c.input.modules, q)
+            let m: ?u32 = c.input.scope.lookup(c.input.types, q)
             let name: String = field.name.text(c.src).clone()
             if m == null {
                 return false
@@ -1887,7 +1882,7 @@ pub fn (c: mut Rules)->module_dot_name(e: ast::ExprRef) bool!tables::BodyError {
             if m == tables::ROOT_MODULE {
                 return false
             }
-            let path: String = c.input.modules.path(m).clone()
+            let path: String = c.input.types.module_path(m).clone()
             let what: ?String
             if try c->written_types_names_type("${path}::${name}") {
                 what = "type"
@@ -1908,7 +1903,7 @@ pub fn (c: mut Rules)->module_dot_name(e: ast::ExprRef) bool!tables::BodyError {
                 let edit = tables::RulesEdit{
                     start: node.start,
                     end: node.end,
-                    text: "${c.input.modules.last(m)}::${name}",
+                    text: "${c.input.types.module_last(m)}::${name}",
                     import_: path.clone(),
                     ..
                 }
@@ -1938,8 +1933,8 @@ pub fn (c: mut Rules)->missing_fix(m: u32, name: String) ?String!tables::BodyErr
     if fix != null {
         return fix
     }
-    let path: String = c.input.modules.path(m).clone()
-    if m < c.input.modules.user {
+    let path: String = c.input.types.module_path(m).clone()
+    if m < c.input.types.first_module() {
         return "see `kova doc ${path}` for the functions of `${path}`"
     }
     return null
@@ -1955,8 +1950,8 @@ pub fn (c: mut Rules)->module_functions(m: u32) String!tables::BodyError {
             if (
                 sig.owner != null
                 || sig.kind != tables::SignatureKind.Declared
-                || c.input.types.module_of(src) != c.input.modules.path(m)
-                || c.input.types.is_std(src) != (m < c.input.modules.user)
+                || c.input.types.module_of(src) != c.input.types.module_path(m)
+                || c.input.types.is_std(src) != (m < c.input.types.first_module())
             ) {
                 continue
             }
@@ -2009,8 +2004,8 @@ pub fn (c: mut Rules)->near_functions(near: mut tables::Nearest, m: u32) !tables
             if (
                 sig.owner != null
                 || sig.kind != tables::SignatureKind.Declared
-                || c.input.types.module_of(src) != c.input.modules.path(m)
-                || c.input.types.is_std(src) != (m < c.input.modules.user)
+                || c.input.types.module_of(src) != c.input.types.module_path(m)
+                || c.input.types.is_std(src) != (m < c.input.types.first_module())
             ) {
                 continue
             }
@@ -2018,7 +2013,7 @@ pub fn (c: mut Rules)->near_functions(near: mut tables::Nearest, m: u32) !tables
             if !try c->reaches(key) {
                 continue
             }
-            if !suggest_function(c.input.modules.path(m), sig.short) {
+            if !suggest_function(c.input.types.module_path(m), sig.short) {
                 continue
             }
             near->add(sig.short, try c->named(key))
@@ -2032,7 +2027,7 @@ pub fn (c: mut Rules)->module_unknown(e: ast::ExprRef, m: u32) !tables::BodyErro
     match call {
         ast::ExprKind.PathCall => {
             let name: String = call.name.text(c.src).clone()
-            if c.input.modules.erred_in(m, name) {
+            if c.input.types.declaration_erred(c.input.types.module_prefix(m), name) {
                 try c->calls_args_alone(call.args)
                 return
             }
@@ -2040,11 +2035,11 @@ pub fn (c: mut Rules)->module_unknown(e: ast::ExprRef, m: u32) !tables::BodyErro
                 return
             }
             if (
-                m < c.input.modules.user
+                m < c.input.types.first_module()
                 && try c->call_rule(
                     e,
                     "module-call",
-                    "${c.input.modules.last(m)}::${name}",
+                    "${c.input.types.module_last(m)}::${name}",
                     node.start,
                     call.args,
                 )
@@ -2052,7 +2047,7 @@ pub fn (c: mut Rules)->module_unknown(e: ast::ExprRef, m: u32) !tables::BodyErro
                 return
             }
             try c->calls_args_alone(call.args)
-            let module: String = c.input.modules.path(m).clone()
+            let module: String = c.input.types.module_path(m).clone()
             let message = "`${module}` has no function `${name}`"
             let fix: ?String = try c->missing_fix(m, name)
             c->report(call.name.start, "unknown-function", own message, own fix)
@@ -2109,7 +2104,7 @@ pub fn (c: mut Rules)->path_module(e: ast::ExprRef) ?u32!tables::BodyError {
             if (
                 name == "String"
                 && call.args.len() == 1
-                && c.input.scope.file_scope_lookup(c.input.modules, module) == tables::ROOT_MODULE
+                && c.input.scope.lookup(c.input.types, module) == tables::ROOT_MODULE
             ) {
                 try c->unknown_type_call(e, name, at, call.args)
                 return null
@@ -2133,7 +2128,7 @@ pub fn (c: mut Rules)->path_module(e: ast::ExprRef) ?u32!tables::BodyError {
                 c->report(at, "unknown-module", own message, "write `${number}.parse(${given})`")
                 return null
             }
-            let found: ?u32 = c.input.scope.file_scope_lookup(c.input.modules, module)
+            let found: ?u32 = c.input.scope.lookup(c.input.types, module)
             if found == null {
                 if !try c->written_types_names_type(module) && c->type_rule(at, module) {
                     try c->path_args_alone(call.args)
@@ -2148,7 +2143,7 @@ pub fn (c: mut Rules)->path_module(e: ast::ExprRef) ?u32!tables::BodyError {
                 missing
                 && (
                     found == null
-                    || (found < c.input.modules.user && !c.input.scope.imported(found))
+                    || (found < c.input.types.first_module() && !c.input.scope.imported(found))
                 )
                 && try c->call_rule(e, "call", "${module}::${name}", at, call.args)
             ) {
@@ -2163,10 +2158,10 @@ pub fn (c: mut Rules)->path_module(e: ast::ExprRef) ?u32!tables::BodyError {
                 return null
             }
             if module.contains("::") {
-                let m: ?u32 = c.input.modules.find(module)
+                let m: ?u32 = c.input.types.find_module(module)
                 if m == null {
                     try c->path_args_alone(call.args)
-                    let fix: ?String = c.input.modules.near(module, c.input.packages)
+                    let fix: ?String = c.input.types.near_modules(module)
                     c->report(at, "unknown-module", "there is no module `${module}`", own fix)
                     c.diags->suggest_std(module, name)
                     return null
@@ -2174,7 +2169,7 @@ pub fn (c: mut Rules)->path_module(e: ast::ExprRef) ?u32!tables::BodyError {
                 if try c->std_only_call(e, m) {
                     return null
                 }
-                if foreign_module(c.src, c.input.modules, m, at, c.input.packages, mut c.diags) {
+                if foreign_module(c.src, c.input.types, m, at, mut c.diags) {
                     try c->path_args_alone(call.args)
                     return null
                 }
@@ -2194,7 +2189,7 @@ pub fn (c: mut Rules)->path_module(e: ast::ExprRef) ?u32!tables::BodyError {
                     start: node.start,
                     end: node.end,
                     text: own written,
-                    import_: c.input.modules.path(m).clone(),
+                    import_: c.input.types.module_path(m).clone(),
                     ..
                 }
                 let named: String = try c->named(try c->signature_at(try c->signature_slot(sig)))
@@ -2212,7 +2207,7 @@ pub fn (c: mut Rules)->path_module(e: ast::ExprRef) ?u32!tables::BodyError {
                 try c->std_unknown(e)
                 return null
             }
-            let m: ?u32 = c.input.scope.file_scope_lookup(c.input.modules, module)
+            let m: ?u32 = c.input.scope.lookup(c.input.types, module)
             if m != null && m != tables::ROOT_MODULE {
                 if try c->std_only_call(e, m) {
                     return null
@@ -2224,13 +2219,12 @@ pub fn (c: mut Rules)->path_module(e: ast::ExprRef) ?u32!tables::BodyError {
                     && !unknown_ptr
                     && !(
                         missing
-                        && body_lookup_only(c.input.modules.path(m), name, call.value)
+                        && body_lookup_only(c.input.types.module_path(m), name, call.value)
                         && (!call.value || (try c.module_const_slot(m, name)) == null)
                     )
                 ) {
                     c.input.scope.habit_missing_import(
-                        c.input.modules,
-                        c.input.packages,
+                        c.input.types,
                         c.src,
                         at,
                         module,
@@ -2241,7 +2235,7 @@ pub fn (c: mut Rules)->path_module(e: ast::ExprRef) ?u32!tables::BodyError {
                 return m
             }
             try c->path_args_alone(call.args)
-            let fix: ?String = c.input.modules.near(module, c.input.packages)
+            let fix: ?String = c.input.types.near_modules(module)
             c->report(at, "unknown-module", "`${module}` is not an imported module", own fix)
             c.diags->suggest_std(module, name)
             return null
@@ -2258,14 +2252,14 @@ fn (c: mut Rules)->path_args_alone(args: ast::Run<ast::ExprRef>) !tables::BodyEr
 }
 
 pub fn (c: mut Rules)->std_only_call(e: ast::ExprRef, m: u32) bool!tables::BodyError {
-    if c.src.in_std || !c.input.modules.std_only(m) {
+    if c.src.in_std || !c.input.types.std_only_module(m) {
         return false
     }
     let call: ast::ExprKind = c.file.arena.expr(e).kind
     match call {
         ast::ExprKind.PathCall => {
             try c->path_args_alone(call.args)
-            let only: ?tables::StdOnly = tables::std_only_of(c.input.modules.path(m))
+            let only: ?tables::StdOnly = tables::std_only_of(c.input.types.module_path(m))
             if only == null {
                 panic("expected a module reserved for std")
             }
@@ -2357,8 +2351,8 @@ pub fn (c: mut Rules)->std_function_fix(
     var near: tables::Nearest = tables::Nearest{ name: name.clone(), .. }
     var preferred: tables::Nearest = tables::Nearest{ name: name.clone(), .. }
     var exact: ?u32 = null
-    for m in 2..<c.input.modules.user {
-        if !c.src.in_std && c.input.modules.std_only(m) {
+    for m in 2..<c.input.types.first_module() {
+        if !c.src.in_std && c.input.types.std_only_module(m) {
             continue
         }
         let key: ?RulesSignature = try c->module_fn(m, name)
@@ -2398,8 +2392,8 @@ pub fn (c: mut Rules)->std_function_fix(
             if path == null {
                 return c->unhandled("tables:Table.sigAt")
             }
-            let m: ?u32 = c.input.modules.modules_find(path)
-            if m == null || m < 2 || (!c.src.in_std && c.input.modules.std_only(m)) {
+            let m: ?u32 = c.input.types.find_module(path)
+            if m == null || m < 2 || (!c.src.in_std && c.input.types.std_only_module(m)) {
                 continue
             }
             if !suggest_function(path, short) {
@@ -2412,7 +2406,7 @@ pub fn (c: mut Rules)->std_function_fix(
             }
         }
     }
-    return c.input.scope.std_function_fix(c.input.modules, args != null, exact, near, preferred)
+    return c.input.scope.std_function_fix(c.input.types, args != null, exact, near, preferred)
 }
 
 pub fn (c: mut Rules)->prefer_function(
@@ -2551,7 +2545,7 @@ pub fn (c: mut Rules)->called_fn(e: ast::ExprRef) ?RulesCalledFn!tables::BodyErr
             if k.value {
                 return null
             }
-            let m: ?u32 = c.input.scope.file_scope_lookup(c.input.modules, k.module.text(c.src))
+            let m: ?u32 = c.input.scope.lookup(c.input.types, k.module.text(c.src))
             if m == null || !c.input.scope.imported(m) {
                 return null
             }

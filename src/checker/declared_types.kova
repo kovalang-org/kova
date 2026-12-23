@@ -18,7 +18,7 @@ import kova_compiler::package
 import kova_compiler::tables
 
 pub fn (d: Declared).lookup(
-    prefix: ?tables::Prefix,
+    types: tables::TypeStore,
     file: u32,
     text: String,
 ) ?u32!tables::RowError {
@@ -26,15 +26,11 @@ pub fn (d: Declared).lookup(
     if k >= d.homes.len() || k >= d.files.len() {
         return null
     }
-    return try d.types.type_in(prefix, d.modules, d.homes[k], d.files[k], text)
+    return try types.type_in(d.homes[k], d.files[k], text)
 }
 
-pub fn (d: Declared).cached_alias(i: u32) ?checked::Type {
-    return d.aliases.get(i)
-}
-
-pub fn (d: Declared).imported(file: u32, path: String) bool {
-    let m: ?u32 = d.modules.find(path)
+pub fn (d: Declared).imported(types: tables::TypeStore, file: u32, path: String) bool {
+    let m: ?u32 = types.find_module(path)
     if m == null || usize(file) >= d.files.len() {
         return false
     }
@@ -129,13 +125,9 @@ fn (d: mut Declared)->collect_declarations(
             !src.in_std
             && (tables::is_library_type_name(h.declared_name) || is_pointer_name(h.declared_name))
         ) {
-            report_builtin_name(mut diags, src, d.packages, name, what)
+            report_builtin_name(mut diags, src, store.package_list(), name, what)
         }
-        let previous: ?u32 = try d.types->claim(
-            store.installed(),
-            tables::key_of(src.prefix(), h.declared_name),
-            i,
-        )
+        let previous: ?u32 = try store->claim_type(tables::key_of(src.prefix(), h.declared_name), i)
         if previous != null {
             if store->demand(previous) == null {
                 return tables::RowError.Malformed
@@ -771,7 +763,7 @@ fn (d: Declared).checked_params(
             let rename: String = "another name, as `${name[..<1]}`"
             let fix: String
             if src.in_dependency() {
-                let dep: ?package::Package = d.packages.get(src.package)
+                let dep: ?package::Package = store.package_list().get(src.package)
                 if dep == null {
                     return tables::RowError.Malformed
                 }
@@ -788,7 +780,7 @@ fn (d: Declared).checked_params(
                 own fix,
             )
         } else {
-            let i: ?u32 = try d.lookup(store.installed(), file, name)
+            let i: ?u32 = try d.lookup(store, file, name)
             if i != null {
                 if store->demand(i) == null {
                     return tables::RowError.Malformed
@@ -822,7 +814,7 @@ pub fn (d: mut Declared)->expand_alias(
     store: mut tables::TypeStore,
     diags: mut diag::DiagnosticList,
 ) ?checked::Type {
-    let cached: ?checked::Type = d.cached_alias(i)
+    let cached: ?checked::Type = store.alias_target(i)
     if cached != null {
         return cached
     }
@@ -855,7 +847,7 @@ pub fn (d: mut Declared)->expand_alias(
         d.collection_gap = own written.gap
     }
     d.expanding->pop()
-    d.aliases->put(i, t)
+    store->put_alias(i, t)
     // An error at a name of the target says whose target it is.
     for k in before..<diags.items.len() {
         let named: bool = (
@@ -967,7 +959,7 @@ fn (e: mut Exposer)->written(
         if is_pointer_name(path) {
             continue
         }
-        let i: ?u32 = try names.lookup(types.installed(), file, path)
+        let i: ?u32 = try names.lookup(types, file, path)
         if i != null && i >= types.frozen_len() {
             e->exposes(src, path, at.start + u32(a), i, units, types, mut diags)
         }
@@ -991,7 +983,7 @@ fn (e: mut Exposer)->signature(
     }
 }
 
-fn (d: Declared).private_type_error(
+fn private_type_error(
     src: diag::Source,
     start: u32,
     i: u32,
@@ -1001,13 +993,13 @@ fn (d: Declared).private_type_error(
     let row: tables::TypeRow = store.row(i)
     let name: String = row.name.clone()
     let origin_ref: tables::SourceRef = row.src
-    let home: ?u32 = d.modules.type_module(origin_ref, store.installed_files())
+    let home: ?u32 = store.type_module(origin_ref, store.installed_files())
     if home == null {
         panic("a directory has no foreign module")
     }
-    let module: String = d.modules.path(home)
-    let in_std: bool = home < d.modules.user
-    let package_id: ?u32 = d.modules.packages[usize(home)]
+    let module: String = store.module_path(home).clone()
+    let in_std: bool = home < store.first_module()
+    let package_id: ?u32 = store.module_package(home)
     let fix: ?String
     if in_std && module == "std" {
         store->demand_all()
@@ -1025,7 +1017,7 @@ fn (d: Declared).private_type_error(
             if !t.public || !t.is_decl(k) {
                 continue
             }
-            if d.modules.type_module(t.src, store.installed_files()) != home {
+            if store.type_module(t.src, store.installed_files()) != home {
                 continue
             }
             if list.len() != 0 {
@@ -1043,8 +1035,7 @@ fn (d: Declared).private_type_error(
         if file == null {
             panic("a package declaration has a source file")
         }
-        let origin: tables::UnitOrigin = d.modules.origins[usize(file)]
-        let path: String = d.modules.file_names[origin.start..<origin.end]
+        let path: String = store.unit_name(file)
         fix = "write `pub` before its declaration, at ${path}:${store.row(i).line}"
     }
     let message: String

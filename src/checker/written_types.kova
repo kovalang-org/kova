@@ -18,7 +18,6 @@ import kova_compiler::checked
 import kova_compiler::diag
 import kova_compiler::host
 import kova_compiler::lexer
-import kova_compiler::package
 import kova_compiler::tables
 
 // What a written type reads of the names declaration collection made: the
@@ -67,9 +66,9 @@ pub interface NameScope {
         diags: mut diag::DiagnosticList,
     ) checked::Type
     // The declaration the name `text`, as file `file` writes it, names:
-    // the package's, or one of the installed `prefix`, not demanded yet.
+    // the package's, or the installed library's, not demanded yet.
     // A damaged name bucket is an error, not a miss.
-    fn (n: Self).lookup(prefix: ?tables::Prefix, file: u32, text: String) ?u32!tables::RowError
+    fn (n: Self).lookup(types: tables::TypeStore, file: u32, text: String) ?u32!tables::RowError
     // Resolves an alias at the use that first needs its target; null for any other row.
     fn (n: mut Self)->expand_alias(
         i: u32,
@@ -87,7 +86,7 @@ pub interface NameScope {
         diags: mut diag::DiagnosticList,
     ) LengthRead
     // Whether file `file` imports the module `path`, as `std`.
-    fn (n: Self).imported(file: u32, path: String) bool
+    fn (n: Self).imported(types: tables::TypeStore, file: u32, path: String) bool
     // Where the last import of file `file` starts, if it has one.
     fn (n: Self).last_import(file: u32) ?u32
 }
@@ -825,7 +824,7 @@ pub fn (names: mut Declared)->lookup_written(
         }
         return t
     }
-    let candidate: ?u32!tables::RowError = names.lookup(store.installed(), w.file, text)
+    let candidate: ?u32!tables::RowError = names.lookup(store, w.file, text)
     if candidate.error != null {
         store->mark_damaged()
         return checked::ERR
@@ -847,7 +846,7 @@ pub fn (names: mut Declared)->lookup_written(
             !has_args
             && w.plain_fn != null
             && is_param_shaped(text)
-            && names.other_module_type(w.file, src, text, names.packages, mut store) == null
+            && names.other_module_type(w.file, src, text, mut store) == null
         ) {
             if !w.plain_fn.reported {
                 undeclared_param(src, start, text, w.plain_fn, mut diags)
@@ -866,7 +865,7 @@ pub fn (names: mut Declared)->lookup_written(
     let grants: ?String = constraint_grants(full)
     if grants != null {
         var fix: String = "write the concrete type if it is known; if two parameters must share a type, put the bound on their shared type parameter, as in `fn f<T: ${full}>(_: T, _: T)`"
-        if !names.imported(w.file, "std") {
+        if !names.imported(store, w.file, "std") {
             fix->append(", with `import std` at the top of the file")
         }
         diags->add(
@@ -881,10 +880,7 @@ pub fn (names: mut Declared)->lookup_written(
     let split: ?usize = text.index_of("::")
     if split == null {
         if tables::is_builtin_name(text) {
-            let builtin_slot: ?u32!tables::RowError = names.types.get(
-                store.installed(),
-                "std::${text}",
-            )
+            let builtin_slot: ?u32!tables::RowError = store.type_named("std::${text}")
             if builtin_slot.error != null {
                 store->mark_damaged()
                 return checked::ERR
@@ -923,7 +919,7 @@ pub fn (names: mut Declared)->lookup_written(
             )
             return checked::ERR
         }
-        let module: ?u32 = f.lookup(names.modules, head)
+        let module: ?u32 = f.lookup(store, head)
         if tables::is_builtin_name(bare) && module == 0 {
             diags->add(
                 src,
@@ -936,8 +932,8 @@ pub fn (names: mut Declared)->lookup_written(
                 return checked::STRING
             }
         } else if head == "std" {
-            if !names.imported(w.file, "std") && !reported_std_import(src, diags) {
-                names.require_std(w.file, src, start, mut diags)
+            if !names.imported(store, w.file, "std") && !reported_std_import(src, diags) {
+                names.require_std(store, w.file, src, start, mut diags)
             }
         }
         if head != "std" {
@@ -953,30 +949,22 @@ pub fn (names: mut Declared)->lookup_written(
             // is not enough to recover the type through another module.
             if (
                 dotted_import != null
-                && (module == null || dotted_import != names.modules.path(module))
+                && (module == null || dotted_import != store.module_path(module))
             ) {
                 return checked::ERR
             }
             if module != null && repair != null {
                 let row: tables::TypeRow = store.row(found)
-                if !names.modules.sees_type(src, row, store.installed_files()) {
+                if !store.sees_type(src, row, store.installed_files()) {
                     return checked::ERR
                 }
             }
             if module != null {
-                if std_only_type(names.modules.path(module), src, start, text, true, mut diags) {
+                if std_only_type(store.module_path(module), src, start, text, true, mut diags) {
                     return checked::ERR
                 }
                 if !imported && dotted_import == null {
-                    f.habit_missing_import(
-                        names.modules,
-                        names.packages,
-                        src,
-                        start,
-                        head,
-                        module,
-                        mut diags,
-                    )
+                    f.habit_missing_import(store, src, start, head, module, mut diags)
                 }
             }
         }
@@ -990,10 +978,10 @@ pub fn (names: mut Declared)->lookup_written(
     let info: tables::TypeRow = store.row(found)
     let unit: ?u32 = info.src.declaration_unit()
     if unit != null && info.in_test_file && !tables::is_test_file(src.name) {
-        names.modules.test_only_type(src, start, info, unit, mut diags)
+        store.test_only_type(src, start, info, unit, mut diags)
     }
-    if !names.modules.sees_type(src, info, store.installed_files()) {
-        names.private_type_error(src, start, found, mut store, mut diags)
+    if !store.sees_type(src, info, store.installed_files()) {
+        private_type_error(src, start, found, mut store, mut diags)
         return checked::ERR
     }
     if text.len() != w.text.len() {
@@ -2402,25 +2390,21 @@ fn (d: Declared).other_module_type(
     file: u32,
     src: diag::Source,
     name: String,
-    packages: package::Packages,
     store: mut tables::TypeStore,
 ) ?u32 {
     var found: ?u32 = null
     let f: tables::FileScope = d.files[usize(file)]
-    for k, prefix in d.modules.prefixes {
+    for k in 0..<store.module_count() {
         let m = u32(k)
-        if (
-            d.modules.std_only(m)
-            || d.modules.of_file(src) == m
-            || !can_import(src, d.modules, m, packages)
-        ) {
+        let prefix: String = store.module_prefix(m)
+        if store.std_only_module(m) || store.source_module(src) == m || !can_import(src, store, m) {
             continue
         }
         let key: String = tables::key_of(prefix, name)
         if prefix.len() > 0 && key.len() > 256 {
             continue
         }
-        let i: ?u32!tables::RowError = d.types.get(store.installed(), key)
+        let i: ?u32!tables::RowError = store.type_named(key)
         if i.error != null {
             store->mark_damaged()
             return null

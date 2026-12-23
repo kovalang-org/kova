@@ -4,6 +4,7 @@ import kova_compiler::ast
 import kova_compiler::checked
 import kova_compiler::diag
 import kova_compiler::parser
+import kova_compiler::package
 import kova_compiler::tables
 
 test "declaration pointers check the pointee before wrapping it" {
@@ -13,7 +14,7 @@ test "declaration pointers check the pointee before wrapping it" {
         tables::Scoped{ name: "Tree", type: tree },
         tables::Scoped{ name: "T", type: checked::Type.of_named(0) },
     ]
-    var names = Declared.of(tables::Modules.of([], []))
+    var names = Declared{ .. }
     var diags = diag::DiagnosticList{ .. }
     var reader = Written{ .. }
     let before: u32 = store.len()
@@ -63,7 +64,7 @@ test "only a direct pointee can name an opaque C record in a field" {
         tables::Scoped{ name: "c::opaque", type: opaque },
         tables::Scoped{ name: "c::handle", type: handle },
     ]
-    var names = Declared.of(tables::Modules.of([], []))
+    var names = Declared{ .. }
     var diags = diag::DiagnosticList{ .. }
     for k, text in ["?Ptr<c::opaque>", "c::opaque", "?c::handle", "Ptr<?c::opaque>"] {
         let src = diag::Source.init("field.kova", "f: ${text}")
@@ -85,7 +86,7 @@ test "only a direct pointee can name an opaque C record in a field" {
 
 test "a result written directly in a field is not storage" {
     let src = diag::Source.init("field.kova", "result: u32!Fault")
-    var names = Declared.of(tables::Modules.of([], []))
+    var names = Declared{ .. }
     var store = tables::TypeStore.new(null)
     let fault: checked::Type = store->append(
         tables::TypeRow{
@@ -121,9 +122,10 @@ test "a resolved spelling keeps alias bindings, not just the target type" (io: s
     var diags = diag::DiagnosticList{ .. }
     let file: ast::File = try parser::parse(mut source, mut diags, io)
     let units: [_]tables::Unit = [tables::Unit{ src: own source, file: own file, .. }]
-    var names = Declared.of(tables::Modules.of([], units))
+    var names = Declared{ .. }
     names.files->push(tables::FileScope{ is_test_file: false, .. })
     var store = tables::TypeStore.new(null)
+    store->declare_modules([], units, package::Packages{ .. })
     store->begin_declarations(false, false)
     try names->collect_types(units, mut store, mut diags)
     var r = Written{ .. }
@@ -167,7 +169,7 @@ test "an undeclared parameter is repaired once across the signature" {
         plain_fn: PlainFn{ name: ast::Name.span(3, 4), last_param: ast::Name.span(5, 6), .. },
         ..
     }
-    var names = Declared.of(tables::Modules.of([], []))
+    var names = Declared{ .. }
     names.files->push(tables::FileScope{ is_test_file: false, .. })
     names.homes->push(tables::Home.of(src))
     var store = tables::TypeStore.new(null)
@@ -183,7 +185,7 @@ test "an undeclared parameter is repaired once across the signature" {
 
 test "the literal length belongs only to the first array" {
     let src = diag::Source.init("array.kova", "[_][_]u32")
-    var names = Declared.of(tables::Modules.of([], []))
+    var names = Declared{ .. }
     var store = tables::TypeStore.new(null)
     var diags = diag::DiagnosticList{ .. }
     var r = Written{ .. }
@@ -197,7 +199,8 @@ test "the literal length belongs only to the first array" {
 
 test "installed private types require the declaring module's internals" {
     let files = tables::StdFiles.of(["heap.kova", "tls/schedule.kova"])
-    let modules = tables::Modules.of(files.modules(), [])
+    var types = tables::TypeStore.new(null)
+    types->declare_modules(files.modules(), [], package::Packages{ .. })
     var src = diag::Source.init("use.test.kova", "")
     src.internals->push("std::tls")
     let heap = tables::TypeRow{ name: "std::HeapCore", src: tables::SourceRef.Std{ index: 0 }, .. }
@@ -206,8 +209,8 @@ test "installed private types require the declaring module's internals" {
         src: tables::SourceRef.Std{ index: 1 },
         ..
     }
-    testing::expect(!modules.sees_type(src, heap, files))
-    testing::expect(modules.sees_type(src, schedule, files))
+    testing::expect(!types.sees_type(src, heap, files))
+    testing::expect(types.sees_type(src, schedule, files))
 }
 
 test "declaration misses repair unqualified public names" {
@@ -222,14 +225,15 @@ test "declaration misses repair unqualified public names" {
         tables::Unit{ src: src.clone(), file: file.clone(), .. },
         tables::Unit{ src: own other, file: own file, .. },
     ]
-    var names = Declared.of(tables::Modules.of([], units))
+    var types = tables::TypeStore.new(null)
+    types->declare_modules([], units, package::Packages{ .. })
+    var names = Declared{ .. }
     var scope = tables::FileScope{ is_test_file: false, .. }
-    for _ in names.modules.paths {
+    for _ in 0..<types.module_count() {
         scope.imports->push(null)
         scope.binds->push(null)
     }
     names.files->push(own scope)
-    var types = tables::TypeStore.new(null)
     types->append(
         tables::TypeRow{
             name: "money::Price",
@@ -238,7 +242,7 @@ test "declaration misses repair unqualified public names" {
             ..
         },
     )
-    try names.types->claim(null, "shop::money::Price", 0)
+    try types->claim_type("shop::money::Price", 0)
     var diags = diag::DiagnosticList{ .. }
     var reader = Written{ .. }
     let written = WrittenType{ text: "Price", start: 0, at: TypeAt.Param, file: 0 }
@@ -260,7 +264,7 @@ test "declaration misses repair unqualified public names" {
 test "only the standard error interface explains the lack of a catch-all" {
     let src = diag::Source.init("ret.kova", "!Failure")
     for standard in [false, true] {
-        var names = Declared.of(tables::Modules.of([], []))
+        var names = Declared{ .. }
         var store = tables::TypeStore.new(null)
         var row = tables::TypeRow{
             name: "Failure",
@@ -291,7 +295,7 @@ test "only the standard error interface explains the lack of a catch-all" {
 
 test "an optional error repair keeps the value type" {
     let src = diag::Source.init("ret.kova", "u8!?Fault")
-    var names = Declared.of(tables::Modules.of([], []))
+    var names = Declared{ .. }
     var store = tables::TypeStore.new(null)
     let fault: checked::Type = store->append(
         tables::TypeRow{

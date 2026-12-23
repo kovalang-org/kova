@@ -1130,7 +1130,7 @@ fn check_std_functions(
             let line: String = types.implements_line(owner, iface)
             if tag == tables::EQ_TAG || tag == tables::ORD_TAG {
                 let suffix: String
-                if declared.imported(file, "std") {
+                if declared.imported(types, file, "std") {
                     suffix = ""
                 } else {
                     suffix = ", with `import std` at the top of the file"
@@ -1629,7 +1629,7 @@ fn (d: Declared).std_stream(
     if !text.starts_with("std::") || tables::capability_source(text) != null {
         return false
     }
-    let i: ?u32 = try d.lookup(types.installed(), file, text)
+    let i: ?u32 = try d.lookup(types, file, text)
     if i == null {
         return false
     }
@@ -1644,10 +1644,7 @@ fn (d: Declared).names_copy(
     text: String,
     types: tables::TypeStore,
 ) bool!tables::RowError {
-    return (
-        text == "std::Copy"
-        || (text == "Copy" && (try d.lookup(types.installed(), file, text)) == null)
-    )
+    return text == "std::Copy" || (text == "Copy" && (try d.lookup(types, file, text)) == null)
 }
 
 fn (d: Declared).names_drop(
@@ -1655,7 +1652,7 @@ fn (d: Declared).names_drop(
     p: ast::Path,
     types: tables::TypeStore,
 ) bool!tables::RowError {
-    return p.text == "Drop" && (try d.lookup(types.installed(), file, p.text)) == null
+    return p.text == "Drop" && (try d.lookup(types, file, p.text)) == null
 }
 
 fn (d: Declared).send_sync(
@@ -1670,7 +1667,7 @@ fn (d: Declared).send_sync(
     if bare != "Send" && bare != "Sync" {
         return false
     }
-    if bare == p.text && (try d.lookup(types.installed(), file, p.text)) != null {
+    if bare == p.text && (try d.lookup(types, file, p.text)) != null {
         return false
     }
     if bare == "Send" {
@@ -1694,12 +1691,13 @@ fn (d: Declared).send_sync(
 }
 
 fn (d: Declared).require_std(
+    types: tables::TypeStore,
     file: u32,
     src: diag::Source,
     start: u32,
     diags: mut diag::DiagnosticList,
 ) {
-    if !d.imported(file, "std") {
+    if !d.imported(types, file, "std") {
         var edit = List<diag::Piece>.new()
         edit->push(src.import_piece(d.last_import(file), "import std"))
         diags->add_edit(
@@ -1742,7 +1740,7 @@ fn (d: Declared).aliases_interface(
                         return false
                     }
                 }
-                let next: ?u32 = try d.lookup(types.installed(), file, text)
+                let next: ?u32 = try d.lookup(types, file, text)
                 if next == null {
                     return false
                 }
@@ -1800,14 +1798,14 @@ fn check_implements(
         let kind: LineKind
         if (
             (bare == "Send" || bare == "Sync")
-            && (bare != p.text || (try d.lookup(types.installed(), file, p.text)) == null)
+            && (bare != p.text || (try d.lookup(types, file, p.text)) == null)
         ) {
             kind = LineKind.SendSync
         } else if try d.names_copy(file, p.text, types) {
             kind = LineKind.Copy
         } else if p.text == "std::Cleanup" {
             kind = LineKind.Drop
-        } else if p.text == "Cleanup" && (try d.lookup(types.installed(), file, p.text)) == null {
+        } else if p.text == "Cleanup" && (try d.lookup(types, file, p.text)) == null {
             kind = LineKind.BareDrop
         } else if try d.names_drop(file, p, types) {
             kind = LineKind.RustDrop
@@ -1863,7 +1861,7 @@ fn check_implements(
         fix = "remove `implements ${removed}`: `${keyword} ${name} {`"
     }
     let import_std: String
-    if d.imported(file, "std") {
+    if d.imported(types, file, "std") {
         import_std = ""
     } else {
         import_std = ", with `import std` at the top of the file"
@@ -1927,7 +1925,7 @@ fn check_implements(
                     tables::named_twice(mut diags, src, name, p, "implements")
                 } else {
                     row.drops = true
-                    d.require_std(file, src, p.start, mut diags)
+                    d.require_std(types, file, src, p.start, mut diags)
                 }
             }
             LineKind.RustDrop => {
@@ -1960,7 +1958,7 @@ fn check_implements(
                 )
             }
             LineKind.Ok => {
-                if p.text == "Error" && (try d.lookup(types.installed(), file, p.text)) == null {
+                if p.text == "Error" && (try d.lookup(types, file, p.text)) == null {
                     row.is_error = true
                     diags->add(
                         src,
@@ -2084,12 +2082,12 @@ fn (d: mut Declared)->interface_named(
     }
     let known: ?tables::Target = std_target(p.text)
     if p.text == "std::Error" || known != null {
-        d.require_std(file, src, p.start, mut diags)
+        d.require_std(types, file, src, p.start, mut diags)
         return InterfaceName{ target: known, is_error: p.text == "std::Error", .. }
     }
     let bare: String = p.text.trim_prefix("std::")
     if tables::is_builtin_name(bare) {
-        let local: ?u32 = try d.lookup(types.installed(), file, p.text)
+        let local: ?u32 = try d.lookup(types, file, p.text)
         if (
             bare != p.text
             || local == null
@@ -2153,13 +2151,12 @@ fn (d: mut Declared)->interface_named(
         return none
     }
     if p.segments > 1 {
-        var c: Rules = take_signature_reader(mut types, src, file, mut d, mut diags)
+        var c: Rules = take_signature_reader(mut types, src, file, d, mut diags)
         let found: ?checked::Type!tables::BodyError = c->module_type(
             p.start,
             p.text,
             RulesNameDiagnostics.All,
         )
-        c.input->exchange_signature_names(mut d)
         types.* = own c.input.types
         diags.* = own c.diags
         if found.error != null {
@@ -2172,7 +2169,7 @@ fn (d: mut Declared)->interface_named(
             return none
         }
     }
-    let i: ?u32 = try d.lookup(types.installed(), file, p.text)
+    let i: ?u32 = try d.lookup(types, file, p.text)
     if i == null {
         var near = tables::Nearest.of(p.text)
         types->demand_all()
@@ -2195,7 +2192,7 @@ fn (d: mut Declared)->interface_named(
         }
         let suffix: String
         let comma: String
-        if !d.imported(file, "std") {
+        if !d.imported(types, file, "std") {
             suffix = ", with `import std` at the top of the file"
             comma = ","
         } else {
@@ -2243,10 +2240,10 @@ fn (d: mut Declared)->interface_named(
         return none
     }
     if unit != null && info.in_test_file && !tables::is_test_file(src.name) {
-        d.modules.test_only_type(src, p.start, info, unit, mut diags)
+        types.test_only_type(src, p.start, info, unit, mut diags)
     }
-    if !d.modules.sees_type(src, info, types.installed_files()) {
-        d.private_type_error(src, p.start, i, mut types, mut diags)
+    if !types.sees_type(src, info, types.installed_files()) {
+        private_type_error(src, p.start, i, mut types, mut diags)
     }
     let k: u32
     if alias {
@@ -2401,7 +2398,7 @@ fn (c: mut Rules)->check_any_thread(
                 )
                 fix = "if the C library allows one `${name}` on different threads, one at a time, say so on its line: `${line}`; if it doesn't, `${name}` can't implement `${target}`: keep ${diag::an(name)} in one task, and send it work on a `std::Channel`"
             } else {
-                fix = c.input.types.transport_fix(b, src, c.input.packages)
+                fix = c.input.types.transport_fix(b, src)
             }
             let origin: tables::SourceRef = (try c->info_at(iface)).src
             let full: String = (try c->info_at(iface)).name.clone()
@@ -2475,7 +2472,7 @@ fn (c: mut Rules)->check_any_thread(
                     site,
                     "any-thread-field",
                     "`${name}` names `std::AnyThread`, which speaks for its own raw pointers and `c::` types only, and `${name}.${f.name}` is ${diag::an(field)}: ${why}",
-                    c.input.types.transport_fix(b, src, c.input.packages),
+                    c.input.types.transport_fix(b, src),
                 )
             }
         }

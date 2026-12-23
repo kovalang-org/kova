@@ -112,33 +112,33 @@ pub fn same_module(a: diag::Source, b: diag::Source) bool {
 
 // A type row keeps its declaration unit even when the reader has only its
 // own file scope. Keep the file names together, not a source copy per row.
-pub struct UnitOrigin {
-    pub module: ?u32,
-    pub start: usize,
-    pub end: usize,
+struct UnitOrigin {
+    module: ?u32,
+    start: usize,
+    end: usize,
 }
 
 pub struct Modules {
-    pub origins: List<UnitOrigin> = List<UnitOrigin>.new(),
-    pub file_names: String = "",
+    origins: List<UnitOrigin> = List<UnitOrigin>.new(),
+    file_names: String = "",
     // The path an `import` writes, as `std::testing`.
-    pub paths: List<String> = List<String>.new(),
+    paths: List<String> = List<String>.new(),
     // What each module's names are known by in the table, before `::`: its path, but
     // empty for the package's root module.
-    pub prefixes: List<String> = List<String>.new(),
+    prefixes: List<String> = List<String>.new(),
     // The package row of each module: null in std and with no manifest.
-    pub packages: List<?u32> = List<?u32>.new(),
+    packages: List<?u32> = List<?u32>.new(),
     // The first module of the package being built; its dependencies' follow.
-    pub user: u32 = 0,
-    pub by_path: Map<String, u32> = Map<String, u32>.new(),
-    pub by_names: Map<String, u32> = Map<String, u32>.new(),
+    user: u32 = 0,
+    by_path: Map<String, u32> = Map<String, u32>.new(),
+    by_names: Map<String, u32> = Map<String, u32>.new(),
     // The declarations that failed to parse, each by its key (`key_of`).
-    pub erred: Set<String> = Set<String>.new(),
+    erred: Set<String> = Set<String>.new(),
 }
 
 pub const ROOT_MODULE: u32 = 0
 
-pub fn (m: mut Modules)->append(path: String, prefix: String, owner: ?u32) {
+fn (m: mut Modules)->append(path: String, prefix: String, owner: ?u32) {
     m.paths->push(path.clone())
     m.prefixes->push(prefix.clone())
     m.packages->push(owner)
@@ -193,7 +193,11 @@ pub fn Modules.of(std_modules: []String, units: []Unit) Modules {
         let start: usize = m.file_names.len()
         m.file_names->append(u.src.name)
         m.origins->push(
-            UnitOrigin{ module: m.of_file(u.src), start: start, end: m.file_names.len() },
+            UnitOrigin{
+                module: m.at(u.src.module, u.src.in_std),
+                start: start,
+                end: m.file_names.len(),
+            },
         )
         for name in u.file.erred {
             m.erred->add(key_of(u.src.prefix(), name.text(u.src)))
@@ -202,9 +206,9 @@ pub fn Modules.of(std_modules: []String, units: []Unit) Modules {
     return m
 }
 
-// Whether module `m`'s declaration `name` failed to parse.
-pub fn (m: Modules).erred_in(k: u32, name: String) bool {
-    return m.erred.contains(key_of(m.prefixes[usize(k)], name))
+// Whether the declaration `name` of the module known by `prefix` failed to parse.
+pub fn (s: TypeStore).declaration_erred(prefix: String, name: String) bool {
+    return s.modules.erred.contains(key_of(prefix, name))
 }
 
 // The module whose path is `p`, else the first whose path ends in `p`'s names.
@@ -220,34 +224,38 @@ pub fn (m: Modules).path(i: u32) String in m {
     return m.paths[usize(i)]
 }
 
-// The name a call writes before `::`, as `testing`.
-pub fn (m: Modules).last(i: u32) String in m {
-    return last_name(m.paths[usize(i)])
+pub fn (s: TypeStore).find_module(p: String) ?u32 {
+    return s.modules.find(p)
 }
 
 // Whether module `i` is one only std's own source imports.
-pub fn (m: Modules).std_only(i: u32) bool {
-    return std_only_of(m.paths[usize(i)]) != null
+pub fn (s: TypeStore).std_only_module(i: u32) bool {
+    return std_only_of(s.modules.paths[usize(i)]) != null
 }
 
 // Whether a file outside std may import module `i`: not a std-only module, nor a
 // dependency's module that it doesn't make public, nor a program's.
-pub fn (m: Modules).importable(i: u32, rows: package::Packages) bool {
-    let path: String = m.paths[usize(i)]
-    if path.starts_with("cmd/") || m.std_only(i) {
+pub fn (s: TypeStore).importable(i: u32) bool {
+    let path: String = s.modules.paths[usize(i)]
+    if path.starts_with("cmd/") || s.std_only_module(i) {
         return false
     }
-    let pkg: ?package::Package = rows.get(m.packages[usize(i)])
+    let pkg: ?package::Package = s.packages.get(s.modules.packages[usize(i)])
     return pkg == null || !pkg.dep || pkg.exports(path)
 }
 
 // The module of `src`, null for the one module of a directory with no manifest.
-pub fn (m: Modules).of_file(src: diag::Source) ?u32 {
-    return m.of_module(src.module, src.in_std)
+pub fn (s: TypeStore).source_module(src: diag::Source) ?u32 {
+    return s.modules.at(src.module, src.in_std)
+}
+
+// The module `path` of `std` or of the package.
+pub fn (s: TypeStore).module_at(path: String, in_std: bool) ?u32 {
+    return s.modules.at(path, in_std)
 }
 
 // The module of a file of module `path`, of `std` or of the package.
-pub fn (m: Modules).of_module(path: String, in_std: bool) ?u32 {
+fn (m: Modules).at(path: String, in_std: bool) ?u32 {
     var from: usize = usize(m.user)
     var to: usize = m.paths.len()
     if in_std {
@@ -263,9 +271,9 @@ pub fn (m: Modules).of_module(path: String, in_std: bool) ?u32 {
 }
 
 // Whether another module a file may import has module `i`'s last name.
-fn (m: Modules).shares_last(i: u32, rows: package::Packages) bool {
-    for j, p in m.paths {
-        if u32(j) != i && m.importable(u32(j), rows) && last_name(p) == m.last(i) {
+fn (s: TypeStore).shares_last(i: u32) bool {
+    for j, p in s.modules.paths {
+        if u32(j) != i && s.importable(u32(j)) && last_name(p) == s.module_last(i) {
             return true
         }
     }
@@ -275,11 +283,11 @@ fn (m: Modules).shares_last(i: u32, rows: package::Packages) bool {
 // The fix of an import of `p`, which names no module: the modules a file may import whose
 // paths end in the most of `p`'s names, its last at least, each as an import with the
 // `alias` written. Null where no module's last name is `p`'s.
-pub fn (m: Modules).import_fix(p: String, alias: ?String, rows: package::Packages) ?String {
+pub fn (s: TypeStore).import_fix(p: String, alias: ?String) ?String {
     var best: usize = 1
     var found = List<String>.new()
-    for i, x in m.paths {
-        if !m.importable(u32(i), rows) {
+    for i, x in s.modules.paths {
+        if !s.importable(u32(i)) {
             continue
         }
         let n: usize = shared_names(x, p)
@@ -314,18 +322,14 @@ pub fn (m: Modules).import_fix(p: String, alias: ?String, rows: package::Package
 
 // The modules a file may import nearest `name` by spelling, by their last names, among
 // those that start with its first letter.
-pub fn (m: Modules).near(name: String, rows: package::Packages) ?String {
+pub fn (s: TypeStore).near_modules(name: String) ?String {
     var found = Nearest.of(last_name(name))
     if found.name.len() == 0 {
         return null
     }
-    for i, p in m.paths {
+    for i, p in s.modules.paths {
         let n: String = last_name(p)
-        if (
-            n.len() > 0
-            && lower_byte(n[0]) == lower_byte(found.name[0])
-            && m.importable(u32(i), rows)
-        ) {
+        if n.len() > 0 && lower_byte(n[0]) == lower_byte(found.name[0]) && s.importable(u32(i)) {
             found->add(n, p)
         }
     }
