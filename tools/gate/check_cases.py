@@ -128,9 +128,11 @@ def check_snapshot(job, want, build_only):
         argv = [job.kova, 'check', *([] if job.dev else ['--release']), job.target]
         # A read of the checker's tables that nobody notes (src/cells) stops the compiler, and so does one of a type that
         # no recorded answer tells of (src/checker/untold_types.kova). The bodies are checked last to first, and each
-        # must say what it says when they are checked first to last.
+        # must say what it says when they are checked first to last. They are also left unread until then, as those of a
+        # file that an earlier check saw, and what is said must not depend on that either.
         code, out, err = job.command(argv, job.cwd, job.env | {
-            'KOVA_INTERNAL_RECORD_READS': '1', 'KOVA_INTERNAL_RECORD_TYPES': '1', 'KOVA_INTERNAL_CHECK_BACKWARDS': '1'})
+            'KOVA_INTERNAL_RECORD_READS': '1', 'KOVA_INTERNAL_RECORD_TYPES': '1', 'KOVA_INTERNAL_CHECK_BACKWARDS': '1',
+            'KOVA_INTERNAL_UNREAD_BODIES': '1'})
         forwards = job.command(argv, job.cwd, job.env) if b'[' in out else (code, out, err)
     if inputs(job.cwd) != before or (job.dev and re.search(rb'^(?:formatted|typed)  ', out, re.M)):
         problem = 'check rewrote its input'
