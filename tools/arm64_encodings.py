@@ -8,7 +8,6 @@ only the words in the Kova expect_word calls.
 
 import argparse
 from pathlib import Path
-import platform
 import re
 import struct
 import subprocess
@@ -45,10 +44,8 @@ def assemble(rows):
     with tempfile.TemporaryDirectory() as tmp:
         src, obj = Path(tmp) / 't.s', Path(tmp) / 't.o'
         src.write_text('.text\n' + ''.join(text + '\n' for text in rows))
-        # Pin the LLVM major by toolchain, never fall back to a different assembler.
-        ubuntu = sys.platform == 'linux' and platform.freedesktop_os_release()['ID'] == 'ubuntu'
-        clang = 'clang-18' if ubuntu else 'clang-21'
-        subprocess.run([clang, '-target', 'aarch64-linux', '-fintegrated-as', '-c', src, '-o', obj], check=True)
+        # An instruction has one encoding, so any Clang will do.
+        subprocess.run(['clang', '-target', 'aarch64-linux', '-fintegrated-as', '-c', src, '-o', obj], check=True)
         code = text_section(obj.read_bytes())
     if len(code) != 4 * len(rows):
         sys.exit(f'arm64_encodings: {len(rows)} rows assembled to {len(code)} bytes, not one word each')
