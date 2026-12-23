@@ -2,8 +2,8 @@ import std::testing
 import kova_compiler::cells
 import kova_compiler::checked
 
-// A struct of what `fields` are, each held by its address.
-fn (s: mut TypeStore)->holding(name: String, fields: []checked::Type, drops: bool) {
+// Fields of what `fields` are, each held by its address.
+fn held_parts(fields: []checked::Type) RowParts {
     var all = List<Field>.new()
     for t in fields {
         all->push(
@@ -16,13 +16,17 @@ fn (s: mut TypeStore)->holding(name: String, fields: []checked::Type, drops: boo
             },
         )
     }
+    return RowParts.of(own all, null)
+}
+
+fn (s: mut TypeStore)->holding(name: String, fields: []checked::Type, drops: bool) {
     let row: u32 = s.len()
     s->append(
         TypeRow{
             name: name.clone(),
             src: FILE,
             name_start: cells::Place.of(row * 10 + 1),
-            parts: RowParts.of(own all, null),
+            parts: held_parts(fields),
             generic: row,
             drops: drops,
             ..
@@ -71,4 +75,60 @@ test "a type's nature is the same whichever type is asked about first" {
             testing::expect(s.nature(j, false, 8, mut down).bits == alone[usize(j)])
         }
     }
+}
+
+// A type with a parameter that holds one of it and a type that has `field`, by the address of each.
+fn with_parameter(field: checked::Type, drops: bool) TypeStore {
+    var s = TypeStore.new(null)
+    let at: fn(u32) checked::Type = checked::Type.of_named
+    s->append(TypeRow{ name: "T", src: FILE, param: true, open: true, .. })
+    s->holding("Held", [field], drops)
+    s->append(
+        TypeRow{
+            name: "Crate",
+            src: FILE,
+            parts: held_parts([at(0), at(1)]),
+            generic: 2,
+            open: true,
+            ..
+        },
+    )
+    s->holding("Outer", [at(1)], false)
+    s.ready = true
+    return s
+}
+
+test "of a type with a parameter it says that it can't tell" {
+    let s: TypeStore = with_parameter(checked::BOOL, false)
+    var fresh = Natures.new(s)
+    for row in 1..<4 {
+        let bits: u32 = s.nature(u32(row), false, 8, mut fresh).bits
+        testing::expect(((bits >> NATURE_SIZE) == SIZE_UNKNOWN) == (row == 2))
+    }
+}
+
+test "a type that holds a guard says so" {
+    for drops in [false, true] {
+        let s: TypeStore = with_parameter(checked::BOOL, drops)
+        var fresh = Natures.new(s)
+        for i in 1..<4 {
+            let bits: u32 = s.nature(u32(i), false, 8, mut fresh).bits
+            testing::expect(((bits & NATURE_GUARD) != 0) == drops)
+        }
+    }
+}
+
+test "a clock in what a type holds shows" {
+    var natures = List<Nature>.new()
+    for name in ["std::Duration", "std::Instant"] {
+        var s = TypeStore.new(null)
+        s->append(TypeRow{ name: name.clone(), src: SourceRef.Std{ index: 0 }, generic: 0, .. })
+        s->holding("Held", [checked::Type.of_named(0)], false)
+        s->holding("Outer", [checked::Type.of_named(1)], false)
+        s.ready = true
+        var fresh = Natures.new(s)
+        natures->push(s.nature(2, false, 8, mut fresh))
+    }
+    testing::expect(natures[0].bits == natures[1].bits)
+    testing::expect(natures[0].interfaces != natures[1].interfaces)
 }

@@ -16,7 +16,8 @@ KINDS = ['function', 'struct', 'enum', 'interface', 'alias', 'constant', 'test',
 FLAGS = {3: 'public', 4: 'export', 5: 'on-value', 6: 'operator', 7: 'stays', 8: 'marked', 9: 'calls-c', 10: 'said',
          11: 'main'}
 NATURE = ['moves', 'body-moves', 'cleanup', 'items-cleanup', 'no-clone', 'thread-bound', 'address', 'pointer',
-          'data-pointer', 'public-field', 'value-function', 'exported-numbers', 'lock', 'channel', 'enum', 'handle', 'data-handle']
+          'data-pointer', 'public-field', 'value-function', 'exported-numbers', 'lock', 'channel', 'enum', 'handle', 'data-handle',
+          *['depth'] * 5, 'guard', 'bare-guard']
 NONE = 0xffffffff
 
 
@@ -67,8 +68,8 @@ def dump(p):
                 t, n = typed[k]
                 held = [(h >> 1, 'in' if h & 1 else 'by') for h in flat['holds'][t[4]:n[4]]]
                 size = t[1] >> 24
-                yield (f'      nature [{bits(t[1], NATURE)}] depth {t[1] >> 17 & 31} size {size} interfaces {t[2]:08x} '
-                       f'methods {flat["methods"][t[3]:n[3]]} holds {" ".join(f"{r}:{how}" for r, how in held)}').rstrip()
+                yield (f'      nature [{bits(t[1] & ~(31 << 17), NATURE)}] depth {t[1] >> 17 & 31} size {size} '
+                       f'interfaces {t[2]:08x} methods {flat["methods"][t[3]:n[3]]} holds {" ".join(f"{r}:{how}" for r, how in held)}').rstrip()
                 for m in members[t[5]:n[5]]:
                     yield f'      member {m[0]:08x} {m[1]:016x}'
     for key, row in rows('QI', p['names']):

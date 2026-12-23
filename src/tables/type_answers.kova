@@ -562,6 +562,72 @@ fn (m: mut Met)->clear_turn() {
     }
 }
 
+// Whether a value does nothing but clean up, so that a block has to hold it.
+pub enum Guard {
+    No,
+    // To who doesn't see its fields.
+    Unseen,
+    // To its own module too: it has no fields.
+    Bare,
+}
+
+pub fn (types: TypeStore).guard_of(i: u32) Guard {
+    if !types.holds(i) {
+        return Guard.No
+    }
+    let row: TypeRow = types.row(i)
+    if !row.drops || row.param || row.is_enum() || (row.std_ifaces & ~ANY_THREAD) != 0 {
+        return Guard.No
+    }
+    let decl: u32 = row.decl(i)
+    if !types.holds(decl) || types.value_function(decl) != null {
+        return Guard.No
+    }
+    let fields: []Field = types.fields(i)
+    if fields.len() == 0 {
+        return Guard.Bare
+    }
+    let name: String = types.row(decl).name
+    if name == "std::Mutex" || name == "std::ReadWriteMutex" {
+        return Guard.No
+    }
+    for f in fields {
+        if f.public {
+            return Guard.No
+        }
+    }
+    return Guard.Unseen
+}
+
+// The guards in a value of `t`. A slice only views its items, and a result is tested first.
+pub fn (types: TypeStore).guards_in(t: checked::Type, seen: mut Met) List<u32> {
+    var out = List<u32>.new()
+    var pending = List<checked::Type>.from([t])
+    for let next = pending->pop() {
+        let base: checked::Type = next.base()
+        let id: ?u32 = base.named_index()
+        if base.is_union() || id == null || seen.contains(id) || !types.holds(id) {
+            continue
+        }
+        seen->add(id)
+        match types.guard_of(id) {
+            Guard.No => {}
+            _ => out->push(id)
+        }
+        let row: TypeRow = types.row(id)
+        if !types.holds(row.decl(id)) || types.row(row.decl(id)).name == SLICE_DECL {
+            continue
+        }
+        pending->append(row.args[0..])
+        for k in 0..<types.lists(id) {
+            for f in types.list(id, k) {
+                pending->push(f.type)
+            }
+        }
+    }
+    return out
+}
+
 pub fn (types: TypeStore).runs_cleanup(t: checked::Type, items: bool) ?bool {
     var seen = Met.new()
     return types.cleanup_within(t, items, mut seen)

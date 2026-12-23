@@ -1,9 +1,7 @@
-import c
 import std
 import kova_compiler::ast
 import kova_compiler::checked
 import kova_compiler::diag
-import kova_compiler::host
 import kova_compiler::package
 import kova_compiler::tables
 import kova_compiler::target
@@ -240,107 +238,9 @@ fn (c: mut Rules)->not_const_type(
     return true
 }
 
-fn (clock: RulesConstClock).clock_name() String {
-    match clock {
-        RulesConstClock.Instant => return "std::Instant"
-        RulesConstClock.Timestamp => return "std::Timestamp"
-    }
-}
-
-struct RulesClockWalk {
-    visited: Set<u32> = Set<u32>.new(),
-    path: List<u32> = List<u32>.new(),
-    answer: ?RulesConstClock = null,
-    failure: ?tables::BodyError = null,
-}
-
-fn (_: own RulesClockWalk).finish_clock_walk() {}
-
-export fn rules_clock_continue(c: mut Rules, t: checked::Type, walk: mut RulesClockWalk) {
-    let result: ?RulesConstClock!tables::BodyError = c->clock_within_inner(t, mut walk)
-    if result.error != null {
-        walk.failure = result.error
-    } else {
-        walk.answer = result
-    }
-}
-
-#c(blocks)
-fn (c: mut Rules)->clock_within(
-    t: checked::Type,
-    walk: mut RulesClockWalk,
-) ?RulesConstClock!tables::BodyError {
-    if host::stack_low() {
-        let err: i32 = c::kova_host_fresh_stack(rules_clock_continue, mut c, t, mut walk)
-        if err != 0 {
-            panic("could not start a thread for a deeply nested check: ${err}")
-        }
-        if walk.failure != null {
-            return walk.failure
-        }
-        return walk.answer
-    }
-    return try c->clock_within_inner(t, mut walk)
-}
-
-fn (c: mut Rules)->clock_within_inner(
-    t: checked::Type,
-    walk: mut RulesClockWalk,
-) ?RulesConstClock!tables::BodyError {
-    let b: checked::Type = t.base()
-    if b.is_union() {
-        let value: ?RulesConstClock = try c->clock_within(b.union_value(), mut walk)
-        if value != null {
-            return value
-        }
-        return try c->clock_within(b.union_error(), mut walk)
-    }
-    let i: ?u32 = b.named_index()
-    if i == null {
-        return null
-    }
-    let info: tables::TypeRow = try c->stored_type_at(i)
-    let clock: ?RulesConstClock = c.const_clock_of(info)
-    if clock != null || type_visited(mut walk.visited, walk.path, i) {
-        return clock
-    }
-    let array: ?RulesTypesArrayOf = try c->array_of(b)
-    if array != null {
-        walk.path->push(i)
-        let result: ?RulesConstClock!tables::BodyError = c->clock_within(array.item, mut walk)
-        walk.path->pop()
-        if result.error != null {
-            return result.error
-        }
-        return result
-    }
-    if !try c->aggregate_const_type(b) || c.std_time(c.input.types.row(i), "std::Duration") {
-        return null
-    }
-    for k in 0..<c.input.types.lists(i) {
-        for j in 0..<c.input.types.list(i, k).len() {
-            let child: checked::Type = c.input.types.list(i, k)[j].type
-            walk.path->push(i)
-            let result: ?RulesConstClock!tables::BodyError = c->clock_within(child, mut walk)
-            walk.path->pop()
-            if result.error != null {
-                return result.error
-            }
-            if result != null {
-                return result
-            }
-        }
-    }
-    return null
-}
-
 fn (c: mut Rules)->clock_in_const(at: u32, d: ast::Const, t: checked::Type) bool!tables::BodyError {
-    var walk = RulesClockWalk{ .. }
-    let clock: ?RulesConstClock!tables::BodyError = c->clock_within(t, mut walk)
-    (own walk).finish_clock_walk()
-    if clock.error != null {
-        return clock.error
-    }
+    var seen = tables::Met.new()
+    let clock: ?String = c.input.types.clock_in(t, mut seen)
     if clock == null {
         return false
     }
@@ -352,7 +252,7 @@ fn (c: mut Rules)->clock_in_const(at: u32, d: ast::Const, t: checked::Type) bool
         c.src,
         at,
         "constant-type",
-        "a constant can't hold `${written}`: it contains `${clock.clock_name()}`, a clock value with no literal",
+        "a constant can't hold `${written}`: it contains `${clock}`, a clock value with no literal",
         own fix,
     )
     return true

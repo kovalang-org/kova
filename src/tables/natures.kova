@@ -36,13 +36,19 @@ const NATURE_DATA_HANDLE: u32 = 1 << 16
 // How deep the types lie that a view of it copies, and one more; 0 if a view of it has its address.
 const NATURE_DEPTH: u32 = 17
 
-// Its size: 0 for no bytes, else one more than the power of two at or above it.
+// It is or holds what a block must hold, to who doesn't see its fields; the second to everyone.
+const NATURE_GUARD: u32 = 1 << 22
+const NATURE_BARE_GUARD: u32 = 1 << 23
+
+// Its size: 0 for no bytes, else one more than the power of two at or above it. Unknown of an
+// interface, and of a type with parameters: a parameter may be anything, so the bits of such a type
+// are set by that alone and don't show what else it holds. A change of its declaration may be any.
 const NATURE_SIZE: u32 = 24
 const SIZE_UNKNOWN: u32 = 255
 
 pub struct Nature {
     pub bits: u32,
-    // Of the interfaces it implements, whoever says so, or extends.
+    // Of the interfaces it implements, whoever says so, or extends, and of whether it holds a clock.
     pub interfaces: u32,
 }
 
@@ -87,10 +93,12 @@ const IN_THREAD_BOUND: usize = 2
 const IN_ADDRESS: usize = 3
 const NOT_CLONED: usize = 4
 const IN_SHARED: usize = 5
+const IN_GUARDS: usize = 6
+const IN_CLOCK: usize = 7
 
 pub fn Natures.new(s: TypeStore) Natures {
     var met = List<Met>.new()
-    for _ in 0..=IN_SHARED {
+    for _ in 0..=IN_CLOCK {
         met->push(Met{ turns: List<u32>.filled(usize(s.len()), 0), .. })
     }
     return Natures{ met: own met, .. }
@@ -127,6 +135,7 @@ fn (s: TypeStore).is_within(i: u32, question: usize, n: mut Natures) bool {
         IN_ITEMS_CLEANUP => found = s.cleanup_within(t, true, mut met) ?? true
         IN_THREAD_BOUND => found = s.thread_bound_within(t, mut met) != null
         IN_ADDRESS => found = s.holds_address(t, mut met)
+        IN_CLOCK => found = s.clock_in(t, mut met) != null
         NOT_CLONED => found = s.cloned_within(t, mut met) != Has.Yes
         _ => panic("no such question")
     }
@@ -194,6 +203,7 @@ pub fn (s: TypeStore).nature(i: u32, body_moves: bool, size: u64, n: mut Natures
         bits |= NATURE_EXPORTED_NUMBERS
     }
     bits |= s.shared_within(i, mut n.met[IN_SHARED])
+    bits |= s.guard_bits(t, mut n.met[IN_GUARDS])
     // The question takes how deep it is asked already, and says no beyond its limit.
     if s.view_copies(t, 0) {
         var depth: u32 = 0
@@ -203,12 +213,32 @@ pub fn (s: TypeStore).nature(i: u32, body_moves: bool, size: u64, n: mut Natures
         bits |= (depth + 1) << NATURE_DEPTH
     }
     let class: u32
-    if s.holds(i) && r.iface == null {
+    if s.holds(i) && r.iface == null && !r.open {
         class = size_class(size)
     } else {
         class = SIZE_UNKNOWN
     }
-    return Nature{ bits: bits | (class << NATURE_SIZE), interfaces: s.interfaces_hash(r) }
+    var interfaces: u32 = s.interfaces_hash(r)
+    if s.is_within(i, IN_CLOCK, mut n) {
+        interfaces = ~interfaces
+    }
+    return Nature{ bits: bits | (class << NATURE_SIZE), interfaces: interfaces }
+}
+
+fn (s: TypeStore).guard_bits(t: checked::Type, met: mut Met) u32 {
+    met->next_turn()
+    var bits: u32 = 0
+    for i in s.guards_in(t, mut met) {
+        match s.guard_of(i) {
+            Guard.No => {}
+            Guard.Unseen => bits |= NATURE_GUARD
+            Guard.Bare => bits |= NATURE_BARE_GUARD
+        }
+    }
+    if bits == 0 {
+        met->clear_turn()
+    }
+    return bits
 }
 
 // In any order: a declaration's line may name them in another.
