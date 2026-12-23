@@ -2,6 +2,7 @@
 //! name or one module; only a pass over the package's imports reads them all.
 
 import kova_compiler::ast
+import kova_compiler::cells
 
 // What a body check knows of its file's imports. It doesn't change once the
 // imports are checked.
@@ -9,6 +10,13 @@ pub struct FileScope {
     // The diagnostic source slot of this scope, not the use being checked.
     pub source_index: ?usize = null,
     pub is_test_file: bool,
+    // One question for the whole file: a new import moves each of its bodies anyway.
+    imports: cells::Part<FileImports>,
+    asks: cells::Asks,
+}
+
+// What a file imports.
+struct FileImports {
     // Dotted type repairs, in parser order, for the written-type reader.
     dotted_repairs: List<ast::Qualified> = List<ast::Qualified>.new(),
     // Names bound by imports that were rejected. Their calls are not reported again.
@@ -32,96 +40,116 @@ pub struct FileScope {
     last_import: ?u32 = null,
 }
 
+fn FileScope.of(source: ?usize, in_test: bool, imports: own FileImports) FileScope {
+    return FileScope{
+        source_index: source,
+        is_test_file: in_test,
+        imports: cells::Part<FileImports>.of(own imports),
+        asks: cells::Question.Scope.asked(),
+    }
+}
+
+fn (f: FileScope).number() u32 {
+    return u32(f.source_index ?? usize(u32.MAX))
+}
+
+fn (f: FileScope).own_imports() FileImports in f {
+    return f.imports.get(f.asks, f.number())
+}
+
+fn (f: mut FileScope)->change_imports() mut FileImports in f {
+    let of: u32 = f.number()
+    return f.imports->change(f.asks, of)
+}
+
 // Record each binding once. Written imports arrive in source order, and
 // generated bindings use a fresh spelling so they cannot hide an earlier one.
 pub fn (f: mut FileScope)->bind_module(m: u32, at: u32, name: String) {
-    f.imports[usize(m)] = at
-    f.binds[usize(m)] = name.clone()
-    if f.bound_modules != null {
-        f.bound_modules->push(m)
+    let known: mut FileImports = mut f->change_imports()
+    known.imports[usize(m)] = at
+    known.binds[usize(m)] = name.clone()
+    if known.bound_modules != null {
+        known.bound_modules->push(m)
     }
 }
 
 pub fn (f: FileScope).imported(m: u32) bool {
-    return f.imports[usize(m)] != null
+    return f.own_imports().imports[usize(m)] != null
 }
 
 // A file that imports nothing.
 pub fn FileScope.bare(in_test: bool) FileScope {
-    return FileScope{ is_test_file: in_test, .. }
+    return FileScope.of(null, in_test, FileImports{ .. })
 }
 
 // A file whose imports are not read yet: `modules` modules, none imported.
 pub fn FileScope.new(source: ?usize, in_test: bool, exported: bool, modules: usize) FileScope {
-    var f = FileScope{
-        source_index: source,
-        is_test_file: in_test,
-        bound_modules: List<u32>.new(),
-        exported_module: exported,
-        ..
-    }
+    var f = FileImports{ bound_modules: List<u32>.new(), exported_module: exported, .. }
     for _ in 0..<modules {
         f.imports->push(null)
         f.binds->push(null)
     }
-    return f
+    return FileScope.of(source, in_test, own f)
 }
 
 pub fn (f: mut FileScope)->bind_header(number: ?u32, at: u32) {
-    f.c = number
-    f.c_import = at
+    let known: mut FileImports = mut f->change_imports()
+    known.c = number
+    known.c_import = at
 }
 
 pub fn (f: mut FileScope)->reject_import(name: String, handles_uses: bool) {
-    f.bad_imports->push(RejectedImport{ name: name.clone(), handles_uses: handles_uses })
+    f->change_imports().bad_imports->push(
+        RejectedImport{ name: name.clone(), handles_uses: handles_uses },
+    )
 }
 
 pub fn (f: mut FileScope)->repair_dotted(q: own ast::Qualified) {
-    f.dotted_repairs->push(own q)
+    f->change_imports().dotted_repairs->push(own q)
 }
 
 pub fn (f: mut FileScope)->mark_lone_alias(at: u32) {
-    f.lone_aliases->push(at)
+    f->change_imports().lone_aliases->push(at)
 }
 
 pub fn (f: mut FileScope)->end_imports(last: u32) {
-    f.last_import = last
+    f->change_imports().last_import = last
 }
 
 pub fn (f: FileScope).rejected_imports() usize {
-    return f.bad_imports.len()
+    return f.own_imports().bad_imports.len()
 }
 
 pub fn (f: FileScope).aliases_alone() []u32 in f {
-    return f.lone_aliases[0..]
+    return f.own_imports().lone_aliases[0..]
 }
 
 // Where the file imports module `m`, null where it doesn't.
 pub fn (f: FileScope).import_at(m: u32) ?u32 {
-    return f.imports[usize(m)]
+    return f.own_imports().imports[usize(m)]
 }
 
 // The name of each module the file imports, by the module's index.
 pub fn (f: FileScope).bindings() []?String in f {
-    return f.binds[0..]
+    return f.own_imports().binds[0..]
 }
 
 pub fn (f: FileScope).has_binding(name: String) bool {
-    return f.binds.contains(name)
+    return f.own_imports().binds.contains(name)
 }
 
 pub fn (f: FileScope).header_number() ?u32 {
-    return f.c
+    return f.own_imports().c
 }
 
 pub fn (f: FileScope).header_import() ?u32 {
-    return f.c_import
+    return f.own_imports().c_import
 }
 
 pub fn (f: FileScope).last_import_at() ?u32 {
-    return f.last_import
+    return f.own_imports().last_import
 }
 
 pub fn (f: FileScope).in_exported_module() bool {
-    return f.exported_module
+    return f.own_imports().exported_module
 }
