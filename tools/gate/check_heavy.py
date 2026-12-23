@@ -12,7 +12,9 @@ import time
 
 
 HEAVY = Path(__file__).resolve().parents[1] / 'heavy.sh'
-WAIT = 'for ((i=0; i<500; ++i)); do [[ -e "$1" ]] && break; sleep .02; done; [[ -e "$1" ]]\n'
+# Seconds until a state that doesn't come is a failure: every process here shares one CPU, with the machine's other work.
+PATIENCE = 60
+WAIT = f'for ((i=0; i<{PATIENCE * 50}; ++i)); do [[ -e "$1" ]] && break; sleep .02; done; [[ -e "$1" ]]\n'
 MARK = 'echo "$1" >> order'
 HANG = 'sleep 30 & printf "%s %s\\n" "$$" "$!" > child; wait'
 
@@ -52,7 +54,7 @@ def private_tools(root):
 
 
 def eventually(condition):
-    deadline = time.monotonic() + 10
+    deadline = time.monotonic() + PATIENCE
     while not condition():
         assert time.monotonic() < deadline, 'timed out waiting for gate state'
         time.sleep(.02)
@@ -61,7 +63,7 @@ def eventually(condition):
 def stop(proc):
     if proc.poll() is None:
         proc.kill()
-    proc.wait(timeout=10)
+    proc.wait(timeout=PATIENCE)
 
 
 def check(root, children):
@@ -86,7 +88,7 @@ def check(root, children):
         return proc
 
     def status():
-        return sp.check_output([HEAVY, 'status'], cwd=root, env=env, timeout=10, text=True).splitlines()
+        return sp.check_output([HEAVY, 'status'], cwd=root, env=env, timeout=PATIENCE, text=True).splitlines()
 
     def see(state, kind, proc):
         eventually(lambda: f'{state} {kind} pid={proc.pid}' in status())
@@ -99,15 +101,15 @@ def check(root, children):
     check_slice = f'''[[ $(awk '/Cpus_allowed_list/ {{print $2}}' /proc/self/status) == {cpu} ]]
                      [[ $(nice) -ge 15 ]]'''
     sp.run(['bash', '-lc', 'export PATH=$1; shift; exec "$@"', 'login', env['PATH'], HEAVY,
-            'test', '--', 'bash', '-ec', check_slice], cwd=root, env=env, timeout=10, check=True)
+            'test', '--', 'bash', '-ec', check_slice], cwd=root, env=env, timeout=PATIENCE, check=True)
     assert not status()
 
     # A test nested under a build must not hide the build from a plain quiet request.
     nested = start('build', 'exec "$1" test -- "$1" measure-quiet -- true', HEAVY)
-    assert nested.wait(timeout=10) == 1
+    assert nested.wait(timeout=PATIENCE) == 1
     assert not status()
     nested = start('test', 'exec "$1" measure-quiet -- true', HEAVY)
-    assert nested.wait(timeout=10) == 0
+    assert nested.wait(timeout=PATIENCE) == 0
     assert not status()
 
     # Use real tickets and deterministic /proc readings without a live override.
@@ -133,17 +135,17 @@ def check(root, children):
     readings()
     if previous != HEAVY and '|receipts|' in Path(previous).read_text():
         # Even with headroom and no build, a legacy pool leaves just one slot.
-        legacy = start('receipts', 'exec sleep 30', gate=previous)
+        legacy = start('receipts', 'exec sleep 120', gate=previous)
         see('holding', 'candidate', legacy)
-        single = start('candidate', 'exec sleep 30', gate=probe_gate)
+        single = start('candidate', 'exec sleep 120', gate=probe_gate)
         see('holding', 'candidate', single)
         blocked = start('candidate', 'true', gate=probe_gate)
         see('waiting', 'candidate', blocked)
         stop(legacy)
-        assert blocked.wait(timeout=10) == 0
+        assert blocked.wait(timeout=PATIENCE) == 0
         stop(single)
         eventually(lambda: not status())
-    base = [start('candidate', 'exec sleep 30', gate=previous) for _ in range(5)]
+    base = [start('candidate', 'exec sleep 120', gate=previous) for _ in range(5)]
     for proc in base:
         see('holding', 'candidate', proc)
     for pressure in (dict(gib=14), dict(used=10), dict(load='12.00'), dict(stalls='5.00')):
@@ -152,14 +154,14 @@ def check(root, children):
         see('waiting', 'candidate', blocked)
         stop(blocked)
     readings(gib=16)
-    extra = start('candidate', 'exec sleep 30', gate=probe_gate)
+    extra = start('candidate', 'exec sleep 120', gate=probe_gate)
     see('holding', 'candidate', extra)
     # The next caller must budget for the sixth even before its RSS grows.
-    seventh = start('candidate', 'exec sleep 30', gate=probe_gate)
+    seventh = start('candidate', 'exec sleep 120', gate=probe_gate)
     see('waiting', 'candidate', seventh)
     readings()
     see('holding', 'candidate', seventh)
-    burst = [extra, seventh] + [start('candidate', 'exec sleep 30', gate=probe_gate) for _ in range(3)]
+    burst = [extra, seventh] + [start('candidate', 'exec sleep 120', gate=probe_gate) for _ in range(3)]
     for proc in burst:
         see('holding', 'candidate', proc)
     # Even if both host and slice could fit an eleventh, the ceiling wins.
@@ -172,16 +174,16 @@ def check(root, children):
         # five have left, and resume once fewer than five remain.
         for proc in base:
             stop(proc)
-        old = start('candidate', 'exec sleep 30', gate=previous)
+        old = start('candidate', 'exec sleep 120', gate=previous)
         see('waiting', 'candidate', old)
         stop(burst.pop())
         see('holding', 'candidate', old)
         base = [old, *burst]
-        burst = [start('candidate', 'exec sleep 30', gate=probe_gate)]
+        burst = [start('candidate', 'exec sleep 120', gate=probe_gate)]
         see('holding', 'candidate', burst[0])
     for proc in burst[1:]:
         stop(proc)
-    build = start('build', 'exec sleep 30')
+    build = start('build', 'exec sleep 120')
     see('waiting', 'build', build)
     # Six candidates: room for another, except that the build needs to drain.
     blocked = start('candidate', 'true', gate=probe_gate)
@@ -216,7 +218,7 @@ def check(root, children):
     see('waiting', 'candidate', sixth)
     (root / 'drain-candidates').touch()
     for proc in candidates:
-        assert proc.wait(timeout=10) == 0
+        assert proc.wait(timeout=PATIENCE) == 0
     see('holding', 'candidate', sixth)
     # Four blocking builds queue independently: one free slot lets one start,
     # and each additional slot lets another.
@@ -246,25 +248,25 @@ def check(root, children):
     cancelled = start('candidate', 'true')
     see('waiting', 'candidate', cancelled)
     stop(cancelled)
-    first = start('candidate', 'exec sleep 30')
+    first = start('candidate', 'exec sleep 120')
     see('waiting', 'candidate', first)
     later = start('candidate', WAIT, 'finish-later')
     see('waiting', 'candidate', later)
     del env['KOVA_LANDING']
     (root / 'fill-0').touch()
-    assert fillers[0].wait(timeout=10) == 0
+    assert fillers[0].wait(timeout=PATIENCE) == 0
     see('holding', 'candidate', first)
     assert full(5)
     for ticket in (root / 'queue').glob('[0-9]*.candidate.*.*'):
         assert not ticket.read_bytes(), ticket
     # Even SIGKILL releases the slot, without undoing the bypass.
     first.kill()
-    assert first.wait(timeout=10) == -9
+    assert first.wait(timeout=PATIENCE) == -9
     for i in range(1, 4):
         eventually(lambda: full(5 - i) and len(list(root.glob('started-*'))) == i + 1)
         if i < 3:
             (root / f'fill-{i}').touch()
-            assert fillers[i].wait(timeout=10) == 0
+            assert fillers[i].wait(timeout=PATIENCE) == 0
     see('waiting', 'candidate', later)
     # The first finished build frees its own slot even with three still busy.
     (root / 'finish-0').touch()
@@ -275,14 +277,14 @@ def check(root, children):
     probe = start('candidate', 'true', gate=previous)
     see('waiting', 'candidate', probe)
     (root / 'finish-2').touch()
-    assert probe.wait(timeout=10) == 0
+    assert probe.wait(timeout=PATIENCE) == 0
     (root / 'finish-ordinary').touch()
-    assert ordinary.wait(timeout=10) == 0
+    assert ordinary.wait(timeout=PATIENCE) == 0
     (root / 'finish-3').touch()
     for proc in builds:
-        assert proc.wait(timeout=10) == 0
+        assert proc.wait(timeout=PATIENCE) == 0
     (root / 'finish-later').touch()
-    assert later.wait(timeout=10) == 0
+    assert later.wait(timeout=PATIENCE) == 0
     eventually(lambda: sum(line.startswith('holding candidate ') for line in status()) == 1)
     assert not list((root / 'queue').glob('mark-*'))
     earlier = start('measure', MARK, 'earlier-measure')
@@ -306,17 +308,17 @@ def check(root, children):
     queued_quiet = start('measure-quiet', MARK, 'queued-quiet')
     see('waiting', 'measure-quiet', queued_quiet)
     (root / 'drain-measure').touch()
-    assert running.wait(timeout=10) == 0
+    assert running.wait(timeout=PATIENCE) == 0
     see('waiting', 'measure-quiet', quiet)
     (root / 'drain-cases').touch()
-    assert cases.wait(timeout=10) == 0
+    assert cases.wait(timeout=PATIENCE) == 0
     see('waiting', 'measure-quiet', quiet)
     assert (root / 'nested-refused').exists()
     (root / 'drain-build').touch()
-    assert build.wait(timeout=10) == 0
+    assert build.wait(timeout=PATIENCE) == 0
     see('waiting', 'measure-quiet', quiet)
     (root / 'drain-sixth').touch()
-    assert sixth.wait(timeout=10) == 0
+    assert sixth.wait(timeout=PATIENCE) == 0
     eventually((root / 'first-done').exists)
     see('holding', 'measure-quiet', quiet)
     waiters = {'measure': 'later-measure', 'cases': 'cases', 'build': 'build', 'candidate': 'candidate'}
@@ -331,7 +333,7 @@ def check(root, children):
     assert order() == ['first'], order()
     (root / 'second').touch()
     for proc in (quiet, earlier, another, queued_quiet, *later):
-        assert proc.wait(timeout=10) == 0, proc.args
+        assert proc.wait(timeout=PATIENCE) == 0, proc.args
     marks = order()
     assert marks[:5] == ['first', 'second', 'earlier-measure', 'another-measure', 'queued-quiet'], marks
     assert sorted(marks[5:]) == sorted(waiters.values()), marks
@@ -360,7 +362,7 @@ def check(root, children):
     other_test = start('test', '(' + WAIT + 'touch test-child-done) & touch child-started; wait', 'drain-test')
     eventually((root / 'child-started').exists)
     other_test.kill()
-    assert other_test.wait(timeout=10) == -9
+    assert other_test.wait(timeout=PATIENCE) == -9
 
     holding_tests = waiting('measure-quiet', '''
         if "$2" test -- true; then exit 47; fi
@@ -368,14 +370,14 @@ def check(root, children):
         + 'echo held >> order\n' + WAIT, 'release-tests', HEAVY, hold_tests=True)
     # No numeric ticket (legacy barrier) or exclusive flock until admission.
     assert not list((root / 'queue').glob(f'[0-9]*.*.{holding_tests.pid}.*'))
-    assert start('test', MARK, 'test-during-drain').wait(timeout=10) == 0
+    assert start('test', MARK, 'test-during-drain').wait(timeout=PATIENCE) == 0
     (root / 'drain-plain').touch()
-    assert plain.wait(timeout=10) == 0
+    assert plain.wait(timeout=PATIENCE) == 0
     assert (root / 'plain-child').exists()
     (root / 'try-nested').touch()
-    assert running_test.wait(timeout=10) == 0
+    assert running_test.wait(timeout=PATIENCE) == 0
     assert 'held' not in order()
-    assert start('test', 'true').wait(timeout=10) == 0
+    assert start('test', 'true').wait(timeout=PATIENCE) == 0
     (root / 'drain-test').touch()
     eventually((root / 'test-child-done').exists)
     eventually(lambda: 'held' in order())
@@ -388,7 +390,7 @@ def check(root, children):
     assert 'queued-test' not in order()
     (root / 'release-tests').touch()
     for proc in (holding_tests, queued_test):
-        assert proc.wait(timeout=10) == 0, proc.args
+        assert proc.wait(timeout=PATIENCE) == 0, proc.args
     assert queue_log.read_text().split()[1::2] == ['1', '-1']
     assert order()[-3:] == ['test-during-drain', 'held', 'queued-test'], order()
     assert not status()
@@ -396,7 +398,7 @@ def check(root, children):
 
     for hold_tests in (False, True):
         failed = start('measure-quiet', 'exit 37', hold_tests=hold_tests)
-        assert failed.wait(timeout=10) == 37
+        assert failed.wait(timeout=PATIENCE) == 37
         assert not status()
 
     def child_pids():
@@ -419,12 +421,12 @@ def check(root, children):
         monitor, = Path(f'/proc/{wrapper.pid}/task/{wrapper.pid}/children').read_text().split()
         assert f'PPid:\t{monitor}\n' in Path(f'/proc/{watchdog}/status').read_text()
         os.kill(int(monitor), 9)
-        assert wrapper.wait(timeout=10) == 137
+        assert wrapper.wait(timeout=PATIENCE) == 137
 
     with (root / 'extra').open('w') as fd:
         one_shot = start('measure-quiet', 'read -r input; echo "$input"; echo passed >&"$1"', str(fd.fileno()),
                          stdin=sp.PIPE, stdout=sp.PIPE, pass_fds=(fd.fileno(),))
-        assert one_shot.communicate(b'one shot\n', timeout=10)[0] == b'one shot\n'
+        assert one_shot.communicate(b'one shot\n', timeout=PATIENCE)[0] == b'one shot\n'
         assert one_shot.returncode == 0
     assert (root / 'extra').read_text() == 'passed\n'
 
@@ -439,7 +441,7 @@ def check(root, children):
     eventually((root / 'worker-reaped').exists)
     see('holding', 'measure-quiet', kept)
     (root / 'finish').touch()
-    assert kept.wait(timeout=10) == 0
+    assert kept.wait(timeout=PATIENCE) == 0
 
     for kill_owner in (True, False):
         killed = start('measure-quiet', HANG, hold_tests=kill_owner)
@@ -457,8 +459,8 @@ def check(root, children):
             killed.kill()
         else:
             os.kill(leader, 9)
-        assert killed.wait(timeout=10) == (-9 if kill_owner else 137)
-        assert waiter.wait(timeout=10) == 0
+        assert killed.wait(timeout=PATIENCE) == (-9 if kill_owner else 137)
+        assert waiter.wait(timeout=PATIENCE) == 0
         eventually(lambda: stopped(leader) and stopped(child))
         assert not status()
     print('one-shot I/O, exit status, owner/leader/worker SIGKILL, and stale PID reaping: OK')
@@ -477,7 +479,7 @@ def check(root, children):
     assert waiter.poll() is None
     (root / 'end-orphan').touch()
     for proc in (waiter, after_kill):
-        assert proc.wait(timeout=10) == 0
+        assert proc.wait(timeout=PATIENCE) == 0
     assert order()[-3] == 'orphan-ended', order()
     assert sorted(order()[-2:]) == ['after-orphan', 'started-after-kill'], order()
     assert not status()
@@ -495,7 +497,7 @@ def check(root, children):
     for hold_tests in (False, True):
         capped = start('measure-quiet', HANG, gate=short_gate, hold_tests=hold_tests, stderr=sp.PIPE)
         leader, child = child_pids()
-        _, err = capped.communicate(timeout=10)
+        _, err = capped.communicate(timeout=PATIENCE)
         assert capped.returncode == 124
         assert (b'10-minute' if hold_tests else b'2-hour') in err
         assert not status()
@@ -511,7 +513,7 @@ def check(root, children):
     assert not stopped(leader)
     see('holding', 'measure-quiet', capped)
     assert waiter.poll() is None
-    assert waiter.wait(timeout=10) == 0
+    assert waiter.wait(timeout=PATIENCE) == 0
     eventually(lambda: stopped(leader) and stopped(child))
     assert not status()
     print('session cap survives monitor SIGKILL and releases both locks: OK')
@@ -520,21 +522,21 @@ def check(root, children):
     eventually((root / 'stuck-started').exists)
     pending = waiting('measure-quiet', MARK, 'killed-hold-ran', hold_tests=True)
     pending.kill()
-    assert pending.wait(timeout=10) == -9
+    assert pending.wait(timeout=PATIENCE) == -9
     assert not status()
     assert 'killed-hold-ran' not in order()
-    assert start('test', 'true').wait(timeout=10) == 0
+    assert start('test', 'true').wait(timeout=PATIENCE) == 0
     print('pending hold SIGKILL leaves no barrier: OK')
 
     draining = start('measure-quiet', MARK, 'must-not-run', gate=short_gate, hold_tests=True, stderr=sp.PIPE)
-    assert start('test', MARK, 'test-during-timeout').wait(timeout=10) == 0
-    _, err = draining.communicate(timeout=10)
+    assert start('test', MARK, 'test-during-timeout').wait(timeout=PATIENCE) == 0
+    _, err = draining.communicate(timeout=PATIENCE)
     assert draining.returncode == 124 and b'could not drain' in err, err
     assert order()[-1] == 'test-during-timeout' and 'must-not-run' not in order(), order()
     assert stuck.poll() is None
     (root / 'finish-stuck-test').touch()
-    assert stuck.wait(timeout=10) == 0
-    assert start('measure-quiet', 'true', hold_tests=True).wait(timeout=10) == 0
+    assert stuck.wait(timeout=PATIENCE) == 0
+    assert start('measure-quiet', 'true', hold_tests=True).wait(timeout=PATIENCE) == 0
     assert not status()
     print('admission deadline returns 124 without starting timing or retaining a lock: OK')
 
