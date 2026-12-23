@@ -882,6 +882,9 @@ def hidden():
                 '    var n: u32 = 0\n    for let x = ch.receiver.receive(cpu) {\n        n += x\n        h->touch(x)\n    }\n    return n\n}\n')
     other = ('it sends another type', [('Sender<u8>', 'Sender<u32>'), ('Channel<u8>', 'Channel<u32>')], 'receive-holds-sender')
     yield trap('hidden sender', receives, sender, other, more={'src/holder.kova': holder})
+    # `Self` is a word that no rule looks for as a name.
+    yield trap('a type with a reserved word for its name', 'interface Sized {\n    fn (x: Self).size() u32\n}\n', 'struct Item {\n    n: u32,\n}\n',
+               ('it is `Self`', [('pub struct Item', 'struct Self')], 'reserved-word'))
     outer = ('struct Outer {\n    n: u32,\n    h: Holder,\n}\n\nfn make_outer() Outer {\n    return Outer{ n: 0, h: make_holder() }\n}\n\n'
              'fn (h: mut Outer)->touch(x: u32) {\n    h.n += x\n}\n')
     yield trap('hidden sender, two types up', receives.replace('make_holder', 'make_outer'), sender, other,
