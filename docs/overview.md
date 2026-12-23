@@ -131,7 +131,7 @@ Quote a name with `->`, `<`, `>` or `[]` for the shell: `kova doc 'fs::RandomAcc
 
 `String`, `List<T>`, `Map<K, V>`, `Set<T>` and the numbers need no import; the rest is in `std` and `std::<name>`.
 
-- **Core**: `std` (`Io`, `Duration`, `Instant`, `Timestamp`, `IoError`, `HandleMap`, `Channel`, `Mutex`, heaps, readers, writers, interfaces `Equality` `Order` `Hash` `Format` `Error` `Cleanup`), `mem`, `math`, `simd`
+- **Core**: `std` (`Io`, `Duration`, `Instant`, `Timestamp`, `IoError`, `HandleMap`, `Channel`, `Mutex`, heaps, readers, writers, interfaces `Equality` `Order` `Hash` `Format` `Error` `Cleanup`), `mem`, `math`, `simd`, `stack` (is the call stack low?)
 - **Text and encoding**: `ascii` `utf8` `regex` `hex` `base32` `base64` `base64url` `checksum` (CRCs) `serde` `json`
 - **I/O and OS**: `stdout` `stderr` `time` `fs` `path` `env` `flags` `process` `tty`
 - **Network and security**: `net` (TCP) `http` `httptest` `tls` (client) `x509` `crypto` `random`

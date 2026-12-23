@@ -236,9 +236,24 @@ KOVA_SYS void kova_sys_fault_registers(const void *context, uintptr_t *ip, uintp
 #if defined(__aarch64__)
 KOVA_SYS uintptr_t kova_sys_fault_link(const void *context);
 #endif
-// The top of the calling thread's stack: an address above every frame of it, below which all
-// is mapped down to its frames; 0 if the system won't say. Not for a signal handler.
-KOVA_SYS uintptr_t kova_sys_stack_top(void);
+// The calling thread's stack: the lowest address it can grow to and its bytes from there up,
+// above every frame of it, all of which are mapped down to its frames; both 0 if the system
+// won't say. Not for a signal handler.
+struct kova_stack {
+    uintptr_t lo;
+    size_t size;
+};
+KOVA_SYS struct kova_stack kova_sys_stack(void);
+// The limit on the main thread's stack; with none, or one past what a system could map, 1 GiB.
+__attribute__((unused)) static size_t kova_stack_limit(void) {
+    struct rlimit limit;
+    const bool bounded = getrlimit(RLIMIT_STACK, &limit) == 0 && limit.rlim_cur < (rlim_t)1 << 40;
+    return bounded ? (size_t)limit.rlim_cur : (size_t)1 << 30;
+}
+// The most of the main thread's stack that is surely its own: the system keeps free what the limit
+// was as the program started, and a limit raised later may reach into other mappings. A library
+// can't know that limit, and counts on the usual one.
+__attribute__((unused)) static size_t kova_stack_most = (size_t)8 << 20;
 // Whether the byte at `p` can be read, asked of the system, so a signal handler may ask of
 // memory that isn't mapped or readable; true where the system won't say.
 KOVA_SYS bool kova_sys_readable(uintptr_t p);

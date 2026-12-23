@@ -210,6 +210,8 @@ static void kova_io_restore(struct kova_io_locals l) {
 }
 
 static void kova_io_unmap_stack(struct kova_io_worker *w, void *mapping) {
+    // Another stack may be mapped over a part of this one: forget its bounds.
+    kova_stack_asked = (struct kova_stack_room){0};
     if (munmap(mapping, w->page + KOVA_STACK_SIZE) != 0)
         kova_panic("can't release an internal fiber stack", "a block's wait");
 }

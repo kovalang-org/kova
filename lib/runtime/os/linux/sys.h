@@ -184,18 +184,28 @@ KOVA_SYS void kova_sys_fault_registers(const void *context, uintptr_t *ip, uintp
 #endif
 }
 
-// The main thread's: the path the program was run by, which the kernel puts at the top of its
-// stack (where the C library would read `/proc`). Another's: the end of the block the C library
-// gave it, which holds its stack.
-KOVA_SYS uintptr_t kova_sys_stack_top(void) {
-    if (syscall(SYS_gettid) == getpid()) return (uintptr_t)getauxval(AT_EXECFN);
+// The main thread's: the kernel lets it grow to its limit, counted from the end of its mapping,
+// whose last page ends with the path the program was run by. The C library can't say: musl gives
+// only what is mapped so far, and glibc reads `/proc`. Another's: the block the C library gave
+// it, without the guard.
+KOVA_SYS struct kova_stack kova_sys_stack(void) {
+    const struct kova_stack unknown = {0, 0};
+    if (syscall(SYS_gettid) == getpid()) {
+        const char *path = (const char *)getauxval(AT_EXECFN);
+        if (path == NULL) return unknown;
+        const uintptr_t page = (uintptr_t)sysconf(_SC_PAGESIZE);
+        const uintptr_t hi = ((uintptr_t)path + strlen(path) + page) & ~(page - 1);
+        const size_t limit = kova_stack_limit();
+        const size_t size = (limit < kova_stack_most ? limit : kova_stack_most) & ~(page - 1);
+        return size < hi ? (struct kova_stack){hi - size, size} : unknown;
+    }
     pthread_attr_t attr;
-    if (pthread_getattr_np(pthread_self(), &attr) != 0) return 0;
+    if (pthread_getattr_np(pthread_self(), &attr) != 0) return unknown;
     void *lo;
     size_t size;
     const bool known = pthread_attr_getstack(&attr, &lo, &size) == 0;
     pthread_attr_destroy(&attr);
-    return known ? (uintptr_t)lo + size : 0;
+    return known ? (struct kova_stack){(uintptr_t)lo, size} : unknown;
 }
 
 // A read of this process's own memory by the system call that reads another's, which fails

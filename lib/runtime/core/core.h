@@ -93,9 +93,14 @@ static const char kova_trace_jump_marker;
 // finds the return address its caller's line is at (`trace.h`).
 KOVA_STATE _Thread_local const struct kova_fault_regs *kova_fault;
 // The top of this thread's stack, above every frame of it, with all below mapped down to its
-// frames (`kova_sys_stack_top`), noted as it first runs the program's code or a lookup; 0 on
+// frames (`kova_sys_stack`), noted as it first runs the program's code or a lookup; 0 on
 // a thread the runtime didn't start, or where the system won't say.
 KOVA_STATE _Thread_local uintptr_t kova_stack_hi;
+
+KOVA_FN void kova_stack_hi_set(void) {
+    const struct kova_stack s = kova_sys_stack();
+    kova_stack_hi = s.lo + s.size;
+}
 #endif
 
 // Exits that skip drops put back the mode a `tty::Terminal` changed (`tty.h`).
@@ -557,7 +562,7 @@ __attribute__((unused)) static void kova_alt_key_make(void) {
 __attribute__((noinline, unused)) static void kova_stack_set(void) {
     kova_stack_top = (uintptr_t)__builtin_frame_address(0);
 #ifdef KOVA_TRACE
-    kova_stack_hi = kova_sys_stack_top();
+    kova_stack_hi_set();
 #endif
     if (!kova_alt_none() || pthread_once(&kova_alt_once, kova_alt_key_make) != 0 || !kova_alt_keyed) return;
     void *sp = mmap(NULL, KOVA_ALT_STACK, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | KOVA_SYS_MAP_STACK, -1, 0);
@@ -599,6 +604,68 @@ __attribute__((noreturn, unused)) static void kova_panic_overflow(void) {
 #define KOVA_CALL_DEPTH_MAX 32768u
 KOVA_STATE _Thread_local unsigned kova_call_depth;
 #endif
+
+// The least room `stack::is_low` calls enough.
+#define KOVA_STACK_LOW ((size_t)256 << 10)
+
+// The stack this thread last asked about (`kova_stack_left`), its own or a fiber's, still mapped:
+// `room` bytes of it are above `low`, which is `KOVA_STACK_LOW` above its lowest address; zeros
+// before the first ask. The stack pointer is in it only while the thread runs on it, so a switch to
+// another stack needs no store here: the next ask finds it out.
+struct kova_stack_room {
+    uintptr_t low;
+    size_t room;
+};
+KOVA_STATE _Thread_local struct kova_stack_room kova_stack_asked;
+
+// Notes the stack that holds `at`; false where that is one C switched to itself, or none the
+// system knows.
+__attribute__((noinline, unused)) static bool kova_stack_find(uintptr_t at) {
+    struct kova_stack s;
+#ifdef KOVA_INTERNAL_IO_EPOLL
+    const struct kova_fiber_guard *guard = kova_io_guard;
+    if (guard != NULL) s = (struct kova_stack){guard->lo + guard->size, KOVA_STACK_SIZE};
+    else
+#endif
+    {
+        const int saved = errno;
+        s = kova_sys_stack();
+        errno = saved;
+    }
+    if (at - s.lo >= s.size) return false;
+    kova_stack_asked = (struct kova_stack_room){s.lo + KOVA_STACK_LOW, s.size > KOVA_STACK_LOW ? s.size - KOVA_STACK_LOW : 0};
+    return true;
+}
+
+// The bytes of the running stack below `at`, an address in the caller's frame; 0 where the
+// stack's end isn't known. Exact on every stack, a host's too, where `kova_stack_top` and
+// `kova_stack_reach` say only whether a fault may be an overflow.
+__attribute__((unused)) static size_t kova_stack_left(uintptr_t at) {
+    const struct kova_stack_room *s = &kova_stack_asked;
+    if (at - s->low >= s->room && !kova_stack_find(at)) return 0;
+    return at - (s->low - KOVA_STACK_LOW);
+}
+
+// Off the noted room: low on that stack, or on another.
+__attribute__((noinline, unused)) static bool kova_stack_low_ask(void) {
+    const uintptr_t at = kova_stack_pointer();
+    // Asked again while low, as in each call on the way back up: no system call. An address this
+    // near above a stack's end is low on whichever stack it is.
+    if (at - (kova_stack_asked.low - KOVA_STACK_LOW) < KOVA_STACK_LOW) return true;
+    return kova_stack_left(at) < KOVA_STACK_LOW;
+}
+
+// `os::stack_low()`: whether less than 256 KiB is left (`stack::is_low`). One unsigned test covers
+// both ends of the room, as programs ask at every call of a recursion. Under ThreadSanitizer
+// also with fewer than 8Ki calls left of those its own stack holds: 256 KiB of frames of 32
+// bytes, about the smallest.
+KOVA_RT bool kova_os_stack_low(void) {
+#if __has_feature(thread_sanitizer)
+    if (kova_call_depth > KOVA_CALL_DEPTH_MAX - 8192u) return true;
+#endif
+    if (__builtin_expect(kova_stack_pointer() - kova_stack_asked.low < kova_stack_asked.room, 1)) return false;
+    return kova_stack_low_ask();
+}
 
 // What handled SIGSEGV and SIGBUS before start-up: a fault that isn't a stack overflow
 // goes there.
@@ -700,13 +767,11 @@ KOVA_RT void kova_start(void) {
     }
     struct sigaction child;
     if (sigaction(SIGCHLD, NULL, &child) == 0 && child.sa_handler == SIG_IGN) signal(SIGCHLD, SIG_DFL);
-    struct rlimit limit;
-    const bool bounded = getrlimit(RLIMIT_STACK, &limit) == 0 && limit.rlim_cur != RLIM_INFINITY;
-    const uintptr_t main_stack = bounded ? (uintptr_t)limit.rlim_cur : (uintptr_t)1 << 30;
+    const uintptr_t main_stack = kova_stack_most = kova_stack_limit();
     kova_stack_reach = (main_stack > KOVA_STACK_SIZE ? main_stack : KOVA_STACK_SIZE) + ((uintptr_t)1 << 20);
     kova_stack_top = (uintptr_t)__builtin_frame_address(0);
 #ifdef KOVA_TRACE
-    kova_stack_hi = kova_sys_stack_top();
+    kova_stack_hi_set();
 #endif
     if (kova_alt_none()) {
         const stack_t s = {.ss_sp = kova_alt_main, .ss_size = KOVA_ALT_STACK, .ss_flags = 0};

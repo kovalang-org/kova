@@ -17,3 +17,10 @@ struct kova_fault_regs {
     else if ((f) != NULL && (ip)[0] == 0xe8) (ret) = (fault)->ip + 5; /* call rel32 */           \
     else if ((f) != NULL && (ip)[0] == 0x41 && (ip)[1] == 0xff && (ip)[2] == 0xd3)                \
         (ret) = (fault)->ip + 3 /* call r11 */
+
+// The stack pointer, which needs no frame of its own as `__builtin_frame_address` does.
+__attribute__((always_inline, unused)) static inline uintptr_t kova_stack_pointer(void) {
+    uintptr_t sp;
+    __asm__("mov %%rsp, %0" : "=r"(sp));
+    return sp;
+}

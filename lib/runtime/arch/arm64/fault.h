@@ -31,3 +31,10 @@ struct kova_fault_regs {
         } else if (kova_record == 0xa9007bfd || kova_record == 0xa9807bfd) (ret) = (fault)->lr;    \
         else if ((kova_word & 0xffc003ff) == 0xf90003ff) (ret) = (fault)->lr;                      \
     } while (0)
+
+// The stack pointer, which needs no frame of its own as `__builtin_frame_address` does.
+__attribute__((always_inline, unused)) static inline uintptr_t kova_stack_pointer(void) {
+    uintptr_t sp;
+    __asm__("mov %0, sp" : "=r"(sp));
+    return sp;
+}

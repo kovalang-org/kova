@@ -297,9 +297,11 @@ KOVA_SYS uintptr_t kova_sys_fault_link(const void *context) {
 }
 #endif
 
-// Every thread's, the main one's too: the high end of its stack.
-KOVA_SYS uintptr_t kova_sys_stack_top(void) {
-    return (uintptr_t)pthread_get_stackaddr_np(pthread_self());
+// Every thread's, the main one's too, whose size is its limit: Apple gives the high end.
+KOVA_SYS struct kova_stack kova_sys_stack(void) {
+    const uintptr_t hi = (uintptr_t)pthread_get_stackaddr_np(pthread_self());
+    const size_t size = pthread_get_stacksize_np(pthread_self());
+    return size < hi ? (struct kova_stack){hi - size, size} : (struct kova_stack){0, 0};
 }
 
 // A copy by the kernel, which fails where `p` can't be read.

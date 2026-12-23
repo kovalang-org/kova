@@ -3,7 +3,7 @@ id: errors
 title: Errors, Optionals and Panics
 section: language
 summary: Error unions T!E, try, checking r.error, optionals ?T with null narrowing and ??, and panic
-aliases: [error, errors, result, try, catch, throw, exception, error-handling, optional, option, null, nil, nullable, maybe, unwrap, narrowing, default, panic, abort, crash]
+aliases: [error, errors, result, try, catch, throw, exception, error-handling, optional, option, null, nil, nullable, maybe, unwrap, narrowing, default, panic, abort, crash, stack overflow, recursion, stack size]
 section_aliases:
   propagation: ["errors#try"]
 ---
@@ -16,7 +16,7 @@ section_aliases:
 - [Error Traces](#error-traces): Development traces show where an escaping error travelled.
 - [Optionals](#optionals): Test `?T` against `null` before using the value.
 - [Panics](#panics): `panic` aborts; it is not a recoverable error.
-- [Stack Size](#stack-size): 8 MiB for a task; `main` and tests get the shell's limit.
+- [Stack Size](#stack-size): 8 MiB for a task; `main` and tests get the shell's limit; `stack::is_low()`.
 
 An expected failure is a value, `T!E`. Absence is `?T`. A bug is a `panic`. No exceptions, no unwinding, no catch-all error type, no `?.` and no `.unwrap()`: a test narrows the value instead.
 
@@ -187,6 +187,64 @@ A narrowing learned inside `hold` or `lock` ends at the closing brace. Test outs
 A call deeper than its stack is a stack overflow, a panic.
 
 - `main` and each test run on the process's stack, as large as the shell's limit (`ulimit -s`, usually 8 MiB).
-- A spawned task always gets 8 MiB.
+- A spawned task gets 8 MiB whatever the limit. In a `taskgroup (cpu)` up to 1 MiB of that may hold the calls that wait for it.
 - The size is the same in dev and release, but a development build's frames are larger, so it overflows after fewer calls.
-- Recursion as deep as its input needs a depth limit, or a loop over a `List` used as an explicit stack.
+- Recursion as deep as its input needs a depth limit, or a loop over a `List` used as an explicit stack. For a limit you document, count levels.
+- `stack::is_low()` (`import std::stack`) is true while less than 256 KiB of the running stack is left. Ask once a level, before the level's work. When it is true, a parser returns an error:
+
+```kova
+import std
+import std::stack
+import std::testing
+
+pub enum ParseError implements std::Error {
+    TooDeep,
+    Unclosed,
+}
+
+// How many bytes the bracket at `at` and all inside it take: 4 for "[[]]".
+pub fn brackets(text: []u8, at: usize) usize!ParseError {
+    if stack::is_low() {
+        return ParseError.TooDeep
+    }
+    var end: usize = at + 1
+    for end < text.len() && text[end] == '[' {
+        end += try brackets(text, end)
+    }
+    if end == text.len() {
+        return ParseError.Unclosed
+    }
+    return end + 1 - at
+}
+
+test "a million open brackets are an error, not a panic" {
+    let open = [1_000_000]u8.filled('[')
+    testing::expect(brackets(open, 0).error != null)
+}
+```
+
+Work that must finish goes on in a task, which has a stack of its own:
+
+```kova
+import std
+import std::stack
+
+struct Tree {
+    children: List<Tree>,
+}
+
+pub fn (t: Tree).count(cpu: std::Cpu) usize {
+    if stack::is_low() {
+        let below: usize
+        taskgroup (cpu) {
+            below = spawn t.count(cpu)
+        }
+        return below
+    }
+    var total: usize = 1
+    for child in t.children {
+        total += child.count(cpu)
+    }
+    return total
+}
+```

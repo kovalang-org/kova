@@ -184,11 +184,22 @@ struct thread_arg {
     uintptr_t frame, top;
 };
 
-// A thread's stack's top is above its frames, and its stack below it is mapped.
-static uintptr_t stack_top_checked(void) {
-    const uintptr_t frame = (uintptr_t)__builtin_frame_address(0), top = kova_sys_stack_top();
-    if (top > frame) (void)*(volatile const char *)(top - 1);
-    return top;
+// A thread's stack holds its frames, is mapped from them to its top, and can grow to its lowest
+// address: a write there works, once each page above has been.
+__attribute__((no_sanitize("address"))) static uintptr_t stack_top_checked(void) {
+    const uintptr_t frame = (uintptr_t)__builtin_frame_address(0);
+    const struct kova_stack s = kova_sys_stack();
+    CHECK(frame - s.lo < s.size);
+    (void)*(volatile const char *)(s.lo + s.size - 1);
+    return s.lo + s.size;
+}
+
+// Calls itself until less than 64 KiB is left above `lo`.
+__attribute__((noinline, no_sanitize("address"))) static size_t descend(uintptr_t lo) {
+    volatile char pad[4096];
+    pad[0] = 1;
+    if ((uintptr_t)__builtin_frame_address(0) - lo < (size_t)64 << 10) return (size_t)pad[0];
+    return descend(lo) + (size_t)pad[0];
 }
 
 static void *thread_main(void *p) {
@@ -196,6 +207,7 @@ static void *thread_main(void *p) {
     a->id = kova_sys_thread_id();
     a->frame = (uintptr_t)__builtin_frame_address(0);
     a->top = stack_top_checked();
+    CHECK(descend(kova_sys_stack().lo) > 1);
     char c;
     while (read(a->pipe[0], &c, 1) < 0 && errno == EINTR) {
     }
@@ -208,6 +220,7 @@ static void test_threads(void) {
     CHECK(kova_sys_thread_id() == me);
     const uintptr_t frame = (uintptr_t)__builtin_frame_address(0), top = stack_top_checked();
     CHECK(top > frame);
+    if (kova_sys_stack().size <= (size_t)64 << 20) CHECK(descend(kova_sys_stack().lo) > 1);
     struct thread_arg a = {{-1, -1}, 0, 0, 0};
     CHECK(kova_sys_pipe(a.pipe) == 0);
     pthread_t id;
