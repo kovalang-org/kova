@@ -118,8 +118,10 @@ def plain():
 
 # A write of a declaration table, from a function that wasn't given the right to declare.
 WRITE = 'fn write_operators(b: mut BodyInput) {\n    b.types->declare_operators(List<tables::DeclaredOperator>.new())\n}'
-# Who makes that right: the check of a package, the search for a type's methods, and the writer of `std`'s file.
-DECLARE = {'src/prefix_write.kova', 'src/checker/check_package.kova', 'src/checker/written_methods.kova'}
+# Who makes that right: the check of a package, the search for a type's methods, the writer of `std`'s file, and
+# the record of a check, which answers what bodies asked when all of them are checked.
+DECLARE = {'src/prefix_write.kova', 'src/checker/check_package.kova', 'src/checker/written_methods.kova',
+           'src/checker/reads.kova'}
 
 
 def main():
