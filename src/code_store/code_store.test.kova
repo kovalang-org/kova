@@ -1,0 +1,178 @@
+import std
+import std::fs
+import std::testing
+import kova_compiler::image
+import kova_compiler::reuse
+
+fn section(p: mut image::Packet<image::Image>, bytes: []u8) image::Section!image::WireError {
+    return image::Section{
+        permissions: image::Permissions.Code,
+        alignment_log: 4,
+        bytes: try p->append_bytes(bytes),
+        ..
+    }
+}
+
+// A definition of 16 bytes that names the others.
+fn define(
+    p: mut image::Packet<image::Image>,
+    name: image::Name,
+    names: []image::Name,
+) !image::WireError {
+    var symbols = List<image::Symbol>.from([
+        image::Symbol{
+            linkage: image::Linkage.Global{
+                definition: image::Definition{
+                    name: name,
+                    range: image::Range{ section: 0, offset: 0, size: 16 },
+                },
+            },
+            ..
+        },
+    ])
+    var fixups = List<image::Fixup>.new()
+    for i, other in names {
+        symbols->push(image::Symbol{ linkage: image::Linkage.Imported{ name: other }, .. })
+        fixups->push(
+            image::Fixup{ section: 0, offset: u64(i) * 4, symbol: u32(i) + 1, kind: 7, addend: -4 },
+        )
+    }
+    let code: image::Section = try section(mut p, "0123456789abcdef")
+    try p.rows->append_fragment([code], symbols, fixups, [], false)
+}
+
+// Two tests: `one` uses an instance of a function at row 2, `two` only what is at row 3 and C.
+fn program() image::Packet<image::Image>!image::WireError {
+    var p: image::Packet<image::Image> = image::Packet<image::Image>.new(image::Image.new())
+    let one: image::Name = try p->name("kova", "one")
+    let two: image::Name = try p->name("kova", "two")
+    let instance: image::Name = try p->name("kova specialization", "of")
+    let cleanup: image::Name = try p->name("kova cleanup", "T")
+    let used: image::Name = try p->name("kova", "used")
+    let shipped: image::Name = try p->name("kova", "shipped")
+    let panics: image::Name = try p->runtime("kova_panic")
+    let c: image::Name = try p->foreign("getpid", null)
+    let std_c: image::Name = try p->foreign("kova_std_now", "std::time")
+    try define(mut p, one, [instance, panics])
+    try define(mut p, two, [used, c, used])
+    try define(mut p, instance, [cleanup])
+    try define(mut p, cleanup, [shipped])
+    try define(mut p, used, [panics])
+    try define(mut p, shipped, [std_c])
+    return p
+}
+
+const MADE: [6]Made = [
+    Made{ row: 0, asked: true, .. },
+    Made{ row: 1, asked: true, .. },
+    Made{ row: 2, .. },
+    Made{ .. },
+    Made{ row: 3, asked: true, .. },
+    Made{ source: Source.Pack, .. },
+]
+
+fn stored(digests: bool, io: std::Io) reuse::File!std::IoError {
+    let place = reuse::Place{
+        dir: try fs::mkdtemp(io),
+        compiler: [32]u8.filled(1),
+        project: "p",
+        command: "test",
+        target: "",
+        settings: "",
+        least: 0,
+        ..
+    }
+    let filler: ?reuse::Filler = place.fill(io)
+    if filler == null {
+        panic("no place for the file")
+    }
+    var out: reuse::Filler = own filler
+    let code: image::Packet<image::Image>!image::WireError = program()
+    if code.error != null {
+        panic("no program")
+    }
+    var draft = Draft.new(0, digests)
+    for i, made in MADE {
+        testing::expect(draft->add(code, u32(i), made, mut out, io).error == null)
+    }
+    (own draft).finish(mut out, io)
+    testing::expect((own out).publish(io))
+    return found_file(place, io)
+}
+
+fn found_file(place: reuse::Place, io: std::Io) reuse::File {
+    let found: reuse::Found = place.open(0, io)
+    match found {
+        reuse::Found.Use => return found.file
+        _ => panic("no file")
+    }
+}
+
+fn read(file: reuse::File) Store {
+    let s: ?Store = Store.read(file, 0)
+    if s == null {
+        panic("the file is damaged")
+    }
+    return s
+}
+
+fn (s: Store).spelled_all(names: []u32) List<String> {
+    var out = List<String>.new()
+    for name in names {
+        out->push(String.over(s.spelling(name)).clone())
+    }
+    return out
+}
+
+test "each root is reached by itself, and what it names that isn't here" (io: std::Io) {
+    let s: Store = read(try stored(false, io))
+    let good: List<bool> = s.good([false, false, false, false])
+    var w = Walk.new(s)
+    w->reach(s, good, s.of_row(1) ?? 99)
+    testing::expect(w.reached == [false, true, false, false, true, false])
+    testing::expect(s.spelled_all(w.outside) == ["getpid", "kova_panic"])
+    match s.target(w.outside[0]) {
+        Target.C => {}
+        _ => panic("getpid is C")
+    }
+    w->reach(s, good, s.of_row(0) ?? 99)
+    testing::expect(w.reached == [true, true, true, true, true, true])
+    testing::expect(s.spelled_all(w.outside) == ["getpid", "kova_panic", "kova_std_now"])
+    match s.target(w.outside[2]) {
+        Target.StdC => {}
+        _ => panic("the library's C is told apart")
+    }
+    testing::expect(w.wanted.len() == 0)
+}
+
+test "who names an instance that isn't good is made with it" (io: std::Io) {
+    let s: Store = read(try stored(false, io))
+    let good: List<bool> = s.good([false, false, true, true])
+    testing::expect(good == [false, true, false, true, false, true])
+    var w = Walk.new(s)
+    w->reach(s, good, s.of_row(1) ?? 99)
+    // What can be asked for is.
+    testing::expect(w.wanted == [3])
+    w->reach(s, good, s.of_row(0) ?? 99)
+    testing::expect(w.wanted == [3, 0])
+    testing::expect(!w.reached[2])
+}
+
+test "code comes back with the digest it had" (io: std::Io) {
+    let file: reuse::File = try stored(true, io)
+    let s: Store = read(file)
+    let code: image::Packet<image::Image> = try program()
+    var out: image::Packet<image::Image> = image::Packet<image::Image>.new(image::Image.new())
+    var loader: Loader = try Loader.new(s, file, mut out)
+    for i in [u32(4), 0, 3] {
+        try loader->append(s, file, i, mut out)
+        let last = u32(out.rows.fragments().len()) - 1
+        let digest: [32]u8 = try digest_of(code, i)
+        testing::expect(try digest_of(out, last) == digest)
+        let kept: ?[]u8 = s.digest(file, i)
+        testing::expect(kept != null && kept == digest)
+    }
+    testing::expect(loader->append(s, file, 5, mut out).error == image::WireError.BadWire)
+    let without: reuse::File = try stored(false, io)
+    testing::expect(read(without).digest(without, 0) == null)
+}

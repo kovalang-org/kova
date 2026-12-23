@@ -1,0 +1,510 @@
+//! The machine code of a program, kept in the file of `reuse` that has its index (`index`), and what
+//! each definition of it names. A later build learns from the index alone which bodies aren't what they
+//! were, and then uses this in four steps:
+//!   1. `Store.read`: the names and links, which needs none of the code.
+//!   2. `Store.good`: which definitions can be linked as they are.
+//!   3. `Walk.reach`, for each root: a `main`, exports, tests, what new code names. Roots may come late, and
+//!      in any number. `Walk.wanted` is then what has to be made that nothing new asks for.
+//!   4. `Loader.append`: the code of what was reached, into an image.
+//! It knows neither `main` nor a test, and has no rule of its own for what is stale.
+//!
+//! The parts, from the one that the caller gives:
+//!   0  the code, in items of a few megabytes (`stored_code`)
+//!   1  the names in it
+//!   2  the definitions: what each is made of, how long its code is, and what it names
+//!   3  a digest of each, if the one who wrote it wanted them
+
+import std
+import std::crypto
+import kova_compiler::image
+import kova_compiler::index
+import kova_compiler::link
+import kova_compiler::reuse
+import kova_compiler::stored_code
+
+pub const PARTS: usize = 4
+
+const CODE: usize = 0
+const NAMES: usize = 1
+const LINKS: usize = 2
+const DIGESTS: usize = 3
+
+const ITEM: usize = 4 << 20
+const DIGEST: usize = 32
+
+// Of a definition's flags in the file.
+const ASKED: u64 = 1
+const FROM_PACK: u64 = 2
+const ANEW: u64 = 4
+
+// Where a later build has a definition's code from.
+pub enum Source implements std::Equality {
+    Here,
+    // The installed pack. It is here for what it names, and never stale.
+    Pack,
+    // Each build makes it: it is here for what it names.
+    Anew,
+}
+
+// What a definition is made of.
+pub struct Made {
+    // The index's row of the function that it is, or is an instance or a part of. `index::NONE` for what is
+    // made for a type, or of the library's.
+    pub row: u32 = u32.MAX,
+    // It is the function at `row` itself, so a build can ask for it. The rest is only made with what names it.
+    pub asked: bool = false,
+    pub source: Source = Source.Here,
+}
+
+struct Definition {
+    name: u32,
+    made: Made,
+    // Where its code is.
+    item: u32,
+    from: u32,
+    end: u32,
+    // Where its links end.
+    links: u32,
+}
+
+pub enum Target {
+    // One of the store's definitions.
+    Defined {
+        at: u32,
+    },
+    // Of Kova code, but not in the store.
+    Kova,
+    Runtime,
+    // C of the library, and any other.
+    StdC,
+    C,
+}
+
+pub struct Store {
+    first: usize,
+    names: link::Names,
+    definitions: List<Definition>,
+    // By name, and by row, for those that are asked for.
+    by_name: List<?u32>,
+    by_row: Map<u32, u32>,
+    links: List<u32>,
+}
+
+// `first` is the number of the first part. Null for a damaged file, of which no code is used: every
+// checksum is checked here, once.
+pub fn Store.read(file: reuse::File, first: usize) ?Store {
+    var sizes = List<usize>.new()
+    for i in 0..<file.count(first + CODE) {
+        let item: ?[]u8 = file.item(first + CODE, i)
+        if item == null {
+            return null
+        }
+        sizes->push(item.len())
+    }
+    let spelled: ?[]u8 = file.item(first + NAMES, 0)
+    let table: ?[]u8 = file.item(first + LINKS, 0)
+    let digests: ?[]u8 = file.item(first + DIGESTS, 0)
+    if spelled == null || table == null || digests == null {
+        return null
+    }
+    let names: link::Names!image::WireError = stored_code::read_names(spelled)
+    if names.error != null {
+        return null
+    }
+    let by_name: List<?u32> = List<?u32>.filled(names.len(), null)
+    var s = Store{
+        first: first,
+        names: own names,
+        definitions: List<Definition>.new(),
+        by_name: own by_name,
+        by_row: Map<u32, u32>.new(),
+        links: List<u32>.new(),
+    }
+    let read: !image::WireError = s->read_table(table, sizes)
+    if read.error != null {
+        return null
+    }
+    if digests.len() != 0 && digests.len() != s.count() * DIGEST {
+        return null
+    }
+    return s
+}
+
+fn (s: mut Store)->read_table(table: []u8, sizes: []usize) !image::WireError {
+    var at: usize = 0
+    var item: usize = 0
+    var from: usize = 0
+    for i in 0..<try stored_code::number_from(table, mut at) {
+        let name: u32 = try s.name_from(table, mut at)
+        let flags: u64 = try stored_code::number_from(table, mut at)
+        let row: u64 = try stored_code::number_from(table, mut at)
+        let size: u64 = try stored_code::number_from(table, mut at)
+        if s.by_name[usize(name)] != null || row > u64(index::NONE) || size > u64(u32.MAX) {
+            return image::WireError.BadWire
+        }
+        // Each item is used up before the next begins.
+        if size != 0 && item < sizes.len() && from == sizes[item] {
+            item += 1
+            from = 0
+        }
+        if size != 0 && (item == sizes.len() || usize(size) > sizes[item] - from) {
+            return image::WireError.BadWire
+        }
+        let made = Made{
+            row: u32((row + u64(index::NONE)) % (u64(index::NONE) + 1)),
+            asked: (flags & ASKED) != 0,
+            source: source_of(flags),
+        }
+        for _ in 0..<try stored_code::number_from(table, mut at) {
+            s.links->push(try s.name_from(table, mut at))
+        }
+        s.by_name[usize(name)] = u32(i)
+        if made.asked {
+            s.by_row->put(made.row, u32(i))
+        }
+        s.definitions->push(
+            Definition{
+                name: name,
+                made: made,
+                item: u32(item),
+                from: u32(from),
+                end: u32(from + usize(size)),
+                links: u32(s.links.len()),
+            },
+        )
+        from += usize(size)
+    }
+    if at != table.len() {
+        return image::WireError.BadWire
+    }
+}
+
+fn source_of(flags: u64) Source {
+    if (flags & FROM_PACK) != 0 {
+        return Source.Pack
+    }
+    if (flags & ANEW) != 0 {
+        return Source.Anew
+    }
+    return Source.Here
+}
+
+fn (s: Store).name_from(table: []u8, at: mut usize) u32!image::WireError {
+    let name: u64 = try stored_code::number_from(table, mut at)
+    if name >= u64(s.names.len()) {
+        return image::WireError.BadWire
+    }
+    return u32(name)
+}
+
+// How many definitions there are. They go by their numbers.
+pub fn (s: Store).count() usize {
+    return s.definitions.len()
+}
+
+pub fn (s: Store).made(at: u32) Made {
+    return s.definitions[usize(at)].made
+}
+
+// The names that a definition's code has, by their numbers.
+pub fn (s: Store).links_of(at: u32) []u32 in s {
+    let from: usize
+    if at == 0 {
+        from = 0
+    } else {
+        from = usize(s.definitions[usize(at) - 1].links)
+    }
+    return s.links[from..<usize(s.definitions[usize(at)].links)]
+}
+
+pub fn (s: Store).scope(name: u32) []u8 in s {
+    return s.names.scope(name)
+}
+
+pub fn (s: Store).spelling(name: u32) []u8 in s {
+    return s.names.spelling(name)
+}
+
+// What a name is.
+pub fn (s: Store).target(name: u32) Target {
+    let at: ?u32 = s.by_name[usize(name)]
+    if at != null {
+        return Target.Defined{ at: at }
+    }
+    let scope = String.over(s.names.scope(name))
+    if scope == "runtime" {
+        return Target.Runtime
+    }
+    if scope.starts_with(image::STD_C_PREFIX) {
+        return Target.StdC
+    }
+    if scope == image::FOREIGN_SCOPE || scope == "C" {
+        return Target.C
+    }
+    return Target.Kova
+}
+
+// The definition of a name, as an image has it.
+pub fn (s: Store).named(scope: []u8, spelling: []u8, hash: u64) ?u32 {
+    let name: ?u32 = s.names.find_hashed(scope, spelling, hash)
+    if name == null {
+        return null
+    }
+    return s.by_name[usize(name)]
+}
+
+// The definition of the function at a row of the index. None if no build made one.
+pub fn (s: Store).of_row(row: u32) ?u32 {
+    return s.by_row.get(row)
+}
+
+// The digest of the definition's fragment, if the file has them (`digest_of`).
+pub fn (s: Store).digest(file: reuse::File, at: u32) ?[]u8 in file {
+    let all: []u8 = file.checked_item(s.first + DIGESTS, 0)
+    if all.len() == 0 {
+        return null
+    }
+    return all[(usize(at) * DIGEST)..<((usize(at) + 1) * DIGEST)]
+}
+
+// Of a definition's bytes as an image is sent. One that was stored and is read back has the same.
+pub fn digest_of(code: image::Packet<image::Image>, fragment: u32) [32]u8!image::WireError {
+    return crypto::sha256(try image::encode_fragment(code, fragment))
+}
+
+// By definition, whether it can be linked as it is; what the pack has always can. `stale` has, by the index's rows, whether that body's
+// code would be other than it was. What names something that nobody can ask for, and that isn't good, isn't
+// either: only to make the one makes the other.
+pub fn (s: Store).good(stale: []bool) List<bool> {
+    var good = List<bool>.new()
+    var bad = List<u32>.new()
+    for i, d in s.definitions {
+        let row: u32 = d.made.row
+        let is_good: bool = (
+            d.made.source != Source.Anew && (row == index::NONE || !stale[usize(row)])
+        )
+        good->push(is_good)
+        if !is_good && !d.made.asked {
+            bad->push(u32(i))
+        }
+    }
+    if bad.len() == 0 {
+        return good
+    }
+    // By definition, who names it: the first of a chain through `next`, which is by link.
+    var first = List<u32>.filled(s.count(), index::NONE)
+    var next = List<u32>.filled(s.links.len(), index::NONE)
+    var by = List<u32>.filled(s.links.len(), 0)
+    var k: usize = 0
+    for i in 0..<u32(s.count()) {
+        for name in s.links_of(i) {
+            let to: ?u32 = s.by_name[usize(name)]
+            if to != null {
+                next[k] = first[usize(to)]
+                by[k] = i
+                first[usize(to)] = u32(k)
+            }
+            k += 1
+        }
+    }
+    for let of = bad->pop() {
+        var link: u32 = first[usize(of)]
+        for link != index::NONE {
+            let user: u32 = by[usize(link)]
+            if good[usize(user)] {
+                good[usize(user)] = false
+                if !s.definitions[usize(user)].made.asked {
+                    bad->push(user)
+                }
+            }
+            link = next[usize(link)]
+        }
+    }
+    return good
+}
+
+// What some roots come to.
+pub struct Walk {
+    // By definition, whether it is reached. Those that are good and `Here` are to be linked.
+    pub reached: List<bool>,
+    // The index's rows of the functions that are reached and not good: they have to be made.
+    pub wanted: List<u32> = List<u32>.new(),
+    // Names that are reached and of no definition here, each once.
+    pub outside: List<u32> = List<u32>.new(),
+    met: List<bool>,
+}
+
+pub fn Walk.new(s: Store) Walk {
+    return Walk{
+        reached: List<bool>.filled(s.count(), false),
+        met: List<bool>.filled(s.names.len(), false),
+        ..
+    }
+}
+
+// Adds the definition `root`, and all that good code comes to from there. What isn't good is made again, and
+// what the new code names is for the caller to add. `good` is the same for all roots.
+pub fn (w: mut Walk)->reach(s: Store, good: []bool, root: u32) {
+    var work = List<u32>.new()
+    w->add(s, good, root, mut work)
+    for let at = work->pop() {
+        for name in s.links_of(at) {
+            let to: ?u32 = s.by_name[usize(name)]
+            if to != null {
+                w->add(s, good, to, mut work)
+            } else if !w.met[usize(name)] {
+                w.met[usize(name)] = true
+                w.outside->push(name)
+            }
+        }
+    }
+}
+
+fn (w: mut Walk)->add(s: Store, good: []bool, at: u32, work: mut List<u32>) {
+    if w.reached[usize(at)] {
+        return
+    }
+    w.reached[usize(at)] = true
+    let d: Definition = s.definitions[usize(at)]
+    if good[usize(at)] {
+        work->push(at)
+    } else if d.made.asked {
+        w.wanted->push(d.made.row)
+    }
+}
+
+// Puts code from the file into one image.
+pub struct Loader {
+    reader: stored_code::Reader,
+}
+
+pub fn Loader.new(
+    s: Store,
+    file: reuse::File,
+    out: mut image::Packet<image::Image>,
+) Loader!image::WireError {
+    let names: []u8 = file.checked_item(s.first + NAMES, 0)
+    return Loader{ reader: try stored_code::Reader.new(names, mut out) }
+}
+
+pub fn (l: mut Loader)->append(
+    s: Store,
+    file: reuse::File,
+    at: u32,
+    out: mut image::Packet<image::Image>,
+) !image::WireError {
+    let d: Definition = s.definitions[usize(at)]
+    if d.from == d.end {
+        return image::WireError.BadWire
+    }
+    let item: []u8 = file.checked_item(s.first + CODE, usize(d.item))
+    var from = usize(d.from)
+    try l.reader->definition(item, mut from, mut out)
+    if from != usize(d.end) {
+        return image::WireError.BadWire
+    }
+}
+
+// Writes the definitions of an image to a file, in any order.
+pub struct Draft {
+    first: usize,
+    digests: bool,
+    names: link::Names,
+    writer: stored_code::Writer,
+    item: List<u8> = List<u8>.new(),
+    count: u64 = 0,
+    table: List<u8> = List<u8>.new(),
+    all_digests: List<u8> = List<u8>.new(),
+    // Of the definition at hand: by symbol, its name's number, and those that it names.
+    symbols: List<u32> = List<u32>.new(),
+    links: List<u32> = List<u32>.new(),
+}
+
+pub fn Draft.new(first: usize, digests: bool) Draft {
+    return Draft{
+        first: first,
+        digests: digests,
+        names: link::Names.new(),
+        writer: stored_code::Writer.new(),
+        ..
+    }
+}
+
+// Appends the fragment. One without a name is left out: nothing could ask for it.
+pub fn (d: mut Draft)->add(
+    code: image::Packet<image::Image>,
+    fragment: u32,
+    made: Made,
+    filler: mut reuse::Filler,
+    io: std::Io,
+) !image::WireError {
+    d.symbols->clear()
+    d.links->clear()
+    var own_name: ?u32 = null
+    for symbol in code.rows.symbols(code.rows.fragments()[usize(fragment)]) {
+        let name: ?image::Name = symbol.name()
+        if name == null {
+            d.symbols->push(0)
+            continue
+        }
+        let id: u32 = d.names->intern_hashed(
+            code.bytes(name.scope),
+            code.bytes(name.spelling),
+            name.hash,
+        )
+        d.symbols->push(id)
+        match symbol.linkage {
+            image::Linkage.Imported => {
+                if !d.links.contains(id) {
+                    d.links->push(id)
+                }
+            }
+            _ => own_name = own_name ?? id
+        }
+    }
+    if own_name == null {
+        return
+    }
+    let from: usize = d.item.len()
+    if made.source == Source.Here {
+        d.writer->definition(code, fragment, d.symbols, mut d.item)
+    }
+    var flags: u64 = 0
+    if made.asked {
+        flags |= ASKED
+    }
+    match made.source {
+        Source.Here => {}
+        Source.Pack => flags |= FROM_PACK
+        Source.Anew => flags |= ANEW
+    }
+    stored_code::put_number(mut d.table, u64(own_name))
+    stored_code::put_number(mut d.table, flags)
+    // One more than the row, and 0 for none.
+    stored_code::put_number(mut d.table, (u64(made.row) + 1) % (u64(index::NONE) + 1))
+    stored_code::put_number(mut d.table, u64(d.item.len() - from))
+    stored_code::put_number(mut d.table, u64(d.links.len()))
+    for id in d.links {
+        stored_code::put_number(mut d.table, u64(id))
+    }
+    if d.digests {
+        d.all_digests->append(try digest_of(code, fragment))
+    }
+    d.count += 1
+    if d.item.len() >= ITEM {
+        filler->add(d.first + CODE, d.item, io)
+        d.item->clear()
+    }
+}
+
+pub fn (d: own Draft).finish(filler: mut reuse::Filler, io: std::Io) {
+    if d.item.len() != 0 {
+        filler->add(d.first + CODE, d.item, io)
+    }
+    filler->add(d.first + NAMES, stored_code::write_names(d.names), io)
+    var table = List<u8>.new()
+    stored_code::put_number(mut table, d.count)
+    table->append(own d.table)
+    filler->add(d.first + LINKS, table, io)
+    filler->add(d.first + DIGESTS, d.all_digests, io)
+}
