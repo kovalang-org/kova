@@ -392,23 +392,23 @@ def behind_errors():
 
 def conditional_imports():
     marked = '#c(never_blocks)\npub fn go() u32 {\n    return called(odd)\n}\n'
-    yield Trap('the last C mark goes', {'kova.toml': MANIFEST, LOW: 'pub fn called(f: fn(u32) u32) u32 {\n    return f(1)\n}\n', DECL: 'pub fn odd(n: u32) u32 {\n    return n\n}\n', USE: marked},
+    yield Trap('the last C mark goes', {'kova.toml': MANIFEST, 'src/called.kova': 'pub fn called(f: fn(u32) u32) u32 {\n    return f(1)\n}\n', DECL: 'pub fn odd(n: u32) u32 {\n    return n\n}\n', USE: marked},
                [Try('the mark alone', [(USE, '#c(never_blocks)\n', '')])])
     # The constant stops the check after an error, and what the other error says needs a head that the slice lacks.
     held = 'import std\n\npub struct Num<T: std::Clone> {\n    pub n: T,\n}\n\npub const MAX: Num<f32> = Num<f32>{ n: 1.5 }\n'
-    yield Trap('a slice that stops', {'kova.toml': MANIFEST, LOW: held, DECL: 'pub fn lowest() u32 {\n    return 1\n}\n', USE: 'pub fn go() u32 {\n    return lowest()\n}\n'},
-               [Try('a name misspelt and a bound missed', [(LOW, 'std::Clone', 'std::Integer'), (USE, 'lowest', 'lowes')], ('unknown-function', 'unmet-constraint'))])
+    yield Trap('a slice that stops', {'kova.toml': MANIFEST, LOW: held, DECL: 'pub fn lowest() u32 {\n    return 1\n}\n', 'src/use.test.kova': 'import std::testing\n\ntest "go" {\n    testing::expect(lowest() == 1)\n}\n'},
+               [Try('a name misspelt and a bound missed', [(LOW, 'std::Clone', 'std::Integer'), ('src/use.test.kova', 'lowest', 'lowes')], ('unknown-function', 'unmet-constraint'))])
     # Of two declared alike a call means the first by the files' names.
     second = 'pub fn (i: Item).second() {} {{\n    return {}\n}}\n'
     yield Trap('a function that is declared again', {'kova.toml': MANIFEST, DECL: 'pub struct Item {\n    pub n: u32,\n}\n', 'src/other.kova': second.format('u32', 'i.n'),
-                                                    USE: 'pub fn go(i: Item) u32 {\n    return i.second() + 1\n}\n'},
+                                                    USE: 'pub fn (i: Item).go() u32 {\n    return i.second() + 1\n}\n'},
                [Try('before the first', [('src/again.kova', None, second.format('bool', 'i.n == 0'))], ('duplicate-function', 'operand-type'))])
     # A body asks no operator whose right operand is another, so the proof has nothing to say of it.
     span = 'pub struct Span {\n    pub n: u32,\n}\n\npub fn (a: Span) + (b: Span) Span {\n    return Span{ n: a.n + b.n }\n}\n'
     mark = 'import app::low\n\npub struct Mark {\n    pub n: u32,\n}\n\npub fn (a: low::Span) + (b: Mark) Mark {\n    return Mark{ n: a.n + b.n }\n}\n'
-    yield Trap('an operator of another right operand', {'kova.toml': MANIFEST, LOW: span, 'src/mark/mark.kova': mark, USE: 'import app::low\n\npub fn go(a: low::Span) u32 {\n    let b = a + a\n    return b.n\n}\n'},
-               [Try('its type goes', [('src/mark/mark.kova', 'pub struct Mark {\n    pub n: u32,\n}\n\n', '')], ('unknown-type',)),
-                Try('it takes the same', [('src/mark/mark.kova', '(b: Mark)', '(b: low::Span)')], ('operator-home',))])
+    yield Trap('an operator of another right operand', {'kova.toml': MANIFEST, LOW: span, 'src/early/early.kova': mark, USE: 'import app::low\n\npub fn go(a: low::Span) u32 {\n    let b = a + a\n    return b.n\n}\n'},
+               [Try('its type goes', [('src/early/early.kova', 'pub struct Mark {\n    pub n: u32,\n}\n\n', '')], ('unknown-type',)),
+                Try('it takes the same', [('src/early/early.kova', '(b: Mark)', '(b: low::Span)')], ('operator-home',))])
     yield Trap('an import for a condition', {'kova.toml': MANIFEST, LOW: 'pub interface Sized {\n    fn (s: Self).size() u32\n}\n', DECL: 'pub fn odd() u32 {\n    return 1\n}\n',
                                             USE: 'import std\nimport app::low\n\npub struct Crate<T> implements std::Equality if T: low::Sized {\n    pub item: T,\n}\n',
                                             'src/same.kova': 'import app::low\n\npub fn (a: Crate<T: low::Sized>) == (b: Crate<T>) bool {\n    return a.item.size() == b.item.size()\n}\n'},
