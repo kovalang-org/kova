@@ -13,7 +13,16 @@ kova, work = Path(sys.argv[1]).resolve(), Path(sys.argv[2])
 pkg = work / 'sleepers'
 (pkg / 'src').mkdir(parents=True)
 (pkg / 'kova.toml').write_text('name = "sleepers"\nversion = "0.1.0"\n')
-(pkg / 'src/sleepers.kova').write_text('pub fn minutes() u32 {\n    return 5\n}\n')
+# Enough code that decoding its image takes a few MiB, which the helper must not keep (`heap_resident`).
+STEPS = 600
+(pkg / 'src/sleepers.kova').write_text('pub fn minutes() u32 {\n    return step_0(5)\n}\n' + ''.join(f'''
+fn step_{i}(n: u32) u32 {{
+    if n > 1000 {{
+        panic("too many: ${{n}}")
+    }}
+    return {f'step_{i + 1}(n)' if i + 1 < STEPS else 'n'}
+}}
+''' for i in range(STEPS)))
 (pkg / 'src/sleepers.test.kova').write_text('import std\nimport std::time\nimport std::testing\n' + ''.join(f'''
 test "sleeps {i}" (io: std::Io) {{
     if time::sleep(300s, io).error != null {{
@@ -90,6 +99,25 @@ def started(*args, **options):
     raise AssertionError(f'no forked test started: {procs}')
 
 
+def heap(pid):
+    """The heap of process `pid`, its anonymous mapping of 1 GiB: the KiB resident in it, and whether it can have
+    huge pages, as it asked for them (`hg`) and the system allows them."""
+    total, inside, found, asked = 0, False, False, False
+    for line in Path(f'/proc/{pid}/smaps').read_text().splitlines():
+        head = line.split()
+        if not head[0].endswith(':'):
+            low, high = (int(n, 16) for n in head[0].split('-'))
+            inside = high - low >= 1 << 29 and len(head) == 5
+        elif head[0] == 'Rss:' and inside:
+            total += int(head[1])
+            found = True
+        elif head[0] == 'VmFlags:' and inside:
+            asked |= 'hg' in head
+    assert found, 'no heap found'
+    allowed = Path('/sys/kernel/mm/transparent_hugepage/enabled')
+    return total, asked and not (allowed.exists() and '[never]' in allowed.read_text())
+
+
 def ended(p, status, within=10):
     out, err = p.communicate(timeout=within)
     for _ in range(50):
@@ -105,6 +133,12 @@ def ended(p, status, within=10):
 # Each test forks from its worker's server even with allocator options that reserve nothing.
 p, helper, servers, tests = started(mimalloc_verbose='1')
 assert len(servers) >= 1 and len(tests) >= 1, (servers, tests)
+if sys.platform == 'linux':
+    # A fork copies a page table entry for each small page: the helper has given back what loading freed. One whose
+    # heap has huge pages keeps it.
+    resident, huge = heap(helper)
+    print(f'helper heap: {resident} KiB' + (', huge pages: not checked' if huge else ''))
+    assert huge or resident <= 1024, resident
 # kova killed: the helper, each server and each test die with the one that started it.
 os.kill(p.pid, signal.SIGKILL)
 ended(p, -signal.SIGKILL)

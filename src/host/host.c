@@ -53,6 +53,8 @@ static bool kova_host_own_path(char path[PROC_PIDPATHINFO_MAXSIZE]) {
 
 extern char **environ;
 
+#define NATIVE_HELPER "--internal-native-helper"
+
 #if defined(__GLIBC__)
 // The compiler and its exec helpers link the private heap. Its startup
 // options belong to the user's runtime, not to every process on the way to
@@ -64,6 +66,11 @@ extern char **environ;
 // vain: a third of the compiler's time on a host whose memory is fragmented. So it asks only where
 // Linux has that 1 GiB free in such blocks now. The choice is the heap's, not the process's: no
 // child inherits it, and a program the compiler runs in memory has a heap of its own.
+//
+// Without huge pages, the in-memory helper's heap also gives each page back as it is freed. Loading
+// the image leaves several times its size free, and each test is forked from there: a fork copies the
+// page table entry of every page still resident, and the test's exit takes each one down again. A
+// huge page is one entry, and keeping it saves the faults of touching the memory again.
 static size_t free_huge_pages(void) {
     // `Node 0, zone   Normal   34476  65000 ...`: the free blocks of 1, 2, 4 ... pages.
     char text[8192];
@@ -86,15 +93,33 @@ static size_t free_huge_pages(void) {
     return pages;
 }
 
+// Whether a heap that asks can get them: never with pages over 4 KiB, where mimalloc doesn't ask, nor
+// where the system refuses. Unread, as in a sandbox without /sys, it is taken to allow them.
+static bool huge_pages_allowed(void) {
+    if (sysconf(_SC_PAGESIZE) != 4096) return false;
+    char text[64];
+    const int fd = open("/sys/kernel/mm/transparent_hugepage/enabled", O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return true;
+    const ssize_t n = read(fd, text, sizeof text - 1);
+    close(fd);
+    text[n > 0 ? n : 0] = 0;
+    return strstr(text, "[never]") == NULL;
+}
+
 static char **launch_environment;
-static void compiler_heap_environment(void) {
+static void compiler_heap_environment(int argc, char **argv, char **envp) {
+    (void)envp;
     static char *asks[] = {NULL};
     static char *never_asks[] = {"MIMALLOC_ALLOW_THP=0", NULL};
+    static char *gives_back[] = {"MIMALLOC_ALLOW_THP=0", "MIMALLOC_PURGE_DELAY=0", NULL};
     launch_environment = environ;
-    environ = free_huge_pages() >= 512 ? asks : never_asks;
+    const bool ready = free_huge_pages() >= 512;
+    const bool helper = argc > 1 && strcmp(argv[1], NATIVE_HELPER) == 0;
+    if (helper && !(ready && huge_pages_allowed())) environ = gives_back;
+    else environ = ready ? asks : never_asks;
 }
 __attribute__((used, section(".init_array.00100")))
-static void (*const before_heap)(void) = compiler_heap_environment;
+static void (*const before_heap)(int, char **, char **) = compiler_heap_environment;
 
 __attribute__((constructor(102))) static void restore_environment(void) {
     environ = launch_environment;
@@ -175,7 +200,7 @@ static bool kova_host_starts_programs(const char *command) {
 
 static bool kova_host_helper(const char *command) {
     return strcmp(command, "--internal-exec-file") == 0 || strcmp(command, "--internal-exec-qemu") == 0 ||
-           strcmp(command, "--internal-native-helper") == 0 || strcmp(command, "--internal-parent-guard") == 0;
+           strcmp(command, NATIVE_HELPER) == 0 || strcmp(command, "--internal-parent-guard") == 0;
 }
 
 #if defined(__linux__) && !defined(__GLIBC__)
@@ -214,7 +239,7 @@ __attribute__((constructor)) static void kova_host_capture(int argc, char **argv
     // In particular it must not see the compiler's signal handlers or have
     // its inherited descriptors opened by the compiler's runtime first.
     extern uint8_t kova_early_helper(int32_t, char **) __attribute__((weak));
-    if (kova_early_helper && strcmp(command, "--internal-native-helper") == 0)
+    if (kova_early_helper && strcmp(command, NATIVE_HELPER) == 0)
         _exit(kova_early_helper(argc, argv));
 #endif
     if (kova_host_helper(command)) return;
