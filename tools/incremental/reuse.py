@@ -454,6 +454,23 @@ def passes():
     return Program('passes', files, [Edit(what, edited(files, change)) for what, change in texts], run_tests=True, must_build=True)
 
 
+def endless():
+    """Instances without end, blamed on the function that a body that stays the same has a say in."""
+    def layer(name, other):
+        return (f'struct {name}<T> implements Grow if T: std::Clone {{\n    inner: T,\n}}\n\n'
+                f'fn (x: {name}<T: std::Clone>).grow(n: u32) u32 {{\n    if n == 0 {{\n        return 0\n    }}\n'
+                f'    let more = {other}<{name}<T>>{{ inner: x.clone() }}\n    return go(more, more, n - 1)\n}}\n\n')
+    source = ('import std\nimport std::stdout\n\ninterface Grow {\n    fn (x: Self).grow(n: u32) u32\n}\n\n'
+              + layer('Left', 'Right') + layer('Right', 'Left')
+              + 'fn go<T: Grow>(x: T, y: T, n: u32) u32 {\n    return x.grow(n) + y.grow(n)\n}\n\n'
+              'fn names() u8 {\n    let x = Right<Left<u8>>{ inner: Left<u8>{ inner: 1 } }\n    return x.inner.inner\n}\n\n'
+              'fn starts() u32 {\n    return 0\n}\n\n'
+              'fn main(io: std::Io) !std::IoError {\n    try stdout::print("${names()} ${starts()}\\n", io)\n}\n')
+    files = {'kova.toml': 'name = "endless"\nversion = "0.1.0"\n', 'src/main.kova': source}
+    grown = source.replace('    return 0\n}\n', '    let x = Left<u8>{ inner: 1 }\n    return go(x, x, 3)\n}\n')
+    return Program('endless', files, [Edit('a body starts a cycle of two functions', dict(files, **{'src/main.kova': grown}))])
+
+
 def refused():
     """Errors found in no body alone, but in an instance of a generic function or in what a function reaches."""
     files = {'kova.toml': 'name = "refused"\nversion = "0.1.0"\n',
@@ -476,6 +493,7 @@ def written(kova, **_):
     yield elsewhere()
     yield keyed()
     yield passes()
+    yield endless()
     yield refused()
 
 
