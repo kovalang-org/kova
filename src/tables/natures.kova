@@ -1,0 +1,366 @@
+//! What a body can learn of a type without writing the name of a member of it. A later check that
+//! finds it the same for a type whose declaration changed needs to look only at the bodies that name
+//! the type, or what is in it. Each part is the answer of the function that the checker itself asks,
+//! so that the two can't disagree.
+
+import kova_compiler::cells
+import kova_compiler::checked
+import kova_compiler::image
+
+// A value moves: it isn't plain data, or that can't be told. For a body a pointer to a C function is
+// plain, for a declaration it isn't.
+const NATURE_MOVES: u32 = 1 << 0
+const NATURE_BODY_MOVES: u32 = 1 << 1
+// Dropping one runs a cleanup; the second looks through a container's items and not into a result.
+const NATURE_CLEANUP: u32 = 1 << 2
+const NATURE_ITEMS_CLEANUP: u32 = 1 << 3
+const NATURE_NO_CLONE: u32 = 1 << 4
+const NATURE_THREAD_BOUND: u32 = 1 << 5
+// It holds a pointer or a function, anywhere, or a pointer in place, as an exported struct may.
+const NATURE_ADDRESS: u32 = 1 << 6
+const NATURE_POINTER: u32 = 1 << 7
+const NATURE_DATA_POINTER: u32 = 1 << 8
+const NATURE_PUBLIC_FIELD: u32 = 1 << 9
+// It has a function on a value besides `cleanup`.
+const NATURE_VALUE_FUNCTION: u32 = 1 << 10
+// Exported, with numbers and `bool`s alone.
+const NATURE_EXPORTED_NUMBERS: u32 = 1 << 11
+// It holds a lock, or an end of a channel.
+const NATURE_LOCK: u32 = 1 << 12
+const NATURE_CHANNEL: u32 = 1 << 13
+const NATURE_ENUM: u32 = 1 << 14
+// A pointer in a field of it makes a value its owner; the second leaves out pointers to C functions.
+const NATURE_HANDLE: u32 = 1 << 15
+const NATURE_DATA_HANDLE: u32 = 1 << 16
+
+// How deep the types lie that a view of it copies, and one more; 0 if a view of it has its address.
+const NATURE_DEPTH: u32 = 17
+
+// Its size: 0 for no bytes, else one more than the power of two at or above it.
+const NATURE_SIZE: u32 = 24
+const SIZE_UNKNOWN: u32 = 255
+
+pub struct Nature {
+    pub bits: u32,
+    // Of the interfaces it implements, whoever says so, or extends.
+    pub interfaces: u32,
+}
+
+pub fn size_class(bytes: u64) u32 {
+    if bytes == 0 {
+        return 0
+    }
+    var class: u32 = 1
+    for class <= 64 && (1 << u64(class - 1)) < bytes {
+        class += 1
+    }
+    return class
+}
+
+// The size class of the largest type of all.
+pub fn (l: Layouts).biggest() u32 {
+    var most: u64 = 0
+    for x in l.layouts {
+        if x.size > most {
+            most = x.size
+        }
+    }
+    return size_class(most)
+}
+
+// What was found of the types so far.
+//
+// Most questions ask whether there is something in a type or in what it holds. If one finds nothing,
+// it has looked at all that the type holds, so there is nothing in any of those either, and none is
+// looked at again. Of a type where it finds something nothing is kept: what it looked at before may
+// hold the same. So no answer depends on which type is asked about first.
+pub struct Natures {
+    // By question.
+    met: List<Met>,
+    pointers: List<u32> = List<u32>.new(),
+    plain: PlainWalk = PlainWalk{ .. },
+}
+
+const IN_CLEANUP: usize = 0
+const IN_ITEMS_CLEANUP: usize = 1
+const IN_THREAD_BOUND: usize = 2
+const IN_ADDRESS: usize = 3
+const NOT_CLONED: usize = 4
+const IN_SHARED: usize = 5
+
+pub fn Natures.new(s: TypeStore) Natures {
+    var met = List<Met>.new()
+    for _ in 0..=IN_SHARED {
+        met->push(Met{ turns: List<u32>.filled(usize(s.len()), 0), .. })
+    }
+    return Natures{ met: own met, .. }
+}
+
+// The rows of the types that the program declares.
+pub fn (s: TypeStore).program_types(declaring: cells::Declarations) List<u32> {
+    var out = List<u32>.new()
+    let first: u32 = s.frozen_len()
+    for k, r in s.rows.all(declaring) {
+        let row: u32 = first + u32(k)
+        if !r.is_decl(row) || r.is_shape() || r.alias != null {
+            continue
+        }
+        match r.src {
+            SourceRef.File => out->push(row)
+            _ => {}
+        }
+    }
+    return out
+}
+
+// Whether type `i` has what the question looks for, or that can't be told.
+fn (s: TypeStore).is_within(i: u32, question: usize, n: mut Natures) bool {
+    let met: mut Met = mut n.met[question]
+    if met.turns[usize(i)] == CLEARED {
+        return false
+    }
+    met->next_turn()
+    let t: checked::Type = checked::Type.of_named(i)
+    let found: bool
+    match question {
+        IN_CLEANUP => found = s.cleanup_within(t, false, mut met) ?? true
+        IN_ITEMS_CLEANUP => found = s.cleanup_within(t, true, mut met) ?? true
+        IN_THREAD_BOUND => found = s.thread_bound_within(t, mut met) != null
+        IN_ADDRESS => found = s.holds_address(t, mut met)
+        NOT_CLONED => found = s.cloned_within(t, mut met) != Has.Yes
+        _ => panic("no such question")
+    }
+    if !found {
+        met->clear_turn()
+    }
+    return found
+}
+
+// Of a type that the program declares. `body_moves` is what a body finds of it when it is given away.
+pub fn (s: TypeStore).nature(i: u32, body_moves: bool, size: u64, n: mut Natures) Nature {
+    let t: checked::Type = checked::Type.of_named(i)
+    let r: TypeRow = s.row(i)
+    var bits: u32 = 0
+    if body_moves {
+        bits |= NATURE_BODY_MOVES
+    }
+    if s.plain_at(t, mut n.plain) != Plainness.Plain {
+        bits |= NATURE_MOVES
+    }
+    for question, bit in [
+        NATURE_CLEANUP,
+        NATURE_ITEMS_CLEANUP,
+        NATURE_THREAD_BOUND,
+        NATURE_ADDRESS,
+        NATURE_NO_CLONE,
+    ] {
+        if s.is_within(i, question, mut n) {
+            bits |= bit
+        }
+    }
+    // The narrower question finds nothing where the wider one does.
+    n.pointers->clear()
+    if s.pointer_within(t, mut n.pointers, false) {
+        bits |= NATURE_POINTER
+        n.pointers->clear()
+        if s.pointer_within(t, mut n.pointers, true) {
+            bits |= NATURE_DATA_POINTER
+        }
+    }
+    if s.has_handle(i, false) {
+        bits |= NATURE_HANDLE
+        if s.has_handle(i, true) {
+            bits |= NATURE_DATA_HANDLE
+        }
+    }
+    if s.value_function(i) != null {
+        bits |= NATURE_VALUE_FUNCTION
+    }
+    if r.is_enum() {
+        bits |= NATURE_ENUM
+    }
+    var numbers: bool = r.exported
+    for k in 0..<s.lists(i) {
+        for f in s.list(i, k) {
+            if f.public {
+                bits |= NATURE_PUBLIC_FIELD
+            }
+            if !f.type.is_number() && f.type != checked::BOOL {
+                numbers = false
+            }
+        }
+    }
+    if numbers {
+        bits |= NATURE_EXPORTED_NUMBERS
+    }
+    bits |= s.shared_within(i, mut n.met[IN_SHARED])
+    // The question takes how deep it is asked already, and says no beyond its limit.
+    if s.view_copies(t, 0) {
+        var depth: u32 = 0
+        for !s.view_copies(t, COPIES_DEPTH - depth) {
+            depth += 1
+        }
+        bits |= (depth + 1) << NATURE_DEPTH
+    }
+    let class: u32
+    if s.holds(i) && r.iface == null {
+        class = size_class(size)
+    } else {
+        class = SIZE_UNKNOWN
+    }
+    return Nature{ bits: bits | (class << NATURE_SIZE), interfaces: s.interfaces_hash(r) }
+}
+
+// In any order: a declaration's line may name them in another.
+fn (s: TypeStore).interfaces_hash(r: TypeRow) u32 {
+    var all: u64 = u64(r.std_ifaces) + 1
+    if r.own_eq {
+        all += 1 << 8
+    }
+    if r.own_hash {
+        all += 1 << 9
+    }
+    all = image::wyhash(all, "")
+    for c in r.conditions {
+        all = all +% image::wyhash(u64(c.parameter) + 1, "${s.target(c.on)} ${s.target(c.bound)}")
+    }
+    for k in r.implemented {
+        all = all +% image::wyhash(0, s.row(k).name)
+    }
+    return u32.wrap(all)
+}
+
+fn (s: TypeStore).target(t: Target) String {
+    match t {
+        Target.Iface => return s.row(t.index).name.clone()
+        Target.Std => return "${t.tag}"
+    }
+}
+
+// Whether a type holds what is shared between tasks: those are of the library, and its functions ask
+// for them by name.
+fn (s: TypeStore).shared_within(root: u32, met: mut Met) u32 {
+    met->next_turn()
+    var work = List<checked::Type>.from([checked::Type.of_named(root)])
+    var bits: u32 = 0
+    for let next = work->pop() {
+        let b: checked::Type = next.base()
+        if b.is_union() {
+            work->push(b.union_value())
+            work->push(b.union_error())
+            continue
+        }
+        let i: ?u32 = b.named_index()
+        if i == null || !s.holds(i) || met.contains(i) {
+            continue
+        }
+        met->add(i)
+        let r: TypeRow = s.row(i)
+        for a in r.args {
+            work->push(a)
+        }
+        if r.src.in_std() {
+            // What it holds of others is in its arguments.
+            match s.row(r.decl(i)).name {
+                "std::Mutex", "std::ReadWriteMutex" => bits |= NATURE_LOCK
+                "std::Channel", "std::Sender", "std::Receiver" => bits |= NATURE_CHANNEL
+                _ => {}
+            }
+            continue
+        }
+        for k in 0..<s.lists(i) {
+            for f in s.list(i, k) {
+                work->push(f.type)
+            }
+        }
+    }
+    if bits == 0 {
+        met->clear_turn()
+    }
+    return bits
+}
+
+// The declarations that type `i` holds, or extends: twice the row of each, and one more where its
+// bytes are among the type's. That follows from the fields of the instance and not from how it is
+// written: a `Pair<T>` has `T` in place, and a `List<T>` doesn't.
+pub fn (s: TypeStore).held_declarations(i: u32, out: mut List<u32>) {
+    out->clear()
+    for k in s.row(i).implemented {
+        if s.row(i).iface != null {
+            out->push(k << 1)
+        }
+    }
+    for k in 0..<s.lists(i) {
+        for f in s.list(i, k) {
+            s.held_by(f.type, !f.is_indirect, mut out)
+        }
+    }
+}
+
+fn (s: TypeStore).held_by(t: checked::Type, in_place: bool, out: mut List<u32>) {
+    let b: checked::Type = t.base()
+    if b.is_union() {
+        s.held_by(b.union_value(), in_place, mut out)
+        s.held_by(b.union_error(), in_place, mut out)
+        return
+    }
+    let i: ?u32 = b.named_index()
+    if i == null || !s.holds(i) {
+        return
+    }
+    let r: TypeRow = s.row(i)
+    if r.param {
+        return
+    }
+    let decl: u32 = r.decl(i)
+    match s.row(decl).src {
+        SourceRef.File => out->push((decl << 1) | u32(in_place))
+        _ => {}
+    }
+    if decl == i {
+        return
+    }
+    let array: bool = r.array != null
+    for a in r.args {
+        s.held_by(a, in_place && array, mut out)
+    }
+    if !in_place || r.is_shape() {
+        return
+    }
+    for k in 0..<s.lists(i) {
+        for f in s.list(i, k) {
+            s.held_by(f.type, !f.is_indirect, mut out)
+        }
+    }
+}
+
+// Whether a signature names an interface: a check of a call may read such a function's body.
+pub fn (s: TypeStore).names_interface(sig: SignatureTypes) bool {
+    for p in sig.params {
+        if s.is_of_interface(p.type) {
+            return true
+        }
+    }
+    return sig.ret != null && s.is_of_interface(sig.ret)
+}
+
+fn (s: TypeStore).is_of_interface(t: checked::Type) bool {
+    let b: checked::Type = t.base()
+    if b.is_union() {
+        return s.is_of_interface(b.union_value()) || s.is_of_interface(b.union_error())
+    }
+    let i: ?u32 = b.named_index()
+    if i == null || !s.holds(i) {
+        return false
+    }
+    let r: TypeRow = s.row(i)
+    if r.iface != null {
+        return true
+    }
+    for a in r.args {
+        if s.is_of_interface(a) {
+            return true
+        }
+    }
+    return false
+}
