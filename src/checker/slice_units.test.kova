@@ -1,0 +1,459 @@
+import std
+import std::mem
+import std::testing
+import kova_compiler::diag
+import kova_compiler::index
+import kova_compiler::lexer
+import kova_compiler::parser
+import kova_compiler::slice
+import kova_compiler::tables
+
+const TEXT_A: String = "pub const N: usize = 3\n\npub type Row = Pair\n\npub struct Pair {\n    pub left: u32,\n    pub right: u32,\n}\n\npub struct Crate {\n    pub pair: Pair,\n    pub count: u32,\n}\n\npub enum Kind {\n    One,\n    Two,\n}\n\npub fn made() Crate {\n    return Crate{ pair: Pair{ left: 1, right: 2 }, count: 1 }\n}\n"
+
+const TEXT_B: String = "import kova_compiler::a\n\nfn side(s: Side) usize {\n    return s.left.len()\n}\n\nconst SIDE: usize = a::N\n\nstruct Side {\n    left: [SIDE]u8,\n}\n\nfn sized() usize {\n    return a::N\n}\n\nstruct Held {\n    n: usize = a::N,\n}\n\nfn held() Held {\n    return Held{ .. }\n}\n\nfn left(b: a::Crate) u32 {\n    return b.pair.left\n}\n\nfn count(b: a::Crate) u32 {\n    return b.count\n}\n\nfn other(left: u32) u32 {\n    return left\n}\n\nfn write() a::Row {\n    return a::Row{ left: 1, right: 2 }\n}\n\nfn whole(b: a::Crate) a::Row {\n    return b.pair\n}\n\nfn kind(k: a::Kind) bool {\n    match k {\n        a::Kind.One => return true\n        a::Kind.Two => return false\n    }\n}\n\nconst FIRST: a::Kind = a::Kind.One\n\nfn first() bool {\n    return kind(FIRST)\n}\n\nconst ROW: a::Row = a::Row{ left: 1, right: 2 }\n\nfn row() u32 {\n    return ROW.right\n}\n\nstruct Kept {\n    row: a::Row = a::Row{ left: 1, right: 2 },\n}\n\nfn kept() Kept {\n    return Kept{ .. }\n}\n"
+
+fn slice_sources(a: String, b: String) List<diag::Source> {
+    var out = List<diag::Source>.new()
+    for i, text in [a, b] {
+        let name: String
+        if i == 0 {
+            name = "a"
+        } else {
+            name = "b"
+        }
+        var src: diag::Source = diag::Source.init("src/${name}/${name}.kova", text.clone())
+        src.module = "kova_compiler::${name}"
+        src.source_index = i
+        out->push(own src)
+    }
+    return out
+}
+
+fn slice_read(given: []diag::Source, io: std::Io) List<tables::Unit> {
+    var all: List<diag::Source> = given.clone()
+    var said = diag::DiagnosticList{ .. }
+    let read: List<tables::Unit>!parser::Error = read_units(mut all, mut said, io)
+    for d in said.items {
+        panic("${d.file}:${d.line}: ${d.message}")
+    }
+    if read.error != null {
+        panic("a test's program isn't read")
+    }
+    var out: List<tables::Unit> = own read
+    for u in mut out {
+        u.code = tables::declaration_code_tokens(u.src.text, lexer::tokenize(u.src.text).tokens)
+    }
+    return out
+}
+
+// A program of two files, `b` importing `a`, with what a check would find of it.
+struct Trial {
+    a: String,
+    b: String,
+    // Whose body has values of which type.
+    values: List<[2]String>,
+    // Which type holds which.
+    holds: List<[2]String>,
+    // Which body calls which function.
+    calls: List<[2]String> = List<[2]String>.new(),
+    // Which got a message.
+    said: List<String> = List<String>.new(),
+}
+
+fn plain_trial() Trial {
+    return Trial{
+        a: TEXT_A,
+        b: TEXT_B,
+        values: List<[2]String>.from(HOLDINGS),
+        holds: List<[2]String>.from(HELD_TYPES),
+        ..
+    }
+}
+
+const HOLDINGS: [_][2]String = [
+    ["side", "Side"],
+    ["made", "Crate"],
+    ["made", "Pair"],
+    ["held", "Held"],
+    ["left", "Crate"],
+    ["left", "Pair"],
+    ["count", "Crate"],
+    ["write", "Pair"],
+    ["whole", "Crate"],
+    ["whole", "Pair"],
+    ["kind", "Kind"],
+    ["FIRST", "Kind"],
+    ["first", "Kind"],
+    ["ROW", "Pair"],
+    ["row", "Pair"],
+    ["kept", "Kept"],
+]
+
+const HELD_TYPES: [_][2]String = [["Crate", "Pair"], ["Kept", "Pair"]]
+
+// The row in the draft of what is called `name`.
+fn row_named(units: []tables::Unit, name: String) u32 {
+    var row: u32 = 0
+    for u in units {
+        for d in declarations_of(u).declarations {
+            if slice::shown_name(u.src.text, d) == name {
+                return row
+            }
+            row += 1
+        }
+    }
+    panic("no `${name}`")
+}
+
+// An index of a program from its files alone, and of what `of` says.
+fn (of: Trial).parts_of_files(units: []tables::Unit) List<List<u8>> {
+    var draft: index::Draft = index::Draft.new()
+    for u in units {
+        let rows: FileRows = declarations_of(u)
+        draft->file(file_who(u.src), module_scope(u.src), u32(u.src.text.len()), rows.rest)
+        let first = u32(draft.count())
+        draft->declarations(rows.declarations)
+        for k, d in rows.declarations {
+            if slice::is_type(d) {
+                let name: String = slice::shown_name(u.src.text, d)
+                var holds = List<u32>.new()
+                for h in of.holds {
+                    if h[0] == name {
+                        holds->push((row_named(units, h[1]) << 1) | 1)
+                    }
+                }
+                draft->type_(first + u32(k), 0, holds)
+            }
+        }
+    }
+    for h in of.values {
+        let from: usize = draft.begin_held()
+        draft->holding(from, row_named(units, h[1]))
+        draft->end_held(row_named(units, h[0]), from)
+    }
+    for c in of.calls {
+        let from: usize = draft.begin_body()
+        draft->use(from, (row_named(units, c[1]) << index::HOW_BITS) | index::CALLED)
+        draft->end_body(row_named(units, c[0]), from, 0)
+    }
+    for name in of.said {
+        draft->flag(row_named(units, name), index::SAID)
+    }
+    return (own draft).parts([0, 0], 0, 0)
+}
+
+// The slice after an edit of `a`.
+fn (of: Trial).slice_after(from: String, to: String, parts: usize, io: std::Io) ?SliceUnits {
+    let after: String = of.a.replace_all(from, to)
+    if after == of.a {
+        panic("no edit")
+    }
+    let known: index::Index = index::Index.of(
+        of.parts_of_files(slice_read(slice_sources(of.a, of.b), io)),
+    )
+    let now: List<diag::Source> = slice_sources(after, of.b)
+    var same = List<?usize>.new()
+    var was = List<?usize>.new()
+    var given = List<diag::Source>.new()
+    var edited = List<?tables::Unit>.new()
+    for i, f in files_before(known, now) {
+        was->push(f.was)
+        if f.same {
+            same->push(f.was)
+            given->push(now[i].clone())
+            edited->push(null)
+        } else {
+            same->push(null)
+            given->push(diag::Source.empty())
+            var read: List<tables::Unit> = slice_read([now[i]], io)
+            let one: ?tables::Unit = read->pop_first()
+            edited->push(own one)
+        }
+    }
+    return slice_units(
+        own known,
+        own given,
+        same,
+        was,
+        [],
+        own edited,
+        [],
+        null,
+        parts,
+        false,
+        false,
+        false,
+        true,
+        io,
+    )
+}
+
+// What is checked again in `b` after an edit of `a`, or why all is.
+fn (of: Trial).slice_again(from: String, to: String, io: std::Io) String {
+    let part: ?SliceUnits = of.slice_after(from, to, 0, io)
+    if part == null {
+        return "null"
+    }
+    if part.full != null {
+        return "full: ${part.full}"
+    }
+    var out = List<String>.new()
+    for line in part.again {
+        out->push(
+            line.replace_all("again: src/b/b.kova ", "").replace_all("again: src/a/a.kova ", ""),
+        )
+    }
+    out->sort()
+    return out.join("; ")
+}
+
+test "what is checked again after an edit of another file" (io: std::Io) {
+    let edits: [_][3]String = [
+        // A body.
+        ["count: 1 }", "count: 2 }", ""],
+        // A comment.
+        ["    One,\n", "    // First.\n    One,\n", ""],
+        // A constant: by a body, and by a type's default, who writes one.
+        ["= 3", "= 4", "held: literal Held; side: member left; sized: new N"],
+        // With another edit that has the name `left` looked for before `Side`'s is known to be another.
+        [
+            "= 3\n\npub type Row = Pair\n\npub struct Pair {\n    pub left: u32",
+            "= 4\n\npub type Row = Pair\n\npub struct Pair {\n    pub left: u64",
+            "held: literal Held; kept: literal Kept; left: member left; made: literal Pair; row: new ROW; side: member left; sized: new N; write: literal Row",
+        ],
+        // A type: by who has the member's name and can hold it, and by who writes one, by an alias.
+        // So are the values in heads, and then who names what has them.
+        [
+            "left: u32",
+            "left: u64",
+            "kept: literal Kept; left: member left; made: literal Pair; row: new ROW; write: literal Row",
+        ],
+        [
+            "    pub right: u32,\n",
+            "    pub right: u32,\n    pub more: u32,\n",
+            "kept: literal Kept; made: literal Pair; row: new ROW; write: literal Row",
+        ],
+        ["    Two,\n", "    Two,\n    Three,\n", "first: new FIRST; kind: type Kind"],
+        // An alias to something else: also by a body whose own head alone names it.
+        [
+            "= Pair\n",
+            "= Crate\n",
+            "kept: literal Kept; row: new ROW; whole: new Row; write: new Row",
+        ],
+        [
+            "pub struct Pair {",
+            "struct Pair {",
+            "kept: literal Kept; left: member left; made: literal Crate; row: new ROW; whole: new Row; write: new Row",
+        ],
+        ["pub fn made", "pub interface I {}\n\npub fn made", ""],
+    ]
+    for e in edits {
+        let got: String = plain_trial().slice_again(e[0], e[1], io)
+        if got != e[2] {
+            panic("`${e[0]}`: ${got}")
+        }
+    }
+}
+
+const FUNCTIONS_A: String = """
+    pub struct Id {
+        pub n: u32,
+    }
+
+    fn (a: Id) == (b: Id) bool {
+        return a.n == b.n
+    }
+
+    pub fn (i: Id).shown() u32 {
+        return i.n
+    }
+
+    pub interface Named {
+        fn (x: Self).name() String
+    }
+
+    pub struct Crate implements Named {
+        pub id: Id,
+    }
+
+    pub fn (c: Crate).name() String {
+        return "crate"
+    }
+
+    pub fn plain(n: u32) u32 {
+        return n
+    }
+
+    pub fn same<T>(x: T) T {
+        return x
+    }
+
+    """
+
+const FUNCTIONS_B: String = """
+    import kova_compiler::a
+
+    fn calls() u32 {
+        return a::plain(1)
+    }
+
+    fn calls_that() u32 {
+        return calls()
+    }
+
+    fn passes() u32 {
+        return a::same(u32(1))
+    }
+
+    fn compares(x: a::Id, y: a::Id) bool {
+        return x == y
+    }
+
+    fn shows(i: a::Id) u32 {
+        return i.shown()
+    }
+
+    fn has_crate(c: a::Crate) bool {
+        return true
+    }
+
+    fn has_named(x: a::Named) bool {
+        return true
+    }
+
+    fn plainly(plain: u32) u32 {
+        return plain
+    }
+
+    """
+
+fn functions_trial() Trial {
+    return Trial{
+        a: FUNCTIONS_A,
+        b: FUNCTIONS_B,
+        values: List<[2]String>.from([
+            ["compares", "Id"],
+            ["shows", "Id"],
+            ["has_crate", "Crate"],
+            ["has_named", "Named"],
+        ]),
+        holds: List<[2]String>.from([["Crate", "Id"]]),
+        calls: List<[2]String>.from([
+            ["calls", "plain"],
+            ["calls_that", "calls"],
+            ["passes", "same"],
+            ["shows", "Id.shown"],
+        ]),
+        ..
+    }
+}
+
+test "what is checked again after an edit of a function, an operator or an interface" (
+    io: std::Io,
+) {
+    let edits: [_][3]String = [
+        // A body says nothing to who calls it, but one that is compiled anew for each.
+        ["    return n\n", "    return n + 1\n", ""],
+        ["    return x\n", "    let y = x\n    return y\n", "passes: uses 7"],
+        // A head does, but not to who calls the caller, nor to who has the name for another thing.
+        ["plain(n: u32) u32", "plain(n: u64) u32", "calls: uses 6"],
+        ["pub fn plain", "fn plain", "calls: uses 6"],
+        ["pub fn plain", "pub fn plainer", "calls: new plain"],
+        ["(i: Id).shown() u32", "(i: Id).shown() u64", "shows: uses 2"],
+        // One that is new says something only to who names it: a parameter is no such name, nor is a function
+        // looked for before it is there, as that got a message.
+        ["pub fn plain", "pub fn plainly() {}\n\npub fn plain", ""],
+        ["pub fn plain", "pub fn (i: Id).more() {}\n\npub fn plain", ""],
+        // Nobody names an operator: each who has a value of the type is asked.
+        [
+            "fn (a: Id) == (b: Id) bool {\n    return a.n == b.n\n}\n\n",
+            "",
+            "compares: type held; shows: type held",
+        ],
+        // An interface is told to who has a value of it or of what implements it.
+        ["name() String", "name() u32", "has_named: new Named"],
+        ["Crate implements Named", "Crate", "Crate.name: new Crate; has_crate: new Crate"],
+        // What others than the program may use.
+        ["pub fn plain", "pub export fn plain", "full: what the program offers outside"],
+    ]
+    var wrong = ""
+    for e in edits {
+        let got: String = functions_trial().slice_again(e[0], e[1], io)
+        if got != e[2] {
+            wrong->append("\n`${e[0]}` to `${e[1]}`: ${got}")
+        }
+    }
+    if wrong != "" {
+        panic("what is stale:${wrong}")
+    }
+}
+
+test "who got a message is checked again after any edit" (io: std::Io) {
+    var of: Trial = functions_trial()
+    of.said->push("plainly")
+    testing::expect(of.slice_again("    return n\n", "    return n + 1\n", io) == "plainly: said ")
+}
+
+// What is known after an edit of a body in `a`: all of `b` is what it was.
+fn known_after_body(io: std::Io) slice::Known {
+    var part: ?SliceUnits = plain_trial().slice_after("count: 1 }", "count: 2 }", 0, io)
+    if part != null {
+        let known: ?slice::Known = mem::replace(mut part.known, null)
+        if known != null {
+            return known
+        }
+    }
+    panic("a test's program isn't read")
+}
+
+fn row_in(k: slice::Known, texts: []diag::Source, file: usize, what: String) u32 {
+    let at: ?usize = texts[file].text.index_of(what)
+    if at == null {
+        panic("no `${what}`")
+    }
+    let row: ?u32 = k.program.row_at(file, u32(at))
+    if row == null {
+        panic("nothing is declared at `${what}`")
+    }
+    return row
+}
+
+test "who has values of a type" (io: std::Io) {
+    let k: slice::Known = known_after_body(io)
+    let texts: List<diag::Source> = slice_sources(
+        TEXT_A.replace_all("count: 1 }", "count: 2 }"),
+        TEXT_B,
+    )
+    let none = List<bool>.filled(k.stale.len(), false)
+    let cases: [_][2]String = [
+        // `kept` leaves out the field that has one.
+        ["pub struct Pair", "Crate; Kept; ROW; left; made; row; whole; write"],
+        ["pub struct Crate", "count; left; made; whole"],
+        ["pub enum Kind", "FIRST; first; kind"],
+    ]
+    for c in cases {
+        let type_: u32 = row_in(k, texts, 0, c[0])
+        var names = List<String>.new()
+        for h in k.program.holders_of([type_], none) {
+            let row: u32 = h.row
+            let file: ?u32 = k.program.file_of(row)
+            if file == null {
+                panic("a body of no file")
+            }
+            names->push(slice::shown_name(texts[usize(file)].text, k.program.row(row)))
+        }
+        names->sort()
+        let got: String = names.join("; ")
+        if got != c[1] {
+            panic("`${c[0]}`: ${got}")
+        }
+    }
+}
+
+test "a slice that is too large a part of the program isn't tried" (io: std::Io) {
+    let fulls: [2]?String = [null, "size"]
+    for parts, full in fulls {
+        let part: ?SliceUnits = plain_trial().slice_after("= 3", "= 4", parts * 1000, io)
+        testing::expect(part != null && part.full == full)
+    }
+}

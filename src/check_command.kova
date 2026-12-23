@@ -20,7 +20,9 @@ import kova_compiler::image
 import kova_compiler::lexer
 import kova_compiler::package
 import kova_compiler::parser
+import kova_compiler::index
 import kova_compiler::reuse
+import kova_compiler::slice
 import kova_compiler::std_assets
 import kova_compiler::store
 import kova_compiler::target
@@ -469,22 +471,30 @@ fn (t: CheckTarget).check(
         }
     }
     var index_filler: ?reuse::Filler = null
+    let place: ?reuse::Place
+    trial.assets.indexes = wants_each(io)
     if library != null && !inv.enabled {
-        let there: reuse::Found = t.index_file(resolved, trial.input, library, io)
-        match there {
-            reuse::Found.Alone => {}
-            reuse::Found.Use => {}
-            reuse::Found.Fill => {
-                index_filler = own there.filler
-                trial.assets.indexes = true
+        place = t.index_place(resolved, trial.input, library, io)
+        if place != null {
+            trial.assets.later.stored = place.variants(io)
+            trial.assets.later.may_leave = true
+            if trial.assets.later.stored.len() == 0 {
+                index_filler = place.fill(io)
+                SliceRun{ .. }.show("none", io)
+                trial.assets.indexes = index_filler != null
             }
+        } else if env::get("KOVA_INTERNAL_INDEX_DIR", io) != null {
+            SliceRun{ .. }.show("other: nothing is kept for such a program", io)
         }
+    } else {
+        place = null
     }
     let installed: ?tables::Prefix = trial.assets->first_prefix(library, io)
-    var checked_: CheckAttempt!tables::RowError = trial.input.attempt(
-        mut trial.assets,
+    var checked_: CheckAttempt!tables::RowError = trial->check_in_rounds(
         own installed,
         own read,
+        place,
+        mut index_filler,
         mut inv,
         io,
     )
@@ -498,9 +508,21 @@ fn (t: CheckTarget).check(
     trial.assets.keeps_shapes = false
     let parts: ?List<List<u8>> = mem::replace(mut trial.assets.index, null)
     trial.assets.indexes = false
+    if parts != null && index_filler == null && place != null {
+        // Of a slice.
+        index_filler = place.fill(io)
+    }
     if index_filler != null {
-        let refused: bool = checked_.error != null || !checked_.is_whole()
-        write_index(own index_filler, parts, trial.assets.headers, trial.assets.habits, refused, io)
+        let why: ?String
+        if checked_.error != null {
+            why = "the check was refused"
+        } else {
+            why = checked_.leaves_no_index(
+                trial.assets.habits,
+                trial.assets.index_said && !trial.input.report_format,
+            )
+        }
+        write_index(own index_filler, parts, trial.assets.headers, why, io)
     }
     if checked_.error != null {
         return refuse("driver/diagnose:diagnoseWith", input, mut inv, io)
@@ -530,6 +552,9 @@ fn (t: CheckTarget).check(
                 filler = null
             }
             var snapshot: FixSnapshot = own checked_.snapshot
+            if parts != null {
+                trial->check_each(parts, snapshot.sources, mut inv, io)
+            }
             if used != null && checked_.spared.damaged {
                 used.remove(io)
             } else if used != null && !checker::has_error(snapshot.diags) {
@@ -582,10 +607,14 @@ struct CommandStd {
     // Whether to keep the shapes of the program's files, and those kept.
     keeps_shapes: bool = false,
     shapes: List<List<u8>> = List<List<u8>>.new(),
+    // What makes the next check one of a slice, and what the last one said of itself.
+    later: Later = Later{ .. },
     // Whether to make an index of the program, its parts, and whether a file of it declares habits,
     // by which other files are then read.
     indexes: bool = false,
     index: ?List<List<u8>> = null,
+    // As in `PackageImage`.
+    index_said: bool = false,
     // What reading the C headers looked at.
     headers: ?List<u8> = null,
     habits: bool = false,
@@ -701,12 +730,24 @@ enum CheckAttempt {
     },
 }
 
-// Whether the check came to its end, whatever it found.
-fn (a: CheckAttempt).is_whole() bool {
+// Why no later check can use an index of this one. `knows` says whether it has what was said.
+fn (a: CheckAttempt).leaves_no_index(habits: bool, knows: bool) ?String {
     match a {
-        CheckAttempt.Checked => return true
-        _ => return false
+        CheckAttempt.Checked => {
+            for d in a.snapshot.diags {
+                // What depends on all bodies can't be told from what an index has of each.
+                let of_all: bool = d.name == "endless-instance" || d.name == "c-call-mark"
+                if !knows || d.name == "format" || of_all {
+                    return "the check says ${d.name}"
+                }
+            }
+        }
+        _ => return "the check was refused"
     }
+    if habits {
+        return "a file declares habits"
+    }
+    return null
 }
 
 // Which function is said to make instances without end depends on every body: a type's instance
@@ -783,6 +824,26 @@ fn (input: CheckInput).main_roots() tables::MainRoots {
     return tables::MainRoots.All
 }
 
+// What it asks of the checker, whichever of its files are read.
+fn (input: CheckInput).request(packages: own package::Packages, io: std::Io) tables::Request {
+    let emit: bool = input.program || (input.diagnostic_test && input.inputs.replaced.len() == 0)
+    let census: bool = env::get("KOVA_INTERNAL_FACTS_CENSUS", io) != null
+    return tables::Request{
+        build_for: input.build_for,
+        purpose: tables::Purpose.Fast,
+        main_roots: input.main_roots(),
+        require_std: true,
+        export_facts: emit || census,
+        verify_ownership: census,
+        every: input.release,
+        emit: emit,
+        builds: input.program && !input.tests,
+        backwards: env::get("KOVA_INTERNAL_CHECK_BACKWARDS", io) != null,
+        packages: own packages,
+        ..
+    }
+}
+
 // A test whose program check stopped at what only its image lacks shows the
 // errors `kova check` finds, if any.
 fn (input: CheckInput).errors_before_image(assets: mut CommandStd, io: std::Io) ?CheckAttempt {
@@ -833,6 +894,10 @@ fn (input: CheckInput).attempt(
     inv: mut checker::CheckInventory,
     io: std::Io,
 ) CheckAttempt!tables::RowError {
+    var inputs: SourceInputs = input.inputs.clone()
+    inputs.lines_later = (
+        assets.later.known != null || assets.later.plan != null || assets.later.stored.len() != 0
+    )
     let read: Read!std::IoError
     var layout: package::Layout = input.layout.clone() ?? package::Layout.new()
     if prepared != null && !prepared.needs_deps {
@@ -845,7 +910,7 @@ fn (input: CheckInput).attempt(
             input.roots,
             mut layout,
             input.internals,
-            input.inputs,
+            inputs,
             own prepared ?? Read{ .. },
             io,
         )
@@ -856,7 +921,7 @@ fn (input: CheckInput).attempt(
             input.local,
             input.internals,
             false,
-            input.inputs,
+            inputs,
             io,
         )
     }
@@ -874,6 +939,62 @@ fn (input: CheckInput).attempt(
         let overlay: ?ReplacedSource = input.inputs.replacement(sources[i].name)
         if overlay != null {
             sources[i].cast_at = overlay.cast_at
+        }
+    }
+    var plan: ?SlicePlan = mem::replace(mut assets.later.plan, null)
+    var earlier: ?index::Index = mem::replace(mut assets.later.known, null)
+    let stored: List<reuse::File> = mem::replace(mut assets.later.stored, List<reuse::File>.new())
+    if stored.len() != 0 {
+        let asked: tables::Request = input.request(read.packages.clone(), io)
+        let nearest: ?Nearest = nearest_index(own stored, checker::index_context(asked), sources)
+        if nearest == null || nearest.is_far(io) {
+            let why: String
+            if nearest == null {
+                why = "damaged"
+            } else {
+                why = "far"
+            }
+            assets.later.run = SliceRun{ full: own why, .. }
+            assets.prefix = own installed
+            return check_refusal(input.dir, "no index is near")
+        }
+        earlier = own nearest.index
+    }
+    if plan == null && earlier != null {
+        plan = SlicePlan.of(own earlier, sources, assets.later.more.len() != 0, io)
+        plan.before = mem::replace(mut assets.later.found, null)
+        plan.more = assets.later.more.clone()
+        plan.types = !input.skip_format && input.inputs.replaced.len() == 0
+        plan.may_leave = assets.later.may_leave && !assets.habits
+    }
+    if plan != null {
+        let asked: tables::Request = input.request(read.packages.clone(), io)
+        if !plan.has_context(asked) {
+            assets.later.run = SliceRun{ full: "context", .. }
+            assets.prefix = own installed
+            return check_refusal(input.dir, "the packages changed")
+        }
+        plan->compare_headers(asked, input.dir, io)
+    }
+    let sliced: bool = plan != null
+    if sliced {
+        assets.later.run = SliceRun{ .. }
+    } else {
+        assets.later.run = null
+    }
+    let looked_at_before: List<u8>
+    let headers_changed: bool
+    if plan != null {
+        looked_at_before = List<u8>.from(plan.index.headers())
+        headers_changed = plan.headers_changed
+        plan->split(mut sources)
+    } else {
+        looked_at_before = List<u8>.new()
+        headers_changed = false
+    }
+    if inputs.lines_later {
+        for src in mut sources {
+            src->find_lines()
         }
     }
     var reports = diag::DiagnosticList{ .. }
@@ -896,6 +1017,12 @@ fn (input: CheckInput).attempt(
     if parsed.error != null {
         return check_refusal(input.dir, "front end could not retain a source tree")
     }
+    if sliced && !declared.is_empty() {
+        // The index is of a program that declared none: with one, no file is formatted or gets a type.
+        assets.later.run = SliceRun{ full: "a name that is a habit elsewhere", .. }
+        assets.prefix = own installed
+        return check_refusal(input.dir, "a file declares a habit")
+    }
     var units: List<tables::Unit> = own parsed
     var unparsed = List<String>.new()
     for d in reports.items {
@@ -904,11 +1031,12 @@ fn (input: CheckInput).attempt(
         }
     }
     var parse_count: usize = reports.items.len()
-    check_program_mains(units, mut reports)
-    let clash: !std::IoError = input.check_root_main(units, mut reports, io)
-    if clash.error != null {
-        assets.prefix = own installed
-        return CheckAttempt.ReadFailed{ cause: clash.error }
+    if !sliced {
+        let clash: !std::IoError = input.check_mains(units, mut reports, io)
+        if clash.error != null {
+            assets.prefix = own installed
+            return CheckAttempt.ReadFailed{ cause: clash.error }
+        }
     }
     for d in input.selection {
         reports.items->push(d.clone())
@@ -1028,6 +1156,53 @@ fn (input: CheckInput).attempt(
             }
         }
     }
+    let all_modules: List<package::ModuleName>
+    var known: ?slice::Known = null
+    var answers: ?checker::Answers = null
+    if plan != null {
+        let part: ?checker::SliceUnits = (own plan).units(own units, unparsed, input.tests, io)
+        if part == null {
+            assets.prefix = own installed
+            return check_refusal(input.dir, "a slice's file isn't read as it was")
+        }
+        var made: checker::SliceUnits = own part
+        if made.full != null {
+            assets.later.run = SliceRun{ full: "other: ${made.full}", .. }
+            assets.prefix = own installed
+            return check_refusal(input.dir, "an edit asks for a whole check")
+        }
+        let first = "slice: ${made.units.len()} of ${made.files} files, ${made.taken} of ${made.rows} declarations; ${made.cost / (made.size / 100 + 1)}% of the text"
+        var report = List<String>.from([own first])
+        report->append(made.again.clone())
+        known = mem::replace(mut made.known, null)
+        answers = mem::replace(mut made.answers, null)
+        assets.later.run = SliceRun{ report: own report, .. }
+        assets.indexes = made.leaves
+        units = own made.units
+        // What was said as the files were read is of them by their numbers in the program.
+        for d in mut reports.items {
+            for u in units {
+                if u.src.name == d.file {
+                    d.source_index = u.src.source_index
+                    break
+                }
+            }
+        }
+        sources = List<diag::Source>.new()
+        for _ in units {
+            sources->push(diag::Source.empty())
+        }
+        all_modules = own made.modules
+        if known != null {
+            let clash: !std::IoError = input.check_mains(units, mut reports, io)
+            if clash.error != null {
+                assets.prefix = own installed
+                return CheckAttempt.ReadFailed{ cause: clash.error }
+            }
+        }
+    } else {
+        all_modules = List<package::ModuleName>.new()
+    }
     if input.release {
         for u in units {
             for at in u.file.debug_prints {
@@ -1119,22 +1294,9 @@ fn (input: CheckInput).attempt(
             asked.owner = usize(rows[asked.owner])
         }
     }
-    let emit: bool = input.program || (input.diagnostic_test && input.inputs.replaced.len() == 0)
     let census: ?String = env::get("KOVA_INTERNAL_FACTS_CENSUS", io)
-    var request = tables::Request{
-        build_for: input.build_for,
-        purpose: tables::Purpose.Fast,
-        main_roots: input.main_roots(),
-        require_std: true,
-        export_facts: emit || census != null,
-        verify_ownership: census != null,
-        every: input.release,
-        emit: emit,
-        builds: input.program && !input.tests,
-        backwards: env::get("KOVA_INTERNAL_CHECK_BACKWARDS", io) != null,
-        packages: own read.packages,
-        ..
-    }
+    var request: tables::Request = input.request(own read.packages, io)
+    request.packages.all_modules = own all_modules
     let reader = c_build::Reader{
         build: [32]u8.filled(0),
         inputs: c_build::Inputs.from_process(io),
@@ -1157,6 +1319,9 @@ fn (input: CheckInput).attempt(
     }
     if assets.indexes {
         assets.headers = headers.looked_at(reader, c_target, io)
+        if sliced && assets.headers != null {
+            assets.headers = looked_at_with(looked_at_before, assets.headers, headers_changed)
+        }
     }
     var note = ""
     if headers.skipped.len() != 0 {
@@ -1260,14 +1425,18 @@ fn (input: CheckInput).attempt(
     }
     image.record = mem::replace(mut assets.record, null)
     image.texts = own texts
+    image.slice = assets.later.run != null
+    image.known = own known
+    image.answers = own answers
     assets.habits = !declared.is_empty()
     image.indexes = assets.indexes && !assets.habits
+    image.indexes_any = assets.indexes && wants_each(io)
     assets.index = null
     if assets.earlier != null {
         image.earlier = record_bytes(assets.earlier)
         image.damaged = image.earlier.len() == 0
     }
-    if env::get("KOVA_INTERNAL_REUSE_REPORT", io) != null {
+    if tells(io) {
         image.reuse_report = List<String>.new()
         var unread: usize = 0
         for shape in shapes {
@@ -1293,6 +1462,27 @@ fn (input: CheckInput).attempt(
     }
     assets.record = mem::replace(mut image.record, null)
     assets.index = mem::replace(mut image.index, null)
+    assets.index_said = image.index_said
+    if assets.later.run != null {
+        assets.later.run.report->append(image.again.clone())
+        if image.answers != null {
+            if tells(io) && image.known != null {
+                for line in image.answers.wanted(image.known.program) {
+                    stderr::print("reuse: wants ${image.checked} ${line}\n", io)
+                }
+            }
+            assets.later.run.wants = image.answers.wants.clone()
+            assets.later.run.lost = image.answers.lost.clone()
+        }
+        let asked: ?slice::Known = mem::replace(mut image.known, null)
+        if asked != null {
+            assets.later.run.program = own asked.program
+            assets.later.run.found = own asked.found
+        }
+        if image.lacks != null {
+            assets.later.run.full = "other: ${image.lacks}"
+        }
+    }
     if image.reuse_report != null {
         stderr::print("reuse: program ${input.dir}\n", io)
         for line in image.reuse_report {
@@ -1365,6 +1555,9 @@ fn (input: CheckInput).attempt(
             }
         } else if input.inputs.replaced.len() == 0 && can_type(reports.items, before) {
             if !input.release && !input.report_format {
+                if assets.later.run != null {
+                    assets.later.known = assets.later.run->take_index()
+                }
                 let again: ?CheckAttempt = input.write_types(
                     mut assets,
                     typed.edits(sources),
@@ -1551,6 +1744,16 @@ fn report_std_c_cache(reports: mut diag::DiagnosticList, src: diag::Source, at: 
         "${what} has C of its own, which a build writes into a cache in `$XDG_CACHE_HOME`, or else in `$HOME/.cache`, and neither is set",
         "set `HOME`, or `XDG_CACHE_HOME`",
     )
+}
+
+// What is said of where the program's `main`s are.
+fn (input: CheckInput).check_mains(
+    units: []tables::Unit,
+    reports: mut diag::DiagnosticList,
+    io: std::Io,
+) !std::IoError {
+    check_program_mains(units, mut reports)
+    try input.check_root_main(units, mut reports, io)
 }
 
 fn check_program_mains(units: []tables::Unit, reports: mut diag::DiagnosticList) {
@@ -1831,6 +2034,21 @@ fn can_type(diags: []diag::Diagnostic, before: usize) bool {
     return true
 }
 
+// The text of the replaced file `name` as the check of `sources` formatted it. In a slice a file whose
+// new text an earlier check saw is in none of them, and that text was formatted.
+fn (input: CheckInput).text_checked(name: String, sources: []diag::Source) String {
+    for src in sources {
+        if src.name == name {
+            return src.text.clone()
+        }
+    }
+    let given: ?ReplacedSource = input.inputs.replacement(name)
+    if given == null {
+        panic("types were written into no file")
+    }
+    return given.text.clone()
+}
+
 fn (input: CheckInput).write_types(
     assets: mut CommandStd,
     files: []checker::TypedFile,
@@ -1867,12 +2085,12 @@ fn (input: CheckInput).write_types(
             if !checker::unreached_or_error(again.snapshot.diags) {
                 again.rewrites = rewrites.clone()
                 for file in files {
-                    let src: diag::Source = again.snapshot.sources[file.file]
+                    let name: String = sources[file.file].name
                     again.rewrites->push(
                         SourceRewrite{
-                            sub_path: src.name.clone(),
-                            name: src.name.clone(),
-                            text: src.text.clone(),
+                            sub_path: name.clone(),
+                            name: name.clone(),
+                            text: trial.text_checked(name, again.snapshot.sources),
                             typed: true,
                         },
                     )

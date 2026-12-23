@@ -1,0 +1,344 @@
+//! A slice of a program as the check gets it: the edited files whole, and of the others what the
+//! edited declarations rest on.
+
+import std
+import std::env
+import std::mem
+import kova_compiler::diag
+import kova_compiler::index
+import kova_compiler::package
+import kova_compiler::slice
+import kova_compiler::tables
+
+// A slice with more than one part in so many of the program's text isn't tried, 0 for any. Measured, a
+// check of one part in five costs about 45% of a whole check, and up to 90% if a second look is needed.
+pub const LEAST_PARTS: usize = 5
+
+// The same for a second look. What was spent before is lost either way.
+pub const LEAST_PARTS_LATER: usize = 4
+
+pub struct SliceUnits {
+    // Why the whole program has to be checked instead; then there is no more here.
+    pub full: ?String = null,
+    // Lines for a report, one for each body that is checked again in a file that wasn't edited.
+    pub again: List<String> = List<String>.new(),
+    // In the order of the program's files, each with its own number as its source's index.
+    pub units: List<tables::Unit>,
+    // Each module of the program, in the order of its files.
+    pub modules: List<package::ModuleName>,
+    // How much of the program is in it.
+    pub files: usize,
+    pub taken: usize,
+    pub rows: usize,
+    // What the index says of the bodies.
+    pub known: ?slice::Known = null,
+    // The rows of the bodies checked for this edit.
+    pub roots: List<u32> = List<u32>.new(),
+    // For a slice, what tells whether it says what the program would.
+    pub answers: ?Answers = null,
+    // Whether a check of it can leave an index: it has all of the edited files.
+    pub leaves: bool = false,
+    // How much text a check of it reads.
+    pub cost: usize = 0,
+    // And that of the whole program.
+    pub size: usize = 0,
+}
+
+// `sources` is the whole program, those of `edited` aside, whose places are empty: `edited[i]` is
+// the unit of a file that isn't what the index has, `spoke` those that got a message as they were
+// read. `same` has the index's file for each other, and
+// `was` that of an edited one's name.
+// `more` are rows of today to be checked too, or to be there.
+// `before` is what an earlier check of the same edit found. `types` is whether a file that isn't edited
+// may get types written: an error elsewhere kept them out before.
+// `may_leave` is whether an index has a place to go.
+// Null if the text of an unchanged file isn't read as it was.
+pub fn slice_units(
+    from: own index::Index,
+    sources: own List<diag::Source>,
+    same: []?usize,
+    was: []?usize,
+    more: []slice::Wants,
+    edited: own List<?tables::Unit>,
+    spoke: []String,
+    before: own ?slice::Stale,
+    parts: usize,
+    headers_changed: bool,
+    types: bool,
+    may_leave: bool,
+    tests: bool,
+    io: std::Io,
+) ?SliceUnits {
+    var texts: List<diag::Source> = own sources
+    var whole: List<?tables::Unit> = own edited
+    var program: slice::Program = slice::Program.new(own from)
+    program.headers_changed = headers_changed
+    var roots = List<u32>.new()
+    for i in 0..<texts.len() {
+        let old: ?usize = same[i]
+        let unit: ?tables::Unit = whole[i]
+        if unit != null {
+            texts[i] = unit.src.clone()
+            let rows: FileRows = declarations_of(unit)
+            program->add_edited(
+                file_who(unit.src),
+                module_scope(unit.src),
+                was[i],
+                rows.declarations,
+            )
+            var binds = List<String>.new()
+            var named = List<String>.new()
+            for imp in unit.file.imports {
+                binds->push(imp.binds(unit.src).clone())
+                named->push(imp.path.clone())
+            }
+            program->names_of_last(unit.src.text, unit.code, binds, named)
+            if spoke.contains(unit.src.name) {
+                // It says so again only if all of it is read.
+                program.files[i].by_declaration = false
+            }
+        } else if old != null {
+            program->add_same(file_who(texts[i]), module_scope(texts[i]), old)
+        } else {
+            panic("a file neither edited nor the same")
+        }
+    }
+    var size: usize = 0
+    for t in texts {
+        size += t.text.len()
+    }
+    var stale: slice::Stale = slice::Stale.of(mut program, texts, own before)
+    // Types written in the text make another edit of it.
+    var heads: List<u32> = stale.heads.clone()
+    for w in more {
+        if w.edit == null || w.edit == stale.edit {
+            roots->append(w.bodies.clone())
+            heads->append(w.heads.clone())
+        }
+    }
+    // Whether a program has its `main` is seen in the files themselves (`check_mains`).
+    var with_main = Set<u64>.new()
+    for t in texts {
+        let scope: u64 = module_scope(t)
+        if (t.root || t.is_program()) && !with_main.contains(scope) {
+            with_main->add(scope)
+            program.named(index::key(scope, "", "main"), mut heads)
+        }
+    }
+    let later: List<u32> = roots.clone()
+    var again = List<String>.new()
+    for row in stale.roots {
+        roots->push(row)
+    }
+    for a in stale.again {
+        roots->push(a.row)
+        again->push(shown_again(program, texts, a))
+    }
+    if stale.full != null {
+        return full_check(stale.full)
+    }
+    let leaves: bool = may_leave && program.leaves_index(stale, later, size)
+    if leaves {
+        for i, unit in whole {
+            program.files[i].by_declaration = program.files[i].by_declaration && unit == null
+        }
+        roots->append(program.rows_of_edited())
+        let more_types: List<u32> = program.with_instances_of(stale.types)
+        heads->append(more_types.clone())
+        stale.heads->append(own more_types)
+    }
+    var part: slice::Slice = slice::Slice.of(program, texts, roots, heads)
+    let cost: usize = part.text()
+    if cost * parts > size {
+        return full_check("size")
+    }
+    // By file, what is kept of it.
+    var kept = List<List<slice::Kept>>.new()
+    for _ in texts {
+        kept->push(List<slice::Kept>.new())
+    }
+    var taken: List<slice::Taken> = mem::replace(mut part.taken, List<slice::Taken>.new())
+    // For the trial: leaves out some of what the slice has, to see whether that is noticed.
+    let dropping: ?usize = usize.parse(env::get("KOVA_INTERNAL_SLICE_DROP", io) ?? "")
+    if dropping != null {
+        var left = List<slice::Taken>.new()
+        for t in taken {
+            let odd: usize = usize(t.row) * 31 + usize(roots.get_last() ?? 0) * 17
+            if roots.contains(t.row) || heads.contains(t.row) || odd % dropping != 0 {
+                left->push(t.clone())
+            }
+        }
+        taken = own left
+    }
+    let count: usize = taken.len()
+    var in_slice = List<u32>.new()
+    for t in taken {
+        in_slice->push(t.row)
+    }
+    for t in taken {
+        let file: ?u32 = program.file_of(t.row)
+        if (
+            file != null
+            && (whole[usize(file)] == null || program.files[usize(file)].by_declaration)
+        ) {
+            let d: index::Declaration = program.row(t.row)
+            kept[usize(file)]->push(
+                slice::Kept{ head: t.head.clone(), body: t.body.clone(), open: d.open, end: d.end },
+            )
+        }
+    }
+    var out = SliceUnits{
+        again: own again,
+        units: List<tables::Unit>.new(),
+        modules: List<package::ModuleName>.new(),
+        files: texts.len(),
+        taken: count,
+        rows: program.today_count(),
+        roots: own roots,
+        leaves: leaves,
+        cost: cost,
+        size: size,
+        ..
+    }
+    var files = List<u32>.new()
+    for i in 0..<texts.len() {
+        let unit: ?tables::Unit = mem::replace(mut whole[i], null)
+        let typed: bool
+        if unit != null {
+            typed = unit.typed
+        } else {
+            typed = types && !texts[i].in_dependency()
+        }
+        let made: tables::Unit
+        if unit != null && !program.files[i].by_declaration {
+            made = own unit
+        } else {
+            if kept[i].len() == 0 {
+                continue
+            }
+            var rows: List<slice::Kept> = mem::replace(mut kept[i], List<slice::Kept>.new())
+            rows->sort_by(slice::Kept.before)
+            let imports: List<slice::Piece> = part.imports->pieces(program, texts, i)
+            var src: diag::Source = texts[i].clone()
+            src->find_lines()
+            let cut: ?tables::Unit = slice::cut_file(own src, own imports, own rows, io)
+            if cut == null {
+                return null
+            }
+            made = own cut
+        }
+        out.units->push(own made)
+        files->push(u32(i))
+        let last: usize = out.units.len() - 1
+        out.units[last].src.source_index = last
+        out.units[last].typed = typed
+    }
+    var present = Set<String>.new()
+    for t in texts {
+        if t.module.len() != 0 && !present.contains(t.module) {
+            present->add(t.module.clone())
+            out.modules->push(
+                package::ModuleName{
+                    path: t.module.clone(),
+                    prefix: t.prefix().clone(),
+                    package: t.package,
+                },
+            )
+        }
+    }
+    let starts: List<u32> = starts_of(program, texts, tests)
+    out.answers = Answers.of(program.count(), own texts, in_slice, part.bare)
+    out.known = slice::Known.of(own program, out.roots, own stale, own files, own starts)
+    out.known->use_names_of_edited()
+    return out
+}
+
+// As `PackageJob.is_root` says of a job, and the tests.
+fn starts_of(program: slice::Program, texts: []diag::Source, tests: bool) List<u32> {
+    var out = List<u32>.new()
+    for i, src in texts {
+        let exports: bool = !src.in_dependency() && !tables::is_test_file(src.name)
+        let rows: index::Rows = program.rows_of(i)
+        for k in rows.from..<rows.end {
+            let d: index::Declaration = program.row(u32(k))
+            if (
+                d.kind() == index::Kind.Test.tag()
+                || (d.has(index::EXPORT) && exports)
+                || (d.has(index::MAIN) && (!tests || src.root))
+            ) {
+                out->push(u32(k))
+            }
+        }
+    }
+    return out
+}
+
+fn full_check(why: String) SliceUnits {
+    return SliceUnits{
+        full: why.clone(),
+        units: List<tables::Unit>.new(),
+        modules: List<package::ModuleName>.new(),
+        files: 0,
+        taken: 0,
+        rows: 0,
+        ..
+    }
+}
+
+fn shown_again(p: slice::Program, texts: []diag::Source, a: slice::Again) String {
+    let file: ?u32 = p.file_of(a.row)
+    if file == null {
+        panic("a stale body of a file that is gone")
+    }
+    let src: diag::Source = texts[usize(file)]
+    let name: String = slice::shown_name(src.text, p.row(a.row))
+    return "again: ${src.name} ${name}: ${a.why.text()} ${a.what}"
+}
+
+// The same for a body found by a type that it has values of.
+fn shown_holder(p: slice::Program, texts: []diag::Source, h: slice::Holder) String {
+    let file: ?u32 = p.file_of(h.row)
+    if file == null {
+        panic("a stale body of a file that is gone")
+    }
+    let src: diag::Source = texts[usize(file)]
+    let name: String = slice::shown_name(src.text, p.row(h.row))
+    if h.of == null {
+        return "again: ${src.name} ${name}: ${slice::Why.Uses.text()} one held"
+    }
+    let other: ?u32 = p.file_of(h.of)
+    if other == null {
+        panic("a type of a file that is gone")
+    }
+    let type_: String = slice::shown_name(texts[usize(other)].text, p.row(h.of))
+    return "again: ${src.name} ${name}: ${slice::Why.Type.text()} held: ${type_}"
+}
+
+// How much text each file has, by what the index calls it.
+pub fn sizes_by_file(sources: []diag::Source) Map<u64, usize> {
+    var out = Map<u64, usize>.new()
+    for src in sources {
+        out->put(file_who(src), src.text.len())
+    }
+    return out
+}
+
+// By the program's files, the index's one of the same name, and whether its text is what it was.
+pub fn files_before(from: index::Index, sources: []diag::Source) List<FileBefore> {
+    var by_name = Map<u64, usize>.new()
+    for i in 0..<from.files() {
+        by_name->put(from.file(i).who, i)
+    }
+    var out = List<FileBefore>.new()
+    for src in sources {
+        let was: ?usize = by_name.get(file_who(src))
+        let same: bool = was != null && from.text_is(was, src.text)
+        out->push(FileBefore{ was: was, same: same })
+    }
+    return out
+}
+
+pub struct FileBefore {
+    pub was: ?usize,
+    pub same: bool,
+}

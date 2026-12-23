@@ -3,8 +3,10 @@
 
 import kova_compiler::ast
 import kova_compiler::cells
+import kova_compiler::checked
 import kova_compiler::identity
 import kova_compiler::index
+import kova_compiler::slice
 import kova_compiler::tables
 
 struct IndexDraft {
@@ -14,6 +16,13 @@ struct IndexDraft {
     first_slot: u32,
     // By job, the row of its declaration. The trees are elsewhere while the bodies are checked.
     jobs: List<u32> = List<u32>.new(),
+    // The bodies so far.
+    turn: u32 = 0,
+    // By type, the last of them that has a value of it, the highest number if the program declares
+    // nothing that it is made of; and where in `made_of` the rows are of what it does.
+    met: List<u32> = List<u32>.new(),
+    spans: List<[2]u32> = List<[2]u32>.new(),
+    made_of: List<u32> = List<u32>.new(),
     // The size class of the largest type.
     biggest: u32 = 0,
 }
@@ -23,6 +32,7 @@ fn IndexDraft.of(
     jobs: []PackageJob,
     types: tables::TypeStore,
     file_uses: []DeclarationUse,
+    interfaces: tables::CheckedInterfaces,
 ) IndexDraft {
     var draft = index::Draft.new()
     var count: usize = 0
@@ -66,8 +76,20 @@ fn IndexDraft.of(
         if callee.type_params.len() != 0 || types.names_interface(callee.types) {
             out.draft->flag(row, index::STAYS)
         }
+        if interfaces.fixed_by.contains(job.slot) {
+            out.draft->flag(row, index::FIXED)
+        }
     }
     return out
+}
+
+// Says of each body whether something led to it.
+fn (x: mut IndexDraft)->live(rows: []VisitRow, jobs: []PackageJob) {
+    for k, job in jobs {
+        if job.test_ || rows[usize(job.slot - x.first_slot)].reached {
+            x.draft->flag(x.jobs[k], index::LIVE)
+        }
+    }
 }
 
 // Of what no function is written for: a function that an interface asks for is the interface's, and
@@ -84,7 +106,13 @@ fn (x: IndexDraft).signature_row(sig: tables::SignatureRow, types: tables::TypeS
 fn (x: IndexDraft).type_row(i: u32, types: tables::TypeStore) u32 {
     let r: tables::TypeRow = types.row(i)
     match r.src {
-        tables::SourceRef.File => return x.draft.row_at(usize(r.src.index), r.name_start.at())
+        tables::SourceRef.File => {
+            // One that the compiler made, as of a function, has the file that wrote it first, and no place.
+            if !r.name_start.written() {
+                return index::NONE
+            }
+            return x.draft.row_at(usize(r.src.index), r.name_start.at())
+        }
         _ => return index::NONE
     }
 }
@@ -111,6 +139,177 @@ fn (x: mut IndexDraft)->body(
     x->add(from, values, index::TAKEN)
     x->add(from, reached, index::REACHED)
     x.draft->end_body(x.jobs[nth], from, flag_if(calls_c, index::CALLS_C))
+}
+
+fn (x: mut IndexDraft)->begin() usize {
+    x.turn += 1
+    return x.draft.begin_held()
+}
+
+fn (x: mut IndexDraft)->holding_signature(
+    from: usize,
+    sig: tables::SignatureTypes,
+    types: tables::TypeStore,
+) {
+    for p in sig.params {
+        x->holding(from, p.type, types)
+    }
+    if sig.ret != null {
+        x->holding(from, sig.ret, types)
+    }
+}
+
+// What the body of job `nth` has values of: `out` has it from `began` on, and `callee` is its own. A
+// type that is only an argument of a call counts, and so does a result that nothing takes. The
+// value of a field that a literal leaves out doesn't: the type that has it says what that makes it.
+fn (x: mut IndexDraft)->values(
+    nth: usize,
+    callee: ?tables::Callee,
+    out: checked::Bodies,
+    began: checked::ValuesMark,
+    types: tables::TypeStore,
+) {
+    let from: usize = x->begin()
+    if callee != null {
+        x->holding_signature(from, callee.types, types)
+        // What a value of a type parameter can do is said by its constraints, which the body needn't
+        // name: those of its type are written there.
+        for param in callee.type_params {
+            let named: ?u32 = param.named_index()
+            if named != null {
+                for k in types.row(named).constraints {
+                    x->holding(from, checked::Type.of_named(k), types)
+                }
+            }
+        }
+    }
+    // Many have the type of the one before.
+    var last: checked::Type = checked::ERR
+    for e in out.exprs_since(began) {
+        if e.type == last || e.type.is_built_in() || e.left_out {
+            continue
+        }
+        last = e.type
+        if !x.has_met(e.type) {
+            x->holding(from, e.type, types)
+        }
+    }
+    let locals: []checked::Local = out.locals_made_since(began)
+    for local in locals {
+        x->holding(from, local.type, types)
+    }
+    for t in out.types_since(began) {
+        x->holding(from, t, types)
+    }
+    for s in out.stmts_since(began) {
+        match s {
+            checked::Stmt.Call => x->holding_result(from, s.call, types)
+            checked::Stmt.Spawn => x->holding_result(from, s.spawn_.call, types)
+            checked::Stmt.Assign => {
+                let steps: []checked::PathStep = out.step_run(s.assign.path)
+                if steps.len() > 1 {
+                    x->holding_places(from, locals[usize(s.assign.local)].type, steps, types)
+                }
+            }
+            _ => {}
+        }
+    }
+    x.draft->end_held(x.jobs[nth], from)
+}
+
+// Whether the body at hand is known to have values of the type. Not told of a value or an error.
+fn (x: IndexDraft).has_met(t: checked::Type) bool {
+    let i: ?u32 = t.base().named_index()
+    return i != null && usize(i) < x.met.len() && x.met[usize(i)] >= x.turn
+}
+
+// What a function of the library gives is its own, or an argument.
+fn (x: mut IndexDraft)->holding_result(from: usize, call: checked::Call, types: tables::TypeStore) {
+    if call.through != null {
+        return
+    }
+    let row: ?tables::SignatureRow = types.package_signature(call.func)
+    if row != null && row.callee.types.ret != null {
+        x->holding(from, row.callee.types.ret, types)
+    }
+}
+
+// What lies between a local of type `t` and the place in it that is assigned: where a call gave the
+// place, no value of those types is written down.
+fn (x: mut IndexDraft)->holding_places(
+    from: usize,
+    t: checked::Type,
+    steps: []checked::PathStep,
+    types: tables::TypeStore,
+) {
+    var at: checked::Type = t
+    for step in steps[..<(steps.len() - 1)] {
+        let next: ?checked::Type
+        match step {
+            checked::PathStep.Field => {
+                let owner: ?u32 = at.base().named_index()
+                if owner == null {
+                    return
+                }
+                next = types.field_at(owner, step.field).type
+            }
+            checked::PathStep.Item => next = types.place_item(at)
+            // Only a test leads through these, and that has the value itself.
+            _ => next = null
+        }
+        if next == null {
+            return
+        }
+        at = next
+        x->holding(from, at, types)
+    }
+}
+
+fn (x: mut IndexDraft)->holding(from: usize, t: checked::Type, types: tables::TypeStore) {
+    let b: checked::Type = t.base()
+    if b.is_union() {
+        x->holding(from, b.union_value(), types)
+        x->holding(from, b.union_error(), types)
+        return
+    }
+    let named: ?u32 = b.named_index()
+    if named == null {
+        return
+    }
+    let i = usize(named)
+    if i >= x.met.len() {
+        for x.met.len() <= i {
+            x.met->push(0)
+            x.spans->push([index::NONE, 0])
+        }
+    }
+    if x.met[i] >= x.turn {
+        return
+    }
+    x.met[i] = x.turn
+    if x.spans[i][0] == index::NONE {
+        x.spans[i] = x->rows_of(named, types)
+        if x.spans[i][0] == x.spans[i][1] {
+            x.met[i] = u32.MAX
+        }
+    }
+    for k in x.spans[i][0]..<x.spans[i][1] {
+        x.draft->holding(from, x.made_of[usize(k)])
+    }
+}
+
+// Where the rows of the program's declarations that type `i` is made of are put.
+fn (x: mut IndexDraft)->rows_of(i: u32, types: tables::TypeStore) [2]u32 {
+    let begins = u32(x.made_of.len())
+    var all = List<u32>.new()
+    types.written_declarations(i, mut all)
+    for of in all {
+        let row: u32 = x.type_row(of >> 1, types)
+        if row != index::NONE {
+            x.made_of->push(row)
+        }
+    }
+    return [begins, u32(x.made_of.len())]
 }
 
 // The body of job `nth` got a message, or made something that isn't silent.
@@ -171,21 +370,106 @@ fn (x: mut IndexDraft)->types(
             }
         }
         x.draft->type_(row, n, holds)
+        // Of the interfaces that it implements, those of the program.
+        let from: usize = x->begin()
+        for of in types.row(i).implemented {
+            x->holding(from, checked::Type.of_named(of), types)
+        }
+        x.draft->end_held(row, from)
     }
+    x->heads(declaring, types)
+}
+
+// What the heads without a body ask about, as those with one do: the type of a constant and of an
+// alias, and what the functions that an interface asks for take and give. A type's own are what it
+// holds, and the interfaces that it implements.
+fn (x: mut IndexDraft)->heads(declaring: cells::Declarations, types: tables::TypeStore) {
+    for c in types.package_constants(declaring) {
+        match c.access.src {
+            tables::SourceRef.File => {
+                let row: u32 = x.draft.row_at(usize(c.access.src.index), c.name_start.at())
+                if row != index::NONE {
+                    let from: usize = x->begin()
+                    x->holding(from, c.type, types)
+                    x.draft->end_held(row, from)
+                }
+            }
+            _ => {}
+        }
+    }
+    for i in types.program_aliases(declaring) {
+        let row: u32 = x.type_row(i, types)
+        let target: ?checked::Type = types.alias_target(i)
+        if row != index::NONE && target != null {
+            let from: usize = x->begin()
+            x->holding(from, target, types)
+            x.draft->end_held(row, from)
+        }
+    }
+    for sig in types.package_signatures() {
+        let owner: ?u32 = sig.callee.owner
+        if owner == null || types.row(owner).iface == null {
+            continue
+        }
+        let row: u32 = x.signature_row(sig, types)
+        if row != index::NONE {
+            let from: usize = x->begin()
+            x->holding_signature(from, sig.callee.types, types)
+            x.draft->end_held(row, from)
+        }
+    }
+}
+
+// The types that aren't what they were to who has a value of one, but for those that are known to be.
+fn differing_types(
+    declaring: cells::Declarations,
+    known: slice::Known,
+    types: tables::TypeStore,
+) List<u32> {
+    let layouts: tables::Layouts = types.layouts()
+    let biggest: u32 = layouts.biggest()
+    var natures: tables::Natures = tables::Natures.new(types)
+    var now = List<slice::TypeNow>.new()
+    var rows = List<[2]u32>.new()
+    for i in types.program_types(declaring) {
+        let r: tables::TypeRow = types.row(i)
+        match r.src {
+            tables::SourceRef.File => {
+                let row: ?u32 = known.row_at(usize(r.src.index), r.name_start.at())
+                if row != null {
+                    rows->push([i, row])
+                    if r.iface != null {
+                        natures->interface_text(i, known.program.row(row).head)
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    for of in rows {
+        let n: u64 = types.nature(of[0], layouts.named(of[0]).size, mut natures)
+        now->push(slice::TypeNow{ row: of[1], nature: n })
+    }
+    var out = List<u32>.new()
+    for row in known.program.differing(now, biggest, known.found.types) {
+        if !known.found.differing.contains(row) {
+            out->push(row)
+        }
+    }
+    return out
 }
 
 // All that every body rests on and that no declaration of the program says: what the command asks
 // for, the packages, and the path of each file's module, in the order of the files. The library and
 // the target are in the key of what holds the index, with the compiler. C headers are apart, as only
 // reading them tells whether they are the same.
-pub fn index_context(request: tables::Request, modules: []String) [2]u64 {
+pub fn index_context(request: tables::Request) [2]u64 {
     var asked: tables::Request = request.clone()
-    // Not known yet when a later check asks. The first follows from the headers, the second from
-    // the files.
+    // The first follows from the headers, which are compared apart, the others from the files.
     asked.c_tables->clear()
     asked.packages.test_modules->clear()
+    asked.packages.all_modules->clear()
     var d: identity::Digest = asked.told()
-    d->texts(modules)
     let whole: ?identity::Answer = d->end()
     if whole == null {
         panic("a request names no row")

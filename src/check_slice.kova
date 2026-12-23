@@ -1,0 +1,390 @@
+//! `kova check` of a slice: what an edit can have changed is checked as a program of its own, and
+//! what is known of the rest comes from an index that an earlier check left.
+
+import std
+import std::env
+import std::mem
+import std::stderr
+import kova_compiler::c_build
+import kova_compiler::c_table
+import kova_compiler::checker
+import kova_compiler::diag
+import kova_compiler::index
+import kova_compiler::reuse
+import kova_compiler::slice
+import kova_compiler::tables
+
+// How a check is made on a slice.
+struct SlicePlan {
+    index: index::Index,
+    // What earlier rounds of the same check found to be missing.
+    more: List<slice::Wants> = List<slice::Wants>.new(),
+    // By the program's files: the index's file, for one whose text is what it was.
+    same: List<?usize>,
+    // And that of an edited one's name.
+    was: List<?usize>,
+    // The program's sources, those of edited files empty.
+    sources: List<diag::Source> = List<diag::Source>.new(),
+    before: ?slice::Stale = null,
+    // Whether an index has a place to go.
+    may_leave: bool = false,
+    // As `checker::LEAST_PARTS`.
+    parts: usize = 0,
+    headers_changed: bool = false,
+    // Whether types are written into the files that lack some.
+    types: bool = false,
+}
+
+// `later` is whether the same edit had a slice before.
+fn SlicePlan.of(
+    from: own index::Index,
+    sources: []diag::Source,
+    later: bool,
+    io: std::Io,
+) SlicePlan {
+    var same = List<?usize>.new()
+    var was = List<?usize>.new()
+    for f in checker::files_before(from, sources) {
+        was->push(f.was)
+        let speaks: bool = f.was != null && (from.file(f.was).flags & index::FILE_SAID) != 0
+        if f.same && !speaks {
+            same->push(f.was)
+        } else {
+            same->push(null)
+        }
+    }
+    let parts: usize
+    if env::get("KOVA_INTERNAL_REUSE_MIN", io) == "0" {
+        // A test wants a slice whatever it costs.
+        parts = 0
+    } else if later {
+        parts = checker::LEAST_PARTS_LATER
+    } else {
+        parts = checker::LEAST_PARTS
+    }
+    return SlicePlan{ index: own from, same: own same, was: own was, parts: parts, .. }
+}
+
+// What a check that rests on an index needs beside the program, from one round to the next.
+struct Later {
+    // The files to take an index from, by the program's text.
+    stored: List<reuse::File> = List<reuse::File>.new(),
+    // The index of an earlier round, for the next.
+    known: ?index::Index = null,
+    // Makes the next check one of a slice.
+    plan: ?SlicePlan = null,
+    // Whether a slice may leave an index.
+    may_leave: bool = false,
+    // Of the last check, if it was one of a slice.
+    run: ?SliceRun = null,
+    // And what the last one found stale, and what all rounds before found to be missing.
+    found: ?slice::Stale = null,
+    more: List<slice::Wants> = List<slice::Wants>.new(),
+}
+
+// Whether a slice says what the program does.
+enum Verdict {
+    Enough,
+    // Not yet: `why` is what more it wants.
+    Grow {
+        why: String,
+    },
+    // It can't tell. `edited` is whether the edit is why: then it is so for each later check, until
+    // there is another index.
+    Whole {
+        why: String,
+        edited: bool,
+    },
+}
+
+// What a check of a slice leaves for the question whether it says enough.
+struct SliceRun {
+    // Why it doesn't, if that is known already.
+    full: ?String = null,
+    report: List<String> = List<String>.new(),
+    program: ?slice::Program = null,
+    // What the edit makes stale.
+    found: ?slice::Stale = null,
+    // What more the slice has to have.
+    wants: slice::Wants = slice::Wants{ .. },
+    // Why what it says may not be what the program says.
+    lost: ?String = null,
+}
+
+fn (run: SliceRun).verdict(checked: CheckAttempt) Verdict {
+    let why: ?String = run.doubt(checked)
+    if why == null {
+        return Verdict.Enough
+    }
+    if run.full == null && run.lost == null && run.wants.len() != 0 {
+        return Verdict.Grow{ why: why.clone() }
+    }
+    return Verdict.Whole{ why: why.clone(), edited: run.full != null }
+}
+
+// Why what the slice says may not be all that the program says.
+fn (run: SliceRun).doubt(checked: CheckAttempt) ?String {
+    if run.full != null {
+        return run.full.clone()
+    }
+    match checked {
+        CheckAttempt.Checked => {
+            for d in checked.snapshot.diags {
+                // A trial of a fix is a check of all the program.
+                if run.lost != null || d.verify_edit != diag::VerifyEdit.None {
+                    let why: String = run.lost.clone() ?? "a fix to be tried"
+                    return "said ${d.name}: ${d.file}:${d.line}: ${why}"
+                }
+            }
+        }
+        CheckAttempt.Refused => return "said refused: ${checked.gap.reason}"
+        CheckAttempt.ReadFailed => return "said read-failed"
+    }
+    if run.wants.len() != 0 {
+        return "other: wants ${run.wants.heads.len()} heads, ${run.wants.bodies.len()} bodies"
+    }
+    return null
+}
+
+// Checks the program: a slice of it if there is an index, again with what that was found to lack, and
+// all of it if no slice can tell. `filler` gets the place for the index that a whole check leaves.
+fn (trial: mut CheckTrial)->check_in_rounds(
+    installed: own ?tables::Prefix,
+    read: own ?Read,
+    place: ?reuse::Place,
+    filler: mut ?reuse::Filler,
+    inv: mut checker::CheckInventory,
+    io: std::Io,
+) CheckAttempt!tables::RowError {
+    var checked_: CheckAttempt = try trial.input.attempt(
+        mut trial.assets,
+        own installed,
+        own read,
+        mut inv,
+        io,
+    )
+    var round: usize = 1
+    for {
+        if trial.assets.later.run == null {
+            return checked_
+        }
+        let verdict: Verdict = trial.assets.later.run.verdict(checked_)
+        var full: ?String = null
+        var edited = false
+        match verdict {
+            Verdict.Enough => {}
+            Verdict.Grow => {
+                let known: ?index::Index = trial.assets.later.run->take_index()
+                if known != null {
+                    if tells(io) {
+                        stderr::print("reuse: round ${round}: ${verdict.why}\n", io)
+                    }
+                    round += 1
+                    trial.assets.later->grow(own known)
+                    checked_ = trial.input.run_with_library(mut trial.assets, null, mut inv, io)
+                    continue
+                }
+                full = verdict.why.clone()
+            }
+            Verdict.Whole => {
+                full = verdict.why.clone()
+                edited = verdict.edited
+            }
+        }
+        trial.assets.later.more = List<slice::Wants>.new()
+        trial.assets.later.run.show(full, io)
+        if full == null {
+            return checked_
+        }
+        // What the program says is no reason for another index: it will be mended.
+        if edited && place != null {
+            filler.* = place.fill(io)
+        }
+        trial.assets.indexes = filler != null
+        return trial.input.run_with_library(mut trial.assets, null, mut inv, io)
+    }
+}
+
+// Makes the next check one of a slice that has what this one's wants.
+fn (l: mut Later)->grow(known: own index::Index) {
+    if l.run == null {
+        panic("a round after none")
+    }
+    l.known = own known
+    l.found = mem::replace(mut l.run.found, null)
+    let edit: ?u64
+    if l.found != null {
+        edit = l.found.edit
+    } else {
+        edit = null
+    }
+    slice::Wants.add(mut l.more, edit, l.run.wants)
+}
+
+// Whether someone wants to know how a check went.
+fn tells(io: std::Io) bool {
+    return env::get("KOVA_INTERNAL_REUSE_REPORT", io) != null
+}
+
+// Whether what every body rests on is what it was: what is asked for, and the packages.
+fn (p: SlicePlan).has_context(request: tables::Request) bool {
+    return checker::index_context(request) == p.index.context()
+}
+
+// Finds whether a C header changed: then all that names C is another thing than it was.
+fn (p: mut SlicePlan)->compare_headers(request: tables::Request, dir: String, io: std::Io) {
+    let reader = c_build::Reader{
+        build: [32]u8.filled(0),
+        inputs: c_build::Inputs.from_process(io),
+        macos_sdk: c_build::MacosSdk.new(),
+        ..
+    }
+    let t: c_table::Target = c_build::c_target(request.build_for)
+    if !headers_same(p.index.headers(), reader, t, dir, request.packages, io) {
+        p.headers_changed = true
+    }
+}
+
+// The index, for another check of a slice.
+fn (run: mut SliceRun)->take_index() ?index::Index {
+    let program: ?slice::Program = mem::replace(mut run.program, null)
+    if program == null {
+        return null
+    }
+    return (own program).into_index()
+}
+
+fn (run: SliceRun).show(full: ?String, io: std::Io) {
+    if !tells(io) {
+        return
+    }
+    if full != null {
+        stderr::print("reuse: full: ${full}\n", io)
+    }
+    for line in run.report {
+        if full == null || !line.starts_with("slice:") {
+            stderr::print("reuse: ${line}\n", io)
+        }
+    }
+}
+
+// Leaves in `sources` the edited files alone.
+fn (p: mut SlicePlan)->split(sources: mut List<diag::Source>) {
+    var edited = List<diag::Source>.new()
+    var all: List<diag::Source> = mem::replace(mut sources, List<diag::Source>.new())
+    for i, old in p.same {
+        let src: diag::Source = mem::replace(mut all[i], diag::Source.empty())
+        if old == null {
+            edited->push(own src)
+            p.sources->push(diag::Source.empty())
+        } else {
+            p.sources->push(own src)
+        }
+    }
+    sources.* = own edited
+}
+
+// The slice's units, from those of the edited files. `spoke` are the files that got a message as they
+// were read.
+fn (p: own SlicePlan).units(
+    edited: own List<tables::Unit>,
+    spoke: []String,
+    tests: bool,
+    io: std::Io,
+) ?checker::SliceUnits {
+    let plan: SlicePlan = own p
+    var units: List<tables::Unit> = own edited
+    var whole = List<?tables::Unit>.new()
+    for old in plan.same {
+        if old == null {
+            let next: ?tables::Unit = units->pop_first()
+            whole->push(own next)
+        } else {
+            whole->push(null)
+        }
+    }
+    return checker::slice_units(
+        own plan.index,
+        own plan.sources,
+        plan.same,
+        plan.was,
+        plan.more,
+        own whole,
+        spoke,
+        own plan.before,
+        plan.parts,
+        plan.headers_changed,
+        plan.types,
+        plan.may_leave,
+        tests,
+        io,
+    )
+}
+
+// `KOVA_INTERNAL_SLICE=each`: after a check of the whole program, checks every body alone in a slice
+// and says what that said, which must be nothing where the program says nothing. `each/N` takes
+// every Nth of them.
+fn (trial: mut CheckTrial)->check_each(
+    parts: []List<u8>,
+    sources: []diag::Source,
+    inv: mut checker::CheckInventory,
+    io: std::Io,
+) {
+    let asked: ?String = env::get("KOVA_INTERNAL_SLICE", io)
+    if asked == null || !asked.starts_with("each") {
+        return
+    }
+    let step: usize = usize.parse(asked.trim_prefix("each/")) ?? 1
+    let shown: index::Index = index::Index.of(parts.clone())
+    for file in 0..<shown.files() {
+        let f: index::File = shown.file(file)
+        for row in f.first..<f.end {
+            let d: index::Declaration = shown.declaration(row)
+            if d.open == d.end || usize(row) % step != 0 {
+                continue
+            }
+            var same = List<?usize>.new()
+            for i in 0..<shown.files() {
+                same->push(i)
+            }
+            trial.assets.later.plan = SlicePlan{
+                index: index::Index.of(parts.clone()),
+                more: List<slice::Wants>.from([slice::Wants{ bodies: List<u32>.from([row]), .. }]),
+                same: same.clone(),
+                was: own same,
+                ..
+            }
+            trial.assets.later.run = null
+            let tried: CheckAttempt = trial.input.run_with_library(
+                mut trial.assets,
+                null,
+                mut inv,
+                io,
+            )
+            let src: diag::Source = sources[file]
+            var said = "silent"
+            if trial.assets.later.run != null {
+                said = trial.assets.later.run.doubt(tried) ?? "silent"
+            }
+            match tried {
+                CheckAttempt.Checked => {
+                    if tried.snapshot.diags.len() != 0 {
+                        let first: diag::Diagnostic = tried.snapshot.diags[0]
+                        said = "said ${first.name}: ${first.file}:${first.line}: ${first.message}"
+                    }
+                }
+                _ => {}
+            }
+            stderr::print(
+                "reuse: alone: ${src.name} ${slice::shown_name(src.text, d)}: ${said}\n",
+                io,
+            )
+        }
+    }
+}
+
+// Whether `check_each` is asked for, which needs the program's index.
+fn wants_each(io: std::Io) bool {
+    let asked: ?String = env::get("KOVA_INTERNAL_SLICE", io)
+    return asked != null && asked.starts_with("each")
+}

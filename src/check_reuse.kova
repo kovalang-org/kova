@@ -25,60 +25,131 @@ fn (t: CheckTarget).reuse(
     library: StdInputs,
     io: std::Io,
 ) reuse::Found {
-    return t.kept_in("KOVA_INTERNAL_REUSE_DIR", "check", resolved, input, library, io)
+    let place: ?reuse::Place = t.place_of(
+        "KOVA_INTERNAL_REUSE_DIR",
+        "check",
+        resolved,
+        input,
+        library,
+        io,
+    )
+    if place == null {
+        return reuse::Found.Alone
+    }
+    return place.open(place.least, io)
 }
 
-// The same for its index, where `KOVA_INTERNAL_INDEX_DIR` names a directory.
-fn (t: CheckTarget).index_file(
+// Where this worktree leaves an index, if `KOVA_INTERNAL_INDEX_DIR` names a directory. A check takes the
+// nearest one that a worktree of the project left, and leaves one itself only if none was near enough.
+fn (t: CheckTarget).index_place(
     resolved: ResolvedTarget,
     input: CheckInput,
     library: StdInputs,
     io: std::Io,
-) reuse::Found {
-    return t.kept_in("KOVA_INTERNAL_INDEX_DIR", "index", resolved, input, library, io)
+) ?reuse::Place {
+    var place: ?reuse::Place = t.place_of(
+        "KOVA_INTERNAL_INDEX_DIR",
+        "index",
+        resolved,
+        input,
+        library,
+        io,
+    )
+    if place == null {
+        return null
+    }
+    let dir: ?String!std::IoError = fs::realpath(resolved.dir, io)
+    if dir.error != null || dir == null {
+        return null
+    }
+    place.variant = own dir
+    return place
+}
+
+// Of a program with more than one part in so many of its text in files that differ, no slice is tried:
+// one that left an index would have all of them, and be too large (`checker::LEAST_PARTS`).
+const NEAR_PARTS: usize = 5
+
+// An index, and how far its program is from this one.
+struct Nearest {
+    index: index::Index,
+    far: usize,
+    // How much text this one has.
+    size: usize,
+}
+
+fn (n: Nearest).is_far(io: std::Io) bool {
+    // A test wants a slice whatever it costs.
+    if env::get("KOVA_INTERNAL_REUSE_MIN", io) == "0" {
+        return false
+    }
+    return n.far > n.size / NEAR_PARTS
+}
+
+// The index of the earlier program that is nearest to this one, by the sizes of the files. Null if none
+// is whole.
+fn nearest_index(stored: own List<reuse::File>, context: [2]u64, sources: []diag::Source) ?Nearest {
+    let sizes: Map<u64, usize> = checker::sizes_by_file(sources)
+    var size: usize = 0
+    for one in sizes.values() {
+        size += one
+    }
+    var left: List<reuse::File> = own stored
+    for left.len() != 0 {
+        var best: usize = 0
+        var least: ?usize = null
+        for i, file in left {
+            let far: ?usize = index::distance(file, context, sizes)
+            if far != null && (least == null || far < least) {
+                best = i
+                least = far
+            }
+        }
+        let file: reuse::File = left->remove_at(best)
+        let found: ?index::Index = index::Index.open(own file)
+        if found != null {
+            return Nearest{ index: own found, far: least ?? usize.MAX, size: size }
+        }
+    }
+    return null
 }
 
 // Writes the index that a check made, or says why there is none if someone wants to know.
+// `none` is why there can't be one.
 fn write_index(
     filler: own reuse::Filler,
     parts: ?List<List<u8>>,
     headers: ?List<u8>,
-    habits: bool,
-    refused: bool,
+    none: ?String,
     io: std::Io,
 ) {
-    var why = ""
-    if parts != null && headers != null {
+    let report: String
+    if none != null {
+        report = "not written: ${none}"
+    } else if parts != null && headers != null {
         var file: reuse::Filler = own filler
         index::write_parts(parts, headers, mut file, io)
-        if !(own file).publish(io) {
-            why = "the file can't be put in place"
+        if (own file).publish(io) {
+            report = "written"
+        } else {
+            report = "not written: the file can't be put in place"
         }
-    } else if refused {
-        why = "the check was refused"
-    } else if habits {
-        why = "a file declares habits"
     } else {
-        why = "the program has an error"
+        report = "not written: the check made none"
     }
-    if env::get("KOVA_INTERNAL_REUSE_REPORT", io) == null {
-        return
-    }
-    if why == "" {
-        stderr::print("reuse: index: written\n", io)
-    } else {
-        stderr::print("reuse: index: not written: ${why}\n", io)
+    if tells(io) {
+        stderr::print("reuse: index: ${report}\n", io)
     }
 }
 
-fn (t: CheckTarget).kept_in(
+fn (t: CheckTarget).place_of(
     variable: String,
     command: String,
     resolved: ResolvedTarget,
     input: CheckInput,
     library: StdInputs,
     io: std::Io,
-) reuse::Found {
+) ?reuse::Place {
     let dir: ?String = env::get(variable, io)
     if (
         dir == null
@@ -91,19 +162,19 @@ fn (t: CheckTarget).kept_in(
         || resolved.stem != null
         || resolved.layout_scope != null
     ) {
-        return reuse::Found.Alone
+        return null
     }
     let least: usize = usize.parse(env::get("KOVA_INTERNAL_REUSE_MIN", io) ?? "") ?? reuse::LEAST
     let size: usize = input.source_size(least, io)
     if size < least {
-        return reuse::Found.Alone
+        return null
     }
     let project: ?String = reuse::project_of(resolved.dir, io)
     let producer: ?CacheProducer = cache_producer(library.build, library.digest, io)
     if project == null || producer == null {
-        return reuse::Found.Alone
+        return null
     }
-    let place = reuse::Place{
+    return reuse::Place{
         dir: dir.clone(),
         compiler: producer.key(t.build_for, "reuse"),
         project: own project,
@@ -116,7 +187,6 @@ fn (t: CheckTarget).kept_in(
         wait: 0s,
         ..
     }
-    return place.open(size, io)
 }
 
 // The bytes of the program's own source, or `enough` once there are as many.

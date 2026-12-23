@@ -6,6 +6,8 @@ import std
 import kova_compiler::ast
 import kova_compiler::checked
 import kova_compiler::diag
+import kova_compiler::index
+import kova_compiler::slice
 import kova_compiler::tables
 
 enum ForeignNode implements std::Equality, std::Hash {
@@ -119,10 +121,41 @@ fn (g: ForeignReachGraph).proved(
     input: mut BodyInput,
     bodies: checked::Bodies,
     units: []tables::Unit,
+    known: ?slice::Known,
+    left: Omitted,
 ) bool!tables::RowError {
     var none = diag::DiagnosticList{ .. }
-    try g.validate(mut templates, mut input, bodies, units, mut none)
-    return none.items.len() == 0
+    try g.validate(mut templates, mut input, bodies, units, known, left, mut none)
+    if none.items.len() != 0 {
+        return false
+    }
+    if known == null || !known.program.has_c_marks() {
+        return true
+    }
+    var installed = Map<u32, ForeignReachBody>.new()
+    for row in left.bodies(known) {
+        if known.program.row(row).has(index::MARKED_FOR_C) {
+            let uses: ?BodyUses = left.uses_of(known, ABSENT | row)
+            if (
+                uses == null
+                || !try g.reaches_c(
+                    mut installed,
+                    mut templates,
+                    mut input,
+                    bodies,
+                    uses.reach_body(),
+                    known,
+                    left,
+                )
+            ) {
+                // It can by what it holds, which the index doesn't tell of a call.
+                if !known.reach_is_same(row) {
+                    return false
+                }
+            }
+        }
+    }
+    return true
 }
 
 fn (g: mut ForeignReachGraph)->forget_kept() {
@@ -163,6 +196,8 @@ fn (g: ForeignReachGraph).validate(
     input: mut BodyInput,
     bodies: checked::Bodies,
     units: []tables::Unit,
+    known: ?slice::Known,
+    left: Omitted,
     diags: mut diag::DiagnosticList,
 ) !tables::RowError {
     var installed = Map<u32, ForeignReachBody>.new()
@@ -176,10 +211,24 @@ fn (g: ForeignReachGraph).validate(
         ) {
             continue
         }
-        if try g.reaches_c(mut installed, mut templates, mut input, bodies, root.info) {
+        if try g.reaches_c(
+            mut installed,
+            mut templates,
+            mut input,
+            bodies,
+            root.info,
+            known,
+            left,
+        ) {
             continue
         }
         let d: ast::Decl = u.file.decls[root.job.decl]
+        if root.info.kept && known != null {
+            let row: ?u32 = known.row_at(root.job.unit, tables::starts_at(d))
+            if row != null && known.reach_is_same(row) {
+                continue
+            }
+        }
         match d {
             ast::Decl.Func => root.report(u, d.value, mut diags)
             ast::Decl.Test => {
@@ -270,6 +319,8 @@ fn (g: ForeignReachGraph).reaches_c(
     input: mut BodyInput,
     bodies: checked::Bodies,
     root: ForeignReachBody,
+    known: ?slice::Known,
+    left: Omitted,
 ) bool!tables::RowError {
     var pending = List<ForeignNode>.new()
     var seen = Set<ForeignNode>.new()
@@ -324,6 +375,12 @@ fn (g: ForeignReachGraph).reaches_c(
                     body = installed.get(node.slot).clone()
                 } else {
                     body = g.functions.get(node.slot).clone()
+                }
+                if body == null && known != null {
+                    let uses: ?BodyUses = left.uses_of(known, node.slot)
+                    if uses != null {
+                        body = uses.reach_body()
+                    }
                 }
                 if body == null {
                     return true

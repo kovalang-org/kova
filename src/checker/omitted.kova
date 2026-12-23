@@ -1,0 +1,256 @@
+//! What the passes over a package know of the bodies that a check leaves out, by the index of an earlier
+//! one. A function that isn't in the program's slice has no slot: a number of its row stands for it.
+//! What a pass finds to say about such a declaration it can't say without it: then the declaration is
+//! wanted in the slice.
+
+import kova_compiler::cells
+import kova_compiler::index
+import kova_compiler::slice
+import kova_compiler::tables
+
+// Above all slots.
+const ABSENT: u32 = 1 << 31
+
+// What the pass over the instances is told of a slice, and what it lacks. A type's own functions are
+// checked for whoever leads to the type, and with a body that the slice doesn't have nobody sees where
+// that leads.
+struct SliceInstances {
+    // By the package's signatures: today's row of a body that is left out, or `NONE`.
+    rows: List<u32>,
+    // The slots of the bodies that the slice has and that something led to before: a type's own function,
+    // of which what leads to it may not be in the slice.
+    live: List<u32> = List<u32>.new(),
+    // Those among `rows` that an instance was made of.
+    made: Set<usize> = Set<usize>.new(),
+    // The types to be held as if a body that is reached had a value of each: see `slice/derived.kova`.
+    types: List<u32> = List<u32>.new(),
+}
+
+struct Omitted {
+    // By today's rows, the functions declared there: a pair's halves are one row.
+    slots: Map<u32, List<u32>> = Map<u32, List<u32>>.new(),
+    // By today's rows, whether the slice has the declaration.
+    present: List<bool> = List<bool>.new(),
+}
+
+fn Omitted.of(
+    known: slice::Known,
+    units: []tables::Unit,
+    jobs: []PackageJob,
+    first_slot: u32,
+) Omitted {
+    var out = Omitted{ present: List<bool>.filled(known.stale.len(), false), .. }
+    for job in jobs {
+        let row: ?u32 = row_of(known, job, units)
+        if row != null && !job.test_ && job.slot >= first_slot {
+            if !out.slots.contains(row) {
+                out.slots->put(row, List<u32>.new())
+            }
+            out.slots->at(row)->push(job.slot)
+        }
+    }
+    for k, u in units {
+        for d in u.file.decls {
+            let row: ?u32 = known.row_at(k, tables::starts_at(d))
+            if row != null {
+                out.present[usize(row)] = true
+            }
+        }
+    }
+    return out
+}
+
+fn row_of(known: slice::Known, job: PackageJob, units: []tables::Unit) ?u32 {
+    return known.row_at(job.unit, tables::starts_at(units[job.unit].file.decls[job.decl]))
+}
+
+// By job, what the bodies do that needn't be checked.
+fn (l: Omitted).spared(
+    known: slice::Known,
+    units: []tables::Unit,
+    jobs: []PackageJob,
+) List<?BodyUses> {
+    var out = List<?BodyUses>.filled(jobs.len(), null)
+    for k, job in jobs {
+        let row: ?u32 = row_of(known, job, units)
+        if row == null {
+            continue
+        }
+        if units[job.unit].body_unread(job.decl) {
+            let old: ?u32 = known.program.row_before(row)
+            if old == null {
+                panic("a new body is left unread")
+            }
+            out[k] = l.uses(known, old)
+        }
+    }
+    return out
+}
+
+// What a body does by its row in the index.
+fn (l: Omitted).uses(known: slice::Known, old: u32) BodyUses {
+    var uses = BodyUses{ calls_c: known.calls_c(old), .. }
+    for use in known.uses(old) {
+        let of: ?List<u32> = l.slots.get(use[0])
+        if of != null {
+            for slot in of {
+                uses->add(slot, use[1])
+            }
+        } else if l.is_absent(use[0]) {
+            uses->add(ABSENT | use[0], use[1])
+        }
+        // Else what an interface asks for, which has no body. What it leads to is taken as reached.
+    }
+    return uses
+}
+
+fn (uses: mut BodyUses)->add(slot: u32, how: u32) {
+    if (how & index::CALLED) != 0 {
+        uses.named->push(slot)
+    }
+    if (how & index::TAKEN) != 0 {
+        uses.values->push(slot)
+    }
+    if (how & index::REACHED) != 0 {
+        uses.reached->push(slot)
+    }
+}
+
+fn (l: Omitted).is_absent(row: u32) bool {
+    return !l.present[usize(row)]
+}
+
+// Of what stands for a declaration that isn't in the slice.
+fn (l: Omitted).uses_of(known: slice::Known, slot: u32) ?BodyUses {
+    if slot < ABSENT {
+        return null
+    }
+    let old: ?u32 = known.program.row_before(slot - ABSENT)
+    if old == null {
+        return null
+    }
+    return l.uses(known, old)
+}
+
+// The functions and tests of today that aren't in the slice, by row.
+fn (l: Omitted).bodies(known: slice::Known) List<u32> {
+    var out = List<u32>.new()
+    for i in 0..<known.program.files.len() {
+        let rows: index::Rows = known.program.rows_of(i)
+        for row in rows.from..<rows.end {
+            if !l.present[row] {
+                let kind: u32 = known.program.row(u32(row)).kind()
+                if kind == index::Kind.Function.tag() || kind == index::Kind.Test.tag() {
+                    out->push(u32(row))
+                }
+            }
+        }
+    }
+    return out
+}
+
+// Adds those that nothing uses now, for what is said of them.
+fn (l: Omitted).want_unused(known: slice::Known, called: Set<u32>, wanted: mut List<u32>) {
+    for row in l.bodies(known) {
+        let d: index::Declaration = known.program.row(row)
+        if (
+            d.kind() == index::Kind.Function.tag()
+            && (d.flags & (index::PUBLIC | index::MAIN | index::EXPORT)) == 0
+            && !known.program.is_fixed(row)
+            && !called.contains(ABSENT | row)
+        ) {
+            wanted->push(row)
+        }
+    }
+    var types = List<u32>.new()
+    known.unused_types(mut types)
+    for row in types {
+        if l.is_absent(row) {
+            wanted->push(row)
+        }
+    }
+}
+
+// Adds who calls one of `lacking`, functions that can't do all that they have to: then the caller may
+// lack that too, and an unused parameter of it isn't one.
+fn (l: Omitted).want_callers(known: slice::Known, lacking: []u32, wanted: mut List<u32>) {
+    if lacking.len() == 0 {
+        return
+    }
+    for row in l.bodies(known) {
+        let uses: ?BodyUses = l.uses_of(known, ABSENT | row)
+        if uses != null {
+            for target in uses.named {
+                if lacking.contains(target) {
+                    wanted->push(row)
+                    break
+                }
+            }
+        }
+    }
+}
+
+fn SliceInstances.of(
+    known: slice::Known,
+    units: []tables::Unit,
+    jobs: []PackageJob,
+    first_slot: u32,
+    count: usize,
+    types: tables::TypeStore,
+    declaring: cells::Declarations,
+) SliceInstances {
+    var out = SliceInstances{ rows: List<u32>.filled(count, index::NONE), .. }
+    for job in jobs {
+        let row: ?u32 = row_of(known, job, units)
+        if row == null || job.test_ {
+            continue
+        }
+        if units[job.unit].body_unread(job.decl) {
+            out.rows[usize(job.slot - first_slot)] = row
+        } else if known.was_live(row) {
+            out.live->push(job.slot)
+        }
+    }
+    for i in types.program_types(declaring) {
+        let r: tables::TypeRow = types.row(i)
+        match r.src {
+            tables::SourceRef.File => {
+                let row: ?u32 = known.row_at(usize(r.src.index), r.name_start.at())
+                if (
+                    row != null
+                    && (known.found.derived.contains(row) || known.differing.contains(row))
+                ) {
+                    out.types->push(i)
+                }
+            }
+            _ => {}
+        }
+    }
+    return out
+}
+
+// Adds the bodies that nothing led to in the index's check, and those that an instance needs. What
+// is said of an instance says who is to blame, so an earlier check had nothing to say of either.
+fn (s: SliceInstances).want(
+    known: slice::Known,
+    left: Omitted,
+    rows: []VisitRow,
+    reached: Set<u32>,
+    wants: mut slice::Wants,
+) {
+    for i, row in s.rows {
+        if row == index::NONE {
+            continue
+        }
+        if s.made.contains(i) {
+            wants.heads->push(row)
+        } else if rows[i].reached && !known.was_live(row) {
+            wants.bodies->push(row)
+        }
+    }
+    for row in left.bodies(known) {
+        if reached.contains(ABSENT | row) && !known.was_live(row) {
+            wants.bodies->push(row)
+        }
+    }
+}

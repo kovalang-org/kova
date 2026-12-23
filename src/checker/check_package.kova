@@ -2,6 +2,7 @@
 //! boundaries that the command cannot check yet, not errors in the program.
 
 import std
+import std::math
 import std::mem
 import kova_compiler::ast
 import kova_compiler::cells
@@ -10,6 +11,7 @@ import kova_compiler::diag
 import kova_compiler::identity
 import kova_compiler::index
 import kova_compiler::lexer
+import kova_compiler::slice
 import kova_compiler::std_assets
 import kova_compiler::tables
 
@@ -34,6 +36,8 @@ struct Collected {
     // Which private types and constants each file uses, if someone wants to know.
     notes_uses: bool = false,
     file_uses: List<DeclarationUse> = List<DeclarationUse>.new(),
+    // As in `PackageImage`.
+    known: ?slice::Known = null,
     // The checked defaults with their trees, for the library's image.
     values: tables::DeclarationValues = tables::DeclarationValues{ .. },
 }
@@ -54,7 +58,9 @@ fn pass_one(
     let first_diag: usize = diags.items.len()
     let types: mut tables::TypeStore = mut table.input.types
     var declared: Declared = try collect_scopes(declaring, units, request, mut types, mut diags)
+    let twins: cells::Speaking = cells::Speaking.of(cells::PackagePass.Twins)
     expand_twins(mut units, mut diags)
+    (own twins).end()
     let prefix: ?tables::Prefix = types.installed()
     let texts: cells::Reader = cells::Reader.package(cells::PackagePass.Usage)
     let first_slot: u32
@@ -83,6 +89,7 @@ fn pass_one(
         units,
         declared.files,
         table.notes_uses,
+        table.known,
         mut table.file_uses,
         mut table.unused_decls,
     )
@@ -336,9 +343,9 @@ fn index_package_methods(
 // repair can read `k` there too: the open file gets a copy of the arena, so
 // one file at a time has two. An open file has no unread body: a message about one can depend on
 // its statements, and on what its file's other bodies call. The references of both trees stay the
-// same, as neither reads a body that the other doesn't.
-fn (c: mut Rules)->open_unit(u: mut tables::Unit, k: usize) {
-    if u.has_unread() {
+// same, as neither reads a body that the other doesn't. In a slice such a message is never shown.
+fn (c: mut Rules)->open_unit(u: mut tables::Unit, k: usize, slice: bool) {
+    if !slice && u.has_unread() {
         c.input.files->read_bodies_of(k)
         let whole: tables::Unit = c.input.files.unit(k)
         u.src = whole.src.clone()
@@ -391,7 +398,13 @@ pub fn check_package(
     annotations: mut Typed,
     io: std::Io,
 ) ?tables::CheckGap!tables::RowError {
+    let watched = cells::Watched.begin()
     let first_diag: usize = diags.items.len()
+    // Files of which something is said that isn't of a declaration.
+    var said_of = Set<String>.new()
+    for d in diags.items {
+        said_of->add(d.file.clone())
+    }
     let producing: bool = (
         prefix == null && request.purpose == tables::Purpose.Fast && image.pack_hints == null
     )
@@ -412,6 +425,7 @@ pub fn check_package(
         input: BodyInput.new(tables::TypeStore.new(own prefix)),
         workspace: BodyWorkspace.new(),
         notes_uses: image.indexes,
+        known: mem::replace(mut image.known, null),
         ..
     }
     let declaring = cells::Declarations.new()
@@ -426,6 +440,10 @@ pub fn check_package(
         annotations.rechecked,
         io,
     )
+    image.known = mem::replace(mut declared.known, null)
+    if image.answers != null && image.known != null {
+        image.answers->judge_heads(image.known, units, declared.input.types, diags.items)
+    }
     match pass {
         Pass.Diagnosed => {
             image.library = declared.input.types->take_installed(declaring)
@@ -447,6 +465,7 @@ pub fn check_package(
     var workspace: BodyWorkspace = own declared.workspace
     workspace.walk.builtins->index_package_builtins(input)
     input.demand = body_demand(request, image, inventory, producing, shared_arena)
+    let exports: cells::Speaking = cells::Speaking.of(cells::PackagePass.Exports)
     let exports_gap: ?tables::CheckGap = image->export_constants(
         declaring,
         units,
@@ -454,6 +473,7 @@ pub fn check_package(
         request.library,
         mut diags,
     )
+    (own exports).end()
     if exports_gap != null {
         return exports_gap
     }
@@ -525,7 +545,7 @@ pub fn check_package(
     var mono = CheckMono{
         walk: WitnessReplay.new(first_slot, input.types.package_signatures().len()),
         every: release,
-        records: cells::records_reads(),
+        records: cells::records_reads() && !image.slice,
         ..
     }
     var endless = EndlessGraph{ .. }
@@ -534,7 +554,12 @@ pub fn check_package(
     var marks = ForeignReachGraph{ .. }
     // Declaration errors can hide calls in any function or test.
     let declarations_erred: bool = has_error(diags.items)
-    let c_marked: bool = package_has_c_mark(functions.jobs, units)
+    // Of a file that isn't read to its end not every body has a declaration around it.
+    let indexes_erred: bool = image.indexes_any && first_diag == 0
+    let c_marked: bool = (
+        package_has_c_mark(functions.jobs, units)
+        || (image.known != null && image.known.program.has_c_marks())
+    )
     workspace.walk.demands.c_marked = c_marked
     // Bind the package stores once and the parsed tree once per file.
     // Even a refusal must return the active file to the caller.
@@ -542,10 +567,28 @@ pub fn check_package(
     var unparsed = false
     var walk_error: ?tables::CheckGap!tables::RowError = null
     input.types->seal(declaring)
+    if image.known != null && image.answers != null {
+        let differing: List<u32> = differing_types(declaring, image.known, input.types)
+        image.known.differing = differing.clone()
+        let program: slice::Program = image.known.program
+        let held: List<slice::Holder> = program.holders_of(differing, image.known.stale)
+        image.answers->want_whole(differing)
+        for h in held {
+            image.answers->want_whole([h.row])
+        }
+        for h in image.known->check_too(program.bodies_among(held)) {
+            image.answers.wants.bodies->push(h.row)
+            image.again->push(shown_holder(image.known.program, image.answers.texts, h))
+        }
+        if image.answers.wants.len() != 0 {
+            image.library = input.types->take_installed(declaring)
+            return null
+        }
+    }
     let records: bool = mono.records && !image.keep && !producing
     var draft: ?IndexDraft = null
-    if image.indexes && !declarations_erred && !image.keep && !producing {
-        draft = IndexDraft.of(units, functions.jobs, input.types, declared.file_uses)
+    if image.indexes && (diags.items.len() == 0 || indexes_erred) && !image.keep && !producing {
+        draft = IndexDraft.of(units, functions.jobs, input.types, declared.file_uses, interfaces)
     }
     let texts: List<FileTexts> = mem::replace(mut image.texts, List<FileTexts>.new())
     let declared_now: ?identity::Answer
@@ -573,7 +616,8 @@ pub fn check_package(
         cells::forget_notes()
     }
     let stale: List<bool>
-    // By job, whether its body is left out.
+    // By job, what a body that is left out does, and whether one is.
+    var spared = List<?BodyUses>.filled(bodies, null)
     var kept = List<bool>.filled(bodies, false)
     // Without a question asked, to be compared at the end if someone wants to know.
     var unasked: ?Compared = null
@@ -605,52 +649,80 @@ pub fn check_package(
             for k, job in functions.jobs {
                 let same: ?u32 = compared.unchanged[k]
                 // An instance is made from its template's checked body.
-                if same == null || job.scope.len() != 0 {
-                    continue
+                if same != null && job.scope.len() == 0 {
+                    spared[k] = earlier.body_uses(same, compared.slots)
                 }
-                let uses: BodyUses = earlier.body_uses(same, compared.slots)
-                if c_marked {
-                    marks->finish(
-                        job,
-                        units[job.unit].file.decls[job.decl],
-                        units[job.unit].src,
-                        "",
-                        uses.reach_body(),
-                    )
-                }
-                if job.is_main {
-                    image.main = job.slot
-                }
-                if !job.test_ {
-                    mono.walk.rows[usize(job.slot - first_slot)].visited = true
-                }
-                reach->record(
-                    job,
-                    "",
-                    job.is_root(units[job.unit].src, image.tests),
-                    uses.reached.clone(),
-                    0,
-                    0,
-                )
-                for value in uses.values {
-                    authority.function_values->add(value)
-                }
-                job.record_calls(uses.named, mut called, mut calls_itself)
-                warned->push(RulesWarned.kept(job, uses))
-                kept[k] = true
-                image.kept += 1
             }
         }
         stale = own compared.stale
     } else {
         stale = List<bool>.new()
     }
+    var left = Omitted{ .. }
+    if image.known != null && !image.keep {
+        left = Omitted.of(image.known, units, functions.jobs, first_slot)
+        spared = left.spared(image.known, units, functions.jobs)
+        for row in image.known.starts {
+            if left.is_absent(row) {
+                reach.roots->push(ABSENT | row)
+            }
+        }
+        for row in left.bodies(image.known) {
+            let uses: ?BodyUses = left.uses_of(image.known, ABSENT | row)
+            if uses != null {
+                for value in uses.values {
+                    authority.function_values->add(value)
+                }
+                for target in uses.named {
+                    if target != (ABSENT | row) {
+                        called->add(target)
+                    }
+                }
+            }
+        }
+    }
+    for k, job in functions.jobs {
+        let uses: ?BodyUses = spared[k]
+        if uses == null {
+            continue
+        }
+        if c_marked {
+            marks->finish(
+                job,
+                units[job.unit].file.decls[job.decl],
+                units[job.unit].src,
+                "",
+                uses.reach_body(),
+            )
+        }
+        if job.is_main {
+            image.main = job.slot
+        }
+        if !job.test_ {
+            mono.walk.rows[usize(job.slot - first_slot)].visited = true
+        }
+        reach->record(
+            job,
+            "",
+            job.is_root(units[job.unit].src, image.tests),
+            uses.reached.clone(),
+            0,
+            0,
+        )
+        for value in uses.values {
+            authority.function_values->add(value)
+        }
+        job.record_calls(uses.named, mut called, mut calls_itself)
+        warned->push(RulesWarned.kept(job, uses))
+        kept[k] = true
+        image.kept += 1
+    }
     workspace.rules->exchange_job(mut input, mut image.module.bodies, mut diags)
     let backwards: bool = request.backwards && !producing
     // The second round is for the bodies left out in the first, if they are needed after all.
     for turn in 0..<(2 * bodies) {
         if turn == bodies {
-            if image.kept == 0 || !c_marked {
+            if image.kept == 0 || !c_marked || image.slice {
                 break
             }
             // A mark's declaration is read, so no file may be open.
@@ -667,6 +739,8 @@ pub fn check_package(
                 mut workspace.rules.input,
                 workspace.rules.out,
                 units,
+                image.known,
+                left,
             )
             if proved.error != null {
                 walk_error = proved.error
@@ -706,12 +780,13 @@ pub fn check_package(
             let active: mut BodyInput = mut workspace.rules.input
             file_context(files[k], u, u32(k), mut active)
             bindings->activate(declaring, k, units, functions, mut active.types)
-            workspace.rules->open_unit(mut units[k], k)
+            workspace.rules->open_unit(mut units[k], k, image.slice)
             cells::close_declarations()
         }
         let reader: cells::Reader = body_reader(workspace.rules.input.scope)
         let active: mut BodyInput = mut workspace.rules.input
-        active.request_types = units[k].typed && (fast || annotations.rechecked)
+        // An index has to know each body that lacks types to be written, after an error too.
+        active.request_types = units[k].typed && (fast || annotations.rechecked || draft != null)
         active.span = job.span
         active.fact_key = checked::FactKey{ ordinal: job.slot, test_: job.test_, .. }
         active.is_main = false
@@ -719,6 +794,7 @@ pub fn check_package(
         active.result = null
         active.view = null
         active.twin = false
+        active.marks_left_out = draft != null
         active.fixed_by = null
         active.place = checked::ResultPlace.None
         active.name = ""
@@ -768,6 +844,7 @@ pub fn check_package(
         }
         let first_expr: u32 = workspace.rules.out.expr_count()
         let first_stmt: u32 = workspace.rules.out.stmt_count()
+        let began: checked::ValuesMark = workspace.rules.out.values_mark()
         if inventory.enabled {
             inventory.bodies_reached += 1
         }
@@ -832,6 +909,7 @@ pub fn check_package(
             }
         }
         let outcome: BodyOutcome = r
+        let untyped: bool = workspace.typed.len() != 0
         if result_input.request_types {
             annotations->publish_entries(mut workspace.typed)
         }
@@ -1081,7 +1159,17 @@ pub fn check_package(
             before,
             errors_end,
         )
+        let noted: bool = cells::all_noted()
         (own reader).end()
+        if image.answers != null && image.known != null {
+            let asked: List<u32> = cells::last_asked()
+            let types: tables::TypeStore = workspace.rules.input.types
+            if workspace.rules.diags.items.len() != before || workspace.typed.len() != 0 {
+                image.answers->judge(image.known, types, asked, noted)
+            } else {
+                image.answers->judge_silent(image.known, types, asked)
+            }
+        }
         if records || draft != null {
             // An inserted type rewrites the source.
             silent = (
@@ -1090,13 +1178,31 @@ pub fn check_package(
                 && workspace.lacks == 0
                 && authority.candidates.len() == candidates
             )
-            if draft != null && !silent {
-                draft->said(nth)
-            }
         }
         if records {
             let text: identity::Answer = body_text(workspace.rules.src, workspace.rules.file, job)
             mono.log->take(mono.body_of(job), silent, text, nth)
+        }
+        if draft != null {
+            // Once the notes are taken: what the index asks isn't what the body asked.
+            cells::open_declarations()
+            let types: tables::TypeStore = workspace.rules.input.types
+            let retained: ?checked::Bodies
+            if job.test_ {
+                retained = null
+            } else {
+                // A body whose defaults depend on its instance took all that was checked with it.
+                retained = mono.retained.get(usize(job.slot - first_slot))
+            }
+            if retained != null {
+                draft->values(nth, job.callee, retained, began, types)
+            } else {
+                draft->values(nth, job.callee, workspace.rules.out, began, types)
+            }
+            cells::close_declarations()
+            if untyped || !silent {
+                draft->said(nth)
+            }
         }
     }
     // No reader from here on, but in the pass over the instances (`CheckMono.specialize`), where each
@@ -1218,9 +1324,42 @@ pub fn check_package(
         }
         return frozen
     }
-    let reached: Set<u32> = reach.mark(mut diags.items, mut image, interfaces)
+    let reached: Set<u32> = reach.mark(mut diags.items, mut image, interfaces, left)
+    let before_endless: usize = diags.items.len()
+    let endless_: cells::Speaking = cells::Speaking.of(cells::PackagePass.Endless)
     endless.endless_calls(declaring, mut input.types, units, reached, mut diags)
-    try marks.validate(mut templates, mut input, image.module.bodies, units, mut diags)
+    (own endless_).end()
+    if image.slice && diags.items.len() != before_endless {
+        // Which of them are named depends on every body.
+        image.lacks = "instances without end"
+    }
+    if image.slice {
+        if (
+            c_marked
+            && !try marks.proved(
+                mut templates,
+                mut input,
+                image.module.bodies,
+                units,
+                image.known,
+                left,
+            )
+        ) {
+            image.lacks = "a C mark"
+        }
+    } else {
+        let marks_: cells::Speaking = cells::Speaking.of(cells::PackagePass.Marks)
+        try marks.validate(
+            mut templates,
+            mut input,
+            image.module.bodies,
+            units,
+            image.known,
+            left,
+            mut diags,
+        )
+        (own marks_).end()
+    }
     try input.types.prefix_status()
     let instance_gap: ?tables::CheckGap = declaration_instance_gap(
         units,
@@ -1250,18 +1389,30 @@ pub fn check_package(
                 _ => return tables::CheckGap.of(units[0].src, 0, checker.refused.clone())
             }
         }
+        if image.answers != null && image.known != null {
+            left.want_callers(image.known, filtered, mut image.answers.wants.heads)
+        }
     }
     input.fix_callback_type_parameters(units, single_types, mut diags)
+    let authority_: cells::Speaking = cells::Speaking.of(cells::PackagePass.Authority)
     authority.warn(units, mut diags)
+    (own authority_).end()
     refine_parse_errors(input.files.all(), first_diag, mut diags.items)
-    check_import_usage(units, files, input.types, declared.imports_used, mut diags)
+    // What is said of an import, or was while the files were read, is said by a file that is read whole.
+    let unused: cells::Speaking = cells::Speaking.of(cells::PackagePass.Unused)
+    check_import_usage(units, files, input.types, declared.imports_used, mut said_of, mut diags)
     if !has_check_error(diags.items) {
         warn_unused_functions(units, functions.jobs, called, calls_itself, mut diags)
     }
+    (own unused).end()
     if !has_check_error(diags.items) {
         diags.items->append(own declared.unused_decls.items)
+        if image.answers != null && image.known != null {
+            left.want_unused(image.known, called, mut image.answers.wants.heads)
+        }
     }
     once_each_import(mut diags.items)
+    let before_instances: usize = diags.items.len()
     let slot_gap: ?tables::CheckGap = try image->publish_interface_slots(
         declaring,
         mut workspace.walk,
@@ -1284,7 +1435,22 @@ pub fn check_package(
         checker.input.source_ref = tables::SourceRef.File{ index: 0 }
         mem::swap(mut checker.out, mut image.module.bodies)
         cells::close_declarations()
-        var result: !tables::BodyError = mono->specialize(mut checker, reached, mut templates)
+        var starts: Set<u32> = reached.clone()
+        if image.known != null && image.answers != null {
+            mono.slice = SliceInstances.of(
+                image.known,
+                units,
+                functions.jobs,
+                first_slot,
+                mono.walk.declared,
+                checker.input.types,
+                declaring,
+            )
+            for slot in mono.slice.live {
+                starts->add(slot)
+            }
+        }
+        var result: !tables::BodyError = mono->specialize(mut checker, starts, mut templates)
         cells::open_declarations()
         mono->end_visit()
         mem::swap(mut checker.out, mut image.module.bodies)
@@ -1308,12 +1474,28 @@ pub fn check_package(
             }
         }
     }
+    if draft != null {
+        draft->live(mono.walk.rows, functions.jobs)
+    }
+    if image.answers != null && image.known != null && mono.slice != null {
+        mono.slice.want(image.known, left, mono.walk.rows, reached, mut image.answers.wants)
+    }
+    if image.answers != null {
+        // What instances ask isn't held against the program.
+        if diags.items.len() > before_instances {
+            image.answers->lose("said ${diags.items[before_instances].name} of an instance")
+        }
+        for sig in input.types.package_signatures() {
+            if sig.single_type_params.len() != 0 {
+                image.answers->lose("a type parameter that all calls give one type")
+                break
+            }
+        }
+    }
     input.headers->bind(null)
-    // A later check can't tell whether an error is still one that nothing reaches.
-    let erred: bool = has_error(diags.items)
     // Every type is made. No later pass has a table that this doesn't.
     let layouts: ?tables::Layouts
-    if draft != null && !erred {
+    if draft != null {
         let laid_out: tables::Layouts = input.types.layouts()
         draft->types(declaring, input.types, laid_out, backwards)
         layouts = own laid_out
@@ -1346,7 +1528,7 @@ pub fn check_package(
     }
     image.earlier = List<u8>.new()
     let found: ?Record
-    if records && !declarations_erred {
+    if records && !declarations_erred && !image.slice {
         var today: Today = Today.of(declaring, input, units)
         let log: ReadLog = mem::replace(mut mono.log, ReadLog{ .. })
         var now: Record = mono.record(
@@ -1415,7 +1597,9 @@ pub fn check_package(
         var size_out = checked::Bodies.new()
         var reader: Rules = workspace.borrow_rules(mut size_out, mut size_input, mut diags)
         mem::swap(mut sizes.units, mut units)
+        let sizes_: cells::Speaking = cells::Speaking.of(cells::PackagePass.Sizes)
         let size_result: !tables::BodyError = reader->report_sizes(mut sizes)
+        (own sizes_).end()
         mem::swap(mut sizes.units, mut units)
         input.types = own reader.input.types
         diags.* = own reader.diags
@@ -1434,16 +1618,32 @@ pub fn check_package(
     if image_gap == null && (fast || annotations.rechecked) && !has_error(diags.items) {
         image.record = own found
     }
-    if draft != null && !erred && image_gap == null && !has_error(diags.items) {
-        var modules = List<String>.new()
-        for u in units {
-            modules->push(u.src.module.clone())
+    // What is said from the instances on has no body to be checked again for it.
+    if (
+        draft != null
+        && image.indexes
+        && (image.indexes_any || (image_gap == null && diags.items.len() == before_instances))
+    ) {
+        for i, u in units {
+            if said_of.contains(u.src.name) {
+                draft.draft->said(i)
+            }
         }
-        image.index = (own draft.draft).parts(
-            index_context(request, modules),
-            draft.biggest,
-            flag_if(c_marked, index::ANY_MARK),
+        let said_any: bool = diags.items.len() != 0 || !annotations.empty()
+        var whole: index::Draft = own draft.draft
+        var biggest: u32 = draft.biggest
+        if image.slice && image.known != null {
+            whole = image.known.merged(whole)
+            // Whether a larger one is gone only a check of the whole program tells.
+            biggest = math::max(biggest, image.known.program.biggest())
+        }
+        let marked: bool = whole.any_has(index::MARKED_FOR_C)
+        image.index = (own whole).parts(
+            index_context(request),
+            biggest,
+            flag_if(marked, index::ANY_MARK),
         )
+        image.index_said = said_any
     }
     // Keep the installed slot space intact until the final layout walk.
     if image.walk != null {
@@ -1463,6 +1663,7 @@ pub fn check_package(
     if image.walk == null && !producing {
         image.library = input.types->take_installed(declaring)
     }
+    (own watched).end()
     return image_gap
 }
 
@@ -1739,12 +1940,19 @@ fn RulesWarned.kept(job: PackageJob, uses: BodyUses) RulesWarned {
     } else {
         slot = job.slot
     }
+    // One that isn't in the slice lacks nothing.
+    var calls = List<u32>.new()
+    for target in uses.named {
+        if target < ABSENT {
+            calls->push(target)
+        }
+    }
     return RulesWarned{
         unit: job.unit,
         decl: job.decl,
         slot: slot,
         lacks: 0,
-        calls: uses.named.clone(),
+        calls: own calls,
         first: 0,
         end: 0,
     }
