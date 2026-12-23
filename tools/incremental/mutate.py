@@ -8,7 +8,7 @@ import os
 from pathlib import Path
 import re
 
-KINDS = ["rename", "rename-all", "retype", "delete", "add-same-name", "import", "mark", "const", "implements", "hook", "constraint", "add-field", "field-order", "variant-order", "field-default"]
+KINDS = ["rename", "rename-all", "retype", "delete", "add-same-name", "import", "mark", "const", "implements", "hook", "constraint", "add-field", "field-order", "variant-order", "field-default", "line", "interface", "local-name"]
 
 DECL = re.compile(r"^(?:pub |export )*(fn|struct|enum|interface|const|test|type|iterator|builtin)\b")
 INT_TYPES = ["u8", "u16", "u32", "u64", "i32", "i64", "usize"]
@@ -290,6 +290,26 @@ def mutations(tree, kind, rng, modules):
                     continue
                 new = d.text[: a.start()] + b.group(0) + a.group(0) + d.text[b.end() :]
                 out.append((kind, f"{d.path}: enum {d.name} swap variants {a.group(1)}, {b.group(1)}", {d.path: tree.replaced(d, new)}))
+    elif kind == "line":
+        for d in decls:
+            if d.kind == "fn" and body_split(d)[1]:
+                head, body = body_split(d)
+                out.append((kind, f"{d.path}: a line more in fn {d.name}", {d.path: tree.replaced(d, head + "    // mx\n" + body)}))
+    elif kind == "interface":
+        for d in decls:
+            if d.kind != "interface":
+                continue
+            ms = list(re.finditer(r"^    fn .*\n", d.text, re.M))
+            for m in ms:
+                out.append((kind, f"{d.path}: interface {d.name} drops {m.group(0).strip()}", {d.path: tree.replaced(d, d.text[: m.start()] + d.text[m.end() :])}))
+            for a, b in zip(ms, ms[1:]):
+                new = d.text[: a.start()] + b.group(0) + d.text[a.end() : b.start()] + a.group(0) + d.text[b.end() :]
+                out.append((kind, f"{d.path}: interface {d.name} swaps {a.group(0).strip()}, {b.group(0).strip()}", {d.path: tree.replaced(d, new)}))
+    elif kind == "local-name":
+        # A function named like a local: the local still wins where it is one.
+        for p, t in tree.files.items():
+            for name in sorted(set(re.findall(r"\b(?:let|var) (\w{3,})[ :]", t))):
+                out.append((kind, f"{p}: fn {name}, as a local there", {p: t + f"\nfn {name}() i64 {{\n    return 1\n}}\n"}))
     return out
 
 

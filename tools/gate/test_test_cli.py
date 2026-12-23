@@ -289,6 +289,17 @@ class Fast(unittest.TestCase):
             tests = steps(Diff((path, shared)))[0]['compiler-tests']
             self.assertEqual(tests.argv[-2], 'test')
 
+    def test_the_reuse_lane_runs_once_a_command_reuses(self):
+        for path in ('src/opt/a.kova', 'tools/incremental/kit/src/low/low.kova'):
+            self.assertNotIn('reuse', steps(Diff((path,)))[0])  # drop this line with the first command in reuse.USED_BY
+            with patch.object(t, 'reuse_lanes', return_value=['a lane']):
+                planned = steps(Diff((path,)))[0]
+            self.assertEqual(planned['reuse'].argv[-len(t.REUSE_QUICK):], list(t.REUSE_QUICK))
+            self.assertTrue(t.needs_bootstrap([planned['reuse']]))
+        planned, notes = steps(Diff(()), only='reuse')
+        self.assertEqual(planned, {})
+        self.assertIn('not run: reuse: no command reuses a store yet (USED_BY in tools/incremental/reuse.py)', notes)
+
     def test_a_mir_change_runs_the_package_and_core_checks(self):
         changed = Diff(('src/mir/allocate.kova',))
         planned, notes = steps(changed)

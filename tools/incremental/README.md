@@ -1,6 +1,24 @@
 # Reused builds against fresh ones
 
-The development compiler keeps no result for one body, so what can go stale is a whole build: the executable an unchanged program reuses. `full`'s `build-pairs` lane runs [program_pairs.py](program_pairs.py).
+The development compiler reuses the executable of an unchanged program, which `full`'s `build-pairs` lane checks with [program_pairs.py](program_pairs.py). A store of single functions is being added to it; [reuse.py](reuse.py) checks that.
+
+## Functions reused from a store against clean commands
+
+`python3 tools/incremental/reuse.py KOVA MODE...` fills a store with a program's first build, in one directory, then edits the program in another and runs each command there clean and reusing. Exit code, output, diagnostics, rewritten sources and test verdicts must be the same, products byte for byte, and a test's image function by function, which no load on the machine can disturb. The project's size doesn't matter: the threshold is zero. It also counts: a command that starts over fails, and so does one that recompiles too much, since a store that never helps would otherwise look right.
+
+| Mode | Compares | Runs in |
+|---|---|---|
+| `written` | Written edits, most of them of one program that has every kind of generated code ([reuse_programs.py](reuse_programs.py), [kit](kit)): interface methods moved, dropped and reordered, imports of same-named modules swapped, values and layouts behind other declarations, lines moved, C headers, a serialized field's key, errors found only in an instance | `fast`, and the arm64 Linux and macOS lanes |
+| `programs=N` | N generated programs, four random changes each | the same with 4 programs from seed 1; `build-pairs` with 150 |
+| `random=N` | N random edits of the Kova programs under `bench/` | `build-pairs` |
+| `commits=N` | The last N commits that changed the compiler, checked, built and its test image compared, all from the store of the commit before them | `build-pairs` |
+| `cases` | Every test case, filled and then reused unchanged | `build-pairs` |
+
+Everything follows from the seed it prints (by default the checked-out commit's), and a failure prints the command that repeats it alone. `-v` shows what each edit reused.
+
+`fast`'s part, 54 edits, takes 2.5 seconds and 18 billion instructions for `check` alone, and 5.5 seconds and 70 billion for `check`, `build` and `test` (on a compiler with a trial store).
+
+**No command reuses a store yet, so no tier runs these modes**, only the comparer's own test ([test_reuse_lanes.py](../test_reuse_lanes.py)), which plants each kind of difference in a stand-in for the compiler. The change that makes `check` reuse adds it to `USED_BY` in [reuse.py](reuse.py), which turns the lanes on. That part of the file is all they know of the compiler: the commands, the variables that name a store, lift the threshold and ask for a report, and the report's form. The store must stay in use under `--no-cache` and `KOVA_INTERNAL_RESULT_HASHES`, or the lanes fail for lack of reuse. An edit that finds a new kind of fault belongs in `written`.
 
 ## Cached against uncached commands
 

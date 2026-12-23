@@ -521,13 +521,22 @@ class Native(unittest.TestCase):
 
             with patch.object(tc.subprocess, 'run', run), patch.dict('os.environ', clear=True), \
                     patch('sys.stdout', io.StringIO()) as out:
-                return tc.native_pairs('linux-arm64', self.kova), out.getvalue().splitlines()[-1]
+                return tc.native_pairs('linux-arm64', self.kova, tc.build_pairs(tc.ROOT)), out.getvalue().splitlines()[-1]
 
         self.assertEqual(verdict(), (True, 'target pairs: linux-arm64: passed'))
         for label, line in (('programs', 'program pairs: installed std passed'),
                             ('programs-live', 'program pairs: live std passed')):
             self.assertEqual(verdict(line), (False, f'target pairs: linux-arm64: FAIL: {label}: exit 0'))
         self.assertFalse(verdict(code=1)[0])
+
+    def test_reuse_lanes_run_once_a_command_reuses(self):
+        self.assertEqual(tc.reuse_lanes(), [])  # drop this line with the first command in reuse.USED_BY
+        import reuse
+        with patch.object(reuse, 'USED_BY', ('check',)):
+            quick, long = tc.reuse_lanes(), tc.reuse_lanes(long=True)
+        self.assertEqual([args for _, _, args, *_ in quick], [tc.REUSE_QUICK])
+        modes = [mode.partition('=')[0] for _, _, args, *_ in quick + long for mode in args if not mode.startswith('--')]
+        self.assertEqual(set(modes), set(reuse.MODES))
 
     def test_a_candidate_runs_every_part(self):
         candidate = self.root / 'candidate'
@@ -554,7 +563,7 @@ class Native(unittest.TestCase):
                 self.assertEqual(len(passes), len(tc.NATIVE[target].passes))
                 self.assertEqual([c.args for c in package.call_args_list], units)
                 self.assertEqual([c.args for c in pairs.call_args_list],
-                                 [(target, candidate)] if target == 'linux-arm64' else [])
+                                 [(target, candidate, [*tc.build_pairs(tc.ROOT)])] if target == 'linux-arm64' else [])
                 self.assertEqual(sum(str(candidate) in argv for argv, _ in calls), len(passes) + 1)  # and difftest
                 self.assertEqual(tls.call_args.args[-1], str(candidate))
                 self.assertEqual(probes.call_args.args[3], str(candidate))

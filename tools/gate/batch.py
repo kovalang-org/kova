@@ -1608,8 +1608,8 @@ def build_pairs(g, kova):
     lane = 'build-pairs'
     g.start(lane)
     failures = []
-    for label, script, env, verdict in target_cases().build_pairs(g.root):
-        step = g.run(lane, label, [sys.executable, '-B', script, kova], suite_cap=True, env=env)
+    for label, script, args, env, verdict in (*target_cases().build_pairs(g.root), *target_cases().reuse_lanes(long=True)):
+        step = g.run(lane, label, [sys.executable, '-B', script, kova, *args], suite_cap=True, env=env)
         errors = step.errors() + [e for e in [verdicts.require(step.summary, verdict, candidates=verdict.partition(':')[0] + ':')] if e]
         if errors:
             g.alarm(lane, label, errors)

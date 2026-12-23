@@ -674,9 +674,10 @@ def run_native(target, jobs=None, tls=False, selected=None, sampled=False, candi
         if native.units and not filtered:
             with part('units'):
                 ok &= native_units(target, binary)
-        if native.pairs and not filtered:
+        pairs = [*(build_pairs(ROOT) if native.pairs else ()), *reuse_lanes()]
+        if pairs and not filtered:
             with part('pairs'):
-                ok &= native_pairs(target, binary)
+                ok &= native_pairs(target, binary, pairs)
         if tls:
             with part('tls-suites'):
                 ok &= native_tls(target, native, kova)
@@ -768,12 +769,12 @@ def native_units(target, kova):
     return not failures
 
 
-def native_pairs(target, kova):
+def native_pairs(target, kova, pairs):
     """Builds after an edit against fresh ones, and reuse of an unchanged executable, which the Linux linker's own
     system calls decide: they differ between processors."""
     failed = []
-    for label, script, env, verdict in build_pairs(ROOT):
-        ran = subprocess.run([sys.executable, '-B', str(script), kova], cwd=ROOT, env=os.environ | env,
+    for label, script, args, env, verdict in pairs:
+        ran = subprocess.run([sys.executable, '-B', str(script), kova, *args], cwd=ROOT, env=os.environ | env,
                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors='replace')
         if ran.returncode or verdict not in ran.stdout.splitlines():
             print(ran.stdout, end='', flush=True)
@@ -783,11 +784,27 @@ def native_pairs(target, kova):
 
 
 def build_pairs(root):
-    """Each comparison: its label, script, environment beside the caller's, and the line it prints when it passes."""
+    """Each comparison: its label, script, what follows the compiler in its arguments, environment beside the caller's,
+    and the line it prints when it passes."""
     pairs = ROOT / 'tools/incremental'
     source = {'KOVA_SELFHOST_STD_SOURCE': str(root / 'lib/std')}
-    return (('programs', pairs / 'program_pairs.py', {}, 'program pairs: installed std passed'),
-            ('programs-live', pairs / 'program_pairs.py', source, 'program pairs: live std passed'))
+    return (('programs', pairs / 'program_pairs.py', (), {}, 'program pairs: installed std passed'),
+            ('programs-live', pairs / 'program_pairs.py', (), source, 'program pairs: live std passed'))
+
+
+REUSE = ROOT / 'tools/incremental/reuse.py'
+REUSE_QUICK = ('written', 'programs=4', '--seed=1')
+
+
+def reuse_lanes(*, long=False):
+    """The comparisons of what reuses a store with clean commands, as `build_pairs` gives them: what `fast` runs, or the
+    long modes. None while no command reuses."""
+    sys.path.append(str(REUSE.parent))
+    import reuse
+    if not reuse.USED_BY:
+        return []
+    modes = [(mode,) for mode in ('programs=150', 'random=180', 'commits=5', 'cases')] if long else [REUSE_QUICK]
+    return [('reuse-' + args[0].partition('=')[0], REUSE, args, {}, 'reuse: passed') for args in modes]
 
 
 def native_tls(target, native, kova):
