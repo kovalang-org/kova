@@ -34,6 +34,34 @@ NAMES = reuse.Program('names', CALLS | {'src/a.test.kova': 'fn one() i64 {\n    
     reuse.Edit('the first file goes and a function of a parameter\'s name comes',
                CALLS | {'src/c.test.kova': 'fn f(x: i64) i64 {\n    return x\n}\n'})])
 
+# `wrong` has an error that nothing reaches, so the check passes, but no other body is asked for the types it lacks.
+# Once `wrong` is mended, `size` gets one written into its file.
+LACKING = MANIFEST | {'src/a/a.kova': """pub fn plain() List<i64> {
+    return List<i64>.new()
+}
+
+pub fn wrong() i64 {
+    return ""
+}
+""", 'src/b/b.kova': """import calls::a
+
+pub fn size() usize {
+    let x = a::plain()
+    return x.len()
+}
+"""}
+
+# The only error is the size of a type that a body makes, found after the bodies.
+HUGE = MANIFEST | {'src/a/a.kova': 'pub struct Item {\n    pub bytes: [1048576]u64,\n}\n', 'src/b/b.test.kova': """import calls::a
+
+test "huge" {
+    let items = List<[1099511627776]a::Item>.new()
+    if items.len() != 0 {
+        panic("not empty")
+    }
+}
+"""}
+
 
 def reports(kova, folder, programs, permits=None):
     """What a check says of each program: its exit code, and the report's lines."""
@@ -78,6 +106,10 @@ def main(kova):
         lost = sum(int(m[1]) + int(m[2]) for line in first[1]
                    if (m := re.match(r'(\d+) left out, and (\d+) that need them', line)))
         assert lost <= LEFT_OUT * units, first
+        for name, code, files in (('lacking', 0, LACKING), ('huge', 1, HUGE)):
+            twice = reports(kova, top / name, [reuse.Program(name, files, [])] * 2)
+            assert [report[0] for report in twice] == [code] * 2, (name, twice)
+            assert not [line for line in twice[1][1] if line.endswith(' stale')], (name, 'was recorded', twice)
         compared = 0
         for i, program in enumerate(programs):
             pairs = [each for edit in program.edits for each in (program, edit)]
