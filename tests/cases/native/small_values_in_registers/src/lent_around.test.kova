@@ -1,0 +1,184 @@
+import std
+import std::testing
+
+// The caller's own record is read by a callee while an iterator, a lock, a
+// task or a failed call runs around it. Each test does the same steps on a
+// value of its own and compares.
+
+struct Rec {
+    a: u64,
+    b: u64,
+    c: u64,
+    d: u64,
+}
+
+struct Sum {
+    rec: Rec,
+    wide: Wide,
+    log: List<u64>,
+}
+
+struct Wide {
+    r: Rec,
+    s: Rec,
+    t: Rec,
+}
+
+fn rec(n: u64) Rec {
+    return Rec{ a: n, b: n + 1, c: n + 2, d: n + 3 }
+}
+
+fn wide(n: u64) Wide {
+    return Wide{ r: rec(n), s: rec(n + 10), t: rec(n + 20) }
+}
+
+fn (r: Rec).code(d: u32) u64 {
+    if d != 0 {
+        return r.code(d - 1)
+    }
+    return r.a + r.b * 10 + r.c * 100 + r.d * 1000
+}
+
+fn (w: Wide).code(d: u32) u64 {
+    if d != 0 {
+        return w.code(d - 1)
+    }
+    return w.r.code(1) + w.s.code(1) * 3 + w.t.code(1) * 7
+}
+
+fn (r: Rec).next(d: u32) Rec {
+    if d != 0 {
+        return r.next(d - 1)
+    }
+    return Rec{ a: r.d, b: r.a, c: r.b, d: r.c }
+}
+
+fn (w: Wide).next(d: u32) Wide {
+    if d != 0 {
+        return w.next(d - 1)
+    }
+    return Wide{ r: w.t, s: w.r.next(1), t: w.s }
+}
+
+iterator (w: Wide).walk(n: u64) u64 {
+    for i in 0..<n {
+        yield w.code(1) + i
+        yield w.s.code(1)
+    }
+}
+
+iterator (s: Sum).recs() Rec in s {
+    yield s.rec
+    yield s.wide.r
+    yield s.wide.t
+}
+
+test "an iterator holds a record while the loop changes others" {
+    var x: Wide = wide(1)
+    var other: Wide = wide(2)
+    var t: u64 = 0
+    for v in other.walk(3) {
+        x = x.next(1)
+        t += v + x.code(1)
+    }
+    other = x.next(0)
+    var again: Wide = wide(1)
+    var u: u64 = 0
+    for _ in 0..<6 {
+        again = again.next(2)
+        u += again.code(0)
+    }
+    testing::expect(t == u + wide(2).code(0) * 3 + 3 + wide(2).s.code(0) * 3)
+    testing::expect(other.code(0) == again.next(1).code(0))
+}
+
+test "yielded views" {
+    let s = Sum{ rec: rec(1), wide: wide(3), log: List<u64>.new() }
+    var t: u64 = 0
+    for r in s.recs() {
+        t = t * 7 + r.next(1).code(1)
+    }
+    testing::expect(
+        t == (rec(1).next(0).code(0) * 7 + rec(3).next(0).code(0)) * 7 + rec(23).next(0).code(0),
+    )
+}
+
+fn bump(m: std::Mutex<Sum>, n: u64) u64 {
+    var t: u64 = 0
+    for _ in 0..<n {
+        lock mut m {
+            m.wide = m.wide.next(1)
+            m.rec = m.rec.next(1)
+            t += m.wide.code(1) + m.rec.code(1)
+        }
+    }
+    return t
+}
+
+test "a record in a mutex, from many tasks" (io: std::Io) {
+    let m = std::Mutex<Sum>.new(Sum{ rec: rec(1), wide: wide(3), log: List<u64>.new() })
+    var t: u64 = 0
+    let cpu: std::Cpu = io.cpu()
+    taskgroup (cpu) {
+        for _ in 0..<8 {
+            t += spawn bump(m, 300)
+        }
+    }
+    var w: Wide = wide(3)
+    var r: Rec = rec(1)
+    var u: u64 = 0
+    for _ in 0..<2400 {
+        w = w.next(0)
+        r = r.next(0)
+        u += w.code(0) + r.code(0)
+    }
+    testing::expect(t == u)
+}
+
+test "tasks read a record while its neighbours change" (io: std::Io) {
+    var s = Sum{ rec: rec(1), wide: wide(3), log: List<u64>.new() }
+    let a: u64
+    let b: u64
+    taskgroup (io) {
+        a = spawn s.wide.code(3)
+        b = spawn s.wide.r.code(2)
+        for _ in 0..<1000 {
+            s.rec = s.rec.next(1)
+            s.log->push(s.rec.code(1))
+        }
+    }
+    testing::expect(a == wide(3).code(0) && b == rec(3).code(0) && s.log.len() == 1000)
+}
+
+fn (s: mut Sum)->fails(d: u32) Wide!std::IoError {
+    if d != 0 {
+        return try s->fails(d - 1)
+    }
+    s.wide = s.wide.next(1)
+    if s.log.len() == 2 {
+        return std::IoError.NotFound
+    }
+    s.log->push(1)
+    return s.wide.next(1)
+}
+
+fn (s: mut Sum)->many() u64!std::IoError {
+    var t: u64 = 0
+    for _ in 0..<4 {
+        let w: Wide = try s->fails(1)
+        s.wide = w
+        t += s.wide.code(1) + w.code(1)
+        s.log->push(t)
+        if s.log.len() > 3 {
+            s.log->clear()
+        }
+    }
+    return t
+}
+
+test "an error between" {
+    var s = Sum{ rec: rec(1), wide: wide(3), log: List<u64>.new() }
+    let r: u64!std::IoError = s->many()
+    testing::expect(r.error != null)
+    testing::expect(s.wide.code(1) == wide(3).next(0).next(0).next(0).code(0))
+}

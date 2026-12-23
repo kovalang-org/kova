@@ -5,8 +5,9 @@
 import kova_compiler::cells
 import kova_compiler::checked
 
-const MAX_TRANSPORT_PAYLOAD: u64 = 16
 const MAX_TRANSPORT_LEAVES: usize = 3
+// Of those, how many may be as wide as a pointer.
+const MAX_TRANSPORT_WORDS: usize = 2
 
 struct TransportLeaf {
     offset: u32 = 0,
@@ -147,34 +148,8 @@ fn (p: Plan).transport_home(m: checked::Module, ty: checked::ValueType) ?Transpo
         return null
     }
     let bytes: checked::Layout = l.extent()
-    if bytes.size == 0 {
-        return null
-    }
-    var payload: u64 = bytes.size
-    let shape: ValueShape = try p.value_shape(m, ty)
-    match shape {
-        ValueShape.Optional => {
-            if try p.niche(m, shape.payload) == Niche.None {
-                payload -= bytes.align
-            }
-        }
-        ValueShape.Result => payload -= bytes.align
-        ValueShape.Object => {
-            let named: ?u32 = ty.source.named_index()
-            if named == null {
-                return null
-            }
-            if (try p.type_row(m, named)).variants != null {
-                payload -= bytes.align
-            }
-        }
-        _ => {}
-    }
-    if payload > MAX_TRANSPORT_PAYLOAD {
-        return null
-    }
     let parts: ?TransportParts = try p.transport_parts(m, ty)
-    if parts == null || parts.count == 0 || parts.count > MAX_TRANSPORT_LEAVES {
+    if parts == null || !parts.travels() {
         return null
     }
     return TransportHome{ size: u32(bytes.size), alignment: u32(bytes.align), parts: parts }
@@ -327,6 +302,14 @@ fn (p: Plan).transport_value(
             work->push(TransportRead.Add{ offset: offset + 8, lane: tail })
             work->push(TransportRead.Add{ offset: offset, lane: Lane.Ptr })
         }
+        // A view's capacity word is never read, so it doesn't travel.
+        ValueShape.String => {
+            if ty.canonical().mode != checked::Mode.ReadView {
+                return false
+            }
+            work->push(TransportRead.Add{ offset: offset + STRING_COUNT_OFFSET, lane: WORD })
+            work->push(TransportRead.Add{ offset: offset, lane: Lane.Ptr })
+        }
         ValueShape.Optional => {
             let read = TransportRead.Value{ type: shape.payload, offset: offset }
             if try p.niche(m, shape.payload) == Niche.None {
@@ -396,6 +379,16 @@ fn (p: Plan).transport_value(
 
 fn (a: TransportLeaf).offset_before(b: TransportLeaf) bool {
     return a.offset < b.offset
+}
+
+fn (p: TransportParts).travels() bool {
+    var words: usize = 0
+    for leaf in p.leaves[0..<p.count] {
+        if leaf.lane.bytes() == 8 {
+            words += 1
+        }
+    }
+    return p.count > 0 && p.count <= MAX_TRANSPORT_LEAVES && words <= MAX_TRANSPORT_WORDS
 }
 
 fn (p: mut TransportParts)->add(leaf: TransportLeaf) bool {

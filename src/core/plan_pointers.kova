@@ -127,6 +127,173 @@ fn (p: mut Plan)->pointer_of(
     ) {
         p->gap(s, id, GapReason.RawAddressIntoCopiedView)
     }
+    let f: checked::Function = try p.function_row(m, s.function)
+    if !f.in_std {
+        let kept: ?KeptAddress = try p.kept_address(m, s.facts, operand)
+        p.kept->add(kept)
+    }
+}
+
+// The memory an address taken with `ptr::of` may be written through: all of a value of type
+// `whole`, which a record of another type may hold where `inside`.
+struct KeptAddress implements std::Equality {
+    whole: checked::Type,
+    inside: bool,
+}
+
+struct KeptAddresses {
+    // One reaches memory of a type the walk doesn't know.
+    anything: bool = false,
+    rows: List<KeptAddress> = List<KeptAddress>.new(),
+}
+
+fn (k: mut KeptAddresses)->add(row: ?KeptAddress) {
+    if row == null {
+        k.anything = true
+    } else if !k.rows.contains(row) {
+        k.rows->push(row)
+    }
+}
+
+// What the address of `operand` reaches: the outermost value that holds the place inline, as C
+// may write a record through its first field's address, or a run through an item's.
+fn (p: Plan).kept_address(
+    m: checked::Module,
+    facts: checked::Facts,
+    operand: checked::ValueRow,
+) ?KeptAddress!PlanFault {
+    let rows: checked::FactRows = m.bodies.fact_rows()
+    var value: checked::ValueRow = operand
+    if value.backing != checked::Backing.Place {
+        return null
+    }
+    var at: checked::PlaceId = value.place
+    for {
+        let place: checked::Place = rows.place(facts, at)
+        let projection: checked::Projection
+        match place {
+            checked::Place.Binding => {
+                let ty: checked::ValueType = binding_type(rows, facts, place.binding)
+                return KeptAddress{ whole: ty.source, inside: ty.mode != checked::Mode.Value }
+            }
+            checked::Place.Projected => projection = place.projection
+            _ => return null
+        }
+        let base: ?checked::Type
+        let next: ?checked::PlaceId
+        match projection.base {
+            checked::ProjectionBase.Place => {
+                base = try p.place_type(m, facts, projection.base.place)
+                next = projection.base.place
+            }
+            checked::ProjectionBase.Operand => {
+                let v: ?checked::ValueRow = rows.value(facts, projection.base.operand)
+                if v == null {
+                    return null
+                }
+                value = v
+                base = v.source
+                if v.backing == checked::Backing.Place {
+                    next = v.place
+                } else {
+                    next = null
+                }
+            }
+        }
+        if base == null {
+            return null
+        }
+        let decl: ?checked::TypeDecl = m.declaration(base)
+        match projection.step {
+            checked::Step.Item => {
+                if decl == null {
+                    return null
+                }
+                if decl.array == null {
+                    let item: ?checked::Type = try p.step_type(m, base, projection.step)
+                    if item == null {
+                        return null
+                    }
+                    // Items lie in a list's memory or in an array, which no lent record holds.
+                    return KeptAddress{ whole: item, inside: false }
+                }
+            }
+            checked::Step.Field => {
+                if (
+                    decl == null || m.field_run(decl.fields)[usize(projection.step.field)].indirect_
+                ) {
+                    return null
+                }
+            }
+            checked::Step.Payload => {}
+            _ => return null
+        }
+        if next == null {
+            return null
+        }
+        at = next
+    }
+}
+
+// Whether a write through an address the program keeps may change a value of `ty` where it lies.
+fn (p: Plan).written_through_kept(m: checked::Module, ty: checked::Type) bool {
+    if p.kept.anything {
+        return true
+    }
+    for row in p.kept.rows {
+        if holds_inline(m, row.whole, ty) || (row.inside && holds_inline(m, ty, row.whole)) {
+            return true
+        }
+    }
+    return false
+}
+
+// Whether a value of type `outer` is, or holds in its own bytes, one of type `inner`.
+fn holds_inline(m: checked::Module, outer: checked::Type, inner: checked::Type) bool {
+    var types: List<checked::Type> = List<checked::Type>.from([outer])
+    var next: usize = 0
+    for next < types.len() {
+        let t: checked::Type = types[next]
+        next += 1
+        if t == inner {
+            return true
+        }
+        if t.is_optional() {
+            add_type(mut types, t.item())
+            continue
+        }
+        if t.is_union() {
+            add_type(mut types, t.union_value())
+            add_type(mut types, t.union_error())
+            continue
+        }
+        let decl: ?checked::TypeDecl = m.declaration(t)
+        if decl == null {
+            continue
+        }
+        for f in m.field_run(decl.fields) {
+            if !f.indirect_ {
+                add_type(mut types, f.type)
+            }
+        }
+        let variants: ?checked::Run<checked::Variant> = decl.variants
+        if variants != null {
+            for arm in m.variant_run(variants) {
+                for f in m.field_run(arm.fields) {
+                    if !f.indirect_ {
+                        add_type(mut types, f.type)
+                    }
+                }
+            }
+        }
+    }
+    return false
+}
+
+fn add_type(types: mut List<checked::Type>, t: checked::Type) {
+    if !types.contains(t) {
+        types->push(t)
+    }
 }
 
 fn (p: Plan).copied_field_backing(

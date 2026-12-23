@@ -1,0 +1,187 @@
+import std::testing
+
+// A callee that only reads a record reads the caller's own, so whatever
+// changes that record between the call and the last read of what the call
+// gave must not show: the result written over the argument, a view kept
+// past a change, and a change to another part of the value it lies in.
+// A record that holds an array is always borrowed by address, so this one holds none.
+struct Grid {
+    a: u64,
+    b: u64,
+    c: u64,
+    near: Cells,
+    far: Cells,
+}
+
+struct Cells {
+    w: u64,
+    x: u64,
+    y: u64,
+    z: u64,
+}
+
+fn cells(first: u64) Cells {
+    return Cells{ w: first, x: first + 1, y: first + 2, z: first + 3 }
+}
+
+struct World {
+    grid: Grid,
+    turns: u64,
+    log: List<u64>,
+}
+
+fn grid(first: u64) Grid {
+    return Grid{
+        a: first,
+        b: first + 1,
+        c: first + 2,
+        near: cells(first * 100),
+        far: cells(first * 100 + 12),
+    }
+}
+
+fn (g: Grid).turned(depth: u32) Grid {
+    if depth != 0 {
+        return g.turned(depth - 1)
+    }
+    return Grid{ a: g.b, b: g.c, c: g.a, near: g.far, far: g.near }
+}
+
+fn (g: Grid).swapped(depth: u32) Grid {
+    if depth != 0 {
+        return g.swapped(depth - 1)
+    }
+    return Grid{ a: g.c, b: g.a, c: g.b, near: g.near, far: g.far }
+}
+
+fn (c: Cells).sum() u64 {
+    return c.w + c.x + c.y + c.z
+}
+
+fn (g: Grid).total(depth: u32) u64 {
+    if depth != 0 {
+        return g.total(depth - 1)
+    }
+    return g.a + g.b + g.c + g.near.sum() + g.far.sum()
+}
+
+fn (g: Grid).whole(depth: u32) Grid in g {
+    if depth != 0 {
+        return g.whole(depth - 1)
+    }
+    return g
+}
+
+fn (w: mut World)->step(depth: u32) {
+    w.grid = w.grid.turned(depth)
+    w.grid = w.grid.swapped(depth)
+    w.log->push(w.grid.total(depth))
+    w.turns += w.grid.total(depth)
+}
+
+fn note(log: mut List<u64>, g: Grid, depth: u32) u64 {
+    if depth != 0 {
+        return note(mut log, g, depth - 1)
+    }
+    log->push(g.a)
+    return g.total(0) + log[log.len() - 1]
+}
+
+fn (a: Grid).both(b: Grid, depth: u32) u64 {
+    if depth != 0 {
+        return b.both(a, depth - 1)
+    }
+    return a.a * 1000 + b.a
+}
+
+fn (g: Grid).each(log: mut List<u64>, f: fn(mut List<u64>, u64)) {
+    f(mut log, g.near.w + g.a)
+    f(mut log, g.near.z + g.a)
+    f(mut log, g.far.z + g.a)
+}
+
+fn noted(log: mut List<u64>, x: u64) {
+    log->push(x + u64(log.len()))
+}
+
+test "a result written over its own argument" {
+    var g: Grid = grid(1)
+    g = g.turned(2)
+    testing::expect(g.a == 2 && g.b == 3 && g.c == 1)
+    testing::expect(g.near.w == 112 && g.far.z == 103)
+    g = g.swapped(1)
+    testing::expect(g.a == 1 && g.b == 2 && g.c == 3)
+    var w = World{ grid: grid(1), turns: 0, log: List<u64>.new() }
+    w->step(1)
+    w->step(0)
+    testing::expect(w.grid.a == 1 && w.grid.b == 2 && w.grid.c == 3)
+    testing::expect(w.turns == 2 * grid(1).total(0) && w.log[0] == w.log[1])
+}
+
+test "a result written over its own argument, in a list" {
+    var gs: List<Grid> = List<Grid>.from([grid(1), grid(5)])
+    gs[1] = gs[1].turned(2)
+    gs[0] = gs[1].swapped(1)
+    testing::expect(gs[1].a == 6 && gs[1].near.w == 512)
+    testing::expect(gs[0].a == 5 && gs[0].b == 6 && gs[0].c == 7)
+}
+
+test "a view of plain data kept past a change" {
+    var w = World{ grid: grid(1), turns: 0, log: List<u64>.new() }
+    let before: Grid = w.grid.whole(2)
+    w.grid.a = 77
+    w.grid.near.z = 9
+    testing::expect(before.a == 1 && before.near.z == 103)
+    testing::expect(w.grid.a == 77)
+}
+
+test "another part changes during the call" {
+    var w = World{ grid: grid(1), turns: 0, log: List<u64>.new() }
+    testing::expect(note(mut w.log, w.grid, 2) == grid(1).total(0) + 1)
+    testing::expect(w.grid.both(w.grid, 1) == 1001)
+    let gs: List<Grid> = List<Grid>.from([grid(3), grid(4)])
+    testing::expect(gs[0].both(gs[1], 1) == 4003)
+}
+
+test "a callback changes another part" {
+    var w = World{ grid: grid(1), turns: 0, log: List<u64>.new() }
+    w.grid.each(mut w.log, noted)
+    testing::expect(w.log.len() == 3 && w.log[0] == 101 && w.log[2] == 118)
+}
+
+fn (g: Grid).first(depth: u32) u64 {
+    if depth != 0 {
+        return g.first(depth - 1)
+    }
+    return g.near.w
+}
+
+fn first_or(g: ?Grid, other: u64, depth: u32) u64 {
+    if depth != 0 {
+        return first_or(g, other, depth - 1)
+    }
+    if g == null {
+        return other
+    }
+    return g.first(1)
+}
+
+fn nested(g: ??Grid, depth: u32) u64 {
+    if depth != 0 {
+        return nested(g, depth - 1)
+    }
+    if g != null {
+        return first_or(g, 7, 1)
+    }
+    return 9
+}
+
+test "an optional record, absent and present inside another" {
+    let none: ?Grid = null
+    let some: ?Grid = grid(1)
+    let inner: ??Grid = none
+    testing::expect(nested(inner, 1) == 7)
+    testing::expect(nested(some, 1) == 100)
+    testing::expect(nested(null, 1) == 9)
+    testing::expect(first_or(none, 3, 2) == 3 && first_or(some, 3, 2) == 100)
+}

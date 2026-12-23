@@ -319,6 +319,8 @@ struct Scan {
     // By value: its reads outside its block (fast mode).
     far: List<u32>,
     save_slot: List<u32>,
+    // By slot: whether an edit loads it.
+    loaded: List<bool>,
     depth: List<u8>,
     written: u64,
 }
@@ -669,6 +671,28 @@ fn (s: mut Scan)->forward_spills(insts: []Row, start: usize, stop: usize, first:
         }
         for j in usize(p.after.start)..<usize(p.after.end()) {
             copies->edit(mut s.edits[j])
+        }
+    }
+}
+
+// A store to a slot no edit loads becomes a move of its register to itself.
+// The sweep takes a slot when it gives a value's register to another; where
+// the register still held the value at the load, or `forward_spills` found it
+// in another one, the load went and its store didn't.
+fn (s: mut Scan)->drop_unread_spills() {
+    if s.slots.len() == 0 {
+        return
+    }
+    fit(mut s.loaded, s.slots.len(), false)
+    paint(mut s.loaded[0..<s.slots.len()], false)
+    for e in s.edits {
+        if e.kind == EditKind.Reload {
+            s.loaded[usize(e.data)] = true
+        }
+    }
+    for e in mut s.edits {
+        if (e.kind == EditKind.Spill || e.kind == EditKind.Save) && !s.loaded[usize(e.data)] {
+            e.* = Edit{ kind: EditKind.Move, a: e.a, data: u32(e.a) }
         }
     }
 }
@@ -1151,6 +1175,9 @@ fn (s: mut Scan)->local(m: Input, b: Body, full: bool, l: Live, a: Assigned) boo
     if b.mode == Mode.Full && s.edits.len() - first_edit >= 2 {
         s->forward_spills(m.rows, 0, stop, first_edit)
     }
+    if b.mode == Mode.Full {
+        s->drop_unread_spills()
+    }
     if full {
         fit(mut s.depth, b.nb, 0)
         l.cfg.depth_by_block(mut s.depth[0..<b.nb])
@@ -1169,6 +1196,7 @@ fn Scan.new() Scan {
         crossings: List<u32>.new(),
         far: List<u32>.new(),
         save_slot: List<u32>.new(),
+        loaded: List<bool>.new(),
         depth: List<u8>.new(),
         written: 0,
     }
@@ -1184,5 +1212,6 @@ fn (x: mut Scan)->retain(r: mut Retain) {
     keep(mut x.crossings, 4, mut r)
     keep(mut x.far, 4, mut r)
     keep(mut x.save_slot, 4, mut r)
+    keep(mut x.loaded, 1, mut r)
     keep(mut x.depth, 1, mut r)
 }

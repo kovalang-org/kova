@@ -2,6 +2,10 @@
 
 import kova_compiler::checked
 
+// A record this small is copied for a call all the same: its words then stay in registers in the
+// caller, and the copy goes where the callee is spliced.
+const LENT_BYTES: u32 = 16
+
 // Per-call scratch is keyed by occurrence: an operand may itself call a
 // function before the enclosing call activates its aligned copies.
 struct CallHome {
@@ -157,7 +161,10 @@ fn (w: mut BodyLowering)->call_turn(
             return LowerFault.BadFacts
         }
         let arg: checked::ExprId = args[usize(next)]
-        let place: bool = try w->address_argument(m, body, row, c, plan)
+        let place: bool = (
+            try w->address_argument(m, body, row, c, plan)
+            || try w->lent_argument(m, body, row, c, plan)
+        )
         w.frames->push(LowerFrame.Call{ call: c, next: next + 1, base: base, address: place })
         w.frames->push(LowerFrame.Expr{ expr: arg, place: place })
         return null
@@ -293,6 +300,117 @@ fn (w: mut BodyLowering)->address_argument(
         return given != layout && try w.argument_place(m, body, row.input)
     }
     return false
+}
+
+// Whether the callee reads the operand where it lies instead of in a home of the call's own:
+// the formal's bytes are the place's, the call borrows the place until it returns, so nothing
+// writes it meanwhile, and the callee doesn't write a formal it only reads. An address taken
+// with `ptr::of` escapes that rule, so a record a write through one may change keeps its copy.
+// In development a place whose address is taken would leave its register.
+fn (w: mut BodyLowering)->lent_argument(
+    m: checked::Module,
+    body: Lowered,
+    row: checked::Boundary,
+    call: CallTurn,
+    plan: BodyPlan,
+) bool!LowerFault {
+    if !w.graph.snapshot_copies || call.iterate != null || row.copied_at_turn {
+        return false
+    }
+    let input: checked::ValueRow = try value_of(m.bodies, body, row.input)
+    if input.backing != checked::Backing.Place || row.adjustment != checked::Adjustment.Borrow {
+        return false
+    }
+    let ty: checked::ValueType = try w.call_formal(m, call, row, input.source)
+    if ty.mode != checked::Mode.ReadView || ty.source != input.source || !call_scoped(row, ty) {
+        return false
+    }
+    // The place of an optional reads as its payload's address or null, not as its tagged bytes.
+    if ty.source.is_optional() {
+        return false
+    }
+    let layout: ?Layout = w->value_layout(m, plan, ty.source, ty.mode)
+    if layout == null || layout == Layout.Unit || layout.is_address() || layout.is_lane() {
+        return false
+    }
+    let stored = checked::ValueType{ source: ty.source, .. }
+    if !try w->same_repr(m, plan, ty, stored) || !try w.argument_place(m, body, row.input) {
+        return false
+    }
+    let size: u32 = layout.extent().size
+    if size <= LENT_BYTES || w.types.plan.written_through_kept(m, ty.source) {
+        return false
+    }
+    let lies: Lies = try w->place_lies(m, body, plan, row.input)
+    match lies {
+        Lies.Raw => return false
+        Lies.Frame => return size > INLINE_BYTES
+        Lies.Behind => return true
+    }
+}
+
+// Where the bytes of a checked place are.
+enum Lies {
+    // In raw memory, which the program may write through another pointer.
+    Raw,
+    // In a binding's own cell.
+    Frame,
+    // Behind an address: a borrowed value, or an item of a list.
+    Behind,
+}
+
+fn (w: mut BodyLowering)->place_lies(
+    m: checked::Module,
+    body: Lowered,
+    plan: BodyPlan,
+    first: checked::OccId,
+) Lies!LowerFault {
+    let rows: checked::FactRows = m.bodies.fact_rows()
+    var id: checked::OccId = first
+    var behind: bool = false
+    for {
+        let input: checked::ValueRow = try value_of(m.bodies, body, id)
+        if input.backing != checked::Backing.Place {
+            return Lies.Behind
+        }
+        let place: checked::Place = rows.place(body.facts, input.place)
+        let binding: u32
+        match place {
+            checked::Place.Binding => binding = place.binding.index
+            checked::Place.Selection => binding = place.binding.index
+            checked::Place.Synthetic => return Lies.Behind
+            checked::Place.Projected => {
+                id = checked::OccId{ index: id.index + 1 }
+                let base: checked::ValueRow = try value_of(m.bodies, body, id)
+                match place.projection.step {
+                    checked::Step.Indirection, checked::Step.RawItem => return Lies.Raw
+                    checked::Step.Item => {
+                        let decl: ?checked::TypeDecl = m.declaration(base.source)
+                        if decl == null || decl.array == null {
+                            behind = true
+                        }
+                    }
+                    _ => {}
+                }
+                let held: ?Layout = w->value_layout(m, plan, base.source, base.mode)
+                if held == null || held.is_address() {
+                    behind = true
+                }
+                continue
+            }
+        }
+        let cell: Cell = w.cells[usize(binding)]
+        let address: ?ValueId = cell.address
+        if (
+            behind
+            || address == null
+            || cell.layout.is_address()
+            || usize(address.index) < plan.inputs.len()
+        ) {
+            return Lies.Behind
+        }
+        return Lies.Frame
+    }
 }
 
 // A plain by-value operand travels in a lane or in the caller's copy. A

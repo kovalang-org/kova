@@ -1,0 +1,139 @@
+import std::ptr
+import std::testing
+
+// A kept address reaches a value and what holds it inline, never the bytes of
+// a record of another type. Each callee writes through one while it reads a
+// record: where the address may lie in that record, the callee must still
+// read what it held at the call.
+export struct Cell {
+    at: u64,
+    left: u64,
+    right: u64,
+}
+
+struct Page {
+    head: Cell,
+    mid: u64,
+    tail: Cell,
+}
+
+struct Book {
+    pages: List<Page>,
+    cells: List<Cell>,
+    front: Page,
+    spare: ?Page,
+    boxed: indirect Page,
+    row: [3]Cell,
+}
+
+fn cell(n: u64) Cell {
+    return Cell{ at: n, left: n + 1, right: n + 2 }
+}
+
+fn page(n: u64) Page {
+    return Page{ head: cell(n), mid: n, tail: cell(n + 10) }
+}
+
+fn book() Book {
+    return Book{
+        pages: List<Page>.from([page(1), page(2)]),
+        cells: List<Cell>.from([cell(3), cell(4)]),
+        front: page(5),
+        spare: page(6),
+        boxed: page(7),
+        row: [cell(7), cell(8), cell(9)],
+    }
+}
+
+fn (p: Page).sum_after(to: Ptr<u64>, n: u64, depth: u32) u64 {
+    if depth != 0 {
+        return p.sum_after(to, n, depth - 1)
+    }
+    ptr::write(to, n)
+    return p.head.at + p.mid * 100 + p.tail.at * 10000
+}
+
+fn (c: Cell).sum_after(to: Ptr<u64>, n: u64, depth: u32) u64 {
+    if depth != 0 {
+        return c.sum_after(to, n, depth - 1)
+    }
+    ptr::write(to, n)
+    return c.at + c.left * 100 + c.right * 10000
+}
+
+fn (c: Cell).after_whole(to: Ptr<Cell>, depth: u32) u64 {
+    if depth != 0 {
+        return c.after_whole(to, depth - 1)
+    }
+    ptr::write(to, cell(90))
+    return c.at + c.left * 100 + c.right * 10000
+}
+
+test "an item of a list, and a record it holds" {
+    var b: Book = book()
+    let to: Ptr<u64> = ptr::of(mut b.pages[1].tail.at)
+    testing::expect(b.pages[1].sum_after(to, 70, 1) == 120202)
+    testing::expect(b.pages[1].tail.sum_after(to, 71, 1) == 141370)
+    testing::expect(b.pages[1].tail.at == 71)
+    testing::expect(b.cells[0].sum_after(to, 72, 1) == 50403)
+}
+
+test "a record written whole through its first field" {
+    var b: Book = book()
+    let first: Ptr<u64> = ptr::of(mut b.cells[1].at)
+    let whole: Ptr<Cell> = ptr::cast(first)
+    testing::expect(b.cells[1].after_whole(whole, 1) == 60504)
+    testing::expect(b.cells[1].right == 92)
+}
+
+fn mark(cells: mut []Cell) Ptr<u64> {
+    return ptr::of(mut cells[1].at)
+}
+
+test "an item of a slice that lies in a record's array" {
+    var b: Book = book()
+    let to: Ptr<u64> = mark(mut b.row)
+    testing::expect(b.row[1].sum_after(to, 80, 1) == 100908)
+    testing::expect(b.row[1].at == 80)
+    let listed: Ptr<u64> = mark(mut b.cells)
+    testing::expect(b.cells[1].sum_after(listed, 81, 1) == 60504)
+    testing::expect(b.cells[1].at == 81)
+}
+
+fn (c: mut Cell)->mark() Ptr<u64> {
+    return ptr::of(mut c.at)
+}
+
+test "a field of a borrowed part of a record" {
+    var b: Book = book()
+    let to: Ptr<u64> = b.front.tail->mark()
+    testing::expect(b.front.sum_after(to, 60, 1) == 150505)
+    testing::expect(b.front.tail.sum_after(to, 61, 1) == 171660)
+    testing::expect(b.front.head.sum_after(to, 62, 1) == 70605)
+}
+
+test "a record in a box, and one in an optional" {
+    var b: Book = book()
+    let boxed: Ptr<u64> = ptr::of(mut b.boxed.head.at)
+    testing::expect(b.boxed.sum_after(boxed, 50, 1) == 170707)
+    testing::expect(b.boxed.head.at == 50)
+    if b.spare != null {
+        let spare: Ptr<u64> = b.spare.head->mark()
+        testing::expect(b.spare.sum_after(spare, 51, 1) == 160606)
+        testing::expect(b.spare.head.at == 51)
+    }
+}
+
+test "a number that lies in no record" {
+    var b: Book = book()
+    var alone: u64 = 0
+    let to: Ptr<u64> = ptr::of(mut alone)
+    testing::expect(b.pages[0].sum_after(to, 9, 1) == 110101)
+    testing::expect(alone == 9)
+    var words: List<u64> = List<u64>.from([1, 2, 3])
+    let word: Ptr<u64> = ptr::of(mut words[1])
+    testing::expect(b.front.tail.sum_after(word, 9, 1) == 171615)
+    testing::expect(words[1] == 9)
+    b.front.head.at = 1
+    testing::expect(b.front.sum_after(to, 8, 1) == 150501)
+}
