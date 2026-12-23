@@ -1,6 +1,7 @@
 //! A type alias survives a primitive operator only when all operands name
 //! the same alias. Track just the inferred initializer, not every expression.
 
+import std::mem
 import kova_compiler::ast
 import kova_compiler::cells
 import kova_compiler::checked
@@ -18,11 +19,29 @@ enum WalkAlias {
         site: tables::RulesTypeSite,
     },
     Unknown,
+    // By its place in `WalkAliases.unread`.
+    Unread {
+        at: u32,
+    },
+}
+
+// How a value's type is written elsewhere, which is read only when a type is inserted for the
+// value: most never are, and a body that reads where something is written can't be stored.
+struct WalkUnread {
+    // What stands if none of the rest says anything.
+    before: ?WalkAlias,
+    // The place of the type a function, a field or a constant is declared with, if any.
+    src: tables::SourceRef,
+    at: ?cells::Place,
+    // Else those of the operands. Null for one with none, which ends the list.
+    operands: List<?WalkAlias> = List<?WalkAlias>.new(),
+    // Whether one of `operands` that isn't known counts even after one that has none.
+    any_unknown: bool = false,
 }
 
 // Compound spellings belong to the value, not to results of its operators.
-fn (r: WalkAliases).operand(id: u32) ?u32 {
-    let alias: ?WalkAlias = r.values.get(id)
+fn (r: mut WalkAliases)->operand(b: BodyInput, saved: ?WalkAlias) ?u32 {
+    let alias: ?WalkAlias = r->read(b, saved)
     if alias == null {
         return null
     }
@@ -33,16 +52,73 @@ fn (r: WalkAliases).operand(id: u32) ?u32 {
     }
 }
 
+// `saved` itself, or what it comes to if it was put off.
+fn (r: mut WalkAliases)->read(b: BodyInput, saved: ?WalkAlias) ?WalkAlias {
+    if saved == null {
+        return null
+    }
+    let i: usize
+    match saved {
+        WalkAlias.Unread => i = usize(saved.at)
+        _ => return saved
+    }
+    let known: ?WalkUnread = mem::replace(mut r.unread[i], null)
+    if known != null {
+        r.found[i] = r->find(b, known)
+    }
+    return r.found[i]
+}
+
+fn (r: mut WalkAliases)->find(b: BodyInput, u: WalkUnread) ?WalkAlias {
+    if u.at != null {
+        let declared: ?WalkAlias = b.declared_alias(u.src, u.at.at())
+        if declared != null {
+            return declared
+        }
+    }
+    var shared: ?u32 = null
+    var all: bool = u.operands.len() != 0
+    for o in u.operands {
+        let alias: ?u32 = r->operand(b, o)
+        if alias == u32.MAX {
+            return WalkAlias.Unknown
+        }
+        if alias == null || (shared != null && shared != alias) {
+            all = false
+            if !u.any_unknown {
+                break
+            }
+        } else {
+            shared = alias
+        }
+    }
+    if all && shared != null {
+        return WalkAlias.Named{ id: shared }
+    }
+    return u.before
+}
+
+fn (r: mut WalkAliases)->put_off(value: u32, u: own WalkUnread) {
+    r.values->put(value, WalkAlias.Unread{ at: u32(r.unread.len()) })
+    r.unread->push(own u)
+    r.found->push(null)
+}
+
 struct WalkAliases {
     tracking: bool = false,
     locals: Map<u32, WalkAlias> = Map<u32, WalkAlias>.new(),
     values: Map<u32, WalkAlias> = Map<u32, WalkAlias>.new(),
+    unread: List<?WalkUnread> = List<?WalkUnread>.new(),
+    // What each of `unread` came to, once it is read.
+    found: List<?WalkAlias> = List<?WalkAlias>.new(),
 }
 
 fn (r: mut WalkAliases)->reset() {
     r.tracking = false
     r.locals->clear()
     r.values->clear()
+    r.unread->clear()
+    r.found->clear()
 }
 
 // Preserve the source span now, but only resolve the spelling if this
@@ -135,75 +211,66 @@ fn (r: mut WalkAliases)->static_alias(
         }
         _ => {}
     }
-    if !b.types.plain_return(f.access.src, cells::maybe_at(f.types.ret_at)) {
-        r->declared_alias(b, value, f.access.src, cells::maybe_at(f.types.ret_at))
+    r->declared_alias(value, f.access.src, f.types.ret_at)
+}
+
+fn (r: mut WalkAliases)->declared_alias(value: u32, src: tables::SourceRef, at: ?cells::Place) {
+    if at != null {
+        r->put_off(value, WalkUnread{ before: r.values.get(value), src: src, at: at, .. })
     }
 }
 
-fn (r: mut WalkAliases)->declared_alias(
-    b: BodyInput,
-    value: u32,
-    src: tables::SourceRef,
-    at: ?u32,
-) {
-    if at == null {
-        return
-    }
+fn (b: BodyInput).declared_alias(src: tables::SourceRef, at: u32) ?WalkAlias {
     match src {
         tables::SourceRef.File => {
             let site = tables::RulesTypeSite{ src: src, start: at }
             let spelling: ?tables::RulesAliasSpelling = b.types.declaration_spelling(site)
-            if spelling != null {
-                if spelling.declaration != null {
-                    r.values->put(value, WalkAlias.Named{ id: spelling.declaration })
-                } else if b.type_parameters.len() == 0 {
-                    r.values->put(value, WalkAlias.Declared{ site: site })
-                } else {
-                    r.values->put(value, WalkAlias.Unknown)
-                }
+            if spelling == null {
+                return null
             }
+            if spelling.declaration != null {
+                return WalkAlias.Named{ id: spelling.declaration }
+            }
+            if b.type_parameters.len() == 0 {
+                return WalkAlias.Declared{ site: site }
+            }
+            return WalkAlias.Unknown
         }
         _ => {
             // Installed sources index each type that is written with an alias.
-            if !b.types.plain_return(src, at) {
-                r.values->put(value, WalkAlias.Unknown)
+            if b.types.plain_return(src, at) {
+                return null
             }
+            return WalkAlias.Unknown
         }
     }
 }
 
 fn (r: mut WalkAliases)->operator_alias(
-    b: BodyInput,
     out: checked::Bodies,
     value: checked::ExprId,
     f: tables::Callee,
     args: checked::ExprRun,
     result: checked::Type,
 ) {
-    if !b.types.plain_return(f.access.src, cells::maybe_at(f.types.ret_at)) {
-        r->declared_alias(b, value.index, f.access.src, cells::maybe_at(f.types.ret_at))
-        if r.values.contains(value.index) {
-            return
-        }
-    }
-    var shared: ?u32 = null
+    var operands = List<?WalkAlias>.new()
     for arg in out.item_run(args) {
         if out.expr(arg).type != result {
-            return
+            operands->push(null)
+            break
         }
-        let alias: ?u32 = r.operand(arg.index)
-        if alias == u32.MAX {
-            r.values->put(value.index, WalkAlias.Unknown)
-            return
-        }
-        if alias == null || (shared != null && shared != alias) {
-            return
-        }
-        shared = alias
+        operands->push(r.values.get(arg.index))
     }
-    if shared != null {
-        r.values->put(value.index, WalkAlias.Named{ id: shared })
-    }
+    r->put_off(
+        value.index,
+        WalkUnread{
+            before: r.values.get(value.index),
+            src: f.access.src,
+            at: f.types.ret_at,
+            operands: own operands,
+            ..
+        },
+    )
 }
 
 fn (r: mut WalkAliases)->record(
@@ -226,15 +293,20 @@ fn (r: mut WalkAliases)->record(
             if k.op.is_comparison() {
                 return
             }
-            let left: ?u32 = r.operand(k.lhs.index)
-            let right: ?u32 = r.operand(k.rhs.index)
-            if left == u32.MAX || right == u32.MAX {
-                alias = WalkAlias.Unknown
-            } else if left != null && left == right {
-                alias = WalkAlias.Named{ id: left }
-            } else {
-                return
-            }
+            r->put_off(
+                id.index,
+                WalkUnread{
+                    before: r.values.get(id.index),
+                    src: b.source_ref,
+                    at: null,
+                    operands: List<?WalkAlias>.from([
+                        r.values.get(k.lhs.index),
+                        r.values.get(k.rhs.index),
+                    ]),
+                    any_unknown: true,
+                },
+            )
+            return
         }
         checked::ExprKind.Not => alias = r.values.get(k.operand.index)
         checked::ExprKind.Neg => alias = r.values.get(k.operand.index)
@@ -243,12 +315,7 @@ fn (r: mut WalkAliases)->record(
             let parent: ?u32 = out.expr(k.object).type.base().named_index()
             if parent != null && b.types.holds(parent) && k.arm == null {
                 let row: tables::TypeRow = b.types.row(parent)
-                r->declared_alias(
-                    b,
-                    id.index,
-                    row.src,
-                    b.types.field_at(parent, k.index).start.at(),
-                )
+                r->declared_alias(id.index, row.src, b.types.field_at(parent, k.index).start)
                 return
             }
             alias = WalkAlias.Unknown
