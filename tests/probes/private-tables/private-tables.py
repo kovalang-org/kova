@@ -122,12 +122,23 @@ WRITE = 'fn write_operators(b: mut BodyInput) {\n    b.types->declare_operators(
 DECLARE = {'src/prefix_write.kova', 'src/checker/check_package.kova', 'src/checker/written_methods.kova',
            'src/checker/reads.kova'}
 
+# A top-level function and its name. Formatted source has its last brace alone in the first column.
+FUNCTION = re.compile(r'^(?:pub |export )*fn (?:\([^\n]*?\)(?:\.|->))?(\w+).*?^\}\n', re.M | re.S)
+CALLED = {'row', 'declare_operators', 'new'}
+
 
 def main():
     kova = Path(sys.argv[1]).resolve()
     with tempfile.TemporaryDirectory() as folder:
         package = Path(folder) / 'compiler'
         compiler_package.copy(ROOT, package)
+        # Which field is refused follows from the declarations. Without the functions, but those that the reads call,
+        # the probe takes a fifth of the time.
+        for source in package.rglob('*.kova'):
+            if source.name.endswith('.test.kova'):
+                source.unlink()
+            else:
+                source.write_text(FUNCTION.sub(lambda f: f[0] if f[1] in CALLED else '', source.read_text()))
         added = package / 'src/checker/direct_reads.kova'
         added.write_text('import kova_compiler::tables\n\n' + '\n\n'.join([text for _, text in READS] + [WRITE]) + '\n')
         (package / 'src/tables/direct_reads.kova').write_text('\n\n'.join(INSIDE.values()) + '\n')
