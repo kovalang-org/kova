@@ -1,0 +1,812 @@
+//! What a stop says when the body ends with no other error. A stop only knows
+//! that the walk can't go on; one that has found a broken rule leaves a last
+//! word here, in plain words. A caller that knows more reports it better, and
+//! then this is never shown.
+import kova_compiler::ast
+import kova_compiler::checked
+import kova_compiler::diag
+
+// Leaves a last word for the stop `why`, which must be the one that stands.
+fn (s: mut Walk)->tell(
+    src: diag::Source,
+    why: usize,
+    at: u32,
+    code: String,
+    message: own String,
+    fix: own String,
+) {
+    if s.reason == why && s.last_word.items.len() == 0 {
+        s.last_word->add(src, at, code.clone(), own message, own fix)
+    }
+}
+
+fn (s: mut Walk)->stop_told(
+    src: diag::Source,
+    why: usize,
+    at: u32,
+    code: String,
+    message: own String,
+    fix: own String,
+) checked::Type {
+    if s.reason == 0 {
+        s->stop(why)
+        s->tell(src, why, at, code, own message, own fix)
+    }
+    return checked::ERR
+}
+
+// Whether the types of what came before are known: an earlier value the walk
+// couldn't decide may have given this one its type.
+fn (s: Walk).knows_types() bool {
+    return s.pending == 1100 || s.result_evidence()
+}
+
+// `x` as a message quotes it.
+fn quoted_source(src: diag::Source, a: ast::Arena, e: ast::ExprRef) String {
+    let x: String = source_of(src, a, e)
+    if x.contains("\n") {
+        return "this value"
+    }
+    return "`${x}`"
+}
+
+// Whether a value of the type `t`, or else of the value the walk left last, has
+// a `clone`. One whose type isn't known is taken to have it.
+fn (s: Walk).has_clone(b: BodyInput, t: checked::Type) bool {
+    var of: checked::Type = t
+    if of == checked::ERR && s.value != null {
+        of = s.out.expr(s.value).type
+    }
+    var seen = Set<u32>.new()
+    return b.types.cloned_of(of, mut seen) == Has.Yes
+}
+
+fn (s: Walk).owner_fix(b: BodyInput, t: checked::Type) String {
+    if s.has_clone(b, t) {
+        return "make an owner of it with `.clone()`"
+    }
+    return "give away the value it is a view of instead: its type has no `clone`"
+}
+
+// Runs as the innermost expression the walk stopped in ends, with the type `t`.
+fn (s: mut Walk)->word_at(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    k: ast::ExprKind,
+    want: checked::Type,
+    moving: bool,
+    t: checked::Type,
+) {
+    if s.worded {
+        if is_default(k) && s.reason == 57 && (!moving || s.let_value == e.index) {
+            // `??` gives a view here, so its left side need be no owner.
+            s.last_word.items->clear()
+        }
+        return
+    }
+    s.worded = true
+    if s.last_word.items.len() != 0 {
+        return
+    }
+    let why: usize = s.reason
+    let at: u32 = a.expr(e).start
+    if s.untyped_stop() && s.misfit_depth == s.depth {
+        s->literal_word(b, src, a, e, k, want)
+        return
+    }
+    if why == 302 {
+        let u: ?WalkUnplaced = s.unplaced_call()
+        if u != null && u.call == e && !u.view && !u.iterator_ && !u.maybe && !u.kept {
+            s->tell(
+                src,
+                why,
+                at,
+                "borrow-value",
+                "${quoted_source(src, a, e)} is the result of a call, so a change to it would be lost: only a place the caller can name is changed, a `var`, a `mut` parameter or a field of one",
+                "hold it in a `var` first, and change that",
+            )
+        }
+        return
+    }
+    match k {
+        ast::ExprKind.Give => {
+            if why == 55 && s.path != 0 {
+                let x: String = quoted_source(src, a, k.value)
+                let cloned: bool = s.has_clone(b, t)
+                if s.view {
+                    var fix = "remove `own`"
+                    if cloned {
+                        fix->append(", or give away a copy of it, made with `.clone()`")
+                    }
+                    s->tell(
+                        src,
+                        why,
+                        at,
+                        "own-new",
+                        "${x} is a view, which is never given away",
+                        own fix,
+                    )
+                    return
+                }
+                let code: String
+                match a.expr(k.value.strip_parens(a)).kind {
+                    ast::ExprKind.Field => code = "move-field"
+                    ast::ExprKind.Index => code = "move-item"
+                    _ => code = "move-parameter"
+                }
+                let copy: String
+                if cloned {
+                    copy = "give away a copy of it, made with `.clone()`; or "
+                } else {
+                    copy = ""
+                }
+                s->tell(
+                    src,
+                    why,
+                    at,
+                    code,
+                    "${x} belongs to a value that is only borrowed here, so it can't be given away",
+                    "${copy}take the value that holds it with `own`",
+                )
+            }
+        }
+        _ => {
+            // The value is a view of places the caller keeps.
+            if why == 57 && moving && !s.child && !s.dead && s.view && !s.hands_on(e) {
+                s->tell(
+                    src,
+                    why,
+                    at,
+                    s.view_code(a, e),
+                    "${quoted_source(src, a, e)} is a view of a value held elsewhere, and an owner is wanted here",
+                    s.owner_fix(b, t),
+                )
+            }
+        }
+    }
+}
+
+fn is_default(k: ast::ExprKind) bool {
+    match k {
+        ast::ExprKind.Binary => return k.op == ast::BinOp.Default
+        _ => return false
+    }
+}
+
+// The value a `return` gives, or one that something keeps.
+fn (s: Walk).view_code(a: ast::Arena, e: ast::ExprRef) String {
+    let at: u32 = s.drops.scopes[s.drops.scopes.len() - 1].statement
+    let stmt: ast::Stmt = a.all_statements()[usize(at)]
+    match stmt {
+        ast::Stmt.Ret => {
+            let value: ?ast::ExprRef = stmt.value.value
+            if value != null && value.strip_parens(a) == e {
+                return "view-return"
+            }
+        }
+        _ => {}
+    }
+    return "view-store"
+}
+
+fn (s: mut Walk)->literal_word(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    k: ast::ExprKind,
+    want: checked::Type,
+) {
+    let why: usize = s.reason
+    let at: u32 = a.expr(e).start
+    if is_null_literal(k) && want == checked::ERR {
+        s->tell(
+            src,
+            why,
+            at,
+            "untyped-null",
+            "`null` needs an optional type from its context",
+            "give it one, as in `let x: ?u32 = null`",
+        )
+        return
+    }
+    if why == 39 && is_number_literal(k) && want == checked::ERR {
+        match k {
+            // It may be an `f64`.
+            ast::ExprKind.Float => return
+            _ => {}
+        }
+        let x: String = source_of(src, a, e)
+        s->tell(
+            src,
+            why,
+            at,
+            "untyped-literal",
+            "`${x}` needs a number type, and nothing around it gives one",
+            "give it one, as in `let n: u32 = ${x}`",
+        )
+        return
+    }
+    if !s.knows_types() || !b.takes_no_literal(want, k) || !b.display_ready(want, 0) {
+        return
+    }
+    let to = "${diag::an(b.table_type_name(want, src, b.units))}"
+    let message: String
+    match k {
+        ast::ExprKind.Null => {
+            message = "`null` is a value only of an optional, and ${to} is wanted here"
+        }
+        ast::ExprKind.ArrayLit => {
+            message = "${quoted_source(src, a, e)} is an array, and ${to} is wanted here"
+        }
+        ast::ExprKind.Float => {
+            message = "${quoted_source(src, a, e)} is a number with a fraction, and ${to} is wanted here"
+        }
+        _ => message = "${quoted_source(src, a, e)} is a number, and ${to} is wanted here"
+    }
+    s->tell(src, why, at, "type-mismatch", own message, "give ${to}")
+}
+
+// A value whose type no conversion joins with the one wanted of it.
+fn (s: mut Walk)->fit_word(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    from: checked::Type,
+    want: checked::Type,
+) {
+    if s.worded || s.reason == 0 {
+        return
+    }
+    s.worded = true
+    if (
+        s.reason != 11
+        || from == checked::ERR
+        || want == checked::ERR
+        || s.value == null
+        || !s.knows_types()
+        || !b.never_converts(from, want, s.named_value(s.value))
+        || !b.display_ready(from, 0)
+        || !b.display_ready(want, 0)
+    ) {
+        return
+    }
+    if from.is_union() {
+        s->result_word(b, src, a, e, from)
+        return
+    }
+    let ty = "${diag::an(b.table_type_name(from, src, b.units))}"
+    if from.is_optional() && !want.is_optional() {
+        let x: String = quoted_source(src, a, e)
+        s->tell(
+            src,
+            11,
+            a.expr(e).start,
+            "maybe-null",
+            "${x} is ${ty}, and it may be null here",
+            "test it for null just before it is used, or give a default with `??`",
+        )
+        return
+    }
+    let to = "${diag::an(b.table_type_name(want, src, b.units))}"
+    s->tell(
+        src,
+        11,
+        a.expr(e).start,
+        "type-mismatch",
+        "${quoted_source(src, a, e)} is ${ty}, and ${to} is wanted here",
+        "give ${to}, or change the type wanted here",
+    )
+}
+
+// A call of `len`, `bytes` or `clone`, which only read what they are called on.
+fn (s: mut Walk)->reader_word(
+    src: diag::Source,
+    member: ast::Name,
+    arrow: bool,
+    given: usize,
+) checked::Type {
+    let name: String = member.text(src)
+    if arrow {
+        return s->stop_told(
+            src,
+            31,
+            member.start,
+            "extra-arrow",
+            "`${name}` only reads the value it is called on, so it is called with `.`: `->` marks a call that may change it",
+            "write `.${name}()`",
+        )
+    }
+    return s->stop_told(
+        src,
+        31,
+        member.start,
+        "argument-count",
+        "`${name}` takes no values besides the one it is called on, but is given ${given}",
+        "write `.${name}()`",
+    )
+}
+
+fn arrow_call(a: ast::Arena, e: ast::ExprRef) bool {
+    let k: ast::ExprKind = a.expr(e).kind
+    match k {
+        ast::ExprKind.MethodCall => return k.arrow
+        _ => return false
+    }
+}
+
+fn (s: mut Walk)->loop_word(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    items: ast::ExprRef,
+    t: checked::Type,
+) {
+    let x: String = quoted_source(src, a, items)
+    let fix: String
+    if t == checked::STRING {
+        fix = "loop over its bytes, with `.bytes()`"
+    } else {
+        fix = "to count, loop over a range, as in `for i in 0..<n`"
+    }
+    s->stop_told(
+        src,
+        314,
+        a.expr(items).start,
+        "not-iterable",
+        "${x} is ${diag::an(b.table_type_name(t, src, b.units))}, which has no items to loop over",
+        own fix,
+    )
+}
+
+// `math::max(1, x)`, where `x` gives the literal no number type.
+fn (s: mut Walk)->peer_word(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    literal: ast::ExprRef,
+    e: ast::ExprRef,
+    t: checked::Type,
+) checked::Type {
+    if s.reason == 0 {
+        s->stop(39)
+        s->beside_word(b, src, a, literal, e, t)
+    }
+    return checked::ERR
+}
+
+// Values that take their type from `e` beside them, a `t`, and are numbers.
+fn (s: mut Walk)->beside_word(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    literal: ast::ExprRef,
+    e: ast::ExprRef,
+    t: checked::Type,
+) {
+    if t == checked::ERR || !s.knows_types() || !b.display_ready(t, 0) {
+        return
+    }
+    if t.is_union() {
+        s->result_word(b, src, a, e, t)
+        return
+    }
+    s->tell(
+        src,
+        39,
+        a.expr(e).start,
+        "type-mismatch",
+        "${quoted_source(src, a, e)} is ${diag::an(b.table_type_name(t, src, b.units))}, and ${quoted_source(src, a, literal)}, a number, takes its type from it",
+        "give both the same type",
+    )
+}
+
+fn (s: mut Walk)->result_word(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    t: checked::Type,
+) {
+    if !b.display_ready(t, 0) {
+        return
+    }
+    s->tell(
+        src,
+        s.reason,
+        a.expr(e).start,
+        "result-value",
+        "${quoted_source(src, a, e)} is ${diag::an(b.table_type_name(t, src, b.units))}, which may hold an error, and a plain value is wanted here",
+        "write `try` before the call that gives it, or test its `.error` first",
+    )
+}
+
+// Whether the view `e` starts at the new value a call gives. A call that is given
+// a constant may hand out a view of that, which lasts.
+fn (s: Walk).lies_unnamed(src: diag::Source, a: ast::Arena, e: ast::ExprRef) bool {
+    var at: ast::ExprRef = e.strip_parens(a)
+    for {
+        let k: ast::ExprKind = a.expr(at).kind
+        match k {
+            ast::ExprKind.Field => at = k.object.strip_parens(a)
+            ast::ExprKind.Index => at = k.object.strip_parens(a)
+            ast::ExprKind.Slice => at = k.object.strip_parens(a)
+            ast::ExprKind.MethodCall => {
+                if !s.gives_no_constant(src, a, a.operands.get(k.args)) {
+                    return false
+                }
+                at = k.object.strip_parens(a)
+            }
+            ast::ExprKind.Call => {
+                return (
+                    at != e.strip_parens(a) && s.gives_no_constant(src, a, a.operands.get(k.args))
+                )
+            }
+            _ => return false
+        }
+    }
+}
+
+fn (s: Walk).gives_no_constant(src: diag::Source, a: ast::Arena, args: []ast::ExprRef) bool {
+    for arg in args {
+        let k: ast::ExprKind = a.expr(arg.strip_parens(a)).kind
+        match k {
+            ast::ExprKind.Name => {
+                if s.slot(src.spelling(k.text)) == 0 {
+                    return false
+                }
+            }
+            _ => {
+                if !is_number_literal(k) {
+                    return false
+                }
+            }
+        }
+    }
+    return true
+}
+
+// `left` views a value that nothing names, and a `let` would keep the view.
+fn (s: mut Walk)->temporary_word(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    left: ast::ExprRef,
+    t: checked::Type,
+) {
+    var at: ?ast::ExprRef = s.let_initializer
+    for at != null && at.strip_parens(a) != e {
+        let k: ast::ExprKind = a.expr(at.strip_parens(a)).kind
+        match k {
+            ast::ExprKind.Field => at = k.object
+            _ => at = null
+        }
+    }
+    if at == null || !s.lies_unnamed(src, a, left) {
+        return
+    }
+    var fix = "name that value with a `let` first"
+    if s.has_clone(b, t) {
+        fix->append("; or make an owner of the view, with `.clone()`")
+    }
+    s->tell(
+        src,
+        57,
+        a.expr(left).start,
+        "view-temp",
+        "${quoted_source(src, a, left)} is a view of a value that nothing names, which is dropped at the end of this statement",
+        own fix,
+    )
+}
+
+// A place whose value isn't there any more, or a view that has ended.
+fn (s: mut Walk)->unready_word(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    t: checked::Type,
+) {
+    let x: String = quoted_source(src, a, e)
+    let at: u32 = a.expr(e).start
+    let state: WalkState = s.locals[s.root(s.path) - 1].state
+    let cloned: bool = s.has_clone(b, t)
+    if state.invalid {
+        var fix = "use ${x} before that"
+        if cloned {
+            fix->append(
+                "; or, if it is a view that is only read, hold a copy of it, made with `.clone()`",
+            )
+        }
+        s->stop_told(
+            src,
+            51,
+            at,
+            "borrowed",
+            "${x} depends on a value that is changed or used elsewhere before this line, while ${x} is still in use",
+            own fix,
+        )
+        return
+    }
+    if state.live || state.once != 0 {
+        s->stop(51)
+        return
+    }
+    var fix = "use it before it is given away"
+    if cloned {
+        fix->append(", or give away a copy of it, made with `.clone()`")
+    }
+    s->stop_told(
+        src,
+        51,
+        at,
+        "moved",
+        "${x} may have been given away before this line, so it can't be used here",
+        own fix,
+    )
+}
+
+// Two values of one call, where one changes what the other reads. Those
+// from `from` to `to` are what the call's earlier values borrow.
+fn (s: mut Walk)->conflict_word(
+    src: diag::Source,
+    a: ast::Arena,
+    call: ast::ExprRef,
+    arg: ast::ExprRef,
+    from: usize,
+    to: usize,
+) {
+    let path: u32 = s.path_of(src, a, borrowed_value(a, arg))
+    if path == 0 {
+        return
+    }
+    var whole: String = quoted_source(src, a, call)
+    if whole == "this value" {
+        whole = "this call"
+    }
+    for i in from..<to {
+        let loan: WalkLoan = s.loans[i]
+        if loan.depth == s.depth && loan.binding == 0 && s.argument_overlap(loan.path, path) {
+            s->tell(
+                src,
+                52,
+                a.expr(arg).start,
+                "same-value",
+                "${whole} would read a value while it changes it: ${quoted_source(src, a, arg)} and an earlier value of this call borrow the same place, or a view of it",
+                "copy what is read first, into a `let` before the call",
+            )
+            return
+        }
+    }
+}
+
+fn borrowed_value(a: ast::Arena, arg: ast::ExprRef) ast::ExprRef {
+    let k: ast::ExprKind = a.expr(arg).kind
+    match k {
+        ast::ExprKind.BorrowMut => return k.value
+        ast::ExprKind.Give => return k.value
+        _ => return arg
+    }
+}
+
+fn (s: mut Walk)->length_word(src: diag::Source, a: ast::Arena, name: String, d: ast::Local) {
+    let value: ?ast::ExprRef = d.value
+    if value == null || !name.starts_with("[_]") {
+        return
+    }
+    match a.expr(value.strip_parens(a)).kind {
+        ast::ExprKind.ArrayLit => {}
+        _ => {
+            s->tell(
+                src,
+                3,
+                a.expr(value).start,
+                "array-length",
+                "`_` in `${name}` is the length of an array literal, and ${quoted_source(src, a, value)} is no literal",
+                "leave the type out, as in `let ys = xs`: the value gives it one",
+            )
+        }
+    }
+}
+
+// The name of a function where its result is wanted.
+fn (s: mut Walk)->uncalled_word(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    want: checked::Type,
+) {
+    if (
+        want == checked::ERR
+        || !s.knows_types()
+        || b.takes_function(want)
+        || !b.display_ready(want, 0)
+    ) {
+        return
+    }
+    let x: String = quoted_source(src, a, e)
+    s->tell(
+        src,
+        1212,
+        a.expr(e).start,
+        "type-mismatch",
+        "${x} is a function, and ${diag::an(b.table_type_name(want, src, b.units))} is wanted here",
+        "call it, with `(…)`",
+    )
+}
+
+fn (s: mut Walk)->pattern_word(src: diag::Source, a: ast::Arena, key: ast::ExprRef) {
+    let k: ast::ExprKind = a.expr(key).kind
+    let at: u32 = a.expr(key).start
+    match k {
+        ast::ExprKind.Name => {
+            let name: String = src.spelling(k.text)
+            if s.slot(name) != 0 {
+                s->tell(
+                    src,
+                    s.reason,
+                    at,
+                    "pattern-name",
+                    "a name in a pattern is a constant, and `${name}` is a local",
+                    "compare with it in an `if`: `== ${name}`",
+                )
+            }
+        }
+        ast::ExprKind.Index, ast::ExprKind.Slice, ast::ExprKind.Call, ast::ExprKind.MethodCall => {
+            s->tell(
+                src,
+                s.reason,
+                at,
+                "type-mismatch",
+                "${quoted_source(src, a, key)} is worked out, and a pattern is a literal, a constant, a range or `_`",
+                "compare with it in an `if`",
+            )
+        }
+        _ => {}
+    }
+}
+
+// What an anonymous function's own body has to say, for the body around it.
+// Its edits may depend on that body.
+fn (s: mut Walk)->child_word(child: Walk) {
+    if s.reason != child.reason || s.last_word.items.len() != 0 {
+        return
+    }
+    for d in child.reports.items {
+        if !d.warning {
+            s.last_word.items->push(d.clone())
+        }
+    }
+    if s.last_word.items.len() == 0 {
+        for d in child.last_word.items {
+            s.last_word.items->push(d.clone())
+        }
+    }
+    for i in 0..<s.last_word.items.len() {
+        s.last_word.items[i].edit->clear()
+    }
+}
+
+fn (s: mut Walk)->let_word(src: diag::Source, at: u32, name: String, change: String, borrow: bool) {
+    let code: String
+    if borrow {
+        code = "borrow-let"
+    } else {
+        code = "assign-let"
+    }
+    s->tell(
+        src,
+        53,
+        at,
+        code,
+        "`${name}` is declared with `let`, so it can't ${change}",
+        "change the value it was made from, where that lies; or declare a copy of it with `var`",
+    )
+}
+
+fn (s: mut Walk)->no_function_word(
+    b: BodyInput,
+    src: diag::Source,
+    word: ast::Name,
+    t: checked::Type,
+) checked::Type {
+    if !t.is_number() || !s.knows_types() {
+        return s->stop(28)
+    }
+    return s->stop_told(
+        src,
+        28,
+        word.start,
+        "no-function",
+        "${diag::an(b.table_type_name(t, src, b.units))} has no functions attached to it, so no `${word.text(src)}`",
+        "pass it to a function, as in `f(n)`; or, to change it, write an operator, as in `n += 1`",
+    )
+}
+
+// `f(x) = y`, or a field of what `f` gives.
+fn (s: mut Walk)->target_word(src: diag::Source, a: ast::Arena, target: ast::ExprRef) {
+    var at: ast::ExprRef = target.strip_parens(a)
+    for {
+        let k: ast::ExprKind = a.expr(at).kind
+        match k {
+            ast::ExprKind.Field => at = k.object.strip_parens(a)
+            ast::ExprKind.Index => at = k.object.strip_parens(a)
+            ast::ExprKind.Name => return
+            _ => break
+        }
+    }
+    s->tell(
+        src,
+        53,
+        a.expr(target).start,
+        "assign-target",
+        "only a variable, or a field or an item of one, can be changed, and ${quoted_source(src, a, at)} is a value",
+        "hold it in a `var` first, and change that",
+    )
+}
+
+// The left side of a write through `.*` that names no writable view.
+fn (s: mut Walk)->unwritten_base(
+    b: mut BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    x: ast::ExprRef,
+) {
+    if s.reason == 0 {
+        // Its own error, as an unknown name, says more.
+        s->expr(mut b, src, a, x, checked::ERR)
+    }
+    s->stop(16)
+}
+
+fn (s: mut Walk)->default_word(
+    src: diag::Source,
+    a: ast::Arena,
+    left: ast::ExprRef,
+    right: ast::ExprRef,
+) {
+    s->tell(
+        src,
+        57,
+        a.expr(left).start,
+        "view-owner",
+        "${quoted_source(src, a, left)} is a view of a value held elsewhere, and ${quoted_source(src, a, right)} is a new value, so `??` would give a view of a value that nothing drops",
+        "give both sides an owner, or name the new value first and give a view of it",
+    )
+}
+
+fn (s: mut Walk)->dropped_word(src: diag::Source, at: u32, name: String) {
+    s->stop_told(
+        src,
+        311,
+        at,
+        "dropped-error",
+        "`${name}` may give an error, which can't be dropped unseen",
+        "write `try` before the call, or test its `.error`",
+    )
+}
+
+// Whether `target` is a whole name that already has its slice.
+fn (s: Walk).settled_slice(b: BodyInput, target: u32) bool {
+    if target == 0 || target != u32(s.root(target)) * 2 {
+        return false
+    }
+    let local: WalkLocal = s.locals[s.root(target) - 1]
+    return local.state.once == 0 && b.types.is_slice(local.type)
+}
+
+fn (s: mut Walk)->slice_word(src: diag::Source, a: ast::Arena, target: ast::ExprRef) {
+    s->tell(
+        src,
+        306,
+        a.expr(target).start,
+        "slice-assign",
+        "${quoted_source(src, a, target)} is a slice, which views the same items for as long as it is in scope, so it can't be given another view",
+        "bind another `let` to the other items",
+    )
+}

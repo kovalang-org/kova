@@ -162,7 +162,7 @@ pub fn (before: mut FixSnapshot)->check_fixes(
             continue
         }
         if (
-            (verified && checked.stopped)
+            (verified && (checked.stopped || checked.edit_unread(d, overlays)))
             || (d.verify_edit == diag::VerifyEdit.NumericCast && !checked.cast_checked)
         ) {
             before.diags[i].edit = List<diag::Piece>.new()
@@ -173,7 +173,8 @@ pub fn (before: mut FixSnapshot)->check_fixes(
                 report->append("\n")
             }
             apart = delta.left.len() > 0
-            append_trial_report(mut report, d, checked, delta.left, options.release)
+            let cut: bool = checked.stopped || checked.edit_unread(d, overlays)
+            append_trial_report(mut report, d, checked, cut, delta.left, options.release)
         }
     }
     return report
@@ -267,6 +268,30 @@ fn (before: FixSnapshot).trial_delta(
         delta.left->push(i)
     }
     return delta
+}
+
+// Whether the check of the edited text left a body unread above the edit in it,
+// and so never came to the edit.
+fn (after: FixSnapshot).edit_unread(d: diag::Diagnostic, inputs: SourceInputs) bool {
+    let now: ?diag::Source = after.source_named(d.file)
+    let overlay: ?ReplacedSource = inputs.replacement(d.file)
+    if now == null || overlay == null || overlay.edit.len() == 0 {
+        return false
+    }
+    let edit: u32 = overlay.edit[0].start
+    for x in after.diags {
+        let body: ?[2]u32 = x.unread
+        if (
+            body != null
+            && x.file == d.file
+            && diag::edited_from(body[0], overlay.edit) <= edit
+            && diag::edited_from(body[1], overlay.edit) > edit
+            && diag::edited_from(apply_offset(now, x), overlay.edit) < edit
+        ) {
+            return true
+        }
+    }
+    return false
 }
 
 // Whether an error at `at`, found below the edit of `tried`, stands where the
@@ -382,12 +407,13 @@ fn append_trial_report(
     report: mut String,
     d: diag::Diagnostic,
     after: FixSnapshot,
+    cut: bool,
     left: []usize,
     release: bool,
 ) {
     report->append("fix of ${d.file}:${d.line}:${d.col} [${d.name}]: ")
     if left.len() == 0 {
-        if after.stopped {
+        if cut {
             report->append("no new error before the check stopped\n")
         } else {
             report->append("clean\n")

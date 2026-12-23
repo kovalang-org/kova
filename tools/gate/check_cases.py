@@ -38,7 +38,7 @@ def expected(case):
 
 
 # Refused cases where `check` reports fewer errors than the snapshot: (the snapshot's count, `check`'s).
-FEWER_IN_CHECK = {'err_borrows': (62, 60), 'err_views': (115, 113)}
+FEWER_IN_CHECK = {'err_borrows': (63, 61), 'err_views': (118, 116)}
 ERRORS = re.compile(rb'(\d+) errors?(, \d+ warnings?)?')
 
 

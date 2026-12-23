@@ -206,6 +206,11 @@ fn (s: mut Walk)->kept_borrow(
     return true
 }
 
+fn (s: Walk).names_local(src: diag::Source, a: ast::Arena, e: ast::ExprRef) bool {
+    let root: ?String = binding_root(src, a, e)
+    return root != null && s.slot(root) != 0
+}
+
 // The argument wrapper was rejected before any operand was evaluated.
 // Keep an edit only for a place we can identify at this turn. No call
 // row survives, and the declaration supplies the parameter wording.
@@ -220,15 +225,6 @@ fn (s: mut Walk)->argument_mode(
     want: checked::Type,
     rest: []ast::ExprRef,
 ) bool {
-    if (
-        s.child
-        || f.iterator_
-        || p.name == ""
-        || p.name == "_"
-        || (s.depth != 1 && !s.told_first(b, src, a, e, false))
-    ) {
-        return false
-    }
     let span: ast::Expr = a.expr(e)
     let node: ast::Expr = a.expr(arg)
     let value: ast::ExprRef
@@ -257,7 +253,12 @@ fn (s: mut Walk)->argument_mode(
         return false
     }
     let callee: String = decl.name
-    let name = "`${p.name}`"
+    let name: String
+    if p.name == "" || p.name == "_" {
+        name = "its ${ordinal_word(f.types.params.len() - rest.len() - 1)} value"
+    } else {
+        name = "`${p.name}`"
+    }
     let x: String = source_of(src, a, value)
     let before: String = src.text[usize(span.start)..<usize(node.start)]
     let after: String = src.text[usize(node.end)..<usize(span.end)]
@@ -269,19 +270,17 @@ fn (s: mut Walk)->argument_mode(
         s.reason = 0
         t = s->expr(mut b, src, a, value, checked::ERR)
         path = s.path
-        if s.reason != 0 || path == 0 || s.reports.items.len() != errors {
+        if (
+            s.reason != 0
+            || s.reports.items.len() != errors
+            || (path == 0 && s.names_local(src, a, value))
+        ) {
             s.reason = 58
             return false
         }
         s.reason = 58
     }
-    if path != 0 && t == checked::ERR {
-        return false
-    }
     if !p.writable {
-        if path == 0 {
-            return false
-        }
         // Numeric intrinsic operands are described by role, not by
         // the parameter name on the implementing declaration.
         let op: ?RulesNumberTypeOp = number_type_op(f.short)
@@ -297,8 +296,12 @@ fn (s: mut Walk)->argument_mode(
         let input: String
         if p.owned {
             msg = "`${callee}` takes ${name} with `own`, so it is passed without `mut`: the value moves to the function, which with `mut` would only borrow it"
-            if b.types.body_plain(t) {
+            let made: bool = path == 0 && !s.names_local(src, a, value)
+            if made || (t != checked::ERR && b.types.body_plain(t)) {
                 input = x.clone()
+            } else if t == checked::ERR {
+                s.reports->add(src, node.start, "extra-mut", own msg, "remove `mut`")
+                return true
             } else {
                 input = "own ${x}"
             }
@@ -318,17 +321,26 @@ fn (s: mut Walk)->argument_mode(
     }
     let msg = "`${callee}` takes ${name} as `mut`, so it may change it, and the call says so: the value is borrowed with `mut`"
     if path == 0 {
-        if !want.is_int() || !s.can_suggest_y(b, src) {
+        if s.names_local(src, a, value) {
             return false
         }
-        match node.kind {
-            ast::ExprKind.Int => {}
-            _ => return false
+        var fix = "with `mut`, the call borrows a place: hold the value in a `var` first"
+        if (
+            want != checked::ERR
+            && (t == want || scalar_literal_fits(a.expr(value.strip_parens(a)).kind, want))
+            && s.can_suggest_y(b, src)
+            && !x.contains("\n")
+        ) {
+            let ty: ?String = b.insertion_type(src, want, 0)
+            if ty != null {
+                fix->append(", as in `var y: ${ty} = ${x}`, and pass `mut y`")
+            }
         }
-        let ty: String = b.table_type_name(want, src, b.units)
-        let fix = "with `mut`, the call borrows a place: hold the value in a `var` first, as in `var y: ${ty} = ${x}`, and pass `mut y`"
         s.reports->add(src, node.start, "missing-mut", own msg, own fix)
         return true
+    }
+    if t == checked::ERR {
+        return false
     }
     // One call shows every `mut` it needs, and each place without one is
     // reported beside the first.

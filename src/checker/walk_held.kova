@@ -505,11 +505,16 @@ fn (s: Walk).held_stands(src: diag::Source, a: ast::Arena, block: ast::Block) bo
     if s.unmarked_c(src, a, block) {
         return false
     }
+    return edit_stands(src, a, block, first)
+}
+
+// Whether the rest of the body can't change how the error is fixed.
+fn edit_stands(src: diag::Source, a: ast::Arena, block: ast::Block, d: diag::Diagnostic) bool {
     // The end of the body still picks the fix of these.
-    if first.name == "view-outlives" {
+    if d.name == "view-outlives" {
         return false
     }
-    for p in first.edit {
+    for p in d.edit {
         if p.text == "true" || p.text == "false" {
             return false
         }
@@ -524,6 +529,165 @@ fn (s: Walk).held_stands(src: diag::Source, a: ast::Arena, block: ast::Block) bo
             }
         }
     }
+    return true
+}
+
+// Whether the name `d` misses is one that code with a fault of its own binds: a
+// local, what a loop hands out, or a name in a pattern.
+fn (s: Walk).lost_binding(
+    src: diag::Source,
+    a: ast::Arena,
+    block: ast::Block,
+    held: []diag::Diagnostic,
+    d: diag::Diagnostic,
+) bool {
+    if d.name != "unknown-name" {
+        return false
+    }
+    let missed: String = first_quoted(d.message)
+    for h in held {
+        if h.name == "pattern-name" && h.message.ends_with("no constant `${missed}`") {
+            return true
+        }
+    }
+    for stmt in a.all_statements() {
+        let start: u32
+        let end: u32
+        match stmt {
+            ast::Stmt.Local => {
+                let value: ?ast::ExprRef = stmt.value.value
+                if value == null || stmt.value.name.text(src) != missed {
+                    continue
+                }
+                start = stmt.value.start
+                end = a.expr(value).end
+            }
+            ast::Stmt.For => {
+                let header: ast::ForHeader = stmt.value.header
+                match header {
+                    ast::ForHeader.Range => {
+                        if header.value.counter.text(src) != missed {
+                            continue
+                        }
+                    }
+                    ast::ForHeader.Each => {
+                        let position: ?ast::Name = header.value.position
+                        if (
+                            header.value.item.text(src) != missed
+                            && (position == null || position.text(src) != missed)
+                        ) {
+                            continue
+                        }
+                    }
+                    _ => continue
+                }
+                start = stmt.value.start
+                end = stmt.value.body.start
+            }
+            _ => continue
+        }
+        let from: u32 = src.line_col(start).line
+        if start < block.start || start >= block.end || from > d.line {
+            continue
+        }
+        if s.stopped_in(a, start) {
+            return true
+        }
+        for h in held {
+            if h.line >= from && h.line <= src.line_col(end).line {
+                return true
+            }
+        }
+    }
+    return false
+}
+
+fn (s: Walk).stopped_in(a: ast::Arena, start: u32) bool {
+    let pending: ?u32 = s.stopped.pending
+    return s.stopped.at == start || (pending != null && stmt_start(a, pending) == start)
+}
+
+// The name a message starts with, as `x` of "`x.y` is …".
+fn first_quoted(message: String) String in message {
+    let from: ?usize = message.index_of("`")
+    if from == null {
+        return ""
+    }
+    let rest: String = message[(from + 1)..]
+    for i, c in rest.bytes() {
+        if c == '`' || c == '.' || c == '[' || c == '(' {
+            return rest[..<i]
+        }
+    }
+    return rest
+}
+
+// What an error says that no line above it did.
+const LACKS: [_]String = [
+    "error-here",
+    "maybe-error",
+    "maybe-null",
+    "null-here",
+    "optional-use",
+    "optional-value",
+    "result-value",
+    "unassigned",
+]
+
+// Whether code above `d` that the walk couldn't finish, or that has an error of
+// its own, names what `d` says has no value, or may have none. It may be what
+// gives or tests that value.
+fn (s: Walk).lost_value(
+    src: diag::Source,
+    a: ast::Arena,
+    held: []diag::Diagnostic,
+    d: diag::Diagnostic,
+) bool {
+    if !parser::is_one_of(d.name, LACKS) {
+        return false
+    }
+    let line: u32 = src.line_starts[usize(d.line - 1)]
+    var from: u32 = s.stopped.at ?? line
+    if s.stopped.pending != null {
+        from = math::min(from, stmt_start(a, s.stopped.pending))
+    }
+    for h in held {
+        from = math::min(from, src.line_starts[usize(h.line - 1)])
+    }
+    return from < line && times_named(src, a, first_quoted(d.message), from, line) != 0
+}
+
+// Whether an error was held where something else stopped the walk, or the stop
+// has a last word. It is proven, though an earlier one may be missing. An edit
+// that the rest of the body could still change is left out, and so are
+// warnings, which need the whole body.
+fn (s: mut Walk)->held_explains(src: diag::Source, a: ast::Arena, block: ast::Block) bool {
+    // The last two carry fixes for the parser's own reports.
+    if s.poisoned || s.if_let_fix != null || s.anon_fixes.len() != 0 {
+        return false
+    }
+    var held = List<diag::Diagnostic>.new()
+    for d in s.reports.items {
+        if !d.warning && !s.lost_binding(src, a, block, held, d) && !s.lost_value(src, a, held, d) {
+            held->push(d.clone())
+        }
+    }
+    if held.len() == 0 {
+        for d in s.last_word.items {
+            if !s.lost_binding(src, a, block, held, d) && !s.lost_value(src, a, held, d) {
+                held->push(d.clone())
+            }
+        }
+    }
+    if held.len() == 0 {
+        return false
+    }
+    for i in 0..<held.len() {
+        if !edit_stands(src, a, block, held[i]) {
+            held[i].edit->clear()
+        }
+    }
+    s.reports.items = own held
     return true
 }
 

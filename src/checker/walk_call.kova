@@ -97,7 +97,15 @@ fn (s: mut Walk)->call(
         if f.on_value != (offset == 1) {
             return s->misused(mut b, src, a, e, f.slot, receiver, static_call, args, 31)
         }
-        return s->stop(31)
+        let takes: usize = f.types.params.len() - offset
+        return s->stop_told(
+            src,
+            31,
+            a.expr(e).start,
+            "argument-count",
+            "`${f.short}` takes ${takes} value${array_plural(u64(takes))}, but is given ${args.len()}",
+            "give it ${takes}",
+        )
     }
     // Only a List push can publish a task result through a method.
     if arrow && s.worker_value != null && !b.types.default_list(receiver) {
@@ -174,8 +182,8 @@ fn (s: mut Walk)->call(
                 if (
                     k.op.is_comparison()
                     && !k.catch
-                    && !is_null_literal(a.expr(parser::strip_parens(k.lhs, a)).kind)
-                    && !is_null_literal(a.expr(parser::strip_parens(k.rhs, a)).kind)
+                    && !means_null(a, k.lhs)
+                    && !means_null(a, k.rhs)
                 ) {
                     if written != null || offset != 0 {
                         return s->stop(1116)
@@ -195,7 +203,7 @@ fn (s: mut Walk)->call(
                     return t
                 }
                 if (k.op == ast::BinOp.Eq || k.op == ast::BinOp.Ne) && !k.catch {
-                    if is_null_literal(a.expr(k.rhs.strip_parens(a)).kind) {
+                    if means_null(a, k.rhs) {
                         s.null_asserted = k.lhs.strip_parens(a)
                     } else {
                         s.null_asserted = k.rhs.strip_parens(a)
@@ -438,6 +446,7 @@ fn (s: mut Walk)->call(
             return checked::ERR
         }
         let errors: usize = s.reports.items.len()
+        let earlier: usize = s.loans.len()
         let actual: checked::Type
         // A worker may own the backing while the callee only borrows it.
         // Check the move at submission; preserve the formal at invocation.
@@ -512,7 +521,7 @@ fn (s: mut Walk)->call(
             ) {
                 if f.types.params[j + 1].writable {
                     hint = s.peer_wrapper(b, src, a, arg, args[i + 1])
-                } else if is_null_literal(a.expr(args[i + 1]).kind) {
+                } else if means_null(a, args[i + 1]) {
                     // Replacing with null needs the optional place itself,
                     // even if its current payload is known to be present.
                     let place: ast::ExprKind = a.expr(arg).kind
@@ -817,6 +826,13 @@ fn (s: mut Walk)->call(
             s.reason = 1128
             return checked::ERR
         }
+        if s.reason == 52 {
+            s->conflict_word(src, a, e, arg, loans, earlier)
+        }
+        if s.reason != 0 && p.type == checked::ERR {
+            // The parameter's own type is wrong, which says nothing of the value.
+            s.last_word.items->clear()
+        }
         if hinted && !s.inferred_callback(b) {
             return s->stop(1211)
         }
@@ -837,7 +853,11 @@ fn (s: mut Walk)->call(
                 s->reported()
                 return checked::ERR
             }
-            return s->stop(1203)
+            s->stop(1203)
+            if actual.is_union() {
+                s->result_word(b, src, a, arg, actual)
+            }
+            return checked::ERR
         }
         if b.export_facts && !(p.owned && b.is_loaded_slice(actual)) {
             let input: ?checked::ExprId = s.value
@@ -848,7 +868,7 @@ fn (s: mut Walk)->call(
         if deferred {
             let peer: ?checked::ExprId = s.value
             if peer == null || (!callback && !actual.is_number()) {
-                return s->stop(39)
+                return s->peer_word(b, src, a, args[0], arg, actual)
             }
             let first: ParamType = f.types.params[offset]
             let expected: checked::Type
@@ -1389,7 +1409,7 @@ fn (s: Walk).whole_place(
     let formal: checked::Type = f.types.params[at].type
     for i, x in later {
         let p: ParamType = f.types.params[at + 1 + i]
-        if p.type == formal && is_null_literal(a.expr(x).kind) {
+        if p.type == formal && means_null(a, x) {
             return t
         }
         if p.writable && s.tested_place(b, src, a, x) != null {
