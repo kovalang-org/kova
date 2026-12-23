@@ -1,0 +1,101 @@
+//! The words of a program's texts, each with the declaration that it is in. They are read once, as what
+//! leads from one name to another is looked for name by name.
+
+import kova_compiler::diag
+import kova_compiler::index
+
+pub struct Words {
+    read: bool = false,
+    // The lower halves of the words' hashes, and of each word twice the row of its declaration, and one
+    // more if it is in the body.
+    words: List<u32> = List<u32>.new(),
+    places: List<u32> = List<u32>.new(),
+    // By the program's files, where the words of each end.
+    ends: List<usize> = List<usize>.new(),
+}
+
+// What of a declaration's text names something sought.
+struct Hit {
+    row: u32,
+    file: u32,
+    in_body: bool,
+    // The lower half of the name's hash, null for every name of the text.
+    word: ?u32 = null,
+}
+
+fn (w: mut Words)->read_all(p: Program, texts: []diag::Source) {
+    w.read = true
+    for file in 0..<texts.len() {
+        w->read_file(p, file, texts[file].text)
+        w.ends->push(w.words.len())
+    }
+}
+
+fn (w: mut Words)->read_file(p: Program, file: usize, text: []u8) {
+    let rows: index::Rows = p.rows_of(file)
+    for i in rows.from..<rows.end {
+        let row = u32(i)
+        let d: index::Declaration = p.row(row)
+        let end = usize(d.end)
+        let open = usize(d.open)
+        var at = usize(d.start)
+        for at < end {
+            // No name begins with a digit, but one may follow a 0: `${n:0WIDTH$}`.
+            if !is_word_byte(text[at]) || (text[at] >= '0' && text[at] <= '9') {
+                at += 1
+                continue
+            }
+            let start: usize = at
+            for at < end && is_word_byte(text[at]) {
+                at += 1
+            }
+            w.words->push(u32.wrap(index::word_of(text[start..<at])))
+            w.places->push((row << 1) | u32(start >= open))
+        }
+    }
+}
+
+// The heads and bodies with one of `sought`, in the order of the files: each once for a name, or more
+// often if others of them stand between.
+fn (w: mut Words)->hits_of(p: Program, texts: []diag::Source, sought: []u32) List<Hit> {
+    var out = List<Hit>.new()
+    if sought.len() == 0 {
+        return out
+    }
+    if !w.read {
+        w->read_all(p, texts)
+    }
+    var wanted = Set<u32>.new()
+    // By a word's lowest bits: most words are none of those sought.
+    var maybe: [4096]bool = [4096]bool.filled(false)
+    for word in sought {
+        wanted->add(word)
+        maybe[usize(word & 4095)] = true
+    }
+    var file: usize = 0
+    var last: ?u32 = null
+    var last_word: u32 = 0
+    for i, word in w.words {
+        if (
+            !maybe[usize(word & 4095)]
+            || (w.places[i] == last && word == last_word)
+            || !wanted.contains(word)
+        ) {
+            continue
+        }
+        for w.ends[file] <= i {
+            file += 1
+        }
+        last = w.places[i]
+        last_word = word
+        out->push(
+            Hit{
+                row: w.places[i] >> 1,
+                file: u32(file),
+                in_body: (w.places[i] & 1) != 0,
+                word: word,
+            },
+        )
+    }
+    return out
+}

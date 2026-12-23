@@ -1,0 +1,75 @@
+//! A file of which only some declarations are read. It keeps its whole text and gets the tokens of
+//! those alone, so each offset is what it is in the file, and so is each line and message.
+
+import std
+import kova_compiler::ast
+import kova_compiler::diag
+import kova_compiler::lexer
+import kova_compiler::parser
+import kova_compiler::tables
+
+// A declaration that is kept, in the order of the file. The body's piece is null if it is left out.
+pub struct Kept {
+    pub head: Piece,
+    pub body: ?Piece,
+    // The body's braces, for one that is left out; equal if the declaration has no body.
+    pub open: u32,
+    pub end: u32,
+}
+
+pub fn (a: Kept).before(b: Kept) bool {
+    return a.open < b.open
+}
+
+// `imports` are the pieces of the import lines that are kept. Null if the parser has something to
+// say, which it hadn't when the file was read whole.
+pub fn cut_file(
+    src: own diag::Source,
+    imports: own List<Piece>,
+    kept: own List<Kept>,
+    io: std::Io,
+) ?tables::Unit {
+    var source: diag::Source = own src
+    var tokens = List<lexer::Token>.new()
+    var skips = List<[2]u32>.new()
+    for piece in imports {
+        add_line(mut tokens, piece.tokens)
+    }
+    for k in kept {
+        tokens->append(k.head.tokens.clone())
+        let body: ?Piece = k.body
+        if body != null {
+            tokens->append(body.tokens.clone())
+        } else if k.open != k.end {
+            let close: u32 = k.end - 1
+            skips->push([k.open, close])
+            tokens->push(lexer::Token{ tag: lexer::Tag.Lbrace, start: k.open, end: k.open + 1 })
+            tokens->push(lexer::Token{ tag: lexer::Tag.Rbrace, start: close, end: k.end })
+        }
+        add_line(mut tokens, [])
+    }
+    let end = u32(source.text.len())
+    tokens->push(lexer::Token{ tag: lexer::Tag.Eof, start: end, end: end })
+    let code: List<lexer::Token> = tables::declaration_code_tokens(source.text, tokens.clone())
+    var said = diag::DiagnosticList{ .. }
+    let file: ast::File!parser::Error = parser::parse_cut(
+        mut source,
+        own tokens,
+        own skips,
+        mut said,
+        io,
+    )
+    if file.error != null || said.items.len() != 0 {
+        return null
+    }
+    return tables::Unit{ src: own source, file: own file, code: own code, cut: true, .. }
+}
+
+// Adds the tokens and the end of the line they are on.
+fn add_line(tokens: mut List<lexer::Token>, line: []lexer::Token) {
+    tokens->append(line.clone())
+    let last: ?lexer::Token = tokens.get_last()
+    if last != null {
+        tokens->push(lexer::Token{ tag: lexer::Tag.Newline, start: last.end, end: last.end + 1 })
+    }
+}

@@ -1,0 +1,64 @@
+import std
+import std::testing
+import kova_compiler::ast
+import kova_compiler::diag
+import kova_compiler::tables
+
+const TEXT: String = "import std\nimport a::b\n\n// Left out.\nfn f() u32 {\n    return 1\n}\n\npub fn g(x: b::T) {\n    f()\n}\n\nfn h() {}\n"
+
+fn at(what: String) u32 {
+    let found: ?usize = TEXT.index_of(what)
+    if found == null {
+        panic("no `${what}`")
+    }
+    return u32(found)
+}
+
+test "a file without some of its declarations keeps every place" (io: std::Io) {
+    let head: u32 = at("pub fn g")
+    let open: u32 = at("{\n    f()")
+    let end: u32 = at("\n\nfn h")
+    let import_: u32 = at("import a")
+    var kept = List<Kept>.new()
+    kept->push(
+        Kept{
+            head: Piece.of(TEXT, head, open),
+            body: Piece.of(TEXT, open, end),
+            open: open,
+            end: end,
+        },
+    )
+    kept->push(
+        Kept{
+            head: Piece.of(TEXT, at("fn h"), at("{}")),
+            body: null,
+            open: at("{}"),
+            end: at("{}") + 2,
+        },
+    )
+    let cut: ?tables::Unit = cut_file(
+        diag::Source.init("f.kova", TEXT.clone()),
+        List<Piece>.from([Piece.of(TEXT, import_, import_ + 11)]),
+        own kept,
+        io,
+    )
+    if cut == null {
+        panic("the parser had something to say")
+    }
+    testing::expect(cut.file.imports.len() == 1 && cut.file.imports[0].path == "a::b")
+    testing::expect(cut.file.decls.len() == 2)
+    let first: ast::Decl = cut.file.decls[0]
+    match first {
+        ast::Decl.Func => {
+            let g: ast::Fn = first.value
+            testing::expect(g.public && g.open == open && g.end == end - 1)
+            testing::expect(g.pending == null && cut.src.line_col(g.name.start).line == 9)
+        }
+        _ => panic("not a function")
+    }
+    let second: ast::Decl = cut.file.decls[1]
+    match second {
+        ast::Decl.Func => testing::expect(second.value.pending != null)
+        _ => panic("not a function")
+    }
+}

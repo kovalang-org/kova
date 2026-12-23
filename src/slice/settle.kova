@@ -1,0 +1,116 @@
+//! What can be told only once the heads are read: whether a type is to those who don't name it what it
+//! was.
+
+import kova_compiler::index
+import kova_compiler::tables
+
+// The class of 2^24 bytes: what is less than that, held less than 2^24 times, stays below the limit
+// of 2^50 with room to spare.
+const LARGE: u32 = 25
+
+// What the index has of the type that `row` of today declares: null for a new one.
+fn (p: Program).type_before(row: u32) ?index::Type {
+    if row < p.old {
+        return p.index.type_of(row)
+    }
+    let places: index::Rows = p.index.named(p.row(row).key)
+    for place in places.from..<places.end {
+        let t: ?index::Type = p.index.type_of(p.index.name_row(place))
+        if t != null {
+            return t
+        }
+    }
+    return null
+}
+
+// What a check found a type to be, by today's row.
+pub struct TypeNow {
+    pub row: u32,
+    pub nature: u64,
+}
+
+// The types of `now` that aren't to who has a value of one what they were: a fact of theirs has
+// another answer, or can't be told and something that the type holds is declared otherwise, at any
+// depth, also those not in `now` that may be. `biggest` is as in an index;
+// `changed` are the types whose declarations differ. Where there is a large type those and all that
+// hold them count: a type or an array of them may be larger than any can be now.
+pub fn (p: Program).differing(now: []TypeNow, biggest: u32, changed: []u32) List<u32> {
+    let large: bool = biggest >= LARGE || p.index.biggest() >= LARGE
+    var out = List<u32>.new()
+    var met = Set<u32>.new()
+    for t in now {
+        met->add(t.row)
+        let was: ?index::Type = p.type_before(t.row)
+        if was != null && (was.nature != t.nature || (large && changed.contains(t.row))) {
+            out->push(t.row)
+        }
+    }
+    p.may_differ(changed, met, large, mut out)
+    return out
+}
+
+// Adds the types not in `met` that hold one of `out`, and of those with a fact that can't be told also
+// the ones that hold one of `changed`, all at any depth.
+fn (p: Program).may_differ(changed: []u32, met: Set<u32>, large: bool, out: mut List<u32>) {
+    if changed.len() == 0 && out.len() == 0 {
+        return
+    }
+    let holding: Map<u32, List<u32>> = p.held_by()
+    var above = List<u32>.from(changed)
+    above->append(out.clone())
+    var seen = Set<u32>.new()
+    for let row = above->pop() {
+        let was: ?index::Type = p.type_before(row)
+        if was == null || seen.contains(row) {
+            continue
+        }
+        seen->add(row)
+        if !met.contains(row) && (was.nature & tables::HIDES) != 0 && !out.contains(row) {
+            out->push(row)
+        }
+        above->append(p.holders_today(holding, was.row))
+    }
+    // One in `met` was compared, and speaks for what holds it, but for its size.
+    var at: usize = 0
+    for at < out.len() {
+        let was: ?index::Type = p.type_before(out[at])
+        at += 1
+        if was == null {
+            continue
+        }
+        for row in p.holders_today(holding, was.row) {
+            if (large || !met.contains(row)) && !out.contains(row) {
+                out->push(row)
+            }
+        }
+    }
+}
+
+// Today's rows of the types that hold the index's `row`.
+fn (p: Program).holders_today(holding: Map<u32, List<u32>>, row: u32) List<u32> {
+    var out = List<u32>.new()
+    for of in holding.get(row).clone() ?? List<u32>.new() {
+        let today: ?u32 = p.row_today(of)
+        if today != null {
+            out->push(today)
+        }
+    }
+    return out
+}
+
+// By the index's rows, the types that hold each type.
+fn (p: Program).held_by() Map<u32, List<u32>> {
+    var out = Map<u32, List<u32>>.new()
+    for i in 0..<p.index.types() {
+        let t: index::Type = p.index.type_at(i)
+        let all: []u8 = p.index.holds(t)
+        for k in 0..<(all.len() / 4) {
+            let held: u32 = index::number_at(all, k) >> 1
+            if !out.contains(held) {
+                out->put(held, List<u32>.new())
+            }
+            out->at(held)->push(t.row)
+        }
+    }
+    return out
+}

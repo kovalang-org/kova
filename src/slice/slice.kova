@@ -1,0 +1,383 @@
+//! The part of a program that some of its declarations rest on. A body is checked from the heads of
+//! what it uses, and it can use nothing but by a name: in its text, or in the text of a declaration
+//! that such a name leads to. So from the texts to be checked, names lead to declarations until none
+//! is added, and what those are is all a check needs. No text outside them is read.
+//!
+//! A name that leads to nothing is left to the checker, whose message then sends the program to a
+//! whole check. What has no name in a text is added by rule: the functions of a type that are called
+//! without one, and the bodies that are read wherever they are used.
+//!
+//! Most types are there only because another holds them, which its layout asks for. No checked body
+//! has a value of such a type, as it doesn't name the member that leads there. So its functions are
+//! left out, and the values its fields get.
+
+import kova_compiler::diag
+import kova_compiler::index
+import kova_compiler::lexer
+
+// The functions that the language or `std` calls for a type.
+pub const UNNAMED: [12]String = [
+    "cleanup",
+    "clone",
+    "hash",
+    "format",
+    "serialize",
+    "deserialize",
+    "write_key",
+    "read_key",
+    "read",
+    "write",
+    "next",
+    "message",
+]
+
+// A declaration of the slice. Its body is null if only its head is.
+pub struct Taken {
+    pub row: u32,
+    pub head: Piece,
+    pub body: ?Piece = null,
+}
+
+struct TypeTaken {
+    row: u32,
+    // Its functions, and operators on it.
+    methods: List<u32>,
+    // It has an interface of the library, or one not found, so each of its functions may be required.
+    every: bool = false,
+}
+
+// For what others hold or require.
+const HEAD: u8 = 1
+
+// A checked body can have a value of the type, or use the function.
+const HELD: u8 = 2
+
+const WHOLE: u8 = 3
+
+pub struct Slice {
+    // By row.
+    state: List<u8>,
+    places: Map<u32, usize> = Map<u32, usize>.new(),
+    pub taken: List<Taken> = List<Taken>.new(),
+    // Rows of structs whose fields are without their values.
+    pub bare: List<u32> = List<u32>.new(),
+    pub imports: Imports,
+    types: List<TypeTaken> = List<TypeTaken>.new(),
+    // Every name after a `.` in what is checked.
+    members: Set<u64> = Set<u64>.new(),
+    // The names of functions that a type may need with none of its own said: `UNNAMED`, and what the
+    // slice's interfaces require.
+    required: Set<u64> = Set<u64>.new(),
+    work: List<Wanted> = List<Wanted>.new(),
+    // Reused.
+    found: List<u32> = List<u32>.new(),
+}
+
+struct Wanted {
+    row: u32,
+    state: u8,
+}
+
+// `whole` are the rows to be checked with their bodies, `heads` those without.
+pub fn Slice.of(p: Program, texts: []diag::Source, whole: []u32, heads: []u32) Slice {
+    var s = Slice{ state: List<u8>.filled(p.count(), 0), imports: Imports.new(p.files.len()), .. }
+    for name in UNNAMED {
+        s.required->add(index::word(name))
+    }
+    for row in whole {
+        let d: index::Declaration = p.row(row)
+        s->want(p, row, WHOLE)
+        // Another of the same name may be elsewhere.
+        if d.key != 0 {
+            s.members->add(d.name)
+            s->want_named(p, d.key, HELD)
+        }
+    }
+    for row in heads {
+        s->want(p, row, HELD)
+    }
+    for {
+        for let next = s.work->pop() {
+            s->take(p, texts, next)
+        }
+        for i in 0..<s.types.len() {
+            s->follow_members(p, texts, i)
+            s->add_methods(p, i)
+        }
+        if s.work.len() == 0 {
+            break
+        }
+    }
+    for t in mut s.taken {
+        if s.state[usize(t.row)] == HEAD && p.row(t.row).kind() == index::Kind.Struct.tag() {
+            let count: usize = t.head.tokens.len()
+            t.head = t.head.without_values()
+            if t.head.tokens.len() != count {
+                s.bare->push(t.row)
+            }
+        }
+    }
+    return s
+}
+
+// How many bytes of the program are in it.
+pub fn (s: Slice).text() usize {
+    var size: usize = 0
+    for t in s.taken {
+        size += t.head.size()
+        if t.body != null {
+            size += t.body.size()
+        }
+    }
+    return size
+}
+
+fn (s: mut Slice)->want(p: Program, row: u32, least: u8) {
+    if s.state[usize(row)] >= least {
+        return
+    }
+    let d: index::Declaration = p.row(row)
+    let state: u8
+    if least == HELD && is_function(d) && d.has(index::STAYS) {
+        state = WHOLE
+    } else {
+        state = least
+    }
+    if s.state[usize(row)] < state {
+        s.work->push(Wanted{ row: row, state: state })
+    }
+}
+
+pub fn is_type(d: index::Declaration) bool {
+    let kind: u32 = d.kind()
+    return (
+        kind == index::Kind.Struct.tag()
+        || kind == index::Kind.Enum.tag()
+        || kind == index::Kind.Interface.tag()
+    )
+}
+
+fn (s: mut Slice)->take(p: Program, texts: []diag::Source, w: Wanted) {
+    let had: u8 = s.state[usize(w.row)]
+    if had >= w.state {
+        return
+    }
+    s.state[usize(w.row)] = w.state
+    let file: ?u32 = p.file_of(w.row)
+    if file == null {
+        panic("a row of a text that is gone")
+    }
+    let d: index::Declaration = p.row(w.row)
+    let text: String = texts[usize(file)].text
+    if had == 0 {
+        s.places->put(w.row, s.taken.len())
+        s.taken->push(Taken{ row: w.row, head: Piece.of(text, d.start, d.open), .. })
+        if is_type(d) {
+            var methods = List<u32>.new()
+            // The index's rows don't say what they are found by.
+            let name: String = s.taken[s.taken.len() - 1].head.declared(d, head_text(d, text))
+            p.methods_of(usize(file), name, mut methods)
+            let every: bool = s->has_other_interface(p, texts, usize(file), w.row)
+            s.types->push(TypeTaken{ row: w.row, methods: own methods, every: every })
+        }
+    }
+    let place: ?usize = s.places.get(w.row)
+    if place == null {
+        return
+    }
+    if had < HELD {
+        let level: u8
+        if w.state == HEAD {
+            level = HEAD
+        } else {
+            level = HELD
+        }
+        let head: Piece = s.taken[place].head.clone()
+        s->follow_head(p, texts, usize(file), d, head, had, level)
+    }
+    if w.state == WHOLE && d.open != d.end {
+        let body: Piece = Piece.of(text, d.open, d.end)
+        let of: String = text[usize(d.open)..<usize(d.end)]
+        for word in body.words {
+            s->follow_value(p, texts, usize(file), word, of)
+        }
+        s.taken[place].body = own body
+    }
+}
+
+// `had` is the state that the head was followed in before. A struct leads on by its fields only where
+// `follow_members` says so.
+fn (s: mut Slice)->follow_head(
+    p: Program,
+    texts: []diag::Source,
+    file: usize,
+    d: index::Declaration,
+    head: Piece,
+    had: u8,
+    level: u8,
+) {
+    let text: String = head_text(d, texts[file].text)
+    if d.kind() != index::Kind.Struct.tag() {
+        for w in head.words {
+            // What an interface requires of a type isn't named where the type is.
+            if d.kind() == index::Kind.Interface.tag() {
+                s.required->add(index::word(w.name(text)))
+            }
+            s->follow(p, texts, file, w, text, level)
+        }
+        return
+    }
+    let in_value: List<bool> = head.words_in_values(d.start)
+    for i, w in head.words {
+        if !in_value[i] {
+            if had == 0 {
+                s->follow(p, texts, file, w, text, HEAD)
+            }
+        } else if level == HELD {
+            // Only who writes a value of the type needs those of its fields.
+            s->follow_value(p, texts, file, w, text)
+        }
+    }
+}
+
+// From a word of what is checked. The fields that a literal gives are named before a `:`.
+fn (s: mut Slice)->follow_value(
+    p: Program,
+    texts: []diag::Source,
+    file: usize,
+    w: Word,
+    text: String,
+) {
+    if w.kind == WordKind.Bare && w.next == lexer::Tag.Colon {
+        s.members->add(index::word(w.name(text)))
+    }
+    s->follow(p, texts, file, w, text, HELD)
+}
+
+fn (s: mut Slice)->follow(
+    p: Program,
+    texts: []diag::Source,
+    file: usize,
+    w: Word,
+    text: String,
+    level: u8,
+) {
+    if w.kind == WordKind.Member {
+        s.members->add(index::word(w.name(text)))
+        return
+    }
+    let key: ?u64 = s.imports->key_of(p, texts, file, w, text)
+    if key != null {
+        s->want_named(p, key, level)
+    }
+}
+
+// From a struct that can be held, to the types of those of its fields whose names are in what is
+// checked, or that have a literal's.
+fn (s: mut Slice)->follow_members(p: Program, texts: []diag::Source, of: usize) {
+    let row: u32 = s.types[of].row
+    if s.state[usize(row)] < HELD {
+        return
+    }
+    let d: index::Declaration = p.row(row)
+    let file: ?u32 = p.file_of(row)
+    let place: ?usize = s.places.get(row)
+    if file == null || place == null || d.kind() != index::Kind.Struct.tag() {
+        return
+    }
+    let text: String = head_text(d, texts[usize(file)].text)
+    let words: List<Word> = s.taken[place].head.words.clone()
+    let in_value: List<bool> = s.taken[place].head.words_in_values(d.start)
+    // What stands before the fields is the type's own.
+    var follow = true
+    for i, w in words {
+        if in_value[i] {
+            continue
+        }
+        if w.kind == WordKind.Bare && w.next == lexer::Tag.Colon {
+            follow = s.members.contains(index::word(w.name(text)))
+        } else if follow {
+            s->follow(p, texts, usize(file), w, text, HELD)
+        }
+    }
+}
+
+// Whether the type that `row` declares, which is taken, implements what the program doesn't declare,
+// `std`'s own aside: `UNNAMED` has what those require.
+fn (s: mut Slice)->has_other_interface(
+    p: Program,
+    texts: []diag::Source,
+    file: usize,
+    row: u32,
+) bool {
+    let place: ?usize = s.places.get(row)
+    if place == null {
+        return false
+    }
+    let head: Piece = s.taken[place].head.clone()
+    let d: index::Declaration = p.row(row)
+    let text: String = texts[file].text[usize(d.start)..<usize(d.open)]
+    var from: ?u32 = null
+    var end: u32 = d.open
+    for t in head.tokens {
+        if from == null && text[usize(t.start - d.start)..<usize(t.end - d.start)] == "implements" {
+            from = t.start - d.start
+        } else if t.tag == lexer::Tag.Lbrace {
+            end = t.start - d.start
+            break
+        }
+    }
+    if from == null {
+        return false
+    }
+    for w in head.words {
+        if (
+            w.start < from
+            || w.start > end
+            || w.kind != WordKind.Qualified
+            || w.module(text) == "std"
+        ) {
+            continue
+        }
+        let key: ?u64 = s.imports->key_of(p, texts, file, w, text)
+        s.found->clear()
+        if key != null {
+            p.named(key, mut s.found)
+        }
+        if s.found.len() == 0 {
+            return true
+        }
+    }
+    return false
+}
+
+fn (s: mut Slice)->want_named(p: Program, key: u64, least: u8) {
+    s.found->clear()
+    p.named(key, mut s.found)
+    for i in 0..<s.found.len() {
+        s->want(p, s.found[i], least)
+    }
+}
+
+// The functions of a type of the slice whose names occur in what is checked, if that can hold the
+// type, and those that need no name: an operator, what an interface requires, and for a type with a
+// cleanup its first function on a value, which a message about `hold` names.
+fn (s: mut Slice)->add_methods(p: Program, i: usize) {
+    let held: bool = s.state[usize(s.types[i].row)] >= HELD
+    let every: bool = s.types[i].every
+    var first = true
+    for k in 0..<s.types[i].methods.len() {
+        let row: u32 = s.types[i].methods[k]
+        let d: index::Declaration = p.row(row)
+        let is_first: bool = first && d.has(index::ON_VALUE) && d.name != index::word("cleanup")
+        first = first && !is_first
+        if (
+            held
+            && (d.has(index::OPERATOR) || s.required.contains(d.name) || s.members.contains(d.name))
+        ) {
+            s->want(p, row, HELD)
+        } else if every || is_first || d.has(index::OPERATOR) || s.required.contains(d.name) {
+            s->want(p, row, HEAD)
+        }
+    }
+}

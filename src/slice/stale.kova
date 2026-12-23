@@ -1,0 +1,548 @@
+//! Which bodies of the files that weren't edited can say something else after an edit. For each such
+//! body one of these holds:
+//! - its own head names a constant or an alias that changed, or a declaration that is new, gone or moved;
+//! - it uses a function whose head changed or that is gone, or a stale one whose body is read wherever
+//!   it is used;
+//! - its text names a constant, an alias or an enum that changed, or a declaration that is new, gone
+//!   or moved;
+//! - it writes a value of a struct whose fields changed;
+//! - its text has the name of a member that changed, and it can hold the type that has it;
+//! - it got a message before.
+//! A value in a head, a constant's or a default, is checked as a body is, and stale by the same.
+//! A change of what a type is to one who holds it without a word for that, as that it is copied, isn't
+//! seen here but where all is declared, and `holders` finds who that is.
+
+import std
+import kova_compiler::diag
+import kova_compiler::index
+import kova_compiler::lexer
+
+pub enum Why implements std::Equality {
+    Uses,
+    Type,
+    Literal,
+    Member,
+    Other,
+    Said,
+}
+
+pub fn (w: Why).text() String {
+    match w {
+        Why.Uses => return "uses"
+        Why.Type => return "type"
+        Why.Literal => return "literal"
+        Why.Member => return "member"
+        Why.Other => return "new"
+        Why.Said => return "said"
+    }
+}
+
+// A body whose text is what it was, to be checked again.
+pub struct Again {
+    pub row: u32,
+    pub why: Why,
+    // The name that led to it, or the row of what it uses.
+    pub what: String,
+}
+
+pub struct Stale {
+    // Why the whole program has to be checked.
+    pub full: ?String,
+    pub again: List<Again>,
+    // Those of edited files.
+    pub roots: List<u32>,
+    // Rows whose heads are checked again.
+    pub heads: List<u32>,
+    // Rows of today of the types that changed. Each is in the slice.
+    pub types: List<u32>,
+    // The types whose holders were looked for.
+    pub differing: List<u32>,
+    // Types that the slice has to hold: see `derived.kova`.
+    pub derived: List<u32>,
+    // What all this is about: see `Program.edit_word`.
+    pub edit: u64,
+    // As in `Program`, which has them from here.
+    today_rows: Map<u32, u32>,
+    old_rows: Map<u32, u32>,
+}
+
+struct Search {
+    changes: Changes,
+    imports: Imports,
+    words: Words = Words{ .. },
+    // By row, whether it is checked in any case.
+    is_root: List<bool>,
+    // By row, whether its body is stale.
+    stale: List<bool>,
+    again: List<Again> = List<Again>.new(),
+    // What `may_require` gives, once it is asked for.
+    required: Set<u64> = Set<u64>.new(),
+}
+
+// `p` learns which rows of today are which of the index's. `before` is what this gave for an earlier
+// check: it is given again if the edit is the same.
+pub fn Stale.of(p: mut Program, texts: []diag::Source, before: own ?Stale) Stale {
+    let edit: u64 = p.edit_word(texts)
+    if before != null && before.edit == edit {
+        p.today_rows = before.today_rows.clone()
+        p.old_rows = before.old_rows.clone()
+        return before
+    }
+    let changes: Changes = Changes.of(mut p)
+    var s = Search.new(p, own changes)
+    for row in 0..<p.old {
+        let now: ?u32 = p.row_today(row)
+        if now != null && p.index.declaration(row).has(index::SAID) {
+            s->again_for(p, now, Why.Said, "")
+        }
+    }
+    // The same text can say something else where an import's name stands for another module.
+    for i, f in p.files {
+        let c_changed: bool = p.headers_changed && s.imports->scope(p, texts, i, "c") != null
+        if f.binds.len() == 0 && !c_changed {
+            continue
+        }
+        for row in f.first..<f.end {
+            s->read_head(p, texts, Hit{ row: row, file: u32(i), in_body: false, .. })
+            s->read_body(p, texts, Hit{ row: row, file: u32(i), in_body: true, .. })
+        }
+    }
+    if p.imports_gone(texts, mut s.imports) {
+        s.changes->give_up("a module is gone that a file imports")
+    }
+    if p.may_close_ring() {
+        s.changes->give_up("modules that import each other")
+    }
+    s->follow(p, texts)
+    return Stale{
+        full: s.changes.full.clone(),
+        again: s.again.clone(),
+        roots: s.changes.roots.clone(),
+        heads: s.changes.heads.clone(),
+        types: s.changes.types.clone(),
+        differing: s.changes.differing.clone(),
+        derived: s.changes.derived.clone(),
+        edit: edit,
+        today_rows: p.today_rows.clone(),
+        old_rows: p.old_rows.clone(),
+    }
+}
+
+fn Search.new(p: Program, changes: own Changes) Search {
+    var is_root = List<bool>.filled(p.count(), false)
+    for row in changes.roots {
+        is_root[usize(row)] = true
+    }
+    return Search{
+        changes: own changes,
+        imports: Imports.new(p.files.len()),
+        is_root: own is_root,
+        stale: List<bool>.filled(p.count(), false),
+        ..
+    }
+}
+
+// From what changed to all that can say something else for it.
+fn (s: mut Search)->follow(p: Program, texts: []diag::Source) {
+    for s.changes.full == null {
+        if s.changes.fresh.len() != 0 {
+            let words: List<u32> = s.changes.fresh.clone()
+            s.changes.fresh->clear()
+            for hit in s.words->hits_of(p, texts, words) {
+                if !s.concerns(p, hit) {
+                    continue
+                }
+                if hit.in_body {
+                    s->read_body(p, texts, hit)
+                } else {
+                    s->read_head(p, texts, hit)
+                }
+            }
+        } else if !s->follow_uses(p) && !s->follow_instances(p, texts) && !s->follow_derived(p) {
+            break
+        }
+    }
+    if s.changes.full == null && s.changes.differing.len() != 0 {
+        var skip: List<bool> = s.stale.clone()
+        for row in s.changes.roots {
+            skip[usize(row)] = true
+        }
+        // One that implements an interface is held against it at its own head.
+        let differing: List<u32> = p.with_implementers(s.changes.differing)
+        s.changes.heads->append(differing.clone())
+        s.changes.heads->append(p.functions_of(differing))
+        let holders: List<Holder> = p.holders_of(differing, skip)
+        for h in p.bodies_among(holders) {
+            s->again_for(p, h.row, Why.Type, "held")
+        }
+        for h in holders {
+            s.changes.heads->push(h.row)
+        }
+        // What it is for a parameter doesn't depend on it, so who uses such a body has nothing to hear.
+    }
+    if s.changes.full == null && s.changes.lines.len() != 0 {
+        let lines: List<u32> = p.with_implementers(s.changes.lines)
+        s.changes.heads->append(p.functions_of(lines))
+    }
+}
+
+// The functions of the `types`. Which of them an interface asks for isn't known where such a type or an
+// interface changed, so each is in the slice.
+fn (p: Program).functions_of(types: []u32) List<u32> {
+    var out = List<u32>.new()
+    for row in types {
+        let t: ?index::Type = p.type_before(row)
+        if t == null {
+            continue
+        }
+        let all: []u8 = p.index.methods(t)
+        for i in 0..<(all.len() / 4) {
+            let now: ?u32 = p.row_today(index::number_at(all, i))
+            if now != null {
+                out->push(now)
+            }
+        }
+    }
+    return out
+}
+
+// Whether a file that isn't edited imports a module of which nothing is left.
+fn (p: Program).imports_gone(texts: []diag::Source, imports: mut Imports) bool {
+    var today = Set<u64>.new()
+    for f in p.files {
+        today->add(f.scope)
+    }
+    for gone in 0..<p.index.modules() {
+        let scope: u64 = p.index.module_scope(gone)
+        if today.contains(scope) {
+            continue
+        }
+        var importers = Set<u64>.new()
+        for i in 0..<p.index.modules() {
+            if p.index.imports_module(i, gone) {
+                importers->add(p.index.module_scope(i))
+            }
+        }
+        for i, f in p.files {
+            if f.same != null && importers.contains(f.scope) && imports->has(p, texts, i, scope) {
+                return true
+            }
+        }
+    }
+    return false
+}
+
+// The names of the functions that an interface of the program requires, or maybe one of the library.
+fn (p: Program).may_require(texts: []diag::Source) Set<u64> {
+    var required = Set<u64>.new()
+    for name in UNNAMED {
+        required->add(index::word(name))
+    }
+    for i, f in p.files {
+        for row in f.first..<f.end {
+            let d: index::Declaration = p.row(row)
+            if d.kind() == index::Kind.Interface.tag() {
+                let text: String = head_text(d, texts[i].text)
+                for w in Piece.of(texts[i].text, d.start, d.open).words {
+                    required->add(index::word(w.name(text)))
+                }
+            }
+        }
+    }
+    return required
+}
+
+// Whether the owners were told of functions of types that are stale and read wherever they are used:
+// who uses one through what an interface requires, or by an operator, isn't known, but it had a value
+// of the type, or uses who did.
+fn (s: mut Search)->follow_instances(p: Program, texts: []diag::Source) bool {
+    var any = false
+    for old in 0..<p.old {
+        let d: index::Declaration = p.index.declaration(old)
+        if !s.changes.rows[usize(old)] || d.owner == index::NONE {
+            continue
+        }
+        let row: ?u32 = p.row_today(old)
+        let owner: ?u32 = p.row_today(d.owner)
+        if (
+            row == null
+            || owner == null
+            || !(d.has(index::STAYS) || p.row(row).has(index::STAYS))
+            || s.changes.differing.contains(owner)
+        ) {
+            continue
+        }
+        if s.required.len() == 0 {
+            s.required = p.may_require(texts)
+        }
+        if d.has(index::OPERATOR) || s.required.contains(d.name) {
+            s.changes.differing->push(owner)
+            any = true
+        }
+    }
+    return any
+}
+
+// A body that is read wherever it is used makes those who use it stale too.
+fn (s: mut Search)->again_for(p: Program, row: u32, why: Why, what: String) {
+    if s.stale[usize(row)] {
+        return
+    }
+    s.stale[usize(row)] = true
+    let old: ?u32 = p.row_before(row)
+    if old != null && p.index.declaration(old).has(index::STAYS) {
+        if s.changes->row(old) {}
+    }
+    if !s.is_root[usize(row)] {
+        s.again->push(Again{ row: row, why: why, what: what.clone() })
+    }
+}
+
+// Whether a body became stale by what it uses.
+fn (s: mut Search)->follow_uses(p: Program) bool {
+    if !s.changes.any_row {
+        return false
+    }
+    var any = false
+    for old in 0..<p.old {
+        let row: ?u32 = p.row_today(old)
+        if row == null || s.stale[usize(row)] {
+            continue
+        }
+        let uses: []u8 = p.index.uses(old)
+        for i in 0..<(uses.len() / 4) {
+            let used: u32 = index::number_at(uses, i) >> index::HOW_BITS
+            if s.changes.rows[usize(used)] {
+                s->again_for(p, row, Why.Uses, "${used}")
+                any = true
+                break
+            }
+        }
+    }
+    return any
+}
+
+fn is_word_byte(b: u8) bool {
+    return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+}
+
+fn head_text(d: index::Declaration, text: String) String in text {
+    return text[usize(d.start)..<usize(d.open)]
+}
+
+// Why a text that is checked, a body or a value in a head, can say something else.
+struct Differs {
+    why: Why,
+    name: String,
+}
+
+// A head that names what is another thing than it was, or has a value that can say something else, is
+// another itself.
+fn (s: mut Search)->read_head(p: Program, texts: []diag::Source, hit: Hit) {
+    let d: index::Declaration = p.row(hit.row)
+    let file = usize(hit.file)
+    let text: String = head_text(d, texts[file].text)
+    let piece: Piece = Piece.of(texts[file].text, d.start, d.open)
+    let own_key: u64 = index::key(p.files[file].scope, "", piece.declared(d, text))
+    // An alias's `=` has a type after it, not a value.
+    let is_alias: bool = d.kind() == index::Kind.Alias.tag()
+    let in_value: List<bool> = piece.words_in_values(d.start)
+    var value = List<Word>.new()
+    // The member that a word belongs to.
+    var member: ?u32 = null
+    for i, w in piece.words {
+        if in_value[i] && !is_alias {
+            value->push(w)
+            continue
+        }
+        if w.is_member_name() {
+            member = u32.wrap(index::word(w.name(text)))
+        }
+        let key: ?u64 = s.imports->key_of(p, texts, file, w, text)
+        if key == null || key == own_key {
+            continue
+        }
+        let bits: u8 = s.bits_of(p, file, w, text, key)
+        if bits != 0 && is_alias {
+            if s.changes->key(own_key, d.name, bits) {}
+        }
+        if (bits & OTHER) != 0 {
+            s->head_differs(p, hit, own_key, w.name(text))
+            if is_type(d) && d.kind() != index::Kind.Interface.tag() && member != null {
+                if s.changes->member(member, own_key) {}
+            }
+        }
+    }
+    // Who only reads a member doesn't see its default.
+    if value.len() != 0 {
+        let differs: ?Differs = s->differs_in(p, texts, hit, value, text)
+        if differs != null {
+            s->head_differs(p, hit, own_key, differs.name)
+        }
+    }
+}
+
+// `name` is what in the head of `hit` led to it.
+fn (s: mut Search)->head_differs(p: Program, hit: Hit, own_key: u64, name: String) {
+    let d: index::Declaration = p.row(hit.row)
+    let kind: u32 = d.kind()
+    s.changes.heads->push(hit.row)
+    if d.open != d.end {
+        // A body is held against its own head, and that says something else now.
+        s->again_for(p, hit.row, Why.Other, name)
+    }
+    if kind == index::Kind.Function.tag() {
+        let old: ?u32 = p.row_before(hit.row)
+        if old != null {
+            if s.changes->row(old) {}
+        }
+    } else if kind == index::Kind.Constant.tag() {
+        if s.changes->key(own_key, d.name, OTHER) {}
+    } else if kind == index::Kind.Interface.tag() {
+        s.changes.lines->push(hit.row)
+        // Whether that makes it another to who holds one is told by its nature.
+        if s.changes->key(own_key, d.name, OTHER) {
+            s.changes.types->push(hit.row)
+        }
+    } else if is_type(d) {
+        s.changes.lines->push(hit.row)
+        if s.changes->key(own_key, d.name, shape_bit(d)) {
+            s.changes.types->push(hit.row)
+        }
+    }
+}
+
+fn (s: Search).bits_of(p: Program, file: usize, w: Word, text: String, key: u64) u8 {
+    if w.kind == WordKind.Qualified {
+        let module: String = w.module(text)
+        if (p.headers_changed && module == "c") || p.files[file].binds.contains(module) {
+            return OTHER
+        }
+    }
+    return s.changes.keys.get(key) ?? 0
+}
+
+// The name that `d` declares, empty for a test or an operator. `text` is its head.
+fn (piece: Piece).declared(d: index::Declaration, text: String) String in text {
+    for w in piece.words {
+        if index::word(w.name(text)) == d.name {
+            return w.name(text)
+        }
+    }
+    return text[..<0]
+}
+
+// Whether it is a field's, in a type's text. An enum's variants needn't be told apart: who names the
+// enum is stale if one changed.
+fn (w: Word).is_member_name() bool {
+    return w.kind == WordKind.Bare && w.next == lexer::Tag.Colon
+}
+
+// Whether a text with the name has to be read for it. A member's name says something only to a body
+// that has a value of the type, or in a head's value.
+fn (s: Search).concerns(p: Program, hit: Hit) bool {
+    if hit.word == null || s.changes.names.contains(hit.word) {
+        return true
+    }
+    let owners: ?List<u64> = s.changes.members.get(hit.word)
+    return owners != null && (!hit.in_body || p.can_hold(hit.row, owners))
+}
+
+fn (s: mut Search)->read_body(p: Program, texts: []diag::Source, hit: Hit) {
+    if s.stale[usize(hit.row)] {
+        return
+    }
+    let d: index::Declaration = p.row(hit.row)
+    let file = usize(hit.file)
+    let text: String = texts[file].text[usize(d.open)..<usize(d.end)]
+    let piece: Piece = Piece.of(texts[file].text, d.open, d.end)
+    let differs: ?Differs = s->differs_in(p, texts, hit, piece.words, text)
+    if differs != null {
+        s->again_for(p, hit.row, differs.why, differs.name)
+    }
+}
+
+// `words` are those of a body or of the values in a head, both of which are checked alike.
+fn (s: mut Search)->differs_in(
+    p: Program,
+    texts: []diag::Source,
+    hit: Hit,
+    words: []Word,
+    text: String,
+) ?Differs {
+    let file = usize(hit.file)
+    // The types of whose changed members it has the names.
+    var wanted = List<u64>.new()
+    var named: String = ""
+    for w in words {
+        let name: String = w.name(text)
+        let word: u32 = u32.wrap(index::word(name))
+        // Every name of a change is looked for, but one in a module that is another as a whole.
+        let owners: ?List<u64> = s.changes.members.get(word)
+        if owners == null && w.kind != WordKind.Qualified && !s.changes.names.contains(word) {
+            continue
+        }
+        // Who writes a field in a head names its type.
+        if owners != null && (hit.in_body || w.kind == WordKind.Member) {
+            wanted->append(owners.clone())
+            named = name.clone()
+        }
+        let key: ?u64 = s.imports->key_of(p, texts, file, w, text)
+        if key == null {
+            continue
+        }
+        let bits: u8 = s.bits_of(p, file, w, text, key)
+        if (bits & OTHER) != 0 {
+            return Differs{ why: Why.Other, name: name.clone() }
+        }
+        if (bits & VARIANTS) != 0 {
+            return Differs{ why: Why.Type, name: name.clone() }
+        }
+        if (bits & FIELDS) != 0 && (w.next == lexer::Tag.Lbrace || w.next == lexer::Tag.Less) {
+            return Differs{ why: Why.Literal, name: name.clone() }
+        }
+    }
+    if wanted.len() == 0 {
+        return null
+    }
+    let concerned: bool
+    if hit.in_body {
+        concerned = p.can_hold(hit.row, wanted)
+    } else {
+        concerned = s->names_type(p, texts, hit, words, text, wanted)
+    }
+    if concerned {
+        return Differs{ why: Why.Member, name: own named }
+    }
+    return null
+}
+
+// Whether the value in a head names a type that one of `keys` finds, or an alias, which may be of one.
+// Who asks a value there for a member is refused, so all it can have the name of is a function or a
+// variant of a type that it names.
+fn (s: mut Search)->names_type(
+    p: Program,
+    texts: []diag::Source,
+    hit: Hit,
+    words: []Word,
+    text: String,
+    keys: []u64,
+) bool {
+    var named = List<u32>.new()
+    for w in words {
+        let key: ?u64 = s.imports->key_of(p, texts, usize(hit.file), w, text)
+        if key == null {
+            continue
+        }
+        if keys.contains(key) {
+            return true
+        }
+        p.named(key, mut named)
+    }
+    for row in named {
+        if p.row(row).kind() == index::Kind.Alias.tag() {
+            return true
+        }
+    }
+    return false
+}

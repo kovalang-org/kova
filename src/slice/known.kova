@@ -1,0 +1,235 @@
+//! What an index says of the bodies that a check leaves out: only those that can say something else than
+//! they did are checked. Of the others the passes over the program need no more than what they use.
+
+import kova_compiler::index
+
+// What a slice has to have beside what it has, by today's rows: heads, and bodies to be checked.
+pub struct Wants {
+    // The edit they were found for: in another one the rows have other numbers.
+    pub edit: ?u64 = null,
+    pub heads: List<u32> = List<u32>.new(),
+    pub bodies: List<u32> = List<u32>.new(),
+}
+
+// Adds what a check of `edit` wants to what others want. Types that a check writes in the text make
+// another edit, which the next check comes to again: each keeps its own, or neither would ever have all.
+pub fn Wants.add(all: mut List<Wants>, edit: ?u64, new: Wants) {
+    for i in 0..<all.len() {
+        if all[i].edit == edit {
+            all[i].heads->append(new.heads.clone())
+            all[i].bodies->append(new.bodies.clone())
+            return
+        }
+    }
+    all->push(Wants{ edit: edit, heads: new.heads.clone(), bodies: new.bodies.clone() })
+}
+
+pub fn (w: Wants).len() usize {
+    return w.heads.len() + w.bodies.len()
+}
+
+pub struct Known {
+    pub program: Program,
+    // By today's rows, whether the body is to be checked.
+    pub stale: List<bool>,
+    pub found: Stale,
+    // The types that the check found to be another to who has a value of one.
+    pub differing: List<u32> = List<u32>.new(),
+    // By the check's files, the program's.
+    pub files: List<u32>,
+    // The rows of what is started from outside: tests, exports and `main`.
+    pub starts: List<u32>,
+    // The rows of the private types and constants that is used by a file whose text is what it was, or by
+    // an edited one of which only parts are read.
+    used: Set<u32> = Set<u32>.new(),
+}
+
+// `rows` are those of the bodies to be checked, `files` and `starts` as in the struct.
+pub fn Known.of(
+    program: own Program,
+    rows: []u32,
+    found: own Stale,
+    files: own List<u32>,
+    starts: own List<u32>,
+) Known {
+    let count: usize = program.count()
+    var k = Known{
+        program: own program,
+        stale: List<bool>.filled(count, false),
+        found: own found,
+        files: own files,
+        starts: own starts,
+        ..
+    }
+    for row in rows {
+        k.stale[usize(row)] = true
+    }
+    for file in 0..<k.program.index.files() {
+        if k.program.today[file] == null {
+            continue
+        }
+        let all: []u8 = k.program.index.file_uses(file)
+        for i in 0..<(all.len() / 4) {
+            let row: ?u32 = k.program.row_today(index::number_at(all, i))
+            if row != null {
+                k.used->add(row)
+            }
+        }
+    }
+    return k
+}
+
+// For a slice, which has only parts of some edited files.
+pub fn (k: mut Known)->use_names_of_edited() {
+    var rows = List<u32>.new()
+    for key in k.program.named_in_edited.items() {
+        k.program.named(key, mut rows)
+    }
+    for row in rows {
+        k.used->add(row)
+    }
+}
+
+// The types and constants of today that nothing in their module uses.
+pub fn (k: Known).unused_types(out: mut List<u32>) {
+    for f in k.program.files {
+        for row in f.first..<f.end {
+            let d: index::Declaration = k.program.row(row)
+            if index::is_hidden(d.flags) && !k.used.contains(row) {
+                out->push(row)
+            }
+        }
+    }
+}
+
+// Adds to `holders` who uses those of them that are read wherever they are used.
+pub fn (k: mut Known)->check_too(holders: []Holder) List<Holder> {
+    var out: List<Holder> = List<Holder>.from(holders)
+    // By the index's rows.
+    var spreads = List<bool>.filled(usize(k.program.old), false)
+    var any = false
+    for h in holders {
+        any = k->mark(h.row, mut spreads) || any
+    }
+    for any {
+        any = false
+        for old in 0..<k.program.old {
+            let row: ?u32 = k.program.row_today(old)
+            if row == null || k.stale[usize(row)] {
+                continue
+            }
+            let uses: []u8 = k.program.index.uses(old)
+            for i in 0..<(uses.len() / 4) {
+                if spreads[usize(index::number_at(uses, i) >> index::HOW_BITS)] {
+                    any = k->mark(row, mut spreads) || any
+                    out->push(Holder{ row: row, of: null })
+                    break
+                }
+            }
+        }
+    }
+    return out
+}
+
+// Whether its users are stale by that.
+fn (k: mut Known)->mark(row: u32, spreads: mut List<bool>) bool {
+    k.stale[usize(row)] = true
+    let old: ?u32 = k.program.row_before(row)
+    if old == null || !k.program.index.declaration(old).has(index::STAYS) {
+        return false
+    }
+    spreads[usize(old)] = true
+    return true
+}
+
+// Whether the body at `row` can't lead to anything that is another than it was: what it and those that it
+// uses use, and each function of a type that one of them has values of. Its mark for C was right, as
+// there is no index with a wrong one.
+pub fn (k: Known).reach_is_same(row: u32) bool {
+    var seen = Set<u32>.new()
+    var work = List<u32>.new()
+    let from: ?u32 = k.program.row_before(row)
+    if from == null {
+        return false
+    }
+    work->push(from)
+    for let old = work->pop() {
+        if seen.contains(old) {
+            continue
+        }
+        seen->add(old)
+        let now: ?u32 = k.program.row_today(old)
+        if now == null || k.stale[usize(now)] || k.found.types.contains(now) {
+            return false
+        }
+        add_numbers(k.program.index.held(old), 0, mut work)
+        add_numbers(k.program.index.uses(old), index::HOW_BITS, mut work)
+        let t: ?index::Type = k.program.index.type_of(old)
+        if t != null {
+            add_numbers(k.program.index.methods(t), 0, mut work)
+            add_numbers(k.program.index.holds(t), 1, mut work)
+        }
+    }
+    return true
+}
+
+// Adds what is above the lowest `bits` of each number.
+fn add_numbers(all: []u8, bits: u32, to: mut List<u32>) {
+    for i in 0..<(all.len() / 4) {
+        to->push(index::number_at(all, i) >> bits)
+    }
+}
+
+// What a spared body uses, by its row in the index: today's rows, each with how.
+pub fn (k: Known).uses(old: u32) List<[2]u32> {
+    var out = List<[2]u32>.new()
+    let all: []u8 = k.program.index.uses(old)
+    for i in 0..<(all.len() / 4) {
+        let use: u32 = index::number_at(all, i)
+        let row: ?u32 = k.program.row_today(use >> index::HOW_BITS)
+        if row != null {
+            out->push([row, use & ((1 << index::HOW_BITS) - 1)])
+        }
+    }
+    return out
+}
+
+// Whether something the program starts led to it, as far as the index's check could tell.
+pub fn (k: Known).was_live(row: u32) bool {
+    let old: ?u32 = k.program.row_before(row)
+    return old != null && k.program.index.declaration(old).has(index::LIVE)
+}
+
+pub fn (k: Known).calls_c(old: u32) bool {
+    return k.program.index.declaration(old).has(index::CALLS_C)
+}
+
+// Whether what the check doesn't read uses what is declared at `at` in its `file`.
+pub fn (k: Known).is_used(file: usize, at: u32) bool {
+    let row: ?u32 = k.row_at(file, at)
+    return row != null && k.used.contains(row)
+}
+
+// The same, by the check's files.
+pub fn (k: Known).row_at(file: usize, at: u32) ?u32 {
+    return k.program.row_at(usize(k.files[file]), at)
+}
+
+// Today's row of what is declared at `at` in `file`.
+pub fn (p: Program).row_at(file: usize, at: u32) ?u32 {
+    let rows: index::Rows = p.rows_of(file)
+    var low: usize = rows.from
+    var high: usize = rows.end
+    for low < high {
+        let middle: usize = (low + high) / 2
+        if p.row(u32(middle)).end <= at {
+            low = middle + 1
+        } else {
+            high = middle
+        }
+    }
+    if low < rows.end && p.row(u32(low)).start <= at {
+        return u32(low)
+    }
+    return null
+}

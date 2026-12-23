@@ -1,0 +1,253 @@
+//! What an edit of one thing would make stale, asked without an edit: for the proof that no body asks
+//! what the rule doesn't follow (`checker/silent_questions.kova`). It says what changed as `Changes` does
+//! of an edit, and from there on it is the rule itself that answers, not a copy of it.
+
+import std::mem
+import kova_compiler::diag
+import kova_compiler::index
+
+// What it makes stale.
+pub struct Supposed {
+    // By row, whether the body there is.
+    pub bodies: List<bool>,
+    // And whether the slice holds the type there: see `derived.kova`.
+    pub types: List<bool>,
+}
+
+pub struct Supposing {
+    // Nothing in it is edited.
+    program: Program,
+    texts: List<diag::Source>,
+    // By row, what it is found by.
+    keys: List<List<u64>>,
+    words: Words,
+    // The types that hold each type.
+    holding: Map<u32, List<u32>>,
+}
+
+// What is edited.
+pub enum Edit {
+    // `name` is another thing than it was, where one of `keys` finds it: one that is new, gone or moved.
+    Name {
+        keys: List<u64>,
+        name: String,
+    },
+    // The function at `row` has another head.
+    Function {
+        row: u32,
+    },
+    // The type at `owner` has other functions `name`.
+    Method {
+        owner: u32,
+        name: String,
+    },
+    // What stands before the `{` of the type at `row` is another, or the text of an interface.
+    Type {
+        row: u32,
+    },
+    // The same, as far as it is a part of what a type is by all that it holds.
+    Kind {
+        row: u32,
+    },
+    // The type at `row` has another member `name`, or if that is null one more, of a name that nobody has
+    // written.
+    Member {
+        row: u32,
+        name: ?String,
+    },
+    // The type at `row` has another nature, and so has each that holds it, at any depth: who looks into
+    // one of those for a fact of it asks for the same of all that it holds.
+    Nature {
+        row: u32,
+    },
+    // Something of that name, of which nothing more is known.
+    Word {
+        name: String,
+    },
+    // Something in the file, whatever it is.
+    File {
+        file: usize,
+    },
+}
+
+// The same for the same edit.
+pub fn (e: Edit).key() String {
+    match e {
+        Edit.Name => {
+            var out = "name ${e.name}"
+            for key in e.keys {
+                out->append(" ${key}")
+            }
+            return out
+        }
+        Edit.Function => return "function ${e.row}"
+        Edit.Method => return "method ${e.owner} ${e.name}"
+        Edit.Type => return "type ${e.row}"
+        Edit.Kind => return "kind ${e.row}"
+        Edit.Member => return "member ${e.row} ${e.name.clone() ?? ""}"
+        Edit.Nature => return "nature ${e.row}"
+        Edit.Word => return "word ${e.name}"
+        Edit.File => return "file ${e.file}"
+    }
+}
+
+// `files` are who each is and its module's scope, in the order of the index and of `texts`.
+pub fn Supposing.of(
+    from: own index::Index,
+    files: [][2]u64,
+    texts: own List<diag::Source>,
+) Supposing {
+    let keys: List<List<u64>> = from.keys_by_row()
+    var program: Program = Program.new(own from)
+    for i, f in files {
+        program->add_same(f[0], f[1], i)
+    }
+    var words = Words{ .. }
+    words->read_all(program, texts)
+    let holding: Map<u32, List<u32>> = program.held_by()
+    return Supposing{
+        program: own program,
+        texts: own texts,
+        keys: own keys,
+        words: own words,
+        holding: own holding,
+    }
+}
+
+fn (s: mut Supposing)->follow(changes: own Changes) Supposed {
+    var search: Search = Search.new(s.program, own changes)
+    mem::swap(mut search.words, mut s.words)
+    search->follow(s.program, s.texts)
+    mem::swap(mut search.words, mut s.words)
+    let count: usize = s.program.count()
+    if search.changes.full != null {
+        return Supposed{
+            bodies: List<bool>.filled(count, true),
+            types: List<bool>.filled(count, true),
+        }
+    }
+    var out = Supposed{ bodies: search.stale.clone(), types: List<bool>.filled(count, false) }
+    for row in search.changes.derived {
+        out.types[usize(row)] = true
+    }
+    return out
+}
+
+fn (s: Supposing).function(c: mut Changes, row: u32, bodies: mut List<u32>) {
+    c->touched(s.program, s.program.row(row))
+    if c->row(row) {}
+    // Its file is edited then.
+    c.roots->push(row)
+    bodies->push(row)
+}
+
+// Whom the edit reaches.
+pub fn (s: mut Supposing)->suppose(edit: Edit) Supposed {
+    var c = Changes{ rows: List<bool>.filled(usize(s.program.old), false), .. }
+    // Those that are edited themselves.
+    var bodies = List<u32>.new()
+    match edit {
+        Edit.Name => {
+            for key in edit.keys {
+                if c->key(key, index::word(edit.name), OTHER) {}
+            }
+        }
+        Edit.Function => s.function(mut c, edit.row, mut bodies)
+        Edit.Method => {
+            let found: List<u32> = s.functions(edit.owner, edit.name)
+            if found.len() == 0 {
+                return s.with_word(edit.name)
+            }
+            for row in found {
+                s.function(mut c, row, mut bodies)
+            }
+        }
+        Edit.Type => s.other_head(mut c, edit.row)
+        Edit.Kind => {
+            s.other_head(mut c, edit.row)
+            c.differing = s.with_holders(edit.row)
+        }
+        Edit.Member => {
+            for key in s.keys[usize(edit.row)] {
+                c->other_members(edit.row, key, s.program.row(edit.row))
+                if edit.name != null {
+                    if c->member(u32.wrap(index::word(edit.name)), key) {}
+                }
+            }
+        }
+        Edit.Nature => c.differing = s.with_holders(edit.row)
+        Edit.Word => return s.with_word(edit.name)
+        Edit.File => {
+            var out: Supposed = Supposed.none(s.program.count())
+            let rows: index::Rows = s.program.rows_of(edit.file)
+            for row in rows.from..<rows.end {
+                out.bodies[usize(row)] = true
+            }
+            return out
+        }
+    }
+    var out: Supposed = s->follow(own c)
+    for row in bodies {
+        out.bodies[usize(row)] = true
+    }
+    return out
+}
+
+fn Supposed.none(count: usize) Supposed {
+    return Supposed{
+        bodies: List<bool>.filled(count, false),
+        types: List<bool>.filled(count, false),
+    }
+}
+
+fn (s: Supposing).other_head(c: mut Changes, row: u32) {
+    for key in s.keys[usize(row)] {
+        c->another_type(row, key, s.program.row(row).name)
+    }
+}
+
+// Those with the word in their text, wherever.
+fn (s: Supposing).with_word(name: String) Supposed {
+    var out: Supposed = Supposed.none(s.program.count())
+    let word: u32 = u32.wrap(index::word(name))
+    for i, w in s.words.words {
+        if w == word {
+            out.bodies[usize(s.words.places[i] >> 1)] = true
+        }
+    }
+    return out
+}
+
+// The type at `row` and each that holds it, at any depth.
+fn (s: Supposing).with_holders(row: u32) List<u32> {
+    var out = List<u32>.from([row])
+    var met = Set<u32>.from([row])
+    var at: usize = 0
+    for at < out.len() {
+        for of in s.program.holders_today(s.holding, out[at]) {
+            if !met.contains(of) {
+                met->add(of)
+                out->push(of)
+            }
+        }
+        at += 1
+    }
+    return out
+}
+
+// The functions `name` of the type at `row`.
+fn (s: Supposing).functions(row: u32, name: String) List<u32> {
+    var out = List<u32>.new()
+    let t: ?index::Type = s.program.index.type_of(row)
+    if t == null {
+        return out
+    }
+    let all: []u8 = s.program.index.methods(t)
+    for i in 0..<(all.len() / 4) {
+        let of: u32 = index::number_at(all, i)
+        if s.program.row(of).name == index::word(name) {
+            out->push(of)
+        }
+    }
+    return out
+}

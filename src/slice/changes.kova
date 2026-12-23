@@ -1,0 +1,353 @@
+//! What an edit changed that another file can tell: the declarations of the edited files as they are,
+//! against the index's rows of what they were. A body that alone changed is no such change, but in a
+//! function whose body is read wherever it is used.
+//!
+//! Where a change can reach what has no word for it and is rare, there is no finer rule than a check
+//! of the whole program.
+
+import kova_compiler::index
+
+// What naming a declaration whose key has the bit means to a body.
+// The name is another thing than it was: a constant or an alias of another text, or a declaration
+// that is new, gone or moved. So also a head that has the name is another than it was.
+const OTHER: u8 = 1
+
+// An enum with other variants.
+const VARIANTS: u8 = 2
+
+// A struct with other fields, for who writes one.
+const FIELDS: u8 = 4
+
+struct Changes {
+    // Why nothing less than a check of all will do.
+    full: ?String = null,
+    // By what a declaration is found by.
+    keys: Map<u64, u8> = Map<u64, u8>.new(),
+    // By the lower half of a member's name, the keys of the types where it changed.
+    members: Map<u32, List<u64>> = Map<u32, List<u64>>.new(),
+    // By the index's rows: a function that isn't what its users took it for.
+    rows: List<bool>,
+    // Whether any is.
+    any_row: bool = false,
+    // Rows of today in edited files whose bodies, or that themselves, are checked.
+    roots: List<u32> = List<u32>.new(),
+    // Rows of today that declare a type whose fields or variants changed, or mean something else.
+    types: List<u32> = List<u32>.new(),
+    // Rows of today of types whose own functions, or those of what they hold, may be others: see
+    // `derived.kova`.
+    derived: List<u32> = List<u32>.new(),
+    // Of those, or others, whose holders are to be checked.
+    differing: List<u32> = List<u32>.new(),
+    // Rows of today of types that came from another file, or whose heads name what is another thing: what
+    // interfaces they have, and what those ask for, may be another.
+    lines: List<u32> = List<u32>.new(),
+    // Rows of today whose heads are checked again.
+    heads: List<u32> = List<u32>.new(),
+    // The lower halves of the names to look for: each again whenever something new is known of it.
+    fresh: List<u32> = List<u32>.new(),
+    // Those so far of what `keys` has.
+    names: Set<u32> = Set<u32>.new(),
+}
+
+fn (c: mut Changes)->give_up(why: String) {
+    if c.full == null {
+        c.full = why.clone()
+    }
+}
+
+// Whether that says anything new.
+fn (c: mut Changes)->key(key: u64, word: u64, bits: u8) bool {
+    let had: u8 = c.keys.get(key) ?? 0
+    if (had | bits) == had {
+        return false
+    }
+    c.keys->put(key, had | bits)
+    c.names->add(u32.wrap(word))
+    c.fresh->push(u32.wrap(word))
+    return true
+}
+
+fn (c: mut Changes)->member(name: u32, owner: u64) bool {
+    if !c.members.contains(name) {
+        c.members->put(name, List<u64>.new())
+    }
+    let owners: mut List<u64> = mut c.members->at(name)
+    if owners.contains(owner) {
+        return false
+    }
+    owners->push(owner)
+    c.fresh->push(name)
+    return true
+}
+
+fn (c: mut Changes)->row(row: u32) bool {
+    if c.rows[usize(row)] {
+        return false
+    }
+    c.rows[usize(row)] = true
+    c.any_row = true
+    return true
+}
+
+fn is_function(d: index::Declaration) bool {
+    return d.kind() == index::Kind.Function.tag()
+}
+
+// `p` learns which rows of today are which of the index's.
+fn Changes.of(p: mut Program) Changes {
+    var c = Changes{ rows: List<bool>.filled(usize(p.old), false), .. }
+    // By the index's rows.
+    var met = List<bool>.filled(usize(p.old), false)
+    for i in 0..<p.files.len() {
+        let f: ProgramFile = p.files[i]
+        if f.same != null {
+            continue
+        }
+        // How many of a key there were before in the file: the halves of a pair have the same.
+        var before = Map<u64, usize>.new()
+        for row in f.first..<f.end {
+            let d: index::Declaration = p.row(row)
+            let is_test: bool = d.kind() == index::Kind.Test.tag()
+            let old: ?u32
+            if f.was == null {
+                old = null
+            } else if d.key == 0 {
+                old = p.same_operator(f.was, d, met)
+            } else {
+                let nth: usize = before.get(d.key) ?? 0
+                before->put(d.key, nth + 1)
+                old = p.nth_named(f.was, d, nth)
+            }
+            if old == null {
+                c.roots->push(row)
+                if is_type(d) {
+                    c.lines->push(row)
+                }
+                if !is_test {
+                    c->added(p, d)
+                }
+                continue
+            }
+            met[usize(old)] = true
+            let was: index::Declaration = p.row(old)
+            if !f.by_declaration || was.head != d.head || was.body != d.body {
+                c.roots->push(row)
+            }
+            p.today_rows->put(old, row)
+            p.old_rows->put(row, old)
+            if was.head != d.head && !is_test {
+                c->changed(p, was, old, d, row)
+            }
+            if is_function(d) && (was.head != d.head || was.body != d.body) {
+                if d.has(index::STAYS) || was.has(index::STAYS) {
+                    if c->row(old) {}
+                }
+            }
+        }
+    }
+    c->find_gone(p, met)
+    return c
+}
+
+// Whether a body may have a mark that says how it calls C.
+pub fn (p: Program).has_c_marks() bool {
+    if (p.index.program_flags() & index::ANY_MARK) != 0 {
+        return true
+    }
+    for d in p.rows {
+        if d.has(index::MARKED_FOR_C) {
+            return true
+        }
+    }
+    return false
+}
+
+fn (p: Program).same_operator(file: usize, d: index::Declaration, met: []bool) ?u32 {
+    let was: index::File = p.index.file(file)
+    for row in was.first..<was.end {
+        let o: index::Declaration = p.index.declaration(row)
+        if o.has(index::OPERATOR) && o.head == d.head && !met[usize(row)] {
+            return row
+        }
+    }
+    return null
+}
+
+// The index's row number `nth` in `file` that is found as `d` is and is of its kind.
+fn (p: Program).nth_named(file: usize, d: index::Declaration, nth: usize) ?u32 {
+    let was: index::File = p.index.file(file)
+    let places: index::Rows = p.index.named(d.key)
+    var left: usize = nth
+    for place in places.from..<places.end {
+        let row: u32 = p.index.name_row(place)
+        if row < was.first || row >= was.end || p.index.declaration(row).kind() != d.kind() {
+            continue
+        }
+        if left == 0 {
+            return row
+        }
+        left -= 1
+    }
+    return null
+}
+
+// What matters whether a declaration is new, gone or has another head.
+fn (c: mut Changes)->touched(p: Program, d: index::Declaration) {
+    if d.has(index::EXPORT) || d.has(index::MAIN) {
+        c->give_up("what the program offers outside")
+    }
+    if d.has(index::OPERATOR) {
+        c->operator(p, d)
+    }
+}
+
+// Nobody names an operator that is new or gone: who has a value of an operand's type may use it, or be
+// refused it. Each has an operand of a type of its own module, which is enough to find them.
+fn (c: mut Changes)->operator(p: Program, d: index::Declaration) {
+    var operands = List<u32>.new()
+    for owner in d.owners {
+        if owner != 0 {
+            p.named(owner, mut operands)
+        }
+    }
+    if d.owner != index::NONE {
+        let owner: ?u32 = p.row_today(d.owner)
+        if owner == null {
+            // Who had a value of that type names what is gone.
+            return
+        }
+        operands->push(owner)
+    }
+    for row in operands {
+        if is_type(p.row(row)) {
+            c.differing->push(row)
+        }
+    }
+}
+
+fn (c: mut Changes)->added(p: Program, d: index::Declaration) {
+    c->touched(p, d)
+    if d.owners[0] != 0 {
+        // Who names a function that wasn't there got a message, or has it from the language, as `format`.
+        if d.name != 0 && c->member(u32.wrap(d.name), d.owners[0]) {}
+        return
+    }
+    if c->key(d.key, d.name, OTHER) {}
+    // If it comes from another file, its text can mean another thing here.
+    for m in d.members {
+        if m.name != 0 {
+            if c->member(m.name, d.key) {}
+        }
+    }
+}
+
+fn (c: mut Changes)->changed(
+    p: Program,
+    was: index::Declaration,
+    old: u32,
+    d: index::Declaration,
+    row: u32,
+) {
+    c->touched(p, was)
+    c->touched(p, d)
+    if is_function(d) {
+        if c->row(old) {}
+        return
+    }
+    let t: ?index::Type = p.index.type_of(old)
+    if t == null {
+        if c->key(d.key, d.name, OTHER) {}
+        return
+    }
+    let all: []u8 = p.index.members(t)
+    var before = List<index::Member>.new()
+    for i in 0..<index::members_in(all) {
+        before->push(index::member_at(all, i))
+    }
+    if before.len() != 0 && before == d.members {
+        // Comments.
+        return
+    }
+    if (
+        d.kind() == index::Kind.Interface.tag()
+        || before.len() == 0
+        || d.members.len() == 0
+        || before[0] != d.members[0]
+    ) {
+        c->another_type(row, d.key, d.name)
+        for m in before {
+            if m.name != 0 && c->member(m.name, d.key) {}
+        }
+        for m in d.members {
+            if m.name != 0 && c->member(m.name, d.key) {}
+        }
+        return
+    }
+    c->other_members(row, d.key, d)
+    for m in before {
+        if !d.members.contains(m) {
+            if c->member(m.name, d.key) {}
+        }
+    }
+}
+
+// The type at `row`, found by `key`, isn't what it was before its `{`.
+fn (c: mut Changes)->another_type(row: u32, key: u64, name: u64) {
+    // Who holds a type that implements an interface is found as a holder of that.
+    c.types->push(row)
+    c.differing->push(row)
+    if c->key(key, name, OTHER) {}
+}
+
+// It has other fields or variants. Which, is said apart: who writes a value needs all of them.
+fn (c: mut Changes)->other_members(row: u32, key: u64, d: index::Declaration) {
+    c.types->push(row)
+    if c->key(key, d.name, shape_bit(d)) {}
+}
+
+fn shape_bit(d: index::Declaration) u8 {
+    if d.kind() == index::Kind.Enum.tag() {
+        return VARIANTS
+    }
+    return FIELDS
+}
+
+// Of the files that are gone or edited, what isn't there any more.
+fn (c: mut Changes)->find_gone(p: Program, met: []bool) {
+    var gone = Map<u32, bool>.new()
+    for file in 0..<p.index.files() {
+        if p.today[file] != null {
+            continue
+        }
+        let f: index::File = p.index.file(file)
+        for row in f.first..<f.end {
+            let d: index::Declaration = p.index.declaration(row)
+            if met[usize(row)] || d.kind() == index::Kind.Test.tag() {
+                continue
+            }
+            c->touched(p, d)
+            if is_function(d) {
+                if c->row(row) {}
+            }
+            if d.owner == index::NONE {
+                gone->put(row, true)
+            } else {
+                // The owner may be in a file that isn't edited.
+                let owner: ?u32 = p.row_today(d.owner)
+                if owner != null {
+                    c.heads->push(owner)
+                }
+            }
+        }
+    }
+    if gone.len() == 0 {
+        return
+    }
+    // A row doesn't say what it is found by.
+    for place in 0..<p.index.names() {
+        let row: u32 = p.index.name_row(place)
+        if gone.contains(row) {
+            if c->key(p.index.name_key(place), p.index.declaration(row).name, OTHER) {}
+        }
+    }
+}

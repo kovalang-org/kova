@@ -1,0 +1,178 @@
+//! The index of the program as it is now, once a slice with all of the edited files was checked: of those
+//! what the check found, and of the others what the earlier index has, but for the stale rows. That the
+//! rest is the same is what makes it not stale.
+
+import kova_compiler::index
+
+// A slice leaves an index if more than one part in so many of the program's text is in bodies that
+// differ or are stale by the edit, which each later check would pay for again.
+const LEAVE_PARTS: usize = 100
+
+// Whether a slice for this edit is to leave an index: `more` are the bodies that an earlier slice of it
+// asked for, and `size` is all the program's text.
+pub fn (p: Program).leaves_index(found: Stale, more: []u32, size: usize) bool {
+    if p.has_c_marks() && (p.index.program_flags() & index::ANY_MARK) == 0 {
+        // Which bodies call C is only found where there is a mark.
+        return false
+    }
+    var rows = List<u32>.from(more)
+    for row in found.roots {
+        let old: ?u32 = p.row_before(row)
+        if old == null {
+            rows->push(row)
+            continue
+        }
+        let was: index::Declaration = p.index.declaration(old)
+        let now: index::Declaration = p.row(row)
+        if was.head != now.head || was.body != now.body {
+            rows->push(row)
+        }
+    }
+    for a in found.again {
+        // One with a message is checked each time, whatever the index is.
+        if a.why != Why.Said {
+            rows->push(a.row)
+        }
+    }
+    return p.bodies_text(rows) * LEAVE_PARTS > size
+}
+
+// The types that hold an instance of one of `changed`, at any depth of such: what each is said to hold
+// follows from the fields of the instance (`TypeStore.held_declarations`), though it may be to who has a
+// value of it what it was.
+pub fn (p: Program).with_instances_of(changed: []u32) List<u32> {
+    var out = List<u32>.new()
+    let holding: Map<u32, List<u32>> = p.held_by()
+    var above = List<u32>.from(changed)
+    for let row = above->pop() {
+        let old: ?u32 = p.row_before(row)
+        if old == null || !p.index.declaration(old).has(index::STAYS) {
+            continue
+        }
+        for of in p.holders_today(holding, old) {
+            if !out.contains(of) {
+                out->push(of)
+                above->push(of)
+            }
+        }
+    }
+    return out
+}
+
+// The size class of the largest type that the program had.
+pub fn (p: Program).biggest() u32 {
+    return p.index.biggest()
+}
+
+// All that the edited files declare.
+pub fn (p: Program).rows_of_edited() List<u32> {
+    var out = List<u32>.new()
+    for f in p.files {
+        if f.same == null {
+            for row in f.first..<f.end {
+                out->push(row)
+            }
+        }
+    }
+    return out
+}
+
+// `slice` is what the check drafted, with all of each edited file.
+pub fn (k: Known).merged(slice: index::Draft) index::Draft {
+    let p: Program = k.program
+    let number: List<u32> = p.numbers_now()
+    // By the program's files, the slice's.
+    var places = List<?usize>.filled(p.files.len(), null)
+    // By row, the slice's row of it.
+    var fresh = List<u32>.filled(p.count(), index::NONE)
+    var from_slice = List<u32>.filled(slice.count(), index::NONE)
+    for i, file in k.files {
+        places[usize(file)] = i
+        let rows: index::Rows = slice.rows_of(i)
+        for r in rows.from..<rows.end {
+            let row: ?u32 = p.row_at(usize(file), slice.start(u32(r)))
+            if row != null {
+                fresh[usize(row)] = u32(r)
+                from_slice[r] = number[usize(row)]
+            }
+        }
+    }
+    var anew = List<bool>.filled(p.count(), false)
+    for rows in [k.found.heads, k.found.types, k.found.differing, k.differing] {
+        for row in rows {
+            anew[usize(row)] = true
+        }
+    }
+    var files = List<index::NowFile>.new()
+    for i, f in p.files {
+        var now = index::NowFile{
+            scope: f.scope,
+            old: f.same,
+            fresh: places[i],
+            rows: List<index::NowRow>.new(),
+        }
+        for row in f.first..<f.end {
+            let at: u32 = fresh[usize(row)]
+            if f.same == null {
+                now.rows->push(index::NowRow{ text: p.row(row), head: at, body: at, .. })
+                continue
+            }
+            var r = index::NowRow{ old: row, .. }
+            if anew[usize(row)] {
+                r.head = at
+            }
+            let d: index::Declaration = p.row(row)
+            if k.stale[usize(row)] || (anew[usize(row)] && d.open == d.end) {
+                r.body = at
+            }
+            now.rows->push(own r)
+        }
+        files->push(own now)
+    }
+    return p.index.merged(slice, files, number[..<usize(p.old)], from_slice)
+}
+
+// By row, its number among those of today, in the order of the files. One that is gone from its file has
+// that of what is found by its name now.
+fn (p: Program).numbers_now() List<u32> {
+    var out = List<u32>.filled(p.count(), index::NONE)
+    var next: u32 = 0
+    for f in p.files {
+        for row in f.first..<f.end {
+            out[usize(row)] = next
+            next += 1
+        }
+    }
+    for old in 0..<p.old {
+        let now: ?u32 = p.row_today(old)
+        if now != null {
+            out[usize(old)] = out[usize(now)]
+        }
+    }
+    var found = List<u32>.new()
+    for i in 0..<p.index.names() {
+        let old = usize(p.index.name_row(i))
+        if out[old] == index::NONE {
+            found->clear()
+            p.named(p.index.name_key(i), mut found)
+            if found.len() != 0 {
+                out[old] = out[usize(found[0])]
+            }
+        }
+    }
+    return out
+}
+
+// How much text the bodies of `rows` have, each counted once.
+fn (p: Program).bodies_text(rows: []u32) usize {
+    var met = Set<u32>.new()
+    var size: usize = 0
+    for row in rows {
+        if !met.contains(row) {
+            met->add(row)
+            let d: index::Declaration = p.row(row)
+            size += usize(d.end - d.open)
+        }
+    }
+    return size
+}

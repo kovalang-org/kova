@@ -1,0 +1,173 @@
+//! The imports of a file, from its text alone.
+
+import kova_compiler::diag
+import kova_compiler::index
+import kova_compiler::lexer
+
+pub struct ImportLine {
+    start: u32,
+    end: u32,
+    path: String,
+    // The name before `::` in the file.
+    bind: String,
+    // Of the module it names, whether or not the program has it.
+    scope: u64,
+}
+
+// Those before `end`, where the file's declarations begin.
+fn imports_of(text: String, end: u32) List<ImportLine> {
+    let head: String = text[..<usize(end)]
+    var out = List<ImportLine>.new()
+    let tokens: List<lexer::Token> = lexer::tokenize(head).tokens
+    var i: usize = 0
+    for i < tokens.len() {
+        if tokens[i].tag != lexer::Tag.KwImport {
+            i += 1
+            continue
+        }
+        let start: u32 = tokens[i].start
+        i += 1
+        let from: usize = i
+        for tokens[i].tag != lexer::Tag.Newline && tokens[i].tag != lexer::Tag.Eof {
+            i += 1
+        }
+        if i == from {
+            continue
+        }
+        let last: lexer::Token = tokens[i - 1]
+        let path_end: usize
+        if i - from >= 3 && token_text(head, tokens[i - 2]) == "as" {
+            path_end = i - 2
+        } else {
+            path_end = i
+        }
+        let path: String = head[usize(tokens[from].start)..<usize(tokens[path_end - 1].end)]
+        out->push(
+            ImportLine{
+                start: start,
+                end: last.end,
+                path: path.clone(),
+                bind: token_text(head, last).clone(),
+                scope: index::scope_of(path),
+            },
+        )
+    }
+    return out
+}
+
+fn token_text(text: String, t: lexer::Token) String in text {
+    return text[usize(t.start)..<usize(t.end)]
+}
+
+struct FileImports {
+    lines: List<ImportLine>,
+    // Whether a name of `c` is in use.
+    uses_c: bool = false,
+}
+
+// The imports of the files that are asked about, by file.
+pub struct Imports {
+    files: List<?FileImports>,
+}
+
+fn Imports.new(files: usize) Imports {
+    return Imports{ files: List<?FileImports>.filled(files, null) }
+}
+
+// The scope of the module that the file calls `module`, by an import's name or a whole path.
+fn (s: mut Imports)->scope(p: Program, texts: []diag::Source, file: usize, module: String) ?u64 {
+    if s.files[file] == null {
+        let rows: index::Rows = p.rows_of(file)
+        let end: u32
+        if rows.from == rows.end {
+            end = u32(texts[file].text.len())
+        } else {
+            end = p.row(u32(rows.from)).start
+        }
+        let lines: List<ImportLine> = imports_of(texts[file].text, end)
+        s.files[file] = FileImports{ lines: own lines, .. }
+    }
+    let known: mut ?FileImports = mut s.files[file]
+    if known == null {
+        return null
+    }
+    var found: ?usize = null
+    for i, line in known.lines {
+        if line.path == module {
+            found = i
+            break
+        }
+        if line.bind == module {
+            found = i
+        }
+    }
+    if found == null {
+        return null
+    }
+    if module == "c" {
+        known.uses_c = true
+    }
+    return known.lines[found].scope
+}
+
+// Whether the file imports the module of `scope`.
+fn (s: mut Imports)->has(p: Program, texts: []diag::Source, file: usize, scope: u64) bool {
+    // Reads them if no name has asked for them.
+    if s->scope(p, texts, file, "") != null {}
+    let known: ?FileImports = s.files[file]
+    if known != null {
+        for line in known.lines {
+            if line.scope == scope {
+                return true
+            }
+        }
+    }
+    return false
+}
+
+// What the declaration that `w` names is found by, null for a member. `w` is in `text`, a part of
+// `file`.
+fn (s: mut Imports)->key_of(
+    p: Program,
+    texts: []diag::Source,
+    file: usize,
+    w: Word,
+    text: String,
+) ?u64 {
+    match w.kind {
+        WordKind.Member => return null
+        WordKind.Bare => return index::key(p.files[file].scope, "", w.name(text))
+        WordKind.Qualified => {
+            let module: String = w.module(text)
+            let scope: ?u64 = s->scope(p, texts, file, module)
+            if module == "c" {
+                return index::key(index::EXPORTED, "", w.name(text))
+            }
+            if scope == null {
+                if p.files[file].binds.contains(module) {
+                    // It has lost its import: what it finds isn't what it was.
+                    return index::key(0, module, w.name(text))
+                }
+                return null
+            }
+            return index::key(scope, "", w.name(text))
+        }
+    }
+}
+
+// The import lines of `file` as they are written: that of `c`, whose header would be read for it, only
+// where it is in use.
+pub fn (s: mut Imports)->pieces(p: Program, texts: []diag::Source, file: usize) List<Piece> {
+    var out = List<Piece>.new()
+    // Reads them if no name has asked for them.
+    if s->scope(p, texts, file, "") != null {}
+    let known: ?FileImports = s.files[file]
+    if known != null {
+        for line in known.lines {
+            if line.path != "c" || known.uses_c {
+                out->push(Piece.of(texts[file].text, line.start, line.end))
+            }
+        }
+    }
+    return out
+}

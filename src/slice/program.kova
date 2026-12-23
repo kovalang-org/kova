@@ -1,0 +1,354 @@
+//! A program as it is today, by an index of what it was: the index's rows for the files whose text
+//! is the same, and after those a row for each declaration of the edited ones. The texts are with
+//! the program's sources, which have the same order.
+
+import kova_compiler::diag
+import kova_compiler::image
+import kova_compiler::index
+import kova_compiler::lexer
+import kova_compiler::tables
+
+pub struct ProgramFile {
+    // As the index has it.
+    who: u64,
+    // Of its module.
+    pub scope: u64,
+    // Its place in the index, if its text is what it was.
+    pub same: ?usize,
+    // The index's file of this name, for one whose text isn't what it was.
+    was: ?usize = null,
+    // The names of modules that stand for something else than they did, if they stood for anything.
+    binds: List<String> = List<String>.new(),
+    // Of an edited file: only what differs in it is checked, as its imports are what they were and
+    // each is in use. Otherwise all of it is.
+    pub by_declaration: bool = false,
+    // Its rows.
+    first: u32 = 0,
+    end: u32 = 0,
+}
+
+pub struct Program {
+    index: index::Index,
+    // In the order of the check.
+    pub files: List<ProgramFile> = List<ProgramFile>.new(),
+    // Whether a C header isn't what it was.
+    pub headers_changed: bool = false,
+    // By the index's rows, its file of each.
+    old_files: List<u32>,
+    // By the index's files, the one of today with the same text.
+    today: List<?u32>,
+    // The declarations of edited files, from row `old` on, and the file of each.
+    pub old: u32,
+    rows: List<index::Declaration> = List<index::Declaration>.new(),
+    row_files: List<u32> = List<u32>.new(),
+    // Of the declarations of edited files that the index has too, whatever changed in them: the row of
+    // today by the index's, and the other way.
+    today_rows: Map<u32, u32> = Map<u32, u32>.new(),
+    old_rows: Map<u32, u32> = Map<u32, u32>.new(),
+    // Of the edited files: a module and one that it imports.
+    edges: List<[2]u64> = List<[2]u64>.new(),
+    // The keys that the texts of edited files name, each from outside its own declaration.
+    named_in_edited: Set<u64> = Set<u64>.new(),
+    // Of those, by what they are found by, and the functions by the types they are of.
+    keys: Map<u64, List<u32>> = Map<u64, List<u32>>.new(),
+    methods: Map<u64, List<u32>> = Map<u64, List<u32>>.new(),
+}
+
+pub fn Program.new(from: own index::Index) Program {
+    let files: usize = from.files()
+    let old = u32(from.declarations())
+    var old_files = List<u32>.new()
+    old_files->reserve(usize(old))
+    for i in 0..<files {
+        let f: index::File = from.file(i)
+        for _ in f.first..<f.end {
+            old_files->push(u32(i))
+        }
+    }
+    return Program{
+        index: own from,
+        old_files: own old_files,
+        today: List<?u32>.filled(files, null),
+        old: old,
+        ..
+    }
+}
+
+// Adds a file whose text is that of the index's file `same`.
+pub fn (p: mut Program)->add_same(who: u64, scope: u64, same: usize) {
+    let was: index::File = p.index.file(same)
+    p.today[same] = u32(p.files.len())
+    p.files->push(
+        ProgramFile{ who: who, scope: scope, same: same, first: was.first, end: was.end, .. },
+    )
+}
+
+pub fn (p: mut Program)->add_edited(
+    who: u64,
+    scope: u64,
+    was: ?usize,
+    declarations: []index::Declaration,
+) {
+    let first: u32 = p.old + u32(p.rows.len())
+    for d in declarations {
+        let row: u32 = p.old + u32(p.rows.len())
+        for key in [d.key, d.export_key] {
+            if key != 0 {
+                add_row(mut p.keys, key, row)
+            }
+        }
+        for owner in d.owners {
+            if owner != 0 {
+                add_row(mut p.methods, owner, row)
+            }
+        }
+        p.rows->push(d.clone())
+        p.row_files->push(u32(p.files.len()))
+    }
+    let end: u32 = first + u32(declarations.len())
+    p.files->push(
+        ProgramFile{ who: who, scope: scope, same: null, was: was, first: first, end: end, .. },
+    )
+}
+
+// Says what the edited file added last imports, each name with its path, and what it names. `code` is
+// all of its tokens but comments, those in strings included.
+pub fn (p: mut Program)->names_of_last(
+    text: String,
+    code: []lexer::Token,
+    binds: []String,
+    paths: []String,
+) {
+    let last: usize = p.files.len() - 1
+    let was: ?usize = p.files[last].was
+    var before = List<u64>.new()
+    if was != null {
+        for pair in p.index.file_imports(was) {
+            before->push(pair[0])
+        }
+    }
+    var kept: usize = 0
+    for i, bind in binds {
+        if before.contains(index::import_word(bind, paths[i])) {
+            kept += 1
+        } else {
+            p.files[last].binds->push(bind.clone())
+        }
+        p.edges->push([p.files[last].scope, index::scope_of(paths[i])])
+    }
+    if kept < before.len() {
+        // A name whose import is gone still means a module, the first of that name.
+        for w in words_of(code) {
+            if w.kind == WordKind.Qualified {
+                let module: String = w.module(text)
+                if !binds.contains(module) && !paths.contains(module) {
+                    p.files[last].binds->push(module.clone())
+                }
+            }
+        }
+    }
+    let used: bool = p->names_in_last(text, code, binds, paths)
+    // What is said of an import, as of an alias it doesn't need, is said again only if all is read.
+    p.files[last].by_declaration = (
+        was != null
+        && (p.index.file(was).flags & index::FILE_SAID) == 0
+        && p.files[last].binds.len() == 0
+        && before.len() == binds.len()
+        && used
+    )
+}
+
+// Notes the rows that the text names. Whether each import is seen in use: one that isn't may be so in
+// a way that only the checker knows.
+fn (p: mut Program)->names_in_last(
+    text: String,
+    code: []lexer::Token,
+    binds: []String,
+    paths: []String,
+) bool {
+    let last: usize = p.files.len() - 1
+    let f: ProgramFile = p.files[last].clone()
+    var used = List<bool>.filled(binds.len(), false)
+    for w in words_of(code) {
+        // Those in the options of an interpolation come last.
+        let row: ?u32 = p.row_at(last, w.start)
+        if row == null {
+            continue
+        }
+        let name: String = w.name(text)
+        if w.kind == WordKind.Qualified {
+            let module: String = w.module(text)
+            for i, bind in binds {
+                // `std::List` is there without the import.
+                let built_in: bool = paths[i] == "std" && tables::is_builtin_name(name)
+                used[i] = used[i] || ((module == bind || module == paths[i]) && !built_in)
+            }
+        } else if w.kind == WordKind.Bare && p.row(row).kind() != index::Kind.Enum.tag() {
+            // In an enum a variant's name isn't told from a type's.
+            let key: u64 = index::key(f.scope, "", name)
+            if key != p.row(row).key {
+                p.named_in_edited->add(key)
+            }
+        }
+    }
+    return !used.contains(false)
+}
+
+// Tells this edit from another one of the same program: the texts that aren't what the index has.
+fn (p: Program).edit_word(texts: []diag::Source) u64 {
+    var word = u64(p.headers_changed)
+    for i, f in p.files {
+        word = image::wyhash(word, u64.to_little_endian(f.who))
+        if f.same == null {
+            word = image::wyhash(word, texts[i].text)
+        }
+    }
+    return word
+}
+
+// Whether a module that an edited file imports may lead back to that file's.
+fn (p: Program).may_close_ring() bool {
+    var rows = Map<u64, usize>.new()
+    for i in 0..<p.index.modules() {
+        rows->put(p.index.module_scope(i), i)
+    }
+    for e in p.edges {
+        let from: ?usize = rows.get(e[0])
+        let to: ?usize = rows.get(e[1])
+        if from != null && to != null && p.index.imports_module(from, to) {
+            continue
+        }
+        var met = Set<u64>.new()
+        var work = List<u64>.from([e[1]])
+        for let scope = work->pop() {
+            if scope == e[0] {
+                return true
+            }
+            if met.contains(scope) {
+                continue
+            }
+            met->add(scope)
+            for other in p.edges {
+                if other[0] == scope {
+                    work->push(other[1])
+                }
+            }
+            let module: ?usize = rows.get(scope)
+            if module != null {
+                let all: []u8 = p.index.module_imports(module)
+                for i in 0..<(all.len() / 4) {
+                    work->push(p.index.module_scope(usize(index::number_at(all, i))))
+                }
+            }
+        }
+    }
+    return false
+}
+
+pub fn (p: own Program).into_index() index::Index {
+    return p.index
+}
+
+fn add_row(to: mut Map<u64, List<u32>>, key: u64, row: u32) {
+    if !to.contains(key) {
+        to->put(key, List<u32>.new())
+    }
+    to->at(key)->push(row)
+}
+
+// How many rows there are, those of files that changed or are gone included.
+pub fn (p: Program).count() usize {
+    return usize(p.old) + p.rows.len()
+}
+
+// How many declarations the program has today.
+pub fn (p: Program).today_count() usize {
+    var count: usize = 0
+    for f in p.files {
+        count += usize(f.end - f.first)
+    }
+    return count
+}
+
+pub fn (p: Program).row(row: u32) index::Declaration {
+    if row >= p.old {
+        return p.rows[usize(row - p.old)].clone()
+    }
+    return p.index.declaration(row)
+}
+
+// Whether an interface asks for the function at `row`, which isn't in the slice.
+pub fn (p: Program).is_fixed(row: u32) bool {
+    // The text of an edited file doesn't tell.
+    let old: ?u32 = p.row_before(row)
+    return old != null && p.index.declaration(old).has(index::FIXED)
+}
+
+// The rows of a file.
+pub fn (p: Program).rows_of(file: usize) index::Rows {
+    let f: ProgramFile = p.files[file]
+    return index::Rows{ from: usize(f.first), end: usize(f.end) }
+}
+
+// The file that `row` is in, null if its text isn't what the index has.
+pub fn (p: Program).file_of(row: u32) ?u32 {
+    if row >= p.old {
+        return p.row_files[usize(row - p.old)]
+    }
+    return p.today[usize(p.old_files[usize(row)])]
+}
+
+// The row of today for the index's `row`: null if it is gone, or in another file.
+pub fn (p: Program).row_today(row: u32) ?u32 {
+    if p.file_of(row) != null {
+        return row
+    }
+    return p.today_rows.get(row)
+}
+
+// The other way.
+pub fn (p: Program).row_before(row: u32) ?u32 {
+    if row < p.old {
+        return row
+    }
+    return p.old_rows.get(row)
+}
+
+// Adds the rows of today that are found by `key`.
+pub fn (p: Program).named(key: u64, out: mut List<u32>) {
+    let places: index::Rows = p.index.named(key)
+    for place in places.from..<places.end {
+        let row: u32 = p.index.name_row(place)
+        if p.file_of(row) != null {
+            out->push(row)
+        }
+    }
+    let new: ?List<u32> = p.keys.get(key)
+    if new != null {
+        out->append(new.clone())
+    }
+}
+
+// Adds today's functions of the type `name` that `file` declares, and its operators, in the index's
+// order and then that of the edited files. The type itself may be edited.
+pub fn (p: Program).methods_of(file: usize, name: String, out: mut List<u32>) {
+    let key: u64 = index::key(p.files[file].scope, "", name)
+    let places: index::Rows = p.index.named(key)
+    for place in places.from..<places.end {
+        let t: ?index::Type = p.index.type_of(p.index.name_row(place))
+        if t == null {
+            continue
+        }
+        let rows: []u8 = p.index.methods(t)
+        for i in 0..<(rows.len() / 4) {
+            let row: u32 = index::number_at(rows, i)
+            if p.file_of(row) != null {
+                out->push(row)
+            }
+        }
+    }
+    let new: ?List<u32> = p.methods.get(key)
+    if new != null {
+        out->append(new.clone())
+    }
+}

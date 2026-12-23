@@ -1,0 +1,202 @@
+//! A piece of a file, a declaration's head or its body: its tokens, which the parser gets, and the
+//! names in it, which say what else the slice needs. A piece is read once for both.
+
+import std
+import kova_compiler::index
+import kova_compiler::lexer
+import kova_compiler::tables
+
+pub enum WordKind implements std::Equality {
+    // Alone: of the file's module, or a local's.
+    Bare,
+    // After `.` or `->`.
+    Member,
+    // After `::`.
+    Qualified,
+}
+
+// A name in a piece, by offsets from the piece's start.
+pub struct Word {
+    kind: WordKind,
+    start: u32,
+    end: u32,
+    // Where the path before the last `::` starts; `start` if there is none.
+    path: u32,
+    // What stands after it.
+    next: lexer::Tag,
+}
+
+pub struct Piece {
+    // Offsets are the file's.
+    tokens: List<lexer::Token>,
+    words: List<Word>,
+}
+
+// `start` and `end` are at the bounds of tokens.
+pub fn Piece.of(file: String, start: u32, end: u32) Piece {
+    let text: String = file[usize(start)..<usize(end)]
+    var tokens: List<lexer::Token> = lexer::tokenize(text).tokens
+    let words: List<Word> = words_of(tables::declaration_code_tokens(text, tokens.clone()))
+    // The end of the piece isn't the file's.
+    if tokens->pop() != null {}
+    for t in mut tokens {
+        t.start += start
+        t.end += start
+    }
+    return Piece{ tokens: own tokens, words: own words }
+}
+
+// Of the names in strings too. A path is one word, for its last name.
+fn words_of(code: []lexer::Token) List<Word> {
+    var words = List<Word>.new()
+    words->reserve(code.len() / 2)
+    var before: lexer::Tag = lexer::Tag.Eof
+    var i: usize = 0
+    for i < code.len() {
+        let t: lexer::Token = code[i]
+        i += 1
+        if t.tag != lexer::Tag.Ident {
+            if t.tag != lexer::Tag.Newline {
+                before = t.tag
+            }
+            continue
+        }
+        var last: lexer::Token = t
+        for (
+            i + 1 < code.len()
+            && code[i].tag == lexer::Tag.ColonColon
+            && code[i + 1].tag == lexer::Tag.Ident
+        ) {
+            last = code[i + 1]
+            i += 2
+        }
+        let kind: WordKind
+        if last.start != t.start {
+            kind = WordKind.Qualified
+        } else if before == lexer::Tag.Dot || before == lexer::Tag.Arrow {
+            kind = WordKind.Member
+        } else {
+            kind = WordKind.Bare
+        }
+        words->push(
+            Word{
+                kind: kind,
+                start: last.start,
+                end: last.end,
+                path: t.start,
+                next: tag_at(code, i),
+            },
+        )
+        before = lexer::Tag.Ident
+    }
+    return words
+}
+
+// The values after `=` in a type's or a constant's declaration, each from its `=` to the `,`, the mark
+// or the end of the line that ends it, a constant's to the end. A `,` between type arguments doesn't: no
+// field's name and `:` come after that.
+fn values_in(tokens: []lexer::Token) List<index::Rows> {
+    var out = List<index::Rows>.new()
+    var depth: usize = 0
+    var from: ?usize = null
+    var at: usize = 0
+    for i, t in tokens {
+        var ends = false
+        match t.tag {
+            lexer::Tag.Lbrace, lexer::Tag.Lparen, lexer::Tag.Lbracket => depth += 1
+            lexer::Tag.Rbrace, lexer::Tag.Rparen, lexer::Tag.Rbracket => {
+                ends = depth <= at
+                if depth != 0 {
+                    depth -= 1
+                }
+            }
+            lexer::Tag.Equal => {
+                if from == null {
+                    from = i
+                    at = depth
+                }
+            }
+            // A `#` begins a mark of the field. A constant's value alone stands outside of all brackets.
+            lexer::Tag.Newline, lexer::Tag.Hash => ends = depth <= at && depth != 0
+            lexer::Tag.Comma => {
+                let next: lexer::Tag = tag_at(tokens, i + 1)
+                ends = (
+                    depth <= at
+                    && (
+                        next == lexer::Tag.Newline
+                        || next == lexer::Tag.Rbrace
+                        || next == lexer::Tag.Keyword
+                        || (next == lexer::Tag.Ident && tag_at(tokens, i + 2) == lexer::Tag.Colon)
+                    )
+                )
+            }
+            _ => {}
+        }
+        if ends && from != null {
+            out->push(index::Rows{ from: from, end: i })
+            from = null
+        }
+    }
+    if from != null {
+        out->push(index::Rows{ from: from, end: tokens.len() })
+    }
+    return out
+}
+
+// Of a type's or a constant's declaration, for each word whether it is in a value.
+fn (p: Piece).words_in_values(start: u32) List<bool> {
+    let values: List<index::Rows> = values_in(p.tokens)
+    var out = List<bool>.filled(p.words.len(), false)
+    var at: usize = 0
+    for i, w in p.words {
+        let offset: u32 = start + w.start
+        for (
+            at < values.len()
+            && values[at].end < p.tokens.len()
+            && p.tokens[values[at].end].start <= offset
+        ) {
+            at += 1
+        }
+        out[i] = at < values.len() && p.tokens[values[at].from].start < offset
+    }
+    return out
+}
+
+fn (p: Piece).size() usize {
+    if p.tokens.len() == 0 {
+        return 0
+    }
+    return usize(p.tokens[p.tokens.len() - 1].end - p.tokens[0].start)
+}
+
+// The struct's declaration without its fields' values.
+pub fn (p: Piece).without_values() Piece {
+    let values: List<index::Rows> = values_in(p.tokens)
+    if values.len() == 0 {
+        return p.clone()
+    }
+    var tokens = List<lexer::Token>.new()
+    var from: usize = 0
+    for v in values {
+        tokens->append(List<lexer::Token>.from(p.tokens[from..<v.from]))
+        from = v.end
+    }
+    tokens->append(List<lexer::Token>.from(p.tokens[from..]))
+    return Piece{ tokens: own tokens, words: p.words.clone() }
+}
+
+fn tag_at(code: []lexer::Token, i: usize) lexer::Tag {
+    if i < code.len() {
+        return code[i].tag
+    }
+    return lexer::Tag.Eof
+}
+
+pub fn (w: Word).name(text: String) String in text {
+    return text[usize(w.start)..<usize(w.end)]
+}
+
+// `a::b` of `a::b::name`.
+pub fn (w: Word).module(text: String) String in text {
+    return text[usize(w.path)..<usize(w.start - 2)]
+}

@@ -1,0 +1,163 @@
+//! Which bodies and heads have values of a type, by what the index's check wrote down of each. That a body whose
+//! text is what it was has a value of another type now is no question: it gets one from what it names,
+//! uses or takes a member of, so what changed there makes it stale.
+
+import kova_compiler::index
+
+// Whether the body of today's `row` has a value of a type that one of `keys` finds.
+fn (p: Program).can_hold(row: u32, keys: []u64) bool {
+    let old: ?u32 = p.row_before(row)
+    if old == null {
+        return false
+    }
+    let held: []u8 = p.index.held(old)
+    for key in keys {
+        let places: index::Rows = p.index.named(key)
+        for place in places.from..<places.end {
+            let of: u32 = p.index.name_row(place)
+            for i in 0..<(held.len() / 4) {
+                if index::number_at(held, i) == of {
+                    return true
+                }
+            }
+        }
+    }
+    return false
+}
+
+// A body or a head to be checked for a type it has values of, or because it uses such a body.
+pub struct Holder {
+    pub row: u32,
+    // Today's row of that type.
+    pub of: ?u32,
+}
+
+// The declarations that have a value of a type at one of `rows`, but for those that `skip` has. All
+// rows are today's. A value in a head, a constant's or a default, is of the type written there, or in
+// one of it, at any depth: no constant is made from a part of another.
+pub fn (p: Program).holders_of(rows: []u32, skip: []bool) List<Holder> {
+    var out = List<Holder>.new()
+    if rows.len() == 0 {
+        return out
+    }
+    var sought = List<bool>.filled(usize(p.old), false)
+    for row in rows {
+        p.mark_type(row, mut sought)
+    }
+    var within: List<bool> = sought.clone()
+    var more = true
+    for more {
+        more = false
+        for i in 0..<p.index.types() {
+            let t: index::Type = p.index.type_at(i)
+            if within[usize(t.row)] {
+                continue
+            }
+            let of: ?u32 = p.one_held(t, within)
+            if of == null {
+                continue
+            }
+            within[usize(t.row)] = true
+            more = true
+            let row: ?u32 = p.row_today(t.row)
+            if row != null && !skip[usize(row)] {
+                out->push(Holder{ row: row, of: p.row_today(of) })
+            }
+        }
+    }
+    for old in 0..<p.old {
+        let row: ?u32 = p.row_today(old)
+        if row == null || skip[usize(row)] {
+            continue
+        }
+        let in_value: bool = p.row(row).kind() == index::Kind.Constant.tag()
+        let of: ?u32
+        if in_value {
+            of = p.one_had(old, within)
+        } else {
+            of = p.one_had(old, sought)
+        }
+        if of != null {
+            out->push(Holder{ row: row, of: p.row_today(of) })
+        }
+    }
+    return out
+}
+
+// Those of `all` with a body. All other heads are checked again wherever this is asked.
+pub fn (p: Program).bodies_among(all: []Holder) List<Holder> {
+    var out = List<Holder>.new()
+    for h in all {
+        let d: index::Declaration = p.row(h.row)
+        if d.open != d.end {
+            out->push(h)
+        }
+    }
+    return out
+}
+
+// Marks what the index has of the type that `row` of today declares: its head may be another.
+fn (p: Program).mark_type(row: u32, out: mut List<bool>) {
+    let was: ?index::Type = p.type_before(row)
+    if was != null {
+        out[usize(was.row)] = true
+    }
+}
+
+// `rows`, and the types that implement or extend an interface among them, or one that does. All are of
+// today.
+fn (p: Program).with_implementers(rows: []u32) List<u32> {
+    var out = List<u32>.from(rows)
+    var sought = List<bool>.filled(usize(p.old), false)
+    var interfaces = false
+    for row in rows {
+        if p.row(row).kind() == index::Kind.Interface.tag() {
+            p.mark_type(row, mut sought)
+            interfaces = true
+        }
+    }
+    for interfaces {
+        interfaces = false
+        for i in 0..<p.index.types() {
+            let t: index::Type = p.index.type_at(i)
+            let row: ?u32 = p.row_today(t.row)
+            if (
+                row == null
+                || sought[usize(t.row)]
+                || (p.one_held(t, sought) == null && p.one_had(t.row, sought) == null)
+            ) {
+                continue
+            }
+            sought[usize(t.row)] = true
+            out->push(row)
+            if p.index.declaration(t.row).kind() == index::Kind.Interface.tag() {
+                interfaces = true
+            }
+        }
+    }
+    return out
+}
+
+// One of `sought` that the declaration has values of, or that a type implements, by the index's rows.
+fn (p: Program).one_had(old: u32, sought: []bool) ?u32 {
+    let had: []u8 = p.index.held(old)
+    for i in 0..<(had.len() / 4) {
+        let of: u32 = index::number_at(had, i)
+        if sought[usize(of)] {
+            return of
+        }
+    }
+    return null
+}
+
+// One that the type holds itself, or that an interface extends.
+fn (p: Program).one_held(t: index::Type, sought: []bool) ?u32 {
+    let holds: []u8 = p.index.holds(t)
+    for i in 0..<(holds.len() / 4) {
+        let of: u32 = index::number_at(holds, i) >> 1
+        if sought[usize(of)] {
+            return of
+        }
+    }
+    return null
+}
