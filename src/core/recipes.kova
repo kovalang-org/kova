@@ -112,6 +112,11 @@ pub enum EntryRecipe {
         callee: u32,
         decode: bool,
     },
+    // `index_of` or `contains` of a byte in a run of bytes: a short run
+    // compared in place, a longer one searched by the runtime.
+    FindByte {
+        position: bool,
+    },
     // `from_little_endian` and kin: one load or store of the whole
     // integer, its bytes swapped for an order the target doesn't have.
     Endian {
@@ -218,6 +223,10 @@ fn leaf_recipe(
         }
         // The sums are numbered as the scalar types are.
         return EntryRecipe.Run{ callee: u32(ret.word()), decode: false }
+    }
+    let search: ?EntryRecipe = byte_search(m, f, name, locals)
+    if search != null {
+        return search
     }
     let endian: ?EntryRecipe = endian_recipe(m, f, name)
     if endian != null {
@@ -335,6 +344,28 @@ fn (lane: Lane).is_signed_int() bool {
         Lane.Int => return lane.signed
         _ => return false
     }
+}
+
+// `index_of` and `contains` of a slice whose items are bytes. An instance
+// for any other item keeps the loop std declares.
+fn byte_search(
+    m: checked::Module,
+    f: checked::Function,
+    name: []u8,
+    locals: []checked::Local,
+) ?EntryRecipe {
+    let position: bool = name == "index_of".bytes()
+    if !position && name != "contains".bytes() {
+        return null
+    }
+    if !f.in_std || f.params != 2 || m.text(f.file) != "std/slice.kova".bytes() {
+        return null
+    }
+    let slice: ?checked::TypeDecl = m.declaration(locals[0].type)
+    if slice == null || slice.slice != checked::TYPE_U8 {
+        return null
+    }
+    return EntryRecipe.FindByte{ position: position }
 }
 
 // The lanes of a recipe entry: its inputs, the caller's site last, and its
@@ -493,6 +524,7 @@ fn (w: mut BodyLowering)->recipe_body(
             args->push(site)
             return w->runtime_value(entry.result, recipe.callee, args[0..])
         }
+        EntryRecipe.FindByte => return w->find_byte(recipe.position, site)
         EntryRecipe.Endian => return w->endian(recipe.read, recipe.big, recipe.lane)
         EntryRecipe.Os => return w->os_body(recipe.row, entry, site)
         EntryRecipe.CheckedMath => {
@@ -501,6 +533,74 @@ fn (w: mut BodyLowering)->recipe_body(
         }
         EntryRecipe.Vector => return w->emit_vector(recipe.vector, site)
     }
+}
+
+// The longest run a byte search compares in place, a byte at a time. The
+// runtime's search compares 16 at once, but its call costs as much as a loop
+// over about 16 bytes, so only a longer run goes to it.
+const FIND_IN_PLACE: u64 = 16
+
+// Where the first byte equal to the last formal is in the run, as the
+// optional position in the result home, or whether there is one.
+fn (w: mut BodyLowering)->find_byte(position: bool, site: ValueId) ?ValueId {
+    let first: u32
+    if position {
+        first = 1
+        w->zero_bytes(entry_input(0), Extent{ size: 16, alignment: 8 })
+    } else {
+        first = 0
+    }
+    let run: [2]ValueId = w->text_lanes(entry_input(first))
+    let byte: ValueId = entry_input(first + 1)
+    let short: BlockId = w.graph->block([])
+    let head: BlockId = w.graph->block([WORD])
+    let compare: BlockId = w.graph->block([])
+    let found: BlockId = w.graph->block([])
+    let next: BlockId = w.graph->block([])
+    let call: BlockId = w.graph->block([])
+    let far: BlockId = w.graph->block([])
+    let hit: BlockId = w.graph->block([WORD])
+    let miss: BlockId = w.graph->block([])
+    let most: ValueId = w.graph->constant(WORD, FIND_IN_PLACE)
+    let long: ValueId = w.graph->compare(Comparison.Gt, run[1], most)
+    w.graph->end(Term.Branch{ cond: long, yes: call, no: short })
+    w.graph->begin(short)
+    w->jump_with(head, w.graph->constant(WORD, 0))
+    w.graph->begin(head)
+    let i = ValueId{ index: w.graph.basic(head).params.start }
+    let within: ValueId = w.graph->compare(Comparison.Lt, i, run[1])
+    w.graph->end(Term.Branch{ cond: within, yes: compare, no: miss })
+    w.graph->begin(compare)
+    let item: ValueId = w->read(STATUS, w->offset_item(run[0], i, 1))
+    let same: ValueId = w.graph->compare(Comparison.Eq, item, byte)
+    w.graph->end(Term.Branch{ cond: same, yes: found, no: next })
+    w.graph->begin(next)
+    let one: ValueId = w.graph->constant(WORD, 1)
+    w->jump_with(head, w->arithmetic(WORD, Arithmetic.Add, [i, one]))
+    w.graph->begin(found)
+    w->jump_with(hit, i)
+    w.graph->begin(call)
+    let at: ?ValueId = w->runtime_value(WORD, runtime("find_byte"), [run[0], run[1], byte, site])
+    if at == null {
+        panic("a byte search without its position")
+    }
+    let there: ValueId = w.graph->compare(Comparison.Lt, at, run[1])
+    w.graph->end(Term.Branch{ cond: there, yes: far, no: miss })
+    w.graph->begin(far)
+    w->jump_with(hit, at)
+    w.graph->begin(hit)
+    if position {
+        w->write(entry_input(0), ValueId{ index: w.graph.basic(hit).params.start })
+        w->set_optional_tag(entry_input(0), 8)
+        w.graph->end(Term.Ret{ value: null })
+    } else {
+        w.graph->end(Term.Ret{ value: w.graph->constant(Lane.Bool, 1) })
+    }
+    w.graph->begin(miss)
+    if position {
+        return null
+    }
+    return w.graph->constant(Lane.Bool, 0)
 }
 
 // A run's bytes and count, from the address of its descriptor.
