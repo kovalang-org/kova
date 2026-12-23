@@ -438,6 +438,22 @@ def keyed():
     return Program('keyed', files, [Edit('a key of a serialized field', changed)], run_tests=True, must_build=True)
 
 
+def passes():
+    """Bodies that stay the same, whose calls decide what the passes over the whole package say of others."""
+    main = 'src/main.kova'
+    files = {path: text.decode() for path, text in tree(Path(__file__).with_name('passes')).items()}
+    texts = [
+        ('nothing, with a capability only passed on', []),
+        ('the only C call behind a mark goes', [(main, 'return c::twice(4)', 'return i32(c::ONE)')]),
+        ('a mark is right by another way', [(main, 'return inner()', 'return 1 + inner()')]),
+        ('an error in what `main` reaches through others', [(main, 'return 1\n', 'return one\n')]),
+        ('an error in what nothing reaches', [(main, 'return 2\n', 'return two\n')]),
+        ('a capability lacks two calls away', [(main, 'return 3\n', 'if time::sleep(0s, io).error != null {}\n    return 3\n')]),
+        ('no function value fixes a signature any more', [(main, 'call(waits, io)', 'waits(io)')]),
+    ]
+    return Program('passes', files, [Edit(what, edited(files, change)) for what, change in texts], run_tests=True, must_build=True)
+
+
 def refused():
     """Errors found in no body alone, but in an instance of a generic function or in what a function reaches."""
     files = {'kova.toml': 'name = "refused"\nversion = "0.1.0"\n',
@@ -459,6 +475,7 @@ def written(kova, **_):
         yield Program(name, base, edits, run_tests=True, must_build=True, least=1 / 3)
     yield elsewhere()
     yield keyed()
+    yield passes()
     yield refused()
 
 
