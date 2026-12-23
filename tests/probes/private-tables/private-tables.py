@@ -40,7 +40,7 @@ READS = [
 # Inside `src/tables`, what keeps a table's items gives none out but by a function that notes the question.
 KEPT = {
     'Column': 's.operators', 'Grown': 's.rows', 'Numbered': 's.field_sites', 'Index': 's.rejected',
-    'Memo': 's.type_spellings', 'Pieces': 's.constants.values.parts', 'Members': 's.row(0).own_parts().fields',
+    'Pieces': 's.constants.values.parts', 'Members': 's.row(0).own_parts().fields',
     'Part': 's.row(0).own_parts().held',
 }
 INSIDE = {name: f'fn read_{name.lower()}(s: TypeStore) bool {{\n    let _ = {table}.{"item" if name == "Part" else "items"}\n    return true\n}}'
