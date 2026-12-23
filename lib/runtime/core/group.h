@@ -771,8 +771,19 @@ KOVA_FN void kova_cpu_switch(void) {
     if (at != 0) kova_cpu_switch_due(cpu, at);
 }
 
+// Whether a join may run a task on its own stack: a task counts on `KOVA_STACK_SIZE`, so all
+// but 1 MiB of that must be left. Deeper, or on a smaller stack, the join parks, which gives its
+// slot to a thread for the task. Each join in a tree of groups that divide their work takes a
+// few hundred bytes to a few KiB, so those help all the way down.
+static bool kova_cpu_has_room(void) {
+#if __has_feature(thread_sanitizer)
+    if (kova_call_depth > KOVA_CALL_DEPTH_MAX / 8) return false;
+#endif
+    return kova_stack_left((uintptr_t)__builtin_frame_address(0)) >= KOVA_STACK_SIZE - ((size_t)1 << 20);
+}
+
 static struct kova_task *kova_cpu_help(struct kova_cpu_slots *cpu, struct kova_group *g) {
-    if (cpu == NULL) return NULL;
+    if (cpu == NULL || !kova_cpu_has_room()) return NULL;
     pthread_mutex_lock(&cpu->lock);
     struct kova_cpu_ready *r = kova_cpu_slot != NULL || cpu->running < cpu->limit ? kova_cpu_take(cpu, g) : NULL;
     if (r != NULL && kova_cpu_slot == NULL) {
@@ -784,7 +795,9 @@ static struct kova_task *kova_cpu_help(struct kova_cpu_slots *cpu, struct kova_g
 }
 
 // At join, help only this group's tasks, not arbitrary work that might depend on
-// the join returning. If there's nothing to help with, the park releases the slot.
+// the join returning. If there's nothing to help with, or no room for it on this stack, the
+// park releases the slot: a queued task waits only while others hold every slot, so it starts
+// as one of them ends or parks.
 KOVA_FN void kova_group_wait(struct kova_group *g) {
     if (g->world != NULL) {
         kova_sim_group_wait(g);

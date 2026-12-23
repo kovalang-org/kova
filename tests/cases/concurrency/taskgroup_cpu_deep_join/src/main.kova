@@ -1,0 +1,91 @@
+// On one CPU, the `}` of a `taskgroup (cpu)` in a cpu task runs the group's task itself, on its own
+// stack, while little of that is in use. Deeper it parks, and the task gets a thread and a stack of
+// 8 MiB, so a recursion that goes on in a task every so often can go as deep as it likes.
+import c
+import std
+import std::stack
+import std::testing
+
+fn main(io: std::Io) {
+    let cpu = io.cpu()
+    run(cpu)
+}
+
+fn run(cpu: std::Cpu) {
+    let depth: usize
+    let low: usize
+    let shared: usize
+    taskgroup (cpu) {
+        depth = spawn down(60_000, 0, cpu)
+    }
+    taskgroup (cpu) {
+        low = spawn until_low(60_000, cpu)
+    }
+    taskgroup (cpu) {
+        shared = spawn halves(4, cpu)
+    }
+    testing::expect(depth == 60_000)
+    testing::expect(low == 60_000)
+    // A task that has run for a while may be made to give its turn, so perhaps not all 16.
+    testing::expect(shared > 0)
+}
+
+// `n` calls of a frame of over 1 KB, each 3,000th in a task: some 3 to 4 MB in each, 60 MB in all.
+fn down(n: usize, since: usize, cpu: std::Cpu) usize {
+    if n == 0 {
+        return 0
+    }
+    if since == 3000 {
+        let rest: usize
+        taskgroup (cpu) {
+            rest = spawn down(n, 0, cpu)
+        }
+        return rest
+    }
+    var pad = [1024]u8.filled(0)
+    pad[n % 1024] = 1
+    return down(n - 1, since + 1, cpu) + usize(pad[n % 1024])
+}
+
+// The same, going on in a task where the stack is low.
+fn until_low(n: usize, cpu: std::Cpu) usize {
+    if n == 0 {
+        return 0
+    }
+    if stack::is_low() {
+        let rest: usize
+        taskgroup (cpu) {
+            rest = spawn until_low(n, cpu)
+        }
+        return rest
+    }
+    var pad = [1024]u8.filled(0)
+    pad[n % 1024] = 1
+    return until_low(n - 1, cpu) + usize(pad[n % 1024])
+}
+
+// Divides its work in a tree of groups: how many leaves ran on the thread that waits for them.
+fn halves(n: usize, cpu: std::Cpu) usize {
+    if n == 0 {
+        return 1
+    }
+    let left: usize
+    let right: usize
+    taskgroup (cpu) {
+        left = spawn on(thread(), n - 1, cpu)
+        right = spawn on(thread(), n - 1, cpu)
+    }
+    return left + right
+}
+
+fn on(waiting: usize, n: usize, cpu: std::Cpu) usize {
+    if thread() != waiting {
+        return 0
+    }
+    return halves(n, cpu)
+}
+
+#c(never_blocks)
+fn thread() usize {
+    return c::thread_id()
+}
