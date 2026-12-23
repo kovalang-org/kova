@@ -271,8 +271,13 @@ def exercise(root, compiler):
         receipt, _ = prime()
         os.utime(receipt, ns=(1, receipt.stat().st_mtime_ns))
         if label == 'producer':
-            with path.open('ab') as image:
+            # A new file at the same path: the old one can't be written while anything still holds its last
+            # process, as a reader of that process's /proc files does for a moment after it has ended.
+            changed = root / 'changed'
+            shutil.copy2(path, changed)
+            with changed.open('ab') as image:
                 image.write(b'new producer')
+            changed.replace(path)
         else:
             path.touch()
         compare(label)
