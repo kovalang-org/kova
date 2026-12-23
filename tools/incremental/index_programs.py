@@ -403,6 +403,12 @@ def conditional_imports():
     yield Trap('a function that is declared again', {'kova.toml': MANIFEST, DECL: 'pub struct Item {\n    pub n: u32,\n}\n', 'src/other.kova': second.format('u32', 'i.n'),
                                                     USE: 'pub fn go(i: Item) u32 {\n    return i.second() + 1\n}\n'},
                [Try('before the first', [('src/again.kova', None, second.format('bool', 'i.n == 0'))], ('duplicate-function', 'operand-type'))])
+    # A body asks no operator whose right operand is another, so the proof has nothing to say of it.
+    span = 'pub struct Span {\n    pub n: u32,\n}\n\npub fn (a: Span) + (b: Span) Span {\n    return Span{ n: a.n + b.n }\n}\n'
+    mark = 'import app::low\n\npub struct Mark {\n    pub n: u32,\n}\n\npub fn (a: low::Span) + (b: Mark) Mark {\n    return Mark{ n: a.n + b.n }\n}\n'
+    yield Trap('an operator of another right operand', {'kova.toml': MANIFEST, LOW: span, 'src/mark/mark.kova': mark, USE: 'import app::low\n\npub fn go(a: low::Span) u32 {\n    let b = a + a\n    return b.n\n}\n'},
+               [Try('its type goes', [('src/mark/mark.kova', 'pub struct Mark {\n    pub n: u32,\n}\n\n', '')], ('unknown-type',)),
+                Try('it takes the same', [('src/mark/mark.kova', '(b: Mark)', '(b: low::Span)')], ('operator-home',))])
     yield Trap('an import for a condition', {'kova.toml': MANIFEST, LOW: 'pub interface Sized {\n    fn (s: Self).size() u32\n}\n', DECL: 'pub fn odd() u32 {\n    return 1\n}\n',
                                             USE: 'import std\nimport app::low\n\npub struct Crate<T> implements std::Equality if T: low::Sized {\n    pub item: T,\n}\n',
                                             'src/same.kova': 'import app::low\n\npub fn (a: Crate<T: low::Sized>) == (b: Crate<T>) bool {\n    return a.item.size() == b.item.size()\n}\n'},
