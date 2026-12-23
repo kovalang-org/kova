@@ -29,6 +29,8 @@ READS = [
     ('rejected', 'fn read_rejected(b: BodyInput) bool {\n    let _ = b.types.rejected\n    return true\n}'),
     ('exports', 'fn read_exports(b: BodyInput) bool {\n    let _ = b.types.exports\n    return true\n}'),
     ('scopes', 'fn read_scopes(b: BodyInput) usize {\n    return b.files.scopes.len()\n}'),
+    ('binds', 'fn read_binds(b: BodyInput) usize {\n    return b.scope.binds.len()\n}'),
+    ('active', 'fn read_headers(b: BodyInput) bool {\n    return b.headers.active == null\n}'),
     ('live', 'fn read_library(p: tables::Prefix) usize {\n    return p.live.len()\n}'),
 ]
 
