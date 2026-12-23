@@ -25,6 +25,8 @@ struct ConstantObject {
     alignment: u32,
     texts: core::Run<ConstantText>,
     name: image::Name,
+    // Another object whose contents have the same hash.
+    next: ?u32,
 }
 
 pub struct Constants {
@@ -33,8 +35,10 @@ pub struct Constants {
     bytes: List<u8>,
     texts: List<ConstantText>,
     objects: List<ConstantObject>,
-    // Objects by their name's spelling.
-    spelled: Map<String, u32>,
+    // Objects by a hash of their contents, the last of each hash. A constant
+    // is mentioned far more often than it is new, and its name's digest costs
+    // many times the hash and the comparison.
+    found: Map<u64, u32>,
 }
 
 pub fn Constants.new(pointer: u16) Constants {
@@ -43,7 +47,7 @@ pub fn Constants.new(pointer: u16) Constants {
         bytes: List<u8>.new(),
         texts: List<ConstantText>.new(),
         objects: List<ConstantObject>.new(),
-        spelled: Map<String, u32>.new(),
+        found: Map<u64, u32>.new(),
     }
 }
 
@@ -71,6 +75,35 @@ fn spelling_of(p: core::Payloads, s: core::StaticRow) String {
     return hex::encode(digest)
 }
 
+fn hash_of(p: core::Payloads, s: core::StaticRow) u64 {
+    var hash: u64 = image::wyhash(u64(s.alignment), p.data(s.bytes))
+    for t in p.static_texts(s.texts) {
+        hash = image::wyhash(hash ^ u64(t.offset), p.data(t.bytes))
+    }
+    return hash
+}
+
+fn (c: Constants).holds(o: ConstantObject, p: core::Payloads, s: core::StaticRow) bool {
+    let texts: []core::StaticText = p.static_texts(s.texts)
+    if (
+        o.alignment != s.alignment
+        || usize(o.texts.count) != texts.len()
+        || c.bytes[usize(o.bytes.start)..<o.bytes.end()] != p.data(s.bytes)
+    ) {
+        return false
+    }
+    for i, t in texts {
+        let known: ConstantText = c.texts[usize(o.texts.start) + i]
+        if (
+            known.offset != t.offset
+            || c.bytes[usize(known.bytes.start)..<known.bytes.end()] != p.data(t.bytes)
+        ) {
+            return false
+        }
+    }
+    return true
+}
+
 // The name of the object holding static `id`'s contents; a new object
 // keeps a copy and makes its name in `out`.
 pub fn (c: mut Constants)->name(
@@ -79,10 +112,15 @@ pub fn (c: mut Constants)->name(
     out: mut image::Packet<image::Image>,
 ) image::Name {
     let s: core::StaticRow = p.static_data(id)
-    let spelling: String = spelling_of(p, s)
-    let found: ?u32 = c.spelled.get(spelling)
-    if found != null {
-        return c.objects[usize(found)].name
+    let hash: u64 = hash_of(p, s)
+    let last: ?u32 = c.found.get(hash)
+    var found: ?u32 = last
+    for found != null {
+        let o: ConstantObject = c.objects[usize(found)]
+        if c.holds(o, p, s) {
+            return o.name
+        }
+        found = o.next
     }
     let at = u32(c.bytes.len())
     c.bytes->append(p.data(s.bytes))
@@ -97,16 +135,17 @@ pub fn (c: mut Constants)->name(
             },
         )
     }
-    let name: image::Name = named(mut out, CONSTANT_SCOPE, spelling)
+    let name: image::Name = named(mut out, CONSTANT_SCOPE, spelling_of(p, s))
     c.objects->push(
         ConstantObject{
             bytes: core::Run<u8>{ start: at, count: s.bytes.count },
             alignment: s.alignment,
             texts: core::Run<ConstantText>{ start: first, count: u32(c.texts.len()) - first },
             name: name,
+            next: last,
         },
     )
-    c.spelled->put(own spelling, u32(c.objects.len() - 1))
+    c.found->put(hash, u32(c.objects.len() - 1))
     return name
 }
 

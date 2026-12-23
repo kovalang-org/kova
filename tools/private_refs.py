@@ -12,7 +12,8 @@ import subprocess
 import sys
 
 ROOT = Path(__file__).resolve().parents[1]
-EXEMPT_FILES = {'tools/difftest-expected.jsonl'}  # Frozen results, not prose.
+# Frozen results and mangled names, not prose.
+EXEMPT_FILES = {'tools/difftest-expected.jsonl', 'tools/std_demand.txt'}
 VENDORED_TREES = ('vendor/', 'lib/std/math/musl/', 'lib/std/password_kdf/monocypher/')
 # A third-party task board under bench/ap[e]/: the original (go/) and its ports, one per language. The board's own
 # vocabulary shares the forms of task and decision IDs and the name of a private directory: in a port's files those

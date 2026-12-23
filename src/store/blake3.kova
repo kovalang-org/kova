@@ -16,7 +16,6 @@ const IV: [8]u32 = [
     0x1f83d9ab,
     0x5be0cd19,
 ]
-const PERMUTATION: [16]usize = [2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8]
 const CHUNK_START: u32 = 1
 const CHUNK_END: u32 = 2
 const PARENT: u32 = 4
@@ -24,53 +23,68 @@ const ROOT: u32 = 8
 const BLOCK: usize = 64
 const CHUNK: usize = 1024
 
-fn g(s: mut [16]u32, a: usize, b: usize, c: usize, d: usize, x: u32, y: u32) {
-    s[a] = s[a] +% s[b] +% x
-    s[d] = math::rotate_right(s[d] ^ s[a], 16)
-    s[c] = s[c] +% s[d]
-    s[b] = math::rotate_right(s[b] ^ s[c], 12)
-    s[a] = s[a] +% s[b] +% y
-    s[d] = math::rotate_right(s[d] ^ s[a], 8)
-    s[c] = s[c] +% s[d]
-    s[b] = math::rotate_right(s[b] ^ s[c], 7)
+// Four words of the state, a column or a diagonal.
+struct Quarter {
+    a: u32,
+    b: u32,
+    c: u32,
+    d: u32,
+}
+
+fn (q: Quarter).mixed(x: u32, y: u32) Quarter {
+    let a: u32 = q.a +% q.b +% x
+    let d: u32 = math::rotate_right(q.d ^ a, 16)
+    let c: u32 = q.c +% d
+    let b: u32 = math::rotate_right(q.b ^ c, 12)
+    let a2: u32 = a +% b +% y
+    let d2: u32 = math::rotate_right(d ^ a2, 8)
+    let c2: u32 = c +% d2
+    return Quarter{ a: a2, b: math::rotate_right(b ^ c2, 7), c: c2, d: d2 }
 }
 
 // The first eight words of the compression of `block` under `cv`.
 fn compress(cv: [8]u32, block: [16]u32, counter: u64, len: u32, flags: u32) [8]u32 {
-    var s = [16]u32.filled(0)
-    for i in 0..<8 {
-        s[i] = cv[i]
-    }
-    for i in 0..<4 {
-        s[8 + i] = IV[i]
-    }
-    s[12] = u32.wrap(counter)
-    s[13] = u32.wrap(counter >> 32)
-    s[14] = len
-    s[15] = flags
+    var p = Quarter{ a: cv[0], b: cv[4], c: IV[0], d: u32.wrap(counter) }
+    var q = Quarter{ a: cv[1], b: cv[5], c: IV[1], d: u32.wrap(counter >> 32) }
+    var r = Quarter{ a: cv[2], b: cv[6], c: IV[2], d: len }
+    var s = Quarter{ a: cv[3], b: cv[7], c: IV[3], d: flags }
     var m: [16]u32 = block
     for round in 0..<7 {
-        g(mut s, 0, 4, 8, 12, m[0], m[1])
-        g(mut s, 1, 5, 9, 13, m[2], m[3])
-        g(mut s, 2, 6, 10, 14, m[4], m[5])
-        g(mut s, 3, 7, 11, 15, m[6], m[7])
-        g(mut s, 0, 5, 10, 15, m[8], m[9])
-        g(mut s, 1, 6, 11, 12, m[10], m[11])
-        g(mut s, 2, 7, 8, 13, m[12], m[13])
-        g(mut s, 3, 4, 9, 14, m[14], m[15])
+        p = p.mixed(m[0], m[1])
+        q = q.mixed(m[2], m[3])
+        r = r.mixed(m[4], m[5])
+        s = s.mixed(m[6], m[7])
+        let e: Quarter = Quarter{ a: p.a, b: q.b, c: r.c, d: s.d }.mixed(m[8], m[9])
+        let f: Quarter = Quarter{ a: q.a, b: r.b, c: s.c, d: p.d }.mixed(m[10], m[11])
+        let g: Quarter = Quarter{ a: r.a, b: s.b, c: p.c, d: q.d }.mixed(m[12], m[13])
+        let h: Quarter = Quarter{ a: s.a, b: p.b, c: q.c, d: r.d }.mixed(m[14], m[15])
+        p = Quarter{ a: e.a, b: h.b, c: g.c, d: f.d }
+        q = Quarter{ a: f.a, b: e.b, c: h.c, d: g.d }
+        r = Quarter{ a: g.a, b: f.b, c: e.c, d: h.d }
+        s = Quarter{ a: h.a, b: g.b, c: f.c, d: e.d }
         if round < 6 {
-            var next = [16]u32.filled(0)
-            for i in 0..<16 {
-                next[i] = m[PERMUTATION[i]]
-            }
-            m = next
+            // The next round takes the words in a fixed order of this one's.
+            m = [
+                m[2],
+                m[6],
+                m[3],
+                m[10],
+                m[7],
+                m[0],
+                m[4],
+                m[13],
+                m[1],
+                m[11],
+                m[12],
+                m[5],
+                m[9],
+                m[14],
+                m[15],
+                m[8],
+            ]
         }
     }
-    var out = [8]u32.filled(0)
-    for i in 0..<8 {
-        out[i] = s[i] ^ s[i + 8]
-    }
-    return out
+    return [p.a ^ p.c, q.a ^ q.c, r.a ^ r.c, s.a ^ s.c, p.b ^ p.d, q.b ^ q.d, r.b ^ r.d, s.b ^ s.d]
 }
 
 fn parent_cv(left: [8]u32, right: [8]u32, flags: u32) [8]u32 {
