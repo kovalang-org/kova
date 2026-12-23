@@ -129,6 +129,10 @@ class Routing(unittest.TestCase):
                                                      'link or std I/O'},
             'src/host/temp.kova': {'lowering, optimiser or native'},
             'src/checker/numeric.kova': {'checker', 'move, view or spawn rules'},
+            'src/checker/reads.kova': {'checker', 'move, view or spawn rules', 'checker tables'},
+            'src/checker/reads_more.kova': {'checker', 'move, view or spawn rules'},
+            'src/tables/answers.kova': {'checker', 'move, view or spawn rules', 'checker tables'},
+            'src/cells/cells.kova': {'checker', 'move, view or spawn rules', 'checker tables'},
             'src/abi/testdata/sysv.txt': {
                 'code generation or std', 'lowering, optimiser or native', 'C calling convention',
                 'arm64 instruction vectors and C ABI tables'},
@@ -836,8 +840,12 @@ class Fast(unittest.TestCase):
                 self.assertNotIn('probes', steps(Diff((path,)))[0])
                 self.assertIn('native-probes', t.gate_lanes(Diff((path,))))
         for route in t.ROUTES:
-            if route.probes:
+            if route.probes and route.why != 'checker tables':  # those two only read the source
                 self.assertTrue(route.paths.startswith('tests/'), route.why)
+        for path in ('src/tables/answers.kova', 'src/cells/cells.kova', 'src/checker/reads.kova'):
+            with self.subTest(path=path):
+                argv = steps(Diff((path,)))[0]['probes'].argv
+                self.assertTrue({'--filter=private-tables,whole-answers'} & set(argv), argv)
 
     def test_link_and_std_io_changes_leave_the_runtime_modes_to_main(self):
         for path in ('src/native/static_link.kova', 'lib/std/net/net.kova'):
