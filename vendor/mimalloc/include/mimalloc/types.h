@@ -479,6 +479,8 @@ typedef struct mi_segment_s {
   // from here is zero initialized
   struct mi_segment_s* next;            // the list of freed segments in the cache (must be first field, see `segment.c:mi_segment_init`)
   mi_commit_mask_t  touched_mask;       // Kova: slices handed out as pages since they were last purged
+  uint32_t          thp_settled;        // Kova: its 2 MiB blocks that asked for a huge page, or didn't, since they were last purged
+  bool              thp_reused;         // Kova: some of its memory may have asked before
   bool              was_reclaimed;      // true if it was reclaimed (used to limit on-free reclamation)
   bool              dont_free;          // can be temporarily true to ensure the segment is not freed
   bool              free_is_zero;       // if free spans are zero

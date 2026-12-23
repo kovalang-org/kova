@@ -21,6 +21,38 @@ static void mi_segment_try_purge(mi_segment_t* segment, bool force);
 static void mi_segment_unkeep(mi_segment_t* segment, mi_segments_tld_t* tld);
 
 
+// Kova: the heap asks for huge pages (`_mi_prim_thp_when_free`) as it grows, a few 2 MiB blocks at a time.
+// Never for a segment's first block: its header is touched by then. So a small heap asks for nothing.
+#define MI_KOVA_THP_BLOCK  (2*MI_MiB)
+#define MI_KOVA_THP_STEP   (4)
+#define MI_KOVA_THP_COUNT  (MI_SEGMENT_SIZE / MI_KOVA_THP_BLOCK)
+
+// These slices are about to be a page.
+static void mi_segment_thp_span(mi_segment_t* segment, size_t slice_index, size_t slice_count) {
+  const size_t last = ((slice_index + slice_count)*MI_SEGMENT_SLICE_SIZE - 1) / MI_KOVA_THP_BLOCK;
+  size_t from = (slice_index*MI_SEGMENT_SLICE_SIZE) / MI_KOVA_THP_BLOCK;
+  if (from == 0) { from = 1; }
+  while (from <= last && ((segment->thp_settled >> from) & 1) != 0) { from++; }
+  if (from > last) return;
+  size_t to = (last - from < MI_KOVA_THP_STEP ? from + MI_KOVA_THP_STEP : last + 1);
+  if (to > MI_KOVA_THP_COUNT) { to = MI_KOVA_THP_COUNT; }
+  size_t end = from;
+  for (; end < to && ((segment->thp_settled >> end) & 1) == 0; end++) { segment->thp_settled |= ((uint32_t)1 << end); }
+  _mi_prim_thp_when_free((uint8_t*)segment + from*MI_KOVA_THP_BLOCK, (end - from)*MI_KOVA_THP_BLOCK, segment->thp_reused);
+}
+
+// This memory was given back: its blocks may ask again.
+static void mi_segment_thp_purged(mi_segment_t* segment, const uint8_t* start, size_t size) {
+  if (segment->kind == MI_SEGMENT_HUGE) return;
+  const size_t offset = (size_t)(start - (uint8_t*)segment);
+  const size_t end = (offset + size) / MI_KOVA_THP_BLOCK;
+  for (size_t i = _mi_divide_up(offset, MI_KOVA_THP_BLOCK); i < end; i++) {
+    segment->thp_settled &= ~((uint32_t)1 << i);
+    segment->thp_reused = true;
+  }
+}
+
+
 // -------------------------------------------------------------------
 // commit mask
 // -------------------------------------------------------------------
@@ -545,6 +577,7 @@ static bool mi_segment_purge(mi_segment_t* segment, uint8_t* p, size_t size) {
       _mi_stat_increase(&_mi_stats_main.committed, full_size - _mi_commit_mask_committed_size(&cmask, MI_SEGMENT_SIZE)); // adjust for double counting
       mi_commit_mask_clear(&segment->commit_mask, &mask);
     }
+    mi_segment_thp_purged(segment, start, full_size);
     mi_commit_mask_clear(&segment->touched_mask, &mask);  // Kova: reset or decommitted, no longer resident
   }
 
@@ -743,6 +776,7 @@ static mi_page_t* mi_segment_span_allocate(mi_segment_t* segment, size_t slice_i
 
   // Kova: its memory is touched now
   if (segment->kind != MI_SEGMENT_HUGE) {
+    mi_segment_thp_span(segment, slice_index, slice_count);
     mi_commit_mask_t touched;
     mi_commit_mask_create(slice_index, slice_count, &touched);
     mi_commit_mask_set(&segment->touched_mask, &touched);
@@ -881,6 +915,7 @@ static mi_segment_t* mi_segment_os_alloc( size_t required, size_t page_alignment
   if (segment == NULL) {
     return NULL;  // failed to allocate
   }
+  if (required > 0) { _mi_prim_thp_when_free(segment, segment_size, !memid.initially_zero); }  // Kova
 
   // ensure metadata part of the segment is committed
   mi_commit_mask_t commit_mask;
@@ -954,6 +989,7 @@ static mi_segment_t* mi_segment_alloc(size_t required, size_t page_alignment, mi
   segment->cookie = _mi_ptr_cookie(segment);
   segment->slice_entries = slice_entries;
   segment->kind = (required == 0 ? MI_SEGMENT_NORMAL : MI_SEGMENT_HUGE);
+  segment->thp_reused = !segment->memid.initially_zero;   // Kova
 
   // _mi_memzero(segment->slices, sizeof(mi_slice_t)*(info_slices+1));
   _mi_stat_increase(&tld->stats->page_committed, mi_segment_info_size(segment));

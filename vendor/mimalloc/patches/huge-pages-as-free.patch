@@ -1,0 +1,192 @@
+diff --git a/vendor/mimalloc/include/mimalloc/prim.h b/vendor/mimalloc/include/mimalloc/prim.h
+index f8abc8c48..80d7ce940 100644
+--- a/vendor/mimalloc/include/mimalloc/prim.h
++++ b/vendor/mimalloc/include/mimalloc/prim.h
+@@ -59,6 +59,11 @@ int _mi_prim_commit(void* addr, size_t size, bool* is_zero);
+ // pre: needs_recommit != NULL
+ int _mi_prim_decommit(void* addr, size_t size, bool* needs_recommit);
+ 
++// Kova: memory at `start` is about to be touched: ask for 2 MiB pages for as many of its 2 MiB blocks as the
++// system has free now, less a reserve. `reused`: an earlier use may have asked for it, which is taken back
++// where there are none.
++void _mi_prim_thp_when_free(void* start, size_t size, bool reused);
++
+ // Reset memory. The range keeps being accessible but the content might be reset to zero at any moment.
+ // Returns error code or 0 on success.
+ int _mi_prim_reset(void* addr, size_t size);
+diff --git a/vendor/mimalloc/include/mimalloc/types.h b/vendor/mimalloc/include/mimalloc/types.h
+index f9727d04b..fc99cc078 100644
+--- a/vendor/mimalloc/include/mimalloc/types.h
++++ b/vendor/mimalloc/include/mimalloc/types.h
+@@ -479,6 +479,8 @@ typedef struct mi_segment_s {
+   // from here is zero initialized
+   struct mi_segment_s* next;            // the list of freed segments in the cache (must be first field, see `segment.c:mi_segment_init`)
+   mi_commit_mask_t  touched_mask;       // Kova: slices handed out as pages since they were last purged
++  uint32_t          thp_settled;        // Kova: its 2 MiB blocks that asked for a huge page, or didn't, since they were last purged
++  bool              thp_reused;         // Kova: some of its memory may have asked before
+   bool              was_reclaimed;      // true if it was reclaimed (used to limit on-free reclamation)
+   bool              dont_free;          // can be temporarily true to ensure the segment is not freed
+   bool              free_is_zero;       // if free spans are zero
+diff --git a/vendor/mimalloc/src/options.c b/vendor/mimalloc/src/options.c
+index d9abfc9e7..821ef50ce 100644
+--- a/vendor/mimalloc/src/options.c
++++ b/vendor/mimalloc/src/options.c
+@@ -102,6 +102,8 @@ typedef struct mi_option_desc_s {
+ #ifndef MI_DEFAULT_ALLOW_THP
+ #if defined(__ANDROID__)
+ #define MI_DEFAULT_ALLOW_THP  0
++#elif defined(__linux__)
++#define MI_DEFAULT_ALLOW_THP  2   // Kova: as the heap grows, where the system has them free (`_mi_prim_thp_when_free`)
+ #else
+ #define MI_DEFAULT_ALLOW_THP  1
+ #endif
+diff --git a/vendor/mimalloc/src/prim/unix/prim.c b/vendor/mimalloc/src/prim/unix/prim.c
+index c6f3818dc..8d065873c 100644
+--- a/vendor/mimalloc/src/prim/unix/prim.c
++++ b/vendor/mimalloc/src/prim/unix/prim.c
+@@ -323,6 +323,61 @@ static int unix_mmap_fd(void) {
+ #define mi_kova_thp_fits()  (true)
+ #endif
+ 
++#if defined(__linux__) && defined(MADV_HUGEPAGE) && !defined(MI_NO_THP)
++#define MI_KOVA_THP_SIZE     (2*MI_MiB)
++#define MI_KOVA_THP_RESERVE  (64)   // blocks left free: other processes growing now have counted the same ones
++
++// The free 2 MiB blocks of the system, 0 where it doesn't say. A line of `/proc/buddyinfo` counts a zone's
++// free blocks of 1, 2, 4 ... pages of 4 KiB: `Node 0, zone   Normal   34476  65000 ...`.
++// By system call on every architecture (aarch64 has no `SYS_open`): the C library's `open`, `read` and
++// `close` are cancellation points, and a thread cancelled here would leave its heap half changed.
++static size_t mi_kova_free_huge_pages(void) {
++  char text[4096];
++  const int fd = (int)syscall(SYS_openat, AT_FDCWD, "/proc/buddyinfo", O_RDONLY | O_CLOEXEC, 0);
++  if (fd < 0) return 0;
++  size_t len = 0;
++  for (ssize_t n; len < sizeof(text) - 1 && (n = syscall(SYS_read, fd, text + len, sizeof(text) - 1 - len)) > 0; ) { len += (size_t)n; }
++  syscall(SYS_close, fd);
++  text[len] = 0;
++  size_t count = 0;
++  for (const char* at = text; (at = strstr(at, "zone")) != NULL; ) {
++    at += strlen("zone");
++    while (*at == ' ') at++;
++    #if defined(__x86_64__) || defined(__i386__)
++    const bool dma = (strncmp(at, "DMA ", 4) == 0);  // 16 MiB kept for old devices
++    #else
++    const bool dma = false;  // on aarch64, all memory below 4 GiB: a small machine has no other
++    #endif
++    while (*at != ' ' && *at != 0) at++;
++    for (int order = 0; ; order++) {
++      while (*at == ' ') at++;
++      if (*at < '0' || *at > '9') break;
++      size_t blocks = 0;
++      for (; *at >= '0' && *at <= '9'; at++) { blocks = 10*blocks + (size_t)(*at - '0'); }
++      if (order >= 9 && !dma) { count += blocks << (order - 9); }
++    }
++  }
++  return count;
++}
++
++void _mi_prim_thp_when_free(void* start, size_t size, bool reused) {
++  if (mi_option_get(mi_option_allow_thp) != 2 || !mi_kova_thp_fits()) return;
++  uint8_t* const p = (uint8_t*)_mi_align_up((uintptr_t)start, MI_KOVA_THP_SIZE);
++  uint8_t* const end = (uint8_t*)_mi_align_down((uintptr_t)start + size, MI_KOVA_THP_SIZE);
++  if (p >= end) return;
++  const int err = errno;
++  const size_t blocks = (size_t)(end - p) / MI_KOVA_THP_SIZE;
++  const size_t free = mi_kova_free_huge_pages();
++  size_t ask = (free > MI_KOVA_THP_RESERVE ? free - MI_KOVA_THP_RESERVE : 0);
++  if (ask > blocks) { ask = blocks; }
++  if (ask > 0) { unix_madvise(p, ask*MI_KOVA_THP_SIZE, MADV_HUGEPAGE); }
++  if (ask < blocks && reused) { unix_madvise(p + ask*MI_KOVA_THP_SIZE, (blocks - ask)*MI_KOVA_THP_SIZE, MADV_NOHUGEPAGE); }
++  errno = err;
++}
++#else
++void _mi_prim_thp_when_free(void* start, size_t size, bool reused) { MI_UNUSED(start); MI_UNUSED(size); MI_UNUSED(reused); }
++#endif
++
+ static void* unix_mmap(void* addr, size_t size, size_t try_alignment, int protect_flags, bool large_only, bool allow_large, bool* is_large) {
+   #if !defined(MAP_ANONYMOUS)
+   #define MAP_ANONYMOUS  MAP_ANON
+@@ -400,7 +455,7 @@ static void* unix_mmap(void* addr, size_t size, size_t try_alignment, int protec
+     *is_large = false;
+     p = unix_mmap_prim_aligned(addr, size, try_alignment, protect_flags, flags, fd);
+     #if !defined(MI_NO_THP)
+-    if (p != NULL && allow_large && mi_option_is_enabled(mi_option_allow_thp) && _mi_os_canuse_large_page(size, try_alignment) && mi_kova_thp_fits()) {
++    if (p != NULL && allow_large && mi_option_get(mi_option_allow_thp) == 1 && _mi_os_canuse_large_page(size, try_alignment) && mi_kova_thp_fits()) {
+       #if defined(MADV_HUGEPAGE)
+       // Many Linux systems don't allow MAP_HUGETLB but they support instead
+       // transparent huge pages (THP). Generally, it is not required to call `madvise` with MADV_HUGE
+diff --git a/vendor/mimalloc/src/segment.c b/vendor/mimalloc/src/segment.c
+index f954c47cc..99c0431b5 100644
+--- a/vendor/mimalloc/src/segment.c
++++ b/vendor/mimalloc/src/segment.c
+@@ -21,6 +21,38 @@ static void mi_segment_try_purge(mi_segment_t* segment, bool force);
+ static void mi_segment_unkeep(mi_segment_t* segment, mi_segments_tld_t* tld);
+ 
+ 
++// Kova: the heap asks for huge pages (`_mi_prim_thp_when_free`) as it grows, a few 2 MiB blocks at a time.
++// Never for a segment's first block: its header is touched by then. So a small heap asks for nothing.
++#define MI_KOVA_THP_BLOCK  (2*MI_MiB)
++#define MI_KOVA_THP_STEP   (4)
++#define MI_KOVA_THP_COUNT  (MI_SEGMENT_SIZE / MI_KOVA_THP_BLOCK)
++
++// These slices are about to be a page.
++static void mi_segment_thp_span(mi_segment_t* segment, size_t slice_index, size_t slice_count) {
++  const size_t last = ((slice_index + slice_count)*MI_SEGMENT_SLICE_SIZE - 1) / MI_KOVA_THP_BLOCK;
++  size_t from = (slice_index*MI_SEGMENT_SLICE_SIZE) / MI_KOVA_THP_BLOCK;
++  if (from == 0) { from = 1; }
++  while (from <= last && ((segment->thp_settled >> from) & 1) != 0) { from++; }
++  if (from > last) return;
++  size_t to = (last - from < MI_KOVA_THP_STEP ? from + MI_KOVA_THP_STEP : last + 1);
++  if (to > MI_KOVA_THP_COUNT) { to = MI_KOVA_THP_COUNT; }
++  size_t end = from;
++  for (; end < to && ((segment->thp_settled >> end) & 1) == 0; end++) { segment->thp_settled |= ((uint32_t)1 << end); }
++  _mi_prim_thp_when_free((uint8_t*)segment + from*MI_KOVA_THP_BLOCK, (end - from)*MI_KOVA_THP_BLOCK, segment->thp_reused);
++}
++
++// This memory was given back: its blocks may ask again.
++static void mi_segment_thp_purged(mi_segment_t* segment, const uint8_t* start, size_t size) {
++  if (segment->kind == MI_SEGMENT_HUGE) return;
++  const size_t offset = (size_t)(start - (uint8_t*)segment);
++  const size_t end = (offset + size) / MI_KOVA_THP_BLOCK;
++  for (size_t i = _mi_divide_up(offset, MI_KOVA_THP_BLOCK); i < end; i++) {
++    segment->thp_settled &= ~((uint32_t)1 << i);
++    segment->thp_reused = true;
++  }
++}
++
++
+ // -------------------------------------------------------------------
+ // commit mask
+ // -------------------------------------------------------------------
+@@ -545,6 +577,7 @@ static bool mi_segment_purge(mi_segment_t* segment, uint8_t* p, size_t size) {
+       _mi_stat_increase(&_mi_stats_main.committed, full_size - _mi_commit_mask_committed_size(&cmask, MI_SEGMENT_SIZE)); // adjust for double counting
+       mi_commit_mask_clear(&segment->commit_mask, &mask);
+     }
++    mi_segment_thp_purged(segment, start, full_size);
+     mi_commit_mask_clear(&segment->touched_mask, &mask);  // Kova: reset or decommitted, no longer resident
+   }
+ 
+@@ -743,6 +776,7 @@ static mi_page_t* mi_segment_span_allocate(mi_segment_t* segment, size_t slice_i
+ 
+   // Kova: its memory is touched now
+   if (segment->kind != MI_SEGMENT_HUGE) {
++    mi_segment_thp_span(segment, slice_index, slice_count);
+     mi_commit_mask_t touched;
+     mi_commit_mask_create(slice_index, slice_count, &touched);
+     mi_commit_mask_set(&segment->touched_mask, &touched);
+@@ -881,6 +915,7 @@ static mi_segment_t* mi_segment_os_alloc( size_t required, size_t page_alignment
+   if (segment == NULL) {
+     return NULL;  // failed to allocate
+   }
++  if (required > 0) { _mi_prim_thp_when_free(segment, segment_size, !memid.initially_zero); }  // Kova
+ 
+   // ensure metadata part of the segment is committed
+   mi_commit_mask_t commit_mask;
+@@ -954,6 +989,7 @@ static mi_segment_t* mi_segment_alloc(size_t required, size_t page_alignment, mi
+   segment->cookie = _mi_ptr_cookie(segment);
+   segment->slice_entries = slice_entries;
+   segment->kind = (required == 0 ? MI_SEGMENT_NORMAL : MI_SEGMENT_HUGE);
++  segment->thp_reused = !segment->memid.initially_zero;   // Kova
+ 
+   // _mi_memzero(segment->slices, sizeof(mi_slice_t)*(info_slices+1));
+   _mi_stat_increase(&tld->stats->page_committed, mi_segment_info_size(segment));

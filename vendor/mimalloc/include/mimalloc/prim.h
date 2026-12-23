@@ -59,6 +59,11 @@ int _mi_prim_commit(void* addr, size_t size, bool* is_zero);
 // pre: needs_recommit != NULL
 int _mi_prim_decommit(void* addr, size_t size, bool* needs_recommit);
 
+// Kova: memory at `start` is about to be touched: ask for 2 MiB pages for as many of its 2 MiB blocks as the
+// system has free now, less a reserve. `reused`: an earlier use may have asked for it, which is taken back
+// where there are none.
+void _mi_prim_thp_when_free(void* start, size_t size, bool reused);
+
 // Reset memory. The range keeps being accessible but the content might be reset to zero at any moment.
 // Returns error code or 0 on success.
 int _mi_prim_reset(void* addr, size_t size);

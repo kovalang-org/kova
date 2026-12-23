@@ -323,6 +323,61 @@ static int unix_mmap_fd(void) {
 #define mi_kova_thp_fits()  (true)
 #endif
 
+#if defined(__linux__) && defined(MADV_HUGEPAGE) && !defined(MI_NO_THP)
+#define MI_KOVA_THP_SIZE     (2*MI_MiB)
+#define MI_KOVA_THP_RESERVE  (64)   // blocks left free: other processes growing now have counted the same ones
+
+// The free 2 MiB blocks of the system, 0 where it doesn't say. A line of `/proc/buddyinfo` counts a zone's
+// free blocks of 1, 2, 4 ... pages of 4 KiB: `Node 0, zone   Normal   34476  65000 ...`.
+// By system call on every architecture (aarch64 has no `SYS_open`): the C library's `open`, `read` and
+// `close` are cancellation points, and a thread cancelled here would leave its heap half changed.
+static size_t mi_kova_free_huge_pages(void) {
+  char text[4096];
+  const int fd = (int)syscall(SYS_openat, AT_FDCWD, "/proc/buddyinfo", O_RDONLY | O_CLOEXEC, 0);
+  if (fd < 0) return 0;
+  size_t len = 0;
+  for (ssize_t n; len < sizeof(text) - 1 && (n = syscall(SYS_read, fd, text + len, sizeof(text) - 1 - len)) > 0; ) { len += (size_t)n; }
+  syscall(SYS_close, fd);
+  text[len] = 0;
+  size_t count = 0;
+  for (const char* at = text; (at = strstr(at, "zone")) != NULL; ) {
+    at += strlen("zone");
+    while (*at == ' ') at++;
+    #if defined(__x86_64__) || defined(__i386__)
+    const bool dma = (strncmp(at, "DMA ", 4) == 0);  // 16 MiB kept for old devices
+    #else
+    const bool dma = false;  // on aarch64, all memory below 4 GiB: a small machine has no other
+    #endif
+    while (*at != ' ' && *at != 0) at++;
+    for (int order = 0; ; order++) {
+      while (*at == ' ') at++;
+      if (*at < '0' || *at > '9') break;
+      size_t blocks = 0;
+      for (; *at >= '0' && *at <= '9'; at++) { blocks = 10*blocks + (size_t)(*at - '0'); }
+      if (order >= 9 && !dma) { count += blocks << (order - 9); }
+    }
+  }
+  return count;
+}
+
+void _mi_prim_thp_when_free(void* start, size_t size, bool reused) {
+  if (mi_option_get(mi_option_allow_thp) != 2 || !mi_kova_thp_fits()) return;
+  uint8_t* const p = (uint8_t*)_mi_align_up((uintptr_t)start, MI_KOVA_THP_SIZE);
+  uint8_t* const end = (uint8_t*)_mi_align_down((uintptr_t)start + size, MI_KOVA_THP_SIZE);
+  if (p >= end) return;
+  const int err = errno;
+  const size_t blocks = (size_t)(end - p) / MI_KOVA_THP_SIZE;
+  const size_t free = mi_kova_free_huge_pages();
+  size_t ask = (free > MI_KOVA_THP_RESERVE ? free - MI_KOVA_THP_RESERVE : 0);
+  if (ask > blocks) { ask = blocks; }
+  if (ask > 0) { unix_madvise(p, ask*MI_KOVA_THP_SIZE, MADV_HUGEPAGE); }
+  if (ask < blocks && reused) { unix_madvise(p + ask*MI_KOVA_THP_SIZE, (blocks - ask)*MI_KOVA_THP_SIZE, MADV_NOHUGEPAGE); }
+  errno = err;
+}
+#else
+void _mi_prim_thp_when_free(void* start, size_t size, bool reused) { MI_UNUSED(start); MI_UNUSED(size); MI_UNUSED(reused); }
+#endif
+
 static void* unix_mmap(void* addr, size_t size, size_t try_alignment, int protect_flags, bool large_only, bool allow_large, bool* is_large) {
   #if !defined(MAP_ANONYMOUS)
   #define MAP_ANONYMOUS  MAP_ANON
@@ -400,7 +455,7 @@ static void* unix_mmap(void* addr, size_t size, size_t try_alignment, int protec
     *is_large = false;
     p = unix_mmap_prim_aligned(addr, size, try_alignment, protect_flags, flags, fd);
     #if !defined(MI_NO_THP)
-    if (p != NULL && allow_large && mi_option_is_enabled(mi_option_allow_thp) && _mi_os_canuse_large_page(size, try_alignment) && mi_kova_thp_fits()) {
+    if (p != NULL && allow_large && mi_option_get(mi_option_allow_thp) == 1 && _mi_os_canuse_large_page(size, try_alignment) && mi_kova_thp_fits()) {
       #if defined(MADV_HUGEPAGE)
       // Many Linux systems don't allow MAP_HUGETLB but they support instead
       // transparent huge pages (THP). Generally, it is not required to call `madvise` with MADV_HUGE

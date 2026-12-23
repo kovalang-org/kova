@@ -55,7 +55,7 @@ To update, select a fixed [Debian snapshot](https://snapshot.debian.org/) of `ma
 | Reuse of cached C objects across builds and checkouts | `c-object-reuse` |
 | C ABI and OS linking | `c-,overaligned,paired-c-abi,system-cc` |
 | The bundled heap (`vendor/mimalloc`, `bundleHeap`), on every mimalloc bump | `static-heap,overaligned,allocator` |
-| When the compiler's own heap asks for huge pages | `compiler-huge-pages` |
+| When a heap asks for huge pages | `compiler-huge-pages` |
 | Key bytes std wipes before it frees them | `crypto` |
 | Drops, allocation, clone, recursive values and helpers | `allocator,checked-heap,container-drop,drop-,owned-drop,recursive,value-walk` |
 | Formatting, fixed arrays and vectors | `tags-format,lanes` |

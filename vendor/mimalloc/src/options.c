@@ -102,6 +102,8 @@ typedef struct mi_option_desc_s {
 #ifndef MI_DEFAULT_ALLOW_THP
 #if defined(__ANDROID__)
 #define MI_DEFAULT_ALLOW_THP  0
+#elif defined(__linux__)
+#define MI_DEFAULT_ALLOW_THP  2   // Kova: as the heap grows, where the system has them free (`_mi_prim_thp_when_free`)
 #else
 #define MI_DEFAULT_ALLOW_THP  1
 #endif
