@@ -323,7 +323,7 @@ class Fast(unittest.TestCase):
     def test_a_mir_change_runs_the_package_and_core_checks(self):
         changed = Diff(('src/mir/allocate.kova',))
         planned, notes = steps(changed)
-        self.assertEqual(set(planned) - set(t.LINTS), {'compiler-build', 'compiler-tests', 'orders', 'record-cost', 'facts-witnesses', 'core'})
+        self.assertEqual(set(planned) - set(t.LINTS), {'compiler-build', 'compiler-tests', 'orders', 'facts-witnesses', 'core'})
         self.assertTrue(all(n.startswith(('not run: ', 'development compiler: ')) for n in notes), notes)
         # Its Python suites are tools/selfhost's own; a change to the compiler runs none.
         self.assertEqual(t.python_suites(changed), {})
@@ -1042,12 +1042,12 @@ class Fast(unittest.TestCase):
             "  step cases: tools/gate/check_cases.py '<scratch>/bootstrap/dev/bin/kova' '<scratch>/ordinary-cases' --mode=ordinary --jobs=3 '--report=<scratch>/cases.jsonl' (cases: hello)",
             "  step linux-arm64: tools/gate/check_cases.py '<scratch>/bootstrap/dev/bin/kova' '<scratch>/linux-arm64-cases' --mode=written-static --target=linux-arm64 --jobs=3 '--report=<scratch>/linux-arm64.jsonl' (code generation or std (src/opt/a.kova): hello)",
             "  step orders: tools/incremental/orders.py '<scratch>/bootstrap/dev/bin/kova' written programs=4 --seed=1 (compiler package (src/opt/a.kova))",
-            "  step record-cost: tools/incremental/record_cost.py '<scratch>/bootstrap/dev/bin/kova' (compiler package (src/opt/a.kova))",
             '  prerequisite bootstrap: verified Kova seed → development compiler',
             "  note: not run: the documentation examples: main's check-docs lane compiles them; --only docs runs them here",
             "  note: not run: linux-arm64 over every case: main's linux-arm64 lane runs every case on arm64 Linux; --only linux-arm64 runs a sample under qemu (every case after a change to how arm64 programs are built or judged) here",
             "  note: not run: broad compiler checks: main's compiler-package lane runs the command comparison and inventory sweep and all package tests; use --only command-ratchet or --only compiler-tests",
             '  note: development compiler: planned test files: 6, case passes: 2 (release at 16 files or 64 passes)',
+            '  note: not run: record-cost: its limits are for a release build of the compiler; --only record-cost makes one',
         ])
 
     def test_verbose_dry_run_prints_paths_and_whole_commands(self):
@@ -1386,6 +1386,7 @@ class FastScope(unittest.TestCase):
                 ('src/lexer/lexer.kova', ['--only=compiler-tests'], 'release'),
                 ('kova.toml', ['--compiler-mode=development'], 'development'),
                 ('src/target/target.kova', ['--compiler-mode=release'], 'release'),
+                ('src/target/target.kova', ['--only=record-cost'], 'release'),
             ]:
                 with self.subTest(path=path, flags=flags):
                     self.assertIn(f'→ {mode} compiler', self.dry_run((path,), *flags))

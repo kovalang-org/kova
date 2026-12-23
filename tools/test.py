@@ -1041,9 +1041,14 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
             mode_reason = '--compiler-mode'
         elif wants_ratchet:
             compiler_mode, mode_reason = 'release', 'command comparison and whole-corpus crash checks'
+        elif only == 'record-cost':
+            compiler_mode, mode_reason = 'release', 'its limits are for a release build'
         else:
             compiler_mode, mode_reason = fast_compiler(modules, case_count)
         notes.append(f'{compiler_mode} compiler: {mode_reason}')
+        if compiler_mode != 'release' and any(step.name == 'record-cost' for step in steps):
+            steps = [step for step in steps if step.name != 'record-cost']
+            notes.append('not run: record-cost: its limits are for a release build of the compiler; --only record-cost makes one')
     return routes, steps, notes, compiler_mode
 
 
