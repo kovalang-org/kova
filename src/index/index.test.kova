@@ -1,0 +1,189 @@
+import std::crypto
+import std::testing
+
+fn numbers(all: []u8) List<u32> {
+    var out = List<u32>.new()
+    for i in 0..<(all.len() / 4) {
+        out->push(number_at(all, i))
+    }
+    return out
+}
+
+fn named_row(name: String, scope: u64, flags: u32) Declaration {
+    return Declaration{
+        name: word(name),
+        head: digest(name),
+        start: 0,
+        open: 1,
+        end: 1,
+        flags: flags,
+        key: key(scope, "", name),
+        ..
+    }
+}
+
+fn (d: mut Draft)->body(row: u32, uses: []u32, flags: u32) {
+    let from: usize = d.begin_body()
+    for u in uses {
+        d->use(from, u)
+    }
+    d->end_body(row, from, flags)
+}
+
+test "what is drafted is read back" {
+    let a: u64 = scope_of("app::a")
+    let b: u64 = scope_of("app::b")
+    var draft = Draft.new()
+    draft->file(1, b, 10, 2, IMPORTS_C)
+    draft->imports("here", "app::a")
+    draft->imports("std", "std")
+    var call: Declaration = named_row("call", b, Kind.Function.tag())
+    call.owners[0] = key(b, "", "T")
+    call.export_key = key(EXPORTED, "", "c_call")
+    draft->declarations([call])
+    draft->declarations([named_row("T", b, Kind.Struct.tag())])
+    draft->file(3, a, 20, 4, 0)
+    draft->file(5, a, 30, 6, 0)
+    var enum_row: Declaration = named_row("U", a, Kind.Enum.tag())
+    enum_row.members = List<Member>.from([
+        Member{ name: 1, text: 1 << 40 },
+        Member{ name: 2, text: 5 },
+    ])
+    draft->declarations([enum_row])
+    draft->declarations([named_row("other", b, Kind.Function.tag())])
+    draft->body(3, [(0 << HOW_BITS) | CALLED], SAID)
+    draft->body(
+        0,
+        [(3 << HOW_BITS) | TAKEN, (0 << HOW_BITS) | REACHED, (3 << HOW_BITS) | CALLED],
+        CALLS_C,
+    )
+    // The other half of a pair.
+    draft->body(0, [(3 << HOW_BITS) | REACHED], 0)
+    draft->type_(2, 7, 70, [1 << 1, 2 << 1, (1 << 1) | 1])
+    draft->type_(1, 9, 90, [])
+    draft->file_use(2, 2)
+    let x: Index = Index.of((own draft).parts([11, 12], 13, 14))
+
+    testing::expect(x.context() == [11, 12] && x.biggest() == 13 && x.program_flags() == 14)
+    testing::expect(x.files() == 3 && x.modules() == 2 && x.declarations() == 4 && x.types() == 2)
+    let empty: File = x.file(1)
+    testing::expect(empty.who == 3 && empty.size == 20 && empty.first == 2 && empty.end == 2)
+    testing::expect(x.file(0).flags == IMPORTS_C && empty.flags == 0)
+    testing::expect(x.file(2).module == 1 && x.file(2).end == 4)
+    testing::expect(x.file_imports(0) == [import_word("here", "app::a"), import_word("std", "std")])
+    testing::expect(x.file_imports(1).len() == 0 && x.file_imports(2).len() == 0)
+    testing::expect(numbers(x.module_imports(0)) == [1] && x.module_imports(1).len() == 0)
+    testing::expect(numbers(x.file_uses(2)) == [2] && x.file_uses(0).len() == 0)
+
+    testing::expect(x.declaration(0).owner == 1 && x.declaration(1).owner == NONE)
+    testing::expect(x.declaration(0).has(CALLS_C) && x.declaration(3).has(SAID))
+    testing::expect(
+        numbers(x.uses(0))
+        == [(0 << HOW_BITS) | REACHED, (3 << HOW_BITS) | CALLED | TAKEN | REACHED],
+    )
+    testing::expect(numbers(x.uses(3)) == [CALLED] && x.uses(1).len() == 0)
+    for name in ["call", "T", "other"] {
+        let found: Rows = x.named(key(b, "", name))
+        testing::expect(found.end == found.from + 1)
+        testing::expect(x.declaration(x.name_row(found.from)).name == word(name))
+    }
+    let exported: Rows = x.named(key(EXPORTED, "", "c_call"))
+    testing::expect(exported.end == exported.from + 1 && x.name_row(exported.from) == 0)
+    let none: Rows = x.named(key(a, "", "T"))
+    testing::expect(none.from == none.end)
+
+    let t: ?Type = x.type_of(1)
+    let u: ?Type = x.type_of(2)
+    testing::expect(t != null && u != null && x.type_of(0) == null)
+    if t != null && u != null {
+        testing::expect(t.nature == 9 && u.nature == 7)
+        testing::expect(t.interfaces == 90 && u.interfaces == 70)
+        testing::expect(members_in(x.members(t)) == 0 && members_in(x.members(u)) == 2)
+        testing::expect(member_at(x.members(u), 0).text == (1 << 40))
+        testing::expect(member_at(x.members(u), 1).name == 2)
+        testing::expect(numbers(x.methods(t)) == [0] && x.methods(u).len() == 0)
+        testing::expect(numbers(x.holds(u)) == [(1 << 1) | 1, 2 << 1] && x.holds(t).len() == 0)
+    }
+}
+
+struct Digests {
+    all: Map<u64, [32]u8> = Map<u64, [32]u8>.new(),
+}
+
+// Fails if another text has the digest of `text` already.
+fn (d: mut Digests)->add(text: String) {
+    let whole: [32]u8 = crypto::sha256(text)
+    let made: u64 = digest(text)
+    let known: ?[32]u8 = d.all.get(made)
+    testing::expect(known == null || known == whole)
+    d.all->put(made, whole)
+}
+
+test "each small edit of a text gives it another digest" {
+    let text = """
+        fn (d: Draft).modules_out(out: mut List<List<u8>>) {
+            for m in d.modules {
+                put_word(mut out[MODULES], m.path)
+                put_number(mut out[MODULES], u32(out[MODULE_IMPORTS].len() / 4))
+                put_number(mut out[MODULES], 0)
+                var rows = List<u32>.new()
+                for scope in m.imports {
+                    let row: ?u32 = d.by_path.get(scope)
+                    if row != null {
+                        rows->push(row)
+                    }
+                }
+                rows->sort()
+                for row in rows {
+                    put_number(mut out[MODULE_IMPORTS], row)
+                }
+            }
+            put_word(mut out[MODULES], 0)
+            put_number(mut out[MODULES], u32(out[MODULE_IMPORTS].len() / 4))
+            put_number(mut out[MODULES], 0)
+        }
+        """
+    var seen = Digests{ .. }
+    seen->add(text)
+    for at in 0..<text.len() {
+        let before: String = text[..<at]
+        let after: String = text[(at + 1)..]
+        seen->add("${before}${after}")
+        for other in [" ", "x", "y", "0", "1", "\n"] {
+            seen->add("${before}${other}${after}")
+            seen->add("${before}${other}${text[at..]}")
+        }
+        if text[at] == ' ' {
+            // It goes to each of the places around it.
+            for to in 1..=8 {
+                if to <= after.len() {
+                    seen->add("${before}${after[..<to]} ${after[to..]}")
+                }
+                if to <= at {
+                    seen->add("${text[..<(at - to)]} ${text[(at - to)..<at]}${after}")
+                }
+            }
+        }
+    }
+    var lines = List<String>.new()
+    for line in text.split("\n") {
+        lines->push(line.clone())
+    }
+    for i in 0..<lines.len() {
+        for k in (i + 1)..<lines.len() {
+            var swapped: List<String> = lines.clone()
+            swapped->swap(i, k)
+            seen->add(swapped.join("\n"))
+        }
+    }
+    testing::expect(seen.all.len() > text.len() * 5)
+}
+
+test "a digest of pieces says where they part" {
+    let text = "let a = 1\n// b\nlet c = 2\n"
+    var seen = Set<u64>.new()
+    for at in 0..=text.len() {
+        seen->add(digest_more(digest_more(0, text[..<at]), text[at..]))
+    }
+    testing::expect(seen.len() == text.len() + 1)
+}

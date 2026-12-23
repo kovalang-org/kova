@@ -1,0 +1,920 @@
+//! What a check leaves for later ones: where each declaration of a program is, digests of its text,
+//! what it is called, and what of others a body uses. A later check compares its files' texts with
+//! it, and follows names through it without reading the declarations that didn't change.
+//!
+//! One file of `reuse`, with one item a part. A part is an array of rows of little-endian numbers,
+//! read in place. A *row* is a declaration's number here: by file, in the order written. Where rows
+//! have runs in another part, a run ends where the next row's begins, so there is one row more. This
+//! knows nothing of the checker: `checker/index_rows.kova` says what is written.
+
+import std
+import kova_compiler::image
+import kova_compiler::reuse
+
+const PROGRAM: usize = 0
+const FILES: usize = 1
+const MODULES: usize = 2
+const MODULE_IMPORTS: usize = 3
+const DECLS: usize = 4
+const NAMES: usize = 5
+const TYPES: usize = 6
+const METHODS: usize = 7
+const HOLDS: usize = 8
+const USES: usize = 9
+const FILE_USES: usize = 10
+const MEMBERS: usize = 11
+const FILE_IMPORTS: usize = 12
+// What reading the C headers looked at, in a form that only its reader knows.
+const HEADERS: usize = 13
+
+const PARTS: usize = 14
+
+// The bytes of a row, by part.
+const WIDTHS: [14]usize = [32, 40, 16, 4, 56, 12, 24, 4, 4, 4, 4, 12, 8, 1]
+
+// No row.
+pub const NONE: u32 = u32.MAX
+
+// The scope of the names by which C knows what a program exports.
+pub const EXPORTED: u64 = 1
+
+pub enum Kind implements std::Equality {
+    Function,
+    Struct,
+    Enum,
+    Interface,
+    Alias,
+    Constant,
+    Test,
+}
+
+pub fn (k: Kind).tag() u32 {
+    match k {
+        Kind.Function => return 0
+        Kind.Struct => return 1
+        Kind.Enum => return 2
+        Kind.Interface => return 3
+        Kind.Alias => return 4
+        Kind.Constant => return 5
+        Kind.Test => return 6
+    }
+}
+
+// Of a declaration, above its kind's three bits.
+const KIND_BITS: u32 = 7
+
+pub const PUBLIC: u32 = 1 << 3
+
+pub const EXPORT: u32 = 1 << 4
+
+// Its first parameter is the receiver.
+pub const ON_VALUE: u32 = 1 << 5
+
+pub const OPERATOR: u32 = 1 << 6
+
+// Its body is read wherever it is named: it is generic, or takes an interface. Also of a type with
+// parameters.
+pub const STAYS: u32 = 1 << 7
+
+pub const MARKED_FOR_C: u32 = 1 << 8
+
+// Its body calls C, or may.
+pub const CALLS_C: u32 = 1 << 9
+
+// Its body got a message, whether or not it was shown.
+pub const SAID: u32 = 1 << 10
+
+pub const MAIN: u32 = 1 << 11
+
+// Of the program: a function in it is marked for C.
+pub const ANY_MARK: u32 = 1
+
+// Of a file: it imports `c`.
+pub const IMPORTS_C: u32 = 1
+
+// How a body uses a function, below the function's row.
+pub const CALLED: u32 = 1
+
+pub const TAKEN: u32 = 2
+
+pub const REACHED: u32 = 4
+
+pub const HOW_BITS: u32 = 3
+
+pub struct Declaration {
+    // Of the bare name; 0 for a test and an operator, which no word names.
+    pub name: u64 = 0,
+    // Digests of the text from `start` to `open`, and from there to `end`. Without a body `open` is
+    // `end`.
+    pub head: u64,
+    pub body: u64 = 0,
+    pub start: u32,
+    pub open: u32,
+    pub end: u32,
+    // The row of the type that it is a function of, or `NONE`.
+    pub owner: u32 = NONE,
+    pub flags: u32,
+    // What it is found by, and an operand's type or the type it is a function of, each a `key` or 0.
+    // Only for a draft: what is read back has none.
+    pub key: u64 = 0,
+    pub export_key: u64 = 0,
+    pub owners: [2]u64 = [0, 0],
+    // A type's, in the order written. Only for a draft too: see `Index.members`.
+    pub members: List<Member> = List<Member>.new(),
+}
+
+pub fn (d: Declaration).kind() u32 {
+    return d.flags & KIND_BITS
+}
+
+pub fn (d: Declaration).has(flag: u32) bool {
+    return (d.flags & flag) != 0
+}
+
+// One of the program's files.
+pub struct File {
+    // Of all that is said of it beside its text.
+    pub who: u64,
+    // Of its text outside its declarations.
+    pub rest: u64,
+    pub size: u32,
+    // The row of its module.
+    pub module: u32,
+    // Its declarations.
+    pub first: u32,
+    pub end: u32,
+    pub flags: u32,
+}
+
+// A field or a variant, or what is written of a type before its `{`.
+pub struct Member implements std::Equality {
+    // The lower half of its name's `word`, or 0.
+    pub name: u32,
+    // Of its text with its marks, its type and its default or fields.
+    pub text: u64,
+}
+
+pub struct Type {
+    pub row: u32,
+    pub nature: u32,
+    // Of the interfaces that it implements, or extends.
+    pub interfaces: u32,
+    // Its place, for `methods`, `holds` and `members`.
+    place: usize,
+}
+
+// Rows in a part, from one to before another.
+pub struct Rows {
+    pub from: usize,
+    pub end: usize,
+}
+
+// Of a text that is only ever compared with the one that stood at its place. Nothing is found by it.
+pub fn digest(text: String) u64 {
+    return image::wyhash(0, text)
+}
+
+// Of a text in pieces: `so_far` is of those before `piece`, or 0. Where one ends and the next begins
+// is part of what it says.
+pub fn digest_more(so_far: u64, piece: String) u64 {
+    return image::wyhash(so_far, piece)
+}
+
+// The scope of a module's names, by its path as an `import` writes it.
+pub fn scope_of(module: String) u64 {
+    return image::wyhash(0, module) | (1 << 63)
+}
+
+// What a declaration is found by. `owner` is the bare name of the type it is a function of, or
+// empty.
+pub fn key(scope: u64, owner: String, name: String) u64 {
+    return image::wyhash(image::wyhash(scope, owner), name)
+}
+
+// The hash of a word, as `Declaration.name` has it.
+pub fn word(name: String) u64 {
+    return image::wyhash(0, name)
+}
+
+// What a file's import says: a name in the file means another thing once it stands for another path.
+pub fn import_word(bind: String, path: String) u64 {
+    return image::wyhash(image::wyhash(0, bind), path)
+}
+
+fn put_word(out: mut List<u8>, v: u64) {
+    out->append(u64.to_little_endian(v))
+}
+
+fn put_number(out: mut List<u8>, v: u32) {
+    out->append(u32.to_little_endian(v))
+}
+
+fn word_in(all: []u8, at: usize) u64 {
+    return u64.from_little_endian(all[at..<(at + 8)])
+}
+
+pub fn number_at(all: []u8, i: usize) u32 {
+    return u32.from_little_endian(all[(i * 4)..<(i * 4 + 4)])
+}
+
+struct Named {
+    key: u64,
+    row: u32,
+}
+
+fn (a: Named).before(b: Named) bool {
+    return a.key < b.key || (a.key == b.key && a.row < b.row)
+}
+
+// A run in a list that grows: `NONE` begins it where there is none.
+// By the bits of their keys from `shift` on, which are less than `count`; those alike in these stay in
+// order.
+fn spread(all: []Named, count: usize, shift: u64) List<Named> {
+    var starts = List<u32>.filled(count + 1, 0)
+    for n in all {
+        starts[usize(n.key >> shift) + 1] += 1
+    }
+    for i in 0..<count {
+        starts[i + 1] += starts[i]
+    }
+    var out = List<Named>.filled(all.len(), Named{ key: 0, row: 0 })
+    for n in all {
+        let bucket = usize(n.key >> shift)
+        out[usize(starts[bucket])] = n
+        starts[bucket] += 1
+    }
+    return out
+}
+
+struct Span {
+    from: u32 = NONE,
+    end: u32 = NONE,
+}
+
+// A `Declaration` while the bodies are checked: less of it, as it is there for as long as they are.
+struct DraftRow {
+    name: u64,
+    head: u64,
+    body: u64,
+    start: u32,
+    open: u32,
+    end: u32,
+    flags: u32,
+}
+
+// The members of the type at `row`.
+struct MemberRun {
+    row: u32,
+    span: Span,
+}
+
+struct DraftType {
+    row: u32,
+    nature: u32,
+    interfaces: u32,
+    holds: Span,
+}
+
+fn (a: DraftType).before(b: DraftType) bool {
+    return a.row < b.row
+}
+
+struct DraftModule {
+    path: u64,
+    // The scopes that its files import.
+    imports: List<u64> = List<u64>.new(),
+}
+
+pub struct Draft {
+    files: List<File> = List<File>.new(),
+    modules: List<DraftModule> = List<DraftModule>.new(),
+    by_path: Map<u64, u32> = Map<u64, u32>.new(),
+    decls: List<DraftRow> = List<DraftRow>.new(),
+    // By the key of a type, each row that is a function of it, in order.
+    owned: List<Named> = List<Named>.new(),
+    members: List<Member> = List<Member>.new(),
+    member_runs: List<MemberRun> = List<MemberRun>.new(),
+    names: List<Named> = List<Named>.new(),
+    types: List<DraftType> = List<DraftType>.new(),
+    holds: List<u32> = List<u32>.new(),
+    // By row, its body's part of `uses`.
+    used: List<Span> = List<Span>.new(),
+    uses: List<u32> = List<u32>.new(),
+    // By row, where in `uses` the body at hand has it, if it does.
+    placed: List<u32> = List<u32>.new(),
+    // By file, the rows that it uses of its module, for the warnings about what nothing uses.
+    file_uses: List<List<u32>> = List<List<u32>>.new(),
+    // By file, its imports.
+    file_imports: List<List<u64>> = List<List<u64>>.new(),
+}
+
+pub fn Draft.new() Draft {
+    return Draft{ .. }
+}
+
+// Room for `n` declarations.
+pub fn (d: mut Draft)->reserve(n: usize) {
+    d.decls->reserve(n)
+    d.names->reserve(n)
+    d.used->reserve(n)
+    d.placed->reserve(n)
+}
+
+// The files come in the order of the check, each followed by its declarations as they are written.
+// `scope` is its module's.
+pub fn (d: mut Draft)->file(who: u64, scope: u64, size: u32, rest: u64, flags: u32) {
+    let known: ?u32 = d.by_path.get(scope)
+    let module: u32
+    if known != null {
+        module = known
+    } else {
+        module = u32(d.modules.len())
+        d.by_path->put(scope, module)
+        d.modules->push(DraftModule{ path: scope, .. })
+    }
+    let first = u32(d.decls.len())
+    d.files->push(
+        File{
+            who: who,
+            rest: rest,
+            size: size,
+            module: module,
+            first: first,
+            end: first,
+            flags: flags,
+        },
+    )
+    d.file_uses->push(List<u32>.new())
+    d.file_imports->push(List<u64>.new())
+}
+
+// The last file imports the module of `path`, which goes by `bind` in it.
+pub fn (d: mut Draft)->imports(bind: String, path: String) {
+    d.file_imports[d.files.len() - 1]->push(import_word(bind, path))
+    let scope: u64 = scope_of(path)
+    let module = usize(d.files[d.files.len() - 1].module)
+    if !d.modules[module].imports.contains(scope) {
+        d.modules[module].imports->push(scope)
+    }
+}
+
+// Those of the last file.
+pub fn (d: mut Draft)->declarations(rows: []Declaration) {
+    for row in rows {
+        let number = u32(d.decls.len())
+        if row.key != 0 {
+            d.names->push(Named{ key: row.key, row: number })
+        }
+        if row.export_key != 0 {
+            d.names->push(Named{ key: row.export_key, row: number })
+        }
+        if row.owners[0] != 0 {
+            d.owned->push(Named{ key: row.owners[0], row: number })
+        }
+        if row.owners[1] != 0 && row.owners[1] != row.owners[0] {
+            d.owned->push(Named{ key: row.owners[1], row: number })
+        }
+        if row.members.len() != 0 {
+            let from = u32(d.members.len())
+            for m in row.members {
+                d.members->push(m)
+            }
+            let span = Span{ from: from, end: u32(d.members.len()) }
+            d.member_runs->push(MemberRun{ row: number, span: span })
+        }
+        d.decls->push(
+            DraftRow{
+                name: row.name,
+                head: row.head,
+                body: row.body,
+                start: row.start,
+                open: row.open,
+                end: row.end,
+                flags: row.flags,
+            },
+        )
+        d.used->push(Span{ .. })
+        d.placed->push(0)
+    }
+    let last: usize = d.files.len() - 1
+    d.files[last].end = u32(d.decls.len())
+}
+
+// The declaration of `file` in whose text `at` is.
+pub fn (d: Draft).row_at(file: usize, at: u32) u32 {
+    let f: File = d.files[file]
+    var low = usize(f.first)
+    var high = usize(f.end)
+    for low < high {
+        let middle: usize = (low + high) / 2
+        if d.decls[middle].end <= at {
+            low = middle + 1
+        } else {
+            high = middle
+        }
+    }
+    if low < usize(f.end) && d.decls[low].start <= at {
+        return u32(low)
+    }
+    return NONE
+}
+
+// Adds what only the tables or the body say of a declaration.
+pub fn (d: mut Draft)->flag(row: u32, flags: u32) {
+    d.decls[usize(row)].flags |= flags
+}
+
+pub fn (d: Draft).count() usize {
+    return d.decls.len()
+}
+
+// What the body of `row` does comes next, by `use`, until `end_body`.
+pub fn (d: Draft).begin_body() usize {
+    return d.uses.len()
+}
+
+// The bodies come in any order. One that comes twice, as the two halves of a pair, did both.
+pub fn (d: mut Draft)->end_body(row: u32, from: usize, flags: u32) {
+    let at = usize(row)
+    d.decls[at].flags |= flags
+    let before: Span = d.used[at]
+    if before.from != NONE {
+        for i in before.from..<before.end {
+            let u: u32 = d.uses[usize(i)]
+            d->use(from, u)
+        }
+    }
+    if d.uses.len() > from + 1 {
+        d.uses[from..]->sort()
+    }
+    d.used[at] = Span{ from: u32(from), end: u32(d.uses.len()) }
+}
+
+// The body that began at `from` uses another's row, `u >> HOW_BITS`: in any order and as often as it
+// does. A body uses few functions, many of them more than once, so each is looked for where this one
+// put it before the few are sorted.
+pub fn (d: mut Draft)->use(from: usize, u: u32) {
+    let of = usize(u >> HOW_BITS)
+    let place = usize(d.placed[of])
+    if place >= from && place < d.uses.len() && usize(d.uses[place] >> HOW_BITS) == of {
+        d.uses[place] |= u
+        return
+    }
+    d.placed[of] = u32(d.uses.len())
+    d.uses->push(u)
+}
+
+// What the type at `row` is by itself, and what it holds: each once, twice its row, and one more if
+// it is held in place.
+pub fn (d: mut Draft)->type_(row: u32, nature: u32, interfaces: u32, holds: []u32) {
+    let from = u32(d.holds.len())
+    var all = List<u32>.from(holds)
+    all->sort()
+    for h in all {
+        let last: usize = d.holds.len()
+        if last > usize(from) && (d.holds[last - 1] >> 1) == (h >> 1) {
+            d.holds[last - 1] |= h
+        } else {
+            d.holds->push(h)
+        }
+    }
+    d.types->push(
+        DraftType{
+            row: row,
+            nature: nature,
+            interfaces: interfaces,
+            holds: Span{ from: from, end: u32(d.holds.len()) },
+        },
+    )
+}
+
+pub fn (d: mut Draft)->file_use(file: usize, row: u32) {
+    d.file_uses[file]->push(row)
+}
+
+fn (d: Draft).row_of(sought: u64) u32 {
+    var low: usize = 0
+    var high: usize = d.names.len()
+    for low < high {
+        let middle: usize = (low + high) / 2
+        if d.names[middle].key < sought {
+            low = middle + 1
+        } else {
+            high = middle
+        }
+    }
+    if low < d.names.len() && d.names[low].key == sought {
+        return d.names[low].row
+    }
+    return NONE
+}
+
+// The parts, in order. `context` is of all that every body rests on and no declaration says, and
+// `biggest` the size class of the largest type that the check made.
+pub fn (d: own Draft).parts(context: [2]u64, biggest: u32, flags: u32) List<List<u8>> {
+    var draft: Draft = own d
+    draft.placed = List<u32>.new()
+    var out = List<List<u8>>.new()
+    for _ in 0..<PARTS {
+        out->push(List<u8>.new())
+    }
+    put_word(mut out[PROGRAM], context[0])
+    put_word(mut out[PROGRAM], context[1])
+    put_number(mut out[PROGRAM], biggest)
+    put_number(mut out[PROGRAM], flags)
+    put_word(mut out[PROGRAM], 0)
+    draft.files_out(mut out)
+    draft.modules_out(mut out)
+    // The keys are hashes, so they are nearly in order once their upper bits are.
+    var bits: usize = 1
+    for (1 << bits) < draft.names.len() {
+        bits += 1
+    }
+    draft.names = spread(draft.names, 1 << bits, 64 - u64(bits))
+    for i in 1..<draft.names.len() {
+        var at: usize = i
+        for at > 0 && draft.names[at].before(draft.names[at - 1]) {
+            draft.names->swap(at, at - 1)
+            at -= 1
+        }
+    }
+    out[NAMES]->reserve(draft.names.len() * WIDTHS[NAMES])
+    for n in draft.names {
+        put_word(mut out[NAMES], n.key)
+        put_number(mut out[NAMES], n.row)
+    }
+    // By owner, its functions: pairs in the order of the functions.
+    var methods = List<Named>.new()
+    var owned: usize = 0
+    out[DECLS]->reserve((draft.decls.len() + 1) * WIDTHS[DECLS])
+    out[USES]->reserve(draft.uses.len() * 4)
+    for i, row in draft.decls {
+        var owner: u32 = NONE
+        for owned < draft.owned.len() && usize(draft.owned[owned].row) == i {
+            let found: u32 = draft.row_of(draft.owned[owned].key)
+            owned += 1
+            if found == NONE {
+                continue
+            }
+            if owner == NONE {
+                owner = found
+            }
+            methods->push(Named{ key: u64(found), row: u32(i) })
+        }
+        put_word(mut out[DECLS], row.name)
+        put_word(mut out[DECLS], row.head)
+        put_word(mut out[DECLS], row.body)
+        put_number(mut out[DECLS], row.start)
+        put_number(mut out[DECLS], row.open)
+        put_number(mut out[DECLS], row.end)
+        put_number(mut out[DECLS], owner)
+        put_number(mut out[DECLS], row.flags)
+        put_number(mut out[DECLS], u32(out[USES].len() / 4))
+        put_word(mut out[DECLS], 0)
+        let span: Span = draft.used[i]
+        if span.from != NONE {
+            for u in draft.uses[usize(span.from)..<usize(span.end)] {
+                put_number(mut out[USES], u)
+            }
+        }
+    }
+    for _ in 0..<(WIDTHS[DECLS] - 12) {
+        out[DECLS]->push(0)
+    }
+    put_number(mut out[DECLS], u32(out[USES].len() / 4))
+    put_word(mut out[DECLS], 0)
+    draft->types_out(spread(methods, draft.decls.len(), 0), mut out)
+    return out
+}
+
+fn (d: Draft).files_out(out: mut List<List<u8>>) {
+    for i, f in d.files {
+        put_word(mut out[FILES], f.who)
+        put_word(mut out[FILES], f.rest)
+        put_number(mut out[FILES], f.size)
+        put_number(mut out[FILES], f.module)
+        put_number(mut out[FILES], f.first)
+        put_number(mut out[FILES], u32(out[FILE_USES].len() / 4))
+        put_number(mut out[FILES], f.flags)
+        put_number(mut out[FILES], u32(out[FILE_IMPORTS].len() / WIDTHS[FILE_IMPORTS]))
+        for w in d.file_imports[i] {
+            put_word(mut out[FILE_IMPORTS], w)
+        }
+        var used: List<u32> = d.file_uses[i].clone()
+        used->sort()
+        for u in used {
+            put_number(mut out[FILE_USES], u)
+        }
+    }
+    for _ in 0..<24 {
+        out[FILES]->push(0)
+    }
+    put_number(mut out[FILES], u32(d.decls.len()))
+    put_number(mut out[FILES], u32(out[FILE_USES].len() / 4))
+    put_number(mut out[FILES], 0)
+    put_number(mut out[FILES], u32(out[FILE_IMPORTS].len() / WIDTHS[FILE_IMPORTS]))
+}
+
+fn (d: Draft).modules_out(out: mut List<List<u8>>) {
+    for m in d.modules {
+        put_word(mut out[MODULES], m.path)
+        put_number(mut out[MODULES], u32(out[MODULE_IMPORTS].len() / 4))
+        put_number(mut out[MODULES], 0)
+        var rows = List<u32>.new()
+        for scope in m.imports {
+            let row: ?u32 = d.by_path.get(scope)
+            if row != null {
+                rows->push(row)
+            }
+        }
+        rows->sort()
+        for row in rows {
+            put_number(mut out[MODULE_IMPORTS], row)
+        }
+    }
+    put_word(mut out[MODULES], 0)
+    put_number(mut out[MODULES], u32(out[MODULE_IMPORTS].len() / 4))
+    put_number(mut out[MODULES], 0)
+}
+
+fn (d: mut Draft)->types_out(methods: []Named, out: mut List<List<u8>>) {
+    d.types->sort_by(DraftType.before)
+    var at: usize = 0
+    var run: usize = 0
+    for t in d.types {
+        // Those of what is no type any more, after an error alone.
+        for at < methods.len() && methods[at].key < u64(t.row) {
+            at += 1
+        }
+        put_number(mut out[TYPES], t.row)
+        put_number(mut out[TYPES], t.nature)
+        put_number(mut out[TYPES], t.interfaces)
+        type_runs_out(mut out)
+        for run < d.member_runs.len() && d.member_runs[run].row < t.row {
+            run += 1
+        }
+        if run < d.member_runs.len() && d.member_runs[run].row == t.row {
+            let span: Span = d.member_runs[run].span
+            for m in d.members[usize(span.from)..<usize(span.end)] {
+                put_number(mut out[MEMBERS], m.name)
+                put_word(mut out[MEMBERS], m.text)
+            }
+        }
+        for at < methods.len() && methods[at].key == u64(t.row) {
+            put_number(mut out[METHODS], methods[at].row)
+            at += 1
+        }
+        for h in d.holds[usize(t.holds.from)..<usize(t.holds.end)] {
+            put_number(mut out[HOLDS], h)
+        }
+    }
+    put_number(mut out[TYPES], NONE)
+    put_number(mut out[TYPES], 0)
+    put_number(mut out[TYPES], 0)
+    type_runs_out(mut out)
+}
+
+// Where the runs of the next type begin.
+fn type_runs_out(out: mut List<List<u8>>) {
+    for part in [METHODS, HOLDS, MEMBERS] {
+        put_number(mut out[TYPES], u32(out[part].len() / WIDTHS[part]))
+    }
+}
+
+// `headers` is what `Index.headers` gives back.
+pub fn write_parts(parts: []List<u8>, headers: []u8, filler: mut reuse::Filler, io: std::Io) {
+    for i, part in parts {
+        if i == HEADERS {
+            filler->add(i, headers, io)
+        } else {
+            filler->add(i, part, io)
+        }
+    }
+}
+
+enum Bytes {
+    Stored {
+        file: reuse::File,
+    },
+    Held {
+        parts: List<List<u8>>,
+    },
+}
+
+pub struct Index {
+    bytes: Bytes,
+}
+
+// Null for a damaged file. Every checksum is checked here, once.
+pub fn Index.open(file: own reuse::File) ?Index {
+    for part in 0..<PARTS {
+        let item: ?[]u8 = file.item(part, 0)
+        if item == null || !fits(part, item.len()) {
+            return null
+        }
+    }
+    return Index{ bytes: Bytes.Stored{ file: own file } }
+}
+
+// One that was never written.
+pub fn Index.of(parts: own List<List<u8>>) Index {
+    return Index{ bytes: Bytes.Held{ parts: own parts } }
+}
+
+fn fits(part: usize, size: usize) bool {
+    let least: usize
+    match part {
+        PROGRAM, FILES, MODULES, DECLS, TYPES => least = WIDTHS[part]
+        _ => least = 0
+    }
+    return size % WIDTHS[part] == 0 && size >= least
+}
+
+fn (x: Index).part(i: usize) []u8 in x {
+    match x.bytes {
+        Bytes.Stored => return x.bytes.file.checked_item(i, 0)
+        Bytes.Held => return x.bytes.parts[i]
+    }
+}
+
+pub fn (x: Index).context() [2]u64 {
+    let all: []u8 = x.part(PROGRAM)
+    return [word_in(all, 0), word_in(all, 8)]
+}
+
+pub fn (x: Index).headers() []u8 in x {
+    return x.part(HEADERS)
+}
+
+pub fn (x: Index).biggest() u32 {
+    return number_at(x.part(PROGRAM), 4)
+}
+
+pub fn (x: Index).program_flags() u32 {
+    return number_at(x.part(PROGRAM), 5)
+}
+
+pub fn (x: Index).files() usize {
+    return x.part(FILES).len() / WIDTHS[FILES] - 1
+}
+
+pub fn (x: Index).file(i: usize) File {
+    let all: []u8 = x.part(FILES)[(i * WIDTHS[FILES])..]
+    return File{
+        who: word_in(all, 0),
+        rest: word_in(all, 8),
+        size: number_at(all, 4),
+        module: number_at(all, 5),
+        first: number_at(all, 6),
+        end: number_at(all, 16),
+        flags: number_at(all, 8),
+    }
+}
+
+// Rows of the private types and constants of its module that file `i` uses.
+pub fn (x: Index).file_uses(i: usize) []u8 in x {
+    let all: []u8 = x.part(FILES)[(i * WIDTHS[FILES])..]
+    return x.run(FILE_USES, number_at(all, 7), number_at(all, 17))
+}
+
+// The `import_word` of each import of file `i`, in the order written.
+pub fn (x: Index).file_imports(i: usize) List<u64> {
+    let all: []u8 = x.part(FILES)[(i * WIDTHS[FILES])..]
+    let run: []u8 = x.run(FILE_IMPORTS, number_at(all, 9), number_at(all, 19))
+    var out = List<u64>.new()
+    for k in 0..<(run.len() / WIDTHS[FILE_IMPORTS]) {
+        out->push(word_in(run, k * WIDTHS[FILE_IMPORTS]))
+    }
+    return out
+}
+
+pub fn (x: Index).modules() usize {
+    return x.part(MODULES).len() / WIDTHS[MODULES] - 1
+}
+
+pub fn (x: Index).module_scope(i: usize) u64 {
+    return word_in(x.part(MODULES), i * WIDTHS[MODULES])
+}
+
+// The rows of the modules that module `i` imports.
+pub fn (x: Index).module_imports(i: usize) []u8 in x {
+    let all: []u8 = x.part(MODULES)[(i * WIDTHS[MODULES])..]
+    return x.run(MODULE_IMPORTS, number_at(all, 2), number_at(all, 6))
+}
+
+pub fn (x: Index).declarations() usize {
+    return x.part(DECLS).len() / WIDTHS[DECLS] - 1
+}
+
+pub fn (x: Index).declaration(row: u32) Declaration {
+    let all: []u8 = x.part(DECLS)[(usize(row) * WIDTHS[DECLS])..]
+    return Declaration{
+        name: word_in(all, 0),
+        head: word_in(all, 8),
+        body: word_in(all, 16),
+        start: number_at(all, 6),
+        open: number_at(all, 7),
+        end: number_at(all, 8),
+        owner: number_at(all, 9),
+        flags: number_at(all, 10),
+        ..
+    }
+}
+
+// What a body uses: numbers for `number_at`, each a row and in its low `HOW_BITS` how it is used.
+pub fn (x: Index).uses(row: u32) []u8 in x {
+    let all: []u8 = x.part(DECLS)[(usize(row) * WIDTHS[DECLS])..]
+    return x.run(USES, number_at(all, 11), number_at(all, 25))
+}
+
+fn (x: Index).run(part: usize, from: u32, end: u32) []u8 in x {
+    return x.part(part)[(usize(from) * WIDTHS[part])..<(usize(end) * WIDTHS[part])]
+}
+
+// The places of the key `sought` among the names, for `name_row`.
+pub fn (x: Index).named(sought: u64) Rows {
+    let all: []u8 = x.part(NAMES)
+    let width: usize = WIDTHS[NAMES]
+    var low: usize = 0
+    var high: usize = all.len() / width
+    for low < high {
+        let middle: usize = (low + high) / 2
+        if word_in(all, middle * width) < sought {
+            low = middle + 1
+        } else {
+            high = middle
+        }
+    }
+    var end: usize = low
+    for end * width < all.len() && word_in(all, end * width) == sought {
+        end += 1
+    }
+    return Rows{ from: low, end: end }
+}
+
+pub fn (x: Index).name_row(place: usize) u32 {
+    return number_at(x.part(NAMES)[(place * WIDTHS[NAMES] + 8)..], 0)
+}
+
+pub fn (x: Index).types() usize {
+    return x.part(TYPES).len() / WIDTHS[TYPES] - 1
+}
+
+pub fn (x: Index).type_at(place: usize) Type {
+    let all: []u8 = x.part(TYPES)[(place * WIDTHS[TYPES])..]
+    return Type{
+        row: number_at(all, 0),
+        nature: number_at(all, 1),
+        interfaces: number_at(all, 2),
+        place: place,
+    }
+}
+
+// Null where the row declares no type.
+pub fn (x: Index).type_of(row: u32) ?Type {
+    let all: []u8 = x.part(TYPES)
+    let width: usize = WIDTHS[TYPES] / 4
+    var low: usize = 0
+    var high: usize = x.types()
+    for low < high {
+        let middle: usize = (low + high) / 2
+        if number_at(all, middle * width) < row {
+            low = middle + 1
+        } else {
+            high = middle
+        }
+    }
+    if low == x.types() || number_at(all, low * width) != row {
+        return null
+    }
+    return x.type_at(low)
+}
+
+// The rows of its functions and of the operators on it.
+pub fn (x: Index).methods(t: Type) []u8 in x {
+    return x.type_run(t, METHODS, 3)
+}
+
+// What it holds: twice the row of each type, and one more if that is held in place.
+pub fn (x: Index).holds(t: Type) []u8 in x {
+    return x.type_run(t, HOLDS, 4)
+}
+
+// What is written of it before its `{`, then its fields or variants, for `member_at`.
+pub fn (x: Index).members(t: Type) []u8 in x {
+    return x.type_run(t, MEMBERS, 5)
+}
+
+pub fn members_in(all: []u8) usize {
+    return all.len() / WIDTHS[MEMBERS]
+}
+
+pub fn member_at(all: []u8, i: usize) Member {
+    let at: usize = i * WIDTHS[MEMBERS]
+    return Member{ name: number_at(all[at..], 0), text: word_in(all, at + 4) }
+}
+
+fn (x: Index).type_run(t: Type, part: usize, column: usize) []u8 in x {
+    let all: []u8 = x.part(TYPES)[(t.place * WIDTHS[TYPES])..]
+    return x.run(part, number_at(all, column), number_at(all, column + WIDTHS[TYPES] / 4))
+}
