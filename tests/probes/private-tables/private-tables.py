@@ -18,6 +18,8 @@ READS = [
     ('held', 'fn read_held(c: Rules, i: u32) tables::HeldState {\n    return c.input.types.row(i).parts.held\n}'),
     ('thread', 'fn read_thread(c: Rules, i: u32) tables::ThreadState {\n    return c.input.types.row(i).parts.thread\n}'),
     ('records', 'fn read_records(b: BodyInput) usize {\n    return b.types.records.len()\n}'),
+    ('homes', 'fn read_homes(c: Rules) usize {\n    return c.input.types.homes.len()\n}'),
+    ('units', 'fn read_units(b: BodyInput) usize {\n    return b.files.units.len()\n}'),
     ('live', 'fn read_library(p: tables::Prefix) usize {\n    return p.live.len()\n}'),
 ]
 

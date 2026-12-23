@@ -274,14 +274,11 @@ fn (b: mut BodyInput)->theirs(src: diag::Source, by: String) bool!tables::RowErr
             return tables::RowError.Malformed
         }
         let info: tables::TypeRow = b.types.row(i)
-        if info.iface != null && info.spelled_in(src, b.units) == by {
+        if info.iface != null && info.spelled_in(src, b.types) == by {
             if info.src.in_std() {
                 return true
             }
-            match info.src {
-                tables::SourceRef.File => return b.units[usize(info.src.index)].src.in_dependency()
-                _ => panic("expected a package interface")
-            }
+            return !b.types.editable(info.src)
         }
     }
     return true
@@ -299,7 +296,7 @@ fn (b: BodyInput).failing_result(src: diag::Source, scope: RepairScope) ?String 
     if r.base().is_union() {
         return null
     }
-    return "${b.table_type_name(r, src, b.units)}!std::IoError"
+    return "${b.table_type_name(r, src)}!std::IoError"
 }
 
 // The caller has already checked that the body reports each missing
@@ -585,13 +582,13 @@ fn (b: BodyInput).main_with(src: diag::Source, scope: RepairScope, ret: ?String)
     }
     var out = "fn main("
     for p in sig.types.params {
-        out->append("${p.name}: ${b.table_type_name(p.type, src, b.units)}, ")
+        out->append("${p.name}: ${b.table_type_name(p.type, src)}, ")
     }
     out->append("io: std::Io)")
     if ret != null {
         out->append(" ${ret}")
     } else if sig.types.ret != null {
-        out->append(" ${b.table_type_name(sig.types.ret, src, b.units)}")
+        out->append(" ${b.table_type_name(sig.types.ret, src)}")
     }
     return out
 }
@@ -645,7 +642,7 @@ fn (b: mut BodyInput)->header_passes_io_error(scope: RepairScope) bool!tables::R
 
 fn (b: BodyInput).current_source() diag::Source in b {
     match b.source_ref {
-        tables::SourceRef.File => return b.units[usize(b.source_ref.index)].src
+        tables::SourceRef.File => return b.files.source(usize(b.source_ref.index))
         _ => panic("a checked body is in a package file")
     }
 }
@@ -657,20 +654,20 @@ fn (b: BodyInput).caller_name(local: usize) String {
     let short: String = row.callee.short
     let owner: ?u32 = row.callee.owner
     if row.callee.kind != tables::SignatureKind.Declared && owner != null {
-        return "${b.types.row(owner).spelled_in(src, b.units)}.${short}"
+        return "${b.types.row(owner).spelled_in(src, b.types)}.${short}"
     }
     let file: tables::SourceRef = row.callee.access.src
     match file {
         tables::SourceRef.File => {
-            let decl: diag::Source = b.units[usize(file.index)].src
+            let decl: diag::Source = b.files.source(usize(file.index))
             let op: ?ast::Operator = row.operator
             if op != null {
                 let params: []tables::ParamType = row.callee.types.params
-                let left: String = b.table_type_name(params[0].type, decl, b.units)
+                let left: String = b.table_type_name(params[0].type, decl)
                 if params.len() == 1 {
                     return "-${left}"
                 }
-                let right: String = b.table_type_name(params[1].type, decl, b.units)
+                let right: String = b.table_type_name(params[1].type, decl)
                 return "${left} ${op.symbol()} ${right}"
             }
             let receiver: ?String = row.owner_text
@@ -998,7 +995,7 @@ fn (b: mut BodyInput)->chain_cant(
     } else {
         needs = "pass a `std::IoError` up"
     }
-    let d: ast::Decl = b.units[call.file].file.decls[call.decl]
+    let d: ast::Decl = b.files.declaration(call.file, call.decl)
     match d {
         ast::Decl.Test => {
             let x: ast::Test = d.value
@@ -1006,7 +1003,7 @@ fn (b: mut BodyInput)->chain_cant(
                 up->chain_block("the test \"${x.name}\" can't ${needs}")
                 return
             }
-            let param: String = x.params[0].name.text(b.units[call.file].src)
+            let param: String = x.params[0].name.text(b.files.source(call.file))
             let derived: String
             if up.cap == tables::RulesCapability.Cpu {
                 derived = " and `let cpu = io.cpu()`"
@@ -1023,7 +1020,7 @@ fn (b: mut BodyInput)->chain_cant(
                 return
             }
             let s: tables::SignatureRow = b.sigs[local]
-            let caller: ast::Decl = b.units[call.file].file.decls[call.decl]
+            let caller: ast::Decl = b.files.declaration(call.file, call.decl)
             let f: ast::Fn
             match caller {
                 ast::Decl.Func => f = caller.value
@@ -1035,7 +1032,7 @@ fn (b: mut BodyInput)->chain_cant(
             } else if s.fixed_by != null {
                 why = ": `${s.fixed_by}` gives it its signature"
             } else if what == RepairNeed.Fails && f.ret != null {
-                why = ": it returns `${f.ret.text(b.units[call.file].src)}`"
+                why = ": it returns `${f.ret.text(b.files.source(call.file))}`"
             } else if (
                 what == RepairNeed.Cap
                 && up.cap == tables::RulesCapability.Io
@@ -1072,7 +1069,7 @@ fn (b: mut BodyInput)->chain_capability_of(
 }
 
 fn (b: BodyInput).chain_sig_of(call: CallerCall) ?usize {
-    let d: ast::Decl = b.units[call.file].file.decls[call.decl]
+    let d: ast::Decl = b.files.declaration(call.file, call.decl)
     let start: u32
     match d {
         ast::Decl.Func => start = d.value.name.start
@@ -1090,7 +1087,7 @@ fn (b: BodyInput).chain_sig_of(call: CallerCall) ?usize {
 fn (b: BodyInput).chain_turn_of(up: mut RepairChain, call: CallerCall) ?usize {
     let local: ?usize
     let key: u64
-    let d: ast::Decl = b.units[call.file].file.decls[call.decl]
+    let d: ast::Decl = b.files.declaration(call.file, call.decl)
     match d {
         ast::Decl.Func => {
             local = b.chain_sig_of(call)
@@ -1111,7 +1108,7 @@ fn (b: BodyInput).chain_turn_of(up: mut RepairChain, call: CallerCall) ?usize {
     }
     let at: usize = up.turns.len()
     var t = RepairTurn{ file: call.file, sig: local, .. }
-    let unit: tables::Unit = b.units[call.file]
+    let unit: tables::Unit = b.files.unit(call.file)
     let caller: ast::Decl = unit.file.decls[call.decl]
     match caller {
         ast::Decl.Func => t.decl = ast::FnHeader.of(caller.value, unit.src)
@@ -1130,13 +1127,13 @@ fn (b: mut BodyInput)->chain_holds(up: mut RepairChain, call: CallerCall) ?Strin
     }
 
     if up.turns[j].arg != null {
-        if b.units[call.file].file.arena.expr(call.e).start >= up.turns[j].from {
+        if b.files.syntax(call.file).expr(call.e).start >= up.turns[j].from {
             return up.turns[j].arg.clone()
         }
         return null
     }
     let cap: tables::RulesCapability = up.cap
-    let d: ast::Decl = b.units[call.file].file.decls[call.decl]
+    let d: ast::Decl = b.files.declaration(call.file, call.decl)
     match d {
         ast::Decl.Func => {
             let idx: ?usize = up.turns[j].sig
@@ -1169,7 +1166,7 @@ fn (b: mut BodyInput)->chain_holds(up: mut RepairChain, call: CallerCall) ?Strin
                     tables::RulesCapability.Capability => return null
                 }
             }
-            let unit: tables::Unit = b.units[call.file]
+            let unit: tables::Unit = b.files.unit(call.file)
             let s: tables::SignatureRow = b.sigs[idx]
             let caller: ast::Decl = unit.file.decls[call.decl]
             let f: ast::Fn
@@ -1205,7 +1202,7 @@ fn (b: mut BodyInput)->chain_holds(up: mut RepairChain, call: CallerCall) ?Strin
             return up.turns[j].arg.clone()
         }
         ast::Decl.Test => {
-            let unit: tables::Unit = b.units[call.file]
+            let unit: tables::Unit = b.files.unit(call.file)
             let x: ast::Test = d.value
             if x.params.len() == 0 {
                 if !b.chain_imports_std(mut up, call.file) {
@@ -1262,7 +1259,7 @@ fn (b: BodyInput).chain_derive(
     body: ast::Stmts,
     line: String,
 ) ?String {
-    let unit: tables::Unit = b.units[call.file]
+    let unit: tables::Unit = b.files.unit(call.file)
     let bound: ?u32 = unit.chain_let_of(body, up.cap.word())
     if bound != null {
         up.turns[j].arg = up.cap.word()
@@ -1301,7 +1298,7 @@ fn (b: mut BodyInput)->chain_passes_up(
         up.turns[j].passes = r.is_union() && try b->is_io_error(r.union_error())
         return up.turns[j].passes
     }
-    let unit: tables::Unit = b.units[call.file]
+    let unit: tables::Unit = b.files.unit(call.file)
     let d: ast::Decl = unit.file.decls[call.decl]
     let f: ast::Fn
     match d {
@@ -1369,7 +1366,7 @@ fn (b: BodyInput).chain_piece(p: own diag::Piece, file: usize) diag::Piece {
     if b.source_ref == tables::SourceRef.File{ index: u32(file) } {
         q.file = null
     } else {
-        q.file = b.units[file].src.name.clone()
+        q.file = b.files.source(file).name.clone()
     }
     return q
 }
@@ -1378,10 +1375,10 @@ fn (b: BodyInput).chain_imports_std(up: mut RepairChain, file: usize) bool {
     if b.source_ref == tables::SourceRef.File{ index: u32(file) } {
         return true
     }
-    if file >= b.units.len() {
+    if file >= b.files.len() {
         return false
     }
-    let u: ?tables::Unit = b.package_file(b.units[file].src.name)
+    let u: ?tables::Unit = b.package_file(b.files.source(file).name)
     if u == null {
         return false
     }
@@ -1433,7 +1430,7 @@ fn (b: BodyInput).chain_passed(up: mut RepairChain) PassedCapability {
             } else {
                 name = null
             }
-            let unit: tables::Unit = b.units[call.file]
+            let unit: tables::Unit = b.files.unit(call.file)
             let text: String = unit.src.text
             let arena: ast::Arena = unit.file.arena
             let e: ast::Expr = arena.expr(call.e)
@@ -1503,7 +1500,7 @@ fn (b: BodyInput).chain_passed(up: mut RepairChain) PassedCapability {
                     panic("missing caller header")
                 }
                 var h: ast::FnHeader = t.decl.clone()
-                var src: diag::Source = b.units[t.file].src.clone()
+                var src: diag::Source = b.files.source(t.file).clone()
                 if t.param {
                     let cap: tables::RulesCapability
                     if s.is_main {
@@ -1534,7 +1531,7 @@ fn (b: BodyInput).chain_passed(up: mut RepairChain) PassedCapability {
             if t.test_decl == null {
                 panic("missing calling test")
             }
-            let d: ast::Decl = b.units[t.file].file.decls[t.test_decl]
+            let d: ast::Decl = b.files.declaration(t.file, t.test_decl)
             match d {
                 ast::Decl.Test => {
                     if t.param {
