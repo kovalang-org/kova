@@ -62,6 +62,9 @@ test "huge" {
 }
 """}
 
+# A body whose closing brace is missing ends past the end of its file.
+UNCLOSED = MANIFEST | {'src/a.test.kova': 'test "unclosed" {\n    let x: i64 = 1\n    if x == 1 {\n    }'}
+
 
 def reports(kova, folder, programs, permits=None):
     """What a check says of each program: its exit code, and the report's lines."""
@@ -107,7 +110,7 @@ def main(kova):
         lost = sum(int(m[1]) + int(m[2]) for line in first[1]
                    if (m := re.match(r'(\d+) left out, and (\d+) that need them', line)))
         assert lost <= LEFT_OUT * units, first
-        for name, code, files in (('lacking', 0, LACKING), ('huge', 1, HUGE)):
+        for name, code, files in (('lacking', 0, LACKING), ('huge', 1, HUGE), ('unclosed', 1, UNCLOSED)):
             twice = reports(kova, top / name, [reuse.Program(name, files, [])] * 2)
             assert [report[0] for report in twice] == [code] * 2, (name, twice)
             assert not [line for line in twice[1][1] if line.endswith(' stale')], (name, 'was recorded', twice)
