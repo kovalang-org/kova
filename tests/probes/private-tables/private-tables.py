@@ -69,7 +69,7 @@ def main():
     if not re.search(r'direct_reads\.kova:\S+ (?:error|warning)\[argument-count\]', said):
         missing.append('a write without the right to declare')
     makers = {str(f.relative_to(ROOT)) for f in (ROOT / 'src').rglob('*.kova')
-              if not f.name.endswith('.test.kova') and 'cells::Declarations.new()' in f.read_text()}
+              if not f.name.endswith('.test.kova') and 'cells::Declarations.new' in f.read_text()}
     missing += sorted(makers - DECLARE)
     if run.returncode == 0 or missing:
         print(said[-4000:])

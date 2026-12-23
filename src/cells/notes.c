@@ -25,6 +25,7 @@ bool kova_notes_wanted(void) {
 }
 
 void kova_notes_record(bool on) {
+    if (on && wanted == 0) stop("recording begins after a table was made that notes nothing");
     if (on) wanted = 1;
     notes.on = on;
     notes.closed = notes.reading = notes.lost = false;
@@ -33,13 +34,16 @@ void kova_notes_record(bool on) {
 }
 
 void kova_notes_close(bool closed) {
-    if (closed && getenv("KOVA_INTERNAL_RECORD_READS")) kova_notes_record(true);
+    if (closed && kova_notes_wanted()) kova_notes_record(true);
     notes.closed = closed;
 }
 
 void kova_notes_begin(void) {
-    if (!notes.on) return;
+    // A thread that read no declarations hasn't begun to record.
+    if (!kova_notes_wanted()) return;
+    notes.on = true;
     if (notes.reading) stop("a reader begins inside another");
+    if (notes.answers != 0) stop("a reader begins inside an answer");
     notes.reading = true;
     notes.lost = false;
     notes.count = 0;
