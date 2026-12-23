@@ -98,74 +98,22 @@ fn Constants.of(file: ast::File, src: diag::Source, _: mut BodyInput) Constants 
     return out
 }
 
-// A recorded declaration supplies type rows but not the spelling overlay
-// that inferred locals read at a parameter or return site.
-fn (input: mut BodyInput)->replay_alias(src: diag::Source, written: ast::Name, at: u32) {
-    let text: String = written.text(src)
-    let alias: ?u32!BodyError = input.written_alias(src, text)
-    if alias.error != null {
-        panic("invalid recorded type name")
-    }
-    if alias != null {
-        input.types->put_declaration_spelling(
-            RulesTypeSite{ src: input.source_ref, start: at },
-            RulesAliasSpelling{ text: text.clone(), declaration: alias, .. },
-        )
-    }
-}
-
-// Work out every constant of `file`, in declaration order, reporting each
-// error of their values. The constants stay with the workspace for the
-// file's bodies; `input` is what the file's bodies read, of which a
-// constant reads the type table and the functions' names. Returns each
+// Works out every constant of `file`, whose tree `input.units` holds, in
+// declaration order, reporting each error of their values. Returns each
 // constant outside the slice, with why.
-pub fn (w: mut BodyWorkspace)->check_constants(
-    out: mut checked::Bodies,
-    src: diag::Source,
-    file: ast::File,
-    input: mut BodyInput,
-    diags: mut diag::DiagnosticList,
-) List<String> {
-    if input.alias_targets.len() != 0 {
-        for d in file.decls {
-            match d {
-                ast::Decl.Func => {
-                    for p in d.value.params {
-                        input->replay_alias(src, p.type_name, p.name.start)
-                    }
-                    if d.value.ret != null {
-                        input->replay_alias(src, d.value.ret, d.value.ret.start)
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-    var rules: Rules = w.borrow_rules(mut out, mut input, mut diags)
-    let indexed: !RowError = rules->index_methods()
-    rules->exchange_job(mut input, mut out, mut diags)
-    if indexed.error != null {
-        panic("invalid recorded method table")
-    }
-    w.constants = Constants.of(file, src, mut input)
-    return w->check_prepared_constants(mut out, src, file, mut input, mut diags, true)
-}
-
 fn (w: mut BodyWorkspace)->check_prepared_constants(
     out: mut checked::Bodies,
-    src: diag::Source,
-    file: ast::File,
+    file: usize,
     input: mut BodyInput,
     diags: mut diag::DiagnosticList,
-    standalone: bool,
 ) List<String> {
     let mark: checked::BodyMark = out->mark()
     let saved: PackageConsts = mem::replace(mut input.consts, PackageConsts{ .. })
     var c = Rules{
-        src: src.clone(),
-        file: file.clone(),
+        src: diag::Source.empty(),
+        file: ast::File{ imports: List<ast::Import>.new(), decls: List<ast::Decl>.new(), .. },
         decl: 0,
-        file_name: out->intern(src.name),
+        file_name: out->intern(input.units[file].src.name),
         input: mem::replace(mut input, BodyInput.new(TypeStore.new(null))),
         out: mem::replace(mut out, checked::Bodies.new()),
         diags: mem::replace(mut diags, diag::DiagnosticList{ .. }),
@@ -173,6 +121,7 @@ fn (w: mut BodyWorkspace)->check_prepared_constants(
         ..
     }
     c.input.consts.values = mem::replace(mut w.constants, Constants{ .. })
+    c->select_default_file(file)
     let setup: !BodyError = c->prepare_constant_rows()
     var refused = List<String>.new()
     for k in 0..<c.input.consts.values.rows.len() {
@@ -192,12 +141,10 @@ fn (w: mut BodyWorkspace)->check_prepared_constants(
             refused->push(c.refused.clone())
         }
     }
-    // Standalone bodies read this file's table. A package instead collects
-    // all folded files before constructing its combined table.
-    if !standalone {
-        w.constants = own c.input.consts.values
-        c.input.consts = own saved
-    }
+    c->select_default_file(null)
+    // The package collects all folded files before constructing its table.
+    w.constants = own c.input.consts.values
+    c.input.consts = own saved
     input.* = own c.input
     out.* = own c.out
     out->rollback(mark)

@@ -17,21 +17,16 @@ pub struct LengthRead {
 // scratch checker the package's slot order and fold only demanded values.
 struct LengthSources {
     constants: PackageConsts = PackageConsts{ .. },
-    files: List<Unit>,
     used: Set<u32> = Set<u32>.new(),
 }
 
-fn LengthSources.of(units: []Unit, prefix: ?Prefix, files: own List<Unit>) LengthSources!RowError {
-    var lengths = LengthSources{ files: own files, .. }
+fn LengthSources.of(units: []Unit, prefix: ?Prefix) LengthSources!RowError {
+    var lengths = LengthSources{ .. }
     let table: mut PackageConsts = mut lengths.constants
     if prefix != null {
         table.frozen = u32(try prefix.count(std_assets::PrefixSection.Constants))
     }
     for j, u in units {
-        if !declares_constants(u.file) {
-            continue
-        }
-        lengths.files[j] = u.clone()
         for slot, decl in u.file.decls {
             match decl {
                 ast::Decl.Const => {
@@ -63,7 +58,7 @@ fn (d: mut Declared)->length_constant(
     store: mut TypeStore,
     diags: mut diag::DiagnosticList,
 ) LengthRead {
-    if d.length_sources == null {
+    if d.length_sources == null || d.arguments.len() == 0 {
         return LengthRead{ gap: "declarations:constLength", .. }
     }
     // Look up and read the name at its use site. Only the initializer and
@@ -71,22 +66,23 @@ fn (d: mut Declared)->length_constant(
     let first: usize = diags.items.len()
     var rules: Rules = store->take_type_reader(
         src.clone(),
-        d.length_sources.files[usize(file)].file.clone(),
+        ast::File{ imports: List<ast::Import>.new(), decls: List<ast::Decl>.new(), .. },
         file,
         mut diags,
     )
     // Each length starts from the same unmodified package table.
     rules.input.consts = d.length_sources.constants.clone()
     let frozen: u32 = rules.input.consts.frozen
-    let name = ast::Name{ start: at, spelling: rules.src->save_spelling(at, text) }
-    rules.input.scope = d.files[usize(file)].clone()
     rules.input.modules = d.modules.clone()
     rules.input.type_names = d.types.clone()
     rules.input.alias_targets = d.aliases.clone()
     rules.input.packages = d.packages.clone()
-    mem::swap(mut rules.input.units, mut d.length_sources.files)
+    mem::swap(mut rules.input.units, mut d.arguments[0].input.units)
     mem::swap(mut rules.input.file_scopes, mut d.files)
     mem::swap(mut rules.input.headers, mut d.headers)
+    rules->select_default_file(usize(file))
+    let spellings: usize = rules.src.spelling_mark()
+    let name = ast::Name{ start: at, spelling: rules.src->save_spelling(at, text) }
     rules.input->bind_header(rules.input.scope.c)
     for u in rules.input.units {
         rules.input.source_files->push(u.src.name.clone())
@@ -94,9 +90,11 @@ fn (d: mut Declared)->length_constant(
     }
     let value: ?RulesLength!BodyError = rules->const_length(name)
     rules.input->bind_header(null)
+    rules.src->restore_spellings(spellings)
+    rules->select_default_file(null)
     mem::swap(mut rules.input.headers, mut d.headers)
     mem::swap(mut rules.input.file_scopes, mut d.files)
-    mem::swap(mut rules.input.units, mut d.length_sources.files)
+    mem::swap(mut rules.input.units, mut d.arguments[0].input.units)
     store.* = own rules.input.types
     diags.* = own rules.diags
     if value.error != null {

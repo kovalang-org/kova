@@ -76,7 +76,7 @@ fn pass_one(
     if decl_gap != null {
         return Pass.Refused{ gap: own decl_gap }
     }
-    // Finish token scans before the type reader copies the units. Only the
+    // Finish token scans before the type reader splits the units. Only the
     // usage results need to survive until body diagnostics are known.
     table.imports_used = import_uses(units, declared.files, declared.modules)
     check_declaration_usage(units, declared.files, mut table.unused_decls)
@@ -89,7 +89,7 @@ fn pass_one(
         declared.std_names = StdNames.Required
     }
     let types_gap: ?CheckGap = try check_declaration_types(
-        units,
+        mut units,
         mut declared,
         mut types,
         mut diags,
@@ -146,7 +146,12 @@ fn pass_one(
     }
     types.collecting_declarations = false
     let functions: PackageFunctions = own signatures.functions
-    let record_sources: Map<u64, RecordFieldSource> = record_field_sources(units, types)
+    let record_sources: Map<u64, RecordFieldSource>
+    if declared.arguments.len() != 0 {
+        record_sources = record_field_sources(declared.arguments[0].input.units, types)
+    } else {
+        record_sources = record_field_sources(units, types)
+    }
     let input: mut BodyInput = mut table.input
     input.export_facts = request.export_facts
     input.value_fns = own signatures.value_fns
@@ -300,6 +305,22 @@ fn index_package_methods(
     try rules->index_methods()
     rules->exchange_job(mut input, mut method_out, mut diags)
     return hashing
+}
+
+// Opens file `k` for its bodies. A body is read from the open file while its
+// check changes the input that holds the table, and a default or a caller's
+// repair can read `k` there too: the open file gets a copy of the arena, so
+// one file at a time has two.
+fn (c: mut Rules)->open_unit(u: mut Unit, k: usize) {
+    u.file.arena = c.input.units[k].file.arena.clone()
+    c->exchange_file(mut u.src, mut u.file)
+}
+
+// The table keeps the checked tree; the declarations go back to `u`.
+fn (c: mut Rules)->close_unit(u: mut Unit, k: usize) {
+    c->exchange_file(mut u.src, mut u.file)
+    mem::swap(mut u.file, mut c.input.units[k].file)
+    u.file.arena = ast::Arena.new()
 }
 
 // Resolve packet consumers once, independently of which producer is selected.
@@ -472,7 +493,7 @@ pub fn check_package(
         let k: usize = job.unit
         if unit != k {
             if unit != null {
-                workspace.rules->exchange_file(mut units[unit].src, mut units[unit].file)
+                workspace.rules->close_unit(mut units[unit], unit)
             }
             unit = k
             reported_missing->clear()
@@ -483,7 +504,7 @@ pub fn check_package(
             let active: mut BodyInput = mut workspace.rules.input
             files[k].file_context(u, u32(k), mut active)
             bindings->activate(k, units, functions, mut active)
-            workspace.rules->exchange_file(mut units[k].src, mut units[k].file)
+            workspace.rules->open_unit(mut units[k], k)
         }
         let active: mut BodyInput = mut workspace.rules.input
         active.request_types = units[k].typed && (fast || annotations.rechecked)
@@ -826,7 +847,7 @@ pub fn check_package(
         )
     }
     if unit != null {
-        workspace.rules->exchange_file(mut units[unit].src, mut units[unit].file)
+        workspace.rules->close_unit(mut units[unit], unit)
     }
     workspace.rules->exchange_job(mut input, mut image.module.bodies, mut diags)
     if walk_error.error != null {
@@ -953,7 +974,7 @@ pub fn check_package(
     }
     input.fix_callback_type_parameters(units, mut diags)
     authority.warn(units, mut diags)
-    refine_parse_errors(units, first_diag, mut diags.items)
+    refine_parse_errors(input.units, first_diag, mut diags.items)
     check_import_usage(units, files, input.modules, declared.imports_used, mut diags)
     if !has_check_error(diags.items) {
         warn_unused_functions(units, functions.jobs, called, calls_itself, mut diags)
