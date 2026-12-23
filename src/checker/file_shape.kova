@@ -47,10 +47,11 @@ fn starts_capital(name: String) bool {
 }
 
 // Of a file that parsed without a message and is formatted, whose `code` is the whole file's. Null
-// if something in its bodies has to be read with it.
-pub fn FileShape.of(u: tables::Unit) ?FileShape {
+// if something in its bodies has to be read with it. `habits` has what any file declares of them.
+pub fn FileShape.of(u: tables::Unit, habits: parser::Habits) ?FileShape {
     if (
-        !parser::can_index(u.file, false) || !parser::declared_habits(u.src.text, u.code).is_empty()
+        !parser::can_index(u.file, false)
+        || (!habits.is_empty() && !parser::declared_habits(u.src.text, u.code).is_empty())
     ) {
         return null
     }
@@ -65,83 +66,64 @@ pub fn FileShape.of(u: tables::Unit) ?FileShape {
         counts: List<[2]u32>.new(),
         texts: texts,
     }
-    // The file's own run ends at the end of the file, one in an interpolation before that.
-    var code: usize = 0
-    for code < u.code.len() && usize(u.code[code].start) < u.src.text.len() {
-        code += 1
-    }
+    let code: usize = shape->keep_names(u.src.text, u.code)
     for i in (code + 1)..<u.code.len() {
         if u.code[i].tag == lexer::Tag.Ident {
             shape.counts->push([u.code[i].start, u.code[i].end])
         }
     }
-    shape->keep_names(u.src.text, u.code[..<code])
     return shape
 }
 
 // The runs of tokens that the scans over a file's code tell apart (`body_imports`,
 // `check_declaration_usage`, `SiblingReads.scan`), each kept where it is written last, as the last
-// read of a constant is the one a message names.
-fn (shape: mut FileShape)->keep_names(text: String, code: []lexer::Token) {
+// read of a constant is the one a message names. Gives where the file's own run of tokens ends: one
+// in an interpolation comes after that.
+fn (shape: mut FileShape)->keep_names(text: String, code: []lexer::Token) usize {
     var runs = List<[2]usize>.new()
-    var last = Map<String, usize>.new()
-    var skip: usize = 0
-    var before: ?usize = null
-    for i, t in code {
-        for skip < shape.skips.len() && shape.skips[skip][1] <= t.start {
-            skip += 1
+    // By how it is written, a number, and by that its last run.
+    var numbers = Map<String, usize>.new()
+    var last = List<usize>.new()
+    var at: usize = 0
+    for body in shape.skips {
+        for at < code.len() && code[at].start <= body[0] {
+            at += 1
         }
-        if skip == shape.skips.len() {
-            break
-        }
-        if t.tag == lexer::Tag.Newline {
-            continue
-        }
-        let prev: ?usize = before
-        before = i
-        if t.start <= shape.skips[skip][0] || t.tag != lexer::Tag.Ident {
-            continue
-        }
-        var from: usize = i
-        if prev != null {
-            if code[prev].tag == lexer::Tag.ColonColon {
+        for at < code.len() && code[at].start < body[1] {
+            let i: usize = at
+            at += 1
+            // Most tokens are no name of a type or a constant, and no part of a path.
+            let run: ?[2]usize
+            match code[i].tag {
+                lexer::Tag.ColonColon => run = path_run(code, i)
+                lexer::Tag.Ident => {
+                    let first: u8 = text[usize(code[i].start)]
+                    if first < 'A' || first > 'Z' {
+                        continue
+                    }
+                    run = name_run(text, code, i)
+                }
+                _ => continue
+            }
+            if run == null {
                 continue
             }
-            let word: String = tables::token_text(text, code[prev])
-            if code[prev].tag == lexer::Tag.Dot || word == "const" || word == "->" {
-                from = prev
+            // The file is formatted, so the same names are the same text, but where a line ends
+            // between them: then both are kept.
+            let written: String = text[usize(code[run[0]].start)..<usize(code[run[1] - 1].end)]
+            let number: ?usize = numbers.get(written)
+            if number != null {
+                last[number] = runs.len()
+            } else {
+                numbers->put(written.clone(), last.len())
+                last->push(runs.len())
             }
+            runs->push(run)
         }
-        var end: usize = i + 1
-        let after: usize = next_code(code, i + 1)
-        if after < code.len() && code[after].tag == lexer::Tag.ColonColon {
-            // The path's first part and its next, and whether that is a module's too.
-            end = after + 1
-            let member: usize = next_code(code, after + 1)
-            if member < code.len() && code[member].tag == lexer::Tag.Ident {
-                end = member + 1
-                let more: usize = next_code(code, member + 1)
-                if more < code.len() && code[more].tag == lexer::Tag.ColonColon {
-                    end = more + 1
-                }
-            }
-            from = i
-        } else if !starts_capital(tables::token_text(text, t)) || code[from].tag == lexer::Tag.Dot {
-            continue
-        }
-        var key = ""
-        for k in from..<end {
-            if code[k].tag != lexer::Tag.Newline {
-                key->append(tables::token_text(text, code[k]))
-                key->append(" ")
-            }
-        }
-        last->put(own key, runs.len())
-        runs->push([from, end])
     }
     var kept = List<bool>.filled(runs.len(), false)
-    for e in last.entries() {
-        kept[e.value] = true
+    for k in last {
+        kept[k] = true
     }
     for k, run in runs {
         if !kept[k] {
@@ -156,6 +138,59 @@ fn (shape: mut FileShape)->keep_names(text: String, code: []lexer::Token) {
         let end: u32 = code[run[1] - 1].end
         shape.names->push([end, end])
     }
+    for at < code.len() && usize(code[at].start) < text.len() {
+        at += 1
+    }
+    return at
+}
+
+// The first part of a path and its next, by the `::` at `i` between them, and whether the next is a
+// module's too. Null at a later `::` of the path.
+fn path_run(code: []lexer::Token, i: usize) ?[2]usize {
+    // A body begins with its brace, so there are tokens before.
+    let from: usize = code_before(code, i)
+    if (
+        code[from].tag != lexer::Tag.Ident
+        || code[code_before(code, from)].tag == lexer::Tag.ColonColon
+    ) {
+        return null
+    }
+    let member: usize = next_code(code, i + 1)
+    if member >= code.len() || code[member].tag != lexer::Tag.Ident {
+        return [from, i + 1]
+    }
+    let more: usize = next_code(code, member + 1)
+    if more < code.len() && code[more].tag == lexer::Tag.ColonColon {
+        return [from, more + 1]
+    }
+    return [from, member + 1]
+}
+
+// The name at `i`, which is in no path, with what before it says how it is read. Null if it is a
+// path's or a member's.
+fn name_run(text: String, code: []lexer::Token, i: usize) ?[2]usize {
+    let after: usize = next_code(code, i + 1)
+    if after < code.len() && code[after].tag == lexer::Tag.ColonColon {
+        return null
+    }
+    let before: usize = code_before(code, i)
+    match code[before].tag {
+        lexer::Tag.ColonColon, lexer::Tag.Dot => return null
+        _ => {}
+    }
+    let word: String = tables::token_text(text, code[before])
+    if word == "const" || word == "->" {
+        return [before, i + 1]
+    }
+    return [i, i + 1]
+}
+
+fn code_before(code: []lexer::Token, from: usize) usize {
+    var i: usize = from - 1
+    for code[i].tag == lexer::Tag.Newline {
+        i -= 1
+    }
+    return i
 }
 
 fn next_code(code: []lexer::Token, from: usize) usize {
