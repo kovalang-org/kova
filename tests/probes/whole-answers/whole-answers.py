@@ -61,14 +61,15 @@ def faults(text):
             if (name, field) in STAND_INS:
                 continue
             if field == '..':
-                wrong.append(f'{name}{{ .. }} leaves its fields unnamed')
+                wrong.append(f'{name}{{ .. }} hides the fields it leaves out: name each, and give it through the digest')
                 continue
             key, _, value = field.partition(':')
             at = f'{name}.{key}'
             if at in LEFT_OUT:
                 used.add(at)
             elif not re.search(r'\bd->|\bmut d\b', value):
-                wrong.append(f'{at} is not given through the digest: {value.strip()}')
+                wrong.append(f'{at} is not given through the digest: {value.strip()}: write `d->text(r.{key})` or what '
+                             'fits its type, or list it in LEFT_OUT with the reason no body can read it')
     return wrong, used
 
 
