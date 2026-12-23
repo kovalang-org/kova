@@ -1,0 +1,80 @@
+import export_fn_struct_threads::kinds
+import std
+import std::ptr
+import std::testing
+
+export fn hook_twice(x: i32) i32 {
+    return x * 2
+}
+
+fn thrice(x: i32) i32 {
+    return x * 3
+}
+
+fn shared<T: std::AnyThread>(_: T, _: T) bool {
+    return true
+}
+
+fn new_job(n: i32) kinds::Job {
+    return kinds::Job{
+        counted: kinds::Counted{ n: n },
+        scale: thrice,
+        hook: kinds::Hook{ call: hook_twice },
+    }
+}
+
+#c(never_blocks)
+fn run_hook(hook: kinds::Hook, x: i32) i32 {
+    let call: ?export fn(i32) i32 = hook.call
+    if call == null {
+        return x
+    }
+    return ptr::call(call, x)
+}
+
+fn work(job: kinds::Job, _: std::Io) i32 {
+    let scale: fn(i32) i32 = job.scale
+    return run_hook(job.hook, scale(job.counted.n))
+}
+
+fn call_bare(call: ?export fn(i32) i32, _: std::Io) bool {
+    return call != null
+}
+
+// Nothing before this has a task take a `Job`: what is known of it here comes from the
+// declarations alone.
+test "a type that any thread may have holds a C function's address" {
+    let job: kinds::Job = new_job(1)
+    testing::expect(shared(job, job))
+    testing::expect(shared(job.hook, job.hook))
+}
+
+test "the address itself is of a type that any thread may have" {
+    let call: ?export fn(i32) i32 = hook_twice
+    testing::expect(shared(call, call))
+}
+
+test "a task takes it" (io: std::Io) {
+    let job: kinds::Job = new_job(7)
+    let n: i32
+    let called: bool
+    taskgroup (io) {
+        n = spawn work(job, io)
+        called = spawn call_bare(job.hook.call, io)
+    }
+    testing::expect(n == 42 && called)
+}
+
+test "a type argument makes no owner either" {
+    let slot = kinds::Slot<export fn(i32) i32>{ value: hook_twice }
+    var other: kinds::Slot<export fn(i32) i32> = slot
+    other.value = null
+    testing::expect(slot.value != null && other.value == null && shared(slot, slot))
+}
+
+test "it is copied without a word" {
+    let hook = kinds::Hook{ call: hook_twice }
+    var other: kinds::Hook = hook
+    other.call = null
+    testing::expect(run_hook(hook, 4) == 8 && run_hook(other, 4) == 4)
+}

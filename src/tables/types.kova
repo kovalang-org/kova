@@ -1317,7 +1317,6 @@ pub fn (s: TypeStore).is_plain(t: checked::Type) bool {
 // A cycle ends the walk, so every kept answer came from a walk that met none,
 // and a type held on many branches is walked once, not once per path.
 pub struct PlainWalk {
-    pub callbacks: bool = false,
     pub path: List<u32> = List<u32>.new(),
     pub known: Map<u32, Plainness> = Map<u32, Plainness>.new(),
 }
@@ -1400,7 +1399,7 @@ pub fn (s: TypeStore).plain_named(i: u32, walk: mut PlainWalk) Plainness {
             }
         }
     }
-    if s.has_handle(i, walk.callbacks) || s.c_owner(i) {
+    if s.handle(i) || s.c_owner(i) {
         return Plainness.Not
     }
     var unknown = false
@@ -1427,10 +1426,6 @@ pub fn (s: TypeStore).plain_named(i: u32, walk: mut PlainWalk) Plainness {
 // A struct or enum of the package that holds a raw pointer in place: it
 // has one owner, as the C object the pointer reaches has.
 pub fn (s: TypeStore).handle(i: u32) bool {
-    return s.has_handle(i, false)
-}
-
-pub fn (s: TypeStore).has_handle(i: u32, callbacks: bool) bool {
     let r: TypeRow = s.row(i)
     if s.producing || r.src.in_std() || r.exported || r.param || r.c_record != null {
         return false
@@ -1439,7 +1434,7 @@ pub fn (s: TypeStore).has_handle(i: u32, callbacks: bool) bool {
     var met = List<u32>.new()
     for k in 0..<s.lists_for(TypeFact.Handle, i) {
         for f in s.list_for(TypeFact.Handle, i, k) {
-            if s.pointer_within(f.type, mut met, callbacks) {
+            if s.holds_pointer(f.type, mut met) {
                 return true
             }
         }
@@ -1449,21 +1444,17 @@ pub fn (s: TypeStore).has_handle(i: u32, callbacks: bool) bool {
 
 // Whether a value of `t` holds a raw pointer in place: is one, an array of
 // them, or an `export struct` or C struct holding one. A function
-// pointer is a callable address, not ownership of a C object.
+// pointer is a callable address, not ownership of a C object. One that
+// holds itself has its error where it is declared, and nothing more is
+// found in it.
 pub fn (s: TypeStore).holds_pointer(t: checked::Type, met: mut List<u32>) bool {
-    return s.pointer_within(t, mut met, false)
-}
-
-// `callbacks`: a C function's address is one too, or else it isn't. One that holds itself has its error
-// where it is declared, and nothing more is found in it.
-pub fn (s: TypeStore).pointer_within(t: checked::Type, met: mut List<u32>, callbacks: bool) bool {
     let i: ?u32 = t.base().named_index()
     if i == null || !s.holds(i) || met.contains(i) {
         return false
     }
     let r: TypeRow = s.row(i)
     if r.pointer && r.generic != i {
-        return !callbacks || s.callback_function(r.args[0]) == null
+        return s.callback_function(r.args[0]) == null
     }
     let array: bool = r.array != null && r.generic != i
     if !array && !r.exported && r.c_record == null {
@@ -1471,16 +1462,10 @@ pub fn (s: TypeStore).pointer_within(t: checked::Type, met: mut List<u32>, callb
     }
     met->push(i)
     if array {
-        return s.pointer_within(r.args[0], mut met, callbacks)
+        return s.holds_pointer(r.args[0], mut met)
     }
-    let fact: TypeFact
-    if callbacks {
-        fact = TypeFact.ReachesC
-    } else {
-        fact = TypeFact.Pointer
-    }
-    for f in s.list_for(fact, i, 0) {
-        if s.pointer_within(f.type, mut met, callbacks) {
+    for f in s.list_for(TypeFact.Pointer, i, 0) {
+        if s.holds_pointer(f.type, mut met) {
             return true
         }
     }
@@ -1523,7 +1508,7 @@ pub fn (s: TypeStore).c_owner(i: u32) bool {
 }
 
 // Whether `t` is or holds a C struct where it is written, as
-// `?c::struct_stat` or `Ptr<c::FILE>`.
+// `?c::struct_stat` or `Ptr<c::FILE>`. An `export fn` type names none.
 pub fn (s: TypeStore).names_c_record(t: checked::Type) bool {
     if t == checked::ERR {
         return false
@@ -1540,7 +1525,7 @@ pub fn (s: TypeStore).names_c_record(t: checked::Type) bool {
     if r.c_record != null {
         return true
     }
-    if r.param || r.generic == null || r.generic == i {
+    if r.param || r.generic == null || r.generic == i || s.exported_pointer(b) != null {
         return false
     }
     for a in r.args {

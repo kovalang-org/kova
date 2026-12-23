@@ -122,11 +122,12 @@ def rings():
 
 
 def addresses():
-    """The address of a C function: whether what holds one may go to another thread isn't known."""
+    """The address of a C function is plain data that any thread may have, and a raw pointer is neither."""
     owner = 'import std\n\nstruct Owner implements std::Cleanup {\n    n: i32,\n}\n\nfn (o: mut Owner)->cleanup() {\n    o.n = 0\n}\n\n' \
         'struct Holder {\n    owner: Owner,\n    f: fn(i32) i32,\n    item: Item,\n}\n'
     need = 'import std\n\nfn need<T: std::AnyThread>(_: T, _: T) u32 {\n    return 1\n}\n\nfn (h: Holder).go(o: Holder) u32 {\n    return need(h, o)\n}\n'
-    yield far('holds functions', need, owner, 'struct Item {\n    f: ?fn(i32) i32,\n}\n', ('one is of C', [('    f: ?fn', '    f: ?export fn')], 'cannot-check'))
+    item = WITH_POINTER.replace('n: u32', 'f: ?fn(i32) i32')
+    yield far('holds functions', need, owner, item, ('one is of C', [('    f: ?fn', '    f: ?export fn')], ()), ('one is a pointer', [('    f: ?fn(i32) i32', '    f: ?Ptr<u8>')], 'unmet-constraint'))
 
 
 def traps():
