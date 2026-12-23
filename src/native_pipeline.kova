@@ -37,6 +37,8 @@ pub struct NativeSettings {
     pub input_views: bool = false,
     pub hoist_invariants: bool = false,
     pub optimise: ?core::Config = null,
+    // The passes a development pack's bodies take (`optimise_as_pack`).
+    pub pack_passes: ?core::Config = null,
     pub out_of_line: ?opt::OutOfLine = null,
     // List what callers are told of each function (`NativeProbe.facts`).
     pub note_facts: bool = false,
@@ -132,6 +134,7 @@ struct ImageBuild {
     system_link: bool = false,
     library: bool = false,
     optimise: ?core::Config = null,
+    pack_passes: ?core::Config = null,
     demand: ReleaseDemand,
     collecting_operators: bool = false,
     // The graph of an operator that its callers inline.
@@ -769,7 +772,7 @@ fn planned_function(p: core::Plan, m: checked::Module, slot: u32) checked::Funct
 fn (settings: NativeSettings).image_build() ImageBuild {
     var out: ImageBuild = settings.new_image()
     let config: ?core::Config = settings.optimise
-    if settings.verify_lowered && config != null {
+    if settings.verify_lowered && (config != null || settings.pack_passes != null) {
         out.demand.audit = PassAudit.new()
     }
     if settings.llvm {
@@ -799,6 +802,7 @@ fn (settings: NativeSettings).new_image() ImageBuild {
         release: plan.release,
         system_link: plan.system_link,
         library: plan.library,
+        pack_passes: settings.pack_passes,
         demand: ReleaseDemand.new(),
         operators: cells::Numbered<opt::VariantId>.new(cells::Question.InlinedOperator),
         operator_store: opt::Store.new(0),
@@ -1244,6 +1248,31 @@ fn (b: mut NativeBackend)->emit_verified_core(
     key: ?[]u8,
     out: mut ImageBuild,
 ) !NativeFault {
+    if out.pack_passes == null || row == STARTUP {
+        let effort: Effort
+        if out.release {
+            effort = Effort.Full
+        } else {
+            effort = Effort.Least
+        }
+        return try b->emit_selected(g, payloads, id, space, row, key, effort, mut out)
+    }
+    var work: ReleaseJob = release_job(g, payloads, b.inputs, id, row, key)
+    let effort: Effort = try b->optimise_packed(mut work, space, mut out)
+    try b->emit_selected(work.graph, work.payloads, id, space, row, key, effort, mut out)
+}
+
+// Selects, allocates and encodes a verified graph.
+fn (b: mut NativeBackend)->emit_selected(
+    g: core::Graph,
+    payloads: core::Payloads,
+    id: u32,
+    space: core::BindingSpace,
+    row: u32,
+    key: ?[]u8,
+    effort: Effort,
+    out: mut ImageBuild,
+) !NativeFault {
     let scope: []u8
     let name: []u8
     if row == STARTUP {
@@ -1274,10 +1303,11 @@ fn (b: mut NativeBackend)->emit_verified_core(
     }
     // Cold path: selection consumes the very graph just verified above.
     note_product(mut b.products, scope, name)
+    let optimised: bool = effort != Effort.Least
     let options: mir::Options = mir::Options.of(
-        out.release,
+        optimised,
         out.direct_code,
-        out.release && !out.system_link,
+        optimised && !out.system_link,
         !out.library,
     )
     var emitted_shapes = List<u32>.new()
@@ -1315,7 +1345,7 @@ fn (b: mut NativeBackend)->emit_verified_core(
         mut b.selected,
     )
     let mode: mir::Mode
-    if out.release {
+    if effort == Effort.Full {
         mode = mir::Mode.Full
     } else {
         mode = mir::Mode.Fast

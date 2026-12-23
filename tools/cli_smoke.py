@@ -337,7 +337,8 @@ def installed_pack(kova, work, env):
     original = (assets / pack.name).read_bytes()
     pack.write_bytes(original)
     source = work / 'answer.kova'
-    options = dict(env, XDG_CACHE_HOME=str(work / 'cache'), KOVA_CACHE='0', KOVA_INTERNAL_STD_PACK_STATS='1')
+    options = dict(env, XDG_CACHE_HOME=str(work / 'cache'), KOVA_CACHE='0', KOVA_INTERNAL_STD_PACK_STATS='1',
+                   KOVA_INTERNAL_STD_PACK_DIFF='1')
     if 'KOVA_SELFHOST_STD_SNAPSHOT' in env and 'KOVA_SELFHOST_STD_SOURCE' not in env:
         # A launch cannot splice the private copy into the pinned generation,
         # even though its runtime ID and all of its asset bytes match.
@@ -391,7 +392,8 @@ fn main(io: std::Io) !std::IoError {{
         assert linked, result
         return product.read_bytes(), int(linked[1]) != 0
 
-    # The product is the same bytes wherever its code came from; the count says whether the pack served.
+    # With STD_PACK_DIFF, code from source is made as the pack's is, so the product is the same bytes wherever its
+    # code came from; the count says whether the pack served.
     product, packed = build(22)
     assert packed
 

@@ -1,0 +1,102 @@
+//! The optimised code of the development packs. Development code calls it and is called by it, so
+//! it keeps development's convention, checks and trace: each body takes release's passes alone, as
+//! it is emitted, and nothing is spliced, so each keeps its frame.
+
+import std
+import std::mem
+import kova_compiler::checked
+import kova_compiler::core
+import kova_compiler::opt
+
+// How much the back end does for a body.
+enum Effort implements std::Equality {
+    // Development's selection and register allocation.
+    Least,
+    // Release's selection and development's allocation.
+    Select,
+    // Release's.
+    Full,
+}
+
+// The largest packed body without a loop, in operations, that keeps development's allocation: the
+// full one can spend more moves on it than it saves.
+const SMALL_PACKED: usize = 16
+
+// Release's passes without those that change the convention or need another body.
+fn (s: mut NativeSettings)->optimise_as_pack() {
+    var config: core::Config = core::Config.release().image(false, false)
+    config.passes->remove(core::Pass.Inline)
+    config.passes->remove(core::Pass.PromoteAfterInline)
+    s.pack_passes = config
+    s.split_record_init = config.passes.has(core::Pass.Memory)
+    s.input_views = config.simplify.places
+}
+
+fn (out: mut ImageBuild)->begin_packed(plan: core::Plan, m: checked::Module) {
+    let passes: ?core::Config = out.pack_passes
+    if passes == null {
+        return
+    }
+    out.demand.config = passes
+    // What the passes ask of types is known of all of them from the start: bodies made earlier
+    // would tell only of their own. A closure or a recipe tells of none.
+    out.demand.slices = core::slice_types(m)
+    out.demand.layouts->include_operator_arrays(m, plan)
+    if out.demand.audit != null {
+        out.demand.audit.layouts->include_operator_arrays(m, plan)
+    }
+    for i, entry in plan.entry_rows() {
+        if plan.physical_result_home(entry) {
+            out.demand.homes->add(u32(i))
+        }
+    }
+}
+
+// Runs the pack's passes over one body and verifies the result. The passes learn nothing of the
+// functions it calls (`ReleaseDemand.base` is 0, so no access summary is kept): its code must not
+// depend on which bodies the image made before it.
+fn (b: mut NativeBackend)->optimise_packed(
+    job: mut ReleaseJob,
+    space: core::BindingSpace,
+    out: mut ImageBuild,
+) Effort!NativeFault {
+    job.space = space
+    job.no_splice = true
+    job.result_home = space == core::BindingSpace.Private && out.demand.homes.contains(job.row)
+    out.demand.current = job.target()
+    var store = opt::Store.new(0)
+    if out.demand.audit != null {
+        mem::swap(mut b.inputs, mut out.demand.audit.inputs)
+    }
+    let done: !NativeFault = out.demand->optimise(mut job, mut store, true, false)
+    if out.demand.audit != null {
+        mem::swap(mut b.inputs, mut out.demand.audit.inputs)
+    }
+    if done.error != null {
+        return done.error
+    }
+    let shape: core::Shape = b.inputs.shapes.shape(job.id)
+    let sig = core::Signature{ inputs: u32(shape.inputs()), result: shape.result }
+    let previous: bool = b.inputs.rules.after_pass
+    b.inputs.rules.after_pass = true
+    let verified: !core::Fault = job.graph.verify(
+        job.payloads,
+        sig,
+        b.inputs.shapes.result_lanes(shape),
+        b.inputs,
+        out.demand.layouts,
+        mut b.index,
+    )
+    b.inputs.rules.after_pass = previous
+    if verified.error != null {
+        return NativeFault.Verify{ row: job.row, fault: verified.error }
+    }
+    b.index->analyse(job.graph, job.payloads)
+    if !job.edited && job.graph.block_rows().len() == 1 {
+        return Effort.Least
+    }
+    if !b.index.has_loop() && job.graph.inst_rows().len() <= SMALL_PACKED {
+        return Effort.Select
+    }
+    return Effort.Full
+}

@@ -126,7 +126,8 @@ def pack_hits(source, installed):
 def compare_packs(job):
     """Each development command's fragments with the installed std packs against those compiled from source, and what a
     release build knows of the functions it links; the receipts of what matched go to `job.notes`."""
-    # STD_PACK_DIFF puts the image's number before each symbol: a package's programs each have a `main`.
+    # STD_PACK_DIFF compiles a development program's own code as the packs' is, and puts the image's number before each
+    # symbol: a package's programs each have a `main`.
     env = job.env | dict(KOVA_CACHE='0', KOVA_INTERNAL_RESULT_HASHES='.fragment-results',
                          KOVA_INTERNAL_RESULT_HASHES_ONLY='1', KOVA_INTERNAL_STD_PACK_DIFF='1')
     for command, words in PACK_COMMANDS.items():
