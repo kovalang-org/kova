@@ -23,6 +23,7 @@ fn (input: BodyInput).has_source_defaults() bool {
 fn (input: mut BodyInput)->check_package_defaults(
     diags: mut diag::DiagnosticList,
     inventory: mut CheckInventory,
+    values: mut tables::DeclarationValues,
 ) ?tables::CheckGap!tables::RowError {
     let first: tables::Unit = input.files.unit(0)
     var rules = Rules{
@@ -37,9 +38,9 @@ fn (input: mut BodyInput)->check_package_defaults(
         ..
     }
     var gaps = List<tables::CheckGap>.new()
-    rules.input.field_defaults.collecting = true
+    rules.input.types->collect_defaults(true)
     rules->source_default_declarations(mut gaps, !inventory.enabled)
-    rules.input.field_defaults.collecting = false
+    rules.input.types->collect_defaults(false)
     mem::swap(mut input, mut rules.input)
     mem::swap(mut diags, mut rules.diags)
     try input.types.prefix_status()
@@ -74,33 +75,22 @@ fn (input: mut BodyInput)->check_package_defaults(
             let e: ast::Expr = u.file.arena.expr(ast::ExprRef{ index: key.expr.id })
             literal.text = u.src.text[usize(e.start)..<usize(e.end)].clone()
         }
-        input.declaration_values.defaults->put(storage, own literal)
+        values.defaults->put(storage, own literal)
         let t: checked::Type = rules.out.expr(entry.value).type
         if t == checked::ERR {
-            input.field_defaults.erred->add(storage)
+            input.types->refuse_default(storage)
         } else if (
             (!specialize && !input.types.is_open(t))
             // Empty containers are already literal descriptors. Keep their
             // declared field types for the template, not an instance's type.
             || (!input.types.is_producing() && input.types.default_container(t))
         ) {
-            let begin: u32 = u32(input.field_defaults.end_types.len())
-            let part: u32 = input.field_defaults.values->fold_literal(
-                rules.out,
-                entry.value,
-                input.types,
-                mut input.field_defaults.end_types,
-            )
-            let end: u32 = u32(input.field_defaults.end_types.len())
-            if end > begin + 1 {
-                let run = checked::Run<checked::Type>{ start: begin + 1, count: end - begin - 1 }
-                input.field_defaults.ends->put(storage, run)
-            }
-            input.field_defaults.roots->put(storage, part)
+            input.types->fold_default(storage, rules.out, entry.value)
         }
     }
     // Indexed leaves do not enter the declaration cache. Reconstitute them
     // in its arena so the observer sees the same checked tree for both forms.
+    var leaves = Map<u64, checked::ExprId>.new()
     for i in input.types.declared_types().start..<input.types.declared_types().end {
         let row: tables::TypeRow = input.types.row(i)
         let file: ?u32 = row.src.declaration_unit()
@@ -111,7 +101,7 @@ fn (input: mut BodyInput)->check_package_defaults(
             if field.default == null {
                 continue
             }
-            let prior: ?RecordFieldSource = input.record_sources.get(field.source_key(file))
+            let prior: ?tables::RecordFieldSource = input.types.default_site(field.source_key(file))
             if prior != null && prior.leaf != null {
                 let id: checked::ExprId = prior.leaf.make(mut rules.out, field.type)
                 var literal = tables::DefaultLiteral{ value: id, .. }
@@ -120,15 +110,17 @@ fn (input: mut BodyInput)->check_package_defaults(
                         tables::Scoped{ name: input.types.type_name(arg), type: arg },
                     )
                 }
-                if input.types.is_producing() {
-                    let part: u32 = input.field_defaults.values->store_literal(rules.out, id)
-                    input.field_defaults.roots->put(field.source_key(file), part)
-                }
-                input.declaration_values.defaults->put(field.source_key(file), own literal)
+                leaves->put(field.source_key(file), id)
+                values.defaults->put(field.source_key(file), own literal)
             }
         }
     }
-    input.declaration_values.out = own rules.out
+    if input.types.is_producing() {
+        for leaf in leaves.entries() {
+            input.types->put_default(leaf.key, rules.out, leaf.value)
+        }
+    }
+    values.out = own rules.out
     for k in rules.rows.consts {
         input.types->use_constant(k)
     }
@@ -170,7 +162,7 @@ fn (rules: mut Rules)->source_default_declarations(
             if file == null {
                 panic("a source default has no declaring file")
             }
-            let prior: ?RecordFieldSource = rules.input.record_sources.get(
+            let prior: ?tables::RecordFieldSource = rules.input.types.default_site(
                 declared.source_key(file),
             )
             // These values were folded while indexing field sites, including

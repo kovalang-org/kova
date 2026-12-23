@@ -1,0 +1,140 @@
+//! The values the package's fields get when a literal leaves them out, by the
+//! file and place of the field.
+
+import std::mem
+import kova_compiler::checked
+
+// A field's line, and its default where that is a plain literal.
+pub struct RecordFieldSource {
+    pub line: u32,
+    pub leaf: ?RecordDefault = null,
+}
+
+pub enum RecordDefault {
+    Integer {
+        value: checked::Int128,
+    },
+    Boolean {
+        value: bool,
+    },
+    Null,
+    Text {
+        value: String,
+    },
+}
+
+pub fn (s: TypeStore).default_site(key: u64) ?RecordFieldSource in s {
+    return s.field_sites.get(key)
+}
+
+// The root of the folded default in `default_values`.
+pub fn (s: TypeStore).default_root(key: u64) ?u32 {
+    return s.defaults.roots.get(key)
+}
+
+pub fn (s: TypeStore).default_values() Constants in s {
+    return s.defaults.values
+}
+
+// Its declaration has an error, which was reported there.
+pub fn (s: TypeStore).default_erred(key: u64) bool {
+    return s.defaults.erred.contains(key)
+}
+
+// The calls its expression makes.
+pub fn (s: TypeStore).default_calls(key: u64) ?Set<DefaultCall> in s {
+    return s.defaults.calls.get(key)
+}
+
+// The types of the values inside it that end with it.
+pub fn (s: TypeStore).default_ends(key: u64) []checked::Type in s {
+    let run: ?checked::Run<checked::Type> = s.defaults.ends.get(key)
+    if run == null {
+        return []
+    }
+    return s.defaults.end_types[usize(run.start)..<usize(run.end())]
+}
+
+// Whether the defaults are being checked, which keeps the calls they make.
+pub fn (s: TypeStore).collecting_defaults() bool {
+    return s.defaults.collecting
+}
+
+pub fn (s: mut TypeStore)->collect_defaults(on: bool) {
+    s.defaults.collecting = on
+}
+
+pub fn (s: mut TypeStore)->set_field_sites(sites: own Map<u64, RecordFieldSource>) {
+    s.field_sites = own sites
+}
+
+pub fn (s: mut TypeStore)->put_default_calls(key: u64, calls: own Set<DefaultCall>) {
+    s.defaults.calls->put(key, own calls)
+}
+
+pub fn (s: mut TypeStore)->refuse_default(key: u64) {
+    s.defaults.erred->add(key)
+}
+
+pub fn (s: mut TypeStore)->put_default(key: u64, out: checked::Bodies, value: checked::ExprId) {
+    let part: u32 = s.defaults.values->store_literal(out, value)
+    s.defaults.roots->put(key, part)
+}
+
+// Keeps a default that may hold values with a cleanup of their own.
+pub fn (s: mut TypeStore)->fold_default(key: u64, out: checked::Bodies, value: checked::ExprId) {
+    var defaults: PackageDefaults = mem::replace(mut s.defaults, PackageDefaults{ .. })
+    let begin = u32(defaults.end_types.len())
+    let part: u32 = defaults.values->fold_literal(out, value, s, mut defaults.end_types)
+    let end = u32(defaults.end_types.len())
+    if end > begin + 1 {
+        let run = checked::Run<checked::Type>{ start: begin + 1, count: end - begin - 1 }
+        defaults.ends->put(key, run)
+    }
+    defaults.roots->put(key, part)
+    s.defaults = own defaults
+}
+
+// Hands the folded defaults to the library made of them.
+pub fn (s: mut TypeStore)->publish_defaults(p: mut LivePrefix) {
+    p.defaults = mem::replace(mut s.defaults, PackageDefaults{ .. })
+}
+
+pub fn (value: RecordDefault).make(out: mut checked::Bodies, t: checked::Type) checked::ExprId {
+    let kind: checked::ExprKind
+    var static_text: bool = false
+    match value {
+        RecordDefault.Integer => kind = checked::ExprKind.Int{ value: value.value }
+        RecordDefault.Boolean => kind = checked::ExprKind.Bool{ value: value.value }
+        RecordDefault.Null => kind = checked::ExprKind.Null
+        RecordDefault.Text => {
+            static_text = true
+            kind = checked::ExprKind.String{ text: out->intern(value.value) }
+        }
+    }
+    var maybe: bool = t.is_optional()
+    match kind {
+        checked::ExprKind.Null => maybe = false
+        _ => {}
+    }
+    let item: checked::Type
+    if maybe {
+        item = t.item()
+    } else {
+        item = t
+    }
+    let id: checked::ExprId = out->add_expr(
+        checked::Expr{
+            type: item,
+            kind: kind,
+            intent: checked::Intent{ static_string: static_text, .. },
+            ..
+        },
+    )
+    if maybe {
+        return out->add_expr(
+            checked::Expr{ type: t, kind: checked::ExprKind.Wrap{ operand: id }, .. },
+        )
+    }
+    return id
+}
