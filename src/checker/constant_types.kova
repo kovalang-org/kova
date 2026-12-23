@@ -5,29 +5,22 @@ import kova_compiler::diag
 import kova_compiler::tables
 
 fn (c: mut Rules)->const_type(k: usize) !tables::BodyError {
-    if (
-        k >= c.input.consts.values.declarations.len()
-        || c.input.consts.values.declarations[k].type_state != tables::ConstState.Unchecked
-    ) {
+    if c.input.types.constant_type_state(k) != tables::ConstState.Unchecked {
         return
     }
-    c.input.consts.values.declarations[k].type_state = tables::ConstState.Checking
     let outer: ?ConstantScope = c->enter_constant(k)
-    // A length in its type can lead back to a constant that reads this one.
-    c.input.consts.values.stack->push(u32(k))
+    c.input.types->begin_constant_type(k)
     let result: checked::Type!tables::BodyError = c->resolve_constant_type(k)
-    c.input.consts.values.stack->pop()
     c->leave_constant(own outer)
-    c.input.consts.values.declarations[k].type_state = tables::ConstState.Checked
     if result.error != null {
+        c.input.types->end_constant_type(k, null)
         return result.error
     }
-    c.input.consts.values.rows[k].type = result
-    c.input.consts.rows[k].type = result
+    c.input.types->end_constant_type(k, result)
 }
 
 fn (c: mut Rules)->resolve_constant_type(k: usize) checked::Type!tables::BodyError {
-    let slot: usize = c.input.consts.values.declarations[k].slot
+    let slot: usize = c.input.types.constant_declaration(k)
     let d: ast::Decl = c.file.decls[slot].clone()
     let decl: ast::Const
     match d {
@@ -90,14 +83,11 @@ pub fn (c: mut Rules)->const_length(name: ast::Name) ?RulesLength!tables::BodyEr
     if slot == null {
         return null
     }
-    if slot < c.input.consts.frozen {
+    if slot < c.input.types.first_constant() {
         return try c->length_of(name, slot)
     }
-    let k: usize = usize(slot - c.input.consts.frozen)
-    if (
-        k < c.input.consts.values.declarations.len()
-        && c.input.consts.values.declarations[k].type_state == tables::ConstState.Checking
-    ) {
+    let k: usize = usize(slot - c.input.types.first_constant())
+    if c.input.types.constant_type_state(k) == tables::ConstState.Checking {
         c->report(
             name.start,
             "constant-cycle",
@@ -107,19 +97,16 @@ pub fn (c: mut Rules)->const_length(name: ast::Name) ?RulesLength!tables::BodyEr
         return RulesLength{ type: checked::ERR, .. }
     }
     try c->const_type(k)
-    c.input.consts.rows[k].used = true
-    if k < c.input.consts.values.rows.len() {
-        c.input.consts.values.rows[k].read_by_constant = true
-    }
-    let t: checked::Type = c.input.consts.rows[k].type
+    c.input.types->mark_constant_used(slot)
+    let t: checked::Type = c.input.types.constant_row(k).type
     if c.input.types.aggregate_const_type(t) {
         return RulesLength{ type: t, .. }
     }
-    if c.input.consts.rows[k].state != tables::ConstState.Checked {
-        let resolving: bool = c.input.consts.values.resolving
-        c.input.consts.values.resolving = true
+    if c.input.types.constant_row(k).state != tables::ConstState.Checked {
+        var length = true
+        c.input.types->exchange_length(mut length)
         let result: !tables::BodyError = c->check_constant(k)
-        c.input.consts.values.resolving = resolving
+        c.input.types->exchange_length(mut length)
         if result.error != null {
             return result.error
         }

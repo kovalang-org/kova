@@ -14,7 +14,6 @@ test "declaration constants resolve forward lengths and report cycles" (io: std:
     )
     c.file = try parser::parse(mut c.src, mut c.diags, io)
     testing::expect(c.diags.items.len() == 0)
-    c.input.consts.values = tables::Constants.of(c.file, c.src)
     c.input.types->append(
         tables::TypeRow{
             name: tables::SLICE_DECL,
@@ -23,22 +22,22 @@ test "declaration constants resolve forward lengths and report cycles" (io: std:
             ..
         },
     )
-    try c->prepare_constant_rows()
+    try c->index_own_constants()
     // No package here says which file declares them.
-    for row in mut c.input.consts.rows {
-        row.access.public = true
-    }
+    c.input->publish_constants()
     try c->const_type(0)
-    let t: checked::Type = c.input.consts.rows[0].type
+    let t: checked::Type = c.input.types.constant_row(0).type
     testing::expect(c.input.types.array_item(t) == checked::TYPE_U8)
-    testing::expect(c.input.consts.rows[1].used && c.input.consts.values.rows[1].value.low == 2)
+    testing::expect(
+        c.input.types.constant_row(1).used && c.input.types.worked_constants()[1].value.low == 2,
+    )
     try c->const_type(2)
     try c->check_constant(3)
     testing::expect(c.diags.items.len() == 2)
     testing::expect(
         c.diags.items[0].name == "constant-cycle" && c.diags.items[1].name == "constant-cycle",
     )
-    testing::expect(c.input.consts.values.stack.len() == 0)
+    testing::expect(c.input.types.open_constant() == null)
 }
 
 test "a long chain of constants takes no call for each" (io: std::Io) {
@@ -50,15 +49,12 @@ test "a long chain of constants takes no call for each" (io: std::Io) {
     var c: Rules = trial_rules()
     c.src = diag::Source.init("links.kova", own text)
     c.file = try parser::parse(mut c.src, mut c.diags, io)
-    c.input.consts.values = tables::Constants.of(c.file, c.src)
-    try c->prepare_constant_rows()
+    try c->index_own_constants()
     // No package here says which file declares them.
-    for row in mut c.input.consts.rows {
-        row.access.public = true
-    }
+    c.input->publish_constants()
     try c->check_constant(0)
-    testing::expect(c.diags.items.len() == 0 && c.input.consts.values.stack.len() == 0)
-    testing::expect(c.input.consts.values.rows[0].value.low == 7)
+    testing::expect(c.diags.items.len() == 0 && c.input.types.open_constant() == null)
+    testing::expect(c.input.types.worked_constants()[0].value.low == 7)
 }
 
 test "constant annotations keep package names across length reads and missing types" (io: std::Io) {
@@ -68,7 +64,6 @@ test "constant annotations keep package names across length reads and missing ty
         "type Count = u32\nconst TABLE: [SIZE]Count = [1, 2]\nconst SIZE: Count = 2\nconst BAD: Missing = 0\nconst LAST: Count = 3\n",
     )
     c.file = try parser::parse(mut c.src, mut c.diags, io)
-    c.input.consts.values = tables::Constants.of(c.file, c.src)
     let units: [_]tables::Unit = [tables::Unit{ src: c.src.clone(), file: c.file.clone(), .. }]
     var names: Declared = try collect_scopes(units, tables::Request{ .. }, null, mut c.diags)
     c.input.types->set_std_source(tables::SourceRef.Std{ index: 0 })
@@ -77,15 +72,17 @@ test "constant annotations keep package names across length reads and missing ty
     c.input.modules = own names.modules
     c.input.type_names = own names.types
     c.input.alias_targets = own names.aliases
-    try c->prepare_constant_rows()
+    try c->index_own_constants()
     try c->const_type(0)
-    testing::expect(c.input.consts.rows[1].used)
-    testing::expect(c.input.types.array_item(c.input.consts.rows[0].type) == checked::TYPE_U32)
+    testing::expect(c.input.types.constant_row(1).used)
+    testing::expect(
+        c.input.types.array_item(c.input.types.constant_row(0).type) == checked::TYPE_U32,
+    )
     try c->const_type(2)
-    testing::expect(c.input.consts.rows[2].type == checked::ERR)
+    testing::expect(c.input.types.constant_row(2).type == checked::ERR)
     testing::expect((try c.input.type_names.get(null, "Missing")) == null)
     try c->const_type(3)
-    testing::expect(c.input.consts.rows[3].type == checked::TYPE_U32)
+    testing::expect(c.input.types.constant_row(3).type == checked::TYPE_U32)
 }
 
 test "declaration defaults coerce optionals and reject indirect storage" (io: std::Io) {
@@ -148,10 +145,8 @@ test "missing type trials preserve errors in later constants they read" (io: std
     var c: Rules = trial_rules()
     c.src = diag::Source.init("values.kova", "const FIRST = SECOND\nconst SECOND: u32 = \"a\"\n")
     c.file = try parser::parse(mut c.src, mut c.diags, io)
-    c.input.consts.values = tables::Constants.of(c.file, c.src)
-    try c->prepare_constant_rows()
-    c.input.consts.rows[0].access.public = true
-    c.input.consts.rows[1].access.public = true
+    try c->index_own_constants()
+    c.input->publish_constants()
     try c->check_constant(0)
     testing::expect(c.diags.items.len() == 2)
     testing::expect(c.diags.items[0].name == "type-mismatch")
@@ -174,7 +169,8 @@ test "private constants name public alternatives in dependency order" (io: std::
     for d in file.decls {
         match d {
             ast::Decl.Const => {
-                c.input.consts.rows->push(
+                var table: tables::PackageConsts = c.input->lend_constants()
+                table.rows->push(
                     tables::ConstantRow{
                         start: d.value.start,
                         name_start: d.value.name.start,
@@ -186,6 +182,7 @@ test "private constants name public alternatives in dependency order" (io: std::
                         ..
                     },
                 )
+                c.input.types->exchange_constants(mut table)
             }
             _ => panic("expected constant")
         }

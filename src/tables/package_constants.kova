@@ -1,0 +1,287 @@
+//! The package's constants, by slot, and the state of working out their
+//! values: a constant's type and value are asked for in any order, and one
+//! that is being worked out finds a circle.
+
+import std::mem
+import kova_compiler::ast
+import kova_compiler::checked
+import kova_compiler::diag
+import kova_compiler::std_assets
+
+// The slot of the package's first constant: those below it are installed.
+pub fn (s: TypeStore).first_constant() u32 {
+    return s.constants.frozen
+}
+
+pub fn (s: TypeStore).constants_end() u32 {
+    return s.constants.frozen + u32(s.constants.rows.len())
+}
+
+// The slot of the constant `key`, as `module::NAME`.
+pub fn (s: TypeStore).constant_slot(key: String) ?u32!RowError {
+    return try s.constants.by_name.get(s.prefix, key)
+}
+
+pub fn (s: TypeStore).module_constant(modules: Modules, m: u32, name: String) ?u32!RowError {
+    return try s.constants.by_name.in_module(s.prefix, modules, m, name)
+}
+
+pub fn (s: TypeStore).constant_names() Names in s {
+    return s.constants.by_name
+}
+
+// The constant at `slot`, which the package declares.
+pub fn (s: TypeStore).package_constant(slot: u32) ConstantRow in s {
+    return s.constants.rows[usize(slot - s.constants.frozen)]
+}
+
+// Every constant of the package, from `first_constant`.
+pub fn (s: TypeStore).package_constants() []ConstantRow in s {
+    return s.constants.rows
+}
+
+pub fn (s: TypeStore).constant_at(slot: u32) ConstantRow!BodyError {
+    if slot >= s.constants.frozen {
+        return s.package_constant(slot).clone()
+    }
+    if s.prefix == null {
+        return BodyError.PrefixDamage
+    }
+    let row: ConstantRow!RowError = s.prefix.constant_row(slot)
+    if row.error != null {
+        return BodyError.PrefixDamage
+    }
+    return row
+}
+
+pub fn (s: TypeStore).constant_part(root: u32) ConstPart in s {
+    return s.constants.values.parts[usize(root)]
+}
+
+pub fn (s: TypeStore).constant_values() Constants in s {
+    return s.constants.values
+}
+
+// Lends the constants of a file, or of a pass that works out some of them; a
+// second call puts both back.
+pub fn (s: mut TypeStore)->exchange_constants(table: mut PackageConsts) {
+    mem::swap(mut s.constants, mut table)
+}
+
+pub fn (s: mut TypeStore)->mark_constant_used(slot: u32) {
+    if slot < s.constants.frozen {
+        return
+    }
+    let k = usize(slot - s.constants.frozen)
+    s.constants.rows[k].used = true
+    if k < s.constants.values.rows.len() {
+        s.constants.values.rows[k].read_by_constant = true
+    }
+}
+
+// A default reads the constant, or an array's length does.
+pub fn (s: mut TypeStore)->use_constant(slot: u32) {
+    if slot >= s.constants.frozen {
+        s.constants.rows[usize(slot - s.constants.frozen)].used = true
+    }
+}
+
+// Below, a constant is named by its place among the package's own.
+
+pub fn (s: TypeStore).constant_row(k: usize) ConstantRow in s {
+    return s.constants.rows[k]
+}
+
+// The constants whose values are worked out here, the first of the package's.
+pub fn (s: TypeStore).worked_constants() []Constant in s {
+    return s.constants.values.rows
+}
+
+// Whether `k` still has a value to work out.
+pub fn (s: TypeStore).constant_unread(k: usize) bool {
+    return (
+        k < s.constants.values.rows.len()
+        && s.constants.values.rows[k].state == ConstState.Unchecked
+    )
+}
+
+// Where the type of `k` stands; null where its declaration isn't here.
+pub fn (s: TypeStore).constant_type_state(k: usize) ?ConstState {
+    if k >= s.constants.values.declarations.len() {
+        return null
+    }
+    return s.constants.values.declarations[k].type_state
+}
+
+// The place of `k` among the declarations of its file.
+pub fn (s: TypeStore).constant_declaration(k: usize) usize {
+    return s.constants.values.declarations[k].slot
+}
+
+pub fn (s: TypeStore).constant_name(src: diag::Source, k: usize) String {
+    return s.constants.values.cycle_name(src, u32(k))
+}
+
+// The constant whose type or value is being worked out, the innermost one.
+pub fn (s: TypeStore).open_constant() ?usize {
+    let n: usize = s.constants.values.stack.len()
+    if n == 0 {
+        return null
+    }
+    return usize(s.constants.values.stack[n - 1])
+}
+
+// An array's length is worked out, which takes no struct or enum.
+pub fn (s: TypeStore).in_length() bool {
+    return s.constants.values.resolving
+}
+
+pub fn (s: mut TypeStore)->exchange_length(on: mut bool) {
+    mem::swap(mut s.constants.values.resolving, mut on)
+}
+
+pub fn (s: mut TypeStore)->begin_constant_type(k: usize) {
+    s.constants.values.declarations[k].type_state = ConstState.Checking
+    // A length in its type can lead back to a constant that reads this one.
+    s.constants.values.stack->push(u32(k))
+}
+
+pub fn (s: mut TypeStore)->end_constant_type(k: usize, t: ?checked::Type) {
+    s.constants.values.stack->pop()
+    s.constants.values.declarations[k].type_state = ConstState.Checked
+    if t != null {
+        s.constants.values.rows[k].type = t
+        s.constants.rows[k].type = t
+    }
+}
+
+pub fn (s: mut TypeStore)->read_constant(k: usize) {
+    s.constants.values.rows[k].read_by_constant = true
+}
+
+pub fn (s: mut TypeStore)->begin_constant(k: usize) {
+    s.constants.values.rows[k].state = ConstState.Checking
+    s.constants.values.stack->push(u32(k))
+}
+
+// Leaves `k`, the innermost, without a value.
+pub fn (s: mut TypeStore)->stop_constant(k: usize) {
+    s.constants.values.rows[k].state = ConstState.Unchecked
+    s.constants.values.stack->pop()
+}
+
+// `value`, of the innermost constant `k`; it has an error where its type is
+// `ERR`.
+pub fn (s: mut TypeStore)->end_constant(k: usize, out: checked::Bodies, value: checked::ExprId) {
+    s.constants.values.stack->pop()
+    let expr: checked::Expr = out.expr(value)
+    let root: ?u32
+    if expr.type != checked::ERR {
+        root = s.constants.values->store_literal(out, value)
+    } else {
+        root = null
+    }
+    s.constants.rows[k].type = expr.type
+    s.constants.rows[k].value = root
+    s.constants.rows[k].state = ConstState.Checked
+    let row: mut Constant = mut s.constants.values.rows[k]
+    row.type = expr.type
+    match expr.kind {
+        checked::ExprKind.Int => row.value = expr.kind.value
+        checked::ExprKind.Bool => {
+            if expr.kind.value {
+                row.value = checked::Int128.of_u64(1)
+            }
+        }
+        checked::ExprKind.String => row.text = String.over(out.text(expr.kind.text)).clone()
+        _ => row.folded = root
+    }
+    row.state = ConstState.Checked
+}
+
+pub fn (s: mut TypeStore)->refuse_constant(k: usize, why: own String) {
+    s.constants.values.rows[k].state = ConstState.Refused
+    s.constants.values.rows[k].why = own why
+}
+
+pub fn (s: mut TypeStore)->set_constant_origin(k: usize, origin: own ?ConstantOrigin) {
+    s.constants.rows[k].c_from = origin.clone()
+    s.constants.values.declarations[k].origin = own origin
+}
+
+// `k` leads back to itself through what is being worked out.
+pub fn (s: TypeStore).constant_circle(
+    src: diag::Source,
+    k: usize,
+    at: u32,
+    diags: mut diag::DiagnosticList,
+) {
+    s.constants.values.constant_cycle(src, u32(k), at, mut diags)
+}
+
+// Use the same slot namespace as body reads, including the installed prefix.
+pub fn (s: mut TypeStore)->index_worked_constants(
+    src: diag::Source,
+    home: SourceRef,
+    in_test_file: bool,
+    files: Files,
+) !BodyError {
+    let prefix: ?Prefix = s.prefix
+    if prefix != null {
+        let n: usize!RowError = prefix.count(std_assets::PrefixSection.Constants)
+        if n.error != null {
+            return BodyError.PrefixDamage
+        }
+        s.constants.frozen = u32(n)
+    }
+    for i, row in s.constants.values.rows {
+        let key: String = key_of(src.prefix(), row.name.text(src))
+        let slot: u32 = s.constants.frozen + u32(i)
+        let claimed: ?u32!RowError = s.constants.by_name->claim(prefix, key, slot)
+        if claimed.error != null {
+            return BodyError.PrefixDamage
+        }
+        let root: ?u32
+        if row.state == ConstState.Checked && row.type != checked::ERR && row.folded == null {
+            let text: ?String = row.text
+            if text != null {
+                s.constants.values.parts->push(ConstPart.Text{ bytes: text.clone() })
+            } else {
+                s.constants.values.parts->push(ConstPart.Scalar{ type: row.type, bits: row.value })
+            }
+            root = u32(s.constants.values.parts.len() - 1)
+        } else {
+            root = row.folded
+        }
+        s.constants.rows->push(
+            ConstantRow{
+                start: row.name.start,
+                name_start: row.name.start,
+                access: MemberAccess{ src: home, public: row.public, in_test_file: in_test_file },
+                type: row.type,
+                value: root,
+                state: row.state,
+                line: src.line_col(row.name.start).line,
+                ..
+            },
+        )
+    }
+    // These rows already folded in their own files. Keep their slots out of
+    // the local declaration run and their names out of the bare-name s.constants.
+    for row in s.constants.values.qualified {
+        let file: ?u32 = row.access.src.declaration_unit()
+        let decl: ?ast::Const = row.decl
+        if file == null || decl == null {
+            panic("expected a source constant")
+        }
+        let from: diag::Source = files.source(usize(file))
+        let key: String = key_of(from.prefix(), decl.name.text(from))
+        let slot: u32 = s.constants.frozen + u32(s.constants.rows.len())
+        let claimed: ?u32!RowError = s.constants.by_name->claim(prefix, key, slot)
+        if claimed.error != null {
+            return BodyError.PrefixDamage
+        }
+        s.constants.rows->push(row.clone())
+    }
+    s.constants.values.qualified->clear()
+}
