@@ -127,13 +127,17 @@ def check_snapshot(job, want, build_only):
     with job.action('check'):
         argv = [job.kova, 'check', *([] if job.dev else ['--release']), job.target]
         # A read of the checker's tables that nobody notes (src/cells) stops the compiler. The bodies are checked last
-        # to first, and each must say what it says in the ordinary pass, where they are checked first to last.
+        # to first, and each must say what it says when they are checked first to last.
         code, out, err = job.command(argv, job.cwd, job.env | {
             'KOVA_INTERNAL_RECORD_READS': '1', 'KOVA_INTERNAL_CHECK_BACKWARDS': '1'})
+        forwards = job.command(argv, job.cwd, job.env) if b'[' in out else (code, out, err)
     if inputs(job.cwd) != before or (job.dev and re.search(rb'^(?:formatted|typed)  ', out, re.M)):
         problem = 'check rewrote its input'
     elif not matches(want, build_only, code, out, err, job.name):
         problem = f'check ended with {case_snapshot.last_line(out)!r}, exit {code}; snapshot: {want!r}'
+    elif (forwards[0], sorted(forwards[1].splitlines())) != (code, sorted(out.splitlines())):
+        # Messages at one place may stand in either order.
+        problem = f'check says something else first to last:\n{forwards[1].decode(errors="replace")}\nand last to first:'
     else:
         return None
     return f'{problem}\n{(out + err).decode(errors="replace")}'

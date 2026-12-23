@@ -471,6 +471,18 @@ class CheckCases(unittest.TestCase):
         self.assertEqual(len(actions), 1)
         self.assertIn('rewrote', message)
 
+    def test_messages_must_not_depend_on_the_order_the_bodies_are_checked_in(self):
+        (self.case / 'main.kova').touch()
+        self.expected.write_bytes(b'error[a]: x\nerror[a]: y\n2 errors\nexit: 1\n')
+        compiler = self.root / 'compiler'
+        for backwards, status in ('y x', 'pass'), ('x z', 'fail'):
+            compiler.write_text(f'#!/bin/sh\nset -- x y\n[ -z "$KOVA_INTERNAL_CHECK_BACKWARDS" ] || set -- {backwards}\n'
+                                'printf "error[a]: %s\\nerror[a]: %s\\n2 errors\\n" "$@"\nexit 1\n')
+            compiler.chmod(0o700)
+            with self.subTest(status=status), TemporaryDirectory() as work:
+                row, actions, _ = check_cases.check(compiler, self.case, Path(work), self.root / 'shared')
+                self.assertEqual((row['status'], len(actions)), (status, 1))
+
     def test_native_written_requires_direct_guarded_execution(self):
         target = 'linux-arm64'
         argv = ['check_cases.py', str(self.expected), str(self.root), '--mode=written-static',
