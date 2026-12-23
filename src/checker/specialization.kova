@@ -2,7 +2,9 @@
 //! the body store is recycled;
 //! only emission needs a concrete body copy.
 
+import std
 import kova_compiler::ast
+import kova_compiler::cells
 import kova_compiler::checked
 import kova_compiler::diag
 import kova_compiler::tables
@@ -35,6 +37,32 @@ struct InstancePath {
     root: ?InstanceRoot,
 }
 
+// What the pass over the instances works through. Each has a reader of its own, one for each part
+// where others are visited in between, and rests on what those noted.
+enum VisitKind implements std::Equality {
+    // A body that is no template, by its slot.
+    Function,
+    // By its ordinal.
+    Test,
+    // By its place among the instances.
+    Instance,
+    // What a type holds, and its own functions that nobody names: by its row.
+    Type,
+    // What formatting a value takes: by its type.
+    Format,
+}
+
+struct Asker {
+    kind: VisitKind,
+    of: u64,
+}
+
+// `by` had `made` visited, whoever else had before.
+struct VisitEdge {
+    by: Asker,
+    made: Asker,
+}
+
 struct CheckMono {
     retained: Map<usize, checked::Bodies> = Map<usize, checked::Bodies>.new(),
     walk: WitnessReplay,
@@ -49,6 +77,35 @@ struct CheckMono {
     checking: bool = false,
     unseen: Set<u32> = Set<u32>.new(),
     unformatted: List<checked::Type> = List<checked::Type>.new(),
+    // Who is visited now.
+    visit: ?Asker = null,
+    // Who asked for what, while reads are recorded.
+    edges: List<VisitEdge> = List<VisitEdge>.new(),
+    records: bool = false,
+}
+
+fn (m: mut CheckMono)->begin(kind: VisitKind, of: u64) cells::Reader {
+    m.visit = Asker{ kind: kind, of: of }
+    return cells::Reader.begin()
+}
+
+fn (m: mut CheckMono)->asks_for(kind: VisitKind, of: u64) {
+    if m.records && m.visit != null {
+        m.edges->push(VisitEdge{ by: m.visit, made: Asker{ kind: kind, of: of } })
+    }
+}
+
+fn (m: mut CheckMono)->asks_for_type(t: checked::Type) {
+    let b: checked::Type = t.base()
+    if b.is_union() {
+        m->asks_for_type(b.union_value())
+        m->asks_for_type(b.union_error())
+        return
+    }
+    let i: ?u32 = b.named_index()
+    if i != null {
+        m->asks_for(VisitKind.Type, u64(i))
+    }
 }
 
 fn (m: CheckMono).growing(c: mut Rules, at_instance: usize) bool!tables::BodyError {
@@ -77,6 +134,9 @@ fn (m: mut CheckMono)->use_type(t: checked::Type) {
     if t == checked::ERR {
         return
     }
+    if m.records {
+        m->asks_for_type(t)
+    }
     if m.reached || m.checking {
         m.walk->hold_type(t)
     } else if m.every {
@@ -94,6 +154,7 @@ fn (m: mut CheckMono)->use_type(t: checked::Type) {
 }
 
 fn (m: mut CheckMono)->add_format(t: checked::Type) {
+    m->asks_for(VisitKind.Format, t.word())
     if m.reached || m.checking {
         m.walk->add_format(t)
     } else if m.every && !m.unformatted.contains(t) {
@@ -186,6 +247,7 @@ fn (m: mut CheckMono)->call_via(
         )
     }
     if found != null {
+        m->asks_for(VisitKind.Instance, u64(found))
         if m.reached && !m.walk.instances[found].reached {
             m.paths[found].root = root
             m.walk.instances[found].reached = true
@@ -224,6 +286,7 @@ fn (m: mut CheckMono)->call_via(
         m.walk.std_rows->put(slot, local)
     }
     let i: usize = m.walk.instances.len()
+    m->asks_for(VisitKind.Instance, u64(i))
     let same: ?usize = m.walk.by_argument.get(key)
     m.walk.by_argument->put(key, i)
     m.walk.instances->push(
@@ -642,7 +705,9 @@ fn (m: mut CheckMono)->visit_edges(
 fn (m: mut CheckMono)->drain(c: mut Rules, templates: mut StdTemplates) !tables::BodyError {
     let was: bool = m.reached
     for let i = m.walk.pending->pop() {
+        let reader: cells::Reader = m->begin(VisitKind.Instance, u64(i))
         let result: !tables::BodyError = m->visit_instance(mut c, mut templates, i)
+        (own reader).end()
         if result.error != null {
             m.reached = was
             return result.error
@@ -652,6 +717,7 @@ fn (m: mut CheckMono)->drain(c: mut Rules, templates: mut StdTemplates) !tables:
     m.to = checked::Run<checked::Type>{ .. }
     c.input.types.blame = null
     m.current = null
+    m.visit = null
     m.reached = was
 }
 
@@ -717,25 +783,23 @@ fn (m: mut CheckMono)->visit_declared(
     i: usize,
     templates: mut StdTemplates,
 ) !tables::BodyError {
-    if (
-        m.walk.rows[i].visited
-        || c.input.types.package_signatures()[i].callee.type_params.len() != 0
-    ) {
+    if m.walk.rows[i].visited {
         return
     }
     let slot: u32 = m.walk.prefix + u32(i)
-    try m->visit_body(mut c, i, slot, mut templates)
+    let reader: cells::Reader = m->begin(VisitKind.Function, u64(slot))
+    if c.input.types.loaded_declaration(slot).callee.type_params.len() != 0 {
+        return
+    }
+    try m->visit_body(mut c, i, slot)
+    (own reader).end()
+    try m->drain(mut c, mut templates)
 }
 
 // The validation walk stores a body's demands instead of the emitted copy.
 // Read its source, publish the resolved walk and visit the result's needs
 // under the same declaration key as the corresponding function row.
-fn (m: mut CheckMono)->visit_body(
-    c: mut Rules,
-    i: usize,
-    slot: u32,
-    templates: mut StdTemplates,
-) !tables::BodyError {
+fn (m: mut CheckMono)->visit_body(c: mut Rules, i: usize, slot: u32) !tables::BodyError {
     m.walk.rows[i].visited = true
     m.reached = m.walk.rows[i].reached
     let ret: ?checked::Type = (try c->signature_row(c.signature_scan_key(slot))).callee.types.ret
@@ -746,7 +810,6 @@ fn (m: mut CheckMono)->visit_body(
     if ret != null {
         m->use_type(ret)
     }
-    try m->drain(mut c, mut templates)
 }
 
 fn (m: mut CheckMono)->visit_test(
@@ -755,7 +818,9 @@ fn (m: mut CheckMono)->visit_test(
     templates: mut StdTemplates,
 ) !tables::BodyError {
     let run: checked::Range = m.walk.tests[i].demands
+    let reader: cells::Reader = m->begin(VisitKind.Test, u64(i))
     try m->visit_edges(mut c, run, null)
+    (own reader).end()
     try m->drain(mut c, mut templates)
 }
 
@@ -764,6 +829,7 @@ fn (m: mut CheckMono)->format_type(
     t: checked::Type,
     templates: mut StdTemplates,
 ) !tables::BodyError {
+    var reader: cells::Reader = m->begin(VisitKind.Format, t.word())
     if t.is_optional() {
         m->add_format(t.item())
         return
@@ -786,7 +852,9 @@ fn (m: mut CheckMono)->format_type(
         let f: ?u32 = try c->find_attached(k, "format")
         if f != null {
             try m->instantiate_implementation(mut c, k, f, null, tables::BlameRoute.Format)
+            (own reader).end()
             try m->drain(mut c, mut templates)
+            reader = m->begin(VisitKind.Format, t.word())
             if c.input.types.format_is_literal(info.decl(k)) {
                 return
             }
@@ -806,6 +874,7 @@ fn (m: mut CheckMono)->format_type(
 
 fn (m: mut CheckMono)->hold_all(c: mut Rules) !tables::BodyError {
     for let k = m.walk.pending_types->pop() {
+        let reader: cells::Reader = m->begin(VisitKind.Type, u64(k))
         let info: tables::TypeRow = try c->table_type_at(k)
         if info.open || info.param || info.pointer {
             continue
@@ -818,6 +887,7 @@ fn (m: mut CheckMono)->hold_all(c: mut Rules) !tables::BodyError {
                 m->use_type(f.type)
             }
         }
+        (own reader).end()
     }
 }
 
@@ -826,6 +896,7 @@ fn (m: mut CheckMono)->held_methods(
     k: u32,
     templates: mut StdTemplates,
 ) !tables::BodyError {
+    let reader: cells::Reader = m->begin(VisitKind.Type, u64(k))
     let info: tables::TypeRow = try c->table_type_at(k)
     if info.open || info.param || info.iface != null {
         return
@@ -834,11 +905,13 @@ fn (m: mut CheckMono)->held_methods(
     let d: tables::TypeRow = try c->table_type_at(decl)
     let tags: u8 = d.std_ifaces
     let drops: bool = d.drops
+    (own reader).end()
     let t: checked::Type = checked::Type.of_named(k)
     for tag in [tables::EQ_TAG, tables::ORD_TAG, tables::HASH_TAG] {
         if (tags & tables::std_bit(tag)) == 0 {
             continue
         }
+        let part: cells::Reader = m->begin(VisitKind.Type, u64(k))
         if tag == tables::EQ_TAG && try c->unequal(t) != null {
             continue
         }
@@ -875,10 +948,12 @@ fn (m: mut CheckMono)->held_methods(
             slot = at.callee.slot
         }
         try m->instantiate_implementation(mut c, k, slot, null, via)
+        (own part).end()
         try m->drain(mut c, mut templates)
     }
     if drops {
         for name in ["cleanup", "clone"] {
+            let part: cells::Reader = m->begin(VisitKind.Type, u64(k))
             let via: tables::BlameRoute
             if name == "clone" {
                 if try c->types_uncloned(t) != null {
@@ -891,6 +966,7 @@ fn (m: mut CheckMono)->held_methods(
             let slot: ?u32 = try c->find_attached(k, name)
             if slot != null {
                 try m->instantiate_implementation(mut c, k, slot, null, via)
+                (own part).end()
                 try m->drain(mut c, mut templates)
             }
         }
