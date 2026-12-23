@@ -51,7 +51,7 @@ static void sha256_last(uint64_t total, uint32_t n, const uint8_t *in, uint32_t 
     uint32_t size = n < 56 ? 64 : 128;
     memcpy(end, in, n);
     end[n] = 0x80;
-    for (uint32_t i = 0; i < 8; i++) end[size - 1 - i] = (uint8_t)(total * 8 >> 8 * i);
+    store64_be(end + size - 8, total * 8);
     sha256_blocks(size, end, st);
 }
 
