@@ -2,3 +2,4 @@
 #include "src/host/host.h"
 #include "src/hosted/hosted.h"
 #include "src/hosted/pages.test.h"
+#include "src/cells/notes.h"

@@ -1,0 +1,216 @@
+//! What the compiler's tables keep their items in. An item can't be had from one without
+//! noting who asked: a function that gives an item out, or says that there is none, notes the
+//! question first. A lookup that finds nothing is a question like any other, as a declaration
+//! added later changes its answer. Whole tables, their lengths and every write need
+//! `Declarations`, which a check of a body never holds.
+//!
+//! Each thread has one `Reader` at a time. While reads are recorded, a
+//! read without one stops the compiler once the declarations are closed.
+import std
+import c
+
+// The right to see whole tables and to write them. A pass over the declarations makes one and
+// hands it on; a check of a body never holds one.
+pub struct Declarations {
+    made: bool,
+}
+
+pub fn Declarations.new() Declarations {
+    return Declarations{ made: true }
+}
+
+// The question a table answers, one for each table.
+pub enum Question {
+    DefaultSite,
+    Home,
+}
+
+fn (q: Question).tag() u32 {
+    match q {
+        Question.DefaultSite => return 0
+        Question.Home => return 1
+    }
+}
+
+// Whose reads are noted, in this thread, until it is dropped.
+pub struct Reader implements std::Cleanup {
+    open: bool,
+}
+
+#c(never_blocks)
+pub fn Reader.begin() Reader {
+    c::kova_notes_begin()
+    return Reader{ open: true }
+}
+
+#c(never_blocks)
+fn (r: mut Reader)->cleanup() {
+    r.open = false
+    c::kova_notes_end()
+}
+
+// A turn of a loop that ends early drops its reader, which ends it too.
+pub fn (r: own Reader).end() {}
+
+// The declarations are all read: until `open_declarations`, each read has a reader.
+#c(never_blocks)
+pub fn close_declarations() {
+    c::kova_notes_close(true)
+}
+
+#c(never_blocks)
+pub fn open_declarations() {
+    c::kova_notes_close(false)
+}
+
+#c(never_blocks)
+fn (q: Question).note(a: u64) {
+    c::kova_notes_row(q.tag(), a)
+}
+
+#c(never_blocks)
+fn (q: Question).note_name(a: u64, name: String) {
+    c::kova_notes_name(q.tag(), a, name.bytes(), name.len())
+}
+
+// Items by their place.
+pub struct Column<T> {
+    items: List<T>,
+    asks: Question,
+}
+
+pub fn Column<T>.new(asks: Question) Column<T> {
+    return Column<T>{ items: List<T>.new(), asks: asks }
+}
+
+pub fn (c: Column<T>).at(i: u32) T in c {
+    c.asks.note(u64(i))
+    return c.items[usize(i)]
+}
+
+// Null past the last item.
+pub fn (c: Column<T>).get(i: u32) ?T in c {
+    c.asks.note(u64(i))
+    if usize(i) >= c.items.len() {
+        return null
+    }
+    return c.items[usize(i)]
+}
+
+pub fn (c: Column<T>).all(_: Declarations) []T in c {
+    return c.items[0..]
+}
+
+pub fn (c: mut Column<T>)->push(_: Declarations, v: own T) {
+    c.items->push(own v)
+}
+
+// Items by a number that isn't their place.
+pub struct Numbered<T> {
+    items: Map<u64, T>,
+    asks: Question,
+}
+
+pub fn Numbered<T>.new(asks: Question) Numbered<T> {
+    return Numbered<T>{ items: Map<u64, T>.new(), asks: asks }
+}
+
+pub fn (n: Numbered<T>).get(key: u64) ?T in n {
+    n.asks.note(key)
+    return n.items.get(key)
+}
+
+pub fn (n: mut Numbered<T>)->put(_: Declarations, key: u64, v: own T) {
+    n.items->put(key, own v)
+}
+
+pub fn (n: mut Numbered<T>)->fill(_: Declarations, items: own Map<u64, T>) {
+    n.items = own items
+}
+
+// Items by name.
+pub struct Index<T> {
+    items: Map<String, T>,
+    asks: Question,
+}
+
+pub fn Index<T>.new(asks: Question) Index<T> {
+    return Index<T>{ items: Map<String, T>.new(), asks: asks }
+}
+
+pub fn (x: Index<T>).get(name: String) ?T in x {
+    x.asks.note_name(0, name)
+    return x.items.get(name)
+}
+
+pub fn (x: mut Index<T>)->put(_: Declarations, name: String, v: own T) {
+    x.items->put(name.clone(), own v)
+}
+
+// What `Members` finds by name.
+pub interface Named {
+    fn (s: Self).is_named(name: String) bool
+}
+
+// The members of one row, a type's fields say, in the order written.
+pub struct Members<T: Named> {
+    items: List<T>,
+    asks: Question,
+}
+
+pub fn Members<T>.of(asks: Question, items: own List<T>) Members<T> {
+    return Members<T>{ items: own items, asks: asks }
+}
+
+// The member `name` of the row `owner`, null for none.
+pub fn (m: Members<T>).named(owner: u32, name: String) ?T in m {
+    m.asks.note_name(u64(owner), name)
+    for x in m.items {
+        if x.is_named(name) {
+            return x
+        }
+    }
+    return null
+}
+
+// Answers worked out once for each number, by whoever asks first.
+pub struct Memo<T> {
+    items: Map<u64, T>,
+    asks: Question,
+}
+
+// An answer being worked out: what is read for it belongs to the answer, which is noted as
+// itself. Dropped with no answer put, its reader's reads aren't all known.
+pub struct Working implements std::Cleanup {
+    key: u64,
+    done: bool = false,
+}
+
+#c(never_blocks)
+fn (w: mut Working)->cleanup() {
+    c::kova_notes_answer(-1)
+    if !w.done {
+        c::kova_notes_lost()
+    }
+}
+
+pub fn Memo<T>.new(asks: Question) Memo<T> {
+    return Memo<T>{ items: Map<u64, T>.new(), asks: asks }
+}
+
+pub fn (m: Memo<T>).get(key: u64) ?T in m {
+    m.asks.note(key)
+    return m.items.get(key)
+}
+
+#c(never_blocks)
+pub fn (m: Memo<T>).begin(key: u64) Working {
+    m.asks.note(key)
+    c::kova_notes_answer(1)
+    return Working{ key: key, .. }
+}
+
+pub fn (m: mut Memo<T>)->put(w: own Working, v: own T) {
+    w.done = true
+    m.items->put(w.key, own v)
+}
