@@ -42,6 +42,14 @@ fn literal_sites(a: ast::Arena, e: ast::ExprRef) u32 {
     }
 }
 
+// The same for an item of an array, which can also be `null`.
+fn untyped_sites(a: ast::Arena, e: ast::ExprRef) u32 {
+    match a.expr(e).kind {
+        ast::ExprKind.Null => return 1
+        _ => return literal_sites(a, e)
+    }
+}
+
 fn typed_place(k: ast::ExprKind) bool {
     match k {
         ast::ExprKind.Name, ast::ExprKind.Field, ast::ExprKind.Index => return true
@@ -189,20 +197,94 @@ fn (p: WalkPeer).takes(a: ast::Arena, e: ast::ExprRef) bool {
     return p.hint != checked::ERR && p.root != null && passes_type(a, p.root, e.index)
 }
 
-fn (s: Walk).literal_peer(
-    b: BodyInput,
+// What a later operand or argument told of the untyped one `at`, which is
+// checked before it. The type may have a name only if no job made it.
+struct WalkLearned {
+    at: u32,
+    type: checked::Type,
+}
+
+fn (s: Walk).learned_type(e: ast::ExprRef) ?checked::Type {
+    for known in s.learned {
+        if known.at == e.index {
+            return known.type
+        }
+    }
+    return null
+}
+
+// Keeps what the operands after `e` say of its type, or that they say
+// nothing, and has the body walked again with it: this walk checked them out
+// of turn. Each of them is checked in its turn then, so a wrong answer here
+// is an error there.
+fn (s: mut Walk)->learn(b: BodyInput, e: ast::ExprRef, t: checked::Type) {
+    let base: checked::Type = t.base()
+    if s.reason != 0 && s.reports.items.len() != 0 && !s.again {
+        // An operand with an error of its own: that is what there is to tell.
+        return
+    }
+    let found: bool = (
+        s.reason == 0
+        && t != checked::ERR
+        && !base.is_union()
+        && (base.named_index() == null || b.types.param_numeric_bound(base) != 0)
+    )
+    if found {
+        s.learned->push(WalkLearned{ at: e.index, type: t })
+    } else if !s.again {
+        // One that itself waits for a type is asked again once it has it.
+        s.learned->push(WalkLearned{ at: e.index, type: checked::ERR })
+    }
+    s.again = true
+    s->stop(39)
+}
+
+// The type that literals before `op` take from the right side's.
+fn (b: mut BodyInput)->type_beside(
+    a: ast::Arena,
+    op: ast::BinOp,
+    lhs: ast::ExprRef,
+    rhs: checked::Type,
+) checked::Type {
+    if op == ast::BinOp.Mul && b.time_value(rhs) {
+        return time_factor(a, lhs)
+    }
+    if op == ast::BinOp.Mul && rhs.named_index() != null && b.types.param_numeric_bound(rhs) == 0 {
+        return b->scale_hint(op, rhs)
+    }
+    return rhs
+}
+
+// Null if the walk stopped to learn the type.
+fn (s: mut Walk)->literal_peer(
+    b: mut BodyInput,
     src: diag::Source,
     a: ast::Arena,
     op: ast::BinOp,
     lhs: ast::ExprRef,
     rhs: ast::ExprRef,
-) WalkPeer {
+) ?WalkPeer {
     if !may_take_type(a, lhs, 0) {
         return WalkPeer{ .. }
     }
     var hint: checked::Type = s.number_of(b, src, a, rhs, 0)
     if hint == checked::ERR && op.is_comparison() && floats_default(a, [lhs, rhs]) {
         hint = checked::TYPE_F64
+    }
+    if (
+        hint == checked::ERR
+        && s.rewalks
+        && s.literal_like(b, src, a, lhs, 0)
+        && !s.takes_context(b, src, a, rhs)
+    ) {
+        let known: ?checked::Type = s.learned_type(lhs)
+        if known == null {
+            let right: checked::Type = s->expr(mut b, src, a, rhs, checked::ERR)
+            let beside: checked::Type = b->type_beside(a, op, lhs, right)
+            s->learn(b, lhs, beside)
+            return null
+        }
+        hint = known
     }
     return WalkPeer{ root: lhs, hint: hint }
 }
@@ -909,9 +991,86 @@ fn (s: Walk).later_type(
     return trial.applied(mut b, f, params[0].type)
 }
 
+// The same type for `args[0]` where the arguments after it have to be checked
+// to know it, `ERR` if they don't say, or null if the walk stopped to learn.
+fn (s: mut Walk)->learned_argument(
+    b: mut BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    f: Callee,
+    bindings: WalkBindings,
+    params: []ParamType,
+    args: []ast::ExprRef,
+) ?checked::Type {
+    var slot: ?usize = null
+    for i, p in f.type_params {
+        if bindings.args[i] == checked::ERR && b.may_mention(params[0].type, p) {
+            slot = i
+            break
+        }
+    }
+    if slot == null || !s.rewalks {
+        return checked::ERR
+    }
+    var trial = WalkBindings{ args: bindings.args.clone(), .. }
+    let known: ?checked::Type = s.learned_type(args[0])
+    if known != null {
+        trial.args[slot] = known
+        return trial.applied(mut b, f, params[0].type)
+    }
+    var asked = false
+    for i, arg in args {
+        let formal: checked::Type = params[i].type
+        if (
+            params[i].writable
+            || !b.may_mention(formal, f.type_params[slot])
+            || written_function(a, arg)
+            || s.generic_name(b, src, a, arg)
+            || s.untyped_argument(b, src, a, arg)
+        ) {
+            continue
+        }
+        asked = true
+        let given: checked::Type = s->argument(mut b, src, a, arg, checked::ERR, params[i], false)
+        if s.reason != 0 {
+            break
+        }
+        trial->unify(b.types, f.type_params, formal, given, 0)
+        if trial.args[slot] != checked::ERR {
+            break
+        }
+    }
+    if !asked {
+        return checked::ERR
+    }
+    s->learn(b, args[0], trial.args[slot])
+    return null
+}
+
 fn written_function(a: ast::Arena, e: ast::ExprRef) bool {
     match a.expr(e.strip_parens(a)).kind {
         ast::ExprKind.Anon => return true
+        _ => return false
+    }
+}
+
+// Whether `e` names a generic function, which waits for its type parameters
+// to be known as a literal does.
+fn (s: Walk).generic_name(b: BodyInput, src: diag::Source, a: ast::Arena, e: ast::ExprRef) bool {
+    let k: ast::ExprKind = a.expr(e.strip_parens(a)).kind
+    match k {
+        ast::ExprKind.Name => {
+            let name: String = src.spelling(k.text)
+            let f: ?Callee = b.callees.get(name)
+            return f != null && f.type_params.len() != 0 && s.slot(name) == 0
+        }
+        ast::ExprKind.PathCall => {
+            if !k.value {
+                return false
+            }
+            let sig: ?SignatureRow = b.path_signature(k.module.text(src), k.name.text(src))
+            return sig != null && sig.callee.type_params.len() != 0
+        }
         _ => return false
     }
 }

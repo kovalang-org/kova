@@ -37,7 +37,7 @@ STAYS = {'Walk': {
     'open_defaults': CALLER, 'printed': CALLER,
     'out': TABLE, 'names': TABLE, 'builtins': TABLE, 'records': TABLE,
     'slots': NAMES,
-    'rewalks': WALK, 'lost': WALK, 'walks': WALK,
+    'rewalks': WALK, 'lost': WALK, 'learned': WALK, 'walks': WALK,
 }, 'WalkDemands': {'c_marked': PACKAGE}}
 
 
