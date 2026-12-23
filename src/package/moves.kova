@@ -1,0 +1,149 @@
+// The note on an error in a package that gets a dependency moved away from what
+// its own manifest asks for: its code may be right for the version it names.
+
+// Whether the version used may lack what the requester was written for: another
+// 0.y, 1.x for a 0.x, or a local copy of another major version. Other moves are
+// too common to say anything of an error.
+fn (a: Wanted).moved() bool {
+    return (
+        a.url.len() > 0
+        && (crosses_zero(a.version, a.selected) || !same_line(a.version, a.selected))
+    )
+}
+
+// What to say of an error in the code of package `id`, zero for the one being
+// built, when the build moved a dependency it lists; null when none moved.
+// `asks` is every request of the graph. Whole lines, indented.
+pub fn (local: Local).move_note(id: u32, asks: []Wanted) ?String {
+    let p: ?Package = local.package_of(id)
+    if p == null {
+        return null
+    }
+    let by: String
+    if id == 0 {
+        by = p.name.clone()
+    } else {
+        by = "${p.name} ${p.version}"
+    }
+    var out = ""
+    var wanted = ""
+    var used = ""
+    var adds = ""
+    for a in asks {
+        if a.root != (id == 0) || a.by != by || !a.moved() {
+            continue
+        }
+        if out.len() > 0 {
+            wanted->append(" and ")
+            used->append(" and ")
+        }
+        out->append("  note: ${ticked(by)} asks for `${a.name}` ${a.version}, but the build uses ")
+        wanted->append("`${a.name}` ${series(a.selected)}")
+        used->append("`${a.name}` ${a.selected}")
+        if !a.local {
+            out->append("${a.selected} because ${a.raised_by()}\n")
+            adds->append(" ${a.name}@${a.selected}")
+            continue
+        }
+        let copy: ?Package = local.dependency(a.name)
+        if copy == null || copy.local == null {
+            out->append("`${a.name}` ${a.selected}, the package being built\n")
+            continue
+        }
+        out->append("the local copy at `${copy.local}`, which is ${a.selected}\n")
+        if id == 0 {
+            adds->append(" ${path_word(copy.local)}")
+        } else {
+            adds->append(" ${path_word(relative_dir(p.dir, copy.dir))}")
+        }
+    }
+    if out.len() == 0 {
+        return null
+    }
+    if id != 0 && p.local == null {
+        out->append(
+            "    if that caused this error:\n    - use a newer `${p.name}`, if one asks for ${wanted}: `kova add ${local.add_word(p.name, asks)}` takes the newest\n    - or clone `${p.name}` beside this package, fix it for ${used}, and use the copy: `kova add ../${p.name}`\n",
+        )
+        return out
+    }
+    if id == 0 {
+        out->append("    if that caused this error, update this code for ${used}")
+    } else {
+        out->append("    if that caused this error, update `${p.name}` for ${used}")
+    }
+    if adds.len() > 0 {
+        out->append(", then run `kova add${adds}`")
+        if p.local != null {
+            out->append(" in `${p.local}`")
+        }
+    }
+    out->append("\n")
+    return out
+}
+
+// "`right` 1.2.0 asks for it", and, when the build doesn't use that version,
+// what brings it in.
+fn (a: Wanted).raised_by() String {
+    if a.source.len() == 0 {
+        return "another package asks for it"
+    }
+    var out = "${ticked(a.source[0])} asks for it"
+    if a.source.len() == 1 {
+        return out
+    }
+    for by in a.source[1..] {
+        out->append(", through ${ticked(by)}")
+    }
+    out->append(" (the build doesn't use that `${name_of(a.source[0])}`, but its requests count)")
+    return out
+}
+
+// How `kova add` names the fetched package `name`: by its URL where the package
+// being built doesn't list it.
+fn (local: Local).add_word(name: String, asks: []Wanted) String {
+    if local.package != null && local.package.needs(name) {
+        return name.clone()
+    }
+    for a in asks {
+        if a.name == name && a.url.len() > 0 {
+            return a.url.clone()
+        }
+    }
+    return name.clone()
+}
+
+fn (local: Local).dependency(name: String) ?Package in local {
+    for d in local.found {
+        if d.package.name == name {
+            return d.package
+        }
+    }
+    return null
+}
+
+// A path as `kova add` takes one: a bare word is a package's name.
+fn path_word(p: String) String {
+    if p.starts_with(".") || p.starts_with("/") {
+        return p.clone()
+    }
+    return "./${p}"
+}
+
+// The releases that keep what `v` offers, as "0.4" or "2.x".
+fn series(v: String) String {
+    if v.starts_with("0.") {
+        let rest: String = v[2..]
+        return "0.${rest[..<(rest.index_of(".") ?? rest.len())]}"
+    }
+    return "${version_line(v)}.x"
+}
+
+fn name_of(by: String) String in by {
+    return by[..<(by.index_of(" ") ?? by.len())]
+}
+
+// "right 1.2.0" as "`right` 1.2.0".
+fn ticked(by: String) String {
+    let name: String = name_of(by)
+    return "`${name}`${by[name.len()..]}"
+}
