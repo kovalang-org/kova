@@ -1,0 +1,67 @@
+//! The development tests of a program with C. One that leads to none of it runs as a test of a program
+//! without C does: in memory, forked, and its pass is kept. The others need the executable that the
+//! system's C compiler links, and if no test does, none is linked. A release run keeps no passes and is
+//! the gate for code that nothing reaches, so it compiles all of the C, for every test.
+
+import std
+import std::env
+import kova_compiler::core
+import kova_compiler::hosted
+import kova_compiler::image
+
+struct TestSplit {
+    // By test.
+    executable: List<bool>,
+    entries: List<core::TestEntry>,
+}
+
+// Null if every test needs the executable, or nobody can tell which. `code` starts with the tests' roots.
+fn TestSplit.of(code: image::Packet<image::Image>, entries: own List<core::TestEntry>) ?TestSplit {
+    let graph: ?hosted::TestGraph = hosted::TestGraph.of(code)
+    if graph == null {
+        return null
+    }
+    let takes: List<bool> = graph.take_executable(code)
+    let executable = List<bool>.from(takes[..<entries.len()])
+    if !executable.contains(false) {
+        return null
+    }
+    return TestSplit{ executable: own executable, entries: own entries }
+}
+
+// Whether written code is laid out for a measurement, which every test then has to show.
+fn lays_out(io: std::Io) bool {
+    return (
+        env::get("KOVA_INTERNAL_FUNCTION_ORDER", io) != null
+        || env::get("KOVA_INTERNAL_LAYOUT_SEED", io) != null
+    )
+}
+
+// Which fragments define a function of the program among `names`. Null if one of them has none, as
+// its code may then be part of another.
+fn fragments_named(code: image::Packet<image::Image>, names: Set<String>) ?List<bool> {
+    var is_named = List<bool>.filled(code.rows.fragments().len(), false)
+    if names.len() == 0 {
+        return is_named
+    }
+    var found = Set<String>.new()
+    for i, f in code.rows.fragments() {
+        for symbol in code.rows.symbols(f) {
+            let name: image::Name
+            match symbol.linkage {
+                image::Linkage.Global => name = symbol.linkage.definition.name
+                image::Linkage.Exported => name = symbol.linkage.definition.name
+                _ => continue
+            }
+            let spelling = String.over(code.bytes(name.spelling))
+            if code.bytes(name.scope) == "kova".bytes() && names.contains(spelling) {
+                is_named[i] = true
+                found->add(spelling.clone())
+            }
+        }
+    }
+    if found.len() != names.len() {
+        return null
+    }
+    return is_named
+}

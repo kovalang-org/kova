@@ -15,6 +15,8 @@ pub struct TestGraph {
     runtime_starts: List<usize> = List<usize>.new(),
     runtime: List<image::Span> = List<image::Span>.new(),
     pub std_c: List<bool>,
+    // Which name C of the program's own, or of libc past what the runtime has.
+    foreign: List<bool>,
 }
 
 struct Definitions {
@@ -57,7 +59,11 @@ pub fn TestGraph.of(packet: image::Packet<image::Image>) ?TestGraph {
     if defs.duplicate {
         return null
     }
-    var g = TestGraph{ std_c: List<bool>.filled(n, false), .. }
+    var g = TestGraph{
+        std_c: List<bool>.filled(n, false),
+        foreign: List<bool>.filled(n, false),
+        ..
+    }
     var listed_by = List<u32>.filled(n, u32.MAX)
     for i, f in packet.rows.fragments() {
         g.starts->push(g.callees.len())
@@ -83,6 +89,10 @@ pub fn TestGraph.of(packet: image::Packet<image::Image>) ?TestGraph {
                 g.runtime->push(name.spelling)
             } else if scope.starts_with(image::STD_C_PREFIX) {
                 g.std_c[i] = true
+            } else if scope == image::FOREIGN_SCOPE || scope == "C bridge" || scope == "C" {
+                if scope != "C" || !image::in_runtime(String.over(packet.bytes(name.spelling))) {
+                    g.foreign[i] = true
+                }
             } else {
                 return null
             }
@@ -99,6 +109,51 @@ pub fn (g: TestGraph).callees_of(i: usize) []u32 in g {
 
 pub fn (g: TestGraph).runtime_of(i: usize) []image::Span in g {
     return g.runtime[g.runtime_starts[i]..<g.runtime_starts[i + 1]]
+}
+
+// By fragment, whether it leads to one that takes the program's executable: to C, `std`'s included, or
+// to the function that says where the executable is.
+pub fn (g: TestGraph).take_executable(packet: image::Packet<image::Image>) List<bool> {
+    let n: usize = g.std_c.len()
+    // The callers of `i` are from `starts[i]` to `starts[i + 1]`.
+    var starts = List<usize>.filled(n + 1, 0)
+    for callee in g.callees {
+        starts[usize(callee) + 1] += 1
+    }
+    for i in 0..<n {
+        starts[i + 1] += starts[i]
+    }
+    var filled: List<usize> = starts.clone()
+    var callers = List<u32>.filled(g.callees.len(), 0)
+    var takes: List<bool> = g.foreign.clone()
+    for i in 0..<n {
+        takes[i] = takes[i] || g.std_c[i]
+        for callee in g.callees_of(i) {
+            callers[filled[usize(callee)]] = u32(i)
+            filled[usize(callee)] += 1
+        }
+        for name in g.runtime_of(i) {
+            takes[i] = takes[i] || String.over(packet.bytes(name)) == "kova_os_process_executable"
+        }
+    }
+    var next = List<u32>.new()
+    for i, yes in takes {
+        if yes {
+            next->push(u32(i))
+        }
+    }
+    for next.len() != 0 {
+        let f: ?u32 = next->pop()
+        if f != null {
+            for caller in callers[starts[usize(f)]..<starts[usize(f) + 1]] {
+                if !takes[usize(caller)] {
+                    takes[usize(caller)] = true
+                    next->push(caller)
+                }
+            }
+        }
+    }
+    return takes
 }
 
 fn external(scope: String) bool {
@@ -786,6 +841,8 @@ pub struct TestJob {
     // Its spans, including the panic note, refer to the run's image packet.
     pub launch: image::Test,
     pub keyed: bool = false,
+    // It runs in a process of the executable, not of the loaded code.
+    pub written: bool = false,
 }
 
 pub struct TestRun {
@@ -879,7 +936,7 @@ fn (run: TestRun).one(
     let job: TestJob = run.jobs[i]
     let timeout = LaunchFailure.Run{ reason: host::RunError.Timeout }
     var crash = TestCrash.mark()
-    if run.written != null {
+    if run.written != null && job.written {
         let written: host::RunResult!LaunchFailure = run.written.run_written_test(
             run.state,
             run.code,

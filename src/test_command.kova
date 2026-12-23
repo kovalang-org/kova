@@ -465,6 +465,24 @@ fn (receipt: mut BackendReceipt)->execute_test_image(
     if machine == null {
         return unhandled("driver/route:writeGap", io)
     }
+    let entries: List<core::TestEntry> = pipeline.plan.test_entries(m)
+    let raw: ?Set<String>!core::PlanFault = pipeline.plan.raw_pointer_names(m)
+    if raw.error != null {
+        return unhandled("core/plan:rawPointers", io)
+    }
+    let split: ?TestSplit
+    if (
+        system
+        && hosted_here != null
+        && !replay.release
+        && !settings.llvm
+        && replay.sanitizer == core::Sanitizer.None
+        && !lays_out(io)
+    ) {
+        split = TestSplit.of(probe.emitted, own entries)
+    } else {
+        split = null
+    }
     if settings.llvm {
         if !try pipeline.native->llvm_object(machine, system, started, mut probe.emitted, io) {
             return 1
@@ -472,7 +490,7 @@ fn (receipt: mut BackendReceipt)->execute_test_image(
     } else if in_memory {
         let code: image::Packet<image::Image>!NativeFault = pipeline.native->hosted_tests(
             m,
-            pipeline.plan,
+            pipeline.plan.test_entries(m),
             settings,
             own probe.emitted,
         )
@@ -487,7 +505,6 @@ fn (receipt: mut BackendReceipt)->execute_test_image(
     if dump.only {
         return 0
     }
-    let fresh: bool = opts.fresh || pipeline.plan.test_raw_pointers
     receipt->observe(m, own pipeline.plan, replay.dir, "tests", settings, machine, in_memory, io)
     if receipt.pending.report != null {
         receipt.pending.report.built = false
@@ -521,7 +538,9 @@ fn (receipt: mut BackendReceipt)->execute_test_image(
     var cache: ?TestCache = null
     let result: u8!std::IoError = receipt->run_with_core(
         mut cache,
-        fresh,
+        mut pipeline.native,
+        split,
+        raw,
         m,
         settings,
         own probe,
@@ -557,7 +576,7 @@ fn (receipt: mut BackendReceipt)->execute_test_image(
 // the written roots, their table and C main, retaining the private bodies.
 fn (b: mut NativeBackend)->hosted_tests(
     m: checked::Module,
-    plan: core::Plan,
+    entries: []core::TestEntry,
     settings: NativeSettings,
     code: own image::Packet<image::Image>,
 ) image::Packet<image::Image>!NativeFault {
@@ -573,13 +592,13 @@ fn (b: mut NativeBackend)->hosted_tests(
             return native_unhandled("core/plan:testName")
         }
         let loc: checked::Loc = row.loc ?? checked::Loc{ file: row.file, line: 1, col: 1, .. }
-        let input: core::TestInput = plan.test_input_at(i)
+        let input: core::TestInput = entries[i].input
         let id: u32 = b.inputs->bind_written_test(input)
         b.bindings->add(core::BindingSpace.Copies, "core test", m.text(identity))
         var g = core::Graph.new()
         var p = core::Payloads.new()
         core::lower_written_test(
-            plan.test_entry(i),
+            entries[i].function,
             input,
             m.text(loc.file),
             loc.line,
@@ -609,7 +628,9 @@ fn (b: mut NativeBackend)->hosted_tests(
 
 fn (receipt: mut BackendReceipt)->run_with_core(
     cache: mut ?TestCache,
-    fresh: bool,
+    native: mut NativeBackend,
+    split: ?TestSplit,
+    raw: ?Set<String>,
     m: checked::Module,
     settings: NativeSettings,
     probe: own NativeProbe,
@@ -656,6 +677,7 @@ fn (receipt: mut BackendReceipt)->run_with_core(
         run.graph = hosted::TestGraph.of(run.code)
     } else {
         let file = "${dir}/tests"
+        var linked = true
         if replay.sanitizer != core::Sanitizer.None {
             let request = SanitizedLink{
                 build_for: machine.target,
@@ -671,24 +693,40 @@ fn (receipt: mut BackendReceipt)->run_with_core(
                 SanitizedProduct.Made => try write_temporary(file, product.contents, io)
             }
         } else if settings.plan.system_link {
-            let status: u8 = try compile_native_cc(
-                origins,
-                machine,
-                m,
-                tables,
-                probe.emitted,
-                SystemRuntime{
-                    entry: Entry.Tests,
-                    backend: backend,
-                    release: replay.release,
-                    checked_heap: replay.run.checked_heap,
-                },
-                dir,
-                file,
-                io,
-            )
-            if status != 0 {
-                return status
+            linked = split == null || split.executable.contains(true)
+            if linked {
+                let status: u8 = try compile_native_cc(
+                    origins,
+                    machine,
+                    m,
+                    tables,
+                    probe.emitted,
+                    SystemRuntime{
+                        entry: Entry.Tests,
+                        backend: backend,
+                        release: replay.release,
+                        checked_heap: replay.run.checked_heap,
+                    },
+                    dir,
+                    file,
+                    io,
+                )
+                if status != 0 {
+                    return status
+                }
+            }
+            if split != null {
+                let code: image::Packet<image::Image>!NativeFault = native->hosted_tests(
+                    m,
+                    split.entries,
+                    settings,
+                    own probe.emitted,
+                )
+                if code.error != null {
+                    return unhandled("core/build:fragments", io)
+                }
+                run.code = own code
+                run.graph = hosted::TestGraph.of(run.code)
             }
         } else {
             let binding: ?RuntimeBinding = started.runtime_binding(opts.fresh, io)
@@ -715,11 +753,13 @@ fn (receipt: mut BackendReceipt)->run_with_core(
             }
             try write_temporary(file, bytes, io)
         }
-        run.written = hosted::WrittenTests{
-            executable: own file,
-            program_env: started.program_env.clone(),
-            runner: opts.runner.clone(),
-            fragments: fragments,
+        if linked {
+            run.written = hosted::WrittenTests{
+                executable: own file,
+                program_env: started.program_env.clone(),
+                runner: opts.runner.clone(),
+                fragments: fragments,
+            }
         }
     }
     if receipt.pending.report != null {
@@ -728,11 +768,18 @@ fn (receipt: mut BackendReceipt)->run_with_core(
     let tests: []checked::Test = m.test_rows()
     let graph: ?hosted::TestGraph = run.graph
     var shipper: ?hosted::Shipper = null
+    let raw_code: ?List<bool>
+    if graph != null && raw != null {
+        raw_code = fragments_named(run.code, raw)
+    } else {
+        raw_code = null
+    }
     // Fresh also covers seed, checked heap, sanitizers and internal reports.
     if (
         graph != null
+        && raw_code != null
         && run.entries == null
-        && !fresh
+        && !opts.fresh
         && !replay.release
         && timeout == null
         && !opts.fragments
@@ -747,6 +794,7 @@ fn (receipt: mut BackendReceipt)->run_with_core(
                 tests,
                 run.code,
                 graph,
+                raw_code,
                 backend,
                 started.sealed != null,
                 io,
@@ -764,7 +812,9 @@ fn (receipt: mut BackendReceipt)->run_with_core(
     var keys = List<?store::Key>.filled(tests.len(), null)
     var hits = List<bool>.filled(tests.len(), false)
     var order = List<usize>.new()
+    var loaded = List<usize>.new()
     for i, row in tests {
+        let written: bool = !in_memory && (split == null || split.executable[i])
         let seed: u64 = replay.run.seed ?? test_seed(String.over(m.text(row.name)))
         let capability: image::TestIo!image::WireError = test_io(
             mut run.code,
@@ -787,7 +837,7 @@ fn (receipt: mut BackendReceipt)->run_with_core(
         } else {
             expected = null
         }
-        if cache != null && shipper != null && graph != null {
+        if cache != null && shipper != null && graph != null && !written {
             let entry = image::Ref{ fragment: u32(i), symbol: 0 }
             let part: []u32 = shipper->image_of(graph, entry)
             let key: ?store::Key = cache->key(run.code, part, 0, expected, mut launch, io)
@@ -796,9 +846,12 @@ fn (receipt: mut BackendReceipt)->run_with_core(
                 hits[i] = cache->has(key)
             }
         }
-        run.jobs->push(hosted::TestJob{ launch: launch, keyed: keys[i] != null })
+        run.jobs->push(hosted::TestJob{ launch: launch, keyed: keys[i] != null, written: written })
         if !hits[i] {
             order->push(i)
+            if !written {
+                loaded->push(i)
+            }
         }
     }
     let os = hosted::HostSystem{}
@@ -806,9 +859,15 @@ fn (receipt: mut BackendReceipt)->run_with_core(
     let workers: usize = hosted::worker_count(order.len(), timeout, cpu)
     let plain: bool = !replay.run.checked_heap && replay.sanitizer == core::Sanitizer.None
     if (
-        order.len() != 0
+        loaded.len() != 0
         && graph != null
-        && hosted::forks_tests(in_memory, plain, timeout, graph, started.program_env)
+        && hosted::forks_tests(
+            in_memory || split != null,
+            plain,
+            timeout,
+            graph,
+            started.program_env,
+        )
     ) {
         let pool: hosted::TestPool!hosted::LaunchFailure = hosted::start_servers(
             os,
@@ -816,7 +875,7 @@ fn (receipt: mut BackendReceipt)->run_with_core(
             run.code,
             run.entries,
             graph,
-            order,
+            loaded,
             run.options,
             backend,
             workers,
