@@ -97,7 +97,8 @@ class ReuseLanesTest(unittest.TestCase):
                 ('products', 'build', 'products: 1 differ: kova-out/program'),
                 ('functions', 'test', 'functions: 1 differ: hosted two'),
                 ('order', 'test', 'order: 2 differ'),
-                ('fill products', 'build', 'while filling')):
+                ('output', 'run', '+fail  "a test"'),
+                ('fill products', 'build', 'while filling'), ('fill products', 'run', 'while filling')):
             with self.subTest(plant):
                 printed = self.failures(plant, command)
                 self.assertIn(said, printed)

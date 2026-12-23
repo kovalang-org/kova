@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Compare commands that reuse what an earlier build stored with clean ones.
 
-  python3 tools/incremental/reuse.py KOVA MODE[=N]... [--seed=S] [--only=NAME] [--commands=check,build,test]
+  python3 tools/incremental/reuse.py KOVA MODE[=N]... [--seed=S] [--only=NAME] [--commands=check,build,run,test]
 
 The first build of a program fills a store; then the program is edited, and each command runs clean and reusing. Both
 must end alike: exit code, output, rewritten sources, verdicts, products byte for byte and a test's image function by
@@ -79,17 +79,21 @@ ROOT = Path(__file__).resolve().parents[2]
 # The commands that reuse. While there are none, `fast` and `build-pairs` run no lane, only the comparer's own test
 # (tools/test_reuse_lanes.py). Naming one here turns its lanes on.
 USED_BY = ('check',)
-FLAGS = {'check': (), 'build': ('--no-cache',), 'test': ('--no-cache',)}  # nothing else is reused
+CLEAN = {'check': (), 'build': ('--no-cache',), 'run': ('--no-cache',), 'test': ('--no-cache',)}  # the flags of a clean one
+FILLED_BY = {'run': 'build'}  # whose store a command reuses, if not its own
 # What a later command may rest on, by the variable that names its directory, and those that the lanes run by default.
 RESTS_ON = {'record': 'KOVA_INTERNAL_REUSE_DIR', 'index': 'KOVA_INTERNAL_INDEX_DIR'}
 USED_WAYS = ('index',)
 
 
-def switches(store, way='record'):
-    """The environment of a command that fills or reuses `store`, whatever the program's size; of a clean one for None."""
-    return {'KOVA_INTERNAL_REUSE_REPORT': '1'} | (
-        {'KOVA_INTERNAL_REUSE': 'off'} if store is None else {RESTS_ON[way]: str(store), 'KOVA_INTERNAL_REUSE_MIN': '1' if os.environ.get('KOVA_LANE_BOUND') else '0'}) | (
-        {'KOVA_INTERNAL_SLICE_DROP': os.environ['KOVA_LANE_DROP']} if store and os.environ.get('KOVA_LANE_DROP') else {})
+def switches(store, way='record', on=True):
+    """The environment of a command that fills or reuses `store`, whatever the program's size, or, not `on`, of a clean one.
+    All are of one size: they lie on the stack of a program that `run` starts, so they decide how deep it can recurse."""
+    asks = {'KOVA_INTERNAL_REUSE_REPORT': '1', 'KOVA_INTERNAL_REUSE': 'yes' if on else 'off', RESTS_ON[way]: str(store),
+            'KOVA_INTERNAL_REUSE_MIN': '1' if os.environ.get('KOVA_LANE_BOUND') else '0'}
+    if on and os.environ.get('KOVA_LANE_DROP'):
+        asks['KOVA_INTERNAL_SLICE_DROP'] = os.environ['KOVA_LANE_DROP']
+    return asks | {'FILL': ' ' * (400 - sum(len(name + text) for name, text in asks.items()))}
 
 
 # A clean check also records what its results rest on, and the compiler stops where a unit read a type that no answer it
@@ -119,22 +123,23 @@ AGAIN = re.compile(r'^reuse: again: (\S+) (.+?): (text|imports|uses|type|constan
 # ─────────────────────────────────────────────────────────────────────────────────────────────
 
 
-COMMANDS = tuple(FLAGS)
-MADE = {'check': 'sources', 'build': 'products', 'test': 'functions'}  # what each must show of some program
+COMMANDS = tuple(CLEAN)
+MADE = {'check': 'sources', 'build': 'products', 'run': 'output', 'test': 'functions'}  # what each must show of some program
 TIMEOUT = 300  # of one command, however busy the machine: none takes a minute on an idle one
+RUN_TIMEOUT = 120  # of a program with its build
 RUNNING = set()  # the compilers that run now
 
 
-def bounded(argv, **where):
-    """A command's exit code and what it says, or that it didn't end in `TIMEOUT` seconds, and then it is killed."""
+def bounded(argv, timeout=TIMEOUT, **where):
+    """A command's exit code and what it says, or that it didn't end in `timeout` seconds, and then it is killed."""
     with subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, errors='replace', **where) as ran:
         RUNNING.add(ran)
         try:
-            out, err = ran.communicate(timeout=TIMEOUT)
+            out, err = ran.communicate(timeout=timeout)
             return ran.returncode, out, err
         except subprocess.TimeoutExpired:
             ran.kill()
-            return f'none after {TIMEOUT} s', '', ''
+            return f'none after {timeout} s', '', ''
         finally:
             RUNNING.discard(ran)
 
@@ -170,7 +175,9 @@ class Program:
     env: dict = field(default_factory=dict)
     run_tests: bool = False  # else a test's image is compared, and nothing runs
     must_build: bool = False
+    waits: bool = False  # the program doesn't end by itself, so no lane runs it
     least: float | None = None  # the share of bodies kept and definitions linked that each edit must pass, if any
+    least_built: bool = True  # whether `least` holds for more than a check
     quiet: bool = False  # before any edit it must say nothing, as a body that does is checked again for that alone
     harm: int = 0  # so many times, the last edit again with a store damaged in another place
     keeps_headers: bool = False  # an edit may leave a header unread, whose entry then stays in the index of a slice
@@ -235,9 +242,11 @@ class Runner:
         self.stores = {way: folder / f'store-{way}' for way in RESTS_ON}
         self.dump = folder / 'image'
         self.program, self.command = program, command
-        self.argv = [str(kova), command, *FLAGS[command], program.targets.get(command, '.')]
+        self.kova, self.target = str(kova), program.targets.get(command, '.')
+        self.cache = folder / 'cache'
+        self.timeout = min(TIMEOUT, RUN_TIMEOUT) if command == 'run' else TIMEOUT
         kept = {name: value for name, value in os.environ.items() if not name.startswith('KOVA_INTERNAL')}
-        self.env = kept | {'XDG_CACHE_HOME': str(folder / 'cache')} | program.env
+        self.env = kept | {'XDG_CACHE_HOME': str(self.cache)} | program.env
         self.git = folder / 'git'  # of both directories
         for path in (self.git, self.first, self.other, *self.stores.values()):
             path.mkdir(parents=True)
@@ -257,7 +266,7 @@ class Runner:
         put(root, edit.files)  # and no products of an earlier run
         cwd = root / edit.cwd
         (cwd / '.git').write_text(f'gitdir: {self.git}\n')
-        env = self.env | (switches(self.stores[way], way) if reuse else switches(None))
+        env = self.env | (switches(self.stores[way], way) if reuse else switches(self.stores['record'], on=False))
         if self.command == 'check' and not reuse:
             env |= PROVE_READS
         if self.command == 'test':
@@ -265,7 +274,10 @@ class Runner:
             if not self.program.run_tests:
                 env['KOVA_INTERNAL_RESULT_HASHES_ONLY'] = '1'
         self.dump.unlink(missing_ok=True)
-        code, out, err = bounded(self.argv, cwd=cwd, env=env)
+        shutil.rmtree(self.cache, ignore_errors=True)  # whole products are kept there too
+        command = FILLED_BY.get(self.command, self.command) if fill else self.command
+        argv = [self.kova, command, *(() if reuse else CLEAN[command]), self.target]
+        code, out, err = bounded(argv, self.timeout, cwd=cwd, env=env)
         products = {str(p.relative_to(cwd)): hashlib.sha256(p.read_bytes()).hexdigest()
                     for p in (cwd / 'kova-out').rglob('*') if p.is_file()}
         dump = self.dump.read_text(errors='replace') if self.dump.exists() else ''
@@ -318,7 +330,7 @@ def differences(clean, reused, one='clean', other='reusing'):
         if isinstance(want, dict):
             names = sorted(name for name in want.keys() | got.keys() if want.get(name) != got.get(name))
             found.append(f'{part}: {len(names)} differ: {", ".join(names[:4])}')
-        elif isinstance(want, str):
+        elif isinstance(want, str) and isinstance(got, str):
             lines = difflib.unified_diff(want.splitlines(), got.splitlines(), one, other, lineterm='', n=1)
             found.append(f'{part}:\n' + '\n'.join('    ' + line[:300] for line in islice(lines, 40)))
         else:
@@ -362,7 +374,7 @@ def unfound(clean, report, before, after):
     return missed
 
 
-def index_faults(clean, reused, counts, edit, before=None):
+def index_faults(command, clean, reused, counts, edit, before=None):
     """What a check that rests on an index must say of itself."""
     wrong = []
     # A check that finds no index is a first one, and says of the index that it leaves instead.
@@ -373,13 +385,16 @@ def index_faults(clean, reused, counts, edit, before=None):
     # A slice with a part left out says what the program doesn't, and is right to give up at that.
     if before is not None and not os.environ.get('KOVA_LANE_DROP') and re.search(r'^reuse: full: said (?!refused)', reused.report, re.M):
         wrong += unfound(clean, reused.report, before, edit.files)
+    everything = counts['full']
+    if command != 'check' and (command == 'run' or counts['sliced'] or not clean.parts['products']):
+        everything -= FULL.findall(reused.report).count('none')  # what has no `main` makes no code, so it leaves no file
     # In a small program one file is more than what a slice is tried for.
-    if edit.sliced and counts['full'] and not os.environ.get('KOVA_LANE_BOUND') and not os.environ.get('KOVA_LANE_DROP'):
+    if edit.sliced and everything and not os.environ.get('KOVA_LANE_BOUND') and not os.environ.get('KOVA_LANE_DROP'):
         wrong.append('a slice must tell, yet everything was checked: ' + FULL.search(reused.report)[1])
     # Each round has to have more than the one before. The check is right to end them, but what was wanted never came.
     if again := re.search(r'^reuse: full: (.* again)$', reused.report, re.M):
         wrong.append(f'a slice had what it wants: {again[1]}')
-    if edit.one_body and counts['full'] and not (os.environ.get('KOVA_LANE_BOUND') and re.search('full: (far|other: size)', reused.report)):
+    if edit.one_body and everything and not (os.environ.get('KOVA_LANE_BOUND') and re.search('full: (far|other: size)', reused.report)):
         wrong.append('one body changed and nothing is said, yet everything was checked: ' + FULL.search(reused.report)[1])
     return wrong
 
@@ -388,7 +403,7 @@ def judge(command, clean, reused, least, way='record', edit=None, before=None):
     """What is wrong with a reusing command, and what it did."""
     counts = counted(reused.report)
     if way == 'index':
-        return unusable(clean) + differences(clean, reused) + index_faults(clean, reused, counts, edit, before), counts
+        return unusable(clean) + differences(clean, reused) + index_faults(command, clean, reused, counts, edit, before), counts
     wrong = unusable(clean) + differences(clean, reused)
     if counts['restarts']:
         wrong.append('started over: ' + reused.report.strip())
@@ -402,9 +417,11 @@ def judge(command, clean, reused, least, way='record', edit=None, before=None):
 
 
 def too_little(command, counts, least):
-    found = shares(counts)
     if least is None:
         return []
+    if command in ('build', 'run'):  # `main` and the start are always made
+        counts = counts - Counter(checked=1, compiled=2)
+    found = shares(counts)
     if command == 'check':
         del found['definitions linked']
     return [f'{what}: {share or 0:.0%}, more than {least:.0%} expected' for what, share in found.items() if (share or 0) <= least]
@@ -446,9 +463,10 @@ class Lanes:
                 wrong.append('it says something before any edit: ' + clean.parts['output'] + clean.parts['diagnostics'])
             for way in self.ways:
                 if program.together:
+                    alone = [clean, runner.run(base)]  # the second may be another command
                     with ThreadPoolExecutor(2) as both:
                         runs = [both.submit(runner.run, base, way=way, fill=fill) for fill in (True, False)]
-                        wrong += [line for run in runs for line in differences(clean, run.result())]
+                        wrong += [line for want, run in zip(alone, runs) for line in differences(want, run.result())]
                 else:
                     wrong += differences(clean, runner.run(base, way=way, fill=True))
             runner.left = tree(runner.first)  # it may have written types
@@ -456,7 +474,7 @@ class Lanes:
                 self.fail(program, base, command, ['while filling', *wrong])
             for edit in program.edits:
                 clean = runner.run(edit)
-                missing = set(edit.says) - codes(clean)
+                missing = set(edit.says) - codes(clean) if command == 'check' else ()  # a build reads no file of tests
                 if missing:
                     self.fail(program, edit, command, [f'shows nothing: a clean run must say {", ".join(sorted(missing))}, '
                                                        f'and says {", ".join(sorted(codes(clean))) or "nothing"}'])
@@ -483,9 +501,10 @@ class Lanes:
     def reused(self, runner, program, edit, command, way, clean, what=''):
         """One edit in one way against its clean run."""
         reused = runner.run(edit, way=way)
+        least = None if what or command != 'check' and (not program.least_built or edit.name in ALL_MADE) else program.least
         # After several edits in turn, or a damaged store, the store isn't of the program's first text.
         before = None if what or self.chain or program.chained or program.together or edit.cwd != program.cwd else runner.left
-        wrong, counts = judge(command, clean, reused, None if what else program.least, way, edit, before)
+        wrong, counts = judge(command, clean, reused, least, way, edit, before)
         merged = way == 'index' and 'reuse: index: written' in reused.report and not FULL.search(reused.report)
         if merged:
             wrong += index_unlike(runner, edit)
@@ -500,6 +519,7 @@ class Lanes:
             self.say(f'ok {edit.name}: {command} by the {way}{what}: ' + ('' if clean.parts['exit'] == 0 else 'refused; ')
                      + ', '.join(f'{n} {what}' for what, n in counts.items() if n),
                      *(f'    {line}' for line in reused.report.splitlines() if AGAIN.match(line) or FULL.match(line) or line.startswith('reuse: round')))
+        counts.update('why ' + re.sub(r'\d+', 'N', why)[:60] for why in FULL.findall(reused.report))
         return {f'{way} {what}': n for what, n in counts.items()}
 
     def harmed(self, runner, program, edit, command, clean):
@@ -522,7 +542,8 @@ class Lanes:
     def mode(self, name, programs, least):
         """Every program under every command. `least`: the share that all of it together must reuse; None for any."""
         with ThreadPoolExecutor(self.jobs) as pool:
-            work = [(command, pool.submit(self.compare, program, command)) for program in programs for command in self.commands]
+            work = [(command, pool.submit(self.compare, program, command)) for program in programs for command in self.commands
+                    if not (command == 'run' and program.waits)]
             totals = {command: Counter() for command in self.commands}
             for command, done in work:
                 totals[command].update(done.result())
@@ -538,7 +559,8 @@ class Lanes:
                 self.say(f'{name}: {command} by the {way}: bodies kept {of["kept"]}, checked {of["checked"]}; ' + (
                     f'a slice {of["sliced"]} times, which left {of["merged"]} indexes, everything {of["full"]}' if way == 'index' else
                     f'definitions linked {of["linked"]}, compiled {of["compiled"]}; {of["restarts"]} restarts; '
-                    f'questions asked again by {of["asked"]}'))
+                    f'questions asked again by {of["asked"]}; everything {of["full"]}'),
+                    *(f'  {k} times everything: {what[4:]}' for what, k in of.most_common() if what.startswith('why ')))
                 if way == 'index':
                     if least is not None and not of['sliced']:
                         wrong.append('no edit was checked by a slice')
@@ -730,7 +752,7 @@ def formatted(kova, files):
         root.mkdir()
         put(root, files)
         subprocess.run([str(kova), 'check', '.'], cwd=root, stdin=subprocess.DEVNULL, capture_output=True,
-                       env=os.environ | switches(None) | {'XDG_CACHE_HOME': folder})
+                       env=os.environ | switches(folder, on=False) | {'XDG_CACHE_HOME': folder})
         return tree(root)
 
 
@@ -813,6 +835,11 @@ def text_edits():
     ]
 
 
+# After these a build makes all code again: no list says which code rests on them.
+ALL_MADE = ('a C macro\'s value', 'a nested C struct gains a field', 'a C function\'s body',
+            'the first operator of a module nobody imports')
+
+
 def c_edits():
     return [
         ('nothing, with C', []),
@@ -845,7 +872,8 @@ def elsewhere():
                           f'{place}/src/main.kova': main, f'{place}/src/main.test.kova': test}
 
     return Program('worktrees', at('one', '../lib'), [
-        Edit('another worktree', at('x/y/two', '../../../lib'), 'x/y/two')], cwd='one', run_tests=True, must_build=True, least=0)
+        Edit('another worktree', at('x/y/two', '../../../lib'), 'x/y/two')], cwd='one', run_tests=True, must_build=True, least=0,
+                   least_built=False)  # what a dependency's path tells is part of what each body of its user rests on
 
 
 def elsewhere_with_c():
@@ -865,7 +893,7 @@ def elsewhere_with_c():
     other = at('x/y/three')
     other['x/y/three/src/pair.h'] = files['src/pair.h'].replace('int32_t left;', 'int64_t left;')
     yield Program('worktrees with C', at('one'), [Edit('another worktree of a package with C', at('x/y/two'), 'x/y/two')],
-                  cwd='one', must_build=True, least=3 / 4)
+                  cwd='one', must_build=True, least=3 / 4, least_built=False)  # code that calls C is always made
     yield Program('worktrees with other C', at('one'), [
         Edit('another worktree, where a struct with no name has another member', other, 'x/y/three')], cwd='one')
 
@@ -1189,7 +1217,7 @@ def deep(kova, seed, n, only, **_):
         with tempfile.TemporaryDirectory() as folder:
             put(Path(folder), base)
             ran = subprocess.run([str(kova), 'check', '.'], cwd=folder, stdin=subprocess.DEVNULL, capture_output=True, text=True,
-                                 env=os.environ | switches(None) | {'XDG_CACHE_HOME': str(Path(folder) / 'kova-out')})
+                                 env=os.environ | switches(folder, on=False) | {'XDG_CACHE_HOME': str(Path(folder) / 'kova-out')})
         # A use that the types don't allow to begin with goes, so that each message is an edit's.
         refused = {path for path, *_ in MESSAGE.findall(ran.stdout + '\n' + ran.stderr)}
         edits = []
@@ -1306,7 +1334,7 @@ def errors_elsewhere(kova, files, changed, folder):
     root.mkdir(exist_ok=True)
     put(root, files | changed)
     ran = subprocess.run([str(kova), 'check', '.'], cwd=root, stdin=subprocess.DEVNULL, capture_output=True, text=True,
-                         errors='replace', env=os.environ | switches(None) | {'XDG_CACHE_HOME': str(folder)})
+                         errors='replace', env=os.environ | switches(folder, on=False) | {'XDG_CACHE_HOME': str(folder)})
     if any(path in changed for path, *_ in MESSAGE.findall(ran.stdout + '\n' + ran.stderr)):
         return []
     found = []
@@ -1390,7 +1418,7 @@ def commits(kova, n, only, **_):
     chosen = git('log', '--first-parent', '--reverse', '--format=%H', n, '--', *compiler_package.PARTS).decode().split()
     env = cread.tool_env(cread.compiler_env(ROOT, host_target(), env=os.environ))
     yield Program(base, at(base), [Edit(commit[:12], at(commit)) for commit in chosen if only in (None, base, commit[:12])],
-                  targets={'build': 'cmd/kova'}, env={name: value for name, value in env.items() if os.environ.get(name) != value})
+                  targets={'build': 'cmd/kova', 'run': 'cmd/kova'}, env={name: value for name, value in env.items() if os.environ.get(name) != value})
 
 
 def cases(kova, only, work, blank=False, **_):
@@ -1404,7 +1432,7 @@ def cases(kova, only, work, blank=False, **_):
         if case_files.missing(case, tmp, cc):
             continue
         env = case_files.environment(case, tmp, cc)
-        files = tree(case)
+        files, runs = tree(case), case / 'runs.txt'
         if blank:
             # A main can't be missing, and what a file that is only a comment lacks is said nowhere.
             sources = [path for path in files if path.endswith('.kova') and not path.startswith('.')][:4]
@@ -1413,7 +1441,9 @@ def cases(kova, only, work, blank=False, **_):
                 yield Program(f'{name} {path}', before, [Edit(f'{name}: {path} arrives', files)], quiet=False, targets=dict.fromkeys(COMMANDS, case_files.target(case)),
                               env={key: value for key, value in env.items() if os.environ.get(key) != value and key != 'XDG_CACHE_HOME'})
             continue
-        yield Program(name, files, [Edit(name, files)], targets=dict.fromkeys(COMMANDS, case_files.target(case)),
+        # A server ends by a signal, or, as kvserver, only if its argument is wrong; `run` gives none.
+        waits = name == 'kvserver' or runs.is_file() and '& kill' in runs.read_text()
+        yield Program(name, files, [Edit(name, files)], waits=waits, targets=dict.fromkeys(COMMANDS, case_files.target(case)),
                       env={key: value for key, value in env.items() if os.environ.get(key) != value and key != 'XDG_CACHE_HOME'})
 
 
@@ -1424,7 +1454,7 @@ def itself(kova, work):
         copy = shutil.copytree if (ROOT / name).is_dir() else shutil.copy
         copy(ROOT / name, root / name)
     done = subprocess.run([str(kova), 'check', '.'], cwd=root, stdin=subprocess.DEVNULL, capture_output=True, text=True,
-                          errors='replace', env=os.environ | switches(None) | PROVE_READS)
+                          errors='replace', env=os.environ | switches(root, on=False) | PROVE_READS)
     if done.returncode:
         print(f'STALE the compiler itself: exit {done.returncode}\n' + (done.stdout + done.stderr)[-6000:])
     return int(done.returncode != 0)
