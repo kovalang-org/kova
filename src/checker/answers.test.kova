@@ -1,8 +1,10 @@
 //! The digests that outlive a build, for programs that say the same and number it differently.
 
 import std
+import std::testing
 import kova_compiler::ast
 import kova_compiler::cells
+import kova_compiler::checked
 import kova_compiler::diag
 import kova_compiler::identity
 import kova_compiler::package
@@ -18,8 +20,13 @@ struct AnswerFile {
 
 const ANSWERS_STD: String = "pub interface Error {}\n\npub interface Format {\n    fn (x: Self).format(out: mut String)\n}\n\nstruct Slice<T> {\n    items: Ptr<T>,\n    count: usize,\n}\n\npub struct List<T> {\n    items: Ptr<T>,\n    count: usize,\n}\n\npub fn List<T>.new() List<T> {\n    return List<T>{ items: Ptr<T>.empty(), count: 0 }\n}\n\npub struct Io {\n    n: u32,\n}\n\n#used_up(close, what: \"a draft\", lost: \"loses it\", fix: \"close it\")\npub struct Draft {\n    n: u32,\n}\n"
 
-// What the declarations of a program say: by question, with the item and the name it is about.
-fn told_by(files: []AnswerFile, io: std::Io) Map<String, ?identity::Answer> {
+// A program with its declarations read.
+struct DeclaredProgram {
+    units: List<tables::Unit>,
+    table: Collected,
+}
+
+fn DeclaredProgram.of(files: []AnswerFile, io: std::Io) DeclaredProgram {
     var units = List<tables::Unit>.new()
     var diags = diag::DiagnosticList{ .. }
     for f in files {
@@ -72,6 +79,15 @@ fn told_by(files: []AnswerFile, io: std::Io) Map<String, ?identity::Answer> {
         }
         panic("${said}")
     }
+    return DeclaredProgram{ units: own units, table: own table }
+}
+
+// What the declarations of a program say: by question, with the item and the name it is about.
+fn told_by(files: []AnswerFile, io: std::Io) Map<String, ?identity::Answer> {
+    var program = DeclaredProgram.of(files, io)
+    let table: mut Collected = mut program.table
+    let units: List<tables::Unit> = program.units
+    let declaring = cells::Declarations.new()
     var told = Map<String, ?identity::Answer>.new()
     tell(declaring, table, units, cells::QUESTIONS, mut told)
     // Those about the functions a file calls by their bare names, for each file.
@@ -502,4 +518,120 @@ test "an edit changes the answers that tell of it" (io: std::Io) {
     if wrong.len() != 0 {
         panic("${wrong.len()} edits change nothing:\n${wrong}")
     }
+}
+
+// Adds what a unit rests on that noted `read` and nothing else.
+fn (l: mut Leaves)->rest_on(
+    answers: tables::Answers,
+    types: tables::TypeStore,
+    read: cells::Noted,
+    reads: mut List<u32>,
+) {
+    let number: u32 = read.number()
+    l->widen()
+    testing::expect(l->add(answers, types, [number], 2, mut reads) == null)
+}
+
+test "each question of a record has its own answer, and a unit keeps all it rests on" (
+    io: std::Io,
+) {
+    cells::record_reads()
+    cells::forget_notes()
+    let texts: [_]String = [
+        "struct Pair<A, B> {\n    first: A,\n    second: B,\n}\n\nstruct Feet {\n    n: u32,\n}\n\nstruct Miles {\n    n: u32,\n}\n\nfn keep(p: Pair<Feet, Miles>) u32 {\n    return p.first.n\n}\n",
+        "pub fn near() u32 {\n    return 1\n}\n",
+    ]
+    var program = DeclaredProgram.of(
+        [
+            AnswerFile{
+                name: "main.kova",
+                module: "app",
+                package: 0,
+                text: "import std\n\n${texts[0]}",
+            },
+            AnswerFile{
+                name: "left/left.kova",
+                module: "app::left",
+                package: 0,
+                text: texts[1].clone(),
+            },
+            AnswerFile{
+                name: "std/std.kova",
+                module: "std",
+                package: null,
+                text: ANSWERS_STD.clone(),
+            },
+        ],
+        io,
+    )
+    let table: mut Collected = mut program.table
+    var today: Today = Today.of(cells::Declarations.new(), table.input, program.units)
+    let first: u32 = table.input.types.first_signature()
+    let keep: tables::SignatureRow = table.input.types.package_signatures()[0]
+    let pair: checked::Type = keep.callee.types.params[0].type
+
+    // A type that no source declares is known by all that it is made of.
+    var leaves = Leaves{ .. }
+    var made = List<u32>.new()
+    testing::expect(leaves->add_subject(today.answers, table.input.types, pair, 1, mut made))
+    var types = List<String>.new()
+    for k in made {
+        types->push(table.input.types.row(u32(cells::question(k).of)).name.clone())
+    }
+    testing::expect(types == [_]String(["Pair", "Feet", "Miles"]))
+
+    // A function's bound is asked again as that and as its signature.
+    let bound = cells::Noted{ tag: cells::Question.Bound.tag(), of: u64(first), name: 0 }
+    var both = List<u32>.new()
+    leaves->rest_on(today.answers, table.input.types, bound, mut both)
+    var tags = List<u32>.new()
+    for k in both {
+        tags->push(cells::question(k).tag)
+    }
+    testing::expect(tags == [cells::Question.Bound.tag(), cells::Question.Signature.tag()])
+
+    // Those about the calls of a file are asked last, so the places aren't in the questions' order.
+    for file, name in [_]String(["keep", "near"]) {
+        for of in [1 - u64(file), u64(file)] {
+            let call = cells::Noted{
+                tag: cells::Question.Callee.tag(),
+                of: of,
+                name: cells::name_hash(name),
+            }
+            leaves->rest_on(today.answers, table.input.types, call, mut both)
+        }
+        let home = cells::Noted{ tag: cells::Question.Home.tag(), of: u64(file), name: 0 }
+        leaves->rest_on(today.answers, table.input.types, home, mut both)
+    }
+    var record = Record{ .. }
+    let places: List<u32> = record->ask_all(
+        leaves.last,
+        mut today,
+        mut table.input.types,
+        table.files,
+        program.units,
+        table.functions,
+    )
+    both->append(own made)
+    testing::expect(record.questions.len() == both.len() && both.len() == 11)
+    for k in both {
+        let read: cells::Noted = cells::question(k)
+        testing::expect(places[usize(k)] != 0)
+        let had: Recorded = record.questions[usize(places[usize(k)] - 1)]
+        let about: ?identity::Identity = today.answers.subject(
+            table.input.types,
+            cells::QUESTIONS[usize(read.tag)],
+            read.of,
+        )
+        testing::expect(had.tag == read.tag && had.name == read.name && had.about == about)
+        let says: ?identity::Answer = today->answer(
+            mut table.input.types,
+            table.files,
+            program.units,
+            table.functions,
+            read,
+        )
+        testing::expect(says == had.says)
+    }
+    cells::forget_notes()
 }
