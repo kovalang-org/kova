@@ -68,12 +68,14 @@ std::regex: pub fn (re: Regex).first_groups(s: String) ?Groups in s
 std::regex: pub fn (re: Regex).groups_at(s: String, at: usize) ?Groups in s
 std::regex: pub iterator (re: Regex).all_groups(s: String) Groups in s
 std::regex: pub iterator (re: Regex).split(s: String) String in s
+std::regex: pub fn (re: Regex).group_names() []?String in re   // at each group's number; null for no name
 std::regex: pub fn (re: Regex).replace_all(s: String, new: String) String
 std::regex: pub fn (re: Regex).replace_all_with(s: String, write: fn(Groups, mut String)) String
 std::regex: pub struct Match                    // pub text: String, start: usize, end: usize
 std::regex: pub struct Groups                   // as Match, and every group's position
 std::regex: pub fn (m: Groups).group(name: String) String in m
 std::regex: pub fn (m: Groups).optional(name: String) ?String in m
+std::regex: pub fn (m: Groups).numbered(number: usize) ?Match in m   // 0 the whole match
 std::regex: pub struct SyntaxError implements std::Error, std::Format    // pub at: usize, kind, text
 std::regex: pub enum SyntaxErrorKind
 std::regex: pub fn escape(text: String) String
@@ -105,8 +107,23 @@ std::regex: pub fn escape(text: String) String
 
 ## Groups
 
-- **A `Groups` is a view of the searched text that holds every group's position, and a group is read by its name**: `hit.group("hour")` is a `String in hit`. Reading a group against another text can't be written, and the read names what the group is. There is no read by number: a reader would count parentheses, and a group added in front renumbers every read after it. An unnamed `(…)` still captures and counts toward the limit below; `(?:…)` doesn't.
+- **A `Groups` is a view of the searched text that holds every group's position, and a group is read by its name**: `hit.group("hour")` is a `String in hit`. Reading a group against another text can't be written, and the read names what the group is. A pattern written in the source is read by name alone: by number a reader would count parentheses, and a group added in front renumbers every read after it. An unnamed `(…)` still captures and counts toward the limit below; `(?:…)` doesn't.
 - **A group that can be missing from a match is read with `optional`**, a `?String in hit`, null when it took no part. A group can be missing when it is inside `?`, `*` or `{0,n}`, or on one side of a `|`. `group` panics when the pattern has no group of that name, or when the group can be missing, whether or not it took part in this match; `optional` panics when there is no such name. So a misspelt name or a group read the wrong way panics on the first match read, on every run, and the first test finds it.
+- **A program that runs patterns it is given reads each group by its number**: `hit.numbered(g)`, a `?Match in hit`, with the pattern's names at the same numbers in `re.group_names()`. An editor's search, a `$1` replacement typed by a user, a query language's `match` can't know the names, and have to list groups that have none:
+
+  ```
+  let names = re.group_names()
+  for m in re.all_groups(text) {
+      for g in 1..<names.len() {
+          let part = m.numbered(g)
+          if part != null {
+              try stdout::print("${names[g] ?? "-"} at ${part.start}: ${part.text}\n", io)
+          }
+      }
+  }
+  ```
+
+  Go gives the same facts as `FindStringSubmatchIndex`, a slice of offset pairs with -1 for a group that took no part, and `SubexpNames`; Rust as `captures.get(i)`, an `Option<Match>` with `start()` and `end()`, and `capture_names()`; Python as `m.group(i)`, `m.span(i)`, (-1, -1) for no part, and `re.groupindex`. All three number the groups from 1 by their opening parentheses and call the whole match 0, as here, and the first two list a name for 0 too, so an index into the names is a group's number. A group is a `Match`, which already is a text with its two offsets, counted in the searched text; null for a group that took no part can't be taken for an empty one, where -1 can be used as an offset. A number the pattern hasn't panics, as an index past a list's end does, and a program tests one its user typed against `names.len()`. The names are the pattern's, not the match's, because a match can't view the `Regex` (below). The offsets of a group read by name are those of its number, `names.index_of("hour")`: few programs want them.
 - **A pattern has at most 32 capturing groups**; a 33rd is `TooManyGroups` where the pattern is made, whose fix is `(?:…)` for the groups not read. A struct that holds a view can hold neither an array nor a list it owns ([Memory](memory.md#returning-a-view)), so a `Groups` keeps its positions in fixed fields, and the cap bounds them. Why 32: Go and Rust source literals have at most 16 groups (99% have 6 or fewer, counted over 690 of them); only machine-made patterns pass it (rebar's three, with 35, 88 and 105). In the dry run no program had more than 7, and the 8 writers of a lexer with 35 token kinds, 4 of them without a cap, all wrote 4 to 6 groups and told keywords and operators apart by a `match` on the text.
 - **A `Groups` carries a key of each group's name beside its position**, because a `Groups` is returned as a view of the searched text alone and can't also view the `Regex` that holds the names. A name of up to 8 bytes is its own key (7 bits a byte and its length); a longer one's key is its first 4 bytes and a 35-bit hash of the whole. A read makes the name's key and compares it with at most 32. The key holds enough of each name for the panic on a name the pattern hasn't to list the names it has (`no group named \`hots\`; the pattern's groups are \`host\`, \`hour\`, \`user…\``), as a hash alone couldn't; of the group names in the dry run's programs none was longer than 8 bytes. Two names of one pattern with one key, long names that share their first 4 bytes and their hash (a chance of 1 in 2^35 for such a pair), are refused where the pattern is made (`NameClash`), so no read finds the wrong one of them; a misspelt long name finds another group only where its key is that group's, by the same chance, and else panics.
 - **Group names start with a letter or `_`**, so no name reads as a number, and a name used twice in one pattern is an error (Rust and PCRE refuse it; Go 1.26 accepts it).
@@ -186,7 +203,8 @@ The dry run: 24 writers given only the API wrote a log scanner (its per-line fun
 | Groups in a value the caller owns and reuses, with no cap: `var caps = re.captures()`, `re.whole_match_into(line, mut caps)`, `caps.group(line, "host")`, as the PCRE2 API | It did no better: 12 of 12 programs passed in each shape, and neither shape caused a compile error or a panic. Its price showed in every program: all 4 log scanners took a `mut` captures parameter on the per-line function, and 48 reads passed the text again. A read against another text compiles and panics; none of its 12 writers wrote one, and 4 of 4 readers caught one planted, each by the documented panic. The cap it avoids never bit (7 groups at most) |
 | Change the language first: a struct holding a view may own a list, or a view may have two sources | Dissolves the cap and the name hashes. Views in structs are deferred ([Memory](memory.md#not-yet)); this would be a reason to bring them |
 | Handles: a group found once by name where the pattern is made, `let hour = re.group("hour")`, read as `hit.group(hour)` | A wrong name would panic where the pattern is made, but in the dry run names writers made no such mistake (0 of 12). Handle writers carried 31 handle fields and 40 `let`s that names writers didn't, and 4 of 12 hit a compile error building the struct that holds a pattern and its handles (the pattern moves into it before its handles are found); 2 more arranged around it before compiling |
-| Read a group by number, `hit.group(1)` | A number says nothing at the read and shifts when a group is added in front |
+| Read a group of a pattern in the source by number, `hit.group(1)` | A number says nothing at the read and shifts when a group is added in front. `numbered` is a name of its own, for patterns met at run time, so a read by number shows as one |
+| A match's groups as one list of offsets, as Go's | A value that views a text can't hold a list; and -1 for no part is an offset until someone tests it |
 | A search forward from a position, `first_match_at(s, at)`, beside `match_at` | Two names a word apart with different anchoring. In the dry run its 5 uses, all in the shape without a cap, stood in for `match_at` (3 lexers) or for walking every match with its groups (2) |
 | A count from `replace_all_with`, or a state argument passed to its function | The loop is as short (4 of 4 writers), and a state argument is a second shape of callback |
 | A replacement template, `$1` or `${name}` | Kova's own interpolation already writes text from values; a second one inside strings means `${…}` reads differently by function |
@@ -203,7 +221,6 @@ The dry run: 24 writers given only the API wrote a log scanner (its per-line fun
 
 - **An inner literal from a set**: the inner literal is one text; a piece that starts with one of several (`(?:Holmes|Watson)`) or a case-folded word gets none.
 - **A byte-based back end, wider literal search, a Latin-1 mode**, from measurements on non-ASCII text.
-- **A group's offsets.** No program in the dry run needed them (6 writers looked, 0 needed).
 - **Checking a constant pattern while compiling**, if the compiler ever runs code.
 - **Sets of patterns, matching a stream, leftmost-longest matching** in the API.
 
@@ -225,3 +242,27 @@ if hit.optional("float") != null { … } else if hit.optional("int") != null { �
 Why A: 7 of the 8 lexer writers asked for it, and all of them wrote the chain without an error.
 Confidence: medium; a tokenizer with many more groups would change it.
 Easiest to reverse: A.
+
+### Question 360: How does a program read the groups of a pattern it is given? (built as A, provisional)
+
+An editor's search or a query language's `match` runs its user's pattern. It can't know the names, some groups have none, and it wants each group's place in the text:
+
+```
+let names = re.group_names()
+for m in re.all_groups(text) {
+    for g in 1..<names.len() {
+        let part = m.numbered(g)      // a ?Match: text, start, end
+        …
+    }
+}
+```
+
+- **A: `hit.numbered(g)`, and `re.group_names()`** (recommended): any group, by number, 0 the whole match, as in Go, Rust and Python.
+  + serves a list of the groups and a user's `$1` alike  − `hit.numbered(1)` compiles for a pattern in the source too, where a name reads better; only the documentation says so
+- **B: a loop alone, `for part in hit.parts()`**: every group in order, no read by number.
+  + a source pattern can't be read by a bare number  − a user's `$1` is a loop that counts
+- **C: `hit.group(1)` beside `hit.group("host")`**: not possible, as a function has one type for its argument.
+
+Why A: a replacement written by a user is as common as a list of groups, and B makes it a workaround.
+Confidence: medium; programs that read their own patterns with `numbered` would favour B.
+Easiest to reverse: A; it is one function that nothing else in `std` calls, and `group_names` serves both.

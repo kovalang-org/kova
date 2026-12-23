@@ -1,4 +1,4 @@
-// A match's groups: where each lies, read by the group's name.
+// A match's groups: where each lies, read by the group's name or by its number.
 import std
 import std::math
 
@@ -24,6 +24,8 @@ struct GroupSpan implements std::Equality {
 // it: a view of the text searched, as a `Match` is, which also holds where each group lies. A
 // group is read by its name, `hit.group("hour")`, or with `optional` where it can be missing
 // from a match. Reading every group by name means a group added to the pattern changes no read.
+// A program that runs patterns it was given at run time doesn't know their names, so it reads
+// each group by number, `hit.numbered(1)`, which also says where the group lies.
 //
 // A pattern has at most 32 capturing groups (a 33rd is `TooManyGroups` where it is made): write
 // the groups you don't read as `(?:…)`. A `Groups` is about half a kilobyte, copied where it is
@@ -45,6 +47,8 @@ pub struct Groups implements std::Equality {
 struct GroupTable implements std::Equality {
     // Bit `g - 1` is set where group `g` can be missing from a match.
     absent: u32,
+    // How many groups the pattern has.
+    groups: u32,
     // Where each group lies, then the key of its name, `name_key`'s.
     g1: GroupSpan = NO_GROUP,
     g2: GroupSpan = NO_GROUP,
@@ -141,6 +145,29 @@ pub fn (m: Groups).optional(name: String) ?String in m {
         return null
     }
     return m.text[usize(found.span.start)..<usize(found.span.end)]
+}
+
+// Group `number` of this match, with where it lies in the text searched, or null where it took no
+// part: `(b)?` reads null in a match with no `b`, `(b*)` an empty text. The groups are numbered
+// from 1 in the order of their opening parentheses, named or not, and 0 is the whole match, as
+// in Go. Panics when the pattern has no group of that number, so test one the program was given,
+// as the 1 of a user's `$1`, first: it must be under `Regex.group_names().len()`. It is for a
+// pattern met at run time; read a group of a pattern written in the source by its name,
+// `group("hour")`, as a group added in front renumbers those after it.
+pub fn (m: Groups).numbered(number: usize) ?Match in m {
+    if number == 0 {
+        return Match{ text: m.text, start: m.start, end: m.end }
+    }
+    if number > usize(m.table.groups) {
+        panic("regex: no group ${number}: the pattern has ${m.table.groups}; a number must be under `group_names().len()`")
+    }
+    let sp: GroupSpan = m.table.span(u32(number))
+    if sp.start == NO_SPAN {
+        return null
+    }
+    let start: usize = usize(sp.start)
+    let end: usize = usize(sp.end)
+    return Match{ text: m.text[start..<end], start: m.start + start, end: m.start + end }
 }
 
 // A group found by name: its number, 0 for none, and where it lies.
@@ -266,7 +293,7 @@ fn (m: Groups).text_of(g: u32) ?String in m {
 // Panics for a name the pattern hasn't, naming the groups it has.
 fn (t: GroupTable).no_group(name: String) {
     if name != "" && name[0] >= '0' && name[0] <= '9' {
-        panic("regex: a group is read by its name, not its number: name it in the pattern, `(?P<name>…)`, and read `group(\"name\")`")
+        panic("regex: a group is read by its name, not its number: name it in the pattern, `(?P<name>…)`, and read `group(\"name\")`; for a pattern met at run time, `numbered(n)` reads group n")
     }
     var names: List<String> = List<String>.new()
     for g in u32(1)..=MAX_GROUPS {
@@ -367,10 +394,12 @@ fn (p: Program).groups_of(s: String, start: usize, end: usize, slots: []u32) Gro
 }
 
 // The table of a pattern's matches before their spans are set: the groups that can be missing,
-// `absent`, and the key of each group's name, `keys`, `MAX_GROUPS` of them.
-fn group_table(absent: u32, keys: []u64) GroupTable {
+// `absent`, how many it has, `groups`, and the key of each group's name, `keys`, `MAX_GROUPS` of
+// them.
+fn group_table(absent: u32, groups: u32, keys: []u64) GroupTable {
     return GroupTable{
         absent: absent,
+        groups: groups,
         k1: keys[0],
         k2: keys[1],
         k3: keys[2],
@@ -606,19 +635,35 @@ fn (t: Regexp).group_at(cap: u32) usize {
     return 0
 }
 
-// The key of each group's name in the tree at `root`, `MAX_GROUPS` of them, 0 for a group with
-// no name.
-fn (t: Regexp).name_keys(root: u32) List<u64> {
-    var keys: List<u64> = List<u64>.filled(usize(MAX_GROUPS), 0)
+// The name of each of the `groups` groups in the tree at `root`, at the group's number, null for
+// one with no name and for 0, the whole match; nothing at all for a pattern without groups.
+fn (t: Regexp).names(root: u32, groups: u32) List<?String> {
+    var names: List<?String> = List<?String>.new()
+    if groups == 0 {
+        return names
+    }
+    names = List<?String>.filled(usize(groups) + 1, null)
     var stack: List<u32> = List<u32>.new()
     stack->push(root)
     for let at = stack->pop() {
         let n: Node = t.nodes[usize(at)]
-        if n.op == Op.Capture && n.name != "" && n.cap >= 1 && n.cap <= MAX_GROUPS {
-            keys[usize(n.cap - 1)] = name_key(n.name)
+        if n.op == Op.Capture && n.name != "" {
+            names[usize(n.cap)] = n.name.clone()
         }
         let subs: []u32 = n.subs
         stack->append(subs)
+    }
+    return names
+}
+
+// The key of each group's name, `names`' from 1 on, `MAX_GROUPS` of them, 0 for a group with no
+// name.
+fn name_keys(names: []?String) List<u64> {
+    var keys: List<u64> = List<u64>.filled(usize(MAX_GROUPS), 0)
+    for g, name in names {
+        if name != null {
+            keys[g - 1] = name_key(name)
+        }
     }
     return keys
 }

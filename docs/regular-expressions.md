@@ -2,8 +2,8 @@
 id: regular-expressions
 title: Regular Expressions
 section: recipes
-summary: std::regex: make a pattern once, whole or part matches, groups read by name, every match, replacing with groups, a tokenizer, and what a search costs
-aliases: [regex, regexp, regular expression, pattern, re, match, capture, captures, group, named group, findall, sub, gsub, replace, re2, pcre]
+summary: std::regex: make a pattern once, whole or part matches, groups read by name or number, every match, replacing with groups, a tokenizer, and what a search costs
+aliases: [group by number, numbered group, group offsets, SubexpNames, capture_names, regex, regexp, regular expression, pattern, re, match, capture, captures, group, named group, findall, sub, gsub, replace, re2, pcre]
 section_aliases:
   groups: ["regular-expressions#captures", "regular-expressions#named-groups"]
   replacing: ["regular-expressions#sub", "regular-expressions#replace"]
@@ -13,7 +13,7 @@ section_aliases:
 
 - [Making a Pattern](#making-a-pattern): Make each pattern once, `Regex.new(r"…")`, and pass it down; `Regex.compile` for text met at run time.
 - [Whole or Part](#whole-or-part): `matches_whole` and `whole_…` cover all of the text; `found_in`, `first_…` and `all_…` find a part.
-- [Groups](#groups): Read a group by name, `hit.group("hour")`; `optional` for one that can be missing.
+- [Groups](#groups): Read a group by name, `hit.group("hour")`; `optional` for one that can be missing; `numbered` for a pattern met at run time.
 - [Replacing](#replacing): `replace_all` puts in text as it is; `replace_all_with` builds each replacement from the groups.
 - [A Tokenizer](#a-tokenizer): A loop of `match_at` or `groups_at`, each starting where the last match ended.
 - [Costs](#costs): Making a pattern costs far more than a search; a few patterns are searched much more slowly.
@@ -86,7 +86,8 @@ test "whole and part" {
 - `whole_groups`, `first_groups`, `groups_at` and `all_groups` find what `whole_match`, `first_match`, `match_at` and `all_matches` find, as a `Groups`: a view of the text that also holds each group's position.
 - A group is read by its name: `hit.group("major")` is a `String` view. A group that can be missing from a match (inside `?`, `*` or `{0,n}`, or on one side of `|`) is read with `hit.optional("patch")`, a `?String`, null where it took no part.
 - A group inside a repeat holds the last repeat it took part in, as in Go and Python: `(?:(?P<w>\w+),?)+` over `x,yy,zzz` reads `zzz`. For every one, loop over `all_groups` of the group's own pattern.
-- A name the pattern hasn't panics, naming the groups it has; so does `group` of a group that can be missing, whether or not it took part. The first test that reads a match finds either. There is no read by number: name the group, `(?P<name>…)` or `(?<name>…)`.
+- A name the pattern hasn't panics, naming the groups it has; so does `group` of a group that can be missing, whether or not it took part. The first test that reads a match finds either. Name the groups you read, `(?P<name>…)` or `(?<name>…)`.
+- For a pattern met at run time, whose names the program can't know, `hit.numbered(g)` is group `g` as a `?Match`: its text, `start` and `end` in the searched text, null where it took no part (an empty match is not null). Groups count from 1 in the order of their opening parentheses, named or not, and 0 is the whole match, as in Go, Rust and Python. `re.group_names()` gives each group's name at its number, null for one without and for 0, so its length is one more than the count of groups. A number the pattern hasn't panics: test one a user typed, as in `$1`, with `n < re.group_names().len()` first.
 - A pattern has at most 32 capturing groups (`TooManyGroups`): write a group you don't read as `(?:…)`, which doesn't capture. A `Groups` is about half a kilobyte; a search that reads no group is cheaper with the `Match` forms.
 
 ```kova
@@ -110,6 +111,23 @@ test "groups by name" {
         majors->push(m.group("major").clone())
     }
     testing::expect(majors.join(",") == "1,3")
+}
+
+test "the groups of a pattern met at run time, by number" {
+    let given: regex::Regex = try regex::Regex.compile(r"(\w+)=(?<value>\d+)?")
+    var found: List<String> = List<String>.new()
+    let names: []?String = given.group_names()
+    for m in given.all_groups("a=1, b=") {
+        for g in 1..<names.len() {
+            let part: ?regex::Match = m.numbered(g)
+            if part == null {
+                found->push("${names[g] ?? "-"} none")
+            } else {
+                found->push("${names[g] ?? "-"} ${part.start}..${part.end}")
+            }
+        }
+    }
+    testing::expect(found.join(", ") == "- 0..1, value 2..3, - 5..6, value none")
 }
 ```
 

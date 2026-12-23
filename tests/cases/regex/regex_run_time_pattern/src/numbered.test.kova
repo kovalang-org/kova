@@ -1,0 +1,134 @@
+// A match's groups by number, with their offsets, and the pattern's names by number: what a
+// program that runs patterns it is given needs.
+import std::regex
+import std::testing
+
+// Each group of the leftmost match of `re` in `s`, 0 first: `name=text@start..end`, `_` for no
+// name, `null` for no part taken.
+fn shown(re: regex::Regex, s: String) String {
+    let hit: ?regex::Groups = re.first_groups(s)
+    if hit == null {
+        return "no match"
+    }
+    var out: List<String> = List<String>.new()
+    for g, name in re.group_names() {
+        let part: ?regex::Match = hit.numbered(g)
+        if part == null {
+            out->push("${name ?? "_"}=null")
+        } else {
+            testing::expect(s[part.start..<part.end] == part.text)
+            out->push("${name ?? "_"}=${part.text}@${part.start}..${part.end}")
+        }
+    }
+    return out.join(" ")
+}
+
+fn shown_of(pattern: String, s: String) String {
+    return shown(regex::Regex.new(pattern), s)
+}
+
+// The names of a pattern's groups, 0's first.
+fn names_of(re: regex::Regex) String {
+    var out: List<String> = List<String>.new()
+    for name in re.group_names() {
+        out->push((name ?? "null").clone())
+    }
+    return out.join(" ")
+}
+
+test "groups are numbered by their opening parentheses, named or not, 0 the whole match" {
+    testing::expect(shown_of("b+", "abbc") == "_=bb@1..3")
+    testing::expect(
+        shown_of(r"((\d+)-(?:x|y)(?P<unit>[a-z]))(z)", "é 12-xkz")
+        == "_=12-xkz@3..9 _=12-xk@3..8 _=12@3..5 unit=k@7..8 _=z@8..9",
+    )
+    // A pattern that isn't one-pass, read by the backtracker.
+    testing::expect(shown_of("(?<a>.*) (.*)", "x y z") == "_=x y z@0..5 a=x y@0..3 _=z@4..5")
+}
+
+test "a group that took no part is null, one that matched nothing is an empty text" {
+    testing::expect(shown_of("a(b)?c", "xac") == "_=ac@1..3 _=null")
+    testing::expect(shown_of("a(b*)c", "xac") == "_=ac@1..3 _=@2..2")
+    testing::expect(shown_of("(?<x>a?)?b?", "c") == "_=@0..0 x=@0..0")
+    testing::expect(shown_of("(?<l>a)|(?<r>b)", "b") == "_=b@0..1 l=null r=b@0..1")
+    // A group repeated no times is never in a match, and keeps its number.
+    testing::expect(shown_of("(a){0}(b)", "ab") == "_=b@1..2 _=null _=b@1..2")
+    // A repeated group holds its last repeat.
+    testing::expect(shown_of("(?:([a-z])([0-9])?)+", "a1b") == "_=a1b@0..3 _=b@2..3 _=1@1..2")
+}
+
+test "every search that gives groups gives their offsets in the text searched" {
+    let pair: regex::Regex = regex::Regex.new("([a-z]+)=([0-9]+)?")
+    let text: String = "a=1, bb="
+    var starts: List<String> = List<String>.new()
+    for m in pair.all_groups(text) {
+        let key: ?regex::Match = m.numbered(1)
+        let value: ?regex::Match = m.numbered(2)
+        if key == null {
+            panic("no key")
+        }
+        starts->push("${key.start}..${key.end}")
+        testing::expect((value == null) == (key.text == "bb"))
+    }
+    testing::expect(starts.join(" ") == "0..1 5..7")
+    let at: ?regex::Groups = pair.groups_at(text, 5)
+    if at == null {
+        panic("no match")
+    }
+    testing::expect(at.numbered(1) == regex::Match{ text: "bb", start: 5, end: 7 })
+    testing::expect(at.numbered(0) == pair.match_at(text, 5))
+    let whole: ?regex::Groups = pair.whole_groups("k=9")
+    if whole == null {
+        panic("no match")
+    }
+    testing::expect(whole.numbered(2) == regex::Match{ text: "9", start: 2, end: 3 })
+}
+
+test "a pattern's names, null for a group with none, and the whole match's first" {
+    let none: regex::Regex = regex::Regex.new("ab|c")
+    testing::expect(names_of(none) == "null")
+    let some: regex::Regex = regex::Regex.new(
+        r"(\d+)(?<unit>[a-z]+)?(?:x)(?P<a_name_of_some_length>.)",
+    )
+    testing::expect(names_of(some) == "null null unit a_name_of_some_length")
+    let copy: regex::Regex = some.clone()
+    testing::expect(names_of(copy) == names_of(some))
+    var pattern: String = ""
+    for _ in 0..<32 {
+        pattern->append("(.)")
+    }
+    let most: regex::Regex = regex::Regex.new(pattern)
+    testing::expect(most.group_names().len() == 33)
+    let hit: ?regex::Groups = most.first_groups("abcdefghijklmnopqrstuvwxyzABCDEFG")
+    if hit == null {
+        panic("no match")
+    }
+    testing::expect(hit.numbered(32) == regex::Match{ text: "F", start: 31, end: 32 })
+}
+
+test "a replacement given at run time, its $1 the group of that number" {
+    let re: regex::Regex = regex::Regex.new(r"(\w+)@(\w+)?")
+    let text: String = "ann@home bob@"
+    let template: String = "$2:$1"
+    var out: String = ""
+    var kept: usize = 0
+    for m in re.all_groups(text) {
+        out->append(text[kept..<m.start])
+        var i: usize = 0
+        for i < template.len() {
+            if template[i] == '$' {
+                let part: ?regex::Match = m.numbered(usize(template[i + 1] - '0'))
+                if part != null {
+                    out->append(part.text)
+                }
+                i += 2
+            } else {
+                out->push(template[i])
+                i += 1
+            }
+        }
+        kept = m.end
+    }
+    out->append(text[kept..])
+    testing::expect(out == "home:ann :bob")
+}
