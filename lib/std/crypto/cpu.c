@@ -36,4 +36,25 @@ bool kova__crypto_aes_gcm_cpu(void) {
     pthread_once(&vale_once, vale_init);
     return aes_gcm_cpu;
 }
+#elif KOVA_CRYPTO_SHA256_ARM
+#if defined(__linux__)
+#include <sys/auxv.h>
+#ifndef HWCAP_SHA2
+#define HWCAP_SHA2 (1 << 6)
+#endif
+#endif
+
+bool kova__crypto_sha256_cpu(void) {
+#if defined(KOVA_CRYPTO_SHA256_PORTABLE)
+    return false;
+#elif defined(__APPLE__)
+    // Every Apple-silicon Mac has them.
+    return true;
+#elif defined(__linux__)
+    // A read of what the kernel gave the process, so there is no answer to keep.
+    return (getauxval(AT_HWCAP) & HWCAP_SHA2) != 0;
+#else
+    return false;
+#endif
+}
 #endif

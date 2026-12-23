@@ -21,7 +21,7 @@ Files, by where they are in the repository:
 
 `hacl/sha256-x86_64-linux.S` (SHA-256 `50d4ef201d55bd0862eec55b5d773280c937169a841e3ce99766b6a455e16e36`) comes from Vale’s OpenSSL port. Keep both licence texts and acknowledgements from `vale/code/thirdPartyPorts/OpenSSL/README.md` with source and binary distributions, including programs linking this assembly. They are in `THIRD_PARTY_NOTICES.md`, shipped in the release archives.
 
-Only streaming SHA-256 uses SHA-NI. `sha256_stream.c` borrows HACL\*’s streaming state and calls Vale on complete blocks with HACL\*’s round constants, as EverCrypt does. The generic EverCrypt hash driver also needs unrelated BLAKE2 SIMD headers and vector types. The dispatch and buffering here are tested, not verified. `-DKOVA_CRYPTO_SHA256_PORTABLE` forces the HACL\* C update. Initialization, finalization, one-shot hashes and HMAC always use C.
+`sha256.c` hashes the whole blocks of a one-shot SHA-256, a stream and an HMAC in the CPU's SHA-256 instructions where `cpu.c` finds them: Vale's assembly on x86-64 Linux, [SHA-Intrinsics](#sha-intrinsics) on arm64. It borrows HACL\*’s streaming state and calls Vale with HACL\*’s round constants, as EverCrypt does. The generic EverCrypt hash driver also needs unrelated BLAKE2 SIMD headers and vector types. The dispatch and buffering here are tested, not verified. `-DKOVA_CRYPTO_SHA256_PORTABLE` forces the HACL\* C. Initialization, a message's padded last blocks, HKDF-Expand and the signatures' own hashing always use C.
 
 karamel's headers sit beside HACL\*'s, so one directory on the include path, `hacl/`, finds every header the sources include: the build adds each standard-library C source directory to the include path.
 
@@ -47,6 +47,15 @@ A target's Vale `.S` goes into its `vale_*.S` wrapper under its `#if`, with `hac
 | `fiat/LICENSE-MIT`, `LICENSE-APACHE`, `LICENSE-BSD-1` | the root |
 
 To refresh: the same files from another commit (`https://raw.githubusercontent.com/mit-plv/fiat-crypto/<commit>/<path>`), then the cryptography tests and the Wycheproof suite.
+
+## SHA-Intrinsics
+
+`sha-intrinsics/sha256-arm.c` is SHA-256's block function in ARMv8's SHA-2 instructions, which `sha256.c` includes on arm64, macOS and Linux alike. Nothing in it is edited. Every Apple-silicon Mac has the instructions; on Linux the kernel says whether this CPU does (`getauxval`), so `sha256.c` compiles this one function for them and the rest for the baseline. Clang before 16 can't compile one function for them on Linux, so there it gets the portable C. Unlike HACL\*, it is not formally verified (Vale and HACL\* have no SHA-256 for these instructions): it is widely used, Bitcoin Core's being based on it, and tested here against published vectors, Python's `hashlib` and the portable C on the same inputs. It is C with intrinsics rather than OpenSSL's assembly, so both systems' assemblers take one source, the sanitizers reach it, and a program doesn't also carry an integer version it never runs.
+
+- Repository: https://github.com/noloader/SHA-Intrinsics, commit `d03795497f3e4576083fc2cd8fe0b924f24d0bb2` (2026-01-07, `master`), fetched 2026-12-23. The file's SHA-256 is `7b6af514eced4bf8fc3195a727f5b0e9dd285c193dd12ba969e07bedc4ae2204`.
+- Licence: public domain, as the file's header says "Written and placed in public domain by Jeffrey Walton. Based on code from ARM, and by Johannes Schneiders, Skip Hovsmith and Barry O'Rourke for the mbedTLS project." The repository has no separate licence file, so this rests on the header alone.
+
+To refresh: the same file from another commit, then the streaming and one-shot hash cases, with the portable run, on arm64.
 
 ## BearSSL
 
