@@ -96,6 +96,27 @@ for args in (['check'], ['test'], ['check', 'src/app.test.kova']):
     shown = ''.join(invoke(listed, *args, code=1))
     assert shown.count('  note: ') == 1 and f'  note: `listed` {moved}' in shown, (args, shown)
 
+# A release that got a prerelease, on the major version already asked for: the way out names the version itself.
+publish('draw', '2.0.0', old)
+publish('draw', '2.1.0-rc.1', new)
+publish('shape', '1.0.0', uses_old.replace('json', 'draw'), ('draw', '2.0.0'))
+publish('scene', '1.0.0', uses_new.replace('json', 'draw'), ('draw', '2.1.0-rc.1'))
+early = 'asks for `draw` 2.0.0, but the build uses 2.1.0-rc.1 because `scene` 1.0.0 asks for it'
+ahead = app('ahead', caller % ('shape', 'shape'), dep('shape', '1.0.0'), dep('scene', '1.0.0'))
+[command, _] = note(ahead, f'  note: `shape` 1.0.0 {early}',
+                    '    if that caused this error:',
+                    '    - use a newer `shape`, if one asks for `draw` 2.1.0-rc.1: `kova add shape` takes the newest',
+                    '    - or clone `shape` beside this package, fix it for `draw` 2.1.0-rc.1, and use the copy: `kova add ../shape`')
+publish('shape', '1.1.0', uses_new.replace('json', 'draw'), ('draw', '2.1.0-rc.1'))
+invoke(ahead, 'add', command)
+silent(ahead)
+draws = app('draws', (program % ('', '')).replace('json', 'draw'), dep('draw', '2.0.0'), dep('scene', '1.0.0'))
+[command] = note(draws, f'  note: `draws` {early}',
+                 '    if that caused this error, update this code for `draw` 2.1.0-rc.1, then run `kova add draw@2.1.0-rc.1`')
+write(draws, (program % ('', ', 9')).replace('json', 'draw'))
+invoke(draws, 'add', command)
+silent(draws)
+
 # Two dependencies moved, one to 1.x, take one command.
 publish('ink', '0.9.0', old)
 publish('ink', '1.0.0', old)

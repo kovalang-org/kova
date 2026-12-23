@@ -2,20 +2,7 @@
 import re
 import shutil
 
-from packages import base, body, dep, fixed, git, invoke, major, manifest, project, reject, release, repos, work
-
-
-def publish(name, *versions, needs=(), code=body % 1):
-    lines = ''.join(dep(*need) + '\n' for need in needs)
-    for version in versions:
-        release(repos / name, name, version, code, extra='\n[deps]\n' + lines if lines else '')
-
-
-def says(folder, *args, out, err='', lines=None):
-    assert invoke(folder, 'add', *args) == (out, err)
-    if lines is not None:
-        text = f'name = "{folder.name}"\nversion = "1.0.0"\n\n[deps]\n' + ''.join(line + '\n' for line in lines)
-        assert manifest(folder).decode() == text
+from packages import base, body, dep, fixed, git, invoke, major, project, publish, reject, release, repos, says, work
 
 
 # The newest release of the major version, by name or by URL.
@@ -24,7 +11,7 @@ for name, spelling in (('by_name', 'json'), ('by_url', base + 'json')):
     app = major(name, dep('json', '2.1.0'))
     says(app, spelling, out='json: 2.1.0 → 2.3.0\n', lines=[dep('json', '2.3.0')])
     unchanged = (app / 'kova.toml').stat()
-    says(app, spelling, out='json: 2.3.0 is the newest version\n')
+    says(app, spelling, out='json: 2.3.0 is the newest release\n')
     assert (app / 'kova.toml').stat().st_mtime_ns == unchanged.st_mtime_ns
     err = reject(app, spelling, f'could not check `{base}json` for versions', offline_mode=True)
     assert '`kova add ' in err and err.count('\n') == 1, err
@@ -32,7 +19,7 @@ for name, spelling in (('by_name', 'json'), ('by_url', base + 'json')):
 # A newer major version is named, and the command named takes it.
 publish('json', '3.0.0')
 newer = 'note: json 3.0.0 is a new major version: kova add json@3.0.0\n'
-says(app, 'json', out='json: 2.3.0 is the newest 2.x version\n', err=newer)
+says(app, 'json', out='json: 2.3.0 is the newest 2.x release\n', err=newer)
 ahead = major('ahead', dep('json', '2.1.0'))
 says(ahead, 'json', out='json: 2.1.0 → 2.3.0\n', err=newer)
 says(ahead, 'json@3.0.0', out='json: 2.3.0 → 3.0.0\n', lines=[dep('json', '3.0.0')])
@@ -42,13 +29,13 @@ says(project('new'), base + 'json', out='json@3.0.0\n')
 publish('gone', '1.0.0', '1.1.0')
 kept = major('kept', dep('gone', '1.1.0'))
 git(repos / 'gone', 'tag', '-d', 'v1.1.0')
-says(kept, 'gone', out='gone: 1.1.0 is the newest version\n', lines=[dep('gone', '1.1.0')])
+says(kept, 'gone', out='gone: 1.1.0 is the newest release\n', lines=[dep('gone', '1.1.0')])
 
 # Only a version accepts files that don't match the hash; a missing one is written.
 wrong = re.sub(r'b3:[0-9a-f]{64}', 'b3:' + '0' * 64, dep('json', '3.0.0'))
 reject(major('changed', wrong), 'json', 'error[deps-hash]')
 says(major('hashless', re.sub(r', hash = "[^"]*"', '', dep('json', '3.0.0'))), 'json',
-     out='json: 3.0.0 is the newest version\n', lines=[dep('json', '3.0.0')])
+     out='json: 3.0.0 is the newest release\n', lines=[dep('json', '3.0.0')])
 
 # The build may use a higher version than the line asks for.
 publish('text', '1.2.0', '1.3.0', '1.4.0')
@@ -57,7 +44,7 @@ raised = '; the build uses 1.4.0, asked for by right 1.2.0\n'
 used = major('used', dep('text', '1.2.0'), dep('right', '1.2.0'))
 says(used, 'text@1.3.0', out='text: 1.2.0 → 1.3.0' + raised)
 git(repos / 'text', 'tag', '-d', 'v1.4.0')
-says(used, 'text', out='text: 1.3.0 is the newest version' + raised)
+says(used, 'text', out='text: 1.3.0 is the newest release' + raised)
 says(used, 'text@1.3.0', out='text@1.3.0' + raised)
 says(major('used_up', dep('text', '1.2.0'), dep('right', '1.2.0')), 'text', out='text: 1.2.0 → 1.3.0' + raised)
 
@@ -66,7 +53,7 @@ publish('left', '1.0.0', '1.1.0', needs=[('json', '1.2.0')])
 held = 'note: json 3.0.0 is a new major version, but left 1.1.0 asks for 1.2.0\n'
 reached = major('reached', dep('left', '1.1.0'))
 says(reached, base + 'json', out='json@1.3.0\n', err=held)
-says(reached, 'json', out='json: 1.3.0 is the newest 1.x version\n', err=held)
+says(reached, 'json', out='json: 1.3.0 is the newest 1.x release\n', err=held)
 for i, words in enumerate((('left', 'json'), ('json', 'left'))):
     lines = {'left': 'left@1.1.0\n', 'json': 'json@1.3.0\n'}
     says(project(f'pair_{i}'), *(base + word for word in words), out=''.join(lines[word] for word in words), err=held)
@@ -80,7 +67,7 @@ says(local, 'json', out='json: ../json\n')
 says(local, base + 'json', out='json@2.3.0\n', err=newer, lines=[dep('json', '2.3.0')])
 (copy / 'kova.toml').write_text('name = "json"\nversion = "4.0.0"\n')
 unreleased = major('unreleased', 'json = { path = "../json" }')
-err = reject(unreleased, base + 'json', 'no `vX.Y.Z` tag on the major version of 4.0.0')
+err = reject(unreleased, base + 'json', 'no version tag on the major version of 4.0.0')
 assert f'`kova add {base}json@3.0.0`' in err, err
 fixed(unreleased, base + 'json@3.0.0')
 
@@ -129,7 +116,7 @@ fixed(app, base + 'left@1.1.0', 'json@1.2.0')
 project('near', source=body % 1)
 mixed = major('mixed', dep('text', '1.2.0'), dep('gone', '1.0.0') + '  # keep', 'near = { path = "../near" }')
 says(mixed, base + 'left@1.0.0', 'gone', '../near', 'text@1.3.0', base + 'json',
-     out='left@1.0.0\ngone: 1.0.0 is the newest version\nnear: ../near\ntext: 1.2.0 → 1.3.0\njson@1.3.0\n',
+     out='left@1.0.0\ngone: 1.0.0 is the newest release\nnear: ../near\ntext: 1.2.0 → 1.3.0\njson@1.3.0\n',
      err=held.replace('1.1.0', '1.0.0'),
      lines=[dep('text', '1.3.0'), dep('gone', '1.0.0') + '  # keep', 'near = { path = "../near" }',
             dep('left', '1.0.0'), dep('json', '1.3.0')])
@@ -156,7 +143,7 @@ publish('nib', '1.0.0', needs=[('ink', '0.4.0')])
 used_where = 'warning: ink 0.4.1 is used where pen 1.2.0 asks for 0.3.2; it may behave differently\n'
 zero = major('zero', dep('ink', '0.3.2'), dep('pen', '1.2.0'))
 says(zero, 'ink', out='ink: 0.3.2 → 0.4.1\n', err=used_where)
-says(zero, 'ink', out='ink: 0.4.1 is the newest version\n')
+says(zero, 'ink', out='ink: 0.4.1 is the newest release\n')
 says(zero, base + 'nib', out='nib@1.0.0\n')
 says(major('zero_alone', dep('ink', '0.3.2')), 'ink', out='ink: 0.3.2 → 0.4.1\n',
      err='warning: ink 0.4.1 may behave differently from 0.3.2\n')

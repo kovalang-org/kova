@@ -33,8 +33,8 @@ struct Addition {
     open: bool,
     // The line it replaces, by place in the manifest's `requires`.
     listed: ?usize = null,
-    // The repository's versions, once asked for.
-    releases: ?List<String> = null,
+    // The repository's versions, prereleases too, once asked for.
+    versions: ?List<String> = null,
     // The version taken for an argument that gives none, and whether it was
     // held to a major version.
     picked: ?String = null,
@@ -109,9 +109,7 @@ pub fn add_package(words: []String, io: std::Io) Said {
         }
         let version: ?String = request.version
         if version != null && !package::is_version(version) {
-            said->refuse(
-                "`${version}` is not a version; use three numbers with no leading zeros, as in `1.2.0`",
-            )
+            said->refuse(not_a_version(request.text, version))
             said.status = 2
             return said
         }
@@ -123,6 +121,26 @@ pub fn add_package(words: []String, io: std::Io) Said {
         said.status = 1
     }
     return said
+}
+
+// Why `version`, asked for of `target`, is refused, and what to give instead.
+fn not_a_version(target: String, version: String) String {
+    let wrong: package::Misspelled = package::misspelled(version)
+    var out = "`${version}` is not a version: ${wrong.kind.rule()}"
+    if wrong.meant.len() == 0 {
+        out->append(", as in `1.2.0`")
+        return out
+    }
+    out->append("; use ")
+    for i, meant in wrong.meant {
+        if i > 0 && i == wrong.meant.len() - 1 {
+            out->append(" or ")
+        } else if i > 0 {
+            out->append(", ")
+        }
+        out->append("`${target}@${meant}`")
+    }
+    return out
 }
 
 fn add_here(requests: []AddRequest, said: mut Said, io: std::Io) !host::FileFailure {
@@ -273,8 +291,8 @@ fn (context: mut AddContext)->add_locked(
     for add in adds {
         said.out->append(add.outcome(context.manifest, graph))
     }
-    said.err->append(newer_majors(adds, context.manifest, graph.asks, true))
-    said.err->append(zero_moves(adds, context.manifest, graph.asks, io))
+    said.err->append(newer_versions(adds, context.manifest, graph.asks, true))
+    said.err->append(risky_moves(adds, context.manifest, graph.asks, io))
 }
 
 fn (said: mut Said)->refuse_twice(a: AddRequest, b: AddRequest) {
@@ -309,11 +327,11 @@ fn (said: mut Said)->explain_refusal(
         said.err->append("note: `kova.toml` is unchanged\n")
     }
     if asks.len() > 0 {
-        said.err->append(newer_majors(adds, manifest, asks, false))
+        said.err->append(newer_versions(adds, manifest, asks, false))
     } else {
         // The proposed graph isn't known: who holds a package back is read from
         // the manifest as it is.
-        said.err->append(newer_majors(adds, manifest, cached_asks(manifest, io), false))
+        said.err->append(newer_versions(adds, manifest, cached_asks(manifest, io), false))
     }
 }
 
@@ -357,7 +375,7 @@ fn (context: mut AddContext)->propose(
         if !(add.open || (add.request.version == null && add.git_line(context.manifest) != null)) {
             continue
         }
-        if !try add->list_releases(context.manifest, mut said, io) {
+        if !try add->list_versions(context.manifest, mut said, io) {
             return null
         }
     }
@@ -484,7 +502,7 @@ fn (context: mut AddContext)->settle(
         return try context->fetch(mut adds, i, version, mut said, io)
     }
     let newest: ?String = package::newest_release(
-        adds[i].releases.clone() ?? List<String>.new(),
+        adds[i].versions.clone() ?? List<String>.new(),
         line.version(),
     )
     if newest != null && package::newer(newest, line.version()) {
@@ -507,14 +525,21 @@ fn (context: mut AddContext)->pick(
     io: std::Io,
 ) bool!host::FileFailure {
     let url: String = adds[i].request.text.clone()
-    let releases: List<String> = adds[i].releases.clone() ?? List<String>.new()
-    let any: ?String = package::newest_release(releases, null)
-    if any == null {
-        said->refuse("`${url}` has no `vX.Y.Z` tag; use a package with a version tag")
+    let versions: List<String> = adds[i].versions.clone() ?? List<String>.new()
+    let top: ?String = package::newest_version(versions, null)
+    if top == null {
+        said->refuse("`${url}` has no version tag, as `v1.2.0`; use a package that has one")
         return false
     }
     var beside: ?String = used.clone()
     if beside == null {
+        let any: ?String = package::newest_release(versions, null)
+        if any == null {
+            said->refuse(
+                "`${url}` has only prereleases, and one is taken only when asked for; the newest is ${top}: `kova add ${url}@${top}`",
+            )
+            return false
+        }
         if !try context->take(mut adds, i, any, mut said, io) {
             return false
         }
@@ -524,17 +549,24 @@ fn (context: mut AddContext)->pick(
         }
     }
     adds[i].held = true
-    let version: ?String = package::newest_release(releases, beside)
+    let version: ?String = package::newest_release(versions, beside)
     if version == null {
+        let prerelease: ?String = package::newest_version(versions, beside)
+        if prerelease != null {
+            said->refuse(
+                "`${url}` has only prereleases on the major version of ${beside}, which the build uses, and one is taken only when asked for; the newest is ${prerelease}: `kova add ${url}@${prerelease}`",
+            )
+            return false
+        }
         // A local copy goes with this line; a version others ask for doesn't.
         let other: String
         if used == null {
-            other = any
+            other = package::newest_release(versions, null) ?? top.clone()
         } else {
             other = beside
         }
         said->refuse(
-            "`${url}` has no `vX.Y.Z` tag on the major version of ${beside}, which the build uses; give a version: `kova add ${url}@${other}`",
+            "`${url}` has no version tag on the major version of ${beside}, which the build uses; give a version: `kova add ${url}@${other}`",
         )
         return false
     }
@@ -566,7 +598,7 @@ fn (add: Addition).local_version(asks: []package::Wanted) ?String {
 }
 
 // Asks the argument's repository for its versions.
-fn (add: mut Addition)->list_releases(
+fn (add: mut Addition)->list_versions(
     manifest: package::Manifest,
     said: mut Said,
     io: std::Io,
@@ -585,11 +617,11 @@ fn (add: mut Addition)->list_releases(
         said->refuse("give a Git URL without quotes, backslashes or control characters")
         return false
     }
-    let releases: ?List<String>!std::IoError = package::releases(url, io)
-    if releases.error != null {
-        return add_io(releases.error)
+    let versions: ?List<String>!std::IoError = package::versions_at(url, io)
+    if versions.error != null {
+        return add_io(versions.error)
     }
-    if releases == null {
+    if versions == null {
         if url.starts_with("file://") {
             said->refuse(
                 "could not check `${url}` for versions; for local development, use `kova add ../dir` with the package directory",
@@ -601,7 +633,7 @@ fn (add: mut Addition)->list_releases(
         }
         return false
     }
-    add.releases = own releases
+    add.versions = own versions
     return true
 }
 
@@ -823,14 +855,18 @@ fn (add: Addition).outcome(manifest: package::Manifest, graph: package::Resolved
     if line != null && line.version() != version {
         out = "${name}: ${line.version()} → ${version}"
     } else if line != null && add.request.version == null {
-        let top: ?String = package::newest_release(add.releases.clone() ?? List<String>.new(), null)
+        let top: ?String = package::newest_release(add.versions.clone() ?? List<String>.new(), null)
         let major: String
-        if top != null && !package::same_line(top, version) {
-            major = "${version[..<(version.index_of(".") ?? 0)]}.x "
+        if top != null && package::newer(top, version) {
+            major = "${package::major_of(version)}.x "
         } else {
             major = ""
         }
-        out = "${name}: ${version} is the newest ${major}version"
+        if package::is_prerelease(version) {
+            out = "${name}: ${version} stays, as no ${major}release is newer"
+        } else {
+            out = "${name}: ${version} is the newest ${major}release"
+        }
     } else {
         out = "${name}@${version}"
     }
@@ -846,8 +882,10 @@ fn (add: Addition).outcome(manifest: package::Manifest, graph: package::Resolved
 }
 
 // A note for each argument whose repository has a newer major version than the
-// one taken: the command that takes it, or who keeps the build from it.
-fn newer_majors(
+// one taken: the command that takes it, or who keeps the build from it; and
+// one for a newer prerelease, on the major version taken where the manifest or
+// another package asks for that.
+fn newer_versions(
     adds: []Addition,
     manifest: package::Manifest,
     asks: []package::Wanted,
@@ -855,10 +893,9 @@ fn newer_majors(
 ) String {
     var out = ""
     for add in adds {
-        if add.releases == null {
+        if add.versions == null {
             continue
         }
-        let top: ?String = package::newest_release(add.releases, null)
         let line: ?package::Require = add.git_line(manifest)
         var taken: ?String = add.picked.clone()
         if taken == null && line != null {
@@ -867,15 +904,41 @@ fn newer_majors(
         if taken == null {
             taken = version_used(asks, add.request.text)
         }
-        if (
-            top == null
-            || taken == null
-            || package::same_line(top, taken)
-            || !package::newer(top, taken)
-        ) {
+        if taken == null {
             continue
         }
         let name: String = add.shown(manifest, asks)
+        let target: String
+        if written || line != null {
+            target = name.clone()
+        } else {
+            target = add.request.text.clone()
+        }
+        let beside: ?String
+        if line != null || add.held || version_used(asks, add.request.text) != null {
+            beside = taken.clone()
+        } else {
+            beside = null
+        }
+        let prerelease: ?String = package::newest_version(add.versions, beside)
+        let used: String = build_uses(asks, name) ?? taken.clone()
+        // The refusal of one held to a major version with no release names it.
+        let refused: bool = add.held && add.picked == null
+        if (
+            !refused
+            && prerelease != null
+            && package::is_prerelease(prerelease)
+            && package::newer(prerelease, taken)
+            && package::newer(prerelease, used)
+        ) {
+            out->append(
+                "note: ${name} ${prerelease} is a newer prerelease: kova add ${target}@${prerelease}\n",
+            )
+        }
+        let top: ?String = package::newest_release(add.versions, null)
+        if top == null || package::same_line(top, taken) || !package::newer(top, taken) {
+            continue
+        }
         out->append("note: ${name} ${top} is a new major version")
         var holding = List<package::Wanted>.new()
         for a in asks {
@@ -886,12 +949,6 @@ fn newer_majors(
         if holding.len() > 0 {
             out->append(", but ${who_asks(holding)}\n")
             continue
-        }
-        let target: String
-        if written || line != null {
-            target = name
-        } else {
-            target = add.request.text
         }
         out->append(": kova add ${target}@${top}\n")
     }
@@ -911,22 +968,22 @@ fn who_asks(asks: []package::Wanted) String {
     return out
 }
 
-// A warning for each 0.x package that the edit moves away from what a package
-// in the build asks for, or from the version the build used.
-fn zero_moves(
+// A warning for each package that the edit moves to a version that may differ
+// from what a package in the build asks for, or from the one the build used.
+fn risky_moves(
     adds: []Addition,
     manifest: package::Manifest,
     asks: []package::Wanted,
     io: std::Io,
 ) String {
     let before: List<package::Wanted> = cached_asks(manifest, io)
-    var crossing = List<package::Wanted>.new()
+    var moved = List<package::Wanted>.new()
     for a in asks {
-        if package::crosses_zero(a.version, a.selected) {
-            crossing->push(a.clone())
+        if package::may_differ(a.version, a.selected) {
+            moved->push(a.clone())
         }
     }
-    crossing->keep_where(fn(a: package::Wanted) bool {
+    moved->keep_where(fn(a: package::Wanted) bool {
         for b in before {
             if (
                 b.by == a.by
@@ -941,13 +998,13 @@ fn zero_moves(
     })
     var out = ""
     var told = List<String>.new()
-    for a in crossing {
+    for a in moved {
         if told.contains(a.name) {
             continue
         }
         told->push(a.name.clone())
         var same = List<package::Wanted>.new()
-        for b in crossing {
+        for b in moved {
             if b.name == a.name {
                 same->push(b.clone())
             }
@@ -963,7 +1020,7 @@ fn zero_moves(
         }
         let used: String = build_uses(before, line.name) ?? line.version().clone()
         let now: String = build_uses(asks, line.name) ?? line.version().clone()
-        if package::crosses_zero(used, now) && !told.contains(line.name) {
+        if package::may_differ(used, now) && !told.contains(line.name) {
             out->append("warning: ${line.name} ${now} may behave differently from ${used}\n")
         }
     }

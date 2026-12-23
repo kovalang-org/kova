@@ -32,7 +32,7 @@ The retained checks cover 539 cases.
 
 ## Reading the index
 
-`checks.tsv` lists every member of each group, in fixture order within a case. The fixture digest covers names, modes, links, directory entries and file contents of everything but `expected.txt`: that is what a case should print, not something `check` reads. Its last line, the exit code, is still compared with `test_exit`. The digests covered `expected.txt` once; each was replaced only after the old one had matched the same files, and no recorded stream, exit code or change was touched. The literal label and one-based occurrence identify a `check` in the absent lane. The planner independently checks argv, order and obligation against the fixture and `cases-ratchet.tsv`.
+`checks.tsv` lists every member of each group, in fixture order within a case. The fixture digest covers names, modes, links, directory entries and file contents of everything but `expected.txt` and `expected-docs.txt`: those are what a case should print, not something `check` reads. The last line of `expected.txt`, the exit code, is still compared with `test_exit`. The digests covered both files once; each was replaced only after the old one had matched the same files, and no recorded stream, exit code or change was touched. The literal label and one-based occurrence identify a `check` in the absent lane. The planner independently checks argv, order and obligation against the fixture and `cases-ratchet.tsv`.
 
 | Command shape | Equal | Prerequisite state |
 | --- | ---: | ---: |

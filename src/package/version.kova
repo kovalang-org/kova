@@ -1,0 +1,344 @@
+//! The version of a package: three numbers, as `1.2.0`, and for a prerelease the word `alpha`,
+//! `beta` or `rc` and a number after them, as `2.0.0-rc.1`. Of equal numbers the release is the
+//! highest, and the prereleases go by word, then by their number.
+//!
+//! Every version is a Semantic Version and sorts as one: those compare words as text, and these
+//! three are in alphabetical order. Another word would sort by its spelling, and `rc10` before
+//! `rc9`, so no other label is a version, nor is `+build`, which Semantic Versioning leaves out
+//! of the order.
+
+import std
+import std::ascii
+
+// A prerelease's word, by its place in the order.
+const STAGES: [3]String = ["alpha", "beta", "rc"]
+
+struct Version {
+    major: String,
+    minor: String,
+    patch: String,
+    // The place of a prerelease's word in `STAGES`; past them all for a release.
+    stage: usize,
+    // The number after the word; empty for a release.
+    count: String,
+}
+
+fn Version.parse(text: String) ?Version {
+    let dash: usize = text.index_of("-") ?? text.len()
+    var numbers = List<String>.new()
+    for part in text[..<dash].split(".") {
+        if !is_number(part) {
+            return null
+        }
+        numbers->push(part.clone())
+    }
+    if numbers.len() != 3 {
+        return null
+    }
+    let stage: usize
+    let count: String
+    if dash < text.len() {
+        let label: String = text[(dash + 1)..]
+        let dot: ?usize = label.index_of(".")
+        if dot == null {
+            return null
+        }
+        let found: ?usize = stage_of(label[..<dot])
+        if found == null || !is_number(label[(dot + 1)..]) {
+            return null
+        }
+        stage = found
+        count = label[(dot + 1)..].clone()
+    } else {
+        stage = STAGES.len()
+        count = ""
+    }
+    return Version{
+        major: numbers[0].clone(),
+        minor: numbers[1].clone(),
+        patch: numbers[2].clone(),
+        stage: stage,
+        count: own count,
+    }
+}
+
+fn stage_of(word: String) ?usize {
+    for i, stage in STAGES {
+        if word == stage {
+            return i
+        }
+    }
+    return null
+}
+
+fn is_number(text: String) bool {
+    for b in text.bytes() {
+        if !is_digit(b) {
+            return false
+        }
+    }
+    return text.len() == 1 || (text.len() > 1 && text[0] != '0')
+}
+
+fn (v: Version).prerelease() bool {
+    return v.stage < STAGES.len()
+}
+
+// The major version, with 0.x on 1.x's.
+fn (v: Version).line() String in v {
+    if v.major == "0" {
+        return "1"
+    }
+    return v.major
+}
+
+fn (a: Version).above(b: Version) bool {
+    if a.major != b.major {
+        return greater(a.major, b.major)
+    }
+    if a.minor != b.minor {
+        return greater(a.minor, b.minor)
+    }
+    if a.patch != b.patch {
+        return greater(a.patch, b.patch)
+    }
+    if a.stage != b.stage {
+        return a.stage > b.stage
+    }
+    return greater(a.count, b.count)
+}
+
+// Whether the number `a` is higher than `b`. With no leading zeros, length
+// then byte order is numeric order, even for large numbers.
+fn greater(a: String, b: String) bool {
+    if a.len() != b.len() {
+        return a.len() > b.len()
+    }
+    return a > b
+}
+
+// Whether `text` is a version, as `0.1.0` or `2.0.0-rc.1`.
+pub fn is_version(text: String) bool {
+    return Version.parse(text) != null
+}
+
+pub fn is_prerelease(text: String) bool {
+    let v: ?Version = Version.parse(text)
+    return v != null && v.prerelease()
+}
+
+// Whether version `a` is higher than `b`.
+pub fn newer(a: String, b: String) bool {
+    let x: ?Version = Version.parse(a)
+    let y: ?Version = Version.parse(b)
+    if x == null {
+        return false
+    }
+    return y == null || x.above(y)
+}
+
+// The major version of `v`, as `0` or `2`.
+pub fn major_of(v: String) String {
+    let version: ?Version = Version.parse(v)
+    if version == null {
+        return v.clone()
+    }
+    return version.major.clone()
+}
+
+// The line of version `v`: its major, with 0.x on 1.x's.
+fn version_line(v: String) String {
+    let version: ?Version = Version.parse(v)
+    if version == null {
+        return v.clone()
+    }
+    return version.line().clone()
+}
+
+// The versions that keep what `v` offers, as "0.4" or "2.x".
+fn series(v: String) String {
+    let version: ?Version = Version.parse(v)
+    if version == null {
+        return v.clone()
+    }
+    if version.major == "0" {
+        return "0.${version.minor}"
+    }
+    return "${version.major}.x"
+}
+
+// Whether a build may use `a` where `b` is asked for, or the other way round.
+pub fn same_line(a: String, b: String) bool {
+    return version_line(a) == version_line(b)
+}
+
+// Whether a package that asks for `asked` may find that `used`, on the same
+// line, behaves differently: a 0.x version gives way to another 0.y or to 1.x,
+// or a release to a prerelease. Another major version is refused, or a local
+// copy.
+pub fn may_differ(asked: String, used: String) bool {
+    let a: ?Version = Version.parse(asked)
+    let u: ?Version = Version.parse(used)
+    if a == null || u == null || a.line() != u.line() {
+        return false
+    }
+    if u.prerelease() && !a.prerelease() {
+        return true
+    }
+    return a.major == "0" && (a.major != u.major || a.minor != u.minor)
+}
+
+// The highest release of `versions`, or of those on the major version of `beside`.
+pub fn newest_release(versions: []String, beside: ?String) ?String {
+    return highest(versions, beside, false)
+}
+
+// The highest of `versions`, prereleases too, or of those on the major version
+// of `beside`.
+pub fn newest_version(versions: []String, beside: ?String) ?String {
+    return highest(versions, beside, true)
+}
+
+fn highest(versions: []String, beside: ?String, prereleases: bool) ?String {
+    var best: ?String = null
+    for v in versions {
+        if (
+            (prereleases || !is_prerelease(v))
+            && (beside == null || same_line(v, beside))
+            && (best == null || newer(v, best))
+        ) {
+            best = v.clone()
+        }
+    }
+    return best
+}
+
+// What a text that isn't a version gets wrong.
+pub enum Misspelling implements std::Equality {
+    // Not three numbers.
+    Numbers,
+    LeadingZero,
+    // A range, as `^1.2.0` or `>=1.2.0`.
+    Range,
+    // The `v` of a tag.
+    TagLetter,
+    // `+` and what follows.
+    Build,
+    // After the numbers, not a prerelease's word, a dot and a number.
+    Label,
+}
+
+pub fn (m: Misspelling).rule() String {
+    match m {
+        Misspelling.Numbers => return "a version is three numbers joined by dots"
+        Misspelling.LeadingZero => return "a version's numbers are written with no leading zeros"
+        Misspelling.Range => return "a version has no sign before its numbers"
+        Misspelling.TagLetter => return "a version is written without the `v` of its tag"
+        Misspelling.Build => return "a version has no `+` part"
+        Misspelling.Label => return "a prerelease ends in `-alpha.N`, `-beta.N` or `-rc.N`"
+    }
+}
+
+pub struct Misspelled {
+    pub kind: Misspelling,
+    // The versions it may mean: one, or one for each word where it has
+    // another, or none where the numbers can't be made out.
+    pub meant: List<String> = List<String>.new(),
+}
+
+// What is wrong with `text`, which isn't a version, and what it may mean.
+pub fn misspelled(text: String) Misspelled {
+    var kind: Misspelling = Misspelling.Numbers
+    var rest: String = text[skip(text, 0, fn(b: u8) bool {
+        return !is_alphanumeric(b)
+    })..].clone()
+    if rest.len() < text.len() {
+        kind = Misspelling.Range
+    }
+    if rest.len() > 1 && (rest[0] == 'v' || rest[0] == 'V') && is_digit(rest[1]) {
+        kind = Misspelling.TagLetter
+        rest = rest[1..].clone()
+    }
+    let plus: ?usize = rest.index_of("+")
+    if plus != null {
+        kind = Misspelling.Build
+        rest = rest[..<plus].clone()
+    }
+    var end: usize = 0
+    for end < rest.len() && (is_digit(rest[end]) || rest[end] == '.') {
+        end += 1
+    }
+    let label: String = rest[end..]
+    let core: String
+    if label.len() > 0 {
+        // `2.0.0.rc1` has a dot for the hyphen.
+        core = rest[..<end].trim_suffix(".")
+    } else {
+        core = rest[..<end]
+    }
+    var numbers = List<String>.new()
+    for part in core.split(".") {
+        if part.len() == 0 {
+            return Misspelled{ kind: Misspelling.Numbers, .. }
+        }
+        numbers->push(without_zeros(part))
+    }
+    let word_at: usize = skip(label, 0, fn(b: u8) bool {
+        return !is_alphanumeric(b)
+    })
+    let word_end: usize = skip(label, word_at, ascii::is_letter)
+    let count_at: usize = skip(label, word_end, fn(b: u8) bool {
+        return !is_digit(b)
+    })
+    let count_end: usize = skip(label, count_at, is_digit)
+    let word: String = ascii::lower(label[word_at..<word_end])
+    let count: String = without_zeros(label[count_at..<count_end])
+    let known: bool = stage_of(word) != null
+    if numbers.len() > 3 || (numbers.len() < 3 && label.len() > 0 && !known) {
+        return Misspelled{ kind: Misspelling.Numbers, .. }
+    }
+    if kind == Misspelling.Numbers && numbers.len() == 3 {
+        if label.len() == 0 || (known && label == "-${word}.${label[count_at..<count_end]}") {
+            kind = Misspelling.LeadingZero
+        } else {
+            kind = Misspelling.Label
+        }
+    }
+    for numbers.len() < 3 {
+        numbers->push("0")
+    }
+    let triple: String = numbers.join(".")
+    var meant = List<String>.new()
+    if word_at == label.len() {
+        meant->push(own triple)
+    } else {
+        for stage in STAGES {
+            if !known || stage == word {
+                meant->push("${triple}-${stage}.${count}")
+            }
+        }
+    }
+    return Misspelled{ kind: kind, meant: own meant }
+}
+
+// The first place in `text`, from `from`, of a byte that isn't `among`.
+fn skip(text: String, from: usize, among: fn(u8) bool) usize {
+    var at: usize = from
+    for at < text.len() && among(text[at]) {
+        at += 1
+    }
+    return at
+}
+
+// The digits `text` as a number, `0` where there are none.
+fn without_zeros(text: String) String {
+    let digits: String = (
+        text[skip(text, 0, fn(b: u8) bool {
+            return b == '0'
+        })..]
+    )
+    if digits.len() == 0 {
+        return "0"
+    }
+    return digits.clone()
+}

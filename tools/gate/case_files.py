@@ -131,7 +131,7 @@ def environment(case, tmp, cc):
         repo = repos / package.name
         run('git', 'init', '--quiet', repo)
         git = ['git', f'--git-dir={repo}/.git']
-        for version in sorted(directories(package), key=lambda p: tuple(map(int, p.name.split('.')))):
+        for version in sorted(directories(package)):
             tag = 'v' + version.name
             run(*git, f'--work-tree={version}', 'add', '--all')
             run(*git, '-c', 'user.name=case-runner', '-c', 'user.email=case-runner@git.example',

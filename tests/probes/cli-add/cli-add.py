@@ -25,15 +25,18 @@ git(lib, 'branch', 'v99.0.0')  # A branch is not a version.
 auto = project('auto')
 original = manifest(auto)
 usage = invoke(auto, 'add', '--help')[0]
-assert 'upgrade to the newest version' in usage and 'all of them, or none' in usage
+assert 'upgrade to the newest release' in usage and 'all of them, or none' in usage
 assert invoke(auto, 'add', code=2)[1].endswith(usage)
 assert invoke(auto / 'src', 'add', lib_url) == ('tools_lib@1.10.0\n', f'package auto at {auto}\n')
 assert re.fullmatch(re.escape(original + b'\n[deps]\n') + dep_line('tools_lib', lib_url, '1.10.0') + b'\n', manifest(auto))
 newest_line = manifest(auto).splitlines()[-1].decode()
 assert not (work / 'unintended').exists()
 reject(auto, '../lib', 'does not lead to a directory')
-reject(auto, 'tools_lib@v1.9.0', 'three numbers', code=2)
-reject(auto, lib_url + '@-1.9.0', 'three numbers', code=2)
+for word, meant in (('v1.9.0', '1.9.0'), ('1.9', '1.9.0'), ('01.9.0', '1.9.0'), ('v1.9.0-rc1', '1.9.0-rc.1'),
+                    ('^1.9.0', '1.9.0'), ('>=1.9', '1.9.0')):
+    reject(auto, f'tools_lib@{word}', f'`{word}` is not a version: ', code=2)
+    reject(auto, f'tools_lib@{word}', f'; use `tools_lib@{meant}`\n', code=2)
+reject(auto, lib_url + '@latest', 'is not a version: a version is three numbers joined by dots, as in `1.2.0`', code=2)
 reject(auto, 'not_listed', 'add it by its Git URL')
 
 # A path is relative to the caller when adding, and to kova.toml when read.

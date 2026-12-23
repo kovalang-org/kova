@@ -79,7 +79,7 @@ body = 'pub fn value() u8 {\n    return %d\n}\n'
 
 @lru_cache
 def dep(name, version):
-    maker = project(f'line_{name}_{version.replace(".", "_")}')
+    maker = project(f'line_{name}_{re.sub(r"\W", "_", version)}')
     invoke(maker, 'add', f'{base}{name}@{version}')
     return manifest(maker).splitlines()[-1].decode()
 
@@ -91,3 +91,17 @@ def major(name, *lines):
 def fixed(folder, *args):
     invoke(folder, 'add', *args)
     invoke(folder, 'check', '--release')
+
+
+def publish(name, *versions, needs=(), code=body % 1):
+    lines = ''.join(dep(*need) + '\n' for need in needs)
+    for version in versions:
+        release(repos / name, name, version, code, extra='\n[deps]\n' + lines if lines else '')
+
+
+def says(folder, *args, out, err='', lines=None):
+    said = invoke(folder, 'add', *args)
+    assert said == (out, err), said
+    if lines is not None:
+        text = f'name = "{folder.name}"\nversion = "1.0.0"\n\n[deps]\n' + ''.join(line + '\n' for line in lines)
+        assert manifest(folder).decode() == text

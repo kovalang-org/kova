@@ -13,6 +13,7 @@ aliases: [module, package, import, use, pub, public, private, visibility, toml, 
 - [Visibility](#visibility): `pub` exposes a name; `public` exposes submodules to other packages.
 - [Packages](#packages): Put package settings at the top of `kova.toml`, not in `[package]`.
 - [Dependencies](#dependencies): Use a path for live local edits or Git for a tagged, hashed dependency.
+- [Prereleases](#prereleases): Publish `2.0.0-rc.1` before `2.0.0`; `kova add` takes one only when asked for.
 - [Local Git Dependencies](#local-git-dependencies): Use a `file://` Git URL to test a tag before publishing it.
 - [File Names](#file-names): Name source files and module directories in `snake_case`.
 
@@ -105,7 +106,7 @@ libs    = ["m"]
 sources = ["vendor/fold.c"]
 ```
 
-- Keys: `name` (snake_case, the root module's import name), `version` (`"X.Y.Z"`, no leading zeros), `public`, `[deps]`, `[c]` (`kova doc c-abi#linking`). Any other key is `manifest-key`.
+- Keys: `name` (snake_case, the root module's import name), `version` (`"X.Y.Z"`, no leading zeros, or a [prerelease](#prereleases) such as `"X.Y.Z-rc.1"`), `public`, `[deps]`, `[c]` (`kova doc c-abi#linking`). Any other key is `manifest-key`.
 - `public` lists the modules below the root that other packages may import; the root module is always public.
 - A `.kova` file beside `kova.toml` is `package-layout`: code lives in `src/`.
 - `fn main` in the root module makes the package a program. Without it the package is a library, and also a C library if a public module has an `export fn` (`kova doc cli#build-outputs`).
@@ -117,17 +118,18 @@ sources = ["vendor/fold.c"]
 From anywhere in the package that will use the library, give `kova add` its Git URL. The command takes the dependency's name from its manifest and writes the `[deps]` line, hash included. Commit the resulting `kova.toml`.
 
 ```text
-kova add https://example.com/json          # add the newest vX.Y.Z tag
+kova add https://example.com/json          # add the newest release (tag vX.Y.Z)
 kova add https://example.com/json@2.1.0    # add a specific version
 kova add json                              # upgrade within the major version
 kova add json@3.0.0                        # ask for this version
+kova add json@3.1.0-rc.1                   # ask for a prerelease
 kova add json@3.0.0 left@2.0.0             # change several at once
 ```
 
-- With no version, a listed dependency moves to the newest version with the same major version, and `kova add` prints `json: 2.1.0 → 2.3.0`. It names a newer major version without taking it. A new dependency gets the newest version of all, or, when the build already uses the package, the newest on that major version.
+- With no version, a listed dependency moves to the newest release with the same major version, and `kova add` prints `json: 2.1.0 → 2.3.0`. It names a newer major version without taking it. A new dependency gets the newest release of all, or, when the build already uses the package, the newest on that major version.
 - Several arguments are applied together, and if one is refused `kova.toml` stays as it was. Use this when packages have to move at the same time: with `json` and a `left` that uses it both listed, `json` 3.0.0 is refused until `left` asks for it too.
 - The build may use a higher version than a line asks for, because another package asks for it: `json@1.3.0; the build uses 1.4.0, asked for by right 1.2.0`.
-- A 0.x version may break its callers in any 0.y release. `kova add` warns when its change gives a package another 0.y, or 1.x, than it asks for: `json 0.4.1 is used where right 1.2.0 asks for 0.3.2; it may behave differently`. Test what uses it.
+- A 0.x version may break its callers in any 0.y release. `kova add` warns when its change gives a package another 0.y, or 1.x, than it asks for: `json 0.4.1 is used where right 1.2.0 asks for 0.3.2; it may behave differently`. It warns too when a package that asks for a release gets a prerelease. Test what uses it.
 - When code no longer compiles after such a move, the first error in each package that asked for the older version has a note: `left 1.0.0 asks for json 0.3.2, but the build uses 0.4.1 because right 1.2.0 asks for it`, and what to run. A local copy of another major version than a line asks for gets the note too. The error may still have another cause: the note can't tell.
 - Offline, give a version whose files are already cached; finding the newest one needs the repository.
 - Each `[deps]` line names the package as its own `kova.toml` does (`deps-name`). A Git dependency is fetched at the tag `v<version>`, whose `kova.toml` must give that version (`deps-version`).
@@ -147,6 +149,21 @@ See the `[deps]` line in [Packages](#packages).
 The directory must contain a package (`kova.toml` and `src/`). The compiler reads the files on each build, with no copy in the dependency cache. Don't combine `path` with `git`, `version` or `hash`. Run `kova add prices` to see the current path. Give the Git URL to `kova add` before publishing to write a portable dependency line again.
 
 A local package can list another local path, but a Git dependency can't. As with Git dependencies, only the library's public API is available to callers. If another package asks for the same name from Git, the whole build uses the local copy, whatever version was asked for, and prints a note on standard error.
+
+## Prereleases
+
+A prerelease is `X.Y.Z-alpha.N`, `X.Y.Z-beta.N` or `X.Y.Z-rc.N`, where `N` is a number with no leading zeros, `0` allowed. To publish one, give `version = "2.0.0-rc.1"` in `kova.toml` and tag that commit `v2.0.0-rc.1`. To use one, ask for it by name:
+
+```text
+kova add json@2.0.0-rc.1
+```
+
+- Order: `1.9.0`, `2.0.0-alpha.1`, `2.0.0-beta.1`, `2.0.0-rc.9`, `2.0.0-rc.10`, `2.0.0`. Any tool that follows Semantic Versioning sorts them the same way.
+- No other label is a version, because it would sort wrong: Semantic Versioning puts `rc10` before `rc9`. The error gives the spelling to use: `rc.1` for `rc1` or `RC.1`, `beta.0` for `beta`. `+build` is refused too, since versions that differ only there have no order.
+- A prerelease belongs to its major version: `json` 1.9.0 and 2.0.0-rc.1 don't build together (`deps-major`).
+- With no version, `kova add` never takes a prerelease. It names one newer than the version it takes: `note: json 2.0.0-rc.1 is a newer prerelease: kova add json@2.0.0-rc.1`. If the repository has only prereleases, it refuses and gives the command for the newest.
+- `kova add json` moves a line that asks for a prerelease to a release that is newer. Until there is one the line stays, and a newer prerelease is named.
+- A release may depend on a prerelease. The build uses the version named, or a higher one that another package asks for.
 
 ## Local Git Dependencies
 

@@ -96,8 +96,8 @@ def tree_inputs(root):
 
 
 def fixture(case):
-    """Digest of what a check reads: every file but expected.txt, which says what the case should print."""
-    files = [entry for entry in tree_inputs(case) if entry[0] != 'expected.txt']
+    """Digest of what a check reads: every file but the two that say what the case should print."""
+    files = [entry for entry in tree_inputs(case) if entry[0] not in ('expected.txt', 'expected-docs.txt')]
     return baseline.digest([case.parent.name, case.name, files])
 
 
