@@ -1,0 +1,315 @@
+//! What a check keeps of a source file, so that a later one reads the declarations alone of a file
+//! with the same text: where its bodies are, and the names in them that a pass over the package's
+//! names could look for. It depends on nothing but the text, so it is found by the text's digest.
+
+import kova_compiler::ast
+import kova_compiler::identity
+import kova_compiler::lexer
+import kova_compiler::parser
+import kova_compiler::tables
+
+pub struct FileShape {
+    skips: List<[2]u32>,
+    qualified: List<ast::Qualified>,
+    uses_c: bool,
+    names_lanes: bool,
+    // The tokens kept of the bodies in `skips`, in order.
+    names: List<[2]u32>,
+    // The names after a `:` in an interpolation, of the whole file.
+    counts: List<[2]u32>,
+}
+
+// Whether a type or a constant is named as `FileShape` expects: only names that start with a
+// capital are kept of a body.
+fn capitals(units: []tables::Unit) bool {
+    for u in units {
+        for d in u.file.decls {
+            let name: ast::Name
+            match d {
+                ast::Decl.Struct => name = d.value.name
+                ast::Decl.Enum => name = d.value.name
+                ast::Decl.Interface => name = d.value.name
+                ast::Decl.Alias => name = d.value.name
+                ast::Decl.Const => name = d.value.name
+                _ => continue
+            }
+            if !starts_capital(name.text(u.src)) {
+                return false
+            }
+        }
+    }
+    return true
+}
+
+fn starts_capital(name: String) bool {
+    return name.len() != 0 && name[0] >= 'A' && name[0] <= 'Z'
+}
+
+// Of a file that parsed without a message and is formatted, whose `code` is the whole file's. Null
+// if something in its bodies has to be read with it.
+pub fn FileShape.of(u: tables::Unit) ?FileShape {
+    if (
+        !parser::can_index(u.file, false) || !parser::declared_habits(u.src.text, u.code).is_empty()
+    ) {
+        return null
+    }
+    let skips: List<[2]u32> = parser::deferred_bodies(u.file)
+    var shape = FileShape{
+        skips: own skips,
+        qualified: u.file.qualified.clone(),
+        uses_c: u.file.uses_c,
+        names_lanes: u.file.names_lanes,
+        names: List<[2]u32>.new(),
+        counts: List<[2]u32>.new(),
+    }
+    // The file's own run ends at the end of the file, one in an interpolation before that.
+    var code: usize = 0
+    for code < u.code.len() && usize(u.code[code].start) < u.src.text.len() {
+        code += 1
+    }
+    for i in (code + 1)..<u.code.len() {
+        if u.code[i].tag == lexer::Tag.Ident {
+            shape.counts->push([u.code[i].start, u.code[i].end])
+        }
+    }
+    shape->keep_names(u.src.text, u.code[..<code])
+    return shape
+}
+
+// The runs of tokens that the scans over a file's code tell apart (`body_imports`,
+// `check_declaration_usage`, `SiblingReads.scan`), each kept where it is written last, as the last
+// read of a constant is the one a message names.
+fn (shape: mut FileShape)->keep_names(text: String, code: []lexer::Token) {
+    var runs = List<[2]usize>.new()
+    var last = Map<String, usize>.new()
+    var skip: usize = 0
+    var before: ?usize = null
+    for i, t in code {
+        for skip < shape.skips.len() && shape.skips[skip][1] <= t.start {
+            skip += 1
+        }
+        if skip == shape.skips.len() {
+            break
+        }
+        if t.tag == lexer::Tag.Newline {
+            continue
+        }
+        let prev: ?usize = before
+        before = i
+        if t.start <= shape.skips[skip][0] || t.tag != lexer::Tag.Ident {
+            continue
+        }
+        var from: usize = i
+        if prev != null {
+            if code[prev].tag == lexer::Tag.ColonColon {
+                continue
+            }
+            let word: String = tables::token_text(text, code[prev])
+            if code[prev].tag == lexer::Tag.Dot || word == "const" || word == "->" {
+                from = prev
+            }
+        }
+        var end: usize = i + 1
+        let after: usize = next_code(code, i + 1)
+        if after < code.len() && code[after].tag == lexer::Tag.ColonColon {
+            // The path's first part and its next, and whether that is a module's too.
+            end = after + 1
+            let member: usize = next_code(code, after + 1)
+            if member < code.len() && code[member].tag == lexer::Tag.Ident {
+                end = member + 1
+                let more: usize = next_code(code, member + 1)
+                if more < code.len() && code[more].tag == lexer::Tag.ColonColon {
+                    end = more + 1
+                }
+            }
+            from = i
+        } else if !starts_capital(tables::token_text(text, t)) || code[from].tag == lexer::Tag.Dot {
+            continue
+        }
+        var key = ""
+        for k in from..<end {
+            if code[k].tag != lexer::Tag.Newline {
+                key->append(tables::token_text(text, code[k]))
+                key->append(" ")
+            }
+        }
+        last->put(own key, runs.len())
+        runs->push([from, end])
+    }
+    var kept = List<bool>.filled(runs.len(), false)
+    for e in last.entries() {
+        kept[e.value] = true
+    }
+    for k, run in runs {
+        if !kept[k] {
+            continue
+        }
+        for i in run[0]..<run[1] {
+            if code[i].tag != lexer::Tag.Newline {
+                shape.names->push([code[i].start, code[i].end])
+            }
+        }
+        // Between two runs is a token that no scan looks for.
+        let end: u32 = code[run[1] - 1].end
+        shape.names->push([end, end])
+    }
+}
+
+fn next_code(code: []lexer::Token, from: usize) usize {
+    var i: usize = from
+    for i < code.len() && code[i].tag == lexer::Tag.Newline {
+        i += 1
+    }
+    return i
+}
+
+fn (shape: FileShape).entry() parser::Entry {
+    return parser::Entry{
+        skips: shape.skips.clone(),
+        qualified: shape.qualified.clone(),
+        uses_c: shape.uses_c,
+        names_lanes: shape.names_lanes,
+        uses: List<ast::NameUse>.new(),
+    }
+}
+
+// The file's code as the scans read it: `heads`, the tokens of the file without its bodies, with the
+// names kept of those.
+fn (shape: FileShape).code(text: String, heads: own List<lexer::Token>) List<lexer::Token> {
+    var out = List<lexer::Token>.new()
+    var next: usize = 0
+    for t in lexer::expand_code(text, own heads) {
+        for next < shape.names.len() && shape.names[next][0] < t.start {
+            let at: [2]u32 = shape.names[next]
+            next += 1
+            out->push(lexer::Token{ tag: kept_tag(text, at), start: at[0], end: at[1] })
+        }
+        out->push(t)
+    }
+    for at in shape.counts {
+        out->push(lexer::Token{ tag: lexer::Tag.Ident, start: at[0], end: at[1] })
+        out->push(lexer::Token{ tag: lexer::Tag.Eof, start: at[1], end: at[1] })
+    }
+    return out
+}
+
+fn kept_tag(text: String, at: [2]u32) lexer::Tag {
+    match text[usize(at[0])..<usize(at[1])] {
+        "::" => return lexer::Tag.ColonColon
+        "->" => return lexer::Tag.Arrow
+        "", "const" => return lexer::Tag.Comma
+        _ => return lexer::Tag.Ident
+    }
+}
+
+pub fn (shape: FileShape).bytes(text: identity::Answer) List<u8> {
+    var w = RecordWriter{ .. }
+    w->pair(text.words())
+    w.out->push(u8(shape.uses_c) | (u8(shape.names_lanes) << 1))
+    w->spans(shape.skips)
+    w->spans(shape.names)
+    w->spans(shape.counts)
+    var modules = List<String>.new()
+    var numbers = Map<String, u32>.new()
+    for q in shape.qualified {
+        if numbers.get(q.module) == null {
+            numbers->put(q.module.clone(), u32(modules.len()))
+            modules->push(q.module.clone())
+        }
+    }
+    w->number(u32(modules.len()))
+    for m in modules {
+        w->number(u32(m.len()))
+        w.out->append(m)
+    }
+    w->number(u32(shape.qualified.len()))
+    for q in shape.qualified {
+        w->number(q.at)
+        w->number(numbers.at(q.module))
+    }
+    return w.out
+}
+
+fn (w: mut RecordWriter)->spans(all: [][2]u32) {
+    w->number(u32(all.len()))
+    var last: u32 = 0
+    for s in all {
+        // Rarely before the last: a name after a `:` follows all others.
+        w->number(s[0] -% last)
+        w->number(s[1] - s[0])
+        last = s[0]
+    }
+}
+
+// The digest of the text that an item's shape is of.
+pub fn shape_text(all: []u8) ?identity::Answer {
+    var r = RecordCursor{ .. }
+    let words: [2]u64 = r->pair(all)
+    if r.bad {
+        return null
+    }
+    return identity::Answer.from_words(words)
+}
+
+// The shape of `text`, which has the item's digest. Null if a number is wrong.
+pub fn FileShape.read(all: []u8, text: String) ?FileShape {
+    var r = RecordCursor{ .. }
+    r->pair(all)
+    let flags: u8 = r->byte(all)
+    let skips: List<[2]u32> = r->spans(all, text)
+    let names: List<[2]u32> = r->spans(all, text)
+    let counts: List<[2]u32> = r->spans(all, text)
+    var modules = List<String>.new()
+    for _ in 0..<r->number(all) {
+        modules->push(r->name(all))
+        if r.bad {
+            return null
+        }
+    }
+    var qualified = List<ast::Qualified>.new()
+    for _ in 0..<r->number(all) {
+        let at: u32 = r->number(all)
+        let m = usize(r->number(all))
+        if r.bad || m >= modules.len() {
+            return null
+        }
+        qualified->push(ast::Qualified{ at: at, module: modules[m].clone(), .. })
+    }
+    if r.bad || r.at != all.len() {
+        return null
+    }
+    return FileShape{
+        skips: own skips,
+        qualified: own qualified,
+        uses_c: (flags & 1) != 0,
+        names_lanes: (flags & 2) != 0,
+        names: own names,
+        counts: own counts,
+    }
+}
+
+fn (r: mut RecordCursor)->name(all: []u8) String {
+    let n = usize(r->number(all))
+    if r.bad || n > all.len() - r.at {
+        r.bad = true
+        return ""
+    }
+    r.at += n
+    return String.over(all[(r.at - n)..<r.at]).clone()
+}
+
+fn (r: mut RecordCursor)->spans(all: []u8, text: String) List<[2]u32> {
+    var out = List<[2]u32>.new()
+    var last: u32 = 0
+    for _ in 0..<r->number(all) {
+        let start: u32 = last +% r->number(all)
+        let size: u32 = r->number(all)
+        if r.bad || u64(start) + u64(size) > u64(text.len()) {
+            r.bad = true
+            break
+        }
+        out->push([start, start + size])
+        last = start
+    }
+    return out
+}

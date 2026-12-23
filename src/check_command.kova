@@ -16,6 +16,7 @@ import kova_compiler::checked
 import kova_compiler::checker
 import kova_compiler::diag
 import kova_compiler::host
+import kova_compiler::identity
 import kova_compiler::image
 import kova_compiler::lexer
 import kova_compiler::package
@@ -455,7 +456,6 @@ fn (t: CheckTarget).check(
     }
     var trial: CheckTrial = own prepared
     var filler: ?reuse::Filler = null
-    var used: ?reuse::File = null
     let library: ?StdInputs = trial.input.std_inputs(io)
     if library != null && !inv.enabled {
         let earlier: reuse::Found = t.reuse(resolved, trial.input, library, io)
@@ -463,11 +463,12 @@ fn (t: CheckTarget).check(
             reuse::Found.Alone => {}
             reuse::Found.Use => {
                 trial.assets.record = earlier_record(earlier.file, io)
-                used = own earlier.file
+                trial.assets.earlier = own earlier.file
             }
             reuse::Found.Fill => {
                 cells::record_reads()
                 filler = own earlier.filler
+                trial.assets.keeps_shapes = true
             }
         }
     }
@@ -479,11 +480,14 @@ fn (t: CheckTarget).check(
         mut inv,
         io,
     )
+    let used: ?reuse::File = mem::replace(mut trial.assets.earlier, null)
     if used != null && checked_.error == null && checked_.needs_every_body() {
         checked_ = trial.input.run_with_library(mut trial.assets, null, mut inv, io)
     }
     // A trial of the fixes below is a check of another program.
     let record: ?checker::Record = mem::replace(mut trial.assets.record, null)
+    let shapes: List<List<u8>> = mem::replace(mut trial.assets.shapes, List<List<u8>>.new())
+    trial.assets.keeps_shapes = false
     if checked_.error != null {
         return refuse("driver/diagnose:diagnoseWith", input, mut inv, io)
     }
@@ -503,6 +507,9 @@ fn (t: CheckTarget).check(
             // Not for a check that was refused: a later one that leaves a body out may miss why.
             if filler != null && record != null {
                 filler->add(RECORD, record.bytes(), io)
+                for shape in shapes {
+                    filler->add(SHAPES, shape, io)
+                }
                 // Without the file the next check fills it.
                 if (own filler).publish(io) {}
             } else {
@@ -554,6 +561,11 @@ struct CommandStd {
     packs_loaded: bool = false,
     // Of the last program checked, where reads are recorded.
     record: ?checker::Record = null,
+    // What an earlier check wrote of the program.
+    earlier: ?reuse::File = null,
+    // Whether to keep the shapes of the program's files, and those kept.
+    keeps_shapes: bool = false,
+    shapes: List<List<u8>> = List<List<u8>>.new(),
 }
 
 fn (assets: mut CommandStd)->take_prefix(input: CheckInput, io: std::Io) ?tables::Prefix {
@@ -828,9 +840,14 @@ fn (input: CheckInput).attempt(
         }
     }
     var reports = diag::DiagnosticList{ .. }
+    var shapes = List<?checker::FileShape>.new()
+    if assets.earlier != null && lexed.len() == 0 {
+        shapes = shapes_of(assets.earlier, sources)
+    }
     var declared = parser::Habits.new()
     let parsed: List<tables::Unit>!parser::Error = checker::read_units_declared(
         mut sources,
+        mut shapes,
         mut lexed,
         mut declared,
         mut reports,
@@ -861,6 +878,8 @@ fn (input: CheckInput).attempt(
     reports.items->append(selection_diagnostics(own layout_reports))
     var rewrites = List<SourceRewrite>.new()
     var formatter = parser::FormatWorkspace.new()
+    // By file, whether it is formatted as written.
+    var formatted_so = List<bool>.filled(units.len(), false)
     for i, u in mut units {
         if (
             input.skip_format
@@ -870,11 +889,17 @@ fn (input: CheckInput).attempt(
         ) {
             continue
         }
-        let formatted: parser::Outcome = formatter->checked(mut u.src, u.file, mut lexed[i], io)
+        let formatted: parser::Outcome
+        if i < shapes.len() && shapes[i] != null {
+            formatted = parser::Outcome.Unchanged
+        } else {
+            formatted = formatter->checked(mut u.src, u.file, mut lexed[i], io)
+        }
         match formatted {
+            parser::Outcome.Unchanged => formatted_so[i] = true
             // A layout that fails its own check is the formatter's mistake, never a reason
             // to refuse the program: the file stays as written.
-            parser::Outcome.Unchanged, parser::Outcome.Bug => {}
+            parser::Outcome.Bug => {}
             parser::Outcome.Changed => {
                 if input.report_format {
                     report_unformatted(u.src, formatted.src.text, mut reports)
@@ -950,7 +975,18 @@ fn (input: CheckInput).attempt(
         }
         project_tests(mut units, selection)
     }
-    checker::retain_code(mut units, own lexed)
+    checker::retain_code(mut units, shapes, own lexed)
+    if assets.keeps_shapes {
+        for i, u in units {
+            if !formatted_so[i] {
+                continue
+            }
+            let shape: ?checker::FileShape = checker::FileShape.of(u)
+            if shape != null {
+                assets.shapes->push(shape.bytes(identity::Answer.of_text(u.src.text)))
+            }
+        }
+    }
     if input.release {
         for u in units {
             for at in u.file.debug_prints {
@@ -1179,6 +1215,11 @@ fn (input: CheckInput).attempt(
     image.record = mem::replace(mut assets.record, null)
     if env::get("KOVA_INTERNAL_REUSE_REPORT", io) != null {
         image.reuse_report = List<String>.new()
+        var unread: usize = 0
+        for shape in shapes {
+            unread += usize(shape != null)
+        }
+        image.reuse_report->push("${unread} of ${units.len()} files read without their bodies")
     }
     let gap: ?tables::CheckGap = try checker::check_package(
         mut units,

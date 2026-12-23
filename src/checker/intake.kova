@@ -41,21 +41,26 @@ pub fn read_units(
 ) List<tables::Unit>!parser::Error {
     var declared = parser::Habits.new()
     var lexed = List<lexer::Lexed>.new()
+    var shapes = List<?FileShape>.new()
     var units: List<tables::Unit> = try read_units_declared(
         mut sources,
+        mut shapes,
         mut lexed,
         mut declared,
         mut diags,
         io,
     )
-    retain_code(mut units, own lexed)
+    retain_code(mut units, [], own lexed)
     return units
 }
 
 // Return the same package-wide set that governed parsing. A declared
-// habit disables both formatting and inferred local annotations.
+// habit disables both formatting and inferred local annotations. A file whose shape
+// is in `shapes`, by its place in `sources`, is read without its bodies; the list is
+// emptied if every file must be read whole after all.
 pub fn read_units_declared(
     sources: mut List<diag::Source>,
+    shapes: mut List<?FileShape>,
     lexed: mut List<lexer::Lexed>,
     declared: mut parser::Habits,
     diags: mut diag::DiagnosticList,
@@ -63,24 +68,57 @@ pub fn read_units_declared(
 ) List<tables::Unit>!parser::Error {
     if lexed.len() == 0 {
         lexed->reserve(sources.len())
-        for s in sources {
-            lexed->push(lexer::tokenize(s.text))
+        for i, s in sources {
+            let shape: ?FileShape = shape_at(shapes, i)
+            if shape != null {
+                lexed->push(lexer::tokenize_skipping(s.text, shape.skips))
+            } else {
+                lexed->push(lexer::tokenize(s.text))
+            }
         }
     }
     declared.* = parser::Habits.new()
     for i, s in sources {
         declared->merge(parser::declared_habits(s.text, lexed[i].tokens))
     }
+    if !declared.is_empty() {
+        // A body read later wouldn't know them.
+        for i, s in sources {
+            if shape_at(shapes, i) != null {
+                lexed[i] = lexer::tokenize(s.text)
+            }
+        }
+        shapes->clear()
+    }
     var units = List<tables::Unit>.new()
     var k: usize = 0
     for k < sources.len() {
         var src: diag::Source = mem::replace(mut sources[k], diag::Source.empty())
-        let tokens: mut List<lexer::Token> = mut lexed[k].tokens
+        let shape: ?FileShape = shape_at(shapes, k)
+        let file: ast::File
+        if shape != null {
+            file = try parser::parse_skipping(
+                mut src,
+                lexed[k].tokens.clone(),
+                shape.entry(),
+                mut diags,
+                false,
+                io,
+            )
+        } else {
+            file = try parser::parse_in(mut src, mut lexed[k].tokens, mut diags, declared, io)
+        }
         k += 1
-        let file: ast::File = try parser::parse_in(mut src, mut tokens, mut diags, declared, io)
         units->push(tables::Unit{ src: own src, file: own file, .. })
     }
     return units
+}
+
+fn shape_at(shapes: []?FileShape, k: usize) ?FileShape in shapes {
+    if k < shapes.len() {
+        return shapes[k]
+    }
+    return null
 }
 
 pub fn imports_c(file: ast::File) bool {

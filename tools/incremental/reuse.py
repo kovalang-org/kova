@@ -477,6 +477,43 @@ def passes():
     return Program('passes', files, [Edit(what, edited(files, change)) for what, change in texts], run_tests=True, must_build=True)
 
 
+def unread():
+    """A file that stays the same, whose bodies an earlier check left unread, has a say in what is said of others."""
+    names, uses, main = 'src/names.kova', 'src/uses.kova', 'src/main.kova'
+    files = {
+        'kova.toml': 'name = "unread"\nversion = "0.1.0"\n',
+        names: 'const WIDTH: usize = 4\nconst PLACES: usize = 2\nconst LIMIT: i64 = 3\nconst SPARE: i64 = 5\n\n'
+        'struct Held {\n    n: i64,\n}\n\nstruct Other {\n    n: i64,\n}\n\n'
+        'fn grow(all: mut List<i64>, n: i64) {\n    all->push(n)\n}\n\nfn spare() i64 {\n    return SPARE + Other{ n: 1 }.n\n}\n',
+        uses: 'import unread::far\nimport unread::far::deep\n\n'
+        'fn shown(x: f64, n: i64) String {\n    return "${n:>WIDTH$} ${x:.PLACES$} ${LIMIT}"\n}\n\n'
+        'fn held() i64 {\n    let h = Held{ n: LIMIT }\n    return h.n + far::one() + deep::two()\n}\n\n'
+        'fn grown() usize {\n    var all = List<i64>.new()\n    grow(mut all, 1)\n    grow(mut all, LIMIT)\n    return all.len()\n}\n',
+        'src/far/far.kova': 'pub fn one() i64 {\n    return 1\n}\n',
+        'src/far/deep/deep.kova': 'pub fn two() i64 {\n    return 2\n}\n',
+        main: 'import std\nimport std::stdout\n\nfn main(io: std::Io) !std::IoError {\n'
+        '    try stdout::print("${shown(1.0, 2)} ${held()} ${grown()} ${spare()}\\n", io)\n}\n'}
+    texts = [
+        ('nothing, with names in bodies left unread', []),
+        ('a constant and a type lose their only use', [(names, 'SPARE + Other{ n: 1 }.n', '5')]),
+        ('a constant that only an unread body reads is wrong', [(names, 'LIMIT: i64 = 3', 'LIMIT: i64 = "3"')]),
+        ('a width that only an unread body reads is wrong', [(names, 'WIDTH: usize = 4', 'WIDTH: usize = -4')]),
+        ('a constant that unread bodies read goes', [(names, 'const LIMIT: i64 = 3\n', '')]),
+        ('a type that an unread body makes goes', [(names, 'struct Held {\n    n: i64,\n}\n\n', '')]),
+        ('a function whose callers are unread changes its parameters', [
+            (names, 'n: i64) {\n    all->push(n)', 'n: i64, m: i64) {\n    all->push(n + m)')]),
+        ('a parameter whose callers are unread must be `mut`', [
+            (names, 'n: i64) {\n    all->push(n)', 'n: i64) {\n    n += 1\n    all->push(n)')]),
+        ('a borrow whose callers are unread is changed', [(names, 'all: mut List<i64>', 'all: List<i64>')]),
+        ('a function that is called with no `Io` needs one', [
+            (names, 'fn spare() i64 {\n', 'fn spare() i64 {\n    if time::sleep(0s, io).error != null {}\n')]),
+        ('a type named as one of the habits', [(names, 'struct Other', 'struct Box {\n    n: i64,\n}\n\nstruct Other')]),
+        ('a type with a small first letter', [(names, 'struct Other', 'struct other_one {\n    n: i64,\n}\n\nstruct Other')]),
+        ('a module that an unread body names goes', [('src/far/far.kova', 'pub fn one', 'fn one')]),
+    ]
+    return Program('unread', files, [Edit(what, edited(files, change)) for what, change in texts], must_build=False)
+
+
 def endless():
     """Instances without end, blamed on the function that a body that stays the same has a say in."""
     def layer(name, other):
@@ -546,6 +583,7 @@ def written(kova, **_):
     yield keyed()
     yield passes()
     yield endless()
+    yield unread()
     yield refused()
     yield unreached()
     yield sized()
