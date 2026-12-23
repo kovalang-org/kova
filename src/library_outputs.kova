@@ -19,9 +19,7 @@ import kova_compiler::target
 // runtime precedes std C; package C and side objects join whole, in build order.
 pub struct LibraryInputs {
     pub kova_object: String,
-    pub runtime: String,
-    pub std_objects: List<c_build::StdObject>,
-    pub package_objects: List<String>,
+    pub objects: c_build::LinkObjects,
     pub libraries: List<String>,
     pub private_heap: bool,
 }
@@ -188,8 +186,6 @@ fn (outputs: BuildOutputs).build_library(
                     "error: `${command[0]}` couldn't write the static library: check the tool's error below; if the tool is missing or doesn't support deterministic archives, ${ARCHIVE_INSTALL}\n${streams}",
                     io,
                 )
-            } else if staged.step == LibraryStep.Shared {
-                return print_refusal("driver/link_report:linkFailed", streams, io)
             } else {
                 stderr::print(
                     "error: `${flags.cc[0]}` failed on the library's object; ${host::BUG_REPORT}\n${streams}",
@@ -326,7 +322,7 @@ fn (outputs: BuildOutputs).stage_library_inputs(
         package_objects: own paths,
         std_objects: own support,
     }
-    let object: List<u8>!c_build::SystemLinkError = build.library_object(
+    var object: c_build::LibraryObject!c_build::SystemLinkError = build.library_object(
         origins,
         module,
         tables,
@@ -344,7 +340,7 @@ fn (outputs: BuildOutputs).stage_library_inputs(
         return LibraryBuildError.Unsupported
     }
     let own_path = "${batch.dir}/${name}.o"
-    let wrote: !std::IoError = c_build::write_link_input(own_path, object, io)
+    let wrote: !std::IoError = c_build::write_link_input(own_path, object.bytes, io)
     if wrote.error != null {
         return LibraryBuildError.File{ why: wrote.error }
     }
@@ -354,13 +350,11 @@ fn (outputs: BuildOutputs).stage_library_inputs(
     }
     let inputs = LibraryInputs{
         kova_object: own own_path,
-        runtime: own build.runtime,
-        std_objects: own build.std_objects,
-        package_objects: own build.package_objects,
+        objects: own build,
         libraries: own libraries,
         private_heap: shipped,
     }
-    return try outputs.stage_native_library(
+    let assembly: LibraryAssembly = try outputs.stage_native_library(
         name,
         machine,
         flags,
@@ -371,6 +365,24 @@ fn (outputs: BuildOutputs).stage_library_inputs(
         batch.env,
         io,
     )
+    match assembly {
+        LibraryAssembly.Rejected => {
+            if assembly.step == LibraryStep.Shared {
+                return LibraryBuildError.Preflight{
+                    why: inputs.objects.library_failure(
+                        origins,
+                        module,
+                        tables,
+                        batch.env,
+                        assembly.result,
+                        mut object,
+                    ),
+                }
+            }
+        }
+        _ => {}
+    }
+    return assembly
 }
 
 fn (outputs: BuildOutputs).check_library(
@@ -519,9 +531,9 @@ fn (inputs: LibraryInputs).darwin_object(
         object.clone(),
         inputs.kova_object.clone(),
     ])
-    target::append_c_flags(mut join, inputs.package_objects)
-    join->push(inputs.runtime.clone())
-    join->append(c_build::std_link_paths(inputs.std_objects))
+    target::append_c_flags(mut join, inputs.objects.package_objects)
+    join->push(inputs.objects.runtime.clone())
+    join->append(c_build::std_link_paths(inputs.objects.std_objects))
     let combined: host::RunResult = try run_library_tool(join, env, io)
     if combined.term != host::Term.Exited{ code: 0 } {
         return LibraryAssembly.Rejected{ step: LibraryStep.Join, result: own combined }
@@ -547,8 +559,13 @@ fn (inputs: LibraryInputs).elf_object(
     for root in roots {
         reach->push("-Wl,--undefined=${root}")
     }
-    reach->append(["-o", reached.clone(), inputs.kova_object.clone(), inputs.runtime.clone()])
-    reach->append(c_build::std_link_paths(inputs.std_objects))
+    reach->append([
+        "-o",
+        reached.clone(),
+        inputs.kova_object.clone(),
+        inputs.objects.runtime.clone(),
+    ])
+    reach->append(c_build::std_link_paths(inputs.objects.std_objects))
     let pruned: host::RunResult = try run_library_tool(reach, env, io)
     if pruned.term != host::Term.Exited{ code: 0 } {
         return LibraryAssembly.Rejected{ step: LibraryStep.Reach, result: own pruned }
@@ -556,14 +573,14 @@ fn (inputs: LibraryInputs).elf_object(
 
     // Linker sets and constructors in user C are not roots of `ld -r`. Keep
     // them whole here and let the final link decide what reaches the product.
-    if inputs.package_objects.len() == 0 {
+    if inputs.objects.package_objects.len() == 0 {
         object.* = own reached
     } else {
         object.* = "${scratch}/${name}-all.o"
         var join: List<String> = flags.cc.clone()
         target::append_c_flags(mut join, target::C_JOIN)
         join->append(["-o", object.clone(), own reached])
-        target::append_c_flags(mut join, inputs.package_objects)
+        target::append_c_flags(mut join, inputs.objects.package_objects)
         let combined: host::RunResult = try run_library_tool(join, env, io)
         if combined.term != host::Term.Exited{ code: 0 } {
             return LibraryAssembly.Rejected{ step: LibraryStep.Join, result: own combined }
