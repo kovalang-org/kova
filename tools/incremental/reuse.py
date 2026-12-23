@@ -499,6 +499,18 @@ def sized():
     return Program('sized', files, [Edit('nothing, where a type is too big', files)])
 
 
+def typed():
+    """The check that fills the store writes a type and checks again: the second time too, no body may be left out."""
+    others = ''.join(f'fn part{i}() i32 {{\n    return {i}\n}}\n\n' for i in range(4))
+    source = (others + 'fn sum() i32 {\n    let x = part0()\n    return x + part1() + part2() + part3()\n}\n\n'
+              'fn main() {\n    if sum() != 6 {\n        panic("sum")\n    }\n}\n')
+    files = {'kova.toml': 'name = "typed"\nversion = "0.1.0"\n', 'src/main.kova': source}
+    after = source.replace('let x =', 'let x: i32 =')
+    return Program('typed', files, [Edit('the type is there', dict(files, **{'src/main.kova': after})),
+                                    Edit('another is missing', dict(files, **{'src/main.kova': after.replace(
+                                        '    return 2\n', '    let y = part3()\n    return y - 1\n')}))], least=1 / 3)
+
+
 def written(kova, **_):
     description = reuse_programs.described()
     for name, c, texts, changes in (('kit', False, text_edits(), described_edits()), ('kit with C', True, c_edits(), [])):
@@ -513,6 +525,7 @@ def written(kova, **_):
     yield refused()
     yield unreached()
     yield sized()
+    yield typed()
 
 
 def programs(kova, seed, n, only, **_):
