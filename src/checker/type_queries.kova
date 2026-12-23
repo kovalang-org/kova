@@ -520,28 +520,11 @@ fn record_field(fields: []Field, name: String) ?u32 {
 
 fn (c: Rules).types_field(i: u32, name: String) ?u32 {
     let r: RulesRecordKey = types_record(i)
-    return record_field(c.input.types.row(r.index).fields, name)
+    return c.input.types.field(r.index, name)
 }
 
 fn types_variant_record(i: u32, v: u32) RulesRecordKey {
     return RulesRecordKey{ index: i, variant: v }
-}
-
-fn (s: TypeRow).variant(name: String) ?u32 {
-    let variants: ?List<Variant> = s.variants
-    if variants == null {
-        return null
-    }
-    for i, v in variants {
-        if v.name.text == name {
-            return u32(i)
-        }
-    }
-    return null
-}
-
-fn (s: TypeRow).types_is_enum() bool {
-    return s.variants != null
 }
 
 struct RulesVariantField {
@@ -550,13 +533,13 @@ struct RulesVariantField {
 }
 
 pub fn (c: Rules).types_variant_with_field(i: u32, name: String) ?RulesVariantField {
-    let variants: ?List<Variant> = c.input.types.row(i).variants
+    let variants: ?List<Variant> = c.input.types.variants(i)
     if variants == null {
         return null
     }
     for v in 0..<variants.len() {
         let r: RulesRecordKey = types_variant_record(i, u32(v))
-        let fields: []Field = c.input.types.row(r.index).list(v + 1)
+        let fields: []Field = c.input.types.list(r.index, v + 1)
         let k: ?u32 = record_field(fields, name)
         if k != null {
             return RulesVariantField{ variant: u32(v), field: k }
@@ -755,9 +738,9 @@ fn (c: mut Rules)->fill_within_inner(t: checked::Type, walk: mut RulesFillWalk) 
     var k: usize = 0
     try c->stored_type_at(i)
     for k < lists {
-        let fields: usize = c.input.types.row(i).list(k).len()
+        let fields: usize = c.input.types.list(i, k).len()
         for j in 0..<fields {
-            let f: Field = c.input.types.row(i).list(k)[j]
+            let f: Field = c.input.types.list(i, k)[j]
             if f.is_indirect {
                 continue
             }
@@ -773,7 +756,8 @@ fn (c: mut Rules)->fill_within_inner(t: checked::Type, walk: mut RulesFillWalk) 
             }
         }
         if k == 0 {
-            lists = (try c->stored_type_at(i)).lists()
+            try c->stored_type_at(i)
+            lists = c.input.types.lists(i)
         }
         k += 1
     }
@@ -820,7 +804,8 @@ fn (c: mut Rules)->give_fields(i: u32) !BodyError {
     if g == null {
         panic("fields given to a type that is not an instance")
     }
-    let lists: usize = (try c->stored_type_at(g)).lists()
+    try c->stored_type_at(g)
+    let lists: usize = c.input.types.lists(g)
     let inherited: bool = c.input.types.blame != null
     if !inherited {
         let name: String = try c->own_name(RulesOwnNameArg0Key{ index: g })
@@ -878,9 +863,9 @@ fn (c: mut Rules)->subst_fields(
     to: checked::Run<checked::Type>,
 ) List<Field>!BodyError {
     var out = List<Field>.new()
-    let count: usize = c.input.types.row(g).list(k).len()
+    let count: usize = c.input.types.list(g, k).len()
     for j in 0..<count {
-        var field: Field = c.input.types.row(g).list(k)[j].clone()
+        var field: Field = c.input.types.list(g, k)[j].clone()
         field.type = try c->types_subst(field.type, from, to)
         out->push(own field)
     }
@@ -1414,7 +1399,7 @@ fn (c: mut Rules)->mutex_of(t: checked::Type) ?MutexInfo!BodyError {
         return null
     }
     let r: RulesRecordKey = types_record(i)
-    let fields: []Field = c.input.types.row(r.index).fields
+    let fields: []Field = c.input.types.fields(r.index)
     let state: ?u32 = record_field(fields, "state")
     if state == null {
         return null
@@ -1558,9 +1543,10 @@ fn (c: mut Rules)->types_instance(g: u32, args: []checked::Type) checked::Type!B
     let name: String = try c->instance_name(g, args, null)
     let d: TypeRow = c.input.types.row(g)
     let variants: ?List<Variant>
-    if d.variants != null {
+    let declared: ?List<Variant> = c.input.types.variants(g)
+    if declared != null {
         var vs = List<Variant>.new()
-        for v in d.variants {
+        for v in declared {
             vs->push(Variant{ name: v.name.clone(), tuple: v.tuple, .. })
         }
         variants = own vs
@@ -1669,7 +1655,7 @@ fn (c: mut Rules)->types_list_of(t: checked::Type) ?RulesTypesListOf!BodyError {
         return null
     }
     let r: RulesRecordKey = types_record(i)
-    let fields: []Field = c.input.types.row(r.index).fields
+    let fields: []Field = c.input.types.fields(r.index)
     let items: ?u32 = record_field(fields, "items")
     if items == null {
         return null
@@ -2134,11 +2120,11 @@ fn (c: mut Rules)->clone_walk_check_scoped(
         return RulesCloneBlocker{ type: b, .. }
     }
     // The record's fields precede the variants' fields, in declaration order.
-    let lists: usize = c.input.types.row(i).lists()
+    let lists: usize = c.input.types.lists(i)
     for k in 0..<lists {
-        let fields: usize = c.input.types.row(i).list(k).len()
+        let fields: usize = c.input.types.list(i, k).len()
         for j in 0..<fields {
-            let field: checked::Type = c.input.types.row(i).list(k)[j].type
+            let field: checked::Type = c.input.types.list(i, k)[j].type
             let blocker: ?RulesCloneBlocker = try c->clone_walk_check(mut walk, field)
             if blocker != null {
                 return blocker
@@ -2901,9 +2887,9 @@ fn (c: mut Rules)->needs_walk_inner(
             ) {
                 return
             }
-            for k in 0..<c.input.types.row(i).lists() {
-                for j in 0..<c.input.types.row(i).list(k).len() {
-                    let field: checked::Type = c.input.types.row(i).list(k)[j].type
+            for k in 0..<c.input.types.lists(i) {
+                for j in 0..<c.input.types.list(i, k).len() {
+                    let field: checked::Type = c.input.types.list(i, k)[j].type
                     try c->needs_walk(field, bound, mut walk)
                 }
             }

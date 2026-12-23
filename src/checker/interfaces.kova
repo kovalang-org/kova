@@ -1099,14 +1099,6 @@ fn line_exact(
     }
 }
 
-fn (row: TypeRow).field_record(k: usize) String {
-    let variants: ?List<Variant> = row.variants
-    if k == 0 || variants == null {
-        return row.own_name()
-    }
-    return "${row.own_name()}.${variants[k - 1].name.text}"
-}
-
 fn (types: TypeStore).field_requirements(
     t: checked::Type,
     params: []checked::Type,
@@ -1162,8 +1154,8 @@ fn (types: TypeStore).field_requirements(
             if info.func != null || d.name == SLICE_DECL || types.handle(i) || types.c_owner(i) {
                 return
             }
-            for k in 0..<info.lists() {
-                for f in info.list(k) {
+            for k in 0..<types.lists(i) {
+                for f in types.list(i, k) {
                     types.field_requirements(f.type, params, bound, owner, by, mut out, mut seen)
                 }
             }
@@ -1207,10 +1199,10 @@ fn (types: TypeStore).field_needs(owner: u32, tag: u8) List<LineNeed> {
     let row: TypeRow = types.row(owner)
     var out = List<LineNeed>.new()
     if row.generic != null {
-        for k in 0..<row.lists() {
-            for f in row.list(k) {
+        for k in 0..<types.lists(owner) {
+            for f in types.list(owner, k) {
                 var seen = Set<u32>.new()
-                let by: String = "`${row.field_record(k)}.${f.name}`, ${diag::an(row.line_spelling(types.type_name(f.type)))}"
+                let by: String = "`${types.list_name(owner, k)}.${f.name}`, ${diag::an(row.line_spelling(types.type_name(f.type)))}"
                 types.field_requirements(
                     f.type,
                     row.args,
@@ -1317,7 +1309,7 @@ fn (types: TypeStore).implements_line(owner: u32, add: String) String {
     if row.public {
         header->append("pub ")
     }
-    if row.variants == null {
+    if !types.row(owner).is_enum() {
         header->append("struct")
     } else {
         header->append("enum")
@@ -1335,16 +1327,17 @@ fn (row: TypeRow).std_fn_header(types: TypeStore, tag: u8) String {
     }
 }
 
-fn (row: TypeRow).hash_how() String {
+fn (types: TypeStore).hash_how(i: u32) String {
+    let fields: []Field = types.fields(i)
     let what: String = "equal for the values its `==` finds equal, so from the fields it compares and no others"
-    if row.variants != null {
+    if types.row(i).is_enum() {
         return "${what}, as a `match` that returns another number's `.hash()` in each arm"
     }
-    if row.fields.len() == 1 {
-        return "${what}, as `a.${row.fields[0].name}.hash()`"
+    if fields.len() == 1 {
+        return "${what}, as `a.${fields[0].name}.hash()`"
     }
-    if row.fields.len() > 1 {
-        return "${what}, as `a.${row.fields[0].name}.hash() / 2 + a.${row.fields[1].name}.hash() / 2` where it compares those two: halved, since a sum of two hashes may overflow, which panics"
+    if fields.len() > 1 {
+        return "${what}, as `a.${fields[0].name}.hash() / 2 + a.${fields[1].name}.hash() / 2` where it compares those two: halved, since a sum of two hashes may overflow, which panics"
     }
     return what
 }
@@ -1515,8 +1508,8 @@ fn (types: TypeStore).field_equality_fix(units: []Unit, t: checked::Type, reader
         return "`${name}` is a function type, which has no `==`: to tell functions apart, hold an enum with a variant for each, and `match` on it"
     }
     if info.c_record != null {
-        if info.fields.len() > 0 {
-            let field: String = info.fields[0].name
+        if types.fields(i).len() > 0 {
+            let field: String = types.fields(i)[0].name
             return "a C struct has no `==`, its padding being whatever C left there: compare the fields that decide, as `a.${field} == b.${field}`"
         }
         return "a C struct has no `==`, its padding being whatever C left there: compare what decides"
@@ -1526,7 +1519,7 @@ fn (types: TypeStore).field_equality_fix(units: []Unit, t: checked::Type, reader
     if info.iface != null {
         return "`${name}` is an interface, whose value has only its functions: compare what one of them gives"
     }
-    let variants: ?List<Variant> = decl.variants
+    let variants: ?List<Variant> = types.variants(d)
     if decl.src.in_std() && variants != null && variants.len() > 0 {
         return "`${name}` has no `==`: tell its variants apart with `match`, an arm for each, as `match x { ${name}.${variants[0].name.text} => … }`"
     }
@@ -1565,8 +1558,8 @@ fn (types: TypeStore).field_hash_fix(units: []Unit, t: checked::Type, reader: Ty
     }
     let info: TypeRow = types.row(i)
     if info.c_record != null {
-        if info.fields.len() > 0 {
-            return "a C struct has no hash, its padding being whatever C left there: key on the fields that decide, as `${info.fields[0].name}`, or on a struct of the package's that holds them"
+        if types.fields(i).len() > 0 {
+            return "a C struct has no hash, its padding being whatever C left there: key on the fields that decide, as `${types.fields(i)[0].name}`, or on a struct of the package's that holds them"
         }
         return "a C struct has no hash, its padding being whatever C left there: key on what decides"
     }
@@ -1586,7 +1579,7 @@ fn (types: TypeStore).field_hash_fix(units: []Unit, t: checked::Type, reader: Ty
     let name: String = reader.line_spelling(decl.name)
     if decl.own_eq {
         let line: String = types.implements_line(d, "std::Hash")
-        return "give `${name}` a hash: `${line}`, and, since it writes its own `==`, `${decl.std_fn_header(types, HASH_TAG)} { … }`, ${decl.hash_how()}"
+        return "give `${name}` a hash: `${line}`, and, since it writes its own `==`, `${decl.std_fn_header(types, HASH_TAG)} { … }`, ${types.hash_how(d)}"
     }
     let add: String
     let what: String
@@ -1631,9 +1624,9 @@ fn derived_fields(
         }
         let src: diag::Source = units[a.unit].src
         let name: String = row.own_name()
-        for k in 0..<row.lists() {
-            let record: String = row.field_record(k)
-            for f in row.list(k) {
+        for k in 0..<types.lists(first + u32(j)) {
+            let record: String = types.list_name(first + u32(j), k)
+            for f in types.list(first + u32(j), k) {
                 if eq {
                     let lack: ComparisonLack = types.unequal_but(f.type, row.args)
                     let refusal: ?String = lack.refusal

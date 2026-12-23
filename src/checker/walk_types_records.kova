@@ -48,10 +48,10 @@ fn (s: mut Walk)->record_literal(
     }
     let variant: ?u32
     if lit.variant != null {
-        variant = row.record_variant(lit.variant.text(src))
-        if row.variants == null && !src.in_std && !s.constant && !s.child {
+        variant = b.types.variant(id, lit.variant.text(src))
+        if !row.is_enum() && !src.in_std && !s.constant && !s.child {
             // The advice to write its literal holds only where it has one.
-            if b.hides_field(src, row) {
+            if b.hides_field(src, id) {
                 return s->private_literal(b, src, a, e, a.expr(e).start, id)
             }
             let name: String = lit.type_name.text(src)
@@ -64,24 +64,24 @@ fn (s: mut Walk)->record_literal(
             )
             return s->proven_part(b, src, a, e, 320)
         }
-        let variants: ?List<Variant> = row.variants
+        let variants: ?List<Variant> = b.types.variants(id)
         if variant == null && variants != null && !src.in_std && !s.constant && !s.child {
             s->unknown_variant(src, lit.variant, b.table_type_name(t, src, b.units), variants)
             return s->proven_part(b, src, a, e, 320)
         }
         if (
             variant == null
-            || (lit.rest != null && lit.fields.len() != row.literal_members(variant).len())
+            || (lit.rest != null && lit.fields.len() != b.types.members(id, variant).len())
         ) {
             return s->stop(320)
         }
     } else {
-        if row.variants != null {
+        if row.is_enum() {
             return s->no_literal(mut b, src, a, e, lit.type_name, t)
         }
         variant = null
     }
-    let count: usize = row.literal_members(variant).len()
+    let count: usize = b.types.members(id, variant).len()
     let written: []ast::FieldInit = a.field_inits.get(lit.fields)
     if variant != null && count == 0 {
         if src.in_std || s.constant || s.child || lit.variant == null {
@@ -98,14 +98,14 @@ fn (s: mut Walk)->record_literal(
         return s->proven_part(b, src, a, e, 21)
     }
     if lit.rest == null && written.len() < count {
-        if variant == null && b.hides_field(src, row) {
+        if variant == null && b.hides_field(src, id) {
             return s->private_literal(b, src, a, e, a.expr(e).start, id)
         }
         return s->missing_defaults(mut b, src, a, e, lit, t, id, variant)
     }
     var parts: bool = borrowed && !row.drops
     if parts {
-        for field in row.literal_members(variant) {
+        for field in b.types.members(id, variant) {
             if field.is_indirect {
                 parts = false
                 break
@@ -160,7 +160,7 @@ fn (s: mut Walk)->record_literal(
     var values = List<checked::ExprId>.new()
     for i in 0..<count {
         let source: SourceRef = b.types.row(id).src
-        let field: Field = b.types.row(id).literal_members(variant)[i]
+        let field: Field = b.types.members(id, variant)[i]
         // A rejected field type is not an inference hole. Without its
         // storage contract a borrowed initializer could escape as owned.
         if field.type == checked::ERR {
@@ -539,13 +539,13 @@ fn (s: mut Walk)->record_default(
         return null
     }
     let row: TypeRow = b.types.row(owner)
-    if pos >= row.fields.len() {
+    if pos >= b.types.fields(owner).len() {
         return null
     }
-    if row.fields[pos].type != t {
+    if b.types.fields(owner)[pos].type != t {
         return s->container_default(b, instance, owner, pos, t)
     }
-    let field: Field = row.fields[pos]
+    let field: Field = b.types.fields(owner)[pos]
     if field.default == null {
         return null
     }
@@ -593,7 +593,7 @@ fn (types: TypeStore).default_list(t: checked::Type) bool {
         && row.generic != null
         && types.holds(row.generic)
         && types.row(row.generic).name == "List"
-        && types.list_fields(row, false) != null
+        && types.list_fields(id, false) != null
     )
 }
 
@@ -624,10 +624,10 @@ fn (s: mut Walk)->container_part(
     match part {
         ConstPart.Record => {
             let id: ?u32 = t.named_index()
-            if id == null || !types.holds(id) || types.row(id).fields.len() != usize(part.count) {
+            if id == null || !types.holds(id) || types.fields(id).len() != usize(part.count) {
                 return null
             }
-            for i, field in types.row(id).fields {
+            for i, field in types.fields(id) {
                 let child: u32 = values.kids[usize(part.first) + i]
                 let value: ?checked::ExprId = s->container_part(types, values, child, field.type)
                 if value == null {
@@ -680,7 +680,7 @@ fn (s: mut Walk)->container_default(
     t: checked::Type,
 ) ?checked::ExprId {
     let row: TypeRow = b.types.row(decl)
-    let field: Field = row.fields[pos]
+    let field: Field = b.types.fields(decl)[pos]
     let file: ?u32 = row.src.declaration_unit()
     if (
         file == null
@@ -747,7 +747,7 @@ fn (s: mut Walk)->dependent_default(
     if s.reason != 0 || (b.types.row(instance).open && !s.events.enabled) {
         return null
     }
-    let field: Field = b.types.row(instance).fields[pos].clone()
+    let field: Field = b.types.fields(instance)[pos].clone()
     var c: Rules = s->lend(mut b, src)
     c.ctx.anon = true
     mem::swap(mut c.rows.defaults, mut s.defaults)
@@ -900,7 +900,7 @@ fn (s: mut Walk)->no_literal(
     let id: ?u32 = t.named_index()
     let variants: ?List<Variant>
     if id != null && b.types.holds(id) {
-        variants = b.types.row(id).variants
+        variants = b.types.variants(id)
     } else {
         variants = null
     }
@@ -941,12 +941,13 @@ fn (s: mut Walk)->no_literal(
     return s->proven_part(b, src, a, e, 21)
 }
 
-// Whether a literal of `row` would name a field that `src` can't see.
-fn (b: BodyInput).hides_field(src: diag::Source, row: TypeRow) bool {
+// Whether a literal of type `id` would name a field that `src` can't see.
+fn (b: BodyInput).hides_field(src: diag::Source, id: u32) bool {
+    let row: TypeRow = b.types.row(id)
     if b.sees_source(src, row.src) || (src.in_std && b.is_from_std(row.src)) {
         return false
     }
-    for field in row.literal_members(null) {
+    for field in b.types.fields(id) {
         if !field.public {
             return true
         }

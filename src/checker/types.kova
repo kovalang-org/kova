@@ -428,13 +428,114 @@ pub fn (s: TypeStore).installed() ?Prefix in s {
 pub fn (s: TypeStore).row(i: u32) TypeRow in s {
     let frozen: u32 = s.frozen_len()
     if i < frozen {
-        let at: u32 = s.read[usize(i)]
-        if at == UNREAD {
-            panic("row ${i} of the installed prefix is read before it is demanded")
-        }
-        return s.prefix_rows[usize(at)]
+        return s.prefix_rows[s.decoded(i)]
     }
     return s.rows[usize(i - frozen)]
+}
+
+// The place of prefix row `i` in `prefix_rows`.
+fn (s: TypeStore).decoded(i: u32) usize {
+    let at: u32 = s.read[usize(i)]
+    if at == UNREAD {
+        panic("row ${i} of the installed prefix is read before it is demanded")
+    }
+    return usize(at)
+}
+
+// The fields of type `i`, in declaration order.
+pub fn (s: TypeStore).fields(i: u32) []Field in s {
+    let frozen: u32 = s.frozen_len()
+    if i < frozen {
+        return s.prefix_rows[s.decoded(i)].fields[0..]
+    }
+    return s.rows[usize(i - frozen)].fields[0..]
+}
+
+// The place of type `i`'s field `name` among its fields.
+pub fn (s: TypeStore).field(i: u32, name: String) ?u32 {
+    for k, f in s.fields(i) {
+        if f.name == name {
+            return u32(k)
+        }
+    }
+    return null
+}
+
+// The variants of type `i`, in declaration order; null for a type that is no enum.
+pub fn (s: TypeStore).variants(i: u32) ?List<Variant> in s {
+    let frozen: u32 = s.frozen_len()
+    if i < frozen {
+        return s.prefix_rows[s.decoded(i)].variants
+    }
+    return s.rows[usize(i - frozen)].variants
+}
+
+// The place of type `i`'s variant `name` among its variants.
+pub fn (s: TypeStore).variant(i: u32, name: String) ?u32 {
+    let variants: ?List<Variant> = s.variants(i)
+    if variants == null {
+        return null
+    }
+    for k, v in variants {
+        if v.name.text == name {
+            return u32(k)
+        }
+    }
+    return null
+}
+
+// The fields of type `i`'s variant `variant`, or its own where that is null.
+pub fn (s: TypeStore).members(i: u32, variant: ?u32) []Field in s {
+    if variant == null {
+        return s.fields(i)
+    }
+    let variants: ?List<Variant> = s.variants(i)
+    if variants == null {
+        panic("a variant of a type that is no enum")
+    }
+    return variants[usize(variant)].fields
+}
+
+// How many lists of fields type `i` has: its own, then one a variant.
+pub fn (s: TypeStore).lists(i: u32) usize {
+    let variants: ?List<Variant> = s.variants(i)
+    if variants == null {
+        return 1
+    }
+    return 1 + variants.len()
+}
+
+pub fn (s: TypeStore).list(i: u32, k: usize) []Field in s {
+    let variants: ?List<Variant> = s.variants(i)
+    if k == 0 || variants == null {
+        return s.fields(i)
+    }
+    return variants[k - 1].fields
+}
+
+// What a message calls the holder of list `k` of type `i`: `Shape.Circle`.
+fn (s: TypeStore).list_name(i: u32, k: usize) String {
+    let variants: ?List<Variant> = s.variants(i)
+    if k == 0 || variants == null {
+        return s.row(i).own_name()
+    }
+    return "${s.row(i).own_name()}.${variants[k - 1].name.text}"
+}
+
+fn (s: TypeStore).held(i: u32) HeldState in s {
+    let frozen: u32 = s.frozen_len()
+    if i < frozen {
+        return s.prefix_rows[s.decoded(i)].held
+    }
+    return s.rows[usize(i - frozen)].held
+}
+
+fn (s: TypeStore).thread(i: u32) ThreadState in s {
+    let frozen: u32 = s.frozen_len()
+    if i < frozen {
+        return s.prefix_rows[s.decoded(i)].thread
+    }
+    return s.rows[usize(i - frozen)].thread
 }
 
 pub fn (s: TypeStore).at(t: checked::Type) ?TypeRow in s {
@@ -995,7 +1096,7 @@ fn (s: mut TypeStore)->fill_within(t: checked::Type, met: mut List<u32>) bool {
     }
     let i: u32 = named
     // Settled with all it holds: none is pending or being filled.
-    match s.row(i).held {
+    match s.held(i) {
         HeldState.Known => return true
         _ => {}
     }
@@ -1010,9 +1111,8 @@ fn (s: mut TypeStore)->fill_within(t: checked::Type, met: mut List<u32>) bool {
         s->fill(i)
     }
     var held = List<checked::Type>.new()
-    let r: TypeRow = s.row(i)
-    for k in 0..<r.lists() {
-        for f in r.list(k) {
+    for k in 0..<s.lists(i) {
+        for f in s.list(i, k) {
             if !f.is_indirect {
                 held->push(f.type)
             }
@@ -1095,7 +1195,7 @@ fn (s: TypeStore).plain_at(t: checked::Type, walk: mut PlainWalk) Plainness {
     if i == null {
         return Plainness.Plain
     }
-    let held: HeldState = s.row(i).held
+    let held: HeldState = s.held(i)
     match held {
         HeldState.Known => return held.held.plain.plainness()
         _ => {}
@@ -1133,8 +1233,8 @@ fn (s: TypeStore).plain_named(i: u32, walk: mut PlainWalk) Plainness {
     if r.drops || s.row(r.decl(i)).name == SLICE_DECL {
         return Plainness.Not
     }
-    for k in 0..<r.lists() {
-        for f in r.list(k) {
+    for k in 0..<s.lists(i) {
+        for f in s.list(i, k) {
             if f.is_indirect {
                 return Plainness.Not
             }
@@ -1144,8 +1244,8 @@ fn (s: TypeStore).plain_named(i: u32, walk: mut PlainWalk) Plainness {
         return Plainness.Not
     }
     var unknown = false
-    for k in 0..<r.lists() {
-        for f in r.list(k) {
+    for k in 0..<s.lists(i) {
+        for f in s.list(i, k) {
             if f.type == checked::ERR {
                 unknown = true
                 continue
@@ -1164,21 +1264,6 @@ fn (s: TypeStore).plain_named(i: u32, walk: mut PlainWalk) Plainness {
     return Plainness.Plain
 }
 
-// How many lists of fields a row has: its own, then each variant's.
-fn (r: TypeRow).lists() usize {
-    if r.variants == null {
-        return 1
-    }
-    return 1 + r.variants.len()
-}
-
-fn (r: TypeRow).list(k: usize) []Field in r {
-    if k == 0 || r.variants == null {
-        return r.fields
-    }
-    return r.variants[k - 1].fields
-}
-
 // A struct or enum of the package that holds a raw pointer in place: it
 // has one owner, as the C object the pointer reaches has.
 fn (s: TypeStore).handle(i: u32) bool {
@@ -1190,8 +1275,8 @@ fn (s: TypeStore).has_handle(i: u32, callbacks: bool) bool {
     if s.producing || r.src.in_std() || r.exported || r.param || r.c_record != null {
         return false
     }
-    for k in 0..<r.lists() {
-        for f in r.list(k) {
+    for k in 0..<s.lists(i) {
+        for f in s.list(i, k) {
             var met = List<u32>.new()
             if s.pointer_within(f.type, mut met, callbacks) {
                 return true
@@ -1224,7 +1309,7 @@ fn (s: TypeStore).pointer_within(t: checked::Type, met: mut List<u32>, callbacks
     if !r.exported && r.c_record == null {
         return false
     }
-    for f in r.fields {
+    for f in s.fields(i) {
         if s.pointer_within(f.type, mut met, callbacks) {
             return true
         }
@@ -1249,8 +1334,8 @@ fn (s: TypeStore).c_owner(i: u32) bool {
     ) {
         return false
     }
-    for k in 0..<r.lists() {
-        for f in r.list(k) {
+    for k in 0..<s.lists(i) {
+        for f in s.list(i, k) {
             if f.c_written != null {
                 return true
             }
@@ -1481,9 +1566,10 @@ pub fn (s: mut TypeStore)->instance(generic: u32, args: []checked::Type) checked
     let name: String = s.instance_name(g, args)
     let d: TypeRow = s.row(g)
     let variants: ?List<Variant>
-    if d.variants != null {
+    let declared: ?List<Variant> = s.variants(g)
+    if declared != null {
         var vs = List<Variant>.new()
-        for v in d.variants {
+        for v in declared {
             vs->push(Variant{ name: v.name.clone(), tuple: v.tuple, .. })
         }
         variants = own vs
@@ -1797,11 +1883,12 @@ fn (s: mut TypeStore)->give_fields(i: u32) {
     if !inherited {
         s.blame = Blame{ src: d.src, at: d.name_start, .. }
     }
-    let fields: List<Field> = s->subst_fields(d.fields, d.args, to)
+    let fields: List<Field> = s->subst_fields(s.fields(g).clone(), d.args, to)
     let variants: ?List<Variant>
-    if d.variants != null {
+    let declared: ?List<Variant> = s.variants(g).clone()
+    if declared != null {
         var vs = List<Variant>.new()
-        for v in d.variants {
+        for v in declared {
             let vf: List<Field> = s->subst_fields(v.fields, d.args, to)
             vs->push(Variant{ name: v.name.clone(), fields: own vf, tuple: v.tuple })
         }

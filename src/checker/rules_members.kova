@@ -546,15 +546,15 @@ fn (c: mut Rules)->sliceable_field(t: checked::Type) ?String!BodyError {
     }
     try c->table_type_at(s)
     let info: TypeRow = c.input.types.row(s)
-    if c.source_in_std(info.src) || info.types_is_enum() {
+    if c.source_in_std(info.src) || info.is_enum() {
         return null
     }
-    for j in 0..<info.fields.len() {
-        let ty: checked::Type = c.input.types.row(s).fields[j].type
+    for j in 0..<c.input.types.fields(s).len() {
+        let ty: checked::Type = c.input.types.fields(s)[j].type
         if (
             ty == checked::STRING || try c->types_list_of(ty) != null || try c->array_of(ty) != null
         ) {
-            return c.input.types.row(s).fields[j].name.clone()
+            return c.input.types.fields(s)[j].name.clone()
         }
     }
     return null
@@ -663,9 +663,7 @@ fn (c: mut Rules)->copy_told(e: ast::ExprRef, t: checked::Type) bool!BodyError {
         try c->table_type_at(s)
         let site: ?FieldSite = try c->handle_pointer(s)
         if site != null {
-            let field: Field = c.input.types.row(s).list(usize(site.list))[usize(
-                site.index
-            )].clone()
+            let field: Field = c.input.types.list(s, usize(site.list))[usize(site.index)].clone()
             let message = "`${x}` is ${diag::an(label)}${holds}, which has no `clone`: `${try c->type_text(u)}` holds a raw pointer, `${field.name}`, and a copy would be a second way into the C object it reaches"
             let fix = "pass `${x}` where it is used, or move it; a copy of the C object is the library's to make, in a function declared on `${try c->type_text(u)}`"
             c->report(at, "no-clone", own message, own fix)
@@ -812,11 +810,10 @@ fn (c: mut Rules)->copy_plain_why_inner(t: checked::Type, p: Plain) String!BodyE
             try c->info_at(i)
             let record: RulesRecordKey = site.plain_record(i)
             let of: String = try c->named_in(i, reader)
-            let info: TypeRow = c.input.types.row(i)
             let owner: String
             let variant: ?u32 = record.variant
             if variant != null {
-                let variants: ?List<Variant> = info.variants
+                let variants: ?List<Variant> = c.input.types.variants(i)
                 if variants == null || usize(variant) >= variants.len() {
                     return BodyError.PrefixDamage
                 }
@@ -824,7 +821,7 @@ fn (c: mut Rules)->copy_plain_why_inner(t: checked::Type, p: Plain) String!BodyE
             } else {
                 owner = own of
             }
-            let f: Field = info.list(usize(site.list))[usize(site.index)]
+            let f: Field = c.input.types.list(i, usize(site.list))[usize(site.index)]
             match p {
                 Plain.Indirect => return "`${owner}.${f.name}` is `indirect`"
                 _ => {}
@@ -842,7 +839,6 @@ fn (c: mut Rules)->copy_plain_why_inner(t: checked::Type, p: Plain) String!BodyE
         _ => {
             try c->info_at(i)
             let name: String = try c->named_in(i, reader)
-            let info: TypeRow = c.input.types.row(i)
             let field: String
             match p {
                 Plain.Parameter => return "`${name}` is a type parameter, which may be any type"
@@ -851,7 +847,9 @@ fn (c: mut Rules)->copy_plain_why_inner(t: checked::Type, p: Plain) String!BodyE
                 }
                 Plain.Slice => return "`${name}` is a view of items it doesn't own"
                 Plain.LocalHandle => {
-                    field = info.list(usize(p.site.list))[usize(p.site.index)].name.clone()
+                    field = c.input.types.list(i, usize(p.site.list))[usize(
+                        p.site.index
+                    )].name.clone()
                 }
                 Plain.Handle => field = (try c.held_field(p.field)).name.clone()
                 _ => panic("missing plain data witness")
@@ -1098,8 +1096,11 @@ pub fn (c: mut Rules)->attached_call(
         )
         return null
     }
-    let field: ?usize = c.input.types.row(s).member_index(name)
-    if field != null && (!try c->has_hidden_field(s) || c.input.types.row(s).fields[field].public) {
+    let field: ?u32 = c.input.types.field(s, name)
+    if (
+        field != null
+        && (!try c->has_hidden_field(s) || c.input.types.fields(s)[usize(field)].public)
+    ) {
         let ty: String = try c->type_named_text(s)
         let fix: String
         if on_type {
@@ -1268,7 +1269,7 @@ pub fn (c: mut Rules)->attached_list(s: u32, name: String, on_type: bool) String
     if c.source_in_std(src) {
         let ty: String = try c->type_named_text(s)
         if names.len() == 0 {
-            if c.input.types.row(s).variants != null {
+            if c.input.types.row(s).is_enum() {
                 let variants: String = try c->variant_list(t)
                 return "`${ty}` has no function a program calls: ${variants}, compared with `==` or told apart with `match`"
             }
@@ -1439,7 +1440,7 @@ pub fn (c: mut Rules)->field_of(s: u32, e: ast::ExprRef, write: bool) ?u32!BodyE
         )
         return null
     }
-    let public: bool = field != null && c.input.types.row(s).fields[usize(field)].public
+    let public: bool = field != null && c.input.types.fields(s)[usize(field)].public
     if src.in_std() && try c->has_hidden_field(s) && !public {
         if try c->mutex_of(checked::Type.of_named(s)) != null {
             let message = "`${c.source(object)}` is ${diag::an(try c->type_named_text(s))}, whose data is reached only by the `lock` statement, which unlocks as its block ends"
@@ -1455,7 +1456,7 @@ pub fn (c: mut Rules)->field_of(s: u32, e: ast::ExprRef, write: bool) ?u32!BodyE
         }
         let named: String = try c->type_named_text(s)
         let advice: HiddenFieldAdvice = hidden_field_advice(
-            c.input.types.row(s).fields,
+            c.input.types.fields(s),
             c.source(object),
             named,
             word,
@@ -1482,7 +1483,7 @@ pub fn (c: mut Rules)->field_of(s: u32, e: ast::ExprRef, write: bool) ?u32!BodyE
         if dependency {
             fix = "read what you need through a function of `${named}`: ${try c->attached_list(s, "", false)}"
         } else {
-            let at: u32 = c.input.types.row(s).fields[usize(field)].start
+            let at: u32 = c.input.types.fields(s)[usize(field)].start
             fix = "write `pub` before it, at ${source.name}:${source.line_col(at).line}: `pub ${word}: …`; or read it through a function of `${named}`"
         }
         c->report(name.start, "private-field", own message, own fix)
@@ -1522,7 +1523,7 @@ pub fn (c: mut Rules)->field_of(s: u32, e: ast::ExprRef, write: bool) ?u32!BodyE
             own fix,
         )
     } else {
-        if c.input.types.row(s).types_is_enum() {
+        if c.input.types.row(s).is_enum() {
             let named: String = try c->type_named_text(s)
             fix = "no variant of `${named}` has a field `${word}`; ${try c->variant_list(checked::Type.of_named(s))}"
         } else {
@@ -1767,7 +1768,7 @@ pub fn (c: mut Rules)->made_by_fix(s: u32) String!BodyError {
         }
         return try c->attached_list(s, "", true)
     }
-    let field: Field = c.input.types.row(s).fields[c.first_hidden(s)]
+    let field: Field = c.input.types.fields(s)[c.first_hidden(s)]
     let source: diag::Source
     match src {
         SourceRef.File => source = c.declaration_source(usize(src.index))
@@ -1782,7 +1783,7 @@ pub fn (c: mut Rules)->made_by_fix(s: u32) String!BodyError {
 }
 
 fn (c: Rules).first_hidden(s: u32) usize {
-    for k, f in c.input.types.row(s).fields {
+    for k, f in c.input.types.fields(s) {
         if !f.public {
             return k
         }
