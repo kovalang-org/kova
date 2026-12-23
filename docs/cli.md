@@ -28,7 +28,7 @@ One binary makes packages, formats, checks, tests, runs, builds and prints docs.
 
 ```text
 kova init  [--name=NAME] [dir]         make a package in place
-kova add   <git-url|dep>[@version] | <path>    add or inspect a dependency
+kova add   <dependency>...             add or upgrade dependencies
 kova check [flags] [path]             format and check; generates no code
 kova test  [flags] [path…]            select, list or run tests
 kova run   [flags] [path] [-- args…]   check, build temporarily, then run the program
@@ -37,7 +37,7 @@ kova doc   [flags] [name]             read language guides and API docs
 kova version                         print the version and commit of the compiler (also --version)
 ```
 
-`kova --help`, `kova -h` and `kova help` print usage on stdout and exit 0. To ask for a command's usage, put the command after any of these forms (`kova help test`), or put `--help` or `-h` after the command (`kova test --help`). `build` and `doc` have usage of their own: `kova build --help` lists the platforms this machine builds for. With no command, an unknown command or a missing required argument, Kova prints usage on stderr and exits 2. Other usage errors print one line with a correction, not the usage page.
+`kova --help`, `kova -h` and `kova help` print usage on stdout and exit 0. To ask for a command's usage, put the command after any of these forms (`kova help test`), or put `--help` or `-h` after the command (`kova test --help`). `add`, `build` and `doc` have usage of their own: `kova build --help` lists the platforms this machine builds for. With no command, an unknown command or a missing required argument, Kova prints usage on stderr and exits 2. Other usage errors print one line with a correction, not the usage page.
 
 `kova version` prints the release and the commit the compiler was built from, as `kova 0.1.0 (commit 1a2b3c4d5e6f)`, with `, modified` after the commit when it was built from sources with uncommitted changes. A bug report names both.
 
@@ -49,7 +49,7 @@ kova version                         print the version and commit of the compile
 
 ## Add
 
-`kova add` finds the nearest `kova.toml` from the working directory and writes a dependency line without changing the rest of the file. Give it the library’s Git URL, optionally followed by `@version`, or a local directory such as `../lib`. A listed dependency can be named directly. See `kova doc modules#dependencies` for the commands to add, change or inspect a dependency.
+`kova add` finds the nearest `kova.toml` from the working directory and writes a dependency line without changing the rest of the file. Give it the library’s Git URL, optionally followed by `@version`, or a local directory such as `../lib`. The name of a listed dependency upgrades it, and `json@2.1.0` asks for that version. Several arguments are applied together, all or none. See `kova doc modules#dependencies`.
 
 ## Targets
 

@@ -1,5 +1,5 @@
-//! `kova add` validates a proposed dependency against the whole graph, then
-//! rewrites only its table entry. A directory lock serializes edits through
+//! `kova add` applies every argument to one proposed manifest, validates that
+//! against the whole graph, then rewrites only their lines. A directory lock serializes edits through
 //! aliases of the same manifest; an editor's concurrent change is refused.
 
 import std
@@ -19,14 +19,47 @@ enum AddKind implements std::Equality {
 }
 
 struct AddRequest {
+    word: String,
     kind: AddKind,
     text: String,
     version: ?String = null,
 }
 
+// An argument, and the line it becomes in the proposed manifest.
+struct Addition {
+    request: AddRequest,
+    // Whether the graph decides its version: a URL that `[deps]` doesn't list,
+    // with no version.
+    open: bool,
+    // The line it replaces, by place in the manifest's `requires`.
+    listed: ?usize = null,
+    // The repository's versions, once asked for.
+    releases: ?List<String> = null,
+    // The version taken for an argument that gives none, and whether it was
+    // held to a major version.
+    picked: ?String = null,
+    held: bool = false,
+    // Null while the manifest's line stays as it is.
+    fetched: ?package::Fetched = null,
+}
+
+// What every argument reads: the manifest being edited, the directory paths
+// start from, and the cache entries in use.
+struct AddContext {
+    manifest: package::Manifest,
+    cwd: String,
+    pins: package::Pins,
+}
+
+// The manifest that all arguments give, and its graph.
+struct Proposal {
+    text: String,
+    graph: package::Resolved,
+}
+
 fn AddRequest.parse(word: String) AddRequest {
     if word.starts_with("./") || word.starts_with("../") || path::is_absolute(word) {
-        return AddRequest{ kind: AddKind.Path, text: word.clone(), .. }
+        return AddRequest{ word: word.clone(), kind: AddKind.Path, text: word.clone(), .. }
     }
     let scheme: ?usize = word.index_of("://")
     if scheme != null {
@@ -46,7 +79,7 @@ fn AddRequest.parse(word: String) AddRequest {
         return AddKind.Git.versioned_add(word, colon + 1)
     }
     if word == "." || word == ".." || word.contains("/") {
-        return AddRequest{ kind: AddKind.Path, text: word.clone(), .. }
+        return AddRequest{ word: word.clone(), kind: AddKind.Path, text: word.clone(), .. }
     }
     return AddKind.Name.versioned_add(word, 0)
 }
@@ -54,21 +87,27 @@ fn AddRequest.parse(word: String) AddRequest {
 fn (kind: AddKind).versioned_add(word: String, after: usize) AddRequest {
     let split: ?usize = word[after..].last_index_of("@")
     if split == null {
-        return AddRequest{ kind: kind, text: word.clone(), .. }
+        return AddRequest{ word: word.clone(), kind: kind, text: word.clone(), .. }
     }
     let at: usize = after + split
-    return AddRequest{ kind: kind, text: word[..<at].clone(), version: word[(at + 1)..].clone() }
+    return AddRequest{
+        word: word.clone(),
+        kind: kind,
+        text: word[..<at].clone(),
+        version: word[(at + 1)..].clone(),
+    }
 }
 
-pub fn add_package(word: String, io: std::Io) Said {
+pub fn add_package(words: []String, io: std::Io) Said {
     var said = Said{ .. }
-    let requested: AddRequest = AddRequest.parse(word)
-    if requested.kind != AddKind.Path {
-        if requested.text == "" {
+    var requests = List<AddRequest>.new()
+    for word in words {
+        let request: AddRequest = AddRequest.parse(word)
+        if request.kind != AddKind.Path && request.text == "" {
             said->refuse("name a dependency or give its Git URL or local path")
             return said
         }
-        let version: ?String = requested.version
+        let version: ?String = request.version
         if version != null && !package::is_version(version) {
             said->refuse(
                 "`${version}` is not a version; use three numbers with no leading zeros, as in `1.2.0`",
@@ -76,8 +115,9 @@ pub fn add_package(word: String, io: std::Io) Said {
             said.status = 2
             return said
         }
+        requests->push(own request)
     }
-    let added: !host::FileFailure = requested.add_here(word, mut said, io)
+    let added: !host::FileFailure = add_here(requests, mut said, io)
     if added.error != null {
         said.err->append(added.error.message(null))
         said.status = 1
@@ -85,7 +125,7 @@ pub fn add_package(word: String, io: std::Io) Said {
     return said
 }
 
-fn (request: AddRequest).add_here(word: String, said: mut Said, io: std::Io) !host::FileFailure {
+fn add_here(requests: []AddRequest, said: mut Said, io: std::Io) !host::FileFailure {
     let cwd: String = try output_realpath(".", host::Doing.ReadPackage{ path: "." }, io)
     let root: ?String = try nearest_manifest_dir(cwd, io)
     if root == null {
@@ -104,18 +144,22 @@ fn (request: AddRequest).add_here(word: String, said: mut Said, io: std::Io) !ho
     }
     let dir: host::WrittenDir = own opened
     hold try dir.open_lock(reading, io) {
-        var pins = package::Pins.new()
-        let result: !host::FileFailure = request.add_locked(
-            word,
-            cwd,
-            root,
+        let manifest: ?package::Manifest = try manifest_to_edit(root, mut said, io)
+        if manifest == null {
+            return
+        }
+        if cwd != root {
+            said.err->append("package ${manifest.name} at ${root}\n")
+        }
+        var context = AddContext{ manifest: own manifest, cwd: own cwd, pins: package::Pins.new() }
+        let result: !host::FileFailure = context->add_locked(
+            requests,
             manifest_path,
             dir,
-            mut pins,
             mut said,
             io,
         )
-        (own pins).finish(io)
+        (own context.pins).finish(io)
         if result.error != null {
             return result.error
         }
@@ -137,16 +181,11 @@ pub fn nearest_manifest_dir(cwd: String, io: std::Io) ?String!host::FileFailure 
     return null
 }
 
-fn (request: AddRequest).add_locked(
-    word: String,
-    cwd: String,
+fn manifest_to_edit(
     root: String,
-    manifest_path: String,
-    dir: host::WrittenDir,
-    pins: mut package::Pins,
     said: mut Said,
     io: std::Io,
-) !host::FileFailure {
+) ?package::Manifest!host::FileFailure {
     var diags = diag::DiagnosticList.capturing_lines()
     let loaded: ?package::Manifest!std::IoError = package::read_manifest(root, mut diags, io)
     if loaded.error != null {
@@ -154,259 +193,789 @@ fn (request: AddRequest).add_locked(
     }
     if diags.items.len() != 0 {
         said->add_diagnostics(mut diags)
-        return
+        return null
     }
     if loaded == null {
         said->refuse("no `kova.toml` in `${root}`; run `kova init` to make a package")
-        return
     }
-    let manifest: package::Manifest = loaded
-    if cwd != root {
-        said.err->append("package ${manifest.name} at ${root}\n")
-    }
-    let asked: ?package::Require = request.existing(manifest.requires)
-    if request.kind == AddKind.Name && asked == null {
-        said->refuse(
-            "`${request.text}` is not in `[deps]`; add it by its Git URL or directory path",
-        )
-        return
-    }
-    if asked != null && request.version == null {
-        try inspect_dependency(manifest, asked, mut pins, mut diags, mut said, io)
-        return
-    }
-    let fetched: ?package::Fetched = try request.fetch_for_add(
-        word,
-        cwd,
-        manifest,
-        asked,
-        mut pins,
-        mut diags,
-        mut said,
-        io,
-    )
-    if diags.items.len() != 0 {
-        said->add_diagnostics(mut diags)
-        return
-    }
-    if fetched == null {
-        said.status = 1
-        return
-    }
-    let node: package::Node = fetched.node
-    if node.name == manifest.name {
-        said->refuse(
-            "`${manifest.name}` is this package's own name; its modules import each other by path",
-        )
-        return
-    }
-    let origin: package::NodeOrigin = node.origin
-    match origin {
-        package::NodeOrigin.Git => {
-            if !try add_library(node.dir, fetched.manifest, node.label, false, mut said, io) {
+    return loaded
+}
+
+fn (context: mut AddContext)->add_locked(
+    requests: []AddRequest,
+    manifest_path: String,
+    dir: host::WrittenDir,
+    said: mut Said,
+    io: std::Io,
+) !host::FileFailure {
+    var adds = List<Addition>.new()
+    for request in requests {
+        let listed: ?usize = request.line_in(context.manifest.requires)
+        if request.kind == AddKind.Name && listed == null {
+            said->refuse(
+                "`${request.text}` is not in `[deps]`; add it by its Git URL or directory path",
+            )
+            return
+        }
+        for earlier in adds {
+            let same_text: bool = (
+                earlier.request.kind == request.kind && earlier.request.text == request.text
+            )
+            if same_text || (listed != null && earlier.listed == listed) {
+                said->refuse_twice(earlier.request, request)
                 return
             }
         }
-        package::NodeOrigin.Path => {}
+        let open: bool = request.kind == AddKind.Git && listed == null && request.version == null
+        adds->push(Addition{ request: request.clone(), open: open, listed: listed, .. })
     }
-    let old: ?package::Require = dependency_named(manifest.requires, node.name)
-    let unchanged: bool = same_dependency(node, old, mut said)
-    if said.status != 0 {
+    let proposed: ?Proposal = try context->propose(mut adds, mut said, io)
+    if proposed == null {
+        if said.status == 1 {
+            said->explain_refusal(adds, context.manifest, false, [], io)
+        }
         return
     }
-    let proposed: String
-    if unchanged {
-        proposed = manifest.src.text.clone()
-    } else {
-        proposed = add_manifest_edit(manifest, old, node)
-    }
-    let next: ?package::Manifest = package::parse(
-        root,
-        diag::Source.init(manifest.src.name.clone(), proposed.clone()),
-        mut diags,
-        io,
-    )
-    if next == null || diags.items.len() != 0 {
-        said->add_diagnostics(mut diags)
-        return
-    }
-    let graph: package::Resolved!std::IoError = (own next).resolve_for_add(mut pins, mut diags, io)
-    if graph.error != null {
-        return add_io(graph.error)
-    }
+    let graph: package::Resolved = proposed.graph
     if graph.failed {
-        said->add_diagnostics(mut diags)
+        said->explain_refusal(adds, context.manifest, true, graph.asks, io)
         return
     }
     for dep in graph.found {
         let local: bool = dep.package.local != null
-        let selected_other: bool = dep.manifest.name == node.name && dep.dir != node.dir
+        var selected_other = false
+        for add in adds {
+            if add.fetched != null {
+                let node: package::Node = add.fetched.node
+                selected_other = (
+                    selected_other || (dep.manifest.name == node.name && dep.dir != node.dir)
+                )
+            }
+        }
         if (
             (local || selected_other)
             && !try add_library(dep.dir, dep.manifest, dep.label, local, mut said, io)
         ) {
+            said->explain_refusal(adds, context.manifest, true, graph.asks, io)
             return
         }
     }
+    let original: String = context.manifest.src.text
+    let root: String = context.manifest.dir
     if (
-        !unchanged
-        && !try write_add_manifest(dir, root, manifest_path, manifest.src.text, proposed, io)
+        proposed.text != original
+        && !try write_add_manifest(dir, root, manifest_path, original, proposed.text, io)
     ) {
         said->refuse("`kova.toml` changed while resolving dependencies; run `kova add` again")
         return
     }
     said.err->append(package::override_notes(graph.found))
-    match origin {
-        package::NodeOrigin.Path => said.out->append("${node.name}: ${origin.path}\n")
-        package::NodeOrigin.Git => said.out->append("${node.name}@${node.version}\n")
+    for add in adds {
+        said.out->append(add.outcome(context.manifest, graph))
+    }
+    said.err->append(newer_majors(adds, context.manifest, graph.asks, true))
+    said.err->append(zero_moves(adds, context.manifest, graph.asks, io))
+}
+
+fn (said: mut Said)->refuse_twice(a: AddRequest, b: AddRequest) {
+    said->refuse("`${a.word}` and `${b.word}` are the same package; give each package once")
+    said.status = 2
+}
+
+// After a refusal: that nothing was written, where the graph was `proposed` and
+// an error may show its lines; the versions `kova add` chose itself, which the
+// command line doesn't show; and the newer major versions.
+fn (said: mut Said)->explain_refusal(
+    adds: []Addition,
+    manifest: package::Manifest,
+    proposed: bool,
+    asks: []package::Wanted,
+    io: std::Io,
+) {
+    var tried = ""
+    for add in adds {
+        let picked: ?String = add.picked
+        if picked == null {
+            continue
+        }
+        if tried.len() > 0 {
+            tried->append(", ")
+        }
+        tried->append("${add.shown(manifest, asks)} ${picked}")
+    }
+    if tried.len() > 0 {
+        said.err->append("note: `kova.toml` is unchanged; `kova add` tried ${tried}\n")
+    } else if proposed {
+        said.err->append("note: `kova.toml` is unchanged\n")
+    }
+    if asks.len() > 0 {
+        said.err->append(newer_majors(adds, manifest, asks, false))
+    } else {
+        // The proposed graph isn't known: who holds a package back is read from
+        // the manifest as it is.
+        said.err->append(newer_majors(adds, manifest, cached_asks(manifest, io), false))
     }
 }
 
-fn (request: AddRequest).existing(requires: []package::Require) ?package::Require in requires {
-    for i in 0..<requires.len() {
-        let r: package::Require = requires[i]
+// The requests of the graph before the edit, without fetching; none where the
+// cache lacks a part of it.
+fn cached_asks(manifest: package::Manifest, io: std::Io) List<package::Wanted> {
+    let graph: package::Resolved!std::IoError = (
+        manifest
+        .clone()
+        .resolve_cached(package::Scope.Graph, io)
+    )
+    if graph.error != null {
+        return List<package::Wanted>.new()
+    }
+    return graph.asks.clone()
+}
+
+// The place in `requires` of the line the argument names, by name or by URL.
+fn (request: AddRequest).line_in(requires: []package::Require) ?usize {
+    for i, r in requires {
         if (
             (request.kind == AddKind.Name && r.name == request.text)
             || (request.kind == AddKind.Git && !r.is_path() && r.url() == request.text)
         ) {
-            return requires[i]
+            return i
         }
     }
     return null
 }
 
-fn dependency_named(requires: []package::Require, name: String) ?package::Require in requires {
-    for i in 0..<requires.len() {
-        if requires[i].name == name {
-            return requires[i]
-        }
-    }
-    return null
-}
-
-fn (request: AddRequest).fetch_for_add(
-    word: String,
-    cwd: String,
-    manifest: package::Manifest,
-    asked: ?package::Require,
-    pins: mut package::Pins,
-    diags: mut diag::DiagnosticList,
+// Applies every argument to the manifest and resolves the result. Null when
+// one is refused before there is a graph; a refused graph is `failed`, reported.
+fn (context: mut AddContext)->propose(
+    adds: mut List<Addition>,
     said: mut Said,
     io: std::Io,
-) ?package::Fetched!host::FileFailure {
-    let src: diag::Source = diag::Source.init("kova add", word.clone())
-    if request.kind == AddKind.Path {
-        let path_request = package::Require{
-            name: "",
-            origin: package::Origin.Path{ path: request.text.clone() },
-            at: 0,
-            table_start: 0,
-            table_end: 0,
+) ?Proposal!host::FileFailure {
+    // Every repository first, so a refusal of one argument can still name the
+    // newer major versions of the others.
+    for add in mut adds {
+        if !(add.open || (add.request.version == null && add.git_line(context.manifest) != null)) {
+            continue
         }
-        let found: ?package::Fetched!std::IoError = package::for_path_add(
-            cwd,
-            manifest,
-            own path_request,
-            own src,
+        if !try add->list_releases(context.manifest, mut said, io) {
+            return null
+        }
+    }
+    for i in 0..<adds.len() {
+        if !adds[i].open && !try context->settle(mut adds, i, mut said, io) {
+            return null
+        }
+    }
+    // The first pass leaves the open arguments out, to see which major version
+    // of each the graph uses; a package that only another open argument brings
+    // in shows in the second.
+    for {
+        var diags = diag::DiagnosticList.capturing_lines()
+        let text: String = proposed_text(context.manifest, adds)
+        let next: ?package::Manifest = package::parse(
+            context.manifest.dir,
+            diag::Source.init(context.manifest.src.name.clone(), text.clone()),
             mut diags,
             io,
         )
-        if found.error != null {
-            return add_io(found.error)
+        if next == null || diags.items.len() != 0 {
+            said->add_diagnostics(mut diags)
+            return null
         }
-        if found != null {
-            match found.node.origin {
-                package::NodeOrigin.Path => {
-                    if !valid_add_text(found.node.origin.path) {
-                        said->refuse(
-                            "give a directory whose relative path has no quotes, backslashes or control characters",
-                        )
-                        return null
-                    }
+        let resolved: package::Resolved!std::IoError = (own next).resolve_for_add(
+            changes_of(context.manifest, adds),
+            mut context.pins,
+            mut diags,
+            io,
+        )
+        if resolved.error != null {
+            return add_io(resolved.error)
+        }
+        let graph: package::Resolved = own resolved
+        var moved = false
+        if !graph.failed || graph.asks.len() > 0 {
+            for i in 0..<adds.len() {
+                if !adds[i].open || adds[i].held {
+                    continue
                 }
-                _ => panic("a path request resolved to Git")
+                let used: ?String = version_used(graph.asks, adds[i].request.text)
+                let picked: ?String = adds[i].picked
+                if picked != null && (used == null || package::same_line(used, picked)) {
+                    continue
+                }
+                if !try context->pick(mut adds, i, used, graph.asks, mut said, io) {
+                    return null
+                }
+                moved = true
             }
         }
-        return found
+        if moved {
+            continue
+        }
+        if graph.failed {
+            said->add_diagnostics(mut diags)
+        }
+        return Proposal{ text: own text, graph: own graph }
     }
-    if asked != null && asked.is_path() {
-        said->refuse(
-            "`${asked.name}` is a path dependency and has no requested version; give its Git URL to use a versioned dependency",
+}
+
+// The version the graph uses of the package at `url`, asked for by a package
+// other than the one being built; the highest, where a refused graph has two.
+fn version_used(asks: []package::Wanted, url: String) ?String {
+    var used: ?String = null
+    for a in asks {
+        if !a.root && a.url == url && (used == null || package::newer(a.selected, used)) {
+            used = a.selected.clone()
+        }
+    }
+    return used
+}
+
+// The arguments, each with the version it takes, for the command that a refusal
+// names.
+fn changes_of(manifest: package::Manifest, adds: []Addition) List<package::Change> {
+    var out = List<package::Change>.new()
+    for add in adds {
+        let version: ?String
+        if add.request.version == null {
+            version = add.picked.clone()
+        } else {
+            version = add.request.version.clone()
+        }
+        out->push(
+            package::Change{
+                name: add.name(manifest),
+                target: add.request.text.clone(),
+                version: own version,
+                listed: add.git_line(manifest) != null,
+            },
         )
+    }
+    return out
+}
+
+// Reads what a path, a version or a listed dependency asks for. False when it
+// is refused, reported.
+fn (context: mut AddContext)->settle(
+    adds: mut List<Addition>,
+    i: usize,
+    said: mut Said,
+    io: std::Io,
+) bool!host::FileFailure {
+    let request: AddRequest = adds[i].request.clone()
+    if request.kind == AddKind.Path {
+        return try context.read_path(mut adds, i, mut said, io)
+    }
+    let at: ?usize = adds[i].listed
+    let version: ?String = request.version
+    if at == null {
+        return try context->fetch(mut adds, i, version ?? "", mut said, io)
+    }
+    let line: package::Require = context.manifest.requires[at].clone()
+    if line.is_path() {
+        if version != null {
+            said->refuse(
+                "`${line.name}` is a path dependency and has no requested version; give its Git URL to use a versioned dependency",
+            )
+        }
+        return version == null
+    }
+    if version != null {
+        return try context->fetch(mut adds, i, version, mut said, io)
+    }
+    let newest: ?String = package::newest_release(
+        adds[i].releases.clone() ?? List<String>.new(),
+        line.version(),
+    )
+    if newest != null && package::newer(newest, line.version()) {
+        adds[i].picked = newest.clone()
+        return try context->fetch(mut adds, i, newest, mut said, io)
+    }
+    // Nothing to change, but for a missing hash. A wrong one is an error: only
+    // a version on the command line accepts new files.
+    return line.pin() != null || try context->fetch(mut adds, i, line.version(), mut said, io)
+}
+
+// Takes the newest release of a new dependency: on the major version of
+// `used`, the version the graph uses, or of a listed local copy; else of any.
+fn (context: mut AddContext)->pick(
+    adds: mut List<Addition>,
+    i: usize,
+    used: ?String,
+    asks: []package::Wanted,
+    said: mut Said,
+    io: std::Io,
+) bool!host::FileFailure {
+    let url: String = adds[i].request.text.clone()
+    let releases: List<String> = adds[i].releases.clone() ?? List<String>.new()
+    let any: ?String = package::newest_release(releases, null)
+    if any == null {
+        said->refuse("`${url}` has no `vX.Y.Z` tag; use a package with a version tag")
+        return false
+    }
+    var beside: ?String = used.clone()
+    if beside == null {
+        if !try context->take(mut adds, i, any, mut said, io) {
+            return false
+        }
+        beside = adds[i].local_version(asks)
+        if beside == null || package::same_line(beside, any) {
+            return true
+        }
+    }
+    adds[i].held = true
+    let version: ?String = package::newest_release(releases, beside)
+    if version == null {
+        // A local copy goes with this line; a version others ask for doesn't.
+        let other: String
+        if used == null {
+            other = any
+        } else {
+            other = beside
+        }
+        said->refuse(
+            "`${url}` has no `vX.Y.Z` tag on the major version of ${beside}, which the build uses; give a version: `kova add ${url}@${other}`",
+        )
+        return false
+    }
+    return try context->take(mut adds, i, version, mut said, io)
+}
+
+fn (context: mut AddContext)->take(
+    adds: mut List<Addition>,
+    i: usize,
+    version: String,
+    said: mut Said,
+    io: std::Io,
+) bool!host::FileFailure {
+    adds[i].picked = version.clone()
+    return try context->fetch(mut adds, i, version, mut said, io)
+}
+
+// The version of the local copy that answers for the fetched package, if any.
+fn (add: Addition).local_version(asks: []package::Wanted) ?String {
+    if add.fetched == null {
         return null
     }
+    for a in asks {
+        if a.local && a.name == add.fetched.node.name {
+            return a.selected.clone()
+        }
+    }
+    return null
+}
+
+// Asks the argument's repository for its versions.
+fn (add: mut Addition)->list_releases(
+    manifest: package::Manifest,
+    said: mut Said,
+    io: std::Io,
+) bool!host::FileFailure {
+    let line: ?package::Require = add.git_line(manifest)
     let url: String
-    if asked != null {
-        url = asked.url()
+    let name: String
+    if line == null {
+        url = add.request.text.clone()
+        name = url.clone()
     } else {
-        url = request.text
+        url = line.url().clone()
+        name = line.name.clone()
     }
     if !valid_add_text(url) {
         said->refuse("give a Git URL without quotes, backslashes or control characters")
-        return null
+        return false
     }
-    let requested: ?String = request.version
-    let version: String
-    if requested != null {
-        version = requested.clone()
-    } else {
-        let newest: package::Latest!std::IoError = package::latest(url, io)
-        if newest.error != null {
-            return add_io(newest.error)
+    let releases: ?List<String>!std::IoError = package::releases(url, io)
+    if releases.error != null {
+        return add_io(releases.error)
+    }
+    if releases == null {
+        if url.starts_with("file://") {
+            said->refuse(
+                "could not check `${url}` for versions; for local development, use `kova add ../dir` with the package directory",
+            )
+        } else {
+            said->refuse(
+                "could not check `${url}` for versions; check the URL and connection, or give a version that is in the cache: `kova add ${name}@<version>`",
+            )
         }
-        match newest {
-            package::Latest.Version => version = newest.version.clone()
-            package::Latest.Untagged => {
-                said->refuse("`${url}` has no `vX.Y.Z` tag; use a package with a version tag")
-                return null
-            }
-            package::Latest.Offline => {
-                if url.starts_with("file://") {
-                    said->refuse(
-                        "could not list tags for `${url}`; for local development, use `kova add ../dir` with the package directory",
-                    )
-                } else {
-                    said->refuse(
-                        "could not list tags for `${url}`; check the Git URL and connection, or give an explicit version already in the cache",
-                    )
-                }
-                return null
+        return false
+    }
+    add.releases = own releases
+    return true
+}
+
+fn (context: AddContext).read_path(
+    adds: mut List<Addition>,
+    i: usize,
+    said: mut Said,
+    io: std::Io,
+) bool!host::FileFailure {
+    var diags = diag::DiagnosticList.capturing_lines()
+    let path_request = package::Require{
+        name: "",
+        origin: package::Origin.Path{ path: adds[i].request.text.clone() },
+        at: 0,
+        table_start: 0,
+        table_end: 0,
+    }
+    let found: ?package::Fetched!std::IoError = package::for_path_add(
+        context.cwd,
+        context.manifest,
+        own path_request,
+        diag::Source.init("kova add", adds[i].request.word.clone()),
+        mut diags,
+        io,
+    )
+    if found.error != null {
+        return add_io(found.error)
+    }
+    if found == null || diags.items.len() != 0 {
+        said->add_diagnostics(mut diags)
+        return false
+    }
+    match found.node.origin {
+        package::NodeOrigin.Path => {
+            if !valid_add_text(found.node.origin.path) {
+                said->refuse(
+                    "give a directory whose relative path has no quotes, backslashes or control characters",
+                )
+                return false
             }
         }
+        _ => panic("a path request resolved to Git")
     }
-    let name: String
-    if request.kind == AddKind.Name && asked != null {
-        name = asked.name.clone()
-    } else {
-        name = ""
-    }
-    let hash: ?String
-    if asked != null && asked.version() == version {
-        hash = asked.pin().clone()
-    } else {
-        hash = null
-    }
-    let where: diag::Source
+    return context.accept(mut adds, i, own found, mut said)
+}
+
+// Fetches `version` of the package an argument names.
+fn (context: mut AddContext)->fetch(
+    adds: mut List<Addition>,
+    i: usize,
+    version: String,
+    said: mut Said,
+    io: std::Io,
+) bool!host::FileFailure {
+    var diags = diag::DiagnosticList.capturing_lines()
+    let request: AddRequest = adds[i].request.clone()
+    let listed: ?usize = request.line_in(context.manifest.requires)
+    var url: String = request.text.clone()
+    var name = ""
+    var hash: ?String = null
     let at: u32
-    if asked == null {
-        where = own src
-        at = 0
+    var src: diag::Source = diag::Source.init("kova add", request.word.clone())
+    if listed != null {
+        let line: package::Require = context.manifest.requires[listed]
+        url = line.url().clone()
+        at = line.at
+        src = context.manifest.src.clone()
+        if request.kind == AddKind.Name {
+            name = line.name.clone()
+        }
+        if line.version() == version {
+            hash = line.pin().clone()
+        }
     } else {
-        where = manifest.src.clone()
-        at = asked.at
+        at = 0
+    }
+    if !valid_add_text(url) {
+        said->refuse("give a Git URL without quotes, backslashes or control characters")
+        return false
     }
     let r = package::Require{
         name: own name,
-        origin: package::Origin.Git{ url: url.clone(), version: own version, hash: own hash },
+        origin: package::Origin.Git{ url: own url, version: version.clone(), hash: own hash },
         at: at,
         table_start: 0,
         table_end: 0,
     }
-    let result: ?package::Fetched!std::IoError = (own r).for_add(own where, mut pins, mut diags, io)
-    if result.error != null {
-        return add_io(result.error)
+    let fetched: ?package::Fetched!std::IoError = (own r).for_add(
+        own src,
+        mut context.pins,
+        mut diags,
+        io,
+    )
+    if fetched.error != null {
+        return add_io(fetched.error)
     }
-    return result
+    if fetched == null || diags.items.len() != 0 {
+        said->add_diagnostics(mut diags)
+        return false
+    }
+    if (
+        !try add_library(
+            fetched.node.dir,
+            fetched.manifest,
+            fetched.node.label,
+            false,
+            mut said,
+            io,
+        )
+    ) {
+        return false
+    }
+    return context.accept(mut adds, i, own fetched, mut said)
+}
+
+// Takes `fetched` as the line of argument `i`, now that its name is known.
+fn (context: AddContext).accept(
+    adds: mut List<Addition>,
+    i: usize,
+    fetched: own package::Fetched,
+    said: mut Said,
+) bool {
+    let name: String = fetched.node.name.clone()
+    if name == context.manifest.name {
+        said->refuse("`${name}` is this package's own name; its modules import each other by path")
+        return false
+    }
+    for k, other in adds {
+        if k == i {
+            continue
+        }
+        if other.name(context.manifest) == name {
+            if k < i {
+                said->refuse_twice(other.request, adds[i].request)
+            } else {
+                said->refuse_twice(adds[i].request, other.request)
+            }
+            return false
+        }
+    }
+    for k, line in context.manifest.requires {
+        if line.name != name {
+            continue
+        }
+        adds[i].listed = k
+        match fetched.node.origin {
+            package::NodeOrigin.Path => {}
+            package::NodeOrigin.Git => {
+                let url: String = fetched.node.origin.url
+                if !line.is_path() && line.url() != url {
+                    let src: diag::Source = context.manifest.src
+                    said->refuse(
+                        "`${name}` is already fetched from `${line.url()}`, not `${url}`, and a build has one copy of each package. If it moved, change `git` at ${src.name}:${src.line_col(line.at).line} and remove its `hash`, then run `kova add ${name}@${fetched.node.version}`; a fork needs its own name",
+                    )
+                    return false
+                }
+            }
+        }
+    }
+    adds[i].fetched = own fetched
+    return true
+}
+
+// The package's name, once known; empty before.
+fn (add: Addition).name(manifest: package::Manifest) String {
+    if add.fetched != null {
+        return add.fetched.node.name.clone()
+    }
+    if add.listed != null {
+        return manifest.requires[add.listed].name.clone()
+    }
+    return ""
+}
+
+// The package's name, or the URL of one that couldn't be read.
+fn (add: Addition).shown(manifest: package::Manifest, asks: []package::Wanted) String {
+    let name: String = add.name(manifest)
+    if name.len() > 0 {
+        return name
+    }
+    for a in asks {
+        if a.url == add.request.text {
+            return a.name.clone()
+        }
+    }
+    return add.request.text.clone()
+}
+
+// The Git line the argument names, before the edit.
+fn (add: Addition).git_line(manifest: package::Manifest) ?package::Require in manifest {
+    if add.listed == null || manifest.requires[add.listed].is_path() {
+        return null
+    }
+    return manifest.requires[add.listed]
+}
+
+// What an argument did, as "json: 2.1.0 → 2.3.0".
+fn (add: Addition).outcome(manifest: package::Manifest, graph: package::Resolved) String {
+    let name: String = add.name(manifest)
+    let line: ?package::Require = add.git_line(manifest)
+    var version = ""
+    if line != null {
+        version = line.version().clone()
+    }
+    if add.fetched != null {
+        version = add.fetched.node.version.clone()
+        match add.fetched.node.origin {
+            package::NodeOrigin.Path => return "${name}: ${add.fetched.node.origin.path}\n"
+            package::NodeOrigin.Git => {}
+        }
+    } else if line == null {
+        for dep in graph.found {
+            if dep.manifest.name == name {
+                return "${name}: ${dep.package.local ?? ""}\n"
+            }
+        }
+    }
+    var out: String = ""
+    if line != null && line.version() != version {
+        out = "${name}: ${line.version()} → ${version}"
+    } else if line != null && add.request.version == null {
+        let top: ?String = package::newest_release(add.releases.clone() ?? List<String>.new(), null)
+        let major: String
+        if top != null && !package::same_line(top, version) {
+            major = "${version[..<(version.index_of(".") ?? 0)]}.x "
+        } else {
+            major = ""
+        }
+        out = "${name}: ${version} is the newest ${major}version"
+    } else {
+        out = "${name}@${version}"
+    }
+    for a in graph.asks {
+        if a.root && a.name == name && a.source.len() > 0 {
+            out->append("; the build uses ${a.selected}, asked for by ${a.source}")
+        }
+    }
+    out->append("\n")
+    return out
+}
+
+// A note for each argument whose repository has a newer major version than the
+// one taken: the command that takes it, or who keeps the build from it.
+fn newer_majors(
+    adds: []Addition,
+    manifest: package::Manifest,
+    asks: []package::Wanted,
+    written: bool,
+) String {
+    var out = ""
+    for add in adds {
+        if add.releases == null {
+            continue
+        }
+        let top: ?String = package::newest_release(add.releases, null)
+        let line: ?package::Require = add.git_line(manifest)
+        var taken: ?String = add.picked.clone()
+        if taken == null && line != null {
+            taken = line.version().clone()
+        }
+        if taken == null {
+            taken = version_used(asks, add.request.text)
+        }
+        if (
+            top == null
+            || taken == null
+            || package::same_line(top, taken)
+            || !package::newer(top, taken)
+        ) {
+            continue
+        }
+        let name: String = add.shown(manifest, asks)
+        out->append("note: ${name} ${top} is a new major version")
+        var holding = List<package::Wanted>.new()
+        for a in asks {
+            if !a.root && !a.local && a.name == name && !package::same_line(a.version, top) {
+                holding->push(a.clone())
+            }
+        }
+        if holding.len() > 0 {
+            out->append(", but ${who_asks(holding)}\n")
+            continue
+        }
+        let target: String
+        if written || line != null {
+            target = name
+        } else {
+            target = add.request.text
+        }
+        out->append(": kova add ${target}@${top}\n")
+    }
+    return out
+}
+
+// "left 1.0.0 asks for 1.5.0, low 1.0.0 for 1.4.0".
+fn who_asks(asks: []package::Wanted) String {
+    var out = ""
+    for i, a in asks {
+        if i == 0 {
+            out->append("${a.by} asks for ${a.version}")
+        } else {
+            out->append(", ${a.by} for ${a.version}")
+        }
+    }
+    return out
+}
+
+// A warning for each 0.x package that the edit moves away from what a package
+// in the build asks for, or from the version the build used.
+fn zero_moves(
+    adds: []Addition,
+    manifest: package::Manifest,
+    asks: []package::Wanted,
+    io: std::Io,
+) String {
+    let before: List<package::Wanted> = cached_asks(manifest, io)
+    var crossing = List<package::Wanted>.new()
+    for a in asks {
+        if package::crosses_zero(a.version, a.selected) {
+            crossing->push(a.clone())
+        }
+    }
+    crossing->keep_where(fn(a: package::Wanted) bool {
+        for b in before {
+            if (
+                b.by == a.by
+                && b.name == a.name
+                && b.version == a.version
+                && b.selected == a.selected
+            ) {
+                return false
+            }
+        }
+        return true
+    })
+    var out = ""
+    var told = List<String>.new()
+    for a in crossing {
+        if told.contains(a.name) {
+            continue
+        }
+        told->push(a.name.clone())
+        var same = List<package::Wanted>.new()
+        for b in crossing {
+            if b.name == a.name {
+                same->push(b.clone())
+            }
+        }
+        out->append(
+            "warning: ${a.name} ${a.selected} is used where ${who_asks(same)}; it may behave differently\n",
+        )
+    }
+    for add in adds {
+        let line: ?package::Require = add.git_line(manifest)
+        if line == null || add.fetched == null {
+            continue
+        }
+        let used: String = build_uses(before, line.name) ?? line.version().clone()
+        let now: String = build_uses(asks, line.name) ?? line.version().clone()
+        if package::crosses_zero(used, now) && !told.contains(line.name) {
+            out->append("warning: ${line.name} ${now} may behave differently from ${used}\n")
+        }
+    }
+    return out
+}
+
+// The version the build uses of the package `name`.
+fn build_uses(asks: []package::Wanted, name: String) ?String {
+    for a in asks {
+        if a.name == name {
+            return a.selected.clone()
+        }
+    }
+    return null
 }
 
 fn valid_add_text(text: String) bool {
@@ -425,50 +994,6 @@ fn (said: mut Said)->add_diagnostics(diags: mut diag::DiagnosticList) {
 
 fn add_io(error: std::IoError) host::FileFailure {
     return host::FileFailure{ doing: null, cause: host::Cause.of(error) }
-}
-
-fn inspect_dependency(
-    manifest: package::Manifest,
-    asked: package::Require,
-    pins: mut package::Pins,
-    diags: mut diag::DiagnosticList,
-    said: mut Said,
-    io: std::Io,
-) !host::FileFailure {
-    let graph: package::Resolved!std::IoError = manifest.clone().resolve(mut pins, mut diags, io)
-    if graph.error != null {
-        return add_io(graph.error)
-    }
-    if graph.failed {
-        said->add_diagnostics(mut diags)
-        return
-    }
-    said.err->append(package::override_notes(graph.found))
-    for dep in graph.found {
-        if dep.manifest.name != asked.name {
-            continue
-        }
-        let local: ?String = dep.package.local
-        if local != null {
-            said.out->append("${asked.name}: ${local}\n")
-            return
-        }
-        let newest: package::Latest!std::IoError = package::latest(asked.url(), io)
-        if newest.error != null {
-            return add_io(newest.error)
-        }
-        let version: String
-        match newest {
-            package::Latest.Version => version = newest.version.clone()
-            package::Latest.Untagged => version = "none"
-            package::Latest.Offline => version = "unknown: offline"
-        }
-        said.out->append(
-            "${asked.name}: requested ${asked.version()}, selected ${dep.manifest.version}, newest ${version}\n",
-        )
-        return
-    }
-    panic("resolved graph omitted a direct dependency")
 }
 
 fn add_library(
@@ -548,28 +1073,6 @@ fn add_library(
         }
     }
     return true
-}
-
-fn same_dependency(node: package::Node, old: ?package::Require, said: mut Said) bool {
-    if old == null {
-        return false
-    }
-    let origin: package::NodeOrigin = node.origin
-    match origin {
-        package::NodeOrigin.Path => return old.is_path() && old.path() == origin.path
-        package::NodeOrigin.Git => {
-            if old.is_path() {
-                return false
-            }
-            if old.url() != origin.url {
-                said->refuse(
-                    "`${node.name}` is already fetched from `${old.url()}`, not `${origin.url}`; a build has one copy of each package, so a fork needs its own name",
-                )
-                return false
-            }
-            return old.version() == node.version && (old.pin() ?? "") == origin.hash
-        }
-    }
 }
 
 fn write_add_manifest(
@@ -659,18 +1162,9 @@ fn manifest_unchanged(
     return now == original && dir.matches_path(path::dirname(actual))
 }
 
-fn add_manifest_edit(
-    manifest: package::Manifest,
-    old: ?package::Require,
-    node: package::Node,
-) String {
+// The manifest with every argument's line replaced or added; the rest is kept.
+fn proposed_text(manifest: package::Manifest, adds: []Addition) String {
     let text: String = manifest.src.text
-    let value: String = node.table()
-    if old != null {
-        return "${text[..<usize(old.table_start)]}${value}${text[usize(old.table_end)..]}"
-    }
-    let deps: ?usize = manifest.deps_end
-    let at: usize = deps ?? text.len()
     let first_line: usize = text.index_of("\n") ?? 0
     let nl: String
     if first_line > 0 && text[first_line - 1] == '\r' {
@@ -678,13 +1172,45 @@ fn add_manifest_edit(
     } else {
         nl = "\n"
     }
-    var out: String = text[..<at].clone()
-    if at > 0 && text[at - 1] != '\n' {
-        out->append(nl)
+    var added = ""
+    var replaced = List<usize>.new()
+    for i, add in adds {
+        if add.fetched == null {
+            continue
+        }
+        if add.listed != null {
+            replaced->push(i)
+        } else {
+            added->append("${add.fetched.node.name} = ${add.fetched.node.table()}${nl}")
+        }
     }
-    if deps == null {
-        out->append("${nl}[deps]${nl}")
+    let deps: ?usize = manifest.deps_end
+    let end: usize = deps ?? text.len()
+    replaced->sort_by(fn(a: usize, b: usize) bool {
+        return (adds[a].listed ?? 0) < (adds[b].listed ?? 0)
+    })
+    var out = ""
+    var from: usize = 0
+    for i in replaced {
+        let add: Addition = adds[i]
+        if add.fetched == null || add.listed == null {
+            continue
+        }
+        let old: package::Require = manifest.requires[add.listed]
+        out->append(text[from..<usize(old.table_start)])
+        out->append(add.fetched.node.table())
+        from = usize(old.table_end)
     }
-    out->append("${node.name} = ${value}${nl}${text[at..]}")
+    out->append(text[from..<end])
+    if added.len() > 0 {
+        if end > 0 && text[end - 1] != '\n' {
+            out->append(nl)
+        }
+        if deps == null {
+            out->append("${nl}[deps]${nl}")
+        }
+        out->append(added)
+    }
+    out->append(text[end..])
     return out
 }

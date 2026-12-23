@@ -1,7 +1,6 @@
 """Add dependencies from local repositories, and check the manifest and cache on disk."""
 from concurrent.futures import ThreadPoolExecutor
 import fcntl
-from functools import lru_cache
 from itertools import permutations
 import os
 from pathlib import Path
@@ -10,75 +9,12 @@ import shutil
 import subprocess
 import sys
 
-kova, work = map(Path, sys.argv[1:])
-repos = work / 'repos'
-repos.mkdir()
-base = 'https://git.example/'
+from packages import (base, body, dep, dep_line, env, fixed, git, invoke, kova, major, manifest, offline, project, reject,
+                      release, repos, work)
+
 lib_url = base + 'download-name'
 mid_url = 'git@git.example:middle'
-env = dict(os.environ, XDG_CACHE_HOME=str(work / 'cache'), GIT_ALLOW_PROTOCOL='file',
-           GIT_CONFIG_NOSYSTEM='1', GIT_CONFIG_GLOBAL='/dev/null', LC_ALL='C',
-           GIT_AUTHOR_NAME='Test', GIT_AUTHOR_EMAIL='test@example.com',
-           GIT_COMMITTER_NAME='Test', GIT_COMMITTER_EMAIL='test@example.com',
-           GIT_CONFIG_COUNT='2', GIT_CONFIG_KEY_0=f'url.{repos.as_uri()}/.insteadOf',
-           GIT_CONFIG_VALUE_0=base, GIT_CONFIG_KEY_1=f'url.{repos.as_uri()}/.insteadOf',
-           GIT_CONFIG_VALUE_1='git@git.example:')
-offline = dict(env, GIT_ALLOW_PROTOCOL='')
-
-
-def invoke(project, *args, code=0, offline_mode=False):
-    p = subprocess.run([kova, *args], cwd=project,
-                       env=dict(offline if offline_mode else env, GIT_DIR=str(work / 'unintended')),
-                       text=True, capture_output=True, timeout=30)
-    assert p.returncode == code, (args, p)
-    return p.stdout, p.stderr
-
-
-def git(repo, *args):
-    subprocess.run(['git', '-C', repo, *args], env=env, check=True, timeout=30, capture_output=True)
-
-
-def release(repo, name, version, code, *, extra='', cmd=False, tag=True):
-    if not repo.exists():
-        (repo / 'src').mkdir(parents=True)
-        git(repo, 'init', '--quiet')
-    (repo / 'kova.toml').write_text(f'name = "{name}"\nversion = "{version}"\n' + extra)
-    (repo / 'src/lib.kova').write_text(code)
-    if cmd:
-        (repo / 'cmd/example').mkdir(parents=True, exist_ok=True)
-        (repo / 'cmd/example/main.kova').write_text('fn main() {}\n')
-    git(repo, 'add', '.')
-    git(repo, 'commit', '--quiet', '-m', version)
-    if tag:
-        git(repo, 'tag', 'v' + version)
-
-
-def project(name, extra='', source='fn main() {}\n'):
-    folder = work / name
-    (folder / 'src').mkdir(parents=True)
-    (folder / 'src/app.kova').write_text(source)
-    (folder / 'kova.toml').write_bytes(f'name = "{name}"\nversion = "1.0.0"\n'.encode() + extra.encode())
-    return folder
-
-
-def manifest(folder):
-    return (folder / 'kova.toml').read_bytes()
-
-
-def dep_line(name, url, version):
-    exact = f'{name} = {{ git = "{url}", version = "{version}", hash = "b3:'.encode()
-    return re.escape(exact) + rb'[0-9a-f]{64}" \}'
-
-
-def reject(folder, arg, hint, *, code=1, offline_mode=False):
-    original = manifest(folder)
-    out, err = invoke(folder, 'add', arg, code=code, offline_mode=offline_mode)
-    assert not out and hint in err, (out, err)
-    assert manifest(folder) == original
-
-
 lib = repos / 'download-name'
-body = 'pub fn value() u8 {\n    return %d\n}\n'
 release(lib, 'tools_lib', '1.9.0', body % 9, cmd=True)
 release(lib, 'tools_lib', '1.10.0', body % 10, cmd=True)
 for tag in ('latest', 'v9.0.0-beta', 'v01.99.0', 'v20.0'):
@@ -88,9 +24,9 @@ git(lib, 'branch', 'v99.0.0')  # A branch is not a version.
 
 auto = project('auto')
 original = manifest(auto)
-assert 'add   <git-url|dep>[@version]' in invoke(auto, 'add', '--help')[0]
-assert 'kova add <git-url>' in invoke(auto, 'add', code=2)[1]
-assert 'one dependency' in invoke(auto, 'add', 'a', 'b', code=2)[1]
+usage = invoke(auto, 'add', '--help')[0]
+assert 'upgrade to the newest version' in usage and 'all of them, or none' in usage
+assert invoke(auto, 'add', code=2)[1].endswith(usage)
 assert invoke(auto / 'src', 'add', lib_url) == ('tools_lib@1.10.0\n', f'package auto at {auto}\n')
 assert re.fullmatch(re.escape(original + b'\n[deps]\n') + dep_line('tools_lib', lib_url, '1.10.0') + b'\n', manifest(auto))
 newest_line = manifest(auto).splitlines()[-1].decode()
@@ -233,7 +169,7 @@ after = b'\r\n# keep c section' + after
 assert invoke(comments, 'add', lib_url + '@1.9.0') == ('tools_lib@1.9.0\n', '')
 assert re.fullmatch(re.escape(before + b'\r\n') + dep_line('tools_lib', lib_url, '1.9.0') + b'\r\n' + re.escape(after), manifest(comments))
 cp.write_bytes(manifest(comments).replace(b'tools_lib = ', b'  tools_lib  =\t').replace(b' }\r\n', b' }  # keep pin\r\n'))
-assert invoke(comments, 'add', 'tools_lib@1.10.0') == ('tools_lib@1.10.0\n', '')
+assert invoke(comments, 'add', 'tools_lib@1.10.0') == ('tools_lib: 1.9.0 → 1.10.0\n', '')
 assert manifest(comments) == before + b'\r\n  tools_lib  =\t' + newest_line.split(' = ', 1)[1].encode() + b'  # keep pin\r\n' + after
 unchanged = cp.stat()
 assert invoke(comments, 'add', 'tools_lib@1.10.0', offline_mode=True) == ('tools_lib@1.10.0\n', '')
@@ -244,15 +180,12 @@ release(repos / 'middle', 'middle', '2.0.0', body % 0, extra='\n[deps]\n' + newe
 app = project('app', source='import tools_lib\n\nfn main() u8 {\n    return tools_lib::value()\n}\n')
 assert invoke(app, 'add', lib_url + '@1.9.0', offline_mode=True) == ('tools_lib@1.9.0\n', '')
 assert invoke(app, 'add', mid_url + '@2.0.0') == ('middle@2.0.0\n', '')
-original = manifest(app)
-for spelling in ('tools_lib', lib_url):
-    assert invoke(app, 'add', spelling) == ('tools_lib: requested 1.9.0, selected 1.10.0, newest 1.10.0\n', '')
-assert invoke(app, 'add', 'tools_lib', offline_mode=True) == ('tools_lib: requested 1.9.0, selected 1.10.0, newest unknown: offline\n', '')
-assert manifest(app) == original
+assert invoke(app, 'add', 'tools_lib@1.9.0', offline_mode=True) == (
+    'tools_lib@1.9.0; the build uses 1.10.0, asked for by middle 2.0.0\n', '')
 assert invoke(app, 'run', code=10, offline_mode=True) == ('', '')
 
 fresh = project('fresh')
-reject(fresh, lib_url, 'could not list tags', offline_mode=True)
+reject(fresh, lib_url, f'could not check `{lib_url}` for versions', offline_mode=True)
 reject(fresh, lib_url + '@99.0.0', 'refs/tags/v99.0.0')  # Only a branch has this name.
 reject(fresh, lib_url + '@8.0.0', 'at the tag `v8.0.0`', offline_mode=True)
 release(repos / 'program', 'program', '1.0.0', 'fn main() {}\n')
@@ -260,7 +193,8 @@ reject(fresh, base + 'program', 'program@1.0.0/src/lib.kova:1` declares `main`')
 assert invoke(fresh, 'add', mid_url) == ('middle@2.0.0\n', '')
 release(repos / 'fork', 'tools_lib', '1.9.0', body % 19)
 reject(fresh, base + 'fork@1.9.0', 'error[deps-source]')
-assert invoke(fresh, 'add', lib_url + '@1.9.0') == ('tools_lib@1.9.0\n', '')
+assert invoke(fresh, 'add', lib_url + '@1.9.0') == (
+    'tools_lib@1.9.0; the build uses 1.10.0, asked for by middle 2.0.0\n', '')
 reject(fresh, base + 'fork@1.9.0', 'already fetched from')
 
 repair = project('repair', f'\n[deps]\nmiddle = {{ git = "{mid_url}", version = "2.0.0" }}\n'
@@ -379,16 +313,9 @@ assert edit_add.returncode == 1 and 'run `kova add` again' in edit_add.stderr, e
 assert edit_manifest.read_bytes() == original + comment
 
 # Two major versions of one package are refused, and the ways out that the error names work.
-json_url, left_url, low_url = base + 'json', base + 'left', base + 'low'
+json_url, low_url = base + 'json', base + 'low'
 release(repos / 'json', 'json', '1.5.0', body % 1)
 release(repos / 'json', 'json', '2.0.0', body % 2)
-
-
-@lru_cache
-def dep(name, version):
-    maker = project(f'line_{name}_{version.replace(".", "_")}')
-    invoke(maker, 'add', f'{base}{name}@{version}')
-    return manifest(maker).splitlines()[-1].decode()
 
 
 def on_json(name, version, json_version):
@@ -411,47 +338,32 @@ def refused(folder):
     return out
 
 
-def major(name, *lines):
-    return project(name, '\n[deps]\n' + ''.join(line + '\n' for line in lines))
-
-
-def fixed(folder, *args):
-    invoke(folder, 'add', *args)
-    invoke(folder, 'check', '--release')
-
-
-# Neither of two dependencies that share `json` can move alone: a refused add writes nothing,
-# and the edit it names moves both.
+# Neither of two dependencies that share `json` can move alone; the command the error names moves both.
 both = major('both', dep('json', '1.5.0'), dep('left', '1.0.0'))
-move = ('To make several together, set their versions in `kova.toml`, remove their `hash` values, '
-        'then run `kova add <dep>@<version>` for each')
-reject(both, 'json@2.0.0', move)
-reject(both, 'left@2.0.0', move)
-text = re.sub(r', hash = "[^"]*"', '', manifest(both).decode())
-(both / 'kova.toml').write_text(text.replace('1.5.0', '2.0.0').replace('version = "1.0.0" }', 'version = "2.0.0" }'))
-invoke(both, 'add', 'json@2.0.0')
-fixed(both, 'left@2.0.0')
+reject(both, 'json@2.0.0', 'one that asks for `json` 2.x: `kova add json@2.0.0 left@<version>`')
+reject(both, 'left@2.0.0', 'run `kova add left@2.0.0 json@2.0.0`')
+assert invoke(both, 'add', 'left@2.0.0', 'json@2.0.0') == ('left: 1.0.0 → 2.0.0\njson: 1.5.0 → 2.0.0\n', '')
+invoke(both, 'check', '--release')
 assert manifest(both).endswith(f'{dep("json", "2.0.0")}\n{dep("left", "2.0.0")}\n'.encode())
 
-# A new dependency waits for the one line in its way, which can move alone; so can one that a
-# check names, whose error doesn't speak of moving several.
+# A new dependency waits for the one line in its way. Every command the error names adds it too:
+# the refused one wrote nothing.
 wait = major('wait', dep('json', '1.5.0'))
-reject(wait, base + 'right@1.0.0', 'run `kova add json@2.0.0`')
-invoke(wait, 'add', 'json@2.0.0')
-fixed(wait, base + 'right@1.0.0')
-assert 'together' not in refused(major('checked', dep('json', '1.5.0'), dep('right', '1.0.0')))
+original = manifest(wait)
+err = reject(wait, base + 'right@1.0.0', f'run `kova add {base}right@1.0.0 json@2.0.0`')
+assert f'use the copy: `kova add {base}right@1.0.0 ../json`' in err and err.count('`kova add ') == 2, err
+assert err.endswith('note: `kova.toml` is unchanged\n'), err
+fixed(wait, base + 'right@1.0.0', 'json@2.0.0')
+assert 'at once' not in refused(major('checked', dep('json', '1.5.0'), dep('right', '1.0.0')))
 
-# Several requests hold `json` back, one from a package `kova.toml` doesn't list. No command is
-# enough alone, and the edit the error names moves them all.
+# Several requests hold `json` back, one from a package `kova.toml` doesn't list.
 several = major('several', dep('json', '2.0.0'), dep('left', '1.0.0'), dep('mid', '1.0.0'))
-new_line = f'low = {{ git = "{low_url}", version = "<version>" }}'
-assert f'first add a line for a package it doesn\'t list, as `{new_line}`' in refused(several)
-for word in ('left@1.1.0', low_url + '@1.1.0'):
-    reject(several, word, move)
-text = re.sub(r'(left = .*)"1\.0\.0", hash = "[^"]*"', r'\1"1.1.0"', manifest(several).decode())
-(several / 'kova.toml').write_text(text + new_line.replace('<version>', '1.1.0') + '\n')
-invoke(several, 'add', 'left@1.1.0')
-fixed(several, 'low@1.1.0')
+together = 'so give it every change at once, as `kova add '
+assert f'{together}left@<version> {low_url}@<version>`' in refused(several)
+reject(several, 'json@2.0.0', f'{together}json@2.0.0 left@<version> {low_url}@<version>`')
+reject(several, 'left@1.1.0', f': `kova add left@1.1.0 {low_url}@<version>`')
+reject(several, low_url + '@1.1.0', f': `kova add {low_url}@1.1.0 left@<version>`')
+fixed(several, 'left@1.1.0', low_url + '@1.1.0')
 
 # One command, for each fix that is one.
 for name, lines, command in (
@@ -544,3 +456,23 @@ assert f'write `git = "{base}new_json"` and `version = "2.0.0"` there, remove it
 text = re.sub(r'(json = .*), hash = "[^"]*"', r'\1', manifest(moved).decode())
 (moved / 'kova.toml').write_text(text.replace(json_url, base + 'new_json').replace('1.5.0', '2.0.0'))
 fixed(moved, 'json@2.0.0')
+
+# The same by one `kova add`, whose error gives that edit: a line's `git` is changed by hand.
+fork = major('fork', dep('json', '1.5.0'))
+reject(fork, base + 'new_json@2.0.0', 'remove its `hash`, then run `kova add json@2.0.0`')
+
+# The URL of a fork, where another package brings the original in: `kova.toml` has no line to edit.
+release(repos / 'json_fork', 'json', '1.9.0', body % 9)
+for name, asker in (('fork_same', 'left'), ('fork_other', 'right')):
+    folder = major(name, dep(asker, '1.0.0'))
+    err = reject(folder, base + 'json_fork', f'the URL that the rest of the build uses: `kova add {json_url}`')
+    assert 'at kova.toml' not in err.split('fix:')[1] and 'use the copy: `kova add ../json`' in err, err
+    fixed(folder, json_url)
+
+# A listed fork, and a new package that uses the original: that line is there to edit.
+forked = major('forked')
+invoke(forked, 'add', base + 'json_fork')
+err = reject(forked, base + 'left@1.0.0', f'there, remove its `hash`, then run `kova add {base}left@1.0.0 json@1.5.0`')
+assert 'depend on another version of `left`; or:' in err, err
+(forked / 'kova.toml').write_text(re.sub(r'json = .*', f'json = {{ git = "{json_url}", version = "1.5.0" }}', manifest(forked).decode()))
+fixed(forked, base + 'left@1.0.0', 'json@1.5.0')

@@ -119,12 +119,16 @@ From anywhere in the package that will use the library, give `kova add` its Git 
 ```text
 kova add https://example.com/json          # add the newest vX.Y.Z tag
 kova add https://example.com/json@2.1.0    # add a specific version
-kova add json@2.2.0                        # change the requested minimum
-kova add json                              # show requested, selected and newest versions
+kova add json                              # upgrade within the major version
+kova add json@3.0.0                        # ask for this version
+kova add json@3.0.0 left@2.0.0             # change several at once
 ```
 
-Running `kova add` again with a listed URL and no version only shows versions, just like giving the dependency's name. Offline, an explicit version works if its files are already cached; choosing the newest tag for a new dependency needs the repository.
-
+- With no version, a listed dependency moves to the newest version with the same major version, and `kova add` prints `json: 2.1.0 → 2.3.0`. It names a newer major version without taking it. A new dependency gets the newest version of all, or, when the build already uses the package, the newest on that major version.
+- Several arguments are applied together, and if one is refused `kova.toml` stays as it was. Use this when packages have to move at the same time: with `json` and a `left` that uses it both listed, `json` 3.0.0 is refused until `left` asks for it too.
+- The build may use a higher version than a line asks for, because another package asks for it: `json@1.3.0; the build uses 1.4.0, asked for by right 1.2.0`.
+- A 0.x version may break its callers in any 0.y release. `kova add` warns when its change gives a package another 0.y, or 1.x, than it asks for: `json 0.4.1 is used where right 1.2.0 asks for 0.3.2; it may behave differently`. Test what uses it.
+- Offline, give a version whose files are already cached; finding the newest one needs the repository.
 - Each `[deps]` line names the package as its own `kova.toml` does (`deps-name`). A Git dependency is fetched at the tag `v<version>`, whose `kova.toml` must give that version (`deps-version`).
 - A Git line without a hash is `deps-hash`: run `kova add <dep>@<version>` to fill it in. A later mismatch reports both hashes; check what changed at the tag before accepting the new hash.
 - The hash covers the files a build reads: `kova.toml`, `src/`, `c.h` and the `[c]` sources. Editing the repository's README or docs doesn't change it.
