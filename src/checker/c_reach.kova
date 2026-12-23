@@ -26,8 +26,6 @@ struct ForeignEdges {
     formatted: List<checked::Type> = List<checked::Type>.new(),
     unknown: bool = false,
     template: bool = false,
-    specialize: bool = false,
-    witness: bool = false,
 }
 
 fn add_c_reach_type(t: checked::Type, pending: mut List<ForeignNode>, formatted: bool) {
@@ -52,18 +50,6 @@ fn (e: mut ForeignEdges)->call(call: checked::Call) {
         e.unknown = true
     } else {
         e.calls->add(call.func)
-        if !e.template && call.type_args.count != 0 {
-            e.specialize = true
-        }
-    }
-}
-
-// An instance of an erroneous template reaches an unknown body. Keep its
-// declaration edge even when a concrete walk is still needed to rule out C.
-fn (e: mut ForeignEdges)->target(slot: u32, count: u32) {
-    e.calls->add(slot)
-    if count != 0 {
-        e.specialize = true
     }
 }
 
@@ -135,9 +121,8 @@ fn (g: ForeignReachGraph).proved(
     units: []tables::Unit,
 ) bool!tables::RowError {
     var none = diag::DiagnosticList{ .. }
-    var gaps = List<tables::CheckGap>.new()
-    try g.validate(mut templates, mut input, bodies, units, mut none, mut gaps, true)
-    return none.items.len() == 0 && gaps.len() == 0
+    try g.validate(mut templates, mut input, bodies, units, mut none)
+    return none.items.len() == 0
 }
 
 fn (g: mut ForeignReachGraph)->forget_kept() {
@@ -179,8 +164,6 @@ fn (g: ForeignReachGraph).validate(
     bodies: checked::Bodies,
     units: []tables::Unit,
     diags: mut diag::DiagnosticList,
-    gaps: mut List<tables::CheckGap>,
-    fail_fast: bool,
 ) !tables::RowError {
     var installed = Map<u32, ForeignReachBody>.new()
     for root in g.roots {
@@ -193,50 +176,25 @@ fn (g: ForeignReachGraph).validate(
         ) {
             continue
         }
-        let status: ForeignMarkReach = try g.reaches_c(
-            mut installed,
-            mut templates,
-            mut input,
-            bodies,
-            root.info,
-            u.src,
-            root.job.span.start,
-        )
-        match status {
-            ForeignMarkReach.Reaches => {}
-            ForeignMarkReach.DoesNotReach => {
-                let d: ast::Decl = u.file.decls[root.job.decl]
-                match d {
-                    ast::Decl.Func => root.report(u, d.value, mut diags)
-                    ast::Decl.Test => {
-                        let word: String = root.word
-                        let message = "test \"${d.value.name}\" has `#c(${word})`, but reaches no C call"
-                        for m in d.value.marks {
-                            if m.c_call(u.src) == root.mark {
-                                remove_c_mark(u.src, m.start, message, c_mark_fix(word), mut diags)
-                                break
-                            }
-                        }
+        if try g.reaches_c(mut installed, mut templates, mut input, bodies, root.info) {
+            continue
+        }
+        let d: ast::Decl = u.file.decls[root.job.decl]
+        match d {
+            ast::Decl.Func => root.report(u, d.value, mut diags)
+            ast::Decl.Test => {
+                let word: String = root.word
+                let message = "test \"${d.value.name}\" has `#c(${word})`, but reaches no C call"
+                for m in d.value.marks {
+                    if m.c_call(u.src) == root.mark {
+                        remove_c_mark(u.src, m.start, message, c_mark_fix(word), mut diags)
+                        break
                     }
-                    _ => panic("a C mark outside a body declaration")
                 }
             }
-            ForeignMarkReach.Gap => {
-                gaps->push(status.gap.clone())
-                if fail_fast {
-                    return
-                }
-            }
+            _ => panic("a C mark outside a body declaration")
         }
     }
-}
-
-enum ForeignMarkReach {
-    Reaches,
-    DoesNotReach,
-    Gap {
-        gap: tables::CheckGap,
-    },
 }
 
 // Walk before a check-only job reuses the store. Open declarations need
@@ -304,45 +262,37 @@ fn installed_mark_body(
     return mark_body_edges(module.bodies, f)
 }
 
+// Whether `root` reaches a C call, or may: a mark is wrong only where every body behind it is known. A
+// generic function counts as its declaration does, which holds for each instance.
 fn (g: ForeignReachGraph).reaches_c(
     installed: mut Map<u32, ForeignReachBody>,
     templates: mut StdTemplates,
     input: mut BodyInput,
     bodies: checked::Bodies,
     root: ForeignReachBody,
-    src: diag::Source,
-    start: u32,
-) ForeignMarkReach!tables::RowError {
+) bool!tables::RowError {
     var pending = List<ForeignNode>.new()
     var seen = Set<ForeignNode>.new()
-    var gap: ?tables::CheckGap = null
     var body: ?ForeignReachBody = root.clone()
     var at: usize = 0
     for {
         if body != null {
             let id: ?checked::BodyId = body.body
             if body.direct || (id != null && has_c_call(bodies, id)) || body.erred {
-                return ForeignMarkReach.Reaches
+                return true
             }
             let edges: ?ForeignEdges = body.edges
-            if edges == null {
-                gap = unhandled("generics:declaredBody", src, start)
-            } else {
-                if edges.unknown {
-                    return ForeignMarkReach.Reaches
-                }
-                if !edges.template && (edges.specialize || edges.witness) {
-                    gap = unhandled("generics:declaredBody", src, start)
-                }
-                for slot in edges.calls.items() {
-                    pending->push(ForeignNode.Function{ slot: slot })
-                }
-                for word in edges.held.items() {
-                    add_c_reach_type(checked::Type.of_word(word), mut pending, false)
-                }
-                for t in edges.formatted {
-                    add_c_reach_type(t, mut pending, true)
-                }
+            if edges == null || edges.unknown {
+                return true
+            }
+            for slot in edges.calls.items() {
+                pending->push(ForeignNode.Function{ slot: slot })
+            }
+            for word in edges.held.items() {
+                add_c_reach_type(checked::Type.of_word(word), mut pending, false)
+            }
+            for t in edges.formatted {
+                add_c_reach_type(t, mut pending, true)
             }
             body = null
         }
@@ -376,8 +326,7 @@ fn (g: ForeignReachGraph).reaches_c(
                     body = g.functions.get(node.slot).clone()
                 }
                 if body == null {
-                    // A pending std body needs a visit before ruling out C.
-                    gap = unhandled("generics:Instantiated.Mono.visitBody", src, start)
+                    return true
                 }
                 continue
             }
@@ -397,18 +346,18 @@ fn (g: ForeignReachGraph).reaches_c(
         }
         let t: tables::TypeRow = input.types.row(i)
         if formatted && t.iface != null {
-            return ForeignMarkReach.Reaches
+            return true
         }
         if t.pointer || t.func != null || t.iface != null {
             continue
         }
         if t.open || t.param {
-            return ForeignMarkReach.Reaches
+            return true
         }
         let d: tables::TypeRow = input.types.row(t.decl(i))
         if formatted {
             if (d.std_ifaces & (1 << tables::FORMAT_TAG)) != 0 {
-                let slot: ?u32 = input.c_reach_attached(i, "format", src, start, mut gap)
+                let slot: ?u32 = try input.c_reach_attached(i, "format")
                 if slot != null {
                     pending->push(ForeignNode.Function{ slot: slot })
                     if input.types.format_is_literal(t.decl(i)) {
@@ -434,7 +383,7 @@ fn (g: ForeignReachGraph).reaches_c(
                 } else if k == 3 {
                     slot = input.c_reach_comparison(checked::Type.of_named(i), ast::Operator.Lt)
                 } else {
-                    slot = input.c_reach_attached(i, name, src, start, mut gap)
+                    slot = try input.c_reach_attached(i, name)
                 }
                 if slot != null {
                     pending->push(ForeignNode.Function{ slot: slot })
@@ -456,19 +405,10 @@ fn (g: ForeignReachGraph).reaches_c(
             }
         }
     }
-    if gap != null {
-        return ForeignMarkReach.Gap{ gap: own gap }
-    }
-    return ForeignMarkReach.DoesNotReach
+    return false
 }
 
-fn (input: BodyInput).c_reach_attached(
-    i: u32,
-    name: String,
-    src: diag::Source,
-    start: u32,
-    gap: mut ?tables::CheckGap,
-) ?u32 {
+fn (input: BodyInput).c_reach_attached(i: u32, name: String) ?u32!tables::RowError {
     let decl: u32 = input.types.row(i).decl(i)
     for callee in input.types.attached() {
         if callee.owner == decl && callee.short == name {
@@ -477,12 +417,7 @@ fn (input: BodyInput).c_reach_attached(
     }
     let prefix: ?tables::Prefix = input.types.installed()
     if prefix != null && input.types.row(decl).src.in_std() {
-        let s: ?u32!tables::RowError = prefix.attached_slot(decl, name)
-        if s.error != null {
-            gap.* = unhandled("tables:Table.findAttached", src, start)
-            return null
-        }
-        return s
+        return try prefix.attached_slot(decl, name)
     }
     return null
 }
