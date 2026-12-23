@@ -114,6 +114,8 @@ struct PartAsks {
     variants: cells::Asks,
     held: cells::Asks,
     thread: cells::Asks,
+    packages: cells::Asks,
+    origin: cells::Asks,
 }
 
 pub struct TypeStore {
@@ -136,7 +138,7 @@ pub struct TypeStore {
     // The module of each file of the package, by its number.
     homes: cells::Column<Home>,
     modules: Modules,
-    packages: package::Packages = package::Packages{ .. },
+    packages: cells::Part<package::Packages>,
     names: NameTables,
     // The functions the open file calls by their bare names.
     file_functions: FileFunctions,
@@ -180,7 +182,7 @@ pub struct TypeStore {
     // The source of the first row this store appends and keeps (an
     // aborted job's rows don't count): the compiler's own declarations
     // name it.
-    origin: ?SourceRef = null,
+    origin: cells::Part<?SourceRef>,
     // The source of the first row of `std`, for arrays and for function
     // types made before any package type.
     std_origin: ?SourceRef = null,
@@ -233,6 +235,7 @@ pub fn TypeStore.new(prefix: own ?Prefix) TypeStore {
         type_spellings: cells::Memo<RulesAliasSpelling>.new(cells::Question.Spelling),
         homes: cells::Column<Home>.new(cells::Question.Home),
         modules: Modules.of([], []),
+        packages: cells::Part<package::Packages>.of(package::Packages{ .. }),
         names: NameTables.new(),
         file_functions: FileFunctions.new(),
         operators: cells::Column<DeclaredOperator>.new(cells::Question.Operator),
@@ -249,10 +252,13 @@ pub fn TypeStore.new(prefix: own ?Prefix) TypeStore {
             variants: cells::Question.Variants.asked(),
             held: cells::Question.Holding.asked(),
             thread: cells::Question.Sharing.asked(),
+            packages: cells::Question.Packages.asked(),
+            origin: cells::Question.FirstSource.asked(),
         },
         records: cells::Memo<ForeignLayout>.new(cells::Question.Layout),
         fn_entries: cells::Grown<RulesFnEntry>.new(cells::Question.Entries, 0),
         endless_fns: cells::Numbered<bool>.new(cells::Question.Endless),
+        origin: cells::Part<?SourceRef>.of(null),
         endless: cells::Grown<RulesEndless>.new(cells::Question.EndlessSites, 0),
         ..
     }
@@ -527,8 +533,19 @@ fn (s: TypeStore).decoded(i: u32) usize {
     return usize(at)
 }
 
+// The parts of row `i`, to ask one of them: the row itself isn't noted.
 fn (s: TypeStore).parts(i: u32) RowParts in s {
-    return s.row(i).own_parts()
+    if i < s.frozen_len() {
+        return s.prefix_rows[s.decoded(i)].own_parts()
+    }
+    return s.rows.holder(i).own_parts()
+}
+
+// Notes row `i` as read.
+fn (s: TypeStore).ask_row(i: u32) {
+    if i >= s.frozen_len() {
+        s.rows.ask(i)
+    }
 }
 
 // The fields of type `i`, in declaration order.
@@ -554,6 +571,7 @@ pub fn (s: TypeStore).field_at(i: u32, at: u32) Field in s {
 pub fn (s: TypeStore).variants(i: u32) ?List<Variant> in s {
     let variants: ?cells::Members<Variant> = s.parts(i).variants
     if variants == null {
+        s.ask_row(i)
         return null
     }
     return variants.every(s.asks.variants, i)
@@ -563,6 +581,7 @@ pub fn (s: TypeStore).variants(i: u32) ?List<Variant> in s {
 pub fn (s: TypeStore).variant(i: u32, name: String) ?u32 {
     let variants: ?cells::Members<Variant> = s.parts(i).variants
     if variants == null {
+        s.ask_row(i)
         return null
     }
     return variants.place(s.asks.variants, i, name)
@@ -572,6 +591,7 @@ pub fn (s: TypeStore).variant(i: u32, name: String) ?u32 {
 pub fn (s: TypeStore).variant_at(i: u32, at: u32) ?Variant in s {
     let variants: ?cells::Members<Variant> = s.parts(i).variants
     if variants == null {
+        s.ask_row(i)
         return null
     }
     return variants.one(s.asks.variants, i, at)
@@ -648,8 +668,8 @@ pub fn (s: mut TypeStore)->append_type(row: own TypeRow, standard: bool) checked
     }
     let src: SourceRef = row.src
     s.rows->add(own row)
-    if s.origin == null {
-        s.origin = src
+    if s.first_source() == null {
+        s->set_first_source(src)
     }
     if s.std_origin == null && standard {
         s.std_origin = src
@@ -695,6 +715,12 @@ pub fn (s: mut TypeStore)->replay(r: TypeRow, i: u32) ?u32 {
 // the innermost job saw on entry.
 // Leaves the old row in place if the replacement depends on prefix damage.
 fn (s: mut TypeStore)->change(i: u32, row: own TypeRow) {
+    s.rows.unsealed(i)
+    s->amend(i, own row)
+}
+
+// As `change`, for an answer or a mark kept with the row, whoever made it.
+fn (s: mut TypeStore)->amend(i: u32, row: own TypeRow) {
     let frozen: u32 = s.frozen_len()
     if i < frozen || i >= s.next_type() {
         panic("an edit of a row the installed prefix owns, or of no row")
@@ -729,7 +755,7 @@ pub fn (s: TypeStore).is_written(i: u32) bool {
 pub fn (s: mut TypeStore)->mark_written(i: u32, src: SourceRef, at: u32) {
     var row: TypeRow = s.row(i).clone()
     row.seen = Seen{ src: src, at: at, written: true }
-    s->change(i, own row)
+    s->amend(i, own row)
 }
 
 // Rows the innermost job changed below its own, in the order it first changed them.
@@ -814,7 +840,7 @@ pub fn (s: mut TypeStore)->begin() JobMark {
             fn_entries: s.fn_entries.next(),
             endless: own endless,
             start: start,
-            origin: s.origin,
+            origin: s.first_source(),
             std_origin: s.std_origin,
             ..
         },
@@ -843,7 +869,7 @@ pub fn (s: mut TypeStore)->abort(mark: JobMark) {
         }
         s.callbacks = job.callbacks
         s.fn_entries->withdraw(job.fn_entries)
-        s.origin = job.origin
+        s->set_first_source(job.origin)
         s.std_origin = job.std_origin
     }
 }
@@ -1710,7 +1736,7 @@ fn (s: mut TypeStore)->pointer_decl() ?u32 {
         return hit
     }
     let g: u32 = s.next_type()
-    let origin: ?SourceRef = s.origin
+    let origin: ?SourceRef = s.first_source()
     if origin == null {
         if s.prefix_status().error != null {
             return null
@@ -1834,7 +1860,7 @@ pub fn (s: mut TypeStore)->array(n: u64, t: checked::Type) checked::Type {
 // Before the first package type, use the std origin only if no prefix read
 // failed. A damaged lookup must not be treated as a miss at this fallback.
 fn (s: TypeStore).function_origin() ?SourceRef {
-    let local: ?SourceRef = s.origin
+    let local: ?SourceRef = s.first_source()
     if local != null {
         return local
     }
