@@ -969,8 +969,8 @@ def places():
         yield trap(f'{what} in what a call gives', f'fn (t: mut Table)->go() {{\n    t->row(0).{to}.open = true\n}}\n', decl, ('it has another type', [('open: bool', 'open: u32')], 'type-mismatch'))
         # A function literal counts its own parameters and locals.
         write = f'fn(u: mut Table) {{ u->row(0).{to}.open = true }}'
-        for where, call in ('a function literal', f'each(mut t, {write})'), ('a literal in one', f'each(mut t, fn(w: mut Table) {{ each(mut w, {write}) }})'):
-            yield trap(f'{what} in what a call gives, in {where}', f'fn each(t: mut Table, f: fn(mut Table)) {{\n    f(mut t)\n}}\n\nfn (t: mut Table)->go() {{\n    let first: u32 = t.rows[0].n\n    let next: u32 = first + 1\n    {call}\n    t.rows[0].n = next\n}}\n', decl, ('it has another type', [('open: bool', 'open: u32')], 'type-mismatch'))
+        for where, call in ('a function literal', f'each(1, mut t, {write})'), ('a literal in one', f'each(1, mut t, fn(w: mut Table) {{ each(2, mut w, {write}) }})'):
+            yield trap(f'{what} in what a call gives, in {where}', f'fn each(_: u32, t: mut Table, f: fn(mut Table)) {{\n    f(mut t)\n}}\n\nfn (t: mut Table)->go() {{\n    let first: u32 = t.rows[0].n\n    let next: u32 = first + 1\n    {call}\n    t.rows[0].n = next\n}}\n', decl, ('it has another type', [('open: bool', 'open: u32')], 'type-mismatch'))
 
 
 def open_defaults():
