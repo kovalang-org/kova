@@ -1,0 +1,166 @@
+// A call that lends `mut T` gives a place, and that place fits where a `?T`, a
+// `T!E` or a `?T!E` is wanted: the wrapper borrows what the place holds, and
+// plain data is copied. An error goes in the same way.
+import std
+import std::testing
+
+enum Fail implements std::Error, std::Equality {
+    Bad,
+}
+
+enum Refused implements std::Error {
+    Why {
+        msg: String,
+    },
+}
+
+struct Shape implements std::Equality {
+    at: [4]u64,
+    name: String,
+}
+
+struct Two<T> {
+    a: T,
+    b: T,
+}
+
+struct Seen {
+    text: ?String,
+}
+
+fn slot<T>(x: mut T) mut T in x {
+    return x
+}
+
+fn read<T>(x: T) T in x {
+    return x
+}
+
+fn may<T>(x: mut T, fails: bool) mut T!Fail in x {
+    if fails {
+        return Fail.Bad
+    }
+    return x
+}
+
+fn is<T: std::Equality>(x: ?T, want: T) bool {
+    return x != null && x == want
+}
+
+// Overwrites the stack that a call before it used.
+fn stir(n: u64) u64 {
+    let xs = [64]u64.filled(n)
+    var sum: u64 = 0
+    for x in xs {
+        sum += x
+    }
+    return sum
+}
+
+fn (w: mut Two<T>)->picked(first: bool) ?T in w {
+    let t: ?T
+    if first {
+        t = w.b
+    } else {
+        t = slot(mut w.a)
+    }
+    return t
+}
+
+fn (w: mut Two<T>)->bound() ?T in w {
+    let t: ?T = slot(mut w.a)
+    return t
+}
+
+fn (w: mut Two<T>)->tried(fails: bool) ?T!Fail in w {
+    return try may(mut w.a, fails)
+}
+
+fn (w: mut Two<T>)->either(fails: bool) ?T!Fail in w {
+    if fails {
+        return Fail.Bad
+    }
+    return slot(mut w.a)
+}
+
+fn (w: mut Two<T>)->kept() T!Fail in w {
+    let t: T!Fail = slot(mut w.a)
+    return t
+}
+
+fn (w: Two<T>).seen() T!Fail in w {
+    let t: T!Fail = read(w.a)
+    return t
+}
+
+fn all_forms<T: std::Clone & std::Equality>(a: T, b: T) {
+    var w = Two<T>{ a: a.clone(), b: b.clone() }
+    let first: ?T = w->picked(true)
+    stir(1)
+    testing::expect(is(first, b))
+    let second: ?T = w->picked(false)
+    stir(2)
+    testing::expect(is(second, a))
+    let whole: ?T = w->bound()
+    stir(3)
+    testing::expect(is(whole, a))
+    testing::expect(is(slot(mut w.b), b))
+    let good: ?T!Fail = w->tried(false)
+    stir(4)
+    testing::expect(good.error == null && is(good, a))
+    testing::expect(w->tried(true).error == Fail.Bad)
+    let other: ?T!Fail = w->either(false)
+    stir(5)
+    testing::expect(other.error == null && is(other, a))
+    testing::expect(w->either(true).error == Fail.Bad)
+    let kept: T!Fail = w->kept()
+    stir(6)
+    testing::expect(kept.error == null && kept == a)
+    let seen: T!Fail = w.seen()
+    stir(7)
+    testing::expect(seen.error == null && seen == a)
+}
+
+test "text" {
+    all_forms("one", "two")
+}
+
+test "a list" {
+    all_forms(List<u32>.from([1, 2]), List<u32>.from([3]))
+}
+
+test "a struct that holds an array and a text" {
+    all_forms(
+        Shape{ at: [1, 2, 3, 4], name: "a".clone() },
+        Shape{ at: [5, 6, 7, 8], name: "b".clone() },
+    )
+}
+
+test "a field" {
+    var s: String = "one".clone()
+    let seen = Seen{ text: slot(mut s) }
+    testing::expect(is(seen.text, "one"))
+}
+
+test "an error" {
+    var e = Refused.Why{ msg: "closed".clone() }
+    let lent: String!Refused = slot(mut e)
+    stir(8)
+    match lent.error {
+        Refused.Why => testing::expect(lent.error.msg == "closed")
+    }
+    let seen: ?String!Refused = read(e)
+    stir(9)
+    match seen.error {
+        Refused.Why => testing::expect(seen.error.msg == "closed")
+    }
+}
+
+test "plain data is copied" {
+    var n: u64 = 3
+    let maybe: ?u64 = slot(mut n)
+    let whole: u64!Fail = slot(mut n)
+    n = 9
+    testing::expect(maybe == 3)
+    testing::expect(whole == 3)
+}
