@@ -526,6 +526,9 @@ pub struct Draft {
     all_digests: List<u8> = List<u8>.new(),
     // Of the definition at hand, by symbol its name's number.
     symbols: List<u32> = List<u32>.new(),
+    // The first name with a type of the program that has no row. Nothing would say when that type changes,
+    // so what is made for it isn't kept. An earlier build's has its rows from there.
+    pub rowless: ?String = null,
 }
 
 // `kind` is for the caller: whatever changes all code, as which linker it is for.
@@ -549,7 +552,9 @@ pub fn (d: mut Draft)->name(scope: []u8, spelling: []u8) u32 {
 
 // Adds a definition without code of its own: it is part of those that were added with its name.
 pub fn (d: mut Draft)->mention(name: u32, made: Made, types: []u32) {
-    d->put(name, made, types, 0, [])
+    var all: List<u32> = List<u32>.from(types)
+    named_types(d.names.spelling(name), d.type_rows, mut all)
+    d->put(name, made, all, 0, [])
     if d.digests {
         d.all_digests->append([32]u8.filled(0))
     }
@@ -599,8 +604,21 @@ pub fn (d: mut Draft)->add(
             links->push(id)
         }
     }
+    var kept: Made = made
+    var all: List<u32> = List<u32>.from(types)
+    let known: bool = (
+        made.source == Source.Pack
+        || named_types(d.names.spelling(own_name), d.type_rows, mut all)
+        || types.len() != 0
+    )
+    if !known && made.source == Source.Here {
+        kept.source = Source.Anew
+        if d.rowless == null {
+            d.rowless = String.over(d.names.spelling(own_name)).clone()
+        }
+    }
     let from: usize = d.item.len()
-    if made.source == Source.Here {
+    if kept.source == Source.Here {
         d.writer->definition(code, fragment, d.symbols, mut d.item)
     }
     if d.digests {
@@ -610,7 +628,7 @@ pub fn (d: mut Draft)->add(
             d.all_digests->append(try digest_of(code, fragment))
         }
     }
-    d->put(own_name, made, types, d.item.len() - from, links)
+    d->put(own_name, kept, all, d.item.len() - from, links)
     if d.item.len() >= ITEM {
         filler->add(d.first + CODE, d.item, io)
         d.item->clear()
@@ -619,8 +637,9 @@ pub fn (d: mut Draft)->add(
 
 // Adds the rows of the types that a name spells, each once. A type is `N`, its package (`A`, or `P` and the
 // package's name), its module and its name, each with its length before it. What only looks like one adds
-// a row too many at worst.
-fn named_types(name: []u8, rows: Map<String, u32>, out: mut List<u32>) {
+// a row too many at worst. Whether each has a row.
+fn named_types(name: []u8, rows: Map<String, u32>, out: mut List<u32>) bool {
+    var known = true
     for i, c in name {
         if c != 'N' || i + 1 == name.len() {
             continue
@@ -640,10 +659,13 @@ fn named_types(name: []u8, rows: Map<String, u32>, out: mut List<u32>) {
             continue
         }
         let row: ?u32 = rows.get(String.over(name[i..<at]))
-        if row != null && !out.contains(row) {
+        if row == null {
+            known = false
+        } else if !out.contains(row) {
             out->push(row)
         }
     }
+    return known
 }
 
 // Where a text ends that has its length and a colon before it, from `from`.
@@ -665,15 +687,11 @@ pub fn (d: Draft).has(name: u32) bool {
     return usize(name) < d.defined.len() && d.defined[usize(name)]
 }
 
-fn (d: mut Draft)->put(name: u32, made: Made, types: []u32, size: usize, links: []u32) {
+fn (d: mut Draft)->put(name: u32, made: Made, all: []u32, size: usize, links: []u32) {
     for d.defined.len() <= usize(name) {
         d.defined->push(false)
     }
     d.defined[usize(name)] = true
-    var all: List<u32> = List<u32>.from(types)
-    if made.source != Source.Pack {
-        named_types(d.names.spelling(name), d.type_rows, mut all)
-    }
     var flags: u64 = 0
     if made.asked {
         flags |= ASKED

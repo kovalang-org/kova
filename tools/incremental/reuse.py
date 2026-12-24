@@ -412,9 +412,9 @@ def index_faults(command, clean, reused, counts, edit, before=None):
 def judge(command, clean, reused, least, way='record', edit=None, before=None):
     """What is wrong with a reusing command, and what it did."""
     counts = counted(reused.report)
-    if way == 'index':
-        return unusable(clean) + differences(clean, reused) + index_faults(command, clean, reused, counts, edit, before), counts
     wrong = unusable(clean) + differences(clean, reused)
+    if way == 'index':
+        return wrong + re.findall(r'^reuse: (wrong: .*)', reused.report, re.M) + index_faults(command, clean, reused, counts, edit, before), counts
     if counts['restarts']:
         wrong.append('started over: ' + reused.report.strip())
     # Where no declaration changed a check asks no question. Under the report's switch it asks them all at the end.
