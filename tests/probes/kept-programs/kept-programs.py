@@ -10,9 +10,9 @@ import sys
 import time
 
 kova, work = str(Path(sys.argv[1]).absolute()), Path(sys.argv[2])
-base = {name: value for name, value in os.environ.items() if not name.startswith('KOVA_') and name != 'XDG_CACHE_HOME'}
-# The system's own driver: with a compiler cache before it on the PATH, no unchanged build of a program with C is reused.
-base |= {'PATH': '/usr/bin:/bin', 'CC': 'cc', 'LANG': 'C'}
+base = {name: value for name, value in os.environ.items() if not name.startswith('KOVA_') and name not in ('XDG_CACHE_HOME', 'CC')}
+# The system's own drivers: with a compiler cache before them on the PATH, no unchanged build of a program with C is reused.
+base |= {'PATH': '/usr/bin:/bin', 'LANG': 'C'}
 CACHE = work / 'cache'
 ON = {'XDG_CACHE_HOME': str(CACHE)}
 FILES = 40
@@ -202,9 +202,12 @@ def side_by_side(c):
 def rests_on(at):
     """A program that shows all that a build can rest on, each part with a test of what it is at first."""
     app, dep = package(at / 'app'), at / 'dep'
-    write(dep / 'kova.toml', 'name = "dep"\nversion = "0.1.0"\n')
-    write(dep / 'c.h', '#define WEIGHT 5\n')
-    write(dep / 'src/dep.kova', 'import c\n\npub fn weight() u32 {\n    return c::WEIGHT\n}\n\npub fn plain() u32 {\n    return 6\n}\n')
+    write(dep / 'kova.toml', 'name = "dep"\nversion = "0.1.0"\n\n[c]\nsources = ["vendor/heavy.c"]\n')
+    write(dep / 'c.h', '#define WEIGHT 5\nunsigned heavy(void);\n')
+    write(dep / 'vendor/heavy.c', '#include "../more/heavy.h"\nunsigned heavy(void) { return HEAVY + 1; }\n')
+    write(dep / 'more/heavy.h', '#define HEAVY 50\n')
+    write(dep / 'src/dep.kova', 'import c\n\npub fn weight() u32 {\n    return c::WEIGHT\n}\n\npub fn plain() u32 {\n    return 6\n}\n'
+          '\n#c(never_blocks)\npub fn heavy() u32 {\n    return c::heavy()\n}\n')
     for name in 'ab':
         write(at / name / 'outside.h', f'#define OUTSIDE {ord(name)}\n')
     write(app / 'kova.toml', 'name = "big"\nversion = "0.1.0"\n\n[deps]\ndep = { path = "../dep" }\n\n[c]\nsources = ["vendor/part.c"]\n')
@@ -212,7 +215,8 @@ def rests_on(at):
     write(app / 'vendor/part.h', '#define SHARED 3\nunsigned part(void);\nunsigned flagged(void);\n')
     write(app / 'vendor/part.c', '#include "part.h"\n#ifndef FLAG\n#define FLAG 1\n#endif\nunsigned part(void) { return 10 + SHARED; }\nunsigned flagged(void) { return FLAG; }\n')
     values = {'limit': ('c::LIMIT', 7), 'shared': ('c::SHARED', 3), 'outside': ('c::OUTSIDE', ord('a')), 'part': ('c::part()', 13),
-              'flagged': ('c::flagged()', 1), 'weight': ('dep::weight()', 5), 'plain': ('dep::plain()', 6)}
+              'flagged': ('c::flagged()', 1), 'weight': ('dep::weight()', 5), 'plain': ('dep::plain()', 6),
+              'heavy': ('dep::heavy()', 51)}
     write(app / 'src/shown/shown.kova', 'import c\nimport dep\n' + ''.join(f'\n{"#c(never_blocks)" + chr(10) if value.endswith("()") and value.startswith("c") else ""}pub fn {name}() u32 {{\n    return {value}\n}}\n' for name, (value, _) in values.items()))
     write(app / 'src/shown/shown.test.kova', 'import std::testing\n' + ''.join(
         f'\ntest "{name}" {{\n    testing::expect({name}() == {value})\n}}\n' for name, (_, value) in values.items()))
@@ -293,6 +297,8 @@ def changed_files():
         'a header outside the package': (at / 'a/outside.h', 'OUTSIDE 97', 'OUTSIDE 99'),
         "a dependency's file": (at / 'dep/src/dep.kova', 'return 6', 'return 9'),
         "a dependency's c.h": (at / 'dep/c.h', 'WEIGHT 5', 'WEIGHT 9'),
+        "a dependency's C source": (at / 'dep/vendor/heavy.c', '+ 1', '+ 2'),
+        'a header of that': (at / 'dep/more/heavy.h', '50', '60'),
         'the version in kova.toml': (app / 'kova.toml', '0.1.0', '0.2.0'),
         'a body': (app / 'src/part3/part3.kova', '* 4 + 0', '* 4 + 1'),
     }
@@ -327,6 +333,7 @@ def changed_program():
     state('and gone')
     for what, env in {'a flag of the C compiler': plain | {'CC': 'cc -DFLAG=2'}, 'where headers are': plain | {'CPATH': str(at / 'b')}}.items():
         state(what, env, new=True)
+    state('another C compiler', plain | {'CC': 'cc'})
     state('as at first')
     state('release', flags=('--release',))
     state('and dev again')

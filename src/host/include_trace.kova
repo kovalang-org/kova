@@ -74,8 +74,8 @@ pub fn run_observed(argv: []String, options: RunOptions, io: std::Io) ObservedRu
     return ObservedRun{ result: own result, trace: own trace }
 }
 
-// A seccomp filter survives detach. Use it only for the system GCC tree,
-// whose driver waits for its helpers. Wrappers may start long-lived servers.
+// A seccomp filter survives detach. Use it only for the system's own GCC and
+// Clang, whose drivers wait for their helpers. Wrappers may start long-lived servers.
 fn filter_driver(exe: String, argv: []String, env: []String, io: std::Io) bool {
     for word in argv {
         if word.starts_with("-fuse-ld=") || word.starts_with("@") || word.starts_with("-fplugin") {
@@ -97,10 +97,13 @@ fn filter_driver(exe: String, argv: []String, env: []String, io: std::Io) bool {
 // Both filtered tracing and replay require the same known driver tree.
 pub fn system_tools(exe: String, env: []String, io: std::Io) ?List<String> {
     // The driver can locate sibling tools relative to its invoked name.
-    if exe != "/usr/bin/cc" && exe != "/usr/bin/gcc" && exe != "/bin/cc" && exe != "/bin/gcc" {
-        return null
+    let compiler: SystemTool
+    match exe.trim_prefix("/usr") {
+        "/bin/cc", "/bin/gcc" => compiler = SystemTool.Gcc
+        "/bin/clang" => compiler = SystemTool.Clang
+        _ => return null
     }
-    // GCC searches PATH again after the launcher changes directory. Empty
+    // The driver searches PATH again after the launcher changes directory. Empty
     // entries can mean the current directory, unlike find_program's search.
     let search: ?String = tool_env_value(env, "PATH")
     if search == null {
@@ -114,6 +117,8 @@ pub fn system_tools(exe: String, env: []String, io: std::Io) ?List<String> {
     for entry in env {
         if (
             entry.starts_with("GCC_")
+            || entry.starts_with("CLANG_")
+            || entry.starts_with("CCC_")
             || entry.starts_with("LD_")
             || entry.starts_with("COLLECT_")
             || entry.starts_with("COMPILER_PATH=")
@@ -127,7 +132,7 @@ pub fn system_tools(exe: String, env: []String, io: std::Io) ?List<String> {
         assembler == null
         || linker == null
         || !executable(exe)
-        || !system_tool(exe, SystemTool.Compiler, io)
+        || !system_tool(exe, compiler, io)
         || !system_tool(assembler, SystemTool.Assembler, io)
         || !system_tool(linker, SystemTool.Linker, io)
     ) {
@@ -137,7 +142,8 @@ pub fn system_tools(exe: String, env: []String, io: std::Io) ?List<String> {
 }
 
 enum SystemTool {
-    Compiler,
+    Gcc,
+    Clang,
     Assembler,
     Linker,
 }
@@ -145,26 +151,38 @@ enum SystemTool {
 // Whether `real`, with its links resolved, is where a distribution keeps this
 // tool. Debian and Ubuntu name the binary for the machine it builds for, and
 // GCC for its major version too: /usr/bin/gcc leads to x86_64-linux-gnu-gcc-13.
+// /usr/bin/clang leads to clang-21 beside it, or there to /usr/lib/llvm-18/bin/clang.
 fn (tool: SystemTool).installed_as(real: String, arch: target::Arch) bool {
     let debian = "/usr/bin/${arch.triple()}-linux-gnu-"
     match tool {
-        SystemTool.Compiler => {
-            let versioned = "${debian}gcc-"
-            if !real.starts_with(versioned) || real.len() == versioned.len() {
-                return real == "/usr/bin/gcc"
-            }
-            for b in real[versioned.len()..].bytes() {
-                if !ascii::is_digit(b) {
-                    return false
-                }
-            }
-            return true
+        SystemTool.Gcc => return real == "/usr/bin/gcc" || versioned(real, "${debian}gcc-")
+        SystemTool.Clang => {
+            return (
+                versioned(real, "/usr/bin/clang-")
+                || (
+                    real.ends_with("/bin/clang")
+                    && versioned(real.trim_suffix("/bin/clang"), "/usr/lib/llvm-")
+                )
+            )
         }
         SystemTool.Assembler => return real == "/usr/bin/as" || real == "${debian}as"
         SystemTool.Linker => {
             return real == "/usr/bin/ld.bfd" || real == "/usr/bin/lld" || real == "${debian}ld.bfd"
         }
     }
+}
+
+// Whether `real` is this and a major version.
+fn versioned(real: String, before: String) bool {
+    if !real.starts_with(before) || real.len() == before.len() {
+        return false
+    }
+    for b in real[before.len()..].bytes() {
+        if !ascii::is_digit(b) {
+            return false
+        }
+    }
+    return true
 }
 
 // A system name can point at a wrapper or be a script itself. Helper
