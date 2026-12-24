@@ -876,6 +876,9 @@ def orders(lanes, kova, seed, n, only, work):
         for one in pool.map(ask, programs, [random.Random(rng.random()) for _ in programs]):
             totals.update(one)
     lanes.say(f'orders: {totals["edits"]} edits, each in two orders; {totals["again"]} bodies checked again')
+    if not totals['edits'] or not only and not totals['again']:
+        lanes.failed += 1
+        lanes.say('STALE orders: nothing was compared')
 
 
 # ── The modes ────────────────────────────────────────────────────────────────────────────────

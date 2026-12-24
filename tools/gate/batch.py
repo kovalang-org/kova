@@ -915,7 +915,7 @@ def plan(cfg):
             ('core-acceptance', 'executed shape probes in both tiers with lowered verification'),
             ('core-lox', 'native Lox interpreter against frozen outputs with heap checks and ASan'),
             ('facts', 'checked-body census of the corpus and the benchmark builds'),
-            ('facts-probes', 'ownership and native probes'),
+            ('facts-probes', 'ownership and native probes, and random programs by `check` and by `check` with the facts a build reads'),
             ('facts-matrix', 'facts census for every generated soundness verdict'),
             ('facts-value', 'fixed value generator seeds')):
         rows[lane] = triggered(lane, why)
@@ -2009,7 +2009,8 @@ def route_checks(g, kova, checks, runs, check_paths):
         lane = 'facts-probes'
         checks[lane] = partial(scripts, lane, [
             (mode, 'facts_check.py', [mode, kova, g.tmp / ('facts-' + mode)], 'test', 1)
-            for mode in ('probes', 'native')])
+            for mode in ('probes', 'native')] + [
+            ('random', 'soundness/ordinary.py', ['--kova', kova, '--out', g.artifacts / lane / 'ordinary', '--count', '3000'], 'cases', 2)])
 
 
 def soundness_checks(g, kova, checks, runs):

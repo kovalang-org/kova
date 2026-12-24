@@ -66,6 +66,8 @@ def verify(kova, work):
                         '--matrix', family, '--only', only], check=True)
         for row in sorted(directory.iterdir()):
             rows[row.name] = (family, row)
+        if all(of != family for of, _ in rows.values()):
+            raise ValueError(f'{family}: gen.py writes no row for {only}')
 
     clean = next(row for _, row in rows.values() if (row / 'expect').read_text().startswith('accept '))
     for name in ('clean-before', 'planted-error', 'clean-after'):

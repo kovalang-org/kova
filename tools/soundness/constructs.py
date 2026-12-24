@@ -36,6 +36,7 @@ PATTERNS = {
     'channel': r'\.receiver|\.sender',
     'hold': r'\bhold ',
     'anonymous function': r'fn\([^)\n]*\)[^\n{]*\{ return',
+    'view or error': r'= tried(?:_s)?\(',
     'iterator': r'\byield ',
     'type parameter': r'walk\w*<T',
     'late let through a writable name': None,

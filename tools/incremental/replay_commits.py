@@ -211,8 +211,8 @@ def main(argv=None):
                 if these:
                     summary(f'steps of {size}, by the {way}, {"with" if errors else "without"} errors', these)
     wrong = sum(c.wrong for c in checks)
-    print(f'replay: {wrong} wrong' if wrong else 'replay: every check was right')
-    return int(wrong != 0)
+    print(f'replay: {wrong} wrong' if wrong else 'replay: every check was right' if checks else 'replay: nothing was checked')
+    return int(wrong != 0 or not checks)
 
 
 if __name__ == '__main__':

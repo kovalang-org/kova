@@ -267,7 +267,7 @@ def main():
     print(f'{total} rows; {unsure} not checked (`cannot-check`); {known} that must be refused are accepted by the reference')
     for title, names in (('HOLE, must be refused', holes), ('STRICT, valid and accepted before', strict)):
         print(f'{title}: {len(names)}', *names[:40], sep='\n  ')
-    raise SystemExit(bool(holes or strict))
+    raise SystemExit(bool(holes or strict or unsure == total))  # one that decides no row proves nothing
 
 
 if __name__ == '__main__':

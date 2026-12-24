@@ -765,7 +765,7 @@ def temporaries(args):
         lines.append(head + '\n'.join(l for l in some[0][3].splitlines() if INTERNAL.search(l) or 'SUMMARY' in l or 'error[' in l)[:400])
     (out / 'temporaries.txt').write_text('\n'.join(text) + '\n')
     print('\n'.join(lines))
-    return any(k.isupper() or k.startswith(('INTERNAL', 'REFUSED')) or k in ('VALID, REFUSED',) for k in count)
+    return not built or any(k.isupper() or k.startswith(('INTERNAL', 'REFUSED')) or k in ('VALID, REFUSED',) for k in count)
 
 
 def main():

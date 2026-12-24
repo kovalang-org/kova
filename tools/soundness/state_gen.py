@@ -19,12 +19,13 @@ TYPES = {
     'hm': 'std::HandleMap<String>', 'hd': 'std::Handle<String>', 'he': 'std::HandleEntry<String>', 'st': 'Set<String>',
     'fv': 'fn(String) u64', 'gd': 'guard::Guard', 'ch': 'std::Channel<String>',
     'tr': 'Tree', 'pk': 'Pocket<String>', 'ou': 'List<?u64>', 'us': 'List<usize>', 'er': '?Fail', 'fa': 'Fail', 'sh': 'Shared',
+    'jv': '[]String!Miss', 'sv': 'String!Miss',  # views, or an error that owns nothing
     'nu': 'T', 'no': '?T', 'ns': 'List<T>', 'sp': 'Span<T>',  # T is a number
 }
 # What `--only` can ask for.
 CONSTRUCTS = ('view', 'mut-view', 'let', 'assign', 'call', 'container', 'swap', 'exit', 'if', 'match', 'for-let', 'for-cond', 'for-range',
               'for-each', 'endless', 'late-let', 'lock', 'taskgroup', 'closure', 'constant', 'number', 'iterator', 'method', 'generic',
-              'hold', 'handle-map', 'set', 'channel', 'fn-value', 'view-write', 'view-beside', 'view-paths')
+              'hold', 'handle-map', 'set', 'channel', 'fn-value', 'view-write', 'view-beside', 'view-paths', 'failing-view')
 EXTRA = ('hold', 'handle-map', 'set', 'channel', 'fn-value')
 NUMBERS = ('std::Integer', 'std::Integer', 'std::Integer & std::Signed', 'std::Number', 'std::Float')
 OWNERS = 'srdfegwqzylkcomh'
@@ -43,7 +44,8 @@ STEPS = {
     'q': [('', 's', 'some')], 'u': [('', 'n', 'some')], 'z': [('', 'r', 'some')], 'y': [('', 'e', 'some')],
     'p': [('', 'x', 'some')],
     'l': [('[#]', 's', '')], 'k': [('[#]', 'r', '')], 'c': [('[#]', 'e', '')], 'o': [('[#]', 'q', '')], 'h': [('[#]', 's', '')],
-    'v': [('', 's', 'ok'), ('.error', 'er', '')], 'er': [('', 'fa', 'some')], 'fa': [('.msg', 's', 'Worse')],
+    'v': [('', 's', 'ok'), ('.error', 'er', '')], 'jv': [('', 'j', 'ok')], 'sv': [('', 's', 'ok')],
+    'er': [('', 'fa', 'some')], 'fa': [('.msg', 's', 'Worse')],
     'tr': [('.name', 's', 'Node'), ('.at', 'u', 'Node'), ('.left', 'tr', 'Node'), ('.right', 'tr', 'Node')],
     'he': [('.value', 's', ''), ('.handle', 'hd', '')],
     'no': [('', 'nu', 'some')], 'ns': [('[#]', 'nu', '')], 'sp': [('.lo', 'nu', ''), ('.hi', 'nu', ''), ('.mid', 'no', ''), ('.n', 'n', '')],
@@ -293,6 +295,8 @@ class Env:
 
 
 class Gen:
+    pointers = False  # writes through a raw pointer too: only for a caller that imports `std::ptr` in the files (ordinary.py)
+
     def __init__(self, random, loose=8, only=(), lock_paths=True):
         self.lock_paths = lock_paths
         self.r = random
@@ -578,6 +582,8 @@ class Gen:
             return f'rd_s({text}.value)'
         if kind == 'j':
             return f'rd_l({text})'
+        if kind in ('jv', 'sv'):
+            return f'rd_p({text}.error)'
         return f'rd_{kind}({text})'
 
     def writer(self, kind, text):
@@ -685,7 +691,7 @@ class Gen:
                 proof = {('some', p)}
                 return (f'{p} == null', set(), proof) if self.chance(50) else (f'{p} != null', proof, set())
         elif k < 46:
-            p = self.place('v', env)
+            p = self.place(self.pick(['v', 'v', 'jv', 'sv']), env) or self.place('v', env)
             if p and (('ok', p) not in env.proofs or self.chance(10)):
                 proof = {('ok', p)}
                 failed = {('some', p + '.error')}
@@ -759,6 +765,8 @@ class Gen:
             return self.view_beside(env)
         if what == 'view-paths':
             return self.view_paths(env, depth)
+        if what == 'failing-view':
+            return self.failing_view(env)
         if what in EXTRA:
             return self.extra(env, depth, what)
         make = {'view': self.view, 'mut-view': self.writable_view, 'assign': self.assign, 'container': self.container, 'exit': self.leave}.get(what)
@@ -783,6 +791,10 @@ class Gen:
                 return made
             if self.kind in ('fn', 'iterator', 'generic') and self.chance(5 if self.kind == 'fn' else 12):
                 return self.pick([self.view_write, self.view_beside, lambda e: self.view_paths(e, depth)])(env)
+            if self.kind != 'generic' and self.chance(2):
+                return self.failing_view(env)
+            if self.pointers and self.chance(1):
+                return self.pointer_write(env)
             if self.cpu and depth < 4 and not env.group and self.chance(5 if env.lock else 12):
                 return self.group(env, depth)
         k = self.r.below(100) if k is None else k
@@ -1373,6 +1385,39 @@ class Gen:
             out.append(Node(f't += {self.reader(rk, view)}'))
         return out + [Node(f't += {owner}.rd()')]
 
+    def failing_view(self, env):
+        """A view or an error in a name, and an anonymous function beside it: its body starts with a copy of every name around it."""
+        kind, out = self.pick(['jv', 'jv', 'sv']), []
+        lender = 'l' if kind == 'jv' else 's'
+        source = self.place(lender, env)
+        if not source:
+            source = self.fresh(lender)
+            env.vars.append(Var(source, 'var'))
+            out.append(Node(f'var {source}: {TYPES[lender]} = {self.made(lender, env)}'))
+        text = f'{"tried" if kind == "jv" else "tried_s"}({source}, {self.num(env, 2)})'
+        name = self.fresh(kind)
+        env.vars.append(Var(name, 'view', self.lies_in(text, env)))
+        out.append(Node(f'let {name}: {TYPES[kind]} = {text}'))
+        read = lambda: Node(f't += {self.reader(kind[0], name)}')
+        k = self.r.below(100)
+        if k < 40:
+            out.append(Node(f'if {name}.error == null {{', [read()]))
+        elif k < 80 and (way := self.leave(env)):
+            out.append(Node(f'if {name}.error != null {{', way))
+            env.proofs.add(('ok', name))
+            out += [read()] * self.chance(50)
+        return out + [Node(f't += {self.callback(env)}')]
+
+    def pointer_write(self, env):
+        """A write through a raw pointer whose value reads a temporary."""
+        name = self.fresh('n')
+        env.vars.append(Var(name, 'var'))
+        made = f'mk_s({self.num(env, 2)})'
+        held = self.place('s', env)
+        value = self.pick([f'{made}.trim().len()', f'passed({made}).trim().len()', f'mk_l(n)[0].trim().len()', f'"${{{made}.trim()}}!".trim().len()',
+                           *([f'{made}.trim().len() + {held}.len()'] if held else [])])
+        return [Node(f'var {name}: u64 = 0'), Node(f'ptr::write(ptr::of(mut {name}), u64({value}))'), Node(f't += {name}')]
+
     def view_paths(self, env, depth):
         """A view with another source on each path, taken through names of its owner, and a change of a place beside it or before its use.
         `late` chooses its places among all there are, and the model then forgets the view when its owner changes: by chance alone the two
@@ -1759,7 +1804,7 @@ def read_of(name):
         return Node(f't += rd_p({name})')
     if kind == 'nu':
         return Node(f'if {name} == {name} + {name} {{', [Node('t += 1')])
-    if kind == 'v':
+    if kind in ('v', 'jv', 'sv'):
         return Node(f't += rd_p({name}.error)')
     if kind in ('xs', 'ns'):
         return Node(f't += u64({name}.len())')

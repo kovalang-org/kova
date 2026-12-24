@@ -265,7 +265,7 @@ def neighbours(args):
     print(f'neighbours: {total["functions"]} functions, alone and in six packages of {GROUP}, {dict(total)}, generator {sf.STAMP}')
     for _, text in finds[:2]:
         print(f'##### WHAT IS SAID DEPENDS ON THE NEIGHBOURS: {text}', flush=True)
-    return bool(finds)
+    return bool(finds) or not total['alone: accepted']  # what gives up on every body says the same of each
 
 
 if __name__ == '__main__':

@@ -96,6 +96,14 @@ python3 state_fuzz.py sanitize --kova "$KOVA" --out "$OUT"    # after run --keep
 "$H" cases -- python3 known_answers.py all --kova "$KOVA" --out "$OUT" --count 20000
 ```
 
+`ordinary.py` finds valid random programs that `kova check` accepts and a build refuses. `check` doesn't make the facts that lowering reads, so it can accept a body that `test`, `build` and `run` then give up on. The tool checks each program twice, the second time with `KOVA_INTERNAL_FACTS_CENSUS`, which has `check` make and verify those facts, and then runs what both accept with `--sanitize`. It prints how many programs it compared, and fails if they are fewer than `--count`, if no test ran, or if a check made no facts of the programs. Its programs also write through raw pointers, which those of the other tools don't. It needs no reference.
+
+```sh
+"$H" cases -- python3 ordinary.py --kova "$KOVA" --out "$OUT" --count 3000
+```
+
+3,231 programs, about 17,000 tests of them run, take 70 s of wall time and 340 CPU-s at `-j 2` on an Apple M4 Pro. `full`'s `facts-probes` lane runs that. A fault that 1 program in 600 has is expected about five times in it; for a rarer one ask for more.
+
 Every name a generated function declares is read, and every `var` and `mut` changed, after the shape under test (`state_gen.used`): a checker may stop at an unused name, and behind the place where it stops a wrong accept can't show. Both scripts print how many bodies were fully decided. Only those prove anything.
 
 A cause worth keeping becomes a hand probe (`probes/fz_*.kova`).
