@@ -1,0 +1,194 @@
+//! A task borrows an item, by its index, as a slice: a list or an array in a
+//! collection of them, or the bytes of a text. The item stays borrowed until the
+//! `}`, and the result goes to an item of another list.
+import std
+import std::testing
+
+fn sum(xs: []u64) u64 {
+    var total: u64 = 0
+    for x in xs {
+        total += x
+    }
+    return total
+}
+
+fn count(text: []u8) usize {
+    return text.len()
+}
+
+fn size(text: String) usize {
+    return text.len()
+}
+
+fn total_len(table: []List<u64>) usize {
+    return table.len()
+}
+
+struct Table {
+    rows: List<List<u64>>,
+}
+
+struct Row {
+    cells: List<u64>,
+}
+
+fn rows(n: u64) List<List<u64>> {
+    var out = List<List<u64>>.new()
+    for i in 0..<n {
+        out->push(List<u64>.from([i, i + 1, i + 2]))
+    }
+    return out
+}
+
+fn sums_of(parts: List<List<u64>>, cpu: std::Cpu) List<u64> {
+    var sums = List<u64>.filled(parts.len(), 0)
+    taskgroup (cpu) {
+        for i in 0..<parts.len() {
+            sums[i] = spawn sum(parts[i])
+        }
+    }
+    return sums
+}
+
+fn sums_of_slice(parts: []List<u64>, cpu: std::Cpu) List<u64> {
+    var sums = List<u64>.filled(parts.len(), 0)
+    taskgroup (cpu) {
+        for i in 0..<parts.len() {
+            sums[i] = spawn sum(parts[i])
+        }
+    }
+    return sums
+}
+
+fn next(n: mut usize) usize {
+    n.* += 1
+    return n - 1
+}
+
+test "a list of lists" (io: std::Io) {
+    let cpu: std::Cpu = io.cpu()
+    let parts: List<List<u64>> = rows(20)
+    let sums: List<u64> = sums_of(parts, cpu)
+    for i in 0..<sums.len() {
+        testing::expect(sums[i] == u64(i) * 3 + 3)
+    }
+    testing::expect(sums_of_slice(parts[2..<4], cpu) == [9, 12])
+}
+
+test "a var list" (io: std::Io) {
+    var parts: List<List<u64>> = rows(20)
+    parts->push(List<u64>.from([100]))
+    var sums = List<u64>.filled(parts.len(), 0)
+    taskgroup (io) {
+        for i in 0..<parts.len() {
+            sums[i] = spawn sum(parts[i])
+        }
+        testing::expect(parts[0][0] == 0)
+    }
+    parts->clear()
+    testing::expect(sums[20] == 100)
+}
+
+test "an array of lists, a list of arrays, an array of arrays" (io: std::Io) {
+    let array: [2]List<u64> = [List<u64>.from([1, 2]), List<u64>.from([3, 4])]
+    var plain = List<[3]u64>.from([[1, 2, 3], [4, 5, 6]])
+    let nested: [2][3]u64 = [[1, 2, 3], [4, 5, 6]]
+    var a: [2]u64 = [0, 0]
+    var b: [2]u64 = [0, 0]
+    var c: [2]u64 = [0, 0]
+    taskgroup (io) {
+        for i in 0..<2 {
+            a[i] = spawn sum(array[i])
+            b[i] = spawn sum(plain[i])
+            c[i] = spawn sum(nested[i])
+        }
+    }
+    plain->clear()
+    testing::expect(a == [3, 7] && b == [6, 15] && c == [6, 15])
+}
+
+test "text" (io: std::Io) {
+    let words = List<String>.from(["one", "${rows(3).len()} is three"])
+    var sizes = List<usize>.filled(2, 0)
+    var whole = List<usize>.filled(2, 0)
+    taskgroup (io) {
+        for i in 0..<words.len() {
+            sizes[i] = spawn count(words[i])
+            whole[i] = spawn size(words[i])
+        }
+    }
+    testing::expect(sizes == [3, 10] && whole == [3, 10])
+}
+
+test "deeper places" (io: std::Io) {
+    let table = Table{ rows: rows(4) }
+    let made = List<Row>.from([
+        Row{ cells: List<u64>.from([5]) },
+        Row{ cells: List<u64>.from([6]) },
+    ])
+    let deep = List<List<List<u64>>>.from([rows(2), rows(3)])
+    var sums = List<u64>.new()
+    var sizes = List<usize>.new()
+    taskgroup (io) {
+        for i in 0..<2 {
+            sums->push(spawn sum(table.rows[i]))
+            sums->push(spawn sum(made[i].cells))
+            sums->push(spawn sum(deep[i][1]))
+            sizes->push(spawn total_len(deep[i]))
+        }
+    }
+    testing::expect(sums == [3, 5, 6, 6, 6, 6])
+    testing::expect(sizes == [2, 3])
+}
+
+test "the index is worked out on the line" (io: std::Io) {
+    let parts: List<List<u64>> = rows(4)
+    var at: usize = 0
+    var sums = List<u64>.new()
+    taskgroup (io) {
+        for _ in 0..<4 {
+            sums->push(spawn sum(parts[next(mut at)]))
+        }
+    }
+    testing::expect(at == 4 && sums == [3, 6, 9, 12])
+}
+
+test "no loop" (io: std::Io) {
+    let parts: List<List<u64>> = rows(2)
+    let a: u64
+    let b: u64
+    taskgroup (io) {
+        a = spawn sum(parts[0])
+        b = spawn sum(parts[1])
+    }
+    testing::expect(a + b == 9)
+}
+
+const TABLE: [2][3]u64 = [[1, 2, 3], [4, 5, 6]]
+const WORDS: [2]String = ["one", "three"]
+
+test "constants" (io: std::Io) {
+    var sums = List<u64>.new()
+    var sizes = List<usize>.new()
+    taskgroup (io) {
+        for i in 0..<2 {
+            sums->push(spawn sum(TABLE[i]))
+            sizes->push(spawn count(WORDS[i]))
+        }
+    }
+    testing::expect(sums == [6, 15] && sizes == [3, 5])
+}
+
+test "items of an item" (io: std::Io) {
+    var deep = List<List<List<u64>>>.from([rows(2), rows(3)])
+    var sums = List<u64>.new()
+    taskgroup (io) {
+        for table in deep {
+            for i in 0..<table.len() {
+                sums->push(spawn sum(table[i]))
+            }
+        }
+    }
+    deep->clear()
+    testing::expect(sums == [3, 6, 3, 6, 9])
+}
