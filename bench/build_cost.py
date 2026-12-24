@@ -264,6 +264,15 @@ def cgroup():
     return next(line[3:] for line in Path('/proc/self/cgroup').read_text().splitlines() if line.startswith('0::'))
 
 
+def group_costs(group):
+    """The scope's own CPU time, which has the worker's and any process nothing waited for beside the build's, and the
+    most it had swapped out, which `memory.peak` leaves out (None where the kernel doesn't count it)."""
+    cpu = dict(line.split() for line in (group / 'cpu.stat').read_text().splitlines())
+    swap = group / 'memory.swap.peak'
+    return dict(group_cpu_us=int(cpu['usage_usec']),
+                swap_peak_kib=int(swap.read_text()) // 1024 if swap.exists() else None)
+
+
 def worker(path):
     config = json.loads(path.read_text())
     # Reparent orphaned descendants here. wait4 only propagates usage through
@@ -298,12 +307,12 @@ def worker(path):
         result['error'] = f'{len(failed)}/{k} builds failed: {failed[0]}'
     elif not config['smoke']:
         result.update(user_us=sum(j['user_us'] for j in jobs), sys_us=sum(j['sys_us'] for j in jobs),
-                      cpu_us=sum(j['cpu_us'] for j in jobs), peak_kib=memory,
+                      cpu_us=sum(j['cpu_us'] for j in jobs), peak_kib=memory, **group_costs(peak.parent),
                       max_rss_kib=max(j['max_rss_kib'] for j in jobs), wall_ns=jobs[0]['wall_ns'] if k == 1 else wall)
     print(json.dumps(result))
 
 
-def delegated_build(scope, argv, **kwargs):
+def delegated_build(scope, argv, seconds, **kwargs):
     # A user scope would leave the timing cpuset. Keep fresh memory accounting
     # and the per-sample caps in a sibling of the runner within the bench scope.
     parent = CGROUP_FS / scope.lstrip('/')
@@ -314,7 +323,7 @@ def delegated_build(scope, argv, **kwargs):
         command = ['bash', '-c', move, 'build-scope', group / 'cgroup.procs', *argv]
         with sp.Popen(command, **kwargs) as proc:
             try:
-                output, _ = proc.communicate(timeout=BUILD_SECONDS)
+                output, _ = proc.communicate(timeout=seconds)
             except sp.TimeoutExpired:
                 # Kill descendants too, before waiting on the stdout they inherit.
                 proc.kill()
@@ -332,7 +341,7 @@ def delegated_build(scope, argv, **kwargs):
             (group / 'cgroup.kill').write_text('1\n')
 
 
-def scope(script, raw, jobs, smoke):
+def scope(script, raw, jobs, smoke, seconds=BUILD_SECONDS):
     path = raw / 'plan.json'
     path.write_text(json.dumps(dict(jobs=jobs, smoke=smoke), indent=2) + '\n')
     parent = ['--slice=kova-heavy.slice'] if smoke and SHARED_HOST else []
@@ -345,9 +354,10 @@ def scope(script, raw, jobs, smoke):
         opts = dict(env=env, stdout=sp.PIPE, stderr=err, text=True)
         parent_group, _, leaf = cgroup().rpartition('/')
         if leaf == 'runner' and BENCH_SCOPE.fullmatch(parent_group):
-            proc = delegated_build(parent_group, argv, **opts)
+            proc = delegated_build(parent_group, argv, seconds, **opts)
         else:
-            proc = sp.run([*SCOPE, *parent, '--', *argv], **opts)
+            limit = ['-p', f'RuntimeMaxSec={seconds}s']  # systemd keeps the last value given
+            proc = sp.run([*SCOPE, *limit, *parent, '--', *argv], **opts)
     if proc.returncode:
         log = raw / 'scope.log'
         return {'error': with_tail(f'build scope exited {proc.returncode}; see {log}', read_log(log))}
