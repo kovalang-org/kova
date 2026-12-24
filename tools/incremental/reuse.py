@@ -461,8 +461,11 @@ class Lanes:
     def compare(self, program, command):
         """One program under one command: fill, then the edits from that store. What the reusing commands did."""
         totals = Counter()
-        if program.led and command != 'check':
-            program = program.leading()
+        if command != 'check':
+            if not program.led and command not in program.targets:
+                program = replace(program, led=led_beside(self.kova, program.files))
+            if program.led:
+                program = program.leading()
         with tempfile.TemporaryDirectory(dir=self.work) as folder:
             runner = Runner(self.kova, Path(folder), program, command)
             base = Edit('', program.files, program.cwd)
@@ -556,8 +559,9 @@ class Lanes:
                             name.write_bytes(harmed(at) if name == path else bytes_)
                         self.reused(runner, program, edit, command, way, clean, f', its file {how} byte {at} of {len(data)}')
 
-    def mode(self, name, programs, least):
-        """Every program under every command. `least`: the share that all of it together must reuse; None for any."""
+    def mode(self, name, programs, least, part=False):
+        """Every program under every command. `least`: the share that all of it together must reuse; None for any. `part`:
+        only some of the mode's edits, which may rightly reuse nothing."""
         with ThreadPoolExecutor(self.jobs) as pool:
             work = [(command, pool.submit(self.compare, program, command)) for program in programs for command in self.commands
                     if not (command == 'run' and program.waits)]
@@ -585,6 +589,8 @@ class Lanes:
                         self.say(f'  kept code is linked in {of["linking"]} of {of["made"]} that end well, {of["linked"]} definitions beside {of["compiled"]} made')
                     if least is not None and command != 'check' and of['linking'] <= of['made'] * LINKING:
                         wrong.append(f'kept code is linked in {of["linking"]} of {of["made"]}: it says too little of that')
+                    elif command != 'check' and n['shown'] and not of['linking'] and not part:
+                        wrong.append('no kept code is linked by any edit: it says nothing of that')
                 elif not wrong:
                     wrong += too_little(command, of, least)
             for line in wrong:
@@ -786,6 +792,13 @@ def built(kova, files, target):
         ran = subprocess.run([str(kova), 'build', '--no-cache', target], cwd=root, stdin=subprocess.DEVNULL, capture_output=True, text=True,
                              env=os.environ | switches(folder, on=False) | {'XDG_CACHE_HOME': folder})
         return ran.stdout + ran.stderr
+
+
+def led_beside(kova, files):
+    """What `led_to` adds to a program, as `kova` formats it; nothing where it can't."""
+    led = led_to.led_to({path: as_text(text) if path.endswith('.kova') else text for path, text in files.items()},
+                        lambda made: built(kova, made, led_to.PROGRAM))
+    return {path: text.decode() for path, text in formatted(kova, led).items() if path not in files} if led else {}
 
 
 def replaced(files, *changes):
@@ -1148,8 +1161,7 @@ def trapped(kova, leads=False):
     """The programs of index_programs.py and far_programs.py. `leads`: with what lets them be built, where that can be."""
     for trap in (*index_programs.traps(), *far_programs.traps()):
         base = {path: text.decode() for path, text in formatted(kova, trap.files).items()}
-        led = led_to.led_to(base, lambda files: built(kova, files, led_to.PROGRAM)) if leads else None
-        led = {path: text.decode() for path, text in formatted(kova, led).items() if path not in base} if led else {}
+        led = led_beside(kova, base) if leads else {}
         edits = []
         for t in trap.tries:
             files = edited(base, t.changes)
@@ -1669,7 +1681,7 @@ def main(argv=None):
             chosen = make(args.kova.resolve(), seed=seed, n=n, only=args.only, work=work, jobs=args.jobs, ways=ways, commands=commands, verbose=args.verbose)
             if args.only and name == 'written':
                 chosen = [p for p in chosen if picked(p, args.only)]
-            lanes.mode(name, chosen, None if args.only else least)
+            lanes.mode(name, chosen, None if args.only else least, part=bool(args.only))
             failed += lanes.failed
     print(f'reuse: {failed} failed' if failed else 'reuse: passed')
     return int(failed != 0)
