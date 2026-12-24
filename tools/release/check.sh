@@ -12,7 +12,7 @@
 # and `xcrun` (stubs that start Xcode's or the Command Line Tools' or ask to install them), no Zig on
 # the PATH and no developer directory (`xcode-select -p` finds none). check_bare_mac.py makes a Mac
 # so and fails a `kova` that starts any of them. Run from the repository root: the programs are
-# tests/cases/programs/hello and lru, and security/crypto_no_cache. Needs only a POSIX shell, tar and gzip.
+# tests/cases/programs/hello, lru and kvserver, and security/crypto_no_cache. Needs only a POSIX shell, tar and gzip.
 set -eu
 archive=$1 expected=$2 mode=${3-}
 work=$(mktemp -d)
@@ -44,7 +44,7 @@ export XDG_CACHE_HOME="$work/cache"
 # check_bare_mac.py lets a `kova` start programs.
 mkdir "$work/tmp"
 export TMPDIR="$work/tmp"
-cp -R tests/cases/programs/hello tests/cases/programs/lru tests/cases/security/crypto_no_cache "$work/"
+cp -R tests/cases/programs/hello tests/cases/programs/lru tests/cases/programs/kvserver tests/cases/security/crypto_no_cache "$work/"
 cd "$work"
 
 # Each command, then what it printed; `want`, if not empty, a line its output must hold.
@@ -90,14 +90,16 @@ packed written '' "$kova" build crypto_no_cache/main.kova
 step 'e3' ./crypto_no_cache/kova-out/dev/main
 step '4 tests: 4 passed, 0 failed' "$kova" test hello
 step '6 tests: 6 passed, 0 failed' "$kova" test lru/lru.test.kova
-packed written '' "$kova" build --release hello
+step '' "$kova" build --release hello
 step 'hello, world' ./hello/kova-out/release/hello
+# The release pack offers only std's large functions, and hello reaches none.
+packed written '' "$kova" build --release kvserver
 installed_std
 
 # A read-only install: an unprivileged user's, or a package manager's.
 chmod -R a-w "$(dirname "$kova")"
 packed hosted 'hello, world' "$kova" run hello
-packed written '' "$kova" build --release --no-cache hello
+packed written '' "$kova" build --release --no-cache kvserver
 installed_std
 chmod -R u+w "$(dirname "$kova")"
 
