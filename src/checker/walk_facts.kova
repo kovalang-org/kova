@@ -127,6 +127,9 @@ struct WalkDebt {
     live: bool = false,
     retire: u32 = 0,
     keep: u32 = 0,
+    // What the `spawn` line still held where a task's result is written: the write runs
+    // after all of it has ended.
+    apart: u32 = 0,
     // One-based part ordinal at a take or a store to a part, one-based
     // member event at acquisition of a partial owner.
     parts: u32 = 0,
@@ -1714,7 +1717,17 @@ fn (s: mut Walk)->facts(b: mut BodyInput, body: checked::BodyId) {
         projection.publish(mut rows, p.mark, layout, s.events.uses)
     }
     var loop: ?checked::TailId = null
+    var apart: u32 = 0
+    var line: ?checked::TailId = null
     for debt in s.events.cleanup {
+        if debt.apart != apart {
+            if apart != 0 {
+                p.tail = line
+            }
+            line = p.tail
+            p.tail = p.before_inputs(rows, debt.apart)
+            apart = debt.apart
+        }
         let site = checked::OccId{ index: layout.inner(debt.site) }
         if debt.run && debt.role != checked::PointRole.Acquisition {
             p->run_effect(mut rows, layout, debt.site, s.events.effects[usize(debt.local)])
@@ -1748,10 +1761,7 @@ fn (s: mut Walk)->facts(b: mut BodyInput, body: checked::BodyId) {
                 if debt.run {
                     p->pending_run(mut rows, layout, layout.runs[usize(debt.local - 1)])
                 } else if debt.owner {
-                    let caller: ?checked::TailId = p.tail
-                    p.tail = p.before_inputs(rows, debt.keep)
                     p->binding_live(mut rows, site, debt)
-                    p.tail = caller
                 } else {
                     let arg = checked::OccId{ index: site.index - debt.local }
                     if debt.live {
@@ -1787,8 +1797,6 @@ fn (s: mut Walk)->facts(b: mut BodyInput, body: checked::BodyId) {
                 }
             }
             checked::PointRole.BeforeReplace => {
-                let caller: ?checked::TailId = p.tail
-                p.tail = p.before_inputs(rows, debt.keep)
                 if debt.owner {
                     if !layout.only_view(debt.local) {
                         p->replace_binding(mut rows, site, debt)
@@ -1805,7 +1813,6 @@ fn (s: mut Walk)->facts(b: mut BodyInput, body: checked::BodyId) {
                         s.events.refills[start..<(start + usize(debt.descendants.len))],
                     )
                 }
-                p.tail = caller
             }
             checked::PointRole.Take => {
                 if debt.parts != 0 {
