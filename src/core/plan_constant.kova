@@ -1,5 +1,6 @@
-//! Lay out folded array constants in discovery order. The checked items
-//! supply the contents; core's realised layouts supply offsets and padding.
+//! Lay out folded constants that are read where they lie, in discovery order.
+//! The checked items or fields supply the contents; core's realised layouts
+//! supply offsets and padding.
 
 import std
 import kova_compiler::cells
@@ -43,39 +44,58 @@ fn (b: mut PlanConstants)->clear() {
     b.texts->clear()
 }
 
-fn constant_key(ty: checked::ValueType, items: checked::ExprRun) ConstantKey {
+fn constant_key(ty: checked::ValueType, kind: checked::ExprKind) ConstantKey {
     // A nonempty run's start identifies its own storage, even if another
-    // folded array has the same child expressions. Empty runs have no identity.
+    // folded constant has the same child expressions. An empty run has no
+    // identity: only a variant's index tells two such constants of a type apart.
+    let items: checked::ExprRun
+    let empty: ?u32
+    match kind {
+        checked::ExprKind.StructLit => {
+            items = kind.fields
+            empty = null
+        }
+        checked::ExprKind.Variant => {
+            items = kind.fields
+            empty = u32.MAX - 1 - kind.index
+        }
+        checked::ExprKind.ArrayLit => {
+            items = kind.items
+            empty = null
+        }
+        _ => panic("no literal of a constant")
+    }
     let run: ?u32
     if items.count == 0 {
-        run = null
+        run = empty
     } else {
         run = items.start
     }
     return ConstantKey{ type: ty.source.word(), mode: mode_index(ty.mode), run: run }
 }
 
-fn (p: Plan).array_data(ty: checked::ValueType, items: checked::ExprRun) ?StaticRow {
-    let index: ?u32 = p.constants.index.get(constant_key(ty, items))
+fn (p: Plan).constant_data(ty: checked::ValueType, kind: checked::ExprKind) ?StaticRow {
+    let index: ?u32 = p.constants.index.get(constant_key(ty, kind))
     if index == null {
         return null
     }
     return p.constants.rows.at(index).data
 }
 
-fn (p: mut Plan)->constant_array(
+// A constant that is read where it lies, in the program's static data.
+fn (p: mut Plan)->constant_place(
     m: checked::Module,
     s: Scanned,
     site: checked::OccId,
     at: checked::ExprId,
-    items: checked::ExprRun,
+    kind: checked::ExprKind,
 ) !PlanFault {
     let value: ?checked::ValueRow = m.bodies.fact_rows().value(s.facts, site)
     if value == null {
         return p.bad()
     }
     let ty = checked::ValueType{ source: value.source, mode: value.mode }
-    let key: ConstantKey = constant_key(ty, items)
+    let key: ConstantKey = constant_key(ty, kind)
     let prior: ?u32 = p.constants.index.get(key)
     if prior != null {
         if p.constants.rows.at(prior).data == null {
@@ -294,6 +314,8 @@ fn (p: mut Plan)->constant_value(
                 },
             )
         }
+        // An empty list's pointer, or an absent optional.
+        checked::ExprKind.PtrNull, checked::ExprKind.Null => {}
         checked::ExprKind.StructLit => {
             return try p->constant_fields(m, at, repr, base, null, e.fields, mut work)
         }

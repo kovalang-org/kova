@@ -120,6 +120,9 @@ fn (w: mut BodyLowering)->array_literal(
     expr: checked::ExprId,
     place: bool,
 ) ?Repr!LowerFault {
+    if node.constant_array {
+        return try w->constant_read(m, body, mut cursor, plan, at, expr, place)
+    }
     let fact: checked::ValueRow = try value_of(m.bodies, body, at)
     let kind: checked::ExprKind = node.kind
     let items: checked::ExprRun
@@ -145,18 +148,6 @@ fn (w: mut BodyLowering)->array_literal(
         return LowerFault.BadPlan
     }
     let addressed: bool = place || layout.is_address()
-    if node.constant_array {
-        let static_data: StaticId = try w->array_constant(m, ty, expr, items)
-        let home: ValueId = w.graph->emit(Lane.Ptr, Op.StaticAddr{ data: static_data })
-        return try w->finish_expression(
-            m,
-            body,
-            mut cursor,
-            at,
-            plan,
-            array_repr(home, addressed, false),
-        )
-    }
     let item: checked::ValueType = try w->array_element(m, plan, run.item, borrowed)
     let element: ?Layout = w->value_layout(m, plan, item.source, item.mode)
     if element == null {
@@ -207,26 +198,48 @@ fn array_repr(address: ValueId, place: bool, reusable: bool) Repr {
     }
 }
 
-fn (w: mut BodyLowering)->array_constant(
+// A folded constant read where it lies: the address of its static data, which
+// a view may keep after the function returns.
+fn (w: mut BodyLowering)->constant_read(
+    m: checked::Module,
+    body: Lowered,
+    cursor: mut Cursor,
+    plan: BodyPlan,
+    at: checked::OccId,
+    expr: checked::ExprId,
+    place: bool,
+) Repr!LowerFault {
+    let fact: checked::ValueRow = try value_of(m.bodies, body, at)
+    let ty = checked::ValueType{ source: fact.source, mode: fact.mode }
+    let layout: ?Layout = w->value_layout(m, plan, ty.source, ty.mode)
+    if layout == null {
+        return LowerFault.BadPlan
+    }
+    let data: StaticId = try w->static_constant(m, ty, expr)
+    let home: ValueId = w.graph->emit(Lane.Ptr, Op.StaticAddr{ data: data })
+    let read: Repr = array_repr(home, place || layout.is_address(), false)
+    return try w->finish_expression(m, body, mut cursor, at, plan, read)
+}
+
+fn (w: mut BodyLowering)->static_constant(
     m: checked::Module,
     ty: checked::ValueType,
     expr: checked::ExprId,
-    items: checked::ExprRun,
 ) StaticId!LowerFault {
     if w.image_planned {
         // The image's folded data is already laid out and still belongs to Plan.
-        let data: ?StaticRow = w.types.plan.array_data(ty, items)
+        let data: ?StaticRow = w.types.plan.constant_data(ty, m.bodies.expr(expr).kind)
         if data == null {
             return LowerFault.BadPlan
         }
-        return w.payloads->copy_array_data(w.types.plan, data)
+        return w.payloads->copy_constant(w.types.plan, data)
     }
     let data: ?StaticRow!PlanFault = w.types.plan->lay_constant(m, ty, expr)
     let id: ?StaticId
     if data.error != null || data == null {
         id = null
     } else {
-        id = w.payloads->copy_array_data(w.types.plan, data)
+        id = w.payloads->copy_constant(w.types.plan, data)
     }
     reset_column(mut w.types.plan.constants.bytes, 1)
     reset_column(mut w.types.plan.constants.texts, 16)
@@ -236,7 +249,7 @@ fn (w: mut BodyLowering)->array_constant(
     return id
 }
 
-fn (out: mut Payloads)->copy_array_data(p: Plan, row: StaticRow) StaticId {
+fn (out: mut Payloads)->copy_constant(p: Plan, row: StaticRow) StaticId {
     return out->copy_static(
         row,
         p.constants.bytes[0..<p.constants.bytes.len()],
