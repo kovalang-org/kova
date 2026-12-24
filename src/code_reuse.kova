@@ -1,11 +1,13 @@
 //! What `kova build`, `kova run` and `kova test` keep of a program for later ones: its index, and after that
 //! the code of its image (`code_store`), in one file. The first leaves a whole one, for all worktrees. A later
-//! one leaves its worktree a small one that rests on it, once enough is another. Only where
-//! `KOVA_INTERNAL_INDEX_DIR` names a directory.
+//! one leaves its worktree a small one that rests on it, once enough is another. After the code are the side
+//! files that the program rests on, if it links C (`c_build::KeptSide`). Only where `KOVA_INTERNAL_INDEX_DIR`
+//! names a directory.
 
 import std
 import std::mem
 import std::stderr
+import kova_compiler::c_build
 import kova_compiler::checked
 import kova_compiler::checker
 import kova_compiler::code_store
@@ -64,6 +66,8 @@ struct CodeReuse {
     // By the rows that the functions have, those of that index; none if they are the same.
     numbers: List<u32> = List<u32>.new(),
     stored: ?StoredCode = null,
+    // The file of a program that links C, until that is done: what fails leaves none.
+    pending: ?reuse::Filler = null,
     // Whether the check made the image for an installed pack.
     use_packs: bool = false,
 }
@@ -118,6 +122,10 @@ fn is_switched(entries: []String) bool {
 // Which form code has, by who links it and by where its functions of the library come from.
 fn code_kind(system: bool, packs: bool) u32 {
     return u32(system) | (u32(packs) << 1)
+}
+
+fn is_system(kind: u32) bool {
+    return (kind & 1) != 0
 }
 
 // Finds the place of a build's file, and has the check be one of a slice if there is one, or else make an
@@ -266,6 +274,66 @@ fn made_of(m: checked::Module, f: checked::Function, slot: u32) code_store::Made
     return made
 }
 
+// The part of the file with the side files: first an empty item, if C was linked at all.
+const SIDES: usize = index::PARTS + code_store::PARTS
+
+// What the C side is to begin with.
+fn (c: CodeReuse).sides() c_build::Sides {
+    if c.stored == null {
+        return c_build::Sides{ .. }
+    }
+    var out = c_build::Sides{ before: List<c_build::KeptSide>.new(), .. }
+    var before = List<c_build::KeptSide>.new()
+    let file: ?reuse::File = c.stored.index.file_read()
+    if file == null || file.count(SIDES) == 0 {
+        out.stale = true
+        return out
+    }
+    for i in 1..<file.count(SIDES) {
+        let item: ?[]u8 = file.item(SIDES, i)
+        if item == null {
+            out.stale = true
+            return out
+        }
+        let side: ?c_build::KeptSide = c_build::KeptSide.read(item)
+        if side == null {
+            out.stale = true
+            return out
+        }
+        before->push(own side)
+    }
+    out.before = own before
+    return out
+}
+
+// After the program is linked, with `sides` if C was: leaves its file. If a clean build is to tell, the one
+// that it had goes, where each later build would come to the same.
+fn (c: mut CodeReuse)->settle(sides: ?c_build::Sides, io: std::Io) {
+    var filler: ?reuse::Filler = mem::replace(mut c.pending, null)
+    if sides != null && sides.refused {
+        if tells(io) {
+            stderr::print("reuse: the C side is a clean build's to tell\n", io)
+        }
+        if sides.stale && c.stored != null {
+            let file: ?reuse::File = c.stored.index.file_read()
+            if file != null {
+                file.remove(io)
+            }
+        }
+        return
+    }
+    if filler == null {
+        return
+    }
+    if sides != null {
+        filler->add(SIDES, "", io)
+        for side in sides.now {
+            filler->add(SIDES, side.bytes(), io)
+        }
+    }
+    if (own filler).publish(io) {}
+}
+
 // Writes the file of a build whose image is `code`, just made by `w`. `kind` is as `code_kind` says.
 fn (c: mut CodeReuse)->leave(
     w: NativePipeline,
@@ -284,7 +352,8 @@ fn (c: mut CodeReuse)->leave(
         stderr::print("reuse: linked ${linked} of ${code.rows.fragments().len()} definitions\n", io)
     }
     let parts: ?List<List<u8>> = mem::replace(mut c.parts, null)
-    if c.place == null || parts == null || c.headers == null {
+    let place: ?reuse::Place = c.place.clone()
+    if place == null || parts == null || c.headers == null {
         return
     }
     let made: usize = w.makers.len()
@@ -301,12 +370,12 @@ fn (c: mut CodeReuse)->leave(
     var kept = false
     var what = ""
     if base != null && c.near != null {
-        let filler: ?reuse::Filler = c.place.fill_on(c.near, io)
+        let filler: ?reuse::Filler = place.fill_on(c.near, io)
         if filler == null {
             // Another build of this worktree writes.
             return
         }
-        kept = c.write(w, m, code, kind, parts, own base, own filler, io)
+        kept = c->write(w, m, code, kind, parts, own base, own filler, io)
         if kept {
             what = " as a small file"
         }
@@ -316,10 +385,10 @@ fn (c: mut CodeReuse)->leave(
         if whole != null {
             filler = own whole
         } else {
-            filler = c.place.fill(io)
+            filler = place.fill(io)
         }
         if filler != null {
-            kept = c.write(w, m, code, kind, parts, null, own filler, io)
+            kept = c->write(w, m, code, kind, parts, null, own filler, io)
         }
     }
     if tells(io) {
@@ -328,7 +397,8 @@ fn (c: mut CodeReuse)->leave(
 }
 
 // Writes one file: a small one if it has a `base`. False if it can't be, or would be too large for that.
-fn (c: CodeReuse).write(
+// Of a program that links C it is `pending`.
+fn (c: mut CodeReuse)->write(
     w: NativePipeline,
     m: checked::Module,
     code: image::Packet<image::Image>,
@@ -345,7 +415,14 @@ fn (c: CodeReuse).write(
     index::write_parts(parts, c.headers, mut out, io)
     let written: bool!image::WireError = c.write_code(w, m, code, kind, own base, mut out, io)
     // Without the file the next build makes all of it.
-    return written.error == null && written && (own out).publish(io)
+    if written.error != null || !written {
+        return false
+    }
+    if is_system(kind) {
+        c.pending = own out
+        return true
+    }
+    return (own out).publish(io)
 }
 
 // The whole file that the new one is to rest on: what the nearest one is, or rests on.

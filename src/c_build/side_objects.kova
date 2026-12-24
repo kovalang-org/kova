@@ -28,6 +28,7 @@ pub fn (batch: mut Objects)->compile_sides(
     tables: []c_table::Table,
     paths: mut List<String>,
     origins: mut LinkOrigins,
+    sides: mut Sides,
     io: std::Io,
 ) link::ObjectNames!SystemLinkError {
     let headers: []checked::HeaderUse = m.header_rows()
@@ -40,6 +41,13 @@ pub fn (batch: mut Objects)->compile_sides(
         reserved->add(spelling)
     }
     let words: List<String> = flags.object_words(Flavor.Side)
+    if sides.before != null {
+        sides.now = sides.before.clone()
+        if sides.stale || !try batch->takes_kept(words, sides.now, origins, io) {
+            sides.stale = true
+            return SystemLinkError.Unsupported
+        }
+    }
     var files = List<String>.new()
     for h in headers {
         if h.in_std {
@@ -99,7 +107,7 @@ pub fn (batch: mut Objects)->compile_sides(
         }
     }
     let ns: Namespace = (own reserved).finish()
-    try batch->check_sides(words, m, tables, files, ns, mut paths, mut origins, io)
+    try batch->check_sides(words, m, tables, files, ns, mut paths, mut origins, mut sides, io)
     return ns.object_names()
 }
 
@@ -111,6 +119,7 @@ fn (batch: mut Objects)->check_sides(
     ns: Namespace,
     paths: mut List<String>,
     origins: mut LinkOrigins,
+    sides: mut Sides,
     io: std::Io,
 ) !SystemLinkError {
     let headers: []checked::HeaderUse = m.header_rows()
@@ -122,13 +131,21 @@ fn (batch: mut Objects)->check_sides(
         let file: String = files[i]
         let shown: []u8 = m.text(h.shown)
         let name: String = side_file_name(shown)
-        let directory: String = path::dirname(file)
-        let linked: !std::IoError = fs::symlink(directory, "${batch.dir}/${name}.include", io)
-        if linked.error != null && linked.error != std::IoError.AlreadyExists {
-            return SystemLinkError.File{ why: linked.error }
-        }
+        try batch.link_directory(name, file, io)
         let include: String = side_include(shown, file)
         let side: Side = Side.of(m, h, t, include, ns)
+        sides->use_side(
+            KeptSide{
+                dep: h.dep,
+                in_std: h.in_std,
+                shown: String.over(shown).clone(),
+                path: file.clone(),
+                text: side.text.clone(),
+            },
+        )
+        if sides.stale {
+            return SystemLinkError.Unsupported
+        }
         try put_side("${batch.dir}/${name}", side.text, io)
         let job = SourceJob{ dir: batch.dir.clone(), path: name.clone(), generated: true, .. }
         let made: CompileResult!CompileError = batch->one(words, job, io)

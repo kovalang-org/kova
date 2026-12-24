@@ -565,6 +565,8 @@ class Lanes:
         if differences(clean, reused):  # reuse isn't to blame if a clean run doesn't repeat itself
             again = differences(clean, runner.run(edit))
             wrong += ['two clean runs differ too:', *again] if again else []
+        if way == 'index' and clean.parts['exit'] != 0:  # what fails must not be kept as good
+            wrong += [f'once more: {line}' for line in differences(clean, runner.run(edit, way=way))]
         if command != 'check' and clean.parts['exit'] == 0 and clean.parts[MADE[command]] and has_package(edit.files):
             counts.update(made=1, linking=counts['linked'] != 0)
         if wrong:

@@ -1,0 +1,142 @@
+//! The side files that a build's kept code rests on. A later build has in its module only the C names that
+//! it checked itself, so it compiles these beside its own: the C compiler, its flags or what it finds may be
+//! others today. Whatever they don't settle is left to a clean build, whose word is the program's.
+
+import std
+import std::fs
+import std::path
+import kova_compiler::package
+
+// The side file of one header.
+pub struct KeptSide {
+    // As the header's row in the module has them.
+    pub dep: ?u32,
+    pub in_std: bool,
+    pub shown: String,
+    // Where a header of `std` is; one of a package is found by its package.
+    pub path: String,
+    pub text: String,
+}
+
+// Of one build.
+pub struct Sides {
+    // What its kept code rests on, or null without such code.
+    pub before: ?List<KeptSide> = null,
+    // What its own code rests on, once all is linked.
+    pub now: List<KeptSide> = List<KeptSide>.new(),
+    // A clean build has to tell.
+    pub refused: bool = false,
+    // And will have to each time, as long as the kept code is there.
+    pub stale: bool = false,
+}
+
+// What `text` asserts that this one doesn't is added.
+fn (s: mut KeptSide)->add(text: String) {
+    var has: Set<String> = Set<String>.new()
+    for line in s.text.split("\n") {
+        has->add(line.clone())
+    }
+    for line in text.split("\n") {
+        if line.starts_with("_Static_assert(") && !has.contains(line) {
+            s.text->append("${line}\n")
+        }
+    }
+}
+
+fn (s: mut Sides)->use_side(side: own KeptSide) {
+    for old in mut s.now {
+        if old.dep == side.dep && old.shown == side.shown {
+            old->add(side.text)
+            return
+        }
+    }
+    // Its symbols may clash with those of a header that only kept code uses.
+    s.stale = s.stale || s.before != null
+    s.now->push(own side)
+}
+
+// Where the side file at `name` finds its header, `file`.
+fn (batch: Objects).link_directory(name: String, file: String, io: std::Io) !SystemLinkError {
+    let linked: !std::IoError = fs::symlink(path::dirname(file), "${batch.dir}/${name}.include", io)
+    if linked.error != null && linked.error != std::IoError.AlreadyExists {
+        return SystemLinkError.File{ why: linked.error }
+    }
+}
+
+// Whether the C compiler takes what the kept code rests on.
+fn (batch: mut Objects)->takes_kept(
+    words: []String,
+    sides: []KeptSide,
+    origins: LinkOrigins,
+    io: std::Io,
+) bool!SystemLinkError {
+    for s in sides {
+        let file: String
+        if s.in_std {
+            file = s.path.clone()
+        } else {
+            let dir: String
+            if s.dep == null {
+                dir = origins.c.dir.clone()
+            } else {
+                let owner: ?package::Package = origins.packages.get(s.dep)
+                if owner == null {
+                    return false
+                }
+                dir = owner.dir.clone()
+            }
+            let real: ?String!std::IoError = fs::realpath(package::join(dir, "c.h"), io)
+            if real.error != null || real == null {
+                return false
+            }
+            file = own real
+        }
+        let name: String = side_file_name(s.shown)
+        try batch.link_directory(name, file, io)
+        try put_side("${batch.dir}/${name}", s.text, io)
+        let job = SourceJob{ dir: batch.dir.clone(), path: own name, generated: true, .. }
+        let made: CompileResult!CompileError = batch->one(words, job, io)
+        if made.error != null {
+            return false
+        }
+        match made {
+            CompileResult.Made => {}
+            CompileResult.Rejected => return false
+        }
+    }
+    return true
+}
+
+// The bytes that `KeptSide.read` reads.
+pub fn (s: KeptSide).bytes() List<u8> {
+    var out = List<u8>.from(u32.to_little_endian(s.dep ?? u32.MAX))
+    out->push(u8(s.in_std))
+    out->append("${s.shown}\0${s.path}\0${s.text}")
+    return out
+}
+
+pub fn KeptSide.read(bytes: []u8) ?KeptSide {
+    if bytes.len() < 5 {
+        return null
+    }
+    let dep: u32 = u32.from_little_endian(bytes[..<4])
+    let shown: ?std::Cut = String.over(bytes[5..]).cut("\0")
+    if shown == null {
+        return null
+    }
+    let place: ?std::Cut = shown.after.cut("\0")
+    if place == null {
+        return null
+    }
+    var side = KeptSide{
+        dep: null,
+        in_std: bytes[4] != 0,
+        shown: shown.before.clone(),
+        path: place.before.clone(),
+        text: place.after.clone(),
+    }
+    if dep != u32.MAX {
+        side.dep = dep
+    }
+    return side
+}
