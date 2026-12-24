@@ -6,6 +6,11 @@ typedef struct {
     char name[4];
 } tag;
 
+typedef struct {
+    short left;
+    short right;
+} pair;
+
 static inline int inlined(int n) {
     errno = n;
     return errno + 1;

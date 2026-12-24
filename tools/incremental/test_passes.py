@@ -28,7 +28,7 @@ import tempfile
 LOW, TESTS, C = 'src/low/low.kova', 'src/roads.test.kova', 'native/roads.c'
 # The tests that lead to nothing but Kova code without a raw pointer: those whose passes are kept.
 KEPT = {'constant', 'default', 'callee', 'closure', 'operator', 'format', 'generic', 'interface', 'cleanup', 'import',
-        'dependency', 'expected panic', 'own body', 'macro', 'a struct of C', 'values freed', 'simulated', 'layout'}
+        'dependency', 'expected panic', 'own body', 'macro', 'a struct of C', 'a list of a C struct', 'values freed', 'simulated', 'layout'}
 # Below the other tests, whose lines are in their code.
 NEW_KIND = '''struct Pile {
     names: List<String>,
@@ -61,6 +61,7 @@ EDITS = [
     ("a test's own body", {'own body'}, {TESTS: ('i32(1 + 1) == 2', 'i32(1 + 1) == 3')}),
     ('a macro in the C header', {'macro'}, {'c.h': ('C_LIMIT 3', 'C_LIMIT 4')}),
     ('an array of a C struct', {'a struct of C'}, {'c.h': ('name[4]', 'name[8]')}),
+    ('a wider field of a C struct that is in a list', set(), {'c.h': ('short right', 'long long right')}),
     ('a C function in the header', {'C inline in the header'}, {'c.h': ('errno + 1', 'errno + 2')}),
     ('a C function', {'C', 'C by a function value', 'C by a closure', 'C by an interface', 'C by a cleanup'}, {C: ('n * 2', 'n * 3')}),
     ('C of a dependency', {'C of a dependency'}, {'local/dep/native/dep.c': ('42', '43')}),
@@ -83,14 +84,14 @@ EDITS = [
 ]
 # An edit that isn't listed reaches at most the tests of KEPT that it fails. These reach more: a test's own place and that of
 # all it runs are in its code, and an edit moves what is written below it.
-KEEPS = {'no edit': 0, 'a test gets another name': 1, 'a test is written lower down': 1, 'a test moves to another file': 1,
-         'a test is gone': 4, 'a test takes the world': 1, 'a test is in a file that is gone': 1,
+KEEPS = {'no edit': 0, 'a wider field of a C struct that is in a list': 1, 'a test gets another name': 1, 'a test is written lower down': 1, 'a test moves to another file': 1,
+         'a test is gone': 5, 'a test takes the world': 1, 'a test is in a file that is gone': 1,
          'a private field that no text names': 7, 'a line above everything': len(KEPT)}
 ROW = re.compile(r'^(pass|FAIL|cached)  (\S+) "(.*)"$', re.M)
 
 
 NEW = {'new', 'body of its own', 'another kind'}  # tests that only an edit has
-WITH_C = re.compile(r'\bc::|\btwice\b|\bTwin\b|\bClosing\b|native_answer|"(C |executable)')
+WITH_C = re.compile(r'\bc::|\bpairs\b|\btwice\b|\bTwin\b|\bClosing\b|native_answer|"(C |executable)')
 SELECTIONS = [('--name=own body',), ('--name=import',)]
 REPORT = re.compile(r'^reuse: .*\n', re.M)
 WRONG = []  # what the compiler says is wrong with the code that it kept
@@ -173,7 +174,7 @@ def lane(kova, only, has_c):
             if only not in what or not has_c and (C in edit or 'c.h' in edit or 'local/dep/native/dep.c' in edit):
                 continue
             fails, kept = None if fails is None else fails & there, KEPT & there
-            extra, before = change(root, edit)
+            extra, before, at_first = *change(root, edit), len(LINKED)
             clean = tests(kova, root, cache, extra, '--no-cache')
             warm = tests(kova, root, cache, extra)
             faults += judge(what, clean, warm)
@@ -192,6 +193,8 @@ def lane(kova, only, has_c):
                 if at.parent.name == 'testdata':
                     at.parent.rmdir()
             faults += judge(f'{what}, taken back', first, tests(kova, root, cache, {}))
+            if 'c.h' in edit:  # nothing is linked after that
+                LINKED[at_first:] = [n for n in LINKED[at_first:] if n]
             done += 1
     return faults, done
 
