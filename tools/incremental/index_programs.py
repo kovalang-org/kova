@@ -656,6 +656,33 @@ static inline app_pair app_make(int n) { app_pair p; p.a = n; p.b = 2; return p;
         # No public function of a package's first module may give what C declares.
         made.files = {path: text.replace('pub fn give', 'fn give') for path, text in made.files.items()} | {'c.h': header}
         yield made
+    # The library's code for a type of C is named in no row of the index. What it is made from lies two files down.
+    made = trap('C header, in a list', """import c
+
+fn go(n: usize) i32 {
+    var all = List<c::app_pair>.new()
+    for i in 0..<n {
+        var p = c::app_pair.zero()
+        p.b = i32(i)
+        all->push(p)
+    }
+    var sum: i32 = 0
+    for p in all {
+        sum += p.b
+    }
+    return sum
+}
+""", 'fn other() u32 {\n    return 1\n}\n',
+                ('a type below is a longer one', [('src/low.h', 'typedef int app_num;', 'typedef long long app_num;')], ()),
+                ('an array is longer', [('src/low.h', 'APP_LEN 2', 'APP_LEN 9')], ()),
+                ('a field moves', [('src/low.h', 'int b; app_num a;', 'app_num a; int b;')], ()),
+                ('a field of bits arrives', [('src/low.h', 'int b;', 'int b; unsigned c: 3;')], ()))
+    made.files |= {'c.h': '#include "src/middle.h"\n', 'src/middle.h': '#include "low.h"\n', 'src/low.h': """#define APP_LEN 2
+typedef int app_num;
+struct app_inner { char a[APP_LEN]; };
+typedef struct { struct app_inner in; int b; app_num a; } app_pair;
+""", 'cmd/made/main.kova': 'import app\n\nfn main() {\n    if app::go(3) == 5 {\n        panic("five")\n    }\n}\n'}
+    yield made
 
 
 def carried():
