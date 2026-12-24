@@ -30,7 +30,6 @@ Each job has one form, and the forms other languages use for it don't compile, e
 
 - **A test for an error whose block only returns that error must be written `try f()`.** The plain guard straight after the binding, `if x.error != null { return x.error }`, doesn't compile. A wrap, `return E.V{ cause: x.error }`, stays written out: `try` never wraps ([Errors](errors.md#errors-and-absence)).
 - **`return f()`, where `f` returns an error union, must be written `return try f()`.** Every call that can pass an error up then shows `try`. Returning a whole `T!E` local doesn't compile either.
-- **A local chosen once by a branch is a `let`, not a `var` with a replaceable starting value.** The compiler rejects a redundant starting value when it can show that the branches assign the local once, before it is read, and that the starting value can be removed or made the final `else` without losing effects. See [A value that depends on a branch](#a-value-that-depends-on-a-branch).
 - **`for true { }` must be written `for { }`.**
 
 ## Counting loops and ranges
@@ -73,8 +72,7 @@ for k > 1 { …; k = k >> 1 }          // any other step
 ### A value that depends on a branch
 
 - **A `let` may be declared with its type and no value, and is then assigned once in each branch** of an `if` or `match`, or inside a `lock`, `hold` or `taskgroup`. Every path that reaches a read has assigned it exactly once; a path that leaves needn't. It is still a `let`: a second assignment, or one inside a loop the `let` is outside of, doesn't compile; and its assignment gives it a value as a `let`'s value line does, so `s = msg` names the place, a read-only view of it ([Memory](memory.md#names-for-places)), and `s = own msg` takes it.
-- **Leave out a starting value that would always be overwritten.** If an `if` without an `else` only overrides a default, put that default in the final `else` instead. Then only the selected value is computed; for example, a clone or interpolation used as the default need not allocate on the other path.
-- **Keep `var` when the code actually changes a value.** A clamp tests the starting value, a self-update reads it, and a later assignment or writable borrow needs mutable storage. Keep the starting value before the selection if evaluating it can do I/O or fail a check, or if its inputs may change before the selection. An ordinary call is not assumed to be effect-free just because it takes no `mut` parameter or capability.
+- **A `var` may start with a default that a branch replaces**: `var sign = ""`, then `if n < 0 { sign = "-" }`, as in Go. It compiles too when every branch replaces the starting value. The `let` says that the name is chosen once, and computes only the chosen value.
 - **A `let` without a value is only for assignment across these blocks.** When the assignment is in the same block as the declaration, give the `let` its value at the declaration.
 
 A field behind an optional uses the same test and once-assigned `let`, not optional chaining:
@@ -258,7 +256,7 @@ The standard library's one way per job is in [The standard library](collections.
 - **A development build calls the loop's body through a pointer at each item**: on a hand-written lowering, 0.38× a position stepped by hand. A release build inlines both: 1.00–1.09× a hand-stepped position on a ring, 0.86–1.15× the runtime's `lines` and `split`.
 - **A recursive iterator whose loop does more than `yield x` costs a call a level on each item**: a chain 10^4 deep took about 1 ns an item with the body handed down and 22,000 ns without. A walk that must change items deep in a tree yields them unchanged and lets the loop's body change them.
 - **A guard is three lines, and every unwrap is a guard**, because a block always breaks and nothing leaves on the line of a `let`. By estimate that adds about 400 lines to the dry run's 2,543.
-- **A value that depends on a condition is six lines**: the `let`, and an `if` and an `else` that each assign it. The dry run has about ten.
+- **A value that depends on a condition is six lines**: the `let`, and an `if` and an `else` that each assign it; four with a default in a `var`. The dry run has about ten.
 - **`match` reads as an expression to a Rust writer.** The habit costs a retry and never a wrong program.
 - **Inline arms put exits mid-line, and growing a one-statement arm to two wraps it in braces**, a four-line diff.
 - **Variant narrowing gives up the check that adding a field to a variant breaks every `match`** (adding a variant still does), and a field is read at its use, so keeping its value across a change to the subject takes a `let`. A subject that is a call takes a `let` first.
@@ -292,6 +290,7 @@ The standard library's one way per job is in [The standard library](collections.
 | A ternary, `c ? a : b` | Ten values in the dry run's 2,543 lines depend on a condition. `?` and `:` already mean an optional type and a field's type, and nested ternaries need a rule of their own |
 | `let mut x = v`, as in Rust | `mut` is Kova's one mark for opening storage another name owns for writing; on every changing local it would more than double, and `let mut x = y` would sit close to a writable view, `let x: mut T = mut y`. Rust's habit reads `mut` beside a name as a changeable copy |
 | No keyword on a local, Go's and Odin's `x := v` and `x: T = v` | The left edge no longer says which lines declare: a declaration, an assignment and a call each start with a name, and `x: T := v` stacks `:` and `:=`. Reviews that rewrote functions from the cases this way ranked it below every form with a keyword |
+| An error on a `var` whose starting value the branches replace once, before any read, in favour of a `let` with no value | It refuses programs that are right as written, a form that Go and Rust writers use often, and prevents no bug |
 | `const` for a local that never changes, as in JavaScript | A `const` is worked out at compile time ([Modules](modules.md)); a local runs when its line is reached |
 | `switch` and `case` | In every language with a statement `switch` (C, Java, TypeScript, Go, Swift, C#), `break` inside it leaves the switch; here it leaves the loop, so a habit would be wrong with no error. `case` repeats a keyword on every arm |
 | `A \| B` for grouped patterns | Alternatives are a list, and a list is separated by commas |

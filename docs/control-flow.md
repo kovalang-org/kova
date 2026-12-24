@@ -25,7 +25,7 @@ section_aliases:
 - A bare `{ ... }` is not a statement. You don't need a scope block to end a borrow: the borrow ends after its last use on each path (`kova doc ownership#views`).
 - No block gives a value: `let x = if c { 1 } else { 2 }` is `if-value`, `c ? a : b` is `ternary`.
 - To choose a value, declare a typed `let` with no value and assign it once on each branch (`if`, `match`, `lock`, `hold`, `taskgroup`). Reading it on a path that didn't assign it is `unassigned`; a second assignment is `assigned-twice`; one inside a loop the `let` is outside of is `assigned-in-loop`.
-- A `var` with a starting value may be rejected as `branch-let` if the branches choose its value just once. Drop a starting value that is always overwritten, or put a separate default in the final `else`. Keep `var` for a real update, such as a clamp that reads the starting value, or when the starting value must be evaluated before the branch.
+- Or give a `var` a default that a branch may replace: `var sign = ""`, then `if n < 0 { sign = "-" }`.
 - A default for an optional is `a ?? b` (`kova doc errors#optionals`).
 - Bodies always have braces; headers take no parentheses (the formatter removes them). Layout: `kova doc syntax#layout`.
 - `return`, `break`, `continue` and `panic(...)` stand on their own line, or as the one statement of a `match` arm.

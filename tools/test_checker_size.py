@@ -1,5 +1,6 @@
 """checker_size.py: what it counts, and what fails."""
 from pathlib import Path
+import re
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
@@ -26,7 +27,7 @@ class CheckerSize(unittest.TestCase):
 
     def limit(self, lines):
         self.write('tools/checker_size.py', 0)
-        (self.root / 'tools/checker_size.py').write_text(SCRIPT.replace('\nLINES = 233_559\n', f'\nLINES = {lines}\n'))
+        (self.root / 'tools/checker_size.py').write_text(re.sub(r'(?m)^LINES = .*', f'LINES = {lines}', SCRIPT))
 
     def git(self, *args):
         subprocess.run(['git', '-c', 'user.name=t', '-c', 'user.email=t@example.com', *args], cwd=self.root, check=True,

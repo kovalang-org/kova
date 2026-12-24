@@ -447,10 +447,10 @@ class CheckBaseline(unittest.TestCase):
     def test_covers_ratchet_and_matches_reviewed_examples(self):
         root = Path('/cold')
         cases = frozen.load(root)
-        self.assertEqual(len(cases), 535)
-        self.assertEqual(sum(len(case.required) for case in cases.values()), 585)
-        self.assertEqual(sum(len(case.expectations) for case in cases.values()), 585 + 477)
-        self.assertEqual(sum(case.run_eligible for case in cases.values()), 293)
+        self.assertEqual(len(cases), 533)
+        self.assertEqual(sum(len(case.required) for case in cases.values()), 582)
+        self.assertEqual(sum(len(case.expectations) for case in cases.values()), 582 + 476)
+        self.assertEqual(sum(case.run_eligible for case in cases.values()), 292)
         for name, expected in vectors.examples().items():
             self.assertEqual(cases[name].expectations, expected)
         for step in cases['effects/files_cwd'].expectations:

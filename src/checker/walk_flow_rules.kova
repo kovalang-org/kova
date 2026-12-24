@@ -15,11 +15,6 @@ fn (s: mut Walk)->target_rules(
     let slot: usize = s.root(target)
     let local: WalkLocal = s.locals[slot - 1]
     let outside: bool = s.edges.len() != 0 && slot <= s.edges[s.edges.len() - 1].limit
-    if local.branch != 0 {
-        let whole: bool = write.op == null && !through && target == u32(slot) * 2
-        // The branches can't hold every write when one of them never runs.
-        s.locals[slot - 1].branch = s.branch_store(slot, local, whole && !outside && !s.dead)
-    }
     // A validated .* writes the caller’s storage, not a local initializer.
     if !through && target == u32(slot) * 2 {
         if local.writer && s.writer_open(slot) {
@@ -107,121 +102,6 @@ fn (s: mut Walk)->slice_storage(b: BodyInput, t: checked::Type) bool {
         s->stop(306)
     }
     return false
-}
-
-// Calls nested in a literal or under a clone matter as much as the root.
-// Only inspect written declarations already demanded by this initializer.
-fn (s: Walk).branch_calls(b: BodyInput, calls: usize) bool {
-    for i in calls..<s.called.len() {
-        // List reads can dispatch to Slice<T>.len. Resolve the installed
-        // declaration too: its short spelling is not an effect summary.
-        let sig: tables::SignatureRow!tables::RowError = b.types.signature_at(s.called[i])
-        if sig.error != null || !b.is_from_std(sig.callee.access.src) || !init_list_call(sig.name) {
-            return false
-        }
-    }
-    return true
-}
-
-// A call can be observable even when its result is discarded. Only the
-// standard list constructor and length query can be elided by this fix.
-fn (s: Walk).branch_initializer(
-    b: BodyInput,
-    src: diag::Source,
-    a: ast::Arena,
-    init: ast::ExprRef,
-    k: checked::ExprKind,
-) bool {
-    match k {
-        checked::ExprKind.Binary => return init_total(k.op, s.out.expr(k.lhs), s.out.expr(k.rhs))
-        // Anything but a number, a text or a run of them can have a `clone`
-        // or a cleanup of its own.
-        checked::ExprKind.Clone => {
-            let t: checked::Type = s.out.expr(k.operand).type
-            return init_scalar(t) || init_scalar(b.run_item(t.base()))
-        }
-        checked::ExprKind.Call => {
-            let node: ast::ExprKind = a.expr(init.strip_parens(a)).kind
-            match node {
-                ast::ExprKind.MethodCall => {
-                    let name: String = node.name.text(src)
-                    return name == "len" || name == "new"
-                }
-                _ => return false
-            }
-        }
-        checked::ExprKind.Interp => {
-            if k.out != null {
-                return false
-            }
-            for i in 0..<usize(k.pieces.count) {
-                let p: checked::Piece = s.out.piece_run(k.pieces)[i]
-                match p {
-                    checked::Piece.Value => {
-                        if !init_scalar(s.out.expr(p.expr).type) || p.places != null {
-                            return false
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            return true
-        }
-        checked::ExprKind.Local,
-        checked::ExprKind.StructLit,
-        checked::ExprKind.Variant,
-        checked::ExprKind.Int,
-        checked::ExprKind.Float,
-        checked::ExprKind.ParamFloat,
-        checked::ExprKind.TypeConstant,
-        checked::ExprKind.Bool,
-        checked::ExprKind.String,
-        checked::ExprKind.Null,
-        checked::ExprKind.Wrap,
-        checked::ExprKind.Payload,
-        checked::ExprKind.ErrorOf,
-        checked::ExprKind.ArrayLit,
-        checked::ExprKind.BorrowedItems,
-        checked::ExprKind.Field,
-        checked::ExprKind.Not,
-        checked::ExprKind.BitNot,
-        checked::ExprKind.BitsConvert,
-        checked::ExprKind.WrapConvert,
-        checked::ExprKind.CheckedConvert,
-        checked::ExprKind.Default,
-        checked::ExprKind.StrLen,
-        checked::ExprKind.StrBytes,
-        checked::ExprKind.ArraySlice,
-        checked::ExprKind.AsSlice,
-        checked::ExprKind.BytesStr,
-        checked::ExprKind.PtrNull,
-        checked::ExprKind.PtrAdd,
-        checked::ExprKind.ZeroRecord => return true
-        // Anything else can trap, move a value or run user code. The branch
-        // edit may neither discard that nor defer it to an else.
-        _ => return false
-    }
-}
-
-// Zero rules out the warning. One means no stores yet. All stores must
-// belong to a single statement in the declaring block, even when they
-// occur in sibling arms. Unlike ownership, this evidence never rolls back.
-fn (s: Walk).branch_store(slot: usize, local: WalkLocal, eligible: bool) u32 {
-    if (
-        !eligible
-        || local.state.stores != WalkStores.Unset
-        || (local.branch == 1 && (local.read || local.changed))
-    ) {
-        return 0
-    }
-    if slot > s.drops.scopes[s.drops.scopes.len() - 1].base {
-        return 0
-    }
-    let choice: u32 = s.declaring_statement(slot)
-    if local.branch == 1 || local.branch == choice {
-        return choice
-    }
-    return 0
 }
 
 fn (s: Walk).declaring_statement(slot: usize) u32 {

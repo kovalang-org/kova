@@ -17,7 +17,7 @@ ROOT = Path(__file__).resolve().parents[1]
 READS = r'src/(?:(?:checker|tables|diag)/.*|fixes)(?<!\.test)\.kova$'
 COUNTED = ('src/checker', 'src/tables', 'src/diag', 'src/fixes.kova')
 # The size after the last clean-up. It only goes down.
-LINES = 233_559
+LINES = 232_504
 
 
 def git(*args):

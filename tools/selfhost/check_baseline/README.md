@@ -34,7 +34,9 @@ Retired `errors/optionals`: it declares a type named `Pin`, which kept its files
 
 Retired `doc/doc_c_marks`: the list of a package's names has the module `kova_toml`, so the output that the case holds changed.
 
-The retained checks cover 535 cases.
+Retired `control-flow/branch_let_guards`, `control-flow/err_branch_let_only_use`: the rule they test is gone: a `var` whose starting value a branch replaces is legal. The first runs on as part of `control-flow/var_then_branch`.
+
+The retained checks cover 533 cases.
 
 ## Reading the index
 
@@ -43,11 +45,11 @@ The retained checks cover 535 cases.
 | Command shape | Equal | Prerequisite state |
 | --- | ---: | ---: |
 | Explicit `tests.txt` check | 3 | 16 |
-| Default release check | 40 | 461 |
+| Default release check | 39 | 460 |
 | Formatter writes | 16 | 0 |
-| Format probe | 526 | 0 |
+| Format probe | 524 | 0 |
 
-All 585 equality results and 477 prerequisites include the full reference observation. Only the resulting files are required to match at prerequisites. The two later formatter writes in `tooling/fmt_range_pattern` are health checks, not equality results. The separately pinned warm-array comparison and the rules for missing checked-body evidence still apply.
+All 582 equality results and 476 prerequisites include the full reference observation. Only the resulting files are required to match at prerequisites. The two later formatter writes in `tooling/fmt_range_pattern` are health checks, not equality results. The separately pinned warm-array comparison and the rules for missing checked-body evidence still apply.
 
 `-` means empty bytes. Other stdout, stderr and bodies cells are SHA-256 keys into `streams.tsv.xz`: each line is the key, a tab and a JSON string encoding the exact UTF-8 bytes. Only `world` and `cache` observations were removed from checked-bodies v3. To inspect a stream from this directory:
 
@@ -61,8 +63,8 @@ xzcat streams.tsv.xz | grep "^$key" | cut -f2- | python3 -c 'import json,sys; sy
 ## Cross-checks
 
 - All 20 explicit checks agree with their snapshot sections. `tooling/other_target` reports the invalid `linux-amd64` spelling on stderr with exit 2. The other checks have empty stderr.
-- Of 513 default checks, 297 succeed silently. The other 216 report the default snapshot diagnostics, without the `fix of` reports that `test --fixes` adds.
-- Only `tooling/err_format_first_line` reports a format diagnostic. The other 539 probes are silent. Only `modules/dev_unused_imports` prints warnings on both formatter writes.
+- Of 499 default checks, 288 succeed silently. The other 211 report the default snapshot diagnostics, without the `fix of` reports that `test --fixes` adds.
+- Only `tooling/err_format_first_line` reports a format diagnostic. The other 523 probes are silent. Only `modules/dev_unused_imports` prints warnings on both formatter writes.
 - `modules/err_import_apply` adds three imports, `modules/err_import_apply_unused` removes unused imports in three files and `tooling/err_apply_in_copy` adds `own`. The next check sees each repair, the fresh formatter copy does not. `modules/err_import_apply_words` declines the repair without writing.
 - Both observations in `c-abi/c_cc_unstartable` preserve the bytes of `cc` and `not-a-program` without their executable bits. `c-abi/err_c_left_out_link` records a regular copy of the linked header. The cwd link above is the only scratch change.
 
