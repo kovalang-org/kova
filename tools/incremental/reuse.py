@@ -246,6 +246,12 @@ def image(dump):
     return {'functions': functions, 'order': order}
 
 
+def whole_below(path):
+    """The file that a small one of a worktree rests on (src/reuse/reuse.kova), which is of no use without it."""
+    compiler, place, *digest = path.name.split('-')
+    return path.with_name('-'.join([compiler, place[:16], *digest])) if digest and len(place) == 32 else None
+
+
 class Runner:
     """Runs one command on a program. The store is filled in one directory and reused in another, as worktrees do."""
 
@@ -283,7 +289,7 @@ class Runner:
         env = self.env | (switches(self.stores[way], way) if reuse else switches(self.stores['record'], on=False))
         if reuse and self.program.limits:
             env['KOVA_INTERNAL_REUSE_MIN'] = '1'
-        if command == 'check' and not reuse:
+        if command in ('check', 'build') and not reuse:
             env |= PROVE_READS
         if command == 'test':
             env['KOVA_INTERNAL_RESULT_HASHES'] = str(self.dump)
@@ -523,7 +529,7 @@ class Lanes:
                     left = [path for path in runner.stored(way) if path not in there]
                     if self.chain or program.chained:  # the next is from this one alone, or, where it left none, from what this one was from
                         if left:
-                            for path in there - set(left):
+                            for path in there - set(left) - {whole_below(path) for path in left}:
                                 path.unlink(missing_ok=True)
                         continue
                     if left and there and not program.together:
