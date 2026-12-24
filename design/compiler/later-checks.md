@@ -73,6 +73,17 @@ What the C side and the link take from a program is the same in both builds, for
 | `std`'s C and the runtime | what the image imports, and the package's C objects | the same |
 | Errors and their places | all of the above | a clean build: whatever the C compiler or the link refuses with kept code in the image is thrown away, unprinted |
 
+What the image needs of the runtime for some of its code is asked of the finished image, in a clean build too, since only that is the same in both: the plan of a build with kept code lacks what that code does, and the checker's reach has functions that nothing links, as the copy of a type that nobody copies. `order_image` notes it where it finds that no definition has a name, so it costs no look of its own.
+
+| | How it is decided |
+|---|---|
+| Whether `main` reads the hash seed at the start | `main` is made first, by what the plan says, and once more if the image says otherwise (`correct_start`) |
+| The I/O backend, and the note that names the `#c(thread_bound)` functions | after the image is made: by those that it has, and by whether it makes a simulated world (`Eligibility.of`) |
+| Whether a `#c(blocks)` function gets the wrapper that hands it to the pool | it always does with a system link and real I/O: on threads the wrapper calls the body itself |
+| Whether `run` and `test` may do without an executable file, as code asks for the program's own | before there is an image, so it may say yes too often, never too seldom (`KeptCode.reads_own_file`): that decides how the program runs, not what it is |
+
+A release image keeps no code, and its optimiser may put a function's code in its caller, so there the plan and the checker's reach decide.
+
 The code also names the operators whose bodies are part of it (`note_inlined`). Nothing was found that needs this, as an edited operator marks its type and that marks whoever uses it; it stays because only it says so of the code itself.
 
 ### Tests
@@ -81,7 +92,7 @@ The code also names the operators whose bodies are part of it (`note_inlined`). 
 
 - **Every test is in the image**, so that the list, the order and the count are those of a clean run. One that is as it was is there without its body: the slice has its head alone, from which its row is made (`checker/test_image.kova`), and its code is linked like any other. What it leads to is what its code names (`reach_kept_tests` in `checker/kept_code.kova`).
 - **Whether a test ran before** is asked of the finished image, kept code included, and not of the index: `test_cache.kova` keys a pass by a digest of all code that the test leads to (`src/reach/`). The key is of what is linked, not of what should be: if stale code were taken as good, the old pass would be found for it. So a pass rests on `Program.stale_code` as much as the image does, and the lane `tools/incremental/test_passes.py` changes a test's outcome by each road that an edit has.
-- **What the key can't see** is kept with the code. A test that leads to a function using a raw pointer keeps no pass, and nothing in the code tells that, so each definition says it of itself (`Made.raw_pointer`). What else decides how tests run is read from the names that kept code has (`KeptCode.needs`).
+- **What the key can't see** is kept with the code. A test that leads to a function using a raw pointer keeps no pass, and nothing in the code tells that, so each definition says it of itself (`Made.raw_pointer`). What else decides how tests run is read from the finished image, or from the names that kept code has (`KeptCode.reads_own_file`).
 
 ## When you change the checker
 

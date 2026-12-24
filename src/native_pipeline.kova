@@ -162,6 +162,19 @@ struct ImageBuild {
     // What a release pack in the making offers, by name, and what callers learn of each.
     offered: Map<String, opt::Access> = Map<String, opt::Access>.new(),
     makers: ?Makers = null,
+    main: ?WrittenStart = null,
+    // What the code of a finished development image needs of the runtime.
+    needs: ?std_assets::PackFlags = null,
+}
+
+// How a program's C `main` is made.
+struct WrittenStart {
+    spec: core::Startup,
+    result: ?core::Lane,
+    display: ?u32,
+    shape: u32,
+    // Whether it reads the hash seed.
+    seeds: bool,
 }
 
 pub fn NativePipeline.new() NativePipeline {
@@ -334,6 +347,7 @@ pub fn (w: mut NativePipeline)->written(
     try w.native->emit_cleanups(w.plan, m, targets, null, pack, mut bodies, mut result)
     try w->compile_called_operators(m, settings, targets, pack, mut result)
     try result->finish(settings, roots, pack, mut w.stored)
+    try w.native->correct_start(w.plan, settings, mut result)
     return result.out
 }
 
@@ -536,12 +550,15 @@ fn (result: mut ImageBuild)->finish(
         }
     }
     let count = u32(made.len())
-    let ordered: List<u32>!image::WireError = order_image(mut result.out, from, pack, mut stored)
+    let ordered: OrderedImage!image::WireError = order_image(mut result.out, from, pack, mut stored)
     if ordered.error != null {
         return NativeFault.PackWire{ fault: ordered.error }
     }
     if result.makers != null {
-        result.makers->arrange(ordered, count, stored)
+        result.makers->arrange(ordered.order, count, stored)
+    }
+    if !settings.plan.release {
+        result.needs = ordered.needs
     }
 }
 
@@ -962,16 +979,57 @@ fn (b: mut NativeBackend)->emit_startup(
     if logical == null {
         return NativeFault.Refused{ row: STARTUP, reason: "missing startup root shape" }
     }
-    let root: core::Shape = plan.shapes.shape(logical)
+    let main = WrittenStart{
+        spec: own spec,
+        result: plan.shapes.shape(logical).result,
+        display: display_entry,
+        shape: id,
+        seeds: needs_hash_seed(plan, m),
+    }
+    try b->compile_start(plan, settings, main, adapter_only, mut out)
+    out.main = own main
+}
+
+// The plan's word on the hash seed holds for a release image. A development image has code that no
+// plan has seen, from an earlier build, and lacks some that a plan has: once it is finished its own
+// code tells, so that `main` is the same whoever made the rest.
+fn (b: mut NativeBackend)->correct_start(
+    plan: core::Plan,
+    settings: NativeSettings,
+    out: mut ImageBuild,
+) !NativeFault {
+    var main: ?WrittenStart = mem::replace(mut out.main, null)
+    let needs: ?std_assets::PackFlags = out.needs
+    if main == null || needs == null || main.seeds == needs.seed {
+        return
+    }
+    main.seeds = needs.seed
+    let at = u32(out.out.rows.fragments().len())
+    try b->compile_start(plan, settings, main, false, mut out)
+    var order = List<u32>.from([at])
+    for i in 1..<at {
+        order->push(i)
+    }
+    out.out.rows->arrange(order)
+}
+
+fn (b: mut NativeBackend)->compile_start(
+    plan: core::Plan,
+    settings: NativeSettings,
+    main: WrittenStart,
+    adapter_only: bool,
+    out: mut ImageBuild,
+) !NativeFault {
+    let id: u32 = main.shape
     var g = core::Graph.new()
     var p = core::Payloads.new()
-    spec.lower(
-        root.result,
+    main.spec.lower(
+        main.result,
         settings.plan.trace,
         settings.start_checked_heap(),
         settings.plan.system_link,
-        needs_hash_seed(plan, m),
-        display_entry,
+        main.seeds,
+        main.display,
         mut g,
         mut p,
     )
@@ -1017,7 +1075,7 @@ fn needs_hash_seed(p: core::Plan, m: checked::Module) bool {
     }
     // Every entry is read, wherever the first with a seed stands: the order they were requested
     // in is no part of the answer.
-    var needed: bool = m.linked.seed
+    var needed: bool = false
     for job in p.entry_rows() {
         let flags: ?std_assets::PackFlags = planned_function(p, m, job.function).pack_flags
         needed = needed || (flags != null && flags.seed)

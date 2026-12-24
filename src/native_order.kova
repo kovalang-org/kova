@@ -20,17 +20,25 @@ struct Walk {
     order: List<u32> = List<u32>.new(),
     // Imported definitions to visit, the next one last.
     stack: List<u32> = List<u32>.new(),
+    needs: std_assets::PackFlags = std_assets::PackFlags{ .. },
+}
+
+struct OrderedImage {
+    // The place that each definition had.
+    order: List<u32>,
+    // What the image's own code needs of the runtime.
+    needs: std_assets::PackFlags,
 }
 
 // Order the image, and add what it imports from `stored` or from `pack`. The fragments `roots` come
 // first, in that order (start-up, or the tests and their table), then the exports C calls, by name.
-// What no root reaches is left out. Gives the place that each definition had.
+// What no root reaches is left out.
 fn order_image(
     code: mut image::Packet<image::Image>,
     roots: []u32,
     pack: ?std_assets::Pack,
     stored: mut ?StoredCode,
-) List<u32>!image::WireError {
+) OrderedImage!image::WireError {
     var w = Walk{ names: link::Names.new(), .. }
     var exports = List<Exported>.new()
     let made: usize = code.rows.fragments().len()
@@ -64,7 +72,7 @@ fn order_image(
         }
     }
     code.rows->arrange(w.order)
-    return w.order
+    return OrderedImage{ order: own w.order, needs: w.needs }
 }
 
 struct Exported {
@@ -153,6 +161,7 @@ fn (w: mut Walk)->resolve(
         return w.defines[id]
     }
     if pack == null {
+        w->note_runtime(code, name)
         return UNDEFINED
     }
     let record: ?std_assets::PackRecord = pack.find(
@@ -161,11 +170,23 @@ fn (w: mut Walk)->resolve(
         name.hash,
     )
     if record == null {
+        w->note_runtime(code, name)
         return UNDEFINED
     }
+    w.needs.threaded = w.needs.threaded || record.flags.threaded
     let from = usize(record.body)
     let end: usize = try code.rows->read_fragment(pack.bytes(), from, true)
     try image::own_pack_fragment(mut code, w.placed.len(), pack.bytes(), [from, end])
     try w->define(code)
     return w.defines[id]
+}
+
+// A name that no definition of the image has.
+fn (w: mut Walk)->note_runtime(code: image::Packet<image::Image>, name: image::Name) {
+    let more: std_assets::PackFlags = std_assets::name_needs(
+        code.bytes(name.scope),
+        code.bytes(name.spelling),
+        null,
+    )
+    w.needs = std_assets::PackFlags.of_bits(w.needs.bits() | more.bits())
 }

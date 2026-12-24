@@ -285,15 +285,25 @@ def put(root, files):
                 (root / path).write_bytes(data)
 
 
-def image(dump):
-    """A test image's functions by name, and the order of its parts."""
+# What a command says that throws away its image with kept code, since the C side of the program's file can't do for it, and starts over.
+THROWN = 'reuse: the C side is a clean build\'s to tell'
+
+
+def image(dump, thrown=0):
+    """A test image's functions by name, and the order of its parts; not those of the first `thrown` images. The lines are sorted, and those of
+    functions don't name their image: of these it leaves the ones with code that the last image has."""
     functions, order = {}, {}
     for line in dump.splitlines():
         kind, *row = line.split('\t')
         if kind == 'frag':
             functions.setdefault(' '.join(row[:2]), []).append(row[3:])
-        else:
+        elif kind != 'frag-order':
             order[' '.join([kind, *row[:3]])] = row[3:]
+        elif (nth := int(row[0]) - thrown) > 0:
+            order[' '.join([kind, str(nth), *row[1:3]])] = row[3:]
+    if thrown:
+        left = {row[0] for row in order.values() if row}
+        functions = {name: kept for name, rows in functions.items() if (kept := [row for i, row in enumerate(rows) if row[0] in left and row not in rows[:i]])}
     return {'functions': functions, 'order': order}
 
 
@@ -355,7 +365,7 @@ class Runner:
                     for p in (cwd / 'kova-out').rglob('*') if p.is_file()}
         dump = self.dump.read_text(errors='replace') if self.dump.exists() else ''
         parts = {'exit': code, 'output': steady(out), 'diagnostics': WORK.sub('/kova-objects', steady(REPORT.sub('', err))), 'sources': tree(root),
-                 'products': products, **image(dump)}
+                 'products': products, **image(dump, err.count(THROWN))}
         return Result(parts, ''.join(REPORT.findall(err)))
 
 
@@ -1097,6 +1107,47 @@ def passes():
     return Program('passes', files, [Edit(what, edited(files, change)) for what, change in texts], run_tests=True, must_build=True)
 
 
+def needs():
+    """What an image needs of the runtime for some of its code: the hash seed read at the start, an I/O backend. In a body that is kept, it
+    must be found; in one that nothing calls, as an operator of a type of which a kept body holds values, it must not."""
+    kinds = [
+        ('a hash seed', 'import std\n', 'fn made() u64 {\n    var m = Map<u64, u64>.new()\n    m->put(1, 2)\n    return m.get(1) ?? 0\n}\n', {}),
+        ('a simulated world', 'import std\nimport std::testing\n', 'fn made() u64 {\n    let sim = testing::World.new(1)\n    sim.set_parallelism(3)\n    let io: std::Io = sim.io()\n'
+         '    let cpu = io.cpu()\n    return u64(cpu.parallelism())\n}\n', {}),
+        ('a thread-bound C function', 'import c\nimport std\n', '#c(thread_bound)\nfn made() u64 {\n    return c::two()\n}\n',
+         {'c.h': '#include <stdint.h>\nstatic inline uint64_t two(void) { return 2; }\n'})]
+    for what, imports, made, more in kinds:
+        used = f'{imports}\n{made}\nfn kept() u64 {{\n    return made() + 1\n}}\n\nstruct Held implements std::Equality {{\n    s: String,\n}}\n\n' \
+            'fn (a: Held) == (b: Held) bool {\n    return u64(a.s.len() + b.s.len()) == made()\n}\n\nfn count(all: []Held) u64 {\n    return u64(all.len())\n}\n\n' \
+            'fn held() u64 {\n    return count([])\n}\n'
+
+        def program(value, other=1):
+            return {'kova.toml': 'name = "needs"\nversion = "0.1.0"\n', 'src/used.kova': used, **more,  # noqa: B023
+                    'src/gate.kova': f'fn gate() u64 {{\n    return {value}\n}}\n', 'src/other.kova': f'fn other() u64 {{\n    return {other}\n}}\n',
+                    'src/gate.test.kova': 'import std::testing\n\ntest "gate" {\n    testing::expect(gate() < 9)\n}\n',
+                    'src/main.kova': 'import std\nimport std::stdout\n\nfn main(io: std::Io) !std::IoError {\n    try stdout::print("${gate()} ${other()}\\n", io)\n}\n'}
+
+        ways = {'a kept body': 'kept()', 'a type held': 'held()'}
+        yield Program(f'{what}, by nothing', program('u64(1)'), [Edit(f'{what}: by {way}', program(value)) for way, value in ways.items()], run_tests=True, must_build=True)
+        for way, value in ways.items():
+            yield Program(f'{what}, by {way}', program(value), [Edit(f'{what}: by {way}, and another body', program(value, 2))], run_tests=True, must_build=True)
+
+
+def dropped_hash():
+    """A map that is still there when nothing puts into it any more: its copy, which nothing calls, would hash."""
+    main, kinds = 'src/main.kova', 'src/kinds.kova'
+    files = {
+        'kova.toml': 'name = "totals"\nversion = "0.1.0"\n',
+        kinds: 'import std\n\nenum Kind implements std::Equality, std::Hash {\n    Small,\n    Large,\n}\n\nstruct Counts {\n    files: u64,\n    lines: u64,\n}\n\n'
+        'fn kind(n: u64) Kind {\n    if n > 9 {\n        return Kind.Large\n    }\n    return Kind.Small\n}\n',
+        main: 'import std\nimport std::stdout\n\nfn add(totals: mut Map<Kind, Counts>, n: u64) {\n    totals->put(kind(n), Counts{ files: 1, lines: n })\n}\n\n'
+        'fn collect() List<Map<Kind, Counts>> {\n    var all = List<Map<Kind, Counts>>.new()\n    all->push(Map<Kind, Counts>.new())\n    return all\n}\n\n'
+        'fn main(io: std::Io) !std::IoError {\n    var all = collect()\n    add(mut all[0], 12)\n'
+        '    try stdout::print("${all[0].len()}\\n", io)\n}\n'}
+    gone = edited(files, [(main, '    totals->put(kind(n), Counts{ files: 1, lines: n })\n', '    if n == 2 && totals.len() == 9 {\n        panic("none")\n    }\n')])
+    return Program('totals', files, [Edit('the last use of a hash goes', gone)], run_tests=True, must_build=True)
+
+
 def unread():
     """A file that stays the same, whose bodies an earlier check left unread, has a say in what is said of others."""
     names, uses, main = 'src/names.kova', 'src/uses.kova', 'src/main.kova'
@@ -1450,6 +1501,8 @@ def written(kova, commands=('check',), **_):
     yield large_file()
     yield marked_for_code()
     yield passes()
+    yield from needs()
+    yield dropped_hash()
     yield endless()
     yield unread()
     yield callers()

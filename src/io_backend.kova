@@ -6,6 +6,7 @@ import std::stderr
 import std::stdout
 import kova_compiler::checked
 import kova_compiler::host
+import kova_compiler::image
 import kova_compiler::link
 import kova_compiler::target
 
@@ -33,8 +34,9 @@ pub fn select(
     entry: Entry,
     t: target::Target,
     force_threaded: bool,
+    probe: ?NativeProbe,
 ) Eligibility {
-    return Eligibility.of(module, entry, chooses(t) && !force_threaded)
+    return Eligibility.of(module, entry, chooses(t) && !force_threaded, probe)
 }
 
 // Report only after the system link succeeds. A shipped runtime never refuses.
@@ -81,8 +83,38 @@ pub enum Eligibility {
     },
 }
 
-// From the checker's conservative reach, including std and the selected tests.
-pub fn Eligibility.of(module: checked::Module, entry: Entry, candidate: bool) Eligibility {
+// Whether the image has a definition of `f`, or a call of it.
+fn (p: NativeProbe).defines(m: checked::Module, f: checked::Function) bool {
+    if f.identity == null {
+        return false
+    }
+    let spelling: []u8 = m.text(f.identity)
+    let hash: u64 = image::spelling_hash(spelling)
+    for fragment in p.emitted.rows.fragments() {
+        for symbol in p.emitted.rows.symbols(fragment) {
+            let name: ?image::Name = link::symbol_name_of(symbol)
+            if (
+                name != null
+                && name.hash == hash
+                && p.emitted.bytes(name.spelling) == spelling
+                && p.emitted.bytes(name.scope) == "kova".bytes()
+            ) {
+                return true
+            }
+        }
+    }
+    return false
+}
+
+// Of a development image from its finished code, so that a build that links kept code comes to what
+// a clean one does. Of any other from the checker's conservative reach, including std and the
+// selected tests: a release build may put a marked function's code in its caller.
+pub fn Eligibility.of(
+    module: checked::Module,
+    entry: Entry,
+    candidate: bool,
+    probe: ?NativeProbe,
+) Eligibility {
     if !candidate || entry == Entry.Library {
         return Eligibility.NotConsidered
     }
@@ -94,10 +126,20 @@ pub fn Eligibility.of(module: checked::Module, entry: Entry, candidate: bool) El
             }
         }
     }
-    if module.linked.threaded {
-        return Eligibility.NotConsidered
+    var simulated: bool = false
+    if probe != null && probe.needs != null {
+        if probe.needs.threaded {
+            return Eligibility.NotConsidered
+        }
+        simulated = probe.needs.simulated
+        for p in module.prefix_function_rows() {
+            probe.linked_site(module, p.function, mut sites)
+        }
+        for f in module.function_rows() {
+            probe.linked_site(module, f, mut sites)
+        }
+        return Eligibility.from(own sites, simulated)
     }
-    var simulated: bool = module.linked.simulated
     for p in module.prefix_function_rows() {
         let seen: ?Eligibility = function_backend(module, p.function, mut sites, mut simulated)
         if seen != null {
@@ -110,6 +152,10 @@ pub fn Eligibility.of(module: checked::Module, entry: Entry, candidate: bool) El
             return seen
         }
     }
+    return Eligibility.from(own sites, simulated)
+}
+
+fn Eligibility.from(sites: own List<Site>, simulated: bool) Eligibility {
     if sites.len() != 0 {
         return Eligibility.Threaded{ sites: own sites }
     }
@@ -117,6 +163,23 @@ pub fn Eligibility.of(module: checked::Module, entry: Entry, candidate: bool) El
         return Eligibility.Simulated
     }
     return Eligibility.Eligible
+}
+
+// Records where `f` is marked, if it is thread-bound and part of the image.
+fn (p: NativeProbe).linked_site(
+    module: checked::Module,
+    f: checked::Function,
+    sites: mut List<Site>,
+) {
+    if (
+        f.c_call_mark == checked::CallMark.ThreadBound
+        && f.c_mark_site != null
+        && f.reached
+        && !f.generic
+        && p.defines(module, f)
+    ) {
+        put_site(mut sites, f.c_mark_site, false)
+    }
 }
 
 // Records what function `f` says of the backend; `NotConsidered` where a packed function
