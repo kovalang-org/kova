@@ -403,6 +403,12 @@ def conditional_imports():
     yield Trap('a function that is declared again', {'kova.toml': MANIFEST, DECL: 'pub struct Item {\n    pub n: u32,\n}\n', 'src/other.kova': second.format('u32', 'i.n'),
                                                     USE: 'pub fn (i: Item).go() u32 {\n    return i.second() + 1\n}\n'},
                [Try('before the first', [('src/again.kova', None, second.format('bool', 'i.n == 0'))], ('duplicate-function', 'operand-type'))])
+    # The operator's own text doesn't say that its body is read where a type's instance needs it.
+    label = 'pub struct Label<T> implements std::Equality if T: std::Equality {\n    pub tag: u32,\n    pub value: T,\n}\n\n' \
+        'pub fn (a: Label<T: std::Equality>) == (b: Label<T>) bool {\n    return a.tag == b.tag && a.value == b.value\n}\n'
+    yield Trap('an operator with a type parameter, behind an error', {'kova.toml': MANIFEST, DECL: 'import std\n\npub struct Item {\n    pub n: u8,\n}\n\n' + label,
+                                                                       USE: 'pub fn go(n: u32) bool {\n    let i = Item{ n: n }\n    let l = Label<u32>{ tag: i.n, value: 2 }\n    return l == l\n}\n'},
+               [Try('the error goes', [(DECL, 'u8', 'u32')])], quiet=False)
     # A body asks no operator whose right operand is another, so the proof has nothing to say of it.
     span = 'pub struct Span {\n    pub n: u32,\n}\n\npub fn (a: Span) + (b: Span) Span {\n    return Span{ n: a.n + b.n }\n}\n'
     mark = 'import app::low\n\npub struct Mark {\n    pub n: u32,\n}\n\npub fn (a: low::Span) + (b: Mark) Mark {\n    return Mark{ n: a.n + b.n }\n}\n'
