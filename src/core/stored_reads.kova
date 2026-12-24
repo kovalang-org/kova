@@ -20,12 +20,8 @@ fn (w: mut BodyLowering)->project_payload(
 ) Repr!LowerFault {
     var arm = checked::ValueType{ source: ty.source, mode: wrapper.mode }
     match value {
-        Repr.Place => {
-            if value.nullable {
-                return Repr.Place{ address: value.address, nullable: false }
-            }
-            arm.mode = checked::Mode.Value
-        }
+        Repr.Nullable => return Repr.Place{ address: value.payload }
+        Repr.Place => arm.mode = checked::Mode.Value
         _ => {}
     }
     let base: ?ValueId = value.address()
@@ -40,8 +36,8 @@ fn (w: mut BodyLowering)->project_payload(
             _ => {}
         }
     }
-    if place && !held.is_address() {
-        return Repr.Place{ address: projected, nullable: false }
+    if place && !held.is_pointer() {
+        return Repr.Place{ address: projected }
     }
     return try w->read_stored(m, plan, ty, arm, projected)
 }
@@ -62,7 +58,7 @@ fn (w: mut BodyLowering)->read_stored_into(
             && decl != null
             && decl.slice == null
             && decl.array == null
-            && !layout.is_address()
+            && !layout.is_pointer()
             && !layout.is_lane()
             && decl.interface_ == null
         ) {
@@ -121,17 +117,15 @@ fn (w: mut BodyLowering)->read_stored(
     if try w->same_repr(m, plan, ty, stored) {
         return try w->snapshot(m, plan, ty, want, source, false)
     }
-    if !nullable_layout(stored, have) {
-        match have {
-            Layout.Address => {
-                let held = checked::ValueType{ source: have.stored, .. }
-                let address: ValueId = w->read(Lane.Ptr, source)
-                return try w->read_stored(m, plan, ty, held, address)
-            }
-            _ => {}
+    match have {
+        Layout.Address => {
+            let held = checked::ValueType{ source: have.stored, .. }
+            let address: ValueId = w->read(Lane.Ptr, source)
+            return try w->read_stored(m, plan, ty, held, address)
         }
+        _ => {}
     }
-    if nullable_layout(ty, want) {
+    if want.is_nullable() {
         let payload = checked::ValueType{ source: ty.source.item(), mode: ty.mode }
         let inner = checked::ValueType{ source: stored.source.item(), mode: stored.mode }
         let read: Repr = try w->read_stored(m, plan, payload, inner, source)
@@ -145,7 +139,7 @@ fn (w: mut BodyLowering)->read_stored(
             Lane.Ptr,
             Op.Select{ cond: present, yes: address, no: absent },
         )
-        return Repr.Place{ address: pointer, nullable: true }
+        return Repr.Nullable{ payload: pointer }
     }
     match want {
         Layout.Address => {
@@ -155,7 +149,7 @@ fn (w: mut BodyLowering)->read_stored(
                 return LowerFault.BadFacts
             }
             w.graph->expose(source)
-            return Repr.Place{ address: source, nullable: false }
+            return Repr.Place{ address: source }
         }
         Layout.Object => {}
         _ => return LowerFault.BadFacts
@@ -251,14 +245,9 @@ fn (w: mut BodyLowering)->stored_present(
     layout: Layout,
     source: ValueId,
 ) ValueId!LowerFault {
-    if nullable_layout(stored, layout) {
-        let pointer: ValueId = w->read(Lane.Ptr, source)
-        return try w->optional_present(
-            m,
-            stored.source,
-            stored.mode,
-            Repr.Place{ address: pointer, nullable: true },
-        )
+    if layout.is_nullable() {
+        let view: Repr = try layout.held(w->read(Lane.Ptr, source), stored.mode)
+        return try w->optional_present(m, stored.source, stored.mode, view)
     }
     let object: Repr = held_object(source, stored.mode)
     return try w->optional_present(m, stored.source, stored.mode, object)
@@ -318,9 +307,4 @@ fn (w: mut BodyLowering)->same_repr(
         return false
     }
     return w->value_layout(m, plan, a.source, a.mode) == w->value_layout(m, plan, b.source, b.mode)
-}
-
-// A nullable view of an optional: the payload's address, or null.
-fn nullable_layout(ty: checked::ValueType, layout: Layout) bool {
-    return ty.source.is_optional() && layout == Layout.Address{ stored: ty.source.item() }
 }

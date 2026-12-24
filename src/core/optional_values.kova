@@ -18,7 +18,7 @@ fn (t: mut Types)->optional_home(
         return null
     }
     if layout == ValueLayout.NullableAddress {
-        return Layout.Address{ stored: item }
+        return Layout.Nullable{ payload: item }
     }
     // A read view of a record that views copy is a tagged home like its value's;
     // any other record view is its address.
@@ -51,7 +51,7 @@ fn (w: mut BodyLowering)->optional_of_nullable(
         && decl != null
         && decl.array == null
         && !decl.needs_drop
-        && !layout.is_address()
+        && !layout.is_pointer()
     )
     if !split {
         w->zero_bytes(home, extent)
@@ -68,7 +68,7 @@ fn (w: mut BodyLowering)->optional_of_nullable(
     let done: BlockId = w.graph->block([])
     w.graph->end(Term.Branch{ cond: some, yes: yes, no: no ?? done })
     w.graph->begin(yes)
-    let held = Repr.Place{ address: pointer, nullable: false }
+    let held = Repr.Place{ address: pointer }
     try w->install(m, plan, payload, layout, home, held)
     if niche == Niche.None {
         let tag: ValueId = w.graph->constant(Lane.Bool, 1)
@@ -134,7 +134,7 @@ fn (w: mut BodyLowering)->optional_some(
     if layout == null {
         return LowerFault.BadPlan
     }
-    if nullable_layout(ty, layout) {
+    if layout.is_nullable() {
         return try value.as_payload()
     }
     return try w->optional_some_at(m, plan, ty, w->reserve(ty, layout), value)
@@ -143,14 +143,9 @@ fn (w: mut BodyLowering)->optional_some(
 // The present optional of a payload read where it lies: that place's address.
 fn (v: Repr).as_payload() Repr!LowerFault {
     match v {
-        Repr.Place => {
-            if !v.nullable {
-                return Repr.Place{ address: v.address, nullable: true }
-            }
-        }
-        _ => {}
+        Repr.Place => return Repr.Nullable{ payload: v.address }
+        _ => return LowerFault.BadFacts
     }
-    return LowerFault.BadFacts
 }
 
 fn (w: mut BodyLowering)->optional_some_at(
@@ -250,23 +245,23 @@ fn (w: mut BodyLowering)->optional_present(
     mode: checked::Mode,
     value: Repr,
 ) ValueId!LowerFault {
-    if value.is_absent() {
-        return w.graph->emit(Lane.Bool, Op.Iconst{ bits: 0 })
-    }
-    let base: ?ValueId = value.address()
-    if base == null || !source.is_optional() {
+    if !source.is_optional() && !value.is_absent() {
         return LowerFault.BadFacts
     }
     var ty = checked::ValueType{ source: source, mode: mode }
+    let base: ValueId
     match value {
+        Repr.Absent => return w.graph->emit(Lane.Bool, Op.Iconst{ bits: 0 })
+        Repr.Nullable => {
+            let nil: ValueId = w.graph->null_address()
+            return w.graph->compare(Comparison.Ne, value.payload, nil)
+        }
         Repr.Place => {
-            if value.nullable {
-                let nil: ValueId = w.graph->null_address()
-                return w.graph->compare(Comparison.Ne, base, nil)
-            }
+            base = value.address
             ty = value_mode(ty)
         }
-        _ => {}
+        Repr.Object => base = value.address
+        _ => return LowerFault.BadFacts
     }
     // The cleanup emitter tests the same null pointer, zero field or tag.
     let present: ValueId!PlanFault = w.graph->present(w.types.plan, m, ty, base)
@@ -321,11 +316,7 @@ fn (w: mut BodyLowering)->optional_default(
     w.graph->begin(keep)
     var scalar: ?ValueId = null
     if !value.is_absent() {
-        let base: ?ValueId = value.address()
-        if base == null {
-            return LowerFault.BadFacts
-        }
-        let projected: Repr = try w->active_payload(m, plan, ty, held, value, base)
+        let projected: Repr = try w->active_payload(m, plan, ty, held, value)
         if home != null {
             try w->install(m, plan, ty, layout, home, projected)
         } else if lane != null {
@@ -355,18 +346,18 @@ fn (w: mut BodyLowering)->active_payload(
     ty: checked::ValueType,
     held: checked::ValueType,
     value: Repr,
-    base: ValueId,
 ) Repr!LowerFault {
     var stored = checked::ValueType{ source: held.source.item(), mode: held.mode }
+    let base: ValueId
     match value {
+        Repr.Nullable => return Repr.Place{ address: value.payload }
         Repr.Place => {
-            if value.nullable {
-                return Repr.Place{ address: base, nullable: false }
-            }
             // The place holds the optional itself, not a view of it.
             stored = value_mode(stored)
+            base = value.address
         }
-        _ => {}
+        Repr.Object => base = value.address
+        _ => return LowerFault.BadFacts
     }
     return try w->read_stored(m, plan, ty, stored, base)
 }

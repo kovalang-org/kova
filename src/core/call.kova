@@ -217,12 +217,10 @@ fn (w: mut BodyLowering)->call_turn(
         }
         out = w->emit_callable_call(c.target.entry, values, site, code, prototype, result, out)
         try w->lend_view(m, plan, c, values)
-        let given: ?checked::ValueType = w->address_result(m, body, plan, c)
+        let given: ?Layout = w->address_result(m, body, plan, c)
         if given != null {
-            out = Repr.Place{
-                address: try w->lane_of(Lane.Ptr, out ?? Repr.Unit),
-                nullable: w->nullable_value(m, plan, given),
-            }
+            let address: ValueId = try w->lane_of(Lane.Ptr, out ?? Repr.Unit)
+            out = try given.held(address, checked::Mode.Value)
         }
     }
     w->write_back(c.site)
@@ -335,7 +333,7 @@ fn (w: mut BodyLowering)->lent_argument(
         return false
     }
     let layout: ?Layout = w->value_layout(m, plan, ty.source, ty.mode)
-    if layout == null || layout == Layout.Unit || layout.is_address() || layout.is_lane() {
+    if layout == null || layout == Layout.Unit || layout.is_pointer() || layout.is_lane() {
         return false
     }
     let stored = checked::ValueType{ source: ty.source, .. }
@@ -398,7 +396,7 @@ fn (w: mut BodyLowering)->place_lies(
                     _ => {}
                 }
                 let held: ?Layout = w->value_layout(m, plan, base.source, base.mode)
-                if held == null || held.is_address() {
+                if held == null || held.is_pointer() {
                     behind = true
                 }
                 continue
@@ -409,7 +407,7 @@ fn (w: mut BodyLowering)->place_lies(
         if (
             behind
             || address == null
-            || cell.layout.is_address()
+            || cell.layout.is_pointer()
             || usize(address.index) < plan.inputs.len()
         ) {
             return Lies.Behind
@@ -418,9 +416,17 @@ fn (w: mut BodyLowering)->place_lies(
     }
 }
 
-// A plain by-value operand travels in a lane or in the caller's copy. A
-// detached read already made that copy; literals and call results did not.
-fn (w: mut BodyLowering)->push_call_operand(
+fn (w: mut BodyLowering)->push_operand(v: Repr) !LowerFault {
+    match v {
+        Repr.Callable => w.operands->append([v.code, v.context])
+        _ => w.operands->push(try v.passed())
+    }
+}
+
+// An operand as its formal's layout holds it. A plain by-value one travels in
+// a lane or in the caller's copy. A detached read already made that copy;
+// literals and call results did not.
+fn (w: mut BodyLowering)->formal_operand(
     m: checked::Module,
     body: Lowered,
     call: CallTurn,
@@ -428,7 +434,7 @@ fn (w: mut BodyLowering)->push_call_operand(
     v: Repr,
     plan: BodyPlan,
     address: bool,
-) !LowerFault {
+) Repr!LowerFault {
     let b: checked::Bodies = m.bodies
     let row: checked::Boundary = b.fact_rows().boundaries_at(body.facts, call.site)[usize(ordinal)]
     let input: checked::ValueRow = try value_of(b, body, row.input)
@@ -442,28 +448,25 @@ fn (w: mut BodyLowering)->push_call_operand(
             }
             _ => carrier = try w->item_run_operand(m, row, input, ty.mode, v, plan)
         }
-        w.operands->push(carrier)
-        return
+        return held_object(carrier, ty.mode)
     }
     if address {
         match v {
             Repr.Place => {
-                let whole: ValueId = try v.whole_address()
-                w.graph->expose(whole)
-                w.operands->push(try w->aligned_read(m, body, row.input, whole, false))
+                w.graph->expose(v.address)
+                return Repr.Place{
+                    address: try w->aligned_read(m, body, row.input, v.address, false),
+                }
             }
             _ => return LowerFault.BadFacts
         }
-        return
     }
     if ty.mode == checked::Mode.Callback {
         // Substitution can turn a borrowed T into a callback formal.
-        try w->push_callback(ty.source, v)
-        return
+        return try w->callback_operand(ty.source, v)
     }
     if interface_pair(m, ty.source) {
-        w.operands->push(try v.pair_address())
-        return
+        return held_object(try v.pair_address(), ty.mode)
     }
     // Copies made for an operand only the call itself borrows end with the call's
     // full expression. A task's or an iterator's operands live on.
@@ -491,16 +494,17 @@ fn (w: mut BodyLowering)->push_call_operand(
         return operand.error
     }
     if row.write_back {
-        w.operands->push(try w->write_back_copy(m, plan, row.site, operand, ty))
-        return
+        return Repr.Place{ address: try w->write_back_copy(m, plan, row.site, operand, ty) }
     }
     let formal: ?Layout = w->value_layout(m, plan, ty.source, ty.mode)
-    if formal == null || !formal.is_address() {
-        w.operands->push(operand)
-        return
+    if formal == null {
+        return LowerFault.BadPlan
+    }
+    if !formal.is_pointer() {
+        return try formal.held(operand, ty.mode)
     }
     let writes: bool = ty.mode != checked::Mode.ReadView && ty.mode != checked::Mode.ReadPlaceLeaf
-    w.operands->push(try w->aligned_read(m, body, row.input, operand, writes))
+    return try formal.held(try w->aligned_read(m, body, row.input, operand, writes), ty.mode)
 }
 
 // Reserve aligned storage now, but do not read the field until every

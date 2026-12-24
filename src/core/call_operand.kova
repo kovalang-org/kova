@@ -150,6 +150,16 @@ fn (p: Plan).requested_read(
     return input
 }
 
+// The storage a view points at is reached through its address from here on.
+fn (w: mut BodyLowering)->expose_view(v: Repr) {
+    match v {
+        Repr.Place => w.graph->expose(v.address)
+        Repr.Nullable => w.graph->expose(v.payload)
+        _ => {}
+    }
+}
+
+// The lane that passes `v` to a formal of `ty`, in the formal's layout.
 fn (w: mut BodyLowering)->argument(
     m: checked::Module,
     body: Lowered,
@@ -172,15 +182,17 @@ fn (w: mut BodyLowering)->argument(
     if layout == null {
         return Form.Layout.unsupported()
     }
-    match v {
-        Repr.Place => w.graph->expose(v.address)
-        _ => {}
-    }
+    w->expose_view(v)
     match layout {
-        Layout.Address => {
-            let nullable: bool = nullable_layout(ty, layout)
+        Layout.Address, Layout.Nullable => {
+            let nullable: bool = layout.is_nullable()
             match v {
-                Repr.Place, Repr.Absent => return try w->transfer(m, plan, ty, from, layout, v)
+                Repr.Place, Repr.Nullable => return try w->transfer(m, plan, ty, from, layout, v)
+                Repr.Absent => {
+                    if nullable {
+                        return w.graph->null_address()
+                    }
+                }
                 _ => {}
             }
             let owner: ?checked::PlaceId = try w.owner_home(m, body, row, ty)
@@ -194,7 +206,7 @@ fn (w: mut BodyLowering)->argument(
             } else if !nullable && owner != null {
                 backing = try w->place_address(m, body, plan, point, owner)
             } else {
-                backing = try w->materialize_argument(m, plan, ty, layout.stored, from, v)
+                backing = try w->materialize_argument(m, plan, ty, layout, from, v)
             }
             w.graph->expose(backing)
             return backing
@@ -230,6 +242,7 @@ fn (w: mut BodyLowering)->call_operand(
 }
 
 // A lane is read, an object installed in a fresh home of the formal's type.
+// The one place that turns the address of a whole optional into its payload's.
 fn (w: mut BodyLowering)->transfer(
     m: checked::Module,
     plan: BodyPlan,
@@ -248,33 +261,35 @@ fn (w: mut BodyLowering)->transfer(
                 }
             }
         }
+        Repr.Place, Repr.Nullable => {
+            if w.plant_frame_views && layout.is_pointer() {
+                // A slot that points to itself, for a view that is read
+                // through the address as well.
+                let slot: ValueId = w.graph->storage(16, 8)
+                w->write(slot, slot)
+                return slot
+            }
+        }
         _ => {}
     }
     match layout {
         Layout.Address => {
             match v {
+                Repr.Place => return v.address
+                _ => return LowerFault.BadFacts
+            }
+        }
+        Layout.Nullable => {
+            match v {
+                Repr.Nullable => return v.payload
+                Repr.Absent => return w.graph->null_address()
                 Repr.Place => {
-                    if w.plant_frame_views {
-                        // A slot that points to itself, for a view that is read
-                        // through the address as well.
-                        let slot: ValueId = w.graph->storage(16, 8)
-                        w->write(slot, slot)
-                        return slot
-                    }
-                    if v.nullable == nullable_layout(ty, layout) {
-                        return v.address
-                    }
-                    if v.nullable {
-                        return LowerFault.BadFacts
-                    }
-                    // The whole optional, read as its payload's address or null.
                     let view: Repr = try w->read_stored(m, plan, ty, value_mode(ty), v.address)
                     match view {
-                        Repr.Place => return view.address
+                        Repr.Nullable => return view.payload
                         _ => return LowerFault.BadFacts
                     }
                 }
-                Repr.Absent => return w.graph->null_address()
                 _ => return LowerFault.BadFacts
             }
         }
@@ -295,11 +310,11 @@ fn (w: mut BodyLowering)->materialize_argument(
     m: checked::Module,
     plan: BodyPlan,
     dest: checked::ValueType,
-    source: checked::Type,
+    formal: Layout,
     from: checked::ValueType,
     v: Repr,
 ) ValueId!LowerFault {
-    if dest.source != source {
+    if formal.is_nullable() {
         let original: ?Layout = w->value_layout(m, plan, from.source, from.mode)
         if original == null {
             return LowerFault.BadPlan
@@ -307,14 +322,9 @@ fn (w: mut BodyLowering)->materialize_argument(
         let bytes: Extent = original.extent()
         let home: ValueId = w.graph->storage(bytes.size, bytes.alignment)
         try w->install(m, plan, from, original, home, v)
-        let read: Repr = try w->read_stored(m, plan, dest, from, home)
-        let address: ?ValueId = read.address()
-        if address == null {
-            return LowerFault.BadFacts
-        }
-        return address
+        return try (try w->read_stored(m, plan, dest, from, home)).passed()
     }
-    let stored = checked::ValueType{ source: source, .. }
+    let stored = checked::ValueType{ source: dest.source, .. }
     match v {
         Repr.Object => {
             if (
@@ -357,13 +367,10 @@ fn (w: mut BodyLowering)->copied_argument(
     if layout == null || formal == null {
         return Form.Layout.unsupported()
     }
-    match v {
-        Repr.Place => w.graph->expose(v.address)
-        _ => {}
-    }
+    w->expose_view(v)
     let home: ValueId = try w->transfer(m, plan, stored, from, layout, v)
     w.graph->expose(home)
-    if formal.is_address() && !nullable_layout(ty, formal) {
+    if formal.is_address() {
         return home
     }
     let copy: Repr = held_object(home, stored.mode)
@@ -418,7 +425,7 @@ fn (w: mut BodyLowering)->nullable_value(
     ty: checked::ValueType,
 ) bool {
     let layout: ?Layout = w->value_layout(m, plan, ty.source, ty.mode)
-    return layout != null && nullable_layout(ty, layout)
+    return layout != null && layout.is_nullable()
 }
 
 // Unlike a scalar projection, a borrow follows a narrowed payload even

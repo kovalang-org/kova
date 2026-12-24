@@ -104,11 +104,13 @@ pub enum Repr {
         exits: Exits,
     },
     // A place read where it lies: the address of its storage, which holds the
-    // whole value, its presence too. A `nullable` one is an optional viewed as
-    // the address of its payload's storage, or null.
+    // whole value, an optional's presence too.
     Place {
         address: ValueId,
-        nullable: bool,
+    },
+    // An optional viewed as the address of its payload's storage, or null.
+    Nullable {
+        payload: ValueId,
     },
     // An object in a home of its own.
     Object {
@@ -123,6 +125,8 @@ fn held_object(address: ValueId, mode: checked::Mode) Repr {
     return Repr.Object{ address: address, mode: mode, reuse: Reuse.None }
 }
 
+// The address of storage that holds the whole value. A nullable view has none:
+// what it points at has no presence of its own, and it may be null.
 pub fn (r: Repr).address() ?ValueId {
     match r {
         Repr.Place => return r.address
@@ -131,22 +135,15 @@ pub fn (r: Repr).address() ?ValueId {
     }
 }
 
-// The address of a place that holds the whole value: a nullable one may be
-// null, and what it points at has no presence of its own.
-fn (r: Repr).whole_address() ValueId!LowerFault {
-    let address: ?ValueId = r.address()
-    if address == null {
-        return LowerFault.BadFacts
-    }
+// The lane that passes a value to a formal of the value's own layout.
+fn (r: Repr).passed() ValueId!LowerFault {
     match r {
-        Repr.Place => {
-            if r.nullable {
-                return LowerFault.BadFacts
-            }
-        }
-        _ => {}
+        Repr.Lane => return r.value
+        Repr.Place => return r.address
+        Repr.Nullable => return r.payload
+        Repr.Object => return r.address
+        _ => return LowerFault.BadFacts
     }
-    return address
 }
 
 pub struct Extent implements std::Equality {
@@ -161,10 +158,13 @@ pub enum Layout implements std::Equality {
     Lane {
         lane: Lane,
     },
-    // The address of an inline `stored` value. A nullable view of an optional
-    // names its payload, not the tagged carrier.
+    // The address of an inline `stored` value, an optional's presence with it.
     Address {
         stored: checked::Type,
+    },
+    // An optional as the address of its inline `payload`, or null.
+    Nullable {
+        payload: checked::Type,
     },
     Object {
         extent: Extent,
@@ -185,6 +185,29 @@ fn (l: Layout).is_address() bool {
     }
 }
 
+fn (l: Layout).is_nullable() bool {
+    match l {
+        Layout.Nullable => return true
+        _ => return false
+    }
+}
+
+// Held as a pointer to storage elsewhere, to the whole value or a payload.
+fn (l: Layout).is_pointer() bool {
+    return l.is_address() || l.is_nullable()
+}
+
+// The value of this layout that a lane passes.
+fn (l: Layout).held(value: ValueId, mode: checked::Mode) Repr!LowerFault {
+    match l {
+        Layout.Lane => return Repr.Lane{ value: value }
+        Layout.Address => return Repr.Place{ address: value }
+        Layout.Nullable => return Repr.Nullable{ payload: value }
+        Layout.Object => return held_object(value, mode)
+        Layout.Unit, Layout.Callback => return LowerFault.BadFacts
+    }
+}
+
 pub fn (l: Layout).extent() Extent {
     match l {
         Layout.Unit => return Extent{ size: 0, alignment: 1 }
@@ -193,7 +216,7 @@ pub fn (l: Layout).extent() Extent {
             return Extent{ size: n, alignment: n }
         }
         Layout.Callback => return Extent{ size: 16, alignment: 8 }
-        Layout.Address => return Extent{ size: 8, alignment: 8 }
+        Layout.Address, Layout.Nullable => return Extent{ size: 8, alignment: 8 }
         Layout.Object => return l.extent
     }
 }

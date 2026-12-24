@@ -313,48 +313,28 @@ fn (w: mut BodyLowering)->spawn_operand(
         try w->spawn_turn(m, body, mut cursor, turn, next, plan)
         return
     }
-    let base: usize = w.operands.len()
-    try w->push_call_operand(m, body, turn.call, ordinal, v, plan, address)
-    let n: usize = w.operands.len() - base
-    if n == 0 || n > 2 {
-        return LowerFault.BadPlan
-    }
-    let first: ValueId = w.operands[base]
-    var lanes: [2]ValueId = [first, first]
-    if n == 2 {
-        lanes[1] = w.operands[base + 1]
-    }
-    w.operands->keep_first(base)
-    let formal: ?Layout = w.types->layout(m, arg.formal.source, arg.formal.mode)
-    if formal == null {
-        return LowerFault.BadPlan
-    }
+    let given: Repr = try w->formal_operand(m, body, turn.call, ordinal, v, plan, address)
     if arg.stored.source != arg.formal.source || arg.stored.mode != arg.formal.mode {
         // A borrow of plain data: the record keeps a copy of the value it
         // reads, not its address.
-        let read: Repr
-        match formal {
-            Layout.Object => read = held_object(lanes[0], arg.formal.mode)
-            _ => {
-                read = Repr.Place{
-                    address: lanes[0],
-                    nullable: nullable_layout(arg.formal, formal),
-                }
-            }
-        }
-        try w->install(m, plan, arg.stored, stored, field, read)
+        try w->install(m, plan, arg.stored, stored, field, given)
     } else {
-        match stored {
-            Layout.Object => w->copy_bytes(field, lanes[0], stored.extent())
+        match given {
+            Repr.Callable => {
+                w.graph->write_at(field, 0, given.code)
+                w.graph->write_at(field, 8, given.context)
+            }
             _ => {
-                for k, lane in lanes[0..<n] {
-                    w.graph->write_at(field, 8 * u32(k), lane)
+                let lane: ValueId = try given.passed()
+                match stored {
+                    Layout.Object => w->copy_bytes(field, lane, stored.extent())
+                    _ => w.graph->write_at(field, 0, lane)
                 }
             }
         }
     }
     if arg.transport == TaskTransport.Receiver {
-        try w->copy_task_field(m, arg, turn.context, w->read(Lane.Ptr, lanes[0]))
+        try w->copy_task_field(m, arg, turn.context, w->read(Lane.Ptr, try given.passed()))
     }
     try w->spawn_turn(m, body, mut cursor, turn, next, plan)
 }
@@ -628,11 +608,7 @@ fn (w: mut BodyLowering)->task_body(
                 let items: ValueId = w->run_items(run, addr)
                 let count: ValueId = w->run_count(run, addr)
                 let view: Repr = try w->descriptor_view(m, settings, arg.formal, run, items, count)
-                let carrier: ?ValueId = view.address()
-                if carrier == null {
-                    return LowerFault.BadPlan
-                }
-                args->push(carrier)
+                args->push(try view.passed())
                 if arg.transport == TaskTransport.ListOwner {
                     let decl: ?checked::TypeDecl = m.declaration(arg.stored.source)
                     if decl == null || run.stride == null {
@@ -703,11 +679,7 @@ fn (w: mut BodyLowering)->task_body(
         if arg.stored.source != arg.formal.source || arg.stored.mode != arg.formal.mode {
             // A borrowed snapshot reads the record's own copy.
             let read: Repr = try w->read_stored(m, settings, arg.formal, arg.stored, addr)
-            let at: ?ValueId = read.address()
-            if at == null {
-                return LowerFault.BadPlan
-            }
-            args->push(at)
+            args->push(try read.passed())
             continue
         }
         match layout {
@@ -718,7 +690,7 @@ fn (w: mut BodyLowering)->task_body(
             }
             Layout.Lane => args->push(w->read(layout.lane, addr))
             Layout.Object => args->push(addr)
-            Layout.Address => args->push(w->read(Lane.Ptr, addr))
+            Layout.Address, Layout.Nullable => args->push(w->read(Lane.Ptr, addr))
             Layout.Unit => return LowerFault.BadPlan
         }
     }

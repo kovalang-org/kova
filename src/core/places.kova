@@ -268,8 +268,7 @@ fn (w: mut BodyLowering)->store_formals(
                         cell.layout.stored,
                         checked::Mode.Value,
                     )
-                    // The address of an absent optional is null: nothing to read early.
-                    if held != null && !nullable_layout(cell.stored, cell.layout) {
+                    if held != null {
                         view = held.extent().size
                     }
                 }
@@ -589,7 +588,7 @@ fn (w: mut BodyLowering)->copy_object_with_padding(
         match layout {
             Layout.Unit => {}
             Layout.Lane => w->copy_lane(dest, source, 0, layout.lane)
-            Layout.Address => w->copy_lane(dest, source, 0, Lane.Ptr)
+            Layout.Address, Layout.Nullable => w->copy_lane(dest, source, 0, Lane.Ptr)
             Layout.Callback => w->copy_bytes(dest, source, bytes)
             Layout.Object => {
                 try w->copy_object_with_padding(m, dest, source, payload, bytes, padding)
@@ -805,11 +804,8 @@ fn (w: mut BodyLowering)->snapshot(
         Layout.Unit => return Repr.Unit
         Layout.Callback => return w->read_callable(source)
         Layout.Lane => return Repr.Lane{ value: w->read(layout.lane, source) }
-        Layout.Address => {
-            return Repr.Place{
-                address: w->read(Lane.Ptr, source),
-                nullable: nullable_layout(ty, layout),
-            }
+        Layout.Address, Layout.Nullable => {
+            return try layout.held(w->read(Lane.Ptr, source), ty.mode)
         }
         Layout.Object => {
             let home: ValueId = w->reserve(ty, layout)
@@ -849,15 +845,21 @@ fn plain_snapshot(m: checked::Module, ty: checked::Type, extent: Extent) bool {
 }
 
 // The address a binding's reads denote: its cell, or what an addressed
-// cell points to.
+// cell points to. A nullable view's cell is not the optional's storage.
 fn (w: mut BodyLowering)->selected(i: u32) ValueId!LowerFault {
+    if w.cells[usize(i)].layout.is_nullable() {
+        return LowerFault.BadFacts
+    }
+    return try w->selected_storage(i)
+}
+
+// `selected`, or the cell that holds a nullable view's address: for a payload
+// step, which reads it (`held_type`), and a store of another view.
+fn (w: mut BodyLowering)->selected_storage(i: u32) ValueId!LowerFault {
     let cell: Cell = w.cells[usize(i)]
     let address: ?ValueId = cell.address
     if address == null {
         return LowerFault.BadFacts
-    }
-    if nullable_layout(cell.stored, cell.layout) {
-        return address
     }
     match cell.layout {
         Layout.Address => return w->read(Lane.Ptr, address)
@@ -921,15 +923,11 @@ fn (w: mut BodyLowering)->read_binding(
         }
     }
     if place {
-        if nullable_layout(cell.stored, cell.layout) {
-            // The cell holds an address: it is not the optional's storage.
-            return LowerFault.BadFacts
-        }
         // A requested place is the address branch of read_stored, not a detached read.
         // The selected address can still name a local slot.
         let address: ValueId = try w->selected(i)
         w.graph->expose(address)
-        return Repr.Place{ address: address, nullable: false }
+        return Repr.Place{ address: address }
     }
     let input = checked::ValueType{ source: fact.source, mode: fact.mode }
     let ty: checked::ValueType = try w->borrowed_argument_type(m, body, plan, input)
@@ -966,7 +964,7 @@ fn (w: mut BodyLowering)->projection_base(
         return false
     }
     let layout: ?Layout = w->value_layout(m, plan, input.source, input.mode)
-    if layout == null || layout.is_address() {
+    if layout == null || layout.is_pointer() {
         return false
     }
     if input.backing != checked::Backing.None {
@@ -979,7 +977,7 @@ fn (w: mut BodyLowering)->projection_base(
         // injection does. Ask before pushing the projection.
         let ty = checked::ValueType{ source: projected.source, mode: projected.mode }
         let read: checked::ValueType = try w->borrowed_argument_type(m, body, plan, ty)
-        if result.is_address() || read.mode != ty.mode {
+        if result.is_pointer() || read.mode != ty.mode {
             return true
         }
     }
@@ -1031,7 +1029,8 @@ fn (w: mut BodyLowering)->place_read(
             return false
         }
         match layout {
-            Layout.Address => return layout.stored == input.source
+            Layout.Address => return true
+            Layout.Nullable => return false
             _ => {}
         }
         if input.backing == checked::Backing.None {
@@ -1074,7 +1073,8 @@ fn (w: mut BodyLowering)->place_read(
                     return false
                 }
                 match base_layout {
-                    Layout.Address => return base_layout.stored == base.source
+                    Layout.Address => return true
+                    Layout.Nullable => return false
                     _ => {}
                 }
                 let from: checked::ProjectionBase = p.base
@@ -1245,7 +1245,7 @@ fn (w: mut BodyLowering)->field_read(
     // Only an address layout projects the field itself. A payload read
     // requesting read_place_leaf borrows the optional's contents instead:
     // its parent reads the presence and payload from the stored bytes.
-    var projected: bool = place || (layout.is_address() && !nullable_layout(ty, layout))
+    var projected: bool = place || layout.is_address()
     if place && w.frames.len() != 0 {
         let parent: LowerFrame = w.frames.top()
         match parent {
@@ -1281,7 +1281,7 @@ fn (w: mut BodyLowering)->field_read(
     let at: ValueId = w->follow_field(cell, member.boxed)
     if place {
         w.graph->expose(at)
-        let whole = Repr.Place{ address: at, nullable: false }
+        let whole = Repr.Place{ address: at }
         return try w->finish_expression(m, body, mut cursor, id, plan, whole)
     }
     // Its storage holds the member's type, read as the occurrence's in any mode
@@ -1520,7 +1520,7 @@ fn (w: mut BodyLowering)->record_field(
             mut cursor,
             occurrence,
             plan,
-            Repr.Place{ address: home, nullable: false },
+            Repr.Place{ address: home },
         )
     }
     let v = Repr.Object{ address: home, mode: ty.mode, reuse: binding_reuse(reusable) }
@@ -1541,7 +1541,7 @@ fn (lane: Lane).widens_arm() bool {
 fn (w: mut BodyLowering)->lane_of(lane: Lane, v: Repr) ValueId!LowerFault {
     match v {
         Repr.Lane => return v.value
-        Repr.Place => return w->read(lane, try v.whole_address())
+        Repr.Place => return w->read(lane, v.address)
         _ => return LowerFault.BadFacts
     }
 }
@@ -1664,7 +1664,7 @@ fn (w: mut BodyLowering)->copy_at_turn(
         return v
     }
     match v {
-        Repr.Place => {}
+        Repr.Place, Repr.Nullable => {}
         _ => return v
     }
     let input: RecordInputs = w.ownership.records[w.ownership.records.len() - 1]
@@ -1677,7 +1677,10 @@ fn (w: mut BodyLowering)->copy_at_turn(
     if stored == null {
         return v
     }
-    let address: ValueId = try v.whole_address()
+    let address: ?ValueId = v.address()
+    if address == null {
+        return LowerFault.BadFacts
+    }
     let layout: ?Layout = w->value_layout(m, plan, stored.source, stored.mode)
     if layout == null {
         return v
@@ -1727,29 +1730,25 @@ fn (w: mut BodyLowering)->install_with_padding(
             match v {
                 Repr.Lane => w->write(home, v.value)
                 Repr.Place => {
-                    let value: ValueId = w->read(layout.lane, try v.whole_address())
+                    let value: ValueId = w->read(layout.lane, v.address)
                     w->write(home, value)
                 }
                 _ => return LowerFault.BadFacts
             }
         }
-        Layout.Address => {
+        Layout.Address, Layout.Nullable => {
+            var from: checked::ValueType = ty
             match v {
-                Repr.Absent => w->write(home, w.graph->null_address())
-                Repr.Place => {
-                    let pointer: ValueId = try w->transfer(m, plan, ty, ty, layout, v)
-                    w->write(home, pointer)
-                }
                 Repr.Object => {
-                    if !nullable_layout(ty, layout) {
+                    if layout.is_address() {
                         return LowerFault.BadFacts
                     }
-                    let from = checked::ValueType{ source: ty.source, mode: v.mode }
-                    let pointer: ValueId = try w->transfer(m, plan, ty, from, layout, v)
-                    w->write(home, pointer)
+                    from.mode = v.mode
                 }
-                _ => return LowerFault.BadFacts
+                _ => {}
             }
+            let pointer: ValueId = try w->transfer(m, plan, ty, from, layout, v)
+            w->write(home, pointer)
         }
         Layout.Object => {
             match v {
@@ -1760,14 +1759,14 @@ fn (w: mut BodyLowering)->install_with_padding(
                     w->zero_bytes(home, layout.extent())
                     return
                 }
-                Repr.Place => {
-                    if v.nullable {
-                        if !ty.source.is_optional() {
-                            return LowerFault.BadFacts
-                        }
-                        try w->optional_of_nullable(m, plan, ty, home, layout.extent(), v.address)
-                        return
+                Repr.Nullable => {
+                    if !ty.source.is_optional() {
+                        return LowerFault.BadFacts
                     }
+                    try w->optional_of_nullable(m, plan, ty, home, layout.extent(), v.payload)
+                    return
+                }
+                Repr.Place => {
                     if ty.source.is_optional() {
                         let whole: Repr = held_object(v.address, checked::Mode.Value)
                         try w->install_with_padding(m, plan, ty, layout, home, whole, padding)
@@ -2115,7 +2114,7 @@ fn (w: mut BodyLowering)->write_root(root: StoreRoot) Written!LowerFault {
         StoreRoot.Temporary => return root.place
         StoreRoot.Binding => {
             return Written{
-                cell: try w->selected(root.index),
+                cell: try w->selected_storage(root.index),
                 source: w.cells[usize(root.index)].stored.source,
                 ..
             }
@@ -2218,16 +2217,10 @@ fn (w: mut BodyLowering)->value_held(
     let ty = checked::ValueType{ source: fact.source, mode: fact.mode }
     let layout: ?Layout = w.types->layout(m, ty.source, ty.mode)
     match layout {
-        null => return LowerFault.BadPlan
         Layout.Object => return ty
-        Layout.Address => {
-            if !nullable_layout(ty, layout) {
-                return checked::ValueType{ source: layout.stored, .. }
-            }
-        }
-        _ => {}
+        Layout.Address => return checked::ValueType{ source: layout.stored, .. }
+        null, _ => return null
     }
-    return null
 }
 
 fn (w: mut BodyLowering)->held_type(
@@ -2267,14 +2260,9 @@ fn (w: mut BodyLowering)->held_type(
 fn (w: BodyLowering).selected_type(i: u32) checked::ValueType {
     let cell: Cell = w.cells[usize(i)]
     match cell.layout {
-        Layout.Address => {
-            if !nullable_layout(cell.stored, cell.layout) {
-                return checked::ValueType{ source: cell.layout.stored, .. }
-            }
-        }
-        _ => {}
+        Layout.Address => return checked::ValueType{ source: cell.layout.stored, .. }
+        _ => return cell.stored
     }
-    return cell.stored
 }
 
 fn (w: mut BodyLowering)->payload_held(
@@ -2289,13 +2277,31 @@ fn (w: mut BodyLowering)->payload_held(
     if layout == null {
         return LowerFault.BadPlan
     }
-    if nullable_layout(base, layout) {
+    if layout.is_nullable() {
         return value_mode(payload)
     }
     return payload
 }
 
+// The address of a place's whole value. An optional behind a nullable view has
+// none: only its payload does.
 fn (w: mut BodyLowering)->place_address(
+    m: checked::Module,
+    body: Lowered,
+    plan: BodyPlan,
+    point: DropPoint,
+    id: checked::PlaceId,
+) ValueId!LowerFault {
+    let held: ?checked::ValueType = try w->held_type(m, body, id)
+    if held != null && w->nullable_value(m, plan, held) {
+        return LowerFault.BadFacts
+    }
+    return try w->place_storage(m, body, plan, point, id)
+}
+
+// Where a place's value is held as its `held_type`: a payload step reads the
+// address in a nullable view's cell.
+fn (w: mut BodyLowering)->place_storage(
     m: checked::Module,
     body: Lowered,
     plan: BodyPlan,
@@ -2310,9 +2316,9 @@ fn (w: mut BodyLowering)->place_address(
             if home != null {
                 return home
             }
-            return try w->selected(place.binding.index)
+            return try w->selected_storage(place.binding.index)
         }
-        checked::Place.Selection => return try w->selected(place.binding.index)
+        checked::Place.Selection => return try w->selected_storage(place.binding.index)
         checked::Place.Synthetic => return try w.saved_address(point, place.synthetic.value)
         checked::Place.Projected => {
             let p: checked::Projection = place.projection
@@ -2334,7 +2340,7 @@ fn (w: mut BodyLowering)->place_address(
             let ty: checked::ValueType
             match p.base {
                 checked::ProjectionBase.Place => {
-                    base = try w->place_address(m, body, plan, point, p.base.place)
+                    base = try w->place_storage(m, body, plan, point, p.base.place)
                     let source: ?checked::Type!PlanFault = w.types.plan.place_type(
                         m,
                         body.facts,
