@@ -6,7 +6,9 @@
 //! The roots are the calls of each test's body, `main` (only the root
 //! module's when testing), and each `export fn` outside a test file. For
 //! errors, also count each interface implementation, which a table or an
-//! instance may call though no body shows it. A function is reached through
+//! instance may call though no body shows it, and both halves of an
+//! `#also_mut` pair where one is reached: they are one text, and what is wrong
+//! in it is said of one of them. A function is reached through
 //! the calls and function values its body writes. Errors of the parse, the
 //! imports and the declarations aren't marked, since every body is checked
 //! against what they give, nor are a body's missing import and Go forms,
@@ -35,6 +37,8 @@ struct ErrorReach {
     roots: List<u32> = List<u32>.new(),
     bodies: List<ReachBody> = List<ReachBody>.new(),
     by_slot: Map<u32, usize> = Map<u32, usize>.new(),
+    // By each half of an `#also_mut` pair, the other.
+    halves: Map<u32, u32> = Map<u32, u32>.new(),
 }
 
 // The calls of the body just checked, from the expressions and statements from
@@ -90,6 +94,9 @@ fn (r: mut ErrorReach)->record(
     if root {
         r.roots->push(job.slot)
     }
+    if job.pair != null {
+        r.halves->put(job.slot, job.pair)
+    }
     r.by_slot->put(job.slot, r.bodies.len())
     r.bodies->push(
         ReachBody{ slot: job.slot, name: name.clone(), calls: own calls, first: first, end: end },
@@ -101,6 +108,7 @@ fn (r: ErrorReach).walk(
     open: own List<u32>,
     known: ?slice::Known,
     left: Omitted,
+    halves: bool,
 ) {
     for open.len() != 0 {
         let slot: u32 = open->pop() ?? 0
@@ -108,6 +116,10 @@ fn (r: ErrorReach).walk(
             continue
         }
         reached->add(slot)
+        let half: ?u32 = r.halves.get(slot)
+        if halves && half != null {
+            open->push(half)
+        }
         let k: ?usize = r.by_slot.get(slot)
         if k != null {
             let calls: []u32 = r.bodies[k].calls
@@ -122,7 +134,7 @@ fn (r: ErrorReach).walk(
 }
 
 // Keep ordinary call reach for the module, then extend it for errors with the
-// functions an interface table or instance might call.
+// functions an interface table or instance might call and the other halves of pairs.
 fn (r: ErrorReach).mark(
     diags: mut List<diag::Diagnostic>,
     image: mut PackageImage,
@@ -130,22 +142,27 @@ fn (r: ErrorReach).mark(
     left: Omitted,
 ) Set<u32> {
     var reached = Set<u32>.new()
-    r.walk(mut reached, r.roots.clone(), image.known, left)
+    r.walk(mut reached, r.roots.clone(), image.known, left, false)
     for i in 0..<image.functions.len() {
         image.functions[i].reached = reached.contains(image.prefix + u32(i))
     }
-    var implementing = List<u32>.new()
+    var also = List<u32>.new()
+    for pair in r.halves.entries() {
+        if reached.contains(pair.key) {
+            also->push(pair.value)
+        }
+    }
     for entry in interfaces.fixed_by.entries() {
-        implementing->push(entry.key)
+        also->push(entry.key)
     }
     if image.known != null {
         for row in left.bodies(image.known) {
             if image.known.program.is_fixed(row) {
-                implementing->push(ABSENT | row)
+                also->push(ABSENT | row)
             }
         }
     }
-    r.walk(mut reached, own implementing, image.known, left)
+    r.walk(mut reached, own also, image.known, left, true)
     for b in r.bodies {
         if reached.contains(b.slot) {
             continue

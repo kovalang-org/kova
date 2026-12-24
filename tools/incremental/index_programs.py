@@ -224,6 +224,14 @@ def reached():
                    ITEM + 'struct Holder {\n    item: Item,\n    mark: u8,\n}\n', rename)
 
 
+def halves():
+    """An error in the text of a pair is said of one half; who calls the other reaches it too."""
+    use = 'fn (h: mut Holder)->go() {\n    let one = mut h->at(0)\n    one.* = 1\n}\n'
+    decl = 'struct Holder {\n    all: List<u32>,\n}\n\n#also_mut\nfn (h: Holder).at(i: usize) u32 in h {\n    return h.all[i]\n}\n'
+    test = {'src/use.test.kova': 'test "go" {\n    var h = Holder{ all: List<u32>.from([2]) }\n    h->go()\n}\n'}
+    yield trap('a test reaches the other half', use, decl, ('its text gets an error', [('return h.all[i]', 'let one: u32 = "one"\n    return h.all[i] + one')], 'type-mismatch'), more=test)
+
+
 def written():
     """Literals, patterns, and what a name leads to by way of an alias, a constant or an import."""
     point = 'struct Point {\n    x: u32,\n    y: u32,\n}\n'
@@ -1236,6 +1244,6 @@ def habit_names():
 
 
 def traps():
-    for made in (closed, exports, nature, sets, reached, written, moved, passes, behind_errors, conditional_imports, half_finished, glued, guards, asked_for, named_at_home, declarations, asked, sizes, headers, carried, rules, own_heads, used_in_bodies, together, values_in_heads,
+    for made in (closed, exports, nature, sets, reached, written, moved, passes, behind_errors, conditional_imports, half_finished, glued, guards, asked_for, named_at_home, declarations, asked, sizes, headers, carried, rules, own_heads, used_in_bodies, halves, together, values_in_heads,
                  made_in_heads, without_value, constraints, hidden, places, open_defaults, called_by_language, twice, seldom, derived, callers, on_the_wire, habit_names):
         yield from made()
