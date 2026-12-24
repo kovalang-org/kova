@@ -49,9 +49,19 @@ A release archive, `kova-<platform>.tar.gz`, unpacks to `kova`, its runtime `kov
 
 ## In the programs `kova` builds
 
-A program built by `kova` contains Kova's own standard library and runtime, which the LLVM exception lets you distribute without attribution. Where a program links them, it also contains musl's C library, mimalloc, and, when it uses the corresponding `std` module, the code listed above for `std::math`, `std::crypto` (also reached through `std::x509` and `std::tls`) and password storage; when it uses `std::regex`, the parts of Go's `regexp/syntax` and `regexp` translated into it; and when it uses `std::regex` or `std::unicode`, Unicode's data tables. All of these are under permissive licences that require keeping their copyright notices in what you distribute.
+When you ship a program or C library built by `kova`, include the texts of every row that applies. The paths are in `licenses/` of the release archive. Kova's own standard library and runtime need no notice: the LLVM exception lets you distribute them without one.
 
-For x86-64 Linux programs containing Vale’s SHA-256 assembly, also retain the [OpenSSL and SSLeay notices and acknowledgements](#vale-sha-256) below, including the conditions on advertising.
+| What you ship | Include |
+| --- | --- |
+| Any program or C library (it contains mimalloc) | `mimalloc/LICENSE` |
+| A static Linux program: any in pure Kova, and one with C built for another Linux target (it contains musl, Zig's C library routines and compiler-rt) | `musl/COPYRIGHT`, `musl-NOTICES`, `zig/LICENSE`, `compiler-rt/LICENSE.TXT`, `compiler-rt/CREDITS.TXT` |
+| Uses `std::math` | `musl/COPYRIGHT`, `musl-NOTICES` |
+| Uses `std::crypto`, `std::x509`, `std::tls` or `std::http`'s client | all of `hacl/`, `fiat-crypto/`, `bearssl/` and `mlkem-native/`; for x86-64 Linux, also the [OpenSSL and SSLeay terms](#vale-sha-256) below, whose conditions cover advertising too |
+| Hashes passwords with `std::crypto` | also `monocypher/LICENCE.md` |
+| Uses `std::regex` | `go/LICENSE`, `unicode/LICENSE` |
+| Uses `std::unicode`, or pads or cuts a string in an interpolation (`${s:<10}`, `${s:.3}`) | `unicode/LICENSE` |
+
+A program with C built for the Linux it is built on, a C library, and anything for macOS use the system's C library, which they don't contain. Your own C sources and the libraries you link have their own terms.
 
 ## Benchmarks and tests
 
