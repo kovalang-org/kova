@@ -123,6 +123,11 @@ class ReleaseBuild(unittest.TestCase):
             with self.subTest(mismatch=mismatch), self.assertRaisesRegex(ValueError, error):
                 release_seed.qualify(build, bridge, fmt, None)
 
+    def test_a_release_must_not_lose_its_profile(self):
+        self.assertEqual(release_seed.laid_out('a\nnote: layout profile: 3 of 4 functions still have the blocks it lists\nb\n'),
+                         'layout profile: 3 of 4 functions still have the blocks it lists')
+        with self.assertRaisesRegex(ValueError, 'took no layout from tools/bootstrap/layout.profile'):
+            release_seed.laid_out('note: `layout.profile` holds no layout profile; building without one\n')
 
     def test_function_order_needs_the_whole_hash_seed(self):
         code = '10 T kova_start\n20 4 t std::Map.get\n30 4 t core_key.equal\n40 4 t main::main\n'

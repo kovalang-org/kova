@@ -27,6 +27,9 @@ import verify_switch
 
 TARGET = host_target()
 MAC = 'macos-arm64'
+# Which blocks of the compiler run, and the order of its functions, recorded on x86-64 Linux for every target
+# (src/mir/layout_profile.kova). It is a source of the build: it only places code, and an old one places less.
+LAYOUT_PROFILE = 'tools/bootstrap/layout.profile'
 FLOOR_SEED = Path('/opt/seed/kova')  # tools/release/Containerfile.linux-arm64
 
 
@@ -50,6 +53,14 @@ def linked_id(binary, target=TARGET):
     digest.update(image)
     seed.require(filled == digest.digest() * 2, f'invalid linked compiler ID: {binary}')
     return digest.hexdigest()
+
+
+def laid_out(log):
+    """The compiler's note of how many functions the profile still fits. It builds without a profile it can't read, which
+    a release must not do unnoticed."""
+    note = re.search(r'^note: (layout profile: \d+ of \d+ functions .*)$', log, re.M)
+    seed.require(note, f'the compiler took no layout from {LAYOUT_PROFILE}')
+    return note[1]
 
 
 def shadow(source, proof, target=TARGET):
@@ -215,9 +226,15 @@ def generate(source, proof, *, target=TARGET, ancestor=None):
         builder = driver or parent / 'bin/kova'
         seed.require(products[builder] == seed.digest(builder), f'{name} driver changed')
         flags = ['--no-cache', *(['--release'] if release else [])]
-        if release and command == 'kova' and order.exists():
-            env['KOVA_INTERNAL_FUNCTION_ORDER'] = str(order)
+        # A is made to be recorded and to build B: B and C, which must be equal, are the ones laid out.
+        if release and command == 'kova' and name in ('B', 'C'):
+            if order.exists():
+                env['KOVA_INTERNAL_FUNCTION_ORDER'] = str(order)
+            if (root / LAYOUT_PROFILE).exists():
+                env['KOVA_INTERNAL_LAYOUT_PROFILE'] = str(root / LAYOUT_PROFILE)
         run(name, [env['KOVA'], 'build', *flags, f'--out-dir={work}', f'cmd/{command}'], env)
+        if 'KOVA_INTERNAL_LAYOUT_PROFILE' in env:
+            print(laid_out((proof / f'{name}.log').read_text()), flush=True)
         product = work / command
         if not driver and command == 'kova':
             staged = work / 'identified'
