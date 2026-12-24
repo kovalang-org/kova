@@ -532,7 +532,36 @@ fn (p: Plan).backing_output(
     if !addressed || given.source != dest.source || !borrow {
         return false
     }
+    if route == ReadRoute.Argument && try p.holds_view(m, facts, input, dest) {
+        return true
+    }
     return try p.place_read(m, facts, id, route)
+}
+
+// Whether the read is of a binding whose cell already holds the view `dest`: an
+// iterator's item that is an optional array of numbers, read as a copy.
+fn (p: Plan).holds_view(
+    m: checked::Module,
+    facts: checked::Facts,
+    input: checked::ValueRow,
+    dest: checked::ValueType,
+) bool!PlanFault {
+    if input.backing != checked::Backing.Place {
+        return false
+    }
+    let rows: checked::FactRows = m.bodies.fact_rows()
+    let place: checked::Place = rows.place(facts, input.place)
+    match place {
+        checked::Place.Binding => {
+            let stored: checked::ValueType = binding_storage(rows, facts, place.binding)
+            return (
+                stored.source == dest.source
+                && try p.value_layout(m, stored) == ValueLayout.NullableAddress
+                && try p.same_repr(m, dest, stored)
+            )
+        }
+        _ => return false
+    }
 }
 
 // What a place read is for: a projection or an argument's backing, or an
@@ -674,7 +703,9 @@ fn error_arm_lies(rows: checked::FactRows, facts: checked::Facts, id: checked::O
     }
 }
 
-// An iterator pass installs the yield's transport in its item cell.
+// What a binding's cell holds, in every body that reaches it: its value, or for
+// an iterator's item what the `yield` passes, which can be the address of a
+// value that the body reads as a copy.
 fn binding_storage(
     rows: checked::FactRows,
     facts: checked::Facts,
@@ -689,6 +720,26 @@ fn binding_storage(
         }
     }
     return binding_type(rows, facts, b)
+}
+
+// `binding_storage` of the first `count` bindings, in one walk over the passes.
+fn binding_storages(
+    rows: checked::FactRows,
+    facts: checked::Facts,
+    count: u32,
+) List<checked::ValueType> {
+    var out = List<checked::ValueType>.new()
+    for i in 0..<count {
+        out->push(binding_type(rows, facts, checked::BindingId{ index: i }))
+    }
+    for pass in rows.iterator_pass_rows(rows.template(facts.template)) {
+        let item: ?checked::BindingId = pass.item
+        let ty: ?checked::ValueType = iterator_item_type(rows, facts, pass)
+        if item != null && ty != null {
+            out[usize(item.index)] = ty
+        }
+    }
+    return out
 }
 
 // Whether the cell holds its type's stored bytes or their address.

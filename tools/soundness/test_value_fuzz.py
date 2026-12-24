@@ -62,7 +62,7 @@ class ValueFuzzTest(unittest.TestCase):
         seen = lambda key: {x for t in units for x in (t[key] if isinstance(t[key], list) else [t[key]])}  # noqa: E731
         self.assertLessEqual(set(vf.SOURCES) | {"bag", "bag_list"}, seen("inner"))
         self.assertLessEqual(set(vf.CONTEXTS), seen("context"))
-        self.assertLessEqual({"range", "list", "lines", "entries", "useriter", "set"}, seen("outer"))
+        self.assertLessEqual({"range", "list", "lines", "entries", "useriter", "arrays", "set"}, seen("outer"))
         self.assertLessEqual(set(vf.ACTS) | {"optmut_pre", "return_view"}, seen("acts"))
         self.assertLessEqual({"loop", "find"} | {"value:" + w for w in vf.VALUE_DECLS}, seen("unit"))
         self.assertEqual({"fn", "test"}, seen("placement"))

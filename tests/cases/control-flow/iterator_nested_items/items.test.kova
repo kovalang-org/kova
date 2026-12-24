@@ -1,0 +1,377 @@
+// What an outer iterator yields, read and lent on in the loops, functions and
+// tasks inside its loop. An array of numbers is read as a copy, but the `yield`
+// passes its address, which each body that reaches the item has to know.
+import std
+import std::testing
+
+struct Pair<T> {
+    a: T,
+    b: T,
+}
+
+struct Arrays {
+    a: [2]u64,
+    b: [2]u64,
+}
+
+struct Named {
+    name: String,
+    at: [2]u64,
+}
+
+enum Shape {
+    Dot {
+        at: [2]u64,
+    },
+    Size {
+        n: u64,
+    },
+}
+
+iterator (x: Pair<T>).both() T in x {
+    yield x.a
+    yield x.b
+}
+
+#also_mut
+iterator (x: Arrays).both() [2]u64 in x {
+    yield x.a
+    yield x.b
+}
+
+iterator (x: Pair<T>).nested() T in x {
+    for p in x.both() {
+        for _ in x.both() {
+            yield same(p)
+        }
+    }
+}
+
+// Overwrites the stack between a view and the read of it.
+fn same<X>(x: X) X in x {
+    var used: [40]u64 = [40]u64.filled(9)
+    for i in 1..<40 {
+        used[i] = used[i - 1] + 1
+    }
+    testing::expect(used[39] == 48)
+    return x
+}
+
+fn some<X>(x: X, yes: bool) ?X in x {
+    if yes {
+        return same(x)
+    }
+    return null
+}
+
+fn run(f: fn() u64) u64 {
+    return f()
+}
+
+fn first(x: [2]u64) u64 {
+    return x[0]
+}
+
+fn arrays_of() Arrays {
+    return Arrays{ a: [1, 5], b: [2, 6] }
+}
+
+test "an array of numbers, two loops deep" {
+    let x: Arrays = arrays_of()
+    var t: u64 = 0
+    for p in x.both() {
+        for i, q in x.both() {
+            let copy: [2]u64 = p
+            let lent: [2]u64 = same(p)
+            let maybe: ?[2]u64 = some(p, i == 1)
+            t = ((t * 10 + copy[0]) * 10 + lent[1]) * 10 + same(same(q))[0]
+            if maybe != null {
+                t = t * 10 + maybe[1]
+            }
+        }
+    }
+    testing::expect(t == 15115252612626)
+}
+
+test "three loops deep" {
+    let x = Pair<[2]u64>{ a: [1, 5], b: [2, 6] }
+    var t: u64 = 0
+    for p in x.both() {
+        for q in x.both() {
+            for r in x.nested() {
+                if r[0] == 2 {
+                    t = ((t * 10 + same(p)[0]) * 10 + same(q)[1]) * 10 + p[1]
+                    break
+                }
+            }
+        }
+    }
+    testing::expect(t == 155165256266)
+}
+
+test "in an anonymous function, and a loop in one" {
+    let x: Arrays = arrays_of()
+    var t: u64 = 0
+    for p in x.both() {
+        for _ in x.both() {
+            t = (
+                t * 10
+                + run(fn() u64 {
+                    return same(p)[1]
+                })
+            )
+        }
+        t = (
+            t * 100
+            + run(fn() u64 {
+                var n: u64 = 0
+                for q in x.both() {
+                    n = n * 5 + same(p)[0] * same(q)[0]
+                }
+                return n
+            })
+        )
+    }
+    testing::expect(t == 55076614)
+}
+
+fn (x: Pair<T>).found(digit: fn(T) u64, k: u64) T in x {
+    for p in x.both() {
+        for q in x.both() {
+            if digit(same(p)) == k && digit(q) == 2 {
+                return same(p)
+            }
+        }
+    }
+    return x.a
+}
+
+test "returned from the inner loop" {
+    let x = Pair<[2]u64>{ a: [1, 5], b: [2, 6] }
+    testing::expect(same(x.found(first, 1))[1] == 5 && same(x.found(first, 2))[1] == 6)
+}
+
+test "stored, with items to change inside" {
+    let x: Arrays = arrays_of()
+    var y: Arrays = arrays_of()
+    var last: [2]u64 = [0, 0]
+    for p in x.both() {
+        for q in mut y->both() {
+            q[1] += same(p)[0] * 10 + same(q)[0]
+            last = same(p)
+        }
+    }
+    testing::expect(y.a[1] == 37 && y.b[1] == 40 && last[1] == 6)
+}
+
+test "in a lock and an argument of a task" (io: std::Io) {
+    let cpu: std::Cpu = io.cpu()
+    let x: Arrays = arrays_of()
+    let total: std::Mutex<u64> = std::Mutex<u64>.new(0)
+    var t: u64 = 0
+    for p in x.both() {
+        for _ in x.both() {
+            lock mut total {
+                total.* += same(p)[1]
+            }
+            var got: u64 = 0
+            taskgroup (cpu) {
+                got = spawn first(same(p))
+            }
+            t = t * 10 + got
+        }
+    }
+    lock total {
+        testing::expect(total == 22 && t == 1122)
+    }
+}
+
+test "kept after the loops, and in tasks that outlive them" (io: std::Io) {
+    let cpu: std::Cpu = io.cpu()
+    var x: Arrays = arrays_of()
+    var kept = List<[2]u64>.new()
+    var last: ?[2]u64 = null
+    var sum: u64 = 0
+    taskgroup (cpu) {
+        for p in x.both() {
+            for q in x.both() {
+                sum += spawn first(same(p))
+                kept->push(same(p))
+                if q[0] == 1 {
+                    last = same(p)
+                    break
+                }
+            }
+        }
+    }
+    x.a = [8, 8]
+    x.b = [8, 8]
+    testing::expect(sum == 3 && kept == List<[2]u64>.from([[1, 5], [2, 6]]))
+    testing::expect(last != null && last[1] == 6)
+}
+
+test "arrays of other numbers, in arrays, optional, and vectors" {
+    let bytes = Pair<[9]u8>{ a: [9]u8.filled(1), b: [9]u8.filled(2) }
+    let bools = Pair<[2]bool>{ a: [true, false], b: [false, true] }
+    let floats = Pair<[2][2]f64>{ a: [[1, 2], [3, 4]], b: [[5, 6], [7, 8]] }
+    let maybes = Pair<[2]?u64>{ a: [1, null], b: [null, 2] }
+    let vectors = Pair<u64x4>{ a: u64x4.filled(1), b: u64x4.filled(2) }
+    var t: u64 = 0
+    var sum: f64 = 0.0
+    for p in bytes.both() {
+        for q in bytes.both() {
+            t = (t * 10 + u64(same(p)[8])) * 10 + u64(q[0])
+        }
+    }
+    testing::expect(t == 11122122)
+    t = 0
+    for p in bools.both() {
+        for q in maybes.both() {
+            for r in maybes.both() {
+                if same(p)[1] && same(q)[1] != null && same(r)[0] == null {
+                    t += 1
+                }
+            }
+        }
+    }
+    testing::expect(t == 1)
+    for p in floats.both() {
+        for q in floats.both() {
+            sum = sum * 10.0 + same(p)[1][0] - q[0][1]
+        }
+    }
+    testing::expect(sum == 1000.0 - 300.0 + 50.0 + 1.0)
+    for p in vectors.both() {
+        for q in vectors.both() {
+            testing::expect((same(p) +% q).sum() >= 8)
+            if (same(p) == q).all() {
+                t += same(p).sum()
+            }
+        }
+    }
+    testing::expect(t == 13)
+}
+
+fn second(v: ?[2]u64) u64 {
+    if v == null {
+        return 3
+    }
+    return v[1]
+}
+
+test "optional arrays of numbers" {
+    let x = Pair<?[2]u64>{ a: [1, 5], b: null }
+    var t: u64 = 0
+    for p in x.both() {
+        let lent: ?[2]u64 = same(p)
+        t = t * 10 + second(lent)
+        for q in x.both() {
+            t = (t * 10 + second(same(p))) * 10 + (same(same(q)) ?? [8, 4])[1]
+        }
+    }
+    testing::expect(t == 5555433534)
+}
+
+// The same with a type parameter, for items of every kind.
+fn walked<T>(digit: fn(T) u64, x: Pair<T>) u64 {
+    var t: u64 = 0
+    for p in x.both() {
+        for i, q in x.both() {
+            let copy: T = p
+            let lent: ?T = some(p, i == 1)
+            t = ((t * 10 + digit(copy)) * 10 + digit(same(p))) * 10 + digit(q)
+            if lent != null {
+                t = (
+                    t * 10
+                    + run(fn() u64 {
+                        return digit(same(p))
+                    })
+                )
+            }
+        }
+    }
+    return t
+}
+
+test "numbers, structs, variants, text and lists" {
+    let want: u64 = 11111212212222
+    let numbers = Pair<u64>{ a: 1, b: 2 }
+    let arrays = Pair<[2]u64>{ a: [1, 5], b: [2, 6] }
+    let named = Pair<Named>{
+        a: Named{ name: "one".clone(), at: [3, 1] },
+        b: Named{ name: "two".clone(), at: [3, 2] },
+    }
+    let shapes = Pair<Shape>{ a: Shape.Dot{ at: [5, 1] }, b: Shape.Size{ n: 2 } }
+    let texts = Pair<String>{ a: "1".clone(), b: "12".clone() }
+    let lists = Pair<List<u64>>{ a: List<u64>.from([7]), b: List<u64>.from([7, 7]) }
+    testing::expect(
+        walked(
+            fn(v: u64) u64 {
+                return v
+            },
+            numbers,
+        )
+        == want,
+    )
+    testing::expect(walked(first, arrays) == want)
+    testing::expect(
+        walked(
+            fn(v: Named) u64 {
+                return v.at[1] * u64(v.name.len()) / 3
+            },
+            named,
+        )
+        == want,
+    )
+    testing::expect(
+        walked(
+            fn(v: Shape) u64 {
+                match v {
+                    Shape.Dot => return v.at[1]
+                    Shape.Size => return v.n
+                }
+            },
+            shapes,
+        )
+        == want,
+    )
+    testing::expect(
+        walked(
+            fn(v: String) u64 {
+                return u64(v.len())
+            },
+            texts,
+        )
+        == want,
+    )
+    testing::expect(
+        walked(
+            fn(v: List<u64>) u64 {
+                return u64(v.len())
+            },
+            lists,
+        )
+        == want,
+    )
+}
+
+test "structs of numbers and text, not generic" {
+    let named = Pair<Named>{
+        a: Named{ name: "one".clone(), at: [3, 1] },
+        b: Named{ name: "four".clone(), at: [3, 2] },
+    }
+    let texts = Pair<String>{ a: "1".clone(), b: "12".clone() }
+    let lists = Pair<List<u64>>{ a: List<u64>.from([7]), b: List<u64>.from([7, 8]) }
+    var t: u64 = 0
+    for p in named.both() {
+        for s in texts.both() {
+            for l in lists.both() {
+                t = (
+                    (t * 10 + same(p).at[1]) * 10
+                    + u64(same(p).name.len() + same(s).len() * l.len())
+                )
+            }
+        }
+    }
+    testing::expect(t == 1415151725262628)
+}

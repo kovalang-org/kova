@@ -6,7 +6,8 @@ of the program in Python, and asserts them: each unit builds a digest text of ev
 computed and the test compares it with `testing::expect(got == want)` (a `main`, when the program has one,
 returns 1 on a mismatch). The axes are where native lowering declined valid programs before:
 
-- loop source: a range, a `List` (with and without its index), a user `iterator`, `String`'s
+- loop source: a range, a `List` (with and without its index), a user `iterator` of text or of
+  arrays of numbers, whose items are read in place and through a call that lends them, `String`'s
   `lines()`, `split(",")` and `bytes()`, a `Map`'s `entries()`, `values()` and `mut ->values()`,
   a `Set`'s `items()`; one loop or two nested, the inner one reading the outer item or not;
 - what the loop body changes, of a local declared before it: a scalar, a `String`, a `?Rec` holding
@@ -142,7 +143,12 @@ class Data:
 
 # The Kova type of each datum as a parameter, and how a test builds it.
 DATA_TYPE = {"text": "String", "csv": "String", "xs": "List<String>", "ring": "Ring", "m": "Map<String, u64>",
-             "set": "Set<String>", "n": "usize"}
+             "set": "Set<String>", "n": "usize", "grid": "Grid"}
+
+
+def rows(d):
+    """The items of `Grid.rows()`, arrays of numbers."""
+    return [d.n, d.head + 5], [d.head + 2, d.n + 7]
 
 
 def build(name, d, changed=False):
@@ -161,6 +167,9 @@ def build(name, d, changed=False):
         return [f"{'var' if d.set else 'let'} set = Set<String>.new()"] + [f"set->add({lit(k)})" for k in d.set], "own set"
     if name == "n":
         return [f"let n: usize = {d.n}"], "n"
+    if name == "grid":
+        a, b = rows(d)
+        return [f"let grid = Grid{{ a: {a}, b: {b} }}"], "grid"
     raise KeyError(name)
 
 
@@ -169,6 +178,9 @@ DECLS = {
     "Ring": "struct Ring {\n    slots: List<String>,\n    head: usize,\n}\n\n"
             "iterator (r: Ring).each() String in r {\n    for i in 0..<r.slots.len() {\n"
             "        yield r.slots[(r.head + i) % r.slots.len()]\n    }\n}\n",
+    "Grid": "struct Grid {\n    a: [2]u64,\n    b: [2]u64,\n}\n\n"
+            "iterator (g: Grid).rows() [2]u64 in g {\n    yield g.a\n    yield same(g.b)\n}\n\n"
+            "fn same<T>(x: T) T in x {\n    return x\n}\n",
     "weigh": "fn weigh(s: String, k: u64) u64 {\n    return u64(s.len()) * 3 + k\n}\n",
     "Tally": "struct Tally {\n    total: u64,\n}\n\n"
              "fn record(t: std::Mutex<Tally>, k: u64) {\n    lock mut t {\n        t.total += k * k\n    }\n}\n",
@@ -188,6 +200,7 @@ SOURCES = {
     "list": ("xs", "for {v} in {d}", 8),
     "list_i": ("xs", "for {i}, {v} in {d}", 4),
     "useriter": ("ring", "for {v} in {d}.each()", 10),
+    "arrays": ("grid", "for {v} in {d}.rows()", 4),
     "lines": ("text", "for {v} in {d}.lines()", 10),
     "split": ("csv", "for {v} in {d}.split(\",\")", 6),
     "bytes": ("text", "for {v} in {d}.bytes()", 4),
@@ -204,6 +217,7 @@ def facets(src, v, i):
     return {
         "range": (None, f"u64({v})"), "list": (v, f"u64({v}.len())"), "list_i": (v, f"u64({i})"),
         "useriter": (v, f"u64({v}.len())"), "lines": (v, f"u64({v}.len())"), "split": (v, f"u64({v}.len())"),
+        "arrays": (None, f"(same({v})[0] + {v}[1])"),
         "bytes": (None, f"u64({v})"), "entries": (f"{v}.key", f"{v}.value"), "values": (None, v),
         "set": (v, f"u64({v}.len())"), "mvalues": (None, v),
     }[src]
@@ -229,6 +243,8 @@ def items(src, d):
         return [Item(s, len(s)) for s in seq]
     if src == "list_i":
         return [Item(s, i) for i, s in enumerate(d.xs)]
+    if src == "arrays":
+        return [Item(None, sum(row)) for row in rows(d)]
     if src == "bytes":
         return [Item(None, b) for b in d.text.encode()]
     if src == "entries":
@@ -498,6 +514,8 @@ class LoopUnit:
         out = {"Rec"} if "best" in self.targets() else set()
         if "ring" in self.data_used():
             out.add("Ring")
+        if "grid" in self.data_used():
+            out.add("Grid")
         if any(a.kind in ("spawn_add", "spawn_push") for a in self.acts):
             out.add("weigh")
         if "tasks" in self.targets():
@@ -646,7 +664,7 @@ class LoopUnit:
         return lines, args
 
 
-USER_TYPES = ("Ring", "Bag")
+USER_TYPES = ("Ring", "Bag", "Grid")
 
 
 def fn_head(name, params, ret):
@@ -963,7 +981,7 @@ def gen_loop(r, d):
     inner = weighted(r, {k: v[2] for k, v in SOURCES.items()})
     outer = None
     if r.below(100) < 50:
-        outer = weighted(r, {"range": 10, "list": 3, "lines": 3, "entries": 3, "useriter": 3, "set": 1})
+        outer = weighted(r, {"range": 10, "list": 3, "lines": 3, "entries": 3, "useriter": 3, "arrays": 3, "set": 1})
     if inner == "mvalues" and (outer in ("entries", "values") or context in ("lock", "rwlock", "spawn")):
         inner = "values"
     has_s = facets(inner, "x", "i")[0] is not None
