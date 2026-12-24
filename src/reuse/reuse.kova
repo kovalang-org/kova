@@ -7,6 +7,11 @@
 //! it, so a reader has a whole file or none, and a writer that dies leaves the lock free. Only the
 //! lock's holder writes, renames or removes a `.new`, so two builds never write one file.
 //!
+//! Where each worktree has a file (`Place.variant`), those of a place that `shares` are of two kinds. A
+//! whole one, `<compiler>-<place>-<digest>`, is anyone's. A small one, `<compiler>-<place><worktree>-<digest>`,
+//! rests on the whole one of that digest, and has only what is another in its worktree. None rests on a small
+//! one.
+//!
 //! A file says nothing about whether what it holds is still right: its reader compares. Whatever
 //! goes wrong here, as a full disk or a home that can't be written, means a build without reuse,
 //! and no message.
@@ -33,7 +38,13 @@ const COMPILERS: usize = 2
 const VARIANTS: usize = 16
 // How much of a file's name all variants share: the compiler and what it's for.
 const PLACE: usize = 33
+// And how long the name of a small file is.
+const SMALL: usize = 66
 const NEW: String = ".new"
+// How many whole files a place has that nothing rests on, as each is as large as a program: the one used last,
+// and others that some worktree started from within a day.
+const WHOLES: usize = 4
+const DAY: std::Duration = 24h
 
 // Everything a file is for. Two builds that differ in any of it have two files.
 pub struct Place {
@@ -47,6 +58,8 @@ pub struct Place {
     pub settings: String,
     // Which of the project's files it is, where any of them will do: the name of a worktree. Else empty.
     pub variant: String = "",
+    // Whether a variant's file may rest on another. If not, each is whole and has its variant's name.
+    pub shares: bool = false,
     // The least bytes of the project's own source for which there is a file.
     pub least: usize = LEAST,
     pub wait: std::Duration = WAIT,
@@ -75,8 +88,19 @@ pub enum Found {
 // killed, it leaves each waiting build to try the same in turn.
 pub struct Filler {
     slot: Slot,
+    named: Named,
     draft: Draft,
     writer: Writer,
+}
+
+// The name that a file gets.
+enum Named {
+    // The slot's.
+    Slot,
+    Whole,
+    On {
+        digest: String,
+    },
 }
 
 // The one right to write, rename or remove a name's `.new`: its lock. Dropped, it removes the
@@ -136,24 +160,46 @@ pub fn (p: Place).open(source: usize, io: std::Io) Found {
     if draft == null {
         return Found.Alone
     }
-    let filler: ?Filler = slot.fill(own draft, io)
+    let filler: ?Filler = slot.fill(own draft, Named.Slot, io)
     if filler == null {
         return Found.Alone
     }
     return Found.Fill{ filler: own filler }
 }
 
-// Where to write the file of this place, whether or not there is one. Null while another does.
+// Where to write the file of this place, whether or not there is one, a whole one if it `shares`. Null while
+// another does: of many worktrees that start at once, one writes for all.
 pub fn (p: Place).fill(io: std::Io) ?Filler {
+    if !p.shares {
+        return p.fill_as(Named.Slot, io)
+    }
+    return p.fill_as(Named.Whole, io)
+}
+
+// The same for a small file, which rests on the whole one of that `digest`.
+pub fn (p: Place).fill_on(digest: String, io: std::Io) ?Filler {
+    return p.fill_as(Named.On{ digest: digest.clone() }, io)
+}
+
+fn (p: Place).fill_as(named: Named, io: std::Io) ?Filler {
     let slot: Slot = p.slot()
     if fs::mkdir(p.dir, io).error != null {
         return null
     }
-    let draft: ?Draft = claim(p.dir, slot.name, 0s, io)
+    let held: String
+    match named {
+        Named.Whole => {
+            var all: Place = p.clone()
+            all.variant = ""
+            held = all.slot().name
+        }
+        _ => held = slot.name.clone()
+    }
+    let draft: ?Draft = claim(p.dir, held, 0s, io)
     if draft == null {
         return null
     }
-    return slot.fill(own draft, io)
+    return slot.fill(own draft, named, io)
 }
 
 // The files of all variants.
@@ -168,11 +214,19 @@ pub fn (p: Place).variants(io: std::Io) List<File> {
     if all.error != null {
         return out
     }
+    var names = Set<String>.new()
+    for entry in all {
+        names->add(entry.name.clone())
+    }
     for entry in all {
         let ours: bool = (
             entry.name.starts_with(slot.name[..<PLACE]) && compiler_of(entry.name) != null
         )
         if entry.kind != fs::Kind.File || !ours || entry.name.ends_with(NEW) {
+            continue
+        }
+        let whole: ?String = whole_of(entry.name)
+        if whole != null && !names.contains(whole) {
             continue
         }
         let one = Slot{ dir: slot.dir.clone(), name: entry.name.clone(), key: slot.key }
@@ -182,6 +236,55 @@ pub fn (p: Place).variants(io: std::Io) List<File> {
         }
     }
     return out
+}
+
+// The whole file that this one rests on. Null as well if it isn't there any more, or is another.
+pub fn (f: File).whole(io: std::Io) ?File {
+    let name: ?String = whole_of(f.slot.name)
+    if name == null {
+        return null
+    }
+    let slot = Slot{ dir: f.slot.dir.clone(), name: name.clone(), key: f.slot.key }
+    let found: ?File = slot.read(io)
+    if found == null || !name.ends_with(found.digest()) {
+        return null
+    }
+    return found
+}
+
+pub fn (f: File).dir() String {
+    return f.slot.dir.clone()
+}
+
+// Of the whole file that this one rests on, or of itself.
+pub fn (f: File).whole_digest() String {
+    let whole: ?String = whole_of(f.slot.name)
+    if whole == null {
+        return f.digest()
+    }
+    return whole[(PLACE + 1)..].clone()
+}
+
+// The whole file of that digest, if it is there.
+pub fn (p: Place).whole(digest: String, io: std::Io) ?File {
+    let slot: Slot = p.slot()
+    let one = Slot{ dir: slot.dir.clone(), name: "${slot.name[..<PLACE]}-${digest}", key: slot.key }
+    let file: ?File = one.open(false, io)
+    if file == null || file.digest() != digest {
+        return null
+    }
+    return file
+}
+
+// Marks it as used, which reading it doesn't always do.
+pub fn (f: File).use_(io: std::Io) {
+    let input: fs::FileReader!std::IoError = fs::FileReader.open("${f.slot.dir}/${f.slot.name}", io)
+    if input.error == null && input.touch_atime(io).error != null {}
+}
+
+// Whether it is a small one.
+pub fn (f: File).rests() bool {
+    return whole_of(f.slot.name) != null
 }
 
 // Opening a pipe would wait for its writer.
@@ -254,7 +357,7 @@ fn claim(path: String, name: String, wait: std::Duration, io: std::Io) ?Draft {
     return Draft{ name: own draft, dir: own dir, at: own at, held: own held, .. }
 }
 
-fn (s: Slot).fill(draft: own Draft, io: std::Io) ?Filler {
+fn (s: Slot).fill(draft: own Draft, named: Named, io: std::Io) ?Filler {
     // Empties what a build that died left there.
     let out: fs::FileWriter!std::IoError = fs::FileWriter.open(
         "${s.dir}/${draft.name}",
@@ -264,7 +367,12 @@ fn (s: Slot).fill(draft: own Draft, io: std::Io) ?Filler {
     if out.error != null {
         return null
     }
-    return Filler{ slot: s.clone(), draft: own draft, writer: Writer.of(own out, s.key) }
+    return Filler{
+        slot: s.clone(),
+        named: named.clone(),
+        draft: own draft,
+        writer: Writer.of(own out, s.key),
+    }
 }
 
 // Adds an item at the end of `part`. Parts are written in order; one may be empty.
@@ -279,11 +387,33 @@ pub fn (f: own Filler).publish(io: std::Io) bool {
     if !filler.writer->finish(io) {
         return false
     }
+    let slot: String = filler.slot.name
+    let name: String
+    // Of a worktree whose small file this one replaces, how that begins.
+    var before: ?String = "${slot}-"
+    match filler.named {
+        Named.Slot => {
+            name = slot.clone()
+            before = null
+        }
+        Named.Whole => name = "${slot[..<PLACE]}-${filler.writer.digest}"
+        Named.On => name = "${slot}-${filler.named.digest}"
+    }
     let dir: fs::Dir = filler.draft.dir
-    if dir.publish_replace(filler.draft.name, dir, filler.slot.name, io).error != null {
+    if dir.publish_replace(filler.draft.name, dir, name, io).error != null {
         return false
     }
     filler.draft.published = true
+    if before != null {
+        let all: List<fs::DirEntry>!std::IoError = dir.readdir(io)
+        if all.error == null {
+            for entry in all {
+                if entry.name.starts_with(before) && entry.name != name {
+                    if dir.remove_file(entry.name, io).error != null {}
+                }
+            }
+        }
+    }
     if sweep(filler.slot.dir, time::now(io), io).error != null {}
     return true
 }
@@ -306,7 +436,7 @@ pub fn (f: File).replace(changed: usize, total: usize, io: std::Io) ?Filler {
     if st.error != null || st == null || st.mtime > time::now(io) - HOUR {
         return null
     }
-    return f.slot.fill(own draft, io)
+    return f.slot.fill(own draft, Named.Slot, io)
 }
 
 // For a file with a damaged item, so that the next build writes it again.
@@ -332,15 +462,32 @@ fn (a: Used).later(b: Used) bool {
 // The compiler's part of a file's name, or null if no build here made it.
 fn compiler_of(name: String) ?String {
     let base: String = name.trim_suffix(NEW)
-    if base.len() != 49 || base[16] != '-' {
+    if base.len() != PLACE + 16 && base.len() != PLACE + 17 && base.len() != SMALL {
         return null
     }
     for i, b in base.bytes() {
-        if i != 16 && !ascii::is_hex_digit(b) {
+        let divides: bool = (
+            i == 16
+            || (i == PLACE && base.len() == PLACE + 17)
+            || (i == PLACE + 16 && base.len() == SMALL)
+        )
+        if divides != (b == '-') || !(divides || ascii::is_hex_digit(b)) {
             return null
         }
     }
     return base[..<16].clone()
+}
+
+// Which file one of this name rests on, if it is a small one.
+fn whole_of(name: String) ?String {
+    if name.len() != SMALL {
+        return null
+    }
+    return "${name[..<PLACE]}${name[(SMALL - 17)..]}"
+}
+
+fn is_whole(name: String) bool {
+    return name.len() > PLACE && name[PLACE] == '-'
 }
 
 // Removes what nobody uses: whether a project or a worktree is gone can't be seen from here, only
@@ -373,29 +520,51 @@ fn sweep(path: String, now: std::Timestamp, io: std::Io) !std::IoError {
         }
     }
     files->sort_by(Used.newer)
+    // By place, how many it has kept.
     var variants = Map<String, usize>.new()
+    // The whole files that a small one which stays rests on.
+    var needed = Set<String>.new()
     for f in files {
-        if !f.name.ends_with(NEW) {
-            let place: String = f.name[..<PLACE].clone()
-            let newer: usize = variants.get(place) ?? 0
-            variants->put(own place, newer + 1)
-            if newer >= VARIANTS {
-                if dir.remove_file(f.name, io).error != null {}
-                continue
-            }
-        }
-        let keep: std::Duration
-        if recent.contains(f.name[..<16]) {
-            keep = WEEK
-        } else {
-            keep = HOUR
-        }
-        if f.at > now - keep {
+        if is_whole(f.name) {
             continue
         }
+        let place: String = f.name[..<PLACE].clone()
+        let newer: usize = variants.get(place) ?? 0
         if f.name.ends_with(NEW) {
-            // Dropped at once, which removes it.
-            if claim(path, f.name.trim_suffix(NEW), 0s, io) != null {}
+            if !f.is_recent(recent, now) {
+                // Dropped at once, which removes it.
+                if claim(path, f.name.trim_suffix(NEW), 0s, io) != null {}
+            }
+        } else if newer < VARIANTS && f.is_recent(recent, now) {
+            variants->put(own place, newer + 1)
+            let whole: ?String = whole_of(f.name)
+            if whole != null {
+                needed->add(whole.clone())
+            }
         } else if dir.remove_file(f.name, io).error != null {}
     }
+    files->sort_by(Used.later)
+    var wholes = Map<String, usize>.new()
+    for f in files {
+        if !is_whole(f.name) || needed.contains(f.name) {
+            continue
+        }
+        let place: String = f.name[..<PLACE].clone()
+        let later: usize = wholes.get(place) ?? 0
+        let stays: bool = later == 0 || (later < WHOLES && f.at > now - DAY)
+        if stays && f.is_recent(recent, now) {
+            wholes->put(own place, later + 1)
+        } else if dir.remove_file(f.name, io).error != null {}
+    }
+}
+
+// Whether it was used lately, for a file of one of the `recent` compilers or of an older one.
+fn (f: Used).is_recent(recent: []String, now: std::Timestamp) bool {
+    let keep: std::Duration
+    if recent.contains(f.name[..<16]) {
+        keep = WEEK
+    } else {
+        keep = HOUR
+    }
+    return f.at > now - keep
 }
