@@ -68,7 +68,8 @@ fn (w: mut BodyLowering)->optional_of_nullable(
     let done: BlockId = w.graph->block([])
     w.graph->end(Term.Branch{ cond: some, yes: yes, no: no ?? done })
     w.graph->begin(yes)
-    try w->install(m, plan, payload, layout, home, Repr.Place{ address: pointer })
+    let held = Repr.Place{ address: pointer, nullable: false }
+    try w->install(m, plan, payload, layout, home, held)
     if niche == Niche.None {
         let tag: ValueId = w.graph->constant(Lane.Bool, 1)
         if split {
@@ -134,9 +135,22 @@ fn (w: mut BodyLowering)->optional_some(
         return LowerFault.BadPlan
     }
     if nullable_layout(ty, layout) {
-        return value
+        return try value.as_payload()
     }
     return try w->optional_some_at(m, plan, ty, w->reserve(ty, layout), value)
+}
+
+// The present optional of a payload read where it lies: that place's address.
+fn (v: Repr).as_payload() Repr!LowerFault {
+    match v {
+        Repr.Place => {
+            if !v.nullable {
+                return Repr.Place{ address: v.address, nullable: true }
+            }
+        }
+        _ => {}
+    }
+    return LowerFault.BadFacts
 }
 
 fn (w: mut BodyLowering)->optional_some_at(
@@ -243,11 +257,16 @@ fn (w: mut BodyLowering)->optional_present(
     if base == null || !source.is_optional() {
         return LowerFault.BadFacts
     }
-    let layout: ?Layout = w.types->layout(m, source, mode)
-    let ty = checked::ValueType{ source: source, mode: mode }
-    if layout != null && nullable_layout(ty, layout) {
-        let nil: ValueId = w.graph->null_address()
-        return w.graph->compare(Comparison.Ne, base, nil)
+    var ty = checked::ValueType{ source: source, mode: mode }
+    match value {
+        Repr.Place => {
+            if value.nullable {
+                let nil: ValueId = w.graph->null_address()
+                return w.graph->compare(Comparison.Ne, base, nil)
+            }
+            ty = value_mode(ty)
+        }
+        _ => {}
     }
     // The cleanup emitter tests the same null pointer, zero field or tag.
     let present: ValueId!PlanFault = w.graph->present(w.types.plan, m, ty, base)
@@ -306,14 +325,7 @@ fn (w: mut BodyLowering)->optional_default(
         if base == null {
             return LowerFault.BadFacts
         }
-        let payload = checked::ValueType{ source: optional.item(), mode: held.mode }
-        let shape: ?Layout = w->value_layout(m, plan, optional, held.mode)
-        let projected: Repr
-        if shape != null && nullable_layout(held, shape) {
-            projected = value
-        } else {
-            projected = try w->read_stored(m, plan, payload, payload, base)
-        }
+        let projected: Repr = try w->active_payload(m, plan, ty, held, value, base)
         if home != null {
             try w->install(m, plan, ty, layout, home, projected)
         } else if lane != null {
@@ -332,6 +344,31 @@ fn (w: mut BodyLowering)->optional_default(
         LowerFrame.OptionalJoin{ occurrence: at, done: done, lane: lane ?? Lane.Ptr, home: home },
     )
     w.frames->push(LowerFrame.Expr{ expr: fallback, place: false })
+}
+
+// The payload of a present optional held as `value`, read as `ty`: a nullable
+// address already points at it, any other storage is read. `held` is the type
+// the optional has at its turn.
+fn (w: mut BodyLowering)->active_payload(
+    m: checked::Module,
+    plan: BodyPlan,
+    ty: checked::ValueType,
+    held: checked::ValueType,
+    value: Repr,
+    base: ValueId,
+) Repr!LowerFault {
+    var stored = checked::ValueType{ source: held.source.item(), mode: held.mode }
+    match value {
+        Repr.Place => {
+            if value.nullable {
+                return Repr.Place{ address: base, nullable: false }
+            }
+            // The place holds the optional itself, not a view of it.
+            stored = value_mode(stored)
+        }
+        _ => {}
+    }
+    return try w->read_stored(m, plan, ty, stored, base)
 }
 
 fn (w: mut BodyLowering)->optional_join(

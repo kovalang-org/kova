@@ -805,7 +805,12 @@ fn (w: mut BodyLowering)->snapshot(
         Layout.Unit => return Repr.Unit
         Layout.Callback => return w->read_callable(source)
         Layout.Lane => return Repr.Lane{ value: w->read(layout.lane, source) }
-        Layout.Address => return Repr.Place{ address: w->read(Lane.Ptr, source) }
+        Layout.Address => {
+            return Repr.Place{
+                address: w->read(Lane.Ptr, source),
+                nullable: nullable_layout(ty, layout),
+            }
+        }
         Layout.Object => {
             let home: ValueId = w->reserve(ty, layout)
             let reusable: bool = try w->adoptable(m, plan, ty, layout, home, true)
@@ -916,11 +921,15 @@ fn (w: mut BodyLowering)->read_binding(
         }
     }
     if place {
+        if nullable_layout(cell.stored, cell.layout) {
+            // The cell holds an address: it is not the optional's storage.
+            return LowerFault.BadFacts
+        }
         // A requested place is the address branch of read_stored, not a detached read.
         // The selected address can still name a local slot.
         let address: ValueId = try w->selected(i)
         w.graph->expose(address)
-        return Repr.Place{ address: address }
+        return Repr.Place{ address: address, nullable: false }
     }
     let input = checked::ValueType{ source: fact.source, mode: fact.mode }
     let ty: checked::ValueType = try w->borrowed_argument_type(m, body, plan, input)
@@ -1272,7 +1281,8 @@ fn (w: mut BodyLowering)->field_read(
     let at: ValueId = w->follow_field(cell, member.boxed)
     if place {
         w.graph->expose(at)
-        return try w->finish_expression(m, body, mut cursor, id, plan, Repr.Place{ address: at })
+        let whole = Repr.Place{ address: at, nullable: false }
+        return try w->finish_expression(m, body, mut cursor, id, plan, whole)
     }
     // Its storage holds the member's type, read as the occurrence's in any mode
     // either has. A whole field of a binding offers a copy of the same bytes to
@@ -1510,7 +1520,7 @@ fn (w: mut BodyLowering)->record_field(
             mut cursor,
             occurrence,
             plan,
-            Repr.Place{ address: home },
+            Repr.Place{ address: home, nullable: false },
         )
     }
     let v = Repr.Object{ address: home, mode: ty.mode, reuse: binding_reuse(reusable) }
@@ -1531,7 +1541,7 @@ fn (lane: Lane).widens_arm() bool {
 fn (w: mut BodyLowering)->lane_of(lane: Lane, v: Repr) ValueId!LowerFault {
     match v {
         Repr.Lane => return v.value
-        Repr.Place => return w->read(lane, v.address)
+        Repr.Place => return w->read(lane, try v.whole_address())
         _ => return LowerFault.BadFacts
     }
 }
@@ -1653,9 +1663,8 @@ fn (w: mut BodyLowering)->copy_at_turn(
     if last {
         return v
     }
-    let address: ValueId
     match v {
-        Repr.Place => address = v.address
+        Repr.Place => {}
         _ => return v
     }
     let input: RecordInputs = w.ownership.records[w.ownership.records.len() - 1]
@@ -1668,6 +1677,7 @@ fn (w: mut BodyLowering)->copy_at_turn(
     if stored == null {
         return v
     }
+    let address: ValueId = try v.whole_address()
     let layout: ?Layout = w->value_layout(m, plan, stored.source, stored.mode)
     if layout == null {
         return v
@@ -1717,7 +1727,7 @@ fn (w: mut BodyLowering)->install_with_padding(
             match v {
                 Repr.Lane => w->write(home, v.value)
                 Repr.Place => {
-                    let value: ValueId = w->read(layout.lane, v.address)
+                    let value: ValueId = w->read(layout.lane, try v.whole_address())
                     w->write(home, value)
                 }
                 _ => return LowerFault.BadFacts
@@ -1726,7 +1736,10 @@ fn (w: mut BodyLowering)->install_with_padding(
         Layout.Address => {
             match v {
                 Repr.Absent => w->write(home, w.graph->null_address())
-                Repr.Place => w->write(home, v.address)
+                Repr.Place => {
+                    let pointer: ValueId = try w->transfer(m, plan, ty, ty, layout, v)
+                    w->write(home, pointer)
+                }
                 Repr.Object => {
                     if !nullable_layout(ty, layout) {
                         return LowerFault.BadFacts
@@ -1748,8 +1761,16 @@ fn (w: mut BodyLowering)->install_with_padding(
                     return
                 }
                 Repr.Place => {
-                    if ty.source.is_optional() {
+                    if v.nullable {
+                        if !ty.source.is_optional() {
+                            return LowerFault.BadFacts
+                        }
                         try w->optional_of_nullable(m, plan, ty, home, layout.extent(), v.address)
+                        return
+                    }
+                    if ty.source.is_optional() {
+                        let whole: Repr = held_object(v.address, checked::Mode.Value)
+                        try w->install_with_padding(m, plan, ty, layout, home, whole, padding)
                         return
                     }
                 }
