@@ -1543,7 +1543,7 @@ def silent_part(kova, files, uses, show):
             root = Path(folder) / 'app'
             put(root, files)
             ran = subprocess.run([str(kova), 'check', '.'], cwd=root, stdin=subprocess.DEVNULL, capture_output=True, text=True, errors='replace',
-                                 env=os.environ | switches(None) | {'XDG_CACHE_HOME': str(Path(folder) / 'cache')})
+                                 env=os.environ | switches(folder, on=False) | {'XDG_CACHE_HOME': str(Path(folder) / 'cache')})
             left = {path: text.decode() for path, text in tree(root).items()}
         said = MESSAGE.findall(ran.stdout + '\n' + ran.stderr)
         if show:
