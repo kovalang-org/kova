@@ -973,7 +973,7 @@ def copy_of(kind, text):
 
 def copied(func):
     """`func` with a copy wherever a `let` takes a view of a place or the function gives one, or None if it has none. An accepted
-    program gives the same: nothing may change what a view shows while it is in use. `slot(mut x)` or `held(mut x)`, which gives `x` back, becomes `x`, and
+    program gives the same: nothing may change what a view shows while it is in use. `slot(mut x)`, `held(mut x)` or `sure(x)`, which gives `x` back, becomes `x`, and
     what is assigned through `x->cleared()`, which changes `x`, or to `x` from a view of `x`, is copied on a line before."""
     f, some = func.copy(), False
     if kind := func.lent:
@@ -984,7 +984,7 @@ def copied(func):
                     n.text = f'{m[1]} {copy_of(kind, m[2])}'
     for kids, _ in state_gen.blocks(f):
         for n in list(kids):
-            n.text, straight = re.subn(rf'(?<!mut )\b(?:slot|held)\(mut ({PLACE})\)', r'\1', n.text)
+            n.text, straight = re.subn(rf'(?<!mut )\b(?:slot|held|sure)\((?:mut )?({PLACE})\)', r'\1', n.text)
             some |= bool(straight)
             if m := re.fullmatch(r'(\S+->cleared\(\)(\S+) \+?= )(.+)', n.text):
                 kind = state_gen.PARTS[m[2]]

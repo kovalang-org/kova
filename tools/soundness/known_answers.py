@@ -14,7 +14,7 @@
     clones      the same with the second loop over a clone of the receiver; not in `all`
     edges       a spawned result, and a way out of its group before the `}`
     paths       a view with another source on each path, and a change of one of them
-    reads       a value read through a call that gives a place to write; what an assignment reads through a call, or from its own target
+    reads       a value read through a call that gives a place to write; what an assignment reads through a call, or from its own target; a writable name given as an optional
     lent        functions that give a view made of two values, also run
     worlds      a capability of a simulated world given to a `var` that may outlive the world
     rare-pairs  each of `paths` in an iterator and with a type parameter
@@ -1465,12 +1465,19 @@ def lent_shapes():
                             [(first, 'mut' if 'slot(' in text else 'read'), *([(first[:-1] + '2', 'read')] if first[:-1] + '2' in text else [])], f'{result} in {first}{end}', parsed('\n'.join(body)), 'iterator' if give == 'yield' else 'fn')
 
 
-# A writable place in a `let` that may hold an error, and an error that owns what the result is then made from.
+# A writable place in a `let` that may hold an error, a writable name given as an optional, and an error that owns what the result is then made from.
 LOANS = '''import std
 
 pub fn held<T>(x: mut ?T) ?T in x {
     let y: ?T!Miss = slot(mut x)
     return y
+}
+
+pub fn sure<T>(x: ?T) T in x {
+    if x == null {
+        panic("null")
+    }
+    return x
 }
 
 pub enum Kept<T> implements std::Error {
@@ -1501,6 +1508,9 @@ def read_shapes():
             if T.startswith('?'):
                 yield f'{T}, `{given}` in a `let` that may hold an error', 'either', plain([('g1', 'mut')], False, parsed('\n'.join(['var t: u64 = 0', read(f'held(mut g1{place})'), 'return t'])))
             if plain_data:
+                if not T.startswith('?'):
+                    text = ['var t: u64 = 0', f'let {kind}6: mut {T} = mut g1{place}', read(f'sure({kind}6)'), f'{kind}6.* = {"n" if kind == "n" else f"mk_{kind}(n)"}', 'return t']
+                    yield f'{T}, a writable name of {place} given as an optional', 'either', plain([('g1', 'mut')], False, parsed('\n'.join(text)))
                 yield f'{T}, {place} = a view of itself', 'either', plain([('g1', 'mut')], False, [N(f'g1{place} = look(g1{place})'), N('return n')])
             for of in at(kind) if plain_data else ():
                 for value in (f'g1{of}', f'look(g1{of})', f'slot(mut g1{of})'):
