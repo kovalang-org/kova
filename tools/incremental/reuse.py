@@ -110,7 +110,7 @@ def counted(report):
         found.update(checked=int(checked), kept=int(kept))
     for linked, every in re.findall(r'linked (\d+) of (\d+) definitions', report):
         found.update(linked=int(linked), compiled=int(every) - int(linked))
-    found.update(small=report.count(' as a small file'))
+    found.update(small=report.count(' as a small file'), beside_c=len(BESIDE_C.findall(report)))
     found.update(asked=len(re.findall(r'all \d+ questions asked again', report)))
     found.update(full=len(FULL.findall(report)), sliced=len(SLICE.findall(report)))
     return found
@@ -119,6 +119,7 @@ def counted(report):
 # What a check that rests on an index says: how it went, and why each body is checked again.
 SLICE = re.compile(r'^reuse: slice: (\d+) of (\d+) files, (\d+) of (\d+) declarations; \d+% of the text$', re.M)
 FULL = re.compile(r'^reuse: full: (.+)$', re.M)
+BESIDE_C = re.compile(r'^reuse: linked \d+ of \d+ definitions, beside C$', re.M)
 BODIES = re.compile(r'^reuse: \d+ bodies checked, ', re.M)
 WORK = re.compile(r'/kova-objects-[0-9a-f]+/\.work-[0-9a-f]+')  # where C is linked, which a linker's error names
 FIRST = re.compile(r'^reuse: index: ', re.M)
@@ -128,6 +129,7 @@ AGAIN = re.compile(r'^reuse: again: (\S+) (.+?): (text|imports|uses|type|constan
 
 COMMANDS = tuple(CLEAN)
 LINKING = 1 / 2  # the share of a mode's edits that end well and must have linked kept code: a third of the cases exports, calls C or is only a `main`
+WITH_C, LINKING_C = ('written', 'cases'), 1 / 5  # the modes that always have programs with C, and the share of those
 MADE = {'check': 'sources', 'build': 'products', 'run': 'output', 'test': 'functions'}  # what each must show of some program
 TIMEOUT = 300  # of one command, however busy the machine: none takes a minute on an idle one
 RUN_TIMEOUT = 120  # of a program with its build
@@ -569,6 +571,8 @@ class Lanes:
             wrong += [f'once more: {line}' for line in differences(clean, runner.run(edit, way=way))]
         if command != 'check' and clean.parts['exit'] == 0 and clean.parts[MADE[command]] and has_package(edit.files):
             counts.update(made=1, linking=counts['linked'] != 0)
+            if counts['beside_c']:
+                counts.update(made_c=1, linking_c=counts['linked'] != 0)
         if wrong:
             told = [f'  {line}' for line in reused.report.splitlines() if FULL.match(line) or SLICE.match(line) or line.startswith('reuse: round')]
             self.fail(program, edit, command, [f'by the {way}{what}', *told, *wrong])
@@ -628,10 +632,13 @@ class Lanes:
                         wrong.append('no edit was checked by a slice')
                     if of['made']:
                         self.say(f'  kept code is linked in {of["linking"]} of {of["made"]} that end well, {of["linked"]} definitions beside {of["compiled"]} made; {of["small"]} small files left')
+                        self.say(f'  of programs that link C, in {of["linking_c"]} of {of["made_c"]}')
                     if least is not None and command != 'check' and of['linking'] <= of['made'] * LINKING:
                         wrong.append(f'kept code is linked in {of["linking"]} of {of["made"]}: it says too little of that')
                     elif command != 'check' and n['shown'] and not of['linking'] and not part:
                         wrong.append('no kept code is linked by any edit: it says nothing of that')
+                    if least is not None and command != 'check' and name in WITH_C and of['linking_c'] <= of['made_c'] * LINKING_C:
+                        wrong.append(f'kept code is linked in {of["linking_c"]} of the {of["made_c"]} that link C: it says too little of those')
                 elif not wrong:
                     wrong += too_little(command, of, least)
             for line in wrong:
