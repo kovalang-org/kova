@@ -1,0 +1,109 @@
+import std
+import std::testing
+import kova_compiler::checked
+import kova_compiler::core
+import kova_compiler::host
+
+const VIEWS: String = """
+    interface Has {
+        fn (s: Self).first() Grid in s
+    }
+
+    struct Grid {
+        cells: [9]i64,
+    }
+
+    struct Meter implements Has {
+        wide: [2]Grid,
+    }
+
+    fn (m: Meter).first() Grid in m {
+        return m.wide[0]
+    }
+
+    fn (m: Meter).maybe(i: usize) ?Grid in m {
+        if i > 1 {
+            return null
+        }
+        return m.wide[i]
+    }
+
+    iterator (m: Meter).each() Grid in m {
+        for g in m.wide {
+            yield g
+        }
+    }
+
+    fn (m: Meter).find(n: i64) Grid in m {
+        for g in m.each() {
+            if g.cells[0] == n {
+                return g
+            }
+        }
+        return m.first()
+    }
+
+    fn through(h: Has) Grid in h {
+        return h.first()
+    }
+
+    fn main() {
+        let g = Grid{ cells: [9]i64.filled(2) }
+        let m = Meter{ wide: [g, g] }
+        if m.maybe(1) == null || m.find(2).cells[1] + through(m).cells[1] != 4 {
+            panic("the views are wrong")
+        }
+    }
+    """
+
+// What the build says of each body it stops at, if lowering passes on an address
+// in the frame wherever a body gives a view.
+fn frame_stops(m: checked::Module, settings: NativeSettings, plant: bool) List<String>!NativeFault {
+    var w = NativePipeline.new()
+    w.lower.plant_frame_views = plant
+    let probe: NativeProbe = try w->probe_image(m, settings, null, null, false, null, [], false)
+    var out = List<String>.new()
+    for hole in probe.holes {
+        let fault: ?core::Fault = hole.fault.graph_fault()
+        testing::expect(fault != null && fault.kind == core::FaultKind.FrameView)
+        if fault != null {
+            out->push(hole.bug_report(fault, "app.kova"))
+        }
+    }
+    return out
+}
+
+test "a build stops at each body that gives a view of its own frame" (io: std::Io) {
+    let m: checked::Module = try checked_source(VIEWS, io)
+    let settings: NativeSettings = try cold_native_settings(host::running_target(), false, true, io)
+    testing::expect((try frame_stops(m, settings, false)).len() == 0)
+    let found: List<String> = try frame_stops(m, settings, true)
+    for name in [
+        "`captures::Meter.first`",
+        "`captures::Meter.maybe`",
+        "`captures::Meter.each`",
+        "`captures::Meter.find`",
+        "`captures::through`",
+    ] {
+        var n: usize = 0
+        for text in found {
+            if text.starts_with("error: internal compiler error in ${name}: a view that leaves") {
+                n += 1
+            }
+        }
+        if n == 0 {
+            panic("no stop in ${name}: ${found}")
+        }
+    }
+}
+
+test "a name in a report is as the source writes it" {
+    for row in [
+        ["kova\tFA0:N3:g45", "`app::g45`"],
+        ["core continuation\t31_FA0:N3:g45", "a loop of `app::g45`"],
+        ["core continuation\t7_I15:YA0:N8:walk_two1:NA0:1:N0:", "a loop of `app::walk_two`"],
+    ] {
+        let hole = NativeHole{ before: 0, key: row[0].clone(), fault: native_unhandled("none") }
+        testing::expect(hole.written_name() == row[1])
+    }
+}

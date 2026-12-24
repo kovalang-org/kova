@@ -1,0 +1,256 @@
+import std::testing
+
+// A body of two inputs, the home or the argument of its caller first, that
+// ends as each test says.
+struct ViewBody {
+    g: Graph,
+    p: Payloads,
+    views: BodyViews,
+}
+
+const CALLER: ValueId = ValueId{ index: 0 }
+
+fn ViewBody.start(result: ViewResult) ViewBody {
+    var b = ViewBody{ g: Graph.new(), p: Payloads.new(), views: BodyViews{ result: result, .. } }
+    b.g->start([Lane.Ptr, Lane.Bool])
+    return b
+}
+
+// A result built in the caller's home of `bytes` bytes.
+fn ViewBody.home(bytes: u32) ViewBody {
+    return ViewBody.start(ViewResult.Home{ view: ViewLane{ value: CALLER, held: bytes } })
+}
+
+fn (b: mut ViewBody)->add(base: ValueId, bytes: u64) ValueId {
+    let n: ValueId = b.g->emit(WORD, Op.Iconst{ bits: bytes })
+    return b.g->emit(Lane.Ptr, Op.PtrAdd{ pair: [base, n] })
+}
+
+fn (b: mut ViewBody)->move_bytes(dest: ValueId, source: ValueId, bytes: u32) {
+    b.g->effect(
+        Op.MemCopy{
+            disp: 0,
+            from_disp: 0,
+            dest: dest,
+            source: source,
+            bytes: bytes,
+            snapshot: false,
+        },
+    )
+}
+
+fn (b: mut ViewBody)->call(args: []ValueId, result: ?Lane) ?ValueId {
+    let row = CallRow{ args: b.p->add_values(args), .. }
+    let op = Op.Call{ call: b.p->add_call(row) }
+    if result == null {
+        b.g->effect(op)
+        return null
+    }
+    return b.g->emit(result, op)
+}
+
+// The last call returns a view of an argument, its addresses at `words`.
+fn (b: mut ViewBody)->lend(value: ValueId, held: ?u32, words: []u32) {
+    let run = Run<u32>{ start: u32(b.views.offsets.len()), count: u32(words.len()) }
+    b.views.offsets->append(words)
+    b.views.lent->put(
+        b.p.last_call().index,
+        Lent{ source: ViewLane{ value: value, held: held }, words: run },
+    )
+}
+
+// Whether the body, which returns `value`, passes a view of its frame on.
+fn (b: mut ViewBody)->leaks(value: ?ValueId) bool!Fault {
+    b.g->end(Term.Ret{ value: value })
+    var ix = Index.new()
+    let result: ?Lane
+    if value != null {
+        result = Lane.Ptr
+    } else {
+        result = null
+    }
+    try b.g.verify_local(b.p, Signature{ inputs: 2, result: result }, [], mut ix)
+    let checked: !Fault = b.g.verify_views(b.p, b.views, ix)
+    if checked.error == null {
+        return false
+    }
+    testing::expect(checked.error.kind == FaultKind.FrameView)
+    return true
+}
+
+test "an address in a slot is refused, one in the caller's memory is not" {
+    var b = ViewBody.start(ViewResult.Lane)
+    let slot: ValueId = b.g->storage(16, 8)
+    let item: ValueId = b->add(slot, 8)
+    testing::expect(try b->leaks(item))
+    b = ViewBody.start(ViewResult.Lane)
+    b.g->storage(16, 8)
+    let given: ValueId = b->add(CALLER, 8)
+    testing::expect(!try b->leaks(given))
+}
+
+test "an address of an empty slot has nothing to read" {
+    var b = ViewBody.start(ViewResult.Lane)
+    let slot: ValueId = b.g->storage(0, 1)
+    testing::expect(!try b->leaks(slot))
+}
+
+test "a raw address is not a view" {
+    var b = ViewBody.start(ViewResult.None)
+    let slot: ValueId = b.g->storage(16, 8)
+    testing::expect(try b->leaks(slot) == false)
+}
+
+test "a joined or chosen address is each of its addresses" {
+    var b = ViewBody.start(ViewResult.Lane)
+    let slot: ValueId = b.g->storage(16, 8)
+    let either: ValueId = b.g->emit(
+        Lane.Ptr,
+        Op.Select{ cond: ValueId{ index: 1 }, yes: CALLER, no: slot },
+    )
+    let done: BlockId = b.g->block([Lane.Ptr])
+    b.g->end(Term.Jump{ to: done, args: b.p->add_values([either]) })
+    b.g->begin(done)
+    let joined = ValueId{ index: b.g.basic(done).params.start }
+    testing::expect(try b->leaks(joined))
+}
+
+// `var view = caller; if on { view = second }; return view`, where the cell
+// is written once more before the return if `again`.
+fn branches(second_in_frame: bool, again: bool) bool!Fault {
+    var b = ViewBody.start(ViewResult.Lane)
+    let slot: ValueId = b.g->storage(16, 8)
+    let cell: ValueId = b.g->storage(8, 8)
+    b.g->write_at(cell, 0, CALLER)
+    let yes: BlockId = b.g->block([])
+    let done: BlockId = b.g->block([])
+    b.g->end(Term.Branch{ cond: ValueId{ index: 1 }, yes: yes, no: done })
+    b.g->begin(yes)
+    if second_in_frame {
+        b.g->write_at(cell, 0, slot)
+    } else {
+        b.g->write_at(cell, 0, CALLER)
+    }
+    b.g->end(Term.Jump{ to: done, args: Run<ValueId>{ .. } })
+    b.g->begin(done)
+    if again {
+        b.g->write_at(cell, 0, CALLER)
+    }
+    let read: ValueId = b.g->read_at(Lane.Ptr, cell, 0)
+    return try b->leaks(read)
+}
+
+test "a cell gives back what the last stores on each way put in it" {
+    testing::expect(try branches(true, false))
+    testing::expect(!try branches(false, false))
+    testing::expect(!try branches(true, true))
+}
+
+test "a view copied from home to home into the caller's is followed" {
+    var b = ViewBody.home(24)
+    let slot: ValueId = b.g->storage(16, 8)
+    let first: ValueId = b.g->storage(16, 8)
+    let second: ValueId = b.g->storage(16, 8)
+    b.g->write_at(first, 0, slot)
+    b->move_bytes(second, first, 16)
+    let part: ValueId = b->add(CALLER, 8)
+    b->move_bytes(part, second, 16)
+    testing::expect(try b->leaks(null))
+}
+
+test "bytes of the frame copied into the result are no view of it" {
+    var b = ViewBody.home(16)
+    let slot: ValueId = b.g->storage(16, 8)
+    b.g->write_at(slot, 0, CALLER)
+    b->move_bytes(CALLER, slot, 16)
+    testing::expect(!try b->leaks(null))
+}
+
+test "a call's view lies in the argument its signature names" {
+    var b = ViewBody.start(ViewResult.Lane)
+    let slot: ValueId = b.g->storage(16, 8)
+    let given: ?ValueId = b->call([slot, CALLER], Lane.Ptr)
+    b->lend(CALLER, null, [])
+    testing::expect(!try b->leaks(given))
+    b = ViewBody.start(ViewResult.Lane)
+    let other: ValueId = b.g->storage(16, 8)
+    let back: ?ValueId = b->call([other, CALLER], Lane.Ptr)
+    b->lend(other, null, [])
+    testing::expect(try b->leaks(back))
+}
+
+test "a slice of a slot lent to a call that fills the result is followed" {
+    var b = ViewBody.home(16)
+    let slot: ValueId = b.g->storage(64, 8)
+    let slice: ValueId = b.g->storage(16, 8)
+    b.g->write_at(slice, 0, slot)
+    b->call([CALLER, slice], null)
+    b->lend(slice, 16, [0])
+    testing::expect(try b->leaks(null))
+}
+
+test "a number that a call gives of a slot is a copy" {
+    for word in u32(0)..<3 {
+        var b = ViewBody.home(16)
+        let slot: ValueId = b.g->storage(64, 8)
+        let given: ValueId = b.g->storage(24, 8)
+        b->call([given, slot], null)
+        b->lend(slot, null, [0, 16])
+        let read: ValueId = b.g->read_at(WORD, given, word * 8)
+        b.g->write_at(CALLER, 0, read)
+        testing::expect(try b->leaks(null) == (word != 1))
+    }
+}
+
+// `n` views, each in a cell and a block of its own, then a block for each that
+// returns it. The middle one is of the frame if `leak`.
+fn crossed(n: u32, leak: bool) bool!Fault {
+    var b = ViewBody.start(ViewResult.Lane)
+    let slot: ValueId = b.g->storage(16, 8)
+    var cells = List<ValueId>.new()
+    for i in 0..<n {
+        let cell: ValueId = b.g->storage(8, 8)
+        if leak && i == n / 2 {
+            b.g->write_at(cell, 0, slot)
+        } else {
+            b.g->write_at(cell, 0, CALLER)
+        }
+        cells->push(cell)
+        let next: BlockId = b.g->block([])
+        b.g->end(Term.Jump{ to: next, args: Run<ValueId>{ .. } })
+        b.g->begin(next)
+    }
+    for cell in cells {
+        let yes: BlockId = b.g->block([])
+        let no: BlockId = b.g->block([])
+        b.g->end(Term.Branch{ cond: ValueId{ index: 1 }, yes: yes, no: no })
+        b.g->begin(yes)
+        b.g->end(Term.Ret{ value: b.g->read_at(Lane.Ptr, cell, 0) })
+        b.g->begin(no)
+    }
+    return try b->leaks(CALLER)
+}
+
+test "many views in many blocks are followed, and given up in a huge body" {
+    testing::expect(try crossed(16, true))
+    testing::expect(!try crossed(16, false))
+    testing::expect(!try crossed(1500, true))
+}
+
+test "a cell that a call may have written is not guessed at" {
+    var b = ViewBody.start(ViewResult.Lane)
+    let slot: ValueId = b.g->storage(16, 8)
+    let cell: ValueId = b.g->storage(8, 8)
+    b.g->write_at(cell, 0, slot)
+    b->call([cell], null)
+    let read: ValueId = b.g->read_at(Lane.Ptr, cell, 0)
+    testing::expect(!try b->leaks(read))
+}
+
+test "a yielded view is checked where it is yielded" {
+    var b = ViewBody.start(ViewResult.None)
+    let slot: ValueId = b.g->storage(16, 8)
+    b->call([CALLER, slot], null)
+    b.views.yielded->put(b.p.last_call().index, ViewLane{ value: slot, held: null })
+    testing::expect(try b->leaks(null))
+}

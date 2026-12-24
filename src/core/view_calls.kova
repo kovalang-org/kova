@@ -58,6 +58,268 @@ fn (w: mut BodyLowering)->address_result(
     return layout != null && layout.is_address()
 }
 
+// The view a value of `layout` in the lane `value` is; null for a number.
+fn (layout: Layout).view_lane(value: ValueId) ?ViewLane {
+    match layout {
+        Layout.Address => return ViewLane{ value: value, held: null }
+        Layout.Object => return ViewLane{ value: value, held: layout.extent().size }
+        _ => return null
+    }
+}
+
+// Note that this body returns a view: in its result lane, or in the home at
+// `output`.
+fn (w: mut BodyLowering)->view_result(
+    m: checked::Module,
+    plan: BodyPlan,
+    facts: checked::FactsId,
+    lane: bool,
+    output: ValueId,
+) !LowerFault {
+    let ty: checked::ValueType = try w.return_type(m, facts, plan)
+    let layout: ?Layout = w->value_layout(m, plan, ty.source, ty.mode)
+    if layout == null {
+        return Form.Layout.unsupported()
+    }
+    match layout {
+        Layout.Address => {
+            if lane {
+                w.views.result = ViewResult.Lane
+            } else {
+                w.views.result = ViewResult.Home{ view: ViewLane{ value: output, held: 8 } }
+            }
+        }
+        Layout.Object => {
+            let size: u32 = layout.extent().size
+            w.views.result = ViewResult.Home{ view: ViewLane{ value: output, held: size } }
+        }
+        _ => {}
+    }
+}
+
+// Whether a view `in` a value of `ty` lies where the value points and never in the
+// value itself: a text, a slice, an interface value, or a record of such and of
+// numbers, whose own views are copies. A call may be lent a temporary of them.
+fn points_away(m: checked::Module, ty: checked::Type) bool {
+    let base: checked::Type = ty.base()
+    if base == checked::STRING || interface_pair(m, base) {
+        return true
+    }
+    let decl: ?checked::TypeDecl = m.declaration(base)
+    return decl != null && (decl.slice != null || decl.copies_view)
+}
+
+// Note the argument that the call just made returns a view of, by its
+// callee's signature. Only a body that lends a view itself asks.
+fn (w: mut BodyLowering)->lend_view(
+    m: checked::Module,
+    plan: BodyPlan,
+    c: CallTurn,
+    args: Run<ValueId>,
+) !LowerFault {
+    let function: ?u32 = c.direct
+    if function == null || !w.image_planned || !w.views.lends {
+        return
+    }
+    let f: checked::Function!PlanFault = w.types.plan.function_row(m, function)
+    if f.error != null {
+        return LowerFault.BadPlan
+    }
+    if !f.view {
+        return
+    }
+    let sig: ?NamedSignature = named_signature(m, f)
+    if sig == null || sig.signature.in_formal == null {
+        return
+    }
+    var lane: u32 = 0
+    if c.target.result_home != null {
+        lane += 1
+    }
+    for k in 0..<sig.signature.in_formal {
+        if sig.formal(m, k).mode == checked::Mode.Callback {
+            lane += 1
+        }
+        lane += 1
+    }
+    let words: Run<u32>
+    if c.target.result_home == null {
+        // A number a call gives from what it reads is a copy.
+        if c.target.result != Lane.Ptr || !w->returns_address(m, plan, sig.signature.result) {
+            return
+        }
+        words = Run<u32>{ .. }
+    } else {
+        words = w->address_words(m, plan, c.target.result_home)
+        if words.count == 0 {
+            return
+        }
+    }
+    let formal: checked::ValueType = sig.formal(m, sig.signature.in_formal)
+    let mode: checked::Mode
+    if points_away(m, formal.source) {
+        mode = checked::Mode.Value
+    } else {
+        mode = formal.mode
+    }
+    let layout: ?Layout = w->value_layout(m, plan, formal.source, mode)
+    if layout == null || lane >= args.count {
+        return LowerFault.BadPlan
+    }
+    let view: ?ViewLane = layout.view_lane(w.payloads.values(args)[usize(lane)])
+    if view != null {
+        w.views.lent->put(w.payloads.last_call().index, Lent{ source: view, words: words })
+    }
+}
+
+fn (w: mut BodyLowering)->returns_address(
+    m: checked::Module,
+    plan: BodyPlan,
+    ty: checked::ValueType,
+) bool {
+    let layout: ?Layout = w->value_layout(m, plan, ty.source, ty.mode)
+    return layout != null && layout.is_address()
+}
+
+// The words of a value: the offsets of those that hold an address in some form
+// of it, and of those that hold anything else in some form.
+struct WordKinds {
+    addresses: List<u32> = List<u32>.new(),
+    others: List<u32> = List<u32>.new(),
+}
+
+fn (k: mut WordKinds)->other(at: u32, bytes: u32) {
+    for word in 0..<((bytes + 7) / 8) {
+        k.others->push(at + word * 8)
+    }
+}
+
+// No record of views is wider, in what programs write.
+const MOST_VIEW_BYTES: u32 = 512
+
+// The offsets of the words of a call's result that are an address whenever they
+// are read. A word that another variant or an error uses for a number isn't one:
+// the number can go on into a view of something else.
+fn (w: mut BodyLowering)->address_words(
+    m: checked::Module,
+    plan: BodyPlan,
+    ty: checked::ValueType,
+) Run<u32> {
+    let key: u64 = (u64(ty.source.word()) << 8) | u64(mode_index(ty.mode))
+    let known: ?Run<u32> = w.views.known.get(key)
+    if known != null {
+        return known
+    }
+    var kinds = WordKinds{ .. }
+    w->note_words(m, plan, ty, 0, mut kinds)
+    var run = Run<u32>{ start: u32(w.views.offsets.len()), count: 0 }
+    for at in kinds.addresses {
+        if !kinds.others.contains(at) {
+            w.views.offsets->push(at)
+            run.count += 1
+        }
+    }
+    w.views.known->put(key, run)
+    return run
+}
+
+fn (w: mut BodyLowering)->note_words(
+    m: checked::Module,
+    plan: BodyPlan,
+    ty: checked::ValueType,
+    at: u32,
+    out: mut WordKinds,
+) {
+    let layout: ?Layout = w->value_layout(m, plan, ty.source, ty.mode)
+    let bytes: u32
+    match layout {
+        Layout.Address => {
+            out.addresses->push(at)
+            return
+        }
+        Layout.Object => bytes = layout.extent.size
+        Layout.Lane => {
+            out->other(at, layout.lane.bytes())
+            return
+        }
+        null, _ => return
+    }
+    if bytes > MOST_VIEW_BYTES {
+        return
+    }
+    if ty.source.is_optional() {
+        // A presence flag lies behind the value.
+        w->note_words(
+            m,
+            plan,
+            checked::ValueType{ source: ty.source.item(), mode: ty.mode },
+            at,
+            mut out,
+        )
+        return
+    }
+    if ty.source.is_union() {
+        let value = checked::ValueType{ source: ty.source.union_value(), mode: ty.mode }
+        w->note_words(m, plan, value, at, mut out)
+        let failed: ?Extent = w.types->extent(m, ty.source.union_error())
+        // An error's tag alone is never read as a word.
+        if failed != null && failed.size > 4 {
+            out->other(at, failed.size)
+        }
+        return
+    }
+    let decl: ?checked::TypeDecl = m.declaration(ty.source)
+    if ty.source == checked::STRING || (decl != null && decl.slice != null) {
+        out.addresses->push(at)
+        out->other(at + 8, 8)
+        return
+    }
+    if decl == null || decl.array != null || decl.interface_ != null || decl.list != null {
+        out->other(at, bytes)
+        return
+    }
+    let variants: ?checked::Run<checked::Variant> = decl.variants
+    if variants == null {
+        w->note_fields(m, plan, ty.source, null, decl.fields.count, at, mut out)
+        return
+    }
+    for arm, variant in m.variant_run(variants) {
+        w->note_fields(m, plan, ty.source, u32(arm), variant.fields.count, at, mut out)
+    }
+}
+
+fn (w: mut BodyLowering)->note_fields(
+    m: checked::Module,
+    plan: BodyPlan,
+    source: checked::Type,
+    arm: ?u32,
+    count: u32,
+    at: u32,
+    out: mut WordKinds,
+) {
+    for i in 0..<count {
+        let member: ?Member = w->aggregate_member(m, source, arm, i)
+        if member == null {
+            continue
+        }
+        if member.boxed || member.foreign {
+            out->other(at + member.offset, member.end - member.offset)
+            continue
+        }
+        let held: ?Extent = w.types->extent(m, member.type)
+        // A field narrower than a word is read as narrow as it is.
+        if held != null && held.size >= 8 {
+            w->note_words(
+                m,
+                plan,
+                checked::ValueType{ source: member.type, .. },
+                at + member.offset,
+                mut out,
+            )
+        }
+    }
+}
+
 fn (w: BodyLowering).return_type(
     m: checked::Module,
     facts: checked::FactsId,

@@ -1,0 +1,736 @@
+//! A view that leaves a body, returned or yielded through `in`, never points
+//! into the body's own frame: the frame is gone, or used again, before its
+//! reader reads. The checker proves this of the source; this proves it of what
+//! lowering made of it, where a part of the caller's value can have been copied
+//! to a slot. It runs on the translated graph, before a call is inlined: there
+//! each slot is the frame of the body whose signature makes the promise.
+//!
+//! From each such view the walk goes back to every place its address comes
+//! from: through address arithmetic, block parameters, selects, the views a
+//! call returns `in` an argument, and the cells and result homes this body
+//! writes, to the stores that reach the read. A slot's address among them is a
+//! fault. The walk gives up, without a fault, where the graph does not say what
+//! an address is: one loaded from memory this body did not write, from a cell a
+//! call or an unknown pointer may have written, or computed otherwise. It also
+//! gives up past an amount of work in proportion to the body (`WORK_PER_ROW`),
+//! so that no shape of code makes it slow.
+
+import std::math
+
+// A view as a body passes it on: the address itself, or the address of a home
+// of `bytes` bytes that holds it, as a slice's or an optional's.
+struct ViewLane {
+    value: ValueId,
+    held: ?u32,
+}
+
+// What the signature says of a body's result that is a view.
+enum ViewResult {
+    None,
+    // The result lane is the view's address.
+    Lane,
+    // The result is built in the home at this address.
+    Home {
+        view: ViewLane,
+    },
+}
+
+// What a call returns of one of its arguments: a view of `source`. The result
+// is an address, or `words` of its home are.
+struct Lent {
+    source: ViewLane,
+    words: Run<u32>,
+}
+
+// The views that cross a body's boundary, noted as it is lowered.
+struct BodyViews {
+    // Whether the signature lends a view, returned or yielded.
+    lends: bool = false,
+    result: ViewResult = ViewResult.None,
+    // By call: what it returns of an argument.
+    lent: Map<u32, Lent> = Map<u32, Lent>.new(),
+    // The offsets of addresses in the results of calls, a run for each type.
+    offsets: List<u32> = List<u32>.new(),
+    known: Map<u64, Run<u32>> = Map<u64, Run<u32>>.new(),
+    // By call to the loop's body: the view it yields.
+    yielded: Map<u32, ViewLane> = Map<u32, ViewLane>.new(),
+}
+
+fn (v: mut BodyViews)->clear() {
+    v.lends = false
+    v.result = ViewResult.None
+    v.lent->clear()
+    v.offsets->clear()
+    v.known->clear()
+    v.yielded->clear()
+}
+
+// A place in memory: an offset from a slot or from an address this body did
+// not compute. `offset` is null where the graph computes it.
+struct FramePlace {
+    base: u64,
+    offset: ?u64,
+}
+
+const VALUE_BASE: u64 = 1 << 32
+
+// No slot or home is this long: an offset from there on is one below its base,
+// or of an access that a check before it stops.
+const PAST_HOMES: u64 = 1 << 32
+
+// The rows a walk may read for each instruction and block of the body, and the
+// least it may read. Without a limit it is quadratic, as each of many views can
+// be looked for in each of many blocks.
+const WORK_PER_ROW: u64 = 16
+
+const LEAST_WORK: u64 = 4096
+
+enum FrameStep {
+    // The address in `value`, or at byte `at` of it.
+    Value {
+        value: ValueId,
+        at: u32,
+    },
+    // The address stored at `place` before instruction `before` of `block`.
+    Stored {
+        base: u64,
+        offset: u64,
+        block: BlockId,
+        before: u32,
+    },
+}
+
+// An instruction that can put an address at a known offset of a base, and the
+// row before it for that base.
+struct WordWrite {
+    inst: u32,
+    before: ?u32,
+}
+
+// `shared`: the bases whose address memory, a joined value or a callee's result
+// can hold as well.
+struct FrameWalk {
+    // The result's home: like a slot, this body writes it before it returns.
+    home: ?u64 = null,
+    steps: List<FrameStep> = List<FrameStep>.new(),
+    values: Set<u64> = Set<u64>.new(),
+    entered: Set<[3]u64> = Set<[3]u64>.new(),
+    shared: ?Set<u64> = null,
+    // The rows it may still read; at 0 it gives up.
+    left: u64,
+    writes: List<WordWrite> = List<WordWrite>.new(),
+    // By base: the last of its rows in `writes`.
+    written: ?Map<u64, u32> = null,
+}
+
+// Whether a view that leaves `g` can be an address in its frame. `ix` is the
+// index of the verified graph.
+fn (g: Graph).verify_views(p: Payloads, views: BodyViews, ix: Index) !Fault {
+    if g.slots.len() == 0 {
+        return
+    }
+    let rows = u64(g.insts.len() + g.blocks.len())
+    var walk = FrameWalk{ left: LEAST_WORK + WORK_PER_ROW * rows, .. }
+    let result: ViewResult = views.result
+    match result {
+        ViewResult.None => {
+            if views.yielded.len() == 0 {
+                return
+            }
+        }
+        ViewResult.Lane => {}
+        ViewResult.Home => walk.home = g.frame_place(ix, result.view.value).base
+    }
+    if views.yielded.len() != 0 {
+        for id in ix.rpo() {
+            let b: Basic = g.basic(id)
+            for i in 0..<b.insts.count {
+                let call: ?CallId = g.insts[usize(b.insts.start + i)].op.callee()
+                if call == null {
+                    continue
+                }
+                let view: ?ViewLane = views.yielded.get(call.index)
+                if view != null {
+                    let at = Def{ block: id, order: i + 1 }
+                    g.follow(p, views, ix, view, at, mut walk)
+                    try g.walk_views(p, views, ix, at, mut walk)
+                }
+            }
+        }
+    }
+    var words = List<u64>.new()
+    match result {
+        ViewResult.Home => words = g.stored_words(p, views, ix, result.view, mut walk)
+        _ => {}
+    }
+    for id in ix.rpo() {
+        let end = Def{ block: id, order: g.basic(id).insts.count + 1 }
+        let term: Term = g.term_at(id)
+        match term {
+            Term.Ret => {
+                match result {
+                    ViewResult.None => {}
+                    ViewResult.Lane => {
+                        let value: ?ValueId = term.value
+                        if value != null {
+                            walk.steps->push(FrameStep.Value{ value: value, at: 0 })
+                        }
+                    }
+                    ViewResult.Home => {
+                        let base: u64 = g.frame_place(ix, result.view.value).base
+                        walk->read_words(base, words, end)
+                    }
+                }
+                try g.walk_views(p, views, ix, end, mut walk)
+            }
+            _ => {}
+        }
+    }
+}
+
+fn (op: Op).callee() ?CallId {
+    match op {
+        Op.Call => return op.call
+        Op.CallIndirect => return op.call
+        _ => return null
+    }
+}
+
+// What `call` returns of an argument, if it returns a view.
+fn (v: BodyViews).lent_to(call: CallId) ?Lent {
+    return v.lent.get(call.index)
+}
+
+fn (v: BodyViews).words_of(lent: Lent) []u32 in v {
+    return v.offsets[usize(lent.words.start)..][..<usize(lent.words.count)]
+}
+
+fn near(offset: ?u64) ?u64 {
+    if offset == null || offset >= PAST_HOMES {
+        return null
+    }
+    return offset
+}
+
+// The base an address is computed from, and its offset there.
+fn (g: Graph).frame_place(ix: Index, address: ValueId) FramePlace {
+    var v: ValueId = address
+    var offset: ?u64 = 0
+    for {
+        let op: ?Op = ix.op(g, v)
+        match op {
+            Op.SlotAddr => return FramePlace{ base: u64(op.slot.index), offset: near(offset) }
+            Op.PtrAdd => {
+                let k: ?u64 = ix.constant(g, op.pair[1])
+                if offset != null && k != null {
+                    offset = offset +% k
+                } else {
+                    offset = null
+                }
+                v = op.pair[0]
+            }
+            null, _ => return FramePlace{ base: VALUE_BASE | u64(v.index), offset: near(offset) }
+        }
+    }
+}
+
+// Count one more row read; false once the walk gives up.
+fn (walk: mut FrameWalk)->spend() bool {
+    if walk.left == 0 {
+        return false
+    }
+    walk.left -= 1
+    return true
+}
+
+// Whether this body alone writes what `base` holds: a slot, or its result's
+// home.
+fn (walk: FrameWalk).writes_alone(base: u64) bool {
+    return base < VALUE_BASE || base == walk.home
+}
+
+// Go back from a view as it is at `at`: from its address, or from each word
+// of its home that a store there can have made an address.
+fn (g: Graph).follow(
+    p: Payloads,
+    views: BodyViews,
+    ix: Index,
+    view: ViewLane,
+    at: Def,
+    walk: mut FrameWalk,
+) {
+    if view.held == null {
+        walk.steps->push(FrameStep.Value{ value: view.value, at: 0 })
+        return
+    }
+    let words: List<u64> = g.stored_words(p, views, ix, view, mut walk)
+    walk->read_words(g.frame_place(ix, view.value).base, words, at)
+}
+
+fn (walk: mut FrameWalk)->read_words(base: u64, words: []u64, at: Def) {
+    for word in words {
+        walk.steps->push(
+            FrameStep.Stored{ base: base, offset: word, block: at.block, before: at.order - 1 },
+        )
+    }
+}
+
+// Bytes of a base that end up at `at` in the home of a view.
+struct FrameRegion {
+    base: u64,
+    from: u64,
+    to: u64,
+    at: u64,
+}
+
+// The offsets in the home of `view` at which some store, copy or call puts a
+// word that can be an address, anywhere in the body.
+fn (g: Graph).stored_words(
+    p: Payloads,
+    views: BodyViews,
+    ix: Index,
+    view: ViewLane,
+    walk: mut FrameWalk,
+) List<u64> {
+    var out = List<u64>.new()
+    let place: FramePlace = g.frame_place(ix, view.value)
+    let first: ?u64 = place.offset
+    if first == null || !walk.writes_alone(place.base) {
+        return out
+    }
+    g.note_writes(p, views, ix, mut walk)
+    let end: u64 = first + u64(view.held ?? 0)
+    var open = List<FrameRegion>.new()
+    open->push(FrameRegion{ base: place.base, from: first, to: end, at: first })
+    var seen = Set<[4]u64>.new()
+    for let region = open->pop() {
+        let key: [4]u64 = [region.base, region.from, region.to, region.at]
+        if seen.contains(key) {
+            continue
+        }
+        seen->add(key)
+        var next: ?u32 = walk.last_write(region.base)
+        for next != null {
+            if !walk->spend() {
+                return out
+            }
+            let row: WordWrite = walk.writes[usize(next)]
+            next = row.before
+            let op: Op = g.insts[usize(row.inst)].op
+            match op {
+                Op.Store => {
+                    let to: FramePlace = g.frame_place(ix, op.pointer)
+                    let at: u64 = (to.offset ?? 0) + u64(op.disp)
+                    region.add(at, mut out)
+                    if g.lane(op.value).bytes() == 16 {
+                        region.add(at + 8, mut out)
+                    }
+                }
+                Op.MemCopy => {
+                    let source: FramePlace = g.frame_place(ix, op.source)
+                    if source.offset == null || !walk.writes_alone(source.base) {
+                        continue
+                    }
+                    let to: FramePlace = g.frame_place(ix, op.dest)
+                    let start: u64 = (to.offset ?? 0) + u64(op.disp)
+                    let from: u64 = math::max(region.from, start)
+                    let past: u64 = math::min(region.to, start + u64(op.bytes))
+                    if from < past {
+                        let read: u64 = source.offset + u64(op.from_disp) + (from - start)
+                        open->push(
+                            FrameRegion{
+                                base: source.base,
+                                from: read,
+                                to: read + (past - from),
+                                at: region.at + (from - region.from),
+                            },
+                        )
+                    }
+                }
+                Op.Call => {
+                    // The result's home comes first.
+                    let args: []ValueId = p.values(p.call(op.call).args)
+                    let home: u64 = g.frame_place(ix, args[0]).offset ?? 0
+                    let lent: ?Lent = views.lent_to(op.call)
+                    if lent != null {
+                        for word in views.words_of(lent) {
+                            region.add(home + u64(word), mut out)
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    return out
+}
+
+fn (r: FrameRegion).add(at: u64, out: mut List<u64>) {
+    if at >= r.from && at + 8 <= r.to {
+        let word: u64 = r.at + (at - r.from)
+        if !out.contains(word) {
+            out->push(word)
+        }
+    }
+}
+
+fn (walk: FrameWalk).last_write(base: u64) ?u32 {
+    let written: ?Map<u64, u32> = walk.written
+    if written == null {
+        return null
+    }
+    return written.get(base)
+}
+
+// Chain the instructions that can write an address by the base they write.
+fn (g: Graph).note_writes(p: Payloads, views: BodyViews, ix: Index, walk: mut FrameWalk) {
+    if walk.written != null {
+        return
+    }
+    var written = Map<u64, u32>.new()
+    for i in 0..<g.insts.len() {
+        let row: Inst = g.insts[i]
+        let op: Op = row.op
+        var to: ?ValueId = null
+        match op {
+            Op.Store => {
+                if g.lane(op.value).bytes() >= 8 {
+                    to = op.pointer
+                }
+            }
+            Op.MemCopy => to = op.dest
+            Op.Call => {
+                if row.result == null && views.lent_to(op.call) != null {
+                    to = p.values(p.call(op.call).args)[0]
+                }
+            }
+            _ => {}
+        }
+        if to != null {
+            let place: FramePlace = g.frame_place(ix, to)
+            if place.offset != null {
+                let before: ?u32 = written.get(place.base)
+                written->put(place.base, u32(walk.writes.len()))
+                walk.writes->push(WordWrite{ inst: u32(i), before: before })
+            }
+        }
+    }
+    walk.written = own written
+}
+
+// Follow every open step; a slot's address is a fault at `leaves`, where the
+// view leaves the body.
+fn (g: Graph).walk_views(
+    p: Payloads,
+    views: BodyViews,
+    ix: Index,
+    leaves: Def,
+    walk: mut FrameWalk,
+) !Fault {
+    for let step = walk.steps->pop() {
+        if !walk->spend() {
+            return
+        }
+        match step {
+            FrameStep.Value => {
+                let key: u64 = u64(step.value.index) | (u64(step.at) << 32)
+                if walk.values.contains(key) {
+                    continue
+                }
+                walk.values->add(key)
+                if g.address_step(p, views, ix, step.value, step.at, mut walk) {
+                    return Fault{
+                        kind: FaultKind.FrameView,
+                        block: leaves.block,
+                        order: leaves.order,
+                    }
+                }
+            }
+            FrameStep.Stored => {
+                g.stored_step(
+                    p,
+                    views,
+                    ix,
+                    step.base,
+                    step.offset,
+                    step.block,
+                    step.before,
+                    mut walk,
+                )
+            }
+        }
+    }
+}
+
+// Where byte `at` of `value` comes from; true for an address in the frame. An
+// empty slot has no bytes to read.
+fn (g: Graph).address_step(
+    p: Payloads,
+    views: BodyViews,
+    ix: Index,
+    value: ValueId,
+    at: u32,
+    walk: mut FrameWalk,
+) bool {
+    let def: ?Def = ix.definition(value)
+    if def == null {
+        return false
+    }
+    if def.order == 0 {
+        let params: Run<ValueId> = g.basic(def.block).params
+        if def.block == ENTRY {
+            return false
+        }
+        for pred in ix.preds(def.block) {
+            let term: Term = g.term_at(pred)
+            match term {
+                Term.Jump => {
+                    let passed: ValueId = p.values(term.args)[usize(value.index - params.start)]
+                    walk.steps->push(FrameStep.Value{ value: passed, at: at })
+                }
+                _ => {}
+            }
+        }
+        return false
+    }
+    let op: Op = g.insts[usize(g.basic(def.block).insts.start + def.order - 1)].op
+    match op {
+        Op.SlotAddr => return g.slots[usize(op.slot.index)].size != 0
+        Op.PtrAdd => walk.steps->push(FrameStep.Value{ value: op.pair[0], at: at })
+        Op.Select => {
+            walk.steps->push(FrameStep.Value{ value: op.yes, at: at })
+            walk.steps->push(FrameStep.Value{ value: op.no, at: at })
+        }
+        Op.Load => {
+            let place: FramePlace = g.frame_place(ix, op.pointer)
+            if place.offset != null && walk.writes_alone(place.base) {
+                walk.steps->push(
+                    FrameStep.Stored{
+                        base: place.base,
+                        offset: place.offset + u64(op.disp) + u64(at),
+                        block: def.block,
+                        before: def.order - 1,
+                    },
+                )
+            }
+        }
+        Op.Call => {
+            let lent: ?Lent = views.lent_to(op.call)
+            if lent != null {
+                g.follow(p, views, ix, lent.source, def, mut walk)
+            }
+        }
+        _ => {}
+    }
+    return false
+}
+
+// The last writes of the word at `offset` of `base` on the way to instruction
+// `before` of `block`: in it, or else in the blocks before it.
+fn (g: Graph).stored_step(
+    p: Payloads,
+    views: BodyViews,
+    ix: Index,
+    base: u64,
+    offset: u64,
+    block: BlockId,
+    before: u32,
+    walk: mut FrameWalk,
+) {
+    let b: Basic = g.basic(block)
+    var i: u32 = before
+    for i != 0 {
+        if !walk->spend() {
+            return
+        }
+        i -= 1
+        let row: Inst = g.insts[usize(b.insts.start + i)]
+        let op: Op = row.op
+        match op {
+            Op.Store => {
+                let bytes = u64(g.lane(op.value).bytes())
+                let to: FramePlace = g.frame_place(ix, op.pointer)
+                match g.writes(p, ix, to, op.disp, bytes, base, offset, mut walk) {
+                    FrameWrite.Elsewhere => {}
+                    FrameWrite.Unknown => return
+                    FrameWrite.Word => {
+                        let at: u64 = offset - ((to.offset ?? 0) + u64(op.disp))
+                        walk.steps->push(FrameStep.Value{ value: op.value, at: u32(at) })
+                        return
+                    }
+                }
+            }
+            Op.MemCopy => {
+                let to: FramePlace = g.frame_place(ix, op.dest)
+                match g.writes(p, ix, to, op.disp, u64(op.bytes), base, offset, mut walk) {
+                    FrameWrite.Elsewhere => {}
+                    FrameWrite.Unknown => return
+                    FrameWrite.Word => {
+                        let source: FramePlace = g.frame_place(ix, op.source)
+                        if source.offset != null && walk.writes_alone(source.base) {
+                            let at: u64 = offset - ((to.offset ?? 0) + u64(op.disp))
+                            walk.steps->push(
+                                FrameStep.Stored{
+                                    base: source.base,
+                                    offset: source.offset + u64(op.from_disp) + at,
+                                    block: block,
+                                    before: i,
+                                },
+                            )
+                        }
+                        return
+                    }
+                }
+            }
+            Op.MemFill => {
+                let to: FramePlace = g.frame_place(ix, op.dest)
+                match g.writes(p, ix, to, op.disp, u64(op.bytes), base, offset, mut walk) {
+                    FrameWrite.Elsewhere => {}
+                    _ => return
+                }
+            }
+            Op.Call, Op.CallIndirect, Op.RuntimeCall, Op.ForeignCall => {
+                var operands = List<ValueId>.new()
+                p.op_uses(op, mut operands)
+                let id: ?CallId = op.callee()
+                if row.result == null && id != null && operands.len() != 0 {
+                    let lent: ?Lent = views.lent_to(id)
+                    let home: FramePlace = g.frame_place(ix, operands[0])
+                    if lent != null && home.base == base && home.offset != null {
+                        let word: u64 = offset -% home.offset
+                        if word < PAST_HOMES && views.words_of(lent).contains(u32(word)) {
+                            g.follow(
+                                p,
+                                views,
+                                ix,
+                                lent.source,
+                                Def{ block: block, order: i + 1 },
+                                mut walk,
+                            )
+                            return
+                        }
+                    }
+                }
+                // A callee can write what its operands lead it to.
+                if g.shares(p, ix, base, mut walk) {
+                    return
+                }
+                for v in operands {
+                    if g.lanes[usize(v.index)] == Lane.Ptr && g.frame_place(ix, v).base == base {
+                        return
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if block == ENTRY {
+        return
+    }
+    for pred in ix.preds(block) {
+        let key: [3]u64 = [base, offset, u64(pred.index)]
+        if !walk.entered.contains(key) {
+            walk.entered->add(key)
+            walk.steps->push(
+                FrameStep.Stored{
+                    base: base,
+                    offset: offset,
+                    block: pred,
+                    before: g.basic(pred).insts.count,
+                },
+            )
+        }
+    }
+}
+
+enum FrameWrite {
+    Elsewhere,
+    // The whole word.
+    Word,
+    // A part of the word, or perhaps the word.
+    Unknown,
+}
+
+fn (g: Graph).writes(
+    p: Payloads,
+    ix: Index,
+    to: FramePlace,
+    disp: u32,
+    bytes: u64,
+    base: u64,
+    offset: u64,
+    walk: mut FrameWalk,
+) FrameWrite {
+    if to.base != base {
+        // An address this body was given or loaded can be in a slot whose own
+        // address went out; another slot's can't.
+        if walk.writes_alone(to.base) || !g.shares(p, ix, base, mut walk) {
+            return FrameWrite.Elsewhere
+        }
+        return FrameWrite.Unknown
+    }
+    let start: ?u64 = to.offset
+    if start == null {
+        return FrameWrite.Unknown
+    }
+    let from: u64 = start + u64(disp)
+    if from + bytes <= offset || offset + 8 <= from {
+        return FrameWrite.Elsewhere
+    }
+    if from <= offset && offset + 8 <= from + bytes {
+        return FrameWrite.Word
+    }
+    return FrameWrite.Unknown
+}
+
+// Whether another address of `base` can be in memory, in a joined value or
+// with a callee that gave it back.
+fn (g: Graph).shares(p: Payloads, ix: Index, base: u64, walk: mut FrameWalk) bool {
+    let known: ?Set<u64> = walk.shared
+    if known != null {
+        return known.contains(base)
+    }
+    var out = Set<u64>.new()
+    var operands = List<ValueId>.new()
+    for row in g.insts {
+        let op: Op = row.op
+        match op {
+            Op.Store => g.share(ix, op.value, mut out)
+            Op.Select => {
+                g.share(ix, op.yes, mut out)
+                g.share(ix, op.no, mut out)
+            }
+            Op.Call, Op.CallIndirect, Op.RuntimeCall, Op.ForeignCall => {
+                // Only a result can hold on to an operand.
+                if row.result != null && g.lanes[usize(row.result.index)] == Lane.Ptr {
+                    operands->clear()
+                    p.op_uses(op, mut operands)
+                    for v in operands {
+                        g.share(ix, v, mut out)
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    for id in ix.rpo() {
+        let term: Term = g.term_at(id)
+        match term {
+            Term.Jump => {
+                for v in p.values(term.args) {
+                    g.share(ix, v, mut out)
+                }
+            }
+            _ => {}
+        }
+    }
+    let shared: bool = out.contains(base)
+    walk.shared = own out
+    return shared
+}
+
+fn (g: Graph).share(ix: Index, v: ValueId, out: mut Set<u64>) {
+    if g.lanes[usize(v.index)] == Lane.Ptr {
+        out->add(g.frame_place(ix, v).base)
+    }
+}
