@@ -127,7 +127,7 @@ AGAIN = re.compile(r'^reuse: again: (\S+) (.+?): (text|imports|uses|type|constan
 
 
 COMMANDS = tuple(CLEAN)
-LINKING = 2 / 3  # the share of a mode's edits that end well and must have linked kept code
+LINKING = 1 / 2  # the share of a mode's edits that end well and must have linked kept code: a third of the cases exports, calls C or is only a `main`
 MADE = {'check': 'sources', 'build': 'products', 'run': 'output', 'test': 'functions'}  # what each must show of some program
 TIMEOUT = 300  # of one command, however busy the machine: none takes a minute on an idle one
 RUN_TIMEOUT = 120  # of a program with its build
