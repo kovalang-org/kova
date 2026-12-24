@@ -13,11 +13,14 @@ fn section(p: mut image::Packet<image::Image>, bytes: []u8) image::Section!image
     }
 }
 
+const BYTES: String = "0123456789abcdef"
+
 // A definition of 16 bytes that names the others.
 fn define(
     p: mut image::Packet<image::Image>,
     name: image::Name,
     names: []image::Name,
+    bytes: []u8,
 ) !image::WireError {
     var symbols = List<image::Symbol>.from([
         image::Symbol{
@@ -37,12 +40,12 @@ fn define(
             image::Fixup{ section: 0, offset: u64(i) * 4, symbol: u32(i) + 1, kind: 7, addend: -4 },
         )
     }
-    let code: image::Section = try section(mut p, "0123456789abcdef")
+    let code: image::Section = try section(mut p, bytes)
     try p.rows->append_fragment([code], symbols, fixups, [], false)
 }
 
 // Two tests: `one` uses an instance of a function at row 2, `two` only what is at row 3 and C.
-fn program() image::Packet<image::Image>!image::WireError {
+fn program(instance_bytes: []u8) image::Packet<image::Image>!image::WireError {
     var p: image::Packet<image::Image> = image::Packet<image::Image>.new(image::Image.new())
     let one: image::Name = try p->name("kova", "one")
     let two: image::Name = try p->name("kova", "two")
@@ -53,12 +56,12 @@ fn program() image::Packet<image::Image>!image::WireError {
     let panics: image::Name = try p->runtime("kova_panic")
     let c: image::Name = try p->foreign("getpid", null)
     let std_c: image::Name = try p->foreign("kova_std_now", "std::time")
-    try define(mut p, one, [instance, panics])
-    try define(mut p, two, [used, c, used])
-    try define(mut p, instance, [cleanup])
-    try define(mut p, cleanup, [shipped])
-    try define(mut p, used, [panics])
-    try define(mut p, shipped, [std_c])
+    try define(mut p, one, [instance, panics], BYTES)
+    try define(mut p, two, [used, c, used], BYTES)
+    try define(mut p, instance, [cleanup], instance_bytes)
+    try define(mut p, cleanup, [shipped], BYTES)
+    try define(mut p, used, [panics], BYTES)
+    try define(mut p, shipped, [std_c], BYTES)
     return p
 }
 
@@ -87,6 +90,7 @@ fn stored_as(all: []Made, digests: bool, io: std::Io) reuse::File!std::IoError {
         command: "test",
         target: "",
         settings: "",
+        shares: true,
         least: 0,
         ..
     }
@@ -95,7 +99,7 @@ fn stored_as(all: []Made, digests: bool, io: std::Io) reuse::File!std::IoError {
         panic("no place for the file")
     }
     var out: reuse::Filler = own filler
-    let code: image::Packet<image::Image>!image::WireError = program()
+    let code: image::Packet<image::Image>!image::WireError = program(BYTES)
     if code.error != null {
         panic("no program")
     }
@@ -103,7 +107,7 @@ fn stored_as(all: []Made, digests: bool, io: std::Io) reuse::File!std::IoError {
     rows->put("NA3:one1:T", 1)
     var draft = Draft.new(0, digests, 0, own rows)
     for i, made in all {
-        testing::expect(draft->add(code, u32(i), made, [], [], mut out, io).error == null)
+        testing::expect(draft->add(code, u32(i), made, [], [], false, mut out, io).error == null)
     }
     (own draft).finish(mut out, io)
     testing::expect((own out).publish(io))
@@ -111,15 +115,13 @@ fn stored_as(all: []Made, digests: bool, io: std::Io) reuse::File!std::IoError {
 }
 
 fn found_file(place: reuse::Place, io: std::Io) reuse::File {
-    let found: reuse::Found = place.open(0, io)
-    match found {
-        reuse::Found.Use => return found.file
-        _ => panic("no file")
-    }
+    var all: List<reuse::File> = place.variants(io)
+    testing::expect(all.len() == 1)
+    return all->remove_at(0)
 }
 
-fn read(file: reuse::File) Store {
-    let s: ?Store = Store.read(file, 0)
+fn read(file: reuse::File, io: std::Io) Store {
+    let s: ?Store = Store.read(file, 0, io)
     if s == null {
         panic("the file is damaged")
     }
@@ -135,7 +137,7 @@ fn (s: Store).spelled_all(names: []u32) List<String> {
 }
 
 test "each root is reached by itself, and what it names that isn't here" (io: std::Io) {
-    let s: Store = read(try stored(false, io))
+    let s: Store = read(try stored(false, io), io)
     let good: List<bool> = s.good([false, false, false, false], NO_TYPES, NONE_GONE)
     var w = Walk.new(s)
     w->reach(s, good, 1)
@@ -159,6 +161,7 @@ test "a function with several definitions gives all of them" (io: std::Io) {
     let twice = Made{ row: 1, asked: true, .. }
     let s: Store = read(
         try stored_as([MADE[0], twice, MADE[2], MADE[3], twice, MADE[5]], false, io),
+        io,
     )
     testing::expect(s.of_row(1) == [1, 4])
     testing::expect(s.of_row(0) == [0])
@@ -166,7 +169,7 @@ test "a function with several definitions gives all of them" (io: std::Io) {
 }
 
 test "who names an instance that isn't good is made with it" (io: std::Io) {
-    let s: Store = read(try stored(false, io))
+    let s: Store = read(try stored(false, io), io)
     let good: List<bool> = s.good([false, false, true, true], NO_TYPES, NONE_GONE)
     testing::expect(good == [false, true, false, true, false, true])
     var w = Walk.new(s)
@@ -181,7 +184,7 @@ test "who names an instance that isn't good is made with it" (io: std::Io) {
 test "what is made for a type isn't good when the type isn't, nor is who leads to it" (
     io: std::Io,
 ) {
-    let s: Store = read(try stored(false, io))
+    let s: Store = read(try stored(false, io), io)
     testing::expect(s.types_of(3) == [1])
     testing::expect(s.types_of(2).len() == 0)
     let good: List<bool> = s.good(NO_TYPES, [false, true, false, false], NONE_GONE)
@@ -190,8 +193,8 @@ test "what is made for a type isn't good when the type isn't, nor is who leads t
 
 test "code comes back with the digest it had" (io: std::Io) {
     let file: reuse::File = try stored(true, io)
-    let s: Store = read(file)
-    let code: image::Packet<image::Image> = try program()
+    let s: Store = read(file, io)
+    let code: image::Packet<image::Image> = try program(BYTES)
     var out: image::Packet<image::Image> = image::Packet<image::Image>.new(image::Image.new())
     var loader: Loader = try Loader.new(s, file, mut out)
     for i in [u32(4), 0, 3] {
@@ -199,10 +202,94 @@ test "code comes back with the digest it had" (io: std::Io) {
         let last = u32(out.rows.fragments().len()) - 1
         let digest: [32]u8 = try digest_of(code, i)
         testing::expect(try digest_of(out, last) == digest)
-        let kept: ?[]u8 = s.digest(file, i)
-        testing::expect(kept != null && kept == digest)
+        let kept: ?[32]u8 = s.digest(file, i)
+        testing::expect(kept == digest)
     }
     testing::expect(loader->append(s, file, 5, mut out).error == image::WireError.BadWire)
     let without: reuse::File = try stored(false, io)
-    testing::expect(read(without).digest(without, 0) == null)
+    testing::expect(read(without, io).digest(without, 0) == null)
+}
+
+test "a small file and the whole one that it rests on are read as one" (io: std::Io) {
+    let file: reuse::File = try stored(true, io)
+    // A declaration more, before all others.
+    let found: ?Base = Base.of(own file, 0, List<u32>.from([1, 2, 3, 4]), io)
+    if found == null {
+        panic("the file is damaged")
+    }
+    let base: Base = own found
+    let digest_: String = base.file.digest()
+    let dir: String = base.file.dir()
+    let place = reuse::Place{
+        dir: own dir,
+        compiler: [32]u8.filled(1),
+        project: "p",
+        command: "test",
+        target: "",
+        settings: "",
+        variant: "other",
+        shares: true,
+        least: 0,
+        ..
+    }
+    let filler: ?reuse::Filler = place.fill_on(digest_, io)
+    if filler == null {
+        panic("no place for the file")
+    }
+    var out: reuse::Filler = own filler
+    var rows = Map<String, u32>.new()
+    rows->put("NA3:one1:T", 2)
+    var draft = Draft.new(0, true, 0, own rows)
+    draft->rest_on(own base)
+    // Two bytes of the instance are others.
+    let code: image::Packet<image::Image> = try program("0123X56789abcdeY")
+    // `one` is another, and nothing is left of `two` and `used`.
+    try draft->add(code, 0, Made{ row: 1, place: 5, asked: true, .. }, [], [], false, mut out, io)
+    try draft->add(code, 2, Made{ row: 3, .. }, [], [], false, mut out, io)
+    try draft->add(code, 3, Made{ .. }, [], [], true, mut out, io)
+    try draft->add(code, 5, Made{ source: Source.Pack, .. }, [], [], false, mut out, io)
+    // All of the code is there already, but for a checksum and the two bytes, each with two numbers.
+    testing::expect(draft.size <= 11)
+    (own draft).finish(mut out, io)
+    testing::expect((own out).publish(io))
+    let all: List<reuse::File> = place.variants(io)
+    var small: ?usize = null
+    for i, f in all {
+        if f.rests() {
+            small = i
+        }
+    }
+    let s: Store = read(all[small ?? 99], io)
+    testing::expect(s.count() == 4)
+    testing::expect(s.of_name("kova", "two") == null && s.of_row(2).len() == 0)
+    testing::expect(s.made(3).row == 3 && s.of_row(1) == [2])
+    testing::expect(s.types_of(0) == [2] && s.types_of(2).len() == 0)
+    testing::expect(s.spelled_all(s.links_of(2)) == ["of", "kova_panic"])
+    var image_: image::Packet<image::Image> = image::Packet<image::Image>.new(image::Image.new())
+    var loader: Loader = try Loader.new(s, all[small ?? 99], mut image_)
+    for at, was in [u32(3), 5, 0, 2] {
+        if was == 5 {
+            continue
+        }
+        try loader->append(s, all[small ?? 99], u32(at), mut image_)
+        let last = u32(image_.rows.fragments().len()) - 1
+        let digest: [32]u8 = try digest_of(code, was)
+        testing::expect(try digest_of(image_, last) == digest)
+        testing::expect(s.digest(all[small ?? 99], u32(at)) == digest)
+    }
+    testing::expect(s.is_whole(2) && !s.is_whole(3) && s.made(2).place == 5)
+    testing::expect(all[small ?? 99].whole_digest() == digest_)
+}
+
+test "a patch on other code than it was made for is refused" {
+    let by: List<u8> = patch_of("0123456789", "0x2345678y")
+    var code: List<u8> = List<u8>.from("0123456789")
+    try patch(mut code, by)
+    testing::expect(String.over(code) == "0x2345678y")
+    var other: List<u8> = List<u8>.from("0123456780")
+    testing::expect(patch(mut other, by).error == null)
+    other = List<u8>.from("0123456X89")
+    testing::expect(patch(mut other, by).error != null)
+    other = List<u8>.from("012")
+    testing::expect(patch(mut other, by).error != null)
 }

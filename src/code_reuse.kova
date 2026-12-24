@@ -1,6 +1,7 @@
 //! What `kova build`, `kova run` and `kova test` keep of a program for later ones: its index, and after that
-//! the code of its image (`code_store`), in one file of the worktree. Only where `KOVA_INTERNAL_INDEX_DIR`
-//! names a directory.
+//! the code of its image (`code_store`), in one file. The first leaves a whole one, for all worktrees. A later
+//! one leaves its worktree a small one that rests on it, once enough is another. Only where
+//! `KOVA_INTERNAL_INDEX_DIR` names a directory.
 
 import std
 import std::env
@@ -51,6 +52,8 @@ struct CodeReuse {
     place: ?reuse::Place = null,
     // The place of the file that this build writes, once that is settled.
     filler: ?reuse::Filler = null,
+    // The nearest whole file's digest, or that of the one that the nearest rests on.
+    near: ?String = null,
     // What the check made of the index's file.
     parts: ?List<List<u8>> = null,
     headers: ?List<u8> = null,
@@ -118,6 +121,7 @@ fn (input: CheckInput).code_reuse(
     if out.place == null {
         return out
     }
+    out.place.shares = true
     assets.later.builds = true
     assets.later.may_leave = true
     assets.later.stored = out.place.variants(io)
@@ -192,6 +196,7 @@ fn (c: mut CodeReuse)->take_index(assets: mut CommandStd, why: ?String, io: std:
     let parts: ?List<List<u8>> = mem::replace(mut assets.index, null)
     let headers: ?List<u8> = mem::replace(mut assets.headers, null)
     assets.indexes = false
+    c.near = mem::replace(mut assets.later.near, null)
     if assets.later.run != null {
         c.texts = mem::replace(mut assets.later.run.texts, List<diag::Source>.new())
         let code: ?checker::KeptCode = mem::replace(mut assets.later.run.code, null)
@@ -260,31 +265,90 @@ fn (c: mut CodeReuse)->leave(
     if made != code.rows.fragments().len() {
         return
     }
-    var filler: ?reuse::Filler = mem::replace(mut c.filler, null)
-    if filler == null {
-        filler = c.place.fill(io)
+    let whole: ?reuse::Filler = mem::replace(mut c.filler, null)
+    let base: ?code_store::Base
+    if whole == null {
+        base = c.base(parts, io)
+    } else {
+        base = null
     }
-    if filler == null {
-        return
+    var kept = false
+    var what = ""
+    if base != null && c.near != null {
+        let filler: ?reuse::Filler = c.place.fill_on(c.near, io)
+        if filler == null {
+            // Another build of this worktree writes.
+            return
+        }
+        kept = c.write(w, m, code, kind, parts, own base, own filler, io)
+        if kept {
+            what = " as a small file"
+        }
     }
-    var out: reuse::Filler = own filler
-    index::write_parts(parts, c.headers, mut out, io)
-    let written: !image::WireError = c.write_code(w, m, code, kind, mut out, io)
-    // Without the file the next build makes all of it.
-    let kept: bool = written.error == null && (own out).publish(io)
+    if !kept {
+        let filler: ?reuse::Filler
+        if whole != null {
+            filler = own whole
+        } else {
+            filler = c.place.fill(io)
+        }
+        if filler != null {
+            kept = c.write(w, m, code, kind, parts, null, own filler, io)
+        }
+    }
     if tells(io) {
-        stderr::print("reuse: code: ${made} definitions, written ${kept}\n", io)
+        stderr::print("reuse: code: ${made} definitions, written ${kept}${what}\n", io)
     }
 }
 
+// Writes one file: a small one if it has a `base`. False if it can't be, or would be too large for that.
+fn (c: CodeReuse).write(
+    w: NativePipeline,
+    m: checked::Module,
+    code: image::Packet<image::Image>,
+    kind: u32,
+    parts: []List<u8>,
+    base: own ?code_store::Base,
+    filler: own reuse::Filler,
+    io: std::Io,
+) bool {
+    if c.headers == null {
+        return false
+    }
+    var out: reuse::Filler = own filler
+    index::write_parts(parts, c.headers, mut out, io)
+    let written: bool!image::WireError = c.write_code(w, m, code, kind, own base, mut out, io)
+    // Without the file the next build makes all of it.
+    return written.error == null && written && (own out).publish(io)
+}
+
+// The whole file that the new one is to rest on: what the nearest one is, or rests on.
+fn (c: CodeReuse).base(parts: []List<u8>, io: std::Io) ?code_store::Base {
+    if c.place == null || c.near == null {
+        return null
+    }
+    let file: ?reuse::File = c.place.whole(c.near, io)
+    let again: ?reuse::File = c.place.whole(c.near, io)
+    if file == null || again == null {
+        return null
+    }
+    let old: ?index::Index = index::Index.open(own file)
+    if old == null {
+        return null
+    }
+    return code_store::Base.of(own again, index::PARTS, old.rows_in(parts), io)
+}
+
+// False if a small file would be too large.
 fn (c: CodeReuse).write_code(
     w: NativePipeline,
     m: checked::Module,
     code: image::Packet<image::Image>,
     kind: u32,
+    base: own ?code_store::Base,
     out: mut reuse::Filler,
     io: std::Io,
-) !image::WireError {
+) bool!image::WireError {
     var type_rows = Map<String, u32>.new()
     for e in m.type_origins.entries() {
         type_rows->put(e.key.clone(), c.number(e.value))
@@ -294,12 +358,19 @@ fn (c: CodeReuse).write_code(
     if raw.error != null {
         return image::WireError.BadWire
     }
+    if base != null {
+        draft->rest_on(own base)
+    }
     // Operators whose bodies are part of others.
     var mentioned = Map<u32, Mentioned>.new()
     var next: usize = 0
     var parts = List<u32>.new()
     var types = List<u32>.new()
     for i, by in w.makers {
+        if draft.is_large() {
+            return false
+        }
+        var same = false
         parts->clear()
         types->clear()
         for next < w.inlined.len() && usize(w.inlined[next][0]) == i {
@@ -332,6 +403,7 @@ fn (c: CodeReuse).write_code(
                     return image::WireError.BadWire
                 }
                 let s: code_store::Store = c.stored.code.store
+                same = s.is_whole(by.at)
                 made = c.stored.code.made_today(by.at)
                 types = c.numbered_all(c.stored.code.types_today(by.at))
                 for name in s.links_of(by.at) {
@@ -356,7 +428,7 @@ fn (c: CodeReuse).write_code(
                 }
             }
         }
-        try draft->add(code, u32(i), c.numbered(made), types, parts, mut out, io)
+        try draft->add(code, u32(i), c.numbered(made), types, parts, same, mut out, io)
     }
     for e in mentioned.entries() {
         if !draft.has(e.key) {
@@ -366,7 +438,11 @@ fn (c: CodeReuse).write_code(
     if draft.rowless != null && tells(io) {
         stderr::print("reuse: wrong: a type without a row in ${draft.rowless}\n", io)
     }
+    if draft.is_large() {
+        return false
+    }
     (own draft).finish(mut out, io)
+    return true
 }
 
 // An operator that is part of others.

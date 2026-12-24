@@ -38,7 +38,7 @@ A whole check is asked for by an edit of an export or of `main`, by an import th
 
 `src/index/` is the format: arrays of fixed-width numbers, read in place. `checker/index_rows.kova` makes the rows from the syntax, `checker/index_draft.kova` adds what only a check knows: what each body uses, the types it has values of, the natures. It holds digests, no text and no messages. What it says of a body with a message is only that there was one.
 
-`src/reuse/` is the file: one for each project, worktree, target and compiler. It is written under another name and renamed, so a reader has a whole file or none. A project keeps the 16 newest for each compiler; a worktree whose own went takes its nearest sibling's. Two checks at once don't wait: one writes. A file that is missing, cut, damaged or made by another compiler is as none, and one that can't be written is left out, both without a message. Every part has a checksum. Offsets are 32 bits; a larger file isn't written.
+`src/reuse/` is the file: one for each project, worktree, target and compiler (for builds see [below](#builds)). It is written under another name and renamed, so a reader has a whole file or none. A project keeps the 16 newest for each compiler; a worktree whose own went takes its nearest sibling's. Two checks at once don't wait: one writes. A file that is missing, cut, damaged or made by another compiler is as none, and one that can't be written is left out, both without a message. Every part has a checksum. Offsets are 32 bits; a larger file isn't written.
 
 ## Builds
 
@@ -48,6 +48,8 @@ A whole check is asked for by an edit of an export or of `main`, by an import th
 2. `code_store::Store.good` follows that over the names in the code: a definition that nobody can ask for by a row of the index, as an instance or a cleanup, is as good as what it names.
 3. `checker/kept_code.kova` gives the passes over the package the kept definitions in place of bodies, from `main` on. A body that has to be made and isn't in the slice makes the slice grow by it.
 4. `code_reuse.kova` links the kept code and writes the next file.
+
+A program's code is as large as its image, so worktrees share it. The first build writes a *whole* file for all of them; of many that start at once one writes, and the others build clean without waiting. A worktree writes one of its own only where a check would leave an index (step 8 above, or a whole check), and that is a *small* one, which names a whole one by its digest and rests on it. It has all of the index, which a check compares with, but of the code only the definitions whose bytes aren't those that the whole file has for the same name, and where only bytes within it differ, as a line's number in a body that moved or the place of a field, a patch in place of the code. So a build that had to check everything still leaves a small file. For what differs in nothing it has one bit, and a list of where the whole file's rows are now. `Store.read` makes one store of the two, and nobody after it knows. A small file never rests on a small one. If it would have more than a quarter of the code, it is written whole. `reuse.kova` keeps a whole file for as long as a small one names it, the one used last, and for a day up to three more that a worktree started from; a small one whose whole one is gone or damaged is as none.
 
 A build of these keeps nothing, and is a clean one each time:
 
