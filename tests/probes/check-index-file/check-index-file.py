@@ -140,6 +140,8 @@ def main(kova, top):
     assert code == 0 and said == ['reuse: index: written'] and index, output
     texts = [(one / name).read_bytes() for name in ('src/low/low.kova', 'src/top/top.kova')]
     assert b'let s = low::Square.new(3)\n    let two: low::Pair<low::Square> = low::pair(s)' in texts[1], texts[1]
+    # Beside the files on the disk stands the module that the compiler makes of `kova.toml`.
+    texts.append(b'// The `version` in `kova.toml`.\npub const VERSION: String = "0.1.0"\n')
     files, decls = rows('QQIIIIII', index['files']), rows('QQQIIIIIIQ', index['decls'])
     assert [f[2] for f in files[:-1]] == [len(text) for text in texts]
     for i, text in enumerate(texts):
