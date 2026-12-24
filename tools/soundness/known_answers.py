@@ -14,7 +14,8 @@
     clones      the same with the second loop over a clone of the receiver; not in `all`
     edges       a spawned result, and a way out of its group before the `}`
     paths       a view with another source on each path, and a change of one of them
-    reads       a value read through a call that gives a place to write; what an assignment reads through a call, or from its own target; a writable name given as an optional
+    reads       a value read through a call that gives a place to write; what an assignment reads through a call, or from its own target;
+                a writable name given as an optional; a literal's field, read before a later field changes what it viewed
     lent        functions that give a view made of two values, also run
     worlds      a capability of a simulated world given to a `var` that may outlive the world
     rare-pairs  each of `paths` in an iterator and with a type parameter
@@ -1486,12 +1487,17 @@ pub enum Kept<T> implements std::Error {
         text: String,
     },
 }
+
+pub struct Late<T> {
+    at: ?T,
+    n: u64,
+}
 '''
 
 
 def read_shapes():
     """Where a call that gives a place to write is read, and an assignment through a call that changes what its right side reads, or from
-    a view of the place it writes: the right side is read first. The copy (`state_fuzz.copied`) has no such call, or has the right side on a line before."""
+    a view of the place it writes: the right side is read first. A field given a view of plain data, whose place a later field changes. The copy (`state_fuzz.copied`) has no such call, or has the right side on a line before."""
     N, reader = state_gen.Node, state_gen.Gen.reader
     at = lambda kind: sorted((p for p, k in state_gen.PARTS.items() if k == kind), key=len)[:3]
     for kind in ('n', *'uqzysred', 'ti', 'sg', 'sb', 'si', 'bo', 'ta', 'ro', 'ot'):
@@ -1511,6 +1517,9 @@ def read_shapes():
                 if not T.startswith('?'):
                     text = ['var t: u64 = 0', f'let {kind}6: mut {T} = mut g1{place}', read(f'sure({kind}6)'), f'{kind}6.* = {"n" if kind == "n" else f"mk_{kind}(n)"}', 'return t']
                     yield f'{T}, a writable name of {place} given as an optional', 'either', plain([('g1', 'mut')], False, parsed('\n'.join(text)))
+                late, one = f'Late<{T.lstrip("?")}>', 'n + 1' if kind in 'nu' else f'mk_{kind}(n + 1)'
+                shown = [read('l5.at')] if T.startswith('?') else ['if l5.at != null {', read('l5.at'), '}']
+                yield f'{T}, a field from {place}, which a later one changes', 'either', plain([('g1', 'mut')], False, parsed('\n'.join(['var t: u64 = 0', f'let l5: {late} = {late}{{ at: look(g1{place}), n: put(mut g1{place}, {one}) }}', *shown, 'return t + l5.n'])))
                 yield f'{T}, {place} = a view of itself', 'either', plain([('g1', 'mut')], False, [N(f'g1{place} = look(g1{place})'), N('return n')])
             for of in at(kind) if plain_data else ():
                 for value in (f'g1{of}', f'look(g1{of})', f'slot(mut g1{of})'):

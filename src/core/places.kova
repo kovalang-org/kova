@@ -1656,48 +1656,121 @@ fn (w: mut BodyLowering)->start_record(origin: ?checked::LocId) u32 {
     return u32(w.fields.len())
 }
 
+// Whether `v`, a `ty`, is an address or holds one in a wrapper's leaf, where
+// the value itself is held as its bytes.
+fn (w: BodyLowering).shows_place(
+    m: checked::Module,
+    ty: checked::ValueType,
+    v: Repr,
+) bool!LowerFault {
+    match v {
+        Repr.Place, Repr.Nullable => return true
+        Repr.Object => {
+            let held = checked::ValueType{ source: ty.source, mode: v.mode }
+            return !try w.same_repr(m, held, value_mode(ty))
+        }
+        _ => return false
+    }
+}
+
+// The value that `v` shows now, in storage of its own. A view of plain data
+// is a copy from its turn on, but what a turn gives may still be an address.
+// Whoever keeps it while something else is evaluated takes this first, unless
+// the checker keeps the place as it is until the read.
+fn (w: mut BodyLowering)->value_now(
+    m: checked::Module,
+    plan: BodyPlan,
+    ty: checked::ValueType,
+    v: Repr,
+) Repr!LowerFault {
+    if !try w.shows_place(m, ty, v) {
+        return v
+    }
+    let stored: checked::ValueType = value_mode(ty)
+    let layout: ?Layout = w->value_layout(m, plan, stored.source, stored.mode)
+    if layout == null {
+        return LowerFault.BadPlan
+    }
+    var from: checked::ValueType = ty
+    match v {
+        Repr.Place => return try w->snapshot(m, plan, stored, layout, v.address, false)
+        Repr.Object => from.mode = v.mode
+        _ => {}
+    }
+    let value: ValueId = try w->transfer(m, plan, stored, from, layout, v)
+    return try layout.held(value, stored.mode)
+}
+
+// `v` as a view of `ty` still, but of what `value_now` gives.
+fn (w: mut BodyLowering)->view_now(
+    m: checked::Module,
+    plan: BodyPlan,
+    ty: checked::ValueType,
+    v: Repr,
+) Repr!LowerFault {
+    if !try w.shows_place(m, ty, v) {
+        return v
+    }
+    let value: Repr = try w->value_now(m, plan, ty, v)
+    let home: ?ValueId = value.address()
+    if home == null {
+        return value
+    }
+    return try w->read_stored(m, plan, ty, value_mode(ty), home)
+}
+
+// Whether evaluating `expr` changes no place: a constant, a name, or a field
+// of one.
+fn only_reads(b: checked::Bodies, expr: checked::ExprId) bool {
+    var at: checked::ExprId = expr
+    for {
+        let kind: checked::ExprKind = b.expr(at).kind
+        match kind {
+            checked::ExprKind.Int,
+            checked::ExprKind.Float,
+            checked::ExprKind.Bool,
+            checked::ExprKind.String,
+            checked::ExprKind.Null,
+            checked::ExprKind.Local => return true
+            checked::ExprKind.Field => at = kind.object
+            checked::ExprKind.Wrap => at = kind.operand
+            _ => return false
+        }
+    }
+}
+
+// A record literal's field, which waits for the `later` ones. What owns
+// something stays borrowed meanwhile.
 fn (w: mut BodyLowering)->copy_at_turn(
     m: checked::Module,
     body: Lowered,
     plan: BodyPlan,
     v: Repr,
-    last: bool,
+    later: []checked::ExprId,
 ) Repr!LowerFault {
-    if last {
-        return v
-    }
     match v {
         Repr.Place, Repr.Nullable => {}
+        Repr.Object => {
+            if v.mode == checked::Mode.Value {
+                return v
+            }
+        }
         _ => return v
+    }
+    var kept = true
+    for field in later {
+        kept = kept && only_reads(m.bodies, field)
+    }
+    if kept {
+        return v
     }
     let input: RecordInputs = w.ownership.records[w.ownership.records.len() - 1]
     let fact: checked::ValueRow = try value_of(m.bodies, body, input.child)
     let ty = checked::ValueType{ source: fact.source, mode: fact.mode }
-    let stored: ?checked::ValueType!PlanFault = w.types.plan.stored_at_turn(m, ty)
-    if stored.error != null {
-        return LowerFault.BadPlan
-    }
-    if stored == null {
+    if try w.owning_drop_type(m, value_mode(ty)) {
         return v
     }
-    let address: ?ValueId = v.address()
-    if address == null {
-        return LowerFault.BadFacts
-    }
-    let layout: ?Layout = w->value_layout(m, plan, stored.source, stored.mode)
-    if layout == null {
-        return v
-    }
-    match layout {
-        Layout.Lane => return Repr.Lane{ value: w->read(layout.lane, address) }
-        Layout.Object => {
-            if !try w.owning_drop_type(m, stored) {
-                return try w->snapshot(m, plan, stored, layout, address, false)
-            }
-        }
-        _ => {}
-    }
-    return v
+    return try w->value_now(m, plan, ty, v)
 }
 
 // Install `v` in `home`, which holds a `ty` laid out as `layout`.

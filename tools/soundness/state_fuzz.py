@@ -974,7 +974,8 @@ def copy_of(kind, text):
 def copied(func):
     """`func` with a copy wherever a `let` takes a view of a place or the function gives one, or None if it has none. An accepted
     program gives the same: nothing may change what a view shows while it is in use. `slot(mut x)`, `held(mut x)` or `sure(x)`, which gives `x` back, becomes `x`, and
-    what is assigned through `x->cleared()`, which changes `x`, or to `x` from a view of `x`, is copied on a line before."""
+    what is assigned through `x->cleared()`, which changes `x`, or to `x` from a view of `x`, is copied on a line before, and so is
+    what a field of a `Late` views."""
     f, some = func.copy(), False
     if kind := func.lent:
         f.result, some = kind + '!' * func.fails, True
@@ -990,6 +991,10 @@ def copied(func):
                 kind = state_gen.PARTS[m[2]]
                 kids.insert(next(i for i, k in enumerate(kids) if k is n), state_gen.Node(f'let {kind}99: {state_gen.TYPES[kind]} = {copy_of(kind, m[3])}'))
                 n.text, some = f'{m[1]}{kind}99', True
+            if m := re.fullmatch(rf'(let .+ = Late<.+>{{ at: )(look\(\w+(\.[^()]+)\))(, .+)', n.text):
+                kind = state_gen.PARTS[m[3]]
+                kids.insert(next(i for i, k in enumerate(kids) if k is n), state_gen.Node(f'let {kind}99: {state_gen.TYPES[kind]} = {copy_of(kind, m[2])}'))
+                n.text, some = f'{m[1]}{kind}99{m[4]}', True
             if (m := re.fullmatch(rf'({PLACE}) = (look\(.+\))', n.text)) and re.search(rf'\b{re.escape(m[1])}(?!\w)', m[2]):
                 name, _, part = m[1].partition('.')
                 kind = state_gen.PARTS[f'.{part}'] if part else state_gen.letter(name)

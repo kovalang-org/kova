@@ -577,6 +577,31 @@ fn key_input(
     }
 }
 
+// Whether a later operand may change the place a view of `ty` names: the
+// checker takes a primitive for a copy, and borrows any other place.
+fn (w: BodyLowering).primitive(m: checked::Module, ty: checked::Type) bool!LowerFault {
+    let primitive: bool!PlanFault = w.types.plan.primitive(m, ty)
+    if primitive.error != null {
+        return LowerFault.BadPlan
+    }
+    return primitive
+}
+
+// An operand that is an address, or holds one, as an optional's payload can
+// be: with `copy`, it views what lies there now.
+fn (w: mut BodyLowering)->input_now(
+    m: checked::Module,
+    plan: BodyPlan,
+    input: KeyInput,
+    copy: bool,
+) KeyInput!LowerFault {
+    if !copy || !try w.primitive(m, input.ty.source) {
+        return input
+    }
+    let value: Repr = try w->view_now(m, plan, input.ty, input.value)
+    return KeyInput{ ty: input.ty, value: value, home: input.home }
+}
+
 fn (w: mut BodyLowering)->key_at_turn(
     m: checked::Module,
     plan: BodyPlan,
@@ -585,13 +610,14 @@ fn (w: mut BodyLowering)->key_at_turn(
 ) KeyInput!LowerFault {
     let v: Repr = input.value
     match v {
+        Repr.Object => return try w->input_now(m, plan, input, copy)
         Repr.Place, Repr.Nullable => {
             let stored: ?checked::ValueType!PlanFault = w.types.plan.stored_at_turn(m, input.ty)
             if stored.error != null {
                 return LowerFault.BadPlan
             }
             if stored == null {
-                return input
+                return try w->input_now(m, plan, input, copy)
             }
             // Only a type held as its own whole place has a stored value here.
             let address: ?ValueId = v.address()
@@ -608,12 +634,8 @@ fn (w: mut BodyLowering)->key_at_turn(
                     }
                 }
                 Layout.Object => {
-                    let primitive: bool!PlanFault = w.types.plan.primitive(m, stored.source)
-                    if primitive.error != null {
-                        return LowerFault.BadPlan
-                    }
                     let taken: Repr
-                    if copy && primitive {
+                    if copy && try w.primitive(m, stored.source) {
                         taken = try w->snapshot(m, plan, stored, layout, address, false)
                     } else {
                         taken = held_object(address, stored.mode)
@@ -638,7 +660,12 @@ fn (w: mut BodyLowering)->key_compare(
 ) ?Repr!LowerFault {
     let left: ?KeyInput = turn.left
     let input: KeyInput = try key_input(m, body, turn.operand, value)
-    let right: KeyInput = try w->key_at_turn(m, plan, input, left == null)
+    let right: KeyInput = try w->key_at_turn(
+        m,
+        plan,
+        input,
+        left == null && !only_reads(m.bodies, turn.right),
+    )
     if left == null {
         var next: KeyTurn = turn
         next.left = right
