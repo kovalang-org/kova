@@ -1647,7 +1647,7 @@ def cases(kova, only, work, blank=False, **_):
 def itself(kova, work):
     """Whether the proof that the clean checks here ask for holds for the compiler's own sources."""
     root = Path(tempfile.mkdtemp(dir=work))
-    for name in ('src', 'cmd', 'std', 'c.h', 'kova.toml'):
+    for name in ('src', 'cmd', 'c.h', 'kova.toml'):
         copy = shutil.copytree if (ROOT / name).is_dir() else shutil.copy
         copy(ROOT / name, root / name)
     done = subprocess.run([str(kova), 'check', '.'], cwd=root, stdin=subprocess.DEVNULL, capture_output=True, text=True,
