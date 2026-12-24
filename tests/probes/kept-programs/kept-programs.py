@@ -141,8 +141,8 @@ def budget():
     run(first, 'build')
     name, = kept()
     size = (CACHE / 'kova/programs' / name).stat().st_size
-    # Five caches share it. Room for one such program, not for two.
-    env = ON | {'KOVA_CACHE_MIB': str(5 * (size * 3 // 2) // (1 << 20) + 1)}
+    # Five caches share it. The fewest MiB with room for one such program have none for two.
+    env = ON | {'KOVA_CACHE_MIB': str(5 * size // (1 << 20) + 1)}
     assert size < int(env['KOVA_CACHE_MIB']) * (1 << 20) // 5 < 2 * size, size
     run(package(work / 'two'), 'build', env=env)
     assert len(kept()) == 1 and kept() != [name], 'the one used last stays'
