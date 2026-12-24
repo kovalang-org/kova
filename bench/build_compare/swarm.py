@@ -28,9 +28,9 @@ from run import CGROUP, LIBC, AdmissionWatch, capture, dump
 # Every lane in the one order the presets run them in and the reports show them: Kova, then the other languages as
 # the project README orders them, each tuned lane right after its language's. The default lanes run each tool as
 # installed; the others change one setting (tuned).
-LANES = ('kova', 'cpp', 'rust', 'rust-shared', 'zig', 'go', 'go-trimpath')
+LANES = ('kova', 'cpp', 'rust', 'rust-shared', 'zig', 'go', 'go-trimpath', 'blood')
 DEFAULT_LANES = tuple(lane for lane in LANES if lane in LANGUAGES)
-GENERATED_ONLY = ('zig', 'cpp')
+GENERATED_ONLY = ('zig', 'cpp', 'blood')
 PROGRAMS = (*SIZES, ape.NAME)  # the generated program's sizes, and the real program
 WIDTHS = (1, 4, 8, 16, 32)
 LOOPS = ('build', 'test')
@@ -63,8 +63,9 @@ def language(lane):
 # Machine-level state per lane: the directory, under a cell's scratch, that its tool keeps across projects. Cargo's
 # home is left as installed and not measured (a std-only build writes only its lock and usage database there).
 MACHINE = {'kova': 'xdg-cache', 'go': 'go-cache', 'go-trimpath': 'go-cache', 'rust': None, 'rust-shared': 'rust-build',
-           'zig': 'zig-cache', 'cpp': None}
-WARMED = ('xdg-cache', 'go-cache', 'zig-cache')  # warmed once per run, copied into each cell of a lane that keeps it
+           'zig': 'zig-cache', 'cpp': None, 'blood': 'blood-home'}
+# Warmed once per run, copied into each cell of a lane that keeps it.
+WARMED = ('xdg-cache', 'go-cache', 'zig-cache', 'blood-home')
 
 
 def usage(root, tracked=frozenset()):
@@ -130,7 +131,8 @@ def entries(root):
 def commands(lane, binary=BIN, *, first=False):
     """Each tool's default commands. `first` starts without a Debug build directory. `split` is the separate
     step that splits the test command (ape's cells): a
-    command that builds the tests without running any, before the test command; Kova's test command has none."""
+    command that builds the tests without running any, before the test command; Kova's and Blood's have
+    none."""
     lang = language(lane)
     if lang == 'kova':
         return dict(build=['@kova@', 'build', '.'], release=['@kova@', 'build', '--release', '.'],
@@ -149,6 +151,9 @@ def commands(lane, binary=BIN, *, first=False):
             return ['cmake', '--workflow' if configure else '--build', '--preset', name]
         return dict(build=preset('dev', first), release=preset('release', True), test=preset('test', first),
                     split=preset('tests-build', first), exe=f'build/debug/{binary}', release_exe=f'build/release/{binary}')
+    if lang == 'blood':
+        return dict(build=['blood', 'build', '--dev'], release=['blood', 'build', '--release'], test=['blood', 'test'],
+                    split=None, exe=binary, release_exe=binary)
     return dict(build=['cargo', 'build', '--offline'], release=['cargo', 'build', '--offline', '--release'],
                 test=['cargo', 'test', '--offline'], split=['cargo', 'test', '--offline', '--no-run'],
                 exe=f'target/debug/{binary}', release_exe=f'target/release/{binary}')
@@ -213,9 +218,12 @@ def task(spec, env, log, stop=None):
     return records
 
 
-# Zig's build summary is on stderr; CTest's summary is on stdout. Neither replays test results per module.
+# Zig's build summary is on stderr; CTest's and Blood's summaries are on stdout. Zig and CTest don't replay test results
+# per module; Blood does per test: `executed` counts the tests that ran, `passed` the replayed ones too.
 TEST_SUMMARY = {'zig': r'^Build Summary: [^\n]*; (\d+)/(\d+) tests? passed',
-                'cpp': r'^100% tests passed, (\d+) tests? failed out of (\d+)'}
+                'cpp': r'^100% tests passed, (\d+) tests? failed out of (\d+)',
+                'blood': r'^ok listed=0 picked=(?P<total>\d+) executed=(?P<ran>\d+) passed=(?P<passed>\d+) failed=0 '
+                         r'skipped=0 refused=0(?: cached=\d+)?$'}
 
 
 def tests_run(lang, output, packages=None, expected=None):
@@ -228,11 +236,14 @@ def tests_run(lang, output, packages=None, expected=None):
         if lang == 'zig' and expected is not None and re.search(r'^.*\brun test cached[ \t]*$', output, re.MULTILINE):
             return 0, expected  # Zig can replay the whole test executable, not individual tests
         raise ValueError(f'{lang} printed no test summary')
-    first, total = map(int, match.groups())
-    passed = first if lang == 'zig' else total - first
+    if lang == 'blood':
+        ran, passed, total = (int(match[name]) for name in ('ran', 'passed', 'total'))
+    else:
+        first, total = map(int, match.groups())
+        ran = passed = first if lang == 'zig' else total - first
     if passed != total or (expected is not None and total != expected):
         raise ValueError(f'{lang} printed {passed}/{total} tests passed; expected {expected or total}')
-    return passed, total
+    return ran, total
 
 
 def operation(op, env, log):
@@ -438,6 +449,32 @@ test "warm the test runner" {
         run.checked(cmd[step], root, env, root / f'{step}.log')
 
 
+def blood_toolchain():
+    """The directory of the Blood release that bench/build_vs_run pins, downloaded there once."""
+    bench = Path(__file__).resolve().parent.parent
+    sys.path += [str(bench), str(bench / 'build_vs_run')]
+    import builds
+    return builds.compiler('blood')
+
+
+def blood_env(env, toolchain, home):
+    """Blood keeps its compiled objects under HOME and the rest of its user cache under XDG_CACHE_HOME: both go to
+    `home`, as they would for a user of that name. It runs with no setting of the caller's, so without the daemon."""
+    env = {name: value for name, value in env.items() if not name.startswith('BLOOD_')}
+    return dict(env, PATH=f'{toolchain}:{env["PATH"]}', HOME=str(home), XDG_CACHE_HOME=str(home / '.cache'),
+                XDG_STATE_HOME=str(home / '.local/state'))
+
+
+def warm_blood(out, env, toolchain):
+    """Fill Blood's user cache with the parts of its standard library that a small program and its test use."""
+    root = out / 'warm' / 'blood'
+    shutil.copytree(Path(__file__).resolve().parent.parent / 'build_vs_run/warm/blood', root)
+    (out / 'blood-home').mkdir()
+    cmd = commands('blood')
+    for step in ('build', 'test', 'release'):
+        run.checked(cmd[step], root, blood_env(env, toolchain, out / 'blood-home'), root / f'{step}.log')
+
+
 class States:
     """Each task's 20 programs and what their binary prints, shared by every lane of a cell. The generated program
     prints its checksum, which every edit changes; ape's check runs `ape version`, and its unit tests check the
@@ -544,6 +581,8 @@ def cell(root, lane, size, k, seed, loop, env, args, cpus, states):
     (root / 'tmp').mkdir()
     env = dict(env, XDG_CACHE_HOME=str(root / 'xdg-cache'), GOCACHE=str(root / 'go-cache'),
                ZIG_GLOBAL_CACHE_DIR=str(root / 'zig-cache'), TMPDIR=str(root / 'tmp'))
+    if lang == 'blood':
+        env = blood_env(env, args.blood, root / 'blood-home')
     machine = root / MACHINE[lane] if MACHINE[lane] else None
 
     # Each reading of disk use, off the clock: allocated bytes, and with `args.on_disk` what btrfs holds for the same
@@ -561,6 +600,11 @@ def cell(root, lane, size, k, seed, loop, env, args, cpus, states):
         if args.on_disk:
             out['on_disk'] = compsize(entries(wt))
         return out
+
+    def together():
+        """The K worktrees and the machine-level state read in one go: an extent they share (a file one tool cloned
+        into every worktree) counts once, as it does on the disk."""
+        return compsize([p for wt in expected for p in entries(wt)] + ([machine] if machine else []))
 
     disk = dict(machine=dict(start=machine_usage()))
     env = tuned(lane, env, root)
@@ -624,6 +668,8 @@ def cell(root, lane, size, k, seed, loop, env, args, cpus, states):
                     failures=phase_failures('dev', dev))
     disk['machine']['dev'] = machine_usage()
     disk['worktrees'] = [dict(dev=worktree_usage(wt)) for wt in expected]
+    if args.on_disk:
+        disk['dev_on_disk'] = together()
     for wt, (files, _, _) in expected.items():
         for name, text in files.items():
             if (wt / name).read_text() != text:
@@ -640,9 +686,7 @@ def cell(root, lane, size, k, seed, loop, env, args, cpus, states):
         for record, wt in zip(disk['worktrees'], expected):
             record['release'] = worktree_usage(wt)
         if args.on_disk:
-            # The K worktrees and the machine-level state read together: an extent they share (a file one tool
-            # copied from its cache into a worktree, reflinked) counts once, as it does on the disk.
-            disk['on_disk'] = compsize([p for wt in expected for p in entries(wt)] + ([machine] if machine else []))
+            disk['on_disk'] = together()
         if real and loop == 'test':
             wt, (_, _, last) = next(iter(expected.items()))
             try:
@@ -750,6 +794,10 @@ def run_matrix(args):
     if 'cpp' in args.lanes:
         tools.update(cpp=capture('c++', '--version').splitlines()[0], cmake=capture('cmake', '--version').splitlines()[0],
                      ninja=capture('ninja', '--version'))
+    args.blood = blood_toolchain() if 'blood' in args.lanes else None
+    if args.blood:
+        tools.update(blood=capture(args.blood / 'blood', '--version'),
+                     clang=capture('clang', '--version').splitlines()[0])
     tools.update(kova=args.kova, kova_sha256=capture('sha256sum', args.kova).split()[0],
                  kova_revision=kova_build(args.kova), repo_head=capture('git', '-C', run.ROOT, 'rev-parse', 'HEAD'))
     receipt = dict(smoke=args.smoke, headline=args.headline, date=date, lines=counts,
@@ -766,6 +814,8 @@ def run_matrix(args):
     run.warm(args.out, env, args.kova)
     if 'zig' in args.lanes:
         warm_zig(args.out, env)
+    if args.blood:
+        warm_blood(args.out, env, args.blood)
     states = States(args.tests_per_unit)
     if police:
         capture(args.gate, 'status')
@@ -828,8 +878,8 @@ def main():
     parser.add_argument('--smoke', action='store_true', help='one round, checksums only; use the gate test class')
     parser.add_argument('--headline', action='store_true',
                         help='the cells the project README quotes, 3 rounds of the test loop with 10 tests per '
-                        'unit: 50k at K=1 and 16 (kova, cpp, rust, zig, go), and kova alone at K=1 on hello, 1k and 10k; '
-                        'records the load and gate holders instead of waiting for an idle host; flags given '
+                        'unit: 50k at K=1 and 16 (kova, cpp, rust, zig, go, blood), and kova alone at K=1 on hello, 1k '
+                        'and 10k; records the load and gate holders instead of waiting for an idle host; flags given '
                         'override the preset (the largest size given is the quoted one)')
     parser.add_argument('--loop', choices=LOOPS)
     parser.add_argument('--lanes', nargs='+', choices=LANES)
@@ -853,8 +903,8 @@ def options(args):
         if getattr(args, name) is None:
             setattr(args, name, value)
     if ape.NAME in args.sizes and set(GENERATED_ONLY).intersection(args.lanes):
-        raise ValueError(f'Zig and C++ require generated sizes ({", ".join(SIZES)}); '
-                         'for --sizes ape, select lanes without zig or cpp')
+        raise ValueError(f'Zig, C++ and Blood require generated sizes ({", ".join(SIZES)}); '
+                         'for --sizes ape, select lanes without zig, cpp or blood')
     return args
 
 

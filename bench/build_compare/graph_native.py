@@ -1,4 +1,4 @@
-"""Zig and C++ renderers for the swarm's generated graph."""
+"""Zig, C++ and Blood renderers for the swarm's generated graph."""
 
 from functools import cache
 import json
@@ -226,3 +226,91 @@ def cpp_main(graph):
                 '    DEPENDS checks\n    USES_TERMINAL\n    VERBATIM\n)\n')
     return {'src/main.cpp': main, 'src/tests.cpp': test, 'CMakeLists.txt': cmake,
             'CMakePresets.json': cpp_presets()}
+
+
+BLOOD_HUB = """\
+namespace buildcompare.hub
+
+@derive(Copy)
+pub struct Record {
+    pub key: u64
+    pub value: u64
+}
+
+@derive(Copy)
+pub enum Operation {
+    Add { amount: u64 }
+    Scale { factor: u64 }
+    Mix { bits: u64 }
+}
+
+pub fn Operation.apply(op: Operation, value: u64) -> u64 {
+    match op {
+        .Add(amount) => value.wrapping_add(amount)
+        .Scale(factor) => value.wrapping_mul(factor)
+        .Mix(bits) => value ^ bits ^ @mix@
+    }
+}
+
+pub fn tune(@params@) -> u64 {
+    @tune_body@
+}
+"""
+BLOOD_LINK = """
+pub fn link(x: u64) -> u64 {
+    (x ^ @link@).wrapping_mul(@factor@)
+}
+"""
+BLOOD_STEP = """
+priv fn step_@i@(seed: u64) -> u64 {
+    let rows: Vec<@q@Record> = []
+    let sums: Map<u64, u64> = Map.new()
+    let state = @dep@link(seed ^ @salt@)
+    for key in 0..16 {
+        state = @q@Operation.Add(@offset@).apply(state)
+        state = @q@Operation.Scale(@factor@).apply(state)
+        let bucket = state & 7
+        rows.push(@q@Record { key: bucket, value: state ^ key })
+    }
+    for row in rows {
+        let prior = sums.lookup(row.key) ?? 0
+        let next = @q@Operation.Add(row.value).apply(prior)
+        sums.insert(row.key, next)
+    }
+    let score = seed
+    for key in 0..8 {
+        let value = sums.lookup(key) ?? 0
+        let mixed = @q@Operation.Mix(key).apply(value)
+        score = @q@Operation.Add(mixed).apply(score)
+    }
+    score
+}
+"""
+BLOOD_PACKAGE = """\
+Package {
+    name: "buildcompare"
+    version: "0.1.0"
+    entry: "buildcompare.main"
+}
+"""
+
+
+def blood_main(graph):
+    names = [u.name for u in graph.units]
+    calls = ''.join(f'    score = buildcompare.{n}.evaluate(score)\n' for n in names)
+    files = {'package.blood': BLOOD_PACKAGE,
+             'main.blood': 'namespace buildcompare\n\npub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {\n'
+                           f'    let score: u64 = {graph.initial}\n' + calls
+                           + '    std.sys.Stdio.write_out("$score\\n")?\n}\n'}
+    if not names:
+        files['main_tests.blood'] = 'namespace buildcompare\n\ntest "it builds" {\n    assert true\n}\n'
+    elif graph.tests > 1:
+        files['main_tests.blood'] = ('namespace buildcompare\n\npriv fn chain(seed: u64) -> u64 {\n    let score = seed\n' + calls
+                                     + '    score\n}\n\ntest "every unit" {\n    assert chain(7) == chain(7)\n}\n')
+    return files
+
+
+def blood_tests(unit, count):
+    return f'namespace buildcompare.{unit}\n' + ''.join(
+        f'\ntest "evaluate repeats{f" {i}" if i else ""}" {{\n    assert evaluate({7 + i}) == evaluate({7 + i})\n}}\n'
+        for i in range(count))

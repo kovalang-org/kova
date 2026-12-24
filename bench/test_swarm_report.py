@@ -74,6 +74,26 @@ class NativeCommandsTest(unittest.TestCase):
         self.assertEqual(swarm.tests_run('zig', 'Build Summary: 3/3 steps succeeded; 1/1 test passed\n', expected=1), (1, 1))
         self.assertEqual(swarm.tests_run('zig', 'test success\n+- run test cached\n', expected=13), (0, 13))
 
+    def test_blood_runs_its_default_commands_from_a_home_of_the_cells_own(self):
+        cmd = swarm.commands('blood')
+        self.assertEqual((cmd['build'], cmd['test'], cmd['release']),
+                         (['blood', 'build', '--dev'], ['blood', 'test'], ['blood', 'build', '--release']))
+        self.assertIn(swarm.MACHINE['blood'], swarm.WARMED)
+        env = swarm.blood_env(dict(PATH='/usr/bin', HOME='/user', BLOOD_DAEMON='1', TMPDIR='/t'), Path('/tools'),
+                              Path('/cell/blood-home'))
+        self.assertEqual(env, dict(PATH='/tools:/usr/bin', HOME='/cell/blood-home', TMPDIR='/t',
+                                   XDG_CACHE_HOME='/cell/blood-home/.cache', XDG_STATE_HOME='/cell/blood-home/.local/state'))
+
+    def test_blood_counts_the_tests_it_ran_and_those_it_replayed(self):
+        line = 'ok listed=0 picked=13 executed={} passed={} failed={} skipped=0 refused=0{}\n'
+        self.assertEqual(swarm.tests_run('blood', line.format(13, 13, 0, ''), expected=13), (13, 13))
+        self.assertEqual(swarm.tests_run('blood', line.format(3, 13, 0, ' cached=10'), expected=13), (3, 13))
+        for output, error in ((line.format(3, 13, 0, ' cached=10'), 'expected 12'),
+                              (line.format(3, 12, 0, ' cached=9'), '12/13 tests passed'),
+                              (line.format(13, 12, 1, ''), 'no test summary')):
+            with self.subTest(output=output), self.assertRaisesRegex(ValueError, error):
+                swarm.tests_run('blood', output, expected=12 if error == 'expected 12' else 13)
+
     def test_zig_counts_with_forced_terminal_colors(self):
         summary = '\x1b[36m\x1b[1mBuild Summary: \x1b[0m3/3 steps succeeded\x1b[2m\x1b[0m'
         self.assertEqual(swarm.tests_run('zig', summary + '; 13/13 tests passed\n', expected=13), (13, 13))
@@ -175,8 +195,9 @@ class SwarmReportTest(unittest.TestCase):
                 with mock.patch.object(swarm, 'scope', scope), \
                         mock.patch.object(swarm, 'account', lambda *a, **k: (b'', {})), \
                         mock.patch.object(swarm, 'compsize', lambda paths: dict(disk=len(paths))):
-                    swarm.cell(root, 'rust', 'hello', 1, 1, loop, os.environ.copy(), args, 1, states)
+                    result = swarm.cell(root, 'rust', 'hello', 1, 1, loop, os.environ.copy(), args, 1, states)
             [[dev], [[release]]] = phases
+            self.assertGreater(result['disk']['dev_on_disk']['disk'], 0)
             steps = [op for op in dev if 'copy' not in op]
             self.assertEqual([op['op'] for op in steps], ['worktree', *[loop] * (1 + len(edits))])
             self.assertEqual([op['kind'] for op in steps[1:]], ['first', *(kind for kind, _, _ in edits)])

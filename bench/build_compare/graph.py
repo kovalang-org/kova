@@ -18,7 +18,8 @@ SIZES = {
 }
 EDITS = ('leaf',) * 12 + ('core',) * 4 + ('signature',) * 4
 GITIGNORE = {'kova': 'kova-out/\n', 'go': 'buildcompare\n', 'rust': 'target/\n',
-             'zig': '.zig-cache/\nzig-out/\n', 'cpp': 'build/\n'}
+             'zig': '.zig-cache/\nzig-out/\n', 'cpp': 'build/\n',
+             'blood': '.blood/\n/buildcompare\n'}
 
 KOVA_HUB = """\
 pub struct Record {
@@ -274,6 +275,11 @@ SYNTAX = {
                 call='    score = step_@i@(score);\n', tune='    score = hub::tune(@args@);\n',
                 end='    return score;\n}\n', q='@unit@::', params=('std::uint64_t x', 'std::uint64_t x, std::uint64_t bias'),
                 body=('x ^ @tune@', '(x ^ @tune@) + bias')),
+    'blood': dict(hub=native.BLOOD_HUB, link=native.BLOOD_LINK, step=native.BLOOD_STEP,
+                  begin='\npub fn evaluate(seed: u64) -> u64 {\n    let score = seed ^ @entry@\n',
+                  call='    score = step_@i@(score)\n', tune='    score = buildcompare.hub.tune(@args@)\n',
+                  end='    score\n}\n', q='buildcompare.@unit@.', params=('x: u64', 'x: u64, bias: u64'),
+                  body=('x ^ @tune@', '(x ^ @tune@).wrapping_add(bias)')),
 }
 LANGUAGES = tuple(SYNTAX)
 
@@ -437,6 +443,8 @@ def main_source(lane, graph):
         return {'build.zig': native.ZIG_BUILD, **native.zig_main(graph)}
     if lane == 'cpp':
         return native.cpp_main(graph)
+    if lane == 'blood':
+        return native.blood_main(graph)
     names = [u.name for u in graph.units]
     wide = bool(names) and graph.tests > 1
     if lane == 'kova':
@@ -488,6 +496,8 @@ def unit_source(lane, unit, mix, tune, count):
     elif lane not in ('zig', 'cpp'):
         if lane == 'kova':
             text = ''.join(f'import buildcompare::{d}\n' for d in deps)
+        elif lane == 'blood':
+            text = f'namespace buildcompare.{unit.name}\n'
         elif lane == 'go':
             text = (f'package {unit.name}\n\nimport (\n'
                     + ''.join(f'    "example.org/buildcompare/{d}"\n' for d in deps) + ')\n')
@@ -508,6 +518,8 @@ def unit_source(lane, unit, mix, tune, count):
                 f'src/{unit.name}/{unit.name}.test.kova': tests(lane, unit.name, count)}
     if lane == 'go':
         return {f'{unit.name}/{unit.name}.go': text, f'{unit.name}/{unit.name}_test.go': tests(lane, unit.name, count)}
+    if lane == 'blood':
+        return {f'{unit.name}.blood': text, f'{unit.name}_tests.blood': native.blood_tests(unit.name, count)}
     if lane == 'zig':
         return {f'src/{unit.name}.zig': text + native.zig_tests(count)}
     if lane == 'cpp':
@@ -518,7 +530,8 @@ def unit_source(lane, unit, mix, tune, count):
 
 def source_lines(sources):
     return sum(line_count(text) for name, text in sources.items()
-               if name != 'build.zig' and name.endswith(('.kova', '.go', '.rs', '.zig', '.hpp', '.cpp')))
+               if name not in ('build.zig', 'package.blood')
+               and name.endswith(('.kova', '.go', '.rs', '.zig', '.hpp', '.cpp', '.blood')))
 
 
 if __name__ == '__main__':

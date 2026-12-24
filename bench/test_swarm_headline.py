@@ -65,10 +65,10 @@ class PlanTest(unittest.TestCase):
             return [('hello', 1, 'kova'), ('1k', 1, 'kova'), ('10k', 1, 'kova'),
                     *(('50k', 1, lane) for lane in order), *(('50k', 16, lane) for lane in order)]
 
-        self.assertEqual(DEFAULT_LANES, ('kova', 'cpp', 'rust', 'zig', 'go'))
-        self.assertEqual(plan(args), [cells(['kova', 'cpp', 'rust', 'zig', 'go']),
-                                      cells(['cpp', 'rust', 'zig', 'go', 'kova']),
-                                      cells(['rust', 'zig', 'go', 'kova', 'cpp'])])
+        self.assertEqual(DEFAULT_LANES, ('kova', 'cpp', 'rust', 'zig', 'go', 'blood'))
+        self.assertEqual(plan(args), [cells(['kova', 'cpp', 'rust', 'zig', 'go', 'blood']),
+                                      cells(['cpp', 'rust', 'zig', 'go', 'blood', 'kova']),
+                                      cells(['rust', 'zig', 'go', 'blood', 'kova', 'cpp'])])
         self.assertEqual(plan(parsed(headline=True, smoke=True)), plan(args)[:1])
         # Shared Cargo build directories at K > 1 only when asked for, as in the full run.
         lanes = ['kova', 'rust-shared']
@@ -95,8 +95,9 @@ class PlanTest(unittest.TestCase):
         self.assertEqual((args.loop, args.tests_per_unit, args.rounds, args.sizes, args.widths, args.lanes),
                          ('build', 1, 3, ['hello', '1k', '10k', '50k'], list(WIDTHS), list(LANES)))
         for cells in plan(args):
-            self.assertEqual({(size, k, lane) for size, k, lane in cells if lane in ('zig', 'cpp')},
-                             {(size, k, lane) for size in FULL['sizes'] for k in WIDTHS for lane in ('zig', 'cpp')})
+            self.assertEqual({(size, k, lane) for size, k, lane in cells if lane in ('zig', 'cpp', 'blood')},
+                             {(size, k, lane) for size in FULL['sizes'] for k in WIDTHS
+                              for lane in ('zig', 'cpp', 'blood')})
 
     def test_existing_lanes_keep_their_full_matrix_order(self):
         for given in ({}, dict(smoke=True), dict(shared_k=True), dict(loop='test', sizes=[REAL], widths=[1, 8, 16]),
@@ -105,8 +106,8 @@ class PlanTest(unittest.TestCase):
                 args = parsed(lanes=['kova', 'go', 'rust', 'go-trimpath', 'rust-shared'], **given)
                 self.assertEqual(plan(args), old_plan(args))
 
-    def test_real_program_refuses_zig_and_cpp_with_the_supported_sizes(self):
-        for given in ({}, dict(lanes=['go', 'zig']), dict(lanes=['cpp'])):
+    def test_real_program_refuses_the_generated_only_lanes_with_the_supported_sizes(self):
+        for given in ({}, dict(lanes=['go', 'zig']), dict(lanes=['cpp']), dict(lanes=['blood'])):
             with self.subTest(given=given), self.assertRaisesRegex(ValueError, 'generated sizes \\(hello, 1k, 10k, 50k\\)'):
                 parsed(sizes=[REAL], **given)
 
@@ -206,7 +207,7 @@ def ops(scale, kinds, loop='test'):
 
 
 KINDS = ['leaf'] * 12 + ['core'] * 4 + ['signature'] * 4
-SCALE = {'kova': 1, 'go': 2, 'rust': 3, 'zig': 4, 'cpp': 5, 'go-trimpath': 1.5}
+SCALE = {'kova': 1, 'go': 2, 'rust': 3, 'zig': 4, 'cpp': 5, 'blood': 6, 'go-trimpath': 1.5}
 
 
 def usage(blocks, here=None):
@@ -396,6 +397,15 @@ class PageTest(unittest.TestCase):
         self.assertIn('| Rust | 4.00 · 2.0× | 3.00 · 3.0× | none | none | 64.0 · 1.5× | 47.5 · 2.7× |', text)
         self.assertIn('Allocated bytes are uncompressed: what a filesystem that doesn\'t compress', text)
         self.assertIn('worktrees on btrfs (compress=zstd:1).', text)
+        self.assertIn('was read alone, and the total on disk is their sum; when the tasks end', text)
+        # A receipt that read them together after the loops too: 10 MiB with the cache, less its 4 before the tasks.
+        data = fixture(here=True)
+        for c in data['cells']:
+            if c['lane'] == 'kova' and c['disk']:
+                c['disk']['dev_on_disk'] = dict(disk=10 * MIB, uncompressed=MIB, referenced=MIB)
+        text = page(data)
+        self.assertIn('| Kova | 1.50 | 0.500 | 10.0 | 2.00 | 34.0 | 6.00 |', text)
+        self.assertIn('their sum (except Kova, read together); when the tasks end', text)
         tables = swarm_report.tables(fixture(here=True))
         self.assertIn('### 50k: disk at the end of the tasks (allocated MiB, and on disk here)\n\nAllocated bytes', tables)
         self.assertIn('| Lane | K | Sources per worktree MiB | Tool output per worktree MiB | Worktree MiB | Worktree on '
@@ -457,6 +467,26 @@ class PageTest(unittest.TestCase):
             self.assertIn(f'| {name} | 1 | 100 [100, 100] of 100 |', tables)
             self.assertEqual(tables.count(f'| {name} | 1 |'), 4)  # dev, release, disk and test counts
             self.assertIn(f'| {name} | 50k |', tables)  # edits
+
+    def test_blood_in_the_headline_and_lifecycle_tables(self):
+        data = fixture(here=True)
+        data['lanes'].append('blood')
+        data['lines']['50k'].update(blood=51000)
+        data['tools'].update(blood='blood 0.0.19 (#5e13f0cd, store vintage #c0ae8ad1)', clang='clang version 21.1.8')
+        data['cells'] += [fixture_cell('blood', '50k', k, tests=11, here=True) for k in (1, 4, 16)]
+        text = page(data)
+        self.assertIn('# Many agents on one repository: Kova, Rust, Go and Blood', text)
+        self.assertIn('51,000 of Blood', text)
+        self.assertIn('Blood 0.0.19 with clang version 21.1.8', text)
+        self.assertIn("Blood's user cache, `~/.cache/blood` by default", text)
+        self.assertIn('reruns only the tests that reach an edited function', text)
+        self.assertIn('the background daemon is off', text)
+        self.assertIn('| Blood | 384 · 6.0× |', text)
+        self.assertIn('Blood 0.0.19', swarm_report.headline(data, '50k', 16))
+        tables = swarm_report.tables(data)
+        self.assertIn('| Blood | 1 | 11 [11, 11] of 100 |', tables)
+        self.assertIn('`blood test` replays a test whose reachable code is unchanged', tables)
+        self.assertNotIn('Blood', page(fixture()))
 
     def test_one_cell_of_any_receipt_lists_kova_first(self):
         data = fixture()

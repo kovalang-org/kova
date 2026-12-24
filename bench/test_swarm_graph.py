@@ -64,31 +64,46 @@ class NativeSourcesTest(unittest.TestCase):
                          dict(dev=['configure', 'build'], release=['configure', 'build'],
                               test=['configure', 'build'], **{'tests-build': ['configure', 'build']}))
 
+    def test_blood_keeps_each_modules_tests_beside_it(self):
+        graph = Graph.seeded('10k', 1611, 3)
+        files = graph.sources('blood')
+        for u in graph.units:
+            self.assertTrue(files[f'{u.name}.blood'].startswith(f'namespace buildcompare.{u.name}\n'))
+            self.assertNotIn('\ntest "', files[f'{u.name}.blood'])
+            self.assertEqual(files[f'{u.name}_tests.blood'].count('\ntest "evaluate repeats'), 3)
+        self.assertEqual(sum(text.count('\ntest "') for text in files.values()), graph.test_count)
+        self.assertIn('test "every unit"', files['main_tests.blood'])
+        self.assertIn('entry: "buildcompare.main"', files['package.blood'])
+        self.assertIn('.Scale(factor) => value.wrapping_mul(factor)', files['hub.blood'])
+        # The manifest isn't counted, as no lane's is.
+        self.assertEqual(source_lines(files), source_lines({**files, 'package.blood': ''}))
+
     def test_hello_has_one_test_and_no_units_and_single_test_per_unit_has_no_wide_test(self):
         hello, small = Graph.seeded('hello', 1611, 3), Graph.seeded('1k', 1611)
-        for lane, path, test in (('zig', 'src/main.zig', '\ntest "'), ('cpp', 'CMakeLists.txt', 'add_test(NAME ')):
+        for lane, path, test in (('zig', 'src/main.zig', '\ntest "'), ('cpp', 'CMakeLists.txt', 'add_test(NAME '),
+                                 ('blood', 'main_tests.blood', '\ntest "')):
             with self.subTest(lane=lane):
                 self.assertEqual(hello.sources(lane)[path].count(test), 1)
                 self.assertTrue(all('hub.' not in name for name in hello.sources(lane)))
                 files = small.sources(lane)
-                self.assertNotIn('every_unit', files[path])
-                self.assertNotIn('every unit', files[path])
+                self.assertNotIn('every_unit', files.get(path, ''))  # Blood's file for it is left out
+                self.assertNotIn('every unit', files.get(path, ''))
                 self.assertGreater(source_lines(files), source_lines(hello.sources(lane)))
 
     def test_edits_touch_only_the_expected_module_files(self):
         graph = Graph.seeded('10k', 1611)
         for kind, after in graph.task_edits(64):
-            for lane, suffix in (('zig', 'zig'), ('cpp', 'cpp')):
+            for lane, src, suffix in (('zig', 'src/', 'zig'), ('cpp', 'src/', 'cpp'), ('blood', '', 'blood')):
                 before_files, files = graph.sources(lane), after.sources(lane)
                 self.assertEqual(files.keys(), before_files.keys())
                 changed = {name for name in files if before_files[name] != files[name]}
                 if kind == 'leaf':
                     self.assertEqual(len(changed), 1)
-                    self.assertTrue(changed <= {f'src/{u.name}.{suffix}' for u in graph.leaves})
+                    self.assertTrue(changed <= {f'{src}{u.name}.{suffix}' for u in graph.leaves})
                 elif kind == 'core':
-                    self.assertEqual(changed, {f'src/hub.{suffix}'})
+                    self.assertEqual(changed, {f'{src}hub.{suffix}'})
                 else:
-                    expected = {f'src/{u.name}.{suffix}' for u in graph.units if u.layer <= 1}
+                    expected = {f'{src}{u.name}.{suffix}' for u in graph.units if u.layer <= 1}
                     self.assertEqual(changed, expected | ({'src/hub.hpp'} if lane == 'cpp' else set()))
             graph = after
 

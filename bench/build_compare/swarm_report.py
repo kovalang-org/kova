@@ -20,7 +20,7 @@ from results_summary import read_receipt  # noqa: E402
 from headline_summary import row_cells  # noqa: E402
 
 LANG_NAMES = {'go': 'Go', 'rust': 'Rust', 'kova': 'Kova'}
-NAMES = {**LANG_NAMES, 'zig': 'Zig', 'cpp': 'C++', 'go-trimpath': 'Go `-trimpath`',
+NAMES = {**LANG_NAMES, 'zig': 'Zig', 'cpp': 'C++', 'blood': 'Blood', 'go-trimpath': 'Go `-trimpath`',
          'rust-shared': 'Rust shared build dir'}
 TUNED = {'go-trimpath': ' (tuned)', 'rust-shared': ' (tuned)'}
 S, MIB = 10**9, 1024**2
@@ -83,13 +83,17 @@ def stats(rounds):
         adds=[o.get('retries', 0) for c in dev for o in ops(c, 'dev', 'worktree')])
 
 
+# Where a cell keeps the reading of its worktrees and machine-level state together, after each phase.
+TOGETHER = dict(dev='dev_on_disk', release='on_disk')
+
+
 def disk_at(rounds, phase, prefix):
     """Disk at the end of a phase ('dev': the development loop, before the release builds; 'release': the task's
     end), its keys prefixed. Allocated bytes: each worktree (its sources and what the tool wrote), the machine-level
     state's growth over the K tasks, and per round the K worktrees with that growth. With `_here`, what the disk holds
-    for the same files after compression, where the run could read it (`compsize`): at the task's end the K worktrees
-    and the state were also read together, so an extent they share counts once in the total; after the development
-    loop each was read alone, and the total is their sum. Receipts from before disk was measured, or from a host that
+    for the same files after compression, where the run could read it (`compsize`): the K worktrees and the
+    state were also read together, so an extent they share counts once in the total. Older receipts have that reading
+    at the task's end only: their total after the development loop is the sum of the single ones. Receipts from before disk was measured, or from a host that
     can't read it compressed, have none."""
     def worktrees(c):
         return [w[phase] for w in c['disk']['worktrees']]
@@ -107,12 +111,11 @@ def disk_at(rounds, phase, prefix):
     def allocated(w):
         return w['sources']['blocks'] + w['tool']['blocks']
 
-    if phase == 'release':
-        total_here = [c['disk']['on_disk']['disk'] - setup(c).get('on_disk', {}).get('disk', 0)
-                      for c in rounds if 'on_disk' in c['disk']]
-    else:
-        total_here = [sum(w['on_disk']['disk'] for w in worktrees(c)) + grown(c, 'here') for c in rounds
-                      if all('on_disk' in w for w in worktrees(c)) and (not setup(c) or 'on_disk' in setup(c))]
+    together = TOGETHER[phase]
+    total_here = [c['disk'][together]['disk'] - setup(c).get('on_disk', {}).get('disk', 0) if together in c['disk'] else
+                  sum(w['on_disk']['disk'] for w in worktrees(c)) + grown(c, 'here') for c in rounds
+                  if together in c['disk'] or phase == 'dev' and all('on_disk' in w for w in worktrees(c))
+                  and (not setup(c) or 'on_disk' in setup(c))]
     return {prefix + key: values for key, values in dict(
         worktree=[allocated(w) for c in rounds for w in worktrees(c)],
         machine=[grown(c) for c in rounds if setup(c)],
@@ -291,7 +294,8 @@ def written(test, extra=()):
 def machine_caches(extra):
     return ('Go keeps its compiled packages there; default Cargo keeps none'
             + ('; Zig keeps its global cache there' if 'zig' in extra else '')
-            + ('; C++ keeps none' if 'cpp' in extra else ''))
+            + ('; C++ keeps none' if 'cpp' in extra else '')
+            + ('; Blood keeps compiled objects there' if 'blood' in extra else ''))
 
 
 def columns(test, extra=()):
@@ -325,7 +329,7 @@ def program_lines(lines, extra):
 
 
 def languages(extra):
-    """The default lanes a program was written for: Zig and C++ only where they ran on it."""
+    """The default lanes a program was written for: Zig, C++ and Blood only where they ran on it."""
     return [lang for lang in DEFAULT_LANES if lang not in GENERATED_ONLY or lang in extra]
 
 
@@ -359,6 +363,7 @@ def headline(data, size, k):
         f'{machine["cpu"]}, {len(machine["cpus"])} logical CPUs; {tools["go"]}; {tools["rustc"].splitlines()[0]}; '
         + (f'Zig {tools["zig"]}; ' if 'zig' in extra else '')
         + ('; '.join(cpp_tools(tools)) + '; ' if 'cpp' in extra else '')
+        + (blood_tool(tools)[0] + '; ' if 'blood' in extra else '')
         + f'Kova repository at {tools["repo_head"][:12]}. Full tables and fairness notes: '
         f'[build comparison](bench/build_compare/REPORT.md).')
     note = ''.join(f'\n\nNot run in this cell: {a}.' for a in absent)
@@ -755,6 +760,18 @@ def on_disk(data):
             'of whose machine code repeats, compresses far more than a real program\'s would.')
 
 
+def totals_read(data, k):
+    """How the totals on disk were read: after the development loops, older receipts have only each reading alone."""
+    looped = [c for c in data['cells'] if 'worktrees' in c.get('disk', {})]
+    lanes = {c['lane'] for c in looped if TOGETHER['dev'] in c['disk']}
+    if lanes >= {c['lane'] for c in looped}:
+        return f'The total on disk reads the {k} worktrees and the cache together, less the cache before the tasks.'
+    return ('After the development loops each worktree and the cache was read alone, and the total on disk is their sum'
+            + (f' (except {listed([NAMES[lane] for lane in LANES if lane in lanes])}, read together)' if lanes else '')
+            + f'; when the tasks end the total on disk reads the {k} worktrees and the cache together, less the cache '
+            'before the tasks.')
+
+
 def disk_section(data, size, name):
     """A full table of disk use at the tasks' end, headed by what its columns count, the on-disk ones explained."""
     note = on_disk(data)
@@ -919,9 +936,14 @@ def cpp_tools(tools):
     return [tools['cpp'], tools['cmake'], f'Ninja {tools["ninja"]}'] if 'cpp' in tools else []
 
 
+def blood_tool(tools):
+    """Blood's release and the system's Clang, which compiles its code."""
+    return [' '.join(tools['blood'].split()[:2]).capitalize() + f' with {tools["clang"]}'] if 'blood' in tools else []
+
+
 def toolchains(tools):
     return '; '.join([tools['go'], tools['rustc'].splitlines()[0], tools['cargo'], f'Zig {tools["zig"]}',
-                      *cpp_tools(tools), tools['git']])
+                      *cpp_tools(tools), *blood_tool(tools), tools['git']])
 
 
 def page_columns(test, extra=()):
@@ -943,7 +965,8 @@ def page_columns(test, extra=()):
         f'sources and {written(test, extra)}. **Machine-level disk**: what the K tasks added to the cache each tool keeps '
         'outside the worktrees (Kova\'s cache directory, Go\'s `GOCACHE`, where Go keeps its compiled packages; '
         'default Cargo keeps none' + ('; Zig\'s `ZIG_GLOBAL_CACHE_DIR`' if 'zig' in extra else '')
-        + ('; C++ keeps none' if 'cpp' in extra else '') + ').',
+        + ('; C++ keeps none' if 'cpp' in extra else '')
+        + ('; Blood\'s user cache, `~/.cache/blood` by default' if 'blood' in extra else '') + ').',
         '- Wall, tasks per hour, CPU and memory cover the development loop; the release build at each task\'s end is '
         'timed apart, in the step table below.',
         '- Ratios are lane / Kova: above 1× costs more than Kova, except tasks per hour, where below 1× finishes '
@@ -1012,6 +1035,20 @@ def caveats(test, counted=False, tuned=' Rows marked tuned use one of them.', ex
            'worktree configures it on the clock, then builds only the test target in the test loop. Later commands '
            'reuse the build tree. CTest reruns every test, with one process per test, and there is no ccache.']
           if 'cpp' in extra else []),
+        *(['- **Blood runs as installed, with its store in the worktree.** The program is one package, a file and a '
+           'namespace per module, with each module\'s tests in a `_tests.blood` file beside it, as Blood\'s guide lays a project out. '
+           'Blood checks and compiles by definition, so an edit costs the definitions it affects, not the module. '
+           + ('`blood test` (its default unoptimised build) reruns only the tests that reach an edited function and '
+              'replays the rest. It checks only what the tests reach, which here is all but the few lines of `main`. '
+              if test else 'The build loop runs `blood build --dev`, its unoptimised build. ')
+           + 'Results are kept in `.blood` in each worktree, so a new worktree checks the whole program'
+           + (' and runs every test' if test else '') + ' once; compiled objects are also shared '
+           'through the user cache. `.blood` also holds copies of the installed standard library\'s data, 42 MiB each: one for the tests, one for '
+           'the build. They count as each worktree\'s disk; where the filesystem can clone files (btrfs) they share '
+           'their extents, which a total read together counts once. The release build is `blood build --release`: the system\'s Clang at `-O3`, '
+           'for x86-64-v3, with overflow checks on. Settings left at their defaults: the background daemon is off (it '
+           'serves `blood check` and `blood build`, not `blood test`), and so are LTO and profile-guided optimisation.']
+          if 'blood' in extra else []),
         '- **The authors of Kova wrote this benchmark**: the generator of the '
         + ('programs' if extra else 'three programs') + ', the harness and this '
         'page, all in the repository with the commands to rerun it.'])
@@ -1120,9 +1157,7 @@ def page(data, earlier=None):
               f'keeps across projects ({machine_caches(extra)}). The total is {k} worktrees and that.'
               + (f' Per worktree is the median over the worktrees of every round; the rest per round, as above.'
                  if rounds > 1 else '')
-              + (on_disk(data) and f' {on_disk(data)} After the development loops each worktree and the cache was '
-                 f'read alone, and the total on disk is their sum; when the tasks end the total on disk reads the {k} '
-                 'worktrees and the cache together, less the cache before the tasks.'),
+              + (on_disk(data) and f' {on_disk(data)} {totals_read(data, k)}'),
               '### After the development loops', disk_totals(data, size, k, 'dev_'),
               '### When the tasks end', disk_totals(data, size, k, '')]
     if (NAME in data['sizes']) and ('kova', NAME, k) in cells:
@@ -1226,7 +1261,9 @@ def tables(data):
                    f'{disk_section(data, size, size)}\n')
         if counts := ran(data, size):
             replays = (REPLAYS + (' Zig can replay the whole test executable\'s run, not individual modules.'
-                                  if 'zig' in extra else '') + (' CTest reruns every test.' if 'cpp' in extra else ''))
+                                  if 'zig' in extra else '') + (' CTest reruns every test.' if 'cpp' in extra else '')
+                       + (' `blood test` replays a test whose reachable code is unchanged, from the worktree\'s own '
+                          'store, so a new worktree runs every test once.' if 'blood' in extra else ''))
             out.append(f'### {size}: tests run per test command (median [min, max] of all)\n\n{replays}\n\n{counts}\n')
     if kinds := edits(data, generated):
         out.append(f'### {STEPS[data["loop"]].capitalize()} by edit kind at K=1 (median wall s / CPU s)\n\n{kinds}\n')
