@@ -15,12 +15,14 @@ import run_cases
 
 def fixture_copy(case, dest):
     # Like the scoring runner, create regular files under the comparison umask,
-    # preserving pinned mtimes even for dereferenced source links.
+    # preserving pinned mtimes even for dereferenced source links. A file that
+    # the copy adds, as those of a stand-in for std, has no time to preserve.
     run_cases.copy_case(case, dest)
     for path in dest.rglob('*'):
         if not path.is_symlink() and path.is_file():
             path.chmod(0o644)
-            stamp = (case / path.relative_to(dest)).stat().st_mtime_ns
+            source = case / path.relative_to(dest)
+            stamp = source.stat().st_mtime_ns if source.exists() else 0
             os.utime(path, ns=(stamp, stamp))
     return dest
 
