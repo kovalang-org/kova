@@ -1,0 +1,244 @@
+// A task given `mut x` for a parameter of an interface type changes the value of its own line,
+// however long after that line it runs: another pass, block or statement has another value by then.
+import std
+import std::testing
+
+interface Counts extends std::AnyThread {
+    fn (c: Self).count() u64
+}
+
+interface Grows extends Counts {
+    fn (g: mut Self)->grow(by: u64)
+}
+
+interface Resets extends Grows {
+    fn (g: mut Self)->reset(to: u64)
+}
+
+struct Leaf implements Resets {
+    n: u64,
+    name: String,
+}
+
+// Read by address, with an array.
+struct Tree implements Resets {
+    at: [9]u64,
+    leaf: Leaf,
+    note: ?String,
+}
+
+fn (l: Leaf).count() u64 {
+    return l.n * 100 + u64(l.name.len())
+}
+
+fn (l: mut Leaf)->grow(by: u64) {
+    l.n += by
+    l.name = "${l.name}!"
+}
+
+fn (t: Tree).count() u64 {
+    return t.at[8] * 100 + t.leaf.count()
+}
+
+fn (t: mut Tree)->grow(by: u64) {
+    t.at[8] += by
+    t.note = "grown by ${by}"
+}
+
+fn (l: mut Leaf)->reset(to: u64) {
+    wait()
+    l.n = to
+}
+
+fn (t: mut Tree)->reset(to: u64) {
+    wait()
+    t.at[8] = to
+}
+
+fn leaves() List<Leaf> {
+    var out = List<Leaf>.new()
+    for i in 1..=u64(4) {
+        out->push(Leaf{ n: i, name: "abcd"[..<usize(i)].clone() })
+    }
+    return out
+}
+
+fn tree(n: u64) Tree {
+    return Tree{ at: [0, 0, 0, 0, 0, 0, 0, 0, n], leaf: Leaf{ n: 0, name: "" }, note: null }
+}
+
+// Long enough for the spawning task to pass on.
+fn wait() {
+    var n: u64 = 1
+    for i in 0..<u64(100000) {
+        n = (n ^ i) *% 31
+    }
+    if n == 7 {
+        panic("not reached")
+    }
+}
+
+fn grow(g: mut Grows, by: u64) {
+    wait()
+    g->grow(by)
+}
+
+fn grow_and_count(g: mut Grows, by: u64) u64 {
+    wait()
+    g->grow(by)
+    return g.count()
+}
+
+fn grow_two(a: mut Grows, by: u64, b: mut Grows) {
+    wait()
+    a->grow(by)
+    b->grow(by + 1)
+}
+
+fn counts(c: Counts) u64 {
+    wait()
+    return c.count()
+}
+
+fn grow_all<T: Grows>(xs: mut []T, cpu: std::Cpu) {
+    taskgroup (cpu, limit: 1) {
+        for x in mut xs {
+            spawn grow(mut x, 10)
+        }
+    }
+}
+
+// Its own interface value, given on as one it extends, in a block of each pass.
+fn passed_on(g: mut Grows, cpu: std::Cpu) u64 {
+    var sum: u64 = 0
+    for i in 0..<u64(3) {
+        taskgroup (cpu) {
+            spawn grow(mut g, i)
+        }
+        taskgroup (cpu) {
+            sum += spawn counts(g)
+        }
+    }
+    return sum
+}
+
+// Given on as an interface they extend, and as the receiver of their own methods.
+fn narrowed(a: mut Resets, b: mut Resets, cpu: std::Cpu) {
+    for i in 0..<u64(3) {
+        taskgroup (cpu, limit: 1) {
+            spawn grow(mut a, i)
+            spawn grow(mut b, i * 10)
+        }
+    }
+    for i in 0..<u64(2) {
+        taskgroup (cpu, limit: 1) {
+            spawn a->grow(i * 7)
+            spawn b->reset(i + 50)
+        }
+    }
+}
+
+iterator upto(n: u64) u64 {
+    for i in 0..<n {
+        yield i
+    }
+}
+
+fn all<T: Counts>(xs: []T) List<u64> {
+    var out = List<u64>.new()
+    for x in xs {
+        out->push(x.count())
+    }
+    return out
+}
+
+test "each pass's own item" (io: std::Io) {
+    let cpu = io.cpu()
+    var xs: List<Leaf> = leaves()
+    var ts = List<Tree>.from([tree(1), tree(2), tree(3)])
+    taskgroup (cpu, limit: 1) {
+        for x in mut xs {
+            spawn grow(mut x, 10)
+        }
+        for i, t in mut ts {
+            spawn grow(mut t, u64(i) + 10)
+        }
+    }
+    testing::expect(all(xs) == [1102, 1203, 1304, 1405])
+    testing::expect(all(ts) == [1100, 1300, 1500])
+    testing::expect(ts[0].note == "grown by 10" && ts[2].note == "grown by 12")
+    // Many at once.
+    taskgroup (cpu) {
+        for x in mut xs {
+            spawn grow(mut x, 1)
+        }
+        for t in mut ts {
+            spawn grow(mut t, 1)
+        }
+    }
+    testing::expect(all(xs) == [1203, 1304, 1405, 1506])
+    testing::expect(all(ts) == [1200, 1400, 1600])
+}
+
+test "with a result, and an array" (io: std::Io) {
+    let cpu = io.cpu()
+    var xs: List<Leaf> = leaves()
+    var grown = List<u64>.new()
+    var few: [2]Tree = [tree(4), tree(5)]
+    taskgroup (cpu, limit: 1) {
+        for x in mut xs {
+            grown->push(spawn grow_and_count(mut x, 20))
+        }
+        for t in mut few {
+            spawn grow(mut t, 40)
+        }
+    }
+    testing::expect(grown == [2102, 2203, 2304, 2405] && all(xs) == grown)
+    testing::expect(all(few) == [4400, 4500])
+}
+
+test "one line after the other, and blocks" (io: std::Io) {
+    let cpu = io.cpu()
+    var a = Leaf{ n: 1, name: "a" }
+    var b: Tree = tree(2)
+    var c = Leaf{ n: 3, name: "abc" }
+    var d: Tree = tree(4)
+    let many: bool = cpu.parallelism() != 0
+    taskgroup (cpu, limit: 1) {
+        spawn grow(mut a, 10)
+        spawn grow(mut b.leaf, 20)
+        if many {
+            spawn grow(mut c, 30)
+        }
+        if many {
+            spawn grow(mut d, 40)
+        }
+    }
+    testing::expect([a.count(), b.count(), c.count(), d.count()] == [1102, 2201, 3304, 4400])
+    taskgroup (cpu, limit: 1) {
+        spawn grow_two(mut a, 1, mut d)
+        spawn grow_two(mut c, 2, mut b)
+    }
+    testing::expect([a.count(), b.count(), c.count(), d.count()] == [1203, 2501, 3505, 4600])
+}
+
+test "in a generic function, and passed on" (io: std::Io) {
+    let cpu = io.cpu()
+    var xs: List<Leaf> = leaves()
+    var ts = List<Tree>.from([tree(1), tree(2)])
+    grow_all(mut xs, cpu)
+    grow_all(mut ts, cpu)
+    testing::expect(all(xs) == [1102, 1203, 1304, 1405] && all(ts) == [1100, 1200])
+    for i in upto(3) {
+        taskgroup (cpu) {
+            spawn grow(mut xs[0], i)
+            spawn grow(mut ts[0], 1)
+        }
+    }
+    testing::expect(xs[0].count() == 1405 && ts[0].count() == 1400)
+    testing::expect(passed_on(mut ts[1], cpu) == 1200 + 1300 + 1500)
+    var a = Leaf{ n: 1, name: "" }
+    var b: Tree = tree(2)
+    narrowed(mut a, mut b, cpu)
+    testing::expect(a.n == 11 && b.at[8] == 51)
+}
