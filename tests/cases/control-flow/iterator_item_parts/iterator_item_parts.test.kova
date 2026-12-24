@@ -1,0 +1,231 @@
+// A field moves out of an item an iterator gives on some ways through the pass. On each
+// other way the item still holds it, and drops it with the rest.
+import std
+import std::testing
+
+struct Name {
+    first: String,
+    last: String,
+}
+
+struct Entry {
+    n: u64,
+    text: String,
+    name: Name,
+}
+
+enum Event {
+    Quit,
+    Line {
+        n: u64,
+        text: String,
+    },
+}
+
+enum Fail implements std::Error {
+    Bad,
+}
+
+fn text(word: String, n: u64) String {
+    return "${word}, long enough that it lives on the heap: ${n}"
+}
+
+fn entry(n: u64) Entry {
+    return Entry{
+        n: n,
+        text: text("text", n),
+        name: Name{ first: text("first", n), last: text("last", n) },
+    }
+}
+
+iterator entries(n: u64) Entry {
+    for i in 0..<n {
+        yield entry(i)
+    }
+}
+
+iterator maybe_entries(n: u64) ?Entry {
+    for i in 0..<n {
+        if i == 1 {
+            yield null
+            continue
+        }
+        yield entry(i)
+    }
+}
+
+iterator events(n: u64) Event {
+    for i in 0..<n {
+        yield Event.Line{ n: i, text: text("line", i) }
+    }
+    yield Event.Quit
+}
+
+fn fail_if(bad: bool) !Fail {
+    if bad {
+        return Fail.Bad
+    }
+}
+
+fn picked(want: u64) List<String> {
+    var kept = List<String>.new()
+    for e in entries(3) {
+        if e.n == want {
+            kept->push(own e.text)
+        }
+    }
+    return kept
+}
+
+fn after_continue(skip: u64) List<String> {
+    var kept = List<String>.new()
+    for e in entries(3) {
+        if e.n == skip {
+            continue
+        }
+        kept->push(own e.name.first)
+    }
+    return kept
+}
+
+fn before_break(stop: u64) List<String> {
+    var kept = List<String>.new()
+    for e in entries(3) {
+        if e.n == stop {
+            break
+        }
+        kept->push(own e.text)
+        kept->push(own e.name.last)
+    }
+    return kept
+}
+
+fn first_past(n: u64) String {
+    for e in entries(3) {
+        if e.n > n {
+            return e.text
+        }
+    }
+    return ""
+}
+
+fn until_failure(bad: u64) usize!Fail {
+    var kept = List<String>.new()
+    for e in entries(3) {
+        try fail_if(e.n == bad)
+        kept->push(own e.text)
+    }
+    return kept.len()
+}
+
+fn shared(want: u64, leave: u64) usize {
+    let kept = std::Mutex<List<String>>.new(List<String>.new())
+    for e in entries(3) {
+        lock mut kept {
+            if e.n == leave {
+                return kept.len()
+            }
+            if e.n == want {
+                kept->push(own e.text)
+            }
+        }
+    }
+    lock kept {
+        return kept.len()
+    }
+}
+
+fn nested(want: u64) List<String> {
+    var kept = List<String>.new()
+    for outer in entries(2) {
+        for inner in entries(2) {
+            if inner.n == want {
+                kept->push(own inner.name.first)
+                kept->push(own outer.text)
+                break
+            }
+        }
+    }
+    return kept
+}
+
+fn from_optional(want: u64) List<String> {
+    var kept = List<String>.new()
+    for e in maybe_entries(3) {
+        if e != null && e.n == want {
+            kept->push(own e.text)
+        }
+    }
+    return kept
+}
+
+fn from_variant(want: u64) List<String> {
+    var kept = List<String>.new()
+    for e in events(3) {
+        match e {
+            Event.Quit => {}
+            Event.Line => {
+                if e.n == want {
+                    kept->push(own e.text)
+                }
+            }
+        }
+    }
+    return kept
+}
+
+iterator texts(want: u64) String {
+    for e in entries(3) {
+        if e.n == want {
+            let t: String = own e.text
+            yield t
+        }
+    }
+}
+
+test "moved on one pass, on none and on all" {
+    testing::expect(picked(1) == [text("text", 1)])
+    testing::expect(picked(9).len() == 0)
+    testing::expect(after_continue(9).len() == 3)
+}
+
+test "not moved before a continue, a break, a return or a failure" {
+    testing::expect(after_continue(1) == [text("first", 0), text("first", 2)])
+    testing::expect(before_break(1) == [text("text", 0), text("last", 0)])
+    testing::expect(before_break(0).len() == 0)
+    testing::expect(first_past(1) == text("text", 2))
+    testing::expect(first_past(5) == "")
+    testing::expect((try until_failure(9)) == 3)
+    testing::expect(until_failure(0).error != null)
+    testing::expect(until_failure(2).error != null)
+}
+
+test "moved in a lock" {
+    testing::expect(shared(1, 9) == 1)
+    testing::expect(shared(9, 9) == 0)
+    testing::expect(shared(0, 1) == 1)
+    testing::expect(shared(0, 0) == 0)
+}
+
+test "moved in the loop inside" {
+    testing::expect(
+        nested(1) == [text("first", 1), text("text", 0), text("first", 1), text("text", 1)],
+    )
+    testing::expect(nested(9).len() == 0)
+}
+
+test "moved out of an optional item, a variant and an iterator's own item" {
+    testing::expect(from_optional(2) == [text("text", 2)])
+    testing::expect(from_optional(1).len() == 0)
+    testing::expect(from_variant(0) == [text("line", 0)])
+    testing::expect(from_variant(9).len() == 0)
+    var seen: usize = 0
+    for t in texts(2) {
+        testing::expect(t == text("text", 2))
+        seen += 1
+    }
+    for _ in texts(7) {
+        seen += 1
+    }
+    testing::expect(seen == 1)
+}

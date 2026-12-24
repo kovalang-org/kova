@@ -1361,6 +1361,28 @@ def held():
     )], run_tests=True, must_build=True)
 
 
+def taken_items():
+    """A part that moves out of a loop's item has a mark for whether the item still has it: a body gets one or loses it, by its own text or by the type."""
+    rows, main = 'src/rows/rows.kova', 'src/main.kova'
+    files = {'kova.toml': 'name = "taken"\nversion = "0.1.0"\n',
+             rows: 'pub struct Row<T> {\n    pub n: u32,\n    pub name: String,\n    pub more: T,\n}\n\n'
+             'pub iterator rows<T>(n: u32, make: fn(u32) T) Row<T> {\n    for i in 0..<n {\n        yield Row<T>{ n: i, name: "row ${i}", more: make(i) }\n    }\n}\n\n'
+             'pub fn made(n: u32) u32 {\n    return n\n}\n',
+             main: 'import std\nimport std::stdout\nimport taken::rows\n\n'
+             'fn names(want: u32) String {\n    var kept = List<String>.new()\n    for r in rows::rows(4, rows::made) {\n        if r.n == want {\n'
+             '            kept->push(r.name.clone())\n        }\n    }\n    return "${kept}"\n}\n\n'
+             'fn others<T>(want: u32, make: fn(u32) T) String {\n    var kept = List<T>.new()\n    for r in rows::rows(4, make) {\n        if r.n == want {\n'
+             '            continue\n        }\n        kept->push(own r.more)\n    }\n    return "${kept}"\n}\n\n'
+             'fn main(io: std::Io) !std::IoError {\n    try stdout::print("${names(1)} ${others(2, rows::made)}\\n", io)\n}\n',
+             'src/main.test.kova': 'import std::testing\nimport taken::rows\n\ntest "all" {\n    testing::expect(names(9) == "[]" && names(1) != "[]" && others(2, rows::made) != "[]")\n}\n'}
+    moved = replaced(files, (main, 'r.name.clone()', 'own r.name'))
+    owned = ((rows, 'pub fn made(n: u32) u32 {\n    return n\n', 'pub fn made(n: u32) String {\n    return "more ${n}"\n'),)
+    yield Program('items stay whole', files, [Edit('a part of an item moves', moved, one_body=True), Edit('a part of an item owns memory now', replaced(files, *owned))],
+                  run_tests=True, must_build=True)
+    yield Program('items lose a part', replaced(moved, *owned), [
+        Edit('no part of an item moves', replaced(files, *owned), one_body=True), Edit('a part of an item is plain data now', moved)], run_tests=True, must_build=True)
+
+
 def led_far():
     """Code that is made again for what it holds, far down: only the code before leads to each function, from a `main` with several definitions."""
     inner, last = 'src/low/inner.kova', 8
@@ -1496,6 +1518,7 @@ def written(kova, commands=('check',), **_):
     yield keyed()
     yield from wire_locals()
     yield held()
+    yield from taken_items()
     yield led_far()
     yield from beside_a_library()
     yield large_file()

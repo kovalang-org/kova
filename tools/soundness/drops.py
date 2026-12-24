@@ -99,11 +99,28 @@ NESTS = [
     Nest("loop", "for _ in 0..<2 {", "}"),
     Nest("arm", "match sink {\n    0 => {", ""),
     Nest("loop2", "for _ in 0..<2 {\n    for _ in 0..<2 {", "    }\n}"),
+    # The state's struct is an item an iterator gives, not a local
+    Nest("loopitem", "", "}"),
 ]
 
 
 def is_struct(k: Kind) -> bool:
     return k.ty[0].isupper() and k.ty != "String" and not k.ty.startswith("List")
+
+
+# The first line of a state that moves parts of a struct, and the loop that gives such a struct
+ITEMS = {
+    "var h = Pair{ a: fresh(1), b: fresh(2), n: 0 }\n": "for h in pairs(2) {\n",
+    "var h = Outer{ p: Pair{ a: fresh(1), b: fresh(2), n: 0 }, c: fresh(3) }\n": "for h in outers(2) {\n",
+}
+
+
+def as_item(s: State) -> str:
+    """The state with its struct given by an iterator, up to the loop's `}`; "" where it isn't one, or is written to."""
+    for line, loop in ITEMS.items():
+        if s.code.startswith(line) and "h.a = " not in s.code:
+            return loop + indent(s.code.removeprefix(line))
+    return ""
 
 
 def expect(k: Kind, s: State, e: Exit, n: Nest):
@@ -118,6 +135,8 @@ def program(k: Kind, s: State, e: Exit, n: Nest) -> str:
         body = inner
     elif n.name == "arm":
         body = "match sink {\n    0 => {\n" + indent(inner, 2) + "\n    }\n    _ => {}\n}"
+    elif n.name == "loopitem":
+        body = as_item(s) + ("\n" + indent(e.code) if e.code else "") + "\n}"
     elif n.name == "loop2":
         body = "for _ in 0..<2 {\n    for _ in 0..<2 {\n" + indent(inner, 2) + "\n    }\n}"
     else:
@@ -185,6 +204,18 @@ fn pair_or(_: u64, x: own Pair) Pair!Fail {{
 fn make_pair(i: u64) Pair {{
     return Pair{{ a: fresh(i), b: fresh(i + 1), n: 0 }}
 }}
+
+iterator pairs(n: u64) Pair {{
+    for i in 0..<n {{
+        yield make_pair(i)
+    }}
+}}
+
+iterator outers(n: u64) Outer {{
+    for i in 0..<n {{
+        yield Outer{{ p: make_pair(i), c: fresh(3) }}
+    }}
+}}
 """
     imports = HEADER if "import std\n" not in k.decls else "import std::mem\nimport std::testing\n"
     return "\n".join([
@@ -212,7 +243,9 @@ def rows(full=False):
                 for n in NESTS:
                     if e.nest and not n.name.startswith("loop"):
                         continue
-                    if not full and n.name in ("if", "loop2") and k.name not in ("string", "tracked"):
+                    if n.name == "loopitem" and not as_item(s):
+                        continue
+                    if not full and n.name in ("if", "loop2", "loopitem") and k.name not in ("string", "tracked"):
                         continue
                     yield k, s, e, n
 
