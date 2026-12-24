@@ -78,7 +78,7 @@ import uuid
 #           'reuse' (incremental/reuse.py: commands that reuse a store against clean ones, over the written edits and a
 #           few generated programs; nothing while no command reuses),
 #           'orders' (incremental/orders.py: what each unit of code read, with the units made in another order),
-#           'record-cost' (incremental/record_cost.py: what a first check spends on recording, against its limit),
+#           'record-cost' (incremental/record_cost.py: what a check spends, and a first one on recording, against their limits),
 #           'test-passes' (incremental/test_passes.py: edits that each change a test's outcome, with kept passes and none),
 #           'heavy-queue' (gate/check_heavy.py: heavy.sh's queue, on a private one),
 #           'linux-arm64 cases' (the target lane under qemu-user over the cases the diff touches or --filter adds),
@@ -297,6 +297,7 @@ LINTS = {
     'markdown': Lint('tools/unwrap_md.py', ('--check',), each=True),  # prose one line a paragraph
     'doc-links': Lint('tools/doc_links.py', ('--check',)),  # Markdown links and paths, to what exists
     'body-state': Lint('tools/body_state.py'),  # no body starts with what the one before it left
+    'checker-size': Lint('tools/checker_size.py'),  # the checker is at most 5% longer than after its last clean-up
     'runtime-layout': Lint('tools/runtime_layout.py'),  # the runtime's OS and processor code where they belong
     'std-c-names': Lint('tools/std_c_names.py', ('--check',)),  # each std module's names header is current
     'heap-names': Lint('tools/heap_names.py', ('--check',)),  # the macOS runtime heap's names header is current
@@ -1204,6 +1205,8 @@ def tally(lines):
              lambda m: f'{m[2]} passed, {m[3]} known declines of {m[1]}'),
             # The docs step also runs Python fixtures; keep its corpus block count.
             (r'check_docs: \d+ files, (\d+) blocks checked, 0 failed', lambda m: f'{m[1]} blocks'),
+            (r'checker-size: (.*?);', lambda m: m[1]),
+            (r'record-cost: .*: (lower the limit) to', lambda m: m[1]),
             (r'Ran (\d+) tests? in', lambda m: f'{m[1]} tests')):
         if m := re.search(pattern, text):
             return render(m)

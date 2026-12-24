@@ -745,7 +745,7 @@ class Fast(unittest.TestCase):
     def test_codegen_leaves_the_bug_hunts_and_samples_to_main_and_runs_changed_probes(self):
         diff = Diff(('src/native/emit.kova', 'tests/probes/static-io/probe.sh', 'src/checker/views.kova'))
         planned, notes = steps(diff)
-        self.assertEqual(list(planned), ['doc-links', 'py-probes', 'facts-witnesses', 'compiler-build', 'compiler-tests', 'cases', 'orders', 'record-cost', 'test-passes', 'probes'])
+        self.assertEqual(list(planned), ['doc-links', 'checker-size', 'py-probes', 'facts-witnesses', 'compiler-build', 'compiler-tests', 'cases', 'orders', 'record-cost', 'test-passes', 'probes'])
         self.assertLessEqual({'native-probes', 'value-fuzz'}, t.gate_lanes(diff).keys())
         self.assertLessEqual({'difftest', 'kova-check', 'linux-arm64'}, set(t.GATE_ALWAYS))
         self.assertIn('--filter=static-io', planned['probes'].argv)
@@ -1368,6 +1368,9 @@ class FastRun(unittest.TestCase):
                              (['check cases: 6 of 800 cases (filter: hello), 0 failed'], '6/6'),
                              (['Ran 7 tests in 0.2s', 'OK'], '7 tests'),
                              (['Ran 2 tests in 0.2s', 'OK', 'check_docs: 3 files, 10 blocks checked, 0 failed'], '10 blocks'),
+                             (['checker-size: 9 lines, +2 against main; +0.0% since the last clean-up, at most 9'], '9 lines, +2 against main'),
+                             (['record-cost: p, check: 9.0 million instructions, -10.0% of the limit 10: lower the limit to 9',
+                               'record-cost: passed'], 'lower the limit'),
                              (['OK'], None)]:
             self.assertEqual(t.tally(lines), tally, lines)
 

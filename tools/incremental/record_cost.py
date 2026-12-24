@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Fail when a first check spends more on what it records for the next one than it did.
+"""Fail when a check of a correct program, or what a first check records for the next one, costs more than it did.
 
   python3 tools/incremental/record_cost.py KOVA
 
@@ -9,6 +9,9 @@ an empty store and with an index into one, each time with empty caches, and the 
 the cost. LIMITS has what it was last. They are instructions, not a share, so that a
 faster checker doesn't fail here. The aim is 3% of a released compiler's check; whoever makes recording cheaper lowers
 the limits, and a line says to.
+
+The check with both off is what every other check costs, and CHECK is its limit. It is a number in this file, not what
+main costs today, so that small losses add up until they fail. Only a change that says why raises it.
 
 The limits are for the compiler that `fast` builds, which has the seed's runtime. While that hashes without the
 processor's SHA-256 instructions, recording costs it more than twice what it costs a released compiler.
@@ -32,6 +35,8 @@ LIMITS = {
     'record': {'bench/ape': 110, '100k': 839},
     'index': {'bench/ape': 7, '100k': 48},
 }
+# The whole check, with both off.
+CHECK = {'bench/ape': 380, '100k': 3771}
 STORES = {'record': 'KOVA_INTERNAL_REUSE_DIR', 'index': 'KOVA_INTERNAL_INDEX_DIR'}
 # Another build of the same compiler, or another processor, is within this.
 MARGIN = 0.03
@@ -83,6 +88,18 @@ def judge(name, off, on, limit):
     return line, False
 
 
+def judge_check(name, cost, limit):
+    """The same of the whole check."""
+    line = f'record-cost: {name}, check: {cost:.1f} million instructions, {cost / limit - 1:+.1%} of the limit {limit}'
+    if cost > limit * (1 + MARGIN):
+        return (f'{line}: FAILED, a check of a correct program got slower, by this change and those since CHECK was set. '
+                'Make it cheaper (`perf record` on both compilers shows where); if a correctness fix has to cost that, or '
+                'the program itself changed, set CHECK to the new cost and say why in the commit'), True
+    if cost < limit * (1 - MARGIN):
+        return f'{line}: lower the limit to {cost:.0f}', False
+    return line, False
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('kova', type=Path)
@@ -97,6 +114,9 @@ def main(argv=None):
             package.parent.mkdir()
             program(name, package)
             off = check(args.kova.resolve(), package)
+            line, over = judge_check(name, off, CHECK[name])
+            print(line)
+            failed += over
             for what, limits in LIMITS.items():
                 on = check(args.kova.resolve(), package, what)
                 line, over = judge(f'{name}, {what}', off, on, limits[name])
