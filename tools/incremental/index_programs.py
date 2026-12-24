@@ -1173,6 +1173,34 @@ def callers():
                more={'src/way.kova': 'fn (p: mut Pile)->low() u32 {\n    return p->next()\n}\n'})
 
 
+def on_the_wire():
+    """`serialize` and `deserialize`: the compiler writes a type's own, which leads to those of its fields, each in a file of its own."""
+    says, crates, shells = 'endless-instance', 'src/crate.kova', 'src/shell.kova'
+    read = ('Deserialize', 'fn Grow<T: serde::Deserialize>.deserialize(d: mut serde::Deserializer) Grow<T>!serde::DeserializeError {\n    BODY\n    return Grow<T>{ inner: null, n: x }\n}\n',
+            'let x = try u32.deserialize(mut d)', 'let x = (try Crate<T>.deserialize(mut d)).n',
+            'import std::json\nimport std::serde\n\nfn go(s: String) Shell!serde::DocumentError {\n    return try json::deserialize<Shell>(s.clone())\n}\n',
+            'test "go" {\n    testing::expect(go("{}").error != null)\n}\n')
+    write = ('Serialize', 'fn (a: Grow<T: serde::Serialize>).serialize(s: mut serde::Serializer) !serde::SerializeError {\n    BODY\n}\n',
+             'try a.n.serialize(mut s)', 'try Crate<T>{ n: a.n, more: null }.serialize(mut s)',
+             'import std::json\nimport std::serde\n\nfn go(_: u8, x: Shell) String!serde::SerializeError {\n    return try json::serialize(x)\n}\n',
+             'test "go" {\n    testing::expect(go(1, Shell{ n: 1, g: null }).error == null)\n}\n')
+    for does, own, plain, grows, use, test in read, write:
+        head = 'import std::serde\n\n'
+        grow = f'struct Grow<T> implements serde::{does} if T: serde::{does} {{\n    inner: ?T,\n    n: u32,\n}}\n\n{own}'
+        crate = f'struct Crate<T> implements serde::{does} if T: serde::{does} {{\n    n: u32 #key("n"),\n    more: ?List<T> #key("more"),\n}}\n'
+        shell = f'struct Shell implements serde::{does} {{\n    n: u32 #key("n"),\n    g: ?List<Grow<u32>> #key("g"),\n}}\n'
+        closes = ('?List<T>', '?List<Grow<Crate<T>>>')
+
+        def made(name, *tries, body=plain, crate=crate, shell=shell):
+            return trap(f'{does.lower()}, {name}', use, head + grow.replace('BODY', body), *tries,
+                        more={crates: head + crate, shells: head + shell, 'src/use.test.kova': 'import std::testing\n\n' + test})
+
+        yield made('the body of one', ('it makes a bigger one', [(plain, grows)], says), crate=crate.replace(*closes))
+        yield made('a field of what it makes', ('it holds a bigger one', [(crates, *closes)], says), body=grows)
+        yield made('a field that leads to it', ('it holds one', [(shells, '?List<u32>', '?List<Grow<u32>>')], says), body=grows,
+                   crate=crate.replace(*closes), shell=shell.replace('Grow<u32>', 'u32'))
+
+
 def habit_names():
     """Types that a program names as other languages do: each file is read by whether any file of the program declares one."""
     use = 'fn at(pin: Pin<u32>) u32 {\n    return pin.on\n}\n\nfn other() u32 {\n    return 1\n}\n'
@@ -1206,5 +1234,5 @@ def habit_names():
 
 def traps():
     for made in (closed, exports, nature, sets, reached, written, moved, passes, behind_errors, conditional_imports, half_finished, glued, guards, asked_for, named_at_home, declarations, asked, sizes, headers, carried, rules, own_heads, used_in_bodies, together, values_in_heads,
-                 made_in_heads, without_value, constraints, hidden, places, open_defaults, called_by_language, twice, seldom, derived, callers, habit_names):
+                 made_in_heads, without_value, constraints, hidden, places, open_defaults, called_by_language, twice, seldom, derived, callers, on_the_wire, habit_names):
         yield from made()
