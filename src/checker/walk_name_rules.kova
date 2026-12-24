@@ -427,37 +427,6 @@ fn (s: Walk).single_receiver(a: ast::Arena) bool {
     )
 }
 
-fn (s: mut Walk)->float_member_error(
-    b: BodyInput,
-    src: diag::Source,
-    a: ast::Arena,
-    e: ast::ExprRef,
-    receiver: String,
-    word: String,
-    t: checked::Type,
-    canonical: String,
-) checked::Type {
-    let node: ast::Expr = a.expr(e)
-    let text: String = source_of(src, a, e)
-    if canonical == "MIN" {
-        report_float_minimum(mut s.reports, src, node.start, t, text)
-    } else {
-        let written = "${receiver}.${canonical}"
-        let message: String = constant_spelling_message(text, written, word, canonical, false)
-        let fix = "write `${written}`"
-        let edit = diag::Piece{ start: node.start, end: node.end, text: own written, .. }
-        s.reports->add_edit(
-            src,
-            node.start,
-            "type-constant",
-            own message,
-            own fix,
-            List<diag::Piece>.from([own edit]),
-        )
-    }
-    return s->proven_part(b, src, a, e, 1123)
-}
-
 // A source build of std has package file references, not installed ones.
 // A module spelling alone cannot distinguish the two source spaces.
 fn (b: BodyInput).sees_source(src: diag::Source, origin: tables::SourceRef) bool {
@@ -661,12 +630,12 @@ fn (s: mut Walk)->builtin_member(
     t: checked::Type,
     ty: String,
 ) checked::Type {
-    if src.in_std || s.lookup_root(a) != e {
+    if src.in_std {
         return s->stop(19)
     }
     let name: String = word.text(src)
     let node: ast::Expr = a.expr(e)
-    let written: String = source_of(src, a, e)
+    let written = "${ty}.${name}"
     if (
         (t == checked::STRING && parser::is_one_of(name, ["from", "over", "len", "bytes", "clone"]))
         || (t.is_lanes() && s->direct_method(b, t, name) != null)
@@ -689,10 +658,10 @@ fn (s: mut Walk)->builtin_member(
             "write `${width}`",
             List<diag::Piece>.from([own edit]),
         )
-    } else if t.is_number() {
-        let example: String
+    } else {
+        let example: ?String
         if (
-            name == "parse"
+            (name == "parse" && t.is_number())
             || (t.is_int() && !t.is_signed() && (name == "parse_hex" || name == "parse_octal"))
         ) {
             example = "`${written}(text)`, with the text a `String`"
@@ -709,37 +678,31 @@ fn (s: mut Walk)->builtin_member(
             }
             example = "`${written}(n)`, with `n` the `${b.table_type_name(pair, src)}` whose bits it takes"
         } else {
-            // Without an attached function or a constant, checking reaches
-            // the type name itself as a value. A file declaration could win.
-            if s->direct_method(b, t, name) != null || !b.types.undeclared(ty) {
+            // A vector has neither limits nor a literal for the fix to name.
+            if t.is_lanes() || s->direct_method(b, t, name) != null {
                 return s->stop(19)
             }
-            let fix: String
-            if t.is_float() {
-                fix = "for a constant of a float type, write `f64.INF`, `f64.NAN`, `f64.MAX` or `f64.EPSILON`"
-            } else {
-                fix = "for its smallest or largest value, write `${ty}.MIN` or `${ty}.MAX`"
-            }
-            s.reports->add(
-                src,
-                node.start,
-                "not-a-value",
-                "`${ty}` is a type, not a value",
-                own fix,
-            )
-            return s->lookup_failure(a, 1137)
+            example = null
         }
-        s.reports->add(
-            src,
-            node.start,
-            "not-a-value",
-            "`${written}` is a function of the type, which is called",
-            "call it, as in ${example}",
-        )
-    } else {
-        return s->stop(19)
+        let message: String
+        let fix: String
+        if example != null {
+            message = "`${written}` is a function of the type, which is called"
+            fix = "call it, as in ${example}"
+        } else {
+            message = "`${ty}` is a type, not a value"
+            if t == checked::STRING {
+                fix = STRING_VALUE_FIX
+            } else {
+                fix = primitive_type_value_fix(ty, t)
+            }
+        }
+        s.reports->add(src, node.start, "not-a-value", own message, own fix)
     }
-    return s->lookup_failure(a, 1137)
+    if s.lookup_root(a) == e {
+        return s->lookup_failure(a, 1137)
+    }
+    return s->proven_part(b, src, a, e, 1137)
 }
 
 // A function the type of `object` doesn't have, or the type written there.
