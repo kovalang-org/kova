@@ -388,7 +388,9 @@ def index_faults(command, clean, reused, counts, edit, before=None):
     # A check that finds no index is a first one, and says of the index that it leaves instead.
     # One that ends before its bodies, as at a dependency that isn't there, has nothing to say.
     checks = BODIES.search(clean.report)
-    if checks and counts['full'] + counts['sliced'] != 1 and (edit.one_body or not FIRST.search(reused.report)):
+    said = counts['full'] + counts['sliced']
+    # A build says it of each of its programs.
+    if checks and (said != 1 if command == 'check' else not said) and (edit.one_body or not FIRST.search(reused.report)):
         wrong.append('it must say once that it checked a slice, or everything and why: ' + (reused.report.strip() or 'nothing'))
     # A slice with a part left out says what the program doesn't, and is right to give up at that.
     if before is not None and not os.environ.get('KOVA_LANE_DROP') and re.search(r'^reuse: full: said (?!refused)', reused.report, re.M):
