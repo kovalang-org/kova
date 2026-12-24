@@ -15,6 +15,7 @@ class CheckerSize(unittest.TestCase):
             self.write(name, 10)
         self.limit(40)
         self.git('init', '-q', '-b', 'main')
+        self.git('config', 'submodule.recurse', 'true')  # some users have it
         self.commit('a')
         self.git('switch', '-qc', 'b')
 

@@ -21,7 +21,9 @@ LINES = 233_559
 
 
 def git(*args):
-    return subprocess.run(['git', *args], cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True).stdout
+    # With `submodule.recurse` set, as some users have it, `git grep --untracked` refuses to run.
+    return subprocess.run(['git', '-c', 'submodule.recurse=false', *args], cwd=ROOT, stdout=subprocess.PIPE,
+                          stderr=subprocess.DEVNULL, text=True).stdout
 
 
 def lines(place, reads, commit=None):
