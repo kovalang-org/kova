@@ -129,7 +129,7 @@ fn main(io: std::Io) !std::IoError {
 ```
 
 - Any module of the package can import it, a test and a program in `cmd/` too. The value is fixed when the program is built.
-- A library reads its own version, never that of the program that uses it. Other packages can't import `prices::kova_toml` (`private-module`). A library that wants to tell its version has a constant for it: `pub const PRICES_VERSION: String = kova_toml::VERSION`.
+- A library reads its own version, never that of the program that uses it. Other packages can't import `prices::kova_toml` (`private-module`), and `public` can't list it (`manifest-value`). A library that wants to tell its version has a constant for it: `pub const PRICES_VERSION: String = kova_toml::VERSION`.
 - The name is taken: a directory `src/kova_toml/` is `module-name`. A single `.kova` file outside a package has no such module.
 
 ## Dependencies

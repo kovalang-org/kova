@@ -86,7 +86,7 @@ EDITS = [
 # An edit that isn't listed reaches at most the tests of KEPT that it fails. These reach more: a test's own place and that of
 # all it runs are in its code, and an edit moves what is written below it.
 KEEPS = {'no edit': 0, 'the version of the package': len(KEPT), 'a wider field of a C struct that is in a list': 1, 'a test gets another name': 1, 'a test is written lower down': 1, 'a test moves to another file': 1,
-         'a test is gone': 5, 'a test takes the world': 1, 'a test is in a file that is gone': 1,
+         'a test is gone': 6, 'a test takes the world': 1, 'a test is in a file that is gone': 1,
          'a private field that no text names': 7, 'a line above everything': len(KEPT)}
 ROW = re.compile(r'^(pass|FAIL|cached)  (\S+) "(.*)"$', re.M)
 
@@ -194,7 +194,7 @@ def lane(kova, only, has_c):
                 if at.parent.name == 'testdata':
                     at.parent.rmdir()
             faults += judge(f'{what}, taken back', first, tests(kova, root, cache, {}))
-            if 'c.h' in edit:  # nothing is linked after that
+            if edit.keys() & {'c.h', 'kova.toml'}:  # nothing is linked after that
                 LINKED[at_first:] = [n for n in LINKED[at_first:] if n]
             done += 1
     return faults, done
