@@ -1,0 +1,134 @@
+import std
+import std::testing
+
+// The whole `mut T!E` that a generic function lends is kept in a `let`.
+// The value is a view of the argument, or a copy where it is plain data, and the error is owned.
+
+enum Fault implements std::Error {
+    Closed,
+    Refused {
+        reason: String,
+    },
+}
+
+struct Wide {
+    cells: [6]u64,
+    name: String,
+}
+
+enum Shape {
+    Row {
+        cells: [6]u64,
+    },
+    Empty,
+}
+
+fn may<T>(x: mut T, n: u32) mut T!Fault in x {
+    if n == 1 {
+        return Fault.Refused{ reason: "refused with a reason of its own, ${n}" }
+    }
+    if n == 2 {
+        return Fault.Closed
+    }
+    return x
+}
+
+fn total(xs: []u64) u64 {
+    var n: u64 = 0
+    for x in xs {
+        n += x
+    }
+    return n
+}
+
+fn (s: Shape).sum() u64 {
+    match s {
+        Shape.Row => return total(s.cells)
+        Shape.Empty => return 0
+    }
+}
+
+// Writes over the stack below the caller, where a view of a dead place would point.
+fn overwrite(depth: u64) u64 {
+    let xs = [64]u64.filled(depth + 1)
+    if depth == 0 {
+        return total(xs)
+    }
+    return total(xs) + overwrite(depth - 1)
+}
+
+fn wide(n: u64) Wide {
+    return Wide{ cells: [6]u64.filled(n), name: "a name longer than a word: ${n}" }
+}
+
+test "text, twice" {
+    var s: String = "abc".clone()
+    let typed: String!Fault = may(mut s, 0)
+    if typed.error != null {
+        return
+    }
+    testing::expect(typed == "abc")
+    let e: String!Fault = may(mut s, 0)
+    testing::expect(overwrite(20) != 0)
+    if e.error != null {
+        return
+    }
+    testing::expect(e == "abc" && e.len() == 3)
+}
+
+test "a struct and an enum that hold an array" {
+    var w: Wide = wide(7)
+    let e: Wide!Fault = may(mut w, 0)
+    testing::expect(overwrite(20) != 0)
+    if e.error != null {
+        return
+    }
+    testing::expect(total(e.cells) == 42 && e.name == "a name longer than a word: 7")
+    var s = Shape.Row{ cells: [6]u64.filled(5) }
+    let f: Shape!Fault = may(mut s, 0)
+    testing::expect(overwrite(20) != 0)
+    if f.error != null {
+        return
+    }
+    testing::expect(f.sum() == 30)
+}
+
+test "plain data is a copy" {
+    var xs = [6]u64.filled(3)
+    let e: [6]u64!Fault = may(mut xs, 0)
+    if e.error != null {
+        return
+    }
+    xs = [6]u64.filled(9)
+    testing::expect(overwrite(20) != 0)
+    testing::expect(total(e) == 18 && total(xs) == 54)
+}
+
+test "an error that owns its text" {
+    var w: Wide = wide(1)
+    let e: Wide!Fault = may(mut w, 1)
+    // An error borrows nothing, and the view ends with its last use.
+    testing::expect(e.error != null)
+    let f: Wide!Fault = may(mut w, 1)
+    testing::expect(overwrite(20) != 0)
+    if f.error == null {
+        return
+    }
+    match f.error {
+        Fault.Refused => testing::expect(f.error.reason == "refused with a reason of its own, 1")
+        Fault.Closed => testing::expect(false)
+    }
+}
+
+test "again on each pass of a loop, with a change after it" {
+    var w: Wide = wide(0)
+    var kept: u64 = 0
+    for i in 0..<4 {
+        let e: Wide!Fault = may(mut w, u32(i))
+        if e.error == null {
+            kept += total(e.cells) + 1
+        }
+        w = wide(u64(i) + 1)
+    }
+    testing::expect(kept == 20 && total(w.cells) == 24)
+}

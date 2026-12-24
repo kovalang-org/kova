@@ -1,0 +1,148 @@
+import std
+import std::testing
+
+// A function value is plain data: a task takes one from wherever it is stored, and gives one back.
+
+enum Fault implements std::Error {
+    Missing,
+}
+
+struct Stage {
+    steps: [2][2]fn(u32) u32,
+    last: ?fn(u32) u32,
+}
+
+fn double(n: u32) u32 {
+    return n * 2
+}
+
+fn triple(n: u32) u32 {
+    return n * 3
+}
+
+fn apply(f: fn(u32) u32, n: u32) u32 {
+    return f(n)
+}
+
+fn found(n: u32) ?fn(u32) u32 {
+    if n == 0 {
+        return null
+    }
+    return double
+}
+
+fn chosen(n: u32) (fn(u32) u32)!Fault {
+    if n == 0 {
+        return Fault.Missing
+    }
+    return triple
+}
+
+fn picked(n: u32) fn(u32) u32 {
+    if n == 0 {
+        return double
+    }
+    return triple
+}
+
+fn first(steps: []fn(u32) u32, io: std::Io) u32 {
+    let r: u32
+    taskgroup (io) {
+        r = spawn apply(steps[0], 5)
+    }
+    return r
+}
+
+fn given(f: ?fn(u32) u32, io: std::Io) u32 {
+    if f == null {
+        return 0
+    }
+    let r: u32
+    taskgroup (io) {
+        r = spawn apply(f, 5)
+    }
+    return r
+}
+
+fn either(f: ?fn(u32) u32, io: std::Io) u32 {
+    let r: u32
+    taskgroup (io) {
+        r = spawn apply(f ?? triple, 5)
+    }
+    return r
+}
+
+test "from an array, a slice and a list" (io: std::Io) {
+    let steps: [2]fn(u32) u32 = [double, triple]
+    var kept = List<fn(u32) u32>.from(steps)
+    let a: u32
+    let b: u32
+    taskgroup (io) {
+        a = spawn apply(steps[1], 5)
+        b = spawn apply(kept[0], 5)
+        // The task has its own copy of the function.
+        kept->clear()
+        kept->push(triple)
+    }
+    testing::expect(a == 15 && b == 10 && first(steps, io) == 10)
+    testing::expect(apply(kept[0], 1) == 3)
+}
+
+test "from each item of an array in a loop" (io: std::Io) {
+    let steps: [3]fn(u32) u32 = [double, triple, double]
+    var named = List<u32>.new()
+    var indexed = List<u32>.new()
+    taskgroup (io) {
+        for i, step in steps {
+            named->push(spawn apply(step, 5))
+            indexed->push(spawn apply(steps[i], 5))
+        }
+    }
+    testing::expect(named == [10, 15, 10] && indexed == named)
+}
+
+test "from an optional or a result" (io: std::Io) {
+    testing::expect(given(double, io) == 10 && given(null, io) == 0)
+    testing::expect(either(double, io) == 10 && either(null, io) == 15)
+    var f: ?fn(u32) u32 = found(1)
+    let g = chosen(1)
+    if f == null || g.error != null {
+        return
+    }
+    let a: u32
+    let b: u32
+    taskgroup (io) {
+        a = spawn apply(f, 5)
+        b = spawn apply(g, 5)
+        f = null
+    }
+    testing::expect(a == 10 && b == 15 && f == null)
+}
+
+test "from a field" (io: std::Io) {
+    let stage = Stage{ steps: [[double, double], [double, triple]], last: double }
+    if stage.last == null {
+        return
+    }
+    let a: u32
+    let b: u32
+    taskgroup (io) {
+        a = spawn apply(stage.steps[1][1], 5)
+        b = spawn apply(stage.last, 5)
+    }
+    testing::expect(a == 15 && b == 10)
+}
+
+test "from a call, and as a task's result" (io: std::Io) {
+    let a: u32
+    let f: fn(u32) u32
+    var fs = List<fn(u32) u32>.new()
+    taskgroup (io) {
+        a = spawn apply(picked(1), 5)
+        f = spawn picked(0)
+        fs->push(spawn picked(1))
+        fs->push(spawn picked(0))
+    }
+    testing::expect(a == 15 && f(5) == 10)
+    testing::expect(apply(fs[0], 5) == 15 && apply(fs[1], 5) == 10)
+}

@@ -352,32 +352,30 @@ fn (s: Walk).runtime_operand(id: checked::ExprId) bool {
     }
 }
 
-// The first comparison in a short-circuit expression is always evaluated.
-// Its operands can establish a runtime result even when the RHS cannot.
-fn (s: Walk).runtime_test(id: checked::ExprId) bool {
+// What a comparison of integers known here says, as `i32(6) > i32(7)`. Floats
+// are left to the run: a literal here isn't rounded to `f32` yet.
+fn (s: Walk).known_test(id: checked::ExprId) ?bool {
     let k: checked::ExprKind = s.out.expr(id).kind
     match k {
+        checked::ExprKind.Bool => return k.value
         checked::ExprKind.Binary => {
-            if k.op == ast::BinOp.And || k.op == ast::BinOp.Or {
-                return s.runtime_comparison(k.lhs)
+            let x: ?Exact = s.integer_operand(k.lhs)
+            let y: ?Exact = s.integer_operand(k.rhs)
+            if x == null || y == null {
+                return null
+            }
+            match k.op {
+                ast::BinOp.Eq => return x == y
+                ast::BinOp.Ne => return x != y
+                ast::BinOp.Lt => return x < y
+                ast::BinOp.Le => return x <= y
+                ast::BinOp.Gt => return x > y
+                ast::BinOp.Ge => return x >= y
+                _ => return null
             }
         }
-        _ => {}
+        _ => return null
     }
-    return s.runtime_comparison(id)
-}
-
-fn (s: Walk).runtime_comparison(id: checked::ExprId) bool {
-    let k: checked::ExprKind = s.out.expr(id).kind
-    match k {
-        checked::ExprKind.Binary => {
-            if k.op.is_comparison() {
-                return s.runtime_operand(k.lhs) || s.runtime_operand(k.rhs)
-            }
-        }
-        _ => {}
-    }
-    return s.runtime_operand(id)
 }
 
 fn (s: mut Walk)->integer_conversion(
@@ -418,34 +416,11 @@ fn (s: mut Walk)->integer_conversion(
         if s.folds_later && s.float_number(operand) == null {
             return t
         }
-        match row.kind {
-            checked::ExprKind.Bool => return s->integer_result(t, Exact.of_u64(u64(row.kind.value)))
-            // A compound float or predicate can still fold to a zero divisor.
-            // A short-circuited RHS is not evidence of a runtime result.
-            checked::ExprKind.Binary => {
-                if (
-                    (row.type.is_float() && s.float_operand(operand, false))
-                    || s.runtime_test(row.kind.lhs)
-                    || (row.kind.op.is_comparison() && s.runtime_operand(row.kind.rhs))
-                ) {
-                    return t
-                }
-                return s->stop(331)
-            }
-            checked::ExprKind.Not => {
-                if s.runtime_test(row.kind.operand) {
-                    return t
-                }
-                return s->stop(331)
-            }
-            checked::ExprKind.Neg, checked::ExprKind.Convert => {
-                if row.type.is_float() && s.float_operand(operand, false) {
-                    return t
-                }
-                return s->stop(331)
-            }
-            _ => return t
+        let known: ?bool = s.known_test(operand)
+        if known == null {
+            return t
         }
+        return s->integer_result(t, Exact.of_u64(u64(known)))
     }
     let n: ?Exact = s.integer_operand(operand)
     if n == null {
