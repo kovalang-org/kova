@@ -10,6 +10,32 @@ How fast do real programs compile, and how fast do they run? `run.py` measures t
 
 Each result has two axes, **build speed** and **run speed**. C is 1.00 on both: a point at (4, 0.5) builds in a quarter of the CPU time and takes twice as long to run. There is no combined ranking.
 
+## Results
+
+Kova 0.2.0 on 24 December 2026: an AMD Ryzen 5 8600G with Fedora 43, the median of three repeats. C is 1×, higher is faster. ≤ marks a program that was stopped at the CPU limit in at least one test: its real run speed is that or lower.
+
+| Program | Language | Implementation | Build CPU | Build speed | Run CPU | Run speed |
+| --- | --- | --- | --- | --- | --- | --- |
+| Markdown to HTML | Kova | kmark | 0.104 s | 18.9× | 0.333 s | 1.97× |
+| Markdown to HTML | C | md4c | 1.96 s | 1× | 0.657 s | 1× |
+| Markdown to HTML | Go | goldmark | 1.19 s | 1.65× | 1.5 s | 0.439× |
+| Markdown to HTML | Rust | pulldown-cmark+simd | 5.46 s | 0.36× | 0.717 s | 0.916× |
+| Markdown to HTML | Blood | bmd | 10.6 s | 0.185× | 0.427 s | 1.54× |
+| Markdown to HTML | Zig | md4x | 8.59 s | 0.229× | 0.828 s | 0.793× |
+| JSON filtering | Kova | kjq | 0.308 s | 39.5× | 0.0503 s | 7.25× |
+| JSON filtering | Go | gojq | 3.33 s | 3.66× | 0.368 s | ≤ 0.992× |
+| JSON filtering | C | jq | 12.2 s | 1× | 0.365 s | 1× |
+| JSON filtering | Blood | bjq | 34.4 s | 0.354× | 0.176 s | ≤ 2.07× |
+| JSON filtering | Rust | jaq | 53 s | 0.23× | 0.172 s | 2.12× |
+| Terminal core | Kova | kvt | 0.0755 s | 35.4× | 0.0805 s | 2.98× |
+| Terminal core | C | foot | 2.68 s | 1× | 0.24 s | 1× |
+| Terminal core | Blood | blood-vt | 9.54 s | 0.281× | 0.104 s | 2.32× |
+| Terminal core | Go | cvt | 3.35 s | 0.798× | 0.991 s | 0.242× |
+| Terminal core | Rust | alacritty_terminal | 23 s | 0.117× | 0.284 s | 0.847× |
+| Terminal core | Zig | libghostty-vt | 53.5 s | 0.05× | 0.134 s | 1.8× |
+
+[bench/results/build-vs-run/](../results/build-vs-run/) holds the whole run: the figures, the machine and commands, and every check and sample.
+
 ## Run
 
 From the root of a clone, on x86-64 Linux:
@@ -86,6 +112,6 @@ We compare visible text at eight cuts in the first unit and at the end of the fu
 
 [measure.py](measure.py) uses Linux `wait4`: user plus system CPU seconds, including child processes waited for, not elapsed time. A fresh process ([build_job.py](../build_job.py), as in the other build benchmarks) launches each measured build so the input generator’s memory peak cannot leak into the measurement. Build memory is the largest process's peak resident set, in decimal MB, not the sum of concurrent peaks. Builds have the first four CPUs the harness may use (`taskset` chooses others); what they print goes to a file. make and CMake run one job at a time, which costs C nothing: we count CPU time, not waiting. Runs use one CPU, output discarded. Programs take turns on each input. Normal runs take three repeats and use the median for each measurement. `--rough` takes one and labels it.
 
-The CPU limit for each test is 120 seconds. The jq and terminal checks allow twice as much to distinguish a slow answer from a wrong one. A stopped test counts as 120 seconds; the chart marks a limited run. A wrong answer, error or crash costs the larger of its own time and the slowest right answer on that input. This applies to C too. Nobody gets a speedup by skipping work. Without a correct answer there is no figure.
+The CPU limit for each test is 120 seconds. The jq and terminal checks allow twice as much to distinguish a slow answer from a wrong one. A stopped test counts as 120 seconds, and `run_limited` in `release.json` marks that program. A wrong answer, error or crash costs the larger of its own time and the slowest right answer on that input. This applies to C too. Nobody gets a speedup by skipping work. Without a correct answer there is no figure.
 
 Each test has equal weight. `run_s` is the geometric mean of the test times after penalties (for Markdown, just the 25-conversion time). Within a language the implementation with the smallest product of build and run time supplies **both** coordinates. All alternatives stay in the raw file. Divide the selected C implementation's build time by each build time, and its run time by each run time. This gives `build_x` and `run_x`; rounding to four digits comes last.
