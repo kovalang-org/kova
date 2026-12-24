@@ -82,6 +82,133 @@ test "every symbol of any whole codes" {
     }
 }
 
+// Adds to `lengths` as many of each length in bits as `counts` says.
+fn add_lengths(lengths: mut List<u8>, counts: [][2]u8) {
+    for count in counts {
+        for _ in 0..<count[1] {
+            lengths->push(count[0])
+        }
+    }
+}
+
+// Whether a block with these codes, which holds `matches` matches, is decoded. They are of the four
+// lengths with 5 extra bits and the two distances with 13, each after 0 to 5 of the literals 6 to 129.
+fn is_decoded(literals: []u8, distances: []u8, matches: usize) bool {
+    var t = Twin.new()
+    t->stored(33_000)
+    t.bits->begin_codes(true, 286, 30)
+    for bits in literals {
+        t.bits->length(u32(bits))
+    }
+    for bits in distances {
+        t.bits->length(u32(bits))
+    }
+    let literal: List<u32> = codes_of(literals)
+    let distance: List<u32> = codes_of(distances)
+    var random: u32 = 1
+    for i in 0..<matches {
+        for _ in 0..<(i % 6) {
+            random = random *% 1_103_515_245 +% 12_345
+            let byte: usize = 6 + usize(random >> 8) % 124
+            t.bits->code(literal[byte], u32(literals[byte]))
+            t.plain->push(u8(byte))
+        }
+        random = random *% 1_103_515_245 +% 12_345
+        let long: u32 = (random >> 8) % 4
+        let longer: u32 = (random >> 12) % 32
+        t.bits->code(literal[281 + usize(long)], u32(literals[281 + usize(long)]))
+        t.bits->put(longer, 5)
+        random = random *% 1_103_515_245 +% 12_345
+        let far: u32 = (random >> 8) % 2
+        let farther: u32 = (random >> 12) % 8192
+        t.bits->code(distance[28 + usize(far)], u32(distances[28 + usize(far)]))
+        t.bits->put(farther, 13)
+        let back: usize = usize(16_385 + 8192 * far + farther)
+        for _ in 0..<(131 + 32 * long + longer) {
+            let byte: u8 = t.plain[t.plain.len() - back]
+            t.plain->push(byte)
+        }
+    }
+    t.bits->code(literal[256], u32(literals[256]))
+    let got: List<u8>!std::DecompressError = gzip::decompress(
+        framed(t.bits.bytes, t.plain),
+        t.plain.len(),
+    )
+    return got.error == null && got == t.plain
+}
+
+test "literals and matches of the most bits a decoder may meet at once" {
+    // Literals of 12 bits, as many as an index has, then lengths of 12 and 15, and distances of 8 and
+    // 15 bits, besides their extra ones.
+    var literals = List<u8>.new()
+    add_lengths(
+        mut literals,
+        [[1, 1], [2, 1], [3, 1], [4, 1], [6, 2], [12, 124], [0, 120], [15, 6]],
+    )
+    add_lengths(mut literals, [[12, 1], [0, 24], [12, 2], [15, 2], [0, 1]])
+    var distances = List<u8>.new()
+    add_lengths(mut distances, [[1, 1], [2, 1], [3, 1], [4, 1], [5, 1], [6, 1], [0, 13], [15, 1]])
+    add_lengths(
+        mut distances,
+        [[9, 1], [10, 1], [11, 1], [12, 1], [13, 1], [14, 1], [8, 3], [15, 1]],
+    )
+    // Little input and much, which a decoder may have different tables for.
+    testing::expect(is_decoded(literals, distances, 300))
+    testing::expect(is_decoded(literals, distances, 2000))
+}
+
+test "the codes that need the largest tables" {
+    // Found by a search of all whole codes, for a first index of 11, 12 and, for distances, 8 bits.
+    var distances = List<u8>.new()
+    add_lengths(mut distances, [[1, 1], [2, 1], [3, 1], [4, 1], [5, 1], [6, 1], [9, 1], [10, 9]])
+    add_lengths(mut distances, [[11, 9], [12, 1], [13, 1], [14, 1], [15, 2]])
+    var literals = List<u8>.new()
+    add_lengths(mut literals, [[1, 1], [2, 1], [3, 1], [4, 1], [5, 1], [12, 1]])
+    add_lengths(mut literals, [[13, 229], [14, 49], [15, 2]])
+    testing::expect(is_decoded(literals, distances, 300))
+    literals->clear()
+    add_lengths(mut literals, [[1, 1], [2, 1], [3, 1], [4, 1], [5, 1], [6, 1], [13, 1]])
+    add_lengths(mut literals, [[14, 229], [15, 50]])
+    testing::expect(is_decoded(literals, distances, 2000))
+}
+
+test "a literal just before the block's end" {
+    // Three bits for both, and input enough behind them that a decoder may read them as one.
+    let behind = List<u8>.filled(5000, 'x')
+    var stored = List<u8>.from([1, 0x88, 0x13, 0x77, 0xEC])
+    stored->append(behind.clone())
+    for literals in 1..<9 {
+        var b = Bits.new()
+        b->begin_codes(true, 258, 1)
+        b->three_codes(257)
+        b->length(1)
+        b->put(0, u32(literals))
+        b->code(2, 2)
+        var plain = List<u8>.filled(usize(literals), 'a')
+        var gz: List<u8> = framed(b.bytes, plain)
+        gz->append(framed(stored, behind))
+        plain->append(behind.clone())
+        testing::expect(try gzip::decompress(gz, plain.len()) == plain)
+    }
+}
+
+test "a distance by the bit that is no code" {
+    // 'a', a length of 3 and a 1, where the only distance's code is 0, or where there is none.
+    for bits in 0..<2 {
+        var b = Bits.new()
+        b->begin_codes(true, 258, 1)
+        b->three_codes(257)
+        b->length(u32(bits))
+        b->code(0, 1)
+        b->code(3, 2)
+        b->code(1, 1)
+        b->code(2, 2)
+        // The checksum isn't what refuses it: it is right for the 1 taken as that code too.
+        let gz: List<u8> = framed(b.bytes, "aaaa")
+        testing::expect(gzip::decompress(gz, 1000).error == std::DecompressError.Corrupt)
+    }
+}
+
 test "a code is whole, or one of a single bit" {
     // The lengths of the distances' code, and whether a block may have it.
     for i, lengths in [

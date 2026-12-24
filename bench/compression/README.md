@@ -108,7 +108,7 @@ Tried on an Apple M4 Pro with macOS 27: every codec builds, and decodes and enco
 
 ## Results
 
-An AMD Ryzen 5 8600G (Zen 4), Fedora 43, GCC 15.3.1, Rust 1.98, on 25 December 2026, with other work on the machine: the load average was 1.1 to 17.5 on 12 threads. Kova's rows are of the compiler and `std` this was committed with. [RESULTS.md](RESULTS.md) has the output of `bench.py table --mode 'fresh|stream|lines'`. Of 125 decoding rows of the C and Rust codecs measured a second time, half came within 0.3% of the first count of cycles and nine in ten within 2.1%. Only `noise`, whole, moved much, by up to 39%: it is a copy of 16 MiB, as fast as the memory that other programs are using too. The gzip rows of the C and Rust codecs and all of libzstd's are from drivers built before those could decode raw deflate, with the same libraries; 11 of them measured again with the present drivers came within 1.5%, and `noise` within 5%.
+An AMD Ryzen 5 8600G (Zen 4), Fedora 43, GCC 15.3.1, Rust 1.98, on 25 December 2026, with other work on the machine: the load average was 1.3 to 17.5 on 12 threads. Kova's rows are of the compiler and `std` this was committed with, under a load of 1.3 to 9.0. [RESULTS.md](RESULTS.md) has the output of `bench.py table --mode 'fresh|stream|lines'`. Of 125 decoding rows of the C and Rust codecs measured a second time, half came within 0.3% of the first count of cycles and nine in ten within 2.1%. Only `noise`, whole, moved much, by up to 39%: it is a copy of 16 MiB, as fast as the memory that other programs are using too. The gzip rows of the C and Rust codecs and all of libzstd's are from drivers built before those could decode raw deflate, with the same libraries; 11 of them measured again with the present drivers came within 1.5%, and `noise` within 5%.
 
 In these tables the first of each pair is at the baseline CPU and the second as shipped, in cycles per byte; Kova and zlib have one build. The fewest of each are bold.
 
@@ -116,54 +116,54 @@ In these tables the first of each pair is at the baseline CPU and the second as 
 
 | Kind | Kova | libdeflate | ISA-L | zlib-ng | zlib-rs | zlib |
 |---|---|---|---|---|---|---|
-| silesia | 5.58 | **3.93**, **3.71** | 8.02, 4.24 | 5.37, 4.88 | 5.68, 4.72 | 8.26 |
-| logs | 2.13 | **1.57**, **1.45** | 2.97, 1.72 | 2.22, 1.91 | 2.47, 1.84 | 3.38 |
-| incompressible | 1.61 | 1.30, 1.40 | 1.52, 1.19 | 1.20, 1.16 | **1.15**, **1.13** | 1.28 |
-| bodies 1k | 15.8 | **9.28**, **9.12** | 13.9, 11.5 | 14.1, 13.5 | 16.5, 16.7 | 16.3 |
-| bodies 10k | 5.43 | **3.29**, **3.33** | 7.12, 4.19 | 4.83, 4.42 | 5.61, 4.69 | 7.14 |
-| bodies 100k | 3.38 | **2.11**, **1.99** | 4.52, 2.52 | 3.22, 2.81 | 3.71, 2.80 | 5.12 |
+| silesia | 4.60 | **3.93**, **3.71** | 8.02, 4.24 | 5.37, 4.88 | 5.68, 4.72 | 8.26 |
+| logs | 1.81 | **1.57**, **1.45** | 2.97, 1.72 | 2.22, 1.91 | 2.47, 1.84 | 3.38 |
+| incompressible | 1.43 | 1.30, 1.40 | 1.52, 1.19 | 1.20, 1.16 | **1.15**, **1.13** | 1.28 |
+| bodies 1k | 12.1 | **9.28**, **9.12** | 13.9, 11.5 | 14.1, 13.5 | 16.5, 16.7 | 16.3 |
+| bodies 10k | 4.69 | **3.29**, **3.33** | 7.12, 4.19 | 4.83, 4.42 | 5.61, 4.69 | 7.14 |
+| bodies 100k | 2.79 | **2.11**, **1.99** | 4.52, 2.52 | 3.22, 2.81 | 3.71, 2.80 | 5.12 |
 
 **Decoding raw deflate as a stream:**
 
 | Kind | Kova | ISA-L | zlib-ng | zlib-rs | zlib |
 |---|---|---|---|---|---|
-| silesia | **5.70** | 7.99, **4.30** | 5.89, 5.36 | 6.30, 5.25 | 8.85 |
-| logs | **2.08** | 2.73, **1.61** | 2.19, 1.85 | 2.44, 1.79 | 3.41 |
-| incompressible | 1.45 | 1.56, 1.33 | **0.98**, **0.99** | 0.99, 1.00 | 1.05 |
-| bodies 1k | 19.0 | 15.4, **11.8** | **14.2**, 13.7 | 16.6, 15.9 | 16.9 |
-| bodies 10k | 6.35 | 7.15, **4.27** | **4.95**, 4.54 | 5.69, 4.76 | 7.29 |
-| bodies 100k | 3.69 | 4.68, **2.71** | **3.40**, 2.98 | 3.86, 2.92 | 5.37 |
+| silesia | **4.88** | 7.99, **4.30** | 5.89, 5.36 | 6.30, 5.25 | 8.85 |
+| logs | **1.79** | 2.73, **1.61** | 2.19, 1.85 | 2.44, 1.79 | 3.41 |
+| incompressible | 1.33 | 1.56, 1.33 | **0.98**, **0.99** | 0.99, 1.00 | 1.05 |
+| bodies 1k | 15.9 | 15.4, **11.8** | **14.2**, 13.7 | 16.6, 15.9 | 16.9 |
+| bodies 10k | 5.65 | 7.15, **4.27** | **4.95**, 4.54 | 5.69, 4.76 | 7.29 |
+| bodies 100k | **3.14** | 4.68, **2.71** | 3.40, 2.98 | 3.86, 2.92 | 5.37 |
 
-- **libdeflate is the codec to beat at whole data**, at the baseline CPU and as shipped. Kova takes 1.35 to 1.7 times its baseline build's cycles: 1.42 on Silesia, 1.35 on logs, and 1.60 to 1.70 on bodies, the smallest the farthest behind. zlib-ng's baseline build is ahead of Kova too, but for logs, by 4% on Silesia and 5 to 12% on bodies.
-- **As a stream at the baseline CPU, Kova is the fastest on Silesia and logs**, 3% and 5% ahead of zlib-ng; on bodies zlib-ng leads it, by 1.34 at 1 KiB, 1.28 at 10 KiB and 1.09 at 100 KiB. As shipped ISA-L is the fastest on all of those, with Kova at 1.33 on Silesia, 1.29 on logs and 1.36 to 1.60 on bodies.
-- Incompressible data is copied, more than decoded, and the codecs that copy it best are close together. Kova takes 1.4 to 1.5 times their cycles.
+- **libdeflate is the codec to beat at whole data**, at the baseline CPU and as shipped. Kova takes 1.15 to 1.43 times its baseline build's cycles: 1.17 on Silesia, 1.15 on logs, and 1.30, 1.43 and 1.32 on bodies of 1, 10 and 100 KiB. It comes second there but for incompressible data: it takes 14% fewer than zlib-ng's baseline build on Silesia, 18% on logs and 3 to 14% on bodies.
+- **As a stream at the baseline CPU, Kova is the fastest on Silesia, logs and bodies of 100 KiB**, with 17%, 18% and 8% fewer cycles than zlib-ng; on smaller bodies zlib-ng is, and Kova takes 1.12 times its cycles at 1 KiB and 1.14 at 10 KiB. As shipped ISA-L is the fastest on all of those, with Kova at 1.13 on Silesia, 1.11 on logs and 1.16 to 1.34 on bodies.
+- Incompressible data is copied, more than decoded, and the codecs that copy it best are close together. Kova takes 1.25 times the fewest cycles whole and 1.35 times as a stream, where it copies stored blocks once more than it has to.
 - Newer instructions do little for libdeflate's decoder itself, 6% on Silesia. Nearly all they save it on gzip is the checksum's.
-- An empty input shows the cost of a call. Three of the four streams hold it as a block of fixed codes, whose tables Kova builds in full: 9,900 cycles, against libdeflate's 4,800, ISA-L's 1,500 and zlib's and zlib-ng's 210 to 230, which have them ready. The fourth holds a stored block: 1,700 for Kova, 730 for libdeflate, 150 for ISA-L. As a stream Kova takes 3,200 to 3,500 more.
+- An empty input shows the cost of a call. Three of the four streams hold it as a block of fixed codes, whose tables Kova builds in full: 6,700 cycles, against libdeflate's 4,800, ISA-L's 1,500 and zlib's and zlib-ng's 210 to 230, which have them ready. The fourth holds a stored block: 350 for Kova, 730 for libdeflate, 150 for ISA-L. As a stream Kova takes 3,000 to 3,600 more.
 
 **Decoding gzip**, whole data. Here Kova has a fast CRC-32 at the baseline CPU, and libdeflate, ISA-L and zlib-rs don't, so **the first of each pair flatters Kova and says nothing of its decoder** ([why](#crc-32)). Compare it with the second:
 
 | Kind | Kova | libdeflate | ISA-L | zlib-ng | zlib-rs | zlib |
 |---|---|---|---|---|---|---|
-| silesia | **5.79** | 5.86, **3.80** | 16.5, 4.34 | 5.80, 4.97 | 6.68, 4.96 | 9.03 |
-| logs | **2.30** | 3.40, **1.54** | 11.2, 1.83 | 2.70, 2.00 | 3.47, 2.09 | 4.13 |
-| incompressible | **2.21** | 3.91, **1.35** | 12.2, 1.47 | 2.21, 1.40 | 2.98, 1.80 | 2.81 |
-| bodies 1k | 15.2 | **11.1**, **9.25** | 21.9, 11.7 | 15.0, 13.7 | 18.1, 16.5 | 17.4 |
-| bodies 10k | 5.35 | **5.08**, **3.41** | 15.1, 4.24 | 5.37, 4.48 | 6.56, 4.89 | 7.86 |
-| bodies 100k | **3.52** | 3.88, **2.06** | 12.6, 2.56 | 3.70, 2.85 | 4.62, 3.00 | 5.80 |
+| silesia | **4.83** | 5.86, **3.80** | 16.5, 4.34 | 5.80, 4.97 | 6.68, 4.96 | 9.03 |
+| logs | **1.96** | 3.40, **1.54** | 11.2, 1.83 | 2.70, 2.00 | 3.47, 2.09 | 4.13 |
+| incompressible | **1.98** | 3.91, **1.35** | 12.2, 1.47 | 2.21, 1.40 | 2.98, 1.80 | 2.81 |
+| bodies 1k | 12.5 | **11.1**, **9.25** | 21.9, 11.7 | 15.0, 13.7 | 18.1, 16.5 | 17.4 |
+| bodies 10k | **4.68** | 5.08, **3.41** | 15.1, 4.24 | 5.37, 4.48 | 6.56, 4.89 | 7.86 |
+| bodies 100k | **2.94** | 3.88, **2.06** | 12.6, 2.56 | 3.70, 2.85 | 4.62, 3.00 | 5.80 |
 
 **Decoding gzip as a stream**, the same way:
 
 | Kind | Kova | ISA-L | zlib-ng | zlib-rs | zlib |
 |---|---|---|---|---|---|
-| silesia | **5.97** | 16.4, **4.37** | 6.41, 5.36 | 7.31, 5.66 | 9.64 |
-| logs | **2.36** | 10.9, **1.68** | 2.71, 1.87 | 3.46, 2.15 | 4.17 |
-| incompressible | **2.12** | 12.2, 1.51 | 2.18, **1.07** | 2.94, 2.11 | 2.72 |
-| bodies 1k | 19.2 | 23.4, **12.0** | **15.1**, 13.7 | 17.8, 16.1 | 17.8 |
-| bodies 10k | 6.63 | 15.3, **4.34** | **5.44**, 4.53 | 6.61, 4.93 | 7.96 |
-| bodies 100k | 3.96 | 12.7, **2.78** | **3.89**, 2.98 | 4.81, 3.22 | 6.08 |
+| silesia | **5.17** | 16.4, **4.37** | 6.41, 5.36 | 7.31, 5.66 | 9.64 |
+| logs | **2.06** | 10.9, **1.68** | 2.71, 1.87 | 3.46, 2.15 | 4.17 |
+| incompressible | **1.93** | 12.2, 1.51 | 2.18, **1.07** | 2.94, 2.11 | 2.72 |
+| bodies 1k | 16.6 | 23.4, **12.0** | **15.1**, 13.7 | 17.8, 16.1 | 17.8 |
+| bodies 10k | 5.97 | 15.3, **4.34** | **5.44**, 4.53 | 6.61, 4.93 | 7.96 |
+| bodies 100k | **3.41** | 12.7, **2.78** | 3.89, 2.98 | 4.81, 3.22 | 6.08 |
 
-- **As shipped, libdeflate is the fastest at whole data**, and Kova takes 1.53 times its cycles on Silesia, 1.50 on logs and 1.57 to 1.71 on bodies. ISA-L comes second, by 14 to 26%. On incompressible data those two and zlib-ng are too close to call.
-- **As shipped, ISA-L is the fastest at streams**, but for incompressible data, where zlib-ng is. Kova takes 1.37 times its cycles on Silesia, 1.41 on logs and 1.43 to 1.60 on bodies.
+- **As shipped, libdeflate is the fastest at whole data**, and Kova takes 1.27 times its cycles on Silesia and logs and 1.36 to 1.43 on bodies. ISA-L comes second, by 14 to 26%. On incompressible data those two and zlib-ng are too close to call.
+- **As shipped, ISA-L is the fastest at streams**, but for incompressible data, where zlib-ng is. Kova takes 1.18 times its cycles on Silesia, 1.23 on logs and 1.23 to 1.39 on bodies.
 - zlib-ng has a fast CRC-32 for processors without a carry-less multiply, so its baseline build loses less than the others to it.
 
 **Encoding gzip.** At the baseline CPU zlib-ng at level 1 is the fastest on Silesia, logs and bodies from 10 KiB (13.5 cycles per byte on Silesia), but leaves 44.4% of the size there; libdeflate at level 1 comes next, with 16.9 and 34.7%. As shipped ISA-L has the fast end to itself: 6.6 to 12.7 cycles per byte and 41.2% to 35.4% for its four levels. Above that libdeflate has the best sizes for the time: on Silesia no other codec is both smaller and faster than any of its levels 1 to 12, from 34.7% to 30.5%. zlib at level 6 takes 3.7 times the cycles of libdeflate at 6 and leaves 32.2%, against 31.9%. On logs and 100 KiB bodies, zlib-ng at levels 3 and 4 is on the curve too.
