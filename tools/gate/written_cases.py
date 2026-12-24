@@ -319,17 +319,14 @@ def summary(details, target=None):
 
 
 def system_link(case):
-    # A package reads c.h for any import of c, even in a test file. Test
-    # exports, unlike those imports, don't enter the program's C interface.
+    # A build leaves test files unread, so their imports of c and their
+    # exports don't enter the program's C interface.
     for manifest in case.rglob('kova.toml'):
         c = tomllib.loads(manifest.read_text()).get('c', {})
         if c.get('sources') or c.get('libs'):
             return True
     for source in case.rglob('*.kova'):
-        text = source.read_bytes()
-        if re.search(rb'^import c\b', text, re.M):
-            return True
-        if not source.name.endswith('.test.kova') and re.search(rb'^export fn ', text, re.M):
+        if not source.name.endswith('.test.kova') and re.search(rb'^(import c\b|export fn )', source.read_bytes(), re.M):
             return True
     return False
 

@@ -96,11 +96,14 @@ class WrittenCases(unittest.TestCase):
         self.assertIn('unexpected dynamic executable', errors()[0])
         test = src / 'main.test.kova'
         test.write_text('import c\n')
+        self.assertIn('unexpected dynamic executable', errors()[0])
+        module = src / 'link.kova'
+        module.write_text('import c\n')
         self.assertEqual(errors(), [])
         action['link'] = 'musl'
         row['written_static']['actions'].update(musl=1, glibc_linked=0)
         self.assertIn('unexpected static executable', errors()[0])
-        test.unlink()
+        module.unlink()
         self.assertEqual(errors(), [])
         manifest.write_text('[c]\nsources = ["constructor.c"]\n')
         self.assertIn('unexpected static executable', errors()[0])
