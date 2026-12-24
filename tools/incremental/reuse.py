@@ -79,7 +79,7 @@ ROOT = Path(__file__).resolve().parents[2]
 # ── What the lanes know of the compiler's reuse ──────────────────────────────────────────────
 # The commands that reuse. While there are none, `fast` and `build-pairs` run no lane, only the comparer's own test
 # (tools/test_reuse_lanes.py). Naming one here turns its lanes on.
-USED_BY = ('check', 'test')
+USED_BY = ('check', 'build', 'test')
 CLEAN = {'check': (), 'build': ('--no-cache',), 'run': ('--no-cache',), 'test': ('--no-cache',)}  # the flags of a clean one
 FILLED_BY = {'run': 'build'}  # whose store a command reuses, if not its own
 # What a later command may rest on, by the variable that names its directory, and those that the lanes run by default.
@@ -182,7 +182,7 @@ class Program:
     env: dict = field(default_factory=dict)
     run_tests: bool = False  # else a test's image is compared, and nothing runs
     must_build: bool = False
-    waits: bool = False  # the program doesn't end by itself, so no lane runs it
+    waits: bool = False  # the program doesn't end by itself, or prints nothing, so no lane runs it
     least: float | None = None  # the share of bodies kept and definitions linked that each edit must pass, if any
     least_built: bool = True  # whether `least` holds for more than a check
     quiet: bool = False  # before any edit it must say nothing, as a body that does is checked again for that alone
@@ -596,12 +596,14 @@ class Lanes:
     def mode(self, name, programs, least, part=False):
         """Every program under every command. `least`: the share that all of it together must reuse; None for any. `part`:
         only some of the mode's edits, which may rightly reuse nothing."""
+        programs = list(programs)
+        commands = [command for command in self.commands if command != 'run' or not programs or not all(program.waits for program in programs)]
         with ThreadPoolExecutor(self.jobs) as pool:
-            work = [(command, pool.submit(self.compare, program, command)) for program in programs for command in self.commands
+            work = [(command, pool.submit(self.compare, program, command)) for program in programs for command in commands
                     if not (command == 'run' and program.waits)
                     # An edit that another command builds isn't of the tests.
                     and not (command == 'test' and any(edit.by for edit in program.edits))]
-            totals = {command: Counter() for command in self.commands}
+            totals = {command: Counter() for command in commands}
             for command, done in work:
                 totals[command].update(done.result())
         for command, n in totals.items():
@@ -1557,7 +1559,7 @@ def commits(kova, n, only, **_):
     base = n.partition('..')[0]
     chosen = git('log', '--first-parent', '--reverse', '--format=%H', n, '--', *compiler_package.PARTS).decode().split()
     env = cread.tool_env(cread.compiler_env(ROOT, host_target(), env=os.environ))
-    yield Program(base, at(base), [Edit(commit[:12], at(commit)) for commit in chosen if only in (None, base, commit[:12])],
+    yield Program(base, at(base), [Edit(commit[:12], at(commit)) for commit in chosen if only in (None, base, commit[:12])], waits=True,
                   targets={'build': 'cmd/kova', 'run': 'cmd/kova'}, env={name: value for name, value in env.items() if os.environ.get(name) != value})
 
 
