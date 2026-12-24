@@ -22,6 +22,7 @@ import std::env
 import std::fs
 import std::hex
 import std::math
+import std::path
 import std::time
 import kova_compiler::host
 import kova_compiler::image
@@ -364,6 +365,19 @@ fn claim(path: String, name: String, wait: std::Duration, io: std::Io) ?Draft {
 }
 
 fn (s: Slot).fill(draft: own Draft, named: Named, io: std::Io) ?Filler {
+    // A small file is of use only beside its whole one.
+    var most: u64 = budget_of(io)
+    match named {
+        Named.On => {
+            let whole = "${s.dir}/${s.name[..<PLACE]}-${named.digest}"
+            let st: ?fs::Stat!std::IoError = fs::stat(whole, io)
+            if st.error != null || st == null || u64(st.size) > most {
+                return null
+            }
+            most -= u64(st.size)
+        }
+        _ => {}
+    }
     // Empties what a build that died left there.
     let out: fs::FileWriter!std::IoError = fs::FileWriter.open(
         "${s.dir}/${draft.name}",
@@ -377,7 +391,7 @@ fn (s: Slot).fill(draft: own Draft, named: Named, io: std::Io) ?Filler {
         slot: s.clone(),
         named: named.clone(),
         draft: own draft,
-        writer: Writer.of(own out, s.key),
+        writer: Writer.of(own out, s.key, most),
     }
 }
 
@@ -420,9 +434,37 @@ pub fn (f: own Filler).publish(io: std::Io) bool {
             }
         }
     }
-    let budget: u64 = store::cache_share(env::get("KOVA_CACHE_MIB", io) ?? "")
-    if sweep(filler.slot.dir, time::now(io), budget, io).error != null {}
+    let now: std::Timestamp = time::now(io)
+    if sweep(filler.slot.dir, now, budget_of(io), io).error != null {}
+    if path::basename(filler.slot.dir) == "programs" {
+        if remove_unnamed("${path::dirname(filler.slot.dir)}/bodies", now, io).error != null {}
+    }
     return true
+}
+
+fn budget_of(io: std::Io) u64 {
+    return store::cache_share(env::get("KOVA_CACHE_MIB", io) ?? "")
+}
+
+// Removes a cache that only version 0.1.0 has, once that wasn't used for a week: nothing else limits it now. It
+// has a few large files, in one directory.
+fn remove_unnamed(path: String, now: std::Timestamp, io: std::Io) !std::IoError {
+    let st: ?fs::Stat = try fs::lstat(path, io)
+    if st == null || st.kind != fs::Kind.Dir {
+        return
+    }
+    let files: String = "${path}/v1"
+    for entry in (try fs::readdir(files, io)) ?? List<fs::DirEntry>.new() {
+        if entry.kind != fs::Kind.File {
+            continue
+        }
+        let file: fs::FileReader = try fs::FileReader.open("${files}/${entry.name}", io)
+        let of: fs::FileSnapshot = try file.snapshot(io)
+        if math::max(of.atime, of.mtime) > now - WEEK {
+            return
+        }
+    }
+    try fs::remove_tree(path, io)
 }
 
 // Drops it, where a build ends with no file to leave.
@@ -546,10 +588,8 @@ fn sweep(path: String, now: std::Timestamp, budget: u64, io: std::Io) !std::IoEr
         let place: String = f.name[..<PLACE].clone()
         let newer: usize = variants.get(place) ?? 0
         if f.name.ends_with(NEW) {
-            if !f.is_recent(recent, now) {
-                // Dropped at once, which removes it.
-                if claim(path, f.name.trim_suffix(NEW), 0s, io) != null {}
-            }
+            // Of a build that was killed: one that runs has the lock. Dropped at once, which removes it.
+            if claim(path, f.name.trim_suffix(NEW), 0s, io) != null {}
             continue
         }
         let whole: ?String = whole_of(f.name)
