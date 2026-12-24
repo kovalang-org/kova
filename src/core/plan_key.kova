@@ -24,6 +24,10 @@ enum KeyPlan {
     Wrapper {
         lane: Lane,
     },
+    // A small record of plain fields: compared where it is asked for.
+    Fields {
+        fields: KeyFields,
+    },
     Generated {
         index: u32,
         node: u32,
@@ -32,6 +36,18 @@ enum KeyPlan {
         formal: checked::ValueType,
     },
     Missing,
+}
+
+// The integers and bools a record holds, nested records' included, each at
+// its offset: such a record is equal where all of them are.
+struct KeyFields {
+    at: [4]KeyField,
+    len: usize = 0,
+}
+
+struct KeyField {
+    offset: u32,
+    lane: Lane,
 }
 
 struct KeyRecipe {
@@ -325,6 +341,15 @@ fn (p: mut Plan)->key_operation(
                     return KeyPlan.Wrapper{ lane: lane }
                 }
             }
+            if !hashing_key {
+                var plain = KeyFields{
+                    at: [4]KeyField.filled(KeyField{ offset: 0, lane: Lane.Bool }),
+                    ..
+                }
+                if try p.plain_fields(m, decl, 0, mut plain) && plain.len != 0 {
+                    return KeyPlan.Fields{ fields: plain }
+                }
+            }
             key_fields(m, decl.fields, mut work)
             mix = hashing_key && work.len() != children_start
         }
@@ -345,6 +370,65 @@ fn (p: mut Plan)->key_operation(
     work->push(KeyFrame.Finish{ type: type, parent: parent, tag: tag, mix: mix })
     work[children_start..]->reverse()
     return KeyPlan.Generated{ index: index, node: node }
+}
+
+// Adds the fields of `decl`, a record whose equality is derived, laid out
+// from `base` on; false for one with a field that isn't an integer, a bool
+// or such a record (a float's equality isn't its bits'), or with too many.
+fn (p: Plan).plain_fields(
+    m: checked::Module,
+    decl: checked::TypeDecl,
+    base: u64,
+    out: mut KeyFields,
+) bool!PlanFault {
+    var end: u64 = base
+    for field in m.field_run(decl.fields) {
+        if field.indirect_ || field.c_at != null {
+            return false
+        }
+        let layout: ?ValueLayout = try p.value_layout(
+            m,
+            checked::ValueType{ source: field.type, .. },
+        )
+        if layout == null {
+            return false
+        }
+        let extent: checked::Layout = layout.extent()
+        let offset: u64 = align_to(end, extent.align)
+        end = offset + extent.size
+        let lane: ?Lane = scalar_lane(field.type)
+        if lane != null {
+            if (lane != Lane.Bool && !lane.is_int()) || out.len == out.at.len() {
+                return false
+            }
+            out.at[out.len] = KeyField{ offset: u32(offset), lane: lane }
+            out.len += 1
+            continue
+        }
+        let named: ?u32 = field.type.named_index()
+        if named == null {
+            return false
+        }
+        let inner: checked::TypeDecl = try p.type_row(m, named)
+        if (
+            !inner.equality
+            || inner.eq != null
+            || inner.array != null
+            || inner.slice != null
+            || inner.list != null
+            || inner.variants != null
+            || inner.pointee != null
+            || inner.c_record != null
+            || inner.c_signature != null
+            || inner.export_fn != null
+        ) {
+            return false
+        }
+        if !try p.plain_fields(m, inner, offset, mut out) {
+            return false
+        }
+    }
+    return true
 }
 
 fn derived_key(decl: checked::TypeDecl, op: KeyOp) bool {
@@ -386,7 +470,7 @@ fn (p: Plan).key_admits(
                 return false
             }
         }
-        KeyPlan.Wrapper => {}
+        KeyPlan.Wrapper, KeyPlan.Fields => {}
         KeyPlan.Missing => return false
     }
     return try p.installs(m, checked::ValueType{ source: operand.source, .. }, operand)

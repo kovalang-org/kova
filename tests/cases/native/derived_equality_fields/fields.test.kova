@@ -1,0 +1,153 @@
+import std
+import std::testing
+
+// Seven bytes of padding after `tag`, seven after `on`.
+struct Padded implements std::Equality, std::Hash {
+    tag: u8,
+    at: u64,
+    on: bool,
+}
+
+struct Narrow implements std::Equality {
+    a: i8,
+    b: i16,
+    c: i32,
+    d: i64,
+}
+
+struct Inner implements std::Equality {
+    x: u16,
+    y: bool,
+}
+
+struct Outer implements std::Equality {
+    first: Inner,
+    z: u32,
+    last: u8,
+}
+
+// One field more than is compared in place.
+struct Five implements std::Equality {
+    a: u8,
+    b: u8,
+    c: u8,
+    d: u8,
+    e: u8,
+}
+
+// Equality of floats is not that of their bits.
+struct Point implements std::Equality {
+    x: f64,
+    tag: u32,
+}
+
+struct Loose implements std::Equality {
+    n: u32,
+}
+
+fn (a: Loose) == (b: Loose) bool {
+    return a.n / 10 == b.n / 10
+}
+
+// A field that writes its own equality keeps it.
+struct Holder implements std::Equality {
+    id: u32,
+    loose: Loose,
+}
+
+fn differ<T: std::Equality>(base: T, others: []T) {
+    testing::expect(base == base && !(base != base))
+    for i, x in others {
+        testing::expect(x != base && base != x && !(x == base))
+        for j, y in others {
+            testing::expect((x == y) == (i == j))
+        }
+    }
+}
+
+fn stored(tag: u8, at: u64, on: bool) Padded {
+    return Padded{ tag: tag, at: at, on: on }
+}
+
+test "records of integers and bools differ where any one field does" {
+    differ(
+        stored(1, 2, false),
+        [
+            stored(129, 2, false),
+            stored(1, 3, false),
+            stored(1, 2 + (1 << 63), false),
+            stored(1, 2 + (1 << 32), false),
+            stored(1, 2, true),
+        ],
+    )
+    differ(
+        Narrow{ a: -1, b: -1, c: -1, d: -1 },
+        [
+            Narrow{ a: 127, b: -1, c: -1, d: -1 },
+            Narrow{ a: -1, b: 32767, c: -1, d: -1 },
+            Narrow{ a: -1, b: -1, c: i32.MAX, d: -1 },
+            Narrow{ a: -1, b: -1, c: -1, d: i64.MAX },
+            Narrow{ a: 0, b: 0, c: 0, d: 0 },
+        ],
+    )
+    let first = Inner{ x: 1, y: true }
+    differ(
+        Outer{ first: first, z: 4, last: 5 },
+        [
+            Outer{ first: Inner{ x: 257, y: true }, z: 4, last: 5 },
+            Outer{ first: Inner{ x: 1, y: false }, z: 4, last: 5 },
+            Outer{ first: first, z: 5, last: 5 },
+            Outer{ first: first, z: 4, last: 4 },
+        ],
+    )
+    differ(
+        Five{ a: 1, b: 1, c: 1, d: 1, e: 1 },
+        [Five{ a: 1, b: 1, c: 1, d: 1, e: 0 }, Five{ a: 0, b: 1, c: 1, d: 1, e: 1 }],
+    )
+}
+
+test "bytes left in the padding do not count" {
+    // The items lie where bytes of another pattern did.
+    var bytes = List<u64>.filled(24, u64.MAX)
+    var dirty = List<Padded>.filled(8, stored(255, u64.MAX, true))
+    dirty->clear()
+    bytes->clear()
+    var clean = List<Padded>.new()
+    for i in 0..<u8(8) {
+        dirty->push(stored(i, u64(i), i % 2 == 0))
+        clean->push(stored(i, u64(i), i % 2 == 0))
+    }
+    testing::expect(dirty == clean)
+    for i in 0..<usize(8) {
+        testing::expect(dirty[i] == clean[i])
+        dirty[i].at += 1
+        testing::expect(dirty[i] != clean[i])
+    }
+    testing::expect(dirty != clean)
+}
+
+test "floats and a field's own equality keep their rules" {
+    let nan = Point{ x: f64.NAN, tag: 1 }
+    testing::expect(nan != nan && !(nan == nan))
+    testing::expect(Point{ x: 0.0, tag: 1 } == Point{ x: -0.0, tag: 1 })
+    testing::expect(Point{ x: 0.0, tag: 1 } != Point{ x: 0.0, tag: 2 })
+    testing::expect(
+        Holder{ id: 1, loose: Loose{ n: 11 } } == Holder{ id: 1, loose: Loose{ n: 19 } },
+    )
+    testing::expect(
+        Holder{ id: 1, loose: Loose{ n: 11 } } != Holder{ id: 1, loose: Loose{ n: 20 } },
+    )
+}
+
+test "optionals, lists, maps and `in` compare such records" {
+    let a: Padded = stored(1, 2, true)
+    let b: Padded = stored(1, 2, false)
+    let none: ?Padded = null
+    let some: ?Padded = a
+    testing::expect(some == a && some != b && none != a && a != none)
+    testing::expect([a, b] == [a, b] && [a, b] != [b, a])
+    var seen = Map<Padded, u32>.new()
+    seen->put(a, 1)
+    seen->put(b, 2)
+    testing::expect(seen.get(a) == 1 && seen.get(b) == 2 && seen.get(stored(2, 2, true)) == null)
+}

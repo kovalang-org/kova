@@ -308,32 +308,54 @@ fn (lane: Lane).width_log() u64 {
 }
 
 // The first true lane, as an optional in the caller's home. A part's index
-// counts bytes and is 16 where the part has none: `rotr` by the lane's
-// width counts lanes, as an index of a lane has no bits below it.
+// counts bytes: `rotr` by the lane's width counts lanes, as an index of a
+// lane has no bits below it. Whether any lane is true branches first: a
+// search's usual step finds none, and then nothing looks for the index.
 fn (w: mut BodyLowering)->mask_first(v: VectorRecipe, base: ValueId) {
-    var index: ?ValueId = null
     let parts: u32 = vector_parts(v.shape, v.lane)
-    for k in 0..<parts {
-        let part: ValueId = w.graph->read_at(Lane.Vec, base, (parts - 1 - k) * 16)
-        let own_first: ValueId = w->vector_op(VectorKind.First, v.lane, part, part)
-        if index == null {
-            index = own_first
-            continue
-        }
-        let sixteen: ValueId = w.graph->constant(WORD, 16)
-        let later: ValueId = w->arithmetic(WORD, Arithmetic.Add, [index, sixteen])
-        let here: ValueId = w.graph->compare(Comparison.Ne, own_first, sixteen)
-        index = w->choose_lane(WORD, here, own_first, later)
+    let low: ValueId = w->mask_word(v, base, 0)
+    let high: ?ValueId
+    let any: ValueId
+    if parts == 2 {
+        let word: ValueId = w->mask_word(v, base, 1)
+        high = word
+        any = w->arithmetic(WORD, Arithmetic.BitOr, [low, word])
+    } else {
+        high = null
+        any = low
     }
-    var first: ValueId = index ?? base
+    let zero: ValueId = w.graph->constant(WORD, 0)
+    let hit: BlockId = w.graph->block([])
+    let miss: BlockId = w.graph->block([])
+    let done: BlockId = w.graph->block([])
+    let some: ValueId = w.graph->compare(Comparison.Ne, any, zero)
+    w.graph->end(Term.Branch{ cond: some, yes: hit, no: miss })
+    w.graph->begin(miss)
+    w.graph->write_at(entry_input(0), 0, w.graph->constant(WORD, 0))
+    w.graph->write_at(entry_input(0), 8, w.graph->constant(Lane.Bool, 0))
+    w->jump_if_open(done)
+    w.graph->begin(hit)
+    var index: ValueId = w->vector_op(VectorKind.First, v.lane, low, low)
+    if high != null {
+        let sixteen: ValueId = w.graph->constant(WORD, 16)
+        let second: ValueId = w->vector_op(VectorKind.First, v.lane, high, high)
+        let later: ValueId = w->arithmetic(WORD, Arithmetic.Add, [second, sixteen])
+        let here: ValueId = w.graph->compare(Comparison.Ne, low, w.graph->constant(WORD, 0))
+        index = w->choose_lane(WORD, here, index, later)
+    }
     if v.lane.bytes() != 1 {
         let shift: ValueId = w.graph->constant(WORD, v.lane.width_log())
-        first = w->arithmetic(WORD, Arithmetic.Rotr, [first, shift])
+        index = w->arithmetic(WORD, Arithmetic.Rotr, [index, shift])
     }
-    let n: ValueId = w.graph->constant(WORD, u64(v.shape.lane_count()))
-    let some: ValueId = w.graph->compare(Comparison.Lt, first, n)
-    w.graph->write_at(entry_input(0), 0, first)
-    w.graph->write_at(entry_input(0), 8, some)
+    w.graph->write_at(entry_input(0), 0, index)
+    w.graph->write_at(entry_input(0), 8, w.graph->constant(Lane.Bool, 1))
+    w->jump_if_open(done)
+    w.graph->begin(done)
+}
+
+fn (w: mut BodyLowering)->mask_word(v: VectorRecipe, base: ValueId, part: u32) ValueId {
+    let bytes: ValueId = w.graph->read_at(Lane.Vec, base, part * 16)
+    return w->vector_op(VectorKind.Some, v.lane, bytes, bytes)
 }
 
 fn (w: mut BodyLowering)->emit_vector(v: VectorRecipe, site: ValueId) ?ValueId {
