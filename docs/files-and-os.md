@@ -2,8 +2,8 @@
 id: files-and-os
 title: Files, Paths, Flags, Env, and Processes
 section: recipes
-summary: std::fs, std::gzip, std::zlib, std::raw_deflate, std::path, std::flags, std::env, std::process and std::tty, each with a recipe
-aliases: [file, files, fs, read, write, filesystem, stream, lines, readline, stdin, buffered, gzip, gunzip, gz, compressed, compression, decompress, inflate, deflate, zlib, draft, atomic, fsync, durable, crash, lock, flock, walk, dir, mkdir, symlink, tempdir, path, join, flags, cli, args, argv, getopt, env, environment, getenv, process, subprocess, exec, command, pipe, shell, tty, terminal, password, raw mode, permissions, umask]
+summary: std::fs, std::gzip, std::zlib, std::raw_deflate, std::zstd, std::path, std::flags, std::env, std::process and std::tty, each with a recipe
+aliases: [file, files, fs, read, write, filesystem, stream, lines, readline, stdin, buffered, gzip, gunzip, gz, compressed, compression, decompress, inflate, deflate, zlib, zstd, unzstd, zst, zstandard, draft, atomic, fsync, durable, crash, lock, flock, walk, dir, mkdir, symlink, tempdir, path, join, flags, cli, args, argv, getopt, env, environment, getenv, process, subprocess, exec, command, pipe, shell, tty, terminal, password, raw mode, permissions, umask]
 section_aliases:
   reading-files: ["files-and-os#files"]
 ---
@@ -12,7 +12,7 @@ section_aliases:
 
 - [Reading Files](#reading-files): Open a `FileReader`; bound a whole-file read with a byte limit.
 - [Reading Lines](#reading-lines): Use a `BufferedReader` for line-by-line input; clone a line to keep it.
-- [Compressed Files](#compressed-files): Read gzip, zlib or raw deflate data whole or as a stream, always with a limit on what it decodes to.
+- [Compressed Files](#compressed-files): Read gzip, zlib, raw deflate or zstd data whole or as a stream, always with a limit on what it decodes to.
 - [Writing Files](#writing-files): Open a `FileWriter` or use a `Draft` to replace a file; `fs::sync_dir` makes new names survive a crash.
 - [Directories](#directories): Stat, list or walk directories; use `try` to stop a walk on error.
 - [Paths](#paths): `std::path` manipulates `/`-separated names without touching disk.
@@ -59,18 +59,20 @@ pub fn matching_lines(path: String, prefix: String, io: std::Io) List<String>!st
 
 ## Compressed Files
 
-- Three formats around one kind of compressed data, each a module with the same two names:
+- Four formats, each a module with the same two names; the first three are around one kind of compressed data:
   - `std::gzip`: `.gz` files, HTTP's `content-encoding: gzip`.
   - `std::zlib`: HTTP's `content-encoding: deflate`, PNG's `IDAT` chunks (joined), PDF streams, git's loose objects.
   - `std::raw_deflate`: the entries of a zip file. HTTP doesn't use it, whatever its name for zlib's format suggests. It has no checksum, so check the data against the one its container keeps, as `checksum::crc32(data)` for zip. `std` has no unzip: finding the entries in the file is up to you.
+  - `std::zstd`: `.zst` files, HTTP's `content-encoding: zstd`.
 - `gzip::decompress(bytes, limit) List<u8>!std::DecompressError` decodes data you hold. `gzip::Reader<R>.new(own stream, limit)` is a `std::Reader` of what any stream decodes to, for a file too large to hold, for lines, or for data as it arrives.
 - **`limit` is the most bytes it may decode to, all told.** A few KB can decode to gigabytes, so name what you accept from a user. `u64.MAX` says that you trust the file. A `Reader` needs no count of its own in the loop: past the limit, `read` fails with `TooLarge`.
-- `decompress` gives nothing if the data is bad: `Corrupt` (damaged, or of another format), `Truncated` (cut short, or empty), `TooLarge`, or `Unsupported` (zlib data that needs a preset dictionary, which hardly any does). These aren't `std::IoError`, so `try` can't pass a user's bad upload on as a failure of your program: test the error and answer it.
-- A `Reader` fails with `std::IoError`: `Corrupt`, `UnexpectedEof` for data cut short, `TooLarge`, `Unsupported`, or its stream's own error. It gives bytes before it has seen the checksum behind them: only the null at the end says that all were right, so keep a result (`finish` a draft, commit) after the loop, not in it.
+- `decompress` gives nothing if the data is bad: `Corrupt` (damaged, or of another format), `Truncated` (cut short, or empty), `TooLarge`, or `Unsupported` (zlib or zstd data that needs a dictionary, which hardly any does). These aren't `std::IoError`, so `try` can't pass a user's bad upload on as a failure of your program: test the error and answer it.
+- A `Reader` fails with `std::IoError`: `Corrupt`, `UnexpectedEof` for data cut short, `TooLarge`, `Unsupported`, or its stream's own error. It gives bytes before it has seen the checksum behind them (zstd's is optional): only the null at the end says that all were right, so keep a result (`finish` a draft, commit) after the loop, not in it.
 - `decompress` is computation and never waits, so `io.within` doesn't bound it: only its limit does. Run a large one on a CPU thread (`kova doc concurrency#task-groups`). A `Reader` looks at its `io` on every read.
 - For lines, put a `Reader` in a `std::BufferedReader`, as below.
-- Joined gzip files read as one, as `gunzip` reads them. Anything else after the data is `Corrupt`, in every format. A `Reader` reads its stream to the end, so on a connection that stays open give it only the bytes that belong to it.
-- `std` doesn't write these formats yet, and has no zstd or brotli.
+- Joined gzip files read as one, as `gunzip` reads them, and joined zstd files as well. Anything else after the data is `Corrupt`, in every format. A `Reader` reads its stream to the end, so on a connection that stays open give it only the bytes that belong to it.
+- A `zstd::Reader` holds the window that the file names, once it has decoded that much: at most 8 MiB from `zstd` up to level 19, and up to 128 MiB with `--ultra` or `--long`. It fails with `Unsupported` for a wider one, which `decompress` takes.
+- `std` doesn't write these formats yet, and has no brotli.
 
 Read a whole file, both sizes bounded:
 

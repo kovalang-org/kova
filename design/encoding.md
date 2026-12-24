@@ -216,7 +216,7 @@ Its choices, which another format needn't copy: a struct and a map are both a ma
 
 ## `std::gzip`, `std::zlib` and `std::raw_deflate`
 
-Compression in `std` is written in Kova, not wrapped C: a server needs it on its first day, and it shows what checked code reaches. The reading half of the three formats around deflate is built, each a module with the same names. zstd and the writers follow.
+Compression in `std` is written in Kova, not wrapped C: a server needs it on its first day, and it shows what checked code reaches. The reading half of the three formats around deflate is built, each a module with the same names, and so is that of zstd. The writers follow.
 
 - **Whole data goes through a function, a stream through a `Reader`.** `gzip::decompress(bytes, limit)` takes bytes read by their own source's `read_all`, so a request stays whole for its answer. `gzip::Reader<R>.new(stream, limit)` is a `std::Reader` like any other, for a file, a body or lines. It has no `read_all`: that would be a second way to decode whole data, and would bound only the decoded side.
 - **The limit is on everything a `Reader` gives, set where it is made.** A few KB can decode to gigabytes. A loop that has to count is a loop that can forget to, and its small buffer makes it look safe in review. A stream that may be endless says `u64.MAX`, which a reviewer sees.
@@ -229,6 +229,18 @@ Compression in `std` is written in Kova, not wrapped C: a server needs it on its
 - **Every `read` looks at whether its `io` has stopped, and so does every 64 blocks or members without output.** A 4 KB file can decode to 128 MB from memory, and empty blocks give nothing that a limit could count.
 - **madler/zlib 1.3.1 is what `tools/gzip_fuzz` compares with**: the same accept or refuse, for the same reason, and the same bytes, those before a failure included. Some damage is named earlier than zlib names it: a wrong first byte, the first wrong byte of a checksum, a preset dictionary, and an empty code for the code lengths. zlib takes a match that reaches past the smaller window its header names, and so does `std`.
 - **The decoder does no I/O and isn't generic.** It takes slices and says what stopped it, so it is compiled once, in `std`, and a program compiles only the shell around its own stream. The decoder of deflate and that shell are `std::codec`, which only `std` imports: a format is a small frame around the first, or a decoder of its own in the second. It writes into a buffer that holds its history too: the result itself, or 64 KiB of a stream whose later half moves down. A match is then a copy within one slice, and a `Reader` holds at most about 92 KiB: its two buffers begin at 4 KiB each and grow with the stream, beside 11 KiB of tables.
+
+## `std::zstd`
+
+Its two names and all that is said of the others above hold for zstd (RFC 8878), but for what the format does differently.
+
+- **A frame names its own window, and the caller doesn't.** A `Reader` refuses one over 128 MiB as `Unsupported`, as the `zstd` command does by default. A second bare number beside `limit` would be easy to swap with it. Memory follows what was decoded, never the header, so a small file that names a wide window costs nothing, and `limit` bounds it too. `decompress` takes any window: it holds the whole result anyway.
+- **A match farther back than the frame's window is `Corrupt`**, as the RFC has it, and one of exactly the window is right. libzstd doesn't look, and gives wrong bytes for some such frames, depending on how its input was split.
+- **What a frame claims to decode to is a promise.** More than is left of `limit` is `TooLarge` before anything is decoded; another number than comes out is `Corrupt`. It is never a reason to allocate: `decompress` reserves at most 32 times the input for it.
+- **A frame that names a dictionary is `Unsupported`.** Skippable frames are skipped, and the formats before zstd 0.8 are `Corrupt`.
+- **The checksum is optional in the format**, and checked where there is one.
+- **libzstd 1.5.7 is what `tools/zstd_fuzz` compares with**, by its stream decoder without the old formats: the same accept or refuse, for the same reason, and the same bytes, those before a failure included. Where libzstd accepts what the RFC forbids, and its fast paths accept what its plain ones don't, the tool says so and expects a refusal.
+- **A `Reader`'s buffer starts over from its front** instead of moving a window down, as moving 8 MiB costs more than it saves. The bytes a match may still need are then in two pieces, and one that begins in the older piece is copied by a path of its own. The buffer grows with the output to the window, one block and 96 bytes; beside it are one compressed block, one block's literals and 15 KiB of tables. While it grows its old and new copies are both there for a moment, and the smaller ones it had stay with the allocator: a program that reads a long file peaks at 4 to 9 MiB over a window of 1 to 128 MiB, 17 MiB for `zstd`'s widest usual one of 8.
 
 ## Costs accepted
 

@@ -1,0 +1,396 @@
+// zstd's Huffman codes (RFC 8878 4.2), which its literals are written in.
+
+// The most bits a code has.
+const LONGEST: usize = 11
+const ENTRIES: usize = 1 << LONGEST
+
+// The table of a code, indexed by the next `LONGEST` bits: the symbol in an entry's low byte, and in
+// its 4 highest bits how many of the bits are its code.
+struct Huffman {
+    // `ENTRIES` of them, or none before the first code.
+    entries: List<u16>,
+    // The frame has a code.
+    made: bool,
+}
+
+// Reads a code from the front of `bytes` and makes its table; gives the number of bytes it took,
+// or null if there is no such code. `spare` is for a table of FSE's.
+fn (code: mut Huffman)->read(bytes: []u8, spare: mut []u64) ?usize {
+    if bytes.len() == 0 {
+        return null
+    }
+    // Each symbol's weight, but the last one's, which follows from the others.
+    var weights = [256]u8.filled(0)
+    var symbols: usize = 0
+    var size: usize = 1
+    let head = usize(bytes[0])
+    if head >= 128 {
+        symbols = head - 127
+        size += (symbols + 1) / 2
+        if size > bytes.len() {
+            return null
+        }
+        for i in 0..<symbols {
+            let pair: u8 = bytes[1 + i / 2]
+            if i % 2 == 0 {
+                weights[i] = pair >> 4
+            } else {
+                weights[i] = pair & 15
+            }
+        }
+    } else {
+        size += head
+        if size > bytes.len() {
+            return null
+        }
+        let read: ?usize = read_weights(mut weights, bytes[1..<size], mut spare)
+        if read == null {
+            return null
+        }
+        symbols = read
+    }
+
+    // A weight is at most 15 here, as `nibble` gives it.
+    var counts = [16]usize.filled(0)
+    for weight in weights[..<symbols] {
+        counts[nibble(weight)] +%= 1
+    }
+    var total: usize = 0
+    for weight in 1..<16 {
+        total += counts[weight] << (weight - 1)
+    }
+    if total == 0 {
+        return null
+    }
+    // The last symbol fills the code up to a power of two, and is one itself. A weight over `LONGEST`
+    // makes that power too large.
+    let bits: usize = bit_length(u32(total))
+    if bits > LONGEST {
+        return null
+    }
+    let rest: usize = (usize(1) << bits) - total
+    let last: usize = bit_length(u32(rest))
+    if rest != (usize(1) << (last - 1)) {
+        return null
+    }
+    weights[symbols] = u8(last)
+    symbols += 1
+    counts[last] += 1
+    // No symbol has as many bits as the weights say.
+    if counts[1] == 0 {
+        return null
+    }
+
+    // The symbols by weight. The lightest ones have the longest codes and come first, but for those
+    // without a code, which come before all: a branch on which they are is one a processor guesses
+    // wrong.
+    // Where the next one of each weight goes. 256 wraps, but no symbol begins there.
+    var starts = [16]u8.filled(0)
+    for weight in 0..=bits {
+        starts[weight + 1] = starts[weight] +% u8.wrap(counts[weight])
+    }
+    var sorted = [256]u8.filled(0)
+    for symbol, weight in weights[..<symbols] {
+        let kind: usize = nibble(weight)
+        let place: u8 = starts[kind]
+        sorted[usize(place)] = u8.wrap(symbol)
+        starts[kind] = place +% 1
+    }
+    // Each has as many entries as its weight says.
+    if code.entries.len() == 0 {
+        code.entries = List<u16>.filled(ENTRIES, 0)
+    }
+    let entries: mut []u16 = mut code.entries[..<ENTRIES]
+    var first: usize = counts[0]
+    var at: usize = 0
+    for weight in 1..=bits {
+        let next: usize = first + counts[weight]
+        let run: usize = usize(1) << (weight - 1 + LONGEST - bits)
+        let long: u16 = u16(bits + 1 - weight) << 12
+        for symbol in sorted[first..<next] {
+            let entry: u16 = u16(symbol) | long
+            let end: usize = at + run
+            let eight: u16x8 = u16x8.filled(entry)
+            if run >= 16 {
+                for at < end {
+                    let after: usize = at + 16
+                    if after > ENTRIES {
+                        break
+                    }
+                    let some: mut []u16 = mut entries[at..<after]
+                    eight.store(mut some[..<8])
+                    eight.store(mut some[8..<16])
+                    at = after
+                }
+            } else if run == 8 {
+                if end > ENTRIES {
+                    break
+                }
+                eight.store(mut entries[at..<end])
+                at = end
+            } else {
+                for i in at..<end {
+                    entries[i] = entry
+                }
+                at = end
+            }
+        }
+        first = next
+    }
+    if first != symbols || at != ENTRIES {
+        panic("a zstd Huffman code fills its table")
+    }
+    code.made = true
+    return size
+}
+
+// A weight, which is at most 15, as an index the compiler knows the bound of.
+fn nibble(weight: u8) usize {
+    return usize((weight << 4) / 16)
+}
+
+// The states of the code that weights are written in.
+const WEIGHT_STATES: usize = 64
+
+// What each weight is, as an entry has it.
+const WEIGHTS: [16]u64 = [
+    0 << 16,
+    1 << 16,
+    2 << 16,
+    3 << 16,
+    4 << 16,
+    5 << 16,
+    6 << 16,
+    7 << 16,
+    8 << 16,
+    9 << 16,
+    10 << 16,
+    11 << 16,
+    12 << 16,
+    13 << 16,
+    14 << 16,
+    15 << 16,
+]
+
+// Reads weights written in an FSE code, by two states in turn; gives how many, or null.
+fn read_weights(weights: mut [256]u8, bytes: []u8, spare: mut []u64) ?usize {
+    var odds = Odds.new()
+    let size: ?usize = odds->read(bytes, 256, 6)
+    if size == null {
+        return null
+    }
+    let log = u64(odds.log)
+    if odds.symbols <= 16 {
+        odds->build(mut spare, WEIGHTS)
+    } else {
+        // Any weight over 15 is as wrong as 15, but a code may have it where the data doesn't.
+        var meanings = List<u64>.from(WEIGHTS)
+        meanings->append_filled(odds.symbols - 16, 15 << 16)
+        odds->build(mut spare, meanings)
+    }
+
+    var padded = [136]u8.filled(0)
+    let begin: usize = 8
+    let end: usize = begin + bytes.len() - size
+    padded[begin..<end] = bytes[size..]
+    let opened: ?Backward = Backward.open(padded, begin, end)
+    if opened == null {
+        return null
+    }
+    var from: Backward = opened
+    // The states, with other bits after them.
+    var state: u64 = from->take(log) << 55
+    var other: u64 = from->take(log) << 55
+    let ready: ?usize = from.left(begin)
+    if ready == null {
+        return null
+    }
+    var left = u64(ready)
+    var count: usize = 0
+    // Eight weights at a time, of at most 6 bits each, while there are bits for all.
+    for left >= 48 && count <= 240 {
+        from->refill(padded)
+        var word: u64 = from.word
+        var used: u64 = 0
+        for _ in 0..<4 {
+            let first: u64 = spare[usize(state / NEXT)]
+            let second: u64 = spare[usize(other / NEXT)]
+            weights[count] = u8.wrap(first >> 16)
+            weights[count +% 1] = u8.wrap(second >> 16)
+            count +%= 2
+            state = next_state(first, word)
+            word <<= first & 63
+            other = next_state(second, word)
+            word <<= second & 63
+            // Their lowest bytes are the counts of bits.
+            used +%= first +% second
+        }
+        from->skip(used & 63)
+        left -%= used & 63
+    }
+    var turn: usize = 0
+    for {
+        if count + 2 > 255 {
+            return null
+        }
+        if turn % 8 == 0 {
+            from->refill(padded)
+        }
+        turn += 1
+        let entry: u64 = spare[usize(state / NEXT)]
+        weights[count] = u8.wrap(entry >> 16)
+        count += 1
+        let bits: u64 = entry & 63
+        if bits > left {
+            // The bits ended, and what the other state stands for is the last one.
+            weights[count] = u8.wrap(spare[usize(other / NEXT)] >> 16)
+            return count + 1
+        }
+        left -= bits
+        state = other
+        other = next_state(entry, from.word)
+        from->skip(bits)
+    }
+}
+
+// An entry's place is a quotient by this: the compiler knows the bound of one, so no check is left.
+const TOP: u64 = 1 << 53
+
+// How many bits the code of `entry` has.
+fn code_bits(entry: u16) u64 {
+    return u64(entry / (1 << 12))
+}
+
+// Decodes `bytes[begin..<end]` to all of `out`; false if it isn't exactly that long.
+fn (code: Huffman).decode(bytes: []u8, begin: usize, end: usize, out: mut []u8) bool {
+    let opened: ?Backward = Backward.open(bytes, begin, end)
+    if opened == null {
+        return false
+    }
+    return code.finish(opened, bytes, begin, mut out)
+}
+
+// Decodes the rest of a stream to all of `out`.
+fn (code: Huffman).finish(start: Backward, bytes: []u8, begin: usize, out: mut []u8) bool {
+    let entries: []u16 = code.entries[..<ENTRIES]
+    var from: Backward = start
+    var at: usize = 0
+    for at < out.len() {
+        if at % 5 == 0 {
+            from->refill(bytes)
+        }
+        let entry: u16 = entries[usize(from.word / TOP)]
+        out[at] = u8.wrap(entry)
+        from->skip(code_bits(entry))
+        at += 1
+    }
+    return from.left(begin) == 0
+}
+
+// Decodes four streams that follow one another in `bytes[begin..<last]`, after the sizes of the first
+// three, to a quarter of `out` each; false if they aren't exactly that long.
+fn (code: Huffman).decode_four(bytes: []u8, begin: usize, last: usize, out: mut []u8) bool {
+    if last < begin + 10 || out.len() < 6 {
+        return false
+    }
+    let part: usize = (out.len() + 3) / 4
+    var starts = [5]usize.filled(last)
+    var streams = [4]Backward.filled(Backward{ word: 0, used: 0, pos: 0 })
+    starts[0] = begin + 6
+    for i in 0..<4 {
+        if i < 3 {
+            let at: usize = begin + i * 2
+            starts[i + 1] = starts[i] + usize(u16.from_little_endian(bytes[at..<(at + 2)]))
+        }
+        if starts[i + 1] > last {
+            return false
+        }
+        let opened: ?Backward = Backward.open(bytes, starts[i], starts[i + 1])
+        if opened == null {
+            return false
+        }
+        streams[i] = opened
+    }
+    let done: ?usize = code.decode_fast(bytes, mut streams, part, mut out)
+    if done == null {
+        return false
+    }
+    for i in 0..<4 {
+        var to: usize = part * (i + 1)
+        if i == 3 {
+            to = out.len()
+        }
+        if !code.finish(streams[i], bytes, starts[i], mut out[(part * i + done)..<to]) {
+            return false
+        }
+    }
+    return true
+}
+
+// Decodes the same number of symbols from each stream, all but the last few; gives that number, or null
+// if a stream has fewer than 8 bytes to load: one so near the front has left its own bytes.
+fn (code: Huffman).decode_fast(
+    bytes: []u8,
+    streams: mut [4]Backward,
+    part: usize,
+    out: mut []u8,
+) ?usize {
+    let entries: []u16 = code.entries[..<ENTRIES]
+    var places = [4]usize.filled(0)
+    for i in 0..<4 {
+        places[i] = streams[i].place()
+    }
+    // The last part is the shortest one.
+    let shortest: usize = out.len() - part * 3
+    var at: usize = 0
+    for shortest -% at >= 5 {
+        var to: usize = at
+        for place in mut places {
+            let from: usize = place >> 3
+            let read: usize = from + 8
+            let end: usize = to + 5
+            // Two tests, not one with `||`: the accesses then need no checks of their own.
+            if read > bytes.len() {
+                return null
+            }
+            if end > out.len() {
+                return null
+            }
+            let five: mut []u8 = mut out[to..<end]
+            var word: u64 = u64.from_little_endian(bytes[from..<read]) << (u64(place ^ 7) & 7)
+            var used: u64 = 0
+            var entry: u16 = 0
+            var bits: u64 = 0
+            entry = entries[usize(word / TOP)]
+            five[0] = u8.wrap(entry)
+            bits = code_bits(entry)
+            word <<= bits & 63
+            used +%= bits
+            entry = entries[usize(word / TOP)]
+            five[1] = u8.wrap(entry)
+            bits = code_bits(entry)
+            word <<= bits & 63
+            used +%= bits
+            entry = entries[usize(word / TOP)]
+            five[2] = u8.wrap(entry)
+            bits = code_bits(entry)
+            word <<= bits & 63
+            used +%= bits
+            entry = entries[usize(word / TOP)]
+            five[3] = u8.wrap(entry)
+            bits = code_bits(entry)
+            word <<= bits & 63
+            used +%= bits
+            entry = entries[usize(word / TOP)]
+            five[4] = u8.wrap(entry)
+            used +%= code_bits(entry)
+            place.* -%= usize(used)
+            to +%= part
+        }
+        at +%= 5
+    }
+    for i in 0..<4 {
+        streams[i] = Backward.at(places[i])
+    }
+    return at
+}

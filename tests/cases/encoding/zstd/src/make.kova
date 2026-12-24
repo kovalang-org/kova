@@ -1,0 +1,277 @@
+// The number a frame begins with.
+pub const MAGIC: [4]u8 = [0x28, 0xB5, 0x2F, 0xFD]
+
+// The largest block.
+pub const BLOCK: usize = 128 * 1024
+
+// Frames of blocks written by hand, beside what they decode to: matches no compressor would make.
+pub struct Twin {
+    pub bytes: List<u8>,
+    pub plain: List<u8>,
+}
+
+// The code of a length, or of an offset: `extra` bits, whose value is `past`.
+struct Code {
+    code: u8,
+    extra: u32,
+    past: u32,
+}
+
+// A frame whose window is 1 KiB, twice as much for each 8 of `window`, and an eighth of that more
+// for each 1. It doesn't say what it decodes to.
+pub fn Twin.new(window: u8) Twin {
+    var bytes = List<u8>.from(MAGIC)
+    bytes->append([0, window])
+    return Twin{ bytes: own bytes, plain: List<u8>.new() }
+}
+
+pub fn window_size(window: u8) usize {
+    let whole: usize = usize(1024) << usize(window / 8)
+    return whole + whole / 8 * usize(window % 8)
+}
+
+fn (t: mut Twin)->head(kind: u32, size: usize) {
+    let head: [4]u8 = u32.to_little_endian((u32(size) << 3) + (kind << 1))
+    t.bytes->append(head[..<3])
+}
+
+// `n` bytes that don't repeat.
+pub fn Twin.noise(n: usize) List<u8> {
+    var out = List<u8>.new()
+    var x: u32 = u32(n)
+    for _ in 0..<n {
+        x = x *% 1_103_515_245 +% 12_345
+        out->push(u8(x >> 24))
+    }
+    return out
+}
+
+// A block of `n` such bytes, as they are.
+pub fn (t: mut Twin)->raw(n: usize) {
+    let bytes: List<u8> = Twin.noise(n)
+    t->head(0, n)
+    t.bytes->append(bytes.clone())
+    t.plain->append(own bytes)
+}
+
+pub fn (t: mut Twin)->filled(n: usize, byte: u8) {
+    t->head(1, n)
+    t.bytes->push(byte)
+    t.plain->append(List<u8>.filled(n, byte))
+}
+
+// The last block, an empty one.
+pub fn (t: mut Twin)->end() {
+    t.bytes->append([1, 0, 0])
+}
+
+// A block of `literals`, and then `length` bytes from `offset` back.
+pub fn (t: mut Twin)->repeat(literals: []u8, length: usize, offset: usize) {
+    t->sequences(literals, literals.len(), length, [u32(offset + 3)])
+    t->plain_repeat(literals, length, offset)
+}
+
+// The same `times` over in one block. A decoder's fast loop does no sequence that is a block's last,
+// nor one with few bits after it.
+pub fn (t: mut Twin)->repeat_often(literals: []u8, length: usize, offset: usize, times: usize) {
+    var all = List<u8>.new()
+    for _ in 0..<times {
+        all->append(literals)
+        t->plain_repeat(literals, length, offset)
+    }
+    t->sequences(all, literals.len(), length, List<u32>.filled(times, u32(offset + 3)))
+}
+
+// What `literals` and a match of `length` bytes from `offset` back decode to.
+pub fn (t: mut Twin)->plain_repeat(literals: []u8, length: usize, offset: usize) {
+    t.plain->append(literals)
+    for _ in 0..<length {
+        let byte: u8 = t.plain[t.plain.len() - offset]
+        t.plain->push(byte)
+    }
+}
+
+// A compressed block of `literals` as they are and a sequence for each of `offsets`, all of `each`
+// literals and a match of `length` bytes. An offset of 1, 2 or 3 is one that was used before, and a
+// new one is 3 more than it is. All of them are of one code: a table of one state each.
+pub fn (t: mut Twin)->sequences(literals: []u8, each: usize, length: usize, offsets: []u32) {
+    var block = List<u8>.new()
+    // The literals' size takes 20 bits.
+    let size: [4]u8 = u32.to_little_endian((u32(literals.len()) << 4) + 12)
+    block->append(size[..<3])
+    block->append(literals)
+    if offsets.len() < 128 {
+        block->push(u8(offsets.len()))
+    } else if offsets.len() >= 0x7F00 {
+        let rest: [4]u8 = u32.to_little_endian(u32(offsets.len() - 0x7F00))
+        block->append([255, rest[0], rest[1]])
+    } else {
+        block->push(u8(128 + offsets.len() / 256))
+        block->push(u8(offsets.len() % 256))
+    }
+    let lits: Code = literals_code(u32(each))
+    let match_length: Code = match_code(u32(length))
+    let offset: u8 = offset_code(offsets[0]).code
+    block->append([0x54, lits.code, offset, match_length.code])
+    // It is read from its end: the last sequence is written first, each with its offset last.
+    var bits = Bits.new()
+    for value in offsets.reversed() {
+        let new: Code = offset_code(value)
+        if new.code != offset {
+            panic("the offsets have more than one code")
+        }
+        bits->put(lits.past, lits.extra)
+        bits->put(match_length.past, match_length.extra)
+        bits->put(new.past, new.extra)
+    }
+    bits->put(1, 1)
+    block->append(own bits.bytes)
+    t->head(2, block.len())
+    t.bytes->append(own block)
+}
+
+// A block of `count` literals and nothing else, by a Huffman code of 12 symbols: 0 has the code of
+// eleven 0 bits, 11 that of ten and a 1, and 10 that of a 1 alone. `streams` holds their bits, in
+// four streams or in one.
+pub fn long_codes(count: usize, four: bool, streams: []u8) List<u8> {
+    let tree: [7]u8 = [0x8A, 0x12, 0x34, 0x56, 0x78, 0x9A, 0xB0]
+    let size: usize = tree.len() + streams.len()
+    var head: u32 = 2 + (u32(count) << 4) + (u32(size) << 14)
+    if four {
+        head += 4
+    }
+    let block: [4]u8 = u32.to_little_endian((u32(size + 4) << 3) + 5)
+    let sizes: [4]u8 = u32.to_little_endian(head)
+    var out = List<u8>.from(block[..<3])
+    out->append(sizes[..<3])
+    out->append(tree)
+    out->append(streams)
+    out->push(0)
+    return out
+}
+
+// The bits of `symbols` in that code, and the mark of their end.
+pub fn long_stream(symbols: []u8) List<u8> {
+    var bits = Bits.new()
+    for symbol in symbols.reversed() {
+        match symbol {
+            0 => bits->put(0, 11)
+            11 => bits->put(1, 11)
+            _ => bits->put(1, 1)
+        }
+    }
+    bits->put(1, 1)
+    return bits.bytes
+}
+
+fn offset_code(value: u32) Code {
+    var log: u32 = 0
+    for (value >> log) > 1 {
+        log += 1
+    }
+    return Code{ code: u8(log), extra: log, past: value - (u32(1) << log) }
+}
+
+// The code whose lengths begin at the last of `least` that isn't over `length`.
+fn code_of(length: u32, least: []u32, extra: []u8, first: u8) Code {
+    var at: usize = 0
+    for at + 1 < least.len() && least[at + 1] <= length {
+        at += 1
+    }
+    return Code{ code: first + u8(at), extra: u32(extra[at]), past: length - least[at] }
+}
+
+pub const LITERALS: [20]u32 = [
+    16,
+    18,
+    20,
+    22,
+    24,
+    28,
+    32,
+    40,
+    48,
+    64,
+    128,
+    256,
+    512,
+    1024,
+    2048,
+    4096,
+    8192,
+    16384,
+    32768,
+    65536,
+]
+const LITERALS_EXTRA: [20]u8 = [1, 1, 1, 1, 2, 2, 3, 3, 4, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+
+fn literals_code(length: u32) Code {
+    if length < 16 {
+        return Code{ code: u8(length), extra: 0, past: 0 }
+    }
+    return code_of(length, LITERALS, LITERALS_EXTRA, 16)
+}
+
+pub const MATCHES: [21]u32 = [
+    35,
+    37,
+    39,
+    41,
+    43,
+    47,
+    51,
+    59,
+    67,
+    83,
+    99,
+    131,
+    259,
+    515,
+    1027,
+    2051,
+    4099,
+    8195,
+    16387,
+    32771,
+    65539,
+]
+const MATCHES_EXTRA: [21]u8 = [1, 1, 1, 1, 2, 2, 3, 3, 4, 4, 5, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+
+fn match_code(length: u32) Code {
+    if length < 35 {
+        return Code{ code: u8(length - 3), extra: 0, past: 0 }
+    }
+    return code_of(length, MATCHES, MATCHES_EXTRA, 32)
+}
+
+struct Bits {
+    bytes: List<u8>,
+    held: u32,
+}
+
+fn Bits.new() Bits {
+    return Bits{ bytes: List<u8>.new(), held: 0 }
+}
+
+// The low `n` bits of `value`, the lowest first.
+fn (b: mut Bits)->put(value: u32, n: u32) {
+    for i in 0..<n {
+        if b.held == 0 {
+            b.bytes->push(0)
+        }
+        let last: usize = b.bytes.len() - 1
+        b.bytes[last] |= u8((value >> i) & 1) << u8(b.held)
+        b.held = (b.held + 1) % 8
+    }
+}
+
+// `n` times 128 KiB of zeros, 4 bytes each.
+pub fn bomb(n: usize) List<u8> {
+    var bytes = List<u8>.from(MAGIC)
+    bytes->append([0, 0x48])
+    for _ in 0..<n {
+        bytes->append([2, 0, 0x10, 0])
+    }
+    bytes->append([1, 0, 0])
+    return bytes
+}

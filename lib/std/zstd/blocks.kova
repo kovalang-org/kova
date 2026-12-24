@@ -1,0 +1,295 @@
+// The decoder of one compressed block of zstd (RFC 8878 3.1.1.3): its literals, then the sequences
+// that put them and copies of earlier output together.
+
+// The most bytes a block decodes to.
+const BLOCK: usize = 128 * 1024
+// How many bytes after its output a decoder may write to, so that it can copy in wide steps.
+const SPARE: usize = 48
+
+// Where a match may reach in the buffer the output is written to.
+struct Reach {
+    // Where the frame's output begins, or 0 where the buffer has only the later part.
+    begin: usize,
+    // The buffer was started over: the frame's earlier bytes end here, and `older` of them may
+    // still be needed. None are where both are 0.
+    end: usize,
+    older: usize,
+    window: usize,
+}
+
+struct Blocks {
+    // `TABLES` entries and `WEIGHT_STATES` more for making Huffman tables, or none before the first
+    // compressed block.
+    tables: List<u64>,
+    // How many bits the first state of each code of the sequences takes.
+    literal: usize,
+    length: usize,
+    offset: usize,
+    offsets: [3]usize,
+    huffman: Huffman,
+    // The literals of the block, where they aren't in it as they are.
+    literals: List<u8>,
+}
+
+fn Blocks.new() Blocks {
+    return Blocks{
+        tables: List<u64>.new(),
+        literal: NO_CODE,
+        length: NO_CODE,
+        offset: NO_CODE,
+        offsets: [1, 4, 8],
+        huffman: Huffman{ entries: List<u16>.new(), made: false },
+        literals: List<u8>.new(),
+    }
+}
+
+// Makes it ready for another frame: nothing of the last one is known in it.
+fn (b: mut Blocks)->restart() {
+    b.literal = NO_CODE
+    b.length = NO_CODE
+    b.offset = NO_CODE
+    b.offsets = [1, 4, 8]
+    b.huffman.made = false
+}
+
+// What became of a block.
+enum Made {
+    // It is whole, `wrote` bytes.
+    Whole {
+        wrote: usize,
+    },
+    // `out` is too short for it. Decoding it again with more room is as if this hadn't been.
+    Room,
+    Corrupt,
+}
+
+// The literals of a block: `count` bytes from `at` on, in the block itself or in `literals`.
+struct Literals {
+    inside: bool,
+    at: usize,
+    count: usize,
+    // Where the sequences begin in the block.
+    next: usize,
+}
+
+// Decodes the block `bytes[begin..]`, whose output is at most `most` bytes, into `out` from `at`
+// on. `bytes` holds at least 16 bytes, those before `begin` included, and has nothing after the
+// block.
+fn (b: mut Blocks)->decode(
+    bytes: []u8,
+    begin: usize,
+    out: mut []u8,
+    at: usize,
+    most: usize,
+    reach: Reach,
+) Made {
+    if b.tables.len() == 0 {
+        b.tables = List<u64>.filled(TABLES + WEIGHT_STATES, 0)
+    }
+    let literals: ?Literals = b->read_literals(bytes, begin, most)
+    if literals == null {
+        return Made.Corrupt
+    }
+    var stop: usize = out.len()
+    if stop - at > most {
+        stop = at + most
+    }
+    var run = Run{
+        from: Backward{ word: 0, used: 0, pos: 0 },
+        literal: 0,
+        length: 0,
+        offset: 0,
+        offset_1: b.offsets[0],
+        offset_2: b.offsets[1],
+        offset_3: b.offsets[2],
+        left: 0,
+        lit: literals.at,
+        to: at,
+    }
+    let start: ?usize = b->read_head(mut run, bytes, literals.next)
+    if start == null {
+        return Made.Corrupt
+    }
+    let end: usize = literals.at + literals.count
+    var made: Made = Made.Corrupt
+    if literals.inside {
+        made = run->execute(b.tables, bytes, start, bytes, end, mut out, stop, reach)
+    } else {
+        made = run->execute(b.tables, bytes, start, b.literals, end, mut out, stop, reach)
+    }
+    match made {
+        Made.Whole => {
+            b.offsets = [run.offset_1, run.offset_2, run.offset_3]
+            return Made.Whole{ wrote: run.to - at }
+        }
+        Made.Room => {
+            if stop < out.len() || out.len() - at == most {
+                return Made.Corrupt
+            }
+            return Made.Room
+        }
+        Made.Corrupt => return Made.Corrupt
+    }
+}
+
+fn (b: mut Blocks)->read_literals(bytes: []u8, begin: usize, most: usize) ?Literals {
+    let size: usize = bytes.len() - begin
+    if size < 2 {
+        return null
+    }
+    // Zeros where the block ends within the head, which is then found too long.
+    var head: u64 = 0
+    for i in 0..<5 {
+        if i < size {
+            head |= u64(bytes[begin + i]) << (u64(i) * 8)
+        }
+    }
+    let kind: u64 = head & 3
+    let form: u64 = (head >> 2) & 3
+    if kind < 2 {
+        var count = usize((head >> 3) & 31)
+        var at: usize = begin + 1
+        if form == 1 {
+            count = usize((head >> 4) & 0xFFF)
+            at = begin + 2
+        } else if form == 3 {
+            count = usize((head >> 4) & 0xF_FFFF)
+            at = begin + 3
+        }
+        if count > most {
+            return null
+        }
+        if kind == 0 {
+            if at + count > bytes.len() {
+                return null
+            }
+            return Literals{ inside: true, at: at, count: count, next: at + count }
+        }
+        if at >= bytes.len() {
+            return null
+        }
+        b->make_room(count)
+        for x in mut b.literals[..<count] {
+            x.* = bytes[at]
+        }
+        return Literals{ inside: false, at: 0, count: count, next: at + 1 }
+    }
+
+    // How many bits each of the two sizes has.
+    var width: u64 = 10
+    if form >= 2 {
+        width = form * 4 + 6
+    }
+    let mask: u64 = (u64(1) << width) - 1
+    let count = usize((head >> 4) & mask)
+    var from: usize = begin + 3
+    if form >= 2 {
+        from = begin + 2 + usize(form)
+    }
+    let end: usize = from + usize((head >> (4 + width)) & mask)
+    if count > most || end > bytes.len() {
+        return null
+    }
+    if kind == 2 {
+        let took: ?usize = b.huffman->read(bytes[from..<end], mut b.tables[TABLES..])
+        if took == null {
+            return null
+        }
+        from += took
+    } else if !b.huffman.made {
+        return null
+    }
+    b->make_room(count)
+    var whole: bool = false
+    if form == 0 {
+        whole = b.huffman.decode(bytes, from, end, mut b.literals[..<count])
+    } else {
+        whole = b.huffman.decode_four(bytes, from, end, mut b.literals[..<count])
+    }
+    if !whole {
+        return null
+    }
+    return Literals{ inside: false, at: 0, count: count, next: end }
+}
+
+// Makes room for `count` literals.
+fn (b: mut Blocks)->make_room(count: usize) {
+    let size: usize = b.literals.len()
+    if size < count + SPARE {
+        b.literals->append_filled(count + SPARE - size, 0)
+    }
+}
+
+// Reads what comes before the sequences from `bytes[at..]`: their number, their codes and the
+// first states. Gives where their bits begin, or null if it is damaged.
+fn (b: mut Blocks)->read_head(run: mut Run, bytes: []u8, at: usize) ?usize {
+    var from: usize = at + 1
+    if from > bytes.len() {
+        return null
+    }
+    var count = usize(bytes[at])
+    if count == 255 {
+        from += 2
+        if from > bytes.len() {
+            return null
+        }
+        count = usize(u16.from_little_endian(bytes[(at + 1)..<from])) + 0x7F00
+    } else if count >= 128 {
+        from += 1
+        if from > bytes.len() {
+            return null
+        }
+        count = (count - 128) * 256 + usize(bytes[at + 1])
+    }
+    run.left = count
+    if count == 0 {
+        if from != bytes.len() {
+            return null
+        }
+        return from
+    }
+    if from == bytes.len() || (bytes[from] & 3) != 0 {
+        return null
+    }
+    let modes: u8 = bytes[from]
+    from += 1
+    let first: ?usize = Kind{
+        codes: LITERAL_LENGTHS,
+        given: GIVEN_LITERALS,
+        given_log: 6,
+        longest: 9,
+    }.read(mut b.tables[LITERALS..<MATCHES], mut b.literal, modes >> 6, bytes[from..])
+    if first == null {
+        return null
+    }
+    from += first
+    let second: ?usize = Kind{
+        codes: OFFSET_CODES,
+        given: GIVEN_OFFSETS,
+        given_log: 5,
+        longest: 8,
+    }.read(mut b.tables[OFFSETS..<LITERALS], mut b.offset, (modes >> 4) & 3, bytes[from..])
+    if second == null {
+        return null
+    }
+    from += second
+    let third: ?usize = Kind{
+        codes: MATCH_LENGTHS,
+        given: GIVEN_MATCHES,
+        given_log: 6,
+        longest: 9,
+    }.read(mut b.tables[MATCHES..<TABLES], mut b.length, (modes >> 2) & 3, bytes[from..])
+    if third == null {
+        return null
+    }
+    from += third
+    let opened: ?Backward = Backward.open(bytes, from, bytes.len())
+    if opened == null {
+        return null
+    }
+    run.from = opened
+    run.literal = usize(run.from->take(u64(b.literal)))
+    run.offset = usize(run.from->take(u64(b.offset)))
+    run.length = usize(run.from->take(u64(b.length)))
+    return from
+}

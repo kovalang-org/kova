@@ -1,0 +1,97 @@
+// xxHash64 with seed 0, whose low half is the checksum a zstd frame may end with.
+import std::math
+
+const PRIME_1: u64 = 0x9E3779B185EBCA87
+const PRIME_2: u64 = 0xC2B2AE3D27D4EB4F
+const PRIME_3: u64 = 0x165667B19E3779F9
+const PRIME_4: u64 = 0x85EBCA77C2B2AE63
+const PRIME_5: u64 = 0x27D4EB2F165667C5
+
+struct Hash64 {
+    lanes: [4]u64,
+    // The bytes after the last whole stripe of 32, `count % 32` of them.
+    rest: [32]u8,
+    count: u64,
+}
+
+fn Hash64.new() Hash64 {
+    return Hash64{
+        lanes: [PRIME_1 +% PRIME_2, PRIME_2, 0, 0 -% PRIME_1],
+        rest: [32]u8.filled(0),
+        count: 0,
+    }
+}
+
+fn (h: mut Hash64)->update(bytes: []u8) {
+    var at: usize = 0
+    let held = usize(h.count % 32)
+    h.count += u64(bytes.len())
+    if held > 0 {
+        at = 32 - held
+        if bytes.len() < at {
+            h.rest[held..<(held + bytes.len())] = bytes
+            return
+        }
+        h.rest[held..] = bytes[..<at]
+        h.lanes = stripes(h.lanes, h.rest)
+    }
+    let whole: usize = at + (bytes.len() - at) / 32 * 32
+    h.lanes = stripes(h.lanes, bytes[at..<whole])
+    h.rest[..<(bytes.len() - whole)] = bytes[whole..]
+}
+
+fn stripes(lanes: [4]u64, bytes: []u8) [4]u64 {
+    var a: u64 = lanes[0]
+    var b: u64 = lanes[1]
+    var c: u64 = lanes[2]
+    var d: u64 = lanes[3]
+    for stripe in 0..<(bytes.len() / 32) {
+        let at: usize = stripe *% 32
+        let s: []u8 = bytes[at..<(at +% 32)]
+        a = round(a, u64.from_little_endian(s[0..<8]))
+        b = round(b, u64.from_little_endian(s[8..<16]))
+        c = round(c, u64.from_little_endian(s[16..<24]))
+        d = round(d, u64.from_little_endian(s[24..<32]))
+    }
+    return [a, b, c, d]
+}
+
+fn round(lane: u64, input: u64) u64 {
+    return math::rotate_left(lane +% (input *% PRIME_2), 31) *% PRIME_1
+}
+
+fn (h: Hash64).digest() u64 {
+    var hash: u64 = PRIME_5
+    if h.count >= 32 {
+        hash = (
+            math::rotate_left(h.lanes[0], 1)
+            +% math::rotate_left(h.lanes[1], 7)
+            +% math::rotate_left(h.lanes[2], 12)
+            +% math::rotate_left(h.lanes[3], 18)
+        )
+        for lane in h.lanes {
+            hash = ((hash ^ round(0, lane)) *% PRIME_1) +% PRIME_4
+        }
+    }
+    hash +%= h.count
+    let held = usize(h.count % 32)
+    var at: usize = 0
+    for at + 8 <= held {
+        hash ^= round(0, u64.from_little_endian(h.rest[at..<(at + 8)]))
+        hash = (math::rotate_left(hash, 27) *% PRIME_1) +% PRIME_4
+        at += 8
+    }
+    if at + 4 <= held {
+        hash ^= u64(u32.from_little_endian(h.rest[at..<(at + 4)])) *% PRIME_1
+        hash = (math::rotate_left(hash, 23) *% PRIME_2) +% PRIME_3
+        at += 4
+    }
+    for at < held {
+        hash ^= u64(h.rest[at]) *% PRIME_5
+        hash = math::rotate_left(hash, 11) *% PRIME_1
+        at += 1
+    }
+    hash = (hash ^ (hash >> 33)) *% PRIME_2
+    hash = (hash ^ (hash >> 29)) *% PRIME_3
+    return hash ^ (hash >> 32)
+}

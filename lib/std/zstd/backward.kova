@@ -1,0 +1,86 @@
+// Bits read from the end of a run of bytes to its start, as zstd's Huffman and FSE streams are.
+
+// Where a reader of bits stands in `bytes`, which has at least 8 bytes. Every function takes the
+// same `bytes`, as a struct can't hold them.
+struct Backward {
+    // The next bits, the first one highest, and zeros where bits before `bytes` would be.
+    word: u64,
+    // How many bits were taken from the 8 bytes at `pos`.
+    used: u64,
+    pos: usize,
+}
+
+// A reader of the bits of `bytes[begin..<end]`, or null if they have no end: the last byte's
+// highest 1 is where they stop. `end` is at least 2, as something always comes before such bits.
+fn Backward.open(bytes: []u8, begin: usize, end: usize) ?Backward {
+    if end <= begin || bytes[end - 1] == 0 {
+        return null
+    }
+    var used: u64 = u64(9 - bit_length(u32(bytes[end - 1])))
+    var pos: usize = 0
+    if end >= 8 {
+        pos = end - 8
+    } else {
+        used += u64(8 - end) * 8
+    }
+    let word: u64 = u64.from_little_endian(bytes[pos..<(pos + 8)])
+    return Backward{ word: word << used, used: used, pos: pos }
+}
+
+// How many bits of `bytes` are left, those before the reader's own included, less 57: the next 57 are
+// then in the 8 bytes at an eighth of it. Fewer make it wrap, past any bytes.
+fn (b: Backward).place() usize {
+    return b.pos * 8 + 7 -% usize(b.used)
+}
+
+// The reader at such a place, with no bits ready.
+fn Backward.at(place: usize) Backward {
+    let bits: usize = place +% 57
+    var pos: usize = 0
+    if bits >= 64 {
+        pos = (bits + 7) / 8 - 8
+    }
+    return Backward{ word: 0, used: u64(pos * 8 + 64 - bits), pos: pos }
+}
+
+// Makes at least 57 bits ready, or all there are.
+fn (b: mut Backward)->refill(bytes: []u8) {
+    var back = usize(b.used >> 3)
+    if back > b.pos {
+        back = b.pos
+    }
+    b.pos -= back
+    b.used -= u64(back) * 8
+    b.word = 0
+    if b.used < 64 {
+        b.word = u64.from_little_endian(bytes[b.pos..<(b.pos + 8)]) << b.used
+    }
+}
+
+// The next `n` bits, at most 56.
+fn (b: mut Backward)->take(n: u64) u64 {
+    let got: u64 = (b.word >> 1) >> (63 - n)
+    b.word <<= n
+    b.used += n
+    return got
+}
+
+fn (b: mut Backward)->skip(n: u64) {
+    b.word <<= n
+    b.used += n
+}
+
+// How many bits are left of those from `begin` on, or null if more than those were taken.
+fn (b: Backward).left(begin: usize) ?usize {
+    let ready: usize = b.pos * 8 + 64
+    let taken: usize = usize(b.used) + begin * 8
+    if taken > ready {
+        return null
+    }
+    return ready - taken
+}
+
+// The bits `x` takes: 0 for 0, 1 for 1, 4 for 8. The exponent of a float says it without a loop.
+fn bit_length(x: u32) usize {
+    return usize(f64.to_bits(f64(u64(x) * 2 + 1)) >> 52) -% 1023
+}

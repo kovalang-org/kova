@@ -1,0 +1,299 @@
+import std
+import std::fs
+import std::hex
+import std::testing
+import std::zstd
+
+fn load(name: String, io: std::Io) List<u8>!std::IoError {
+    var file = try fs::FileReader.open("testdata/${name}", io)
+    return List<u8>.from(try file->read_all(1024 * 1024, io))
+}
+
+// What `text`, hexadecimal digits in groups, stands for.
+fn raw(text: String) List<u8>!std::DecodeError {
+    var digits = ""
+    for word in text.words() {
+        digits->append(word)
+    }
+    return try hex::decode(digits)
+}
+
+// A frame of `head`, what follows its magic number up to its blocks, and `blocks`.
+fn frame(head: []u8, blocks: []u8) List<u8> {
+    var out = List<u8>.from(MAGIC)
+    out->append(head)
+    out->append(blocks)
+    return out
+}
+
+// "abc" as a last block.
+const ABC: [6]u8 = [0x19, 0, 0, 'a', 'b', 'c']
+
+test "files that zstd made, at three levels" (sim: testing::World) {
+    let plain: List<u8> = try load("log.txt", sim.io())
+    // Level 3 was given a stream: no size, and no checksum.
+    for level in [_]u32([1, 3, 22]) {
+        let zst: List<u8> = try load("log-${level}.zst", sim.io())
+        testing::expect(try zstd::decompress(zst, plain.len()) == plain)
+        testing::expect(
+            zstd::decompress(zst, plain.len() - 1).error == std::DecompressError.TooLarge,
+        )
+    }
+}
+
+test "the largest codes there are" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    // More than 16 KiB of literals in one block, of all 256 bytes.
+    let wide: List<u8> = try load("wide.zst", io)
+    testing::expect((try zstd::decompress(wide, 100_000)).len() == 17_256)
+    // Two blocks that no compressor makes. In the first each sequence takes all the bits it can for
+    // its next states, 26, and 38 more for its lengths and its offset. The codes of the second are
+    // small, and most of their symbols are rarer than one part. The checksum says that all is right.
+    let states: List<u8> = try load("states.zst", io)
+    testing::expect((try zstd::decompress(states, 1_000_000)).len() == 431_381)
+}
+
+test "every prefix of a file is cut short" (sim: testing::World) {
+    let zst: List<u8> = try load("flushed.zst", sim.io())
+    testing::expect((try zstd::decompress(zst, 4000)).len() == 4000)
+    for n in 0..<zst.len() {
+        testing::expect(zstd::decompress(zst[..<n], 5000).error == std::DecompressError.Truncated)
+    }
+}
+
+test "joined files are one, and nothing else may follow" (sim: testing::World) {
+    let zst: List<u8> = try load("flushed.zst", sim.io())
+    var joined: List<u8> = zst.clone()
+    // A frame to be skipped, of 3 bytes.
+    joined->append([0x5A, 0x2A, 0x4D, 0x18, 3, 0, 0, 0, 1, 2, 3])
+    joined->append(zst.clone())
+    let both: List<u8> = try zstd::decompress(joined, 8000)
+    testing::expect(both.len() == 8000 && both[..<4000] == both[4000..])
+    testing::expect(zstd::decompress(joined, 7999).error == std::DecompressError.TooLarge)
+    for text in ["00", "00 00 00 00", "28 b6", "28 b5", "5f 2a 4d"] {
+        let tail: List<u8> = try raw(text)
+        var more: List<u8> = zst.clone()
+        more->append(own tail)
+        var why: std::DecompressError = std::DecompressError.Corrupt
+        if text == "28 b5" || text == "5f 2a 4d" {
+            why = std::DecompressError.Truncated
+        }
+        testing::expect(zstd::decompress(more, 8000).error == why)
+    }
+}
+
+test "nothing at all is cut short, and other formats are damaged" {
+    testing::expect(zstd::decompress([], 10).error == std::DecompressError.Truncated)
+    testing::expect(zstd::decompress("H", 10).error == std::DecompressError.Corrupt)
+    testing::expect(zstd::decompress("{\"id\": 1}", 10).error == std::DecompressError.Corrupt)
+    // gzip, and zstd before its version 0.8.
+    testing::expect(zstd::decompress([0x1F, 0x8B, 8], 10).error == std::DecompressError.Corrupt)
+    testing::expect(
+        zstd::decompress([0x27, 0xB5, 0x2F, 0xFD, 0], 10).error == std::DecompressError.Corrupt,
+    )
+}
+
+test "skipped frames alone are nothing" {
+    for low in 0..<16 {
+        let skipped: [10]u8 = [u8(0x50 + low), 0x2A, 0x4D, 0x18, 2, 0, 0, 0, 7, 7]
+        testing::expect((try zstd::decompress(skipped, 0)).len() == 0)
+        testing::expect(zstd::decompress(skipped[..<9], 0).error == std::DecompressError.Truncated)
+    }
+}
+
+test "a wrong checksum" (sim: testing::World) {
+    let zst: List<u8> = try load("log-1.zst", sim.io())
+    for back in 1..=4 {
+        var wrong: List<u8> = zst.clone()
+        wrong[zst.len() - back] ^= 0x10
+        testing::expect(zstd::decompress(wrong, 100_000).error == std::DecompressError.Corrupt)
+    }
+}
+
+test "what a frame claims to hold, in each size of its field" {
+    let abc: List<u8> = frame([0x20, 3], ABC)
+    testing::expect(try zstd::decompress(abc, 3) == [_]u8(['a', 'b', 'c']))
+    // Fewer bytes than claimed, and more.
+    for claim in [_]u8([0, 2, 4]) {
+        testing::expect(
+            zstd::decompress(frame([0x20, claim], ABC), 10).error == std::DecompressError.Corrupt,
+        )
+    }
+    // In 4 and 8 bytes, beside a window; 2 bytes begin at 256.
+    let window: [6]u8 = [0x80, 0, 3, 0, 0, 0]
+    testing::expect((try zstd::decompress(frame(window, ABC), 3)).len() == 3)
+    let long: [10]u8 = [0xC0, 0, 3, 0, 0, 0, 0, 0, 0, 0]
+    testing::expect((try zstd::decompress(frame(long, ABC), 3)).len() == 3)
+    // 300 times 'z'.
+    let some: List<u8> = frame([0x40, 0, 44, 0], [0x63, 9, 0, 'z'])
+    testing::expect(try zstd::decompress(some, 300) == List<u8>.filled(300, 'z'))
+    // Over the limit it is refused at once, though the rest of the frame is not there.
+    let huge: List<u8> = frame([0xC0, 0, 0, 0, 0, 0, 0, 0, 0, 0x80], [])
+    testing::expect(zstd::decompress(huge, 1_000_000_000).error == std::DecompressError.TooLarge)
+    // Under it, it is believed no more than the data gives reason to.
+    let large: List<u8> = frame([0xC0, 0, 0, 0, 0, 0, 0, 1, 0, 0], ABC)
+    testing::expect(zstd::decompress(large, usize.MAX).error == std::DecompressError.Corrupt)
+}
+
+test "a dictionary can't be given, and the format's free bits" {
+    // A name of 1, 2 and 4 bytes, then a frame that names the dictionary 0: none.
+    let unsupported: std::DecompressError = std::DecompressError.Unsupported
+    testing::expect(zstd::decompress(frame([0x21, 9, 3], ABC), 3).error == unsupported)
+    testing::expect(zstd::decompress(frame([0x22, 0, 9, 3], ABC), 3).error == unsupported)
+    testing::expect(zstd::decompress(frame([0x23, 0, 0, 0, 9, 3], ABC), 3).error == unsupported)
+    testing::expect((try zstd::decompress(frame([0x22, 0, 0, 3], ABC), 3)).len() == 3)
+    // One bit means nothing yet, and one must be zero.
+    testing::expect((try zstd::decompress(frame([0x30, 3], ABC), 3)).len() == 3)
+    testing::expect(
+        zstd::decompress(frame([0x28, 3], ABC), 3).error == std::DecompressError.Corrupt,
+    )
+    // The widest window there is, 3.75 TB: one that is never filled costs nothing.
+    testing::expect((try zstd::decompress(frame([0, 0xFF], ABC), 3)).len() == 3)
+}
+
+test "blocks that break a rule" {
+    for text in [
+        "07 00 00",  // a kind that is kept for later
+        "09 20 00",  // more than the window, 1 KiB, holds
+        "03 40 00 61",  // the same, of a repeated byte
+        "05 00 00",  // a compressed block without a byte
+        "0d 00 00 00",  // one that ends before its number of sequences
+        "1d 00 00 20 61 00",  // more literals than bytes
+        "2d 00 00 53 40 00 01 00",  // literals by the code of a block before, where there is none
+        "15 00 00 00 01",  // a sequence without its codes
+        "1d 00 00 00 01 00",  // sequences without bits
+        "25 00 00 00 01 fc 01",  // codes of the block before, where there is none
+        "1d 00 00 00 00 00",  // bytes after the last sequence
+        "45 00 00 08 00 02 00 2f 43 0b ae",  // an offset of 0
+        "55 00 00 72 80 01 04 20 7e 1f 02 aa 00",  // Huffman weights cut short
+        "3d 00 00 82 c0 00 01 00 01 00",  // and the odds of those weights
+        "f5 00 00 82 80 06 18 10 fe ff ff ff ff ff ff ff ff ff ff ff ff ff ff ff ff ff ff ff ff 0f 00 01 00",  // odds for too many weights
+        "65 00 00 12 00 02 06 10 fe 27 7e 00 04 03 00",  // weights of 16 and 17
+        "45 00 00 12 00 01 82 bb 11 03 00",  // a code of 12 bits
+        "3d 00 00 12 c0 00 81 13 03 00",  // one that a last weight can't fill
+        "3d 00 00 12 c0 00 80 20 03 00",  // one said to have 2 bits that has 1
+        "45 00 00 02 07 01 82 12 30 85 00",  // literals that take each bit up to the block's front
+        "85 00 00 56 00 03 80 10 01 00 01 00 01 00 01 01 01 01 00",  // 5 literals in four streams
+        "95 00 00 68 48 65 6c 6c 6f 20 57 6f 72 6c 64 21 0a 80 00 00 00",  // bytes past the end
+        "3d 00 00 00 01 54 00 02 00 00",  // bits without the mark of their end
+        "3d 00 00 00 01 54 24 02 00 01",  // no such code for literals
+        "3d 00 00 00 01 54 00 02 35 01",  // nor for a match
+        "3d 00 00 00 01 54 00 20 00 01",  // nor for an offset
+        "45 00 00 08 61 01 55 01 00 00 01",  // bits of the codes' kinds that must be zero
+        "45 00 00 08 61 01 56 01 00 00 01",
+        "5d 00 00 08 61 01 64 01 e4 ff 00 00 00 01",  // 512 states for offsets
+        "3d 00 00 00 01 54 00 00 00 01",  // a match before the first byte
+        "45 00 00 08 61 01 54 01 00 00 03",  // more bits than the sequence takes
+        "45 00 00 08 61 01 54 02 00 00 01",  // more literals than there are
+    ] {
+        let zst: List<u8> = frame([0, 0], try raw(text))
+        let data: List<u8>!std::DecompressError = zstd::decompress(zst, 100_000)
+        if data.error != std::DecompressError.Corrupt {
+            panic("${text} isn't refused")
+        }
+    }
+}
+
+struct Odd {
+    hex: String,
+    plain: String,
+}
+
+test "blocks that are odd but right" {
+    for odd in [
+        Odd{ hex: "01 00 00", plain: "" },
+        Odd{ hex: "03 00 00 61", plain: "" },  // no times 'a'
+        Odd{ hex: "15 00 00 00 00", plain: "" },  // no literals and no sequences
+        Odd{ hex: "3d 00 00 02 c0 00 80 10 01 00", plain: "" },  // a Huffman code, and no literals
+        Odd{
+            hex: "85 00 00 68 48 65 6c 6c 6f 20 57 6f 72 6c 64 21 0a 80 00",
+            plain: "Hello World!\n",
+        },
+        Odd{ hex: "1d 00 00 19 61 00", plain: "aaa" },
+        Odd{ hex: "45 00 00 08 61 01 54 01 00 00 01", plain: "aaaa" },  // the offset used last, 1 at first
+    ] {
+        let zst: List<u8> = frame([0, 0], try raw(odd.hex))
+        let data: List<u8>!std::DecompressError = zstd::decompress(zst, 100)
+        if data.error != null || data != odd.plain.bytes() {
+            panic("${odd.hex} isn't ${odd.plain}")
+        }
+    }
+}
+
+test "a code that no literal used serves the next block" {
+    let blocks: List<u8> = try raw("3c 00 00 02 c0 00 80 10 01 00 35 00 00 83 80 00 00 01 00")
+    testing::expect(try zstd::decompress(frame([0, 0], blocks), 8) == List<u8>.filled(8, 0))
+}
+
+test "a frame begins without the codes of the one before" {
+    // An 'a' and a match of 3, each of its three codes named; and a Huffman code.
+    let codes: List<u8> = frame([0, 0], try raw("45 00 00 08 61 01 54 01 00 00 01"))
+    let tree: List<u8> = frame([0, 0], try raw("3d 00 00 02 c0 00 80 10 01 00"))
+    testing::expect((try zstd::decompress(codes, 4)).len() == 4)
+    for text in [
+        "3d 00 00 08 61 01 d4 00 00 01",  // the code of literals once more
+        "3d 00 00 08 61 01 74 01 00 01",  // that of offsets
+        "3d 00 00 08 61 01 5c 01 00 01",  // that of matches
+        "35 00 00 83 80 00 00 01 00",  // the Huffman code
+    ] {
+        var joined: List<u8> = codes.clone()
+        joined->append(tree.clone())
+        joined->append(frame([0, 0], try raw(text)))
+        testing::expect(zstd::decompress(joined, 100).error == std::DecompressError.Corrupt)
+    }
+    // Within a frame each of them serves again.
+    let again: List<u8> = try raw("44 00 00 08 61 01 54 01 00 00 01 2d 00 00 08 61 01 fc 01")
+    testing::expect(try zstd::decompress(frame([0, 0], again), 8) == List<u8>.filled(8, 'a'))
+}
+
+test "an empty block after the last byte the limit lets through" {
+    for text in [
+        "01 00 00",
+        "03 00 00 61",
+        "15 00 00 00 00",
+        "1d 00 00 00 80 00",  // the number of sequences, 0, in two bytes
+        "35 00 00 0d 00 00 61 80 00",  // no times 'a' as literals, their number in three
+        "3d 00 00 02 c0 00 80 10 01 00",
+        "35 02 00 02 80 10 ff 11 11 11 11 11 11 11 11 11 11 11 11 11 11 11 11 11 11 11 11 11 11 11 11 11 11 11 11 11 11 11 11 11 11 11 11 11 11 11 11 11 11 11 11 11 11 11 11 11 11 11 11 11 11 11 11 11 11 11 11 11 11 11 11 01 00",
+    ] {
+        var blocks = List<u8>.from([0x18, 0, 0, 'a', 'b', 'c'])
+        blocks->append(try raw(text))
+        let data: List<u8>!std::DecompressError = zstd::decompress(frame([0, 0], blocks), 3)
+        if data.error != null || data != "abc".bytes() {
+            panic("${text} isn't taken")
+        }
+    }
+}
+
+test "a frame of no bytes has no byte to repeat" {
+    testing::expect((try zstd::decompress(frame([0x20, 0], [1, 0, 0]), 0)).len() == 0)
+    testing::expect(
+        zstd::decompress(frame([0x20, 0], [3, 0, 0, 'a']), 0).error == std::DecompressError.Corrupt,
+    )
+}
+
+test "a bomb stops at the limit" {
+    let zst: List<u8> = bomb(800)
+    testing::expect(zst.len() < 4000)
+    let size: usize = 800 * BLOCK
+    for limit in [_]usize([0, 1, 1000, 65_536, 1_000_000, size - 1]) {
+        testing::expect(zstd::decompress(zst, limit).error == std::DecompressError.TooLarge)
+    }
+    testing::expect((try zstd::decompress(zst, size)).len() == size)
+    testing::expect((try zstd::decompress(zst, usize.MAX)).len() == size)
+}
+
+test "many empty frames and blocks" {
+    var frames = List<u8>.new()
+    for _ in 0..<1000 {
+        frames->append(frame([0x20, 0], [1, 0, 0]))
+    }
+    testing::expect((try zstd::decompress(frames, 0)).len() == 0)
+    var blocks = List<u8>.new()
+    for _ in 0..<1000 {
+        // One as it is, one repeated and one compressed.
+        blocks->append([0, 0, 0, 2, 0, 0, 7, 0x14, 0, 0, 0, 0])
+    }
+    blocks->append([1, 0, 0])
+    testing::expect((try zstd::decompress(frame([0, 0], blocks), 0)).len() == 0)
+}

@@ -1,0 +1,259 @@
+import std
+import std::zstd
+import std::testing
+
+// A stream that gives `bytes` in pieces of at most `most` bytes, and fails as told.
+struct Pieces implements std::Reader {
+    bytes: List<u8>,
+    at: usize,
+    most: usize,
+    // The error of the read at each place, once.
+    stops: List<Stop>,
+    // Places no piece reaches past.
+    ends: List<usize>,
+}
+
+struct Stop {
+    at: usize,
+    why: std::IoError,
+}
+
+fn Pieces.new(bytes: []u8, most: usize) Pieces {
+    return Pieces{
+        bytes: bytes.clone(),
+        at: 0,
+        most: most,
+        stops: List<Stop>.new(),
+        ends: List<usize>.new(),
+    }
+}
+
+fn (p: mut Pieces)->read(buf: mut []u8, _: std::Io) ?[]u8!std::IoError in buf {
+    let stop: ?Stop = p.stops.get(0)
+    if stop != null && stop.at <= p.at {
+        p.stops->pop_first()
+        return stop.why
+    }
+    var n: usize = p.most
+    if n > buf.len() {
+        n = buf.len()
+    }
+    if n > p.bytes.len() - p.at {
+        n = p.bytes.len() - p.at
+    }
+    for end in p.ends {
+        if p.at < end && n > end - p.at {
+            n = end - p.at
+        }
+    }
+    if n == 0 {
+        return null
+    }
+    buf[..<n] = p.bytes[p.at..<(p.at + n)]
+    p.at += n
+    return buf[..<n]
+}
+
+// All that `from` gives, by reads into `size` bytes.
+fn read_all(from: mut zstd::Reader<Pieces>, size: usize, io: std::Io) List<u8>!std::IoError {
+    var out = List<u8>.new()
+    var buf = List<u8>.filled(size, 0)
+    for let part = try from->read(mut buf, io) {
+        testing::expect(part.len() > 0)
+        out->append(part)
+    }
+    return out
+}
+
+test "any split of the input and of the output gives the same bytes" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    let plain: List<u8> = try load("log.txt", io)
+    for name in ["log-1.zst", "log-3.zst", "log-22.zst", "flushed.zst"] {
+        let zst: List<u8> = try load(name, io)
+        let want: List<u8> = try zstd::decompress(zst, plain.len())
+        testing::expect(plain.starts_with(want))
+        for most in [_]usize([1, 2, 7, 100, 4096, 100_000]) {
+            for size in [_]usize([1, 13, 4096, 100_000]) {
+                var from = zstd::Reader<Pieces>.new(Pieces.new(zst, most), u64(plain.len()))
+                testing::expect(try read_all(mut from, size, io) == want)
+            }
+        }
+    }
+}
+
+test "a stop of `io` between any two bytes changes nothing" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    let zst: List<u8> = try load("flushed.zst", io)
+    let want: List<u8> = try zstd::decompress(zst, 4000)
+    for at in 0..=zst.len() {
+        var pieces = Pieces.new(zst, 1)
+        pieces.stops->push(Stop{ at: at, why: std::IoError.TimedOut })
+        pieces.stops->push(Stop{ at: at, why: std::IoError.Cancelled })
+        var from = zstd::Reader<Pieces>.new(own pieces, 4000)
+        var out = List<u8>.new()
+        testing::expect(read_on(mut from, mut out, io) == std::IoError.TimedOut)
+        testing::expect(want[..<out.len()] == out)
+        testing::expect(read_on(mut from, mut out, io) == std::IoError.Cancelled)
+        testing::expect(read_on(mut from, mut out, io) == null)
+        testing::expect(out == want)
+    }
+}
+
+// Reads into `out` until the end, null, or an error.
+fn read_on(from: mut zstd::Reader<Pieces>, out: mut List<u8>, io: std::Io) ?std::IoError {
+    var buf = [300]u8.filled(0)
+    for {
+        let part: ?[]u8!std::IoError = from->read(mut buf, io)
+        if part.error != null {
+            return part.error
+        }
+        if part == null {
+            return null
+        }
+        out->append(part)
+    }
+}
+
+test "what was flushed is given before the stream is read again" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    let zst: List<u8> = try load("flushed.zst", io)
+    var pieces = Pieces.new(zst, 100_000)
+    // The stream stops after each of the two blocks that a flush ended, and at its end.
+    let ends = List<usize>.from([470, 700, zst.len()])
+    pieces.ends = ends.clone()
+    for end in ends {
+        pieces.stops->push(Stop{ at: end, why: std::IoError.TimedOut })
+    }
+    var from = zstd::Reader<Pieces>.new(own pieces, 4000)
+    var out = List<u8>.new()
+    for size in [_]usize([1000, 1500, 4000]) {
+        testing::expect(read_on(mut from, mut out, io) == std::IoError.TimedOut)
+        testing::expect(out.len() == size)
+    }
+    testing::expect(read_on(mut from, mut out, io) == null)
+}
+
+test "the limit is on all it gives, and sticks" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    let zst: List<u8> = bomb(10)
+    let size: usize = 10 * BLOCK
+    for limit in [_]usize([0, 1, 1000, 131_071, 131_072, 131_073, size - 1]) {
+        var from = zstd::Reader<Pieces>.new(Pieces.new(zst, 4096), u64(limit))
+        var out = List<u8>.new()
+        testing::expect(read_on(mut from, mut out, io) == std::IoError.TooLarge)
+        testing::expect(out.len() == limit)
+        testing::expect(read_on(mut from, mut out, io) == std::IoError.TooLarge)
+    }
+    for limit in [u64(size), u64.MAX] {
+        var from = zstd::Reader<Pieces>.new(Pieces.new(zst, 4096), limit)
+        testing::expect((try read_all(mut from, 10_000, io)).len() == size)
+        // The end stays the end.
+        var buf = [10]u8.filled(0)
+        testing::expect(try from->read(mut buf, io) == null)
+    }
+}
+
+test "damage and the stream's own failure stick" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    var zst: List<u8> = try load("log-1.zst", io)
+    zst->push(0)
+    var from = zstd::Reader<Pieces>.new(Pieces.new(zst, 4096), u64.MAX)
+    var out = List<u8>.new()
+    for _ in 0..<2 {
+        testing::expect(read_on(mut from, mut out, io) == std::IoError.Corrupt)
+        // All of the data came before what follows it was looked at.
+        testing::expect(out == try load("log.txt", io))
+    }
+    var pieces = Pieces.new(zst, 4096)
+    pieces.stops->push(Stop{ at: 4096, why: std::IoError.Reset })
+    var broken = zstd::Reader<Pieces>.new(own pieces, u64.MAX)
+    for _ in 0..<2 {
+        testing::expect(read_on(mut broken, mut out, io) == std::IoError.Reset)
+    }
+}
+
+test "a stopped `io` is seen before bytes that need no reading" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    var from = zstd::Reader<Pieces>.new(Pieces.new(bomb(10), 100_000), u64.MAX)
+    var buf = [100]u8.filled(0)
+    let first: ?[]u8 = try from->read(mut buf, io)
+    testing::expect(first != null && first.len() == 100)
+    testing::expect(from->read(mut buf, io.within(0ms)).error == std::IoError.TimedOut)
+    let second: ?[]u8 = try from->read(mut buf, io)
+    testing::expect(second != null && second.len() == 100)
+}
+
+test "lines, and a line over the limit" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    let plain: List<u8> = try load("log.txt", io)
+    let zst: List<u8> = try load("log-22.zst", io)
+    var lines = std::BufferedReader<zstd::Reader<Pieces>>.new(
+        zstd::Reader<Pieces>.new(Pieces.new(zst, 1000), u64.MAX),
+    )
+    var at: usize = 0
+    for let line = try lines->read_line(1000, io) {
+        testing::expect(plain[at..<(at + line.len())] == line.bytes())
+        at += line.len() + 1
+    }
+    testing::expect(at == plain.len())
+    var few = std::BufferedReader<zstd::Reader<Pieces>>.new(
+        zstd::Reader<Pieces>.new(Pieces.new(zst, 1000), 10),
+    )
+    testing::expect(few->read_line(1000, io).error == std::IoError.TooLarge)
+}
+
+test "a `buf` of no bytes" (
+    sim: testing::World,
+) panics "input->read(mut buf, io) with a `buf` of no bytes" {
+    var from = zstd::Reader<Pieces>.new(Pieces.new([], 100), 1)
+    var buf = List<u8>.new()
+    testing::expect(try from->read(mut buf, sim.io()) == null)
+}
+
+test "every prefix ends too early" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    let zst: List<u8> = try load("flushed.zst", io)
+    for n in 0..<zst.len() {
+        var from = zstd::Reader<Pieces>.new(Pieces.new(zst[..<n], 300), 4000)
+        testing::expect(read_all(mut from, 700, io).error == std::IoError.UnexpectedEof)
+    }
+}
+
+test "what a frame claims is held against what is left of the limit" (sim: testing::World) {
+    // 300 bytes of 'z' whose number the frame gives, twice.
+    let one: [12]u8 = [0x28, 0xB5, 0x2F, 0xFD, 0x40, 0, 44, 0, 0x63, 9, 0, 'z']
+    var zst = List<u8>.from(one)
+    zst->append(one)
+    var from = zstd::Reader<Pieces>.new(Pieces.new(zst, 1), 599)
+    var out = List<u8>.new()
+    testing::expect(read_on(mut from, mut out, sim.io()) == std::IoError.TooLarge)
+    // Nothing of the second one is given.
+    testing::expect(out == List<u8>.filled(300, 'z'))
+    var enough = zstd::Reader<Pieces>.new(Pieces.new(zst, 1), 600)
+    testing::expect((try read_all(mut enough, 1000, sim.io())).len() == 600)
+}
+
+test "a window over 128 MiB, and a dictionary" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    // 128 MiB, and an eighth more.
+    for window in [_]u8([0x88, 0x89]) {
+        var t = Twin.new(window)
+        t->filled(100, 'a')
+        t->end()
+        testing::expect(try zstd::decompress(t.bytes, 100) == t.plain)
+        var from = zstd::Reader<Pieces>.new(Pieces.new(t.bytes, 100), 100)
+        var out = List<u8>.new()
+        let end: ?std::IoError = read_on(mut from, mut out, io)
+        if window == 0x88 {
+            testing::expect(end == null && out == t.plain)
+        } else {
+            testing::expect(end == std::IoError.Unsupported && out.len() == 0)
+        }
+    }
+    let named: [12]u8 = [0x28, 0xB5, 0x2F, 0xFD, 0x21, 9, 3, 0x19, 0, 0, 'a', 'b']
+    var other = zstd::Reader<Pieces>.new(Pieces.new(named, 100), 100)
+    var none = List<u8>.new()
+    for _ in 0..<2 {
+        testing::expect(read_on(mut other, mut none, io) == std::IoError.Unsupported)
+    }
+}

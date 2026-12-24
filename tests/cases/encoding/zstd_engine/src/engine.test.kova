@@ -1,0 +1,108 @@
+import std::math
+import std::testing
+import std::zstd
+
+// The number a frame begins with, and a window of 1 KiB.
+const HEAD: [6]u8 = [0x28, 0xB5, 0x2F, 0xFD, 0, 0]
+
+test "a step begins at most 64 frames and blocks in all" {
+    // Frames of one empty block, skipped ones, or one of empty blocks: input without output.
+    let whole: [9]u8 = [0x28, 0xB5, 0x2F, 0xFD, 0, 0, 1, 0, 0]
+    let skipped: [8]u8 = [0x50, 0x2A, 0x4D, 0x18, 0, 0, 0, 0]
+    for kind in 0..<3 {
+        var input = List<u8>.new()
+        if kind == 2 {
+            input->append(HEAD)
+        }
+        for _ in 0..<200 {
+            match kind {
+                0 => input->append(whole)
+                1 => input->append(skipped)
+                _ => input->append([0, 0, 0])
+            }
+        }
+        let most: usize = [_]usize([64 * 9, 64 * 8, HEAD.len() + 64 * 3])[kind]
+        var frames = zstd::Frames.new(u64.MAX)
+        var out = [16]u8.filled(0)
+        var read: usize = 0
+        for read < input.len() {
+            let step = frames->step(input[read..], mut out, 0)
+            testing::expect(step.read > 0 && step.read <= most && step.wrote == 0)
+            read += step.read
+            if read < input.len() {
+                testing::expect("${step.halt}" == "codec::Halt.Pause")
+            }
+        }
+        testing::expect(
+            "${frames->step([], mut out, 0).halt}" == "codec::Halt.Input"
+            && frames.may_end() == (kind != 2),
+        )
+    }
+}
+
+test "what a frame claims is known before there is any of it" {
+    var frames = zstd::Frames.new(u64.MAX)
+    var out = [16]u8.filled(0)
+    let input: [11]u8 = [0x28, 0xB5, 0x2F, 0xFD, 0x20, 2, 0x11, 0, 0, 'a', 'b']
+    let head = frames->step(input, mut out, 0)
+    testing::expect(head.read == 6 && head.wrote == 0 && frames.claimed() == 2)
+    let rest = frames->step(input[6..], mut out, 0)
+    testing::expect(rest.read == 5 && rest.wrote == 2 && frames.claimed() == 0)
+    testing::expect(frames.may_end() && out[..<2] == "ab".bytes())
+}
+
+test "a damaged frame stays so, and gives nothing after" {
+    var frames = zstd::Frames.new(u64.MAX)
+    var out = [16]u8.filled(0)
+    frames->step(HEAD, mut out, 0)
+    testing::expect("${frames->step([7, 0, 0], mut out, 0).halt}" == "codec::Halt.Corrupt")
+    let after = frames->step(HEAD, mut out, 0)
+    testing::expect("${after.halt}" == "codec::Halt.Corrupt" && after.read == 0)
+}
+
+test "the room a stream needs is its window, one block and some to spare" {
+    // 200 blocks of 1 KiB, each a byte repeated: past the first few the buffer grows no more.
+    var input = List<u8>.new()
+    for _ in 0..<200 {
+        input->append([0x02, 0x20, 0, 'a'])
+    }
+    var frames = zstd::Frames.new(u64.MAX)
+    var out = List<u8>.filled(16, 0)
+    frames->step(HEAD, mut out, 0)
+    var read: usize = 0
+    var filled: usize = 0
+    var given: usize = 0
+    for given < 200 * 1024 {
+        filled = frames->make_room(mut out, filled)
+        let step = frames->step(input[read..], mut out, filled)
+        read += step.read
+        filled += step.wrote
+        given += step.wrote
+    }
+    testing::expect(given == 200 * 1024)
+    testing::expect(out.len() <= 2 * 1024 + 2 * 48)
+}
+
+fn hash_of(first: []u8, second: []u8) u64 {
+    var hash = zstd::Hash64.new()
+    hash->update(first)
+    hash->update(second)
+    return hash.digest()
+}
+
+test "xxHash64, of any length and in any two parts" {
+    testing::expect(hash_of("", "") == 0xEF46DB3751D8E999)
+    testing::expect(hash_of("Nobody inspects ", "the spammish repetition") == 0xFBCEA83C8A378BF1)
+    var bytes = List<u8>.new()
+    // The digests of 0 to 100 bytes, folded into one that xxHash's own code made.
+    var all: u64 = 0
+    for n in 0..=100 {
+        let digest: u64 = hash_of(bytes, "")
+        for at in 0..<n {
+            testing::expect(hash_of(bytes[..<at], bytes[at..]) == digest)
+        }
+        all = math::rotate_left(all, 1) ^ digest
+        bytes->push(u8.wrap(n * 37 + 11))
+    }
+    testing::expect(all == 0xA023900550767526)
+}

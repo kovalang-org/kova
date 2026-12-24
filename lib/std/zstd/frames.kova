@@ -1,0 +1,553 @@
+// zstd's frames (RFC 8878 3.1): one after another, each a header, blocks, and a checksum of what
+// it decodes to where it has one. Frames to be skipped may stand between them.
+import std
+import std::codec
+
+const MAGIC: u32 = 0xFD2F_B528
+// The lowest 4 bits of a skipped frame's number are free.
+const SKIPPED: u32 = 0x184D_2A50
+
+// What the frame reads next.
+enum Part implements std::Equality {
+    // The number a frame begins with.
+    Magic,
+    // The byte that says how long the header is, and the rest of it.
+    Form,
+    Head,
+    // The size of a skipped frame, and its `left` bytes.
+    SkipSize,
+    Skip,
+    // A block's three bytes.
+    Block,
+    // `left` more bytes of a block that isn't compressed, or that repeats `field[0]`.
+    Raw,
+    Repeat,
+    // A compressed block of `size` bytes.
+    Compressed,
+    // The checksum.
+    Sum,
+    Broken,
+    Unsupported,
+}
+
+struct Frames implements codec::Decoder {
+    part: Part,
+    // The bytes of a field read so far, `got` of them.
+    field: [16]u8,
+    got: usize,
+    // Of the frame: its window, what it says it decodes to, how much it has so far, and whether a
+    // checksum follows.
+    window: u64,
+    claim: ?u64,
+    size: u64,
+    summed: bool,
+    sum: Hash64,
+    // The block being read is the frame's last one.
+    last: bool,
+    // The step stopped for want of room in the output.
+    short: bool,
+    left: usize,
+    blocks: Blocks,
+    // A compressed block that the input didn't hold whole, after 16 zeros.
+    gathered: List<u8>,
+    // The most a window may have.
+    widest: u64,
+    // Where the frame's output is in the caller's buffer.
+    reach: Reach,
+    // How many frames are whole.
+    whole: u64,
+}
+
+// The zeros before a gathered block, so that 8 bytes can be loaded at any of its last ones.
+const BEFORE: usize = 16
+// The most bytes a compressed block of no output has: the head of the literals, a Huffman code
+// that none of them uses, the mark that ends their bits, and the number of sequences in two bytes.
+const EMPTY: usize = 3 + 128 + 1 + 2
+
+fn Frames.new(widest: u64) Frames {
+    return Frames{
+        part: Part.Magic,
+        field: [16]u8.filled(0),
+        got: 0,
+        window: 0,
+        claim: null,
+        size: 0,
+        summed: false,
+        sum: Hash64.new(),
+        last: false,
+        short: false,
+        left: 0,
+        blocks: Blocks.new(),
+        gathered: List<u8>.new(),
+        widest: widest,
+        reach: Reach{ begin: 0, end: 0, older: 0, window: 0 },
+        whole: 0,
+    }
+}
+
+// Whether the input may end here: after a whole frame.
+fn (f: Frames).may_end() bool {
+    return f.part == Part.Magic && f.got == 0 && f.whole > 0
+}
+
+// How many more bytes the frame says it has.
+fn (f: Frames).claimed() u64 {
+    if f.claim == null {
+        return 0
+    }
+    return f.claim - f.size
+}
+
+// The caller's buffer grows as the output does, up to one window and one block, and is then
+// started over: what is written next goes to its front, and the older bytes stay where they are
+// until they are written over, when no match can reach them any more.
+fn (f: mut Frames)->make_room(output: mut List<u8>, filled: usize) usize {
+    if f.size == 0 && filled > 0 {
+        // Nothing before a frame's first byte is of use to it.
+        f.reach.begin = 0
+        return f->make_room(mut output, 0)
+    }
+    let size: usize = output.len()
+    let block: usize = f.most() + SPARE
+    if size - filled >= block {
+        return filled
+    }
+    let window: usize = f.reach.window
+    if filled >= window + SPARE {
+        // All of it is the frame's, which began at the front.
+        f.reach = Reach{ begin: 0, end: filled, older: window, window: window }
+        return 0
+    }
+    if f.short {
+        var room: usize = 2 * size
+        if room < filled + block {
+            room = filled + block
+        }
+        // At its full size once doubling would pass half of that, so the last step, whose old and new
+        // buffers are both there for a moment, isn't from nearly full to full.
+        let full: usize = window + SPARE + block
+        if room > full / 2 {
+            room = full
+        }
+        output->append_filled(room - size, 0)
+    }
+    return filled
+}
+
+// Decodes from the front of `input` into `out` from `at` on.
+fn (f: mut Frames)->step(input: []u8, out: mut []u8, at: usize) codec::Step {
+    var pos: usize = 0
+    var end: usize = at
+    var begun: usize = 0
+    f.short = false
+    for {
+        var halt: ?codec::Halt = null
+        match f.part {
+            Part.Magic => {
+                if begun == codec::HEADERS {
+                    halt = codec::Halt.Pause
+                } else {
+                    begun += 1
+                    halt = f->read_magic(input, mut pos)
+                }
+            }
+            Part.Form => {
+                if f->gather(1, input, mut pos) {
+                    f.left = head_size(f.field[0])
+                    f.part = Part.Head
+                } else {
+                    halt = codec::Halt.Input
+                }
+            }
+            Part.Head => {
+                halt = f->read_head(input, mut pos, end)
+                if halt == null {
+                    // The caller looks at what the frame claims before there is any of it.
+                    halt = codec::Halt.Pause
+                }
+            }
+            Part.SkipSize => {
+                if f->gather(4, input, mut pos) {
+                    f.left = usize(u32.from_little_endian(f.field[..<4]))
+                    f->next_part(Part.Skip)
+                } else {
+                    halt = codec::Halt.Input
+                }
+            }
+            Part.Skip => {
+                var n: usize = f.left
+                if n > input.len() - pos {
+                    n = input.len() - pos
+                }
+                pos += n
+                f.left -= n
+                if f.left == 0 {
+                    f->end_frame()
+                } else {
+                    halt = codec::Halt.Input
+                }
+            }
+            Part.Block => {
+                if begun == codec::HEADERS {
+                    halt = codec::Halt.Pause
+                } else {
+                    begun += 1
+                    halt = f->read_block(input, mut pos)
+                }
+            }
+            Part.Raw => halt = f->copy_raw(input, mut pos, mut out, mut end)
+            Part.Repeat => halt = f->repeat(input, mut pos, mut out, mut end)
+            Part.Compressed => halt = f->decode(input, mut pos, mut out, mut end)
+            Part.Sum => {
+                if !f->gather(4, input, mut pos) {
+                    halt = codec::Halt.Input
+                } else if u32.from_little_endian(f.field[..<4]) != u32.wrap(f.sum.digest()) {
+                    halt = codec::Halt.Corrupt
+                } else {
+                    f->end_frame()
+                }
+            }
+            Part.Broken => halt = codec::Halt.Corrupt
+            Part.Unsupported => halt = codec::Halt.Unsupported
+        }
+        if halt != null {
+            if halt == codec::Halt.Corrupt {
+                f.part = Part.Broken
+            } else if halt == codec::Halt.Output {
+                f.short = true
+            } else if halt == codec::Halt.Unsupported {
+                f.part = Part.Unsupported
+            }
+            return codec::Step{ read: pos, wrote: end - at, halt: halt }
+        }
+    }
+}
+
+fn (f: mut Frames)->next_part(part: Part) {
+    f.part = part
+    f.got = 0
+}
+
+fn (f: mut Frames)->end_frame() {
+    f.whole += 1
+    f->next_part(Part.Magic)
+}
+
+// Reads the bytes of a field of `size` bytes; false where the input ends before its last.
+fn (f: mut Frames)->gather(size: usize, input: []u8, pos: mut usize) bool {
+    let from: usize = pos
+    var n: usize = size - f.got
+    if n > input.len() - from {
+        n = input.len() - from
+    }
+    f.field[f.got..<(f.got + n)] = input[from..<(from + n)]
+    f.got += n
+    pos.* += n
+    return f.got == size
+}
+
+fn (f: mut Frames)->read_magic(input: []u8, pos: mut usize) ?codec::Halt {
+    let whole: bool = f->gather(4, input, mut pos)
+    // Every byte is checked as it comes: what isn't zstd is damaged, not cut short.
+    let magic: [4]u8 = u32.to_little_endian(MAGIC)
+    let skipped: [4]u8 = u32.to_little_endian(SKIPPED)
+    var frame = true
+    var skip = true
+    for i in 0..<f.got {
+        frame = frame && f.field[i] == magic[i]
+        if i == 0 {
+            skip = (f.field[0] & 0xF0) == skipped[0]
+        } else {
+            skip = skip && f.field[i] == skipped[i]
+        }
+    }
+    if !frame && !skip {
+        return codec::Halt.Corrupt
+    }
+    if !whole {
+        return codec::Halt.Input
+    }
+    if frame {
+        f->next_part(Part.Form)
+    } else {
+        f->next_part(Part.SkipSize)
+    }
+    return null
+}
+
+// How many bytes a header has whose first one is `form`.
+fn head_size(form: u8) usize {
+    var size: usize = 1
+    let single: bool = (form & 0x20) != 0
+    if !single {
+        size += 1
+    }
+    match form & 3 {
+        0 => {}
+        1 => size += 1
+        2 => size += 2
+        _ => size += 4
+    }
+    match form >> 6 {
+        0 => {
+            if single {
+                size += 1
+            }
+        }
+        1 => size += 2
+        2 => size += 4
+        _ => size += 8
+    }
+    return size
+}
+
+fn (f: mut Frames)->read_head(input: []u8, pos: mut usize, end: usize) ?codec::Halt {
+    let form: u8 = f.field[0]
+    if !f->gather(f.left, input, mut pos) {
+        return codec::Halt.Input
+    }
+    // A bit the format keeps for later: what it would mean can't be ignored.
+    if (form & 8) != 0 {
+        return codec::Halt.Corrupt
+    }
+    let size: usize = f.left
+    // The fields after the header's end are zero.
+    for i in size..<16 {
+        f.field[i] = 0
+    }
+    var at: usize = 1
+    let single: bool = (form & 0x20) != 0
+    if !single {
+        let log = u64(f.field[1] >> 3) + 10
+        f.window = (u64(1) << log) + (u64(1) << (log - 3)) * u64(f.field[1] & 7)
+        at += 1
+    }
+    var name: u32 = 0
+    match form & 3 {
+        0 => {}
+        1 => {
+            name = u32(f.field[at])
+            at += 1
+        }
+        2 => {
+            name = u32(u16.from_little_endian(f.field[at..<(at + 2)]))
+            at += 2
+        }
+        _ => {
+            name = u32.from_little_endian(f.field[at..<(at + 4)])
+            at += 4
+        }
+    }
+    f.claim = null
+    var claim: u64 = 0
+    for i in at..<size {
+        claim |= u64(f.field[i]) << (u64(i - at) * 8)
+    }
+    if (form >> 6) == 1 {
+        claim += 256
+    }
+    if single {
+        f.window = claim
+    }
+    // A dictionary is needed by its number, or the window is wider than the caller lets it be.
+    if name != 0 || f.window > f.widest {
+        return codec::Halt.Unsupported
+    }
+    if single || (form >> 6) != 0 {
+        f.claim = claim
+    }
+    f.size = 0
+    f.summed = (form & 4) != 0
+    f.sum = Hash64.new()
+    f.blocks->restart()
+    f.reach = Reach{ begin: end, end: 0, older: 0, window: usize(f.window) }
+    f->next_part(Part.Block)
+    return null
+}
+
+// The most bytes a block of the frame may have, compressed or not.
+fn (f: Frames).largest() usize {
+    if f.window < u64(BLOCK) {
+        return usize(f.window)
+    }
+    return BLOCK
+}
+
+// The most bytes the next block may decode to.
+fn (f: Frames).most() usize {
+    let most: usize = f.largest()
+    if f.claim != null && f.claimed() < u64(most) {
+        return usize(f.claimed())
+    }
+    return most
+}
+
+fn (f: mut Frames)->read_block(input: []u8, pos: mut usize) ?codec::Halt {
+    if !f->gather(3, input, mut pos) {
+        return codec::Halt.Input
+    }
+    f.last = (f.field[0] & 1) != 0
+    let kind: u8 = (f.field[0] >> 1) & 3
+    let size: usize = usize(f.field[0] >> 3) | (usize(f.field[1]) << 5) | (usize(f.field[2]) << 13)
+    // The largest block bounds what a block has in the input too: the byte to repeat is one too many
+    // where the window is 0.
+    let most: usize = f.largest()
+    if size > most || (kind == 1 && most == 0) || kind == 3 || (kind != 2 && !f.fits(u64(size))) {
+        return codec::Halt.Corrupt
+    }
+    f.left = size
+    match kind {
+        0 => f->next_part(Part.Raw)
+        1 => f->next_part(Part.Repeat)
+        _ => {
+            f->next_part(Part.Compressed)
+            f.gathered->clear()
+        }
+    }
+    return null
+}
+
+// Whether a block may decode to `size` bytes by what the frame claims, which its last one makes
+// whole.
+fn (f: Frames).fits(size: u64) bool {
+    if f.claim == null {
+        return true
+    }
+    return size == f.claimed() || (size < f.claimed() && !f.last)
+}
+
+// Counts the bytes of the frame just written, and goes on to what follows the block at its end.
+fn (f: mut Frames)->count(bytes: []u8, ended: bool) {
+    f.size += u64(bytes.len())
+    if f.summed {
+        f.sum->update(bytes)
+    }
+    if !ended {
+        return
+    }
+    if !f.last {
+        f->next_part(Part.Block)
+    } else if f.summed {
+        f->next_part(Part.Sum)
+    } else {
+        f->end_frame()
+    }
+}
+
+fn (f: mut Frames)->copy_raw(
+    input: []u8,
+    pos: mut usize,
+    out: mut []u8,
+    end: mut usize,
+) ?codec::Halt {
+    let from: usize = pos
+    let to: usize = end
+    if f.left > 0 {
+        if from == input.len() {
+            return codec::Halt.Input
+        }
+        if to == out.len() {
+            return codec::Halt.Output
+        }
+    }
+    var n: usize = f.left
+    if n > input.len() - from {
+        n = input.len() - from
+    }
+    if n > out.len() - to {
+        n = out.len() - to
+    }
+    out[to..<(to + n)] = input[from..<(from + n)]
+    pos.* += n
+    end.* += n
+    f.left -= n
+    f->count(out[to..<(to + n)], f.left == 0)
+    return null
+}
+
+fn (f: mut Frames)->repeat(
+    input: []u8,
+    pos: mut usize,
+    out: mut []u8,
+    end: mut usize,
+) ?codec::Halt {
+    if !f->gather(1, input, mut pos) {
+        return codec::Halt.Input
+    }
+    let to: usize = end
+    if f.left > 0 && to == out.len() {
+        return codec::Halt.Output
+    }
+    var n: usize = f.left
+    if n > out.len() - to {
+        n = out.len() - to
+    }
+    for x in mut out[to..<(to + n)] {
+        x.* = f.field[0]
+    }
+    end.* += n
+    f.left -= n
+    f->count(out[to..<(to + n)], f.left == 0)
+    return null
+}
+
+fn (f: mut Frames)->decode(
+    input: []u8,
+    pos: mut usize,
+    out: mut []u8,
+    end: mut usize,
+) ?codec::Halt {
+    let from: usize = pos
+    let to: usize = end
+    let size: usize = f.left
+    let most: usize = f.most()
+    let here: bool = f.gathered.len() == 0 && size >= BEFORE && size <= input.len() - from
+    if !here {
+        if f.gathered.len() == 0 {
+            f.gathered->append([BEFORE]u8.filled(0))
+        }
+        var n: usize = BEFORE + size - f.gathered.len()
+        if n > input.len() - from {
+            n = input.len() - from
+        }
+        f.gathered->append(input[from..<(from + n)])
+        pos.* += n
+        if f.gathered.len() < BEFORE + size {
+            return codec::Halt.Input
+        }
+    }
+    // A block that turns out to need more room is decoded again, so one that is sure to isn't tried:
+    // only the smallest ones can be empty. And it can't be decoded again once it has been written
+    // over older bytes.
+    let room: usize = out.len() - to
+    if (
+        (room == 0 && size > EMPTY)
+        || (f.claim != null && room < most)
+        || (f.reach.end > 0 && room < most + SPARE)
+    ) {
+        return codec::Halt.Output
+    }
+    var made: Made = Made.Corrupt
+    if here {
+        made = f.blocks->decode(input[from..<(from + size)], 0, mut out, to, most, f.reach)
+        match made {
+            Made.Whole => pos.* += size
+            Made.Room => {}
+            Made.Corrupt => {}
+        }
+    } else {
+        made = f.blocks->decode(f.gathered, BEFORE, mut out, to, most, f.reach)
+    }
+    match made {
+        Made.Whole => {
+            if !f.fits(u64(made.wrote)) {
+                return codec::Halt.Corrupt
+            }
+            end.* = to + made.wrote
+            f->count(out[to..<(to + made.wrote)], true)
+            return null
+        }
+        Made.Room => return codec::Halt.Output
+        Made.Corrupt => return codec::Halt.Corrupt
+    }
+}

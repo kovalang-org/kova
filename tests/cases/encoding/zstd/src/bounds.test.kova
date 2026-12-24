@@ -1,0 +1,75 @@
+import std
+import std::zstd
+import std::testing
+
+// A stream without end: `head`, then `body` over and over.
+struct Endless implements std::Reader {
+    head: List<u8>,
+    body: List<u8>,
+    at: usize,
+}
+
+fn (e: mut Endless)->read(buf: mut []u8, _: std::Io) ?[]u8!std::IoError in buf {
+    for b in mut buf {
+        if e.at < e.head.len() {
+            b.* = e.head[e.at]
+        } else {
+            b.* = e.body[(e.at - e.head.len()) % e.body.len()]
+        }
+        e.at += 1
+    }
+    return buf
+}
+
+// Reads until the time limit ends it, and gives how many bytes came.
+fn read_until_stopped(from: mut zstd::Reader<Endless>, io: std::Io) usize {
+    var buf = [65_536]u8.filled(0)
+    var n: usize = 0
+    for {
+        let part: ?[]u8!std::IoError = from->read(mut buf, io)
+        if part.error != null {
+            testing::expect(part.error == std::IoError.TimedOut)
+            return n
+        }
+        if part == null {
+            panic("an endless stream ended")
+        }
+        n += part.len()
+    }
+}
+
+test "input that never gives a byte is under the time limit" (io: std::Io) {
+    let head: [6]u8 = [0x28, 0xB5, 0x2F, 0xFD, 0, 0]
+    // Frames, skipped ones, and blocks of each kind, all empty.
+    let whole: [9]u8 = [0x28, 0xB5, 0x2F, 0xFD, 0x20, 0, 1, 0, 0]
+    let skipped: [8]u8 = [0x50, 0x2A, 0x4D, 0x18, 0, 0, 0, 0]
+    let streams: [5]Endless = [
+        Endless{ head: List<u8>.new(), body: List<u8>.from(whole), at: 0 },
+        Endless{ head: List<u8>.new(), body: List<u8>.from(skipped), at: 0 },
+        Endless{ head: List<u8>.from(head), body: List<u8>.from([0, 0, 0]), at: 0 },
+        Endless{ head: List<u8>.from(head), body: List<u8>.from([2, 0, 0, 7]), at: 0 },
+        Endless{ head: List<u8>.from(head), body: List<u8>.from([0x14, 0, 0, 0, 0]), at: 0 },
+    ]
+    for stream in streams {
+        let own_stream = Endless{ head: stream.head.clone(), body: stream.body.clone(), at: 0 }
+        var from = zstd::Reader<Endless>.new(own own_stream, 0)
+        testing::expect(read_until_stopped(mut from, io.within(20ms)) == 0)
+    }
+}
+
+test "a small input with a huge output is under the time limit" (io: std::Io) {
+    // Blocks of 128 KiB: a byte repeated, and one match.
+    var t = Twin.new(0x38)
+    t->repeat("a", BLOCK - 1, 1)
+    let head = List<u8>.from(t.bytes[..<6].clone())
+    let streams: [2]Endless = [
+        Endless{ head: head.clone(), body: List<u8>.from([2, 0, 0x10, 0]), at: 0 },
+        Endless{ head: head.clone(), body: List<u8>.from(t.bytes[6..].clone()), at: 0 },
+    ]
+    for stream in streams {
+        let own_stream = Endless{ head: stream.head.clone(), body: stream.body.clone(), at: 0 }
+        var from = zstd::Reader<Endless>.new(own own_stream, u64.MAX)
+        // How much comes in that time is the machine's; that it ends is what counts.
+        read_until_stopped(mut from, io.within(20ms))
+    }
+}
