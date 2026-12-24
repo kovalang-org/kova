@@ -27,7 +27,7 @@ import tempfile
 
 LOW, TESTS, C = 'src/low/low.kova', 'src/roads.test.kova', 'native/roads.c'
 # The tests that lead to nothing but Kova code without a raw pointer: those whose passes are kept.
-KEPT = {'constant', 'default', 'callee', 'closure', 'operator', 'format', 'generic', 'interface', 'cleanup', 'import',
+KEPT = {'constant', 'version', 'default', 'callee', 'closure', 'operator', 'format', 'generic', 'interface', 'cleanup', 'import',
         'dependency', 'expected panic', 'own body', 'macro', 'a struct of C', 'a list of a C struct', 'values freed', 'simulated', 'layout'}
 # Below the other tests, whose lines are in their code.
 NEW_KIND = '''struct Pile {
@@ -45,6 +45,7 @@ OWN = 'test "own body" {\n    testing::expect(i32(1 + 1) == 2)\n}\n\n'
 # What changes, the tests it must fail (None if it is an error to build), and by file what is written for what.
 EDITS = [
     ('a constant that another is made of', {'constant'}, {LOW: ('BASE: i32 = 3', 'BASE: i32 = 4')}),
+    ('the version of the package', {'version'}, {'kova.toml': ('"0.1.0"', '"0.2.0"')}),
     ('a default', {'default'}, {LOW: ('size: i32 = 3', 'size: i32 = 5')}),
     ('a body two calls away', {'callee', 'back from C', 'raw pointer', 'raw pointer in a closure', 'raw pointer below', 'simulated', 'layout'}, {LOW: ('return n * n', 'return n * n + 1')}),
     ('the body of an anonymous function', {'closure'}, {LOW: ('return k + 1', 'return k + 2')}),
@@ -84,7 +85,7 @@ EDITS = [
 ]
 # An edit that isn't listed reaches at most the tests of KEPT that it fails. These reach more: a test's own place and that of
 # all it runs are in its code, and an edit moves what is written below it.
-KEEPS = {'no edit': 0, 'a wider field of a C struct that is in a list': 1, 'a test gets another name': 1, 'a test is written lower down': 1, 'a test moves to another file': 1,
+KEEPS = {'no edit': 0, 'the version of the package': len(KEPT), 'a wider field of a C struct that is in a list': 1, 'a test gets another name': 1, 'a test is written lower down': 1, 'a test moves to another file': 1,
          'a test is gone': 5, 'a test takes the world': 1, 'a test is in a file that is gone': 1,
          'a private field that no text names': 7, 'a line above everything': len(KEPT)}
 ROW = re.compile(r'^(pass|FAIL|cached)  (\S+) "(.*)"$', re.M)

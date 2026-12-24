@@ -3,7 +3,7 @@ id: modules
 title: Modules and Packages
 section: language
 summary: Directory modules, imports, pub and public visibility, kova.toml, git dependencies, and file names
-aliases: [module, package, import, use, pub, public, private, visibility, toml, manifest, deps, dependency, git, hash, cache, layout, file name, attach]
+aliases: [version, kova_toml, module, package, import, use, pub, public, private, visibility, toml, manifest, deps, dependency, git, hash, cache, layout, file name, attach]
 ---
 
 # Modules and Packages
@@ -37,7 +37,7 @@ A module is a directory. Imports name modules, never items. A package is `kova.t
 - `as` is allowed only when two imports in the file share a last segment: `import shop::old::util as old_util` (else `import-alias`). `std::ptr` and `c` never take an alias.
 - `String`, `List<T>`, `Map<K, V>` and `Set<T>` need no import. Other types at the root of `std` are written `std::Name` and need `import std`: `std::Io`, `std::Duration`, `std::Error` (`missing-import`).
 - `import c` binds the package's `c.h`: `kova doc c-abi#calling-c`.
-- Reserved module names: `std`, `c`, `io`, `cpu`, `ptr` (`module-name`).
+- Reserved module names: `std`, `c`, `io`, `cpu`, `ptr`, and [`kova_toml`](#the-packages-own-version) (`module-name`).
 
 After a lowercase name, `<` is a comparison unless what follows is shaped like a type argument list and no operand follows the closing `>`. For example, `both(a < MAX_N, MAX_N > b)` is two comparisons, not a generic call.
 
@@ -108,10 +108,29 @@ sources = ["vendor/fold.c"]
 
 - Keys: `name` (snake_case, the root module's import name), `version` (`"X.Y.Z"`, no leading zeros, or a [prerelease](#prereleases) such as `"X.Y.Z-rc.1"`), `public`, `[deps]`, `[c]` (`kova doc c-abi#linking`). Any other key is `manifest-key`.
 - `public` lists the modules below the root that other packages may import; the root module is always public.
+- A program reads the version from there, so that it is written once: `import shop::kova_toml`, then `kova_toml::VERSION`. See [the package's own version](#the-packages-own-version).
 - A `.kova` file beside `kova.toml` is `package-layout`: code lives in `src/`.
 - `fn main` in the root module makes the package a program. Without it the package is a library, and also a C library if a public module has an `export fn` (`kova doc cli#build-outputs`).
 - Each `cmd/<name>/` is a separate program with its own `fn main` and tests. Its name follows the module naming rules. It may be the package's name, so a library and its command share one name, if the root module has no `fn main`: with one, both would build the same executable (`program-name`). Put the program's files directly in its directory; only `testdata/` may be a subdirectory.
-- For example, `cmd/example/` can import `shop` and `shop::money` when `money` is in `public`. It sees only their `pub` names, just as a dependent package does. It also sees `std`, the package's `[deps]` and the package's `c.h` through `import c`.
+- For example, `cmd/example/` can import `shop` and `shop::money` when `money` is in `public`. It sees only their `pub` names, just as a dependent package does. Unlike one, it can import [`shop::kova_toml`](#the-packages-own-version). It also sees `std`, the package's `[deps]` and the package's `c.h` through `import c`.
+
+### The package's own version
+
+Every package has a module `kova_toml` with one constant, `VERSION`: the `version` in its `kova.toml`, a `String`. Don't write the version a second time in the source.
+
+```text
+import shop::kova_toml
+import std
+import std::stdout
+
+fn main(io: std::Io) !std::IoError {
+    try stdout::print("shop ${kova_toml::VERSION}\n", io)
+}
+```
+
+- Any module of the package can import it, a test and a program in `cmd/` too. The value is fixed when the program is built.
+- A library reads its own version, never that of the program that uses it. Other packages can't import `prices::kova_toml` (`private-module`). A library that wants to tell its version has a constant for it: `pub const PRICES_VERSION: String = kova_toml::VERSION`.
+- The name is taken: a directory `src/kova_toml/` is `module-name`. A single `.kova` file outside a package has no such module.
 
 ## Dependencies
 

@@ -32,7 +32,9 @@ Retired `regex/regex_class_table`, `regex/regex_parse`: their files changed sinc
 
 Retired `errors/optionals`: it declares a type named `Pin`, which kept its files from being formatted and given their types. Now they are, so its sources changed.
 
-The retained checks cover 536 cases.
+Retired `doc/doc_c_marks`: the list of a package's names has the module `kova_toml`, so the output that the case holds changed.
+
+The retained checks cover 535 cases.
 
 ## Reading the index
 
@@ -41,11 +43,11 @@ The retained checks cover 536 cases.
 | Command shape | Equal | Prerequisite state |
 | --- | ---: | ---: |
 | Explicit `tests.txt` check | 3 | 16 |
-| Default release check | 40 | 462 |
+| Default release check | 40 | 461 |
 | Formatter writes | 16 | 0 |
-| Format probe | 527 | 0 |
+| Format probe | 526 | 0 |
 
-All 586 equality results and 478 prerequisites include the full reference observation. Only the resulting files are required to match at prerequisites. The two later formatter writes in `tooling/fmt_range_pattern` are health checks, not equality results. The separately pinned warm-array comparison and the rules for missing checked-body evidence still apply.
+All 585 equality results and 477 prerequisites include the full reference observation. Only the resulting files are required to match at prerequisites. The two later formatter writes in `tooling/fmt_range_pattern` are health checks, not equality results. The separately pinned warm-array comparison and the rules for missing checked-body evidence still apply.
 
 `-` means empty bytes. Other stdout, stderr and bodies cells are SHA-256 keys into `streams.tsv.xz`: each line is the key, a tab and a JSON string encoding the exact UTF-8 bytes. Only `world` and `cache` observations were removed from checked-bodies v3. To inspect a stream from this directory:
 

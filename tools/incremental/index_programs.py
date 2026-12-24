@@ -1320,7 +1320,22 @@ def habit_names():
             quiet=False)
 
 
+def versions():
+    """The version in the manifest, which a program has in a source made of it: no check takes it for the old one."""
+    other = 'pub fn other() u32 {\n    return 1\n}\n'
+    named = 'import app::kova_toml\n\npub const NAMED_VERSION: String = kova_toml::VERSION\n\npub fn go() String {\n    return "app ${kova_toml::VERSION}"\n}\n'
+    goes = [('kova.toml', '0.1.0', '0.2.0')]
+    yield Trap('the version of the package', {'kova.toml': MANIFEST, USE: named, DECL: other}, [
+        Try('it alone', goes),
+        Try('it gets longer', [('kova.toml', '0.1.0', '1.0.0-rc.10')]),
+        Try('it, and the use of another name', [*goes, (USE, '${kova_toml::VERSION}', '${kova_toml::NAME}')], ('unknown-name',))])
+    lib = {'lib/kova.toml': 'name = "lib"\nversion = "0.1.0"\n', 'lib/src/lib.kova': 'import lib::kova_toml\n\npub const LIB_VERSION: String = kova_toml::VERSION\n'}
+    yield Trap('the version of a dependency', {'kova.toml': MANIFEST + '\n[deps]\nlib = { path = "lib" }\n', DECL: other,
+                                               USE: 'import lib\n\npub fn go() String {\n    return "lib ${lib::LIB_VERSION}"\n}\n'} | lib,
+               [Try('it alone', [('lib/kova.toml', '0.1.0', '0.2.0')])])
+
+
 def traps():
     for made in (closed, exports, nature, sets, reached, written, moved, passes, behind_errors, conditional_imports, half_finished, glued, guards, asked_for, named_at_home, declarations, asked, sizes, headers, carried, rules, own_heads, used_in_bodies, one_last_name, halves, together, values_in_heads,
-                 made_in_heads, without_value, constraints, hidden, places, open_defaults, called_by_language, named_by_tables, part_of_others, twice, seldom, derived, callers, on_the_wire, habit_names):
+                 made_in_heads, without_value, constraints, hidden, places, open_defaults, called_by_language, named_by_tables, part_of_others, twice, seldom, derived, callers, on_the_wire, habit_names, versions):
         yield from made()

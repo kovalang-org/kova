@@ -29,9 +29,7 @@ CONTROLS = '''controls (--break):
 # What each control removes, and what replaces it. A control whose text has moved is an error, never a pass.
 BREAKS = {
     'receipt': [('src/program_receipt.kova', '        hash->add(src.text)\n', '        hash->add("")\n'),
-                ('src/program_receipt.kova', 'hash->add(try package::read_file(name, io))', 'hash->add("")'),
-                ('src/program_receipt.kova',
-                 'hash->add(try package::read_file(package::join(chosen.dir, name), io))', 'hash->add("")')],
+                ('src/program_receipt.kova', 'hash->add(try local.files[index].load(chosen.dir, io))', 'hash->add("")')],
 }
 
 
@@ -141,6 +139,13 @@ fn main() u8 {
         yield name, program(main, ops), program(main, ops.replace(*edit))
 
 
+def version():
+    """Only the manifest changes, whose version the program has in its code."""
+    ops = 'import shop::kova_toml\n\nfn is_first() bool {\n    return kova_toml::VERSION == "0.1.0"\n}\n'
+    before = program('fn main() u8 {\n    if is_first() {\n        return 1\n    }\n    return 2\n}\n', ops)
+    yield 'package-version', before, before | {'pkg/kova.toml': before['pkg/kova.toml'].replace('0.1.0', '0.2.0')}
+
+
 def digest(root):
     return {str(p.relative_to(root)): p.read_bytes() for p in sorted(root.rglob('*')) if p.is_file()}
 
@@ -183,7 +188,7 @@ class Session:
 def pairs(kova):
     """Each fixed tree pair, there and back from either side, by every command it names and by `check`."""
     jobs = [(name, before, after, dict.fromkeys([*forms, 'check'])) for name, (before, after, forms) in holes.holes().items()]
-    jobs += [(name, before, after, ('build', 'check')) for name, before, after in operators()]
+    jobs += [(name, before, after, ('build', 'check')) for name, before, after in (*operators(), *version())]
     for name, *trees, commands in jobs:
         for command in commands:
             for direction in ((*trees, trees[0]), (*trees[::-1], trees[1])):

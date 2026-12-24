@@ -32,7 +32,7 @@ That a value is compared, hashed, cloned, cleaned up, shown or read from text ha
 
 So step 4 is a guess that costs a round when it is wrong. Steps 3 and 6 are rules: if one is wrong, the output is wrong.
 
-A whole check is asked for by an edit of an export or of `main`, by an import that may close a ring or whose module is gone, by other packages or settings, by a slice of more than 1/5 of the text (1/4 in a later round), and by a few messages: a ring of types, instances without end, a mark for C that can't be proved, a fix that has to be tried.
+A whole check is asked for by an edit of an export or of `main`, by an import that may close a ring or whose module is gone, by other packages or settings (a new `version` in `kova.toml` is one), by a slice of more than 1/5 of the text (1/4 in a later round), and by a few messages: a ring of types, instances without end, a mark for C that can't be proved, a fix that has to be tried.
 
 ## The index
 
