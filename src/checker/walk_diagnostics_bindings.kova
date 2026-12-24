@@ -330,10 +330,22 @@ fn (s: Walk).initializer(back: usize, ordinal: u32) ?checked::ExprId {
     return null
 }
 
-// A bad spelling still introduces a binding. Keep checking with its actual
-// type, so later uses resolve and independent errors stay in source order.
-// The enclosing bindings become visible again at block exit.
-fn (s: mut Walk)->recover_binding(
+// The capability in `t` whose word the refused name should have.
+fn (b: BodyInput).misnamed_capability(
+    t: checked::Type,
+    writable: bool,
+    issue: usize,
+) ?tables::RulesCapability {
+    let id: ?u32 = t.named_index()
+    if issue == 44 && id != null && b.types.holds(id) && !writable {
+        return b.types.capability_of(t)
+    }
+    return null
+}
+
+// Says what is wrong with a name that `try_bind` refused. If it can't tell,
+// the walk stops and nothing is reported.
+fn (s: mut Walk)->refused_name(
     b: BodyInput,
     src: diag::Source,
     name: ast::Name,
@@ -341,19 +353,12 @@ fn (s: mut Walk)->recover_binding(
     parameter: bool,
     writable: bool,
     issue: usize,
-    loan: u32,
-) {
-    let id_type: ?u32 = t.named_index()
-    let capability: ?tables::RulesCapability
-    if issue == 44 && id_type != null && b.types.holds(id_type) && !writable {
-        capability = b.types.capability_of(t)
-    } else {
-        capability = null
-    }
+) bool {
+    let capability: ?tables::RulesCapability = b.misnamed_capability(t, writable, issue)
     // `std` itself has a parameter with the name of a function: `random::seed`.
     if s.pending != 0 || (src.in_std && parameter) {
         s->stop(issue)
-        return
+        return false
     }
     let text: String = name.text(src)
     let before: usize = s.reports.items.len()
@@ -366,14 +371,17 @@ fn (s: mut Walk)->recover_binding(
             || b.types.callee(text) != null
         ) {
             s->stop(issue)
-            return
+            return false
         }
         let label: String = b.table_type_name(t, src)
         capability_name_report(mut s.reports, src, name, required, label, parameter)
-    } else if parameter {
-        check_name(mut s.reports, src, name, "parameter")
-    } else {
-        check_name(mut s.reports, src, name, "local")
+    } else if issue == 44 {
+        // Any other issue comes after the spelling, which is right then.
+        if parameter {
+            check_name(mut s.reports, src, name, "parameter")
+        } else {
+            check_name(mut s.reports, src, name, "local")
+        }
     }
     if checked::Type.from_name(text) == null {
         let slot: usize = s.slot(text)
@@ -406,7 +414,7 @@ fn (s: mut Walk)->recover_binding(
                             || (!src.in_std && !b.sees_module(src, origin))
                         ) {
                             s->stop(issue)
-                            return
+                            return false
                         }
                         s.reports->add(
                             src,
@@ -418,7 +426,7 @@ fn (s: mut Walk)->recover_binding(
                     }
                     _ => {
                         s->stop(issue)
-                        return
+                        return false
                     }
                 }
             }
@@ -426,11 +434,38 @@ fn (s: mut Walk)->recover_binding(
     }
     if s.reports.items.len() == before {
         s->stop(issue)
+        return false
+    }
+    return true
+}
+
+// A bad spelling still introduces a binding. Keep checking with its actual
+// type, so later uses resolve and independent errors stay in source order.
+// The enclosing bindings become visible again at block exit.
+fn (s: mut Walk)->recover_binding(
+    b: BodyInput,
+    src: diag::Source,
+    name: ast::Name,
+    t: checked::Type,
+    parameter: bool,
+    owner: bool,
+    writable: bool,
+    live: bool,
+    issue: usize,
+    loan: u32,
+) {
+    let before: usize = s.reports.items.len()
+    if !s->refused_name(b, src, name, t, parameter, writable, issue) {
         return
     }
     if (
         (parameter && writable)
-        || (capability == null && !t.is_number() && t != checked::BOOL && t != checked::STRING)
+        || (
+            b.misnamed_capability(t, writable, issue) == null
+            && !t.is_number()
+            && t != checked::BOOL
+            && t != checked::STRING
+        )
     ) {
         // The binding may hold or lend something, which later lines are told.
         // The value was checked before the name, and has said nothing.
@@ -445,9 +480,5 @@ fn (s: mut Walk)->recover_binding(
         s->stop(issue)
         return
     }
-    let id: u32 = s.names->identify(text).index
-    for s.slots.len() <= usize(id) {
-        s.slots->push(0)
-    }
-    s->install_binding(id, name.start, t, !parameter, writable, true, loan)
+    s->install_binding(s->name_slot(name.text(src)), name.start, t, owner, writable, live, loan)
 }
