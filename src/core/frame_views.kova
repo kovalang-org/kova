@@ -45,6 +45,16 @@ enum ViewResult {
 struct Lent {
     source: ViewLane,
     words: Run<u32>,
+    // Set where the home of `source` holds only addresses of other homes, this
+    // long, that hold the view: a `??String` lent at its innermost payload.
+    inner: ?u32,
+}
+
+// A home that `call` read, just before `at`, through an address given to it.
+struct HomeRead {
+    call: CallId,
+    bytes: u32,
+    at: Def,
 }
 
 // The views that cross a body's boundary, noted as it is lowered.
@@ -90,11 +100,13 @@ const WORK_PER_ROW: u64 = 16
 
 const LEAST_WORK: u64 = 4096
 
+// With a `home`, the address is of that home, and the view is what it holds.
 enum FrameStep {
     // The address in `value`, or at byte `at` of it.
     Value {
         value: ValueId,
         at: u32,
+        home: ?HomeRead,
     },
     // The address stored at `place` before instruction `before` of `block`.
     Stored {
@@ -102,6 +114,7 @@ enum FrameStep {
         offset: u64,
         block: BlockId,
         before: u32,
+        home: ?HomeRead,
     },
 }
 
@@ -118,8 +131,8 @@ struct FrameWalk {
     // The result's home: like a slot, this body writes it before it returns.
     home: ?u64 = null,
     steps: List<FrameStep> = List<FrameStep>.new(),
-    values: Set<u64> = Set<u64>.new(),
-    entered: Set<[3]u64> = Set<[3]u64>.new(),
+    values: Set<[2]u64> = Set<[2]u64>.new(),
+    entered: Set<[4]u64> = Set<[4]u64>.new(),
     shared: ?Set<u64> = null,
     // The rows it may still read; at 0 it gives up.
     left: u64,
@@ -178,12 +191,12 @@ fn (g: Graph).verify_views(p: Payloads, views: BodyViews, ix: Index) !Fault {
                     ViewResult.Lane => {
                         let value: ?ValueId = term.value
                         if value != null {
-                            walk.steps->push(FrameStep.Value{ value: value, at: 0 })
+                            walk.steps->push(FrameStep.Value{ value: value, at: 0, home: null })
                         }
                     }
                     ViewResult.Home => {
                         let base: u64 = g.frame_place(ix, result.view.value).base
-                        walk->read_words(base, words, end)
+                        walk->read_words(base, words, end, null)
                     }
                 }
                 try g.walk_views(p, views, ix, end, mut walk)
@@ -265,17 +278,42 @@ fn (g: Graph).follow(
     walk: mut FrameWalk,
 ) {
     if view.held == null {
-        walk.steps->push(FrameStep.Value{ value: view.value, at: 0 })
+        walk.steps->push(FrameStep.Value{ value: view.value, at: 0, home: null })
         return
     }
     let words: List<u64> = g.stored_words(p, views, ix, view, mut walk)
-    walk->read_words(g.frame_place(ix, view.value).base, words, at)
+    walk->read_words(g.frame_place(ix, view.value).base, words, at, null)
 }
 
-fn (walk: mut FrameWalk)->read_words(base: u64, words: []u64, at: Def) {
+// Go back from the view that `call`, at `at`, returns of its argument.
+fn (g: Graph).follow_lent(
+    p: Payloads,
+    views: BodyViews,
+    ix: Index,
+    call: CallId,
+    lent: Lent,
+    at: Def,
+    walk: mut FrameWalk,
+) {
+    if lent.inner == null {
+        g.follow(p, views, ix, lent.source, at, mut walk)
+        return
+    }
+    let words: List<u64> = g.stored_words(p, views, ix, lent.source, mut walk)
+    let base: u64 = g.frame_place(ix, lent.source.value).base
+    walk->read_words(base, words, at, HomeRead{ call: call, bytes: lent.inner, at: at })
+}
+
+fn (walk: mut FrameWalk)->read_words(base: u64, words: []u64, at: Def, home: ?HomeRead) {
     for word in words {
         walk.steps->push(
-            FrameStep.Stored{ base: base, offset: word, block: at.block, before: at.order - 1 },
+            FrameStep.Stored{
+                base: base,
+                offset: word,
+                block: at.block,
+                before: at.order - 1,
+                home: home,
+            },
         )
     }
 }
@@ -423,6 +461,13 @@ fn (g: Graph).note_writes(p: Payloads, views: BodyViews, ix: Index, walk: mut Fr
     walk.written = own written
 }
 
+fn home_key(home: ?HomeRead) u64 {
+    if home == null {
+        return 0
+    }
+    return u64(home.call.index) + 1
+}
+
 // Follow every open step; a slot's address is a fault at `leaves`, where the
 // view leaves the body.
 fn (g: Graph).walk_views(
@@ -438,12 +483,15 @@ fn (g: Graph).walk_views(
         }
         match step {
             FrameStep.Value => {
-                let key: u64 = u64(step.value.index) | (u64(step.at) << 32)
+                let key: [2]u64 = [
+                    u64(step.value.index) | (u64(step.at) << 32),
+                    home_key(step.home),
+                ]
                 if walk.values.contains(key) {
                     continue
                 }
                 walk.values->add(key)
-                if g.address_step(p, views, ix, step.value, step.at, mut walk) {
+                if g.address_step(p, views, ix, step.value, step.at, step.home, mut walk) {
                     return Fault{
                         kind: FaultKind.FrameView,
                         block: leaves.block,
@@ -460,6 +508,7 @@ fn (g: Graph).walk_views(
                     step.offset,
                     step.block,
                     step.before,
+                    step.home,
                     mut walk,
                 )
             }
@@ -475,8 +524,14 @@ fn (g: Graph).address_step(
     ix: Index,
     value: ValueId,
     at: u32,
+    home: ?HomeRead,
     walk: mut FrameWalk,
 ) bool {
+    if home != null && walk.writes_alone(g.frame_place(ix, value).base) {
+        let view = ViewLane{ value: value, held: home.bytes }
+        g.follow(p, views, ix, view, home.at, mut walk)
+        return false
+    }
     let def: ?Def = ix.definition(value)
     if def == null {
         return false
@@ -491,7 +546,7 @@ fn (g: Graph).address_step(
             match term {
                 Term.Jump => {
                     let passed: ValueId = p.values(term.args)[usize(value.index - params.start)]
-                    walk.steps->push(FrameStep.Value{ value: passed, at: at })
+                    walk.steps->push(FrameStep.Value{ value: passed, at: at, home: home })
                 }
                 _ => {}
             }
@@ -501,10 +556,14 @@ fn (g: Graph).address_step(
     let op: Op = g.insts[usize(g.basic(def.block).insts.start + def.order - 1)].op
     match op {
         Op.SlotAddr => return g.slots[usize(op.slot.index)].size != 0
-        Op.PtrAdd => walk.steps->push(FrameStep.Value{ value: op.pair[0], at: at })
+        Op.PtrAdd => {
+            if home == null {
+                walk.steps->push(FrameStep.Value{ value: op.pair[0], at: at, home: null })
+            }
+        }
         Op.Select => {
-            walk.steps->push(FrameStep.Value{ value: op.yes, at: at })
-            walk.steps->push(FrameStep.Value{ value: op.no, at: at })
+            walk.steps->push(FrameStep.Value{ value: op.yes, at: at, home: home })
+            walk.steps->push(FrameStep.Value{ value: op.no, at: at, home: home })
         }
         Op.Load => {
             let place: FramePlace = g.frame_place(ix, op.pointer)
@@ -515,14 +574,15 @@ fn (g: Graph).address_step(
                         offset: place.offset + u64(op.disp) + u64(at),
                         block: def.block,
                         before: def.order - 1,
+                        home: home,
                     },
                 )
             }
         }
         Op.Call => {
             let lent: ?Lent = views.lent_to(op.call)
-            if lent != null {
-                g.follow(p, views, ix, lent.source, def, mut walk)
+            if lent != null && home == null {
+                g.follow_lent(p, views, ix, op.call, lent, def, mut walk)
             }
         }
         _ => {}
@@ -540,6 +600,7 @@ fn (g: Graph).stored_step(
     offset: u64,
     block: BlockId,
     before: u32,
+    home: ?HomeRead,
     walk: mut FrameWalk,
 ) {
     let b: Basic = g.basic(block)
@@ -560,7 +621,9 @@ fn (g: Graph).stored_step(
                     FrameWrite.Unknown => return
                     FrameWrite.Word => {
                         let at: u64 = offset - ((to.offset ?? 0) + u64(op.disp))
-                        walk.steps->push(FrameStep.Value{ value: op.value, at: u32(at) })
+                        walk.steps->push(
+                            FrameStep.Value{ value: op.value, at: u32(at), home: home },
+                        )
                         return
                     }
                 }
@@ -580,6 +643,7 @@ fn (g: Graph).stored_step(
                                     offset: source.offset + u64(op.from_disp) + at,
                                     block: block,
                                     before: i,
+                                    home: home,
                                 },
                             )
                         }
@@ -600,18 +664,14 @@ fn (g: Graph).stored_step(
                 let id: ?CallId = op.callee()
                 if row.result == null && id != null && operands.len() != 0 {
                     let lent: ?Lent = views.lent_to(id)
-                    let home: FramePlace = g.frame_place(ix, operands[0])
-                    if lent != null && home.base == base && home.offset != null {
-                        let word: u64 = offset -% home.offset
+                    let filled: FramePlace = g.frame_place(ix, operands[0])
+                    if lent != null && filled.base == base && filled.offset != null {
+                        let word: u64 = offset -% filled.offset
                         if word < PAST_HOMES && views.words_of(lent).contains(u32(word)) {
-                            g.follow(
-                                p,
-                                views,
-                                ix,
-                                lent.source,
-                                Def{ block: block, order: i + 1 },
-                                mut walk,
-                            )
+                            if home == null {
+                                let at = Def{ block: block, order: i + 1 }
+                                g.follow_lent(p, views, ix, id, lent, at, mut walk)
+                            }
                             return
                         }
                     }
@@ -633,7 +693,7 @@ fn (g: Graph).stored_step(
         return
     }
     for pred in ix.preds(block) {
-        let key: [3]u64 = [base, offset, u64(pred.index)]
+        let key: [4]u64 = [base, offset, u64(pred.index), home_key(home)]
         if !walk.entered.contains(key) {
             walk.entered->add(key)
             walk.steps->push(
@@ -642,6 +702,7 @@ fn (g: Graph).stored_step(
                     offset: offset,
                     block: pred,
                     before: g.basic(pred).insts.count,
+                    home: home,
                 },
             )
         }

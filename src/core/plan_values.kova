@@ -150,6 +150,10 @@ fn (p: Plan).installs(
     if try p.wrapper_of_other_leaves(m, dest, src) {
         return true
     }
+    if dest.source.is_optional() && from != null && from == ValueLayout.Address {
+        // The whole optional is read where it lies.
+        return try p.installs(m, dest, checked::ValueType{ source: src.source, .. })
+    }
     let bytes: ?checked::Layout = try p.copy_extent(m, src)
     let extent: checked::Layout = l.extent()
     return bytes != null && bytes.size == extent.size && bytes.align == extent.align
@@ -409,7 +413,8 @@ fn (p: Plan).materializes(
         ValueLayout.Address => {
             return try p.installs(m, checked::ValueType{ source: dest.source, .. }, src)
         }
-        ValueLayout.NullableAddress => {
+        // An optional viewed at its payload: the copy is the whole optional.
+        ValueLayout.NullableAddress, ValueLayout.Home => {
             let given: ?ValueLayout = try p.value_layout(m, src)
             return (
                 given != null
@@ -538,8 +543,9 @@ fn (p: Plan).backing_output(
     return try p.place_read(m, facts, id, route)
 }
 
-// Whether the read is of a binding whose cell already holds the view `dest`: an
-// iterator's item that is an optional array of numbers, read as a copy.
+// Whether the read is of a binding whose cell already holds the view `dest`, or of
+// a narrowed payload of one: an iterator's item that is an optional array of
+// numbers, read as a copy.
 fn (p: Plan).holds_view(
     m: checked::Module,
     facts: checked::Facts,
@@ -550,17 +556,34 @@ fn (p: Plan).holds_view(
         return false
     }
     let rows: checked::FactRows = m.bodies.fact_rows()
-    let place: checked::Place = rows.place(facts, input.place)
-    match place {
-        checked::Place.Binding => {
-            let stored: checked::ValueType = binding_storage(rows, facts, place.binding)
-            return (
-                stored.source == dest.source
-                && try p.value_layout(m, stored) == ValueLayout.NullableAddress
-                && try p.same_repr(m, dest, stored)
-            )
+    var place: checked::Place = rows.place(facts, input.place)
+    var narrowed: u32 = 0
+    for {
+        match place {
+            checked::Place.Binding => {
+                var stored: checked::ValueType = binding_storage(rows, facts, place.binding)
+                for _ in 0..<narrowed {
+                    if !stored.source.is_optional() {
+                        return false
+                    }
+                    stored.source = stored.source.item()
+                }
+                return stored.source == dest.source && try p.same_repr(m, dest, stored)
+            }
+            checked::Place.Projected => {
+                let up: checked::Projection = place.projection
+                match up.step {
+                    checked::Step.Payload => {}
+                    _ => return false
+                }
+                match up.base {
+                    checked::ProjectionBase.Place => place = rows.place(facts, up.base.place)
+                    checked::ProjectionBase.Operand => return false
+                }
+                narrowed += 1
+            }
+            _ => return false
         }
-        _ => return false
     }
 }
 

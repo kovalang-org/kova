@@ -51,11 +51,15 @@ fn (b: mut ViewBody)->call(args: []ValueId, result: ?Lane) ?ValueId {
 
 // The last call returns a view of an argument, its addresses at `words`.
 fn (b: mut ViewBody)->lend(value: ValueId, held: ?u32, words: []u32) {
+    b->lend_inner(value, held, words, null)
+}
+
+fn (b: mut ViewBody)->lend_inner(value: ValueId, held: ?u32, words: []u32, inner: ?u32) {
     let run = Run<u32>{ start: u32(b.views.offsets.len()), count: u32(words.len()) }
     b.views.offsets->append(words)
     b.views.lent->put(
         b.p.last_call().index,
-        Lent{ source: ViewLane{ value: value, held: held }, words: run },
+        Lent{ source: ViewLane{ value: value, held: held }, words: run, inner: inner },
     )
 }
 
@@ -187,6 +191,34 @@ test "a slice of a slot lent to a call that fills the result is followed" {
     b->call([CALLER, slice], null)
     b->lend(slice, 16, [0])
     testing::expect(try b->leaks(null))
+}
+
+// A `??String` lent at its payload: `optional` holds the address of `text`, the
+// caller's copy, whose pointer is into the frame if `leak`.
+fn lent_inside(leak: bool) bool!Fault {
+    var b = ViewBody.home(16)
+    let bytes: ValueId = b.g->storage(64, 8)
+    let text: ValueId = b.g->storage(32, 8)
+    let optional: ValueId = b.g->storage(16, 8)
+    let item: ValueId = b->add(text, 8)
+    if leak {
+        b.g->write_at(item, 0, bytes)
+    } else {
+        b.g->write_at(item, 0, CALLER)
+    }
+    let absent: ValueId = b.g->emit(Lane.Ptr, Op.Pnull)
+    let cond = ValueId{ index: 1 }
+    let passed: ValueId = b.g->emit(Lane.Ptr, Op.Select{ cond: cond, yes: item, no: absent })
+    b.g->write_at(optional, 0, passed)
+    b->call([CALLER, optional], null)
+    b->lend_inner(optional, 16, [0], 16)
+    b.g->write_at(item, 0, bytes)
+    return try b->leaks(null)
+}
+
+test "a text lent through its own address is followed to its bytes, as the call read it" {
+    testing::expect(try lent_inside(true))
+    testing::expect(!try lent_inside(false))
 }
 
 test "a number that a call gives of a slot is a copy" {
