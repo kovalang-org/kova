@@ -1,0 +1,293 @@
+import std
+import std::mem
+import std::testing
+
+struct Pair<K, V> {
+    key: K,
+    value: V,
+}
+
+struct Slot<K, V> {
+    pair: Pair<K, V>,
+    hash: u64,
+}
+
+struct Table<K: std::Hash & std::Equality, V> {
+    slots: List<?Slot<K, V>>,
+    count: usize,
+}
+
+fn Table<K, V>.new() Table<K, V> {
+    return Table<K, V>{ slots: List<?Slot<K, V>>.new(), count: 0 }
+}
+
+fn (t: Table<K, V>).len() usize {
+    return t.count
+}
+
+fn (t: Table<K, V>).find(key: K) ?usize {
+    if t.slots.len() == 0 {
+        return null
+    }
+    let hash: u64 = key.hash()
+    var i: usize = usize(hash % u64(t.slots.len()))
+    for t.slots[i] != null {
+        let slot: ?Slot<K, V> = t.slots[i]
+        if slot != null && slot.hash == hash && slot.pair.key == key {
+            return i
+        }
+        i = (i + 1) % t.slots.len()
+    }
+    return null
+}
+
+fn (t: Table<K, V>).get(key: K) ?V in t {
+    let i: ?usize = t.find(key)
+    if i == null {
+        return null
+    }
+    let slot: ?Slot<K, V> = t.slots[i]
+    if slot == null {
+        return null
+    }
+    return slot.pair.value
+}
+
+fn (t: mut Table<K, V>)->entry(i: usize) mut V in t {
+    let slot: mut ?Slot<K, V> = mut t.slots[i]
+    if slot == null {
+        panic("no entry in the slot")
+    }
+    return slot.pair.value
+}
+
+fn (t: mut Table<K, V>)->lookup(key: K) ?mut V in t {
+    let i: ?usize = t.find(key)
+    if i == null {
+        return null
+    }
+    let slot: mut ?Slot<K, V> = mut t.slots[i]
+    if slot == null {
+        return null
+    }
+    return slot.pair.value
+}
+
+fn (t: mut Table<K, V>)->put(key: own K, value: own V) {
+    let at: ?usize = t.find(key)
+    if at != null {
+        t->entry(at).* = own value
+        return
+    }
+    t->add(own key, own value)
+}
+
+// One lookup: the place of the value that is there, or of the one given.
+fn (t: mut Table<K, V>)->get_or_put(key: own K, value: own V) mut V in t {
+    let at: ?usize = t.find(key)
+    if at != null {
+        return t->entry(at)
+    }
+    let added: usize = t->add(own key, own value)
+    return t->entry(added)
+}
+
+fn (t: mut Table<K, V>)->add(key: own K, value: own V) usize {
+    if (t.count + 1) * 4 > t.slots.len() * 3 {
+        t->grow()
+    }
+    t.count += 1
+    let hash: u64 = key.hash()
+    return t->place(Slot<K, V>{ pair: Pair<K, V>{ key: own key, value: own value }, hash: hash })
+}
+
+fn (t: mut Table<K, V>)->place(slot: own Slot<K, V>) usize {
+    var i: usize = usize(slot.hash % u64(t.slots.len()))
+    for t.slots[i] != null {
+        i = (i + 1) % t.slots.len()
+    }
+    t.slots[i] = own slot
+    return i
+}
+
+fn (t: mut Table<K, V>)->grow() {
+    var old = List<?Slot<K, V>>.new()
+    mem::swap(mut old, mut t.slots)
+    for _ in 0..<(old.len() * 2 + 4) {
+        t.slots->push(null)
+    }
+    for let slot = old->pop() {
+        if slot != null {
+            t->place(own slot)
+        }
+    }
+}
+
+// Takes the key out and moves back what probing would no longer reach.
+fn (t: mut Table<K, V>)->remove(key: K) ?V {
+    let found: ?usize = t.find(key)
+    if found == null {
+        return null
+    }
+    var gone: ?Slot<K, V> = null
+    mem::swap(mut gone, mut t.slots[found])
+    t.count -= 1
+    var i: usize = (found + 1) % t.slots.len()
+    for t.slots[i] != null {
+        var moved: ?Slot<K, V> = null
+        mem::swap(mut moved, mut t.slots[i])
+        if moved != null {
+            t->place(own moved)
+        }
+        i = (i + 1) % t.slots.len()
+    }
+    if gone == null {
+        return null
+    }
+    return gone.pair.value
+}
+
+#also_mut
+iterator (t: Table<K, V>).values() V in t {
+    for slot in t.slots {
+        if slot != null {
+            yield slot.pair.value
+        }
+    }
+}
+
+iterator (t: Table<K, V>).pairs() Pair<K, V> in t {
+    for slot in t.slots {
+        if slot == null {
+            continue
+        }
+        yield slot.pair
+    }
+}
+
+struct Wide {
+    rows: [6]u64,
+    name: String,
+}
+
+fn first_over(t: mut Table<u32, u64>, limit: u64) ?mut u64 in t {
+    for k in 0..<u32(100) {
+        let v: ?u64 = t.get(k)
+        if v != null && v > limit {
+            return t->lookup(k)
+        }
+    }
+    return null
+}
+
+fn bump_until(t: mut Table<u32, u64>, limit: u64) u64 {
+    for v in mut t->values() {
+        v.* += 1
+        if v == limit {
+            return v
+        }
+    }
+    return 0
+}
+
+test "numbers" {
+    var t = Table<u32, u64>.new()
+    for i in 0..<u32(100) {
+        t->put(i, u64(i) * 10)
+    }
+    testing::expect(t.len() == 100)
+    for v in mut t->values() {
+        v.* += 1
+    }
+    for i in 0..<u32(100) {
+        let w: ?mut u64 = mut t->lookup(i)
+        if w != null {
+            w.* *= 2
+        }
+    }
+    var sum: u64 = 0
+    for v in t.values() {
+        sum += v
+    }
+    testing::expect(sum == 99200)
+    let v: ?mut u64 = mut t->lookup(7)
+    if v != null {
+        v.* = 5
+    }
+    testing::expect(t.get(7) == 5)
+    let u: ?mut u64 = mut t->lookup(8)
+    if u != null {
+        u.* += 5
+    }
+    testing::expect(t.get(8) == 167)
+    testing::expect(t.get(1000) == null)
+    t->get_or_put(8, 0).* += 1
+    t->get_or_put(1000, 40).* += 2
+    testing::expect(t.get(8) == 168 && t.get(1000) == 42)
+    for i in 0..<u32(50) {
+        testing::expect(t->remove(i * 2) != null)
+        testing::expect(t->remove(i * 2) == null)
+    }
+    testing::expect(t.len() == 51)
+    for i in 0..<u32(50) {
+        testing::expect(t.get(i * 2) == null)
+        testing::expect(t.get(i * 2 + 1) != null)
+    }
+    for i, x in mut t->values() {
+        if i == 3 {
+            break
+        }
+        x.* = 1
+    }
+    var ones: usize = 0
+    for x in t.values() {
+        if x == 1 {
+            ones += 1
+        }
+    }
+    testing::expect(ones == 3)
+    testing::expect(bump_until(mut t, 2) == 2)
+    let big: ?mut u64 = mut first_over(mut t, 1900)
+    if big != null {
+        big.* = 3
+    }
+    testing::expect(t.get(95) == 3)
+}
+
+test "texts and wide values" {
+    var t = Table<String, Wide>.new()
+    for i in 0..<20 {
+        t->put("key ${i}", Wide{ rows: [6]u64.filled(u64(i)), name: "name ${i}" })
+    }
+    for w in mut t->values() {
+        w.name->append("!")
+        w.rows[5] += 1
+        for r in mut w.rows {
+            r.* += 1
+        }
+    }
+    for outer in t.values() {
+        var same: usize = 0
+        for inner in t.values() {
+            if inner.name == outer.name {
+                same += 1
+            }
+        }
+        testing::expect(same == 1)
+    }
+    for p in t.pairs() {
+        testing::expect(p.key == "key ${p.value.rows[0] - 1}")
+        testing::expect(p.value.name == "name ${p.value.rows[0] - 1}!")
+        testing::expect(p.value.rows[5] == p.value.rows[0] + 1)
+    }
+    let w: ?mut Wide = mut t->lookup("key 3")
+    if w != null {
+        w.* = Wide{ rows: [6]u64.filled(77), name: "new" }
+    }
+    let gone: ?Wide = t->remove("key 3")
+    testing::expect(gone != null && gone.name == "new" && gone.rows[2] == 77)
+    testing::expect(t.get("key 3") == null && t.len() == 19)
+    t->get_or_put("key 4", Wide{ rows: [6]u64.filled(0), name: "no" }).name->append("?")
+    let four: ?Wide = t.get("key 4")
+    testing::expect(four != null && four.name == "name 4!?")
+}

@@ -84,7 +84,7 @@ fn (s: mut Walk)->place_result(
         if s.events.enabled && head.projections > 1 && s.reason == 0 {
             for i in (site + 1)..<(site + head.projections) {
                 let use: mut WalkUse = mut s.events.uses[i]
-                if use.injection != 0 || use.value.mode != checked::Mode.Value {
+                if use.injection != 0 || use.value.backing != checked::Backing.Place {
                     s->missing(1908)
                     return
                 }
@@ -184,8 +184,16 @@ fn (s: mut Walk)->place_result(
         }
         if s.iterator_ {
             // The loop body writes before the iterator resumes. End views
-            // and presence proofs just as for a writable argument.
-            s->write_place(s.path, WalkWrite.Borrow)
+            // and presence proofs just as for a writable argument. What a
+            // tested optional holds is written without its wrapper.
+            var mode = WalkWrite.Borrow
+            if place && s.steps.len() != 0 {
+                match s.steps[s.steps.len() - 1] {
+                    checked::PathStep.Payload => mode = WalkWrite.Payload
+                    _ => {}
+                }
+            }
+            s->write_place(s.path, mode)
             s->invalidate(s.path, 0)
         }
         s->pass_borrow(s.path)
@@ -242,41 +250,34 @@ fn (s: mut Walk)->place_result(
             }
         }
         if place {
-            // All projection sites precede their base, before any subscript.
-            var end: usize = first + s.steps.len()
-            let root: WalkLocal = s.locals[s.root(s.path) - 1]
-            let leaf: bool = s.events.leaves.contains(root.index)
-            if leaf && first != site && s.steps.len() > 1 {
-                // The payload and its nullable binding occupy one site.
-                end -= 1
-                if end > s.events.uses.len() {
-                    s->missing(1908)
-                    return
+            // All projection sites precede their base, before any subscript. A payload
+            // lies at the site of the optional it is in.
+            var end: usize = site + 1
+            for step in s.steps {
+                match step {
+                    checked::PathStep.Payload => {}
+                    _ => end += 1
                 }
-                let base: u32 = s.events.uses[end - 1].injection
-                if base == 0 {
-                    s->missing(1908)
-                    return
-                }
-                let unwrap: mut WalkInjection = mut s.events.injections[usize(base - 1)]
-                if unwrap.adjustment != checked::Adjustment.Unwrap || unwrap.inner != 0 {
-                    s->missing(1908)
-                    return
-                }
-                unwrap.value.mode = checked::Mode.WritePlace
             }
             if end > s.events.uses.len() {
                 s->missing(1908)
                 return
             }
+            let leaf: bool = s.events.leaves.contains(s.locals[s.root(s.path) - 1].index)
             for i in first..<end {
                 let use: mut WalkUse = mut s.events.uses[i]
-                if (
-                    (i != site && use.injection != 0 && !(leaf && i + 1 == end))
-                    || use.value.backing != checked::Backing.Place
-                ) {
+                if use.value.backing != checked::Backing.Place {
                     s->missing(1908)
                     return
+                }
+                if i != site && use.injection != 0 {
+                    let opened: usize = usize(use.injection - 1)
+                    let unwrap: mut WalkInjection = mut s.events.injections[opened]
+                    if unwrap.adjustment != checked::Adjustment.Unwrap || unwrap.inner != 0 {
+                        s->missing(1908)
+                        return
+                    }
+                    unwrap.value.mode = checked::Mode.WritePlace
                 }
                 if use.value.source != want {
                     use.value.mode = checked::Mode.WritePlace

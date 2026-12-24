@@ -121,6 +121,12 @@ def nature():
                'struct Wrap {\n    item: Item,\n}\n',
                ('one record more in the last', [('pub struct Link15 {\n    name: String,\n}\n',
                                                  'pub struct Link15 {\n    next: Link16,\n}\n\npub struct Link16 {\n    name: String,\n}\n')], 'cannot-check'))
+    # Whether what a loop reads holds the items that a writable loop around it got from a call.
+    yield trap('read beside lent items', 'fn (h: mut Holder)->go(factor: u32) {\n    for i in mut h->row(0) {\n        for r in h.rules {\n'
+               '            i.n = r.by * factor\n        }\n    }\n}\n',
+               ITEM + 'struct Rule {\n    by: u32,\n}\n\nstruct Holder {\n    rows: List<List<Item>>,\n    rules: List<Rule>,\n}\n\n'
+               '#also_mut\nfn (h: Holder).row(i: usize) List<Item> in h {\n    return h.rows[i]\n}\n',
+               ('what is read gets such an item', [('    by: u32,\n', '    by: u32,\n    of: Item = Item{ n: 0 },\n')], 'loop-change'))
     # Something that only a type two or more away has, in a ring that comes back to the first.
     ring = 'import std\n\nstruct Aye {\n    n: u32,\n    all: List<Bee> = List<Bee>.new(),\n}\n\nstruct Bee {\n    back: ?List<Aye> = null,\n}\n\n' \
         'fn (a: Aye).size() u32 {\n    return a.n\n}\n\nstruct Holder {\n    item: Aye,\n    wait: std::Duration,\n}\n'

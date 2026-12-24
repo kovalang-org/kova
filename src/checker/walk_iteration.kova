@@ -45,48 +45,73 @@ fn (it: mut WalkIteration)->reset() {
     it.prior_read = false
 }
 
-// A twin that delegates exactly its item needs the writable pass from
-// the start. Inspect only the sole yield, before resolving the header.
-fn delegated_item(src: diag::Source, a: ast::Arena, body: ast::Block, x: ast::Each) bool {
-    if x.mut_ != null || x.go_range != null || body.stmts.count != 1 {
+// Whether a loop of a writable twin hands out its item, or a part of it, so that it
+// walks places. A loop that only reads its items stays as it is written: what it
+// walks may be no place, as in `for i in order { yield d.rows[i] }`.
+fn (s: Walk).delegated_item(src: diag::Source, a: ast::Arena, body: ast::Block, x: ast::Each) bool {
+    if x.mut_ != null || x.go_range != null {
         return false
     }
-    match a.expr(x.items).kind {
-        ast::ExprKind.MethodCall, ast::ExprKind.Field, ast::ExprKind.Name => {}
-        _ => return false
+    let from: ?String = lent_name(src, a, x.items)
+    if from == null {
+        return false
     }
-    let first: ast::Stmt = a.stmts(body.stmts)[0]
-    let stmt: ast::Stmt
-    match first {
-        ast::Stmt.Expr => {
-            let guard: ast::ExprKind = a.expr(first.value).kind
-            match guard {
-                ast::ExprKind.If => {
-                    if guard.value.branches.len() != 1 || guard.value.else_block != null {
-                        return false
-                    }
-                    let branch: ast::Branch = a.branches.get(guard.value.branches)[0]
-                    if branch.block.stmts.count != 1 {
-                        return false
-                    }
-                    stmt = a.stmts(branch.block.stmts)[0]
+    let slot: usize = s.slot(from)
+    if slot != 0 && !s.locals[slot - 1].writable {
+        return false
+    }
+    return hands_out(src, a, body, x.item.text(src))
+}
+
+// Whether a `yield` in `body` gives a place in `item`, itself or through the item of
+// a loop inside.
+fn hands_out(src: diag::Source, a: ast::Arena, body: ast::Block, item: String) bool {
+    // The parser adds a block's statements after those of the blocks inside it.
+    var at: u32 = body.stmts.start + body.stmts.count
+    for at > 0 {
+        at -= 1
+        let start: u32 = tables::stmt_start(a, at)
+        if start < body.start || start >= body.end {
+            return false
+        }
+        let stmt: ast::Stmt = a.all_statements()[usize(at)]
+        match stmt {
+            ast::Stmt.Yield => {
+                if lent_name(src, a, stmt.value.value) == item {
+                    return true
                 }
-                _ => return false
             }
-        }
-        _ => stmt = first
-    }
-    match stmt {
-        ast::Stmt.Yield => {
-            let value: ast::ExprKind = a.expr(stmt.value.value.strip_parens(a)).kind
-            match value {
-                ast::ExprKind.Name => return src.spelling(value.text) == x.item.text(src)
-                _ => {}
+            ast::Stmt.For => {
+                let header: ast::ForHeader = stmt.value.header
+                match header {
+                    ast::ForHeader.Each => {
+                        if (
+                            lent_name(src, a, header.value.items) == item
+                            && hands_out(src, a, stmt.value.body, header.value.item.text(src))
+                        ) {
+                            return true
+                        }
+                    }
+                    _ => {}
+                }
             }
+            _ => {}
         }
-        _ => {}
     }
     return false
+}
+
+// The name that a place starts from, through the calls that hand out a part of it.
+fn lent_name(src: diag::Source, a: ast::Arena, place: ast::ExprRef) ?String in src {
+    var root: ast::ExprRef = place
+    for {
+        let k: ast::ExprKind = a.expr(part_root(root, a)).kind
+        match k {
+            ast::ExprKind.Name => return src.spelling(k.text)
+            ast::ExprKind.MethodCall => root = k.object
+            _ => return null
+        }
+    }
 }
 
 fn (s: mut Walk)->iterate_header(

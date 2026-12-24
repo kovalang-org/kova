@@ -32,6 +32,9 @@ struct WalkLoan {
     place: u32 = 0,
     // `path` may be more than the loop reads, so a write below it is no proof.
     vague: bool = false,
+    // Of a loop: by its type, what it reads is no part of an item that a call hands out to
+    // a loop around it, nor holds one.
+    beside_items: bool = false,
     // What is written there, if a call or a slice of it is what the loop reads.
     source: ?ast::ExprRef = null,
     binding: u32 = 0,
@@ -192,7 +195,7 @@ fn (s: mut Walk)->named_overlap(write: u32, held: usize) bool {
         }
         let outer: WalkLoan = s.loans[i]
         if outer.item_slot == slot {
-            path = s->in_list(path, outer.path)
+            path = s->in_source(path, outer, loan)
         } else if usize(outer.binding) == slot {
             if outer.handed {
                 path = outer.path
@@ -226,7 +229,7 @@ fn (s: mut Walk)->item_meets(write: u32, held: usize) bool {
     for i in (0..<held).reversed() {
         let outer: WalkLoan = s.loans[i]
         if outer.item_slot == s.root(path) {
-            path = s->in_list(path, outer.path)
+            path = s->in_source(path, outer, loan)
             if (loan.place == 0 || loan.source != null) && s.overlap(path, loan.path) {
                 s->stop(52)
                 return false
@@ -237,6 +240,38 @@ fn (s: mut Walk)->item_meets(write: u32, held: usize) bool {
         }
     }
     return false
+}
+
+// A place in an item of the loop `outer`, as one in what that loop walks, for the loop `inner`
+// to compare with what it reads. What a call hands out lies anywhere in what it was given.
+fn (s: mut Walk)->in_source(path: u32, outer: WalkLoan, inner: WalkLoan) u32 {
+    if outer.vague && !inner.beside_items {
+        return outer.path
+    }
+    return s->in_list(path, outer.path)
+}
+
+// Whether a loop that reads a value of type `t` reads no part of an item of a loop around
+// it over what a call hands out, nor what holds one.
+fn (s: mut Walk)->beside_items(b: BodyInput, t: checked::Type) bool {
+    for loan in s.loans {
+        if !loan.vague || !loan.write || loan.item_slot == 0 || loan.item_slot > s.locals.len() {
+            continue
+        }
+        let item: checked::Type = s.locals[loan.item_slot - 1].type
+        s.looks_within = true
+        var read = tables::Met.new()
+        var held = tables::Met.new()
+        // A slice doesn't tell what its items lie in.
+        if (
+            b.types.is_slice(t)
+            || b.types.may_contain(t, b.types.slice_item(item) ?? item, mut read)
+            || b.types.may_contain(item, t, mut held)
+        ) {
+            return false
+        }
+    }
+    return true
 }
 
 // A place in an item, as a place in the list the loop is over.
