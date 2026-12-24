@@ -265,6 +265,90 @@ test "a small file and the whole one that it rests on are read as one" (io: std:
     testing::expect(all[small ?? 99].whole_digest() == digest_)
 }
 
+// Writes a file of `code`, a small one if it has a `base`.
+fn write_to(
+    p: reuse::Place,
+    code: image::Packet<image::Image>,
+    base: own ?Base,
+    io: std::Io,
+) !image::WireError {
+    let filler: ?reuse::Filler
+    if base == null {
+        filler = p.fill(io)
+    } else {
+        filler = p.fill_on(base.file.digest(), io)
+    }
+    if filler == null {
+        panic("no place for the file")
+    }
+    var out: reuse::Filler = own filler
+    var draft = Draft.new(0, 0, Map<String, u32>.new())
+    if base != null {
+        draft->rest_on(own base)
+    }
+    for i in 0..<u32(2) {
+        try draft->add(code, i, Made{ row: i, asked: true, .. }, [], [], false, mut out, io)
+    }
+    (own draft).finish(mut out, io)
+    testing::expect((own out).publish(io))
+}
+
+test "a small file under the name of one that rests on another whole one is none" (io: std::Io) {
+    let dir: String = try fs::mkdtemp(io)
+    let place = reuse::Place{
+        dir: dir.clone(),
+        compiler: [32]u8.filled(1),
+        project: "p",
+        command: "test",
+        target: "",
+        settings: "",
+        variant: "one",
+        shares: true,
+        least: 0,
+        ..
+    }
+    try write_to(place, try program(BYTES), null, io)
+    let first: reuse::File = found_file(place, io)
+    let digest_: String = first.digest()
+    let base: ?Base = Base.of(own first, 0, List<u32>.from([0, 1]), io)
+    testing::expect(base != null)
+    var worktree: reuse::Place = place.clone()
+    worktree.variant = "two"
+    try write_to(worktree, try program(BYTES), own base, io)
+    // The same definitions, all with other bytes.
+    var p: image::Packet<image::Image> = image::Packet<image::Image>.new(image::Image.new())
+    let one: image::Name = try p->name("kova", "one")
+    let two: image::Name = try p->name("kova", "two")
+    try define(mut p, one, [two], "fedcba9876543210")
+    try define(mut p, two, [one], "fedcba9876543210")
+    try write_to(place, p, null, io)
+    var other = ""
+    for f in place.variants(io) {
+        if f.rests() {
+            testing::expect(Store.read(f, 0, io) != null)
+        } else if f.digest() != digest_ {
+            other = f.digest()
+        }
+    }
+    testing::expect(other != "")
+    for entry in (try fs::readdir(dir, io)) ?? List<fs::DirEntry>.new() {
+        // That of the small file is longer, by the worktree.
+        if entry.name.len() == 66 {
+            let part: String = entry.name.trim_suffix(digest_)
+            try fs::rename("${dir}/${entry.name}", "${dir}/${part}${other}", io)
+        }
+    }
+    var tried: usize = 0
+    for f in place.variants(io) {
+        if f.rests() {
+            tried += 1
+            testing::expect(Store.read(f, 0, io) == null)
+        }
+    }
+    testing::expect(tried == 1)
+    try fs::remove_tree(dir, io)
+}
+
 test "a patch on other code than it was made for is refused" {
     let by: List<u8> = patch_of("0123456789", "0x2345678y")
     var code: List<u8> = List<u8>.from("0123456789")
