@@ -717,6 +717,57 @@ def reserved_in_c():
         Try('a body elsewhere', [('src/one.kova', 'return 1', 'return 2')], ('type-mismatch',), sliced=True)], quiet=False)
 
 
+def names_in_c():
+    """Names of fields, types and constants that C may give and Kova reserves: after a `.`, in a type and in a pattern."""
+    header = ('typedef struct { int in; int match; int test; } app_pair;\ntypedef app_pair match;\nenum { hold = 2, defer = 3 };\n'
+              'static inline app_pair app_made(int n) { app_pair p = { n, n + 1, n + 2 }; return p; }\n')
+    held = 'import c\n\npub struct Held {\n    pair: c::app_pair,\n    other: c::match,\n}\n'
+    use = ('fn (h: Held).go() i32 {\n    return h.pair.in + (h.other.match - one())\n}\n\nfn (h: mut Held)->set() {\n    h.pair.in = one()\n    h.other.test += h.pair.in\n}\n\n'
+           'pub fn (h: Held).says() String {\n    return "${h.pair.in:>4} ${(h.other.match - one())}"\n}\n\npub fn plain() u32 {\n    return 1\n}\n')
+    made = ('import c\n\n#c(never_blocks)\npub fn made() Held {\n    var pair: c::match = c::app_made(one())\n    pair.match = one()\n    return Held{ pair: pair, other: c::match.zero() }\n}\n\n'
+            'pub fn which(n: i32) i32 {\n    match n {\n        c::hold => return one()\n        c::defer => return 2\n        _ => return 3\n    }\n}\n')
+    one = 'pub fn one() i32 {\n    return 1\n}\n'
+    files = {'kova.toml': MANIFEST, 'c.h': header, USE: public(use), DECL: held, 'src/made.kova': made, 'src/one.kova': one}
+    yield Trap('names of fields and types of C that Kova reserves', files, [
+        Try('a body beside them', [(USE, 'return 1\n', 'return 2\n')], sliced=True),
+        Try('a body elsewhere', [('src/one.kova', 'return 1', 'return 2')], sliced=True),
+        Try('a function they use has another type', [('src/one.kova', 'i32', 'i64')], ('type-mismatch',)),
+        Try('a body names them', [('src/more.kova', None, 'pub fn (h: Held).more() i32 {\n    return h.pair.match - h.other.in\n}\n')], sliced=True),
+        Try('a field goes', [('c.h', '{ int in;', '{ int inn;')], ('unknown-field',)),
+        Try('a field is wider', [('c.h', '{ int in;', '{ long long in;')], ('type-mismatch',)),
+        Try('a field of ours has another type of C', [(DECL, 'other: c::match', 'other: c_int'), (DECL, 'import c\n', 'import c\nimport std::c_int\n')], ()),
+        Try('a type goes', [('c.h', ' match;\nenum', ' matches;\nenum')], ('unknown-type',)),
+        Try('a constant goes', [('c.h', 'hold = 2, ', '')], ('cannot-check',)),
+        Try('two constants are one', [('c.h', 'defer = 3', 'defer = 2')], ('overlapping-arms',))])
+
+
+def as_typed():
+    """Text as it stands before it is formatted: with spaces in paths, before a field's `:` and in an import."""
+    low = 'pub struct Item {\n    pub n: i32,\n    pub k: i32 = 2,\n}\n\npub fn one() i32 {\n    return 1\n}\n'
+    use = 'import app::low\nimport c\n\n#c(never_blocks)\npub fn go() i32 {\n    return c::in(low::one())\n}\n'
+    spaced = 'import app :: low\nimport  c\n\n#c ( never_blocks )\npub fn go() i32 {\n    let i = low :: Item { n : low:: one(),\n  k\n : 2 }\n    return c :: in(i . n) + c ::match\n}\n'
+    yield Trap('text that isn\'t formatted', {'kova.toml': MANIFEST, 'c.h': 'enum { match = 7 };\nstatic inline int in(int n) { return n + 1; }\n', USE: use, LOW: low}, [
+        Try('spaces in paths', [(USE, None, spaced)], sliced=True),
+        Try('spaces in paths, of what has another type', [(USE, None, spaced), (LOW, 'one() i32', 'one() u8')], ('type-mismatch',)),
+        Try('a name between spaces is gone', [(USE, None, spaced.replace(':: one', ':: none'))], ('unknown-function',))])
+
+
+def reserved_here():
+    """A declaration with a name that Kova reserves, which is reported where it is declared, and an edit elsewhere."""
+    one = 'pub fn one() i32 {\n    return 1\n}\n'
+    for what, decl in (('a function', 'pub fn in() i32 {\n    return one()\n}\n\npub fn go() i32 {\n    return in()\n}\n'),
+                       ('a field', 'pub struct Item {\n    match: i32,\n}\n\npub fn (i: Item).go() i32 {\n    return i.match + one()\n}\n'),
+                       ('a method', 'pub struct Item {\n    n: i32,\n}\n\npub fn (i: Item).test() i32 {\n    return i.n + one()\n}\n')):
+        files = {'kova.toml': MANIFEST, DECL: decl, 'src/one.kova': one, USE: 'pub fn plain() u32 {\n    return 1\n}\n'}
+        yield Trap(f'{what} with a name that Kova reserves', files, [
+            Try('a body elsewhere', [('src/one.kova', 'return 1', 'return 2')], ('reserved-word',)),
+            Try('a type elsewhere', [('src/one.kova', 'i32', 'u8')], ('reserved-word',))], quiet=False)
+    decl = 'pub fn inn() i32 {\n    return one()\n}\n\npub fn go() i32 {\n    return inn()\n}\n'
+    yield Trap('a name becomes one that Kova reserves', {'kova.toml': MANIFEST, DECL: decl, 'src/one.kova': one}, [
+        Try('where it is declared', [(DECL, 'fn inn', 'fn in')], ('reserved-word',)),
+        Try('everywhere', [(DECL, 'fn inn', 'fn in'), (DECL, 'return inn', 'return in')], ('reserved-word',))])
+
+
 def carried():
     """What a C header changes in a file that never says `c::`, by each thing that carries a C type or value there. No
     Kova text is edited."""
@@ -1416,6 +1467,6 @@ def read_by_the_compiler():
 
 
 def traps():
-    for made in (closed, exports, nature, sets, reached, written, moved, passes, behind_errors, conditional_imports, half_finished, glued, guards, asked_for, named_at_home, declarations, asked, sizes, headers, reserved_in_c, carried, rules, own_heads, used_in_bodies, one_last_name, halves, together, values_in_heads,
+    for made in (closed, exports, nature, sets, reached, written, moved, passes, behind_errors, conditional_imports, half_finished, glued, guards, asked_for, named_at_home, declarations, asked, sizes, headers, reserved_in_c, names_in_c, as_typed, reserved_here, carried, rules, own_heads, used_in_bodies, one_last_name, halves, together, values_in_heads,
                  made_in_heads, without_value, constraints, hidden, places, open_defaults, called_by_language, named_by_tables, part_of_others, twice, seldom, derived, callers, on_the_wire, read_by_the_compiler, habit_names, given_names, versions):
         yield from made()
