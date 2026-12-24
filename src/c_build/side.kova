@@ -8,19 +8,20 @@
 //! defines, as a `static inline` one, a wrapper out of line that calls it under the symbol
 //! native code imports, as a direct call or as an adapter a pointer call names. Definitions
 //! from `c.h` with external linkage are weak. The side file is compiled and cached apart from
-//! the program and linked when it holds a wrapper.
+//! the program and linked when `c.h` has such definitions or native code imports a wrapper.
 
 import std
 import std::path
 import kova_compiler::c_table
 import kova_compiler::checked
+import kova_compiler::image
+import kova_compiler::link
 
 // The side file of a header, and its assertions, whose messages a failed one shows in the
-// C compiler's errors; `wraps`: it defines a wrapper, which the program links.
+// C compiler's errors.
 pub struct Side {
     pub text: String,
     pub asserts: List<Assertion>,
-    pub wraps: bool,
 }
 
 // One assertion's message, and where the declaration it is about is.
@@ -89,20 +90,55 @@ pub fn write_prologue(out: mut String, t: c_table::Table, include: []u8) {
     out->append("#include \"${String.over(include)}\"\n")
 }
 
-// Whether the side file of `h`, whose table is `t`, defines a wrapper.
-pub fn has_wrappers(m: checked::Module, h: checked::HeaderUse, t: c_table::Table) bool {
+// Whether the side object of `h`, whose table is `t`, is linked: where the header defines something with a
+// symbol, or native code imports a wrapper. `reached` is as `imported_names` says.
+pub fn is_linked(
+    m: checked::Module,
+    h: checked::HeaderUse,
+    t: c_table::Table,
+    reached: Set<String>,
+) bool {
+    if !h.in_std && t.symbols().len() != 0 {
+        return true
+    }
     for x in m.extern_run(h.externs) {
-        if x.wraps != null {
+        if x.wraps != null && reached.contains(String.over(m.text(x.symbol))) {
             return true
         }
     }
     for call in m.pointer_call_run(h.pointer_calls) {
-        if adapted(t, m, call) != null {
+        if adapted(t, m, call) != null && reached.contains(String.over(m.text(call.symbol))) {
             return true
         }
     }
     return false
 }
+
+// The symbols that native code takes from elsewhere, before any gets a private name.
+pub fn imported_names(fragments: image::Packet<image::Image>) Set<String> {
+    let plain: link::ObjectNames = link::ObjectNames.new()
+    var out: Set<String> = Set<String>.new()
+    for frag in fragments.rows.fragments() {
+        for symbol in fragments.rows.symbols(frag) {
+            match symbol.linkage {
+                image::Linkage.Imported => {
+                    let name: image::Name = symbol.linkage.name
+                    let scope: []u8 = fragments.bytes(name.scope)
+                    let external: ?String = plain.external(scope, fragments.bytes(name.spelling))
+                    if external != null {
+                        out->add(own external)
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    return out
+}
+
+// Before a wrapper of the side file that no native code calls: `inline` too, as GCC without optimising makes
+// the code of any other `static` function before it leaves it out.
+const UNREACHED: String = "static inline "
 
 // The function of `t` a pointer call adapts that the header defines, as a `static inline`
 // one, which the side file wraps; null for any other call. Native code makes the bridges of
@@ -135,6 +171,7 @@ pub fn Side.of(
     t: c_table::Table,
     include: []u8,
     ns: Namespace,
+    reached: Set<String>,
 ) Side {
     var w = Writer{ .. }
     write_prologue(mut w.text, t, include)
@@ -153,7 +190,7 @@ pub fn Side.of(
     }
     // Each function the program calls that the header defines, out of line under the
     // symbol native code imports: the externs' wrappers, then the pointer calls' adapters.
-    var wraps = false
+    // One that only code out of the program calls is `static`: checked, but in no object.
     for x in m.extern_run(h.externs) {
         let wrapped: ?checked::Text = x.wraps
         if wrapped == null {
@@ -163,17 +200,15 @@ pub fn Side.of(
         if at == null {
             panic("a wrapped C function the header's table doesn't hold")
         }
-        w->wrapper(t, at, m.text(x.symbol), ns)
-        wraps = true
+        w->wrapper(t, at, m.text(x.symbol), ns, reached)
     }
     for call in m.pointer_call_run(h.pointer_calls) {
         let at: ?usize = adapted(t, m, call)
         if at != null {
-            w->wrapper(t, at, m.text(call.symbol), ns)
-            wraps = true
+            w->wrapper(t, at, m.text(call.symbol), ns, reached)
         }
     }
-    return Side{ text: own w.text, asserts: own w.asserts, wraps: wraps }
+    return Side{ text: own w.text, asserts: own w.asserts }
 }
 
 // The assertions of the `c::` name `name`: a function's type, a constant's value, a
@@ -253,7 +288,16 @@ fn (w: mut Writer)->name(t: c_table::Table, name: []u8) {
 }
 
 // The wrapper of function `f` of `t` under `symbol`; the header already declares the function.
-fn (w: mut Writer)->wrapper(t: c_table::Table, f: usize, symbol: []u8, ns: Namespace) {
+fn (w: mut Writer)->wrapper(
+    t: c_table::Table,
+    f: usize,
+    symbol: []u8,
+    ns: Namespace,
+    reached: Set<String>,
+) {
+    if !reached.contains(String.over(symbol)) {
+        w.text->append(UNREACHED)
+    }
     let row: c_table::Named<c_table::Function> = t.functions()[f]
     let fun: c_table::Function = row.value
     for b in t.bytes(t.signature(fun.signature).declarator) {

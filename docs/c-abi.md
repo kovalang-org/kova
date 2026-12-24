@@ -23,7 +23,7 @@ The compiler doesn't check what happens inside C or behind a raw pointer. Run `k
 
 ## Calling C
 
-- Put a header named `c.h` beside `kova.toml` and `import c` in each file that uses it. Programs in `cmd/` share their package's `c.h` and `[c]` configuration. Use `kova init` if a standalone file needs C. It is an ordinary header: include the library's headers or declare functions by hand.
+- Put a header named `c.h` beside `kova.toml` and `import c` in each file that uses it. Programs in `cmd/` share their package's `c.h` and `[c]` configuration. Use `kova init` if a standalone file needs C. It is an ordinary header: include the library's headers or declare functions by hand. What it defines is part of the program, for C sources too, and comes before a library's definition of the same name.
 - `c::name` keeps C's spelling (`c::sqlite3_open`, `c::SQLITE_OK`); casing rules stop after `c::`.
 - A numeric `#define` or enum constant is an untyped number that takes the type of its place: `let x = c::EINVAL` is `untyped-literal`, `let x: i32 = c::EINVAL` compiles. A string `#define` is a string literal.
 - Function-like macros, `errno` and C globals aren't reachable (`c-macro`, `c-global`): wrap each in a `static inline` function in `c.h`.

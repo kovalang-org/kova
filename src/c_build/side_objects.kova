@@ -20,12 +20,13 @@ fn (names: mut Reserved)->add_object(bytes: String) {
     }
 }
 
-// Append only the side objects that define wrappers. The other side files
+// Append only the side objects that `is_linked` says. The other side files
 // still compile: their assertions verify the reader against the system C driver.
 pub fn (batch: mut Objects)->compile_sides(
     flags: Flags,
     m: checked::Module,
     tables: []c_table::Table,
+    reached: Set<String>,
     paths: mut List<String>,
     origins: mut LinkOrigins,
     sides: mut Sides,
@@ -75,7 +76,7 @@ pub fn (batch: mut Objects)->compile_sides(
     }
     for i, h in headers {
         let t: c_table::Table = tables[usize(h.table)]
-        if !has_wrappers(m, h, t) {
+        if !is_linked(m, h, t, reached) {
             continue
         }
         let name: String = side_file_name(m.text(h.shown))
@@ -107,7 +108,18 @@ pub fn (batch: mut Objects)->compile_sides(
         }
     }
     let ns: Namespace = (own reserved).finish()
-    try batch->check_sides(words, m, tables, files, ns, mut paths, mut origins, mut sides, io)
+    try batch->check_sides(
+        words,
+        m,
+        tables,
+        files,
+        ns,
+        reached,
+        mut paths,
+        mut origins,
+        mut sides,
+        io,
+    )
     return ns.object_names()
 }
 
@@ -117,6 +129,7 @@ fn (batch: mut Objects)->check_sides(
     tables: []c_table::Table,
     files: []String,
     ns: Namespace,
+    reached: Set<String>,
     paths: mut List<String>,
     origins: mut LinkOrigins,
     sides: mut Sides,
@@ -133,14 +146,16 @@ fn (batch: mut Objects)->check_sides(
         let name: String = side_file_name(shown)
         try batch.link_directory(name, file, io)
         let include: String = side_include(shown, file)
-        let side: Side = Side.of(m, h, t, include, ns)
+        let side: Side = Side.of(m, h, t, include, ns, reached)
+        // Which wrappers are called changes from build to build, and kept code calls none.
+        let kept: Side = Side.of(m, h, t, include, ns, Set<String>.new())
         sides->use_side(
             KeptSide{
                 dep: h.dep,
                 in_std: h.in_std,
                 shown: String.over(shown).clone(),
                 path: file.clone(),
-                text: side.text.clone(),
+                text: own kept.text,
             },
         )
         if sides.stale {
@@ -159,7 +174,7 @@ fn (batch: mut Objects)->check_sides(
         }
         match made {
             CompileResult.Made => {
-                if side.wraps {
+                if is_linked(m, h, t, reached) {
                     let bytes: String = try link_read(made.object.path, io)
                     batch.package_symbols->add_object(bytes)
                     paths->push(own made.object.path)

@@ -1,5 +1,6 @@
 """Runs kova as a user does, with no internal variable: those of the lanes turn the reuse of an unchanged build off, so
 nothing else has that and kept code side by side."""
+from concurrent.futures import ThreadPoolExecutor
 import os
 from pathlib import Path
 import re
@@ -254,23 +255,36 @@ class Same:
                     assert product.read_bytes() == want, (what, again, 'other bytes than a clean build')
                     self.reused += not flags and product.stat().st_mtime_ns == before
             time.sleep(.15)
+        if 'run' not in clean:  # the bytes of the program are compared
+            return False
         new = clean['run'][1] not in self.seen
         self.seen.add(clean['run'][1])
         return new
 
 
-def every_command():
-    """After each change to what a program rests on, the one before it undone, each command says and makes what a clean one does."""
-    at = work / 'rests'
-    app = rests_on(at)
-    product = app / 'kova-out/dev/big'
-    plain = ON | {'CPATH': str(at / 'a')}
-    same = Same(app)
+class Commands(Same):
+    """Each command says and makes what a clean one does, whatever a program that shows all it rests on is changed to."""
 
-    def state(what, env=plain, flags=(), new=False):
-        assert same.state(what, env, flags) or not new, (what, 'nothing shows it')
+    def __init__(self):
+        self.at = work / 'rests'
+        self.plain = ON | {'CPATH': str(self.at / 'a')}
+        super().__init__(rests_on(self.at))
+        self.sees('first')
 
-    state('first')
+    def sees(self, what, env=None, flags=(), new=False):
+        assert self.state(what, env or self.plain, flags) or not new, (what, 'nothing shows it')
+
+    def end(self):
+        assert kept()
+        if sys.platform == 'linux':
+            assert self.reused >= self.turn // 2, (self.reused, self.turn, 'unchanged builds are to be reused')
+        fresh()
+
+
+def changed_files():
+    """After each change to what the program rests on, the one before it undone."""
+    same = Commands()
+    at, app, state = same.at, same.app, same.sees
     changes = {
         'a C source': (app / 'vendor/part.c', '10 +', '20 +'),
         'a header of the C source and of c.h': (app / 'vendor/part.h', 'SHARED 3', 'SHARED 4'),
@@ -288,6 +302,14 @@ def every_command():
         state(what, new=True)
         path.write_text(text)  # the next state shows whether that is seen, too
     state('as at first')
+    same.end()
+
+
+def changed_program():
+    """What the program is made of, the environment, and what lies at the output's place."""
+    same = Commands()
+    at, app, plain, state = same.at, same.app, same.plain, same.sees
+    product = app / 'kova-out/dev/big'
     toml = (app / 'kova.toml').read_text()
     write(app / 'vendor/more.c', 'unsigned more(void) { return 1; }\n')
     write(app / 'kova.toml', toml.replace('"vendor/part.c"', '"vendor/part.c", "vendor/more.c"'))
@@ -325,10 +347,7 @@ def every_command():
     run(app, 'build', '--out-dir=elsewhere', env=plain)
     assert (app / 'elsewhere/big').read_bytes() != want and product.read_bytes() == want
     state('a body, first built to another place')
-    assert kept()
-    if sys.platform == 'linux':
-        assert same.reused >= same.turn // 2, (same.reused, same.turn, 'unchanged builds are to be reused')
-    fresh()
+    same.end()
 
 
 def tried(at, *args, env):
@@ -356,6 +375,11 @@ def c_side():
     """What only the C compiler or the link says of a program's C, where no body that uses it is checked again."""
     c, dep, body, fine = 'c.h', '../dep/c.h', 'src/part3/part3.kova', '#define LIMIT 7\n'
     clash, limit = '#define WEIGHT 5\nint clash = 2;\n', 'src/limit/limit.kova'
+    toml = 'name = "big"\nversion = "0.1.0"\n\n[deps]\ndep = { path = "../dep" }\n'
+    asks = 'import c\nimport dep\n\npub fn limit() u32 {\n    return c::LIMIT + dep::weight()\n}\n'
+    calls = asks.replace('pub fn', '#c(never_blocks)\npub fn').replace('c::LIMIT', 'u32(c::got())')
+    reached = calls.replace('c::got()', 'c::in(6)')
+    inline, unused = 'static inline int in(int a) { return a + 1; }\n', '\n#c(never_blocks)\nfn unused() i32 {\n    return c::in(1)\n}\n'
 
     def ours(text):
         """Which `kova` reads otherwise than the C compiler."""
@@ -376,22 +400,33 @@ def c_side():
         'two-of-a-name': [({c: fine + 'int clash = 1;\n', dep: clash}, {}, True), ({dep: '#define WEIGHT 5\n'}, {}, False), (edit, {}, False),
                           ({dep: clash}, {}, True)],
         'the-other-later': [({dep: clash}, {}, False), ({c: fine + 'int clash = 1;\n'}, {}, True)],
+        # A function that nothing calls says nothing of what is linked, there or not, and what a header defines is.
+        'unused': [({c: inline + fine, limit: asks + unused}, {}, False), (edit, {}, False), ({limit: asks}, {}, False), ({limit: asks + unused}, {}, False)],
+        'unused-with-a-definition': [({c: inline + fine + 'int rand(void) { return 7; }\nint got(void);\n', 'got.c': 'int rand(void);\nint got(void) { return rand(); }\n',
+                                       'kova.toml': toml + '\n[c]\nsources = ["got.c"]\n', limit: calls + unused}, {}, False),
+                                     (edit, {}, False), ({limit: calls}, {}, False), ({limit: calls + unused}, {}, False)],
+        'unused-and-an-error-to-call': [({c: '#ifdef FLAG\n__attribute__((error("no")))\n#endif\n' + inline + fine, limit: asks + unused}, {}, False), ({}, flag, False),
+                                        ({limit: reached}, {}, False), ({}, flag, True), ({limit: asks + unused}, flag, False), ({}, {}, False)],
+        'two-by-a-place': [({c: '#include <outside.h>\n' + fine, dep: clash, '../a/outside.h': '', '../b/outside.h': 'int clash = 1;\n'}, {'CPATH': '../a'}, False),
+                           ({}, {'CPATH': '../b'}, True), ({}, {'CPATH': '../a'}, False)],
         'nothing-to-link': [({}, {}, False), ({c: fine + 'unsigned nowhere(void);\n'}, {}, False),
                             ({limit: 'import c\nimport dep\n\n#c(never_blocks)\npub fn limit() u32 {\n    return c::nowhere() + dep::weight()\n}\n'}, {}, True),
                             (edit, {}, True)],
     }
-    for name, steps in programs.items():
+
+    def one(name, steps):
         app = package(work / 'c-side' / name / 'app')
+        on = {'XDG_CACHE_HOME': str(app.parent / 'cache')}
         write(app / '../dep/kova.toml', 'name = "dep"\nversion = "0.1.0"\n')
         write(app / dep, '#define WEIGHT 5\n')
         write(app / '../dep/src/dep.kova', 'import c\n\npub fn weight() u32 {\n    return c::WEIGHT\n}\n')
-        write(app / 'kova.toml', 'name = "big"\nversion = "0.1.0"\n\n[deps]\ndep = { path = "../dep" }\n')
+        write(app / 'kova.toml', toml)
         write(app / c, fine)
-        write(app / limit, 'import c\nimport dep\n\npub fn limit() u32 {\n    return c::LIMIT + dep::weight()\n}\n')
+        write(app / limit, asks)
         write(app / 'src/limit/limit.test.kova', 'import std::testing\n\ntest "limit" {\n    testing::expect(limit() == 12)\n}\n')
         main = app / 'src/big.kova'
         write(main, main.read_text().replace('import big::part0\n', 'import big::limit\nimport big::part0\n').replace('var sum: u32 = 0', 'var sum: u32 = limit::limit()'))
-        same = Same(app, ('build', 'run', 'test'))
+        same = Same(app, ('build', 'test'))
         for step, (files, env, fails) in enumerate(steps):
             for path, text in files.items():
                 if text is None:
@@ -400,11 +435,14 @@ def c_side():
                     write(app / path, text)
                     (app / path).chmod(0o755)
             env = {name: str(app / value) if value.startswith('..') else value for name, value in env.items()}
-            same.state((name, step), ON | env, fails=fails)
-        fresh()
+            same.state((name, step), on | env, fails=fails)
+
+    with ThreadPoolExecutor(4) as pool:
+        for done in [pool.submit(one, *program) for program in programs.items()]:
+            done.result()
 
 
-parts = {'places': (places, projects, budget), 'edits': (lambda: side_by_side(False), lambda: side_by_side(True)), 'commands': (every_command,),
+parts = {'places': (places, projects, budget), 'edits': (lambda: side_by_side(False), lambda: side_by_side(True)), 'files': (changed_files,), 'program': (changed_program,),
          'c-side': (c_side,)}
 for part in parts[sys.argv[3]]:
     part()
