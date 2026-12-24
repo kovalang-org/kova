@@ -378,6 +378,8 @@ def c_side():
     toml = 'name = "big"\nversion = "0.1.0"\n\n[deps]\ndep = { path = "../dep" }\n'
     asks = 'import c\nimport dep\n\npub fn limit() u32 {\n    return c::LIMIT + dep::weight()\n}\n'
     calls = asks.replace('pub fn', '#c(never_blocks)\npub fn').replace('c::LIMIT', 'u32(c::got())')
+    rand = 'int rand(void);\nint got(void) { return rand(); }\n'
+    weighs = 'import c\n\n#c(never_blocks)\npub fn weight() u32 {\n    return u32(c::weight())\n}\n'
     reached = calls.replace('c::got()', 'c::in(6)')
     inline, unused = 'static inline int in(int a) { return a + 1; }\n', '\n#c(never_blocks)\nfn unused() i32 {\n    return c::in(1)\n}\n'
 
@@ -402,9 +404,15 @@ def c_side():
         'the-other-later': [({dep: clash}, {}, False), ({c: fine + 'int clash = 1;\n'}, {}, True)],
         # A function that nothing calls says nothing of what is linked, there or not, and what a header defines is.
         'unused': [({c: inline + fine, limit: asks + unused}, {}, False), (edit, {}, False), ({limit: asks}, {}, False), ({limit: asks + unused}, {}, False)],
-        'unused-with-a-definition': [({c: inline + fine + 'int rand(void) { return 7; }\nint got(void);\n', 'got.c': 'int rand(void);\nint got(void) { return rand(); }\n',
+        'unused-with-a-definition': [({c: inline + fine + 'int rand(void) { return 7; }\nint got(void);\n', 'got.c': rand,
                                        'kova.toml': toml + '\n[c]\nsources = ["got.c"]\n', limit: calls + unused}, {}, False),
                                      (edit, {}, False), ({limit: calls}, {}, False), ({limit: calls + unused}, {}, False)],
+        'a-definition-that-only-kept-code-has': [({c: 'int got(void);\n', dep: '#define WEIGHT 5\nint rand(void) { return 7; }\n', 'got.c': rand,
+                                                   'kova.toml': toml + '\n[c]\nsources = ["got.c"]\n', limit: calls}, {}, False), (edit, {}, False)],
+        'a-name-of-ours-that-only-kept-code-has': [({dep: '#define WEIGHT 5\nvoid kova_c_call_3_bigin(void);\n', c: inline + fine, limit: reached}, {}, False), (edit, {}, False)],
+        # The first file that imports the package's own is kept, so the edited build comes to the dependency's before it.
+        'two-that-are-linked': [({c: inline + fine, dep: 'static inline int weight(void) { return 5; }\n', '../dep/src/dep.kova': weighs, limit: reached.replace('import dep', 'import big::first\nimport dep').replace('dep::weight()', 'dep::weight() * first::one() / 7'),
+                                  'src/first/first.kova': 'import c\n\npub fn one() u32 {\n    return c::LIMIT\n}\n'}, {}, False), (edit, {}, False)],
         'unused-and-an-error-to-call': [({c: '#ifdef FLAG\n__attribute__((error("no")))\n#endif\n' + inline + fine, limit: asks + unused}, {}, False), ({}, flag, False),
                                         ({limit: reached}, {}, False), ({}, flag, True), ({limit: asks + unused}, flag, False), ({}, {}, False)],
         'two-by-a-place': [({c: '#include <outside.h>\n' + fine, dep: clash, '../a/outside.h': '', '../b/outside.h': 'int clash = 1;\n'}, {'CPATH': '../a'}, False),

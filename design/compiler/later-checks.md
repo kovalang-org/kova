@@ -56,8 +56,22 @@ A build of these keeps nothing, and is a clean one each time:
 - one with `--release`, a sanitizer, another target than this machine's, or less than 64 KiB of source;
 - a package without a `main`, as nothing of it is linked;
 - a program that exports functions to C: what C calls needs more of the image than its code.
+- a program in which a `c.h` defines something with a symbol, or has a name that begins with `kova_`: that counts for the whole link, whoever uses the header (`Sides.whole`). Both are rare, as headers declare.
 
 After an edit of a C header all code is made again. The same if headers are looked for elsewhere: a directory in `CPATH`, `C_INCLUDE_PATH` or `SDKROOT` counts by its place below that of `c.h`, so that each worktree may name its own, and by its whole path if it lies outside or the way to it has a link or `..`.
+
+What the C side and the link take from a program is the same in both builds, for one of three reasons. A body that calls C is never kept, so it is checked and made each time.
+
+| | A clean build has it from | A build with kept code has it from |
+|---|---|---|
+| C sources and libraries, their order | the manifests of the packages that the program's files are in | the same: all files are listed before the slice is cut |
+| C headers, their order | the files that import `c`, by package (`attach_headers`) | those of the slice, in the same order; each that is linked is among them |
+| What a header defines, a clash of two, names it takes from generated code | the headers' tables | no such program keeps code; if an edit brings one, a clean build tells |
+| Which header's object is linked | whether the image imports a wrapper of it, or it defines something | the first alone, of the same image: the body that calls the wrapper is in the slice |
+| The wrappers in that object | those that the image imports; others are `static inline`, so in no object | the same |
+| Whether the C compiler agrees with the reader: assertions, and wrappers that compile | the side file | the side file of the slice, and that of the earlier builds, kept in the file as text and compiled again; it may ask too much, never too little |
+| `std`'s C and the runtime | what the image imports, and the package's C objects | the same |
+| Errors and their places | all of the above | a clean build: whatever the C compiler or the link refuses with kept code in the image is thrown away, unprinted |
 
 The code also names the operators whose bodies are part of it (`note_inlined`). Nothing was found that needs this, as an edited operator marks its type and that marks whoever uses it; it stays because only it says so of the code itself.
 
