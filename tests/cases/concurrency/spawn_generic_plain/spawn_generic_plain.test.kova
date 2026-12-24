@@ -1,0 +1,406 @@
+// A generic function gives its tasks values of `T`. Where `T` is plain data the task gets a copy,
+// and where it owns something the value moves and is dropped once: one body, both meanings.
+import std
+import std::testing
+
+enum Fail implements std::Error {
+    Bad,
+}
+
+const TABLE: [3]u64 = [4, 5, 6]
+
+struct Word {
+    n: u64,
+}
+
+struct Nil {}
+
+struct Text {
+    at: [3]u64,
+    name: String,
+}
+
+enum Dots {
+    Many {
+        at: [2]u64,
+    },
+    One {
+        n: u64,
+    },
+}
+
+struct Duo<T> {
+    a: T,
+    b: T,
+}
+
+// A sender of a channel, which closes once each is dropped.
+struct Held {
+    n: u64,
+    open: std::Sender<u64>,
+}
+
+fn put<X: std::AnyThread>(x: mut X, y: own X) {
+    x.* = own y
+}
+
+fn give<X: std::AnyThread>(x: own X) X {
+    return x
+}
+
+fn copy<X: std::AnyThread & std::Clone>(x: X) X {
+    return x.clone()
+}
+
+fn change<X: std::AnyThread & std::Clone>(x: mut X, y: X, out: mut List<X>) {
+    x.* = y.clone()
+    out->push(x.clone())
+}
+
+fn may<X: std::AnyThread>(x: own X, yes: bool) X!Fail {
+    if yes {
+        return x
+    }
+    return Fail.Bad
+}
+
+fn all<X: std::AnyThread>(xs: own []X) List<X> {
+    return List<X>.from(own xs)
+}
+
+fn (d: own Duo<T>).first() T {
+    let pair: Duo<T> = own d
+    return pair.a
+}
+
+fn (d: mut Duo<T>)->set(b: own T) {
+    d.b = own b
+}
+
+fn place<T: std::AnyThread>(q: mut T, y: own T, cpu: std::Cpu) {
+    taskgroup (cpu) {
+        spawn put(mut q, own y)
+    }
+}
+
+fn place_optional<T: std::AnyThread>(q: mut ?T, y: own ?T, cpu: std::Cpu) {
+    taskgroup (cpu) {
+        spawn put(mut q, own y)
+    }
+}
+
+fn (d: mut Duo<T: std::AnyThread>)->place(y: own Duo<T>, cpu: std::Cpu) {
+    taskgroup (cpu) {
+        spawn put(mut d, own y)
+    }
+}
+
+// Each way to give a task `own` values, for a worker that takes them, borrows them or changes them.
+fn given<T: std::AnyThread & std::Clone>(a: T, b: T, cpu: std::Cpu) List<T> {
+    var out = List<T>.new()
+    let x: T = a.clone()
+    let y: T = b.clone()
+    let z: T = a.clone()
+    taskgroup (cpu) {
+        out->push(spawn give(own x))
+        out->push(spawn give(b.clone()))
+        out->push(spawn copy(own y))
+        out->push(spawn copy(a))
+        out->push(spawn Duo<T>{ a: own z, b: b.clone() }.first())
+    }
+    let w: T = a.clone()
+    taskgroup (cpu) {
+        spawn change(own w, b, mut out)
+    }
+    return out
+}
+
+fn results<T: std::AnyThread & std::Clone>(a: T, b: T, cpu: std::Cpu) List<T>!Fail {
+    var out = List<T>.new()
+    var q: ?T = null
+    let kept: T!Fail
+    let failed: T!Fail
+    var pair = Duo<T>{ a: a.clone(), b: a.clone() }
+    var some = List<T>.new()
+    taskgroup (cpu, limit: 1) {
+        q = spawn give(b.clone())
+        kept = spawn may(a.clone(), true)
+        failed = spawn may(a.clone(), false)
+        out->push(try spawn may(b.clone(), true))
+        spawn pair->set(b.clone())
+        some = spawn all([a.clone(), b.clone()])
+    }
+    if q != null {
+        out->push(own q)
+    }
+    if kept.error == null && failed.error != null {
+        out->push(kept.clone())
+    }
+    out->push(own pair.b)
+    out->append(own some)
+    return out
+}
+
+fn looped<T: std::AnyThread & std::Clone>(a: T, b: T, cpu: std::Cpu) List<T> {
+    var work = List<T>.from([a.clone(), b.clone(), a.clone()])
+    var out = List<T>.new()
+    taskgroup (cpu) {
+        for let x = work->pop_first() {
+            taskgroup (cpu) {
+                out->push(spawn give(own x))
+            }
+        }
+        for _ in 0..<2 {
+            let y: T = b.clone()
+            out->push(spawn copy(own y))
+        }
+    }
+    return out
+}
+
+// What a task was given is its own: the places it came from get new values before the task runs.
+fn reused<T: std::AnyThread & std::Clone>(a: T, b: T, cpu: std::Cpu) List<T> {
+    var x: T = a.clone()
+    var pair: [2]T = [a.clone(), b.clone()]
+    var out = List<T>.new()
+    var some = List<T>.new()
+    taskgroup (cpu) {
+        out->push(spawn give(own x))
+        x = b.clone()
+        out->push(spawn copy(own x))
+        x = a.clone()
+        some = spawn all(own pair)
+        pair = [b.clone(), b.clone()]
+    }
+    out->push(own x)
+    out->append(own some)
+    out->push(pair[0].clone())
+    return out
+}
+
+// The tasks of a group that is left early may never start, and then drop what they were given.
+fn left<T: std::AnyThread & std::Clone>(a: T, cpu: std::Cpu) T {
+    var out = List<T>.new()
+    taskgroup (cpu, limit: 1) {
+        for _ in 0..<8 {
+            out->push(spawn give(a.clone()))
+            let x: T = a.clone()
+            out->push(spawn copy(own x))
+        }
+        return a.clone()
+    }
+}
+
+fn expect_all<T>(got: List<T>, want: []u64, read: fn(u64, T) u64, made: fn(u64) T) {
+    testing::expect(got.len() == want.len())
+    for i, n in want {
+        testing::expect(read(0, got[i]) == read(0, made(n)))
+    }
+}
+
+// Every clone of `open` is dropped by the time it returns.
+fn hold_senders(open: own std::Sender<u64>, cpu: std::Cpu) {
+    let a = Held{ n: 1, open: open.clone() }
+    let b = Held{ n: 2, open: own open }
+    var ns: u64 = 0
+    for x in given(a, b, cpu) {
+        ns = ns * 10 + x.n
+    }
+    for x in looped(a, b, cpu) {
+        ns = ns * 10 + x.n
+    }
+    testing::expect(ns == 12211212122)
+    testing::expect(reused(a, b, cpu).len() == 6)
+    testing::expect(left(a, cpu).n == 1)
+    let got: List<Held>!Fail = results(a, b, cpu)
+    testing::expect(got.error == null && got.len() == 6)
+}
+
+fn check<T: std::AnyThread & std::Clone>(made: fn(u64) T, read: fn(u64, T) u64, cpu: std::Cpu) {
+    var q: T = made(1)
+    place(mut q, made(3), cpu)
+    testing::expect(read(0, q) == read(0, made(3)))
+    var maybe: ?T = null
+    place_optional(mut maybe, made(4), cpu)
+    testing::expect(maybe != null && read(0, maybe) == read(0, made(4)))
+    place_optional(mut maybe, null, cpu)
+    testing::expect(maybe == null)
+    var pair = Duo<T>{ a: made(1), b: made(2) }
+    pair->place(Duo<T>{ a: made(5), b: made(6) }, cpu)
+    testing::expect(read(0, pair.a) == read(0, made(5)) && read(0, pair.b) == read(0, made(6)))
+    let a: T = made(7)
+    let b: T = made(9)
+    expect_all(given(a, b, cpu), [7, 9, 9, 7, 7, 9], read, made)
+    let got: List<T>!Fail = results(a, b, cpu)
+    if got.error != null {
+        panic("no task of it fails")
+    }
+    expect_all(got, [9, 9, 7, 9, 7, 9], read, made)
+    expect_all(looped(a, b, cpu), [7, 9, 7, 9, 9], read, made)
+    expect_all(reused(a, b, cpu), [7, 9, 7, 7, 9, 9], read, made)
+    testing::expect(read(0, left(a, cpu)) == read(0, a))
+}
+
+fn make_num(n: u64) u64 {
+    return n
+}
+
+fn read_num(_: u64, x: u64) u64 {
+    return x
+}
+
+fn make_flag(n: u64) bool {
+    return n > 6
+}
+
+fn read_flag(_: u64, x: bool) u64 {
+    if x {
+        return 1
+    }
+    return 2
+}
+
+fn make_word(n: u64) Word {
+    return Word{ n: n }
+}
+
+fn read_word(_: u64, x: Word) u64 {
+    return x.n
+}
+
+fn make_few(n: u64) [3]u64 {
+    return [n, n + 1, n + 2]
+}
+
+fn read_few(_: u64, x: [3]u64) u64 {
+    return x[0] * x[1] + x[2]
+}
+
+fn make_many(n: u64) [9]u64 {
+    return [n, 2, 3, 4, 5, 6, 7, 8, n + 9]
+}
+
+fn read_many(_: u64, x: [9]u64) u64 {
+    return x[0] * 100 + x[8]
+}
+
+fn make_dots(n: u64) Dots {
+    if n % 3 == 0 {
+        return Dots.One{ n: n }
+    }
+    return Dots.Many{ at: [n, n + 1] }
+}
+
+fn read_dots(_: u64, x: Dots) u64 {
+    match x {
+        Dots.Many => return x.at[0] * 100 + x.at[1]
+        Dots.One => return x.n
+    }
+}
+
+fn make_maybe(n: u64) ?u64 {
+    if n % 3 == 0 {
+        return null
+    }
+    return n
+}
+
+fn read_maybe(_: u64, x: ?u64) u64 {
+    return x ?? 1000
+}
+
+fn make_string(n: u64) String {
+    return "${n}"
+}
+
+fn read_string(_: u64, x: String) u64 {
+    return u64(x[0])
+}
+
+fn make_list(n: u64) List<u64> {
+    return List<u64>.from([n, n + 1])
+}
+
+fn read_list(_: u64, x: List<u64>) u64 {
+    return x[0] * 100 + x[1]
+}
+
+fn make_text(n: u64) Text {
+    return Text{ at: [n, n + 1, n + 2], name: "${n}" }
+}
+
+fn read_text(_: u64, x: Text) u64 {
+    return x.at[2] * 1000 + u64(x.name[0])
+}
+
+fn make_nil(_: u64) Nil {
+    return Nil{}
+}
+
+fn read_nil(n: u64, _: Nil) u64 {
+    return n
+}
+
+test "plain data of a word or less" (io: std::Io) {
+    let cpu: std::Cpu = io.cpu()
+    check(make_num, read_num, cpu)
+    check(make_flag, read_flag, cpu)
+    check(make_word, read_word, cpu)
+    check(make_nil, read_nil, cpu)
+    check(make_maybe, read_maybe, cpu)
+}
+
+test "plain data read by address" (io: std::Io) {
+    let cpu: std::Cpu = io.cpu()
+    check(make_few, read_few, cpu)
+    check(make_many, read_many, cpu)
+    check(make_dots, read_dots, cpu)
+}
+
+test "owners" (io: std::Io) {
+    let cpu: std::Cpu = io.cpu()
+    check(make_string, read_string, cpu)
+    check(make_list, read_list, cpu)
+    check(make_text, read_text, cpu)
+}
+
+test "on a simulated world" (sim: testing::World) {
+    let cpu: std::Cpu = sim.io().cpu()
+    check(make_num, read_num, cpu)
+    check(make_many, read_many, cpu)
+    check(make_dots, read_dots, cpu)
+    check(make_text, read_text, cpu)
+}
+
+// The items of a plain array are copied without a word, also for a worker that takes `own []X`.
+test "a plain array for a worker that takes its items" (io: std::Io) {
+    let cpu: std::Cpu = io.cpu()
+    var few: [2]u64 = [1, 2]
+    let rows: [2][3]u64 = [[1, 2, 3], [4, 5, 6]]
+    let from_few: List<u64>
+    let from_table: List<u64>
+    let from_row: List<u64>
+    var each = List<List<u64>>.new()
+    taskgroup (cpu) {
+        from_few = spawn all(few)
+        few[0] = 9
+        from_table = spawn all(TABLE)
+        from_row = spawn all(rows[1])
+        for i in 0..<3 {
+            let pair: [2]u64 = [u64(i), 7]
+            each->push(spawn all(pair))
+        }
+    }
+    testing::expect(few == [9, 2] && from_few == [1, 2])
+    testing::expect(from_table == [4, 5, 6] && from_row == [4, 5, 6])
+    testing::expect(each[0] == [0, 7] && each[1] == [1, 7] && each[2] == [2, 7])
+}
+
+test "each owner is dropped once" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    let cpu: std::Cpu = io.cpu()
+    let ch = std::Channel<u64>.new(1)
+    hold_senders(own ch.sender, cpu)
+    // A sender that some task kept would leave this waiting.
+    testing::expect(ch.receiver.receive(io) == null)
+}

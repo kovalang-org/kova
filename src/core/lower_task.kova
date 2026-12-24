@@ -108,7 +108,7 @@ fn (w: mut BodyLowering)->spawn_turn(
         let arg: PlanTaskArgument = w.types.plan.tasks.arguments.at(start + next)
         var held: SpawnTurn = turn
         held.field = w->item_address(turn.context, arg.offset)
-        if arg.stores_owner() && w.ownership.pending.get(arg.owner.index) == null {
+        if arg.stores_owner() && arg.discard && w.ownership.pending.get(arg.owner.index) == null {
             w.ownership.pending->put(arg.owner.index, PendingDrop{ .. })
         }
         let place: bool = (
@@ -298,18 +298,27 @@ fn (w: mut BodyLowering)->spawn_operand(
             }
             try w->copy_task_field(m, arg, turn.context, address_of_item)
         }
-        let pending: ?PendingDrop = w.ownership.pending.get(arg.owner.index)
-        if pending == null || pending.address == null {
-            return LowerFault.BadFacts
+        if arg.discard {
+            let pending: ?PendingDrop = w.ownership.pending.get(arg.owner.index)
+            if pending == null || pending.address == null {
+                return LowerFault.BadFacts
+            }
+            let home: Repr = array_repr(pending.address, false, false)
+            try w->install(m, plan, arg.stored, stored, field, home)
+        } else if arg.transport != TaskTransport.Item {
+            // Plain data has no home of an owner's to move out of: the record keeps a copy.
+            var value: Repr = v
+            if arg.transport == TaskTransport.Array || arg.transport == TaskTransport.Run {
+                // The operand is a view of the array the record keeps whole.
+                let run: ?RunLayout = w.types->lower_run(m, arg.formal.source, arg.formal.mode)
+                let view: ?ValueId = v.address()
+                if run == null || view == null {
+                    return LowerFault.BadFacts
+                }
+                value = array_repr(w->run_items(run, view), false, false)
+            }
+            try w->install(m, plan, arg.stored, stored, field, value)
         }
-        try w->install(
-            m,
-            plan,
-            arg.stored,
-            stored,
-            field,
-            array_repr(pending.address, false, false),
-        )
         try w->spawn_turn(m, body, mut cursor, turn, next, plan)
         return
     }
@@ -650,6 +659,7 @@ fn (w: mut BodyLowering)->task_body(
                         w.graph->expose(at)
                         args->push(at)
                     }
+                    Layout.Lane => args->push(w->read(layout.lane, at))
                     _ => {
                         args->push(
                             try w->call_operand(
