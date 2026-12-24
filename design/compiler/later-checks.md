@@ -83,6 +83,7 @@ The code also names the operators whose bodies are part of it (`note_inlined`). 
 | A place whose types the tree doesn't name, as a new kind of statement | add them in `IndexDraft.values` | the proof |
 | A pass over the package, before or after the bodies | give it a `PackagePass` and say in `tells_whole` why a slice says the same | the compiler, once it has one; the proof, for a pass that gives a message and has none (`cells::says`) |
 | What the language calls or compiles for a value | nothing, if it belongs to the value's type or to what that holds (see below) | an edit in the lanes: `derived` in index_programs.py |
+| A local in what the compiler writes for `serialize` or `deserialize`, or a question there | add its name to `WIRE_LOCALS` (`tables/wire.kova`): a function of the module takes it away though nobody names either, so the slice holds each of such a name, and one that comes or goes has the module's types made anew | a panic at its first use; for a question the proof, as those of a written function are its type's |
 | A message that looks through a table | take a `Sought` from `cells::seeks` with the name that is looked for; each table that is looked through whole asks for one | the compiler |
 | A message that looks at other files | the same: `files.sought`. One file by its number notes a question itself | the compiler |
 

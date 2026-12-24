@@ -1182,6 +1182,37 @@ def beside_a_library():
         yield Program(f'{target} after {filled}', files, [Edit(f'built as {target}, after {filled}', changed, by='build', target=target)], targets=dict.fromkeys(COMMANDS, filled), must_build=True)
 
 
+def wire_locals():
+    """What the compiler writes for `deserialize` has locals, whose names give way to what the module or the file has: a function or an import,
+    there from the start, new and gone. Nobody names any of them, and the bytes differ in the places that traces tell."""
+    price = ('import std::serde\n\npub struct Price implements serde::Deserialize, serde::Serialize {\n    pub cents: u64 #key("cents"),\n'
+             '    pub more: ?List<List<u64>> #key("more"),\n}\n')
+    files = {
+        'kova.toml': 'name = "names"\nversion = "0.1.0"\n',
+        'src/money/money.kova': price,
+        'src/money/names.kova': 'pub fn other() u32 {\n    return 1\n}\n',
+        'src/index/index.kova': 'pub fn far() u32 {\n    return 1\n}\n',
+        'src/n.kova': 'pub fn n() u32 {\n    return 1\n}\n',
+        'src/main.kova': 'import names::money\nimport std\nimport std::json\nimport std::serde\nimport std::stdout\n\nfn used() String {\n'
+                         '    let r: money::Price!serde::DocumentError = json::deserialize<money::Price>("{\\"cents\\":5,\\"more\\":[[1]]}")\n    if r.error != null {\n        return "no"\n    }\n'
+                         '    return "${r.cents}"\n}\n\nfn main(io: std::Io) !std::IoError {\n    try stdout::print("${used()} ${n()}\\n", io)\n}\n',
+        'src/main.test.kova': 'test "used" {\n    if used() != "5" || n() == 9 {\n        panic("none")\n    }\n}\n'}
+    of = 'src/money/names.kova'
+    body = [('src/n.kova', 'return 1', 'return 2')]
+    import_ = files | {'src/money/money.kova': price.replace('import std::serde\n', 'import names::index\nimport std::serde\n').replace(
+        '\npub struct', '\npub fn far() u32 {\n    return index::far()\n}\n\npub struct')}
+    function = lambda name: f'pub fn {name}() u32 {{\n    return 1\n}}\n'
+    has = {'nothing': files, 'an import': import_}
+    for name in 'index', 'slot_0', 'd', 'seen', 'v', 's', 'd_1', 'slot_1':
+        has[f'a function `{name}`'] = files | {of: files[of] + '\n' + function(name)}
+    has['the type on another line'] = files | {'src/money/money.kova': price.replace('\n\npub', '\n\n// A price.\npub')}
+    has['a function `index`, and `index2`'] = files | {of: files[of] + '\n' + function('index') + '\n' + function('index2')}
+    for what, there in has.items():
+        edits = [Edit(f'{what}: a body elsewhere', edited(there, body), one_body=True)]
+        edits += [Edit(f'{what}, then {after}', then) for after, then in has.items() if after != what and 'nothing' in (what, after)]
+        yield Program(f'a written method\'s locals beside {what}', there, edits, run_tests=True, must_build=True)
+
+
 def held():
     """What a body knows of a type only through the type that holds it."""
     source = (
@@ -1317,6 +1348,7 @@ def written(kova, commands=('check',), **_):
     yield from elsewhere_with_c()
     yield from ways_to_headers()
     yield keyed()
+    yield from wire_locals()
     yield held()
     yield led_far()
     yield from beside_a_library()
