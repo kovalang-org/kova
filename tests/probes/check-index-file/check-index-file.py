@@ -121,7 +121,9 @@ def main(kova, top):
     def check(at, **env):
         """Its exit code, what it says of the index, and the index if it left one."""
         shutil.rmtree(store, ignore_errors=True)
-        env = os.environ | {'KOVA_INTERNAL_INDEX_DIR': str(store), 'KOVA_INTERNAL_REUSE_MIN': '0',
+        # The gate has the backend check its work, a switch under which the compiler keeps nothing.
+        env = os.environ | {'KOVA_INTERNAL_VERIFY_LOWERED': None,
+                            'KOVA_INTERNAL_INDEX_DIR': str(store), 'KOVA_INTERNAL_REUSE_MIN': '0',
                             'KOVA_INTERNAL_REUSE_REPORT': '1', 'XDG_CACHE_HOME': str(top / 'cache')} | env
         env = {name: value for name, value in env.items() if value is not None}
         ran = subprocess.run([kova, 'check', at], env=env, capture_output=True, text=True, timeout=300)
