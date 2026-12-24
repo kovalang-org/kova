@@ -18,6 +18,7 @@
 
 import std
 import std::ascii
+import std::env
 import std::fs
 import std::hex
 import std::math
@@ -419,7 +420,8 @@ pub fn (f: own Filler).publish(io: std::Io) bool {
             }
         }
     }
-    if sweep(filler.slot.dir, time::now(io), io).error != null {}
+    let budget: u64 = store::cache_share(env::get("KOVA_CACHE_MIB", io) ?? "")
+    if sweep(filler.slot.dir, time::now(io), budget, io).error != null {}
     return true
 }
 
@@ -454,6 +456,7 @@ struct Used {
     at: std::Timestamp,
     // When it was written.
     since: std::Timestamp,
+    size: u64,
 }
 
 fn (a: Used).newer(b: Used) bool {
@@ -498,8 +501,9 @@ fn is_whole(name: String) bool {
 // Removes what nobody uses: whether a project or a worktree is gone can't be seen from here, only
 // when a file was last opened. A file has a week, or an hour if two other compilers were used
 // later. Who looks for the nearest of a place's variants opens all of them, so of those only the
-// `VARIANTS` newest stay. Done after publishing, as only that makes the directory grow.
-fn sweep(path: String, now: std::Timestamp, io: std::Io) !std::IoError {
+// `VARIANTS` newest stay. What was used last goes on, up to `budget` bytes. Done after publishing, as only
+// that makes the directory grow.
+fn sweep(path: String, now: std::Timestamp, budget: u64, io: std::Io) !std::IoError {
     let dir: fs::Dir = try fs::Dir.open(path, io)
     var files = List<Used>.new()
     var compilers = List<Used>.new()
@@ -514,8 +518,8 @@ fn sweep(path: String, now: std::Timestamp, io: std::Io) !std::IoError {
         }
         let st: fs::FileSnapshot = try input.snapshot(io)
         let at: std::Timestamp = math::max(st.atime, st.mtime)
-        files->push(Used{ name: entry.name.clone(), at: at, since: st.mtime })
-        compilers->push(Used{ name: own compiler, at: at, since: st.mtime })
+        files->push(Used{ name: entry.name.clone(), at: at, since: st.mtime, size: st.size })
+        compilers->push(Used{ name: own compiler, at: at, since: st.mtime, size: 0 })
     }
     compilers->sort_by(Used.later)
     var recent = List<String>.new()
@@ -534,6 +538,7 @@ fn sweep(path: String, now: std::Timestamp, io: std::Io) !std::IoError {
     // The whole files that a small one which stays rests on, and by place how many.
     var needed = Set<String>.new()
     var wholes = Map<String, usize>.new()
+    var gone = Set<String>.new()
     for f in files {
         if is_whole(f.name) {
             continue
@@ -560,7 +565,9 @@ fn sweep(path: String, now: std::Timestamp, io: std::Io) !std::IoError {
         }
         if stays {
             variants->put(own place, newer + 1)
-        } else if dir.remove_file(f.name, io).error != null {}
+        } else {
+            gone->add(f.name.clone())
+        }
     }
     files->sort_by(Used.later)
     var seen = Set<String>.new()
@@ -574,7 +581,23 @@ fn sweep(path: String, now: std::Timestamp, io: std::Io) !std::IoError {
         if stays && f.is_recent(recent, now) {
             seen->add(place.clone())
             wholes->put(own place, count + 1)
-        } else if dir.remove_file(f.name, io).error != null {}
+        } else {
+            gone->add(f.name.clone())
+        }
+    }
+    // Who uses a small file uses its whole one too, so that doesn't go first. If it does, the small one
+    // is of no use, and goes with the next sweep.
+    var size: u64 = 0
+    for f in files {
+        if f.name.ends_with(NEW) {
+            continue
+        }
+        if !gone.contains(f.name) {
+            size += f.size
+        }
+        if size > budget || gone.contains(f.name) {
+            if dir.remove_file(f.name, io).error != null {}
+        }
     }
 }
 

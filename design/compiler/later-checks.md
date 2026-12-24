@@ -1,8 +1,8 @@
 # Later checks
 
-A first `kova check` of a program can leave an *index* of it. A later check compares the sources with the index, and checks only a *slice*: the bodies whose messages an edit can have changed, and the declarations those rest on. It prints what a check of the whole program would print.
+A first `kova check` of a program leaves an *index* of it. A later check compares the sources with the index, and checks only a *slice*: the bodies whose messages an edit can have changed, and the declarations those rest on. It prints what a check of the whole program would print.
 
-It is off. It runs only where `KOVA_INTERNAL_INDEX_DIR` names a directory for the indexes; without it a check reads and writes nothing of this. A check with `--release`, with `--fixes`, of one file, of a target that selects files, or of less than 64 KiB of source never uses it.
+The indexes lie in `programs/`, beside the [other caches](build.md#machine-caches), and `KOVA_CACHE=0`, `KOVA_CACHE_MIB=0` and `--no-cache` turn all of this off. A check with `--release`, with `--fixes`, of one file, of a target that selects files, or of less than 64 KiB of source never uses it, nor does one with a `KOVA_INTERNAL_` variable that isn't known to leave the result as it is (`HARMLESS` in `code_reuse.kova`).
 
 ## The rule it rests on
 
@@ -38,7 +38,7 @@ A whole check is asked for by an edit of an export or of `main`, by an import th
 
 `src/index/` is the format: arrays of fixed-width numbers, read in place. `checker/index_rows.kova` makes the rows from the syntax, `checker/index_draft.kova` adds what only a check knows: what each body uses, the types it has values of, the natures. It holds digests, no text and no messages. What it says of a body with a message is only that there was one.
 
-`src/reuse/` is the file: one for each project, worktree, target and compiler (for builds see [below](#builds)). It is written under another name and renamed, so a reader has a whole file or none. A project keeps the 16 newest for each compiler; a worktree whose own went takes its nearest sibling's. Two checks at once don't wait: one writes. A file that is missing, cut, damaged or made by another compiler is as none, and one that can't be written is left out, both without a message. Every part has a checksum. Offsets are 32 bits; a larger file isn't written.
+`src/reuse/` is the file: one for each project, worktree, target and compiler (for builds see [below](#builds)). It is written under another name and renamed, so a reader has a whole file or none. A project keeps the 16 newest for each compiler; a worktree whose own went takes its nearest sibling's. Two checks at once don't wait: one writes. A project is a git repository's common directory and the package's path in it, so its worktrees share and a clone or a copy doesn't; without git it is the package's own path. A file that is missing, cut, damaged or made by another compiler is as none, and one that can't be written is left out, as in a home that is read-only or another user's, both without a message. Every part has a checksum. Offsets are 32 bits; a larger file isn't written.
 
 ## Builds
 
@@ -53,8 +53,7 @@ A program's code is as large as its image, so worktrees share it. The first buil
 
 A build of these keeps nothing, and is a clean one each time:
 
-- one with `KOVA_CACHE=0`, or with a `KOVA_INTERNAL_` variable that isn't known to leave the code as it is (`HARMLESS` in `code_reuse.kova`);
-- one with `--release`, `--no-cache`, a sanitizer, another target than this machine's, or less than 64 KiB of source;
+- one with `--release`, a sanitizer, another target than this machine's, or less than 64 KiB of source;
 - a package without a `main`, as nothing of it is linked;
 - a program that exports functions to C: what C calls needs more of the image than its code.
 
@@ -99,4 +98,4 @@ Where the table says nothing, the only guard is an edit in the lanes that shows 
 
 `reuse.py KOVA questions` plants what a later change may add, a question, a fact, a pass and others, in a copy of the compiler, and fails if one isn't stopped.
 
-For looking at one check, `KOVA_INTERNAL_REUSE_REPORT=1` says on standard error what was checked again and why, and `KOVA_INTERNAL_REUSE_MIN=0` lifts the limits of size, so that a small program gets a slice.
+The lanes keep their indexes apart with `KOVA_INTERNAL_INDEX_DIR`, which names another directory, and ask for a clean run with `KOVA_INTERNAL_REUSE=off`. For looking at one check, `KOVA_INTERNAL_REUSE_REPORT=1` says on standard error what was checked again and why, and `KOVA_INTERNAL_REUSE_MIN=0` lifts the limits of size, so that a small program gets a slice.

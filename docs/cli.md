@@ -105,7 +105,7 @@ There are two modes. No flag is development; `--release` is the production build
 | `--release` | all four | release mode (above) |
 | `--name=NAME` | `test` | select tests with this exact name, including matches in different modules |
 | `--list` | `test` | list the selected test files and names without building or running them |
-| `--no-cache` | all four | build again though nothing changed, and skip the fallback standard library declarations cache; `test` also skips the pass cache |
+| `--no-cache` | all four | check and build everything again though nothing changed, and skip the fallback standard library declarations cache; `test` also skips the pass cache |
 | `--seed=N` | `test` | run each test that takes `sim: testing::World` with seed `N`, which a failing one prints (`kova doc tests#seeds`) |
 | `--sanitize` | `test`, `run`, `build` | link with Clang's AddressSanitizer, LeakSanitizer and UBSan |
 | `--sanitize=thread` | `test`, `run`, `build` | link with ThreadSanitizer instead |
@@ -117,7 +117,8 @@ There are two modes. No flag is development; `--release` is the production build
 
 - Sanitizers need `clang`. `test` and `run` execute the sanitized program; `build` only writes it. On macOS, Apple's AddressSanitizer has no LeakSanitizer, so `--sanitize` reports no leaks there.
 - `--apply` repeats check-and-edit for up to 50 passes and prints what it applied, each diagnostic of a named code that is left, and a summary such as `passes 2, applied 6, left 0, 2 other errors`, counting the errors of other codes the last check found. It edits files even with `--release`. It exits 1 while any error is left, of a named code or another, as `kova check` would; 0 means the files check clean. Example: `kova check --apply=untyped-local,own-missing`
-- Environment: `CC` picks the system C compiler (`kova doc c-abi#linking`). `KOVA_CACHE=0` builds again though nothing changed and turns off the fallback standard library declarations cache. A build still uses the prebuilt declarations when available. `KOVA_CACHE_MIB` sets the machine cache budget in MiB (default 4096); evicted dependencies are fetched again. `KOVA_TEST_FRESH=1` skips only the test-pass cache.
+- Environment: `CC` picks the system C compiler (`kova doc c-abi#linking`). `KOVA_CACHE=0` checks and builds everything again though nothing changed and turns off the fallback standard library declarations cache. A build still uses the prebuilt declarations when available. `KOVA_CACHE_MIB` sets the machine cache budget in MiB (default 4096); evicted dependencies are fetched again. `KOVA_TEST_FRESH=1` has `test` alone run and build everything again.
+- Later runs: of a package with at least 64 KiB of source, a development `check`, `build`, `run` or `test` keeps what it found and the machine code it made in `$XDG_CACHE_HOME/kova/` (else `~/.cache/kova/`). A later one redoes only what an edit can have changed. Its output, exit code and products are those of a run with `--no-cache`. The worktrees of a git repository share what is kept; each clone has its own. Where the directory can't be written, every run is a whole one.
 
 ## Release Settings
 
