@@ -68,7 +68,7 @@ UNCLOSED = MANIFEST | {'src/a.test.kova': 'test "unclosed" {\n    let x: i64 = 1
 
 
 def reports(kova, folder, programs, permits=None):
-    """What a check says of each program: whether it has an error, and the report's lines."""
+    """What a check says of each program: whether it has an error, the report's lines, and whether instances have no end."""
     folders = []
     for i, program in enumerate(programs):
         root = folder / str(i)
@@ -90,7 +90,8 @@ def reports(kova, folder, programs, permits=None):
             next(parts)
         said.append(next(parts))
     assert ran.returncode == 0 and len(codes) == len(folders) and not list(parts), (ran.returncode, ran.stdout, ran.stderr)
-    return [(code, [line.removeprefix('reuse: ') for line in lines]) for code, lines in zip(codes, said)]
+    return [(code, [line.removeprefix('reuse: ') for line in lines], 'endless-instance' in result['codes'])
+            for code, lines, result in zip(codes, said, results)]
 
 
 def one(lines, pattern):
@@ -127,12 +128,14 @@ def main(kova):
         for i, program in enumerate(programs):
             pairs = [each for edit in program.edits for each in (program, edit)]
             said = reports(kova, top / str(i), pairs)
-            for edit, (before, first), (code, lines) in zip(program.edits, said[::2], said[1::2]):
+            for edit, (before, first, _), (code, lines, endless) in zip(program.edits, said[::2], said[1::2]):
                 stale = [m for line in lines if (m := re.fullmatch(r'(\d+) of (\d+) stale', line))]
                 # With errors in the declarations, or if nothing was recorded before, every body is checked.
                 none = any(line.startswith('0 units ') for line in first)
                 assert stale or code or before or none, (program.name, edit.name, first, lines)
-                wrong = [line for line in lines if line.startswith('differs: ')]
+                # Such an error stops the walk, so what comes after it isn't recorded. `kova check` then checks every
+                # body again; the lane of tools/incremental/reuse.py compares that with a clean check.
+                wrong = [line for line in lines if line.startswith('differs: ') and not endless]
                 assert not wrong, (program.name, edit.name, wrong)
                 compared += bool(stale) and int(stale[0][1]) < int(stale[0][2])
         assert compared >= 20, f'only {compared} edits kept a result'
