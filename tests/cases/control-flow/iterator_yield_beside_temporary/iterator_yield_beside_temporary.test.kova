@@ -1,0 +1,280 @@
+import std
+import std::ptr
+import std::testing
+
+enum Oops implements std::Error {
+    Empty,
+}
+
+struct Pair {
+    name: String,
+    n: u32,
+}
+
+fn passed(s: own String) String {
+    return s
+}
+
+fn text(n: u32) String {
+    return " a long enough text to be on the heap ${n} "
+}
+
+fn tried(n: u32) String!Oops {
+    if n == 3 {
+        return Oops.Empty
+    }
+    return text(n)
+}
+
+iterator trimmed(n: u32) String {
+    for i in 0..<n {
+        yield text(i).trim().clone()
+    }
+    yield passed(passed(text(n).trim().clone()))
+}
+
+iterator sizes(n: u32) usize {
+    for i in 0..<n {
+        let held: String = text(i)
+        yield text(i).trim().len() + held.len()
+    }
+}
+
+iterator pairs(n: u32) Pair {
+    for i in 0..<n {
+        yield Pair{ name: text(i).trim().clone(), n: i }
+    }
+}
+
+iterator two(n: u32) String {
+    for i in 0..<n {
+        yield "${text(i).trim()} and ${text(i + 1).trim()}".trim().clone()
+    }
+}
+
+iterator over(n: u32) String {
+    for s in trimmed(n) {
+        yield passed(s.clone()).trim().clone()
+    }
+}
+
+fn all(n: u32) usize {
+    var sum: usize = 0
+    for s in trimmed(n) {
+        sum += s.len()
+    }
+    for s in sizes(n) {
+        sum += s
+    }
+    for p in pairs(n) {
+        sum += p.name.len() + usize(p.n)
+    }
+    for s in two(n) {
+        sum += s.len()
+    }
+    for s in over(n) {
+        sum += s.len()
+    }
+    return sum
+}
+
+fn first(n: u32) String {
+    for s in over(n) {
+        return s.clone()
+    }
+    return "none"
+}
+
+fn some(n: u32) usize {
+    var sum: usize = 0
+    for s in two(n) {
+        if s.len() > 1 && sum > 0 {
+            break
+        }
+        sum += s.len()
+    }
+    for s in sizes(n) {
+        if sum % 2 == 0 {
+            sum += s
+            continue
+        }
+        break
+    }
+    return sum
+}
+
+fn failing(n: u32) usize!Oops {
+    var sum: usize = 0
+    for p in pairs(n) {
+        let t: String = try tried(p.n)
+        sum += t.len()
+    }
+    return sum
+}
+
+test "all" {
+    testing::expect(all(0) == 76)
+    testing::expect(all(3) == 898)
+}
+
+test "leaving" {
+    testing::expect(first(2) == "a long enough text to be on the heap 0")
+    testing::expect(some(3) > 0)
+    let good: usize!Oops = failing(3)
+    testing::expect(good.error == null && good == 120)
+    testing::expect(failing(5).error != null)
+}
+
+struct Rec {
+    name: String,
+    a: [12]u64,
+}
+
+struct Bag {
+    recs: List<Rec>,
+}
+
+struct Temp implements std::Cleanup {
+    log: Ptr<u64>,
+    text: String,
+}
+
+// Counts the drops: one for each pass begun, however the loop is left.
+fn (t: mut Temp)->cleanup() {
+    ptr::write(t.log, ptr::read(t.log) + 1)
+}
+
+fn (t: Temp).view() String in t {
+    return t.text
+}
+
+fn temp(log: Ptr<u64>, n: usize) Temp {
+    return Temp{ log: log, text: " some text that is long enough for the heap ${n} " }
+}
+
+fn ix(s: String) usize {
+    return usize(s.bytes()[s.len() - 1]) - 48
+}
+
+#also_mut
+iterator (b: Bag).walk(log: Ptr<u64>) Rec in b {
+    for i in 0..<b.recs.len() {
+        yield b.recs[ix(temp(log, i).view().trim())]
+    }
+}
+
+iterator (b: Bag).names(log: Ptr<u64>) String in b {
+    for r in b.walk(log) {
+        yield r.name[ix(temp(log, 1).view().trim())..]
+    }
+}
+
+iterator (b: Bag).arrays(log: Ptr<u64>) [12]u64 in b {
+    for r in b.walk(log) {
+        yield r.a
+    }
+}
+
+iterator every<T>(xs: []T, log: Ptr<u64>) T in xs {
+    for i in 0..<xs.len() {
+        yield xs[ix(temp(log, i).view().trim())]
+    }
+}
+
+iterator deep(n: usize, log: Ptr<u64>) String {
+    if n == 0 {
+        return
+    }
+    yield temp(log, n).view().trim().clone()
+    for s in deep(n - 1, log) {
+        yield s.trim().clone()
+    }
+    yield temp(log, n).view().trim().clone()
+}
+
+fn (b: Bag).second(log: Ptr<u64>) [12]u64 in b {
+    var i: usize = 0
+    for a in b.arrays(log) {
+        for r in b.walk(log) {
+            if i == 4 {
+                return r.a
+            }
+            i += 1
+            if a[0] == 99 {
+                break
+            }
+        }
+    }
+    return b.recs[0].a
+}
+
+fn (b: Bag).named(log: Ptr<u64>) ?String in b {
+    for s in b.names(log) {
+        if s.len() > 30 {
+            return s
+        }
+    }
+    return null
+}
+
+fn make() Bag {
+    return Bag{
+        recs: List<Rec>.from([
+            Rec{ name: "zero", a: [12]u64.filled(1) },
+            Rec{ name: "one is a long name, well beyond any inline size", a: [12]u64.filled(2) },
+            Rec{ name: "two", a: [12]u64.filled(3) },
+        ]),
+    }
+}
+
+// Writes over what a finished call left on the stack and the heap.
+fn churn() u64 {
+    let a = [90]u64.filled(77)
+    let s: String = "churn ${a[89]} churn churn churn churn churn"
+    return a[0] - 77 + u64(s.len()) - 38
+}
+
+test "one drop for each pass, and the item outlives it" {
+    var drops: u64 = 0
+    let log: Ptr<u64> = ptr::of(mut drops)
+    var b: Bag = make()
+    for r in mut b->walk(log) {
+        r.a[11] += 10 + churn()
+        r.name->append("!")
+    }
+    testing::expect(ptr::read(log) == 3)
+    let a: [12]u64 = b.second(log)
+    testing::expect(churn() == 0 && a[0] == 2 && a[11] == 12)
+    testing::expect(ptr::read(log) == 3 + 2 + 5)
+    let s: ?String = b.named(log)
+    testing::expect(
+        churn() == 0 && s != null && s == "ne is a long name, well beyond any inline size!",
+    )
+    testing::expect(ptr::read(log) == 10 + 4)
+    var n: u64 = 0
+    for r in every(b.recs, log) {
+        n += r.a[11] + churn()
+    }
+    for x in every([[20]u64.filled(1), [20]u64.filled(2)], log) {
+        n += x[19] + churn()
+    }
+    testing::expect(n == 11 + 12 + 13 + 3 && ptr::read(log) == 14 + 5)
+    var t = ""
+    for x in deep(3, log) {
+        t->append("${ix(x)}")
+    }
+    testing::expect(t == "321123" && ptr::read(log) == 19 + 6)
+    for x in deep(3, log) {
+        if ix(x) == 1 {
+            break
+        }
+    }
+    testing::expect(ptr::read(log) == 25 + 3)
+    for r in mut b->walk(log) {
+        if r.a[0] == 2 {
+            r.a = [12]u64.filled(9)
+            break
+        }
+    }
+    testing::expect(b.recs[1].a[11] == 9 && ptr::read(log) == 28 + 2)
+}
