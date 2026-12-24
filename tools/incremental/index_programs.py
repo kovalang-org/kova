@@ -694,6 +694,29 @@ typedef struct { struct app_inner in; int b; app_num a; } app_pair;
     yield made
 
 
+def reserved_in_c():
+    """Names that C may give and Kova reserves, as `c::in`, in several files that import `c`, a test's among them."""
+    header = '#define match 7\nstatic inline int in(int n) { return n + 1; }\n'
+    use = 'import c\n\n#c(never_blocks)\npub fn go() i32 {\n    return c::in(one())\n}\n\npub fn plain() u32 {\n    return 1\n}\n'
+    decl = 'import c\n\npub fn seven() i32 {\n    return i32(c::match)\n}\n'
+    one = 'pub fn one() i32 {\n    return 1\n}\n'
+    test = 'import c\nimport std::testing\n\n#c(never_blocks)\ntest "ask" {\n    testing::expect(c::in(1) + go() != 0)\n}\n\ntest "plain" {\n    testing::expect(plain() != 0)\n}\n'
+    files = {'kova.toml': MANIFEST, 'c.h': header, USE: use, DECL: decl, 'src/one.kova': one, 'src/use.test.kova': test}
+    unused = '\n#c(never_blocks)\nfn unused() i32 {\n    return c::in(1)\n}\n'
+    yield Trap('a name of C that Kova reserves', files, [
+        Try('a body beside it', [(USE, 'return 1\n', 'return 2\n')], sliced=True),
+        Try('a body elsewhere', [('src/one.kova', 'return 1', 'return 2')], sliced=True),
+        Try('an unused function names it too', [(DECL, None, decl + unused)], ('unused-function',), sliced=True),
+        Try('a file more imports `c`', [('src/more.kova', None, 'import c\n\n#c(never_blocks)\npub fn more() i32 {\n    return c::in(3)\n}\n')], sliced=True),
+        Try('what it is given has another type', [('src/one.kova', 'i32', 'u8')], sliced=True),
+        Try('what it is given is a text', [('src/one.kova', None, 'pub fn one() String {\n    return "1"\n}\n')], ('type-mismatch',)),
+        Try('it takes something else', [('c.h', 'in(int n) { return n + 1; }', 'in(const char *n) { return n != 0; }')], ('type-mismatch',)),
+        Try('it goes', [('c.h', ' in(', ' inn(')], ('unknown-name',)),
+        Try('a constant goes', [('c.h', 'match', 'matches')], ('unknown-name',))])
+    yield Trap('a name of C that Kova reserves, in a body that has a message', files | {USE: use.replace('c::in(one())', 'c::in("a")')}, [
+        Try('a body elsewhere', [('src/one.kova', 'return 1', 'return 2')], ('type-mismatch',), sliced=True)], quiet=False)
+
+
 def carried():
     """What a C header changes in a file that never says `c::`, by each thing that carries a C type or value there. No
     Kova text is edited."""
@@ -1393,6 +1416,6 @@ def read_by_the_compiler():
 
 
 def traps():
-    for made in (closed, exports, nature, sets, reached, written, moved, passes, behind_errors, conditional_imports, half_finished, glued, guards, asked_for, named_at_home, declarations, asked, sizes, headers, carried, rules, own_heads, used_in_bodies, one_last_name, halves, together, values_in_heads,
+    for made in (closed, exports, nature, sets, reached, written, moved, passes, behind_errors, conditional_imports, half_finished, glued, guards, asked_for, named_at_home, declarations, asked, sizes, headers, reserved_in_c, carried, rules, own_heads, used_in_bodies, one_last_name, halves, together, values_in_heads,
                  made_in_heads, without_value, constraints, hidden, places, open_defaults, called_by_language, named_by_tables, part_of_others, twice, seldom, derived, callers, on_the_wire, read_by_the_compiler, habit_names, given_names, versions):
         yield from made()
