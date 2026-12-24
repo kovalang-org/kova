@@ -1183,23 +1183,9 @@ fn (p: mut Plan)->c_operand(
             got = Lane.Ptr
         }
     } else if how == checked::ForeignOperand.CallbackContext {
-        let layout: ?ValueLayout = try p.value_layout(m, ty)
-        let input: ?checked::ValueRow = rows.value(s.facts, row.input)
-        if input == null {
-            return p.bad()
-        }
-        let place: checked::PlaceId = input.place
         if (
             row.adjustment == checked::Adjustment.Borrow
-            && layout != null
-            && (
-                layout == ValueLayout.Address
-                || (
-                    layout.is_home()
-                    && input.backing != checked::Backing.None
-                    && inline_place(rows, s.facts, place)
-                )
-            )
+            && try p.handle_read(m, s.facts, row) != null
         ) {
             got = Lane.Ptr
         }
@@ -1214,6 +1200,69 @@ fn (p: mut Plan)->c_operand(
     ) {
         p->gap(s, site, GapReason.ForeignOperandType)
     }
+}
+
+// How a handle C only reads reaches it: as the address of what the program
+// holds, or null.
+enum HandleRead {
+    // The storage its value is read from.
+    Stored,
+    // A place the operand is asked for.
+    Place,
+    // As a Kova call lends it to a formal of this type: an optional's payload
+    // or null, a temporary's home, or a copy of plain data.
+    Lent {
+        formal: checked::ValueType,
+    },
+}
+
+fn (p: Plan).handle_read(
+    m: checked::Module,
+    facts: checked::Facts,
+    row: checked::Boundary,
+) ?HandleRead!PlanFault {
+    let rows: checked::FactRows = m.bodies.fact_rows()
+    let input: ?checked::ValueRow = rows.value(facts, row.input)
+    if input == null {
+        return p.bad()
+    }
+    let ty = checked::ValueType{ source: input.source, mode: input.mode }
+    let layout: ?ValueLayout = try p.value_layout(m, ty)
+    if layout == null {
+        return null
+    }
+    let formal: checked::ValueType
+    if ty.source.is_optional() {
+        formal = checked::ValueType{ source: ty.source, mode: checked::Mode.ReadPlaceLeaf }
+        if try p.backing_output(m, facts, row.input, formal, true, ReadRoute.Argument) {
+            return HandleRead.Lent{ formal: formal }
+        }
+    } else {
+        if (
+            layout == ValueLayout.Address
+            || (
+                layout.is_home()
+                && input.backing != checked::Backing.None
+                && inline_place(rows, facts, input.place)
+            )
+        ) {
+            return HandleRead.Stored
+        }
+        if input.backing == checked::Backing.Place {
+            if try p.place_read(m, facts, row.input, ReadRoute.Argument) {
+                return HandleRead.Place
+            }
+            return null
+        }
+        formal = checked::ValueType{ source: ty.source, mode: checked::Mode.ReadPlace }
+    }
+    if (
+        try p.argument_owner_home(m, facts, row, formal) == null
+        && !try p.materializes(m, formal, ty)
+    ) {
+        return null
+    }
+    return HandleRead.Lent{ formal: formal }
 }
 
 fn (p: Plan).c_operand_lane(

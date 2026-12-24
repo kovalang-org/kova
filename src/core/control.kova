@@ -1128,7 +1128,13 @@ fn (w: mut BodyLowering)->assign_value(
         }
         checked::Destination.Place => {
             if prior == null {
-                try w->start_store(m, body, mut cursor, plan, site, x, target.site, input)
+                let value: Repr
+                if x.bind != null {
+                    value = try w->read_before_call(m, body, plan, row.input, input)
+                } else {
+                    value = input
+                }
+                try w->start_store(m, body, mut cursor, plan, site, x, target.site, value)
             } else {
                 let place: Written = try w->saved_destination(
                     m,
@@ -1141,6 +1147,34 @@ fn (w: mut BodyLowering)->assign_value(
             }
         }
         _ => return LowerFault.BadFacts
+    }
+}
+
+// The right side of an assignment to a place a call hands out runs before that
+// call, which may change what the right side names: its value is read now.
+fn (w: mut BodyLowering)->read_before_call(
+    m: checked::Module,
+    body: Lowered,
+    plan: BodyPlan,
+    site: checked::OccId,
+    v: Repr,
+) Repr!LowerFault {
+    match v {
+        Repr.Place => {
+            let fact: checked::ValueRow = try value_of(m.bodies, body, site)
+            let from = checked::ValueType{ source: fact.source, mode: fact.mode }
+            let stored = checked::ValueType{ source: fact.source, .. }
+            let layout: ?Layout = w->value_layout(m, plan, stored.source, stored.mode)
+            if layout == null {
+                return LowerFault.BadPlan
+            }
+            let value: ValueId = try w->transfer(m, plan, stored, from, layout, v)
+            match layout {
+                Layout.Lane => return Repr.Lane{ value: value }
+                _ => return held_object(value, stored.mode)
+            }
+        }
+        _ => return v
     }
 }
 
@@ -1526,7 +1560,7 @@ fn (w: mut BodyLowering)->compound_call(
         } else {
             from = checked::ValueType{ source: rhs.source, mode: rhs.mode }
         }
-        args->push(try w->call_operand(m, plan, ty, from, layout, input))
+        args->push(try w->operator_operand(m, plan, ty, from, layout, input))
     }
     let call: ?Repr = w->emit_callable_call(
         entry,
@@ -1541,6 +1575,30 @@ fn (w: mut BodyLowering)->compound_call(
         return LowerFault.BadPlan
     }
     return call
+}
+
+// An operator's formal reads plain data: an addressed one takes the operand's
+// place, or a copy where it has none.
+fn (w: mut BodyLowering)->operator_operand(
+    m: checked::Module,
+    plan: BodyPlan,
+    ty: checked::ValueType,
+    from: checked::ValueType,
+    layout: Layout,
+    v: Repr,
+) ValueId!LowerFault {
+    match layout {
+        Layout.Address => {
+            let address: ValueId
+            match v {
+                Repr.Place => address = v.address
+                _ => address = try w->materialize_argument(m, plan, ty, layout.stored, from, v)
+            }
+            w.graph->expose(address)
+            return address
+        }
+        _ => return try w->call_operand(m, plan, ty, from, layout, v)
+    }
 }
 
 struct ChunkLoop {

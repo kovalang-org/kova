@@ -161,12 +161,39 @@ fn (w: mut BodyLowering)->foreign_child(
     targets: CallTargets,
     expr: checked::ExprId,
 ) Repr!LowerFault {
+    return try w->foreign_operand(m, body, mut cursor, plan, targets, expr, null)
+}
+
+// `handle` says how C reads the operand, where it is a handle.
+fn (w: mut BodyLowering)->foreign_operand(
+    m: checked::Module,
+    body: Lowered,
+    cursor: mut Cursor,
+    plan: BodyPlan,
+    targets: CallTargets,
+    expr: checked::ExprId,
+    handle: ?HandleRead,
+) Repr!LowerFault {
     let base: usize = w.frames.len()
+    var lent: ?LentOperand = null
+    var place: bool = false
+    if handle != null {
+        match handle {
+            HandleRead.Stored => {}
+            HandleRead.Place => place = true
+            HandleRead.Lent => {
+                lent = LentOperand{
+                    site: checked::OccId{ index: cursor.next },
+                    formal: handle.formal,
+                }
+            }
+        }
+    }
     // The foreign operation consumes this child, not the frame waiting for
     // its result. In particular a C write-back needs the place, even when
     // a comparison reads the call result as a lane.
-    w.frames->push(LowerFrame.ForeignOperand)
-    w.frames->push(LowerFrame.Expr{ expr: expr, place: false })
+    w.frames->push(LowerFrame.ForeignOperand{ lent: lent })
+    w.frames->push(LowerFrame.Expr{ expr: expr, place: place })
     var value: ?Repr = null
     for w.frames.len() > base {
         let frame: LowerFrame = w.frames.top()
@@ -456,6 +483,18 @@ struct ForeignRun {
     item: checked::ValueType,
 }
 
+fn (w: BodyLowering).handle_read(
+    m: checked::Module,
+    body: Lowered,
+    row: checked::Boundary,
+) HandleRead!LowerFault {
+    let read: ?HandleRead!PlanFault = w.types.plan.handle_read(m, body.facts, row)
+    if read.error != null || read == null {
+        return LowerFault.BadPlan
+    }
+    return read
+}
+
 // A context or inline array still evaluates as a value. C receives the
 // original place, not the snapshot that evaluation may have produced.
 fn (w: mut BodyLowering)->foreign_backing(
@@ -538,7 +577,13 @@ fn (w: mut BodyLowering)->foreign_arguments(
         } else {
             let value: checked::ValueRow = try value_of(m.bodies, body, row.input)
             ty = checked::ValueType{ source: value.source, mode: value.mode }
-            input = try w->foreign_child(m, body, mut cursor, plan, targets, expr)
+            let handle: ?HandleRead
+            if row.foreign == checked::ForeignOperand.CallbackContext {
+                handle = try w.handle_read(m, body, row)
+            } else {
+                handle = null
+            }
+            input = try w->foreign_operand(m, body, mut cursor, plan, targets, expr, handle)
             match arg {
                 checked::ForeignArg.Counted => {
                     let run: ForeignRun = try w->foreign_run(m, body, plan, row.input, ty, input)
@@ -641,7 +686,21 @@ fn (w: mut BodyLowering)->foreign_argument(
             return copy
         }
         checked::ForeignOperand.CallbackContext => {
-            return try w->foreign_backing(m, body, plan, row.input, input)
+            let handle: HandleRead = try w.handle_read(m, body, row)
+            match handle {
+                HandleRead.Lent => {
+                    let fact: checked::ValueRow = try value_of(m.bodies, body, row.input)
+                    let formal: checked::ValueType = handle.formal
+                    let held: ?ValueId = input.address()
+                    if held != null {
+                        w.graph->expose(held)
+                    }
+                    return try w->argument(m, body, plan, row, fact, formal, input)
+                }
+                HandleRead.Stored, HandleRead.Place => {
+                    return try w->foreign_backing(m, body, plan, row.input, input)
+                }
+            }
         }
         checked::ForeignOperand.String => return w->read(Lane.Ptr, try input.pair_address())
         checked::ForeignOperand.Items => {

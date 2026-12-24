@@ -1,0 +1,191 @@
+// A read-only handle through `ptr::call`: C gets the address of the value where it lies, and
+// NULL for an absent optional.
+import std::ptr
+import std::testing
+
+struct Cache {
+    items: List<u32>,
+}
+
+struct Small {
+    n: u32,
+}
+
+struct Wide {
+    n: u32,
+    words: [20]u64,
+}
+
+enum Slot {
+    Empty,
+    Full {
+        n: u32,
+    },
+}
+
+export fn cache_first(c: ?Cache) u32 {
+    if c == null {
+        return 99
+    }
+    return c.items[0]
+}
+
+export fn cache_len(c: Cache) u32 {
+    return u32(c.items.len())
+}
+
+export fn small_n(s: ?Small) u32 {
+    if s == null {
+        return 99
+    }
+    return s.n
+}
+
+export fn small_sure(s: Small) u32 {
+    return s.n
+}
+
+export fn wide_n(w: ?Wide) u32 {
+    if w == null {
+        return 99
+    }
+    return w.n + u32.wrap(w.words[19])
+}
+
+export fn slot_n(s: ?Slot) u32 {
+    if s == null {
+        return 99
+    }
+    match s {
+        Slot.Empty => return 0
+        Slot.Full => return s.n
+    }
+}
+
+struct Shelf {
+    cache: Cache,
+    spare: ?Cache,
+    caches: List<?Cache>,
+    small: Small,
+    smalls: List<Small>,
+    maybes: [2]?Small,
+}
+
+fn cache(n: u32) Cache {
+    return Cache{ items: List<u32>.from([n, 2]) }
+}
+
+fn maybe_cache(n: u32) ?Cache {
+    if n == 0 {
+        return null
+    }
+    return cache(n)
+}
+
+fn small(n: u32) Small {
+    return Small{ n: n }
+}
+
+fn wide(n: u32) Wide {
+    return Wide{ n: n, words: [20]u64.filled(1) }
+}
+
+fn shelf() Shelf {
+    return Shelf{
+        cache: cache(7),
+        spare: null,
+        caches: List<?Cache>.from([null, cache(8)]),
+        small: small(5),
+        smalls: List<Small>.from([small(1), small(2)]),
+        maybes: [null, small(3)],
+    }
+}
+
+fn (s: Shelf).find(on: bool) ?Cache in s {
+    if on {
+        return s.cache
+    }
+    return null
+}
+
+#c(never_blocks)
+fn first(f: export fn(?Cache) u32, c: ?Cache) u32 {
+    return ptr::call(f, c)
+}
+
+#c(never_blocks)
+fn (c: Cache).first(f: export fn(?Cache) u32) u32 {
+    return ptr::call(f, c)
+}
+
+#c(never_blocks)
+fn first_then_none(f: export fn(?Cache) u32, c: mut ?Cache) u32 {
+    let n: u32 = ptr::call(f, c)
+    c.* = null
+    return n * 100 + ptr::call(f, c)
+}
+
+#c(never_blocks)
+fn known(f: export fn(?Cache) u32, c: ?Cache) ?Cache in c {
+    if ptr::call(f, c) == 99 {
+        return null
+    }
+    return c
+}
+
+#c(never_blocks)
+test "a present, an absent, a narrowed and a plain handle" {
+    let f: export fn(?Cache) u32 = cache_first
+    let len: export fn(Cache) u32 = cache_len
+    let some: ?Cache = maybe_cache(7)
+    let none: ?Cache = maybe_cache(0)
+    let plain: Cache = cache(4)
+    testing::expect(ptr::call(f, some) == 7)
+    testing::expect(ptr::call(f, none) == 99)
+    testing::expect(ptr::call(f, null) == 99)
+    testing::expect(ptr::call(f, plain) == 4)
+    testing::expect(ptr::call(len, plain) == 2)
+    if some != null {
+        testing::expect(ptr::call(f, some) == 7 && ptr::call(len, some) == 2)
+    }
+}
+
+#c(never_blocks)
+test "fields, items, borrowed handles and views" {
+    let f: export fn(?Cache) u32 = cache_first
+    let s: Shelf = shelf()
+    testing::expect(ptr::call(f, s.cache) == 7 && ptr::call(f, s.spare) == 99)
+    testing::expect(ptr::call(f, s.caches[0]) == 99 && ptr::call(f, s.caches[1]) == 8)
+    testing::expect(ptr::call(f, s.find(true)) == 7 && ptr::call(f, s.find(false)) == 99)
+    testing::expect(first(f, s.caches[1]) == 8 && first(f, null) == 99 && s.cache.first(f) == 7)
+    testing::expect(known(f, s.cache) != null && known(f, s.spare) == null)
+    var gone: ?Cache = cache(6)
+    testing::expect(first_then_none(f, mut gone) == 699)
+    var sum: u32 = 0
+    for c in s.caches {
+        sum += ptr::call(f, c)
+    }
+    testing::expect(sum == 107)
+}
+
+#c(never_blocks)
+test "plain data, kept in place or made for the call" {
+    let f: export fn(?Small) u32 = small_n
+    let sure: export fn(Small) u32 = small_sure
+    let g: export fn(?Wide) u32 = wide_n
+    let h: export fn(?Slot) u32 = slot_n
+    let s: Shelf = shelf()
+    let none: ?Small = null
+    testing::expect(ptr::call(f, none) == 99 && ptr::call(f, s.small) == 5)
+    testing::expect(ptr::call(f, s.maybes[0]) == 99 && ptr::call(f, s.maybes[1]) == 3)
+    testing::expect(ptr::call(sure, s.smalls[1]) == 2 && ptr::call(sure, small(6)) == 6)
+    testing::expect(ptr::call(f, small(6)) == 6 && ptr::call(f, none ?? s.small) == 5)
+    let no_wide: ?Wide = null
+    let some_wide: ?Wide = wide(3)
+    testing::expect(ptr::call(g, no_wide) == 99 && ptr::call(g, some_wide) == 4)
+    testing::expect(ptr::call(g, wide(8)) == 9)
+    let no_slot: ?Slot = null
+    let empty: ?Slot = Slot.Empty
+    testing::expect(ptr::call(h, no_slot) == 99 && ptr::call(h, empty) == 0)
+    testing::expect(ptr::call(h, Slot.Full{ n: 4 }) == 4)
+}

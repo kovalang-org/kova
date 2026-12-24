@@ -1,0 +1,218 @@
+// Plain data made on a `spawn`'s line, for a worker that reads it by address: the task keeps
+// a copy. The temporary's storage is the next pass's too, so each test spawns in a loop, on a
+// simulated world, whose tasks run after the loop has ended, or on threads.
+import std
+import std::testing
+
+struct Num {
+    xs: [3]u64,
+    k: u64,
+}
+
+struct Deep {
+    first: Num,
+    rest: [2]Num,
+    extra: ?u32,
+}
+
+struct Tiny {
+    xs: [1]u8,
+}
+
+struct Wide {
+    words: [600]u64,
+}
+
+enum Shape {
+    Empty,
+    Items {
+        xs: [3]u64,
+    },
+    One {
+        n: u64,
+    },
+}
+
+enum Fault implements std::Error {
+    Absent,
+}
+
+const FIXED: Num = Num{ xs: [1, 2, 3], k: 4 }
+
+const FIXED_SHAPE: Shape = Shape.Items{ xs: [1, 2, 3] }
+
+fn num(n: u64) Num {
+    return Num{ xs: [n, n, n], k: n }
+}
+
+fn maybe_num(n: u64) ?Num {
+    if n == 2 {
+        return null
+    }
+    return num(n)
+}
+
+fn found(n: u64) Num!Fault {
+    if n == 0 {
+        return Fault.Absent
+    }
+    return num(n)
+}
+
+fn deep(n: u64) Deep {
+    return Deep{ first: num(n), rest: [num(n), num(n)], extra: 1 }
+}
+
+fn shape(n: u64) Shape {
+    if n == 3 {
+        return Shape.One{ n: n }
+    }
+    return Shape.Items{ xs: [n, n, n] }
+}
+
+fn (n: Num).total() u64 {
+    return n.xs[0] + n.xs[1] + n.xs[2] + n.k
+}
+
+fn (d: Deep).total() u64 {
+    return d.first.total() + d.rest[0].total() + d.rest[1].total() + u64(d.extra ?? 0)
+}
+
+fn (t: Tiny).total() u64 {
+    return u64(t.xs[0])
+}
+
+fn (w: Wide).ends() u64 {
+    return w.words[0] + w.words[599]
+}
+
+fn (s: Shape).total() u64 {
+    match s {
+        Shape.Empty => return 1000
+        Shape.Items => return s.xs[0] + s.xs[1] + s.xs[2]
+        Shape.One => return s.n
+    }
+}
+
+fn pair_total(xs: [2]Num) u64 {
+    return xs[0].total() + xs[1].total()
+}
+
+fn maybe_total(xs: [2]?Num) u64 {
+    var sum: u64 = 0
+    for x in xs {
+        if x == null {
+            sum += 1000
+        } else {
+            sum += x.total()
+        }
+    }
+    return sum
+}
+
+fn several(scale: u64, a: Num, b: Shape, c: Num, d: [3]u64) u64 {
+    return scale * (a.total() + b.total() + c.total() + d[2])
+}
+
+fn same<T: std::AnyThread & std::Clone>(value: T, times: usize) List<T> {
+    var out = List<T>.new()
+    for _ in 0..<times {
+        out->push(value.clone())
+    }
+    return out
+}
+
+test "literals" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    let cpu: std::Cpu = io.cpu()
+    var sums: [6]u64 = [0, 0, 0, 0, 0, 0]
+    taskgroup (cpu) {
+        for i in 1..<4 {
+            let n = u64(i)
+            sums[0] += spawn Num{ xs: [n, n, n], k: n }.total()
+            sums[1] += spawn Deep{ first: num(n), rest: [num(n), num(n)], extra: null }.total()
+            sums[2] += spawn Tiny{ xs: [u8.wrap(n)] }.total()
+            sums[3] += spawn Wide{ words: [600]u64.filled(n) }.ends()
+            sums[4] += spawn Shape.Items{ xs: [n, n, n] }.total()
+            sums[5] += spawn Shape.Empty.total()
+        }
+    }
+    testing::expect(sums == [24, 72, 6, 12, 18, 3000])
+}
+
+test "results, constants and choices" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    let cpu: std::Cpu = io.cpu()
+    var sums: [6]u64 = [0, 0, 0, 0, 0, 0]
+    taskgroup (cpu) {
+        for i in 1..<4 {
+            let n = u64(i)
+            sums[0] += spawn num(n).total()
+            sums[1] += spawn deep(n).total()
+            sums[2] += spawn shape(n).total()
+            sums[3] += spawn FIXED.total()
+            sums[4] += spawn FIXED_SHAPE.total()
+            sums[5] += spawn (maybe_num(n) ?? FIXED).total()
+        }
+    }
+    testing::expect(sums == [24, 75, 12, 30, 18, 26])
+}
+
+test "arrays, several arguments and a generic worker" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    let cpu: std::Cpu = io.cpu()
+    var pairs: u64 = 0
+    var maybes: u64 = 0
+    var all: u64 = 0
+    var copies = List<List<Num>>.new()
+    taskgroup (cpu) {
+        for i in 1..<4 {
+            let n = u64(i)
+            pairs += spawn pair_total([num(n), Num{ xs: [n, n, n], k: n }])
+            maybes += spawn maybe_total([maybe_num(n), null])
+            all += spawn several(n, num(n), shape(n), Num{ xs: [n, n, n], k: n }, [n, n, n])
+            copies->push(spawn same(num(n), 2))
+        }
+    }
+    testing::expect(pairs == 48)
+    testing::expect(maybes == 4016)
+    testing::expect(all == 150)
+    var kept: u64 = 0
+    for c in copies {
+        kept += c[1].total()
+    }
+    testing::expect(kept == 24)
+}
+
+fn tried(first: u64, cpu: std::Cpu) u64!Fault {
+    var sum: u64 = 0
+    taskgroup (cpu) {
+        for i in 0..<3 {
+            sum += spawn (try found(first + u64(i))).total()
+        }
+    }
+    return sum
+}
+
+test "an error on the line" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    let cpu: std::Cpu = io.cpu()
+    let sum: u64!Fault = tried(1, cpu)
+    testing::expect(sum.error == null && sum == 24)
+    testing::expect(tried(0, cpu).error != null)
+}
+
+test "many tasks on threads" (io: std::Io) {
+    let cpu: std::Cpu = io.cpu()
+    var small: u64 = 0
+    var wide: u64 = 0
+    taskgroup (cpu) {
+        for i in 0..<400 {
+            let n = u64(i)
+            small += spawn Num{ xs: [n, n, n], k: n }.total()
+            wide += spawn Wide{ words: [600]u64.filled(n) }.ends()
+        }
+    }
+    testing::expect(small == 319_200)
+    testing::expect(wide == 159_600)
+}
