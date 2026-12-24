@@ -1019,6 +1019,19 @@ def called_by_language():
                ('what it holds isn\'t shown', [('pub struct Part {\n    n: u32,', 'import std\n\npub struct Part {\n    n: std::Mutex<u32>,')], 'format-mutex'))
 
 
+def named_by_tables():
+    """Functions that only an interface's table, or the instance of a function, names: who leads there says nothing of them."""
+    decl = 'interface Shown {\n    fn (s: Self).show(n: u32) u32\n}\n\nstruct Item implements Shown {\n    n: u32,\n}\n'
+    show = 'pub fn (i: Item).show(n: u32) u32 {\n    return i.n + n\n}\n'
+    for what, by, call in ('table', 's: Shown', 'x'), ('instance', 's: []T', '[x]'):
+        of, one = ('<T: Shown>', 's[0]') if what == 'instance' else ('', 's')
+        use = f'fn by{of}({by}, n: u32) u32 {{\n    return {one}.show(n)\n}}\n\nfn go(n: u32) u32 {{\n    let x = Item{{ n: n }}\n    return by({call}, n)\n}}\n'
+        made = trap(f'a function that an {"interface's table" if what == "table" else what} names', use, decl, more={'src/show.kova': show, 'src/idle.kova': 'fn idle() u32 {\n    return 1\n}\n'})
+        made.tries = [Try('it goes to another file', [('src/show.kova', None, None), ('src/new.kova', None, show)], sliced=True),
+                      Try('its body is another', [('src/show.kova', '+ n', '+ n + 1')], sliced=True)]
+        yield made
+
+
 def twice():
     """A name that is looked for because of one change, before another makes a second thing of that name differ."""
     yield trap('a name sought twice', 'fn (s: Side).go() [3]u8 {\n    return s.left\n}\n', 'const SIZE_OF: usize = 3\n\nstruct Pair {\n    left: u32,\n}\n',
@@ -1262,5 +1275,5 @@ def habit_names():
 
 def traps():
     for made in (closed, exports, nature, sets, reached, written, moved, passes, behind_errors, conditional_imports, half_finished, glued, guards, asked_for, named_at_home, declarations, asked, sizes, headers, carried, rules, own_heads, used_in_bodies, halves, together, values_in_heads,
-                 made_in_heads, without_value, constraints, hidden, places, open_defaults, called_by_language, twice, seldom, derived, callers, on_the_wire, habit_names):
+                 made_in_heads, without_value, constraints, hidden, places, open_defaults, called_by_language, named_by_tables, twice, seldom, derived, callers, on_the_wire, habit_names):
         yield from made()
