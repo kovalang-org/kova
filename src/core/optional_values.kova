@@ -29,6 +29,9 @@ fn (t: mut Types)->optional_home(
     return Layout.Object{ extent: Extent{ size: u32(extent.size), alignment: u32(extent.align) } }
 }
 
+// The payload may lie in `home` itself, as in `x = f(x)` where `f` lends `x`
+// back. So nothing is written there before the payload is read: each way
+// writes the whole optional.
 fn (w: mut BodyLowering)->optional_of_nullable(
     m: checked::Module,
     plan: BodyPlan,
@@ -43,47 +46,24 @@ fn (w: mut BodyLowering)->optional_of_nullable(
     if layout == null || niche.error != null {
         return LowerFault.BadPlan
     }
-    let size: u32 = layout.extent().size
-    let decl: ?checked::TypeDecl = m.declaration(payload.source)
-    let split: bool = (
-        niche == Niche.None
-        && size > INLINE_BYTES
-        && decl != null
-        && decl.array == null
-        && !decl.needs_drop
-        && !layout.is_pointer()
-    )
-    if !split {
-        w->zero_bytes(home, extent)
-    }
     let nil: ValueId = w.graph->null_address()
     let some: ValueId = w.graph->compare(Comparison.Ne, pointer, nil)
     let yes: BlockId = w.graph->block([])
-    let no: ?BlockId
-    if split {
-        no = w.graph->block([])
-    } else {
-        no = null
-    }
+    let no: BlockId = w.graph->block([])
     let done: BlockId = w.graph->block([])
-    w.graph->end(Term.Branch{ cond: some, yes: yes, no: no ?? done })
+    w.graph->end(Term.Branch{ cond: some, yes: yes, no: no })
     w.graph->begin(yes)
     let held = Repr.Place{ address: pointer }
     try w->install(m, plan, payload, layout, home, held)
     if niche == Niche.None {
         let tag: ValueId = w.graph->constant(Lane.Bool, 1)
-        if split {
-            w->write_zero_padded_lane(home, size, extent.size, extent.alignment, tag, Lane.Bool)
-        } else {
-            w.graph->write_at(home, size, tag)
-        }
+        let size: u32 = layout.extent().size
+        w->write_zero_padded_lane(home, size, extent.size, extent.alignment, tag, Lane.Bool)
     }
     w->jump_if_open(done)
-    if no != null {
-        w.graph->begin(no)
-        w->zero_bytes(home, extent)
-        w->jump_if_open(done)
-    }
+    w.graph->begin(no)
+    w->zero_bytes(home, extent)
+    w->jump_if_open(done)
     w.graph->begin(done)
 }
 

@@ -973,8 +973,8 @@ def copy_of(kind, text):
 
 def copied(func):
     """`func` with a copy wherever a `let` takes a view of a place or the function gives one, or None if it has none. An accepted
-    program gives the same: nothing may change what a view shows while it is in use. `slot(mut x)`, which gives `x` back, becomes `x`, and
-    what is assigned through `x->cleared()`, which changes `x`, is copied on a line before."""
+    program gives the same: nothing may change what a view shows while it is in use. `slot(mut x)` or `held(mut x)`, which gives `x` back, becomes `x`, and
+    what is assigned through `x->cleared()`, which changes `x`, or to `x` from a view of `x`, is copied on a line before."""
     f, some = func.copy(), False
     if kind := func.lent:
         f.result, some = kind + '!' * func.fails, True
@@ -984,12 +984,17 @@ def copied(func):
                     n.text = f'{m[1]} {copy_of(kind, m[2])}'
     for kids, _ in state_gen.blocks(f):
         for n in list(kids):
-            n.text, straight = re.subn(rf'(?<!mut )\bslot\(mut ({PLACE})\)', r'\1', n.text)
+            n.text, straight = re.subn(rf'(?<!mut )\b(?:slot|held)\(mut ({PLACE})\)', r'\1', n.text)
             some |= bool(straight)
             if m := re.fullmatch(r'(\S+->cleared\(\)(\S+) \+?= )(.+)', n.text):
                 kind = state_gen.PARTS[m[2]]
                 kids.insert(next(i for i, k in enumerate(kids) if k is n), state_gen.Node(f'let {kind}99: {state_gen.TYPES[kind]} = {copy_of(kind, m[3])}'))
                 n.text, some = f'{m[1]}{kind}99', True
+            if (m := re.fullmatch(rf'({PLACE}) = (look\(.+\))', n.text)) and re.search(rf'\b{re.escape(m[1])}(?!\w)', m[2]):
+                name, _, part = m[1].partition('.')
+                kind = state_gen.PARTS[f'.{part}'] if part else state_gen.letter(name)
+                kids.insert(next(i for i, k in enumerate(kids) if k is n), state_gen.Node(f'let {kind}99: {state_gen.TYPES[kind]} = {copy_of(kind, m[2])}'))
+                n.text, some = f'{m[1]} = look({kind}99)', True
             if (m := re.fullmatch(rf'(let \w+: (\??\w[^=]*) = {PLACE})', n.text)) and not m[2].startswith(('mut ', '?mut ', '[]', 'fn(', 'Tracked', 'guard::', 'std::', 'u64', 'usize', '?u64')):
                 kind = next((k for k, T in state_gen.TYPES.items() if T == m[2]), None)
                 n.text, some = m[1].rsplit(' = ', 1)[0] + ' = ' + copy_of(kind, m[1].rsplit(' = ', 1)[1]), True

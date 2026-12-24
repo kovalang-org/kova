@@ -14,7 +14,7 @@
     clones      the same with the second loop over a clone of the receiver; not in `all`
     edges       a spawned result, and a way out of its group before the `}`
     paths       a view with another source on each path, and a change of one of them
-    reads       a value read through a call that gives a place to write; what an assignment through a call reads
+    reads       a value read through a call that gives a place to write; what an assignment reads through a call, or from its own target
     lent        functions that give a view made of two values, also run
     worlds      a capability of a simulated world given to a `var` that may outlive the world
     rare-pairs  each of `paths` in an iterator and with a type parameter
@@ -1465,9 +1465,26 @@ def lent_shapes():
                             [(first, 'mut' if 'slot(' in text else 'read'), *([(first[:-1] + '2', 'read')] if first[:-1] + '2' in text else [])], f'{result} in {first}{end}', parsed('\n'.join(body)), 'iterator' if give == 'yield' else 'fn')
 
 
+# A writable place in a `let` that may hold an error, and an error that owns what the result is then made from.
+LOANS = '''import std
+
+pub fn held<T>(x: mut ?T) ?T in x {
+    let y: ?T!Miss = slot(mut x)
+    return y
+}
+
+pub enum Kept<T> implements std::Error {
+    All {
+        all: List<T>,
+        text: String,
+    },
+}
+'''
+
+
 def read_shapes():
-    """Where a call that gives a place to write is read, and an assignment through a call that changes what its right side reads: the right
-    side runs first. The copy (`state_fuzz.copied`) has no such call, or has the right side on a line before."""
+    """Where a call that gives a place to write is read, and an assignment through a call that changes what its right side reads, or from
+    a view of the place it writes: the right side is read first. The copy (`state_fuzz.copied`) has no such call, or has the right side on a line before."""
     N, reader = state_gen.Node, state_gen.Gen.reader
     at = lambda kind: sorted((p for p, k in state_gen.PARTS.items() if k == kind), key=len)[:3]
     for kind in ('n', *'uqzysred', 'ti', 'sg', 'sb', 'si', 'bo', 'ta', 'ro', 'ot'):
@@ -1481,10 +1498,19 @@ def read_shapes():
                 ways |= {'an item': [f'let {kind}5: [1]{T} = [{given}]', read(f'{kind}5[0]')], 'a `var`': [f'var {kind}5: {T} = {"1" if kind == "n" else f"mk_{kind}(n + 1)"}', f'{kind}5 = {given}', read(f'{kind}5')]}
             for way, lines in ways.items():
                 yield f'{T}, `{given}` is {way}', 'either', plain([('g1', 'mut')], False, parsed('\n'.join(['var t: u64 = 0', *lines, 'return t'])))
+            if T.startswith('?'):
+                yield f'{T}, `{given}` in a `let` that may hold an error', 'either', plain([('g1', 'mut')], False, parsed('\n'.join(['var t: u64 = 0', read(f'held(mut g1{place})'), 'return t'])))
+            if plain_data:
+                yield f'{T}, {place} = a view of itself', 'either', plain([('g1', 'mut')], False, [N(f'g1{place} = look(g1{place})'), N('return n')])
             for of in at(kind) if plain_data else ():
                 for value in (f'g1{of}', f'look(g1{of})', f'slot(mut g1{of})'):
                     for sign in ('=', '+=') if kind == 'n' else ('=',):
                         yield f'{T}, {place} {sign} {value}, through a call', 'either', plain([('g1', 'mut')], False, [N(f'g1->cleared(){place} {sign} {value}'), N('return n')])
+        if plain_data and not T.startswith('?'):
+            one = 'n' if kind == 'n' else f'mk_{kind}(n)'
+            text = ['var t: u64 = 0', f'var {kind}5: {T}!Kept<{T}> = Kept<{T}>.All{{ all: List<{T}>.from([{one}]), text: mk_s(n) }}', 'if n < 99 {', f'match {kind}5.error {{', f'Kept<{T}>.All => {{',
+                    f'{kind}5 = look({kind}5.error.all[0])', '}', '}', '}', f'if {kind}5.error == null {{', read(f'{kind}5'), '}', 'return t']
+            yield f'{T}, a result from the error it held', 'either', plain([], False, parsed('\n'.join(text)))
 
 
 def judge_run(args, name, shapes):
@@ -1633,7 +1659,7 @@ PARTS = {
     'edges': every('edges', edge_shapes),
     'worlds': every('worlds', world_shapes),
     'lent': lambda args: judge_run(args, 'lent', lent_shapes()),
-    'reads': lambda args: judge_run(args, 'reads', read_shapes()),
+    'reads': lambda args: with_kit(args, {'loans.kova': LOANS}, lambda: judge_run(args, 'reads', read_shapes())),
     'paths': every('paths', path_shapes),
     'rare-pairs': lambda args: with_kit(args, {'pairs.kova': PAIRS}, lambda: every('rare-pairs', rare_shapes)(args)),
     'locks': lambda args: judge_by_twin(args, 'locks', thinned(lock_shapes(args.count // 2, args.seed), args), True, frozenset()),

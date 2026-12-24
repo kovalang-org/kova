@@ -1,0 +1,193 @@
+// A place assigned from a view of itself, of a part of it or of something it
+// owns keeps the value: the view is read before the place is written, and
+// before its old value is dropped.
+import std
+import std::testing
+
+enum Fail implements std::Error {
+    Bad,
+}
+
+struct Point {
+    x: u64,
+    at: [2]u64,
+}
+
+struct Wide {
+    first: u8,
+    at: [10]u64,
+    last: u8,
+}
+
+enum Mark {
+    Many {
+        n: u64,
+        at: [2]u64,
+    },
+    One {
+        n: u64,
+    },
+}
+
+// An error that owns points, and one that holds one.
+enum Refused implements std::Error {
+    Why {
+        msg: String,
+        points: List<Point>,
+        nearest: Point,
+    },
+}
+
+struct Track {
+    before: u64,
+    last: ?Point,
+    after: u64,
+}
+
+struct Pair {
+    a: ?Point,
+    b: ?Point,
+}
+
+fn kept<T>(x: ?T) ?T in x {
+    return x
+}
+
+fn some<T>(x: T, yes: bool) ?T in x {
+    if yes {
+        return x
+    }
+    return null
+}
+
+fn both<T>(x: T, yes: bool) ?T!Fail in x {
+    if yes {
+        return x
+    }
+    return Fail.Bad
+}
+
+fn same<T>(x: T) T in x {
+    return x
+}
+
+fn (p: Point).fine() Point!Refused in p {
+    return p
+}
+
+fn (p: Pair).first() ?Point in p {
+    return p.a
+}
+
+fn point(k: u64) Point {
+    return Point{ x: k, at: [k + 1, k + 2] }
+}
+
+fn is(p: ?Point, k: u64) bool {
+    return p != null && p.x == k && p.at[0] == k + 1 && p.at[1] == k + 2
+}
+
+fn refused() Refused {
+    return Refused.Why{
+        msg: "a text of its own that lies on the heap".clone(),
+        points: List<Point>.from([point(1), point(2)]),
+        nearest: point(3),
+    }
+}
+
+fn made(k: u64) ?Point {
+    if k == 0 {
+        return null
+    }
+    return point(k)
+}
+
+test "a local" {
+    var p: ?Point = made(1)
+    p = kept(p)
+    testing::expect(is(p, 1))
+    p = kept(kept(p))
+    testing::expect(is(p, 1))
+    if p != null {
+        p = some(p, true)
+    }
+    testing::expect(is(p, 1))
+    var none: ?Point = made(1)
+    if none != null {
+        none = some(none, false)
+    }
+    testing::expect(none == null)
+    none = kept(none)
+    testing::expect(none == null)
+}
+
+test "a result" {
+    var p: ?Point = made(4)
+    if p != null {
+        p = try both(p, true)
+    }
+    testing::expect(is(p, 4))
+}
+
+test "a field, an item, a writable name" {
+    var t = Track{ before: 11, last: point(5), after: 12 }
+    for _ in 0..<2 {
+        t.last = kept(t.last)
+    }
+    let last: mut ?Point = mut t.last
+    last.* = kept(last)
+    testing::expect(is(t.last, 5) && t.before == 11 && t.after == 12)
+    var items = List<?Point>.from([point(6), null, point(7)])
+    for i in 0..<items.len() {
+        items[i] = kept(items[i])
+    }
+    testing::expect(is(items[0], 6) && items[1] == null && is(items[2], 7))
+}
+
+test "a part" {
+    var p = Pair{ a: point(8), b: null }
+    p.a = p.first()
+    testing::expect(is(p.a, 8) && p.b == null)
+    p = Pair{ a: kept(p.b), b: kept(p.a) }
+    testing::expect(p.a == null && is(p.b, 8))
+}
+
+test "a large struct and an enum" {
+    var w: ?Wide = Wide{ first: 1, at: [10]u64.filled(9), last: 2 }
+    w = kept(w)
+    testing::expect(w != null && w.first == 1 && w.at[0] == 9 && w.at[9] == 9 && w.last == 2)
+    var m: ?Mark = Mark.Many{ n: 3, at: [4, 5] }
+    m = kept(m)
+    var sum: u64 = 0
+    if m != null {
+        match m {
+            Mark.Many => sum = m.n + m.at[0] + m.at[1]
+            Mark.One => {}
+        }
+    }
+    testing::expect(sum == 12)
+    var row: ?[3]u64 = [1, 2, 3]
+    row = kept(row)
+    testing::expect(row != null && row[0] == 1 && row[2] == 3)
+}
+
+test "a result from the error it held" {
+    var r: Point!Refused = refused()
+    match r.error {
+        Refused.Why => r = same(r.error.points[1])
+    }
+    testing::expect(is(r, 2))
+    var s: Point!Refused = refused()
+    match s.error {
+        Refused.Why => s = s.error.points[0].fine()
+    }
+    if s.error != null {
+        panic("still an error")
+    }
+    testing::expect(is(s, 1))
+    var t: ?Point!Refused = refused()
+    match t.error {
+        Refused.Why => t = same(t.error.nearest)
+    }
+    testing::expect(is(t, 3))
+}
