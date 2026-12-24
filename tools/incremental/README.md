@@ -21,7 +21,7 @@ The development compiler reuses the executable of an unchanged program, which `f
 | `named=N` | Some forty written programs of the same form, where the edit makes a name mean another thing or takes away what kept a warning from a body ([named_pairs.py](named_pairs.py)): modules with the same names, constants behind constants, interfaces that extend others, a C header, new declarations with the names of locals, uses in test files. Each edit alone, 1,200 in all, then N in turn | `build-pairs` with 30 |
 | `cases` | Every test case, filled and then reused unchanged | `build-pairs` |
 | `questions` | Questions, facts and passes that a later change of the checker may add and that no rule of a later check knows, planted in a copy of the compiler ([planted_questions.py](planted_questions.py)): each must not compile, or stop the check of a small program that asks for the proof. It checks and builds the compiler once, 7 seconds | `fast`, and the arm64 Linux and macOS lanes |
-| `itself` | The same proof on the compiler's own sources, which have bodies that no case has. It takes 4 minutes on one core | `build-pairs` |
+| `itself` | The same proof on the compiler's own sources, which have bodies that no case has. It takes up to half an hour on one core | `build-pairs` |
 | `alone` | Every body of the test cases, and of the edited small programs, checked in a slice of its own: a body with a message in a clean check must have one alone too, except those that only the whole program can give (`OF_ALL` in [reuse.py](reuse.py), with what a slice does instead) | by hand |
 
 Everything follows from the seed it prints (by default the checked-out commit's), and a failure prints the command that repeats it alone. `-v` shows what each edit reused.

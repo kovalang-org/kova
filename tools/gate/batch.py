@@ -67,6 +67,8 @@ DEFAULT_SCOPE = 'tasks,simulated_tasks,cancel,taskgroup'
 # This cap starts after admission and only ends a hung command: allow suites that share the machine's CPUs with the
 # run's other commands. Time-boxed suites stop themselves well before the cap.
 SUITE_WALL_CAP = '30m'
+# The proof of the compiler's own sources is one command on one core, and took 29 minutes on a busy laptop.
+SUITE_WALL_CAPS = {'reuse-itself': '90m'}
 # A target lane's cap also covers its wait for the Mac, which runs one heavy run at a time: the run in progress
 # (another of the run's target lanes, or one run ahead of them) and the lane itself.
 REMOTE_WALL_CAP = '1h'
@@ -1613,7 +1615,7 @@ def build_pairs(g, kova):
     failures = []
     for label, script, args, env, verdict in (*target_cases().build_pairs(g.root), *target_cases().reuse_lanes(long=True),
                                                *target_cases().order_lanes()):
-        step = g.run(lane, label, [sys.executable, '-B', script, kova, *args], suite_cap=True, env=env)
+        step = g.run(lane, label, [sys.executable, '-B', script, kova, *args], suite_cap=True, cap=SUITE_WALL_CAPS.get(label), env=env)
         errors = step.errors() + [e for e in [verdicts.require(step.summary, verdict, candidates=verdict.partition(':')[0] + ':')] if e]
         if errors:
             g.alarm(lane, label, errors)
