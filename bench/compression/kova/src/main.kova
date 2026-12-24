@@ -1,0 +1,111 @@
+// Kova's codecs behind the interface of ../../drivers/driver.c, which says what the arguments and a round are:
+//
+//   compression decode|decode-raw fresh|stream|lines LEVEL ROUNDS OUT INPUT…
+//
+//   fresh    gzip::decompress on an input in memory
+//   stream   gzip::Reader over the input's file, read 64 KiB at a time
+//   lines    std::BufferedReader over that, a line at a time
+//
+// decode-raw is the same with std::raw_deflate, but for lines. It has no use for the size in its PATH:SIZE.
+import std
+import std::fs
+import std::gzip
+import std::raw_deflate
+import std::stderr
+
+// Where the last round's results go. The other rounds have no file.
+struct Out {
+    file: ?fs::FileWriter,
+}
+
+fn (out: mut Out)->put(bytes: []u8, io: std::Io) !std::IoError {
+    if out.file != null {
+        try out.file->write(bytes, io)
+    }
+}
+
+fn whole(input: String, raw: bool, out: mut Out, io: std::Io) !std::IoError {
+    let data: List<u8>!std::DecompressError
+    if raw {
+        data = raw_deflate::decompress(input, usize.MAX)
+    } else {
+        data = gzip::decompress(input, usize.MAX)
+    }
+    if data.error != null {
+        return std::IoError.Corrupt
+    }
+    try out->put(data, io)
+}
+
+fn stream(from: mut std::Reader, buf: mut []u8, out: mut Out, io: std::Io) !std::IoError {
+    for let part = try from->read(mut buf, io) {
+        try out->put(part, io)
+    }
+}
+
+// Gives each line its `\n` back: the logs, which are all this is run on, end in one.
+fn lines(path: String, out: mut Out, io: std::Io) !std::IoError {
+    let log = gzip::Reader<fs::FileReader>.new(try fs::FileReader.open(path, io), u64.MAX)
+    var from = std::BufferedReader<gzip::Reader<fs::FileReader>>.new(own log)
+    for let line = try from->read_line(1024 * 1024, io) {
+        try out->put(line, io)
+        try out->put("\n", io)
+    }
+}
+
+fn main(args: []String, io: std::Io) u8!std::IoError {
+    if args.len() < 7 || (args[1] != "decode" && args[1] != "decode-raw") {
+        stderr::print(
+            "usage: compression decode|decode-raw fresh|stream|lines LEVEL ROUNDS OUT INPUT…\n",
+            io,
+        )
+        return 2
+    }
+    let mode: String = args[2]
+    let rounds: ?u64 = u64.parse(args[4])
+    if rounds == null {
+        stderr::print("ROUNDS is a number\n", io)
+        return 2
+    }
+    let raw: bool = args[1] == "decode-raw"
+    var paths = List<String>.new()
+    for arg in args[6..] {
+        let sized: ?std::Cut = arg.cut_last(":")
+        if raw && sized != null {
+            paths->push(sized.before.clone())
+        } else {
+            paths->push(arg.clone())
+        }
+    }
+    var inputs = List<String>.new()
+    if mode == "fresh" {
+        for path in paths {
+            var from = try fs::FileReader.open(path, io)
+            inputs->push(try from->read_all(usize.MAX, io))
+        }
+    }
+    var buf = [65536]u8.filled(0)
+    for round in 0..=rounds {
+        for i, path in paths {
+            var out = Out{ file: null }
+            if round == rounds {
+                out.file = try fs::FileWriter.open("${args[5]}/${i}", fs::IfExists.Truncate, io)
+            }
+            match mode {
+                "fresh" => try whole(inputs[i], raw, mut out, io)
+                "stream" => {
+                    let file = try fs::FileReader.open(path, io)
+                    if raw {
+                        var from = raw_deflate::Reader<fs::FileReader>.new(own file, u64.MAX)
+                        try stream(mut from, mut buf, mut out, io)
+                    } else {
+                        var from = gzip::Reader<fs::FileReader>.new(own file, u64.MAX)
+                        try stream(mut from, mut buf, mut out, io)
+                    }
+                }
+                _ => try lines(path, mut out, io)
+            }
+        }
+    }
+    return 0
+}
