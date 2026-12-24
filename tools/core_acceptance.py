@@ -66,7 +66,7 @@ def launch(kova, directory, name, tier, kind):
     shutil.copytree(source, copy)
     routes = work / 'routes'
     routes.mkdir()
-    env = dict(os.environ, KOVA_INTERNAL_BACKEND_REPORT=str(routes), XDG_CACHE_HOME=str(work / 'cache'))
+    env = dict(os.environ, KOVA_INTERNAL_BACKEND_REPORT=str(routes), KOVA_INTERNAL_REUSE='off', XDG_CACHE_HOME=str(work / 'cache'))
     image = None
     launched = False
     command = arguments(kind, tier)

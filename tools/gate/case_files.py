@@ -104,7 +104,8 @@ def directories(path):
 
 
 def environment(case, tmp, cc):
-    env = dict(os.environ, XDG_CACHE_HOME=str(tmp / 'cache'), TMPDIR=str(tmp), LC_ALL='C',
+    # A case's runs share a cache, and each is to be a whole one: none rests on what the one before it kept of the program.
+    env = dict({'KOVA_INTERNAL_REUSE': 'off'} | os.environ, XDG_CACHE_HOME=str(tmp / 'cache'), TMPDIR=str(tmp), LC_ALL='C',
                GIT_CONFIG_NOSYSTEM='1', GIT_CONFIG_GLOBAL='/dev/null', GIT_ALLOW_PROTOCOL='file',
                KOVA_TEST_FRESH='1', KOVA_INTERNAL_TEST_NOTICE_SECONDS='0')
 

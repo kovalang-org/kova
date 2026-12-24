@@ -102,7 +102,7 @@ def launch(kova, directory, name):
     shutil.copytree(source, copy)
     routes = work / 'routes'
     routes.mkdir()
-    env = dict(os.environ, KOVA_INTERNAL_BACKEND_REPORT=str(routes), XDG_CACHE_HOME=str(work / 'cache'))
+    env = dict(os.environ, KOVA_INTERNAL_BACKEND_REPORT=str(routes), KOVA_INTERNAL_REUSE='off', XDG_CACHE_HOME=str(work / 'cache'))
     try:
         result = invoke([kova, 'build' if artifact else 'test',
                          *(['--out-dir=.'] if artifact else []), *(['--release'] if tier == 'release' else []),
@@ -1176,6 +1176,7 @@ class Check:
         report.mkdir()
         env = os.environ.copy()
         env['KOVA_INTERNAL_BACKEND_REPORT'] = str(report)
+        env['KOVA_INTERNAL_REUSE'] = 'off'
         env['XDG_CACHE_HOME'] = str(out / 'cache')
         self.report = report
         self.env = env

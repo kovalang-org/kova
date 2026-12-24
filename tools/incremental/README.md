@@ -2,6 +2,8 @@
 
 The development compiler reuses the executable of an unchanged program, which `full`'s `build-pairs` lane checks with [program_pairs.py](program_pairs.py). A store of single functions is being added to it; [reuse.py](reuse.py) checks that.
 
+Any `KOVA_INTERNAL_*` variable turns the reuse of an unchanged build off, so no lane that sets one sees it beside kept code. What concerns it belongs in the probe [kept-programs](../../tests/probes/kept-programs/kept-programs.py), which runs the plain commands as users do.
+
 ## Functions reused from a store against clean commands
 
 `python3 tools/incremental/reuse.py KOVA MODE...` fills a store with a program's first build, in one directory, then edits the program in another and runs each command there clean and reusing. Exit code, output, diagnostics, rewritten sources and test verdicts must be the same, products byte for byte, and a test's image function by function, which no load on the machine can disturb. The project's size doesn't matter: the threshold is zero. It also counts: a command that starts over fails, and so does one that recompiles too much, since a store that never helps would otherwise look right. Two runs that agree but show nothing fail too: a clean run that crashed, timed out, or reused something, and a mode that chose no edit or compared no product or image.
@@ -34,7 +36,7 @@ A check by the index leaves out a body on the ground that an edit can reach it o
 
 `fast`'s part, about 700 edits and the planted questions, takes 27 seconds and 65 CPU-seconds for `check` on a Mac with 8 jobs.
 
-`check`, `build` and `test` reuse a store, and `run` that of `build`. Those in `USED_BY` in [reuse.py](reuse.py) have their lanes on. `run` isn't there, as it makes the image that `build` makes and `test` starts one the same way: `--commands=run` runs it. The comparer has a test of its own ([test_reuse_lanes.py](../test_reuse_lanes.py)), which plants each kind of difference in a stand-in for the compiler. That part of the file is all they know of the compiler: the commands, the variables that name a store, lift the threshold and ask for a report, and the report's form. The store must stay in use under `--no-cache` and `KOVA_INTERNAL_RESULT_HASHES`, or the lanes fail for lack of reuse. An edit that finds a new kind of fault belongs in `written`.
+`check`, `build` and `test` reuse a store, and `run` that of `build`. Those in `USED_BY` in [reuse.py](reuse.py) have their lanes on. `run` isn't there, as it makes the image that `build` makes and `test` starts one the same way: `--commands=run` runs it. The comparer has a test of its own ([test_reuse_lanes.py](../test_reuse_lanes.py)), which plants each kind of difference in a stand-in for the compiler. That part of the file is all they know of the compiler: the commands, the variables that name a store, lift the threshold and ask for a report, and the report's form. The store must stay in use under `KOVA_INTERNAL_RESULT_HASHES`, or the lanes fail for lack of reuse. An edit that finds a new kind of fault belongs in `written`.
 
 ## What recording costs a first check
 

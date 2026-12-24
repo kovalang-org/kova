@@ -54,6 +54,7 @@ To update, select a fixed [Debian snapshot](https://snapshot.debian.org/) of `ma
 | Closures, interfaces and function values | `generic-code` |
 | Reuse of cached C objects across builds and checkouts | `c-object-reuse` |
 | The file of an earlier build's work: many processes that write, use, damage and replace one | `reuse-file` |
+| Where kova keeps what later runs of a large program rest on, when it keeps nothing, and an unchanged build beside kept code | `kept-programs` |
 | C ABI and OS linking | `c-,overaligned,paired-c-abi,system-cc` |
 | The bundled heap (`vendor/mimalloc`, `bundleHeap`), on every mimalloc bump | `static-heap,overaligned,allocator` |
 | When a heap asks for huge pages | `compiler-huge-pages` |

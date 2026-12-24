@@ -131,7 +131,7 @@ def main(kova, top):
         return ran.returncode, said, parts(left[0]) if left else None, ran.stdout + ran.stderr
 
     one = package(top / 'one')
-    for env in ({'KOVA_INTERNAL_INDEX_DIR': None}, {'KOVA_INTERNAL_REUSE': 'off'}, {'KOVA_INTERNAL_REUSE_MIN': None}):
+    for env in ({'KOVA_INTERNAL_REUSE': 'off'}, {'KOVA_INTERNAL_REUSE_MIN': None}):
         code, said, index, _ = check(package(one), **env)
         assert code == 0 and not said and index is None, (env, said)
 

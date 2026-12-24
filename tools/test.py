@@ -855,9 +855,10 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
     modules = []
     if kova_steps:
         package, output = COMPILER_SCRATCH / 'compiler', COMPILER_SCRATCH / 'compiler-out'
-        tool_env = package_environment(ROOT)
+        # What an earlier run kept of the package would leave most of the new compiler's work undone.
+        tool_env = package_environment(ROOT) | {'KOVA_INTERNAL_REUSE': 'off'}
         # A development build may rewrite its inputs, so it and the tests check a copy, in the same place each run:
-        # the compiler's caches reuse what they compiled of unchanged modules and the passes of unchanged tests. A
+        # the compiler's caches reuse the objects of its C and the passes of unchanged tests. A
         # rewrite of the copy fails the step: the compiler stays a fixed point of its own development build.
         # Share bootstrap's candidate budget. The ratchet takes its own cases token.
         candidate = queued('candidate')

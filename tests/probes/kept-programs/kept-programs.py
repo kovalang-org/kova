@@ -1,0 +1,410 @@
+"""Runs kova as a user does, with no internal variable: those of the lanes turn the reuse of an unchanged build off, so
+nothing else has that and kept code side by side."""
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import time
+
+kova, work = str(Path(sys.argv[1]).absolute()), Path(sys.argv[2])
+base = {name: value for name, value in os.environ.items() if not name.startswith('KOVA_') and name != 'XDG_CACHE_HOME'}
+# The system's own driver: with a compiler cache before it on the PATH, no unchanged build of a program with C is reused.
+base |= {'PATH': '/usr/bin:/bin', 'CC': 'cc', 'LANG': 'C'}
+CACHE = work / 'cache'
+ON = {'XDG_CACHE_HOME': str(CACHE)}
+FILES = 40
+
+
+def module(i, start=0):
+    lines = [f'//! Part {i}.', '']
+    for k in range(8):
+        lines += [f'// Step {k} of part {i}, which nothing but the sum below has a use for.', f'fn step{k}(n: u32) u32 {{',
+                  '    var all: u32 = n', f'    for j in 0..<{k + 3} {{', f'        all += u32(j) * {i + 1} + {start}', '    }',
+                  '    return all', '}', '']
+    lines += ['pub fn sum() u32 {', '    return ' + ' + '.join(f'step{k}({k})' for k in range(8)), '}', '']
+    return '\n'.join(lines)
+
+
+def package(at, files=FILES, c=False):
+    main = ''.join(f'import big::part{i}\n' for i in range(files))
+    write(at / 'kova.toml', 'name = "big"\nversion = "0.1.0"\n')
+    for i in range(files):
+        write(at / f'src/part{i}/part{i}.kova', module(i))
+    total = ''.join(f'    sum += part{i}::sum()\n' for i in range(files))
+    if c:
+        write(at / 'c.h', '#define LIMIT 7\ntypedef struct pair { int a; int b; } pair;\n')
+        write(at / 'src/limit/limit.kova', 'import c\n\npub fn limit() u32 {\n    var p = c::pair.zero()\n    p.b = c::LIMIT\n    return u32(p.b)\n}\n')
+        main += 'import big::limit\n'
+        total += '    sum += limit::limit()\n'
+    write(at / 'src/big.kova', f'import std\nimport std::stdout\n{main}\nfn main(io: std::Io) !std::IoError {{\n    var sum: u32 = 0\n{total}'
+          '    try stdout::print("${sum}\\n", io)\n}\n')
+    write(at / 'src/big.test.kova', 'import std::testing\nimport big::part0\n\ntest "a sum" {\n    testing::expect(part0::sum() != 0)\n}\n')
+    return at
+
+
+def write(path, text):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text)
+
+
+def run(at, *args, env=ON, code=0):
+    ran = subprocess.run([kova, *args], cwd=at, env=base | env, capture_output=True, text=True, timeout=120)
+    assert ran.returncode == code, (args, env, ran)
+    return ran.stdout, ran.stderr
+
+
+def kept(cache=CACHE):
+    there = cache / 'kova/programs'
+    return sorted(path.name for path in there.iterdir()) if there.is_dir() else []
+
+
+def fresh():
+    shutil.rmtree(CACHE, ignore_errors=True)
+
+
+def linked(at, env=ON):
+    """How many definitions a build takes from what is kept."""
+    err = run(at, 'build', '--out-dir=other', env=env | {'KOVA_INTERNAL_REUSE_REPORT': '1'})[1]
+    return next(int(line.split()[2]) for line in err.splitlines() if line.startswith('reuse: linked '))
+
+
+def places():
+    at = package(work / 'big')
+    said = {args: run(at, *args, '--no-cache') for args in (('check',), ('build',), ('run',), ('test',))}
+    assert kept() == [], kept()
+    for args, count in zip(said, (1, 2, 2, 3)):  # `run` has the file of `build`
+        assert run(at, *args) == said[args], (args, said[args])
+        assert len(kept()) == count, (args, kept())
+    names = kept()
+    for args in said:
+        out = run(at, *args)
+        assert out == said[args] or args == ('test',) and out[0].startswith('cached  '), (args, out)
+    assert kept() == names, 'an unchanged program wrote again'
+    fresh()
+
+    # The home alone names the place.
+    home = work / 'home'
+    home.mkdir()
+    run(at, 'check', env={'HOME': str(home)})
+    assert len(kept(home / '.cache')) == 1
+
+    # What keeps nothing.
+    small = package(work / 'small', files=4)
+    alone = work / 'alone.kova'
+    alone.write_text('fn main() {}\n\n' + ''.join(f'pub fn add_{i}(n: u32) u32 {{\n    return n + {i}\n}}\n\n' for i in range(3000)))
+    for where, args, env in ((at, ('build',), {'KOVA_CACHE': '0'}), (at, ('check',), {'KOVA_CACHE_MIB': '0'}), (at, ('build', '--no-cache'), {}),
+                             (at, ('check', '--no-cache'), {}), (at, ('test', '--no-cache'), {}), (at, ('build', '--release'), {}),
+                             (small, ('check',), {}), (small, ('build',), {}), (small, ('test',), {}), (work, ('check', 'alone.kova'), {}),
+                             (work, ('build', '--out-dir=out', 'alone.kova'), {})):
+        run(where, *args, env=ON | env)
+        assert kept() == [], (args, env, kept())
+
+    # Where nothing can be kept the output is the same, and says nothing of it.
+    file = work / 'file'
+    file.write_text('')
+    closed = work / 'closed'
+    closed.mkdir()
+    closed.chmod(0o500)
+    others = work / 'others'
+    (others / 'kova/programs').mkdir(parents=True)
+    (others / 'kova/programs').chmod(0o500)
+    for env in ({}, {'XDG_CACHE_HOME': str(file)}, {'XDG_CACHE_HOME': str(closed)}, {'XDG_CACHE_HOME': str(others)}):
+        for args in (('check',), ('run',)):
+            assert run(at, *args, env=env) == said[args], (env, args)
+    others.joinpath('kova/programs').chmod(0o700)
+    closed.chmod(0o700)
+    fresh()
+
+
+def projects():
+    git = ['git', '-c', 'user.name=probe', '-c', 'user.email=probe@git.example']
+    at = package(work / 'tree')
+    write(at / '.gitignore', 'kova-out/\nother/\n')
+    for args in (['init', '--quiet'], ['add', '--all'], ['commit', '--quiet', '-m', 'one'], ['worktree', 'add', '--quiet', '../second']):
+        subprocess.run([*git, *args], cwd=at, check=True, env=base | {'GIT_CONFIG_GLOBAL': '/dev/null'})
+    subprocess.run([*git, 'clone', '--quiet', at, work / 'clone'], check=True, env=base | {'GIT_CONFIG_GLOBAL': '/dev/null'})
+    assert linked(at) == 0
+    assert linked(work / 'second') > 0, 'worktrees of a repository share'
+    assert linked(work / 'clone') == 0, 'a clone is another project'
+    shutil.copytree(work / 'second/src', work / 'copy/src')
+    shutil.copy(work / 'second/kova.toml', work / 'copy')
+    assert linked(work / 'copy') == 0, 'a copy is another project'
+    fresh()
+
+
+def budget():
+    first = package(work / 'one')
+    run(first, 'build')
+    name, = kept()
+    size = (CACHE / 'kova/programs' / name).stat().st_size
+    # Five caches share it. Room for one such program, not for two.
+    env = ON | {'KOVA_CACHE_MIB': str(5 * (size * 3 // 2) // (1 << 20) + 1)}
+    assert size < int(env['KOVA_CACHE_MIB']) * (1 << 20) // 5 < 2 * size, size
+    run(package(work / 'two'), 'build', env=env)
+    assert len(kept()) == 1 and kept() != [name], 'the one used last stays'
+    fresh()
+
+
+def side_by_side(c):
+    """Each state is built as a user would, and again, and clean. The first two must be the third, whatever was built before."""
+    at = package(work / f'edits-{c}', c=c)
+    part, other, big = (at / f'src/{name}.kova' for name in ('part3/part3', 'part5/part5', 'big'))
+    texts = {path: path.read_text() for path in (part, other, big)}
+    product = at / 'kova-out/dev/big'
+    reused = 0
+
+    def state(what):
+        nonlocal reused
+        clean = run(at, 'build', '--no-cache', '--out-dir=clean')
+        want = (at / 'clean/big').read_bytes()
+        for again in (False, True):
+            time.sleep(.15)  # a file as young as that isn't trusted to be unchanged
+            before = product.stat().st_mtime_ns if product.exists() else None
+            said = run(at, 'build')
+            assert said[1] == clean[1], (what, said, clean)
+            assert product.read_bytes() == want, (what, again, 'other bytes than a clean build')
+            reused += again and before == product.stat().st_mtime_ns
+        shutil.rmtree(at / 'clean')
+
+    state('first')
+    part.write_text(module(3, 5))
+    state('a body')
+    other.write_text(module(5, 6))
+    state('another body, on kept code')
+    other.write_text(texts[other])
+    state('that one back')
+    if c:
+        (at / 'c.h').write_text('#define LIMIT 9\ntypedef struct pair { int a; int b; } pair;\n')
+        state('a constant of the header, which only an unedited file uses')
+        part.write_text(module(3, 8))
+        state('a body after it')
+        (at / 'c.h').write_text('#define LIMIT 9\ntypedef struct pair { long a; int c; int b; } pair;\n')
+        state('a layout of the header')
+    write(at / 'src/part3/more.kova', 'pub fn more() u32 {\n    return 1\n}\n')
+    state('a file more')
+    (at / 'src/part3/more.kova').unlink()
+    state('and gone')
+    part.write_text(module(3, 5).replace('var all: u32 = n', 'let unused: u32 = n\n    var all: u32 = n', 1))
+    state('a warning')
+    other.write_text(module(5, 6))
+    state('a body beside the warning')
+    # The build after a header changed is a clean one, but the one after that has what it keeps.
+    if sys.platform == 'linux':
+        assert reused, 'no unchanged build was reused'
+    assert linked(at) > 0
+    fresh()
+
+
+def rests_on(at):
+    """A program that shows all that a build can rest on, each part with a test of what it is at first."""
+    app, dep = package(at / 'app'), at / 'dep'
+    write(dep / 'kova.toml', 'name = "dep"\nversion = "0.1.0"\n')
+    write(dep / 'c.h', '#define WEIGHT 5\n')
+    write(dep / 'src/dep.kova', 'import c\n\npub fn weight() u32 {\n    return c::WEIGHT\n}\n\npub fn plain() u32 {\n    return 6\n}\n')
+    for name in 'ab':
+        write(at / name / 'outside.h', f'#define OUTSIDE {ord(name)}\n')
+    write(app / 'kova.toml', 'name = "big"\nversion = "0.1.0"\n\n[deps]\ndep = { path = "../dep" }\n\n[c]\nsources = ["vendor/part.c"]\n')
+    write(app / 'c.h', '#include "vendor/part.h"\n#include <outside.h>\n#define LIMIT 7\n')
+    write(app / 'vendor/part.h', '#define SHARED 3\nunsigned part(void);\nunsigned flagged(void);\n')
+    write(app / 'vendor/part.c', '#include "part.h"\n#ifndef FLAG\n#define FLAG 1\n#endif\nunsigned part(void) { return 10 + SHARED; }\nunsigned flagged(void) { return FLAG; }\n')
+    values = {'limit': ('c::LIMIT', 7), 'shared': ('c::SHARED', 3), 'outside': ('c::OUTSIDE', ord('a')), 'part': ('c::part()', 13),
+              'flagged': ('c::flagged()', 1), 'weight': ('dep::weight()', 5), 'plain': ('dep::plain()', 6)}
+    write(app / 'src/shown/shown.kova', 'import c\nimport dep\n' + ''.join(f'\n{"#c(never_blocks)" + chr(10) if value.endswith("()") and value.startswith("c") else ""}pub fn {name}() u32 {{\n    return {value}\n}}\n' for name, (value, _) in values.items()))
+    write(app / 'src/shown/shown.test.kova', 'import std::testing\n' + ''.join(
+        f'\ntest "{name}" {{\n    testing::expect({name}() == {value})\n}}\n' for name, (_, value) in values.items()))
+    main = app / 'src/big.kova'
+    text = main.read_text().replace('import big::part0\n', 'import big::kova_toml\nimport big::part0\n').replace('import big::part39\n', 'import big::part39\nimport big::shown\n')
+    write(main, text.replace('${sum}', '${sum} ${kova_toml::VERSION} ' + ' '.join(f'${{shown::{name}()}}' for name in values)))
+    return app
+
+
+def told(said):
+    """A test that was kept says `cached`, and the last line counts those. The clean build is made elsewhere."""
+    said = [re.sub('^(clean|kova-out/(dev|release))/', '', text, flags=re.M) for text in said]
+    return tuple(re.sub(r', \d+ cached$', '', re.sub('^cached  ', 'pass  ', text, flags=re.M), flags=re.M) for text in said)
+
+
+class Same:
+    """Asks each command twice for the state that `app` is in; each time it is to say and make what a clean one does."""
+
+    def __init__(self, app, commands=('check', 'build', 'run', 'test')):
+        self.app, self.commands, self.turn, self.seen, self.reused = app, commands, 0, set(), 0
+
+    def state(self, what, env, flags=(), fails=False):
+        """Whether the program says what it never said before."""
+        app, at = self.app, self.turn % len(self.commands)
+        self.turn += 1
+        commands = self.commands[at:] + self.commands[:at]
+        product = app / ('kova-out/release/big' if '--release' in flags else 'kova-out/dev/big')
+        tried(app, 'check', '--no-cache', env=env)  # formats what this wrote
+        clean = {command: tried(app, command, '--no-cache', *(['--out-dir=clean'] if command == 'build' else []), *flags, env=env)
+                 for command in commands}
+        assert (clean['build'][0] != 0) == fails, (what, clean)
+        want = None if fails else (app / 'clean/big').read_bytes()
+        shutil.rmtree(app / 'clean', ignore_errors=True)
+        time.sleep(.15)  # a file as young as that isn't trusted to be unchanged
+        for again in (False, True):
+            for command in commands:
+                before = product.stat().st_mtime_ns if product.exists() else None
+                code, *said = tried(app, command, *flags, env=env)
+                assert (code, told(said)) == (clean[command][0], told(clean[command][1:])), (what, command, again, code, said, clean[command])
+                if command == 'build' and not fails:
+                    assert product.read_bytes() == want, (what, again, 'other bytes than a clean build')
+                    self.reused += not flags and product.stat().st_mtime_ns == before
+            time.sleep(.15)
+        new = clean['run'][1] not in self.seen
+        self.seen.add(clean['run'][1])
+        return new
+
+
+def every_command():
+    """After each change to what a program rests on, the one before it undone, each command says and makes what a clean one does."""
+    at = work / 'rests'
+    app = rests_on(at)
+    product = app / 'kova-out/dev/big'
+    plain = ON | {'CPATH': str(at / 'a')}
+    same = Same(app)
+
+    def state(what, env=plain, flags=(), new=False):
+        assert same.state(what, env, flags) or not new, (what, 'nothing shows it')
+
+    state('first')
+    changes = {
+        'a C source': (app / 'vendor/part.c', '10 +', '20 +'),
+        'a header of the C source and of c.h': (app / 'vendor/part.h', 'SHARED 3', 'SHARED 4'),
+        'c.h': (app / 'c.h', 'LIMIT 7', 'LIMIT 8'),
+        'a header outside the package': (at / 'a/outside.h', 'OUTSIDE 97', 'OUTSIDE 99'),
+        "a dependency's file": (at / 'dep/src/dep.kova', 'return 6', 'return 9'),
+        "a dependency's c.h": (at / 'dep/c.h', 'WEIGHT 5', 'WEIGHT 9'),
+        'the version in kova.toml': (app / 'kova.toml', '0.1.0', '0.2.0'),
+        'a body': (app / 'src/part3/part3.kova', '* 4 + 0', '* 4 + 1'),
+    }
+    for what, (path, old, new) in changes.items():
+        text = path.read_text()
+        assert old in text, what
+        path.write_text(text.replace(old, new))
+        state(what, new=True)
+        path.write_text(text)  # the next state shows whether that is seen, too
+    state('as at first')
+    toml = (app / 'kova.toml').read_text()
+    write(app / 'vendor/more.c', 'unsigned more(void) { return 1; }\n')
+    write(app / 'kova.toml', toml.replace('"vendor/part.c"', '"vendor/part.c", "vendor/more.c"'))
+    state('a C source more')
+    write(app / 'kova.toml', toml)
+    state('and gone')
+    write(app / 'src/more/more.kova', 'pub fn more() u32 {\n    return 1\n}\n')
+    state('a module more')
+    shutil.rmtree(app / 'src/more')
+    state('and gone')
+    write(app / 'src/part2/more.test.kova', 'import std::testing\n\ntest "more" {\n    testing::expect(sum() == 0)\n}\n')
+    state('a test that fails')
+    (app / 'src/part2/more.test.kova').unlink()
+    state('and gone')
+    for what, env in {'a flag of the C compiler': plain | {'CC': 'cc -DFLAG=2'}, 'where headers are': plain | {'CPATH': str(at / 'b')}}.items():
+        state(what, env, new=True)
+    state('as at first')
+    state('release', flags=('--release',))
+    state('and dev again')
+
+    # What lies at the output's place is not what was built.
+    want = product.read_bytes()
+    for what, change in {'deleted': product.unlink, 'replaced': lambda: replace(product, b'#!/bin/sh\necho other\n'),
+                         'changed in place, as long and as old': lambda: patched(product)}.items():
+        for command in ('build', 'run'):
+            change()
+            time.sleep(.15)
+            tried(app, command, env=plain)
+            assert command == 'run' or product.read_bytes() == want, (what, command)
+            assert tried(app, 'run', env=plain)[1] in same.seen, (what, command)
+            run(app, 'build', env=plain)
+    run(app, 'build', '--out-dir=elsewhere', env=plain)
+    assert (app / 'elsewhere/big').read_bytes() == want
+    write(app / 'src/part3/part3.kova', module(3, 2))
+    run(app, 'build', '--out-dir=elsewhere', env=plain)
+    assert (app / 'elsewhere/big').read_bytes() != want and product.read_bytes() == want
+    state('a body, first built to another place')
+    assert kept()
+    if sys.platform == 'linux':
+        assert same.reused >= same.turn // 2, (same.reused, same.turn, 'unchanged builds are to be reused')
+    fresh()
+
+
+def tried(at, *args, env):
+    ran = subprocess.run([kova, *args], cwd=at, env=base | env, capture_output=True, text=True, timeout=120)
+    return ran.returncode, ran.stdout, ran.stderr
+
+
+def replace(path, data):
+    path.unlink()
+    path.write_bytes(data)
+    path.chmod(0o755)
+
+
+def patched(path):
+    was = path.stat()
+    with path.open('r+b') as file:
+        file.seek(was.st_size // 2)
+        byte = file.read(1)
+        file.seek(was.st_size // 2)
+        file.write(bytes([byte[0] ^ 1]))
+    os.utime(path, ns=(was.st_atime_ns, was.st_mtime_ns))
+
+
+def c_side():
+    """What only the C compiler or the link says of a program's C, where no body that uses it is checked again."""
+    c, dep, body, fine = 'c.h', '../dep/c.h', 'src/part3/part3.kova', '#define LIMIT 7\n'
+    clash, limit = '#define WEIGHT 5\nint clash = 2;\n', 'src/limit/limit.kova'
+
+    def ours(text):
+        """Which `kova` reads otherwise than the C compiler."""
+        return f'#ifdef __ARO_EMULATE__\n#define LIMIT 7\n#else\n{text}\n#endif\n'
+
+    flag, edit = {'CC': 'cc -DFLAG'}, {body: module(3, 5)}
+    # Of each program, its steps: the files that change, the environment, and whether a build fails.
+    programs = {
+        'a-flag': [({c: '#ifdef FLAG\n#define LIMIT 8\n#else\n#define LIMIT 7\n#endif\n'}, {}, False), ({}, flag, True), (edit, flag, True),
+                   ({}, {}, False), ({body: module(3)}, {}, False)],
+        'a-compiler-replaced': [({c: '#ifdef FLAG\n#define LIMIT 8\n#else\n#define LIMIT 7\n#endif\n', '../cc': '#!/bin/sh\nexec cc "$@"\n'}, {'CC': '../cc'}, False),
+                                ({'../cc': '#!/bin/sh\nexec cc -DFLAG "$@"\n'}, {'CC': '../cc'}, True)],
+        'another-value': [({c: ours('#define LIMIT 8')}, {}, True), (edit, {}, True), ({c: fine}, {}, False)],
+        'refused': [({c: ours('#error no')}, {}, True), ({c: fine}, {}, False), ({c: ours('#error no')}, {}, True)],
+        'a-file-gone': [({c: ours('#include "gone.h"\n#define LIMIT 7')}, {}, True), ({'gone.h': ''}, {}, False), ({'gone.h': None}, {}, True)],
+        'a-file-that-comes': [({c: ours('#if __has_include("near.h")\n#define LIMIT 8\n#else\n#define LIMIT 7\n#endif')}, {}, False),
+                              ({'near.h': ''}, {}, True), ({'near.h': None}, {}, False)],
+        'two-of-a-name': [({c: fine + 'int clash = 1;\n', dep: clash}, {}, True), ({dep: '#define WEIGHT 5\n'}, {}, False), (edit, {}, False),
+                          ({dep: clash}, {}, True)],
+        'the-other-later': [({dep: clash}, {}, False), ({c: fine + 'int clash = 1;\n'}, {}, True)],
+        'nothing-to-link': [({}, {}, False), ({c: fine + 'unsigned nowhere(void);\n'}, {}, False),
+                            ({limit: 'import c\nimport dep\n\n#c(never_blocks)\npub fn limit() u32 {\n    return c::nowhere() + dep::weight()\n}\n'}, {}, True),
+                            (edit, {}, True)],
+    }
+    for name, steps in programs.items():
+        app = package(work / 'c-side' / name / 'app')
+        write(app / '../dep/kova.toml', 'name = "dep"\nversion = "0.1.0"\n')
+        write(app / dep, '#define WEIGHT 5\n')
+        write(app / '../dep/src/dep.kova', 'import c\n\npub fn weight() u32 {\n    return c::WEIGHT\n}\n')
+        write(app / 'kova.toml', 'name = "big"\nversion = "0.1.0"\n\n[deps]\ndep = { path = "../dep" }\n')
+        write(app / c, fine)
+        write(app / limit, 'import c\nimport dep\n\npub fn limit() u32 {\n    return c::LIMIT + dep::weight()\n}\n')
+        write(app / 'src/limit/limit.test.kova', 'import std::testing\n\ntest "limit" {\n    testing::expect(limit() == 12)\n}\n')
+        main = app / 'src/big.kova'
+        write(main, main.read_text().replace('import big::part0\n', 'import big::limit\nimport big::part0\n').replace('var sum: u32 = 0', 'var sum: u32 = limit::limit()'))
+        same = Same(app, ('build', 'run', 'test'))
+        for step, (files, env, fails) in enumerate(steps):
+            for path, text in files.items():
+                if text is None:
+                    (app / path).unlink()
+                else:
+                    write(app / path, text)
+                    (app / path).chmod(0o755)
+            env = {name: str(app / value) if value.startswith('..') else value for name, value in env.items()}
+            same.state((name, step), ON | env, fails=fails)
+        fresh()
+
+
+parts = {'places': (places, projects, budget), 'edits': (lambda: side_by_side(False), lambda: side_by_side(True)), 'commands': (every_command,),
+         'c-side': (c_side,)}
+for part in parts[sys.argv[3]]:
+    part()
