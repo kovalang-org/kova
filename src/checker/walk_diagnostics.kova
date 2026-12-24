@@ -27,49 +27,6 @@ fn (s: mut Walk)->finish_reports(b: BodyInput, src: diag::Source, prior: []diag:
     s.warning_only = true
 }
 
-// A terminal statement stops its block. Only the final statement can
-// explain how a successfully checked, nonterminal block falls through.
-// At a choice the join has already selected its first live arrival.
-fn (s: Walk).fall_off(a: ast::Arena, block: ast::Block) ?FallOff {
-    let stmts: []ast::Stmt = a.stmts(block.stmts)
-    if stmts.len() != 0 {
-        let stmt: ast::Stmt = stmts[stmts.len() - 1]
-        match stmt {
-            ast::Stmt.Local, ast::Stmt.Assign => {}
-            ast::Stmt.Expr => {
-                let expr: ast::Expr = a.expr(stmt.value)
-                match expr.kind {
-                    ast::ExprKind.If => {
-                        if expr.kind.value.else_block == null {
-                            return FallOff{ at: expr.start, kind: FallKind.NoElse }
-                        }
-                        return s.fall
-                    }
-                    ast::ExprKind.Match => return s.fall
-                    ast::ExprKind.Bad => return null
-                    _ => {}
-                }
-            }
-            ast::Stmt.For => {
-                match stmt.value.header {
-                    ast::ForHeader.Endless => {
-                        if stmt.value.pull(a) == null {
-                            if !stmt.value.has_break {
-                                return null
-                            }
-                            return FallOff{ at: stmt.value.start, kind: FallKind.LoopBreaks }
-                        }
-                    }
-                    _ => {}
-                }
-                return FallOff{ at: stmt.value.start, kind: FallKind.LoopEnds }
-            }
-            _ => return null
-        }
-    }
-    return FallOff{ at: block.end, kind: FallKind.BlockEnd }
-}
-
 fn (s: mut Walk)->missing_result(
     b: BodyInput,
     src: diag::Source,
@@ -77,7 +34,7 @@ fn (s: mut Walk)->missing_result(
     block: ast::Block,
     t: checked::Type,
 ) {
-    let fall: ?FallOff = s.fall_off(a, block)
+    let fall: ?FallOff = fall_off(a, s.dead_arms[0..], block.stmts, block.end)
     if fall == null {
         s->stop(61)
         return
@@ -149,24 +106,7 @@ fn (s: mut Walk)->dead_tail(
         return
     }
     let at: u32 = block.stmts.start + first
-    let prior: ast::Stmt = a.all_statements()[usize(at - 1)]
-    let choice: ?ast::Choice
-    match prior {
-        ast::Stmt.Expr => choice = ast::Choice.of(prior.value, a)
-        _ => choice = null
-    }
-    let left: ?Leave
-    if choice == null {
-        left = statement_leave(a, [], ast::Ref<ast::Stmt>{ index: at - 1 })
-    } else {
-        // An arm that can't run needn't leave.
-        let kind: LeaveKind
-        match choice {
-            ast::Choice.If => kind = LeaveKind.If
-            ast::Choice.Match => kind = LeaveKind.Match
-        }
-        left = Leave{ at: tables::stmt_start(a, at - 1), kind: kind }
-    }
+    let left: ?Leave = statement_leave(a, s.dead_arms[0..], ast::Ref<ast::Stmt>{ index: at - 1 })
     if left == null {
         s->stop(61)
         return
