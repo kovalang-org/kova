@@ -119,6 +119,7 @@ def counted(report):
 SLICE = re.compile(r'^reuse: slice: (\d+) of (\d+) files, (\d+) of (\d+) declarations; \d+% of the text$', re.M)
 FULL = re.compile(r'^reuse: full: (.+)$', re.M)
 BODIES = re.compile(r'^reuse: \d+ bodies checked, ', re.M)
+WORK = re.compile(r'/kova-objects-[0-9a-f]+/\.work-[0-9a-f]+')  # where C is linked, which a linker's error names
 FIRST = re.compile(r'^reuse: index: ', re.M)
 AGAIN = re.compile(r'^reuse: again: (\S+) (.+?): (text|imports|uses|type|constant|literal|member|new|said)\b ?(.*)$', re.M)
 # ─────────────────────────────────────────────────────────────────────────────────────────────
@@ -303,7 +304,7 @@ class Runner:
         products = {str(p.relative_to(cwd)): hashlib.sha256(p.read_bytes()).hexdigest()
                     for p in (cwd / 'kova-out').rglob('*') if p.is_file()}
         dump = self.dump.read_text(errors='replace') if self.dump.exists() else ''
-        parts = {'exit': code, 'output': out, 'diagnostics': REPORT.sub('', err), 'sources': tree(root),
+        parts = {'exit': code, 'output': out, 'diagnostics': WORK.sub('/kova-objects', REPORT.sub('', err)), 'sources': tree(root),
                  'products': products, **image(dump)}
         return Result(parts, ''.join(REPORT.findall(err)))
 
@@ -396,6 +397,11 @@ def unfound(clean, report, before, after):
     return missed
 
 
+def has_package(files):
+    """Whether a check or a build of them may keep something. Of a file that stands alone nothing is kept or said."""
+    return any(Path(path).name == 'kova.toml' for path in files)
+
+
 def index_faults(command, clean, reused, counts, edit, before=None):
     """What a check that rests on an index must say of itself."""
     wrong = []
@@ -403,7 +409,7 @@ def index_faults(command, clean, reused, counts, edit, before=None):
         return wrong
     # A check that finds no index is a first one, and says of the index that it leaves instead.
     # One that ends before its bodies, as at a dependency that isn't there, has nothing to say.
-    checks = BODIES.search(clean.report)
+    checks = BODIES.search(clean.report) and has_package(edit.files)
     said = counts['full'] + counts['sliced']
     # A build says it of each of its programs.
     if checks and (said != 1 if command == 'check' else not said) and (edit.one_body or not FIRST.search(reused.report)):
@@ -557,7 +563,7 @@ class Lanes:
         if differences(clean, reused):  # reuse isn't to blame if a clean run doesn't repeat itself
             again = differences(clean, runner.run(edit))
             wrong += ['two clean runs differ too:', *again] if again else []
-        if command != 'check' and clean.parts['exit'] == 0 and clean.parts[MADE[command]]:
+        if command != 'check' and clean.parts['exit'] == 0 and clean.parts[MADE[command]] and has_package(edit.files):
             counts.update(made=1, linking=counts['linked'] != 0)
         if wrong:
             told = [f'  {line}' for line in reused.report.splitlines() if FULL.match(line) or SLICE.match(line) or line.startswith('reuse: round')]

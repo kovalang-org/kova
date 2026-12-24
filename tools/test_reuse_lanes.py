@@ -140,9 +140,9 @@ class ReuseLanesTest(unittest.TestCase):
         self.assertIn('by the record, its file cut off at byte 0 of 5', self.failures('harmed', 'check', harm=2))
 
     def test_a_check_by_the_index_must_say_how_it_went(self):
-        def faults(report, exit=0, one_body=True, clean='reuse: 30 bodies checked, 0 skipped\n'):
+        def faults(report, exit=0, one_body=True, clean='reuse: 30 bodies checked, 0 skipped\n', files=('kova.toml',)):
             runs = [reuse.Result({'exit': exit}, clean), reuse.Result({'exit': exit}, report)]
-            return ' '.join(reuse.judge('check', *runs, None, 'index', reuse.Edit('', {}, one_body=one_body))[0])
+            return ' '.join(reuse.judge('check', *runs, None, 'index', reuse.Edit('', dict.fromkeys(files, ''), one_body=one_body))[0])
         part, whole = 'reuse: slice: 1 of 9 files, 2 of 30 declarations; 7% of the text\n', 'reuse: full: a manifest changed\n'
         self.assertEqual((faults(part), faults(whole, one_body=False), faults(whole, 1, False)), ('', '', ''))
         self.assertIn('everything was checked: a manifest changed', faults(whole))
@@ -153,6 +153,8 @@ class ReuseLanesTest(unittest.TestCase):
         self.assertEqual(faults('reuse: index: written\n', one_body=False), '')
         # It ended before its bodies.
         self.assertEqual(faults('', 1, clean=''), '')
+        # A file without a package keeps nothing.
+        self.assertEqual(faults('', files=('one.kova',)), '')
 
     def test_a_body_that_says_nothing_alone_is_found(self):
         files = {'src/a.kova': 'fn one() {\n    x\n}\n\nfn two() {\n    y\n}\n'}
