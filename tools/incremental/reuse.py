@@ -183,6 +183,7 @@ class Program:
     run_tests: bool = False  # else a test's image is compared, and nothing runs
     must_build: bool = False
     waits: bool = False  # the program doesn't end by itself, or prints nothing, so no lane runs it
+    proves: bool = True  # whether the clean checks ask for the proof too: of a program as large as the compiler it takes minutes, and `itself` asks once
     least: float | None = None  # the share of bodies kept and definitions linked that each edit must pass, if any
     least_built: bool = True  # whether `least` holds for more than a check
     quiet: bool = False  # before any edit it must say nothing, as a body that does is checked again for that alone
@@ -291,7 +292,7 @@ class Runner:
         env = self.env | (switches(self.stores[way], way) if reuse else switches(self.stores['record'], on=False))
         if reuse and self.program.limits:
             env['KOVA_INTERNAL_REUSE_MIN'] = '1'
-        if command in ('check', 'build') and not reuse:
+        if command in ('check', 'build') and not reuse and self.program.proves:
             env |= PROVE_READS
         if command == 'test':
             env['KOVA_INTERNAL_RESULT_HASHES'] = str(self.dump)
@@ -1614,7 +1615,7 @@ def commits(kova, n, only, **_):
     base = n.partition('..')[0]
     chosen = git('log', '--first-parent', '--reverse', '--format=%H', n, '--', *compiler_package.PARTS).decode().split()
     env = cread.tool_env(cread.compiler_env(ROOT, host_target(), env=os.environ))
-    yield Program(base, at(base), [Edit(commit[:12], at(commit)) for commit in chosen if only in (None, base, commit[:12])], waits=True,
+    yield Program(base, at(base), [Edit(commit[:12], at(commit)) for commit in chosen if only in (None, base, commit[:12])], waits=True, proves=False,
                   targets={'build': 'cmd/kova', 'run': 'cmd/kova'}, env={name: value for name, value in env.items() if os.environ.get(name) != value})
 
 
