@@ -17,6 +17,15 @@ import kova_compiler::reuse
 import kova_compiler::slice
 import kova_compiler::tables
 
+// So often a slice of one edit is checked, each larger than the one before. If the last wants more still, all
+// of the program is checked: what it would come to can't be told.
+const MOST_LOOKS: usize = 3
+
+// Whether a test wants a slice whatever it costs.
+fn costs_nothing(io: std::Io) bool {
+    return env::get("KOVA_INTERNAL_REUSE_MIN", io) == "0"
+}
+
 // How a check is made on a slice.
 struct SlicePlan {
     index: index::Index,
@@ -59,8 +68,7 @@ fn SlicePlan.of(
         }
     }
     let parts: usize
-    if env::get("KOVA_INTERNAL_REUSE_MIN", io) == "0" {
-        // A test wants a slice whatever it costs.
+    if costs_nothing(io) {
         parts = 0
     } else if later {
         parts = checker::LEAST_PARTS_LATER
@@ -117,6 +125,8 @@ struct SliceRun {
     wants: slice::Wants = slice::Wants{ .. },
     // Why what it says may not be what the program says.
     lost: ?String = null,
+    // How much of the program's text it read, in parts of a hundred.
+    share: usize = 0,
     // Of a build: the program's sources, and the code that the image links beside what is made.
     texts: List<diag::Source> = List<diag::Source>.new(),
     code: ?checker::KeptCode = null,
@@ -175,21 +185,31 @@ fn (input: CheckInput).rounds_after(
             return checked_
         }
         let verdict: Verdict = assets.later.run.verdict(checked_)
+        let share: usize = assets.later.run.share
         var full: ?String = null
         var edited = false
         match verdict {
             Verdict.Enough => {}
             Verdict.Grow => {
+                let last: bool = round >= MOST_LOOKS && !costs_nothing(io)
                 let known: ?index::Index = assets.later.run->take_index()
-                if known != null && assets.later->grow(own known) {
+                if !last && known != null && assets.later->grow(own known) {
                     if tells(io) {
-                        stderr::print("reuse: round ${round}: ${verdict.why}\n", io)
+                        stderr::print(
+                            "reuse: round ${round}, ${share}% of the text: ${verdict.why}\n",
+                            io,
+                        )
                     }
                     round += 1
                     checked_ = input.run_with_library(mut assets, null, mut inv, io)
                     continue
                 }
-                full = "${verdict.why} again"
+                if last {
+                    full = "other: looks, ${share}% of the text: ${verdict.why}"
+                } else {
+                    full = "${verdict.why} again"
+                }
+                edited = last
             }
             Verdict.Whole => {
                 full = verdict.why.clone()

@@ -162,6 +162,7 @@ class Edit:
     says: tuple = ()  # the codes a clean command must give, or the edit shows nothing
     one_body: bool = False  # nothing is said, and no other body is touched: a check of everything is a fault
     sliced: bool = False  # whatever is said, a check of everything is a fault
+    looks: int | None = None  # the most that a build may take at the program before a slice has all that is to be made
     here: bool = False  # in the directory whose build filled the store, not in the other
     old: bool = False  # the store was filled hours ago, so a command may replace it
 
@@ -406,6 +407,9 @@ def index_faults(command, clean, reused, counts, edit, before=None):
     # Each round has to have more than the one before. The check is right to end them, but what was wanted never came.
     if again := re.search(r'^reuse: full: (.* again)$', reused.report, re.M):
         wrong.append(f'a slice had what it wants: {again[1]}')
+    looks = 1 + len(re.findall(r'^reuse: round ', reused.report, re.M))
+    if edit.looks and command != 'check' and (looks > edit.looks or not counts['linked']):
+        wrong.append(f'a slice must have all that is to be made by look {edit.looks} and link the rest: it took {looks}')
     if edit.one_body and everything and not (os.environ.get('KOVA_LANE_BOUND') and re.search('full: (far|other: size)', reused.report)):
         wrong.append('one body changed and nothing is said, yet everything was checked: ' + FULL.search(reused.report)[1])
     return wrong
@@ -1159,6 +1163,24 @@ def held():
     )], run_tests=True, must_build=True)
 
 
+def led_far():
+    """Code that is made again for what it holds, far down: only the code before leads to each function, from a `main` with several definitions."""
+    inner, last = 'src/low/inner.kova', 8
+    steps = ''.join(f'fn (h: mut Holder)->step{i}() u32 {{\n    return h->step{i + 1}() + {i}\n}}\n\n' for i in range(last))
+    main = ('import std\nimport std::stdout\nimport far::low\n\nstruct Holder {\n    all: List<low::Inner>,\n}\n\n' + steps
+            + f'fn (h: mut Holder)->step{last}() u32 {{\n    h.all->push(low::Inner.new())\n    return u32(h.all.len())\n}}\n\n'
+            'fn counted() u32 {\n    var h = Holder{ all: List<low::Inner>.new() }\n    return h->step0()\n}\n\nfn same() u32 {\n    return 1\n}\n\n'
+            'fn main(args: []String, io: std::Io) u8!std::IoError {\n    let n: u32\n    let cpu: std::Cpu = io.cpu()\n'
+            '    taskgroup (cpu) {\n        n = spawn counted()\n    }\n    try stdout::print("${n} ${same()}\\n", io)\n    return u8(args.len())\n}\n')
+    files = {'kova.toml': 'name = "far"\nversion = "0.1.0"\n', 'src/main.kova': main,
+             inner: 'pub struct Inner {\n    n: u32 = 1,\n}\n\npub fn Inner.new() Inner {\n    return Inner{ .. }\n}\n\npub fn (i: Inner).number() u32 {\n    return i.n\n}\n',
+             'src/main.test.kova': 'import std::testing\n\ntest "same" {\n    testing::expect(same() == 1)\n}\n'}
+    renamed = replaced(files, (inner, '    n: u32 = 1,\n', '    m: u32 = 1,\n'), (inner, 'return i.n\n', 'return i.m\n'))
+    larger = replaced(files, (inner, '    n: u32 = 1,\n', '    n: u32 = 1,\n    more: u64 = 2,\n'))
+    return Program('led far', files, [Edit('a private field gets another name', renamed, sliced=True, looks=1),
+                                      Edit('a type gets a private field', larger, sliced=True, looks=2)], must_build=True)
+
+
 def trapped(kova, leads=False):
     """The programs of index_programs.py and far_programs.py. `leads`: with what lets them be built, where that can be."""
     for trap in (*index_programs.traps(), *far_programs.traps()):
@@ -1240,6 +1262,7 @@ def written(kova, commands=('check',), **_):
     yield from ways_to_headers()
     yield keyed()
     yield held()
+    yield led_far()
     yield passes()
     yield endless()
     yield unread()
