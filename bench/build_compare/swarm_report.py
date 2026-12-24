@@ -7,6 +7,7 @@ import argparse
 import gzip
 import json
 import math
+from functools import reduce
 from pathlib import Path
 from statistics import median
 import sys
@@ -87,14 +88,31 @@ def stats(rounds):
 TOGETHER = dict(dev='dev_on_disk', release='on_disk')
 
 
+def shares(c):
+    """Whether a cell's worktrees and machine-level state share extents, so that their single readings don't add up to
+    what the disk holds: at the task's end, the single ones don't come to exactly the one taken together. None where the
+    cell has no such reading, as when its release builds failed."""
+    if TOGETHER['release'] not in c['disk']:
+        return None
+    alone = [*(w['release'] for w in c['disk']['worktrees']), c['disk']['machine']['release']]
+    return sum(u['on_disk']['disk'] for u in alone if u) != c['disk'][TOGETHER['release']]['disk']
+
+
+def unread(s, prefix=''):
+    """Whether a cell's worktrees were read on disk but their total wasn't: their single readings don't add up."""
+    return bool(s[prefix + 'worktree_here'] and not s[prefix + 'total_here'])
+
+
 def disk_at(rounds, phase, prefix):
     """Disk at the end of a phase ('dev': the development loop, before the release builds; 'release': the task's
     end), its keys prefixed. Allocated bytes: each worktree (its sources and what the tool wrote), the machine-level
     state's growth over the K tasks, and per round the K worktrees with that growth. With `_here`, what the disk holds
     for the same files after compression, where the run could read it (`compsize`): the K worktrees and the
     state were also read together, so an extent they share counts once in the total. Older receipts have that reading
-    at the task's end only: their total after the development loop is the sum of the single ones. Receipts from before disk was measured, or from a host that
-    can't read it compressed, have none."""
+    at the task's end only: their total after the development loop is the sum of the single ones, or none where the
+    worktrees share extents in any round (`shares`), which that sum counts once each. `unchecked` holds the rounds of
+    such a sum where no round could tell. Receipts from before disk was measured, or from a host that can't read it compressed, have
+    none."""
     def worktrees(c):
         return [w[phase] for w in c['disk']['worktrees']]
 
@@ -112,17 +130,20 @@ def disk_at(rounds, phase, prefix):
         return w['sources']['blocks'] + w['tool']['blocks']
 
     together = TOGETHER[phase]
+    shared = {shares(c) for c in rounds}
+    totalled = [c for c in rounds if together in c['disk'] or phase == 'dev'
+                and all('on_disk' in w for w in worktrees(c)) and (not setup(c) or 'on_disk' in setup(c))
+                and True not in shared]
     total_here = [c['disk'][together]['disk'] - setup(c).get('on_disk', {}).get('disk', 0) if together in c['disk'] else
-                  sum(w['on_disk']['disk'] for w in worktrees(c)) + grown(c, 'here') for c in rounds
-                  if together in c['disk'] or phase == 'dev' and all('on_disk' in w for w in worktrees(c))
-                  and (not setup(c) or 'on_disk' in setup(c))]
+                  sum(w['on_disk']['disk'] for w in worktrees(c)) + grown(c, 'here') for c in totalled]
     return {prefix + key: values for key, values in dict(
         worktree=[allocated(w) for c in rounds for w in worktrees(c)],
         machine=[grown(c) for c in rounds if setup(c)],
         total=[sum(map(allocated, worktrees(c))) + grown(c) for c in rounds],
         worktree_here=[w['on_disk']['disk'] for c in rounds for w in worktrees(c) if 'on_disk' in w],
         machine_here=[grown(c, 'here') for c in rounds if 'on_disk' in setup(c)],
-        total_here=total_here).items()}
+        total_here=total_here,
+        unchecked=[c['round'] for c in totalled if together not in c['disk'] and shared == {None}]).items()}
 
 
 def retried(name, s, k=None):
@@ -393,7 +414,8 @@ def mib(n):
 
 def readme(data, memory=README_MEMORY):
     """The project README's build table: the widest K at once on the quoted size, every row the development loop's,
-    disk at its end. Each value is the median of the rounds with its ratio to Kova's in brackets, the lowest bold."""
+    disk at its end. Each value is the median of the rounds with its ratio to Kova's in brackets, the lowest bold. A line
+    under the table says why a lane's compressed disk is `not read`, and whose is a sum that couldn't be checked."""
     size, k = quoted(data['sizes']), max(data['widths'])
     cells = group(data['cells'])
     lanes = [lane for lane in README_LANES if (lane, size, k) in cells]
@@ -403,15 +425,23 @@ def readme(data, memory=README_MEMORY):
     rows = [('Wall time', 'wall', seconds), ('CPU time', 'cpu', seconds), (label, peak, gib),
             ('Disk (uncompressed)', 'dev_total', mib)]
     # What this host's compressing disk holds for the same files, where every lane read it: `zstd:1` is named zstd.
-    if machine.get('compression', 'none') != 'none' and all(s[lane]['dev_total_here'] for lane in lanes):
+    gaps = [lane for lane in lanes if unread(s[lane], 'dev_')]
+    if machine.get('compression', 'none') != 'none' and all(s[lane]['dev_worktree_here'] for lane in lanes):
         rows.append((f'Disk ({machine["filesystem"]}, {machine["compression"].split(":")[0]})', 'dev_total_here', mib))
     lines = ['| | ' + ' | '.join(NAMES[lane] for lane in lanes) + ' |',
              '| --- |' + ' --- |' * len(lanes)]
     for name, key, fmt in rows:
-        if missing := [NAMES[lane] for lane in lanes if not s[lane][key]]:
+        without = gaps if key == 'dev_total_here' else []
+        if missing := [NAMES[lane] for lane in lanes if not s[lane][key] and lane not in without]:
             raise SystemExit(f'{", ".join(missing)}: no {name.lower()} at {size}, K={k}')
-        shown = row_cells({lane: median(s[lane][key]) for lane in lanes}, fmt, lanes, 'kova')
-        lines.append(f'| {name} | ' + ' | '.join(shown) + ' |')
+        shown = row_cells({lane: median(s[lane][key]) for lane in lanes if lane not in without}, fmt, lanes, 'kova')
+        lines.append(f'| {name} | ' + ' | '.join('not read' if lane in without else value
+                                                 for lane, value in zip(lanes, shown)) + ' |')
+    if len(rows) > 4 and (notes := [
+            *(f'{NAMES[lane]}\'s do share data, so its total in the last row is not read' for lane in gaps),
+            *(f'{NAMES[lane]}\'s couldn\'t be checked, so its total there may be too high'
+              for lane in lanes if s[lane]['dev_unchecked'])]):
+        lines += ['', f'Reading worktrees one at a time counts data they share more than once. {"; ".join(notes)}.']
     return '\n'.join(lines)
 
 
@@ -553,9 +583,9 @@ def real(data):
 OTHERS = .05
 RESULTS = Path(__file__).resolve().parent.parent / 'results'
 # The published headline: Kova, Go and Rust in one run, Zig and C++ in a second of the same compiler and checkout; then
-# Kova alone with a later compiler, whose cells replace the first run's.
+# Kova alone with a later compiler, whose cells replace the first run's, and Blood alone.
 PUBLISHED = (RESULTS / 'swarm-headline.json.gz', RESULTS / 'swarm-headline-zig-cpp.json.gz')
-PUBLISHED_KOVA = RESULTS / 'swarm-headline-kova.json.gz'
+PUBLISHED_LATER = (RESULTS / 'swarm-headline-kova.json.gz', RESULTS / 'swarm-headline-blood.json.gz')
 
 
 def sig(x, n=3):
@@ -724,6 +754,8 @@ def disk_totals(data, size, k, phase):
 
         def vs(key):  # a worktree's bytes pooled over the rounds' worktrees; the rest per round
             key = phase + key
+            if key == phase + 'total_here' and unread(s, phase):
+                return 'not read'
             return (three if 'worktree' in key else rounds3)(s[key], MIB) + versus(lane, s, base, key, how=times)
 
         def both(key):  # allocated bytes, then what this disk holds where the receipt has it
@@ -760,16 +792,27 @@ def on_disk(data):
             'of whose machine code repeats, compresses far more than a real program\'s would.')
 
 
-def totals_read(data, k):
-    """How the totals on disk were read: after the development loops, older receipts have only each reading alone."""
+def totals_read(data, size, k):
+    """How the totals on disk were read: after the development loops, older receipts have only each reading alone,
+    which is no total for a lane whose worktrees share extents, and an unchecked one for a lane never read together."""
     looped = [c for c in data['cells'] if 'worktrees' in c.get('disk', {})]
     lanes = {c['lane'] for c in looped if TOGETHER['dev'] in c['disk']}
     if lanes >= {c['lane'] for c in looped}:
         return f'The total on disk reads the {k} worktrees and the cache together, less the cache before the tasks.'
+    cells = group(looped)
+    s = {lane: stats(cells[lane, size, k]) for lane in ordered(data) if (lane, size, k) in cells}
+    gaps, unchecked = ([NAMES[lane] for lane in s if test(s[lane])]
+                       for test in (lambda x: unread(x, 'dev_'), lambda x: x['dev_unchecked']))
     return ('After the development loops each worktree and the cache was read alone, and the total on disk is their sum'
             + (f' (except {listed([NAMES[lane] for lane in LANES if lane in lanes])}, read together)' if lanes else '')
             + f'; when the tasks end the total on disk reads the {k} worktrees and the cache together, less the cache '
-            'before the tasks.')
+            'before the tasks. A sum counts an extent that worktrees share once for each of them, so it is given only '
+            'where the single readings at the tasks\' end add up to exactly the one taken together, or where there is '
+            'none to check against.'
+            + ''.join(f' {name} has no total after the development loops (not read): its worktrees share extents.'
+                      for name in gaps)
+            + ''.join(f' {name}\'s sum is unverified: its release builds didn\'t finish, so its worktrees were never '
+                      'read together, and it is too high if they share extents.' for name in unchecked))
 
 
 def disk_section(data, size, name):
@@ -792,9 +835,19 @@ def day(data):
     return data.get('date', '—')[:10]
 
 
-def by_age(data, now, before):
-    """A fact of the page's head: Kova's own beside the other lanes' where Kova was measured again (`remeasured`)."""
-    return f'{now} (Kova), {before} (the other languages)' if 'replaced' in data else now
+def by_run(data, fact):
+    """A fact of the page's head, `fact` of a run (`run_of`): one value, or each with the lanes it holds for where the
+    joined runs differ, in the tables' order of the lanes."""
+    lanes = {}
+    for lane in ordered(data):
+        for run in data.get('runs') or [run_of(data)]:
+            if lane in run['lanes']:
+                lanes.setdefault(fact(run), []).append(NAMES[lane])
+    return next(iter(lanes)) if len(lanes) == 1 else ', '.join(f'{value} ({listed(of)})' for value, of in lanes.items())
+
+
+def checkout(run):
+    return f'`{run["repo_head"][:12]}`'
 
 
 def kova(tools):
@@ -849,20 +902,26 @@ def conditions(data):
         shared])
 
 
+def run_of(data):
+    """What `runs` keeps of the run behind a receipt."""
+    return dict(date=data['date'], lanes=data['lanes'], repo_head=data['tools']['repo_head'],
+                **({'duration_s': data['duration_s']} if 'duration_s' in data else {}))
+
+
 def runs(data):
-    """The runs a joined receipt comes from (`joined`): each one's lanes in the order it ran them, its start and
-    duration."""
-    old = data.get('replaced')
-    return (f'The lanes ran in {len(data["runs"])} runs '
-            + ('on the same host, Kova\'s with a later compiler and checkout than the others\': ' if old else
-               'with the same compiler and checkout on the same host: ')
+    """The runs a joined receipt comes from (`joined`, `with_later`): each one's lanes in the order it ran them, its
+    start and duration, and its checkout where they differ."""
+    old, apart = data.get('replaced'), len({run['repo_head'] for run in data['runs']}) > 1
+    again = next(i for i, run in enumerate(data['runs'], 1) if 'kova' in run['lanes']) if old else None
+    return (f'The lanes ran in {len(data["runs"])} runs on the same host'
+            + (', not all on the same day or from the same checkout of this repository: ' if apart else
+               ' with the same compiler and checkout: ')
             + '; '.join(f'run {i}, {listed(NAMES[lane] for lane in run["lanes"])}'
-                        + (f' (and Kova with the earlier compiler {kova(old["tools"])}, at checkout '
-                           f'`{old["tools"]["repo_head"][:12]}`: run {len(data["runs"])}\'s cells replace those)'
-                           if old and i - 1 == old['run'] else '')
-                        + f', started {run["date"][:10]} '
-                        f'{run["date"][11:16]}' + (f', {sig(run["duration_s"] / 60, 2)} minutes'
-                                                   if 'duration_s' in run else '')
+                        + (f' (and Kova with the earlier compiler {kova(old["tools"])}: run {again}\'s cells replace '
+                           'those)' if old and i - 1 == old['run'] else '')
+                        + f', started {run["date"][:10]} {run["date"][11:16]}'
+                        + (f' at checkout {checkout(run)}' if apart else '')
+                        + (f', {sig(run["duration_s"] / 60, 2)} minutes' if 'duration_s' in run else '')
                         for i, run in enumerate(data['runs'], 1)))
 
 
@@ -892,44 +951,63 @@ def joined(first, *more):
         lines={size: {lang: n for data in receipts for lang, n in data['lines'].get(size, {}).items()}
                for data in receipts for size in data['lines']},
         duration_s=sum(data.get('duration_s', 0) for data in receipts),
-        runs=[dict(date=data['date'], lanes=data['lanes'], **({'duration_s': data['duration_s']}
-                                                              if 'duration_s' in data else {})) for data in receipts])
+        runs=[run_of(data) for data in receipts])
 
 
-def remeasured(data, later):
-    """`data` with Kova's cells replaced by those of `later`, a receipt of Kova alone with a later compiler on the same
-    host and the same programs; the other lanes keep theirs. `replaced` holds the run the old cells came from and its
-    tools."""
+KOVA_TOOLS = ('kova', 'kova_sha256', 'kova_revision', 'repo_head')
+
+
+def with_later(data, later):
+    """`data` with the cells of `later`, a receipt of one lane measured alone, later, on the same host with the same
+    programs, tasks, settings and other tools; its checkout and Kova compiler may differ. A new lane joins the others.
+    Kova's cells replace its earlier ones, and `replaced` then holds the run those came from and its tools. The other
+    lanes keep theirs."""
     def host(receipt):  # the kernel's MemTotal moves by a few kB from one boot to the next
         machine = receipt['machine']
         return dict(machine, mem_total=round(int(machine['mem_total'].split()[1]) / 1024**2, 1))
 
-    def shape(receipt):
-        return sorted((c['size'], c['k'], c['round']) for c in receipt['cells'] if c['lane'] == 'kova')
+    def shape(receipt, lane, sizes):  # the seed picks the program's constants and the tasks' edits
+        return sorted((c['size'], c['k'], c['round'], c['seed']) for c in receipt['cells']
+                      if c['lane'] == lane and c['size'] in sizes)
 
-    same = ('loop', 'tests_per_unit', 'headline', 'smoke', 'tests')
-    if (later['lanes'] != ['kova'] or host(later) != host(data) or shape(later) != shape(data)
+    def steps(receipt):  # what each task ran, in order, in the cells whose development loop finished
+        return {(c['size'], c['k'], c['round']): [[(o['op'], o['edit'], o['kind']) for o in t['ops']]
+                                                  for t in c['dev']['tasks']]
+                for c in receipt['cells'] if c['lane'] in ('kova', *later['lanes']) and 'failed' not in c['dev']}
+
+    again = later['lanes'] == ['kova']
+    # Only Kova runs on the sizes below the quoted one.
+    sizes = data['sizes'] if again else [quoted(data['sizes'])]
+    same = ('loop', 'tests_per_unit', 'headline', 'smoke', 'tests', 'sizes')
+    if (len(later['lanes']) != 1 or not again and later['lanes'][0] in data['lanes'] or host(later) != host(data)
+            or shape(later, later['lanes'][0], later['sizes']) != shape(data, 'kova', sizes)
             or [later[key] for key in same] != [data[key] for key in same]
-            or any(later['lines'][size]['kova'] != data['lines'][size]['kova'] for size in later['sizes'])):
-        raise SystemExit(f'the receipt of {later["date"]} is not the same cells of Kova alone on the same host: it '
-                         'can\'t replace Kova\'s')
-    runs = data.get('runs') or [dict(date=data['date'], lanes=data['lanes'], duration_s=data['duration_s'])]
-    return dict(
-        data, date=later['date'],
-        cells=[*(dict(c, run=len(runs)) for c in later['cells']),
-               *(dict(c, run=c.get('run', 0)) for c in data['cells'] if c['lane'] != 'kova')],
-        tools={**data['tools'], **{key: later['tools'][key] for key in ('kova', 'kova_sha256', 'kova_revision',
-                                                                      'repo_head')}},
+            or any(ran != steps(data).get(cell, ran) for cell, ran in steps(later).items())
+            or any(version != data['tools'].get(tool, version) for tool, version in later['tools'].items()
+                   if tool not in KOVA_TOOLS)
+            or any(n != data['lines'][size].get(lang, n) for size in later['sizes']
+                   for lang, n in later['lines'][size].items())):
+        raise SystemExit(f'the receipt of {later["date"]} is not the same cells on the same host, of Kova alone or of '
+                         'one lane the others don\'t have: it can\'t be shown with them')
+    runs = data.get('runs') or [run_of(data)]
+    out = dict(
+        data, lanes=[lane for lane in LANES if lane in {*data['lanes'], *later['lanes']}],
+        cells=[*(dict(c, run=c.get('run', 0)) for c in data['cells'] if c['lane'] not in later['lanes']),
+               *(dict(c, run=len(runs)) for c in later['cells'])],
+        lines={size: {**later['lines'][size], **lines} for size, lines in data['lines'].items()},
+        tools={**later['tools'], **data['tools'], **({key: later['tools'][key] for key in KOVA_TOOLS} if again else {})},
+        discarded=data['discarded'] + later['discarded'],
         duration_s=data['duration_s'] + later['duration_s'],
-        replaced=dict(date=data['date'], tools=data['tools'],
-                      run=next(i for i, run in enumerate(runs) if 'kova' in run['lanes'])),
-        runs=[*(dict(run, lanes=[lane for lane in run['lanes'] if lane != 'kova']) for run in runs),
-              dict(date=later['date'], lanes=later['lanes'], duration_s=later['duration_s'])])
+        runs=[*(dict(run, lanes=[lane for lane in run['lanes'] if lane not in later['lanes']]) for run in runs),
+              run_of(later)])
+    if again:
+        out['replaced'] = dict(tools=data['tools'], run=next(i for i, run in enumerate(runs) if 'kova' in run['lanes']))
+    return out
 
 
 def published():
     """The published headline's receipts as one."""
-    return remeasured(joined(*map(read_receipt, PUBLISHED)), read_receipt(PUBLISHED_KOVA))
+    return reduce(with_later, map(read_receipt, PUBLISHED_LATER), joined(*map(read_receipt, PUBLISHED)))
 
 
 def cpp_tools(tools):
@@ -1070,7 +1148,6 @@ def page(data, earlier=None):
     rounds = max(c['round'] for c in data['cells']) + 1
     test = data['loop'] == 'test'
     machine, tools = data['machine'], data['tools']
-    old = data.get('replaced', data)
     extra = native_lanes(data, size)
     executable = 'the program executable' if extra else 'an executable'
     compiler = kova(tools)
@@ -1086,8 +1163,7 @@ def page(data, earlier=None):
                                                                  'the tables)' if rounds > 1 else '')
     parts = [
         '# Many agents on one repository: ' + listed(NAMES[lang] for lang in languages(extra)),
-        f'**Date:** {by_age(data, day(data), day(old))} · **Benchmark checkout:** '
-        + by_age(data, f'`{tools["repo_head"][:12]}`', f'`{old["tools"]["repo_head"][:12]}`') + ' · **Compiler:** '
+        f'**Date:** {by_run(data, day)} · **Benchmark checkout:** {by_run(data, checkout)} · **Compiler:** '
         f'{compiler} · **Host:** {machine["cpu"]}, {len(machine["cpus"])} logical CPUs{minutes}.',
         f'K agents work on one git repository at once, each on its own task in its own worktree. A task adds a git '
         f'worktree of the repository, whose main checkout is already built; '
@@ -1157,7 +1233,7 @@ def page(data, earlier=None):
               f'keeps across projects ({machine_caches(extra)}). The total is {k} worktrees and that.'
               + (f' Per worktree is the median over the worktrees of every round; the rest per round, as above.'
                  if rounds > 1 else '')
-              + (on_disk(data) and f' {on_disk(data)} {totals_read(data, k)}'),
+              + (on_disk(data) and f' {on_disk(data)} {totals_read(data, size, k)}'),
               '### After the development loops', disk_totals(data, size, k, 'dev_'),
               '### When the tasks end', disk_totals(data, size, k, '')]
     if (NAME in data['sizes']) and ('kova', NAME, k) in cells:
@@ -1285,9 +1361,9 @@ def main():
     parser.add_argument('--with', dest='more', type=Path, action='append', default=[], metavar='RECEIPT',
                         help='another run\'s receipt of the same compiler and checkout on the same host, other lanes: '
                         'its cells join the first receipt\'s')
-    parser.add_argument('--kova', type=Path, metavar='RECEIPT',
-                        help='a later run\'s receipt of Kova alone on the same host, the same cells: they replace '
-                        'Kova\'s in the other receipts')
+    parser.add_argument('--later', type=Path, action='append', default=[], metavar='RECEIPT',
+                        help='a later run\'s receipt of one lane alone on the same host, the same cells, from any '
+                        'checkout: Kova\'s cells replace those in the other receipts, a lane they lack joins them')
     parser.add_argument('--readme', action='store_true',
                         help='the project README\'s build table, from the receipts (by default the published ones)')
     parser.add_argument('--store', type=Path, metavar='DEST',
@@ -1296,8 +1372,8 @@ def main():
     args = parser.parse_args()
     if args.readme:
         if args.receipt:
-            data = joined(*map(read_receipt, [args.receipt, *args.more]))
-            print(readme(remeasured(data, read_receipt(args.kova)) if args.kova else data))
+            print(readme(reduce(with_later, map(read_receipt, args.later),
+                                joined(*map(read_receipt, [args.receipt, *args.more])))))
         else:
             print(readme(published()))
         return
@@ -1307,14 +1383,12 @@ def main():
         parser.error('give a receipt, and --headline alone or with SIZE K')
     data = read_receipt(args.receipt)
     if args.store:
-        if args.more or args.kova:
+        if args.more or args.later:
             parser.error('--store stores one receipt')
         with args.store.open('wb') as raw, gzip.GzipFile(fileobj=raw, mode='wb', mtime=0) as f:
             f.write((json.dumps(strip(data, args.receipt.resolve().parent), indent=1) + '\n').encode())
         return
-    data = joined(data, *map(read_receipt, args.more))
-    if args.kova:
-        data = remeasured(data, read_receipt(args.kova))
+    data = reduce(with_later, map(read_receipt, args.later), joined(data, *map(read_receipt, args.more)))
     if args.headline:
         print(headline(data, args.headline[0], int(args.headline[1])))
         return

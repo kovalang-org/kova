@@ -221,8 +221,8 @@ def usage(blocks, here=None):
 def fixture_cell(lane, size, k, other=0, holders=(), tests=None, loop='test', here=False):
     """A worktree holds 1 MiB of sources and, after the development loop, half the lane's scale in MiB of output, at
     the task's end the scale. With `here`, what compsize read too: half the scale in MiB per worktree after the
-    development loop, the scale at the end, twice it of the cache's growth from 4 MiB, and the K worktrees with the
-    cache read together at the end sharing half a MiB."""
+    development loop, the scale at the end, twice it of the cache's growth from 4 MiB, and as much for the K
+    worktrees with the cache read together at the end: they share nothing."""
     scale = SCALE[lane]
     task = ops(scale, KINDS, loop)
     if tests:
@@ -241,7 +241,7 @@ def fixture_cell(lane, size, k, other=0, holders=(), tests=None, loop='test', he
                 machine=dict(start=machine, setup=machine, dev=grown, release=grown),
                 worktrees=[dict(dev=worktree(scale / 2), release=worktree(scale))] * k)
     if here:
-        together = k * scale + (0 if no_cache else 4 + 2 * scale) - .5
+        together = k * scale + (0 if no_cache else 4 + 2 * scale)
         disk['on_disk'] = dict(disk=int(together * MIB), uncompressed=MIB, referenced=MIB)
     return dict(
         lane=lane, size=size, k=k, seed=1, loop=loop, round=0, failures=[], setup={},
@@ -367,8 +367,8 @@ class PageTest(unittest.TestCase):
         self.assertIn('| 1 | Rust | 192 [144, 240] · 3.0× |', text)
         self.assertIn('## 1 and 16 tasks at once', text)
         # Disk: a worktree pooled over the rounds' worktrees, the totals per round.
-        self.assertIn('| Kova | 2.00 | 1.00 | 10.0 [10.0, 10.0] | 2.00 [2.00, 2.00] | 42.0 [42.0, 42.0] | 17.5 [12.1, '
-                      '22.9] |', text)
+        self.assertIn('| Kova | 2.00 | 1.00 | 10.0 [10.0, 10.0] | 2.00 [2.00, 2.00] | 42.0 [42.0, 42.0] | 18.0 [12.5, '
+                      '23.5] |', text)
         self.assertIn('over the 16 tasks of each of the 3 rounds', text)
         self.assertIn('3 rounds: each cell ran 3 times.', text)
         self.assertIn('at 16 tasks the lanes ran in this order in the first round, each later round starting one lane '
@@ -392,9 +392,9 @@ class PageTest(unittest.TestCase):
         text = page(fixture(here=True))
         self.assertIn(f'| Lane | Per worktree MiB | {here} | Added outside the worktrees by 16 tasks MiB | {here} | '
                       f'Total for 16 tasks MiB | {here} |', text)
-        # Kova: 1 MiB a worktree, the cache grew from 4 to 6 MiB; the total reads 16 + 6 less 0.5 shared, less 4.
-        self.assertIn('| Kova | 2.00 | 1.00 | 10.0 | 2.00 | 42.0 | 17.5 |', text)
-        self.assertIn('| Rust | 4.00 · 2.0× | 3.00 · 3.0× | none | none | 64.0 · 1.5× | 47.5 · 2.7× |', text)
+        # Kova: 1 MiB a worktree, the cache grew from 4 to 6 MiB; the total reads 16 + 6 less 4.
+        self.assertIn('| Kova | 2.00 | 1.00 | 10.0 | 2.00 | 42.0 | 18.0 |', text)
+        self.assertIn('| Rust | 4.00 · 2.0× | 3.00 · 3.0× | none | none | 64.0 · 1.5× | 48.0 · 2.7× |', text)
         self.assertIn('Allocated bytes are uncompressed: what a filesystem that doesn\'t compress', text)
         self.assertIn('worktrees on btrfs (compress=zstd:1).', text)
         self.assertIn('was read alone, and the total on disk is their sum; when the tasks end', text)
@@ -633,8 +633,8 @@ class StoreTest(unittest.TestCase):
             with self.subTest(page=rendered.name):
                 self.assertEqual(page(data, before), rendered.read_text())
                 self.assertTrue('\n\n' + swarm_report.tables(data) in report,
-                                'rerender REPORT.md\'s lifecycle results: swarm_report.py RECEIPT --with RECEIPT --kova RECEIPT')
-        for path in (results / 'swarm-headline-2f58852fa.json.gz', *swarm_report.PUBLISHED, swarm_report.PUBLISHED_KOVA):
+                                'rerender REPORT.md\'s lifecycle results: swarm_report.py RECEIPT --with RECEIPT --later RECEIPT --later RECEIPT')
+        for path in (results / 'swarm-headline-2f58852fa.json.gz', *swarm_report.PUBLISHED, *swarm_report.PUBLISHED_LATER):
             with self.subTest(receipt=path.name):
                 data = read_receipt(path)
                 self.assertNotIn(str(Path.home()), json.dumps(data))
@@ -675,16 +675,20 @@ class StoreTest(unittest.TestCase):
         data = swarm_report.joined(first, second)
         self.assertEqual(data['lanes'], ['kova', 'cpp', 'rust', 'zig', 'go'])
         self.assertEqual(swarm_report.joined(first), first)
+        self.assertTrue(swarm_report.readme(data).endswith(
+            '\n\nReading worktrees one at a time counts data they share more than once. Zig\'s couldn\'t be checked, '
+            'so its total there may be too high.'))
         # Zig's disk after its development loop: 16 worktrees of 1 + 2 MiB, its cache 10 + 40 MiB from 10.
         self.assertIn('| | Kova | C++ | Rust | Zig | Go |', swarm_report.readme(data))
         self.assertIn('| 88.0 MiB<br>(2.59×) |', swarm_report.readme(data))
         text = page(data)
         self.assertIn('**Run time:** 31 and 47 minutes, in 2 runs.', text)
         self.assertIn('These 2 runs, 1 round: the 50k program: Kova, C++, Rust, Zig and Go with 1, 4 and 16 tasks at '
-                      'once. The lanes ran in 2 runs with the same compiler and checkout on the same host: run 1, Kova, '
+                      'once. The lanes ran in 2 runs on the same host with the same compiler and checkout: run 1, Kova, '
                       'Go and Rust, started 2026-12-10 02:42, 31 minutes; run 2, Zig and C++, started 2026-12-10 03:30, '
                       '47 minutes.', text)
         self.assertIn('at 16 tasks the lanes ran in this order: Kova, Go, Rust; in run 2, Zig, C++.', text)
+        self.assertIn('Zig\'s sum is unverified: its release builds didn\'t finish', text)
         self.assertIn('| Zig (release builds: killed, out of memory, in 1 of 1 rounds) |', text)
         dev, end = text.split('### After the development loops')[1].split('### When the tasks end')
         self.assertIn('| Zig | 3.00 · 2.0× |', dev)
@@ -708,18 +712,81 @@ class StoreTest(unittest.TestCase):
         later['machine']['mem_total'] = f'MemTotal: {memory + 8} kB'  # as after a reboot
         for c in later['cells']:
             c['dev']['wall_ns'] //= 2
-        data = swarm_report.remeasured(first, later)
+        data = swarm_report.with_later(first, later)
         table = swarm_report.readme(data)
         self.assertIn('| Wall time | **32.0 s**<br>(1×) | 192 s<br>(6.00×) | 128 s<br>(4.00×) |', table)
         text = page(data)
-        self.assertIn(f'**Date:** 2026-12-24 (Kova), {first["date"][:10]} (the other languages)', text)
-        self.assertIn(f'`{"f" * 12}` (Kova), `{first["tools"]["repo_head"][:12]}` (the other languages)', text)
-        self.assertIn('run 2, Kova, started 2026-12-24 15:32, 1.3 minutes', text)
+        self.assertIn(f'**Date:** 2026-12-24 (Kova), {first["date"][:10]} (Rust, Rust shared build dir, Go and Go `-trimpath`)', text)
+        self.assertIn(f'`{"f" * 12}` (Kova), `{first["tools"]["repo_head"][:12]}` (Rust, '
+                      'Rust shared build dir, Go and Go `-trimpath`)', text)
+        self.assertIn(f'run 2, Kova, started 2026-12-24 15:32 at checkout `{"f" * 12}`, 1.3 minutes', text)
         self.assertIn("run 2's cells replace those", swarm_report.tables(data))
         for change in (dict(lanes=['kova', 'go']), dict(cells=later['cells'][1:]), dict(loop='build'),
                        dict(machine=dict(later['machine'], cpu='another'))):
             with self.subTest(change=list(change)), self.assertRaises(SystemExit):
-                swarm_report.remeasured(first, dict(later, **change))
+                swarm_report.with_later(first, dict(later, **change))
+
+
+    def test_a_lane_measured_later_joins(self):
+        """A later run of a lane the others lack joins them from another checkout, the page giving its date and commit;
+        other cells, edits, programs, settings, hosts and lanes are refused, and the other lanes' rows don't change."""
+        first = fixture(here=True)
+        first['lanes'] = ['kova', 'go', 'rust']
+        first['cells'] = [c for c in first['cells'] if c['lane'] != 'go-trimpath']
+        later = dict(copy.deepcopy(first), date='2026-12-24T16:59:42+08:00', duration_s=405, lanes=['blood'],
+                     cells=[fixture_cell('blood', '50k', k, here=True) for k in (1, 4, 16)])
+        later['lines']['50k']['blood'] = 51267
+        later['tools'].update(repo_head='c' * 40, kova_sha256='e' * 64, kova_revision=['b' * 40, 'release'],
+                              blood='blood 0.0.19 (#5e13f0cd, store vintage #c0ae8ad1)', clang='clang version 21.1.8')
+        data = swarm_report.with_later(first, later)
+        self.assertEqual(data['tools']['kova_revision'], first['tools']['kova_revision'])
+        text = page(data)
+        self.assertIn('**Date:** 2026-12-10 (Kova, Rust and Go), 2026-12-24 (Blood) · **Benchmark checkout:** '
+                      f'`abcdef123456` (Kova, Rust and Go), `{"c" * 12}` (Blood)', text)
+        self.assertIn(f'run 2, Blood, started 2026-12-24 16:59 at checkout `{"c" * 12}`, 6.8 minutes', text)
+        self.assertIn('51,267 of Blood', text)
+        self.assertNotIn('cells replace those', text)
+        rows = [line for line in swarm_report.tables(first).splitlines() if line.startswith(('| Kova', '| Rust', '| Go'))]
+        joined = swarm_report.tables(data).splitlines()
+        self.assertEqual([line for line in joined if line.startswith(('| Kova', '| Rust', '| Go'))], rows)
+        fewer = [c for c in later['cells'] if c['k'] != 4]
+        for name, change in (('lane already there', dict(lanes=['go'], cells=[dict(c, lane='go') for c in later['cells']])),
+                             ('two lanes', dict(lanes=['blood', 'zig'])), ('other cells', dict(cells=fewer)),
+                             ('other edits', dict(cells=[dict(c, seed=2) for c in later['cells']])),
+                             ('another loop', dict(loop='build')), ('a smoke', dict(smoke=True)),
+                             ('other programs', dict(lines={'50k': dict(later['lines']['50k'], go=1)})),
+                             ('fewer edits', dict(cells=[dict(c, dev=dict(c['dev'], tasks=[
+                                 dict(t, ops=t['ops'][:-1]) for t in c['dev']['tasks']])) for c in later['cells']])),
+                             ('another git', dict(tools=dict(later['tools'], git='git version 3.0.0'))),
+                             ('another host', dict(machine=dict(later['machine'], cpu='another')))):
+            with self.subTest(name), self.assertRaises(SystemExit):
+                swarm_report.with_later(first, dict(later, **change))
+
+    def test_shared_extents_leave_no_sum_for_a_total(self):
+        """A lane whose worktrees share extents, as its readings at the tasks' end show, has no compressed total where
+        only single readings were taken: `not read` with the reason, while the row and its other cells stay."""
+        data = fixture(here=True)
+        rust = next(c for c in data['cells'] if (c['lane'], c['k']) == ('rust', 16))
+        rust['disk']['on_disk']['disk'] -= 1  # any difference shows a shared extent
+        table = swarm_report.readme(data)
+        self.assertIn('| Disk (btrfs, zstd) | **10.0 MiB**<br>(1×) | not read | 20.0 MiB<br>(2.00×) |\n\n'
+                      'Reading worktrees one at a time counts data they share more than once. Rust\'s do share data, so its '
+                      'total in the last row is not read.', table)
+        text = page(data)
+        dev, end = text.split('### After the development loops')[1].split('### When the tasks end')
+        self.assertRegex(dev, r'\| Rust \|.* not read \|')
+        self.assertNotIn('not read', end.split('##')[0])
+        self.assertNotIn('unverified', text)
+        self.assertIn('Rust has no total after the development loops (not read)', text)
+        # Read together there too, the total is known.
+        rust['disk']['dev_on_disk'] = dict(disk=12 * MIB, uncompressed=MIB, referenced=MIB)
+        self.assertNotIn('ot read', swarm_report.readme(data))
+        self.assertIn('| 12.0 MiB<br>(1.20×) |', swarm_report.readme(data))
+
+    def test_published_blood_has_no_compressed_total_after_the_edits(self):
+        data = swarm_report.published()
+        s = swarm_report.stats(swarm_report.group(data['cells'])['blood', '50k', 16])
+        self.assertEqual((s['dev_total_here'], len(s['total_here'])), ([], 3))
 
 
 class OthersTest(unittest.TestCase):

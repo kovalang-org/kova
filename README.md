@@ -122,13 +122,15 @@ Running `kova check --apply=string-join shout.kova` applies the fix automaticall
 
 This benchmark spawns 16 concurrent git worktrees of a 50K-line program on a 12-thread machine. Each worktree runs tests and makes 20 edits with a test run after each, using each language's default commands.
 
-| | Kova | C++ | Rust | Zig | Go |
-| --- | --- | --- | --- | --- | --- |
-| Wall time | **7.79 s**<br>(1×) | 252 s<br>(32×) | 68.6 s<br>(8.81×) | 101 s<br>(13×) | 411 s<br>(53×) |
-| CPU time | **85.5 s**<br>(1×) | 2,860 s<br>(33×) | 778 s<br>(9.10×) | 1,130 s<br>(13×) | 4,640 s<br>(54×) |
-| Peak memory | **0.951 GiB**<br>(1×) | 11.9 GiB<br>(13×) | 4.65 GiB<br>(4.89×) | 2.37 GiB<br>(2.49×) | 4.98 GiB<br>(5.24×) |
-| Disk (uncompressed) | **35.3 MiB**<br>(1×) | 962 MiB<br>(27×) | 2,140 MiB<br>(61×) | 10,200 MiB<br>(288×) | 6,490 MiB<br>(184×) |
-| Disk (btrfs, zstd) | **4.05 MiB**<br>(1×) | 188 MiB<br>(46×) | 980 MiB<br>(242×) | 14,600 MiB<br>(3,614×) | 891 MiB<br>(220×) |
+| | Kova | C++ | Rust | Zig | Go | Blood |
+| --- | --- | --- | --- | --- | --- | --- |
+| Wall time | **7.79 s**<br>(1×) | 252 s<br>(32×) | 68.6 s<br>(8.81×) | 101 s<br>(13×) | 411 s<br>(53×) | 43.0 s<br>(5.52×) |
+| CPU time | **85.5 s**<br>(1×) | 2,860 s<br>(33×) | 778 s<br>(9.10×) | 1,130 s<br>(13×) | 4,640 s<br>(54×) | 483 s<br>(5.65×) |
+| Peak memory | **0.951 GiB**<br>(1×) | 11.9 GiB<br>(13×) | 4.65 GiB<br>(4.89×) | 2.37 GiB<br>(2.49×) | 4.98 GiB<br>(5.24×) | 4.42 GiB<br>(4.64×) |
+| Disk (uncompressed) | **35.3 MiB**<br>(1×) | 962 MiB<br>(27×) | 2,140 MiB<br>(61×) | 10,200 MiB<br>(288×) | 6,490 MiB<br>(184×) | 1,930 MiB<br>(55×) |
+| Disk (btrfs, zstd) | **4.05 MiB**<br>(1×) | 188 MiB<br>(46×) | 980 MiB<br>(242×) | 14,600 MiB<br>(3,614×) | 891 MiB<br>(220×) | not read |
+
+Reading worktrees one at a time counts data they share more than once. Blood's do share data, so its total in the last row is not read; Zig's couldn't be checked, so its total there may be too high.
 
 For methodology and reproduction steps, see [SWARM-HEADLINE.md](bench/results/SWARM-HEADLINE.md) and [bench/build_compare/REPORT.md](bench/build_compare/REPORT.md#50k-development-loop).
 
