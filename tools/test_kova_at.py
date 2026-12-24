@@ -32,6 +32,8 @@ class FakeBuilder:
             raise subprocess.CalledProcessError(1, ['build'])
         (prefix / 'bin').mkdir(parents=True, exist_ok=True)
         (prefix / 'bin/kova').write_text('kova')
+        (prefix / kova_at.SEAL).parent.mkdir(parents=True, exist_ok=True)
+        (prefix / kova_at.SEAL).write_text('sha256:0')
         return SEED
 
 
@@ -46,6 +48,13 @@ class Install(unittest.TestCase):
 
     def tearDown(self):
         self.tmp.cleanup()
+
+    def test_an_install_sealed_by_inode_is_built_again(self):
+        builder = FakeBuilder()
+        prefix = install(self.base, builder)
+        (prefix / kova_at.SEAL).write_text('38:889978236:8567:1:2')
+        install(self.base, builder), install(self.base, builder)
+        self.assertEqual(builder.calls, [SHA, SHA])
 
     def test_concurrent_callers_for_one_commit_share_one_build(self):
         builder, results = FakeBuilder(delay=0.5), []
@@ -106,15 +115,16 @@ class Buildable(unittest.TestCase):
             git = lambda *a: subprocess.run(['git', '-C', folder, *a], check=True, capture_output=True)  # noqa: E731
             commit = lambda: git('-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-qm', 'one')  # noqa: E731
             git('init', '-q')
-            for text in (None, 'def capture(source, proof):\n'):  # no recipe, then one from a private seed alone
+            # No recipe, then one from a private seed alone, then one that can't seal an install by content.
+            for text in (None, 'def capture(source, proof):\n', 'def shadow(source, proof):\n'):
                 recipe = repo / (kova_at.RECIPE if text else 'build.zig')
                 recipe.parent.mkdir(parents=True, exist_ok=True)
                 recipe.write_text(text or '')
                 git('add', '.')
                 commit()
-                with self.subTest(text=text), self.assertRaisesRegex(SystemExit, 'only Zig builds it'):
+                with self.subTest(text=text), self.assertRaisesRegex(SystemExit, 'predates release installs'):
                     kova_at.buildable(kova_at.resolve('HEAD', repo), repo)
-            recipe.write_text('def shadow(source, proof):\n')
+            recipe.write_text('def shadow(source, proof):\n    cross_install(distribution=True)\n')
             git('add', '.')
             commit()
             kova_at.buildable(kova_at.resolve('HEAD', repo), repo)

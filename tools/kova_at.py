@@ -8,8 +8,10 @@ The build is the commit's own release build (tools/bootstrap/release_seed.py). T
 ancestors, if there is one, builds its first compiler, and the proof that releases need is left out: about a minute,
 for the same compiler. Without an ancestor's install, or if that fails, it is the whole checked build: from the public
 bootstrap seed, fetched if missing, the compiler builds itself until two generations agree. Both need Python 3.12, git,
-the seed and the system's C tools, no Zig. So REF must have that recipe: commits before 14beca901, which only Zig
-builds, are refused.
+the seed and the system's C tools, no Zig. So REF must have that recipe: commits before a4e19c5de, whose installs can't
+be sealed as a release's, are refused.
+
+The install starts and builds as fast as a downloaded release: same compiler, same seal on its files.
 
 The prefix holds bin/kova, bin/kova-runtime and REVISION (full sha, `release` and `seed MANIFEST` on three lines),
 the stamp bench/baseline_pair.py reads; it is written last, so a prefix without a matching stamp is unfinished
@@ -40,6 +42,7 @@ ROOT = Path(__file__).resolve().parent.parent
 BASE = Path('/var/tmp') / 'kova-base'
 MODE = 'release'
 RECIPE = 'tools/bootstrap/release_seed.py'
+SEAL = 'bin/kova-runtime/snapshot/seal'
 NAME = re.compile(r'[0-9a-f]{9}-(?:release|ReleaseFast|ReleaseSafe)')  # the last two: older installs, built with Zig
 
 
@@ -60,19 +63,20 @@ def resolve(ref, root=ROOT):
 
 
 def buildable(sha, root=ROOT):
-    """Refuses a commit without a release recipe that starts from the public seed."""
+    """Refuses a commit whose release recipe doesn't start from the public seed or can't seal an install by content."""
     shown = sp.run(['git', '-C', str(root), 'show', f'{sha}:{RECIPE}'], capture_output=True, text=True)
-    if shown.returncode or 'def shadow(' not in shown.stdout:
-        raise SystemExit(f'kova_at: {sha[:9]} predates the release build from the public bootstrap seed; only Zig '
-                         'builds it, from its own checkout')
+    if shown.returncode or 'def shadow(' not in shown.stdout or 'distribution=True' not in shown.stdout:
+        raise SystemExit(f'kova_at: {sha[:9]} predates release installs from the public bootstrap seed (a4e19c5de); '
+                         'build it by hand from its own checkout')
 
 
 def complete(prefix, sha):
     try:
         lines = (prefix / 'REVISION').read_text().splitlines()
+        released = (prefix / SEAL).read_text().startswith('sha256:')  # installs made before they were sealed so: no
     except (OSError, UnicodeDecodeError):
         return False
-    return lines[:2] == [sha, MODE] and (prefix / 'bin/kova').is_file()
+    return released and lines[:2] == [sha, MODE] and (prefix / 'bin/kova').is_file()
 
 
 @contextlib.contextmanager
@@ -163,6 +167,13 @@ def build_in(tree, sha, out, near=None):
         (install / 'bin').mkdir(parents=True)
         binary.rename(install / 'bin/kova')
         verify_switch.cross_install(source, native, install, darwin)  # binds the compiler too
+    # Sealed by content, as a release's archive is: kova maps std's images only then. By the files' inodes it copies them,
+    # which made small builds up to 11% slower than a user's.
+    assets = install / seed.ASSETS
+    snapshot = assets / 'snapshot'
+    for name in ('seal', 'headers', 'runtime', 'sources'):
+        (snapshot / name).unlink()
+    verify_switch.pin_files(assets, snapshot, verify_switch.std_inputs(snapshot), distribution=True)
     install.rename(out / 'install')
     (out / 'seed').write_text(pin)
 
