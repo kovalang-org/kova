@@ -377,11 +377,11 @@ fn (s: TypeStore).all_held(i: u32, n: mut Natures) u64 {
 
 fn (s: TypeStore).said_of(i: u32, in_library: bool, text: u64) u64 {
     let r: TypeRow = s.row(i)
-    var all: u64 = image::wyhash(text, r.name)
+    var all: u64 = s.row_said(i, text)
     if in_library {
         return all
     }
-    all = image::wyhash(all ^ s.interfaces_hash(r), s.module_of(r.src) ?? "")
+    all = image::wyhash(all ^ s.interfaces_hash(r), "")
     var bits: u64 = u64(u32(r.drops)) | (u64(u32(r.exported)) << 1)
     bits |= u64(u32(s.value_function(r.decl(i)) != null)) << 2
     bits |= u64(u32(r.is_enum())) << 3
@@ -413,7 +413,30 @@ fn (s: TypeStore).type_said(t: checked::Type, so_far: u64) u64 {
     if !s.holds(i) {
         return image::wyhash(depth, "unread")
     }
-    return image::wyhash(depth, s.row(i).name)
+    return s.row_said(i, depth)
+}
+
+// Which type the row is, in any check. Its name has only the last name of its module, which another
+// module may have too, and so with those that it is made of.
+fn (s: TypeStore).row_said(i: u32, so_far: u64) u64 {
+    let r: TypeRow = s.row(i)
+    var all: u64 = image::wyhash(so_far, r.name)
+    if r.src.in_std() {
+        all = image::wyhash(all, "")
+    } else {
+        all = image::wyhash(all, s.module_of(r.src) ?? "")
+    }
+    for a in r.args {
+        all = s.type_said(a, all)
+    }
+    if r.is_shape() {
+        for k in 0..<s.lists(i) {
+            for f in s.list(i, k) {
+                all = s.type_said(f.type, all)
+            }
+        }
+    }
+    return all
 }
 
 // All that a row says without the members, whose own facts are apart. It builds a whole row, so that one
@@ -527,18 +550,18 @@ fn (s: TypeStore).interfaces_hash(r: TypeRow) u64 {
     }
     all = image::wyhash(all, "")
     for c in r.conditions {
-        all = all +% image::wyhash(u64(c.parameter) + 1, "${s.target(c.on)} ${s.target(c.bound)}")
+        all = all +% s.target_said(c.bound, s.target_said(c.on, u64(c.parameter) + 1))
     }
     for k in r.implemented {
-        all = all +% image::wyhash(0, s.row(k).name)
+        all = all +% s.row_said(k, 0)
     }
     return all
 }
 
-fn (s: TypeStore).target(t: Target) String {
+fn (s: TypeStore).target_said(t: Target, so_far: u64) u64 {
     match t {
-        Target.Iface => return s.row(t.index).name.clone()
-        Target.Std => return "${t.tag}"
+        Target.Iface => return s.row_said(t.index, so_far)
+        Target.Std => return image::wyhash(so_far ^ u64(t.tag), "std")
     }
 }
 
@@ -566,9 +589,7 @@ fn (s: TypeStore).ends_within(root: u32, met: mut Met) u64 {
         if r.src.in_std() {
             // What it holds of others is in its arguments.
             match s.row(r.decl(i)).name {
-                "std::Channel", "std::Sender", "std::Receiver" => {
-                    ends = ends +% image::wyhash(1, r.name)
-                }
+                "std::Channel", "std::Sender", "std::Receiver" => ends = ends +% s.row_said(i, 1)
                 _ => {}
             }
             continue

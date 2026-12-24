@@ -224,6 +224,15 @@ def reached():
                    ITEM + 'struct Holder {\n    item: Item,\n    mark: u8,\n}\n', rename)
 
 
+def one_last_name():
+    """A file imports another module of the same last name: what it says by that name reads as it did, and is of other types."""
+    wire = 'pub interface Parse {\n    fn Self.parse(text: String) Self\n}\n'
+    item = 'import app::wire\n\npub struct Item implements wire::Parse {\n    pub n: u32,\n}\n\npub fn Item.parse(text: String) Item {\n    return Item{ n: u32(text.len()) }\n}\n'
+    use = 'import app::wire\n\npub struct Page<T: wire::Parse> {\n    item: T,\n}\n\npub fn go() u32 {\n    return Page<Item>{ item: Item.parse("a") }.item.n\n}\n'
+    yield Trap('an interface of the same name', {'kova.toml': MANIFEST, 'src/wire/wire.kova': wire, 'src/new/wire/wire.kova': wire, DECL: item, USE: use},
+               [Try('it implements that of the other module', [(DECL, 'import app::wire', 'import app::new::wire')], ('unmet-constraint',))])
+
+
 def halves():
     """An error in the text of a pair is said of one half; who calls the other reaches it too."""
     use = 'fn (h: mut Holder)->go() {\n    let one = mut h->at(0)\n    one.* = 1\n}\n'
@@ -1312,6 +1321,6 @@ def habit_names():
 
 
 def traps():
-    for made in (closed, exports, nature, sets, reached, written, moved, passes, behind_errors, conditional_imports, half_finished, glued, guards, asked_for, named_at_home, declarations, asked, sizes, headers, carried, rules, own_heads, used_in_bodies, halves, together, values_in_heads,
+    for made in (closed, exports, nature, sets, reached, written, moved, passes, behind_errors, conditional_imports, half_finished, glued, guards, asked_for, named_at_home, declarations, asked, sizes, headers, carried, rules, own_heads, used_in_bodies, one_last_name, halves, together, values_in_heads,
                  made_in_heads, without_value, constraints, hidden, places, open_defaults, called_by_language, named_by_tables, part_of_others, twice, seldom, derived, callers, on_the_wire, habit_names):
         yield from made()
