@@ -408,6 +408,15 @@ class CommitStatus(unittest.TestCase):
         self.assertEqual([context for context, _, _ in commit_statuses(False, tier='full', platform='linux-x86_64')],
                          ['full / arm64 Linux', 'full / arm64 macOS', 'full / x86-64 Linux'])
 
+    def test_a_scheduled_main_has_no_macos_job_and_marks_none(self):
+        text = (WORKFLOWS / 'tests.yml').read_text()
+        scheduled = "${{ inputs.tick && inputs.tier == 'main'"
+        self.assertIn(f'  NO_MAC: {scheduled} }}}}\n', text)
+        self.assertIn(f"          - runner: {scheduled} && 'macos-26' || 'none' }}}}\n", text)
+        with patch.dict('os.environ', NO_MAC='true'):
+            self.assertEqual([context for context, _, _ in commit_statuses(False, tier='main', platform='linux-arm64')],
+                             ['main / x86-64 Linux', 'main / arm64 Linux'])
+
     def test_a_job_ending_posts_its_verdict(self):
         self.assertEqual(self.end(result='pass', job_status='success'), (self.MAC, 'success', 'passed'))
         self.assertEqual(self.end(result='FAIL', red=['cases', 'core'], job_status='failure'),

@@ -320,6 +320,8 @@ def commit_statuses(end, *, tier, platform, posted=(), result=None, red=(), job_
     None if unknown, then for none), then its own. At the end its verdict, from the receipt folder's `result` (None if
     it wrote none), the lanes that didn't pass, `job.status` and the Host tools step's outcome."""
     contexts = {target: f'{tier} / {name}' for target, name in JOBS.items()}
+    if os.environ.get('NO_MAC') == 'true':  # tests.yml starts no macOS job: nothing would end its mark
+        del contexts['macos-arm64']
     if os.environ.get('SPLIT') == 'true':
         from batch import SHARDS
         x86 = contexts.pop('linux-x86_64')
