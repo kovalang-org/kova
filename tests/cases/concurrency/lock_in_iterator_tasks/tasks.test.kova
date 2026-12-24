@@ -1,0 +1,140 @@
+// Tasks that leave the block early share one struct of mutexes.
+import std
+import std::testing
+
+struct Shared {
+    tally: std::Mutex<List<String>>,
+    n: std::ReadWriteMutex<u64>,
+}
+
+iterator words(n: u64) String {
+    for i in 0..<n {
+        yield "a word long enough for the heap ${i}"
+    }
+}
+
+fn (s: Shared).work(n: u64) u64 {
+    var t: u64 = 0
+    for w in words(n) {
+        lock mut s.n {
+            if w.ends_with("7") {
+                continue
+            }
+            s.n.* += 1
+        }
+        lock s.n {
+            if s.n % 3 == 0 {
+                continue
+            }
+            t += s.n
+        }
+        lock mut s.tally {
+            if s.tally.len() > 500 {
+                return t
+            }
+            s.tally->push(own w)
+        }
+    }
+    return t
+}
+
+test "tasks" (io: std::Io) {
+    let s = Shared{
+        tally: std::Mutex<List<String>>.new(List<String>.new()),
+        n: std::ReadWriteMutex<u64>.new(0),
+    }
+    var t: u64 = 0
+    taskgroup (io) {
+        for _ in 0..<4 {
+            t += spawn s.work(300)
+        }
+    }
+    testing::expect(t > 0)
+    lock s.n {
+        testing::expect(s.n > 500 && s.n <= 1080)
+    }
+}
+
+// It locks the mutex that the loops over it lock too, and is never paused in the
+// block, so neither waits for the other.
+iterator (s: Shared).numbered(n: u64) String {
+    for w in words(n) {
+        let line: String
+        lock mut s.tally {
+            if w.ends_with("1") {
+                continue
+            }
+            if s.tally.len() > 5 {
+                return
+            }
+            s.tally->push(own w)
+            line = "${s.tally.len()} ${s.tally[0].len()}"
+        }
+        yield line
+    }
+}
+
+fn (s: Shared).lines() String {
+    var t: String = ""
+    for line in s.numbered(9) {
+        lock mut s.tally {
+            if line.starts_with("3") {
+                continue
+            }
+            s.tally->push(line.clone())
+            t->append(line[..<1])
+        }
+    }
+    return t
+}
+
+fn (s: Shared).in_lock(io: std::Io) u64 {
+    var t: u64 = 0
+    for w in words(3) {
+        lock mut s.tally {
+            taskgroup (io) {
+                for v in words(4) {
+                    if v.ends_with("2") {
+                        continue
+                    }
+                    t += spawn s.count(v.len())
+                }
+            }
+            s.tally->push(own w)
+        }
+    }
+    return t
+}
+
+fn (s: Shared).count(n: usize) u64 {
+    lock mut s.n {
+        s.n.* += u64(n)
+        return 1
+    }
+}
+
+fn shared() Shared {
+    return Shared{
+        tally: std::Mutex<List<String>>.new(List<String>.new()),
+        n: std::ReadWriteMutex<u64>.new(0),
+    }
+}
+
+test "an iterator that locks" {
+    let s: Shared = shared()
+    testing::expect(s.lines() == "146")
+    lock s.tally {
+        testing::expect(s.tally.len() == 7)
+    }
+}
+
+test "tasks inside the lock" (io: std::Io) {
+    let s: Shared = shared()
+    testing::expect(s.in_lock(io) == 9)
+    lock s.tally {
+        testing::expect(s.tally.len() == 3)
+    }
+    lock s.n {
+        testing::expect(s.n == 9 * 33)
+    }
+}

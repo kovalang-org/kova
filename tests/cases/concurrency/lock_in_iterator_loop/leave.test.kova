@@ -1,0 +1,396 @@
+// A `lock` of a field or an item in a loop over an iterator: each way out of the
+// block unlocks once, and what the pass owns is dropped once. `free` locks every
+// mutex again, which panics if one is still held.
+import std
+import std::testing
+
+enum Fail implements std::Error, std::Equality {
+    Bad,
+}
+
+struct Tally {
+    n: u64,
+    words: List<String>,
+}
+
+struct Shared {
+    name: String,
+    tally: std::Mutex<Tally>,
+    seen: std::ReadWriteMutex<List<String>>,
+    row: [2]std::Mutex<u64>,
+}
+
+struct Crate {
+    label: String,
+    own_lock: std::Mutex<List<String>>,
+}
+
+fn shared() Shared {
+    return Shared{
+        name: "shared",
+        tally: std::Mutex<Tally>.new(Tally{ n: 0, words: List<String>.new() }),
+        seen: std::ReadWriteMutex<List<String>>.new(List<String>.new()),
+        row: [std::Mutex<u64>.new(0), std::Mutex<u64>.new(0)],
+    }
+}
+
+iterator words(n: u64) String {
+    for i in 0..<n {
+        let held = "held by the iterator ${i}"
+        yield "a word long enough for the heap ${i}"
+        testing::expect(held.len() > 3)
+    }
+}
+
+iterator lists(n: u64) List<String> {
+    for i in 0..<n {
+        var l = List<String>.new()
+        for j in 0..=i {
+            l->push("an item long enough for the heap ${i} ${j}")
+        }
+        yield l
+    }
+}
+
+iterator boxes(n: u64) Crate {
+    for i in 0..<n {
+        yield Crate{
+            label: "a box long enough for the heap ${i}",
+            own_lock: std::Mutex<List<String>>.new(List<String>.new()),
+        }
+    }
+}
+
+// Both locks are free: a second `lock` of one that is held panics.
+fn (s: Shared).free() u64 {
+    lock mut s.seen {
+        lock mut s.tally {
+            lock mut s.row[0] {
+                s.row[0].* += 1
+            }
+            lock mut s.row[1] {
+                s.row[1].* += 1
+            }
+            s.tally.n += 0
+            s.seen->push("free")
+            return s.tally.n
+        }
+    }
+}
+
+fn (s: Shared).skip(n: u64) u64 {
+    for w in words(n) {
+        lock mut s.tally {
+            if w.ends_with("1") {
+                continue
+            }
+            s.tally.n += 1
+            s.tally.words->push(own w)
+        }
+    }
+    return s.free()
+}
+
+fn (s: Shared).moved_then_skip(n: u64) u64 {
+    for w in words(n) {
+        lock mut s.tally {
+            if w.ends_with("2") {
+                s.tally.words->push(own w)
+                continue
+            }
+            if w.ends_with("4") {
+                s.tally.words->push(own w)
+                break
+            }
+        }
+        lock mut s.tally {
+            s.tally.n += 1
+        }
+    }
+    lock s.tally {
+        testing::expect(s.tally.words.len() == 2)
+    }
+    return s.free()
+}
+
+fn (s: Shared).stop(n: u64) u64 {
+    for w in words(n) {
+        let copy = "${w} and more of it"
+        lock mut s.tally {
+            if copy.contains("3") {
+                break
+            }
+            s.tally.n += 1
+        }
+    }
+    return s.free()
+}
+
+fn (s: Shared).leave(n: u64) ?String {
+    for w in words(n) {
+        lock mut s.tally {
+            let inner = "${w}!"
+            if w.ends_with("3") {
+                return inner
+            }
+            s.tally.n += 1
+            s.tally.words->push(own w)
+        }
+    }
+    return null
+}
+
+fn (s: Shared).read_out(n: u64) String {
+    for w in words(n) {
+        lock s.tally {
+            if s.tally.words.len() != 0 {
+                return "${s.tally.words[0]} ${w.len()}"
+            }
+        }
+        lock mut s.tally {
+            s.tally.words->push(own w)
+        }
+    }
+    return "none"
+}
+
+fn check(w: String) u64!Fail {
+    if w.ends_with("3") {
+        return Fail.Bad
+    }
+    return u64(w.len())
+}
+
+fn (s: Shared).tried(n: u64) u64!Fail {
+    for w in words(n) {
+        lock mut s.tally {
+            let l: u64 = try check(w)
+            s.tally.n += l
+            s.tally.words->push(own w)
+        }
+    }
+    return 0
+}
+
+fn (s: Shared).nested(n: u64) u64 {
+    var passes: u64 = 0
+    for w in words(n) {
+        passes += 1
+        lock mut s.seen {
+            lock mut s.tally {
+                if w.ends_with("0") {
+                    continue
+                }
+                s.tally.n += 1
+                if w.ends_with("5") {
+                    break
+                }
+                s.seen->push(own w)
+            }
+            if s.seen.len() == 3 {
+                continue
+            }
+        }
+    }
+    return passes * 100 + s.free()
+}
+
+fn (s: Shared).loop_in_lock(n: u64) u64 {
+    for l in lists(n) {
+        lock mut s.tally {
+            for w in words(n) {
+                if w.ends_with("1") {
+                    continue
+                }
+                if l.len() == 2 {
+                    break
+                }
+                lock mut s.row[0] {
+                    if w.ends_with("2") {
+                        continue
+                    }
+                    s.row[0].* += 1
+                }
+                lock mut s.seen {
+                    if l.len() == 4 {
+                        return s.tally.n
+                    }
+                    s.seen->push(own w)
+                }
+                s.tally.n += 1
+            }
+            if l.len() == 1 {
+                continue
+            }
+            s.tally.n += 1000
+        }
+    }
+    return 7
+}
+
+fn (s: Shared).by_index(n: u64) u64 {
+    var i: usize = 0
+    for w in words(n) {
+        i = usize(w.len()) % 2
+        for _ in 0..<2 {
+            i = (i + 1) % 2
+            lock mut s.row[i] {
+                if w.ends_with("1") {
+                    break
+                }
+                if w.ends_with("2") {
+                    continue
+                }
+                s.row[i].* += 1
+            }
+        }
+    }
+    lock s.row[0] {
+        lock s.row[1] {
+            return s.row[0] * 10 + s.row[1]
+        }
+    }
+}
+
+// The lock is in the item itself, which goes once the lock is free.
+fn own_locks(n: u64) u64 {
+    var t: u64 = 0
+    for b in boxes(n) {
+        for w in words(3) {
+            lock mut b.own_lock {
+                if w.ends_with("0") {
+                    continue
+                }
+                b.own_lock->push("${w} ${b.label}")
+                t += u64(b.own_lock.len())
+                if w.ends_with("1") && b.label.ends_with("1") {
+                    break
+                }
+            }
+        }
+        lock mut b.own_lock {
+            b.own_lock->push("last")
+            if b.label.ends_with("2") {
+                return t
+            }
+            if b.label.ends_with("0") {
+                continue
+            }
+        }
+        t += 100
+    }
+    return t
+}
+
+fn (s: Shared).unnamed(n: u64) u64 {
+    var i: u64 = 0
+    for _ in words(n) {
+        i += 1
+        lock mut s.tally {
+            if i % 2 == 0 {
+                continue
+            }
+            if i > 6 {
+                break
+            }
+            s.tally.n += i
+        }
+    }
+    return s.free()
+}
+
+fn (s: Shared).method(n: u64) u64 {
+    for i, w in words(n) {
+        lock s.seen {
+            if i == 2 {
+                return u64(s.seen.len()) + u64(w.len())
+            }
+        }
+        lock mut s.seen {
+            if i == 1 {
+                continue
+            }
+            s.seen->push(own w)
+        }
+    }
+    return 0
+}
+
+fn local_owner(n: u64) u64 {
+    var s: Shared = shared()
+    for w in words(n) {
+        lock mut s.tally {
+            if w.ends_with("2") {
+                break
+            }
+            s.tally.n += 1
+        }
+        s.name = "name ${w}"
+    }
+    s = shared()
+    return s.free()
+}
+
+test "skip" {
+    let s: Shared = shared()
+    testing::expect(s.skip(8) == 7)
+}
+
+test "moved then skip" {
+    testing::expect(shared().moved_then_skip(8) == 3)
+}
+
+test "stop" {
+    testing::expect(shared().stop(8) == 3)
+}
+
+test "leave" {
+    let s: Shared = shared()
+    testing::expect((s.leave(8) ?? "none") == "a word long enough for the heap 3!")
+    testing::expect(s.free() == 3)
+    testing::expect(s.leave(2) == null)
+}
+
+test "read out" {
+    let s: Shared = shared()
+    testing::expect(s.read_out(8) == "a word long enough for the heap 0 33")
+    testing::expect(s.free() == 0)
+}
+
+test "tried" {
+    let s: Shared = shared()
+    testing::expect(s.tried(8).error == Fail.Bad)
+    testing::expect(s.free() == 99)
+}
+
+test "nested" {
+    testing::expect(shared().nested(8) == 605)
+}
+
+test "loop in lock" {
+    let s: Shared = shared()
+    testing::expect(s.loop_in_lock(5) == 1000 * 2 + 3 + 3)
+    s.free()
+}
+
+test "by index" {
+    testing::expect(shared().by_index(5) == 33)
+}
+
+test "own locks" {
+    testing::expect(own_locks(5) == 3 + 1 + 100 + 3)
+}
+
+test "unnamed" {
+    testing::expect(shared().unnamed(20) == 9)
+}
+
+test "method" {
+    let s: Shared = shared()
+    testing::expect(s.method(5) == 34)
+    testing::expect(s.free() == 0)
+}
+
+test "local owner" {
+    testing::expect(local_owner(5) == 0)
+}
