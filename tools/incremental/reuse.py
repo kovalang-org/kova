@@ -110,6 +110,7 @@ def counted(report):
         found.update(checked=int(checked), kept=int(kept))
     for linked, every in re.findall(r'linked (\d+) of (\d+) definitions', report):
         found.update(linked=int(linked), compiled=int(every) - int(linked))
+    found.update(small=report.count(' as a small file'))
     found.update(asked=len(re.findall(r'all \d+ questions asked again', report)))
     found.update(full=len(FULL.findall(report)), sliced=len(SLICE.findall(report)))
     return found
@@ -621,7 +622,7 @@ class Lanes:
                     if least is not None and not of['sliced']:
                         wrong.append('no edit was checked by a slice')
                     if of['made']:
-                        self.say(f'  kept code is linked in {of["linking"]} of {of["made"]} that end well, {of["linked"]} definitions beside {of["compiled"]} made')
+                        self.say(f'  kept code is linked in {of["linking"]} of {of["made"]} that end well, {of["linked"]} definitions beside {of["compiled"]} made; {of["small"]} small files left')
                     if least is not None and command != 'check' and of['linking'] <= of['made'] * LINKING:
                         wrong.append(f'kept code is linked in {of["linking"]} of {of["made"]}: it says too little of that')
                     elif command != 'check' and n['shown'] and not of['linking'] and not part:
