@@ -23,6 +23,10 @@ modes:
                 reason to check everything
   varied=N      N of the test cases, as they are and with each declaration in a file of its own: twelve small edits of
                 each, one after the other, one or two at a time and each to a property of one declaration
+  pairs=N       N generated programs that each put every way to use a value beside one way to come by it, of a type of one
+                kind; the type is edited, in 27 to 139 ways, and no use names it (feature_pairs.py)
+  named=N       a few more that ask the same of modules, imports, names, constants, interfaces, C headers and of what keeps
+                a warning away, each edit alone and N in turn (named_pairs.py)
   alone         every body of the test cases, and of the edited programs of `written`'s last kind, in a slice of its own:
                 where a clean check has a message in a body, the body alone must have one too (only by the index)
   questions     questions, facts and passes that no rule knows, planted in a copy of the compiler: each must be stopped
@@ -59,9 +63,11 @@ import cached_builds  # noqa: E402
 import case_edits  # noqa: E402
 import deep_programs  # noqa: E402
 import far_programs  # noqa: E402
+import feature_pairs  # noqa: E402
 import index_dump  # noqa: E402
 import index_programs  # noqa: E402
 import mutate  # noqa: E402
+import named_pairs  # noqa: E402
 import planted  # noqa: E402
 import planted_questions  # noqa: E402
 import reuse_programs  # noqa: E402
@@ -1444,11 +1450,72 @@ def varied(kova, seed, n, only, work, **_):
             yield Program(which, program, made, targets=dict.fromkeys(COMMANDS, target), env=env, keeps_headers=True, chained=True)
 
 
+def silent_part(kova, files, uses, show):
+    """`files` as a check leaves them, without those of `uses` that it says something of; None if it says something of another."""
+    for _ in range(12):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder) / 'app'
+            put(root, files)
+            ran = subprocess.run([str(kova), 'check', '.'], cwd=root, stdin=subprocess.DEVNULL, capture_output=True, text=True, errors='replace',
+                                 env=os.environ | switches(None) | {'XDG_CACHE_HOME': str(Path(folder) / 'cache')})
+            left = {path: text.decode() for path, text in tree(root).items()}
+        said = MESSAGE.findall(ran.stdout + '\n' + ran.stderr)
+        if show:
+            for path, line, code, message in said:
+                print(f'left out: {path}:{line}: {code}: {message}', flush=True)
+        refused = {path for path, *_ in said}
+        if not refused:
+            return left if ran.returncode == 0 else None
+        if any(not path.startswith(uses) for path in refused):
+            return None
+        files = {path: text for path, text in left.items() if path not in refused}
+    return None
+
+
+def with_turns(name, base, edits, turns, only):
+    """The edits of `base`, each alone, and `turns`, one after the other, up to the one that `only` names."""
+    single = [Edit(f'{name}: {i}', files, what=what) for i, (what, files) in enumerate(edits)]
+    single = [edit for edit in single if only in (None, name, edit.name)]
+    if single:
+        yield Program(name, base, single, quiet=True)
+    chain = [Edit(f'{name}: turn {i}', files, what=what) for i, (what, files) in enumerate(turns)]
+    last = [i for i, edit in enumerate(chain) if only in (None, name, edit.name)]
+    if last:
+        yield Program(f'{name}, in turn', base, chain[:last[-1] + 1], chained=True)
+
+
+def pairs(kova, seed, n, only, verbose=False, **_):
+    every = feature_pairs.programs()
+    if only is None and n < len(every):
+        every = random.Random(seed).sample(every, n)
+    for name, made in every:
+        if only is not None and only.partition(':')[0] != name:
+            continue
+        files, change = made()
+        base = silent_part(kova, files, ('src/use_', 'src/head_'), verbose)
+        if base is None:  # as a constant of a type that no constant can have
+            continue
+        edits = [(what, base | text) for what, text in change]
+        turns = random.Random(f'{seed} {name}').choices([*edits, *[('as it was', base)] * (len(edits) // 3)], k=20)
+        yield from with_turns(name, base, edits, turns, only)
+
+
+def named(kova, seed, n, only, verbose=False, **_):
+    for name, files, change, turns in named_pairs.programs(seed, n):
+        if only is not None and only.partition(':')[0] != name:
+            continue
+        base = silent_part(kova, files, ('src/uses/', 'src/use_'), verbose)
+        if base is None:
+            sys.exit(f'named: {name}: a check says something of it as it is')
+        yield from with_turns(name, base, [(what, base | text) for what, text in change], [(what, base | text) for what, text in turns], only)
+
+
 # Each mode, its usual count, and the share its edits together must reuse. One edit may rightly reuse nothing, and most cases are
 # small or refused.
 MODES = {'written': (written, None, 1 / 2), 'programs': (programs, 4, 1 / 3), 'deep': (deep, 12, None), 'random': (random_edits, 60, 1 / 5),
          'planted': (planted_edits, 60, 0), 'aimed': (aimed_edits, 60, None),  # none builds
-         'commits': (commits, 5, 1 / 2), 'cases': (cases, None, 0), 'arriving': (arriving, None, None), 'varied': (varied, 60, None)}
+         'commits': (commits, 5, 1 / 2), 'cases': (cases, None, 0), 'arriving': (arriving, None, None), 'varied': (varied, 60, None),
+         'pairs': (pairs, 60, None), 'named': (named, 30, None)}
 
 # What holds the proof that the clean checks ask for against something else than edits.
 PROOFS = ('questions', 'itself')
@@ -1502,7 +1569,7 @@ def main(argv=None):
                 orders(lanes, args.kova.resolve(), seed, n or 40, args.only, work)
                 failed += lanes.failed
                 continue
-            chosen = make(args.kova.resolve(), seed=seed, n=n, only=args.only, work=work, jobs=args.jobs, ways=ways)
+            chosen = make(args.kova.resolve(), seed=seed, n=n, only=args.only, work=work, jobs=args.jobs, ways=ways, verbose=args.verbose)
             if args.only and name == 'written':
                 chosen = [p for p in chosen if picked(p, args.only)]
             lanes.mode(name, chosen, None if args.only else least)
