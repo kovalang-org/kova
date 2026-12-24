@@ -27,6 +27,12 @@ modes:
                 kind; the type is edited, in 27 to 139 ways, and no use names it (feature_pairs.py)
   named=N       a few more that ask the same of modules, imports, names, constants, interfaces, C headers and of what keeps
                 a warning away, each edit alone and N in turn (named_pairs.py)
+  built=N       N times a few edits of the programs of `pairs`, each with the uses that still build after it, so that what a
+                type is held by has code that is kept
+  code=N        N generated programs that run and print what they work out: six edits of each, aimed at what only its code
+                sees, then two chains of fourteen, one of them by another command and target each time (code_programs.py)
+  shared=N      N generated programs of which a type's holders are a fifth to two thirds of the text, under the limits that
+                users have: the type is edited, with an error or a wrong C mark at times, then something small (shared_types.py)
   alone         every body of the test cases, and of the edited programs of `written`'s last kind, in a slice of its own:
                 where a clean check has a message in a body, the body alone must have one too (only by the index)
   questions     questions, facts and passes that no rule knows, planted in a copy of the compiler: each must be stopped
@@ -62,6 +68,7 @@ import threading
 sys.path[:0] = [str(Path(__file__).parent), str(Path(__file__).parents[1]), str(Path(__file__).parents[1] / 'gate')]
 import cached_builds  # noqa: E402
 import case_edits  # noqa: E402
+import code_programs  # noqa: E402
 import deep_programs  # noqa: E402
 import far_programs  # noqa: E402
 import feature_pairs  # noqa: E402
@@ -72,6 +79,7 @@ import mutate  # noqa: E402
 import named_pairs  # noqa: E402
 import planted  # noqa: E402
 import planted_questions  # noqa: E402
+import shared_types  # noqa: E402
 import reuse_programs  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -122,8 +130,27 @@ FULL = re.compile(r'^reuse: full: (.+)$', re.M)
 BESIDE_C = re.compile(r'^reuse: linked \d+ of \d+ definitions, beside C$', re.M)
 BODIES = re.compile(r'^reuse: \d+ bodies checked, ', re.M)
 WORK = re.compile(r'/kova-objects-[0-9a-f]+/\.work-[0-9a-f]+')  # where C is linked, which a linker's error names
+# How many calls fit on the stack isn't the program's: where it begins differs from run to run of one binary.
+OVERFLOW = re.compile(r'(panic: stack overflow at .*(?:\n +in .*)*)')
 FIRST = re.compile(r'^reuse: index: ', re.M)
 AGAIN = re.compile(r'^reuse: again: (\S+) (.+?): (text|imports|uses|type|constant|literal|member|new|said)\b ?(.*)$', re.M)
+
+
+def most_read(report):
+    """How much of a program's text the looks at an edit read together, of the program with the most: a command may build several."""
+    read = [0]
+    for share, last, _ in re.findall(r'^reuse: (?:round \d+, (\d+)% of the text.*|slice: .*; (\d+)% of the text|(full: .*))$', report, re.M):
+        read[-1] += int(share or last or 0)
+        if not share:
+            read.append(0)
+    return max(read)
+
+
+def steady(text):
+    """Without what differs between two runs of one binary."""
+    return OVERFLOW.sub(lambda m: re.sub(r' × \d+$', ' × N', m[1], flags=re.M), text)
+
+
 # ─────────────────────────────────────────────────────────────────────────────────────────────
 
 
@@ -171,6 +198,7 @@ class Edit:
     old: bool = False  # the store was filled hours ago, so a command may replace it
     by: str | None = None  # the command that runs it, if not the program's
     target: str | None = None  # and what it builds
+    alone: bool = False  # a file outside of a package, for which only a check keeps anything
 
 
 @dataclass
@@ -308,7 +336,7 @@ class Runner:
         products = {str(p.relative_to(cwd)): hashlib.sha256(p.read_bytes()).hexdigest()
                     for p in (cwd / 'kova-out').rglob('*') if p.is_file()}
         dump = self.dump.read_text(errors='replace') if self.dump.exists() else ''
-        parts = {'exit': code, 'output': out, 'diagnostics': WORK.sub('/kova-objects', REPORT.sub('', err)), 'sources': tree(root),
+        parts = {'exit': code, 'output': steady(out), 'diagnostics': WORK.sub('/kova-objects', steady(REPORT.sub('', err))), 'sources': tree(root),
                  'products': products, **image(dump)}
         return Result(parts, ''.join(REPORT.findall(err)))
 
@@ -357,9 +385,12 @@ def differences(clean, reused, one='clean', other='reusing'):
         if isinstance(want, dict):
             names = sorted(name for name in want.keys() | got.keys() if want.get(name) != got.get(name))
             found.append(f'{part}: {len(names)} differ: {", ".join(names[:4])}')
+            if part == 'sources':
+                texts = [(of.get(names[0]) or b'').decode(errors='replace').splitlines() if isinstance(of.get(names[0]), bytes) else [] for of in (want, got)]
+                found += ['    ' + line[:200] for line in islice(difflib.unified_diff(*texts, one, other, lineterm='', n=0), 12)]
         elif isinstance(want, str) and isinstance(got, str):
             lines = difflib.unified_diff(want.splitlines(), got.splitlines(), one, other, lineterm='', n=1)
-            found.append(f'{part}:\n' + '\n'.join('    ' + line[:300] for line in islice(lines, 40)))
+            found.append(f'{part}:\n' + '\n'.join('    ' + line[:300] for line in islice(lines, 90)))
         else:
             found.append(f'{part}: {one} {want}, {other} {got}')
     return found
@@ -409,14 +440,12 @@ def has_package(files):
 def index_faults(command, clean, reused, counts, edit, before=None):
     """What a check that rests on an index must say of itself."""
     wrong = []
-    if (edit.by or command) not in ('check', 'build', 'run'):  # it reads no index
-        return wrong
     # A check that finds no index is a first one, and says of the index that it leaves instead.
     # One that ends before its bodies, as at a dependency that isn't there, has nothing to say.
     checks = BODIES.search(clean.report) and has_package(edit.files)
     said = counts['full'] + counts['sliced']
     # A build says it of each of its programs.
-    if checks and (said != 1 if command == 'check' else not said) and (edit.one_body or not FIRST.search(reused.report)):
+    if checks and (command == 'check' or not edit.alone) and (said != 1 if command == 'check' else not said) and (edit.one_body or not FIRST.search(reused.report)):
         wrong.append('it must say once that it checked a slice, or everything and why: ' + (reused.report.strip() or 'nothing'))
     # A slice with a part left out says what the program doesn't, and is right to give up at that.
     if before is not None and not os.environ.get('KOVA_LANE_DROP') and re.search(r'^reuse: full: said (?!refused)', reused.report, re.M):
@@ -427,17 +456,18 @@ def index_faults(command, clean, reused, counts, edit, before=None):
     if command != 'check':
         everything -= FULL.findall(reused.report).count('context')  # it reads no package that its program doesn't import
     # In a small program one file is more than what a slice is tried for.
-    if edit.sliced and everything and not os.environ.get('KOVA_LANE_BOUND') and not os.environ.get('KOVA_LANE_DROP'):
+    a_builds = edit.looks and command == 'test'  # the edit is measured for a build: the image of the tests reaches other code
+    if edit.sliced and not a_builds and everything and not os.environ.get('KOVA_LANE_BOUND') and not os.environ.get('KOVA_LANE_DROP'):
         wrong.append('a slice must tell, yet everything was checked: ' + FULL.search(reused.report)[1])
     # Each round has to have more than the one before. The check is right to end them, but what was wanted never came.
     if again := re.search(r'^reuse: full: (.* again)$', reused.report, re.M):
         wrong.append(f'a slice had what it wants: {again[1]}')
     # What looks that don't tell enough may cost has a bound.
-    read = [int(share) for share in re.findall(r'^reuse: (?:round \d+, |slice: .*; )(\d+)% of the text', reused.report, re.M)]
-    if os.environ.get('KOVA_LANE_BOUND') and sum(read) > (50 if command == 'check' else 100):
+    read = most_read(reused.report)
+    if os.environ.get('KOVA_LANE_BOUND') and read > (50 if command == 'check' else 100):
         wrong.append(f'the looks at one edit may read as much as the program has together: they read {read}%')
     looks = 1 + len(re.findall(r'^reuse: round ', reused.report, re.M))
-    if edit.looks and command != 'check' and (looks > edit.looks or not counts['linked']):
+    if edit.looks and command != 'check' and not a_builds and (looks > edit.looks or not counts['linked']):
         wrong.append(f'a slice must have all that is to be made by look {edit.looks} and link the rest: it took {looks}')
     if edit.one_body and everything and not (os.environ.get('KOVA_LANE_BOUND') and re.search('full: (far|other: size)', reused.report)):
         wrong.append('one body changed and nothing is said, yet everything was checked: ' + FULL.search(reused.report)[1])
@@ -538,7 +568,7 @@ class Lanes:
                     # A worktree that had to be checked whole has an index of its own then. The next edit is of the first text.
                     left = [path for path in runner.stored(way) if path not in there]
                     if self.chain or program.chained:  # the next is from this one alone, or, where it left none, from what this one was from
-                        if left:
+                        if left and not edit.target:  # a check and a build have a file each
                             for path in there - set(left) - {whole_below(path) for path in left}:
                                 path.unlink(missing_ok=True)
                         continue
@@ -580,6 +610,9 @@ class Lanes:
             self.say(f'ok {edit.name}: {command} by the {way}{what}: ' + ('' if clean.parts['exit'] == 0 else 'refused; ')
                      + ', '.join(f'{n} {what}' for what, n in counts.items() if n),
                      *(f'    {line}' for line in reused.report.splitlines() if AGAIN.match(line) or FULL.match(line) or line.startswith('reuse: round')))
+        # Before one has passed, all looks together may read half of the text, give or take what is rounded.
+        if program.limits and SLICE.search(reused.report) and not FULL.search(reused.report) and most_read(reused.report) > 51:
+            counts.update({'past half': 1, 'past half, linked': counts['linked'] != 0, 'past half, marked': any('c::noted' in str(text) for text in edit.files.values())})
         counts.update('why ' + re.sub(r'\d+', 'N', why)[:60] for why in FULL.findall(reused.report))
         return {f'{way} {what}': n for what, n in counts.items()}
 
@@ -627,6 +660,9 @@ class Lanes:
                     f'definitions linked {of["linked"]}, compiled {of["compiled"]}; {of["restarts"]} restarts; '
                     f'questions asked again by {of["asked"]}; everything {of["full"]}'),
                     *(f'  {k} times everything: {what[4:]}' for what, k in of.most_common() if what.startswith('why ')))
+                if of['past half']:
+                    self.say(f'  looks read over half of the text, as they may once one has passed, {of["past half"]} times: {of["past half, linked"]} link kept code, '
+                             f'{of["past half, marked"]} have C behind the type')
                 if way == 'index':
                     if least is not None and not of['sliced']:
                         wrong.append('no edit was checked by a slice')
@@ -1640,17 +1676,19 @@ def cases(kova, only, work, blank=False, **_):
             continue
         env = case_files.environment(case, tmp, cc)
         files, runs = tree(case), case / 'runs.txt'
+        # A server ends by a signal, or, as kvserver, only if its argument is wrong; `run` gives none.
+        waits = name in SERVERS or runs.is_file() and '& kill' in runs.read_text()
+        target = case_files.target(case)
+        alone = target.endswith('.kova')
         if blank:
             # A main can't be missing, and what a file that is only a comment lacks is said nowhere.
             sources = [path for path in files if path.endswith('.kova') and not path.startswith('.')][:4]
             for path in sources:
                 before = files | {path: b'fn main() {}\n' if path.endswith('main.kova') else b'// Nothing.\n'}
-                yield Program(f'{name} {path}', before, [Edit(f'{name}: {path} arrives', files)], quiet=False, targets=dict.fromkeys(COMMANDS, case_files.target(case)),
+                yield Program(f'{name} {path}', before, [Edit(f'{name}: {path} arrives', files, alone=alone)], quiet=False, waits=waits, targets=dict.fromkeys(COMMANDS, target),
                               env={key: value for key, value in env.items() if os.environ.get(key) != value and key != 'XDG_CACHE_HOME'})
             continue
-        # A server ends by a signal, or, as kvserver, only if its argument is wrong; `run` gives none.
-        waits = name in SERVERS or runs.is_file() and '& kill' in runs.read_text()
-        yield Program(name, files, [Edit(name, files)], waits=waits, targets=dict.fromkeys(COMMANDS, case_files.target(case)),
+        yield Program(name, files, [Edit(name, files, alone=alone)], waits=waits, targets=dict.fromkeys(COMMANDS, target),
                       env={key: value for key, value in env.items() if os.environ.get(key) != value and key != 'XDG_CACHE_HOME'})
 
 
@@ -1758,6 +1796,43 @@ def pairs(kova, seed, n, only, verbose=False, **_):
         yield from with_turns(name, base, edits, turns, only)
 
 
+def built_pairs(kova, seed, n, only, jobs=4, **_):
+    """Edits of the programs of `pairs`, each with the uses that still build after it, and what leads to them."""
+    every = [one for one in feature_pairs.programs() if one[0].endswith('uses')]
+
+    def of(at):
+        rng = random.Random(f'{seed} {at}')
+        name, made = rng.choice(every)
+        files, change = made()
+        base = silent_part(kova, files, ('src/use_',), False)
+        if base is None:
+            return []
+        out = []
+        for what, text in rng.sample(change, min(4, len(change))):
+            edited = silent_part(kova, base | text, ('src/use_',), False)
+            if edited is None:
+                continue
+            kept = {path: base[path] for path in base if path in edited}
+            changed, without = {path: edited[path] for path in text}, set()
+            for _ in range(5):
+                led, calls = led_to.calling({path: t for path, t in kept.items() if 'use_' in path}, without)
+                led = {path: t for path, t in led.items() if 'every' in path}
+                led = {path: t.decode() for path, t in formatted(kova, kept | led).items() if path in led}
+                wrong = {key for now in (kept, kept | changed) for line in map(int, re.findall(rf'^{led_to.EVERY}:(\d+):', built(kova, now | led, led_to.PROGRAM), re.M))
+                         for key, first, end in calls if first <= line <= end}
+                if not wrong:
+                    break
+                without |= wrong
+            else:
+                continue
+            out.append(Program(f'built {at}: {name}: {what}', kept, [Edit(f'built {at}: {name}: {what}', kept | changed, what=what)], led=led))
+        return out
+    wanted = range(n) if only is None else [int(only.split()[1].rstrip(':'))]
+    with ThreadPoolExecutor(jobs) as pool:
+        for found in pool.map(of, wanted):
+            yield from (program for program in found if only in (None, program.name))
+
+
 def named(kova, seed, n, only, verbose=False, **_):
     for name, files, change, turns in named_pairs.programs(seed, n):
         if only is not None and only.partition(':')[0] != name:
@@ -1768,12 +1843,83 @@ def named(kova, seed, n, only, verbose=False, **_):
         yield from with_turns(name, base, [(what, base | text) for what, text in change], [(what, base | text) for what, text in turns], only)
 
 
+def code(kova, seed, n, only, **_):
+    for i in range(n):
+        name = f'code {i}'
+        if only is not None and only.partition(':')[0] != name:
+            continue
+        rng = random.Random(f'{seed} {name}')
+        base = code_programs.new_state(rng)
+        targets = ('.', 'cmd/one', 'cmd/two') if base['library'] else ('.',)
+        single = []
+        for k in range(6):
+            what, state = code_programs.change(rng, base)
+            if k > 3:
+                more, state = code_programs.change(rng, state)
+                what += '; ' + more
+            single.append(Edit(f'{name}: {k}', code_programs.files(state), 'app', what, target='.' if base['library'] else None))
+        single = [edit for edit in single if only in (None, name, edit.name)]
+        if single:
+            yield Program(name, code_programs.files(base), single, 'app', must_build=True, run_tests=base['c'])
+        # In turn: one or two at once, an error that the next mends, an edit taken back; and by another command each time.
+        for kind in ('turn', 'command'):
+            states, state, turns = [base], base, []
+            for k in range(14):
+                how = rng.random()
+                if how < 0.12 and not state['wrong']:
+                    what, state = 'an error', code_programs.broken(rng, code_programs.change(rng, state)[1] if rng.random() < 0.5 else state)
+                elif how < 0.3:
+                    what, state = 'an earlier text', rng.choice(states)
+                else:
+                    what, state = code_programs.change(rng, state | {'wrong': None})
+                    if how > 0.75:
+                        more, state = code_programs.change(rng, state)
+                        what += '; ' + more
+                if not state['wrong']:
+                    states.append(state)
+                target = rng.choice(targets) if kind == 'command' else targets[-1]
+                by = rng.choice(COMMANDS) if kind == 'command' else None
+                turns.append(Edit(f'{name}: {kind} {k}', code_programs.files(state), 'app', what, by='build' if by == 'run' and target == '.' and base['library'] else by, target=target))
+            last = [k for k, edit in enumerate(turns) if only in (None, name, edit.name)]
+            if last:
+                yield Program(f'{name}, by {kind}s', code_programs.files(base), turns[:last[-1] + 1], 'app', dict.fromkeys(COMMANDS, targets[-1]), chained=True, run_tests=base['c'])
+
+
+def shared(kova, seed, n, only, **_):
+    """Real limits: a first look may leave out what is there for its code alone, and the next one has it."""
+    for i in range(n):
+        name = f'shared {i}'
+        if only is not None and only.partition(':')[0] != name:
+            continue
+        rng = random.Random(f'{seed} {name}')
+        base = shared_types.new_state(rng)
+        single = []
+        for k in range(4):
+            what, state = shared_types.change(rng, base, True)
+            single.append(Edit(f'{name}: {k}', shared_types.files(state), 'app', what))
+        single = [edit for edit in single if only in (None, name, edit.name)]
+        if single:
+            yield Program(name, shared_types.files(base), single, 'app', must_build=True, limits=True, run_tests=True)
+        # The type, then something small, and so on; at times back to an earlier text.
+        states, state, turns = [base], base, []
+        for k in range(10):
+            if rng.random() < 0.1:
+                what, state = 'an earlier text', rng.choice(states)
+            else:
+                what, state = shared_types.change(rng, state, k % 2 == 0)
+            states.append(state)
+            turns.append(Edit(f'{name}: turn {k}', shared_types.files(state), 'app', what))
+        last = [k for k, edit in enumerate(turns) if only in (None, name, edit.name)]
+        if last:
+            yield Program(f'{name}, by turns', shared_types.files(base), turns[:last[-1] + 1], 'app', chained=True, limits=True, run_tests=True)
+
+
 # Each mode, its usual count, and the share its edits together must reuse. One edit may rightly reuse nothing, and most cases are
 # small or refused.
 MODES = {'written': (written, None, 1 / 2), 'programs': (programs, 4, 1 / 3), 'deep': (deep, 12, None), 'random': (random_edits, 60, 1 / 5),
          'planted': (planted_edits, 60, 0), 'aimed': (aimed_edits, 60, None),  # none builds
          'commits': (commits, 5, 1 / 2), 'cases': (cases, None, 0), 'arriving': (arriving, None, None), 'varied': (varied, 60, None),
-         'pairs': (pairs, 60, None), 'named': (named, 30, None)}
+         'pairs': (pairs, 60, None), 'built': (built_pairs, 60, None), 'named': (named, 30, None), 'code': (code, 20, 1 / 5), 'shared': (shared, 20, None)}
 
 # What holds the proof that the clean checks ask for against something else than edits.
 PROOFS = ('questions', 'itself')
