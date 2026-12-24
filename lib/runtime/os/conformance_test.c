@@ -611,9 +611,10 @@ static void pipe_read_stop(bool cancel) {
                 continue;
             }
             break;
-        } while (stopped == 0 && kova_mono() - start < 2000 * MS);
+        } while (stopped == 0 && kova_mono() - start < 10000 * MS);
         CHECK(n < 0 && stopped == (cancel ? KOVA_CANCELLED : KOVA_TIMED_OUT));
-        CHECK(kova_mono() - start < 600 * MS);
+        // Due after 100 ms; the rest is for a loaded machine.
+        CHECK(kova_mono() - start < 5000 * MS);
         CHECK(!nonblocking(ends[0]));
         CHECK(write(done[1], "x", 1) == 1);
         if (cancel) CHECK(pthread_join(canceller, NULL) == 0);

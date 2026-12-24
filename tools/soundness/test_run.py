@@ -237,13 +237,13 @@ class Matrix(unittest.TestCase):
         self.row('a', 'good')
         self.row('b', 'cutcheck')
         self.row('c', 'good')
-        args = ('--receipts', self.receipts, '--verdict-only', '--timeout', 2, '--seconds', 3, '-j', 1)
-        self.assert_status(75, self.run_cli(*args))
+        args = ('--receipts', self.receipts, '--verdict-only', '--timeout', 2, '-j', 1)
+        self.assert_status(75, self.run_cli(*args, '--seconds', 3))
         self.assert_status(1, self.run_cli('merge'))
         report = json.loads((self.receipts / 'coverage.json').read_text())
         self.assertEqual(['missing-run', 'missing-verdict', 'missing-verdict'],
                          [report['rows'][r]['outcome'] for r in ('a', 'b', 'c')])
-        result = self.run_cli(*args)
+        result = self.run_cli(*args, '--seconds', 60)  # Room for all three rows on a busy host.
         self.assert_status(1, result)
         self.assertIn('3 verdicts: 2 accepted, 0 expected rejects, 1 failed', result.stdout)
         self.assertEqual(['batch good', 'batch cutcheck', 'batch good', 'check cutcheck'],

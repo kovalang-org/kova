@@ -111,7 +111,8 @@ class Job:
         self.service = DOMAIN + '/' + label
 
     def ctl(self, *args):
-        return subprocess.run(['/bin/launchctl', *args], capture_output=True, text=True, timeout=5)
+        # A hosted Mac under load has taken more than 5 s to answer.
+        return subprocess.run(['/bin/launchctl', *args], capture_output=True, text=True, timeout=30)
 
     def start(self):
         plist = self.root / 'job.plist'
