@@ -218,18 +218,21 @@ test "another native test" {
     testing::expect(unrelated(4) == 6)
 }
 
-struct Pair implements std::Equality {
+struct Row implements std::Equality {
     a: u32,
     b: u32,
+    c: u32,
+    d: u32,
+    e: u32,
 }
 
-fn make_pair(b: u32) Pair {
-    return Pair{ a: 1, b: b }
+fn make_row(e: u32) Row {
+    return Row{ a: 1, b: 1, c: 1, d: 1, e: e }
 }
 
 test "generated equality" {
-    testing::expect(make_pair(2) == make_pair(2))
-    testing::expect(make_pair(2) != make_pair(3))
+    testing::expect(make_row(2) == make_row(2))
+    testing::expect(make_row(2) != make_row(3))
 }
 ''')
     format_package(mixed)
@@ -239,8 +242,10 @@ test "generated equality" {
         # its helper for the operand type and the report it writes on a
         # failure, with that report's formatting. Its strings are dropped
         # inline: no cleanup runner, push helper or step. The equality test
-        # adds two display helpers; the `==` of two integers is compared in place.
-        for name, fragments in (('selected', 11), ('generated equality', 13)):
+        # adds two display helpers and one comparison for both operators:
+        # Row has five fields, since a record of at most four integers and
+        # bools is compared in place, with no function to count.
+        for name, fragments in (('selected', 11), ('generated equality', 14)):
             out = pair(mixed, 1, 1, mode, (f'--internal-test={name}',), no_cc=True, selected=fragments)
             assert b'written route' not in out, out
 
