@@ -6,17 +6,16 @@ kova=$1
 here=$(dirname "$(realpath "$0")")
 cd "$3"
 cp "$here/main.kova" app.kova
-"$kova" build --out-dir=. --release --internal-symbols app.kova
-[[ $(./app) == "3635 29073 11698 123 37554 130666" ]]
-objdump -d --no-show-raw-insn app > app.asm
-# A frame slot written by a store narrower than a word and read back by a word load that covers
-# it, on a path with no join between them: the load can't take its bytes from the store and
-# waits for it to reach the cache.
-python3 - app.asm <<'PY'
+# In development and in release: a frame slot written by a store narrower than a word and read
+# back by a word load that covers it, on a path with no join between them: the load can't take
+# its bytes from the store and waits for it to reach the cache. Development puts such a word
+# together from registers, which it does within a block: there a branch ends the path.
+cat > check.py <<'PY'
 import re, sys
 store = re.compile(r'\t(?:rex )?mov([bwl]?)\s+(\S+),(-0x[0-9a-f]+)\(%rbp\)$')
 load = re.compile(r'\t(?:rex )?mov\s+(-0x[0-9a-f]+)\(%rbp\),%r(?:[a-ds]x|[sd]i|[0-9]+)$')
 narrow = {'b': 1, 'w': 2, 'l': 4}
+ends = r'\t(jmp|call|ret)\b' if sys.argv[2] == 'release' else r'\t(j[a-z]+|call|ret)\b'
 lines = open(sys.argv[1]).read().splitlines()
 targets = {m.group(1) for m in map(re.compile(r'\tj[a-z]+\s+([0-9a-f]+) <').search, lines) if m}
 fn, written, found = None, {}, []
@@ -29,7 +28,7 @@ for line in lines:
         continue
     if not fn or not fn.startswith('app::'):
         continue
-    if re.search(r'\t(jmp|call|ret)\b', line):
+    if re.search(ends, line):
         written = {}
         continue
     s = store.search(line)
@@ -51,3 +50,11 @@ for f in found:
     print(f'a word load of narrower stores: {f}', file=sys.stderr)
 sys.exit(1 if found else 0)
 PY
+for mode in development release; do
+    flag=
+    [[ $mode == development ]] || flag=--release
+    "$kova" build --out-dir=. $flag --internal-symbols app.kova
+    [[ $(./app) == "3635 29073 11698 123 37554 130666" ]]
+    objdump -d --no-show-raw-insn app > app.asm
+    python3 check.py app.asm $mode
+done

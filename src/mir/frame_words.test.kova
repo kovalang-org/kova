@@ -1,0 +1,118 @@
+import std::testing
+import kova_compiler::core
+
+fn lane_of_home(offset: i32, width: u8) FrameAddress {
+    return FrameAddress{ slot: SlotId{ index: 3 }, offset: offset, width: width }
+}
+
+test "a word is known in parts only while each byte is, and a part was stored" {
+    let whole: FrameAddress = lane_of_home(8, 8)
+    let low: FrameAddress = lane_of_home(8, 4)
+    let high: FrameAddress = lane_of_home(12, 4)
+    let v = ValueId{ index: 1 }
+    let w = ValueId{ index: 2 }
+    // Two loads: loading the word waits for nothing.
+    var frame = FrameValues.new()
+    frame->remember(low, v)
+    frame->remember(high, w)
+    testing::expect(frame.word_parts(whole) == null)
+    frame->store(high, w)
+    let halves: ?WordParts = frame.word_parts(whole)
+    testing::expect(halves != null && halves.count == 2 && halves.base == null)
+    // A byte stored over one of them: the rest of that lane is unknown.
+    frame->store(lane_of_home(13, 1), v)
+    testing::expect(frame.word_parts(whole) == null)
+
+    // Over a known whole, the other bytes stay.
+    frame->store(whole, v)
+    frame->store(lane_of_home(10, 1), w)
+    frame->store(lane_of_home(12, 2), w)
+    testing::expect(frame.lookup(whole) == null)
+    testing::expect(frame.lookup_wider(lane_of_home(8, 2)) == v)
+    testing::expect(frame.lookup_wider(low) == null)
+    let patched: ?WordParts = frame.word_parts(whole)
+    testing::expect(patched != null && patched.count == 2 && patched.base == v)
+    testing::expect(patched != null && patched.fresh == 0b1100_1011)
+    // A store that leaves the word spoils it; the next word is another.
+    frame->store(lane_of_home(4, 8), w)
+    testing::expect(frame.word_parts(whole) == null)
+    testing::expect(frame.word_parts(lane_of_home(16, 8)) == null)
+}
+
+test "a word loaded again between stores is known by its last load" {
+    let whole: FrameAddress = lane_of_home(8, 8)
+    let v = ValueId{ index: 1 }
+    let w = ValueId{ index: 2 }
+    // The entries are a ring: wherever it starts, the older one comes first or last.
+    for before in 0..<16 {
+        var frame = FrameValues.new()
+        for k in 0..<before {
+            frame->remember(lane_of_home(64 + i32(k) * 8, 8), v)
+        }
+        frame->remember(whole, v)
+        frame->store(lane_of_home(8, 4), v)
+        frame->store(lane_of_home(9, 1), v)
+        testing::expect(frame.word_parts(whole) == null)
+        frame->remember(whole, w)
+        frame->store(lane_of_home(9, 1), v)
+        let parts: ?WordParts = frame.word_parts(whole)
+        testing::expect(parts != null && parts.base == w && parts.fresh == 0b1111_1101)
+    }
+}
+
+test "the bytes of a lane as bits of a word" {
+    testing::expect(byte_mask(0b1100_1011) == 0xffff_0000_ff00_ffff)
+    testing::expect(lane_of_home(12, 2).bytes_from(8) == 0b0011_0000)
+}
+
+// The rows that make the word at the start of a home whose fields `g` stored.
+fn joined(g: mut core::Graph, home: ValueId, isa: Isa) List<Op> {
+    g.compact_copies = true
+    let whole: ValueId = g->read_at(core::WORD, home, 0)
+    g->end(core::Term.Ret{ value: whole })
+    var s = Selector.new()
+    var m = Func.new()
+    var x = core::Prototypes.new()
+    x.lanes->append(g.lane_rows()[0..<2])
+    x.rows->push(core::Shape{ params: core::Run<Lane>{ start: 0, count: 2 }, .. })
+    s->select(g, core::Payloads.new(), x, 0, [], isa, Options{ .. }, mut m)
+    var ops = List<Op>.new()
+    for row in m.insts {
+        ops->push(row.op)
+    }
+    return ops
+}
+
+test "a word load of fields just stored is an or of their registers" {
+    for isa in [Isa.X8664, Isa.Arm64] {
+        let byte = Lane.Int{ bits: 8, signed: false }
+        let half = Lane.Int{ bits: 32, signed: false }
+        var g = core::Graph.new()
+        g->start([byte, half])
+        let slot: SlotId = g->add_slot(core::SlotRow{ size: 8, alignment: 8, stored: 0, .. })
+        let home: ValueId = g->emit(Lane.Ptr, core::Op.SlotAddr{ slot: slot })
+        g->write_at(home, 0, g->emit(core::WORD, core::Op.Iconst{ bits: 0 }))
+        g->write_at(home, 0, ValueId{ index: 0 })
+        g->write_at(home, 1, g->emit(byte, core::Op.Iconst{ bits: 1 }))
+        g->write_at(home, 4, ValueId{ index: 1 })
+        var loads: usize = 0
+        var turns: usize = 0
+        var ors: usize = 0
+        for op in joined(mut g, home, isa) {
+            match op {
+                Op.Load => loads += 1
+                Op.ShiftImm => {
+                    testing::expect(op.count == 32)
+                    turns += 1
+                }
+                Op.Alu => ors += 1
+                Op.AluImm => {
+                    testing::expect(op.kind == Alu.BitOr && op.value == 0x100)
+                    ors += 1
+                }
+                _ => {}
+            }
+        }
+        testing::expect(loads == 0 && turns == 1 && ors == 2)
+    }
+}

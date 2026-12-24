@@ -1,0 +1,214 @@
+//! A word of the frame that narrower stores of the same block wrote: a load of
+//! it can't take its bytes from several stores still in flight, and waits for
+//! them all to reach the cache. In development, whose copies read whole words,
+//! such a word is put together from the registers that still hold its parts.
+
+import kova_compiler::core
+
+// The bytes from `start` on, one bit each, that the lane covers.
+fn (a: FrameAddress).bytes_from(start: i32) u8 {
+    return u8.wrap(((u32(1) << u32(a.width)) - 1) << u32(a.offset - start))
+}
+
+// Whether the lane is a part of a wider one of up to 8 bytes.
+fn (a: FrameAddress).part_of(wide: FrameAddress) bool {
+    return (
+        a.slot == wide.slot
+        && a.width < wide.width
+        && wide.width <= 8
+        && a.offset >= wide.offset
+        && i64(a.offset) + i64(a.width) <= i64(wide.offset) + i64(wide.width)
+    )
+}
+
+// The lanes that hold a word's bytes.
+struct WordParts {
+    // The word as it was before the narrower stores, if any byte of it still
+    // counts, and those bytes.
+    base: ?ValueId = null,
+    fresh: u8 = 0,
+    count: usize = 0,
+    lanes: [8]FrameEntry,
+}
+
+// The parts of the word at `address`, or null if a byte is unknown or no part
+// was stored narrow.
+fn (f: FrameValues).word_parts(address: FrameAddress) ?WordParts {
+    let all: u8 = address.bytes_from(address.offset)
+    var whole: ?usize = null
+    var fresh: u8 = 0
+    var near: u16 = 0
+    var held: u8 = 0
+    var stored = false
+    var bits: u16 = f.candidates(address.slot)
+    for bits != 0 {
+        let i = usize(low_bit(u64(bits)))
+        bits &= bits - 1
+        let e: FrameEntry = f.recent[i]
+        if e.address == address {
+            // A word read again after some of the stores has a second entry,
+            // which knows each byte the first still knows.
+            if (all & ~e.stale & ~fresh) != 0 {
+                whole = i
+                fresh = all & ~e.stale
+                held |= fresh
+            }
+        } else if e.stale == 0 && e.address.part_of(address) {
+            near |= 1 << u16(i)
+            held |= e.address.bytes_from(address.offset)
+            stored = stored || e.stored
+        }
+    }
+    if !stored || held != all {
+        return null
+    }
+    var parts = WordParts{
+        lanes: [8]FrameEntry.filled(FrameEntry{ address: address, value: ValueId{ index: 0 }, .. }),
+        ..
+    }
+    if whole != null {
+        parts.base = f.recent[whole].value
+        parts.fresh = fresh
+    }
+    held = fresh
+    for near != 0 && held != all {
+        let i = usize(low_bit(u64(near)))
+        near &= near - 1
+        let e: FrameEntry = f.recent[i]
+        let bytes: u8 = e.address.bytes_from(address.offset)
+        if (bytes & ~held) != 0 {
+            parts.lanes[parts.count] = e
+            parts.count += 1
+            held |= bytes
+        }
+    }
+    return parts
+}
+
+// Eight bits of ones for each bit of `bytes`.
+fn byte_mask(bytes: u8) u64 {
+    var mask: u64 = 0
+    for k in 0..<8 {
+        if ((bytes >> u8(k)) & 1) != 0 {
+            mask |= 0xff << u64(k * 8)
+        }
+    }
+    return mask
+}
+
+// Define `result`, a load of the word at `address`, from the registers that
+// hold its parts; false if it has to be loaded.
+fn (s: Selector).join_word(
+    m: mut Func,
+    g: core::Graph,
+    ty: Lane,
+    address: FrameAddress,
+    result: ValueId,
+    frame: FrameValues,
+) bool {
+    // Copies read unsigned lanes.
+    match ty {
+        Lane.Int => {
+            if ty.signed || ty.bits == 8 {
+                return false
+            }
+        }
+        Lane.Ptr => {}
+        _ => return false
+    }
+    let found: ?WordParts = frame.word_parts(address)
+    if found == null {
+        return false
+    }
+    let parts: WordParts = found
+    for e in parts.lanes[..<parts.count] {
+        if lane_float(m.types[usize(e.value.index)]) {
+            return false
+        }
+    }
+    let whole = Lane.Int{ bits: address.width * 8, signed: false }
+    var known: u64 = 0
+    var terms: [9]ValueId = [9]ValueId.filled(result)
+    var n: usize = 0
+    let base: ?ValueId = parts.base
+    if base != null {
+        let mask: u64 = byte_mask(parts.fresh)
+        let bits: ?u64 = s.iconst(g, base)
+        if bits != null {
+            known = bits & mask
+        } else if lane_float(m.types[usize(base.index)]) {
+            return false
+        } else {
+            terms[0] = Selector.temp(mut m, whole)
+            s.word_alu(mut m, whole, Alu.BitAnd, base, mask, terms[0])
+            n = 1
+        }
+    }
+    for e in parts.lanes[..<parts.count] {
+        let shift = u8((e.address.offset - address.offset) * 8)
+        let bits: ?u64 = s.iconst(g, e.value)
+        if bits != null {
+            known |= (bits & (u64.MAX >> (64 - u64(e.address.width) * 8))) << u64(shift)
+            continue
+        }
+        var part: ValueId = e.value
+        let lane: Lane = m.types[usize(part.index)]
+        match lane {
+            Lane.Int => {
+                if lane.signed {
+                    let bits_lane = Lane.Int{ bits: lane.bits, signed: false }
+                    let wide: ValueId = Selector.temp(mut m, bits_lane)
+                    s.add1(mut m, Op.Canonical{ lane: bits_lane }, in_reg(part), in_reg(wide), 0)
+                    part = wide
+                }
+            }
+            _ => {}
+        }
+        if shift != 0 {
+            let turned: ValueId = Selector.temp(mut m, whole)
+            let op = Op.ShiftImm{ kind: Shift.Left, count: shift }
+            s.add1(mut m, op, in_reg(part), in_reg(turned), 0)
+            part = turned
+        }
+        terms[n] = part
+        n += 1
+    }
+    if n == 0 {
+        s.add0(mut m, Op.Imm{ bits: known }, in_reg(result))
+        return true
+    }
+    var word: ValueId = terms[0]
+    for k in 1..<n {
+        var to: ValueId = result
+        if k + 1 < n || known != 0 {
+            to = Selector.temp(mut m, whole)
+        }
+        s.add2(mut m, Op.Alu{ kind: Alu.BitOr }, in_reg(word), in_reg(terms[k]), in_reg(to), 0)
+        word = to
+    }
+    if known != 0 {
+        s.word_alu(mut m, whole, Alu.BitOr, word, known, result)
+    } else if n == 1 {
+        s.add1(mut m, Op.Canonical{ lane: whole }, in_reg(word), in_reg(result), 0)
+    }
+    return true
+}
+
+// `from` and a constant.
+fn (s: Selector).word_alu(
+    m: mut Func,
+    lane: Lane,
+    kind: Alu,
+    from: ValueId,
+    bits: u64,
+    to: ValueId,
+) {
+    let value = i64.wrap(bits)
+    if s.rules.logical.fits(value) {
+        s.add1(mut m, Op.AluImm{ kind: kind, value: value }, in_reg(from), in_reg(to), 0)
+        return
+    }
+    let wide: ValueId = Selector.temp(mut m, lane)
+    s.add0(mut m, Op.Imm{ bits: bits }, in_reg(wide))
+    s.add2(mut m, Op.Alu{ kind: kind }, in_reg(from), in_reg(wide), in_reg(to), 0)
+}
