@@ -1320,6 +1320,22 @@ def habit_names():
             quiet=False)
 
 
+def given_names():
+    """A message that gives a local a name: another where a function of the module or an import has it. None of them is named by the body."""
+    holder = 'pub struct Holder {\n    pub NAME: fn(u32) u32,\n}\n\npub fn (h: Holder).calls() u32 {\n    return h.NAME(1)\n}\n'
+    body, says = [(DECL, 'return 1', 'return 2')], ('field-call',)
+    files = {'kova.toml': MANIFEST, DECL: 'pub fn other() u32 {\n    return 1\n}\n'}
+    takes, two = 'pub fn y() u32 {\n    return 1\n}\n', 'pub fn y() u32 {\n    return 1\n}\n\npub fn y2() u32 {\n    return 1\n}\n'
+    y = files | {USE: holder.replace('NAME', 'y')}
+    for name, taken in ('a function', takes), ('two functions', two):
+        yield Trap(f'{name} with the name that a message gives a local', y | {'src/taken.kova': taken}, [
+            Try('a body elsewhere', body, says, sliced=True), Try('it goes', [('src/taken.kova', None, 'pub fn low() u32 {\n    return 1\n}\n')], says)], quiet=False)
+    yield Trap('a name that a message gives a local', y, [Try('a function gets it', [(DECL, None, files[DECL] + '\n' + takes)], says)], quiet=False)
+    uses = '\n#c(never_blocks)\npub fn uses_c() i32 {\n    return i32(c::one())\n}\n'
+    yield Trap('`c` as the name that a message gives a local', files | {'c.h': 'static inline int one(void) { return 1; }\n', USE: 'import c\n\n' + holder.replace('NAME', 'c') + uses}, [
+        Try('a body elsewhere', body, says, sliced=True)], quiet=False)
+
+
 def versions():
     """The version in the manifest, which a program has in a source made of it: no check takes it for the old one."""
     other = 'pub fn other() u32 {\n    return 1\n}\n'
@@ -1378,5 +1394,5 @@ def read_by_the_compiler():
 
 def traps():
     for made in (closed, exports, nature, sets, reached, written, moved, passes, behind_errors, conditional_imports, half_finished, glued, guards, asked_for, named_at_home, declarations, asked, sizes, headers, carried, rules, own_heads, used_in_bodies, one_last_name, halves, together, values_in_heads,
-                 made_in_heads, without_value, constraints, hidden, places, open_defaults, called_by_language, named_by_tables, part_of_others, twice, seldom, derived, callers, on_the_wire, read_by_the_compiler, habit_names, versions):
+                 made_in_heads, without_value, constraints, hidden, places, open_defaults, called_by_language, named_by_tables, part_of_others, twice, seldom, derived, callers, on_the_wire, read_by_the_compiler, habit_names, given_names, versions):
         yield from made()
