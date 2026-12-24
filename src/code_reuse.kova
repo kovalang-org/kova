@@ -216,26 +216,33 @@ fn (c: CodeReuse).write_code(
     out: mut reuse::Filler,
     io: std::Io,
 ) !image::WireError {
-    var draft = code_store::Draft.new(index::PARTS, false, kind)
+    var type_rows = Map<String, u32>.new()
+    for e in m.type_origins.entries() {
+        type_rows->put(e.key.clone(), c.number(e.value))
+    }
+    var draft = code_store::Draft.new(index::PARTS, false, kind, own type_rows)
     // Operators whose bodies are part of others.
-    var mentioned = Map<u32, code_store::Made>.new()
+    var mentioned = Map<u32, Mentioned>.new()
     var next: usize = 0
     var parts = List<u32>.new()
+    var types = List<u32>.new()
     for i, by in w.makers {
         parts->clear()
+        types->clear()
         for next < w.inlined.len() && usize(w.inlined[next][0]) == i {
             let slot: u32 = w.inlined[next][1]
             let f: checked::Function = planned_function(w.plan, m, slot)
             if f.identity != null && f.source != null {
                 let name: u32 = draft->name("kova", m.text(f.identity))
                 parts->push(name)
-                mentioned->put(name, made_of(m, f, slot))
+                mentioned->put(name, Mentioned{ made: made_of(m, f, slot), types: List<u32>.new() })
             }
             next += 1
         }
         let made: code_store::Made
         match by {
-            MadeBy.Pack => continue
+            // It may lead to code of the program.
+            MadeBy.Pack => made = code_store::Made{ source: code_store::Source.Pack, .. }
             MadeBy.Constant, MadeBy.Generated => made = code_store::Made{ .. }
             MadeBy.Image => made = code_store::Made{ source: code_store::Source.Anew, .. }
             MadeBy.Function => made = made_of(m, planned_function(w.plan, m, by.slot), by.slot)
@@ -245,6 +252,7 @@ fn (c: CodeReuse).write_code(
                 }
                 let s: code_store::Store = c.stored.code.store
                 made = c.stored.code.made_today(by.at)
+                types = c.numbered_all(c.stored.code.types_today(by.at))
                 for name in s.links_of(by.at) {
                     let id: u32 = draft->name(s.scope(name), s.spelling(name))
                     parts->push(id)
@@ -253,7 +261,13 @@ fn (c: CodeReuse).write_code(
                         code_store::Target.Defined => {
                             let at: u32 = to.at
                             if !s.has_code(at) {
-                                mentioned->put(id, c.stored.code.made_today(at))
+                                mentioned->put(
+                                    id,
+                                    Mentioned{
+                                        made: c.stored.code.made_today(at),
+                                        types: c.numbered_all(c.stored.code.types_today(at)),
+                                    },
+                                )
                             }
                         }
                         _ => {}
@@ -261,21 +275,40 @@ fn (c: CodeReuse).write_code(
                 }
             }
         }
-        try draft->add(code, u32(i), c.numbered(made), parts, mut out, io)
+        try draft->add(code, u32(i), c.numbered(made), types, parts, mut out, io)
     }
     for e in mentioned.entries() {
         if !draft.has(e.key) {
-            draft->mention(e.key, c.numbered(e.value))
+            draft->mention(e.key, c.numbered(e.value.made), e.value.types)
         }
     }
     (own draft).finish(mut out, io)
 }
 
-// The same with its row in the index that is written.
+// An operator that is part of others.
+struct Mentioned {
+    made: code_store::Made,
+    types: List<u32>,
+}
+
+// The number in the index that is written of today's row.
+fn (c: CodeReuse).number(row: u32) u32 {
+    if row == index::NONE || c.numbers.len() == 0 {
+        return row
+    }
+    return c.numbers[usize(row)]
+}
+
 fn (c: CodeReuse).numbered(made: code_store::Made) code_store::Made {
     var now: code_store::Made = made
-    if made.row != index::NONE && c.numbers.len() != 0 {
-        now.row = c.numbers[usize(made.row)]
-    }
+    now.row = c.number(made.row)
     return now
+}
+
+fn (c: CodeReuse).numbered_all(rows: []u32) List<u32> {
+    var out = List<u32>.new()
+    for row in rows {
+        out->push(c.number(row))
+    }
+    return out
 }

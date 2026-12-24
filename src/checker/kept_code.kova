@@ -2,7 +2,6 @@
 //! image links of it, and which functions have to be made for that. A function that has code and no body
 //! here is called as one of the installed pack.
 
-import kova_compiler::cells
 import kova_compiler::checked
 import kova_compiler::code_store
 import kova_compiler::image
@@ -19,8 +18,6 @@ pub struct KeptCode {
     // By the index's rows, today's, or `index::NONE`.
     today: List<u32>,
     stale: slice::StaleCode,
-    // The types of this program of which no earlier instance is good.
-    other: Set<u32> = Set<u32>.new(),
     // By signature of the package.
     kept: List<Kept> = List<Kept>.new(),
     // By today's rows, the signatures of those that have one.
@@ -54,7 +51,7 @@ pub fn KeptCode.of(
     for old in 0..<u32(stale.bodies.len()) {
         today->push(p.row_today(old) ?? index::NONE)
     }
-    let good: List<bool> = store.good(stale.bodies)
+    let good: List<bool> = store.good(stale.bodies, stale.types)
     let walk: code_store::Walk = code_store::Walk.new(store)
     return KeptCode{
         store: own store,
@@ -80,8 +77,10 @@ pub fn (k: KeptCode).to_make(p: slice::Program, starts: []u32) List<u32> {
         }
     }
     var out = List<u32>.new()
+    var seen = Set<u32>.new()
     for old in walk.wanted {
-        if k.today[usize(old)] != index::NONE {
+        if k.today[usize(old)] != index::NONE && !seen.contains(old) {
+            seen->add(old)
             out->push(k.today[usize(old)])
         }
     }
@@ -97,44 +96,20 @@ pub fn (k: KeptCode).made_today(at: u32) code_store::Made {
     return made
 }
 
-// Learns which types aren't what they were.
-fn (k: mut KeptCode)->know_types(
-    declaring: cells::Declarations,
-    known: slice::Known,
-    types: tables::TypeStore,
-) {
-    for i in types.program_types(declaring) {
-        let r: tables::TypeRow = types.row(i)
-        match r.src {
-            tables::SourceRef.File => {
-                let row: ?u32 = known.row_at(usize(r.src.index), r.name_start.at())
-                let old: ?u32
-                if row != null {
-                    old = known.program.row_before(row)
-                } else {
-                    old = null
-                }
-                if old == null || k.stale.types[usize(old)] {
-                    k.other->add(i)
-                }
-            }
-            _ => {}
-        }
+// And its types.
+pub fn (k: KeptCode).types_today(at: u32) List<u32> {
+    var out = List<u32>.new()
+    for old in k.store.types_of(at) {
+        out->push(k.today[usize(old)])
     }
+    return out
 }
 
-// Whether an instance with these arguments is what it was, as far as they tell.
-fn (k: KeptCode).same_types(types: tables::TypeStore, args: []checked::Type) bool {
-    var named = List<u32>.new()
-    for t in args {
-        types.declarations_in(t, mut named)
+// Learns of types that prove to differ only where all is declared.
+fn (k: mut KeptCode)->spoil_types(rows: []u32, p: slice::Program) {
+    if p.spoil_types(mut k.stale, rows) {
+        k.good = k.store.good(k.stale.bodies, k.stale.types)
     }
-    for of in named {
-        if k.other.contains(of >> 1) {
-            return false
-        }
-    }
-    return true
 }
 
 // Learns which of the image's functions have a body.
@@ -209,7 +184,13 @@ pub fn (k: KeptCode).needs(
     slots: ?std_assets::HeaderSlots,
 ) std_assets::PackFlags {
     var bits: u32 = 0
-    for name in k.walk.outside {
+    var names: List<u32> = k.walk.outside.clone()
+    for at, is in k.walk.reached {
+        if is && k.store.made(u32(at)).source == code_store::Source.Pack {
+            names->push(k.store.name_of(u32(at)))
+        }
+    }
+    for name in names {
         let scope: []u8 = k.store.scope(name)
         let spelling: []u8 = k.store.spelling(name)
         bits |= std_assets::name_needs(scope, spelling, slots).bits()
@@ -252,16 +233,30 @@ struct KeptShape {
     view: ?u32,
     iterator_: bool,
     place: checked::ResultPlace,
+    // How the result travels, and each parameter: an instance's as its template's do.
+    modes: List<u8> = List<u8>.new(),
 }
 
-fn KeptShape.of(c: tables::Callee) KeptShape {
-    return KeptShape{
+fn (s: mut KeptShape)->find_modes(types: tables::TypeStore) {
+    let result: checked::Mode = result_mode(s.view, s.place, s.ret ?? checked::VOID)
+    s.modes = List<u8>.from([checked::tag_of(checked::MODES[0..], result)])
+    for i, p in s.params {
+        let mode: checked::Mode = formal_mode(types, p, s.view == u32(i))
+        s.modes->push(checked::tag_of(checked::MODES[0..], mode))
+    }
+}
+
+fn KeptShape.of(c: tables::Callee, types: tables::TypeStore) KeptShape {
+    var s = KeptShape{
         params: c.types.params.clone(),
         ret: c.types.ret,
         view: c.view,
         iterator_: c.iterator_,
         place: c.place,
+        ..
     }
+    s->find_modes(types)
+    return s
 }
 
 // Gives an instance the code that an earlier build made of it, so that nobody copies its template's body.
@@ -302,7 +297,7 @@ fn (w: mut WitnessReplay)->link_kept_instance(
     let args = List<checked::Type>.from(w.arguments(f.type_args))
     let key: ?String = w.instance_argument_key(mut types, args)
     let definition: ?u32
-    if parent != null && key != null && w.code.same_types(types, args) {
+    if parent != null && key != null {
         let identity = "I${parent.len()}:${parent}${key}"
         definition = w.code.store.of_name("kova", identity)
     } else {
@@ -319,12 +314,15 @@ fn (w: mut WitnessReplay)->link_kept_instance(
     }
     let sig: tables::PublishedSignature = sigs[f.signature]
     var shape = KeptShape{
-        params: List<tables::ParamType>.new(),
+        params: sig.params.clone(),
         ret: sig.ret,
         view: sig.view,
         iterator_: sig.iterator_,
         place: checked::RESULT_PLACES[usize(sig.place)],
+        ..
     }
+    shape->find_modes(types)
+    shape.params->clear()
     for p in sig.params {
         var param: tables::ParamType = p.clone()
         param.type = types->subst(p.type, sig.type_params, args)
@@ -337,7 +335,7 @@ fn (w: mut WitnessReplay)->link_kept_instance(
         w->hold_type(concrete)
     }
     w.instances[at].result = shape.ret
-    w.instances[at].body = kept_boundary(mut out, types, shape, template)
+    w.instances[at].body = kept_boundary(mut out, shape, template)
     w.instances[at].stored = true
     w.instances[at].pack_flags = std_assets::PackFlags{ .. }
     w.published->push(at)
@@ -349,16 +347,9 @@ fn (w: mut WitnessReplay)->link_kept_instance(
 }
 
 // The body of a function that has code: how it is called, and nothing else.
-fn kept_boundary(
-    out: mut checked::Bodies,
-    types: tables::TypeStore,
-    shape: KeptShape,
-    slot: u32,
-) checked::BodyId {
+fn kept_boundary(out: mut checked::Bodies, shape: KeptShape, slot: u32) checked::BodyId {
     let unnamed: checked::Text = out->intern("")
     var locals = List<checked::Local>.new()
-    let result: checked::Mode = result_mode(shape.view, shape.place, shape.ret ?? checked::VOID)
-    var modes = List<u8>.from([checked::tag_of(checked::MODES[0..], result)])
     for i, p in shape.params {
         let is_origin: bool = shape.view == u32(i)
         let read_origin: bool = is_origin && !p.writable
@@ -372,7 +363,6 @@ fn kept_boundary(
                 ..
             },
         )
-        modes->push(checked::tag_of(checked::MODES[0..], formal_mode(types, p, is_origin)))
     }
     let stub = checked::Body{
         locals: out->add_locals(locals),
@@ -388,5 +378,5 @@ fn kept_boundary(
         body: checked::BodyId{ index: 0 },
         ..
     }
-    return packed_boundary(mut out, stub, row, modes, shape.view, slot)
+    return packed_boundary(mut out, stub, row, shape.modes, shape.view, slot)
 }
