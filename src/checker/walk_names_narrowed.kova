@@ -28,11 +28,18 @@ fn (s: mut Walk)->narrowed_error(
     }
     // A name declared as `T!E` reads as `T` only where a test has shown it.
     let local: WalkLocal = s.locals[slot - 1]
-    if !local.type.is_union() || local.type.union_value() != t || local.state.present == 0 {
+    if !local.type.is_union() || local.state.present == 0 {
         return s->stop(20)
     }
     let root: ?ast::ExprRef = s.lookup_root(a)
-    if root == null || path == 0 || (path & 1) != 0 || s.view || !t.is_number() {
+    if (
+        root == null
+        || path == 0
+        || (path & 1) != 0
+        || s.view
+        || !t.is_number()
+        || s.edges.len() != 0
+    ) {
         return s->never_error(b, src, a, object, x, t)
     }
     let i = usize(s.drops.scopes[0].statement - s.root_stmts.start)
@@ -119,7 +126,9 @@ fn (s: mut Walk)->narrowed_error(
     }
 }
 
-// Where the test that narrowed the name isn't the statement just above.
+// Where the test that narrowed the name isn't the statement just above. A later
+// pass of a loop may lose what it proved, so there the report waits, as in
+// `never_null`, and the walk goes on with the error as it is declared.
 fn (s: mut Walk)->never_error(
     b: BodyInput,
     src: diag::Source,
@@ -129,13 +138,21 @@ fn (s: mut Walk)->never_error(
     t: checked::Type,
 ) checked::Type {
     let ty: String = b.table_type_name(t, src)
-    s.reports->add(
-        src,
-        a.expr(object).start,
-        "never-error",
-        "`${x}` holds no error here, so `${x}.error` is always null",
-        "use `${x}` as the `${ty}` it is, and keep only the code that runs when the error is null",
-    )
+    let at: u32 = a.expr(object).start
+    let message = "`${x}` holds no error here, so `${x}.error` is always null"
+    let fix = "use `${x}` as the `${ty}` it is, and keep only the code that runs when the error is null"
+    if s.edges.len() != 0 {
+        let slot: usize = s.slot(x)
+        s.locals[slot - 1].read = true
+        if !s.waits_for_loop() {
+            s.loop_reports->add(src, at, "never-error", own message, own fix)
+        }
+        let field: u32 = s.names->identify("error").index
+        s.path = s->project(u32(slot) * 2, field)
+        let error_type: checked::Type = s.locals[slot - 1].type.union_error().optional()
+        return s->missing_value(s.narrow(s.path, error_type))
+    }
+    s.reports->add(src, at, "never-error", own message, own fix)
     s->told(b, src, a, object)
     return s->stop(20)
 }

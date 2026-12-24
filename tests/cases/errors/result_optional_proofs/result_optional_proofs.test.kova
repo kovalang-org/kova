@@ -1,0 +1,412 @@
+import std
+import std::testing
+
+enum Fail implements std::Error, std::Equality {
+    Bad,
+}
+
+struct Page {
+    lines: [24]u64,
+    title: String,
+}
+
+fn number(n: u32) ?u32!Fail {
+    if n == 0 {
+        return Fail.Bad
+    }
+    if n == 1 {
+        return null
+    }
+    return n
+}
+
+fn nested(n: u32) ??u32!Fail {
+    if n == 0 {
+        return Fail.Bad
+    }
+    if n == 1 {
+        return null
+    }
+    let inner: ?u32
+    if n == 2 {
+        inner = null
+    } else {
+        inner = n
+    }
+    return inner
+}
+
+fn text(n: u32) ?String!Fail {
+    if n == 0 {
+        return Fail.Bad
+    }
+    if n == 1 {
+        return null
+    }
+    return "a text long enough to be allocated, ${n}".clone()
+}
+
+fn list(n: u32) ?List<u32>!Fail {
+    if n == 0 {
+        return Fail.Bad
+    }
+    if n == 1 {
+        return null
+    }
+    return List<u32>.from([n, n + 1])
+}
+
+fn page(n: u32) ?Page!Fail {
+    if n == 0 {
+        return Fail.Bad
+    }
+    if n == 1 {
+        return null
+    }
+    return Page{
+        lines: [24]u64.filled(u64(n)),
+        title: "the title of page ${n}, on the heap".clone(),
+    }
+}
+
+fn call(f: fn() u32) u32 {
+    return f()
+}
+
+// The error is ruled out by an `if` whose `else` goes on.
+fn after_else(n: u32) u32 {
+    let r: ?u32!Fail = number(n)
+    if r.error != null {
+        return 100
+    } else {
+        testing::expect(n > 0)
+    }
+    if r == null {
+        return 200
+    }
+    return r
+}
+
+fn after_empty_else(n: u32) u32 {
+    let r: ?List<u32>!Fail = list(n)
+    if r.error != null {
+        return 100
+    } else {}
+    if r == null {
+        return 200
+    } else {}
+    return r[0] + r[1]
+}
+
+test "an error tested by an if with an else" {
+    testing::expect(after_else(0) == 100 && after_else(1) == 200 && after_else(5) == 5)
+    testing::expect(after_empty_else(0) == 100 && after_empty_else(1) == 200)
+    testing::expect(after_empty_else(5) == 11)
+}
+
+// Each branch rules out both.
+fn in_branches(n: u32, first: bool) String {
+    let r: ?String!Fail = text(n)
+    if first {
+        if r.error != null || r == null {
+            return "nothing".clone()
+        }
+    } else if n == 7 {
+        return "seven".clone()
+    } else {
+        match r.error {
+            null => {}
+            Fail.Bad => return "bad".clone()
+        }
+        if r == null {
+            return "null".clone()
+        }
+    }
+    return r
+}
+
+test "both tests in each branch" {
+    testing::expect(in_branches(0, true) == "nothing" && in_branches(1, true) == "nothing")
+    testing::expect(in_branches(0, false) == "bad" && in_branches(1, false) == "null")
+    testing::expect(in_branches(7, false) == "seven")
+    testing::expect(in_branches(3, true) == "a text long enough to be allocated, 3")
+    testing::expect(in_branches(4, false) == "a text long enough to be allocated, 4")
+}
+
+fn levels(n: u32) u32 {
+    let r: ??u32!Fail = nested(n)
+    if r.error != null {
+        return 100
+    } else {}
+    if r == null {
+        return 200
+    } else {}
+    if r == null {
+        return 300
+    } else {}
+    return call(fn() u32 {
+        return r + 1
+    })
+}
+
+test "each level of a nested optional" {
+    testing::expect(levels(0) == 100 && levels(1) == 200 && levels(2) == 300 && levels(3) == 4)
+}
+
+fn in_function(n: u32) u32 {
+    let r: ?u32!Fail = number(n)
+    if r.error != null || r == null {
+        return 0
+    }
+    return call(fn() u32 {
+        return r + 1
+    })
+}
+
+fn page_in_function(n: u32) u32 {
+    let r: ?Page!Fail = page(n)
+    if r.error != null {
+        return 100
+    }
+    let known: u32 = call(fn() u32 {
+        if r == null {
+            return 0
+        }
+        return u32(r.lines[23])
+    })
+    if r == null {
+        return 200 + known
+    }
+    return (
+        known
+        + call(fn() u32 {
+            return call(fn() u32 {
+                return u32(r.title.len())
+            })
+        })
+    )
+}
+
+test "what is proved is known in an anonymous function" {
+    testing::expect(in_function(0) == 0 && in_function(1) == 0 && in_function(4) == 5)
+    testing::expect(page_in_function(0) == 100 && page_in_function(1) == 200)
+    testing::expect(page_in_function(6) == 6 + 32)
+}
+
+// A value assigned on one path, tests on the other.
+fn assigned(n: u32) u32 {
+    var r: ?List<u32>!Fail = list(n)
+    if r.error != null {
+        r = List<u32>.from([40, 2])
+    } else if r == null {
+        r = List<u32>.from([30, 3])
+    }
+    r->push(1)
+    return r[0] + r[1] + r[2]
+}
+
+test "a value that isn't null proves both" {
+    testing::expect(assigned(0) == 43 && assigned(1) == 34 && assigned(5) == 12)
+}
+
+fn cut(p: mut ?String) {
+    if p != null && p.len() > 39 {
+        p.* = null
+    }
+}
+
+// The optional inside can be made null by a call, never an error.
+fn lent(n: u32) usize {
+    var r: ?String!Fail = text(n)
+    if r.error != null {
+        return 100
+    }
+    cut(mut r)
+    if r == null {
+        return 200
+    }
+    return r.len()
+}
+
+// Lent as the optional it is, though a value is known to be there.
+fn lent_whole(n: u32, spare: bool) usize {
+    var r: ?String!Fail = text(n)
+    if spare {
+        r = "spare".clone()
+    } else if r.error != null || r == null {
+        return 100
+    }
+    cut(mut r)
+    if r == null {
+        return 200
+    }
+    return r.len()
+}
+
+test "the success stays when the optional is lent" {
+    testing::expect(lent_whole(1, false) == 100 && lent_whole(3, false) == 37)
+    testing::expect(lent_whole(1000, false) == 200 && lent_whole(1000, true) == 5)
+    testing::expect(lent(0) == 100 && lent(1) == 200 && lent(3) == 37 && lent(1000) == 200)
+}
+
+// The first pass has the proof from above the loop, a later one doesn't.
+fn passes(from: u32) u32 {
+    var total: u32 = 0
+    var n: u32 = from
+    var r: ?u32!Fail = number(n)
+    if r.error != null {
+        return 100
+    } else {}
+    for {
+        if r.error != null {
+            return total
+        }
+        if r != null {
+            total += r
+        }
+        n -= 1
+        r = number(n)
+    }
+}
+
+fn plain_passes(from: u32) u32 {
+    var total: u32 = 0
+    var n: u32 = from
+    var r: u32!Fail = one(n)
+    if r.error != null {
+        return 100
+    }
+    for {
+        match r.error {
+            null => total += r
+            Fail.Bad => return total
+        }
+        n -= 1
+        r = one(n)
+    }
+}
+
+fn one(n: u32) u32!Fail {
+    if n == 0 {
+        return Fail.Bad
+    }
+    return n
+}
+
+test "an error tested again in a loop that assigns the result" {
+    testing::expect(passes(0) == 100 && passes(1) == 0 && passes(4) == 9)
+    testing::expect(plain_passes(0) == 100 && plain_passes(4) == 10)
+}
+
+fn drop_three(p: mut ?u32) bool {
+    if p != null && p == 3 {
+        p.* = null
+    }
+    return true
+}
+
+// Lent after both tests of one condition: only the success is left.
+fn lent_in_condition(n: u32) u32 {
+    var r: ?u32!Fail = number(n)
+    if r.error == null && r != null && drop_three(mut r) && r != null {
+        return r
+    }
+    return 100
+}
+
+// The null comes from the call, on both ways out of the block.
+fn lent_in_lock(n: u32, m: std::Mutex<u32>) u32 {
+    var r: ?u32!Fail = number(n)
+    if r.error != null || r == null {
+        return 100
+    }
+    lock m {
+        if m == 7 {
+            drop_three(mut r)
+        }
+    }
+    return r ?? 200
+}
+
+test "the success stays when the optional is lent in a condition or a block" {
+    let m = std::Mutex<u32>.new(7)
+    testing::expect(lent_in_condition(0) == 100 && lent_in_condition(1) == 100)
+    testing::expect(lent_in_condition(2) == 2 && lent_in_condition(3) == 100)
+    testing::expect(lent_in_lock(0, m) == 100 && lent_in_lock(1, m) == 100)
+    testing::expect(lent_in_lock(2, m) == 2 && lent_in_lock(3, m) == 200)
+}
+
+fn added(n: u32) u32 {
+    var r: ?u32!Fail = number(n)
+    if r.error != null || r == null {
+        return 100
+    }
+    r += 1
+    return r
+}
+
+test "a sum written back keeps both proofs" {
+    testing::expect(added(0) == 100 && added(1) == 100 && added(5) == 6)
+}
+
+fn passes_in_function(from: u32) u32 {
+    return call(fn() u32 {
+        var n: u32 = from
+        var r: u32!Fail = one(n)
+        if r.error != null {
+            return 100
+        }
+        var total: u32 = 0
+        for {
+            if r.error != null {
+                return total
+            }
+            total += r
+            n -= 1
+            r = one(n)
+        }
+    })
+}
+
+test "an error tested again in a loop of an anonymous function" {
+    testing::expect(passes_in_function(0) == 100 && passes_in_function(4) == 10)
+}
+
+struct Ticket implements std::Cleanup {
+    ended: std::Stop,
+}
+
+fn (t: mut Ticket)->cleanup() {
+    t.ended.request()
+}
+
+fn issue(slot: mut ?Ticket, ended: own std::Stop) {
+    slot.* = Ticket{ ended: own ended }
+}
+
+fn issued(ended: own std::Stop, lost: own std::Stop) {
+    var r: ?Ticket!Fail = Ticket{ ended: own lost }
+    r = null
+    issue(mut r, own ended)
+}
+
+fn issued_by_task(ended: own std::Stop, cpu: std::Cpu) {
+    var r: ?Ticket!Fail = null
+    taskgroup (cpu) {
+        spawn issue(mut r, own ended)
+    }
+}
+
+test "what a function stores in a place that held null is dropped" (io: std::Io) {
+    let a = std::Stop.new()
+    let b = std::Stop.new()
+    let c = std::Stop.new()
+    let seen_a: std::Stop = a.after(0s)
+    let seen_b: std::Stop = b.after(0s)
+    let seen_c: std::Stop = c.after(0s)
+    issued(own a, own b)
+    testing::expect(seen_a.requested() && seen_b.requested())
+    let cpu = io.cpu()
+    issued_by_task(own c, cpu)
+    testing::expect(seen_c.requested())
+}

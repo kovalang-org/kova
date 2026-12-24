@@ -330,7 +330,7 @@ fn (s: mut Walk)->break_edge() {
         return
     }
     s->drop_results()
-    s->guard_arrival(s.edges[i].guards, true)
+    s->guard_arrival(s.edges[i].guards)
     var exits: WalkFork = s.edges[i].exits
     for d in s.undo[exits.start..] {
         let l: WalkLocal = s.locals[d.slot - 1]
@@ -1077,12 +1077,13 @@ fn (s: Walk).narrow(path: u32, t: checked::Type) checked::Type {
     if path != 0 && (path & 1) == 0 && (t.is_optional() || t.is_union()) {
         let present: u8 = s.locals[usize(path >> 1) - 1].state.present
         if present != 0 {
+            var levels: u8 = present
             if t.is_union() {
                 result = t.union_value()
-            } else {
-                for _ in 0..<present {
-                    result = result.item()
-                }
+                levels -= 1
+            }
+            for _ in 0..<levels {
+                result = result.item()
             }
         }
     }
@@ -1111,8 +1112,10 @@ fn (s: Walk).narrow(path: u32, t: checked::Type) checked::Type {
                 if ended {
                     return checked::ERR
                 }
-                if result.is_union() {
-                    result = result.union_value()
+                if guard.success {
+                    if result.is_union() {
+                        result = result.union_value()
+                    }
                 } else if result.is_optional() {
                     result = result.item()
                 }
@@ -1207,6 +1210,8 @@ fn (s: mut Walk)->wrapped(b: BodyInput, slot: usize, t: checked::Type) {
 struct WalkGuard {
     read_in: u32 = 0,
     path: u32,
+    // Proves that a `T!E` holds its value, not that this value isn't null.
+    success: bool = false,
     ended: bool = false,
     // The operand that was tested for null.
     by: u32 = 0,
@@ -1219,6 +1224,8 @@ struct WalkGuard {
 
 enum WalkWrite implements std::Equality {
     Replace,
+    // The optional that a `?T!E` holds is lent: it may become null, and no error.
+    Optional,
     Payload,
     Borrow,
 }
@@ -1239,11 +1246,12 @@ fn (s: mut Walk)->write_place(path: u32, mode: WalkWrite) {
         s->stop(40)
         return
     }
+    let inside: bool = mode == WalkWrite.Payload || mode == WalkWrite.Optional
     // A nullable binding has no writable wrapper, even after a test.
     if (
         path != 0
         && (path & 1) == 0
-        && mode != WalkWrite.Payload
+        && !inside
         && s.events.leaves.len() != 0
         && s.events.leaves.contains(s.locals[usize(path >> 1) - 1].index)
     ) {
@@ -1274,7 +1282,7 @@ fn (s: mut Walk)->write_place(path: u32, mode: WalkWrite) {
             let entry: WalkOmission = s.field_link(fields)
             if (
                 (s.within(entry.field, path) || s.unions_meet(entry.field, path))
-                && !(entry.field == path && mode == WalkWrite.Payload)
+                && !(entry.field == path && inside)
             ) {
                 if s.unions_meet_inside(entry.field, path) {
                     s->missing(1115)
@@ -1282,11 +1290,16 @@ fn (s: mut Walk)->write_place(path: u32, mode: WalkWrite) {
                 var state: WalkState = s.locals[slot - 1].state
                 let before: u32 = state.present_field
                 state.present_field = s->refill(before, path)
-                if mode == WalkWrite.Payload {
+                if inside {
                     if s.field_present(before, path) {
                         state.present_field = s->add_proof(state.present_field, path)
                     }
-                    state.present_field = s->keep_standing(before, state.present_field, path)
+                    state.present_field = s->keep_standing(
+                        before,
+                        state.present_field,
+                        path,
+                        u8.MAX,
+                    )
                 }
                 s->update(slot, state)
                 break
@@ -1309,16 +1322,19 @@ fn (s: mut Walk)->write_place(path: u32, mode: WalkWrite) {
         if (
             s.refinements[i].ended
             && s.within(path, guard)
-            && !(guard == path && mode == WalkWrite.Replace)
+            && !(guard == path && (mode == WalkWrite.Replace || mode == WalkWrite.Optional))
         ) {
             s->stop(40)
             return
         }
         if guard == path {
-            if mode == WalkWrite.Payload {
+            if (
+                mode == WalkWrite.Payload
+                || (mode == WalkWrite.Optional && s.refinements[i].success)
+            ) {
                 continue
             }
-            if mode != WalkWrite.Replace {
+            if mode == WalkWrite.Borrow {
                 s->stop(40)
                 return
             }
@@ -1353,7 +1369,7 @@ fn (s: mut Walk)->finish_test(mark: usize) {
 // An arm refines the same tests again after the write that ended one, so
 // only a test by another `operand` counts as a new proof. Within the test
 // where the first one ended, that isn't followed.
-fn (s: mut Walk)->prove_test(path: u32, operand: u32) {
+fn (s: mut Walk)->prove_test(path: u32, operand: u32, success: bool) {
     for i in 0..<s.refinements.len() {
         if s.refinements[i].ended && s.refinements[i].path == path {
             if s.refinements[i].by != operand {
@@ -1365,7 +1381,7 @@ fn (s: mut Walk)->prove_test(path: u32, operand: u32) {
             return
         }
     }
-    s.refinements->push(WalkGuard{ path: path, by: operand, .. })
+    s.refinements->push(WalkGuard{ path: path, success: success, by: operand, .. })
 }
 
 fn (s: mut Walk)->refine(src: diag::Source, a: ast::Arena, cond: ast::ExprRef, yes: bool) {
@@ -1414,7 +1430,10 @@ fn (s: mut Walk)->refine_test(
                 for i in start..<middle {
                     let guard: WalkGuard = s.refinements[i]
                     for j in next..<s.refinements.len() {
-                        if guard.path == s.refinements[j].path {
+                        if (
+                            guard.path == s.refinements[j].path
+                            && guard.success == s.refinements[j].success
+                        ) {
                             s.refinements[j] = s.refinements[next]
                             next += 1
                             s.refinements[kept] = guard
@@ -1454,7 +1473,7 @@ fn (s: mut Walk)->refine_test(
                 return
             }
             if nonnull {
-                s->prove_test(path, side.index)
+                s->prove_test(path, side.index, false)
             } else {
                 if branch && (path & 1) == 0 {
                     let slot: usize = usize(path >> 1)
@@ -1479,7 +1498,7 @@ fn (s: mut Walk)->success(src: diag::Source, a: ast::Arena, e: ast::ExprRef, pat
             if (path & 1) != 0 && lhs.name.text(src) == "error" {
                 let parent: u32 = s.parent(path)
                 if (parent & 1) == 0 && s.locals[usize(parent / 2) - 1].type.is_union() {
-                    s->prove_test(parent, e.index)
+                    s->prove_test(parent, e.index, true)
                 }
             }
         }
@@ -1489,7 +1508,7 @@ fn (s: mut Walk)->success(src: diag::Source, a: ast::Arena, e: ast::ExprRef, pat
 
 // Enter each arm with the proof already in the local journal. A sibling
 // rolls back both the test and writes to the tested place. Keep lexical
-// guards for deeper field tests and optional success payloads.
+// guards for deeper field tests.
 fn (s: mut Walk)->branch_proofs(mark: usize) {
     if s.reason != 0 || mark == s.refinements.len() {
         return
@@ -1497,7 +1516,7 @@ fn (s: mut Walk)->branch_proofs(mark: usize) {
     var kept: usize = mark
     for i in mark..<s.refinements.len() {
         let guard: WalkGuard = s.refinements[i]
-        if !s->record_guard(guard, false) {
+        if !s->record_guard(guard) {
             s.refinements[kept] = guard
             kept += 1
         }
@@ -2185,7 +2204,7 @@ fn (s: mut Walk)->match_choice(
         }
         // A sole null pattern on x.error proves success. The arm join
         // intersects this proof over the alternatives that fall through.
-        s->guard_arrival(entry, takes_null && arm.patterns.len() == 1)
+        s->guard_arrival(entry)
         s->restore(entry)
         if s.cases.len() > mark {
             let proof: u32 = s.cases[mark].proof
@@ -2316,14 +2335,13 @@ fn (s: Walk).capture_proofs(child: mut Walk) {
         if l.state.once == 1 && !l.state.live {
             child.captured_unset->push(CapturedCapability{ local: l.index, at: 0 })
         }
-        if l.type.is_optional() {
-            let inner: checked::Type = s.narrow(u32(i + 1) * 2, l.type)
-            if inner != checked::ERR {
+        let inner: checked::Type = s.narrow(u32(i + 1) * 2, l.type)
+        if inner != checked::ERR && inner != l.type {
+            if l.type.is_union() {
+                local.state.present = 1 + l.type.union_value().depth() - inner.depth()
+            } else {
                 local.state.present = l.type.depth() - inner.depth()
             }
-        } else if l.type.is_union() && s.narrow(u32(i + 1) * 2, l.type) == l.type.union_value() {
-            // A value that may be null and was tested too stays undecided.
-            local.state.present = 1
         }
         child.locals->push(local)
     }

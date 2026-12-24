@@ -33,7 +33,7 @@ PACKAGE = 'a fact of the package, set once before its bodies'
 TABLE = 'a table of the package, which only grows'
 WALK = 'carried from one walk of a body to the next, and emptied by its caller'
 STAYS = {'Walk': {
-    'child': MODE, 'constant': MODE,
+    'child': MODE, 'in_loop': MODE, 'constant': MODE,
     'supplied': CALLER, 'start': CALLER, 'end': CALLER, 'file': CALLER, 'recover_syntax': CALLER,
     'open_defaults': CALLER, 'printed': CALLER,
     'out': TABLE, 'names': TABLE, 'builtins': TABLE,
