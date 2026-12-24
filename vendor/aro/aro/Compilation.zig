@@ -2097,7 +2097,7 @@ fn addNewlineEscapeError(
         .buf = buf,
         .id = undefined,
         .kind = kind,
-        .splice_locs = splice_locs,
+        .splice_locs = splice_locs[0 .. splice_locs.len - 1], // kova: without its own, which starts the next line
     };
 
     const diagnostic: Diagnostic = .backslash_newline_escape;

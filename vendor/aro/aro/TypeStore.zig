@@ -210,12 +210,11 @@ pub const QualType = packed struct(u32) {
 
     pub fn @"type"(qt: QualType, comp: *const Compilation) Type {
         switch (qt._index) {
-            // kova: what an expression has after an error in it, as in the probe of a macro. Aro parses on, and
-            // asks for the type in more places than check `isInvalid` first: `void` has no parts to ask for.
-            .invalid => return .void,
-            .auto_type => unreachable,
-            .c23_auto => unreachable,
-            .declarator_combine => unreachable,
+            // kova: these stand for no type yet or none at all, and Aro asks for theirs in more places than check for
+            // them first: an expression with an error in it, as in the probe of a macro; a nested declarator whose
+            // outer part isn't read, as an attribute in `int (*__attribute__((vector_size(16))) f)(int)` asks; and
+            // `__auto_type;`. `void` has no parts to ask for.
+            .invalid, .declarator_combine, .auto_type, .c23_auto => return .void,
             .void => return .void,
             .bool => return .bool,
             .nullptr_t => return .nullptr_t,
@@ -530,7 +529,7 @@ pub const QualType = packed struct(u32) {
             .array => |array| array.elem,
             .vector => |vector| vector.elem,
             .block => qt.base(comp).qt, // special case: block's childType is always itself
-            else => unreachable,
+            else => .invalid, // kova: a type without parts, as a function's in `goto *f;`
         };
     }
 

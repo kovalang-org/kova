@@ -43,6 +43,8 @@ const IfContext = struct {
     const buf_size_bits = @bitSizeOf(Backing) * 256;
     kind: [buf_size_bits / mem.byte_size_in_bits]u8,
     level: u8,
+    // kova: the directive that opened each level, where one that is never closed has its error.
+    opened: [256]Source.Location,
 
     fn get(self: *const IfContext) Nesting {
         return @fromBackingInt(mem.readPackedInt(Backing, &self.kind, @as(usize, self.level) * 2, .native));
@@ -52,8 +54,9 @@ const IfContext = struct {
         mem.writePackedInt(Backing, &self.kind, @as(usize, self.level) * 2, @backingInt(context), .native);
     }
 
-    fn increment(self: *IfContext) bool {
+    fn increment(self: *IfContext, directive: RawToken) bool {
         self.level, const overflowed = @addWithOverflow(self.level, 1);
+        self.opened[self.level] = .{ .id = directive.source, .byte_offset = directive.start, .line = directive.line };
         return overflowed != 0;
     }
 
@@ -63,7 +66,7 @@ const IfContext = struct {
 
     /// Initialize `kind` to an invalid value since it is an error to read the kind before setting it.
     /// Doing so will trigger safety-checked undefined behavior in `IfContext.get`
-    const default: IfContext = .{ .kind = @splat(0xFF), .level = 0 };
+    const default: IfContext = .{ .kind = @splat(0xFF), .level = 0, .opened = undefined };
 };
 
 pub const Macro = struct {
@@ -550,6 +553,11 @@ pub fn addIncludeResume(pp: *Preprocessor, source: Source.Id, offset: u32, line:
     } });
 }
 
+fn unterminatedIf(pp: *Preprocessor, if_context: *const IfContext) !void {
+    if (if_context.level == 0) return;
+    try pp.err(if_context.opened[if_context.level], .unterminated_conditional_directive, .{});
+}
+
 fn invalidTokenDiagnostic(tok_id: Token.Id) Diagnostic {
     return switch (tok_id) {
         .unterminated_string_literal => .unterminated_string_literal_warning,
@@ -628,7 +636,7 @@ fn preprocessExtra(pp: *Preprocessor, source: Source) MacroError!TokenWithExpans
                         );
                     },
                     .keyword_if => {
-                        const overflowed = if_context.increment();
+                        const overflowed = if_context.increment(directive);
                         if (overflowed)
                             return pp.fatal(directive, "too many #if nestings", .{});
 
@@ -646,7 +654,7 @@ fn preprocessExtra(pp: *Preprocessor, source: Source) MacroError!TokenWithExpans
                         }
                     },
                     .keyword_ifdef => {
-                        const overflowed = if_context.increment();
+                        const overflowed = if_context.increment(directive);
                         if (overflowed)
                             return pp.fatal(directive, "too many #if nestings", .{});
 
@@ -666,7 +674,7 @@ fn preprocessExtra(pp: *Preprocessor, source: Source) MacroError!TokenWithExpans
                         }
                     },
                     .keyword_ifndef => {
-                        const overflowed = if_context.increment();
+                        const overflowed = if_context.increment(directive);
                         if (overflowed)
                             return pp.fatal(directive, "too many #if nestings", .{});
 
@@ -682,7 +690,7 @@ fn preprocessExtra(pp: *Preprocessor, source: Source) MacroError!TokenWithExpans
                     .keyword_elif => {
                         if (if_context.level == 0) {
                             try pp.err(directive, .elif_without_if, .{});
-                            _ = if_context.increment();
+                            _ = if_context.increment(directive);
                             if_context.set(.until_else);
                         } else if (if_context.level == 1) {
                             guard_name = null;
@@ -712,7 +720,7 @@ fn preprocessExtra(pp: *Preprocessor, source: Source) MacroError!TokenWithExpans
                         }
                         if (if_context.level == 0) {
                             try pp.err(directive, .elifdef_without_if, .{});
-                            _ = if_context.increment();
+                            _ = if_context.increment(directive);
                             if_context.set(.until_else);
                         } else if (if_context.level == 1) {
                             guard_name = null;
@@ -755,7 +763,7 @@ fn preprocessExtra(pp: *Preprocessor, source: Source) MacroError!TokenWithExpans
                         }
                         if (if_context.level == 0) {
                             try pp.err(directive, .elifndef_without_if, .{});
-                            _ = if_context.increment();
+                            _ = if_context.increment(directive);
                             if_context.set(.until_else);
                         } else if (if_context.level == 1) {
                             guard_name = null;
@@ -951,7 +959,7 @@ fn preprocessExtra(pp: *Preprocessor, source: Source) MacroError!TokenWithExpans
                     },
                     .nl => {},
                     .eof => {
-                        if (if_context.level != 0) try pp.err(tok, .unterminated_conditional_directive, .{});
+                        try pp.unterminatedIf(&if_context);
                         return tokFromRaw(directive);
                     },
                     else => {
@@ -970,7 +978,7 @@ fn preprocessExtra(pp: *Preprocessor, source: Source) MacroError!TokenWithExpans
                 if (pp.preserve_whitespace) try pp.addToken(tokFromRaw(tok));
             },
             .eof => {
-                if (if_context.level != 0) try pp.err(tok, .unterminated_conditional_directive, .{});
+                try pp.unterminatedIf(&if_context);
                 // The following check needs to occur here and not at the top of the function
                 // because a pragma may change the level during preprocessing
                 if (source.buf.len > 0 and source.buf[source.buf.len - 1] != '\n') {
@@ -1702,6 +1710,11 @@ fn reconstructIncludeString(pp: *Preprocessor, param_toks: []const TokenWithExpa
 
     if (params.len == 0) {
         try pp.err(first, .expected_filename, .{});
+        return null;
+    }
+    // kova: a name without its closing quote is none. Aro dropped its last character, and read past the buffer's end.
+    if (params[0].id == .unterminated_string_literal) {
+        try pp.err(params[0], .expected_filename, .{});
         return null;
     }
     // no string pasting
@@ -3252,6 +3265,8 @@ fn embed(pp: *Preprocessor, tokenizer: *Tokenizer) MacroError!void {
     var suffix: ?Range = null;
     var if_empty: ?Range = null;
 
+    // kova: a macro's `<x>>` or `<x->` has no `>` of its own to end the name. Aro read the token before the list.
+    if (embed_args.len == 0) return pp.err(first, .embed_param_identifier, .{});
     const eof = embed_args[embed_args.len - 1];
     embed_args.len -= 1;
 

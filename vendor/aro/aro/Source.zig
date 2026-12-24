@@ -65,15 +65,11 @@ pub fn lineCol(source: Source, loc: Location) ExpandedLocation {
     var start: usize = 0;
     // find the start of the line which is either a newline or a splice
     if (std.mem.findScalarLast(u8, source.buf[0..loc.byte_offset], '\n')) |some| start = some + 1;
-    const splice_index: u32 = for (source.splice_locs, 0..) |splice_offset, i| {
-        if (splice_offset > start) {
-            if (splice_offset < loc.byte_offset) {
-                start = splice_offset;
-                break @as(u32, @intCast(i)) + 1;
-            }
-            break @intCast(i);
-        }
-    } else @intCast(source.splice_locs.len);
+    // kova: the last splice up to `loc`, which starts the line that the tokenizer counts there, not the first.
+    const splice_index = for (source.splice_locs, 0..) |splice_offset, i| {
+        if (splice_offset > loc.byte_offset) break i;
+        start = @max(start, splice_offset);
+    } else source.splice_locs.len;
     var i: usize = start;
     var col: u32 = 1;
     var width: u32 = 0;

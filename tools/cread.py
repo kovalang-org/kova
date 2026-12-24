@@ -9,9 +9,9 @@ from bootstrap import seed
 
 HEADER = '5277619042b82f1488ef37b1e6c0823176ccd4647420de8ed222cbb8bccdd04d'
 ARCHIVES = {
-    'macos-arm64': '93dfcc820162d181fe3873b19feca1c879a5d2f43dd3eb0676b72e2081f6ba15',
-    'linux-arm64': '19c86f7984f8734ebbf1177d8ea75be336138e85d0cfa4950b0aed00a4c2b657',
-    'linux-x86_64': '56dfe50dc0edb36e498f8e200a72b2fed80a2a883309bb5832bde85a7471b295',
+    'macos-arm64': '39e4e67947bc82a688c90e3cac54b1219befadd13f4d215c057bb6f44af2e494',
+    'linux-arm64': 'f1f64a4ee4d3ab84df282a53af798632c24f43e36ce7cc30e9f8d06d248dc094',
+    'linux-x86_64': '329edd5e2432f345aaf3c4ba69020246bd9fa6eb8171ee0c2a791b0868cab91b',
 }
 
 

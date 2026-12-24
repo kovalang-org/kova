@@ -598,3 +598,82 @@ test "a type that nothing declares is named wherever it stands in a header" {
     let t: Table = try Request{ target: fixture_target(), path: "c.h", text: old, .. }.read()
     testing::expect(t.errors().len() == 0)
 }
+
+struct Broken {
+    header: String,
+    line: u32,
+    message: String,
+}
+
+// The mistakes that are no unknown type name. Both `#embed` and the last two crashed.
+test "a broken header has one error, at the line of its mistake" {
+    let headers: [_]Broken = [
+        Broken{
+            header: "int f(void);\n#include\nint g(void);\n",
+            line: 2,
+            message: "expected \"FILENAME\" or <FILENAME>",
+        },
+        Broken{
+            header: "int f(void);\n#define\nint g(void);\n",
+            line: 2,
+            message: "macro name must be an identifier",
+        },
+        Broken{
+            header: "int f(void);\n#if 1 +\n#endif\n",
+            line: 2,
+            message: "expected value in expression",
+        },
+        Broken{
+            header: "#if 1\n#endif\n#ifndef A\n#if 1\n#endif\nint f(void);\n",
+            line: 3,
+            message: "unterminated conditional directive",
+        },
+        Broken{
+            header: "int f(void);\n#include \"stddef.hh\nint g(void);\n",
+            line: 2,
+            message: "expected \"FILENAME\" or <FILENAME>",
+        },
+        Broken{
+            header: "int f(void);\n#embed \"x",
+            line: 2,
+            message: "expected \"FILENAME\" or <FILENAME>",
+        },
+        Broken{
+            header: "#define M <x>>\n#embed M\nint f(void);\n",
+            line: 2,
+            message: "expected identifier",
+        },
+        Broken{ header: "int f(void);\n/* one\ntwo\n", line: 2, message: "unterminated comment" },
+        Broken{
+            header: "struct a;\nstruct s {\n    struct a x;\n};\n",
+            line: 3,
+            message: "field has incomplete type 'struct a'",
+        },
+        Broken{
+            header: "int f(void);\n__auto_type;\n",
+            line: 2,
+            message: "expected identifier or '('",
+        },
+        Broken{
+            header: "int f(void);\nint (*__attribute__((vector_size(16))) g)(int);\n",
+            line: 2,
+            message: "invalid vector element type 'void *'",
+        },
+    ]
+    for b in headers {
+        let text = List<u8>.from(b.header)
+        let t: Table = try Request{ target: fixture_target(), path: "c.h", text: text, .. }.read()
+        testing::expect(t.errors().len() == 1)
+        testing::expect(t.errors()[0].at.line == b.line)
+        testing::expect(String.over(t.bytes(t.errors()[0].message)) == b.message)
+    }
+}
+
+test "a mistake on a continued line has that line's column and text" {
+    let text = List<u8>.from("int a; \\\nint b; \\\n  foo_t c;\n")
+    let t: Table = try Request{ target: fixture_target(), path: "c.h", text: text, .. }.read()
+    testing::expect(t.errors().len() == 1)
+    let e: Diagnostic = t.errors()[0]
+    testing::expect(e.at.line == 3 && e.at.col == 3)
+    testing::expect(String.over(t.bytes(e.at.text)) == "  foo_t c;")
+}

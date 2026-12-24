@@ -1990,7 +1990,12 @@ pub fn next(self: *Tokenizer) Token {
         .id = id,
         .start = start,
         .end = self.index,
-        .line = self.line,
+        // kova: the line it starts on, where `start` is, not the one after it.
+        .line = switch (id) {
+            .nl => self.line - 1,
+            .unterminated_comment => self.line - @as(u32, @intCast(std.mem.countScalar(u8, self.buf[start..self.index], '\n'))),
+            else => self.line,
+        },
         .source = self.source,
     };
 }
