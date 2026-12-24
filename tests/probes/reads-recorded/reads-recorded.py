@@ -1,5 +1,6 @@
 """Checks programs one after another in one process. Each is compared with what was recorded of the one before.
 The compiler stops where a unit read a type that no answer told it of (src/checker/untold_types.kova)."""
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
@@ -125,9 +126,10 @@ def main(kova):
             assert [report[0] for report in twice] == [code] * 2, (name, twice)
             assert not [line for line in twice[1][1] if line.endswith(' stale')], (name, 'was recorded', twice)
         compared = 0
-        for i, program in enumerate(programs):
-            pairs = [each for edit in program.edits for each in (program, edit)]
-            said = reports(kova, top / str(i), pairs)
+        pairs = [[each for edit in program.edits for each in (program, edit)] for program in programs]
+        with ThreadPoolExecutor(4) as pool:
+            reported = list(pool.map(lambda i: reports(kova, top / str(i), pairs[i]), range(len(programs))))
+        for program, said in zip(programs, reported):
             for edit, (before, first, _), (code, lines, endless) in zip(program.edits, said[::2], said[1::2]):
                 stale = [m for line in lines if (m := re.fullmatch(r'(\d+) of (\d+) stale', line))]
                 # With errors in the declarations, or if nothing was recorded before, every body is checked.
