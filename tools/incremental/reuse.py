@@ -416,6 +416,10 @@ def index_faults(command, clean, reused, counts, edit, before=None):
     # Each round has to have more than the one before. The check is right to end them, but what was wanted never came.
     if again := re.search(r'^reuse: full: (.* again)$', reused.report, re.M):
         wrong.append(f'a slice had what it wants: {again[1]}')
+    # What looks that don't tell enough may cost has a bound.
+    read = [int(share) for share in re.findall(r'^reuse: (?:round \d+, |slice: .*; )(\d+)% of the text', reused.report, re.M)]
+    if os.environ.get('KOVA_LANE_BOUND') and sum(read) > 50:
+        wrong.append(f'the looks at one edit may read half of the program together: they read {read}%')
     looks = 1 + len(re.findall(r'^reuse: round ', reused.report, re.M))
     if edit.looks and command != 'check' and (looks > edit.looks or not counts['linked']):
         wrong.append(f'a slice must have all that is to be made by look {edit.looks} and link the rest: it took {looks}')

@@ -17,10 +17,6 @@ import kova_compiler::reuse
 import kova_compiler::slice
 import kova_compiler::tables
 
-// So often a slice of one edit is checked, each larger than the one before. If the last wants more still, all
-// of the program is checked: what it would come to can't be told.
-const MOST_LOOKS: usize = 3
-
 // Whether a test wants a slice whatever it costs.
 fn costs_nothing(io: std::Io) bool {
     return env::get("KOVA_INTERNAL_REUSE_MIN", io) == "0"
@@ -40,8 +36,8 @@ struct SlicePlan {
     before: ?slice::Stale = null,
     // Whether an index has a place to go.
     may_leave: bool = false,
-    // As `checker::LEAST_PARTS`.
-    parts: usize = 0,
+    // As for `checker::slice_units`.
+    spent: ?usize = null,
     headers_changed: bool = false,
     // Whether types are written into the files that lack some.
     types: bool = false,
@@ -49,11 +45,11 @@ struct SlicePlan {
     code: ?code_store::Store = null,
 }
 
-// `later` is whether the same edit had a slice before.
+// `spent` is what slices of the same edit counted for before.
 fn SlicePlan.of(
     from: own index::Index,
     sources: []diag::Source,
-    later: bool,
+    spent: usize,
     io: std::Io,
 ) SlicePlan {
     var same = List<?usize>.new()
@@ -67,15 +63,13 @@ fn SlicePlan.of(
             same->push(null)
         }
     }
-    let parts: usize
+    let before: ?usize
     if costs_nothing(io) {
-        parts = 0
-    } else if later {
-        parts = checker::LEAST_PARTS_LATER
+        before = null
     } else {
-        parts = checker::LEAST_PARTS
+        before = spent
     }
-    return SlicePlan{ index: own from, same: own same, was: own was, parts: parts, .. }
+    return SlicePlan{ index: own from, same: own same, was: own was, spent: before, .. }
 }
 
 // What a check that rests on an index needs beside the program, from one round to the next.
@@ -96,6 +90,8 @@ struct Later {
     // And what the last one found stale, and what all rounds before found to be missing.
     found: ?slice::Stale = null,
     more: List<slice::Wants> = List<slice::Wants>.new(),
+    // What the slices of this edit count for.
+    spent: usize = 0,
 }
 
 // Whether a slice says what the program does.
@@ -191,9 +187,8 @@ fn (input: CheckInput).rounds_after(
         match verdict {
             Verdict.Enough => {}
             Verdict.Grow => {
-                let last: bool = round >= MOST_LOOKS && !costs_nothing(io)
                 let known: ?index::Index = assets.later.run->take_index()
-                if !last && known != null && assets.later->grow(own known) {
+                if known != null && assets.later->grow(own known) {
                     if tells(io) {
                         stderr::print(
                             "reuse: round ${round}, ${share}% of the text: ${verdict.why}\n",
@@ -204,12 +199,7 @@ fn (input: CheckInput).rounds_after(
                     checked_ = input.run_with_library(mut assets, null, mut inv, io)
                     continue
                 }
-                if last {
-                    full = "other: looks, ${share}% of the text: ${verdict.why}"
-                } else {
-                    full = "${verdict.why} again"
-                }
-                edited = last
+                full = "${verdict.why} again"
             }
             Verdict.Whole => {
                 full = verdict.why.clone()
@@ -217,6 +207,7 @@ fn (input: CheckInput).rounds_after(
             }
         }
         assets.later.more = List<slice::Wants>.new()
+        assets.later.spent = 0
         assets.later.code = null
         if assets.later.run != null {
             assets.later.run.show(full, io)
@@ -391,7 +382,7 @@ fn (p: own SlicePlan).units(
         spoke,
         declared,
         own plan.before,
-        plan.parts,
+        plan.spent,
         plan.headers_changed,
         plan.types,
         plan.may_leave,

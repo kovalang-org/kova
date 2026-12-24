@@ -3,6 +3,7 @@
 
 import std
 import std::env
+import std::math
 import std::mem
 import kova_compiler::code_store
 import kova_compiler::diag
@@ -12,13 +13,15 @@ import kova_compiler::parser
 import kova_compiler::slice
 import kova_compiler::tables
 
-// A slice with more than one part in so many of the program's text isn't tried, 0 for any. Measured, a
-// check or a build of one part in five costs about half of a whole one, and one with an error often needs a
-// second look, which costs as much again.
-pub const LEAST_PARTS: usize = 5
+// A first slice with more than one part in so many of the program's text isn't tried. Measured, a check or a
+// build of one part in five costs about half of a whole one, and one with an error often needs a second look,
+// which costs as much again.
+const LEAST_PARTS: usize = 5
 
-// The same for a second look. What was spent before is lost either way, and few need a third.
-pub const LEAST_PARTS_LATER: usize = 3
+// All looks at one edit together may read one part in so many. A look that would pass that isn't begun, and
+// the whole program is checked: so what is lost to looks that didn't tell enough has a bound. Each counts for
+// half a first slice at least, as a small one isn't free: so there are never more than five.
+const LEAST_PARTS_TOGETHER: usize = 2
 
 pub struct SliceUnits {
     // Why the whole program has to be checked instead; then there is no more here.
@@ -45,6 +48,8 @@ pub struct SliceUnits {
     pub cost: usize = 0,
     // And that of the whole program.
     pub size: usize = 0,
+    // What this look and those before it count for, for the next.
+    pub spent: usize = 0,
     // For a build.
     pub code: ?KeptCode = null,
     // Whether a file of the program imports C.
@@ -59,6 +64,7 @@ pub struct SliceUnits {
 // `more` are rows of today to be checked too, or to be there.
 // `before` is what an earlier check of the same edit found. `types` is whether a file that isn't edited
 // may get types written: an error elsewhere kept them out before.
+// `spent` is what looks before this one count for, null if a slice may cost anything.
 // `may_leave` is whether an index has a place to go.
 // `code` is what a build made of the index's program: then the slice has what is to be made of this one.
 // Null if the text of an unchanged file isn't read as it was.
@@ -72,7 +78,7 @@ pub fn slice_units(
     spoke: []String,
     declared: parser::Habits,
     before: own ?slice::Stale,
-    parts: usize,
+    spent: ?usize,
     headers_changed: bool,
     types: bool,
     may_leave: bool,
@@ -183,38 +189,52 @@ pub fn slice_units(
             edited_text += texts[i].text.len()
         }
     }
+    // The most that a slice may be, and one that leaves an index.
     let most: usize
-    if parts == 0 {
+    let most_left: usize
+    if spent == null {
         most = usize.MAX
+        most_left = usize.MAX
     } else {
-        most = size / LEAST_PARTS
+        if spent == 0 {
+            most = size / LEAST_PARTS
+        } else {
+            let together: usize = size / LEAST_PARTS_TOGETHER
+            most = together - math::min(spent, together)
+        }
+        most_left = math::min(most, size / LEAST_PARTS)
     }
-    var larger: ?slice::Slice = null
-    if may_leave && edited_text <= most && program.leaves_index(stale, later, size) {
+    let larger: ?slice::Slice
+    if may_leave && edited_text <= most_left && program.leaves_index(stale, later, size) {
         var all_roots: List<u32> = roots.clone()
         all_roots->append(program.rows_of_edited())
         let more_types: List<u32> = program.with_instances_of(stale.types)
         var all_heads: List<u32> = heads.clone()
         all_heads->append(more_types.clone())
-        let all = slice::Slice.of(program, texts, all_roots, all_heads, kept_code != null)
-        if all.text() <= most {
+        larger = slice::Slice.of(program, texts, all_roots, all_heads, kept_code != null, most_left)
+        if larger != null {
             for i, unit in whole {
                 program.files[i].by_declaration = program.files[i].by_declaration && unit == null
             }
             stale.heads->append(own more_types)
             roots = own all_roots
             heads = own all_heads
-            larger = own all
         }
+    } else {
+        larger = null
     }
     let leaves: bool = larger != null
-    var part: slice::Slice = (
-        (own larger) ?? slice::Slice.of(program, texts, roots, heads, kept_code != null)
-    )
-    let cost: usize = part.text()
-    if cost * parts > size {
+    let fitting: ?slice::Slice
+    if leaves {
+        fitting = own larger
+    } else {
+        fitting = slice::Slice.of(program, texts, roots, heads, kept_code != null, most)
+    }
+    if fitting == null {
         return full_check("size")
     }
+    var part: slice::Slice = own fitting
+    let cost: usize = part.size
     // By file, what is kept of it.
     var kept = List<List<slice::Kept>>.new()
     for _ in texts {
@@ -261,6 +281,7 @@ pub fn slice_units(
         leaves: leaves,
         cost: cost,
         size: size,
+        spent: (spent ?? 0) + math::max(cost, size / (2 * LEAST_PARTS)),
         code: own kept_code,
         has_c: has_c,
         ..
