@@ -129,7 +129,7 @@ SLICE = re.compile(r'^reuse: slice: (\d+) of (\d+) files, (\d+) of (\d+) declara
 FULL = re.compile(r'^reuse: full: (.+)$', re.M)
 BESIDE_C = re.compile(r'^reuse: linked \d+ of \d+ definitions, beside C$', re.M)
 BODIES = re.compile(r'^reuse: \d+ bodies checked, ', re.M)
-WORK = re.compile(r'/kova-objects-[0-9a-f]+/\.work-[0-9a-f]+')  # where C is linked, which a linker's error names
+WORK = re.compile(r'/kova-objects-[0-9a-f]+(?:/\.work-[0-9a-f]+)?')  # where C is compiled and linked, which a linker's error names
 # How many calls fit on the stack isn't the program's: where it begins differs from run to run of one binary.
 OVERFLOW = re.compile(r'(panic: stack overflow at .*(?:\n +in .*)*)')
 FIRST = re.compile(r'^reuse: index: ', re.M)
@@ -221,6 +221,7 @@ class Program:
     keeps_headers: bool = False  # an edit may leave a header unread, whose entry then stays in the index of a slice
     limits: bool = False  # a slice may be too large, as for users
     chained: bool = False  # each edit from what the one before left, as with --chain
+    keeps_nothing: tuple = ()  # the commands that are to be clean each time, as design/compiler/later-checks.md says of such a program: one that isn't is a fault
     together: bool = False  # the first two commands start at once, in two directories
     led: dict = field(default_factory=dict)  # a `main` and a test for it, but for a check: without them no code is made
 
@@ -243,8 +244,25 @@ class Link:
 
 
 def tree(root, skip=('kova-out', '.git')):
-    return {str(p.relative_to(root)): Link(os.readlink(p)) if p.is_symlink() else p.read_bytes() for p in sorted(root.rglob('*'))
-            if p.is_file() and not set(skip) & set(p.relative_to(root).parts)}
+    """The files below `root` by path. Read twice in each run, so by the plainest calls: all threads share one Python."""
+    found = {}
+
+    def read(folder, before):
+        with os.scandir(folder) as entries:
+            for entry in sorted(entries, key=lambda entry: entry.name):
+                if entry.name in skip:
+                    continue
+                if entry.is_dir(follow_symlinks=False):
+                    read(entry.path, before + entry.name + '/')
+                elif entry.is_file():
+                    if entry.is_symlink():
+                        found[before + entry.name] = Link(os.readlink(entry.path))
+                    else:
+                        with open(entry.path, 'rb', buffering=0) as file:
+                            found[before + entry.name] = file.read()
+    if os.path.isdir(root):
+        read(root, '')
+    return found
 
 
 def put(root, files):
@@ -587,6 +605,10 @@ class Lanes:
         # After several edits in turn, or a damaged store, the store isn't of the program's first text.
         before = None if what or self.chain or program.chained or program.together or edit.cwd != program.cwd else runner.left
         wrong, counts = judge(command, clean, reused, least, way, edit, before)
+        if way == 'index' and command in program.keeps_nothing:
+            counts['nothing kept'] = 1
+            if FULL.findall(reused.report) != ['none']:
+                wrong.append('of such a program nothing is to be kept, yet something was looked for in a file: ' + reused.report.strip())
         merged = way == 'index' and 'reuse: index: written' in reused.report and not FULL.search(reused.report)
         if merged:
             wrong += index_unlike(runner, edit)
@@ -599,7 +621,7 @@ class Lanes:
             wrong += ['two clean runs differ too:', *again] if again else []
         if way == 'index' and clean.parts['exit'] != 0:  # what fails must not be kept as good
             wrong += [f'once more: {line}' for line in differences(clean, runner.run(edit, way=way))]
-        if command != 'check' and clean.parts['exit'] == 0 and clean.parts[MADE[command]] and has_package(edit.files):
+        if command != 'check' and clean.parts['exit'] == 0 and clean.parts[MADE[command]] and has_package(edit.files) and not counts['nothing kept']:
             counts.update(made=1, linking=counts['linked'] != 0)
             if counts['beside_c']:
                 counts.update(made_c=1, linking_c=counts['linked'] != 0)
@@ -663,7 +685,9 @@ class Lanes:
                 if of['past half']:
                     self.say(f'  looks read over half of the text, as they may once one has passed, {of["past half"]} times: {of["past half, linked"]} link kept code, '
                              f'{of["past half, marked"]} have C behind the type')
-                if way == 'index':
+                if of['nothing kept'] and of['nothing kept'] == n['runs']:
+                    self.say('  nothing is kept of such a program, so each is a clean build')
+                elif way == 'index':
                     if least is not None and not of['sliced']:
                         wrong.append('no edit was checked by a slice')
                     if of['made']:
@@ -1645,6 +1669,9 @@ def commit_range(count):
     return f'{git("rev-parse", last[-1] + "^").decode()[:12]}..{last[0][:12]}'
 
 
+VERSION = re.compile(rb'^version = .*$', re.M)
+
+
 def commits(kova, n, only, **_):
     import compiler_package
     import cread
@@ -1657,10 +1684,20 @@ def commits(kova, n, only, **_):
             with tarfile.open(fileobj=packed) as archive:
                 return {member.name: archive.extractfile(member).read() for member in archive if member.isfile()}
 
+    def edited(commit):
+        # Another version makes it another program, which is checked whole (`versions` in index_programs.py asks for that). Three
+        # commits that begin with a release would then show no kept work at all.
+        files = at(commit)
+        return files | {'kova.toml': VERSION.sub(lambda _: version, files['kova.toml'], count=1)}
+
     base = n.partition('..')[0]
     chosen = git('log', '--first-parent', '--reverse', '--format=%H', n, '--', *compiler_package.PARTS).decode().split()
     env = cread.tool_env(cread.compiler_env(ROOT, host_target(), env=os.environ))
-    yield Program(base, at(base), [Edit(commit[:12], at(commit)) for commit in chosen if only in (None, base, commit[:12])], waits=True, proves=False,
+    files = at(base)
+    version = VERSION.search(files['kova.toml'])[0]
+    # The compiler exports functions to C, and names of its `c.h` begin with `kova_`: for either a build keeps nothing. Its
+    # tests link none of that C, so `test` is what shows kept code here.
+    yield Program(base, files, [Edit(commit[:12], edited(commit)) for commit in chosen if only in (None, base, commit[:12])], waits=True, proves=False, keeps_nothing=('build',),
                   targets={'build': 'cmd/kova', 'run': 'cmd/kova'}, env={name: value for name, value in env.items() if os.environ.get(name) != value})
 
 

@@ -57,6 +57,8 @@ if (store or every == 'always reuse') and plant != 'silent':
     print(f'reuse: 1 files, 1 unchanged; {{10 - kept}} bodies checked, {{kept}} skipped', file=sys.stderr)
     if command != 'check':
         print(f'reuse: linked {{linked}} of 10 definitions', file=sys.stderr)
+if every.startswith('says ') and os.environ.get('KOVA_INTERNAL_INDEX_DIR') and os.environ.get('KOVA_INTERNAL_REUSE') != 'off':
+    print(every[5:], file=sys.stderr)
 if command == 'build' and every != 'always empty':
     Path('kova-out').mkdir()
     Path('kova-out/program').write_bytes(code)
@@ -69,7 +71,7 @@ sys.exit(plant == 'exit' or every == 'always exit')
 
 
 class ReuseLanesTest(unittest.TestCase):
-    def failures(self, plant, command, *, least=1 / 3, says=(), **more):
+    def failures(self, plant, command, *, least=1 / 3, says=(), ways=('record',), **more):
         """What one edited program under one command prints with `plant` in the compiler."""
         with tempfile.TemporaryDirectory() as folder:
             kova = Path(folder) / 'kova'
@@ -78,7 +80,7 @@ class ReuseLanesTest(unittest.TestCase):
             kova.with_name('plant').write_text(plant)
             files = {'main.kova': 'one'}
             program = reuse.Program('p', files, [reuse.Edit('an edit', files | {'main.kova': 'two'}, says=says)], least=least, **more)
-            lanes = reuse.Lanes(kova, [command], folder, 1, repeat=lambda name, command: f'repeat {name} {command}')
+            lanes = reuse.Lanes(kova, [command], folder, 1, ways=ways, repeat=lambda name, command: f'repeat {name} {command}')
             with contextlib.redirect_stdout(io.StringIO()) as printed:
                 lanes.mode('mode', [program], 0)
             self.assertEqual(lanes.failed != 0, 'STALE' in printed.getvalue())
@@ -134,6 +136,18 @@ class ReuseLanesTest(unittest.TestCase):
         self.assertEqual(self.failures('', 'check', says=('unused',)), '')
         self.assertIn('must say gone, and says unused', self.failures('', 'check', says=('gone',)))
         self.assertIn('says something before any edit', self.failures('', 'check', quiet=True))
+
+    def test_a_program_of_which_nothing_is_kept_must_be_built_clean(self):
+        none, part = 'says reuse: full: none', 'says reuse: slice: 1 of 9 files, 2 of 30 declarations; 7% of the text'
+        self.assertEqual(self.failures(none, 'build', ways=('index',), keeps_nothing=('build',)), '')
+        self.assertIn('no edit was checked by a slice', self.failures(none, 'build', ways=('index',)))
+        self.assertIn('nothing is to be kept, yet', self.failures(part, 'build', ways=('index',), keeps_nothing=('build',)))
+        self.assertIn('nothing is to be kept, yet', self.failures('', 'build', ways=('index',), keeps_nothing=('build',)))
+
+    def test_a_linkers_error_is_the_same_wherever_the_objects_are(self):
+        said = '/usr/bin/ld: /tmp/kova-objects-{}/p-all.o: in function `f\':\n/usr/bin/ld: /tmp/kova-objects-{}/.work-{}/x.o: no\n'
+        one, other = (reuse.WORK.sub('/kova-objects', said.format(*names)) for names in (('1a', '1a', '2b'), ('3c', '3c', '4d')))
+        self.assertEqual(one, other)
 
     def test_a_damaged_store_that_is_used_is_found(self):
         self.assertEqual(self.failures('', 'check', harm=2), '')

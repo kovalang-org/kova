@@ -68,7 +68,8 @@ DEFAULT_SCOPE = 'tasks,simulated_tasks,cancel,taskgroup'
 # run's other commands. Time-boxed suites stop themselves well before the cap.
 SUITE_WALL_CAP = '30m'
 # The proof of the compiler's own sources is one command on one core, and took 29 minutes on a busy laptop.
-SUITE_WALL_CAPS = {'reuse-itself': '90m'}
+# The two with the most edits, 27,000 and 19,000 under three commands each, need more than 30 minutes on a hosted runner.
+SUITE_WALL_CAPS = {'reuse-itself': '90m', 'reuse-varied': '90m', 'reuse-pairs': '90m'}
 # A target lane's cap also covers its wait for the Mac, which runs one heavy run at a time: the run in progress
 # (another of the run's target lanes, or one run ahead of them) and the lane itself.
 REMOTE_WALL_CAP = '1h'
