@@ -1,0 +1,700 @@
+// The decoder of deflate (RFC 1951): slices in and out, no I/O, not generic, so it is compiled
+// once and tested without a stream. gzip's frame is around it (`Members`), as zlib's and raw
+// deflate's can be.
+import std
+
+// What stopped a step. Whatever it was, all that `step` could decode is in `out`.
+enum Halt implements std::Equality {
+    // All of the input is read, and what follows needs more.
+    Input,
+    // There is a byte to write, and `out` is full.
+    Output,
+    // Nothing stopped it but its own bound on work: the caller goes on after it has looked at its
+    // time limit.
+    Pause,
+    // The data ended. `read` stops at the first byte after it.
+    End,
+    // The data is damaged; every later step says so again.
+    Corrupt,
+}
+
+// How far one step came: the bytes of the input it read, and those of `out` it wrote.
+struct Step {
+    read: usize,
+    wrote: usize,
+    halt: Halt,
+}
+
+// The most blocks and gzip members, counted together, that one step begins: empty ones give no
+// output, so nothing else would bring a caller back to its time limit.
+const HEADERS: usize = 64
+
+// What the decoder reads next.
+enum Phase implements std::Equality {
+    // A block's three bits.
+    Block,
+    // A stored block's length and its complement.
+    StoredSize,
+    // The rest of a stored block, `left` bytes.
+    Stored,
+    // A dynamic block's three counts.
+    Counts,
+    // The lengths of the code that the code lengths are written in.
+    Order,
+    // The code lengths.
+    Lengths,
+    // Literals and matches.
+    Symbols,
+    // The rest of a match, `left` bytes from `distance` back.
+    Copy,
+    End,
+    Broken,
+}
+
+// The bits read and not used, the next one lowest. Outside the fast loop there is no byte in
+// it that wasn't needed, so fewer than 8 are left after each whole item.
+struct Bits {
+    word: u64,
+    held: u64,
+}
+
+// Reads bytes until it holds `n` bits, at most 56; false where the input ends first.
+fn (b: mut Bits)->want(n: u64, input: []u8, pos: mut usize) bool {
+    for b.held < n {
+        if pos == input.len() {
+            return false
+        }
+        b.word |= u64(input[pos]) << b.held
+        b.held += 8
+        pos.* += 1
+    }
+    return true
+}
+
+fn (b: mut Bits)->take(n: u64) u64 {
+    let got: u64 = b.word & ((u64(1) << n) - 1)
+    b->drop(n)
+    return got
+}
+
+fn (b: mut Bits)->drop(n: u64) {
+    b.word >>= n
+    b.held -= n
+}
+
+struct Literals {
+    entries: [LITERAL_ROOM]u32,
+}
+
+struct Distances {
+    entries: [DISTANCE_ROOM]u32,
+}
+
+struct Inflater {
+    phase: Phase,
+    // The block being read is the last one.
+    last: bool,
+    // The tables are the fixed block's, so the next fixed block needs no work.
+    fixed: bool,
+    bits: Bits,
+    left: usize,
+    distance: usize,
+    // Of a dynamic block: how many lengths it gives, and how many of them were read.
+    literals: usize,
+    distances: usize,
+    orders: usize,
+    seen: usize,
+    // The code lengths, those of literals and lengths first, then those of distances.
+    lengths: [320]u8,
+    literal: indirect Literals,
+    away: indirect Distances,
+    // How much more input to read by `literal` before it is worth packing; 0 once it is.
+    plain: usize,
+}
+
+// Packing takes as long as decoding 4 KiB of input, so only a block that has had that much gets it.
+const PACK_AFTER: usize = 4096
+
+fn Inflater.new() Inflater {
+    return Inflater{
+        phase: Phase.Block,
+        last: false,
+        fixed: false,
+        bits: Bits{ word: 0, held: 0 },
+        left: 0,
+        distance: 0,
+        literals: 0,
+        distances: 0,
+        orders: 0,
+        seen: 0,
+        lengths: [320]u8.filled(0),
+        literal: Literals{ entries: [LITERAL_ROOM]u32.filled(0) },
+        away: Distances{ entries: [DISTANCE_ROOM]u32.filled(0) },
+        plain: 0,
+    }
+}
+
+// Makes it ready for another stream.
+fn (z: mut Inflater)->restart() {
+    z.phase = Phase.Block
+    z.last = false
+    z.bits = Bits{ word: 0, held: 0 }
+}
+
+// Decodes from the front of `input` into `out` from `at` on. The bytes before `at` are the
+// stream's own output so far, or at least the last 32 KiB of it: a match may reach back to
+// `out`'s first byte and no further. `begun` counts towards `HEADERS`, from 0 for each step of
+// the caller's own.
+fn (z: mut Inflater)->step(input: []u8, out: mut []u8, at: usize, begun: mut usize) Step {
+    var pos: usize = 0
+    var end: usize = at
+    for {
+        var halt: ?Halt = null
+        match z.phase {
+            Phase.Block => {
+                if begun == HEADERS {
+                    halt = Halt.Pause
+                } else {
+                    begun.* += 1
+                    halt = z->read_block(input, mut pos)
+                }
+            }
+            Phase.StoredSize => halt = z->read_stored_size(input, mut pos)
+            Phase.Stored => halt = z->copy_stored(input, mut pos, mut out, mut end)
+            Phase.Counts => halt = z->read_counts(input, mut pos)
+            Phase.Order => halt = z->read_order(input, mut pos)
+            Phase.Lengths => halt = z->read_lengths(input, mut pos)
+            Phase.Symbols => halt = z->read_symbols(input, mut pos, mut out, mut end)
+            Phase.Copy => halt = z->copy_match(mut out, mut end)
+            Phase.End => halt = Halt.End
+            Phase.Broken => halt = Halt.Corrupt
+        }
+        if halt != null {
+            if halt == Halt.Corrupt {
+                z.phase = Phase.Broken
+            }
+            return Step{ read: pos, wrote: end - at, halt: halt }
+        }
+    }
+}
+
+// What follows a whole block.
+fn (z: mut Inflater)->end_block() {
+    if z.last {
+        z.phase = Phase.End
+    } else {
+        z.phase = Phase.Block
+    }
+}
+
+fn (z: mut Inflater)->read_block(input: []u8, pos: mut usize) ?Halt {
+    if !z.bits->want(3, input, mut pos) {
+        return Halt.Input
+    }
+    z.last = z.bits->take(1) == 1
+    match z.bits->take(2) {
+        0 => z.phase = Phase.StoredSize
+        1 => {
+            if !z.fixed {
+                z->build_fixed()
+            }
+            z.phase = Phase.Symbols
+        }
+        2 => z.phase = Phase.Counts
+        _ => return Halt.Corrupt
+    }
+    return null
+}
+
+fn (z: mut Inflater)->read_stored_size(input: []u8, pos: mut usize) ?Halt {
+    // The rest of the byte the block's header ended in is skipped. While the size is waited
+    // for, whole bytes are held, of which none is dropped here.
+    let skipped: u64 = z.bits.held % 8
+    z.bits->drop(skipped)
+    if !z.bits->want(32, input, mut pos) {
+        return Halt.Input
+    }
+    let size: u64 = z.bits->take(16)
+    if z.bits->take(16) != (size ^ 0xFFFF) {
+        return Halt.Corrupt
+    }
+    z.left = usize(size)
+    z.phase = Phase.Stored
+    return null
+}
+
+fn (z: mut Inflater)->copy_stored(
+    input: []u8,
+    pos: mut usize,
+    out: mut []u8,
+    end: mut usize,
+) ?Halt {
+    if z.left == 0 {
+        z->end_block()
+        return null
+    }
+    let from: usize = pos
+    let to: usize = end
+    if from == input.len() {
+        return Halt.Input
+    }
+    if to == out.len() {
+        return Halt.Output
+    }
+    var n: usize = z.left
+    if n > input.len() - from {
+        n = input.len() - from
+    }
+    if n > out.len() - to {
+        n = out.len() - to
+    }
+    out[to..<(to + n)] = input[from..<(from + n)]
+    pos.* += n
+    end.* += n
+    z.left -= n
+    return null
+}
+
+fn (z: mut Inflater)->read_counts(input: []u8, pos: mut usize) ?Halt {
+    if !z.bits->want(14, input, mut pos) {
+        return Halt.Input
+    }
+    z.literals = usize(z.bits->take(5)) + 257
+    z.distances = usize(z.bits->take(5)) + 1
+    z.orders = usize(z.bits->take(4)) + 4
+    // From here on this block's lengths and tables take the place of the fixed ones.
+    z.fixed = false
+    // The format leaves room for more, which stand for nothing.
+    if z.literals > 286 || z.distances > 30 {
+        return Halt.Corrupt
+    }
+    z.seen = 0
+    z.phase = Phase.Order
+    return null
+}
+
+// The order in which a block gives the lengths of the code its code lengths are written in.
+const ORDER: [19]u8 = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]
+
+fn (z: mut Inflater)->read_order(input: []u8, pos: mut usize) ?Halt {
+    for z.seen < z.orders {
+        if !z.bits->want(3, input, mut pos) {
+            return Halt.Input
+        }
+        z.lengths[usize(ORDER[z.seen])] = u8(z.bits->take(3))
+        z.seen += 1
+    }
+    for i in z.orders..<19 {
+        z.lengths[usize(ORDER[i])] = 0
+    }
+    // Until the block's own codes are built, the table of distances holds this one, which is
+    // smaller than any of those.
+    if !build_order(mut z.away.entries, z.lengths[..<19]) {
+        return Halt.Corrupt
+    }
+    z.seen = 0
+    z.phase = Phase.Lengths
+    return null
+}
+
+fn (z: mut Inflater)->read_lengths(input: []u8, pos: mut usize) ?Halt {
+    let total: usize = z.literals + z.distances
+    for z.seen < total {
+        // One length, with the bits that say how often it repeats, is read whole or not at all.
+        var entry: u32 = z.away.entries[usize(u8.wrap(z.bits.word))]
+        var need = u64(entry & 63)
+        for need > z.bits.held {
+            if !z.bits->want(z.bits.held + 1, input, mut pos) {
+                return Halt.Input
+            }
+            entry = z.away.entries[usize(u8.wrap(z.bits.word))]
+            need = u64(entry & 63)
+        }
+        let code_bits = u64((entry >> 6) & 15)
+        let symbol: u32 = entry >> 10
+        z.bits->drop(code_bits)
+        if symbol < 16 {
+            z.lengths[z.seen] = u8(symbol)
+            z.seen += 1
+            continue
+        }
+        var value: u8 = 0
+        var times: usize = usize(z.bits->take(need - code_bits)) + 3
+        if symbol == 16 {
+            if z.seen == 0 {
+                return Halt.Corrupt
+            }
+            value = z.lengths[z.seen - 1]
+        } else if symbol == 18 {
+            times += 8
+        }
+        if times > total - z.seen {
+            return Halt.Corrupt
+        }
+        for i in 0..<times {
+            z.lengths[z.seen + i] = value
+        }
+        z.seen += times
+    }
+    // A block without a code for its end would have none.
+    if z.lengths[256] == 0 {
+        return Halt.Corrupt
+    }
+    if (
+        !build_distances(mut z.away.entries, z.lengths[z.literals..<total])
+        || !build_literals(mut z.literal.entries, z.lengths[..<z.literals])
+    ) {
+        return Halt.Corrupt
+    }
+    z.plain = PACK_AFTER
+    z.phase = Phase.Symbols
+    return null
+}
+
+fn (z: mut Inflater)->build_fixed() {
+    for i in 0..<144 {
+        z.lengths[i] = 8
+    }
+    for i in 144..<256 {
+        z.lengths[i] = 9
+    }
+    for i in 256..<280 {
+        z.lengths[i] = 7
+    }
+    for i in 280..<288 {
+        z.lengths[i] = 8
+    }
+    for i in 288..<320 {
+        z.lengths[i] = 5
+    }
+    if (
+        !build_literals(mut z.literal.entries, z.lengths[..<288])
+        || !build_distances(mut z.away.entries, z.lengths[288..])
+    ) {
+        panic("the fixed codes of deflate are whole")
+    }
+    // No two of these codes fit in the root, so there is nothing to pack.
+    z.plain = 0
+    z.fixed = true
+}
+
+// One literal, match or end of block, found in bits not yet dropped.
+enum Symbol {
+    // It needs more bits than there are.
+    Short,
+    Literal {
+        byte: u8,
+        used: u64,
+    },
+    Match {
+        length: usize,
+        distance: usize,
+        used: u64,
+    },
+    End {
+        used: u64,
+    },
+    Bad,
+}
+
+// The symbol at the front of `bits`. Bits past the held ones are 0, and an entry found with
+// them counts only if it needs none of them.
+fn (z: Inflater).find(bits: Bits) Symbol {
+    var word: u64 = bits.word
+    var used: u64 = 0
+    var entry: u32 = z.literal.entries[root_of(word)]
+    if entry >= (ODD | LINK) && entry < LITERAL {
+        used = u64(entry & 63)
+        word >>= used
+        entry = z.literal.entries[linked(entry, word)]
+    }
+    // A pair is taken apart: its second code may need more bits than there are.
+    var byte: ?u8 = null
+    if entry >= LITERAL {
+        byte = u8.wrap(entry >> 10)
+    } else if entry < ODD && entry >= ONE {
+        byte = u8.wrap(entry >> 19)
+    }
+    if byte != null {
+        let code = u64(z.lengths[usize(byte)])
+        if code > bits.held {
+            return Symbol.Short
+        }
+        return Symbol.Literal{ byte: byte, used: code }
+    }
+    let size = u64(entry & 63)
+    if used + size > bits.held {
+        return Symbol.Short
+    }
+    if entry >= ODD {
+        if (entry & ENDS) != 0 {
+            return Symbol.End{ used: used + size }
+        }
+        return Symbol.Bad
+    }
+    let length: usize = value_of(entry, word)
+    used += size
+    word >>= size
+    entry = z.away.entries[usize(u8.wrap(word))]
+    if (entry & LINK) != 0 {
+        let link = u64(entry & 63)
+        used += link
+        word >>= link
+        entry = z.away.entries[linked(entry, word)]
+    }
+    used += u64(entry & 63)
+    if used > bits.held {
+        return Symbol.Short
+    }
+    if entry >= ODD {
+        return Symbol.Bad
+    }
+    return Symbol.Match{ length: length, distance: value_of(entry, word), used: used }
+}
+
+// Room the fast loop needs for a turn: three pairs of literals, one more, a match of 258 bytes,
+// and what its last copy of 32 writes past that.
+const FAST_ROOM: usize = 304
+
+// Where a loop over symbols is, kept out of the decoder while it runs.
+struct Place {
+    bits: Bits,
+    pos: usize,
+    to: usize,
+}
+
+// Reads symbols while there is input and room to spare, and stops before the first one it
+// can't take: the careful loop goes on from there, and finds the block's end and all damage.
+fn (literal: Literals).read_fast(away: Distances, input: []u8, start: Place, out: mut []u8) Place {
+    var word: u64 = start.bits.word
+    // Only its lowest 6 bits count, so a whole entry can be taken from it.
+    var held: u64 = start.bits.held
+    var pos: usize = start.pos
+    var to: usize = start.to
+    for {
+        // Two tests, not one with `||`, which costs 5% more instructions: the accesses below then
+        // keep checks of these bounds.
+        let read: usize = pos + 8
+        let end: usize = to + FAST_ROOM
+        if read > input.len() {
+            break
+        }
+        if end > out.len() {
+            break
+        }
+        word |= u64.from_little_endian(input[pos..<read]) << (held & 63)
+        pos +%= usize(((held ^ 63) & 63) >> 3)
+        held |= 56
+        var entry: u32 = literal.entries[root_of(word)]
+        if entry >= LITERAL {
+            // Both bytes are always written, and the second counts only if there is one.
+            let room: mut []u8 = mut out[to..<end]
+            room[0] = u8.wrap(entry >> 10)
+            room[1] = u8.wrap(entry >> 18)
+            word >>= u64(entry) & 63
+            held -%= u64(entry)
+            let one: usize = literals_of(entry)
+            entry = literal.entries[root_of(word)]
+            if entry >= LITERAL {
+                room[one] = u8.wrap(entry >> 10)
+                room[one +% 1] = u8.wrap(entry >> 18)
+                word >>= u64(entry) & 63
+                held -%= u64(entry)
+                let two: usize = one +% literals_of(entry)
+                entry = literal.entries[root_of(word)]
+                if entry >= LITERAL {
+                    room[two] = u8.wrap(entry >> 10)
+                    room[two +% 1] = u8.wrap(entry >> 18)
+                    to +%= two +% literals_of(entry)
+                    word >>= u64(entry) & 63
+                    held -%= u64(entry)
+                    continue
+                }
+                to +%= two
+            } else {
+                to +%= one
+            }
+            let more: usize = pos + 8
+            if more > input.len() {
+                break
+            }
+            word |= u64.from_little_endian(input[pos..<more]) << (held & 63)
+            pos +%= usize(((held ^ 63) & 63) >> 3)
+            held |= 56
+        }
+        // Nothing is dropped before the whole match is known to be right.
+        var ahead: u64 = word
+        var used: u64 = 0
+        if entry >= ODD {
+            if (entry & LINK) == 0 {
+                break
+            }
+            used = u64(entry)
+            ahead >>= used & 63
+            entry = literal.entries[linked(entry, ahead)]
+            if entry >= LITERAL {
+                out[to] = u8.wrap(entry >> 10)
+                to +%= 1
+                used +%= u64(entry)
+                word >>= used & 63
+                held -%= used
+                continue
+            }
+            if entry >= ODD {
+                break
+            }
+        }
+        out[to] = u8.wrap(entry >> 19)
+        let begin: usize = to +% literals_of(entry)
+        let length: usize = value_of(entry & 0x7_FFFF, ahead)
+        ahead >>= u64(entry) & 63
+        used +%= u64(entry)
+        entry = away.entries[usize(u8.wrap(ahead))]
+        if entry >= ODD {
+            if (entry & LINK) == 0 {
+                break
+            }
+            used +%= u64(entry)
+            ahead >>= u64(entry) & 63
+            entry = away.entries[linked(entry, ahead)]
+            if entry >= ODD {
+                break
+            }
+        }
+        let distance: usize = value_of(entry, ahead)
+        if distance > begin {
+            break
+        }
+        used +%= u64(entry)
+        word = ahead >> (u64(entry) & 63)
+        held -%= used
+        copy_back(mut out, begin, distance, length)
+        to = begin +% length
+    }
+    // Whole bytes that weren't needed go back to the input.
+    let back: u64 = (held & 63) >> 3
+    held &= 7
+    return Place{
+        bits: Bits{ word: word & ((u64(1) << held) - 1), held: held },
+        pos: pos - usize(back),
+        to: to,
+    }
+}
+
+// Copies `length` bytes from `distance` back to `to`, and may write up to 31 more after them.
+fn copy_back(out: mut []u8, to: usize, distance: usize, length: usize) {
+    var from: usize = to - distance
+    var at: usize = to
+    let end: usize = to +% length
+    if distance < 16 {
+        // The bytes from `from` on repeat every `distance`: each copy doubles how many of them
+        // there are, until 16 don't overlap what they are copied to.
+        for at -% from < 16 {
+            let piece: u8x16 = u8x16.load(out[from..<(from + 16)])
+            piece.store(mut out[at..<(at + 16)])
+            at +%= at -% from
+        }
+    }
+    for at < end {
+        // Two steps of 16 bytes, as the first may write what the second reads.
+        let source: usize = from + 32
+        let target: usize = at + 32
+        if source > out.len() || target > out.len() {
+            panic("the caller leaves room for a whole match")
+        }
+        let low: u8x16 = u8x16.load(out[from..<(from + 16)])
+        low.store(mut out[at..<(at + 16)])
+        let high: u8x16 = u8x16.load(out[(from + 16)..<(from + 32)])
+        high.store(mut out[(at + 16)..<(at + 32)])
+        from = source
+        at = target
+    }
+}
+
+// Reads symbols one at a time, each whole or not at all.
+fn (z: mut Inflater)->read_symbols(
+    input: []u8,
+    pos: mut usize,
+    out: mut []u8,
+    end: mut usize,
+) ?Halt {
+    for {
+        // With whole bytes held, as after a wait for input, a symbol is read the careful way first.
+        if z.bits.held < 8 && input.len() - pos >= 8 && out.len() - end >= FAST_ROOM {
+            var stop: usize = input.len()
+            if z.plain != 0 && stop - pos > z.plain {
+                stop = pos + z.plain
+            }
+            let from: usize = pos
+            let start = Place{ bits: z.bits, pos: from, to: end }
+            let place: Place = z.literal.read_fast(z.away, input[..<stop], start, mut out)
+            z.bits = place.bits
+            pos.* = place.pos
+            end.* = place.to
+            if z.plain != 0 {
+                let read: usize = place.pos - from
+                if read + 16 < z.plain {
+                    z.plain -= read
+                } else {
+                    pack(mut z.literal.entries)
+                    z.plain = 0
+                }
+            }
+        }
+        let symbol: Symbol = z.find(z.bits)
+        match symbol {
+            Symbol.Short => {
+                if !z.bits->want(z.bits.held + 1, input, mut pos) {
+                    return Halt.Input
+                }
+            }
+            Symbol.Literal => {
+                if end == out.len() {
+                    return Halt.Output
+                }
+                out[end] = symbol.byte
+                end.* += 1
+                z.bits->drop(symbol.used)
+            }
+            Symbol.Match => {
+                if symbol.distance > end {
+                    return Halt.Corrupt
+                }
+                z.bits->drop(symbol.used)
+                z.left = symbol.length
+                z.distance = symbol.distance
+                z.phase = Phase.Copy
+                return null
+            }
+            Symbol.End => {
+                z.bits->drop(symbol.used)
+                z->end_block()
+                return null
+            }
+            Symbol.Bad => return Halt.Corrupt
+        }
+    }
+}
+
+fn (z: mut Inflater)->copy_match(out: mut []u8, end: mut usize) ?Halt {
+    for z.left > 0 {
+        let to: usize = end
+        if to == out.len() {
+            return Halt.Output
+        }
+        // At most the distance at a time, so no copy reads what it writes.
+        var n: usize = z.left
+        if n > z.distance {
+            n = z.distance
+        }
+        if n > out.len() - to {
+            n = out.len() - to
+        }
+        let from: usize = to - z.distance
+        out[to..<(to + n)] = out[from..<(from + n)]
+        end.* += n
+        z.left -= n
+    }
+    z.phase = Phase.Symbols
+    return null
+}

@@ -1,6 +1,6 @@
 # Encoding: values to and from data formats
 
-Part of the [design brief](README.md). Related: [Generics](generics.md) (interfaces, function values), [Errors](errors.md) (`try` never wraps), [Strings](strings.md) (a `String` may hold invalid UTF-8), [Memory](memory.md) (`own`), [HTTP](http.md) (a JSON body), [Modules](modules.md) (no code generation at build time), [Security](security.md#cryptography) (digests against deliberate changes).
+Part of the [design brief](README.md). Related: [Generics](generics.md) (interfaces, function values), [Errors](errors.md) (`try` never wraps), [Strings](strings.md) (a `String` may hold invalid UTF-8), [Memory](memory.md) (`own`), [HTTP](http.md) (a JSON body, a compressed one), [Modules](modules.md) (no code generation at build time), [Security](security.md#cryptography) (digests against deliberate changes).
 
 ## The design in one example
 
@@ -213,6 +213,20 @@ Its choices, which another format needn't copy: a struct and a map are both a ma
 ## `std::checksum`
 
 - **`std::checksum` catches accidental corruption, not deliberate changes**: `checksum::crc32` (IEEE: gzip, PNG, zip) and `checksum::crc32c` (Castagnoli: iSCSI, ext4), on the CPU's CRC instructions where it has them (x86-64's SSE4.2 and PCLMULQDQ, ARMv8's CRC32), found at run time since a release build is for the baseline CPU, and by a table in Kova elsewhere: about 1 GB/s by table, 15–25 GB/s by instruction over 4 KiB records. `std::Hash` is for map keys, seeded per process, and is never a stable digest.
+
+## `std::gzip`
+
+Compression in `std` is written in Kova, not wrapped C: a server needs it on its first day, and it shows what checked code reaches. gzip's reading half is built. zlib, raw deflate and zstd follow with the same names, and so do the writers.
+
+- **Whole data goes through a function, a stream through a `Reader`.** `gzip::decompress(bytes, limit)` takes bytes read by their own source's `read_all`, so a request stays whole for its answer. `gzip::Reader<R>.new(stream, limit)` is a `std::Reader` like any other, for a file, a body or lines. It has no `read_all`: that would be a second way to decode whole data, and would bound only the decoded side.
+- **The limit is on everything a `Reader` gives, set where it is made.** A few KB can decode to gigabytes. A loop that has to count is a loop that can forget to, and its small buffer makes it look safe in review. A stream that may be endless says `u64.MAX`, which a reviewer sees.
+- **`decompress` fails with `std::DecompressError`, not `std::IoError`.** `try` in a handler would otherwise turn a client's bad upload into the server's own failure (500). A `Reader` is a stream, so it fails as streams do, with two kinds added: `Corrupt` and `Unsupported`.
+- **After the last member the input must end.** Joined members are one stream, as `gunzip` has it; anything else is `Corrupt`, zeros included, as in Go. A `Reader` reads on to find out, which also lets an `http::Body` give its connection back. So a `Reader` is for a stream that ends with its data.
+- **An empty input is `Truncated`**, not an empty result: a failed download looks like that.
+- **`read` never waits while it holds decoded bytes**, so what a peer flushed arrives when it is sent, and the last bytes come before the look at what follows them. The checksum comes after the bytes, as in every streaming decoder, so only the final null says that they were right.
+- **Every `read` looks at whether its `io` has stopped, and so does every 64 blocks or members without output.** A 4 KB file can decode to 128 MB from memory, and empty blocks give nothing that a limit could count.
+- **madler/zlib 1.3.1 is what `tools/gzip_fuzz` compares with**: the same accept or refuse, for the same reason, and the same bytes, those before a failure included. Two kinds of damage are named earlier than zlib names them: a wrong first byte, and an empty code for the code lengths.
+- **The decoder does no I/O and isn't generic.** It takes slices and says what stopped it, so it is compiled once, in `std`, and a program compiles only the shell around its own stream. It writes into a buffer that holds its history too: the result itself, or 64 KiB of a stream whose later half moves down. A match is then a copy within one slice, and a `Reader` holds at most about 92 KiB: its two buffers begin at 4 KiB each and grow with the stream, beside 11 KiB of tables.
 
 ## Costs accepted
 

@@ -1,0 +1,88 @@
+import std
+import std::gzip
+import std::testing
+
+// A stream without end: `head`, then `body` over and over.
+struct Endless implements std::Reader {
+    head: List<u8>,
+    body: List<u8>,
+    at: usize,
+}
+
+fn (e: mut Endless)->read(buf: mut []u8, _: std::Io) ?[]u8!std::IoError in buf {
+    for b in mut buf {
+        if e.at < e.head.len() {
+            b.* = e.head[e.at]
+        } else {
+            b.* = e.body[(e.at - e.head.len()) % e.body.len()]
+        }
+        e.at += 1
+    }
+    return buf
+}
+
+// Reads until the time limit ends it, and gives how many bytes came.
+fn read_until_stopped(from: mut gzip::Reader<Endless>, io: std::Io) usize {
+    var buf = [65_536]u8.filled(0)
+    var n: usize = 0
+    for {
+        let part: ?[]u8!std::IoError = from->read(mut buf, io)
+        if part.error != null {
+            testing::expect(part.error == std::IoError.TimedOut)
+            return n
+        }
+        if part == null {
+            panic("an endless stream ended")
+        }
+        n += part.len()
+    }
+}
+
+test "input that never gives a byte is under the time limit" (io: std::Io) {
+    let head: [10]u8 = [0x1F, 0x8B, 8, 0, 0, 0, 0, 0, 0, 255]
+    // Members, and blocks of each kind, all empty.
+    var member: List<u8> = List<u8>.from(head)
+    member->append([3, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+    var fixed = Bits.new()
+    for _ in 0..<4 {
+        fixed->put(2, 3)
+        fixed->code(0, 7)
+    }
+    var dynamic = Bits.new()
+    for _ in 0..<8 {
+        dynamic->begin_runs(false)
+        dynamic->end_runs()
+    }
+    let streams: [4]Endless = [
+        Endless{ head: List<u8>.new(), body: own member, at: 0 },
+        Endless{ head: List<u8>.from(head), body: List<u8>.from([0, 0, 0, 0xFF, 0xFF]), at: 0 },
+        Endless{ head: List<u8>.from(head), body: own fixed.bytes, at: 0 },
+        Endless{ head: List<u8>.from(head), body: own dynamic.bytes, at: 0 },
+    ]
+    for stream in streams {
+        let own_stream = Endless{ head: stream.head.clone(), body: stream.body.clone(), at: 0 }
+        var from = gzip::Reader<Endless>.new(own own_stream, 0)
+        testing::expect(read_until_stopped(mut from, io.within(20ms)) == 0)
+    }
+}
+
+test "a small input with a huge output is under the time limit" (io: std::Io) {
+    // All matches: the byte before, 258 times, for each two bits.
+    var b = Bits.new()
+    b->put(0, 3)
+    b->align()
+    b->put(1, 16)
+    b->put(0xFFFE, 16)
+    b->put(0, 8)
+    b->begin_runs(true)
+    var head = List<u8>.from([0x1F, 0x8B, 8, 0, 0, 0, 0, 0, 0, 255])
+    // Up to a whole byte, after which every byte is four matches.
+    let begun: usize = b.bytes.len()
+    b->runs(8)
+    head->append(b.bytes[..<(begun + 1)].clone())
+    let body = List<u8>.from([b.bytes[begun]])
+    let stream = Endless{ head: own head, body: own body, at: 0 }
+    var from = gzip::Reader<Endless>.new(own stream, u64.MAX)
+    // How much comes in that time is the machine's; that it ends is what counts.
+    read_until_stopped(mut from, io.within(20ms))
+}

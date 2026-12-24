@@ -1,0 +1,247 @@
+// Decodes the inputs `reference.c` makes with `std::gzip`, in every way it has, and compares each with
+// madler/zlib: the same accept or refuse, for the same reason, and the same bytes, those
+// before a failure included. Run it by `fuzz.py`.
+import c
+import std
+import std::fs
+import std::gzip
+import std::stdout
+
+const INPUT_ROOM: usize = 4 * 1024 * 1024
+const OUTPUT_ROOM: usize = 256 * 1024 * 1024
+
+// `bytes` in pieces of random sizes, with a stop of the reader's `io` now and then.
+struct Pieces implements std::Reader {
+    bytes: List<u8>,
+    at: usize,
+    most: u64,
+    random: Random,
+}
+
+struct Random {
+    state: u64,
+}
+
+fn (r: mut Random)->below(n: u64) u64 {
+    r.state +%= 0x9E3779B97F4A7C15
+    var z: u64 = r.state
+    z = (z ^ (z >> 30)) *% 0xBF58476D1CE4E5B9
+    z = (z ^ (z >> 27)) *% 0x94D049BB133111EB
+    return (z ^ (z >> 31)) % n
+}
+
+fn (p: mut Pieces)->read(buf: mut []u8, _: std::Io) ?[]u8!std::IoError in buf {
+    if p.random->below(50) == 0 {
+        return std::IoError.TimedOut
+    }
+    var n: usize = 1 + usize(p.random->below(p.most))
+    if n > buf.len() {
+        n = buf.len()
+    }
+    if n > p.bytes.len() - p.at {
+        n = p.bytes.len() - p.at
+    }
+    if n == 0 {
+        return null
+    }
+    buf[..<n] = p.bytes[p.at..<(p.at + n)]
+    p.at += n
+    return buf[..<n]
+}
+
+enum Outcome implements std::Equality {
+    Whole,
+    Corrupt,
+    Truncated,
+    TooLarge,
+    Odd,
+}
+
+// Keeps the input in the working directory, and ends the run.
+fn fail(seed: u64, input: []u8, what: String, io: std::Io) !std::IoError {
+    let path = "gzip-fuzz-${seed}.gz"
+    var to = try fs::FileWriter.open(path, fs::IfExists.Truncate, io)
+    try to->write(input, io)
+    try stdout::print("seed ${seed}, kept as ${path}: ${what}\n", io)
+    panic("the decoders differ")
+}
+
+#c(never_blocks)
+fn make_input(seed: u64, input: mut []u8, seen: mut [8]u64) usize {
+    return c::fuzz_input(seed, mut input, input.len(), mut seen[0])
+}
+
+#c(never_blocks)
+fn ask_zlib(input: []u8, output: mut []u8, size: mut usize) i32 {
+    return c::fuzz_reference(input, input.len(), mut output, output.len(), mut size)
+}
+
+// Whether an input zlib finds cut short can still be a whole one's beginning. zlib refuses two
+// kinds later than it could, `std` at once: a first byte that isn't gzip's, and a code
+// for code lengths that has no codes. More bytes make zlib refuse those too, whatever they are.
+fn needs_more(input: []u8, length: usize, output: mut []u8, size: usize) bool {
+    var padded = List<u8>.from(input[..<length])
+    var corrupt: u32 = 0
+    for fill in [_]u8([0, 0x1F, 0x55, 0xFF]) {
+        padded->keep_first(length)
+        padded->append(List<u8>.filled(400, fill))
+        var again: usize = 0
+        let code: i32 = ask_zlib(padded, mut output[size..], mut again)
+        if code == c::REFERENCE_CORRUPT && again == size {
+            corrupt += 1
+        }
+    }
+    return corrupt < 4
+}
+
+fn main(args: []String, io: std::Io) !std::IoError {
+    if args.len() != 3 {
+        panic("usage: gzip_fuzz FIRST COUNT")
+    }
+    let first: ?u64 = u64.parse(args[1])
+    let count: ?u64 = u64.parse(args[2])
+    if first == null || count == null {
+        panic("FIRST and COUNT are numbers")
+    }
+    var input = List<u8>.filled(INPUT_ROOM, 0)
+    var output = List<u8>.filled(OUTPUT_ROOM, 0)
+    var seen = [8]u64.filled(0)
+    var whole: u64 = 0
+    var corrupt: u64 = 0
+    var truncated: u64 = 0
+    var limited: u64 = 0
+    var decoded: u64 = 0
+    for seed in first..<(first + count) {
+        let length: usize = make_input(seed, mut input, mut seen)
+        var size: usize = 0
+        let code: i32 = ask_zlib(input[..<length], mut output, mut size)
+        var want: Outcome = Outcome.Whole
+        // Whether `std` may call damaged what zlib calls cut short.
+        var early = false
+        if code == c::REFERENCE_CORRUPT {
+            want = Outcome.Corrupt
+            corrupt += 1
+        } else if code == c::REFERENCE_TRUNCATED {
+            want = Outcome.Truncated
+            truncated += 1
+            early = !needs_more(input, length, mut output, size)
+        } else {
+            whole += 1
+        }
+        decoded += u64(size)
+        var random = Random{ state: seed ^ 0xA5A5 }
+        var limit: usize = size + usize(random->below(3)) * 1000
+        if random->below(4) == 0 && size > 0 {
+            limit = usize(random->below(u64(size)))
+            want = Outcome.TooLarge
+            limited += 1
+        }
+        let bytes: []u8 = input[..<length]
+        try whole_data(seed, bytes, limit, want, early, output[..<size], io)
+        try stream(seed, bytes, limit, want, early, output[..<size], random, io)
+    }
+    try stdout::print(
+        "${count} inputs from ${first}: ${whole} whole, ${corrupt} corrupt, ${truncated} truncated, ${limited} over a limit; ${decoded} bytes decoded; members: ${seen[4]} by zlib, ${seen[3]} written block by block, ${seen[5]} damaged, ${seen[6]} of them given the right checksum, ${seen[7]} joined inputs; blocks: ${seen[0]} stored, ${seen[1]} fixed, ${seen[2]} dynamic\n",
+        io,
+    )
+}
+
+fn whole_data(
+    seed: u64,
+    bytes: []u8,
+    limit: usize,
+    want: Outcome,
+    early: bool,
+    output: []u8,
+    io: std::Io,
+) !std::IoError {
+    let data: List<u8>!std::DecompressError = gzip::decompress(bytes, limit)
+    var got: Outcome = Outcome.Whole
+    if data.error != null {
+        match data.error {
+            std::DecompressError.Corrupt => got = Outcome.Corrupt
+            std::DecompressError.Truncated => got = Outcome.Truncated
+            std::DecompressError.TooLarge => got = Outcome.TooLarge
+            std::DecompressError.Unsupported => got = Outcome.Odd
+        }
+    } else if data != output {
+        got = Outcome.Odd
+    }
+    if got != want && !(early && want == Outcome.Truncated && got == Outcome.Corrupt) {
+        try fail(
+            seed,
+            bytes,
+            "decompress(${bytes.len()} bytes, ${limit}): zlib ${want}, std ${got}",
+            io,
+        )
+    }
+}
+
+fn stream(
+    seed: u64,
+    bytes: []u8,
+    limit: usize,
+    want: Outcome,
+    early: bool,
+    output: []u8,
+    start: Random,
+    io: std::Io,
+) !std::IoError {
+    var random: Random = start
+    let sizes: [6]u64 = [1, 7, 300, 4096, 20000, 200000]
+    // A byte at a time only for small ones.
+    var least: u64 = 0
+    if bytes.len() > 5000 || output.len() > 50000 {
+        least = 3
+    }
+    let pieces = Pieces{
+        bytes: bytes.clone(),
+        at: 0,
+        most: sizes[usize(least + random->below(6 - least))],
+        random: Random{ state: random.state },
+    }
+    var from = gzip::Reader<Pieces>.new(own pieces, u64(limit))
+    let most: u64 = sizes[usize(least + random->below(6 - least))]
+    var buf = List<u8>.filled(usize(most), 0)
+    var at: usize = 0
+    var got: ?Outcome = null
+    for got == null {
+        let size: usize = 1 + usize(random->below(most))
+        let part: ?[]u8!std::IoError = from->read(mut buf[..<size], io)
+        if part.error != null {
+            match part.error {
+                std::IoError.TimedOut => {}
+                std::IoError.Corrupt => got = Outcome.Corrupt
+                std::IoError.UnexpectedEof => got = Outcome.Truncated
+                std::IoError.TooLarge => got = Outcome.TooLarge
+                _ => got = Outcome.Odd
+            }
+        } else if part == null {
+            got = Outcome.Whole
+        } else {
+            if (
+                part.len() == 0
+                || at + part.len() > output.len()
+                || part != output[at..<(at + part.len())]
+            ) {
+                got = Outcome.Odd
+            }
+            at += part.len()
+        }
+    }
+    var due: usize = output.len()
+    if want == Outcome.TooLarge {
+        due = limit
+    }
+    if got != want && !(early && want == Outcome.Truncated && got == Outcome.Corrupt) {
+        try fail(
+            seed,
+            bytes,
+            "Reader(${bytes.len()} bytes, ${limit}): zlib ${want}, std ${got}",
+            io,
+        )
+    }
+    if at != due {
+        try fail(seed, bytes, "Reader gave ${at} bytes of ${due} before ${want}", io)
+    }
+}

@@ -1,0 +1,214 @@
+import std::checksum
+
+// The gzip file whose deflated data is `raw`, which decodes to `plain`.
+pub fn framed(raw: []u8, plain: []u8) List<u8> {
+    var out = List<u8>.from([0x1F, 0x8B, 8, 0, 0, 0, 0, 0, 0, 255])
+    out->append(raw)
+    out->append(u32.to_little_endian(checksum::crc32(plain)))
+    out->append(u32.to_little_endian(u32.wrap(plain.len())))
+    return out
+}
+
+// Writes deflate bit by bit, as no compressor would.
+pub struct Bits {
+    pub bytes: List<u8>,
+    pub held: u32,
+}
+
+pub fn Bits.new() Bits {
+    return Bits{ bytes: List<u8>.new(), held: 0 }
+}
+
+// The low `n` bits of `value`, the lowest first.
+pub fn (b: mut Bits)->put(value: u32, n: u32) {
+    for i in 0..<n {
+        if b.held == 0 {
+            b.bytes->push(0)
+        }
+        let last: usize = b.bytes.len() - 1
+        b.bytes[last] |= u8((value >> i) & 1) << u8(b.held)
+        b.held = (b.held + 1) % 8
+    }
+}
+
+// A code of `n` bits, whose highest bit comes first.
+pub fn (b: mut Bits)->code(value: u32, n: u32) {
+    for i in (0..<n).reversed() {
+        b->put((value >> i) & 1, 1)
+    }
+}
+
+pub fn (b: mut Bits)->align() {
+    b.held = 0
+}
+
+// The start of a block whose only codes, of one bit each, are the end (1) and a length of 258
+// (0), and distance 1 (0): a match of 258 bytes is two bits.
+pub fn (b: mut Bits)->begin_runs(last: bool) {
+    b->put(u32(last), 1)
+    b->put(2, 2)
+    b->put(29, 5)  // 286 literals and lengths
+    b->put(0, 5)  // one distance
+    b->put(14, 4)  // 18 lengths of the code of lengths
+    // Codes 0 for 18 (a run of zeros) and 1 for 1.
+    for symbol in [_]u32([16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1]) {
+        b->put(u32(symbol == 18 || symbol == 1), 3)
+    }
+    b->code(1, 1)
+    b->put(138 - 11, 7)
+    b->code(1, 1)
+    b->put(118 - 11, 7)
+    b->code(0, 1)  // the end has one bit
+    b->code(1, 1)
+    b->put(28 - 11, 7)
+    b->code(0, 1)  // so has length 258
+    b->code(0, 1)  // and distance 1
+}
+
+// The start of a block with codes of its own, up to its code lengths, each of which `length`
+// writes: all 19 symbols of the code they are written in are there, the last six with 5 bits.
+pub fn (b: mut Bits)->begin_codes(last: bool, literals: u32, distances: u32) {
+    b->put(u32(last) + 4, 3)
+    b->put(literals - 257, 5)
+    b->put(distances - 1, 5)
+    b->put(15, 4)
+    for symbol in [_]u32([16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]) {
+        b->put(4 + u32(symbol > 12), 3)
+    }
+}
+
+pub fn (b: mut Bits)->length(bits: u32) {
+    if bits > 12 {
+        b->code(26 + bits - 13, 5)
+    } else {
+        b->code(bits, 4)
+    }
+}
+
+// `n` more times the length before, 3 to 6.
+pub fn (b: mut Bits)->length_again(n: u32) {
+    b->length(16)
+    b->put(n - 3, 2)
+}
+
+pub fn (b: mut Bits)->no_lengths(n: u32) {
+    for _ in 0..<n {
+        b->length(0)
+    }
+}
+
+// A code for 'a' of one bit (0), and two of two bits: the end (10) and `symbol` (11).
+pub fn (b: mut Bits)->three_codes(symbol: u32) {
+    b->no_lengths(97)
+    b->length(1)
+    b->no_lengths(255 - 97)
+    b->length(2)
+    b->no_lengths(symbol - 257)
+    b->length(2)
+}
+
+// `n` matches of 258 bytes, each a copy of the byte before it.
+pub fn (b: mut Bits)->runs(n: usize) {
+    for _ in 0..<n {
+        b->code(1, 1)
+        b->code(0, 1)
+    }
+}
+
+pub fn (b: mut Bits)->end_runs() {
+    b->code(0, 1)
+}
+
+// A gzip file of a few KB for each million zeros: one stored zero, then `n` times 258 more.
+pub fn bomb(n: usize) List<u8> {
+    var b = Bits.new()
+    b->put(0, 3)
+    b->align()
+    b->put(1, 16)
+    b->put(0xFFFE, 16)
+    b->put(0, 8)
+    b->begin_runs(true)
+    b->runs(n)
+    b->end_runs()
+    return framed(b.bytes, List<u8>.filled(1 + n * 258, 0))
+}
+
+// Deflated data beside what it decodes to, whose codes are reckoned here by rule: a decoder's
+// table with one wrong entry gives other bytes.
+pub struct Twin {
+    pub bits: Bits,
+    pub plain: List<u8>,
+}
+
+pub fn Twin.new() Twin {
+    return Twin{ bits: Bits.new(), plain: List<u8>.new() }
+}
+
+// A stored block of `n` bytes, at most 65,535, that don't repeat.
+pub fn (t: mut Twin)->stored(n: usize) {
+    t.bits->put(0, 3)
+    t.bits->align()
+    t.bits->put(u32(n), 16)
+    t.bits->put(u32(n) ^ 0xFFFF, 16)
+    var x: u32 = u32(n)
+    for _ in 0..<n {
+        x = x *% 1_103_515_245 +% 12_345
+        t.bits.bytes->push(u8(x >> 24))
+        t.plain->push(u8(x >> 24))
+    }
+}
+
+pub fn (t: mut Twin)->begin_fixed(last: bool) {
+    t.bits->put(u32(last) + 2, 3)
+}
+
+// A literal, or a length's symbol or the end's, in the fixed code.
+pub fn (t: mut Twin)->symbol(symbol: u32) {
+    if symbol < 144 {
+        t.bits->code(symbol + 0x30, 8)
+    } else if symbol < 256 {
+        t.bits->code(symbol - 144 + 0x190, 9)
+    } else if symbol < 280 {
+        t.bits->code(symbol - 256, 7)
+    } else {
+        t.bits->code(symbol - 280 + 0xC0, 8)
+    }
+}
+
+pub fn (t: mut Twin)->literal(byte: u8) {
+    t->symbol(u32(byte))
+    t.plain->push(byte)
+}
+
+pub fn (t: mut Twin)->repeat(length: u32, distance: u32) {
+    if length == 258 {
+        t->symbol(285)
+    } else if length < 11 {
+        t->symbol(257 + length - 3)
+    } else {
+        // Four symbols for each number of extra bits.
+        var extra: u32 = 1
+        for length - 3 >= (u32(8) << extra) {
+            extra += 1
+        }
+        let past: u32 = length - 3 - (u32(4) << extra)
+        t->symbol(261 + 4 * extra + (past >> extra))
+        t.bits->put(past & ((u32(1) << extra) - 1), extra)
+    }
+    let back: u32 = distance - 1
+    if back < 4 {
+        t.bits->code(back, 5)
+    } else {
+        // Two symbols for each.
+        var extra: u32 = 1
+        for back >= (u32(4) << extra) {
+            extra += 1
+        }
+        t.bits->code(2 * extra + (back >> extra), 5)
+        t.bits->put(back & ((u32(1) << extra) - 1), extra)
+    }
+    for _ in 0..<length {
+        let byte: u8 = t.plain[t.plain.len() - usize(distance)]
+        t.plain->push(byte)
+    }
+}

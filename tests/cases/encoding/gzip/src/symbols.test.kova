@@ -1,0 +1,279 @@
+import std
+import std::gzip
+import std::testing
+
+struct Bytes implements std::Reader {
+    left: List<u8>,
+    most: usize,
+}
+
+fn (b: mut Bytes)->read(buf: mut []u8, _: std::Io) ?[]u8!std::IoError in buf {
+    var n: usize = b.left.len()
+    if n == 0 {
+        return null
+    }
+    if n > b.most {
+        n = b.most
+    }
+    if n > buf.len() {
+        n = buf.len()
+    }
+    buf[..<n] = b.left[..<n]
+    b.left->drop_first(n)
+    return buf[..<n]
+}
+
+// What a `Reader` gives of `gz`, whose stream gives at most `most` bytes at a time.
+fn streamed(gz: []u8, most: usize, io: std::Io) List<u8>!std::IoError {
+    var from = gzip::Reader<Bytes>.new(Bytes{ left: gz.clone(), most: most }, u64.MAX)
+    var out = List<u8>.new()
+    var buf = [10_000]u8.filled(0)
+    for let part = try from->read(mut buf, io) {
+        out->append(part)
+    }
+    return out
+}
+
+// Both ways to decode `gz` give `plain`. Of a stream that comes byte by byte every symbol is read
+// by the careful loop, and of the others nearly all by the fast one.
+fn expect_right(gz: []u8, plain: []u8, io: std::Io) !std::IoError {
+    let whole: List<u8>!std::DecompressError = gzip::decompress(gz, plain.len())
+    testing::expect(whole.error == null && whole == plain)
+    for most in [_]usize([1, 5000]) {
+        testing::expect(try streamed(gz, most, io) == plain)
+    }
+}
+
+fn expect_damaged(gz: []u8, io: std::Io) {
+    testing::expect(gzip::decompress(gz, usize.MAX).error == std::DecompressError.Corrupt)
+    for most in [_]usize([1, 5000]) {
+        testing::expect(streamed(gz, most, io).error == std::IoError.Corrupt)
+    }
+}
+
+test "every length and every distance symbol, at both of its ends" (sim: testing::World) {
+    // The farthest distance needs all of the window, which a `Reader` moves three times here.
+    var t = Twin.new()
+    t->stored(33_000)
+    t->begin_fixed(true)
+    var length: u32 = 3
+    for _ in 0..<13 {
+        var low: u32 = 1
+        for symbol in 0..<30 {
+            var high: u32 = low
+            if symbol >= 4 {
+                high = low + (u32(1) << u32(symbol / 2 - 1)) - 1
+            }
+            for distance in [low, high] {
+                for n in 0..<(length % 4) {
+                    t->literal(u8(n * 70 + length % 40))
+                }
+                t->repeat(length, distance)
+                length += 1
+                if length > 258 {
+                    length = 3
+                }
+            }
+            low = high + 1
+        }
+        testing::expect(low == 32_769)
+    }
+    t->symbol(256)
+    testing::expect(t.plain.len() > 3 * 32_768)
+    try expect_right(framed(t.bits.bytes, t.plain), t.plain, sim.io())
+}
+
+test "every short distance, for matches of each number of copies" (sim: testing::World) {
+    var t = Twin.new()
+    t->stored(300)
+    t->begin_fixed(true)
+    for distance in 1..=66 {
+        for length in [_]u32([3, 16, 17, 32, 33, 64, 65, 100, 258]) {
+            t->literal(u8(distance))
+            t->repeat(length, u32(distance))
+        }
+    }
+    t->symbol(256)
+    try expect_right(framed(t.bits.bytes, t.plain), t.plain, sim.io())
+}
+
+test "a stored block after any number of bits" (sim: testing::World) {
+    for literals in 0..<8 {
+        var t = Twin.new()
+        t->begin_fixed(false)
+        // Nine bits each.
+        for i in 0..<literals {
+            t->literal(u8(200 + i))
+        }
+        t->symbol(256)
+        t->stored(20)
+        t->begin_fixed(true)
+        t->repeat(20, 20)
+        t->symbol(256)
+        try expect_right(framed(t.bits.bytes, t.plain), t.plain, sim.io())
+    }
+}
+
+test "a match reaches its own member's first byte and no further" (sim: testing::World) {
+    for own_size in [_]usize([10, 5000, 30_000]) {
+        for past in 0..<2 {
+            // A `Reader` moves its window in the middle of this member, or before its match.
+            var first = Twin.new()
+            first->stored(62_000)
+            first->begin_fixed(true)
+            first->symbol(256)
+            var t = Twin.new()
+            // One byte too far is the last member's: not even the checksum would be wrong.
+            if past == 1 {
+                t.plain->push(first.plain[61_999])
+            }
+            t->stored(own_size)
+            t->begin_fixed(true)
+            t->repeat(100, u32(own_size + past))
+            for _ in 0..<50 {
+                t->literal('x')
+            }
+            t->symbol(256)
+            var gz: List<u8> = framed(first.bits.bytes, first.plain)
+            gz->append(framed(t.bits.bytes, t.plain[past..]))
+            if past == 0 {
+                first.plain->append(own t.plain)
+                try expect_right(gz, first.plain, sim.io())
+            } else {
+                expect_damaged(gz, sim.io())
+            }
+        }
+    }
+}
+
+test "fixed codes that stand for nothing" (sim: testing::World) {
+    // Lengths 286 and 287, and distances 30 and 31, among literals enough for the fast loop.
+    for bad in [_]u32([286, 287, 30, 31]) {
+        var t = Twin.new()
+        t->begin_fixed(true)
+        for _ in 0..<400 {
+            t->literal('a')
+        }
+        if bad > 256 {
+            t->symbol(bad)
+            t.bits->code(0, 5)
+        } else {
+            t->symbol(257)
+            t.bits->code(bad, 5)
+        }
+        for _ in 0..<400 {
+            t->literal('a')
+        }
+        t->symbol(256)
+        expect_damaged(framed(t.bits.bytes, t.plain), sim.io())
+    }
+}
+
+test "the farthest distance, just after a `Reader` moves its window" (sim: testing::World) {
+    // It moves once less than 1 KiB of its 64 is left, or when all of it is full.
+    for size in [_]usize([64_511, 64_512, 64_513, 65_535, 65_536, 65_537]) {
+        var t = Twin.new()
+        t->stored(size - 5)
+        t->begin_fixed(true)
+        for i in 0..<5 {
+            t->literal(u8(i))
+        }
+        t->repeat(258, 32_768)
+        t->symbol(256)
+        try expect_right(framed(t.bits.bytes, t.plain), t.plain, sim.io())
+    }
+}
+
+test "at most 286 codes for literals and lengths, and 30 for distances" (sim: testing::World) {
+    for literals in [_]u32([286, 287]) {
+        for distances in [_]u32([30, 31]) {
+            var b = Bits.new()
+            b->begin_codes(true, literals, distances)
+            b->three_codes(literals - 1)
+            b->length(1)
+            b->no_lengths(distances - 1)
+            b->code(0, 1)
+            b->code(2, 2)
+            let gz: List<u8> = framed(b.bytes, "a")
+            if literals == 286 && distances == 30 {
+                try expect_right(gz, "a", sim.io())
+            } else {
+                expect_damaged(gz, sim.io())
+            }
+        }
+    }
+}
+
+test "a repeated length goes from one code to the next, and not past the last" (
+    sim: testing::World,
+) {
+    for past in [_]u32([0, 1]) {
+        var b = Bits.new()
+        b->begin_codes(true, 286, 8)
+        b->no_lengths(97)
+        b->length(1)
+        b->no_lengths(255 - 97)
+        b->length(2)
+        b->no_lengths(27)
+        // Two lengths of 3 bits, and eight distances.
+        b->length(3)
+        b->length_again(6)
+        b->length_again(3 + past)
+        // 'a', then 258 of them, 1 back.
+        b->code(0, 1)
+        b->code(7, 3)
+        b->code(0, 3)
+        b->code(2, 2)
+        let plain = List<u8>.filled(259, 'a')
+        if past == 0 {
+            try expect_right(framed(b.bytes, plain), plain, sim.io())
+        } else {
+            expect_damaged(framed(b.bytes, plain), sim.io())
+        }
+    }
+}
+
+test "a block without a code for its end is refused before it gives anything" {
+    var b = Bits.new()
+    b->begin_codes(true, 257, 1)
+    b->no_lengths(97)
+    b->length(1)
+    b->length(1)
+    b->no_lengths(256 - 98 + 1)
+    b->put(0, 16)
+    let gz: List<u8> = framed(b.bytes, "")
+    testing::expect(gzip::decompress(gz, 0).error == std::DecompressError.Corrupt)
+}
+
+test "the longest match, at any place near the end of the room" {
+    // Enough of one block that two codes are taken at once.
+    var begun = Bits.new()
+    begun->begin_codes(true, 286, 9)
+    begun->three_codes(285)
+    // Distances from 17 on, by three extra bits: every copy is of 32 bytes.
+    begun->no_lengths(8)
+    begun->length(1)
+    begun->put(0, 16)
+    let head: usize = begun.bytes.len()
+    begun.bytes->append(List<u8>.filled(6000, 0))
+    let sure: usize = 16 + 8 * (begun.bytes.len() - head)
+    for before in 0..<6 {
+        for after in 0..<40 {
+            var b = Bits{ bytes: begun.bytes.clone(), held: begun.held }
+            b->put(0, u32(before))
+            b->code(3, 2)
+            b->code(0, 1)
+            b->put(0, 3)
+            for _ in 0..<after {
+                b->put(0, 1)
+            }
+            b->code(2, 2)
+            let plain = List<u8>.filled(sure + usize(before) + 258 + usize(after), 'a')
+            // An empty member behind it leaves the fast loop input to go on with.
+            var gz: List<u8> = framed(b.bytes, plain)
+            gz->append(framed([3, 0], []))
+            let got: List<u8>!std::DecompressError = gzip::decompress(gz, plain.len())
+            testing::expect(got.error == null && got == plain)
+        }
+    }
+}

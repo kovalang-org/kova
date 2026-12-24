@@ -2,8 +2,8 @@
 id: files-and-os
 title: Files, Paths, Flags, Env, and Processes
 section: recipes
-summary: std::fs, std::path, std::flags, std::env, std::process and std::tty, each with a recipe
-aliases: [file, files, fs, read, write, filesystem, stream, lines, readline, stdin, buffered, draft, atomic, fsync, durable, crash, lock, flock, walk, dir, mkdir, symlink, tempdir, path, join, flags, cli, args, argv, getopt, env, environment, getenv, process, subprocess, exec, command, pipe, shell, tty, terminal, password, raw mode, permissions, umask]
+summary: std::fs, std::gzip, std::path, std::flags, std::env, std::process and std::tty, each with a recipe
+aliases: [file, files, fs, read, write, filesystem, stream, lines, readline, stdin, buffered, gzip, gunzip, gz, compressed, compression, decompress, inflate, deflate, zlib, draft, atomic, fsync, durable, crash, lock, flock, walk, dir, mkdir, symlink, tempdir, path, join, flags, cli, args, argv, getopt, env, environment, getenv, process, subprocess, exec, command, pipe, shell, tty, terminal, password, raw mode, permissions, umask]
 section_aliases:
   reading-files: ["files-and-os#files"]
 ---
@@ -12,6 +12,7 @@ section_aliases:
 
 - [Reading Files](#reading-files): Open a `FileReader`; bound a whole-file read with a byte limit.
 - [Reading Lines](#reading-lines): Use a `BufferedReader` for line-by-line input; clone a line to keep it.
+- [Compressed Files](#compressed-files): Read gzip data whole or as a stream, always with a limit on what it decodes to.
 - [Writing Files](#writing-files): Open a `FileWriter` or use a `Draft` to replace a file; `fs::sync_dir` makes new names survive a crash.
 - [Directories](#directories): Stat, list or walk directories; use `try` to stop a walk on error.
 - [Paths](#paths): `std::path` manipulates `/`-separated names without touching disk.
@@ -55,6 +56,78 @@ pub fn matching_lines(path: String, prefix: String, io: std::Io) List<String>!st
     return kept
 }
 ```
+
+## Compressed Files
+
+- `gzip::decompress(bytes, limit) List<u8>!std::DecompressError` decodes data you hold. `gzip::Reader<R>.new(own stream, limit)` is a `std::Reader` of what any stream decodes to, for a file too large to hold, for lines, or for data as it arrives.
+- **`limit` is the most bytes it may decode to, all told.** A few KB can decode to gigabytes, so name what you accept from a user. `u64.MAX` says that you trust the file. A `Reader` needs no count of its own in the loop: past the limit, `read` fails with `TooLarge`.
+- `decompress` gives nothing if the data is bad: `Corrupt` (damaged, or not gzip), `Truncated` (cut short, or empty) or `TooLarge`. These aren't `std::IoError`, so `try` can't pass a user's bad upload on as a failure of your program: test the error and answer it.
+- A `Reader` fails with `std::IoError`: `Corrupt`, `UnexpectedEof` for data cut short, `TooLarge`, or its stream's own error. It gives bytes before it has seen the checksum behind them: only the null at the end says that all were right, so keep a result (`finish` a draft, commit) after the loop, not in it.
+- Joined gzip files read as one, as `gunzip` reads them. Anything else after the data is `Corrupt`. A `Reader` reads its stream to the end, so on a connection that stays open give it only the bytes that belong to it.
+- `std` has no gzip writer and no zlib, raw deflate, zstd or brotli yet.
+
+Read a whole file, both sizes bounded:
+
+```kova
+import std
+import std::fs
+import std::gzip
+
+pub fn load(path: String, io: std::Io) List<u8>!std::IoError {
+    var file = try fs::FileReader.open(path, io)
+    let packed_bytes: String = try file->read_all(16 * 1024 * 1024, io)
+    let data: List<u8>!std::DecompressError = gzip::decompress(packed_bytes, 64 * 1024 * 1024)
+    if data.error == std::DecompressError.TooLarge {
+        return std::IoError.TooLarge
+    }
+    if data.error != null {
+        return std::IoError.Corrupt
+    }
+    return data
+}
+```
+
+Read the lines of a log you trust, of any length:
+
+```kova
+import std
+import std::fs
+import std::gzip
+
+pub fn count_errors(path: String, io: std::Io) u64!std::IoError {
+    let file: fs::FileReader = try fs::FileReader.open(path, io)
+    let log = gzip::Reader<fs::FileReader>.new(own file, u64.MAX)
+    var lines = std::BufferedReader<gzip::Reader<fs::FileReader>>.new(own log)
+    var errors: u64 = 0
+    for let line = try lines->read_line(64 * 1024, io) {
+        if line.contains(" error ") {
+            errors += 1
+        }
+    }
+    return errors
+}
+```
+
+Save a compressed upload to disk. The file appears only if all of it was right:
+
+```kova
+import std
+import std::fs
+import std::gzip
+import std::http
+
+pub fn save(body: own http::Body, path: String, io: std::Io) !std::IoError {
+    var from = gzip::Reader<http::Body>.new(own body, 100 * 1024 * 1024)
+    var draft = try fs::Draft.open_private(path, io)
+    var buf = [8192]u8.filled(0)
+    for let part = try from->read(mut buf, io) {
+        try draft->write(part, io)
+    }
+    try (own draft).finish(io)
+}
+```
+
+A small compressed request that is answered from memory: read `req.body` with its own `read_all`, call `decompress`, and answer 413 for `TooLarge` and 400 for the rest.
 
 ## Writing Files
 

@@ -1,0 +1,116 @@
+// gzip (RFC 1952), the format of `.gz` files and of HTTP's `content-encoding: gzip`: whole
+// data by `gzip::decompress(bytes, limit)`, a stream by `gzip::Reader<R>.new(stream, limit)`.
+// A few KB can decode to gigabytes, so both take the most bytes they may give.
+import std
+import std::os
+
+// All that the gzip data `bytes` decodes to, or an error and none of it: more than `limit` bytes
+// are `TooLarge`. gzip files joined one after another are one, as `cat` makes them. After the last
+// one nothing may follow, not even zeros. For input too large to hold, or that arrives in pieces,
+// use a `gzip::Reader`. It is computation without a wait, so a large one belongs in a
+// `taskgroup (cpu)`.
+// Also: Python "gzip.decompress", Node "zlib.gunzipSync", Go "gzip.NewReader", Rust "flate2::read::MultiGzDecoder".
+pub fn decompress(bytes: []u8, limit: usize) List<u8>!std::DecompressError {
+    var decoder = Members.new()
+    var out = List<u8>.new()
+    var read: usize = 0
+    var wrote: usize = 0
+    for {
+        // As much at a time as leaves its checksum in the CPU's cache.
+        var end: usize = out.len()
+        if end - wrote > PIECE {
+            end = wrote + PIECE
+        }
+        let step: Step = decoder->step(bytes[read..], mut out[..<end], wrote)
+        read += step.read
+        wrote += step.wrote
+        match step.halt {
+            Halt.Input => {
+                if !decoder.may_end() {
+                    return std::DecompressError.Truncated
+                }
+                out->keep_first(wrote)
+                return out
+            }
+            Halt.Output => {
+                if wrote == limit {
+                    return std::DecompressError.TooLarge
+                }
+            }
+            Halt.Pause => {}
+            Halt.End, Halt.Corrupt => return std::DecompressError.Corrupt
+        }
+        if out.len() - wrote < ROOM && out.len() < limit {
+            out->append_filled(growth(bytes, out.len(), limit), 0)
+        }
+    }
+}
+
+const PIECE: usize = 128 * 1024
+
+// How many bytes to add to a result of `size` bytes that is full: first what the input's last
+// four bytes claim, if that isn't more than data of its size often decodes to, then as many as
+// it has.
+fn growth(bytes: []u8, size: usize, limit: usize) usize {
+    var more: usize = size
+    if size == 0 {
+        more = usize(u32.from_little_endian(bytes[(bytes.len() - 4)..])) + ROOM
+        if more / 32 > bytes.len() {
+            more = bytes.len() * 32
+        }
+    }
+    if more > limit - size {
+        return limit - size
+    }
+    return more
+}
+
+// The bytes a gzip stream decodes to, read from the stream it owns: a file, an `http::Body`,
+// any `std::Reader`. It reads that stream to its end, joined gzip files included, and takes
+// anything else after the data for damage; so give it a stream that ends where the data does,
+// not a connection that goes on. For lines, put it in a `std::BufferedReader`.
+pub struct Reader<R: std::Reader> implements std::Reader {
+    from: R,
+    decoded: Decoded<Members>,
+}
+
+// A reader of what `stream` decodes to. It gives at most `limit` bytes in all, then
+// `std::IoError.TooLarge`: name the most a user may send, or `u64.MAX` for a file you trust.
+// Also: Go "gzip.NewReader", Rust "flate2::read::MultiGzDecoder", Python "gzip.open", Node "zlib.createGunzip".
+pub fn Reader<R>.new(stream: own R, limit: u64) Reader<R> {
+    return Reader<R>{ from: own stream, decoded: Decoded<Members>.new(Members.new(), limit) }
+}
+
+// Puts the next decoded bytes in `buf` and gives the filled prefix, at least one byte, or null at the
+// end. It gives what it has decoded before it waits for more. Bytes come before their checksum
+// is checked, so only null says that all were right. Damaged data fails with
+// `std::IoError.Corrupt`, data cut short with `std::IoError.UnexpectedEof`, more than the
+// limit with `std::IoError.TooLarge`. A failure sticks, unless `io` stopped: after that the next
+// call carries on. A `buf` of no bytes panics.
+#must_use
+pub fn (from: mut Reader<R>)->read(buf: mut []u8, io: std::Io) ?[]u8!std::IoError in buf {
+    if buf.len() == 0 {
+        panic("input->read(mut buf, io) with a `buf` of no bytes, which can hold none: give it room, as `List<u8>.filled(4096, 0)`")
+    }
+    for {
+        try std::IoError.of(os::stopped(io.stop()))
+        let next: Next = from.decoded->next(mut buf)
+        match next {
+            Next.Give => return buf[..<next.count]
+            Next.End => return null
+            Next.Fail => return next.why
+            Next.Again => {}
+            Next.Read => {
+                let got: ?[]u8!std::IoError = from.from->read(mut from.decoded.input, io)
+                if got.error != null {
+                    return from.decoded->fail(got.error)
+                }
+                if got == null {
+                    from.decoded->came(null)
+                } else {
+                    from.decoded->came(got.len())
+                }
+            }
+        }
+    }
+}

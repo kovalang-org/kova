@@ -1,0 +1,192 @@
+import std
+import std::fs
+import std::gzip
+import std::hex
+import std::testing
+
+fn load(name: String, io: std::Io) List<u8>!std::IoError {
+    var file = try fs::FileReader.open("testdata/${name}", io)
+    return List<u8>.from(try file->read_all(1024 * 1024, io))
+}
+
+test "files that gzip made, at three levels" (sim: testing::World) {
+    let plain: List<u8> = try load("log.txt", sim.io())
+    for level in [_]u32([1, 6, 9]) {
+        let gz: List<u8> = try load("log-${level}.gz", sim.io())
+        testing::expect(try gzip::decompress(gz, plain.len()) == plain)
+    }
+}
+
+test "a header with every optional field" (sim: testing::World) {
+    let plain: List<u8> = try load("log.txt", sim.io())
+    var gz: List<u8> = try load("fields.gz", sim.io())
+    testing::expect(try gzip::decompress(gz, 3000) == plain[..<3000])
+    // The header's own checksum covers its comment.
+    gz[30] ^= 1
+    testing::expect(gzip::decompress(gz, 3000).error == std::DecompressError.Corrupt)
+}
+
+test "every prefix of a file is cut short" (sim: testing::World) {
+    let gz: List<u8> = try load("fields.gz", sim.io())
+    for n in 0..<gz.len() {
+        testing::expect(gzip::decompress(gz[..<n], 5000).error == std::DecompressError.Truncated)
+    }
+}
+
+test "joined files are one, and nothing else may follow" (sim: testing::World) {
+    let gz: List<u8> = try load("fields.gz", sim.io())
+    var joined: List<u8> = gz.clone()
+    joined->append(gz.clone())
+    joined->append(framed([3, 0], []))
+    let both: List<u8> = try gzip::decompress(joined, 6000)
+    testing::expect(both.len() == 6000 && both[..<3000] == both[3000..])
+    testing::expect(gzip::decompress(joined, 5999).error == std::DecompressError.TooLarge)
+    for tail in [[_]u8([0, 0]), [0x1F, 0], [0x1E, 0x8B], [0x1F, 0x8B]] {
+        var more: List<u8> = gz.clone()
+        more->append(tail)
+        var why: std::DecompressError = std::DecompressError.Corrupt
+        if tail == [0x1F, 0x8B] {
+            why = std::DecompressError.Truncated
+        }
+        testing::expect(gzip::decompress(more, 6000).error == why)
+        more->pop()
+        if tail[0] == 0x1F {
+            why = std::DecompressError.Truncated
+        }
+        testing::expect(gzip::decompress(more, 6000).error == why)
+    }
+}
+
+test "nothing at all is cut short, and other formats are damaged" {
+    testing::expect(gzip::decompress([], 10).error == std::DecompressError.Truncated)
+    testing::expect(gzip::decompress("P", 10).error == std::DecompressError.Corrupt)
+    testing::expect(gzip::decompress("{\"id\": 1}", 10).error == std::DecompressError.Corrupt)
+    // zlib's format, which HTTP calls deflate.
+    let zlib: [8]u8 = [0x78, 0x9C, 3, 0, 0, 0, 0, 1]
+    testing::expect(gzip::decompress(zlib, 10).error == std::DecompressError.Corrupt)
+    // Another method than deflate, and a flag no one has given a meaning.
+    var empty: List<u8> = framed([3, 0], [])
+    testing::expect((try gzip::decompress(empty, 0)).len() == 0)
+    empty[2] = 7
+    testing::expect(gzip::decompress(empty, 0).error == std::DecompressError.Corrupt)
+    empty[2] = 8
+    empty[3] = 0x20
+    testing::expect(gzip::decompress(empty, 0).error == std::DecompressError.Corrupt)
+}
+
+test "a wrong checksum or length" (sim: testing::World) {
+    let gz: List<u8> = try load("log-6.gz", sim.io())
+    for back in 1..=8 {
+        var wrong: List<u8> = gz.clone()
+        wrong[gz.len() - back] ^= 0x10
+        testing::expect(gzip::decompress(wrong, 100_000).error == std::DecompressError.Corrupt)
+    }
+}
+
+fn raw(text: String) List<u8>!std::DecodeError {
+    var digits = ""
+    for word in text.words() {
+        digits->append(word)
+    }
+    return try hex::decode(digits)
+}
+
+test "deflate that breaks each rule" {
+    for text in [
+        "06",  // no such kind of block
+        "00 00 00 00 00",  // a stored length without its complement
+        "fc 00 00",  // too many codes for literals and distances
+        "04 00 fe ff",  // too many codes for the lengths
+        "04 00 24 49 00",  // a repeat with nothing before it
+        "04 00 24 e9 ff ff",  // a repeat past the last length
+        "04 00 24 e9 ff 6d",  // no code for the block's end
+        "04 80 49 92 24 49 92 24 71 ff ff 93 11 00",  // too many literal codes
+        "04 80 49 92 24 49 92 24 0f b4 ff ff c3 84",  // too many distance codes
+        "04 c0 81 08 00 00 00 00 20 7f eb 0b 00 00",  // bits that are no literal code
+        "02 7e ff ff",  // a distance code without a distance
+        "0c c0 81 00 00 00 00 00 90 ff 6b 04 00",  // a match from before the start
+    ] {
+        let gz: List<u8> = framed(try raw(text), [])
+        testing::expect(gzip::decompress(gz, 1000).error == std::DecompressError.Corrupt)
+    }
+}
+
+test "deflate that is odd but right" {
+    let zeros = List<u8>.filled(518, 0)
+    let empty: List<u8> = try raw("05 c0 21 0d 00 00 00 80 b0 fe 6d 2f 91 6c")
+    testing::expect((try gzip::decompress(framed(empty, []), 0)).len() == 0)
+    // Codes of 15 bits.
+    let long: List<u8> = try raw(
+        "05 e0 81 91 24 cb b2 2c 49 e2 0f 2e 8b 9a 47 56 9f fb fe ec d2 ff 1f",
+    )
+    testing::expect((try gzip::decompress(framed(long, []), 0)).len() == 0)
+    // Every extra bit of a length, and of a distance.
+    let length: List<u8> = try raw("ed c0 01 01 00 00 00 40 20 ff 57 1b 42 2c 4f")
+    let some: []u8 = zeros[..<516]
+    testing::expect(try gzip::decompress(framed(length, some), 516) == some)
+    let distance: List<u8> = try raw(
+        "ed cf c1 b1 2c 47 10 c4 30 fa 6f 35 1d 01 82 59 3d fb be 2e 2a fc 0f 0c",
+    )
+    testing::expect(try gzip::decompress(framed(distance, zeros), 518) == zeros)
+}
+
+test "a bomb stops at the limit" {
+    let gz: List<u8> = bomb(40_000)
+    testing::expect(gz.len() < 11_000)
+    let size: usize = 1 + 40_000 * 258
+    for limit in [_]usize([0, 1, 2, 1000, 65_536, 1_000_000, size - 1]) {
+        testing::expect(gzip::decompress(gz, limit).error == std::DecompressError.TooLarge)
+    }
+    testing::expect((try gzip::decompress(gz, size)).len() == size)
+    testing::expect((try gzip::decompress(gz, usize.MAX)).len() == size)
+}
+
+test "a length field that lies is only a hint" {
+    // The first member's data is long, the last one's length is what is claimed.
+    var gz: List<u8> = bomb(5000)
+    gz->append(framed([3, 0], []))
+    testing::expect((try gzip::decompress(gz, usize.MAX)).len() == 1 + 5000 * 258)
+    var small: List<u8> = framed([3, 0], [])
+    for back in 1..=4 {
+        small[small.len() - back] = 0xFF
+    }
+    testing::expect(gzip::decompress(small, usize.MAX).error == std::DecompressError.Corrupt)
+}
+
+test "many empty members and blocks" {
+    var members = List<u8>.new()
+    for _ in 0..<1000 {
+        members->append(framed([3, 0], []))
+    }
+    testing::expect((try gzip::decompress(members, 0)).len() == 0)
+    var blocks = Bits.new()
+    for i in 0..<1000 {
+        // Fixed and stored ones in turn.
+        if i % 2 == 0 {
+            blocks->put(2, 3)
+            blocks->code(0, 7)
+        } else {
+            blocks->put(0, 3)
+            blocks->align()
+            blocks->put(0, 16)
+            blocks->put(0xFFFF, 16)
+        }
+    }
+    blocks->put(3, 3)
+    blocks->code(0, 7)
+    testing::expect((try gzip::decompress(framed(blocks.bytes, []), 0)).len() == 0)
+}
+
+test "what each error says" {
+    for e in [
+        std::DecompressError.Corrupt,
+        std::DecompressError.Truncated,
+        std::DecompressError.TooLarge,
+        std::DecompressError.Unsupported,
+    ] {
+        testing::expect("${e}".len() > 20)
+    }
+    testing::expect("${std::DecompressError.TooLarge}" == "the data decodes to more than the limit")
+    testing::expect("${std::IoError.Corrupt}" == "${std::DecompressError.Corrupt}")
+    testing::expect("${std::IoError.Unsupported}" == "${std::DecompressError.Unsupported}")
+}

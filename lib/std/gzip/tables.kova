@@ -1,0 +1,359 @@
+// The decoding tables of deflate's codes. A table's first part, its root, is indexed by the next
+// bits of the input. A code longer than the root has a link there, to a table of its own further
+// on, indexed by the bits that follow.
+//
+// An entry, from its lowest bit:
+//   0–5    how many bits it takes: the code's (past the root's), and the extra ones after it
+//   6–9    how many of them are the code's; of a link, how many bits index its table
+//   10–24  the literal, the length or the distance the extra bits are added to; of a link, where
+//          its table begins
+//   27–28  how many literals it has
+//   29–30  what it is, so that one comparison tells: nothing for a length or a distance, `ODD`
+//          for what has neither, `LITERAL` above that
+//
+// In a table that is `pack`ed, an entry whose bits hold a literal and one more code is both: it
+// has a second literal in bits 18–25, or is a length with the literal before it in bits 19–26.
+const LITERAL: u32 = 0x4000_0000
+const ODD: u32 = 0x2000_0000
+// Beside `ODD`, which alone is a code that stands for nothing.
+const LINK: u32 = 0x1000_0000
+const ENDS: u32 = 0x800_0000
+// Added for each literal.
+const ONE: u32 = 0x800_0000
+
+// How many bits index a root.
+const LITERAL_ROOT: usize = 11
+const DISTANCE_ROOT: usize = 8
+const LITERAL_ROOTS: usize = 2048
+
+// The most entries any whole code can need with these roots: 286 codes and 30 codes, each of at
+// most 15 bits.
+const LITERAL_ROOM: usize = 2342
+const DISTANCE_ROOM: usize = 402
+
+// A length, and how many extra bits follow its code.
+const LENGTHS: [29]u32 = [
+    (3 << 10) | 0,
+    (4 << 10) | 0,
+    (5 << 10) | 0,
+    (6 << 10) | 0,
+    (7 << 10) | 0,
+    (8 << 10) | 0,
+    (9 << 10) | 0,
+    (10 << 10) | 0,
+    (11 << 10) | 1,
+    (13 << 10) | 1,
+    (15 << 10) | 1,
+    (17 << 10) | 1,
+    (19 << 10) | 2,
+    (23 << 10) | 2,
+    (27 << 10) | 2,
+    (31 << 10) | 2,
+    (35 << 10) | 3,
+    (43 << 10) | 3,
+    (51 << 10) | 3,
+    (59 << 10) | 3,
+    (67 << 10) | 4,
+    (83 << 10) | 4,
+    (99 << 10) | 4,
+    (115 << 10) | 4,
+    (131 << 10) | 5,
+    (163 << 10) | 5,
+    (195 << 10) | 5,
+    (227 << 10) | 5,
+    (258 << 10) | 0,
+]
+
+// A distance, and how many extra bits follow its code.
+const DISTANCES: [30]u32 = [
+    (1 << 10) | 0,
+    (2 << 10) | 0,
+    (3 << 10) | 0,
+    (4 << 10) | 0,
+    (5 << 10) | 1,
+    (7 << 10) | 1,
+    (9 << 10) | 2,
+    (13 << 10) | 2,
+    (17 << 10) | 3,
+    (25 << 10) | 3,
+    (33 << 10) | 4,
+    (49 << 10) | 4,
+    (65 << 10) | 5,
+    (97 << 10) | 5,
+    (129 << 10) | 6,
+    (193 << 10) | 6,
+    (257 << 10) | 7,
+    (385 << 10) | 7,
+    (513 << 10) | 8,
+    (769 << 10) | 8,
+    (1025 << 10) | 9,
+    (1537 << 10) | 9,
+    (2049 << 10) | 10,
+    (3073 << 10) | 10,
+    (4097 << 10) | 11,
+    (6145 << 10) | 11,
+    (8193 << 10) | 12,
+    (12289 << 10) | 12,
+    (16385 << 10) | 13,
+    (24577 << 10) | 13,
+]
+
+// The entry of literal or length `symbol`, whose code has `bits` bits (past the root's).
+fn literal_entry(symbol: usize, bits: u32) u32 {
+    var value: u32 = ODD
+    if symbol < 256 {
+        value = LITERAL | ONE | (u32(symbol) << 10)
+    } else if symbol == 256 {
+        value = ODD | ENDS
+    } else if symbol < 286 {
+        value = LENGTHS[symbol - 257]
+    }
+    return value + bits * 65
+}
+
+fn distance_entry(symbol: usize, bits: u32) u32 {
+    var value: u32 = ODD
+    if symbol < 30 {
+        value = DISTANCES[symbol]
+    }
+    return value + bits * 65
+}
+
+// Of the code that code lengths are written in: the symbol, and how many bits say how often
+// it repeats.
+fn order_entry(symbol: usize, bits: u32) u32 {
+    var more: u32 = 0
+    match symbol {
+        16 => more = 2
+        17 => more = 3
+        18 => more = 7
+        _ => {}
+    }
+    return (u32(symbol) << 10) + more + bits * 65
+}
+
+// What an entry that isn't `ODD` stands for: its value and the number in its extra bits, its
+// code being at the front of `word`.
+fn value_of(entry: u32, word: u64) usize {
+    let all: u64 = word & ((u64(1) << (u64(entry) & 63)) -% 1)
+    return usize(entry >> 10) +% usize(all >> (u64(entry >> 6) & 15))
+}
+
+// The place in the root of literals of the bits at the front of `word`.
+fn root_of(word: u64) usize {
+    return usize(word) & (LITERAL_ROOTS - 1)
+}
+
+// How many literals `entry` has, at most 3 for the compiler too: it knows no bound of a value
+// that is masked, but that of a quotient, so what this indexes needs no check.
+fn literals_of(entry: u32) usize {
+    return usize((u64(entry) << 35) / (1 << 62))
+}
+
+// A code's length, which is at most 15, in the same way.
+fn bits_of(length: u8) usize {
+    return usize((length << 4) / 16)
+}
+
+// Where `link` leads by the bits after the root's.
+fn linked(link: u32, word: u64) usize {
+    let index: u64 = word & ((u64(1) << (u64(link >> 6) & 15)) -% 1)
+    return usize((link >> 10) & 0xFFF) +% usize(index)
+}
+
+// Writes the table of the code whose symbols' lengths in bits are `lengths`, 0 for one it
+// doesn't have; false if there is no such code.
+fn build_literals(table: mut [LITERAL_ROOM]u32, lengths: []u8) bool {
+    return fill(mut table, lengths, LITERAL_ROOT, false, literal_entry)
+}
+
+fn build_distances(table: mut [DISTANCE_ROOM]u32, lengths: []u8) bool {
+    return fill(mut table, lengths, DISTANCE_ROOT, false, distance_entry)
+}
+
+// The code that code lengths are written in, which must be whole.
+fn build_order(table: mut [DISTANCE_ROOM]u32, lengths: []u8) bool {
+    return fill(mut table, lengths, DISTANCE_ROOT, true, order_entry)
+}
+
+// Writes the table; false if the lengths make no code, or one that isn't whole. A code that
+// isn't whole is let through where deflate allows one, unless `whole`: a single code of one bit,
+// or none at all, which only a block that uses no distances can have.
+fn fill(
+    table: mut []u32,
+    lengths: []u8,
+    root: usize,
+    whole: bool,
+    entry_of: fn(usize, u32) u32,
+) bool {
+    var counts = [16]usize.filled(0)
+    var at: usize = 0
+    for at < lengths.len() {
+        if eight_unused(lengths, at) {
+            at += 8
+            continue
+        }
+        counts[bits_of(lengths[at])] +%= 1
+        at += 1
+    }
+    var longest: usize = 15
+    for longest > 0 && counts[longest] == 0 {
+        longest -= 1
+    }
+    // The part of all codes that is still free, in units of the length's own share.
+    var free: usize = 1
+    for size in 1..=longest {
+        free *= 2
+        if counts[size] > free {
+            return false
+        }
+        free -= counts[size]
+    }
+    if free != 0 {
+        if whole || longest > 1 {
+            return false
+        }
+        // One bit is read either way, and the one that is no code is refused when it is read.
+        table[0] = ODD | 1
+        table[1] = ODD | 1
+        for symbol, length in lengths {
+            if length != 0 {
+                table[0] = entry_of(symbol, 1)
+            }
+        }
+        widen(mut table, 1, root)
+        return true
+    }
+
+    // The symbols, shorter codes first and in their own order among equals: the order of the
+    // codes too. Those without a code that weren't skipped come first of all, as a branch on
+    // which they are is one a processor guesses wrong.
+    var starts = [16]usize.filled(0)
+    for size in 1..=15 {
+        starts[size] = starts[size - 1] + counts[size - 1]
+    }
+    var sorted = [288]u16.filled(0)
+    at = 0
+    for at < lengths.len() {
+        if eight_unused(lengths, at) {
+            at += 8
+            continue
+        }
+        let size: usize = bits_of(lengths[at])
+        let start: usize = starts[size]
+        sorted[start] = u16.wrap(at)
+        starts[size] = start +% 1
+        at += 1
+    }
+
+    var short: usize = root
+    if longest < root {
+        short = longest
+    }
+    // The next code: one more than the last, and one more bit for the next length.
+    var code: usize = 0
+    var next: usize = counts[0]
+    // The table is written for codes of one bit, then doubled for each further bit: what a
+    // shorter code's entry needs is that copy.
+    var size: usize = 1
+    for length in 1..=short {
+        table[size..<(size * 2)] = table[..<size]
+        size *= 2
+        code *= 2
+        let bits = u32(length)
+        for symbol in sorted[next..<(next + counts[length])] {
+            table[reversed(code, length)] = entry_of(usize(symbol), bits)
+            code +%= 1
+        }
+        next += counts[length]
+    }
+
+    widen(mut table, short, root)
+    if longest <= root {
+        return true
+    }
+
+    // The longer codes, those with the same first bits in a table together.
+    var open: usize = size
+    var width: usize = 0
+    var prefix: usize = size
+    for length in (root + 1)..=longest {
+        code *= 2
+        for left in (0..<counts[length]).reversed() {
+            let index: usize = reversed(code, length)
+            code += 1
+            if index % size != prefix {
+                prefix = index % size
+                open += width
+                // Wide enough for all of the codes that go in it: those from here on.
+                var deep: usize = length
+                width = usize(1) << (length - root)
+                var taken: usize = left + 1
+                for taken < width {
+                    deep += 1
+                    width *= 2
+                    taken = taken * 2 + counts[deep]
+                }
+                table[prefix] = ODD | LINK | u32(root) | (u32(deep - root) << 6) | (u32(open) << 10)
+            }
+            let rest: usize = length - root
+            let entry: u32 = entry_of(usize(sorted[next]), u32(rest))
+            next += 1
+            var place: usize = open + index / size
+            for place < open + width {
+                table[place] = entry
+                place += usize(1) << rest
+            }
+        }
+    }
+    return true
+}
+
+// Whether the eight symbols from `at` on have no code: most text uses less than half of all bytes,
+// and the symbols without a code are of no use but to be skipped.
+fn eight_unused(lengths: []u8, at: usize) bool {
+    return (
+        at % 8 == 0
+        && at + 8 <= lengths.len()
+        && u64.from_little_endian(lengths[at..<(at + 8)]) == 0
+    )
+}
+
+// Joins each literal of the root with the code after it, where the root's bits hold both.
+fn pack(table: mut [LITERAL_ROOM]u32) {
+    // Downwards, as the entry of what follows a literal is further down, and is needed alone.
+    for i in (0..<LITERAL_ROOTS).reversed() {
+        let first: u32 = table[i]
+        if first < LITERAL {
+            continue
+        }
+        let bits: u32 = first & 63
+        let next: u32 = table[i >> usize(bits)]
+        if bits + ((next >> 6) & 15) > u32(LITERAL_ROOT) {
+            continue
+        }
+        if next >= LITERAL {
+            table[i] = first + ONE + (((next >> 10) & 0xFF) << 18) + (next & 0x3FF)
+        } else if next < ODD {
+            table[i] = next + ONE + (((first >> 10) & 0xFF) << 19) + (first & 0x3FF)
+        }
+    }
+}
+
+// Repeats a table indexed by `bits` bits until all of the root's index it.
+fn widen(table: mut []u32, bits: usize, root: usize) {
+    for more in bits..<root {
+        let size: usize = usize(1) << more
+        table[size..<(size * 2)] = table[..<size]
+    }
+}
+
+// The place in a table of `code`, of `bits` bits, at most 15: a code is read from its highest bit,
+// which comes first, so an index holds it the other way round.
+fn reversed(code: usize, bits: usize) usize {
+    var x: u64 = u64(code) << ((16 -% u64(bits)) & 63)
+    x = ((x >> 1) & 0x5555) | ((x & 0x5555) << 1)
+    x = ((x >> 2) & 0x3333) | ((x & 0x3333) << 2)
+    x = ((x >> 4) & 0x0F0F) | ((x & 0x0F0F) << 4)
+    return usize((x >> 8) | ((x & 0xFF) << 8))
+}

@@ -1,0 +1,257 @@
+// gzip's frame (RFC 1952) around the decoder of deflate: one member after another, each a
+// header, deflated data, and the checksum and length of what it decodes to.
+import std
+import std::checksum
+
+const FLAG_HEAD_SUM: u8 = 2
+const FLAG_EXTRA: u8 = 4
+const FLAG_NAME: u8 = 8
+const FLAG_COMMENT: u8 = 16
+// Bits the format keeps for later. What they would add to a header can't be skipped.
+const FLAGS_UNKNOWN: u8 = 0xE0
+
+// What the frame reads next.
+enum Part implements std::Equality {
+    Head,
+    ExtraSize,
+    Extra,
+    Name,
+    Comment,
+    HeadSum,
+    Data,
+    Tail,
+    Broken,
+}
+
+struct Members implements Decoder {
+    part: Part,
+    // The bytes of a field read so far, `got` of them.
+    field: [10]u8,
+    got: usize,
+    flags: u8,
+    extra: usize,
+    head_sum: checksum::Crc32,
+    data: Inflater,
+    // Where the member's output begins in the caller's buffer, or 0 once that has moved out.
+    start: usize,
+    sum: checksum::Crc32,
+    size: u32,
+    // How many members are whole.
+    whole: u64,
+}
+
+fn Members.new() Members {
+    return Members{
+        part: Part.Head,
+        field: [10]u8.filled(0),
+        got: 0,
+        flags: 0,
+        extra: 0,
+        head_sum: checksum::Crc32.new(),
+        data: Inflater.new(),
+        start: 0,
+        sum: checksum::Crc32.new(),
+        size: 0,
+        whole: 0,
+    }
+}
+
+// Whether the input may end here: after a whole member.
+fn (m: Members).may_end() bool {
+    return m.part == Part.Head && m.got == 0 && m.whole > 0
+}
+
+fn (m: mut Members)->moved(n: usize) {
+    if m.start > n {
+        m.start -= n
+    } else {
+        m.start = 0
+    }
+}
+
+fn (m: mut Members)->step(input: []u8, out: mut []u8, at: usize) Step {
+    var pos: usize = 0
+    var end: usize = at
+    var begun: usize = 0
+    for {
+        var halt: ?Halt = null
+        match m.part {
+            Part.Head => {
+                if begun == HEADERS {
+                    halt = Halt.Pause
+                } else {
+                    halt = m->read_head(input, mut pos)
+                    if halt == null {
+                        begun += 1
+                    }
+                }
+            }
+            Part.ExtraSize => {
+                if m->gather(2, input, mut pos) {
+                    m.extra = usize(m.field[0]) | (usize(m.field[1]) << 8)
+                    m->next_part(Part.Extra)
+                } else {
+                    halt = Halt.Input
+                }
+            }
+            Part.Extra => {
+                var n: usize = m.extra
+                if n > input.len() - pos {
+                    n = input.len() - pos
+                }
+                m->sum_head(input[pos..<(pos + n)])
+                pos += n
+                m.extra -= n
+                if m.extra == 0 {
+                    m->next_part(Part.Name)
+                } else {
+                    halt = Halt.Input
+                }
+            }
+            Part.Name => {
+                if (m.flags & FLAG_NAME) == 0 || m->skip_text(input, mut pos) {
+                    m->next_part(Part.Comment)
+                } else {
+                    halt = Halt.Input
+                }
+            }
+            Part.Comment => {
+                if (m.flags & FLAG_COMMENT) == 0 || m->skip_text(input, mut pos) {
+                    m->next_part(Part.HeadSum)
+                } else {
+                    halt = Halt.Input
+                }
+            }
+            Part.HeadSum => halt = m->check_head(input, mut pos)
+            Part.Data => {
+                let step: Step = m.data->step(
+                    input[pos..],
+                    mut out[m.start..],
+                    end - m.start,
+                    mut begun,
+                )
+                m.sum->update(out[end..<(end + step.wrote)])
+                m.size +%= u32.wrap(step.wrote)
+                pos += step.read
+                end += step.wrote
+                if step.halt == Halt.End {
+                    m->next_part(Part.Tail)
+                } else {
+                    halt = step.halt
+                }
+            }
+            Part.Tail => {
+                halt = m->check_tail(input, mut pos)
+                m.start = end
+            }
+            Part.Broken => halt = Halt.Corrupt
+        }
+        if halt != null {
+            if halt == Halt.Corrupt {
+                m.part = Part.Broken
+            }
+            return Step{ read: pos, wrote: end - at, halt: halt }
+        }
+    }
+}
+
+fn (m: mut Members)->next_part(part: Part) {
+    m.part = part
+    m.got = 0
+}
+
+// Reads the bytes of a field of `size` bytes; false where the input ends before its last.
+fn (m: mut Members)->gather(size: usize, input: []u8, pos: mut usize) bool {
+    var n: usize = size - m.got
+    let from: usize = pos
+    if n > input.len() - from {
+        n = input.len() - from
+    }
+    let bytes: []u8 = input[from..<(from + n)]
+    m.field[m.got..<(m.got + n)] = bytes
+    m.got += n
+    pos.* += n
+    if m.part == Part.ExtraSize {
+        m->sum_head(bytes)
+    }
+    return m.got == size
+}
+
+fn (m: mut Members)->sum_head(bytes: []u8) {
+    if (m.flags & FLAG_HEAD_SUM) != 0 {
+        m.head_sum->update(bytes)
+    }
+}
+
+fn (m: mut Members)->read_head(input: []u8, pos: mut usize) ?Halt {
+    let whole: bool = m->gather(10, input, mut pos)
+    // Every byte is checked as it comes: what isn't gzip is damaged, not cut short.
+    if (
+        (m.got > 0 && m.field[0] != 0x1F)
+        || (m.got > 1 && m.field[1] != 0x8B)
+        || (m.got > 2 && m.field[2] != 8)
+        || (m.got > 3 && (m.field[3] & FLAGS_UNKNOWN) != 0)
+    ) {
+        return Halt.Corrupt
+    }
+    if !whole {
+        return Halt.Input
+    }
+    m.flags = m.field[3]
+    m.head_sum = checksum::Crc32.new()
+    let head: [10]u8 = m.field
+    m->sum_head(head)
+    if (m.flags & FLAG_EXTRA) != 0 {
+        m->next_part(Part.ExtraSize)
+    } else {
+        m->next_part(Part.Name)
+    }
+    return null
+}
+
+// Skips a text up to its NUL; false where the input ends first.
+fn (m: mut Members)->skip_text(input: []u8, pos: mut usize) bool {
+    let from: usize = pos
+    let nul: ?usize = input[from..].index_of(0)
+    if nul == null {
+        m->sum_head(input[from..])
+        pos.* = input.len()
+        return false
+    }
+    m->sum_head(input[from..<(from + nul + 1)])
+    pos.* += nul + 1
+    return true
+}
+
+// The header's own checksum, where it has one, and then the data's start.
+fn (m: mut Members)->check_head(input: []u8, pos: mut usize) ?Halt {
+    if (m.flags & FLAG_HEAD_SUM) != 0 {
+        if !m->gather(2, input, mut pos) {
+            return Halt.Input
+        }
+        if u32(u16.from_little_endian(m.field[..<2])) != (m.head_sum.digest() & 0xFFFF) {
+            return Halt.Corrupt
+        }
+    }
+    m.data->restart()
+    m.sum = checksum::Crc32.new()
+    m.size = 0
+    m->next_part(Part.Data)
+    return null
+}
+
+fn (m: mut Members)->check_tail(input: []u8, pos: mut usize) ?Halt {
+    let whole: bool = m->gather(8, input, mut pos)
+    if m.got >= 4 && u32.from_little_endian(m.field[..<4]) != m.sum.digest() {
+        return Halt.Corrupt
+    }
+    if !whole {
+        return Halt.Input
+    }
+    if u32.from_little_endian(m.field[4..<8]) != m.size {
+        return Halt.Corrupt
+    }
+    m.whole += 1
+    m->next_part(Part.Head)
+    return null
+}
