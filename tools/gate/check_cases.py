@@ -165,9 +165,12 @@ def check_snapshot(job, want, build_only):
         # no recorded answer tells of (src/checker/untold_types.kova). The bodies are checked last to first, and each
         # must say what it says when they are checked first to last. They are also left unread until then, as those of a
         # file that an earlier check saw, and what is said must not depend on that either.
-        code, out, err = job.command(argv, job.cwd, job.env | {
-            'KOVA_INTERNAL_RECORD_READS': '1', 'KOVA_INTERNAL_RECORD_TYPES': '1', 'KOVA_INTERNAL_CHECK_BACKWARDS': '1',
-            'KOVA_INTERNAL_UNREAD_BODIES': '1'})
+        proofs = {'KOVA_INTERNAL_RECORD_READS': '1', 'KOVA_INTERNAL_RECORD_TYPES': '1', 'KOVA_INTERNAL_CHECK_BACKWARDS': '1',
+                  'KOVA_INTERNAL_UNREAD_BODIES': '1'}
+        if 'KOVA_INTERNAL_FACTS_CENSUS' in job.env:
+            # The ownership verifier of a census asks more of the types than a check does, in the name of the same body.
+            del proofs['KOVA_INTERNAL_RECORD_TYPES']
+        code, out, err = job.command(argv, job.cwd, job.env | proofs)
         forwards = job.command(argv, job.cwd, job.env) if b'[' in out else (code, out, err)
     if inputs(job.cwd) != before or (job.dev and re.search(rb'^(?:formatted|typed)  ', out, re.M)):
         problem = 'check rewrote its input'
