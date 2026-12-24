@@ -1154,6 +1154,25 @@ def derived():
     yield made('what an own function calls, of no parameter', go, both + '\n' + hashed, ('the body of that', [('?Fine<u8>', '?Grow<u8>')], says))
 
 
+def callers():
+    """Who calls the function that a message is in, and who calls that in turn, as its fix gives each of them a parameter."""
+    decl = 'struct Pile {\n    n: u32 = 0,\n}\n\nfn (p: mut Pile)->next() u32 {\n    p.n += 1\n    return p.n\n}\n'
+    top = 'fn (p: mut Pile)->top() u32 {\n    let a: u32 = p.n + 1\n    return p->middle() + a\n}\n'
+    low = {'src/way.kova': 'fn (p: mut Pile)->middle() u32 {\n    return p->low()\n}\n\nfn (p: mut Pile)->low() u32 {\n    return p->next()\n}\n'}
+    takes_io = ('what it calls takes io', [('pub struct Pile', 'import std\n\npub struct Pile'), ('->next() u32 {\n', '->next(io: std::Io) u32 {\n')], 'argument-count')
+    yield trap('callers of a function on a value', top, decl, takes_io, more=low)
+    # Who calls is told by the text, so a call of another function of the name is named too.
+    slept = ('it sleeps', [('    p.n += 1\n', '    p.n += 1\n    io.sleep(1ms)\n')], 'unknown-name')
+    step = {'src/step.kova': 'interface Step {\n    fn (s: mut Self)->next() u32\n}\n'}
+    heap = {'src/heap.kova': decl.replace('Pile', 'Heap')}
+    yield trap('callers of an interface\'s function of the name', 'fn go(s: mut Step) u32 {\n    return s->next()\n}\n', decl, slept, more=step)
+    yield trap('callers of another type\'s function of the name', 'fn go(_: u32, p: mut Heap) u32 {\n    return p->next()\n}\n', decl, slept, more=heap)
+    yield trap('callers of the library\'s function of the name', 'fn go(xs: mut List<u32>) {\n    xs->push(1)\n}\n', decl.replace('next()', 'push(_: u32)'), slept)
+    # The first message reads the bodies of its own file while that is open; the second needs one of them after it is closed.
+    yield trap('callers in a file that was closed', 'fn (p: mut Pile)->one() u32 {\n    return p->next() + p->top()\n}\n\n' + top.replace('middle', 'low'), decl, takes_io,
+               more={'src/way.kova': 'fn (p: mut Pile)->low() u32 {\n    return p->next()\n}\n'})
+
+
 def habit_names():
     """Types that a program names as other languages do: each file is read by whether any file of the program declares one."""
     use = 'fn at(pin: Pin<u32>) u32 {\n    return pin.on\n}\n\nfn other() u32 {\n    return 1\n}\n'
@@ -1187,5 +1206,5 @@ def habit_names():
 
 def traps():
     for made in (closed, exports, nature, sets, reached, written, moved, passes, behind_errors, conditional_imports, half_finished, glued, guards, asked_for, named_at_home, declarations, asked, sizes, headers, carried, rules, own_heads, used_in_bodies, together, values_in_heads,
-                 made_in_heads, without_value, constraints, hidden, places, open_defaults, called_by_language, twice, seldom, derived, habit_names):
+                 made_in_heads, without_value, constraints, hidden, places, open_defaults, called_by_language, twice, seldom, derived, callers, habit_names):
         yield from made()
