@@ -102,9 +102,14 @@ pub fn PackageImage.new(keep: bool, tests: bool) PackageImage {
     return PackageImage{ module: checked::Module.new(), keep: keep, tests: tests, .. }
 }
 
-struct Absent {
-    function: checked::Function,
-    sig: tables::PublishedSignature,
+enum Absent {
+    Function {
+        function: checked::Function,
+        sig: tables::PublishedSignature,
+    },
+    Test {
+        row: checked::Test,
+    },
 }
 
 // The source-function slots are consecutive after the installed prefix.
@@ -120,25 +125,8 @@ pub fn (image: mut PackageImage)->publish(
 ) {
     match decl {
         ast::Decl.Test => {
-            let t: ast::Test = decl.value
-            let mark: ?ast::CcallMark = ast::CcallMark.of(t.marks, src)
-            var site: ?checked::MarkSite = null
-            for m in t.marks {
-                if m.c_call(src) != null {
-                    site = image->mark_site(mut out, src, input.source_ref, m.start, t.name)
-                    break
-                }
-            }
-            publish_test(
-                mut image.module,
-                mut out,
-                src,
-                input.types.package_list(),
-                body,
-                t,
-                checked_mark(mark),
-                site,
-            )
+            let row: checked::Test = image->row_of_test(mut out, src, input, body, decl.value)
+            image.module->add_test(row)
             return
         }
         _ => {}
@@ -230,13 +218,58 @@ pub fn (image: mut PackageImage)->publish(
     image.functions->push(row)
 }
 
-// Makes the row of job `nth`, a function whose code is an earlier build's, or that nothing leads to.
+fn (image: mut PackageImage)->row_of_test(
+    out: mut checked::Bodies,
+    src: diag::Source,
+    input: BodyInput,
+    body: checked::BodyId,
+    t: ast::Test,
+) checked::Test {
+    let mark: ?ast::CcallMark = ast::CcallMark.of(t.marks, src)
+    var site: ?checked::MarkSite = null
+    for m in t.marks {
+        if m.c_call(src) != null {
+            site = image->mark_site(mut out, src, input.source_ref, m.start, t.name)
+            break
+        }
+    }
+    return test_row(mut out, src, input.types.package_list(), body, t, checked_mark(mark), site)
+}
+
+// Makes the row of job `nth`, a function or a test whose code is an earlier build's, or that nothing leads to.
 fn (image: mut PackageImage)->declare_absent(
     input: BodyInput,
     unit: tables::Unit,
     nth: usize,
     job: PackageJob,
 ) {
+    let decl: ast::Decl = unit.file.decls[job.decl]
+    match decl {
+        ast::Decl.Test => {
+            var bodies: checked::Bodies = mem::replace(
+                mut image.module.bodies,
+                checked::Bodies.new(),
+            )
+            let stub: checked::BodyId = kept_boundary(
+                mut bodies,
+                KeptShape.of_test(job.test_param, input.types),
+                job.slot,
+            )
+            var row: checked::Test = image->row_of_test(
+                mut bodies,
+                unit.src,
+                input,
+                stub,
+                decl.value,
+            )
+            image.module.bodies = own bodies
+            row.stored = true
+            row.source = image.known_place(job, unit.src, unit.file)
+            image.absent->put(nth, Absent.Test{ row: row })
+            return
+        }
+        _ => {}
+    }
     if job.callee == null {
         return
     }
@@ -246,7 +279,7 @@ fn (image: mut PackageImage)->declare_absent(
         KeptShape.of(job.callee, input.types),
         job.slot,
     )
-    image->publish(mut bodies, unit.src, input, stub, unit.file.decls[job.decl], job.callee, job)
+    image->publish(mut bodies, unit.src, input, stub, decl, job.callee, job)
     image.module.bodies = own bodies
     image->declared_today(job, unit.src, unit.file)
     let row: ?checked::Function = image.functions->pop()
@@ -257,38 +290,65 @@ fn (image: mut PackageImage)->declare_absent(
     var function: checked::Function = row
     function.stored = true
     function.pack_flags = std_assets::PackFlags{ .. }
-    image.absent->put(nth, Absent{ function: function, sig: own sig })
+    image.absent->put(nth, Absent.Function{ function: function, sig: own sig })
 }
 
-// Publishes it, in its turn: an image numbers its functions as they are written.
-fn (image: mut PackageImage)->publish_absent(nth: usize) {
+// Publishes it, in its turn: an image numbers its functions and tests as they are written. Says whether
+// it is a test.
+fn (image: mut PackageImage)->publish_absent(nth: usize) bool {
     let row: ?Absent = image.absent->remove(nth)
-    if row != null {
-        image.functions->push(row.function)
-        image.sigs->push(own row.sig)
+    if row == null {
+        return false
+    }
+    match row {
+        Absent.Function => {
+            image.functions->push(row.function)
+            image.sigs->push(row.sig.clone())
+            return false
+        }
+        Absent.Test => {
+            image.module->add_test(row.row)
+            return true
+        }
     }
 }
 
-// Says where the function that was published last is declared.
+// Says where the function or the test that was published last is declared.
 fn (image: mut PackageImage)->declared_at(job: PackageJob, src: diag::Source, row: u32, at: u32) {
-    if !job.test_ {
+    image->last_is_at(job, checked::DeclaredAt{ row: row, place: slice::place_of(src, at), .. })
+}
+
+fn (image: mut PackageImage)->last_is_at(job: PackageJob, source: checked::DeclaredAt) {
+    if job.test_ {
+        image.module->last_test_at(source)
+    } else {
         let last: usize = image.functions.len() - 1
-        image.functions[last].source = checked::DeclaredAt{
-            row: row,
-            place: slice::place_of(src, at),
-            ..
-        }
+        image.functions[last].source = source
     }
 }
 
 // The same in a slice, by its row in the program.
 fn (image: mut PackageImage)->declared_today(job: PackageJob, src: diag::Source, file: ast::File) {
-    if image.known != null {
-        let row: ?u32 = image.known.row_at(job.unit, tables::starts_at(file.decls[job.decl]))
-        if row != null {
-            image->declared_at(job, src, row, image.known.program.row(row).start)
-        }
+    let source: ?checked::DeclaredAt = image.known_place(job, src, file)
+    if source != null {
+        image->last_is_at(job, source)
     }
+}
+
+fn (image: PackageImage).known_place(
+    job: PackageJob,
+    src: diag::Source,
+    file: ast::File,
+) ?checked::DeclaredAt {
+    if image.known == null {
+        return null
+    }
+    let row: ?u32 = image.known.row_at(job.unit, tables::starts_at(file.decls[job.decl]))
+    if row == null {
+        return null
+    }
+    let at: u32 = image.known.program.row(row).start
+    return checked::DeclaredAt{ row: row, place: slice::place_of(src, at), .. }
 }
 
 fn source_loc(src: diag::Source, file: checked::Text, offset: u32) checked::Loc {
@@ -594,7 +654,7 @@ fn (image: mut PackageImage)->instantiate(
         }
     }
     if image.code != null {
-        image.code->know(image.functions, image.module.bodies)
+        image.code->know(image.functions, image.module.test_rows(), image.module.bodies)
         reach.code = mem::replace(mut image.code, null)
     }
     var roots = List<usize>.new()
@@ -603,8 +663,8 @@ fn (image: mut PackageImage)->instantiate(
     // calls such as cleanup. Only selection of the executable entry differs.
     for i, row in image.module.test_rows() {
         if i < checked_walk.tests.len() && checked_walk.tests[i].body == row.body {
-            let test_row: VisitRow = reach->image_demands(checked_walk, checked_walk.tests[i], true)
-            reach.tests->push(test_row)
+            let visited: VisitRow = reach->image_demands(checked_walk, checked_walk.tests[i], true)
+            reach.tests->push(visited)
         } else {
             reach->add_test(image.module.bodies, row.body)
         }

@@ -3,6 +3,7 @@
 import std
 import std::env
 import std::fs
+import std::mem
 import std::path
 import std::stderr
 import std::stdout
@@ -88,7 +89,8 @@ fn test_command(
     }
     let input: String = opts.paths[0]
     var pins = package::Pins.new()
-    let result: u8!std::IoError = test_selected(
+    var broken = false
+    var result: u8!std::IoError = test_selected(
         exe,
         input,
         opts,
@@ -96,8 +98,14 @@ fn test_command(
         started,
         mut dump,
         mut pins,
+        mut broken,
         io,
     )
+    if broken {
+        var clean: TestOptions = opts.clone()
+        clean.fresh = true
+        result = test_selected(exe, input, clean, run, started, mut dump, mut pins, mut broken, io)
+    }
     (own pins).finish(io)
     if result.error != null {
         return report_package_error("test", input, opts.release, result.error, io)
@@ -136,6 +144,7 @@ fn test_programs(choices: []package::Programs) package::Programs {
     return package::Programs.Selected{ names: own names, only_programs: only_programs }
 }
 
+// `broken` is set if no test ran because of code that was kept: then all is to be made anew.
 fn test_selected(
     exe: String,
     input: String,
@@ -144,6 +153,7 @@ fn test_selected(
     started: Started,
     dump: mut seam::FragmentDump,
     pins: mut package::Pins,
+    broken: mut bool,
     io: std::Io,
 ) u8!std::IoError {
     let first: ?ResolvedTarget = try resolve_target(input, "test", io)
@@ -294,7 +304,24 @@ fn test_selected(
     }
     var inv = checker::CheckInventory{ .. }
     var assets = CommandStd{ .. }
-    let attempt: CheckAttempt = trial.run_with_library(mut assets, own prepared, mut inv, io)
+    var code = CodeReuse{ .. }
+    if opts.keeps_code(run, discovery == null) {
+        code = trial.code_reuse(mut assets, resolved, io)
+    }
+    let first_attempt: CheckAttempt = trial.run_with_library(mut assets, own prepared, mut inv, io)
+    let attempt: CheckAttempt = trial.rounds_after(
+        own first_attempt,
+        mut assets,
+        code.place,
+        mut code.filler,
+        mut inv,
+        io,
+    )
+    code->take_index(
+        mut assets,
+        attempt.leaves_no_index(assets.index_said && !trial.report_format),
+        io,
+    )
     match attempt {
         CheckAttempt.ReadFailed => return attempt.cause
         CheckAttempt.Refused => return show_gap(attempt.gap, mut inv, io)
@@ -323,6 +350,9 @@ fn test_selected(
                 // The checker makes no module where nothing roots one: no test, no
                 // `main`, no exported function. There is no executable to run, so
                 // report the totals of a package without tests.
+                if dump.only {
+                    return 0
+                }
                 if discovery != null {
                     return print_refusal("checked test selection", input, io)
                 }
@@ -358,8 +388,10 @@ fn test_selected(
                 lead: own lead,
             }
             var receipt = BackendReceipt{ .. }
+            code.use_packs = attempt.use_packs
             let status: u8!std::IoError = receipt->execute_test_image(
                 m,
+                mut code,
                 assets.packs,
                 attempt.tables,
                 attempt.origins,
@@ -371,8 +403,12 @@ fn test_selected(
                 started,
                 mut dump,
                 opts,
+                mut broken,
                 io,
             )
+            if broken {
+                return 1
+            }
             receipt->finish(m, io)
             if status.error != null {
                 return status.error
@@ -384,6 +420,7 @@ fn test_selected(
 
 fn (receipt: mut BackendReceipt)->execute_test_image(
     m: checked::Module,
+    kept: mut CodeReuse,
     packs: std_assets::InstalledPacks,
     tables: []c_table::Table,
     origins: c_build::LinkOrigins,
@@ -395,6 +432,7 @@ fn (receipt: mut BackendReceipt)->execute_test_image(
     started: Started,
     dump: mut seam::FragmentDump,
     opts: TestOptions,
+    broken: mut bool,
     io: std::Io,
 ) u8!std::IoError {
     var pipeline = NativePipeline.new()
@@ -416,6 +454,8 @@ fn (receipt: mut BackendReceipt)->execute_test_image(
     settings.llvm = opts.llvm
     let here: link::Machine = command_host(opts.here)
     let hosted_here: ?link::Machine = hosted_machine(opts.build_for, here)
+    settings.keep_makers = kept.parts != null
+    pipeline.stored = mem::replace(mut kept.stored, null)
     var probe: NativeProbe!NativeFault = pipeline->probe_command(
         m,
         settings,
@@ -424,6 +464,20 @@ fn (receipt: mut BackendReceipt)->execute_test_image(
         tables,
         true,
     )
+    if pipeline.stored != null {
+        let fault: ?String
+        if probe.error != null {
+            fault = "${probe.error}"
+        } else {
+            fault = kept_fault(probe.holes, pipeline, probe.emitted)
+        }
+        if fault != null {
+            // A clean run tells whether the program is why.
+            tell_fault(fault, io)
+            broken.* = true
+            return 1
+        }
+    }
     let in_memory: bool = pipeline.hosted
     let machine: ?link::Machine
     if in_memory {
@@ -466,10 +520,12 @@ fn (receipt: mut BackendReceipt)->execute_test_image(
         return unhandled("driver/route:writeGap", io)
     }
     let entries: List<core::TestEntry> = pipeline.plan.test_entries(m)
-    let raw: ?Set<String>!core::PlanFault = pipeline.plan.raw_pointer_names(m)
+    kept.stored = mem::replace(mut pipeline.stored, null)
+    let raw: ?Set<String>!core::PlanFault = kept.raw_pointer_names(pipeline, m)
     if raw.error != null {
         return unhandled("core/plan:rawPointers", io)
     }
+    kept->leave(pipeline, m, probe.emitted, code_kind(system, kept.use_packs), io)
     let split: ?TestSplit
     if (
         system

@@ -2,6 +2,7 @@
 //! image links of it, and which functions have to be made for that. A function that has code and no body
 //! here is called as one of the installed pack.
 
+import kova_compiler::cells
 import kova_compiler::checked
 import kova_compiler::code_store
 import kova_compiler::image
@@ -20,6 +21,8 @@ pub struct KeptCode {
     stale: slice::StaleCode,
     // By signature of the package.
     kept: List<Kept> = List<Kept>.new(),
+    // Of the tests whose bodies aren't here.
+    tests: List<KeptTest> = List<KeptTest>.new(),
     // By today's rows, the signatures of those that have one.
     made: Map<u32, List<usize>> = Map<u32, List<usize>>.new(),
     // Why it can't be used after all.
@@ -41,6 +44,11 @@ struct Kept {
     // To lead to it is to ask for its code.
     asks: bool = false,
     definition: ?u32 = null,
+}
+
+struct KeptTest {
+    row: u32,
+    definition: ?u32,
 }
 
 // `stale` is of `p`.
@@ -115,8 +123,34 @@ fn (k: mut KeptCode)->spoil_types(rows: []u32, p: slice::Program) bool {
     return any
 }
 
-// Learns which of the image's functions have a body.
-fn (k: mut KeptCode)->know(functions: []checked::Function, out: checked::Bodies) {
+// Whether an earlier build made the test at a row of the index and all of it can be linked.
+fn (k: KeptCode).has_test(old: u32) bool {
+    let all: List<u32> = k.store.of_row(old)
+    for at in all {
+        if !k.good[usize(at)] || !k.store.has_code(at) {
+            return false
+        }
+    }
+    return all.len() != 0
+}
+
+// Learns which of the image's functions and tests have a body.
+fn (k: mut KeptCode)->know(
+    functions: []checked::Function,
+    tests: []checked::Test,
+    out: checked::Bodies,
+) {
+    for t in tests {
+        if t.stored && t.source != null {
+            let definition: ?u32
+            if t.identity != null {
+                definition = k.store.of_name("kova", out.text(t.identity))
+            } else {
+                definition = null
+            }
+            k.tests->push(KeptTest{ row: t.source.row, definition: definition })
+        }
+    }
     for i, f in functions {
         var one = Kept{ row: index::NONE, .. }
         if f.identity != null {
@@ -212,6 +246,23 @@ pub fn (k: KeptCode).needs(
     return std_assets::PackFlags.of_bits(bits)
 }
 
+// The tests lead to what their code does.
+fn (w: mut WitnessReplay)->reach_kept_tests() {
+    if w.code == null {
+        return
+    }
+    var next = List<usize>.new()
+    for i in 0..<w.code.tests.len() {
+        let of: KeptTest = w.code.tests[i]
+        if of.definition != null && w.code.good[usize(of.definition)] {
+            next->append(w.code->follow(of.definition))
+        } else {
+            w.code->lack(of.row)
+        }
+    }
+    w->make(next)
+}
+
 fn (w: mut WitnessReplay)->reach_kept(signature: usize) {
     if w.code == null {
         return
@@ -239,6 +290,25 @@ struct KeptShape {
     place: checked::ResultPlace,
     // How the result travels, and each parameter: an instance's as its template's do.
     modes: List<u8> = List<u8>.new(),
+}
+
+fn KeptShape.of_test(param: ?checked::Type, types: tables::TypeStore) KeptShape {
+    var s = KeptShape{
+        params: List<tables::ParamType>.new(),
+        ret: null,
+        view: null,
+        iterator_: false,
+        place: checked::ResultPlace.None,
+        ..
+    }
+    if param != null {
+        let start: cells::Place = cells::Place.of(0)
+        s.params->push(
+            tables::ParamType{ name: "", type: param, writable: false, owned: false, start: start },
+        )
+    }
+    s->find_modes(types)
+    return s
 }
 
 fn (s: mut KeptShape)->find_modes(types: tables::TypeStore) {

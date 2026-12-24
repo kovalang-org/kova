@@ -58,6 +58,8 @@ struct CodeReuse {
     // By the rows that the functions have, those of that index; none if they are the same.
     numbers: List<u32> = List<u32>.new(),
     stored: ?StoredCode = null,
+    // Whether the check made the image for an installed pack.
+    use_packs: bool = false,
 }
 
 // Whether the options ask for nothing that stored code can't give.
@@ -72,6 +74,23 @@ fn (o: BuildOptions).keeps_code() bool {
         && o.sanitizer == core::Sanitizer.None
         && !o.test_run.verify_lowered
         && o.target == null
+        && o.internals.len() == 0
+    )
+}
+
+// The same of the tests. A part of them is another program, for which nothing is kept yet.
+fn (o: TestOptions).keeps_code(run: TestRun, whole: bool) bool {
+    return (
+        whole
+        && !o.release
+        && !o.fresh
+        && !o.llvm
+        && !o.fragments
+        && !run.checked_heap
+        && !run.verify_lowered
+        && o.fixes == null
+        && o.sanitizer == core::Sanitizer.None
+        && o.build_for == o.here
         && o.internals.len() == 0
     )
 }
@@ -94,6 +113,9 @@ fn (input: CheckInput).code_reuse(
         return out
     }
     var command = "code"
+    if input.tests {
+        command = "tests"
+    }
     if resolved.layout_scope != null {
         command->append(" ${resolved.layout_scope.dir}")
     }
@@ -280,6 +302,10 @@ fn (c: CodeReuse).write_code(
         type_rows->put(e.key.clone(), c.number(e.value))
     }
     var draft = code_store::Draft.new(index::PARTS, false, kind, own type_rows)
+    let raw: ?Set<String>!core::PlanFault = w.plan.raw_pointer_names(m)
+    if raw.error != null {
+        return image::WireError.BadWire
+    }
     // Operators whose bodies are part of others.
     var mentioned = Map<u32, Mentioned>.new()
     var next: usize = 0
@@ -304,7 +330,15 @@ fn (c: CodeReuse).write_code(
             MadeBy.Pack => made = code_store::Made{ source: code_store::Source.Pack, .. }
             MadeBy.Constant, MadeBy.Generated => made = code_store::Made{ .. }
             MadeBy.Image => made = code_store::Made{ source: code_store::Source.Anew, .. }
-            MadeBy.Function => made = made_of(m, planned_function(w.plan, m, by.slot), by.slot)
+            MadeBy.Function => {
+                let f: checked::Function = planned_function(w.plan, m, by.slot)
+                var of: code_store::Made = made_of(m, f, by.slot)
+                of.raw_pointer = (
+                    raw == null
+                    || (f.identity != null && raw.contains(String.over(m.text(f.identity))))
+                )
+                made = of
+            }
             MadeBy.Stored => {
                 if c.stored == null {
                     return image::WireError.BadWire
@@ -373,4 +407,28 @@ fn (c: CodeReuse).numbered_all(rows: []u32) List<u32> {
         out->push(c.number(row))
     }
     return out
+}
+
+// The names of the functions of the image that do something with a raw pointer: those that were made, and
+// those that an earlier build said it of. Null if one has no name of its own to find it by.
+fn (c: CodeReuse).raw_pointer_names(
+    w: NativePipeline,
+    m: checked::Module,
+) ?Set<String>!core::PlanFault {
+    let made: ?Set<String> = try w.plan.raw_pointer_names(m)
+    if made == null || c.stored == null {
+        return made
+    }
+    var names: Set<String> = made.clone()
+    let s: code_store::Store = c.stored.code.store
+    for at in c.stored.linked.values() {
+        if s.made(at).raw_pointer {
+            let name: u32 = s.name_of(at)
+            if String.over(s.scope(name)) != "kova" {
+                return null
+            }
+            names->add(String.over(s.spelling(name)).clone())
+        }
+    }
+    return names
 }
