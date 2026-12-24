@@ -165,6 +165,8 @@ class Edit:
     looks: int | None = None  # the most that a build may take at the program before a slice has all that is to be made
     here: bool = False  # in the directory whose build filled the store, not in the other
     old: bool = False  # the store was filled hours ago, so a command may replace it
+    by: str | None = None  # the command that runs it, if not the program's
+    target: str | None = None  # and what it builds
 
 
 @dataclass
@@ -268,6 +270,7 @@ class Runner:
     def run(self, edit, *, way=None, fill=False):
         """Clean, or reusing by `way`. `fill`: in the directory whose build fills the store."""
         root = self.first if fill or edit.here else self.other
+        command = edit.by or self.command
         reuse = way is not None
         if reuse and edit.old:
             for path in self.stored(way):
@@ -276,16 +279,16 @@ class Runner:
         cwd = root / edit.cwd
         (cwd / '.git').write_text(f'gitdir: {self.git}\n')
         env = self.env | (switches(self.stores[way], way) if reuse else switches(self.stores['record'], on=False))
-        if self.command == 'check' and not reuse:
+        if command == 'check' and not reuse:
             env |= PROVE_READS
-        if self.command == 'test':
+        if command == 'test':
             env['KOVA_INTERNAL_RESULT_HASHES'] = str(self.dump)
             if not self.program.run_tests:
                 env['KOVA_INTERNAL_RESULT_HASHES_ONLY'] = '1'
         self.dump.unlink(missing_ok=True)
         shutil.rmtree(self.cache, ignore_errors=True)  # whole products are kept there too
-        command = FILLED_BY.get(self.command, self.command) if fill else self.command
-        argv = [self.kova, command, *(() if reuse else CLEAN[command]), self.target]
+        command = FILLED_BY.get(command, command) if fill else command
+        argv = [self.kova, command, *(() if reuse else CLEAN[command]), edit.target or self.target]
         code, out, err = bounded(argv, self.timeout, cwd=cwd, env=env)
         products = {str(p.relative_to(cwd)): hashlib.sha256(p.read_bytes()).hexdigest()
                     for p in (cwd / 'kova-out').rglob('*') if p.is_file()}
@@ -386,6 +389,8 @@ def unfound(clean, report, before, after):
 def index_faults(command, clean, reused, counts, edit, before=None):
     """What a check that rests on an index must say of itself."""
     wrong = []
+    if (edit.by or command) not in ('check', 'build', 'run'):  # it reads no index
+        return wrong
     # A check that finds no index is a first one, and says of the index that it leaves instead.
     # One that ends before its bodies, as at a dependency that isn't there, has nothing to say.
     checks = BODIES.search(clean.report)
@@ -493,7 +498,9 @@ class Lanes:
             runner.left = tree(runner.first)  # it may have written types
             if wrong:
                 self.fail(program, base, command, ['while filling', *wrong])
+            of = command
             for edit in program.edits:
+                command = edit.by or of
                 clean = runner.run(edit)
                 missing = set(edit.says) - codes(clean) if command == 'check' else ()  # a build reads no file of tests
                 if missing:
@@ -1139,6 +1146,17 @@ def typed_long():
     return Program('typed, a long line', files, [Edit('the long line as it was', files), Edit('the long line as it was, and another body', replaced(files, ('src/other.kova', '1', '2')))])
 
 
+def beside_a_library():
+    """A program built after a library that C calls, in one build, and the same program built alone."""
+    files = {'kova.toml': 'name = "beside"\nversion = "0.1.0"\npublic = ["leaf", "gen"]\n', 'src/beside.kova': 'export fn beside_three() u32 {\n    return 3\n}\n',
+             'src/gen/pack.kova': 'pub fn pack<T>(x: own T) String {\n    return "${List<T>.from([own x])}"\n}\n',
+             'src/leaf/item.kova': 'pub enum Item {\n    One {\n        it: u32,\n    },\n    None,\n}\n\npub fn item() Item {\n    return Item.One{ it: 1 }\n}\n\npub fn (i: Item).rank() u32 {\n    match i {\n        Item.One => return 1\n        Item.None => return 2\n    }\n}\n',
+             'cmd/shows/main.kova': 'import std\nimport std::stdout\nimport beside::gen\nimport beside::leaf\n\nfn main(io: std::Io) !std::IoError {\n    try stdout::print("${gen::pack(leaf::item())}\\n", io)\n}\n'}
+    changed = replaced(files, ('src/leaf/item.kova', 'return 1', 'return 3'))
+    for filled, target in ('cmd/shows', '.'), ('.', 'cmd/shows'):
+        yield Program(f'{target} after {filled}', files, [Edit(f'built as {target}, after {filled}', changed, by='build', target=target)], targets=dict.fromkeys(COMMANDS, filled), must_build=True)
+
+
 def held():
     """What a body knows of a type only through the type that holds it."""
     source = (
@@ -1263,6 +1281,7 @@ def written(kova, commands=('check',), **_):
     yield keyed()
     yield held()
     yield led_far()
+    yield from beside_a_library()
     yield passes()
     yield endless()
     yield unread()
