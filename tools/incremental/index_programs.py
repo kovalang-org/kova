@@ -1006,6 +1006,9 @@ def called_by_language():
     yield trap('`format` by its name', use, 'struct Holder {\n    n: u32,\n}\n',
                ('the type gets one', [('    n: u32,\n}\n', '    n: u32,\n}\n\npub fn (h: Holder).format(out: mut String, n: u32) {\n    out->append("${h.n + n}")\n}\n')], 'argument-count'),
                ('it holds what isn\'t shown', [('pub struct Holder {\n    n: u32,', 'import std\n\npub struct Holder {\n    n: std::Mutex<u32>,')], 'format-mutex'))
+    # What the held type has for functions is nobody's question while all of it can be shown.
+    yield trap('`format` by its name, of what holds a type', use, 'struct Part {\n    n: u32,\n}\n\nstruct Holder {\n    part: Part,\n}\n',
+               ('what it holds isn\'t shown', [('pub struct Part {\n    n: u32,', 'import std\n\npub struct Part {\n    n: std::Mutex<u32>,')], 'format-mutex'))
 
 
 def twice():
