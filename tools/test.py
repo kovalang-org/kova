@@ -188,6 +188,9 @@ ROUTES = (
     Route('tools', r'(?:tools|tests/probes)/.*\.py$', python=GATE_PYTHON),
     # Git hooks are Python scripts without the suffix; tools/test_private_refs.py runs them.
     Route('git hooks', r'tools/hooks/', python=('tools',)),
+    # What tools/release/archive.py checks before it packs an archive.
+    Route('release notices', r'THIRD_PARTY_NOTICES\.md$|kova\.toml$|vendor/(?!.*\.md$)|tools/release/(?:licenses/|notices\.sha256$)'
+          r'|(?:(?:lib|vendor)/(?:.*/)?)?(?i:LICEN[CS]E|COPYRIGHT|COPYING|NOTICE)[^/]*$', python=('tools',)),
     # Which jobs a run of one lane starts: tools/gate/test_workflow.py checks it against the lanes' machines.
     Route('CI workflow', r'\.github/workflows/tests\.yml$', python=('tools/gate',)),
     # The host queue's own test (about 15 s, mostly waiting): fast's tools/gate suite leaves it to this route.

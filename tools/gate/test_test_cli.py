@@ -961,7 +961,9 @@ class Fast(unittest.TestCase):
         self.assertNotIn('value-fuzz', steps(Diff(('tools/soundness/fuzz.py',)))[0])
 
     def test_the_tables_the_tools_tests_check_run_them(self):
-        for path in ('src/abi/arm_encode.test.kova', 'src/abi/testdata/sysv.txt'):
+        for path in ('src/abi/arm_encode.test.kova', 'src/abi/testdata/sysv.txt', 'THIRD_PARTY_NOTICES.md',
+                     'LICENSE', 'kova.toml', 'lib/std/regex/LICENSE-GO', 'lib/std/notice.txt', 'vendor/another/a.c',
+                     'tools/release/licenses/linux/GPL-2.0', 'tools/release/notices.sha256'):
             with self.subTest(path=path):
                 self.assertEqual(steps(Diff((path,)))[0]['py-tools'].argv, t.batch.UNITTESTS)
 
