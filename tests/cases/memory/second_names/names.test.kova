@@ -1,0 +1,126 @@
+// `let b = a` views `a` whatever it holds: a `T!E`, or a writer that must be finished. Past
+// the view's last read `a` is changed, moved or finished as if `b` had never been.
+import std
+import std::fs
+import std::testing
+
+enum LoadError implements std::Error {
+    Named {
+        why: String,
+    },
+}
+
+fn load(n: u32) List<u32>!LoadError {
+    if n == 0 {
+        return LoadError.Named{ why: "no list ${n}" }
+    }
+    return List<u32>.from([n])
+}
+
+fn count(n: u32) u32!LoadError {
+    if n == 0 {
+        return LoadError.Named{ why: "no count ${n}" }
+    }
+    return n
+}
+
+fn (e: LoadError).reason() String in e {
+    match e {
+        LoadError.Named => return e.why
+    }
+}
+
+fn last(xs: own List<u32>) u32 {
+    let held: List<u32> = own xs
+    return held[held.len() - 1]
+}
+
+test "a result in a `var` is changed and moved after its view" {
+    var xs: List<u32>!LoadError = load(1)
+    let ys: List<u32>!LoadError = xs
+    testing::expect(ys.error == null)
+    if xs.error != null {
+        return
+    }
+    xs->push(2)
+    testing::expect(last(own xs) == 2)
+}
+
+test "a result is moved whole after its view, and its new owner has views of its own" {
+    var n: u32!LoadError = count(0)
+    for i in u32(0)..<2 {
+        let seen: u32!LoadError = n
+        testing::expect((seen.error == null) == (i == 1))
+        let taken: u32!LoadError = own n
+        let again: u32!LoadError = taken
+        testing::expect((again.error == null) == (i == 1))
+        n = count(i + 1)
+    }
+}
+
+test "a view reads the error, and the `var` is then given another result" {
+    var xs: List<u32>!LoadError = load(0)
+    for n in u32(1)..=2 {
+        let ys: List<u32>!LoadError = xs
+        if ys.error != null {
+            testing::expect(n == 1 && ys.error.reason() == "no list 0")
+        } else {
+            testing::expect(n == 2 && ys[0] == 1)
+        }
+        xs = load(n)
+    }
+    testing::expect(xs.error == null)
+}
+
+test "a value that is plain data beside an error that owns" {
+    var n: u32!LoadError = count(0)
+    let seen: u32!LoadError = n
+    testing::expect(seen.error != null && seen.error.reason() == "no count 0")
+    n = count(3)
+    let again: u32!LoadError = n
+    testing::expect(again.error == null && again == 3)
+}
+
+test "a result given its value later" {
+    for n in u32(0)..<2 {
+        let xs: List<u32>!LoadError
+        if n == 0 {
+            xs = load(0)
+        } else {
+            xs = load(5)
+        }
+        let ys: List<u32>!LoadError = xs
+        testing::expect((ys.error == null) == (n == 1))
+    }
+}
+
+fn is_there(_: fs::Draft) bool {
+    return true
+}
+
+fn save(p: String, io: std::Io) !std::IoError {
+    var draft = try fs::Draft.open(p, io)
+    let again: fs::Draft = draft
+    testing::expect(is_there(again))
+    try draft->write("saved", io)
+    try (own draft).finish(io)
+}
+
+fn save_tested(p: String, io: std::Io) !std::IoError {
+    let draft: fs::Draft!std::IoError = fs::Draft.open(p, io)
+    let again: fs::Draft!std::IoError = draft
+    if again.error == null {
+        testing::expect(is_there(again))
+    }
+    if draft.error != null {
+        return draft.error
+    }
+    try (own draft).finish(io)
+}
+
+test "a draft is finished after its view" {
+    let sim = testing::World.new(1)
+    let io_sim: std::Io = sim.io()
+    testing::expect(save("a", io_sim).error == null)
+    testing::expect(save_tested("b", io_sim).error == null)
+}

@@ -1,0 +1,107 @@
+// A `taskgroup` whose block always leaves ends its function or loop as the block's own
+// `return` does, and so do `lock` and `hold`, which let go on the way out. What stands after
+// either is unreachable, a warning in a development build.
+import std
+import std::fs
+import std::testing
+
+struct App {
+    seen: std::Mutex<List<u32>>,
+}
+
+fn sum(xs: []u32) u32 {
+    return xs.sum()
+}
+
+fn before_spawn(xs: []u32, cpu: std::Cpu) u32 {
+    var n: u32 = 0
+    taskgroup (cpu) {
+        return 1
+        n = spawn sum(xs)
+    }
+    return n
+}
+
+fn after_spawn(xs: []u32, cpu: std::Cpu) u32 {
+    var n: u32 = 5
+    taskgroup (cpu) {
+        n = spawn sum(xs)
+        return 2
+    }
+    n += 1
+    return n
+}
+
+fn nested(xs: []u32, cpu: std::Cpu) u32 {
+    var n: u32 = 0
+    taskgroup (cpu) {
+        n = spawn sum(xs)
+        taskgroup (cpu) {
+            if xs.len() == 2 {
+                return 3
+            } else {
+                return 4
+            }
+        }
+        n = 9
+    }
+    return n
+}
+
+fn leaves_loop(xs: []u32, cpu: std::Cpu) u32 {
+    var n: u32 = 0
+    var passes: u32 = 0
+    for _ in 0..<3 {
+        passes += 1
+        taskgroup (cpu) {
+            break
+            n = spawn sum(xs)
+        }
+        passes += 10
+    }
+    return n + passes
+}
+
+fn (app: App).locked(n: u32) usize {
+    let held = List<u32>.from([n])
+    lock mut app.seen {
+        app.seen->push(held[0])
+        return app.seen.len()
+    }
+    return held.len()
+}
+
+fn held_passes(io: std::Io) u32!std::IoError {
+    var passes: u32 = 0
+    for i in u32(0)..<4 {
+        let held = List<u32>.from([i])
+        hold try fs::Lock.open("l", io) {
+            passes += held[0] + 1
+            if i == 2 {
+                break
+            } else {
+                continue
+            }
+        }
+        passes += 100
+    }
+    return passes
+}
+
+test "each leaves with the value of the `return` it reached" (io: std::Io) {
+    let cpu = io.cpu()
+    testing::expect(before_spawn([1, 2], cpu) == 1)
+    testing::expect(after_spawn([1, 2], cpu) == 2)
+    testing::expect(nested([1, 2], cpu) == 3)
+    testing::expect(nested([1], cpu) == 4)
+    testing::expect(leaves_loop([1, 2], cpu) == 1)
+}
+
+test "a lock is free again after its block left" (io: std::Io) {
+    let app = App{ seen: std::Mutex<List<u32>>.new(List<u32>.new()) }
+    testing::expect(app.locked(4) == 1)
+    testing::expect(app.locked(5) == 2)
+    let passes: u32!std::IoError = held_passes(io)
+    testing::expect(passes.error == null && passes == 6)
+    testing::expect(fs::Lock.open("l", io.within(0s)).error == null)
+}
