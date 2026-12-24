@@ -109,7 +109,7 @@ fn (w: mut BodyLowering)->pointer_resume(
             let base: ?ValueId = turn.base
             if base == null {
                 var next: PointerOffset = turn
-                next.base = try value.lane()
+                next.base = try w->lane_of(Lane.Ptr, value)
                 w.frames->push(LowerFrame.PointerOffset{ turn: next })
                 w.frames->push(LowerFrame.Expr{ expr: turn.index, place: false })
                 return null
@@ -234,11 +234,27 @@ fn (w: mut BodyLowering)->read_c_bool(address: ValueId) ValueId {
     return w.graph->emit(Lane.Bool, Op.Compare{ kind: Comparison.Ne, pair: [byte, zero] })
 }
 
+// The pointer an operand gives C. A pointer `in` names is read from its
+// place; the address of an optional one is null where the optional is.
 fn (w: mut BodyLowering)->c_pointer_lane(input: Repr) ValueId!LowerFault {
     match input {
         Repr.Absent => return w.graph->emit(Lane.Ptr, Op.Pnull)
         Repr.Lane => return input.value
         Repr.Object => return w->read(Lane.Ptr, input.address)
+        Repr.Place => {
+            let held: BlockId = w.graph->block([])
+            let done: BlockId = w.graph->block([Lane.Ptr])
+            let nil: ValueId = w.graph->null_address()
+            let some: ValueId = w.graph->compare(Comparison.Ne, input.address, nil)
+            let absent: BlockId = w.graph->block([])
+            w.graph->end(Term.Branch{ cond: some, yes: held, no: absent })
+            w.graph->begin(absent)
+            w->jump_with(done, nil)
+            w.graph->begin(held)
+            w->jump_with(done, w->read(Lane.Ptr, input.address))
+            w.graph->begin(done)
+            return ValueId{ index: w.graph.basic(done).params.start }
+        }
         _ => return LowerFault.BadFacts
     }
 }
@@ -261,7 +277,12 @@ fn (w: mut BodyLowering)->from_c_pointer(
     return held_object(home, ty.mode)
 }
 
-fn (w: mut BodyLowering)->foreign_lane(row: checked::Boundary, input: ?Repr) ValueId!LowerFault {
+fn (w: mut BodyLowering)->foreign_lane(
+    m: checked::Module,
+    row: checked::Boundary,
+    ty: checked::ValueType,
+    input: ?Repr,
+) ValueId!LowerFault {
     if row.role != checked::BoundaryRole.ForeignArgument || row.write_back {
         return LowerFault.BadFacts
     }
@@ -280,7 +301,11 @@ fn (w: mut BodyLowering)->foreign_lane(row: checked::Boundary, input: ?Repr) Val
         return LowerFault.BadFacts
     }
     if how == checked::ForeignOperand.Value && row.adjustment == checked::Adjustment.Copy {
-        return try input.lane()
+        let lane: ?Lane!PlanFault = w.types.plan.lane_at_turn(m, ty)
+        if lane.error != null || lane == null {
+            return LowerFault.BadPlan
+        }
+        return try w->lane_of(lane, input)
     }
     if how == checked::ForeignOperand.Pointer && row.adjustment == checked::Adjustment.Pass {
         return try w->c_pointer_lane(input)
