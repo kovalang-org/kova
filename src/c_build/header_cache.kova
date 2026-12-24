@@ -99,7 +99,7 @@ fn (r: Reader).read_with_status(
     if !path::is_absolute(p) || r.store == null {
         return try r.uncached(t, p, text, names, io)
     }
-    let found: ?Context = r.context(t, p, names, io)
+    let found: ?Context = r.context(t, p, names, null, io)
     if found == null {
         return try r.uncached(t, p, text, names, io)
     }
@@ -164,17 +164,25 @@ struct Context {
 }
 
 // What every read for `t` rests on beside the files: the target, the processor, the environment and
-// where the system's headers are looked for. Null where that can't be told.
-pub fn (r: Reader).surroundings(t: c_table::Target, io: std::Io) ?store::Key {
+// where headers are looked for, a directory below `root` by its place there: what is found in it, and what isn't,
+// is among the files, and the header at `root` in another checkout finds that one's. Null where that can't be told.
+pub fn (r: Reader).surroundings(t: c_table::Target, root: String, io: std::Io) ?store::Key {
     // The profile takes a name and opens no file.
-    let found: ?Context = r.context(t, "c.h", [], io)
+    let found: ?Context = r.context(t, "c.h", [], root, io)
     if found == null {
         return null
     }
     return found.key
 }
 
-fn (r: Reader).context(t: c_table::Target, p: String, names: []String, io: std::Io) ?Context {
+// `root` is null where a directory is what it is, wherever it lies.
+fn (r: Reader).context(
+    t: c_table::Target,
+    p: String,
+    names: []String,
+    root: ?String,
+    io: std::Io,
+) ?Context {
     let includes: List<String> = system_includes(host_target(), t, r.inputs, r.macos_sdk, io)
     let asked: c_table::Table!c_table::ReadError = (
         r
@@ -210,8 +218,14 @@ fn (r: Reader).context(t: c_table::Target, p: String, names: []String, io: std::
             continue
         }
         key->add("set")
-        key->add(value)
-        if i < 2 {
+        if i == 2 {
+            key->add(value)
+        } else {
+            var dirs = List<String>.new()
+            for part in value.split(":") {
+                dirs->push(told_from(root, part, io))
+            }
+            key->add(dirs.join(":"))
             // A custom path can name this checkout from outside it.
             portable = false
             for part in value.split(":") {
@@ -229,7 +243,7 @@ fn (r: Reader).context(t: c_table::Target, p: String, names: []String, io: std::
         key->add(cwd)
     }
     for include in receipt.includes {
-        key->add(profile.bytes(include.path))
+        key->add(told_from(root, String.over(profile.bytes(include.path)), io))
         if include.present {
             key->add("present")
         } else {
@@ -247,6 +261,24 @@ fn (r: Reader).context(t: c_table::Target, p: String, names: []String, io: std::
         includes: own includes,
         profile: own profile,
     }
+}
+
+// `dir`, or if it is below `root` its place there, which no path is written like. Not if the way there has a link or
+// goes up: that may lead out, and elsewhere from another checkout.
+fn told_from(root: ?String, dir: String, io: std::Io) String {
+    if root == null || !is_within(root, dir) {
+        return dir.clone()
+    }
+    let place: String = String.over(local_name(root, dir) ?? "")
+    for part in place.split("/") {
+        if part == ".." {
+            return dir.clone()
+        }
+    }
+    if link_in(root, place, io) != null {
+        return dir.clone()
+    }
+    return "\0${place}"
 }
 
 fn (c: Context).rooted(build: store::Key, p: String, text: ?List<u8>) store::Key {

@@ -58,7 +58,7 @@ A build of these keeps nothing, and is a clean one each time:
 - a package without a `main`, as nothing of it is linked;
 - a program that exports functions to C: what C calls needs more of the image than its code.
 
-After an edit of a C header all code is made again.
+After an edit of a C header all code is made again. The same if headers are looked for elsewhere: a directory in `CPATH`, `C_INCLUDE_PATH` or `SDKROOT` counts by its place below that of `c.h`, so that each worktree may name its own, and by its whole path if it lies outside or the way to it has a link or `..`.
 
 The code also names the operators whose bodies are part of it (`note_inlined`). Nothing was found that needs this, as an edited operator marks its type and that marks whoever uses it; it stays because only it says so of the code itself.
 
