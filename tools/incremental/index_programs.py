@@ -1059,6 +1059,17 @@ def named_by_tables():
         yield made
 
 
+def part_of_others():
+    """An operator's body is part of the code of whoever uses it, though a check of that asks only for its head."""
+    side = 'struct Side {\n    n: u32,\n}\n\nfn (a: Side) + (b: Side) Side {\n    return Side{ n: a.n + b.n }\n}\n'
+    made = trap('an operator in the code of others', 'fn go(n: u32) u32 {\n    let sum = Side{ n: n } + Side{ n: 2 }\n    return sum.n\n}\n', side,
+                ('its body is another', [('a.n + b.n', 'a.n + b.n + 1')], ()))
+    made.files['cmd/made/main.kova'] = 'import app\n\nfn main() {\n    if app::go(3) == 5 {\n        panic("five")\n    }\n}\n'
+    for t in made.tries:
+        t.sliced = True
+    yield made
+
+
 def twice():
     """A name that is looked for because of one change, before another makes a second thing of that name differ."""
     yield trap('a name sought twice', 'fn (s: Side).go() [3]u8 {\n    return s.left\n}\n', 'const SIZE_OF: usize = 3\n\nstruct Pair {\n    left: u32,\n}\n',
@@ -1302,5 +1313,5 @@ def habit_names():
 
 def traps():
     for made in (closed, exports, nature, sets, reached, written, moved, passes, behind_errors, conditional_imports, half_finished, glued, guards, asked_for, named_at_home, declarations, asked, sizes, headers, carried, rules, own_heads, used_in_bodies, halves, together, values_in_heads,
-                 made_in_heads, without_value, constraints, hidden, places, open_defaults, called_by_language, named_by_tables, twice, seldom, derived, callers, on_the_wire, habit_names):
+                 made_in_heads, without_value, constraints, hidden, places, open_defaults, called_by_language, named_by_tables, part_of_others, twice, seldom, derived, callers, on_the_wire, habit_names):
         yield from made()
