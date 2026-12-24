@@ -181,7 +181,7 @@ Every named function, method, `export fn`, `cleanup` or `test` whose own body ca
 | `io: std::Io`, last | nothing | C's call gives the real `io` ([Exports with io](#exports-with-io)) |
 
 - NULL for a parameter without `?` panics at the entry, naming the parameter. For a nullable input buffer, pass `?Ptr<u8>` and an explicit length, not `?[]u8`. Define what NULL means in your API and check it before reading. Use `[]u8` if the caller can always pass a non-null pointer and you want `const` in the header.
-- An `export fn` can't return `T!E`, `String` or a slice (`export-type`): return a status and write results through `mut` parameters or a caller's `mut []u8`.
+- An `export fn` can't return `T!E`, `String` or a slice (`export-type`): return a status and write results through `mut` parameters or a caller's `mut []u8`. A number, `bool` or `export struct` is returned as a copy, also when written `in` a parameter; no other result can be `in` one.
 - `export struct` has C layout and is copied: fields are numbers, `bool` or other `export struct`s, at least one.
 - `export const TALLY_OK: i32 = 0` becomes `#define TALLY_OK INT32_C(0)`. Fixed-width integers only; the name starts with the package name in capitals (`export-name`).
 - Where C takes a function pointer, pass an `export fn` by name: `c::qsort(mut xs, xs.len(), 4, compare_i32)`.
