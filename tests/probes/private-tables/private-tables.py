@@ -91,7 +91,8 @@ PIECE = 'reached only by a number that stands in a row already asked for'
 PLAIN = {
     'src/core': {
         'Plan': {'roots': 'the roots, before any body is planned', 'edges': 'summed when every body is planned',
-                 'gaps': REPORT, 'discovery': REPORT, 'work': ONE, 'text_pieces': ONE},
+                 'gaps': REPORT, 'discovery': REPORT, 'work': ONE, 'text_pieces': ONE,
+                 'raw_pointers': 'read when every body is planned, to choose the tests whose pass is kept'},
         'DropBook': {'open': WORK, 'marks': WORK}, 'DisplayBook': {'pending': WORK, 'open': WORK},
         'RecipeWalk': {'edges': PIECE, 'work': WORK, 'component': WORK}, 'RecipeIndex': {'unresolved': REPORT},
         'PlanConstants': {'bytes': PIECE, 'texts': PIECE}, 'ForeignPlans': {'unresolved': REPORT},
