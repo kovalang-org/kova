@@ -42,7 +42,7 @@ A run is decided by its seed, by default taken from the checked-out commit. A fa
 import argparse
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import difflib
 import hashlib
 from itertools import islice, zip_longest
@@ -67,6 +67,7 @@ import far_programs  # noqa: E402
 import feature_pairs  # noqa: E402
 import index_dump  # noqa: E402
 import index_programs  # noqa: E402
+import led_to  # noqa: E402
 import mutate  # noqa: E402
 import named_pairs  # noqa: E402
 import planted  # noqa: E402
@@ -124,6 +125,7 @@ AGAIN = re.compile(r'^reuse: again: (\S+) (.+?): (text|imports|uses|type|constan
 
 
 COMMANDS = tuple(CLEAN)
+LINKING = 2 / 3  # the share of a mode's edits that end well and must have linked kept code
 MADE = {'check': 'sources', 'build': 'products', 'run': 'output', 'test': 'functions'}  # what each must show of some program
 TIMEOUT = 300  # of one command, however busy the machine: none takes a minute on an idle one
 RUN_TIMEOUT = 120  # of a program with its build
@@ -183,6 +185,12 @@ class Program:
     keeps_headers: bool = False  # an edit may leave a header unread, whose entry then stays in the index of a slice
     chained: bool = False  # each edit from what the one before left, as with --chain
     together: bool = False  # the first two commands start at once, in two directories
+    led: dict = field(default_factory=dict)  # a `main` and a test for it, but for a check: without them no code is made
+
+    def leading(self):
+        """The program with them."""
+        return replace(self, files=self.files | self.led, edits=[replace(edit, files=self.led | edit.files) for edit in self.edits],
+                       targets=dict.fromkeys(('build', 'run'), led_to.PROGRAM) | self.targets)
 
 
 @dataclass
@@ -388,6 +396,8 @@ def index_faults(command, clean, reused, counts, edit, before=None):
     everything = counts['full']
     if command != 'check' and (command == 'run' or counts['sliced'] or not clean.parts['products']):
         everything -= FULL.findall(reused.report).count('none')  # what has no `main` makes no code, so it leaves no file
+    if command != 'check':
+        everything -= FULL.findall(reused.report).count('context')  # it reads no package that its program doesn't import
     # In a small program one file is more than what a slice is tried for.
     if edit.sliced and everything and not os.environ.get('KOVA_LANE_BOUND') and not os.environ.get('KOVA_LANE_DROP'):
         wrong.append('a slice must tell, yet everything was checked: ' + FULL.search(reused.report)[1])
@@ -451,6 +461,8 @@ class Lanes:
     def compare(self, program, command):
         """One program under one command: fill, then the edits from that store. What the reusing commands did."""
         totals = Counter()
+        if program.led and command != 'check':
+            program = program.leading()
         with tempfile.TemporaryDirectory(dir=self.work) as folder:
             runner = Runner(self.kova, Path(folder), program, command)
             base = Edit('', program.files, program.cwd)
@@ -512,6 +524,8 @@ class Lanes:
         if differences(clean, reused):  # reuse isn't to blame if a clean run doesn't repeat itself
             again = differences(clean, runner.run(edit))
             wrong += ['two clean runs differ too:', *again] if again else []
+        if command != 'check' and clean.parts['exit'] == 0 and clean.parts[MADE[command]]:
+            counts.update(made=1, linking=counts['linked'] != 0)
         if wrong:
             told = [f'  {line}' for line in reused.report.splitlines() if FULL.match(line) or SLICE.match(line) or line.startswith('reuse: round')]
             self.fail(program, edit, command, [f'by the {way}{what}', *told, *wrong])
@@ -564,6 +578,10 @@ class Lanes:
                 if way == 'index':
                     if least is not None and not of['sliced']:
                         wrong.append('no edit was checked by a slice')
+                    if of['made']:
+                        self.say(f'  kept code is linked in {of["linking"]} of {of["made"]} that end well, {of["linked"]} definitions beside {of["compiled"]} made')
+                    if least is not None and command != 'check' and of['linking'] <= of['made'] * LINKING:
+                        wrong.append(f'kept code is linked in {of["linking"]} of {of["made"]}: it says too little of that')
                 elif not wrong:
                     wrong += too_little(command, of, least)
             for line in wrong:
@@ -754,6 +772,17 @@ def formatted(kova, files):
         subprocess.run([str(kova), 'check', '.'], cwd=root, stdin=subprocess.DEVNULL, capture_output=True,
                        env=os.environ | switches(folder, on=False) | {'XDG_CACHE_HOME': folder})
         return tree(root)
+
+
+def built(kova, files, target):
+    """What a clean build says of the sources."""
+    with tempfile.TemporaryDirectory() as folder:
+        root = Path(folder) / 'src'
+        root.mkdir()
+        put(root, files)
+        ran = subprocess.run([str(kova), 'build', '--no-cache', target], cwd=root, stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                             env=os.environ | switches(folder, on=False) | {'XDG_CACHE_HOME': folder})
+        return ran.stdout + ran.stderr
 
 
 def replaced(files, *changes):
@@ -1102,17 +1131,20 @@ def held():
     )], run_tests=True, must_build=True)
 
 
-def trapped(kova):
-    """The programs of index_programs.py and far_programs.py."""
+def trapped(kova, leads=False):
+    """The programs of index_programs.py and far_programs.py. `leads`: with what lets them be built, where that can be."""
     for trap in (*index_programs.traps(), *far_programs.traps()):
         base = {path: text.decode() for path, text in formatted(kova, trap.files).items()}
+        led = led_to.led_to(base, lambda files: built(kova, files, led_to.PROGRAM)) if leads else None
+        led = {path: text.decode() for path, text in formatted(kova, led).items() if path not in base} if led else {}
         edits = []
         for t in trap.tries:
             files = edited(base, t.changes)
             if t.same_places and {path: len(text) for path, text in files.items()} != {path: len(text) for path, text in base.items()}:
                 raise ValueError(f'{trap.name}: {t.name}: it must move nothing')
             edits.append(Edit(f'{trap.name}: {t.name}', files, says=t.says, one_body=t.silent, sliced=t.sliced))
-        yield Program(trap.name, base, edits, quiet=trap.quiet)
+        own = [str(Path(path).parent) for path in base if re.fullmatch(r'cmd/\w+/main\.kova', path)]  # the library beside it has no code
+        yield Program(trap.name, base, edits, quiet=trap.quiet, led=led, targets=dict.fromkeys(('build', 'run'), own[0]) if own else {})
 
 
 def one_after_another():
@@ -1169,7 +1201,7 @@ def unformatted(kova):
     yield Program('formatted', good, [Edit('a formatted file is badly formatted', good | {one: bad[one]})], quiet=True)
 
 
-def written(kova, **_):
+def written(kova, commands=('check',), **_):
     description = reuse_programs.described()
     for name, c, texts, changes in (('kit', False, text_edits(), described_edits()), ('kit with C', True, c_edits(), [])):
         base = {path: text.decode() for path, text in formatted(kova, reuse_programs.sources(description, c=c)).items()}
@@ -1191,7 +1223,7 @@ def written(kova, **_):
     yield hidden()
     yield sized()
     yield typed()
-    yield from trapped(kova)
+    yield from trapped(kova, set(commands) != {'check'})
     yield from one_after_another()
     yield from unformatted(kova)
 
@@ -1620,7 +1652,7 @@ def main(argv=None):
                 orders(lanes, args.kova.resolve(), seed, n or 40, args.only, work)
                 failed += lanes.failed
                 continue
-            chosen = make(args.kova.resolve(), seed=seed, n=n, only=args.only, work=work, jobs=args.jobs, ways=ways, verbose=args.verbose)
+            chosen = make(args.kova.resolve(), seed=seed, n=n, only=args.only, work=work, jobs=args.jobs, ways=ways, commands=commands, verbose=args.verbose)
             if args.only and name == 'written':
                 chosen = [p for p in chosen if picked(p, args.only)]
             lanes.mode(name, chosen, None if args.only else least)
