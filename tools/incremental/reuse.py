@@ -186,6 +186,7 @@ class Program:
     quiet: bool = False  # before any edit it must say nothing, as a body that does is checked again for that alone
     harm: int = 0  # so many times, the last edit again with a store damaged in another place
     keeps_headers: bool = False  # an edit may leave a header unread, whose entry then stays in the index of a slice
+    limits: bool = False  # a slice may be too large, as for users
     chained: bool = False  # each edit from what the one before left, as with --chain
     together: bool = False  # the first two commands start at once, in two directories
     led: dict = field(default_factory=dict)  # a `main` and a test for it, but for a check: without them no code is made
@@ -279,6 +280,8 @@ class Runner:
         cwd = root / edit.cwd
         (cwd / '.git').write_text(f'gitdir: {self.git}\n')
         env = self.env | (switches(self.stores[way], way) if reuse else switches(self.stores['record'], on=False))
+        if reuse and self.program.limits:
+            env['KOVA_INTERNAL_REUSE_MIN'] = '1'
         if command == 'check' and not reuse:
             env |= PROVE_READS
         if command == 'test':
@@ -1199,6 +1202,19 @@ def led_far():
                                       Edit('a type gets a private field', larger, sliced=True, looks=2)], must_build=True)
 
 
+def large_file():
+    """A body that is worth another index, in a file that is too much to be read whole for one: the slice leaves none."""
+    def body(name, n):
+        lines = ''.join(f'    if n == {i} {{\n        return n + {n + i}\n    }}\n' for i in range(8))
+        return f'pub fn {name}(n: u32) u32 {{\n{lines}    return n\n}}\n'
+    one, names = 'src/large.kova', [f'part{i}' for i in range(12)]
+    files = {'kova.toml': 'name = "large"\nversion = "0.1.0"\n', one: '\n'.join(body(name, 10 * i) for i, name in enumerate(names)),
+             **{f'src/small{k}.kova': '\n'.join(body(f'small{k}_{i}', 100 * k + i) for i in range(3)) for k in range(4)},
+             'src/main.kova': 'import std\nimport std::stdout\n\nfn main(io: std::Io) !std::IoError {\n    try stdout::print("${' + ' + '.join(f'{name}(1)' for name in names[:4]) + '}\\n", io)\n}\n',
+             'src/main.test.kova': 'import std::testing\n\ntest "a part" {\n    testing::expect(part1(9) == 9)\n}\n'}
+    return Program('large file', files, [Edit('one body of a large file', replaced(files, (one, 'return n + 32\n', 'return n + 33\n')), one_body=True)], limits=True)
+
+
 def trapped(kova, leads=False):
     """The programs of index_programs.py and far_programs.py. `leads`: with what lets them be built, where that can be."""
     for trap in (*index_programs.traps(), *far_programs.traps()):
@@ -1282,6 +1298,7 @@ def written(kova, commands=('check',), **_):
     yield held()
     yield led_far()
     yield from beside_a_library()
+    yield large_file()
     yield passes()
     yield endless()
     yield unread()
