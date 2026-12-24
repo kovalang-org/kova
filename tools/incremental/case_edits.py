@@ -327,10 +327,10 @@ def everywhere(files, rng):
         package, _, rest = path.partition('::')
         folder = 'src/' + rest.replace('::', '/')
         inside = {at: text for at, text in sources.items() if at.rpartition('/')[0] == folder and not at.endswith('.test.kova')}
-        if not inside:
+        users = [at for at, text in sources.items() if f'import {path}\n' in text]
+        if not inside or not users:
             continue
         twin = {at.replace('src/', 'src/mx/', 1): mutate.word_sub(text, 'u32', 'u64') if rng.random() < 0.5 else text for at, text in inside.items()}
-        users = [at for at, text in sources.items() if f'import {path}\n' in text]
         some = users if rng.random() < 0.5 else [rng.choice(users)]
         turned = {at: sources[at].replace(f'import {path}\n', f'import {package}::mx::{rest}\n') for at in some}
         out.append((f'{path}: a second of its name', twin))
