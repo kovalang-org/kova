@@ -1055,6 +1055,23 @@ def seldom():
                 ('its first import, and another header', [(DECL, None, 'import c\n\n#c(never_blocks)\npub fn other() i32 {\n    return c::app_one()\n}\n'), ('c.h', 'return 1', 'return 2')], ()))
     made.files |= {'c.h': 'static inline int app_one(void) { return 1; }\n'}
     yield made
+    # A build makes the code of a function with a mark each time, so it checks a body that nobody edited, whose reach is two files away.
+    mark, call = '#c(never_blocks)\n', '    return c::app_one()\n'
+    marked = trap('a mark in a program', mark + 'fn go() i32 {\n    return go_on()\n}\n', 'import app::low\n\nfn go_on() i32 {\n    return low::last()\n}\n',
+                  ('what it leads to calls C no more', [(LOW, call, '    return 1\n'), (LOW, mark, ''), (LOW, 'import c\n\n', '')], 'c-call-mark'),
+                  ('that calls C twice', [(LOW, 'return c::app_one()', 'return c::app_one() + c::app_one()')], ()),
+                  ('that isn\'t called any more', [('return low::last()', 'return 1'), ('import app::low\n\n', '')], 'c-call-mark'),
+                  ('the header has a number instead', [('c.h', 'static inline int app_one(void) { return 1; }', '#define app_one 1')], ('c-call',)),
+                  ('the header has another body', [('c.h', 'return 1', 'return 2')], ()),
+                  ('one beside it', [('src/aside.kova', 'return 1', 'return 2')], ()),
+                  more={LOW: 'import c\n\n' + mark + 'fn last() i32 {\n' + call + '}\n', 'src/aside.kova': 'fn aside() i32 {\n    return 1\n}\n'})
+    marked.files |= {'c.h': 'static inline int app_one(void) { return 1; }\n',
+                     'cmd/tool/main.kova': 'import app\n\nfn main() {\n    let x: i32 = app::go() + app::aside()\n    if x == 0 {\n        panic("none")\n    }\n}\n'}
+    yield marked
+    unmarked = trap('no mark in a program', 'fn go() i32 {\n    return go_on()\n}\n', 'import app::low\n\nfn go_on() i32 {\n    return low::last()\n}\n',
+                    ('what it leads to begins to call C', [(LOW, None, 'import c\n\n' + mark + 'pub fn last() i32 {\n' + call + '}\n')], ()), more={LOW: 'fn last() i32 {\n    return 1\n}\n'})
+    unmarked.files |= {k: marked.files[k] for k in ('c.h',)} | {'cmd/tool/main.kova': marked.files['cmd/tool/main.kova'].replace(' + app::aside()', '')}
+    yield unmarked
     # What a rule of `stale.kova` or `changes.kova` alone would find, if any did.
     ring = {'kova.toml': MANIFEST, 'src/use.kova': 'import app::one\n\npub fn go() u32 {\n    return one::left()\n}\n', 'src/one/one.kova': 'pub fn left() u32 {\n    return 1\n}\n\npub fn right() u32 {\n    return 2\n}\n',
             'src/two/two.kova': 'import app::three\n\npub fn left() u32 {\n    return 1\n}\n\npub fn right() u32 {\n    return three::left()\n}\n',
