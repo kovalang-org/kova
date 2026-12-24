@@ -1,12 +1,10 @@
 # Many agents on one repository: Kova, C++, Rust, Zig and Go
 
-**Date:** 2026-12-15 · **Benchmark checkout:** `4a37c1496865` · **Compiler:** `4a37c1496` (ReleaseFast) · **Host:** AMD Ryzen 5 8600G w/ Radeon 760M Graphics, 12 logical CPUs · **Run time:** 37 and 47 minutes, in 2 runs.
+**Date:** 2026-12-24 (Kova), 2026-12-15 (the other languages) · **Benchmark checkout:** `f82522efa366` (Kova), `4a37c1496865` (the other languages) · **Compiler:** `1b049660b` (release) · **Host:** AMD Ryzen 5 8600G w/ Radeon 760M Graphics, 12 logical CPUs · **Run time:** 37, 47 and 1.3 minutes, in 3 runs.
 
 K agents work on one git repository at once, each on its own task in its own worktree. A task adds a git worktree of the repository, whose main checkout is already built; runs the program's tests; makes 20 edits, each followed by the test command alone, without a separate program build; and ends with one release build, its only build of the program executable. The program is generated, the same in each language: 51,449 lines of Kova (50,942 of C++, 52,046 of Rust, 57,543 of Zig, 52,658 of Go) and 501 tests, standard library only. Each task's 20 edits are 12 to bodies of leaf modules, 4 to bodies of the core module every module imports and 4 that change a core function's signature with its callers, shuffled per task; every lane gets the same tasks. Go and Rust run their default commands (`go test ./...`, `cargo test`, then `go build`, `cargo build --release`).
 
-These 2 runs, 3 rounds (the 3 values' median [lowest, highest] in the tables): the 50k program: Kova, C++, Rust, Zig and Go with 1 and 16 tasks at once; the hello, 1k and 10k programs: Kova alone with 1 task at once. The lanes ran in 2 runs with the same compiler and checkout on the same host: run 1, Kova, Go and Rust, started 2026-12-15 11:40, 37 minutes; run 2, Zig and C++, started 2026-12-15 12:19, 47 minutes. Kova's cells on smaller programs give its fixed cost per task: [the full tables](../build_compare/REPORT.md#worktree-swarm-lifecycle-results). An earlier run has more cells: [below](#cells-from-an-earlier-run).
-
-**Note:** 1 of 13 cells ran beside other work, marked † below; see [How it was measured](#how-it-was-measured).
+These 3 runs, 3 rounds (the 3 values' median [lowest, highest] in the tables): the 50k program: Kova, C++, Rust, Zig and Go with 1 and 16 tasks at once; the hello, 1k and 10k programs: Kova alone with 1 task at once. The lanes ran in 3 runs on the same host, Kova's with a later compiler and checkout than the others': run 1, Go and Rust (and Kova with the earlier compiler `4a37c1496` (ReleaseFast), at checkout `4a37c1496865`: run 3's cells replace those), started 2026-12-15 11:40, 37 minutes; run 2, Zig and C++, started 2026-12-15 12:19, 47 minutes; run 3, Kova, started 2026-12-24 15:32, 1.3 minutes. Kova's cells on smaller programs give its fixed cost per task: [the full tables](../build_compare/REPORT.md#worktree-swarm-lifecycle-results). An earlier run has more cells: [below](#cells-from-an-earlier-run).
 
 ## 16 tasks at once
 
@@ -14,11 +12,13 @@ Every lane, 16 tasks at once on the generated program; ratios against Kova.
 
 | Lane | Wall to last task s | Tasks/hour | Total CPU s | Group peak MiB | Group peak process memory MiB | Disk per worktree MiB | Machine-level disk MiB |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| Kova | 8.03 [7.98, 8.08] | 7,170 [7,130, 7,220] | 90.2 [89.9, 90.7] | 1,190 [1,110, 1,210] | 1,110 [1,020, 1,120] | 6.19 | 37.1 [36.5, 39.3] |
-| C++ | 252 [249, 253] · 31× | 229 [227, 231] · 0.032× | 2,860 [2,840, 2,870] · 32× | 12,400 [11,300, 12,600] · 10× | 12,200 [11,100, 12,500] · 11× | 68.7 · 11× | none |
-| Rust | 68.6 [68.6, 68.8] · 8.5× | 839 [837, 839] · 0.12× | 778 [777, 780] · 8.6× | 5,460 [5,080, 5,510] · 4.6× | 4,770 [4,500, 4,770] · 4.3× | 138 · 22× | none |
-| Zig (release builds: killed, out of memory, in 3 of 3 rounds) | 101 [99.9, 102] · 13× | 573 [565, 576] · 0.080× | 1,130 [1,120, 1,140] · 12× | 13,600 [13,500, 13,800] · 11× | 2,430 [2,420, 2,510] · 2.2× | — | — |
-| Go | 411 [410, 414] · 51× | 140 [139, 140] · 0.020× | 4,640 [4,620, 4,680] · 51× | 9,670 [9,550, 10,500] · 8.1× | 5,100 [4,840, 5,200] · 4.6× | 6.98 · 1.1× | 6,460 [6,460, 6,460] · 170× |
+| Kova | 7.79 [7.73, 7.93] | 7,400 [7,260, 7,450] | 85.5 [85.3, 86.5] | 1,110 [1,070, 1,170] | 974 [928, 1,040] | 4.07 | 0.781 [0.781, 0.781] |
+| C++ | 252 [249, 253] · 32× | 229 [227, 231] · 0.031× | 2,860 [2,840, 2,870] · 33× | 12,400 [11,300, 12,600] · 11× | 12,200 [11,100, 12,500] · 13× | 68.7 · 17× | none |
+| Rust | 68.6 [68.6, 68.8] · 8.8× | 839 [837, 839] · 0.11× | 778 [777, 780] · 9.1× | 5,460 [5,080, 5,510] · 4.9× | 4,770 [4,500, 4,770] · 4.9× | 138 · 34× | none |
+| Zig (release builds: killed, out of memory, in 3 of 3 rounds) | 101 [99.9, 102] · 13× | 573 [565, 576] · 0.077× | 1,130 [1,120, 1,140] · 13× | 13,600 [13,500, 13,800] · 12× | 2,430 [2,420, 2,510] · 2.5× | — | — |
+| Go | 411 [410, 414] · 53× | 140 [139, 140] · 0.019× | 4,640 [4,620, 4,680] · 54× | 9,670 [9,550, 10,500] · 8.7× | 5,100 [4,840, 5,200] · 5.2× | 6.98 · 1.7× | 6,460 [6,460, 6,460] · 8,300× |
+
+Kova: 2 of 48 worktree adds retried (2 retries), on the task's clock.
 
 C++: 2 of 48 worktree adds retried (2 retries), on the task's clock.
 
@@ -51,16 +51,16 @@ The default lanes at each width; ratios against Kova at the same width.
 
 | Tasks at once | Lane | Wall to last task s | Total CPU s | Group peak process memory MiB |
 | --- | --- | --- | --- | --- |
-| 1 | Kova | 2.27 [2.27, 2.29] | 3.95 [3.92, 3.95] | 114 [111, 114] |
-| 1 | C++ | 43.8 [43.6, 43.9] · 19× | 150 [149, 152] · 38× | 847 [843, 851] · 7.5× |
-| 1 | Rust | 18.6 [18.6, 18.8] · 8.2× | 34.7 [34.6, 34.9] · 8.8× | 336 [334, 337] · 3.0× |
-| 1 | Zig | 25.7 [25.7, 25.8] · 11× | 47.2 [46.8, 47.3] · 12× | 179 [178, 186] · 1.6× |
-| 1 | Go | 26.0 [25.8, 26.4] · 11× | 264 [262, 269] · 67× | 358 [346, 360] · 3.2× |
-| 16 | Kova | 8.03 [7.98, 8.08] | 90.2 [89.9, 90.7] | 1,110 [1,020, 1,120] |
-| 16 | C++ | 252 [249, 253] · 31× | 2,860 [2,840, 2,870] · 32× | 12,200 [11,100, 12,500] · 11× |
-| 16 | Rust | 68.6 [68.6, 68.8] · 8.5× | 778 [777, 780] · 8.6× | 4,770 [4,500, 4,770] · 4.3× |
-| 16 | Zig (release builds: killed, out of memory, in 3 of 3 rounds) | 101 [99.9, 102] · 13× | 1,130 [1,120, 1,140] · 12× | 2,430 [2,420, 2,510] · 2.2× |
-| 16 | Go | 411 [410, 414] · 51× | 4,640 [4,620, 4,680] · 51× | 5,100 [4,840, 5,200] · 4.6× |
+| 1 | Kova | 1.74 [1.70, 1.87] | 3.27 [3.25, 3.44] | 126 [123, 127] |
+| 1 | C++ | 43.8 [43.6, 43.9] · 25× | 150 [149, 152] · 46× | 847 [843, 851] · 6.7× |
+| 1 | Rust | 18.6 [18.6, 18.8] · 11× | 34.7 [34.6, 34.9] · 11× | 336 [334, 337] · 2.7× |
+| 1 | Zig | 25.7 [25.7, 25.8] · 15× | 47.2 [46.8, 47.3] · 14× | 179 [178, 186] · 1.4× |
+| 1 | Go | 26.0 [25.8, 26.4] · 15× | 264 [262, 269] · 81× | 358 [346, 360] · 2.9× |
+| 16 | Kova | 7.79 [7.73, 7.93] | 85.5 [85.3, 86.5] | 974 [928, 1,040] |
+| 16 | C++ | 252 [249, 253] · 32× | 2,860 [2,840, 2,870] · 33× | 12,200 [11,100, 12,500] · 13× |
+| 16 | Rust | 68.6 [68.6, 68.8] · 8.8× | 778 [777, 780] · 9.1× | 4,770 [4,500, 4,770] · 4.9× |
+| 16 | Zig (release builds: killed, out of memory, in 3 of 3 rounds) | 101 [99.9, 102] · 13× | 1,130 [1,120, 1,140] · 13× | 2,430 [2,420, 2,510] · 2.5× |
+| 16 | Go | 411 [410, 414] · 53× | 4,640 [4,620, 4,680] · 54× | 5,100 [4,840, 5,200] · 5.2× |
 
 ## What one task costs, step by step, at K=16
 
@@ -68,15 +68,15 @@ Median wall seconds / CPU seconds of each step, over the 16 tasks of each of the
 
 | Step | Kova | C++ | Rust | Zig | Go |
 | --- | --- | --- | --- | --- | --- |
-| Add the worktree (`git worktree add`) | 0.0624 / 0.0215 | 0.0389 / 0.0166 | 0.0307 / 0.0124 | 0.0319 / 0.0130 | 0.0595 / 0.0208 |
-| First test run in the new worktree | 0.126 / 0.101 | 38.3 / 27.3 | 12.3 / 8.61 | 7.93 / 5.41 | 38.1 / 26.7 |
-| Leaf-body edit: tests | 0.338 / 0.196 | 9.07 / 2.52 | 2.75 / 1.89 | 4.62 / 3.25 | 12.1 / 6.55 |
-| Core-body edit: tests | 0.465 / 0.469 | 8.96 / 2.54 | 2.74 / 1.89 | 4.60 / 3.25 | 27.9 / 24.8 |
-| Core-signature edit: tests | 0.393 / 0.312 | 16.5 / 27.7 | 2.97 / 2.46 | 4.59 / 3.27 | 28.4 / 25.9 |
-| Release build at the end | 2.09 / 1.54 | 99.9 / 72.3 | 140 / 102 | — | 0.440 / 0.319 |
-| Task of 5 edits | 2.10 / 1.57 | 87.4 / 64.8 | 26.1 / 18.5 | 30.7 / 21.6 | 121 / 84.6 |
-| Task of 10 edits | 4.06 / 2.88 | 140 / 102 | 39.8 / 28.5 | 53.7 / 37.8 | 222 / 155 |
-| Task of 20 edits | 7.82 / 5.63 | 251 / 179 | 67.8 / 48.6 | 100 / 70.4 | 408 / 289 |
+| Add the worktree (`git worktree add`) | 0.0571 / 0.0207 | 0.0389 / 0.0166 | 0.0307 / 0.0124 | 0.0319 / 0.0130 | 0.0595 / 0.0208 |
+| First test run in the new worktree | 0.0952 / 0.0810 | 38.3 / 27.3 | 12.3 / 8.61 | 7.93 / 5.41 | 38.1 / 26.7 |
+| Leaf-body edit: tests | 0.326 / 0.185 | 9.07 / 2.52 | 2.75 / 1.89 | 4.62 / 3.25 | 12.1 / 6.55 |
+| Core-body edit: tests | 0.440 / 0.443 | 8.96 / 2.54 | 2.74 / 1.89 | 4.60 / 3.25 | 27.9 / 24.8 |
+| Core-signature edit: tests | 0.369 / 0.291 | 16.5 / 27.7 | 2.97 / 2.46 | 4.59 / 3.27 | 28.4 / 25.9 |
+| Release build at the end | 1.39 / 1.05 | 99.9 / 72.3 | 140 / 102 | — | 0.440 / 0.319 |
+| Task of 5 edits | 1.90 / 1.43 | 87.4 / 64.8 | 26.1 / 18.5 | 30.7 / 21.6 | 121 / 84.6 |
+| Task of 10 edits | 3.84 / 2.73 | 140 / 102 | 39.8 / 28.5 | 53.7 / 37.8 | 222 / 155 |
+| Task of 20 edits | 7.54 / 5.37 | 251 / 179 | 67.8 / 48.6 | 100 / 70.4 | 408 / 289 |
 | Tests run: first test run | 0 [0, 0] of 501 | 501 [501, 501] of 501 | 501 [501, 501] of 501 | 501 [501, 501] of 501 | 501 [501, 501] of 501 |
 | Tests run: after a leaf-body edit | 11 [11, 11] of 501 | 501 [501, 501] of 501 | 501 [501, 501] of 501 | 501 [501, 501] of 501 | 11 [11, 11] of 501 |
 | Tests run: after a core-body edit | 256 [11, 501] of 501 | 501 [501, 501] of 501 | 501 [501, 501] of 501 | 501 [501, 501] of 501 | 256 [11, 501] of 501 |
@@ -90,20 +90,20 @@ Allocated MiB, first after the 16 development loops, before the release builds, 
 
 | Lane | Per worktree MiB | On disk here (btrfs zstd:1) MiB | Added outside the worktrees by 16 tasks MiB | On disk here (btrfs zstd:1) MiB | Total for 16 tasks MiB | On disk here (btrfs zstd:1) MiB |
 | --- | --- | --- | --- | --- | --- | --- |
-| Kova | 2.16 | 0.204 | 37.1 [36.5, 39.3] | 7.81 [7.43, 8.98] | 71.7 [71.0, 73.8] | 11.1 [10.7, 12.3] |
-| C++ | 60.1 · 28× | 11.7 · 58× | none | none | 962 [962, 962] · 13× | 188 [188, 188] · 17× |
-| Rust | 133 · 61× | 61.1 · 300× | none | none | 2,140 [2,120, 2,140] · 30× | 980 [977, 981] · 89× |
-| Zig | 636 · 290× | 915 · 4,500× | 0 [0, 0] · 0× | 0 [0, 0] · 0× | 10,200 [10,200, 10,200] · 140× | 14,600 [14,600, 14,600] · 1,300× |
-| Go | 1.97 · 0.91× | 0.207 · 1.0× | 6,460 [6,460, 6,460] · 170× | 887 [886, 890] · 110× | 6,490 [6,490, 6,490] · 91× | 891 [889, 893] · 80× |
+| Kova | 2.16 | 0.204 | 0.781 [0.781, 0.781] | 0.781 [0.781, 0.781] | 35.3 [35.3, 35.3] | 4.05 [4.05, 4.05] |
+| C++ | 60.1 · 28× | 11.7 · 58× | none | none | 962 [962, 962] · 27× | 188 [188, 188] · 46× |
+| Rust | 133 · 61× | 61.1 · 300× | none | none | 2,140 [2,120, 2,140] · 61× | 980 [977, 981] · 240× |
+| Zig | 636 · 290× | 915 · 4,500× | 0 [0, 0] · 0× | 0 [0, 0] · 0× | 10,200 [10,200, 10,200] · 290× | 14,600 [14,600, 14,600] · 3,600× |
+| Go | 1.97 · 0.91× | 0.207 · 1.0× | 6,460 [6,460, 6,460] · 8,300× | 887 [886, 890] · 1,100× | 6,490 [6,490, 6,490] · 180× | 891 [889, 893] · 220× |
 
 ### When the tasks end
 
 | Lane | Per worktree MiB | On disk here (btrfs zstd:1) MiB | Added outside the worktrees by 16 tasks MiB | On disk here (btrfs zstd:1) MiB | Total for 16 tasks MiB | On disk here (btrfs zstd:1) MiB |
 | --- | --- | --- | --- | --- | --- | --- |
-| Kova | 6.19 | 0.560 | 37.1 [36.5, 39.3] | 7.81 [7.43, 8.98] | 136 [135, 138] | 17.0 [16.5, 17.9] |
-| C++ | 68.7 · 11× | 13.0 · 23× | none | none | 1,100 [1,100, 1,100] · 8.1× | 207 [207, 207] · 12× |
-| Rust | 138 · 22× | 62.3 · 110× | none | none | 2,220 [2,210, 2,230] · 16× | 1,000 [993, 1,000] · 59× |
-| Go | 6.98 · 1.1× | 5.22 · 9.3× | 6,460 [6,460, 6,460] · 170× | 887 [886, 890] · 110× | 6,570 [6,570, 6,570] · 48× | 971 [969, 973] · 57× |
+| Kova | 4.07 | 0.532 | 0.781 [0.781, 0.781] | 0.781 [0.781, 0.781] | 65.8 [65.8, 65.8] | 9.30 [9.30, 9.30] |
+| C++ | 68.7 · 17× | 13.0 · 24× | none | none | 1,100 [1,100, 1,100] · 17× | 207 [207, 207] · 22× |
+| Rust | 138 · 34× | 62.3 · 120× | none | none | 2,220 [2,210, 2,230] · 34× | 1,000 [993, 1,000] · 110× |
+| Go | 6.98 · 1.7× | 5.22 · 9.8× | 6,460 [6,460, 6,460] · 8,300× | 887 [886, 890] · 1,100× | 6,570 [6,570, 6,570] · 100× | 971 [969, 973] · 100× |
 
 ## Cells from an earlier run
 
@@ -111,9 +111,9 @@ An earlier headline run measured cells this one doesn't: the 50k program: Kova, 
 
 ## How it was measured
 
-- 3 rounds: each cell ran 3 times. A value per cell (wall, tasks per hour, CPU, memory, disk outside the worktrees and in total) is the median of its rounds, with the lowest and highest in brackets; a value per task or worktree (each step, disk per worktree) is the median over the tasks of every round, and a ratio is of the medians. Values are rounded to three significant figures and ratios to two. Cells ran one at a time; at 16 tasks the lanes ran in this order in the first round, each later round starting one lane further on: Kova, Go, Rust; in run 2, Zig, C++.
+- 3 rounds: each cell ran 3 times. A value per cell (wall, tasks per hour, CPU, memory, disk outside the worktrees and in total) is the median of its rounds, with the lowest and highest in brackets; a value per task or worktree (each step, disk per worktree) is the median over the tasks of every round, and a ratio is of the medians. Values are rounded to three significant figures and ratios to two. Cells ran one at a time; at 16 tasks the lanes ran in this order in the first round, each later round starting one lane further on: Go, Rust; in run 2, Zig, C++; in run 3, Kova.
 - Host: AMD Ryzen 5 8600G w/ Radeon 760M Graphics, 12 logical CPUs available to the tasks; 30.4 GiB of memory; Linux 7.2.13-100.fc43.x86_64; worktrees on btrfs (compress=zstd:1). Each cell's tasks run in a fresh systemd scope that may not swap.
-- Toolchains: go version go1.26.10-X:nodwarf5 linux/amd64; rustc 1.98.0 (88d9e12ae 2026-08-18); cargo 1.98.0 (797e8a9bc 2026-08-05); Zig 0.17.1; c++ (GCC) 15.3.1 20260722 (Red Hat 15.3.1-1); cmake version 3.31.11; Ninja 1.13.1; git version 2.56.0. Kova: compiler `4a37c1496` (ReleaseFast), built with Zig 0.17.1, at benchmark checkout `4a37c1496865`.
+- Toolchains: go version go1.26.10-X:nodwarf5 linux/amd64; rustc 1.98.0 (88d9e12ae 2026-08-18); cargo 1.98.0 (797e8a9bc 2026-08-05); Zig 0.17.1; c++ (GCC) 15.3.1 20260722 (Red Hat 15.3.1-1); cmake version 3.31.11; Ninja 1.13.1; git version 2.56.0. Kova: compiler `1b049660b` (release), built from its bootstrap seed, at benchmark checkout `f82522efa366`.
 - Admission: the run starts only with all 12 logical CPUs of the host, the worktrees on a disk-backed filesystem and no job of the repository's `tools/heavy.sh` queue holding a ticket; then it runs each cell once and keeps it, without waiting for an idle host. It records the 1-minute load average and the ticket holders before and after each cell, and how much CPU time the host's other processes used while the cell ran. The load peaked at 171.1, before Zig 50k at K=16; the benchmark's own tasks count in it, so it reads high for minutes after a wide cell, and it marks nothing.
-- † marks a cell that ran beside other work: a job held a `heavy.sh` ticket before, during or after it, or processes outside the cell used more than 5% of the host's CPU time (0.6 of a CPU on average, on 12) during its development loop or its release builds. That share is every process's CPU time less the cell's, both from the counters of the control groups systemd keeps; the kernel's own threads are left out, since much of their work then (writing back and compressing the files the tasks write) is the cell's. On a 12-CPU desktop host, the desktop session's own processes and services used 1–2% in 10 s readings. A mark says that the cell shared the host, not how much its numbers moved; a cell without one can still have shared memory bandwidth, caches or the disk with work that used little CPU. Marked: Kova hello at K=1: other processes used 22.3% of the host's CPU time during its development loop.
+- † marks a cell that ran beside other work: a job held a `heavy.sh` ticket before, during or after it, or processes outside the cell used more than 5% of the host's CPU time (0.6 of a CPU on average, on 12) during its development loop or its release builds. That share is every process's CPU time less the cell's, both from the counters of the control groups systemd keeps; the kernel's own threads are left out, since much of their work then (writing back and compressing the files the tasks write) is the cell's. On a 12-CPU desktop host, the desktop session's own processes and services used 1–2% in 10 s readings. A mark says that the cell shared the host, not how much its numbers moved; a cell without one can still have shared memory bandwidth, caches or the disk with work that used little CPU. No cell is marked.
 - Fairness notes and the method in full: [build comparison](../build_compare/REPORT.md#worktree-swarm-lifecycle-fairness-notes); how to rerun: [README](../build_compare/README.md#headline-run).

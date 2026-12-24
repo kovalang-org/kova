@@ -4,6 +4,7 @@ without machine-local paths."""
 
 import argparse
 import contextlib
+import copy
 import gzip
 import io
 import json
@@ -589,21 +590,21 @@ class StoreTest(unittest.TestCase):
         self.assertEqual(page(stored), page(strip(data, run)))
 
     def test_published_pages_match_their_receipts(self):
-        """The current headline, two runs joined, has a page that points to the earlier run's for the cells only it
+        """The current headline, its runs joined, has a page that points to the earlier run's for the cells only it
         has; REPORT.md's lifecycle results are both headlines' tables; the README quotes the current one's build
         table."""
         results = BENCH / 'results'
         earlier = 'SWARM-HEADLINE-2f58852fa.md'
         old = read_receipt(results / 'swarm-headline-2f58852fa.json.gz')
-        current = swarm_report.joined(*map(read_receipt, swarm_report.PUBLISHED))
+        current = swarm_report.published()
         report = (BENCH / 'build_compare/REPORT.md').read_text()
         for data, rendered, before in ((old, results / earlier, None),
                                        (current, results / 'SWARM-HEADLINE.md', (old, earlier))):
             with self.subTest(page=rendered.name):
                 self.assertEqual(page(data, before), rendered.read_text())
                 self.assertTrue('\n\n' + swarm_report.tables(data) in report,
-                                'rerender REPORT.md\'s lifecycle results: swarm_report.py RECEIPT --with RECEIPT')
-        for path in (results / 'swarm-headline-2f58852fa.json.gz', *swarm_report.PUBLISHED):
+                                'rerender REPORT.md\'s lifecycle results: swarm_report.py RECEIPT --with RECEIPT --kova RECEIPT')
+        for path in (results / 'swarm-headline-2f58852fa.json.gz', *swarm_report.PUBLISHED, swarm_report.PUBLISHED_KOVA):
             with self.subTest(receipt=path.name):
                 data = read_receipt(path)
                 self.assertNotIn(str(Path.home()), json.dumps(data))
@@ -664,6 +665,31 @@ class StoreTest(unittest.TestCase):
                        dict(lanes=['kova', 'zig'])):
             with self.subTest(change=change), self.assertRaises(SystemExit):
                 swarm_report.joined(first, dict(second, **change))
+
+    def test_kova_remeasured(self):
+        """A later run of Kova alone replaces Kova's cells and no other lane's, and the page gives both dates,
+        checkouts and compilers; a receipt of other cells, programs or another host is refused."""
+        first = fixture(here=True)
+        later = copy.deepcopy(first)
+        later.update(date='2026-12-24T15:32:00+08:00', duration_s=78, lanes=['kova'],
+                     cells=[c for c in later['cells'] if c['lane'] == 'kova'])
+        later['tools'].update(repo_head='f' * 40, kova_revision=['b' * 40, 'release'])
+        memory = int(first['machine']['mem_total'].split()[1])
+        later['machine']['mem_total'] = f'MemTotal: {memory + 8} kB'  # as after a reboot
+        for c in later['cells']:
+            c['dev']['wall_ns'] //= 2
+        data = swarm_report.remeasured(first, later)
+        table = swarm_report.readme(data)
+        self.assertIn('| Wall time | **32.0 s**<br>(1×) | 192 s<br>(6.00×) | 128 s<br>(4.00×) |', table)
+        text = page(data)
+        self.assertIn(f'**Date:** 2026-12-24 (Kova), {first["date"][:10]} (the other languages)', text)
+        self.assertIn(f'`{"f" * 12}` (Kova), `{first["tools"]["repo_head"][:12]}` (the other languages)', text)
+        self.assertIn('run 2, Kova, started 2026-12-24 15:32, 1.3 minutes', text)
+        self.assertIn("run 2's cells replace those", swarm_report.tables(data))
+        for change in (dict(lanes=['kova', 'go']), dict(cells=later['cells'][1:]), dict(loop='build'),
+                       dict(machine=dict(later['machine'], cpu='another'))):
+            with self.subTest(change=list(change)), self.assertRaises(SystemExit):
+                swarm_report.remeasured(first, dict(later, **change))
 
 
 class OthersTest(unittest.TestCase):

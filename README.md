@@ -124,11 +124,11 @@ This benchmark spawns 16 concurrent git worktrees of a 50K-line program on a 12-
 
 | | Kova | C++ | Rust | Zig | Go |
 | --- | --- | --- | --- | --- | --- |
-| Wall time | **8.03 s**<br>(1×) | 252 s<br>(31×) | 68.6 s<br>(8.55×) | 101 s<br>(13×) | 411 s<br>(51×) |
-| CPU time | **90.2 s**<br>(1×) | 2,860 s<br>(32×) | 778 s<br>(8.63×) | 1,130 s<br>(12×) | 4,640 s<br>(51×) |
-| Peak memory | **1.08 GiB**<br>(1×) | 11.9 GiB<br>(11×) | 4.65 GiB<br>(4.29×) | 2.37 GiB<br>(2.19×) | 4.98 GiB<br>(4.60×) |
-| Disk (uncompressed) | **71.7 MiB**<br>(1×) | 962 MiB<br>(13×) | 2,140 MiB<br>(30×) | 10,200 MiB<br>(142×) | 6,490 MiB<br>(91×) |
-| Disk (btrfs, zstd) | **11.1 MiB**<br>(1×) | 188 MiB<br>(17×) | 980 MiB<br>(89×) | 14,600 MiB<br>(1,322×) | 891 MiB<br>(80×) |
+| Wall time | **7.79 s**<br>(1×) | 252 s<br>(32×) | 68.6 s<br>(8.81×) | 101 s<br>(13×) | 411 s<br>(53×) |
+| CPU time | **85.5 s**<br>(1×) | 2,860 s<br>(33×) | 778 s<br>(9.10×) | 1,130 s<br>(13×) | 4,640 s<br>(54×) |
+| Peak memory | **0.951 GiB**<br>(1×) | 11.9 GiB<br>(13×) | 4.65 GiB<br>(4.89×) | 2.37 GiB<br>(2.49×) | 4.98 GiB<br>(5.24×) |
+| Disk (uncompressed) | **35.3 MiB**<br>(1×) | 962 MiB<br>(27×) | 2,140 MiB<br>(61×) | 10,200 MiB<br>(288×) | 6,490 MiB<br>(184×) |
+| Disk (btrfs, zstd) | **4.05 MiB**<br>(1×) | 188 MiB<br>(46×) | 980 MiB<br>(242×) | 14,600 MiB<br>(3,614×) | 891 MiB<br>(220×) |
 
 For methodology and reproduction steps, see [SWARM-HEADLINE.md](bench/results/SWARM-HEADLINE.md) and [bench/build_compare/REPORT.md](bench/build_compare/REPORT.md#50k-development-loop).
 
@@ -138,8 +138,8 @@ This benchmark takes the geometric mean across 9 different workloads (`sort`, `m
 
 | | Kova | C | C++ | Rust | Zig | Go |
 | --- | --- | --- | --- | --- | --- | --- |
-| CPU time | **1×** | 1.07× | 1.14× | 1.02× | **1.00×** | 1.53× |
-| Peak memory | 1× | 0.99× | 1.05× | 0.98× | **0.44×** | 1.21× |
+| CPU time | 1× | 1.06× | 1.13× | 1.00× | **0.98×** | 1.51× |
+| Peak memory | 1× | 1.59× | 1.68× | 1.59× | **0.73×** | 1.93× |
 
 For methodology and reproduction steps, see [HEADLINE.md](bench/results/HEADLINE.md).
 

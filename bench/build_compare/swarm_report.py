@@ -547,8 +547,10 @@ def real(data):
 # process that keeps one CPU busy reads 8%.
 OTHERS = .05
 RESULTS = Path(__file__).resolve().parent.parent / 'results'
-# The published headline: Kova, Go and Rust in one run, Zig and C++ in a second of the same compiler and checkout.
+# The published headline: Kova, Go and Rust in one run, Zig and C++ in a second of the same compiler and checkout; then
+# Kova alone with a later compiler, whose cells replace the first run's.
 PUBLISHED = (RESULTS / 'swarm-headline.json.gz', RESULTS / 'swarm-headline-zig-cpp.json.gz')
+PUBLISHED_KOVA = RESULTS / 'swarm-headline-kova.json.gz'
 
 
 def sig(x, n=3):
@@ -773,6 +775,11 @@ def day(data):
     return data.get('date', '—')[:10]
 
 
+def by_age(data, now, before):
+    """A fact of the page's head: Kova's own beside the other lanes' where Kova was measured again (`remeasured`)."""
+    return f'{now} (Kova), {before} (the other languages)' if 'replaced' in data else now
+
+
 def kova(tools):
     stamp = tools.get('kova_revision')
     return f'`{stamp[0][:9]}` ({stamp[1]})' if stamp else f'unstamped build (SHA-256 `{tools["kova_sha256"][:12]}`)'
@@ -828,8 +835,15 @@ def conditions(data):
 def runs(data):
     """The runs a joined receipt comes from (`joined`): each one's lanes in the order it ran them, its start and
     duration."""
-    return (f'The lanes ran in {len(data["runs"])} runs with the same compiler and checkout on the same host: '
-            + '; '.join(f'run {i}, {listed(NAMES[lane] for lane in run["lanes"])}, started {run["date"][:10]} '
+    old = data.get('replaced')
+    return (f'The lanes ran in {len(data["runs"])} runs '
+            + ('on the same host, Kova\'s with a later compiler and checkout than the others\': ' if old else
+               'with the same compiler and checkout on the same host: ')
+            + '; '.join(f'run {i}, {listed(NAMES[lane] for lane in run["lanes"])}'
+                        + (f' (and Kova with the earlier compiler {kova(old["tools"])}, at checkout '
+                           f'`{old["tools"]["repo_head"][:12]}`: run {len(data["runs"])}\'s cells replace those)'
+                           if old and i - 1 == old['run'] else '')
+                        + f', started {run["date"][:10]} '
                         f'{run["date"][11:16]}' + (f', {sig(run["duration_s"] / 60, 2)} minutes'
                                                    if 'duration_s' in run else '')
                         for i, run in enumerate(data['runs'], 1)))
@@ -863,6 +877,42 @@ def joined(first, *more):
         duration_s=sum(data.get('duration_s', 0) for data in receipts),
         runs=[dict(date=data['date'], lanes=data['lanes'], **({'duration_s': data['duration_s']}
                                                               if 'duration_s' in data else {})) for data in receipts])
+
+
+def remeasured(data, later):
+    """`data` with Kova's cells replaced by those of `later`, a receipt of Kova alone with a later compiler on the same
+    host and the same programs; the other lanes keep theirs. `replaced` holds the run the old cells came from and its
+    tools."""
+    def host(receipt):  # the kernel's MemTotal moves by a few kB from one boot to the next
+        machine = receipt['machine']
+        return dict(machine, mem_total=round(int(machine['mem_total'].split()[1]) / 1024**2, 1))
+
+    def shape(receipt):
+        return sorted((c['size'], c['k'], c['round']) for c in receipt['cells'] if c['lane'] == 'kova')
+
+    same = ('loop', 'tests_per_unit', 'headline', 'smoke', 'tests')
+    if (later['lanes'] != ['kova'] or host(later) != host(data) or shape(later) != shape(data)
+            or [later[key] for key in same] != [data[key] for key in same]
+            or any(later['lines'][size]['kova'] != data['lines'][size]['kova'] for size in later['sizes'])):
+        raise SystemExit(f'the receipt of {later["date"]} is not the same cells of Kova alone on the same host: it '
+                         'can\'t replace Kova\'s')
+    runs = data.get('runs') or [dict(date=data['date'], lanes=data['lanes'], duration_s=data['duration_s'])]
+    return dict(
+        data, date=later['date'],
+        cells=[*(dict(c, run=len(runs)) for c in later['cells']),
+               *(dict(c, run=c.get('run', 0)) for c in data['cells'] if c['lane'] != 'kova')],
+        tools={**data['tools'], **{key: later['tools'][key] for key in ('kova', 'kova_sha256', 'kova_revision',
+                                                                      'repo_head')}},
+        duration_s=data['duration_s'] + later['duration_s'],
+        replaced=dict(date=data['date'], tools=data['tools'],
+                      run=next(i for i, run in enumerate(runs) if 'kova' in run['lanes'])),
+        runs=[*(dict(run, lanes=[lane for lane in run['lanes'] if lane != 'kova']) for run in runs),
+              dict(date=later['date'], lanes=later['lanes'], duration_s=later['duration_s'])])
+
+
+def published():
+    """The published headline's receipts as one."""
+    return remeasured(joined(*map(read_receipt, PUBLISHED)), read_receipt(PUBLISHED_KOVA))
 
 
 def cpp_tools(tools):
@@ -983,6 +1033,7 @@ def page(data, earlier=None):
     rounds = max(c['round'] for c in data['cells']) + 1
     test = data['loop'] == 'test'
     machine, tools = data['machine'], data['tools']
+    old = data.get('replaced', data)
     extra = native_lanes(data, size)
     executable = 'the program executable' if extra else 'an executable'
     compiler = kova(tools)
@@ -998,7 +1049,8 @@ def page(data, earlier=None):
                                                                  'the tables)' if rounds > 1 else '')
     parts = [
         '# Many agents on one repository: ' + listed(NAMES[lang] for lang in languages(extra)),
-        f'**Date:** {day(data)} · **Benchmark checkout:** `{tools["repo_head"][:12]}` · **Compiler:** '
+        f'**Date:** {by_age(data, day(data), day(old))} · **Benchmark checkout:** '
+        + by_age(data, f'`{tools["repo_head"][:12]}`', f'`{old["tools"]["repo_head"][:12]}`') + ' · **Compiler:** '
         f'{compiler} · **Host:** {machine["cpu"]}, {len(machine["cpus"])} logical CPUs{minutes}.',
         f'K agents work on one git repository at once, each on its own task in its own worktree. A task adds a git '
         f'worktree of the repository, whose main checkout is already built; '
@@ -1196,6 +1248,9 @@ def main():
     parser.add_argument('--with', dest='more', type=Path, action='append', default=[], metavar='RECEIPT',
                         help='another run\'s receipt of the same compiler and checkout on the same host, other lanes: '
                         'its cells join the first receipt\'s')
+    parser.add_argument('--kova', type=Path, metavar='RECEIPT',
+                        help='a later run\'s receipt of Kova alone on the same host, the same cells: they replace '
+                        'Kova\'s in the other receipts')
     parser.add_argument('--readme', action='store_true',
                         help='the project README\'s build table, from the receipts (by default the published ones)')
     parser.add_argument('--store', type=Path, metavar='DEST',
@@ -1203,7 +1258,11 @@ def main():
                         f'{PUBLISHED[0].relative_to(RESULTS.parents[1])}')
     args = parser.parse_args()
     if args.readme:
-        print(readme(joined(*map(read_receipt, [args.receipt, *args.more] if args.receipt else PUBLISHED))))
+        if args.receipt:
+            data = joined(*map(read_receipt, [args.receipt, *args.more]))
+            print(readme(remeasured(data, read_receipt(args.kova)) if args.kova else data))
+        else:
+            print(readme(published()))
         return
     if args.receipt is None and args.headline:  # `--headline RECEIPT`
         args.receipt = Path(args.headline.pop(0))
@@ -1211,12 +1270,14 @@ def main():
         parser.error('give a receipt, and --headline alone or with SIZE K')
     data = read_receipt(args.receipt)
     if args.store:
-        if args.more:
+        if args.more or args.kova:
             parser.error('--store stores one receipt')
         with args.store.open('wb') as raw, gzip.GzipFile(fileobj=raw, mode='wb', mtime=0) as f:
             f.write((json.dumps(strip(data, args.receipt.resolve().parent), indent=1) + '\n').encode())
         return
     data = joined(data, *map(read_receipt, args.more))
+    if args.kova:
+        data = remeasured(data, read_receipt(args.kova))
     if args.headline:
         print(headline(data, args.headline[0], int(args.headline[1])))
         return
