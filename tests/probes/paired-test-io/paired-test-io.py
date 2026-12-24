@@ -239,8 +239,8 @@ test "generated equality" {
         # its helper for the operand type and the report it writes on a
         # failure, with that report's formatting. Its strings are dropped
         # inline: no cleanup runner, push helper or step. The equality test
-        # adds two display helpers and one comparison for both operators.
-        for name, fragments in (('selected', 11), ('generated equality', 14)):
+        # adds two display helpers; the `==` of two integers is compared in place.
+        for name, fragments in (('selected', 11), ('generated equality', 13)):
             out = pair(mixed, 1, 1, mode, (f'--internal-test={name}',), no_cc=True, selected=fragments)
             assert b'written route' not in out, out
 
