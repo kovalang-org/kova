@@ -1,0 +1,152 @@
+// In a loop, several `spawn` lines may write one place: each result goes there
+// at the `}`, in the order the tasks were started.
+import std
+import std::testing
+
+struct Counts {
+    small: u64,
+    large: u64,
+    seen: List<String>,
+}
+
+fn size(s: String) u64 {
+    return u64(s.len())
+}
+
+fn named(n: usize) String {
+    return "n${n}"
+}
+
+fn even(n: u64) u64!std::IoError {
+    if n % 2 == 1 {
+        return std::IoError.Other
+    }
+    return n
+}
+
+test "a sum in both branches" (io: std::Io) {
+    var got: u64 = 0
+    var seen: u64 = 0
+    taskgroup (io) {
+        for x in [_]u64([1, 2, 3]) {
+            if x > 1 {
+                got += spawn size("ab")
+            } else {
+                got += spawn size("a")
+            }
+            seen += x
+        }
+    }
+    testing::expect(got == 5 && seen == 6)
+}
+
+test "a list, from each arm and before a `continue`" (io: std::Io) {
+    let cpu: std::Cpu = io.cpu()
+    var arms = List<String>.from(["first"])
+    var early = List<String>.new()
+    taskgroup (cpu) {
+        for i in 0..<6 {
+            match i % 3 {
+                0 => arms->push(spawn named(i))
+                1 => arms->push(spawn named(i * 10))
+                _ => {}
+            }
+            if i == 4 {
+                early->push(spawn named(400))
+                continue
+            }
+            early->push(spawn named(i))
+        }
+    }
+    testing::expect(arms == List<String>.from(["first", "n0", "n10", "n3", "n40"]))
+    testing::expect(early == List<String>.from(["n0", "n1", "n2", "n3", "n400", "n5"]))
+}
+
+test "fields and items" (io: std::Io) {
+    var counts = Counts{ small: 0, large: 0, seen: List<String>.new() }
+    var items: [3]u64 = [10, 20, 30]
+    taskgroup (io) {
+        for i in 0..<3 {
+            if i == 0 {
+                counts.small += spawn size("a")
+                items[i] = spawn size("abc")
+            } else if i == 1 {
+                counts.large += spawn size("abcd")
+                items[i] += spawn size("ab")
+            } else {
+                counts.small += spawn size("ab")
+                counts.seen->push(spawn named(i))
+            }
+        }
+    }
+    testing::expect(counts.small == 3 && counts.large == 4 && counts.seen[0] == "n2")
+    testing::expect(items == [3, 22, 30])
+}
+
+fn evens(ns: List<u64>, io: std::Io) u64!std::IoError {
+    var sum: u64 = 0
+    taskgroup (io) {
+        for n in ns {
+            if n > 9 {
+                sum += try spawn even(n / 10)
+            } else {
+                sum += try spawn even(n)
+            }
+        }
+    }
+    return sum
+}
+
+test "tasks that can fail" (io: std::Io) {
+    testing::expect(try evens(List<u64>.from([2, 40, 6]), io) == 12)
+    let failed: u64!std::IoError = evens(List<u64>.from([2, 30]), io)
+    testing::expect(failed.error == std::IoError.Other)
+}
+
+test "a block in a loop, whose results are there after it" (io: std::Io) {
+    var got = List<u64>.new()
+    var sizes: usize = 0
+    for i in 0..<2 {
+        taskgroup (io) {
+            for j in 0..<2 {
+                if j == i {
+                    got->push(spawn size("same"))
+                } else {
+                    got->push(spawn size("other"))
+                }
+            }
+        }
+        sizes += got.len()
+    }
+    testing::expect(got == List<u64>.from([4, 5, 5, 4]) && sizes == 6)
+}
+
+fn beside(leave: usize, how: u32, w: String, io: std::Io) String {
+    var got: u64 = 0
+    var seen: u64 = 0
+    taskgroup (io) {
+        for i in 0..<3 {
+            if i == leave {
+                got += spawn size(w)
+                match how {
+                    0 => return "returned after ${seen}"
+                    1 => break
+                    _ => continue
+                }
+            }
+            taskgroup (io) {
+                for j in 0..<2 {
+                    seen += spawn size(w[j..])
+                }
+            }
+        }
+    }
+    return "${got} ${seen}"
+}
+
+test "a loop of a block inside, after an arm that starts a task and leaves" (io: std::Io) {
+    testing::expect(beside(1, 0, "abc", io) == "returned after 5")
+    testing::expect(beside(9, 0, "abc", io) == "0 15")
+    testing::expect(beside(1, 1, "abc", io) == "3 5")
+    testing::expect(beside(1, 2, "abc", io) == "3 10")
+}

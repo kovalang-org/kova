@@ -1,5 +1,6 @@
 //! Call argument lifetimes, moves, invalidation and stored views.
 
+import std::math
 import kova_compiler::ast
 import kova_compiler::checked
 import kova_compiler::diag
@@ -358,6 +359,20 @@ fn (s: mut Walk)->refill(missing: u32, target: u32) u32 {
     return kept
 }
 
+// Notes a use in a `taskgroup`. No later `spawn` line of the loop may write there:
+// its result would be pending when the next pass comes back to the use. What a
+// `spawn` line writes itself is such a use for a group around its own only.
+fn (s: mut Walk)->group_use(slot: usize) {
+    var at: u32 = s.loop_number
+    if s.publishing != 0 {
+        let loop: ?WalkLoop = s.group_loop()
+        if loop != null {
+            at = loop.number - 1
+        }
+    }
+    s.locals[slot - 1].group_access = math::max(s.locals[slot - 1].group_access, at)
+}
+
 // A use of a writable `let` uses the places it names too.
 fn (s: mut Walk)->named_access(slot: usize) {
     var at: usize = slot
@@ -367,7 +382,7 @@ fn (s: mut Walk)->named_access(slot: usize) {
             return
         }
         at = s.root(place)
-        s.locals[at - 1].group_access = s.loop_number
+        s->group_use(at)
     }
 }
 
@@ -390,13 +405,13 @@ fn (s: mut Walk)->record_read(path: u32, base: bool, used: bool) bool {
     }
     if s.group != null {
         let owner: usize = s.root(s.origin(path))
-        s.locals[owner - 1].group_access = s.loop_number
+        s->group_use(owner)
         s->named_access(slot)
         var sources: u32 = s.locals[owner - 1].state.sources
         for sources != 0 {
             let link: WalkOmission = s.field_link(sources)
             let other: usize = s.root(link.field)
-            s.locals[other - 1].group_access = s.loop_number
+            s->group_use(other)
             sources = link.prior
         }
     }
@@ -468,7 +483,7 @@ fn (s: mut Walk)->invalidate_place(path: u32, depth: usize, items_only: bool) {
     s->refilled(path)
     if s.group != null {
         let slot: usize = s.root(path)
-        s.locals[slot - 1].group_access = s.loop_number
+        s->group_use(slot)
         s->named_access(slot)
         s->group_change(path)
     }
@@ -2276,7 +2291,7 @@ fn (s: mut Walk)->default_sources(
         }
         // A view of a new value lasts as long as the statement, so only a call or an
         // operator may read it. An item or a field of that value would be moved out.
-        if !s.view || s.child || s.dead || s.passed != e.index || !lends_out(a, rhs) {
+        if !s.view || s.dead || s.passed != e.index || !lends_out(a, rhs) {
             return false
         }
         s->keep_beside(s.origin(left))
@@ -2302,7 +2317,7 @@ fn (s: mut Walk)->default_sources(
 // or the other. Only the binding itself keeps them all: anything else that
 // takes such a value follows one place.
 fn (s: mut Walk)->view_beside(e: ast::ExprRef, first: u32, other: u32) bool {
-    if s.child || s.dead || !s.hands_on(e) {
+    if s.dead || !s.hands_on(e) {
         return false
     }
     s->keep_beside(first)
@@ -2390,7 +2405,7 @@ fn (s: mut Walk)->hand_on(
         return
     }
     let unnamed: bool = s.field_present(s.lenders, 0)
-    if s.child || s.dead || !s.hands_on(e) || (unnamed && s.passed != e.index) {
+    if s.dead || !s.hands_on(e) || (unnamed && s.passed != e.index) {
         s->stop(57)
         return
     }

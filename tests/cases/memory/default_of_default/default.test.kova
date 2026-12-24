@@ -1,0 +1,192 @@
+// `(a ?? b).x ?? c` is a view of any of the three places, and an anonymous
+// function may view what it captures the same way. A view of a `Big` or a
+// `Shape` is an address, so `smash` writes over the stack before one is read.
+import std::testing
+
+struct Big {
+    rows: [40]u64,
+    text: String,
+}
+
+enum Shape {
+    None,
+    Rows {
+        rows: [24]u64,
+        text: String,
+    },
+}
+
+struct Part {
+    big: ?Big,
+}
+
+struct Item {
+    name: ?String,
+    big: ?Big,
+    shape: ?Shape,
+    list: ?List<u64>,
+    part: ?Part,
+}
+
+fn (i: Item).name_or_null() ?String in i {
+    return i.name
+}
+
+fn (i: Item).big_or_null() ?Big in i {
+    return i.big
+}
+
+fn big(n: u64) Big {
+    return Big{ rows: [40]u64.filled(n), text: "big ${n}" }
+}
+
+fn shape(n: u64) Shape {
+    return Shape.Rows{ rows: [24]u64.filled(n), text: "shape ${n}" }
+}
+
+fn full(n: u64) Item {
+    return Item{
+        name: "item ${n}",
+        big: big(n),
+        shape: shape(n),
+        list: List<u64>.filled(3, n),
+        part: Part{ big: big(n + 100) },
+    }
+}
+
+fn empty() Item {
+    return Item{ name: null, big: null, shape: null, list: null, part: null }
+}
+
+fn smash(n: u64) u64 {
+    var a: [300]u64 = [300]u64.filled(n)
+    for i in 0..<300 {
+        a[i] += u64(i)
+    }
+    return a[usize(n)]
+}
+
+fn (b: Big).total() u64 {
+    return b.rows[0] + b.rows[39] + u64(b.text.len())
+}
+
+fn (s: Shape).total() u64 {
+    match s {
+        Shape.None => return 0
+        Shape.Rows => return s.rows[0] + s.rows[23] + u64(s.text.len())
+    }
+}
+
+fn names(items: List<Item>, i: usize, d: Item, z: String) String {
+    let field: String = (items.get(i) ?? d).name ?? z
+    let method: String = (items.get(i) ?? d).name_or_null() ?? z
+    let cut: String = ((items.get(i) ?? d).name ?? z)[1..]
+    return "${field} ${method} ${cut}"
+}
+
+fn addresses(items: List<Item>, i: usize, d: Item) List<u64> {
+    let last: Big = big(7)
+    let none: Shape = shape(8)
+    let part = Part{ big: null }
+    let field: Big = (items.get(i) ?? d).big ?? last
+    let method: Big = (items.get(i) ?? d).big_or_null() ?? last
+    let nested: Big = ((items.get(i) ?? d).part ?? part).big ?? last
+    let chosen: Shape = (items.get(i) ?? d).shape ?? none
+    let junk: u64 = smash(9)
+    return List<u64>.from([field.total(), method.total(), nested.total(), chosen.total(), junk])
+}
+
+fn listed(items: List<Item>, i: usize, d: Item, z: List<u64>) u64 {
+    var sum: u64 = 0
+    for x in (items.get(i) ?? d).list ?? z {
+        sum += x
+    }
+    return sum
+}
+
+// All three lie in `items`.
+fn first_name(items: List<Item>) String in items {
+    return (items.get(9) ?? items[1]).name ?? (items[0].name ?? "none")
+}
+
+test "each of the three places" {
+    let items = List<Item>.from([full(1), empty()])
+    let d: Item = full(20)
+    let z: String = "last"
+    testing::expect(names(items, 0, d, z) == "item 1 item 1 tem 1")
+    testing::expect(names(items, 1, d, z) == "last last ast")
+    testing::expect(names(items, 2, d, z) == "item 20 item 20 tem 20")
+    testing::expect(addresses(items, 0, d) == List<u64>.from([7, 7, 209, 9, 18]))
+    testing::expect(addresses(items, 1, d) == List<u64>.from([19, 19, 19, 23, 18]))
+    testing::expect(addresses(items, 2, d) == List<u64>.from([46, 46, 247, 48, 18]))
+    let rest = List<u64>.from([5])
+    testing::expect(listed(items, 0, d, rest) == 3 && listed(items, 1, d, rest) == 5)
+    testing::expect(listed(items, 2, d, rest) == 60)
+    testing::expect(first_name(items) == "item 1")
+}
+
+test "a side may change after the last read" {
+    var d: Item = full(3)
+    let items = List<Item>.new()
+    let name: String = (items.get(0) ?? d).name ?? "none"
+    let long: usize = name.len()
+    d = empty()
+    testing::expect(long == 6 && ((items.get(0) ?? d).name ?? "none") == "none")
+}
+
+iterator twice(f: fn(usize) u64) u64 {
+    yield f(0)
+    yield f(1)
+}
+
+fn call(f: fn(usize) String, i: usize) String {
+    return f(i)
+}
+
+fn made(n: u64) List<String> {
+    return List<String>.from(["made ${n}"])
+}
+
+test "captured in an anonymous function" {
+    let items = List<Item>.from([full(1)])
+    let d: Item = full(20)
+    let last: Big = big(7)
+    let found: ?usize = items.index_where(fn(x: Item) bool {
+        return (items.get(5) ?? d).name == x.name
+    })
+    testing::expect(found == null)
+    var seen: u64 = 0
+    for x in twice(fn(i: usize) u64 {
+        let b: Big = (items.get(i) ?? d).big ?? last
+        let junk: u64 = smash(u64(i))
+        return b.total() * 1000 + junk
+    }) {
+        seen = seen * 100000 + x
+    }
+    testing::expect(seen == 7000 * 100000 + 46002)
+}
+
+test "with places of the anonymous function's own" {
+    let items = List<Item>.from([empty()])
+    let texts = List<String>.from(["kept"])
+    let name: String = call(
+        fn(i: usize) String {
+            let own_item: Item = full(4)
+            let r: String = (items.get(i) ?? own_item).name ?? "none"
+            return r.clone()
+        },
+        1,
+    )
+    let inner: String = call(
+        fn(i: usize) String {
+            return call(
+                fn(j: usize) String {
+                    return (texts.get(i + j) ?? (made(5).get(0) ?? "none")).clone()
+                },
+                1,
+            )
+        },
+        0,
+    )
+    testing::expect(name == "item 4" && inner == "made 5")
+}
