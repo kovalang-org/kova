@@ -52,6 +52,7 @@ import random
 import re
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import tarfile
@@ -120,7 +121,29 @@ AGAIN = re.compile(r'^reuse: again: (\S+) (.+?): (text|imports|uses|type|constan
 
 COMMANDS = tuple(FLAGS)
 MADE = {'check': 'sources', 'build': 'products', 'test': 'functions'}  # what each must show of some program
-TIMEOUT = 1200
+TIMEOUT = 300  # of one command, however busy the machine: none takes a minute on an idle one
+RUNNING = set()  # the compilers that run now
+
+
+def bounded(argv, **where):
+    """A command's exit code and what it says, or that it didn't end in `TIMEOUT` seconds, and then it is killed."""
+    with subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, errors='replace', **where) as ran:
+        RUNNING.add(ran)
+        try:
+            out, err = ran.communicate(timeout=TIMEOUT)
+            return ran.returncode, out, err
+        except subprocess.TimeoutExpired:
+            ran.kill()
+            return f'none after {TIMEOUT} s', '', ''
+        finally:
+            RUNNING.discard(ran)
+
+
+def stopped(number, _):
+    """Whoever stops the lanes stops what they run too: a compiler that never ends would go on alone."""
+    for ran in list(RUNNING):
+        ran.kill()
+    os._exit(128 + number)
 
 
 @dataclass
@@ -242,12 +265,7 @@ class Runner:
             if not self.program.run_tests:
                 env['KOVA_INTERNAL_RESULT_HASHES_ONLY'] = '1'
         self.dump.unlink(missing_ok=True)
-        try:
-            ran = subprocess.run(self.argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True,
-                                 errors='replace', timeout=TIMEOUT)
-            code, out, err = ran.returncode, ran.stdout, ran.stderr
-        except subprocess.TimeoutExpired:
-            code, out, err = f'none after {TIMEOUT} s', '', ''
+        code, out, err = bounded(self.argv, cwd=cwd, env=env)
         products = {str(p.relative_to(cwd)): hashlib.sha256(p.read_bytes()).hexdigest()
                     for p in (cwd / 'kova-out').rglob('*') if p.is_file()}
         dump = self.dump.read_text(errors='replace') if self.dump.exists() else ''
@@ -358,6 +376,9 @@ def index_faults(clean, reused, counts, edit, before=None):
     # In a small program one file is more than what a slice is tried for.
     if edit.sliced and counts['full'] and not os.environ.get('KOVA_LANE_BOUND') and not os.environ.get('KOVA_LANE_DROP'):
         wrong.append('a slice must tell, yet everything was checked: ' + FULL.search(reused.report)[1])
+    # Each round has to have more than the one before. The check is right to end them, but what was wanted never came.
+    if again := re.search(r'^reuse: full: (.* again)$', reused.report, re.M):
+        wrong.append(f'a slice had what it wants: {again[1]}')
     if edit.one_body and counts['full'] and not (os.environ.get('KOVA_LANE_BOUND') and re.search('full: (far|other: size)', reused.report)):
         wrong.append('one body changed and nothing is said, yet everything was checked: ' + FULL.search(reused.report)[1])
     return wrong
@@ -1586,4 +1607,5 @@ def picked(program, only):
 
 
 if __name__ == '__main__':
+    signal.signal(signal.SIGTERM, stopped)
     sys.exit(main())
