@@ -521,6 +521,9 @@ class Lanes:
         if merged:
             wrong += index_unlike(runner, edit)
             counts['merged'] = 1
+        # Such a build is a clean one, so nothing else shows it. Where that has no image either, the program is why.
+        if clean.parts['exit'] == 0:
+            wrong += re.findall(r'^reuse: fault: .*', reused.report, re.M)
         if differences(clean, reused):  # reuse isn't to blame if a clean run doesn't repeat itself
             again = differences(clean, runner.run(edit))
             wrong += ['two clean runs differ too:', *again] if again else []
