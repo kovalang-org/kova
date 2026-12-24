@@ -57,6 +57,14 @@ A build of these keeps nothing, and is a clean one each time:
 
 After an edit of a C header all code is made again.
 
+### Tests
+
+`kova test` of a whole package does the same, with a file of its own: the tests are what its program starts from. `test MODULE` and `--name` make another program, and keep nothing.
+
+- **Every test is in the image**, so that the list, the order and the count are those of a clean run. One that is as it was is there without its body: the slice has its head alone, from which its row is made (`checker/test_image.kova`), and its code is linked like any other. What it leads to is what its code names (`reach_kept_tests` in `checker/kept_code.kova`).
+- **Whether a test ran before** is asked of the finished image, kept code included, and not of the index: `test_cache.kova` keys a pass by a digest of all code that the test leads to (`src/reach/`). The key is of what is linked, not of what should be: if stale code were taken as good, the old pass would be found for it. So a pass rests on `Program.stale_code` as much as the image does, and the lane `tools/incremental/test_passes.py` changes a test's outcome by each road that an edit has.
+- **What the key can't see** is kept with the code. A test that leads to a function using a raw pointer keeps no pass, and nothing in the code tells that, so each definition says it of itself (`Made.raw_pointer`). What else decides how tests run is read from the names that kept code has (`KeptCode.needs`).
+
 ## When you change the checker
 
 | You add | You also | What stops you if you don't |
