@@ -68,7 +68,8 @@ def fresh():
 def linked(at, env=ON):
     """How many definitions a build takes from what is kept."""
     err = run(at, 'build', '--out-dir=other', env=env | {'KOVA_INTERNAL_REUSE_REPORT': '1'})[1]
-    return next(int(line.split()[2]) for line in err.splitlines() if line.startswith('reuse: linked '))
+    said = [int(line.split()[2]) for line in err.splitlines() if line.startswith('reuse: linked ')]
+    return said[-1]  # the clean build's, if one has to follow
 
 
 def places():
@@ -380,6 +381,8 @@ def c_side():
     calls = asks.replace('pub fn', '#c(never_blocks)\npub fn').replace('c::LIMIT', 'u32(c::got())')
     rand = 'int rand(void);\nint got(void) { return rand(); }\n'
     weighs = 'import c\n\n#c(never_blocks)\npub fn weight() u32 {\n    return u32(c::weight())\n}\n'
+    valued = ('import c\nimport dep\nimport std::ptr\n\nfn pick() export fn(i32) i32 {\n    return c::in\n}\n\n#c(never_blocks)\npub fn limit() u32 {\n'
+              '    return u32(ptr::call(pick(), 6)) + dep::weight()\n}\n')
     reached = calls.replace('c::got()', 'c::in(6)')
     inline, unused = 'static inline int in(int a) { return a + 1; }\n', '\n#c(never_blocks)\nfn unused() i32 {\n    return c::in(1)\n}\n'
 
@@ -407,6 +410,7 @@ def c_side():
         'unused-with-a-definition': [({c: inline + fine + 'int rand(void) { return 7; }\nint got(void);\n', 'got.c': rand,
                                        'kova.toml': toml + '\n[c]\nsources = ["got.c"]\n', limit: calls + unused}, {}, False),
                                      (edit, {}, False), ({limit: calls}, {}, False), ({limit: calls + unused}, {}, False)],
+        'inline-as-a-value': [({c: inline + fine, limit: valued}, {}, False), (edit, {}, False)],
         'a-definition-that-only-kept-code-has': [({c: 'int got(void);\n', dep: '#define WEIGHT 5\nint rand(void) { return 7; }\n', 'got.c': rand,
                                                    'kova.toml': toml + '\n[c]\nsources = ["got.c"]\n', limit: calls}, {}, False), (edit, {}, False)],
         'a-name-of-ours-that-only-kept-code-has': [({dep: '#define WEIGHT 5\nvoid kova_c_call_3_bigin(void);\n', c: inline + fine, limit: reached}, {}, False), (edit, {}, False)],
@@ -444,6 +448,9 @@ def c_side():
                     (app / path).chmod(0o755)
             env = {name: str(app / value) if value.startswith('..') else value for name, value in env.items()}
             same.state((name, step), on | env, fails=fails)
+        if name in ('unused', 'inline-as-a-value'):
+            write(app / body, module(3, 6))
+            assert linked(app, on) > 0, (name, 'later builds rest on kept code')
 
     with ThreadPoolExecutor(4) as pool:
         for done in [pool.submit(one, *program) for program in programs.items()]:
