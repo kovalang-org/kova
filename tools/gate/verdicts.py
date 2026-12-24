@@ -120,7 +120,7 @@ SUMMARY = re.compile(
     r'(?:orders|reuse|record-cost|test-passes): (?:passed\b|\d+ failed$)|record-cost: .*: lower the limit|checker-size: |written-static actions:|[\w-]+ (?:outcomes|runs): \d+ passed|[a-z]+-[a-z0-9_]+ cases: \d+|target (?:cases|host|pairs|ratchet|probes|units|tls-suites|times):|'
     r'core compilers:|core casebook:|core: (?:\S+ pass in |\d+/\d+ sections passed)|'
     r'facts census:|CLI smoke:|difftest:|tls compiler:|\{"summary":|wycheproof:|x509_diff:|limbo:|openssl:|bogo:|'
-    r'fuzz:|value-fuzz:|ordinary:|declines:|.*: (?:incomplete; rerun the same command|requested rows complete;)|'
+    r'fuzz:|value-fuzz:|known_answers:|ordinary:|declines:|.*: (?:incomplete; rerun the same command|requested rows complete;)|'
     r'verdict:|\d+ verdicts:|\d+ programs in |execution:|coverage:|\d+ programs:|epoll:|bench:|skip |runtime (?:conformance|passed):|c-table-parity:|'
     r'near limit:|shared build: |FAIL |Ran \d+ tests? in |OK(?: \(|$)|FAILED \(|API\.txt: |check_docs: )')
 # The compiler met something it can't check yet. The program may be right, so no
@@ -331,6 +331,7 @@ OWNERSHIP = (r'fuzz: generator \S+, seeds (\d+)\.\.(\d+): ([1-9]\d*) programs, \
 VALUE_FUZZ = (r'value-fuzz: generator \S+, seeds (\d+)\.\.(\d+): ([1-9]\d*) programs, \d+ passed, '
               r'\d+ declined \(known\), 0 findings, 0 slips; \d+ CPU-s, \d+ s wall')
 DECLINES = r'declines: (\d+) programs: \1 declined as recorded, 0 not; \d+ CPU-s, \d+ s wall'
+KNOWN_ANSWERS = r'known_answers: [^\n]+: nothing wrong, one in \d+ programs, seed \d+'
 TLS = {
     # These suites check exact pinned results and permit named exceptions. The
     # producer's exit status is mandatory even when the summary is well-formed.

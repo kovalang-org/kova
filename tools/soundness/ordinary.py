@@ -23,7 +23,6 @@ import tempfile
 from pathlib import Path
 
 import state_fuzz as sf
-import state_gen
 
 IDLE = 20  # batches in a row without a program to compare: no more will come
 BODIES = 2  # of each program, at least: its function and its test
@@ -64,25 +63,6 @@ class Ordinary:
         sf.subprocess.run = self.run
 
 
-class Pointers:
-    """In it the programs write through raw pointers too, and their files import `std::ptr`."""
-    def __enter__(self):
-        self.write = write = sf.write
-
-        def imported(package, funcs, tests=None):
-            files = write(package, funcs, tests)
-            for m, lines in enumerate(files):
-                if any('ptr::' in text for text, _, _ in lines):
-                    at = next(i for i, (text, _, _) in enumerate(lines) if text not in ('import std', 'import std::mem'))
-                    lines.insert(at, ('import std::ptr', None, None))
-                    (package / f'src/m{m}.test.kova').write_text('\n'.join(text for text, _, _ in lines))
-            return files
-        sf.write, state_gen.Gen.pointers = imported, True
-
-    def __exit__(self, *_):
-        sf.write, state_gen.Gen.pointers = self.write, False
-
-
 def stands_at(kova, func, package):
     """The first word of the statement a check with facts can't check: it tells causes apart. Within `Ordinary`."""
     _, out, _, _ = sf.check(kova, package, [func])
@@ -92,11 +72,7 @@ def stands_at(kova, func, package):
 
 
 def batch(job):
-    with Pointers():
-        return compared(*job)
-
-
-def compared(kova, number, size):
+    kova, number, size = job
     kept, compare = [], sf.compare
 
     def noted(kova, package, funcs, want=None):
@@ -164,7 +140,7 @@ def reduced(job):
             return got
         try:
             sf.compare = here if key else compare
-            with Pointers(), Ordinary(kova):
+            with Ordinary(kova):
                 return key, sf.reduce_decline(((kova, kova), tree))[1]
         finally:
             sf.compare = compare

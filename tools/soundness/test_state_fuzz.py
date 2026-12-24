@@ -5,6 +5,7 @@ import contextlib
 import io
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
@@ -66,6 +67,41 @@ class StateFuzzTest(unittest.TestCase):
                          (whole, 'd3 = Duo{ a: g2.kids[0].name, b: "b" }'), (item, 'y3 = Cell.Pair{ who: s2, at: 1 }'),
                          ('let s2: mut String = mut g1.kids[0].name', 'd3 = Duo{ a: s2, b: "b" }'), (item, 'l4->push(s2)')):
             self.assertFalse(left(let, use), use)
+
+    def test_a_copy_of_a_given_view_is_an_owner(self):
+        N = sg.Node
+        f = sg.Func([('g1', 'read')], 'r in g1!', [N('if n > 1 {', [N('return Fail.Bad')]), N('return look(g1.kids[0])')])
+        g = sf.copied(f)
+        self.assertEqual(('r!', 'return (look(g1.kids[0])).clone()', 'return Fail.Bad'), (g.result, g.body[1].text, g.body[0].kids[0].text))
+        self.assertEqual(sf.printed(f, 'walk0')[-6:], sf.printed(g, 'walk0')[-6:])
+
+    def test_a_copy_has_no_call_that_hands_out_a_place(self):
+        """A null read through one was taken as present, and what an assignment through one reads was read after it."""
+        N = sg.Node
+        lines = lambda *text: [n.text for n in sf.copied(sg.Func([('g1', 'mut')], 'n', [N(l) for l in text])).body]
+        self.assertEqual(['let u5: ?u64 = g1.at', 'chg_u(mut slot(mut g1.at))'], lines('let u5: ?u64 = slot(mut g1.at)', 'chg_u(mut slot(mut g1.at))'))
+        self.assertEqual(['let ti99: Tile = passed(look(g1.board.one))', 'g1->cleared().tile = ti99'], lines('g1->cleared().tile = look(g1.board.one)'))
+
+    def test_a_program_for_a_release_build_uses_all_it_is_given(self):
+        kept = sf.kept(sg.Func([('g1', 'mut'), ('q2', 'read'), ('u3', 'mut')], 'n', [sg.Node('return 1')]))
+        self.assertEqual('if n > 999 && g1->chg() + chg_u(mut u3) > 0 {', kept.body[0].text)
+
+    def test_a_panic_is_the_same_in_a_function_and_its_copy(self):
+        view, copy = (f'      panic: t\n        in {name} src/m0.test.kova:{at}\n        in test "run8" src/m0.test.kova:9\n      seed: {at}\n'
+                      for name, at in (('walk33', 4), ('walk0 ', 5)))
+        self.assertEqual(re.sub(sf.WHERE, '', view), '      panic: t\n')
+        self.assertEqual(sf.against_copy(re.sub(sf.WHERE, '', view), re.sub(sf.WHERE, '', copy)), 'right')
+
+    def test_functions_give_views_that_are_addresses(self):
+        """One path gives a place, another a new value: such a view must not lie in the function's own frame."""
+        both = 0
+        for f in functions(1500, only=('lent',)):
+            if f.lent in sg.ADDRESSED:
+                said = [n.text for kids, _ in sg.blocks(f) for n in kids]
+                for name in (m[1] for text in said if (m := re.fullmatch(r'(?:return|yield) (\w+)', text))):
+                    given = [text.split(' = ', 1)[1] for text in said if text.startswith(name + ' = ')]
+                    both += len(given) > 1 and any(g in sg.LENT[f.lent] for g in given) and not all(g in sg.LENT[f.lent] for g in given)
+        self.assertGreater(both, 20)
 
     def test_steps_leave_the_function_they_start_from(self):
         r = sf.Random(4)

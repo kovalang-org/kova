@@ -200,6 +200,8 @@ ROUTES = (
     Route('probe C hosts', r'tests/probes/(?:[^/]+/[^/]+\.[ch]|compile_c\.py)$', fast=frozenset({'probe-c'})),
     Route('probe C configurations', r'tests/probes/[^/]+/probe\.sh$', lines=r'#\s*c-check:', fast=frozenset({'probe-c'})),
     Route('soundness tools', r'tools/soundness/.*\.py$', python=('tools/soundness',)),
+    Route('programs with a known answer', r'tools/soundness/(?:known_answers|state_fuzz|state_gen)\.py$|tools/soundness/state_kit/',
+          python=('tools/soundness',), gate=frozenset({'value-fuzz'})),
     Route('self-checking programs', r'tools/soundness/(?:value_fuzz\.py$|declines/)', fast=frozenset({'value-fuzz'}),
           gate=frozenset({'value-fuzz'})),
     # A case's change can't change another case's outcome: the target lane runs the changed cases alone.
@@ -348,7 +350,7 @@ LANE_PATHS = {
     'build-pairs': r'tools/incremental/(?:.*\.py$|kit/)',
     'hand-probes': r'tools/soundness/(?:(?:driver|run|packs|packed|slices)\.py$|probes/)',
     'ownership-fuzz': r'tools/soundness/(?:fuzz|driver)\.py$',
-    'value-fuzz': r'tools/soundness/(?:value_fuzz\.py$|declines/)',
+    'value-fuzz': r'tools/soundness/(?:(?:value_fuzz|known_answers|state_fuzz|state_gen)\.py$|declines/|state_kit/)',
     'matrix': MATRIX_CODE,
     'facts-matrix': rf'(?:{MATRIX_CODE}|tools/facts_check\.py$)',
     'core': r'tools/core_(?:(?:check|casebook|computed|programs)\.py$|cases/)',

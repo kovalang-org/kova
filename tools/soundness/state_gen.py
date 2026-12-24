@@ -19,19 +19,25 @@ TYPES = {
     'hm': 'std::HandleMap<String>', 'hd': 'std::Handle<String>', 'he': 'std::HandleEntry<String>', 'st': 'Set<String>',
     'fv': 'fn(String) u64', 'gd': 'guard::Guard', 'ch': 'std::Channel<String>',
     'tr': 'Tree', 'pk': 'Pocket<String>', 'ou': 'List<?u64>', 'us': 'List<usize>', 'er': '?Fail', 'fa': 'Fail', 'sh': 'Shared',
+    'ti': 'Tile', 'sg': 'Shape', 'sb': 'Slab', 'si': 'Sign', 'bo': 'Board', 'ta': '[2]Tile', 'ro': '?[3]u64', 'ot': '?Shape',  # `ADDRESSED`
     'jv': '[]String!Miss', 'sv': 'String!Miss',  # views, or an error that owns nothing
     'nu': 'T', 'no': '?T', 'ns': 'List<T>', 'sp': 'Span<T>',  # T is a number
 }
 # What `--only` can ask for.
 CONSTRUCTS = ('view', 'mut-view', 'let', 'assign', 'call', 'container', 'swap', 'exit', 'if', 'match', 'for-let', 'for-cond', 'for-range',
               'for-each', 'endless', 'late-let', 'lock', 'taskgroup', 'closure', 'constant', 'number', 'iterator', 'method', 'generic',
-              'hold', 'handle-map', 'set', 'channel', 'fn-value', 'view-write', 'view-beside', 'view-paths', 'failing-view')
+              'hold', 'handle-map', 'set', 'channel', 'fn-value', 'view-write', 'view-beside', 'view-paths', 'lent', 'failing-view')
 EXTRA = ('hold', 'handle-map', 'set', 'channel', 'fn-value')
 NUMBERS = ('std::Integer', 'std::Integer', 'std::Integer & std::Signed', 'std::Number', 'std::Float')
 OWNERS = 'srdfegwqzylkcomh'
 MADE = OWNERS + 'u'
-RECORDS = 'rdfegw'  # their reader and writer are methods
-OF = {'q': 's', 'u': 'n', 'z': 'r', 'y': 'e', 'p': 'x', 'no': 'nu'}
+RECORDS = (*'rdfegw', 'ti', 'sg', 'sb', 'si', 'bo')  # their reader and writer are methods
+ADDRESSED = ('ti', 'sg', 'sb', 'si', 'bo', 'ta', 'ro', 'ot')  # a view of one is an address
+PLAIN = ('ti', 'sb', 'bo', 'ta', 'ro')  # these own nothing
+# What a function gives as a view, and the values of it that own nothing.
+LENT = {'s': ('"lit"', 'WORD'), 'r': (), 'd': (), 'e': ('Cell.Empty',), 'u': ('null', 'n'), 'q': ('null', '"lit"'), 'z': ('null',), 'y': ('null', 'Cell.Empty'), 'ti': ('Tile{ n: n, at: [n, 2] }', 'mk_ti(n)', 'TILE'),
+        'sg': ('Shape.Blank', 'Shape.Dot{ n: 1 }', 'Shape.Dot{ n: n }', 'Shape.Label{ text: "lit" }', 'Shape.Grid{ at: [n, 2], tile: Tile{ n: n, at: [3, 4] } }'), 'sb': ('mk_sb(n)',), 'si': (), 'h': (), 'bo': ('mk_bo(n)',), 'ta': ('[mk_ti(n), TILE]', 'mk_ta(n)'), 'ro': ('null', '[n, 1, 2]', 'mk_ro(n)'), 'ot': ('null', 'Shape.Dot{ n: 1 }')}
+OF = {'ot': 'sg', 'q': 's', 'u': 'n', 'z': 'r', 'y': 'e', 'p': 'x', 'no': 'nu'}
 # type -> (text of the step, type reached, proof it needs)
 STEPS = {
     'r': [('.name', 's', ''), ('.id', 'n', '')],
@@ -39,7 +45,8 @@ STEPS = {
     'f': [('.at', 'u', ''), ('.text', 'q', ''), ('.named', 'z', '')],
     'e': [('.text', 's', 'Full'), ('.opt', 'q', 'Full'), ('.n', 'n', 'Full'), ('.who', 'r', 'Pair'), ('.at', 'u', 'Pair')],
     'g': [('.count', 'n', ''), ('.at', 'u', ''), ('.deep', 'f', ''), ('.duo', 'd', ''), ('.cell', 'e', ''), ('.items', 'l', ''),
-          ('.kids', 'k', ''), ('.cells', 'c', ''), ('.map', 'm', '')],
+          ('.kids', 'k', ''), ('.cells', 'c', ''), ('.map', 'm', ''), ('.tile', 'ti', ''), ('.shape', 'sg', ''), ('.slab', 'sb', ''), ('.sign', 'si', ''), ('.board', 'bo', ''), ('.maybe', 'ot', '')],
+    'ti': [('.n', 'n', ''), ('.at[1]', 'n', '')], 'sb': [('.f', 'n', '')], 'bo': [('.one', 'ti', ''), ('.two', 'ta', ''), ('.row', 'ro', '')], 'ta': [('[#]', 'ti', '')], 'si': [('.at', 'h', ''), ('.n', 'n', '')], 'ot': [('', 'sg', 'some')],
     'w': [('.name', 's', ''), ('.at', 'u', '')],
     'q': [('', 's', 'some')], 'u': [('', 'n', 'some')], 'z': [('', 'r', 'some')], 'y': [('', 'e', 'some')],
     'p': [('', 'x', 'some')],
@@ -67,6 +74,15 @@ def routes():
 
 
 ROUTES = routes()
+
+
+def lends(name, kind):
+    """The ways from `name` to a `kind` that need no proof, the shortest first."""
+    return sorted((way for way in ROUTES.get((letter(name), kind), ()) if not any(proof for _, _, proof in way)), key=len)
+
+
+# The parts of a `Nest` that need no proof, as text, with their types.
+PARTS = {''.join(step.replace('#', '0') for step, _, _ in way): kind for (start, kind), ways in ROUTES.items() if start == 'g' for way in ways if way and not any(proof for _, _, proof in way)}
 
 
 @dataclass
@@ -127,7 +143,7 @@ ONCE = ('lock', 'lock mut', 'if', 'else', 'match')  # a task that changes a valu
 @dataclass
 class Func:
     params: list           # (name, mode): read, mut, own
-    result: str            # '', a type letter, 'in NAME', with '!' after it when it may fail
+    result: str            # '', a type letter, 'LETTER in NAME', with '!' after it when it may fail
     body: list
     kind: str = 'fn'       # fn, method, iterator, generic, test
     cpu: bool = False
@@ -148,10 +164,20 @@ class Func:
     def fails(self):
         return self.result.endswith('!')
 
+    @property
+    def lent(self):
+        """The type of the view it gives, or None."""
+        return self.result.split(' in ')[0] if ' in ' in self.result else None
+
+    @property
+    def shown(self):
+        """The type of a result that the test reads, once other calls have used the stack."""
+        kind = self.result.rstrip('!').split(' in ')[0]
+        return kind if kind in LENT else None
+
     def written_result(self):
-        r = self.result.rstrip('!')
-        bang = '!Fail' if self.fails else ''
-        return f'String{bang} {r}' if r.startswith('in ') else TYPES.get(r, '') + bang
+        kind, _, name = self.result.rstrip('!').partition(' in ')
+        return TYPES.get(kind, '') + '!Fail' * self.fails + f' in {name}' * bool(name)
 
     def head(self, name):
         params = ['n: u64'] + [f'{p}: {"" if m == "read" else m + " "}{type_of(p)}' for p, m in self.params]
@@ -197,7 +223,7 @@ class Func:
             return [f'test "{name0}" {{', '    for n in 0..<u64(4) {', *('        ' + l for l in out), '    }', '}']
         name = name0
         out, args = [], ['n']
-        made = lambda p: 'std::Channel<String>.new(8)' if letter(p) == 'ch' else f'mk_{letter(p)}(n)' if letter(p) in ('tr', 'pk', 'ou', 'us', 'hm', 'st', 'fv', 'gd', 'sh') else 'mk_l(n)' if p[0] == 'x' and p[1] == 's' else 'mk_s(n)' if p[0] == 'x' else \
+        made = lambda p: 'std::Channel<String>.new(8)' if letter(p) == 'ch' else f'mk_{letter(p)}(n)' if letter(p) in ('tr', 'pk', 'ou', 'us', 'hm', 'st', 'fv', 'gd', 'sh', *ADDRESSED) else 'mk_l(n)' if p[0] == 'x' and p[1] == 's' else 'mk_s(n)' if p[0] == 'x' else \
             f'std::Mutex<{"Nest" if p[0] == "a" else "?String"}>.new(mk_{"g" if p[0] == "a" else "q"}(n))' if p[0] in 'ab' else \
             'try_s(n + 1)' if p[0] == 'v' else 'mk_l(n)' if p[0] == 'j' else 'n' if p[0] == 'n' else f'mk_{"q" if p[0] == "p" else p[0]}(n)'
         for p, m in self.params:
@@ -221,13 +247,16 @@ class Func:
         if self.kind == 'method':
             own, mode = args.pop(1), self.params[0][1]
             call = f'{own.removeprefix("mut ")}{"->" if mode == "mut" else "."}{name}({", ".join(args)})'
-        result = self.result.rstrip('!')
+        kind = self.shown
+        read = f'sink += stir(n) + {Gen.reader(None, kind, "it")}'
         if self.kind == 'iterator':
-            out += [f'for it in {call} {{', '    sink += rd_s(it)', '}']
+            out += [f'for it in {call} {{', '    ' + read, '}']
+        elif kind and self.fails:
+            out += [f'let it: {TYPES[kind]}!Fail = {call}', 'if it.error == null {', '    ' + read, '}']
         elif self.fails:
             out.append(f'if {call}.error != null {{}}')
-        elif result.startswith('in '):
-            out.append(f'sink += rd_s({call})')
+        elif kind:
+            out += [f'let it: {TYPES[kind]} = {call}', read]
         else:
             out.append(call)
         io = ' (sim: testing::World)' if self.cpu else ''
@@ -295,8 +324,6 @@ class Env:
 
 
 class Gen:
-    pointers = False  # writes through a raw pointer too: only for a caller that imports `std::ptr` in the files (ordinary.py)
-
     def __init__(self, random, loose=8, only=(), lock_paths=True):
         self.lock_paths = lock_paths
         self.r = random
@@ -474,6 +501,9 @@ class Gen:
         if self.fails and kind in 'sq' and self.chance(4 if env.group else 14):
             return f'try try_{kind}({self.num(env, 2)})'
         k = self.r.below(100)
+        if kind in PLAIN:
+            p = self.place(kind, env) if k < 45 else None
+            return p or (self.pick(LENT[kind]) if k < 80 else self.made(kind, env))
         if kind == 'n':
             return self.num(env)
         if kind == 'nu':
@@ -504,7 +534,11 @@ class Gen:
                 return f'Tree.Node{{ name: {v("s")}, at: {v("u")}, left: {v("tr")}, right: {v("tr")} }}' if self.chance(60) else 'Tree.Leaf'
             if kind == 'pk':
                 return f'Pocket<String>{{ item: {v("s")}, spare: {v("q")}, more: {v("l")} }}'
-            if kind in ('u', 'q', 'z', 'y'):
+            if kind == 'sg':
+                return self.pick([*LENT['sg'], f'Shape.Label{{ text: {v("s")} }}'])
+            if kind == 'si':
+                return f'Sign{{ at: [{v("s")}, {v("s")}], n: {v("n")} }}'
+            if kind in ('u', 'q', 'z', 'y', 'ot'):
                 return 'null' if self.chance(45) else v(OF[kind])
             if kind == 'r':
                 return f'Named{{ id: {v("n")}, name: {v("s")} }}'
@@ -781,8 +815,8 @@ class Gen:
 
     def statement(self, env, depth, k=None):
         if k is None and depth < 5:
-            if self.only and self.chance(40):
-                return self.asked(self.pick(self.only), env, depth)
+            if (asked := [w for w in self.only if w != 'lent']) and self.chance(40):
+                return self.asked(self.pick(asked), env, depth)
             if self.kind in NUMBERS and self.chance(55):
                 return self.number(env, depth)
             if self.kind in ('fn', 'method', 'iterator') and self.chance(9):
@@ -793,7 +827,7 @@ class Gen:
                 return self.pick([self.view_write, self.view_beside, lambda e: self.view_paths(e, depth)])(env)
             if self.kind != 'generic' and self.chance(2):
                 return self.failing_view(env)
-            if self.pointers and self.chance(1):
+            if self.chance(1):
                 return self.pointer_write(env)
             if self.cpu and depth < 4 and not env.group and self.chance(5 if env.lock else 12):
                 return self.group(env, depth)
@@ -841,7 +875,7 @@ class Gen:
         return [Node(f't += {self.num(env)}')]
 
     def view(self, env):
-        kind = self.pick([*'ssssrdfeegqqzyulkcjj', 'tr', 'tr', 'pk']) if self.kind != 'generic' else self.pick('xxps')
+        kind = self.pick([*'ssssrdfeegqqzyulkcjj', 'tr', 'tr', 'pk', *ADDRESSED]) if self.kind != 'generic' else self.pick('xxps')
         if kind == 'j':
             p = self.place('l', env)
             if not p:
@@ -858,6 +892,10 @@ class Gen:
             text = self.static(env)
         elif kind in 'sq':
             text = self.read(kind, env)
+        elif kind == 'sg' and self.chance(30) and (p := self.place('ot', env)):
+            text = f'{p} ?? {self.place("sg", env) or self.pick(LENT["sg"])}'
+        elif self.chance(8):
+            text = (p := self.taken(kind, env, 'mut')) and f'slot(mut {p})'
         else:
             text = self.place(kind, env)
         if not text:
@@ -875,7 +913,7 @@ class Gen:
 
     def writable_view(self, env):
         on = None
-        kind = self.pick([*'sssrdfeeegqqzylkc', 'tr', 'tr', 'pk']) if self.kind != 'generic' else self.pick('xp')
+        kind = self.pick([*'sssrdfeeegqqzylkc', 'tr', 'tr', 'pk', *ADDRESSED]) if self.kind != 'generic' else self.pick('xp')
         k = self.r.below(100)
         if k < 75:
             text = self.taken(kind, env, 'mut')
@@ -896,7 +934,12 @@ class Gen:
         return [Node(f'let {name}: {word} = {text}')]
 
     def assign(self, env):
-        kind = self.pick([*'sssqqqquuuzzzyyyeeerdfgnnlkcom', 'tr', 'tr', 'pk', 'ou', 'us'] if self.kind != 'generic' else 'xpps')
+        if self.kind != 'generic' and self.chance(4) and (g := self.taken('g', env, 'mut')):
+            # The call changes what the right side reads, which runs before it.
+            kind = self.pick([*PLAIN, 'n', 'u'])
+            to, of = (self.pick([p for p, k in PARTS.items() if k == kind]) for _ in range(2))
+            return [Node(f'{g}->cleared(){to} = look({g}{of})')]
+        kind = self.pick([*'sssqqqquuuzzzyyyeeerdfgnnlkcom', 'tr', 'tr', 'pk', 'ou', 'us', *ADDRESSED] if self.kind != 'generic' else 'xpps')
         for _ in range(3):
             text = self.value(kind, env)
             p = self.place(kind, env, 'mut')
@@ -959,10 +1002,16 @@ class Gen:
 
     def lying(self, env):
         """A place in the parameter the result lies in."""
-        name = self.result.rstrip('!')[3:]
+        kind, name = self.result.rstrip('!').split(' in ')
         inner = env.inner()
         inner.vars = [v for v in env.vars if v.name == name or name in v.roots]
-        return self.place('s', inner) or f'look({self.place("s", inner) or name})'
+        whole = name + ''.join(step.replace('#', '0') for step, _, _ in lends(name, kind)[0])
+        if LENT[kind] and self.chance(35 if kind in ADDRESSED else 12):
+            return self.pick(LENT[kind])
+        text = self.place(kind, inner) or whole
+        if kind == 'sg' and self.chance(15) and (p := self.place('ot', inner)):
+            return f'{p} ?? {text}'
+        return f'look({text})' if self.chance(15) else text
 
     def back(self, env):
         r = self.result.rstrip('!')
@@ -972,7 +1021,7 @@ class Gen:
             return Node('return')
         if self.fails and self.chance(15):
             return Node(f'return {self.failure(env)}')
-        if r.startswith('in '):
+        if ' in ' in r:
             return Node(f'return {self.lying(env)}')
         if r == 'n':
             return Node(f'return {self.pick(["t", "t", self.num(env)])}')
@@ -1229,14 +1278,18 @@ class Gen:
     def fuel(self):
         return [Node('fuel = step(fuel)', pinned=True)]
 
-    def late(self, env, depth):
+    def late(self, env, depth, lent=False):
         """A `let` with its value given later, once on each way."""
-        kind = self.pick('sssrqez')
+        lent = lent or ' in ' in self.result and self.chance(40)  # what the function may give
+        kind = self.result.split(' in ')[0] if lent else self.pick([*'sssrqez', *ADDRESSED])
         name = self.fresh(kind)
-        own = self.chance(50)
+        own = not lent and self.chance(50)
+        new = [self.chance(50)]
 
         def give(e):
-            text = self.value(kind, e) if own else self.static(e) if kind == 's' and self.chance(20) else self.place(kind, e)
+            # One path gives a view, the next a value that owns nothing.
+            new.append(not new[-1] if lent else self.chance(35))
+            text = self.value(kind, e) if own else self.pick(LENT[kind]) if new[-1] and LENT[kind] else self.lying(e) if lent else self.static(e) if kind == 's' and self.chance(20) else self.place(kind, e)
             return Node(f'{name} = {text or self.made(kind, e)}')
         out = [Node(f'let {name}: {TYPES[kind]}')]
         made = self.branch(env, depth) if self.chance(60) else self.match(env, depth)
@@ -1246,7 +1299,7 @@ class Gen:
                     n.other = kids = []
                 if not (kids and kids[-1].kids is None and leaves(kids[-1].text)):
                     kids.insert(self.pick([0, len(kids)]), give(env))
-        env.vars.append(Var(name, 'let' if own else 'view', frozenset(v.name for v in env.vars) if not own and self.chance(50) else frozenset()))
+        env.vars.append(Var(name, 'let' if own else 'view', frozenset(v.name for v in env.vars) if lent or not own and self.chance(50) else frozenset()))
         return out + made
 
     def locked(self, env, depth):
@@ -1623,7 +1676,7 @@ class Gen:
         env = Env()
         params = []
         for _ in range(1 + self.r.below(4)):
-            kind = self.pick([*'ssqqquzzyyeeerdfggwllkcomhajb', 'tr', 'pk', 'ou', 'us', 'hm', 'st', 'fv', 'gd'] if self.kind != 'generic' else 'xxxspqe')
+            kind = self.pick([*'ssqqquzzyyeeerdfggwllkcomhajb', 'tr', 'pk', 'ou', 'us', 'hm', 'st', 'fv', 'gd', *ADDRESSED] if self.kind != 'generic' else 'xxxspqe')
             mode = 'read' if kind in 'abj' else self.pick(['read', 'own']) if kind in ('fv', 'gd') else self.pick(['read', 'mut', 'mut', 'own'])
             params.append((self.fresh(kind), mode))
         if self.kind == 'method':
@@ -1642,13 +1695,17 @@ class Gen:
             params += [('x0', 'read'), (self.fresh('xs'), 'mut')]
         env.vars += [Var(p, m) for p, m in params]
         k = self.r.below(100)
-        lend = [p for p, m in params if m != 'own' and letter(p) in 'srdglk']
-        if self.kind == 'iterator':
-            self.result = f'in {lend[0]}' if lend and self.chance(50) else 's'
+        lend = [f'{kind} in {p}' for p, m in params if m != 'own' and letter(p) not in 'abj' for kind in LENT if lends(p, kind)] if self.kind != 'generic' else [f's in {p}' for p, m in params if m != 'own' and letter(p) == 's']
+        if self.chance(60):
+            lend = [x for x in lend for _ in range(3 if x.startswith(('sg', 'ot')) else 1) if x.split(' ')[0] in ADDRESSED] or lend
+        if 'lent' in self.only and lend and self.kind not in NUMBERS and self.chance(80):
+            self.result = self.pick(lend)
+        elif self.kind == 'iterator':
+            self.result = self.pick(lend) if lend and self.chance(50) else 's'
         elif k < 45:
             self.result = 'n'
-        elif k < 57 and lend:
-            self.result = f'in {self.pick(lend)}'
+        elif k < 65 and lend:
+            self.result = self.pick(lend)
         elif k < 92:
             self.result = self.pick('ssqqzyerl') if self.kind != 'generic' else self.pick('xps')
         else:
@@ -1669,10 +1726,14 @@ class Gen:
             env.vars.append(Var(name, 'var'))
         for _ in range(2 + self.r.below(7)):
             body += self.statement(env, 1)
+        given = None
+        if ' in ' in self.result and self.chance(90 if 'lent' in self.only else 45):
+            body += self.late(env, 2, True)
+            given = env.vars[-1].name
         if self.kind == 'iterator':
-            body.append(Node(f'yield {self.item(env)}'))
+            body.append(Node(f'yield {given or self.item(env)}'))
         elif self.result:
-            end = Node('return') if self.result == '!' else self.back(env)
+            end = Node('return') if self.result == '!' else Node(f'return {given}') if given else self.back(env)
             end.pinned = True
             body.append(end)
         f = Func(params, self.result, body, self.kind, self.cpu)
@@ -1793,9 +1854,17 @@ def tidy(func):
 
 # Changes of a valid program
 
+def own_name(name):
+    """Whether a program written by hand (known_answers.py) has a type of its own for it, such as `cs5`, a sender: its first letter says
+    nothing. `tx4` is an optional."""
+    return name[1].isalpha() and name[:2] not in TYPES
+
+
 def read_of(name):
     """A statement that reads it, or None."""
     kind = letter(name)
+    if own_name(name):
+        return Node(f't += rd_p({name})') if name.startswith('tx') else None
     if kind in ('n', 'i'):
         return Node(f't += u64({name})')
     if kind in ('a', 'b'):
@@ -1817,7 +1886,7 @@ def read_of(name):
 
 def write_of(name):
     kind = letter(name)
-    if kind in ('p', 'x', 'xs', 'v', 'j', 'i', 'a', 'b', 'nu', 'no', 'ns', 'sp', 'fa', 'er', 'hd', 'he', 'gd', 'ch', 'fv', 'tr', 'sh'):
+    if own_name(name) or kind in ('p', 'x', 'xs', 'v', 'j', 'i', 'a', 'b', 'nu', 'no', 'ns', 'sp', 'fa', 'er', 'hd', 'he', 'gd', 'ch', 'fv', 'tr', 'sh'):
         return Node(f'{name}->clear()') if kind in ('xs', 'ns') else Node(f'{name}->chg()') if kind == 'tr' else None
     return Node('t += ' + Gen.writer(None, kind, name))
 
@@ -2020,6 +2089,8 @@ def change(func, other, r, only=()):
             lines += [f'{n} = Tree.Leaf', f't += {n}->chg()', f't += take(own {n})', f'{n} = mk_tr(n)']
         for n in of(['pk']):
             lines += [f't += chg_pk(1, mut {n})', f'{n}.spare = null', f't += rd_pk(1, {n})']
+        for n in of(ADDRESSED):
+            lines += ['t += ' + Gen.writer(None, letter(n), n), f'{n} = mk_{letter(n)}(n)', f'{n} = {r.pick(LENT[letter(n)])}'] if LENT[letter(n)] else []
         for n in of('e'):
             lines += [f'{n} = Cell.Empty', f't += {n}->end()', f'{n} = mk_e(n)']
         for n in of('sl'):

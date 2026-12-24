@@ -79,13 +79,6 @@ class OrdinaryTest(unittest.TestCase):
         texts = [sf.text_of(sg.Gen(r, only=('failing-view',)).function(), 'walk') for _ in range(40)]
         self.assertTrue(any('[]String!Miss = tried(' in t and ' fn(' in t for t in texts))
 
-    def test_only_this_tool_writes_through_pointers(self):
-        r = sf.Random(5)
-        some = lambda: ''.join(sf.text_of(sg.Gen(r).function(), 'walk') for _ in range(300))
-        self.assertNotIn('ptr::', some())
-        with ordinary.Pointers():
-            self.assertIn('ptr::write(', some())
-
 
 if __name__ == '__main__':
     unittest.main()

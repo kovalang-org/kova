@@ -987,17 +987,18 @@ raise SystemExit({rc})
         declines = 'declines: 1 programs: 1 declined as recorded, 0 not; 1 CPU-s, 1 s wall'
         short = ('value-fuzz: generator abc, seeds 0..1: 2 programs, 2 passed, 0 declined (known), '
                  '0 findings, 0 slips; 1 CPU-s, 1 s wall')
+        known = 'known_answers: lent: nothing wrong, one in 12 programs, seed 0'
         stalled = 'fuzz: generator abc, seeds 0..0: 1 programs, 1 accepted (pass 1), 0 findings; 1 CPU-s, 1 s wall'
         for lane, summaries in (('ownership-fuzz', [[stalled, 'fuzz: the next run starts at --start 0']]),
                                 ('value-fuzz', [[]]),
-                                ('value-fuzz', [[declines], [short, 'value-fuzz: the next run starts at --start 2']])):
+                                ('value-fuzz', [[declines], [known], [known], [short, 'value-fuzz: the next run starts at --start 2']])):
             with self.subTest(lane=lane, summaries=summaries):
                 steps = [Step(lane, 'run', 0, 1, 1, lines) for lines in summaries]
                 candidate, commands = self.failed_single_lane(lane, steps)
                 for argv in commands:
                     self.assertEqual(argv[argv.index('--kova') + 1], candidate)
-                if len(commands) == 2:
-                    seeds = commands[1]
+                if len(commands) == 4:
+                    seeds = commands[3]
                     self.assertEqual(seeds[seeds.index('--seeds') + 1], '0..999')
 
     def test_ownership_fuzz_blocks_on_findings_not_declines(self):
@@ -1053,6 +1054,24 @@ raise SystemExit({rc})
         for i in range(3):
             self.assertIn(f'seeds {i * OWNERSHIP_FUZZ_STRIDE}..{i * OWNERSHIP_FUZZ_STRIDE + 9}', report)
 
+    @staticmethod
+    def known_answers(tools, verdict='nothing wrong', rc=0):
+        (tools / 'known_answers.py').write_text(f'import sys\nprint(f"known_answers: {{sys.argv[1]}}: {verdict}, one in 3 programs, seed 0")\nraise SystemExit({rc})\n')
+
+    def test_value_fuzz_blocks_on_a_wrong_known_answer(self):
+        for verdict, rc, ok in (('nothing wrong', 0, True), ('FAILED', 1, False), ('nothing wrong', 1, False), ('FAILED', 0, False)):
+            with self.subTest(verdict=verdict, rc=rc):
+                tools = self.root / f'tools-known-{verdict[:3]}-{rc}'
+                tools.mkdir()
+                self.known_answers(tools, verdict, rc)
+                last = int(VALUE_FUZZ_SEEDS.split('..')[1])
+                lines = [f'value-fuzz: generator abc, seeds 0..{last}: {last + 1} programs, 5 passed, 0 declined (known), 0 findings, 0 slips; 9 CPU-s, 30 s wall',
+                         f'value-fuzz: the next run starts at --start {last + 1}', 'declines: 1 programs: 1 declined as recorded, 0 not; 3 CPU-s, 2 s wall']
+                (tools / 'value_fuzz.py').write_text(f'print(*{lines!r}, sep="\\n")\n')
+                g = self.driver()
+                g.config.update(base='main', slowest=1)
+                self.assertEqual(value_fuzz(g, Path('/kova'), tools, 0), ok)
+
     def test_value_fuzz_blocks_on_findings_slips_and_changed_declines_not_known_declines(self):
         last = int(VALUE_FUZZ_SEEDS.split('..')[1])
         verdict = (f'value-fuzz: generator abc, seeds 0..{last}: {last + 1} programs, 5 passed, 2 declined (known), '
@@ -1067,6 +1086,7 @@ raise SystemExit({rc})
                 lines = [verdict.format(findings=findings, slips=slips), known,
                          f'value-fuzz: the next run starts at --start {last + 1}']
                 set_line = f'declines: 31 programs: {31 - declines_rc} declined as recorded, {declines_rc} not; 3 CPU-s, 2 s wall'
+                self.known_answers(tools)
                 (tools / 'value_fuzz.py').write_text(
                     'import sys\n'
                     f'if sys.argv[1] == "declines":\n    print({set_line!r})\n    raise SystemExit({declines_rc})\n'
@@ -1093,6 +1113,7 @@ raise SystemExit({rc})
         # A stand-in value_fuzz.py whose run reports the seeds it was given.
         tools = self.root / 'tools-start'
         tools.mkdir()
+        self.known_answers(tools)
         (tools / 'value_fuzz.py').write_text(
             'import sys\n'
             'if sys.argv[1] == "declines":\n'

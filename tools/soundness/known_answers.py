@@ -1,27 +1,31 @@
 #!/usr/bin/env python3
 """Programs whose verdict is known by construction, so that a checker needs no other one to be compared with.
 
-    known_answers.py tasks --kova KOVA --out DIR            every block a task can start in, and nestings of two
-    known_answers.py loops --kova KOVA --out DIR            tasks in a loop in a loop, and a change of what they borrow
-    known_answers.py senders --kova KOVA --out DIR          a channel's sender given away on some paths, then a receive loop
-    known_answers.py drains --kova KOVA --out DIR           a list of its clones, cleared on some ways through the pass of the receive loop
-    known_answers.py holders --kova KOVA --out DIR          a clone of the sender in each kind of place, then a receive loop
-    known_answers.py receivers --kova KOVA --out DIR        the receiver moved into a record, then a receive loop there
-    known_answers.py fields --kova KOVA --out DIR           each of `drains` with the list in a field
-    known_answers.py nested --kova KOVA --out DIR           each of `drains` with a second receive loop in the pass
-    known_answers.py clones --kova KOVA --out DIR           the same with the second loop over a clone of the receiver; not in `all`
-    known_answers.py edges --kova KOVA --out DIR            a spawned result, and a way out of its group before the `}`
-    known_answers.py paths --kova KOVA --out DIR            a view with another source on each path, and a change of one of them
-    known_answers.py rare-pairs --kova KOVA --out DIR       each of `paths` in an iterator and with a type parameter
-    known_answers.py results --kova KOVA --out DIR          the arguments of a `spawn` beside the place of its result
-    known_answers.py ordinary --kova KOVA --out DIR         valid random programs in `build`, where the checker also writes facts
-    known_answers.py locks --kova KOVA --out DIR            a mutex in a field or an item, against the same function that takes the mutex itself
-    known_answers.py literals --kova KOVA --out DIR         a view held by a record, array, variant or optional literal, as receiver, argument and subject
-    known_answers.py texts --kova KOVA --out DIR            views of literals and constants, on all or some paths, in each block and use
-    known_answers.py c-records --kova KOVA --out DIR        members of C unions and unnamed records, also by a macro, in tasks, names and calls
-    known_answers.py same-names --kova KOVA --out DIR       own functions and methods named like those of `std`, beside a change
-    known_answers.py neighbours --kova KOVA --out DIR       each function alone and among others: neighbours.py
-    known_answers.py proofs --kova KOVA --out DIR [--count N] [--seed N]   null tests in conditions, branches and loops
+    known_answers.py PART... --kova KOVA --out DIR [--against KOVA] [--every N] [--seed N] [--count N]; `all` is every part but `clones`
+
+    tasks       every block a task can start in, and nestings of two
+    loops       tasks in a loop in a loop, and a change of what they borrow
+    senders     a channel's sender given away on some paths, then a receive loop
+    drains      a list of its clones, cleared on some ways through the pass of the receive loop
+    holders     a clone of the sender in each kind of place, then a receive loop
+    receivers   the receiver moved into a record, then a receive loop there
+    fields      each of `drains` with the list in a field
+    nested      each of `drains` with a second receive loop in the pass
+    clones      the same with the second loop over a clone of the receiver; not in `all`
+    edges       a spawned result, and a way out of its group before the `}`
+    paths       a view with another source on each path, and a change of one of them
+    reads       a value read through a call that gives a place to write; what an assignment through a call reads
+    lent        functions that give a view made of two values, also run
+    worlds      a capability of a simulated world given to a `var` that may outlive the world
+    rare-pairs  each of `paths` in an iterator and with a type parameter
+    results     the arguments of a `spawn` beside the place of its result
+    locks       a mutex in a field or an item, against the same function that takes the mutex itself
+    literals    a view held by a record, array, variant or optional literal, as receiver, argument and subject
+    texts       views of literals and constants, on all or some paths, in each block and use
+    c-records   members of C unions and unnamed records, also by a macro, in tasks, names and calls
+    same-names  own functions and methods named like those of `std`, beside a change
+    neighbours  each function alone and among others: neighbours.py
+    proofs      null tests in conditions, branches and loops
 
 `tasks`: a task borrows a value until the `}` of its `taskgroup`, wherever in it the task starts. Using the value against that
 borrow before the `}` must be refused, after it accepted.
@@ -32,17 +36,19 @@ borrow before the `}` must be refused, after it accepted.
 `nested`: a second receive loop in the pass changes nothing if it ends, and hangs if something holds a sender of its channel.
 `edges`: a `break` or `continue` out of a group ends it without writing the results of its tasks.
 `paths`: a view that can lie in a place that changes, on any path to it, can't be used beside or after the change.
+`worlds`: a world declared in a block ends there, so nothing narrowed from it is given to a `var` from before the block.
 `same-names`: what a call lends is what its declaration says, whatever it is called.
 `proofs`: small random functions around one optional. What it can hold at each point is computed: every other condition is
 free, so this is exact. A use where it can be null must be refused. The other direction isn't certain, because the rules may
 prove less than is true; there the reference is asked, another compiler, if `--against` names one.
 
-Exit status 1: wrong code accepted, valid code refused, a crash, or a part that did not run to its end; that one is named. `DIR/NAME.txt` has all of them. Functions that the checker
+Exit status 1: wrong code accepted, code accepted that the reference refuses or can't check (a question, not an answer), valid code refused, a crash, or a part that did not run to its end; that one is named. `DIR/NAME.txt` has all of them. Functions that the checker
 can't check are counted apart.
 """
 import argparse
 import collections
 import concurrent.futures as cf
+import itertools
 import os
 import re
 from pathlib import Path
@@ -50,6 +56,7 @@ import shutil
 import sys
 import tempfile
 import traceback
+import zlib
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -58,6 +65,9 @@ import state_fuzz as sf  # noqa: E402
 import state_gen  # noqa: E402
 
 N = state_gen.Node
+# A program refused for nothing but these is written wrong here: it says nothing of the rule it is about. Random ones may be. Not
+# `type-mismatch`: that is what a use of a `?T` as a `T` gets.
+NONSENSE = {'unknown-function', 'unknown-name', 'unknown-type', 'unknown-field', 'syntax', 'argument-count'}
 
 
 def plain(params, cpu, body):
@@ -441,7 +451,8 @@ def with_kit(args, more, judged):
     kit = sf.KIT
     sf.KIT = {**kit, **more}
     try:
-        sf.check_kit(args.kova)
+        for kova in filter(None, (args.kova, args.against)):
+            sf.check_kit(kova)
         return judged()
     finally:
         sf.KIT = kit
@@ -553,6 +564,40 @@ def path_shapes():
                                            f'used {change} of {other}{"" if whole else parts[target]}', False if hits else 'either', f)
 
 
+def world_shapes():
+    """(what, whether it must be accepted, function): a capability narrowed from a simulated world is given to a `var`, alone, in an array,
+    as an optional or beside an error, by its name or by writable names of it. The world must live as long as the `var`, whether or not that is read later;
+    only a name of its own can hold a capability (docs/io.md)."""
+    around = {'if': lambda k: [N('if flag(n) {', k)], 'else': lambda k: [N('if flag(n) {', [N('t += 1')], k)], 'if in if': lambda k: [N('if n > 1 {', [N('if flag(n) {', k)])], 'a loop': lambda k: [N('for _ in 0..<2 {', k)],
+              'an endless loop': lambda k: [N('for {', [*k, N('break')])], 'a `for let`': lambda k: [N('for let y7 = mk_q(n) {', [N('t += rd_s(y7)'), *k, N('break')])], 'a lock': lambda k: [N('lock b8 {', k)],
+              'a match arm': lambda k: [N('match mk_e(n) {', [N('Cell.Full => {', k, pinned=True), N('Cell.Pair, Cell.Empty => {', [N('t += 1')], pinned=True)])]}
+    # The first part of its names, the type, what the `var` has first, what comes before the narrowing, the narrowing, and a test that reads it.
+    kinds = {'an io': ('io', 'std::Io', 'sim_1.io().within(1h)', [], '{w}.io().within(1h)', '{x}.cancelled()'), 'a stopped io': ('io', 'std::Io', 'sim_1.io().within(1h)', [], '{w}.io().until(stop)', '{x}.cancelled()'),
+             'a cpu': ('cpu', 'std::Cpu', 'cpu.until(stop)', ['let io_8: std::Io = {w}.io()', 'let cpu_8: std::Cpu = io_8.cpu()'], 'cpu_8.until(stop)', '{x}.cancelled()'),
+             'an array with an io': ('row', '[1]std::Io', '[sim_1.io().within(1h)]', [], '[{w}.io().within(1h)]', '{x}[0].cancelled()'),
+             'an optional io': ('held', '?std::Io', 'null', [], '{w}.io().within(1h)', '{x} != null && {x}.cancelled()'),
+             'an io or an error': ('held', 'std::Io!Fail', 'Fail.Bad', [], '{w}.io().within(1h)', '{x}.error == null && {x}.cancelled()')}
+    # How many writable names lead to the `var`; how many of them are declared before the block.
+    names = {'its name': (0, 0), 'a writable name': (1, 0), 'a writable name from before': (1, 1), 'a name of a name': (2, 0), 'a name of a name from before': (2, 1), 'two names from before': (2, 2)}
+    for kind, (c, type_, first, before, value, read) in kinds.items():
+        for how, (count, early) in names.items():
+            chain = [N(f'let {c}_{i + 6}: mut {type_} = mut {c}_{i + 5}') for i in range(count)]
+            place = f'{c}_{count + 5}' + '.*' * bool(count)
+            for given, lines in {'the narrowing': [f'{place} = {value}'], 'a moved name': [f'let {c}_9: {type_} = {value}', f'{place} = own {c}_9']}.items():
+                for block, wrap in around.items():
+                    for world, (inside, w) in {'of the block': (True, 'sim_2'), 'from before': (False, 'sim_2'), 'from the start': (False, 'sim_1')}.items():
+                        made = [N('let sim_2 = testing::World.new(2)')] if w == 'sim_2' else []
+                        look = N(f'if {read.format(x=c + "_5")} {{', [N('t += 1')])
+                        uses = {'read after it': [look], 'given another after it': [N(f'{c}_5 = {first}'), look], 'read before it, in a loop': None}
+                        if c in ('io', 'cpu'):
+                            uses['a group after it'] = [N(f'taskgroup ({c}_5) {{', [N('spawn watch("a")')])]
+                        for use, last in uses.items():
+                            body = [*(made if inside else []), *chain[early:], *(N(l.format(w=w)) for l in before + lines)]
+                            f = plain([('b8', 'read')], c == 'cpu', [N('var t: u64 = 0'), N('let stop = std::Stop.new()'), N('let sim_1 = testing::World.new(1)'), *([] if inside else made), N(f'var {c}_5: {type_} = {first}'), *chain[:early],
+                                                                    *([*wrap([x.copy() for x in body]), *last] if last else [N('for _ in 0..<2 {', [look, *wrap([x.copy() for x in body])])]), N('return t')])
+                            yield f'{kind} of a world {world}, {given} given by {how} in {block}; {use}', False if inside or c in ('row', 'held') else 'either', f
+
+
 STD_NAMES = ('len', 'trim', 'clone', 'get', 'first', 'reversed', 'chunks', 'bytes', 'next', 'append', 'swap', 'replace')
 GIVEN = {'number': ('usize', ''), 'text': ('String', ''), 'list': ('List<String>', ''), 'text view': ('String', ' in {}'), 'list view': ('List<String>', ' in {}')}
 SHORT = {'String': 's', 'List<String>': 'l', 'usize': 'n'}
@@ -592,7 +637,7 @@ def same_names_kit(free):
                     head = f'{x}{y}(a: {a}, b: {b})'
                     out.append(f'pub fn lend_{lender}_{head} {of} in {lender} {{\n    if n_{x}(a) + n_{y}(b) > 900000 {{\n        panic("much")\n    }}\n    return {lender}\n}}')
                     if own == 's':
-                        out.append(f'pub fn cut_{lender}_{head} []u8 in {lender} {{\n    if n_{x}(a) + n_{y}(b) > 900000 {{\n        panic("much")\n    }}\n    return {lender}.bytes()\n}}')
+                        out.append(f'pub fn cut_{lender}_{head} []u8 in {lender} {{\n    if n_{x}(a) + n_{y}(b) > 900000 {{\n        panic("much")\n    }}\n    return {lender}\n}}')
     out += ['fn n_s(s: String) usize {\n    return s.len()\n}', 'fn n_l(s: List<String>) usize {\n    return s.len()\n}', 'fn n_n(s: usize) usize {\n    return s\n}']
     return '\n\n'.join(out) + '\n'
 
@@ -669,15 +714,11 @@ def same_name_shapes(free):
 
 
 def judge_same_names(args):
-    kit, bad = sf.KIT, False
-    try:
-        for free in GIVEN:
-            # `first` of the kit makes room for ours.
-            sf.KIT = {**kit, 'kit.kova': kit['kit.kova'].replace('pub fn first(', 'pub fn first_one('), 'names.kova': same_names_kit(free)}
-            sf.check_kit(args.kova)
-            bad |= judge(args, f'same-names, functions give a {free}', list(same_name_shapes(free))[::args.every])
-    finally:
-        sf.KIT = kit
+    bad = False
+    for free in GIVEN:
+        # `first` of the kit makes room for ours.
+        kit = {'kit.kova': sf.KIT['kit.kova'].replace('pub fn first(', 'pub fn first_one('), 'names.kova': same_names_kit(free)}
+        bad |= with_kit(args, kit, lambda: judge(args, f'same-names, functions give a {free}', thinned(same_name_shapes(free), args)))
     return bad
 
 
@@ -1106,13 +1147,15 @@ def c_shapes():
 
 
 # The first body that uses a macro may be given up and leave the later ones decided, so each file starts with one body per macro.
+# {m}: the number of the file, as all files are one module.
 C_WARM = [line for record, paths in (('num', ('i', 'j', 'p.lo', 'p.hi', 'k')), ('crate', ('tag', 'after', 'u.i', 'u.j', 'u.p.lo', 'u.k')), ('anon', ('i', 'j', 'k', 'tag', 'x', 'y'))) for path in paths
-          for line in (f'fn warm_{record}_{C_MACROS[path]}() i64 {{', f'    var r5: c::{record}_t = mk_{record}()', f'    r5.{C_MACROS[path]}{"[0]" * path.endswith("k")} = 9', f'    return r5.{C_MACROS[path]}{"[0]" * path.endswith("k")}', '}', '')]
+          for line in (f'fn warm{{m}}_{record}_{C_MACROS[path]}() i64 {{', f'    var r5: c::{record}_t = mk_{record}()', f'    r5.{C_MACROS[path]}{"[0]" * path.endswith("k")} = 9', f'    return r5.{C_MACROS[path]}{"[0]" * path.endswith("k")}', '}', '')]
 
 
-def judge_by_twin(args, name, shapes, accepted):
+def judge_by_twin(args, name, shapes, accepted, nonsense=NONSENSE):
     """`shapes`: (what, function, its twin, whether only two places apart are named). What the checker says of the twin, it must say of
-    the function; `accepted` is the answer (see `judge`) for a twin that it accepts. Where it can't check the twin, the reference judges."""
+    the function; `accepted` is the answer (see `judge`) for a twin that it accepts. Where it can't check the twin, or accepts what the
+    reference doesn't, the reference judges the function: a wrong accept of both would show nowhere."""
     kova, twins = (args.kova, args.against or args.kova), []
     scratch = Path(tempfile.mkdtemp(prefix='state-', dir=os.environ.get('TMPDIR', '/var/tmp')))
     try:
@@ -1120,11 +1163,11 @@ def judge_by_twin(args, name, shapes, accepted):
             parts = range(0, len(shapes), 300)
             got = pool.map(lambda at: sf.compare(kova, scratch / f'p{at}', [t for _, _, t, _ in shapes[at:at + 300]]), parts)
             for at, r in zip(parts, got):
-                twins += [{'accept': accepted, 'refuse': False}.get(r.verdict.get(i)) for i in range(len(shapes[at:at + 300]))]
+                twins += [{'accept': None if args.against and r.codes.get(i) else accepted, 'refuse': False}.get(r.verdict.get(i)) for i in range(len(shapes[at:at + 300]))]
     finally:
         shutil.rmtree(scratch)
     print(f'{name}: of the twins {twins.count(accepted)} accepted, {twins.count(False)} refused, {twins.count(None)} not judged')
-    return judge(args, name, [(what, 'either' if valid is None and free else valid, f) for (what, f, _, free), valid in zip(shapes, twins)])
+    return judge(args, name, [(what, 'either' if valid is None and free else valid, f) for (what, f, _, free), valid in zip(shapes, twins)], nonsense=nonsense)
 
 
 def lock_shapes(count, seed):
@@ -1144,13 +1187,13 @@ def lock_shapes(count, seed):
 
 def judge_c(args):
     """The plain struct is the judge: what the checker says of it, it must say of the C record."""
-    write, shapes = sf.write, list(c_shapes())[::args.every]
+    write, shapes = sf.write, thinned(c_shapes(), args)
 
     def with_import(package, funcs, tests=None):
         files = write(package, funcs, tests)
         for m, lines in enumerate(files):
             at = next(i for i, (l, _, _) in enumerate(lines) if l and not l.startswith('import '))
-            lines[at:at] = [(l, None, None) for l in C_WARM]
+            lines[at:at] = [(l, None, None) for l in (w.replace('{m}', str(m)) for w in C_WARM)]
             lines.insert(0, ('import c', None, None))
             (package / f'src/m{m}.test.kova').write_text('\n'.join(l for l, _, _ in lines))
         return files
@@ -1189,7 +1232,7 @@ pub fn wipe(xs: mut List<u64>) u64 {
 }
 pub fn bump(x: mut u64) u64 {
     x.* += 1
-    return x.*
+    return x
 }
 pub fn rn(_: u64, r: Row) u64 {
     return r.n
@@ -1363,7 +1406,123 @@ k[0].n = 2
                 yield f'{rr} and {ww}, {f}', None, state_gen.Func([], 'n', parsed(text), 'fn', True)
 
 
-def judge(args, name, shapes):
+def lent_shapes():
+    """A function that gives a view, `T in g1`, made of two values: places of its parameter, new values that own nothing, and, to be refused,
+    a place of its own or of another parameter. Of each type some views are copies and some addresses, also of the function's own frame."""
+    use = lambda number: [f'if {number} > 99999 {{\npanic("much")\n}}']
+    places = {'sg': 'g1.shape', 'ti': 'g1.tile', 'sb': 'g1.slab', 'si': 'g1.sign', 'ot': 'g1.maybe', 's': 'g1.duo.a', 'q': 'g1.deep.text', 'e': 'g1.cell', 'r': 'g1.kids[0]', 'z': 'g1.deep.named',
+              'ta': 'g1.board.two', 'ro': 'g1.board.row', 'h': 'g1.sign.at', 'u': 'g1.at'}
+    deeper = {'ti': {'a field of a field': 'g1.board.one', 'an item of an array': 'g1.board.two[1]', 'an item of an array, its index not known': 'g1.board.two[usize(n % 2)]'}, 's': {'an item of an array': 'g1.sign.at[1]'}}
+    for (kind, place), whole_parameter in itertools.product(places.items(), (False, True)):  # a part of the parameter, or all of it
+        T, inner, first = state_gen.TYPES[kind], state_gen.OF.get(kind), f'{kind}1' if whole_parameter else 'g1'
+        place = first if whole_parameter else place
+        own = [f'var {kind}3: {T} = mk_{kind}(n + 1)', *use(state_gen.Gen.writer(None, kind, f'{kind}3'))]
+        values = {'a place': ([], place, 'either'), 'a named place': ([f'let {kind}7: {T} = {place}'], f'{kind}7', 'either'), 'a lent place': ([], f'look({place})', 'either'), 'a place lent to write': ([], f'slot(mut {place})', 'either'),
+                  **({'a place, copied before': (use(state_gen.Gen.reader(None, kind, place if kind in state_gen.PLAIN else f'{place}.clone()')), place, 'either')} if whole_parameter else
+                     {what: ([], at, 'either') for what, at in deeper.get(kind, {}).items()}),
+                  **{f'`{new}`': ([], new, 'either') for new in state_gen.LENT[kind]}, 'a place of its own': (own, f'{kind}3', False),
+                  'a named place of its own': ([*own, f'let {kind}9: {T} = {kind}3'], f'{kind}9', False),
+                  'a place of another parameter': ([], place.replace(first, first[:-1] + '2'), False)}
+        if kind == 'u':  # copied, wherever it was
+            values = {what: (*made, 'either') for what, (*made, _) in values.items()}
+        if inner in places and not whole_parameter:
+            values['a place without its `?`'] = [], places[inner], 'either'
+        late = f'let {kind}5: {T}'
+        forms = {
+            'given by `if`': [late, 'if flag(n) {{', f'{kind}5 = {{A}}', '}} else {{', f'{kind}5 = {{B}}', '}}', f'GIVE {kind}5'],
+            'given by `match`': [late, 'match mk_e(n) {{', 'Cell.Full => {{', f'{kind}5 = {{A}}', '}}', 'Cell.Pair, Cell.Empty => {{', f'{kind}5 = {{B}}', '}}', '}}', f'GIVE {kind}5'],
+            'given by `if` in `if`': [late, 'if flag(n) {{', f'{kind}5 = {{A}}', '}} else {{', 'if n > 1 {{', f'{kind}5 = {{B}}', '}} else {{', f'{kind}5 = {{A}}', '}}', '}}', f'GIVE {kind}5'],
+            'given by `if`, then named': [late, 'if flag(n) {{', f'{kind}5 = {{A}}', '}} else {{', f'{kind}5 = {{B}}', '}}', f'let {kind}6: {T} = {kind}5', f'GIVE {kind}6'],
+            'given by `if`, then lent on': [late, 'if flag(n) {{', f'{kind}5 = {{A}}', '}} else {{', f'{kind}5 = {{B}}', '}}', f'GIVE look({kind}5)'],
+            'from two ends': ['if flag(n) {{', 'GIVE {A}', '}} else {{', 'GIVE {B}', '}}'],
+            'in a loop': [f'for i4 in 0..<2 {{{{', late, 'if flag(n + u64(i4)) {{', f'{kind}5 = {{A}}', '}} else {{', f'{kind}5 = {{B}}', '}}', f'if i4 == 1 {{{{', f'GIVE {kind}5', '}}', '}}', 'GIVE {A}'],
+        }
+        some = {kind: forms}
+        if whole := next((o for o, i in state_gen.OF.items() if i == kind and o in places and not whole_parameter), None):
+            forms['the default of a `??`'] = [f'let {kind}5: {T} = {places[whole]} ?? {{B}}', f'GIVE {kind}5']
+            forms['the default of a `??`, given'] = [f'GIVE {places[whole]} ?? {{B}}']
+            W = state_gen.TYPES[whole]
+            some[whole] = {'stored in an optional': [f'let {whole}5: {W}', 'if flag(n) {{', f'{whole}5 = {{A}}', '}} else {{', f'{whole}5 = {{B}}', '}}', f'GIVE {whole}5'],
+                           'given as an optional': [late, 'if flag(n) {{', f'{kind}5 = {{A}}', '}} else {{', f'{kind}5 = {{B}}', '}}', f'GIVE {kind}5'],
+                           'null or stored': [f'let {whole}5: {W}', 'if flag(n) {{', f'{whole}5 = null', '}} else {{', f'{whole}5 = {{B}}', '}}', f'GIVE {whole}5']}
+        for result, ways in some.items():
+            for way, lines in ways.items():
+                if whole_parameter and way not in ('given by `if`', 'from two ends'):
+                    continue
+                for (a, (before_a, one, valid_a)), (b, (before_b, two, valid_b)) in itertools.product(values.items(), values.items()):
+                    text = '\n'.join(lines).format(A=one, B=two)
+                    used = [v for v, sign in ((valid_a, '{A}'), (valid_b, '{B}')) if any(sign in l for l in lines)]
+                    if len(used) == 1 and a != b:
+                        continue
+                    before = list(dict.fromkeys(before_a + before_b))
+                    if False not in used and not re.search(rf'\b{first}\b', text + ''.join(before)):  # an unused parameter stops a release build
+                        continue
+                    for how, give, end in (('returned', 'return', ''), ('returned, may fail', 'return', '!'), ('yielded', 'yield', '')):
+                        if how == 'yielded' and ('in a loop' in way or 'slot(' in text):  # an iterator takes no `mut` parameter
+                            continue
+                        body = [*(['if n == 4 {', 'return Fail.Bad', '}'] if end else []), *before, *([] if re.search(r'\bn\b', text + ''.join(before)) or end else ['if n > 99 {', 'panic("n")', '}']), text.replace('GIVE', give)]
+                        yield f'{T}, {a} or {b}, {way}, {how}' + ', of the parameter itself' * whole_parameter, False if False in used else 'either', state_gen.Func(
+                            [(first, 'mut' if 'slot(' in text else 'read'), *([(first[:-1] + '2', 'read')] if first[:-1] + '2' in text else [])], f'{result} in {first}{end}', parsed('\n'.join(body)), 'iterator' if give == 'yield' else 'fn')
+
+
+def read_shapes():
+    """Where a call that gives a place to write is read, and an assignment through a call that changes what its right side reads: the right
+    side runs first. The copy (`state_fuzz.copied`) has no such call, or has the right side on a line before."""
+    N, reader = state_gen.Node, state_gen.Gen.reader
+    at = lambda kind: sorted((p for p, k in state_gen.PARTS.items() if k == kind), key=len)[:3]
+    for kind in ('n', *'uqzysred', 'ti', 'sg', 'sb', 'si', 'bo', 'ta', 'ro', 'ot'):
+        T, plain_data = state_gen.TYPES[kind], kind in ('n', 'u', *state_gen.PLAIN)
+        read = lambda text: f't += {text}' if kind == 'n' else f't += {reader(None, kind, text)}'
+        for place in at(kind):
+            given = f'slot(mut g1{place})'
+            ways = {'a name': [f'let {kind}5: {T} = {given}', read(f'{kind}5')], 'an argument': [read(given)], 'an argument lent on': [read(f'look({given})')],
+                    'a name given later': [f'let {kind}5: {T}', 'if flag(n) {', f'{kind}5 = {given}', '} else {', f'{kind}5 = g1{place}', '}', read(f'{kind}5')]}
+            if plain_data:
+                ways |= {'an item': [f'let {kind}5: [1]{T} = [{given}]', read(f'{kind}5[0]')], 'a `var`': [f'var {kind}5: {T} = {"1" if kind == "n" else f"mk_{kind}(n + 1)"}', f'{kind}5 = {given}', read(f'{kind}5')]}
+            for way, lines in ways.items():
+                yield f'{T}, `{given}` is {way}', 'either', plain([('g1', 'mut')], False, parsed('\n'.join(['var t: u64 = 0', *lines, 'return t'])))
+            for of in at(kind) if plain_data else ():
+                for value in (f'g1{of}', f'look(g1{of})', f'slot(mut g1{of})'):
+                    for sign in ('=', '+=') if kind == 'n' else ('=',):
+                        yield f'{T}, {place} {sign} {value}, through a call', 'either', plain([('g1', 'mut')], False, [N(f'g1->cleared(){place} {sign} {value}'), N('return n')])
+
+
+def judge_run(args, name, shapes):
+    """Whether what the checker accepts is right shows only when it runs: what each view shows, against a copy of it, and with the sanitizer."""
+    accepted = []
+    bad = judge(args, name, thinned(shapes, args), accepted)
+    trees = [f.packed() for _, f in accepted]
+
+    def ran(at):
+        some = [f for _, f in accepted[at:at + 100]]
+        with tempfile.TemporaryDirectory(prefix='state-', dir=os.environ.get('TMPDIR', '/var/tmp')) as scratch:
+            got = [(flags, sf.given(args.kova, Path(scratch) / 'p', some, flags), sf.given(args.kova, Path(scratch) / 'p', [sf.copied(f) for f in some], flags)) for flags in ([], ['--release'])]
+        return got, sf.execute((args.kova, 0, trees[at:at + 100]))[1:]
+    total, wrong = collections.Counter(), collections.defaultdict(list)
+    with cf.ThreadPoolExecutor(args.jobs) as pool:
+        for at, (got, (count, finds)) in zip(range(0, len(accepted), 100), pool.map(ran, range(0, len(accepted), 100))):
+            for flags, views, copies in got:
+                for (what, f), view, copy in zip(accepted[at:at + 100], views, copies):
+                    kind = sf.against_copy(view, copy)
+                    total[' '.join([kind, *flags])] += 1
+                    if kind != 'right':
+                        wrong[' '.join([kind, *flags])].append((f'{what}: {view}, a copy: {copy}', sf.text_of(f, 'walk0', test=False)))
+            total['sanitized'] += count['ran']
+            for x in finds:
+                kind = x['kind'].upper() if x['kind'] in sf.FAULTS else x['kind']
+                total[kind] += 1
+                wrong[kind].append((x['text'][:600], x['program']))
+    (Path(args.out) / f'{name}-ran.txt').write_text('\n\n'.join(f'{kind}: {what}\n{text}' for kind, some in wrong.items() for what, text in some) + '\n')
+    print(f'{name}: ran {len(accepted)} accepted programs, {dict(total)}')
+    for kind, some in wrong.items():
+        for what, text in sorted(some, key=lambda x: len(x[1]))[:3 if kind[:2].isupper() else 1]:
+            print(f'##### {kind}, {len(some)}, such as: {what}\n{text}', flush=True)
+    if blind := any(2 * total[f'right{flags}'] < max(1, len(accepted)) for flags in ('', ' --release')):
+        print(f'##### {name}: COMPARED TOO FEW values, so it proves nothing', flush=True)
+    return bad or blind or any(kind[:2].isupper() for kind in total)
+
+
+def judge(args, name, shapes, accepted=None, nonsense=NONSENSE):
     """`shapes`: (what, True: must be accepted, False: must be refused, None: ask the reference, 'either': valid, but it may be
     refused if the reference refuses it too; function)."""
     if not shapes:
@@ -1371,7 +1530,7 @@ def judge(args, name, shapes):
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
     kova = args.kova, args.against or args.kova
-    total, bad, quits = collections.Counter(), [], []
+    total, bad, quits, said = collections.Counter(), [], [], collections.Counter()
     scratch = Path(tempfile.mkdtemp(prefix='state-', dir=os.environ.get('TMPDIR', '/var/tmp')))
     try:
         def checked(at):
@@ -1382,9 +1541,16 @@ def judge(args, name, shapes):
         for some, got in batches:
             for i, (what, valid, f) in enumerate(some):
                 verdict, codes = got.verdict.get(i), ','.join(c for c, _ in got.codes.get(i, ()))
+                said.update({c for c, _ in got.codes.get(i, ())} if verdict == 'refuse' else ())
+                if verdict == 'refuse' and set(codes.split(',')) <= nonsense:
+                    total['NONSENSE'] += 1
+                    bad.append(('NONSENSE', what, codes, sf.text_of(f, 'walk0', test=False).strip()))
+                    continue
                 if valid == 'either':
                     valid = None if codes or not args.against else True
                     if verdict in ('accept', 'refuse') and valid is None:
+                        if verdict == 'accept' and accepted is not None:
+                            accepted.append((what, f))
                         total['right' if verdict == 'accept' else 'refused, as by the reference' if args.against and 'cannot-check' not in codes else 'refused, not known'] += 1
                         continue
                 if args.against and verdict not in ('crash', 'hang', 'reference crash') and 'cannot-check' not in codes:  # there it gave no result
@@ -1393,15 +1559,19 @@ def judge(args, name, shapes):
                         bad.append((f'the reference disagrees, KOVA says {verdict}', what, codes, sf.text_of(f, 'walk0', test=False).strip()))
                     if valid is None:
                         valid = not codes
+                constructed = some[i][1] is False
                 if verdict == 'decline':
                     kind = 'given up, valid' if valid else 'given up, to be refused' if valid is False else 'given up, not known'
                 elif verdict == 'accept':
-                    kind = 'right' if valid is not False else 'UNSAFE, ACCEPTED'
+                    unknown = valid is None and args.against
+                    kind = 'UNSAFE, ACCEPTED' if constructed else 'ACCEPTED, THE REFERENCE REFUSES' if valid is False else 'NEWLY ACCEPTED, NOT KNOWN' if unknown else 'accepted, not known' if valid is None else 'right'
                 elif verdict == 'refuse':
                     kind = 'right' if valid is False else 'refused, not known' if valid is None else 'VALID, REFUSED'
                 else:
                     kind = str(verdict).upper()
                 total[kind] += 1
+                if verdict == 'accept' and accepted is not None:
+                    accepted.append((what, f))
                 if kind != 'right':
                     text = sf.text_of(f, 'walk0', test=False).strip()
                     bad.append((kind, what, codes, text))
@@ -1413,40 +1583,40 @@ def judge(args, name, shapes):
     (out / f'{name}.txt').write_text('\n\n'.join(f'{kind}: {what} (codes: {codes or "none"})\n{text}' for kind, what, codes, text in bad) + '\n')
     given_up = sum(n for kind, n in total.items() if kind.startswith('given up'))
     # Behind the place where the checker gives up nothing is judged: only the others prove anything.
-    print(f'{name}: {len(shapes)} programs, {len(shapes) - given_up} fully decided ({100 * (1 - given_up / len(shapes)):.1f} %), {dict(total)}, generator {sf.STAMP}')
+    print(f'{name}: {len(shapes)} programs, {len(shapes) - given_up} fully decided ({100 * (1 - given_up / len(shapes)):.1f} %), {dict(total)}, refused with {dict(said)}, generator {sf.STAMP}')
     if quits:
         print(f'--- valid, not checked: {len(quits)}, the smallest:\n{min(quits, key=len)}', flush=True)
     for kind in dict.fromkeys(b[0] for b in bad):
         some = [b for b in bad if b[0] == kind]
         for b in some[:3 if kind.isupper() else 1]:
             print(f'##### {kind}, {len(some)}, such as: {b[1]} (codes: {b[2] or "none"})\n{b[3]}', flush=True)
-    return any(b[0].isupper() for b in bad)
+    if blind := 10 * given_up > 9 * len(shapes):
+        print(f'##### {name}: DECIDED TOO FEW, so it proves nothing', flush=True)
+    return blind or any(b[0].isupper() for b in bad)
+
+
+def thinned(shapes, args):
+    """One in `--every` of them, by lot: a fixed step meets the same form each time where the forms take turns. Each `--seed` draws others."""
+    return [x for i, x in enumerate(shapes) if args.every == 1 or i == 0 or zlib.crc32(b'%d %d' % (args.seed, i)) % args.every == 0]
 
 
 def every(name, shapes):
-    return lambda args: judge(args, name, list(shapes())[::args.every])
+    return lambda args: judge(args, name, thinned(shapes(), args))
 
 
 def judge_receivers(args):
     shapes = list(receiver_shapes())
-    if args.what == 'all':
-        shapes = [x for x in shapes if 'in a name of its own' not in x[0] and '; a list' not in x[0] and all(p != 'ch7' for p, _ in x[2].params)]
+    if args.all:
+        shapes = [x for x in shapes if 'in a name of its own' not in x[0] and '; a list' not in x[0] and '; an optional' not in x[0] and all(p != 'ch7' for p, _ in x[2].params)]
         print('receivers: LEFT OUT, not tested: a receiver moved to a name of its own, one of a channel that is a parameter, and one in a '
-              'record while a list holds the sender; they hang, and the checker accepts them (open). Run them by name: '
+              'record while a list or an optional holds the sender; they hang, and the checker accepts them (open). Run them by name: '
               'known_answers.py receivers')
-    return with_kit(args, {'ears.kova': EARS}, lambda: judge(args, 'receivers', shapes[::args.every]))
+    return with_kit(args, {'ears.kova': EARS}, lambda: judge(args, 'receivers', thinned(shapes, args)))
 
 
 def judge_neighbours(args):
     import neighbours  # which uses the shapes above
     return neighbours.neighbours(argparse.Namespace(**{**vars(args), 'count': min(args.count, 1500)}))
-
-
-def judge_ordinary(args):
-    import ordinary
-    if not args.against:
-        sys.exit('ordinary: --against is needed, a compiler that says what is valid')
-    return ordinary.ordinary(args)
 
 
 # Each part says whether it found something wrong. `all` runs every one but those in APART.
@@ -1461,9 +1631,12 @@ PARTS = {
     'nested': every('nested', nested_shapes),
     'clones': every('clones', lambda: nested_shapes(clones=True)),
     'edges': every('edges', edge_shapes),
+    'worlds': every('worlds', world_shapes),
+    'lent': lambda args: judge_run(args, 'lent', lent_shapes()),
+    'reads': lambda args: judge_run(args, 'reads', read_shapes()),
     'paths': every('paths', path_shapes),
     'rare-pairs': lambda args: with_kit(args, {'pairs.kova': PAIRS}, lambda: every('rare-pairs', rare_shapes)(args)),
-    'locks': lambda args: judge_by_twin(args, 'locks', list(lock_shapes(args.count // 2, args.seed))[::args.every], True),
+    'locks': lambda args: judge_by_twin(args, 'locks', thinned(lock_shapes(args.count // 2, args.seed), args), True, frozenset()),
     'texts': every('texts', text_shapes),
     'literals': every('literals', literal_shapes),
     'results': lambda args: with_kit(args, {'results.kova': RESULTS}, lambda: every('results', result_shapes)(args)),
@@ -1471,34 +1644,33 @@ PARTS = {
     'same-names': judge_same_names,
     'proofs': lambda args: judge(args, 'proofs', list(proof_shapes(args.count, args.seed))),
     'neighbours': judge_neighbours,
-    'ordinary': judge_ordinary,
 }
 APART = {
     'clones': 'a receive loop over a clone or another name of the receiver hangs while its sender is held, and the checker accepts it '
               '(known, after the switch)',
-    'ordinary': 'random programs, for a number of its own',
 }
 
 
 def main():
     sf.no_core_dumps()
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument('what', choices=[*PARTS, 'all'])
+    p.add_argument('what', nargs='+', metavar='WHAT', help=f'one or more of {", ".join(PARTS)}, or `all`')
     p.add_argument('--kova', required=True)
     p.add_argument('--out', required=True)
     p.add_argument('--seed', type=int, default=0)
     p.add_argument('--count', type=int, default=20000, help='functions of `proofs`')
-    p.add_argument('--every', type=int, default=1, help='only every so many of the programs of each part but `proofs`')
-    p.add_argument('--only', metavar='WHAT', choices=list(PARTS), help='with `all`: this one alone')
+    p.add_argument('--every', type=int, default=1, help='only one in so many of the programs of each part but `proofs`, drawn by `--seed`')
     p.add_argument('--against', metavar='KOVA', help='the reference, another compiler, for programs whose verdict is not known by construction')
     p.add_argument('-j', '--jobs', type=int, default=3)
     args = p.parse_args()
-    args.what = args.only or args.what
+    args.all = args.what == ['all']
+    if not args.all and (wrong := set(args.what) - set(PARTS)):
+        p.error(f'no part {", ".join(sorted(wrong))}')
     args.kova = str(Path(args.kova).resolve(strict=True))
     args.against = args.against and sf.another(args.kova, args.against)
-    sf.check_kit(args.kova)
-    bad, stopped = False, {}
-    for name in [n for n in PARTS if n not in APART] if args.what == 'all' else [args.what]:
+    bad, stopped = with_kit(args, {}, lambda: False), {}
+    ran = [n for n in PARTS if n not in APART] if args.all else args.what
+    for name in ran:
         # A part that stops proves nothing: the others still run, and it is named at the end, as a failure.
         try:
             bad |= PARTS[name](args)
@@ -1506,11 +1678,12 @@ def main():
             traceback.print_exc()
             stopped[name] = str(error).strip() or type(error).__name__
         sys.stdout.flush()
-    if args.what == 'all':
+    if args.all:
         for name, why in APART.items():
             print(f'{name}: LEFT OUT, not tested: {why}. Run it by name: known_answers.py {name}')
     for name, why in stopped.items():
         print(f'##### {name}: DID NOT RUN TO ITS END, so it proves nothing: {why}')
+    print(f'known_answers: {", ".join(ran)}: {"FAILED" if bad or stopped else "nothing wrong"}, one in {args.every} programs, seed {args.seed}')
     sys.exit(bool(bad or stopped))
 
 

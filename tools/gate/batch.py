@@ -875,7 +875,7 @@ def plan(cfg):
     rows['ownership-fuzz'] = triggered('ownership-fuzz', f'{fuzz} chunk(s) of five minutes' + ' side by side' * (fuzz > 1) + ', from seed(s) '
                                        + ', '.join(str(i * OWNERSHIP_FUZZ_STRIDE) for i in range(fuzz)))
     start = cfg.get('value_fuzz_start', 0)
-    rows['value-fuzz'] = triggered('value-fuzz', 'the decline set, then ' + (
+    rows['value-fuzz'] = triggered('value-fuzz', 'the decline set, programs with a known answer, then ' + (
         f'{VALUE_FUZZ_CHUNKS} chunks of five minutes side by side, from seeds '
         + ', '.join(str(start + i * VALUE_FUZZ_STRIDE) for i in range(VALUE_FUZZ_CHUNKS)) if full
         else f'seeds {VALUE_FUZZ_SEEDS}'))
@@ -2089,7 +2089,8 @@ def ownership_fuzz(g, kova, tools, chunks):
 def value_fuzz(g, kova, tools, chunks, start=0):
     """The decline set, then self-checking programs: seeds VALUE_FUZZ_SEEDS, or with `chunks`, that many
     five-minute chunks side by side, chunk i from seed `start` + i × VALUE_FUZZ_STRIDE. A finding or a slip
-    fails the lane; a decline a program of the set records does not."""
+    fails the lane; a decline a program of the set records does not. Between them, programs whose right answer is
+    known: all of the small sets, and all of `lent` or, without `chunks`, a twelfth."""
     lane = 'value-fuzz'
     g.start(lane)
     script = tools / 'value_fuzz.py'
@@ -2100,6 +2101,13 @@ def value_fuzz(g, kova, tools, chunks, start=0):
         g.alarm(lane, step.label, failures)
         g.finish(lane, failures)
         return False
+    for label, args in (('known answers', ['worlds', 'reads']),
+                        ('lent views', ['lent'] if chunks else ['lent', '--every', '12'])):
+        step = g.run(lane, label, [sys.executable, '-B', tools / 'known_answers.py', *args, '--kova', kova, '--out',
+                                   g.artifacts / lane / 'known-answers', '-j', '2'], kind='cases', suite_cap=True)
+        if errors := step.errors() + [v for v in [verdicts.require(step.summary, verdicts.KNOWN_ANSWERS)] if v]:
+            g.alarm(lane, label, errors)
+            failures += [f'{label}: {error}' for error in errors]
     next_seed = r'value-fuzz: the next run starts at --start (\d+)'
 
     def chunk(i):
@@ -2118,7 +2126,7 @@ def value_fuzz(g, kova, tools, chunks, start=0):
             g.alarm(lane, label, failures)
         return [f'{label}: {failure}' for failure in failures] if chunks else failures
 
-    failures = sum(side_by_side(chunk, range(max(chunks, 1))), [])
+    failures += sum(side_by_side(chunk, range(max(chunks, 1))), [])
     g.finish(lane, failures)
     return not failures
 

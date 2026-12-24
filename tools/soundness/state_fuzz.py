@@ -2,7 +2,6 @@
 """Compare two checkers, or a checker with its own promise, on random functions full of states that meet.
 
     state_fuzz.py run --kova KOVA --against KOVA --out DIR [--count N] [--seed N] [--only for-let,match] [--known FILE] [-j 3]
-    state_fuzz.py reduce --kova KOVA --against KOVA --out DIR [--only REGEX] [--each 2]
     state_fuzz.py sanitize --kova KOVA --out DIR [--threads]    run the functions `run --keep N` saved, with the address sanitizer
     state_fuzz.py values --kova KOVA --out DIR [--only view-write]    run functions and copies without views, and compare what they give
     state_fuzz.py names --kova KOVA --out DIR    check functions against copies without `let` names
@@ -15,9 +14,9 @@ each accepted function is changed by one step (`--change` rounds). Every round i
 signature are reduced; `OUT/new.txt` has those no row of `--known` explains, and the exit status is 1 if there are any.
 
 A batch replays from its number with the same generator and compiler: `OUT/finds.jsonl` names both, and holds each
-function found, whole. Kinds: `unsafe` (KOVA accepts, the reference refuses or warns), `verdict` (the reverse),
-`crash`, `hang`, `diagnostic` (another first error). A function that one of them can't check (`cannot-check`) wasn't compared;
-`summary` counts those apart.
+function found, whole. Kinds: `unsafe` (KOVA accepts, the reference refuses or warns), `newly accepted` (KOVA accepts, the
+reference can't check it: `cannot-check`), `verdict` (the reference accepts, KOVA refuses), `crash`, `hang`, `diagnostic`
+(another first error). A function that KOVA can't check wasn't compared; `summary` counts those apart.
 """
 
 import argparse
@@ -46,6 +45,7 @@ KIT = {name: (HERE / 'state_kit' / file).read_text() for name, file in (('kit.ko
 STAMP = hashlib.sha256((HERE / 'state_gen.py').read_bytes() + Path(__file__).read_bytes() + ''.join(KIT.values()).encode()).hexdigest()[:12]
 PER_FILE = 10  # some errors come from reading the whole file
 TIMEOUT = 120
+UNREACHED = 'so this error is a warning until'  # an error in a function that no test reaches
 ERROR = re.compile(r'^src/m(\d+)\.test\.kova:(\d+):\d+: (error|warning)\[([a-z-]+)\](?:.*?`(\w+)`)?')
 PANIC = re.compile(r'^\s+in (?:\w+::)?([\w.]+)', re.M)
 
@@ -75,6 +75,9 @@ def signature(kind, detail, reports, codes):
     old = '' if kind in ('unsafe', 'verdict') and not codes else first.get('reference', ','.join(sorted({c for c, _ in codes or ()})[:1]))
     if kind == 'unsafe' and 'ordered warnings' in detail:
         return f'{kind} {detail}'
+    if kind == 'newly accepted':  # every one of them has the same code: the statement it stood at tells them apart, by its first word and call
+        at = re.search(r'(?m)^\S+: error\[cannot-check\].*\n(.*)', reports)
+        return f'{kind} | ' + re.sub(r'\d+', '#', ' '.join(re.findall(r'^ *\w+|\w+(?=\()', at[1] if at else '')[:2]).strip())
     if kind == 'verdict':
         detail = 'the reference accepts'
     detail = re.sub(r'\d+:\d+ ', '', detail)
@@ -101,7 +104,7 @@ def write(package, funcs, tests=None):
             lines += [(l, i, 'test') for l in (tests or state_gen.Func.test)(funcs[i], name)]
             lines.append(('', None, None))
         body = '\n'.join(l for l, _, _ in lines)
-        heads = ['import std'] * ('std::' in body) + ['import std::mem'] * ('mem::' in body) + ['import std::testing'] * ('testing::' in body) + ['import state::guard'] * ('guard::' in body)
+        heads = ['import std'] * ('std::' in body) + ['import std::mem'] * ('mem::' in body) + ['import std::ptr'] * ('ptr::' in body) + ['import std::testing'] * ('testing::' in body) + ['import state::guard'] * ('guard::' in body)
         lines = [(l, None, None) for l in heads + ['']] + lines
         (package / f'src/m{m // PER_FILE}.test.kova').write_text('\n'.join(l for l, _, _ in lines))
         files.append(lines)
@@ -116,7 +119,8 @@ def owners(path, lines):
         while not left and at + 1 < len(lines) and rest:
             at += 1
             left = squeezed(lines[at][0])
-        out.append(lines[at][1:] if rest else (None, None))
+        # A `}` alone is where a missing `return` is reported: it goes with the line above.
+        out.append(lines[at][1:] if rest else out[-1] if line.strip() and out[-1] else (None, None))
         while rest:
             n = min(len(rest), len(left))
             if rest[:n] != left[:n]:
@@ -134,6 +138,7 @@ class Result:
     def __init__(self):
         self.codes = collections.defaultdict(list)   # function -> [(code, node)] the reference's errors
         self.warned = collections.defaultdict(list)  # function -> [(code, node, name)]
+        self.texts = collections.defaultdict(list)   # function -> what was printed of it
         self.verdict = {}                            # function -> accept, refuse, decline (can't check it)
         self.finds = []                              # (function, kind, detail, reports)
         self.slips = 0
@@ -153,8 +158,8 @@ def check_kit(kova):
     """An error in the kit would stand in every program: stop before the first."""
     with tempfile.TemporaryDirectory(prefix='state-', dir=os.environ.get('TMPDIR', '/var/tmp')) as scratch:
         status, out, err, _ = check(kova, Path(scratch) / 'p', [])
-    if status != 0 or 'error[' in out:
-        sys.exit(f'the kit itself is not accepted:\n{out}{err}')
+    if status != 0 or 'error[' in out or UNREACHED in out:
+        sys.exit(f'the kit itself is not accepted by {kova}:\n{out}{err}')
 
 
 def another(kova, reference):
@@ -196,9 +201,13 @@ def compare(kova, package, funcs, want=None):
                 if crashed(status, out, err):
                     break
                 read(got, quiet, out, files, package)
+                read(got, quiet, out, files, package, texts=True)
                 asked, quiet = quiet, [i for i in quiet if not got.codes[i]]
             if crashed(status, out, err):
                 break
+            # The last package had only functions without an error. If it failed, the error is the kit's, and hides what can't be checked.
+            if quiet and status != 0:
+                raise SystemExit(f'{program} finds an error that belongs to no function, so its other answers prove nothing:\n' + '\n\n'.join(b for b in out.split('\n\n') if 'error' in b)[:2000] + err[-1000:])
             for i in some:
                 said = [c for c in got.codes[i] if c[0] != 'cannot-check']
                 if len(said) < len(got.codes[i]):
@@ -213,14 +222,17 @@ def compare(kova, package, funcs, want=None):
             for i in some:
                 r.codes[i], r.warned[i] = old.codes[i], old.warned[i]
                 r.verdict[i] = 'refuse' if new.codes[i] else new.verdict.get(i, 'accept')
-                if 'decline' in (r.verdict[i], old.verdict.get(i)):
+                if r.verdict[i] == 'decline':
                     continue
                 was, now = ([c for c, _ in side.codes[i]] for side in (old, new))
                 reports = ''
                 for side, got in sides.items():
                     texts = [t.replace('.kova:+', '.kova:') for t in got.texts[i]]
                     reports += f'--- {"reference" if side == "old" else "new"}:\n' + ''.join(t for t in texts if not (was or now) or ': error[' in t.split('\n')[0])
-                if was and not now:
+                if old.verdict.get(i) == 'decline':
+                    if not now:
+                        r.finds.append((i, 'newly accepted', "the reference can't check it", reports))
+                elif was and not now:
                     r.finds.append((i, 'unsafe', 'reference reported', reports))
                 elif now and not was:
                     r.finds.append((i, 'verdict', 'the reference accepts', reports))
@@ -250,11 +262,12 @@ def crash_line(status, err):
 
 
 def read(r, some, out, files, package, texts=False):
+    for i in some:  # asked again: the warnings aren't there twice
+        (r.texts if texts else r.warned).pop(i, None)
     maps = []
     for m, lines in enumerate(files):
         maps.append(owners(package / f'src/m{m}.test.kova', lines))
     if texts:
-        r.texts = collections.defaultdict(list)
         for block in out.split('\n\n'):
             head = next((l for l in block.splitlines() if ERROR.match(l)), None)
             if head:
@@ -277,8 +290,9 @@ def read(r, some, out, files, package, texts=False):
                 else:
                     r.warned[some[now[0]]].append((code, now[1], found[5]))
             now = now and now[0] is not None and level == 'warning' and (some[now[0]], code, now[1])
-        elif now and 'so this error is a warning until' in line:
+        elif now and UNREACHED in line:
             r.codes[now[0]].append((now[1], now[2]))
+
 
 def shrunk(func, nodes):
     """`func` without `nodes`; a refused header takes its block along, or leaves its content."""
@@ -401,6 +415,7 @@ def batch(job):
     count = collections.Counter()
     codes, words, covered = (collections.Counter() for _ in range(3))
     finds, valid, sound, calm, seen = [], [], [], [], set()  # sound: KOVA accepts it too
+    gained = []  # KOVA alone accepts it: all of these are saved
     scratch = Path(tempfile.mkdtemp(prefix='state-', dir=os.environ.get('TMPDIR', '/var/tmp')))
     start = time.monotonic()
 
@@ -439,6 +454,8 @@ def batch(job):
                 codes[c] += 1
             if bad:
                 refused.append((f, bad))
+                if keep and got.verdict.get(i) == 'accept':
+                    gained.append(f)
             elif got.verdict.get(i) not in ('crash', 'hang', 'reference crash'):
                 count['quiet ' + str(got.verdict.get(i))] += not got.warned.get(i)
                 valid.append(f)
@@ -486,7 +503,7 @@ def batch(job):
     for i in range(len(sound) - 1, 0, -1):  # all of them, in a random order
         j = r.below(i + 1)
         sound[i], sound[j] = sound[j], sound[i]
-    kept = [f.packed() for f in sound[:keep]]
+    kept = [f.packed() for f in gained + sound[:keep]]
     smallest = [len(quits), min(quits, key=size_of).packed(), r.pick(quits).packed()] if quits else None
     return dict(batch=number, count=count, codes=codes, words=words, finds=finds, valid=kept, quits=smallest, covered=covered, seconds=time.monotonic() - start)
 
@@ -613,29 +630,7 @@ def reduce_one(job):
     return best
 
 
-def reduce(args):
-    groups = collections.defaultdict(list)
-    for line in open(Path(args.out) / 'finds.jsonl'):
-        f = json.loads(line)
-        f['sign'] = signature(f['kind'], f['detail'], f['reports'], [(c, None) for c in f['old']])
-        if f['tree'] and (not args.only or re.search(args.only, f['sign'])):
-            groups[f['sign']].append(f)
-    done = Path(args.out) / 'reduced.jsonl'
-    have = collections.Counter(json.loads(l)['sign'] for l in done.open()) if done.exists() else {}
-    jobs = []
-    for sign, some in groups.items():
-        some.sort(key=lambda f: len(f['program']))
-        jobs += [(args.kova, f) for f in some[have.get(sign, 0):args.each]]
-    with cf.ProcessPoolExecutor(args.jobs) as pool, done.open('a') as out:
-        for f in pool.map(reduce_one, jobs):
-            f['count'] = len(groups[f['sign']])
-            out.write(json.dumps(f) + '\n')
-            out.flush()
-            print(f'##### {f["sign"]}  ({f["count"]} found)\n{f["program"].split(chr(10) + "test ")[0]}', flush=True)
-    return 0
-
-
-GATE = ('unsafe', 'verdict', 'crash', 'hang')
+GATE = ('unsafe', 'newly accepted', 'verdict', 'crash', 'hang')
 WAVES = (2, 3, 4)  # programs of one signature reduced before it counts as known
 
 
@@ -765,11 +760,14 @@ def run(args):
     # Only these prove anything: behind the place where it gives up, a wrong accept can't show.
     print(f'fully decided: {share("valid")} of the valid bodies, {share("refused")} of those to be refused', flush=True)
     constructs.report(covered, out)
+    decided = c['bodies valid decided'] + c['bodies refused decided']
+    if blind := 2 * decided < c['programs'] or 4 * c['valid accept'] < c['programs']:
+        print(f'DECIDED TOO FEW: {decided} of {c["programs"]} programs, {c["valid accept"]} of them accepted by both, so this run proves nothing', flush=True)
     if args.pick:
-        return 0
+        return int(blind)
     new = judge(args, out, every, version)
     declines(args, out, quits, sum(n for k, n in c.items() if k.startswith('quiet ')))
-    return 1 if new else 0
+    return 1 if new or blind else 0
 
 
 def bounded(func):
@@ -810,7 +808,7 @@ def overlapping(funcs, kit):
     for f in out:
         for kids, _ in state_gen.blocks(f):
             for i in range(len(kids) - 1, -1, -1):
-                kids[i].text, spawns = re.subn(r'(\bspawn [^(]*?)(\w+)\(', meets, kids[i].text)
+                kids[i].text, spawns = re.subn(r'(\bspawn (?:\[[^\]]*\]|[^(\[])*?)(\w+)\(', meets, kids[i].text)
                 if spawns:
                     kids.insert(i + 1, state_gen.Node(f'meet_spawn({spawns})'))
     whole = re.compile(rf'(?ms)^((?:#c\(\w+\)\n)?(?:pub )?fn (?:\([^)\n]*\)(?:->|\.))?)({"|".join(names) or "-"})((?:<[^>\n]*>)?\([^\n]*\{{\n)(.*?^\}}\n)')
@@ -838,6 +836,9 @@ def calmed(func):
                     continue
                 n.kids[0] = state_gen.Node(f'{name} = step({name})', pinned=True)
                 kids.insert(next(i for i, k in enumerate(kids) if k is n), state_gen.Node(f'var {name}: u64 = 0', pinned=True))
+    rest = [n for n in f.body if n.text != 'var fuel: u64 = 0']
+    if not any(re.search(r'\bfuel\b', l) for n in rest for l, _ in state_gen.lines_of(n)):
+        f.body = rest
     return f
 
 
@@ -871,13 +872,13 @@ def ends(kova, package, funcs):
                                  stdout=-1, stderr=-1, timeout=60, text=True, errors='replace')
             text = ran.stdout + ran.stderr
         except subprocess.TimeoutExpired:
-            text = ''
-        if re.search(r'(?m)^\d+ tests?: ', text):
+            text = None
+        if re.search(r'(?m)^\d+ tests?: ', text or ''):
             stuck = {int(n) for block in re.split(r'(?m)^(?=FAIL  )', text)[1:] if 'a deadlock' in block for n in re.findall(r'"walk(\d+)n\d"', block.split('\n')[0])}
             out += [f for i, f in enumerate(some) if i not in stuck]
         elif len(some) > 1:
             todo += [some[len(some) // 2:], some[:len(some) // 2]]
-        elif 'error' in text:  # not built: the caller says so
+        elif text is not None:  # not built, or it crashed: the caller says so
             out += some
     return out
 
@@ -951,32 +952,84 @@ def printed(func, name):
     """A test that ends in a panic with what the function gave and what it left in its arguments."""
     out = func.test(name)
     at = next(i for i, l in enumerate(out) if l.startswith('    for n in '))
-    call = next(i for i in range(len(out) - 1, 0, -1) if name + '(' in out[i])
-    out[call] = f'        got = (got * 31 + {out[call].strip()}) % 1000003'
-    left = [f'        got = (got * 31 + {state_gen.Gen.reader(None, state_gen.letter(p), p)}) % 1000003' for p, m in func.params if m == 'mut']
-    return out[:at] + ['    var got: u64 = 0'] + out[at:call + 1] + left + ['    }', '    panic("got ${got}")', '}']
+    call = next(i for i in range(len(out) - 1, 0, -1) if name + '(' in out[i] or out[i].lstrip().startswith('sink += '))
+    if func.shown:
+        out[call] = re.sub(r'sink \+= stir\(n\) \+ (.*)', r'got = (got * 31 + stir(n) + \1) % 1000003', out[call])
+        while out[call + 1] == '        }':
+            call += 1
+    else:
+        out[call] = f'        got = (got * 31 + {out[call].strip()}) % 1000003'
+    left = [f'        got = (got * 31 + {state_gen.Gen.reader(None, {'x': 's', 'xs': 'l', 'p': 'q'}.get(state_gen.letter(p), state_gen.letter(p)), p)}) % 1000003' for p, m in func.params if m == 'mut']
+    return [l for l in out[:at] if 'sink' not in l] + ['    var got: u64 = 0'] + out[at:call + 1] + left + ['    }', '    panic("got ${got}")', '}']
 
 
 PLACE = r'[a-z]{1,2}\d+(?:\.\w+|\[\w+\])*'
 
 
+def copy_of(kind, text):
+    """Plain data has no `clone`."""
+    return f'passed({text})' if kind in ('n', 'u', *state_gen.PLAIN) else f'({text}).clone()'
+
+
 def copied(func):
-    """`func` with a copy wherever a `let` takes a view of a place, or None if it has none. An accepted program gives the
-    same: nothing may change what a view shows while it is in use."""
+    """`func` with a copy wherever a `let` takes a view of a place or the function gives one, or None if it has none. An accepted
+    program gives the same: nothing may change what a view shows while it is in use. `slot(mut x)`, which gives `x` back, becomes `x`, and
+    what is assigned through `x->cleared()`, which changes `x`, is copied on a line before."""
     f, some = func.copy(), False
+    if kind := func.lent:
+        f.result, some = kind + '!' * func.fails, True
+        for kids, _ in state_gen.blocks(f):
+            for n in kids:
+                if (m := re.fullmatch(r'(return|yield) (.+)', n.text)) and (m[2] not in state_gen.LENT[kind] or m[2].isupper()) and not m[2].startswith('Fail.'):
+                    n.text = f'{m[1]} {copy_of(kind, m[2])}'
     for kids, _ in state_gen.blocks(f):
-        for n in kids:
+        for n in list(kids):
+            n.text, straight = re.subn(rf'(?<!mut )\bslot\(mut ({PLACE})\)', r'\1', n.text)
+            some |= bool(straight)
+            if m := re.fullmatch(r'(\S+->cleared\(\)(\S+) \+?= )(.+)', n.text):
+                kind = state_gen.PARTS[m[2]]
+                kids.insert(next(i for i, k in enumerate(kids) if k is n), state_gen.Node(f'let {kind}99: {state_gen.TYPES[kind]} = {copy_of(kind, m[3])}'))
+                n.text, some = f'{m[1]}{kind}99', True
             if (m := re.fullmatch(rf'(let \w+: (\??\w[^=]*) = {PLACE})', n.text)) and not m[2].startswith(('mut ', '?mut ', '[]', 'fn(', 'Tracked', 'guard::', 'std::', 'u64', 'usize', '?u64')):
-                n.text, some = m[1] + '.clone()', True
+                kind = next((k for k, T in state_gen.TYPES.items() if T == m[2]), None)
+                n.text, some = m[1].rsplit(' = ', 1)[0] + ' = ' + copy_of(kind, m[1].rsplit(' = ', 1)[1]), True
     return f if some else None
 
 
-GIVEN_UP = 'given up'  # by the checker, only in `build`
+GIVEN_UP, NO_RESULT = 'given up', 'no result'  # by the checker, only in `build`; not built for another reason, or it crashed
+
+
+def against_copy(view, copy):
+    """What two answers of `given` say, of a program and of its copy: a fault begins with capitals."""
+    if view == GIVEN_UP:
+        return 'given up in `build`'
+    if view.startswith(NO_RESULT) or re.search(r'\bsignal\b', view):
+        return 'NO RESULT'
+    if copy is None:
+        return 'nothing to copy'
+    if copy.startswith((GIVEN_UP, NO_RESULT)):
+        return 'the copy is refused'
+    return 'right' if view == copy else 'WRONG VALUE'
+
+
+def kept(func):
+    """`func` with a use of `n` and a change of each `mut` parameter that never run: a release build stops at a parameter without one,
+    and a copy may have lost it."""
+    f = func.copy()
+    chosen = f.kind not in ('generic', *state_gen.NUMBERS)
+    change = [state_gen.Gen.writer(None, state_gen.letter(p), p) for p, m in f.params if m == 'mut' and chosen]
+    f.body.insert(0, state_gen.Node(f'if n > 999{" && " * bool(change)}{" + ".join(change)}{" > 0" * bool(change)} {{', [state_gen.Node('panic("n")')]))
+    return f
+
+
+# In what a failed test prints: where it stopped. The names and lines of a function and of its copy differ, and so does the seed of a run.
+WHERE = r'(?m)^ *in .*\n|(?: at)? src/.*|^ *seed: .*\n'
 
 
 def given(kova, package, funcs, flags):
-    """What the test of each function prints; `None` where the program isn't built, `GIVEN_UP` where the checker
-    can't check it. A simulated world takes the order of its tasks from the test's name, so that stays the same in every package."""
+    """What the test of each function prints; `NO_RESULT` and why where it doesn't run to its end, `GIVEN_UP` where the checker can't check it,
+    `None` for no function. A simulated world takes the order of its tasks from the test's name, so that stays the same in every package."""
+    funcs = [f and kept(f) for f in funcs]
     number = {id(f): i for i, f in enumerate(funcs)}
     named = lambda f, name: [l.replace(f'test "{name}"', f'test "run{number[id(f)]}"') for l in printed(f, name)]
     out, todo = [None] * len(funcs), [[i for i, f in enumerate(funcs) if f is not None]]
@@ -992,12 +1045,14 @@ def given(kova, package, funcs, flags):
             ran = subprocess.run([kova, 'test', *flags, '--no-cache', '.'], cwd=package, stdout=-1, stderr=-1, timeout=240, text=True, errors='replace', env=env)
             text = ran.stdout + ran.stderr
         except subprocess.TimeoutExpired:
-            text = ''
+            text = 'error: timeout'
         if re.search(r'(?m)^\d+ tests?: ', text):
             for b in re.finditer(r'(?m)^FAIL  .*"run(\d+)"\n((?:      .*\n?)*)', text):
-                out[int(b[1])] = re.sub(r' at src/.*|(?m:^ *seed: .*\n)', '', b[2])  # neither the line nor the seed of the run
+                out[int(b[1])] = re.sub(WHERE, '', b[2])
             continue
         limits = {int(n) for n in re.findall(r'error\[not-supported\]: (?:test )?[`"]walk(\d+)', text)}
+        for n in limits:
+            out[some[n]] = f'{NO_RESULT}: not-supported'
         for m in re.finditer(r'(?m)^(src/m\d+\.test\.kova):(\d+):\d+: error\[cannot-check\]', text):
             above = re.findall(r'\bwalk(\d+)', '\n'.join((package / m[1]).read_text().split('\n')[:int(m[2])]))
             limits.add(int(above[-1]))
@@ -1006,6 +1061,9 @@ def given(kova, package, funcs, flags):
             todo.append([i for n, i in enumerate(some) if n not in limits])
         elif len(some) > 1:
             todo += [some[len(some) // 2:], some[:len(some) // 2]]
+        else:
+            said = [l for l in text.splitlines() if 'error' in l or 'panic: ' in l] or text.strip().splitlines()[-1:] or ['it printed nothing']
+            out[some[0]] = f'{NO_RESULT}: {said[0]}'
     return out
 
 
@@ -1016,7 +1074,7 @@ def value_batch(job):
     count, out, seen, covered = collections.Counter(), [], {}, collections.Counter()
     while len(seen) < size:
         f = bounded(state_gen.tidy(state_gen.Gen(r, only=only).function()))
-        if f.kind == 'fn' and f.result == 'n' and not any(state_gen.letter(p) in ('gd', 'ch') for p, m in f.params if m == 'mut'):
+        if (f.shown or f.kind == 'fn' and f.result == 'n') and not any(state_gen.letter(p) in ('gd', 'ch') for p, m in f.params if m == 'mut'):
             seen.setdefault(key_of(f), f)
     funcs = list(seen.values())
     scratch = Path(tempfile.mkdtemp(prefix='state-', dir=os.environ.get('TMPDIR', '/var/tmp')))
@@ -1033,22 +1091,17 @@ def value_batch(job):
                     keep.append(f)
             done, funcs = funcs, keep
         fine = [f for i, f in enumerate(done) if got.verdict.get(i) == 'accept' and not got.codes.get(i) and not got.warned.get(i)]
-        funcs = fine
+        funcs = fine = calm_where_accepted(kova, scratch / 'p', fine)[0]
         count['functions'], count['accepted'] = size, len(fine)
         got = given(kova, scratch / 'p', funcs, flags)
         copy = given(kova, scratch / 'p', [copied(f) for f in funcs], flags)
         for f, b, c in zip(fine, got, copy):
-            if b == GIVEN_UP:
-                count['given up in `build`'] += 1
-                continue
-            c = None if c == GIVEN_UP else c
-            count['printed a value' if 'got ' in (b or '') else 'left by a panic' if b else 'not built'] += 1
-            count['with a copy to compare'] += bool(b and c)
-            if b:
+            kind = against_copy(b, c)
+            count[kind] += 1
+            if kind[:2].islower():
+                count['printed a value' if 'got ' in b else 'left by a panic'] += kind != 'given up in `build`'
                 constructs.cover(covered, 'valid', text_of(f, 'walk', test=False))
-            if b and c and b != c:
-                kind = 'DIFFERS FROM THE COPY'
-                count[kind] += 1
+            else:
                 out.append(dict(kind=kind, got=b, copy=c, tree=f.packed(), program='\n'.join([l for l, _ in f.lines('walk0')] + [''] + printed(f, 'walk0'))))
     finally:
         shutil.rmtree(scratch)
@@ -1234,13 +1287,14 @@ def values(args):
             covered.update(some)
             for f in finds:
                 kept.write(json.dumps(f) + '\n')
-                if f['kind'][0].isupper():
-                    print(f'##### {f["kind"]}, batch {number}\ngot: {f["got"]}\nwith copies: {f["copy"]}\n{f["program"]}', flush=True)
+                print(f'##### {f["kind"]}, batch {number}\ngot: {f["got"]}\nwith copies: {f["copy"]}\n{f["program"]}', flush=True)
             kept.flush()
             print(f'batch {number}: {dict(total)}', flush=True)
     print(f'seeds {args.seed}..{args.seed + i - 1}, generator {STAMP}')
     constructs.report(covered, out, sides=('valid',))
-    return 1 if any(k[0].isupper() for k in total) or not total['printed a value'] else 0
+    if blind := 8 * total['right'] < total['functions'] or 2 * total['right'] < total['accepted']:
+        print('##### COMPARED TOO FEW values, so this run proves nothing', flush=True)
+    return 1 if blind or any(k[:2].isupper() for k in total) else 0
 
 
 FAULTS = ('sanitizer', 'failed', 'build', 'stuck')
@@ -1343,7 +1397,7 @@ def sanitize(args):
             out.flush()
             print(f'pack {number}: {dict(+total)}', flush=True)
     constructs.report(covered, Path(args.out), sides=('valid',))
-    return 1 if any(total[f'{k}, new only'] for k in FAULTS) or not total['ran'] else 0
+    return 1 if any(total[k] for k in FAULTS) or not total['ran'] else 0
 
 
 def main():
@@ -1361,24 +1415,16 @@ def main():
     q.add_argument('--size', type=int, default=300)
     q.add_argument('--repair', type=int, default=4)
     q.add_argument('--change', type=int, default=6)
-    q.add_argument('--keep', type=int, default=0, help='valid functions of each batch to save in valid.jsonl')
+    q.add_argument('--keep', type=int, default=0, help='valid functions of each batch to save in valid.jsonl, beside all that only KOVA accepts')
     q.add_argument('--pick', action='store_true', help='only save them, for `sanitize`: reduce no find')
     q.add_argument('-j', '--jobs', type=int, default=3)
     q.set_defaults(act=run)
-    q = sub.add_parser('reduce')
-    q.add_argument('--kova', required=True)
-    q.add_argument('--against', metavar='KOVA', required=True, help='the reference, another compiler')
-    q.add_argument('--out', required=True)
-    q.add_argument('--only', default='', help='signatures to reduce')
-    q.add_argument('--each', type=int, default=2, help='programs to reduce for each kind of find')
-    q.add_argument('-j', '--jobs', type=int, default=3)
-    q.set_defaults(act=reduce)
     q = sub.add_parser('sanitize')
     q.add_argument('--kova', required=True)
     q.add_argument('--out', required=True)
     q.add_argument('--size', type=int, default=100)
     q.add_argument('--most', type=int, default=0)
-    q.add_argument('--against', metavar='KOVA', help='another compiler: say of each fault whether it has it too, and fail only for the others')
+    q.add_argument('--against', metavar='KOVA', help='another compiler: say of each fault whether it has it too')
     q.add_argument('--threads', action='store_true', help='only functions where two tasks have parts of one value, on real threads, with --sanitize=thread')
     q.add_argument('-j', '--jobs', type=int, default=3)
     q.set_defaults(act=sanitize)
@@ -1397,7 +1443,7 @@ def main():
     q.add_argument('--seed', type=int, default=0)
     q.add_argument('--count', type=int, default=2000, help='functions')
     q.add_argument('--minutes', type=float, default=0, help='start no batch after so many minutes, instead of --count')
-    q.add_argument('--only', default='view-write,view-beside', help='constructs to write more of in every other batch')
+    q.add_argument('--only', default='view-write,view-beside,lent', help='constructs to write more of in every other batch')
     q.add_argument('--size', type=int, default=100)
     q.add_argument('--flags', default='--release', help='for `kova test`')
     q.add_argument('-j', '--jobs', type=int, default=3)
@@ -1407,7 +1453,8 @@ def main():
     check_kit(args.kova)
     if getattr(args, 'against', None):
         args.against = another(args.kova, args.against)
-        if args.act in (run, reduce):
+        check_kit(args.against)
+        if args.act is run:
             args.kova = args.kova, args.against
     sys.exit(args.act(args))
 
