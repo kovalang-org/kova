@@ -1,0 +1,283 @@
+import std
+import std::testing
+
+struct Entry {
+    key: u32,
+}
+
+struct OrdMap {
+    entries: List<Entry>,
+    less: fn(u32, u32) bool,
+}
+
+// The function in the field is read into a local, and the anonymous function calls that.
+fn (m: OrdMap).lower_bound(key: u32) usize {
+    let less: fn(u32, u32) bool = m.less
+    return m.entries.binary_search(fn(e: Entry) bool {
+        return !less(e.key, key)
+    })
+}
+
+struct Sorted<K> {
+    keys: List<K>,
+    less: fn(K, K) bool,
+}
+
+fn (s: Sorted<K>).lower_bound(key: K) usize {
+    let less: fn(K, K) bool = s.less
+    return s.keys.binary_search(fn(k: K) bool {
+        return !less(k, key)
+    })
+}
+
+// The call changes the list the function was read from: the local holds a copy.
+fn (s: mut Sorted<K>)->reorder(less: own fn(K, K) bool) {
+    let old: fn(K, K) bool = s.less
+    s->reorder_by(less, fn(a: K, b: K) bool {
+        return old(b, a)
+    })
+}
+
+fn (s: mut Sorted<K>)->reorder_by(less: own fn(K, K) bool, order: fn(K, K) bool) {
+    s.less = less
+    s.keys->sort_by(order)
+}
+
+fn below(a: u32, b: u32) bool {
+    return a < b
+}
+
+fn above(a: u32, b: u32) bool {
+    return a > b
+}
+
+fn shorter(a: String, b: String) bool {
+    return a.len() < b.len()
+}
+
+fn double(x: u32) u32 {
+    return x * 2
+}
+
+fn triple(x: u32) u32 {
+    return x * 3
+}
+
+fn apply(f: fn(u32) u32, x: u32) u32 {
+    return f(x)
+}
+
+fn length(s: String) usize {
+    return s.len()
+}
+
+fn measure(f: fn(String) usize, s: String) usize {
+    return f(s)
+}
+
+fn through_borrowed(f: fn(u32) u32) u32 {
+    return apply(
+        fn(x: u32) u32 {
+            return f(x) + 1
+        },
+        5,
+    )
+}
+
+fn through_own(f: own fn(u32) u32) fn(u32) u32 {
+    let r: u32 = apply(
+        fn(x: u32) u32 {
+            return f(x) + 1
+        },
+        5,
+    )
+    testing::expect(r == 11)
+    return f
+}
+
+fn through_mut(f: mut fn(u32) u32) u32 {
+    let r: u32 = apply(
+        fn(x: u32) u32 {
+            return f(x) + 1
+        },
+        5,
+    )
+    f.* = triple
+    return r
+}
+
+fn through_type<T>(f: fn(T) usize, x: T) usize {
+    let ys = List<T>.new()
+    return f(x) + ys.len()
+}
+
+fn keep(f: own fn(u32) u32) fn(u32) u32 {
+    return f
+}
+
+iterator mapped(f: fn(u32) u32, n: u32) u32 {
+    yield f(n)
+    yield f(n + 1)
+}
+
+test "a local read from a field" {
+    let m = OrdMap{ entries: List<Entry>.from([Entry{ key: 2 }, Entry{ key: 4 }]), less: below }
+    testing::expect(m.lower_bound(1) == 0)
+    testing::expect(m.lower_bound(3) == 1)
+    testing::expect(m.lower_bound(9) == 2)
+}
+
+test "a generic type" {
+    let down = Sorted<u32>{ keys: List<u32>.from([9, 5, 1]), less: above }
+    testing::expect(down.lower_bound(5) == 1)
+    let words = Sorted<String>{ keys: List<String>.from(["a", "bbb"]), less: shorter }
+    testing::expect(words.lower_bound("cc") == 1)
+}
+
+test "a function read out of a value the call changes" {
+    var s = Sorted<u32>{ keys: List<u32>.from([5, 9, 1]), less: below }
+    s->reorder(above)
+    testing::expect(s.keys[0] == 9 && s.keys[2] == 1)
+    testing::expect(s.lower_bound(5) == 1)
+}
+
+test "parameters" {
+    testing::expect(through_borrowed(double) == 11)
+    let kept: fn(u32) u32 = through_own(double)
+    testing::expect(kept(4) == 8)
+    var f: fn(u32) u32 = double
+    testing::expect(through_mut(mut f) == 11)
+    testing::expect(f(1) == 3)
+    let f_len: fn(String) usize = length
+    testing::expect(
+        through_type(
+            fn(s: String) usize {
+                return f_len(s) + 1
+            },
+            "abc",
+        )
+        == 4,
+    )
+}
+
+test "a local changed between calls" {
+    var f: fn(u32) u32 = double
+    var total: u32 = 0
+    for i in 0..<3 {
+        total += apply(
+            fn(x: u32) u32 {
+                return f(x) + u32(i)
+            },
+            1,
+        )
+        f = triple
+    }
+    testing::expect(total == 2 + 4 + 5)
+}
+
+test "a local given its value on each path" {
+    for up in [true, false] {
+        let f: fn(u32) u32
+        if up {
+            f = double
+        } else {
+            f = triple
+        }
+        let r: u32 = apply(
+            fn(x: u32) u32 {
+                return f(x) + 1
+            },
+            1,
+        )
+        testing::expect(r == 3 || (!up && r == 4))
+    }
+}
+
+test "items, optionals and nested anonymous functions" {
+    let fs = List<fn(u32) u32>.from([double, triple])
+    var total: u32 = 0
+    for f in fs {
+        total += apply(
+            fn(x: u32) u32 {
+                return apply(
+                    fn(y: u32) u32 {
+                        return f(y) + x
+                    },
+                    10,
+                )
+            },
+            1,
+        )
+    }
+    testing::expect(total == 52)
+    let last: ?fn(u32) u32 = fs.get(1)
+    if last != null {
+        testing::expect(
+            apply(
+                fn(x: u32) u32 {
+                    return last(x) + 1
+                },
+                1,
+            )
+            == 4,
+        )
+    }
+}
+
+test "passed on and kept in the anonymous function" {
+    let f: fn(u32) u32 = double
+    let r: u32 = apply(
+        fn(x: u32) u32 {
+            let g: fn(u32) u32 = keep(f)
+            return g(x) + apply(f, x)
+        },
+        3,
+    )
+    testing::expect(r == 12)
+}
+
+test "a function that takes and borrows owned values" {
+    let f: fn(String) usize = length
+    let s: String = "four".clone()
+    testing::expect(
+        measure(
+            fn(t: String) usize {
+                return f(t) + f(s)
+            },
+            "six",
+        )
+        == 7,
+    )
+}
+
+test "an iterator's callback" {
+    let f: fn(u32) u32 = double
+    var total: u32 = 0
+    for n in mapped(
+        fn(x: u32) u32 {
+            return f(x) + 1
+        },
+        1,
+    ) {
+        total += n
+    }
+    testing::expect(total == 8)
+}
+
+fn on_task(f: own fn(u32) u32, x: u32) u32 {
+    let g: fn(u32) u32 = f
+    return apply(
+        fn(y: u32) u32 {
+            return g(y) + 1
+        },
+        x,
+    )
+}
+
+test "on a task that is given the function" (io: std::Io) {
+    let r: u32
+    taskgroup (io) {
+        r = spawn on_task(double, 5)
+    }
+    testing::expect(r == 11)
+}
