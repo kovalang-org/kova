@@ -691,8 +691,13 @@ fn (s: mut Walk)->stable_world(
     if s.path == 0 {
         return null
     }
-    if (s.path & 1) == 0 && s.locals[usize(s.path >> 1) - 1].narrowed {
-        return s.locals[usize(s.path >> 1) - 1].world
+    if (s.path & 1) == 0 {
+        let at = usize(s.path >> 1)
+        let holder: WalkLocal = s.locals[at - 1]
+        let own_value: bool = holder.owned && holder.state.loan == 0 && holder.state.sources == 0
+        if holder.type == receiver && (own_value || s.world_told(at)) {
+            return s->world_of(at)
+        }
     }
     let slot: usize = s.root(s.origin(s.path))
     let owner: WalkLocal = s.locals[slot - 1]
@@ -725,6 +730,55 @@ fn (s: mut Walk)->stable_world(
     return u32(slot) * 2
 }
 
+// The world that the capability in the local runs on. Where it can't be told
+// which, the local stands for it: each world it may run on lives as long. As
+// that isn't found by its world, none may change from here on.
+fn (s: mut Walk)->world_of(slot: usize) u32 {
+    if s.world_told(slot) {
+        return s.locals[slot - 1].world
+    }
+    s.world_untold = true
+    return u32(slot) * 2
+}
+
+// Whether `world` is a capability that stands for the one it runs on.
+fn (s: Walk).stands_for_world(b: BodyInput, world: u32) bool {
+    return world != 0 && b.holds_capability(s.locals[s.root(world) - 1].type)
+}
+
+fn (s: Walk).world_told(slot: usize) bool {
+    return s.locals[slot - 1].known_world && !s.changes_later(slot)
+}
+
+// Whether a world lives as long as the local that a write to `slot` changes.
+fn (s: mut Walk)->world_lives(slot: usize, world: u32) bool {
+    let written: usize = s.written_slot(slot)
+    return world == u32(written) * 2 || s->loan_lives(written, world)
+}
+
+// Whether a line further up moves the world, on a way out of the loop: a pass after
+// this one can take it, with what this pass narrowed still in use.
+fn (s: Walk).world_left(world: u32) bool {
+    if world == 0 {
+        return false
+    }
+    let local: WalkLocal = s.locals[s.root(world) - 1]
+    return local.frozen_world && local.taken
+}
+
+fn (s: Walk).before_loop(slot: usize) bool {
+    return s.edges.len() != 0 && slot <= s.edges[s.edges.len() - 1].limit
+}
+
+// Whether a line further down may have changed the local in the pass before.
+fn (s: Walk).changes_later(slot: usize) bool {
+    return s.locals[slot - 1].writable && s.before_loop(slot)
+}
+
+fn (s: Walk).keeps_limit(slot: usize) bool {
+    return s.locals[slot - 1].limited && !s.changes_later(slot)
+}
+
 // Whether each capability this body holds says whose world it runs on. Only a
 // local can hold one, so a value that came some other way than straight from
 // its narrowing call (moved out of a `var`, through `??`, `mem::swap` or a
@@ -750,9 +804,9 @@ fn (s: Walk).worlds_known(b: BodyInput) bool {
 // A straight-line replacement invalidates old handles without changing
 // who drops their stop. Rebinding the handle resets its state normally.
 // Calls, moves, forks and active workers still require a stable world, and so
-// does a `Cpu` narrowed from one of an unknown world: it can't be found by its.
+// does a capability narrowed from one of an unknown world: it isn't found by it.
 fn (s: mut Walk)->replace_world(b: BodyInput, slot: usize, target: u32) {
-    if s.cpu_narrowed || slot <= s.limit || s.group != null || s.loops != 0 || !s.worlds_known(b) {
+    if s.world_untold || slot <= s.limit || s.group != null || s.loops != 0 || !s.worlds_known(b) {
         return
     }
     for i in 0..<s.locals.len() {

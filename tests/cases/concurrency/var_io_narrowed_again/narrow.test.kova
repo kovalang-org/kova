@@ -1,0 +1,129 @@
+// An `Io` held by a `var`, or given its value on each path, is narrowed again as one held
+// by a `let`, and may be assigned on one path or in a loop beside a simulated world.
+import std
+import std::testing
+
+fn stopped() std::Stop {
+    let stop = std::Stop.new()
+    stop.request()
+    return stop
+}
+
+fn next(n: u32, io: std::Io) u32 {
+    if io.cancelled() {
+        return 0
+    }
+    return n + 1
+}
+
+test "a `var` narrowed again" (io: std::Io) {
+    var io_y: std::Io = io.within(5s)
+    let io_x: std::Io = io_y.within(1s)
+    let cpu = io_y.cpu()
+    io_y = io.until(stopped())
+    let io_off: std::Io = io_y.within(1s)
+    testing::expect(!io_x.cancelled() && !cpu.cancelled() && io_off.cancelled())
+}
+
+test "narrowed after one path and in a loop" (io: std::Io) {
+    var io_y: std::Io = io.within(5s)
+    if !io.cancelled() {
+        io_y = io.within(10s)
+    }
+    var sum: u32 = 0
+    for i in 0..<3 {
+        let io_x: std::Io = io_y.within(1s)
+        let a: u32
+        taskgroup (io_x) {
+            a = spawn next(u32(i), io_x)
+        }
+        sum += a
+        if i == 1 {
+            io_y = io.until(stopped())
+        }
+    }
+    testing::expect(sum == 3 && io_y.cancelled())
+}
+
+test "narrowed from itself in each pass" {
+    let sim = testing::World.new(1)
+    var io_y: std::Io = sim.io().within(1h)
+    for _ in 0..<3 {
+        io_y = io_y.within(1h)
+    }
+    testing::expect(!io_y.cancelled())
+}
+
+test "given a simulated world on one path" (io: std::Io) {
+    let sim = testing::World.new(1)
+    var io_y: std::Io = io.within(5s)
+    let io_x: std::Io
+    if !io_y.cancelled() {
+        io_y = sim.io().until(stopped())
+        io_x = io_y.within(1s)
+    } else {
+        io_x = io.within(1s)
+    }
+    let cpu = io_x.cpu()
+    testing::expect(io_y.cancelled() && cpu.cancelled())
+}
+
+test "a `var` of a pass and of a block, of a world that lives as long" (io: std::Io) {
+    let sim = testing::World.new(1)
+    var io_out: std::Io = io.within(1h)
+    for i in 0..<2 {
+        var io_pass: std::Io = sim.io().within(1h)
+        if i == 1 {
+            io_out = io_pass.until(stopped())
+        }
+        io_pass = io_out.within(1h)
+        testing::expect(io_pass.cancelled() == (i == 1))
+    }
+    testing::expect(io_out.cancelled())
+}
+
+test "a world replaced after the last use of what was narrowed from a `var`" {
+    var sim = testing::World.new(1)
+    var io_y: std::Io = sim.io().within(1h)
+    io_y = io_y.within(1h)
+    let io_x: std::Io = io_y.within(1h)
+    testing::expect(!io_x.cancelled())
+    sim = testing::World.new(2)
+    io_y = sim.io().within(1h)
+    testing::expect(!io_y.cancelled())
+}
+
+test "a receive ends by the time limit of a `var`" (io: std::Io) {
+    let ch = std::Channel<u32>.new(1)
+    var io_y: std::Io = io.within(1s)
+    if !io.cancelled() {
+        io_y = io.within(1ms)
+    }
+    var n: u32 = 0
+    let io_x: std::Io = io_y.until(std::Stop.new())
+    for let x = ch.receiver.receive(io_x) {
+        n += x
+    }
+    testing::expect(n == 0)
+}
+
+test "a receive ends by a time limit that was moved, or given on each path" (io: std::Io) {
+    let ch = std::Channel<u32>.new(1)
+    var io_y: std::Io = io.within(1s)
+    io_y = io.within(1ms)
+    let io_moved: std::Io = own io_y
+    var n: u32 = 0
+    for let x = ch.receiver.receive(io_moved) {
+        n += x
+    }
+    let io_x: std::Io
+    if io.cancelled() {
+        io_x = io.within(1s)
+    } else {
+        io_x = io.within(1ms)
+    }
+    for let x = ch.receiver.receive(io_x) {
+        n += x
+    }
+    testing::expect(n == 0)
+}

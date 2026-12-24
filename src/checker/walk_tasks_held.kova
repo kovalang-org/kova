@@ -570,7 +570,13 @@ fn (s: mut Walk)->record_decided(
         }
         let ch: ?String = s.place_text(channel)
         let text: ?String = s.place_text(h.at)
-        if h.collection || !s.pass_keeps(src, a, slot) || ch == null || text == null {
+        if (
+            h.collection
+            || !s.pass_keeps(src, a, slot)
+            || s.limit_untold(b, src, a, args)
+            || ch == null
+            || text == null
+        ) {
             return false
         }
         let some: bool = s.end_moved(h.at, true)
@@ -579,7 +585,10 @@ fn (s: mut Walk)->record_decided(
     }
     let holder: u32 = s->certain_holder(b, src, a, original)
     if holder != 0 {
-        return s->holder_refused(b, src, a, e, s.end_type(b, at), channel, holder)
+        return (
+            !s.limit_untold(b, src, a, args)
+            && s->holder_refused(b, src, a, e, s.end_type(b, at), channel, holder)
+        )
     }
     return true
 }
@@ -646,6 +655,24 @@ fn (s: Walk).unlimited(src: diag::Source, a: ast::Arena, args: []ast::ExprRef) b
     }
 }
 
+// Whether the name that a receive waits on comes from a `var` that isn't followed: it may
+// have a time limit on each path to here, though it isn't `limited`.
+fn (s: Walk).limit_untold(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    args: []ast::ExprRef,
+) bool {
+    let wait: usize = s.slot(source_of(src, a, args[0].strip_parens(a)))
+    let from: usize = s.root(s.origin(u32(wait) * 2))
+    let l: WalkLocal = s.locals[from - 1]
+    return (
+        (from > s.parameters && l.writable && !l.known_world)
+        || l.limit_untold
+        || s.stands_for_world(b, l.world)
+    )
+}
+
 // The body of the loop that opened `scopes`.
 fn (s: Walk).pass_body(a: ast::Arena, scopes: usize) ?ast::Block {
     let stmt: ast::Stmt = a.all_statements()[usize(s.drops.scopes[scopes - 1].statement)]
@@ -675,7 +702,10 @@ fn (s: mut Walk)->ends_decided(
     if holder == 0 {
         return !s.waits_for_close(src, a, e) || s->track_drain(b, e, channel, original)
     }
-    return s->holder_refused(b, src, a, e, receiver, channel, holder)
+    return (
+        !s.limit_untold(b, src, a, args)
+        && s->holder_refused(b, src, a, e, receiver, channel, holder)
+    )
 }
 
 // Refuses the receive while `holder` holds a sender of the channel.
@@ -746,22 +776,11 @@ fn (s: Walk).waited_channel(
     a: ast::Arena,
     args: []ast::ExprRef,
 ) u32 {
-    if s.dead || s.child || s.path == 0 || args.len() != 1 || s.last_field(s.path) != "receiver" {
+    if s.dead || s.child || s.path == 0 || s.last_field(s.path) != "receiver" {
         return 0
     }
-    let arg: ast::ExprKind = a.expr(args[0].strip_parens(a)).kind
-    match arg {
-        ast::ExprKind.Name => {
-            let wait: usize = s.slot(src.spelling(arg.text))
-            // A local that a time limit narrowed is `limited`, and never gets here.
-            if wait == 0 || (wait > s.parameters && s.locals[wait - 1].writable) {
-                return 0
-            }
-        }
-        _ => return 0
-    }
     let rec: u32 = s.parent(s.path)
-    if !b.channel_type(s.end_type(b, rec)) {
+    if !s.unlimited(src, a, args) || !b.channel_type(s.end_type(b, rec)) {
         return 0
     }
     return rec

@@ -1235,17 +1235,17 @@ fn (s: mut Walk)->take(b: BodyInput, t: checked::Type, explicit: bool) {
     if explicit && taken == u32(slot) * 2 {
         // Give transfers a narrowed stop and its world together. The
         // operand id survives the mark, unlike its consumed place.
-        if local.narrowed {
+        if b.worker_capability(local.type) != null {
             s.narrowed = s.value
-            s.narrowed_world = local.world
-            s.narrowed_limit = local.limited
+            s.narrowed_world = s->world_of(slot)
+            s.narrowed_limit = s.keeps_limit(slot)
         }
         if local.frozen_world && s.depth == 1 && s.pointer_cast != null {
             s->replace_world(b, slot, taken)
         }
     }
     // A move in a loop fails at its next pass, which has nothing to say here.
-    let repeated: bool = s.edges.len() != 0 && slot <= s.edges[s.edges.len() - 1].limit
+    let repeated: bool = s.before_loop(slot)
     if !repeated || !b.types.unjudged(t) {
         // A move puts nothing in the place.
         let written: bool = s.locals[slot - 1].written
@@ -1495,16 +1495,24 @@ fn (s: mut Walk)->assign(
     let local: WalkLocal = s.locals[slot - 1]
     let whole: bool = target == u32(slot) * 2
     // A capability replacement must not export a block-local world.
-    // Keep rebinding straight-line until world dependencies join as well.
+    // Given on one path or in a loop, it doesn't say which world it runs on.
     var world: u32 = 0
     var known = false
+    var limited = false
     if b.worker_capability(t) != null {
-        if s.value != null && s.value == s.narrowed && whole && slot > s.limit {
-            world = s.narrowed_world
-            known = true
-            if world != 0 && !s->loan_lives(s.written_slot(slot), world) {
+        if s.value != null && s.value == s.narrowed && whole {
+            let given: u32 = s.narrowed_world
+            if !s->world_lives(slot, given) || (s.before_loop(slot) && s.world_left(given)) {
                 s->stop(1753)
                 return
+            }
+            known = slot > s.limit
+            if known {
+                world = given
+            }
+            limited = s.narrowed_limit && (known || local.limited)
+            if !known && !s.narrowed_limit && s.stands_for_world(b, given) {
+                s.locals[slot - 1].limit_untold = true
             }
         } else {
             for i in 0..<s.locals.len() {
@@ -1516,7 +1524,7 @@ fn (s: mut Walk)->assign(
         }
     }
     // A rejected write to an outer let is not a loop-carried definition.
-    if local.once_issue != 0 && s.edges.len() != 0 && slot <= s.edges[s.edges.len() - 1].limit {
+    if local.once_issue != 0 && s.before_loop(slot) {
         return
     }
     let first: bool = local.state.once == 1 || (local.state.once != 0 && s.dead)
@@ -1590,6 +1598,7 @@ fn (s: mut Walk)->assign(
     if whole {
         s.locals[slot - 1].world = world
         s.locals[slot - 1].known_world = known
+        s.locals[slot - 1].limited = limited
         var state = WalkState{ loan: loan, sources: sources, .. }
         if local.state.once != 0 {
             state.once = statement + 2
