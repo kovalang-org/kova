@@ -200,8 +200,11 @@ CHECK_REPORTS = {
     **dict.fromkeys('''err_standalone_c_import err_doc_broken_manifest err_deps err_deps_file_protocol
         err_deps_lines err_deps_theirs err_deps_url err_manifest err_manifest_keyword_name err_manifest_name
         err_manifest_quotes err_manifest_reserved_name err_path_deps_cycle err_path_deps_fields
-        err_path_deps_from_git err_path_deps_layout'''.split(), 0),
-    'err_c_pointers': 2, 'err_const_names': 3, 'err_struct_rename_scope': 3, 'err_as_cast': 13,
+        err_path_deps_from_git err_path_deps_layout err_path_deps_major err_deps_major err_deps_major_behind
+        err_deps_major_deep err_deps_major_prerelease err_deps_major_raised err_deps_major_root
+        err_deps_major_root_behind err_deps_major_several err_deps_major_source err_deps_prerelease
+        err_version_prerelease'''.split(), 0),
+    'err_c_pointers': 2, 'err_constant_named_type': 2, 'err_const_names': 3, 'err_struct_rename_scope': 3, 'err_as_cast': 13,
     'err_comparison_fixes': 2, 'err_eq': 3, 'err_http': 2, 'err_optional_indirect_repair': 2,
     'err_expression_module_dot': 13, 'err_fix_beside_unformatted': 3, 'err_fix_beside_warning': 2,
     'err_type_module_dot': 30, 'err_field_mode': 4, 'err_parse': 3, 'err_fix_over_unread': 4,
@@ -264,6 +267,8 @@ def case_reports(work, paths, mode, directory):
         for i, action in enumerate(actions):
             argv, repeats, count = case_command(case, mode, action)
             calls = action['commands']
+            if mode == 'check' and isinstance(calls, list) and len(calls) == 2:
+                repeats = 2  # what the first check reports is compared with a check in the other order
             if not isinstance(calls, list) or len(calls) != repeats:
                 raise ValueError(f'{name}: expected {repeats} calls of {argv}')
             for j, call in enumerate(calls):
