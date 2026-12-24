@@ -53,11 +53,14 @@ A program's code is as large as its image, so worktrees share it. The first buil
 
 A build of these keeps nothing, and is a clean one each time:
 
+- one with `KOVA_CACHE=0`, or with a `KOVA_INTERNAL_` variable that isn't known to leave the code as it is (`HARMLESS` in `code_reuse.kova`);
 - one with `--release`, `--no-cache`, a sanitizer, another target than this machine's, or less than 64 KiB of source;
 - a package without a `main`, as nothing of it is linked;
 - a program that exports functions to C: what C calls needs more of the image than its code.
 
 After an edit of a C header all code is made again.
+
+The code also names the operators whose bodies are part of it (`note_inlined`). Nothing was found that needs this, as an edited operator marks its type and that marks whoever uses it; it stays because only it says so of the code itself.
 
 ### Tests
 
