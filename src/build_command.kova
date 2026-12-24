@@ -143,7 +143,7 @@ fn build_selected(
     if resolved == null {
         return 1
     }
-    var broken = false
+    var kept = KeptTrial{ .. }
     let status: u8 = try run_programs(
         command,
         resolved,
@@ -152,10 +152,10 @@ fn build_selected(
         mut dump,
         started,
         mut pins,
-        mut broken,
+        mut kept,
         io,
     )
-    if !broken {
+    if !kept.broken {
         return status
     }
     var clean: BuildOptions = opts.clone()
@@ -168,9 +168,35 @@ fn build_selected(
         mut dump,
         started,
         mut pins,
-        mut broken,
+        mut kept,
         io,
     )
+}
+
+// A command that links code that was kept, and what it said, for one that makes all anew after it.
+struct KeptTrial {
+    // Nothing was made because of that code.
+    broken: bool = false,
+    // By program, the root module's first, what there is to say of its check still: with the files that it
+    // formatted, which the second finds formatted.
+    left: List<String> = List<String>.new(),
+    // Dependencies that others replace were told of.
+    reported_deps: bool = false,
+}
+
+// The next program's check has `text` still to be said. The second command only reads that.
+fn (k: mut KeptTrial)->leaves(text: String) {
+    if !k.broken {
+        k.left->push(text.clone())
+    }
+}
+
+// What the second command is to say of a check, or null for what that says itself.
+fn (k: KeptTrial).left_of(program: usize) ?String {
+    if k.broken && program < k.left.len() {
+        return k.left[program].clone()
+    }
+    return null
 }
 
 struct ProgramProduct {
@@ -192,6 +218,8 @@ struct ProgramCheck {
     product: ?ProgramProduct = null,
     empty: bool = false,
     reported_deps: bool = false,
+    // What to say in place of what the check says (`KeptTrial`).
+    left: ?String = null,
     name: String = "",
 }
 
@@ -203,7 +231,7 @@ fn choose_program(names: []String, message: String, io: std::Io) u8 {
     return 1
 }
 
-// `broken` is set if nothing was made because of code that was kept: then all is to be made anew.
+// If `kept` is broken after it, nothing was made, and it is to be called again.
 fn run_programs(
     command: String,
     resolved: ResolvedTarget,
@@ -212,7 +240,7 @@ fn run_programs(
     dump: mut seam::FragmentDump,
     started: Started,
     pins: mut package::Pins,
-    broken: mut bool,
+    kept: mut KeptTrial,
     io: std::Io,
 ) u8!std::IoError {
     let build: bool = command == "build"
@@ -247,7 +275,12 @@ fn run_programs(
     }
     var assets = CommandStd{ .. }
     var indexes = link::RuntimeIndexes.new()
-    var root = ProgramCheck{ invocation: opts.invocation, .. }
+    var root = ProgramCheck{
+        invocation: opts.invocation,
+        reported_deps: kept.reported_deps,
+        left: kept.left_of(0),
+        ..
+    }
     if !group {
         let status: u8 = try root->check_program(
             mut assets,
@@ -267,7 +300,13 @@ fn run_programs(
     if extra.len() == 0 {
         assets.prefix = null
     }
-    try announce_package(resolved.root, io)
+    if !kept.broken {
+        try announce_package(resolved.root, io)
+    }
+    kept.reported_deps = root.reported_deps
+    if root.product == null {
+        kept->leaves("")
+    }
     if root.reused != null {
         stderr::print(root.reused.warnings, io)
         try stdout::print("${root.reused.path}\n", io)
@@ -328,7 +367,7 @@ fn run_programs(
             started,
             opts,
             mut receipt,
-            mut broken,
+            mut kept,
             resolved.dir,
             io,
         )
@@ -376,14 +415,13 @@ fn run_programs(
         mut indexes,
         mut receipt,
         mut primary,
-        root.reported_deps,
         resolved,
         extra,
         opts,
         mut dump,
         started,
         mut pins,
-        mut broken,
+        mut kept,
         stop,
         io,
     )
@@ -406,14 +444,13 @@ fn (outputs: mut BuildOutputs)->stage_programs(
     indexes: mut link::RuntimeIndexes,
     receipt: mut BackendReceipt,
     primary: mut ?ProgramProduct,
-    reported_deps: bool,
     resolved: ResolvedTarget,
     extra: []String,
     opts: BuildOptions,
     dump: mut seam::FragmentDump,
     started: Started,
     pins: mut package::Pins,
-    broken: mut bool,
+    kept: mut KeptTrial,
     stop: std::Stop,
     io: std::Io,
 ) u8!std::IoError {
@@ -429,17 +466,17 @@ fn (outputs: mut BuildOutputs)->stage_programs(
             started,
             opts,
             mut receipt,
-            mut broken,
+            mut kept,
             resolved.dir,
             io,
         )
         if status != 0 {
             return status
         }
+        kept->leaves("")
     } else {
         first = 0
     }
-    var deps_shown: bool = reported_deps
     for i, name in extra {
         let target = ResolvedTarget{
             dir: resolved.dir.clone(),
@@ -448,7 +485,7 @@ fn (outputs: mut BuildOutputs)->stage_programs(
             layout_scope: package::LayoutScope{ dir: "cmd/${name}", .. },
             ..
         }
-        var next = ProgramCheck{ reported_deps: deps_shown, .. }
+        var next = ProgramCheck{ reported_deps: kept.reported_deps, left: kept.left_of(i + 1), .. }
         let checked_status: u8 = try next->check_program(
             mut assets,
             "build",
@@ -466,7 +503,7 @@ fn (outputs: mut BuildOutputs)->stage_programs(
         if i + 1 == extra.len() {
             assets.prefix = null
         }
-        deps_shown = next.reported_deps
+        kept.reported_deps = next.reported_deps
         if next.product == null {
             return unhandled("driver/programs:Build.check", io)
         }
@@ -483,7 +520,7 @@ fn (outputs: mut BuildOutputs)->stage_programs(
             started,
             opts,
             mut child,
-            mut broken,
+            mut kept,
             resolved.dir,
             io,
         )
@@ -497,6 +534,7 @@ fn (outputs: mut BuildOutputs)->stage_programs(
         if status != 0 {
             return status
         }
+        kept->leaves("")
     }
     if dump.only {
         return 0
@@ -690,7 +728,13 @@ fn (out: mut ProgramCheck)->check_program(
             } else {
                 texts = attempt.snapshot.sources
             }
-            if head != null && attempt.has_main && attempt.rewrites.len() == 0 && overrides == "" {
+            if (
+                head != null
+                && attempt.has_main
+                && attempt.rewrites.len() == 0
+                && overrides == ""
+                && out.left == null
+            ) {
                 let record: ?ProgramReceipt!std::IoError = ProgramReceipt.capture(
                     head,
                     trial,
@@ -712,7 +756,7 @@ fn (out: mut ProgramCheck)->check_program(
             match shown {
                 TestCheck.Refused => return print_refusal(shown.reason, shown.site, io)
                 TestCheck.Done => warnings = shown.output.clone()
-                TestCheck.Run => warnings = shown.lead.clone()
+                TestCheck.Run => warnings = out.left.clone() ?? shown.lead.clone()
             }
             if !out.reported_deps && dependencies {
                 stderr::print(overrides, io)
@@ -906,7 +950,7 @@ fn (p: mut ProgramProduct)->build_image(
     started: Started,
     opts: BuildOptions,
     receipt: mut BackendReceipt,
-    broken: mut bool,
+    kept: mut KeptTrial,
     dir: String,
     io: std::Io,
 ) u8!std::IoError {
@@ -1010,7 +1054,8 @@ fn (p: mut ProgramProduct)->build_image(
         if fault != null {
             // A clean build tells whether the program is why.
             tell_fault(fault, io)
-            broken.* = true
+            kept->leaves(p.warnings)
+            kept.broken = true
             return 1
         }
     }
