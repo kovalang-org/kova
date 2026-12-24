@@ -74,7 +74,7 @@ Each library has a small [driver](drivers/driver.c) with the same arguments, and
 
 - `fresh`: whole data in memory, with a new context and a new output buffer for each call, as `gzip::decompress` works. Raw deflate doesn't state its decoded size, and the C codecs are told it; `raw_deflate::decompress` takes no such hint, and grows its result.
 - `reused`: the same with one context and buffer for all calls, for bodies.
-- `stream`: a new context for each file, read 16 KiB at a time and decoded into a buffer of 64 KiB, as `gzip::Reader` works. libdeflate can't. Of the encoders only Kova's `gzip::Writer` is measured so.
+- `stream`: a new context for each file, read 16 KiB at a time and decoded into a buffer of 64 KiB, as `gzip::Reader` works. libdeflate can't. Of the encoders only Kova's `gzip::Writer` and `zstd::Writer` are measured so.
 - `lines`: Kova only, on the logs: `std::BufferedReader` over `gzip::Reader`. It does more than the others in its table, which find no lines.
 
 After its rounds a driver does one more and writes the results, and `bench.py` compares them with the original, an encoder's after decoding them with zlib or libzstd. So every run is checked. A row is a run of n rounds less a run of none, divided by n: the start of the process, reading the inputs, the first touch of memory and the check are in both and drop out. n is large enough for a tenth of a second.
@@ -85,12 +85,9 @@ Judge by cycles. They hardly depend on the clock, but do on what else uses the c
 
 ISA-L doesn't always write the same bytes: which matches it finds depends on what the memory it is given held before. Its sizes can differ by a little from run to run.
 
-## Kova's other formats
+## Kova's formats
 
-Kova's rows are the decoding of gzip and raw deflate, and the encoding of gzip at its levels `fast` and `balanced`. zstd takes these steps:
-
-- **Decoding**: in [Kova's driver](kova/src/main.kova), `std::zstd` beside `std::gzip` in `whole`, `stream` and `lines`, chosen by the input's first byte (0x28, gzip's is 0x1f); in `wanted` of `bench.py`, a second `Codec('zstd', 'kova', ())` under a name of its own. The streams and libzstd's rows are there.
-- **Encoding**: `std::zstd` in the driver's `encode`, and the levels in that `Codec`. Every output is then checked, and its levels appear on the curve.
+Kova's rows are the decoding of gzip and raw deflate, the encoding of gzip, and, as codec `kova-zstd`, both of zstd; what it encodes has the levels `fast` and `balanced`.
 
 ## On a Mac
 
@@ -108,7 +105,7 @@ Tried on an Apple M4 Pro with macOS 27: every codec builds, and decodes and enco
 
 ## Results
 
-An AMD Ryzen 5 8600G (Zen 4), Fedora 43, GCC 15.3.1, Rust 1.98, on 25 December 2026, with other work on the machine: the load average was 1.3 to 17.5 on 12 threads. Kova's rows are of the compiler and `std` they were committed with, those of decoding under a load of 1.3 to 9.0. [RESULTS.md](RESULTS.md) has the output of `bench.py table --mode 'fresh|stream|lines'`, without the rows of `gzip::Writer`. Of 125 decoding rows of the C and Rust codecs measured a second time, half came within 0.3% of the first count of cycles and nine in ten within 2.1%. Only `noise`, whole, moved much, by up to 39%: it is a copy of 16 MiB, as fast as the memory that other programs are using too. The gzip rows of the C and Rust codecs and all of libzstd's are from drivers built before those could decode raw deflate, with the same libraries; 11 of them measured again with the present drivers came within 1.5%, and `noise` within 5%.
+An AMD Ryzen 5 8600G (Zen 4), Fedora 43, GCC 15.3.1, Rust 1.98, on 25 December 2026, with other work on the machine: the load average was 1.3 to 17.5 on 12 threads. Kova's rows are of the compiler and `std` they were committed with, those of decoding under a load of 1.3 to 9.0, and those of zstd under 1.8 to 6.7. [RESULTS.md](RESULTS.md) has the output of `bench.py table --mode 'fresh|stream|lines'`, without the rows of the `Writer`s. Of 125 decoding rows of the C and Rust codecs measured a second time, half came within 0.3% of the first count of cycles and nine in ten within 2.1%. Only `noise`, whole, moved much, by up to 39%: it is a copy of 16 MiB, as fast as the memory that other programs are using too. The gzip rows of the C and Rust codecs and all of libzstd's are from drivers built before those could decode raw deflate, with the same libraries; 11 of them measured again with the present drivers came within 1.5%, and `noise` within 5%.
 
 In these tables the first of each pair is at the baseline CPU and the second as shipped, in cycles per byte; Kova and zlib have one build. The fewest of each are bold.
 
@@ -180,15 +177,42 @@ In these tables the first of each pair is at the baseline CPU and the second as 
 
 On logs and 100 KiB bodies the two are level in this table, so there too libdeflate leads by the checksum's share. On 1 KiB bodies Kova takes about half as much again, as it clears the encoder's tables for each. Only data that doesn't compress is faster in Kova: it soon stops looking for matches there. `gzip::Writer` takes the same cycles as `gzip::compress` on large inputs, about 5% more on bodies of 10 KiB and a tenth more on those of 1 KiB.
 
-**libzstd**, whole data at the baseline CPU, in cycles per byte. Decoding is of what that level wrote:
+**Decoding zstd**, whole data. **libzstd leads in every kind**: Kova takes 1.23 to 1.57 times its baseline build's cycles.
 
-| Level | Silesia: size | encoding | decoding | Logs: size | encoding | decoding |
+| Kind | Kova | libzstd |
+|---|---|---|
+| silesia | 4.02 | **3.09**, **2.84** |
+| logs | 2.14 | **1.74**, **1.67** |
+| incompressible | 0.715 | **0.574**, **0.521** |
+| bodies 1k | 11.1 | **7.05**, **6.84** |
+| bodies 10k | 4.16 | **2.83**, **2.58** |
+| bodies 100k | 2.69 | **2.09**, **2.00** |
+
+**Decoding zstd as a stream**, where Kova takes 1.27 to 1.80 times as many:
+
+| Kind | Kova | libzstd |
+|---|---|---|
+| silesia | 4.26 | **3.12**, **2.89** |
+| logs | 2.17 | **1.61**, **1.56** |
+| incompressible | 0.663 | **0.498**, **0.482** |
+| bodies 1k | 14.9 | **8.33**, **8.18** |
+| bodies 10k | 4.69 | **2.95**, **2.73** |
+| bodies 100k | 2.88 | **2.27**, **2.18** |
+
+**Encoding zstd**, whole data at the baseline CPU, cycles per byte and the size left. libzstd's builds are within 4% of each other here:
+
+| Level | Silesia | logs | incompressible | bodies 1k | bodies 10k | bodies 100k |
 |---|---|---|---|---|---|---|
-| 1 | 34.6% | 7.72 | 2.85 | 9.8% | 4.04 | 1.83 |
-| 3 | 31.2% | 13.2 | 3.21 | 9.4% | 5.03 | 1.90 |
-| 9 | 27.9% | 54 | 2.99 | 7.5% | 24.9 | 1.60 |
-| 19 | 25.0% | 1,076 | 3.19 | 6.0% | 1,131 | 1.58 |
+| Kova `Fast` | 11.9: 34.3% | 5.81: 10.4% | 2.94: 100.0% | 37.0: 40.8% | 13.3: 23.1% | 8.05: 16.2% |
+| libzstd 1 | 7.74: 34.6% | 4.06: 9.8% | 1.57: 100.0% | 19.1: 40.8% | 8.26: 22.9% | 5.25: 16.3% |
+| Kova `Balanced` | 16.6: 31.4% | 6.65: 9.4% | 3.19: 100.0% | 40.4: 40.5% | 16.2: 22.6% | 10.1: 15.6% |
+| libzstd 3 | 13.4: 31.2% | 5.18: 9.4% | 2.27: 99.9% | 21.8: 40.4% | 10.0: 22.4% | 6.31: 15.6% |
+| libzstd 9 | 54.0: 27.9% | 24.9: 7.5% | 3.52: 100.0% | 62.4: 39.6% | 66.3: 21.1% | 32.1: 14.2% |
+| libzstd 19 | 1,076: 25.0% | 1,131: 6.0% | 548: 99.7% | 568: 39.4% | 876: 20.7% | 1,177: 13.5% |
 
-As shipped it takes 7% fewer cycles to decode Silesia, and about as many to encode it.
+- **libzstd leads here too**: at about the same sizes, Kova takes 1.24 times level 3's cycles at `Balanced` on Silesia and 1.54 times level 1's at `Fast`, and 1.9 times on bodies of 1 KiB. On logs level 3 is both smaller and faster than `Fast`.
+- `zstd::Writer` takes 0 to 7% more cycles than `zstd::compress`, but on incompressible data at `Fast` 12% fewer.
+- Beside [gzip](#results), `zstd::compress` takes 0.65 and 0.42 times `gzip::compress`'s cycles on Silesia, at `Fast` and `Balanced`, for 2% fewer bytes. On bodies of 1 to 100 KiB it takes 0.62 to 0.85 and 0.49 to 0.65 times as many, but `Balanced` leaves 1 to 6% more bytes than gzip's.
+- Kova runs two to three times libzstd's instructions. Its search for matches, half of the time, was rewritten line by line in C with the same checks: Clang's runs in 0.7 to 0.9 of the cycles and half of the instructions. What is left is in the code the compiler makes, in values kept on the stack and copied between registers.
 
 Figures [published](https://github.com/zlib-ng/zlib-ng/discussions/2351) for decoding Silesia from gzip on one thread of a Ryzen 6600HS have the same order, with libdeflate and ISA-L farther ahead: 2.3 and 2.2 times zlib's speed, and zlib-ng 1.5. Here they are 2.0, 1.8 and 1.6, on zlib's streams of level 6. There each codec decodes what it wrote itself.

@@ -1,0 +1,189 @@
+// Compresses plain data by `compress` and by a `Writer`, at every level, and has libzstd and `std`'s own
+// decoder read it. However a `Writer`'s input is cut into writes, it has to give the same bytes, and at
+// each flush all that was written has to be there.
+import c
+import std
+import std::stdout
+import std::zstd
+
+const LEVELS: [2]std::CompressionLevel = [
+    std::CompressionLevel.Fast,
+    std::CompressionLevel.Balanced,
+]
+const PLAIN_ROOM: usize = 5 * 1024 * 1024
+// The widest window an encoder may ask for: HTTP clients take no more (RFC 9659).
+const WIDEST_WRITTEN: u64 = 8 * 1024 * 1024
+
+// A stream that keeps all it is given.
+struct Kept implements std::Writer {
+    bytes: List<u8>,
+    // How much it had after each write.
+    ends: List<usize>,
+}
+
+fn (k: mut Kept)->write(bytes: []u8, _: std::Io) !std::IoError {
+    k.bytes->append(bytes)
+    k.ends->push(k.bytes.len())
+}
+
+#c(never_blocks)
+fn make_plain(seed: u64, plain: mut []u8) usize {
+    return c::fuzz_plain(seed, mut plain, plain.len())
+}
+
+fn fuzz_writing(first: u64, count: u64, io: std::Io) !std::IoError {
+    var room = List<u8>.filled(PLAIN_ROOM, 0)
+    var output = List<u8>.filled(PLAIN_ROOM + 1, 0)
+    var bytes_in: u64 = 0
+    var bytes_out: u64 = 0
+    var flushes: usize = 0
+    for seed in first..<(first + count) {
+        let size: usize = make_plain(seed, mut room)
+        let plain: []u8 = room[..<size]
+        var random = Random{ state: seed ^ 0x5A5A }
+        let level: std::CompressionLevel = LEVELS[usize(random->below(u64(LEVELS.len())))]
+        let whole: List<u8> = zstd::compress(plain, level)
+        try check(seed, plain, whole, mut output, true, io)
+        // A block costs 3 more at most, and has 64 KiB or more, but for the last; a frame 18.
+        if whole.len() > size + (size / 65_536 + 1) * 3 + 18 {
+            try fail(seed, plain, "${size} bytes compressed to ${whole.len()}", io)
+        }
+        let back: List<u8>!std::DecompressError = zstd::decompress(whole, size)
+        if back.error != null || back != plain {
+            try fail(seed, plain, "std doesn't read what it wrote", io)
+        }
+
+        // Where to flush, and then two ways to cut what is between.
+        var stops = List<usize>.new()
+        var at: usize = 0
+        for random->below(4) != 0 && stops.len() < 20 {
+            at += usize(random->below(u64(size - at) + 1))
+            stops->push(at)
+        }
+        flushes += stops.len()
+        stops->push(size)
+        let one: List<u8> = try written(
+            seed,
+            plain,
+            level,
+            stops,
+            random->below(300_000) + 1,
+            mut output,
+            io,
+        )
+        let two: List<u8> = try written(
+            seed,
+            plain,
+            level,
+            stops,
+            random->below(300) + 20,
+            mut output,
+            io,
+        )
+        if one != two {
+            try fail(seed, plain, "other writes, other bytes", io)
+        }
+        bytes_in += u64(size)
+        bytes_out += u64(whole.len())
+    }
+    try stdout::print(
+        "${count} inputs from ${first}: ${bytes_in} bytes compressed to ${bytes_out}; ${flushes} flushes\n",
+        io,
+    )
+}
+
+// Has libzstd read `bytes`: the whole data, or up to a flush.
+fn check(
+    seed: u64,
+    plain: []u8,
+    bytes: []u8,
+    output: mut []u8,
+    ends: bool,
+    io: std::Io,
+) !std::IoError {
+    let size: usize = ask_libzstd(bytes, mut output)
+    let outcome: Outcome = expect(PLAIN_ROOM, WIDEST_WRITTEN).first
+    var want: Outcome = Outcome.Truncated
+    if ends {
+        want = Outcome.Whole
+    }
+    if outcome != want || output[..<size] != plain {
+        try fail(seed, plain, "libzstd reads ${size} bytes: ${outcome}, not ${want}", io)
+    }
+}
+
+// One piece of the input, and whether a flush follows.
+struct Piece {
+    from: usize,
+    to: usize,
+    flush: bool,
+}
+
+// `stops` cut into pieces of at most `most` bytes, some of them empty.
+fn cut(stops: []usize, most: u64, start: u64) List<Piece> {
+    var random = Random{ state: start }
+    var out = List<Piece>.new()
+    var at: usize = 0
+    for i, stop in stops {
+        for at < stop {
+            var to: usize = at + usize(random->below(most + 1))
+            if to > stop {
+                to = stop
+            }
+            out->push(Piece{ from: at, to: to, flush: false })
+            at = to
+        }
+        out->push(Piece{ from: at, to: at, flush: i + 1 < stops.len() })
+    }
+    return out
+}
+
+fn written(
+    seed: u64,
+    plain: []u8,
+    level: std::CompressionLevel,
+    stops: []usize,
+    most: u64,
+    output: mut []u8,
+    io: std::Io,
+) List<u8>!std::IoError {
+    let to = Kept{ bytes: List<u8>.new(), ends: List<usize>.new() }
+    var out = zstd::Writer<Kept>.new(own to, level)
+    for p in cut(stops, most, seed ^ most) {
+        try out->write(plain[p.from..<p.to], io)
+        if p.flush {
+            try out->flush(io)
+        }
+    }
+    let kept: Kept = try (own out).finish(io)
+    try check(seed, plain, kept.bytes, mut output, true, io)
+    if stops.len() > 1 {
+        try check_flush(seed, plain, stops[usize(seed) % (stops.len() - 1)], kept, mut output, io)
+    }
+    return kept.bytes
+}
+
+// At one of the ends of its writes the stream had what decodes to `stop` bytes, and no more.
+fn check_flush(
+    seed: u64,
+    plain: []u8,
+    stop: usize,
+    kept: Kept,
+    output: mut []u8,
+    io: std::Io,
+) !std::IoError {
+    if stop == 0 {
+        return
+    }
+    var low: usize = 0
+    var high: usize = kept.ends.len() - 1
+    for low < high {
+        let middle: usize = (low + high) / 2
+        if ask_libzstd(kept.bytes[..<kept.ends[middle]], mut output) < stop {
+            low = middle + 1
+        } else {
+            high = middle
+        }
+    }
+    try check(seed, plain[..<stop], kept.bytes[..<kept.ends[low]], mut output, false, io)
+}

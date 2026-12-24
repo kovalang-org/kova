@@ -1,18 +1,20 @@
 // Kova's codecs behind the interface of ../../drivers/driver.c, which says what the arguments and a round are:
 //
-//   compression decode|decode-raw|encode fresh|stream|lines LEVEL ROUNDS OUT INPUT…
+//   compression decode|decode-raw|decode-zstd|encode|encode-zstd fresh|stream|lines LEVEL ROUNDS OUT INPUT…
 //
 //   fresh    gzip::decompress or gzip::compress on an input in memory
 //   stream   gzip::Reader over the input's file, or gzip::Writer from it, 64 KiB at a time
 //   lines    std::BufferedReader over the reader, a line at a time
 //
 // An encoder's LEVEL is `fast` or `balanced`.
-// decode-raw is the same with std::raw_deflate, but for lines. It has no use for the size in its PATH:SIZE.
+// decode-zstd and encode-zstd do the same with std::zstd, and decode-raw with std::raw_deflate, but for
+// lines. It has no use for the size in its PATH:SIZE.
 import std
 import std::fs
 import std::gzip
 import std::raw_deflate
 import std::stderr
+import std::zstd
 
 // Where the last round's results go. The other rounds have no file.
 struct Out implements std::Writer {
@@ -25,10 +27,12 @@ fn (out: mut Out)->write(bytes: []u8, io: std::Io) !std::IoError {
     }
 }
 
-fn whole(input: String, raw: bool, out: mut Out, io: std::Io) !std::IoError {
+fn whole(input: String, format: String, out: mut Out, io: std::Io) !std::IoError {
     let data: List<u8>!std::DecompressError
-    if raw {
+    if format == "raw" {
         data = raw_deflate::decompress(input, usize.MAX)
+    } else if format == "zstd" {
+        data = zstd::decompress(input, usize.MAX)
     } else {
         data = gzip::decompress(input, usize.MAX)
     }
@@ -53,6 +57,21 @@ fn encode(
     try (own to).finish(io)
 }
 
+fn encode_zstd(
+    path: String,
+    level: std::CompressionLevel,
+    buf: mut []u8,
+    out: own Out,
+    io: std::Io,
+) !std::IoError {
+    var from = try fs::FileReader.open(path, io)
+    var to = zstd::Writer<Out>.new(own out, level)
+    for let part = try from->read(mut buf, io) {
+        try to->write(part, io)
+    }
+    try (own to).finish(io)
+}
+
 fn stream(from: mut std::Reader, buf: mut []u8, out: mut Out, io: std::Io) !std::IoError {
     for let part = try from->read(mut buf, io) {
         try out->write(part, io)
@@ -60,9 +79,8 @@ fn stream(from: mut std::Reader, buf: mut []u8, out: mut Out, io: std::Io) !std:
 }
 
 // Gives each line its `\n` back: the logs, which are all this is run on, end in one.
-fn lines(path: String, out: mut Out, io: std::Io) !std::IoError {
-    let log = gzip::Reader<fs::FileReader>.new(try fs::FileReader.open(path, io), u64.MAX)
-    var from = std::BufferedReader<gzip::Reader<fs::FileReader>>.new(own log)
+fn lines<R: std::Reader>(log: own R, out: mut Out, io: std::Io) !std::IoError {
+    var from = std::BufferedReader<R>.new(own log)
     for let line = try from->read_line(1024 * 1024, io) {
         try out->write(line, io)
         try out->write("\n", io)
@@ -70,10 +88,10 @@ fn lines(path: String, out: mut Out, io: std::Io) !std::IoError {
 }
 
 fn main(args: []String, io: std::Io) u8!std::IoError {
-    let encodes: bool = args.len() > 1 && args[1] == "encode"
-    if args.len() < 7 || !(encodes || args[1] == "decode" || args[1] == "decode-raw") {
+    let encodes: bool = args.len() > 1 && args[1].starts_with("encode")
+    if args.len() < 7 || !(encodes || args[1].starts_with("decode")) {
         stderr::print(
-            "usage: compression decode|decode-raw|encode fresh|stream|lines LEVEL ROUNDS OUT INPUT…\n",
+            "usage: compression decode|decode-raw|decode-zstd|encode|encode-zstd fresh|stream|lines LEVEL ROUNDS OUT INPUT…\n",
             io,
         )
         return 2
@@ -84,7 +102,12 @@ fn main(args: []String, io: std::Io) u8!std::IoError {
         stderr::print("ROUNDS is a number\n", io)
         return 2
     }
-    let raw: bool = args[1] == "decode-raw"
+    var format: String = "gzip"
+    if args[1].ends_with("-raw") {
+        format = "raw"
+    } else if args[1].ends_with("-zstd") {
+        format = "zstd"
+    }
     var level: std::CompressionLevel = std::CompressionLevel.Balanced
     if args[3] == "fast" {
         level = std::CompressionLevel.Fast
@@ -92,7 +115,7 @@ fn main(args: []String, io: std::Io) u8!std::IoError {
     var paths = List<String>.new()
     for arg in args[6..] {
         let sized: ?std::Cut = arg.cut_last(":")
-        if raw && sized != null {
+        if format == "raw" && sized != null {
             paths->push(sized.before.clone())
         } else {
             paths->push(arg.clone())
@@ -113,18 +136,25 @@ fn main(args: []String, io: std::Io) u8!std::IoError {
                 out.file = try fs::FileWriter.open("${args[5]}/${i}", fs::IfExists.Truncate, io)
             }
             if encodes {
-                if mode == "stream" {
+                if mode == "stream" && format == "zstd" {
+                    try encode_zstd(path, level, mut buf, own out, io)
+                } else if mode == "stream" {
                     try encode(path, level, mut buf, own out, io)
+                } else if format == "zstd" {
+                    try out->write(zstd::compress(inputs[i], level), io)
                 } else {
                     try out->write(gzip::compress(inputs[i], level), io)
                 }
                 continue
             }
             match mode {
-                "fresh" => try whole(inputs[i], raw, mut out, io)
+                "fresh" => try whole(inputs[i], format, mut out, io)
                 "stream" => {
                     let file = try fs::FileReader.open(path, io)
-                    if raw {
+                    if format == "zstd" {
+                        var from = zstd::Reader<fs::FileReader>.new(own file, u64.MAX)
+                        try stream(mut from, mut buf, mut out, io)
+                    } else if format == "raw" {
                         var from = raw_deflate::Reader<fs::FileReader>.new(own file, u64.MAX)
                         try stream(mut from, mut buf, mut out, io)
                     } else {
@@ -132,7 +162,16 @@ fn main(args: []String, io: std::Io) u8!std::IoError {
                         try stream(mut from, mut buf, mut out, io)
                     }
                 }
-                _ => try lines(path, mut out, io)
+                _ => {
+                    let file = try fs::FileReader.open(path, io)
+                    if format == "zstd" {
+                        let log = zstd::Reader<fs::FileReader>.new(own file, u64.MAX)
+                        try lines(own log, mut out, io)
+                    } else {
+                        let log = gzip::Reader<fs::FileReader>.new(own file, u64.MAX)
+                        try lines(own log, mut out, io)
+                    }
+                }
             }
         }
     }

@@ -6,7 +6,7 @@
 
 Kova computes gzip's CRC-32 with the processor's carry-less multiply, which the `-base` builds don't, so the gzip tables at the baseline CPU flatter it ([why](README.md#crc-32)). Raw deflate decides who has the fastest decoder; read gzip as shipped against shipped. The same holds for encoding: at the baseline CPU take about 1.7 cycles per byte off libdeflate's rows before you compare Kova's with them. Then libdeflate leads both of Kova's levels on Silesia, in time and in size.
 
-5324 rows, measured under a load average of 1.3 to 17.5; Kova's 46 of encoding, measured later, under 11.6 to 12.7.
+5324 rows, measured under a load average of 1.3 to 17.5; Kova's 46 of encoding gzip, measured later, under 11.6 to 12.7, and its rows of zstd under 1.8 to 6.7.
 
 Decoding: `Fewest` is the fewest cycles per byte (per call for the empty input), and under each codec are its cycles as a ratio to it. Encoding: cycles per byte and the size left, bold where no other level is both smaller and faster.
 
@@ -366,157 +366,161 @@ Decoding: `Fewest` is the fewest cycles per byte (per call for the empty input),
 
 ### Decoding zstd whole, at the baseline CPU
 
-| Input | Fewest | zstd-base |
-| --- | --- | --- |
-| **silesia** | 3.06 | 1.00 |
-| **logs** | 1.72 | 1.00 |
-| **incompressible** | 0.529 | 1.00 |
-| **bodies 1k** | 7.05 | 1.00 |
-| **bodies 10k** | 2.82 | 1.00 |
-| **bodies 100k** | 2.11 | 1.00 |
-| **empty** | 268 | 1.00 |
-| dickens | 3.32 | 1.00 |
-| mozilla | 3.89 | 1.00 |
-| mr | 3.21 | 1.00 |
-| nci | 1.87 | 1.00 |
-| ooffice | 4.35 | 1.00 |
-| osdb | 2.77 | 1.00 |
-| reymont | 2.84 | 1.00 |
-| samba | 2.31 | 1.00 |
-| sao | 4.47 | 1.00 |
-| webster | 3.28 | 1.00 |
-| x-ray | 4.45 | 1.00 |
-| xml | 1.67 | 1.00 |
-| access | 2.03 | 1.00 |
-| sshd | 1.54 | 1.00 |
-| events | 1.64 | 1.00 |
-| noise | 0.444 | 1.00 |
-| zipped | 0.631 | 1.00 |
-| json-1k | 6.64 | 1.00 |
-| html-1k | 7.48 | 1.00 |
-| json-10k | 2.52 | 1.00 |
-| html-10k | 3.16 | 1.00 |
-| json-100k | 2.01 | 1.00 |
-| html-100k | 2.21 | 1.00 |
+| Input | Fewest | zstd-base | kova-zstd |
+| --- | --- | --- | --- |
+| **silesia** | 3.09 | 1.00 | 1.30 |
+| **logs** | 1.74 | 1.00 | 1.23 |
+| **incompressible** | 0.574 | 1.00 | 1.25 |
+| **bodies 1k** | 7.05 | 1.00 | 1.57 |
+| **bodies 10k** | 2.83 | 1.00 | 1.47 |
+| **bodies 100k** | 2.09 | 1.00 | 1.29 |
+| **empty** | 242 | 1.00 | 1.60 |
+| dickens | 3.33 | 1.00 | 1.35 |
+| mozilla | 3.88 | 1.00 | 1.22 |
+| mr | 3.26 | 1.00 | 1.35 |
+| nci | 1.88 | 1.00 | 1.17 |
+| ooffice | 4.37 | 1.00 | 1.33 |
+| osdb | 2.85 | 1.00 | 1.29 |
+| reymont | 2.84 | 1.00 | 1.36 |
+| samba | 2.38 | 1.00 | 1.32 |
+| sao | 4.47 | 1.00 | 1.29 |
+| webster | 3.35 | 1.00 | 1.21 |
+| x-ray | 4.49 | 1.00 | 1.39 |
+| xml | 1.68 | 1.00 | 1.35 |
+| access | 2.05 | 1.00 | 1.17 |
+| sshd | 1.54 | 1.00 | 1.22 |
+| events | 1.67 | 1.00 | 1.32 |
+| noise | 0.491 | 1.00 | 1.24 |
+| zipped | 0.671 | 1.00 | 1.26 |
+| json-1k | 6.66 | 1.00 | 1.57 |
+| html-1k | 7.48 | 1.00 | 1.57 |
+| json-10k | 2.54 | 1.00 | 1.49 |
+| html-10k | 3.17 | 1.00 | 1.45 |
+| json-100k | 2 | 1.00 | 1.32 |
+| html-100k | 2.2 | 1.00 | 1.25 |
 
 ### Decoding zstd as a stream, at the baseline CPU
 
-| Input | Fewest | zstd-base |
-| --- | --- | --- |
-| **silesia** | 3.11 | 1.00 |
-| **logs** | 1.61 | 1.00 |
-| **incompressible** | 0.494 | 1.00 |
-| **bodies 1k** | 8.23 | 1.00 |
-| **bodies 10k** | 2.95 | 1.00 |
-| **bodies 100k** | 2.29 | 1.00 |
-| **empty** | 1,251 | 1.00 |
-| dickens | 3.5 | 1.00 |
-| mozilla | 3.69 | 1.00 |
-| mr | 3.44 | 1.00 |
-| nci | 1.7 | 1.00 |
-| ooffice | 4.47 | 1.00 |
-| osdb | 2.89 | 1.00 |
-| reymont | 3 | 1.00 |
-| samba | 2.35 | 1.00 |
-| sao | 4.6 | 1.00 |
-| webster | 3.15 | 1.00 |
-| x-ray | 4.66 | 1.00 |
-| xml | 1.77 | 1.00 |
-| access | 1.82 | 1.00 |
-| sshd | 1.38 | 1.00 |
-| events | 1.66 | 1.00 |
-| noise | 0.41 | 1.00 |
-| zipped | 0.596 | 1.00 |
-| json-1k | 7.85 | 1.00 |
-| html-1k | 8.64 | 1.00 |
-| json-10k | 2.65 | 1.00 |
-| html-10k | 3.27 | 1.00 |
-| json-100k | 2.19 | 1.00 |
-| html-100k | 2.39 | 1.00 |
+| Input | Fewest | zstd-base | kova-zstd |
+| --- | --- | --- | --- |
+| **silesia** | 3.12 | 1.00 | 1.36 |
+| **logs** | 1.61 | 1.00 | 1.35 |
+| **incompressible** | 0.498 | 1.00 | 1.33 |
+| **bodies 1k** | 8.33 | 1.00 | 1.80 |
+| **bodies 10k** | 2.95 | 1.00 | 1.59 |
+| **bodies 100k** | 2.27 | 1.00 | 1.27 |
+| **empty** | 1,242 | 1.00 | 2.85 |
+| dickens | 3.49 | 1.00 | 1.45 |
+| mozilla | 3.69 | 1.00 | 1.30 |
+| mr | 3.48 | 1.00 | 1.41 |
+| nci | 1.71 | 1.00 | 1.33 |
+| ooffice | 4.51 | 1.00 | 1.34 |
+| osdb | 2.93 | 1.00 | 1.38 |
+| reymont | 3.04 | 1.00 | 1.39 |
+| samba | 2.36 | 1.00 | 1.34 |
+| sao | 4.61 | 1.00 | 1.29 |
+| webster | 3.13 | 1.00 | 1.35 |
+| x-ray | 4.66 | 1.00 | 1.45 |
+| xml | 1.77 | 1.00 | 1.36 |
+| access | 1.82 | 1.00 | 1.30 |
+| sshd | 1.38 | 1.00 | 1.36 |
+| events | 1.66 | 1.00 | 1.38 |
+| noise | 0.417 | 1.00 | 1.35 |
+| zipped | 0.594 | 1.00 | 1.31 |
+| json-1k | 7.9 | 1.00 | 1.80 |
+| html-1k | 8.78 | 1.00 | 1.79 |
+| json-10k | 2.66 | 1.00 | 1.62 |
+| html-10k | 3.27 | 1.00 | 1.56 |
+| json-100k | 2.17 | 1.00 | 1.31 |
+| html-100k | 2.38 | 1.00 | 1.23 |
 
 ### Encoding zstd, at the baseline CPU
 
 | Level | silesia | logs | incompressible | bodies 1k | bodies 10k | bodies 100k |
 | --- | --- | --- | --- | --- | --- | --- |
-| zstd-base 1 | **7.72: 34.6%** | **4.04: 9.8%** | **1.55: 100.0%** | **19.2: 40.8%** | **8.26: 22.9%** | **5.23: 16.3%** |
-| zstd-base 3 | **13.2: 31.2%** | **5.03: 9.4%** | **2.4: 99.9%** | **21.9: 40.4%** | **10: 22.4%** | **6.31: 15.6%** |
+| kova-zstd balanced | 16.6: 31.4% | **6.65: 9.4%** | 3.19: 100.0% | 40.4: 40.5% | 16.2: 22.6% | 10.1: 15.6% |
+| kova-zstd fast | **11.9: 34.3%** | 5.81: 10.4% | 2.94: 100.0% | 37: 40.8% | 13.3: 23.1% | 8.05: 16.2% |
+| zstd-base 1 | **7.74: 34.6%** | **4.06: 9.8%** | **1.57: 100.0%** | **19.1: 40.8%** | **8.26: 22.9%** | **5.25: 16.3%** |
+| zstd-base 3 | **13.4: 31.2%** | **5.18: 9.4%** | **2.27: 99.9%** | **21.8: 40.4%** | **10: 22.4%** | **6.31: 15.6%** |
 | zstd-base 9 | **54: 27.9%** | **24.9: 7.5%** | 3.52: 100.0% | **62.4: 39.6%** | **66.3: 21.1%** | **32.1: 14.2%** |
 | zstd-base 19 | **1,076: 25.0%** | **1,131: 6.0%** | **548: 99.7%** | **568: 39.4%** | **876: 20.7%** | **1,177: 13.5%** |
 
 ### Decoding zstd whole, as shipped
 
-| Input | Fewest | zstd |
-| --- | --- | --- |
-| **silesia** | 2.84 | 1.00 |
-| **logs** | 1.67 | 1.00 |
-| **incompressible** | 0.521 | 1.00 |
-| **bodies 1k** | 6.84 | 1.00 |
-| **bodies 10k** | 2.58 | 1.00 |
-| **bodies 100k** | 2 | 1.00 |
-| **empty** | 562 | 1.00 |
-| dickens | 3.11 | 1.00 |
-| mozilla | 3.56 | 1.00 |
-| mr | 2.97 | 1.00 |
-| nci | 1.79 | 1.00 |
-| ooffice | 3.91 | 1.00 |
-| osdb | 2.51 | 1.00 |
-| reymont | 2.69 | 1.00 |
-| samba | 2.21 | 1.00 |
-| sao | 3.73 | 1.00 |
-| webster | 3.17 | 1.00 |
-| x-ray | 4.17 | 1.00 |
-| xml | 1.6 | 1.00 |
-| access | 1.97 | 1.00 |
-| sshd | 1.5 | 1.00 |
-| events | 1.58 | 1.00 |
-| noise | 0.454 | 1.00 |
-| zipped | 0.598 | 1.00 |
-| json-1k | 6.45 | 1.00 |
-| html-1k | 7.26 | 1.00 |
-| json-10k | 2.29 | 1.00 |
-| html-10k | 2.91 | 1.00 |
-| json-100k | 1.92 | 1.00 |
-| html-100k | 2.09 | 1.00 |
+| Input | Fewest | zstd | kova-zstd |
+| --- | --- | --- | --- |
+| **silesia** | 2.84 | 1.00 | 1.42 |
+| **logs** | 1.67 | 1.00 | 1.28 |
+| **incompressible** | 0.521 | 1.00 | 1.37 |
+| **bodies 1k** | 6.84 | 1.00 | 1.62 |
+| **bodies 10k** | 2.58 | 1.00 | 1.61 |
+| **bodies 100k** | 2 | 1.00 | 1.34 |
+| **empty** | 388 | 1.45 | 1.00 |
+| dickens | 3.11 | 1.00 | 1.45 |
+| mozilla | 3.56 | 1.00 | 1.34 |
+| mr | 2.97 | 1.00 | 1.48 |
+| nci | 1.79 | 1.00 | 1.23 |
+| ooffice | 3.91 | 1.00 | 1.48 |
+| osdb | 2.51 | 1.00 | 1.47 |
+| reymont | 2.69 | 1.00 | 1.44 |
+| samba | 2.21 | 1.00 | 1.41 |
+| sao | 3.73 | 1.00 | 1.54 |
+| webster | 3.17 | 1.00 | 1.28 |
+| x-ray | 4.17 | 1.00 | 1.50 |
+| xml | 1.6 | 1.00 | 1.42 |
+| access | 1.97 | 1.00 | 1.21 |
+| sshd | 1.5 | 1.00 | 1.25 |
+| events | 1.58 | 1.00 | 1.39 |
+| noise | 0.454 | 1.00 | 1.34 |
+| zipped | 0.598 | 1.00 | 1.41 |
+| json-1k | 6.45 | 1.00 | 1.62 |
+| html-1k | 7.26 | 1.00 | 1.62 |
+| json-10k | 2.29 | 1.00 | 1.64 |
+| html-10k | 2.91 | 1.00 | 1.58 |
+| json-100k | 1.92 | 1.00 | 1.37 |
+| html-100k | 2.09 | 1.00 | 1.32 |
 
 ### Decoding zstd as a stream, as shipped
 
-| Input | Fewest | zstd |
-| --- | --- | --- |
-| **silesia** | 2.89 | 1.00 |
-| **logs** | 1.56 | 1.00 |
-| **incompressible** | 0.482 | 1.00 |
-| **bodies 1k** | 8.18 | 1.00 |
-| **bodies 10k** | 2.73 | 1.00 |
-| **bodies 100k** | 2.18 | 1.00 |
-| **empty** | 1,597 | 1.00 |
-| dickens | 3.29 | 1.00 |
-| mozilla | 3.39 | 1.00 |
-| mr | 3.24 | 1.00 |
-| nci | 1.63 | 1.00 |
-| ooffice | 4.06 | 1.00 |
-| osdb | 2.63 | 1.00 |
-| reymont | 2.88 | 1.00 |
-| samba | 2.25 | 1.00 |
-| sao | 3.89 | 1.00 |
-| webster | 3 | 1.00 |
-| x-ray | 4.23 | 1.00 |
-| xml | 1.71 | 1.00 |
-| access | 1.77 | 1.00 |
-| sshd | 1.34 | 1.00 |
-| events | 1.62 | 1.00 |
-| noise | 0.416 | 1.00 |
-| zipped | 0.559 | 1.00 |
-| json-1k | 7.77 | 1.00 |
-| html-1k | 8.61 | 1.00 |
-| json-10k | 2.44 | 1.00 |
-| html-10k | 3.04 | 1.00 |
-| json-100k | 2.09 | 1.00 |
-| html-100k | 2.27 | 1.00 |
+| Input | Fewest | zstd | kova-zstd |
+| --- | --- | --- | --- |
+| **silesia** | 2.89 | 1.00 | 1.47 |
+| **logs** | 1.56 | 1.00 | 1.39 |
+| **incompressible** | 0.482 | 1.00 | 1.37 |
+| **bodies 1k** | 8.18 | 1.00 | 1.83 |
+| **bodies 10k** | 2.73 | 1.00 | 1.72 |
+| **bodies 100k** | 2.18 | 1.00 | 1.32 |
+| **empty** | 1,597 | 1.00 | 2.22 |
+| dickens | 3.29 | 1.00 | 1.54 |
+| mozilla | 3.39 | 1.00 | 1.41 |
+| mr | 3.24 | 1.00 | 1.51 |
+| nci | 1.63 | 1.00 | 1.39 |
+| ooffice | 4.06 | 1.00 | 1.49 |
+| osdb | 2.63 | 1.00 | 1.53 |
+| reymont | 2.88 | 1.00 | 1.47 |
+| samba | 2.25 | 1.00 | 1.41 |
+| sao | 3.89 | 1.00 | 1.53 |
+| webster | 3 | 1.00 | 1.41 |
+| x-ray | 4.23 | 1.00 | 1.59 |
+| xml | 1.71 | 1.00 | 1.41 |
+| access | 1.77 | 1.00 | 1.34 |
+| sshd | 1.34 | 1.00 | 1.40 |
+| events | 1.62 | 1.00 | 1.42 |
+| noise | 0.416 | 1.00 | 1.36 |
+| zipped | 0.559 | 1.00 | 1.39 |
+| json-1k | 7.77 | 1.00 | 1.83 |
+| html-1k | 8.61 | 1.00 | 1.83 |
+| json-10k | 2.44 | 1.00 | 1.77 |
+| html-10k | 3.04 | 1.00 | 1.68 |
+| json-100k | 2.09 | 1.00 | 1.36 |
+| html-100k | 2.27 | 1.00 | 1.29 |
 
 ### Encoding zstd, as shipped
 
 | Level | silesia | logs | incompressible | bodies 1k | bodies 10k | bodies 100k |
 | --- | --- | --- | --- | --- | --- | --- |
+| kova-zstd balanced | 16.6: 31.4% | **6.65: 9.4%** | 3.19: 100.0% | 40.4: 40.5% | 16.2: 22.6% | 10.1: 15.6% |
+| kova-zstd fast | **11.9: 34.3%** | 5.81: 10.4% | 2.94: 100.0% | 37: 40.8% | 13.3: 23.1% | 8.05: 16.2% |
 | zstd 1 | **7.69: 34.6%** | **4.03: 9.8%** | **1.54: 100.0%** | **19.1: 40.8%** | **8.18: 22.9%** | **5.22: 16.3%** |
 | zstd 3 | **13.1: 31.2%** | **5.16: 9.4%** | **2.22: 99.9%** | **21.7: 40.4%** | **10: 22.4%** | **6.28: 15.6%** |
 | zstd 9 | **53.4: 27.9%** | **24.8: 7.5%** | 3.62: 100.0% | **62.4: 39.6%** | **66.2: 21.1%** | **31.8: 14.2%** |
@@ -563,6 +567,8 @@ Decoding: `Fewest` is the fewest cycles per byte (per call for the empty input),
 | gzip | stream | zlib-rs-base | 7.31 | 22.9 | 107.78 | 505 | 3 |
 | gzip | stream | kova | 5.17 | 21 | 59.73 | 694 | 3 |
 | zstd | fresh | zstd | 2.84 | 10.3 | 23.17 | 1,179 | 70 |
-| zstd | fresh | zstd-base | 3.06 | 11.6 | 23.60 | 1,087 | 70 |
+| zstd | fresh | zstd-base | 3.09 | 11.6 | 23.26 | 1,049 | 70 |
+| zstd | fresh | kova-zstd | 4.02 | 18.5 | 23.88 | 971 | 73 |
 | zstd | stream | zstd | 2.89 | 10.4 | 27.06 | 1,254 | 11 |
-| zstd | stream | zstd-base | 3.11 | 11.7 | 27.05 | 1,152 | 11 |
+| zstd | stream | zstd-base | 3.12 | 11.7 | 27.11 | 1,089 | 11 |
+| zstd | stream | kova-zstd | 4.26 | 18.9 | 28.75 | 864 | 22 |

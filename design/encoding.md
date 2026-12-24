@@ -216,7 +216,7 @@ Its choices, which another format needn't copy: a struct and a map are both a ma
 
 ## `std::gzip`, `std::zlib` and `std::raw_deflate`
 
-Compression in `std` is written in Kova, not wrapped C: a server needs it on its first day, and it shows what checked code reaches. The three formats around deflate are built, each a module with the same names. Of zstd the reading half is; its writer follows.
+Compression in `std` is written in Kova, not wrapped C: a server needs it on its first day, and it shows what checked code reaches. The three formats around deflate are built, each a module with the same names. `std::zstd` has them too.
 
 - **Whole data goes through a function, a stream through a `Reader` or a `Writer`.** `gzip::decompress(bytes, limit)` takes bytes read by their own source's `read_all`, so a request stays whole for its answer. `gzip::Reader<R>.new(stream, limit)` is a `std::Reader` like any other, for a file, a body or lines. It has no `read_all`: that would be a second way to decode whole data, and would bound only the decoded side.
 - **The limit is on everything a `Reader` gives, set where it is made.** A few KB can decode to gigabytes. A loop that has to count is a loop that can forget to, and its small buffer makes it look safe in review. A stream that may be endless says `u64.MAX`, which a reviewer sees.
@@ -229,7 +229,7 @@ Compression in `std` is written in Kova, not wrapped C: a server needs it on its
 - **Every `read` looks at whether its `io` has stopped, and so does every 64 blocks or members without output.** A 4 KB file can decode to 128 MB from memory, and empty blocks give nothing that a limit could count.
 - **A `Writer` must be ended**, by `finish` or `discard`, as a `std::BufferedWriter` is: it holds up to about 100 KB, and a stream without its end is cut short. `finish` gives the stream back, so that a draft can be finished after it. `flush` ends on a byte boundary where a reader has all that was written so far, and writes nothing if that is nothing new.
 - **Every failure of a `Writer` sticks**, `Cancelled` and `TimedOut` included: part of the output may be lost, and what comes after a gap decodes to nothing.
-- **A level has a name, not a number**: `std::CompressionLevel.Fast` and `.Balanced`, the same for every format to come. A number would promise a scale, and mean another thing in each format. A level is there only while it gives a trade of its own between size and time. There is none above `Balanced` yet: longer searches gave 1% for 1.5 times the time.
+- **A level has a name, not a number**: `std::CompressionLevel.Fast` and `.Balanced`, the same for every format. A number would promise a scale, and mean another thing in each format. A level is there only while it gives a trade of its own between size and time. There is none above `Balanced` yet: longer searches gave 1% for 1.5 times the time.
 - **The bytes written depend only on the input, the level, where `flush` was called and the version of Kova**: not on the CPU, the target or how the input was split into writes, so that something built on two machines comes out the same. Another version may write others. gzip's header has no name and no time.
 - **What doesn't compress hardly grows**: by five bytes in about 32 KiB, and the format's frame. Each block is written as it is, with the fixed codes or with its own, whichever is smallest.
 - **madler/zlib 1.3.1 is what `tools/gzip_fuzz` compares with**: the same accept or refuse, for the same reason, and the same bytes, those before a failure included. Some damage is named earlier than zlib names it: a wrong first byte, the first wrong byte of a checksum, a preset dictionary, and an empty code for the code lengths. zlib takes a match that reaches past the smaller window its header names, and so does `std`.
@@ -237,7 +237,7 @@ Compression in `std` is written in Kova, not wrapped C: a server needs it on its
 
 ## `std::zstd`
 
-Its two names and all that is said of the others above hold for zstd (RFC 8878), but for what the format does differently.
+Its names and all that is said of the others above hold for zstd (RFC 8878), but for what the format does differently.
 
 - **A frame names its own window, and the caller doesn't.** A `Reader` refuses one over 128 MiB as `Unsupported`, as the `zstd` command does by default. A second bare number beside `limit` would be easy to swap with it. Memory follows what was decoded, never the header, so a small file that names a wide window costs nothing, and `limit` bounds it too. `decompress` takes any window: it holds the whole result anyway.
 - **A match farther back than the frame's window is `Corrupt`**, as the RFC has it, and one of exactly the window is right. libzstd doesn't look, and gives wrong bytes for some such frames, depending on how its input was split.
@@ -246,6 +246,9 @@ Its two names and all that is said of the others above hold for zstd (RFC 8878),
 - **The checksum is optional in the format**, and checked where there is one.
 - **libzstd 1.5.7 is what `tools/zstd_fuzz` compares with**, by its stream decoder without the old formats: the same accept or refuse, for the same reason, and the same bytes, those before a failure included. Where libzstd accepts what the RFC forbids, and its fast paths accept what its plain ones don't, the tool says so and expects a refusal.
 - **A `Reader`'s buffer starts over from its front** instead of moving a window down, as moving 8 MiB costs more than it saves. The bytes a match may still need are then in two pieces, and one that begins in the older piece is copied by a path of its own. The buffer grows with the output to the window, one block and 96 bytes; beside it are one compressed block, one block's literals and 15 KiB of tables. While it grows its old and new copies are both there for a moment, and the smaller ones it had stay with the allocator: a program that reads a long file peaks at 4 to 9 MiB over a window of 1 to 128 MiB, 17 MiB for `zstd`'s widest usual one of 8.
+- **What `std` writes is one frame**, with a checksum. `compress` says its size, and so does a `Writer` whose data ends within its first 128 KiB, which then writes the same bytes as `compress`: a reader can reserve what it needs. The window is 512 KiB at `Fast` and 2 MiB at `Balanced`, or the data where that is smaller, so every reader takes it: HTTP's (RFC 9659) allows 8 MiB. No block refers to a dictionary, and none is split for a better code.
+- **The levels are those of libzstd at 1 and 3**: one table of the last place of each hash, or two, of 8 bytes and of 5. The sizes come out about the same. An entry has some bits of the hash beside the place, so a wrong one costs no look at the data. The tables and lists follow the size of the data where it is known, as a body of 1 KiB can't afford to clear 768 KiB.
+- **Every encoder has the same shell.** `codec::Encoded` gathers, writes and ends, for any `codec::Encoder`: deflate's or zstd's. As for reading, only that shell is compiled into a program.
 
 ## Costs accepted
 

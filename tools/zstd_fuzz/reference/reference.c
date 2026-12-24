@@ -866,3 +866,71 @@ int32_t fuzz_expect(uint64_t limit, uint64_t widest, uint64_t *due, int32_t *als
     }
     return outcome;
 }
+
+// Bytes copied from any distance up to a little more than `window`, some of them again and again, a few new ones
+// between: many matches overlap, begin one after another and reach as far as they may.
+static size_t weave(uint8_t *out, size_t size, size_t window)
+{
+    uint32_t longest = 4 + below(60);
+    uint32_t letters = below(3) == 0 ? 1 + below(20) : 256;
+    size_t last = 1;
+    size_t at = 0;
+    while (at < size) {
+        for (uint32_t n = below(4); n > 0 && at < size; n--) {
+            out[at++] = (uint8_t)below(letters);
+        }
+        if (at == 0) {
+            continue;
+        }
+        size_t reach = at < window + 200 ? at : window + 200;
+        size_t back = 1 + below((uint32_t)reach);
+        uint32_t kind = below(6);
+        if (kind == 0) {
+            back = reach - below(reach < 300 ? (uint32_t)reach : 300);
+        } else if (kind < 3) {
+            back = last;
+        } else if (kind == 3) {
+            back = 1 + skewed(reach - 1);
+        }
+        last = back;
+        for (uint32_t n = 3 + below(longest); n > 0 && at < size; n--, at++) {
+            out[at] = out[at - back];
+        }
+    }
+    return at;
+}
+
+size_t fuzz_plain(uint64_t seed, uint8_t *out, size_t room)
+{
+    state = seed;
+    uint32_t kind = below(400);
+    if (kind < 2) {
+        // More than the window of either level, and than an encoder holds.
+        size_t window = kind == 0 ? 512 << 10 : 2048 << 10;
+        size_t size = window + below((uint32_t)window * 5 / 4);
+        return weave(out, size < room ? size : room, window);
+    }
+    if (kind < 60) {
+        return weave(out, skewed(400000), 300000);
+    }
+    uint32_t pieces = below(20) == 0 ? 1 + below(60) : 1;
+    size_t at = 0;
+    for (; pieces > 0; pieces--) {
+        size_t size = make_plain();
+        if (size > room - at) {
+            size = room - at;
+        }
+        memcpy(out + at, plain, size);
+        at += size;
+        // Zeros, or the same again, from anywhere before.
+        size_t more = below(4) == 0 ? skewed(300000) : 0;
+        if (more > room - at) {
+            more = room - at;
+        }
+        size_t back = below(2) == 0 ? skewed(at) : 0;
+        for (; more > 0; more--, at++) {
+            out[at] = back == 0 ? 0 : out[at - back];
+        }
+    }
+    return at;
+}

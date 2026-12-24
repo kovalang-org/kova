@@ -1,0 +1,346 @@
+// The literals of a zstd block being written: which Huffman code they take, how the block says it, and
+// their bits (RFC 8878 3.1.1.3.1 and 4.2).
+import std
+import std::codec
+import std::mem
+
+// The Huffman code the last blocks were written in.
+struct LiteralCodes {
+    // Of each byte, its code in the highest bits, and in the lowest 8 how many they are: 0 where it has
+    // no code.
+    entries: List<u64>,
+    // The same for the code being chosen.
+    next: List<u64>,
+}
+
+fn LiteralCodes.new() LiteralCodes {
+    return LiteralCodes{ entries: List<u64>.new(), next: List<u64>.new() }
+}
+
+// How often each byte comes in `bytes`. Where there are many, four counts are kept side by side:
+// one that comes twice in a row would else wait for its own last count.
+fn count_bytes(bytes: []u8) [256]u32 {
+    if bytes.len() >= 1500 {
+        return count_many(bytes)
+    }
+    var counts = [256]u32.filled(0)
+    for byte in bytes {
+        counts[usize(byte)] +%= 1
+    }
+    return counts
+}
+
+fn count_many(bytes: []u8) [256]u32 {
+    var counts = [1024]u32.filled(0)
+    let words: usize = bytes.len() / 8
+    for i in 0..<words {
+        let at: usize = i *% 8
+        let word: u64 = u64.from_little_endian(bytes[at..<(at +% 8)])
+        counts[usize(u8.wrap(word))] +%= 1
+        counts[256 + usize(u8.wrap(word >> 8))] +%= 1
+        counts[512 + usize(u8.wrap(word >> 16))] +%= 1
+        counts[768 + usize(u8.wrap(word >> 24))] +%= 1
+        counts[usize(u8.wrap(word >> 32))] +%= 1
+        counts[256 + usize(u8.wrap(word >> 40))] +%= 1
+        counts[512 + usize(u8.wrap(word >> 48))] +%= 1
+        counts[768 + usize(u8.wrap(word >> 56))] +%= 1
+    }
+    for byte in bytes[(words * 8)..] {
+        counts[usize(byte)] +%= 1
+    }
+    var all = [256]u32.filled(0)
+    for i in 0..<256 {
+        all[i] = counts[i] +% counts[256 + i] +% counts[512 + i] +% counts[768 + i]
+    }
+    return all
+}
+
+// How a block says it has its literals.
+const LITERALS_RAW: u64 = 0
+const LITERALS_SINGLE: u64 = 1
+const LITERALS_NEW: u64 = 2
+const LITERALS_LAST: u64 = 3
+
+// Writes the literals `bytes`, or as many of them raw, to `out` from `at` on, and gives where they end.
+fn (c: mut LiteralCodes)->write(bytes: []u8, out: mut []u8, at: usize) usize {
+    let count: usize = bytes.len()
+    if count < 32 {
+        return write_plain(bytes, LITERALS_RAW, mut out, at)
+    }
+    let counts: [256]u32 = count_bytes(bytes)
+    var most: u32 = 0
+    var last: usize = 0
+    for byte, times in counts {
+        if times != 0 {
+            last = byte
+            if times > most {
+                most = times
+            }
+        }
+    }
+    if usize(most) == count {
+        return write_plain(bytes[..<1], LITERALS_SINGLE | (u64(count) << 2), mut out, at)
+    }
+    if usize(most) <= count / 128 + 4 {
+        return write_plain(bytes, LITERALS_RAW, mut out, at)
+    }
+    // The sizes in bytes.
+    let gain: usize = count / 64 + 2
+    var head: usize = 3
+    if count >= 16 * 1024 {
+        head = 5
+    } else if count >= 1024 {
+        head = 4
+    }
+    let from: usize = at + head
+    let again: usize = code_size(c.entries, counts[..=last])
+    var lengths = [256]u8.filled(0)
+    var bits: usize = bit_length(u32.wrap(count - 1)) - 2
+    if bits > LONGEST {
+        bits = LONGEST
+    }
+    if bits < bit_length(u32(last)) + 1 {
+        bits = bit_length(u32(last)) + 1
+    }
+    codec::choose_lengths(counts[..<(last + 1)], bits, mut lengths[..<(last + 1)])
+    if c.next.len() == 0 {
+        c.next = List<u64>.filled(256, 0)
+    }
+    let said: usize = write_lengths(lengths[..=last], mut out, from)
+    fill_codes(lengths[..=last], mut c.next)
+    let new: usize = code_size(c.next, counts[..=last])
+    var end: usize = from
+    var kind: u64 = LITERALS_LAST
+    if said != 0 && said - from + new < again {
+        if said - from + new + gain > count {
+            return write_plain(bytes, LITERALS_RAW, mut out, at)
+        }
+        kind = LITERALS_NEW
+        end = said
+        mem::swap(mut c.entries, mut c.next)
+    } else if again + gain > count {
+        return write_plain(bytes, LITERALS_RAW, mut out, at)
+    }
+    var form: u64 = 0
+    if count < 256 {
+        end = write_stream(c.entries, bytes, mut out, end)
+    } else {
+        form = u64(head - 2)
+        let table: usize = end
+        let part: usize = (count + 3) / 4
+        end += 6
+        for i in 0..<3 {
+            let begin: usize = end
+            end = write_stream(c.entries, bytes[(i * part)..<(i * part + part)], mut out, begin)
+            put_little(mut out, table + i * 2, u64(end - begin), 2)
+        }
+        end = write_stream(c.entries, bytes[(3 * part)..], mut out, end)
+    }
+    let size: usize = end - from
+    let width: u64 = [_]u64([10, 14, 18])[head - 3]
+    let word: u64 = kind | (form << 2) | (u64(count) << 4) | (u64(size) << (4 + width))
+    put_little(mut out, at, word, head)
+    return end
+}
+
+// Writes literals that have no code. For one that is repeated `kind` has how often, from bit 2 on.
+fn write_plain(bytes: []u8, kind: u64, out: mut []u8, at: usize) usize {
+    var count: u64 = u64(bytes.len())
+    if kind != LITERALS_RAW {
+        count = kind >> 2
+    }
+    var to: usize = at
+    let least: u64 = kind & 3
+    if count < 32 {
+        to = put_little(mut out, to, least | (count << 3), 1)
+    } else if count < 4096 {
+        to = put_little(mut out, to, least | (1 << 2) | (count << 4), 2)
+    } else {
+        to = put_little(mut out, to, least | (3 << 2) | (count << 4), 3)
+    }
+    out[to..<(to + bytes.len())] = bytes
+    return to + bytes.len()
+}
+
+// How many bytes the literals counted take in a code, about, or `NEVER` if it lacks one of them.
+fn code_size(entries: []u64, counts: []u32) usize {
+    if entries.len() == 0 {
+        return NEVER
+    }
+    var bits: usize = 0
+    var lacks: bool = false
+    for byte, times in counts {
+        let n: u64 = entries[byte] & 63
+        bits +%= usize(n) *% usize(times)
+        if n == 0 && times != 0 {
+            lacks = true
+        }
+    }
+    if lacks {
+        return NEVER
+    }
+    // An end for each stream, and where the first three end.
+    return bits / 8 + 10
+}
+
+// Says the code with these lengths, the last of which is of a byte that has one, to `out` from `at` on,
+// and gives where that ends, or 0 if there is no way to say it.
+fn write_lengths(lengths: []u8, out: mut []u8, at: usize) usize {
+    let last: usize = lengths.len() - 1
+    var most: u8 = 0
+    for n in lengths {
+        if n > most {
+            most = n
+        }
+    }
+    // What is said are weights: 0 for no code, 1 for the longest one, and one more for each bit
+    // less. The last one follows from the others.
+    var weights = [256]u8.filled(0)
+    var counts = [16]u32.filled(0)
+    for i in 0..<last {
+        if lengths[i] != 0 {
+            weights[i] = most + 1 - lengths[i]
+        }
+        counts[usize(weights[i])] += 1
+    }
+    let end: usize = write_weights(weights[..<last], counts, mut out, at + 1)
+    if end != 0 && (last > 128 || end - at - 1 < (last + 1) / 2) && end - at - 1 < 128 {
+        out[at] = u8(end - at - 1)
+        return end
+    }
+    if last > 128 {
+        return 0
+    }
+    out[at] = u8(127 + last)
+    for i in 0..<((last + 1) / 2) {
+        out[at + 1 + i] = (weights[i * 2] << 4) | weights[i * 2 + 1]
+    }
+    return at + 1 + (last + 1) / 2
+}
+
+// Writes the weights in an FSE code of their own, by two states in turn, to `out` from `at` on.
+// Gives where they end, or 0 if they are all the same. At most 19 bits are held at once: 7,
+// and two states of 6.
+fn write_weights(weights: []u8, counts: [16]u32, out: mut []u8, at: usize) usize {
+    let total: usize = weights.len()
+    var last: usize = 0
+    for weight, count in counts {
+        if count != 0 {
+            last = weight
+        }
+        if usize(count) == total {
+            return 0
+        }
+    }
+    let log: usize = states_log(total, last, 6)
+    var parts = [16]u16.filled(0)
+    share_states(counts, total, log, mut parts)
+    let from: usize = write_parts(parts, log, mut out, at)
+    var entries = [16]u64.filled(0)
+    var states = [64]u16.filled(0)
+    build_coder(parts, log, 0, mut entries, mut states)
+    var to: Bits = Bits.new(from)
+    // The state of the even ones, and that of the odd ones; each begins with its last one.
+    var even: u64 = 0
+    var odd: u64 = 0
+    var i: usize = total
+    for i > 0 {
+        i -= 1
+        let entry: u64 = entries[usize(weights[i])]
+        if i % 2 == 0 {
+            if i + 2 >= total {
+                even = first_state(states, entry)
+                continue
+            }
+            let n: u64 = bits_of_state(entry, even)
+            to->add(even & ((u64(1) << n) - 1), n)
+            even = state_after(states, entry, even, n)
+        } else {
+            if i + 2 >= total {
+                odd = first_state(states, entry)
+                continue
+            }
+            let n: u64 = bits_of_state(entry, odd)
+            to->add(odd & ((u64(1) << n) - 1), n)
+            odd = state_after(states, entry, odd, n)
+        }
+        to->flush(mut out)
+    }
+    let mask: u64 = (u64(1) << u64(log)) - 1
+    to->add(odd & mask, u64(log))
+    to->add(even & mask, u64(log))
+    to->flush(mut out)
+    return to->close(mut out)
+}
+
+// Makes the code of each byte from the lengths: the longest ones come first, from 0 up.
+fn fill_codes(lengths: []u8, entries: mut []u64) {
+    var counts = [16]u64.filled(0)
+    for n in lengths {
+        counts[usize(n)] += 1
+    }
+    counts[0] = 0
+    // The next code of each length.
+    var next = [16]u64.filled(0)
+    var code: u64 = 0
+    for n in (1..<16).reversed() {
+        next[n] = code
+        code = (code + counts[n]) >> 1
+    }
+    for byte, n in lengths {
+        var entry: u64 = 0
+        if n != 0 {
+            entry = (next[usize(n)] << (64 - u64(n))) | u64(n)
+            next[usize(n)] += 1
+        }
+        entries[byte] = entry
+    }
+    for entry in mut entries[lengths.len()..] {
+        entry.* = 0
+    }
+}
+
+// Writes the codes of `bytes`, the last one's first, as a reader begins at the end. Gives where
+// they end.
+fn write_stream(entries0: []u64, bytes: []u8, out: mut []u8, at: usize) usize {
+    let entries: []u64 = entries0[..<256]
+    // New bits go in from the top, and what is below the `held` ones is of no account. Four codes are
+    // 44 bits at most, and up to 7 are held before them; after the first three, 33. So the word
+    // never fills up, which `64 - held` and the 1 that ends the bits need.
+    var word: u64 = 0
+    var held: u64 = 0
+    var to: usize = at
+    var left: usize = bytes.len()
+    for left % 4 != 0 {
+        left -= 1
+        let entry: u64 = entries[usize(bytes[left])]
+        word = (word >> (entry & 63)) | (entry & 0xFFE0_0000_0000_0000)
+        held +%= entry & 63
+    }
+    for {
+        if held > 7 {
+            codec::put_word(mut out, to, word >> (64 - held))
+            to += usize(held >> 3)
+            held &= 7
+        }
+        if left < 4 {
+            break
+        }
+        let some: u32 = u32.from_little_endian(bytes[(left - 4)..<left])
+        left -= 4
+        let a: u64 = entries[usize(u8.wrap(some >> 24))]
+        let b: u64 = entries[usize(u8.wrap(some >> 16))]
+        let c: u64 = entries[usize(u8.wrap(some >> 8))]
+        let d: u64 = entries[usize(u8.wrap(some))]
+        word = (word >> (a & 63)) | (a & 0xFFE0_0000_0000_0000)
+        word = (word >> (b & 63)) | (b & 0xFFE0_0000_0000_0000)
+        word = (word >> (c & 63)) | (c & 0xFFE0_0000_0000_0000)
+        word = (word >> (d & 63)) | (d & 0xFFE0_0000_0000_0000)
+        held +%= (a & 63) +% (b & 63) +% (c & 63) +% (d & 63)
+    }
+    // The 1 that says where the bits end.
+    word = (word >> 1) | (1 << 63)
+    held += 1
+    codec::put_word(mut out, to, word >> (64 - held))
+    return to + usize((held + 7) >> 3)
+}

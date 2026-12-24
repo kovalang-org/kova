@@ -1,0 +1,347 @@
+// The search for matches: an earlier place with the same bytes, by a table of the last place of
+// each hash.
+import std
+import std::math
+import std::simd
+
+// The least that is a match.
+const SHORTEST: usize = 4
+
+// An entry of a table is a place, and below it some more bits of the hash, which say almost always
+// whether the bytes there are the same without a look at them. 0 is a place too, the first one; all are
+// compared before they are used.
+
+// A table for data of `size` bytes has two entries for each of them, at most `1 << most`. It gives the
+// logarithm of how many.
+fn table_bits(size: usize, most: usize) usize {
+    return math::max(math::min(bit_length(u32.wrap(math::min(size, 1 << 30))) + 1, most), 6)
+}
+
+// What brings a hash to a slot of `table`.
+fn shift_of(table: []u32) u64 {
+    return 65 - u64(bit_length(u32.wrap(table.len())))
+}
+
+// The table at `Fast`.
+const FAST_BITS: usize = 14
+const FAST_TAG: u32 = 12
+const FAST_WINDOW: usize = 512 * 1024
+
+// The hash of the first bytes of a word, all but the last `drop` bits of it.
+fn hash_first(word: u64, drop: u64) u64 {
+    return (word << (drop & 63)) *% 0x9E37_79B1_85EB_CA87
+}
+
+// At `Fast` it is of 6 bytes, or of 5 where the data is small: there are fewer matches to choose from.
+fn fast_drop(table: []u32) u64 {
+    if table.len() < (1 << FAST_BITS) {
+        return 24
+    }
+    return 16
+}
+
+fn load_eight(view: []u8, at: usize) u64 {
+    return u64.from_little_endian(view[at..][..<8])
+}
+
+fn load_four(view: []u8, at: usize) u32 {
+    return u32.from_little_endian(view[at..][..<4])
+}
+
+// How many bytes at `a` and `b`, a later place, are the same, up to the end of `view`.
+fn common(view: []u8, a: usize, b: usize) usize {
+    let y: []u8 = view[b..]
+    let x: []u8 = view[a..][..<y.len()]
+    var n: usize = 0
+    for n +% 16 <= y.len() {
+        let same: mask8x16 = u8x16.load(x[n..][..<16]) == u8x16.load(y[n..][..<16])
+        let differs: ?usize = (~same).first()
+        if differs != null {
+            return n +% differs
+        }
+        n +%= 16
+    }
+    for n < y.len() && x[n] == y[n] {
+        n +%= 1
+    }
+    return n
+}
+
+// How many bytes just before `a` and `b`, a later place, are the same, at most `most`.
+fn common_before(view: []u8, a: usize, b: usize, most: usize) usize {
+    let x: []u8 = view[..<a]
+    let y: []u8 = view[..<b]
+    var n: usize = 0
+    for n < most && x[a -% n -% 1] == y[b -% n -% 1] {
+        n +%= 1
+    }
+    return n
+}
+
+// Finds the sequences of what `view` has from `from` on, and gives where they end: before its end
+// if there is no room for more of them.
+fn (z: mut BlockEncoder)->find_fast(view: []u8, from: usize) usize {
+    let table: mut []u32 = mut z.places[..<z.places.len()]
+    let shift: u64 = shift_of(table)
+    let drop: u64 = fast_drop(table)
+    let sequences: mut []u64 = mut z.sequences[..<z.sequences.len()]
+    // Where a match is found from this place on, its distance is within the window anywhere in the block.
+    let floor: usize = less(view.len(), FAST_WINDOW)
+    let limit: usize = less(view.len(), 16)
+    var rep: usize = z.near[0]
+    var other: usize = z.near[1]
+    var count: usize = 0
+    var start: usize = from
+    var at: usize = math::max(from, 1)
+    for count < sequences.len() {
+        // Two places at a time, which one load serves, and between them the last distance. Bytes whose
+        // hash and tag are the same nearly always are, so that is all that is looked at here.
+        var place: usize = 0
+        for at < limit {
+            let word: u64 = load_eight(view, at)
+            let hash: u64 = hash_first(word, drop)
+            let slot: usize = usize(hash >> (shift & 63))
+            let mark: u32 = fast_mark(at, hash)
+            let entry: u32 = table[slot]
+            table[slot] = mark
+            if ((entry ^ mark) & 0xFFF) == 0 {
+                place = usize(entry >> FAST_TAG)
+                break
+            }
+            at +%= 1
+            let next_hash: u64 = hash_first(word >> 8, drop)
+            let next_slot: usize = usize(next_hash >> (shift & 63))
+            let next_mark: u32 = fast_mark(at, next_hash)
+            let next_entry: u32 = table[next_slot]
+            table[next_slot] = next_mark
+            place = at -% rep
+            if load_four(view, place) == u32.wrap(word >> 8) {
+                break
+            }
+            if ((next_entry ^ next_mark) & 0xFFF) == 0 {
+                place = usize(next_entry >> FAST_TAG)
+                break
+            }
+            at +%= 1 +% ((at -% start) >> 6)
+        }
+        if at >= limit {
+            break
+        }
+        var length: usize = 0
+        if place >= floor {
+            length = common(view, place, at)
+        }
+        if length < SHORTEST {
+            at += 1
+            continue
+        }
+        let more: usize = common_before(view, place, at, math::min(at - start, place))
+        let begin: usize = at - more
+        let distance: usize = at - place
+        var value: usize = distance + 3
+        if distance == rep && begin > start {
+            value = 1
+        } else {
+            if distance == other {
+                value = 1 + usize(u8(begin > start))
+            }
+            other = rep
+            rep = distance
+        }
+        sequences[count] = sequence_of(begin - start, length + more, value)
+        count += 1
+        let after: usize = at + length
+        if after < limit {
+            enter_fast(view, mut table, shift, at + 1)
+            enter_fast(view, mut table, shift, at + 2)
+            enter_fast(view, mut table, shift, after - 2)
+        }
+        at = after
+        start = after
+        for (
+            at < limit
+            && count < sequences.len()
+            && load_four(view, at) == load_four(view, at - other)
+        ) {
+            let again: usize = common(view, at - other, at)
+            let last: usize = rep
+            rep = other
+            other = last
+            enter_fast(view, mut table, shift, at)
+            sequences[count] = sequence_of(0, again, 1)
+            count += 1
+            at += again
+            start = at
+        }
+    }
+    z.near = [rep, other]
+    z.count = count
+    if count == sequences.len() {
+        return start
+    }
+    return view.len()
+}
+
+// `a - b`, or 0 where that is less.
+fn less(a: usize, b: usize) usize {
+    return math::max(a, b) - b
+}
+
+fn enter_fast(view: []u8, table: mut []u32, shift: u64, at: usize) {
+    let hash: u64 = hash_first(load_eight(view, at), fast_drop(table))
+    table[usize(hash >> (shift & 63))] = fast_mark(at, hash)
+}
+
+// What an entry at `Fast` is for the place `at`.
+fn fast_mark(at: usize, hash: u64) u32 {
+    return u32.wrap((u64(at) << u64(FAST_TAG)) | ((hash >> 38) & 0xFFF))
+}
+
+// The tables at `Balanced`: one by the hash of 8 bytes, and one half as large by the hash of 5.
+const LONG_BITS: usize = 17
+const BALANCED_TAG: u32 = 10
+const BALANCED_WINDOW: usize = 2 * 1024 * 1024
+
+fn hash_eight(word: u64) u64 {
+    return word *% 0x9E37_79B1_85EB_CA87
+}
+
+fn hash_five(word: u64) u64 {
+    return (word << 24) *% 0x9E37_79B1_85EB_CA87
+}
+
+// What an entry at `Balanced` is for the place `at`.
+fn balanced_mark(at: usize, hash: u64) u32 {
+    return u32.wrap((u64(at) << u64(BALANCED_TAG)) | ((hash >> 32) & 0x3FF))
+}
+
+fn (z: mut BlockEncoder)->find_balanced(view: []u8, from: usize) usize {
+    let long: mut []u32 = mut z.places[..<z.places.len()]
+    let short: mut []u32 = mut z.short_places[..<z.short_places.len()]
+    let shift: u64 = shift_of(long)
+    let sequences: mut []u64 = mut z.sequences[..<z.sequences.len()]
+    let floor: usize = less(view.len(), BALANCED_WINDOW)
+    let limit: usize = less(view.len(), 16)
+    var rep: usize = z.near[0]
+    var other: usize = z.near[1]
+    var count: usize = 0
+    var start: usize = from
+    var at: usize = math::max(from, 1)
+    for count < sequences.len() {
+        var place: usize = 0
+        // Where the last place with the same 5 bytes is, if the same 8 have none.
+        var near: usize = 0
+        for at < limit {
+            let word: u64 = load_eight(view, at)
+            let long_hash: u64 = hash_eight(word)
+            let long_slot: usize = usize(long_hash >> (shift & 63))
+            let long_mark: u32 = balanced_mark(at, long_hash)
+            let long_entry: u32 = long[long_slot]
+            long[long_slot] = long_mark
+            let hash: u64 = hash_five(word)
+            let slot: usize = usize(hash >> ((shift +% 1) & 63))
+            let mark: u32 = balanced_mark(at, hash)
+            let entry: u32 = short[slot]
+            short[slot] = mark
+            if load_four(view, at +% 1 -% rep) == u32.wrap(word >> 8) {
+                at +%= 1
+                place = at -% rep
+                break
+            }
+            if ((long_entry ^ long_mark) & 0x3FF) == 0 {
+                place = usize(long_entry >> BALANCED_TAG)
+                break
+            }
+            if ((entry ^ mark) & 0x3FF) == 0 {
+                near = usize(entry >> BALANCED_TAG)
+                break
+            }
+            at +%= 1 +% ((at -% start) >> 8)
+        }
+        if at >= limit {
+            break
+        }
+        var length: usize = 0
+        if near != 0 {
+            place = near
+            // A longer one may begin at the next place.
+            let hash: u64 = hash_eight(load_eight(view, at + 1))
+            let mark: u32 = balanced_mark(at + 1, hash)
+            let entry: u32 = long[usize(hash >> (shift & 63))]
+            if ((entry ^ mark) & 0x3FF) == 0 {
+                let far: usize = usize(entry >> BALANCED_TAG)
+                if far >= floor {
+                    length = common(view, far, at + 1)
+                }
+            }
+            var n: usize = 0
+            if place >= floor {
+                n = common(view, place, at)
+            }
+            if n >= length {
+                length = n
+            } else {
+                place = usize(entry >> BALANCED_TAG)
+                at += 1
+            }
+        } else if place >= floor {
+            length = common(view, place, at)
+        }
+        if length < SHORTEST {
+            at += 1
+            continue
+        }
+        let more: usize = common_before(view, place, at, math::min(at - start, place))
+        let begin: usize = at - more
+        let distance: usize = at - place
+        var value: usize = distance + 3
+        if distance == rep && begin > start {
+            value = 1
+        } else {
+            if distance == other {
+                value = 1 + usize(u8(begin > start))
+            }
+            other = rep
+            rep = distance
+        }
+        sequences[count] = sequence_of(begin - start, length + more, value)
+        count += 1
+        let after: usize = at + length
+        if after < limit {
+            enter_balanced(view, mut long, mut short, shift, at + 2)
+            enter_balanced(view, mut long, mut short, shift, after - 2)
+            enter_balanced(view, mut long, mut short, shift, after - 1)
+        }
+        at = after
+        start = after
+        for (
+            at < limit
+            && count < sequences.len()
+            && load_four(view, at) == load_four(view, at - other)
+        ) {
+            let again: usize = common(view, at - other, at)
+            let last: usize = rep
+            rep = other
+            other = last
+            enter_balanced(view, mut long, mut short, shift, at)
+            sequences[count] = sequence_of(0, again, 1)
+            count += 1
+            at += again
+            start = at
+        }
+    }
+    z.near = [rep, other]
+    z.count = count
+    if count == sequences.len() {
+        return start
+    }
+    return view.len()
+}
+
+fn enter_balanced(view: []u8, long: mut []u32, short: mut []u32, shift: u64, at: usize) {
+    let word: u64 = load_eight(view, at)
+    let long_hash: u64 = hash_eight(word)
+    long[usize(long_hash >> (shift & 63))] = balanced_mark(at, long_hash)
+    let hash: u64 = hash_five(word)
+    short[usize(hash >> ((shift + 1) & 63))] = balanced_mark(at, hash)
+}

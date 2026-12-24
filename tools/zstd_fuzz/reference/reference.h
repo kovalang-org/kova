@@ -24,3 +24,6 @@ int32_t fuzz_expect(uint64_t limit, uint64_t widest, uint64_t *due, int32_t *als
 
 // How often each kind above was seen.
 uint64_t fuzz_seen(int32_t kind);
+
+// Puts plain data number `seed`, for an encoder, in `out`, and gives its length.
+size_t fuzz_plain(uint64_t seed, uint8_t *out, size_t room);

@@ -358,7 +358,9 @@ def check(format, encoded, plain):
     """Whether the format's reference decoder gives the plain bytes back."""
     with tempfile.TemporaryDirectory(dir='/var/tmp', prefix='kova-compression-') as scratch:
         reference = driver('zlib' if format == 'gzip' else 'zstd-base')
-        same(code(reference, 'decode', 'fresh', 0, 0, scratch, encoded), plain, f'{format} encoder')
+        # A zstd stream needn't say how much it decodes to, which that driver's `fresh` has to know.
+        mode = 'stream' if format == 'zstd' else 'fresh'
+        same(code(reference, 'decode', mode, 0, 0, scratch, encoded), plain, f'{format} encoder')
 
 
 def measure(program, row, files, plain, reps):
@@ -371,6 +373,8 @@ def measure(program, row, files, plain, reps):
         def once(rounds):
             result = {}
             task = 'decode-raw' if row['format'] == 'raw' else row['task']
+            if row['codec'].endswith('-zstd'):
+                task += '-zstd'
             made = code(program, task, row['mode'], row['level'], rounds, out, files,
                         run=lambda *command: result.update(counted(stat, usage, *command)))
             if row['task'] == 'encode':
@@ -423,7 +427,10 @@ def launcher():
 
 def wanted(args):
     """Every row there is to measure, less those the choices leave out."""
-    codecs = {name: CODECS[name] for name in MEASURED} | ({args.name: Codec(GZIP, 'kova', ('fast', 'balanced'))} if args.kova else {})
+    codecs = {name: CODECS[name] for name in MEASURED}
+    if args.kova:
+        codecs |= {args.name + suffix: Codec(formats, 'kova', ('fast', 'balanced'))
+                   for suffix, formats in (('', GZIP), ('-zstd', ZSTD))}
     for name, codec in codecs.items():
         kova = codec.driver == 'kova'
         for data, kind in KINDS.items():

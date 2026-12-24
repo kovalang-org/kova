@@ -1,9 +1,22 @@
-// The writing half of what the formats around deflate share: `compress` for whole data, and
-// `Encoded`, all that a `Writer` holds beside its stream.
+// The writing half of what the formats share: `Encoded`, all that a `Writer` holds beside its stream,
+// and `compress`, deflate's for whole data.
 import std
 import std::os
 
-// What a format has before and after its deflated data.
+// A format's encoder: slices in and out, no I/O.
+pub interface Encoder {
+    fn Self.new(level: std::CompressionLevel) Self
+    // Takes as much of `bytes` as there is room for, and gives how much. Once it takes less than all,
+    // `step` makes room.
+    fn (e: mut Self)->take(bytes: []u8) usize
+    // Writes to `out` from `at` on, as much as `upto` asks for. `Halt.Output` if it needs more
+    // room, which is at most `room()`; else `Halt.Input`, or `Halt.End` after the data's end.
+    fn (e: mut Self)->step(out: mut []u8, at: usize, upto: Upto) Step
+    // How large the next step's `out` should be.
+    fn (e: Self).room() usize
+}
+
+// What a format has before and after its encoded data.
 pub interface Frame {
     // Appends what comes before the data.
     fn (f: Self).head(out: mut List<u8>)
@@ -46,23 +59,27 @@ pub fn compress<F: Frame>(frame: own F, bytes: []u8, level: std::CompressionLeve
     }
 }
 
-// How much a `Writer` gathers before it writes to its stream.
+// How much of deflate a `Writer` gathers before it writes to its stream.
 const OUTPUT: usize = 16 * 1024
 
+pub fn (_: Deflater).room() usize {
+    return OUTPUT
+}
+
 // What a `Writer` holds beside its stream.
-pub struct Encoded<F: Frame> {
+pub struct Encoded<F: Frame, E: Encoder> {
     frame: F,
     level: std::CompressionLevel,
     // Null until there is something to write, so a `Writer` not yet used is small.
-    data: ?Deflater,
+    data: ?E,
     // `output[..<filled]` is still to be written to the stream.
     output: List<u8>,
     filled: usize,
     failed: ?std::IoError,
 }
 
-pub fn Encoded<F>.new(frame: own F, level: std::CompressionLevel) Encoded<F> {
-    return Encoded<F>{
+pub fn Encoded<F, E>.new(frame: own F, level: std::CompressionLevel) Encoded<F, E> {
+    return Encoded<F, E>{
         frame: own frame,
         level: level,
         data: null,
@@ -73,7 +90,7 @@ pub fn Encoded<F>.new(frame: own F, level: std::CompressionLevel) Encoded<F> {
 }
 
 // The `write` of a `Writer` whose stream is `to`.
-pub fn (e: mut Encoded<F>)->write(to: mut std::Writer, bytes: []u8, io: std::Io) !std::IoError {
+pub fn (e: mut Encoded<F, E>)->write(to: mut std::Writer, bytes: []u8, io: std::Io) !std::IoError {
     try e->check(io)
     if bytes.len() == 0 {
         return
@@ -92,7 +109,7 @@ pub fn (e: mut Encoded<F>)->write(to: mut std::Writer, bytes: []u8, io: std::Io)
 
 // Writes all to the stream, up to a byte boundary where a reader has all the plain bytes. Nothing
 // if there is nothing new.
-pub fn (e: mut Encoded<F>)->flush(to: mut std::Writer, io: std::Io) !std::IoError {
+pub fn (e: mut Encoded<F, E>)->flush(to: mut std::Writer, io: std::Io) !std::IoError {
     try e->check(io)
     if e.data != null {
         try e->write_out(mut to, Upto.Flush, io)
@@ -101,7 +118,7 @@ pub fn (e: mut Encoded<F>)->flush(to: mut std::Writer, io: std::Io) !std::IoErro
 }
 
 // Writes the rest and the end of the data to the stream.
-pub fn (e: mut Encoded<F>)->finish(to: mut std::Writer, io: std::Io) !std::IoError {
+pub fn (e: mut Encoded<F, E>)->finish(to: mut std::Writer, io: std::Io) !std::IoError {
     try e->check(io)
     e->begin()
     try e->write_out(mut to, Upto.End, io)
@@ -112,7 +129,7 @@ pub fn (e: mut Encoded<F>)->finish(to: mut std::Writer, io: std::Io) !std::IoErr
 }
 
 // Fails as before, or because `io` stopped.
-fn (e: mut Encoded<F>)->check(io: std::Io) !std::IoError {
+fn (e: mut Encoded<F, E>)->check(io: std::Io) !std::IoError {
     let failed: ?std::IoError = e.failed
     if failed != null {
         return failed
@@ -124,17 +141,16 @@ fn (e: mut Encoded<F>)->check(io: std::Io) !std::IoError {
     }
 }
 
-fn (e: mut Encoded<F>)->begin() {
+fn (e: mut Encoded<F, E>)->begin() {
     if e.data != null {
         return
     }
-    e.data = Deflater.new(e.level)
+    e.data = E.new(e.level)
     e.frame.head(mut e.output)
     e.filled = e.output.len()
-    e.output->append_filled(OUTPUT - e.filled, 0)
 }
 
-fn (e: mut Encoded<F>)->take(bytes: []u8) usize {
+fn (e: mut Encoded<F, E>)->take(bytes: []u8) usize {
     if e.data == null {
         return 0
     }
@@ -145,10 +161,14 @@ fn (e: mut Encoded<F>)->take(bytes: []u8) usize {
 
 // Encodes what it holds as far as `upto` says, and writes to the stream each time the output is
 // full.
-fn (e: mut Encoded<F>)->write_out(to: mut std::Writer, upto: Upto, io: std::Io) !std::IoError {
+fn (e: mut Encoded<F, E>)->write_out(to: mut std::Writer, upto: Upto, io: std::Io) !std::IoError {
     for {
         if e.data == null {
             return
+        }
+        let room: usize = e.data.room()
+        if e.output.len() < room {
+            e.output->append_filled(room - e.output.len(), 0)
         }
         let step: Step = e.data->step(mut e.output, e.filled, upto)
         e.filled += step.wrote
@@ -160,7 +180,7 @@ fn (e: mut Encoded<F>)->write_out(to: mut std::Writer, upto: Upto, io: std::Io) 
     }
 }
 
-fn (e: mut Encoded<F>)->send(to: mut std::Writer, io: std::Io) !std::IoError {
+fn (e: mut Encoded<F, E>)->send(to: mut std::Writer, io: std::Io) !std::IoError {
     if e.filled == 0 {
         return
     }

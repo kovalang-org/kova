@@ -1,0 +1,132 @@
+// The encoder of a zstd stream. It copies its input to a buffer of its own, which holds the window
+// that matches reach into and the block being gathered.
+import std
+import std::codec
+import std::math
+
+struct StreamEncoder implements codec::Encoder {
+    level: std::CompressionLevel,
+    // The window, and from `block` on what isn't encoded yet, up to `filled`: a block at most.
+    buffer: List<u8>,
+    filled: usize,
+    block: usize,
+    // Null until the first block: if the data ends with it, the encoder is one for its size.
+    data: ?BlockEncoder,
+    ended: bool,
+}
+
+fn StreamEncoder.new(level: std::CompressionLevel) StreamEncoder {
+    return StreamEncoder{
+        level: level,
+        buffer: List<u8>.new(),
+        filled: 0,
+        block: 0,
+        data: null,
+        ended: false,
+    }
+}
+
+// The most the buffer has beside the window: the more, the less often the window is moved.
+fn spare_of(level: std::CompressionLevel) usize {
+    if level == std::CompressionLevel.Fast {
+        return 4 * BLOCK
+    }
+    return 6 * BLOCK
+}
+
+fn (s: mut StreamEncoder)->take(bytes: []u8) usize {
+    let n: usize = math::min(s.block + BLOCK - s.filled, bytes.len())
+    let end: usize = s.filled + n
+    let size: usize = s.buffer.len()
+    if size < end {
+        let most: usize = window_of(s.level) + spare_of(s.level)
+        var more: usize = math::max(size, end - size)
+        if size * 4 > most {
+            // Doubled, it would soon grow once more, and the heap keeps what each growth leaves behind.
+            more = most - size
+        }
+        s.buffer->append_filled(more, 0)
+    }
+    s.buffer[s.filled..<end] = bytes[..<n]
+    s.filled = end
+    return n
+}
+
+fn (s: StreamEncoder).room() usize {
+    return block_room(s.filled - s.block) + MOST_HEAD
+}
+
+fn (s: mut StreamEncoder)->step(out: mut []u8, at: usize, upto: codec::Upto) codec::Step {
+    var to: usize = at
+    for {
+        let left: usize = s.filled - s.block
+        let last: bool = upto == codec::Upto.End
+        var halt: ?codec::Halt = null
+        if s.ended {
+            halt = codec::Halt.End
+        } else if (left == 0 && !last) || (left < BLOCK && upto == codec::Upto.Room) {
+            halt = codec::Halt.Input
+        } else if out.len() - to < s.room() {
+            halt = codec::Halt.Output
+        }
+        if halt != null {
+            return codec::Step{ read: 0, wrote: to - at, halt: halt }
+        }
+        if s.data == null {
+            var size: ?usize = null
+            if last {
+                size = left
+            }
+            s.data = BlockEncoder.new(s.level, size)
+            to = write_head(size, window_of(s.level), mut out, to)
+        }
+        to = s->encode_block(last, mut out, to)
+        s->move_down()
+    }
+}
+
+// Encodes what is gathered, or a first part of it.
+fn (s: mut StreamEncoder)->encode_block(last: bool, out: mut []u8, at: usize) usize {
+    if s.data == null {
+        return at
+    }
+    let bytes: []u8 = s.buffer[..<s.filled]
+    let done: Encoded = s.data->encode(bytes, s.block, s.filled, last, mut out, at)
+    s.block += done.read
+    s.ended = last && s.block == s.filled
+    return done.at
+}
+
+// Moves the window and what follows it to the front of the buffer, if there is no room for a block.
+fn (s: mut StreamEncoder)->move_down() {
+    let window: usize = window_of(s.level)
+    if s.block + BLOCK <= window + spare_of(s.level) || s.data == null {
+        return
+    }
+    let gone: usize = s.block - window
+    let left: usize = s.filled - gone
+    s.buffer[..<left] = s.buffer[gone..<s.filled]
+    s.filled = left
+    s.block = window
+    s.data->go_on(gone)
+}
+
+// The checksum that ends a frame.
+struct Checksum implements codec::Frame {
+    sum: Hash64,
+}
+
+fn Checksum.new() Checksum {
+    return Checksum{ sum: Hash64.new() }
+}
+
+// What comes first says whether the data's size is known, so the encoder writes it.
+fn (_: Checksum).head(_: mut List<u8>) {}
+
+fn (c: mut Checksum)->add(bytes: []u8) {
+    c.sum->update(bytes)
+}
+
+fn (c: Checksum).tail(out: mut List<u8>) {
+    out->append(u32.to_little_endian(u32.wrap(c.sum.digest())))
+}
