@@ -40,6 +40,23 @@ A whole check is asked for by an edit of an export or of `main`, by an import th
 
 `src/reuse/` is the file: one for each project, worktree, target and compiler. It is written under another name and renamed, so a reader has a whole file or none. A project keeps the 16 newest for each compiler; a worktree whose own went takes its nearest sibling's. Two checks at once don't wait: one writes. A file that is missing, cut, damaged or made by another compiler is as none, and one that can't be written is left out, both without a message. Every part has a checksum. Offsets are 32 bits; a larger file isn't written.
 
+## Builds
+
+`kova build` and `kova run` rest on the same rule, and nothing else says what is stale. The first build of a program leaves its index and, after it in the same file, the machine code of each definition of its image, with the names that each has (`src/code_store/`). A later build checks a slice, as above, makes code for the bodies that changed or are stale, and links the rest from the file. The product is byte for byte what a clean build makes.
+
+1. `slice/code.kova` turns what is stale for a check into what is stale for code. Code has more in it than messages can tell: how the types it holds are laid out, copied and cleaned up, all the way down, and the line that it panics at. So it adds what holds a changed type at any depth, and bodies of edited files that begin at another line.
+2. `code_store::Store.good` follows that over the names in the code: a definition that nobody can ask for by a row of the index, as an instance or a cleanup, is as good as what it names.
+3. `checker/kept_code.kova` gives the passes over the package the kept definitions in place of bodies, from `main` on. A body that has to be made and isn't in the slice makes the slice grow by it.
+4. `code_reuse.kova` links the kept code and writes the next file.
+
+A build of these keeps nothing, and is a clean one each time:
+
+- one with `--release`, `--no-cache`, a sanitizer, another target than this machine's, or less than 64 KiB of source;
+- a package without a `main`, as nothing of it is linked;
+- a program that exports functions to C: what C calls needs more of the image than its code.
+
+After an edit of a C header all code is made again.
+
 ## When you change the checker
 
 | You add | You also | What stops you if you don't |
