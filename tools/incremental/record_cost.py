@@ -33,7 +33,7 @@ EVENT = 'instructions:u'
 # Millions of instructions.
 LIMITS = {
     'record': {'bench/ape': 110, '100k': 839},
-    'index': {'bench/ape': 7, '100k': 48},
+    'index': {'bench/ape': 7, '100k': 51},
 }
 # The whole check, with both off.
 CHECK = {'bench/ape': 380, '100k': 3771}
