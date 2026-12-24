@@ -431,8 +431,8 @@ def index_faults(command, clean, reused, counts, edit, before=None):
         wrong.append(f'a slice had what it wants: {again[1]}')
     # What looks that don't tell enough may cost has a bound.
     read = [int(share) for share in re.findall(r'^reuse: (?:round \d+, |slice: .*; )(\d+)% of the text', reused.report, re.M)]
-    if os.environ.get('KOVA_LANE_BOUND') and sum(read) > 50:
-        wrong.append(f'the looks at one edit may read half of the program together: they read {read}%')
+    if os.environ.get('KOVA_LANE_BOUND') and sum(read) > (50 if command == 'check' else 100):
+        wrong.append(f'the looks at one edit may read as much as the program has together: they read {read}%')
     looks = 1 + len(re.findall(r'^reuse: round ', reused.report, re.M))
     if edit.looks and command != 'check' and (looks > edit.looks or not counts['linked']):
         wrong.append(f'a slice must have all that is to be made by look {edit.looks} and link the rest: it took {looks}')
@@ -1268,6 +1268,28 @@ def large_file():
     return Program('large file', files, [Edit('one body of a large file', replaced(files, (one, 'return n + 32\n', 'return n + 33\n')), one_body=True)], limits=True)
 
 
+def marked_for_code():
+    """Marked functions that reach C only by the cleanup of what they hold, and are there for their code alone: too many for the first look, which can't tell of them."""
+    def body(name, n, first='', mark='', last='n'):
+        lines = ''.join(f'    if n == {i} {{\n        return n + {n + i}\n    }}\n' for i in range(8))
+        return f'{mark}fn {name}(n: i32) i32 {{\n{first}{lines}    return {last}\n}}\n'
+    item, holders, others = 'src/low/item.kova', [f'holder{i}' for i in range(5)], [f'other{i}' for i in range(10)]
+    files = {'kova.toml': 'name = "marked"\nversion = "0.1.0"\n',
+             'c.h': '#include <stdint.h>\nstatic inline int32_t noted(int32_t n) { return n; }\n',
+             item: 'import std\nimport c\n\npub struct Item implements std::Cleanup {\n    pub n: i32 = 1,\n}\n\npub fn Item.new() Item {\n    return Item{ .. }\n}\n\n'
+             '#c(never_blocks)\nfn (item: mut Item)->cleanup() {\n    item.n = c::noted(item.n)\n}\n',
+             'src/main.kova': 'import std\nimport std::stdout\nimport marked::low\n\n'
+             + '\n'.join([body(name, 10 * i, '    let item = low::Item.new()\n', '#c(never_blocks)\n', 'n + item.n') for i, name in enumerate(holders)]
+                         + [body(name, 100 * i) for i, name in enumerate(others)])
+             + '\nfn main(io: std::Io) !std::IoError {\n    var sum: i32 = 0\n' + ''.join(f'    sum += {name}(1)\n' for name in holders + others)
+             + '    try stdout::print("${sum}\\n", io)\n}\n'}
+    larger = replaced(files, (item, '    pub n: i32 = 1,\n', '    pub n: i32 = 1,\n    more: i64 = 2,\n'))
+    # It has more to clean up, which the first look finds out: it ends before it is known whether there is an error.
+    owns = replaced(files, (item, '    pub n: i32 = 1,\n', '    pub n: i32 = 1,\n    more: String = "some",\n'))
+    return Program('marked for code', files, [Edit('what they hold gets a private field', larger, sliced=True, looks=2),
+                                              Edit('what they hold gets a private field that owns memory', owns, sliced=True, looks=3)], must_build=True, limits=True)
+
+
 def trapped(kova, leads=False):
     """The programs of index_programs.py and far_programs.py. `leads`: with what lets them be built, where that can be."""
     for trap in (*index_programs.traps(), *far_programs.traps()):
@@ -1353,6 +1375,7 @@ def written(kova, commands=('check',), **_):
     yield led_far()
     yield from beside_a_library()
     yield large_file()
+    yield marked_for_code()
     yield passes()
     yield endless()
     yield unread()

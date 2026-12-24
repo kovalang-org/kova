@@ -21,7 +21,7 @@ That a value is compared, hashed, cloned, cleaned up, shown or read from text ha
 
 ## What happens
 
-1. `check_command.kova` takes the index nearest to the program, by the sizes of the files, among those that the project's worktrees left. If more than 1/5 of the text is in files that differ, the whole program is checked, and this worktree leaves an index of its own.
+1. `check_command.kova` takes the index nearest to the program, by the sizes of the files, among those that the project's worktrees left. If more than half of the text is in files that differ, the whole program is checked, and this worktree leaves an index of its own.
 2. `slice/program.kova` makes one list of declarations: the index's *rows* for files whose text is the same, then new rows for edited files.
 3. `slice/changes.kova` compares the edited files' declarations with their old rows; `slice/stale.kova` follows the changes to the stale bodies and heads.
 4. `slice/slice.kova` adds what those rest on, name by name. `slice/cut.kova` parses only the declarations taken, at their places in the file, so messages keep their positions.
@@ -32,7 +32,7 @@ That a value is compared, hashed, cloned, cleaned up, shown or read from text ha
 
 So step 4 is a guess that costs a round when it is wrong. Steps 3 and 6 are rules: if one is wrong, the output is wrong.
 
-A whole check is asked for by an edit of an export or of `main`, by an import that may close a ring or whose module is gone, by other packages or settings (a new `version` in `kova.toml` is one), by a slice of more than 1/5 of the text (1/4 in a later round), and by a few messages: a ring of types, instances without end, a mark for C that can't be proved, a fix that has to be tried.
+A whole check is asked for by an edit of an export or of `main`, by an import that may close a ring or whose module is gone, by other packages or settings (a new `version` in `kova.toml` is one), by a first slice of more than 1/5 of the text, by later ones that would read more than half of it with those before, and by a few messages: a ring of types, instances without end, a mark for C that can't be proved, a fix that has to be tried.
 
 ## The index
 
@@ -46,7 +46,7 @@ A whole check is asked for by an edit of an export or of `main`, by an import th
 
 1. `slice/code.kova` turns what is stale for a check into what is stale for code. Code has more in it than messages can tell: how the types it holds are laid out, copied and cleaned up, all the way down, and the line that it panics at. So it adds what holds a changed type at any depth, and bodies of edited files that begin at another line.
 2. `code_store::Store.good` follows that over the names in the code: a definition that nobody can ask for by a row of the index, as an instance or a cleanup, is as good as what it names.
-3. `checker/kept_code.kova` gives the passes over the package the kept definitions in place of bodies, from `main` on. A body that has to be made and isn't in the slice makes the slice grow by it.
+3. `checker/kept_code.kova` gives the passes over the package the kept definitions in place of bodies, from `main` on. A body that has to be made and isn't in the slice makes the slice grow by it. If a type changed that much of the program has, the bodies to be made again are many, though few of them can say anything new. Where they make the slice more than 1/5 of the text, the first one leaves them out and tells the messages alone; an error ends the build there. It can't prove each mark for C, as the index doesn't tell what a body left out holds. If there is no error, the next has them and proves the marks, up to 3/5 of the text. Over that the whole program is built.
 4. `code_reuse.kova` links the kept code and writes the next file.
 
 A program's code is as large as its image, so worktrees share it. The first build writes a *whole* file for all of them; of many that start at once one writes, and the others build clean without waiting. A worktree writes one of its own only where a check would leave an index (step 8 above, or a whole check), and that is a *small* one, which names a whole one by its digest and rests on it. It has all of the index, which a check compares with, but of the code only the definitions whose bytes aren't those that the whole file has for the same name, and where only bytes within it differ, as a line's number in a body that moved or the place of a field, a patch in place of the code. So a build that had to check everything still leaves a small file. For what differs in nothing it has one bit, and a list of where the whole file's rows are now. `Store.read` makes one store of the two, and nobody after it knows. A small file never rests on a small one. If it would have more than a quarter of the code, it is written whole. `reuse.kova` keeps the whole files that the newest small ones name, up to four, the one used last, and up to four in all those that a worktree started from within a day; a small one whose whole one is gone or damaged is as none.

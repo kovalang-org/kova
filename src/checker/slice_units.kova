@@ -23,6 +23,12 @@ const LEAST_PARTS: usize = 5
 // half a first slice at least, as a small one isn't free: so there are never more than five.
 const LEAST_PARTS_TOGETHER: usize = 2
 
+// A build makes code again of many bodies that can say nothing else than they did, where a type that they have
+// changed. Too large with those, a look has none of them and tells the messages alone. If there is no error, a
+// slice for the code may be so much of the text, in parts of a hundred. Measured, a build costs a tenth of a
+// whole one and about what its share is.
+const MOST_CODE: usize = 60
+
 pub struct SliceUnits {
     // Why the whole program has to be checked instead; then there is no more here.
     pub full: ?String = null,
@@ -65,6 +71,7 @@ pub struct SliceUnits {
 // `before` is what an earlier check of the same edit found. `types` is whether a file that isn't edited
 // may get types written: an error elsewhere kept them out before.
 // `spent` is what looks before this one count for, null if a slice may cost anything.
+// `passed` is whether an earlier look at this edit checked all that it had and found no error.
 // `may_leave` is whether an index has a place to go.
 // `code` is what a build made of the index's program: then the slice has what is to be made of this one.
 // Null if the text of an unchanged file isn't read as it was.
@@ -79,6 +86,7 @@ pub fn slice_units(
     declared: parser::Habits,
     before: own ?slice::Stale,
     spent: ?usize,
+    passed: bool,
     headers_changed: bool,
     types: bool,
     may_leave: bool,
@@ -131,10 +139,13 @@ pub fn slice_units(
     var stale: slice::Stale = slice::Stale.of(mut program, texts, own before)
     // Types written in the text make another edit of it.
     var heads: List<u32> = stale.heads.clone()
+    // Bodies that are there for their code alone.
+    var for_code = List<u32>.new()
     for w in more {
         if w.edit == null || w.edit == stale.edit {
             roots->append(w.bodies.clone())
             heads->append(w.heads.clone())
+            for_code->append(w.code.clone())
         }
     }
     // Whether a program has its `main` is seen in the files themselves (`check_mains`).
@@ -158,14 +169,17 @@ pub fn slice_units(
     if stale.full != null {
         return full_check(stale.full)
     }
-    let kept_code: ?KeptCode
+    var kept_code: ?KeptCode = null
     if code != null {
         let old: slice::StaleCode = program.stale_code(stale, texts, code.places())
         let one: KeptCode = KeptCode.of(own code, own old, program)
         let from_here: List<u32> = starts_of(program, texts, tests)
-        roots->append(one.to_make(program, from_here))
+        for_code->append(one.to_make(program, from_here))
         // Every test is in the image, those that are as they were without their bodies.
-        let has: Set<u32> = Set<u32>.from(roots.clone())
+        var has: Set<u32> = Set<u32>.from(roots.clone())
+        for row in for_code {
+            has->add(row)
+        }
         for row in from_here {
             if program.row(row).kind() != index::Kind.Test.tag() || has.contains(row) {
                 continue
@@ -174,12 +188,10 @@ pub fn slice_units(
             if was_at != null && one.has_test(was_at) {
                 heads->push(row)
             } else {
-                roots->push(row)
+                for_code->push(row)
             }
         }
         kept_code = own one
-    } else {
-        kept_code = null
     }
     // One that leaves an index has all of the edited files. Where that is too much it leaves none, and what
     // the edits add up to is paid for each time, until that is too much too and a whole check leaves one.
@@ -189,30 +201,48 @@ pub fn slice_units(
             edited_text += texts[i].text.len()
         }
     }
-    // The most that a slice may be, and one that leaves an index.
+    // The most that a slice may be, one that leaves an index, and one with what is there for its code.
     let most: usize
     let most_left: usize
+    let most_code: usize
     if spent == null {
         most = usize.MAX
         most_left = usize.MAX
+        most_code = usize.MAX
     } else {
-        if spent == 0 {
-            most = size / LEAST_PARTS
+        most_code = math::min(size / 100 * MOST_CODE, size - math::min(spent, size))
+        if passed {
+            most = most_code
+            most_left = most_code
         } else {
-            let together: usize = size / LEAST_PARTS_TOGETHER
-            most = together - math::min(spent, together)
+            if spent == 0 {
+                most = size / LEAST_PARTS
+            } else {
+                let together: usize = size / LEAST_PARTS_TOGETHER
+                most = together - math::min(spent, together)
+            }
+            most_left = math::min(most, size / LEAST_PARTS)
         }
-        most_left = math::min(most, size / LEAST_PARTS)
     }
-    let larger: ?slice::Slice
-    if may_leave && edited_text <= most_left && program.leaves_index(stale, later, size) {
-        var all_roots: List<u32> = roots.clone()
+    let builds: bool = kept_code != null
+    var with_code: List<u32> = roots.clone()
+    with_code->append(for_code.clone())
+    // What is made again for a type that changed is made again each time, until there is another index.
+    var paid: List<u32> = own later
+    if passed {
+        paid->append(for_code.clone())
+    }
+    var fitting: ?slice::Slice = null
+    var leaves = false
+    if may_leave && edited_text <= most_left && program.leaves_index(stale, paid, size) {
+        var all_roots: List<u32> = with_code.clone()
         all_roots->append(program.rows_of_edited())
         let more_types: List<u32> = program.with_instances_of(stale.types)
         var all_heads: List<u32> = heads.clone()
         all_heads->append(more_types.clone())
-        larger = slice::Slice.of(program, texts, all_roots, all_heads, kept_code != null, most_left)
-        if larger != null {
+        fitting = slice::Slice.of(program, texts, all_roots, all_heads, builds, most_left)
+        if fitting != null {
+            leaves = true
             for i, unit in whole {
                 program.files[i].by_declaration = program.files[i].by_declaration && unit == null
             }
@@ -220,15 +250,23 @@ pub fn slice_units(
             roots = own all_roots
             heads = own all_heads
         }
-    } else {
-        larger = null
     }
-    let leaves: bool = larger != null
-    let fitting: ?slice::Slice
-    if leaves {
-        fitting = own larger
-    } else {
-        fitting = slice::Slice.of(program, texts, roots, heads, kept_code != null, most)
+    if !leaves {
+        let largest: usize
+        if for_code.len() == 0 {
+            largest = most
+        } else {
+            largest = math::max(most, most_code)
+        }
+        fitting = slice::Slice.of(program, texts, with_code, heads, builds, largest)
+        if fitting != null && fitting.size > most {
+            fitting = slice::Slice.of(program, texts, roots, heads, builds, most)
+            if kept_code != null {
+                kept_code.left = own for_code
+            }
+        } else {
+            roots = own with_code
+        }
     }
     if fitting == null {
         return full_check("size")
