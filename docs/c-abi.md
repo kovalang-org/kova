@@ -101,7 +101,7 @@ Read a union member with `u.field`, with no extra mark. All members are one plac
 
 After `.` on a C value, C field names include keywords, fields promoted from anonymous members, and object-like macros that expand to a field path. For an indexed or computed macro, put a `static inline` accessor in `c.h`.
 
-Read or assign a packed field normally. A `mut` argument for an off-alignment field uses a temporary copy and writes it back; taking its address with `ptr::of` is `off-alignment`. Bit-fields and fields without a Kova type can be carried in a whole C value, but need a C accessor to read or change them individually. A struct or union with an unnamed bit-field that GCC and Clang pass differently on the target, as `union { float value; unsigned : 0; }` on Linux, can't cross by value to or from C (`c-by-value`): pass its address, `mut` in Kova and a pointer in C.
+Read or assign a packed field normally. An argument that only reads an off-alignment field, or a slice of it, is an aligned copy. A `mut` argument for an off-alignment field uses a temporary copy and writes it back; taking its address with `ptr::of` is `off-alignment`. Bit-fields and fields without a Kova type can be carried in a whole C value, but need a C accessor to read or change them individually. A struct or union with an unnamed bit-field that GCC and Clang pass differently on the target, as `union { float value; unsigned : 0; }` on Linux, can't cross by value to or from C (`c-by-value`): pass its address, `mut` in Kova and a pointer in C.
 
 ## Raw Pointers
 

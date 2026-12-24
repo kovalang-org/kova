@@ -1,0 +1,128 @@
+//! C can put a field of a struct off its type's alignment, by packing the
+//! struct or by a typedef. A read or write of a lane needs none, but whoever is
+//! given an address may rely on it, a C function first. So where a call, a slice
+//! or a view of an array would take such a place's address to read, it takes
+//! that of an aligned copy, as the checker's rules on these fields assume.
+
+import kova_compiler::checked
+
+// `address`, where the bytes of the value `id` lie, or a copy's.
+fn (w: mut BodyLowering)->aligned_read(
+    m: checked::Module,
+    body: Lowered,
+    id: checked::OccId,
+    address: ValueId,
+    writes: bool,
+) ValueId!LowerFault {
+    // Only C lays a field out off its alignment.
+    if !m.has_records() {
+        return address
+    }
+    let input: checked::ValueRow = try value_of(m.bodies, body, id)
+    if input.backing != checked::Backing.Place {
+        return address
+    }
+    let layout: ?Layout = w.types->layout(m, input.source, checked::Mode.Value)
+    if layout == null || !try w->off_alignment(m, body, input.place, layout.extent().alignment) {
+        return address
+    }
+    if writes {
+        // The checker refuses it or writes a copy back.
+        return LowerFault.BadFacts
+    }
+    let extent: Extent = layout.extent()
+    let copy: ValueId = w.graph->storage(extent.size, extent.alignment)
+    w.graph->expose(copy)
+    if !input.source.is_optional() {
+        w->copy_bytes(copy, address, extent)
+        return copy
+    }
+    // The address of an absent optional is null, and stays so.
+    let held: BlockId = w.graph->block([])
+    let absent: BlockId = w.graph->block([])
+    let done: BlockId = w.graph->block([Lane.Ptr])
+    let nil: ValueId = w.graph->null_address()
+    let some: ValueId = w.graph->compare(Comparison.Ne, address, nil)
+    w.graph->end(Term.Branch{ cond: some, yes: held, no: absent })
+    w.graph->begin(absent)
+    w->jump_with(done, nil)
+    w.graph->begin(held)
+    w->copy_bytes(copy, address, extent)
+    w->jump_with(done, copy)
+    w.graph->begin(done)
+    return ValueId{ index: w.graph.basic(done).params.start }
+}
+
+// Whether something on the way to a place is no multiple of `need`: a field's
+// offset, an array's stride (the index may be any), or the alignment of the
+// type that holds them all.
+fn (w: mut BodyLowering)->off_alignment(
+    m: checked::Module,
+    body: Lowered,
+    first: checked::PlaceId,
+    need: u32,
+) bool!LowerFault {
+    let rows: checked::FactRows = m.bodies.fact_rows()
+    var at: checked::PlaceId = first
+    for {
+        let type: checked::Type = try w.place_source(m, body, at)
+        let place: checked::Place = rows.place(body.facts, at)
+        let part: checked::Projection
+        match place {
+            checked::Place.Projected => part = place.projection
+            _ => return w->looser(m, type, need)
+        }
+        let owner: checked::Type
+        match part.base {
+            checked::ProjectionBase.Place => owner = try w.place_source(m, body, part.base.place)
+            checked::ProjectionBase.Operand => {
+                owner = (try value_of(m.bodies, body, part.base.operand)).source
+            }
+        }
+        // How far into its owner the part may lie; null where it lies apart.
+        var offset: ?u32 = null
+        match part.step {
+            checked::Step.Field => {
+                let member: ?Member = w.types->field(m, owner, part.step.field)
+                if member != null && !member.boxed {
+                    offset = member.offset
+                }
+            }
+            checked::Step.Item => {
+                let run: ?RunLayout = w.types->lower_run(m, owner, checked::Mode.Value)
+                if run != null && run.inline_count != null {
+                    offset = run.stride
+                }
+            }
+            _ => {}
+        }
+        if offset == null {
+            return w->looser(m, type, need)
+        }
+        if offset % need != 0 {
+            return true
+        }
+        match part.base {
+            checked::ProjectionBase.Place => at = part.base.place
+            checked::ProjectionBase.Operand => return w->looser(m, owner, need)
+        }
+    }
+}
+
+// Whether a value of `t` may lie at an address that is no multiple of `need`.
+fn (w: mut BodyLowering)->looser(m: checked::Module, t: checked::Type, need: u32) bool {
+    let layout: ?Layout = w.types->layout(m, t, checked::Mode.Value)
+    return layout != null && layout.extent().alignment % need != 0
+}
+
+fn (w: BodyLowering).place_source(
+    m: checked::Module,
+    body: Lowered,
+    id: checked::PlaceId,
+) checked::Type!LowerFault {
+    let source: ?checked::Type!PlanFault = w.types.plan.place_type(m, body.facts, id)
+    if source.error != null || source == null {
+        return LowerFault.BadFacts
+    }
+    return source
+}
