@@ -191,7 +191,7 @@ class Link:
 
 
 def tree(root, skip=('kova-out', '.git')):
-    return {str(p.relative_to(root)): Link(os.readlink(p)) if p.is_symlink() else p.read_bytes() for p in root.rglob('*')
+    return {str(p.relative_to(root)): Link(os.readlink(p)) if p.is_symlink() else p.read_bytes() for p in sorted(root.rglob('*'))
             if p.is_file() and not set(skip) & set(p.relative_to(root).parts)}
 
 
