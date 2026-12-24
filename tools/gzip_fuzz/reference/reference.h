@@ -24,3 +24,6 @@ size_t fuzz_input(uint64_t seed, int32_t frame, uint8_t *out, size_t room, uint6
 // in `size`.
 int32_t fuzz_reference(int32_t frame, const uint8_t *input, size_t length, uint8_t *out, size_t room,
                        size_t *size);
+
+// Puts plain data number `seed`, for an encoder, in `out`, and gives its length.
+size_t fuzz_plain(uint64_t seed, uint8_t *out, size_t room);

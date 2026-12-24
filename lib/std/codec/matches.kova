@@ -1,0 +1,332 @@
+// The search for matches: which places before this one begin with the same bytes, the nearest
+// first, up to `DEPTH` of them. A match waits for the next place's, which may be better. `Fast`
+// looks at two places and waits for nothing (`fast.kova`).
+import std
+import std::math
+import std::simd
+
+// Places are counted from where the view of the buffer begins, so that they fit in 16 bits; then
+// an index made of one needs no check.
+const VIEW: usize = 65_536 + AHEAD
+// Where the view must go on by a window: a match from the last place before it ends in 16 bits.
+const VIEW_STOP: usize = 65_536 - 264
+
+// The table of places at `Balanced`. For each place in the view, the one before it with the same
+// hash of four bytes; then the last place of each of those hashes, and of each hash of three bytes.
+// 0 is none. An entry may stand for other bytes, so these are always compared.
+const HEADS: usize = 65_536
+const HEAD_BITS: u32 = 15
+const NEAR: usize = HEADS + 32 * 1024
+const NEAR_BITS: u32 = 13
+const PLACES: usize = NEAR + 8 * 1024
+
+// The furthest a match of three bytes is worth its bits.
+const NEAR_REACH: usize = 4096
+
+// How long a search goes on: how many places it looks at, how many for a match better than the one
+// at the place before, and the length that is enough.
+const DEPTH: u32 = 24
+const DEPTH_AFTER: u32 = 6
+const ENOUGH: usize = 128
+
+// Finds literals and matches until `stop`, or until there are `most` sequences.
+fn (z: mut Deflater)->find(stop: usize, most: usize) {
+    for z.at < stop && z.count < most {
+        if z.at - z.view >= VIEW_STOP {
+            z.view += WINDOW
+            if z.level == std::CompressionLevel.Fast {
+                go_on(mut z.places)
+            } else {
+                z.places[..<WINDOW] = z.places[WINDOW..<(2 * WINDOW)]
+                go_on(mut z.places[..<WINDOW])
+                go_on(mut z.places[HEADS..])
+            }
+        }
+        if z.at + SHORTEST > z.filled {
+            // The last bytes of the input are too few for a match.
+            z.part.symbols[usize(z.buffer[z.at])] += 1
+            z.at += 1
+            z.run += 1
+            continue
+        }
+        let last: usize = math::min(stop, z.filled + 1 - SHORTEST)
+        let limit: usize = math::min(last - z.view, VIEW_STOP)
+        if z.level == std::CompressionLevel.Fast {
+            z->find_fast(limit, most)
+        } else {
+            z->find_balanced(limit, most)
+        }
+    }
+}
+
+// Takes a window off the places in `table`; those that would lie before the view become 0.
+fn go_on(table: mut []u16) {
+    let window: u16x16 = u16x16.filled(u16(WINDOW))
+    for i in 0..<(table.len() / 16) {
+        let places: mut []u16 = mut table[(i * 16)..<(i * 16 + 16)]
+        simd::saturating_sub(u16x16.load(places), window).store(mut places)
+    }
+}
+
+// `find` within one view, up to `limit` in it, at `Balanced`.
+fn (z: mut Deflater)->find_balanced(limit: usize, most: usize) {
+    let view: []u8 = z.buffer[z.view..][..<VIEW]
+    let places: mut []u16 = mut z.places[..<PLACES]
+    let sequences: mut []u32 = mut z.sequences[..<SEQUENCES]
+    let symbols: mut []u32 = mut z.part.symbols[..<512]
+    let distances: mut []u32 = mut z.part.distances[..<32]
+    let end: usize = z.filled - z.view
+    let dense: bool = z.dense
+    var at: usize = z.at - z.view
+    var start: usize = at - z.run
+    var count: usize = z.count
+    // Each place is looked up while the one before it is searched, so that it is there in time.
+    var slot: usize = slot_of(view, at)
+    var next: usize = usize(places[slot])
+    // Not 0 if `next` has other bytes than `at`.
+    var apart: u32 = word_at(view, next) ^ word_at(view, at)
+    for at < limit && count < most {
+        places[slot] = u16.wrap(at)
+        places[usize(u16.wrap(at))] = u16.wrap(next)
+        slot = slot_of(view, at +% 1)
+        var ahead: usize = usize(places[slot])
+        // The first two may only share the hash. Which it is can't be foretold, so they are passed
+        // over without a branch.
+        if apart != 0 {
+            next = usize(places[usize(u16.wrap(next))])
+        }
+        if word_at(view, next) != word_at(view, at) {
+            next = usize(places[usize(u16.wrap(next))])
+        }
+        apart = word_at(view, ahead) ^ word_at(view, at +% 1)
+        var floor: usize = floor_of(at)
+        var close: usize = 0
+        if dense {
+            close = enter_near(view, mut places, at)
+        }
+        var found: u32 = 0
+        if next > floor {
+            found = search(view, places, at, next, floor, z.shortest - 1, DEPTH)
+        }
+        if found == 0 && close != 0 && at -% close <= NEAR_REACH {
+            if ((word_at(view, close) ^ word_at(view, at)) << 8) == 0 {
+                found = (3 << 16) | u32.wrap(at -% close)
+            }
+        }
+        if found == 0 {
+            symbols[usize(view[usize(u16.wrap(at))])] +%= 1
+            at +%= 1
+            next = ahead
+            // The longer nothing is found, the more places are passed over: so data that doesn't
+            // compress takes a quarter of the time.
+            let over: usize = math::min(math::min((at -% start) / 128, 16), limit -% at)
+            if over != 0 {
+                for _ in 0..<over {
+                    enter(view, mut places, at)
+                    symbols[usize(view[usize(u16.wrap(at))])] +%= 1
+                    at +%= 1
+                }
+                slot = slot_of(view, at)
+                next = usize(places[slot])
+                apart = word_at(view, next) ^ word_at(view, at)
+            }
+            continue
+        }
+        // A better match at the next place is worth a literal.
+        var from: usize = at
+        for {
+            at +%= 1
+            if (found >> 16) >= u32(ENOUGH) || at >= limit {
+                break
+            }
+            next = ahead
+            places[slot] = u16.wrap(at)
+            places[usize(u16.wrap(at))] = u16.wrap(next)
+            slot = slot_of(view, at +% 1)
+            ahead = usize(places[slot])
+            if dense {
+                enter_near(view, mut places, at)
+            }
+            floor = floor_of(at)
+            if next <= floor {
+                at +%= 1
+                break
+            }
+            let least: usize = math::max(usize(found >> 16) -% 1, 3)
+            let better: u32 = search(view, places, at, next, floor, least, DEPTH_AFTER)
+            if !is_better(better, found) {
+                at +%= 1
+                break
+            }
+            symbols[usize(view[usize(u16.wrap(from))])] +%= 1
+            from = at
+            found = better
+        }
+        // What lies past the input's end isn't input.
+        let length: usize = math::min(usize(found >> 16), end - from)
+        count = add_match(
+            mut sequences,
+            mut symbols,
+            mut distances,
+            count,
+            from - start,
+            length,
+            found & 0xFFFF,
+        )
+        start = from + length
+        for at < start {
+            enter(view, mut places, at)
+            if dense {
+                enter_near(view, mut places, at)
+            }
+            at +%= 1
+        }
+        slot = slot_of(view, at)
+        next = usize(places[slot])
+        apart = word_at(view, next) ^ word_at(view, at)
+    }
+    z.at = at + z.view
+    z.run = at - start
+    z.count = count
+}
+
+// Whether the match `next`, one place after `found`, saves more than the literal between them
+// costs: as long, it must be four times as near, and each byte more lets it be 16 times as far.
+fn is_better(next: u32, found: u32) bool {
+    if (next >> 16) < (found >> 16) {
+        return false
+    }
+    let more: u32 = math::min((next >> 16) -% (found >> 16), 4)
+    return (next & 0xFFFF) *% 4 <= ((found & 0xFFFF) << (more * 4))
+}
+
+// Appends a match and the literals before it to the `count` sequences there are, counts its
+// symbols, and gives how many sequences there are now.
+fn add_match(
+    sequences: mut []u32,
+    symbols: mut []u32,
+    distances: mut []u32,
+    count: usize,
+    literals: usize,
+    length: usize,
+    distance: u32,
+) usize {
+    var at: usize = count
+    var run: usize = literals
+    for run > RUN {
+        sequences[at] = (u32(RUN) << 23) | NO_MATCH
+        at += 1
+        run -= RUN
+    }
+    let away: u32 = distance -% 1
+    let more: u32 = u32.wrap(length -% 3)
+    sequences[at] = (u32.wrap(run) << 23) | (more << 15) | away
+    symbols[256 + usize(LENGTH_CODES[usize(u8.wrap(more))])] +%= 1
+    distances[distance_place(away)] +%= 1
+    return at + 1
+}
+
+// The last place too far back for a match at `at`.
+fn floor_of(at: usize) usize {
+    if at > WINDOW {
+        return at -% WINDOW
+    }
+    return 0
+}
+
+// Where the last place with the hash of the four bytes at `at` is.
+fn slot_of(view: []u8, at: usize) usize {
+    return HEADS + usize((word_at(view, at) *% 0x9E37_79B1) / (1 << (32 - HEAD_BITS)))
+}
+
+// Puts `at` in the table.
+fn enter(view: []u8, places: mut []u16, at: usize) {
+    let slot: usize = slot_of(view, at)
+    places[usize(u16.wrap(at))] = places[slot]
+    places[slot] = u16.wrap(at)
+}
+
+// Puts `at` in the table by its first three bytes, and gives the last place with the same hash.
+fn enter_near(view: []u8, places: mut []u16, at: usize) usize {
+    let hash: u32 = (word_at(view, at) << 8) *% 0x9E37_79B1
+    let slot: usize = NEAR + usize(hash / (1 << (32 - NEAR_BITS)))
+    let last: u16 = places[slot]
+    places[slot] = u16.wrap(at)
+    return usize(last)
+}
+
+// The longest match at `at` of more than `least` bytes, `length << 16 | distance`, or 0, among
+// `depth` places from `first` on, the nearest first, all after `floor`.
+fn search(
+    view0: []u8,
+    places0: []u16,
+    at: usize,
+    first: usize,
+    floor: usize,
+    least: usize,
+    depth: u32,
+) u32 {
+    let view: []u8 = view0[..<VIEW]
+    let places: []u16 = places0[..<PLACES]
+    let stop: u16 = u16.wrap(floor)
+    var found: u32 = 0
+    var best: usize = least
+    var next: u16 = u16.wrap(first)
+    var left: u32 = depth
+    for {
+        // A longer match has the same bytes where it ends, which few others do.
+        let ends: []u8 = view[(best - 3)..][..<65_540]
+        let tail: u32 = word_of(ends, u16.wrap(at))
+        for word_of(ends, next) != tail {
+            next = places[usize(next)]
+            left -%= 1
+            if next <= stop || left == 0 {
+                return found
+            }
+        }
+        let same: usize = common(view, usize(next), at)
+        if same > best {
+            best = same
+            found = (u32.wrap(same) << 16) | u32.wrap(at -% usize(next))
+            if same >= ENOUGH {
+                return found
+            }
+        }
+        next = places[usize(next)]
+        left -%= 1
+        if next <= stop || left == 0 {
+            return found
+        }
+    }
+}
+
+fn word_of(view: []u8, at: u16) u32 {
+    let from = usize(at)
+    return u32.from_little_endian(view[from..<(from + 4)])
+}
+
+fn word_at(view: []u8, at: usize) u32 {
+    let from = usize(u16.wrap(at))
+    return u32.from_little_endian(view[from..<(from + 4)])
+}
+
+// How many bytes at `a` and `b` are the same, at most `LONGEST`.
+fn common(view0: []u8, a: usize, b: usize) usize {
+    let view: []u8 = view0[..<VIEW]
+    let from = usize(u16.wrap(a))
+    let to = usize(u16.wrap(b))
+    for i in 0..<16 {
+        let n = usize(u8.wrap(i * 16))
+        let p: usize = from + n
+        let q: usize = to + n
+        let x: u8x16 = u8x16.load(view[p..<(p + 16)])
+        let y: u8x16 = u8x16.load(view[q..<(q + 16)])
+        let differs: ?usize = (~(x == y)).first()
+        if differs != null {
+            return n + differs
+        }
+    }
+    let x: u8x16 = u8x16.load(view[(from + 242)..<(from + 258)])
+    let y: u8x16 = u8x16.load(view[(to + 242)..<(to + 258)])
+    return 242 + ((~(x == y)).first() ?? 16)
+}

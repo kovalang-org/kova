@@ -1,0 +1,237 @@
+// Compresses plain data by `compress` and by a `Writer`, in every format and level, and has
+// madler/zlib and `std`'s own decoder read it. However a `Writer`'s input is cut into writes, it
+// has to give the same bytes, and at each flush all that was written has to be there.
+import c
+import std
+import std::gzip
+import std::raw_deflate
+import std::stdout
+import std::zlib
+
+const LEVELS: [2]std::CompressionLevel = [
+    std::CompressionLevel.Fast,
+    std::CompressionLevel.Balanced,
+]
+const PLAIN_ROOM: usize = 4 * 1024 * 1024
+
+// A stream that keeps all it is given.
+struct Kept implements std::Writer {
+    bytes: List<u8>,
+    // How much it had after each write.
+    ends: List<usize>,
+}
+
+fn (k: mut Kept)->write(bytes: []u8, _: std::Io) !std::IoError {
+    k.bytes->append(bytes)
+    k.ends->push(k.bytes.len())
+}
+
+#c(never_blocks)
+fn make_plain(seed: u64, plain: mut []u8) usize {
+    return c::fuzz_plain(seed, mut plain, plain.len())
+}
+
+fn compress(frame: i32, bytes: []u8, level: std::CompressionLevel) List<u8> {
+    if frame == c::FRAME_GZIP {
+        return gzip::compress(bytes, level)
+    }
+    if frame == c::FRAME_ZLIB {
+        return zlib::compress(bytes, level)
+    }
+    return raw_deflate::compress(bytes, level)
+}
+
+fn fuzz_writing(first: u64, count: u64, io: std::Io) !std::IoError {
+    var room = List<u8>.filled(PLAIN_ROOM, 0)
+    var output = List<u8>.filled(PLAIN_ROOM + 1, 0)
+    var bytes_in: u64 = 0
+    var bytes_out: u64 = 0
+    var flushes: usize = 0
+    for seed in first..<(first + count) {
+        let frame = i32(seed % u64(c::FRAMES))
+        let size: usize = make_plain(seed, mut room)
+        let plain: []u8 = room[..<size]
+        var random = Random{ state: seed ^ 0x5A5A }
+        let level: std::CompressionLevel = LEVELS[usize(random->below(u64(LEVELS.len())))]
+        let whole: List<u8> = compress(frame, plain, level)
+        try check(seed, frame, plain, whole, mut output, true, io)
+        // A stored block costs 5, and has 10,000 bytes or more, and a frame at most 18.
+        if whole.len() > size + (size / 10_000 + 1) * 5 + 18 {
+            try fail(seed, plain, "${size} bytes compressed to ${whole.len()}", io)
+        }
+        let back: List<u8>!std::DecompressError = decompress(frame, whole, size)
+        if back.error != null || back != plain {
+            try fail(seed, plain, "std doesn't read what it wrote", io)
+        }
+
+        // Where to flush, and then two ways to cut what is between.
+        var stops = List<usize>.new()
+        var at: usize = 0
+        for random->below(4) != 0 && stops.len() < 20 {
+            at += usize(random->below(u64(size - at) + 1))
+            stops->push(at)
+        }
+        flushes += stops.len()
+        stops->push(size)
+        let one: List<u8> = try written(
+            seed,
+            frame,
+            plain,
+            level,
+            stops,
+            random->below(100_000) + 1,
+            mut output,
+            io,
+        )
+        let two: List<u8> = try written(
+            seed,
+            frame,
+            plain,
+            level,
+            stops,
+            random->below(300) + 20,
+            mut output,
+            io,
+        )
+        if one != two {
+            try fail(seed, plain, "other writes, other bytes", io)
+        }
+        bytes_in += u64(size)
+        bytes_out += u64(whole.len())
+    }
+    try stdout::print(
+        "${count} inputs from ${first}: ${bytes_in} bytes compressed to ${bytes_out}; ${flushes} flushes\n",
+        io,
+    )
+}
+
+// Has zlib read `bytes`: the whole data, or up to a flush.
+fn check(
+    seed: u64,
+    frame: i32,
+    plain: []u8,
+    bytes: []u8,
+    output: mut []u8,
+    ends: bool,
+    io: std::Io,
+) !std::IoError {
+    var size: usize = 0
+    let outcome: Outcome = outcome_of(ask_zlib(frame, bytes, mut output, mut size))
+    var want: Outcome = Outcome.Truncated
+    if ends {
+        want = Outcome.Whole
+    }
+    if outcome != want || output[..<size] != plain {
+        try fail(seed, plain, "zlib reads ${size} bytes: ${outcome}, not ${want}", io)
+    }
+}
+
+// One piece of the input, and whether a flush follows.
+struct Piece {
+    from: usize,
+    to: usize,
+    flush: bool,
+}
+
+// `stops` cut into pieces of at most `most` bytes, some of them empty.
+fn cut(stops: []usize, most: u64, start: u64) List<Piece> {
+    var random = Random{ state: start }
+    var out = List<Piece>.new()
+    var at: usize = 0
+    for i, stop in stops {
+        for at < stop {
+            var to: usize = at + usize(random->below(most + 1))
+            if to > stop {
+                to = stop
+            }
+            out->push(Piece{ from: at, to: to, flush: false })
+            at = to
+        }
+        out->push(Piece{ from: at, to: at, flush: i + 1 < stops.len() })
+    }
+    return out
+}
+
+fn written(
+    seed: u64,
+    frame: i32,
+    plain: []u8,
+    level: std::CompressionLevel,
+    stops: []usize,
+    most: u64,
+    output: mut []u8,
+    io: std::Io,
+) List<u8>!std::IoError {
+    let to = Kept{ bytes: List<u8>.new(), ends: List<usize>.new() }
+    let pieces: List<Piece> = cut(stops, most, seed ^ most)
+    var kept = Kept{ bytes: List<u8>.new(), ends: List<usize>.new() }
+    if frame == c::FRAME_GZIP {
+        var out = gzip::Writer<Kept>.new(own to, level)
+        for p in pieces {
+            try out->write(plain[p.from..<p.to], io)
+            if p.flush {
+                try out->flush(io)
+            }
+        }
+        kept = try (own out).finish(io)
+    } else if frame == c::FRAME_ZLIB {
+        var out = zlib::Writer<Kept>.new(own to, level)
+        for p in pieces {
+            try out->write(plain[p.from..<p.to], io)
+            if p.flush {
+                try out->flush(io)
+            }
+        }
+        kept = try (own out).finish(io)
+    } else {
+        var out = raw_deflate::Writer<Kept>.new(own to, level)
+        for p in pieces {
+            try out->write(plain[p.from..<p.to], io)
+            if p.flush {
+                try out->flush(io)
+            }
+        }
+        kept = try (own out).finish(io)
+    }
+    try check(seed, frame, plain, kept.bytes, mut output, true, io)
+    if stops.len() > 1 {
+        try check_flush(
+            seed,
+            frame,
+            plain,
+            stops[usize(seed) % (stops.len() - 1)],
+            kept,
+            mut output,
+            io,
+        )
+    }
+    return kept.bytes
+}
+
+// At one of the ends of its writes the stream had what decodes to `stop` bytes, and no more.
+fn check_flush(
+    seed: u64,
+    frame: i32,
+    plain: []u8,
+    stop: usize,
+    kept: Kept,
+    output: mut []u8,
+    io: std::Io,
+) !std::IoError {
+    if stop == 0 {
+        return
+    }
+    var low: usize = 0
+    var high: usize = kept.ends.len() - 1
+    for low < high {
+        let middle: usize = (low + high) / 2
+        var size: usize = 0
+        ask_zlib(frame, kept.bytes[..<kept.ends[middle]], mut output, mut size)
+        if size < stop {
+            low = middle + 1
+        } else {
+            high = middle
+        }
+    }
+    try check(seed, frame, plain[..<stop], kept.bytes[..<kept.ends[low]], mut output, false, io)
+}

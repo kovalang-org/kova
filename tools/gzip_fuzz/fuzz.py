@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""Compare the reading of std::gzip, std::zlib and std::raw_deflate with madler/zlib 1.3.1 on made and damaged inputs.
+"""Compare std::gzip, std::zlib and std::raw_deflate with madler/zlib 1.3.1: their reading on made and damaged inputs, and
+with --write what they write, which zlib has to read.
 
-    KOVA=/path/to/kova python3 tools/gzip_fuzz/fuzz.py [--count N] [--first SEED] [--jobs N] [--sanitize]
+    KOVA=/path/to/kova python3 tools/gzip_fuzz/fuzz.py [--count N] [--first SEED] [--jobs N] [--sanitize] [--write]
 
 zlib is downloaded once, checked against its digest and built in a cache outside the repository
 ($XDG_CACHE_HOME/kova/gzip-fuzz). An input is its seed, whose remainder by 3
@@ -62,6 +63,7 @@ def main():
     parser.add_argument('--first', type=int, default=1)
     parser.add_argument('--jobs', type=int, default=max(1, (os.cpu_count() or 2) // 2))
     parser.add_argument('--sanitize', action='store_true')
+    parser.add_argument('--write', action='store_true')
     args = parser.parse_args()
     cache = Path(os.environ.get('XDG_CACHE_HOME', Path.home() / '.cache')) / 'kova/gzip-fuzz'
     kit = zlib(cache)
@@ -78,7 +80,7 @@ def main():
             count = min(share, args.first + args.count - first)
             if count <= 0:
                 return 0, ''
-            ran = subprocess.run([f'{out}/gzip_fuzz', str(first), str(count)], capture_output=True, text=True)
+            ran = subprocess.run([f'{out}/gzip_fuzz', str(first), str(count), *(['write'] if args.write else [])], capture_output=True, text=True)
             return ran.returncode, ran.stdout + ran.stderr
         failed = False
         with ThreadPoolExecutor(jobs) as pool:

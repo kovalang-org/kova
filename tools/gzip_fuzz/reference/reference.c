@@ -72,6 +72,59 @@ static size_t make_plain(void)
     return size;
 }
 
+// Bytes copied from any distance up to a little more than the window, a few new ones between: many
+// matches overlap, begin one after another and reach as far as they may.
+static size_t weave(uint8_t *out, size_t room)
+{
+    size_t size = below(room < 400000 ? room : 400000);
+    uint32_t longest = 4 + below(60);
+    size_t at = 0;
+    while (at < size) {
+        for (uint32_t n = below(4); n > 0 && at < size; n--) {
+            out[at++] = (uint8_t)below(256);
+        }
+        if (at == 0) {
+            continue;
+        }
+        size_t reach = at < 33000 ? at : 33000;
+        size_t back = below(3) == 0 ? reach - below(reach < 300 ? reach : 300) : 1 + below(reach);
+        for (uint32_t n = 3 + below(longest); n > 0 && at < size; n--, at++) {
+            out[at] = out[at - back];
+        }
+    }
+    return at;
+}
+
+// Plain data for an encoder: one piece of `make_plain`, or now and then many, more than an encoder's
+// window and its blocks hold.
+size_t fuzz_plain(uint64_t seed, uint8_t *out, size_t room)
+{
+    state = seed;
+    if (below(16) == 0) {
+        return weave(out, room);
+    }
+    uint32_t pieces = below(20) == 0 ? 1 + below(60) : 1;
+    size_t at = 0;
+    for (; pieces > 0; pieces--) {
+        size_t size = make_plain();
+        if (size > room - at) {
+            size = room - at;
+        }
+        memcpy(out + at, plain, size);
+        at += size;
+        // Zeros, or the same again, from anywhere before.
+        size_t more = below(4) == 0 ? skewed(100000) : 0;
+        if (more > room - at) {
+            more = room - at;
+        }
+        size_t back = below(2) == 0 ? skewed(at) : 0;
+        for (; more > 0; more--, at++) {
+            out[at] = back == 0 ? 0 : out[at - back];
+        }
+    }
+    return at;
+}
+
 // Raw deflate by zlib.
 static size_t write_by_zlib(void)
 {

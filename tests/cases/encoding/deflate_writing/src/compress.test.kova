@@ -1,0 +1,231 @@
+import std
+import std::checksum
+import std::gzip
+import std::raw_deflate
+import std::testing
+import std::zlib
+
+// Compresses `plain` in every format and level, checks that each decodes to it, and gives the
+// largest size as raw deflate.
+fn there_and_back(plain: []u8) usize {
+    var most: usize = 0
+    for level in LEVELS {
+        let raw: List<u8> = raw_deflate::compress(plain, level)
+        let one: List<u8>!std::DecompressError = raw_deflate::decompress(raw, plain.len())
+        testing::expect(one.error == null && one == plain)
+        let framed: List<u8> = zlib::compress(plain, level)
+        let two: List<u8>!std::DecompressError = zlib::decompress(framed, plain.len())
+        testing::expect(two.error == null && two == plain)
+        let member: List<u8> = gzip::compress(plain, level)
+        let three: List<u8>!std::DecompressError = gzip::decompress(member, plain.len())
+        testing::expect(three.error == null && three == plain)
+        if raw.len() > most {
+            most = raw.len()
+        }
+    }
+    return most
+}
+
+test "small inputs of every size" {
+    let words: List<u8> = text(600)
+    let zeros = List<u8>.filled(600, 0)
+    let odd: List<u8> = noise(600, 256)
+    for size in 0..<600 {
+        there_and_back(words[..<size])
+        there_and_back(zeros[..<size])
+        there_and_back(odd[..<size])
+    }
+}
+
+test "sizes around the encoder's buffer, its window and a stored block" {
+    let all: List<u8> = text(400_000)
+    for near in [_]usize([32_768, 65_535, 98_304, 131_072, 163_840, 196_608, 262_144, 327_680]) {
+        for size in [near - 300, near - 1, near, near + 1, near + 300] {
+            there_and_back(all[..<size])
+        }
+    }
+}
+
+test "bytes that don't compress grow by five in 32,000 at most" {
+    for size in [_]usize([1, 100, 1000, 65_535, 65_536, 200_000, 1_000_000]) {
+        let plain: List<u8> = noise(size, 256)
+        testing::expect(there_and_back(plain) <= size + (size / 32_000 + 1) * 5)
+    }
+}
+
+test "what compresses does" {
+    testing::expect(there_and_back(List<u8>.filled(1_000_000, 7)) < 1200)
+    testing::expect(there_and_back(text(1_000_000)) < 330_000)
+    // Three bits each, or two, and no pattern: a short match takes more than its literals.
+    testing::expect(there_and_back(noise(1_000_000, 8)) < 395_000)
+    testing::expect(there_and_back(noise(1_000_000, 4)) < 290_000)
+    testing::expect(there_and_back(mixed(2_000_000)) < 1_200_000)
+    // Bytes dear enough to look for matches of three, many of which share only a hash.
+    testing::expect(there_and_back(noise(1_000_000, 100)) < 840_000)
+}
+
+// Every target has to write these bytes. A change to the encoder may change them: then look whether
+// the sizes grew, and record the new ones.
+test "the bytes are the same everywhere" {
+    let inputs: [5]List<u8> = [
+        text(300_000),
+        mixed(1_000_000),
+        woven(300_000),
+        noise(300_000, 8),
+        noise(100_000, 256),
+    ]
+    // The size and CRC-32 of each, for one level after the other.
+    let want: [10][2]u32 = [
+        [70_654, 766_757_065],
+        [409_102, 1_767_602_381],
+        [98_165, 666_242_591],
+        [117_776, 3_125_598_452],
+        [100_015, 4_250_296_834],
+        [59_614, 3_666_029_216],
+        [395_115, 3_684_511_646],
+        [70_507, 1_007_600_120],
+        [117_003, 3_575_619_596],
+        [100_015, 4_250_296_834],
+    ]
+    var at: usize = 0
+    for level in LEVELS {
+        for plain in inputs {
+            let data: List<u8> = raw_deflate::compress(plain, level)
+            testing::expect([u32(data.len()), checksum::crc32(data)] == want[at])
+            at += 1
+        }
+    }
+    // Small ones, one after another: each kind of block is the smallest for some.
+    var small = List<u8>.new()
+    for plain in inputs {
+        for size in 0..<600 {
+            small->append(raw_deflate::compress(plain[..<size], std::CompressionLevel.Balanced))
+        }
+    }
+    testing::expect([u32(small.len()), checksum::crc32(small)] == [591_916, 1_604_197_724])
+}
+
+test "matches of every length and distance" {
+    // A piece, some noise, and the piece again.
+    let from: List<u8> = noise(70_000, 256)
+    for length in 3..=300 {
+        var plain = List<u8>.from(from[..<(length * 100)])
+        plain->append(from[5..<(5 + length)])
+        plain->append(from[60_000..<60_010])
+        there_and_back(plain)
+    }
+    for distance in [_]usize([
+        1,
+        2,
+        3,
+        15,
+        16,
+        17,
+        255,
+        257,
+        8193,
+        32_766,
+        32_767,
+        32_768,
+        32_769,
+    ]) {
+        var plain = List<u8>.from(from[..<distance])
+        for i in 0..<600 {
+            plain->push(plain[i])
+        }
+        there_and_back(plain)
+    }
+}
+
+test "matches that overlap and reach as far as they may" {
+    for size in [_]usize([97_700, 98_040, 98_300, 131_000, 600_000]) {
+        testing::expect(there_and_back(woven(size)) < size / 2)
+    }
+}
+
+test "the first place that is too far back" {
+    let from: List<u8> = noise(33_000, 256)
+    for back in 32_760..<32_775 {
+        for first in 0..<4 {
+            // A match first, so that no place after it is passed over.
+            var plain = List<u8>.from(from[..<32_700])
+            plain->append(from[20_000..<(20_000 + first + back - 32_700)])
+            plain->append(from[first..<(first + 50)])
+            there_and_back(plain)
+        }
+    }
+}
+
+test "a longer match that begins later and lies at the limit" {
+    for distance in 32_760..=32_775 {
+        for later in 1..=2 {
+            // Noise, `far`, noise, its first bytes after some others, noise, those others, and
+            // `far` again.
+            let far: List<u8> = noise(60, 256)
+            let others: [_]u8 = [1, 2]
+            let between: List<u8> = noise(distance + 100, 250)
+            var plain = List<u8>.from(between[..<100])
+            plain->append(far.clone())
+            plain->append(between[100..<20_000])
+            plain->append(others[..<later])
+            plain->append(far[..<4])
+            plain->append(between[plain.len()..<(distance + 100 - later)])
+            plain->append(others[..<later])
+            plain->append(far.clone())
+            testing::expect(plain.len() == 100 + distance + far.len())
+            there_and_back(plain)
+        }
+    }
+}
+
+test "a block as full of matches as it gets, with literals at its end" {
+    // Words of four bytes, then the same ones in any order, a match each; then noise.
+    let words: List<u8> = noise(2000, 256)
+    let end: List<u8> = noise(5000, 251)
+    for count in 10_630..<10_720 {
+        var plain: List<u8> = words.clone()
+        var r = Random.new(5)
+        for _ in 0..<count {
+            let at: usize = r->below(500) * 4
+            plain->append(words[at..<(at + 4)])
+        }
+        plain->append(end.clone())
+        there_and_back(plain)
+    }
+}
+
+test "symbols so uneven that the longest codes would pass 15 bits" {
+    // Each byte comes about 1.6 times as often as the one before.
+    var plain = List<u8>.new()
+    var a: usize = 1
+    var b: usize = 1
+    var r = Random.new(3)
+    for byte in 0..<24 {
+        for _ in 0..<a {
+            plain->push(u8(byte))
+        }
+        let next: usize = a + b
+        a = b
+        b = next
+    }
+    for i in (1..<plain.len()).reversed() {
+        plain->swap(i, r->below(i + 1))
+    }
+    there_and_back(plain)
+}
+
+test "the headers" {
+    let level: std::CompressionLevel = std::CompressionLevel.Balanced
+    // Nothing but a fixed block that ends at once.
+    testing::expect(raw_deflate::compress([], level) == [_]u8([3, 0]))
+    testing::expect(zlib::compress([], level) == [_]u8([0x78, 0x9C, 3, 0, 0, 0, 0, 1]))
+    // No name, no time, and no system named, so it is the same everywhere.
+    testing::expect(
+        gzip::compress([], level)
+        == [_]u8([0x1F, 0x8B, 8, 0, 0, 0, 0, 0, 0, 255, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
+    )
+    // Both say when it was made in a hurry.
+    let fast: std::CompressionLevel = std::CompressionLevel.Fast
+    testing::expect(zlib::compress([], fast)[..<2] == [_]u8([0x78, 0x01]))
+    testing::expect(gzip::compress([], fast)[8] == 4)
+}

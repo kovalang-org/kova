@@ -3,7 +3,7 @@ id: files-and-os
 title: Files, Paths, Flags, Env, and Processes
 section: recipes
 summary: std::fs, std::gzip, std::zlib, std::raw_deflate, std::zstd, std::path, std::flags, std::env, std::process and std::tty, each with a recipe
-aliases: [file, files, fs, read, write, filesystem, stream, lines, readline, stdin, buffered, gzip, gunzip, gz, compressed, compression, decompress, inflate, deflate, zlib, zstd, unzstd, zst, zstandard, draft, atomic, fsync, durable, crash, lock, flock, walk, dir, mkdir, symlink, tempdir, path, join, flags, cli, args, argv, getopt, env, environment, getenv, process, subprocess, exec, command, pipe, shell, tty, terminal, password, raw mode, permissions, umask]
+aliases: [file, files, fs, read, write, filesystem, stream, lines, readline, stdin, buffered, gzip, gunzip, gz, compressed, compression, compress, decompress, inflate, deflate, zlib, zstd, unzstd, zst, zstandard, draft, atomic, fsync, durable, crash, lock, flock, walk, dir, mkdir, symlink, tempdir, path, join, flags, cli, args, argv, getopt, env, environment, getenv, process, subprocess, exec, command, pipe, shell, tty, terminal, password, raw mode, permissions, umask]
 section_aliases:
   reading-files: ["files-and-os#files"]
 ---
@@ -12,7 +12,7 @@ section_aliases:
 
 - [Reading Files](#reading-files): Open a `FileReader`; bound a whole-file read with a byte limit.
 - [Reading Lines](#reading-lines): Use a `BufferedReader` for line-by-line input; clone a line to keep it.
-- [Compressed Files](#compressed-files): Read gzip, zlib, raw deflate or zstd data whole or as a stream, always with a limit on what it decodes to.
+- [Compressed Files](#compressed-files): Read gzip, zlib, raw deflate or zstd data and write the first three, whole or as a stream; reading always has a limit on what it decodes to.
 - [Writing Files](#writing-files): Open a `FileWriter` or use a `Draft` to replace a file; `fs::sync_dir` makes new names survive a crash.
 - [Directories](#directories): Stat, list or walk directories; use `try` to stop a walk on error.
 - [Paths](#paths): `std::path` manipulates `/`-separated names without touching disk.
@@ -59,7 +59,7 @@ pub fn matching_lines(path: String, prefix: String, io: std::Io) List<String>!st
 
 ## Compressed Files
 
-- Four formats, each a module with the same two names; the first three are around one kind of compressed data:
+- Four formats, each a module with the same names, `decompress` and `Reader`, `compress` and `Writer`; the first three are around one kind of compressed data, and `std::zstd` only reads yet:
   - `std::gzip`: `.gz` files, HTTP's `content-encoding: gzip`.
   - `std::zlib`: HTTP's `content-encoding: deflate`, PNG's `IDAT` chunks (joined), PDF streams, git's loose objects.
   - `std::raw_deflate`: the entries of a zip file. HTTP doesn't use it, whatever its name for zlib's format suggests. It has no checksum, so check the data against the one its container keeps, as `checksum::crc32(data)` for zip. `std` has no unzip: finding the entries in the file is up to you.
@@ -72,7 +72,11 @@ pub fn matching_lines(path: String, prefix: String, io: std::Io) List<String>!st
 - For lines, put a `Reader` in a `std::BufferedReader`, as below.
 - Joined gzip files read as one, as `gunzip` reads them, and joined zstd files as well. Anything else after the data is `Corrupt`, in every format. A `Reader` reads its stream to the end, so on a connection that stays open give it only the bytes that belong to it.
 - A `zstd::Reader` holds the window that the file names, once it has decoded that much: at most 8 MiB from `zstd` up to level 19, and up to 128 MiB with `--ultra` or `--long`. It fails with `Unsupported` for a wider one, which `decompress` takes.
-- `std` doesn't write these formats yet, and has no brotli.
+- `gzip::compress(bytes, level) List<u8>` encodes data you hold. `gzip::Writer<W>.new(own stream, level)` is a `std::Writer` that compresses to any stream, for data made piece by piece.
+- `level` is `std::CompressionLevel.Balanced` where nothing speaks for another, or `.Fast`: about half the time, for about a tenth more bytes.
+- End a `Writer` with `try (own out).finish(io)`, which writes the rest and gives the stream back, or with `(own out).discard()`, else `unfinished-writer`. It holds up to about 100 KB; `out->flush(io)` writes what it holds so that a reader gets it now, at some cost in size, so not after each small piece. Put no `std::BufferedWriter` under it: it writes large pieces, and `flush` doesn't flush the stream below. A failure sticks.
+- `compress` never waits either, so give a large one a CPU thread. It can't fail.
+- `std` has no brotli.
 
 Read a whole file, both sizes bounded:
 
@@ -132,6 +136,25 @@ pub fn save(body: own http::Body, path: String, io: std::Io) !std::IoError {
         try draft->write(part, io)
     }
     try (own draft).finish(io)
+}
+```
+
+Write a compressed file as its lines are made. It appears only once it is whole:
+
+```kova
+import std
+import std::fs
+import std::gzip
+
+pub fn save_rows(rows: []String, path: String, io: std::Io) !std::IoError {
+    let draft: fs::Draft = try fs::Draft.open(path, io)
+    var out = gzip::Writer<fs::Draft>.new(own draft, std::CompressionLevel.Balanced)
+    for row in rows {
+        try out->write(row, io)
+        try out->write("\n", io)
+    }
+    let whole: fs::Draft = try (own out).finish(io)
+    try (own whole).finish(io)
 }
 ```
 

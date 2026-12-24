@@ -1,11 +1,12 @@
 // Kova's codecs behind the interface of ../../drivers/driver.c, which says what the arguments and a round are:
 //
-//   compression decode|decode-raw fresh|stream|lines LEVEL ROUNDS OUT INPUT…
+//   compression decode|decode-raw|encode fresh|stream|lines LEVEL ROUNDS OUT INPUT…
 //
-//   fresh    gzip::decompress on an input in memory
-//   stream   gzip::Reader over the input's file, read 64 KiB at a time
-//   lines    std::BufferedReader over that, a line at a time
+//   fresh    gzip::decompress or gzip::compress on an input in memory
+//   stream   gzip::Reader over the input's file, or gzip::Writer from it, 64 KiB at a time
+//   lines    std::BufferedReader over the reader, a line at a time
 //
+// An encoder's LEVEL is `fast` or `balanced`.
 // decode-raw is the same with std::raw_deflate, but for lines. It has no use for the size in its PATH:SIZE.
 import std
 import std::fs
@@ -14,11 +15,11 @@ import std::raw_deflate
 import std::stderr
 
 // Where the last round's results go. The other rounds have no file.
-struct Out {
+struct Out implements std::Writer {
     file: ?fs::FileWriter,
 }
 
-fn (out: mut Out)->put(bytes: []u8, io: std::Io) !std::IoError {
+fn (out: mut Out)->write(bytes: []u8, io: std::Io) !std::IoError {
     if out.file != null {
         try out.file->write(bytes, io)
     }
@@ -34,12 +35,27 @@ fn whole(input: String, raw: bool, out: mut Out, io: std::Io) !std::IoError {
     if data.error != null {
         return std::IoError.Corrupt
     }
-    try out->put(data, io)
+    try out->write(data, io)
+}
+
+fn encode(
+    path: String,
+    level: std::CompressionLevel,
+    buf: mut []u8,
+    out: own Out,
+    io: std::Io,
+) !std::IoError {
+    var from = try fs::FileReader.open(path, io)
+    var to = gzip::Writer<Out>.new(own out, level)
+    for let part = try from->read(mut buf, io) {
+        try to->write(part, io)
+    }
+    try (own to).finish(io)
 }
 
 fn stream(from: mut std::Reader, buf: mut []u8, out: mut Out, io: std::Io) !std::IoError {
     for let part = try from->read(mut buf, io) {
-        try out->put(part, io)
+        try out->write(part, io)
     }
 }
 
@@ -48,15 +64,16 @@ fn lines(path: String, out: mut Out, io: std::Io) !std::IoError {
     let log = gzip::Reader<fs::FileReader>.new(try fs::FileReader.open(path, io), u64.MAX)
     var from = std::BufferedReader<gzip::Reader<fs::FileReader>>.new(own log)
     for let line = try from->read_line(1024 * 1024, io) {
-        try out->put(line, io)
-        try out->put("\n", io)
+        try out->write(line, io)
+        try out->write("\n", io)
     }
 }
 
 fn main(args: []String, io: std::Io) u8!std::IoError {
-    if args.len() < 7 || (args[1] != "decode" && args[1] != "decode-raw") {
+    let encodes: bool = args.len() > 1 && args[1] == "encode"
+    if args.len() < 7 || !(encodes || args[1] == "decode" || args[1] == "decode-raw") {
         stderr::print(
-            "usage: compression decode|decode-raw fresh|stream|lines LEVEL ROUNDS OUT INPUT…\n",
+            "usage: compression decode|decode-raw|encode fresh|stream|lines LEVEL ROUNDS OUT INPUT…\n",
             io,
         )
         return 2
@@ -68,6 +85,10 @@ fn main(args: []String, io: std::Io) u8!std::IoError {
         return 2
     }
     let raw: bool = args[1] == "decode-raw"
+    var level: std::CompressionLevel = std::CompressionLevel.Balanced
+    if args[3] == "fast" {
+        level = std::CompressionLevel.Fast
+    }
     var paths = List<String>.new()
     for arg in args[6..] {
         let sized: ?std::Cut = arg.cut_last(":")
@@ -90,6 +111,14 @@ fn main(args: []String, io: std::Io) u8!std::IoError {
             var out = Out{ file: null }
             if round == rounds {
                 out.file = try fs::FileWriter.open("${args[5]}/${i}", fs::IfExists.Truncate, io)
+            }
+            if encodes {
+                if mode == "stream" {
+                    try encode(path, level, mut buf, own out, io)
+                } else {
+                    try out->write(gzip::compress(inputs[i], level), io)
+                }
+                continue
             }
             match mode {
                 "fresh" => try whole(inputs[i], raw, mut out, io)

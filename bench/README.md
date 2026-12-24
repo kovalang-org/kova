@@ -119,7 +119,7 @@ Three more numeric rows check whether improvements to the ray tracer carry over 
 
 [`startup/hello` and `startup/cli`](startup/README.md) check a print-only program and a small file-counting CLI in Kova, C, Go and Rust. Use their batch runner after `--smoke --only startup` for startup distributions: it runs each executable 1,000 times and reports median and p90 elapsed time, CPU time, peak RSS and page faults. Not in the headline set.
 
-[`compression`](compression/README.md) compares Kova's gzip and raw deflate decoders with the fastest C and Rust codecs. It has its own script, and `bench.py` doesn't run it.
+[`compression`](compression/README.md) compares Kova's gzip and raw deflate, reading and writing, with the fastest C and Rust codecs. It has its own script, and `bench.py` doesn't run it.
 
 A workload listed in `UNCHECKED` in `scoreboard_inputs.py` (`int_loops` and `index_loops`) has a **Kova checks off** lane. Each run builds a fresh copy of the same Kova package, with the same dependencies and build settings except for `[release]` `checks = false` in the copy's `kova.toml`. This [release setting](../docs/cli.md#release-settings) removes compiler-inserted runtime checks, not explicit panics. The lane runs live and must pass the same output check as Kova. `REPORT.md` and [RESULTS.md](RESULTS.md) show Kova divided by Kova checks off, the effect of disabling those checks on the whole program's time. This is a runtime-only comparison, not part of the headline, `--pair`, `baseline_pair.py` or `core_llvm.py`.
 

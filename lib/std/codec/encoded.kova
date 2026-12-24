@@ -1,0 +1,173 @@
+// The writing half of what the formats around deflate share: `compress` for whole data, and
+// `Encoded`, all that a `Writer` holds beside its stream.
+import std
+import std::os
+
+// What a format has before and after its deflated data.
+pub interface Frame {
+    // Appends what comes before the data.
+    fn (f: Self).head(out: mut List<u8>)
+    // Takes the next bytes of the plain data into account.
+    fn (f: mut Self)->add(bytes: []u8)
+    // Appends what comes after the data.
+    fn (f: Self).tail(out: mut List<u8>)
+}
+
+// All of `bytes` compressed, in the frame `frame`.
+pub fn compress<F: Frame>(frame: own F, bytes: []u8, level: std::CompressionLevel) List<u8> {
+    var around: F = own frame
+    var out = List<u8>.new()
+    around.head(mut out)
+    var wrote: usize = out.len()
+    out->append_filled(bytes.len() / 4 + ROOM_OUT, 0)
+    var data = Deflater.new(level)
+    var read: usize = 0
+    for {
+        let took: usize = data->take(bytes[read..])
+        around->add(bytes[read..<(read + took)])
+        read += took
+        var upto: Upto = Upto.Room
+        if read == bytes.len() {
+            upto = Upto.End
+        }
+        for {
+            let step: Step = data->step(mut out, wrote, upto)
+            wrote += step.wrote
+            match step.halt {
+                Halt.End => {
+                    out->keep_first(wrote)
+                    around.tail(mut out)
+                    return out
+                }
+                Halt.Output => out->append_filled(out.len() / 2 + ROOM_OUT, 0)
+                _ => break
+            }
+        }
+    }
+}
+
+// How much a `Writer` gathers before it writes to its stream.
+const OUTPUT: usize = 16 * 1024
+
+// What a `Writer` holds beside its stream.
+pub struct Encoded<F: Frame> {
+    frame: F,
+    level: std::CompressionLevel,
+    // Null until there is something to write, so a `Writer` not yet used is small.
+    data: ?Deflater,
+    // `output[..<filled]` is still to be written to the stream.
+    output: List<u8>,
+    filled: usize,
+    failed: ?std::IoError,
+}
+
+pub fn Encoded<F>.new(frame: own F, level: std::CompressionLevel) Encoded<F> {
+    return Encoded<F>{
+        frame: own frame,
+        level: level,
+        data: null,
+        output: List<u8>.new(),
+        filled: 0,
+        failed: null,
+    }
+}
+
+// The `write` of a `Writer` whose stream is `to`.
+pub fn (e: mut Encoded<F>)->write(to: mut std::Writer, bytes: []u8, io: std::Io) !std::IoError {
+    try e->check(io)
+    if bytes.len() == 0 {
+        return
+    }
+    e->begin()
+    var read: usize = 0
+    for {
+        let took: usize = e->take(bytes[read..])
+        read += took
+        if read == bytes.len() {
+            return
+        }
+        try e->write_out(mut to, Upto.Room, io)
+    }
+}
+
+// Writes all to the stream, up to a byte boundary where a reader has all the plain bytes. Nothing
+// if there is nothing new.
+pub fn (e: mut Encoded<F>)->flush(to: mut std::Writer, io: std::Io) !std::IoError {
+    try e->check(io)
+    if e.data != null {
+        try e->write_out(mut to, Upto.Flush, io)
+        try e->send(mut to, io)
+    }
+}
+
+// Writes the rest and the end of the data to the stream.
+pub fn (e: mut Encoded<F>)->finish(to: mut std::Writer, io: std::Io) !std::IoError {
+    try e->check(io)
+    e->begin()
+    try e->write_out(mut to, Upto.End, io)
+    e.output->keep_first(e.filled)
+    e.frame.tail(mut e.output)
+    e.filled = e.output.len()
+    try e->send(mut to, io)
+}
+
+// Fails as before, or because `io` stopped.
+fn (e: mut Encoded<F>)->check(io: std::Io) !std::IoError {
+    let failed: ?std::IoError = e.failed
+    if failed != null {
+        return failed
+    }
+    let stopped: ?std::IoError = std::IoError.of(os::stopped(io.stop())).error
+    if stopped != null {
+        e.failed = stopped
+        return stopped
+    }
+}
+
+fn (e: mut Encoded<F>)->begin() {
+    if e.data != null {
+        return
+    }
+    e.data = Deflater.new(e.level)
+    e.frame.head(mut e.output)
+    e.filled = e.output.len()
+    e.output->append_filled(OUTPUT - e.filled, 0)
+}
+
+fn (e: mut Encoded<F>)->take(bytes: []u8) usize {
+    if e.data == null {
+        return 0
+    }
+    let took: usize = e.data->take(bytes)
+    e.frame->add(bytes[..<took])
+    return took
+}
+
+// Encodes what it holds as far as `upto` says, and writes to the stream each time the output is
+// full.
+fn (e: mut Encoded<F>)->write_out(to: mut std::Writer, upto: Upto, io: std::Io) !std::IoError {
+    for {
+        if e.data == null {
+            return
+        }
+        let step: Step = e.data->step(mut e.output, e.filled, upto)
+        e.filled += step.wrote
+        if step.halt != Halt.Output {
+            return
+        }
+        try e->check(io)
+        try e->send(mut to, io)
+    }
+}
+
+fn (e: mut Encoded<F>)->send(to: mut std::Writer, io: std::Io) !std::IoError {
+    if e.filled == 0 {
+        return
+    }
+    let wrote: !std::IoError = to->write(e.output[..<e.filled], io)
+    if wrote.error != null {
+        e.failed = wrote.error
+        return wrote.error
+    }
+    e.filled = 0
+}

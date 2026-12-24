@@ -1,0 +1,525 @@
+// The encoder of deflate (RFC 1951): slices in and out, no I/O, not generic. It copies its input
+// to a buffer of its own, which holds the window that matches reach into, the block being made
+// and what is ahead of it.
+import std
+import std::math
+
+// The longest match, and the shortest one it looks for.
+const LONGEST: usize = 258
+const SHORTEST: usize = 4
+// What a comparison may read past a match's end.
+const SPARE: usize = 32
+// How far ahead of a position the input must be known, unless it ends: so no match is cut short.
+const AHEAD: usize = LONGEST + SPARE
+
+// How much input it holds: three windows, less what keeps every place within the second of the
+// two views that `find` takes of them.
+const HELD: usize = VIEW_STOP + WINDOW
+const BUFFER: usize = VIEW + WINDOW
+
+// How many sequences a block has at most.
+const SEQUENCES: usize = 8 * 1024
+// A sequence is so many literals and a match after them:
+//   0–14   the distance less one; `NO_MATCH` if only literals are left
+//   15–22  the length less 3
+//   23–31  how many literals
+const NO_MATCH: u32 = 0x7FFF
+const RUN: usize = 511
+
+// How much input is looked at together when a block may end.
+const PART: usize = 10 * 1024
+const PART_SEQUENCES: usize = 2 * 1024
+
+// The room in `out` a step needs for each piece of its work: a sequence, which is the largest with
+// `RUN` literals of 15 bits and a match of 48, 965 bytes, or a block's header, under 600.
+const ROOM_OUT: usize = 1024
+
+// What the caller wants written.
+pub enum Upto implements std::Equality {
+    // What must be, as more input follows.
+    Room,
+    // All, up to a byte boundary, as after a `flush`.
+    Flush,
+    // All, and the end of the data.
+    End,
+}
+
+// What a block in `out` is made of next.
+enum Stage implements std::Equality {
+    // No block is being written.
+    None,
+    Header,
+    Sequences,
+    Stored,
+    // The empty stored block that ends a flush.
+    Marker,
+    Ended,
+}
+
+// Bits not yet written, the first lowest, fewer than 64.
+struct Packer {
+    word: u64,
+    held: u64,
+    at: usize,
+}
+
+// Appends the lowest `n` bits of `bits`, at most 48, the others being 0.
+fn (p: mut Packer)->put(out: mut []u8, bits: u64, n: u64) {
+    p.word |= bits << (p.held & 63)
+    p.held +%= n
+    if p.held >= 64 {
+        store(mut out, p.at, p.word)
+        p.at += 8
+        p.held -%= 64
+        p.word = bits >> ((n -% p.held) & 63)
+    }
+}
+
+fn store(out: mut []u8, at: usize, word: u64) {
+    out[at..<(at + 8)] = u64.to_little_endian(word)
+}
+
+// Writes what it holds, with zeros up to a whole byte.
+fn (p: mut Packer)->finish_byte(out: mut []u8) {
+    var left: u64 = p.held
+    for left > 0 {
+        out[p.at] = u8.wrap(p.word)
+        p.at += 1
+        p.word >>= 8
+        if left < 8 {
+            left = 8
+        }
+        left -= 8
+    }
+    p.held = 0
+    p.word = 0
+}
+
+pub struct Deflater {
+    // The window, the block, and what is ahead: `buffer[..<filled]`.
+    buffer: List<u8>,
+    filled: usize,
+    // Where the part of the buffer begins that matches are looked for in: 0, or a window's size.
+    view: usize,
+    // Where the block being made begins, and how far it is made.
+    block: usize,
+    at: usize,
+    level: std::CompressionLevel,
+    // Where to look for matches, laid out as `PAIRS` or `HEADS` says.
+    places: List<u16>,
+    // The shortest match to take, but for those of three bytes, and whether `Balanced` looks for
+    // these: both by what the literals before cost.
+    shortest: usize,
+    dense: bool,
+    sequences: List<u32>,
+    count: usize,
+    // How many literals come after the last sequence.
+    run: usize,
+    // The sequences and the input counted in `counts`; what comes after them is in `part`.
+    counts: Counts,
+    counted: usize,
+    counted_to: usize,
+    part: Counts,
+    // What `counts` costs, by `Counts.cost`.
+    cost: u64,
+
+    // The block being written: its sequences, from `written` up to `last_sequence`, and its
+    // input, from `from` up to `to`.
+    stage: Stage,
+    last: bool,
+    written: usize,
+    last_sequence: usize,
+    from: usize,
+    to: usize,
+    // What is left of a stored block, whose size is written.
+    stored: usize,
+    header: Header,
+    fixed: bool,
+    codes: Codes,
+    packer: Packer,
+    // Something was written since the last flush.
+    dirty: bool,
+}
+
+pub fn Deflater.new(level: std::CompressionLevel) Deflater {
+    var places: usize = PLACES
+    if level == std::CompressionLevel.Fast {
+        places = PAIRS
+    }
+    return Deflater{
+        buffer: List<u8>.filled(BUFFER, 0),
+        filled: 0,
+        view: 0,
+        block: 0,
+        at: 0,
+        level: level,
+        places: List<u16>.filled(places, 0),
+        shortest: SHORTEST,
+        dense: false,
+        sequences: List<u32>.filled(SEQUENCES, 0),
+        count: 0,
+        run: 0,
+        counts: Counts.new(),
+        counted: 0,
+        counted_to: 0,
+        part: Counts.new(),
+        cost: 0,
+        stage: Stage.None,
+        last: false,
+        written: 0,
+        last_sequence: 0,
+        from: 0,
+        to: 0,
+        stored: 0,
+        header: Header.new(),
+        fixed: false,
+        codes: Codes.new(),
+        packer: Packer{ word: 0, held: 0, at: 0 },
+        dirty: false,
+    }
+}
+
+// Takes as much of `bytes` as there is room for, and gives how much. Once it takes less than
+// all, `step` makes room.
+pub fn (z: mut Deflater)->take(bytes: []u8) usize {
+    let n: usize = math::min(HELD - z.filled, bytes.len())
+    z.buffer[z.filled..<(z.filled + n)] = bytes[..<n]
+    z.filled += n
+    if n > 0 {
+        z.dirty = true
+    }
+    return n
+}
+
+// Writes to `out` from `at` on, as much as `upto` asks for. `Halt.Output` if it needs more room,
+// which is at least `ROOM_OUT`; else `Halt.Input`, or `Halt.End` after the data's end.
+pub fn (z: mut Deflater)->step(out: mut []u8, at: usize, upto: Upto) Step {
+    z.packer.at = at
+    let halt: Halt = z->write(mut out, upto)
+    return Step{ read: 0, wrote: z.packer.at - at, halt: halt }
+}
+
+fn (z: mut Deflater)->write(out: mut []u8, upto: Upto) Halt {
+    for {
+        if out.len() - z.packer.at < ROOM_OUT {
+            return Halt.Output
+        }
+        match z.stage {
+            Stage.None => {
+                if upto == Upto.Room && z.filled < HELD {
+                    return Halt.Input
+                }
+                if !z->make_block(upto) {
+                    if upto == Upto.Room {
+                        z->move_down()
+                        return Halt.Input
+                    }
+                    if !z.dirty {
+                        return Halt.Input
+                    }
+                    z.stage = Stage.Marker
+                }
+            }
+            Stage.Header => z->write_header(mut out)
+            Stage.Sequences => z->write_sequences(mut out)
+            Stage.Stored => z->write_stored(mut out)
+            Stage.Marker => {
+                z.packer->put(mut out, 0, 3)
+                z.packer->finish_byte(mut out)
+                z.packer->put(mut out, 0xFFFF_0000, 32)
+                z.packer->finish_byte(mut out)
+                z.dirty = false
+                z.stage = Stage.None
+            }
+            Stage.Ended => return Halt.End
+        }
+    }
+}
+
+// Moves the view, and with it the window and what follows, to the front of the buffer. Full, and all
+// looked at but for `AHEAD`, the buffer has the block and the view a window from its front or later.
+fn (z: mut Deflater)->move_down() {
+    let gone: usize = z.view
+    let left: usize = z.filled - gone
+    z.buffer[..<left] = z.buffer[gone..<z.filled]
+    z.filled = left
+    z.block -= gone
+    z.at -= gone
+    z.counted_to -= gone
+    z.view -= gone
+}
+
+// Finds matches up to where a block ends, and begins to write that block. False if it stopped
+// for more input, or if there is nothing to write.
+fn (z: mut Deflater)->make_block(upto: Upto) bool {
+    var stop: usize = z.filled
+    if upto == Upto.Room {
+        stop -= AHEAD
+    } else {
+        // Comparisons read past the end, where they must find the same whatever was there before.
+        z.buffer[z.filled..<(z.filled + AHEAD)] = [AHEAD]u8.filled(0)
+    }
+    z->find_part(stop)
+    for {
+        let ended: bool = z.at >= stop
+        if ended && upto == Upto.Room && z.block >= WINDOW {
+            // The block goes on when there is more input.
+            return false
+        }
+        if ended && upto == Upto.Flush && z.at == z.block {
+            return false
+        }
+        for z.run > 0 {
+            z->push_literals()
+        }
+        let literals: Weighed = weigh(z.part.symbols[..<256])
+        z->weigh_matches(literals)
+        let apart: u64 = z.part.cost(literals)
+        var together: u64 = apart
+        z.counts->add(z.part)
+        if z.counted_to > z.block {
+            together = z.counts.cost(weigh(z.counts.symbols[..<256]))
+            if z.cost + apart + HEADER_COST < together {
+                z.counts->remove(z.part)
+                z->begin_block(false)
+                z.cost = apart
+                return true
+            }
+        }
+        z.cost = together
+        z.part = Counts.new()
+        z.counted = z.count
+        z.counted_to = z.at
+        if ended || z.count + PART_SEQUENCES + 64 > SEQUENCES {
+            z->begin_block(ended && upto == Upto.End)
+            return true
+        }
+        z->find_part(stop)
+    }
+}
+
+// Says which short matches are worth their bits after literals like these.
+fn (z: mut Deflater)->weigh_matches(literals: Weighed) {
+    let count = u64(literals.all)
+    let bits: u64 = weight(literals.all) -% literals.sum
+    z.dense = bits > count * DEAR
+    z.shortest = SHORTEST
+    if bits < count * MATCH / u64(SHORTEST) {
+        z.shortest = math::min(usize(count * MATCH / (bits + 1)) + 1, 16)
+    }
+}
+
+fn (z: mut Deflater)->find_part(stop: usize) {
+    z->find(math::min(stop, z.counted_to + PART), z.counted + PART_SEQUENCES)
+}
+
+// Appends a sequence of the literals since the last one, or of as many as it can have.
+fn (z: mut Deflater)->push_literals() {
+    let run: usize = math::min(z.run, RUN)
+    z.sequences[z.count] = (u32(run) << 23) | NO_MATCH
+    z.count += 1
+    z.run -= run
+}
+
+// `x * log2(x)`, 4096 for each bit. The exponent of a float and what is after its first one are
+// near the logarithm, and a parabola brings them nearer.
+fn weight(x: u32) u64 {
+    let word: u32 = f32.to_bits(f32(i32.wrap(x))) -% (127 << 23)
+    let rest: u32 = (word >> 11) & 4095
+    let more: u32 = (rest * (4096 -% rest)) >> 12
+    return u64(x) *% (u64(word >> 11) +% u64((more * 1420) >> 12))
+}
+
+// How many symbols some counts are of, and what `weight` gives for each count, summed.
+struct Weighed {
+    all: u32,
+    sum: u64,
+}
+
+fn weigh(counts: []u32) Weighed {
+    var all: u32 = 0
+    var sum: u64 = 0
+    for x in counts {
+        all +%= x
+        sum +%= weight(x)
+    }
+    return Weighed{ all: all, sum: sum }
+}
+
+// The least bits that symbols with these counts can take, in the same unit. `literals` is what
+// `weigh` gives for the first 256.
+fn (counts: Counts).cost(literals: Weighed) u64 {
+    let lengths: Weighed = weigh(counts.symbols[256..<LITERALS])
+    let distances: Weighed = weigh(counts.distances)
+    return (
+        weight(literals.all +% lengths.all)
+        -% literals.sum
+        -% lengths.sum
+        +% weight(distances.all)
+        -% distances.sum
+    )
+}
+
+// What a block's header costs beyond what it saves the one before.
+const HEADER_COST: u64 = 600 * 4096
+// How many bits a literal takes on average where matches of three bytes pay: six.
+const DEAR: u64 = 6 * 4096
+// How many bits a match takes, about: with four letters, as in a genome, ten literals take as many.
+const MATCH: u64 = 18 * 4096
+
+// Begins to write the block that `counts` is of.
+fn (z: mut Deflater)->begin_block(last: bool) {
+    z.last = last
+    z.last_sequence = z.counted
+    z.written = 0
+    z.from = z.block
+    z.to = z.counted_to
+    let size: usize = z.header->choose(z.counts) + z.header.size
+    let fixed: usize = z.counts.fixed_size() + 3
+    let length: usize = z.to - z.from
+    // Three bits, the rest of their byte, and four bytes for the size. The next ones begin at a
+    // whole byte.
+    var stored: usize = 42 - usize((z.packer.held + 2) % 8) + length * 8
+    if length > STORED {
+        stored += (length - 1) / STORED * 40
+    }
+    z.fixed = fixed <= size
+    if stored < size && stored < fixed {
+        z.stage = Stage.Stored
+        z.stored = 0
+    } else {
+        z.stage = Stage.Header
+        if z.fixed {
+            z.codes->fill_fixed()
+        } else {
+            z.codes->fill(z.header)
+        }
+    }
+    z.counts = z.part
+    z.part = Counts.new()
+    z.counted = z.count
+    z.counted_to = z.at
+}
+
+// The most bytes a stored block has.
+const STORED: usize = 65_535
+
+fn (z: mut Deflater)->write_header(out: mut []u8) {
+    let first = u64(u8(z.last))
+    z.stage = Stage.Sequences
+    if z.fixed {
+        z.packer->put(mut out, first | 2, 3)
+        return
+    }
+    z.packer->put(mut out, first | 4, 3)
+    let h: Header = z.header
+    z.packer->put(mut out, u64(h.literals - 257), 5)
+    z.packer->put(mut out, u64(h.distances - 1), 5)
+    z.packer->put(mut out, u64(h.orders - 4), 4)
+    for symbol in ORDER[..<h.orders] {
+        z.packer->put(mut out, u64(h.order_lengths[usize(symbol)]), 3)
+    }
+    var codes = [19]u32.filled(0)
+    write_codes(h.order_lengths, mut codes)
+    for item in h.runs[..<h.runs_count] {
+        let symbol = usize(item & 255)
+        let entry: u32 = codes[symbol]
+        z.packer->put(mut out, u64(entry & 0xFFFF), u64(entry >> 24))
+        match symbol {
+            16 => z.packer->put(mut out, u64(item >> 8), 2)
+            17 => z.packer->put(mut out, u64(item >> 8), 3)
+            18 => z.packer->put(mut out, u64(item >> 8), 7)
+            _ => {}
+        }
+    }
+}
+
+fn (z: mut Deflater)->write_sequences(out: mut []u8) {
+    let data: []u8 = z.buffer[..<BUFFER]
+    var p: Packer = z.packer
+    var from: usize = z.from
+    var i: usize = z.written
+    for i < z.last_sequence && out.len() - p.at >= ROOM_OUT {
+        let sequence: u32 = z.sequences[i]
+        i += 1
+        let run = usize(sequence >> 23)
+        // Three literals have 45 bits at most.
+        let literals: []u8 = data[from..<(from + run)]
+        var j: usize = 0
+        for j + 3 <= run {
+            let x: u64 = u64(z.codes.literals[usize(literals[j])])
+            let y: u64 = u64(z.codes.literals[usize(literals[j + 1])])
+            let w: u64 = u64(z.codes.literals[usize(literals[j + 2])])
+            let n: u64 = x >> 24
+            let m: u64 = n +% (y >> 24)
+            let bits: u64 = (x & 0xFFFF) | ((y & 0xFFFF) << (n & 63)) | ((w & 0xFFFF) << (m & 63))
+            p->put(mut out, bits, m +% (w >> 24))
+            j += 3
+        }
+        for byte in literals[j..] {
+            let entry: u32 = z.codes.literals[usize(byte)]
+            p->put(mut out, u64(entry & 0xFFFF), u64(entry >> 24))
+        }
+        from += run
+        let away: u32 = sequence & 0x7FFF
+        if away != NO_MATCH {
+            let length: u32 = (sequence >> 15) & 255
+            let entry = u64(z.codes.lengths[usize(length)])
+            let place: u64 = z.codes.distances[distance_place(away)]
+            let above: u64 = u64(away) & (place >> 32)
+            // Both have 48 bits at most.
+            let bits: u64 = (place & 0xFFFF) | (above << ((place >> 16) & 63))
+            let n: u64 = entry >> 24
+            p->put(mut out, (entry & 0xFF_FFFF) | (bits << (n & 63)), n +% ((place >> 24) & 63))
+            from += usize(length) + 3
+        }
+    }
+    if i == z.last_sequence && out.len() - p.at >= ROOM_OUT {
+        p->put(mut out, u64(z.codes.end & 0xFFFF), u64(z.codes.end >> 24))
+        if z.last {
+            p->finish_byte(mut out)
+        }
+        z->end_block()
+    } else {
+        z.from = from
+        z.written = i
+    }
+    z.packer = p
+}
+
+// The block is written: what is in the buffers after it begins the next one.
+fn (z: mut Deflater)->end_block() {
+    let left: usize = z.count - z.last_sequence
+    for i in 0..<left {
+        z.sequences[i] = z.sequences[z.last_sequence + i]
+    }
+    z.count = left
+    z.counted = left
+    z.block = z.to
+    z.stage = Stage.None
+    if z.last {
+        z.stage = Stage.Ended
+    }
+}
+
+fn (z: mut Deflater)->write_stored(out: mut []u8) {
+    for z.packer.at + ROOM_OUT <= out.len() {
+        if z.stored == 0 {
+            let left: usize = z.to - z.from
+            z.stored = math::min(left, STORED)
+            z.packer->put(mut out, u64(u8(z.last && z.stored == left)), 3)
+            z.packer->finish_byte(mut out)
+            z.packer->put(mut out, u64(z.stored) | (u64(z.stored ^ 0xFFFF) << 16), 32)
+            z.packer->finish_byte(mut out)
+        }
+        let n: usize = math::min(out.len() - z.packer.at, z.stored)
+        out[z.packer.at..<(z.packer.at + n)] = z.buffer[z.from..<(z.from + n)]
+        z.packer.at += n
+        z.from += n
+        z.stored -= n
+        if z.from == z.to {
+            z->end_block()
+            return
+        }
+    }
+}

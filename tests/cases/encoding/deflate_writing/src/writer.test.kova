@@ -1,0 +1,241 @@
+import std
+import std::fs
+import std::gzip
+import std::raw_deflate
+import std::testing
+import std::time
+import std::zlib
+
+// A stream that keeps what is written to it. Its write number `fails`, from 0, fails, and no other.
+struct Kept implements std::Writer {
+    bytes: List<u8>,
+    writes: usize,
+    fails: ?usize,
+}
+
+fn Kept.new() Kept {
+    return Kept{ bytes: List<u8>.new(), writes: 0, fails: null }
+}
+
+fn (k: mut Kept)->write(bytes: []u8, _: std::Io) !std::IoError {
+    k.writes += 1
+    if k.fails == k.writes - 1 {
+        return std::IoError.NoSpace
+    }
+    k.bytes->append(bytes)
+}
+
+// `plain` written in pieces of at most `most` bytes, some of them empty.
+fn in_pieces(
+    plain: []u8,
+    most: usize,
+    level: std::CompressionLevel,
+    io: std::Io,
+) List<u8>!std::IoError {
+    var out = raw_deflate::Writer<Kept>.new(Kept.new(), level)
+    var r = Random.new(u64(most))
+    var at: usize = 0
+    for at < plain.len() {
+        var n: usize = r->below(most + 1)
+        if n > plain.len() - at {
+            n = plain.len() - at
+        }
+        try out->write(plain[at..<(at + n)], io)
+        at += n
+    }
+    let kept: Kept = try (own out).finish(io)
+    return kept.bytes
+}
+
+test "any split into writes gives the same bytes" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    for level in LEVELS {
+        for plain in [text(300_000), mixed(800_000), noise(200_000, 256), text(10)] {
+            let whole: List<u8> = try in_pieces(plain, plain.len(), level, io)
+            testing::expect(try raw_deflate::decompress(whole, plain.len()) == plain)
+            for most in [_]usize([1, 7, 1000, 65_536, 131_072, 200_000]) {
+                testing::expect(try in_pieces(plain, most, level, io) == whole)
+            }
+        }
+    }
+}
+
+test "after a flush a reader has all that was written" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    let plain: List<u8> = mixed(400_000)
+    for level in LEVELS {
+        for step in [_]usize([1, 90, 5000, 140_000]) {
+            var out = gzip::Writer<fs::FileWriter>.new(try file(io), level)
+            var size: usize = step * 40
+            if size > plain.len() {
+                size = plain.len()
+            }
+            var at: usize = 0
+            for at < size {
+                var end: usize = at + step
+                if end > size {
+                    end = size
+                }
+                try out->write(plain[at..<end], io)
+                try out->flush(io)
+                at = end
+                // Nothing new: nothing more is written.
+                let had: String = try written(io)
+                try out->write([], io)
+                try out->flush(io)
+                testing::expect(try written(io) == had)
+                testing::expect(try readable(had, io) == plain[..<at])
+            }
+            try (own out).finish(io)
+            testing::expect(try gzip::decompress(try written(io), size) == plain[..<size])
+        }
+    }
+}
+
+fn file(io: std::Io) fs::FileWriter!std::IoError {
+    return try fs::FileWriter.open("written", fs::IfExists.Truncate, io)
+}
+
+// What the stream of a `Writer` on `file` has had so far.
+fn written(io: std::Io) String!std::IoError {
+    var from = try fs::FileReader.open("written", io)
+    return try from->read_all(usize.MAX, io)
+}
+
+// What a `gzip::Reader` gives of `bytes` before it asks for more.
+fn readable(bytes: []u8, io: std::Io) List<u8>!std::IoError {
+    var from = gzip::Reader<Part>.new(Part{ bytes: bytes.clone(), given: false }, u64.MAX)
+    var out = List<u8>.new()
+    var buf = List<u8>.filled(100_000, 0)
+    for {
+        let part: ?[]u8!std::IoError = from->read(mut buf, io)
+        if part.error == std::IoError.TimedOut {
+            return out
+        }
+        if part.error != null {
+            return part.error
+        }
+        if part == null {
+            return out
+        }
+        out->append(part)
+    }
+}
+
+// A stream that gives its bytes, and then has none yet.
+struct Part implements std::Reader {
+    bytes: List<u8>,
+    given: bool,
+}
+
+fn (p: mut Part)->read(buf: mut []u8, _: std::Io) ?[]u8!std::IoError in buf {
+    var n: usize = p.bytes.len()
+    if n == 0 {
+        return std::IoError.TimedOut
+    }
+    if n > buf.len() {
+        n = buf.len()
+    }
+    buf[..<n] = p.bytes[..<n]
+    p.bytes->drop_first(n)
+    return buf[..<n]
+}
+
+test "nothing written is a whole, empty stream" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    for flushes in 0..<2 {
+        var a = raw_deflate::Writer<Kept>.new(Kept.new(), std::CompressionLevel.Balanced)
+        var b = zlib::Writer<Kept>.new(Kept.new(), std::CompressionLevel.Balanced)
+        var c = gzip::Writer<Kept>.new(Kept.new(), std::CompressionLevel.Balanced)
+        for _ in 0..<flushes {
+            try a->flush(io)
+            try b->flush(io)
+            try c->flush(io)
+        }
+        let raw: Kept = try (own a).finish(io)
+        testing::expect(raw.writes == 1)
+        testing::expect(raw.bytes == raw_deflate::compress([], std::CompressionLevel.Balanced))
+        let framed: Kept = try (own b).finish(io)
+        testing::expect(framed.writes == 1)
+        testing::expect(framed.bytes == zlib::compress([], std::CompressionLevel.Balanced))
+        let member: Kept = try (own c).finish(io)
+        testing::expect(member.writes == 1)
+        testing::expect(member.bytes == gzip::compress([], std::CompressionLevel.Balanced))
+    }
+}
+
+test "what is empty or not new doesn't reach the stream" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    var out = gzip::Writer<Kept>.new(Kept.new(), std::CompressionLevel.Balanced)
+    for bytes in ["", "some", ""] {
+        try out->write(bytes, io)
+        try out->flush(io)
+        try out->flush(io)
+    }
+    let kept: Kept = try (own out).finish(io)
+    testing::expect(kept.writes == 2)
+}
+
+test "a stream gets large pieces, not one for each write" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    let plain: List<u8> = noise(1_000_000, 256)
+    var out = zlib::Writer<Kept>.new(Kept.new(), std::CompressionLevel.Balanced)
+    for part in plain.chunks(100) {
+        try out->write(part, io)
+    }
+    let kept: Kept = try (own out).finish(io)
+    testing::expect(kept.writes < 80)
+    testing::expect(try zlib::decompress(kept.bytes, plain.len()) == plain)
+}
+
+test "a failure sticks" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    var small = Kept.new()
+    small.fails = 5
+    var out = gzip::Writer<Kept>.new(own small, std::CompressionLevel.Balanced)
+    let plain: List<u8> = noise(400_000, 256)
+    testing::expect(out->write(plain, io).error == std::IoError.NoSpace)
+    testing::expect(out->write([1], io).error == std::IoError.NoSpace)
+    testing::expect(out->flush(io).error == std::IoError.NoSpace)
+    testing::expect((own out).finish(io).error == std::IoError.NoSpace)
+}
+
+// A stream that takes a second for each write, may have so many, and never says that time is up.
+struct Slow implements std::Writer {
+    may: usize,
+}
+
+fn (s: mut Slow)->write(_: []u8, io: std::Io) !std::IoError {
+    testing::expect(s.may > 0)
+    s.may -= 1
+    if time::sleep(1s, io).error != null {}
+}
+
+test "a long write ends with its time" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    var out = gzip::Writer<Slow>.new(Slow{ may: 4 }, std::CompressionLevel.Balanced)
+    let ended: !std::IoError = out->write(noise(400_000, 256), io.within(3s))
+    testing::expect(ended.error == std::IoError.TimedOut)
+    (own out).discard()
+}
+
+test "each call first looks whether its io stopped" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    for call in 0..<3 {
+        var out = gzip::Writer<fs::FileWriter>.new(try file(io), std::CompressionLevel.Balanced)
+        try out->write([1, 2, 3], io)
+        let io_stopped: std::Io = io.within(0s)
+        match call {
+            0 => testing::expect(out->write([4], io_stopped).error == std::IoError.TimedOut)
+            1 => testing::expect(out->flush(io_stopped).error == std::IoError.TimedOut)
+            _ => {
+                testing::expect((own out).finish(io_stopped).error == std::IoError.TimedOut)
+                continue
+            }
+        }
+        // A part of the data may be lost, so this failure sticks too.
+        testing::expect(out->write([5], io).error == std::IoError.TimedOut)
+        testing::expect(try written(io) == "")
+        (own out).discard()
+    }
+}

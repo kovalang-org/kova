@@ -423,7 +423,7 @@ def launcher():
 
 def wanted(args):
     """Every row there is to measure, less those the choices leave out."""
-    codecs = {name: CODECS[name] for name in MEASURED} | ({args.name: Codec(GZIP, 'kova', ())} if args.kova else {})
+    codecs = {name: CODECS[name] for name in MEASURED} | ({args.name: Codec(GZIP, 'kova', ('fast', 'balanced'))} if args.kova else {})
     for name, codec in codecs.items():
         kova = codec.driver == 'kova'
         for data, kind in KINDS.items():
@@ -435,7 +435,7 @@ def wanted(args):
                     if (format, mode) != ('raw', 'lines')]
             if data != 'empty':
                 rows += [(codec.formats[0], 'encode', mode, level, '')
-                         for level in codec.levels for mode in modes if mode != 'stream']
+                         for level in codec.levels for mode in modes if mode != 'lines' and (kova or mode != 'stream')]
             for format, task, mode, level, made_by in rows:
                 row = {'codec': name, 'format': format, 'task': task, 'mode': mode, 'level': level, 'input': data,
                        'stream': made_by}
@@ -511,7 +511,7 @@ def number(value):
 
 
 def label(row):
-    return KINDS[row['input']] + (', reused' if row['mode'] == 'reused' else '')
+    return KINDS[row['input']] + {'reused': ', reused', 'stream': ', stream' * (row['task'] == 'encode')}.get(row['mode'], '')
 
 
 def decoding(title, rows):

@@ -1,0 +1,103 @@
+// The search for matches at `Fast`: the last two places with the same hash of four bytes, and no
+// waiting for a longer match.
+import std
+import std::math
+
+// The last two places of each hash, side by side, the later one first.
+const PAIRS: usize = 32 * 1024
+const PAIR_BITS: u32 = 14
+
+// `find` within one view, up to `limit` in it.
+fn (z: mut Deflater)->find_fast(limit: usize, most: usize) {
+    let view: []u8 = z.buffer[z.view..][..<VIEW]
+    let pairs: mut []u16 = mut z.places[..<PAIRS]
+    let sequences: mut []u32 = mut z.sequences[..<SEQUENCES]
+    let symbols: mut []u32 = mut z.part.symbols[..<512]
+    let distances: mut []u32 = mut z.part.distances[..<32]
+    let end: usize = z.filled - z.view
+    var at: usize = z.at - z.view
+    var start: usize = at - z.run
+    var count: usize = z.count
+    // Each place is looked up before the one before it is done, so that it is there in time.
+    var slot: usize = pair_of(view, at)
+    var next: usize = usize(pairs[slot])
+    var older: usize = usize(pairs[slot + 1])
+    for at < limit && count < most {
+        pairs[slot] = u16.wrap(at)
+        pairs[slot + 1] = u16.wrap(next)
+        slot = pair_of(view, at +% 1)
+        let ahead: usize = usize(pairs[slot])
+        let ahead_older: usize = usize(pairs[slot + 1])
+        let word: u32 = word_at(view, at)
+        let floor: usize = floor_of(at)
+        var length: usize = 0
+        var from: usize = next
+        if word_at(view, next) == word && next > floor {
+            length = common(view, next, at)
+            let last: usize = length -% 3
+            if word_at(view, older +% last) == word_at(view, at +% last) && older > floor {
+                let other: usize = common(view, older, at)
+                if other > length {
+                    length = other
+                    from = older
+                }
+            }
+        } else if word_at(view, older) == word && older > floor {
+            length = common(view, older, at)
+            from = older
+        }
+        if length < z.shortest {
+            symbols[usize(word & 255)] +%= 1
+            at +%= 1
+            next = ahead
+            older = ahead_older
+            // The longer nothing is found, the more places are passed over.
+            let over: usize = math::min(math::min((at -% start) / 64, 16), limit -% at)
+            if over != 0 {
+                for _ in 0..<over {
+                    symbols[usize(view[usize(u16.wrap(at))])] +%= 1
+                    at +%= 1
+                }
+                slot = pair_of(view, at)
+                next = usize(pairs[slot])
+                older = usize(pairs[slot + 1])
+            }
+            continue
+        }
+        // What lies past the input's end isn't input.
+        length = math::min(length, end - at)
+        count = add_match(
+            mut sequences,
+            mut symbols,
+            mut distances,
+            count,
+            at - start,
+            length,
+            u32.wrap(at -% from),
+        )
+        start = at + length
+        // Three places of the match: all of them would take 11% more time and drive out others that
+        // are as good, for 0.9% of the size.
+        enter_pair(view, mut pairs, at + 1)
+        enter_pair(view, mut pairs, at + 2)
+        enter_pair(view, mut pairs, start - 1)
+        at = start
+        slot = pair_of(view, at)
+        next = usize(pairs[slot])
+        older = usize(pairs[slot + 1])
+    }
+    z.at = at + z.view
+    z.run = at - start
+    z.count = count
+}
+
+// Where the last places with the hash of the four bytes at `at` are.
+fn pair_of(view: []u8, at: usize) usize {
+    return usize((word_at(view, at) *% 0x9E37_79B1) / (1 << (32 - PAIR_BITS))) * 2
+}
+
+fn enter_pair(view: []u8, pairs: mut []u16, at: usize) {
+    let slot: usize = pair_of(view, at)
+    pairs[slot + 1] = pairs[slot]
+    pairs[slot] = u16.wrap(at)
+}

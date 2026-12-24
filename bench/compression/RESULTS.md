@@ -4,9 +4,9 @@
 
 ## x86-64: AMD Ryzen 5 8600G
 
-Kova computes gzip's CRC-32 with the processor's carry-less multiply, which the `-base` builds don't, so the gzip tables at the baseline CPU flatter it ([why](README.md#crc-32)). Raw deflate decides who has the fastest decoder; read gzip as shipped against shipped.
+Kova computes gzip's CRC-32 with the processor's carry-less multiply, which the `-base` builds don't, so the gzip tables at the baseline CPU flatter it ([why](README.md#crc-32)). Raw deflate decides who has the fastest decoder; read gzip as shipped against shipped. The same holds for encoding: at the baseline CPU take about 1.7 cycles per byte off libdeflate's rows before you compare Kova's with them. Then libdeflate leads both of Kova's levels on Silesia, in time and in size.
 
-5324 rows, measured under a load average of 1.3 to 17.5.
+5324 rows, measured under a load average of 1.3 to 17.5; Kova's 46 of encoding, measured later, under 11.6 to 12.7.
 
 Decoding: `Fewest` is the fewest cycles per byte (per call for the empty input), and under each codec are its cycles as a ratio to it. Encoding: cycles per byte and the size left, bold where no other level is both smaller and faster.
 
@@ -225,9 +225,11 @@ Decoding: `Fewest` is the fewest cycles per byte (per call for the empty input),
 | Level | silesia | logs | incompressible | bodies 1k | bodies 10k | bodies 100k |
 | --- | --- | --- | --- | --- | --- | --- |
 | isa-l-base 0 | 19.2: 41.7% | 12.4: 15.5% | 26.2: 100.0% | **15.4: 56.1%** | 14.1: 27.5% | 14: 20.9% |
-| isa-l-base 1 | 21.5: 37.4% | 13.1: 13.3% | **24.2: 99.7%** | 49.2: 40.3% | 20.5: 23.9% | 15.8: 19.1% |
+| isa-l-base 1 | 21.5: 37.4% | 13.1: 13.3% | 24.2: 99.7% | 49.2: 40.3% | 20.5: 23.9% | 15.8: 19.1% |
 | isa-l-base 2 | 23: 36.7% | 13.2: 13.2% | 35.4: 99.7% | 42.6: 40.3% | 19.4: 23.8% | 15.4: 19.0% |
-| isa-l-base 3 | 36.1: 35.7% | 30.4: 12.0% | **28.2: 99.7%** | 52.9: 43.9% | 37: 23.5% | 34.8: 17.6% |
+| isa-l-base 3 | 36.1: 35.7% | 30.4: 12.0% | 28.2: 99.7% | 52.9: 43.9% | 37: 23.5% | 34.8: 17.6% |
+| kova balanced | 40: 32.1% | 17.5: 10.1% | **15.3: 99.7%** | **76.7: 39.0%** | 24.9: 21.3% | 20.8: 15.4% |
+| kova fast | 18.2: 35.1% | **7.81: 12.0%** | **7.74: 99.8%** | 60: 39.7% | 15.6: 22.8% | **10.6: 17.6%** |
 | libdeflate-base 1 | **16.9: 34.7%** | **8.58: 11.8%** | **29.3: 99.7%** | **39.1: 39.4%** | **13.7: 22.5%** | **10.9: 17.5%** |
 | libdeflate-base 2 | **22.9: 33.5%** | 11.6: 11.5% | **35.6: 99.7%** | 49.6: 39.4% | **19.2: 22.2%** | 15.8: 16.9% |
 | libdeflate-base 3 | **25.5: 33.1%** | **12: 11.1%** | 35.6: 99.7% | **49.8: 39.3%** | **19.8: 22.0%** | **16.3: 16.4%** |
@@ -333,6 +335,8 @@ Decoding: `Fewest` is the fewest cycles per byte (per call for the empty input),
 | isa-l 1 | **7.19: 36.9%** | **2.91: 12.9%** | **3.01: 99.9%** | 34: 40.0% | 8.46: 23.3% | 4.58: 18.4% |
 | isa-l 2 | **7.52: 36.1%** | **3: 12.7%** | **3.02: 99.9%** | **27.7: 40.0%** | **7.5: 23.3%** | **4.49: 18.2%** |
 | isa-l 3 | **12.7: 35.4%** | 10.7: 11.8% | **10.8: 99.7%** | **33.1: 40.0%** | 14.2: 22.7% | **11.4: 17.4%** |
+| kova balanced | 40: 32.1% | 17.5: 10.1% | **15.3: 99.7%** | 76.7: 39.0% | 24.9: 21.3% | 20.8: 15.4% |
+| kova fast | 18.2: 35.1% | 7.81: 12.0% | **7.74: 99.8%** | 60: 39.7% | 15.6: 22.8% | 10.6: 17.6% |
 | libdeflate 1 | **15.1: 34.7%** | **6.87: 11.8%** | **27: 99.7%** | **37.3: 39.4%** | **11.9: 22.5%** | **9.18: 17.5%** |
 | libdeflate 2 | **21.1: 33.5%** | 9.9: 11.5% | 34.1: 99.7% | 47.6: 39.4% | **17.5: 22.2%** | **13.6: 16.9%** |
 | libdeflate 3 | **23.7: 33.1%** | **10.3: 11.1%** | 34: 99.7% | **47.7: 39.3%** | **18.1: 22.0%** | **14.4: 16.4%** |
