@@ -314,6 +314,34 @@ fn (w: mut ObjectWriter)->own_bytes(p: image::Packet<image::Image>, index: usize
     }
 }
 
+// Where a section made as the `k`th is once some moved.
+fn after_move(places: []usize, k: usize) usize {
+    if places.len() == 0 {
+        return k
+    }
+    return places[k]
+}
+
+// Moves the sections of these ascending indices behind the others. Returns each one's place.
+fn (w: mut ObjectWriter)->move_last(last: []usize) List<usize> {
+    var places = List<usize>.new()
+    var kept = List<ObjectSection>.new()
+    var moved = List<ObjectSection>.new()
+    let first: usize = w.sections.len() - last.len()
+    for k, s in w.sections {
+        if moved.len() < last.len() && last[moved.len()] == k {
+            places->push(first + moved.len())
+            moved->push(s)
+        } else {
+            places->push(kept.len())
+            kept->push(s)
+        }
+    }
+    kept->append(own moved)
+    w.sections = own kept
+    return places
+}
+
 // An ELF relocatable object of `p`'s fragments, the code of `arch`, its
 // external names spelled by `names`. Nothing is returned on refusal.
 pub fn write_elf_object(
@@ -339,6 +367,7 @@ pub fn write_elf_object(
     var firsts = List<usize>.new()
     var id_starts = List<usize>.new()
     var ids = List<u32>.new()
+    var cold = List<usize>.new()
     for f in fragments {
         firsts->push(w.sections.len())
         id_starts->push(ids.len())
@@ -393,7 +422,10 @@ pub fn write_elf_object(
                     flags |= SHF_WRITE
                 }
             }
-            if s.pc_table {
+            if s.cold {
+                name = ".text.unlikely"
+                cold->push(w.sections.len())
+            } else if s.pc_table {
                 name = "kova_pc"
             } else if tls && s.zero_fill != 0 {
                 name = ".tbss"
@@ -423,6 +455,14 @@ pub fn write_elf_object(
             )
         }
     }
+    // Cold code goes after all other code: a system linker keeps the order or puts what has this
+    // name elsewhere together.
+    let places: List<usize>
+    if cold.len() != 0 {
+        places = w->move_last(cold)
+    } else {
+        places = List<usize>.new()
+    }
     if w.sections.len() > usize(u32.MAX) {
         return ObjectError.Unsupported
     }
@@ -447,7 +487,7 @@ pub fn write_elf_object(
                 if usize(range.section) >= sections.len() {
                     return ObjectError.InvalidImage
                 }
-                let section: usize = firsts[fi] + usize(range.section)
+                let section: usize = after_move(places, firsts[fi] + usize(range.section))
                 let size: u64 = w.sections[section].size
                 if range.offset > size || range.size > size - range.offset {
                     return ObjectError.InvalidImage
@@ -493,6 +533,15 @@ pub fn write_elf_object(
                     globals->put(label.clone(), id)
                 } else if code && qualified != null {
                     let shown: List<u8> = p.elf_name(qualified)
+                    name_at = try table_string(mut w.names, shown)
+                } else if code && s.local_code != null {
+                    var shown = List<u8>.new()
+                    let whole: ?image::Name = im.symbols(f)[0].name()
+                    if whole != null {
+                        shown = p.elf_name(whole)
+                    }
+                    shown->append(".")
+                    shown->append(p.bytes(s.local_code.role))
                     name_at = try table_string(mut w.names, shown)
                 } else {
                     name_at = 0
@@ -627,7 +676,7 @@ pub fn write_elf_object(
                 && imported
                 && (w.symbols[usize(symbol)].info >> 4) == STB_GLOBAL
             ) {
-                rela = try w->got_load(p, first + usize(fix.section), fix, rela)
+                rela = try w->got_load(p, after_move(places, first + usize(fix.section)), fix, rela)
             }
             relas->push(
                 ObjectRela{
@@ -658,7 +707,7 @@ pub fn write_elf_object(
                     rows->append(i64.to_little_endian(r.addend))
                 }
             }
-            let target: usize = first + si
+            let target: usize = after_move(places, first + si)
             let name_at = usize(w.sections[target].name)
             var label = List<u8>.from(".rela")
             var end: usize = name_at

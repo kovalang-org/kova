@@ -4,6 +4,7 @@
 import argparse
 import os
 from pathlib import Path
+import random
 import re
 import shutil
 import struct
@@ -103,6 +104,123 @@ def measurement_layout(kova, work, env):
     source.write_text('pub export fn answer() u8 {\n    return 17\n}\n')
     library = build(KOVA_INTERNAL_LAYOUT_SEED='oops')
     assert library.returncode == 1 and library.stderr == bad.stderr, library
+
+
+PARTED = '''import std
+import std::stdout
+
+enum Refused implements std::Error {
+    Odd,
+}
+
+fn halved(n: u32) u32!Refused {
+    if n % 2 == 1 {
+        return Refused.Odd
+    }
+    return n / 2
+}
+
+fn step(op: u32, x: u32) u32 {
+    match op {
+        0 => return x +% 7
+        1 => return x *% 31
+        2 => return x ^ 0x5a5a
+        3 => return x >> 3
+        4 => return x -% 1000
+        5 => return x << 5
+        6 => return x | 0x0101
+        7 => {
+            let half: u32!Refused = halved(x)
+            if half.error != null {
+                return 1
+            }
+            return half
+        }
+        _ => return x
+    }
+}
+
+fn main(args: []String, io: std::Io) !std::IoError {
+    var seen = Map<u32, u32>.new()
+    var x: u32 = 1
+    for k in 0..<4000 {
+        x = step((x ^ u32(k)) % 9, x)
+        if x % 5 == 0 {
+            seen->put(x % 97, u32(k))
+        }
+    }
+    var sum: u32 = 0
+    for e in seen.entries() {
+        sum +%= e.key * e.value
+    }
+    try stdout::print("${x} ${seen.len()} ${sum}\\n", io)
+    if args.len() > 100 {
+        return
+    }
+    let past: usize = seen.len() + args.len() + 1000
+    try stdout::print("${[_]u32([1, 2, 3])[past]}\\n", io)
+}
+'''
+
+
+def layout_profile(kova, work, env):
+    """A layout profile moves code and changes nothing else, whatever it says: which blocks it calls hot, or that it is
+    damaged. Kova's linker and the system's both take the parts."""
+    work.mkdir()
+    exported = '\npub export fn smoke_exported() u32 {\n    return step(3, 99)\n}\n'
+    # A development install on a Mac links for the Mac alone.
+    cross = ['linux-arm64'] if sys.platform == 'linux' else []
+    for name, source, targets in [('own', PARTED, [None, *cross]), ('system', PARTED + exported, [None])]:
+        (work / f'{name}.kova').write_text(source)
+        for target in targets:
+            flags = ['--release', f'--out-dir={name}', *([f'--target={target}'] if target else [])]
+            exe = work / name / name
+
+            def build(**options):
+                result = subprocess.run([kova, 'build', *flags, f'{name}.kova'], cwd=work, env=dict(env, **options),
+                                        capture_output=True, text=True, timeout=60)
+                assert result.returncode == 0, result
+                return exe.read_bytes(), result.stderr
+
+            def ran():
+                result = subprocess.run([exe], cwd=work, capture_output=True, timeout=10)
+                assert result.returncode != 0 and result.stdout.count(b'\n') == 1 and b'out of range' in result.stderr, result
+                return result
+
+            plain, quiet = build()
+            behaviour = None if target else ran()
+            blocks = work / 'blocks'
+            assert build(KOVA_INTERNAL_BLOCK_MAP=str(blocks)) == (plain, quiet), 'the block map changed the build'
+            rows = [row for row in (line.split('\t') for line in blocks.read_text().splitlines()) if not row[0].isdigit()]
+            assert any(row[0].endswith('::main') for row in rows), rows
+            head = 'kova layout profile 1\n'
+
+            def profiled(text):
+                (work / 'profile').write_bytes(text if isinstance(text, bytes) else text.encode())
+                return build(KOVA_INTERNAL_LAYOUT_PROFILE=str(work / 'profile'))
+
+            # Nothing but each entry is hot, then blocks taken at random.
+            for hot in [lambda _: '0', *[lambda draw: ','.join(str(b) for b in range(300) if draw.random() < 0.5) or '0'] * 2]:
+                draw = random.Random(len(rows))
+                draw.shuffle(rows)
+                text = head + ''.join(f'{row[0]}\t{row[1]}\t{hot(draw)}\n' for row in rows)
+                moved, said = profiled(text)
+                assert moved != plain and f'{len(rows)} of {len(rows)} functions' in said, said
+                assert profiled(text)[0] == moved, 'one profile made two programs'
+                if not target:
+                    after = ran()
+                    assert (after.returncode, after.stdout, after.stderr) == (
+                        behaviour.returncode, behaviour.stdout, behaviour.stderr), after
+            # No profile, a damaged one, one of a later form and one of another program.
+            for text in ['', b'\xff\xfe\x00', text[1:], text.replace('profile 1', 'profile 2'), head,
+                         head + 'gone::f\t00000000000000aa\t0-9\n', head + text.replace('\t', ' ')]:
+                assert profiled(text)[0] == plain, text[:100]
+            assert build(KOVA_INTERNAL_LAYOUT_PROFILE=str(work / 'none'))[0] == plain
+            # Blocks that changed: the function keeps its place in the order and stays whole.
+            stale = head + ''.join(f'{row[0]}\t0000000000000000\t0\n' for row in rows)
+            assert f'0 of {len(rows)} functions' in profiled(stale)[1]
+            if not target:
+                assert ran().stdout == behaviour.stdout
 
 
 def standalone_install(kova, work, env):
@@ -792,6 +910,7 @@ def main(kova, work):
     tested = scoped_failure(kova, work)
     test_selection(kova, work, env)
     measurement_layout(kova, work, env)
+    layout_profile(kova, work / 'layout-profile', env)
     if 'KOVA_SELFHOST_STD_SNAPSHOT' in env:
         standalone_install(kova, work / 'standalone', env)
     installed_pack(kova, work / 'packed', env)

@@ -170,6 +170,8 @@ struct Jump {
     block: u32,
     target: usize,
     form: u8,
+    // The block that a jump table of this part reaches through this jump.
+    thunk: u32 = NONE,
 }
 
 // A jump's instruction: `0f 8x rel32` or `e9 rel32`, to `7x rel8` or
@@ -218,6 +220,8 @@ pub struct Emitter {
     pic: bool,
     hosted: bool,
     spill_base: i32,
+    // This body's first cold instruction, `NO_START` if it stays whole.
+    cold: u32,
     retain: Retain,
 }
 
@@ -245,6 +249,7 @@ pub fn Emitter.new() Emitter {
         pic: false,
         hosted: false,
         spill_base: 0,
+        cold: NO_START,
         retain: Retain{ .. },
     }
 }
@@ -421,6 +426,12 @@ pub fn (w: mut Emitter)->x86_fragment(
         && w.saves.len() == 0
         && m.leaf()
     )
+    w.cold = NO_START
+    if (
+        mode == Mode.Full && !protected && trace_none(m.trace) && m.sanitize == core::Sanitizer.None
+    ) {
+        w.cold = m.cold
+    }
     if !frameless {
         if caller_frame != null {
             w->enter_realigned(size, alignment, caller_frame)
@@ -449,14 +460,25 @@ pub fn (w: mut Emitter)->x86_fragment(
     let loops: []LoopAlign = x.inner_loops()
     w->shorten(m, loops)
     let body_alignment: u64 = w->pad_loops(loops, m.insts.len())
+    let cold: usize = w.boundary()
+    let split: bool = cold < w.e.code.len()
+    if split {
+        w->join_tables(m, cold)
+    }
     if !w.s->patch_tables(m, w.addresses) {
         return EmitError.Unsupported
     }
-    for j in w.jumps {
+    for k in 0..<w.jumps.len() {
+        let j: Jump = w.jumps[k]
         if j.form == JUMP_GONE {
             continue
         }
         let dest: usize = w.jump_target(m, j)
+        if split && (j.at < cold) != (dest < cold) {
+            // A rel32 counts from the byte after it.
+            w.s->join(j.at, dest, cold, abi::X86Fixup.Rel32.tag(), -4)
+            continue
+        }
         if j.form == JUMP_SHORT {
             let delta: ?i8 = i8.checked(i64(dest) - i64(j.at + 1))
             if delta == null {
@@ -481,13 +503,93 @@ pub fn (w: mut Emitter)->x86_fragment(
         w.spills->push(own row)
     }
     let name: image::Name = named(mut out, scope, spelling)
+    if split {
+        w.s->part(mut out, cold, w.e.code.len(), exported)
+    }
     let pc: ?[16]u8
     if !trace_none(m.trace) {
         pc = w.s->pc_row(p, w.e.code.len(), m.trace, abi::X86Fixup.Rel32.tag())
     } else {
         pc = null
     }
-    return w.s->finish(mut out, w.e.code, w.e.code.len(), body_alignment, name, exported, pc)
+    return w.s->finish(
+        mut out,
+        w.e.code,
+        w.e.code.len(),
+        body_alignment,
+        name,
+        exported,
+        pc,
+        cold,
+        0,
+    )
+}
+
+// Where the body's cold part starts, or its end.
+fn (w: Emitter).boundary() usize {
+    if w.cold == NO_START {
+        return w.e.code.len()
+    }
+    return w.addresses[usize(w.cold)]
+}
+
+// At the end of a part, a jump for each block a jump table of that part
+// reaches in the other: a table's words are distances inside one part.
+fn (w: mut Emitter)->thunks(m: Func, first: usize, cold: bool) {
+    if w.cold == NO_START {
+        return
+    }
+    let from: usize = w.jumps.len()
+    for t in first..<w.s.tables.len() {
+        let targets: Run<BlockId> = w.s.tables[t].targets
+        for to in m.switch_table[usize(targets.start)..<targets.end()] {
+            if (m.blocks[usize(to.index)] >= w.cold) == cold {
+                continue
+            }
+            var known = false
+            for k in from..<w.jumps.len() {
+                known = known || w.jumps[k].block == to.index
+            }
+            if !known {
+                w->jump(to, null)
+                let last: usize = w.jumps.len() - 1
+                w.jumps[last].thunk = to.index
+            }
+        }
+    }
+}
+
+fn (w: mut Emitter)->join_tables(m: Func, cold: usize) {
+    for t in 0..<w.s.tables.len() {
+        let anchor: usize = w.s.tables[t].anchor
+        let targets: Run<BlockId> = w.s.tables[t].targets
+        for k in 0..<usize(targets.count) {
+            let to: BlockId = m.switch_table[usize(targets.start) + k]
+            if (w.addresses[usize(m.blocks[usize(to.index)])] < cold) == (anchor < cold) {
+                continue
+            }
+            let at: usize = w.thunk_of(to.index, cold, anchor < cold)
+            w.s.tables[t].through->push([u32(k), u32(at)])
+        }
+    }
+}
+
+fn (w: Emitter).thunk_of(block: u32, cold: usize, hot: bool) usize {
+    for j in w.jumps {
+        if j.thunk == block && (j.at < cold) == hot {
+            return j.at - 1
+        }
+    }
+    panic("a jump table has no way to a block in the body's other part")
+}
+
+// Where the body just made has its blocks, for `KOVA_INTERNAL_BLOCK_MAP`: where its cold part
+// starts and its end, then a line for each block, with `reporting` on.
+pub fn (w: Emitter).map_blocks(out: mut String) {
+    out->append("\t${w.boundary()}\t${w.e.code.len()}\n")
+    for b in w.report.blocks {
+        out->append("${b.id}\t${b.start}\t${b.end}\n")
+    }
 }
 
 // The allocation checker's verdict on the plan `x` just made for `m`, as a
@@ -863,14 +965,14 @@ fn (w: mut Emitter)->jump(to: BlockId, cond: ?abi::X86Condition) {
     } else {
         at = w.e->relative(false)
     }
-    w.jumps->push(Jump{ at: at, block: to.index, target: 0, form: JUMP_LONG })
+    w.jumps->push(Jump{ at: at, block: to.index, target: 0, form: JUMP_LONG, .. })
 }
 
 // A conditional jump forward inside one instruction's sequence, to where
 // `land` is called with what this returns.
 fn (w: mut Emitter)->local(cond: abi::X86Condition) usize {
     let at: usize = w.e->jcc(cond)
-    w.jumps->push(Jump{ at: at, block: NONE, target: 0, form: JUMP_LONG })
+    w.jumps->push(Jump{ at: at, block: NONE, target: 0, form: JUMP_LONG, .. })
     return w.jumps.len() - 1
 }
 
@@ -1375,7 +1477,7 @@ fn (w: mut Emitter)->dispatch(m: Func, sw: Switch, src: []u8, next: u32) {
             patch(mut w.e, lea, anchor)
             w.e->alu(abi::X86Alu.Add, x86_reg(entry), x86_reg(at), abi::X86Width.Qword)
             w.e->jump_register(x86_reg(entry))
-            w.s.tables->push(JumpTable{ offset: offset, anchor: anchor, targets: targets })
+            w.s.tables->push(JumpTable{ offset: offset, anchor: anchor, targets: targets, .. })
         }
         Dispatch.Search => {}
     }
@@ -1516,11 +1618,19 @@ fn (w: mut Emitter)->insts(
         }
     }
     fit(mut w.addresses, m.insts.len(), 0)
+    var cold_tables: usize = 0
     for n, inst in m.insts {
         if w.reporting && block != inst.block.index {
             w.report->block(block, start, w.e.code.len(), spill_weight(depths[usize(block)]))
             start = w.e.code.len()
             block = inst.block.index
+        }
+        if n == usize(w.cold) {
+            w->thunks(m, 0, false)
+            cold_tables = w.s.tables.len()
+            if w.reporting {
+                start = w.e.code.len()
+            }
         }
         let point: Point = x.scan.points[n]
         w.addresses[n] = w.e.code.len()
@@ -1544,7 +1654,13 @@ fn (w: mut Emitter)->insts(
         }
         w.e.write_mask = mask
         let src: []u8 = x.scan.uses[usize(inst.src.start)..<inst.src.end()]
-        let next = u32(n + 1)
+        // Nothing falls into the cold part.
+        let next: u32
+        if n + 1 == usize(w.cold) {
+            next = NO_START - 1
+        } else {
+            next = u32(n + 1)
+        }
         let op: Op = inst.op
         match op {
             // A stack parameter is read into a GPR, a float's bits too
@@ -2347,6 +2463,7 @@ fn (w: mut Emitter)->insts(
     if w.reporting {
         w.report->block(block, start, w.e.code.len(), spill_weight(depths[usize(block)]))
     }
+    w->thunks(m, cold_tables, true)
 }
 
 fn (x: Allocator).inner_loops() []LoopAlign in x {
@@ -2412,6 +2529,8 @@ fn (w: mut Emitter)->shorten(m: Func, loops: []LoopAlign) {
         return
     }
     w.rels->clear()
+    // Jumps between the parts stay long: the linker binds them.
+    let cold: usize = w.boundary()
     for k in 0..<n {
         let j: Jump = w.jumps[k]
         let long: usize
@@ -2461,7 +2580,16 @@ fn (w: mut Emitter)->shorten(m: Func, loops: []LoopAlign) {
     }
     for k in 0..<n {
         let r: Rel = w.rels[k]
-        if r.target == r.end {
+        if w.jumps[k].thunk != NONE {
+            w.reached[k] = true
+        }
+        if (r.start < cold) != (r.target < cold) {
+            w.jumps[k].form = JUMP_LONG
+        }
+        if w.jumps[k].thunk != NONE {
+            continue
+        }
+        if w.jumps[k].form == JUMP_SHORT && r.target == r.end {
             w.jumps[k].form = JUMP_GONE
         } else if (
             k != 0
@@ -2471,6 +2599,7 @@ fn (w: mut Emitter)->shorten(m: Func, loops: []LoopAlign) {
             && w.rels[k - 1].long == 6
             && w.rels[k - 1].end == r.start
             && w.rels[k - 1].target == r.end
+            && r.end != cold
         ) {
             let opcode: usize = w.rels[k - 1].start + 1
             w.e.code[opcode] ^= 1
@@ -2478,6 +2607,7 @@ fn (w: mut Emitter)->shorten(m: Func, loops: []LoopAlign) {
             w.ends_before[k - 1] = w.ends_before[k]
             w.jumps[k - 1].block = w.jumps[k].block
             w.jumps[k - 1].target = w.jumps[k].target
+            w.jumps[k - 1].form = w.jumps[k].form
             w.jumps[k].form = JUMP_GONE
         }
     }
@@ -2669,6 +2799,10 @@ fn (w: mut Emitter)->pad_loops(loops: []LoopAlign, insts: usize) u64 {
     var fits = false
     var shift: usize = 0
     for l in loops {
+        // The cold part starts at no boundary, and its loops needn't.
+        if l.first >= w.cold {
+            break
+        }
         let at: usize = w.addresses[usize(l.first)]
         let top: usize = at + shift
         var pad: usize = 0

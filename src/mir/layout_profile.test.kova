@@ -1,0 +1,88 @@
+import std::testing
+import kova_compiler::core
+
+const ROWS: String = "app::hot\t00000000000000ff\t0-2,5\napp::List<u8>.push it\t0000000000000001\t0\n"
+
+test "a profile lists each function's blocks, in the order of the functions" {
+    var l: LayoutProfile = LayoutProfile.read("${LAYOUT_PROFILE_HEAD}\n${ROWS}")
+    testing::expect(l.symbols() == ["app::hot", "app::List<u8>.push it"])
+    testing::expect(l->hot("app::hot", 0xff) == [block_range(0, 2), block_range(5, 5)])
+    testing::expect(l->hot("app::List<u8>.push it", 1) == [block_range(0, 0)])
+    testing::expect(l.matched == 2)
+    // Another function, or this one after its blocks changed.
+    testing::expect(l->hot("app::cold", 0xff).len() == 0)
+    testing::expect(l->hot("app::hot", 0xfe).len() == 0)
+    testing::expect(l.matched == 2)
+}
+
+test "what can't be read of a profile is passed over" {
+    for text in [
+        "",
+        "\n",
+        ROWS,
+        "kova layout profile 2\n${ROWS}",
+        " ${LAYOUT_PROFILE_HEAD}\n${ROWS}",
+    ] {
+        testing::expect(LayoutProfile.read(text).is_empty())
+    }
+    for row in [
+        "app::f",
+        "app::f\t1",
+        "\t1\t0",
+        "app::f\t\t0",
+        "app::f\txyz\t0",
+        "app::f\t11111111111111111\t0",
+        "app::f\t1\t",
+        "app::f\t1\t0,",
+        "app::f\t1\t3-1",
+        "app::f\t1\t4,4",
+        "app::f\t1\t4,2",
+        "app::f\t1\t0-4294967296",
+        "app::f\t1\t99999999999999999999",
+        "app::f\t1\t0\t7",
+        "app::f\t1\t0\r",
+        "app::hot\t2\t0",
+    ] {
+        var l: LayoutProfile = LayoutProfile.read("${LAYOUT_PROFILE_HEAD}\n${ROWS}${row}\n${ROWS}")
+        testing::expect(l.symbols() == ["app::hot", "app::List<u8>.push it"])
+        testing::expect(l->hot("app::hot", 0xff) == [block_range(0, 2), block_range(5, 5)])
+    }
+}
+
+test "a range takes no memory for the blocks it names" {
+    var lines = List<String>.from([LAYOUT_PROFILE_HEAD])
+    for k in 0..<2000 {
+        lines->push("app::f${k}\t1\t0-1048575,1048577-4294967295")
+    }
+    var l: LayoutProfile = LayoutProfile.read(lines.join("\n"))
+    testing::expect(l.len() == 2000)
+    testing::expect(
+        l->hot("app::f1999", 1) == [block_range(0, 1048575), block_range(1048577, u32.MAX)],
+    )
+}
+
+// entry: `x` ? yes : no; each returns `k`, or `no` goes on to `yes`.
+fn two_ways(k: u64, joins: bool) u64 {
+    var g = core::Graph.new()
+    var p = core::Payloads.new()
+    g->start([core::WORD])
+    let yes: BlockId = g->block([])
+    let no: BlockId = g->block([])
+    let zero: ValueId = word(mut g, k)
+    let same: ValueId = compared(mut g, EQ, value_at(0), zero)
+    g->end(branch(same, yes, no))
+    g->begin(yes)
+    g->end(ret())
+    g->begin(no)
+    if joins {
+        g->end(jump(mut p, yes, []))
+    } else {
+        g->end(ret())
+    }
+    return blocks_hash(g, p)
+}
+
+test "the hash of a body's blocks tells their ends and ways on, not what they compute" {
+    testing::expect(two_ways(1, false) == two_ways(2, false))
+    testing::expect(two_ways(1, false) != two_ways(1, true))
+}

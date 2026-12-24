@@ -4,6 +4,7 @@
 //! (`jump_table.kova`). Symbol 0 is the body's own, written last. The
 //! workspace is reused from body to body; names are the image's.
 
+import std::math
 import kova_compiler::core
 import kova_compiler::image
 
@@ -186,9 +187,60 @@ fn log2(x: u64) u8 {
     return n
 }
 
+// Until `part`, a jump from one part of the body to the other names the part it goes to.
+const TO_HOT: u32 = NONE - 1
+const TO_COLD: u32 = NONE
+
+// The linker binds a jump between the body's parts, from `at` to `dest`: only it knows how far
+// apart they are.
+fn (s: mut Sections)->join(at: usize, dest: usize, cold: usize, kind: u16, bias: i64) {
+    if dest < cold {
+        s->fixup(at, TO_HOT, kind, i64(dest) + bias)
+    } else {
+        s->fixup(at, TO_COLD, kind, i64(dest - cold) + bias)
+    }
+}
+
+// Make the code from `cold` to `size` a section of its own, after the data: name it and move its
+// fixups there. Only for a body with no PC table, whose rows count from one start.
+fn (s: mut Sections)->part(
+    out: mut image::Packet<image::Image>,
+    cold: usize,
+    size: usize,
+    exported: bool,
+) {
+    // The body's own symbol stands for its start, unless another image may take its place.
+    let hot_symbol: u32
+    if exported {
+        hot_symbol = u32(s.symbols.len())
+        s.symbols->push(local_symbol(0, 0, 0))
+    } else {
+        hot_symbol = 0
+    }
+    let cold_symbol = u32(s.symbols.len())
+    var part: image::Symbol = local_symbol(COLD_SECTION, 0, size - cold)
+    part.local_code = image::LocalCode{ role: image_bytes(mut out, "cold"), size: null }
+    s.symbols->push(part)
+    for k in 0..<s.fixups.len() {
+        let f: mut image::Fixup = mut s.fixups[k]
+        if f.symbol == TO_COLD {
+            f.symbol = cold_symbol
+        } else if f.symbol == TO_HOT {
+            f.symbol = hot_symbol
+        }
+        if f.section == 0 && f.offset >= u64(cold) {
+            f.section = COLD_SECTION
+            f.offset -= u64(cold)
+        }
+    }
+}
+
+const COLD_SECTION: u32 = 2
+
 // The body's fragment in `out`: code, data, and the PC table when the
 // body has one, with its own symbol `name` (exported if `exported`) over
-// the first `body_size` bytes of the code, before what follows it there.
+// the first `body_size` bytes of the code, before what follows it there. The
+// code from `cold` on is a section of its own.
 fn (s: mut Sections)->finish(
     out: mut image::Packet<image::Image>,
     code: []u8,
@@ -197,10 +249,12 @@ fn (s: mut Sections)->finish(
     name: image::Name,
     exported: bool,
     pc: ?[16]u8,
+    cold: usize,
+    cold_alignment: u8,
 ) u32 {
     let definition = image::Definition{
         name: name,
-        range: image::Range{ section: 0, offset: 0, size: u64(body_size) },
+        range: image::Range{ section: 0, offset: 0, size: u64(math::min(body_size, cold)) },
     }
     if exported {
         s.symbols[0] = image::Symbol{
@@ -215,7 +269,7 @@ fn (s: mut Sections)->finish(
         image::Section{
             permissions: image::Permissions.Code,
             alignment_log: log2(code_alignment),
-            bytes: image_bytes(mut out, code),
+            bytes: image_bytes(mut out, code[0..<cold]),
             ..
         },
     )
@@ -235,6 +289,17 @@ fn (s: mut Sections)->finish(
                 alignment_log: 2,
                 bytes: image_bytes(mut out, row[0..<16]),
                 pc_table: true,
+                ..
+            },
+        )
+    }
+    if cold < code.len() {
+        sections->push(
+            image::Section{
+                permissions: image::Permissions.Code,
+                alignment_log: cold_alignment,
+                bytes: image_bytes(mut out, code[cold..]),
+                cold: true,
                 ..
             },
         )

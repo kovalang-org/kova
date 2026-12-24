@@ -112,6 +112,13 @@ struct MachoObject {
     counts: [3]u32 = [0, 0, 0],
 }
 
+// Room for a fragment section at the end of an object section: its offset there.
+fn (o: mut MachoObject)->place(out: usize, s: image::Section) u64 {
+    let offset: u64 = align_forward(o.outs[out].size, u64(1) << u64(s.alignment_log))
+    o.outs[out].size = offset + u64(s.bytes.len) + s.zero_fill
+    return offset
+}
+
 fn (o: mut MachoObject)->add(
     group: usize,
     name: []u8,
@@ -248,10 +255,21 @@ pub fn write_macho_object(p: image::Packet<image::Image>, names: ObjectNames) Li
             if s.alignment_log > o.outs[out].alignment_log {
                 o.outs[out].alignment_log = s.alignment_log
             }
-            let offset: u64 = align_forward(o.outs[out].size, u64(1) << u64(s.alignment_log))
-            places->push(MachoPlace{ out: out, offset: offset, bytes: s.bytes })
             starts->push(NO_SYMBOL)
-            o.outs[out].size = offset + u64(s.bytes.len) + s.zero_fill
+            if s.cold {
+                places->push(MachoPlace{ out: out, offset: 0, bytes: s.bytes })
+            } else {
+                places->push(MachoPlace{ out: out, offset: o->place(out, s), bytes: s.bytes })
+            }
+        }
+    }
+    // Cold code goes after all other code: `ld` keeps the order.
+    for fi, f in fragments {
+        for i, s in im.sections(f) {
+            if s.cold {
+                let at: usize = firsts[fi] + i
+                places[at].offset = o->place(places[at].out, s)
+            }
         }
     }
 
@@ -354,8 +372,17 @@ pub fn write_macho_object(p: image::Packet<image::Image>, names: ObjectNames) Li
             if starts[at] != NO_SYMBOL || u64(s.bytes.len) + s.zero_fill == 0 {
                 continue
             }
-            let name: String = "ltmp${temporary}"
             let place: MachoPlace = places[at]
+            let whole: ?image::Name = im.symbols(f)[0].name()
+            if s.cold && whole != null {
+                // As the body's own symbol, for a debugger and a crash report.
+                var display = List<u8>.from("_")
+                display->append(p.elf_name(whole))
+                display->append(".cold")
+                starts[at] = o->add(GROUP_LOCAL, display, place.out, place.offset, false)
+                continue
+            }
+            let name: String = "ltmp${temporary}"
             starts[at] = o->add(GROUP_LOCAL, name, place.out, place.offset, false)
             temporary += 1
         }

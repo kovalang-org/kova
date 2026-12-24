@@ -5,6 +5,13 @@ import kova_compiler::image
 
 // The code of `m`, allocated in `mode` and checked.
 fn emitted(g: core::Graph, p: core::Payloads, m: Func, mode: Mode) List<u8> {
+    let out: image::Packet<image::Image> = fragment_of(g, p, m, mode)
+    let row: image::Fragment = out.rows.fragments()[0]
+    return List<u8>.from(out.bytes(out.rows.sections(row)[0].bytes))
+}
+
+// An image of `m` alone, allocated in `mode` and checked.
+fn fragment_of(g: core::Graph, p: core::Payloads, m: Func, mode: Mode) image::Packet<image::Image> {
     var out = image::Packet<image::Image>.new(image::Image.new())
     var x = Allocator.new()
     let bindings = core::Bindings.new()
@@ -47,10 +54,8 @@ fn emitted(g: core::Graph, p: core::Payloads, m: Func, mode: Mode) List<u8> {
     if fragment.error != null {
         panic("the body has no code")
     }
-    let row: image::Fragment = out.rows.fragments()[usize(fragment)]
-    var code = List<u8>.new()
-    code->append(out.bytes(out.rows.sections(row)[0].bytes))
-    return code
+    testing::expect(fragment == 0)
+    return out
 }
 
 fn find(code: []u8, want: []u8, from: usize) ?usize {
@@ -345,14 +350,91 @@ test "a frame record past `stp`'s reach and a 12-bit offset goes through x16, ne
     }
 }
 
+test "a body's cold part is a section of its own, and the linker binds the jumps between the parts" {
+    // f(x) { x == 0 ? rare : pass; rare: out(x + 7); pass: out(x + x); out(r): r }
+    var g = core::Graph.new()
+    var p = core::Payloads.new()
+    g->start([core::WORD, Lane.Ptr])
+    let rare: BlockId = g->block([])
+    let out: BlockId = g->block([core::WORD])
+    let pass: BlockId = g->block([])
+    let zero: ValueId = word(mut g, 0)
+    let same: ValueId = compared(mut g, EQ, value_at(0), zero)
+    g->end(branch(same, rare, pass))
+    g->begin(rare)
+    let other: ValueId = add(mut g, value_at(0), 7)
+    g->end(jump(mut p, out, [other]))
+    g->begin(pass)
+    let two: ValueId = arith(mut g, core::Arithmetic.Add, value_at(0), value_at(0))
+    g->end(jump(mut p, out, [two]))
+    g->begin(out)
+    g->end(core::Term.Ret{ value: value_at(g.basic(out).params.start) })
+    for isa in [Isa.X8664, Isa.Arm64] {
+        let options = Options{ block_layout: true, .. }
+        let whole: Func = select_graph(g, p, [core::WORD], core::WORD, isa, options)
+        testing::expect(whole.cold == NO_START)
+        let m: Func = select_hot(
+            g,
+            p,
+            [core::WORD],
+            core::WORD,
+            isa,
+            options,
+            [
+                block_range(0, 0),
+                block_range(out.index, out.index),
+                block_range(pass.index, pass.index),
+            ],
+        )
+        testing::expect(m.cold == m.blocks[usize(rare.index)])
+        let made: image::Packet<image::Image> = fragment_of(g, p, m, Mode.Full)
+        let f: image::Fragment = made.rows.fragments()[0]
+        let sections: []image::Section = made.rows.sections(f)
+        testing::expect(sections.len() == 3 && !sections[0].cold && sections[2].cold)
+        let symbols: []image::Symbol = made.rows.symbols(f)
+        var there: usize = 0
+        var back: usize = 0
+        for x in made.rows.fixups(f) {
+            let goes: ?image::Range = symbols[usize(x.symbol)].range()
+            if goes == null || goes.section == x.section || goes.section == 1 {
+                continue
+            }
+            let code: []u8 = made.bytes(sections[usize(x.section)].bytes)
+            let at = usize(x.offset)
+            let goal: i64
+            if isa == Isa.X8664 {
+                // The end of a `jcc rel32` or a `jmp rel32`.
+                testing::expect((code[at - 1] & 0xf0) == 0x80 || code[at - 1] == 0xe9)
+                goal = x.addend + 4
+            } else {
+                // A `b`: a conditional branch reaches it, not the other part.
+                testing::expect(arm_words(code)[at / 4] == 0x1400_0000)
+                goal = x.addend
+            }
+            if x.section == 0 {
+                testing::expect(goes.section == 2 && goal == 0)
+                there += 1
+            } else {
+                testing::expect(goes.section == 0 && goal > 0 && goal < i64(sections[0].bytes.len))
+                back += 1
+            }
+        }
+        testing::expect(there == 1 && back == 1)
+        // Development's allocation keeps a body whole.
+        let least: image::Packet<image::Image> = fragment_of(g, p, m, Mode.Fast)
+        testing::expect(least.rows.sections(least.rows.fragments()[0]).len() == 2)
+    }
+}
+
 test "a loop that ends its body is padded by its own length" {
     // The column of addresses keeps a longer body's rows after this one's.
     for stale in [usize(0), 3, 4000] {
         var w = Emitter.new()
         w.e.code->append([0x90, 0x90, 0x90, 0xeb, 0xfe])
         w.addresses->append([0, 3, stale])
-        let loops: [_]LoopAlign = [LoopAlign{ first: 1, skip: Skip.None, run_end: 2 }]
-        testing::expect(w->pad_loops(loops, 2) == FETCH_LINE)
+        testing::expect(
+            w->pad_loops([LoopAlign{ first: 1, skip: Skip.None, run_end: 2 }], 2) == FETCH_LINE,
+        )
         testing::expect(w.e.code.len() == 5)
     }
 }

@@ -1,0 +1,161 @@
+//! Which blocks of a release build's functions ran in recorded runs, and the order to lay the
+//! functions out in: read from a file, for the compiler's own release build. A function is known by
+//! its symbol and a hash of its blocks, taken before a target is chosen, so one recording serves
+//! every target. A line that can't be read, or that no longer fits its function, is passed over:
+//! the file only places code and never decides what it does.
+//!
+//!     kova layout profile 1
+//!     <symbol> TAB <hash, 16 hex digits> TAB <blocks: `0-4,7,9-12`>
+
+import std
+import kova_compiler::core
+import kova_compiler::image
+import kova_compiler::lexer
+
+pub const LAYOUT_PROFILE_HEAD: String = "kova layout profile 1"
+
+// The blocks from `first` to `last`, kept as the file has them: a damaged file's may name blocks no
+// body has, and must not take memory for them.
+pub struct BlockRange implements std::Equality {
+    pub first: u32,
+    pub last: u32,
+}
+
+pub struct LayoutProfile {
+    // By symbol, in the file's order.
+    rows: Map<String, ProfileRow> = Map<String, ProfileRow>.new(),
+    // How many bodies had the blocks their row lists.
+    pub matched: usize = 0,
+}
+
+struct ProfileRow {
+    hash: u64,
+    hot: List<BlockRange>,
+}
+
+pub fn LayoutProfile.new() LayoutProfile {
+    return LayoutProfile{ .. }
+}
+
+// The rows of `text` that can be read; none if its first line isn't the format's.
+pub fn LayoutProfile.read(text: String) LayoutProfile {
+    var made = LayoutProfile.new()
+    var first = true
+    for line in text.split("\n") {
+        if first {
+            if line != LAYOUT_PROFILE_HEAD {
+                break
+            }
+            first = false
+            continue
+        }
+        let name: ?std::Cut = line.cut("\t")
+        if name == null || name.before.len() == 0 {
+            continue
+        }
+        let rest: ?std::Cut = name.after.cut("\t")
+        if rest == null {
+            continue
+        }
+        let hash: ?u64 = lexer::parse_unsigned(rest.before, 16)
+        let hot: ?List<BlockRange> = blocks_listed(rest.after)
+        if hash == null || hot == null || made.rows.contains(name.before) {
+            continue
+        }
+        made.rows->put(name.before.clone(), ProfileRow{ hash: hash, hot: own hot })
+    }
+    return made
+}
+
+fn blocks_listed(text: String) ?List<BlockRange> {
+    var hot = List<BlockRange>.new()
+    for word in text.split(",") {
+        let from: ?u64
+        let to: ?u64
+        let ends: ?std::Cut = word.cut("-")
+        if ends == null {
+            from = lexer::parse_unsigned(word, 10)
+            to = from
+        } else {
+            from = lexer::parse_unsigned(ends.before, 10)
+            to = lexer::parse_unsigned(ends.after, 10)
+        }
+        if from == null || to == null || from > to || to > u64(u32.MAX) {
+            return null
+        }
+        // Ascending, so that a body's blocks are walked once.
+        if hot.len() != 0 && from <= u64(hot[hot.len() - 1].last) {
+            return null
+        }
+        hot->push(BlockRange{ first: u32(from), last: u32(to) })
+    }
+    return hot
+}
+
+pub fn (l: LayoutProfile).len() usize {
+    return l.rows.len()
+}
+
+pub fn (l: LayoutProfile).is_empty() bool {
+    return l.rows.len() == 0
+}
+
+// The symbols listed, in order.
+pub fn (l: LayoutProfile).symbols() List<String> {
+    var names = List<String>.new()
+    for row in l.rows.entries() {
+        names->push(row.key.clone())
+    }
+    return names
+}
+
+// The blocks of the body with this symbol and hash that ran; none if the profile doesn't have it as it is now.
+pub fn (l: mut LayoutProfile)->hot(symbol: String, hash: u64) []BlockRange in l {
+    let row: ?ProfileRow = l.rows.get(symbol)
+    if row == null {
+        return []
+    }
+    if row.hash != hash {
+        return []
+    }
+    l.matched += 1
+    return row.hot
+}
+
+// A hash of a body's blocks: how each ends and where it goes on to. What a block computes isn't in
+// it, so a change that keeps the control flow keeps the recording.
+pub fn blocks_hash(g: core::Graph, p: core::Payloads) u64 {
+    var words = List<u8>.new()
+    for b in g.block_rows() {
+        let term: ?core::Term = b.term
+        if term == null {
+            words->push(0)
+            continue
+        }
+        match term {
+            core::Term.Jump => words->push(1)
+            core::Term.Branch => words->push(2)
+            core::Term.Switch => words->push(3)
+            core::Term.Check => {
+                if term.fatal {
+                    words->push(4)
+                } else {
+                    words->push(5)
+                }
+            }
+            core::Term.Ret, core::Term.RetLanes => words->push(6)
+            core::Term.Panic => words->push(7)
+        }
+        var k: u32 = 0
+        for {
+            let to: ?BlockId = p.successor(term, k)
+            if to == null {
+                break
+            }
+            words->append(u32.to_little_endian(to.index))
+            k += 1
+        }
+        words->append(u32.to_little_endian(k))
+    }
+    return image::wyhash(0, words)
+}
