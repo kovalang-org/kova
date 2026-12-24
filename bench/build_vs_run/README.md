@@ -34,7 +34,7 @@ Kova 0.2.0 on 24 December 2026: an AMD Ryzen 5 8600G with Fedora 43, the median 
 | Terminal core | Rust | alacritty_terminal | 23 s | 0.117× | 0.284 s | 0.847× |
 | Terminal core | Zig | libghostty-vt | 53.5 s | 0.05× | 0.134 s | 1.8× |
 
-[bench/results/build-vs-run/](../results/build-vs-run/) holds the whole run: the figures, the machine and commands, and every check and sample.
+[bench/results/build-vs-run/](../results/build-vs-run/) holds the whole run: the figures, the machine and commands, and every check and sample. It names commits of kmark, kjq and kvt from before they were published; [sources.json](sources.json) has the public ones, with the same code.
 
 ## Run
 
