@@ -409,6 +409,11 @@ def conditional_imports():
     yield Trap('an operator with a type parameter, behind an error', {'kova.toml': MANIFEST, DECL: 'import std\n\npub struct Item {\n    pub n: u8,\n}\n\n' + label,
                                                                        USE: 'pub fn go(n: u32) bool {\n    let i = Item{ n: n }\n    let l = Label<u32>{ tag: i.n, value: 2 }\n    return l == l\n}\n'},
                [Try('the error goes', [(DECL, 'u8', 'u32')])], quiet=False)
+    # Where another type has a function of the name, an interface too, no call is taken for one of this function.
+    yield Trap('the name of a function that an interface asks for', {'kova.toml': MANIFEST, LOW: 'pub interface Named {\n    fn (x: Self).name(n: u32) u32\n}\n',
+                                                                      DECL: 'import std::stdout\n\npub struct Item {\n    pub n: u32,\n}\n\npub fn (i: Item).name(n: u32) u32 {\n    return i.n + n\n}\n\npub fn say(io: std::Io) !std::IoError {\n    try stdout::print("a\\n", io)\n}\n'.replace('import std::', 'import std\nimport std::', 1),
+                                                                      USE: 'pub fn (i: Item).go() u32 {\n    return i.name(1)\n}\n'},
+               [Try('it needs what it lacks', [(DECL, '    return i.n + n\n', '    say(io)\n    return i.n + n\n')], ('unknown-name',))])
     # A body asks no operator whose right operand is another, so the proof has nothing to say of it.
     span = 'pub struct Span {\n    pub n: u32,\n}\n\npub fn (a: Span) + (b: Span) Span {\n    return Span{ n: a.n + b.n }\n}\n'
     mark = 'import app::low\n\npub struct Mark {\n    pub n: u32,\n}\n\npub fn (a: low::Span) + (b: Mark) Mark {\n    return Mark{ n: a.n + b.n }\n}\n'
