@@ -1110,6 +1110,16 @@ def typed():
                                         '    return 2\n', '    let y = part3()\n    return y - 1\n')}))], least=1 / 3)
 
 
+def typed_long():
+    """A line that is too long once its type is written, in a file that an earlier check left with that type."""
+    files = {'kova.toml': 'name = "long"\nversion = "0.1.0"\n',
+             'src/pair.kova': 'pub struct Pair<A, B> {\n    pub first: A,\n    pub second: B,\n}\n\npub fn pair_of<A, B>(a: own A, b: own B) Pair<A, B> {\n    return Pair<A, B>{ first: own a, second: own b }\n}\n',
+             'src/both.kova': 'pub fn both(words: List<String>, others_of_them: List<String>) usize {\n    let kept = pair_of(words.clone(), others_of_them.clone())\n    return kept.first.len()\n}\n'.replace(
+                 'words', 'the_first_words'),
+             'src/other.kova': 'pub fn other() u32 {\n    return 1\n}\n'}
+    return Program('typed, a long line', files, [Edit('the long line as it was', files), Edit('the long line as it was, and another body', replaced(files, ('src/other.kova', '1', '2')))])
+
+
 def held():
     """What a body knows of a type only through the type that holds it."""
     source = (
@@ -1226,6 +1236,7 @@ def written(kova, commands=('check',), **_):
     yield hidden()
     yield sized()
     yield typed()
+    yield typed_long()
     yield from trapped(kova, set(commands) != {'check'})
     yield from one_after_another()
     yield from unformatted(kova)
