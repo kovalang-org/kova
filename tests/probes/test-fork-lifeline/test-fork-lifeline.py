@@ -121,20 +121,15 @@ def ended(p, status, within=10):
 
 
 # Each test forks from its worker's server even with allocator options that reserve nothing.
-# The helper had given back what loading freed, or had it in huge pages: about 2.5 MiB is left in small pages, and 10 MiB
-# when it keeps what it freed in them. It chooses by the free huge pages it sees as it starts, and other processes can
-# take those before it does: the next one sees that.
-for _ in range(3):
-    p, helper, servers, tests = started(mimalloc_verbose='1')
-    assert len(servers) >= 1 and len(tests) >= 1, (servers, tests)
-    small = small_pages(helper) if sys.platform == 'linux' else 0
-    # kova killed: the helper, each server and each test die with the one that started it.
-    os.kill(p.pid, signal.SIGKILL)
-    ended(p, -signal.SIGKILL)
-    if small <= 5 << 10:
-        break
-else:
-    raise AssertionError(f'the helper keeps {small} KiB in small pages')
+# The helper had given back what loading freed, or had it in whole huge pages: 2.5 or 3.6 MiB is left in small pages,
+# and 7 to 10 MiB when it keeps it in them, or gives back parts of its huge pages.
+p, helper, servers, tests = started(mimalloc_verbose='1')
+assert len(servers) >= 1 and len(tests) >= 1, (servers, tests)
+small = small_pages(helper) if sys.platform == 'linux' else 0
+# kova killed: the helper, each server and each test die with the one that started it.
+os.kill(p.pid, signal.SIGKILL)
+ended(p, -signal.SIGKILL)
+assert small <= 5 << 10, f'the helper keeps {small} KiB in small pages'
 # SIGTERM to kova alone: it ends the helper, and the rest with it, then itself by the signal.
 p, *_ = started()
 os.kill(p.pid, signal.SIGTERM)

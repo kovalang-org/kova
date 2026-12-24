@@ -70,7 +70,9 @@ extern char **environ;
 // Without huge pages, the in-memory helper's heap also gives each page back as it is freed. Loading
 // the image leaves several times its size free, and each test is forked from there: a fork copies the
 // page table entry of every page still resident, and the test's exit takes each one down again. A
-// huge page is one entry, and keeping it saves the faults of touching the memory again.
+// huge page is one entry, and keeping it saves the faults of touching the memory again. Kept whole: by
+// default the heap gives back what has been free for 10 ms, so a helper slow to load would split its
+// huge pages, and each fork copy the entries of what is left of them.
 static size_t free_huge_pages(void) {
     // `Node 0, zone   Normal   34476  65000 ...`: the free blocks of 1, 2, 4 ... pages.
     char text[8192];
@@ -94,9 +96,10 @@ static size_t free_huge_pages(void) {
 }
 
 // Whether a heap that asks can get them: never with pages over 4 KiB, where mimalloc doesn't ask, nor
-// where the system refuses. Unread, as in a sandbox without /sys, it is taken to allow them.
+// where the process inherited a refusal or the system refuses. Unread, as in a sandbox without /sys, it
+// is taken to allow them.
 static bool huge_pages_allowed(void) {
-    if (sysconf(_SC_PAGESIZE) != 4096) return false;
+    if (sysconf(_SC_PAGESIZE) != 4096 || prctl(PR_GET_THP_DISABLE, 0, 0, 0, 0) > 0) return false;
     char text[64];
     const int fd = open("/sys/kernel/mm/transparent_hugepage/enabled", O_RDONLY | O_CLOEXEC);
     if (fd < 0) return true;
@@ -112,10 +115,11 @@ static void compiler_heap_environment(int argc, char **argv, char **envp) {
     static char *asks[] = {NULL};
     static char *never_asks[] = {"MIMALLOC_ALLOW_THP=0", NULL};
     static char *gives_back[] = {"MIMALLOC_ALLOW_THP=0", "MIMALLOC_PURGE_DELAY=0", NULL};
+    static char *keeps[] = {"MIMALLOC_PURGE_DELAY=-1", NULL};
     launch_environment = environ;
     const bool ready = free_huge_pages() >= 512;
     const bool helper = argc > 1 && strcmp(argv[1], NATIVE_HELPER) == 0;
-    if (helper && !(ready && huge_pages_allowed())) environ = gives_back;
+    if (helper) environ = ready && huge_pages_allowed() ? keeps : gives_back;
     else environ = ready ? asks : never_asks;
 }
 __attribute__((used, section(".init_array.00100")))
