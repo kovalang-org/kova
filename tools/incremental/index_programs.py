@@ -1335,7 +1335,48 @@ def versions():
                [Try('it alone', [('lib/kova.toml', '0.1.0', '0.2.0')])])
 
 
+def read_by_the_compiler():
+    """The `deserialize` that the compiler writes of a type reads what its fields get where a key is absent. Who calls
+    for it names only the type that holds that one, or nothing of either, so a slice has it for its layout alone."""
+    wire = 'implements serde::Deserialize'
+    head = 'import std::serde\n\n'
+    outer = head + f'pub struct Outer {wire} {{\n    pub inner: Inner #key("inner"),\n}}\n'
+    inner = head + f'pub struct Inner {wire} {{\n    pub cents: u32 #key("cents"),\n    MORE\n}}\n'
+    more = 'pub more: u32 = 3 #key("more"),'
+    main = ('import std::json\nimport std::serde\n\nfn read(s: String) bool {\n    let got: Outer!serde::DocumentError = json::deserialize<Outer>(s.clone())\n'
+            '    return got.error == null\n}\n\nfn main() u8 {\n    if read("{\\"inner\\":{\\"cents\\":5}}") {\n        return 7\n    }\n    return 1\n}\n')
+    tests = {'src/read.test.kova': 'import std::testing\n\ntest "an absent key" {\n    testing::expect(read("{\\"inner\\":{\\"cents\\":5}}"))\n}\n'}
+    elsewhere = ('a body elsewhere', [('src/main.kova', 'return 7', 'return 9')])
+
+    def made(name, *tries, field=more, outer=outer, inner=inner, extra=None, cents='5'):
+        files = {'kova.toml': MANIFEST, 'src/main.kova': main, 'src/outer.kova': outer, DECL: inner.replace('MORE', field)} | (extra or {}) | tests
+        files = {path: text.replace(':5}', f':{cents}}}') for path, text in files.items()}
+        return Trap(f'a default read by the compiler: {name}', files, [Try(what, changes) for what, changes in (elsewhere, *tries)])
+
+    yield made('a public field', ('it is another', [(DECL, '= 3', '= 4')]), ('it goes', [(DECL, ' = 3', '')]))
+    yield made('a private field', field='more: u32 = 3 #key("more"),')
+    yield made('an optional with a value', field='pub more: ?u32 = 3 #key("more"),')
+    yield made('a constant of another file', ('it is another', [(LOW, '= 3', '= 4')]), field='pub more: u32 = low::MOST #key("more"),',
+               inner=inner.replace(head, 'import app::low\n' + head), extra={LOW: 'pub const MOST: u32 = 3\n'})
+    yield made('a literal of defaults', ('one of those is another', [('src/part.kova', '= 3', '= 4')]), field='pub more: Part = Part{ .. } #key("more"),',
+               extra={'src/part.kova': head + f'pub struct Part {wire} {{\n    pub n: u32 = 3 #key("n"),\n}}\n'})
+    yield made('a type with parameters', cents='{\\"n\\":5}', outer=outer.replace('Inner #', 'Inner<Leaf> #'),
+               inner=inner.replace(f'Inner {wire}', f'Inner<T> {wire} if T: serde::Deserialize').replace('cents: u32', 'cents: T'),
+               extra={'src/leaf.kova': head + f'pub struct Leaf {wire} {{\n    pub n: u32 #key("n"),\n}}\n'})
+    yield made('an interface by an alias', inner=inner.replace(wire, 'implements Reads').replace(head, ''), extra={'src/reads.kova': head + 'pub type Reads = serde::Deserialize\n'})
+    yield made('in a list', outer=outer.replace('pub inner: Inner #key("inner"),', 'pub inner: Inner #key("inner"),\n    pub all: List<Inner> = List<Inner>.new() #key("all"),'))
+    # The type that holds it is read by nobody before the edit.
+    plain = 'pub struct Outer {\n    pub inner: Inner,\n}\n'
+    text = main.replace('Outer', 'Whole')
+    yield Trap('a default read by the compiler: who holds it is read since the edit', {
+        'kova.toml': MANIFEST, 'src/main.kova': text, DECL: inner.replace('MORE', more), 'src/outer.kova': plain,
+        'src/whole.kova': outer.replace('Outer', 'Whole').replace('Inner #', 'Plain #'),
+        'src/plain.kova': head + f'pub struct Plain {wire} {{\n    pub cents: u32 #key("cents"),\n}}\n'} | tests, [
+        Try('it holds one', [('src/whole.kova', 'Plain #', 'Inner #')]),
+        Try('another is read', [('src/outer.kova', None, outer), ('src/main.kova', None, main)])])
+
+
 def traps():
     for made in (closed, exports, nature, sets, reached, written, moved, passes, behind_errors, conditional_imports, half_finished, glued, guards, asked_for, named_at_home, declarations, asked, sizes, headers, carried, rules, own_heads, used_in_bodies, one_last_name, halves, together, values_in_heads,
-                 made_in_heads, without_value, constraints, hidden, places, open_defaults, called_by_language, named_by_tables, part_of_others, twice, seldom, derived, callers, on_the_wire, habit_names, versions):
+                 made_in_heads, without_value, constraints, hidden, places, open_defaults, called_by_language, named_by_tables, part_of_others, twice, seldom, derived, callers, on_the_wire, read_by_the_compiler, habit_names, versions):
         yield from made()
