@@ -1290,6 +1290,7 @@ def deep(kova, seed, n, only, **_):
 
 # Programs of this repository, with the share of the edits each gets.
 PACKAGES = {'bench/ape/kova': 4, 'bench/lox/kova': 2, 'bench/json/kova': 1, 'bench/loc/kova': 1, 'bench/llm_server/kova': 1}
+SERVERS = ('kvserver', 'llm_server')  # they wait for requests, so `run` never ends
 AT_ONCE = 20  # edits from one store, which one worker makes
 
 
@@ -1362,7 +1363,7 @@ def random_edits(kova, seed, n, only, **_):
             if only in (None, name, f'{name}:{i}'):
                 edits.append(Edit(f'{name}:{i}', changed, what=what))
         for k in range(0, len(edits), AT_ONCE):
-            yield Program(name, files, edits[k:k + AT_ONCE], must_build=True)
+            yield Program(name, files, edits[k:k + AT_ONCE], must_build=True, waits=name in SERVERS)
 
 
 def planted_edits(kova, seed, n, only, **_):
@@ -1376,7 +1377,7 @@ def planted_edits(kova, seed, n, only, **_):
                  for i, (what, changed) in enumerate(several(files, planted.edits(files, rng, round(share * weight)), rng))]
         edits = [edit for edit in edits if only in (None, name, edit.name)]
         for k in range(0, len(edits), AT_ONCE):
-            yield Program(name, files, edits[k:k + AT_ONCE], must_build=True)
+            yield Program(name, files, edits[k:k + AT_ONCE], must_build=True, waits=name in SERVERS)
 
 
 # Of mutate.py's edits, those that others may be refused for.
@@ -1444,7 +1445,7 @@ def aimed_edits(kova, seed, n, only, work, jobs=4, **_):
         print(f'aimed: {name}: {len(edits)} of {want} edits, from {len(tries)} tries; {sum(how for _, how in found)} with an error '
               'where nothing edited is named', flush=True)
         for k in range(0, len(edits), AT_ONCE):
-            yield Program(name, files, edits[k:k + AT_ONCE], must_build=True)
+            yield Program(name, files, edits[k:k + AT_ONCE], must_build=True, waits=name in SERVERS)
 
 
 def git(*args):
@@ -1500,7 +1501,7 @@ def cases(kova, only, work, blank=False, **_):
                               env={key: value for key, value in env.items() if os.environ.get(key) != value and key != 'XDG_CACHE_HOME'})
             continue
         # A server ends by a signal, or, as kvserver, only if its argument is wrong; `run` gives none.
-        waits = name == 'kvserver' or runs.is_file() and '& kill' in runs.read_text()
+        waits = name in SERVERS or runs.is_file() and '& kill' in runs.read_text()
         yield Program(name, files, [Edit(name, files)], waits=waits, targets=dict.fromkeys(COMMANDS, case_files.target(case)),
                       env={key: value for key, value in env.items() if os.environ.get(key) != value and key != 'XDG_CACHE_HOME'})
 
