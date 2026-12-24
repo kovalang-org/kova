@@ -1,0 +1,46 @@
+// zlib's format (RFC 1950), which PNG images, PDF files and git objects hold, and which HTTP
+// calls `deflate`: whole data by `zlib::decompress(bytes, limit)`, a stream by
+// `zlib::Reader<R>.new(stream, limit)`. A few KB can decode to gigabytes, so both take the most
+// bytes they may give.
+//
+// A body with `content-encoding: deflate` is in this format. Deflate without a header, as in zip
+// files, is `std::raw_deflate`; `.gz` files are `std::gzip`.
+import std
+import std::codec
+
+// All that the zlib data `bytes` decodes to, as a body with `content-encoding: deflate` or the
+// `IDAT` chunks of a PNG image, joined; or an error and none of it: more than `limit` bytes are
+// `TooLarge`, and data that needs a preset dictionary is `Unsupported`. Nothing may follow the
+// data. For input too large to hold, or that arrives in pieces, use a `zlib::Reader`. It never
+// waits, so give a large one a CPU thread.
+// Also: Python "zlib.decompress", Node "zlib.inflateSync", Go "compress/zlib", Rust "flate2::read::ZlibDecoder".
+pub fn decompress(bytes: []u8, limit: usize) List<u8>!std::DecompressError {
+    return try codec::decompress(Frame.new(), bytes, 0, limit)
+}
+
+// The bytes a zlib stream decodes to, read from the stream it owns: a file, an `http::Body`, any
+// `std::Reader`. It reads that stream to its end and takes anything after the data for damage;
+// so give it a stream that ends where the data does, not a connection that goes on.
+pub struct Reader<R: std::Reader> implements std::Reader {
+    from: R,
+    decoded: codec::Decoded<Frame>,
+}
+
+// A reader of what `stream` decodes to. It gives at most `limit` bytes in all, then
+// `std::IoError.TooLarge`: name the most a user may send, or `u64.MAX` for a file you trust.
+// Also: Go "zlib.NewReader", Rust "flate2::read::ZlibDecoder", Python "zlib.decompressobj", Node "zlib.createInflate".
+pub fn Reader<R>.new(stream: own R, limit: u64) Reader<R> {
+    return Reader<R>{ from: own stream, decoded: codec::Decoded<Frame>.new(Frame.new(), limit) }
+}
+
+// Puts the next decoded bytes in `buf` and gives the filled prefix, at least one byte, or null at the
+// end. It gives what it has decoded before it waits for more. Bytes come before their checksum
+// is checked, so only null says that all were right. Damaged data fails with
+// `std::IoError.Corrupt`, data cut short with `std::IoError.UnexpectedEof`, more than the
+// limit with `std::IoError.TooLarge`, data that needs a preset dictionary with
+// `std::IoError.Unsupported`. A failure sticks, unless `io` stopped: after that the next call
+// carries on. A `buf` of no bytes panics.
+#must_use
+pub fn (from: mut Reader<R>)->read(buf: mut []u8, io: std::Io) ?[]u8!std::IoError in buf {
+    return try from.decoded->read(mut from.from, mut buf, io)
+}

@@ -1,0 +1,319 @@
+// What the compressed formats of `std` share around their decoders: `decompress` for whole data,
+// and `Decoded`, all that a `Reader` holds beside its stream. Neither depends on the type of a
+// stream, so a program's `Reader<R>` is a few lines.
+import std
+import std::os
+
+// What stopped a step. Whatever it was, all that `step` could decode is in `out`.
+pub enum Halt implements std::Equality {
+    // All of the input is read, and what follows needs more.
+    Input,
+    // There is a byte to write, and `out` has no room for it.
+    Output,
+    // Nothing stopped it but its own bound on work: the caller goes on after it has looked at its
+    // time limit.
+    Pause,
+    // The data ended. `read` stops at the first byte after it.
+    End,
+    // The data is damaged; every later step says so again.
+    Corrupt,
+    // The data needs what the decoder doesn't have; every later step says so again.
+    Unsupported,
+}
+
+// How far one step came: the bytes of the input it read, and those of `out` it wrote.
+pub struct Step {
+    pub read: usize,
+    pub wrote: usize,
+    pub halt: Halt,
+}
+
+// The most blocks, and members or frames around them, counted together, that one step begins:
+// empty ones give no output, so nothing else would bring a caller back to its time limit.
+pub const HEADERS: usize = 64
+
+// A format's decoder: slices in and out, no I/O.
+pub interface Decoder {
+    // Decodes from the front of `input` into `out` from `at` on; the bytes of `out` before `at`
+    // are the output so far, or its end.
+    fn (d: mut Self)->step(input: []u8, out: mut []u8, at: usize) Step
+    // Makes room after the first `filled` bytes of `output`, which end the output so far, all of
+    // it given: makes the buffer larger, or moves what a match may still reach. Gives the
+    // place where the next output goes.
+    fn (d: mut Self)->make_room(output: mut List<u8>, filled: usize) usize
+    // How many more bytes the data says it decodes to, 0 where it doesn't say.
+    fn (d: Self).claimed() u64
+    // Whether the input may end here.
+    fn (d: Self).may_end() bool
+}
+
+// All that `bytes` decode to by `decoder`, a new one, or an error and none of it. `guess` is how
+// much that may be, 0 where nothing says it: only a hint.
+pub fn decompress<D: Decoder>(
+    decoder: own D,
+    bytes: []u8,
+    guess: usize,
+    limit: usize,
+) List<u8>!std::DecompressError {
+    var from: D = own decoder
+    var out = List<u8>.new()
+    // How long `out` may become in the memory it has.
+    var room: usize = 0
+    var read: usize = 0
+    var wrote: usize = 0
+    for {
+        let step: Step = from->step(bytes[read..], mut out, wrote)
+        read += step.read
+        wrote += step.wrote
+        let claimed: u64 = from.claimed()
+        if claimed > u64(limit - wrote) {
+            return std::DecompressError.TooLarge
+        }
+        match step.halt {
+            Halt.Input => {
+                if !from.may_end() {
+                    return std::DecompressError.Truncated
+                }
+                out->keep_first(wrote)
+                return out
+            }
+            Halt.Output => {
+                let size: usize = out.len()
+                if size == limit {
+                    return std::DecompressError.TooLarge
+                }
+                if size == room {
+                    var more = usize(claimed)
+                    if more == 0 && size == 0 {
+                        more = guess
+                    }
+                    if more == 0 {
+                        more = likely(bytes.len() - read, read, wrote)
+                    }
+                    more = growth(bytes.len(), size, more, limit)
+                    out->reserve(more)
+                    room += more
+                }
+                var zeros: usize = room - size
+                if zeros > ZEROS {
+                    zeros = ZEROS
+                }
+                out->append_filled(zeros, 0)
+            }
+            Halt.Pause => {}
+            Halt.End, Halt.Corrupt => return std::DecompressError.Corrupt
+            Halt.Unsupported => return std::DecompressError.Unsupported
+        }
+    }
+}
+
+// The most of the result that is cleared at a time, and so decoded in one step: the CPU's cache
+// still holds it when the output takes the zeros' place, and when a checksum reads that.
+const ZEROS: usize = 128 * 1024
+
+// How much `left` bytes of input decode to if they are like the first `read` ones, which gave
+// `wrote`, with an eighth to spare. Before there is any output, it is what a small text gives:
+// enough to tell by.
+fn likely(left: usize, read: usize, wrote: usize) usize {
+    if wrote == 0 {
+        if left > 16 * 1024 {
+            return 64 * 1024
+        }
+        return left * 4
+    }
+    let share: usize = wrote * 288 / (read + 1)
+    return left * share / 256
+}
+
+// How many bytes to add to a result of `size` bytes that has no room left: what is `expected`, if
+// that isn't more than data of `input` bytes often decodes to, and at least a quarter of it.
+fn growth(input: usize, size: usize, expected: usize, limit: usize) usize {
+    var most: usize = input * 32
+    if most < size {
+        most = size
+    }
+    var more: usize = expected
+    if more > most {
+        more = most
+    }
+    if more < size / 4 {
+        more = size / 4
+    }
+    if more < 1024 {
+        more = 1024
+    }
+    if more > limit - size {
+        return limit - size
+    }
+    return more
+}
+
+// Both buffers begin small, as many a stream is, and grow as it goes on: the input's up to
+// `INPUT`, the output's as its decoder says.
+const FIRST: usize = 4 * 1024
+const INPUT: usize = 16 * 1024
+
+// What a `Reader` holds beside its stream: the input read and not decoded, the output decoded and
+// not given, the limit, and why it failed.
+pub struct Decoded<D: Decoder> {
+    decoder: D,
+    // `input[input_start..<input_end]` is still to be decoded.
+    input: List<u8>,
+    input_start: usize,
+    input_end: usize,
+    // The stream gave its end.
+    ended: bool,
+    // `output[given..<filled]` is still to be given; what is before it is history.
+    output: List<u8>,
+    given: usize,
+    filled: usize,
+    // How many more bytes the limit lets it give.
+    left: u64,
+    failed: ?std::IoError,
+}
+
+// What a `Reader` does next.
+enum Next {
+    // Gives the bytes put in the caller's buffer.
+    Give {
+        count: usize,
+    },
+    // Reads its stream into `input`, and says what came by `came`.
+    Read,
+    // Looks at its time limit and asks again.
+    Again,
+    // Gives null: the input ended where it may.
+    End,
+    Fail {
+        why: std::IoError,
+    },
+}
+
+pub fn Decoded<D>.new(decoder: own D, limit: u64) Decoded<D> {
+    return Decoded<D>{
+        decoder: own decoder,
+        input: List<u8>.filled(FIRST, 0),
+        input_start: 0,
+        input_end: 0,
+        ended: false,
+        output: List<u8>.filled(FIRST, 0),
+        given: 0,
+        filled: 0,
+        left: limit,
+        failed: null,
+    }
+}
+
+// The `read` of a `Reader` whose stream is `from`.
+pub fn (d: mut Decoded<D>)->read(
+    from: mut std::Reader,
+    buf: mut []u8,
+    io: std::Io,
+) ?[]u8!std::IoError in buf {
+    if buf.len() == 0 {
+        panic("input->read(mut buf, io) with a `buf` of no bytes, which can hold none: give it room, as `List<u8>.filled(4096, 0)`")
+    }
+    for {
+        try std::IoError.of(os::stopped(io.stop()))
+        let next: Next = d->next(mut buf)
+        match next {
+            Next.Give => return buf[..<next.count]
+            Next.End => return null
+            Next.Fail => return next.why
+            Next.Again => {}
+            Next.Read => {
+                let got: ?[]u8!std::IoError = from->read(mut d.input, io)
+                if got.error != null {
+                    return d->fail(got.error)
+                }
+                if got == null {
+                    d->came(null)
+                } else {
+                    d->came(got.len())
+                }
+            }
+        }
+    }
+}
+
+// Puts decoded bytes in `buf`, or says what is missing. Decoded bytes are always given before
+// anything else is asked for, so none waits for the stream.
+fn (d: mut Decoded<D>)->next(buf: mut []u8) Next {
+    if d.failed != null {
+        return Next.Fail{ why: d.failed }
+    }
+    if d.given == d.filled {
+        if d.decoder.claimed() > d.left {
+            return Next.Fail{ why: d->fail(std::IoError.TooLarge) }
+        }
+        // The step's end, unless it has output, which goes first; the next step then says the
+        // same again.
+        let halt: Halt = d->decode()
+        if d.given == d.filled {
+            return d->without_output(halt)
+        }
+    }
+    if d.left == 0 {
+        return Next.Fail{ why: d->fail(std::IoError.TooLarge) }
+    }
+    var n: usize = d.filled - d.given
+    if n > buf.len() {
+        n = buf.len()
+    }
+    if u64(n) > d.left {
+        n = usize(d.left)
+    }
+    buf[..<n] = d.output[d.given..<(d.given + n)]
+    d.given += n
+    d.left -= u64(n)
+    return Next.Give{ count: n }
+}
+
+fn (d: mut Decoded<D>)->decode() Halt {
+    d.filled = d.decoder->make_room(mut d.output, d.filled)
+    d.given = d.filled
+    let step: Step = d.decoder->step(d.input[d.input_start..<d.input_end], mut d.output, d.filled)
+    d.input_start += step.read
+    d.filled += step.wrote
+    return step.halt
+}
+
+fn (d: mut Decoded<D>)->without_output(halt: Halt) Next {
+    match halt {
+        Halt.Input => {
+            if !d.ended {
+                return Next.Read
+            }
+            if d.decoder.may_end() {
+                return Next.End
+            }
+            return Next.Fail{ why: d->fail(std::IoError.UnexpectedEof) }
+        }
+        // The decoder makes the room it needs before its next step.
+        Halt.Output, Halt.Pause => return Next.Again
+        Halt.End, Halt.Corrupt => return Next.Fail{ why: d->fail(std::IoError.Corrupt) }
+        Halt.Unsupported => return Next.Fail{ why: d->fail(std::IoError.Unsupported) }
+    }
+}
+
+// The stream put `count` bytes in `input`; null for its end.
+fn (d: mut Decoded<D>)->came(count: ?usize) {
+    d.input_start = 0
+    if count == null {
+        d.input_end = 0
+        d.ended = true
+        return
+    }
+    d.input_end = count
+    if count == d.input.len() && count < INPUT {
+        d.input->append_filled(count, 0)
+    }
+}
+
+// The failure `e`, kept for every later call unless it says only that the `io` stopped.
+fn (d: mut Decoded<D>)->fail(e: std::IoError) std::IoError {
+    if e != std::IoError.Cancelled && e != std::IoError.TimedOut {
+        d.failed = e
+    }
+    return e
+}

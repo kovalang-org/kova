@@ -1,0 +1,115 @@
+import std
+import std::gzip
+import std::testing
+
+// The code of each symbol, by the rule of the format: shorter ones first, then in order.
+fn codes_of(lengths: []u8) List<u32> {
+    var codes = List<u32>.filled(lengths.len(), 0)
+    var next: u32 = 0
+    for bits in 1..=15 {
+        next *= 2
+        for symbol, length in lengths {
+            if usize(length) == bits {
+                codes[symbol] = next
+                next += 1
+            }
+        }
+    }
+    return codes
+}
+
+// Lengths of a whole code for all of `symbols`: the leaves of a tree split at random, or, for
+// `deep`, at its last one.
+fn whole_code(symbols: usize, deep: bool, random: mut u32) List<u8> {
+    var lengths = List<u8>.from([1, 1])
+    for lengths.len() < symbols {
+        random.* = random *% 1_103_515_245 +% 12_345
+        var at: usize = usize(random >> 8) % lengths.len()
+        if deep && lengths[lengths.len() - 1] < 15 {
+            at = lengths.len() - 1
+        }
+        if lengths[at] < 15 {
+            lengths[at] += 1
+            let deeper: u8 = lengths[at]
+            lengths->push(deeper)
+        }
+    }
+    return lengths
+}
+
+test "every symbol of any whole codes" {
+    var random: u32 = 1
+    for round in 0..<60 {
+        let literals: List<u8> = whole_code(286, round % 3 == 0, mut random)
+        let distances: List<u8> = whole_code(30, round % 3 == 0, mut random)
+        var b = Bits.new()
+        b->begin_codes(true, 286, 30)
+        for bits in literals {
+            b->length(u32(bits))
+        }
+        for bits in distances {
+            b->length(u32(bits))
+        }
+        let literal: List<u32> = codes_of(literals)
+        let distance: List<u32> = codes_of(distances)
+        var plain = List<u8>.new()
+        // Often enough that the decoder takes two codes at once in the end.
+        for _ in 0..<130 {
+            for byte in 0..<256 {
+                b->code(literal[byte], u32(literals[byte]))
+                plain->push(u8(byte))
+            }
+        }
+        // Each distance's first, for a length of 3.
+        var back: usize = 1
+        for symbol in 0..<30 {
+            b->code(literal[257], u32(literals[257]))
+            b->code(distance[symbol], u32(distances[symbol]))
+            var extra: u32 = 0
+            if symbol >= 4 {
+                extra = u32(symbol) / 2 - 1
+            }
+            b->put(0, extra)
+            for _ in 0..<3 {
+                let byte: u8 = plain[plain.len() - back]
+                plain->push(byte)
+            }
+            back += usize(1) << usize(extra)
+        }
+        b->code(literal[256], u32(literals[256]))
+        let gz: List<u8> = framed(b.bytes, plain)
+        testing::expect(try gzip::decompress(gz, plain.len()) == plain)
+    }
+}
+
+test "a code is whole, or one of a single bit" {
+    // The lengths of the distances' code, and whether a block may have it.
+    for i, lengths in [
+        [_]u32([1, 1, 0, 0]),
+        [1, 2, 3, 3],
+        [0, 1, 0, 0],
+        [0, 0, 0, 0],
+        [1, 1, 1, 0],  // a symbol too many
+        [1, 2, 0, 0],  // one missing
+        [2, 0, 0, 0],
+    ] {
+        var b = Bits.new()
+        b->begin_codes(true, 257, 4)
+        b->no_lengths(97)
+        b->length(1)
+        b->no_lengths(256 - 98)
+        b->length(1)
+        for bits in lengths {
+            b->length(bits)
+        }
+        // 'a', then the end.
+        b->code(0, 1)
+        b->code(1, 1)
+        let got: List<u8>!std::DecompressError = gzip::decompress(framed(b.bytes, "a"), 1)
+        if i < 4 {
+            testing::expect(got.error == null && got == "a".bytes())
+        } else {
+            testing::expect(got.error == std::DecompressError.Corrupt)
+        }
+    }
+}

@@ -2,7 +2,7 @@
 id: files-and-os
 title: Files, Paths, Flags, Env, and Processes
 section: recipes
-summary: std::fs, std::gzip, std::path, std::flags, std::env, std::process and std::tty, each with a recipe
+summary: std::fs, std::gzip, std::zlib, std::raw_deflate, std::path, std::flags, std::env, std::process and std::tty, each with a recipe
 aliases: [file, files, fs, read, write, filesystem, stream, lines, readline, stdin, buffered, gzip, gunzip, gz, compressed, compression, decompress, inflate, deflate, zlib, draft, atomic, fsync, durable, crash, lock, flock, walk, dir, mkdir, symlink, tempdir, path, join, flags, cli, args, argv, getopt, env, environment, getenv, process, subprocess, exec, command, pipe, shell, tty, terminal, password, raw mode, permissions, umask]
 section_aliases:
   reading-files: ["files-and-os#files"]
@@ -12,7 +12,7 @@ section_aliases:
 
 - [Reading Files](#reading-files): Open a `FileReader`; bound a whole-file read with a byte limit.
 - [Reading Lines](#reading-lines): Use a `BufferedReader` for line-by-line input; clone a line to keep it.
-- [Compressed Files](#compressed-files): Read gzip data whole or as a stream, always with a limit on what it decodes to.
+- [Compressed Files](#compressed-files): Read gzip, zlib or raw deflate data whole or as a stream, always with a limit on what it decodes to.
 - [Writing Files](#writing-files): Open a `FileWriter` or use a `Draft` to replace a file; `fs::sync_dir` makes new names survive a crash.
 - [Directories](#directories): Stat, list or walk directories; use `try` to stop a walk on error.
 - [Paths](#paths): `std::path` manipulates `/`-separated names without touching disk.
@@ -59,12 +59,18 @@ pub fn matching_lines(path: String, prefix: String, io: std::Io) List<String>!st
 
 ## Compressed Files
 
+- Three formats around one kind of compressed data, each a module with the same two names:
+  - `std::gzip`: `.gz` files, HTTP's `content-encoding: gzip`.
+  - `std::zlib`: HTTP's `content-encoding: deflate`, PNG's `IDAT` chunks (joined), PDF streams, git's loose objects.
+  - `std::raw_deflate`: the entries of a zip file. HTTP doesn't use it, whatever its name for zlib's format suggests. It has no checksum, so check the data against the one its container keeps, as `checksum::crc32(data)` for zip. `std` has no unzip: finding the entries in the file is up to you.
 - `gzip::decompress(bytes, limit) List<u8>!std::DecompressError` decodes data you hold. `gzip::Reader<R>.new(own stream, limit)` is a `std::Reader` of what any stream decodes to, for a file too large to hold, for lines, or for data as it arrives.
 - **`limit` is the most bytes it may decode to, all told.** A few KB can decode to gigabytes, so name what you accept from a user. `u64.MAX` says that you trust the file. A `Reader` needs no count of its own in the loop: past the limit, `read` fails with `TooLarge`.
-- `decompress` gives nothing if the data is bad: `Corrupt` (damaged, or not gzip), `Truncated` (cut short, or empty) or `TooLarge`. These aren't `std::IoError`, so `try` can't pass a user's bad upload on as a failure of your program: test the error and answer it.
-- A `Reader` fails with `std::IoError`: `Corrupt`, `UnexpectedEof` for data cut short, `TooLarge`, or its stream's own error. It gives bytes before it has seen the checksum behind them: only the null at the end says that all were right, so keep a result (`finish` a draft, commit) after the loop, not in it.
-- Joined gzip files read as one, as `gunzip` reads them. Anything else after the data is `Corrupt`. A `Reader` reads its stream to the end, so on a connection that stays open give it only the bytes that belong to it.
-- `std` has no gzip writer and no zlib, raw deflate, zstd or brotli yet.
+- `decompress` gives nothing if the data is bad: `Corrupt` (damaged, or of another format), `Truncated` (cut short, or empty), `TooLarge`, or `Unsupported` (zlib data that needs a preset dictionary, which hardly any does). These aren't `std::IoError`, so `try` can't pass a user's bad upload on as a failure of your program: test the error and answer it.
+- A `Reader` fails with `std::IoError`: `Corrupt`, `UnexpectedEof` for data cut short, `TooLarge`, `Unsupported`, or its stream's own error. It gives bytes before it has seen the checksum behind them: only the null at the end says that all were right, so keep a result (`finish` a draft, commit) after the loop, not in it.
+- `decompress` is computation and never waits, so `io.within` doesn't bound it: only its limit does. Run a large one on a CPU thread (`kova doc concurrency#task-groups`). A `Reader` looks at its `io` on every read.
+- For lines, put a `Reader` in a `std::BufferedReader`, as below.
+- Joined gzip files read as one, as `gunzip` reads them. Anything else after the data is `Corrupt`, in every format. A `Reader` reads its stream to the end, so on a connection that stays open give it only the bytes that belong to it.
+- `std` doesn't write these formats yet, and has no zstd or brotli.
 
 Read a whole file, both sizes bounded:
 

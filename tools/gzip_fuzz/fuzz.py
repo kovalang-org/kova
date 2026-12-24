@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Compare std::gzip's reading with madler/zlib 1.3.1 on made and damaged inputs.
+"""Compare the reading of std::gzip, std::zlib and std::raw_deflate with madler/zlib 1.3.1 on made and damaged inputs.
 
     KOVA=/path/to/kova python3 tools/gzip_fuzz/fuzz.py [--count N] [--first SEED] [--jobs N] [--sanitize]
 
 zlib is downloaded once, checked against its digest and built in a cache outside the repository
-($XDG_CACHE_HOME/kova/gzip-fuzz). An input is its seed, so a difference is run again by
-`--first SEED --count 1`.
+($XDG_CACHE_HOME/kova/gzip-fuzz). An input is its seed, whose remainder by 3
+picks the format, so a difference is run again by `--first SEED --count 1`.
 """
 import argparse
 import hashlib

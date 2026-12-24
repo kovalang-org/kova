@@ -1,0 +1,178 @@
+import std
+import std::fs
+import std::testing
+import std::zlib
+
+fn load(name: String, io: std::Io) List<u8>!std::IoError {
+    var file = try fs::FileReader.open("testdata/${name}", io)
+    return List<u8>.from(try file->read_all(1024 * 1024, io))
+}
+
+// An empty block, and what it is as a whole.
+const EMPTY: [2]u8 = [3, 0]
+const NOTHING: [8]u8 = [0x78, 0x9C, 3, 0, 0, 0, 0, 1]
+
+test "what zlib made, at three levels" (sim: testing::World) {
+    let plain: String = numbers()
+    for level in [_]u32([1, 6, 9]) {
+        let z: List<u8> = try load("numbers-${level}.z", sim.io())
+        testing::expect(try zlib::decompress(z, plain.len()) == plain.bytes())
+        testing::expect(try zlib::decompress(z, usize.MAX) == plain.bytes())
+        for limit in [_]usize([0, 1, 5000, plain.len() - 1]) {
+            testing::expect(zlib::decompress(z, limit).error == std::DecompressError.TooLarge)
+        }
+    }
+}
+
+test "a git object" (sim: testing::World) {
+    // Its kind and size, a NUL, and the file.
+    let object: List<u8> = try zlib::decompress(try load("notes.git-object", sim.io()), 10_000)
+    var plain = ""
+    for i in 0..<200 {
+        plain->append("line ${i} of a file kept by git\n")
+    }
+    testing::expect(object == "blob ${plain.len()}\0${plain}".bytes())
+}
+
+test "the pixels of a PNG image" (sim: testing::World) {
+    let png: List<u8> = try load("tiles.png", sim.io())
+    // Chunks, each a size, a name, data and a checksum. All of `IDAT`'s data is one zlib stream.
+    var data = List<u8>.new()
+    var at: usize = 8
+    for at < png.len() {
+        let size = usize(u32.from_big_endian(png[at..<(at + 4)]))
+        if png[(at + 4)..<(at + 8)] == "IDAT".bytes() {
+            data->append(png[(at + 8)..<(at + 8 + size)])
+        }
+        at += size + 12
+    }
+    // 30 rows of 40 pixels, three bytes each, after a byte that says what they are less.
+    var rows: List<u8> = try zlib::decompress(data, 30 * 121)
+    testing::expect(rows.len() == 30 * 121)
+    for y in 0..<30 {
+        for i in 0..<120 {
+            let here: usize = y * 121 + 1 + i
+            var left: u8 = 0
+            var above: u8 = 0
+            var corner: u8 = 0
+            if i >= 3 {
+                left = rows[here - 3]
+            }
+            if y > 0 {
+                above = rows[here - 121]
+            }
+            if i >= 3 && y > 0 {
+                corner = rows[here - 124]
+            }
+            match rows[y * 121] {
+                0 => {}
+                1 => rows[here] +%= left
+                2 => rows[here] +%= above
+                3 => rows[here] +%= u8((u32(left) + u32(above)) / 2)
+                _ => rows[here] +%= nearest(left, above, corner)
+            }
+            let x: usize = i / 3
+            let want: [3]usize = [x * 6, y * 8, x ^ y]
+            testing::expect(usize(rows[here]) == want[i % 3])
+        }
+    }
+}
+
+// The one nearest to `left + above - corner`.
+fn nearest(left: u8, above: u8, corner: u8) u8 {
+    let guess: i32 = i32(left) + i32(above) - i32(corner)
+    let to_left: i32 = far(guess, left)
+    let to_above: i32 = far(guess, above)
+    let to_corner: i32 = far(guess, corner)
+    if to_left <= to_above && to_left <= to_corner {
+        return left
+    }
+    if to_above <= to_corner {
+        return above
+    }
+    return corner
+}
+
+fn far(guess: i32, byte: u8) i32 {
+    if guess > i32(byte) {
+        return guess - i32(byte)
+    }
+    return i32(byte) - guess
+}
+
+test "every prefix is cut short, and nothing may follow" (sim: testing::World) {
+    let z: List<u8> = try load("notes.git-object", sim.io())
+    for n in 0..<z.len() {
+        testing::expect(zlib::decompress(z[..<n], 10_000).error == std::DecompressError.Truncated)
+    }
+    for tail in [[_]u8([0]), [0x78], [10]] {
+        var more: List<u8> = z.clone()
+        more->append(tail)
+        testing::expect(zlib::decompress(more, 10_000).error == std::DecompressError.Corrupt)
+    }
+    // Not even another stream, as there is in gzip.
+    var twice: List<u8> = z.clone()
+    twice->append(z.clone())
+    testing::expect(zlib::decompress(twice, 20_000).error == std::DecompressError.Corrupt)
+}
+
+test "every pair of first bytes" {
+    for first in 0..<256 {
+        for second in 0..<256 {
+            let z: List<u8> = framed([u8(first), u8(second)], EMPTY, "")
+            let got: List<u8>!std::DecompressError = zlib::decompress(z, 0)
+            // Deflate, with a window of at most 32 KiB, and a header that 31 divides.
+            if first % 16 != 8 || first / 16 > 7 || (first * 256 + second) % 31 != 0 {
+                testing::expect(got.error == std::DecompressError.Corrupt)
+            } else if second / 32 % 2 == 1 {
+                testing::expect(got.error == std::DecompressError.Unsupported)
+            } else {
+                testing::expect(got.error == null && got.len() == 0)
+            }
+        }
+        // The first byte alone says whether more is worth waiting for.
+        var why: std::DecompressError = std::DecompressError.Corrupt
+        if first % 16 == 8 && first / 16 <= 7 {
+            why = std::DecompressError.Truncated
+        }
+        testing::expect(zlib::decompress([u8(first)], 0).error == why)
+    }
+}
+
+test "other formats are damaged" {
+    testing::expect(zlib::decompress("{\"id\": 1}", 10).error == std::DecompressError.Corrupt)
+    let gzip: [4]u8 = [0x1F, 0x8B, 8, 0]
+    testing::expect(zlib::decompress(gzip, 10).error == std::DecompressError.Corrupt)
+    testing::expect(zlib::decompress(EMPTY, 10).error == std::DecompressError.Corrupt)
+}
+
+test "a wrong checksum" (sim: testing::World) {
+    let z: List<u8> = try load("numbers-6.z", sim.io())
+    for back in 1..=4 {
+        var wrong: List<u8> = z.clone()
+        wrong[z.len() - back] ^= 0x10
+        testing::expect(zlib::decompress(wrong, 200_000).error == std::DecompressError.Corrupt)
+        // It is known at the first wrong byte.
+        let cut: []u8 = wrong[..<(z.len() - back + 1)]
+        testing::expect(zlib::decompress(cut, 200_000).error == std::DecompressError.Corrupt)
+    }
+}
+
+test "damaged data" (sim: testing::World) {
+    let z: List<u8> = try load("notes.git-object", sim.io())
+    for at in 0..<z.len() {
+        var wrong: List<u8> = z.clone()
+        wrong[at] ^= 0x04
+        testing::expect(zlib::decompress(wrong, 10_000).error != null)
+    }
+}
+
+test "a match from before the start" {
+    // Three bytes, two back, in a fixed block.
+    let z: List<u8> = framed([0x78, 0x9C], [0x03, 0x42, 0x00, 0x00], "")
+    testing::expect(zlib::decompress(z, 100).error == std::DecompressError.Corrupt)
+}
+
+test "nothing, compressed" {
+    testing::expect((try zlib::decompress(NOTHING, 0)).len() == 0)
+}

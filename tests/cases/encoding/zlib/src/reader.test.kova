@@ -1,0 +1,176 @@
+import std
+import std::testing
+import std::zlib
+
+// Reads into `out` until the end, null, or an error.
+fn read_on(
+    from: mut zlib::Reader<Pieces>,
+    size: usize,
+    out: mut List<u8>,
+    io: std::Io,
+) ?std::IoError {
+    var buf = List<u8>.filled(size, 0)
+    for {
+        let part: ?[]u8!std::IoError = from->read(mut buf, io)
+        if part.error != null {
+            return part.error
+        }
+        if part == null {
+            return null
+        }
+        testing::expect(part.len() > 0)
+        out->append(part)
+    }
+}
+
+test "any split of the input and of the output gives the same bytes" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    let plain: String = numbers()
+    for level in [_]u32([1, 9]) {
+        let z: List<u8> = try load("numbers-${level}.z", io)
+        for most in [_]usize([1, 7, 1000, 100_000]) {
+            for size in [_]usize([13, 4096, 200_000]) {
+                var from = zlib::Reader<Pieces>.new(Pieces.new(z, most), u64(plain.len()))
+                var out = List<u8>.new()
+                testing::expect(read_on(mut from, size, mut out, io) == null)
+                testing::expect(out == plain.bytes())
+                // The end stays the end.
+                testing::expect(read_on(mut from, size, mut out, io) == null)
+                testing::expect(out.len() == plain.len())
+            }
+        }
+    }
+}
+
+test "a stop between any two bytes changes nothing" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    let z: List<u8> = try load("flushed.z", io)
+    let want: List<u8> = try zlib::decompress(z, 4000)
+    testing::expect(numbers().bytes()[..<4000] == want)
+    for at in 0..=z.len() {
+        var pieces = Pieces.new(z, 100)
+        pieces.stops->push(at)
+        var from = zlib::Reader<Pieces>.new(own pieces, 4000)
+        var out = List<u8>.new()
+        testing::expect(read_on(mut from, 300, mut out, io) == std::IoError.TimedOut)
+        testing::expect(want[..<out.len()] == out)
+        testing::expect(read_on(mut from, 300, mut out, io) == null)
+        testing::expect(out == want)
+    }
+}
+
+test "what was flushed is given before the stream is read again" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    let z: List<u8> = try load("flushed.z", io)
+    var pieces = Pieces.new(z, 100_000)
+    // A flush ends in an empty stored block. The stream stops after each, before the checksum,
+    // and at its end.
+    for i in 4..=z.len() {
+        if z[(i - 4)..<i] == [_]u8([0, 0, 0xFF, 0xFF]) {
+            pieces.stops->push(i)
+        }
+    }
+    testing::expect(pieces.stops.len() == 2)
+    pieces.stops->push(z.len() - 4)
+    pieces.stops->push(z.len())
+    var from = zlib::Reader<Pieces>.new(own pieces, 4000)
+    var out = List<u8>.new()
+    for size in [_]usize([1000, 2500, 4000, 4000]) {
+        testing::expect(read_on(mut from, 300, mut out, io) == std::IoError.TimedOut)
+        testing::expect(out.len() == size)
+    }
+    testing::expect(read_on(mut from, 300, mut out, io) == null)
+}
+
+test "the limit is on all it gives, and sticks" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    let plain: String = numbers()
+    let z: List<u8> = try load("numbers-6.z", io)
+    for limit in [_]usize([0, 1, 4096, 65_536, plain.len() - 1]) {
+        var from = zlib::Reader<Pieces>.new(Pieces.new(z, 4096), u64(limit))
+        var out = List<u8>.new()
+        for _ in 0..<2 {
+            testing::expect(read_on(mut from, 1000, mut out, io) == std::IoError.TooLarge)
+            testing::expect(out == plain.bytes()[..<limit])
+        }
+    }
+}
+
+test "each failure, which sticks" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    let z: List<u8> = try load("numbers-6.z", io)
+    var more: List<u8> = z.clone()
+    more->push(0)
+    var wrong: List<u8> = z.clone()
+    wrong[z.len() - 1] ^= 1
+    let size: usize = numbers().len()
+    for row in [
+        Row{
+            bytes: List<u8>.from(z[..<(z.len() - 1)]),
+            why: std::IoError.UnexpectedEof,
+            given: size,
+        },
+        Row{ bytes: List<u8>.from(z[..<1]), why: std::IoError.UnexpectedEof, given: 0 },
+        Row{ bytes: List<u8>.new(), why: std::IoError.UnexpectedEof, given: 0 },
+        Row{ bytes: more, why: std::IoError.Corrupt, given: size },
+        Row{ bytes: wrong, why: std::IoError.Corrupt, given: size },
+        Row{ bytes: List<u8>.from("<html>"), why: std::IoError.Corrupt, given: 0 },
+        // A preset dictionary.
+        Row{
+            bytes: List<u8>.from([0x78, 0xBB, 0, 0, 0, 1]),
+            why: std::IoError.Unsupported,
+            given: 0,
+        },
+    ] {
+        for most in [_]usize([1, 5000]) {
+            var from = zlib::Reader<Pieces>.new(Pieces.new(row.bytes, most), u64.MAX)
+            var out = List<u8>.new()
+            for _ in 0..<2 {
+                testing::expect(read_on(mut from, 1000, mut out, io) == row.why)
+                testing::expect(out.len() == row.given)
+            }
+        }
+    }
+}
+
+struct Row {
+    bytes: List<u8>,
+    why: std::IoError,
+    given: usize,
+}
+
+test "a stopped `io` is seen before bytes that need no reading" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    let z: List<u8> = try load("numbers-6.z", io)
+    var from = zlib::Reader<Pieces>.new(Pieces.new(z, 100_000), u64.MAX)
+    var buf = [100]u8.filled(0)
+    let first: ?[]u8 = try from->read(mut buf, io)
+    testing::expect(first != null && first.len() == 100)
+    testing::expect(from->read(mut buf, io.within(0ms)).error == std::IoError.TimedOut)
+    let second: ?[]u8 = try from->read(mut buf, io)
+    testing::expect(second != null && second.len() == 100)
+}
+
+// Empty blocks without end, after a header.
+struct Endless implements std::Reader {
+    begun: bool,
+}
+
+fn (e: mut Endless)->read(buf: mut []u8, _: std::Io) ?[]u8!std::IoError in buf {
+    if !e.begun {
+        e.begun = true
+        buf[..<2] = [0x78, 0x9C]
+        return buf[..<2]
+    }
+    let block: [5]u8 = [0, 0, 0, 0xFF, 0xFF]
+    for i, byte in mut buf[..<4000] {
+        byte.* = block[i % 5]
+    }
+    return buf[..<4000]
+}
+
+test "input that never gives a byte is under the time limit" (io: std::Io) {
+    var from = zlib::Reader<Endless>.new(Endless{ begun: false }, 0)
+    var buf = [100]u8.filled(0)
+    testing::expect(from->read(mut buf, io.within(20ms)).error == std::IoError.TimedOut)
+}

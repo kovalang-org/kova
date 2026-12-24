@@ -1,8 +1,10 @@
-// Makes inputs for a gzip decoder and says what madler/zlib makes of them.
+// Makes inputs for decoders of gzip, zlib's format and raw deflate, and says what madler/zlib
+// makes of them.
 //
-// An input is one or more members. The data in a member comes from zlib's own compressor, at
-// every level, strategy, window and flush, or from `write_blocks`, which writes blocks that no
-// compressor makes: random codes, whole or not, of any lengths, single codes, unused codes.
+// An input is one or more members of gzip, or one frame of the others. Its data comes from zlib's
+// own compressor, at every level, strategy, window and flush, or from `write_blocks`, which writes
+// blocks that no compressor makes: random codes, whole or not, of any lengths, single codes, unused
+// codes.
 // Then some are damaged. A damaged member would nearly always fail at its checksum, which would
 // hide what the decoder did before it, so half of those that still end get the right one.
 #include "reference.h"
@@ -419,14 +421,15 @@ static void little(uint8_t *to, uint32_t value)
 }
 
 // Decodes raw deflate; the bytes read, or 0 if it doesn't end.
-static size_t raw_end(const uint8_t *bytes, size_t size, uint32_t *sum, uint32_t *length,
-                      uint64_t *seen)
+static size_t raw_end(const uint8_t *bytes, size_t size, uint32_t *sum, uint32_t *adler,
+                      uint32_t *length, uint64_t *seen)
 {
     z_stream z = {0};
     inflateInit2(&z, -15);
     z.next_in = (uint8_t *)bytes;
     z.avail_in = (uInt)size;
     *sum = 0;
+    *adler = 1;
     *length = 0;
     int result;
     do {
@@ -435,6 +438,7 @@ static size_t raw_end(const uint8_t *bytes, size_t size, uint32_t *sum, uint32_t
         result = inflate(&z, Z_BLOCK);
         uint32_t n = (uint32_t)(sizeof scratch - z.avail_out);
         *sum = (uint32_t)crc32(*sum, scratch, n);
+        *adler = (uint32_t)adler32(*adler, scratch, n);
         *length += n;
         // Between blocks, and past the header of the next: which kind it is.
         if (result == Z_OK && (z.data_type & 128) != 0 && z.avail_in > 0 && (z.data_type & 64) == 0) {
@@ -452,7 +456,23 @@ static size_t raw_end(const uint8_t *bytes, size_t size, uint32_t *sum, uint32_t
     return result == Z_STREAM_END ? read : 0;
 }
 
-static size_t member(uint8_t *out, size_t room, uint64_t *seen)
+// zlib's header: most often a right one, of any window.
+static void write_zlib_head(uint8_t *out)
+{
+    uint32_t first = (below(100) == 0 ? below(16) : below(8)) << 4 | 8;
+    if (below(200) == 0) {
+        first = below(256);
+    }
+    uint32_t second = below(4) << 6 | (uint32_t)(below(50) == 0) << 5;
+    second += 31 - (first * 256 + second) % 31;
+    if (below(100) == 0) {
+        second = below(256);
+    }
+    out[0] = (uint8_t)first;
+    out[1] = (uint8_t)second;
+}
+
+static size_t member(int32_t frame, uint8_t *out, size_t room, uint64_t *seen)
 {
     size_t size;
     if (below(3) == 0) {
@@ -468,8 +488,9 @@ static size_t member(uint8_t *out, size_t room, uint64_t *seen)
         seen[SEEN_DAMAGED]++;
     }
     uint32_t sum;
+    uint32_t adler;
     uint32_t length;
-    size_t end = raw_end(data, size, &sum, &length, seen);
+    size_t end = raw_end(data, size, &sum, &adler, &length, seen);
     if (end != 0 && below(8) != 0) {
         size = end;
         seen[SEEN_MENDED] += damaged;
@@ -479,6 +500,18 @@ static size_t member(uint8_t *out, size_t room, uint64_t *seen)
     }
 
     size_t at = 0;
+    if (frame != FRAME_GZIP) {
+        if (frame == FRAME_ZLIB) {
+            write_zlib_head(out);
+            at = 2;
+        }
+        memcpy(out + at, data, size);
+        at += size;
+        for (int i = 3; frame == FRAME_ZLIB && i >= 0; i--) {
+            out[at++] = (uint8_t)(adler >> (8 * i));
+        }
+        return below(12) == 0 ? damage(out, at) : at;
+    }
     uint32_t flags = below(3) == 0 ? below(32) : 0;
     if (below(500) == 0) {
         flags |= 32u << below(3);
@@ -522,13 +555,16 @@ static size_t member(uint8_t *out, size_t room, uint64_t *seen)
     return at;
 }
 
-size_t fuzz_input(uint64_t seed, uint8_t *out, size_t room, uint64_t *seen)
+size_t fuzz_input(uint64_t seed, int32_t frame, uint8_t *out, size_t room, uint64_t *seen)
 {
     state = seed;
     uint32_t members = below(4) != 0 ? 1 : below(20) == 0 ? below(150) : below(5);
+    if (frame != FRAME_GZIP) {
+        members = 1 + (below(40) == 0);
+    }
     size_t at = 0;
     for (uint32_t m = 0; m < members && at < room / 2; m++) {
-        at += member(out + at, room - at, seen);
+        at += member(frame, out + at, room - at, seen);
         seen[SEEN_JOINED] += m == 1;
     }
     if (below(20) == 0) {
@@ -542,11 +578,12 @@ size_t fuzz_input(uint64_t seed, uint8_t *out, size_t room, uint64_t *seen)
     return at;
 }
 
-int32_t fuzz_reference(const uint8_t *input, size_t length, uint8_t *out, size_t room, size_t *size)
+int32_t fuzz_reference(int32_t frame, const uint8_t *input, size_t length, uint8_t *out, size_t room,
+                       size_t *size)
 {
     z_stream z = {0};
-    // With a gzip header alone, and the format's whole window.
-    if (inflateInit2(&z, 15 + 16) != Z_OK) {
+    // One format alone, with its whole window.
+    if (inflateInit2(&z, frame == FRAME_GZIP ? 15 + 16 : frame == FRAME_ZLIB ? 15 : -15) != Z_OK) {
         abort();
     }
     *size = 0;
@@ -566,7 +603,14 @@ int32_t fuzz_reference(const uint8_t *input, size_t length, uint8_t *out, size_t
                 outcome = REFERENCE_OK;
                 break;
             }
+            if (frame != FRAME_GZIP) {
+                outcome = REFERENCE_CORRUPT;
+                break;
+            }
             inflateReset(&z);
+        } else if (result == Z_NEED_DICT) {
+            outcome = REFERENCE_UNSUPPORTED;
+            break;
         } else if (result == Z_BUF_ERROR || (result == Z_OK && z.avail_in == 0)) {
             outcome = REFERENCE_TRUNCATED;
             break;

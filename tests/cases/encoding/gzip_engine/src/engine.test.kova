@@ -1,102 +1,69 @@
 import std::gzip
 import std::testing
 
-test "a step begins at most 64 blocks" {
-    // Empty stored blocks: input without output.
-    var input = List<u8>.new()
-    for _ in 0..<200 {
-        input->append([0, 0, 0, 0xFF, 0xFF])
-    }
-    var data = gzip::Inflater.new()
-    var out = [16]u8.filled(0)
-    var read: usize = 0
-    var steps: usize = 0
-    for read < input.len() {
-        var begun: usize = 0
-        let step: gzip::Step = data->step(input[read..], mut out, 0, mut begun)
-        testing::expect(step.read <= 64 * 5 && step.wrote == 0)
-        read += step.read
-        steps += 1
-        if read < input.len() {
-            testing::expect(step.halt == gzip::Halt.Pause)
-        }
-    }
-    testing::expect(steps == 4)
-}
+// A gzip header without fields.
+const HEAD: [10]u8 = [0x1F, 0x8B, 8, 0, 0, 0, 0, 0, 0, 255]
 
 test "a step begins at most 64 members and blocks in all" {
-    var input = List<u8>.new()
-    for _ in 0..<100 {
-        input->append([0x1F, 0x8B, 8, 0, 0, 0, 0, 0, 0, 255, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0])
-    }
-    var members = gzip::Members.new()
-    var out = [16]u8.filled(0)
-    var read: usize = 0
-    for members_left in [_]usize([68, 36, 4]) {
-        let step: gzip::Step = members->step(input[read..], mut out, 0)
-        read += step.read
-        testing::expect(read == (100 - members_left) * 20 && step.halt == gzip::Halt.Pause)
-    }
-    let last: gzip::Step = members->step(input[read..], mut out, 0)
-    testing::expect(last.read == 4 * 20 && last.halt == gzip::Halt.Input)
-    testing::expect(members.may_end())
-}
-
-test "a code is whole, or one of a single bit" {
-    var table = [402]u32.filled(0)
-    testing::expect(gzip::build_distances(mut table, [1, 1]))
-    testing::expect(gzip::build_distances(mut table, [1, 2, 3, 3]))
-    // One code of one bit, and none at all.
-    testing::expect(gzip::build_distances(mut table, [0, 1]))
-    testing::expect(gzip::build_distances(mut table, [0, 0]))
-    // Two symbols and a third too many, one missing, and one of two bits.
-    testing::expect(!gzip::build_distances(mut table, [1, 1, 1]))
-    testing::expect(!gzip::build_distances(mut table, [1, 2]))
-    testing::expect(!gzip::build_distances(mut table, [2]))
-}
-
-test "the table of any whole code fits and is made" {
-    var literal = [2342]u32.filled(0)
-    var away = [402]u32.filled(0)
-    var random: u32 = 1
-    for round in 0..<600 {
-        // The leaves of a tree split at random, or always at its deepest part.
-        for symbols in [_]usize([286, 30]) {
-            var lengths = List<u8>.from([1, 1])
-            for lengths.len() < symbols {
-                random = random *% 1_103_515_245 +% 12_345
-                var at: usize = usize(random >> 8) % lengths.len()
-                if round % 3 == 0 && lengths[lengths.len() - 1] < 15 {
-                    at = lengths.len() - 1
-                }
-                if lengths[at] < 15 {
-                    lengths[at] += 1
-                    let deeper: u8 = lengths[at]
-                    lengths->push(deeper)
-                }
-            }
-            if symbols == 30 {
-                testing::expect(gzip::build_distances(mut away, lengths))
+    // Members of one empty block, or one of empty stored blocks: input without output.
+    let member: [20]u8 = [0x1F, 0x8B, 8, 0, 0, 0, 0, 0, 0, 255, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    let stored: [5]u8 = [0, 0, 0, 0xFF, 0xFF]
+    for blocks in [false, true] {
+        var input = List<u8>.new()
+        var size: usize = 20
+        var each: usize = 32
+        if blocks {
+            input->append(HEAD)
+            size = 5
+            each = 64
+        }
+        for _ in 0..<200 {
+            if blocks {
+                input->append(stored)
             } else {
-                testing::expect(gzip::build_literals(mut literal, lengths))
+                input->append(member)
             }
         }
+        var members = gzip::Members.new()
+        var out = [16]u8.filled(0)
+        var read: usize = 0
+        var steps: usize = 0
+        for read < input.len() {
+            let step = members->step(input[read..], mut out, 0)
+            testing::expect(step.read <= each * size + HEAD.len() && step.wrote == 0)
+            read += step.read
+            steps += 1
+            if read < input.len() {
+                testing::expect("${step.halt}" == "codec::Halt.Pause")
+            } else {
+                testing::expect(
+                    "${step.halt}" == "codec::Halt.Input" && members.may_end() == !blocks,
+                )
+            }
+        }
+        testing::expect(steps == (199 + each) / each)
     }
 }
 
-test "a match reaches back to the first byte of `out` and no further" {
+test "a match reaches back to its member's first byte and no further" {
     // A fixed block: a match of 3 bytes, 2 back, then the end.
-    let input: [4]u8 = [0x03, 0x42, 0x00, 0x00]
-    for before in 0..<4 {
-        var data = gzip::Inflater.new()
-        var out: [_]u8 = [1, 2, 3, 4, 5, 6, 7, 8]
-        var begun: usize = 0
-        let step: gzip::Step = data->step(input, mut out, before, mut begun)
-        if before < 2 {
-            testing::expect(step.halt == gzip::Halt.Corrupt && step.wrote == 0)
-            testing::expect(data->step([], mut out, before, mut begun).halt == gzip::Halt.Corrupt)
-        } else {
-            testing::expect(step.halt == gzip::Halt.End && step.wrote == 3)
+    let data: [4]u8 = [0x03, 0x42, 0x00, 0x00]
+    for start in [_]usize([0, 3]) {
+        for before in 0..<4 {
+            var members = gzip::Members.new()
+            var out: [_]u8 = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+            members->step(HEAD, mut out, start)
+            members.start = start
+            let step = members->step(data, mut out, start + before)
+            if before < 2 {
+                testing::expect("${step.halt}" == "codec::Halt.Corrupt" && step.wrote == 0)
+                testing::expect(
+                    "${members->step([], mut out, start + before).halt}" == "codec::Halt.Corrupt",
+                )
+            } else {
+                // Its checksum follows.
+                testing::expect("${step.halt}" == "codec::Halt.Input" && step.wrote == 3)
+            }
         }
     }
 }

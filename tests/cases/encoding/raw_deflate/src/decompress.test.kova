@@ -1,0 +1,88 @@
+import std
+import std::checksum
+import std::fs
+import std::raw_deflate
+import std::testing
+
+fn load(name: String, io: std::Io) List<u8>!std::IoError {
+    var file = try fs::FileReader.open("testdata/${name}", io)
+    return List<u8>.from(try file->read_all(1024 * 1024, io))
+}
+
+// A file in a zip file: its name, deflated data, checksum and size.
+struct Entry {
+    name: List<u8>,
+    data: List<u8>,
+    sum: u32,
+    size: usize,
+}
+
+fn entries(zip: []u8) List<Entry> {
+    var found = List<Entry>.new()
+    var at: usize = 0
+    for u32.from_little_endian(zip[at..<(at + 4)]) == 0x0403_4B50 {
+        let head: []u8 = zip[at..<(at + 30)]
+        testing::expect(u16.from_little_endian(head[8..<10]) == 8)
+        let size = usize(u32.from_little_endian(head[18..<22]))
+        let name = usize(u16.from_little_endian(head[26..<28]))
+        let begin: usize = at + 30 + name + usize(u16.from_little_endian(head[28..<30]))
+        found->push(
+            Entry{
+                name: List<u8>.from(zip[(at + 30)..<(at + 30 + name)]),
+                data: List<u8>.from(zip[begin..<(begin + size)]),
+                sum: u32.from_little_endian(head[14..<18]),
+                size: usize(u32.from_little_endian(head[22..<26])),
+            },
+        )
+        at = begin + size
+    }
+    return found
+}
+
+test "the files of a zip file" (sim: testing::World) {
+    let found: List<Entry> = entries(try load("files.zip", sim.io()))
+    testing::expect(found.len() == 2)
+    testing::expect(found[0].name == "notes.txt".bytes() && found[1].name == "numbers.txt".bytes())
+    for entry in found {
+        let data: List<u8> = try raw_deflate::decompress(entry.data, entry.size)
+        testing::expect(data.len() == entry.size && checksum::crc32(data) == entry.sum)
+        testing::expect(
+            raw_deflate::decompress(entry.data, entry.size - 1).error
+            == std::DecompressError.TooLarge,
+        )
+    }
+    let data: List<u8> = try raw_deflate::decompress(found[1].data, usize.MAX)
+    testing::expect(data == numbers().bytes())
+}
+
+test "every prefix is cut short, and nothing may follow" (sim: testing::World) {
+    let raw: List<u8> = try load("flushed.deflate", sim.io())
+    testing::expect(try raw_deflate::decompress(raw, 4000) == numbers().bytes()[..<4000])
+    for n in 0..<raw.len() {
+        testing::expect(
+            raw_deflate::decompress(raw[..<n], 4000).error == std::DecompressError.Truncated,
+        )
+    }
+    for tail in [_]u8([0, 3, 0xFF]) {
+        var more: List<u8> = raw.clone()
+        more->push(tail)
+        testing::expect(raw_deflate::decompress(more, 4000).error == std::DecompressError.Corrupt)
+    }
+}
+
+test "blocks of every kind, empty or not" {
+    testing::expect((try raw_deflate::decompress([3, 0], 0)).len() == 0)
+    testing::expect((try raw_deflate::decompress([1, 0, 0, 0xFF, 0xFF], 0)).len() == 0)
+    let stored: [8]u8 = [1, 3, 0, 0xFC, 0xFF, 'a', 'b', 'c']
+    testing::expect(try raw_deflate::decompress(stored, 3) == "abc".bytes())
+    testing::expect(raw_deflate::decompress(stored, 2).error == std::DecompressError.TooLarge)
+    // No such kind, a stored size without its complement, and a match from before the start.
+    for bad in [[_]u8([7, 0, 0, 0, 0]), [1, 3, 0, 0xFC, 0xFE], [0x03, 0x42, 0, 0, 0]] {
+        testing::expect(raw_deflate::decompress(bad, 100).error == std::DecompressError.Corrupt)
+    }
+}
+
+test "zlib's format, which HTTP calls deflate, is another" {
+    let zlib: [8]u8 = [0x78, 0x9C, 3, 0, 0, 0, 0, 1]
+    testing::expect(raw_deflate::decompress(zlib, 100).error == std::DecompressError.Corrupt)
+}

@@ -2,6 +2,7 @@
 // header, deflated data, and the checksum and length of what it decodes to.
 import std
 import std::checksum
+import std::codec
 
 const FLAG_HEAD_SUM: u8 = 2
 const FLAG_EXTRA: u8 = 4
@@ -23,7 +24,7 @@ enum Part implements std::Equality {
     Broken,
 }
 
-struct Members implements Decoder {
+struct Members implements codec::Decoder {
     part: Part,
     // The bytes of a field read so far, `got` of them.
     field: [10]u8,
@@ -31,7 +32,7 @@ struct Members implements Decoder {
     flags: u8,
     extra: usize,
     head_sum: checksum::Crc32,
-    data: Inflater,
+    data: codec::Inflater,
     // Where the member's output begins in the caller's buffer, or 0 once that has moved out.
     start: usize,
     sum: checksum::Crc32,
@@ -48,7 +49,7 @@ fn Members.new() Members {
         flags: 0,
         extra: 0,
         head_sum: checksum::Crc32.new(),
-        data: Inflater.new(),
+        data: codec::Inflater.new(),
         start: 0,
         sum: checksum::Crc32.new(),
         size: 0,
@@ -61,24 +62,32 @@ fn (m: Members).may_end() bool {
     return m.part == Part.Head && m.got == 0 && m.whole > 0
 }
 
-fn (m: mut Members)->moved(n: usize) {
-    if m.start > n {
-        m.start -= n
+fn (m: mut Members)->make_room(output: mut List<u8>, filled: usize) usize {
+    let place: usize = codec::make_room(mut output, filled)
+    let gone: usize = filled - place
+    if m.start > gone {
+        m.start -= gone
     } else {
         m.start = 0
     }
+    return place
 }
 
-fn (m: mut Members)->step(input: []u8, out: mut []u8, at: usize) Step {
+// The length at a member's end comes too late to be of use here.
+fn (_: Members).claimed() u64 {
+    return 0
+}
+
+fn (m: mut Members)->step(input: []u8, out: mut []u8, at: usize) codec::Step {
     var pos: usize = 0
     var end: usize = at
     var begun: usize = 0
     for {
-        var halt: ?Halt = null
+        var halt: ?codec::Halt = null
         match m.part {
             Part.Head => {
-                if begun == HEADERS {
-                    halt = Halt.Pause
+                if begun == codec::HEADERS {
+                    halt = codec::Halt.Pause
                 } else {
                     halt = m->read_head(input, mut pos)
                     if halt == null {
@@ -91,7 +100,7 @@ fn (m: mut Members)->step(input: []u8, out: mut []u8, at: usize) Step {
                     m.extra = usize(m.field[0]) | (usize(m.field[1]) << 8)
                     m->next_part(Part.Extra)
                 } else {
-                    halt = Halt.Input
+                    halt = codec::Halt.Input
                 }
             }
             Part.Extra => {
@@ -105,26 +114,26 @@ fn (m: mut Members)->step(input: []u8, out: mut []u8, at: usize) Step {
                 if m.extra == 0 {
                     m->next_part(Part.Name)
                 } else {
-                    halt = Halt.Input
+                    halt = codec::Halt.Input
                 }
             }
             Part.Name => {
                 if (m.flags & FLAG_NAME) == 0 || m->skip_text(input, mut pos) {
                     m->next_part(Part.Comment)
                 } else {
-                    halt = Halt.Input
+                    halt = codec::Halt.Input
                 }
             }
             Part.Comment => {
                 if (m.flags & FLAG_COMMENT) == 0 || m->skip_text(input, mut pos) {
                     m->next_part(Part.HeadSum)
                 } else {
-                    halt = Halt.Input
+                    halt = codec::Halt.Input
                 }
             }
             Part.HeadSum => halt = m->check_head(input, mut pos)
             Part.Data => {
-                let step: Step = m.data->step(
+                let step: codec::Step = m.data->step(
                     input[pos..],
                     mut out[m.start..],
                     end - m.start,
@@ -134,7 +143,7 @@ fn (m: mut Members)->step(input: []u8, out: mut []u8, at: usize) Step {
                 m.size +%= u32.wrap(step.wrote)
                 pos += step.read
                 end += step.wrote
-                if step.halt == Halt.End {
+                if step.halt == codec::Halt.End {
                     m->next_part(Part.Tail)
                 } else {
                     halt = step.halt
@@ -144,13 +153,13 @@ fn (m: mut Members)->step(input: []u8, out: mut []u8, at: usize) Step {
                 halt = m->check_tail(input, mut pos)
                 m.start = end
             }
-            Part.Broken => halt = Halt.Corrupt
+            Part.Broken => halt = codec::Halt.Corrupt
         }
         if halt != null {
-            if halt == Halt.Corrupt {
+            if halt == codec::Halt.Corrupt {
                 m.part = Part.Broken
             }
-            return Step{ read: pos, wrote: end - at, halt: halt }
+            return codec::Step{ read: pos, wrote: end - at, halt: halt }
         }
     }
 }
@@ -183,7 +192,7 @@ fn (m: mut Members)->sum_head(bytes: []u8) {
     }
 }
 
-fn (m: mut Members)->read_head(input: []u8, pos: mut usize) ?Halt {
+fn (m: mut Members)->read_head(input: []u8, pos: mut usize) ?codec::Halt {
     let whole: bool = m->gather(10, input, mut pos)
     // Every byte is checked as it comes: what isn't gzip is damaged, not cut short.
     if (
@@ -192,10 +201,10 @@ fn (m: mut Members)->read_head(input: []u8, pos: mut usize) ?Halt {
         || (m.got > 2 && m.field[2] != 8)
         || (m.got > 3 && (m.field[3] & FLAGS_UNKNOWN) != 0)
     ) {
-        return Halt.Corrupt
+        return codec::Halt.Corrupt
     }
     if !whole {
-        return Halt.Input
+        return codec::Halt.Input
     }
     m.flags = m.field[3]
     m.head_sum = checksum::Crc32.new()
@@ -224,13 +233,13 @@ fn (m: mut Members)->skip_text(input: []u8, pos: mut usize) bool {
 }
 
 // The header's own checksum, where it has one, and then the data's start.
-fn (m: mut Members)->check_head(input: []u8, pos: mut usize) ?Halt {
+fn (m: mut Members)->check_head(input: []u8, pos: mut usize) ?codec::Halt {
     if (m.flags & FLAG_HEAD_SUM) != 0 {
         if !m->gather(2, input, mut pos) {
-            return Halt.Input
+            return codec::Halt.Input
         }
         if u32(u16.from_little_endian(m.field[..<2])) != (m.head_sum.digest() & 0xFFFF) {
-            return Halt.Corrupt
+            return codec::Halt.Corrupt
         }
     }
     m.data->restart()
@@ -240,16 +249,16 @@ fn (m: mut Members)->check_head(input: []u8, pos: mut usize) ?Halt {
     return null
 }
 
-fn (m: mut Members)->check_tail(input: []u8, pos: mut usize) ?Halt {
+fn (m: mut Members)->check_tail(input: []u8, pos: mut usize) ?codec::Halt {
     let whole: bool = m->gather(8, input, mut pos)
     if m.got >= 4 && u32.from_little_endian(m.field[..<4]) != m.sum.digest() {
-        return Halt.Corrupt
+        return codec::Halt.Corrupt
     }
     if !whole {
-        return Halt.Input
+        return codec::Halt.Input
     }
     if u32.from_little_endian(m.field[4..<8]) != m.size {
-        return Halt.Corrupt
+        return codec::Halt.Corrupt
     }
     m.whole += 1
     m->next_part(Part.Head)
