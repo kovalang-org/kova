@@ -42,7 +42,7 @@ A check notes what each unit read and writes it out for the next one. The first 
 
 ## Passes that `kova test` keeps
 
-A kept pass must never stand for a test that would fail now. `python3 tools/incremental/test_passes.py KOVA` runs a program ([roads](roads)) whose tests each rest on something else: a constant, a default, an operator, a generic body, an interface, a cleanup, a dependency, C, a macro of its header, a file, the environment. Each edit changes one of those and must fail the tests named beside it, with the passes kept from before the edit and with none; and the tests it doesn't reach must keep theirs. `fast` runs it as `test-passes` when the compiler changes. A new road to a test's outcome gets a test there and an edit.
+A kept pass must never stand for a test that would fail now. `python3 tools/incremental/test_passes.py KOVA` runs a program ([roads](roads)) whose tests each rest on something else: a constant, a default, an operator, a generic body, an interface, a cleanup, a dependency, C, a macro of its header, a file, the environment. Each edit changes one of those and must fail the tests named beside it, with the passes kept from before the edit and with none; and the tests it doesn't reach must keep theirs. What is said of the tests must be the same too: their names, order and count, also where an edit renames, moves or removes one. All of it runs again with each run linking the code that the one before left, for that program and for it without its C. `fast` runs it as `test-passes` when the compiler changes. A new road to a test's outcome gets a test there and an edit.
 
 ## Units made in another order
 

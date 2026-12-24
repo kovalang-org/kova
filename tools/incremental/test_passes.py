@@ -11,6 +11,9 @@ the same exit status. An edit that fails no test in the clean run is an error to
 
 `std` and the runtime change only with the install, which the key names (src/test_cache.test.kova).
 
+All of it runs three times: as it is, with each run but the clean one linking the code that the run before it left, and
+like that for the program without its C, as only such a program takes code from the installed pack.
+
 The tests that an edit doesn't reach must keep their passes (`KEEPS`), or a cache that never helps would look right.
 """
 import argparse
@@ -25,7 +28,7 @@ import tempfile
 LOW, TESTS, C = 'src/low/low.kova', 'src/roads.test.kova', 'native/roads.c'
 # The tests that lead to nothing but Kova code without a raw pointer: those whose passes are kept.
 KEPT = {'constant', 'default', 'callee', 'closure', 'operator', 'format', 'generic', 'interface', 'cleanup', 'import',
-        'dependency', 'expected panic', 'own body', 'macro', 'a struct of C', 'values freed', 'simulated'}
+        'dependency', 'expected panic', 'own body', 'macro', 'a struct of C', 'values freed', 'simulated', 'layout'}
 # Below the other tests, whose lines are in their code.
 NEW_KIND = '''struct Pile {
     names: List<String>,
@@ -38,17 +41,19 @@ test "another kind" {
 }
 
 test "environment"'''
-# What changes, the tests it must fail, and by file what is written for what.
+OWN = 'test "own body" {\n    testing::expect(i32(1 + 1) == 2)\n}\n\n'
+# What changes, the tests it must fail (None if it is an error to build), and by file what is written for what.
 EDITS = [
     ('a constant that another is made of', {'constant'}, {LOW: ('BASE: i32 = 3', 'BASE: i32 = 4')}),
     ('a default', {'default'}, {LOW: ('size: i32 = 3', 'size: i32 = 5')}),
-    ('a body two calls away', {'callee', 'back from C', 'raw pointer', 'raw pointer in a closure', 'simulated'}, {LOW: ('return n * n', 'return n * n + 1')}),
+    ('a body two calls away', {'callee', 'back from C', 'raw pointer', 'raw pointer in a closure', 'raw pointer below', 'simulated', 'layout'}, {LOW: ('return n * n', 'return n * n + 1')}),
     ('the body of an anonymous function', {'closure'}, {LOW: ('return k + 1', 'return k + 2')}),
     ('an operator', {'operator'}, {LOW: ('a.cents + b.cents', 'a.cents - b.cents')}),
     ('how a type is shown', {'format'}, {LOW: ('} cents', '} pence')}),
     ('a generic body', {'generic'}, {LOW: ('return items.len()', 'return items.len() + 1')}),
     ('a method that an interface calls', {'interface'}, {LOW: ('return 4', 'return 5')}),
     ('a cleanup', {'cleanup'}, {LOW: ('g.n == 1', 'g.n == 2')}),
+    ('a private field that no text names', {'layout'}, {LOW: ('    n: i32 = 0,\n}', '    n: i32 = 0,\n    g: Guard = Guard{ n: 1 },\n}')}),
     ('the module that a name means', {'import'}, {TESTS: ('import roads::left\n', 'import roads::right\n'), TESTS + ' ': ('left::side', 'right::side')}),
     ('a dependency', {'dependency'}, {'local/dep/src/dep.kova': ('42', '43')}),
     ('the message of an expected panic', {'expected panic'}, {LOW: ('the handle is', 'a handle is')}),
@@ -65,18 +70,43 @@ EDITS = [
     ('the environment', {'environment'}, {'': ('ROADS', 'set')}),
     ('another kind of value that is freed', {'another kind'}, {TESTS: ('test "environment"', NEW_KIND)}),
     ('no edit', set(), {}),
-    ('a line above everything', set(), {LOW: ('import std\n', 'import std\n\n// A line more.\n')}),
+    ('a test gets another name', set(), {TESTS: ('test "own body"', 'test "body of its own"')}),
+    ('a test is gone', set(), {TESTS: (OWN, '')}),
+    ('a test is written lower down', set(), {TESTS: (OWN, ''), TESTS + ' ': ('test "raw pointer"', OWN + 'test "raw pointer"')}),
+    ('a test is new, in a file of its own', {'new'}, {'src/more.test.kova': (None, 'import std::testing\n\ntest "new" {\n    testing::expect(i32(1) == 2)\n}\n')}),
+    ('a test moves to another file', set(), {TESTS: (OWN, ''), 'src/more.test.kova': (None, 'import std::testing\n\n' + OWN[:-1])}),
+    ('a test has the name of another', None, {TESTS: ('test "own body"', 'test "import"')}),
+    ('a test expects a panic now', {'own body'}, {TESTS: ('test "own body"', 'test "own body" panics "x"')}),
+    ('a test takes the world', set(), {TESTS: ('test "own body"', 'test "own body" (io: std::Io)')}),
+    ('a test is in a file that is gone', set(), {'src/world/world.test.kova': (None, None)}),
+    ('a line above everything', set(), {LOW: ('import std::ptr\n', 'import std::ptr\n\n// A line more.\n')}),
 ]
-# How many of KEPT an edit may run again, where that isn't those it must fail.
-KEEPS = {'no edit': 0, 'a line above everything': len(KEPT)}
+# An edit that isn't listed reaches at most the tests of KEPT that it fails. These reach more: a test's own place and that of
+# all it runs are in its code, and an edit moves what is written below it.
+KEEPS = {'no edit': 0, 'a test gets another name': 1, 'a test is written lower down': 1, 'a test moves to another file': 1,
+         'a test is gone': 4, 'a test takes the world': 1, 'a test is in a file that is gone': 1,
+         'a private field that no text names': 7, 'a line above everything': len(KEPT)}
 ROW = re.compile(r'^(pass|FAIL|cached)  (\S+) "(.*)"$', re.M)
 
 
+NEW = {'new', 'body of its own', 'another kind'}  # tests that only an edit has
+WITH_C = re.compile(r'\bc::|\btwice\b|\bTwin\b|\bClosing\b|native_answer|"(C |executable)')
+SELECTIONS = [('--name=own body',), ('--name=import',)]
+REPORT = re.compile(r'^reuse: .*\n', re.M)
+WRONG = []  # what the compiler says is wrong with the code that it kept
+LINKED = []  # how much each run of all tests linked of kept code
+KEPT_CODE = {}  # the variables that have code kept
+
+
 def tests(kova, root, cache, extra, *flags):
-    env = {k: v for k, v in os.environ.items() if not k.startswith('KOVA_INTERNAL_')} | {'XDG_CACHE_HOME': str(cache)} | extra
+    env = {k: v for k, v in os.environ.items() if not k.startswith('KOVA_INTERNAL_')} | {'XDG_CACHE_HOME': str(cache)} | KEPT_CODE | extra
     ran = subprocess.run([str(kova), 'test', *flags, '.'], cwd=root, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                          stderr=subprocess.STDOUT, text=True)
-    return ran.returncode, {name: verdict for verdict, _, name in ROW.findall(ran.stdout)}, ran.stdout
+    said = REPORT.sub('', ran.stdout)
+    WRONG.extend(re.findall(r'^reuse: (?:fault|wrong): .*', ran.stdout, re.M))
+    if KEPT_CODE and not flags and ROW.search(said):
+        LINKED.append(int((re.findall(r'^reuse: linked (\d+) of', ran.stdout, re.M) or [0])[0]))
+    return ran.returncode, {name: verdict for verdict, _, name in ROW.findall(said)}, said
 
 
 def change(root, edit):
@@ -92,41 +122,70 @@ def change(root, edit):
         at.parent.mkdir(parents=True, exist_ok=True)
         if old is not None and old not in text:
             raise SystemExit(f'test-passes: {path} has no {old!r}')
-        at.write_text(new if old is None else text.replace(old, new))
+        if new is None:
+            at.unlink()
+        else:
+            at.write_text(new if old is None else text.replace(old, new))
     return extra, before
 
 
+def listed(ran):
+    """All that a run says, whichever tests kept their passes: the names, their order and the counts too."""
+    text = re.sub(r', \d+ cached\b', '', re.sub(r'^cached  ', 'pass  ', ran[2], flags=re.M))
+    return re.sub(r'(seed[:=] ?)\d+', r'\1N', text)
+
+
 def judge(what, clean, warm):
+    if listed(clean) != listed(warm):
+        return [f'{what}: says something else\n{warm[2]}{clean[2]}']
     said = {name: 'pass' if v == 'cached' else v for name, v in warm[1].items()}
-    if (clean[0], clean[1]) != (warm[0], said) or not clean[1]:
+    if (clean[0], clean[1]) != (warm[0], said) or not clean[1] and clean[0] != 1:
         return [f'{what}: with kept passes {warm[0]} {said}, without {clean[0]} {clean[1]}\n{warm[2]}{clean[2]}']
     return []
 
 
-def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument('kova', type=Path)
-    parser.add_argument('--only', default='')
-    args = parser.parse_args(argv)
-    kova, faults, done = args.kova.resolve(), [], 0
+def without_c(root):
+    """Takes the C out of the program, and what leads to it."""
+    for path in ('c.h', 'native', 'local/dep/c.h', 'local/dep/native'):
+        shutil.rmtree(root / path) if (root / path).is_dir() else (root / path).unlink()
+    for path in ('kova.toml', 'local/dep/kova.toml'):
+        (root / path).write_text((root / path).read_text().partition('\n[c]')[0])
+    for path in (TESTS, 'local/dep/src/dep.kova'):
+        kept = [block for block in (root / path).read_text().replace('import c\n', '').split('\n\n') if not WITH_C.search(block)]
+        (root / path).write_text('\n\n'.join(kept).strip() + '\n')
+
+
+def lane(kova, only, has_c):
+    """The faults of all edits of one program, and how many edits there were."""
+    faults, done = [], 0
     with tempfile.TemporaryDirectory(prefix='test-passes.') as work:
         root, cache = Path(work) / 'roads', Path(work) / 'cache'
         shutil.copytree(Path(__file__).with_name('roads'), root, ignore=shutil.ignore_patterns('kova-out'))
+        if not has_c:
+            without_c(root)
+        if KEPT_CODE:
+            KEPT_CODE['KOVA_INTERNAL_INDEX_DIR'] = str(Path(work) / 'code')
         first = tests(kova, root, cache, {})
         if first[0]:
             raise SystemExit(f'test-passes: the program as it is fails\n{first[2]}')
+        there = set(first[1]) | NEW
         for what, fails, edit in EDITS:
-            if args.only not in what:
+            if only not in what or not has_c and (C in edit or 'c.h' in edit or 'local/dep/native/dep.c' in edit):
                 continue
+            fails, kept = None if fails is None else fails & there, KEPT & there
             extra, before = change(root, edit)
             clean = tests(kova, root, cache, extra, '--no-cache')
             warm = tests(kova, root, cache, extra)
             faults += judge(what, clean, warm)
-            if {name for name, v in clean[1].items() if v == 'FAIL'} != fails:
-                faults.append(f'{what}: should fail {sorted(fails)}\n{clean[2]}')
-            again = {name for name in KEPT if warm[1].get(name) != 'cached'}
-            if len(again) > KEEPS.get(what, len(fails & KEPT)):
+            for part in SELECTIONS if what.startswith('a test ') else ():
+                faults += judge(f'{what}, {part}', tests(kova, root, cache, extra, '--no-cache', *part), tests(kova, root, cache, extra, *part))
+            if ({name for name, v in clean[1].items() if v == 'FAIL'} if clean[1] else None) != fails:
+                faults.append(f'{what}: should fail {fails and sorted(fails)}\n{clean[2]}')
+            again = {name for name in kept if warm[1].get(name) != 'cached'}
+            if len(again) > KEEPS.get(what, len(kept if fails is None else fails & kept)):
                 faults.append(f'{what}: ran {sorted(again)} again')
+            if never := {name for name, v in warm[1].items() if v == 'cached'} - KEPT - NEW:
+                faults.append(f'{what}: kept a pass of {sorted(never)}')
             for at, text in before.items():
                 at.unlink() if text is None else at.write_text(text)
             for at in before:
@@ -134,6 +193,29 @@ def main(argv=None):
                     at.parent.rmdir()
             faults += judge(f'{what}, taken back', first, tests(kova, root, cache, {}))
             done += 1
+    return faults, done
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument('kova', type=Path)
+    parser.add_argument('--only', default='')
+    args = parser.parse_args(argv)
+    faults, done = [], 0
+    for name, has_c, keeps in (('', True, False), ('with kept code: ', True, True), ('with kept code, without C: ', False, True)):
+        LINKED.clear()
+        if keeps:
+            KEPT_CODE.update(KOVA_INTERNAL_REUSE_MIN='0', KOVA_INTERNAL_REUSE_REPORT='1')
+        found, edits = lane(args.kova.resolve(), args.only, has_c)
+        faults += [name + fault for fault in [*found, *WRONG]]
+        WRONG.clear()
+        done += edits
+        if keeps:
+            # The first run has none.
+            without = LINKED[1:].count(0)
+            print(f'test-passes: {name}{len(LINKED)} runs, {sum(LINKED)} definitions')
+            if without or edits and len(LINKED) < 2:
+                faults.append(f'{name}{without} of {len(LINKED)} runs linked none')
     for fault in faults:
         print(f'test-passes: {fault}')
     print(f'test-passes: {done} edits')
