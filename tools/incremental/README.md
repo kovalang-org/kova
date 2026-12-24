@@ -34,7 +34,7 @@ A check by the index leaves out a body on the ground that an edit can reach it o
 
 `fast`'s part, about 700 edits and the planted questions, takes 27 seconds and 65 CPU-seconds for `check` on a Mac with 8 jobs.
 
-`check` reuses a store; `build` and `test` don't yet. The change that makes one do so adds it to `USED_BY` in [reuse.py](reuse.py), which turns its lanes on. The comparer has a test of its own ([test_reuse_lanes.py](../test_reuse_lanes.py)), which plants each kind of difference in a stand-in for the compiler. That part of the file is all they know of the compiler: the commands, the variables that name a store, lift the threshold and ask for a report, and the report's form. The store must stay in use under `--no-cache` and `KOVA_INTERNAL_RESULT_HASHES`, or the lanes fail for lack of reuse. An edit that finds a new kind of fault belongs in `written`.
+`check` and `test` reuse a store; the lanes of `build` aren't on yet. The change that makes one do so adds it to `USED_BY` in [reuse.py](reuse.py), which turns its lanes on. The comparer has a test of its own ([test_reuse_lanes.py](../test_reuse_lanes.py)), which plants each kind of difference in a stand-in for the compiler. That part of the file is all they know of the compiler: the commands, the variables that name a store, lift the threshold and ask for a report, and the report's form. The store must stay in use under `--no-cache` and `KOVA_INTERNAL_RESULT_HASHES`, or the lanes fail for lack of reuse. An edit that finds a new kind of fault belongs in `written`.
 
 ## What recording costs a first check
 

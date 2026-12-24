@@ -79,7 +79,7 @@ ROOT = Path(__file__).resolve().parents[2]
 # ── What the lanes know of the compiler's reuse ──────────────────────────────────────────────
 # The commands that reuse. While there are none, `fast` and `build-pairs` run no lane, only the comparer's own test
 # (tools/test_reuse_lanes.py). Naming one here turns its lanes on.
-USED_BY = ('check',)
+USED_BY = ('check', 'test')
 CLEAN = {'check': (), 'build': ('--no-cache',), 'run': ('--no-cache',), 'test': ('--no-cache',)}  # the flags of a clean one
 FILLED_BY = {'run': 'build'}  # whose store a command reuses, if not its own
 # What a later command may rest on, by the variable that names its directory, and those that the lanes run by default.
@@ -259,6 +259,7 @@ class Runner:
         self.timeout = min(TIMEOUT, RUN_TIMEOUT) if command == 'run' else TIMEOUT
         kept = {name: value for name, value in os.environ.items() if not name.startswith('KOVA_INTERNAL')}
         self.env = kept | {'XDG_CACHE_HOME': str(self.cache)} | program.env
+        self.env.pop('KOVA_TEST_FRESH', None)  # the cases set it, and `kova test` keeps nothing then
         self.git = folder / 'git'  # of both directories
         for path in (self.git, self.first, self.other, *self.stores.values()):
             path.mkdir(parents=True)
@@ -580,7 +581,9 @@ class Lanes:
         only some of the mode's edits, which may rightly reuse nothing."""
         with ThreadPoolExecutor(self.jobs) as pool:
             work = [(command, pool.submit(self.compare, program, command)) for program in programs for command in self.commands
-                    if not (command == 'run' and program.waits)]
+                    if not (command == 'run' and program.waits)
+                    # An edit that another command builds isn't of the tests.
+                    and not (command == 'test' and any(edit.by for edit in program.edits))]
             totals = {command: Counter() for command in self.commands}
             for command, done in work:
                 totals[command].update(done.result())
