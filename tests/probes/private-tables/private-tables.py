@@ -100,7 +100,9 @@ PLAIN = {
         'KeyPlans': {}, 'ClonePlans': {}, 'PlanTasks': {}, 'PlanWitnesses': {}, 'TransportPlans': {}, 'Extents': {},
         'CallTargets': {}, 'Types': {},
     },
-    'src/checked': {'Module': {'pack_recipes': 'read when a pack of `std` is made, before any body'}},
+    'src/checked': {'Module': {'pack_recipes': 'read when a pack of `std` is made, before any body',
+                               'asked': 'filled by the check, and read with the roots, before any body is planned',
+                               'type_origins': 'filled by the check, and read when all code is made, to keep it'}},
 }
 
 
