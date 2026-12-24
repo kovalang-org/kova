@@ -1748,6 +1748,11 @@ def arriving(kova, only, work, **_):
     return cases(kova, None, work, blank=True)
 
 
+def some(named, seed, n):
+    """`n` of the (name, …) pairs, each picked by its own name: one more in the list hardly ever changes which."""
+    return sorted(named, key=lambda pair: hashlib.sha256(f'{seed} {pair[0]}'.encode()).digest())[:n]
+
+
 VARIED_EDITS = 12
 
 
@@ -1757,7 +1762,7 @@ def varied(kova, seed, n, only, work, **_):
     cc = os.environ.get('CC', '').split() or ['cc']
     paths = sorted(case_paths(ROOT).items())
     if only is None and n < len(paths):
-        paths = random.Random(seed).sample(paths, n)
+        paths = some(paths, seed, n)
     for name, case in paths:
         if only is not None and only.split(':')[0] not in (name, name + '/apart') or (case / 'internals.txt').is_file():
             continue
@@ -1820,7 +1825,7 @@ def with_turns(name, base, edits, turns, only):
 def pairs(kova, seed, n, only, verbose=False, **_):
     every = feature_pairs.programs()
     if only is None and n < len(every):
-        every = random.Random(seed).sample(every, n)
+        every = some(every, seed, n)
     for name, made in every:
         if only is not None and only.partition(':')[0] != name:
             continue

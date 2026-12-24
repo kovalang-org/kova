@@ -235,6 +235,14 @@ class ReuseLanesTest(unittest.TestCase):
         self.assertEqual(every, edits())
         self.assertEqual({'2.3': every['2.3']}, edits('2.3'))
 
+    def test_one_more_case_leaves_the_others_picked(self):
+        named = [(f'case{i}', i) for i in range(500)]
+        picked = reuse.some(named, 1, 8)
+        self.assertEqual(len(picked), 8)
+        self.assertNotEqual(picked, reuse.some(named, 2, 8))
+        for i in range(50):
+            self.assertLessEqual(len(set(picked) - set(reuse.some([*named, (f'new{i}', i)], 1, 8))), 1)
+
 
 if __name__ == '__main__':
     unittest.main()
