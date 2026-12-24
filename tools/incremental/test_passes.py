@@ -11,8 +11,9 @@ the same exit status. An edit that fails no test in the clean run is an error to
 
 `std` and the runtime change only with the install, which the key names (src/test_cache.test.kova).
 
-All of it runs three times: as it is, with each run but the clean one linking the code that the run before it left, and
-like that for the program without its C, as only such a program takes code from the installed pack.
+All of it runs four times: as it is, with each run but the clean one linking the code that the run before it left, like
+that for the program without its C, as only such a program takes code from the installed pack, and like that in a second
+worktree, while the first, whose store and passes it shares, has no edit and must say the same as ever.
 
 The tests that an edit doesn't reach must keep their passes (`KEEPS`), or a cache that never helps would look right.
 """
@@ -97,6 +98,7 @@ SELECTIONS = [('--name=own body',), ('--name=import',)]
 REPORT = re.compile(r'^reuse: .*\n', re.M)
 WRONG = []  # what the compiler says is wrong with the code that it kept
 LINKED = []  # how much each run of all tests linked of kept code
+SMALL = []  # the runs that left their worktree a small file
 KEPT_CODE = {}  # the variables that have code kept
 
 
@@ -106,6 +108,8 @@ def tests(kova, root, cache, extra, *flags):
                          stderr=subprocess.STDOUT, text=True)
     said = REPORT.sub('', ran.stdout)
     WRONG.extend(re.findall(r'^reuse: (?:fault|wrong): .*', ran.stdout, re.M))
+    if ' as a small file' in ran.stdout:
+        SMALL.append(root)
     if KEPT_CODE and not flags and ROW.search(said):
         LINKED.append(int((re.findall(r'^reuse: linked (\d+) of', ran.stdout, re.M) or [0])[0]))
     return ran.returncode, {name: verdict for verdict, _, name in ROW.findall(said)}, said
@@ -157,7 +161,7 @@ def without_c(root):
         (root / path).write_text('\n\n'.join(kept).strip() + '\n')
 
 
-def lane(kova, only, has_c):
+def lane(kova, only, has_c, beside=False):
     """The faults of all edits of one program, and how many edits there were."""
     faults, done = [], 0
     with tempfile.TemporaryDirectory(prefix='test-passes.') as work:
@@ -167,9 +171,16 @@ def lane(kova, only, has_c):
             without_c(root)
         if KEPT_CODE:
             KEPT_CODE['KOVA_INTERNAL_INDEX_DIR'] = str(Path(work) / 'code')
+        if beside:
+            (Path(work) / 'git').mkdir()
+            (root / '.git').write_text(f'gitdir: {Path(work) / "git"}\n')
         first = tests(kova, root, cache, {})
         if first[0]:
             raise SystemExit(f'test-passes: the program as it is fails\n{first[2]}')
+        still = None
+        if beside:
+            still, root = root, Path(work) / 'deeper/down/roads'
+            shutil.copytree(still, root, ignore=shutil.ignore_patterns('kova-out'))
         there = set(first[1]) | NEW
         for what, fails, edit in EDITS:
             if only not in what or not has_c and (C in edit or 'c.h' in edit or 'local/dep/native/dep.c' in edit):
@@ -179,6 +190,8 @@ def lane(kova, only, has_c):
             clean = tests(kova, root, cache, extra, '--no-cache')
             warm = tests(kova, root, cache, extra)
             faults += judge(what, clean, warm)
+            if still:
+                faults += judge(f'{what}, in the other worktree', first, tests(kova, still, cache, {}))
             for part in SELECTIONS if what.startswith('a test ') else ():
                 faults += judge(f'{what}, {part}', tests(kova, root, cache, extra, '--no-cache', *part), tests(kova, root, cache, extra, *part))
             if ({name for name, v in clean[1].items() if v == 'FAIL'} if clean[1] else None) != fails:
@@ -206,11 +219,13 @@ def main(argv=None):
     parser.add_argument('--only', default='')
     args = parser.parse_args(argv)
     faults, done = [], 0
-    for name, has_c, keeps in (('', True, False), ('with kept code: ', True, True), ('with kept code, without C: ', False, True)):
+    for name, has_c, keeps, beside in (('', True, False, False), ('with kept code: ', True, True, False),
+                                       ('with kept code, without C: ', False, True, False), ('with kept code, in two worktrees: ', True, True, True)):
         LINKED.clear()
+        SMALL.clear()
         if keeps:
             KEPT_CODE.update(KOVA_INTERNAL_REUSE_MIN='0', KOVA_INTERNAL_REUSE_REPORT='1')
-        found, edits = lane(args.kova.resolve(), args.only, has_c)
+        found, edits = lane(args.kova.resolve(), args.only, has_c, beside)
         faults += [name + fault for fault in [*found, *WRONG]]
         WRONG.clear()
         done += edits
@@ -218,6 +233,10 @@ def main(argv=None):
             # The first run has none.
             without = LINKED[1:].count(0)
             print(f'test-passes: {name}{len(LINKED)} runs, {sum(LINKED)} definitions')
+            if beside:
+                print(f'test-passes: {name}{len(SMALL)} small files')
+                if edits and not SMALL:
+                    faults.append(f'{name}no worktree left a small file')
             if without or edits and len(LINKED) < 2:
                 faults.append(f'{name}{without} of {len(LINKED)} runs linked none')
     for fault in faults:
