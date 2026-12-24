@@ -1,0 +1,167 @@
+//! What each definition of a program leads to, as one digest: two definitions with the same digest run
+//! the same code. It is worked out for all of them in one walk, from what each names and a digest of
+//! each alone, so none of the code is needed, and neither the order of the definitions nor of what one
+//! names counts. Definitions that lead to each other share one digest.
+//!
+//! A definition's own digest has to be of its names too, those it has and those it uses: with that, and
+//! as a name has one definition, the same set of digests is the same program.
+
+import std::crypto
+import std::math
+
+pub type Digest = [32]u8
+
+// The definitions of a program, by number.
+pub struct Links {
+    // Of each alone.
+    pub digests: List<Digest> = List<Digest>.new(),
+    // What the one at `i` names is from the end of the one before it to `ends[i]`.
+    pub ends: List<u32> = List<u32>.new(),
+    pub names: List<u32> = List<u32>.new(),
+    // Whether it does what one run may do otherwise than another, or names what isn't here.
+    pub refused: List<bool> = List<bool>.new(),
+}
+
+pub struct Reach {
+    group: List<u32> = List<u32>.new(),
+    // By group. Null if it leads to a definition that is refused.
+    digests: List<?Digest> = List<?Digest>.new(),
+}
+
+// The digest of all that the definition at `i` leads to, itself too. Null if a run of it may not be like
+// another.
+pub fn (r: Reach).digest(i: u32) ?Digest {
+    return r.digests[usize(r.group[usize(i)])]
+}
+
+fn (l: Links).named_by(i: u32) []u32 in l {
+    let from: usize
+    if i == 0 {
+        from = 0
+    } else {
+        from = usize(l.ends[usize(i) - 1])
+    }
+    return l.names[from..<usize(l.ends[usize(i)])]
+}
+
+// Where the walk is in what one definition names.
+struct Open {
+    at: u32,
+    next: u32 = 0,
+}
+
+const UNSEEN: u32 = u32.MAX
+
+// Tarjan's walk: a group ends when all that it leads to has ended.
+pub fn Reach.of(l: Links) Reach {
+    let count: usize = l.digests.len()
+    var r = Reach{ group: List<u32>.filled(count, UNSEEN), .. }
+    var order = List<u32>.filled(count, UNSEEN)
+    // By definition, the first in the order that it is known to lead to and that hasn't ended.
+    var low = List<u32>.filled(count, 0)
+    var seen: u32 = 0
+    var waiting = List<u32>.new()
+    var path = List<Open>.new()
+    for root in 0..<u32(count) {
+        if order[usize(root)] != UNSEEN {
+            continue
+        }
+        path->push(Open{ at: root, .. })
+        for path.len() != 0 {
+            let top: usize = path.len() - 1
+            let at: u32 = path[top].at
+            let i = usize(at)
+            if path[top].next == 0 {
+                order[i] = seen
+                low[i] = seen
+                seen += 1
+                waiting->push(at)
+            }
+            let named: []u32 = l.named_by(at)
+            let next = usize(path[top].next)
+            if next < named.len() {
+                path[top].next += 1
+                let to = usize(named[next])
+                if order[to] == UNSEEN {
+                    path->push(Open{ at: named[next], .. })
+                } else if r.group[to] == UNSEEN {
+                    low[i] = math::min(low[i], order[to])
+                }
+                continue
+            }
+            path->keep_first(top)
+            if top != 0 {
+                let by = usize(path[top - 1].at)
+                low[by] = math::min(low[by], low[i])
+            }
+            if low[i] == order[i] {
+                r->end_group(l, at, mut waiting)
+            }
+        }
+    }
+    return r
+}
+
+// `first` and all that waits after it are a group.
+fn (r: mut Reach)->end_group(l: Links, first: u32, waiting: mut List<u32>) {
+    let number = u32(r.digests.len())
+    var members = List<u32>.new()
+    for let one = waiting->pop() {
+        r.group[usize(one)] = number
+        members->push(one)
+        if one == first {
+            break
+        }
+    }
+    var alone = List<Digest>.new()
+    var others = List<Digest>.new()
+    for one in members {
+        if l.refused[usize(one)] {
+            r.digests->push(null)
+            return
+        }
+        alone->push(l.digests[usize(one)])
+        for to in l.named_by(one) {
+            let group: u32 = r.group[usize(to)]
+            if group == number {
+                continue
+            }
+            let led: ?Digest = r.digests[usize(group)]
+            if led == null {
+                r.digests->push(null)
+                return
+            }
+            others->push(led)
+        }
+    }
+    var sum = crypto::Sha256.new()
+    add_set(mut alone, mut sum)
+    add_set(mut others, mut sum)
+    r.digests->push(sum.digest())
+}
+
+// Adds the digests, each once and in their order, after how many there are.
+fn add_set(all: mut List<Digest>, sum: mut crypto::Sha256) {
+    all->sort_by(is_less)
+    var once: u64 = 0
+    for i, one in all {
+        if i == 0 || one != all[i - 1] {
+            once += 1
+        }
+    }
+    sum->update(u64.to_little_endian(once))
+    for i, one in all {
+        if i == 0 || one != all[i - 1] {
+            sum->update(one)
+        }
+    }
+}
+
+fn is_less(a: Digest, b: Digest) bool {
+    for i, byte in a {
+        if byte != b[i] {
+            return byte < b[i]
+        }
+    }
+    return false
+}

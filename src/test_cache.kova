@@ -12,6 +12,7 @@ import kova_compiler::checked
 import kova_compiler::host
 import kova_compiler::hosted
 import kova_compiler::image
+import kova_compiler::reach
 import kova_compiler::store
 import kova_compiler::target
 
@@ -207,11 +208,15 @@ struct TestCache {
     blobs: store::Blobs,
     passes: Passes,
     base: store::KeyBuilder,
-    uncacheable: List<bool>,
-    digests: List<?store::Key>,
-    ordered: List<u8> = List<u8>.new(),
+    // What each fragment leads to.
+    reach: reach::Reach,
     runtime_path: String,
     runtime_file: host::PinnedFile,
+}
+
+// Whether the variable only says what is kept of a program's check and code. A test runs the same.
+fn keeps_code_by(name: String) bool {
+    return name == "KOVA_INTERNAL_INDEX_DIR" || name.starts_with("KOVA_INTERNAL_REUSE")
 }
 
 fn cache_environment(entries: []String) bool {
@@ -230,7 +235,11 @@ fn cache_environment(entries: []String) bool {
             || (name.len() >= 9 && ascii::equal_ignore_case(name[..<9], "MIMALLOC_"))
             || name.starts_with("MALLOC_")
             || name == "GLIBC_TUNABLES"
-            || (name.starts_with("KOVA_INTERNAL_") && !host::is_report_control(name))
+            || (
+                name.starts_with("KOVA_INTERNAL_")
+                && !host::is_report_control(name)
+                && !keeps_code_by(name)
+            )
         ) {
             return false
         }
@@ -334,19 +343,15 @@ fn TestCache.pin(
     published: bool,
     io: std::Io,
 ) ?TestCache {
-    var uncacheable = List<bool>.new()
-    for i, std_c in graph.std_c {
-        var skip: bool = std_c || raw[i]
-        for symbol in graph.runtime_of(i) {
-            skip = skip || host_dependent(String.over(code.bytes(symbol)))
-        }
-        uncacheable->push(skip)
+    let links: ?reach::Links = links_of(code, graph, raw)
+    if links == null {
+        return null
     }
     let file: host::PinnedFile!host::SystemError = host::PinnedFile.open(runtime)
     if file.error != null || !file.initial.regular() {
         return null
     }
-    var base = store::KeyBuilder.new(build, "test pass", "5")
+    var base = store::KeyBuilder.new(build, "test pass", "6")
     for limit in limits {
         base->add(u64.to_little_endian(limit))
     }
@@ -388,11 +393,9 @@ fn TestCache.pin(
         blobs: own blobs,
         passes: own passes,
         base: base,
-        uncacheable: own uncacheable,
-        digests: List<?store::Key>.filled(graph.std_c.len(), null),
+        reach: reach::Reach.of(links),
         runtime_path: runtime.clone(),
         runtime_file: own file,
-        ..
     }
 }
 
@@ -420,31 +423,44 @@ fn (cache: own TestCache).close(io: std::Io) {
     ) {}
 }
 
-fn (cache: mut TestCache)->digest_of(code: image::Packet<image::Image>, index: u32) ?store::Key {
-    let i = usize(index)
-    if cache.digests[i] == null {
-        let bytes: List<u8>!image::WireError = image::encode_fragment(code, index)
+// What a pass rests on, by fragment. A test that leads to `std`'s C, to a runtime function that shows
+// something of the host, or to a raw pointer keeps none.
+fn links_of(
+    code: image::Packet<image::Image>,
+    graph: hosted::TestGraph,
+    raw: []bool,
+) ?reach::Links {
+    var links = reach::Links{ .. }
+    for i, std_c in graph.std_c {
+        let bytes: List<u8>!image::WireError = image::encode_fragment(code, u32(i))
         if bytes.error != null {
             return null
         }
-        cache.digests[i] = crypto::sha256(bytes)
+        links.digests->push(crypto::sha256(bytes))
+        var refused: bool = std_c || raw[i]
+        for symbol in graph.runtime_of(i) {
+            refused = refused || host_dependent(String.over(code.bytes(symbol)))
+        }
+        links.refused->push(refused)
+        for callee in graph.callees_of(i) {
+            links.names->push(callee)
+        }
+        links.ends->push(u32(links.names.len()))
     }
-    return cache.digests[i]
+    return links
 }
 
-// The shipper puts the entry first. Only its symbol survives renumbering.
-fn (cache: mut TestCache)->key(
+// The key of a pass of the test whose entry is fragment `root`, which nothing else leads to.
+fn (cache: TestCache).key(
     code: image::Packet<image::Image>,
-    selection: []u32,
-    symbol: u32,
+    root: u32,
     panics: ?String,
     launch: mut image::Test,
     io: std::Io,
 ) ?store::Key {
-    for index in selection {
-        if cache.uncacheable[usize(index)] {
-            return null
-        }
+    let led_to: ?reach::Digest = cache.reach.digest(root)
+    if led_to == null {
+        return null
     }
     var b: store::KeyBuilder = cache.base
     match launch.capability {
@@ -468,20 +484,7 @@ fn (cache: mut TestCache)->key(
     } else {
         b->add("normal return")
     }
-    let count: ?u32 = u32.checked(selection.len())
-    if count == null {
-        return null
-    }
-    b->add(pass_image_head(symbol, count))
-    cache.ordered->clear()
-    for index in selection {
-        let digest: ?store::Key = cache->digest_of(code, index)
-        if digest == null {
-            return null
-        }
-        cache.ordered->append(digest)
-    }
-    b->add(cache.ordered)
+    b->add(led_to)
     return b.finish()
 }
 
@@ -491,15 +494,4 @@ fn (cache: mut TestCache)->has(key: store::Key) bool {
 
 fn (cache: mut TestCache)->remember(key: store::Key) {
     cache.passes->add(key)
-}
-
-fn pass_image_head(symbol: u32, count: u32) [12]u8 {
-    var head = [12]u8.filled(0)
-    for i, byte in u32.to_little_endian(symbol) {
-        head[4 + i] = byte
-    }
-    for i, byte in u32.to_little_endian(count) {
-        head[8 + i] = byte
-    }
-    return head
 }
