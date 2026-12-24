@@ -1530,6 +1530,17 @@ def read_shapes():
             text = ['var t: u64 = 0', f'var {kind}5: {T}!Kept<{T}> = Kept<{T}>.All{{ all: List<{T}>.from([{one}]), text: mk_s(n) }}', 'if n < 99 {', f'match {kind}5.error {{', f'Kept<{T}>.All => {{',
                     f'{kind}5 = look({kind}5.error.all[0])', '}', '}', '}', f'if {kind}5.error == null {{', read(f'{kind}5'), '}', 'return t']
             yield f'{T}, a result from the error it held', 'either', plain([], False, parsed('\n'.join(text)))
+    # Code that `--release` compiles apart from its function, with an array of a length that nothing else in the program has: what the
+    # compiler knows of the array it must know from there. A literal, as `filled` is a function that has the array too.
+    length = itertools.count(4)
+    for index in '0', 'usize(n % 4)':
+        for before, change, after in (('fn(m5: u64) u64 {', 'a5[I] += m5', 'return'), ('for s5 in made(2) {', 'a5[I] += rd_s(s5)', 't +='),
+                                      ('for s5 in made(2) {', 'taskgroup (cpu) {\na5[I] = spawn rd_s(s5)\n}', 't +=')):
+            size = next(length)
+            call = ['t += run_with(', 'n,'] if after == 'return' else []
+            lines = [f'var t: u64 = slot(mut g1{at("n")[0]})', *call, before, f'var a5: [{size}]u64 = [{", ".join("1" * size)}]', change.replace('I', index), f'{after} a5[{index}] + a5[{size - 1}]', '}',
+                     *([')'] if call else []), 'return t']
+            yield f'an array in `{before}`, item {index}', 'either', plain([('g1', 'mut')], 'spawn' in change, parsed('\n'.join(lines)))
 
 
 def judge_run(args, name, shapes):
