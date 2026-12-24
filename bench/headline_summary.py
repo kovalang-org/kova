@@ -261,7 +261,7 @@ def readme_summary(data):
         head(lanes, ''),
         '| CPU time | ' + ' | '.join(cpu) + ' |',
         '| Peak memory | ' + ' | '.join(mem) + ' |',
-    ])
+    ]).replace('×', 'x')  # as the README and the website write it
 
 
 def mib(kib):

@@ -644,20 +644,17 @@ class StoreTest(unittest.TestCase):
         self.assertTrue(table + '\n' in readme, 'rerender the README\'s build table: swarm_report.py --readme\n' + table)
 
     def test_readme_table(self):
-        """The widest K, every row the development loop's: disk at its end, the compressed row only where the
-        receipt read it, in MiB; peak memory in GiB, the processes' or, by choice, the group's."""
+        """The widest K, every row the development loop's: disk at its end, uncompressed, in MiB; peak memory in GiB, the processes' or, by choice, the group's."""
         self.assertEqual(swarm_report.readme(fixture(here=True), 'group'),
                          '| | Kova | Rust | Go |\n| --- | --- | --- | --- |\n'
-                         '| Wall time | **64.0 s**<br>(1×) | 192 s<br>(3.00×) | 128 s<br>(2.00×) |\n'
-                         '| CPU time | **512 s**<br>(1×) | 1,540 s<br>(3.00×) | 1,020 s<br>(2.00×) |\n'
-                         '| Peak memory (page cache included) | **0.0977 GiB**<br>(1×) | 0.293 GiB<br>(3.00×) | 0.195 GiB<br>'
-                         '(2.00×) |\n'
-                         '| Disk (uncompressed) | **34.0 MiB**<br>(1×) | 40.0 MiB<br>(1.18×) | 52.0 MiB<br>(1.53×) |\n'
-                         '| Disk (btrfs, zstd) | **10.0 MiB**<br>(1×) | 24.0 MiB<br>(2.40×) | 20.0 MiB<br>(2.00×) |')
+                         '| Wall time | **64.0 s**<br>(1x) | 192 s<br>(3.00x) | 128 s<br>(2.00x) |\n'
+                         '| CPU time | **512 s**<br>(1x) | 1,540 s<br>(3.00x) | 1,020 s<br>(2.00x) |\n'
+                         '| Peak memory (page cache included) | **0.0977 GiB**<br>(1x) | 0.293 GiB<br>(3.00x) | 0.195 GiB<br>'
+                         '(2.00x) |\n'
+                         '| Disk (uncompressed) | **34.0 MiB**<br>(1x) | 40.0 MiB<br>(1.18x) | 52.0 MiB<br>(1.53x) |')
         table = swarm_report.readme(fixture(), 'process')
-        self.assertIn('| Peak memory | **0.0488 GiB**<br>(1×) | 0.146 GiB<br>(3.00×) | 0.0977 GiB<br>'
-                      '(2.00×) |', table)
-        self.assertNotIn('btrfs', table)
+        self.assertIn('| Peak memory | **0.0488 GiB**<br>(1x) | 0.146 GiB<br>(3.00x) | 0.0977 GiB<br>'
+                      '(2.00x) |', table)
 
     def test_joined_runs(self):
         """Two runs of other lanes with one compiler and checkout on one host read as one receipt, a lane whose
@@ -675,12 +672,9 @@ class StoreTest(unittest.TestCase):
         data = swarm_report.joined(first, second)
         self.assertEqual(data['lanes'], ['kova', 'cpp', 'rust', 'zig', 'go'])
         self.assertEqual(swarm_report.joined(first), first)
-        self.assertTrue(swarm_report.readme(data).endswith(
-            '\n\nReading worktrees one at a time counts data they share more than once. Zig\'s couldn\'t be checked, '
-            'so its total there may be too high.'))
         # Zig's disk after its development loop: 16 worktrees of 1 + 2 MiB, its cache 10 + 40 MiB from 10.
         self.assertIn('| | Kova | C++ | Rust | Zig | Go |', swarm_report.readme(data))
-        self.assertIn('| 88.0 MiB<br>(2.59×) |', swarm_report.readme(data))
+        self.assertIn('| 88.0 MiB<br>(2.59x) |', swarm_report.readme(data))
         text = page(data)
         self.assertIn('**Run time:** 31 and 47 minutes, in 2 runs.', text)
         self.assertIn('These 2 runs, 1 round: the 50k program: Kova, C++, Rust, Zig and Go with 1, 4 and 16 tasks at '
@@ -714,7 +708,7 @@ class StoreTest(unittest.TestCase):
             c['dev']['wall_ns'] //= 2
         data = swarm_report.with_later(first, later)
         table = swarm_report.readme(data)
-        self.assertIn('| Wall time | **32.0 s**<br>(1×) | 192 s<br>(6.00×) | 128 s<br>(4.00×) |', table)
+        self.assertIn('| Wall time | **32.0 s**<br>(1x) | 192 s<br>(6.00x) | 128 s<br>(4.00x) |', table)
         text = page(data)
         self.assertIn(f'**Date:** 2026-12-24 (Kova), {first["date"][:10]} (Rust, Rust shared build dir, Go and Go `-trimpath`)', text)
         self.assertIn(f'`{"f" * 12}` (Kova), `{first["tools"]["repo_head"][:12]}` (Rust, '
@@ -768,10 +762,6 @@ class StoreTest(unittest.TestCase):
         data = fixture(here=True)
         rust = next(c for c in data['cells'] if (c['lane'], c['k']) == ('rust', 16))
         rust['disk']['on_disk']['disk'] -= 1  # any difference shows a shared extent
-        table = swarm_report.readme(data)
-        self.assertIn('| Disk (btrfs, zstd) | **10.0 MiB**<br>(1×) | not read | 20.0 MiB<br>(2.00×) |\n\n'
-                      'Reading worktrees one at a time counts data they share more than once. Rust\'s do share data, so its '
-                      'total in the last row is not read.', table)
         text = page(data)
         dev, end = text.split('### After the development loops')[1].split('### When the tasks end')
         self.assertRegex(dev, r'\| Rust \|.* not read \|')
@@ -780,8 +770,8 @@ class StoreTest(unittest.TestCase):
         self.assertIn('Rust has no total after the development loops (not read)', text)
         # Read together there too, the total is known.
         rust['disk']['dev_on_disk'] = dict(disk=12 * MIB, uncompressed=MIB, referenced=MIB)
-        self.assertNotIn('ot read', swarm_report.readme(data))
-        self.assertIn('| 12.0 MiB<br>(1.20×) |', swarm_report.readme(data))
+        self.assertNotIn('ot read', page(data))
+        self.assertIn('| 12.0', page(data).split('### After the development loops')[1])
 
     def test_published_blood_has_no_compressed_total_after_the_edits(self):
         data = swarm_report.published()

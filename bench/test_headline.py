@@ -179,8 +179,8 @@ class HeadlineTest(unittest.TestCase):
         self.assertEqual(headline.readme_summary(data),
                          '| | Kova | C | C++ | Rust | Zig | Go |\n'
                          '| --- | --- | --- | --- | --- | --- | --- |\n'
-                         '| CPU time | 1× | **0.95×** | **0.95×** | 1.00× | 1.14× | 1.27× |\n'
-                         '| Peak memory | 1× | **0.93×** | 1.19× | 0.98× | 1.19× | 1.66× |')
+                         '| CPU time | 1x | **0.95x** | **0.95x** | 1.00x | 1.14x | 1.27x |\n'
+                         '| Peak memory | 1x | **0.93x** | 1.19x | 0.98x | 1.19x | 1.66x |')
         self.assertIn("- C++: 0.95× Kova's CPU time, the geometric mean of 2 workloads", text)
         self.assertIn("- Zig: 1.14× Kova's CPU time, the geometric mean of 2 workloads (rounds 1.12–1.15×); Kova is "
                       "faster on 2 of 2, slower on 0 and too close to call on 0.", text)

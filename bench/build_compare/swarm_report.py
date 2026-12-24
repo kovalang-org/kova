@@ -414,35 +414,23 @@ def mib(n):
 
 def readme(data, memory=README_MEMORY):
     """The project README's build table: the widest K at once on the quoted size, every row the development loop's,
-    disk at its end. Each value is the median of the rounds with its ratio to Kova's in brackets, the lowest bold. A line
-    under the table says why a lane's compressed disk is `not read`, and whose is a sum that couldn't be checked."""
+    disk at its end, before the filesystem's compression (the page has both). Each value is the median of the rounds with
+    its ratio to Kova's in brackets, the lowest bold."""
     size, k = quoted(data['sizes']), max(data['widths'])
     cells = group(data['cells'])
     lanes = [lane for lane in README_LANES if (lane, size, k) in cells]
     s = {lane: stats(cells[(lane, size, k)]) for lane in lanes}
     peak, label = MEMORY[memory]
-    machine = data['machine']
     rows = [('Wall time', 'wall', seconds), ('CPU time', 'cpu', seconds), (label, peak, gib),
             ('Disk (uncompressed)', 'dev_total', mib)]
-    # What this host's compressing disk holds for the same files, where every lane read it: `zstd:1` is named zstd.
-    gaps = [lane for lane in lanes if unread(s[lane], 'dev_')]
-    if machine.get('compression', 'none') != 'none' and all(s[lane]['dev_worktree_here'] for lane in lanes):
-        rows.append((f'Disk ({machine["filesystem"]}, {machine["compression"].split(":")[0]})', 'dev_total_here', mib))
     lines = ['| | ' + ' | '.join(NAMES[lane] for lane in lanes) + ' |',
              '| --- |' + ' --- |' * len(lanes)]
     for name, key, fmt in rows:
-        without = gaps if key == 'dev_total_here' else []
-        if missing := [NAMES[lane] for lane in lanes if not s[lane][key] and lane not in without]:
+        if missing := [NAMES[lane] for lane in lanes if not s[lane][key]]:
             raise SystemExit(f'{", ".join(missing)}: no {name.lower()} at {size}, K={k}')
-        shown = row_cells({lane: median(s[lane][key]) for lane in lanes if lane not in without}, fmt, lanes, 'kova')
-        lines.append(f'| {name} | ' + ' | '.join('not read' if lane in without else value
-                                                 for lane, value in zip(lanes, shown)) + ' |')
-    if len(rows) > 4 and (notes := [
-            *(f'{NAMES[lane]}\'s do share data, so its total in the last row is not read' for lane in gaps),
-            *(f'{NAMES[lane]}\'s couldn\'t be checked, so its total there may be too high'
-              for lane in lanes if s[lane]['dev_unchecked'])]):
-        lines += ['', f'Reading worktrees one at a time counts data they share more than once. {"; ".join(notes)}.']
-    return '\n'.join(lines)
+        shown = row_cells({lane: median(s[lane][key]) for lane in lanes}, fmt, lanes, 'kova')
+        lines.append(f'| {name} | ' + ' | '.join(shown) + ' |')
+    return '\n'.join(lines).replace('×', 'x')  # as the README and the website write it
 
 
 def edits(data, sizes, k=1):
