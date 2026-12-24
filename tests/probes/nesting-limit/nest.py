@@ -41,6 +41,15 @@ elif form == 'elses':
 elif form == 'externs':
     # Rust's `extern` declarations, a line each: not nesting, and no limit.
     body = 'extern fn f()\n' * n + 'pub fn run(x: i32) i32 {\n    return x + 1\n}\n'
+elif form == 'constants':
+    # A constant that takes a default, whose constant is that of the next module, and so on: not nesting either.
+    for i in range(n):
+        module = out / f'm{i}'
+        module.mkdir(parents=True, exist_ok=True)
+        uses, value = (f'import deep::m{i + 1}\n\n', f'm{i + 1}::LINK') if i + 1 < n else ('', '1')
+        (module / f'm{i}.kova').write_text(f'{uses}pub const LINK: i32 = {value}\n\npub struct Step {{\n    pub n: i32 = LINK,\n}}\n\npub const STEP: Step = Step{{ .. }}\n')
+    head = 'import deep::m0\n\n'
+    body = 'pub fn run(x: i32) i32 {\n    return x + m0::STEP.n\n}\n'
 else:
     sys.exit(f'unknown form {form}')
 out.mkdir(parents=True, exist_ok=True)

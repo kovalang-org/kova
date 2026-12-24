@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # needs: python3
 # Code nested to the parser's limit (1024 levels, counting the expressions, blocks and types
-# around the deepest point) builds and runs in both tiers. A long run of calls, which isn't
-# nesting, builds too. nesting-limit-past checks code nested past it.
+# around the deepest point) builds and runs in both tiers. A long run of calls and a long line
+# of constants, which aren't nesting, build too. nesting-limit-past checks code nested past it.
 set -euo pipefail
 kova=$1
 work=$3/nesting-limit
@@ -16,7 +16,7 @@ write() {
 }
 
 # The deepest point of each at the limit: the function's block, then the levels below.
-at_limit=(calls:1022 sums:1022 ifs:511 loops:1022 types:1021 chain:10000)
+at_limit=(calls:1022 sums:1022 ifs:511 loops:1022 types:1021 chain:10000 constants:400)
 for spec in "${at_limit[@]}"; do
     form=${spec%:*} n=${spec#*:}
     dir=$work/$form-$n

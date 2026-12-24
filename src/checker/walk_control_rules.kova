@@ -58,19 +58,10 @@ fn (p: mut WalkPatterns)->admit(
         }
     }
     let key: ?Exact = pattern_literal(t, k)
-    return key != null && p->integer_key(key.bits())
-}
-
-fn (p: mut WalkPatterns)->repeat_literal(t: checked::Type, k: ast::ExprKind) bool {
-    if !t.is_int() {
-        return false
-    }
-    let key: ?Exact = pattern_literal(t, k)
     if key == null {
         return false
     }
-    p.overlap = true
-    p->alternative(key.bits())
+    p->integer_key(key.bits())
     return true
 }
 
@@ -252,22 +243,17 @@ fn (p: mut WalkPatterns)->string_key(out: checked::Bodies, key: checked::Text) {
     p.text->push(key)
 }
 
-fn (p: mut WalkPatterns)->integer_key(key: checked::Int128) bool {
+fn (p: mut WalkPatterns)->integer_key(key: checked::Int128) {
     if !p.extra_values.is_zero() {
         let n: Exact = Exact.of_bits(key)
-        if !p.disjoint(n, n) {
-            return false
-        }
-        p->alternative(key)
-        return true
+        p.overlap = p.overlap || !p.disjoint(n, n)
+    } else if p.integers.contains(key.low) {
+        // Within one integer type the low word uniquely identifies the value.
+        p.overlap = true
+    } else {
+        p.integers->add(key.low)
     }
-    // Within one integer type the low word uniquely identifies the value.
-    if p.integers.contains(key.low) {
-        return false
-    }
-    p.integers->add(key.low)
     p->alternative(key)
-    return true
 }
 
 // Ownership errors precede every arm diagnostic. Only publish when
@@ -305,6 +291,11 @@ fn (s: mut Walk)->pattern_bound(
     match k {
         ast::ExprKind.Name => {
             if s.slot(src.spelling(k.text)) != 0 {
+                return null
+            }
+        }
+        ast::ExprKind.PathCall => {
+            if !k.value {
                 return null
             }
         }
@@ -371,11 +362,22 @@ fn (s: mut Walk)->constant_key(
 ) ?bool {
     let t: checked::Type = subject_type.base()
     let name: String = source_of(src, a, e)
-    let constant: ?u32!tables::RowError = b.types.constant_slot(tables::key_of(src.prefix(), name))
-    if constant.error != null {
-        return null
+    let kind: ast::ExprKind = a.expr(e).kind
+    var missing = false
+    match kind {
+        ast::ExprKind.Name => {
+            let constant: ?u32!tables::RowError = b.types.constant_slot(
+                tables::key_of(src.prefix(), name),
+            )
+            if constant.error != null {
+                return null
+            }
+            missing = constant == null
+        }
+        // Of another module, or of C: the read below says what is wrong with it.
+        _ => {}
     }
-    if constant == null {
+    if missing {
         if !s.fresh_result(b, src, name) {
             return null
         }
@@ -421,7 +423,7 @@ fn (s: mut Walk)->constant_key(
         pattern_name(mut s.reports, src, a.expr(e).start, name, own fix)
         return false
     }
-    let actual: checked::Type = s->read_constant(mut b, src, constant)
+    let actual: checked::Type = s->names_expr(mut b, src, a, e, kind, t)
     let id: ?checked::ExprId = s.value
     if s.reason != 0 || id == null {
         return null
@@ -445,10 +447,8 @@ fn (s: mut Walk)->constant_key(
     let k: checked::ExprKind = s.out.expr(id).kind
     match k {
         checked::ExprKind.Int => {
-            if p->integer_key(k.value) {
-                return true
-            }
-            return null
+            p->integer_key(k.value)
+            return true
         }
         checked::ExprKind.String => {
             p->string_key(s.out, k.text)

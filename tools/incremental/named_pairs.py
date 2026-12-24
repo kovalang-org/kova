@@ -528,6 +528,7 @@ LINKS = {
     'itself': ('', 'BASE_ONE'), 'another constant': ('pub const NEXT_ONE: TYPE = BASE_ONE\n', 'NEXT_ONE'), 'two constants': ('pub const NEXT_ONE: TYPE = BASE_ONE\n\npub const LAST_ONE: TYPE = NEXT_ONE\n', 'LAST_ONE'),
     'a sum': ('pub const NEXT_ONE: TYPE = BASE_ONE + 1\n', 'NEXT_ONE'), 'a field of a constant': ('pub struct Conf {\n    pub size: TYPE,\n}\n\npub const CONF_ONE: Conf = Conf{ size: BASE_ONE }\n', 'CONF_ONE.size'),
     'a default in a literal': ('pub struct Conf {\n    pub size: TYPE = BASE_ONE,\n}\n', 'Conf{ .. }.size'), 'an item of a constant': ('pub const MANY_ONE: [2]TYPE = [BASE_ONE, 1]\n', 'MANY_ONE[0]'),
+    'a default in a constant': ('pub struct Conf {\n    pub size: TYPE = BASE_ONE,\n}\n\npub const CONF_ONE: Conf = Conf{ .. }\n', 'CONF_ONE.size'),
     'the length of a field': ('pub struct Conf {\n    pub buf: [BASE_ONE]u8,\n}\n', 'c.buf.len()'), 'the length of a result': ('pub fn buffer() [BASE_ONE]u8 {\n    return [BASE_ONE]u8.filled(0)\n}\n', 'buffer().len()'), 'a number of an alias': ('pub type Num = TYPE\n\npub const NEXT_ONE: Num = BASE_ONE\n', 'NEXT_ONE'),
     'a name of the body': ('', None),
 }

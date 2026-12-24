@@ -297,6 +297,14 @@ def written():
     yield trap('constant', 'fn go() u32 {\n    let a: [_]u32 = [1, 2, 3]\n    return a[OUTER_ONE]\n}\n',
                'const INNER_ONE: usize = 1\n\nconst OUTER_ONE: usize = INNER_ONE + 1\n',
                ('the constant it is made from', [('= 1\n', '= 7\n')], 'index-range', 'same places'))
+    taken = 'import app::low\n\npub const TOP_ONE: low::Pack = low::Pack{ .. }\n\npub fn go() usize {\n    return TOP_ONE.n\n}\n'
+    yield Trap('constant of defaults of another module', {'kova.toml': MANIFEST, USE: taken, LOW: 'const INNER_ONE: usize = 1\n\npub struct Pack {\n    pub n: usize = INNER_ONE,\n}\n'},
+               [Try('the private constant of the default', [(LOW, '= 1\n', '= 7\n')], (), True)])
+    yield trap('match on constants of another module', 'import app::low\n\nfn go(k: u8) u32 {\n    match k {\n        low::AA_ONE => return 1\n        low::BB_ONE => return 2\n        _ => return 3\n    }\n}\n',
+               'const AA_ONE: u8 = 1\n\nconst BB_ONE: u8 = 2\n',
+               ('they become equal', [('= 2', '= 1')], 'overlapping-arms', 'same places'),
+               ('one is of another type', [('BB_ONE: u8 ', 'BB_ONE: u16 ')], 'type-mismatch'),
+               ('one is private', [('pub const BB', 'const BB')], 'private'), low=True)
     small = 'type Small = u32\n\nstruct Pack {\n    n: Small,\n}\n\nfn size() Small {\n    return 1\n}\n'
     for what, body, value in (('a field', '(p: Pack).go()', 'p.n'), ('a result', 'go()', 'size()')):
         yield trap(f'alias in the type of {what}', f'fn {body} u32 {{\n    let x: u32 = {value}\n    return x\n}}\n', small,
@@ -743,7 +751,7 @@ def names_in_c():
         Try('a field is wider', [('c.h', '{ int in;', '{ long long in;')], ('type-mismatch',)),
         Try('a field of ours has another type of C', [(DECL, 'other: c::match', 'other: c_int'), (DECL, 'import c\n', 'import c\nimport std::c_int\n')], ()),
         Try('a type goes', [('c.h', ' match;\nenum', ' matches;\nenum')], ('unknown-type',)),
-        Try('a constant goes', [('c.h', 'hold = 2, ', '')], ('cannot-check',)),
+        Try('a constant goes', [('c.h', 'hold = 2, ', '')], ('unknown-name',)),
         Try('two constants are one', [('c.h', 'defer = 3', 'defer = 2')], ('overlapping-arms',))])
 
 

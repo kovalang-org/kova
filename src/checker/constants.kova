@@ -178,57 +178,53 @@ fn (c: mut Rules)->needs_value(k: usize) bool!tables::BodyError {
 
 fn (c: mut Rules)->visit_constant(k: usize) ConstantVisit!tables::BodyError {
     let reader: cells::Reader = c.constant_reader(cells::OwnerPart.Constant, k)
-    let reads: List<usize> = try c.constant_value_reads(k)
+    let scope: ?ConstantScope = c->enter_constant(k)
+    let reads: List<usize>!tables::BodyError = c.constant_value_reads(k)
+    c->leave_constant(own scope)
     (own reader).end()
+    if reads.error != null {
+        return reads.error
+    }
     c.input.types->begin_constant(k)
     return ConstantVisit{ row: k, reads: own reads, .. }
 }
 
-// The unchecked constants of its own module that the value of `k` names.
+// The unchecked constants that the value of `k` names, whose file `c` has entered.
 fn (c: Rules).constant_value_reads(k: usize) List<usize>!tables::BodyError {
     var out = List<usize>.new()
-    let origin: tables::SourceRef = c.input.types.constant_row(k).access.src
-    if origin == c.input.source_ref {
-        try c.value_reads(c.src, c.file, k, mut out)
-        return out
+    var scan = ConstantReads{ .. }
+    ast::walk(c.input.types.worked_constants()[k].written, c.file.arena, mut scan)
+    for ref in scan.named {
+        let e: ast::Expr = c.file.arena.expr(ref)
+        c.awaited_constant(try c.find_const(c.src.text[usize(e.start)..<usize(e.end)]), mut out)
     }
-    let home: ?u32 = origin.declaration_unit()
-    if home != null {
-        let file: usize = usize(home)
-        try c.value_reads(c.declaration_source(file), c.declaration_file(file), k, mut out)
+    for ref in scan.qualified {
+        let e: ast::ExprKind = c.file.arena.expr(ref).kind
+        match e {
+            ast::ExprKind.PathCall => {
+                let m: ?u32 = c.input.scope.lookup(c.input.types, e.module.text(c.src))
+                if m == null {
+                    continue
+                }
+                c.awaited_constant(try c.module_const_slot(m, e.name.text(c.src)), mut out)
+            }
+            _ => panic("expected qualified constant")
+        }
     }
     return out
 }
 
-fn (c: Rules).value_reads(
-    src: diag::Source,
-    file: ast::File,
-    k: usize,
-    out: mut List<usize>,
-) !tables::BodyError {
-    var scan = ConstantReads{ .. }
-    ast::walk(c.input.types.worked_constants()[k].written, file.arena, mut scan)
-    for ref in scan.named {
-        let e: ast::Expr = file.arena.expr(ref)
-        let slot: ?u32!tables::RowError = c.input.types.constant_slot(
-            tables::key_of(src.prefix(), src.text[usize(e.start)..<usize(e.end)]),
-        )
-        if slot.error != null {
-            return tables::BodyError.PrefixDamage
-        }
-        if slot == null || slot < c.input.types.first_constant() {
-            continue
-        }
-        let read: usize = usize(slot - c.input.types.first_constant())
-        if (
-            c.input.types.constant_unread(read)
-            && (
-                tables::is_test_file(src.name)
-                || !c.input.types.constant_row(read).access.in_test_file
-            )
-        ) {
-            out->push(read)
-        }
+// Adds `slot` if its value is still to be worked out and this file may read it.
+fn (c: Rules).awaited_constant(slot: ?u32, out: mut List<usize>) {
+    if slot == null || slot < c.input.types.first_constant() {
+        return
+    }
+    let read: usize = usize(slot - c.input.types.first_constant())
+    if (
+        c.input.types.constant_unread(read)
+        && (c.input.scope.is_test_file || !c.input.types.constant_row(read).access.in_test_file)
+    ) {
+        out->push(read)
     }
 }
 
