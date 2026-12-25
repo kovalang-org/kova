@@ -70,7 +70,7 @@ vec3_make_fn get_vec3_make(void) { return vec3_make; }
 trio_make_fn get_trio_make(void) { return trio_make; }
 big_scale_fn get_big_scale(void) { return big_scale; }
 
-// The program's export structs and exports.
+// The program's `export c struct`s and `export c fn`s.
 struct sample { double volts; uint32_t count; };
 struct wide { int64_t a, b, c; double d; };
 struct sample sample_twice(struct sample s);

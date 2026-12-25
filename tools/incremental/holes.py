@@ -337,7 +337,7 @@ fn main() u8 {
 '''
 IO_EXPORT = '''import std
 
-export fn probe(n: u32, io: std::Io) u32 {
+export c fn probe(n: u32, io: std::Io) u32 {
     return n
 }
 '''
@@ -852,7 +852,7 @@ def holes():
         "ctx-comment-top": (ctx(), ctx(top="// a comment line\n"), ["test", "build", "run"]),
         "ctx-line-above": (ctx(), ctx(mid="\n// a line between bodies\n"), ["test", "build"]),
         "ctx-file-renamed": (ctx(), ctx(b_name="c.kova"), ["test", "build"]),
-        "ctx-system-link": (ctx(), {**ctx(), "pkg/src/probe.kova": "export fn probe() u32 {\n    return 0\n}\n"}, ["build"]),
+        "ctx-system-link": (ctx(), {**ctx(), "pkg/src/probe.kova": "export c fn probe() u32 {\n    return 0\n}\n"}, ["build"]),
         "ctx-header": (header(1), header(2), ["build"]),
         "ctx-use": (one(WARN.format("1")), one(WARN.format("value()")), ["build"]),
         "ctx-file-order": (ctx(), ctx(b_name="aa.kova"), ["test", "build"]),

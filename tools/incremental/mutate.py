@@ -10,7 +10,7 @@ import re
 
 KINDS = ["rename", "rename-all", "retype", "delete", "add-same-name", "import", "mark", "const", "implements", "hook", "constraint", "add-field", "field-order", "variant-order", "field-default", "line", "interface", "local-name"]
 
-DECL = re.compile(r"^(?:pub |export )*(fn|struct|enum|interface|const|test|type|iterator|builtin)\b")
+DECL = re.compile(r"^(?:pub |export |c )*(fn|struct|enum|interface|const|test|type|iterator|builtin)\b")
 INT_TYPES = ["u8", "u16", "u32", "u64", "i32", "i64", "usize"]
 HOOKS = ("format", "hash", "clone", "cleanup")
 IFACES = ["std::Equality", "std::Format", "std::Hash", "std::Order", "std::Clone"]
@@ -28,14 +28,14 @@ class Decl:
         self.name = None
         self.receiver = None
         if self.kind in ("fn", "iterator"):
-            m2 = re.match(r"^(?:pub |export )*(?:fn|iterator) (?:([\w<>, :]+)\.(\w+)\(|\(\w+: (?:mut |own )?([\w<>, :]+)\)(?:(?:\.|->)(\w+)| (\S+) \()|(\w+))", h)
+            m2 = re.match(r"^(?:pub |export |c )*(?:fn|iterator) (?:([\w<>, :]+)\.(\w+)\(|\(\w+: (?:mut |own )?([\w<>, :]+)\)(?:(?:\.|->)(\w+)| (\S+) \()|(\w+))", h)
             if m2:
                 self.receiver = m2.group(1) or m2.group(3)
                 self.name = m2.group(2) or m2.group(4) or m2.group(5) or m2.group(6)
         elif self.kind == "test":
             self.name = None
         else:
-            m2 = re.match(r"^(?:pub |export )*\w+ (\w+)", h)
+            m2 = re.match(r"^(?:pub |export |c )*\w+ (\w+)", h)
             self.name = m2.group(1) if m2 else None
 
 

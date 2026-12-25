@@ -574,7 +574,7 @@ fn (f: mut Formatter)->print_file(file: ast::File, printer: mut doc::Printer) !F
             f->own_line_comments(mut out, f.next().start, Gap.None)
             out->push(Doc.Hardline)
         }
-        try f->decl_prefix(mut out, decl_public(d), is_exported(d))
+        try f->decl_prefix(mut out, decl_public(d), foreign_side(d))
         match d {
             ast::Decl.Struct => {
                 out->push(
@@ -664,22 +664,34 @@ fn decl_public(d: ast::Decl) bool {
     }
 }
 
-fn is_exported(d: ast::Decl) bool {
+fn foreign_side(d: ast::Decl) ?ast::ForeignSide {
     match d {
-        ast::Decl.Struct => return d.value.exported != null
-        ast::Decl.Func => return d.value.exported != null
-        ast::Decl.Const => return d.value.exported != null
-        _ => return false
+        ast::Decl.Struct => return d.value.foreign
+        ast::Decl.Func => return d.value.foreign
+        ast::Decl.Const => return d.value.foreign
+        _ => return null
     }
 }
 
-fn (f: mut Formatter)->decl_prefix(out: mut List<Doc>, public: bool, exported: bool) !FormatError {
-    for present in [public, exported] {
-        if present {
-            try f->take(mut out, Tag.Keyword, true)
-            out->push(Doc.Byte{ value: ' ' })
-        }
+fn (f: mut Formatter)->decl_prefix(
+    out: mut List<Doc>,
+    public: bool,
+    foreign: ?ast::ForeignSide,
+) !FormatError {
+    if public {
+        try f->word(mut out, Tag.Keyword)
     }
+    if foreign != null && foreign.header != ast::InHeader.No {
+        try f->word(mut out, Tag.Keyword)
+    }
+    if foreign != null && foreign.header != ast::InHeader.IfPublic {
+        try f->word(mut out, Tag.Ident)
+    }
+}
+
+fn (f: mut Formatter)->word(out: mut List<Doc>, tag: Tag) !FormatError {
+    try f->take(mut out, tag, true)
+    out->push(Doc.Byte{ value: ' ' })
 }
 
 fn (f: mut Formatter)->alias_decl(out: mut List<Doc>, a: ast::Alias) !FormatError {
@@ -1115,6 +1127,12 @@ fn (f: mut Formatter)->type_name(out: mut List<Doc>, written: diag::Spelling) !F
     for at < written.size() || groups.len() > 0 {
         let c: u8 = f.src.spelling(written).get(at) ?? 0
         let t: Token = f.next()
+        if c == 'c' && t.tag == Tag.Keyword && f.lexed.tokens[f.ti + 1].tag == Tag.KwFn {
+            // The old spelling of `c fn(…)`, `export fn(…)`, stays as it is written.
+            try f->take(mut cur, Tag.Keyword, true)
+            at += 1
+            continue
+        }
         if c == ' ' {
             cur->push(Doc.Byte{ value: ' ' })
             at += 1
@@ -3465,17 +3483,17 @@ pub fn surface(
         if at == null {
             continue
         }
-        let exported: bool = is_exported(d)
-        let modifiers: usize
-        if exported {
-            modifiers = 2
-        } else {
-            modifiers = 1
+        let foreign: ?ast::ForeignSide = foreign_side(d)
+        var modifiers: usize = 1
+        if foreign != null {
+            for _ in foreign.header.words().split(" ") {
+                modifiers += 1
+            }
         }
         try f->seek(at, modifiers)
         let start: u32 = f.next().start
         var head = List<Doc>.new()
-        try f->decl_prefix(mut head, true, exported)
+        try f->decl_prefix(mut head, true, foreign)
         match d {
             ast::Decl.Struct => {
                 let st: ast::Struct = d.value
@@ -4132,6 +4150,13 @@ fn (c: mut Compare)->run(a: ast::Arena, b: ast::Arena, text: CompareText) bool {
     return true
 }
 
+fn same_side(x: ?ast::ForeignSide, y: ?ast::ForeignSide) bool {
+    if x == null || y == null {
+        return x == null && y == null
+    }
+    return x.header == y.header
+}
+
 fn (c: mut Compare)->decl(
     a: ast::Arena,
     b: ast::Arena,
@@ -4147,7 +4172,7 @@ fn (c: mut Compare)->decl(
                     let t: ast::Struct = y.value
                     return (
                         s.public == t.public
-                        && (s.exported == null) == (t.exported == null)
+                        && same_side(s.foreign, t.foreign)
                         && same_name(s.name, t.name, text)
                         && same_items_with(s.params, t.params, text, same_type_param)
                         && same_items(s.implements_, t.implements_, same_path)
@@ -4236,7 +4261,7 @@ fn (c: mut Compare)->decl(
                     c->expr(s.value, t.value)
                     return (
                         s.public == t.public
-                        && (s.exported == null) == (t.exported == null)
+                        && same_side(s.foreign, t.foreign)
                         && same_name(s.name, t.name, text)
                         && s.name_reported == t.name_reported
                         && s.missing_type == t.missing_type
@@ -4322,7 +4347,7 @@ fn (c: mut Compare)->function(
 ) bool {
     return (
         x.public == y.public
-        && (x.exported == null) == (y.exported == null)
+        && same_side(x.foreign, y.foreign)
         && same_optional_with(x.owner, y.owner, text, same_name)
         && x.on_value == y.on_value
         && x.iterator_ == y.iterator_

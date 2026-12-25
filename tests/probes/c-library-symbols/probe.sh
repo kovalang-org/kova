@@ -14,7 +14,7 @@ TOML
 # but different results, so the host checks that each call binds locally.
 for seed in 1 2; do
     cat >src/series.kova <<KOVA
-export fn series_$seed(n: u32) u32 {
+export c fn series_$seed(n: u32) u32 {
     return fib(n)
 }
 

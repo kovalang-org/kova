@@ -13,6 +13,7 @@ fn check_export_signature(
     units: []tables::Unit,
     file: usize,
     f: ast::Fn,
+    foreign: ast::ForeignSide,
     sig: tables::SignatureTypes,
     types: tables::TypeStore,
     packages: package::Packages,
@@ -22,14 +23,27 @@ fn check_export_signature(
 ) ?String {
     let src: diag::Source = units[file].src
     let pkg: ?package::Package = packages.get(src.package)
-    let testing: bool = tables::is_test_file(src.name) || src.in_std
-    let header: bool = !testing && (pkg == null || pkg.exports(src.module))
+    let test_file: bool = tables::is_test_file(src.name)
+    let header: bool = !src.in_std && tables::in_header(foreign.header, src, pkg)
+    let words: String = foreign.header.words()
     let name: String = f.name.text(src)
     // A recovered signature can still have a C entry. Only name and ABI
     // checks decide admission, not diagnostics about spelling a C typedef.
     let before: usize = diags.items.len()
-    if !testing {
-        report_export_names(f, src, pkg, header, mut diags)
+    if foreign.header == ast::InHeader.Yes && test_file {
+        report_test_export(src, foreign.at, "c fn ${name}", mut diags)
+    }
+    if foreign.header == ast::InHeader.No && name == "main" {
+        diags->add(
+            src,
+            f.name.start,
+            "export-name",
+            "`main` is where a program starts, and C calls a `c fn` only through a pointer it is given",
+            "rename it",
+        )
+    }
+    if foreign.header != ast::InHeader.No && !test_file && !src.in_std {
+        report_export_names(f, words, src, pkg, header, mut diags)
         let scope: String = export_scope(src, pkg)
         let key: String = "${scope}\x00${name}"
         let first: ?tables::ExportSite = names.get(key)
@@ -38,8 +52,8 @@ fn check_export_signature(
                 src,
                 f.name.start,
                 "export-name",
-                "C calls an `export fn` by its name, and `${name}` is already one, at ${units[first.file].src.name}:${first.line}",
-                "rename one of them: the package's `export fn`s share C's one name space",
+                "C calls ${diag::an("${words} fn")} by its name, and `${name}` is already one, at ${units[first.file].src.name}:${first.line}",
+                "rename one of them: the package's `${words} fn`s share C's one name space",
             )
         } else {
             names->put(
@@ -50,7 +64,7 @@ fn check_export_signature(
     }
     var ok: bool = diags.items.len() == before
     let gives_io: bool = sig.takes_io(types)
-    if gives_io && !export_io_ok(src, pkg, f, header, mut diags) {
+    if gives_io && !export_io_ok(src, pkg, f, foreign.header, mut diags) {
         ok = false
     }
     for i, p in sig.params {
@@ -67,7 +81,7 @@ fn check_export_signature(
         ) {
             return unhandled_c("declarations:signature")
         }
-        let kind: ?checked::ExportKind = types.param_kind(src, written, p, mut diags)
+        let kind: ?checked::ExportKind = types.param_kind(src, words, written, p, mut diags)
         if kind == null {
             ok = false
         } else if (
@@ -78,6 +92,7 @@ fn check_export_signature(
                 src,
                 written.type_name.start,
                 p.type,
+                "`${name}` is an `${words} fn`, and its parameter `${written.name.text(src)}`",
                 mut names,
                 mut diags,
             )
@@ -85,7 +100,7 @@ fn check_export_signature(
             ok = false
         }
     }
-    if types.result_kind(src, f, sig, mut diags) == null {
+    if types.result_kind(src, words, f, sig, mut diags) == null {
         ok = false
     }
     let ret: ?checked::Type = sig.ret
@@ -100,6 +115,7 @@ fn check_export_signature(
             src,
             written_ret.start,
             ret,
+            "`${name}` is an `${words} fn`, and its result",
             mut names,
             mut diags,
         )
@@ -134,14 +150,29 @@ fn check_export_structs(
         }
         let reader: cells::Reader = row_reader(types, i)
         let src: diag::Source = units[usize(file)].src
+        let words: String = r.header.words()
+        let what = "${diag::an("${words} struct")}"
+        if r.header == ast::InHeader.Yes && tables::is_test_file(src.name) {
+            let start: u32 = r.decl_start.at()
+            let at: ?usize = src.text[usize(start)..].index_of("export")
+            if at == null {
+                panic("an `export c struct` has the word")
+            }
+            report_test_export(
+                src,
+                start + u32(at),
+                "c struct ${tables::last_name(r.name)}",
+                mut diags,
+            )
+        }
         if types.fields(i).len() == 0 {
             tables::report(
                 mut diags,
                 src,
                 r.decl_start.at(),
                 "export-type",
-                "an `export struct` crosses to C by value, and C has no empty struct: GNU C gives one 0 bytes and C++ 1, so `${tables::last_name(r.name)}` has no layout both agree on",
-                "add the fields C reads, or remove `export`: C then holds it as a handle",
+                "${what} crosses to C by value, and C has no empty struct: GNU C gives one 0 bytes and C++ 1, so `${tables::last_name(r.name)}` has no layout both agree on",
+                "add the fields C reads, or remove `${words}`: C then holds it as a handle",
             )
         }
         if types.implements_cleanup(checked::Type.of_named(i)) {
@@ -150,20 +181,20 @@ fn check_export_structs(
                 src,
                 r.decl_start.at(),
                 "export-type",
-                "an `export struct` crosses to C by value, which copies it, and `${r.spelled_in(src, types)}` implements `std::Cleanup`, which would run once for each copy",
-                "remove `export`: C then holds it as a handle, which it gives up once, through an `own` parameter",
+                "${what} crosses to C by value, which copies it, and `${r.spelled_in(src, types)}` implements `std::Cleanup`, which would run once for each copy",
+                "remove `${words}`: C then holds it as a handle, which it gives up once, through an `own` parameter",
             )
         }
         for f in types.fields(i) {
             if tables::export_scalar(f.type) || (types.export_struct(f.type) && !f.is_indirect) {
                 let why: ?String = reserved_c_word(f.name)
-                if why != null {
+                if why != null && r.header != ast::InHeader.No {
                     tables::report(
                         mut diags,
                         src,
                         f.start.at(),
                         "export-name",
-                        "the header names each field of an `export struct`, and `${f.name}` is ${why}",
+                        "the header names each field of ${what}, and `${f.name}` is ${why}",
                         "rename it",
                     )
                 }
@@ -178,18 +209,18 @@ fn check_export_structs(
                     src,
                     f.start.at(),
                     "not-built",
-                    "an `export struct` holding a function pointer, `${f.name}: ${tables::field_type_name(f.type, src, types)}`, is not built yet",
-                    "hold the struct C reads to numbers, and take the callback as a parameter of an `export fn`",
+                    "${what} holding a function pointer, `${f.name}: ${tables::field_type_name(f.type, src, types)}`, is not built yet",
+                    "hold the struct C reads to numbers, and take the callback as a parameter of an `export c fn`",
                 )
                 continue
             }
-            let what: String
+            let holds: String
             if f.is_indirect {
-                what = "an `indirect` field, held on the heap"
+                holds = "an `indirect` field, held on the heap"
             } else {
-                what = "${diag::an(tables::field_type_name(f.type, src, types))}"
+                holds = "${diag::an(tables::field_type_name(f.type, src, types))}"
             }
-            let holder = "remove `export`: C then holds the struct as a handle, and reads it through `export fn`s"
+            let holder = "remove `${words}`: C then holds the struct as a handle, and reads it through `export c fn`s"
             let k: ?u32 = types.export_handle(f.type)
             let fix: String
             if k != null && !f.is_indirect && !types.row(k).is_enum() {
@@ -198,7 +229,7 @@ fn check_export_structs(
                 if child_file == null {
                     panic("a handle has a declaration file")
                 }
-                fix = "write `export struct ${tables::last_name(child.name)}`, at ${units[usize(child_file)].src.name}:${child.line}, if C reads its fields; or ${holder}"
+                fix = "write `${words} struct ${tables::last_name(child.name)}`, at ${units[usize(child_file)].src.name}:${child.line}, if C reads its fields; or ${holder}"
             } else {
                 fix = holder.clone()
             }
@@ -207,12 +238,12 @@ fn check_export_structs(
                 src,
                 f.start.at(),
                 "export-type",
-                "an `export struct` crosses to C by value, with C's layout, so its fields are numbers, `bool` and other `export struct`s, and `${f.name}` is ${what}",
+                "${what} crosses to C by value, with C's layout, so its fields are numbers, `bool` and other `${words} struct`s, and `${f.name}` is ${holds}",
                 own fix,
             )
         }
         let pkg: ?package::Package = packages.get(src.package)
-        if !tables::own_header(src, pkg) {
+        if !tables::in_header(r.header, src, pkg) {
             continue
         }
         if src.in_dependency() {
@@ -243,8 +274,26 @@ fn export_scope(src: diag::Source, pkg: ?package::Package) String {
     return ""
 }
 
+// `at` is where `export` stands, and `without` is the declaration that has none.
+fn report_test_export(
+    src: diag::Source,
+    at: u32,
+    without: String,
+    diags: mut diag::DiagnosticList,
+) {
+    diags->add_edit(
+        src,
+        at,
+        "export-place",
+        "`export` puts a declaration in the package's header, and no header shows a test file",
+        "write `${without}`",
+        List<diag::Piece>.from([diag::Piece{ start: at, end: at + 7, text: "", .. }]),
+    )
+}
+
 fn report_export_names(
     f: ast::Fn,
+    words: String,
     src: diag::Source,
     pkg: ?package::Package,
     header: bool,
@@ -265,7 +314,7 @@ fn report_export_names(
             src,
             f.name.start,
             "export-name",
-            "C calls an `export fn` by its name, and `${name}` is ${reserved}, so the header can't declare it",
+            "C calls ${diag::an("${words} fn")} by its name, and `${name}` is ${reserved}, so the header can't declare it",
             "rename it",
         )
     } else if header {
@@ -300,7 +349,7 @@ fn report_export_names(
                 src,
                 p.name.start,
                 "export-name",
-                "the header names each parameter of an `export fn`, and `${local}` is ${why}",
+                "the header names each parameter of ${diag::an("${words} fn")}, and `${local}` is ${why}",
                 "rename it",
             )
         }
@@ -327,17 +376,31 @@ fn export_io_ok(
     src: diag::Source,
     pkg: ?package::Package,
     f: ast::Fn,
-    header: bool,
+    header: ast::InHeader,
     diags: mut diag::DiagnosticList,
 ) bool {
-    if header {
+    if header == ast::InHeader.Yes || tables::in_header(header, src, pkg) {
         return true
     }
     let p: ast::Param = f.params[f.params.len() - 1]
     let callback: String = "a callback that needs I/O records what it needs into its context, and its caller does the I/O after C returns"
     let name: String = f.name.text(src)
     let remove: String = "remove `${p.name.text(src)}: ${p.type_name.text(src)}`: ${callback}"
-    if tables::is_test_file(src.name) {
+    if header == ast::InHeader.No {
+        let fix: String
+        if tables::is_test_file(src.name) {
+            fix = own remove
+        } else {
+            fix = "write `export c fn ${name}` if C calls it by name; or ${remove}"
+        }
+        diags->add(
+            src,
+            p.name.start,
+            "export-io",
+            "C calls the `c fn` `${name}` only through a pointer, and only C's call of an `export c fn` by name gives it the `io` it declares",
+            own fix,
+        )
+    } else if tables::is_test_file(src.name) {
         diags->add(
             src,
             p.name.start,
@@ -383,7 +446,7 @@ fn c_library_name(name: String) ?String {
     let word: String = " ${name} "
     for row in C_LIBRARY_NAMES {
         if row.contains(word) {
-            return "is a standard C library name and can't be used for a public `export fn`"
+            return "is a standard C library name and can't be used for an `export c fn`"
         }
     }
     for prefix in ["posix_", "pthread_"] {
@@ -552,14 +615,14 @@ fn (input: mut BodyInput)->index_exports(
         match d {
             ast::Decl.Func => {
                 let f: ast::Fn = d.value
-                if f.exported == null {
+                if f.foreign == null {
                     continue
                 }
                 let pkg: ?package::Package = input.types.package_list().get(u.src.package)
                 let header: bool = (
                     !tables::is_test_file(u.src.name)
                     && !u.src.in_std
-                    && (pkg == null || pkg.exports(u.src.module))
+                    && tables::in_header(f.foreign.header, u.src, pkg)
                 )
                 if job.export_entry == ExportEntry.None {
                     continue

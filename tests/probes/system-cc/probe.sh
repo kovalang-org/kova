@@ -40,12 +40,12 @@ import std
 import std::process
 
 #c(never_blocks)
-export fn answer() u8 {
+export c fn answer() u8 {
     let values: [_]u8 = [c::bump(19), 22]
     return values.sum()
 }
 
-export fn extra() u8 {
+export c fn extra() u8 {
     return 7
 }
 
@@ -106,11 +106,11 @@ test "a native panic" panics "mixed native panic" {
     panic("mixed native panic")
 }
 
-export fn fallback_echo(n: i32) i32 {
+c fn fallback_echo(n: i32) i32 {
     return n
 }
 
-fn fallback_erase(f: ?export fn(i32) i32) ?AnyPtr {
+fn fallback_erase(f: ?c fn(i32) i32) ?AnyPtr {
     return f
 }
 
@@ -177,7 +177,7 @@ name = "raw_copy"
 version = "0.1.0"
 TOML
 cat > "$scratch/raw-copy/src/copy.kova" <<'KOVA'
-export fn slide(a: u32, b: u32, c: u32) bool {
+export c fn slide(a: u32, b: u32, c: u32) bool {
     var xs: [4]u32 = [a, b, c, 0]
     xs[1..] = xs[..<3]
     return xs[0] == a && xs[1] == a && xs[2] == b && xs[3] == c

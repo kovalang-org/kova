@@ -17,7 +17,7 @@ PARTS = {
         'has no default': 'pub struct Thing {\n    pub n: u32,\n    pub k8: u8 = 2,\n}\n',
         'hides a field': 'pub struct Thing {\n    pub n: u32 = 1,\n    k8: u8 = 2,\n}\n',
         'has a wider field': 'pub struct Thing {\n    pub n: u64 = 1,\n    pub k8: u8 = 2,\n}\n',
-        'is an export': 'pub export struct Thing {\n    pub n: u32 = 1,\n    pub k8: u8 = 2,\n}\n',
+        'is an export': 'pub export c struct Thing {\n    pub n: u32 = 1,\n    pub k8: u8 = 2,\n}\n',
         'is an enum': 'pub enum Thing {\n    One,\n    Two,\n}\n',
         'is an alias': 'pub struct Deed {\n    pub n: u32 = 1,\n    pub k8: u8 = 2,\n    pub all: List<u32> = List<u32>.new(),\n}\n\npub type Thing = Deed\n',
         'is hidden': 'struct Thing {\n    pub n: u32 = 1,\n    pub k8: u8 = 2,\n}\n',
@@ -37,12 +37,12 @@ PARTS = {
         'takes io': 'pub fn make(n: u32, io: std::Io) u32 {\n    debug_print(time::sleep(1s, io).error == null)\n    return n\n}\n',
         'is hidden': 'fn make(n: u32) u32 {\n    return n\n}\n\npub fn other() u32 {\n    return make(1)\n}\n',
         'is an iterator': 'pub iterator make(n: u32) u32 {\n    yield n\n}\n',
-        'is an export': 'pub export fn app_make(n: u32) u32 {\n    return n\n}\n',
+        'is an export': 'pub export c fn app_make(n: u32) u32 {\n    return n\n}\n',
         'is gone': '',
     }),
     'wide': ('pub const WIDE_OF: usize = 4\n', {
         'is less': 'pub const WIDE_OF: usize = 2\n', 'is zero': 'pub const WIDE_OF: usize = 0\n', 'is much': 'pub const WIDE_OF: usize = 300\n', 'is a byte': 'pub const WIDE_OF: u8 = 4\n',
-        'is a text': 'pub const WIDE_OF: String = "abcd"\n', 'is hidden': 'const WIDE_OF: usize = 4\n', 'is an export': 'pub export const APP_WIDE: u32 = 4\n\npub const WIDE_OF: usize = usize(APP_WIDE)\n',
+        'is a text': 'pub const WIDE_OF: String = "abcd"\n', 'is hidden': 'const WIDE_OF: usize = 4\n', 'is an export': 'pub export c const APP_WIDE: u32 = 4\n\npub const WIDE_OF: usize = usize(APP_WIDE)\n',
         'is gone': '', 'comes of another': 'const REST_OF: usize = 9\n\npub const WIDE_OF: usize = REST_OF - 4\n',
     }),
     'fail': ('pub enum Fail implements std::Error {\n    Low,\n    High,\n}\n', {
@@ -55,7 +55,7 @@ PARTS = {
         'crosses threads': 'pub interface Look extends std::AnyThread {\n    fn (x: Self).see() u32\n}\n', 'is hidden': 'interface Look {\n    fn (x: Self).see() u32\n}\n', 'is the one of std': 'pub type Look = std::Format\n',
     }),
     'act': ('pub type Act = fn(u32) u32\n', {
-        'takes a text': 'pub type Act = fn(String) u32\n', 'gives null': 'pub type Act = fn(u32) ?u32\n', 'may be null': 'pub type Act = ?fn(u32) u32\n', 'may fail': 'pub type Act = fn(u32) u32!Fail\n', 'is for C': 'pub type Act = export fn(u32) u32\n', 'is a number': 'pub type Act = u32\n', 'writes': 'pub type Act = fn(mut u32)\n',
+        'takes a text': 'pub type Act = fn(String) u32\n', 'gives null': 'pub type Act = fn(u32) ?u32\n', 'may be null': 'pub type Act = ?fn(u32) u32\n', 'may fail': 'pub type Act = fn(u32) u32!Fail\n', 'is for C': 'pub type Act = c fn(u32) u32\n', 'is a number': 'pub type Act = u32\n', 'writes': 'pub type Act = fn(mut u32)\n',
     }),
     'lanes': ('pub type Lanes = u32x4\n', {
         'are bytes': 'pub type Lanes = u8x16\n', 'are floats': 'pub type Lanes = f32x4\n', 'are eight': 'pub type Lanes = u32x8\n', 'are an array': 'pub type Lanes = [4]u32\n', 'are a mask': 'pub type Lanes = mask32x4\n', 'are signed': 'pub type Lanes = i32x4\n',
@@ -351,7 +351,7 @@ OWN_NAMES = {
 }
 NEW = {
     'a function': 'pub fn NAME() u32 {\n    return 1\n}\n', 'a function of one': 'fn NAME(n: u32) u32 {\n    return n\n}\n', 'a constant': 'pub const NAME: u32 = 1\n', 'a struct': 'pub struct NAME {\n    pub n: u32,\n}\n', 'an enum': 'pub enum NAME {\n    One,\n}\n', 'an interface': 'pub interface NAME {\n    fn (x: Self).one() u32\n}\n',
-    'an alias': 'pub type NAME = u64\n', 'an iterator': 'pub iterator NAME() u32 {\n    yield 1\n}\n', 'an export': 'export fn NAME(n: u32) u32 {\n    return n\n}\n', 'a type with a parameter': 'pub struct NAME<T> {\n    pub n: T,\n}\n', 'a function with a parameter': 'pub fn NAME<T>(a: []T) u32 {\n    return u32(a.len())\n}\n', 'a function type': 'pub type NAME = fn(u32) u32\n',
+    'an alias': 'pub type NAME = u64\n', 'an iterator': 'pub iterator NAME() u32 {\n    yield 1\n}\n', 'an export': 'export c fn NAME(n: u32) u32 {\n    return n\n}\n', 'a type with a parameter': 'pub struct NAME<T> {\n    pub n: T,\n}\n', 'a function with a parameter': 'pub fn NAME<T>(a: []T) u32 {\n    return u32(a.len())\n}\n', 'a function type': 'pub type NAME = fn(u32) u32\n',
 }
 
 

@@ -413,10 +413,10 @@ pub struct Parser {
     pub deep_reported: bool = false,
     // Advances when recovery loses statements, including inside nested blocks.
     pub skipped_statements: u32 = 0,
-    // The declaration being read follows `export`.
-    pub exporting: bool = false,
-    // Parameters of the enclosing exported function, for C pointer-cast fixes.
-    pub export_params: List<ast::Param> = List<ast::Param>.new(),
+    // The declaration being read follows `export c` or `c`.
+    pub for_c: bool = false,
+    // Parameters of the enclosing function C calls, for C pointer-cast fixes.
+    pub c_params: List<ast::Param> = List<ast::Param>.new(),
     // Set by a `break` in the loop being read; null outside a loop.
     pub loop_has_break: ?bool = null,
     // Names chosen by loop repairs for the function at `fn_start`.
@@ -1194,15 +1194,15 @@ fn (p: mut Parser)->parse_file() ast::File!Error {
             p->unsafe_prefix()
             p->async_prefix()
         }
-        let exported: ?u32
-        let export_prefix: ?ExportPrefix = try p->export_prefix()
-        if export_prefix != null {
-            exported = export_prefix.at
-            if export_prefix.public {
+        let foreign: ?ast::ForeignSide
+        let for_c: ?ForeignPrefix = try p->foreign_prefix()
+        if for_c != null {
+            foreign = for_c.side
+            if for_c.public {
                 public = decls.len()
             }
         } else {
-            exported = null
+            foreign = null
         }
         let t: Token = p->peek()
         let decl_at: usize = p.pos
@@ -1270,7 +1270,7 @@ fn (p: mut Parser)->parse_file() ast::File!Error {
             }
             var decl: ast::Decl = own parsed
             match decl {
-                ast::Decl.Const => decl.value.exported = exported
+                ast::Decl.Const => decl.value.foreign = foreign
                 _ => panic("expected a constant declaration")
             }
             decls->push(own decl)
@@ -1284,15 +1284,16 @@ fn (p: mut Parser)->parse_file() ast::File!Error {
                 p->skip_statement()
                 continue
             }
-            if exported != null {
+            if foreign != null {
+                let words: String = foreign.header.words()
                 match decl {
                     ast::Decl.Func => {
                         let message = "an iterator has no C signature: `${decl.value.name.text(p.src)}` gives its items to a `for` loop, and C has no such loop"
                         p->report(
-                            exported,
+                            foreign.at,
                             "iterator-export",
                             message,
-                            "remove `export`, and write an `export fn` that loops over it and gives C what it needs, as a count or a list",
+                            "remove `${words}`, and write ${diag::an("${words} fn")} that loops over it and gives C what it needs, as a count or a list",
                         )
                     }
                     _ => panic("expected an iterator declaration")
@@ -1334,7 +1335,7 @@ fn (p: mut Parser)->parse_file() ast::File!Error {
             }
             Tag.KwTest, Tag.KwFn, Tag.KwStruct, Tag.KwEnum => {
                 seen_decl = true
-                p.exporting = exported != null
+                p.for_c = foreign != null
                 let decl: ast::Decl!Error
                 match tag {
                     Tag.KwTest => decl = p->parse_test()
@@ -1345,19 +1346,19 @@ fn (p: mut Parser)->parse_file() ast::File!Error {
                 if decl.error != null {
                     p->erred_decl(decl_at, reported)
                     p->skip_statement()
-                    p.exporting = false
+                    p.for_c = false
                     continue
                 }
                 decls->push(own decl)
-                if exported != null {
+                if foreign != null {
                     let last: mut ast::Decl = mut decls[decls.len() - 1]
                     match last {
-                        ast::Decl.Func => p->mark_exported(mut last.value, exported)
-                        ast::Decl.Struct => p->mark_exported_struct(mut last.value, exported)
+                        ast::Decl.Func => p->mark_foreign(mut last.value, foreign)
+                        ast::Decl.Struct => p->mark_foreign_struct(mut last.value, foreign)
                         _ => {}
                     }
                 }
-                p.exporting = false
+                p.for_c = false
             }
             _ => {
                 seen_decl = true

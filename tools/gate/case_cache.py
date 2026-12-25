@@ -106,7 +106,7 @@ def warm(kova, cases, tmp, mode):
     (tmp / 'main.kova').write_text('fn main() {}\n')
     (tmp / 'library/src').mkdir(parents=True)
     (tmp / 'library/kova.toml').write_text('name = "warm"\nversion = "0.1.0"\n')
-    (tmp / 'library/src/warm.kova').write_text('// Does nothing.\nexport fn warm_nothing() {}\n')
+    (tmp / 'library/src/warm.kova').write_text('// Does nothing.\nexport c fn warm_nothing() {}\n')
     env = dict(os.environ, TMPDIR=str(tmp), XDG_CACHE_HOME=str(tmp / 'cache'), LC_ALL='C', KOVA_INTERNAL_EVERY_STD_C='1')
     info = kova.stat()
     identity = info.st_ino, info.st_size, info.st_mtime_ns, env.get('CC'), env.get('PATH')

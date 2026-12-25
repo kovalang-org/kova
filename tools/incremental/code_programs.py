@@ -338,9 +338,9 @@ def texts(state):
         out['whole/whole.kova'] = main[:main.index('    try stdout')] + '    return out\n}\n'
         out['cmd/one/main.kova'] = block('fn main(io: std::Io) !std::IoError', 'let cpu: std::Cpu = io.cpu()', 'try stdout::print("${whole::everything(cpu)}\\n", io)')
         out['cmd/two/main.kova'] = block('fn main(io: std::Io) !std::IoError', 'try stdout::print("${leaf::beta(4)} ${gen::pack(leaf::echo(1))} ${twice(leaf::alpha(2))} ${uses::paged(wire::paid(9), wire::paid(1))}\\n", io)') + '\n' + block('fn twice(x: leaf::Alpha) u32', 'return x.size() * 2')
-        out['capi/capi.kova'] = ('export const APP_STEP: u32 = low::STEP\n\nexport struct Pair {\n    left: u32,\n' + '    more: u8,\n' * (s['exports'] % 2) + '    right: u64,\n}\n\nexport fn app_pair(k: u32) Pair {\n    return Pair{ left: k, ' + 'more: 1, ' * (s['exports'] % 2)
-                                 + 'right: u64(k) }\n}\n\nexport fn app_all(io: std::Io) u64 {\n    let cpu: std::Cpu = io.cpu()\n    return u64(whole::everything(cpu).len())\n}\n\nexport fn app_made(k: u32) leaf::Beta {\n    return leaf::beta(k)\n}\n\nexport fn app_size(it: leaf::Beta) u32 {\n    return it.size()\n}\n\n'
-                                 'export fn app_gone(_: own leaf::Beta) {}\n' + ''.join(f'\nexport fn app_more_{i}(xs: []u32) u32 {{\n    return trap::end(List<u32>.from(xs)) + {i}\n}}\n' for i in range(s['exports'] // 2)))
+        out['capi/capi.kova'] = ('export c const APP_STEP: u32 = low::STEP\n\nexport c struct Pair {\n    left: u32,\n' + '    more: u8,\n' * (s['exports'] % 2) + '    right: u64,\n}\n\nexport c fn app_pair(k: u32) Pair {\n    return Pair{ left: k, ' + 'more: 1, ' * (s['exports'] % 2)
+                                 + 'right: u64(k) }\n}\n\nexport c fn app_all(io: std::Io) u64 {\n    let cpu: std::Cpu = io.cpu()\n    return u64(whole::everything(cpu).len())\n}\n\nexport c fn app_made(k: u32) leaf::Beta {\n    return leaf::beta(k)\n}\n\nexport c fn app_size(it: leaf::Beta) u32 {\n    return it.size()\n}\n\n'
+                                 'export c fn app_gone(_: own leaf::Beta) {}\n' + ''.join(f'\nexport c fn app_more_{i}(xs: []u32) u32 {{\n    return trap::end(List<u32>.from(xs)) + {i}\n}}\n' for i in range(s['exports'] // 2)))
     return out
 
 
@@ -469,8 +469,8 @@ def pointed(state):
     number = ('u32', 'u64', 'i32', 'u8', 'f64')[state['signature']]
     spawned = ('spawn total(own xs)', 'spawn plus(xs[0].n, 2)')[state['spawns']]
     return {'raw/held.kova': f'pub struct Held{" implements std::AnyThread" if state["threads"] else ""} {{\n    at: ?Ptr<u8>,\n    pub n: u32,\n}}\n\n' + block('pub fn held(k: u32) Held', 'return Held{ at: null, n: k }'),
-            'raw/number.kova': f'type Number = {number}\n', 'raw/bounce.kova': block('export fn bounce(x: Number) Number', 'return x + 1'),
-            'raw/relay.kova': block('#c(thread_bound)\nfn relay(f: export fn(Number) Number, x: Number) Number', 'return ptr::call(f, x)'),
+            'raw/number.kova': f'type Number = {number}\n', 'raw/bounce.kova': block('c fn bounce(x: Number) Number', 'return x + 1'),
+            'raw/relay.kova': block('#c(thread_bound)\nfn relay(f: c fn(Number) Number, x: Number) Number', 'return ptr::call(f, x)'),
             'raw/total.kova': block('fn total(xs: own List<Held>) u32', 'return xs[0].n * 2') + '\n' + block('fn plus(a: u32, b: u32) u32', 'return a + b'),
             'raw/all.kova': block('pub fn all(k: u32, cpu: std::Cpu) String', 'let xs = List<Held>.from([held(k)])', 'let n: u32', 'taskgroup (cpu) {', f'    n = {spawned}', '}', 'return "${n} ${relay(bounce, 5)}"')}
 
@@ -497,8 +497,8 @@ def place_imports(text, lines):
 
 
 def native(state):
-    more = ''.join(f'\nexport fn more_{i}(x: i32) i32 {{\n    return x + {i}\n}}\n' for i in range(state['c more']))
-    text = f'export fn step(x: i32) i32 {{\n    return x + {state["callback"] + 1}\n}}\n{more}\n' + '\n'.join((
+    more = ''.join(f'\npub c fn more_{i}(x: i32) i32 {{\n    return x + {i}\n}}\n' for i in range(state['c more']))
+    text = f'c fn step(x: i32) i32 {{\n    return x + {state["callback"] + 1}\n}}\n{more}\n' + '\n'.join((
         'pub struct Wrapped {\n    pub at: c::struct_point,\n    pub post: u8,\n}\n', block('pub fn wrapped() Wrapped', 'var at: c::struct_point = c::struct_point.zero()', f'at.{state["c field"]} = i32(c::LIMIT)', 'return Wrapped{ at: at, post: 7 }'),
         block(f'#c({("never_blocks", "blocks", "thread_bound")[state["mark"]]})\nfn bumped(x: i32) i32', f'return c::{state["c name"]}(x)'), block('#c(thread_bound)\nfn stepped() i32', 'return c::apply(step, 4)')))
     used = block('pub fn all() String', 'let w = wrapped()', 'return "${bumped(2)} ${stepped()} ${w.post} ${held(1, w)}"') + '\n' + block('fn held(n: i32, w: Wrapped) i32', f'return n + w.at.{state["c field"]} + i32(w.post)')

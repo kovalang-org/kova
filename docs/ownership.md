@@ -26,7 +26,7 @@ Every value has one owner and is dropped when the owner's scope ends or the owne
 Whether a type copies or moves follows from its fields. There is no `Copy` marker.
 
 - **Plain data** copies silently: numbers, `bool`, function values, raw pointers `Ptr<T>` and `AnyPtr`, and a struct, enum, `?T` or `[N]T` made only of plain data (`?u8`, `[4]Point`, `std::Handle<T>`).
-- **Owners** move: `String`, `List`, `Map`, `Set`, `std::HandleMap`, `[2]String`, any type holding one or an `indirect` field, any type implementing `std::Cleanup`, and a non-`export` struct or enum with a raw pointer or `c::` field (a C handle: `kova doc c-abi#c-types-and-handles`).
+- **Owners** move: `String`, `List`, `Map`, `Set`, `std::HandleMap`, `[2]String`, any type holding one or an `indirect` field, any type implementing `std::Cleanup`, and a struct (not a `c struct`) or enum with a raw pointer or `c::` field (a C handle: `kova doc c-abi#c-types-and-handles`).
 
 | Line | Plain data | Owner |
 |---|---|---|

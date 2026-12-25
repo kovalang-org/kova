@@ -99,7 +99,7 @@ for mode in dev release; do
     fi
     status=0
     KOVA_PROBE_CTOR=atexit "$kova" run "${flags[@]}" "$scratch/pkg" >"$scratch/out" 2>&1 || status=$?
-    if [[ $status != 1 ]] || ! grep -Fxq 'heap check: leak: 1 block (8 bytes) allocated at src/thing.kova:5:11, never freed' "$scratch/out"; then
+    if [[ $status != 1 ]] || ! grep -Fxq 'heap check: leak: 1 block (8 bytes) allocated at src/thing.kova:5:13, never freed' "$scratch/out"; then
         cat "$scratch/out" >&2
         exit 1
     fi

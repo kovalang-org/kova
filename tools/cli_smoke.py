@@ -101,7 +101,7 @@ def measurement_layout(kova, work, env):
     assert subprocess.run([exe], cwd=work, timeout=10).returncode == 17
     bad_order = build(KOVA_INTERNAL_FUNCTION_ORDER=str(work / 'no-order'))
     assert bad_order.returncode == 1 and bad_order.stderr.startswith(b'error: KOVA_INTERNAL_FUNCTION_ORDER: '), bad_order
-    source.write_text('pub export fn answer() u8 {\n    return 17\n}\n')
+    source.write_text('pub export c fn answer() u8 {\n    return 17\n}\n')
     library = build(KOVA_INTERNAL_LAYOUT_SEED='oops')
     assert library.returncode == 1 and library.stderr == bad.stderr, library
 
@@ -167,7 +167,7 @@ def layout_profile(kova, work, env):
     """A layout profile moves code and changes nothing else, whatever it says: which blocks it calls hot, or that it is
     damaged. Kova's linker and the system's both take the parts."""
     work.mkdir()
-    exported = '\npub export fn smoke_exported() u32 {\n    return step(3, 99)\n}\n'
+    exported = '\npub export c fn smoke_exported() u32 {\n    return step(3, 99)\n}\n'
     # A development install on a Mac links for the Mac alone.
     cross = ['linux-arm64'] if sys.platform == 'linux' else []
     for name, source, targets in [('own', PARTED, [None, *cross]), ('system', PARTED + exported, [None])]:
@@ -423,7 +423,7 @@ CALL}
     assert build('elsewhere', '--release', f'--target={other}', runs=False)[1] == 0
     if shutil.which('clang'):
         assert build('sanitized', '--release', '--sanitize')[1] == 0
-    assert build('exports', '--release', code='export fn exports_two() i32 {\n    return 2\n}\n\n',
+    assert build('exports', '--release', code='export c fn exports_two() i32 {\n    return 2\n}\n\n',
                  call='    if exports_two() != 2 {\n        return\n    }\n')[1] == 0
     # A release run and its tests link it too.
     (work / 'plain/src/main.test.kova').write_text('''import std::regex

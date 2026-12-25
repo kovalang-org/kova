@@ -13,7 +13,8 @@ aliases: [c, ffi, abi, extern, cgo, bindings, pointer, ptr, unsafe, export, call
 - [C Fields and Unions](#c-fields-and-unions): Read packed fields and union members through their C spelling.
 - [Raw Pointers](#raw-pointers): Use `std::ptr` for raw addresses and C strings.
 - [C Call Marks](#c-call-marks): Mark restricted C calls in `c.h`.
-- [Exports](#exports): Write `export fn` for a C entry point; the build emits its header.
+- [Exports](#exports): Write `export c fn` for a function C calls by name; the build emits its header.
+- [Callbacks](#callbacks): Write `c fn` for a function C calls through a pointer.
 - [Exports with io](#exports-with-io): Take `io: std::Io` last; C's call gives the real one, a test a simulated one.
 - [Linking](#linking): Set `[c]` in `kova.toml` to link sources and libraries.
 
@@ -105,7 +106,7 @@ Read or assign a packed field normally. An argument that only reads an off-align
 
 ## Raw Pointers
 
-A raw pointer is `Ptr<T>`, and C's `void*` is `AnyPtr`; both are built in, and no module declares either name (`builtin-name`). `*` writes no type: C's, Zig's and Rust's `*T` is `star-type`, whose fix writes `Ptr<T>`, and `*void` `AnyPtr`. There is no `void` (`void-type`). `Ptr<T>` is never null, `?Ptr<T>` may be. There is no `*p`, `&x`, `p[i]` or `p + i`, and `unsafe { }` is `unsafe`. Everything goes through `import std::ptr`. A pointee is a number, `bool`, raw pointer, `export struct` or `c::` type; `Ptr<String>` and other Kova owners are `pointer-type`.
+A raw pointer is `Ptr<T>`, and C's `void*` is `AnyPtr`; both are built in, and no module declares either name (`builtin-name`). `*` writes no type: C's, Zig's and Rust's `*T` is `star-type`, whose fix writes `Ptr<T>`, and `*void` `AnyPtr`. There is no `void` (`void-type`). `Ptr<T>` is never null, `?Ptr<T>` may be. There is no `*p`, `&x`, `p[i]` or `p + i`, and `unsafe { }` is `unsafe`. Everything goes through `import std::ptr`. A pointee is a number, `bool`, raw pointer, `c struct` or `c::` type; `Ptr<String>` and other Kova owners are `pointer-type`.
 
 | Call | Does |
 |---|---|
@@ -116,7 +117,7 @@ A raw pointer is `Ptr<T>`, and C's `void*` is `AnyPtr`; both are built in, and n
 | `ptr::copy(mut buf, p)`, `ptr::copy(p, items)` | copy a run of items between a slice and C's memory, the destination first, into a buffer you already hold; the slice gives the count |
 | `ptr::cast(p)` | retype a pointer, only as the value of a typed `let`/`var`: `let q: ?Ptr<u8> = ptr::cast(vp)` |
 | `ptr::of(x)`, `ptr::of(mut x)` | address of `x` for C to keep past the call |
-| `ptr::call(f, args...)` | call a C function pointer or `export fn` value |
+| `ptr::call(f, args...)` | call a C function pointer, a `c fn(...)` value included |
 
 - A `?Ptr<T>` is null-tested before `ptr::read`, `ptr::write` or `ptr::call` (`optional-use`). `read`, `write` and `add` take a `Ptr<T>`, and an `AnyPtr` isn't one (`type-mismatch`): cast first. `Ptr<T>` widens to `AnyPtr` without a cast, like `T *` to `void *` in C.
 - `ptr::cast` anywhere else is `pointer-cast-place`. The type you cast to is your claim; nothing checks it.
@@ -152,7 +153,7 @@ pub fn write_at(base: Ptr<u8>, off: usize, bytes: []u8) {
 
 ## C Call Marks
 
-Every named function, method, `export fn`, `cleanup` or `test` whose own body calls `c::...` or `ptr::call` carries one mark on the line above. A missing mark, or a mark on a function that can't reach C at all, is `c-call-mark`. Other `ptr::` operations, such as `ptr::of`, `ptr::read` and `ptr::write`, don't need a mark. Callers of a marked wrapper need none. Anonymous functions and iterators can't call C directly.
+Every named function, method, `export c fn`, `c fn`, `cleanup` or `test` whose own body calls `c::...` or `ptr::call` carries one mark on the line above. A missing mark, or a mark on a function that can't reach C at all, is `c-call-mark`. Other `ptr::` operations, such as `ptr::of`, `ptr::read` and `ptr::write`, don't need a mark. Callers of a marked wrapper need none. Anonymous functions and iterators can't call C directly.
 
 | Mark | Use when the C work | Effect |
 |---|---|---|
@@ -165,11 +166,21 @@ Every named function, method, `export fn`, `cleanup` or `test` whose own body ca
 
 ## Exports
 
-`export fn` adds a C entry point to an ordinary function, which Kova code and tests still call normally. It is a free function (the `attach` rule doesn't apply), and its written name is the C symbol. Prefix it yourself with the package's `name` from `kova.toml` and an underscore to avoid collisions, as in `tally_new` for `name = "tally"`. A reserved C library name such as `write` is `export-name`. `pub export fn` (in that order) also makes it `pub`.
+`c` before a declaration says that C meets it, and `export` that it is part of the package's C API, in its header:
+
+| | C meets it inside the package | In the C API |
+|---|---|---|
+| Function | `c fn on_row(...)`: C calls it through a pointer ([Callbacks](#callbacks)) | `export c fn tally_new(...)`: C calls it by name |
+| Struct | `c struct Vertex { ... }`: has C's layout | `export c struct Point { ... }`: its fields are in the header |
+| Constant | | `export c const TALLY_OK: i32 = 0` |
+
+`export` works from any module: `public` in `kova.toml` says only what other Kova packages import. `pub` is independent too, and comes first: `pub export c fn`, `pub c struct`. `c` isn't reserved: `let c = 1` is legal.
+
+`export c fn` adds a C entry point to an ordinary function, which Kova code and tests still call normally. It is a free function (the `attach` rule doesn't apply), and its written name is the C symbol. Prefix it yourself with the package's `name` from `kova.toml` and an underscore to avoid collisions, as in `tally_new` for `name = "tally"`. A reserved C library name such as `write` is `export-name`.
 
 | Kova parameter or result | C header | Meaning |
 |---|---|---|
-| `n: u32`, `p: Point` (`export struct`) | `uint32_t n`, `Point p` | by value |
+| `n: u32`, `p: Point` (`export c struct`) | `uint32_t n`, `Point p` | by value |
 | `x: T` (your struct or enum) | `const T *x` | borrowed; C sees an opaque struct |
 | `x: mut T`, `out: mut u64` | `T *x`, `uint64_t *out` | borrowed, writable |
 | `x: own T` | `T *x` | C gives it up; it is dropped unless the body moves it on |
@@ -177,17 +188,17 @@ Every named function, method, `export fn`, `cleanup` or `test` whose own body ca
 | `x: ?T`, returns `?T` (your type) | same pointer | NULL is `null`; `mut ?T` is rejected |
 | `s: String`, `xs: []u64`, `buf: mut []u8` | pointer plus `s_len`, `xs_len`, `buf_len` | slices of numbers or `bool` |
 | `buf: ?Ptr<u8>`, `len: usize` | `uint8_t *buf`, `size_t len` | nullable buffer; the pointer type does not express `const` |
-| `ctx: ?AnyPtr`, `f: export fn(?AnyPtr, []u8)` | `void *ctx`, `void (*f)(void *, const uint8_t *, size_t)` | raw pointer, C function pointer |
+| `ctx: ?AnyPtr`, `f: c fn(?AnyPtr, []u8)` | `void *ctx`, `void (*f)(void *, const uint8_t *, size_t)` | raw pointer, C function pointer |
 | `io: std::Io`, last | nothing | C's call gives the real `io` ([Exports with io](#exports-with-io)) |
 
 - NULL for a parameter without `?` panics at the entry, naming the parameter. For a nullable input buffer, pass `?Ptr<u8>` and an explicit length, not `?[]u8`. Define what NULL means in your API and check it before reading. Use `[]u8` if the caller can always pass a non-null pointer and you want `const` in the header.
-- An `export fn` can't return `T!E`, `String` or a slice (`export-type`): return a status and write results through `mut` parameters or a caller's `mut []u8`. A number, `bool` or `export struct` is returned as a copy, also when written `in` a parameter; no other result can be `in` one.
-- `export struct` has C layout and is copied: fields are numbers, `bool` or other `export struct`s, at least one.
-- `export const TALLY_OK: i32 = 0` becomes `#define TALLY_OK INT32_C(0)`. Fixed-width integers only; the name starts with the package name in capitals (`export-name`).
-- Where C takes a function pointer, pass an `export fn` by name: `c::qsort(mut xs, xs.len(), 4, compare_i32)`.
-- To call a function pointer C hands you, declare the parameter or field as `export fn(...)` (`?export fn(...)` if NULL is allowed) and use `ptr::call` in a marked function (`tally_visit` below). Pass a slice as one argument in Kova; C gets its address and length as two arguments. A `ctx` that C passes back must stay valid while C holds it.
+- An `export c fn` can't return `T!E`, `String` or a slice (`export-type`): return a status and write results through `mut` parameters or a caller's `mut []u8`. A number, `bool` or `export c struct` is returned as a copy, also when written `in` a parameter; no other result can be `in` one. To give C a new object or NULL, as a constructor that may fail does, return `?T`: `return null` gives NULL.
+- A type C holds only as an opaque pointer has no mark: the header declares it from the signatures that name it. `c struct` and `export c struct` have C layout and are copied: fields are numbers, `bool` or other `c struct`s, at least one. An exported signature or an `export c struct`'s field that names a plain `c struct` is `export-type`: C's callers need its fields, so write `export c struct`.
+- `export c const TALLY_OK: i32 = 0` becomes `#define TALLY_OK INT32_C(0)`. Fixed-width integers only; the name starts with the package name in capitals (`export-name`).
+- To call a function pointer C hands you, declare the parameter or field as `c fn(...)` (`?c fn(...)` if NULL is allowed) and use `ptr::call` in a marked function (`tally_visit` below). Pass a slice as one argument in Kova; C gets its address and length as two arguments. A `ctx` that C passes back must stay valid while C holds it.
+- An `export c fn` that itself calls `c::...` or `ptr::call` has its [C call mark](#c-call-marks) on the line above, as `tally_visit` does; one that only calls Kova has none.
 
-An `export fn` in a `.test.kova` file can serve as a test callback but doesn't appear as a library symbol or in the generated header. A package with no `main` and a non-test `export fn` in a public module builds as a C library (`kova doc cli#build-outputs`):
+A package with no `main` and an `export c fn` builds as a C library (`kova doc cli#build-outputs`). A `.test.kova` file exports nothing (`export-place`):
 
 ```kova
 import std::ptr
@@ -196,25 +207,25 @@ struct Tally {
     values: List<u8>,
 }
 
-export fn tally_new(values: []u8) Tally {
+export c fn tally_new(values: []u8) Tally {
     return Tally{ values: values.clone() }
 }
 
 // The callback borrows the bytes for the duration of the call.
 #c(thread_bound)
-export fn tally_visit(t: Tally, f: export fn(?AnyPtr, []u8), ctx: ?AnyPtr) {
+export c fn tally_visit(t: Tally, f: c fn(?AnyPtr, []u8), ctx: ?AnyPtr) {
     ptr::call(f, ctx, t.values)
 }
 
 // Returns -1 when there is no first byte.
-export fn tally_first(buf: ?Ptr<u8>, len: usize) i32 {
+export c fn tally_first(buf: ?Ptr<u8>, len: usize) i32 {
     if buf == null || len == 0 {
         return -1
     }
     return i32(ptr::read(buf))
 }
 
-export fn tally_free(t: own ?Tally) {}
+export c fn tally_free(t: own ?Tally) {}
 ```
 
 `tally.h` then declares (guards, includes and doc comments left out):
@@ -227,11 +238,11 @@ int32_t tally_first(uint8_t *buf, size_t len); /* buf may be NULL */
 void tally_free(Tally *t); /* t may be NULL */
 ```
 
-A public module's `export const` of integer type appears in the generated C header as a typed macro. Its name starts with the uppercased package name and `_`, and cannot collide with a standard C or POSIX macro (`export-name`).
+An `export c const` appears in the generated C header as a typed macro. Its name starts with the uppercased package name and `_`, and cannot collide with a standard C or POSIX macro (`export-name`).
 
-An `export fn` name cannot be `main`, a C or C++ keyword, end in `_t`, or collide with a standard header macro. In a public module, it also cannot take a reserved library symbol or begin with `posix_` or `pthread_`.
+An `export c fn` name cannot be `main`, a C or C++ keyword, end in `_t`, collide with a standard header macro, take a reserved library symbol or begin with `posix_` or `pthread_`. A `c fn`, whose name C never sees, only can't be `main`.
 
-Two `export fn` types match only if their signatures match, including nullability and parameter modes, even if C would spell them alike. A matching C callback typedef and `export fn` type can pass across the boundary without a cast, but are distinct as type arguments. Test a nullable function pointer against `null`; don't compare two function pointers for identity.
+Two `c fn(...)` types match only if their signatures match, including nullability and parameter modes, even if C would spell them alike. A matching C callback typedef and `c fn(...)` type can pass across the boundary without a cast, but are distinct as type arguments. Test a nullable function pointer against `null`; don't compare two function pointers for identity.
 
 C can call a library export first from any host thread, including concurrent calls. Runtime threads started by the outermost export call are joined before it returns.
 
@@ -239,9 +250,45 @@ A call from C into an export costs a few nanoseconds and no system call: about 7
 
 A panic in a library, NULL at the entry included, prints its message and line to standard error and aborts the host process with `SIGABRT`, as a crashing C library would. There is no status to catch it by.
 
+## Callbacks
+
+Where C takes a function pointer, pass a `c fn` by name; an `export c fn` with no `io` works too:
+
+```c c.h
+#include <stdlib.h>
+```
+
+```kova
+import c
+import std::ptr
+
+// `qsort` declares both parameters `const void *`: each is a pointer to an item.
+c fn compare_i32(a: Ptr<i32>, b: Ptr<i32>) i32 {
+    let x: i32 = ptr::read(a)
+    let y: i32 = ptr::read(b)
+    if x < y {
+        return -1
+    }
+    return i32(x > y)
+}
+
+#c(never_blocks)
+pub fn sort(xs: mut []i32) {
+    c::qsort(mut xs, xs.len(), 4, compare_i32)
+}
+```
+
+- **C's `void *`**: declare the type it really points to, since C's `void *` matches any pointer. A context you passed as `mut count` is `count: mut u64`, or `state: mut Counter` for a struct of yours; one C may pass as NULL is `?Ptr<u64>`; one you only hand on is `?AnyPtr`.
+- **C's `const void *`**: `state: Counter`, without `mut`, reads a struct of yours. Of a number it is `a: Ptr<i32>`, as above: `a: i32` would be C's `int`, passed by value.
+- Any other parameter has the type `c.h` gives it by the table in [Calling C](#calling-c): `const char *` is `?Ptr<u8>`, `int` is `i32`. A mismatch is `type-mismatch`, whose fix gives the declaration to write.
+- A `c fn` needs a [C call mark](#c-call-marks) only if its own body calls `c::...` or `ptr::call`.
+- It takes no `io` (`export-io`). A callback that needs I/O records what it needs into its context, and its caller does the I/O after C returns.
+- A `c fn` that its module never passes to C is `c-callback`: write `export c fn` if C calls it by name, or remove `c`. A direct call, or a use in a test, doesn't count. A `pub c fn` isn't checked, since another module may pass it.
+- A `c fn` in a `.test.kova` file is a test's callback.
+
 ## Exports with io
 
-An `export fn` that reaches files, the network, clocks or processes takes `io: std::Io` last, as `main` does. The header leaves it out: C's call gives the function the real `io`, which has no time limit and no stop. A Kova caller, a test included, calls the same function as any other and passes its own `io`, so a test runs the library's own body on a simulated world (`kova doc tests#simulated-worlds`). A store that C programs share, one file a key:
+An `export c fn` that reaches files, the network, clocks or processes takes `io: std::Io` last, as `main` does. The header leaves it out: C's call gives the function the real `io`, which has no time limit and no stop. A Kova caller, a test included, calls the same function as any other and passes its own `io`, so a test runs the library's own body on a simulated world (`kova doc tests#simulated-worlds`). A store that C programs share, one file a key:
 
 ```kova
 import std
@@ -257,14 +304,14 @@ fn (s: Stash).put(key: String, value: []u8, io: std::Io) !std::IoError {
     try (own draft).finish(io)
 }
 
-export fn stash_open(dir: String) Stash {
+export c fn stash_open(dir: String) Stash {
     return Stash{ dir: dir.clone() }
 }
 
-export fn stash_close(s: own Stash) {}
+export c fn stash_close(s: own Stash) {}
 
 // 0, or -1 when the value can't be stored.
-export fn stash_put(s: Stash, key: String, value: []u8, io: std::Io) i32 {
+export c fn stash_put(s: Stash, key: String, value: []u8, io: std::Io) i32 {
     let done: !std::IoError = s.put(key, value, io)
     if done.error != null {
         return -1
@@ -293,7 +340,7 @@ test "put replaces the value whole" (sim: testing::World) {
 }
 ```
 
-- Only C's call by name gives the `io`, so Kova code can't hand C a way back to the real one: such a function is no function pointer, ours or C's, and Kova neither calls `c::stash_put` nor passes its address (`c-callback`); an `export fn` the header doesn't show, of a test file or of a module `public` doesn't list, takes no `io` (`export-io`), as C calls it only through a pointer. A callback that needs I/O records what it needs into its context, and its caller does the I/O after the C call returns.
+- Only C's call by name gives the `io`, so Kova code can't hand C a way back to the real one: such a function is no function pointer, ours or C's, and Kova neither calls `c::stash_put` nor passes its address (`c-callback`), and a [`c fn`](#callbacks) takes no `io` (`export-io`).
 - No other capability: derive `let cpu = io.cpu()` in the body. Tasks spawned on `io` or `cpu` end with their `taskgroup`, and the threads they ran on are joined before the outermost export call returns, so nothing runs in the host between calls.
 - The `io` costs at most about 1 ns more at the entry (7 instructions on x86-64), two words set to zero on the stack; nothing is set up per call.
 

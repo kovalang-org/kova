@@ -38,7 +38,9 @@ Retired `control-flow/branch_let_guards`, `control-flow/err_branch_let_only_use`
 
 Retired `modules/err_manifest`: a manifest's `targets` line, which it holds, is no error now, and the advice for an unknown line names that key.
 
-The retained checks cover 532 cases.
+Retired `c-abi/c_asm`, `c-abi/c_call_mark_callbacks`, `c-abi/c_call_mark_handoff_entries`, `c-abi/c_call_mark_reach`, `c-abi/c_callback_char`, `c-abi/c_callback_null_pointees`, `c-abi/c_constructor_heap`, `c-abi/c_constructors`, `c-abi/c_entry_float_saves`, `c-abi/c_entry_narrow_stack`, `c-abi/c_inline_sources`, `c-abi/c_library`, `c-abi/c_library_dlclose`, `c-abi/c_library_sections`, `c-abi/c_library_sections_thread`, `c-abi/c_long_double_records`, `c-abi/c_name_adapters`, `c-abi/c_name_public_bridge`, `c-abi/c_name_public_callbacks`, `c-abi/c_name_public_roles`, `c-abi/c_narrow_args_program`, `c-abi/c_other_target_build`, `c-abi/c_test_constructor_export`, `c-abi/c_threaded_io_note`, `c-abi/c_zero_width_bitfield_disputed`, `c-abi/c_zero_width_bitfield_unions`, `c-abi/err_c_callback_char`, `c-abi/err_c_defined_twice`, `c-abi/err_c_lib_defined_twice`, `c-abi/err_c_link_std_names`, `c-abi/err_c_name_runtime`, `c-abi/err_export_c`, `c-abi/err_export_handles`, `c-abi/err_export_io`, `c-abi/err_export_optional_byte_slice`, `c-abi/err_iterator_c_interface_export`, `c-abi/export_const`, `c-abi/export_host_locks`, `c-abi/export_slices`, `control-flow/err_iterators`, `expressions/math_library`, `memory/err_cycle_walks`, `memory/err_recursive_export`, `memory/record_snapshot_raw_reads`, `modules/err_export`, `modules/err_export_macro`, `modules/err_export_prefix`, `modules/err_type_alias_declarations`, `modules/export_names`, `modules/export_none`, `modules/export_unlisted`, `native/native_marked_kova_callback`, `native/unrolled_loop_state`, `programs/calc`, `tooling/err_export_optional_mut_parameter`, `tooling/err_export_optional_mut_parameter_existing_len`: what is declared for C is spelled `export c fn`, `c fn` and so on now, so their files changed.
+
+The retained checks cover 476 cases.
 
 ## Reading the index
 
@@ -47,11 +49,11 @@ The retained checks cover 532 cases.
 | Command shape | Equal | Prerequisite state |
 | --- | ---: | ---: |
 | Explicit `tests.txt` check | 3 | 16 |
-| Default release check | 38 | 460 |
+| Default release check | 38 | 404 |
 | Formatter writes | 16 | 0 |
-| Format probe | 523 | 0 |
+| Format probe | 467 | 0 |
 
-All 580 equality results and 476 prerequisites include the full reference observation. Only the resulting files are required to match at prerequisites. The two later formatter writes in `tooling/fmt_range_pattern` are health checks, not equality results. The separately pinned warm-array comparison and the rules for missing checked-body evidence still apply.
+All 524 equality results and 419 prerequisites include the full reference observation. Only the resulting files are required to match at prerequisites. The two later formatter writes in `tooling/fmt_range_pattern` are health checks, not equality results. The separately pinned warm-array comparison and the rules for missing checked-body evidence still apply.
 
 `-` means empty bytes. Other stdout, stderr and bodies cells are SHA-256 keys into `streams.tsv.xz`: each line is the key, a tab and a JSON string encoding the exact UTF-8 bytes. Only `world` and `cache` observations were removed from checked-bodies v3. To inspect a stream from this directory:
 
@@ -65,8 +67,8 @@ xzcat streams.tsv.xz | grep "^$key" | cut -f2- | python3 -c 'import json,sys; sy
 ## Cross-checks
 
 - All 20 explicit checks agree with their snapshot sections. `tooling/other_target` reports the invalid `linux-amd64` spelling on stderr with exit 2. The other checks have empty stderr.
-- Of 498 default checks, 288 succeed silently. The other 210 report the default snapshot diagnostics, without the `fix of` reports that `test --fixes` adds.
-- Only `tooling/err_format_first_line` reports a format diagnostic. The other 522 probes are silent. Only `modules/dev_unused_imports` prints warnings on both formatter writes.
+- Of 442 default checks, 247 succeed silently. The other 195 report the default snapshot diagnostics, without the `fix of` reports that `test --fixes` adds.
+- Only `tooling/err_format_first_line` reports a format diagnostic. The other 466 probes are silent. Only `modules/dev_unused_imports` prints warnings on both formatter writes.
 - `modules/err_import_apply` adds three imports, `modules/err_import_apply_unused` removes unused imports in three files and `tooling/err_apply_in_copy` adds `own`. The next check sees each repair, the fresh formatter copy does not. `modules/err_import_apply_words` declines the repair without writing.
 - Both observations in `c-abi/c_cc_unstartable` preserve the bytes of `cc` and `not-a-program` without their executable bits. `c-abi/err_c_left_out_link` records a regular copy of the linked header. The cwd link above is the only scratch change.
 

@@ -33,7 +33,7 @@ fn value() f64 {
 }
 '''
     entry = '''
-export fn cached_value() f64 {
+export c fn cached_value() f64 {
     return value()
 }
 ''' if library else '''

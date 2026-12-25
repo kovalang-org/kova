@@ -1,5 +1,5 @@
-// Calls the library of this case through cbs.h: a sort whose comparator, an `export fn` of a
-// module that isn't public, C reaches only through the pointer the library gave `qsort`; a
+// Calls the library of this case through cbs.h: a sort whose comparator, a `c fn`,
+// C reaches only through the pointer the library gave `qsort`; a
 // context passed as it is; and a NULL where a raw pointer that isn't optional is taken, in a
 // child process.
 #include <signal.h>

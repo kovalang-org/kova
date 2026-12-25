@@ -127,7 +127,7 @@ def addresses():
         'struct Holder {\n    owner: Owner,\n    f: fn(i32) i32,\n    item: Item,\n}\n'
     need = 'import std\n\nfn need<T: std::AnyThread>(_: T, _: T) u32 {\n    return 1\n}\n\nfn (h: Holder).go(o: Holder) u32 {\n    return need(h, o)\n}\n'
     item = WITH_POINTER.replace('n: u32', 'f: ?fn(i32) i32')
-    yield far('holds functions', need, owner, item, ('one is of C', [('    f: ?fn', '    f: ?export fn')], ()), ('one is a pointer', [('    f: ?fn(i32) i32', '    f: ?Ptr<u8>')], 'unmet-constraint'))
+    yield far('holds functions', need, owner, item, ('one is of C', [('    f: ?fn', '    f: ?c fn')], ()), ('one is a pointer', [('    f: ?fn(i32) i32', '    f: ?Ptr<u8>')], 'unmet-constraint'))
 
 
 def traps():

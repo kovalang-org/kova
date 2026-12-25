@@ -388,7 +388,7 @@ def c_side():
     calls = asks.replace('pub fn', '#c(never_blocks)\npub fn').replace('c::LIMIT', 'u32(c::got())')
     rand = 'int rand(void);\nint got(void) { return rand(); }\n'
     weighs = 'import c\n\n#c(never_blocks)\npub fn weight() u32 {\n    return u32(c::weight())\n}\n'
-    valued = ('import c\nimport dep\nimport std::ptr\n\nfn pick() export fn(i32) i32 {\n    return c::in\n}\n\n#c(never_blocks)\npub fn limit() u32 {\n'
+    valued = ('import c\nimport dep\nimport std::ptr\n\nfn pick() c fn(i32) i32 {\n    return c::in\n}\n\n#c(never_blocks)\npub fn limit() u32 {\n'
               '    return u32(ptr::call(pick(), 6)) + dep::weight()\n}\n')
     reached = calls.replace('c::got()', 'c::in(6)')
     inline, unused = 'static inline int in(int a) { return a + 1; }\n', '\n#c(never_blocks)\nfn unused() i32 {\n    return c::in(1)\n}\n'

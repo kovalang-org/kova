@@ -87,7 +87,7 @@ There are two modes. No flag is development; `--release` is the production build
 | Unformatted files | rewritten in place and listed (`formatted  main.kova`) | `format` error; no automatic reformatting |
 | `let`/`var` missing a required type annotation | type written after a clean check (`typed  main.kova`) | `untyped-local` error; no automatic type insertion |
 | Warnings (unused names, `unchanged-mut`, ...) | printed; the build continues | errors |
-| Errors in bodies no `main`, `export fn` or (in `check` and `test`) test reaches | warnings | errors |
+| Errors in bodies no `main`, `export c fn` or (in `check` and `test`) test reaches | warnings | errors |
 | `debug_print` | allowed | `debug-print-release` |
 | Generated code | fast to compile | optimised |
 
@@ -138,7 +138,7 @@ Integer overflow then wraps, as `+%` does (`i64.MIN / -1` is `i64.MIN`), and eve
 Outputs are named after `name` in `kova.toml` (or the standalone file name without `.kova`):
 
 - **Program** (root module has `fn main`): the executable `<name>`.
-- **C library** (no `main`, and a non-test `export fn` in a public module): `lib<name>.a`, `lib<name>.so` (`lib<name>.dylib` on macOS) and `<name>.h`. The header declares the exports and the types they name; its first lines give the link flags, as `// Link lib<name>.a with -lm, or lib<name>.so.` See `kova doc c-abi#exports`.
+- **C library** (no `main`, and an `export c fn` in any module): `lib<name>.a`, `lib<name>.so` (`lib<name>.dylib` on macOS) and `<name>.h`. The header declares the exports and the types they name; its first lines give the link flags, as `// Link lib<name>.a with -lm, or lib<name>.so.` See `kova doc c-abi#exports`.
 - **Program in `cmd/<name>/`**: the executable `<name>`, beside the package's own outputs. `<name>` may be the package's name if the root module has no `fn main`.
 - **Kova-only library with no programs**: `kova build` checks it and exits 0 without writing outputs. Use it through `[deps]` in another package.
 

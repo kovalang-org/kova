@@ -10,13 +10,13 @@ name = "float_loop"
 version = "0.1.0"
 TOML
 cat >src/float_loop.kova <<'KOVA'
-export struct Terms {
+export c struct Terms {
     a: f64,
     b: f64,
     c: f64,
 }
 
-export fn last_term(terms: Terms, passes: usize) f64 {
+export c fn last_term(terms: Terms, passes: usize) f64 {
     var last: f64 = 7.0
     for _ in 0..<passes {
         last = (terms.a + terms.b) + terms.c

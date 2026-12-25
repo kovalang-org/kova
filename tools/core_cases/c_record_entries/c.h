@@ -51,7 +51,7 @@ big_scale_fn get_big_scale(void);
 // The program's exports, as C sees them; 0 when every result is right.
 int32_t check_exports(void);
 
-// C functions given `export fn` types: one the side file wraps, and one the program
+// C functions given `c fn` types: one the side file wraps, and one the program
 // forwards to, after a text operand.
 static inline struct words words_neg(struct words w) { return (struct words){-w.x, -w.y}; }
 struct pair pair_after_text(const char *text, size_t len, struct pair p);

@@ -218,7 +218,7 @@ assert invoke('run', '--release', 'cmd/migrate', cwd=app, code=42) == ('', '')
 assert invoke('build', '--release', 'cmd/migrate', cwd=app) == ('kova-out/release/migrate\n', '')
 assert 'src/foreign/foreign.kova' in invoke('check', cwd=app, code=1)[0]
 (app / 'src/foreign/foreign.kova').unlink()
-put('app/src/exports.kova', 'export fn walkup_price() i32 {\n    return 42\n}\n')
+put('app/src/exports.kova', 'export c fn walkup_price() i32 {\n    return 42\n}\n')
 # The shared library is a `.dylib` on macOS. The first library build on Linux compiles the
 # runtime's C for it, about 10 CPU seconds, which a loaded machine can stretch past the 30 s the
 # quick commands get.
@@ -356,7 +356,7 @@ user = put('twin_user/kova.toml', 'name = "twin_user"\nversion = "0.1.0"\n\n[dep
 put('twin_user/src/main.kova', 'import twin\n\nfn main() u8 {\n    return twin::answer()\n}\n')
 assert invoke('run', cwd=user, code=42) == ('', '')
 shared = 'dylib' if sys.platform == 'darwin' else 'so'
-put('twin/src/twin.kova', 'export fn twin_answer() u8 {\n    return 42\n}\n\npub fn answer() u8 {\n    return twin_answer()\n}\n')
+put('twin/src/twin.kova', 'export c fn twin_answer() u8 {\n    return 42\n}\n\npub fn answer() u8 {\n    return twin_answer()\n}\n')
 for mode, flags in [('dev', ()), ('release', ('--release',))]:
     assert invoke('build', *flags, cwd=twin) == (
         ''.join(f'kova-out/{mode}/{name}\n' for name in ('libtwin.a', f'libtwin.{shared}', 'twin.h', 'twin')), '')

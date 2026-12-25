@@ -122,7 +122,7 @@ cat > "$scratch/unnamed/src/internal/carrier.test.kova" <<'KOVA'
 import c
 import std::testing
 
-export fn abi_unnamed_back(input: c::struct_abi_unnamed) c::struct_abi_unnamed {
+c fn abi_unnamed_back(input: c::struct_abi_unnamed) c::struct_abi_unnamed {
     var v: c::struct_abi_unnamed = input
     v.value = v.value * 2.0
     return v
@@ -192,13 +192,13 @@ cat > "$scratch/pure/entry.test.kova" <<'KOVA'
 import std::ptr
 import std::testing
 
-export fn echo_number(n: i32) i32 {
+c fn echo_number(n: i32) i32 {
     return n
 }
 
 #c(never_blocks)
 test "a written export type takes no C toolchain" {
-    let f: export fn(i32) i32 = echo_number
+    let f: c fn(i32) i32 = echo_number
     testing::expect(ptr::call(f, i32(-19)) == -19)
 }
 KOVA
@@ -332,11 +332,11 @@ C
 cat > "$scratch/callback-main/src/main.kova" <<'KOVA'
 import c
 
-export fn score(a: i32, b: i32, c_value: i32, d: i32, e: i32, f: i32, byte: u8, fraction: f64) i32 {
+c fn score(a: i32, b: i32, c_value: i32, d: i32, e: i32, f: i32, byte: u8, fraction: f64) i32 {
     return a + b + c_value + d + e + f + i32(byte) + i32(fraction * 2.0)
 }
 
-export fn echo_byte(byte: u8) u8 {
+c fn echo_byte(byte: u8) u8 {
     return byte
 }
 
@@ -358,7 +358,7 @@ if $apple; then static_cc=$PROBE_CC; fi
 mkdir -p "$scratch/pure-main/src/callback"
 printf 'name = "pure_main"\nversion = "0.1.0"\n' > "$scratch/pure-main/kova.toml"
 cat > "$scratch/pure-main/src/callback/score.kova" <<'KOVA'
-pub export fn score(n: i8) i32 {
+pub c fn score(n: i8) i32 {
     return i32(n) + 42
 }
 KOVA
@@ -368,7 +368,7 @@ import pure_main::callback
 
 #c(never_blocks)
 fn main() {
-    let f: export fn(i8) i32 = callback::score
+    let f: c fn(i8) i32 = callback::score
     if ptr::call(f, -19) != 23 {
         panic("bad callback result")
     }

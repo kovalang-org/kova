@@ -9,7 +9,7 @@ from kova_output import TIMED_OUT, blockers, test_report
 
 SOURCE = 'p.test.kova'
 TEST = re.compile(rb'^test "(p|same call)" (?:\{|\()', re.M)
-NONLOCAL = re.compile(rb'^(?:export\b|#|fn main\(|import (?!std(?:\n|::)))', re.M)
+NONLOCAL = re.compile(rb'^(?:export\b|c (?:fn|struct)\b|#|fn main\(|import (?!std(?:\n|::)))', re.M)
 THREAD = re.compile(rb'\bspawn\s')
 MODES = {
     'heap': (CHECKED_HEAP,),

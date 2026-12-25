@@ -183,7 +183,7 @@ COMPUTED = {
     },
     'layout': {
         'carried': (96, 0, '5c59de34ac4965d86e36079b805792c1690e841a2e6685defe3fc8d8db12d193'),
-        'c_layouts': (30, 0, 'b48ea10084f0f3e74ae50328d157a17286353c733571d4a2b4a7df6ee40e7282'),
+        'c_layouts': (30, 0, '4b851b4af6805435dd23336e5857a588cee69a50e13d6f54c6683a5cc2509515'),
     },
     'places': {
         'places': (240, 0, 'fdb1ae98be74917e06eade6044215242bbf5912328827ce4bafc7c473570e4a2'),
@@ -202,10 +202,10 @@ COMPUTED = {
         'lifetimes': (1, 75, 'fbabc35b2d59a180c2478b9827ffeeca3ba65bd289c562686d99fd34c5e70c44'),
     },
     'c-calls': {
-        'callees': (528, 0, 'a65091cf635dc33b0ab5af0795dbfac1f7f2fe50e282fabbb4c4b96e598157f9'),
+        'callees': (528, 0, '40c813be598201f5052702573a40475152e25a45d11c28fae885b30bf2f9cfb1'),
     },
     'c-hosts': {
-        'exports': (432, 5, '75c64832bb4b25af405c35fb949bde92d4949d508c045d94a6dc76829e72362f'),
+        'exports': (432, 5, 'b1e8833b022af19107a582aac9ba841e8c38948dba51e7cb79f5486253d2deb2'),
     },
     'entries': {
         'routes': (14, 47, '4d8027dc7c958972253312db49693d88c079ade71aebfe4db0e29bf9fddfbbc0'),

@@ -2,11 +2,12 @@
 import std
 import std::mem
 import kova_compiler::ast
+import kova_compiler::diag
 import kova_compiler::lexer
 
-// Where `export` was written and whether `pub` followed it.
-pub struct ExportPrefix {
-    pub at: u32,
+// What stands before a declaration for C, and whether `pub` was among it.
+pub struct ForeignPrefix {
+    pub side: ast::ForeignSide,
     pub public: bool = false,
 }
 
@@ -22,8 +23,8 @@ pub struct MemberMark {
     pub marked: bool,
 }
 
-// Reads an export prefix or a foreign spelling of it before a declaration.
-pub fn (p: mut Parser)->export_prefix() ?ExportPrefix!Error {
+// Reads `export c` or `c` before a declaration, or a foreign spelling of it.
+pub fn (p: mut Parser)->foreign_prefix() ?ForeignPrefix!Error {
     let kw: Token = p->peek()
     if p.is_word(kw, "extern") {
         return try p->extern_habit()
@@ -35,62 +36,100 @@ pub fn (p: mut Parser)->export_prefix() ?ExportPrefix!Error {
                 p->report_edit(
                     kw.start,
                     "export-habit",
-                    "there are no built-in functions with `@`: a function C calls is declared `export fn`",
+                    "there are no built-in functions with `@`: a function C calls by name is declared `export c fn`",
                     [kw.start, word.end],
-                    "export",
+                    "export c",
                     "",
                 )
                 p->advance()
                 p->advance()
-                return ExportPrefix{ at: kw.start, .. }
+                return ForeignPrefix{ side: ast::ForeignSide.exported(kw.start), .. }
             }
             p->report(
                 kw.start,
                 "export-habit",
-                "there is no `@export`: a function C calls is declared `export fn`, and C calls it by its own name",
-                "remove this line, and write `export` before the function's `fn`",
+                "there is no `@export`: a function C calls is declared `export c fn`, and C calls it by its own name",
+                "remove this line, and write `export c` before the function's `fn`",
             )
             p->skip_statement()
             return null
         }
     }
-    if !p.is_keyword(kw, "export") {
+    let begins: bool = p.is_keyword(kw, "export") || p.begins_for_c(p.pos)
+    if !begins {
         return null
     }
-    p->advance()
-    let next: Token = p->peek()
-    let public: bool
-    if p.is_keyword(next, "pub") {
-        let following: Token = p->peek_next()
-        let what: String
-        if following.tag == Tag.KwStruct {
-            what = "see the struct, `export` that C has it too"
-        } else if p.is_keyword(following, "const") {
-            what = "see the constant, `export` that C has it too"
+    // The words are read in any order, and the edit puts them in theirs.
+    var public = false
+    var exported = false
+    var c = false
+    var misplaced = false
+    var last: Token = kw
+    for {
+        let word: Token = p->peek()
+        if p.is_keyword(word, "pub") && !public {
+            public = true
+            misplaced = true
+        } else if p.is_keyword(word, "export") && !exported {
+            exported = true
+            misplaced = misplaced || c
+        } else if p.is_word(word, "c") && !c {
+            c = true
         } else {
-            what = "see the function, `export` that C calls it too"
+            break
+        }
+        last = word
+        p->advance()
+    }
+    let side = ast::ForeignSide.of(kw.start, exported, c)
+    let written: String = side.header.words()
+    p->async_prefix()
+    let after: Token = p->peek()
+    if misplaced {
+        let what: String
+        if after.tag == Tag.KwStruct {
+            what = "struct"
+        } else if p.is_keyword(after, "const") {
+            what = "constant"
+        } else {
+            what = "function"
+        }
+        let order: String
+        let code: String
+        let why: String
+        if !public {
+            order = "`${written}`"
+            code = written.clone()
+            why = "`export` says that C's header has the ${what}, and `c` that C is whom it is for"
+        } else {
+            order = "`pub`, then `${written}`"
+            code = "pub ${written}"
+            why = "`pub` says which modules see the ${what}, and `${written}` that C has it too"
         }
         p->report_edit(
             kw.start,
             "export-pub",
-            "`pub` comes first, then `export`: `pub` says which modules ${what}",
-            [kw.start, next.end],
-            "pub export",
+            "the words before `${p.text(after)}` go in the order ${order}: ${why}",
+            [kw.start, last.end],
+            code,
             "",
         )
-        p->advance()
-        public = true
-    } else {
-        public = false
     }
-    p->async_prefix()
-    let after: Token = p->peek()
     if p.is_word(after, "type") {
         p->report(
             kw.start,
             "export-place",
             "a type alias is another name for a Kova type, not a declaration for C",
-            "remove `export`; name the alias in the signature of an `export fn` if its type can cross to C",
+            "remove `${written}`; name the alias in the signature of an `export c fn` if its type can cross to C",
+        )
+        return null
+    }
+    if p.is_keyword(after, "const") && !exported {
+        p->report(
+            kw.start,
+            "export-place",
+            "C reads a constant only from the library's header, where `export` puts it, so there is no `c const`",
+            "write `export c const` to put it in the header, or remove `c`",
         )
         return null
     }
@@ -100,49 +139,101 @@ pub fn (p: mut Parser)->export_prefix() ?ExportPrefix!Error {
         || p.is_keyword(after, "const")
         || p.is_keyword(after, "iterator")
     ) {
-        return ExportPrefix{ at: kw.start, public: public }
+        return ForeignPrefix{ side: side, public: public }
+    }
+    let goes: String
+    if exported {
+        goes = "`${written}` goes on a function C calls by name, or a struct or a constant it reads"
+    } else {
+        goes = "`c` goes on a function C calls through a pointer, or a struct with C's layout"
     }
     if p.is_keyword(after, "interface") {
         p->report(
             kw.start,
             "export-place",
-            "`export` goes on a function C calls, and an interface isn't exported in the first version",
-            "remove `export`",
+            "${goes}, and C has no interfaces",
+            "remove `${written}`",
         )
     } else if after.tag == Tag.KwTest {
         p->report(
             kw.start,
             "export-place",
-            "a test is never called, by C either: `export` goes on a function C calls",
-            "remove `export`",
+            "a test is never called, by C either: ${goes}",
+            "remove `${written}`",
         )
     } else if after.tag == Tag.KwEnum {
         p->report(
             kw.start,
             "export-place",
-            "`export` goes on a function C calls, and an enum isn't exported in the first version: C sees an enum as an integer, which an `export fn` takes or returns",
-            "remove `export`",
+            "${goes}, and an enum isn't one in the first version: C holds an enum as a handle, or gets a number that stands for it",
+            "remove `${written}`",
         )
     } else {
         p->report(
             kw.start,
             "syntax",
-            "expected `fn`, `struct` or `const` after `export`, found ${p.describe(after)}",
-            "`export` goes before the `fn` of a function C calls, or the `const` of an integer C reads, at the top level of a file",
+            "expected `fn`, `struct` or `const` after `${written}`, found ${p.describe(after)}",
+            "${goes}, at the top level of a file",
         )
     }
     return null
 }
 
-fn (p: mut Parser)->extern_habit() ?ExportPrefix!Error {
+// Whether the file holds an `export c` declaration.
+pub fn publishes_to_c(text: String, tokens: []Token) bool {
+    var export_ = false
+    for t in tokens {
+        let word: String = text[usize(t.start)..<usize(t.end)]
+        if export_ && t.tag == Tag.Ident && word == "c" {
+            return true
+        }
+        export_ = t.tag == Tag.Keyword && word == "export"
+    }
+    return false
+}
+
+// Whether the token at `i` is the `c` of a declaration. `c` is no reserved word: only the word that
+// begins one, or that goes before it, says so.
+pub fn (p: Parser).begins_for_c(i: usize) bool {
+    if i + 1 >= p.tokens.len() || !p.is_word(p.tokens[i], "c") {
+        return false
+    }
+    let next: Token = p.tokens[i + 1]
+    match next.tag {
+        Tag.KwFn, Tag.KwStruct, Tag.KwEnum, Tag.KwTest => return true
+        Tag.Keyword => {
+            for word in ["const", "iterator", "interface", "pub", "export"] {
+                if p.text(next) == word {
+                    return true
+                }
+            }
+            return false
+        }
+        _ => return p.is_word(next, "type")
+    }
+}
+
+fn (p: mut Parser)->extern_habit() ?ForeignPrefix!Error {
     for {
         let kw: Token = p->peek()
         if !p.is_word(kw, "extern") {
-            return try p->export_prefix()
+            return try p->foreign_prefix()
         }
         var i: usize = p.pos + 1
         if p.tokens[i].tag == Tag.String {
             i += 1
+        }
+        if p.tokens[i].tag == Tag.KwStruct {
+            p->report_edit(
+                kw.start,
+                "export-habit",
+                "there is no `extern`: a struct with C's layout is declared `c struct`, and one whose fields the package's header shows `export c struct`",
+                [kw.start, p.tokens[i].end],
+                "c struct",
+                "",
+            )
+            p.pos = i
+            return ForeignPrefix{ side: ast::ForeignSide.of(kw.start, false, true), .. }
         }
         let block: bool = p.tokens[i].tag == Tag.Lbrace
         if !block && p.tokens[i].tag != Tag.KwFn {
@@ -174,24 +265,25 @@ fn (p: mut Parser)->extern_habit() ?ExportPrefix!Error {
         p->report_edit(
             kw.start,
             "export-habit",
-            "there is no `extern`: a function C calls is declared `export fn`, and C calls it by its own name",
+            "there is no `extern`: a function C calls by its name is declared `export c fn`, and one it calls only through a pointer `c fn`",
             [kw.start, p.tokens[i].end],
-            "export fn",
+            "export c fn",
             "",
         )
         p.pos = i
-        return ExportPrefix{ at: kw.start, .. }
+        return ForeignPrefix{ side: ast::ForeignSide.exported(kw.start), .. }
     }
 }
 
-// Marks a free, non-generic function with its `export` offset.
-pub fn (p: mut Parser)->mark_exported(f: mut ast::Fn, at: u32) {
+// Gives a free, non-generic function its side for C.
+pub fn (p: mut Parser)->mark_foreign(f: mut ast::Fn, side: ast::ForeignSide) {
+    let words: String = side.header.words()
     if f.operator != null {
         p->report(
-            at,
+            side.at,
             "export-place",
-            "an operator has no C symbol to export",
-            "remove `export` and write a named `export fn` that applies the operator",
+            "C has no name for an operator, and no pointer to one",
+            "remove `${words}`, and write a named `${words} fn` that applies the operator",
         )
         return
     }
@@ -204,38 +296,45 @@ pub fn (p: mut Parser)->mark_exported(f: mut ast::Fn, at: u32) {
             end = args
         }
         let snake: String = ast::to_snake_case(text[..<end])
+        let why: String
+        if side.header == ast::InHeader.No {
+            why = ""
+        } else {
+            why = ": its name is the C symbol"
+        }
         p->report(
-            at,
+            side.at,
             "export-place",
-            "an `export fn` is a free function: its name is the C symbol, and `${f.name.text(p.src)}` is attached to `${text}`",
-            "remove `export`, and write a free function C calls, as `export fn ${snake}_${f.name.text(p.src)}(…)`, which calls this one",
+            "${diag::an("${words} fn")} is a free function${why}, and `${f.name.text(p.src)}` is attached to `${text}`",
+            "remove `${words}`, and write a free function C calls, as `${words} fn ${snake}_${f.name.text(p.src)}(…)`, which calls this one",
         )
         return
     }
     if f.type_params.len() > 0 {
         p->report(
-            at,
+            side.at,
             "export-place",
-            "an `export fn` has one C signature, and `${f.name.text(p.src)}` has type parameters",
-            "remove `export`, and write an `export fn` for each type C calls it with, each calling this one",
+            "${diag::an("${words} fn")} has one C signature, and `${f.name.text(p.src)}` has type parameters",
+            "remove `${words}`, and write ${diag::an("${words} fn")} for each type C calls it with, each calling this one",
         )
         return
     }
-    f.exported = at
+    f.foreign = side
 }
 
-// Marks a non-generic struct with its `export` offset.
-pub fn (p: mut Parser)->mark_exported_struct(st: mut ast::Struct, at: u32) {
+// Gives a non-generic struct its side for C.
+pub fn (p: mut Parser)->mark_foreign_struct(st: mut ast::Struct, side: ast::ForeignSide) {
     if st.params.len() > 0 {
+        let word = "${side.header.words()} struct"
         p->report(
-            at,
+            side.at,
             "export-place",
-            "an `export struct` has one layout in C, under one name, and `${st.name.text(p.src)}` has type parameters",
-            "remove `export`, and write an `export struct` for each type C needs, with the fields of each",
+            "${diag::an(word)} has one layout in C, under one name, and `${st.name.text(p.src)}` has type parameters",
+            "remove `${side.header.words()}`, and write ${diag::an(word)} for each type C needs, with the fields of each",
         )
         return
     }
-    st.exported = at
+    st.foreign = side
 }
 
 // Reads `#name` with optional names or `name: "text"` arguments.
@@ -264,8 +363,8 @@ pub fn (p: mut Parser)->parse_mark() ast::Mark!Error {
             p->report(
                 hash.start,
                 "export-habit",
-                "there are no attributes: a function C calls is declared `export fn`, and C calls it by its own name",
-                "remove this line, and write `export fn`",
+                "there are no attributes: a function C calls is declared `export c fn`, and C calls it by its own name",
+                "remove this line, and write `export c fn`",
             )
             return Error.Syntax
         }
@@ -459,7 +558,7 @@ pub fn (p: mut Parser)->attach_marks(
                             d.value.public
                             && d.value.bodyless
                             && !d.value.iterator_
-                            && d.value.exported == null
+                            && d.value.foreign == null
                         )
                     }
                     _ => {}

@@ -1,4 +1,4 @@
-//! What an `export` declaration may pass and return, and the names C reads.
+//! What a declaration for C may pass and return, and the names C reads.
 
 import kova_compiler::ast
 import kova_compiler::checked
@@ -11,17 +11,51 @@ pub struct ExportSite {
     pub type_index: ?u32 = null,
 }
 
+// Whether the header can show the type `t` that a signature it declares names, itself or in the
+// signature of a function pointer. `who` says whose signature, for the error.
 pub fn (types: TypeStore).shown_in_header(
     units: []Unit,
     packages: package::Packages,
     src: diag::Source,
     at: u32,
     t: checked::Type,
+    who: String,
     names: mut Map<String, ExportSite>,
     diags: mut diag::DiagnosticList,
 ) bool {
+    let callback: ?Callback = types.exported_pointer(t)
+    if callback != null {
+        for part in types.row(generic_parameter_index(callback.func)).args {
+            if !types.shown_in_header(units, packages, src, at, part, who, mut names, mut diags) {
+                return false
+            }
+        }
+        return true
+    }
+    let to: ?checked::Type = types.pointee(t.base())
+    if to != null {
+        return types.shown_in_header(units, packages, src, at, to, who, mut names, mut diags)
+    }
     let i: ?u32 = t.base().named_index()
-    if i != null && (types.callback_handle(t) || types.export_struct(t)) {
+    if i == null {
+        return true
+    }
+    if types.shows_itself(units, i) {
+        return true
+    }
+    if types.row(i).is_hidden() {
+        types.hidden_struct(
+            units,
+            src,
+            at,
+            i,
+            "${who} names `${last_name(types.row(i).name)}`",
+            "; or remove its `c`: C then holds it as a handle",
+            mut diags,
+        )
+        return false
+    }
+    if types.callback_handle(t) || types.export_struct(t) {
         if !types.header_name(units, packages, src, at, i, mut names, mut diags) {
             return false
         }
@@ -33,6 +67,42 @@ pub fn (types: TypeStore).shown_in_header(
         }
     }
     return true
+}
+
+// Whether the struct is an `export c struct` of this package: the check of its own declaration puts
+// it in the header with what its fields name, so no use of it needs to.
+fn (types: TypeStore).shows_itself(units: []Unit, i: u32) bool {
+    let file: ?u32 = types.row(i).src.declaration_unit()
+    return (
+        types.row(i).header == ast::InHeader.Yes
+        && file != null
+        && !units[usize(file)].src.in_dependency()
+    )
+}
+
+// Reports a `c struct` where the header would have to show its fields. `or` adds another fix.
+fn (types: TypeStore).hidden_struct(
+    units: []Unit,
+    src: diag::Source,
+    at: u32,
+    i: u32,
+    what: String,
+    or: String,
+    diags: mut diag::DiagnosticList,
+) {
+    let r: TypeRow = types.row(i)
+    let file: ?u32 = r.src.declaration_unit()
+    if file == null {
+        panic("a `c struct` has a declaration file")
+    }
+    let name: String = last_name(r.name)
+    diags->add(
+        src,
+        at,
+        "export-type",
+        "${what}, a `c struct`, which has C's layout inside the package only: C's callers would not have its fields",
+        "write `export c struct ${name}`, at ${units[usize(file)].src.name}:${r.line.at()}, which puts it in the header${or}",
+    )
 }
 
 pub fn (types: TypeStore).header_name(
@@ -73,7 +143,7 @@ pub fn (types: TypeStore).header_name(
     if r.exported {
         let here: diag::Source = units[file].src
         let pkg: ?package::Package = packages.get(here.package)
-        if !here.in_dependency() || !own_header(here, pkg) {
+        if !here.in_dependency() || !in_header(r.header, here, pkg) {
             types.c_fields(here, pkg, i, mut diags)
         }
     }
@@ -92,6 +162,14 @@ pub fn (types: TypeStore).nested_names(
         let i: ?u32 = field.type.named_index()
         if !field.is_indirect && i != null && types.export_struct(field.type) {
             let child: TypeRow = types.row(i)
+            if types.shows_itself(units, i) {
+                continue
+            }
+            if child.is_hidden() {
+                let what = "the header shows the fields of `${last_name(types.row(of).name)}`, and `${field.name}` is a `${last_name(child.name)}`"
+                types.hidden_struct(units, src, field.start.at(), i, what, "", mut diags)
+                continue
+            }
             let first: ?ExportSite = names.get(last_name(child.name))
             if first != null && first.type_index == i {
                 continue
@@ -113,9 +191,14 @@ pub fn (types: TypeStore).nested_names(
     }
 }
 
-const WHAT_C_PASSES: String = "take numbers, `bool`, `String`, slices of numbers, an `export struct`, or a struct or an enum of this package, which C holds as a handle; each but `String` may be borrowed with `mut` to change"
+// What crosses to C, for a function or a function pointer with `words`, `c` or `export c`.
+pub fn what_c_passes(words: String) String {
+    return "take numbers, `bool`, `String`, slices of numbers, ${diag::an("${words} struct")}, or a struct or an enum of this package, which C holds as a handle; each but `String` may be borrowed with `mut` to change"
+}
 
-const WHAT_RETURNS: String = "return a number, a `bool`, an `export struct`, a struct or an enum of this package, which C gets a handle to, or nothing; give C the rest through a `mut` parameter it passes"
+pub fn what_returns(words: String) String {
+    return "return a number, a `bool`, ${diag::an("${words} struct")}, a struct or an enum of this package, which C gets a handle to, or nothing"
+}
 
 pub fn export_mode(p: ast::Param, sp: ParamType) ParamMode {
     let mode: ?ast::Mode = p.mode
@@ -130,6 +213,7 @@ pub fn export_mode(p: ast::Param, sp: ParamType) ParamMode {
 
 pub fn (types: TypeStore).param_kind(
     src: diag::Source,
+    words: String,
     p: ast::Param,
     sp: ParamType,
     diags: mut diag::DiagnosticList,
@@ -183,7 +267,7 @@ pub fn (types: TypeStore).param_kind(
             src,
             p.name.start,
             "export-type",
-            "an `export fn` can't borrow a `String` from C to change it: what it borrows from C to write is a buffer",
+            "${diag::an("${words} fn")} can't borrow a `String` from C to change it: what it borrows from C to write is a buffer",
             "take `${name}: mut []u8` to fill C's buffer, or `${name}: String` to read",
         )
     } else {
@@ -194,7 +278,7 @@ pub fn (types: TypeStore).param_kind(
                 p.type_name.start,
                 "export-type",
                 "C passes a slice of numbers or `bool` only, and `${text}` holds `${field_type_name(item, src, types)}`",
-                WHAT_C_PASSES,
+                what_c_passes(words),
             )
         } else if (
             !sp.writable && t.is_optional() && types.slice_item(t.item()) == checked::TYPE_U8
@@ -203,11 +287,11 @@ pub fn (types: TypeStore).param_kind(
                 src,
                 p.type_name.start,
                 "not-built",
-                "an `export fn` cannot take `?[]u8`: the C entry point does not turn a nullable buffer into an optional slice",
+                "${diag::an("${words} fn")} cannot take `?[]u8`: the C entry point does not turn a nullable buffer into an optional slice",
                 "write `${name}: ?Ptr<u8>, ${name}_len: usize` for a C buffer that may be NULL; use `import std::ptr`, test `${name}` for `null`, then copy the bytes with `ptr::read_bytes(${name}, ${name}_len)`",
             )
         } else {
-            types.unsupported_export(src, p.type_name.start, t, sp, mut diags)
+            types.unsupported_export(src, words, p.type_name.start, t, sp, mut diags)
         }
     }
     return null
@@ -215,6 +299,7 @@ pub fn (types: TypeStore).param_kind(
 
 pub fn (types: TypeStore).result_kind(
     src: diag::Source,
+    words: String,
     f: ast::Fn,
     sig: SignatureTypes,
     diags: mut diag::DiagnosticList,
@@ -243,7 +328,7 @@ pub fn (types: TypeStore).result_kind(
             src,
             at,
             "export-type",
-            "an `export fn` can't return `${field_type_name(t, src, types)}`: C has no error union, so the function turns the error into what its C API promises",
+            "${diag::an("${words} fn")} can't return `${field_type_name(t, src, types)}`: C has no error union, so the function turns the error into what its C API promises",
             own fix,
         )
         return null
@@ -255,13 +340,13 @@ pub fn (types: TypeStore).result_kind(
     if lent || item != null {
         let message: String
         if lent {
-            message = "an `export fn` doesn't return a view: C would hold a pointer into what the function borrowed from it"
+            message = "${diag::an("${words} fn")} doesn't return a view: C would hold a pointer into what the function borrowed from it"
         } else {
-            message = "an `export fn` doesn't return `${field_type_name(t, src, types)}`: C would hold a pointer into this library's memory, and have to give it back"
+            message = "${diag::an("${words} fn")} doesn't return `${field_type_name(t, src, types)}`: C would hold a pointer into this library's memory, and have to give it back"
         }
         let fix: String
         if item != null {
-            var text: String = "export fn ${f.name.text(src)}("
+            var text: String = "${words} fn ${f.name.text(src)}("
             for p in f.params {
                 text->append("${p.render(src)}, ")
             }
@@ -279,13 +364,14 @@ pub fn (types: TypeStore).result_kind(
         }
         diags->add(src, at, "export-type", own message, own fix)
     } else {
-        types.unsupported_export(src, at, t, null, mut diags)
+        types.unsupported_export(src, words, at, t, null, mut diags)
     }
     return null
 }
 
 pub fn (types: TypeStore).unsupported_export(
     src: diag::Source,
+    words: String,
     at: u32,
     t: checked::Type,
     param: ?ParamType,
@@ -297,11 +383,11 @@ pub fn (types: TypeStore).unsupported_export(
     let holder: String
     if param == null {
         verb = "returns"
-        fix = WHAT_RETURNS
+        fix = "${what_returns(words)}; give C the rest through a `mut` parameter it passes"
         holder = "return that struct"
     } else {
         verb = "takes"
-        fix = WHAT_C_PASSES
+        fix = what_c_passes(words)
         holder = "take that struct"
     }
     if param != null && t.depth() <= 1 && types.is_func(t.base()) {
@@ -310,8 +396,8 @@ pub fn (types: TypeStore).unsupported_export(
             src,
             at,
             "export-type",
-            "C passes a function as a pointer, which an `export fn` type says, and `${name}` is a function value of this language, which C can't call",
-            "take `${param.name}: ?export ${bare}`, the type of an `export fn` C can call, and call it with `ptr::call(${param.name}, …)`",
+            "C passes a function as a pointer, which a `c fn` type says, and `${name}` is a function value of this language, which C can't call",
+            "take `${param.name}: ?c ${bare}`, the type of a pointer to a function C can call, and call it with `ptr::call(${param.name}, …)`",
         )
         return
     }
@@ -320,7 +406,7 @@ pub fn (types: TypeStore).unsupported_export(
             src,
             at,
             "not-built",
-            "an `export fn` that ${verb} `${name}`, which C sees as a pointer that may be NULL, is not built yet",
+            "${diag::an("${words} fn")} that ${verb} `${name}`, which C sees as a pointer that may be NULL, is not built yet",
             own fix,
         )
         return
@@ -330,7 +416,7 @@ pub fn (types: TypeStore).unsupported_export(
             src,
             at,
             "not-built",
-            "an `export fn` that ${verb} `${name}`, which C sees as a pointer, is not built yet",
+            "${diag::an("${words} fn")} that ${verb} `${name}`, which C sees as a pointer, is not built yet",
             own fix,
         )
         return
@@ -338,7 +424,7 @@ pub fn (types: TypeStore).unsupported_export(
     let item: ?checked::Type = types.list_item(t)
     if item != null {
         let each: String = field_type_name(item, src, types)
-        let message: String = "C has no `List`: a list's items cross as a slice, a pointer and a length, and this `export fn` ${verb} `${name}`"
+        let message: String = "C has no `List`: a list's items cross as a slice, a pointer and a length, and this `${words} fn` ${verb} `${name}`"
         if param == null {
             diags->add(
                 src,
@@ -387,15 +473,15 @@ pub fn (types: TypeStore).unsupported_export(
                 src,
                 at,
                 "export-type",
-                "an `export fn` can't return `${name}`: C holds no capability",
-                WHAT_RETURNS,
+                "${diag::an("${words} fn")} can't return `${name}`: C holds no capability",
+                own fix,
             )
         } else if cap != "std::Io" {
             diags->add(
                 src,
                 at,
                 "export-type",
-                "C's call of an `export fn` gives it only the `io` it declares last, and `${param.name}` is `${name}`",
+                "C's call of an `export c fn` gives it only the `io` it declares last, and `${param.name}` is `${name}`",
                 "take `io: std::Io` last in its place, and derive `let ${param.name} = io.cpu()` in the body",
             )
         }
@@ -413,7 +499,7 @@ pub fn (types: TypeStore).unsupported_export(
             src,
             at,
             "export-type",
-            "a function pointer given to C is not in the first version, and this `export fn` ${verb} `${name}`",
+            "a function pointer given to C is not in the first version, and this `${words} fn` ${verb} `${name}`",
             "call the function in the body, and take or return what it works on",
         )
     } else if decl.src.in_std() && (decl.name == "Map" || decl.name == "Set") {

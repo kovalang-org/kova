@@ -11,7 +11,7 @@ name = "repeat"
 version = "0.1.0"
 TOML
 cat >library/src/repeat.kova <<'KOVA'
-export fn answer() u32 {
+export c fn answer() u32 {
     return 42
 }
 KOVA

@@ -830,7 +830,7 @@ class Call:
                 f'    {self.place} = {c_made(self.spot, "h")};', '    return r;', '}']
 
     def kova(self, name, prefix):
-        """The same function in Kova, for C to call."""
+        """The same function in Kova, for C to call: through a pointer where its records are those of `c.h`, else by name."""
         spell = lambda t: prefix + t.name if isinstance(t, Record) else t.name
         t = spell(self.result)
 
@@ -838,7 +838,7 @@ class Call:
             if not isinstance(p, Record):
                 return bits_of(p, place)
             return f'digest_{p.name.lower()}({place})' if prefix else f'{place}.digest()'
-        return [*laid(f'export fn {name}(', [*(f'p{n}: {spell(p)}' for n, p in enumerate(self.params)), f'r: {t}'], f') {t} {{'),
+        return [*laid(f'{"c fn" if prefix else "export c fn"} {name}(', [*(f'p{n}: {spell(p)}' for n, p in enumerate(self.params)), f'r: {t}'], f') {t} {{'),
                 f'    {"var" if self.order else "let"} h: u64 = 1',
                  *(f'    h = mix(h, {digested(self.params[n], f"p{n}")})' for n in self.order), f'    var q: {t} = r', f'    q{self.place[1:]} = {made(self.spot, "h")}', '    return q', '}', '']
 
@@ -946,23 +946,23 @@ fn (b: mut Bag)->cleanup() {
     c::note_drop(u64(b.items.len()))
 }
 
-export fn exports_bag(items: []u32) Bag {
+export c fn exports_bag(items: []u32) Bag {
     return Bag{ items: items.clone() }
 }
 
-export fn exports_bag_if(items: []u32, wanted: bool) ?Bag {
+export c fn exports_bag_if(items: []u32, wanted: bool) ?Bag {
     if !wanted {
         return null
     }
     return exports_bag(items)
 }
 
-export fn exports_push(b: mut Bag, x: u32, len: mut u64) {
+export c fn exports_push(b: mut Bag, x: u32, len: mut u64) {
     b.items->push(x)
     len.* = u64(b.items.len())
 }
 
-export fn exports_sum(b: ?Bag, none: u64) u64 {
+export c fn exports_sum(b: ?Bag, none: u64) u64 {
     if b == null {
         return none
     }
@@ -974,17 +974,17 @@ export fn exports_sum(b: ?Bag, none: u64) u64 {
 }
 
 // Both are given up. One comes back with the items of both, and the other is dropped.
-export fn exports_joined(a: own Bag, b: own ?Bag) Bag {
+export c fn exports_joined(a: own Bag, b: own ?Bag) Bag {
     if b != null {
         a.items->append(b.items.clone())
     }
     return a
 }
 
-export fn exports_free(b: own ?Bag) {}
+export c fn exports_free(b: own ?Bag) {}
 
 #c(never_blocks)
-export fn exports_visit(b: Bag, f: export fn(?AnyPtr, u32, []u32) u64, ctx: ?AnyPtr) u64 {
+export c fn exports_visit(b: Bag, f: c fn(?AnyPtr, u32, []u32) u64, ctx: ?AnyPtr) u64 {
     var h: u64 = 3
     for i, x in b.items {
         h = mix(h, ptr::call(f, ctx, x, b.items[i..]))
@@ -992,7 +992,7 @@ export fn exports_visit(b: Bag, f: export fn(?AnyPtr, u32, []u32) u64, ctx: ?Any
     return h
 }
 
-export fn exports_text(text: String, bias: i8, out: mut []u8) u64 {
+export c fn exports_text(text: String, bias: i8, out: mut []u8) u64 {
     var h: u64 = u64.wrap(bias)
     for i, b in text.bytes() {
         h = mix(h, u64(b))
@@ -1049,14 +1049,14 @@ def exports(seed=1989):
     """A C host that calls a library: arguments and results of every class, slices, text, a callback, and handles whose
     drops C counts (docs/c-abi.md "Exports"). The host's own C makes the values and digests what it gets back."""
     rng = random.Random(seed)
-    records = random_records(rng, 10, (1, 2, 2, 3, 5, 9), arrays=False)  # An `export struct` holds none.
+    records = random_records(rng, 10, (1, 2, 2, 3, 5, 9), arrays=False)  # An `export c struct` holds none.
     calls = [Call.random(rng, i, records) for i in range(30)]
     body = []
     for t in records:
         made_by = f'fn (s: mut Stream)->{t.name.lower()}()'  # Here C makes them all.
         lines = record_functions(t)
         start = next(n for n, line in enumerate(lines) if line.startswith(made_by))
-        body += ['export ' + lines[0], *lines[1:start], *lines[lines.index('}', start) + 2:]]
+        body += ['export c ' + lines[0], *lines[1:start], *lines[lines.index('}', start) + 2:]]
     host = ['#include <inttypes.h>', '#include <stdbool.h>', '#include <stdint.h>', '#include <stdio.h>', '#include <string.h>', '', '#include "exports.h"', '',
             *C_HELPERS.splitlines(), *HOST.splitlines(), *c_records(records, declared=False)]
     for t in records:
@@ -1069,7 +1069,7 @@ def exports(seed=1989):
         host += ['    {', *(f'        {c_name(p)} p{n} = {c_next(p)};' for n, p in enumerate(call.params)), f'        {t} r = next_{t}();',
                  f'        {t} q = exports_call{call.number}({call.c_names()});',
                  f'        printf("%" PRIu64 " %" PRIu64 "\\n", digest_{t}(q), digest_{t}(r));', '    }']
-    body += [*HANDLES.splitlines(), '', '#c(never_blocks)', 'export fn exports_drops() u64 {', '    return c::drops()', '}']
+    body += [*HANDLES.splitlines(), '', '#c(never_blocks)', 'export c fn exports_drops() u64 {', '    return c::drops()', '}']
     source = 'import c\n' + IMPORTS + 'import std::ptr\n' + MIX + '\n' + '\n'.join(body) + '\n'
     refused = {'items': ('exports_bag', '[]u32', 'exports_bag(NULL, 1)'), 'b': ('exports_push', 'mut Bag', 'exports_push(NULL, 1, &n)'),
                'len': ('exports_push', 'mut u64', 'exports_push(exports_bag(NULL, 0), 1, NULL)'),
@@ -1113,7 +1113,7 @@ def exports(seed=1989):
     launches = [Launch(''.join(f'{n}\n' for n in seeds).encode(), ''.join(expected).encode(), labels=tuple(labels))]
     lines = source.splitlines()
     for name, (function, taken, _) in refused.items():
-        (line, column), = [(n, text.index(f'{name}: ') + 1) for n, text in enumerate(lines, 1) if text.startswith(f'export fn {function}(')]
+        (line, column), = [(n, text.index(f'{name}: ') + 1) for n, text in enumerate(lines, 1) if text.startswith(f'export c fn {function}(')]
         counted = f' and a length `{name}_len` other than 0' if taken in ('[]u32', 'String') else ''
         launches.append(Launch(b'', args=(name,), panic=f'NULL for `{name}`{counted}, where `{function}` takes '
                                f'a{"n" if taken[0] == "o" else ""} `{taken}` at src/exports.kova:{line}:{column}'))
@@ -1131,7 +1131,7 @@ def c_next(t):
 
 def located(lines, function, text):
     """The line and column of `text` in a function's body, one-based."""
-    start = next(n for n, line in enumerate(lines) if re.match(rf'(?:export )?fn (?:\(.*?\)(?:->|\.))?{re.escape(function)}\(', line))
+    start = next(n for n, line in enumerate(lines) if re.match(rf'(?:(?:export )?c )?fn (?:\(.*?\)(?:->|\.))?{re.escape(function)}\(', line))
     end = lines.index('}', start)
     (line, column), = [(n + 1, lines[n].index(text) + 1) for n in range(start, end + 1) if text in lines[n]]
     return line, column

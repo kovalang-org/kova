@@ -36,7 +36,7 @@ int main(void) {
     pthread_join(a, &ra);
     pthread_join(b, &rb);
     printf("distinct, on two threads: %lu %lu\n", (unsigned long)(uintptr_t)ra, (unsigned long)(uintptr_t)rb);
-    // `geo`'s `export struct`, which this library's header defines.
+    // `geo`'s `export c struct`, which this library's header defines.
     Point m = tally_mid((Point){0, 0}, (Point){4, -2});
     printf("mid: %d %d\n", m.x, m.y);
     uint32_t xs[] = {5, 6};

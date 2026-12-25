@@ -8,7 +8,7 @@ KIT = '''import std
 import std::ptr
 import std::testing
 
-pub export struct Cells {
+pub c struct Cells {
     pub h: u64,
     pub made: u64,
     pub gone: u64,

@@ -914,7 +914,7 @@ def replaced(value, place, new):
 
 
 def c_layouts(seed=1978):
-    """`export struct` has C's layout (docs/c-abi.md). Python's ctypes says where the host's C compiler puts each field."""
+    """`export c struct` has C's layout (docs/c-abi.md). Python's ctypes says where the host's C compiler puts each field."""
     rng = random.Random(seed)
     native = {t: getattr(ctypes, f'c_{"" if t.signed else "u"}int{t.bits}') for t in INTS}
     native |= {F32: ctypes.c_float, F64: ctypes.c_double, BOOL: ctypes.c_bool}
@@ -943,7 +943,7 @@ def c_layouts(seed=1978):
         size = ctypes.sizeof(native[t])
         places = [str(at + size * k) for k in range(3) for at in offsets(t)]
         lines = record_functions(t, digested=False)
-        lines[0] = 'export ' + lines[0]
+        lines[0] = 'c ' + lines[0]
         body += [*laid(f'const OFFSETS_{i}: [_]usize = [', places, ']'), '', *lines,
                  f'fn (s: mut Stream)->bytes{i}() u64 {{', f'    var xs: [3]{t.name} = [{", ".join([fill(t)] * 3)}]',
                  f'    let raw: Ptr<u8> = ptr::cast(ptr::of(mut xs[0]))',

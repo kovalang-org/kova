@@ -1,5 +1,6 @@
 //! Capability reads and their diagnostic summary at the package boundary.
 
+import kova_compiler::ast
 import kova_compiler::diag
 import kova_compiler::tables
 
@@ -15,6 +16,15 @@ struct LeastAuthority {
 struct PackageAuthority {
     candidates: List<LeastAuthority> = List<LeastAuthority>.new(),
     function_values: Set<u32> = Set<u32>.new(),
+    // Those that a body outside the tests takes.
+    taken: Set<u32> = Set<u32>.new(),
+}
+
+fn (a: mut PackageAuthority)->take(value: u32, by_test: bool) {
+    a.function_values->add(value)
+    if !by_test {
+        a.taken->add(value)
+    }
 }
 
 fn (a: mut PackageAuthority)->observe(w: BodyWorkspace, input: BodyInput, job: PackageJob) {
@@ -68,5 +78,67 @@ fn (a: PackageAuthority).warn(units: []tables::Unit, diags: mut diag::Diagnostic
             "take `cpu: std::Cpu` instead, use it for channel waits, and derive `let cpu = io.cpu()` in callers with `io`",
         )
         diags.items[diags.items.len() - 1].warning = true
+    }
+}
+
+// Whether something takes the function `slot` as a value. What a test takes counts only for a function
+// of the tests.
+fn (a: PackageAuthority).passes(slot: u32, for_tests: bool) bool {
+    if for_tests {
+        return a.function_values.contains(slot)
+    }
+    return a.taken.contains(slot)
+}
+
+// Reports each `c fn` whose module never takes it as a value, so that C gets no pointer to it.
+fn (a: PackageAuthority).report_unpassed(
+    units: []tables::Unit,
+    jobs: []PackageJob,
+    diags: mut diag::DiagnosticList,
+) {
+    for job in jobs {
+        let u: tables::Unit = units[job.unit]
+        let decl: ast::Decl = u.file.decls[job.decl]
+        match decl {
+            ast::Decl.Func => {
+                let f: ast::Fn = decl.value
+                let for_tests: bool = job.is_for_tests(u.src)
+                // Another module may pass one with `pub`.
+                if (
+                    !f.is_pointed()
+                    || f.public
+                    || u.src.in_std
+                    || u.src.in_dependency()
+                    // Of its tests only some are read, for a run of one.
+                    || (for_tests && u.src.partial_module)
+                    || a.passes(job.slot, for_tests)
+                ) {
+                    continue
+                }
+                let name: String = f.name.text(u.src)
+                let publish = "write `export c fn` to publish it, so that C calls it by name; or remove `c`"
+                let who: String
+                let fix: String
+                if a.function_values.contains(job.slot) {
+                    who = "only a test"
+                    fix = "${publish}; or move a callback of the tests' own to their file"
+                } else {
+                    who = "nothing in the module"
+                    if for_tests {
+                        fix = "pass `${name}` where C takes a function pointer, or remove `c`"
+                    } else {
+                        fix = own publish
+                    }
+                }
+                diags->add(
+                    u.src,
+                    f.name.start,
+                    "c-callback",
+                    "${who} passes `${name}` to C, and C calls a `c fn` only through a pointer it is given",
+                    own fix,
+                )
+            }
+            _ => {}
+        }
     }
 }

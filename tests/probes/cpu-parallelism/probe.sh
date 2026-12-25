@@ -23,7 +23,7 @@ for tier in dev release; do
     [[ $count == "$expected" && $narrowed == 1 ]]
 done
 
-# Q229 does not give export fn real Io yet. Test the library runtime scope directly.
+# The library runtime's scope is tested directly, with no `export c fn` around it.
 read -r -a cc <<< "${CC:-cc}"
 "${cc[@]}" -UNDEBUG -DKOVA_LIBRARY=1 -O2 -ffunction-sections -fdata-sections -Wl,--gc-sections -pthread \
     -I "$here/../../../lib" "$here/library.c" -o library

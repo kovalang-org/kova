@@ -21,7 +21,7 @@ FRAME = bytes.fromhex('554889e5')  # push rbp; mov rbp, rsp
 EXPORTED = '''import std
 import std::stdout
 
-pub export fn doubled(n: i64) i64 {
+pub export c fn doubled(n: i64) i64 {
     return n * 2
 }
 

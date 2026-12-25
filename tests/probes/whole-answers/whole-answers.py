@@ -29,7 +29,7 @@ LEFT_OUT = {
     # Offsets and lines that are plain numbers: of a tree's node, which only its declaration's check reads;
     # for a message about an import or a manifest; and where a folded literal stands, which code names and a
     # check doesn't.
-    'Const.start', 'Const.exported', 'FileImports.lone_aliases', 'Citem.at', 'Qualified.at', 'Variant.line',
+    'Const.start', 'Const.foreign', 'FileImports.lone_aliases', 'Citem.at', 'Qualified.at', 'Variant.line',
     'Variant.col', 'Record.line', 'Record.col',
     # An empty stand-in for a part the caller has digested.
     'Condition.part',

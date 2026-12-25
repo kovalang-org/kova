@@ -202,8 +202,10 @@ def of_any(d, rng, found):
         yield 'not pub', text.replace(header, header[4:], 1)
     elif d.kind != 'test':
         yield 'pub', text.replace(header, 'pub ' + header, 1)
-    if header.startswith('export '):
-        yield 'not exported', text.replace(header, header[7:], 1)
+    if m := re.match(r'(?:pub )?(export )?c ', header):
+        if m[1]:
+            yield 'not exported', text.replace(header, header.replace('export ', '', 1), 1)
+        yield 'not for C', text.replace(header, re.sub(r'\b(export )?c ', '', header, count=1), 1)
     if m := re.search(r'<(\w+)(: [^,>]+)?', header):
         yield 'a constraint less' if m[2] else 'a constraint', text.replace(header, sub(header, m, f'<{m[1]}' + ('' if m[2] else ': ' + rng.choice(CONSTRAINTS))), 1)
         if m[2]:

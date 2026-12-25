@@ -247,7 +247,7 @@ ROUTES = (
     Route('CRC tables', r'lib/std/checksum/tables\.kova\Z', cases=('crc_tables',)),
     Route('std public signature', r'lib/std/.*\.kova$', lines=r'\s*pub\b', fast=frozenset({'check'}),
           hand=frozenset({'check sample'})),
-    Route('std export fn', r'lib/std/', lines=r'.*\bexport fn\b', cases=C_ABI),
+    Route('std c fn', r'lib/std/', lines=r'.*\bc fn\b', cases=C_ABI),
     # Compile the runtime as C with warnings as errors: tty-fatal covers the C library
     # and program layouts, epoll-shared covers epoll with and without sanitizers.
     # A probe's C host binds runtime names; main's runtime-probes lane would be the first to build it.

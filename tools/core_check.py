@@ -2417,7 +2417,7 @@ C_OVERALIGNED_HANDLES = ('c_overaligned_handles', {f'{kind}_{verb}' for kind in 
 
 
 def c_entry_host(kova, out, env, report, llvm_build, case='c_entries',
-                 exports=frozenset({'entry_bump', 'entry_fill', 'entry_maybe', 'entry_mix', 'entry_raw', 'entry_relays', 'entry_text', 'text_entry'}),
+                 exports=frozenset({'entry_bump', 'entry_fill', 'entry_maybe', 'entry_mix', 'entry_raw', 'entry_relays', 'entry_text'}),
                  refused=('text', 'items', 'fill', 'bump', 'raw'), agree=b'entries agree\n'):
     """A real C host calls exports whose declarations convert counted, raw,
     writable and handle parameters; each NULL they refuse panics alike in

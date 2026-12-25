@@ -1241,9 +1241,9 @@ def refused():
              'src/instance.kova': 'import std\n\nfn first<T: std::Clone>(item: T) T {\n'
              '    let many = [140737488355328]T.filled(item)\n    return many[0].clone()\n}\n\n'
              'pub fn large() u64 {\n    return first(u64(1))\n}\n',
-             'src/reached.kova': 'import std::ptr\n\n#c(never_blocks)\nexport fn callback(f: ?export fn()) {\n'
+             'src/reached.kova': 'import std::ptr\n\n#c(never_blocks)\nc fn callback(f: ?c fn()) {\n'
              '    if f != null {\n        ptr::call(f)\n    }\n}\n\n'
-             '#c(never_blocks)\npub fn address() ?export fn(?export fn()) {\n    return callback\n}\n'}
+             '#c(never_blocks)\npub fn address() ?c fn(?c fn()) {\n    return callback\n}\n'}
     return Program('refused', files, [Edit('nothing, where errors were', files)])
 
 
@@ -1297,7 +1297,7 @@ def typed_long():
 
 def beside_a_library():
     """A program built after a library that C calls, in one build, and the same program built alone."""
-    files = {'kova.toml': 'name = "beside"\nversion = "0.1.0"\npublic = ["leaf", "gen"]\n', 'src/beside.kova': 'export fn beside_three() u32 {\n    return 3\n}\n',
+    files = {'kova.toml': 'name = "beside"\nversion = "0.1.0"\npublic = ["leaf", "gen"]\n', 'src/beside.kova': 'export c fn beside_three() u32 {\n    return 3\n}\n',
              'src/gen/pack.kova': 'pub fn pack<T>(x: own T) String {\n    return "${List<T>.from([own x])}"\n}\n',
              'src/leaf/item.kova': 'pub enum Item {\n    One {\n        it: u32,\n    },\n    None,\n}\n\npub fn item() Item {\n    return Item.One{ it: 1 }\n}\n\npub fn (i: Item).rank() u32 {\n    match i {\n        Item.One => return 1\n        Item.None => return 2\n    }\n}\n',
              'cmd/shows/main.kova': 'import std\nimport std::stdout\nimport beside::gen\nimport beside::leaf\n\nfn main(io: std::Io) !std::IoError {\n    try stdout::print("${gen::pack(leaf::item())}\\n", io)\n}\n'}

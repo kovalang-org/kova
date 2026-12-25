@@ -25,7 +25,7 @@ A module is a directory. Imports name modules, never items. A package is `kova.t
 - Cycles are fine inside a module. Modules can't import each other in a circle (`import-cycle`).
 - In a package, the files directly in `src/` are the root module, imported by the package's name; `src/net/http/` is `<package>::net::http`. Sibling files `src/price.kova` and `src/tax.kova` can call each other's functions without imports; `import shop::tax` would look for a directory, not a file. A standalone `.kova` file shares its module only with its matching `.test.kova` file.
 - A file's top level holds declarations and constants only: importing runs no code, and there are no mutable globals.
-- A function whose first parameter's bare type is a struct or enum of the same module is declared on that value, `fn (r: Rect).area() u32`, not `fn area(r: Rect) u32` (`attach`). Exempt: a first parameter of `?Rect`, `[]Rect` or `List<Rect>`, a function declared on another type (`fn Line.new(a: Rect) Line`, which `attach`'s fix names as the other way for a function that returns another struct or enum of the module, as a constructor does), and `export fn`.
+- A function whose first parameter's bare type is a struct or enum of the same module is declared on that value, `fn (r: Rect).area() u32`, not `fn area(r: Rect) u32` (`attach`). Exempt: a first parameter of `?Rect`, `[]Rect` or `List<Rect>`, a function declared on another type (`fn Line.new(a: Rect) Line`, which `attach`'s fix names as the other way for a function that returns another struct or enum of the module, as a constructor does), and `c fn` and `export c fn`.
 - Only the module that declares a type attaches functions to it (`foreign-attach`). No extension methods on built-in types either (`extension`).
 - Names, casing, `::` vs `.`: `kova doc syntax#naming`.
 
@@ -48,7 +48,7 @@ After a lowercase name, `<` is a comparison unless what follows is shaped like a
 | nothing | its own module |
 | `pub` | every module of the package |
 | `pub`, in the root module or a module listed in `public` | other packages too |
-| `export` | C callers: `kova doc c-abi#exports` |
+| `export c` | C callers: `kova doc c-abi#exports` |
 
 - `pub` goes on `fn`, `iterator`, `struct`, `enum`, `interface`, `const`, `type` and struct fields. Enum variant fields and interface functions take the visibility of their enum or interface; `pub` there is `misplaced-pub`.
 - Using a name without `pub` from another module is `private`; the fix names the line to mark.
@@ -112,7 +112,7 @@ sources = ["vendor/fold.c"]
 - `targets` lists the platforms the package is for (`kova doc platforms#what-a-package-is-for`). Leave it out unless the package is for some platforms only.
 - A program reads the version from there, so that it is written once: `import shop::kova_toml`, then `kova_toml::VERSION`. See [the package's own version](#the-packages-own-version).
 - A `.kova` file beside `kova.toml` is `package-layout`: code lives in `src/`.
-- `fn main` in the root module makes the package a program. Without it the package is a library, and also a C library if a public module has an `export fn` (`kova doc cli#build-outputs`).
+- `fn main` in the root module makes the package a program. Without it the package is a library, and also a C library if it has an `export c fn`, in any module (`kova doc cli#build-outputs`).
 - Each `cmd/<name>/` is a separate program with its own `fn main` and tests. Its name follows the module naming rules. It may be the package's name, so a library and its command share one name, if the root module has no `fn main`: with one, both would build the same executable (`program-name`). Put the program's files directly in its directory; only `testdata/` may be a subdirectory.
 - For example, `cmd/example/` can import `shop` and `shop::money` when `money` is in `public`. It sees only their `pub` names, just as a dependent package does. Unlike one, it can import [`shop::kova_toml`](#the-packages-own-version). It also sees `std`, the package's `[deps]` and the package's `c.h` through `import c`.
 

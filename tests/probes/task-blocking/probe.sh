@@ -113,7 +113,7 @@ fn answer(mode: i32, a: i32, b: i32, c0: i32, d: i32, e: i32, f: i32, x: f64, te
 }
 
 #c(blocks)
-export fn direct_entry() i32 {
+c fn direct_entry() i32 {
     return c::on_invoker()
 }
 

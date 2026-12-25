@@ -5,7 +5,7 @@
 
 #include "cache.h"
 
-// The layout the library gives its `export struct`s, in drops.kova's words.
+// The layout the library gives its `export c struct`s, in drops.kova's words.
 _Static_assert(sizeof(Rect) == 20 && offsetof(Rect, max) == 8 && offsetof(Rect, filled) == 16, "Rect");
 _Static_assert(offsetof(Sample, b) == 8 && offsetof(Sample, c) == 16 && offsetof(Sample, d) == 18 &&
                    offsetof(Sample, e) == 24 && offsetof(Sample, f) == 40 && sizeof(Sample) == 48,

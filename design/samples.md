@@ -4,7 +4,7 @@ Part of the [design brief](README.md). Illustrative only. The fences are tagged 
 
 ## Owned values: an expression calculator
 
-The [calculator case](../tests/cases/programs/calc/) shows how to parse and evaluate expressions using owned values. For C entry points, see [`export fn`](c-abi.md#being-called-from-c).
+The [calculator case](../tests/cases/programs/calc/) shows how to parse and evaluate expressions using owned values. For C entry points, see [`export c fn` and `c fn`](c-abi.md#being-called-from-c).
 
 ## Handle maps and handles: an LRU cache
 

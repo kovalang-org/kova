@@ -63,7 +63,7 @@ One file per subject in `design/`. Each holds its decisions with their why, then
 | [concurrency.md](concurrency.md) | Tasks, `taskgroup` and `spawn`, channels, `std::Mutex`, `std::Cpu`, cancellation, limits and stops (`std::Stop`), signals, what is kept open |
 | [http.md](http.md) | `std::http`: handlers, answers as values, streams, routing, limits, `std::httptest`; the client |
 | [encoding.md](encoding.md) | `std::serde`: values to and from data formats, `serde::Presence`; `std::json`; `std::checksum` |
-| [c-abi.md](c-abi.md) | `c.h`, `export fn`, raw pointers, layout, linking C |
+| [c-abi.md](c-abi.md) | `c.h`, `export c fn`, raw pointers, layout, linking C |
 | [tooling.md](tooling.md) | The formatter, `kova`, warnings, tests |
 | [doc.md](doc.md) | `kova doc`: CLI bootstrap, exact lookup, search, `docs/` guides and recipes, `--json` |
 | [samples.md](samples.md) | Sample programs; the calculator is `tests/cases/programs/calc`, the LRU cache `tests/cases/programs/lru` |

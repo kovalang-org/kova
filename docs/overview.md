@@ -88,7 +88,7 @@ fn main(io: std::Io) !std::IoError {
   ```
 
 - **One way per job.** `if` and `match` have no value. `let mut`, `x++`, `a ? b : c`, `;` are errors naming the fix.
-- **Development checks can edit your files.** `kova check` formats sources, writes missing required local type annotations, and reports errors in code no test, `main` or `export fn` reaches as warnings. `kova check --release` reports formatting and missing required annotations as errors instead of rewriting sources automatically, and treats warnings as errors.
+- **Development checks can edit your files.** `kova check` formats sources, writes missing required local type annotations, and reports errors in code no test, `main` or `export c fn` reaches as warnings. `kova check --release` reports formatting and missing required annotations as errors instead of rewriting sources automatically, and treats warnings as errors.
 
 ## Using kova doc
 

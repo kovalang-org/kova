@@ -549,7 +549,7 @@ def asked_for():
 
 def named_at_home():
     """A struct for C that isn't public, used by the file that declares it: the index that a slice leaves has to know that it is."""
-    pair = 'export struct Pair {\n    a: Num,\n}\n\nexport fn app_pair(p: Pair) i32 {\n    return i32(p.a)\n}\n'
+    pair = 'export c struct Pair {\n    a: Num,\n}\n\nexport c fn app_pair(p: Pair) i32 {\n    return i32(p.a)\n}\n'
     yield Trap('a struct for C', {'kova.toml': MANIFEST, DECL: 'pub type Num = i32\n', USE: pair}, [Try('a type in it is another', [(DECL, 'i32', 'u8')])])
 
 
@@ -638,7 +638,7 @@ def exports():
     """What C is given of the program, which bodies that call C by the same name rest on."""
     header = {'c.h': 'int app_query(void);\nstatic inline int app_each(int (*f)(int)) { return f(1); }\n'}
     use = 'import c\n\n#c(never_blocks)\n'
-    query, twice = 'export fn app_query(_: std::Io) i32 {\n    return 1\n}\n', 'export fn app_twice(n: i32) i32 {\n    return n * 2\n}\n'
+    query, twice = 'export c fn app_query(_: std::Io) i32 {\n    return 1\n}\n', 'export c fn app_twice(n: i32) i32 {\n    return n * 2\n}\n'
     calls = use + 'fn go() i32 {\n    return c::app_query()\n}\n'
     given = use + 'fn go() i32 {\n    return c::app_each(app_twice)\n}\n'
     std = 'import std\n\n'
@@ -652,12 +652,19 @@ def exports():
     yield of('export, called through C, by its new name', calls, std + query.replace('app_query', 'app_quest'),
              ('it is renamed to what C declares', [('app_quest', 'app_query')], 'c-callback', 'same places'))
     yield of('export, given to C', given, twice,
-             ('it is no export any more', [('export fn', 'pub fn')], 'c-callback'),
+             ('it is no export any more', [('export c fn', 'pub fn')], 'c-callback'),
              ('it takes another type', [('n: i32) i32 {\n    return n * 2', 'n: i64) i32 {\n    return i32.wrap(n * 2)')], 'type-mismatch'),
              ('it is renamed', [('app_twice', 'app_thrice')], 'unknown-name'))
-    yield of('export, twice', 'export fn app_twice(n: i32) i32 {\n    return n * 2\n}\n', 'fn spare() u32 {\n    return 1\n}\n',
-             ('another file has one of the name', [(DECL, None, 'export fn app_twice(n: i32) i32 {\n    return n * 3\n}\n')], 'duplicate-function'),
-             ('another module has one of the name', [('src/apart/apart.kova', None, 'export fn app_twice(n: i32) i32 {\n    return n * 3\n}\n')], 'export-name'))
+    # The error is at the `c fn`, whose file nobody edited.
+    pointed = 'c fn app_thrice(n: i32) i32 {\n    return n * 3\n}\n\nc fn app_twice(n: i32) i32 {\n    return n * 2\n}\n'
+    yield of('c fn, given to C', use + 'fn go() i32 {\n    return c::app_each(app_thrice) + c::app_each(app_twice)\n}\n', pointed,
+             ('its last pass becomes a call', [(USE, 'c::app_each(app_thrice)', 'app_thrice(1)')], 'c-callback'),
+             ('its last pass goes', [(USE, 'c::app_each(app_thrice) + ', '')], 'c-callback'))
+    yield of('export, called here alone', 'fn go() i32 {\n    return app_twice(1)\n}\n', twice,
+             ('it loses its `export`', [('export c fn', 'c fn')], 'c-callback'))
+    yield of('export, twice', 'export c fn app_twice(n: i32) i32 {\n    return n * 2\n}\n', 'fn spare() u32 {\n    return 1\n}\n',
+             ('another file has one of the name', [(DECL, None, 'export c fn app_twice(n: i32) i32 {\n    return n * 3\n}\n')], 'duplicate-function'),
+             ('another module has one of the name', [('src/apart/apart.kova', None, 'export c fn app_twice(n: i32) i32 {\n    return n * 3\n}\n')], 'export-name'))
 
 
 def headers():
@@ -861,8 +868,8 @@ def rules():
                ('its function gives another type', [('size() u32 {\n    return i.n', 'size() u64 {\n    return u64(i.n)')], 'mismatched-function'),
                ('its function goes', [('pub fn (i: Item).size() u32 {\n    return i.n\n}\n', 'pub fn other() u32 {\n    return 1\n}\n')], 'missing-function'))
     # What is wrong stands on the nested struct, and the one that is exported asks.
-    yield trap('a nested struct of an exported one', 'fn (p: Pair).made() Inner {\n    return p.inner\n}\n', 'pub export struct Inner {\n    n: i32,\n}\n',
-               ('a field gets a name that C has', [('n: i32', 'int: i32')], 'export-name'), more={'src/pair.kova': 'pub export struct Pair {\n    pub inner: Inner,\n}\n'})
+    yield trap('a nested struct of an exported one', 'fn (p: Pair).made() Inner {\n    return p.inner\n}\n', 'pub export c struct Inner {\n    n: i32,\n}\n',
+               ('a field gets a name that C has', [('n: i32', 'int: i32')], 'export-name'), more={'src/pair.kova': 'pub export c struct Pair {\n    pub inner: Inner,\n}\n'})
     yield trap('modules', 'fn go() u32 {\n    return 1\n}\n', 'fn spare() u32 {\n    return 1\n}\n',
                ('a new import closes a ring', [('src/aa/aa.kova', 'pub fn one', 'import app::bb\n\npub fn two() u32 {\n    return bb::one()\n}\n\npub fn one')], 'import-cycle'),
                more={'src/aa/aa.kova': 'fn one() u32 {\n    return 1\n}\n', 'src/bb/bb.kova': 'import app::aa\n\nfn one() u32 {\n    return aa::one()\n}\n'})
@@ -1089,9 +1096,9 @@ def closed():
     made.tries.append(Try('a body that has nothing to do with it', [('src/aside.kova', 'return 1', 'return 2')], silent=True))
     yield made
 
-    inner = 'pub export struct Inner {\n    n: i32,\n}\n\npub export struct Pair {\n    pub inner: Inner,\n}\n\nfn make() Pair {\n    return Pair{ inner: Inner{ n: 1 } }\n}\n'
+    inner = 'pub export c struct Inner {\n    n: i32,\n}\n\npub export c struct Pair {\n    pub inner: Inner,\n}\n\nfn make() Pair {\n    return Pair{ inner: Inner{ n: 1 } }\n}\n'
     made = trap('C gets what holds an exported one', 'import app::low\nimport c\n\n' + mark + 'fn go() {\n    var x = low::make()\n    c::app_fill(mut x)\n}\n', inner,
-                ('it is exported no more', [('pub export struct Pair', 'pub struct Pair')], 'c-context'), low=True)
+                ('it is exported no more', [('pub export c struct Pair', 'pub struct Pair')], 'c-context'), low=True)
     made.files |= {'c.h': 'static inline void app_fill(void *p) { (void)p; }\n'}
     yield made
     yield trap('a ring through an instance', 'import app::low\n\nstruct Holder {\n    deep: low::Crate<low::Deep>,\n}\n', 'struct Deep {\n    n: u32,\n}\n\nstruct Crate<T> {\n    n: u32,\n    p: ?u32,\n    v: List<T>,\n}\n',
@@ -1176,7 +1183,7 @@ def twice():
 def seldom():
     """What few edits do, so that no other program here asks the rules for it."""
     read = '\n\nfn read(p: Ptr<u8>) u8 {\n    return ptr::read(p)\n}\n'
-    exported = 'import std::ptr\n\npub export struct {} {{\n    n: usize,\n}}'
+    exported = 'import std::ptr\n\npub export c struct {} {{\n    n: usize,\n}}'
     points = [('    n: usize,\n', '    n: Ptr<u8>,\n')]
     yield trap('an exported number, moved', 'import app::low\n\nstruct Holder {\n    raw: low::Raw,\n}\n\nfn (h: Holder).go() Holder {\n    return h\n}\n',
                exported.format('Raw') + read, ('it becomes a pointer', points, 'move-parameter'), low=True)
@@ -1272,7 +1279,7 @@ def seldom():
                ('it gets an owner', [(IN_ITEM, IN_ITEM + '    names: List<String> = List<String>.new(),\n')], 'move-field'),
                more={'src/both.kova': 'fn both<T>(a: own T, b: own T, h: Holder) u32 {\n    var all = List<T>.new()\n    all->push(own a)\n    all->push(own b)\n    var x = h.item\n    x.n += u32(all.len())\n    return x.n\n}\n'})
     # What a type leads to is asked before it is said that the type holds itself.
-    node = 'type Inner = u32\n\nexport struct Node {\n    nodes: Inner,\n}\n'
+    node = 'type Inner = u32\n\nc struct Node {\n    nodes: Inner,\n}\n'
     yield trap('a C type in an array', 'fn (n: Node).go() u32 {\n    return n.nodes\n}\n', node,
                ('it holds itself, by an alias', [('type Inner = u32', 'type Inner = [1]Node')], 'recursive-type'))
 

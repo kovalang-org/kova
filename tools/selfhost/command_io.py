@@ -124,7 +124,7 @@ class Commands(unittest.TestCase):
             'struct Square implements Shape {\n    side: f64,\n}\n\n'
             'fn (s: Square).area() f64 {\n    return s.side * s.side\n}\n\n'
             'fn total(shapes: []Square) f64 {\n    return shapes[0].area(\n}\n\n'
-            'export fn square_area(side: f64) f64 {\n    return Square{ side: side }.area()\n}\n')
+            'export c fn square_area(side: f64) f64 {\n    return Square{ side: side }.area()\n}\n')
         out = self.root / 'out'
         result = subprocess.run([kova, 'build', f'--out-dir={out}', self.pkg], env=self.env, capture_output=True)
         self.assertEqual(result.returncode, 1, result.stderr)

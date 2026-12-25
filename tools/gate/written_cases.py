@@ -326,7 +326,7 @@ def system_link(case):
         if c.get('sources') or c.get('libs'):
             return True
     for source in case.rglob('*.kova'):
-        if not source.name.endswith('.test.kova') and re.search(rb'^(import c\b|export fn )', source.read_bytes(), re.M):
+        if not source.name.endswith('.test.kova') and re.search(rb'^(import c\b|(export )?c fn )', source.read_bytes(), re.M):
             return True
     return False
 

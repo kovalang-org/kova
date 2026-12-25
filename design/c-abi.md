@@ -40,7 +40,7 @@ let code = c::sqlite3_open(c_path, mut raw)
 - **Any other macro, a C global, and a type with no form here are reached through a typed `static inline` function written in `c.h`.** That covers a function-like macro, `errno`, `stderr`, `optind`, `long double`, `__int128`, `_Complex`, vectors, `va_list` and a function declared without a prototype; the error gives the function to write. `stderr` is a variable in one C library and a macro in another, and `errno` a macro in all, so the function is the one spelling right everywhere, and a bare name would read as a constant. An inline function is called like any other.
 - **A variadic function such as `c::printf` can be called.** The extra arguments are numbers and pointers. A number with no type of its own there, a literal or a `c::` number, is written with one, `c::fcntl(fd, c::F_SETFD, i32(c::FD_CLOEXEC))`: no parameter gives it a type, and C reads the width its documentation says, which nothing checks. `null` there is a null pointer.
 - **A C name that is a reserved word here is still spelled as C spells it.** After `c::`, and after the `.` that follows a C struct value, a reserved word or a type's name is read as a name: `c::lock(…)`, `ev.in`, `ev.data.u32`.
-- **`c::` names stay inside the package.** A signature that another package can see can't mention one. A package's public API is then the same on every target, and two packages never have to agree on a C declaration. A `pub` constant may take its value from a `c::` number, `pub const BUSY: i32 = c::SQLITE_BUSY`: a value is no declaration. Nor does a `c::` name stand in what a C header shows, the signature of an `export fn` of a public module or an `export struct` the header defines: the header can't include `c.h` (`c-in-export`). An `export fn` anywhere else may name `c::` types.
+- **`c::` names stay inside the package.** A signature that another package can see can't mention one. A package's public API is then the same on every target, and two packages never have to agree on a C declaration. A `pub` constant may take its value from a `c::` number, `pub const BUSY: i32 = c::SQLITE_BUSY`: a value is no declaration. Nor does a `c::` name stand in what a C header shows, the signature of an `export c fn` or an `export c struct`: the header can't include `c.h` (`c-in-export`). A `c fn` may name `c::` types.
 - **A wrapper takes no `io` for C's sake.** C can't be handed one, so its limit, its stop and its world wouldn't hold for the call: `db.exec(sql, io.within(2s))` would read as bounded and not be. A `c::` call takes no capability, so it runs to its end, as a computation does ([Concurrency](concurrency.md)). A limit for a C call is a value the library takes, as `c::sqlite3_busy_timeout(db.raw, …)` or a `std::Stop` its callback asks; a loop over C calls asks `io.cancelled()` where the loop is written.
 
 | In C | Here |
@@ -112,7 +112,7 @@ fn (db: mut Db)->cleanup() {
 }
 
 // C calls this once per row. `count` is the void* that sqlite3_exec was given.
-export fn count_row(count: mut u64, _: i32, _: ?Ptr<?Ptr<u8>>, _: ?Ptr<?Ptr<u8>>) i32 {
+c fn count_row(count: mut u64, _: i32, _: ?Ptr<?Ptr<u8>>, _: ?Ptr<?Ptr<u8>>) i32 {
     count.* += 1
     return 0
 }
@@ -132,7 +132,7 @@ pub fn (db: mut Db)->count(sql: String) u64!DbError {  // `mut`: sqlite3_exec ta
 
 Two facts about a C object are apart, and each has its own rule: two tasks must not be inside it at once, which the compiler reads off the C header and `mut` already expresses; and it may be tied to the thread that made it, which only the library's documentation says, so the wrapper's author says it, once, on the type.
 
-- **A struct that holds a raw pointer is an owner.** A struct or an enum a package declares with a `Ptr<T>`, `?Ptr<T>` or `[N]Ptr<T>` field, directly or inside a `c::` struct or an `export struct` it holds, moves, and has `clone` only if it implements `std::Cleanup` and writes one. One C object then has one name here, so `mut` on that name means something. A bare pointer, a `c::` struct and an `export struct` stay plain data, as C copies them; so does a struct of numbers; `std`'s own types are exempt.
+- **A struct that holds a raw pointer is an owner.** A struct or an enum a package declares with a `Ptr<T>`, `?Ptr<T>` or `[N]Ptr<T>` field, directly or inside a `c::` struct or a `c struct` it holds, moves, and has `clone` only if it implements `std::Cleanup` and writes one. One C object then has one name here, so `mut` on that name means something. A bare pointer, a `c::` struct and a `c struct` stay plain data, as C copies them; so does a struct of numbers; `std`'s own types are exempt.
 - **Its pointer field is used where it lies:** in a comparison, on the left of `=`, or as an argument of a `c::` or `ptr::` call (`ptr::add(h.p, i)` counts as `h.p`). It isn't bound to a `let`, put in a literal, returned, passed to a function of ours, or reached by `ptr::of`: a copy would be a second way into the C object, which `mut` and `lock` can't see (`handle-pointer`). `let raw = db.raw` is an error whose fix uses it in the call, `c::sqlite3_errmsg(db.raw)`, or declares the helper on the handle, `fn (db: mut Db)->last_message()`. It leaves the handle only through `mem::replace(mut h.p, null)`, which leaves `null` behind. A C struct holding a pointer, as a handle's field, follows the same rule: it isn't copied whole or borrowed by a function of ours. A `?Ptr<T>` field is tested where it lies, and tested again after its holder was borrowed with `mut` or `->`, as any narrowed field is ([Errors](errors.md)).
 - **A C parameter with no `const` is a change.** A handle's pointer given to a `c::` parameter whose pointee isn't `const`, or among a variadic call's extra arguments, changes the handle: the function is declared on `mut Db` and called with `->`, and the call is the change that `unchanged-mut`, a `var` that never changes and `lock mut` look for ([Tooling](tooling.md)). A `const` pointee is a read, and a function that holds the handle `own` needs no `mut`. `fn (db: Db).exec` over `sqlite3_exec(sqlite3 *, …)` is an error that gives `fn (db: mut Db)->exec`. So `.`, a read-only parameter and a bare `lock` mean that no C call was told it may change the object, `->` stands where the header has no `const`, and two tasks are never inside one such call: one task borrows the handle with `mut`, or it sits in a `std::Mutex` and is reached with `lock mut` ([Concurrency](concurrency.md)).
 - **A handle stays on the task that made it unless its type says `std::AnyThread`:** `pub struct Db implements std::Cleanup, std::AnyThread`. The word has no functions. It is the author's, who has read the library's thread rules, and nothing checks it: the C object may be used and dropped on a thread other than the one that made it. One at a time is the `mut` rule's work, not the word's. Unsaid, a value that holds a raw pointer goes on no `spawn` line ([Concurrency](concurrency.md)), which is the right answer for a library tied to its thread, as GTK or an OpenGL context, and the safe one for a library whose author never asked.
@@ -155,7 +155,7 @@ Why: only a rule on `mut` makes `->` and `lock mut` true of what C does; without
 
 ### C wrapper marks
 
-**Every named function whose own body makes a C call carries exactly one `#c(…)` mark, with one of three words.** A C call is a `c::` call or a `ptr::call` of a C ABI pointer. The mark goes on its own line above a `fn`, a method, an `export fn`, a `cleanup` or a `test`.
+**Every named function whose own body makes a C call carries exactly one `#c(…)` mark, with one of three words.** A C call is a `c::` call or a `ptr::call` of a C ABI pointer. The mark goes on its own line above a `fn`, a method, an `export c fn`, a `c fn`, a `cleanup` or a `test`.
 
 ```rust
 #c(blocks)  // sqlite3_exec may wait on disk or on a lock.
@@ -171,7 +171,7 @@ Two facts about the C decide where it can run: whether it can hold a thread for 
 
 - **No mark is an error (`c-call-mark`).** Its fix is words, not an edit: the three answers, each with when it applies, and `#c(thread_bound)` when unsure, which is always right and costs only the epoll runtime. A C call in an anonymous function or an iterator, which can't carry a mark, moves into a named `fn` that carries one; a mark on the enclosing function doesn't cover it. A function that reaches C only through other functions needs no mark.
 - **The mark's word is a closed set.** `#c`, `#c()`, `#c(slow)` and two marks on one function are errors that list the three. The mark goes on functions and tests only, not types, interfaces or iterators, and is not part of a function type. On a function marked `#also_mut` it is its writable twin's too ([Collections](collections.md#the-standard-library)).
-- **`#c(blocks)` means the C work may wait (on files, the network, locks or child processes), take long or grow with input.** In the epoll runtime the calling task parks while the whole wrapper runs on one pool thread, cleanup and callbacks C makes synchronously into `export fn`s included. The single hop keeps `errno` and other per-thread C state together within one call, not across calls. A stop doesn't interrupt the call or end a borrow early: the caller sees it at its next wait. The C entry of an `export fn` always starts its body on the invoking thread; an ordinary Kova call to the same function follows its mark.
+- **`#c(blocks)` means the C work may wait (on files, the network, locks or child processes), take long or grow with input.** In the epoll runtime the calling task parks while the whole wrapper runs on one pool thread, cleanup and the `c fn`s C calls back synchronously included. The single hop keeps `errno` and other per-thread C state together within one call, not across calls. A stop doesn't interrupt the call or end a borrow early: the caller sees it at its next wait. The C entry of an `export c fn` always starts its body on the invoking thread; an ordinary Kova call to the same function follows its mark.
 - **`#c(never_blocks)` promises quick, bounded work that never waits**, and the wrapper runs in place. A C callback that waits, or any C call that blocks or computes for long, breaks the promise. The compiler doesn't check it; the [epoll watchdog](concurrency.md#costs-accepted) can report the stalled task in development and trace builds.
 - **`#c(thread_bound)` means the C work may wait or take long and must stay on the thread that calls it** (a library whose handle is tied to its thread, or C that keeps per-thread state across calls). It runs in place, and a reached one keeps the whole executable on threads (below). Quick thread-bound work is `#c(never_blocks)`. To share a thread-bound handle, create and use it in one task and send it work from other tasks on a `std::Channel`.
 - **A `#c(blocks)` signature follows `spawn`'s `std::AnyThread` rules.** The receiver, every input, whether borrowed or given with `own`, and both arms of the result must be usable on the pool thread: a bare pointer or a handle tied to its thread can't cross, even nested, and such a wrapper is `#c(thread_bound)`. A generic parameter needs the same constraint as for `spawn`. Such a signature can't take `std::Io` (`blocks-io`): keep that I/O in the caller.
@@ -181,7 +181,7 @@ Two facts about the C decide where it can run: whether it can hold a thread for 
 
 ### C structs, unions and function pointers
 
-- **Geometry vectors in `std::math` have the layout of C structs with the same fields and the alignment of their component type.** `math::Vector3<f32>` is laid out as `struct { float x, y, z; }`, without SIMD padding. This makes the stride predictable for vertex buffers and C libraries; it doesn't settle how [geometry vectors cross an `export fn` boundary](#open-questions).
+- **Geometry vectors in `std::math` have the layout of C structs with the same fields and the alignment of their component type.** `math::Vector3<f32>` is laid out as `struct { float x, y, z; }`, without SIMD padding. This makes the stride predictable for vertex buffers and C libraries; it doesn't settle how [geometry vectors cross an `export c fn` boundary](#open-questions).
 - **A union's fields are read and assigned as a struct's, with no mark:** `ev.data.fd = fd`. The marks `c::` and `ptr::` mean one thing, that memory safety on this line is the writer's, and reading a union's field does nothing unchecked until a `ptr::` or a `c::` line uses the value. Whether a documented name is a union's field is also a detail of the C library (`info.si_pid` is one on glibc and a plain field on macOS), so a marked line would compile on one target and not on the next. A union is created with `.zero()` and has no literal.
 - **A union is one place** for borrows and narrowing: two of its fields one call borrows are `same-place`, and assigning any part of one ends what was known of the others. That holds however deep the paths go: while `let p = mut u.ps[i]` is in use, writing or reading `u.q.z` is `borrowed`, as writing or reading `u.ps[i]` is, and a call can't take both with one of them `mut`. A number passed by value is copied when its turn comes, so `mix(mut u.ps[1], u.q.z)` compiles, as with two places of a struct; with `mix(mut p, u.q.z)` it is a read while `p` is in use. Two fields inside one member (`mut u.q.z`, `mut u.q.w`) stay two places, as in a struct. Why: which bytes two members share depends on the C library's layout, and a view that another name changes under it is what the borrow rules prevent.
 - **A `bool` that C wrote reads as "not zero"**: a `bool` field anywhere in a `c::` type, and `ptr::read` of a `Ptr<bool>`. C can leave any byte there.
@@ -193,11 +193,11 @@ Two facts about the C decide where it can run: whether it can hold a thread for 
 - **A record the target's C compilers pass differently is refused by value (`c-by-value`).** GCC counts an unnamed bit-field as an integer member and Clang ignores it. So on x86-64 a record whose unnamed bit-field shares its eight bytes with no other integer, and on x86-64 and arm64 Linux a union whose zero-width bit-field changes its register class or whether it is a homogeneous float aggregate, travels in one register to GCC's code and in another to Clang's. A C library may be built by either, and nothing in the program says which, so no way of passing it is right; this is no limit a later compiler lifts. The error, at the call or the function that passes it, names the record and the fix: pass it by its address (`mut` in Kova, a pointer in C), or change the C type. On arm64 macOS, whose C is Clang's alone, it crosses as Clang passes it.
 - **A C struct or union has no `==`, and formats as its type's name**, as a function value does. Its padding, and the bytes of a union no field covers, are whatever C left there.
 - **A typedef of a pointer, to data or to a function, is C's pointer under its name, null included**: `raw: c::gzFile`, `on_full: c::ring_on_full_fn`, tested against null as any C pointer. `?` before a typedef's name is an error. Some typedefs are a pointer in one C library and a number in the next (`pthread_t`), and `?` would mean "may be null" on one and "an optional number" on the other.
-- **A function pointer's type is C's own where `c.h` declares it, and an `export fn` type where a package does.** C's is named by its typedef; with no typedef it has no name here and is the type of that field or parameter only. It carries whatever C wrote, `const`, `...` and a calling convention included. A package's is an **`export fn` type**, an `export fn`'s declaration with the names removed, as any function type is ([Generics](generics.md#function-values-and-callbacks)), read by the table under [Being called from C](#being-called-from-c): `export fn(?AnyPtr, []u8)` is C's `void (*)(void *, const uint8_t *, size_t)`, and `export fn(mut Ring, ?AnyPtr)` is `void (*)(Ring *, void *)`, which no `c.h` could declare. It is how a library says the type of a callback it takes, `on_full: ?export fn(?AnyPtr, []u8)`, and its header writes the C type out. `?` says the host may pass NULL. No type parameter stands in one, and `std::Io` is no parameter of one. A function pointer is plain data and a primitive, as a function value is; an `export fn` type is no raw pointer for the rules of [A C handle](#a-c-handle): it makes no owner and has `std::AnyThread`.
-- **Two function-pointer types are one type when both are `export fn` types with identical signatures, or both are C's and C says so.** One C signature is not enough for two `export fn` types: `export fn(own Sink)` and `export fn(mut Sink)` are both `void (*)(Sink *)`, and a value of the first called as the second would free the caller's `Sink`. An `export fn` type and one of C's with exactly the same C signature (integer rank and sign included, so `char` is no `uint8_t`) are accepted for each other with no word: a library takes its host's `?export fn(?AnyPtr)` and passes it on to `c::sqlite3_bind_text`. As type arguments they are two types.
-- **Where a function pointer is expected goes the name of an `export fn`** declared at the top level (there is no anonymous one); the name of a `c::` function, `c::free`; `null`; or a value of that type, as `c::sqlite_transient()` gives. Where C's type is expected, the named `export fn`'s C signature must match, except that C's `void*` accepts any pointer the `export fn` declares, so a callback declares the type its context really has; `own T` never matches `void*`, as the entry would free whatever address C passes. Among a variadic call's extra arguments it is written with its type, `c::curl_write_callback(on_write)`. It is tested against `null` and not otherwise compared. A plain function, an anonymous one or a function value there is an error that gives the `export fn` to declare.
-- **Calling one is `ptr::call(f, args…)`**, so the line is marked as every unchecked line is: it jumps to an address C chose. It must be tested against `null` first. For an `export fn` type the arguments are those of a call of the `export fn` it describes, `ptr::call(r.on_full, r.ctx, chunk)`; for one of C's they are those of a `c::` call of that signature. `f(args)` and `r.on_full(args)` are errors whose fix is the `ptr::call` line. It is a C call for every rule about one: no `const` is a change ([A C handle](#a-c-handle)), it may block, do I/O with no `io` or re-enter, and a reviewer's search finds it.
-- **A context is borrowed like any argument, and checked against the callback beside it.** Beside what a `void*` parameter borrows anyway (a number, a `bool`, an `export struct`, or a list of them), it borrows `x` or `mut x` of one of our structs or enums in a call that also passes, by name, an `export fn` that declares a parameter of that type in that mode (`mut x` never to a `const void*`). Anywhere else it is an error (`c-context`): `c::write(fd, cache, 64)`, or `mut rows`, a `Rows`, beside a callback that takes a `mut u64`. An ordinary Kova struct has unspecified layout: C may hand the context back to the callback, not interpret its fields. A context C keeps past the call is `ptr::of(mut x)`, which any `void*` takes and nothing checks.
+- **A function pointer's type is C's own where `c.h` declares it, and a `c fn(…)` type where a package does.** C's is named by its typedef; with no typedef it has no name here and is the type of that field or parameter only. It carries whatever C wrote, `const`, `...` and a calling convention included. A package's is a **`c fn(…)` type**, a `c fn`'s declaration with the names removed, as any function type is ([Generics](generics.md#function-values-and-callbacks)), read by the table under [Being called from C](#being-called-from-c): `c fn(?AnyPtr, []u8)` is C's `void (*)(void *, const uint8_t *, size_t)`, and `c fn(mut Ring, ?AnyPtr)` is `void (*)(Ring *, void *)`, which no `c.h` could declare. It is how a library says the type of a callback it takes, `on_full: ?c fn(?AnyPtr, []u8)`, and its header writes the C type out. `?` says the host may pass NULL. No type parameter stands in one, and `std::Io` is no parameter of one. A function pointer is plain data and a primitive, as a function value is; a `c fn(…)` type is no raw pointer for the rules of [A C handle](#a-c-handle): it makes no owner and has `std::AnyThread`.
+- **Two function-pointer types are one type when both are `c fn(…)` types with identical signatures, or both are C's and C says so.** One C signature is not enough for two `c fn(…)` types: `c fn(own Sink)` and `c fn(mut Sink)` are both `void (*)(Sink *)`, and a value of the first called as the second would free the caller's `Sink`. A `c fn(…)` type and one of C's with exactly the same C signature (integer rank and sign included, so `char` is no `uint8_t`) are accepted for each other with no word: a library takes its host's `?c fn(?AnyPtr)` and passes it on to `c::sqlite3_bind_text`. As type arguments they are two types.
+- **Where a function pointer is expected goes the name of a `c fn`** declared at the top level (there is no anonymous one), or of an `export c fn` without `io`; the name of a `c::` function, `c::free`; `null`; or a value of that type, as `c::sqlite_transient()` gives. Where C's type is expected, the named function's C signature must match, except that C's `void*` accepts any pointer the function declares, so a callback declares the type its context really has; `own T` never matches `void*`, as the entry would free whatever address C passes. Among a variadic call's extra arguments it is written with its type, `c::curl_write_callback(on_write)`. It is tested against `null` and not otherwise compared. A plain function, an anonymous one or a function value there is an error that gives the `c fn` to declare.
+- **Calling one is `ptr::call(f, args…)`**, so the line is marked as every unchecked line is: it jumps to an address C chose. It must be tested against `null` first. For a `c fn(…)` type the arguments are those of a call of the function it describes, `ptr::call(r.on_full, r.ctx, chunk)`; for one of C's they are those of a `c::` call of that signature. `f(args)` and `r.on_full(args)` are errors whose fix is the `ptr::call` line. It is a C call for every rule about one: no `const` is a change ([A C handle](#a-c-handle)), it may block, do I/O with no `io` or re-enter, and a reviewer's search finds it.
+- **A context is borrowed like any argument, and checked against the callback beside it.** Beside what a `void*` parameter borrows anyway (a number, a `bool`, a `c struct`, or a list of them), it borrows `x` or `mut x` of one of our structs or enums in a call that also passes, by name, a `c fn` that declares a parameter of that type in that mode (`mut x` never to a `const void*`). Anywhere else it is an error (`c-context`): `c::write(fd, cache, 64)`, or `mut rows`, a `Rows`, beside a callback that takes a `mut u64`. An ordinary Kova struct has unspecified layout: C may hand the context back to the callback, not interpret its fields. A context C keeps past the call is `ptr::of(mut x)`, which any `void*` takes and nothing checks.
 
 ```rust
 var ev = c::struct_epoll_event.zero()
@@ -217,11 +217,11 @@ let modified = st.st_mtime  // POSIX's name: a macro over st_mtim.tv_sec on glib
 //     void ring_set_callback(Ring *r, void (*on_full)(void *, const uint8_t *, size_t), void *ctx);
 struct Ring {
     data: List<u8>,
-    on_full: ?export fn(?AnyPtr, []u8),
+    on_full: ?c fn(?AnyPtr, []u8),
     ctx: ?AnyPtr,
 }
 
-export fn ring_set_callback(r: mut Ring, on_full: ?export fn(?AnyPtr, []u8), ctx: ?AnyPtr) {
+export c fn ring_set_callback(r: mut Ring, on_full: ?c fn(?AnyPtr, []u8), ctx: ?AnyPtr) {
     r.on_full = on_full
     r.ctx = ctx
 }
@@ -235,38 +235,54 @@ fn (r: mut Ring)->deliver() {
 }
 ```
 
-Why a type of our own for a function pointer, where Go's cgo has none: a library that takes a callback is ordinary C API. A callback that receives the library's own object can't be declared in `c.h`, where a `struct Ring` would be `c::Ring`, another type. And a library with no C of its own would need a `c.h` to name its own type, in a signature its header must then restate without `c.h`. It follows the `export fn` table, and not C's parameters one for one, because a raw pointer can't say read-only: only `[]u8` or a borrow puts `const` in the header. Why `ptr::call` and not a bare call: two of three first drafts in the dry run wrote `on_full(r.ctx, r.buf, r.cap)`, which reads as a checked call of ours, and a reviewer's search for `c::` and `ptr::` would miss it.
+Why a type of our own for a function pointer, where Go's cgo has none: a library that takes a callback is ordinary C API. A callback that receives the library's own object can't be declared in `c.h`, where a `struct Ring` would be `c::Ring`, another type. And a library with no C of its own would need a `c.h` to name its own type, in a signature its header must then restate without `c.h`. It follows the table under [Being called from C](#being-called-from-c), and not C's parameters one for one, because a raw pointer can't say read-only: only `[]u8` or a borrow puts `const` in the header. Why `ptr::call` and not a bare call: two of three first drafts in the dry run wrote `on_full(r.ctx, r.buf, r.cap)`, which reads as a checked call of ours, and a reviewer's search for `c::` and `ptr::` would miss it.
 
 ## Being called from C
 
-- **An `export fn` is an ordinary function with a second entry point for C**, which the compiler generates. Code here, tests included, calls it like any other function.
+**`c` names the other side of the boundary. `export` publishes to it.** Without `export`, `c` marks the two things C can meet privately: a function it calls through a pointer, and a struct with its layout.
+
+| | Inside the package | In its C API |
+|---|---|---|
+| A function | `c fn count_row(…)`, which C calls through a pointer | `export c fn cache_new(…)`, which C calls by name |
+| A struct | `c struct Vertex { … }`, with C's layout | `export c struct Point { … }`, its fields in the header |
+| A constant | | `export c const RING_NO_BUFFER: i32 = -1` |
+
+The compiler still reads a plain `export` as it meant before these forms, until its own sources use them.
+
+Why: a reviewer reads one line of a diff. In a trial with two models, readers who knew nothing of Kova saw single hunks and said who can call each function. Those who read `c fn` saw in 8 answers of 8 that C reaches a callback only through a pointer, those who read a plain `export fn` in 1 of 8, and those who read a plain `fn` in 4 of 8, the other four sure that no C was involved. All four readers of a plain `export struct` took an internal struct for part of the API. Twelve writers, given one page, spelled 251 exports and 48 callbacks with no mistake.
+
+- **An `export c fn`, as a `c fn`, is an ordinary function with a second entry point for C**, which the compiler generates. Code here, tests included, calls it like any other function.
 - **Its parameter modes say what C passes** (table below). C sees one of our types only as a pointer to an opaque struct. A borrow is `const T*`, and `mut` is `T*`. `own` is a `T*` that C gives up: the value is dropped when the function returns, unless the body moves it on.
 - **Returning one of our types hands C a new handle.** The value moves to the heap and C gets the pointer, which it gives back later through an `own` parameter.
 - **A `String` or slice parameter is a pointer and a length in C.** The length is named after the parameter, with `_len` added.
 - **NULL where a value is expected panics at the entry point.** A `?T` parameter or result takes NULL as `null`. NULL with a length of 0 is empty.
-- **`export struct` gives a struct C's layout and writes its fields into the header.** Its fields are numbers, `bool` and other `export struct`s, at least one; it crosses by value, so it has no type parameters and no `std::Cleanup`.
-- **An `export fn` can't return `T!E`.** It turns the error into what its C API promises, such as a status code with the result in a `mut` parameter.
-- **An `export fn` doesn't return a `String` or a slice.** It fills the caller's buffer, `out: mut []u8`, and returns the length needed, which leaves no pointer into our memory in C's hands.
-- **`in` on a result that crosses by value has no effect at an `export fn`**: in `export fn first(s: []u8) u8 in s`, C and code here get a copy, which lies in nothing, so C passes what it would without `in`, and `s` isn't borrowed past the call. Any other result written `in` a parameter, a place `mut u32` included, is an error (`export-type`).
-- **An `export fn` of a public module declares the `io` it uses, last, as `main` does, and its entry point for C gives it**: `export fn cache_save(cache: Cache, path: String, io: std::Io) i32`. The header has no such parameter. C's call gets the real `io`; code here that calls the function passes its own, so a test runs it on a simulated one ([Effects](effects.md#effects)). Only C's call by name gives one: such an `export fn` is no function-pointer value, nor is it called back through `c::`. Why: were it a callback, any function could get a real `io` by handing it to C, in a simulated test too. A callback that needs I/O records into its context, and its caller does the I/O after the `c::` call returns.
-- **In a library, every runtime thread belongs to the outermost `export fn` call on its host thread and is joined before that call returns.** A library keeps no persistent thread pool and no global thread state, so concurrent calls from C hosts are independent and `fork()` and `dlclose()` stay safe between calls. It sizes `cpu` slots from the calling thread's usable CPUs.
+- **`c struct` gives a struct C's layout, and `export c struct` writes its fields into the header too.** Its fields are numbers, `bool` and other `c struct`s, at least one; it crosses by value, so it has no type parameters and no `std::Cleanup`. An exported signature, or a field of an `export c struct`, that names a `c struct` without `export` is an error (`export-type`): C's callers would not have its fields. A type C holds only as a handle has no mark; the header declares it from the signatures that name it.
+- **An `export c fn` can't return `T!E`.** It turns the error into what its C API promises, such as a status code with the result in a `mut` parameter.
+- **An `export c fn` doesn't return a `String` or a slice.** It fills the caller's buffer, `out: mut []u8`, and returns the length needed, which leaves no pointer into our memory in C's hands.
+- **`in` on a result that crosses by value has no effect at an `export c fn`**: in `export c fn first(s: []u8) u8 in s`, C and code here get a copy, which lies in nothing, so C passes what it would without `in`, and `s` isn't borrowed past the call. Any other result written `in` a parameter, a place `mut u32` included, is an error (`export-type`).
+- **An `export c fn` declares the `io` it uses, last, as `main` does, and its entry point for C gives it**: `export c fn cache_save(cache: Cache, path: String, io: std::Io) i32`. The header has no such parameter. C's call gets the real `io`; code here that calls the function passes its own, so a test runs it on a simulated one ([Effects](effects.md#effects)). Only C's call by name gives one: such a function is no function-pointer value, nor is it called back through `c::`, and a `c fn` takes no `io` (`export-io`). Why: were it a callback, any function could get a real `io` by handing it to C, in a simulated test too. A callback that needs I/O records into its context, and its caller does the I/O after the `c::` call returns.
+- **In a library, every runtime thread belongs to the outermost `export c fn` call on its host thread and is joined before that call returns.** A library keeps no persistent thread pool and no global thread state, so concurrent calls from C hosts are independent and `fork()` and `dlclose()` stay safe between calls. It sizes `cpu` slots from the calling thread's usable CPUs.
 - **A library has no start-up.** C calls any function first, from any thread, two at once too. It sets no signal handler. A panic in a library prints its line and aborts, as in a program.
-- **An `export fn` is always a free function**, because its name is the C symbol. The rule that attaches a function to the value its first parameter holds doesn't apply to it.
-- **Where C expects a function pointer, write the name of an `export fn`** whose C signature matches. Because `void*` matches any pointer, a callback declares the type its context really has, as `count_row` does above. What else goes there: [C structs, unions and function pointers](#c-structs-unions-and-function-pointers).
-- **`export` and `pub` are independent.** `export` gives a function an entry point for C, and in a public module a line in the header and a global symbol; `pub` shows a name to other modules and packages; `pub export fn`, in that order, is both. A type an `export fn` names needs no `pub` for C's sake and may be declared in any module of the package: the header declares each type its functions name, opaque or, for an `export struct`, with its fields. `pub struct Cache` in a library whose API is C alone would tell a reader that other Kova packages may use `Cache`, which is false. Another Kova package calls an `export fn` only as `pub` allows.
-- **`export const` writes an integer constant into the header.** In a public module, `export const RING_NO_BUFFER: i32 = -1` is `#define RING_NO_BUFFER (-INT32_C(1))`: the name is unchanged ([constant names](modules.md#names-calls-and-modules)), and the value is typed and usable in `#if` and in C++. Its name starts with the package's name in capitals and `_`, and is no macro that C's or POSIX's headers define (`export-name`): a macro has no scope, so `TIME_UTC` in package `time` would collide with `<time.h>`. Only fixed-width integers are allowed, not `usize` or `isize`, and never a value from `c::`, which differs by target where the header is one file. In the dry run four programs of four gave C their status numbers in a comment, and each of the three C hosts compared with a bare `0`.
-- **An `export fn` in a test file belongs to its module's tests.** It is never in the header, never a global symbol, and outside the rule of one name per package. A test of a library that takes a callback needs one, and three dry-run writers of three wrote it there.
-- **The header lists the `export fn`s in the package's public modules, and only those are global symbols.** An `export fn` anywhere else can still be handed to C as a callback. A dependency's `export fn`s are its own library's, not the library of a package that uses it: never global symbols, and named apart from the package's own.
-- **One C name space:** two `export fn`s of one name in a package are an error, whatever their modules, and so are two types the header would give one name, as `api::Cache` and `store::Cache`.
-- **A name the header can't hold is an error:** one C or C++ reserves (`int`, `delete`), one ending in `_t`, a macro of C's standard headers (`errno`), a parameter that clashes with a generated `_len`, and `export fn main`. An `export fn` of a public module can't take a POSIX or C23 library function's name, or the prefix `posix_` or `pthread_` (`export-name`): an exported symbol can replace the C library's in the host and the runtime.
+- **An `export c fn` or a `c fn` is always a free function**: the first's name is the C symbol, and the second goes where C takes a pointer, by its bare name. The rule that attaches a function to the value its first parameter holds doesn't apply to them.
+- **Where C expects a function pointer, write the name of a `c fn`** whose C signature matches. Because `void*` matches any pointer, a callback declares the type its context really has, as `count_row` does above. What else goes there: [C structs, unions and function pointers](#c-structs-unions-and-function-pointers).
+- **A `c fn` that its module never passes to C is an error** (`c-callback`), whose fix is `export c fn` or no `c`. It catches an `export` left out. A direct call is no such use, nor is any use in a test, but for a `c fn` of a test file: a library's tests call its exports, so the warning for an unused function would stay quiet. A `pub c fn` isn't checked, since another module may pass it.
+- **`export` alone puts a declaration in the header, from any module.** `public` in the manifest says only what other Kova packages may import: a library with nothing for them to import would list its C module there for no reader, and an `export` left out of the header for want of it would be left out in silence.
+- **`export` and `pub` are independent**, and `pub export c fn`, in that order, is both. `pub` shows a name to other modules and packages. A type an `export c fn` names needs no `pub` for C's sake and may be declared in any module of the package: the header declares each type its functions name, opaque or, for an `export c struct`, with its fields. `pub struct Cache` in a library whose API is C alone would tell a reader that other Kova packages may use `Cache`, which is false. Another Kova package calls an `export c fn` only as `pub` allows.
+- **There is no `c const`, and no `c fn` without a body** (`export-place`): C reads a constant only in the header, and a function of C's is declared in `c.h`.
+- **`c` isn't reserved.** `fn`, `struct` or `const` after it, where a declaration or a type begins, decides; `let c = …` stays legal.
+- **`export c const` writes an integer constant into the header.** `export c const RING_NO_BUFFER: i32 = -1` is `#define RING_NO_BUFFER (-INT32_C(1))`: the name is unchanged ([constant names](modules.md#names-calls-and-modules)), and the value is typed and usable in `#if` and in C++. Its name starts with the package's name in capitals and `_`, and is no macro that C's or POSIX's headers define (`export-name`): a macro has no scope, so `TIME_UTC` in package `time` would collide with `<time.h>`. Only fixed-width integers are allowed, not `usize` or `isize`, and never a value from `c::`, which differs by target where the header is one file. In the dry run four programs of four gave C their status numbers in a comment, and each of the three C hosts compared with a bare `0`.
+- **A test file exports nothing** (`export-place`). A test of a library that takes a callback declares a `c fn` there, as three dry-run writers of three did, and only its module's tests see it.
+- **The header lists the package's `export c fn`s, and only those are global symbols.** A dependency's are its own library's, not the library of a package that uses it: never global symbols, and named apart from the package's own.
+- **One C name space:** two `export c fn`s of one name in a package are an error, whatever their modules, and so are two types the header would give one name, as `api::Cache` and `store::Cache`.
+- **A name the header can't hold is an error:** one C or C++ reserves (`int`, `delete`), one ending in `_t`, a macro of C's standard headers (`errno`), a parameter that clashes with a generated `_len`, and `main`. An `export c fn` can't take a POSIX or C23 library function's name, or the prefix `posix_` or `pthread_` (`export-name`): an exported symbol can replace the C library's in the host and the runtime.
 - **A handle is a struct or an enum the package declares, with no type parameters.** `std`'s types and a generic type's instances are errors, whose fix holds the value in a struct of the package.
-- **`own` on a handle at an `export fn` is allowed whether or not the type is plain data**: C gives up the allocation, which the entry frees. `own` on anything else at an `export fn` is an error. `mut ?T` is an error: C keeps the pointer the function borrows, so the body can't make it null.
+- **`own` on a handle at an `export c fn` is allowed whether or not the type is plain data**: C gives up the allocation, which the entry frees. `own` on anything else there is an error. `mut ?T` is an error: C keeps the pointer the function borrows, so the body can't make it null.
 - **A raw `Ptr<T>` parameter is still allowed**, for what the modes can't describe: a pointer the function keeps, or a context it only hands back, `ctx: ?AnyPtr`. Nothing is checked on what it points to; one that isn't optional panics on NULL at the entry point, as any parameter does. Code here that calls the function gives it `ptr::of(x)`: a borrow, `x` or `mut x`, is an error, since a borrow ends with the call ([Memory](memory.md), Raw pointers).
-- **A package with no `main` and an `export fn` in a public module builds a C library:** `kova build` writes `lib<name>.a`, `lib<name>.so` (`lib<name>.dylib` on macOS) and `<name>.h`, named after the package, where it writes a program's executable. No key in the manifest says so and no flag picks one of the two: the `export fn`s say it, and a key could only disagree with them.
+- **A package with no `main` and an `export c fn` builds a C library:** `kova build` writes `lib<name>.a`, `lib<name>.so` (`lib<name>.dylib` on macOS) and `<name>.h`, named after the package, where it writes a program's executable. No key in the manifest says so and no flag picks one of the two: the `export c fn`s say it, and a key could only disagree with them.
 
-| In an `export fn` | In the header | Meaning |
+| In an `export c fn` | In the header | Meaning |
 |---|---|---|
-| `n: u32`, `p: Point` (an `export struct`) | `uint32_t n`, `Point p` | Passed by value |
+| `n: u32`, `p: Point` (an `export c struct`) | `uint32_t n`, `Point p` | Passed by value |
 | `x: T` | `const T *x` | The function borrows the handle read-only |
 | `x: mut T` | `T *x` | The function borrows it with `mut`. `out: mut f64` is `double *out` |
 | `x: own T` | `T *x` | C gives the handle up |
@@ -274,20 +290,20 @@ Why a type of our own for a function pointer, where Go's cgo has none: a library
 | Returns `T` | Returns `T *` | A new handle, which C owns |
 | `?T` in any of these | The same pointer | NULL is `null` |
 | `ctx: ?AnyPtr` | `void *ctx` | A pointer the library only keeps and hands back |
-| `f: ?export fn(?AnyPtr, []u8)` | `void (*f)(void *, const uint8_t *, size_t)` | A function of the host's, or NULL |
+| `f: ?c fn(?AnyPtr, []u8)` | `void (*f)(void *, const uint8_t *, size_t)` | A function of the host's, or NULL |
 | `io: std::Io` | Nothing | The entry point gives the real one |
 
 ```rust
-// src/api/cache.kova, in a public module. No raw pointer, and nothing of `ptr::`.
+// src/api/cache.kova. No raw pointer, and nothing of `ptr::`.
 
-export fn cache_new(cap: usize) ?Cache {
+export c fn cache_new(cap: usize) ?Cache {
     if cap == 0 {
         return null
     }
     return Cache.new(cap)
 }
 
-export fn cache_put(cache: mut Cache, key: String, val: String) i32 {
+export c fn cache_put(cache: mut Cache, key: String, val: String) i32 {
     let stored = cache->put(key, val)
     if stored.error != null {
         return stored.error.status()
@@ -295,11 +311,11 @@ export fn cache_put(cache: mut Cache, key: String, val: String) i32 {
     return 0
 }
 
-export fn cache_size(cache: Cache) usize {
+export c fn cache_size(cache: Cache) usize {
     return cache.len()
 }
 
-export fn cache_free(cache: own ?Cache) {}  // dropped here; NULL is accepted, as free(NULL) is
+export c fn cache_free(cache: own ?Cache) {}  // dropped here; NULL is accepted, as free(NULL) is
 ```
 
 ```c
@@ -317,11 +333,11 @@ void cache_free(Cache *cache); /* cache may be NULL */
 
 ## Floating-point controls
 
-- **The floating-point controls must be at their defaults whenever C calls or returns into Kova.** This applies at an `export fn`, at a callback, and on threads started by C. Use round-to-nearest, ties-to-even; mask floating-point exceptions; and leave denormals-are-zero (DAZ) and flush-to-zero (FTZ) off. Kova assumes these settings and does not check them. Breaking the rule can change floating-point results or cause a trap, but does not compromise memory safety.
+- **The floating-point controls must be at their defaults whenever C calls or returns into Kova.** This applies at an `export c fn`, at a callback, and on threads started by C. Use round-to-nearest, ties-to-even; mask floating-point exceptions; and leave denormals-are-zero (DAZ) and flush-to-zero (FTZ) off. Kova assumes these settings and does not check them. Breaking the rule can change floating-point results or cause a trap, but does not compromise memory safety.
 
   Floating-point status flags after Kova code are unspecified. The compiler can compute float results at compile time or move operations before a loop, where they can set flags even if the loop never enters its body.
 
-  For example, `export fn add64(x: f64, y: f64) f64 { return x + y }` called from C with `(1, 0x1p-53)` returns `0x1p+0` under the defaults. On x86-64, if C sets round-up and flush-to-zero with `_mm_setcsr((_mm_getcsr() & ~_MM_ROUND_MASK) | _MM_ROUND_UP | _MM_FLUSH_ZERO_ON)`, that call can return `0x1.0000000000001p+0` instead. The change in rounding is what affects this sum.
+  For example, `export c fn add64(x: f64, y: f64) f64 { return x + y }` called from C with `(1, 0x1p-53)` returns `0x1p+0` under the defaults. On x86-64, if C sets round-up and flush-to-zero with `_mm_setcsr((_mm_getcsr() & ~_MM_ROUND_MASK) | _MM_ROUND_UP | _MM_FLUSH_ZERO_ON)`, that call can return `0x1.0000000000001p+0` instead. The change in rounding is what affects this sum.
 
 ## Building and linking
 
@@ -346,62 +362,12 @@ sources = ["vendor/stb_image.c"]   # or compile these with the system C compiler
 - **A library outside the linker's directories is found through `LIBRARY_PATH`**, the C compiler's own variable, as a header through `CPATH`; there is no `pkg-config`.
 - **On Linux, cacheable `.c` compilations with the system GCC or Clang see a fixed set of environment variables.** Changing a variable for the program shouldn't recompile its C, but a driver configuration can read variables too. So Kova passes the environment it keys to the compiler and its preprocessing checks, even when the cache is unavailable. It passes `PATH`, `HOME`, `XDG_CONFIG_HOME`, `XDG_CONFIG_DIRS`, `CLANG_CONFIG_FILE_USER_DIR`, `CLANG_CONFIG_FILE_SYSTEM_DIR`, `CPATH`, `C_INCLUDE_PATH`, `CPLUS_INCLUDE_PATH`, `OBJC_INCLUDE_PATH`, `OBJCPLUS_INCLUDE_PATH`, `LIBRARY_PATH`, `SOURCE_DATE_EPOCH`, `TZ`, `TZDIR`, `SDKROOT`, `DEVELOPER_DIR` and `MACOSX_DEPLOYMENT_TARGET` when set, and sets `LC_ALL=C` and `PWD=/proc/self/cwd`. The driver doesn't inherit `TMPDIR` or the caller's locale. A wrapper selected as the compiler (for example, `CC="ccache gcc"` for package C) or an override such as `GCC_EXEC_PREFIX`, `COMPILER_PATH`, `CCC_OVERRIDE_OPTIONS` or `LD_PRELOAD` keeps the normal tool environment and bypasses object reuse. Builds that require Clang can select it instead of `CC`. This restriction doesn't apply to assembly sources, linking, making archives or running the program.
 - **On macOS the same holds for Apple's own drivers**, `/usr/bin/cc`, `clang` and `gcc`. They get the same variables and `TOOLCHAINS`, which `xcrun` reads, and no `PWD`. Reusing an object still runs the preprocessor each build, as nothing there can trace what a compile looks for. A source whose inline `asm` has more than a symbol's characters in its strings is compiled every build, since the assembler could read a file the preprocessor doesn't see.
-- **A library build keeps only its public exports global.** It bundles the package's C objects, its native code and runtime support into `lib<name>.a` and `lib<name>.so` (`.dylib` on macOS), and makes every other symbol local, its C sources' and `std`'s included. The header's first lines name the link line.
+- **A library build keeps only its exports global.** It bundles the package's C objects, its native code and runtime support into `lib<name>.a` and `lib<name>.so` (`.dylib` on macOS), and makes every other symbol local, its C sources' and `std`'s included. The header's first lines name the link line.
 - **The [shipped `std` C](compiler/build.md#shipped-c-support) is separate from a package's `[c]`.** Its names are private to `std` and not in the package's `c::` namespace.
 
-## Decided, not built: `c` names C's side, `export` publishes
+## Decided, not built
 
-The rest of this file uses today's spelling, in which `export` does several jobs: it publishes a function or a constant in the library's header, lets C call a function by pointer, names a C function pointer's type and gives a struct C's layout. Two words take its place, each with one meaning. **`c` names the other side of the boundary. `export` publishes to it.** Without `export`, `c` marks the two things C can meet privately: a function it calls through a pointer, and a struct with its layout.
-
-| | Inside the package | In its C API |
-|---|---|---|
-| A function | `c fn on_row(…)`, which C calls through a pointer | `export c fn cache_new(…)`, which C calls by name |
-| A struct | `c struct Vertex { … }`, with C's layout | `export c struct Point { … }`, its fields in the header |
-| A constant | | `export c const RING_FULL: i32 = -1` |
-
-The type of a C function pointer is `c fn(?AnyPtr, []u8)`, the declaration with its names removed, as now.
-
-```rust
-struct Ring {
-    data: List<u8>,
-    on_full: ?c fn(?AnyPtr, []u8),
-    ctx: ?AnyPtr,
-}
-
-export c fn ring_set_callback(r: mut Ring, on_full: ?c fn(?AnyPtr, []u8), ctx: ?AnyPtr) {
-    r.on_full = on_full
-    r.ctx = ctx
-}
-
-c fn count_row(count: mut u64, _: i32, _: ?Ptr<?Ptr<u8>>, _: ?Ptr<?Ptr<u8>>) i32 {
-    count.* += 1
-    return 0
-}
-```
-
-- **`export` alone puts a declaration in the header.** `public` in the manifest says only what other Kova packages may import. Today an `export fn` in a module `public` doesn't list is left out in silence, and a library lists its C module there though it has nothing for Kova to import. A dependency's exports stay its own library's, and `pub` stays independent: `pub export c fn` is both.
-- **`io` goes on an `export c fn`, last, and never on a `c fn`:** C's call by name gives it. An `export c fn` without `io` may also be passed as a pointer.
-- **A type C holds only as a handle has no mark.** The header declares it from the signatures that name it.
 - **A program that exports has a header too, and the package's own C includes it,** so the C compiler checks a call of a Kova function by name. Twelve fresh writers of twelve copied such a prototype into their `.c` file by hand, where nothing compares it with the function.
-- **`c fn` and `export c fn` are free functions**, outside the rule that attaches a function to its first parameter's type, as an `export fn` is now.
-- **`c` isn't reserved.** `fn`, `struct` or `const` after it, where a declaration or a type begins, decides; `let c = …` stays legal.
-- **Errors, each with its fix:** `export` with no side named, which asks whether C calls the function by name or by pointer; `c const` without `export`; `export` in a test file; an exported signature, or a field of an exported struct, that names a `c struct` without `export`; a `c fn` with no body, whose declaration belongs in `c.h`.
-- **A `c fn` that its module never passes to C is an error:** "nothing passes `ring_peek` to C: write `export c fn` to publish it, or remove `c`". It catches an `export` left out. A direct call is no such use, nor is any use in a test: a library's tests call its exports, so the warning for an unused function would stay quiet. A `pub c fn` isn't checked, since another module may pass it.
-
-Why: a reviewer reads one line of a diff. In a trial with two models, readers who knew nothing of Kova saw single hunks and said who can call each function. Those who read `c fn` saw in 8 answers of 8 that C reaches a callback only through a pointer, those who read today's `export fn` in 1 of 8, and those who read a plain `fn` in 4 of 8, the other four sure that no C was involved. All four readers of today's `export struct` took an internal struct for part of the API. Twelve writers, given one page, spelled 251 exports and 48 callbacks with no mistake.
-
-Costs: every `export` is rewritten, by its role and not by replacing a word. `c fn` can be read at first as "written in C", as all four of its readers said, though none answered so.
-
-| Not chosen | Why |
-|---|---|
-| `export(c) fn` | The same for an API, but wrong on a callback and on a pointer's type, which export nothing |
-| A mark above the function, `#export(c)` | It can't stand inside a type, so a pointer's type needs a second spelling; `#c(…)` already says the body calls C |
-| `extern` | "Defined elsewhere" in C, Zig and C# |
-| `export` for other Kova packages too, in place of `pub` | A `c` left out would be silent, and `pub` also shares a name inside the package and marks fields |
-| A callback as a plain `fn`, checked where it is passed | Writers did as well, readers didn't: nothing on its line says C calls it |
-| `callback c fn` | One more word for what the error above catches, and the type would no longer be the declaration without its names |
-| A file or a block for each audience, in which every name is exported | Moving a function changes the ABI, and a hunk doesn't show the audience |
-| A form of its own for a function only the package's C calls by name | Rare: `export c fn` serves, and in a library the function also shows in the header. `fn c::name(…)`, checked against `c.h`, if programs ported from C a function at a time need it |
 
 ## Costs accepted
 
@@ -415,7 +381,8 @@ Costs: every `export` is rewritten, by its role and not by replacing a word. `c 
 - **A C struct is filled in one field per statement**, since it has no literal.
 - **Checking a target needs that target's headers**, unless `c.h` writes its declarations out. A hand-written declaration can disagree with the library, as in C.
 - **Two packages that wrap the same C library can't exchange its handles**, because `c::` types stop at the package boundary.
-- **An `export fn` that returns one of our types allocates, and nothing in its body shows it.** One slice parameter is two parameters in C.
+- **`c fn` can be read at first as "written in C"**, as all four readers of it in the trial said, though none answered so.
+- **An `export c fn` that returns one of our types allocates, and nothing in its body shows it.** One slice parameter is two parameters in C.
 - **C that changes the [floating-point controls](#floating-point-controls) must restore the defaults before Kova runs again.** C cannot rely on the status flags it reads after Kova runs.
 - **A NULL handle from a C caller panics**, which ends the host. So does any panic in a library.
 - **A stack overflow in a library is the host's**: a library sets no handler, as it doesn't own the thread, so the host gets what it set, usually a plain segfault with no panic line ([Errors](errors.md#panics)).
@@ -436,7 +403,7 @@ Costs: every `export` is rewritten, by its role and not by replacing a word. `c 
 - **A struct that holds a `c::` number moves:** `struct Entry { mtime: c::time_t }`, where the fix is a field of `i64`. The rules on a pointer field and on a parameter with no `const` are still read off the target's headers, and so is a bare `c::` value on a `spawn` line. A generic function's type argument inferred from a `c::` value is its number's, so `both(t, t)` with `t: c::pthread_t` copies on glibc and is `pointer-argument` on musl.
 - **A `bool` a `void *` borrows can come back as a byte that is neither 0 nor 1**, unchecked, as anything C writes is. Pass a `u8` where C may write one.
 - **A C function that only reads through a pointer with no `const` needs `mut` and `->`:** `ferror`, SQLite's `errmsg` and `column_*` take the handle without `const`, so a read of them is written as a change. The header is the only witness the compiler has.
-- **An `export fn` type shows C a callback with no parameter names and no typedef**; the doc comment says which is which. A raw pointer in one is never `const`, so a C type with a `const` pointer and no length has no `export fn` type.
+- **A `c fn(…)` type shows C a callback with no parameter names and no typedef**; the doc comment says which is which. A raw pointer in one is never `const`, so a C type with a `const` pointer and no length has no `c fn(…)` type.
 - **Nothing checks a context C keeps**, nor a callback's context beyond its type. A callback that leaves through `longjmp` skips our drops and lock releases. Two function pointers aren't compared, so a wrapper can't ask whether one is `c::sqlite_transient()`.
 - **The checker doesn't model every distinction between C types**, `volatile` on a pointee among them; a sanitizer or control-flow integrity catches a call through an incompatible signature.
 - **A type with no `pub` can be in the public header by name**: renaming it changes the C API.
@@ -454,7 +421,7 @@ Costs: every `export` is rewritten, by its role and not by replacing a word. `c 
 - **`std::AnyThread` is the author's word, and `const` in a header is read as "safe in several tasks at once".** Nothing checks either, and a cast in `c.h` gets round the second.
 - **A child object handed out as a value of its own can be used or dropped outside the `lock` that guards its parent**, as a statement of a connection. A wrapper keeps a child a local of a function on its parent, or its functions take the parent.
 - **A pointer a `c::` call returns is bare**: it may point into a handle's object, and nothing ties it to the handle.
-- **What no type holds is outside the rule:** a C function that takes no handle (OpenGL's current context, `setlocale`, a library's global state), a handle that is a number, a library that asks for the main thread, C calling an `export fn` on a thread of its own.
+- **What no type holds is outside the rule:** a C function that takes no handle (OpenGL's current context, `setlocale`, a library's global state), a handle that is a number, a library that asks for the main thread, C calling one of our functions on a thread of its own.
 - **No word says one C function is safe beside other callers.** `sqlite3_interrupt` from another task takes a declaration of it with `const` in `c.h`.
 - **A wrong `#c(never_blocks)` is unchecked**, and a whole executable runs on threads for one reached `#c(thread_bound)`.
 - **The epoll runtime reserves an 8 MiB demand-paged stack per fiber**, so C called in place has a conventional stack budget, at a cost in address space. `#c(blocks)` work runs on a pool of up to 512 helper threads; opaque C that waits on work needing another slot can still deadlock, and a stop can't make it finish.
@@ -490,7 +457,7 @@ Costs: every `export` is rewritten, by its role and not by replacing a word. `c 
 | A mark on reading a union's field, as Rust's `unsafe`, or no field access at all, as cgo's byte arrays | Reading one does nothing unchecked until `ptr::` or `c::` uses it, and whether a name is a union's field differs by C library |
 | A second word for a value that stays at one address: `pinned`, `std::Box`, Rust's `Pin` | `indirect` already puts a field on the heap |
 | A C function pointer with no type of ours, a typedef in `c.h` called through a `static inline`, as cgo has it | A callback that takes the library's own type can't be declared in `c.h`, a library with no C would need one, and each callback type costs a line of C |
-| An `export fn` type that lists C's parameters one for one, `export fn(?AnyPtr, ?Ptr<u8>, usize)` only | No raw pointer says read-only, so every header would lose `const` |
+| A `c fn(…)` type that lists C's parameters one for one, `c fn(?AnyPtr, ?Ptr<u8>, usize)` only | No raw pointer says read-only, so every header would lose `const` |
 | Calling a C function pointer as `f(args)` | The one unchecked call with no mark on its line |
 | A mark on the type as the whole answer, Rust's `unsafe impl Send`, with `std::Mutex` for one at a time | A C call that changes its object would sit behind a read-only handle, so an INSERT is written `lock app.db`, and a function that spawns must ask for a second property, "may be shared" |
 | Every handle crosses tasks as an owner does, with no word, as Go and Zig | A wrapper of GTK compiles `spawn set_text(mut label, io)` and nothing asked its author. Refusing later would break every program that moved a handle |
@@ -506,13 +473,22 @@ Costs: every `export` is rewritten, by its role and not by replacing a word. `c 
 | A scheduler setting, a package-wide `#c(never_blocks)`, or a mark per type | The build picks the scheduler; only a per-function mark makes the promise visible and lets cheap calls run in place |
 | A wrapper that takes `io` because its C call does I/O, by convention | The body never reads it, and it promises what it can't keep: a limit, a stop and a simulated world reach no C call |
 | A word in a signature for "reaches C", checked both ways | On every caller it is an effect system that function types and interfaces must carry, and `strlen` would be marked as `sqlite3_step` is |
-| Raw pointers and `ptr::` calls in the body of every `export fn`, as Rust's `extern "C" fn` | The dry run changed state behind a handle by reading the value out and writing it back, and a forgotten write-back is a double free the compiler can't see |
+| `export(c) fn` in place of `export c fn` and `c fn` | The same for an API, but wrong on a callback and on a pointer's type, which export nothing |
+| A mark above the function, `#export(c)` | It can't stand inside a type, so a pointer's type needs a second spelling; `#c(…)` already says the body calls C |
+| One word, `export`, for a published function, a callback, a function pointer's type and C's layout | It said four things, and an `export fn` in a module `public` doesn't list was left out of the header in silence |
+| `extern` | "Defined elsewhere" in C, Zig and C# |
+| `export` for other Kova packages too, in place of `pub` | A `c` left out would be silent, and `pub` also shares a name inside the package and marks fields |
+| A callback as a plain `fn`, checked where it is passed | Writers did as well, readers didn't: nothing on its line says C calls it |
+| `callback c fn` | One more word for what the error above catches, and the type would no longer be the declaration without its names |
+| A file or a block for each audience, in which every name is exported | Moving a function changes the ABI, and a hunk doesn't show the audience |
+| A form of its own for a function only the package's C calls by name | Rare: `export c fn` serves, and in a library the function also shows in the header. `fn c::name(…)`, checked against `c.h`, if programs ported from C a function at a time need it |
+| Raw pointers and `ptr::` calls in the body of every `export c fn`, as Rust's `extern "C" fn` | The dry run changed state behind a handle by reading the value out and writing it back, and a forgotten write-back is a double free the compiler can't see |
 | Save, set and restore the floating-point controls at each entry from C, including callbacks | Every entry would pay for it, even when the controls are already at their defaults. Returns from C into Kova would still need to restore the defaults |
-| An `export fn` that returns an ordinary Kova struct by value | C would need its layout, which the compiler is free to choose |
-| A manifest key for a C library, as Cargo's `crate-type` | A second statement of what an `export fn` in a public module already says |
+| An `export c fn` that returns an ordinary Kova struct by value | C would need its layout, which the compiler is free to choose |
+| A manifest key for a C library, as Cargo's `crate-type` | A second statement of what an `export c fn` already says |
 | A flag that asks for a C library, as Go's `-buildmode=c-archive` | A choice per build with nothing to choose: both libraries are written |
 | A persistent thread pool in a library build | Persistent threads break `fork()` and `dlclose()` in the host |
-| `export const` as a C `enum` constant | An `enum` constant holds only an `int` |
+| `export c const` as a C `enum` constant | An `enum` constant holds only an `int` |
 | A raw pointer that says read-only, so a header's raw pointer can be `const` | [Memory](memory.md#alternatives-considered)'s reasons hold, and it would change C's `const T*`, `ptr::of(x)` and every header |
 | A C global as a `c::` name, as cgo's `C.var` | A variable in one C library is a macro in another. If it comes, `c::name` of a variable is its address, never a bare value |
 | kova finding the members a link takes itself, searching `LIBRARY_PATH` and the C driver's directories as `-l` does | A copy of three linkers' rules that must stay exact: GNU ld searches an archive once at its place on the line and Apple's every archive for every undefined name, and weak references, the runtime's references and each linker's directories change the answer too. A difference is a false error or a missed one, and finding the directories costs a run of the C driver per build. The linker's own report is exact by construction and costs nothing where no library clashes |
@@ -521,16 +497,16 @@ Costs: every `export` is rewritten, by its role and not by replacing a word. `c 
 
 - **A runtime per task, or a thread of its own for a task that reaches `#c(thread_bound)`**, in place of one backend per executable: a program that needs both. The mark already says what it needs, so no source changes.
 - **A host-owned pool handle for hot C loops in a library**, a longer-lived owner of the call-scoped threads: a host that calls a parallel export in a tight loop.
-- **An `export fn` that returns a `String` or a slice, as a view result, `String in cache`**: a C API that can't take the caller's buffer.
-- **`export enum`**: a need beyond status constants; a C enum's width is the compiler's.
-- **An `export struct` with a raw pointer or an `export fn` type as a field**: a C API that passes such a struct.
+- **An `export c fn` that returns a `String` or a slice, as a view result, `String in cache`**: a C API that can't take the caller's buffer.
+- **`export c enum`**: a need beyond status constants; a C enum's width is the compiler's.
+- **A `c struct` with a raw pointer or a `c fn(…)` type as a field**: a C API that passes such a struct.
 - **Calling a function pointer whose type has an `own` parameter, a handle result, `...` or another calling convention**; such a pointer is already held and passed.
 - **A plug-in's entry point** that names its host's types: a program that writes a plug-in.
 - **`indirect` before a typedef of a number or a pointer**, and a `bool` field of a C struct borrowed with `mut`: a program that needs one.
 
 ## Open questions
 
-- **Can an `export fn` take or return geometry vectors?** Their memory layout matches C, but layout alone doesn't choose how a signature passes them or what the header declares.
+- **Can an `export c fn` take or return geometry vectors?** Their memory layout matches C, but layout alone doesn't choose how a signature passes them or what the header declares.
 
 ### Deferred until a program needs it
 

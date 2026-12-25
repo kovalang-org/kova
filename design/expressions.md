@@ -301,7 +301,7 @@ if hit != null {
 - **Derived field-wise arithmetic and generic arithmetic constraints** wait for a way to express each operator's bounds and result, including associated types for a generic constraint.
 - **`Matrix2<T>`, `Matrix3<T>` and `Matrix4<T>` in column-major order, `Quaternion<T>`, swizzles and access by axis** are outside the geometry vector API.
 - **`%`, bitwise and wrapping operators on declared types, operators across instances such as `Quantity<U> * Quantity<V>`, and units of measure** are outside the declared arithmetic rules.
-- **Typed vector conversions and `Vector4<f32>` ↔ `f32x4` conversions** wait for a need beyond explicit field conversions and SIMD loads and stores. Passing geometry vectors in an `export fn` is a separate [C ABI question](c-abi.md#open-questions).
+- **Typed vector conversions and `Vector4<f32>` ↔ `f32x4` conversions** wait for a need beyond explicit field conversions and SIMD loads and stores. Passing geometry vectors in an `export c fn` is a separate [C ABI question](c-abi.md#open-questions).
 - **Conversions between lane types and shuffles** (`i32x8` to `f32x8`, `u8x32` widened to two `u16x16`), and a function compiled for more CPU features behind a run-time test, as Rust and Go have ([Builds](build.md#build-modes-and-checks) defers it). They come with the first program that needs them.
 - **A fast copy of a checked loop behind one guard (loop versioning)**, for checked loops other than sums (sums: Alternatives considered). A separate decision.
 - **Correctly rounded math.** What would bring it: a common kind of program that compares trigonometric digits exactly with an outside source; a correctly rounded library fast without FMA; or glibc moving `sin`, `exp`, `log` and `pow` to correctly rounded code. A move changes last bits only, no source.
@@ -316,5 +316,5 @@ if hit != null {
 100. **Numbers wider than 64 bits.** The number types stop at `u64`, `i64` and `f64`, as Go's do. Few programs need more: a hash's 64×64→128 multiply, which Go writes with `bits.Mul64`, and crypto. They are left out, and adding them later changes nothing else:
     - `u128`, `i128`, `u256` and `i256` would be built in, not a `std` type: hashing and crypto need numeric literals, wrapping arithmetic and bitwise operators, not just declared arithmetic. A fixed list, not Zig's any width.
     - The checker's constants widen from `i128`; formatting needs a routine for the wider values.
-    - The costs come later. At the C ABI, `u128` is `__int128`, an extension, and `u256` has no C type, so an `export fn` would take it as `[4]u64` or not at all. The native backend has to write multi-word arithmetic and division itself. `__int128` does not exist on 32-bit targets.
+    - The costs come later. At the C ABI, `u128` is `__int128`, an extension, and `u256` has no C type, so an `export c fn` would take it as `[4]u64` or not at all. The native backend has to write multi-word arithmetic and division itself. `__int128` does not exist on 32-bit targets.
     - `f16` and `f128` wait on the same terms.

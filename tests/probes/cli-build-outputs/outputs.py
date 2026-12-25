@@ -10,7 +10,7 @@ import time
 
 kova, work = map(Path, sys.argv[1:])
 # Sanitized code, builds for another platform (a Mac carries no Linux runtime bundle) and a package's C
-# library (`export fn`) are Linux's alone so far.
+# library (`export c fn`) are Linux's alone so far.
 linux = sys.platform == 'linux'
 
 
@@ -95,7 +95,7 @@ if not linux:
 
 
 def exports(folder, symbol, name='api'):
-    return package(folder, name, f'export fn {symbol}() i32 {{\n    return 42\n}}\n')
+    return package(folder, name, f'export c fn {symbol}() i32 {{\n    return 42\n}}\n')
 
 
 first = exports('first', 'first_answer')

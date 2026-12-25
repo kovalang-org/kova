@@ -47,7 +47,7 @@ Kova optimises the whole stack (formatter, compiler, test runner, language desig
 - **Memory safety without GC or lifetime annotations**: simplified single-owner value semantics with borrow checking; anything unchecked is marked with `c::` or `ptr::`.
 - **Structured concurrency without coloured functions**: plain blocking code runs on epoll fibers (Linux) or native threads (macOS); no `async`/`await`.
 - **Deterministic simulation tests**: `testing::World` simulates disk, network, clocks and task scheduling from a seed; a failing test prints the exact command to replay it.
-- **First-class C interop**: `import c` reads a plain `c.h` header (no bindings or `unsafe` blocks); `export fn` builds a C library together with its header.
+- **First-class C interop**: `import c` reads a plain `c.h` header (no bindings or `unsafe` blocks); `export c fn` builds a C library together with its header.
 - **One binary, no toolchain**: `kova` is the formatter, checker, test runner, package manager and docs; pure Kova programs build without any other external deps, and `--target` cross-compiles to any supported platform.
 - **Batteries-included standard library**: HTTP server/client, TLS 1.3/1.2 client, X.509, crypto/Argon2id, JSON, SIMD vectors, RE2 regex, files, processes, flags, and more.
 - **Offline docs with cross-language search**: `kova doc` contains all the guides and the standard library reference; its search knows terms from other languages, so `goroutine` finds the concurrency docs.

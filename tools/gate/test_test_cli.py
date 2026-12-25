@@ -171,8 +171,8 @@ class Routing(unittest.TestCase):
         path = 'lib/std/os/os.kova'
         quiet = {route.why for route, _ in t.matches(Diff((path,), {path: ['    let x = 1']}))}
         self.assertEqual(quiet, {'library, runtime or vendored source', 'code generation or std', 'std', 'std source', 'doc lookup and search'})
-        loud = {route.why for route, _ in t.matches(Diff((path,), {path: ['pub fn open() void {', 'export fn f() {']}))}
-        self.assertEqual(loud, quiet | {'std public signature', 'std export fn'})
+        loud = {route.why for route, _ in t.matches(Diff((path,), {path: ['pub fn open() void {', 'c fn f() {']}))}
+        self.assertEqual(loud, quiet | {'std public signature', 'std c fn'})
 
     def test_what_fast_leaves_to_main_names_a_lane_main_runs_after_that_change(self):
         for route in t.ROUTES:
@@ -573,7 +573,7 @@ class Fast(unittest.TestCase):
     def test_filter_inference_from_cases_std_runtime_and_export(self):
         os_kova = 'lib/std/os/os.kova'
         planned, notes = steps(Diff(('tests/cases/programs/hello/runs.txt', 'tests/cases/tooling/err_cleanup/a.kova', 'lib/runtime/io.c',
-                                     os_kova), {os_kova: ['export fn f() {']}), filters=['tasks'])
+                                     os_kova), {os_kova: ['c fn f() {']}), filters=['tasks'])
         self.assertEqual(list(planned), ['doc-links', 'runtime-layout', 'probe-c', 'runtime-conformance',
                                          'selfhost-units', 'std-check', 'cases', 'checked-heap',
                                          'linux-arm64', 'api', 'core'])
