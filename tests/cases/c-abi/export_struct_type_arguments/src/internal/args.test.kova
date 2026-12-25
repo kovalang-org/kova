@@ -1,0 +1,212 @@
+import c
+import std::mem
+import std::testing
+
+export struct Inner {
+    a: u8,
+    b: u64,
+}
+
+export struct Outer {
+    inner: Inner,
+    ok: bool,
+}
+
+export struct Deep {
+    first: Outer,
+    n: u16,
+    last: Outer,
+}
+
+export struct Large {
+    a: Deep,
+    b: Deep,
+    c: Deep,
+    d: Deep,
+}
+
+export struct Celled {
+    cell: c::cell,
+    n: u8,
+}
+
+export struct Noted {
+    note: c::note,
+    n: u32,
+}
+
+// Its pointer lies in the exported struct, so it has one owner.
+struct Handle {
+    noted: Noted,
+}
+
+struct Holder<T> {
+    value: T,
+    spare: ?T = null,
+}
+
+fn (h: mut Holder<T>)->put(value: own T) T {
+    let old: T = mem::replace(mut h.value, own value)
+    return old
+}
+
+fn outer(n: u64) Outer {
+    return Outer{ inner: Inner{ a: u8(n % 200), b: n * 3 }, ok: n % 2 == 1 }
+}
+
+fn deep(n: u64) Deep {
+    return Deep{ first: outer(n), n: u16(n), last: outer(n + 1) }
+}
+
+fn large(n: u64) Large {
+    return Large{ a: deep(n), b: deep(n + 10), c: deep(n + 20), d: deep(n + 30) }
+}
+
+fn (x: Outer).is_outer(n: u64) bool {
+    return x.inner.a == u8(n % 200) && x.inner.b == n * 3 && x.ok == (n % 2 == 1)
+}
+
+fn (x: Deep).is_deep(n: u64) bool {
+    return x.first.is_outer(n) && x.n == u16(n) && x.last.is_outer(n + 1)
+}
+
+fn (x: Large).is_large(n: u64) bool {
+    return x.a.is_deep(n) && x.b.is_deep(n + 10) && x.c.is_deep(n + 20) && x.d.is_deep(n + 30)
+}
+
+fn exchange<T>(a: mut T, b: mut T) {
+    mem::swap(mut a, mut b)
+}
+
+fn rotate<T>(xs: mut List<T>) {
+    for i in 1..<xs.len() {
+        xs->swap(i - 1, i)
+    }
+}
+
+fn pick<T>(xs: []T, at: usize) T in xs {
+    return xs[at]
+}
+
+fn (a: mut Outer)->exchange_given(b: mut Outer) {
+    mem::swap(mut a, mut b)
+}
+
+fn celled(n: u8) Celled {
+    var cell: c::cell = c::cell.zero()
+    cell.at = [i32(n), i32(n) + 1, i32(n) + 2]
+    cell.weight = f64(n) + 0.5
+    return Celled{ cell: cell, n: n }
+}
+
+fn (x: Celled).is_celled(n: u8) bool {
+    return (
+        x.n == n
+        && x.cell.at[0] == i32(n)
+        && x.cell.at[2] == i32(n) + 2
+        && x.cell.weight == f64(n) + 0.5
+    )
+}
+
+fn noted(kind: u8) Noted {
+    var note: c::note = c::note.zero()
+    note.kind = kind
+    return Noted{ note: note, n: u32(kind) }
+}
+
+// Writes over the stack that an earlier call left.
+fn scribble(n: u64) u64 {
+    var words: [64]u64 = [64]u64.filled(n)
+    for i in 0..<words.len() {
+        words[i] ^= u64(i)
+    }
+    return words[usize(n % 64)]
+}
+
+test "swap and replace" {
+    var a: Outer = outer(1)
+    var b: Outer = outer(2)
+    mem::swap(mut a, mut b)
+    testing::expect(a.is_outer(2) && b.is_outer(1))
+    a->exchange_given(mut b)
+    testing::expect(a.is_outer(1) && b.is_outer(2))
+    exchange(mut a, mut b)
+    testing::expect(a.is_outer(2) && b.is_outer(1))
+    let old: Outer = mem::replace(mut a, b)
+    testing::expect(old.is_outer(2) && a.is_outer(1) && b.is_outer(1))
+}
+
+test "a large one" {
+    var a: Large = large(1)
+    var b: Large = large(50)
+    exchange(mut a, mut b)
+    testing::expect(a.is_large(50) && b.is_large(1))
+    let old: Large = mem::replace(mut a, large(90))
+    testing::expect(scribble(7) == 0)
+    testing::expect(old.is_large(50) && a.is_large(90))
+    mem::swap(mut a.b, mut b.c)
+    testing::expect(a.b.is_deep(21) && b.c.is_deep(100) && a.a.is_deep(90) && a.c.is_deep(110))
+}
+
+test "a list" {
+    var xs = List<Large>.new()
+    for i in 0..<5 {
+        xs->push(large(u64(i)))
+    }
+    xs->swap(0, 4)
+    xs->swap(2, 2)
+    testing::expect(xs[0].is_large(4) && xs[2].is_large(2) && xs[4].is_large(0))
+    rotate(mut xs)
+    testing::expect(xs[4].is_large(4) && xs[3].is_large(0) && xs[0].is_large(1))
+    xs->sort_by(fn(a: Large, b: Large) bool {
+        return a.a.n < b.a.n
+    })
+    for i, x in xs {
+        testing::expect(x.is_large(u64(i)))
+    }
+}
+
+test "a generic view and a field" {
+    let xs: [2]Large = [large(3), large(4)]
+    let kept: Large = pick(xs, 1)
+    testing::expect(scribble(9) == 0 && kept.is_large(4))
+    var h = Holder<Large>{ value: large(5), .. }
+    h.spare = large(6)
+    let old: Large = h->put(large(7))
+    testing::expect(old.is_large(5) && h.value.is_large(7))
+    var none: ?Large = null
+    mem::swap(mut none, mut h.spare)
+    testing::expect(h.spare == null && none != null && none.is_large(6))
+}
+
+test "one that holds a struct of C" {
+    var a: Celled = celled(1)
+    var b: Celled = celled(4)
+    exchange(mut a, mut b)
+    testing::expect(a.is_celled(4) && b.is_celled(1))
+    var xs = List<Celled>.from([a, b])
+    xs->swap(0, 1)
+    testing::expect(xs[0].is_celled(1) && xs[1].is_celled(4))
+    let old: Celled = mem::replace(mut xs[0], celled(9))
+    testing::expect(old.is_celled(1) && xs[0].is_celled(9))
+}
+
+test "one that holds a pointer of C" {
+    var a: Noted = noted(1)
+    var b: Noted = noted(2)
+    mem::swap(mut a, mut b)
+    testing::expect(a.note.kind == 2 && a.n == 2 && b.note.kind == 1 && b.n == 1)
+    let old: Noted = mem::replace(mut a, b)
+    testing::expect(old.n == 2 && a.n == 1)
+}
+
+test "a handle's field changes places where it lies" {
+    var a = Handle{ noted: noted(1) }
+    var b = Handle{ noted: noted(2) }
+    mem::swap(mut a.noted, mut b.noted)
+    testing::expect(a.noted.n == 2 && b.noted.note.kind == 1)
+    let old: Noted = mem::replace(mut a.noted, noted(3))
+    testing::expect(old.n == 2 && a.noted.note.kind == 3 && a.noted.note.text == null)
+    a.noted.n += 1
+    testing::expect(a.noted.n == 4)
+}
