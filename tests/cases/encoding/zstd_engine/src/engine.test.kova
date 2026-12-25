@@ -1,3 +1,4 @@
+import std
 import std::math
 import std::testing
 import std::zstd
@@ -60,6 +61,59 @@ test "a damaged frame stays so, and gives nothing after" {
     testing::expect("${after.halt}" == "codec::Halt.Corrupt" && after.read == 0)
 }
 
+test "a step without room writes nothing and loses nothing" {
+    // Bytes as they are, one repeated, and "aaaaa" as a literal and a match, in two frames. Then one
+    // with coded literals, its size and a checksum, and one whose last block is empty.
+    var input = List<u8>.new()
+    for _ in 0..<2 {
+        input->append(HEAD)
+        input->append([0x30, 0, 0, 'b', 'c', 'd', 'e', 'f', 'g'])
+        input->append([0x2A, 0, 0, 'z'])
+        input->append([0x45, 0, 0, 0x08, 'a', 1, 0x54, 1, 2, 1, 4])
+    }
+    var text = ""
+    for i in 0..<40 {
+        text->append("${i * i * 7919 % 1000} of ${i * 31 % 17}; ")
+    }
+    let coded: List<u8> = zstd::compress(text, std::CompressionLevel.Balanced)
+    // Its head has 7 bytes, and its first block is a compressed one, whose literals have a new code.
+    testing::expect(coded[4] == 0x64 && (coded[7] & 6) == 4 && (coded[10] & 3) == 2)
+    input->append(own coded)
+    input->append(HEAD)
+    input->append([0x08, 0, 0, 'h', 0x01, 0, 0])
+    let plain = "bcdefgzzzzzaaaaabcdefgzzzzzaaaaa${text}h"
+    // All of the input at once, or a byte at a time.
+    for most in [_]usize([input.len(), 1]) {
+        var frames = zstd::Frames.new(u64.MAX)
+        var out = List<u8>.filled(plain.len(), 0)
+        var read: usize = 0
+        var wrote: usize = 0
+        // The room there is for output ends one byte later each time.
+        for room in 0..=plain.len() {
+            // Until more input changes nothing, and twice after that.
+            var idle: usize = 0
+            for idle < 3 {
+                let end: usize = math::min(input.len(), read + most)
+                let step = frames->step(input[read..<end], mut out[..<room], wrote)
+                read += step.read
+                wrote += step.wrote
+                testing::expect("${step.halt}" != "codec::Halt.Corrupt" && wrote <= room)
+                if step.read + step.wrote == 0 {
+                    idle += 1
+                } else {
+                    idle = 0
+                }
+                if wrote == room && step.wrote > 0 {
+                    let full = frames->step([], mut out[..<room], wrote)
+                    testing::expect(full.read == 0 && full.wrote == 0)
+                }
+            }
+        }
+        testing::expect(read == input.len() && wrote == plain.len() && out == plain.bytes())
+        testing::expect(frames.may_end())
+    }
+}
+
 test "the room a stream needs is its window, one block and some to spare" {
     // 200 blocks of 1 KiB, each a byte repeated: past the first few the buffer grows no more.
     var input = List<u8>.new()
@@ -105,4 +159,96 @@ test "xxHash64, of any length and in any two parts" {
         bytes->push(u8.wrap(n * 37 + 11))
     }
     testing::expect(all == 0xA023900550767526)
+}
+
+// Checks the table of a code of `1 << log` states, whose odds are `parts`, 0xFFFF for a rare symbol,
+// against one made by the format's own words, a state at a time.
+fn check_table(parts: []u16, log: usize) {
+    var odds = zstd::Odds{ parts: [256]u16.filled(0), symbols: parts.len(), log: log }
+    odds.parts[..<parts.len()] = parts
+    var meanings = List<u64>.new()
+    let size: usize = usize(1) << log
+    var symbols = [512]usize.filled(0)
+    // The next number of each symbol's states, from its parts on.
+    var numbers = List<usize>.new()
+    var high: usize = size
+    for symbol, count in parts {
+        meanings->push(u64(symbol + 1) << 16)
+        if count == 0xFFFF {
+            high -= 1
+            symbols[high] = symbol
+            numbers->push(1)
+        } else {
+            numbers->push(usize(count))
+        }
+    }
+    let step: usize = size / 2 + size / 8 + 3
+    var place: usize = 0
+    for symbol, count in parts {
+        if count != 0xFFFF {
+            for _ in 0..<count {
+                symbols[place] = symbol
+                place = (place + step) % size
+                for place >= high {
+                    place = (place + step) % size
+                }
+            }
+        }
+    }
+    // What was in a table before is in none of its new states, and those after them stay.
+    let before: u64 = 0xAAAA_AAAA_AAAA_AAAA
+    var table = [512]u64.filled(before)
+    odds->build(mut table, meanings)
+    for state in 0..<size {
+        let symbol: usize = symbols[state]
+        let number: usize = numbers[symbol]
+        numbers[symbol] += 1
+        var bits: usize = 0
+        for (number << bits) < size {
+            bits += 1
+        }
+        let next: usize = (number << bits) - size
+        testing::expect(table[state] == ((u64(next) << 55) | (u64(symbol + 1) << 16) | u64(bits)))
+    }
+    for entry in table[size..] {
+        testing::expect(entry == before)
+    }
+}
+
+test "the table of a code has every state as the format says" {
+    let rare: u16 = 0xFFFF
+    for log in 5..=9 {
+        let size = u16.wrap(1 << log)
+        // One symbol alone, all of them rare, and runs of parts around the 16 that are written at once.
+        check_table([size], log)
+        check_table([0, 0, size - 1, rare], log)
+        check_table([15, size - 15], log)
+        check_table([16, size - 16], log)
+        check_table([17, 1, size - 18], log)
+        // Symbols that never come, among rare ones and before the last part.
+        check_table([rare, size - 2, 0, 1], log)
+        check_table([rare, size - 3, 0, 0, rare, 0, 0, 0, rare], log)
+        var all = List<u16>.new()
+        for i in 0..<usize(size) {
+            if i < 250 {
+                all->push(rare)
+            } else if i == 250 {
+                all->push(size - 250)
+            }
+        }
+        check_table(all, log)
+        var mixed = List<u16>.new()
+        var left: usize = usize(size)
+        for i in 0..<250 {
+            if left > 40 && i % 3 == 0 {
+                mixed->push(u16(i % 35))
+                left -= i % 35
+            } else if left > 40 {
+                mixed->push(rare)
+                left -= 1
+            }
+        }
+        mixed->push(u16(left))
+        check_table(mixed, log)
+    }
 }
