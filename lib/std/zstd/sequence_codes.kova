@@ -161,7 +161,7 @@ fn code_cost(counts: []u32, entries: []u64, log: usize) usize {
     var lacks: u32 = 0
     for symbol, entry in entries {
         let count: u32 = counts[symbol]
-        cost +%= usize(count) *% cost_of(entry, log)
+        cost +%= usize(count) *% cost_of(entry)
         if entry == 0 {
             lacks |= count
         }
@@ -253,18 +253,11 @@ fn (c: mut Coders)->give(kind: Coded, at: usize, given: usize) Choice {
     let states: mut []u16 = mut c.states[(place * STATES)..<(place * STATES + STATES)]
     let from: []u64 = kind.given_entries
     // It has all symbols that come: a distance here never needs one of the last three.
-    for symbol, entry in from {
-        entries[symbol] = entry +% (u64(place * STATES) << 32)
-    }
+    entries[..<from.len()] = from
     let from_states: []u16 = kind.given_states
     states[..<from_states.len()] = from_states
     c.logs[place] = kind.given_log
     return Choice{ mode: MODE_GIVEN, at: at, cost: given }
-}
-
-// What a symbol with `part` of `1 << log` states costs, 256 for each bit; nothing of use for none.
-fn part_cost(part: u16, log: usize) usize {
-    return log *% 256 -% usize(log_of(u32(part)) / 16)
 }
 
 // Writes the bits of sequences to `out` from `at` on, and gives where they end. `codes` are the
@@ -272,18 +265,18 @@ fn part_cost(part: u16, log: usize) usize {
 // together in the highest bits, with how many there are in the lowest 8: at most 53, as a block's counts
 // of literals and lengths take 16 each, and a distance within 2 MiB 21.
 //
-// New bits go in from the top, as in `write_stream`. A state turned right by the count of bits it
-// gives has them at the top, and below them what says the next state, which needs no more than 10
-// bits: they are of no account in a word that holds at most 54.
+// New bits go in from the top, as in `write_stream`. A state's number turned right by the count of bits
+// it gives has them at the top, and at the bottom what is left of it, 9 bits at most. They are of no
+// account: the word holds at most 33 bits then, and what is added later moves both down alike.
 fn (c: Coders).write(codes: []u32, extras: []u64, out: mut []u8, at: usize) usize {
     let entries: []u64 = c.entries[..<256]
     let states: []u16 = c.states[..<(3 * STATES)]
     var i: usize = codes.len() - 1
     // The last sequence is written first.
     let last: u32 = codes[i]
-    var literal: u64 = first_state(states, entries[usize(u8.wrap(last))])
-    var length: u64 = first_state(states, entries[usize(u8.wrap(last >> 8))])
-    var offset: u64 = first_state(states, entries[usize(u8.wrap(last >> 16))])
+    var literal: u64 = last_state(states, entries[usize(u8.wrap(last))])
+    var length: u64 = last_state(states, entries[usize(u8.wrap(last >> 8))])
+    var offset: u64 = last_state(states, entries[usize(u8.wrap(last >> 16))])
     var word: u64 = extras[i]
     var held: u64 = word & 63
     var to: usize = at
@@ -298,22 +291,20 @@ fn (c: Coders).write(codes: []u32, extras: []u64, out: mut []u8, at: usize) usiz
         i -= 1
         let code: u32 = codes[i]
         let extra: u64 = extras[i]
-        let of: u64 = entries[usize(u8.wrap(code >> 16))]
-        let n: u64 = bits_of_state(of, offset)
-        let low_of: u64 = math::rotate_right(offset, n)
-        word = (word >> (n & 63)) | low_of
-        offset = u64(states[usize(u32.wrap(low_of +% (of >> 32)))])
-        let ml: u64 = entries[usize(u8.wrap(code >> 8))]
-        let m: u64 = bits_of_state(ml, length)
-        let low_ml: u64 = math::rotate_right(length, m)
-        word = (word >> (m & 63)) | low_ml
-        length = u64(states[usize(u32.wrap(low_ml +% (ml >> 32)))])
-        let ll: u64 = entries[usize(u8.wrap(code))]
-        let l: u64 = bits_of_state(ll, literal)
-        let low_ll: u64 = math::rotate_right(literal, l)
-        word = (word >> (l & 63)) | low_ll
-        literal = u64(states[usize(u32.wrap(low_ll +% (ll >> 32)))])
-        held +%= n +% m +% l
+        // How many bits a state gives are the lowest 6 of the one before it. The three are put together
+        // by themselves first, so that `word` waits for one shift and not for three in turn.
+        let before_offset: u64 = state_before(states, entries[usize(u8.wrap(code >> 16))], offset)
+        var three: u64 = math::rotate_right(offset >> 6, before_offset)
+        offset = before_offset
+        let before_length: u64 = state_before(states, entries[usize(u8.wrap(code >> 8))], length)
+        three = (three >> (before_length & 63)) | math::rotate_right(length >> 6, before_length)
+        length = before_length
+        let before_literal: u64 = state_before(states, entries[usize(u8.wrap(code))], literal)
+        three = (three >> (before_literal & 63)) | math::rotate_right(literal >> 6, before_literal)
+        literal = before_literal
+        let taken: u64 = (offset +% length +% literal) & 63
+        word = (word >> taken) | three
+        held +%= taken
         // The three take 26 bits at most, and up to 7 were held before them: with 24 more, 57, and the
         // lowest 6 bits of the word are still of no account.
         var bits: u64 = extra
@@ -331,9 +322,9 @@ fn (c: Coders).write(codes: []u32, extras: []u64, out: mut []u8, at: usize) usiz
         rest->add(word >> ((64 -% held) & 63), held)
     }
     let logs: [3]usize = c.logs
-    rest->add(length - (u64(1) << u64(logs[MATCH_PLACE])), u64(logs[MATCH_PLACE]))
-    rest->add(offset - (u64(1) << u64(logs[OFFSET_PLACE])), u64(logs[OFFSET_PLACE]))
-    rest->add(literal - (u64(1) << u64(logs[LITERAL_PLACE])), u64(logs[LITERAL_PLACE]))
+    rest->add(length >> 6, u64(logs[MATCH_PLACE]))
+    rest->add(offset >> 6, u64(logs[OFFSET_PLACE]))
+    rest->add(literal >> 6, u64(logs[LITERAL_PLACE]))
     rest->flush(mut out)
     return rest->close(mut out)
 }

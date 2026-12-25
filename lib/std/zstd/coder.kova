@@ -5,42 +5,52 @@ import std::math
 
 // The most symbols a code here has, and the most states.
 const CODED: usize = 64
-const STATES: usize = 512
-// Room for all states' symbols, and for writing eight at once.
-const ROW: usize = STATES + 8
+const MOST_STATES: usize = 512
+// How long the list is that a code of so many states may need: less than two for each.
+const STATES: usize = 2 * MOST_STATES
 
-// A state is a number from the count of states up to twice that. An entry says what a symbol does to
-// it. Its low half, added to the state, has in its bits from 16 on how many of the state's low bits
-// are written; the rest of the state and the entry's high half are the place of the next state. 0 is
-// a symbol the code doesn't have.
-fn bits_of_state(entry: u64, state: u64) u64 {
-    return u64(u32.wrap(state +% entry) >> 16)
+// A reader in state `s` finds there a symbol, how many bits to read, and what to add to them for its next
+// state. A coder goes back: it is in the state the reader has to reach, `t`, and has a symbol to put before
+// that. The reader's states with that symbol lead to ranges of states that don't meet and together are all
+// of them, so just one of them leads to `t`. The coder goes there, and writes how far into the range `t` is.
+//
+// With `n` states for the symbol, all ranges are of one size if `n` is a power of two. Otherwise the first
+// ones, seen from state 0, are of the smaller size and the rest twice as long. So `t` without the low bits
+// that the smaller size has is a place in a list for the symbol, of as many as the next power of two, where
+// a long range has two places beside one another. All a step takes is a shift and that list.
+//
+// A state is kept as the list has it:
+//   0–5    how many bits were written on the way there
+//   6–     the reader's number of it
+//
+// What an entry says of its symbol, 0 if the code lacks it:
+//   0–5    by how much to shift a state for its place in the list
+//   16–31  how much the symbol costs, 256 for each bit
+//   32–47  where its lowest state is in `states`
+//   48–63  where its list begins there
+
+// The state a reader comes to `state` from by the symbol of `entry`.
+fn state_before(states: []u16, entry: u64, state: u64) u64 {
+    // What a turn brings to the top is cut off again; a shift would first cut `entry`.
+    let place: u64 = math::rotate_right(state, entry) +% (entry >> 48)
+    return u64(states[usize(u32.wrap(place))])
 }
 
-// The state after `state`, less the `n` bits that were written.
-fn state_after(states: []u16, entry: u64, state: u64, n: u64) u64 {
-    return u64(states[usize(u32.wrap((state >> (n & 63)) +% (entry >> 32)))])
+// The state for the last symbol, which nothing follows. A reader could end in any that has it. After the
+// lowest one the fewest bits are written, and it is never one that takes no bits where the code has two
+// symbols: a reader of weights knows by the bits it lacks there that they end.
+fn last_state(states: []u16, entry: u64) u64 {
+    return u64(states[usize((entry >> 32) & 0xFFFF)])
 }
 
-// The state to begin with, for the symbol a reader ends with: the first one of that symbol's. It costs
-// nothing itself, and being low, few bits after it. A reader of weights knows that they end by a
-// state that takes more bits than are left, so this one has to take one at least: it does, as no
-// symbol has all states.
-fn first_state(states: []u16, entry: u64) u64 {
-    let low: u32 = u32.wrap(entry)
-    let n: u32 = (low +% (1 << 15)) >> 16
-    return state_after(states, entry, u64((n << 16) -% low), u64(n))
+// What the symbol costs, 256 for each bit.
+fn cost_of(entry: u64) usize {
+    return usize((entry >> 16) & 0xFFFF)
 }
 
-// What a symbol costs on average, 256 for each bit. `log` is of the count of states.
-fn cost_of(entry: u64, log: usize) usize {
-    if log == 0 {
-        return 0
-    }
-    let low: u32 = u32.wrap(entry)
-    let more: u32 = (low >> 16) +% 1
-    let short: u32 = (more << 16) -% (low +% (u32(1) << u32(log)))
-    return usize(more *% 256 -% ((short << 8) >> (u32(log) & 31)))
+// What a symbol with `part` of `1 << log` states costs, 256 for each bit; nothing of use for none.
+fn part_cost(part: u16, log: usize) usize {
+    return log *% 256 -% usize(log_of(u32(part)) / 16)
 }
 
 // `log2(x)`, 4096 for each bit. The exponent of a float and what is after its first one are near it, and
@@ -160,346 +170,377 @@ fn write_parts(parts: []u16, log: usize, out: mut []u8, at: usize) usize {
     return to.at
 }
 
-// Makes the entries and the states of a code with these shares. `base` is where `states` begins in what the
-// entries will be used with.
+// Makes the coder of a code whose symbols have `parts` of its `1 << log` states: all of them together, and
+// none is `RARE`. `states` begins at `base` in what the entries will be used with.
 fn build_coder(parts: []u16, log: usize, base: usize, entries: mut []u64, states: mut []u16) {
-    let size: usize = usize(1) << log
-    // The symbols in their order, each as often as it has states, eight written at once.
-    var row = [ROW]u8.filled(0)
-    // Where the states of each symbol begin.
-    var starts = [CODED]u16.filled(0)
-    var total: usize = 0
+    // A reader lays out the symbols in order, each as often as it has states, some way apart. Where each
+    // begins is marked first, so that no loop ends by its count, which a processor can't foresee.
+    var begins = [513]u8.filled(0)
+    var at: usize = 0
     for symbol, part in parts {
-        let count = usize(part)
-        let eight: u64 = u64(symbol) *% 0x0101_0101_0101_0101
-        row[total..<(total +% 8)] = u64.to_little_endian(eight)
-        var more: usize = 8
-        for more < count {
-            row[(total +% more)..<(total +% more +% 8)] = u64.to_little_endian(eight)
-            more +%= 8
-        }
-        starts[symbol] = u16.wrap(total)
-        // Those of its states from `count << most` on take `most` bits, the others one less.
-        let bits: usize = math::max(bit_length(u32.wrap(count -% 1)), 1)
-        let most: usize = (log +% 1 -% bits) & 31
-        let low: u32 = (u32.wrap(most) << 16) -% u32.wrap(count << most)
-        let entry: u64 = (u64(u32.wrap(base +% total -% count)) << 32) | u64(low)
-        // 0 without states.
-        entries[symbol] = entry *% u64(u8(count != 0))
-        total +%= count
+        begins[at] = u8.wrap(symbol)
+        at += usize(part)
     }
-    // Which symbol each state is for, as `Odds.build` spreads them.
-    var symbols = [STATES]u8.filled(0)
-    let step: usize = size / 2 + size / 8 + 3
+    var symbols = [MOST_STATES]u8.filled(0)
+    let mask: usize = (usize(1) << log) - 1
+    let step: usize = (mask + 1) / 2 + (mask + 1) / 8 + 3
     var place: usize = 0
-    for symbol in row[..<size] {
-        symbols[place & (STATES - 1)] = symbol
-        place = (place +% step) & (size -% 1)
+    var last: u8 = 0
+    for symbol in begins[..=mask] {
+        last = math::max(last, symbol)
+        symbols[place] = last
+        place = (place +% step) & mask
     }
-    for i, symbol in symbols[..<size] {
-        let start: u16 = starts[usize(symbol & 63)]
-        states[usize(start)] = u16.wrap(size +% i)
-        starts[usize(symbol & 63)] = start +% 1
+    invert(symbols[..=mask], parts, log, base, mut entries, mut states)
+}
+
+// Makes the coder for a reader that has these symbols in its states, each one `parts` times.
+fn invert(
+    symbols: []u8,
+    parts: []u16,
+    log: usize,
+    base: usize,
+    entries: mut []u64,
+    states: mut []u16,
+) {
+    // Of the list of each symbol:
+    //   0–15   the bits of a short range
+    //   16–31  the last place in it
+    //   32–47  where it begins
+    //   48–63  the place for the next state. The long ranges come first, and theirs are less than 0: that
+    //          far from the end.
+    var lists = [CODED]u64.filled(0)
+    var at: usize = 0
+    for symbol, part in parts {
+        if part == 0 {
+            entries[symbol] = 0
+            continue
+        }
+        let width: usize = bit_length(u32(part) -% 1)
+        let size: usize = usize(1) << (width & 15)
+        let bits: usize = log -% width
+        // Of `size` places, those over are the second ones of long ranges.
+        let long: usize = 2 *% (size -% usize(part))
+        lists[symbol] = u64(bits | ((size -% 1) << 16) | (at << 32)) | ((0 -% u64(long)) << 48)
+        let first: usize = base +% at +% ((size -% long) & (size -% 1))
+        let places: usize = first | ((base +% at) << 16)
+        entries[symbol] = u64((bits +% 6) | (part_cost(part, log) << 16) | (places << 32))
+        at +%= size
+    }
+    var kept: u64 = 0
+    for symbol in symbols {
+        let list: u64 = lists[usize(symbol & 63)]
+        // 1 for a long range, which takes a bit more and two places.
+        let long: u64 = list >> 63
+        lists[usize(symbol & 63)] = list +% (1 << 48) +% (long << 48)
+        let place: u64 = ((list >> 48) & (list >> 16)) +% u64(u16.wrap(list >> 32))
+        let state: u16 = u16.wrap(kept +% list +% long)
+        states[usize(place)] = state
+        states[usize(place +% long)] = state
+        kept +%= 1 << 6
     }
 }
 
-// The code of data that has one symbol: one state, and no bits.
+// Makes the code of one symbol, which takes no bits.
 fn build_single(symbol: usize, base: usize, entries: mut []u64, states: mut []u16) {
     for entry in mut entries {
         entry.* = 0
     }
-    entries[symbol] = (u64(base) << 32) -% 1
-    states[0] = 1
+    entries[symbol] = 6 | (u64(base) << 32) | (u64(base) << 48)
+    states[0] = 0
 }
 
-// The codes the format gives (RFC 8878 3.1.1.3.2.2), as `build_coder` makes one.
-const GIVEN_LITERAL_STATES: [64]u16 = [
-    64,
-    65,
-    86,
-    107,
-    66,
-    87,
-    108,
-    88,
-    109,
-    67,
-    110,
-    68,
-    89,
-    90,
-    111,
-    69,
-    112,
-    70,
-    91,
-    92,
-    113,
-    71,
-    114,
-    72,
-    93,
-    94,
-    115,
-    73,
-    116,
-    95,
-    74,
-    117,
-    75,
-    96,
-    97,
-    118,
-    76,
-    119,
-    77,
-    98,
-    99,
-    120,
-    78,
-    121,
-    79,
-    100,
-    101,
-    122,
-    80,
-    123,
-    81,
-    102,
-    103,
-    82,
-    104,
-    83,
-    105,
-    84,
-    106,
-    85,
-    127,
-    126,
-    125,
-    124,
+// The codes the format gives, as `build_coder` would make them: `Coded` says which is which.
+const GIVEN_LITERAL_STATES: [66]u16 = [
+    0x0004,
+    0x0044,
+    0x0584,
+    0x0AC4,
+    0x05C4,
+    0x0B04,
+    0x0085,
+    0x0085,
+    0x0605,
+    0x0B45,
+    0x00C5,
+    0x0B85,
+    0x0105,
+    0x0645,
+    0x0685,
+    0x0BC5,
+    0x0145,
+    0x0C05,
+    0x0185,
+    0x06C5,
+    0x0705,
+    0x0C45,
+    0x01C5,
+    0x0C85,
+    0x0205,
+    0x0745,
+    0x0785,
+    0x0CC5,
+    0x0245,
+    0x0D05,
+    0x07C6,
+    0x0286,
+    0x0D46,
+    0x02C5,
+    0x0805,
+    0x0845,
+    0x0D85,
+    0x0305,
+    0x0DC5,
+    0x0345,
+    0x0885,
+    0x08C5,
+    0x0E05,
+    0x0385,
+    0x0E45,
+    0x03C5,
+    0x0905,
+    0x0945,
+    0x0E85,
+    0x0405,
+    0x0EC5,
+    0x0984,
+    0x09C4,
+    0x0445,
+    0x0445,
+    0x0485,
+    0x0A05,
+    0x04C6,
+    0x0A46,
+    0x0506,
+    0x0A86,
+    0x0546,
+    0x0FC6,
+    0x0F86,
+    0x0F46,
+    0x0F06,
 ]
 const GIVEN_LITERAL_ENTRIES: [36]u64 = [
-    0xFFFF_FFFC_0004_FF80,
-    0x0000_0001_0004_FFA0,
-    0x0000_0005_0005_FF80,
-    0x0000_0007_0005_FF80,
-    0x0000_0009_0005_FF80,
-    0x0000_000B_0005_FF80,
-    0x0000_000D_0005_FF80,
-    0x0000_000F_0005_FF80,
-    0x0000_0011_0005_FF80,
-    0x0000_0013_0005_FF80,
-    0x0000_0015_0005_FF80,
-    0x0000_0017_0005_FF80,
-    0x0000_0019_0005_FF80,
-    0x0000_001C_0005_FFC0,
-    0x0000_001D_0005_FFC0,
-    0x0000_001E_0005_FFC0,
-    0x0000_001E_0005_FF80,
-    0x0000_0020_0005_FF80,
-    0x0000_0022_0005_FF80,
-    0x0000_0024_0005_FF80,
-    0x0000_0026_0005_FF80,
-    0x0000_0028_0005_FF80,
-    0x0000_002A_0005_FF80,
-    0x0000_002C_0005_FF80,
-    0x0000_002E_0005_FF80,
-    0x0000_002F_0004_FFA0,
-    0x0000_0033_0005_FF80,
-    0x0000_0036_0005_FFC0,
-    0x0000_0037_0005_FFC0,
-    0x0000_0038_0005_FFC0,
-    0x0000_0039_0005_FFC0,
-    0x0000_003A_0005_FFC0,
-    0x0000_003B_0005_FFC0,
-    0x0000_003C_0005_FFC0,
-    0x0000_003D_0005_FFC0,
-    0x0000_003E_0005_FFC0,
+    0x0000_0000_0400_000A,
+    0x0004_0006_046A_000A,
+    0x0008_0008_0500_000B,
+    0x000A_000A_0500_000B,
+    0x000C_000C_0500_000B,
+    0x000E_000E_0500_000B,
+    0x0010_0010_0500_000B,
+    0x0012_0012_0500_000B,
+    0x0014_0014_0500_000B,
+    0x0016_0016_0500_000B,
+    0x0018_0018_0500_000B,
+    0x001A_001A_0500_000B,
+    0x001C_001C_0500_000B,
+    0x001E_001E_0600_000C,
+    0x001F_001F_0600_000C,
+    0x0020_0020_0600_000C,
+    0x0021_0021_0500_000B,
+    0x0023_0023_0500_000B,
+    0x0025_0025_0500_000B,
+    0x0027_0027_0500_000B,
+    0x0029_0029_0500_000B,
+    0x002B_002B_0500_000B,
+    0x002D_002D_0500_000B,
+    0x002F_002F_0500_000B,
+    0x0031_0031_0500_000B,
+    0x0033_0035_046A_000A,
+    0x0037_0037_0500_000B,
+    0x0039_0039_0600_000C,
+    0x003A_003A_0600_000C,
+    0x003B_003B_0600_000C,
+    0x003C_003C_0600_000C,
+    0x003D_003D_0600_000C,
+    0x003E_003E_0600_000C,
+    0x003F_003F_0600_000C,
+    0x0040_0040_0600_000C,
+    0x0041_0041_0600_000C,
 ]
-const GIVEN_MATCH_STATES: [64]u16 = [
-    64,
-    65,
-    86,
-    107,
-    108,
-    66,
-    87,
-    109,
-    67,
-    88,
-    89,
-    110,
-    68,
-    111,
-    69,
-    90,
-    91,
-    112,
-    70,
-    113,
-    92,
-    71,
-    114,
-    93,
-    72,
-    115,
-    94,
-    73,
-    116,
-    95,
-    74,
-    117,
-    96,
-    75,
-    118,
-    97,
-    76,
-    119,
-    98,
-    77,
-    120,
-    99,
-    78,
-    100,
-    79,
-    101,
-    80,
-    102,
-    81,
-    103,
-    82,
-    104,
-    83,
-    105,
-    84,
-    106,
-    85,
-    127,
-    126,
-    125,
-    124,
-    123,
-    122,
-    121,
+const GIVEN_MATCH_STATES: [65]u16 = [
+    0x0006,
+    0x0044,
+    0x0584,
+    0x0AC4,
+    0x0B04,
+    0x05C4,
+    0x0B44,
+    0x0085,
+    0x0085,
+    0x00C5,
+    0x0605,
+    0x0645,
+    0x0B85,
+    0x0105,
+    0x0BC5,
+    0x0145,
+    0x0685,
+    0x06C5,
+    0x0C05,
+    0x0185,
+    0x0C45,
+    0x0706,
+    0x01C6,
+    0x0C86,
+    0x0746,
+    0x0206,
+    0x0CC6,
+    0x0786,
+    0x0246,
+    0x0D06,
+    0x07C6,
+    0x0286,
+    0x0D46,
+    0x0806,
+    0x02C6,
+    0x0D86,
+    0x0846,
+    0x0306,
+    0x0DC6,
+    0x0886,
+    0x0346,
+    0x0E06,
+    0x08C6,
+    0x0386,
+    0x0906,
+    0x03C6,
+    0x0946,
+    0x0406,
+    0x0986,
+    0x0446,
+    0x09C6,
+    0x0486,
+    0x0A06,
+    0x04C6,
+    0x0A46,
+    0x0506,
+    0x0A86,
+    0x0546,
+    0x0FC6,
+    0x0F86,
+    0x0F46,
+    0x0F06,
+    0x0EC6,
+    0x0E86,
+    0x0E46,
 ]
 const GIVEN_MATCH_ENTRIES: [53]u64 = [
-    0xFFFF_FFFF_0005_FFC0,
-    0xFFFF_FFFD_0004_FF80,
-    0x0000_0002_0004_FFA0,
-    0x0000_0006_0005_FF80,
-    0x0000_0008_0005_FF80,
-    0x0000_000A_0005_FF80,
-    0x0000_000C_0005_FF80,
-    0x0000_000E_0005_FF80,
-    0x0000_0010_0005_FF80,
-    0x0000_0013_0005_FFC0,
-    0x0000_0014_0005_FFC0,
-    0x0000_0015_0005_FFC0,
-    0x0000_0016_0005_FFC0,
-    0x0000_0017_0005_FFC0,
-    0x0000_0018_0005_FFC0,
-    0x0000_0019_0005_FFC0,
-    0x0000_001A_0005_FFC0,
-    0x0000_001B_0005_FFC0,
-    0x0000_001C_0005_FFC0,
-    0x0000_001D_0005_FFC0,
-    0x0000_001E_0005_FFC0,
-    0x0000_001F_0005_FFC0,
-    0x0000_0020_0005_FFC0,
-    0x0000_0021_0005_FFC0,
-    0x0000_0022_0005_FFC0,
-    0x0000_0023_0005_FFC0,
-    0x0000_0024_0005_FFC0,
-    0x0000_0025_0005_FFC0,
-    0x0000_0026_0005_FFC0,
-    0x0000_0027_0005_FFC0,
-    0x0000_0028_0005_FFC0,
-    0x0000_0029_0005_FFC0,
-    0x0000_002A_0005_FFC0,
-    0x0000_002B_0005_FFC0,
-    0x0000_002C_0005_FFC0,
-    0x0000_002D_0005_FFC0,
-    0x0000_002E_0005_FFC0,
-    0x0000_002F_0005_FFC0,
-    0x0000_0030_0005_FFC0,
-    0x0000_0031_0005_FFC0,
-    0x0000_0032_0005_FFC0,
-    0x0000_0033_0005_FFC0,
-    0x0000_0034_0005_FFC0,
-    0x0000_0035_0005_FFC0,
-    0x0000_0036_0005_FFC0,
-    0x0000_0037_0005_FFC0,
-    0x0000_0038_0005_FFC0,
-    0x0000_0039_0005_FFC0,
-    0x0000_003A_0005_FFC0,
-    0x0000_003B_0005_FFC0,
-    0x0000_003C_0005_FFC0,
-    0x0000_003D_0005_FFC0,
-    0x0000_003E_0005_FFC0,
+    0x0400_0400_0600_000C,
+    0x0401_0401_0400_000A,
+    0x0405_0407_046A_000A,
+    0x0409_0409_0500_000B,
+    0x040B_040B_0500_000B,
+    0x040D_040D_0500_000B,
+    0x040F_040F_0500_000B,
+    0x0411_0411_0500_000B,
+    0x0413_0413_0500_000B,
+    0x0415_0415_0600_000C,
+    0x0416_0416_0600_000C,
+    0x0417_0417_0600_000C,
+    0x0418_0418_0600_000C,
+    0x0419_0419_0600_000C,
+    0x041A_041A_0600_000C,
+    0x041B_041B_0600_000C,
+    0x041C_041C_0600_000C,
+    0x041D_041D_0600_000C,
+    0x041E_041E_0600_000C,
+    0x041F_041F_0600_000C,
+    0x0420_0420_0600_000C,
+    0x0421_0421_0600_000C,
+    0x0422_0422_0600_000C,
+    0x0423_0423_0600_000C,
+    0x0424_0424_0600_000C,
+    0x0425_0425_0600_000C,
+    0x0426_0426_0600_000C,
+    0x0427_0427_0600_000C,
+    0x0428_0428_0600_000C,
+    0x0429_0429_0600_000C,
+    0x042A_042A_0600_000C,
+    0x042B_042B_0600_000C,
+    0x042C_042C_0600_000C,
+    0x042D_042D_0600_000C,
+    0x042E_042E_0600_000C,
+    0x042F_042F_0600_000C,
+    0x0430_0430_0600_000C,
+    0x0431_0431_0600_000C,
+    0x0432_0432_0600_000C,
+    0x0433_0433_0600_000C,
+    0x0434_0434_0600_000C,
+    0x0435_0435_0600_000C,
+    0x0436_0436_0600_000C,
+    0x0437_0437_0600_000C,
+    0x0438_0438_0600_000C,
+    0x0439_0439_0600_000C,
+    0x043A_043A_0600_000C,
+    0x043B_043B_0600_000C,
+    0x043C_043C_0600_000C,
+    0x043D_043D_0600_000C,
+    0x043E_043E_0600_000C,
+    0x043F_043F_0600_000C,
+    0x0440_0440_0600_000C,
 ]
 const GIVEN_OFFSET_STATES: [32]u16 = [
-    32,
-    55,
-    46,
-    37,
-    51,
-    42,
-    33,
-    56,
-    38,
-    47,
-    43,
-    52,
-    34,
-    57,
-    48,
-    39,
-    53,
-    44,
-    35,
-    58,
-    49,
-    40,
-    54,
-    45,
-    36,
-    50,
-    41,
-    63,
-    62,
-    61,
-    60,
-    59,
+    0x0005,
+    0x05C5,
+    0x0385,
+    0x0145,
+    0x04C5,
+    0x0285,
+    0x0044,
+    0x0604,
+    0x0184,
+    0x03C4,
+    0x02C4,
+    0x0504,
+    0x0085,
+    0x0645,
+    0x0405,
+    0x01C5,
+    0x0545,
+    0x0305,
+    0x00C5,
+    0x0685,
+    0x0445,
+    0x0205,
+    0x0585,
+    0x0345,
+    0x0105,
+    0x0485,
+    0x0245,
+    0x07C5,
+    0x0785,
+    0x0745,
+    0x0705,
+    0x06C5,
 ]
 const GIVEN_OFFSET_ENTRIES: [29]u64 = [
-    0xFFFF_FFFF_0004_FFE0,
-    0x0000_0000_0004_FFE0,
-    0x0000_0001_0004_FFE0,
-    0x0000_0002_0004_FFE0,
-    0x0000_0003_0004_FFE0,
-    0x0000_0004_0004_FFE0,
-    0x0000_0004_0004_FFC0,
-    0x0000_0006_0004_FFC0,
-    0x0000_0008_0004_FFC0,
-    0x0000_000B_0004_FFE0,
-    0x0000_000C_0004_FFE0,
-    0x0000_000D_0004_FFE0,
-    0x0000_000E_0004_FFE0,
-    0x0000_000F_0004_FFE0,
-    0x0000_0010_0004_FFE0,
-    0x0000_0011_0004_FFE0,
-    0x0000_0012_0004_FFE0,
-    0x0000_0013_0004_FFE0,
-    0x0000_0014_0004_FFE0,
-    0x0000_0015_0004_FFE0,
-    0x0000_0016_0004_FFE0,
-    0x0000_0017_0004_FFE0,
-    0x0000_0018_0004_FFE0,
-    0x0000_0019_0004_FFE0,
-    0x0000_001A_0004_FFE0,
-    0x0000_001B_0004_FFE0,
-    0x0000_001C_0004_FFE0,
-    0x0000_001D_0004_FFE0,
-    0x0000_001E_0004_FFE0,
+    0x0800_0800_0500_000B,
+    0x0801_0801_0500_000B,
+    0x0802_0802_0500_000B,
+    0x0803_0803_0500_000B,
+    0x0804_0804_0500_000B,
+    0x0805_0805_0500_000B,
+    0x0806_0806_0400_000A,
+    0x0808_0808_0400_000A,
+    0x080A_080A_0400_000A,
+    0x080C_080C_0500_000B,
+    0x080D_080D_0500_000B,
+    0x080E_080E_0500_000B,
+    0x080F_080F_0500_000B,
+    0x0810_0810_0500_000B,
+    0x0811_0811_0500_000B,
+    0x0812_0812_0500_000B,
+    0x0813_0813_0500_000B,
+    0x0814_0814_0500_000B,
+    0x0815_0815_0500_000B,
+    0x0816_0816_0500_000B,
+    0x0817_0817_0500_000B,
+    0x0818_0818_0500_000B,
+    0x0819_0819_0500_000B,
+    0x081A_081A_0500_000B,
+    0x081B_081B_0500_000B,
+    0x081C_081C_0500_000B,
+    0x081D_081D_0500_000B,
+    0x081E_081E_0500_000B,
+    0x081F_081F_0500_000B,
 ]

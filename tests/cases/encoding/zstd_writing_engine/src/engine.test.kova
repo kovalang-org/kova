@@ -63,35 +63,179 @@ test "the states are all shared, and a reader learns how" {
 // Checks that each step a coder takes, from any state by any symbol it has, is one the reader's table
 // `table` takes back: to the same symbol and state, by as many bits. `meanings` are what the table says
 // for the symbols. It gives how many symbols there are.
-fn steps_back(
-    entries: []u64,
-    states: []u16,
-    base: usize,
-    log: usize,
-    table: []u64,
-    meanings: []u64,
-) usize {
+fn steps_back(entries: []u64, states: []u16, log: usize, table: []u64, meanings: []u64) usize {
     let size: usize = usize(1) << log
     var had: usize = 0
     for symbol, meaning in meanings {
         let entry: u64 = entries[symbol]
         if entry == 0 {
+            for entry_read in table[..<size] {
+                testing::expect((entry_read & 0x7F_FFFF_FFFF_FF00) != meaning)
+            }
             continue
         }
         had += 1
-        // The entries here are for a list of states that begins at `base`.
-        let first: u64 = zstd::first_state(states[base..], entry -% (u64(base) << 32))
-        testing::expect((table[usize(first) - size] & 0x7F_FFFF_FFFF_FF00) == meaning)
-        for state in size..<(2 * size) {
-            let n: u64 = zstd::bits_of_state(entry, u64(state))
-            let next: u64 = zstd::state_after(states, entry, u64(state), n)
-            let back: u64 = table[usize(next) - size]
+        let last = usize(zstd::last_state(states, entry) >> 6)
+        testing::expect((table[last] & 0x7F_FFFF_FFFF_FF00) == meaning)
+        for state in 0..<last {
+            testing::expect((table[state] & 0x7F_FFFF_FFFF_FF00) != meaning)
+        }
+        for state in 0..<size {
+            // However many bits led to a state, they say nothing of the next step.
+            let kept = u64((state << 6) | (state % 10))
+            let before: u64 = zstd::state_before(states, entry, kept)
+            let n: u64 = before & 63
+            let back: u64 = table[usize(before >> 6)]
             testing::expect((back & 0x7F_FFFF_FFFF_FF00) == meaning)
             testing::expect((back & 255) == n)
-            testing::expect((back >> 55) + (u64(state) & ((1 << n) - 1)) == u64(state - size))
+            testing::expect((back >> 55) + (u64(state) & ((1 << n) - 1)) == u64(state))
         }
     }
     return had
+}
+
+// The same for the coder made for `parts`, if a reader lays out its states so. Its list of states begins
+// at `base`, and nothing before or after is touched.
+fn made_steps_back(parts: []u16, log: usize, base: usize, meanings: []u64) {
+    var odds = zstd::Odds{ parts: [256]u16.filled(0), symbols: 0, log: 0 }
+    odds.parts[..<parts.len()] = parts
+    // A reader stops at the last symbol that has any.
+    odds.symbols = parts.len()
+    for parts[odds.symbols - 1] == 0 {
+        odds.symbols -= 1
+    }
+    odds.log = log
+    var table = [512]u64.filled(0)
+    odds->build(mut table, meanings)
+    // `RARE` means one state. What a block says of its own code never has it.
+    var whole = [64]u16.filled(0)
+    var rare: bool = false
+    for symbol, part in parts {
+        whole[symbol] = part
+        if part == zstd::RARE {
+            whole[symbol] = 1
+            rare = true
+        }
+    }
+    let size: usize = usize(1) << log
+    let room: usize = 2 * size
+    var entries = [64]u64.filled(7)
+    var states = List<u16>.filled(base + room + 1, 0xABCD)
+    if rare {
+        var symbols = [512]u8.filled(0)
+        for state in 0..<size {
+            for symbol, meaning in meanings[..<parts.len()] {
+                if meaning == (table[state] & 0x7F_FFFF_FFFF_FF00) {
+                    symbols[state] = u8(symbol)
+                }
+            }
+        }
+        zstd::invert(
+            symbols[..<size],
+            whole[..<parts.len()],
+            log,
+            base,
+            mut entries,
+            mut states[base..<(base + room)],
+        )
+    } else {
+        zstd::build_coder(
+            whole[..<parts.len()],
+            log,
+            base,
+            mut entries,
+            mut states[base..<(base + room)],
+        )
+    }
+    steps_back(entries, states, log, table, meanings[..<parts.len()])
+    for state in states[..<base] {
+        testing::expect(state == 0xABCD)
+    }
+    testing::expect(states[base + room] == 0xABCD)
+    for symbol in parts.len()..<64 {
+        testing::expect(entries[symbol] == 7)
+    }
+}
+
+// All ways to share `left` states among the symbols from `symbol` on, each with some, none or less than one.
+fn share_all(parts: mut []u16, symbol: usize, left: usize, log: usize, meanings: []u64) usize {
+    if symbol == parts.len() - 1 {
+        var ways: usize = 0
+        parts[symbol] = u16(left)
+        made_steps_back(parts, log, 0, meanings)
+        ways += 1
+        if left == 1 {
+            parts[symbol] = zstd::RARE
+            made_steps_back(parts, log, 0, meanings)
+            ways += 1
+        }
+        return ways
+    }
+    var ways: usize = 0
+    for part in 0..=left {
+        parts[symbol] = u16(part)
+        ways += share_all(mut parts, symbol + 1, left - part, log, meanings)
+        if part == 1 {
+            parts[symbol] = zstd::RARE
+            ways += share_all(mut parts, symbol + 1, left - part, log, meanings)
+        }
+    }
+    return ways
+}
+
+test "a reader takes back each step by every code of few symbols" {
+    let meanings: [53]u64 = zstd::MATCH_LENGTHS
+    var parts = [4]u16.filled(0)
+    testing::expect(share_all(mut parts[..<1], 0, 32, 5, meanings) == 1)
+    testing::expect(share_all(mut parts[..<2], 0, 32, 5, meanings) == 35)
+    testing::expect(share_all(mut parts[..<3], 0, 32, 5, meanings) == 660)
+    testing::expect(share_all(mut parts, 0, 32, 5, meanings) == 8847)
+    testing::expect(share_all(mut parts[..<3], 0, 64, 6, meanings) == 2340)
+    testing::expect(share_all(mut parts[..<2], 0, 128, 7, meanings) == 131)
+    testing::expect(share_all(mut parts[..<2], 0, 256, 8, meanings) == 259)
+    testing::expect(share_all(mut parts[..<2], 0, 512, 9, meanings) == 515)
+}
+
+test "a reader takes back each step by any code" {
+    var r = Random{ state: 2 }
+    let meanings: [53]u64 = zstd::MATCH_LENGTHS
+    for round in 0..<600 {
+        let log: usize = 5 + round % 5
+        let symbols: usize = 1 + r->below(53)
+        var parts = [53]u16.filled(0)
+        var left: usize = usize(1) << log
+        for left > 0 {
+            let symbol: usize = r->below(symbols)
+            if parts[symbol] == zstd::RARE {
+                // It stays so, but for the last ones if no other symbol is there.
+                if r->below(1000) == 0 {
+                    parts[symbol] = 1
+                }
+                continue
+            }
+            if parts[symbol] == 0 && round % 3 == 0 && r->below(3) == 0 {
+                parts[symbol] = zstd::RARE
+                left -= 1
+                continue
+            }
+            let more: usize = 1 + r->below(left) / (1 + r->below(8))
+            parts[symbol] += u16(more)
+            left -= more
+        }
+        made_steps_back(parts[..<symbols], log, r->below(2) * 700, meanings)
+    }
+}
+
+test "the code of one symbol takes no bits" {
+    var entries = [64]u64.filled(7)
+    var states = [2]u16.filled(7)
+    zstd::build_single(9, 1, mut entries, mut states[1..])
+    for symbol, entry in entries {
+        testing::expect((entry != 0) == (symbol == 9))
+    }
+    testing::expect(zstd::last_state(states, entries[9]) == 0)
+    testing::expect(zstd::state_before(states, entries[9], 0) == 0)
+    testing::expect(zstd::cost_of(entries[9]) == 0)
 }
 
 test "each symbol of a few has a state" {
@@ -115,27 +259,210 @@ test "each symbol of a few has a state" {
     }
 }
 
+// How the format shares the states of the codes it gives (RFC 8878 3.1.1.3.2.2). `RARE` is its -1.
+const RARE: u16 = 0xFFFF
+const LITERAL_SHARES: [36]u16 = [
+    4,
+    3,
+    2,
+    2,
+    2,
+    2,
+    2,
+    2,
+    2,
+    2,
+    2,
+    2,
+    2,
+    1,
+    1,
+    1,
+    2,
+    2,
+    2,
+    2,
+    2,
+    2,
+    2,
+    2,
+    2,
+    3,
+    2,
+    1,
+    1,
+    1,
+    1,
+    1,
+    RARE,
+    RARE,
+    RARE,
+    RARE,
+]
+const MATCH_SHARES: [53]u16 = [
+    1,
+    4,
+    3,
+    2,
+    2,
+    2,
+    2,
+    2,
+    2,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    RARE,
+    RARE,
+    RARE,
+    RARE,
+    RARE,
+    RARE,
+    RARE,
+]
+const OFFSET_SHARES: [29]u16 = [
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    2,
+    2,
+    2,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    RARE,
+    RARE,
+    RARE,
+    RARE,
+    RARE,
+]
+
+// The same for the code the format gives at `place`: it is the one that would be made for the reader's table,
+// which is that of `shares`.
+fn given_steps_back(
+    place: usize,
+    shares: []u16,
+    entries: []u64,
+    given: []u16,
+    log: usize,
+    table: []u64,
+    meanings: []u64,
+) {
+    var odds = zstd::Odds{ parts: [256]u16.filled(0), symbols: shares.len(), log: log }
+    odds.parts[..<shares.len()] = shares
+    var read = [64]u64.filled(0)
+    odds->build(mut read, meanings)
+    testing::expect(read[..<table.len()] == table)
+    var states = List<u16>.filled(place * zstd::STATES, 0)
+    states->append(given)
+    testing::expect(steps_back(entries, states, log, table, meanings) == meanings.len())
+    let size: usize = usize(1) << log
+    var symbols = [64]u8.filled(0)
+    var parts = [64]u16.filled(0)
+    for state in 0..<size {
+        for symbol, meaning in meanings {
+            if meaning == (table[state] & 0x7F_FFFF_FFFF_FF00) {
+                symbols[state] = u8(symbol)
+                parts[symbol] += 1
+            }
+        }
+    }
+    var made = [64]u64.filled(0)
+    var made_states = [96]u16.filled(0)
+    zstd::invert(
+        symbols[..<size],
+        parts[..<meanings.len()],
+        log,
+        place * zstd::STATES,
+        mut made,
+        mut made_states[..<given.len()],
+    )
+    testing::expect(made[..<meanings.len()] == entries && made_states[..<given.len()] == given)
+}
+
 test "a reader takes back each step by the codes the format gives" {
+    let literal_shares: [36]u16 = LITERAL_SHARES
     let literal_entries: [36]u64 = zstd::GIVEN_LITERAL_ENTRIES
-    let literal_states: [64]u16 = zstd::GIVEN_LITERAL_STATES
+    let literal_states: [66]u16 = zstd::GIVEN_LITERAL_STATES
     let literal_table: [64]u64 = zstd::GIVEN_LITERALS
     let literal_means: [36]u64 = zstd::LITERAL_LENGTHS
-    testing::expect(
-        steps_back(literal_entries, literal_states, 0, 6, literal_table, literal_means) == 36,
+    given_steps_back(
+        0,
+        literal_shares,
+        literal_entries,
+        literal_states,
+        6,
+        literal_table,
+        literal_means,
     )
+    let length_shares: [53]u16 = MATCH_SHARES
     let length_entries: [53]u64 = zstd::GIVEN_MATCH_ENTRIES
-    let length_states: [64]u16 = zstd::GIVEN_MATCH_STATES
+    let length_states: [65]u16 = zstd::GIVEN_MATCH_STATES
     let length_table: [64]u64 = zstd::GIVEN_MATCHES
     let length_means: [53]u64 = zstd::MATCH_LENGTHS
-    testing::expect(
-        steps_back(length_entries, length_states, 0, 6, length_table, length_means) == 53,
-    )
+    given_steps_back(1, length_shares, length_entries, length_states, 6, length_table, length_means)
+    let offset_shares: [29]u16 = OFFSET_SHARES
     let offset_entries: [29]u64 = zstd::GIVEN_OFFSET_ENTRIES
     let offset_states: [32]u16 = zstd::GIVEN_OFFSET_STATES
     let offset_table: [32]u64 = zstd::GIVEN_OFFSETS
     let offset_means: [32]u64 = zstd::OFFSET_CODES
-    testing::expect(
-        steps_back(offset_entries, offset_states, 0, 5, offset_table, offset_means[..<29]) == 29,
+    given_steps_back(
+        2,
+        offset_shares,
+        offset_entries,
+        offset_states,
+        5,
+        offset_table,
+        offset_means[..<29],
     )
 }
 
@@ -158,7 +485,7 @@ test "a reader takes back each step by a code made for the data" {
             continue
         }
         var entries = [64]u64.filled(0)
-        var states = [1024]u16.filled(0)
+        var states = [2048]u16.filled(0)
         zstd::build_coder(parts, log, 512, mut entries, mut states[512..])
         var out = [160]u8.filled(0)
         zstd::write_parts(parts, log, mut out, 0)
@@ -166,7 +493,7 @@ test "a reader takes back each step by a code made for the data" {
         testing::expect(odds->read(out, 53, 9) != null)
         var table = [512]u64.filled(0)
         odds->build(mut table, meanings)
-        steps_back(entries, states, 512, log, table, meanings)
+        steps_back(entries, states, log, table, meanings)
     }
 }
 
@@ -488,18 +815,18 @@ test "sequences of any number of bits are written as one bit after another would
             for place in [_]usize([2, 1, 0]) {
                 let entry: u64 = coders.entries[usize((codes[i] >> u32(place * 8)) & 255)]
                 if i == count - 1 {
-                    states[place] = zstd::first_state(coders.states, entry)
+                    states[place] = zstd::last_state(coders.states, entry)
                     continue
                 }
-                let n: u64 = zstd::bits_of_state(entry, states[place])
-                add_bits(mut bits, states[place], n)
-                states[place] = zstd::state_after(coders.states, entry, states[place], n)
+                let before: u64 = zstd::state_before(coders.states, entry, states[place])
+                add_bits(mut bits, states[place] >> 6, before & 63)
+                states[place] = before
             }
             let n: u64 = extras[i] & 63
             add_bits(mut bits, (extras[i] >> 1) >> (63 - n), n)
         }
         for place in [_]usize([1, 2, 0]) {
-            add_bits(mut bits, states[place], u64(coders.logs[place]))
+            add_bits(mut bits, states[place] >> 6, u64(coders.logs[place]))
         }
         bits->push(true)
         testing::expect(end == (bits.len() + 7) / 8)
