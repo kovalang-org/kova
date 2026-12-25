@@ -282,6 +282,10 @@ struct composer {
     uint64_t window;
     // How many bytes the frame decodes to so far.
     uint64_t made;
+    // Raw blocks fill a buffer to its end, and matches are long and reach as far as they may: see `compose`.
+    int tight;
+    // How many before the block.
+    uint64_t block;
 };
 
 #define SEQUENCES_ROOM 40000
@@ -372,14 +376,18 @@ plain_literals:;
     return at;
 }
 
-static uint32_t draw_length(size_t most)
+static uint32_t draw_length(struct composer *c, size_t most)
 {
+    if (c->tight && below(6) == 0) {
+        size_t n = below(2) == 0 ? most - below(most < 100 ? (uint32_t)most + 1 : 100) : below((uint32_t)most + 1);
+        return (uint32_t)n;
+    }
     uint32_t n = below(8) == 0 ? (uint32_t)skewed(most) : below(24);
     return n > most ? (uint32_t)most : n;
 }
 
 // Draws an offset for a match at `here`, as the format writes it: 1 to 3 for one of the last three, or 3 more.
-static uint32_t draw_offset(struct composer *c, uint64_t here, uint32_t literals)
+static uint32_t draw_offset(struct composer *c, uint64_t here, uint32_t literals, uint32_t length)
 {
     uint64_t reach = here < c->window ? here : c->window;
     uint32_t value = 0;
@@ -395,6 +403,12 @@ static uint32_t draw_offset(struct composer *c, uint64_t here, uint32_t literals
                            : kind < 11 ? reach
                            : kind < 12 ? (reach > 40 ? reach - below(40) : reach)
                                        : 1 + skewed((size_t)reach);
+            // A source that ends about where the bytes before the block do.
+            uint64_t back = here - c->block + length;
+            if (c->tight && kind > 10 && back <= reach) {
+                far = back + below(60);
+                far = far > reach ? reach : far;
+            }
             offset = (uint32_t)far;
             value = offset + 3;
         }
@@ -432,11 +446,12 @@ static uint8_t *write_compressed(struct composer *c, uint8_t *at, uint8_t *end, 
     size_t count = 0;
     size_t literals = 0;
     size_t size = 0;
+    c->block = c->made;
     for (; count < wanted && size + 4 <= most; count++) {
-        uint32_t plain_length = wanted > 4000 ? below(2) : draw_length(most - size - 3);
-        uint32_t length = 3 + (wanted > 4000 ? 0 : draw_length(most - size - 3 - plain_length));
+        uint32_t plain_length = wanted > 4000 ? below(2) : draw_length(c, most - size - 3);
+        uint32_t length = 3 + (wanted > 4000 ? 0 : draw_length(c, most - size - 3 - plain_length));
         size += plain_length;
-        uint32_t offset = draw_offset(c, c->made + size, plain_length);
+        uint32_t offset = draw_offset(c, c->made + size, plain_length, length);
         size += length;
         literals += plain_length;
         sequences[count] = (SeqDef){offset, (U16)plain_length, (U16)(length - 3)};
@@ -491,6 +506,14 @@ static size_t compose(uint8_t *out, size_t room)
     int single = below(4) == 0;
     uint32_t log = below(10) == 0 ? 10 + below(18) : 10 + below(6);
     uint32_t part = below(3) == 0 ? below(8) : 0;
+    // For `Reader`, whose buffer has 4 KiB at first and is started over once it is full and holds a window: with one of
+    // 2.5 to 3.5 KiB, a match from the older bytes' end may be written over where it is read.
+    c.tight = !single && below(4) == 0;
+    if (c.tight) {
+        int near = below(2);
+        log = near ? 11 : 10 + below(4);
+        part = near ? 2 + below(5) : below(8);
+    }
     c.window = single ? 1u << 30 : ((uint64_t)1 << log) + ((uint64_t)1 << (log - 3)) * part;
     size_t most = c.window < BLOCK_ROOM ? (size_t)c.window : BLOCK_ROOM;
     if (single) {
@@ -521,6 +544,10 @@ static size_t compose(uint8_t *out, size_t room)
         }
         if (kind < 2) {
             size = skewed(most);
+            if (c.tight && below(4) != 0) {
+                size_t rest = 4096 - c.made % 4096;
+                size = below(3) == 0 || rest > most ? most : rest;
+            }
             c.made += size;
             seen[kind == 0 ? SEEN_RAW : SEEN_REPEATED]++;
             for (size_t i = 0; i < (kind == 0 ? size : 1); i++) {

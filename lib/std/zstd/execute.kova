@@ -1,68 +1,58 @@
 // Putting a zstd block's output together: the literals and the matches of its sequences.
 
-// Does all of the sequences but the last one or few: it stops before one that may need bits that
-// aren't there, or more than one load holds. `Made.Whole` is that nothing is wrong so far.
+// Does the sequences but the last one, up to one that isn't usual. It stops before one that may need
+// bits that aren't there, or more than one load holds. One that it has read and doesn't write goes to
+// `next`, whose length is 0 before: its match overlaps itself or is close to the older bytes' end, it is
+// damaged, or there is no room to spare after it. What it wrote of that one is written again. It doesn't
+// look at where the literals and the output end, only at where they have room: the caller does.
+//
+// The loop calls nothing: a value that lives across a call has few registers to choose from, and here
+// are more values than registers.
 fn (run: mut Run)->execute_fast(
     all: []u64,
     bytes: []u8,
-    start: usize,
     literals: []u8,
-    lit_end: usize,
     out: mut []u8,
-    stop: usize,
     reach: Reach,
-) Made {
-    let tables: []u64 = all[..<TABLES]
+    next: mut Sequence,
+) {
+    let offsets: []u64 = all[OFFSETS..<TABLES]
+    let literal_lengths: []u64 = all[LITERALS..<MATCHES]
+    let lengths: []u64 = all[MATCHES..<TABLES]
+    let window: usize = reach.window
+    let older_end: usize = reach.end
     // The states, with other bits after them.
     var literal: u64 = u64(run.literal) << 55
     var length: u64 = u64(run.length) << 55
     var offset: u64 = u64(run.offset) << 55
-    var offset_1: usize = run.offset_1
-    var offset_2: usize = run.offset_2
-    var offset_3: usize = run.offset_3
+    var away: usize = run.offset_1
+    // The two offsets before it, the later one lowest: each fits in 32 bits.
+    var before: u64 = u64(run.offset_2) | (u64(run.offset_3) << 32)
     // Where the next bits are.
     var bits: usize = run.from.place()
     var left: usize = run.left
     var lit: usize = run.lit
     var to: usize = run.to
-    // Where the output and the literals may end with room to spare after them.
-    var last: usize = 0
-    if out.len() > SPARE {
-        last = out.len() - SPARE
-    }
-    if last > stop {
-        last = stop
-    }
-    var lit_last: usize = 0
-    if literals.len() > 16 {
-        lit_last = literals.len() - 16
-    }
-    if lit_last > lit_end {
-        lit_last = lit_end
-    }
     for left > 1 {
-        let at: usize = bits >> 3
+        let at: usize = bits / 8
         let read: usize = at + 8
         if read > bytes.len() {
             break
         }
-        let of: u64 = tables[OFFSETS + usize(offset / NEXT)]
-        let ml: u64 = tables[MATCHES + usize(length / NEXT)]
-        let ll: u64 = tables[LITERALS + usize(literal / NEXT)]
-        let took: u64 = of +% ml +% ll
-        if (took & 0xFF00) > (31 << 8) {
-            break
-        }
+        let of: u64 = offsets[usize(offset / NEXT)]
+        let ml: u64 = lengths[usize(length / NEXT)]
+        let ll: u64 = literal_lengths[usize(literal / NEXT)]
         var word: u64 = u64.from_little_endian(bytes[at..<read]) << (u64(bits ^ 7) & 7)
-        bits -%= usize((took +% (took >> 8)) & 0xFF)
-        left -%= 1
-        // Its lowest 6 bits are how many: `first_bits` looks at no others.
+        var took: u64 = of +% ml +% ll
         let far: u64 = of >> 8
-        var away = usize(value_of(of) +% first_bits(word, far))
+        let value: u64 = value_of(of) +% first_bits(word, far)
         word <<= far & 63
         var copied = usize(value_of(ml))
         var plain = usize(value_of(ll))
         if ((ml +% ll) & 0xFF00) != 0 {
+            if (took & 0xFF00) > (31 << 8) {
+                break
+            }
             let more: u64 = ml >> 8
             copied +%= usize(first_bits(word, more))
             word <<= more & 63
@@ -75,104 +65,142 @@ fn (run: mut Run)->execute_fast(
         length = next_state(ml, word)
         word <<= ml & 63
         offset = next_state(of, word)
+        took +%= took >> 8
+        bits -%= usize(took & 0xFF)
+        left -%= 1
 
         if (of & 0x3E00) != 0 {
-            offset_3 = offset_2
-            offset_2 = offset_1
-            offset_1 = away
+            before = (before << 32) | u64(away)
+            away = usize(value)
         } else {
+            var which: u64 = value
             if plain == 0 {
-                away +%= 1
+                which +%= 1
             }
-            if away != 1 {
-                let before: usize = offset_1
-                if away == 2 {
-                    offset_1 = offset_2
+            if which != 1 {
+                let last: usize = away
+                if which == 2 {
+                    away = usize(u32.wrap(before))
+                    before = ((before >> 32) << 32) | u64(last)
                 } else {
-                    if away == 3 {
-                        offset_1 = offset_3
+                    if which == 3 {
+                        away = usize(before >> 32)
                     } else {
-                        offset_1 -%= 1
+                        away -%= 1
                     }
-                    offset_3 = offset_2
+                    before = (before << 32) | u64(last)
                 }
-                offset_2 = before
             }
         }
 
+        // What the usual sequence needs: 16 bytes of literals or less, and a match of 32 or less.
+        let lit_ready: usize = lit + 16
+        let room: usize = to + 48
         let begin: usize = to +% plain
         let end: usize = begin +% copied
-        let lit_to: usize = lit +% plain
-        // What the first copy reaches, so that it needs no checks of its own.
-        let lit_ready: usize = lit + 16
-        let room: usize = to + 16
-        // An offset of 0 is damage, and wraps to more than any.
-        if (
-            end > last
-            || lit_to > lit_last
-            || lit_ready > literals.len()
-            || room > out.len()
-            || offset_1 -% 1 >= begin -% reach.begin
-            || offset_1 > reach.window
-        ) {
-            // How far the match begins before the end of the older bytes.
-            let back: usize = offset_1 -% (begin -% reach.begin)
-            var made: Made = Made.Whole{ wrote: 0 }
-            if (
-                back >= copied + 16
-                && back <= reach.older
-                && offset_1 <= reach.window
-                && end <= last
-                && lit_to <= lit_last
-            ) {
-                put_older(mut out, to, literals, lit, plain, reach.end - back, copied)
-            } else {
-                made = put(
-                    literals,
-                    lit,
-                    lit_end,
-                    mut out,
-                    to,
-                    stop,
-                    plain,
-                    copied,
-                    offset_1,
-                    reach,
-                )
+        if lit_ready > literals.len() {
+            next.* = Sequence{ literals: plain, length: copied, offset: away }
+            break
+        }
+        if room > out.len() {
+            next.* = Sequence{ literals: plain, length: copied, offset: away }
+            break
+        }
+        var from: usize = begin -% away
+        if away > begin {
+            // All of the match has to be in the older bytes, and as much more as the copies below
+            // read at once. So none of them is given up for want of room after another wrote: the
+            // older bytes are only `SPARE` ahead, so what one wrote may be what a second try reads.
+            // A match in the newer bytes may be tried again, as it reads none after `begin`.
+            if older_end == 0 || away -% begin < copied +% 32 {
+                next.* = Sequence{ literals: plain, length: copied, offset: away }
+                break
             }
-            match made {
-                Made.Whole => {}
-                Made.Room, Made.Corrupt => {
-                    // Past the bits' start a sequence is made of nothing, so it isn't one that needs
-                    // room.
-                    if bits +% 57 < start * 8 {
-                        return Made.Corrupt
-                    }
-                    return made
-                }
+            from +%= older_end
+        }
+        // An offset of 0 is damage, and less than any length.
+        if away > window || away < copied {
+            next.* = Sequence{ literals: plain, length: copied, offset: away }
+            break
+        }
+        let head: u8x16 = u8x16.load(literals[lit..<lit_ready])
+        head.store(mut out[to..<(to + 16)])
+        let first_end: usize = from + 32
+        if first_end > out.len() {
+            next.* = Sequence{ literals: plain, length: copied, offset: away }
+            break
+        }
+        if plain <= 16 {
+            let first: u8x16 = u8x16.load(out[from..<(from + 16)])
+            let second: u8x16 = u8x16.load(out[(from + 16)..<first_end])
+            let here: mut []u8 = mut out[to..<room]
+            first.store(mut here[plain..<(plain + 16)])
+            second.store(mut here[(plain + 16)..<(plain + 32)])
+            if copied <= 32 {
+                lit +%= plain
+                to = end
+                continue
             }
         } else {
-            let head: u8x16 = u8x16.load(literals[lit..<lit_ready])
-            head.store(mut out[to..<room])
-            if plain > 16 {
-                copy_apart(mut out, room, literals, lit_ready, plain -% 16)
+            var source: usize = lit_ready
+            var target: usize = to + 16
+            for target < begin {
+                let source_end: usize = source + 16
+                let target_end: usize = target + 16
+                if source_end > literals.len() {
+                    break
+                }
+                if target_end > out.len() {
+                    break
+                }
+                let piece: u8x16 = u8x16.load(literals[source..<source_end])
+                piece.store(mut out[target..<target_end])
+                source = source_end
+                target = target_end
             }
-            copy_back(mut out, begin, offset_1, copied)
+            if target < begin {
+                next.* = Sequence{ literals: plain, length: copied, offset: away }
+                break
+            }
         }
-        lit = lit_to
+        // The whole match, by 32 at a time: it doesn't overlap itself.
+        var into: usize = begin
+        for {
+            let source_end: usize = from + 32
+            let target_end: usize = into + 32
+            if source_end > out.len() {
+                break
+            }
+            if target_end > out.len() {
+                break
+            }
+            let first: u8x16 = u8x16.load(out[from..<(from + 16)])
+            let second: u8x16 = u8x16.load(out[(from + 16)..<source_end])
+            first.store(mut out[into..<(into + 16)])
+            second.store(mut out[(into + 16)..<target_end])
+            from = source_end
+            into = target_end
+            if into >= end {
+                break
+            }
+        }
+        if into < end {
+            next.* = Sequence{ literals: plain, length: copied, offset: away }
+            break
+        }
+        lit +%= plain
         to = end
     }
     run.literal = usize(literal / NEXT)
     run.length = usize(length / NEXT)
     run.offset = usize(offset / NEXT)
-    run.offset_1 = offset_1
-    run.offset_2 = offset_2
-    run.offset_3 = offset_3
+    run.offset_1 = away
+    run.offset_2 = usize(u32.wrap(before))
+    run.offset_3 = usize(before >> 32)
     run.from = Backward.at(bits)
     run.left = left
     run.lit = lit
     run.to = to
-    return Made.Whole{ wrote: 0 }
 }
 
 // Copies the rest of a long run of literals, up to 15 bytes more than there are.
@@ -233,32 +261,6 @@ fn copy_back(out: mut []u8, to: usize, distance: usize, length: usize) {
     }
 }
 
-// Writes a sequence whose match is all in the older bytes, from `from` on: `plain` bytes of
-// `literals[lit..]`, then `length` bytes. It may write up to 15 more, and reads as many more.
-fn put_older(
-    out: mut []u8,
-    to: usize,
-    literals: []u8,
-    lit: usize,
-    plain: usize,
-    from: usize,
-    length: usize,
-) {
-    var done: usize = 0
-    for done < plain {
-        let piece: u8x16 = u8x16.load(literals[(lit + done)..<(lit + done + 16)])
-        piece.store(mut out[(to + done)..<(to + done + 16)])
-        done += 16
-    }
-    done = 0
-    for done < length {
-        // The older bytes are after those written now: none is written over before it is read.
-        let piece: u8x16 = u8x16.load(out[(from + done)..<(from + done + 16)])
-        piece.store(mut out[(to + plain + done)..<(to + plain + done + 16)])
-        done += 16
-    }
-}
-
 // Writes what the sequences make of the literals `literals[run.lit..<lit_end]` to `out`, not past
 // `stop`. The sequences' bits are `bytes[start..]`.
 fn (run: mut Run)->execute(
@@ -272,24 +274,19 @@ fn (run: mut Run)->execute(
     reach: Reach,
 ) Made {
     let any: bool = run.left > 0
+    var next = Sequence{ literals: 0, length: 0, offset: 0 }
+    // Called from two places, it stays a function of its own, and its loop has the registers for itself.
+    run->execute_fast(tables, bytes, literals, mut out, reach, mut next)
     for run.left > 0 {
-        let made: Made = run->execute_fast(
-            tables,
-            bytes,
-            start,
-            literals,
-            lit_end,
-            mut out,
-            stop,
-            reach,
-        )
-        match made {
-            Made.Whole => {}
-            Made.Room, Made.Corrupt => return made
-        }
-        let next: Sequence = run->next(tables, bytes)
-        if run.from.left(start) == null {
+        // More literals than there are, or more bytes than a block may have, as `out` has room for them.
+        if run.lit > lit_end || run.to > stop {
             return Made.Corrupt
+        }
+        if next.length == 0 {
+            next = run->next(tables, bytes)
+            if run.from.left(start) == null {
+                return Made.Corrupt
+            }
         }
         let placed: Made = put(
             literals,
@@ -308,7 +305,18 @@ fn (run: mut Run)->execute(
                 run.lit += next.literals
                 run.to += placed.wrote
             }
-            Made.Room, Made.Corrupt => return placed
+            Made.Corrupt => return Made.Corrupt
+            Made.Room => {
+                // Past the bits' start a sequence is made of nothing, so it isn't one that needs room.
+                if run.from.left(start) == null {
+                    return Made.Corrupt
+                }
+                return Made.Room
+            }
+        }
+        next.length = 0
+        if run.left > 1 {
+            run->execute_fast(tables, bytes, literals, mut out, reach, mut next)
         }
     }
     if any && run.from.left(start) != 0 {
@@ -324,7 +332,8 @@ fn (run: mut Run)->execute(
 }
 
 // Writes one sequence to `out[at..]`, whatever it is: `plain` bytes of `literals[lit..<lit_end]`, then
-// a match of `length` bytes, which may begin among the older bytes.
+// a match of `length` bytes, which may begin among the older bytes. Where there is room it copies in
+// wide steps, past the end of both.
 fn put(
     literals: []u8,
     lit: usize,
@@ -344,11 +353,15 @@ fn put(
         return Made.Room
     }
     var to: usize = at + plain
-    out[at..<to] = literals[lit..<(lit + plain)]
     let end: usize = to + length
-    let here: usize = to - reach.begin
-    if offset > here {
-        let back: usize = offset - here
+    if offset <= to && lit + plain + 16 <= literals.len() && end + SPARE <= out.len() {
+        copy_apart(mut out, at, literals, lit, plain)
+        copy_back(mut out, to, offset, length)
+        return Made.Whole{ wrote: plain + length }
+    }
+    out[at..<to] = literals[lit..<(lit + plain)]
+    if offset > to {
+        let back: usize = offset - to
         if back > reach.older {
             return Made.Corrupt
         }

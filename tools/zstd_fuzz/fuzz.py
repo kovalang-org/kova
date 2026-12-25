@@ -22,6 +22,8 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 VERSION = '1.5.7'
 URL = f'https://github.com/facebook/zstd/releases/download/v{VERSION}/zstd-{VERSION}.tar.gz'
+# Not `zstd`: a linker that finds the system's shared one would take that.
+NAME = 'zstd_fuzzed'
 SHA256 = 'eb33e51f49a15e023950cd7825ca74a4a2b43db8354825ac24fc1b7ee09e6fa3'
 
 
@@ -44,8 +46,8 @@ FLAGS = ['-O3', '-fPIC', '-DZSTD_LEGACY_SUPPORT=0', '-DZSTD_DISABLE_ASM=1', '-DH
 
 
 def libzstd(cache):
-    """The directory with libzstd's headers, private ones too, and libzstd.a, built without the legacy formats."""
-    recipe = hashlib.sha256(repr((SHA256, ADDED, FLAGS)).encode()).hexdigest()[:12]
+    """The directory with libzstd's headers, private ones too, and it as NAME, built without the legacy formats."""
+    recipe = hashlib.sha256(repr((SHA256, ADDED, FLAGS, NAME)).encode()).hexdigest()[:12]
     kit = cache / f'zstd-{VERSION}-{recipe}'
     if kit.is_dir():
         return kit
@@ -68,7 +70,7 @@ def libzstd(cache):
         sources = [path for part in ('common', 'compress', 'decompress') for path in sorted((lib / part).glob('*.c'))]
         with ThreadPoolExecutor(4) as pool:
             list(pool.map(lambda path: subprocess.run(['cc', *FLAGS, f'-I{lib}', '-c', path, '-o', path.with_suffix('.o')], check=True), sources))
-        subprocess.run(['ar', 'rcs', lib / 'libzstd.a', *(path.with_suffix('.o') for path in sources)], check=True)
+        subprocess.run(['ar', 'rcs', lib / f'lib{NAME}.a', *(path.with_suffix('.o') for path in sources)], check=True)
         try:
             lib.rename(kit)
         except OSError:
