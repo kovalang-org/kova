@@ -1,3 +1,4 @@
+import std::math
 import std::testing
 import kova_compiler::abi
 import kova_compiler::core
@@ -91,6 +92,7 @@ fn (f: mut Planned)->plan(
     s.edits->append(edits)
     s.homes->clear()
     s.homes->append(homes)
+    s.written = u64.MAX
 }
 
 fn (f: mut Planned)->expect_check(want: ?AllocationFault) {
@@ -345,6 +347,8 @@ test "full mode keeps a value read after calls in a loop in a preserved register
                 r.* = t.other
             }
         }
+        f->expect_check(AllocationFault.UnsavedRegister)
+        f.x.scan.written |= reg_bit(t.other)
         f->expect_check(AllocationFault.WrongOperand)
     }
 }
@@ -363,6 +367,9 @@ test "the checker clears exactly the registers a clobber mask names, its highest
         f->row(0, Op.Imm{ bits: 7 }, NO_RUN, 0)
         f->row(0, call_op(), NO_RUN, null)
         f->row(0, Op.Ret{ record: null }, [0, 1], null)
+        // Pinned there, as no value lives in it by choice.
+        f.m.insts[0].dst = Operand{ value: ValueId{ index: 0 }, fixed: Preg.of(top) }
+        f.m.operands[0].fixed = Preg.of(top)
         f->plan(
             [
                 point(NO_RUN, NO_RUN, top),
@@ -827,11 +834,15 @@ fn (m: mut Func)->random_row(d: mut Dice, b: u32, op: Op, reads: []u32, pin: boo
 }
 
 // A random body of up to ten blocks, laid out in any order after the entry, whose reads are
-// each of a value defined on every path to them.
-fn (d: mut Dice)->random_body(isa: Isa) Func {
+// each of a value defined on every path to them. `crowded`: with more values than registers.
+fn (d: mut Dice)->random_body(isa: Isa, crowded: bool) Func {
     var m = Func.new()
     m.isa = isa
     let n: usize = 1 + d->below(10)
+    var reads_max: usize = 5
+    if crowded {
+        reads_max = 12
+    }
     var params = List<List<u32>>.new()
     for b in 0..<n {
         var own_params = List<u32>.new()
@@ -888,7 +899,11 @@ fn (d: mut Dice)->random_body(isa: Isa) Func {
     var made = List<List<u32>>.new()
     for b in 0..<n {
         var values: List<u32> = params[b].clone()
-        for _ in 0..<d->below(12) {
+        var count: usize = d->below(12)
+        if crowded {
+            count += 20
+        }
+        for _ in 0..<count {
             values->push(u32(m.types.len()))
             m->random_type(mut d)
         }
@@ -914,12 +929,41 @@ fn (d: mut Dice)->random_body(isa: Isa) Func {
         let own_params: []u32 = params[b]
         seen->append(own_params)
         var k: usize = params[b].len()
+        if b == 0 {
+            m->random_arrivals(
+                mut d,
+                0,
+                made[0][0..<d->below(math::min(8, made[0].len()) + 1)],
+                null,
+            )
+            for m.insts.len() != k {
+                seen->push(made[0][k])
+                k += 1
+            }
+        }
+        // A fork's other edge may leave from the middle of the block, once it has made its values.
+        let forks: bool = next[b][0] != next[b][1]
+        var left = false
         for k < made[b].len() || d->below(3) != 0 {
+            if k == made[b].len() && forks && !left && seen.len() != 0 && d->below(2) == 0 {
+                left = true
+                let read: u32 = seen[d->below(seen.len())]
+                if !lane_float(m.types[usize(read)]) {
+                    let exit = Op.ExitNonzero{ failure: to(u32(next[b][1])) }
+                    m->random_row(mut d, u32(b), exit, [read], true, null)
+                    // No exit is a call.
+                    if m.insts[m.insts.len() - 1].clobbers == m.env().call_clobbers {
+                        m.insts[m.insts.len() - 1].clobbers = 0
+                    }
+                    continue
+                }
+                left = false
+            }
             var reads = List<u32>.new()
             if seen.len() != 0 {
                 // A few values are read again and again.
                 let near: usize = 1 + d->below(seen.len())
-                for _ in 0..<d->below(5) {
+                for _ in 0..<d->below(reads_max) {
                     let v: u32 = seen[seen.len() - 1 - d->below(near)]
                     if !contains(reads, v) || d->below(4) == 0 {
                         reads->push(v)
@@ -930,10 +974,19 @@ fn (d: mut Dice)->random_body(isa: Isa) Func {
                 m->random_row(mut d, u32(b), Op.HashSeed, reads, true, null)
                 continue
             }
+            let several: usize = math::min(3, made[b].len() - k)
+            if several > 1 && d->below(6) == 0 {
+                m->random_arrivals(mut d, u32(b), made[b][k..<(k + several)], call_op())
+                for _ in 0..<several {
+                    seen->push(made[b][k])
+                    k += 1
+                }
+                continue
+            }
             let v: u32 = made[b][k]
             k += 1
             let word_value: bool = !lane_float(m.types[usize(v)])
-            let choice: usize = d->below(6)
+            let choice: usize = d->below(7)
             if word_value && choice == 0 {
                 m->random_row(mut d, u32(b), Op.Imm{ bits: 7 }, [], false, v)
             } else if word_value && choice == 1 {
@@ -946,6 +999,16 @@ fn (d: mut Dice)->random_body(isa: Isa) Func {
                 && !lane_float(m.types[usize(reads[1])])
             ) {
                 m->random_row(mut d, u32(b), Op.Alu{ kind: Alu.Add }, reads[0..<2], false, v)
+            } else if (
+                word_value
+                && choice == 3
+                && reads.len() >= 2
+                && !lane_float(m.types[usize(reads[0])])
+                && !lane_float(m.types[usize(reads[1])])
+            ) {
+                // Its amount is pinned on x86-64.
+                m->random_row(mut d, u32(b), Op.Shift{ kind: Shift.Left }, reads[0..<2], false, v)
+                m.operands[m.operands.len() - 1].fixed = isa.rules_of().pins(Form.Shift).uses[1]
             } else {
                 m->random_row(mut d, u32(b), Op.HashSeed, reads, true, v)
             }
@@ -955,7 +1018,7 @@ fn (d: mut Dice)->random_body(isa: Isa) Func {
         let to1: usize = next[b][1]
         if to0 >= n {
             m->random_row(mut d, u32(b), Op.Ret{ record: null }, [], false, null)
-        } else if to0 != to1 {
+        } else if to0 != to1 && !left {
             let fork = Op.Branch{ yes: to(u32(to0)), no: to(u32(to1)), cmp: null }
             m->random_row(mut d, u32(b), fork, [], false, null)
         } else {
@@ -963,6 +1026,31 @@ fn (d: mut Dice)->random_body(isa: Isa) Func {
         }
     }
     return m
+}
+
+// Define `values` in registers of their own, which hold them before their rows: the body's
+// parameters, or the lanes of `call`'s result.
+fn (m: mut Func)->random_arrivals(d: mut Dice, b: u32, values: []u32, call: ?Op) {
+    let env: abi::RegEnv = m.env()
+    var held: u64 = 0
+    for k, v in values {
+        var op: Op = Op.Parameter
+        if call != null {
+            op = Op.CallPart
+            if k == 0 {
+                op = call
+            }
+        }
+        m->random_row(mut d, b, op, [], false, v)
+        let bank: u64 = env.classes[usize(lane_float(m.types[usize(v)]))]
+        let r: Preg = d->reg(bank & env.call_clobbers & ~held)
+        held |= r.bit()
+        let row: usize = m.insts.len() - 1
+        m.insts[row].dst = Operand{ value: ValueId{ index: v }, fixed: r }
+        if call != null && k == 0 {
+            m.insts[row].clobbers = env.call_clobbers
+        }
+    }
 }
 
 fn (m: mut Func)->random_type(d: mut Dice) {
@@ -1019,7 +1107,7 @@ test "fast mode keeps every value of random bodies where it is read" {
         var x = Allocator.new()
         for seed in 0..<400 {
             var d = Dice{ state: u64(seed) }
-            let m: Func = d->random_body(isa)
+            let m: Func = d->random_body(isa, false)
             testing::expect(x->allocate(m, 0, Mode.Fast) == Outcome.Fast)
             testing::expect(x.check(m).error == null)
             // A release body past the liveness budget.
@@ -1044,4 +1132,17 @@ fn (s: Scan).stores_only_what_it_loads() bool {
         }
     }
     return true
+}
+
+test "full mode keeps every value of random bodies where it is read" {
+    for isa in TEST_ISAS {
+        var x = Allocator.new()
+        for seed in 0..<3000 {
+            var d = Dice{ state: u64(seed) }
+            let m: Func = d->random_body(isa, seed % 3 == 0)
+            testing::expect(x->allocate(m, 0, Mode.Full) == Outcome.Full)
+            testing::expect(x.check(m).error == null)
+            testing::expect(x.scan.stores_only_what_it_loads())
+        }
+    }
 }

@@ -111,6 +111,19 @@ fn (s: Selector).check_holds(
     }
 }
 
+// An exit that compares `value` with `bound`. A bound no compare takes as an
+// immediate goes in a register of its own, unless the target's emitter has a
+// scratch one.
+fn (s: Selector).limit_exit(m: mut Func, op: Op, value: ValueId, bound: ?u64) {
+    if bound == null || s.env.scratch != 0 || s.rules.compare.fits_unsigned(bound) {
+        s.add1(mut m, op, in_reg(value), null, 0)
+        return
+    }
+    let limit: ValueId = Selector.temp(mut m, word_lane())
+    s.add0(mut m, Op.Imm{ bits: bound }, in_reg(limit))
+    s.add2(mut m, op, in_reg(value), in_reg(limit), null, 0)
+}
+
 // A check's exit: the rows of its success block the exit already selected
 // (its first instruction, fused with an overflow test).
 fn (s: mut Selector)->select_check(
@@ -199,13 +212,24 @@ fn (s: mut Selector)->select_check(
         }
         core::Predicate.Conversion => {
             let from: Lane = g.lane(pred.value)
+            if !lane_float(from) {
+                let op = Op.ExitConversion{ from: from, to: pred.to, failure: failure }
+                // One unsigned compare refuses a negative value too.
+                let bound: ?u64
+                let to: IntLane = int_of(pred.to)
+                if !to.signed && int_of(from).int_max_exponent() > to.int_max_exponent() {
+                    bound = to.int_max_bits()
+                } else {
+                    bound = null
+                }
+                s.limit_exit(mut m, op, pred.value, bound)
+                return 0
+            }
             let form: Form
             if pred.to == Lane.F32 {
                 form = Form.ConversionToF32
-            } else if lane_float(from) {
-                form = Form.ConversionFromFloat
             } else {
-                form = Form.Conversion
+                form = Form.ConversionFromFloat
             }
             s.add1(
                 mut m,
@@ -217,17 +241,7 @@ fn (s: mut Selector)->select_check(
         }
         core::Predicate.UnsignedLimit => {
             let op = Op.ExitLimit{ bound: pred.bound, failure: failure }
-            if s.rules.compare.fits_unsigned(pred.bound) {
-                s.add1(mut m, op, in_reg(pred.value), null, 0)
-            } else {
-                s.add1(
-                    mut m,
-                    op,
-                    s.use_of(Form.LimitWide, 0, pred.value),
-                    null,
-                    s.clobbers_of(Form.LimitWide),
-                )
-            }
+            s.limit_exit(mut m, op, pred.value, pred.bound)
         }
         core::Predicate.Index => {
             if s.sunk(pred.pair[1]) == Sink.Memory {
@@ -1163,7 +1177,7 @@ fn (s: mut Selector)->select_term(
             if s.sunk(term.cond) == Sink.Memory {
                 // A bool read where it lies: `cmpb $0`.
                 let o: Operands = s->memory_operand(mut m, g, term.cond)
-                let c = Compare{ cond: Cond.NotEqual, imm: 0, mem: o.mem, again: false }
+                let c = Compare{ cond: Cond.NotEqual, imm: 0, mem: o.mem, .. }
                 s.add(
                     mut m,
                     Op.Branch{ yes: yes, no: no, cmp: BranchCompare.Int{ cmp: c } },

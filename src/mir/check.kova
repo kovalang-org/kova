@@ -3,7 +3,9 @@
 //! instruction reads. Register states flow along every edge (exits
 //! included) to a fixed point; a jump renames each argument to its
 //! parameter. A spill slot holds only its own value: a reload is checked
-//! against the slot's one write. Development checks run it on every body.
+//! against the slot's one write. Every register written is in the set the
+//! prologue saves from, and a value is read and made in registers of its own
+//! class. Development checks run it on every body.
 
 import std
 import kova_compiler::abi
@@ -16,6 +18,7 @@ pub enum AllocationFault implements std::Error, std::Equality {
     WrongOperand,
     WrongResult,
     MissingCompareFlags,
+    UnsavedRegister,
 }
 
 pub fn (f: AllocationFault).name() String {
@@ -26,12 +29,13 @@ pub fn (f: AllocationFault).name() String {
         AllocationFault.WrongOperand => return "WrongOperand"
         AllocationFault.WrongResult => return "WrongResult"
         AllocationFault.MissingCompareFlags => return "MissingCompareFlags"
+        AllocationFault.UnsavedRegister => return "UnsavedRegister"
     }
 }
 
-// What a register holds between a call and the definition of a later
-// lane of its result.
-const CALL_LANE: u32 = u32.MAX - 1
+// What a register holds that a later row only names: a parameter's before
+// its row, or a call's later result lane until its own.
+const ARRIVING: u32 = u32.MAX - 1
 
 // A spill slot's one write: at instruction `inst`, its after-edit `edit`;
 // `entry`: a parameter's slot, written by each jump to its block.
@@ -186,7 +190,15 @@ pub fn (x: Allocator).check(m: Func) !AllocationFault {
         queue: List<u32>.new(),
     }
     if n != 0 {
-        flow.states[0] = unknown_regs()
+        // A parameter's register holds it from the start: no edit may write
+        // one before its row.
+        var entry: Regs = unknown_regs()
+        for i in m.insts[usize(c.first[0])..<usize(c.end[0])] {
+            if i.op.is_parameter() {
+                entry.of[usize(fixed_of(i.dst))] = ARRIVING
+            }
+        }
+        flow.states[0] = entry
         flow.queued[0] = true
         flow.queue->push(0)
     }
@@ -223,6 +235,7 @@ pub fn (x: Allocator).check(m: Func) !AllocationFault {
                     (fixed != null && fixed.n != r)
                     || r == NO_PREG
                     || regs.of[usize(r)] != u.value.index
+                    || (fixed == null && !m.in_class(env, u.value.index, r))
                 ) {
                     return AllocationFault.WrongOperand
                 }
@@ -237,10 +250,13 @@ pub fn (x: Allocator).check(m: Func) !AllocationFault {
             var part: usize = at + 1
             for part < usize(c.end[k]) && m.insts[part].op.is_call_part() {
                 let d: ?Operand = m.insts[part].dst
-                regs.of[usize(fixed_of(d))] = CALL_LANE
+                regs.of[usize(fixed_of(d))] = ARRIVING
                 part += 1
             }
-            if i.op.is_call_part() && regs.of[usize(fixed_of(i.dst))] != CALL_LANE {
+            if (
+                (i.op.is_call_part() || i.op.is_parameter())
+                && regs.of[usize(fixed_of(i.dst))] != ARRIVING
+            ) {
                 return AllocationFault.WrongResult
             }
             let exit: ?BlockId = i.op.exit_target()
@@ -253,6 +269,12 @@ pub fn (x: Allocator).check(m: Func) !AllocationFault {
                 let fixed: ?Preg = d.fixed
                 if fixed != null && fixed.n != r {
                     return AllocationFault.WrongResult
+                }
+                if fixed == null && !m.in_class(env, d.value.index, r) {
+                    return AllocationFault.WrongResult
+                }
+                if (s.written & reg_bit(r)) == 0 {
+                    return AllocationFault.UnsavedRegister
                 }
                 if m.reuses_first(i.op) && r != inputs[0] {
                     for other in inputs[1..] {
@@ -316,6 +338,11 @@ pub fn (x: Allocator).check(m: Func) !AllocationFault {
     }
 }
 
+// Whether register `r` is one that values like `v` live in.
+fn (m: Func).in_class(env: abi::RegEnv, v: u32, r: u8) bool {
+    return (env.classes[usize(lane_float(m.types[usize(v)]))] & reg_bit(r)) != 0
+}
+
 fn (op: Op).is_call_part() bool {
     match op {
         Op.CallPart => return true
@@ -323,9 +350,16 @@ fn (op: Op).is_call_part() bool {
     }
 }
 
+fn (op: Op).is_parameter() bool {
+    match op {
+        Op.Parameter => return true
+        _ => return false
+    }
+}
+
 fn fixed_of(d: ?Operand) u8 {
     if d == null || d.fixed == null {
-        panic("a call's later lane is defined in its fixed register")
+        panic("a parameter or a call's later lane is defined in its fixed register")
     }
     return d.fixed.n
 }
@@ -356,6 +390,23 @@ fn (x: Allocator).check_edits(
     for j in usize(run.start)..<usize(run.end()) {
         let e: Edit = s.edits[j]
         let a = usize(e.a)
+        let writes: u64
+        match e.kind {
+            // One of a register to itself is a store that nothing reads.
+            EditKind.Move => {
+                if u32(e.a) == e.data {
+                    writes = 0
+                } else {
+                    writes = reg_bit(e.a)
+                }
+            }
+            EditKind.Reload, EditKind.Remat => writes = reg_bit(e.a)
+            EditKind.Swap => writes = reg_bit(e.a) | reg_bit(u8(e.data))
+            _ => writes = 0
+        }
+        if (writes & ~s.written) != 0 {
+            return AllocationFault.UnsavedRegister
+        }
         match e.kind {
             EditKind.Move => regs.of[a] = regs.of[usize(e.data)]
             EditKind.Swap => {

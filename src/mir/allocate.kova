@@ -336,6 +336,15 @@ struct BlockScan {
     active: u64,
     globals: u64,
     avoid: u64,
+    // The block's index, whether a turn of a loop runs it, and whether the
+    // target's operations write their first input.
+    k: usize,
+    hot: bool,
+    reuses: bool,
+    // The registers that rows just after this one define with no input: the
+    // body's parameters and a call's later result lanes, which hold their
+    // values before that.
+    arriving: u64,
     rare: bool,
     kept: u64,
     owners: [64]u32,
@@ -391,12 +400,31 @@ fn (z: BlockScan).enter(s: mut Scan) {
     }
 }
 
+// Bring `r`'s value back after the instruction by `e`, or, where this
+// instruction moved another register's value to `r`, back there and nowhere
+// else.
+fn (z: mut BlockScan)->bring_back(e: Edit, r: u8) {
+    var back: Edit = e
+    var at: usize = z.nr
+    for k in 0..<z.nr {
+        let earlier: Edit = z.restores[k]
+        if earlier.kind == EditKind.Move && earlier.data == u32(r) {
+            back.a = earlier.a
+            at = k
+        }
+    }
+    z.restores[at] = back
+    if at == z.nr {
+        z.nr += 1
+    }
+}
+
+// Take register `r` from its value, loaded back after the instruction.
 fn (z: mut BlockScan)->cut(s: mut Scan, r: u8) bool {
     if z.full && (z.globals & reg_bit(r)) != 0 {
         return false
     }
-    z.restores[z.nr] = z.refill(mut s, r)
-    z.nr += 1
+    z->bring_back(z.refill(mut s, r), r)
     s.info[usize(z.owners[usize(r)])].reg = NO_PREG
     z.active &= ~reg_bit(r)
     return true
@@ -452,6 +480,83 @@ fn (z: mut BlockScan)->choose(s: mut Scan, bank: u64, exclude: u64) u8 {
     return victim
 }
 
+// What the rows from a value's definition up to row `n` say of the registers
+// it could take there. `busy`: those another value is pinned to on the way, or
+// a row writes. `wish`: the one a pinned use of its own reads it in, or its
+// definition makes it in.
+struct Way {
+    busy: u64,
+    wish: u64,
+}
+
+// How far back `way` looks, in rows: past it a register counts as free.
+const WAY: usize = 32
+
+fn (s: Scan).way(m: Input, a: Assigned, v: u32, n: usize) Way {
+    let i: Info = s.info[usize(v)]
+    let def = usize(i.at)
+    var w = Way{ busy: 0, wish: 0 }
+    var at: usize = n
+    for at > def + 1 && at + WAY > n {
+        at -= 1
+        let writes: u64 = a.writes[at]
+        if writes != 0 {
+            let row: Row = m.rows[at]
+            let held_pins: u64 = row.own_pins(m.uses(row.src), v)
+            w.busy |= writes & ~held_pins
+            w.wish |= held_pins
+        }
+    }
+    if at == def + 1 && i.made != NO_PREG {
+        w.wish |= reg_bit(i.made)
+    }
+    return w
+}
+
+// In full mode, a free register for `v`, which this block defines, that
+// nothing on the way from its definition to row `n` takes from it, or
+// `NO_PREG`.
+fn (z: BlockScan).clear_way(
+    s: Scan,
+    m: Input,
+    a: Assigned,
+    v: u32,
+    n: usize,
+    bank: u64,
+    exclude: u64,
+) u8 {
+    let w: Way = s.way(m, a, v, n)
+    var free: u64 = z.pool & bank & ~exclude & ~z.active & ~z.arriving & ~w.busy
+    if !z.hot {
+        // Elsewhere a preserved register costs the prologue more than a load.
+        free &= z.clobbers | z.kept | s.written
+    }
+    let seg = Segment{ g: 0, start: write_at(usize(s.info[usize(v)].at)), end: write_at(n) }
+    if (free & z.avoid) != 0 {
+        free &= ~a.through_mask[z.k]
+        free = a.forbid_partials(z.k, seg, free)
+    }
+    if free == 0 {
+        return NO_PREG
+    }
+    if (free & w.wish) != 0 {
+        return low_bit(free & w.wish)
+    }
+    // The register of a two-address definition's first input, which ends there.
+    let def: Row = m.rows[usize(s.info[usize(v)].at)]
+    if z.reuses && def.reuses_first() {
+        let first: Use = m.operands[usize(def.src.start)]
+        let r: u8 = s.info[usize(first.value)].reg
+        if first.fixed == NO_PREG && r != NO_PREG && (free & reg_bit(r)) != 0 {
+            return r
+        }
+    }
+    if (free & ~z.avoid) != 0 {
+        free &= ~z.avoid
+    }
+    return prefer(free, z.clobbers)
+}
+
 fn (z: mut BlockScan)->bind(s: mut Scan, v: u32, r: u8) {
     s.info[usize(v)].reg = r
     z.active |= reg_bit(r)
@@ -466,17 +571,70 @@ fn (z: mut BlockScan)->leave(s: mut Scan) {
     }
 }
 
-fn (z: mut BlockScan)->activate(s: mut Scan, a: Act) bool {
-    if (z.active & reg_bit(a.reg)) != 0 {
-        if z.owners[usize(a.reg)] == a.value {
+// Take register `r` from its value for row `n`, `i`, and the rows above. In
+// full mode a local goes to a free register of its own there, as a move back
+// after the row costs less than a store and a load; else to its slot.
+fn (z: mut BlockScan)->give_way(
+    s: mut Scan,
+    m: Input,
+    b: Body,
+    a: Assigned,
+    i: Row,
+    n: usize,
+    r: u8,
+) bool {
+    let v: u32 = z.owners[usize(r)]
+    let info: Info = s.info[usize(v)]
+    if (
+        z.full
+        && v != i.dst
+        && info.spill == NONE
+        && info.block == i.block
+        && (z.globals & reg_bit(r)) == 0
+    ) {
+        // The row and its edits read and write none of `h`, so it holds `v`
+        // across it: `clear_way` passes by the registers of the row's other
+        // inputs, which are active, or a global's until this row.
+        var taken: u64 = i.clobbers | i.fixed_def()
+        if i.dst != NONE && s.info[usize(i.dst)].reg != NO_PREG {
+            taken |= reg_bit(s.info[usize(i.dst)].reg)
+        }
+        for u in m.uses(i.src) {
+            if u.fixed != NO_PREG {
+                taken |= reg_bit(u.fixed)
+            }
+        }
+        let bank: u64 = b.banks[usize(m.bank[usize(v)])]
+        let h: u8 = z.clear_way(s, m, a, v, n, bank, taken)
+        if h != NO_PREG {
+            z->bring_back(Edit{ kind: EditKind.Move, a: r, data: u32(h) }, r)
+            z.active &= ~reg_bit(r)
+            z->bind(mut s, v, h)
             return true
         }
-        if !z->cut(mut s, a.reg) {
+    }
+    return z->cut(mut s, r)
+}
+
+fn (z: mut BlockScan)->activate(
+    s: mut Scan,
+    m: Input,
+    b: Body,
+    a: Assigned,
+    i: Row,
+    n: usize,
+    act: Act,
+) bool {
+    if (z.active & reg_bit(act.reg)) != 0 {
+        if z.owners[usize(act.reg)] == act.value {
+            return true
+        }
+        if !z->give_way(mut s, m, b, a, i, n, act.reg) {
             return false
         }
     }
-    z->bind(mut s, a.value, a.reg)
-    z.globals |= reg_bit(a.reg)
+    z->bind(mut s, act.value, act.reg)
+    z.globals |= reg_bit(act.reg)
     return true
 }
 
@@ -809,6 +967,10 @@ fn (s: mut Scan)->local(m: Input, b: Body, full: bool, l: Live, a: Assigned) boo
         active: 0,
         globals: 0,
         avoid: 0,
+        k: 0,
+        hot: false,
+        reuses: b.two_address,
+        arriving: 0,
         rare: false,
         kept: 0,
         owners: [64]u32.filled(0),
@@ -890,13 +1052,18 @@ fn (s: mut Scan)->local(m: Input, b: Body, full: bool, l: Live, a: Assigned) boo
                 act = usize(a.act_start[k])
                 act_end = usize(a.act_start[k + 1])
                 z.avoid = a.block_regs[k]
+                z.k = k
+                z.hot = l.call_weight[k] > 64
                 z.rare = l.call_weight[k] < 64
             }
         }
         let operands: []Use = m.uses(i.src)
+        if i.kind != OTHER || i.fixed == NO_PREG || operands.len() != 0 || i.clobbers != 0 {
+            z.arriving = 0
+        }
         z.nr = 0
         for full && act < act_end && usize(a.acts[act].at) == n && !a.acts[act].late {
-            if !z->activate(mut s, a.acts[act]) {
+            if !z->activate(mut s, m, b, a, i, n, a.acts[act]) {
                 return false
             }
             act += 1
@@ -913,7 +1080,7 @@ fn (s: mut Scan)->local(m: Input, b: Body, full: bool, l: Live, a: Assigned) boo
             dst_home = s.info[dst].reg
             if dst_home == NO_PREG && s.info[dst].spill == NONE && i.can_skip() {
                 for full && act < act_end && usize(a.acts[act].at) == n {
-                    if !z->activate(mut s, a.acts[act]) {
+                    if !z->activate(mut s, m, b, a, i, n, a.acts[act]) {
                         return false
                     }
                     act += 1
@@ -958,15 +1125,23 @@ fn (s: mut Scan)->local(m: Input, b: Body, full: bool, l: Live, a: Assigned) boo
             saved = 0
         }
         var conflicts: u64 = z.active & ~saved & (fixed | i.clobbers | i.fixed_def())
+        if conflicts != 0 {
+            // An input stays in the register it is pinned to.
+            for u in operands {
+                if u.fixed != NO_PREG && z.owners[usize(u.fixed)] == u.value {
+                    conflicts &= ~reg_bit(u.fixed) | i.clobbers | i.fixed_def()
+                }
+            }
+        }
         for conflicts != 0 {
             let r: u8 = prefer(conflicts, z.clobbers)
-            if !z->cut(mut s, r) {
+            conflicts &= ~reg_bit(r)
+            if !z->give_way(mut s, m, b, a, i, n, r) {
                 return false
             }
-            conflicts &= ~reg_bit(r)
         }
         for full && act < act_end && usize(a.acts[act].at) == n {
-            if !z->activate(mut s, a.acts[act]) {
+            if !z->activate(mut s, m, b, a, i, n, a.acts[act]) {
                 return false
             }
             act += 1
@@ -1081,6 +1256,9 @@ fn (s: mut Scan)->local(m: Input, b: Body, full: bool, l: Live, a: Assigned) boo
             if r == NO_PREG && crossed {
                 r = z.preserved(s, bank, taken)
             }
+            if r == NO_PREG && full && v.block == i.block && v.spill == NONE {
+                r = z.clear_way(s, m, a, u.value, n, bank, taken)
+            }
             if r == NO_PREG && !full && v.block == i.block && v.made != NO_PREG {
                 // Where it was made it needs no move, and no load after the
                 // definitions fixed to other registers.
@@ -1160,6 +1338,7 @@ fn (s: mut Scan)->local(m: Input, b: Body, full: bool, l: Live, a: Assigned) boo
             }
         }
         z.restore(mut s)
+        z.arriving |= i.fixed_def()
         s.points[n] = Point{
             before: Span{ start: u32(before), size: u32(after - before) },
             after: Span{ start: u32(after), size: u32(s.edits.len() - after) },

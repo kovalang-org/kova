@@ -101,10 +101,6 @@ fn (op: Shift).x86_shift() abi::X86Shift {
     }
 }
 
-fn (op: Shift).rotates() bool {
-    return op == Shift.RotateLeft || op == Shift.RotateRight
-}
-
 fn (op: FloatOp).x86_float_op() abi::X86FloatAlu {
     match op {
         FloatOp.Add => return abi::X86FloatAlu.Add
@@ -1050,7 +1046,9 @@ fn (w: mut Emitter)->compare(m: Func, cmp: Compare, src: []u8) {
     let lhs: abi::X86Reg = x86_reg(src[0])
     if cmp.imm != null {
         let rhs: i32 = cmp.imm
-        if rhs == 0 && (cmp.cond == Cond.Equal || cmp.cond == Cond.NotEqual) {
+        if cmp.bits {
+            w.e->test_imm(lhs, u32(rhs))
+        } else if rhs == 0 && (cmp.cond == Cond.Equal || cmp.cond == Cond.NotEqual) {
             w.e->alu(abi::X86Alu.Test, lhs, lhs, abi::X86Width.Qword)
         } else {
             w.e->alu_imm(abi::X86Alu.Compare, lhs, rhs, abi::X86Width.Qword)
@@ -1232,7 +1230,7 @@ fn (int: IntLane).int_max_exponent() u32 {
     return u32(int.bits)
 }
 
-fn (w: mut Emitter)->conversion_exit(from: Lane, to: Lane, failure: BlockId) {
+fn (w: mut Emitter)->conversion_exit(from: Lane, to: Lane, failure: BlockId, src: []u8) {
     if to == core::Lane.F32 {
         // Fail where rounds_to_infinity <= |bits| < infinity, unsigned:
         // doubling drops the sign, then one subtraction tests the range.
@@ -1286,21 +1284,31 @@ fn (w: mut Emitter)->conversion_exit(from: Lane, to: Lane, failure: BlockId) {
         return
     }
     let source: IntLane = int_of(from)
-    // The source's least value is below the target's: a signed source into
-    // an unsigned target, or into a narrower signed one.
-    if source.signed && (!int.signed || source.bits > int.bits) {
-        w.e->imm(x86_reg(X86_RCX), int.int_min_bits())
-        w.e->alu(abi::X86Alu.Compare, x86_reg(X86_RAX), x86_reg(X86_RCX), abi::X86Width.Qword)
-        w->jump(failure, abi::X86Condition.Less)
-    }
-    if source.int_max_exponent() > int.int_max_exponent() {
-        w.e->imm(x86_reg(X86_RCX), int.int_max_bits())
-        w.e->alu(abi::X86Alu.Compare, x86_reg(X86_RAX), x86_reg(X86_RCX), abi::X86Width.Qword)
-        if source.signed {
+    let value: abi::X86Reg = x86_reg(src[0])
+    let above: bool = source.int_max_exponent() > int.int_max_exponent()
+    if source.signed && int.signed {
+        if source.bits > int.bits {
+            let least: i32 = i32(i64.wrap(int.int_min_bits()))
+            w.e->alu_imm(abi::X86Alu.Compare, value, least, abi::X86Width.Qword)
+            w->jump(failure, abi::X86Condition.Less)
+            let most = i32(int.int_max_bits())
+            w.e->alu_imm(abi::X86Alu.Compare, value, most, abi::X86Width.Qword)
             w->jump(failure, abi::X86Condition.Greater)
-        } else {
-            w->jump(failure, abi::X86Condition.Above)
         }
+    } else if above && int.bits < 64 {
+        // Unsigned, a negative source is above every bound too.
+        if src.len() == 2 {
+            w.e->alu(abi::X86Alu.Compare, value, x86_reg(src[1]), abi::X86Width.Qword)
+        } else {
+            let most = i32(int.int_max_bits())
+            w.e->alu_imm(abi::X86Alu.Compare, value, most, abi::X86Width.Qword)
+        }
+        w->jump(failure, abi::X86Condition.Above)
+    } else if above || source.signed {
+        // Into 64 bits, or a negative value into an unsigned type: the sign
+        // decides.
+        w.e->alu(abi::X86Alu.Test, value, value, abi::X86Width.Qword)
+        w->jump(failure, abi::X86Condition.Less)
     }
 }
 
@@ -1398,9 +1406,10 @@ fn (w: mut Emitter)->dispatch(m: Func, sw: Switch, src: []u8, next: u32) {
     let index: u8 = src[0]
     match sw.dispatch {
         Dispatch.Search => {
-            // A wide key compares through r11, so the key moves out of it.
+            // A wide case compares through r11, so the key moves out of it.
+            // The switch then declares both scratch registers.
             let key: u8
-            if index == X86_R11 {
+            if index == X86_R11 && (w.e.write_mask & reg_bit(X86_R11)) != 0 {
                 key = X86_R10
                 w.e->mov(x86_reg(X86_R10), x86_reg(X86_R11))
             } else {
@@ -1556,12 +1565,27 @@ fn (m: Func).canonical_result(i: Inst) bool {
         // clear; a signed one's are its first operand's.
         Op.AluMem => return unsigned
         // Bits shifted in as the type's extension, or a 32-bit rotate's write.
-        Op.Shift => return op.kind.shift_canonical(unsigned, u32_form)
-        Op.ShiftImm => return op.kind.shift_canonical(unsigned, u32_form)
+        Op.Shift => return u32_form || op.kind.shift_canonical(unsigned, u32_form)
+        Op.ShiftImm => {
+            return (
+                (u32_form && m.shift_imm_width(i, op.kind, op.count) == abi::X86Width.Dword)
+                || op.kind.shift_canonical(unsigned, u32_form)
+            )
+        }
         // A conversion that keeps the bits only copies a canonical value.
         Op.Canonical => return same_bits(m.types[usize(m.uses(i)[0].value.index)], op.lane)
         _ => panic("a canonical result's operation")
     }
+}
+
+// The width a shift by `count` runs at: `shift_bits`, but 64 bits for a count
+// they don't hold.
+fn (m: Func).shift_imm_width(i: Inst, kind: Shift, count: u8) abi::X86Width {
+    let bits: u32 = kind.shift_bits(int_of(m.dst_lane(i)))
+    if !kind.rotates() && u32(count) >= bits {
+        return abi::X86Width.Qword
+    }
+    return width_of(bits)
 }
 
 fn (kind: Shift).shift_canonical(unsigned: bool, u32_form: bool) bool {
@@ -1793,37 +1817,32 @@ fn (w: mut Emitter)->insts(
             Op.Div => w->divide(op.remainder, op.signed, op.wraps)
             // A rotate is of its type's width: the bits above it would rotate in.
             Op.Shift => {
-                if op.kind.rotates() {
-                    let bits = u32(int_of(m.dst_lane(inst)).bits)
-                    w.e->shift(op.kind.x86_shift(), x86_reg(X86_RAX), width_of(bits), null)
-                } else {
-                    w.e->shift(op.kind.x86_shift(), x86_reg(X86_RAX), abi::X86Width.Qword, null)
+                let bits: u32 = op.kind.shift_bits(int_of(m.dst_lane(inst)))
+                if src[1] != X86_RCX || (dst == X86_RCX && src[0] != X86_RCX) {
+                    panic("core: a shift's amount is in rcx until it has run")
                 }
+                w.e->mov(x86_reg(dst), x86_reg(src[0]))
+                w.e->shift(op.kind.x86_shift(), x86_reg(dst), width_of(bits), null)
             }
             Op.ShiftImm => {
                 w.e->mov(x86_reg(dst), x86_reg(src[0]))
-                if op.kind.rotates() {
-                    let bits = u32(int_of(m.dst_lane(inst)).bits)
-                    w.e->shift(op.kind.x86_shift(), x86_reg(dst), width_of(bits), op.count)
-                } else {
-                    w.e->shift(op.kind.x86_shift(), x86_reg(dst), abi::X86Width.Qword, op.count)
-                }
+                let width: abi::X86Width = m.shift_imm_width(inst, op.kind, op.count)
+                w.e->shift(op.kind.x86_shift(), x86_reg(dst), width, op.count)
             }
             Op.ExitNonzero => {
                 w.e->alu(abi::X86Alu.Test, x86_reg(src[0]), x86_reg(src[0]), abi::X86Width.Qword)
                 w->jump(op.failure, abi::X86Condition.Equal)
             }
-            Op.ExitConversion => w->conversion_exit(op.from, op.to, op.failure)
+            Op.ExitConversion => w->conversion_exit(op.from, op.to, op.failure, src)
             Op.ExitLimit => {
                 let bound: ?i32 = i32.checked(op.bound)
                 if bound != null {
                     w.e->alu_imm(abi::X86Alu.Compare, x86_reg(src[0]), bound, abi::X86Width.Qword)
                 } else {
-                    w.e->imm(x86_reg(X86_RCX), op.bound)
                     w.e->alu(
                         abi::X86Alu.Compare,
-                        x86_reg(X86_RAX),
-                        x86_reg(X86_RCX),
+                        x86_reg(src[0]),
+                        x86_reg(src[1]),
                         abi::X86Width.Qword,
                     )
                 }

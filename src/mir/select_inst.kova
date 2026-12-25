@@ -257,6 +257,39 @@ fn (s: Selector).literal_second(g: core::Graph, ty: Lane, cmp: IntComparison) In
     return IntComparison{ op: swapped(cmp.op), pair: [y, x] }
 }
 
+// `(x & mask) == 0` or `!= 0` as one test of `x`, where nothing else reads
+// the masked value, which is then not written: `mask` a literal below 2^31,
+// so that the flags are those of comparing the masked value with zero.
+fn (s: Selector).masked_zero(g: core::Graph, ty: Lane, cmp: IntComparison) ?Selected {
+    if !s.rules.test_mask || !s.facts || lane_float(ty) {
+        return null
+    }
+    let cond: Cond = int_cond(ty, cmp.op)
+    if (
+        (cond != Cond.Equal && cond != Cond.NotEqual)
+        || usize(cmp.pair[0].index) >= s.uses.len()
+        || s.uses[usize(cmp.pair[0].index)] != 1
+        || s.canonical_value(g, cmp.pair[1], ty) != 0
+    ) {
+        return null
+    }
+    let def: core::Op = s.def(g, cmp.pair[0]) ?? core::Op.Pnull
+    match def {
+        core::Op.Arithmetic => {
+            let mask: ?i32 = s.canonical_immediate(g, def.pair[1], ty)
+            if def.kind != core::Arithmetic.BitAnd || mask == null || mask < 0 {
+                return null
+            }
+            return Selected{
+                op: Compare{ cond: cond, imm: mask, bits: true, .. },
+                uses: [in_reg(def.pair[0]), no_operand(), no_operand()],
+                n: 1,
+            }
+        }
+        _ => return null
+    }
+}
+
 fn (s: mut Selector)->int_compare(
     m: mut Func,
     g: core::Graph,
@@ -264,6 +297,10 @@ fn (s: mut Selector)->int_compare(
     written: IntComparison,
 ) Selected {
     var cmp: IntComparison = s.literal_second(g, ty, written)
+    let masked: ?Selected = s.masked_zero(g, ty, cmp)
+    if masked != null {
+        return masked
+    }
     var imm: ?i32 = s.rules.compare.immediate(s.canonical_immediate(g, cmp.pair[1], ty))
     // A memory operand goes second, but before an immediate.
     if imm == null && s.sunk(cmp.pair[0]) == Sink.Memory {
@@ -280,7 +317,7 @@ fn (s: mut Selector)->int_compare(
     if loaded != null {
         let o: Operands = s->memory_operand(mut m, g, cmp.pair[loaded])
         var sel = Selected{
-            op: Compare{ cond: int_cond(ty, cmp.op), imm: imm, mem: o.mem, again: false },
+            op: Compare{ cond: int_cond(ty, cmp.op), imm: imm, mem: o.mem, .. },
             uses: [no_operand(), no_operand(), no_operand()],
             n: 0,
         }
@@ -302,7 +339,7 @@ fn (s: mut Selector)->int_compare(
         n = 2
     }
     return Selected{
-        op: Compare{ cond: int_cond(ty, cmp.op), imm: imm, mem: null, again: false },
+        op: Compare{ cond: int_cond(ty, cmp.op), imm: imm, .. },
         uses: [in_reg(cmp.pair[0]), in_reg(cmp.pair[1]), no_operand()],
         n: n,
     }
@@ -366,7 +403,7 @@ fn (s: Selector).same_flags(m: Func, sel: Selected, arms: [2]ValueId, ordered: b
     if d != null && d.value != arms[0] && d.value != arms[1] {
         return false
     }
-    if c.mem != null || sel.op.mem != null || c.imm != sel.op.imm {
+    if c.mem != null || sel.op.mem != null || c.imm != sel.op.imm || c.bits != sel.op.bits {
         return false
     }
     let uses: []Operand = m.uses(last)
@@ -799,6 +836,51 @@ fn (s: mut Selector)->select_inst(
     }
 }
 
+// The value whose low bits are the amount of a shift of `int` by `v`: past a
+// mask or a remainder that keeps every bit the instruction reads
+// (`shift_bits`; it ignores those above), and conversions, which all keep an
+// integer's low byte. A mask something else reads too stays, as the value
+// under it would then need a register of its own. No producer passed here is
+// sunk: a mask's or a remainder's literal keeps its operand out of memory.
+fn (s: Selector).shift_amount(g: core::Graph, op: Shift, int: IntLane, v: ValueId) ValueId {
+    if !s.facts {
+        return v
+    }
+    let read: u64 = u64(op.shift_bits(int)) - 1
+    var x: ValueId = v
+    for s.uses[usize(x.index)] == 1 {
+        let def: ?core::Op = s.def(g, x)
+        if def == null {
+            break
+        }
+        match def {
+            core::Op.Convert => {
+                match g.lane(def.value) {
+                    Lane.Int => x = def.value
+                    _ => break
+                }
+            }
+            core::Op.Arithmetic => {
+                let k: u64 = s.integer_literal(g, def.pair[1]) ?? 0
+                let keeps: bool
+                match def.kind {
+                    core::Arithmetic.BitAnd => keeps = (k & read) == read
+                    core::Arithmetic.Rem => {
+                        keeps = is_pow2(k) && k > read && !int_of(g.lane(x)).signed
+                    }
+                    _ => keeps = false
+                }
+                if !keeps {
+                    break
+                }
+                x = def.pair[0]
+            }
+            _ => break
+        }
+    }
+    return x
+}
+
 fn (s: mut Selector)->select_arithmetic(m: mut Func, g: core::Graph, i: core::Inst) {
     let result: ValueId = i.result ?? NO_RESULT
     // Written in place by the store that reads it.
@@ -927,45 +1009,29 @@ fn (s: mut Selector)->select_arithmetic(m: mut Func, g: core::Graph, i: core::In
                 core::Arithmetic.Rotr => shift = Shift.RotateRight
                 _ => {}
             }
-            if shift == Shift.RotateLeft || shift == Shift.RotateRight {
-                let count: ?u64 = s.integer_literal(g, pair[1])
-                if count != null {
-                    s.add1(
-                        mut m,
-                        Op.ShiftImm{ kind: shift, count: u8(count & (u64(int.bits) - 1)) },
-                        in_reg(pair[0]),
-                        dst,
-                        0,
-                    )
-                } else {
-                    s.add2(
-                        mut m,
-                        Op.Shift{ kind: shift },
-                        s.use_of(Form.Shift, 0, pair[0]),
-                        s.use_of(Form.Shift, 1, pair[1]),
-                        s.def_of(Form.Shift, result),
-                        s.clobbers_of(Form.Shift),
-                    )
+            var count: ?u8 = null
+            if shift.rotates() {
+                let k: ?u64 = s.integer_literal(g, pair[1])
+                if k != null {
+                    count = u8(k & (u64(int.bits) - 1))
                 }
-                return
+            } else {
+                let k: ?i32 = s.displacement(g, pair[1])
+                if k != null {
+                    count = u8.wrap(k)
+                }
             }
-            let count: ?i32 = s.displacement(g, pair[1])
             if count != null {
-                s.add1(
-                    mut m,
-                    Op.ShiftImm{ kind: shift, count: u8.wrap(count) },
-                    in_reg(pair[0]),
-                    dst,
-                    0,
-                )
+                let op = Op.ShiftImm{ kind: shift, count: count }
+                s.add1(mut m, op, in_reg(pair[0]), dst, 0)
             } else {
                 s.add2(
                     mut m,
                     Op.Shift{ kind: shift },
                     s.use_of(Form.Shift, 0, pair[0]),
-                    s.use_of(Form.Shift, 1, pair[1]),
-                    s.def_of(Form.Shift, result),
-                    s.clobbers_of(Form.Shift),
+                    s.use_of(Form.Shift, 1, s.shift_amount(g, shift, int, pair[1])),
+                    dst,
+                    0,
                 )
             }
         }
@@ -1096,7 +1162,7 @@ fn (s: mut Selector)->select_select(m: mut Func, g: core::Graph, i: core::Inst, 
         } else {
             s.add0(
                 mut m,
-                Op.Compare{ cmp: Compare{ cond: set.op.cond, imm: null, mem: null, again: true } },
+                Op.Compare{ cmp: Compare{ cond: set.op.cond, again: true, .. } },
                 in_reg(arm_values[k]),
             )
         }

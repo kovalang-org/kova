@@ -123,8 +123,24 @@ fn fixed_uses(uses: []Use, except: u32) u64 {
     return mask
 }
 
-fn (i: Row).forbidden(uses: []Use, v: u32, seg: Segment, at: usize, writes: u64) u64 {
+// The registers `v` is pinned to here that keep it: an instruction only reads
+// a pinned input, unless it names the register as its result's or a clobber.
+fn (i: Row).own_pins(uses: []Use, v: u32) u64 {
+    var mask: u64 = 0
+    for u in uses {
+        if u.value == v && u.fixed != NO_PREG {
+            mask |= reg_bit(u.fixed)
+        }
+    }
+    return mask & ~(i.fixed_def() | i.clobbers)
+}
+
+fn (i: Row).forbidden(uses: []Use, v: u32, seg: Segment, at: usize, blocked: u64) u64 {
     let pos: u32 = write_at(at)
+    var writes: u64 = blocked
+    if writes != 0 {
+        writes &= ~i.own_pins(uses, v)
+    }
     if seg.start == pos {
         if i.fixed == NO_PREG {
             return writes
@@ -463,9 +479,40 @@ fn (a: mut Assigned)->save_global(
     return true
 }
 
+// `touched`, block `k`'s pinned and written registers, less those of `pins`
+// only uses of `v` itself pin there.
+fn (a: Assigned).touched_by_others(
+    m: Input,
+    c: Cfg,
+    k: usize,
+    v: u32,
+    touched: u64,
+    pins: u64,
+) u64 {
+    var left: u64 = touched & pins
+    for at in usize(c.first[k])..<usize(c.end[k]) {
+        let writes: u64 = a.writes[at] & left
+        if writes != 0 {
+            let i: Row = m.rows[at]
+            left &= ~writes | i.own_pins(m.uses(i.src), v)
+            if left == 0 {
+                break
+            }
+        }
+    }
+    return touched & ~left
+}
+
 // Null means a dead global: keep its slot but don't ask the rare-call pass.
 fn (a: Assigned).candidates(m: Input, b: Body, l: Live, g: usize, bi: usize, v: u32) ?u64 {
     var candidates: u64 = b.pool & b.banks[bi]
+    // The registers its own uses are pinned to.
+    var pins: u64 = 0
+    for h in a.hints[usize(a.hint_start[g])..<usize(a.hint_start[g + 1])] {
+        if h.fixed {
+            pins |= reg_bit(u8(h.value))
+        }
+    }
     for x in a.by_global[usize(a.by_global_start[g])..<usize(a.by_global_start[g + 1])] {
         let seg: Segment = l.segs[usize(x)]
         let k = usize(a.seg_block[usize(x)])
@@ -477,7 +524,11 @@ fn (a: Assigned).candidates(m: Input, b: Body, l: Live, g: usize, bi: usize, v: 
             if a.through_count[k][bi] + 1 > a.pressure[k].slack[bi] {
                 return 0
             }
-            candidates &= ~(a.pressure[k].touched | a.partial_mask[k])
+            var touched: u64 = a.pressure[k].touched
+            if (candidates & touched & pins) != 0 {
+                touched = a.touched_by_others(m, l.cfg, k, v, touched, pins)
+            }
+            candidates &= ~(touched | a.partial_mask[k])
         } else {
             var fixed: u64 = 0
             for at in usize(seg.start / 4)..<(usize(seg.end / 4) + 1) {

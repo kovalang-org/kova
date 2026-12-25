@@ -438,3 +438,43 @@ test "a loop that ends its body is padded by its own length" {
         testing::expect(w.e.code.len() == 5)
     }
 }
+
+// `switch x { 1000, 5000, 9000, 77000 }`, a block each, with `x` in r11 at the switch.
+fn switch_on_r11(last: u64) List<u8> {
+    var g = core::Graph.new()
+    var p = core::Payloads.new()
+    g->start([core::WORD])
+    let arms: [5]BlockId = [g->block([]), g->block([]), g->block([]), g->block([]), g->block([])]
+    let keys: core::Run<u64> = p->add_keys([1000, 5000, 9000, last])
+    let targets: core::Run<BlockId> = p->add_targets(arms)
+    g->end(core::Term.Switch{ value: value_at(0), keys: keys, targets: targets })
+    for k in 0..<5 {
+        g->begin(arms[k])
+        let out: ValueId = word(mut g, u64(k))
+        g->end(core::Term.Ret{ value: out })
+    }
+    var m: Func = select_graph(
+        g,
+        p,
+        [core::WORD],
+        core::WORD,
+        Isa.X8664,
+        Options{ block_layout: true, .. },
+    )
+    for inst in m.insts {
+        match inst.op {
+            Op.Switch => m.operands[usize(inst.src.start)].fixed = x86(X86_R11)
+            _ => {}
+        }
+    }
+    return emitted(g, p, m, Mode.Full)
+}
+
+test "a switch's key leaves r11 only where a wide case compares through it" {
+    // cmp r11,1000
+    let narrow: [_]u8 = [0x49, 0x81, 0xfb, 0xe8, 0x03, 0, 0]
+    testing::expect(find(switch_on_r11(77000), narrow, 0) != null)
+    // mov r10,r11; the comparison reads r10
+    let wide: List<u8> = switch_on_r11(1 << 40)
+    testing::expect(find(wide, [0x4d, 0x89, 0xda], 0) != null && find(wide, narrow, 0) == null)
+}
