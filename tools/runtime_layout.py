@@ -19,11 +19,11 @@
   each in the file its subject has in the systems, so that any of them can be absent apart.
 - All of `core/` compiles over `os/sys.h` alone, making no code, for Windows on x86-64 and arm64 and for
   WebAssembly of 32 and 64 bits without threads: as a program's runtime, as a library's and each with
-  tasks that share a thread. So it names nothing of a system's but the exceptions `runtime_portable.c` lists, each of which
-  some reading must still use. It leaves a function to the system only by declaring it there, or, for the real
-  half of a subject a system may lack (`kova_real_*`), beside the subject. And it makes no 64-bit value a 32-bit
-  size without a cast, but in the files of `WIDE_SIZES`. This needs `clang`; without one the run says that it
-  left it out. `os/absent/` is read there too.
+  tasks that share a thread. So it names nothing of a system's, and `runtime_portable.c` may define and declare
+  only names of the runtime's own. It leaves a function to the system only by declaring it in `os/sys.h`, or, for
+  the real half of a subject a system may lack (`kova_real_*`), beside the subject. And it makes no 64-bit value a
+  32-bit size without a cast, but in the files of `WIDE_SIZES`. This needs `clang`; without one the run says that
+  it left it out. `os/absent/` is read there too.
 - There the entries are also held to the compiler's table (`runtime_entries.py`). On x86-64 Windows generated code has
   a calling convention that C there doesn't (`KOVA_ABI` in `os/sys.h`), so an entry without it is refused, and so is a
   pointer to generated code whose type lacks it, as an entry's parameter or in a record it reads.
@@ -90,6 +90,8 @@ READINGS = (
 )
 # The `core/` files that still make a 64-bit count a size without a cast, which cuts it where a size has 32 bits.
 WIDE_SIZES = {'sim.h'}
+# A name the source of those readings defines or declares.
+GIVEN = re.compile(r'^\s*#\s*define\s+(\w+)|^(?!\s*#)[^(;\n]*?\b(\w+)\s*(?:\[[^;\n]*)?[(;]', re.M)
 # The real half of a subject a system may lack, declared in the subject's own file of `core/` (`os/sys.h`).
 REAL = re.compile(r"'kova_(?:walk_)?real_")
 DIAGNOSTIC = re.compile(r'^(.+?):(\d+):\d+: (?:fatal )?(error|warning): (.*)$', re.M)
@@ -176,6 +178,10 @@ def absent(files):
 
 def portable(scratch, source=PORTABLE):
     """What Clang says against `source`, which reads `core/` on each system that isn't POSIX."""
+    given = [name for names in GIVEN.findall(code((ROOT / source).read_text(encoding='utf-8'))) for name in names if name]
+    if foreign := [name for name in given if not name.lower().startswith('kova_')]:
+        return [f'{source}: gives `core/` the name `{name}`, which isn\'t the runtime\'s: put what it is for behind os/sys.h'
+                for name in foreign]
     # The C standard's headers: the Windows kit's, and for WebAssembly musl's, whose integer types
     # are x86-64's, so Clang's own `stdint.h` and `limits.h` come first and alone (`-ffreestanding`).
     # `__STRICT_ANSI__` keeps musl's from declaring POSIX's names too.
@@ -197,7 +203,6 @@ def portable(scratch, source=PORTABLE):
         done = subprocess.run([*map(str, commands[triple]), *reading, '-std=gnu11', '-fsyntax-only', '-MD', '-MF', files,
                                '-ferror-limit=0', '-Wall', '-Wextra', '-Werror',
                                '-Wshorten-64-to-32', '-Wno-error=shorten-64-to-32',
-                               '-Wunused-macros', '-Wno-error=unused-macros',
                                '-Wundefined-internal', '-Wno-error=undefined-internal', '-Wno-unused-function', entries, '-Ilib/runtime', source],
                               cwd=ROOT, env=build_runtime.C_ENV, capture_output=True, text=True)
         said = [(path, int(line), kind, text) for path, line, kind, text in DIAGNOSTIC.findall(done.stderr)]
@@ -208,9 +213,8 @@ def portable(scratch, source=PORTABLE):
     jobs = [(triple, reading) for triple in commands for reading in READINGS]
     with ThreadPoolExecutor(4) as pool:
         readings = list(pool.map(read, enumerate(jobs)))
-    refused, wide, unused = {}, set(), []
+    refused, wide = {}, set()
     for triple, said, _ in readings:
-        unused.append({line for _, line, _, text in said if '-Wunused-macros' in text})
         for path, line, kind, text in said:
             cut = '-Wshorten-64-to-32' in text
             if cut:
@@ -232,9 +236,6 @@ def portable(scratch, source=PORTABLE):
         if any('-Wshorten-64-to-32' in what for what in refused):
             found.append('a size has 32 bits on wasm32: keep a 64-bit count in a `uint64_t`, or cast one that always fits a size')
         return found
-    lines = (ROOT / source).read_text(encoding='utf-8').splitlines()
-    for line in sorted(set.intersection(*unused)):
-        found.append(f'{source}:{line}: `core/` no longer uses `{lines[line - 1].split()[1]}`: delete the exception')
     found += [f'core/{name} no longer cuts a 64-bit count: take it out of WIDE_SIZES' for name in sorted(WIDE_SIZES - wide)]
     known = {p.relative_to(RUNTIME).as_posix() for folder in ('core', 'os/absent') for p in (RUNTIME / folder).glob('*.h')}
     found += [f'{name}: no reading includes it, so {source} should'

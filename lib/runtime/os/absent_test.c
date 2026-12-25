@@ -1,7 +1,8 @@
 // The runtime where the system lacks every subject it may (`os/sys.h`, "Subjects an OS may lack"), built over a
 // copy of `prelude.h` whose list names `os/absent/`'s files in place of the system's. Every name answers without
 // its subject, a failure or what `os/sys.h` promises and never a success it can't have had, and a simulated world
-// still has each. It uses the C standard's library alone, so any system can run it.
+// still has each. Nor can memory be denied there, so all of it runs on a checking heap that guards no block. It uses
+// the C standard's library alone, so any system can run it.
 #include "object.c"
 
 #include <stdio.h>
@@ -256,7 +257,32 @@ static void test_simulated_signals(void *w) {
     CHECK(kova_os_sim_signal(w, change, here) && !kova_os_sim_signal(w, interrupt, here));
 }
 
+// ── The checking heap, where memory can't be denied ─────────────────────────────────────────
+static bool filled(const uint8_t *p, uint8_t byte, size_t n) {
+    for (size_t i = 0; i < n; i++)
+        if (p[i] != byte) return false;
+    return true;
+}
+
+static void test_heap(void) {
+    static const size_t sizes[] = {1, 24, 4096, KOVA_HEAP_LARGE, (size_t)1 << 20, KOVA_HEAP_HELD_BYTES + 1};
+    for (size_t alignment = 16; alignment <= 65536; alignment *= 2)
+        for (size_t i = 0; i < sizeof sizes / sizeof *sizes; i++) {
+            const size_t n = sizes[i];
+            uint8_t *p = kova_resize_aligned(NULL, n, 1, here, alignment);
+            CHECK(((uintptr_t)p & (alignment - 1)) == 0);
+            memset(p, 5, n);
+            uint8_t *q = kova_resize_aligned(p, n + 1, 1, here, alignment);
+            CHECK(((uintptr_t)q & (alignment - 1)) == 0 && filled(q, 5, n));
+            // The old one is held, poisoned, unless it is larger than all that may be.
+            if (n < KOVA_HEAP_HELD_BYTES / 2) CHECK(q != p && filled(p, KOVA_HEAP_POISON, n));
+            free(q);
+        }
+    CHECK(kova_heap_guards == NULL && kova_heap_held_guarded == 0);
+}
+
 int main(void) {
+    CHECK(kova_heap_check_start());
     kova_start();
     // Over a system that has them, the calls below would change its files.
     CHECK(kova_os_cwd(&kept, here) == 4);
@@ -277,6 +303,15 @@ int main(void) {
     test_simulated_processes(w);
     test_simulated_signals(w);
     kova_os_sim_drop(w, here);
+    test_heap();
+    kova_drop_string(&kept);
+    CHECK(kova_heap_check_end());
+    // The report of a write to a freed block, which nothing stopped, isn't this suite's to print.
+    uint8_t *freed = kova_resize_aligned(NULL, 100, 1, here, 64);
+    free(freed);
+    CHECK(kova_heap_held_count > 0 && !kova_heap_written(freed, 100));
+    freed[99] = 1;
+    CHECK(kova_heap_written(freed, 100));
     if (failures != 0) {
         fprintf(stderr, "absent conformance: %d of %d checks failed\n", failures, checks);
         return 1;

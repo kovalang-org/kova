@@ -1113,8 +1113,10 @@ __attribute__((no_sanitize("address", "thread"))) static void fault_child(int ki
     sigaction(SIGSEGV, &before, NULL);
     sigaction(SIGBUS, &before, NULL);
     kova_sys_faults_start(fault_elsewhere);
-    volatile char *p = mmap(NULL, 4096, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if (p == MAP_FAILED) _exit(7);
+    volatile char *p = kova_sys_map(kova_sys_page(), 1);
+    if (p == NULL) _exit(7);
+    p[123] = 2;
+    if (!kova_sys_deny((void *)p, kova_sys_page())) _exit(7);
     fault_wanted = (uintptr_t)p + 123;
     errno = ENOTTY;
     p[123] = 1;
@@ -1163,6 +1165,70 @@ static void test_clocks(void) {
 }
 
 // ── Memory ──────────────────────────────────────────────────────────────────────────────────
+static bool filled(const uint8_t *p, uint8_t byte, size_t n) {
+    for (size_t i = 0; i < n; i++)
+        if (p[i] != byte) return false;
+    return true;
+}
+
+static void test_mappings(void) {
+    const size_t page = kova_sys_page();
+    CHECK(page >= 4096 && (page & (page - 1)) == 0);
+    // Aligned from less than a page to far more, zeroed, each its own from its first byte to its last.
+    uint8_t *maps[24];
+    int made = 0;
+    for (size_t alignment = 1; made < 24; alignment = alignment == (size_t)8 << 20 ? 1 : alignment * 2, made++) {
+        const size_t n = (size_t)(1 + made % 3) * page;
+        uint8_t *p = maps[made] = kova_sys_map(n, alignment);
+        CHECK(p != NULL && ((uintptr_t)p & (alignment - 1)) == 0 && ((uintptr_t)p & (page - 1)) == 0);
+        if (p == NULL) break;
+        CHECK(filled(p, 0, n));
+        memset(p, made + 1, n);
+    }
+    for (int i = 0; i < made; i++) {
+        const size_t n = (size_t)(1 + i % 3) * page;
+        CHECK(filled(maps[i], (uint8_t)(i + 1), n));
+        // Denied, none of it can be read, where the system says; it is unmapped either way. A write to
+        // such a mapping is `fault_child`'s.
+        if (i % 2 == 0) {
+            const bool says = !kova_sys_readable(UINTPTR_MAX & ~(uintptr_t)(page - 1));
+            CHECK(kova_sys_deny(maps[i], n));
+            if (says) CHECK(!kova_sys_readable((uintptr_t)maps[i]) && !kova_sys_readable((uintptr_t)maps[i] + n - 1));
+        }
+        kova_sys_unmap(maps[i], n);
+    }
+    // Pages whose contents were dropped can be written again, and those beside them are as they were.
+    uint8_t *p = kova_sys_map(4 * page, page);
+    CHECK(p != NULL);
+    if (p != NULL) {
+        memset(p, 7, 4 * page);
+        kova_sys_drop_pages(p + page, 2 * page);
+        CHECK(filled(p, 7, page) && filled(p + 3 * page, 7, page));
+        memset(p + page, 9, 2 * page);
+        CHECK(filled(p + page, 9, 2 * page));
+        kova_sys_unmap(p, 4 * page);
+    }
+    // Also where it isn't whole pages.
+    p = kova_sys_map(3 * page - 5, 1);
+    CHECK(p != NULL && filled(p, 0, 3 * page - 5));
+    if (p != NULL) kova_sys_unmap(p, 3 * page - 5);
+    // What the system can't give is a value: more than it has addresses, also once the room for the
+    // alignment is added, and access to what isn't mapped.
+    const size_t most = SIZE_MAX & ~(page - 1);
+    CHECK(kova_sys_map(most, page) == NULL && kova_sys_map(most, (size_t)1 << 20) == NULL);
+    CHECK(!kova_sys_deny((void *)(most - page), page));
+    for (size_t alignment = 16; alignment <= (size_t)1 << 20; alignment *= 2) {
+        uint8_t *block = kova_sys_alloc_aligned(100, alignment);
+        CHECK(block != NULL && ((uintptr_t)block & (alignment - 1)) == 0);
+        if (block != NULL) memset(block, 1, 100);
+        free(block);
+    }
+#if !__has_feature(address_sanitizer) && !__has_feature(thread_sanitizer)
+    // A sanitizer's heap ends the process instead.
+    CHECK(kova_sys_alloc_aligned(PTRDIFF_MAX, 64) == NULL);
+#endif
+}
+
 static void test_memory(void) {
     const size_t len = 64 * 1024;
     uint8_t *stack = mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | KOVA_SYS_MAP_STACK, -1, 0);
@@ -2194,7 +2260,7 @@ static const struct {
     TEST(wake_order),
 #endif
     TEST(process_event), TEST(threads), TEST(thread_joins), TEST(thread_leaves), TEST(thread_limit),
-    TEST(checking_heap), TEST(clocks), TEST(memory),
+    TEST(checking_heap), TEST(clocks), TEST(memory), TEST(mappings),
     TEST(entropy), TEST(failures), TEST(last_words), TEST(files), TEST(pipes), TEST(pipe_stops), TEST(processes),
     TEST(this_executable), TEST(terminal), TEST(hangup), TEST(addresses), TEST(signals), TEST(fibers),
 };

@@ -46,6 +46,7 @@ int posix_spawn_file_actions_addchdir_np(posix_spawn_file_actions_t *actions, co
 
 #define KOVA_SYS_MONOTONIC CLOCK_MONOTONIC
 #define KOVA_SYS_MAP_STACK MAP_STACK
+#define KOVA_SYS_CAN_DENY 1
 #define KOVA_SYS_STAT_ATIME st_atim
 #define KOVA_SYS_STAT_MTIME st_mtim
 #define KOVA_SYS_STAT_CTIME st_ctim

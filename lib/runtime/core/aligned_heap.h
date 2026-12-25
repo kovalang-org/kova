@@ -16,22 +16,22 @@ void *kova_resize_aligned(void *p, size_t n, size_t stride, const char *at, size
         return q;
     }
 #endif
-    // In the static bundle mimalloc provides both posix_memalign and
-    // realloc: it accepts its own aligned pointers but need not preserve
-    // extended alignment. The system allocator has the same contract. Repair
-    // using exactly the new extent, without knowing the allocator's old
-    // extent or changing the representation of a pointer. A large block
-    // moved by `kova_heap_grow` is aligned already.
-    if (p != NULL) {
-        p = kova_heap_grow(p, bytes, alignment);
+    if (p == NULL) {
+        p = kova_sys_alloc_aligned(bytes, alignment);
         if (p == NULL) kova_panic("out of memory", at);
-        if (((uintptr_t)p & (alignment - 1)) == 0) return p;
+        return p;
     }
-    void *q;
-    if (posix_memalign(&q, alignment, bytes) != 0) kova_panic("out of memory", at);
-    if (p != NULL) {
-        memcpy(q, p, bytes);
-        free(p);
-    }
+    // Every heap's realloc accepts a block of kova_sys_alloc_aligned's, but
+    // need not preserve its extended alignment. Repair using exactly the new
+    // extent, without knowing the allocator's old extent or changing the
+    // representation of a pointer. A large block moved by `kova_heap_grow`
+    // is aligned already.
+    p = kova_heap_grow(p, bytes, alignment);
+    if (p == NULL) kova_panic("out of memory", at);
+    if (((uintptr_t)p & (alignment - 1)) == 0) return p;
+    void *q = kova_sys_alloc_aligned(bytes, alignment);
+    if (q == NULL) kova_panic("out of memory", at);
+    memcpy(q, p, bytes);
+    free(p);
     return q;
 }

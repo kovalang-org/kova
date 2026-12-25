@@ -132,9 +132,11 @@ KOVA_SYS void kova_sys_drop_pages(void *p, size_t n) {
     (void)mmap(p, n, PROT_READ | PROT_WRITE, MAP_FIXED | MAP_PRIVATE | MAP_ANON, -1, 0);
 }
 
-KOVA_SYS void *kova_sys_map_zeroed(size_t n) {
-    void *p = mmap(NULL, n, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
-    return p == MAP_FAILED ? NULL : p;
+// The fresh mapping gives the pages back, and `mprotect` first says whether the memory is denied.
+KOVA_SYS bool kova_sys_deny(void *p, size_t n) {
+    if (mprotect(p, n, PROT_NONE) != 0) return false;
+    (void)mmap(p, n, PROT_NONE, MAP_FIXED | MAP_PRIVATE | MAP_ANON, -1, 0);
+    return true;
 }
 
 // What Apple's `abort()` does after `_cleanup()`, its flush of every stdio stream (Libc's

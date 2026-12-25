@@ -315,7 +315,7 @@ KOVA_RT_COLD kova_copy_run_fail(size_t count, size_t n, const char *fix, const c
 // processor and from every thread, as no other use of the memory came before.
 KOVA_RT void *kova_os_map_zeroed(size_t n, const char *at) {
     (void)at;
-    return n == 0 ? NULL : kova_sys_map_zeroed(n);
+    return n == 0 ? NULL : kova_sys_map(n, 1);
 }
 
 // `os::unmap(p, n)`: frees what `os::map_zeroed(n)` gave.
@@ -679,7 +679,7 @@ __attribute__((unused)) static void kova_on_fault(const struct kova_sys_fault *f
         // rest of the stack being above it: the page just above, where the frame was of a page
         // or less or probed each page, else one the system says can be read.
         if (kova_fault.regs == fault) {
-            const uintptr_t page = (uintptr_t)sysconf(_SC_PAGESIZE), hi = kova_trace_hi(addr);
+            const uintptr_t page = kova_sys_page(), hi = kova_trace_hi(addr);
             uintptr_t floor = (addr | (page - 1)) + 1;
             while (floor < hi && !kova_sys_readable(floor)) floor += page;
             kova_fault.floor = floor;

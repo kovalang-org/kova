@@ -6,7 +6,7 @@
 // large block with mremap and never holds both. To avoid the extra copy in memory, a move of
 // `KOVA_HEAP_MOVE_MIN` bytes or more copies a chunk at a time and gives each copied page of
 // the old block back to the system as it goes, then the rest of it: its contents are dead,
-// and when the heap hands the block out again its pages fault back in, zeroed. The peak is the
+// and when the heap hands the block out again its pages fault back in. The peak is the
 // larger block plus a chunk. The cost: a program that grows such a block again and again
 // faults its pages in each time, as glibc's own large blocks do. A smaller block, a resize to
 // one, and a resize realloc keeps in place are realloc's. Only the old block's pages are given
@@ -37,14 +37,12 @@ static __attribute__((noinline, unused)) void *kova_heap_grow_large(void *p, siz
     const size_t old = p == NULL ? 0 : kova_sys_usable_size(p);
     // realloc keeps a block that still fits with at most half of it unused (mimalloc's rule).
     if (old < KOVA_HEAP_MOVE_MIN || (n <= old && n >= old / 2)) return realloc(p, n);
-    void *q = NULL;
-    if (alignment <= 16) q = malloc(n);
-    else if (posix_memalign(&q, alignment, n) != 0) q = NULL;
+    void *q = alignment <= 16 ? malloc(n) : kova_sys_alloc_aligned(n, alignment);
     if (q == NULL) return NULL;
     const size_t keep = old < n ? old : n;
     const uintptr_t at = (uintptr_t)p;
     // Asked here, beside a copy of megabytes, never on the path of an ordinary resize.
-    const uintptr_t mask = (uintptr_t)sysconf(_SC_PAGESIZE) - 1;
+    const uintptr_t mask = (uintptr_t)kova_sys_page() - 1;
     uintptr_t given = (at + mask) & ~mask;
     for (size_t done = 0; done < keep;) {
         const size_t step = keep - done < KOVA_HEAP_MOVE_CHUNK ? keep - done : KOVA_HEAP_MOVE_CHUNK;

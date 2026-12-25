@@ -128,6 +128,7 @@
 #include "os/posix/checked_heap.h"
 #endif
 #include "os/linux/sys.h"
+#include "os/posix/memory.h"
 #include "os/posix/faults.h"
 #include "os/posix/threads.h"
 #include "os/posix/locale.h"
@@ -158,6 +159,7 @@
 #include "os/posix/checked_heap.h"
 #endif
 #include "os/darwin/sys.h"
+#include "os/posix/memory.h"
 #include "os/posix/faults.h"
 #include "os/posix/threads.h"
 #include "os/posix/locale.h"

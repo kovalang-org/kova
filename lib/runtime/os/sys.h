@@ -10,9 +10,8 @@
 //   ("Subjects an OS may lack", below).
 // - Thin, one primitive under every OS, declared here.
 //
-// `core/` still names a few things of POSIX's directly, from `os/posix/system.h`: memory (`mmap`,
-// `sysconf` and their like). An OS that isn't POSIX gives them names here first. The runtime's
-// layout check lists every one and refuses another.
+// `core/` names nothing of a system's but what is declared here: the runtime's layout check reads it
+// over this file alone, for systems that aren't POSIX.
 //
 // `core/` puts a thread to sleep for a time or an event by the address waits and `kova_sys_wait`
 // alone, beside joining a thread. An OS whose only thread may not block has to suspend the task
@@ -208,19 +207,44 @@ KOVA_SYS void kova_sys_yield(void);
 // The bytes the runtime's heap gave for the block at `p`, at least those asked for: the static
 // bundle's heap, whose `malloc` replaces the C library's, or the private heap (`os/posix/heap.h`).
 KOVA_SYS size_t kova_sys_usable_size(void *p);
-// Gives the pages of `[p, p + n)`, both on a page, back to the system, out of the resident set
-// at once: their contents are dead, and the next touch finds zeroes. Linux: `MADV_DONTNEED`,
-// which a huge page by request ignores; macOS, whose `madvise` leaves the pages resident
-// (`MADV_DONTNEED` and `MADV_FREE` drop nothing, `MADV_FREE_REUSABLE` only the footprint): a
-// fresh mapping over them, which a failure leaves as they were.
+// A block of that heap of `n` bytes at a multiple of `alignment`, a power of 2 of at least 16; NULL
+// when out of memory. `free` frees it, and `realloc` may move it to a lesser alignment. Linux and
+// macOS: `posix_memalign`. Windows: mimalloc's own. A browser: its heap's.
+KOVA_SYS void *kova_sys_alloc_aligned(size_t n, size_t alignment);
+// The bytes of a page, by which the calls below count: a power of 2, at least 4 KiB, the same as
+// long as the process runs; from a fault's handler too. Linux and macOS: `sysconf`, as arm64 has
+// pages of 16 or 64 KiB. Windows: 4 KiB; a mapping starts on 64 KiB. A browser: 64 KiB.
+KOVA_SYS size_t kova_sys_page(void);
+// The pages of `[p, p + n)`, both on a page, in memory that can be written, hold nothing any more:
+// the system may take them back, out of the resident set at once. The memory stays the caller's and
+// can be written; what it reads before that is unspecified, zeroes or the old bytes, so there is no
+// failure to report. Linux: `MADV_DONTNEED`, which a huge page by request ignores; macOS, whose
+// `madvise` leaves the pages resident (`MADV_DONTNEED` and `MADV_FREE` drop nothing,
+// `MADV_FREE_REUSABLE` only the footprint): a fresh mapping over them, which a failure leaves as
+// they were. Windows: `DiscardVirtualMemory`, which keeps them committed: decommitted, they might not
+// be had again. A browser: nothing, as its memory only grows.
 KOVA_SYS void kova_sys_drop_pages(void *p, size_t n);
-// `n` bytes of fresh zeroed memory, committed a page at a time as it is first touched, never
-// filled up front; NULL when the system gives none. Freed by `kova_sys_unmap`. Linux: an
-// anonymous mapping without a reservation of swap, its pages never huge (a touch commits one
-// page, not 2 MiB); under strict overcommit (`vm.overcommit_memory` 2) it still counts whole
-// against the commit limit. macOS: an anonymous mapping.
-KOVA_SYS void *kova_sys_map_zeroed(size_t n);
-// Frees the whole of one such mapping, its `n` bytes at `p`. Linux and macOS: `munmap`.
+// `n` bytes of fresh zeroed memory on pages of their own, committed a page at a time as it is first
+// touched, never filled up front; NULL when the system gives none. It starts at a multiple of
+// `alignment`, a power of 2; for more than a page's, `n` is whole pages. Freed by `kova_sys_unmap`.
+// Linux: an anonymous mapping without a reservation of swap, its pages never huge (a touch commits
+// one page, not 2 MiB); under strict overcommit (`vm.overcommit_memory` 2) it still counts whole
+// against the commit limit. macOS: an anonymous mapping. Both cut a larger alignment out of a larger
+// mapping. Windows, which can't free a part of one: `VirtualAlloc`, or `VirtualAlloc2` given an
+// alignment above 64 KiB, reserved and committed at once, so it counts whole against the commit limit.
+// A browser: a block of its heap, filled with zeroes.
+KOVA_SYS void *kova_sys_map(size_t n, size_t alignment);
+// `KOVA_SYS_CAN_DENY`, a constant each system's own `system.h` defines: 1 where memory can be denied,
+// as on Linux, macOS and Windows; 0 in a browser, where `core/` never calls this:
+//
+// Ends all access to one whole mapping, its `n` bytes at `p`, until it is unmapped: a read or write
+// faults (`kova_sys_faults_start`) at the address it was of. The bytes are lost, and their pages the
+// system's again. False when the system refuses: all of it can be read and written as before. Linux:
+// `mprotect`, then `MADV_DONTNEED`. macOS: `mprotect`, then a fresh mapping over it. Windows:
+// `VirtualFree` with `MEM_DECOMMIT`, which keeps the addresses. A browser: false.
+KOVA_SYS bool kova_sys_deny(void *p, size_t n);
+// Frees one whole mapping, denied or not, its `n` bytes at `p`. Linux and macOS: `munmap`. Windows:
+// `VirtualFree` with `MEM_RELEASE`, which takes whole mappings alone. A browser: its heap's `free`.
 KOVA_SYS void kova_sys_unmap(void *p, size_t n);
 
 // ── Entropy ─────────────────────────────────────────────────────────────────────────────────

@@ -4,9 +4,8 @@
 // It reads each of their files, but no `os/` file besides the interface, `os/sys.h`, and `os/absent/`: a name of one
 // system's in `core/` is an error there. What such a system has to give goes behind the interface.
 //
-// The exceptions are the names below that `core/` still uses, grouped by what they are of. Each is a
-// macro, as Clang says which macros of this file nothing uses: the check refuses one that no reading
-// uses any more, so a change that takes a name out of `core/` takes it out of here too.
+// It gives `core/` no name but the runtime's own, those a system's `system.h` or an `arch/` file has: the check
+// refuses any other here, as it would hide that `core/` uses one of a system's.
 
 #define KOVA_INTERFACE_ONLY 1
 
@@ -18,34 +17,13 @@
 #include <string.h>
 #include <time.h>
 
-// ── Exceptions: memory and the page's size ──────────────────────────────────────────────────
-// The checking heap's mappings and guard pages, and aligned blocks.
-#define _SC_PAGESIZE 1
-#define sysconf portable_sysconf
-#define PROT_NONE 0
-#define PROT_READ 1
-#define PROT_WRITE 2
-#define MAP_PRIVATE 1
-#define MAP_ANONYMOUS 2
-#define MAP_FAILED ((void *)-1)
-#define MADV_DONTNEED 1
-#define mmap portable_mmap
-#define munmap portable_munmap
-#define mprotect portable_mprotect
-#define madvise portable_madvise
-#define posix_memalign portable_memalign
-long portable_sysconf(int);
-void *portable_mmap(void *, size_t, int, int, int, int64_t);
-int portable_munmap(void *, size_t);
-int portable_mprotect(void *, size_t, int);
-int portable_madvise(void *, size_t, int);
-int portable_memalign(void **, size_t, size_t);
-
 // ── What a system's own `system.h` says ─────────────────────────────────────────────────────
 #define KOVA_SYS_LINUX_SIGNALS 1
 #define KOVA_SYS_STACK_SECTION ".kova"
 #ifdef _WIN32
 #include "os/windows/system.h"
+#else
+#define KOVA_SYS_CAN_DENY 0
 #endif
 
 // ── The processor's part ────────────────────────────────────────────────────────────────────

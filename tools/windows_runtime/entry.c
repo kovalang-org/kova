@@ -15,15 +15,6 @@
 
 #include "unwind.h"
 
-// What `core/` still names of POSIX's, in functions that nothing here calls.
-#define _SC_PAGESIZE 0
-#define PTHREAD_CREATE_DETACHED 0
-typedef int pid_t;
-typedef int pthread_t, pthread_attr_t;
-int pthread_attr_init(pthread_attr_t *), pthread_attr_setstacksize(pthread_attr_t *, size_t);
-int pthread_attr_setdetachstate(pthread_attr_t *, int);
-long sysconf(int);
-
 // These are entries as `core/` defines them, but private here: the exports below take their names.
 #define kova_start kova_core_start
 #define kova_os_string_append kova_core_string_append

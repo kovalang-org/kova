@@ -100,7 +100,7 @@ class RuntimeLayoutTest(unittest.TestCase):
         self.assertEqual(messages('os/posix/a.h', '#include <errno.h>\n'), [])
 
     @unittest.skipUnless(shutil.which('clang'), 'needs clang')
-    def test_core_names_no_system_but_in_the_exceptions(self):
+    def test_core_names_nothing_of_a_system(self):
         read = (layout.ROOT / layout.PORTABLE).read_text()
         with tempfile.TemporaryDirectory() as tmp:
             broken = Path(tmp) / 'portable.c'
@@ -117,6 +117,12 @@ class RuntimeLayoutTest(unittest.TestCase):
                 for system in ('x86_64-pc-windows', 'aarch64-pc-windows', 'wasm32', 'wasm64'):
                     self.assertIn(system, found[0])
                 self.assertIn('from os/sys.h', found[1])
+            # Nor may the file that reads it give it such a name.
+            for name, line in (('munmap', '#define munmap portable_munmap\n'), ('EROFS', '  # define EROFS 30\n'),
+                               ('sysconf', 'long sysconf(int);\n'), ('pid_t', 'typedef int pid_t;\n')):
+                found = said(read + line)
+                self.assertEqual(len(found), 1, found)
+                self.assertIn(f'the name `{name}`', found[0])
             # The entries are the compiler's table's, and one of generated code's pointers has its convention.
             source = (layout.RUNTIME / 'object.c').read_text()
             for right, wrong, name, systems in (
@@ -137,13 +143,6 @@ class RuntimeLayoutTest(unittest.TestCase):
             found = said(read + 'static void kova_a(void);\nKOVA_FN void kova_b(void) { kova_a(); }\nvoid kova_c(void) { kova_b(); }\n')
             self.assertEqual(len(found), 2, found)
             self.assertIn("'kova_a' has internal linkage but is not defined", found[0])
-            # An exception taken away is a name `core/` still uses; one that nothing uses is refused.
-            found = said(read.replace('#define munmap portable_munmap\n', ''))
-            self.assertIn('core/checked_heap.h', found[0])
-            self.assertIn('munmap', found[0])
-            found = said(read.replace('#define PROT_NONE ', '#define EROFS 30\n#define PROT_NONE '))
-            self.assertEqual(len(found), 1, found)
-            self.assertIn('no longer uses `EROFS`', found[0])
             # Every file of `core/` and `os/absent/` is read.
             found = said(read.replace('#include "os/absent/net.h"\n', ''))
             self.assertEqual(found, [f'os/absent/net.h: no reading includes it, so {broken} should'])

@@ -282,7 +282,7 @@ void free(void *p) {{
 }}
 void *mmap(void *addr, size_t size, int prot, int flags, int fd, off_t offset) {{
     // Large checking-heap allocations map whole pages, then fall back to malloc.
-    const int guarded = addr == NULL && prot == (PROT_READ | PROT_WRITE) && flags == (MAP_PRIVATE | MAP_ANONYMOUS);
+    const int guarded = addr == NULL && prot == (PROT_READ | PROT_WRITE) && (flags & ~MAP_NORESERVE) == (MAP_PRIVATE | MAP_ANONYMOUS);
     if (guarded && size == {second_map} && ++second_maps == 2) {{
         fail_fallback = 1;
         errno = ENOMEM;

@@ -16,9 +16,10 @@
 // Guarded = its own pages: every block of `KOVA_HEAP_LARGE` bytes or more, and a sample of the
 // rest (each site's first `KOVA_HEAP_FIRST` blocks, then one in `KOVA_HEAP_EVERY`), at most
 // `KOVA_HEAP_GUARDED` small ones live at once: json allocates millions, and a page for each
-// would cost gigabytes. A small block carries its header in front of it; a guarded one's is in
-// a table, so a freed one needs no access. Under AddressSanitizer this mode stays off: its
-// allocator does the same, for all C.
+// would cost gigabytes. Where the system can't deny memory (`KOVA_SYS_CAN_DENY`) none is guarded. A
+// small block carries its header in front of it; a guarded one's is in a table, so a freed one
+// needs no access. Under AddressSanitizer this mode stays off: its allocator does the same, for
+// all C.
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -65,13 +66,17 @@ struct kova_heap_site {
     size_t kept, kept_bytes;
 };
 
-// In front of each small block, keeping the C library's 16-byte alignment.
+// In front of each small block, keeping its alignment: the last of the `1 << front` bytes between the
+// start of the heap's block and this one's.
 struct kova_heap_header {
     uintptr_t tag;
     size_t size;
     struct kova_heap_site *site;
     bool kept;
+    uint8_t front;
 };
+_Static_assert((sizeof(struct kova_heap_header) & (sizeof(struct kova_heap_header) - 1)) == 0 && sizeof(struct kova_heap_header) >= 16,
+               "the least `front` is the header alone");
 
 // A guarded block, or one the quarantine holds. `p` 0 is an empty slot of the table.
 struct kova_heap_block {
@@ -81,6 +86,8 @@ struct kova_heap_block {
     // The length of its own mapping when it is guarded, else 0.
     size_t mapped;
     bool freed, kept;
+    // A small one's, as in its header, which a write to the freed block may have changed.
+    uint8_t front;
 };
 
 #ifdef KOVA_LINK_CHECKED_HEAP
@@ -256,28 +263,13 @@ static void kova_heap_release_oldest(void) {
         kova_heap_held_guarded--;
         struct kova_heap_block *slot = kova_heap_guard(b.p);
         if (slot != NULL) kova_heap_guard_remove(slot);
-        munmap((void *)b.p, b.mapped);
+        kova_sys_unmap((void *)b.p, b.mapped);
         return;
     }
     kova_heap_held_bytes -= b.size;
     if (kova_heap_written((const uint8_t *)b.p, b.size))
         kova_heap_fail("write to freed memory, found as it left the quarantine", b.size, b.site);
-    free((struct kova_heap_header *)b.p - 1);
-}
-
-// Trim the alignment slack before registering the guarded extent. Like the
-// ordinary mapping path, guard protection covers exactly the published range.
-// `len` is whole pages of `page` bytes, so each end of the slack is on a page.
-static void *kova_heap_map(size_t len, size_t alignment, size_t page) {
-    const size_t extra = alignment > page ? alignment - page : 0;
-    if (len > SIZE_MAX - extra) return MAP_FAILED;
-    void *base = mmap(NULL, len + extra, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if (base == MAP_FAILED || extra == 0) return base;
-    const size_t skip = (0 - (uintptr_t)base) & (alignment - 1);
-    uint8_t *p = (uint8_t *)base + skip;
-    if (skip != 0) munmap(base, skip);
-    if (skip != extra) munmap(p + len, extra - skip);
-    return p;
+    free((uint8_t *)b.p - ((size_t)1 << b.front));
 }
 
 static void *kova_heap_checked_alloc(size_t n, const char *site_text, size_t alignment) {
@@ -294,24 +286,26 @@ static void *kova_heap_checked_alloc(size_t n, const char *site_text, size_t ali
     const size_t made = site->made++;
     const bool sampled = made < KOVA_HEAP_FIRST || made % KOVA_HEAP_EVERY == 0;
     void *p = NULL;
-    // Small headers preserve malloc alignment only; extended-aligned blocks
-    // use the same guarded path as large blocks, even between samples.
-    if (alignment > 16 || large || (sampled && kova_heap_guarded_live < KOVA_HEAP_GUARDED)) {
-        const size_t page = (size_t)sysconf(_SC_PAGESIZE);
+    // An extended alignment takes room in front of a small block, so such a block is guarded even
+    // between samples.
+    if (KOVA_SYS_CAN_DENY && (alignment > 16 || large || (sampled && kova_heap_guarded_live < KOVA_HEAP_GUARDED))) {
+        const size_t page = kova_sys_page();
         const size_t len = (n + page - 1) & ~(page - 1);
-        void *m = kova_heap_map(len, alignment, page);
-        if (m != MAP_FAILED && kova_heap_guard_insert((struct kova_heap_block){(uintptr_t)m, n, site, len, false, kept})) {
+        void *m = kova_sys_map(len, alignment);
+        if (m != NULL && kova_heap_guard_insert((struct kova_heap_block){(uintptr_t)m, n, site, len, false, kept, 0})) {
             p = m;
             if (!large) kova_heap_guarded_live++;
-        } else if (m != MAP_FAILED) {
-            munmap(m, len);
+        } else if (m != NULL) {
+            kova_sys_unmap(m, len);
         }
     }
-    if (p == NULL && alignment <= 16) {
-        struct kova_heap_header *h = malloc(sizeof *h + n);
-        if (h != NULL) {
-            p = h + 1;
-            *h = (struct kova_heap_header){(uintptr_t)p ^ KOVA_HEAP_LIVE_TAG, n, site, kept};
+    if (p == NULL) {
+        const size_t front = alignment > sizeof(struct kova_heap_header) ? alignment : sizeof(struct kova_heap_header);
+        uint8_t *base = alignment <= 16 ? malloc(front + n) : kova_sys_alloc_aligned(front + n, alignment);
+        if (base != NULL) {
+            p = base + front;
+            ((struct kova_heap_header *)p)[-1] = (struct kova_heap_header){
+                (uintptr_t)p ^ KOVA_HEAP_LIVE_TAG, n, site, kept, (uint8_t)__builtin_ctzll(front)};
         }
     }
     if (p != NULL) {
@@ -353,7 +347,7 @@ static struct kova_heap_block kova_heap_live(void *p, const char *what) {
     if (tag == ((uintptr_t)p ^ KOVA_HEAP_FREED_TAG))
         kova_heap_fail(strcmp(what, "free") == 0 ? "double free" : "resize of freed memory", h->size, h->site);
     if (tag != ((uintptr_t)p ^ KOVA_HEAP_LIVE_TAG)) kova_heap_bad_block(what, p);
-    return (struct kova_heap_block){(uintptr_t)p, h->size, h->site, 0, false, h->kept};
+    return (struct kova_heap_block){(uintptr_t)p, h->size, h->site, 0, false, h->kept, h->front};
 }
 
 // A cancelled job may still be in libc at program exit. Its eventual free
@@ -395,14 +389,12 @@ static void kova_heap_checked_free(void *p) {
         if (b.size < KOVA_HEAP_LARGE) kova_heap_guarded_live--;
         // Publish before making access fault, not after it.
         kova_heap_publish_range(k, &b);
-        if (mprotect(p, b.mapped, PROT_NONE) != 0)
-            kova_heap_fail("can't protect a freed block", b.size, b.site);
-        (void)madvise(p, b.mapped, MADV_DONTNEED);
+        if (!kova_sys_deny(p, b.mapped)) kova_heap_fail("can't protect a freed block", b.size, b.site);
         kova_heap_held_guarded++;
     } else if (b.size > KOVA_HEAP_HELD_BYTES) {
-        // The guarded allocation failed and malloc succeeded, but this block alone
-        // would exceed the whole poison budget.
-        free((struct kova_heap_header *)p - 1);
+        // The system can't deny memory, or gave none to guard, and this block alone would exceed the
+        // whole poison budget.
+        free((uint8_t *)p - ((size_t)1 << b.front));
         kova_heap_lock_release();
         return;
     } else {

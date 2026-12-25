@@ -5,3 +5,5 @@
 #if defined(__x86_64__)
 #define KOVA_ABI __attribute__((sysv_abi))
 #endif
+
+#define KOVA_SYS_CAN_DENY 1

@@ -33,7 +33,7 @@ On Linux without a sanitizer `lib/runtime/os/linux/suspend_test.c` runs too, onc
 where tasks suspend over a transport of its own, with none of the epoll backend built.
 
 `lib/runtime/os/absent_test.c` is built once, for the thread backend, with every subject a system may lack
-absent (`lib/runtime/os/sys.h`): over `prelude.h` with `os/absent/`'s files in place of the system's.
+absent (`lib/runtime/os/sys.h`) and memory that can't be denied, under the checking heap: over `prelude.h` with `os/absent/`'s files in place of the system's.
 
 --stress runs only the stress suite, each build for SECONDS (default 10). Its verdict on weak memory
 comes from an arm64 processor: qemu runs a guest on its host's memory order, so under qemu it checks
@@ -118,9 +118,10 @@ def musl(scratch, target, prefix):
 
 
 def absent_prelude():
-    """`prelude.h`, by which every system lacks each subject it may."""
+    """`prelude.h`, by which every system lacks each subject it may, and can't deny memory."""
     text = re.sub(rf'#include "os/(?:posix|linux|darwin)/(?:{"|".join(SUBJECTS)})\.h"\n', '',
                   (RUNTIME / 'prelude.h').read_text(encoding='utf-8'))
+    text = text.replace('#include "os/sys.h"\n', '#undef KOVA_SYS_CAN_DENY\n#define KOVA_SYS_CAN_DENY 0\n#include "os/sys.h"\n')
     return text + ''.join(f'#include "os/absent/{path.name}"\n' for path in sorted((RUNTIME / 'os/absent').iterdir()))
 
 

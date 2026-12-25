@@ -1,4 +1,4 @@
-// The waits, clocks and unmapping of `os/sys.h` as the POSIX systems share them: a wakeup and what
+// The waits and clocks of `os/sys.h` as the POSIX systems share them: a wakeup and what
 // a wait waits for are descriptors, and one `poll` waits for several.
 
 // Ready once `poll` finds one of `events` (`POLLIN`, `POLLOUT`) on `fd`, or an error or its end.
@@ -67,8 +67,4 @@ KOVA_SYS uint32_t kova_sys_wall(int64_t *seconds) {
 
 KOVA_SYS void kova_sys_yield(void) {
     sched_yield();
-}
-
-KOVA_SYS void kova_sys_unmap(void *p, size_t n) {
-    (void)munmap(p, n);
 }

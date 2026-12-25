@@ -1,9 +1,8 @@
-// The POSIX headers whose names more than one file uses: memory (`mmap`), which `core/` still names
-// too (`os/sys.h`); threads (`pthread`), signals, clocks, descriptors (`read`, `write`, `poll`,
-// `close`), the file calls of `os/posix/` and `posix_spawn`'s types. Files outside `os/` include no
-// system header but the C standard's: what they need of the OS comes from here and from the
-// interface each OS directory supplies (`os/sys.h`). A file of `os/posix/` includes the further
-// headers of its own subject.
+// The POSIX headers whose names more than one file uses: memory (`mmap`), threads (`pthread`),
+// signals, clocks, descriptors (`read`, `write`, `poll`, `close`), the file calls of `os/posix/` and
+// `posix_spawn`'s types. Files outside `os/` include no system header but the C standard's: what they
+// need of the OS comes from here and from the interface each OS directory supplies (`os/sys.h`). A
+// file of `os/posix/` includes the further headers of its own subject.
 #ifndef KOVA_POSIX_SYSTEM_H
 #define KOVA_POSIX_SYSTEM_H
 
