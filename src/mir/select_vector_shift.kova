@@ -1,0 +1,365 @@
+//! Selection of the shifts of a vector's lanes. A target's shift gives zeros
+//! or signs, not a trap, for an amount past the lane's width, and the graph
+//! checks the amount before the shift, so no result here depends on one.
+
+import kova_compiler::abi
+import kova_compiler::core
+
+// A shift of lanes `bytes` wide: `Left`, `Right` or `ArithmeticRight`.
+struct LaneShift {
+    kind: Shift,
+    bytes: u32,
+}
+
+// The lane's width as an instruction's size field has it: 0 for bytes.
+fn (shift: LaneShift).row() u32 {
+    return u32(ctz64(u64(shift.bytes)))
+}
+
+// The one amount every lane moves by: known, or the low half of a vector
+// register.
+enum LaneAmount {
+    Known {
+        bits: u32,
+    },
+    Held {
+        value: ValueId,
+    },
+}
+
+const QUADWORDS: Lane = Lane.Int{ bits: 64, signed: false }
+
+fn (s: Selector).select_shift(
+    m: mut Func,
+    g: core::Graph,
+    op: core::VectorKind,
+    lane: Lane,
+    pair: [2]ValueId,
+    dst: Operand,
+) {
+    let kind: Shift
+    if op == core::VectorKind.Shl || op == core::VectorKind.ShlAll {
+        kind = Shift.Left
+    } else if lane.is_signed_int() {
+        kind = Shift.ArithmeticRight
+    } else {
+        kind = Shift.Right
+    }
+    let shift = LaneShift{ kind: kind, bytes: u32(lane_bytes(lane)) }
+    let all: bool = op == core::VectorKind.ShlAll || op == core::VectorKind.ShrAll
+    let intel: bool = s.rules.isa == Isa.X8664
+    if !all {
+        if intel {
+            s.x86_shift_each(mut m, shift, pair[0], pair[1], dst)
+        } else {
+            s.arm_shift_each(mut m, shift, pair[0], pair[1], dst)
+        }
+        return
+    }
+    // A shift right by none has no encoding on arm64.
+    let known: ?u64 = s.integer_literal(g, pair[1])
+    if known != null && known != 0 && known < u64(shift.bytes * 8) {
+        s.shift_known(mut m, shift, pair[0], u32(known), dst)
+    } else if intel {
+        let held: ValueId = Selector.temp(mut m, Lane.Vec)
+        s.add1(mut m, Op.Canonical{ lane: Lane.Vec }, in_reg(pair[1]), in_reg(held), 0)
+        s.x86_shift(mut m, shift, pair[0], LaneAmount.Held{ value: held }, dst)
+    } else {
+        let counts: ValueId = Selector.temp(mut m, Lane.Vec)
+        s.vector_splat(mut m, g, lane, pair[1], in_reg(counts))
+        s.arm_shift_each(mut m, shift, pair[0], counts, dst)
+    }
+}
+
+// Every lane by `bits`, from 1 to less than the lane's width.
+fn (s: Selector).shift_known(m: mut Func, shift: LaneShift, x: ValueId, bits: u32, dst: Operand) {
+    if s.rules.isa == Isa.X8664 {
+        s.x86_shift(mut m, shift, x, LaneAmount.Known{ bits: bits }, dst)
+        return
+    }
+    // The amount and the lane's width are one number: the width more, or
+    // twice the width less.
+    let width: u32 = shift.bytes * 8
+    let word: u32
+    match shift.kind {
+        Shift.Left => word = 0x4f00_5400 | ((width + bits) << 16)
+        Shift.ArithmeticRight => word = 0x4f00_0400 | ((2 * width - bits) << 16)
+        _ => word = 0x6f00_0400 | ((2 * width - bits) << 16)
+    }
+    s.add1(mut m, Op.Vector{ word: word }, in_reg(x), dst, 0)
+}
+
+// `ushl` or `sshl`: left by each lane of `counts`, or right by a negative one.
+fn (s: Selector).arm_shift_each(
+    m: mut Func,
+    shift: LaneShift,
+    x: ValueId,
+    counts: ValueId,
+    dst: Operand,
+) {
+    let size: u32 = shift.row() << 22
+    var by: ValueId = counts
+    if shift.kind != Shift.Left {
+        by = s.vector_step(mut m, 0x6e20_b800 | size, counts, Lane.Vec)
+    }
+    let signed: bool = shift.kind == Shift.ArithmeticRight
+    let word: u32 = 0x4e20_4400 | (u32(!signed) << 29) | size
+    s.add2(mut m, Op.Vector{ word: word }, in_reg(x), in_reg(by), dst, 0)
+}
+
+// An SSE2 shift, which has words and wider lanes, and no arithmetic one of
+// quadwords.
+fn (s: Selector).x86_shift_wide(
+    m: mut Func,
+    shift: LaneShift,
+    x: ValueId,
+    by: LaneAmount,
+    dst: Operand,
+) {
+    let row: u32 = shift.row()
+    match by {
+        LaneAmount.Known => {
+            let field: u32
+            match shift.kind {
+                Shift.Left => field = 6
+                Shift.ArithmeticRight => field = 4
+                _ => field = 2
+            }
+            let word: u32 = X86_IMM | abi::x86_opcode_field(field) | (by.bits << 16) | 0x6670
+            s.vector_pair(mut m, word + row, x, x, dst)
+        }
+        LaneAmount.Held => {
+            let word: u32
+            match shift.kind {
+                Shift.Left => word = 0x66f0
+                Shift.ArithmeticRight => word = 0x66e0
+                _ => word = 0x66d0
+            }
+            s.vector_pair(mut m, word + row, x, by.value, dst)
+        }
+    }
+}
+
+fn (s: Selector).x86_shift_step(m: mut Func, shift: LaneShift, x: ValueId, by: LaneAmount) ValueId {
+    let out: ValueId = Selector.temp(mut m, Lane.Vec)
+    s.x86_shift_wide(mut m, shift, x, by, in_reg(out))
+    return out
+}
+
+// Words by `by` and 8 more, as a byte in a word's high half moves.
+fn (s: Selector).x86_shift_past_byte(m: mut Func, kind: Shift, x: ValueId, by: LaneAmount) ValueId {
+    let words = LaneShift{ kind: kind, bytes: 2 }
+    match by {
+        LaneAmount.Known => {
+            return s.x86_shift_step(mut m, words, x, LaneAmount.Known{ bits: by.bits + 8 })
+        }
+        LaneAmount.Held => {
+            let past: ValueId = s.x86_shift_step(mut m, words, x, LaneAmount.Known{ bits: 8 })
+            return s.x86_shift_step(mut m, words, past, by)
+        }
+    }
+}
+
+// Every lane by one amount.
+fn (s: Selector).x86_shift(
+    m: mut Func,
+    shift: LaneShift,
+    x: ValueId,
+    by: LaneAmount,
+    dst: Operand,
+) {
+    if shift.bytes == 8 && shift.kind == Shift.ArithmeticRight {
+        let signs: ValueId = s.x86_quad_signs(mut m, x)
+        let bare: ValueId = s.vector_pair_step(mut m, 0x66ef, x, signs)
+        let shifted: ValueId = s.x86_shift_step(
+            mut m,
+            LaneShift{ kind: Shift.Right, bytes: 8 },
+            bare,
+            by,
+        )
+        s.vector_pair(mut m, 0x66ef, shifted, signs, dst)
+        return
+    }
+    if shift.bytes != 1 {
+        s.x86_shift_wide(mut m, shift, x, by, dst)
+        return
+    }
+    if shift.kind == Shift.ArithmeticRight {
+        // Each byte as a word's high half, and the words packed again:
+        // `punpcklbw`, `punpckhbw` and `packsswb`.
+        let low: ValueId = s.vector_pair_step(mut m, 0x6660, x, x)
+        let high: ValueId = s.vector_pair_step(mut m, 0x6668, x, x)
+        let a: ValueId = s.x86_shift_past_byte(mut m, shift.kind, low, by)
+        let b: ValueId = s.x86_shift_past_byte(mut m, shift.kind, high, by)
+        s.vector_pair(mut m, 0x6663, a, b, dst)
+        return
+    }
+    // As words, without the bits that would cross into the byte beside: the
+    // mask is ones shifted right as a byte is, by `packuswb`. Before a shift
+    // left it clears what would leave, after one right what came in.
+    let ones: ValueId = Selector.temp(mut m, Lane.Vec)
+    s.vector_literal(mut m, X86_ONES, in_reg(ones))
+    let half: ValueId = s.x86_shift_past_byte(mut m, Shift.Right, ones, by)
+    let mask: ValueId = s.vector_pair_step(mut m, 0x6667, half, half)
+    let words = LaneShift{ kind: shift.kind, bytes: 2 }
+    if shift.kind == Shift.Left {
+        let kept: ValueId = s.vector_pair_step(mut m, 0x66db, x, mask)
+        s.x86_shift_wide(mut m, words, kept, by, dst)
+    } else {
+        let shifted: ValueId = s.x86_shift_step(mut m, words, x, by)
+        s.vector_pair(mut m, 0x66db, shifted, mask, dst)
+    }
+}
+
+// Ones in each negative quadword and zeros in the others. The complement of
+// a negative number shifts in zeros where the number shifts in ones, so
+// `((x ^ signs) >> n) ^ signs`, with zeros shifted in, is the arithmetic one.
+fn (s: Selector).x86_quad_signs(m: mut Func, x: ValueId) ValueId {
+    let halves: ValueId = s.x86_shift_step(
+        mut m,
+        LaneShift{ kind: Shift.ArithmeticRight, bytes: 4 },
+        x,
+        LaneAmount.Known{ bits: 31 },
+    )
+    return s.vector_step(mut m, X86_IMM | 0xf5_6670, halves, Lane.Vec)
+}
+
+// Each lane by its own count, which SSE2 has no instruction for.
+fn (s: Selector).x86_shift_each(
+    m: mut Func,
+    shift: LaneShift,
+    x: ValueId,
+    counts: ValueId,
+    dst: Operand,
+) {
+    if shift.bytes <= 2 {
+        s.x86_shift_by_bits(mut m, shift, x, counts, dst)
+    } else if shift.bytes == 4 {
+        s.x86_shift_doublewords(mut m, shift, x, counts, dst)
+    } else if shift.kind == Shift.ArithmeticRight {
+        let signs: ValueId = s.x86_quad_signs(mut m, x)
+        let bare: ValueId = s.vector_pair_step(mut m, 0x66ef, x, signs)
+        let shifted: ValueId = Selector.temp(mut m, Lane.Vec)
+        s.x86_shift_quadwords(mut m, Shift.Right, bare, counts, in_reg(shifted))
+        s.vector_pair(mut m, 0x66ef, shifted, signs, dst)
+    } else {
+        s.x86_shift_quadwords(mut m, shift.kind, x, counts, dst)
+    }
+}
+
+// The whole vector by the count in the low half of `counts`, and by the one
+// in the high half.
+fn (s: Selector).x86_shift_halves(
+    m: mut Func,
+    shift: LaneShift,
+    x: ValueId,
+    counts: ValueId,
+) [2]ValueId {
+    let second: ValueId = s.vector_step(mut m, X86_IMM | 0xee_6670, counts, Lane.Vec)
+    return [
+        s.x86_shift_step(mut m, shift, x, LaneAmount.Held{ value: counts }),
+        s.x86_shift_step(mut m, shift, x, LaneAmount.Held{ value: second }),
+    ]
+}
+
+// The low half of `parts[0]` and the high one of `parts[1]`: `movsd`.
+const X86_HALVES: u32 = 0xf210
+
+fn (s: Selector).x86_shift_quadwords(
+    m: mut Func,
+    kind: Shift,
+    x: ValueId,
+    counts: ValueId,
+    dst: Operand,
+) {
+    let shift = LaneShift{ kind: kind, bytes: 8 }
+    let parts: [2]ValueId = s.x86_shift_halves(mut m, shift, x, counts)
+    s.vector_pair(mut m, X86_HALVES, parts[1], parts[0], dst)
+}
+
+// The vector by each of its four counts, and a lane of each result.
+fn (s: Selector).x86_shift_doublewords(
+    m: mut Func,
+    shift: LaneShift,
+    x: ValueId,
+    counts: ValueId,
+    dst: Operand,
+) {
+    let left = LaneShift{ kind: Shift.Left, bytes: 8 }
+    let right = LaneShift{ kind: Shift.Right, bytes: 8 }
+    let half = LaneAmount.Known{ bits: 32 }
+    // The counts of lanes 0 and 2, and of 1 and 3, as quadwords.
+    let raised: ValueId = s.x86_shift_step(mut m, left, counts, half)
+    let even: ValueId = s.x86_shift_step(mut m, right, raised, half)
+    let odd: ValueId = s.x86_shift_step(mut m, right, counts, half)
+    let evens: [2]ValueId = s.x86_shift_halves(mut m, shift, x, even)
+    let odds: [2]ValueId = s.x86_shift_halves(mut m, shift, x, odd)
+    let a: ValueId = s.vector_pair_step(mut m, X86_HALVES, evens[1], evens[0])
+    let b: ValueId = s.vector_pair_step(mut m, X86_HALVES, odds[1], odds[0])
+    // `pshufd` brings lanes 0 and 2 of the one and 1 and 3 of the other
+    // together, `punpckldq` takes them in turn.
+    let low: ValueId = s.vector_step(mut m, X86_IMM | 0x08_6670, a, Lane.Vec)
+    let high: ValueId = s.vector_step(mut m, X86_IMM | 0x0d_6670, b, Lane.Vec)
+    s.vector_pair(mut m, 0x6662, low, high, dst)
+}
+
+// Bytes or words, one bit of the counts at a time: where it is set, the lanes
+// moved by what it is worth.
+fn (s: Selector).x86_shift_by_bits(
+    m: mut Func,
+    shift: LaneShift,
+    x: ValueId,
+    counts: ValueId,
+    dst: Operand,
+) {
+    let row: u32 = shift.row()
+    let zero: ValueId = Selector.temp(mut m, Lane.Vec)
+    s.vector_literal(mut m, s.rules.isa.zeros_word(), in_reg(zero))
+    // A count's highest bit in its lane's sign. A count is less than the
+    // width, so a byte's leaves nothing in the byte beside.
+    var signs: ValueId = s.x86_shift_step(
+        mut m,
+        LaneShift{ kind: Shift.Left, bytes: 2 },
+        counts,
+        LaneAmount.Known{ bits: 5 + 7 * row },
+    )
+    var done: ValueId = x
+    var bits: u32 = shift.bytes * 4
+    for {
+        let on: ValueId = s.vector_pair_step(mut m, 0x6664 + row, zero, signs)
+        let shifted: ValueId = Selector.temp(mut m, Lane.Vec)
+        s.x86_shift(mut m, shift, done, LaneAmount.Known{ bits: bits }, in_reg(shifted))
+        let change: ValueId = s.vector_pair_step(mut m, 0x66ef, shifted, done)
+        let taken: ValueId = s.vector_pair_step(mut m, 0x66db, change, on)
+        if bits == 1 {
+            s.vector_pair(mut m, 0x66ef, taken, done, dst)
+            return
+        }
+        done = s.vector_pair_step(mut m, 0x66ef, taken, done)
+        signs = s.vector_pair_step(mut m, 0x66fc + row, signs, signs)
+        bits /= 2
+    }
+}
+
+// The bits set in any lane, as one lane: the vector's halves, then each half
+// of what is left on the other, down to the lane's width.
+fn (s: Selector).lanes_union(m: mut Func, lane: Lane, x: ValueId, dst: Operand) {
+    let intel: bool = s.rules.isa == Isa.X8664
+    let or: u32 = s.rules.isa.vector_word(core::VectorKind.BitOr, QUADWORDS)
+    let high: ValueId
+    if intel {
+        high = s.vector_step(mut m, X86_IMM | 0xee_6670, x, Lane.Vec)
+    } else {
+        // `ext`
+        high = s.vector_pair_step(mut m, 0x6e00_4000, x, x)
+    }
+    var all: ValueId = s.vector_pair_step(mut m, or, high, x)
+    var bits: u32 = 32
+    for bits >= u32(lane_bytes(lane)) * 8 {
+        let half: ValueId = Selector.temp(mut m, Lane.Vec)
+        s.shift_known(mut m, LaneShift{ kind: Shift.Right, bytes: 8 }, all, bits, in_reg(half))
+        all = s.vector_pair_step(mut m, or, half, all)
+        bits /= 2
+    }
+    s.add1(mut m, Op.Canonical{ lane: lane }, in_reg(all), dst, 0)
+}

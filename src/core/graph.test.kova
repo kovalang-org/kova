@@ -816,3 +816,63 @@ test "both copy displacements count for admission and stay within their slots" {
         }
     }
 }
+
+test "a vector shift needs a check of its own counts" {
+    let lane = Lane.Int{ bits: 32, signed: false }
+    let sig = Signature{ inputs: 4, .. }
+    let x = ValueId{ index: 0 }
+    let low = ValueId{ index: 1 }
+    let high = ValueId{ index: 2 }
+    let count = ValueId{ index: 3 }
+    var ix = Index.new()
+    for all in [false, true] {
+        for wrong in 0..<4 {
+            var g = Graph.new()
+            var p = Payloads.new()
+            g->start([Lane.Vec, Lane.Vec, Lane.Vec, lane])
+            let both: ValueId = g->emit(
+                Lane.Vec,
+                Op.Vector{ kind: VectorKind.BitOr, lane: lane, pair: [low, high] },
+            )
+            var union: ValueId = g->emit(
+                lane,
+                Op.Vector{ kind: VectorKind.Union, lane: lane, pair: [both, both] },
+            )
+            var kind = VectorKind.Shr
+            var counts: ValueId = high
+            if all {
+                kind = VectorKind.ShrAll
+                counts = count
+                union = count
+            }
+            // Counts that the check doesn't read, a bound that isn't the
+            // lane's, and the shift where the check has failed.
+            if wrong == 1 {
+                if all {
+                    counts = g->emit(lane, Op.Iconst{ bits: 1 })
+                } else {
+                    counts = x
+                }
+            }
+            var bound: u64 = 31
+            if wrong == 2 {
+                bound = 63
+            }
+            let ok: BlockId = g->block([])
+            let failed: BlockId = g->block([])
+            let check: CheckId = p->add_check(Predicate.UnsignedLimit{ value: union, bound: bound })
+            g->end(Term.Check{ pred: check, success: ok, failure: failed, fatal: false })
+            for b in [ok, failed] {
+                g->begin(b)
+                if (b == failed) == (wrong == 3) {
+                    g->emit(Lane.Vec, Op.Vector{ kind: kind, lane: lane, pair: [x, counts] })
+                }
+                g->end(Term.Ret{ value: null })
+            }
+            let bad: ?Fault = g.verify_local(p, sig, [], mut ix).error
+            testing::expect((bad == null) == (wrong == 0))
+            g.checked = false
+            testing::expect(g.verify_local(p, sig, [], mut ix).error == null)
+        }
+    }
+}

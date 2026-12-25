@@ -219,16 +219,6 @@ fn (g: Graph).verify_rows(
             }
             out = null
         }
-        // A named frame of a development trace shows the line of the call it
-        // is in: a checked compiler stops at a call without one.
-        if named {
-            match row.op {
-                Op.Call => try p.names_line(at, row.op.call)
-                Op.CallIndirect => try p.names_line(at, row.op.call)
-                Op.ForeignCall => try p.names_line(at, row.op.call)
-                _ => {}
-            }
-        }
         match row.op {
             Op.Iconst => {
                 // A vector constant is all zeros.
@@ -298,6 +288,11 @@ fn (g: Graph).verify_rows(
                 }
             }
             Op.CallIndirect => {
+                // A named frame of a development trace shows the line of the
+                // call it is in: a checked compiler stops at a call without one.
+                if named {
+                    try p.names_line(at, row.op.call)
+                }
                 if usize(row.op.call.index) >= p.calls.len() {
                     return at
                 }
@@ -322,6 +317,9 @@ fn (g: Graph).verify_rows(
                 try g.arguments(p, ix, at, inputs.shapes, shape, call.args)
             }
             Op.Call => {
+                if named {
+                    try p.names_line(at, row.op.call)
+                }
                 if !bound {
                     try g.verify_call(p, ix, at, row.op.call)
                     ix.pending->push(site)
@@ -351,6 +349,9 @@ fn (g: Graph).verify_rows(
                 }
             }
             Op.ForeignCall => {
+                if named {
+                    try p.names_line(at, row.op.call)
+                }
                 if !bound {
                     try g.verify_call(p, ix, at, row.op.call)
                     ix.pending->push(site)
@@ -600,30 +601,7 @@ fn (g: Graph).verify_rows(
                     return at
                 }
             }
-            Op.Vector => {
-                let kind: VectorKind = row.op.kind
-                let ty: Lane = try g.pair_lane(ix, at, row.op.pair)
-                let from: Lane
-                if kind == VectorKind.Splat {
-                    from = row.op.lane
-                } else if kind == VectorKind.First {
-                    from = WORD
-                } else {
-                    from = Lane.Vec
-                }
-                let to: Lane
-                if kind.reduces() {
-                    to = WORD
-                } else {
-                    to = Lane.Vec
-                }
-                if ty != from || out != to || !kind.supports(row.op.lane) {
-                    return at
-                }
-                if kind.unary() && row.op.pair[0] != row.op.pair[1] {
-                    return at
-                }
-            }
+            Op.Vector => try g.verify_vector(p, ix, at, out, row.op.kind, row.op.lane, row.op.pair)
         }
     }
 }
@@ -636,6 +614,119 @@ fn (ix: mut Index)->address(site: Def, out: ?Lane, ordinal: u32, count: u32, bou
     }
     if !bound {
         ix.pending->push(site)
+    }
+}
+
+fn (g: Graph).verify_vector(
+    p: Payloads,
+    ix: Index,
+    at: Fault,
+    out: ?Lane,
+    kind: VectorKind,
+    lane: Lane,
+    pair: [2]ValueId,
+) !Fault {
+    for k, from in kind.inputs(lane) {
+        if try g.use_lane(ix, at, pair[k]) != from {
+            return at
+        }
+    }
+    if out != kind.result(lane) || !kind.supports(lane) || (kind.unary() && pair[0] != pair[1]) {
+        return at
+    }
+    match kind {
+        VectorKind.Shl, VectorKind.Shr, VectorKind.ShlAll, VectorKind.ShrAll => {
+            if g.checked && !g.counts_checked(p, ix, at.block, lane, pair[1]) {
+                return at
+            }
+        }
+        _ => {}
+    }
+}
+
+// Whether a check that dominates `at` keeps a vector shift's counts below the
+// lane's width. The shift names no check, as a scalar one does: this looks
+// for one, which no pass has to carry along.
+fn (g: Graph).counts_checked(
+    p: Payloads,
+    ix: Index,
+    at: ?BlockId,
+    lane: Lane,
+    counts: ValueId,
+) bool {
+    let bound: u64 = u64(lane.bytes()) * 8 - 1
+    var below: ?BlockId = at
+    for below != null && below != ENTRY {
+        let b: ?BlockId = ix.idom(below)
+        if b == null {
+            return false
+        }
+        let c: ?CheckAt = g.check_at(p, b)
+        if c != null && ix.dominates(c.success, below) {
+            let pred: Predicate = c.pred
+            match pred {
+                Predicate.UnsignedLimit => {
+                    if (
+                        pred.bound == bound
+                        && g.lane(pred.value) == lane
+                        && g.union_has(ix, pred.value, lane, counts)
+                    ) {
+                        return true
+                    }
+                }
+                _ => {}
+            }
+        }
+        below = b
+    }
+    return false
+}
+
+// Whether `union` has every bit that a lane of `counts` has, in the forms
+// that a vector shift's lowering makes and simplification leaves.
+fn (g: Graph).union_has(ix: Index, union: ValueId, lane: Lane, counts: ValueId) bool {
+    let one: ValueId = g.splat_of(ix, counts, lane) ?? counts
+    if union == one {
+        return true
+    }
+    let all: ?Op = g.op_of(ix, union)
+    match all {
+        Op.Vector => {
+            if all.kind != VectorKind.Union {
+                return false
+            }
+            var parts: [2]ValueId = all.pair
+            let both: ?Op = g.op_of(ix, parts[0])
+            match both {
+                Op.Vector => {
+                    if both.kind == VectorKind.BitOr {
+                        parts = both.pair
+                    }
+                }
+                null, _ => {}
+            }
+            for part in [all.pair[0], parts[0], parts[1]] {
+                if part == counts || g.splat_of(ix, part, lane) == one {
+                    return true
+                }
+            }
+            return false
+        }
+        null, _ => return false
+    }
+}
+
+// The scalar that is in every lane of `x`.
+fn (g: Graph).splat_of(ix: Index, x: ValueId, lane: Lane) ?ValueId {
+    let op: ?Op = g.op_of(ix, x)
+    match op {
+        Op.Vector => {
+            if op.kind == VectorKind.Splat && op.lane == lane {
+                return op.pair[0]
+            }
+            return null
+        }
+        null, _ => return null
     }
 }
 

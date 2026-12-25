@@ -621,6 +621,10 @@ fn (w: mut BodyLowering)->vector_binary(
         result.source,
         mode_index(result.mode),
     )
+    if op == ast::BinOp.Shl || op == ast::BinOp.Shr {
+        w->vector_shift(b, op, lane, [home, x, y], vector_parts(input, lane), loc)
+        return held_object(home, checked::Mode.Value)
+    }
     if vector_whole(op, lane) {
         let u = Lanes{ lane: lane, whole: true }
         let compare: ?Comparison = comparison(op)
@@ -652,6 +656,45 @@ fn (w: mut BodyLowering)->vector_binary(
         w.graph->write_at(home, i * output.bytes(), bits)
     }
     return held_object(home, checked::Mode.Value)
+}
+
+// Shifts into `homes[0]` the lanes at `homes[1]` by the counts at `homes[2]`.
+// One check is for all of them: a lane's width is a power of two, so a count
+// is out of range where it has a bit that no count in range has, and some
+// count has one where their union does. With one count in every lane, the
+// union is that count, and simplification makes both it and the shift that.
+fn (w: mut BodyLowering)->vector_shift(
+    b: checked::Bodies,
+    op: ast::BinOp,
+    lane: Lane,
+    homes: [3]ValueId,
+    parts: u32,
+    loc: checked::Loc,
+) {
+    let kind: VectorKind
+    if op == ast::BinOp.Shl {
+        kind = VectorKind.Shl
+    } else {
+        kind = VectorKind.Shr
+    }
+    // Read once: the verifier finds a shift's check by its counts.
+    var counts = [2]ValueId.filled(w.graph->read_at(Lane.Vec, homes[2], 0))
+    let any: ValueId
+    if parts == 2 {
+        counts[1] = w.graph->read_at(Lane.Vec, homes[2], 16)
+        any = w->vector_op(VectorKind.BitOr, lane, counts[0], counts[1])
+    } else {
+        any = counts[0]
+    }
+    let union: ValueId = w->vector_op(VectorKind.Union, lane, any, any)
+    let bound: u64 = u64(lane.bytes()) * 8 - 1
+    w->check(b, Predicate.UnsignedLimit{ value: union, bound: bound }, loc)
+    for k in 0..<parts {
+        let at: u32 = k * 16
+
+        let x: ValueId = w.graph->read_at(Lane.Vec, homes[1], at)
+        w.graph->write_at(homes[0], at, w->vector_op(kind, lane, x, counts[usize(k)]))
+    }
 }
 
 fn (w: mut BodyLowering)->vector_unary(

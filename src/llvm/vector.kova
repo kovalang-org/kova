@@ -9,6 +9,20 @@ fn (b: mut Body)->view(lanes: String, v: core::ValueId) usize {
     return id
 }
 
+// The scalar in every lane.
+fn (b: mut Body)->splat(lane: core::Lane, x: core::ValueId) usize {
+    let count: u32 = 16 / lane.bytes()
+    let item: String = ty(lane)
+    let lanes = "<${count} x ${item}>"
+    let one: usize = b->temp()
+    b.out->append("  %t${one} = insertelement ${lanes} poison, ${item} %v${x.index}, i32 0\n")
+    let all: usize = b->temp()
+    b.out->append(
+        "  %t${all} = shufflevector ${lanes} %t${one}, ${lanes} poison, <${count} x i32> zeroinitializer\n",
+    )
+    return all
+}
+
 // A mask's sign bits, one a byte, in an `i16`.
 fn (b: mut Body)->mask_bits(v: core::ValueId) usize {
     let signs: usize = b->temp()
@@ -31,12 +45,7 @@ fn (b: mut Body)->vector(
     let y: u32 = pair[1].index
     match kind {
         core::VectorKind.Splat => {
-            let one: usize = b->temp()
-            b.out->append("  %t${one} = insertelement ${lanes} poison, ${item} %v${x}, i32 0\n")
-            let all: usize = b->temp()
-            b.out->append(
-                "  %t${all} = shufflevector ${lanes} %t${one}, ${lanes} poison, <${count} x i32> zeroinitializer\n",
-            )
+            let all: usize = b->splat(lane, pair[0])
             b.out->append("  %v${dst} = bitcast ${lanes} %t${all} to <16 x i8>\n")
         }
         core::VectorKind.BitAnd => b.out->append("  %v${dst} = and <16 x i8> %v${x}, %v${y}\n")
@@ -66,6 +75,15 @@ fn (b: mut Body)->vector(
         core::VectorKind.SubSaturating => b->vector_call("sub.sat", lane, pair, dst)
         core::VectorKind.Min => b->vector_call("min", lane, pair, dst)
         core::VectorKind.Max => b->vector_call("max", lane, pair, dst)
+        core::VectorKind.Shl => b->vector_arithmetic(core::Arithmetic.Shl, lane, pair, dst)
+        core::VectorKind.Shr => b->vector_arithmetic(core::Arithmetic.Shr, lane, pair, dst)
+        core::VectorKind.ShlAll => b->vector_shift_all(core::Arithmetic.Shl, lane, pair, dst)
+        core::VectorKind.ShrAll => b->vector_shift_all(core::Arithmetic.Shr, lane, pair, dst)
+        core::VectorKind.Union => {
+            let l: usize = b->view(lanes, pair[0])
+            let name = "llvm.vector.reduce.or.v${count}${item}"
+            b.out->append("  %v${dst} = call ${item} @${name}(${lanes} %t${l})\n")
+        }
         core::VectorKind.Count => {
             let bits: usize = b->mask_bits(pair[0])
             let set: usize = b->temp()
@@ -111,6 +129,20 @@ fn (b: mut Body)->vector_arithmetic(
     let lanes = "<${16 / lane.bytes()} x ${ty(lane)}>"
     let l: usize = b->view(lanes, pair[0])
     let r: usize = b->view(lanes, pair[1])
+    let out: usize = b->temp()
+    b.out->append("  %t${out} = ${arithmetic_op(kind, lane)} ${lanes} %t${l}, %t${r}\n")
+    b.out->append("  %v${dst} = bitcast ${lanes} %t${out} to <16 x i8>\n")
+}
+
+fn (b: mut Body)->vector_shift_all(
+    kind: core::Arithmetic,
+    lane: core::Lane,
+    pair: [2]core::ValueId,
+    dst: u32,
+) {
+    let lanes = "<${16 / lane.bytes()} x ${ty(lane)}>"
+    let l: usize = b->view(lanes, pair[0])
+    let r: usize = b->splat(lane, pair[1])
     let out: usize = b->temp()
     b.out->append("  %t${out} = ${arithmetic_op(kind, lane)} ${lanes} %t${l}, %t${r}\n")
     b.out->append("  %v${dst} = bitcast ${lanes} %t${out} to <16 x i8>\n")
