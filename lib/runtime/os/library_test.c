@@ -189,6 +189,10 @@ static void test_late_calls(void) {
     }
 }
 
+#ifdef KOVA_TEST_LIBRARY // the file of a system with tests of its own
+#include KOVA_TEST_LIBRARY
+#endif
+
 int main(void) {
     test_hash_once();
 #ifndef KOVA_TEST_THREADS
@@ -196,6 +200,9 @@ int main(void) {
 #endif
     test_scope();
     test_late_calls();
+#ifdef KOVA_TEST_LIBRARY
+    test_system();
+#endif
     if (failures != 0) {
         fprintf(stderr, "library conformance: %d of %d checks failed\n", failures, checks);
         return 1;

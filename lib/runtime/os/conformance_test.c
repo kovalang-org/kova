@@ -1712,6 +1712,9 @@ static void test_files(void) {
 #ifdef KOVA_TEST_FILES
 #include KOVA_TEST_FILES
 #endif
+#ifdef KOVA_TEST_STREAMS
+#include KOVA_TEST_STREAMS
+#endif
 
 // ── Failures ────────────────────────────────────────────────────────────────────────────────
 static void test_failures(void) {
@@ -2482,9 +2485,9 @@ static const struct {
     TEST(entropy), TEST(failures), TEST(last_words),
     POSIX_TEST(last_words_unread, "a write can't be given up: the test of the system's own"),
     TEST(panics),
-    TEST(files), POSIX_TEST(pipes, "no streams yet"), POSIX_TEST(pipe_stops, "no streams yet"),
+    TEST(files), TEST(pipes), TEST(pipe_stops),
     POSIX_TEST(process_event, "no processes yet"), POSIX_TEST(processes, "no processes yet"),
-    POSIX_TEST(this_executable, "no processes yet"), POSIX_TEST(terminal, "no terminal yet"),
+    POSIX_TEST(this_executable, "no processes yet"), TEST(terminal),
     POSIX_TEST(hangup, "no network yet"), POSIX_TEST(addresses, "no network yet"), POSIX_TEST(signals, "no signals yet"),
 #if defined(KOVA_INTERNAL_IO_EPOLL) || !defined(KOVA_TEST_SYSTEM)
     TEST(fibers),

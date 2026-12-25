@@ -108,6 +108,14 @@ static uint8_t kova_open_again(HANDLE *out, HANDLE h, ACCESS_MASK access) {
     return NT_SUCCESS(s) ? 0 : kova_status_failure(s);
 }
 
+// The handle of an open file, a pipe or, below 3, a standard stream, which the program may have none for: NULL. C may put
+// another in a stream's place at any time, so it is asked for each time.
+static HANDLE kova_file_handle(int32_t fd) {
+    if (fd >= 3) return kova_handle(fd);
+    const HANDLE h = GetStdHandle(fd == 0 ? STD_INPUT_HANDLE : fd == 1 ? STD_OUTPUT_HANDLE : STD_ERROR_HANDLE);
+    return fd < 0 || h == INVALID_HANDLE_VALUE ? NULL : h;
+}
+
 // The kinds are `fs::Kind`'s: 1 a file, 2 a directory, 3 a link, 4 another. A junction is a link too. Of the other
 // marks a file can have for a driver to read, those of a socket, of Linux's own special files and of what stands for something
 // else, as a link of Linux's does, make another; any other is a file's whose bytes are kept elsewhere, as in OneDrive.
@@ -1332,7 +1340,10 @@ KOVA_RT uint8_t kova_native_os_set_mtime(const kova_string *path, int64_t second
 // through a loss of power.
 KOVA_RT uint8_t kova_os_sync(int32_t fd, const char *at) {
     (void)at;
-    return FlushFileBuffers(kova_handle(fd)) ? 0 : kova_os_failure((kova_sys_error)GetLastError());
+    const HANDLE h = kova_file_handle(fd);
+    // A pipe would wait for its reader.
+    if (fd < 3 && GetFileType(h) == FILE_TYPE_PIPE) return 4;
+    return FlushFileBuffers(h) ? 0 : kova_os_failure((kova_sys_error)GetLastError());
 }
 
 // Windows syncs only what is open to change.

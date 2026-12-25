@@ -13,6 +13,7 @@ static void pause_ms(unsigned ms) {
 // ── Processes ───────────────────────────────────────────────────────────────────────────────
 // This program again, told what to run: `child` and the place in the program of a function, with its argument, or
 // `test` and a test's number.
+static HANDLE child_in; // its standard input; NULL: none
 static HANDLE child_start(const char *role, uintptr_t which, const char *arg, HANDLE out, HANDLE err) {
     char command[2 * MAX_PATH + 1024];
     wchar_t wide[2 * MAX_PATH + 1024];
@@ -20,7 +21,7 @@ static HANDLE child_start(const char *role, uintptr_t which, const char *arg, HA
     CHECK(GetModuleFileNameA(NULL, self, sizeof self) < sizeof self);
     snprintf(command, sizeof command, "\"%s\" %s %llu \"%s\"", self, role, (unsigned long long)which, arg);
     CHECK(MultiByteToWideChar(CP_UTF8, 0, command, -1, wide, sizeof wide / sizeof *wide) != 0);
-    STARTUPINFOW start = {.cb = sizeof start, .dwFlags = STARTF_USESTDHANDLES, .hStdOutput = out, .hStdError = err};
+    STARTUPINFOW start = {.cb = sizeof start, .dwFlags = STARTF_USESTDHANDLES, .hStdInput = child_in, .hStdOutput = out, .hStdError = err};
     PROCESS_INFORMATION made;
     fflush(stdout);
     fflush(stderr);
@@ -695,7 +696,7 @@ static void test_print_overlapped(void) {
     CHECK(whole == PRINTERS * PRINTED);
 }
 
-#define SYSTEM_TESTS WALK_TESTS TEST(threads_refused), TEST(stack_ungrown), TEST(panic_unread), TEST(print_unread), TEST(print_overlapped), FILE_TESTS
+#define SYSTEM_TESTS WALK_TESTS TEST(threads_refused), TEST(stack_ungrown), TEST(panic_unread), TEST(print_unread), TEST(print_overlapped), FILE_TESTS STREAM_TESTS
 
 // ── What a parked task costs ────────────────────────────────────────────────────────────────
 // `parked N` prints the memory that N tasks asleep commit, each: in this process, and in the system, which counts what

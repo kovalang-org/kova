@@ -26,10 +26,40 @@ static DWORD WINAPI kova_stderr_watch(void *unused) {
     }
 }
 
+// One write to what isn't a console: how many of the `n` bytes were taken into `*wrote`, and Windows' error, or 0.
+//
+// A handle this program was given may be open for overlapped I/O, as the one pipe that an SSH server gives for both
+// standard streams, and Windows waits for such a write by the handle, which any other write to the pipe that ends lets
+// go too: the call would return with its bytes still to be read, and a panic would end the process with them. So a
+// write has an event of its own, or looks at its own state where Windows has no event to give. Neither changes
+// anything where the handle isn't open that way. A file on a disk would be written from its start on like this, so it
+// is written where it stands, and one that is open for overlapped I/O, which stands nowhere, at its end.
+static kova_sys_error kova_write_once(HANDLE to, const uint8_t *p, DWORD n, DWORD *wrote) {
+    OVERLAPPED call = {0};
+    *wrote = 0;
+    if (GetFileType(to) == FILE_TYPE_DISK) {
+        if (WriteFile(to, p, n, wrote, NULL)) return 0;
+        const DWORD e = GetLastError();
+        if (e != ERROR_INVALID_PARAMETER) return (kova_sys_error)e;
+        call.Offset = call.OffsetHigh = UINT32_MAX;
+    }
+    call.hEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
+    kova_sys_error e = WriteFile(to, p, n, NULL, &call) ? 0 : (kova_sys_error)GetLastError();
+    if (e == ERROR_IO_PENDING) {
+        e = 0;
+        while (__atomic_load_n(&call.Internal, __ATOMIC_ACQUIRE) == (DWORD)STATUS_PENDING)
+            if (call.hEvent != NULL) WaitForSingleObject(call.hEvent, INFINITE);
+            else Sleep(1);
+    }
+    if (e == 0 && !GetOverlappedResult(to, &call, wrote, FALSE)) e = (kova_sys_error)GetLastError();
+    if (call.hEvent != NULL) CloseHandle(call.hEvent);
+    return e;
+}
+
 static bool kova_stderr_write(HANDLE to, bool console, const uint8_t *p, size_t n) {
     if (console) return kova_console_write(to, p, n);
     for (DWORD wrote; n != 0; p += wrote, n -= wrote)
-        if (!WriteFile(to, p, (DWORD)n, &wrote, NULL) || wrote == 0) return false;
+        if (kova_write_once(to, p, (DWORD)n, &wrote) != 0 || wrote == 0) return false;
     return true;
 }
 

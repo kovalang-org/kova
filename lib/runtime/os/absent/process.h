@@ -12,7 +12,9 @@ KOVA_SYS uint8_t kova_real_child_signal(void *child, uint8_t number) { return 4;
 KOVA_SYS uint32_t kova_real_child_pid(const void *child) { return 0; }
 KOVA_SYS void kova_real_child_detach(void *child, const char *at) {}
 KOVA_SYS void kova_real_child_drop(void *child, const char *at) {}
+#ifndef KOVA_HAS_PIPES // a system that has them, and no processes yet
 KOVA_SYS uint8_t kova_real_process_pipe(int32_t *reader, int32_t *writer) { return 4; }
+#endif
 KOVA_SYS uint8_t kova_real_process_find(kova_string name, const kova_string *steps, const kova_string *values, size_t step_count, kova_string *out, const char *at) { return KOVA_UNKNOWN_PROGRAM; }
 
 #pragma GCC diagnostic pop

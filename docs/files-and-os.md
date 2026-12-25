@@ -398,6 +398,6 @@ fn main(io: std::Io) !std::IoError {
 
 ## Terminals
 
-- `f.is_tty(io)` on a `fs::FileReader` or `fs::FileWriter`. `tty::Terminal.open(io)` opens `/dev/tty` (`NotFound` without one); a `std::Reader` and `std::Writer`. `t.size(io)` gives `tty::Size{ columns, rows }`. `t->read_line(longest, io)` and `t->read_secret(longest, io)` (unechoed) return `?String`, null at Ctrl-D.
+- `f.is_tty(io)` on a `fs::FileReader` or `fs::FileWriter`. `tty::Terminal.open(io)` opens `/dev/tty`, or on Windows the console (`NotFound` without one); a `std::Reader` and `std::Writer`. `t.size(io)` gives `tty::Size{ columns, rows }`. `t->read_line(longest, io)` and `t->read_secret(longest, io)` (unechoed) return `?String`, null at Ctrl-D.
 - `hold try tty::Raw.open(mut t, io) { ... }`: keys as pressed; restored at the `}`, on panic (by the runtime), and on `SIGHUP`, `SIGINT`, `SIGQUIT` or `SIGTERM`. End raw output lines with `\r\n`.
 - Tests: `sim.set_terminal(size)`, then `sim.set_stdin` types and `sim.stdout()` shows the screen.

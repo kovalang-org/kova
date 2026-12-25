@@ -14,6 +14,13 @@ static size_t kova_utf8_cut(const uint8_t *p, size_t n) {
     return 0;
 }
 
+static bool kova_console_units(HANDLE console, const wchar_t *wide, int units) {
+    DWORD wrote;
+    for (int done = 0; done < units; done += (int)wrote)
+        if (!WriteConsoleW(console, wide + done, (DWORD)(units - done), &wrote, NULL) || wrote == 0) return false;
+    return true;
+}
+
 // Writes the bytes, U+FFFD for each that isn't UTF-8; false once the console fails, its error in
 // `GetLastError()`. No lock or allocation: a fault's handler writes too.
 static bool kova_console_write(HANDLE console, const uint8_t *p, size_t n) {
@@ -22,9 +29,7 @@ static bool kova_console_write(HANDLE console, const uint8_t *p, size_t n) {
         size_t piece = n;
         if (n > KOVA_CONSOLE_PIECE) piece = KOVA_CONSOLE_PIECE - kova_utf8_cut(p, KOVA_CONSOLE_PIECE);
         const int units = MultiByteToWideChar(CP_UTF8, 0, (const char *)p, (int)piece, wide, KOVA_CONSOLE_PIECE);
-        DWORD wrote;
-        for (int done = 0; done < units; done += (int)wrote)
-            if (!WriteConsoleW(console, wide + done, (DWORD)(units - done), &wrote, NULL) || wrote == 0) return false;
+        if (!kova_console_units(console, wide, units)) return false;
         p += piece;
         n -= piece;
     }
