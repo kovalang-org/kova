@@ -1,7 +1,6 @@
 """Reads the executables kova's own linker writes for Windows beside lld-link's of the same inputs.
 
-No Windows is needed: nothing runs. The programs are the Windows lane's (tools/windows_lane.py), a runtime's stand-in in
-place of the one that doesn't exist yet. What is checked: that every part of each file is
+No Windows is needed: nothing runs. The programs are the Windows lane's (tools/windows_lane.py). What is checked: that every part of each file is
 where its headers say, by the rules of Windows' loader; and that the two linkers agree on what isn't theirs to choose:
 the headers, the imports, thread-local storage and its callbacks, each kept function with its unwind description, and
 how many addresses move with the image. llvm-readobj, where it is installed, must read the same and complain of nothing.
@@ -176,7 +175,9 @@ def compare(own, lld):
     extra = 0
     if own.tls:
         (template, alignment, callbacks), (*_, theirs) = own.tls, lld.tls
-        assert (len(template), alignment, len(callbacks)) == (len(lld.tls[0]), lld.tls[1], len(theirs))
+        assert (alignment, len(callbacks)) == (lld.tls[1], len(theirs))
+        # Each linker has the variables in an order of its own, so the gaps before aligned ones differ.
+        assert abs(len(template) - len(lld.tls[0])) <= alignment
         # What an object names for the linker to keep (`/INCLUDE:`), here the directory and the two callbacks, kova's
         # linker keeps through a table of pointers.
         extra = 1 + len(callbacks)
@@ -204,7 +205,7 @@ def main(kova, work):
     if not tool:
         print('no llvm-readobj: the files are read by this probe alone')
     checked = list(check(work / 'programs', tool))
-    assert len(checked) == 9, checked
+    assert len(checked) == 7, checked
     for path in checked:
         data = path.read_bytes()
         assert str(work).encode() not in data and str(windows_lane.TOOLS.parent).encode() not in data, 'a path'

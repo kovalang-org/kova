@@ -22,13 +22,17 @@ RESULTS = {'ordinary': (3, b'to stdout\n', b'to stderr\n', []),
            'bad_image': (None, b'', b'', ['not started: Windows error 193']),
            'missing_dll': (0xc0000135, b'', b'', []),
            'wrong_expectation': (3, b'to stdout\n', b'to stderr\n', []),
-           **{f'{program}_{mode}_{linker}{suffix}': (0xc0000409, b'', panic + trace * (mode == 'development'), []) if suffix else
-              (0, printed, b'', [])
-              for program, printed, panic, trace in (
-                  ('route', windows_lane.ROUTE, windows_lane.PANIC, windows_lane.TRACE),
-                  ('hello', b'hello, 42\n', windows_lane.HELLO_PANIC, windows_lane.HELLO_TRACE))
-              for mode in ('development', 'release') for linker in windows_lane.LINKERS for suffix in ('', '_panic')},
            **{f'archives_{linker}': (0, windows_lane.checks(), b'', []) for linker in windows_lane.LINKERS}}
+# The Kova programs' runs, whose results are written out here once: that a stream or a code can't pass for another.
+for mode in windows_lane.MODES:
+    for linker in windows_lane.LINKERS:
+        for program, printed, panic, trace in (
+                ('route', windows_lane.ROUTE, windows_lane.PANIC, windows_lane.TRACE),
+                ('hello', b'hello, 42\n', windows_lane.HELLO_PANIC, windows_lane.HELLO_TRACE),
+                ('tasks', windows_lane.TASKS, windows_lane.TASKS_PANIC, windows_lane.TASKS_TRACE)):
+            RESULTS[f'{program}_{mode}_{linker}'] = 0, printed, b'', []
+            RESULTS[f'{program}_{mode}_{linker}_panic'] = 0xc0000409, b'', panic + trace * (mode == 'development'), []
+        RESULTS[f'tasks_{mode}_{linker}_arguments'] = 0, b''.join(map(windows_lane.said, windows_lane.ARGUMENTS)), b'', []
 
 
 class Judge(unittest.TestCase):
@@ -44,7 +48,7 @@ class Judge(unittest.TestCase):
     def test_every_end_as_expected_passes_with_the_one_known_failure(self):
         status, text = self.judge(RESULTS)
         self.assertEqual(status, 0, text)
-        self.assertIn('27 passed (0 beyond the ratchet), 0 not yet, 1 failed (1 known)', text)
+        self.assertIn('39 passed (0 beyond the ratchet), 0 not yet, 1 failed (1 known)', text)
 
     def test_each_line_of_the_trace_counts(self):
         lines = windows_lane.TRACE.splitlines(keepends=True)
@@ -76,14 +80,13 @@ class Run(unittest.TestCase):
     def test_a_program_windows_refuses_to_start_fails_alone(self):
         def start(command, **_):
             error = OSError('refused')
-            error.winerror = {'a': 193, 'b': 1260}[command[0].stem]  # a bad image, blocked by policy
+            error.winerror = {('a.exe',): 193, ('b.exe', 'one'): 1260}[command[0].name, *command[1:]]  # a bad image, blocked by policy
             raise error
 
         with TemporaryDirectory() as tmp, redirect_stdout(io.StringIO()), mock.patch.multiple(
                 windows_run, platform=mock.DEFAULT, function=mock.DEFAULT, Job=mock.DEFAULT), mock.patch('subprocess.Popen', start):
-            for name in ('a.exe', 'b.exe'):
-                (Path(tmp) / name).touch()
+            (Path(tmp) / 'runs.json').write_text(json.dumps({'first': ['a.exe'], 'second': ['b.exe', 'one']}))
             windows_run.main(tmp, Path(tmp) / 'results.jsonl')
             rows = [json.loads(line) for line in (Path(tmp) / 'results.jsonl').read_text().splitlines()]
         self.assertEqual([(row['name'], row['exit'], row['notes']) for row in rows],
-                         [('a', None, ['not started: Windows error 193']), ('b', None, ['not started: Windows error 1260'])])
+                         [('first', None, ['not started: Windows error 193']), ('second', None, ['not started: Windows error 1260'])])

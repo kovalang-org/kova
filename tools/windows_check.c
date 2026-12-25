@@ -1,5 +1,5 @@
-// The program tools/build_windows.py links from the Windows archives, with what a runtime has to supply to them. On
-// Windows it calls into each, prints a line a check and exits with the number that failed.
+// The program tools/build_windows.py links from the Windows archives. On Windows it
+// calls into each, prints a line a check and exits with the number that failed.
 #include <stdarg.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -8,41 +8,10 @@
 #include <string.h>
 #include <windows.h>
 
-// What the archives leave to the runtime, and the start of a program without a C start-up file.
-
-int _fltused = 0x9875; // that a program uses floating point: only its name matters
-
 // The C headers' own, over the calls the UCRT exports.
 __declspec(dllimport) int _crt_atexit(void (*)(void));
 __declspec(dllimport) int _configure_wide_argv(int);
 __declspec(dllimport) void _set_app_type(int);
-int fprintf(FILE *file, const char *format, ...) {
-    va_list args;
-    va_start(args, format);
-    int n = __stdio_common_vfprintf(0, file, format, NULL, args);
-    va_end(args);
-    return n;
-}
-
-// A stack grows a page at a time, through a guard page: a frame over a page touches each in order. The frame's size is
-// in rax, which stays, as does every other register.
-__asm__(".text\n.globl __chkstk\n.p2align 4\n__chkstk:\n"
-        "  pushq %rcx\n  pushq %rax\n  leaq 24(%rsp), %rcx\n  cmpq $0x1000, %rax\n  jb 2f\n"
-        "1: subq $0x1000, %rcx\n  orl $0, (%rcx)\n  subq $0x1000, %rax\n  cmpq $0x1000, %rax\n  ja 1b\n"
-        "2: subq %rax, %rcx\n  orl $0, (%rcx)\n  popq %rax\n  popq %rcx\n  ret\n");
-
-#ifndef LINKER_GIVES_TLS
-// Thread-local storage: the loader copies `.tls` for each thread, and calls the functions between `.CRT$XLA` and
-// `.CRT$XLZ`, which the linker sorts by name, as threads start and end.
-unsigned _tls_index;
-__attribute__((section(".tls"))) char tls_start = 0;
-__attribute__((section(".tls$ZZZ"))) char tls_end = 0;
-__attribute__((section(".CRT$XLA"))) const PIMAGE_TLS_CALLBACK callbacks_start = 0;
-__attribute__((section(".CRT$XLZ"))) const PIMAGE_TLS_CALLBACK callbacks_end = 0;
-extern const IMAGE_TLS_DIRECTORY64 _tls_used;
-const IMAGE_TLS_DIRECTORY64 _tls_used = {(uintptr_t)&tls_start, (uintptr_t)&tls_end, (uintptr_t)&_tls_index,
-                                         (uintptr_t)(&callbacks_start + 1), 0, 0};
-#endif
 
 // The archives' functions.
 void *kova__mi_malloc(size_t);

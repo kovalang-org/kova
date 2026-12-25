@@ -1,0 +1,99 @@
+// Threads (`os/sys.h`) on Windows, by `CreateThread`.
+//
+// How one ends. `kova_thread_run` returns, and the thread is `ExitThread`'s: Windows takes the lock of its
+// loader and calls each module that is loaded, on that thread, a program's callbacks in `.CRT$XL*`
+// among them. There mimalloc takes back the thread's part of the heap, after the C library's
+// own thread-local clean-up or before it: it serves a thread without one too. Then the thread's object is
+// signalled, which is what a join waits for. So:
+// - The runtime has nothing of its own to do in a callback: its last code on the thread ran before
+//   `kova_thread_run` returned. Nor has the room set aside for an overflow, part of the stack.
+// - A join in a `DllMain` waits for a thread that waits for the lock it holds. So a library that is unloaded has
+//   no thread to join: each call joined its own.
+// - As the process ends, by `ExitProcess`, the threads still running are stopped first, wherever they
+//   are, and get no callback. The runtime's are idle then: no task outlives `main`.
+//
+// It needn't be the C library's `_beginthreadex`, which is for a C library linked into the program: the
+// one in `ucrtbase.dll` sets a thread up as it first calls it, and hears of its end from the loader.
+
+struct kova_thread_job {
+    void *(*run)(void *);
+    void *arg;
+};
+
+static DWORD WINAPI kova_thread_run(void *p) {
+    const struct kova_thread_job job = *(struct kova_thread_job *)p;
+    HeapFree(GetProcessHeap(), 0, p);
+    job.run(job.arg);
+    return 0;
+}
+
+// What the system keeps of a stack's lowest end that a program can't use: the room for the fault's
+// handler (`kova_sys_faults_thread`), two pages where none was asked for, the guard page above it, and the last
+// page, never touched.
+#define KOVA_WINDOWS_HANDLER_ROOM ((ULONG)64 << 10)
+static size_t kova_stack_kept(ULONG room) {
+    return (room != 0 ? room : 2 * 4096) + 2 * 4096;
+}
+
+// Reserved, not committed: a page counts against the system's limit from its first touch. The job is in a block of
+// Windows' own heap, as the checking heap would count one of the runtime's.
+KOVA_SYS kova_sys_error kova_sys_thread_start(struct kova_sys_thread *id, size_t stack, void *(*run)(void *), void *arg) {
+    struct kova_thread_job *job = HeapAlloc(GetProcessHeap(), 0, sizeof *job);
+    if (job == NULL) return ERROR_NOT_ENOUGH_MEMORY;
+    *job = (struct kova_thread_job){run, arg};
+    const size_t reserve = stack == 0 ? 0 : stack + kova_stack_kept(KOVA_WINDOWS_HANDLER_ROOM);
+    const HANDLE made = CreateThread(NULL, reserve, kova_thread_run, job, STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
+    if (made == NULL) {
+        const kova_sys_error e = (kova_sys_error)GetLastError();
+        HeapFree(GetProcessHeap(), 0, job);
+        return e;
+    }
+    if (id != NULL) id->os = (uintptr_t)made;
+    else CloseHandle(made);
+    return 0;
+}
+
+KOVA_SYS kova_sys_error kova_sys_thread_join(struct kova_sys_thread id) {
+    if (WaitForSingleObject((HANDLE)id.os, INFINITE) != WAIT_OBJECT_0) return (kova_sys_error)GetLastError();
+    CloseHandle((HANDLE)id.os);
+    return 0;
+}
+
+KOVA_SYS bool kova_sys_thread_try_join(struct kova_sys_thread id) {
+    if (WaitForSingleObject((HANDLE)id.os, 0) != WAIT_OBJECT_0) return false;
+    CloseHandle((HANDLE)id.os);
+    return true;
+}
+
+// Of the thread's own group: Windows counts at most 64 CPUs in one.
+KOVA_SYS size_t kova_sys_cpus(void) {
+    const DWORD saved = GetLastError();
+    GROUP_AFFINITY own;
+    const bool known = GetThreadGroupAffinity(GetCurrentThread(), &own);
+    SetLastError(saved);
+    const int n = known ? __builtin_popcountll(own.Mask) : 0;
+    return n > 0 ? (size_t)n : 1;
+}
+
+KOVA_SYS void kova_sys_at_fork(void (*before)(void), void (*after)(void)) {
+    (void)before, (void)after;
+}
+
+KOVA_SYS void kova_sys_thread_name(const char *name) {
+    wchar_t wide[16];
+    if (kova_wide(name, wide, sizeof wide / sizeof *wide)) (void)SetThreadDescription(GetCurrentThread(), wide);
+}
+
+KOVA_SYS void kova_sys_yield(void) {
+    (void)SwitchToThread();
+}
+
+// Windows gives the whole of what it reserved. A thread the runtime didn't start may have asked for no room.
+KOVA_SYS struct kova_stack kova_sys_stack(void) {
+    ULONG_PTR lo, hi;
+    ULONG room = 0;
+    GetCurrentThreadStackLimits(&lo, &hi);
+    (void)SetThreadStackGuarantee(&room); // for 0 it changes nothing and says what there is
+    lo += kova_stack_kept(room);
+    return (struct kova_stack){lo, hi - lo};
+}

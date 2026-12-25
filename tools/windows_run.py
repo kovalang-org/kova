@@ -3,7 +3,8 @@
 
   python windows_run.py PROGRAMS RESULTS
 
-PROGRAMS holds the executables (`*.exe`). RESULTS gets a line of JSON for each as it ends: `name`, `exit` (all 32 bits,
+PROGRAMS holds the executables and `runs.json`, which names each run and gives its command: an executable there and its
+arguments. RESULTS gets a line of JSON for each as it ends: `name`, `exit` (all 32 bits,
 unsigned; null if Windows refused to start it), `stdout` and `stderr` (their exact bytes, in base64) and `notes`, what
 else a judge must know: Windows' error for a refusal, a stop at the time or output limit, or processes left running. It
 judges nothing, and needs only Python.
@@ -79,7 +80,7 @@ class Job:
         check(function('kernel32', 'CloseHandle', wintypes.BOOL, wintypes.HANDLE)(self.handle))
 
 
-def run(program):
+def run(command):
     with closing(Job()) as job:  # an error here ends the program too, and with it the readers
         streams, over = (bytearray(), bytearray()), threading.Event()
 
@@ -92,7 +93,7 @@ def run(program):
                     job.end()
 
         try:
-            child = subprocess.Popen([program], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+            child = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                      stderr=subprocess.PIPE, bufsize=0, creationflags=CREATE_SUSPENDED)
         except OSError as refused:  # a bad image, or a policy against it; a missing DLL is an exit code
             return None, *streams, [f'not started: Windows error {refused.winerror}']
@@ -130,13 +131,14 @@ def main(programs, results):
     # The programs inherit this: a crash ends one at once, with no dialog and no error report.
     function('kernel32', 'SetErrorMode', wintypes.UINT, wintypes.UINT)(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX)
     with open(results, 'w', encoding='utf-8', newline='\n') as out:
-        for program in sorted(Path(programs).resolve().glob('*.exe')):
+        folder = Path(programs).resolve()
+        for name, (program, *arguments) in json.loads((folder / 'runs.json').read_text()).items():
             started = time.monotonic()
-            code, stdout, stderr, notes = run(program)
+            code, stdout, stderr, notes = run([folder / program, *arguments])
             ended = 'no exit' if code is None else f'exit 0x{code:08x}'
-            print(f'{program.stem}: {ended}, {len(stdout)} + {len(stderr)} bytes, '
+            print(f'{name}: {ended}, {len(stdout)} + {len(stderr)} bytes, '
                   f'{time.monotonic() - started:.2f} s {"; ".join(notes)}', flush=True)
-            out.write(json.dumps({'name': program.stem, 'exit': code, 'stdout': base64.b64encode(stdout).decode(),
+            out.write(json.dumps({'name': name, 'exit': code, 'stdout': base64.b64encode(stdout).decode(),
                                   'stderr': base64.b64encode(stderr).decode(), 'notes': notes}) + '\n')
             out.flush()
 

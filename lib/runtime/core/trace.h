@@ -4,7 +4,8 @@
 // is at, and under the checking heap, for each raw-pointer read or write, its line. A trace
 // walks the frame-pointer chain (every Kova function and all of the runtime's C keep the
 // frame pointer, `rbp` or `x29`), checks each frame against the stack's bounds, and looks
-// each return address up in the table. Native code stores nothing per call.
+// each return address up in the table; where C keeps no such chain the system finds the callers
+// (`KOVA_SYS_UNWINDS`). Native code stores nothing per call.
 // Walking needs no debug information and allocates nothing, so the stack-overflow handler can
 // trace from the alternate stack too.
 
@@ -156,7 +157,11 @@ static bool kova_trace_same(const char *a, const char *b) {
 struct kova_cursor {
     struct kova_pc pc;
     const struct kova_frame *rec;
+#ifdef KOVA_SYS_UNWINDS
+    struct kova_sys_walk walk;
+#else
     uintptr_t fp, lo, hi;
+#endif
     // The next frame found, its function's row, line and frame address.
     bool found;
     const struct kova_pc_func *f;
@@ -166,19 +171,28 @@ struct kova_cursor {
     const char *inlined;
 };
 
+// The next frame outwards: the address its call returns to, or 0 after the last, and its frame's.
+static inline uintptr_t kova_cursor_step(struct kova_cursor *c, uintptr_t *owner) {
+#ifdef KOVA_SYS_UNWINDS
+    return kova_sys_walk_next(&c->walk, owner);
+#else
+    const uintptr_t fp = c->fp;
+    if (fp == 0) return 0;
+    // The frames past a helper's work are the helper's own: the walk goes on at the jump.
+    const bool jumped = c->rec != NULL && c->rec->fn == &kova_trace_jump_marker && fp > (uintptr_t)c->rec;
+    if (jumped || (fp & 7) != 0 || fp < c->lo || c->hi < 16 || fp > c->hi - 16) return c->fp = 0;
+    const uintptr_t next = ((const uintptr_t *)fp)[0];
+    c->fp = next > fp ? next : 0;
+    c->lo = fp + 16;
+    *owner = next > fp ? next : UINTPTR_MAX;
+    return ((const uintptr_t *)fp)[1];
+#endif
+}
+
 // Finds the next frame of the table, unless one is found.
 static void kova_cursor_find(struct kova_cursor *c) {
-    while (!c->found && c->fp != 0) {
-        const uintptr_t fp = c->fp;
-        // The frames past a helper's work are the helper's own: the walk goes on at the jump.
-        const bool jumped = c->rec != NULL && c->rec->fn == &kova_trace_jump_marker && fp > (uintptr_t)c->rec;
-        if (jumped || (fp & 7) != 0 || fp < c->lo || c->hi < 16 || fp > c->hi - 16) {
-            c->fp = 0;
-            break;
-        }
-        const uintptr_t next = ((const uintptr_t *)fp)[0], ret = ((const uintptr_t *)fp)[1];
-        c->fp = next > fp ? next : 0;
-        c->lo = fp + 16;
+    uintptr_t ret, owner = 0;
+    while (!c->found && (ret = kova_cursor_step(c, &owner)) != 0) {
         const struct kova_pc_func *f = kova_pc_row(&c->pc, ret);
         if (f == NULL) continue;
         const struct kova_pc_call *call = kova_pc_call(f, (uint32_t)(ret - (uintptr_t)kova_pc_field(&f->code)));
@@ -186,7 +200,7 @@ static void kova_cursor_find(struct kova_cursor *c) {
         c->found = true;
         c->f = f;
         c->at = call != NULL ? kova_pc_field(&call->at) : NULL;
-        c->owner = next > fp ? next : UINTPTR_MAX;
+        c->owner = owner;
     }
 }
 
@@ -197,9 +211,13 @@ static const struct kova_frame *kova_cursor_record(struct kova_cursor *c) {
         const struct kova_frame *r = c->rec;
         if (r == NULL || (c->found && (uintptr_t)r >= c->owner)) return NULL;
         if (r->fn != &kova_trace_jump_marker) return r;
+#ifdef KOVA_SYS_UNWINDS
+        return NULL; // no thread hands its work to a helper there
+#else
         // A helper thread's work: the walk goes on where the stack that handed it over was.
         const struct kova_trace_jump *j = (const void *)r;
         *c = (struct kova_cursor){.pc = c->pc, .rec = r->up, .fp = j->fp, .lo = j->lo, .hi = j->hi};
+#endif
     }
 }
 
@@ -231,6 +249,7 @@ static void kova_cursor_pop(struct kova_cursor *c) {
     else c->found = false;
 }
 
+#ifndef KOVA_SYS_UNWINDS
 // Whether the frame record at `fp` returns into a call the table names.
 static bool kova_trace_returns(const struct kova_pc *t, uintptr_t fp, uintptr_t lo, uintptr_t hi) {
     if ((fp & 7) != 0 || fp < lo || hi < 16 || fp > hi - 16) return false;
@@ -249,11 +268,19 @@ static uintptr_t kova_trace_record(const struct kova_pc *t, uintptr_t lo, uintpt
     }
     return 0;
 }
+#endif
 
 // Starts at the caller of the runtime function that asks, or where an overflow faulted.
 __attribute__((noinline)) static struct kova_cursor kova_cursor_start(void) {
     struct kova_cursor c = {.pc = kova_pc_table(), .rec = kova_top};
     const struct kova_sys_fault *fault = kova_fault.regs;
+#ifdef KOVA_SYS_UNWINDS
+    kova_sys_walk_start(&c.walk, fault);
+    if (fault == NULL) return c;
+    // The tables say how to leave a function wherever it is, so the walk has the caller of one that has no frame yet:
+    // left to add is the call that faulted as it pushed its return. No address is above this floor.
+    const uintptr_t floor = UINTPTR_MAX, hi = 0;
+#else
     const uintptr_t floor = kova_fault.floor;
     if (fault == NULL) {
         // From the caller's frame, which outlives this one.
@@ -268,6 +295,8 @@ __attribute__((noinline)) static struct kova_cursor kova_cursor_start(void) {
     // C that uses the frame pointer for data, as a sanitizer's allocator does, leaves no frame
     // there: the walk starts at the innermost frame record on the stack instead.
     if ((c.fp & 7) != 0 || c.fp < c.lo || c.fp >= c.hi) c.fp = kova_trace_record(&c.pc, c.lo, c.hi);
+    const uintptr_t hi = c.hi;
+#endif
     // The faulting function: before its frame is made, or as it makes a call, the return
     // address its processor's instructions show names its line (`arch/*/fault.h`), which
     // the instruction it faulted at tells, as the walk can't: its frame record isn't stored
@@ -276,7 +305,7 @@ __attribute__((noinline)) static struct kova_cursor kova_cursor_start(void) {
     const unsigned char *ip = (const unsigned char *)fault->ip;
     const struct kova_pc_func *f = kova_pc_row(&c.pc, fault->ip);
     uintptr_t ret = 0;
-    KOVA_FAULT_RETURN(ret, ip, f, fault, c.fp, floor, c.hi);
+    KOVA_FAULT_RETURN(ret, ip, f, fault, c.fp, floor, hi);
     const struct kova_pc_func *g = ret != 0 ? kova_pc_row(&c.pc, ret) : NULL;
     const struct kova_pc_call *call = g != NULL ? kova_pc_call(g, (uint32_t)(ret - (uintptr_t)kova_pc_field(&g->code))) : NULL;
     if (call != NULL) {

@@ -11,8 +11,9 @@
   `KOVA_TASKS_SUSPEND`, and what does that supplies the names `os/sys.h` lists.
 - Outside `arch/`, no assembly, no processor intrinsics and none of their headers.
 - A `*_test.c`, a host program of its own around a runtime file, may include system headers.
-- Only `object.c` and `prelude.h` include runtime files (`#include "..."`), by their paths from
-  the runtime's directory, which the system-C route flattens (`runtime_source` in src/build_package_c.kova).
+- Only `object.c`, `prelude.h` and Windows' `support.c`, an object of its own, include runtime
+  files (`#include "..."`), by their paths from the runtime's directory, which the system-C route
+  flattens (`runtime_source` in src/build_package_c.kova).
 - Each entry native code calls that a system's files define is in `os/absent/` too, with the same parameters, for
   a system that lacks its subject: no C names it, so neither the compiler nor the linker misses it there. What
   `core/` asks of a system they do miss (`tools/runtime_conformance.py`). `os/absent/` answers nothing else, and
@@ -77,7 +78,7 @@ INCLUDE = re.compile(r'^\s*#\s*include\s*([<"])([^>"]+)[>"]')
 SYSCALL = re.compile(r'\bsyscall\s*\(')
 TRANSPORT = re.compile(r'epoll|\bKOVA_INTERNAL_IO_', re.I)
 LINUX_PATH = re.compile(r'"/(?:proc|sys)(?:/|")')
-ROOT_FILES = {'object.c', 'prelude.h'}
+ROOT_FILES = {'object.c', 'prelude.h', 'os/windows/support.c'}
 # The files of a system whose subject has another's name.
 SUBJECT = {'fslock': 'files', 'testdata': 'files'}
 DEFINED = re.compile(r'^KOVA_(RT|SYS|FN) ([^;{}]*?\b(kova_\w+)\([^;{}]*\)) \{', re.M)
@@ -122,7 +123,7 @@ def check(rel, text):
             quoted, header = m.group(1) == '"', m.group(2)
             if quoted:
                 if rel not in ROOT_FILES and not test:
-                    found.append((n, f'#include "{header}": only object.c and prelude.h include runtime files'))
+                    found.append((n, f'#include "{header}": only object.c, prelude.h and support.c include runtime files'))
                 continue
             if LINUX_HEADERS.match(header) and os_name != 'linux':
                 found.append((n, f'<{header}> is Linux\'s: only os/linux/ includes it'))

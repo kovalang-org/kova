@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""Build the private heap and `std`'s C for Windows on x86-64 and arm64, on any host with Clang and LLD, and check them.
+"""Build the runtime, its private heap and `std`'s C for Windows on x86-64 and arm64, on any host with Clang and LLD, and
+check them.
 
-  tools/build_windows.py OUT               # a new directory: OUT/<triple>/libkova-{heap,std}.a, and OUT/check.exe
+  tools/build_windows.py OUT               # a new directory: OUT/<triple>/libkova-*.a, and OUT/check.exe
   tools/build_windows.py --check           # the same in a scratch directory
   tools/build_windows.py --headers LIB OUT # the pinned headers again: vendor/runtime/VENDOR.md
 
@@ -31,16 +32,18 @@ import tomllib
 
 import build_runtime
 from build_runtime import C_ENV, ROOT
+import runtime_entries
 
 X64, ARM64 = TRIPLES = ('x86_64-pc-windows-msvc', 'aarch64-pc-windows-msvc')
 KIT = Path('vendor/runtime/windows-headers.tar.xz')
-KIT_SHA256 = '3c9205b4cba58cdf47336a03431b79830405f2ad20942aa7181ba63d66a2a378'
-CHECK = Path('tools/windows_check.c')
+KIT_SHA256 = '36d18768a036104cb12f365a123289198a56725a06d2f6baf3f2c92e2e8a1038'
+CHECK, TLS = Path('tools/windows_check.c'), Path('tools/windows_tls.c')
 # The runtime's shared part and its flag, which `runtime_layout.py` has Clang read for Windows.
 RUNTIME_READ = (Path('tools/runtime_portable.c'), ['-Ilib/runtime'])
 # The paths it reads, from the repository root: `test.py fast` runs it after a change to one.
-READS = (r'(?:lib/std/(?:.*\.(?:c|h|S|inc)|kova\.toml)$|vendor/mimalloc/|vendor/runtime/windows-headers|'
-         r'src/link/dlls\.kova$|tools/(?:build_runtime\.py|windows_check\.c)$)')
+READS = (r'(?:lib/runtime/|lib/std/(?:.*\.(?:c|h|S|inc)|kova\.toml)$|vendor/mimalloc/|vendor/runtime/windows-headers|'
+         r'src/(?:link/dlls|core/runtime(?:_names)?|mir/emit\w*)\.kova$|'
+         r'tools/(?:(?:build_runtime|runtime_entries)\.py|windows_(?:check|tls)\.c)$)')
 
 # The table Kova's linker imports from.
 DLLS = Path('src/link/dlls.kova')
@@ -60,15 +63,16 @@ def read_dlls(text):
 IMPORTS = read_dlls((ROOT / DLLS).read_text())
 # What the check's own program needs beside them.
 CHECK_IMPORTS = {
-    'ucrtbase.dll': '''
-        __p___argc __p___wargv __stdio_common_vfprintf _configure_wide_argv _crt_atexit _set_app_type strcmp wcscmp''',
+    'ucrtbase.dll': '_crt_atexit wcscmp',
     'kernel32.dll': '''
-        AddVectoredExceptionHandler CreateProcessW CreateThread GetExitCodeProcess GetModuleFileNameW GetModuleHandleW
-        RtlCaptureStackBackTrace RtlLookupFunctionEntry WaitForMultipleObjects WaitForSingleObject''',
-    'advapi32.dll': '',
+        AddVectoredExceptionHandler CreateProcessW GetExitCodeProcess GetModuleFileNameW GetModuleHandleW
+        RtlCaptureStackBackTrace''',
 }
-# The runtime's to define: `windows_check.c` stands in for it.
-RUNTIME = {'__chkstk', '_fltused', '_tls_index', '_tls_used', 'fprintf'}
+# Another's to define: the linker's, for lld-link `windows_tls.c`'s; the object writer's, the bounds of Kova's table of
+# calls; and the program's.
+GIVEN = {'_tls_index', '_tls_used', '__start_kova_pc', '__stop_kova_pc', 'main'}
+# What `support.c` gives under the names C and Clang have for it, in an archive: a toolchain's own come before it.
+SUPPORT = {'__chkstk', '__udivti3', '_fltused', 'fprintf'}
 # Vale's assembly, which carries no unwind tables. It calls nothing, so no exception or trace passes through it. Seven
 # of its functions move the stack (`gcm*_opt`, `gctr*_bytes`, `compute_iv_stdcall`): at a fault inside one, Windows takes
 # it for a function that doesn't, and a saved register for its return address, so a trace from there is wrong.
@@ -107,9 +111,18 @@ def unpack(directory):
     return Path(directory) / 'windows/include'
 
 
-def sources():
-    """Each source with its flags, by archive, from the repository root. The flags are those of the other systems."""
+def sources(triple, entries):
+    """Each source with its flags, by archive, from the repository root. The flags are those of the other systems, and
+    `entries` what holds the runtime to the compiler's table. A program's runtime comes in two modes, and a library's, which
+    never traces: all with a thread for each task."""
     common = ['-O2', '-ffp-contract=off']
+    runtime = [*common, *build_runtime.RELEASE, '-fno-math-errno', '-std=gnu11', '-Wall', '-Wextra', '-Werror', '-Ilib/runtime']
+    # A trace on x86-64 walks by the unwind tables, which describe a function as it is.
+    frames = [] if triple == X64 else build_runtime.FRAMES
+    for name, flags in (('dev', ['-DKOVA_TRACE=1', *frames]), ('release', []), ('library', ['-DKOVA_LIBRARY=1'])):
+        # Subjects that a system lacks leave some of `core/` without a caller.
+        yield f'runtime-{name}', Path('lib/runtime/object.c'), [*runtime, *flags, '-Wno-unused-function', entries]
+    yield 'support', Path('lib/runtime/os/windows/support.c'), runtime
     yield 'heap', Path('vendor/mimalloc/src/static.c'), [
         *common, '-DNDEBUG', '-DMI_SKIP_COLLECT_ON_EXIT=1', '-Ivendor/mimalloc/include',
         '-include', 'vendor/mimalloc/kova_names.h']
@@ -141,8 +154,8 @@ def build(out, headers):
     jobs, archives = [], {}
     for triple in TRIPLES:
         command = cc(headers, triple)
-        for archive, source, flags in sources():
-            name = source.relative_to('lib/std') if archive == 'std' else Path('heap')
+        for archive, source, flags in sources(triple, runtime_entries.flag(out / 'obj')):
+            name = source.relative_to('lib/std') if archive == 'std' else Path(archive)
             obj = Path('obj', triple, archive, f'{name}.o')
             (out / obj).parent.mkdir(parents=True, exist_ok=True)
             jobs.append(partial(run, [*command, *flags, '-c', source, '-o', out / obj], cwd=ROOT))
@@ -229,19 +242,19 @@ class Coff:
 
 def visible(names):
     """The names among `names` that another library's could meet: neither Kova's, `.weak.` in front for a weak one's
-    fallback, nor a constant's, named by its value."""
-    return sorted(n for n in names if not re.match(r'(?:\.weak\.)?kova_|\?\?_C@|__(?:real|xmm|ymm)@', n))
+    fallback and `.refptr.` for its address, nor a constant's, named by its value."""
+    return sorted(n for n in names if not re.match(r'(?:\.weak\.|\.refptr\.)?(?:kova_|__(?:start|stop)_kova_pc)|\?\?_C@|__(?:real|xmm|ymm)@', n))
 
 
 def check_archives(archives):
     """What is wrong with one triple's objects, by archive."""
     objects = [o for members in archives.values() for o in members]
     defined = set().union(*(o.external(True) for o in objects))
-    known = RUNTIME.union(*IMPORTS.values())
+    known = GIVEN.union(*IMPORTS.values())
     for o in objects:
         if o.time:
             yield f'{o.path}: holds the time it was made'
-        if names := visible(o.external(True)):
+        if names := visible(o.external(True) - (SUPPORT if Path(o.path).stem == 'support' else set())):
             yield f'{o.path}: defines names that are not Kova\'s own: {" ".join(names)}'
         if names := sorted(n for n in o.external(False) - defined if n.removeprefix('__imp_') not in known):
             yield f'{o.path}: needs names nothing is known to give: {" ".join(names)}'
@@ -274,20 +287,25 @@ CALLBACKS = {'.CRT$XLB': ['mi_win_main_attach'], '.CRT$XLY': ['mi_win_main_detac
 KEPT = {'_tls_used', 'kova___mi_tls_callback_pre', 'kova___mi_tls_callback_post'}
 
 
+# The archives that the check's program calls into. The runtime's own test is `lib/runtime/os/conformance_test.c`.
+CHECKED = ('std', 'heap', 'support')
+
+
 def link_check(out, headers):
     """OUT/check.exe and its map, by lld-link, from the x86-64 archives and import libraries made of IMPORTS."""
     scratch = out / 'obj'
-    run([*cc(headers, X64), '-O2', '-Wall', '-Wextra', '-Werror', '-c', CHECK, '-o', scratch / 'check.o'], cwd=ROOT)
+    for source in (CHECK, TLS):
+        run([*cc(headers, X64), '-O2', '-Wall', '-Wextra', '-Werror', '-c', source, '-o', scratch / f'{source.stem}.o'], cwd=ROOT)
     libraries = []
     for dll, names in IMPORTS.items():
         definition = Path('obj', dll).with_suffix('.def')
-        exports = '\n'.join([*names, *CHECK_IMPORTS[dll].split()])
+        exports = '\n'.join([*names, *CHECK_IMPORTS.get(dll, '').split()])
         (out / definition).write_text(f'LIBRARY {dll}\nEXPORTS\n{exports}\n')
         libraries.append(definition.with_suffix('.lib'))
         lld_link('/lib', '/machine:x64', f'/def:{definition}', f'/out:{libraries[-1]}', cwd=out)
     lld_link('/nologo', '/nodefaultlib', '/entry:kova_entry', '/subsystem:console', '/opt:ref', '/opt:noicf',
-             '/out:check.exe', '/map:obj/check.map', 'obj/check.o',
-             *(f'{X64}/libkova-{a}.a' for a in ('std', 'heap')), *libraries, cwd=out)
+             '/out:check.exe', '/map:obj/check.map', *(f'obj/{source.stem}.o' for source in (CHECK, TLS)),
+             *(f'{X64}/libkova-{a}.a' for a in CHECKED), *libraries, cwd=out)
     return (out / 'check.exe').read_bytes(), (scratch / 'check.map').read_text()
 
 
@@ -340,8 +358,8 @@ def check_image(image, map_text, archives):
                         yield f'check.exe: the link dropped the unwind table of {name}'
     if kept < 100:
         yield f'check.exe: found only {kept} of the archives\' functions in the link\'s map'
-    if image.dlls != set(IMPORTS):
-        yield f'check.exe: loads {sorted(image.dlls)}, expected {sorted(IMPORTS)}'
+    if not image.dlls <= set(IMPORTS):
+        yield f'check.exe: loads {sorted(image.dlls)}, expected none but {sorted(IMPORTS)}'
     names = {address: name for (_, name), address in placed.items()}
     callbacks = [names.get(a, hex(a)) for a in image.callbacks]
     if callbacks != [name for names in CALLBACKS.values() for name in names]:
@@ -353,7 +371,8 @@ def collect_headers(lib, out):
     tree = lib.resolve() / 'libc/include/any-windows-any'
     found = set()
     for triple in TRIPLES:
-        for source, flags in [*((s, f) for _, s, f in sources()), (CHECK, []), RUNTIME_READ]:
+        # What holds the runtime to the compiler's table includes no header.
+        for source, flags in [*((s, f) for _, s, f in sources(triple, '-DKOVA_NO_ENTRIES')), (CHECK, []), RUNTIME_READ]:
             command = [str(a) for a in (*cc(tree, triple), *flags, '-M', source)]
             rule = subprocess.check_output(command, cwd=ROOT, env=C_ENV, text=True)
             found |= {Path(p).relative_to(tree) for p in rule.replace('\\\n', ' ').split() if p.startswith(f'{tree}/')}

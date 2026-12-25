@@ -77,7 +77,7 @@ KOVA_SYS void kova_sys_address_wait(uint32_t *word, uint32_t expected);
 // The same, ending too for the time `until` on the monotonic clock (`kova_sys_monotonic`);
 // `UINT64_MAX` for no time. The caller reads the clock again as it reads the word: the wait may
 // end before `until`, as for any other wake, or after it, by a tick of the system's timer (up to
-// 16 ms on Windows) or, on macOS, by the time the system slept meanwhile.
+// 16 ms on Windows) or, on macOS and Windows, by the time the system slept meanwhile.
 KOVA_SYS void kova_sys_address_wait_until(uint32_t *word, uint32_t expected, uint64_t until);
 // Wakes up to `n` of the threads asleep on `word`. `errno` stays as it was, asleep or none.
 KOVA_SYS void kova_sys_address_wake(uint32_t *word, int n);
@@ -128,8 +128,8 @@ struct kova_sys_ready;
 // for it, and only the system that counts a wait in milliseconds rounds to them.
 // Linux and macOS: `poll`, to the next millisecond; for a time alone, the address wait, which
 // is finer. Windows: `WaitForMultipleObjects`, the timer among its handles, since its own limit
-// ends up to 16 ms late. A browser: never reached, as its one thread may not block; the task is
-// suspended before.
+// ends up to 16 ms late. macOS and Windows: late, as the address wait, by the time the system slept
+// meanwhile. A browser: never reached, as its one thread may not block; the task is suspended before.
 KOVA_SYS void kova_sys_wait(const struct kova_sys_wakeup *w, const struct kova_sys_ready *on, size_t n, uint64_t until);
 
 // ── Clocks ──────────────────────────────────────────────────────────────────────────────────
@@ -139,7 +139,8 @@ KOVA_SYS void kova_sys_wait(const struct kova_sys_wakeup *w, const struct kova_s
 // `KOVA_SYS_MONOTONIC`. Linux: `CLOCK_MONOTONIC`, which stops while the system sleeps. macOS:
 // `CLOCK_MONOTONIC_RAW` (`mach_continuous_time`), which counts then, as macOS's `CLOCK_MONOTONIC`
 // does, but ticks with the processor's counter, where `CLOCK_MONOTONIC` ticks in whole
-// microseconds (`CLOCK_UPTIME_RAW` ticks as finely but stops while the system sleeps).
+// microseconds (`CLOCK_UPTIME_RAW` ticks as finely but stops while the system sleeps). Windows:
+// `QueryPerformanceCounter`, which counts then.
 KOVA_SYS uint64_t kova_sys_monotonic(void);
 // The calendar's time: whole seconds since 1970-01-01T00:00:00Z, rounded down, into `*seconds`;
 // the nanoseconds past them, the result. Linux and macOS: `CLOCK_REALTIME`.
@@ -197,7 +198,7 @@ KOVA_SYS size_t kova_sys_cpus(void);
 // nothing to do.
 KOVA_SYS void kova_sys_at_fork(void (*before)(void), void (*after)(void));
 // Names the calling thread, as `ps` and debuggers show it: at most 15 bytes. Linux:
-// `PR_SET_NAME`. macOS: `pthread_setname_np`.
+// `PR_SET_NAME`. macOS: `pthread_setname_np`. Windows: `SetThreadDescription`.
 KOVA_SYS void kova_sys_thread_name(const char *name);
 // Offers the CPU to another thread that is ready; it may do nothing. Linux and macOS:
 // `sched_yield`.
@@ -265,7 +266,8 @@ KOVA_SYS const char *kova_sys_decimal_point(void);
 // handler too: as one write where the OS can. False once standard error fails or stays full for
 // a second in all: the caller then writes no more. `*until` is 0 at a message's first call and
 // the OS's own after: that second is the message's, however many calls it takes. It may change
-// the parts. Linux, macOS: `writev`. Windows: `WriteFile`. A browser: `console.error`.
+// the parts. Linux, macOS: `writev`. Windows: `WriteFile`, which nothing can end: a panic there ends the
+// process once one write stands still for a second, and any other text waits. A browser: `console.error`.
 struct kova_sys_part {
     const void *p;
     size_t n;
@@ -285,8 +287,8 @@ __attribute__((noreturn)) KOVA_SYS void kova_sys_abort(void);
 // What a program or a test does first on this OS, once; a library's host never does. Linux and
 // macOS: a write to a closed pipe is an error, not the end of the program, and how a child ended
 // can be read, whoever started this process with those signals ignored; macOS also: the open-file
-// limit raised from its default of 256 to `min(rlim_max, OPEN_MAX)`. Windows: sockets, a UTF-8
-// console and no error dialogs. A browser: nothing.
+// limit raised from its default of 256 to `min(rlim_max, OPEN_MAX)`. Windows: no error dialogs.
+// A browser: nothing.
 //
 // `testing`, a test process: no core file, even through a piped core handler, no dialog, and no
 // debugger attaching unprivileged; how it ends and the panic's note stay. Best effort.
@@ -380,6 +382,18 @@ KOVA_SYS uint8_t kova_testdata_load(struct kova_world *w, const char *path, cons
 // and `__stop_kova_pc`); `KOVA_SYS_PC_LABEL(start)` and `(end)` follow each in its
 // declaration, an asm label where the linker's name is none C spells (macOS: Apple's linker's
 // `section$start$__TEXT$__kova_pc`), else nothing. Undefined where the runtime uses none.
+//
+// `KOVA_SYS_UNWINDS`: defined where C keeps no chain of frame pointers, as on x86-64 Windows: a trace then
+// walks the stack by the calls below, and `system.h` defines `struct kova_sys_walk`, which a trace copies.
+#ifdef KOVA_SYS_UNWINDS
+struct kova_sys_walk;
+// Starts at the caller of the function that calls this or, in a fault's handler, of the function that the
+// fault interrupted.
+KOVA_SYS void kova_sys_walk_start(struct kova_sys_walk *w, const struct kova_sys_fault *fault);
+// The address in the next function outwards that its call returns to, or 0 after the last. `*frame`: that function's
+// frame pointer where it is Kova's, above all it keeps in its frame.
+KOVA_SYS uintptr_t kova_sys_walk_next(struct kova_sys_walk *w, uintptr_t *frame);
+#endif
 
 // ── Tasks that suspend (`KOVA_TASKS_SUSPEND`) ────────────────────────────────────────────────
 // Defined where a real `io`'s task that waits has its stack suspended, and its thread runs another

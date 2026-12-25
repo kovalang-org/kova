@@ -18,11 +18,11 @@
 #include <time.h>
 
 // ── What a system's own `system.h` says ─────────────────────────────────────────────────────
-#define KOVA_SYS_LINUX_SIGNALS 1
-#define KOVA_SYS_STACK_SECTION ".kova"
 #ifdef _WIN32
 #include "os/windows/system.h"
 #else
+#define KOVA_SYS_LINUX_SIGNALS 1
+#define KOVA_SYS_STACK_SECTION ".kova"
 #define KOVA_SYS_CAN_DENY 0
 #endif
 

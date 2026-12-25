@@ -574,7 +574,7 @@ class Fast(unittest.TestCase):
         os_kova = 'lib/std/os/os.kova'
         planned, notes = steps(Diff(('tests/cases/programs/hello/runs.txt', 'tests/cases/tooling/err_cleanup/a.kova', 'lib/runtime/io.c',
                                      os_kova), {os_kova: ['c fn f() {']}), filters=['tasks'])
-        self.assertEqual(list(planned), ['doc-links', 'runtime-layout', 'probe-c', 'runtime-conformance',
+        self.assertEqual(list(planned), ['doc-links', 'runtime-layout', 'windows-c', 'probe-c', 'runtime-conformance',
                                          'selfhost-units', 'std-check', 'cases', 'checked-heap',
                                          'linux-arm64', 'api', 'core'])
         expected = whole(doc_snapshot_cases(t.case_paths(t.ROOT)) | {'err_cleanup', 'hello'}) | {
@@ -1135,7 +1135,7 @@ class Lints(unittest.TestCase):
 
     def test_a_lint_runs_after_a_change_to_what_it_reads_or_to_itself_alone(self):
         for path, lints in (('src/core/plan.kova', ['doc-links']),
-                            ('lib/runtime/core/core.h', ['doc-links', 'runtime-layout']),
+                            ('lib/runtime/core/core.h', ['doc-links', 'runtime-layout', 'windows-c']),
                             ('lib/std/kova.toml', ['doc-links', 'std-c-names', 'windows-c']),
                             # Added, moved or deleted: a C file or header of std must be in a module.
                             ('lib/std/once.h', ['doc-links', 'std-c-names', 'windows-c']),

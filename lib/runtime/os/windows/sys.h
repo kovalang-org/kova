@@ -1,0 +1,32 @@
+// Windows' small subjects of `os/sys.h`: the wakeup's panic, random bytes, the locale, start-up.
+
+__attribute__((noreturn, cold, noinline)) static void kova_wakeup_gone(void) {
+    kova_panic("a handle that the runtime waits on is gone: C code closed it", NULL);
+}
+
+// In `bcryptprimitives.dll`, which every process has that asks Windows for random bytes.
+BOOL WINAPI ProcessPrng(PBYTE data, SIZE_T size);
+
+// It never fails: where Windows can't make random bytes, it ends the process.
+KOVA_SYS kova_sys_error kova_sys_entropy(uint8_t *p, size_t n) {
+    (void)ProcessPrng(p, n);
+    return 0;
+}
+
+KOVA_SYS const char *kova_sys_entropy_call(void) {
+    return "ProcessPrng";
+}
+
+// Each thread has a `localeconv` of its own here.
+KOVA_SYS const char *kova_sys_decimal_point(void) {
+    return localeconv()->decimal_point;
+}
+
+// No window that asks for a disk or a network drive: the call fails instead. A test's crash also ends it
+// at once, with neither a window nor a report to wait for. Children inherit both. The console needs no
+// set-up, as it is written to in UTF-16 (`os/windows/console.h`): its code page outlives the program and
+// is every other's there too.
+KOVA_SYS size_t kova_sys_start(bool testing) {
+    (void)SetErrorMode(GetErrorMode() | SEM_FAILCRITICALERRORS | (testing ? SEM_NOGPFAULTERRORBOX : 0u));
+    return kova_sys_stack().size;
+}

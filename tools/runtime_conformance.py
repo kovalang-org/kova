@@ -125,7 +125,7 @@ def musl(scratch, target, prefix):
 
 def absent_prelude():
     """`prelude.h`, by which every system lacks each subject it may, and can't deny memory."""
-    text = re.sub(rf'#include "os/(?:posix|linux|darwin|browser|absent)/(?:{"|".join(SUBJECTS)})\.h"\n', '',
+    text = re.sub(rf'#include "os/\w+/(?:{"|".join(SUBJECTS)})\.h"\n', '',
                   (RUNTIME / 'prelude.h').read_text(encoding='utf-8'))
     text = text.replace('#include "os/sys.h"\n', '#undef KOVA_SYS_CAN_DENY\n#define KOVA_SYS_CAN_DENY 0\n#include "os/sys.h"\n')
     return text + ''.join(f'#include "os/absent/{path.name}"\n' for path in sorted((RUNTIME / 'os/absent').iterdir()))

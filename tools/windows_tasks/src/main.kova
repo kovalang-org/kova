@@ -1,0 +1,153 @@
+import c
+import std
+import std::random
+import std::stdout
+import std::time
+
+fn main(args: []String, io: std::Io) !std::IoError {
+    // The program's own name is the first argument.
+    if args.len() == 2 && args[1] == "panic" {
+        return try fail(io)
+    }
+    if args.len() > 1 {
+        return try say(args, io)
+    }
+    let cpu = io.cpu()
+    try stdout::print("computed ${compute(cpu)}\n", io)
+    try stdout::print("piped ${pipe(io)}\n", io)
+    try stdout::print("blocked ${block(cpu)}\n", io)
+    let slept: bool = side_by_side(io)
+    try stdout::print("40 sleeps of 100 ms end together: ${slept}\n", io)
+    let start: std::Instant = time::monotonic(io)
+    let stopped: !std::IoError = time::sleep(1h, io.within(50ms))
+    let took: std::Duration = time::monotonic(io) - start
+    try stdout::print(
+        "an hour cut at 50 ms: ${stopped.error}, ${!(took < 50ms) && took < 10s}\n",
+        io,
+    )
+    let first: !std::IoError = first_error(io)
+    try stdout::print("one task fails: ${first.error}\n", io)
+    try stdout::print("two tokens differ: ${random::token(io) != random::token(io)}\n", io)
+}
+
+fn say(args: []String, io: std::Io) !std::IoError {
+    for i in 1..<args.len() {
+        let arg: String = args[i].clone()
+        if arg.len() > 100 {
+            try stdout::print("${arg.len()} bytes\n", io)
+        } else {
+            try stdout::print("[${arg}]\n", io)
+        }
+    }
+}
+
+fn sum_to(n: u64) u64 {
+    var sum: u64 = 0
+    for i in 1..=n {
+        sum += i
+    }
+    return sum
+}
+
+fn compute(cpu: std::Cpu) u64 {
+    var sum: u64 = 0
+    taskgroup (cpu) {
+        for i in 0..<100 {
+            sum += spawn sum_to(u64(i) * 1000)
+        }
+    }
+    return sum
+}
+
+fn send_all(n: u64, out: own std::Sender<u64>, cpu: std::Cpu) {
+    for i in 1..=n {
+        if out.send(i, cpu).error != null {
+            return
+        }
+    }
+}
+
+fn receive_all(from: own std::Receiver<u64>, cpu: std::Cpu) u64 {
+    var sum: u64 = 0
+    for let x = from.receive(cpu) {
+        sum += x
+    }
+    return sum
+}
+
+// Each send waits for its receive.
+fn pipe(io: std::Io) u64 {
+    let ch = std::Channel<u64>.new(0)
+    let cpu = io.cpu()
+    let sum: u64
+    taskgroup (io) {
+        sum = spawn receive_all(own ch.receiver, cpu)
+        spawn send_all(2000, own ch.sender, cpu)
+    }
+    return sum
+}
+
+#c(blocks)
+fn nap(n: i32) i32 {
+    return c::nap(20, n)
+}
+
+fn block(cpu: std::Cpu) i32 {
+    var sum: i32 = 0
+    taskgroup (cpu) {
+        for i in 1..=8 {
+            sum += spawn nap(i32(i))
+        }
+    }
+    return sum
+}
+
+fn doze(io: std::Io) {
+    if time::sleep(100ms, io).error != null {
+        panic("the sleep was stopped")
+    }
+}
+
+fn side_by_side(io: std::Io) bool {
+    let start: std::Instant = time::monotonic(io)
+    taskgroup (io) {
+        for _ in 0..<40 {
+            spawn doze(io)
+        }
+    }
+    let took: std::Duration = time::monotonic(io) - start
+    return !(took < 100ms) && took < 2s
+}
+
+fn wait_long(io: std::Io) {
+    let slept: !std::IoError = time::sleep(1h, io)
+    if slept.error != std::IoError.Cancelled {
+        panic("the sleep was not cancelled")
+    }
+}
+
+fn refuse(io: std::Io) !std::IoError {
+    try time::sleep(20ms, io)
+    return std::IoError.NotFound
+}
+
+// Its error ends the other task's sleep.
+fn first_error(io: std::Io) !std::IoError {
+    taskgroup (io) {
+        spawn wait_long(io)
+        try spawn refuse(io)
+    }
+}
+
+fn share(total: i64, among: i64) i64 {
+    return total / among
+}
+
+fn fail(io: std::Io) !std::IoError {
+    let shared: i64
+    taskgroup (io) {
+        spawn wait_long(io)
+        shared = spawn share(42, 0)
+    }
+    try stdout::print("shared ${shared}\n", io)
+}

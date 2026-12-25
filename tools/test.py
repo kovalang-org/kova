@@ -309,7 +309,7 @@ LINTS = {
     'runtime-layout': Lint('tools/runtime_layout.py'),  # the runtime's OS and processor code where they belong
     'std-c-names': Lint('tools/std_c_names.py', ('--check',)),  # std's C is in modules, their names headers current
     'heap-names': Lint('tools/heap_names.py', ('--check',)),  # the private heap's names header is current
-    'windows-c': Lint('tools/build_windows.py', ('--check',)),  # the heap and std's C, built for Windows, are whole
+    'windows-c': Lint('tools/build_windows.py', ('--check',)),  # the runtime, its heap and std's C, built for Windows, are whole
 }
 # Checks that run on every whole main or full run.
 GATE_ALWAYS = ('python-tests', 'kova-check',

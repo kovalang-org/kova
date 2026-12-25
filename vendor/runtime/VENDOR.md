@@ -79,7 +79,7 @@ For a dependency update, reproduce twice before replacing the archive and updati
 
 ## Windows headers
 
-`windows-headers.tar.xz` (SHA-256 `3c9205b4cba58cdf47336a03431b79830405f2ad20942aa7181ba63d66a2a378`) holds the 116 headers of the C library (the UCRT) and the Windows API that the private heap, `std`'s C, `tools/windows_check.c` and the runtime's shared part (`tools/runtime_portable.c`) include, for x86-64 and arm64. `tools/build_windows.py` compiles those for Windows on any host with Clang and LLD; no target uses the result yet. They are inputs of that build only: no release or program holds one. A source that includes a header the archive lacks fails to compile: rebuild the archive.
+`windows-headers.tar.xz` (SHA-256 `36d18768a036104cb12f365a123289198a56725a06d2f6baf3f2c92e2e8a1038`) holds the 118 headers of the C library (the UCRT) and the Windows API that the runtime, the private heap, `std`'s C and `tools/windows_check.c` include, for x86-64 and arm64. `tools/build_windows.py` compiles those for Windows on any host with Clang and LLD; no target uses the result yet. They are inputs of that build only: no release or program holds one. A source that includes a header the archive lacks fails to compile: rebuild the archive.
 
 They are [mingw-w64](https://www.mingw-w64.org)'s, at commit `31bd54ab7d5fe03c67ed2bb1a57e531b9c7f8cc4`, as Zig 0.17.1 ships them: each is byte for byte that commit's, but `_mingw.h`, which mingw-w64's `configure` makes (here for the UCRT). None is edited. Keep the notices, which are in the archive:
 

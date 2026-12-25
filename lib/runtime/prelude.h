@@ -3,7 +3,7 @@
 // by OS, `os/sys.h` the interface each OS directory implements, `os/posix/` the systems that
 // share POSIX; `arch/` what differs by processor. This file alone picks an OS's files and a
 // processor's, by the compiler's predefined macros: `os/linux/` for Linux, `os/darwin/` for
-// macOS, `os/browser/` for WebAssembly.
+// macOS, `os/windows/` for Windows, `os/browser/` for WebAssembly.
 //
 // Each system has one include list, in two halves around `core/`'s: what declares the system, which
 // is all `core/` needs of it, and what implements it, which may use the whole of `core/`. So a new
@@ -72,6 +72,13 @@
 #ifndef __EMSCRIPTEN__
 #include "os/browser/heap.h"
 #endif
+#elif defined(_WIN32) && !defined(KOVA_INTERFACE_ONLY)
+#include "os/windows/system.h"
+#include "os/windows/io_backend.h"
+#include "os/sys.h"
+#include "os/windows/failure.h"
+#include "os/windows/waits.h"
+#include "os/windows/heap.h"
 #elif defined(KOVA_INTERFACE_ONLY)
 // No system: `core/` read against the interface alone (the runtime's layout check).
 #include "os/sys.h"
@@ -204,5 +211,24 @@
 #include "os/absent/signal.h"
 #ifndef __EMSCRIPTEN__
 #include "os/browser/libc.h"
+#endif
+#elif defined(_WIN32) && !defined(KOVA_INTERFACE_ONLY)
+#include "os/windows/text.h"
+#include "os/windows/memory.h"
+#include "os/windows/threads.h"
+#include "os/windows/sys.h"
+#include "os/windows/faults.h"
+#include "os/windows/unwind.h"
+#include "os/windows/console.h"
+#include "os/windows/last_words.h"
+#include "os/windows/print.h"
+#include "os/absent/files.h"
+#include "os/absent/streams.h"
+#include "os/absent/tty.h"
+#include "os/absent/net.h"
+#include "os/absent/process.h"
+#include "os/absent/signal.h"
+#ifndef KOVA_LIBRARY
+#include "os/windows/entry.h"
 #endif
 #endif
