@@ -33,21 +33,74 @@ pub enum NativeLinkFault implements std::Error {
     },
 }
 
+// A build that ends before a link: what it prints, and its exit status.
+struct Stopped {
+    text: String,
+    status: u8,
+}
+
 // The most bytes read of a function order.
 const ORDER_LIMIT: usize = 16 << 20
 
 // Only written products take a function order or a measurement layout. Keep
 // cached fragments and the in-memory loader independent of the process
-// environment. The one way to a linker, so where a target without one is refused.
+// environment. The one way to a linker, so where a target without one stops.
 fn layout_written(
     fragments: mut image::Packet<image::Image>,
     machine: target::Target,
     system: bool,
     io: std::Io,
-) ?String {
-    if machine.compiles_only() {
-        return "error[not-supported]: kova compiled this for `${machine}` but can't write an object or an executable for it yet; `kova check --target=${machine}` checks for it\n"
+) ?Stopped {
+    let failure: ?String = lay_out(mut fragments, machine, system, io)
+    if failure != null {
+        return Stopped{ text: own failure, status: 1 }
     }
+    if machine.compiles_only() {
+        return stop_unlinked(fragments, machine, io)
+    }
+    return null
+}
+
+// The compiler's own tests link the code of a target kova can't link for themselves:
+// `KOVA_INTERNAL_OBJECT=FILE`, which alone admits such a target (`command_line.kova`), writes it
+// there as an object, and the build ends well with that.
+fn stop_unlinked(
+    fragments: image::Packet<image::Image>,
+    machine: target::Target,
+    io: std::Io,
+) Stopped {
+    let path: String = env::get("KOVA_INTERNAL_OBJECT", io) ?? ""
+    let object: List<u8>!c_build::SystemLinkError = c_build::system_object(
+        machine,
+        fragments,
+        link::ObjectNames.new(),
+    )
+    if object.error != null {
+        match object.error {
+            c_build::SystemLinkError.Diagnostic => {
+                return Stopped{ text: object.error.text.clone(), status: 1 }
+            }
+            _ => return Stopped{ text: "error: KOVA_INTERNAL_OBJECT: ${object.error}\n", status: 1 }
+        }
+    }
+    let wrote: !std::IoError = write_object(path, object, io)
+    if wrote.error != null {
+        return Stopped{ text: "error: KOVA_INTERNAL_OBJECT: ${wrote.error}\n", status: 1 }
+    }
+    return Stopped{ text: "", status: 0 }
+}
+
+fn write_object(path: String, object: []u8, io: std::Io) !std::IoError {
+    var file = try fs::FileWriter.open(path, fs::IfExists.Truncate, io)
+    try file->write(object, io)
+}
+
+fn lay_out(
+    fragments: mut image::Packet<image::Image>,
+    machine: target::Target,
+    system: bool,
+    io: std::Io,
+) ?String {
     let order: ?String = env::get("KOVA_INTERNAL_FUNCTION_ORDER", io)
     if order != null {
         let listed: String!std::IoError = read_order(order, io)

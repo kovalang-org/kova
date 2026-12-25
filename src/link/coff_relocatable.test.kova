@@ -1,0 +1,451 @@
+import std::testing
+import kova_compiler::abi
+import kova_compiler::image
+import kova_compiler::target
+
+// Of a COFF object's symbol `index`: its name, its value, its section, its class.
+fn coff_symbol(b: []u8, index: usize) String {
+    let symbols = usize(object_word(b, 48))
+    let strings: usize = symbols + 20 * usize(object_word(b, 52))
+    let at: usize = symbols + 20 * index
+    var name: String = coff_text(b, at, 8)
+    if object_word(b, at) == 0 {
+        name = coff_text(b, strings + usize(object_word(b, at + 4)), b.len())
+    }
+    let kind: String
+    match b[at + 18] {
+        2 => kind = "external"
+        3 => kind = "static"
+        _ => kind = "?"
+    }
+    var function = ""
+    if b[at + 16] == 0x20 {
+        function = " function"
+    }
+    return "${name} = ${object_word(b, at + 12)}:${object_word(b, at + 8):x} ${kind}${function}"
+}
+
+// The bytes at `at` up to a NUL, at most `limit`.
+fn coff_text(b: []u8, at: usize, limit: usize) String {
+    var end: usize = at
+    for end < b.len() && end - at < limit && b[end] != 0 {
+        end += 1
+    }
+    return String.over(b[at..<end]).clone()
+}
+
+// A COFF object as text: each section with its bytes, relocations and COMDAT, then the symbols
+// after the sections' own.
+fn coff_dump(b: []u8) String {
+    let sections = usize(object_word(b, 44))
+    let symbols = usize(object_word(b, 48))
+    var out = "machine ${object_word(b, 4) >> 16:x} time ${object_word(b, 8)}\n"
+    for i in 0..<sections {
+        let h: usize = 56 + 40 * i
+        let size = usize(object_word(b, h + 16))
+        let raw = usize(object_word(b, h + 20))
+        out->append(
+            "${i + 1} ${coff_text(b, h, 8)} size ${size:x} flags ${object_word(b, h + 36):x}",
+        )
+        let own_symbol: usize = symbols + 20 * (2 * i)
+        testing::expect(object_word(b, own_symbol + 12) == u32(i + 1))
+        testing::expect(object_word(b, own_symbol + 20) == u32(size))
+        let parent: u32 = object_word(b, own_symbol + 32) & 0xffff
+        out->append(" select ${b[own_symbol + 34]}")
+        if parent != 0 {
+            out->append(" with ${parent}")
+        }
+        out->append("\n")
+        if raw != 0 && size != 0 {
+            out->append("  ")
+            for x in b[raw..<(raw + size)] {
+                out->append("${x:02x}")
+            }
+            out->append("\n")
+        }
+        let count: u32 = object_word(b, h + 32) & 0xffff
+        for r in 0..<usize(count) {
+            let row: usize = usize(object_word(b, h + 24)) + 10 * r
+            let kind: u16 = u16.from_little_endian(b[(row + 8)..<(row + 10)])
+            let named: usize = usize(object_word(b, row + 4))
+            let name: String = coff_symbol(b, named)
+            out->append("  ${object_word(b, row):x} type ${kind} ${name}\n")
+        }
+    }
+    for i in (2 * sections)..<usize(object_word(b, 52)) {
+        out->append("${coff_symbol(b, i)}\n")
+    }
+    return out
+}
+
+fn x86_fixup(
+    section: u32,
+    offset: u64,
+    symbol: u32,
+    kind: abi::X86Fixup,
+    addend: i64,
+) image::Fixup {
+    return image::Fixup{
+        section: section,
+        offset: offset,
+        symbol: symbol,
+        kind: kind.tag(),
+        addend: addend,
+    }
+}
+
+fn local_range(section: u32, offset: u64, size: u64) image::Symbol {
+    return image::Symbol{
+        linkage: image::Linkage.Local{
+            range: image::Range{ section: section, offset: offset, size: size },
+        },
+        ..
+    }
+}
+
+fn imported(name: image::Name) image::Symbol {
+    return image::Symbol{ linkage: image::Linkage.Imported{ name: name }, .. }
+}
+
+fn coff_of(p: image::Packet<image::Image>) List<u8>!ObjectError {
+    return try write_coff_object(p, target::Arch.X8664, ObjectNames.new())
+}
+
+test "a COFF object: a COMDAT a section, a PC row with its code, the table's bounds, C's addresses" {
+    var p = image::Packet<image::Image>.new(image::Image.new())
+    let main: image::Name = c_name(mut p, "main")
+    let import_name: image::Name = c_name(mut p, "an_import_of_c")
+    let floor: image::Name = scoped_name(mut p, "runtime", "floor")
+    let move: image::Name = c_name(mut p, "memmove")
+    let helper: image::Name = scoped_name(mut p, "app", "helper")
+    // call an_import_of_c; mov rax, [rip + its slot]; lea rcx, [rip + text + 2];
+    // cmp dword [rip + data], imm8; call floor; call memmove; call helper; jmp cold
+    let code: [43]u8 = [
+        0xe8,
+        0,
+        0,
+        0,
+        0,
+        0x48,
+        0x8b,
+        0x05,
+        0,
+        0,
+        0,
+        0,
+        0x48,
+        0x8d,
+        0x0d,
+        0,
+        0,
+        0,
+        0,
+        0x83,
+        0x3d,
+        0,
+        0,
+        0,
+        0,
+        7,
+        0xe8,
+        0,
+        0,
+        0,
+        0,
+        0xe8,
+        0,
+        0,
+        0,
+        0,
+        0xe8,
+        0,
+        0,
+        0,
+        0,
+        0x90,
+        0xc3,
+    ]
+    let main_code: image::Span = packet_span(mut p, code)
+    let text: image::Span = packet_span(mut p, "xxhello\x00")
+    let row: image::Span = packet_span(mut p, [16]u8.filled(0))
+    let words: image::Span = packet_span(mut p, [16]u8.filled(0))
+    let cold: image::Span = packet_span(mut p, [0xe9, 0, 0, 0, 0])
+    let role: image::Span = packet_span(mut p, "cold")
+    let ret: image::Span = packet_span(mut p, [0xc3])
+    let four: image::Span = packet_span(mut p, [1, 2, 3, 4])
+    var cold_symbol: image::Symbol = local_range(4, 0, 5)
+    cold_symbol.local_code = image::LocalCode{ role: role, .. }
+    testing::expect(
+        p.rows->append_fragment(
+            [
+                image::Section{
+                    permissions: image::Permissions.Code,
+                    alignment_log: 4,
+                    bytes: main_code,
+                    ..
+                },
+                image::Section{ permissions: image::Permissions.ReadOnly, bytes: text, .. },
+                image::Section{
+                    permissions: image::Permissions.ReadOnly,
+                    alignment_log: 2,
+                    bytes: row,
+                    pc_table: true,
+                    ..
+                },
+                image::Section{
+                    permissions: image::Permissions.Writable,
+                    alignment_log: 3,
+                    bytes: words,
+                    ..
+                },
+                image::Section{ permissions: image::Permissions.Code, bytes: cold, cold: true, .. },
+            ],
+            [
+                exported(main, 0, 43),
+                imported(import_name),
+                local_range(1, 2, 6),
+                local_range(3, 8, 8),
+                imported(floor),
+                imported(move),
+                imported(helper),
+                cold_symbol,
+                local_range(0, 0, 0),
+            ],
+            [
+                x86_fixup(0, 1, 1, abi::X86Fixup.Plt32, -4),
+                x86_fixup(0, 8, 1, abi::X86Fixup.GotPc32, -4),
+                x86_fixup(0, 15, 2, abi::X86Fixup.Rel32, -4),
+                // An immediate byte follows the field.
+                x86_fixup(0, 21, 3, abi::X86Fixup.Rel32, -5),
+                x86_fixup(0, 27, 4, abi::X86Fixup.Rel32, -4),
+                x86_fixup(0, 32, 5, abi::X86Fixup.Rel32, -4),
+                x86_fixup(0, 37, 6, abi::X86Fixup.Rel32, -4),
+                x86_fixup(2, 0, 8, abi::X86Fixup.Rel32, 0),
+                x86_fixup(2, 8, 2, abi::X86Fixup.Rel32, 1),
+                x86_fixup(3, 0, 2, abi::X86Fixup.Abs64, 1),
+                x86_fixup(3, 8, 1, abi::X86Fixup.Abs64, 0),
+                x86_fixup(4, 1, 0, abi::X86Fixup.Rel32, 37),
+            ],
+            List<[32]u8>.new(),
+            false,
+        ).error
+        == null,
+    )
+    testing::expect(
+        p.rows->append_fragment(
+            [
+                image::Section{ permissions: image::Permissions.Code, bytes: ret, .. },
+                // Empty and without a name: left out.
+                image::Section{ permissions: image::Permissions.ReadOnly, .. },
+                image::Section{
+                    permissions: image::Permissions.Writable,
+                    alignment_log: 13,
+                    zero_fill: 24,
+                    ..
+                },
+                image::Section{
+                    permissions: image::Permissions.Writable,
+                    bytes: four,
+                    storage: image::Storage.ThreadLocal,
+                    ..
+                },
+                image::Section{
+                    permissions: image::Permissions.Writable,
+                    zero_fill: 3,
+                    storage: image::Storage.ThreadLocal,
+                    ..
+                },
+            ],
+            [
+                image::Symbol{
+                    linkage: image::Linkage.Global{
+                        definition: image::Definition{
+                            name: helper,
+                            range: image::Range{ section: 0, size: 1, .. },
+                        },
+                    },
+                    ..
+                },
+            ],
+            List<image::Fixup>.new(),
+            List<[32]u8>.new(),
+            false,
+        ).error
+        == null,
+    )
+    let written: List<u8>!ObjectError = coff_of(p)
+    if written.error != null {
+        panic("the object is refused")
+    }
+    let want: String = """
+        machine 8664 time 0
+        1 .text size 2b flags 60501020 select 1
+          e800000000488d0500000000488d0d02000000833d0700000007e800000000e800000000e80000000090c3
+          1 type 4 an_import_of_c = 0:0 external function
+          8 type 4 an_import_of_c = 0:0 external function
+          f type 4 .rdata = 2:0 static
+          15 type 4 .data = 4:0 static
+          1b type 4 floor = 0:0 external function
+          20 type 4 memmove = 0:0 external function
+          25 type 4 app.helper = 6:0 static function
+        2 .rdata size 8 flags 40101040 select 1
+          787868656c6c6f00
+        3 kovapc$m size 10 flags 40501040 select 5 with 1
+          04000000000000000700000000000000
+          0 type 4 .text = 1:0 static
+          8 type 4 .rdata = 2:0 static
+        4 .data size 10 flags c0401040 select 1
+          03000000000000000000000000000000
+          0 type 1 .rdata = 2:0 static
+          8 type 1 an_import_of_c = 0:0 external function
+        5 .text$zz size 5 flags 60101020 select 1
+          e929000000
+          1 type 4 main = 1:0 external function
+        6 .text size 1 flags 60101020 select 1
+          c3
+        7 .bss size 18 flags c0e01080 select 1
+        8 .tls$ size 4 flags c0101040 select 1
+          01020304
+        9 .tls$ size 3 flags c0101040 select 1
+          000000
+        10 kovapc$a size 10 flags 40501040 select 2
+          00000000000000000000000000000000
+        11 kovapc$z size 10 flags 40501040 select 2
+          00000000000000000000000000000000
+        __start_kova_pc = 10:10 external
+        __stop_kova_pc = 11:0 external
+        main = 1:0 external function
+        main.cold = 5:0 static function
+        app.helper = 6:0 static function
+        $2 = 2:0 static
+        $4 = 4:0 static
+        $7 = 7:0 static
+        $8 = 8:0 static
+        $9 = 9:0 static
+        an_import_of_c = 0:0 external function
+        floor = 0:0 external function
+        memmove = 0:0 external function
+
+        """
+    let got: String = coff_dump(written)
+    if got != want {
+        panic("the object differs:\n${got}")
+    }
+    let again: List<u8>!ObjectError = coff_of(p)
+    testing::expect(again.error == null && again == written)
+}
+
+test "a COFF object counts sections past the 65,279 of the ordinary format" {
+    let count: usize = 70_000
+    var p = image::Packet<image::Image>.new(image::Image.new())
+    let ret: image::Span = packet_span(mut p, [0xc3])
+    let last: image::Name = c_name(mut p, "last")
+    let sections = List<image::Section>.filled(
+        count,
+        image::Section{ permissions: image::Permissions.Code, bytes: ret, .. },
+    )
+    testing::expect(
+        p.rows->append_fragment(
+            sections,
+            [exported(last, 0, 1), local_range(u32(count) - 1, 0, 1)],
+            List<image::Fixup>.new(),
+            List<[32]u8>.new(),
+            false,
+        ).error
+        == null,
+    )
+    let b: List<u8> = try coff_of(p)
+    // And the PC table's two bounds.
+    testing::expect(object_word(b, 44) == u32(count + 2))
+    let symbols: usize = 2 * (count + 2) + count + 2
+    testing::expect(object_word(b, 52) == u32(symbols))
+    testing::expect(coff_symbol(b, symbols - 1) == "$${count:x} = ${count}:0 static")
+}
+
+test "a COFF section of 65,535 relocations or more counts them in a row of its own" {
+    for count in [usize(65_534), 65_535, 65_536] {
+        var p = image::Packet<image::Image>.new(image::Image.new())
+        let table: image::Span = packet_span(mut p, List<u8>.filled(8 * count, 0))
+        let name: image::Name = c_name(mut p, "table")
+        var fixups = List<image::Fixup>.new()
+        for i in 0..<count {
+            fixups->push(x86_fixup(0, u64(8 * i), 0, abi::X86Fixup.Abs64, i64(i)))
+        }
+        testing::expect(
+            p.rows->append_fragment(
+                [image::Section{ permissions: image::Permissions.ReadOnly, bytes: table, .. }],
+                [exported(name, 0, 8)],
+                fixups,
+                List<[32]u8>.new(),
+                false,
+            ).error
+            == null,
+        )
+        let b: List<u8> = try coff_of(p)
+        let many: bool = count >= 65_535
+        let at = usize(object_word(b, 56 + 24))
+        testing::expect(((object_word(b, 56 + 36) & 0x0100_0000) != 0) == many)
+        var first: usize = at
+        if many {
+            testing::expect(object_word(b, 56 + 32) == 0xffff)
+            testing::expect(object_word(b, at) == u32(count + 1))
+            first += 10
+        } else {
+            testing::expect(object_word(b, 56 + 32) == u32(count))
+        }
+        testing::expect(object_word(b, first + 10 * (count - 1)) == u32(8 * (count - 1)))
+    }
+}
+
+test "what a COFF object can't say is refused" {
+    let code = image::Section{ permissions: image::Permissions.Code, .. }
+    // A thread-pointer offset is Linux's; 32-bit addresses; a displacement past 2 GiB, and past an
+    // `i64`; a slot not loaded by `mov`.
+    for fix in [
+        x86_fixup(0, 2, 0, abi::X86Fixup.ThreadPointer32, 0),
+        x86_fixup(0, 2, 0, abi::X86Fixup.Abs32, 0),
+        x86_fixup(0, 2, 0, abi::X86Fixup.Abs32Signed, 0),
+        x86_fixup(0, 2, 0, abi::X86Fixup.Rel32, i64.MAX),
+        x86_fixup(0, 2, 0, abi::X86Fixup.Rel32, i64(1) << 31),
+        x86_fixup(0, 2, 0, abi::X86Fixup.GotPc32, -4),
+    ] {
+        testing::expect(coff_refusal(code, fix) == ObjectError.Unsupported)
+    }
+    let past: image::Fixup = x86_fixup(0, 6, 0, abi::X86Fixup.Rel32, -4)
+    testing::expect(coff_refusal(code, past) == ObjectError.InvalidImage)
+    let fine: image::Fixup = x86_fixup(0, 4, 0, abi::X86Fixup.Rel32, -4)
+    testing::expect(coff_refusal(code, fine) == null)
+    var coarse: image::Section = code
+    coarse.alignment_log = 14
+    testing::expect(coff_refusal(coarse, fine) == ObjectError.Unsupported)
+    var constant: image::Section = code
+    constant.permissions = image::Permissions.ReadOnly
+    constant.storage = image::Storage.ThreadLocal
+    testing::expect(coff_refusal(constant, fine) == ObjectError.InvalidImage)
+    // The address of thread-local data, which is no one address.
+    constant.permissions = image::Permissions.Writable
+    let address: image::Fixup = x86_fixup(0, 0, 0, abi::X86Fixup.Abs64, 0)
+    testing::expect(coff_refusal(constant, address) == ObjectError.Unsupported)
+    testing::expect(coff_refusal(constant, fine) == ObjectError.Unsupported)
+    constant.permissions = image::Permissions.ReadOnly
+    // A row without a body.
+    constant.storage = image::Storage.Ordinary
+    constant.pc_table = true
+    testing::expect(coff_refusal(constant, fine) == ObjectError.InvalidImage)
+    let p = image::Packet<image::Image>.new(image::Image.new())
+    let other: List<u8>!ObjectError = write_coff_object(p, target::Arch.Arm64, ObjectNames.new())
+    testing::expect(other.error == ObjectError.Unsupported)
+}
+
+// Why an object of one eight-byte section with one fixup is refused, null if it isn't.
+fn coff_refusal(section: image::Section, fix: image::Fixup) ?ObjectError {
+    var p = image::Packet<image::Image>.new(image::Image.new())
+    var s: image::Section = section
+    s.bytes = packet_span(mut p, [8]u8.filled(0))
+    testing::expect(
+        p.rows->append_fragment([s], [local_range(0, 0, 8)], [fix], List<[32]u8>.new(), false).error
+        == null,
+    )
+    let written: List<u8>!ObjectError = coff_of(p)
+    return written.error
+}

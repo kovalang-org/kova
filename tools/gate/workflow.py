@@ -74,7 +74,8 @@ PLATFORMS = {
 # no hosted runner has the 16 KiB-page kernel of `linux-arm64-16k`.
 NO_JOB = {'linux-arm64-16k'}
 # What preflight and the tests need that the ubuntu-24.04 images lack.
-PACKAGES = ['bubblewrap', 'lld', 'strace', 'time', 'zlib1g-dev', 'libsqlite3-dev']
+# The probe `windows-object` runs `llvm-readobj`, of `llvm`.
+PACKAGES = ['bubblewrap', 'lld', 'llvm', 'strace', 'time', 'zlib1g-dev', 'libsqlite3-dev']
 BWRAP_PROFILE = '''abi <abi/4.0>,
 include <tunables/global>
 
