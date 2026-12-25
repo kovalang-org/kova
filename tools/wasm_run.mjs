@@ -2,8 +2,9 @@
 //
 //   node tools/wasm_run.mjs MODULE [ARG...]
 //
-// `main`'s result is the exit status, streams 2 and 3 are standard error, and a call that throws, as a panic does,
-// ends the process by SIGABRT. `KOVA_INTERNAL_RUNNER` takes this command for `kova run` and `kova test`.
+// `main`'s result is the exit status, streams 2 and 3 are standard error, stream 4 names a file for the message of a
+// panic, and a call that throws, as a panic does, ends the process by SIGABRT. `KOVA_INTERNAL_RUNNER` takes this
+// command for `kova run` and `kova test`.
 //
 // Of a program with C the module is in a script, which Emscripten wrote: it does all this by itself, but for a
 // panic's trace, as the module that Emscripten links has no source map of Kova's calls.
@@ -56,7 +57,7 @@ function put_arguments(instance, args) {
 }
 
 async function main([path, ...args]) {
-    const { readFileSync, writeSync } = await import("node:fs");
+    const { readFileSync, writeFileSync, writeSync } = await import("node:fs");
     const { basename } = await import("node:path");
     if (path === undefined) {
         console.error("usage: node tools/wasm_run.mjs MODULE [ARG...]");
@@ -90,12 +91,13 @@ async function main([path, ...args]) {
         return;
     }
     const { trace } = await import("../lib/runtime/os/browser/trace.mjs");
-    let said = "";
+    let said = "", note;
     const panic_text = new TextDecoder();
     let file, instance, argv;
     try {
         file = readFileSync(path);
         instance = new Instance(new WebAssembly.Module(file), (stream, bytes) => {
+            if (stream === 4) { note = new TextDecoder().decode(bytes); return; }
             if (stream === 3) said += panic_text.decode(bytes, { stream: true });
             put(stream === 1 ? 1 : 2, bytes);
         });
@@ -111,6 +113,7 @@ async function main([path, ...args]) {
         // A panic has said why. The rest hasn't, and a stack that overflowed is an address below the memory.
         const more = /memory access/.test(error?.message) ? " (the stack overflowed, or a pointer was bad)" : "";
         if (said === "") console.error(`${error}${more}`);
+        if (note !== undefined && said !== "") writeFileSync(note, said.replace(/^panic: /, ""));
         put(2, new TextEncoder().encode(trace(error, file, said)));
         process.kill(process.pid, "SIGABRT");
     }

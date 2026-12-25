@@ -212,7 +212,11 @@ class Check(unittest.TestCase):
         self.assertEqual(tc.cross_c_tools({}), ['clang', 'ld.lld'])
         self.assertEqual(tc.cross_c_tools({'CC': '/opt/llvm/bin/clang-21 -O1'}), ['/opt/llvm/bin/clang-21', 'ld.lld'])
         self.assertEqual(tc.cross_c_tools({'CC': 'ccache gcc'}), ['clang', 'ld.lld'])
-        self.assertEqual(tc.missing_cross_c_tools({'PATH': self.tmp.name}), ['clang', 'ld.lld'])
+        self.assertEqual(tc.missing_cross_c_tools(env={'PATH': self.tmp.name}), ['clang', 'ld.lld'])
+        self.assertEqual(tc.missing_cross_c_tools('browser-wasm', {'PATH': self.tmp.name}), ['emcc'])
+        header = {'status': 'decline', 'first_blocker': "c.h:1:1: error[c-header]: 'stdio.h' not found"}
+        self.assertEqual(tc.unbuilt({'a': header}, ['emcc']), {'a': 'emcc'})
+        self.assertEqual(tc.unbuilt({'a': header}, ['clang']), {})
 
 
     def test_a_target_with_no_qemu_lane_records_on_its_machine_and_notes_removed_cases(self):

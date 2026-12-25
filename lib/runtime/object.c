@@ -170,7 +170,12 @@ static bool kova_native_sim_body(void (KOVA_ABI *entry)(struct kova_native_world
 
 static void kova_native_test_begin(int argc, char **argv, bool checked_heap, uint64_t seed) {
     kova_testing = true;
-    if (argc > 3 && argv[3][0]) kova_panic_path = argv[3];
+    if (argc > 3 && argv[3][0]) {
+        kova_panic_path = argv[3];
+#ifdef KOVA_SYS_NOTE_AT
+        KOVA_SYS_NOTE_AT(kova_panic_path);
+#endif
+    }
     if (checked_heap) kova_start_checked();
     else kova_start();
     kova_start_test_hash(seed);

@@ -38,7 +38,7 @@ absent (`lib/runtime/os/sys.h`) and memory that can't be denied, under the check
 The target `browser-wasm` (Clang and wasm-ld) has a suite of its own, `lib/runtime/os/browser_test.c`, as the others'
 needs threads and processes: `tools/runtime_browser.py` builds it as the development runtime, the release one and with
 the checking heap, and beside it `absent_test.c`, the tests of `core/`'s byte search, compare, copy and fill, and
-`tools/std_c_test.c`, and runs each in node and in headless Chrome. An engine that isn't on the PATH prints "not run".
+`tools/std_c_test.c`, and runs each in node and in headless Chrome and Firefox. An engine that isn't on the PATH prints "not run".
 
 --stress runs only the stress suite, each build for SECONDS (default 10). Its verdict on weak memory
 comes from an arm64 processor: qemu runs a guest on its host's memory order, so under qemu it checks

@@ -14,8 +14,8 @@ compiler makes sanitized code for it. For macos-arm64, first the ordinary pass o
 kova's own route there, then the same written pass, which links with kova's own Mach-O linker,
 then the checking-heap pass (`--mode=checked-heap`) over every case.
 For browser-wasm, linux-arm64's pass, whose modules tools/wasm_run.mjs runs in node: no machine is its own, so
-it has no `remote` or `native`, and what is said of qemu-user below holds for node. No change makes `test.py fast`
-run it yet, `--only browser-wasm` alone does.
+it has no `remote` or `native`, and what is said of qemu-user below holds for node. tools/browser_lane.py
+runs every case in `full`, and a sample in `main`.
 What they write is compared with their sections of `expected.txt` as written, never normalized
 per target.
 A case passes, is "not yet" (a limit of the compiler for TARGET, exactly as tests/cases/README.md
@@ -256,9 +256,11 @@ def no_macos_archives(env=os.environ):
     return sys.platform == 'linux' and env.get('GITHUB_ACTIONS') == 'true' and not env.get('DARWIN_MANIFEST')
 
 
-def missing_cross_c_tools(env=os.environ):
-    """Those of `cross_c_tools` this host lacks: a case `kova` refuses to build for one of them didn't run."""
-    return [tool for tool in cross_c_tools(env) if shutil.which(tool, path=env.get('PATH')) is None]
+def missing_cross_c_tools(target='linux-arm64', env=os.environ):
+    """Those of `cross_c_tools`, or for a page Emscripten's `emcc`, this host lacks: a case `kova` refuses to build for
+    one of them didn't run."""
+    tools = ['emcc'] if target == 'browser-wasm' else cross_c_tools(env)
+    return [tool for tool in tools if shutil.which(tool, path=env.get('PATH')) is None]
 
 
 def unbuilt(rows, missing):
@@ -268,7 +270,8 @@ def unbuilt(rows, missing):
     found = {}
     for name, row in rows.items():
         why = row.get('first_blocker') or ''
-        tool = next((t for t in missing if f'no `{t}` on the PATH' in why), None)
+        # Emscripten brings a page's C headers too, and `kova` then says which one it didn't find.
+        tool = next((t for t in missing if f'no `{t}` on the PATH' in why or t == 'emcc' and 'error[c-header]' in why), None)
         if row['status'] == 'decline' and tool:
             found[name] = tool
     return found

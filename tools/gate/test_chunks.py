@@ -198,7 +198,7 @@ class Chunks(unittest.TestCase):
             self.assertEqual({c.args[1]: c.kwargs['sample'] for c in gate.target_calls},
                              {'linux-arm64': False, 'macos-arm64': True})
             self.assertEqual([c.args[0] for c in gate.check.call_args_list],
-                             ['case-containment', 'difftest', 'c-table-parity'])
+                             ['case-containment', 'difftest', 'browser-wasm', 'c-table-parity'])
             self.assertIn('check-docs', [c.args[0] for c in gate.start.call_args_list])
             skipped = {c.args[0] for c in gate.skip.call_args_list}
             self.assertEqual(skipped, {'sanitized-runtime', 'written-static', 'native-probes', 'native-accept', 'bench',

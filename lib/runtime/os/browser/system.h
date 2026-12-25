@@ -9,7 +9,8 @@
 //                             2 standard error, 3 a panic's message, whose trace JavaScript adds (`trace.mjs`).
 //                             JavaScript decodes each stream as one text, as a call may end inside a character,
 //                             with U+FFFD for what isn't UTF-8, and cuts it into lines, whose rest it still has
-//                             when the instance ends, however it does.
+//                             when the instance ends, however it does. A test that expects a panic first writes
+//                             to stream 4 the path of the file that whoever runs it wants the panic's message in.
 //   random(at, count)         `crypto.getRandomValues` over at most 65,536 bytes.
 //   monotonic() f64           `performance.now()`: milliseconds, never less than before.
 //   wall() f64                `Date.now()`: milliseconds since 1970.
@@ -34,7 +35,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-enum { KOVA_JS_OUTPUT = 1, KOVA_JS_ERROR = 2, KOVA_JS_PANIC = 3 };
+enum { KOVA_JS_OUTPUT = 1, KOVA_JS_ERROR = 2, KOVA_JS_PANIC = 3, KOVA_JS_NOTE = 4 };
 
 #ifdef __EMSCRIPTEN__
 // Beside C the four come from Emscripten's C library, so that what Kova and C print stands in one order, and
@@ -71,6 +72,11 @@ static double kova_js_wall(void) {
     clock_gettime(CLOCK_REALTIME, &now);
     return (double)now.tv_sec * 1e3 + (double)(now.tv_nsec / 1000000);
 }
+
+// Such a script writes a panic's message itself, in node, and only a test that expects one has what does.
+extern void kova_js_note(const char *path, const char *text);
+static void (*kova_note)(const char *path, const char *text);
+#define KOVA_SYS_NOTE_AT(path) (kova_note = kova_js_note)
 #else
 #define KOVA_JS(name) __attribute__((import_module("kova"), import_name(#name))) extern
 KOVA_JS(write) void kova_js_write(int32_t stream, const void *at, size_t count);
@@ -78,6 +84,9 @@ KOVA_JS(random) void kova_js_random(void *at, size_t count);
 KOVA_JS(monotonic) double kova_js_monotonic(void);
 KOVA_JS(wall) double kova_js_wall(void);
 #undef KOVA_JS
+
+// `kova_sys_note` has no file to write to, and JavaScript gets a panic's message anyway.
+#define KOVA_SYS_NOTE_AT(path) kova_js_write(KOVA_JS_NOTE, path, strlen(path))
 #endif
 
 // The calls' stack is the engine's, out of a program's reach, so the runtime finds no frame: JavaScript makes the
@@ -89,6 +98,9 @@ struct kova_sys_walk {
 
 // No signal ever comes; `std::Signal`'s numbers are these.
 #define KOVA_SYS_LINUX_SIGNALS 1
+
+// A release build that checks its heap links the development runtime, and has no error traces.
+#define KOVA_SYS_RELEASE_CHECKS_HEAP 1
 
 // No disk, but a simulated one and `std::path` go by `/`.
 #define KOVA_SYS_WINDOWS_PATHS 0

@@ -161,7 +161,8 @@ class Routing(unittest.TestCase):
             'src/mir/emit_arm64.kova': {'code generation or std', 'lowering, optimiser or native', 'arm64 code'},
             'tools/gate/check_cases.py': {'case runner', 'tools'},
             'tests/targets/linux-arm64.txt': {'arm64 case lane'},
-            'tools/target_cases.py': {'arm64 case lane', 'tools'},
+            'tools/target_cases.py': {'arm64 case lane', 'programs for a browser', 'tools'},
+            'tests/targets/browser-wasm.txt': {'programs for a browser'},
         }
         for path, whys in cases.items():
             if path.startswith('lib/'):
@@ -585,7 +586,7 @@ class Fast(unittest.TestCase):
                                      os_kova), {os_kova: ['c fn f() {']}), filters=['tasks'])
         self.assertEqual(list(planned), ['doc-links', 'runtime-layout', 'windows-c', 'probe-c', 'runtime-conformance',
                                          'selfhost-units', 'std-check', 'cases', 'checked-heap',
-                                         'linux-arm64', 'api', 'core'])
+                                         'linux-arm64', 'browser-wasm', 'api', 'core'])
         expected = whole(doc_snapshot_cases(t.case_paths(t.ROOT)) | suggesting_cases() | {'err_cleanup', 'hello'}) | {
             'c_library', 'cabi', 'err_internals', 'err_module_names', 'export', 'tasks',
         }
@@ -772,7 +773,7 @@ class Fast(unittest.TestCase):
             self.assertIn('runtime-conformance', t.gate_lanes(Diff((path,))), path)
 
     def test_runtime_changes_run_strict_c_hosts_and_walk_growth_oom(self):
-        for path in ('lib/runtime/core/core.h', 'lib/runtime/os/linux/sys.h'):
+        for path, pages in ('lib/runtime/core/core.h', ['browser-wasm']), ('lib/runtime/os/linux/sys.h', []):
             with self.subTest(path=path):
                 planned, notes = steps(Diff((path,)))
                 self.assertNotIn('probes', planned)  # main's runtime-probes lane runs them
@@ -793,17 +794,17 @@ class Fast(unittest.TestCase):
                 self.assertEqual(planned['runtime-layout'].argv[-1:], [str(t.ROOT / 'tools/runtime_layout.py')])
                 # The probes' C hosts compile, nothing runs: a renamed entry they bind fails here, not in main.
                 self.assertEqual(planned['probe-c'].argv[-1:], [str(t.ROOT / 'tests/probes/compile_c.py')])
-                # This machine's alone: the build compiles the runtime for the others, and main's runtime-conformance
+                # This machine's, and the browser's, which shares these files: the build compiles the runtime for the others, and main's runtime-conformance
                 # lane runs the suite on each CI machine; by hand, the others too.
-                self.assertEqual(planned['runtime-conformance'].argv[-2:],
-                                 [str(t.ROOT / 'tools/runtime_conformance.py'), 'host'])
+                argv = planned['runtime-conformance'].argv
+                self.assertEqual(argv[argv.index(str(t.ROOT / 'tools/runtime_conformance.py')) + 1:], ['host', *pages])
                 self.assertIn("not run: the runtime's C suite for arm64 Linux and macOS: main's runtime-conformance "
                               'lane runs it on each CI machine; --only runtime-conformance runs it for both (under qemu, '
                               'built only with an SDK) here', notes)
                 self.assertEqual(steps(Diff((path,)), only='runtime-conformance')[0]['runtime-conformance'].argv[-4:],
                                  ['host', 'aarch64-linux-musl', 'aarch64-macos', 'browser-wasm'])
-        # The browser's own files, which the host's suite never compiles.
-        for path in ('lib/runtime/os/browser/heap.h', 'lib/runtime/os/browser_test.c', 'lib/runtime/arch/wasm/fill.h',
+        # The browser's own files, which the host's suite never compiles, and what builds it.
+        for path in ('tools/build_runtime.py', 'lib/runtime/os/browser/heap.h', 'lib/runtime/os/browser_test.c', 'lib/runtime/arch/wasm/fill.h',
                      'tools/runtime_browser.mjs', 'tools/wasm_run.mjs', 'tools/std_c_test.c',
                      'lib/std/crypto/hash.h'):
             self.assertEqual(steps(Diff((path,)))[0]['runtime-conformance'].argv[-2:], ['host', 'browser-wasm'], path)
@@ -868,9 +869,9 @@ class Fast(unittest.TestCase):
                 self.assertNotIn('probes', steps(Diff((path,)))[0])
                 self.assertIn('native-probes', t.gate_lanes(Diff((path,))))
         for route in t.ROUTES:
-            # Those of the tables only read the source, those of the C are its only tests from outside, and the
-            # Windows lane's programs are built nowhere else on Linux.
-            if route.probes and route.why not in ('checker tables', "the compiler's C", 'Windows programs'):
+            # Those of the tables only read the source, a page's take seconds, those of the C are its only tests from
+            # outside, and the Windows lane's programs are built nowhere else on Linux.
+            if route.probes and route.why not in ('checker tables', 'how a page is made', "the compiler's C", 'Windows programs'):
                 self.assertTrue(route.paths.startswith('tests/'), route.why)
         for path in ('src/tables/answers.kova', 'src/cells/cells.kova', 'src/checker/reads.kova'):
             with self.subTest(path=path):
@@ -885,6 +886,17 @@ class Fast(unittest.TestCase):
             with self.subTest(path=path):
                 self.assertIn('--filter=windows-image', steps(Diff((path,)))[0]['probes'].argv)
         self.assertNotIn('probes', steps(Diff(('tools/windows_run.py',)))[0])
+
+    def test_a_change_to_how_a_page_is_made_runs_its_probes_and_a_sample(self):
+        for path in ('src/wasm/emit.kova', 'src/link/wasm/link.kova'):
+            with self.subTest(path=path), patch.object(t.shutil, 'which', return_value='/usr/bin/tool'), \
+                    patch.object(t, 'run_env', return_value={}):
+                planned, _ = steps(Diff((path,)))
+                filters = next(arg for arg in planned['probes'].argv if arg.startswith('--filter='))
+                self.assertLessEqual({'page-c', 'page-modules', 'page-words', 'wasm-operators'},
+                                     set(filters.removeprefix('--filter=').split(',')))
+                self.assertIn('browser-wasm', planned)
+                self.assertIn('native-probes', t.gate_lanes(Diff((path,))))
 
     def test_link_and_std_io_changes_leave_the_runtime_modes_to_main(self):
         for path in ('src/native/static_link.kova', 'lib/std/net/net.kova'):
@@ -1198,7 +1210,7 @@ class Shapes(unittest.TestCase):
         with patch.object(t, 'read_ratchet', return_value=Ratchet(set(t.case_paths(t.ROOT)))), \
                 patch.object(t.shutil, 'which', return_value='/usr/bin/qemu-aarch64-static'):
             planned, notes = steps(Diff(('tools/target_cases.py',)))
-        self.assertEqual(list(planned), ['doc-links', 'py-gate', 'py-tools', 'linux-arm64'])
+        self.assertEqual(list(planned), ['doc-links', 'py-gate', 'py-tools', 'linux-arm64', 'browser-wasm'])
         names = planned['linux-arm64'].why.split(': ', 1)[1].split(', ')
         self.assertLess(len(names), 100)
         self.assertNotIn('tests/cases', planned['linux-arm64'].argv)
@@ -1692,8 +1704,8 @@ class FastSelection(FastCheckout):
     def test_doc_tools_cases_std_and_runtime(self):
         for path, steps, dev in (
             ('guide.md', [], []), ('tools/helper.py', ['py-tools', 'py-gate'], []),
-            ('tests/cases/programs/example/main.kova', ['selfhost-units', 'cases', 'checked-heap', 'linux-arm64'],
-             ['cases', 'checked-heap', 'linux-arm64']),
+            ('tests/cases/programs/example/main.kova', ['selfhost-units', 'cases', 'checked-heap', 'linux-arm64', 'browser-wasm'],
+             ['cases', 'checked-heap', 'linux-arm64', 'browser-wasm']),
             ('lib/std/new.kova', ['cases', 'api', 'std-check'], ['cases', 'std-check']),
             ('lib/runtime/object.c', ['cases', 'runtime-conformance', 'probe-c'], ['cases']),
         ):
@@ -1811,8 +1823,10 @@ class FastSelection(FastCheckout):
         (self.root / 'src/parser/expr.kova').unlink()
         (self.root / 'src/add.kova').rename(self.root / 'src/init.kova')
         self.write('tests/cases/programs/example/main.kova')
-        dry = self.check_run(package | {'cases', 'check', 'checked-heap', 'linux-arm64', 'mixed-fuzz', 'selfhost', 'selfhost-units'},
-                             ['compiler-build', 'compiler-tests', 'cases', 'check', 'checked-heap', 'linux-arm64', 'mixed-fuzz'])
+        dry = self.check_run(package | {'cases', 'check', 'checked-heap', 'linux-arm64', 'browser-wasm', 'mixed-fuzz', 'selfhost',
+                                        'selfhost-units'},
+                             ['compiler-build', 'compiler-tests', 'cases', 'check', 'checked-heap', 'linux-arm64', 'browser-wasm',
+                              'mixed-fuzz'])
         self.assertEqual(self.commands['compiler-tests'][-3:], ['src', 'src/parser', '--no-cache'])
         self.assertIn('package initialization', dry)
         self.assertIn('Git dependencies', dry)
@@ -2039,7 +2053,7 @@ class GatePlan(unittest.TestCase):
         self.assertEqual([line.split()[1] for line in lines[1:-1]],
                          ['python-tests', 'kova-check', 'case-containment', 'case-classes', 'value-fuzz', 'core',
                           'native-probes', 'cases', 'cases-diagnostics', 'checking-heap', 'linux-arm64', 'macos-arm64',
-                          'difftest', 'check-docs', 'c-table-parity'])
+                          'browser-wasm', 'difftest', 'check-docs', 'c-table-parity'])
         self.assertTrue(all(line.startswith('  run  ') for line in lines[1:-1]))
         self.assertEqual(lines[-1], '  skip: matrix, ownership-fuzz, mixed-fuzz, facts-matrix, release-compile, facts-probes, facts, '
                                     'sanitized-runtime, written-static, core-acceptance, core-lox, hand-probes, '

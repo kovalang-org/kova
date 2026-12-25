@@ -142,6 +142,18 @@ class WrittenCases(unittest.TestCase):
         self.assertIn('build failed', message)
         self.assertEqual(row['status'], 'fail')
 
+    def test_a_page_runs_tests_that_differ_only_by_their_c_compiler_once(self):
+        section = b'1 test: 1 passed, 0 failed\nexit: 0\n'
+        lines = ['CC=gcc', 'dev CC=gcc', 'dev CC=clang', 'dev CC=clang --seed=7']
+        (self.case / 'tests.txt').write_text('\n'.join(lines))
+        text = section + b''.join(f'\ntest: {line}\n'.encode() + section for line in lines)
+
+        def ran(target):
+            return [line for line, *_, wanted in written.target_tests(self.case, text, target) if wanted is not None]
+
+        self.assertEqual(ran('linux-arm64'), [None, *lines])
+        self.assertEqual(ran('browser-wasm'), [None, 'dev CC=gcc', 'dev CC=clang --seed=7'])
+
     def test_target_tests_and_skips_are_accounted_for_before_the_ratchet(self):
         output = b'1 test: 1 passed, 0 failed\n'
         section = output + b'exit: 0\n'
@@ -193,8 +205,9 @@ class WrittenCases(unittest.TestCase):
 
     def test_only_the_first_error_can_excuse_a_target_refusal(self):
         gap = b"c.h:1:1: error[c-header]: 'header.h' not found\n"
-        with self.assertRaises(written.Decline):
-            written.target_refusal(1, b'warning: x\n' + gap)
+        for error in gap, b'x.kova:1:1: error[target-lacks]: x\n', b'x.kova:1:1: error[not-built]: x\n':
+            with self.assertRaises(written.Decline):
+                written.target_refusal(1, b'warning: x\n' + error)
         written.target_refusal(1, b'error[type-mismatch]: x\n' + gap)
         written.target_refusal(134, gap)
 

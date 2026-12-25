@@ -16,7 +16,7 @@ that the image lacks, on Linux from apt, on macOS from Homebrew (GNU time and ti
 TIMEOUT name there); on Linux an AppArmor profile that lets bwrap make the user namespace of the build-cost replays' sandbox (bench/frozen/replay.py), which
 Ubuntu 24.04 refuses a program without one (`kernel.apparmor_restrict_unprivileged_userns`), checked by running
 bwrap, and a lingering user manager, so that `systemd-run --user --scope` can delegate the cgroup the case runner
-needs (its variables written to GITHUB_ENV); Go from go.dev, for the TLS suites. `zig` takes Zig from the community
+needs (its variables written to GITHUB_ENV); Go from go.dev, for the TLS suites; Emscripten and node from their own releases, for a page's programs. `zig` takes Zig from the community
 mirrors in random order, as ziglang.org asks of automated downloads, and from ziglang.org if none serves it. Each
 archive is checked against its pinned SHA-256 before it is unpacked. Writes the bin folders to GITHUB_PATH. On a ref other than
 main (GITHUB_REF), first makes the checkout's `main` at the commit checked out: test.py checks commits of main with
@@ -61,6 +61,12 @@ from target_cases import host_target  # noqa: E402
 ZIG = '0.17.1'
 ZIG_MIRRORS = 'https://ziglang.org/download/community-mirrors.txt'
 GO = '1.26.12'
+# Emscripten 7.0.5, by its release's own name, and its archive's SHA-256: 0.3 GB, half a minute. A page's
+# programs with C take it (preflight.py needs_emscripten).
+EMSCRIPTEN = ('0c579737e35d4ae5609d3984dbda51ac113f7dff',
+              '7f9040402eddaa48a673ba1d4268a83b3271222fe6534d7d579f8607e715ebd0')
+# The node that runs those programs: the runner's own, 22, can't suspend C that waits (`WebAssembly.Suspending`).
+NODE = ('24.14.0', '41cd79bb7877c81605a9e68ec4c91547774f46a40c67a17e34d7179ef11729df')
 # Each runner's platform (target_cases.py's host_target): Zig's and Go's names for it, and their archives' SHA-256.
 PLATFORMS = {
     'linux-x86_64': ('x86_64-linux', '3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a',
@@ -195,10 +201,12 @@ def setup(directory, *, archive=False):
     if archive:
         return install_go(directory)
     from batch import development_roles
-    from preflight import shard_needs_go
+    from preflight import needs_emscripten, shard_needs_go
     shard = os.environ.get('SHARD')
     if (not shard or shard == 'bootstrap') and development_roles(only):
         install_seed()
+    if host_target() == 'linux-x86_64' and needs_emscripten(only, shard):
+        install_emscripten(directory)
     if only == 'runtime-conformance' or not shard_needs_go(shard):
         return 0
     return install_go(directory)
@@ -211,6 +219,22 @@ def install_go(directory):
         raise SystemExit(f'workflow.py: go {GO} did not download')
     output('GITHUB_PATH', str(go / 'bin'))
     return 0
+
+
+def install_emscripten(directory):
+    release, sha256 = EMSCRIPTEN
+    home = directory / 'emscripten'
+    if not fetch('https://storage.googleapis.com/webassembly/emscripten-releases-builds/linux/'
+                 f'{release}/wasm-binaries.tar.xz', sha256, home):
+        raise SystemExit('workflow.py: Emscripten did not download')
+    version, sha256 = NODE
+    node = directory / 'node'
+    if not fetch(f'https://nodejs.org/dist/v{version}/node-v{version}-linux-x64.tar.xz', sha256, node):
+        raise SystemExit(f'workflow.py: node {version} did not download')
+    (home / 'emscripten/.emscripten').write_text(
+        f'LLVM_ROOT = {str(home / "bin")!r}\nBINARYEN_ROOT = {str(home)!r}\nNODE_JS = {str(node / "bin/node")!r}\n')
+    output('GITHUB_PATH', str(home / 'emscripten'))
+    output('GITHUB_PATH', str(node / 'bin'))
 
 
 def zig(directory):

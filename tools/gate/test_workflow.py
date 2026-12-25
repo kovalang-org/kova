@@ -111,7 +111,8 @@ class Setup(unittest.TestCase):
                   patch.dict('os.environ', TIER='main', SHARD='', GREEN='', ONLY=target, USER='runner', HOME=tmp),
                   patch.object(workflow, 'as_main'), patch.object(workflow, 'host_target', return_value=target),
                   patch.object(workflow, 'output'), patch('subprocess.run'), patch.object(workflow, 'zig') as zig,
-                  patch.object(workflow, 'install_go'), patch.object(workflow, 'fetch', side_effect=unpack) as fetch,
+                  patch.object(workflow, 'install_go'), patch.object(workflow, 'install_emscripten'),
+                  patch.object(workflow, 'fetch', side_effect=unpack) as fetch,
                   patch.object(seed_build.seed, 'verify', return_value={'source': pin.source}) as verify):
                 workflow.setup('/tools')
                 url, archive, dest = fetch.call_args.args
@@ -192,7 +193,7 @@ class Setup(unittest.TestCase):
                       patch.object(workflow, 'as_main'), patch.object(workflow, 'host_target', return_value=host),
                       patch.object(workflow, 'output'), patch('subprocess.run'),
                       patch.object(workflow, 'zig') as zig, patch.object(workflow, 'fetch'),
-                      patch.object(workflow, 'install_seed') as install):
+                      patch.object(workflow, 'install_emscripten'), patch.object(workflow, 'install_seed') as install):
                     workflow.setup('/tools')
                     self.assertEqual(install.called, only not in batch.COMPILER_FREE)
                     zig.assert_not_called()
@@ -294,8 +295,10 @@ class Matrix(unittest.TestCase):
             with (self.subTest(shard=shard), patch.dict('os.environ', TIER='main', SHARD=shard, GREEN='', ONLY='', USER='runner'),
                   patch.object(workflow, 'as_main'), patch.object(workflow, 'host_target', return_value='linux-x86_64'),
                   patch.object(workflow, 'output'), patch('subprocess.run'), patch.object(workflow, 'zig') as zig,
-                  patch.object(workflow, 'install_go') as go, patch.object(workflow, 'install_seed') as seed):
+                  patch.object(workflow, 'install_go') as go, patch.object(workflow, 'install_seed') as seed,
+                  patch.object(workflow, 'install_emscripten') as emscripten):
                 workflow.setup('/tools')
+                self.assertEqual(emscripten.called, shard == 'probes')
                 seed.assert_not_called()
                 zig.assert_not_called()
                 self.assertEqual(go.called, shard == 'suites')

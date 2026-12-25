@@ -60,8 +60,9 @@ import uuid
 #   case_globs  `fast`: fixture globs under tests/cases; select the containing cases
 #   case_text  `fast`: text whose presence in a case's snapshot (expected*.txt) selects that case
 #   probes  `fast`: native-probes name prefixes, for a change to a probe's own files alone (its directory, the
-#           case source it builds), to the source a probe reads, or to the compiler's C, which little else tests;
-#           another change a probe checks from outside routes main's native-probes instead
+#           case source it builds), to the source a probe reads, to the compiler's C, which little else tests, or to
+#           how a page is made, whose probes take seconds; another change a probe checks from outside routes main's
+#           native-probes instead
 #   fast    `fast`: extra checks: 'api' (std/API.txt),
 #           'checked-heap', 'sanitized-runtime' (those modes over the changed and routed cases),
 #           'value-fuzz' (soundness/value_fuzz.py, seeds FAST_VALUE_SEEDS: a change to the generator itself),
@@ -85,20 +86,22 @@ import uuid
 #           'heavy-queue' (gate/check_heavy.py: heavy.sh's queue, on a private one),
 #           'linux-arm64 cases' (the target lane under qemu-user over the cases the diff touches or --filter adds),
 #           'linux-arm64' (the same, and a fixed sample of the cases its ratchet names as passing,
-#           target_cases.sample, 3 a subject)
+#           target_cases.sample, 3 a subject), 'browser-wasm cases' and 'browser-wasm' (the same of a page's
+#           programs, in node)
 #   hand    `fast`: checks the route would add that `fast` leaves to the scheduled main run, which covers them
 #           (HAND says where); fast notes each, and runs it with --only STEP: 'docs' (check_docs.py: every
 #           documentation example, with the changed compiler), 'check sample' (kova check of
-#           target_cases.sample over every subject), 'linux-arm64' (above), 'linux-arm64 corpus' (the lane over
-#           every case), 'checked-heap', 'sanitized-runtime', 'written-static' (over the routed cases; main's lanes
+#           target_cases.sample over every subject), 'linux-arm64' (above), 'linux-arm64 corpus' and
+#           'browser-wasm corpus' (the lane over every case), 'checked-heap', 'sanitized-runtime', 'written-static' (over the routed cases; main's lanes
 #           of the first two add them: main_cases), 'runtime-conformance targets' (that suite for arm64 Linux and macOS)
 #   python  `fast`, and the batch's python-tests beside GATE_PYTHON: folders of Python unit tests
 #   gate    main: lanes beyond the always-on checks (GATE_ALWAYS)
 C_ABI = ('c_library', 'export', 'cabi')
 RUNTIME_LANES = frozenset({'sanitized-runtime', 'written-static', 'runtime-probes'})
-# The browser's runtime, and `std`'s C, whose results a page's 32-bit sizes may change: no machine's own suite runs
-# either.
-BROWSER_RUNTIME = r'lib/runtime/(?:os/browser|arch/wasm/)|tools/(?:runtime_browser|wasm_run|std_c_test)\.|lib/std/.*\.[ch]$'
+# What the browser's runtime is built from, and `std`'s C, whose results a page's 32-bit sizes may change: no machine's
+# own suite runs either.
+BROWSER_RUNTIME = (r'lib/runtime/(?!os/(?:windows|linux|darwin|posix)/)'
+                   r'|tools/(?:(?:build_runtime|browser)\.py$|(?:runtime_browser|wasm_run|std_c_test)\.)|lib/std/.*\.[ch]$')
 CORE_SOURCE = r'(?:cmd/kova/|src/(?:(?:core|mir|checked)/|start\.|native_|target_route|route_gap|check_report))'
 
 
@@ -147,12 +150,18 @@ ROUTES = (
     Route('arm64 code', r'src/(?:abi/arm|native/arm64/|mir/(?:emit_arm64|env)|link/elf|target/|target_route)',
           fast=frozenset({'linux-arm64 cases'}), hand=frozenset({'linux-arm64 corpus'})),
     # The lane's own tooling, which runs and judges the cases: the sample; by hand, every case.
-    Route('arm64 case lane', r'(?:tests/targets/|tools/target_cases\.py$)',
+    Route('arm64 case lane', r'(?:tests/targets/(?!browser)|tools/target_cases\.py$)',
           fast=frozenset({'linux-arm64'}), hand=frozenset({'linux-arm64 corpus'})),
+    # A page's programs: how they are made, their runtime, and what runs and judges them.
+    Route('programs for a browser', r'(?:src/(?:link/)?wasm/|lib/runtime/(?:os/browser|arch/wasm)/|tests/targets/browser'
+          r'|tools/(?:target_cases|browser_lane|browser)\.py$|tools/wasm_run\.mjs$)',
+          fast=frozenset({'browser-wasm'}), hand=frozenset({'browser-wasm corpus'})),
+    Route('how a page is made', r'src/(?:link/)?wasm/', probes=('page-c', 'page-modules', 'page-words', 'wasm-operators'),
+          gate=frozenset({'native-probes'})),
     # The case runner's own checks: its check mode over a sample of every subject too.
     Route('case runner', r'tools/gate/(?:check_cases|run_cases|written_cases|case_cache|case_runtime|case_program|case_snapshot|case_files|case_watch)\.py$',
           fast=frozenset({'check sample'})),
-    Route('written runner', r'tools/gate/(?:written_cases|case_program)\.py$', fast=frozenset({'linux-arm64'})),
+    Route('written runner', r'tools/gate/(?:written_cases|case_program)\.py$', fast=frozenset({'linux-arm64', 'browser-wasm'})),
     # Build the compiler, then test the edited modules (fast_plan's kova_steps).
     Route('compiler package', r'(?:src/|cmd/|c\.h$|kova\.toml$|tools/std_demand\.txt$)',
           fast=frozenset({'compiler-tests', 'reuse', 'orders', 'record-cost', 'test-passes'})),
@@ -183,8 +192,9 @@ ROUTES = (
     # Only the native lanes exercise musl and the macOS SDK on their respective hosts.
     Route('runtime conformance inputs', r'tools/(?:build_runtime|macos_target)\.py$|vendor/runtime/.*\.tar\.xz$|'
           r'src/target/target\.kova$', gate=frozenset({'runtime-conformance'})),
+    Route('how the runtime is built', r'tools/build_runtime\.py$', fast=frozenset({'runtime-conformance'})),
     Route('runtime conformance suite',
-          r'tools/(?:runtime_(?:conformance\.py|browser\.(?:py|mjs))|wasm_run\.mjs|std_c_test\.c)$',
+          r'tools/(?:runtime_(?:conformance\.py|browser\.(?:py|mjs))|browser\.py|wasm_run\.mjs|std_c_test\.c)$',
           fast=frozenset({'runtime-conformance'}), hand=frozenset({'runtime-conformance targets'}), gate=frozenset({'runtime-conformance'})),
     # The heap the macOS runtime links under names of its own.
     Route('macOS runtime heap', r'(?:vendor/mimalloc/|tools/heap_names\.py$)',
@@ -215,7 +225,7 @@ ROUTES = (
     # A case's change can't change another case's outcome: the target lane runs the changed cases alone.
     # The independent check baseline binds the entire case, including its snapshot.
     Route('case', r'tests/cases/[^/]+/([^/]+)/', cases=(r'\1',), python=('tools/selfhost',),
-          fast=frozenset({'checked-heap', 'linux-arm64 cases'})),
+          fast=frozenset({'checked-heap', 'linux-arm64 cases', 'browser-wasm cases'})),
     Route('command line and package lookup', r'(?:cmd/kova/|src/(?:start\.|command_|doc_command|test_selection|std_executable|std_units))',
           fast=frozenset({'api'}), gate=frozenset({'native-probes'})),
     # buildSearchIndex uses docTopicsModule's top-level Markdown and loadStdEmbedded's Kova sources.
@@ -326,7 +336,7 @@ LINTS = {
 # Checks that run on every whole main or full run.
 GATE_ALWAYS = ('python-tests', 'kova-check',
                'cases', 'cases-diagnostics', 'difftest', 'checking-heap', 'check-docs', 'core', 'linux-arm64',
-               'macos-arm64', 'c-table-parity')
+               'macos-arm64', 'browser-wasm', 'c-table-parity')
 # Lanes that main routes by change and full always includes.
 GATE_TRIGGERED = ('native-probes', 'sanitized-runtime', 'written-static', 'runtime-probes',
                   'ownership-fuzz', 'value-fuzz', 'tls-suites', 'bench', 'runtime-conformance')
@@ -381,6 +391,7 @@ LANE_PATHS = {
     **dict.fromkeys(('facts-probes', 'facts-value'), r'tools/facts_check\.py$'),
     **dict.fromkeys(('linux-arm64', 'linux-arm64-16k', 'macos-arm64'),
                     r'(?:tools/(?:target_cases|remote_run)\.py$|tests/targets/)'),
+    'browser-wasm': r'(?:tools/(?:target_cases|browser_lane|browser)\.py$|tools/wasm_run\.mjs$|tests/targets/browser)',
 }
 # ─────────────────────────────────────────────────────────────────────────────────────────────
 
@@ -453,6 +464,8 @@ HAND = {
     **dict.fromkeys(('linux-arm64', 'linux-arm64 corpus'), (
         'linux-arm64 over every case', "main's linux-arm64 lane runs every case on arm64 Linux", 'linux-arm64',
         'a sample under qemu (every case after a change to how arm64 programs are built or judged)')),
+    'browser-wasm corpus': ('browser-wasm over every case', "main's browser-wasm lane runs a sample in node, and "
+                            "full's every case", 'browser-wasm', 'every case'),
     # main's lanes of these two modes add the routed cases of a route that names them here (main_cases).
     'checked-heap': ('checked-heap over the routed cases', "main's checking-heap lane runs them", 'checked-heap', 'it'),
     'sanitized-runtime': ('sanitized-runtime over the routed cases', "main's sanitized-runtime lane runs them",
@@ -997,7 +1010,7 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
                           dev, str(where), '--mode=written-static', f'--target={target}',
                           f'--jobs={CASE_JOBS}', f'--report={report}'],
             passing=(0, 1), prepare=stage, env=target_env,
-            validate=partial(target_verdict, target, report, update, names, missing_cross_c_tools(),
+            validate=partial(target_verdict, target, report, update, names, missing_cross_c_tools(target),
                              python_runner=True, native_only=native_only))
     if selected('reuse'):
         if reuse_lanes():

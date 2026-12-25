@@ -49,6 +49,9 @@ KOVA_RT uint32_t kova_error_trace_step(uint32_t from, const char *site) {
 }
 
 static inline void kova_error_print(struct kova_diag *d, const struct kova_error_trace *trace) {
+#ifdef KOVA_SYS_RELEASE_CHECKS_HEAP
+    if (trace->count == 0 && !trace->expired) return;
+#endif
     KOVA_DIAG_RECORD(d, kova_diag_text("error trace:\n"));
     if (trace->expired) KOVA_DIAG_RECORD(d, kova_diag_text("  earlier error sites unavailable\n"));
     for (size_t i = 0; i < trace->count; ++i)

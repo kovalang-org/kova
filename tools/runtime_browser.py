@@ -1,10 +1,8 @@
 """The browser's part of runtime_conformance.py: its runtime's suites, built by Clang and `wasm-ld` and run in node and
-in headless Chrome, which `runtime_browser.mjs` drives. One of them is `std_c_test.c`: it runs `std`'s C, whose results
+in headless Chrome and Firefox, which `runtime_browser.mjs` drives. One of them is `std_c_test.c`: it runs `std`'s C, whose results
 must be those that this machine's own build of it gives."""
 
-import base64
 import difflib
-import html
 from concurrent.futures import ThreadPoolExecutor
 from functools import partial
 import json
@@ -14,6 +12,7 @@ import shlex
 import shutil
 import subprocess
 
+import browser
 import build_runtime
 import runtime_entries
 
@@ -22,7 +21,6 @@ RUNTIME = Path('lib/runtime')
 DRIVER = ROOT / 'tools/runtime_browser.mjs'
 RUNNER = ROOT / 'tools/wasm_run.mjs'
 STD = Path('tools/std_c_test.c')
-CHROME = ('google-chrome', 'google-chrome-stable', 'chromium', 'chromium-browser')
 MODES = {**build_runtime.BROWSER_MODES,
          'checked': [*build_runtime.BROWSER_MODES['dev'], '-DKOVA_LINK_CHECKED_HEAP=1']}
 WARNINGS = ['-Wall', '-Wextra', '-Werror', '-Wno-unused-function']
@@ -61,8 +59,7 @@ BUILDS = len(list(suites()))
 
 def engines():
     """Each engine, and how to start it, or None where this machine lacks it."""
-    chrome = next(filter(None, map(shutil.which, CHROME)), None)
-    return {'node': shutil.which('node'), 'chrome': chrome}
+    return {'node': shutil.which('node'), **{name: browser.find(name) for name in browser.BROWSERS}}
 
 
 def missing():
@@ -141,27 +138,18 @@ def in_node(node, programs, timeout):
         yield ran.stdout + ran.stderr, ran.returncode == 0
 
 
-def in_chrome(chrome, programs, scratch, timeout):
-    """The same in a page, which has every program in it and writes what `run` gives, as JSON, into itself."""
-    page = scratch / 'browser.html'
-    # A page of a file may import no other file.
-    shared = base64.b64encode(RUNNER.read_bytes()).decode()
-    data = json.dumps([[p.name, base64.b64encode(p.read_bytes()).decode()] for p in programs])
-    page.write_text(f"""<!doctype html><meta charset="utf-8"><pre id="said"></pre>
-<script type="importmap">{{"imports": {{"./{RUNNER.name}": "data:text/javascript;base64,{shared}"}}}}</script>
-<script type="module">
-{DRIVER.read_text(encoding='utf-8')}
-document.getElementById("said").textContent = JSON.stringify({data}.map(([name, text]) =>
-    run(name, Uint8Array.from(atob(text), (c) => c.charCodeAt(0)))));
-</script>""", encoding='utf-8')
-    ran = subprocess.run([chrome, '--headless=new', '--disable-gpu', '--no-first-run', f'--user-data-dir={scratch}/chrome',
-                          '--dump-dom', page.as_uri()], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout)
-    said = ran.stdout.partition('<pre id="said">')[2].partition('</pre>')[0]
+def in_browser(name, path, programs, timeout):
+    """The same in a page, which has every program in it."""
+    files = {f'/{file.name}': file.read_bytes() for file in (DRIVER, RUNNER, *programs)}
+    said = browser.run(path, name, files, f"""import {{ run }} from "./{DRIVER.name}";
+const load = async (name) => run(name, new Uint8Array(await (await fetch(name)).arrayBuffer()));
+const said = [];
+for (const name of {json.dumps([file.name for file in programs])}) said.push(await load(name));
+await give(JSON.stringify(said));""", timeout)
     try:
-        results = json.loads(html.unescape(said))
+        return [('\n'.join(r['said']) + '\n', r['passed']) for r in json.loads(said)]
     except ValueError:
-        results = [{'said': [f'the page gave no result: {ran.stdout[-500:]}{ran.stderr[-500:]}'], 'passed': False}] * len(programs)
-    return [('\n'.join(r['said']) + '\n', r['passed']) for r in results]
+        return [(said + '\n', False)] * len(programs)
 
 
 def conformance(target, scratch, absent, host, timeout):
@@ -169,14 +157,14 @@ def conformance(target, scratch, absent, host, timeout):
     machine's own toolchain."""
     if why := missing():
         print(f'{target} not run ({why})')
-        return 0, 0, 2 * BUILDS
+        return 0, 0, 3 * BUILDS
     passed = failed = not_run = 0
     programs = []
     for name, mode, program, said in build(scratch, absent):
         print(said, end='')
         if program is None:
             print(f'{target} {mode}: {name} does not build')
-            failed += 2
+            failed += 3
         else:
             programs.append((name, mode, program))
     try:
@@ -191,9 +179,9 @@ def conformance(target, scratch, absent, host, timeout):
             continue
         files = [program for *_, program in programs]
         try:
-            results = list(in_node(path, files, timeout) if engine == 'node' else in_chrome(path, files, scratch, timeout))
-        except subprocess.TimeoutExpired:
-            print(f'{target}: {engine} ran past {timeout:g} s')
+            results = list(in_node(path, files, timeout) if engine == 'node' else in_browser(engine, path, files, timeout))
+        except (browser.Failed, subprocess.TimeoutExpired) as error:
+            print(f'{target}: {engine}: {error}')
             failed += len(programs)
             continue
         for (name, mode, _), (said, ok) in zip(programs, results):

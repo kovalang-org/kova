@@ -153,6 +153,24 @@ class Verdicts(unittest.TestCase):
                 report.write_text(header + first + bad)
                 self.assertTrue(verdicts.qualified_checks(report, keys))
 
+    def test_the_browser_lane_says_what_each_part_gave_and_whether_it_ran_a_sample(self):
+        cases = 'target cases: browser-wasm: 61 passed (0 beyond the ratchet), 0 not yet, 0 failed (0 known), 0 not run'
+        sample = cases + '; a sample: 61 of the 866 cases the ratchet names as passing, 3 a subject'
+        rest = ['difftest: 128 seeds (0..127), fast native = recorded results; 0 mismatches; for browser-wasm',
+                'browser programs: 14 in chrome and firefox, 0 unlike native',
+                'runtime conformance: 30 passed, 0 built only, 0 failed, 0 not run']
+
+        def green(sampled, lines):
+            return not any(verdicts.require(lines, pattern, candidates=start)
+                           for start, pattern in verdicts.browser(sampled).items())
+
+        self.assertTrue(green(False, [cases, *rest]))
+        self.assertTrue(green(True, [sample, *rest]))
+        self.assertFalse(green(False, [sample, *rest]))
+        self.assertFalse(green(True, [cases, *rest]))
+        for i in range(3):
+            self.assertFalse(green(False, [cases, *rest[:i], *rest[i + 1:]]))
+
     def test_missing_duplicate_and_red_summary(self):
         green = 'program pairs: live std passed'
         self.assertIsNone(verdicts.require([green], green, candidates='program pairs:'))

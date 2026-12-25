@@ -88,8 +88,11 @@ def runs(text, lines, native=False):
         raise ValueError('unconsumed run snapshot')
 
 
-def target_tests(case, text, native=False):
-    """Only tests whose snapshot shows execution, in fixture order (including repeats)."""
+def target_tests(case, text, target):
+    """Only tests whose snapshot shows execution, in fixture order (including repeats). `emcc` compiles a page's C
+    whatever `$CC` names: a line that differs from an earlier one by its `CC=` alone is skipped there."""
+    native = target == case_files.HOST
+    ran = [('test', [], {})]
     default, *sections = re.split(rb'(?=\ntest: )', re.split(rb'\n(?:run|library): ', text, maxsplit=1)[0])
     if snapshot.ran_tests(default.rpartition(b'\nexit: ')[0]):
         yield None, 'test', ['--fixes'], {}, default
@@ -102,8 +105,12 @@ def target_tests(case, text, native=False):
             continue
         kind, flags, env, _ = run_cases.variant(line)
         if kind not in ('build', 'check'):
-            sanitized = any(f.startswith('--sanitize') for f in flags)
-            yield line, kind, flags, env, None if sanitized and not native else section
+            skipped = not native and any(f.startswith('--sanitize') for f in flags)
+            if target == 'browser-wasm':
+                same = kind, flags, {name: value for name, value in env.items() if name != 'CC'}
+                skipped |= 'CC' in env and same in ran
+                ran.append(same)
+            yield line, kind, flags, env, None if skipped else section
     if sections:
         raise ValueError('unconsumed test snapshot')
 
@@ -112,7 +119,7 @@ def target_refusal(code, output):
     if code != 1:
         return
     first = next((line for line in output.splitlines() if b'error[' in line), b'')
-    if (b'error[not-supported]: ' in first or b'error[target-limit]: ' in first
+    if (re.search(rb'error\[(?:not-supported|target-limit|target-lacks|not-built)\]: ', first)
             or b"error[c-header]: '" in first and first.endswith(b"' not found")):
         raise Decline(first.decode(errors='replace'))
 
@@ -284,7 +291,7 @@ def run(kova, case, work, shared, target=None, native_notice=None, *, verify_low
         return row, actions, f'skip {case.name}: {reason}, which its `needs.txt` names; expected.txt kept'
     try:
         text = oracle(case, target)
-        tests = list(target_tests(case, text, target == case_files.HOST)) if target else []
+        tests = list(target_tests(case, text, target)) if target else []
         if tests or b'\nrun: ' in text or (target and has_hosts(case, text)):
             env = case_files.environment(case, tmp, cc)
             case_cache.share_cache(case, tmp, shared)
@@ -342,7 +349,7 @@ def validate(case, row, skipped, actions, target=None, *, verify_lowered=False):
     excluded = len(expected) - len(active)
     host_variants = []
     if target and not skipped:
-        tests = list(target_tests(case, text, native))
+        tests = list(target_tests(case, text, target))
         selected = [('test_variant' if line else 'test_default', line)
                     for line, _, _, _, wanted in tests if wanted is not None]
         excluded += len(tests) - len(selected)

@@ -214,7 +214,7 @@ class Candidate(unittest.TestCase):
 
         main = (*batch.ORDINARY, 'kova-check', 'c-table-parity', 'compiler-package', 'check-docs',
                 'ownership-fuzz', 'value-fuzz')
-        full = (*batch.CASE_LANES, 'difftest', 'facts', 'facts-matrix', 'facts-value', 'bench', 'hand-probes', 'matrix', 'mixed-fuzz',
+        full = (*batch.CASE_LANES, 'difftest', 'browser-wasm', 'facts', 'facts-matrix', 'facts-value', 'bench', 'hand-probes', 'matrix', 'mixed-fuzz',
                 'native-accept', 'core', 'core-acceptance', 'core-lox', *batch.STD_CASES, 'build-pairs')
         for tier, only in [('main', lane) for lane in main] + [('full', lane) for lane in full]:
             cfg = dict(batch.development_roles(only), tier=tier, full=tier == 'full', only=only, builder={'archive': 'seed'},
@@ -246,7 +246,7 @@ class Candidate(unittest.TestCase):
             staged = {'kova', 'kova-runtime'} | ({'kova-threads'} if shard == 'probes' else set())
             self.assertEqual({path.name for path in binary.parent.iterdir()}, staged)
             if expected := {'checks': {'python-tests', 'kova-check'},
-                            'probes': {'native-probes', 'difftest', 'c-table-parity'},
+                            'probes': {'native-probes', 'browser-wasm', 'difftest', 'c-table-parity'},
                             'suites': {'core', 'check-docs'}}.get(shard):
                 self.assertEqual(set(jobs), expected)
             if shard == 'package':

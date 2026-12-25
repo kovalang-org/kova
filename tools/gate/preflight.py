@@ -40,6 +40,11 @@ def shard_needs_go(shard):
     return (shard or None) in (None, 'suites')
 
 
+def needs_emscripten(only, shard):
+    """The cases and the probe of a page's programs with C: `probes` has both, or an unsharded run."""
+    return only in ('browser-wasm', 'native-probes') or not only and (shard or None) in (None, 'probes')
+
+
 def required_tools(config, env):
     if config.get('only') in ALONE:
         return found_tools([sys.executable, TIME, TIMEOUT, 'git', 'nice'], env)

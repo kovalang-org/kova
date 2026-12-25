@@ -73,6 +73,8 @@ SUITE_WALL_CAPS = {'reuse-itself': '90m', 'reuse-varied': '90m', 'reuse-pairs': 
 # A target lane's cap also covers its wait for the Mac, which runs one heavy run at a time: the run in progress
 # (another of the run's target lanes, or one run ahead of them) and the lane itself.
 REMOTE_WALL_CAP = '1h'
+# browser-wasm's in `full`, where it runs beside other lanes and takes 40 minutes on a busy laptop.
+BROWSER_WALL_CAP = '2h'
 # In place, on the lane's own machine (a hosted runner of its target: 3 or 4 CPUs where the shared Mac gives it 7),
 # the lane is the run's whole work: a hosted job's 6 hours but for its setup, the build and the report.
 IN_PLACE_WALL_CAP = '5h'
@@ -708,7 +710,7 @@ STAGES = (
                               'core', 'native-probes', 'facts-probes', 'facts', 'cases',
                               'cases-diagnostics', 'sanitized-runtime', 'written-static', 'checking-heap',
                               'core-acceptance', 'core-lox', 'hand-probes', 'tls-suites', 'native-accept',
-                              'linux-arm64', 'linux-arm64-16k', 'macos-arm64', 'bench', 'difftest', 'check-docs', 'facts-value',
+                              'linux-arm64', 'linux-arm64-16k', 'macos-arm64', 'browser-wasm', 'bench', 'difftest', 'check-docs', 'facts-value',
                               'runtime-conformance', 'c-table-parity', 'build-pairs', *STD_CASES)),
 )
 ORDER = tuple(lane for _, lanes in STAGES for lane in lanes)
@@ -819,7 +821,7 @@ def lane_shards(lane):
         return ('package',)
     if lane in ('python-tests', 'kova-check'):
         return ('checks',)
-    if lane in ('native-probes', 'difftest', 'c-table-parity'):
+    if lane in ('native-probes', 'browser-wasm', 'difftest', 'c-table-parity'):
         return ('probes',)
     return ('suites',)
 
@@ -846,6 +848,10 @@ def plan(cfg):
         'cases-diagnostics': (True, 'ordinary pass, diagnostic-only cases, CC=gcc'),
         'checking-heap': (True, f'cases matching {", ".join(cfg.get("heap_filter", ()))} and executable cases changed since '
                           + cfg['base'][:12]),
+        'browser-wasm': (True, 'the programs of ' + ('a sample of the cases (3 a subject; full: every case)' if sampled(
+                         cfg, 'browser-wasm') else 'every case') + ' built for a browser and run in node, against '
+                         'tests/targets/browser-wasm.txt, then difftest seeds 0..127, and seven programs and the '
+                         "runtime's C suite in node, Chrome and Firefox"),
         'difftest': (True, 'seeds 0..127 against the recorded results' + verified),
         'check-docs': (True, 'verify every docs/*.md file and ```kova code block'),
     }
@@ -1007,7 +1013,7 @@ def unlinked(cfg, lanes):
 CASE_LANES = ('cases', 'sanitized-runtime', 'cases-diagnostics', 'checking-heap', 'written-static',
               'release-compile')
 CANDIDATE_LANES = {
-    'kova-check', 'difftest', 'core', 'c-table-parity', 'core-acceptance', 'core-lox', 'check-docs', *THREADED,
+    'kova-check', 'difftest', 'browser-wasm', 'core', 'c-table-parity', 'core-acceptance', 'core-lox', 'check-docs', *THREADED,
     'native-accept', 'bench', 'tls-suites', 'build-pairs', 'hand-probes', 'ownership-fuzz',
     'value-fuzz', 'mixed-fuzz', 'matrix', 'facts', 'facts-matrix', 'facts-value', *CASE_LANES, *STD_CASES,
 }
@@ -1033,12 +1039,12 @@ REMOTE_TARGET_LANES = {'linux-arm64': '4 KiB', 'linux-arm64-16k': '16 KiB'}
 # that can't reach it (the Mac or its VM unreachable) is never passed: one named here fails, so main can't pass
 # without it; another (linux-arm64 is no supported target yet) is skipped as "not run".
 REMOTE_REQUIRED = {'macos-arm64'}
-# The target lanes `main` runs over a sample of their cases (tools/target_cases.py --sample: each pass over 3 cases a
+# The target lanes `main` runs over a sample of their cases (`pass_sample` in tools/target_cases.py: each pass over 3 cases a
 # subject of those its ratchet names as passing, the probes, difftest and unit tests whole), judged on those cases
 # alone; `full` runs them whole. The macOS lane: every case of its three passes takes about an hour of a hosted
 # macOS runner (3 cores), and `main` runs every 30 minutes; the sample's three passes take about 2 minutes there, the
-# whole job about 16.
-MAIN_SAMPLE = {'macos-arm64'}
+# whole job about 16. browser-wasm: every case takes 64 CPU-minutes, the sample 2 to 3.
+MAIN_SAMPLE = {'macos-arm64', 'browser-wasm'}
 REMOTE_NOT_RUN = 75
 # How not_here's reasons start.
 NOT_HERE = 'not run here'
@@ -1384,6 +1390,13 @@ def batch(g):
             g.check, 'difftest', [sys.executable, ROOT / 'tools/difftest.py', kova,
                                   '--seeds=0..127', f'--output={g.artifacts / "difftest/failures"}', *flags], cwd=ROOT,
             validate=lambda lines, p=pattern: [verdicts.require(lines, p, candidates='difftest:')])
+    if 'browser-wasm' in runs:
+        checks['browser-wasm'] = partial(
+            g.check, 'browser-wasm', [sys.executable, '-B', ROOT / 'tools/browser_lane.py', kova,
+                                      g.artifacts / 'browser-wasm/cases.jsonl',
+                                      *(['--sample'] if sampled(cfg, 'browser-wasm') else [])], cwd=ROOT, cpus=CASE_JOBS, cap=BROWSER_WALL_CAP,
+            validate=lambda lines: [verdicts.require(lines, pattern, candidates=start)
+                                    for start, pattern in verdicts.browser(sampled(cfg, 'browser-wasm')).items()])
     if 'check-docs' in runs:
         def docs():
             g.start('check-docs')
