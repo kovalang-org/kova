@@ -1,0 +1,196 @@
+//! Selection of an unsigned quotient or remainder by a constant that is no
+//! power of two: a multiply by the divisor's scaled reciprocal and shifts in
+//! place of the hardware divide. A register holds its value extended to 64
+//! bits, so every step is of 64 bits.
+
+import kova_compiler::core
+
+// How a dividend becomes its quotient: shift it right by `before`, multiply
+// it by `by`, keep the product (`high`: its upper word), add the dividend
+// back (`add`), and shift right by `after`.
+struct Reciprocal {
+    by: u64,
+    before: u8 = 0,
+    high: bool = false,
+    add: bool = false,
+    after: u8 = 0,
+}
+
+// A quotient of 64 bits and its remainder.
+struct Divided {
+    quotient: u64,
+    rest: u64,
+}
+
+// `high * 2^64 / d`, for `high < d`.
+fn divide_wide(high: u64, d: u64) Divided {
+    var rest: u64 = high
+    var quotient: u64 = 0
+    for _ in 0..<64 {
+        let carry: bool = (rest >> 63) != 0
+        rest <<= 1
+        quotient <<= 1
+        if carry || rest >= d {
+            rest = rest -% d
+            quotient |= 1
+        }
+    }
+    return Divided{ quotient: quotient, rest: rest }
+}
+
+fn floor_log2(x: u64) u8 {
+    var n: u8 = 0
+    var v: u64 = x >> 1
+    for v != 0 {
+        v >>= 1
+        n += 1
+    }
+    return n
+}
+
+// The reciprocal `by = (2^s + e) / d` of the smallest `s`, if one keeps the
+// product of a dividend of at most `limit` in a word. The quotient is exact
+// where `e * limit < 2^s`: the excess stays under `1 / d`.
+fn narrow_reciprocal(d: u64, limit: u64) ?Reciprocal {
+    for s in 1..<64 {
+        let scale: u64 = 1 << u64(s)
+        let by: u64 = scale / d + 1
+        if by > u64.MAX / limit {
+            return null
+        }
+        if d - scale % d <= (scale - 1) / limit {
+            return Reciprocal{ by: by, after: u8(s), .. }
+        }
+    }
+    return null
+}
+
+// The reciprocal of `d`, neither zero nor a power of two, for a dividend of
+// `bits`.
+fn Reciprocal.of(d: u64, bits: u8) Reciprocal {
+    if bits < 64 {
+        let narrow: ?Reciprocal = narrow_reciprocal(d, (1 << u64(bits)) - 1)
+        if narrow != null {
+            return narrow
+        }
+        // A dividend and an excess of at most 32 bits.
+        return Reciprocal{ by: divide_wide(1, d).quotient + 1, high: true, .. }
+    }
+    var after: u8 = floor_log2(d)
+    let scaled: Divided = divide_wide(1 << u64(after), d)
+    if d - scaled.rest <= (1 << u64(after)) {
+        var by: u64 = scaled.quotient + 1
+        for after != 0 && (by & 1) == 0 {
+            by >>= 1
+            after -= 1
+        }
+        return Reciprocal{ by: by, high: true, after: after, .. }
+    }
+    if (d & 1) == 0 {
+        // The shifted dividend leaves room for any excess.
+        let before: u8 = ctz64(d)
+        let odd: u64 = d >> u64(before)
+        after = floor_log2(odd)
+        return Reciprocal{
+            by: divide_wide(1 << u64(after), odd).quotient + 1,
+            before: before,
+            high: true,
+            after: after,
+            ..
+        }
+    }
+    // One bit more than a word: the dividend added back stands for 2^64.
+    let carry: bool = (scaled.rest >> 63) != 0 || (scaled.rest << 1) >= d
+    return Reciprocal{
+        by: (scaled.quotient << 1) +% u64(carry) +% 1,
+        high: true,
+        add: true,
+        after: after + 1,
+        ..
+    }
+}
+
+// The quotient of `x` by the constant `d`.
+fn (s: Selector).reciprocal_quotient(m: mut Func, x: Operand, d: u64, bits: u8, dst: Operand) {
+    let r: Reciprocal = Reciprocal.of(d, bits)
+    let from: Operand
+    if r.before != 0 {
+        from = Selector.word(mut m)
+        s.shift_right(mut m, x, r.before, from)
+    } else {
+        from = x
+    }
+    let product: Operand
+    if r.add || r.after != 0 {
+        product = Selector.word(mut m)
+    } else {
+        product = dst
+    }
+    let imm: ?i32 = s.rules.mul.immediate(i32.checked(r.by))
+    if r.high {
+        let by: Operand = Selector.word(mut m)
+        s.add0(mut m, Op.Imm{ bits: r.by }, by)
+        s.add2(
+            mut m,
+            Op.MulHigh,
+            s.use_of(Form.MulHigh, 0, by.value),
+            from,
+            s.def_of(Form.MulHigh, product.value),
+            s.clobbers_of(Form.MulHigh),
+        )
+    } else if imm != null {
+        s.add1(mut m, Op.MulImm{ value: imm }, from, product, 0)
+    } else {
+        let by: Operand = Selector.word(mut m)
+        s.add0(mut m, Op.Imm{ bits: r.by }, by)
+        s.add2(mut m, Op.Mul, by, from, product, 0)
+    }
+    if r.add {
+        // Half the difference first: the sum has 65 bits.
+        let rest: Operand = Selector.word(mut m)
+        let half: Operand = Selector.word(mut m)
+        let sum: Operand = Selector.word(mut m)
+        s.add2(mut m, Op.Alu{ kind: Alu.Sub }, x, product, rest, 0)
+        s.shift_right(mut m, rest, 1, half)
+        s.add2(mut m, Op.Alu{ kind: Alu.Add }, half, product, sum, 0)
+        s.shift_right(mut m, sum, r.after - 1, dst)
+    } else if r.after != 0 {
+        s.shift_right(mut m, product, r.after, dst)
+    }
+}
+
+fn (s: Selector).shift_right(m: mut Func, value: Operand, count: u8, dst: Operand) {
+    s.add1(mut m, Op.ShiftImm{ kind: Shift.Right, count: count }, value, dst, 0)
+}
+
+fn Selector.word(m: mut Func) Operand {
+    return in_reg(Selector.temp(mut m, core::WORD))
+}
+
+// The quotient or remainder of an unsigned `dividend` of `bits` by
+// `divisor`, the constant `d`.
+fn (s: Selector).select_reciprocal(
+    m: mut Func,
+    bits: u8,
+    dividend: ValueId,
+    divisor: ValueId,
+    d: u64,
+    dst: Operand,
+    remainder: bool,
+) {
+    let x: Operand = in_reg(dividend)
+    if !remainder {
+        s.reciprocal_quotient(mut m, x, d, bits, dst)
+        return
+    }
+    let quotient: Operand = Selector.word(mut m)
+    let back: Operand = Selector.word(mut m)
+    s.reciprocal_quotient(mut m, x, d, bits, quotient)
+    let imm: ?i32 = s.rules.mul.immediate(i32.checked(d))
+    if imm != null {
+        s.add1(mut m, Op.MulImm{ value: imm }, quotient, back, 0)
+    } else {
+        s.add2(mut m, Op.Mul, quotient, in_reg(divisor), back, 0)
+    }
+    s.add2(mut m, Op.Alu{ kind: Alu.Sub }, x, back, dst, 0)
+}

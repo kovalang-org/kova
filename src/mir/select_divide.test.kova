@@ -1,0 +1,188 @@
+import std::testing
+import kova_compiler::core
+
+// The upper word of `a * b`.
+fn upper(a: u64, b: u64) u64 {
+    let low: u64 = 0xffff_ffff
+    let cross: u64 = (a >> 32) *% (b & low) +% (((a & low) *% (b & low)) >> 32)
+    let other: u64 = (a & low) *% (b >> 32) +% (cross & low)
+    return (a >> 32) *% (b >> 32) +% (cross >> 32) +% (other >> 32)
+}
+
+// What a straight run of selected instructions leaves in `result`'s
+// register, given its first parameter.
+fn (m: Func).evaluate(dividend: u64, result: ValueId) u64 {
+    var regs = List<u64>.filled(m.types.len(), 0)
+    for i in m.insts {
+        let dst: ?Operand = i.dst
+        if dst == null {
+            continue
+        }
+        let uses: []Operand = m.uses(i)
+        var a: u64 = 0
+        var b: u64 = 0
+        if uses.len() > 0 {
+            a = regs[usize(uses[0].value.index)]
+        }
+        if uses.len() > 1 {
+            b = regs[usize(uses[1].value.index)]
+        }
+        let value: u64
+        match i.op {
+            Op.Parameter => {
+                if dst.value.index == 0 {
+                    value = dividend
+                } else {
+                    value = 0
+                }
+            }
+            Op.Imm => value = i.op.bits
+            Op.Canonical => value = a
+            Op.Mul => value = a *% b
+            Op.MulImm => value = a *% u64.wrap(i.op.value)
+            Op.MulHigh => value = upper(a, b)
+            Op.ShiftImm => value = i.op.kind.moved(a, u64(i.op.count))
+            Op.Alu => value = i.op.kind.combined(a, b)
+            Op.AluImm => value = i.op.kind.combined(a, u64.wrap(i.op.value))
+            _ => panic("an operation a constant divide doesn't use")
+        }
+        let at = usize(dst.value.index)
+        regs[at] = lane_extend(m.types[at], value)
+    }
+    return regs[usize(result.index)]
+}
+
+fn (kind: Shift).moved(a: u64, count: u64) u64 {
+    match kind {
+        Shift.Right => return a >> count
+        _ => panic("a constant divide shifts right")
+    }
+}
+
+fn (kind: Alu).combined(a: u64, b: u64) u64 {
+    match kind {
+        Alu.Add => return a +% b
+        Alu.Sub => return a -% b
+        Alu.BitAnd => return a & b
+        _ => panic("a constant divide adds, subtracts and masks")
+    }
+}
+
+struct Division {
+    selector: Selector,
+    selected: Func,
+    prototypes: core::Prototypes,
+    lane: Lane,
+}
+
+fn Division.of(bits: u8) Division {
+    let lane: Lane = Lane.Int{ bits: bits, signed: false }
+    var d = Division{
+        selector: Selector.new(),
+        selected: Func.new(),
+        prototypes: core::Prototypes.new(),
+        lane: lane,
+    }
+    d.prototypes.lanes->push(lane)
+    d.prototypes.rows->push(
+        core::Shape{ params: core::Run<Lane>{ start: 0, count: 1 }, result: lane, .. },
+    )
+    return d
+}
+
+// Selects both operations by the literal `divisor` on both targets, and
+// compares each of `dividends` with the hardware's answer. All are read at
+// the lane's width.
+fn (s: mut Division)->check(divisor: u64, dividends: []u64) {
+    let d: u64 = lane_extend(s.lane, divisor)
+    if d == 0 {
+        return
+    }
+    for kind in [core::Arithmetic.Div, core::Arithmetic.Rem] {
+        var g = core::Graph.new()
+        g->start([s.lane, Lane.Ptr])
+        let by: ValueId = g->emit(s.lane, core::Op.Iconst{ bits: divisor })
+        let result: ValueId = g->emit(
+            s.lane,
+            core::Op.Arithmetic{
+                kind: kind,
+                pair: [ValueId{ index: 0 }, by],
+                checked_at: null,
+                overflow_at: null,
+            },
+        )
+        g->end(core::Term.Ret{ value: result })
+        for isa in [Isa.X8664, Isa.Arm64] {
+            s.selector->select(
+                g,
+                core::Payloads.new(),
+                indexed(g, core::Payloads.new(), 2),
+                s.prototypes,
+                0,
+                [],
+                isa,
+                Options.of(true, false, false, false),
+                [],
+                mut s.selected,
+            )
+            for i in s.selected.insts {
+                match i.op {
+                    Op.Div => panic("a hardware divide by a constant")
+                    _ => {}
+                }
+            }
+            for x in dividends {
+                let a: u64 = lane_extend(s.lane, x)
+                let want: u64
+                if kind == core::Arithmetic.Rem {
+                    want = a % d
+                } else {
+                    want = a / d
+                }
+                testing::expect(s.selected.evaluate(a, s.selector.original(result)) == want)
+            }
+        }
+    }
+}
+
+test "every 8-bit dividend by every 8-bit constant" {
+    var all = List<u64>.new()
+    for n in 0..<256 {
+        all->push(u64(n))
+    }
+    var division = Division.of(8)
+    for d in all {
+        division->check(d, all)
+    }
+}
+
+test "wider dividends and constants at their edges" {
+    for bits in [_]u8([16, 32, 64]) {
+        var division = Division.of(bits)
+        for k in 0..<u64(bits) {
+            let power: u64 = 1 << k
+            for d in [
+                power -% 1,
+                power,
+                power +% 1,
+                0 -% power,
+                1 -% power,
+                power / 3,
+                power / 10,
+            ] {
+                var xs = List<u64>.new()
+                for j in 0..<u64(bits) {
+                    let y: u64 = 1 << j
+                    xs->append([y -% 1, y, 0 -% y, y *% d, y *% d -% 1, y *% d +% 1])
+                }
+                // The most a dividend holds of the divisor, and the values about it.
+                let by: u64 = lane_extend(division.lane, d)
+                if by != 0 {
+                    let most: u64 = lane_extend(division.lane, u64.MAX) / by *% by
+                    xs->append([most, most -% 1, most +% by -% 1, u64.MAX])
+                }
+                division->check(d, xs)
+            }
+        }
+    }
+}
