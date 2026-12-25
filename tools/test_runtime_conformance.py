@@ -66,7 +66,7 @@ class RuntimeConformance(unittest.TestCase):
         with patch('shutil.which', return_value=None), patch('sys.stdout', io.StringIO()) as log:
             self.assertEqual(suite.main(['browser-wasm']), 0)
         self.assertIn('browser-wasm not run (no clang, no wasm-ld)', log.getvalue())
-        self.assertIn('runtime conformance: 0 passed, 0 built only, 0 failed, 18 not run', log.getvalue())
+        self.assertIn('runtime conformance: 0 passed, 0 built only, 0 failed, 20 not run', log.getvalue())
 
     def test_an_unknown_target_names_the_known_ones(self):
         with self.assertRaisesRegex(SystemExit, 'unsupported runtime target: --tsan .*host-tsan'):

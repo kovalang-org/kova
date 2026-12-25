@@ -120,7 +120,7 @@ def c_inputs(root, linker, *, compiled=False):
     sources = {name: {path: digest for path, digest in runtime.tree(root / name).items()
                       if not (compiled and path.endswith(NOT_C))}
                for name in ('lib/runtime', 'lib/std', 'vendor/mimalloc')}
-    tools = {name: runtime.digest(Path('/usr/bin') / name) for name in ('clang', 'ar')}
+    tools = {name: runtime.digest(Path('/usr/bin') / name) for name in ('clang', 'ar', 'wasm-ld')}
     tools['linker'] = runtime.digest(Path(linker))
     return baseline.digest(dict(host=runtime.host_arch(), targets=runtime.PINS, tools=tools,
                                 recipe=runtime.digest(root / 'tools/build_runtime.py'),

@@ -128,16 +128,14 @@ class Decline(Exception):
 # Replay diagnostics on the actual stderr (possibly a controlling terminal) before exec.
 # Exec in place: the watchdog and signal scripts already supervise this process directly.
 LAUNCH = '''import os, signal, sys
-report, relay, runner, path, *args = sys.argv[1:]
+report, file, *argv = sys.argv[1:]
 if report:
     with open(report, 'rb') as f:
         sys.stderr.buffer.write(f.read())
         sys.stderr.buffer.flush()
 for sig in (signal.SIGPIPE, signal.SIGXFSZ):
     signal.signal(sig, signal.SIG_DFL)
-if relay:
-    os.execv(relay, [relay, '--internal-exec-qemu', runner, '-0', os.path.basename(path), path, *args])
-os.execv(path, [os.path.basename(path), *args])
+os.execvp(file, argv)
 '''
 
 
@@ -163,9 +161,14 @@ class Written(run_cases.Case):
         files = list(dest.iterdir())
         if len(files) != 1 or files[0].is_symlink() or not files[0].is_file():
             raise ValueError('expected one written executable')
-        relay = runner = ''
+        program_file = str(files[0])
+        launch = [program_file, files[0].name]  # What to execute, and its arguments from the name on.
         if self.emulated:
-            relay, runner = self.kova, os.environ['KOVA_INTERNAL_RUNNER']
+            # As `kova run` starts it: the words of the command, and qemu-user by way of `kova`, with the program's name.
+            runner = os.environ['KOVA_INTERNAL_RUNNER'].split()
+            launch = [runner[0], *runner, program_file]
+            if os.path.basename(runner[0]).startswith('qemu-'):
+                launch = [self.kova, self.kova, '--internal-exec-qemu', *runner, '-0', files[0].name, program_file]
         elif not self.target_flags:
             linkage = link(files[0])
             self.counts[linkage] += 1
@@ -175,7 +178,7 @@ class Written(run_cases.Case):
         if err:
             report = dest.parent / 'build.stderr'
             report.write_bytes(err)
-        return [sys.executable, '-I', '-S', '-c', LAUNCH, report, relay, runner, files[0]]
+        return [sys.executable, '-I', '-S', '-c', LAUNCH, report, *launch]
 
     def execute_tests(self, lane, tests):
         for line, kind, flags, env, wanted in tests:
@@ -258,7 +261,7 @@ class Written(run_cases.Case):
 
 def oracle(case, target=None):
     text = case_files.snapshot(case)
-    if (target or case_files.HOST).startswith('macos-') and (case / 'io-note.txt').is_file():
+    if (target or case_files.HOST).startswith(('macos-', 'browser-')) and (case / 'io-note.txt').is_file():
         # A threads-only target never announces a choice of I/O backend.
         text = snapshot.without_io_notes(text)
     return snapshot.runtime_snapshot(text)

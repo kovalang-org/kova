@@ -96,8 +96,9 @@ import uuid
 #   gate    main: lanes beyond the always-on checks (GATE_ALWAYS)
 C_ABI = ('c_library', 'export', 'cabi')
 RUNTIME_LANES = frozenset({'sanitized-runtime', 'written-static', 'runtime-probes'})
-# The browser's runtime, which no machine's own suite runs.
-BROWSER_RUNTIME = r'lib/runtime/(?:os/browser|arch/wasm/)|tools/runtime_browser\.'
+# The browser's runtime, and `std`'s C, whose results a page's 32-bit sizes may change: no machine's own suite runs
+# either.
+BROWSER_RUNTIME = r'lib/runtime/(?:os/browser|arch/wasm/)|tools/(?:runtime_browser|wasm_run|std_c_test)\.|lib/std/.*\.[ch]$'
 CORE_SOURCE = r'(?:cmd/kova/|src/(?:(?:core|mir|checked)/|start\.|native_|target_route|route_gap|check_report))'
 
 
@@ -172,6 +173,7 @@ ROUTES = (
     Route('std C', r'src/(?:c_build/|build_package_c|std_|target/cflags|sanitized_image|seam/fragment_hashes)|'
           r'(?:lib/std/.*\.(?:c|h|S|inc)|lib/std/kova\.toml)$',
           cases=('crypto', 'math', 'password')),
+    Route('std C on a page', r'lib/std/.*\.[ch]$', fast=frozenset({'runtime-conformance'})),
     Route('library symbols', r'src/(?:library_outputs|link/elf_keep)', cases=C_ABI),
     # Whether a warm build reuses every C object: a flag the cache refuses recompiles all C each build.
     Route('C object cache', r'src/(?:c_build/|c_objects|c_input|build_package_c|target/cflags)',
@@ -181,8 +183,9 @@ ROUTES = (
     # Only the native lanes exercise musl and the macOS SDK on their respective hosts.
     Route('runtime conformance inputs', r'tools/(?:build_runtime|macos_target)\.py$|vendor/runtime/.*\.tar\.xz$|'
           r'src/target/target\.kova$', gate=frozenset({'runtime-conformance'})),
-    Route('runtime conformance suite', r'tools/runtime_(?:conformance\.py|browser\.(?:py|mjs))$', fast=frozenset({'runtime-conformance'}),
-          hand=frozenset({'runtime-conformance targets'}), gate=frozenset({'runtime-conformance'})),
+    Route('runtime conformance suite',
+          r'tools/(?:runtime_(?:conformance\.py|browser\.(?:py|mjs))|wasm_run\.mjs|std_c_test\.c)$',
+          fast=frozenset({'runtime-conformance'}), hand=frozenset({'runtime-conformance targets'}), gate=frozenset({'runtime-conformance'})),
     # The heap the macOS runtime links under names of its own.
     Route('macOS runtime heap', r'(?:vendor/mimalloc/|tools/heap_names\.py$)',
           fast=frozenset({'runtime-conformance'}), hand=frozenset({'runtime-conformance targets'}),
@@ -326,7 +329,8 @@ SUPPLEMENTAL = ('checked-heap', 'sanitized-runtime', 'written-static')
 ROUTED_MODES = frozenset({'checked-heap', 'sanitized-runtime'})
 FAST_ONLY = (*PYTHON_ONLY, 'cases', 'difftest', 'value-fuzz', 'mixed-fuzz', 'probes', 'check', 'docs', 'private-refs', *LINTS,
              'probe-c', 'cread-archive', 'c-table-parity', 'runtime-conformance', 'heavy-queue', 'std-check', 'core', 'cli-smoke', 'selfhost',
-             'compiler-tests', 'reuse', 'orders', 'record-cost', 'test-passes', 'facts-witnesses', 'command-ratchet', *SUPPLEMENTAL, 'linux-arm64')  # the last, each target lane (target_cases.TARGETS)
+             'compiler-tests', 'reuse', 'orders', 'record-cost', 'test-passes', 'facts-witnesses', 'command-ratchet', *SUPPLEMENTAL,
+             'linux-arm64', 'browser-wasm')  # the target lanes (target_cases.TARGETS)
 # The native probes of the runtime lanes: the runtime, its I/O, heap and task support, launch.
 RUNTIME_PROBES = ('static-', 'epoll-', 'hosted-', 'checked-heap', 'task-', 'child-pid-detach', 'launch-state',
                   'allocator-family', 'nonblocking-panic', 'tty-fatal', 'system-cc', 'c-ring-host',
@@ -390,7 +394,7 @@ import seed_build  # noqa: E402
 import batch  # noqa: E402
 import dev_compiler  # noqa: E402
 from target_cases import (DELEGATED, IN_PLACE_LANE, NATIVE, RUN_CHECKOUT, TARGETS,  # noqa: E402
-                          RUNNER as target_runner, check as target_check, host_target, load_probe_runner, missing_cross_c_tools,
+                          RUNNER as target_runner, runner as target_command, check as target_check, host_target, load_probe_runner, missing_cross_c_tools,
                           main_checkout, read_ratchet, recordable, sample as target_sample, CHECK_SAMPLE_PER_SUBJECT,
                           TARGET_SAMPLE_PER_SUBJECT, REUSE, REUSE_QUICK, reuse_lanes, ORDERS, ORDERS_QUICK, RECORD_COST, TEST_PASSES)
 from process_group import signal_group  # noqa: E402
@@ -950,10 +954,10 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
     for target, names in targets.items():
         why = (extra.get(f'{target} corpus') or extra.get(target) or extra.get(f'{target} cases') or f'--only={target}') + (
             ': every case' if names is None else ': ' + (', '.join(names) or 'no case'))
-        emulator = shutil.which(TARGETS[target])
+        emulator = target_command(target)
         if emulator is None:
             # Never a pass: the line says the lane didn't run.
-            def not_run(emulator=TARGETS[target]):
+            def not_run(emulator=TARGETS[target].split()[0]):
                 return True, f'not run: no {emulator} on the PATH'
             add(target, why, run=not_run)
             continue
@@ -975,7 +979,7 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
                           *(arg for name, notice in native_only.items() for arg in ('--native-only', name, notice)),
                           dev, str(where), '--mode=written-static', f'--target={target}',
                           f'--jobs={CASE_JOBS}', f'--report={report}'],
-            passing=(0, 1), prepare=stage, env={target_runner: TARGETS[target]},
+            passing=(0, 1), prepare=stage, env={target_runner: emulator},
             validate=partial(target_verdict, target, report, update, names, missing_cross_c_tools(),
                              python_runner=True, native_only=native_only))
     if selected('reuse'):

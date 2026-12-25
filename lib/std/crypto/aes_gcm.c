@@ -64,7 +64,7 @@ int32_t kova_crypto_aes128gcm_seal(const uint8_t *expanded, const uint8_t *nonce
 }
 
 int32_t kova_crypto_aes128gcm_open(const uint8_t *expanded, const uint8_t *nonce, const uint8_t *aad, size_t aad_n, const uint8_t *in, size_t n, uint8_t *out) {
-    if (aad_n > UINT32_MAX || n > (size_t)UINT32_MAX + 16) return -1;
+    if (aad_n > UINT32_MAX || (uint64_t)n > UINT64_C(16) + UINT32_MAX) return -1;
     if (n < 16) return 1;
     if (!kova__crypto_aes_gcm_cpu()) return portable_aes_gcm_open(expanded, nonce, aad, aad_n, in, n, out);
     uint32_t len = (uint32_t)(n - 16);
@@ -89,7 +89,7 @@ int32_t kova_crypto_aes256gcm_seal(const uint8_t *expanded, const uint8_t *nonce
 }
 
 int32_t kova_crypto_aes256gcm_open(const uint8_t *expanded, const uint8_t *nonce, const uint8_t *aad, size_t aad_n, const uint8_t *in, size_t n, uint8_t *out) {
-    if (aad_n > UINT32_MAX || n > (size_t)UINT32_MAX + 16) return -1;
+    if (aad_n > UINT32_MAX || (uint64_t)n > UINT64_C(16) + UINT32_MAX) return -1;
     if (n < 16) return 1;
     if (!kova__crypto_aes_gcm_cpu()) return portable_aes_gcm_open(expanded, nonce, aad, aad_n, in, n, out);
     uint32_t len = (uint32_t)(n - 16);
@@ -172,7 +172,7 @@ static int32_t portable_aes_gcm_seal(const uint8_t *expanded, const uint8_t *non
 // The tag is checked, in constant time, before anything is decrypted: where it differs,
 // `out` is only zeroed, as on Vale's path.
 static int32_t portable_aes_gcm_open(const uint8_t *expanded, const uint8_t *nonce, const uint8_t *aad, size_t aad_n, const uint8_t *in, size_t n, uint8_t *out) {
-    if (aad_n > UINT32_MAX || n > (size_t)UINT32_MAX + 16) return -1;
+    if (aad_n > UINT32_MAX || (uint64_t)n > UINT64_C(16) + UINT32_MAX) return -1;
     if (n < 16) return 1;
     size_t len = n - 16;
     br_aes_ct64_ctr_keys keys;

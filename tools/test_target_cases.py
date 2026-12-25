@@ -40,6 +40,12 @@ class Ratchet(unittest.TestCase):
         with self.assertRaises(ValueError):
             tc.parse_ratchet('qemu c: why\nfail c: why\n')
 
+    def test_a_page_has_a_ratchet_and_no_lane_on_a_machine(self):
+        self.assertIn('browser-wasm', tc.RATCHETS)
+        self.assertNotIn('browser-wasm', {**tc.NATIVE, **tc.REMOTE_LANES})
+        *_, script = tc.TARGETS['browser-wasm'].split()
+        self.assertTrue(Path(script).is_file())
+
     def test_a_qemu_line_is_a_pass_natively_and_a_known_failure_under_qemu(self):
         ratchet = tc.parse_ratchet('a\nqemu b: no library for qemu-user\nfail c: why\n')
         self.assertEqual(ratchet.qemu, {'b': 'no library for qemu-user'})

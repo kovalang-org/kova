@@ -1,41 +1,21 @@
-// The JavaScript side of `tools/runtime_conformance.py browser-wasm`, in node and in a browser's page alike: what
-// the runtime imports (`lib/runtime/os/browser/system.h`), and the running of its test programs.
+// The JavaScript side of `tools/runtime_conformance.py browser-wasm`, in node and in a browser's page alike:
+// the running of the runtime's test programs, each an instance as `wasm_run.mjs` makes them.
 
-// An instance as the runtime expects one: its four functions, the text it wrote, and no call into it once one has
-// thrown.
-class Instance {
+import { Instance } from "./wasm_run.mjs";
+
+// With the text it wrote.
+class Written extends Instance {
     // By stream: standard output, standard error, and a panic's.
     text = ["", "", "", ""];
     #decoders = this.text.map(() => new TextDecoder());
-    #ended = false;
 
     constructor(module) {
-        this.exports = new WebAssembly.Instance(module, { kova: {
-            write: (stream, at, count) => {
-                this.text[stream] += this.#decoders[stream].decode(this.bytes(at, count), { stream: true });
-            },
-            random: (at, count) => { crypto.getRandomValues(this.bytes(at, count)); },
-            monotonic: () => performance.now(),
-            wall: () => Date.now(),
-        } }).exports;
+        super(module, (stream, bytes) => { this.text[stream] += this.#decoders[stream].decode(bytes, { stream: true }); });
     }
-
-    // Made anew each time, as a call may grow the memory.
-    bytes(at, count) { return new Uint8Array(this.exports.memory.buffer, at >>> 0, count >>> 0); }
 
     string(at) {
         const memory = new Uint8Array(this.exports.memory.buffer);
         return new TextDecoder().decode(memory.subarray(at >>> 0, memory.indexOf(0, at >>> 0)));
-    }
-
-    call(name, ...args) {
-        if (this.#ended) throw new Error("the instance has ended");
-        try {
-            return this.exports[name](...args);
-        } catch (error) {
-            this.#ended = true;
-            throw error;
-        }
     }
 }
 
@@ -51,7 +31,7 @@ export function run(name, bytes) {
         if (from !== "kova" || !["write", "random", "monotonic", "wall"].includes(what)) fail(`imports ${from}.${what}`);
 
     if (!WebAssembly.Module.exports(module).some((e) => e.name === "test_run")) {
-        const it = new Instance(module);
+        const it = new Written(module);
         try {
             if (it.call("main") !== 0) fail("main gave a failure");
         } catch (error) {
@@ -61,9 +41,9 @@ export function run(name, bytes) {
         return { said, passed: failed === 0 };
     }
 
-    const list = new Instance(module);
+    const list = new Written(module);
     for (let i = 0; i < list.call("test_count"); i++) {
-        const test = list.string(list.call("test_name", i)), it = new Instance(module);
+        const test = list.string(list.call("test_name", i)), it = new Written(module);
         try {
             const bad = it.call("test_run", i);
             if (bad !== 0) fail(`${test}: ${bad} checks failed`);
@@ -76,7 +56,7 @@ export function run(name, bytes) {
     }
     for (let i = 0; i < list.call("end_count"); i++) {
         const end = list.string(list.call("end_name", i)), says = list.string(list.call("end_says", i));
-        const it = new Instance(module);
+        const it = new Written(module);
         let thrown = null;
         try {
             it.call("end_run", i);

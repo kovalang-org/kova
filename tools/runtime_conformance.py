@@ -37,8 +37,8 @@ absent (`lib/runtime/os/sys.h`) and memory that can't be denied, under the check
 
 The target `browser-wasm` (Clang and wasm-ld) has a suite of its own, `lib/runtime/os/browser_test.c`, as the others'
 needs threads and processes: `tools/runtime_browser.py` builds it as the development runtime, the release one and with
-the checking heap, and beside it `absent_test.c` and the tests of `core/`'s byte search, compare, copy and fill, and
-runs each in node and in headless Chrome. An engine that isn't on the PATH prints "not run".
+the checking heap, and beside it `absent_test.c`, the tests of `core/`'s byte search, compare, copy and fill, and
+`tools/std_c_test.c`, and runs each in node and in headless Chrome. An engine that isn't on the PATH prints "not run".
 
 --stress runs only the stress suite, each build for SECONDS (default 10). Its verdict on weak memory
 comes from an arm64 processor: qemu runs a guest on its host's memory order, so under qemu it checks
@@ -103,6 +103,11 @@ class Toolchain:
     def compile(self, *args):
         # Its caller prints the command: output from the pool's threads could split a verdict's line.
         return subprocess.run([*map(str, (*self.cc, *args))], env=self.env, capture_output=True, text=True)
+
+    def build_heap(self):
+        # It is not held to the suite's warnings.
+        return self.compile('-c', '-O2', '-w', '-fvisibility=hidden', '-DNDEBUG', '-include', HEAP / 'kova_names.h',
+                            '-I', HEAP / 'include', '-o', self.heap, HEAP / 'src/static.c')
 
 
 def musl(scratch, target, prefix):
@@ -211,7 +216,8 @@ def main(args):
         for target in targets:
             if target == build_runtime.BROWSER:
                 if seconds is None:
-                    counts = runtime_browser.conformance(target, Path(scratch), absent, TIMEOUT)
+                    counts = runtime_browser.conformance(
+                        target, Path(scratch), absent, runner('host', Path(scratch) / 'native'), TIMEOUT)
                     passed, failed, not_run = map(sum, zip(counts, (passed, failed, not_run)))
                 else:  # One thread, and no task there waits yet.
                     print(f'{target} not run (the stress suite needs tasks)')
@@ -225,9 +231,7 @@ def main(args):
                 not_run += each
                 continue
             if how.heap:
-                # The private heap is not held to the suite's warnings.
-                built = how.compile('-c', '-O2', '-w', '-fvisibility=hidden', '-DNDEBUG', '-include', HEAP / 'kova_names.h',
-                                    '-I', HEAP / 'include', '-o', how.heap, HEAP / 'src/static.c')
+                built = how.build_heap()
                 print('$', shlex.join(built.args), flush=True)
                 if built.returncode != 0:
                     print(f'{label}heap does not build\n{built.stdout}{built.stderr}', end='')

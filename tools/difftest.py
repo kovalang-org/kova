@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare seeded Kova programs in both native tiers against recorded results."""
+"""Compare seeded Kova programs in both native tiers, or a target's, against recorded results."""
 
 import argparse
 from dataclasses import dataclass
@@ -14,6 +14,7 @@ import struct
 import subprocess
 import tempfile
 
+import target_cases
 from kova_output import PANIC, blockers, test_report
 from no_core_dumps import no_core_dumps
 from process_group import signal_group
@@ -58,7 +59,7 @@ class Random:
 
 
 WIDGETS = ('arithmetic', 'floating', 'loop', 'aggregate', 'text')
-# The native lanes run on x86-64, where size types are 64-bit.
+# The recorded results are x86-64's, where size types are 64-bit.
 INT_RANGES = {f'{sign}{width}': (-(1 << (bits - 1)), (1 << (bits - 1)) - 1)
               if sign == 'i' else (0, (1 << bits) - 1)
               for sign in ('i', 'u') for width, bits in ((8, 8), (16, 16), (32, 32), (64, 64), ('size', 64))}
@@ -67,9 +68,15 @@ FLOAT_INT_PAIRS = tuple(product(('f32', 'f64'), INT_RANGES))
 CONVERSION_PANIC = 'conversion out of range'
 
 
-def integer_conversions(seed, r):
+def fixed(name, narrow):
+    """The integer type to convert in place of `name` where size types are 32-bit, `narrow`: the one of 64 bits
+    whose results the recorded ones are."""
+    return {'usize': 'u64', 'isize': 'i64'}.get(name, name) if narrow else name
+
+
+def integer_conversions(seed, r, narrow):
     # Index the product, not a random sample: the default run covers all 100 pairs.
-    src, dst = INT_PAIRS[seed % len(INT_PAIRS)]
+    src, dst = (fixed(name, narrow) for name in INT_PAIRS[seed % len(INT_PAIRS)])
     src_min, src_max = INT_RANGES[src]
     dst_min, dst_max = INT_RANGES[dst]
     lo, hi = max(src_min, dst_min), min(src_max, dst_max)
@@ -191,10 +198,10 @@ fn item_digest(bits: u64) u64 {
 """
 
 
-def checked_float_to_integer(seed, r):
+def checked_float_to_integer(seed, r, narrow):
     # Every pair gets its own exact source-width neighbours, not just decimal
     # approximations to an edge that can round to the same input.
-    src, dst = FLOAT_INT_PAIRS[seed % len(FLOAT_INT_PAIRS)]
+    src, dst = (fixed(name, narrow) for name in FLOAT_INT_PAIRS[seed % len(FLOAT_INT_PAIRS)])
     lo, hi = INT_RANGES[dst]
     width, fmt, word = (32, '>f', '>I') if src == 'f32' else (64, '>d', '>Q')
     sign = 1 << (width - 1)
@@ -228,7 +235,9 @@ def checked_float_to_integer(seed, r):
     return body, calls
 
 
-def program(seed):
+def program(seed, narrow=False):
+    """The program of `seed`, and why it panics; with `narrow`, for a target whose size types are 32-bit, one that gives
+    what the program gives where they are 64-bit."""
     r = Random(seed)
     start = r.word()
     wrap = ('+%', '-%', '*%', '^')
@@ -285,9 +294,9 @@ def program(seed):
         ('panic("selected explicit panic")', 'selected explicit panic'),
     ))
     conversion_rng = Random(start)
-    integers, integer_call, failure = integer_conversions(seed, conversion_rng)
+    integers, integer_call, failure = integer_conversions(seed, conversion_rng, narrow)
     floats, float_call = floating_conversions(seed, conversion_rng)
-    checked_floats, checked_float_calls = checked_float_to_integer(seed, conversion_rng)
+    checked_floats, checked_float_calls = checked_float_to_integer(seed, conversion_rng, narrow)
     equality, equality_call = aggregate_equality(seed)
     if seed % 128 == 126:
         failure = ('f64', 'f32', '3.5e38')
@@ -466,6 +475,9 @@ def main():
     parser.add_argument('kova', type=Path)
     parser.add_argument('--seeds', type=seed_range, default=DEFAULT_SEEDS)
     parser.add_argument('--verify-lowered', action='store_true')
+    parser.add_argument('--target', choices=target_cases.TARGETS,
+                        help=f'build for this target and run through ${target_cases.RUNNER}, by default the command that '
+                             'tools/target_cases.py names')
     parser.add_argument('--output', type=Path, default=Path('difftest-failures'))
     parser.add_argument('--expected', type=Path, default=RECORDED,
                         help=f'recorded results (JSONL; default {RECORDED.name})')
@@ -477,12 +489,17 @@ def main():
         parser.error(f'--expected: {exc}')
     no_core_dumps()
     verify = ('--internal-verify-lowered',) if args.verify_lowered else ()
+    build = (f'--target={args.target}',) if args.target else ()
+    narrow = args.target == 'browser-wasm'
     seeds = args.seeds
     with tempfile.TemporaryDirectory(prefix='kova-difftest-', dir='/var/tmp') as tmp:
         root = Path(tmp)
         pkg = root / 'program'
         pkg.mkdir()
         env = dict(os.environ, TMPDIR=tmp, XDG_CACHE_HOME=str(root / 'cache'))
+        if args.target:
+            if target_cases.RUNNER not in env and (command := target_cases.runner(args.target)):
+                env[target_cases.RUNNER] = command
         for seed in seeds:
             source, reason = program(seed)
             record = expected.get(seed)
@@ -499,7 +516,9 @@ def main():
                 dest = save(args.output, seed, 'invalid recorded result', source, results)
                 print(f'difftest: seed {seed} invalid recorded result; saved {dest}', flush=True)
                 return 1
-            native = {lane: run(kova, pkg, verify + flags, env, source) for lane, flags in LANES.items()}
+            if narrow:
+                source, _ = program(seed, narrow)
+            native = {lane: run(kova, pkg, verify + build + flags, env, source) for lane, flags in LANES.items()}
             for lane, candidate in native.items():
                 if not (mismatch := difference(oracle, candidate)):
                     continue
@@ -508,7 +527,7 @@ def main():
                 return 1
     print(f'difftest: {seeds.stop - seeds.start} seeds ({seeds.start}..{seeds.stop - 1}), '
           'fast native = optimised native = recorded results; 0 mismatches'
-          + ('; lowered verification' if verify else ''), flush=True)
+          + (f'; for {args.target}' if build else '') + ('; lowered verification' if verify else ''), flush=True)
     return 0
 
 

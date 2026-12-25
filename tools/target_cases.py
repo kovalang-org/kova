@@ -13,6 +13,9 @@ for TARGET and run, its C hosts and sanitizer lines only on TARGET's own machine
 compiler makes sanitized code for it. For macos-arm64, first the ordinary pass on the Mac,
 kova's own route there, then the same written pass, which links with kova's own Mach-O linker,
 then the checking-heap pass (`--mode=checked-heap`) over every case.
+For browser-wasm, linux-arm64's pass, whose modules tools/wasm_run.mjs runs in node: no machine is its own, so
+it has no `remote` or `native`, and what is said of qemu-user below holds for node. No change makes `test.py fast`
+run it yet, `--only browser-wasm` alone does.
 What they write is compared with their sections of `expected.txt` as written, never normalized
 per target.
 A case passes, is "not yet" (a limit of the compiler for TARGET, exactly as tests/cases/README.md
@@ -108,8 +111,8 @@ from chunks import CASE_JOBS, FILTER_FORMS, case_filter, select, stage_cases  # 
 ROOT = Path(__file__).resolve().parents[1]
 CASES = ROOT / 'tests/cases'
 PROBES = ROOT / 'tests/probes'
-# Each target with a lane, and the qemu-user program that runs its programs on x86-64 Linux.
-TARGETS = {'linux-arm64': 'qemu-aarch64-static'}
+# Each target whose programs a lane runs on x86-64 Linux, and the command that does, for RUNNER: words between blanks.
+TARGETS = {'linux-arm64': 'qemu-aarch64-static', 'browser-wasm': f'node {ROOT}/tools/wasm_run.mjs'}
 # The variable that holds the command running a program built for another target here (`kova run` reads it too).
 RUNNER = 'KOVA_INTERNAL_RUNNER'
 DEV_COMPILER = ROOT / 'kova-out/compiler/bin/kova'  # tools/dev_compiler.py's
@@ -139,6 +142,20 @@ FAILING = '''
 # Wrong on {target} today, each with why, written by hand: its lane fails on any other wrong
 # result. A case here that passes moves up when its pass is recorded.
 '''
+
+
+def runner(target):
+    """TARGETS's command for `target`, or None where its program isn't on the PATH."""
+    program, *words = TARGETS[target].split()
+    if shutil.which(program) is None:
+        return None
+    return ' '.join([node() if program == 'node' else program, *words])
+
+
+def node():
+    """The executable behind `node` on the PATH, which may be a version manager's: that one starts the real `node`, and
+    gives another exit status for one that a signal ended."""
+    return subprocess.check_output(['node', '-p', 'process.execPath'], text=True).strip()
 
 
 @dataclass
@@ -590,6 +607,8 @@ NATIVE = {
 }
 # Each pass of every lane, by its ratchet's name.
 RATCHETS = {p.ratchet: p for native in NATIVE.values() for p in native.passes}
+# A page's modules run in node wherever they were built: this target has no machine, and no lane on one.
+RATCHETS['browser-wasm'] = Pass('browser-wasm', ('--mode=written-static', '--target=browser-wasm'))
 
 
 def run_native(target, jobs=None, tls=False, selected=None, sampled=False, candidate=None):

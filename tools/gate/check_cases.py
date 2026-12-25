@@ -422,7 +422,7 @@ def main():
     parser.add_argument('--filter')
     parser.add_argument('--update', action='store_true')
     parser.add_argument('--verify-lowered', action='store_true')
-    parser.add_argument('--target', choices=['linux-arm64', 'macos-arm64'])
+    parser.add_argument('--target', choices=['linux-arm64', 'macos-arm64', 'browser-wasm'])
     parser.add_argument('--native-only', nargs=2, action='append', default=[], metavar=('CASE', 'REASON'))
     args = parser.parse_args()
     if args.verify_lowered and (args.mode == 'check' or args.target):

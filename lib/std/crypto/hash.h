@@ -26,7 +26,7 @@ _Static_assert(KOVA_CRYPTO_HASH_CHUNK > 0 && KOVA_CRYPTO_HASH_CHUNK % 128 == 0 &
 #define HASH(name, word, words, block)                                                                  \
     static void name##_rest(word *st, uint64_t prior, const uint8_t *in, size_t n, uint8_t *out) {      \
         size_t whole = n - n % (block);                                                                 \
-        for (size_t at = 0; at < whole; at += KOVA_CRYPTO_HASH_CHUNK) {                                 \
+        for (uint64_t at = 0; at < whole; at += KOVA_CRYPTO_HASH_CHUNK) { /* `size_t` may be 32 bits */    \
             size_t m = whole - at < KOVA_CRYPTO_HASH_CHUNK ? whole - at : KOVA_CRYPTO_HASH_CHUNK;       \
             name##_blocks((uint32_t)m, (uint8_t *)in + at, st);                                         \
         }                                                                                               \

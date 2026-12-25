@@ -399,7 +399,7 @@ class NativeBuild(unittest.TestCase):
             for triple in runtime.PINS:
                 (dest / triple).mkdir(parents=True)
             with (self.subTest(arch=arch), chdir(self.root), patch('platform.machine', return_value=arch),
-                  patch('subprocess.run') as run, patch('tarfile.open')):
+                  patch('subprocess.run') as run, patch('pathlib.Path.chmod'), patch('tarfile.open')):
                 runtime.build_c(dest, self.root / 'obj', self.root, host_linker='ld')
                 commands = [call.args[0] for call in run.call_args_list]
                 for command in commands:

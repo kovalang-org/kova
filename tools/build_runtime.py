@@ -95,7 +95,7 @@ def identity(headers):
     inputs['writer-std'] = tree(std)
     inputs['target'] = PINS[TARGET]
     inputs['clang-headers'] = tree(headers)
-    for tool in ('clang', 'ar'):
+    for tool in ('clang', 'ar', 'wasm-ld'):
         exe = shutil.which(tool)
         if not exe:
             raise SystemExit(f'{tool} not found on PATH')
@@ -141,12 +141,38 @@ def browser_cc(headers):
 
 
 def build_browser(target, obj, headers):
-    """One relocatable object for each mode, which the linker reads whole: no archive, and no index."""
+    """Relocatable objects, each of which the linker reads whole: no archive, and no index. The runtime for each mode,
+    and `std`'s C, the same for both, as Linux's is."""
     target.mkdir()
-    cc = [*browser_cc(headers), runtime_entries.flag(obj)]
-    parallel([partial(subprocess.run, [*cc, *flags, '-c', 'lib/runtime/object.c', '-o',
-                                       target / f'runtime-{mode}.o'], check=True, env=C_ENV)
-              for mode, flags in BROWSER_MODES.items()])
+    cc = browser_cc(headers)
+    objects, work = std_objects(obj / BROWSER, cc)
+    parallel([partial(run_c, *cc, runtime_entries.flag(obj), *flags, '-c', 'lib/runtime/object.c', '-o',
+                      target / f'runtime-{mode}.o') for mode, flags in BROWSER_MODES.items()] + work)
+    join_std(objects, target / 'std.o')
+
+
+def std_objects(obj, cc):
+    """The objects of `std`'s C for a page, which go into the directory OBJ, and what to call to compile them."""
+    std, sources, dirs = std_c()
+    obj.mkdir(parents=True, exist_ok=True)
+    objects, work = [], []
+    for source in sources:
+        if source.suffix == '.c':  # The assembly is x86-64's.
+            objects.append(obj / f'{len(objects)}.o')
+            # HACL*'s `#warning` says that it wipes a secret by volatile writes here.
+            work.append(partial(run_c, *cc, '-O2', '-Wno-#warnings', *dirs, '-include',
+                                std / source.parts[0] / f'{source.parts[0]}_names.h', '-c', std / source,
+                                '-o', objects[-1]))
+    return objects, work
+
+
+def join_std(objects, output):
+    run_c('wasm-ld', '-r', '--fatal-warnings', *objects, '-o', output)
+    output.chmod(0o644)  # `wasm-ld` makes it executable, as if it were a program.
+
+
+def run_c(*command):
+    subprocess.run(command, check=True, env=C_ENV)
 
 
 def host_arch():
@@ -171,6 +197,13 @@ def musl_cc(runtime, headers, triple):
     return cc
 
 
+def std_c():
+    """The directory of `std`, its C sources there, and the flags that find what they include."""
+    std = Path('lib/std')
+    sources = [Path(s) for s in tomllib.loads((std / 'kova.toml').read_text())['c']['sources']]
+    return std, sources, dict.fromkeys(f'-I{std / d}' for s in sources for d in (s.parent, s.parts[0]))
+
+
 def build_musl(runtime, obj, headers, triple, host_linker, full):
     target = runtime / triple
     cc = [*musl_cc(runtime, headers, triple), '-c']
@@ -183,9 +216,7 @@ def build_musl(runtime, obj, headers, triple, host_linker, full):
         return path
 
     base = [*common, '-std=gnu11', '-Wno-psabi', runtime_entries.flag(obj)]
-    std = Path('lib/std')
-    sources = [Path(s) for s in tomllib.loads((std / 'kova.toml').read_text())['c']['sources']]
-    dirs = dict.fromkeys(f'-I{std / d}' for s in sources for d in (s.parent, s.parts[0]))
+    std, sources, dirs = std_c()
     # Preserve manifest order and distinct objects with the same basename.
     flags = [*common, '-O2', '-fno-optimize-sibling-calls', *dirs, '-include']
     # The largest first: the rest fill the other CPUs meanwhile.

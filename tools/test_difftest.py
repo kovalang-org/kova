@@ -30,6 +30,33 @@ class DifferentialTest(unittest.TestCase):
 
         self.assertEqual(generate('1'), generate('2'))
 
+    def test_a_target_runs_the_records_through_its_runner(self):
+        records = load_expected(RECORDED)
+        with tempfile.TemporaryDirectory(dir='/var/tmp') as tmp:
+            for target, narrow in (('linux-arm64', False), ('browser-wasm', True)):
+                calls = []
+
+                def launch(_kova, _pkg, flags, env, source):
+                    calls.append((flags, env['KOVA_INTERNAL_RUNNER'], source))
+                    return recorded_run(records[8])
+
+                argv = ['difftest.py', sys.executable, '--seeds=8..8', f'--target={target}', f'--output={tmp}']
+                with patch.object(sys, 'argv', argv), patch.object(difftest, 'run', launch), \
+                        patch.object(difftest, 'no_core_dumps'), patch('builtins.print'), patch.dict(os.environ), \
+                        patch.object(difftest.target_cases, 'runner', return_value='the runner'):
+                    os.environ.pop('KOVA_INTERNAL_RUNNER', None)
+                    self.assertEqual(difftest.main(), 0)
+                self.assertEqual(calls, [((f'--target={target}', *flags), 'the runner',
+                                          program(8, narrow)[0]) for flags in LANES.values()])
+
+    def test_where_size_types_are_narrow_the_same_values_convert_at_64_bits(self):
+        for seed in range(128):
+            wide, narrow = program(seed), program(seed, narrow=True)
+            self.assertEqual(wide[1], narrow[1])
+            for a, b in zip(wide[0].splitlines(), narrow[0].splitlines(), strict=True):
+                if a != b:
+                    self.assertEqual(a.replace('usize', 'u64').replace('isize', 'i64'), b)
+
     def test_native_tier_flags(self):
         self.assertEqual({'fast': (), 'optimised': ('--release',)}, LANES)
 

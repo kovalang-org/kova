@@ -795,7 +795,8 @@ class Fast(unittest.TestCase):
                                  ['host', 'aarch64-linux-musl', 'aarch64-macos', 'browser-wasm'])
         # The browser's own files, which the host's suite never compiles.
         for path in ('lib/runtime/os/browser/heap.h', 'lib/runtime/os/browser_test.c', 'lib/runtime/arch/wasm/fill.h',
-                     'tools/runtime_browser.mjs'):
+                     'tools/runtime_browser.mjs', 'tools/wasm_run.mjs', 'tools/std_c_test.c',
+                     'lib/std/crypto/hash.h'):
             self.assertEqual(steps(Diff((path,)))[0]['runtime-conformance'].argv[-2:], ['host', 'browser-wasm'], path)
 
     def test_walk_growth_oom_probe_runs_in_main_on_walk_changes(self):

@@ -60,7 +60,7 @@ class WrittenCases(unittest.TestCase):
                 self.product = Path(argv[3].removeprefix('--out-dir=')) / 'main'
                 self.product.touch()
                 return 0, b'', b''
-            self.assertEqual(argv[-1], self.product)
+            self.assertEqual(argv[-2:], [str(self.product), 'main'])
             return 7, b'', b''
 
         with patch('case_program.command', command), patch('written_cases.link', return_value='musl'):
@@ -234,7 +234,7 @@ class WrittenCases(unittest.TestCase):
                 self.assertIn('--sanitize=thread', argv)
                 (Path(argv[2].removeprefix('--out-dir=')) / 'main').touch()
                 return 0, b'', b''
-            self.assertEqual(argv[-3:-1], ['', ''])  # No relay or runner; no x86 ELF check.
+            self.assertEqual(argv[-3], '')  # No relay or runner; no x86 ELF check.
             return -signal.SIGTERM, b'', b''
 
         with (patch.object(written.case_files, 'HOST', target), patch('case_program.command', command),
@@ -285,17 +285,22 @@ class WrittenCases(unittest.TestCase):
                     if status == 'pass':
                         written.validate(self.case, row, False, [check_cases.action_key(a) for a in actions], target)
 
-    def test_cross_target_uses_relay(self):
+    def test_cross_target_runs_through_its_runner(self):
         self.fixture(('main', 'exit: 0\n'))
+        for target, runner, launch in (
+                ('linux-arm64', 'qemu-aarch64-static', ['kova', 'kova', '--internal-exec-qemu', 'qemu-aarch64-static', '-0', 'main']),
+                ('browser-wasm', 'node /tools/wasm_run.mjs', ['node', 'node', '/tools/wasm_run.mjs'])):
 
-        def command(argv, cwd, env, **kwargs):
-            if argv[0] == 'kova':
-                (Path(argv[2].removeprefix('--out-dir=')) / 'main').touch()
-            else:
-                self.assertEqual(argv[-3:-1], ['kova', 'qemu-aarch64-static'])
-            return 0, b'', b''
+            def command(argv, cwd, env, **kwargs):
+                if argv[0] == 'kova':
+                    product = Path(argv[2].removeprefix('--out-dir=')) / 'main'
+                    product.touch()
+                    launch.append(str(product))
+                else:
+                    self.assertEqual(argv[-len(launch):], launch)
+                return 0, b'', b''
 
-        with (patch.dict('os.environ', KOVA_INTERNAL_RUNNER='qemu-aarch64-static'),
-              patch('case_program.command', command)):
-            row, _, message = written.run('kova', self.case, self.work, self.root, 'linux-arm64')
-        self.assertEqual(row['status'], 'pass', message)
+            with (self.subTest(target=target), TemporaryDirectory() as work, patch.dict('os.environ', KOVA_INTERNAL_RUNNER=runner),
+                  patch('case_program.command', command)):
+                row, _, message = written.run('kova', self.case, Path(work), self.root, target)
+                self.assertEqual(row['status'], 'pass', message)

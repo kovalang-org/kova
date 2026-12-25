@@ -12,7 +12,7 @@ sys.path.append(str(Path(__file__).resolve().parents[1]))
 from target_cases import host_target  # noqa: E402
 
 HOST = host_target()
-TARGETS = {f'{system}-{arch}' for system in ('linux', 'macos', 'windows') for arch in ('x86_64', 'arm64')}
+TARGETS = {f'{system}-{arch}' for system in ('linux', 'macos', 'windows') for arch in ('x86_64', 'arm64')} | {'browser-wasm'}
 
 
 def target(case):

@@ -1,9 +1,12 @@
 """The browser's part of runtime_conformance.py: its runtime's suites, built by Clang and `wasm-ld` and run in node and
-in headless Chrome, which `runtime_browser.mjs` drives."""
+in headless Chrome, which `runtime_browser.mjs` drives. One of them is `std_c_test.c`: it runs `std`'s C, whose results
+must be those that this machine's own build of it gives."""
 
 import base64
+import difflib
 import html
 from concurrent.futures import ThreadPoolExecutor
+from functools import partial
 import json
 import os
 from pathlib import Path
@@ -17,6 +20,8 @@ import runtime_entries
 ROOT = Path(__file__).resolve().parents[1]
 RUNTIME = Path('lib/runtime')
 DRIVER = ROOT / 'tools/runtime_browser.mjs'
+RUNNER = ROOT / 'tools/wasm_run.mjs'
+STD = Path('tools/std_c_test.c')
 CHROME = ('google-chrome', 'google-chrome-stable', 'chromium', 'chromium-browser')
 MODES = {**build_runtime.BROWSER_MODES,
          'checked': [*build_runtime.BROWSER_MODES['dev'], '-DKOVA_LINK_CHECKED_HEAP=1']}
@@ -44,10 +49,11 @@ MMAN = """#include <stdlib.h>
 
 
 def suites():
-    """What to build: (name, mode, source, whether the runtime links beside it)."""
-    yield from (('browser_test.c', mode, RUNTIME / 'os/browser_test.c', False) for mode in MODES)
-    yield 'absent_test.c', 'dev', RUNTIME / 'os/absent_test.c', False
-    yield from ((f'{name}_test.c', 'release', RUNTIME / f'core/{name}_test.c', True) for name in CORE)
+    """What to build: (name, mode, source, which object links beside it)."""
+    yield from (('browser_test.c', mode, RUNTIME / 'os/browser_test.c', None) for mode in MODES)
+    yield 'absent_test.c', 'dev', RUNTIME / 'os/absent_test.c', None
+    yield from ((f'{name}_test.c', 'release', RUNTIME / f'core/{name}_test.c', 'runtime') for name in CORE)
+    yield STD.name, 'release', STD, 'std'
 
 
 BUILDS = len(list(suites()))
@@ -80,28 +86,52 @@ def build(scratch, absent):
     """Every suite's program, in the order of `suites`: (name, mode, its file or None, what to print)."""
     resource = subprocess.check_output(['clang', '--no-default-config', '-print-resource-dir'], env=build_runtime.C_ENV,
                                        text=True).strip()
-    cc = [*build_runtime.browser_cc(Path(resource) / 'include'), *WARNINGS, runtime_entries.flag(scratch)]
-    include = headers(scratch)
-    runtime = scratch / 'browser-runtime.o'
+    plain = build_runtime.browser_cc(Path(resource) / 'include')
+    cc = [*plain, *WARNINGS, runtime_entries.flag(scratch)]
+    dirs = {None: ['-I', RUNTIME], 'runtime': ['-I', headers(scratch)], 'std': ['-I', RUNTIME, '-I', 'lib/std']}
+    beside = {'runtime': scratch / 'browser-runtime.o', 'std': scratch / 'browser-std.o'}
 
     def run(*command):
         done = subprocess.run([*map(str, command)], cwd=ROOT, env=build_runtime.C_ENV, capture_output=True, text=True)
         return done.returncode == 0, f'$ {shlex.join(done.args)}\n{done.stdout}{done.stderr}'
 
     def one(suite):
-        name, mode, source, beside = suite
+        name, mode, source, other = suite
         obj = scratch / f'browser-{name}-{mode}.o'
-        dirs = ['-I', include] if beside else ['-I', absent, '-I', RUNTIME] if name == 'absent_test.c' else ['-I', RUNTIME]
-        ok, said = run(*cc, *MODES[mode], *dirs, '-c', source, '-o', obj)
+        first = ['-I', absent] if name == 'absent_test.c' else []
+        ok, said = run(*cc, *MODES[mode], *first, *dirs[other], '-c', source, '-o', obj)
         if ok:
-            ok, more = run(*LINK, obj, *([runtime] if beside else []), '-o', obj.with_suffix('.wasm'))
+            ok, more = run(*LINK, obj, *([beside[other]] if other else []), '-o', obj.with_suffix('.wasm'))
             said += more
         return name, mode, obj.with_suffix('.wasm') if ok else None, said
 
-    ok, said = run(*cc, *MODES['release'], '-c', RUNTIME / 'object.c', '-o', runtime)
+    ok, said = run(*cc, *MODES['release'], '-c', RUNTIME / 'object.c', '-o', beside['runtime'])
     print(said, end='')
+    objects, work = build_runtime.std_objects(scratch / 'browser-std', plain)
+    build_runtime.parallel(work)
+    build_runtime.join_std(objects, beside['std'])
     with ThreadPoolExecutor(min(4, os.cpu_count() or 1)) as pool:
         return list(pool.map(one, suites()))
+
+
+def on_this_machine(scratch, how):
+    """What `STD` prints here, built by the toolchain HOW. Raises CalledProcessError with what a compiler said."""
+    scratch.mkdir()
+    std, sources, dirs = build_runtime.std_c()
+    flags = ['-std=gnu11', '-O2', '-w', '-pthread', '-ffp-contract=off', '-fno-math-errno']
+    objects = [scratch / f'{i}.o' for i in range(len(sources))]
+
+    def compile(*args):
+        how.compile(*args).check_returncode()
+
+    work = [partial(compile, *flags, *dirs, '-include', std / s.parts[0] / f'{s.parts[0]}_names.h', '-c', std / s, '-o', obj)
+            for s, obj in zip(sources, objects)]
+    if how.heap:
+        work.append(lambda: how.build_heap().check_returncode())
+    build_runtime.parallel(work)
+    program = scratch / STD.stem
+    compile(*flags, runtime_entries.flag(scratch), '-I', RUNTIME, '-I', 'lib/std', STD, *objects, *how.inputs, '-o', program)
+    return subprocess.run([program], stdin=subprocess.DEVNULL, capture_output=True, text=True, check=True).stdout
 
 
 def in_node(node, programs, timeout):
@@ -114,8 +144,12 @@ def in_node(node, programs, timeout):
 def in_chrome(chrome, programs, scratch, timeout):
     """The same in a page, which has every program in it and writes what `run` gives, as JSON, into itself."""
     page = scratch / 'browser.html'
+    # A page of a file may import no other file.
+    shared = base64.b64encode(RUNNER.read_bytes()).decode()
     data = json.dumps([[p.name, base64.b64encode(p.read_bytes()).decode()] for p in programs])
-    page.write_text(f"""<!doctype html><meta charset="utf-8"><pre id="said"></pre><script type="module">
+    page.write_text(f"""<!doctype html><meta charset="utf-8"><pre id="said"></pre>
+<script type="importmap">{{"imports": {{"./{RUNNER.name}": "data:text/javascript;base64,{shared}"}}}}</script>
+<script type="module">
 {DRIVER.read_text(encoding='utf-8')}
 document.getElementById("said").textContent = JSON.stringify({data}.map(([name, text]) =>
     run(name, Uint8Array.from(atob(text), (c) => c.charCodeAt(0)))));
@@ -130,8 +164,9 @@ document.getElementById("said").textContent = JSON.stringify({data}.map(([name, 
     return [('\n'.join(r['said']) + '\n', r['passed']) for r in results]
 
 
-def conformance(target, scratch, absent, timeout):
-    """Builds and runs all of it, prints the log, and gives how many passed, failed and weren't run."""
+def conformance(target, scratch, absent, host, timeout):
+    """Builds and runs all of it, prints the log, and gives how many passed, failed and weren't run. HOST is this
+    machine's own toolchain."""
     if why := missing():
         print(f'{target} not run ({why})')
         return 0, 0, 2 * BUILDS
@@ -144,6 +179,11 @@ def conformance(target, scratch, absent, timeout):
             failed += 2
         else:
             programs.append((name, mode, program))
+    try:
+        expected = on_this_machine(scratch / 'native', host)
+    except subprocess.CalledProcessError as error:
+        expected = None
+        print(f'{STD.name} for this machine failed: {error}\n{error.stdout}{error.stderr}')
     for engine, path in engines().items():
         if path is None:
             print(f'{target} not run in {engine} (none on the PATH)')
@@ -157,6 +197,10 @@ def conformance(target, scratch, absent, timeout):
             failed += len(programs)
             continue
         for (name, mode, _), (said, ok) in zip(programs, results):
+            if name == STD.name and said != expected:
+                print(f'{target} {mode} in {engine}: this machine gives otherwise (`-`):')
+                print('\n'.join(difflib.unified_diff((expected or '').splitlines(), said.splitlines(), n=0, lineterm='')))
+                ok = False
             for line in said.splitlines():
                 print(f'{target} {mode} in {engine}: {line}')
             if ok:
