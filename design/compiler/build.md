@@ -65,13 +65,14 @@ The cache root is `$XDG_CACHE_HOME/kova/`, or `$HOME/.cache/kova/`. The budgets 
 
 | Directory | Default | Share |
 |---|---:|---:|
-| `obj/` (foreign objects, compiled side files and runtime support) | 819 MiB | 1/5 |
-| `std-c/obj/` (individual and joined `std` C objects) | 819 MiB | 1/5 |
-| `store-v1/` (compiler artifacts and test passes, divided over 256 shards) | 819 MiB | 1/5 |
-| `deps/` ([fetched packages](../modules.md#packages)) | 819 MiB | 1/5 |
-| `programs/` ([indexes and machine code](later-checks.md) of large programs, for later checks and development builds) | 819 MiB | 1/5 |
+| `obj/` (foreign objects, compiled side files and runtime support) | 683 MiB | 1/6 |
+| `std-c/obj/` (individual and joined `std` C objects) | 683 MiB | 1/6 |
+| `std-prefix/` ([`std`'s declarations](#declarations-for-another-target) for other targets) | 683 MiB | 1/6 |
+| `store-v1/` (compiler artifacts and test passes, divided over 256 shards) | 683 MiB | 1/6 |
+| `deps/` ([fetched packages](../modules.md#packages)) | 683 MiB | 1/6 |
+| `programs/` ([indexes and machine code](later-checks.md) of large programs, for later checks and development builds) | 683 MiB | 1/6 |
 
-**A check leaves out bodies that say nothing still.** Off for now, as the first check costs too much more: it is done only where `KOVA_INTERNAL_REUSE_DIR` names a directory. The first `kova check` of a package with at least 64 KiB of source of its own writes a record (`src/reuse/` keeps the file, one per project and compiler, shared by the worktrees of a repository). It holds, for each body, instance and type that got no message, what it asked the compiler's tables and a digest of each answer, each named by package, file and declaration, never by a number of that build. A later check declares everything as ever, asks today's tables the same, and checks only the bodies whose text or an answer changed, those that need an instance or a type for which that holds, those that weren't recorded, and generic ones. What the passes over the whole package need of a body left out, which functions it calls or takes as values, is in the record too. Of each file that is formatted and parsed without a message, the record keeps by the digest of its text where the bodies are and the names in them that the scans over a package look for (`checker/file_shape.kova`): a file with the same text is read without its bodies, one of which is read when it is checked, and isn't formatted again. If the files without their bodies, the manifest's packages and the C headers are what they were (`checker/same_declarations.kova` has all that the tables are made from), so is every answer: no question is asked, and only the bodies' texts in changed files are compared. An error in a declaration has every body checked, one for instances without end repeats the check with every body, as who made a type first decides which function it names, and a check with an error writes nothing. No reuse for `--release`, `--no-cache`, `--fixes`, `--apply`, another target, or a part of a package. `check_reuse.kova`, `checker/reads.kova`.
+**A check leaves out bodies that say nothing still.** Off for now, as the first check costs too much more: it is done only where `KOVA_INTERNAL_REUSE_DIR` names a directory. The first `kova check` of a package with at least 64 KiB of source of its own writes a record (`src/reuse/` keeps the file, one per project and compiler, shared by the worktrees of a repository). It holds, for each body, instance and type that got no message, what it asked the compiler's tables and a digest of each answer, each named by package, file and declaration, never by a number of that build. A later check declares everything as ever, asks today's tables the same, and checks only the bodies whose text or an answer changed, those that need an instance or a type for which that holds, those that weren't recorded, and generic ones. What the passes over the whole package need of a body left out, which functions it calls or takes as values, is in the record too. Of each file that is formatted and parsed without a message, the record keeps by the digest of its text where the bodies are and the names in them that the scans over a package look for (`checker/file_shape.kova`): a file with the same text is read without its bodies, one of which is read when it is checked, and isn't formatted again. If the files without their bodies, the manifest's packages and the C headers are what they were (`checker/same_declarations.kova` has all that the tables are made from), so is every answer: no question is asked, and only the bodies' texts in changed files are compared. An error in a declaration has every body checked, one for instances without end repeats the check with every body, as who made a type first decides which function it names, and a check with an error writes nothing. No reuse for `--release`, `--no-cache`, `--fixes`, `--apply`, or a part of a package. Each target has a file of its own. `check_reuse.kova`, `checker/reads.kova`.
 
 **An unchanged build is not repeated.** This comes before `programs/` is looked at. An unchanged `kova build` of one program on Linux reuses the executable at its destination (`program_receipt.kova`). The receipt's key holds the arguments, the environment, the working directory, the compiler and the install. The compiler then repeats the package's file selection, validates every file the build read, names absent as well as present, and the evidence of its C objects, and checks the executable's own digest. The destination stays locked meanwhile, and the build's warnings are printed again. Any `KOVA_INTERNAL_` variable or a flag takes the ordinary build.
 
@@ -183,7 +184,34 @@ The common header (`std_assets/artifact.kova`) holds a 32-byte stamp, file size,
 
 Like a code pack, the image is a trusted install input, replaced by rename and never rewritten in place. Opening checks the header, the directory and that the sections' counts agree, not the rows. The reader binds scopes to the library's text, walks the link edges for the package and compares the resolved C declarations for selected modules. A row is decoded when it is first read, after a check that covers its kind, position and contents. A name or type lookup reads one bucket, comparing keys with the same rules the package uses. If a row is damaged, the command starts its check again once with a library produced from source (`check_with_library` in `std_units.kova`).
 
-Every check of a package takes `std` from this library; there is no other way to see it. The installed image covers the host target and the install's library without `--internals`. Another target, `--std=<dir>` and `--internals` take the same producer instead (`source_std.kova`), which prepares the library in memory for each command; so do a missing or stale image and changed C declarations in a development install. A published install is whole: a missing image or pack, or one of another generation, ends the command that needs it with an error that says to reinstall, since falling back would hide the damage and cost every command. A `--std` library whose declarations or bodies have an error has no closed form: its errors are the check's, and the package is not checked. A check of `std` itself (`kova check --std=<dir> <dir>`) and the code pack's writer read the source whole.
+Every check of a package takes `std` from this library; there is no other way to see it. The installed image covers the host target and the install's library without `--internals`. For [another target](#declarations-for-another-target) it is made on this machine. `--std=<dir>` and `--internals` take the same producer instead (`source_std.kova`), which prepares the library in memory for each command; so do a missing or stale image and changed C declarations in a development install. A published install is whole: a missing image or pack, or one of another generation, ends the command that needs it with an error that says to reinstall, since falling back would hide the damage and cost every command. A `--std` library whose declarations or bodies have an error has no closed form: its errors are the check's, and the package is not checked. A check of `std` itself (`kova check --std=<dir> <dir>`) and the code pack's writer read the source whole.
+
+### Declarations for another target
+
+Of a small build for another target, 97% went into checking `std` from source: 1.69 of `json`'s 1.76 G instructions, against 0.09 for the whole build for the machine itself. So its image is kept in the cache's `std-prefix/`, one file for each target and compiler, for Linux, macOS, Windows and the browser alike (`std_kept.kova`, over the files of [`reuse/`](../../src/reuse/)).
+
+- **What a command says and makes is the same from source and from the image.**
+- `kova check --target` alone writes and reads it too: 0.038 G for `json`, where it was 1.71.
+- **The first build for a target leaves an empty file, the second writes the image, and later ones map it.** To write it costs 28% more than one build from source. A container that builds once and is thrown away pays nothing for it, as a cache that can't be written, `--no-cache`, `KOVA_CACHE=0` or a share of the budget under 64 MiB doesn't.
+- **Builds at the same time don't wait.** One writes under another name and renames it; the others check `std` from source meanwhile.
+- **The key** has the compiler's own bytes, its runtime and installed `std`, the machine, the target and the image's stamp. It has no mode, sanitizer or heap, as the declarations are the same for all. A `std` other than the installed one, `--std`, `--internals` and an unknown `KOVA_INTERNAL_` variable neither read nor write the file.
+- **The image's checksum is checked whole each time**, which an installed image's isn't: 14 M instructions, as a cache may be damaged where an install is trusted. A file that is damaged or isn't what it should be is as none, and is written again.
+- The index of names for messages is the same for each target, and is copied from the installed image, which halves the cost of writing.
+
+| `json`, G instructions | This machine | `browser-wasm` | `linux-arm64` |
+|---|---:|---:|---:|
+| First build | 0.093 | 1.76 | 1.79 |
+| Second | 0.093 | 2.23 | 2.26 |
+| Later ones, edited or not | 0.093 | 0.087 | 0.115 |
+
+What a project keeps of [its own code](later-checks.md#builds) works for every target too, with the image or without it.
+
+| Alternative | Why not |
+|---|---|
+| An image for each target in the install | 5 MB more to download for each, on 38 MB, and 18 MB on the disk, for targets most users never build for |
+| Code packs for other targets as well | 5 to 20 M instructions saved in a build, for 6 to 7.5 G to make one, or 1.2 MB of download for each target |
+| Checking less of `std` | The check would have to follow what a program uses before it is checked; the image already reads only that |
+| The image on the first build | Every container that builds once would pay the 28% |
 
 ### Shipped C support
 

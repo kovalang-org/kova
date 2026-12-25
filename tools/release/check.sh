@@ -74,7 +74,7 @@ packed() {
 # std's declarations come from the archive's image: a build that had to produce them writes them
 # into the machine cache, a cost every program's first build would pay.
 installed_std() {
-    if ls "$XDG_CACHE_HOME/kova/std-prefix" 2>/dev/null | grep -q '\.image$'; then
+    if [ -n "$(ls "$XDG_CACHE_HOME/kova/std-prefix" 2>/dev/null)" ]; then
         echo "check: a build produced std's declarations instead of mapping $runtime/std-prefix.image" >&2
         exit 1
     fi

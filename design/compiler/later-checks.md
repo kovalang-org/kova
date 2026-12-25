@@ -53,7 +53,7 @@ A program's code is as large as its image, so worktrees share it. The first buil
 
 A build of these keeps nothing, and is a clean one each time:
 
-- one with `--release`, a sanitizer, another target than this machine's, or less than 64 KiB of source;
+- one with `--release`, a sanitizer, or less than 64 KiB of source;
 - a package without a `main`, as nothing of it is linked;
 - a program that exports functions to C: what C calls needs more of the image than its code.
 - a program in which a `c.h` defines something with a symbol, or has a name that begins with `kova_`: that counts for the whole link, whoever uses the header (`Sides.whole`). Both are rare, as headers declare.

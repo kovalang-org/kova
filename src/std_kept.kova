@@ -1,0 +1,132 @@
+//! `std`'s declarations for a target other than this machine's. An install has them for its own machine
+//! alone, as an image takes 18 MB and there are many targets. So the image for another is made here and
+//! kept in the machine's cache, one file of `reuse` for each target and compiler, in which every item has
+//! a checksum.
+//!
+//! To write one costs a quarter more than to check `std` for one build. So the first build for a target
+//! leaves only an empty file, and the next one, which finds that, writes the image: where a cache is
+//! thrown away after each build, none pays for what no other reads.
+
+import std
+import std::env
+import std::hex
+import kova_compiler::diag
+import kova_compiler::host
+import kova_compiler::image
+import kova_compiler::reuse
+import kova_compiler::std_assets
+import kova_compiler::store
+import kova_compiler::target
+import kova_compiler::tables
+
+// The least budget for these files. In a smaller one an image may not stay until it is read, and each
+// build would write it again.
+const ROOM: u64 = 64 << 20
+
+// Its only part has the image, or nothing yet.
+const IMAGE: usize = 0
+
+// The kept library for `t`, or null if this build has to check `std` from source.
+fn (inputs: StdInputs).kept_prefix(t: target::Target, fresh: bool, io: std::Io) ?tables::Prefix {
+    let place: ?reuse::Place = inputs.prefix_place(t, fresh, io)
+    if place == null {
+        return null
+    }
+    let found: reuse::Found = place.open(0, io)
+    match found {
+        reuse::Found.Alone => return null
+        reuse::Found.Fill => {
+            // Without the file the next build is a first one too.
+            if (own found.filler).publish(io) {}
+            return null
+        }
+        reuse::Found.Use => {
+            // Null for an empty file, and for one that is damaged, which gets another in its place.
+            let bytes: ?image::Backing = (own found.file).take(IMAGE, 0)
+            if bytes != null {
+                let library: ?tables::Prefix = inputs.opened(own bytes, t)
+                if library != null {
+                    return library
+                }
+            }
+        }
+    }
+    // Null while another build writes it.
+    var filler: ?reuse::Filler = place.fill(io)
+    if filler == null {
+        return null
+    }
+    let bytes: ?List<u8> = inputs.make_image(t, io)
+    if bytes == null {
+        return null
+    }
+    filler->add(IMAGE, bytes, io)
+    if (own filler).publish(io) {}
+    return inputs.opened(image::Backing.of(String.from(own bytes)), t)
+}
+
+// Where the file for `t` lies. Null where nothing is to be kept.
+fn (inputs: StdInputs).prefix_place(t: target::Target, fresh: bool, io: std::Io) ?reuse::Place {
+    let budget: u64 = store::cache_share(env::get("KOVA_CACHE_MIB", io) ?? "")
+    if fresh || store::is_off(io) || budget < ROOM || is_switched(host::environment()) {
+        return null
+    }
+    let dir: ?String = store::cache_path("std-prefix", io)
+    let producer: ?CacheProducer = cache_producer(inputs.build, inputs.digest, io)
+    if dir == null || producer == null {
+        return null
+    }
+    return reuse::Place{
+        dir: own dir,
+        compiler: producer.key(host::running_target(), "std declarations"),
+        project: "std",
+        command: "declarations",
+        target: t.name().clone(),
+        settings: hex::encode(inputs.stamp_for(t)),
+        least: 0,
+        // While another build writes, this one does without.
+        wait: 0s,
+        ..
+    }
+}
+
+fn (inputs: StdInputs).stamp_for(t: target::Target) store::Key {
+    return std_assets::prefix_stamp(inputs.build, host::running_target(), t, null, [])
+}
+
+fn (inputs: StdInputs).opened(bytes: own image::Backing, t: target::Target) ?tables::Prefix {
+    let opened: tables::Prefix!tables::RowError = tables::Prefix.decode(
+        own bytes,
+        inputs.stamp_for(t),
+        inputs.paths,
+    )
+    if opened.error != null {
+        return null
+    }
+    var library: tables::Prefix = own opened
+    library.pack_stamps = std_assets::PackStamps{ build: inputs.build, host: t }
+    return library
+}
+
+// Checks `std` for `t`, as a build without the image does, and writes down what that found.
+fn (inputs: StdInputs).make_image(t: target::Target, io: std::Io) ?List<u8> {
+    // What messages about an unknown name are looked up in is the same for every target.
+    let here: ?tables::Prefix = inputs.installed_prefix(io)
+    if here == null {
+        return null
+    }
+    let search: []u8 = here.section(std_assets::PrefixSection.Search)
+    var reports = diag::DiagnosticList{ .. }
+    let made: StdProduction!std::IoError = StdProduction.prepare_library(
+        StdProduct.Prefix,
+        null,
+        t,
+        [],
+        mut reports,
+        io,
+    )
+    if made.error != null || made.gap != null {
+        return null
+    }
+    return (own made).encode(inputs.stamp_for(t), String.from(List<u8>.from(search)))
+}

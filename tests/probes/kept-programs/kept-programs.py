@@ -2,6 +2,7 @@
 nothing else has that and kept code side by side."""
 from concurrent.futures import ThreadPoolExecutor
 import os
+import platform
 from pathlib import Path
 import re
 import shutil
@@ -16,6 +17,7 @@ base |= {'PATH': '/usr/bin:/bin', 'LANG': 'C'}
 CACHE = work / 'cache'
 ON = {'XDG_CACHE_HOME': str(CACHE)}
 FILES = 40
+FOREIGN = 'linux-x86_64' if platform.machine() in ('aarch64', 'arm64') else 'linux-arm64'
 
 
 def module(i, start=0):
@@ -65,9 +67,9 @@ def fresh():
     shutil.rmtree(CACHE, ignore_errors=True)
 
 
-def linked(at, env=ON):
+def linked(at, env=ON, flags=()):
     """How many definitions a build takes from what is kept."""
-    err = run(at, 'build', '--out-dir=other', env=env | {'KOVA_INTERNAL_REUSE_REPORT': '1'})[1]
+    err = run(at, 'build', *flags, '--out-dir=other', env=env | {'KOVA_INTERNAL_REUSE_REPORT': '1'})[1]
     said = [int(line.split()[2]) for line in err.splitlines() if line.startswith('reuse: linked ')]
     return said[-1]  # the clean build's, if one has to follow
 
@@ -141,30 +143,33 @@ def budget():
     run(first, 'build')
     name, = kept()
     size = (CACHE / 'kova/programs' / name).stat().st_size
-    # Five caches share it. The fewest MiB with room for one such program have none for two.
-    env = ON | {'KOVA_CACHE_MIB': str(5 * size // (1 << 20) + 1)}
-    assert size < int(env['KOVA_CACHE_MIB']) * (1 << 20) // 5 < 2 * size, size
+    # Six caches share it. The fewest MiB with room for one such program have none for two.
+    env = ON | {'KOVA_CACHE_MIB': str(6 * size // (1 << 20) + 1)}
+    assert size < int(env['KOVA_CACHE_MIB']) * (1 << 20) // 6 < 2 * size, size
     run(package(work / 'two'), 'build', env=env)
     assert len(kept()) == 1 and kept() != [name], 'the one used last stays'
     fresh()
 
 
-def side_by_side(c):
+def side_by_side(c, target=''):
     """Each state is built as a user would, and again, and clean. The first two must be the third, whatever was built before."""
-    at = package(work / f'edits-{c}', c=c)
+    at = package(work / f'edits-{c}{target}', c=c)
+    to = [f'--target={target}'] if target else []
+    # `kova` admits the browser to nobody else yet.
+    env = ON | ({'KOVA_INTERNAL_WASM': '1'} if target else {})
     part, other, big = (at / f'src/{name}.kova' for name in ('part3/part3', 'part5/part5', 'big'))
     texts = {path: path.read_text() for path in (part, other, big)}
-    product = at / 'kova-out/dev/big'
+    product = at / 'kova-out' / target / 'dev/big'
     reused = 0
 
     def state(what):
         nonlocal reused
-        clean = run(at, 'build', '--no-cache', '--out-dir=clean')
+        clean = run(at, 'build', *to, '--no-cache', '--out-dir=clean', env=env)
         want = (at / 'clean/big').read_bytes()
         for again in (False, True):
             time.sleep(.15)  # a file as young as that isn't trusted to be unchanged
             before = product.stat().st_mtime_ns if product.exists() else None
-            said = run(at, 'build')
+            said = run(at, 'build', *to, env=env)
             assert said[1] == clean[1], (what, said, clean)
             assert product.read_bytes() == want, (what, again, 'other bytes than a clean build')
             reused += again and before == product.stat().st_mtime_ns
@@ -193,10 +198,24 @@ def side_by_side(c):
     other.write_text(module(5, 6))
     state('a body beside the warning')
     # The build after a header changed is a clean one, but the one after that has what it keeps.
-    if sys.platform == 'linux':
+    if sys.platform == 'linux' and not target:
         assert reused, 'no unchanged build was reused'
-    assert linked(at) > 0
+    assert linked(at, env, to) > 0
+    if target:
+        part.write_text(module(3, 5))
+        # Neither machine's code is ever the other's, nor is a release's or a checked heap's.
+        for flags in ([], ['--release'], ['--internal-checked-heap'], to, [*to, '--release'], [*to, '--internal-checked-heap'], []):
+            run(at, 'build', *flags, '--no-cache', '--out-dir=clean', env=env)
+            run(at, 'build', *flags, '--out-dir=kept', env=env)
+            assert sorted(path.read_bytes() for path in (at / 'kept').iterdir()) == sorted(path.read_bytes() for path in (at / 'clean').iterdir()), flags
+            for out in 'kept', 'clean':
+                shutil.rmtree(at / out)
     fresh()
+
+
+def cross_c():
+    """Whether this machine has what compiles and links C for another Linux."""
+    return all(shutil.which(tool, path=base['PATH']) for tool in ('clang', 'ld.lld'))
 
 
 def rests_on(at):
@@ -465,6 +484,7 @@ def c_side():
 
 
 parts = {'places': (places, projects, budget), 'edits': (lambda: side_by_side(False), lambda: side_by_side(True)), 'files': (changed_files,), 'program': (changed_program,),
-         'c-side': (c_side,)}
+         'c-side': (c_side,),
+         'targets': (lambda: side_by_side(False, 'browser-wasm'), lambda: side_by_side(cross_c(), FOREIGN))}
 for part in parts[sys.argv[3]]:
     part()

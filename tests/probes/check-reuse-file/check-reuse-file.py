@@ -221,22 +221,22 @@ def main(kova, top):
     assert len({data[40:-12] for data in files().values()}) == 1, 'two directories, two records'
 
     # A size has 64 bits on this machine and 32 in a browser. What a check for one says is never told for the other,
-    # whichever is first: a check for another target than this machine's keeps nothing and uses nothing.
+    # whichever is first: each target has a file of its own.
     browser = '--target=browser-wasm'
     far = MAIN + '\nfn far() usize {\n    return 5_000_000_000\n}\n\ntest "far" {\n    testing::expect(far() != 0)\n}\n'
     for order in ((), (browser,)), ((browser,), ()):
         shutil.rmtree(store, ignore_errors=True)
         package(one)
-        here = 0
+        kept = set()
         for args in order + order:
             result, stale = check(one, *args)
-            assert result == clean and len(stale) == (not args and here), (order, args, result, stale)
-            here |= not args
-            assert len(files()) == here, (order, args)
+            assert result == clean and len(stale) == (args in kept), (order, args, result, stale)
+            kept.add(args)
+            assert len(files()) == len(kept), (order, args)
         package(one, far)
         for args in order + order:
             result, stale = check(one, *args)
-            assert result[0] == len(args) and len(stale) == (not args), (order, args, result, stale)
+            assert result[0] == len(args) and len(stale) == 1, (order, args, result, stale)
             assert ("`5_000_000_000` doesn't fit in `usize`" in result[1]) == bool(args), (order, args, result)
     # So with what is kept of a `c.h`, whose types differ: a `long` is an `i64` here and an `i32` there.
     sized = package(top / 'sized', 'import c\nimport std::testing\n\n#c(never_blocks)\nfn wide() i64 {\n'
