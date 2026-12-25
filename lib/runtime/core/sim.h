@@ -1426,13 +1426,13 @@ KOVA_RT uint8_t kova_os_sim_read_all(void *world, void *stop, int32_t fd, size_t
 }
 
 // The bytes written to file `o` at its position, or at its end when it was opened to append,
-// and the position moved past them; `EFBIG`, nothing written, past the largest size a file
+// and the position moved past them; `KOVA_NO_SPACE`, nothing written, past the largest size a file
 // can have, `i64.MAX`, as `write_at` gives.
-KOVA_FN int kova_sim_file_write(struct kova_world *w, struct kova_sim_open *o, const uint8_t *items, size_t count) {
+KOVA_FN uint8_t kova_sim_file_write(struct kova_world *w, struct kova_sim_open *o, const uint8_t *items, size_t count) {
     if (count == 0) return 0;
     // A resize through another description doesn't move this one's position.
     if (o->append) o->pos = w->nodes[o->node].file.size;
-    if ((uint64_t)o->pos > INT64_MAX || count > INT64_MAX - o->pos) return EFBIG;
+    if ((uint64_t)o->pos > INT64_MAX || count > INT64_MAX - o->pos) return KOVA_NO_SPACE;
     kova_sim_write_file(w, o->node, o->pos, items, count);
     o->pos += count;
     return 0;

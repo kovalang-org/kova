@@ -1,6 +1,4 @@
-// `std::tty` operations: the bodies of `std::os`'s
-// `tty_*`. The controlling terminal, `/dev/tty`, on the real OS; a simulated world's, under
-// `testing::set_terminal`, is `sim_process.h`'s, with no modes but a count of `tty::Raw`. A
+// The controlling terminal of the real OS, `/dev/tty` (`core/terminal.h`). A
 // mode is changed only as long as a call or `tty::Raw` needs it. Independently opened
 // descriptors still address the same controlling terminal. The newest live request sets
 // its mode; ending an older request splices it out without undoing the newer one.
@@ -87,9 +85,8 @@ static void kova_tty_open_owned(void *data) {
     *(int *)data = kova_fd_above_stdio(fd);
 }
 
-// `os::tty_open(world, mut fd)`.
-KOVA_RT uint8_t kova_os_tty_open(void *world, int32_t *out, const char *at) {
-    if (world != NULL) return kova_sim_tty_open(kova_sim_here(world, at), out, at);
+KOVA_SYS uint8_t kova_real_tty_open(int32_t *out, const char *at) {
+    (void)at;
     int fd;
 #ifdef KOVA_INTERNAL_IO_EPOLL
     if (kova_io_native_active()) kova_io_borrow_call(kova_tty_open_owned, &fd, at);
@@ -102,15 +99,7 @@ KOVA_RT uint8_t kova_os_tty_open(void *world, int32_t *out, const char *at) {
     return 0;
 }
 
-// `os::tty_size(world, fd, mut columns, mut rows)`.
-KOVA_RT uint8_t kova_os_tty_size(void *world, int32_t fd, uint16_t *columns, uint16_t *rows, const char *at) {
-    if (world != NULL) {
-        struct kova_world *sw = kova_sim_here(world, at);
-        if (!kova_sim_is_terminal(sw, kova_sim_desc(kova_sim_proc_now(sw), fd))) return 4;
-        *columns = sw->columns;
-        *rows = sw->rows;
-        return 0;
-    }
+KOVA_SYS uint8_t kova_real_tty_size(int32_t fd, uint16_t *columns, uint16_t *rows) {
     struct winsize w;
     if (kova_control_ioctl(fd, TIOCGWINSZ, &w) != 0) return kova_os_failure(errno);
     *columns = w.ws_col;
@@ -204,11 +193,7 @@ static void kova_tty_end(struct kova_tty_change *change) {
     kova_tty_transition_end();
 }
 
-// `os::tty_read_line(world, stop, fd, secret, longest, mut line)`: 200 at the end, 201 for a
-// line too long.
-KOVA_RT uint8_t kova_os_tty_read_line(void *world, void *stop, int32_t *file, bool secret, size_t longest, kova_string *line, const char *at) {
-    if (world != NULL) return kova_sim_tty_line(kova_sim_here(world, at), stop, secret, longest, line, at);
-    const int fd = *file;
+KOVA_SYS uint8_t kova_real_tty_read_line(const struct kova_stop *stop, int32_t fd, bool secret, size_t longest, kova_string *line, const char *at) {
     enum kova_stream_wait mode;
     const uint8_t stopped = kova_stream_mode(fd, false, false, stop, &mode, at);
     if (stopped != 0) return stopped;
@@ -278,20 +263,7 @@ KOVA_RT uint8_t kova_os_tty_read_line(void *world, void *stop, int32_t *file, bo
     }
 }
 
-// `os::tty_raw(world, fd, mut copy, mut mode)`: raw as `cfmakeraw` makes it, every key read
-// as it is pressed, none echoed or sent as a signal, and the output's `\n` left as it is.
-KOVA_RT uint8_t kova_os_tty_raw(void *world, int32_t *file, int32_t *copy, void **mode, const char *at) {
-    if (world != NULL) {
-        // Raw until the copy is closed: what is typed is read as it is, not echoed.
-        struct kova_world *sw = kova_sim_here(world, at);
-        const int32_t d = kova_sim_desc(kova_sim_proc_now(sw), *file);
-        if (!kova_sim_is_terminal(sw, d)) return 4;
-        sw->raw++;
-        *copy = (int32_t)(3 + kova_sim_open_new(sw, KOVA_SIM_TERMINAL, 0, false, kova_clone_string(KOVA_STRING("/dev/tty", 8), at), at));
-        *mode = NULL;
-        return 0;
-    }
-    const int fd = *file;
+KOVA_SYS uint8_t kova_real_tty_raw(int32_t fd, int32_t *copy, void **mode, const char *at) {
     const int d = fcntl(fd, F_DUPFD_CLOEXEC, 3);
     if (d < 0) return kova_os_failure(errno);
     struct kova_tty_change *change = kova_alloc(sizeof *change, at);
@@ -306,22 +278,13 @@ KOVA_RT uint8_t kova_os_tty_raw(void *world, int32_t *file, int32_t *copy, void 
     return 0;
 }
 
-// `os::tty_put_back(world, fd, mode)`.
-KOVA_RT void kova_os_tty_put_back(void *world, int32_t fd, void *mode, const char *at) {
-    if (world != NULL) {
-        struct kova_world *sw = kova_sim_here(world, at);
-        sw->raw--;
-        kova_os_close(world, fd, at);
-        return;
-    }
-    (void)at;
+KOVA_SYS void kova_real_tty_put_back(int32_t fd, void *mode) {
     kova_tty_end(mode);
     free(mode);
     kova_control_close(fd);
 }
 
 // Keep terminal descriptors out of filesystem admission, even above fd 2.
-KOVA_RT void kova_os_tty_close(void *world, int32_t fd, const char *at) {
-    if (world != NULL) kova_os_close(world, fd, at);
-    else if (fd >= 3) kova_control_close(fd);
+KOVA_SYS void kova_real_tty_close(int32_t fd) {
+    kova_control_close(fd);
 }

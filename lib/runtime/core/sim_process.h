@@ -3,6 +3,15 @@
 // The runner calls the registered function with the child's streams, environment, working
 // directory and `io`. That `io` belongs to the same world but uses the child's own stop.
 
+// The signals the world itself ends a child by, numbered as every system numbers them
+// (`os::signal_number`).
+#define KOVA_SIM_KILL 9
+#define KOVA_SIM_BROKEN_PIPE 13
+
+// A write to a pipe that nobody can read any more (`kova_sim_desc_put`): `std::IoError.Other`,
+// apart from the others only until `kova_os_sim_write` has looked whose it was.
+#define KOVA_SIM_UNREAD 255
+
 // Takes `t` into the list `*list` of `*count` tasks that wait.
 static void kova_sim_keep(struct kova_turn ***list, size_t *count, struct kova_turn *t, const char *at) {
     *list = kova_resize(*list, *count + 1, sizeof **list, at);
@@ -68,9 +77,9 @@ static bool kova_sim_is_terminal(const struct kova_world *w, int32_t d) {
 
 // Writes the bytes to description `d`. The world's standard output and error are kept for
 // `testing::stdout` and `testing::stderr`; at the terminal, what any of its streams writes is
-// shown, `testing::stdout`. A pipe keeps them for its reader, or gives `EPIPE` once the
-// last reference to the read end has gone. Writing never waits.
-static int kova_sim_desc_put(struct kova_world *w, int32_t d, const uint8_t *items, size_t count) {
+// shown, `testing::stdout`. A pipe keeps them for its reader, or gives `KOVA_SIM_UNREAD` once the
+// last reference to the read end has gone; a file's failure is `std::IoError`'s. Writing never waits.
+static uint8_t kova_sim_desc_put(struct kova_world *w, int32_t d, const uint8_t *items, size_t count) {
     if (count == 0 || d == KOVA_SIM_NULL) return 0;
     if (kova_sim_is_terminal(w, d)) {
         kova_put(&w->out, items, count);
@@ -84,7 +93,7 @@ static int kova_sim_desc_put(struct kova_world *w, int32_t d, const uint8_t *ite
     if (o->kind == KOVA_SIM_PIPE_READ) return 0;
     if (o->kind == KOVA_SIM_PIPE_WRITE) {
         struct kova_sim_pipe *pp = &w->pipes[o->pipe];
-        if (w->opens[pp->reader].refs == 0) return EPIPE;
+        if (w->opens[pp->reader].refs == 0) return KOVA_SIM_UNREAD;
         kova_put(&pp->data, items, count);
         kova_sim_wake_all(pp->waiting, &pp->waiting_count);
         return 0;
@@ -257,10 +266,10 @@ KOVA_RT uint8_t kova_os_sim_write(void *world, int32_t fd, const uint8_t *items,
     struct kova_world *w = kova_sim_change(world, at);
     if (w == NULL) return KOVA_CANCELLED;
     struct kova_sim_proc *p = kova_sim_proc_now(w);
-    const int e = kova_sim_desc_put(w, kova_sim_desc(p, fd), items, count);
-    if (e == 0) return 0;
-    if (e == EPIPE && fd == 1 && p->child != NULL) kova_sim_child_ends(p->child, 0, SIGPIPE);
-    return kova_os_failure(e);
+    const uint8_t failure = kova_sim_desc_put(w, kova_sim_desc(p, fd), items, count);
+    if (failure != KOVA_SIM_UNREAD) return failure;
+    if (fd == 1 && p->child != NULL) kova_sim_child_ends(p->child, 0, KOVA_SIM_BROKEN_PIPE);
+    return 4;
 }
 
 // Frees child `c`, whose task has ended and which nothing holds, and takes it out of its
@@ -372,7 +381,7 @@ static uint8_t kova_sim_program_find(struct kova_world *w, kova_string name, con
 }
 
 // The variables of `from`, the changes applied in order, as `kova_env_of` applies them to
-// this program's (`process.h`), into `to`: `+` puts a variable last, `-` removes it, `*`
+// this program's (`os/posix/process.h`), into `to`: `+` puts a variable last, `-` removes it, `*`
 // clears every one.
 static void kova_sim_env_of(const struct kova_sim_proc *from, struct kova_sim_proc *to, const kova_string *steps, const kova_string *values, size_t step_count, const char *at) {
     for (size_t i = 0; i < from->var_count; i++) kova_sim_set_var(to, from->vars[i].name, from->vars[i].value, at);
@@ -528,7 +537,7 @@ static uint8_t kova_sim_child_signal(struct kova_sim_child *c, uint8_t number, c
 // `SIGKILL`; its record is freed once its task has ended too.
 static void kova_sim_child_drop(struct kova_sim_child *c, const char *at) {
     struct kova_world *w = kova_sim_here(c->proc.world, at);
-    if (!c->proc.ended && !c->detached) kova_sim_child_ends(c, 0, SIGKILL);
+    if (!c->proc.ended && !c->detached) kova_sim_child_ends(c, 0, KOVA_SIM_KILL);
     for (int k = 0; k < 2; k++) {
         kova_sim_desc_drop(w, c->kept[k]);
         c->kept[k] = -1;
@@ -548,7 +557,7 @@ static void kova_sim_children_end(struct kova_world *w, const char *at) {
     for (size_t i = 0; i < w->child_count; i++) {
         struct kova_sim_child *c = w->children[i];
         c->held = true;
-        if (!c->proc.ended) kova_sim_child_ends(c, 0, SIGKILL);
+        if (!c->proc.ended) kova_sim_child_ends(c, 0, KOVA_SIM_KILL);
     }
     for (size_t i = 0; i < w->child_count; i++) {
         struct kova_sim_child *c = w->children[i];

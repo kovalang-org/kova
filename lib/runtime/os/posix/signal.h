@@ -1,23 +1,12 @@
-// Signal subscriptions: the stops `std::Stop.on` made that haven't
-// happened, and what they hold. A signal one lists, bit `n - 1` for the one numbered `n`, is
-// held while a stop of the real OS lists it: its handler only writes the signal's number to
-// `pipe`, and a thread of its own, `kova_signal_main`,
-// reads it and requests every stop that lists it, so no request runs in a handler, which a
+// The signals of the real OS that a stop lists (`core/signals.h`). One is held while a stop of the real
+// OS lists it: its handler only writes the signal's number to `pipe`, and a thread of its own,
+// `kova_signal_main`, reads it and requests every stop that lists it, so no request runs in a handler, which a
 // thread whose cancel it interrupted halfway would wait on for ever (`kova_stop_cancelled`).
 // That thread blocks every signal from its start, so the handler never runs on the thread that
 // waits for what it writes: ThreadSanitizer before LLVM 19 runs a handler that interrupts a
 // `read` only once the `read` returns, which would then be never.
-// Those stops let go of every signal they list, and a signal no stop holds any more gets
-// back what it did before the first `on` held it, so a second ends the process. A stop of a
-// simulated world, `made` its `id`, holds nothing of the OS: `testing::signal` requests it
-// (`kova_os_sim_signal`).
-struct kova_held {
-    struct kova_stop *stop;
-    struct kova_held *next;
-};
-
-// How many signals a stop may list: bit `n - 1` of its `held` for the one numbered `n`.
-#define KOVA_SIGNALS 64
+// A signal no stop holds any more gets back what it did before the first `on` held it, so a second
+// ends the process.
 
 // The OS's number of each variant of `std::Signal` but `Other`, in the order of its
 // declaration: `std` names a signal, and its number is the OS's, read here.
@@ -26,8 +15,14 @@ static const uint8_t kova_signal_numbers[] = {
     SIGSTOP, SIGTSTP, SIGCONT, SIGWINCH, SIGSEGV, SIGBUS, SIGFPE, SIGILL,
 };
 
-// The signals the OS ignores by default (`KOVA_SYS_SIGNALS_IGNORED`).
-static const uint8_t kova_signals_ignored[] = {KOVA_SYS_SIGNALS_IGNORED};
+// A simulated world ends a child by these two under any system's numbers.
+_Static_assert(SIGKILL == KOVA_SIM_KILL && SIGPIPE == KOVA_SIM_BROKEN_PIPE, "the numbers a simulated child is ended by");
+// The table of what a simulated process ignores (`kova_signals_ignored`) has this system's numbers.
+#ifdef KOVA_SYS_BSD_SIGNALS
+_Static_assert(SIGCHLD == 20 && SIGCONT == 19 && SIGURG == 16 && SIGWINCH == 28 && SIGIO == 23 && SIGINFO == 29, "BSD's numbers");
+#else
+_Static_assert(SIGCHLD == 17 && SIGCONT == 18 && SIGURG == 23 && SIGWINCH == 28, "Linux's numbers");
+#endif
 
 // `os::signal_number(variant)`: the OS's number of the variant of `std::Signal` at `variant`
 // in its declaration, `Other` excluded.
@@ -42,9 +37,8 @@ KOVA_RT uint8_t kova_os_signal_last(const char *at) {
     return NSIG - 1 < KOVA_SIGNALS ? NSIG - 1 : KOVA_SIGNALS;
 }
 
+// Under `kova_signals.lock`.
 KOVA_STATE struct {
-    struct kova_word_lock lock;
-    struct kova_held *first;
     // How many stops of the real OS hold each signal, by number less 1, and what it did
     // before the first (excluding the terminal fallback).
     int count[KOVA_SIGNALS];
@@ -53,7 +47,7 @@ KOVA_STATE struct {
     // first stop of the real OS.
     int pipe[2];
     bool started;
-} kova_signals = {.lock = KOVA_WORD_LOCK_INIT, .pipe = {-1, -1}};
+} kova_signal_holds = {.pipe = {-1, -1}};
 
 #ifndef KOVA_LIBRARY
 // Stop.on and tty changes serialize under kova_signals.lock. An unheld signal
@@ -142,14 +136,14 @@ static void kova_signal_unheld_action(int sig, const struct sigaction *before, b
 static void kova_tty_signal_update(bool active) {
     for (size_t i = 0; i < sizeof kova_tty_fatal_signals / sizeof *kova_tty_fatal_signals; i++) {
         const int sig = kova_tty_fatal_signals[i];
-        if (kova_signals.count[sig - 1] != 0) continue;
+        if (kova_signal_holds.count[sig - 1] != 0) continue;
         struct sigaction current;
         if (sigaction(sig, NULL, &current) != 0) continue;
         if (active && current.sa_handler == SIG_DFL) {
-            kova_signals.before[sig - 1] = current;
+            kova_signal_holds.before[sig - 1] = current;
             kova_signal_unheld_action(sig, &current, true);
         } else if (!active && current.sa_handler == kova_tty_signal.handler) {
-            kova_signal_unheld_action(sig, &kova_signals.before[sig - 1], false);
+            kova_signal_unheld_action(sig, &kova_signal_holds.before[sig - 1], false);
         }
     }
 }
@@ -169,7 +163,7 @@ static int kova_signal_hold(int sig, const struct sigaction *caught) {
 #else
     if (result == 0)
 #endif
-        kova_signals.before[sig - 1] = old;
+        kova_signal_holds.before[sig - 1] = old;
 #ifndef KOVA_LIBRARY
     if (watched) kova_tty_signal_leave();
 #endif
@@ -177,7 +171,7 @@ static int kova_signal_hold(int sig, const struct sigaction *caught) {
 }
 
 static void kova_signal_unhold(int sig) {
-    const struct sigaction *before = &kova_signals.before[sig - 1];
+    const struct sigaction *before = &kova_signal_holds.before[sig - 1];
 #ifndef KOVA_LIBRARY
     if (kova_tty_signal_watches(sig)) {
         kova_tty_signal_enter();
@@ -194,43 +188,9 @@ static void kova_signal_unhold(int sig) {
 static void kova_signal_caught(int sig) {
     const int saved = errno;
     const uint8_t number = (uint8_t)sig;
-    if (write(kova_signals.pipe[1], &number, 1) < 0) {
+    if (write(kova_signal_holds.pipe[1], &number, 1) < 0) {
     }
     errno = saved;
-}
-
-// Takes `h`, an entry of a stop of the real OS, out of the list: each signal it lists that
-// no stop holds any more gets back what it did. Under `kova_signals.lock`.
-static void kova_signals_unhold(struct kova_held **at) {
-    struct kova_held *h = *at;
-    *at = h->next;
-    if (h->stop->made == 0) {
-        for (int b = 0; b < KOVA_SIGNALS; b++) {
-            if ((h->stop->held >> b & 1) == 0) continue;
-            if (--kova_signals.count[b] == 0) kova_signal_unhold(b + 1);
-        }
-    }
-    free(h);
-}
-
-// Signal `b + 1` came, on the real OS or a simulated world, the one numbered `world` (0 for
-// the real OS's), to its process `proc` (NULL for the world's own): every stop of it that
-// lists the signal lets go of what it holds and is requested, on `w`'s clock. Gives how
-// many. Under `kova_signals.lock`, which keeps a stop from being dropped meanwhile.
-static int kova_signals_request(int b, uint64_t world, const void *proc, struct kova_world *w) {
-    int requested = 0;
-    struct kova_held **at = &kova_signals.first;
-    while (*at != NULL) {
-        struct kova_stop *s = (*at)->stop;
-        if (s->made != world || s->proc != proc || (s->held >> b & 1) == 0) {
-            at = &(*at)->next;
-            continue;
-        }
-        kova_signals_unhold(at);
-        kova_stop_cancel(s, KOVA_CANCELLED, w);
-        requested++;
-    }
-    return requested;
 }
 
 // The thread that requests the stops a signal of the real OS requests. One that no stop
@@ -240,34 +200,22 @@ static void *kova_signal_main(void *unused) {
     kova_sys_thread_name("kova-signals");
     for (;;) {
         uint8_t number;
-        const ssize_t n = read(kova_signals.pipe[0], &number, 1);
+        const ssize_t n = read(kova_signal_holds.pipe[0], &number, 1);
         if (n < 0 && errno == EINTR) continue;
         if (n != 1 || number == 0 || number > KOVA_SIGNALS) return NULL;
         kova_word_lock_take(&kova_signals.lock);
-        const bool held = kova_signals.count[number - 1] > 0;
+        const bool held = kova_signal_holds.count[number - 1] > 0;
         if (held) kova_signals_request(number - 1, 0, NULL, NULL);
         kova_word_lock_drop(&kova_signals.lock);
         if (!held) kill(getpid(), number);
     }
 }
 
-// `os::stop_on(world, held)`: a `std::Stop` that the signals `held` lists, bit `n - 1` for
-// the one numbered `n`, request: the real OS's for a world that is nowhere, held from now on,
-// else those `testing::signal` sends the simulated world, or, made by a child's task, those
-// `child.signal` sends the child. One the OS won't let a handler catch, as one the C library
-// keeps for itself, panics (`std::Signal`'s `refusal` has refused those no process can hold).
-KOVA_RT void *kova_os_stop_on(void *world, uint64_t held, const char *at) {
-    struct kova_world *w = world == NULL ? NULL : kova_sim_mine(world, at);
-    const struct kova_sim_proc *p = w == NULL ? NULL : kova_sim_proc_now(w);
-    struct kova_stop *s = kova_alloc(sizeof *s, at);
-    *s = (struct kova_stop){.until = UINT64_MAX, .due = KOVA_CANCELLED, .refs = 1, .made = w == NULL ? 0 : w->id, .held = held, .proc = p == NULL || p == &w->root ? NULL : p};
-    if (held == 0) return s;
-    struct kova_held *h = kova_alloc(sizeof *h, at);
-    kova_word_lock_take(&kova_signals.lock);
-    if (w == NULL && !kova_signals.started) {
-        if (pipe(kova_signals.pipe) != 0) kova_panic("the system can't make the pipe signals arrive through", at);
-        for (int k = 0; k < 2; k++) fcntl(kova_signals.pipe[k], F_SETFD, FD_CLOEXEC);
-        fcntl(kova_signals.pipe[1], F_SETFL, O_NONBLOCK);
+KOVA_SYS int kova_real_signals_hold(uint64_t held, const char *at) {
+    if (!kova_signal_holds.started) {
+        if (pipe(kova_signal_holds.pipe) != 0) kova_panic("the system can't make the pipe signals arrive through", at);
+        for (int k = 0; k < 2; k++) fcntl(kova_signal_holds.pipe[k], F_SETFD, FD_CLOEXEC);
+        fcntl(kova_signal_holds.pipe[1], F_SETFL, O_NONBLOCK);
         pthread_attr_t attr;
         pthread_attr_init(&attr);
         pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
@@ -282,72 +230,24 @@ KOVA_RT void *kova_os_stop_on(void *world, uint64_t held, const char *at) {
         pthread_sigmask(SIG_SETMASK, &mine, NULL);
         pthread_attr_destroy(&attr);
         if (e != 0) kova_panic("the system can't start the thread signals arrive on", at);
-        kova_signals.started = true;
+        kova_signal_holds.started = true;
     }
-    *h = (struct kova_held){.stop = s, .next = kova_signals.first};
-    kova_signals.first = h;
-    if (w == NULL) {
-        // Use the receiving thread's alternate stack if it has one.
-        struct sigaction caught = {.sa_handler = kova_signal_caught, .sa_flags = SA_RESTART | SA_ONSTACK};
-        sigfillset(&caught.sa_mask);
-        for (int b = 0; b < KOVA_SIGNALS; b++) {
-            if ((held >> b & 1) == 0 || kova_signals.count[b]++ > 0) continue;
-            if (kova_signal_hold(b + 1, &caught) == 0) continue;
-            // Lets go of what this stop holds so far, then panics.
-            kova_signals.count[b]--;
-            s->held = held & ((UINT64_C(1) << b) - 1);
-            kova_signals_unhold(&kova_signals.first);
-            kova_word_lock_drop(&kova_signals.lock);
-            free(s);
-            char reason[200];
-            snprintf(reason, sizeof reason, "std::Stop.on can't hold std::Signal.Other{ number: %d } (signal %d): the OS lets no program catch it, as the C library keeps it for its own threads", b + 1, b + 1);
-            kova_panic(reason, at);
-        }
+    // Use the receiving thread's alternate stack if it has one.
+    struct sigaction caught = {.sa_handler = kova_signal_caught, .sa_flags = SA_RESTART | SA_ONSTACK};
+    sigfillset(&caught.sa_mask);
+    for (int b = 0; b < KOVA_SIGNALS; b++) {
+        if ((held >> b & 1) == 0 || kova_signal_holds.count[b]++ > 0) continue;
+        if (kova_signal_hold(b + 1, &caught) == 0) continue;
+        kova_signal_holds.count[b]--;
+        kova_real_signals_let_go(held & ((UINT64_C(1) << b) - 1));
+        return b + 1;
     }
-    kova_word_lock_drop(&kova_signals.lock);
-    return s;
+    return 0;
 }
 
-// A stop `on` made has happened, or is dropped: it holds no signal any more.
-KOVA_SYS void kova_signals_let_go(struct kova_stop *s) {
-    if (s == NULL || s->held == 0) return;
-    kova_word_lock_take(&kova_signals.lock);
-    for (struct kova_held **at = &kova_signals.first; *at != NULL; at = &(*at)->next) {
-        if ((*at)->stop != s) continue;
-        kova_signals_unhold(at);
-        break;
+KOVA_SYS void kova_real_signals_let_go(uint64_t held) {
+    for (int b = 0; b < KOVA_SIGNALS; b++) {
+        if ((held >> b & 1) == 0) continue;
+        if (--kova_signal_holds.count[b] == 0) kova_signal_unhold(b + 1);
     }
-    kova_word_lock_drop(&kova_signals.lock);
 }
-
-KOVA_SYS int kova_signals_request_sim(struct kova_world *w, const void *proc, uint8_t number) {
-    kova_word_lock_take(&kova_signals.lock);
-    const int requested = kova_signals_request(number - 1, w->id, proc, w);
-    kova_word_lock_drop(&kova_signals.lock);
-    return requested;
-}
-
-// What a simulated process does with the signal numbered `number` that no stop of it holds,
-// as the target's OS does by default: true where it ignores it (`kova_signals_ignored`); every
-// other ends it, the pausing ones too, as a simulated process can't pause. `testing::signal`
-// and a simulated child's `signal` read it.
-KOVA_SYS bool kova_signal_ignored_by_default(uint8_t number) {
-    for (size_t i = 0; i < sizeof kova_signals_ignored; i++) {
-        if (kova_signals_ignored[i] == number) return true;
-    }
-    return false;
-}
-
-// `os::sim_signal(world, number)`: `testing::signal`, the signal numbered `number` (1 to 64,
-// `testing::signal` has checked) sent to the simulated world, the test's process: every
-// `std::Stop.on` of it that lists the signal is requested, a switch point after, as
-// `request()` is. With none, one the OS ignores by default is nothing; false for any other,
-// and `testing::signal` panics: the process would end.
-KOVA_RT bool kova_os_sim_signal(void *world, uint8_t number, const char *at) {
-    struct kova_world *w = kova_sim_mine(world, at);
-    const int requested = kova_signals_request_sim(w, NULL, number);
-    if (requested == 0) return kova_signal_ignored_by_default(number);
-    if (w->turns != NULL) kova_sim_here(w, at);
-    return true;
-}
-

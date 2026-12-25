@@ -1,7 +1,7 @@
 #include <limits.h>
 
-// Reading and writing what may wait: the bodies of `std::os`'s `read`, `read_all`, `file_write`
-// and `sim_set_stdin`.
+// Reading and writing what may wait, on the real OS: the bodies of `std::os`'s `read_all` and
+// `file_write`, and what `core/streams.h` asks of the system.
 
 enum kova_stream_wait {
     KOVA_STREAM_DIRECT, KOVA_STREAM_POLL, KOVA_STREAM_EPOLL,
@@ -150,51 +150,25 @@ static ssize_t kova_real_read(int fd, uint8_t *items, size_t count, enum kova_st
     }
 }
 
-// `os::read(world, stop, fd, regular, mut buf)`: the next bytes of the file, at most `count`,
-// put at `items`, and how many, 0 at its end, or the failure, negative (`kova_os_failure`). On
-// the real OS, for `NULL`, one `read`, retried when a signal interrupts it; through a capability
+// One `read`, retried when a signal interrupts it; through a capability
 // with a stop, first a wait for the fd to have bytes, as standard input from a terminal or a
 // pipe may not, beside the stop, which ends the wait with its reason, negative. A pipe read
 // whose stop `kova_sys_pipe_stoppable` takes waits again if another reader takes the bytes
 // (Linux: or fails if a nonblocking transfer isn't available). Disk files are always ready to
 // read: one that `regular` says its open found (holding bytes) is read with no wait and no
-// question about what it is. Else the simulated world's file `fd` of the process whose task runs, a pipe's waited
-// for through the stop too, a switch point as every call through it (`kova_sim_desc_get`).
-static int64_t kova_stream_read(void *world, void *stop, int32_t fd, bool regular, uint8_t *items, size_t count, const char *at) {
-    if (world == NULL) {
-        enum kova_stream_wait mode = KOVA_STREAM_DIRECT;
-        uint8_t stopped = stop == NULL || regular ? 0 : kova_stream_mode(fd, false, kova_sys_pipe_stoppable(stop), stop, &mode, at);
-        if (stopped != 0) return -(int64_t)stopped;
-        const ssize_t n = kova_real_read(fd, items, count, mode, true, stop, &stopped, at);
-        if (stopped != 0) return -(int64_t)stopped;
-        return n < 0 ? -(int64_t)kova_os_failure(errno) : (int64_t)n;
-    }
-    struct kova_world *w = kova_sim_change(world, at);
-    if (w == NULL) return -KOVA_CANCELLED;
-    return kova_sim_desc_get(w, stop, kova_sim_desc(kova_sim_proc_now(w), fd), items, count, at);
+// question about what it is.
+KOVA_SYS int64_t kova_real_file_read(const struct kova_stop *stop, int32_t fd, bool regular, uint8_t *items, size_t count, const char *at) {
+    enum kova_stream_wait mode = KOVA_STREAM_DIRECT;
+    uint8_t stopped = stop == NULL || regular ? 0 : kova_stream_mode(fd, false, kova_sys_pipe_stoppable(stop), stop, &mode, at);
+    if (stopped != 0) return -(int64_t)stopped;
+    const ssize_t n = kova_real_read(fd, items, count, mode, true, stop, &stopped, at);
+    if (stopped != 0) return -(int64_t)stopped;
+    return n < 0 ? -(int64_t)kova_os_failure(errno) : (int64_t)n;
 }
 
-KOVA_RT int64_t kova_native_os_read(void *world, void *stop, int32_t *file, bool regular, const struct kova_native_mut_bytes *bytes, const char *at) {
-    return kova_stream_read(world, stop, *file, regular, bytes->items, bytes->count, at);
-}
-
-KOVA_RT int64_t kova_native_os_tty_read(void *world, void *stop, int32_t *file, const struct kova_native_mut_bytes *bytes, const char *at) {
-    return kova_stream_read(world, stop, *file, false, bytes->items, bytes->count, at);
-}
-
-// Positional I/O never consumes or sets the descriptor's position. Nonempty reads of
-// pipes and terminals fail at `pread` (`ESPIPE`), without waiting for bytes.
-KOVA_RT uint8_t kova_native_os_read_exact_at(void *world, void *stop, int32_t fd, uint64_t offset, const struct kova_native_mut_bytes *bytes, const char *at) {
-    uint8_t *const items = bytes->items;
-    const size_t count = bytes->count;
-    if (count == 0) return 0;
-    if (offset > INT64_MAX) return 4;
-    if (world != NULL) {
-        struct kova_world *w = kova_sim_here(world, at);
-        const int stopped = kova_stop_reason(stop);
-        if (stopped != 0) return (uint8_t)stopped;
-        return kova_sim_read_exact_at(w, kova_sim_desc(kova_sim_proc_now(w), fd), offset, items, count);
-    }
+// Of a pipe or a terminal it fails at `pread` (`ESPIPE`).
+KOVA_SYS uint8_t kova_real_read_exact_at(const struct kova_stop *stop, int32_t fd, uint64_t offset, uint8_t *items, size_t count, const char *at) {
+    (void)at;
     for (size_t done = 0; done < count;) {
         const int stopped = kova_stop_reason(stop);
         if (stopped != 0) return (uint8_t)stopped;
@@ -224,18 +198,7 @@ KOVA_RT uint8_t kova_native_os_read_exact_at(void *world, void *stop, int32_t fd
     return 0;
 }
 
-KOVA_RT uint8_t kova_native_os_write_at_ref(void *world, void *stop, int32_t *file, uint64_t offset, const struct kova_native_bytes *bytes, const char *at) {
-    const int32_t fd = *file;
-    const uint8_t *const items = bytes->items;
-    const size_t count = bytes->count;
-    if (count == 0) return 0;
-    if (offset > INT64_MAX || count > INT64_MAX - offset) return kova_os_failure(EFBIG);
-    if (world != NULL) {
-        struct kova_world *w = kova_sim_here(world, at);
-        const int stopped = kova_stop_reason(stop);
-        if (stopped != 0) return (uint8_t)stopped;
-        return kova_sim_write_at(w, kova_sim_desc(kova_sim_proc_now(w), fd), offset, items, count);
-    }
+KOVA_SYS uint8_t kova_real_write_at(const struct kova_stop *stop, int32_t fd, uint64_t offset, const uint8_t *items, size_t count) {
     for (size_t done = 0; done < count;) {
         const int stopped = kova_stop_reason(stop);
         if (stopped != 0) return (uint8_t)stopped;
@@ -251,15 +214,7 @@ KOVA_RT uint8_t kova_native_os_write_at_ref(void *world, void *stop, int32_t *fi
     return 0;
 }
 
-KOVA_RT uint8_t kova_os_set_size(void *world, void *stop, int32_t *file, uint64_t size, const char *at) {
-    const int32_t fd = *file;
-    if (size > INT64_MAX) return kova_os_failure(EFBIG);
-    if (world != NULL) {
-        struct kova_world *w = kova_sim_here(world, at);
-        const int stopped = kova_stop_reason(stop);
-        if (stopped != 0) return (uint8_t)stopped;
-        return kova_sim_set_size(w, kova_sim_desc(kova_sim_proc_now(w), fd), size);
-    }
+KOVA_SYS uint8_t kova_real_set_size(const struct kova_stop *stop, int32_t fd, uint64_t size) {
     for (;;) {
         const int stopped = kova_stop_reason(stop);
         if (stopped != 0) return (uint8_t)stopped;
@@ -268,34 +223,41 @@ KOVA_RT uint8_t kova_os_set_size(void *world, void *stop, int32_t *file, uint64_
     }
 }
 
-KOVA_RT uint8_t kova_os_file_stat(void *world, void *stop, int32_t fd, uint8_t *kind, uint64_t *size, uint32_t *mode, int64_t *seconds, uint32_t *nanos, const char *at) {
-    if (world == NULL) return kova_file_stat(fd, kind, size, mode, seconds, nanos);
-    struct kova_world *w = kova_sim_here(world, at);
-    const int stopped = kova_stop_reason(stop);
-    if (stopped != 0) return (uint8_t)stopped;
-    kova_sim_file_stat(w, kova_sim_desc(kova_sim_proc_now(w), fd), kind, size, mode, seconds, nanos);
+KOVA_SYS bool kova_real_is_tty(int32_t fd) {
+    return kova_control_isatty(fd) == 1;
+}
+
+KOVA_SYS uint8_t kova_real_file_map(const struct kova_stop *stop, int32_t fd, struct kova_file_mapping *out) {
+    int stopped = kova_stop_reason(stop);
+    if (stopped) return (uint8_t)stopped;
+    struct stat st;
+    while (kova_disk_fstat(fd, &st) < 0) {
+        if (errno != EINTR) return kova_os_failure(errno);
+        stopped = kova_stop_reason(stop);
+        if (stopped) return (uint8_t)stopped;
+    }
+    if (!S_ISREG(st.st_mode)) return 4;
+    if (st.st_size < 0) return KOVA_READ_TOO_LARGE;
+    const uint64_t size = (uint64_t)st.st_size;
+    // Keep even the page-rounded range representable as a pointer difference.
+    const long page = sysconf(_SC_PAGESIZE);
+    if (page <= 0) return 4;
+    if (size > (size_t)PTRDIFF_MAX - (page - 1)) return KOVA_READ_TOO_LARGE;
+    stopped = kova_stop_reason(stop);
+    if (stopped) return (uint8_t)stopped;
+    if (!size) return 0;
+    void *data = mmap(NULL, size, PROT_READ, MAP_PRIVATE, fd, 0);
+    if (data == MAP_FAILED) return kova_os_failure(errno);
+    if (!data) {
+        (void)munmap(data, size);
+        return 4;
+    }
+    *out = (struct kova_file_mapping){{data, size}, NULL};
     return 0;
 }
 
-// `os::sim_set_stdin(world, bytes)`: the world's standard input holds `bytes`, borrowed, in
-// place of what it held unread.
-KOVA_RT void kova_core_sim_set_stdin(void *world, const struct kova_native_bytes *bytes, const char *at) {
-    struct kova_world *w = kova_sim_here(world, at);
-    w->in.f_count = 0;
-    w->in_pos = 0;
-    kova_put(&w->in, bytes->items, bytes->count);
-}
-
-// `os::is_tty(world, fd)`: whether the file descriptor is a terminal, `isatty`'s answer on
-// the real OS, for `NULL`, false for one that is closed; in a simulated world, whether the
-// process's file refers to its terminal (`testing::set_terminal`), a switch point as every
-// call through it.
-KOVA_RT bool kova_os_is_tty(void *world, int32_t fd, const char *at) {
-    if (world != NULL) {
-        struct kova_world *w = kova_sim_here(world, at);
-        return kova_sim_is_terminal(w, kova_sim_desc(kova_sim_proc_now(w), fd));
-    }
-    return kova_control_isatty(fd) == 1;
+KOVA_SYS void kova_real_file_unmap(const struct kova_native_bytes *bytes) {
+    (void)munmap((void *)bytes->items, bytes->count);
 }
 
 struct kova_read_all {
@@ -472,87 +434,4 @@ KOVA_RT uint8_t kova_native_os_file_write_ref(void *stop, int32_t *fd, const str
 
 KOVA_RT uint8_t kova_native_os_tty_write_ref(void *stop, int32_t fd, const struct kova_native_bytes *bytes, const char *at) {
     return kova_stream_write(stop, fd, bytes->items, bytes->count, KOVA_WRITE_FILE, at);
-}
-
-KOVA_RT uint8_t kova_os_print_write(void *stop, bool stderr_stream, const uint8_t *items, size_t count, const char *at) {
-    return stderr_stream ? kova_stream_write(stop, STDERR_FILENO, items, count, KOVA_WRITE_STDERR, at)
-                         : kova_stream_write(stop, STDOUT_FILENO, items, count, KOVA_WRITE_STDOUT, at);
-}
-
-// ptr::Mmap's private storage. Only the owner can supply the descriptor
-// from which mapped_bytes writes the result slice.
-struct kova_file_mapping {
-    struct kova_native_bytes bytes;
-    size_t *sim_refs;
-};
-_Static_assert(sizeof(struct kova_file_mapping) == 3 * sizeof(size_t), "Mmap storage");
-
-KOVA_RT uint8_t kova_os_file_map(void *world, void *stop, int32_t fd, struct kova_file_mapping *out, const char *at) {
-    struct kova_world *w = world ? kova_sim_here(world, at) : NULL;
-    int stopped = kova_stop_reason(stop);
-    if (stopped) return (uint8_t)stopped;
-    struct kova_sim_file *sim = NULL;
-    uint64_t size;
-    if (w) {
-        struct kova_sim_node *node = kova_sim_fd_node(w, kova_sim_desc(kova_sim_proc_now(w), fd));
-        if (!node) return 4;
-        sim = &node->file;
-        size = sim->size;
-    } else {
-        struct stat st;
-        while (kova_disk_fstat(fd, &st) < 0) {
-            if (errno != EINTR) return kova_os_failure(errno);
-            stopped = kova_stop_reason(stop);
-            if (stopped) return (uint8_t)stopped;
-        }
-        if (!S_ISREG(st.st_mode)) return 4;
-        if (st.st_size < 0) return KOVA_READ_TOO_LARGE;
-        size = (uint64_t)st.st_size;
-    }
-    // Keep even the page-rounded range representable as a pointer difference.
-    const long page = sysconf(_SC_PAGESIZE);
-    if (page <= 0) return 4;
-    if (size > (size_t)PTRDIFF_MAX - (page - 1)) return KOVA_READ_TOO_LARGE;
-    stopped = kova_stop_reason(stop);
-    if (stopped) return (uint8_t)stopped;
-    if (sim) {
-        uint8_t *data = size ? malloc(size) : NULL;
-        if (size && !data) return 4;
-        if (!sim->mapping_refs) {
-            sim->mapping_refs = malloc(sizeof(size_t));
-            if (!sim->mapping_refs) {
-                free(data);
-                return 4;
-            }
-            *sim->mapping_refs = 1;
-        }
-        __atomic_fetch_add(sim->mapping_refs, 1, __ATOMIC_RELAXED);
-        kova_sim_file_get(sim, 0, data, size);
-        *out = (struct kova_file_mapping){{data, size}, sim->mapping_refs};
-        return 0;
-    }
-    if (!size) return 0;
-    void *data = mmap(NULL, size, PROT_READ, MAP_PRIVATE, fd, 0);
-    if (data == MAP_FAILED) return kova_os_failure(errno);
-    if (!data) {
-        (void)munmap(data, size);
-        return 4;
-    }
-    *out = (struct kova_file_mapping){{data, size}, NULL};
-    return 0;
-}
-
-KOVA_RT void kova_os_mapped_bytes(struct kova_native_bytes *out, const struct kova_file_mapping *m, const char *at) {
-    (void)at;
-    *out = m->bytes;
-}
-
-KOVA_RT void kova_os_file_unmap(struct kova_file_mapping *m, const char *at) {
-    (void)at;
-    if (m->sim_refs) {
-        free((void *)m->bytes.items);
-        kova_sim_mapping_drop(m->sim_refs);
-    } else if (m->bytes.count) {
-        (void)munmap((void *)m->bytes.items, m->bytes.count);
-    }
 }

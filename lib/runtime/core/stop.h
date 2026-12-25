@@ -278,6 +278,10 @@ KOVA_RT void kova_os_stop_hold(void *stop, const char *at) {
     kova_stop_hold(stop);
 }
 
+// `stop`, one `std::Stop.on` made, has happened, or is dropped: it holds no signal any more
+// (`core/signals.h`). Nothing for any other stop, or NULL.
+KOVA_SYS void kova_signals_let_go(struct kova_stop *stop);
+
 // `os::stop_drop(stop)`: a `std::Stop`, or a narrowed `io`, is gone; its stop is freed once
 // nothing made from it holds it.
 KOVA_RT void kova_os_stop_drop(void *stop, const char *at) {

@@ -1428,6 +1428,26 @@ static void test_hangup(void) {
     kova_os_stop_drop(gone, here);
 }
 
+// ── Addresses ───────────────────────────────────────────────────────────────────────────────
+// The runtime takes an address written as numbers just where `inet_pton` does on Linux, for a host of a
+// simulated world (`kova_sim_numeric`) and of a redirect. A real connection asks `getaddrinfo`, which also
+// takes the short, octal and hexadecimal forms of IPv4, as `127.1`.
+static void test_addresses(void) {
+    const char *const hosts[] = {
+        "0.0.0.0", "127.0.0.1", "255.255.255.255", "256.0.0.1", "1.2.3", "1.2.3.4.5", "1.2.3.", "1.2.3.0",
+        "1.2.3.4 ", "0x1.2.3.4", "", "localhost", "::", "::1", "1::", "1:2:3:4:5:6:7:8", "1:2:3:4:5:6:7::", "::2:3:4:5:6:7:8",
+        "1:2:3:4:5:6:7::8", "1:2:3:4:5:6:7", "1:2:3:4:5:6:7:8:9", "1::2::3", ":::", ":1", "1:", "FFFF::abcd", "12345::", "g::",
+        "::ffff:1.2.3.4", "1:2:3:4:5:6:1.2.3.4", "1:2:3:4:5:6:7:1.2.3.4", "::1.2.3", "::1.2.3.4:5",
+    };
+    for (size_t i = 0; i < sizeof hosts / sizeof *hosts; i++) {
+        unsigned char bytes[16];
+        CHECK(kova_net_ipv4(hosts[i]) == (inet_pton(AF_INET, hosts[i], bytes) == 1));
+        CHECK(kova_net_ipv6(hosts[i]) == (inet_pton(AF_INET6, hosts[i], bytes) == 1));
+    }
+    // A zero before a digit, and a zone: some OSes take them, the runtime on none.
+    CHECK(!kova_net_ipv4("01.2.3.4") && !kova_net_ipv4("1.2.3.00") && !kova_net_ipv6("::01.2.3.4") && !kova_net_ipv6("fe80::1%lo"));
+}
+
 // ── Signals ─────────────────────────────────────────────────────────────────────────────────
 static void test_signals(void) {
     const uint8_t last = kova_os_signal_last(here);
@@ -1446,6 +1466,22 @@ static void test_signals(void) {
     for (int tries = 0; tries < 500 && !kova_os_stop_requested(stop, here); tries++) pause_ms(10);
     CHECK(kova_os_stop_requested(stop, here));
     kova_os_stop_drop(stop, here);
+    // A list with one the OS lets no program hold: none of it is held after, and a signal another stop
+    // holds already stays held, by that stop alone.
+    const int kept = SIGHUP, fresh = SIGINT;
+    struct sigaction before, after;
+    CHECK(sigaction(fresh, NULL, &before) == 0);
+    stop = kova_os_stop_on(NULL, UINT64_C(1) << (kept - 1), here);
+    kova_word_lock_take(&kova_signals.lock);
+    CHECK(kova_real_signals_hold(UINT64_C(1) << (kept - 1) | UINT64_C(1) << (fresh - 1) | UINT64_C(1) << (SIGKILL - 1), here) == SIGKILL);
+    CHECK(kova_signal_holds.count[kept - 1] == 1 && kova_signal_holds.count[fresh - 1] == 0 && kova_signal_holds.count[SIGKILL - 1] == 0);
+    kova_word_lock_drop(&kova_signals.lock);
+    CHECK(sigaction(fresh, NULL, &after) == 0 && after.sa_handler == before.sa_handler);
+    CHECK(raise(kept) == 0);
+    for (int tries = 0; tries < 500 && !kova_os_stop_requested(stop, here); tries++) pause_ms(10);
+    CHECK(kova_os_stop_requested(stop, here));
+    kova_os_stop_drop(stop, here);
+    CHECK(kova_signals.first == NULL && kova_signal_holds.count[kept - 1] == 0);
 }
 
 // ── The fiber switch (the epoll backend's) ──────────────────────────────────────────────────
@@ -1633,7 +1669,7 @@ static const struct {
     TEST(faults), TEST(fixed), TEST(address), TEST(word_lock), TEST(word_lock_sleepers), TEST(baton), TEST(park_deadline),
     TEST(idle_threads), TEST(cpu_count), TEST(turns), TEST(wakeup), TEST(process_event), TEST(threads), TEST(clocks), TEST(memory),
     TEST(entropy), TEST(failures), TEST(last_words), TEST(files), TEST(pipes), TEST(pipe_stops), TEST(processes),
-    TEST(this_executable), TEST(terminal), TEST(hangup), TEST(signals), TEST(fibers),
+    TEST(this_executable), TEST(terminal), TEST(hangup), TEST(addresses), TEST(signals), TEST(fibers),
 };
 
 // Each test runs in a child of its own, forked while this process has one thread, so none meets the

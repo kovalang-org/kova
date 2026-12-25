@@ -93,12 +93,8 @@ struct kova_sys_ready {
     short events, ready;
 };
 
-// ── Exceptions: the simulated world's numbers ───────────────────────────────────────────────
-// The failures and signals its processes and files answer with.
-#define EPIPE 32
-#define EFBIG 27
-#define SIGKILL 9
-#define SIGPIPE 13
+// ── What a system's own `system.h` says ─────────────────────────────────────────────────────
+#define KOVA_SYS_LINUX_SIGNALS 1
 
 // ── The processor's part ────────────────────────────────────────────────────────────────────
 #ifdef __wasm__

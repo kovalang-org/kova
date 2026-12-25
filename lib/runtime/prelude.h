@@ -113,7 +113,13 @@
 #include "core/chan.h"
 #include "core/mutex.h"
 #include "core/clock.h"
+#include "core/signals.h"
+#include "core/locks.h"
 #include "core/sim_process.h"
+#include "core/streams.h"
+#include "core/terminal.h"
+#include "core/net.h"
+#include "core/process.h"
 
 // ── What implements the system ──────────────────────────────────────────────────────────────
 #if defined(__linux__)
@@ -139,6 +145,7 @@
 #include "os/posix/fslock.h"
 #include "os/linux/streams.h"
 #include "os/posix/streams.h"
+#include "os/posix/print.h"
 #include "os/posix/tty.h"
 #include "os/posix/net.h"
 #include "os/linux/net.h"
@@ -158,6 +165,7 @@
 #include "os/posix/fslock.h"
 #include "os/darwin/streams.h"
 #include "os/posix/streams.h"
+#include "os/posix/print.h"
 #include "os/posix/tty.h"
 #include "os/posix/net.h"
 #include "os/darwin/net.h"

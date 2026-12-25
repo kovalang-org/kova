@@ -96,7 +96,7 @@ class RuntimeLayoutTest(unittest.TestCase):
             found = said(read.replace('#define pthread_create portable_create\n', ''))
             self.assertIn('core/group.h', found[0])
             self.assertIn('pthread_create', found[0])
-            found = said(read.replace('#define EPIPE ', '#define EROFS 30\n#define EPIPE '))
+            found = said(read.replace('#define EBUSY ', '#define EROFS 30\n#define EBUSY '))
             self.assertEqual(len(found), 1, found)
             self.assertIn('no longer uses `EROFS`', found[0])
             # Every file of `core/` is read.

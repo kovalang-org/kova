@@ -1,6 +1,8 @@
-// What the disk of every OS shares with a simulated world's (`core/sim.h`), and the rest of what
-// `core/` asks of the OS's (`os/sys.h`, "Subjects an OS may lack").
+// What the disk of every OS shares with a simulated world's (`core/sim.h`), and what
+// `core/` asks of the real one's names (`os/sys.h`, "Subjects an OS may lack").
 
+// The disk has no room, or a file is as long as one can be (`std::IoError.NoSpace`).
+#define KOVA_NO_SPACE 1
 // A whole read saw a byte past its limit (`std::IoError.of`).
 #define KOVA_READ_TOO_LARGE 18
 #define KOVA_UNEXPECTED_EOF 19

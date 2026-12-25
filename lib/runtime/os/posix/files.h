@@ -335,7 +335,7 @@ KOVA_RT uint8_t kova_native_os_stat(const kova_string *path, bool follow, uint8_
 }
 
 // A descriptor's own inode, even after its name is removed or replaced.
-KOVA_FN uint8_t kova_file_stat(int32_t fd, uint8_t *kind, uint64_t *size, uint32_t *mode, int64_t *seconds, uint32_t *nanos) {
+KOVA_FN uint8_t kova_real_file_stat(int32_t fd, uint8_t *kind, uint64_t *size, uint32_t *mode, int64_t *seconds, uint32_t *nanos) {
     struct stat st;
     int r;
     do r = kova_disk_fstat(fd, &st);

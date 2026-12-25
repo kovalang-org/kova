@@ -5,15 +5,14 @@
 //
 // Two kinds (the thick ones are files, not functions):
 // - Thick, Kova-level operations whose shape differs by OS: files, processes, terminals,
-//   networking, streams and signals, the `std::os` bodies of `os/posix/` on Linux and macOS.
+//   networking, streams and signals, in `os/posix/` on Linux and macOS.
 //   A file there leaves what only one OS has to `os/posix/sys.h`. An OS may lack a subject
 //   ("Subjects an OS may lack", below).
 // - Thin, one primitive under every OS, declared here.
 //
 // `core/` still names a few things of POSIX's directly, from `os/posix/system.h`: threads and their
-// locks (`pthread_*`), memory (`mmap`, `sysconf` and their like), a few numbers in the simulated world
-// (`EPIPE`, `SIGKILL`), and a wakeup and what it waits for as descriptors (`kova_park_fds`,
-// `core/wait.h`). An OS that isn't POSIX gives them names here first. The runtime's layout
+// locks (`pthread_*`), memory (`mmap`, `sysconf` and their like), and a wakeup and what it waits for as
+// descriptors (`kova_park_fds`, `core/wait.h`). An OS that isn't POSIX gives them names here first. The runtime's layout
 // check lists every one and refuses another.
 //
 // `core/` puts a thread to sleep for a time or an event by the address waits, `kova_sys_wait` and
@@ -238,10 +237,13 @@ KOVA_SYS bool kova_sys_faults_thread(void);
 KOVA_SYS bool kova_sys_readable(uintptr_t p);
 
 // ── Subjects an OS may lack ─────────────────────────────────────────────────────────────────
-// What `core/` asks of the terminal, signals and the disk. Every OS defines each: one that has the
-// subject, in the subject's own file; one that lacks it, with the answer that ends each comment here.
-// The disk's calls that take the runtime's strings, and the environment's, are in `core/files.h`, by
-// the same rule.
+// What `core/` asks of files, processes, the network, the terminal and signals: the real ones alone, as
+// a simulated world has all of them on every OS, in `core/`. Every OS defines each name: one that has
+// the subject, in the subject's own file; one that lacks it, with the answer its comment gives for that.
+// Most are `kova_real_*`, declared with the shared part of their subject: `core/files.h` (the disk's
+// names and the environment), `core/streams.h` (open files), `core/locks.h`, `core/terminal.h`,
+// `core/net.h`, `core/process.h` and `core/signals.h`. The rest are here. A body of `std::os`'s that has
+// no simulated half, as an open or a listing of the real disk, or printing, is the OS's whole.
 struct kova_world;
 
 // The terminal: puts back the mode a `tty::Terminal` changed. Every exit that skips drops calls it, a
@@ -249,26 +251,13 @@ struct kova_world;
 // handler too, so with no lock or allocation. No terminal: does nothing.
 KOVA_SYS void kova_tty_put_back(void);
 
-// Signals. A stop that `std::Stop.on` made has happened, or is dropped: it holds no signal any more.
-// Does nothing for any other stop, or NULL. No signals: does nothing.
-KOVA_SYS void kova_signals_let_go(struct kova_stop *s);
-// The signal `number` came to `proc`, a process of the simulated world `w` (`struct kova_sim_proc`; NULL
-// for the world's own): requests every stop of it that lists the signal, and gives how many.
-// No signals: 0.
-KOVA_SYS int kova_signals_request_sim(struct kova_world *w, const void *proc, uint8_t number);
-// Whether a simulated process that has no stop for the signal `number` ignores it, as one of the OS
-// does by default; any other ends it. No signals: false.
-KOVA_SYS bool kova_signal_ignored_by_default(uint8_t number);
+// How the system numbers signals (`os::signal_number`), one of two, which each system's own `system.h`
+// defines: `KOVA_SYS_BSD_SIGNALS`, BSD's numbers (macOS), or `KOVA_SYS_LINUX_SIGNALS`, Linux's, which a system
+// without signals gives too. A simulated world goes by them on every system.
 
 // The disk. Closes `file`, a file, pipe or socket; a failure is ignored, as a drop can't report one.
 // No disk: does nothing.
 KOVA_SYS void kova_real_close(int32_t file);
-// The process `proc` of the simulated world `world` has ended: each `fs::Lock` it holds is let go of.
-// No disk: does nothing.
-KOVA_SYS void kova_fslock_proc_ends(const void *world, const void *proc);
-// Frees what the table of locks keeps only for reuse, before the checking heap counts what is
-// held. No disk: does nothing.
-KOVA_SYS void kova_fslocks_release_idle(void);
 
 // ── Development traces (`core/trace.h`) ────────────────────────────────────────────────────
 // `KOVA_SYS_PC_START`, `KOVA_SYS_PC_STOP`: the names a linker gives the bounds of the section

@@ -104,10 +104,4 @@ KOVA_SYS int kova_sys_process_signal(int event, pid_t pid, int number);
 // before the call, and only for a name the slash follows: a change meanwhile gives the answer of
 // a moment before, and no link at a last name is followed either way.
 
-// ── Signals ─────────────────────────────────────────────────────────────────────────────────
-// `KOVA_SYS_SIGNALS_IGNORED`: the numbers of the signals the OS ignores by default, a list
-// separated by commas, which a simulated process ignores too where no stop holds them. Linux
-// (signal(7)): `SIGCHLD`, `SIGCONT`, `SIGURG` and `SIGWINCH`. macOS (signal(3)): those, `SIGIO`,
-// which ends a process on Linux, and `SIGINFO`, which Linux lacks.
-
 #endif
