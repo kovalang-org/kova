@@ -1,0 +1,570 @@
+//! What a package's `js.js` offers to Kova: its `export function`s, each with the types that its JSDoc block gives.
+//! A body is never read. A form that isn't read is an error only where Kova uses the name, so it is kept with what to
+//! write instead.
+
+import std
+import kova_compiler::ast
+import kova_compiler::checked
+import kova_compiler::lexer
+
+pub struct Script {
+    pub functions: List<Function> = List<Function>.new(),
+    pub unread: List<Unread> = List<Unread>.new(),
+    pub imports: List<Import> = List<Import>.new(),
+    // Where reading ended early. What stands above it is right.
+    pub stop: ?Stop = null,
+    // What the `@typedef`s and `@callback`s say of each name.
+    names: Map<String, String> = Map<String, String>.new(),
+}
+
+pub struct Function {
+    pub name: String,
+    pub line: u32,
+    pub params: List<Param>,
+    // Null if it gives nothing.
+    pub result: ?Type,
+    pub throws: bool,
+}
+
+pub struct Param {
+    pub name: String,
+    pub type: Type,
+}
+
+// An exported name that Kova can't call, or not yet.
+pub struct Unread {
+    pub name: String,
+    pub line: u32,
+    pub code: String,
+    pub why: String,
+    pub fix: String,
+}
+
+// A file that `js.js` imports by a path.
+pub struct Import {
+    pub path: String,
+    pub at: u32,
+}
+
+struct Parameters {
+    names: List<String> = List<String>.new(),
+    // Why they can't be read.
+    unread: ?Stop = null,
+}
+
+const FUNCTION_FORM: String = "write it as `export function name(a, b) { … }`, with a JSDoc block above"
+
+pub fn read(text: String) Script {
+    var l = Lexer{ text: text.clone(), .. }
+    var s = Script{ names: names_of(text), .. }
+    for {
+        let member: bool = l.member
+        let t: Token = l->next()
+        if t.kind == Kind.End {
+            break
+        }
+        if member {
+            continue
+        }
+        if l.is(t, "import") {
+            s->import_of(mut l)
+        } else if l.open.len() == 0 && l.is(t, "export") {
+            s->export_of(mut l, t.line)
+        }
+    }
+    s.stop = own l.stop
+    return s
+}
+
+// `import x from "…"`, `import "…"` and `import("…")`. A path that isn't written there as text is the page's matter.
+fn (s: mut Script)->import_of(l: mut Lexer) {
+    let depth: usize = l.open.len()
+    var t: Token = l->next()
+    if l.is(t, "(") {
+        t = l->next()
+    } else {
+        // `{ "a name" as b }` has a text that is no path.
+        for (
+            t.kind == Kind.Word
+            || l.open.len() > depth
+            || l.is(t, "{")
+            || l.is(t, "}")
+            || l.is(t, ",")
+            || l.is(t, "*")
+        ) {
+            t = l->next()
+        }
+    }
+    s->from(l, t)
+}
+
+fn (s: mut Script)->from(l: Lexer, t: Token) {
+    if t.kind == Kind.String {
+        s.imports->push(
+            Import{ path: l.text[(t.start + 1)..<(t.end - 1)].clone(), at: u32(t.start) },
+        )
+    }
+}
+
+fn (s: mut Script)->export_of(l: mut Lexer, line: u32) {
+    let doc: ?[2]usize = l.doc
+    var t: Token = l->next()
+    let waits: bool = l.is(t, "async")
+    if waits {
+        t = l->next()
+    }
+    if l.is(t, "function") {
+        t = l->next()
+        if l.is(t, "*") {
+            t = l->next()
+            s->add(
+                l.word(t),
+                line,
+                "it is a generator, `function*`, whose values Kova can't ask for",
+                "return a `string[]` or an array of numbers",
+            )
+            return
+        }
+        if t.kind == Kind.Word {
+            var text = ""
+            if doc != null {
+                text = l.text[doc[0]..<doc[1]].clone()
+            }
+            let name: String = l.word(t).clone()
+            let params: Parameters = l->parameters()
+            if l.stop == null {
+                s->function(name, line, waits, params, text)
+            }
+        }
+        return
+    }
+    if l.is(t, "default") {
+        for {
+            t = l->next()
+            if !l.is(t, "async") && !l.is(t, "function") && !l.is(t, "class") && !l.is(t, "*") {
+                break
+            }
+        }
+        if t.kind == Kind.Word {
+            s->add(l.word(t), line, "it is the file's `export default`", FUNCTION_FORM)
+        }
+    } else if l.is(t, "const") || l.is(t, "let") || l.is(t, "var") {
+        t = l->next()
+        if t.kind == Kind.Word {
+            s->add(l.word(t), line, "it is a value, not an `export function`", FUNCTION_FORM)
+        }
+    } else if l.is(t, "class") {
+        t = l->next()
+        s->add(
+            l.word(t),
+            line,
+            "it is a class",
+            "export a function that makes one, as `export function create() { return new ${l.word(t)}(); }` with `@returns {${l.word(t)}}`",
+        )
+    } else if l.is(t, "*") {
+        t = l->next()
+        if l.is(t, "as") {
+            t = l->next()
+            s->add(l.word(t), line, "it is a module", FUNCTION_FORM)
+            t = l->next()
+        }
+        t = l->next()
+        s->from(l, t)
+    } else if l.is(t, "{") {
+        for l.open.len() != 0 && t.kind != Kind.End {
+            t = l->next()
+            if t.kind != Kind.Word {
+                continue
+            }
+            var name: String = l.word(t).clone()
+            t = l->next()
+            if l.is(t, "as") {
+                t = l->next()
+                name = l.word(t).clone()
+            }
+            s->add(name, line, "it is exported by a list, away from its declaration", FUNCTION_FORM)
+        }
+        let after: Lexer = l.clone()
+        t = l->next()
+        if l.is(t, "from") {
+            t = l->next()
+            s->from(l, t)
+        } else {
+            l.* = own after
+        }
+    }
+}
+
+fn (s: mut Script)->add(name: String, line: u32, why: String, fix: String) {
+    s.unread->push(
+        Unread{
+            name: name.clone(),
+            line: line,
+            code: "js-form",
+            why: why.clone(),
+            fix: fix.clone(),
+        },
+    )
+}
+
+// The names between the brackets, each a plain one.
+fn (l: mut Lexer)->parameters() Parameters {
+    var out = Parameters{ .. }
+    var t: Token = l->next()
+    if !l.is(t, "(") {
+        l->stop_at(t.line, "a function without its `(`", "write its parameters after its name")
+        return out
+    }
+    let depth: usize = l.open.len()
+    // Whether a parameter may begin here.
+    var fresh = true
+    t = l->next()
+    for l.open.len() >= depth && t.kind != Kind.End {
+        if l.open.len() == depth && l.is(t, ",") {
+            fresh = true
+        } else {
+            if l.doc != null && l.text[l.doc[0]..<l.doc[1]].contains("@") && out.unread == null {
+                out.unread = Stop{
+                    line: t.line,
+                    why: "it has JSDoc between its brackets",
+                    fix: "write each type in the `/** … */` above the function, as `@param {number} a`",
+                }
+            }
+            if fresh && t.kind == Kind.Word {
+                out.names->push(l.word(t).clone())
+            } else if out.unread == null {
+                var why = "it has a parameter with a default value"
+                var fix = "leave out the default, and write `value ?? 1` in the body for a `{number | null}`"
+                if l.is(t, "...") {
+                    why = "it has a rest parameter, `...`"
+                    fix = "take an array, as `{string[]}`"
+                } else if fresh {
+                    why = "it takes a parameter apart, by `{…}` or `[…]`"
+                    fix = "give each value a parameter of its own"
+                }
+                out.unread = Stop{ line: t.line, why: own why, fix: own fix }
+            }
+            fresh = false
+        }
+        t = l->next()
+    }
+    return out
+}
+
+fn (s: mut Script)->function(name: String, line: u32, waits: bool, given: Parameters, doc: String) {
+    let writable: ?String = unwritable(name)
+    if writable != null {
+        s->add(name, line, writable, "give the function another name")
+        return
+    }
+    for f in s.functions {
+        if f.name == name {
+            return
+        }
+    }
+    if given.unread != null {
+        s->add(name, line, given.unread.why, given.unread.fix)
+        return
+    }
+    if waits {
+        s.unread->push(
+            not_built(name, line, "it is `async`, and Kova can't wait for a promise yet"),
+        )
+        return
+    }
+    let tags: List<Tag> = tags_of(doc)
+    for tag in tags {
+        if tag.kind == TagKind.Other {
+            s->add(
+                name,
+                line,
+                "its JSDoc has `@${tag.name}`, which isn't read",
+                "write `@param {number} a` for each parameter, and `@returns {number}`, with their types",
+            )
+            return
+        }
+    }
+    var params = List<Param>.new()
+    for param in given.names {
+        var found: ?String = null
+        for tag in tags {
+            if tag.kind != TagKind.Param || tag.name.trim_prefix("[").trim_suffix("]") != param {
+                continue
+            }
+            if tag.name.starts_with("[") || tag.type.ends_with("=") {
+                s->add(
+                    name,
+                    line,
+                    "its parameter `${param}` may be left out",
+                    "write `@param {… | null} ${param}`: Kova gives every argument",
+                )
+                return
+            }
+            // Of two for one name, TypeScript takes the first.
+            found = tag.type.clone()
+            break
+        }
+        if found == null || found == "" {
+            s->add(
+                name,
+                line,
+                "its JSDoc doesn't say the type of `${param}`",
+                "write `@param {number} ${param}`, with its type, in a `/** … */` just above the function",
+            )
+            return
+        }
+        let reading: Reading = read_type(found, true, s.names)
+        match reading {
+            Reading.Type => params->push(Param{ name: param.clone(), type: reading.value.clone() })
+            Reading.Nothing => {
+                s->add(
+                    name,
+                    line,
+                    "`${param}` is `{${found}}`, which is no value",
+                    "leave the parameter out",
+                )
+                return
+            }
+            Reading.Not => {
+                s->refuse_type(name, line, "`${param}`", found, reading.refused)
+                return
+            }
+        }
+    }
+    var result: ?Type = null
+    var throws = false
+    var returns = false
+    for tag in tags {
+        if tag.kind == TagKind.Throws {
+            throws = true
+        } else if tag.kind == TagKind.Returns && !returns {
+            returns = true
+            if tag.type == "" {
+                s->add(
+                    name,
+                    line,
+                    "its `@returns` gives no type",
+                    "write `@returns {number}`, with its type, or leave it out if Kova gets nothing",
+                )
+                return
+            }
+            let reading: Reading = read_type(tag.type, false, s.names)
+            match reading {
+                Reading.Type => result = reading.value.clone()
+                Reading.Nothing => {}
+                Reading.Not => {
+                    s->refuse_type(name, line, "its result", tag.type, reading.refused)
+                    return
+                }
+            }
+        }
+    }
+    s.functions->push(
+        Function{
+            name: name.clone(),
+            line: line,
+            params: own params,
+            result: own result,
+            throws: throws,
+        },
+    )
+}
+
+fn (s: mut Script)->refuse_type(
+    name: String,
+    line: u32,
+    what: String,
+    type: String,
+    refused: Refusal,
+) {
+    if refused.later {
+        s.unread->push(not_built(name, line, "${what} is `{${type}}`: ${refused.why}"))
+        return
+    }
+    s.unread->push(
+        Unread{
+            name: name.clone(),
+            line: line,
+            code: "js-type",
+            why: "${what} is `{${type}}`, ${refused.why}",
+            fix: refused.fix.clone(),
+        },
+    )
+}
+
+fn not_built(name: String, line: u32, why: String) Unread {
+    return Unread{
+        name: name.clone(),
+        line: line,
+        code: "not-built",
+        why: why.clone(),
+        fix: "export a function that returns at once for now",
+    }
+}
+
+// Why Kova can't write `js::name(…)`.
+fn unwritable(name: String) ?String {
+    let first: u8 = name.get(0) ?? 0
+    if first >= 'A' && first <= 'Z' {
+        return "a name with a capital first is a type in Kova"
+    }
+    for c in name.bytes() {
+        if c >= 0x80 || c == '$' || c == '\\' {
+            return "a name in Kova has only the letters a to z, digits and `_`"
+        }
+    }
+    if name == "_" || lexer::word_tag(name) != lexer::Tag.Ident {
+        return "`${name}` is a word of Kova's own"
+    }
+    let taken: bool = name == "std" || name == "main"
+    if taken || checked::Type.from_name(name) != null || ast::capability_word(name) != null {
+        return "`${name}` stands for something else in Kova"
+    }
+    return null
+}
+
+enum TagKind implements std::Equality {
+    Param,
+    Returns,
+    Throws,
+    Typedef,
+    Callback,
+    // One that gives the types in another way.
+    Other,
+}
+
+struct Tag {
+    kind: TagKind,
+    // Between the braces, without spaces around it. Empty if there is none.
+    type: String = "",
+    // The word after the type.
+    name: String = "",
+}
+
+// The tags of a JSDoc block that say something of the types, by TypeScript's rules: several may stand on a line, each
+// after a space, and in the text of a tag, one between backquotes on its line is none.
+fn tags_of(doc: String) List<Tag> {
+    let text: String = without_stars(doc)
+    var tags = List<Tag>.new()
+    var at: usize = 0
+    var tagged = false
+    var quoted = false
+    for at < text.len() {
+        let c: u8 = text.bytes()[at]
+        if c == '`' {
+            quoted = !quoted && tagged
+        } else if c == '\n' {
+            quoted = false
+        } else if !quoted && text[at..].starts_with("{@link") {
+            for at < text.len() && !"}\n".contains(text[at..<(at + 1)]) {
+                at += 1
+            }
+            continue
+        } else if c == '@' && !quoted && (at == 0 || " \t\r\n".contains(text[(at - 1)..<at])) {
+            at = read_tag(text, at + 1, mut tags)
+            tagged = true
+            continue
+        }
+        at += 1
+    }
+    return tags
+}
+
+// Without the `*` that each line of a block may begin with.
+fn without_stars(doc: String) String {
+    var text = ""
+    for line in doc.split("\n") {
+        let rest: String = line.trim().trim_prefix("*")
+        text->append("${rest}\n")
+    }
+    return text
+}
+
+// The type that each `@typedef` and `@callback` of the file names, above the place where reading ends or below.
+fn names_of(script: String) Map<String, String> {
+    var out = Map<String, String>.new()
+    if !script.contains("@typedef") && !script.contains("@callback") {
+        return out
+    }
+    let text: String = without_stars(script)
+    var tags = List<Tag>.new()
+    var at: usize = 0
+    for let next = text[at..].index_of("@") {
+        at = read_tag(text, at + next + 1, mut tags)
+    }
+    for tag in tags {
+        if tag.kind == TagKind.Typedef {
+            out->put(tag.name.clone(), tag.type.clone())
+        } else if tag.kind == TagKind.Callback {
+            out->put(tag.name.clone(), "Function")
+        }
+    }
+    return out
+}
+
+// Reads the tag whose name starts at `from`. Gives where the text goes on.
+fn read_tag(text: String, from: usize, tags: mut List<Tag>) usize {
+    var at: usize = word_end(text, from)
+    let kind: TagKind
+    match text[from..<at] {
+        "param", "arg", "argument" => kind = TagKind.Param
+        "returns", "return" => kind = TagKind.Returns
+        "throws", "exception" => kind = TagKind.Throws
+        "typedef" => kind = TagKind.Typedef
+        "callback" => kind = TagKind.Callback
+        "type", "template", "overload" => {
+            tags->push(Tag{ kind: TagKind.Other, name: text[from..<at].clone(), .. })
+            return at
+        }
+        _ => return at
+    }
+    var tag = Tag{ kind: kind, .. }
+    at = blanks_end(text, at)
+    if text[at..].starts_with("{") {
+        let end: usize = braces_end(text, at)
+        tag.type = text[(at + 1)..<end].trim_suffix("}").trim().replace_all("\n", " ")
+        at = blanks_end(text, end)
+    }
+    if kind == TagKind.Param || kind == TagKind.Typedef || kind == TagKind.Callback {
+        let start: usize = at
+        for at < text.len() && !" \t\r\n@".contains(text[at..<(at + 1)]) {
+            at += 1
+        }
+        tag.name = text[start..<at].clone()
+    }
+    tags->push(own tag)
+    return at
+}
+
+fn word_end(text: String, from: usize) usize {
+    var at: usize = from
+    for at < text.len() && is_word(text.bytes()[at]) {
+        at += 1
+    }
+    return at
+}
+
+fn blanks_end(text: String, from: usize) usize {
+    var at: usize = from
+    for at < text.len() && " \t\r\n".bytes().contains(text.bytes()[at]) {
+        at += 1
+    }
+    return at
+}
+
+// After the `}` that closes the `{` at `from`.
+fn braces_end(text: String, from: usize) usize {
+    var depth: usize = 0
+    for i in from..<text.len() {
+        let c: u8 = text.bytes()[i]
+        if c == '{' {
+            depth += 1
+        } else if c == '}' {
+            depth -= 1
+            if depth == 0 {
+                return i + 1
+            }
+        }
+    }
+    return text.len()
+}

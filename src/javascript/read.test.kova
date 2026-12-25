@@ -1,0 +1,255 @@
+import std
+import std::testing
+
+// `create(id: string, title?: string | null, …) => Chart`, with `!` for one that throws, and why a name isn't read.
+fn shown(text: String) String {
+    let s: Script = read(text)
+    var out = List<String>.new()
+    for f in s.functions {
+        var params = List<String>.new()
+        for p in f.params {
+            params->push("${p.name}: ${p.type.brief()}")
+        }
+        var line = "${f.line} ${f.name}(${params.join(", ")})"
+        if f.throws {
+            line->append("!")
+        }
+        if f.result != null {
+            line->append(" ${f.result.brief()}")
+        }
+        out->push(own line)
+    }
+    for u in s.unread {
+        out->push("${u.line} ${u.name}: ${u.code}: ${u.why}")
+    }
+    for i in s.imports {
+        out->push("import ${i.path}")
+    }
+    if s.stop != null {
+        out->push("${s.stop.line} stop: ${s.stop.why}")
+    }
+    return out.join("\n")
+}
+
+fn (t: Type).brief() String {
+    if t.nullable {
+        return "?${t.name}"
+    }
+    return t.name.clone()
+}
+
+test "declarations" {
+    testing::expect(shown(r"""
+        /** @param {HTMLCanvasElement} on @returns {number} */
+        export function width(on) { return on.width / 2; }
+
+        /**
+         * Draws `@param {x} y` on it, {@link here}, at a@b.c.
+         * @param {Chart|null} chart - the {chart}
+         * @param {string []} names
+         * @param {Uint8Array} bytes the rest
+         * @return {bigint | null}
+         * @throws {RangeError} if there are none
+         */
+        export function draw(chart, bytes) {}
+        /** @param {Chart | null} chart @param {string[]} names @returns {Uint8Array} @throws */
+        export function names(chart, names) { return `}${`{}`}/*`; }
+        export function plain() {}
+        """) == """
+            12 draw(chart: ?Chart, bytes: Uint8Array)! ?bigint
+            14 names(chart: ?Chart, names: string[])! Uint8Array
+            15 plain()
+            2 width: js-type: `on` is `{HTMLCanvasElement}`, and Kova has no type for the page's elements yet
+            """)
+}
+
+test "what no function's text may fool" {
+    testing::expect(shown(r"""
+        import "./js/a.js"; import b, { c as d } from './js/b.js';
+        import * as e from "e";
+        const PLAIN = /[/\]}`'"]/g, half = (n) => n / 2 / 1; // export function no() {}
+        const page = `${[1].map((x) => `<b a="}">${x / 2}</b>`)} export function no() {`;
+        if (half) /}/.test("a"); else /[{]/u.exec('\'{');
+        /* export function no() {} */ function hidden() { return { export: 1 }.export / 2; }
+        class A { static #b = 1 / 2; get c() { return this.#b++ / 2; } }
+        async function* wait() { for await (const x of []) /}/.test(x); await import("./js/c.js"); }
+        export function yes() { a: for (;;) break a; return a?.b / c /* } */ - 1 }
+        export { hidden as shown, half }; export * as more from "./js/d.js";
+        """) == """
+            9 yes()
+            10 shown: js-form: it is exported by a list, away from its declaration
+            10 half: js-form: it is exported by a list, away from its declaration
+            10 more: js-form: it is a module
+            import ./js/a.js
+            import ./js/b.js
+            import e
+            import ./js/c.js
+            import ./js/d.js
+            """)
+}
+
+test "a slash that could be either ends the reading" {
+    testing::expect(shown(r"""
+        export function one() {}
+        if (a) {}
+        /b/.test(c);
+        export function two() {}
+        """) == """
+            1 one()
+            3 stop: a `/` that may divide or begin a regular expression
+            """)
+    testing::expect(
+        shown("export function one() {}\nconst a = `b")
+        == "1 one()\n2 stop: a template that isn't closed",
+    )
+    testing::expect(shown("export function one() {").contains("stop: a bracket that isn't closed"))
+}
+
+test "forms that aren't read" {
+    testing::expect(shown(r"""
+        export const add = (a, b) => a + b;
+        export class Chart { static f(a = {}) {} }
+        export default function main() {}
+        export function* each() {}
+        export async function load() {}
+        export function rest(...a) {}
+        export function apart({ a }) {}
+        export function preset(a, b = [1, 2]) {}
+        export function untyped(a) {}
+        /** @param {string} [a] */ export function maybe(a) {}
+        /** @returns */ export function gives() {}
+        export function $on() {}
+        export function match() {}
+        export function Make() {}
+        export function io_open() {}
+        /** @returns {Promise<string>} */ export function later() {} export function main() {}
+        /** @returns {ReadableStream<string>} */ export function feed() {}
+        /** @param {AbortSignal} a */ export function stop(a) {}
+        /** @param {(a: number) => void} a */ export function call(a) {}
+        """) == """
+            1 add: js-form: it is a value, not an `export function`
+            2 Chart: js-form: it is a class
+            3 main: js-form: it is the file's `export default`
+            4 each: js-form: it is a generator, `function*`, whose values Kova can't ask for
+            5 load: not-built: it is `async`, and Kova can't wait for a promise yet
+            6 rest: js-form: it has a rest parameter, `...`
+            7 apart: js-form: it takes a parameter apart, by `{…}` or `[…]`
+            8 preset: js-form: it has a parameter with a default value
+            9 untyped: js-form: its JSDoc doesn't say the type of `a`
+            10 maybe: js-form: its parameter `a` may be left out
+            11 gives: js-form: its `@returns` gives no type
+            12 $on: js-form: a name in Kova has only the letters a to z, digits and `_`
+            13 match: js-form: `match` is a word of Kova's own
+            14 Make: js-form: a name with a capital first is a type in Kova
+            15 io_open: js-form: `io_open` stands for something else in Kova
+            16 later: not-built: its result is `{Promise<string>}`: Kova can't wait for a promise yet
+            16 main: js-form: `main` stands for something else in Kova
+            17 feed: not-built: its result is `{ReadableStream<string>}`: Kova can't read a stream yet
+            18 stop: not-built: `a` is `{AbortSignal}`: Kova has no signal to give yet
+            19 call: js-type: `a` is `{(a: number) => void}`, and no function goes from Kova to JavaScript
+            """)
+}
+
+test "what TypeScript would read otherwise is an error, or is read as it does" {
+    testing::expect(shown(r"""
+        /** @typedef {Name | null} Maybe */
+        /** @typedef {{ a: number }} Options @typedef {HTMLElement} Panel */
+        /** @param {Name} a */ export function name(a) {}
+        /** @param {Maybe} a */ export function maybe(a) {}
+        /** @param {Call} a */ export function call(a) {}
+        /** @param {Options} a @param {Panel} b @returns {Uint8Array<ArrayBuffer>} */ export function fine(a, b) {}
+        /** @type {() => number} */ export function typed() {}
+        /** @template T @param {T} a */ export function same(a) {}
+        /** @param {number} a */ export function inner(/** @type {string} */ a) {}
+        /** @param {(string | null)} a @param {number} a @returns {bigint} @returns {string} */ export function twice(a) {}
+        /** By x@returns.com. An { and a ` of `@returns {string}`.
+         * @returns {boolean} */ export function text() {}
+        import { "a b" as c } from "./js/c.js"; a.import("./b.js");
+        /** @typedef {string} Name @callback Call */
+        """) == """
+            6 fine(a: Options, b: Panel) Uint8Array
+            10 twice(a: ?string) bigint
+            12 text() boolean
+            3 name: js-type: `a` is `{Name}`, a name for `{string}`
+            4 maybe: js-type: `a` is `{Maybe}`, a name for `{Name | null}`
+            5 call: js-type: `a` is `{Call}`, and no function goes from Kova to JavaScript
+            7 typed: js-form: its JSDoc has `@type`, which isn't read
+            8 same: js-form: its JSDoc has `@template`, which isn't read
+            9 inner: js-form: it has JSDoc between its brackets
+            import ./js/c.js
+            """)
+}
+
+test "spaces and escapes" {
+    testing::expect(
+        shown(
+            "/** @returns {number} */\nexport\u{A0}function f() { return\u{3000}/'/ }\r\nexport function g() {}\r\n",
+        )
+        == "2 f() number\n3 g()",
+    )
+    testing::expect(shown("export function \\u{61}b() {}").contains("a name in Kova has only"))
+    testing::expect(shown("let a\\u{") == "")
+}
+
+test "nothing of js.js leaves its comment" {
+    let s: Script = read(
+        "export { x as \"a\\\npub fn evil() {}\" };\n/** @param {'a\tb'} a */ export function f(a) {}",
+    )
+    let text: String = s.kova(1)
+    testing::expect(!text.contains("\npub fn evil"))
+    let unread: ?Unread = why_unread(text, "f")
+    testing::expect(unread != null && unread.fix == "write `{string}`")
+}
+
+test "types that aren't read say what to write" {
+    for row in [
+        "any => write its class",
+        "Object => says nothing",
+        "string | number => write a function for each type",
+        "string | undefined => write `| null`",
+        "\"a\" | \"b\" => write `{string}`",
+        "?string => write `{string | null}`",
+        "Map => give it a name",
+        "Array<string> => write `{string[]}`",
+        "Chart[] => an array that Kova has no form",
+        "{ a: number } => an object whose fields",
+        "Intl.NumberFormat => give it one, by",
+        "int => write `{number}`",
+        "null => never anything else",
+    ] {
+        let cut: ?std::Cut = row.cut(" => ")
+        if cut == null {
+            panic("a row without its words")
+        }
+        let s: Script = read("/** @returns {${cut.before}} */ export function f() {}")
+        testing::expect(s.unread.len() == 1 && s.unread[0].code == "js-type")
+        testing::expect("${s.unread[0].why}: ${s.unread[0].fix}".contains(cut.after))
+    }
+}
+
+test "the module stands on the lines of js.js" {
+    let s: Script = read(r"""
+        /** @param {Chart | null} chart @param {string} endRow @returns {number | null} @throws */
+        export function rows(chart, endRow) {}
+
+        /** @returns {Float32Array} */
+        export function heights() {}
+        """)
+    let text: String = s.kova(2)
+    var at: usize = 0
+    for line in text.lines() {
+        at += 1
+        if at == 2 {
+            testing::expect(
+                line
+                == "pub fn rows(chart: ?Chart, end_row: String) ?f64!Error { return std::Js.maybe((try std::Js.attempt([Chart.or_null(chart), std::Js.text_view(end_row)], 2, 0, \"rows\", Error.of)), std::Js.given_number) }",
+            )
+        } else if at == 5 {
+            testing::expect(
+                line
+                == "pub fn heights() List<f32> { return std::Js.given_list<f32>(std::Js.call([0], 2, 1, \"heights\")[0], 2) }",
+            )
+        }
+    }
+    testing::expect(text.contains("struct Chart") && !text.contains("List<Chart>"))
+}

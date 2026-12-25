@@ -12,6 +12,7 @@ import std::fs
 import std::mem
 import std::path
 import kova_compiler::diag
+import kova_compiler::javascript
 import kova_compiler::target
 
 // One `.kova` file of the package, or of one of its dependencies.
@@ -38,6 +39,8 @@ pub struct File {
     pub text: ?String = null,
     // It is what a build adds for a package's `export js fn`s, and sees the private names of `std`.
     pub wraps_js: bool = false,
+    // Of the module made of a `js.js`: what `app.js` calls its functions by.
+    pub calls: ?String = null,
 }
 
 // The file's text. `dir` is the directory given.
@@ -497,8 +500,107 @@ fn (t: Tree).manifest_module(m: Manifest, first: usize, out: mut List<File>) {
             package: t.package,
             text: m.module_text(),
             wraps_js: false,
+            ..
         },
     )
+}
+
+// Adds the module that `import js` names, which the compiler makes of the package's `js.js`, if there is one.
+fn (t: Tree).js_module(
+    m: Manifest,
+    first: usize,
+    diags: mut diag::DiagnosticList,
+    out: mut List<File>,
+    io: std::Io,
+) !std::IoError {
+    if out.len() == first {
+        return
+    }
+    let found: ?fs::Stat = try fs::stat(t.at("js.js"), io)
+    if found == null || found.kind != fs::Kind.File {
+        return
+    }
+    let text: String = try read_file(t.at("js.js"), io)
+    let script: javascript::Script = javascript::read(text)
+    var name: ?String = null
+    if t.dep {
+        name = m.name.clone()
+    } else {
+        m.check_script(text, script, mut diags)
+    }
+    // The runtime's own functions are module 0.
+    let number: u32 = (t.package ?? 0) + 1
+    let read: String
+    if t.base.len() == 0 {
+        read = "js.js"
+    } else {
+        read = "${t.base}/js.js"
+    }
+    out->push(
+        File{
+            path: "${t.label}js.js",
+            label_len: t.label.len(),
+            read: own read,
+            module: javascript::module_path(name),
+            root: false,
+            package: t.package,
+            text: script.kova(number),
+            wraps_js: true,
+            calls: script.calls(number),
+        },
+    )
+}
+
+// The files below `js/` that go with the `js.js` in `dir`, by their paths from there.
+pub fn script_files(dir: String, io: std::Io) List<String>!std::IoError {
+    var out = List<String>.new()
+    var waiting = List<String>.new()
+    if try is_dir(join(dir, "js"), io) {
+        waiting->push("js")
+    }
+    for let at = waiting->pop() {
+        for name in try names(join(dir, at), fs::Kind.File, io) {
+            if !name.starts_with(".") {
+                out->push("${at}/${name}")
+            }
+        }
+        for name in try names(join(dir, at), fs::Kind.Dir, io) {
+            if !name.starts_with(".") {
+                waiting->push("${at}/${name}")
+            }
+        }
+    }
+    out->sort()
+    return out
+}
+
+// What is wrong with the package's `js.js`, whatever Kova uses of it.
+fn (m: Manifest).check_script(
+    text: String,
+    script: javascript::Script,
+    diags: mut diag::DiagnosticList,
+) {
+    if m.targets != null && !m.targets.listed.contains(target::BROWSER_WASM) {
+        diags->add(
+            m.src,
+            m.targets.at,
+            "manifest-value",
+            "the package has a `js.js`, and none of its `targets` runs JavaScript",
+            "add `\"browser-wasm\"` to `targets`, or remove `js.js`",
+        )
+    }
+    let src = diag::Source.init("js.js", text.clone())
+    for i in script.imports {
+        if (i.path.starts_with(".") && !i.path.starts_with("./js/")) || i.path.contains("/../") {
+            diags->add(
+                src,
+                i.at,
+                "js-import",
+                "`${i.path}` is outside `js/`: a build copies `js.js` and the folder `js/` beside it, and nothing else",
+                "move the file into `js/`, and import it as `./js/${path::basename(i.path)}`",
+            )
+        }
+    }
 }
 
 // The directories directly in `cmd/`, ordered by output name rather than
@@ -696,6 +798,7 @@ pub fn local_files(
         try t.program(name, mut layout, mut diags, mut out, io)
     }
     t.manifest_module(m, 0, mut out)
+    try t.js_module(m, 0, mut diags, mut out, io)
     var unread_programs = false
     for name in try program_names(dir, io) {
         unread_programs = unread_programs || !selected.contains(name)
@@ -803,6 +906,7 @@ pub fn (d: Found).append(
     let t: Tree = d.tree(id)
     try t.tree(d.manifest, mut layout, mut diags, mut out, io)
     t.manifest_module(d.manifest, first, mut out)
+    try t.js_module(d.manifest, first, mut diags, mut out, io)
 }
 
 // All non-test `.kova` files of the selected dependency `d`, package `id`.

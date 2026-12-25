@@ -233,6 +233,8 @@ struct ProgramProduct {
     library: bool,
     // What a library for JavaScript exports.
     javascript: ?js::Library,
+    // Each `js.js` that a build for a page calls.
+    scripts: List<PageScript>,
     warnings: String,
     name: String,
     module: checked::Module,
@@ -241,6 +243,11 @@ struct ProgramProduct {
     checks: bool,
     use_packs: bool,
     code: CodeReuse,
+}
+
+// Whether a script goes with the module, `app.js`.
+fn (p: ProgramProduct).for_page() bool {
+    return p.javascript != null || p.scripts.len() != 0
 }
 
 struct ProgramCheck {
@@ -416,8 +423,8 @@ fn run_programs(
     if primary != null && primary.library {
         let suffix: String = host::shared_suffix(opts.build_target().os)
         names->append(["lib${primary.name}.a", "lib${primary.name}.${suffix}", "${primary.name}.h"])
-    } else if primary != null && primary.javascript != null {
-        names->append(js::FILES)
+    } else if primary != null && primary.for_page() {
+        names->append(page_outputs(primary.javascript != null, primary.scripts))
     } else if primary != null {
         names->push(primary.name.clone())
     }
@@ -794,6 +801,10 @@ fn (out: mut ProgramCheck)->check_program(
                     out.candidate = own candidate
                 }
             }
+            var scripts = List<PageScript>.new()
+            if command == "build" && trial.build_for.is_browser() {
+                scripts = try page_scripts(trial.dir, trial.local, texts, io)
+            }
             var wrapped: ?CheckInput = null
             if attempt.javascript != null && command == "build" {
                 wrapped = trial.clone()
@@ -840,8 +851,19 @@ fn (out: mut ProgramCheck)->check_program(
                     return print_refusal("the wrappers of `export js fn`s", chosen.name, io)
                 }
                 made.warnings = own warnings
+                made.scripts = own scripts
                 out.product = own made
                 return 0
+            }
+            if scripts.len() != 0 && (attempt.origins.foreign || resolved.programs.focused()) {
+                let why: String
+                if attempt.origins.foreign {
+                    why = "has C and a `js.js`, and a build for a page has one of them so far"
+                } else {
+                    why = "calls a `js.js`, and only the program in the package's root module can so far"
+                }
+                stderr::print("error[not-built]: `${chosen.name}` ${why}\n", io)
+                return 1
             }
             let m: ?checked::Module = own attempt.module
             if m == null {
@@ -861,6 +883,7 @@ fn (out: mut ProgramCheck)->check_program(
             out.product = ProgramProduct{
                 library: library,
                 javascript: null,
+                scripts: own scripts,
                 warnings: own warnings,
                 name: own chosen.name,
                 module: own m,
@@ -1423,8 +1446,8 @@ fn (p: mut ProgramProduct)->build_image(
         mut receipt,
         io,
     )
-    if status == 0 && p.javascript != null && outputs != null {
-        return write_script(p.javascript, name, outputs, started, opts, io)
+    if status == 0 && p.for_page() && outputs != null {
+        return write_script(p.javascript, p.scripts, name, outputs, started, opts, io)
     }
     if status == 0 && opts.spills != null {
         if !try write_spill_report(opts.spills, mut pipeline.native.emitter.spills, io) {

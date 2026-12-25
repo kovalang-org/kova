@@ -1,12 +1,12 @@
 ---
 id: javascript
-title: Functions for JavaScript
+title: JavaScript
 section: language
-summary: export js fn, what crosses between Kova and a web page, handles, thrown errors, promises, locks, and names
-aliases: [js, browser, page, web, wasm, typescript, promise, es module, export js]
+summary: export js fn for a page to call, js.js for Kova to call JavaScript, what crosses between Kova and a web page, handles, thrown errors, promises, locks, and names
+aliases: [js, browser, page, web, wasm, typescript, promise, es module, export js, import js, js.js, jsdoc]
 ---
 
-# Functions for JavaScript
+# JavaScript
 
 - [Exports](#exports): Declare what a page calls.
 - [The Module](#the-module): What `kova build` writes, and how a page loads it.
@@ -15,8 +15,12 @@ aliases: [js, browser, page, web, wasm, typescript, promise, es module, export j
 - [Errors and Panics](#errors-and-panics): What a call throws.
 - [Waiting](#waiting): `io` makes a call a `Promise`; a `lock` needs it.
 - [Names](#names): Which names are taken.
+- [Calling JavaScript](#calling-javascript): `js.js`, its JSDoc types, and `import js`.
+- [Types of js.js](#types-of-jsjs): Which JSDoc type is what in Kova.
+- [What Is Read](#what-is-read): The forms of a function that Kova can call.
+- [Where It Runs](#where-it-runs): What a build writes, and what a test does.
 
-A web page calls Kova through `export js fn`. `kova check` reads and checks these functions today, on every target the package lists. `kova build --target=browser-wasm` isn't open yet, and says so: what it writes is described here as it will be. A package for a page has `targets = ["browser-wasm"]` in `kova.toml`.
+A web page calls Kova through `export js fn`, and Kova calls JavaScript through [`js.js`](#calling-javascript). `kova check` reads and checks both today, on every target the package lists. `kova build --target=browser-wasm` isn't open yet, and says so: what it writes is described here as it will be. A package for a page has `targets = ["browser-wasm"]` in `kova.toml`.
 
 ## Exports
 
@@ -177,3 +181,92 @@ export js fn best(game: Game) u32 {
 - An export is a method of what `instantiate()` gives, so a word JavaScript reserves is fine: `notes.delete(id)`.
 - `main`, `then`, `constructor`, `__proto__`, `instantiate`, `free` and `memory` are taken (`export-name`).
 - Two `export js fn`s of one name in a package are an error, whatever their modules, and so are two structs of one name that JavaScript gets objects of. So is a struct called `Promise`, `Error`, `AbortSignal`, `ArrayBuffer`, `Symbol`, `Library` or as one of the number arrays.
+
+## Calling JavaScript
+
+A package has one ordinary JavaScript file `js.js`, beside its `kova.toml`. `import js` makes its exported functions `js::name(…)`, and the JSDoc block above each is its declaration:
+
+```js js.js
+import { Chart } from "./js/chart.js";
+
+/** @typedef {HTMLElement} Panel */
+
+/** @param {string} id  @returns {Panel | null} */
+export function find(id) {
+    return document.getElementById(id);
+}
+
+/** @param {Panel} panel  @returns {number} */
+export function width(panel) {
+    return panel.getBoundingClientRect().width;
+}
+
+/**
+ * @param {Panel} panel
+ * @param {Float64Array} values
+ * @returns {Chart}
+ * @throws {RangeError} if there are no values
+ */
+export function draw(panel, values) {
+    return new Chart(panel, values);
+}
+```
+
+```kova
+import js
+
+struct Report {
+    chart: js::Chart,
+    wide: f64,
+}
+
+export js fn report(id: String, sales: []f64) ?Report!js::Error {
+    let panel: ?js::Panel = js::find(id)
+    if panel == null {
+        return null
+    }
+    let chart: js::Chart = try js::draw(panel, sales)
+    return Report{ chart: own chart, wide: js::width(panel) }
+}
+```
+
+- **The types are checked in Kova**, as at any call. Kova never reads a body: `tsc --checkJs` and editors check those against the same JSDoc.
+- **What a function gives is checked when it returns.** A value of another type than its JSDoc says is a panic that names the function.
+- **`@throws` makes the result `T!js::Error`**, with the `name` and `message` of what was thrown. A throw from a function without it is a panic, whose `cause` in JavaScript is what was thrown.
+- **An object is a handle,** as `js::Chart`: Kova holds it and never looks inside. It moves like any value of Kova's, `clone()` gives a second handle to the same object, and JavaScript may collect the object once each handle is dropped. If the object needs a `destroy()`, export a function that calls it.
+- **No function goes to JavaScript.** Write the listener in `js.js`, and a function there that gives what it noted.
+- `js::` names stay inside the package: a `pub` declaration that other packages see can't name one (`js-in-pub`). Hold the handle in a private field of your own struct.
+- During a call JavaScript may not call the same module back: that throws an error in JavaScript.
+
+## Types of js.js
+
+| JSDoc | Kova |
+|---|---|
+| `{number}`, `{bigint}`, `{boolean}` | `f64`, `i64`, `bool`. A `bigint` outside `i64` is a panic |
+| `{string}` | `String`, copied |
+| `{Uint8Array}` | parameter `[]u8`, result `List<u8>`, copied |
+| `{Float32Array}`, `{Int32Array}` and the other number arrays | the same of `f32`, `i32` and so on |
+| `{string[]}`, `{number[]}` | parameter `[]String`, `[]f64`, result `List<String>`, `List<f64>`, copied |
+| `{Chart}`, any other name with a capital | `js::Chart`, a handle |
+| `{T \| null}` of any of these | `?T`. In a result, `undefined` is null too |
+| no `@returns`, or `{void}` | nothing |
+
+- `any`, `Object`, a choice such as `{string \| number}`, callbacks, records and arrays of objects are `js-type`, with what to write.
+- For an element of the page (`HTMLElement`, `SVGElement` and their kinds) give the type a name of your own by `@typedef`, as `Panel` above. The same goes for the few names that Kova reads otherwise, as `Map`. Where a `@typedef` names text, a number or a choice, write that type itself in place of the name.
+- `Promise`, `ReadableStream`, `AbortSignal` and an `async function` are `not-built`.
+
+## What Is Read
+
+Kova reads `export function name(a, b)` with plain parameters, and the `/** … */` just above it. Each parameter needs a `@param {type} name`. Other forms may stand in `js.js`, and are an error only where Kova calls the name (`js-form`): `export const f = …`, `export { f }`, a default value, `...rest`, `{ a }`, a generator, a class, a JSDoc `@type`, `@template` or `@overload`.
+
+- A function is called by its name as written, `js::createChart`. A parameter's name is in snake_case in Kova.
+- A name that starts with a capital or that Kova uses itself, as `match`, `main` or `io`, can't be called: rename the function.
+- A `/` can divide or begin a regular expression, and after a `}` only a full parser could say which. Reading `js.js` ends there. Functions above that line work; for one below it the error names the line: put a `;` before the regular expression, or move it into a function.
+- `js.js` may import files in the folder `js/` beside it, a library's own included, as `"./js/chart.js"`. Another path is `js-import`. A bare name, as `"chart.js"`, is left as it is for the page's import map or bundler.
+
+## Where It Runs
+
+- **A program with a `main` that calls a `js.js`** builds to `app.wasm` and an `app.js` that starts it: `<script type="module" src="app.js"></script>`. Its tasks may call JavaScript, and other tasks go on only once such a call has returned. A library has the three files [above](#the-module).
+- Beside them, `js/PACKAGE/` holds the package's `js.js` and its folder `js/`, unchanged. A dependency's stand in a folder of their own.
+- `kova check` checks the calls on every target the package lists, and `targets` must have `browser-wasm`. Only a page has JavaScript: a program or a test on a computer that gets to such a call panics.
+- `not-built`: `js.js` together with C, and in a program of `cmd/`.

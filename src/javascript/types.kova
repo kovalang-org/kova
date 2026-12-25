@@ -1,0 +1,356 @@
+//! What a type of a JSDoc block is in Kova. The rows are those of `tables/javascript.kova`, read from JavaScript's
+//! side.
+
+import std
+import std::ascii
+
+pub enum Shape implements std::Equality {
+    Number,
+    BigInt,
+    Boolean,
+    Text,
+    // Numbers.
+    Array,
+    Texts,
+    // Any other object, which Kova holds and never looks into.
+    Handle,
+}
+
+pub struct Type {
+    pub shape: Shape,
+    // As JSDoc writes it, without `| null`.
+    pub name: String,
+    pub nullable: bool = false,
+}
+
+enum Reading {
+    Type {
+        value: Type,
+    },
+    // `void`.
+    Nothing,
+    Not {
+        refused: Refusal,
+    },
+}
+
+struct Refusal {
+    why: String,
+    fix: String = "",
+    // It will be read one day.
+    later: bool = false,
+}
+
+// The arrays of numbers. A `number[]` is one of `f64`.
+const ARRAYS: [12]String = [
+    "Uint8Array u8",
+    "Uint8ClampedArray u8",
+    "Uint16Array u16",
+    "Uint32Array u32",
+    "BigUint64Array u64",
+    "Int8Array i8",
+    "Int16Array i16",
+    "Int32Array i32",
+    "BigInt64Array i64",
+    "Float32Array f32",
+    "Float64Array f64",
+    "number[] f64",
+]
+
+// `names` are the file's `@typedef`s.
+fn read_type(given: String, parameter: bool, names: Map<String, String>) Reading {
+    let written: String = without_brackets(given)
+    var nullable = false
+    var name = ""
+    var others: usize = 0
+    for part in parts(written) {
+        if part == "null" {
+            nullable = true
+        } else {
+            // `Uint8Array<ArrayBuffer>` is how TypeScript says that no other thread changes it.
+            name = part.trim_suffix("<ArrayBuffer>").trim_suffix("<ArrayBufferLike>").clone()
+            others += 1
+        }
+    }
+    if others == 0 {
+        return no(
+            "which is never anything else",
+            "write what it is when it isn't null, as `{string | null}`",
+        )
+    }
+    if others > 1 {
+        if written.contains("undefined") {
+            return no(
+                "and Kova has null alone",
+                "write `| null`: `undefined` counts as null in a result",
+            )
+        }
+        if written.contains("\"") || written.contains("'") {
+            return no("a choice between texts", "write `{string}`, and check it in the body")
+        }
+        return no(
+            "one of several types, and a value of Kova's has one type",
+            "write a function for each type",
+        )
+    }
+    if name == "void" || name == "undefined" {
+        return Reading.Nothing
+    }
+    let shape: Shape
+    match name {
+        "number" => shape = Shape.Number
+        "bigint" => shape = Shape.BigInt
+        "boolean" => shape = Shape.Boolean
+        "string" => shape = Shape.Text
+        "string[]" => shape = Shape.Texts
+        _ => {
+            if item_of(name) != null {
+                shape = Shape.Array
+            } else {
+                let refused: ?Refusal = refusal(name, parameter)
+                if refused != null {
+                    return Reading.Not{ refused: own refused }
+                }
+                if names_value(name, names, 0) {
+                    let value: String = names.get(name) ?? ""
+                    let reading: Reading = read_type(value, parameter, Map<String, String>.new())
+                    match reading {
+                        Reading.Not => return reading
+                        _ => return no("a name for `{${value}}`", "write `{${value}}`")
+                    }
+                }
+                shape = Shape.Handle
+            }
+        }
+    }
+    return Reading.Type{ value: Type{ shape: shape, name: own name, nullable: nullable } }
+}
+
+fn no(why: String, fix: String) Reading {
+    return Reading.Not{ refused: Refusal{ why: why.clone(), fix: fix.clone(), .. } }
+}
+
+// Whether a `@typedef` gives `name` to a value, as text, and not to an object. One may name another.
+fn names_value(name: String, names: Map<String, String>, depth: usize) bool {
+    let named: ?String = names.get(name)
+    if named == null || named == "" || depth > names.len() {
+        return false
+    }
+    for part in parts(without_brackets(named)) {
+        let first: u8 = part.get(0) ?? 0
+        let word: String = part[..<word_end(part, 0)]
+        if (
+            (
+                first >= 'a'
+                && first <= 'z'
+                && word != "object"
+                && word != "import"
+                && word != "typeof"
+            )
+            || (first != '{' && !is_word(first))
+            || (first >= '0' && first <= '9')
+            || part == "Function"
+            || item_of(part) != null
+            || names_value(part, names, depth + 1)
+        ) {
+            return true
+        }
+    }
+    return false
+}
+
+// Without a `(` and `)` around all of it.
+fn without_brackets(type: String) String in type {
+    let text: String = type.trim()
+    if !text.starts_with("(") || !text.ends_with(")") {
+        return text
+    }
+    var depth: usize = 0
+    for i, c in text.bytes() {
+        if c == '(' {
+            depth += 1
+        } else if c == ')' {
+            depth -= 1
+            if depth == 0 && i + 1 != text.len() {
+                return text
+            }
+        }
+        if depth == 0 {
+            break
+        }
+    }
+    return without_brackets(text[1..<(text.len() - 1)])
+}
+
+// What stands between the `|`s that are in no brackets and no quotes.
+fn parts(written: String) List<String> {
+    var out = List<String>.new()
+    var depth: usize = 0
+    var quote: u8 = 0
+    var from: usize = 0
+    for i, c in written.bytes() {
+        if quote != 0 {
+            if c == quote {
+                quote = 0
+            }
+        } else if c == '"' || c == '\'' || c == '`' {
+            quote = c
+        } else if c == '(' || c == '{' || c == '[' || c == '<' {
+            depth += 1
+        } else if (c == ')' || c == '}' || c == ']' || c == '>') && depth != 0 {
+            depth -= 1
+        } else if c == '|' && depth == 0 {
+            out->push(written[from..<i].trim().clone())
+            from = i + 1
+        }
+    }
+    out->push(written[from..].trim().clone())
+    return out
+}
+
+// The number that an array of the type holds, as Kova writes it.
+pub fn item_of(name: String) ?String {
+    for row in ARRAYS {
+        let words: ?std::Cut = row.cut(" ")
+        if words != null && words.before == name {
+            return words.after.clone()
+        }
+    }
+    return null
+}
+
+// Why it is no row of the table, or null for a name that stands for an object.
+fn refusal(name: String, parameter: bool) ?Refusal {
+    let base: String = name[..<(name.index_of("<") ?? name.len())]
+    if base == "Promise" {
+        return Refusal{ why: "Kova can't wait for a promise yet", later: true, .. }
+    }
+    if base == "ReadableStream" {
+        return Refusal{ why: "Kova can't read a stream yet", later: true, .. }
+    }
+    if base == "AbortSignal" && parameter {
+        return Refusal{ why: "Kova has no signal to give yet", later: true, .. }
+    }
+    if (
+        name == "Element"
+        || (
+            name.ends_with("Element")
+            && (name.starts_with("HTML") || name.starts_with("SVG") || name.starts_with("MathML"))
+        )
+    ) {
+        return Refusal{
+            why: "and Kova has no type for the page's elements yet",
+            fix: "give it a name of your own, by `/** @typedef {${name}} Panel */` in `js.js`, and write `{Panel}`: Kova holds that as a `js::Panel`",
+            ..
+        }
+    }
+    match name {
+        "any", "unknown", "*", "Object", "object", "{}" => {
+            return Refusal{
+                why: "which says nothing of the value",
+                fix: "write what it is; for an object that Kova only holds, write its class, or a name you give it by `/** @typedef {object} Panel */`",
+                ..
+            }
+        }
+        "Function" => return function_refusal()
+        "String", "Number", "Boolean", "BigInt" => {
+            return Refusal{
+                why: "the object, not the value",
+                fix: "write `{${ascii::lower(name)}}`",
+                ..
+            }
+        }
+        "int", "integer", "float", "double" => {
+            return Refusal{ why: "which JavaScript doesn't have", fix: "write `{number}`", .. }
+        }
+        "bool" => {
+            return Refusal{ why: "which JavaScript doesn't have", fix: "write `{boolean}`", .. }
+        }
+        "str" => return Refusal{ why: "which JavaScript doesn't have", fix: "write `{string}`", .. }
+        "Array", "Array<number>" => {
+            return Refusal{
+                why: "which isn't read",
+                fix: "write `{number[]}`, `{string[]}` or `{Uint8Array}`",
+                ..
+            }
+        }
+        "Array<string>" => return Refusal{ why: "which isn't read", fix: "write `{string[]}`", .. }
+        "bigint[]" => return Refusal{ why: "which isn't read", fix: "write `{BigInt64Array}`", .. }
+        "Error",
+        "List",
+        "Map",
+        "Set",
+        "Stream",
+        "Box",
+        "Option",
+        "Result",
+        "Ptr",
+        "AnyPtr",
+        "Self" => {
+            return Refusal{
+                why: "a name that Kova reads as another type",
+                fix: "give it a name of your own, by `/** @typedef {${name}} Table */` in `js.js`, and write `{Table}`",
+                ..
+            }
+        }
+        _ => {}
+    }
+    if (
+        name.starts_with("?") || name.starts_with("!") || name.ends_with("?") || name.ends_with("!")
+    ) {
+        let bare: String = name.trim_prefix("?").trim_prefix("!").trim_suffix("?").trim_suffix("!")
+        var fix = "write `{${bare}}`"
+        if name.contains("?") {
+            fix = "write `{${bare} | null}`"
+        }
+        return Refusal{ why: "which isn't read", fix: own fix, .. }
+    }
+    if name.contains("=>") || name.starts_with("function") {
+        return function_refusal()
+    }
+    if name.ends_with("]") {
+        return Refusal{
+            why: "an array that Kova has no form for",
+            fix: "give an array of numbers or of text, or an object with a function for each thing Kova reads of it",
+            ..
+        }
+    }
+    if name.starts_with("{") || base == "Record" || base == "Array" || base == "Partial" {
+        return Refusal{
+            why: "an object whose fields Kova can't read",
+            fix: "give each value by a parameter or a function of its own",
+            ..
+        }
+    }
+    if name.starts_with("\"") || name.starts_with("'") || name.starts_with("`") {
+        return Refusal{ why: "a fixed text", fix: "write `{string}`", .. }
+    }
+    let first: u8 = name.get(0) ?? 0
+    var plain: bool = first >= 'A' && first <= 'Z'
+    for c in name.bytes() {
+        plain = plain && is_word(c) && c < 0x80 && c != '$' && c != '\\'
+    }
+    if plain {
+        return null
+    }
+    if first >= 'a' && first <= 'z' && word_end(name, 0) == name.len() {
+        return Refusal{
+            why: "which is no type of JavaScript's, and a class starts with a capital",
+            fix: "write `{number}`, `{string}`, `{boolean}`, or the name of a class",
+            ..
+        }
+    }
+    return Refusal{
+        why: "which is no plain name",
+        fix: "give it one, by `/** @typedef {${name}} Thing */` in `js.js`, and write `{Thing}`",
+        ..
+    }
+}
+
+fn function_refusal() Refusal {
+    return Refusal{
+        why: "and no function goes from Kova to JavaScript",
+        fix: "write the function in `js.js`, and give Kova what it was called with by a function of its own",
+        ..
+    }
+}

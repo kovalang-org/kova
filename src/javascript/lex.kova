@@ -1,0 +1,414 @@
+//! The tokens of a JavaScript module, as far as the declarations of a `js.js` need them: a string, a template, a
+//! regular expression and a comment each end where JavaScript ends them, whatever brackets they hold.
+//!
+//! One question has no answer in the characters alone: whether a `/` divides or begins a regular expression. The token
+//! before it tells, but after a `}`, which may end a block or a value. There the reader stops, as a wrong guess could
+//! take the code that follows for text. What it read before is right.
+
+import std
+import std::math
+
+enum Kind implements std::Equality {
+    // A name or a word of the language.
+    Word,
+    // One character, or `=>`, `?.`, `...`, `++`, `--`.
+    Mark,
+    String,
+    // Any other value: a number, a regular expression, or a template or a part of one.
+    Value,
+    End,
+}
+
+struct Token {
+    kind: Kind,
+    start: usize,
+    end: usize,
+    line: u32,
+}
+
+// Why the rest of a file can't be read.
+pub struct Stop {
+    pub line: u32,
+    pub why: String,
+    pub fix: String,
+}
+
+// What a `/` after the last token is.
+enum Slash implements std::Equality {
+    Divides,
+    Pattern,
+    Unknown,
+}
+
+// A bracket that is open.
+enum Open implements std::Equality {
+    Plain,
+    // The `(` after `if`, `while`, `for` or `with`: what follows its `)` is a statement.
+    Control,
+    // The `${` of a template, whose text goes on after its `}`.
+    Template,
+}
+
+struct Lexer {
+    text: String,
+    at: usize = 0,
+    line: u32 = 1,
+    slash: Slash = Slash.Pattern,
+    open: List<Open> = List<Open>.new(),
+    // The last word was `if`, `while`, `for` or `with`, or an `await` after `for`.
+    control: bool = false,
+    // The last token was a `.` or `?.`, so a word after it is a name.
+    member: bool = false,
+    // The `/** … */` just before the last token.
+    doc: ?[2]usize = null,
+    stop: ?Stop = null,
+}
+
+// After these a value begins, so a `/` begins a regular expression.
+const BEFORE_VALUE: String = " return typeof instanceof in new delete void throw case do else await yield extends default "
+
+fn is_word(c: u8) bool {
+    return (
+        (c >= 'a' && c <= 'z')
+        || (c >= 'A' && c <= 'Z')
+        || (c >= '0' && c <= '9')
+        || c == '_'
+        || c == '$'
+        || c == '\\'
+        || c >= 0x80
+    )
+}
+
+fn is_digit(c: ?u8) bool {
+    return c != null && c >= '0' && c <= '9'
+}
+
+fn (l: Lexer).peek(ahead: usize) u8 {
+    return l.text.get(l.at + ahead) ?? 0
+}
+
+fn (l: Lexer).word(t: Token) String in l {
+    return l.text[t.start..<t.end]
+}
+
+// Whether `t` is the word or the mark `text`.
+fn (l: Lexer).is(t: Token, text: String) bool {
+    return (t.kind == Kind.Word || t.kind == Kind.Mark) && l.word(t) == text
+}
+
+fn (l: mut Lexer)->stop_at(line: u32, why: String, fix: String) {
+    if l.stop == null {
+        l.stop = Stop{ line: line, why: why.clone(), fix: fix.clone() }
+    }
+    l.at = l.text.len()
+}
+
+// The bytes of the space or the line's end at `at`, 0 if there is none. Some spaces take more than one.
+fn (l: Lexer).space() usize {
+    let next: u8 = l.peek(1)
+    let last: u8 = l.peek(2)
+    match l.peek(0) {
+        ' ', '\t', '\n', '\r', 0x0B, 0x0C => return 1
+        0xC2 => {
+            if next == 0xA0 {
+                return 2
+            }
+        }
+        0xE1 => {
+            if next == 0x9A && last == 0x80 {
+                return 3
+            }
+        }
+        0xE2 => {
+            // U+2000 to U+200A, U+202F and U+205F.
+            if (
+                l.line_separator()
+                || (next == 0x80 && (last <= 0x8A || last == 0xAF))
+                || (next == 0x81 && last == 0x9F)
+            ) {
+                return 3
+            }
+        }
+        0xE3 => {
+            if next == 0x80 && last == 0x80 {
+                return 3
+            }
+        }
+        0xEF => {
+            if next == 0xBB && last == 0xBF {
+                return 3
+            }
+        }
+        _ => {}
+    }
+    return 0
+}
+
+// U+2028 and U+2029 end a line too, though no editor counts them.
+fn (l: Lexer).line_separator() bool {
+    return l.peek(0) == 0xE2 && l.peek(1) == 0x80 && (l.peek(2) == 0xA8 || l.peek(2) == 0xA9)
+}
+
+fn (l: Lexer).line_ends() bool {
+    let c: u8 = l.peek(0)
+    return l.at >= l.text.len() || c == '\n' || c == '\r' || l.line_separator()
+}
+
+// Skips spaces and comments. Whether a line ended there.
+fn (l: mut Lexer)->skip() bool {
+    let from: u32 = l.line
+    l.doc = null
+    for l.at < l.text.len() {
+        let space: usize = l.space()
+        if space != 0 {
+            if l.peek(0) == '\n' || (l.peek(0) == '\r' && l.peek(1) != '\n') {
+                l.line += 1
+            }
+            l.at += space
+            continue
+        }
+        if (
+            (l.peek(0) == '/' && l.peek(1) == '/')
+            || (l.at == 0 && l.peek(0) == '#' && l.peek(1) == '!')
+        ) {
+            for !l.line_ends() {
+                l.at += 1
+            }
+        } else if l.peek(0) == '/' && l.peek(1) == '*' {
+            let start: usize = l.at
+            let line: u32 = l.line
+            let length: ?usize = l.text[(start + 2)..].index_of("*/")
+            if length == null {
+                l->stop_at(line, "a comment that isn't closed", "end it with `*/`")
+                break
+            }
+            let end: usize = start + 2 + length
+            l.line += u32(l.text[start..<end].count("\n"))
+            l.at = end + 2
+            if l.text[(start + 2)..<end].starts_with("*") {
+                l.doc = [start + 3, math::max(start + 3, end)]
+            }
+        } else {
+            break
+        }
+    }
+    return l.line != from
+}
+
+fn (l: mut Lexer)->next() Token {
+    let new_line: bool = l->skip()
+    let control: bool = l.control
+    let member: bool = l.member
+    l.control = false
+    l.member = false
+    let start: usize = l.at
+    let line: u32 = l.line
+    var kind = Kind.Value
+    if start >= l.text.len() {
+        if l.open.len() != 0 {
+            l->stop_at(line, "a bracket that isn't closed", "close it")
+        }
+        return Token{ kind: Kind.End, start: start, end: start, line: line }
+    }
+    let c: u8 = l.peek(0)
+    if is_digit(c) || (c == '.' && is_digit(l.text.get(start + 1))) {
+        // The sign of `1e-3` is read as a mark between two numbers, which changes nothing here.
+        for is_word(l.peek(0)) || l.peek(0) == '.' {
+            l.at += 1
+        }
+        l.slash = Slash.Divides
+    } else if is_word(c) || c == '#' {
+        if c == '#' {
+            l.at += 1
+        }
+        for is_word(l.peek(0)) && l.space() == 0 {
+            if l.peek(0) == '\\' && l.peek(1) == 'u' && l.peek(2) == '{' {
+                for l.at < l.text.len() && l.peek(0) != '}' {
+                    l.at += 1
+                }
+            }
+            l.at = math::min(l.at + 1, l.text.len())
+        }
+        kind = Kind.Word
+        let word: String = l.text[start..<l.at]
+        l.slash = Slash.Divides
+        if !member {
+            if BEFORE_VALUE.contains(" ${word} ") {
+                l.slash = Slash.Pattern
+            } else if word == "of" {
+                l.slash = Slash.Unknown
+            }
+            l.control = " if while for with ".contains(" ${word} ") || (control && word == "await")
+        }
+    } else if c == '"' || c == '\'' {
+        l->string(c)
+        kind = Kind.String
+        l.slash = Slash.Divides
+    } else if c == '`' {
+        l.at += 1
+        l->template()
+    } else if c == '/' && l.slash == Slash.Pattern {
+        l->pattern()
+        l.slash = Slash.Divides
+    } else {
+        kind = Kind.Mark
+        l->mark(c, control, new_line)
+    }
+    return Token{ kind: kind, start: start, end: l.at, line: line }
+}
+
+fn (l: mut Lexer)->mark(c: u8, control: bool, new_line: bool) {
+    let line: u32 = l.line
+    l.at += 1
+    match c {
+        '(' => {
+            if control {
+                l.open->push(Open.Control)
+            } else {
+                l.open->push(Open.Plain)
+            }
+            l.slash = Slash.Pattern
+        }
+        '[', '{' => {
+            l.open->push(Open.Plain)
+            l.slash = Slash.Pattern
+        }
+        ')', ']', '}' => {
+            let closed: ?Open = l.open->pop()
+            if closed == null {
+                l->stop_at(line, "a bracket that nothing opened", "remove it")
+            } else if closed == Open.Template {
+                l->template()
+            } else if c == '}' {
+                l.slash = Slash.Unknown
+            } else if closed == Open.Control {
+                l.slash = Slash.Pattern
+            } else {
+                l.slash = Slash.Divides
+            }
+        }
+        '/' => {
+            if l.slash == Slash.Unknown {
+                l->stop_at(
+                    line,
+                    "a `/` that may divide or begin a regular expression",
+                    "put a `;` before a regular expression, or the value to divide in `(…)`",
+                )
+            }
+            l.slash = Slash.Pattern
+        }
+        '+', '-' => {
+            if l.peek(0) == c {
+                l.at += 1
+                // After a value it belongs to that, unless a line ends between them.
+                if l.slash == Slash.Divides && !new_line {
+                    return
+                }
+            }
+            l.slash = Slash.Pattern
+        }
+        '.' => {
+            if l.peek(0) == '.' && l.peek(1) == '.' {
+                l.at += 2
+            } else {
+                l.member = true
+            }
+            l.slash = Slash.Pattern
+        }
+        '?' => {
+            if l.peek(0) == '.' && !is_digit(l.peek(1)) {
+                l.at += 1
+                l.member = true
+            }
+            l.slash = Slash.Pattern
+        }
+        '=' => {
+            if l.peek(0) == '>' {
+                l.at += 1
+            }
+            l.slash = Slash.Pattern
+        }
+        _ => l.slash = Slash.Pattern
+    }
+}
+
+fn (l: mut Lexer)->string(quote: u8) {
+    let line: u32 = l.line
+    l.at += 1
+    for l.at < l.text.len() && l.peek(0) != quote {
+        if l.peek(0) == '\\' {
+            l->escape()
+        } else if l.peek(0) == '\n' || l.peek(0) == '\r' {
+            break
+        } else {
+            l.at += 1
+        }
+    }
+    if l.peek(0) != quote {
+        l->stop_at(line, "a string that isn't closed on its line", "close it")
+        return
+    }
+    l.at += 1
+}
+
+// A `\` and what it stands before.
+fn (l: mut Lexer)->escape() {
+    l.at += 1
+    if l.peek(0) == '\n' || l.peek(0) == '\r' {
+        if l.peek(0) == '\r' && l.peek(1) == '\n' {
+            l.at += 1
+        }
+        l.line += 1
+    }
+    l.at += 1
+}
+
+// The text of a template up to its end, or to a `${`.
+fn (l: mut Lexer)->template() {
+    let line: u32 = l.line
+    for l.at < l.text.len() {
+        let c: u8 = l.peek(0)
+        if c == '\\' {
+            l->escape()
+        } else if c == '`' {
+            l.at += 1
+            l.slash = Slash.Divides
+            return
+        } else if c == '$' && l.peek(1) == '{' {
+            l.at += 2
+            l.open->push(Open.Template)
+            l.slash = Slash.Pattern
+            return
+        } else {
+            if c == '\n' {
+                l.line += 1
+            }
+            l.at += 1
+        }
+    }
+    l->stop_at(line, "a template that isn't closed", "end it with a backquote")
+}
+
+// A regular expression with its flags. A `/` in `[…]` doesn't end it.
+fn (l: mut Lexer)->pattern() {
+    let line: u32 = l.line
+    var class = false
+    l.at += 1
+    for !l.line_ends() {
+        let c: u8 = l.peek(0)
+        l.at += 1
+        if c == '\\' && !l.line_ends() {
+            l.at += 1
+        } else if c == '[' {
+            class = true
+        } else if c == ']' {
+            class = false
+        } else if c == '/' && !class {
+            for is_word(l.peek(0)) && l.space() == 0 {
+                l.at += 1
+            }
+            return
+        }
+    }
+    l->stop_at(line, "a regular expression that isn't closed on its line", "close it")
+}

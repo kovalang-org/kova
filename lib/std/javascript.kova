@@ -5,6 +5,7 @@
 // it comes in: the first eight bytes are its gap. Several texts are the length of each, a `u32`, and then all their
 // bytes. Null is no block. A result is the block's address, 0 for none.
 import std
+import std::os
 import std::ptr
 
 // It only holds the functions: one of a type can be called from outside `std`, by a file that sees private names.
@@ -95,4 +96,158 @@ fn Js.give_texts(texts: []String) usize {
 // Puts the text of an error where the wrapper's caller looks for one.
 fn Js.throw(to: Ptr<usize>, text: String) {
     ptr::write(to, Js.give_text(text))
+}
+
+// ── Calls of `js.js` ──
+//
+// The module that the compiler makes of a package's `js.js` calls these. An argument is one number, or two for
+// a number that may be null; what a function gives is one, and a second that is 1 for null. Text and arrays go
+// to JavaScript as an address and a length, for as long as the call takes, and come back as a length: JavaScript
+// keeps the bytes until `Js.taken` has a place for them.
+
+const JS_NULL: u64 = u64.MAX
+
+fn Js.view<T>(items: []T) u64 {
+    let first: Ptr<u8> = ptr::cast(items.items)
+    return u64(Js.address(first)) | (u64(items.len()) << 32)
+}
+
+fn Js.view_or_null<T>(items: ?[]T) u64 {
+    if items == null {
+        return JS_NULL
+    }
+    return Js.view(items)
+}
+
+fn Js.text_view(text: String) u64 {
+    return Js.view(text.bytes())
+}
+
+fn Js.text_view_or_null(text: ?String) u64 {
+    if text == null {
+        return JS_NULL
+    }
+    return Js.view(text.bytes())
+}
+
+fn Js.bit(x: bool) u64 {
+    if x {
+        return 1
+    }
+    return 0
+}
+
+fn Js.bit_or_null(x: ?bool) u64 {
+    if x == null {
+        return JS_NULL
+    }
+    return Js.bit(x)
+}
+
+// Calls a function that may throw, whose error `fail` makes of a name and a message.
+fn Js.attempt<E: std::Error>(
+    // One at least, which says nothing if the function takes none.
+    arguments: []u64,
+    module: u32,
+    function: u32,
+    name: String,
+    fail: fn(String, String) E,
+) [2]u64!E {
+    var given: [2]u64 = [0, 0]
+    let how: u32 = os::js_call(ptr::of(arguments[0]), ptr::of(mut given[0]), module, function)
+    if how == 0 {
+        return given
+    }
+    if how == 3 {
+        panic("`js::${name}` was called, and only a page has JavaScript to run")
+    }
+    let said: List<String> = Js.texts(Js.taken(u32(given[0] >> 32), usize(u32.wrap(given[0]))))
+    if how == 2 {
+        panic("`js::${name}` ${said[0]}")
+    }
+    return fail(said[0], said[1])
+}
+
+struct JsThrown implements std::Error {
+    name: String,
+    message: String,
+}
+
+fn JsThrown.of(name: String, message: String) JsThrown {
+    return JsThrown{ name: name.clone(), message: message.clone() }
+}
+
+fn Js.call(arguments: []u64, module: u32, function: u32, name: String) [2]u64 {
+    let given: [2]u64!JsThrown = Js.attempt(arguments, module, function, name, JsThrown.of)
+    if given.error != null {
+        let what = "${given.error.name}: ${given.error.message}"
+        panic("`js::${name}` threw ${what} (with `@throws` in its JSDoc it gives that as a `js::Error`)")
+    }
+    return given
+}
+
+// A block of the bytes that JavaScript keeps, with the number of its items.
+fn Js.taken(count: u32, bytes: usize) Ptr<u8> {
+    let block: Ptr<u8> = Js.room(count, bytes)
+    let to: Ptr<u64> = ptr::cast(ptr::add(block, JS_HEAD))
+    Js.own_call(to, to, JS_TAKE)
+    return block
+}
+
+fn Js.given_number(x: u64) f64 {
+    return f64.from_bits(x)
+}
+
+fn Js.given_bit(x: u64) bool {
+    return x != 0
+}
+
+fn Js.given_text(length: u64) String {
+    return Js.text(Js.taken(u32.wrap(length), usize(u32.wrap(length))))
+}
+
+// `gap` is how many items take the block's first eight bytes.
+fn Js.given_list<T>(length: u64, gap: usize) List<T> {
+    let count = u32(length >> 32)
+    let none: Ptr<T> = ptr::nowhere()
+    let first: Ptr<T> = ptr::resize(none, gap + usize(count))
+    let head: Ptr<u32> = ptr::cast(first)
+    ptr::write(head, count)
+    let to: Ptr<u64> = ptr::cast(first)
+    Js.own_call(ptr::add(to, 1), to, JS_TAKE)
+    return Js.list(first, gap)
+}
+
+fn Js.given_texts(length: u64) List<String> {
+    return Js.texts(Js.taken(u32(length >> 32), usize(u32.wrap(length))))
+}
+
+fn Js.maybe<T>(given: [2]u64, make: fn(u64) T) ?T {
+    if given[1] != 0 {
+        return null
+    }
+    return make(given[0])
+}
+
+// The runtime's own functions, module 0.
+const JS_TAKE: u32 = 0
+const JS_CLONE: u32 = 1
+const JS_DROP: u32 = 2
+
+fn Js.own_call(arguments: Ptr<u64>, given: Ptr<u64>, function: u32) {
+    if os::js_call(arguments, given, 0, function) != 0 {
+        panic("JavaScript lost what it kept for the program")
+    }
+}
+
+// JavaScript keeps an object by a number for as long as Kova has it. This makes another number for the same object.
+fn Js.clone_object(object: u32) u32 {
+    var given: u64 = u64(object)
+    Js.own_call(ptr::of(given), ptr::of(mut given), JS_CLONE)
+    return u32(given)
+}
+
+fn Js.drop_object(object: u32) {
+    var given: u64 = u64(object)
+    Js.own_call(ptr::of(given), ptr::of(mut given), JS_DROP)
 }

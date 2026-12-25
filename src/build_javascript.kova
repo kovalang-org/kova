@@ -1,10 +1,13 @@
-//! `kova build` of a library for JavaScript: `app.wasm`, and the `app.js` and `app.d.ts` that go with it.
+//! `kova build` of a library for JavaScript, or of a program that calls JavaScript: `app.wasm`, and the `app.js` and
+//! `app.d.ts` that go with it.
 
 import std
 import std::stderr
 import kova_compiler::checked
 import kova_compiler::checker
+import kova_compiler::diag
 import kova_compiler::host
+import kova_compiler::javascript
 import kova_compiler::js
 import kova_compiler::package
 import kova_compiler::target
@@ -61,6 +64,7 @@ fn (input: CheckInput).with_wrappers(
                 return ProgramProduct{
                     library: false,
                     javascript: own library,
+                    scripts: List<PageScript>.new(),
                     warnings: "",
                     name: name.clone(),
                     module: own module,
@@ -93,9 +97,71 @@ fn own_files(local: package::Local) List<package::File> {
     return files
 }
 
-// Writes the files beside `app.wasm`, which is the output 0.
+// A package's `js.js`, and the files that go with it.
+struct PageScript {
+    script: js::Script,
+    // Where they are, and their paths from there.
+    dir: String,
+    files: List<String>,
+}
+
+// Those of the packages whose code imports it. `root` is the directory of the one that is built.
+fn page_scripts(
+    root: String,
+    local: package::Local,
+    sources: []diag::Source,
+    io: std::Io,
+) List<PageScript>!std::IoError {
+    var out = List<PageScript>.new()
+    for src in sources {
+        if !javascript::is_module_path(src.module) {
+            continue
+        }
+        for f in local.files {
+            let p: ?package::Package = local.package_of(f.package)
+            if f.path != src.name || f.calls == null || p == null {
+                continue
+            }
+            var dir: String = p.dir.clone()
+            if dir == "" {
+                dir = root.clone()
+            }
+            var files = List<String>.from(["js.js"])
+            files->append(try package::script_files(dir, io))
+            out->push(
+                PageScript{
+                    script: js::Script{
+                        number: (f.package ?? 0) + 1,
+                        path: "js/${p.name}",
+                        calls: f.calls.clone(),
+                    },
+                    dir: own dir,
+                    files: own files,
+                },
+            )
+        }
+    }
+    return out
+}
+
+// The names of the outputs, `app.wasm` first.
+fn page_outputs(library: bool, scripts: []PageScript) List<String> {
+    var out = List<String>.from(["app.wasm", "app.js"])
+    if library {
+        out->push("app.d.ts")
+    }
+    for s in scripts {
+        for file in s.files {
+            out->push("${s.script.path}/${file}")
+        }
+    }
+    return out
+}
+
+// Writes the files beside `app.wasm`.
 fn write_script(
-    library: js::Library,
+    library: ?js::Library,
+    scripts: []PageScript,
     name: String,
     outputs: BuildOutputs,
     started: Started,
@@ -110,7 +176,28 @@ fn write_script(
     if shared.error != null {
         return report_native_link("build", shared.error, io)
     }
-    for i, text in [library.module(name, shared), library.types(name)] {
+    var used = List<js::Script>.new()
+    for s in scripts {
+        used->push(s.script.clone())
+    }
+    var texts = List<String>.new()
+    if library != null {
+        texts->push(library.module(name, shared, used))
+        texts->push(library.types(name))
+    } else {
+        texts->push(js::program(name, shared, used))
+    }
+    for s in scripts {
+        for file in s.files {
+            let text: String!std::IoError = package::read_file(package::join(s.dir, file), io)
+            if text.error != null {
+                stderr::print("error: can't read `${file}`: ${text.error}\n", io)
+                return 1
+            }
+            texts->push(own text)
+        }
+    }
+    for i, text in texts {
         let written: !host::FileFailure = outputs.write_product(i + 1, text.bytes(), 0o666, io)
         if written.error != null {
             stderr::print(written.error.message("build"), io)
@@ -127,6 +214,8 @@ fn shipped_script(bin: String, release: bool, io: std::Io) js::Shared!NativeLink
     }
     return js::Shared{
         library: String.from(try bundle_bytes(bin, host::BROWSER_LIBRARY, io)),
+        calls: String.from(try bundle_bytes(bin, host::BROWSER_CALLS, io)),
+        tasks: String.from(try bundle_bytes(bin, host::BROWSER_TASKS, io)),
         trace: own trace,
     }
 }

@@ -659,6 +659,18 @@ KOVA_RT bool kova_os_stack_low(void) {
     return kova_stack_low_ask();
 }
 
+// `os::js_call()`: a system whose programs run beside JavaScript names the function in its `system.h`.
+KOVA_RT uint32_t kova_os_js_call(const uint64_t *arguments, uint64_t *given, uint32_t module, uint32_t function,
+                                 const char *at) {
+    (void)at;
+#ifdef KOVA_SYS_JS_CALL
+    return KOVA_SYS_JS_CALL(arguments, given, module, function);
+#else
+    (void)arguments, (void)given, (void)module, (void)function;
+    return 3;
+#endif
+}
+
 // A fault on this thread's stack, below its top, is a stack overflow, a panic; one while the
 // thread prints a panic prints the rest of that panic (`kova_panic_at`). For any other fault it
 // returns, and the OS gives it to whoever handled it before (`kova_sys_faults_start`).

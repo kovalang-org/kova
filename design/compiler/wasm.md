@@ -80,6 +80,19 @@ A package with `export js fn`s builds to `app.wasm`, `app.js` and `app.d.ts` (`s
 - **A page's code runs in few places, and before anything is taken.** Reading an array of strings can call a getter or a proxy, so its check gives a copy and comes first. Handles and arrays of numbers are known by what the browser keeps in them, not by `instanceof`, which a proxy or a changed prototype passes. A call from inside a call, by a changed `console.log`, is refused.
 - A development build keeps the bytes of the module, which the [trace](build.md#wasm-trace) reads, and watches for objects that were never freed.
 
+## Calls of JavaScript
+
+`import js` names a module that the compiler makes of the package's `js.js` (`src/javascript`), so the checker, the optimiser and every message treat a call as one of Kova's.
+
+- **`read.kova` finds the exports with their JSDoc,** and `lex.kova` skips all else. By the token before it a `/` divides or begins a regular expression; where that doesn't say, reading ends. Forms that aren't read are kept in the module as comments, from which the error at a use is made.
+- **`module.kova` writes a Kova function for each,** on the line it has in `js.js`, so that a panic and its trace name that line. The function turns its arguments into 64-bit numbers and calls `std`'s private functions (`lib/std/javascript.kova`).
+- **`script.kova` writes the other side into `app.js`:** a list of small functions, each of which reads those numbers from memory, calls `js.js` and writes the result. What is the same for all is text that `kova` ships (`os/browser/calls.mjs`), and is left out of an `app.js` that calls nothing. That of a program has `tasks.mjs` too, so that its [tasks](#tasks) can wait.
+- **All calls go through one import, `kova_os_js_call`,** with the package's number and the function's. One import for each function would save nothing that shows beside the cost of leaving the module, and would need types in the object file and the linker.
+- **A result that is no number stays with JavaScript until Kova has room.** The call gives its length, Kova allocates, and a second call copies it there. So JavaScript never allocates in Kova's memory, which might grow or panic in the middle of a call.
+- **An object is a number in a table of JavaScript's.** A dropped handle's number is used again.
+
+A call with a number takes 20 to 50 ns, a short text 0.1 to 0.4 µs either way. 10 KB of bytes take 0.2 to 0.5 µs to Kova, and to JavaScript 0.5 µs in Safari, 3 µs in Firefox and 6 to 8 µs in Chrome, where the browser's own new array is most of it.
+
 ## Limits
 
 What browsers refuse in one function (7,654,321 bytes of code, 50,000 locals) and a frame that can't fit the stack are `target-limit` errors that name the function.

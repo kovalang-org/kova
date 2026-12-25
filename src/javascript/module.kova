@@ -1,0 +1,326 @@
+//! The Kova module that a package imports as `js`: a function for each one of `js.js`, on the line it has there, so
+//! that an error or a panic names that; and what they need, below. Each hands its arguments to `std`'s private
+//! functions (`lib/std/javascript.kova`), as the JavaScript of `script.kova` takes them.
+
+import std
+import kova_compiler::target
+
+// The module's path, for a package `name` that isn't the one being built. Nobody can write it: `import js` is it.
+pub fn module_path(package: ?String) String {
+    if package == null {
+        return "js"
+    }
+    return "${package}::js.js::js"
+}
+
+pub fn is_module_path(path: String) bool {
+    return path == "js" || path.ends_with("::js.js::js")
+}
+
+// `this` and `arguments` can't be functions of a JavaScript module, so these names are never another's.
+const ERROR: String = r"""
+    // What a function of `js.js` threw, if it says `@throws`.
+    pub struct Error implements std::Error, std::Format {
+        pub name: String,
+        pub message: String,
+    }
+
+    pub fn (this: Error).format(arguments: mut String) {
+        arguments->append("${this.name}: ${this.message}")
+    }
+
+    """
+
+const MAKE_ERROR: String = """
+    fn Error.of(this: String, arguments: String) Error {
+        return Error{ name: this.clone(), message: arguments.clone() }
+    }
+
+    """
+
+// `number` is the package's among those of the program.
+pub fn (s: Script).kova(number: u32) String {
+    var text = "import std"
+    var line: u32 = 1
+    for i, f in s.functions {
+        text->append("\n")
+        line += 1
+        for line < f.line {
+            text->append("\n")
+            line += 1
+        }
+        text->append(s.kova_function(number, i))
+    }
+    text->append("\n\n${ERROR}")
+    for f in s.functions {
+        if f.throws {
+            text->append(MAKE_ERROR)
+            break
+        }
+    }
+    for name in s.handles() {
+        text->append("""
+
+            // An object of JavaScript's: `clone()` gives another handle to the same one.
+            pub struct ${name} implements std::Cleanup, std::Clone {
+                id: u32,
+            }
+
+            pub fn (this: ${name}).clone() ${name} {
+                return ${name}{ id: std::Js.clone_object(this.id) }
+            }
+
+            fn (this: mut ${name})->cleanup() {
+                std::Js.drop_object(this.id)
+            }
+            """)
+        if s.takes_null(name) {
+            text->append("""
+
+                fn ${name}.or_null(this: ?${name}) u64 {
+                    if this == null {
+                        return 0
+                    }
+                    return u64(this.id)
+                }
+                """)
+        }
+    }
+    text->append("\n")
+    for u in s.unread {
+        text->append(unread_line(u.name, u.line, u.code, u.why, u.fix))
+    }
+    if s.stop != null {
+        text->append(unread_line("", s.stop.line, "js-form", s.stop.why, s.stop.fix))
+    }
+    return text
+}
+
+// Begins a line for each name that the module lacks, so that the error where Kova uses it says why. One without a
+// name is for all that `js.js` has below its line.
+const UNREAD: String = "// Unread:\t"
+
+fn unread_line(name: String, line: u32, code: String, why: String, fix: String) String {
+    var text: String = UNREAD.clone()
+    for i, column in [name, "${line}", code, why, fix] {
+        if i != 0 {
+            text->append("\t")
+        }
+        // What `js.js` says stays in its column of the comment.
+        for c in column.bytes() {
+            if c < ' ' {
+                text->append(" ")
+            } else {
+                text->push(c)
+            }
+        }
+    }
+    return "${text}\n"
+}
+
+// Why the module of the text `text` has no `name`, if `js.js` says something of it.
+pub fn why_unread(text: String, name: String) ?Unread {
+    var out: ?Unread = null
+    for line in text.lines() {
+        if !line.starts_with(UNREAD) {
+            continue
+        }
+        var columns = List<String>.new()
+        for column in line[UNREAD.len()..].split("\t") {
+            columns->push(column.clone())
+        }
+        if columns[0] == name || (columns[0] == "" && out == null) {
+            out = Unread{
+                name: columns[0].clone(),
+                line: u32.parse(columns[1]) ?? 0,
+                code: columns[2].clone(),
+                why: columns[3].clone(),
+                fix: columns[4].clone(),
+            }
+        }
+    }
+    return out
+}
+
+// The names of the objects that the functions take and give.
+fn (s: Script).handles() List<String> {
+    var names = List<String>.new()
+    for f in s.functions {
+        for p in f.params {
+            p.type.add_handle(mut names)
+        }
+        if f.result != null {
+            f.result.add_handle(mut names)
+        }
+    }
+    return names
+}
+
+fn (s: Script).takes_null(handle: String) bool {
+    for f in s.functions {
+        for p in f.params {
+            if p.type.nullable && p.type.shape == Shape.Handle && p.type.name == handle {
+                return true
+            }
+        }
+    }
+    return false
+}
+
+fn (t: Type).add_handle(names: mut List<String>) {
+    if t.shape == Shape.Handle && !names.contains(t.name) {
+        names->push(t.name.clone())
+    }
+}
+
+fn (s: Script).kova_function(module: u32, at: usize) String {
+    let f: Function = s.functions[at]
+    var params = List<String>.new()
+    var given = List<String>.new()
+    for i, p in f.params {
+        let name: String = s.kova_param(f, i)
+        params->push("${name}: ${p.type.in_kova(true)}")
+        given->push(p.type.lowered(name))
+    }
+    if given.len() == 0 {
+        given->push("0")
+    }
+    let head = "pub fn ${f.name}(${params.join(", ")})"
+    var call = "std::Js.call([${given.join(", ")}], ${module}, ${at}, \"${f.name}\")"
+    var throws = ""
+    if f.throws {
+        call = "try std::Js.attempt([${given.join(", ")}], ${module}, ${at}, \"${f.name}\", Error.of)"
+        if f.result == null {
+            return "${head} !Error { ${call} }"
+        }
+        call = "(${call})"
+        throws = "!Error"
+    }
+    if f.result == null {
+        return "${head} { ${call} }"
+    }
+    let t: Type = f.result
+    let made: String
+    if t.nullable {
+        made = "std::Js.maybe(${call}, ${t.maker()})"
+    } else {
+        match t.shape {
+            Shape.Handle, Shape.Array, Shape.BigInt => made = t.raised("${call}[0]")
+            _ => made = "${t.maker()}(${call}[0])"
+        }
+    }
+    return "${head} ${t.in_kova(false)}${throws} { return ${made} }"
+}
+
+// The parameter's own name as Kova writes one, unless it can't be one in Kova or is another's.
+fn (s: Script).kova_param(f: Function, i: usize) String {
+    let name: String = target::to_snake_case(f.params[i].name)
+    var plain: bool = unwritable(name) == null
+    for other in s.functions {
+        plain = plain && name != other.name
+    }
+    for k in 0..<i {
+        plain = plain && s.kova_param(f, k) != name
+    }
+    if plain {
+        return name.clone()
+    }
+    return "argument_${i + 1}"
+}
+
+fn (t: Type).in_kova(parameter: bool) String {
+    var text = ""
+    if t.nullable {
+        text = "?"
+    }
+    match t.shape {
+        Shape.Number => text->append("f64")
+        Shape.BigInt => text->append("i64")
+        Shape.Boolean => text->append("bool")
+        Shape.Text => text->append("String")
+        Shape.Handle => text->append(t.name)
+        Shape.Array, Shape.Texts => {
+            if parameter {
+                text->append("[]${t.item()}")
+            } else {
+                text->append("List<${t.item()}>")
+            }
+        }
+    }
+    return text
+}
+
+fn (t: Type).item() String {
+    return item_of(t.name) ?? "String"
+}
+
+// The numbers that `std::Js` gives to JavaScript for the parameter `p`.
+fn (t: Type).lowered(p: String) String {
+    var or_null = ""
+    if t.nullable {
+        or_null = "_or_null"
+    }
+    match t.shape {
+        Shape.Number => {
+            if t.nullable {
+                return "std::Js.bit(${p} != null), f64.to_bits(${p} ?? 0.0)"
+            }
+            return "f64.to_bits(${p})"
+        }
+        Shape.BigInt => {
+            if t.nullable {
+                return "std::Js.bit(${p} != null), u64.wrap(${p} ?? 0)"
+            }
+            return "u64.wrap(${p})"
+        }
+        Shape.Boolean => return "std::Js.bit${or_null}(${p})"
+        Shape.Text => return "std::Js.text_view${or_null}(${p})"
+        Shape.Array, Shape.Texts => return "std::Js.view${or_null}(${p})"
+        Shape.Handle => {
+            if t.nullable {
+                return "${t.name}.or_null(${p})"
+            }
+            return "u64(${p}.id)"
+        }
+    }
+}
+
+// The function that makes the value of the number JavaScript gives for it.
+fn (t: Type).maker() String {
+    match t.shape {
+        Shape.Number => return "std::Js.given_number"
+        Shape.Boolean => return "std::Js.given_bit"
+        Shape.Text => return "std::Js.given_text"
+        Shape.Texts => return "std::Js.given_texts"
+        Shape.BigInt, Shape.Array, Shape.Handle => {
+            return "fn(this: u64) ${t.bare().in_kova(false)} { return ${t.raised("this")} }"
+        }
+    }
+}
+
+fn (t: Type).bare() Type {
+    return Type{ shape: t.shape, name: t.name.clone(), .. }
+}
+
+fn (t: Type).raised(given: String) String {
+    match t.shape {
+        Shape.BigInt => return "i64.wrap(${given})"
+        Shape.Array => return "std::Js.given_list<${t.item()}>(${given}, ${t.gap()})"
+        _ => return "${t.name}{ id: u32(${given}) }"
+    }
+}
+
+// How many of its numbers take eight bytes.
+fn (t: Type).gap() usize {
+    let item: String = t.item()
+    if item.ends_with("8") {
+        return 8
+    }
+    if item.ends_with("16") {
+        return 4
+    }
+    if item.ends_with("32") {
+        return 2
+    }
+    return 1
+}

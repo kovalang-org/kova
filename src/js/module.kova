@@ -6,23 +6,35 @@
 
 import kova_compiler::tables
 
-pub const FILES: [3]String = ["app.wasm", "app.js", "app.d.ts"]
-
 // The parts of `app.js` that are no library's own, as the install has them.
 pub struct Shared {
     pub library: String,
+    // What calls the functions of a `js.js`.
+    pub calls: String,
+    // What the tasks of a program wait by.
+    pub tasks: String,
     // Turns the browser's stack into Kova's, in a development build.
     pub trace: ?String,
 }
 
-pub fn (library: Library).module(name: String, shared: Shared) String {
+// A package's `js.js`, which `app.js` imports.
+pub struct Script {
+    // The package's among those of the program, from 1.
+    pub number: u32,
+    // Its directory, from that of `app.js`.
+    pub path: String,
+    // The list of its functions.
+    pub calls: String,
+}
+
+pub fn (library: Library).module(name: String, shared: Shared, scripts: []Script) String {
     var text = """
         // The library `${name}`, written by `kova build`. Its types are in app.d.ts.
         //
         //     import { instantiate } from "./app.js";
         //     const library = await instantiate();
 
-        // Each call gives a program of its own, with its own memory.
+        ${imported(scripts)}// Each call gives a program of its own, with its own memory.
         export async function instantiate() {
             const $ = await $instance.start();
             return {
@@ -32,7 +44,7 @@ pub fn (library: Library).module(name: String, shared: Shared) String {
         library.method(f, mut text)
     }
     text->append("    };\n}\n\n")
-    text->append(chosen(shared.library, shared.trace == null))
+    text->append(shared.runtime(true, scripts))
     for i, c in library.classes {
         text->append(
             "\nclass $${c.type.name} extends $object {\n    static name = \"${c.type.name}\";\n    static drop = \"kovaDrop_${i}\";\n}\n",
@@ -45,28 +57,83 @@ pub fn (library: Library).module(name: String, shared: Shared) String {
         }
         text->append("export { ${names.join(", ")} };\n")
     }
-    if shared.trace != null {
-        text->append("\n${shared.trace.replace_all("export function", "function")}")
+    text->append(shared.tracing())
+    return text
+}
+
+// `app.js` of a program that calls a `js.js`.
+pub fn program(name: String, shared: Shared, scripts: []Script) String {
+    return """
+        // Runs the program `${name}`, written by `kova build`: `<script type="module" src="app.js"></script>`.
+
+        ${imported(scripts)}${shared.runtime(false, scripts)}${shared.tracing()}
+        await $instance.start();
+
+        """
+}
+
+fn (shared: Shared).tracing() String {
+    if shared.trace == null {
+        return ""
+    }
+    return "\n${shared.trace.replace_all("export function", "function")}"
+}
+
+fn imported(scripts: []Script) String {
+    if scripts.len() == 0 {
+        return ""
+    }
+    var text = ""
+    for s in scripts {
+        text->append("import * as $js${s.number} from \"./${s.path}/js.js\";\n")
+    }
+    return "${text}\n"
+}
+
+fn (shared: Shared).runtime(library: bool, scripts: []Script) String {
+    var kinds = List<String>.new()
+    if library {
+        kinds->push("library")
+    } else {
+        kinds->push("program")
+    }
+    if scripts.len() != 0 {
+        kinds->push("calls")
+    }
+    if shared.trace == null {
+        kinds->push("release")
+    } else {
+        kinds->push("development")
+    }
+    var text: String = chosen(shared.library, kinds)
+    if !library {
+        text->append("\n${shared.tasks.replace_all("export class", "class")}")
+    }
+    if scripts.len() != 0 {
+        text->append("\n${shared.calls}")
+    }
+    for s in scripts {
+        text->append("\n${s.calls}")
     }
     return text
 }
 
-// The lines for one kind of build: those from `// if release` or `// if development` on are for that one, those from
-// `// else` on for the other, up to `// end`.
-fn chosen(text: String, release: bool) String {
+// The lines for a build of these kinds: those from `// if KIND` on are for that one, those from `// else` on for the
+// others, up to `// end`. One may stand in another.
+fn chosen(text: String, kinds: []String) String {
     var out = ""
-    var on = true
+    var on = List<bool>.new()
     for line in text.split("\n") {
-        match line.trim() {
-            "// if release" => on = release
-            "// if development" => on = !release
-            "// else" => on = !on
-            "// end" => on = true
-            _ => {
-                if on {
-                    out->append("${line}\n")
-                }
-            }
+        let word: String = line.trim()
+        if word.starts_with("// if ") {
+            on->push(kinds.contains(word["// if ".len()..]))
+        } else if word == "// else" {
+            let last: bool = on->pop() ?? false
+            on->push(!last)
+        } else if word == "// end" {
+            on->pop()
+        } else if !on.contains(false) {
+            out->append("${line}\n")
         }
     }
     return out.trim_suffix("\n").clone()

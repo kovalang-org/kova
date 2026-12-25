@@ -84,6 +84,8 @@ KOVA_JS(write) void kova_js_write(int32_t stream, const void *at, size_t count);
 KOVA_JS(random) void kova_js_random(void *at, size_t count);
 KOVA_JS(monotonic) double kova_js_monotonic(void);
 KOVA_JS(wall) double kova_js_wall(void);
+KOVA_JS(call) uint32_t kova_js_call(const uint64_t *arguments, uint64_t *given, uint32_t module, uint32_t function);
+#define KOVA_SYS_JS_CALL kova_js_call
 #undef KOVA_JS
 
 // `kova_sys_note` has no file to write to, and JavaScript gets a panic's message anyway.

@@ -149,7 +149,7 @@ def build_browser(target, obj, headers):
     parallel([partial(run_c, *cc, runtime_entries.flag(obj), *flags, '-c', 'lib/runtime/object.c', '-o',
                       target / f'runtime-{mode}.o') for mode, flags in BROWSER_MODES.items()] + work)
     join_std(objects, target / 'std.o')
-    for script in ('library.mjs', 'trace.mjs'):
+    for script in ('library.mjs', 'calls.mjs', 'tasks.mjs', 'trace.mjs'):
         shutil.copyfile(Path('lib/runtime/os/browser') / script, target / script)
 
 

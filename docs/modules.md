@@ -37,6 +37,7 @@ A module is a directory. Imports name modules, never items. A package is `kova.t
 - `as` is allowed only when two imports in the file share a last segment: `import shop::old::util as old_util` (else `import-alias`). `std::ptr` and `c` never take an alias.
 - `String`, `List<T>`, `Map<K, V>` and `Set<T>` need no import. Other types at the root of `std` are written `std::Name` and need `import std`: `std::Io`, `std::Duration`, `std::Error` (`missing-import`).
 - `import c` binds the package's `c.h`: `kova doc c-abi#calling-c`.
+- `import js` binds the package's `js.js`: `kova doc javascript#calling-javascript`.
 - Reserved module names: `std`, `c`, `io`, `cpu`, `ptr`, and [`kova_toml`](#the-packages-own-version) (`module-name`).
 
 After a lowercase name, `<` is a comparison unless what follows is shaped like a type argument list and no operand follows the closing `>`. For example, `both(a < MAX_N, MAX_N > b)` is two comparisons, not a generic call.
@@ -74,6 +75,8 @@ Run `kova init shop` to start a package, or `kova init` in a directory of loose 
 shop/
   kova.toml
   c.h                 optional: C declarations for `import c`
+  js.js               optional: JavaScript functions for `import js`
+  js/                 what `js.js` imports
   src/
     shop.kova         root module, imported as `shop`; fn main here is optional
     shop.test.kova    tests sit beside the code
@@ -156,7 +159,7 @@ kova add json@3.0.0 left@2.0.0             # change several at once
 - Offline, give a version whose files are already cached; finding the newest one needs the repository.
 - Each `[deps]` line names the package as its own `kova.toml` does (`deps-name`). A Git dependency is fetched at the tag `v<version>`, whose `kova.toml` must give that version (`deps-version`).
 - A Git line without a hash is `deps-hash`: run `kova add <dep>@<version>` to fill it in. A later mismatch reports both hashes; check what changed at the tag before accepting the new hash.
-- The hash covers the files a build reads: `kova.toml`, `src/`, `c.h` and the `[c]` sources. Editing the repository's README or docs doesn't change it.
+- The hash covers the files a build reads: `kova.toml`, `src/`, `c.h`, `js.js`, `js/` and the `[c]` sources. Editing the repository's README or docs doesn't change it.
 - No lockfile and no solver: each package in the graph states a minimum version, and the build uses the highest minimum asked for anywhere, one copy per package. Two URLs for one package don't build (`deps-source`).
 - Two major versions of one package don't build either (`deps-major`): if `left` asks for `json` 1.5.0 and `right` for 2.0.0, the error shows who asks for each and how to bring them together. 0.x and 1.x count as one major version. To publish a breaking change that users can take step by step, add a public module for the new API (`json::v2` in `json` 1.9) or use a new package name.
 - A package imports `std`, its own modules, and the root and `public` modules of packages it lists itself. Importing a dependency's dependency needs its own line (`not-a-dependency`); a non-`public` module is `private-module`.

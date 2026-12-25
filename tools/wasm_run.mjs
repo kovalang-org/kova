@@ -27,6 +27,8 @@ export class Instance {
             random: (at, count) => { crypto.getRandomValues(this.bytes(at, count)); },
             monotonic: () => performance.now(),
             wall: () => Date.now(),
+            // No page.
+            call: () => 3,
             ...this.#tasks.imports,
         } }).exports;
     }

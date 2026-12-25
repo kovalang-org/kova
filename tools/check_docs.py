@@ -2,7 +2,7 @@
 """Verify docs/*.md files: static rules (no em dashes or hidden `# ` lines; short, plain, unique `## ` headings;
 no hard-wrapped prose, as unwrap_md.py --check; `borrow`, never lend or loan; resolving `kova doc`
 cross-references; backticked kebab-case words name a topic or diagnostic code), then compile-check every
-```kova block (with the preceding ```c c.h block, if any, written beside it as `c.h`; a ```kova test block is the
+```kova block (with the preceding ```c c.h or ```js js.js block, if any, written beside it as that file; a ```kova test block is the
 test file of the ```kova block before it, checked beside it as one module). On a host whose target the
 compiler covers only in part (a target lane's, tests/cases/README.md "Other targets"), a block it refuses at a limit
 it names for the target is "not yet", counted, not failed, by the case lanes' rule (`kova_output.target_refusal`). On
@@ -35,7 +35,7 @@ KEBAB = re.compile(r"[a-z][a-z0-9]*(?:-[a-z0-9]+)+")
 CODE_LITERAL = re.compile(r'"([a-z][a-z0-9]*(?:-[a-z0-9]+)+)"|\berror\[([a-z][a-z0-9]*(?:-[a-z0-9]+)+)\]')
 CODE_SPAN = re.compile(r"(?<!`)(`+)(?!`)(.+?)(?<!`)\1(?!`)")
 DOC_COMMAND = re.compile(r"\bkova doc ([^\s`]+)")
-C_HEADER_INFO = "c c.h"
+BESIDE_INFOS = {"c c.h": "c.h", "js js.js": "js.js"}
 LEND_WORD = re.compile(r"\b(?:lend|lends|lent|lending|loan|loans)\b", re.I)  # one word: borrow
 # Backticked kebab-case words in prose that are neither a topic id nor a diagnostic code: target names
 # (`Target.name` in src/target/target.kova) and the form they take.
@@ -50,7 +50,7 @@ class CodeBlock:
     index: int  # 1-indexed kova block number within `file`
     code: str
     expected_error: str | None = None
-    c_header: str | None = None  # the preceding ```c c.h block, written beside the example as c.h
+    beside: tuple[str, str] | None = None  # the file of the preceding ```c c.h or ```js js.js block, and its text
     module: str | None = None  # of a ```kova test block, the ```kova block before it, its module's other file
 
 
@@ -145,14 +145,14 @@ def parse_doc(path_label: str, text: str) -> ParsedDoc:
     fence_len = 0
     fence_indent = 0
     fence_line = 0
-    fence_kind = ""  # "kova", "bad-kova" (unsupported annotation), "c.h", or "" for any other fence
+    fence_kind = ""  # "kova", "bad-kova" (unsupported annotation), one of BESIDE_INFOS, or "" for any other fence
     fence_lines: list[str] = []
     kova_index = 0
     kova_expected_error: str | None = None
-    kova_c_header: str | None = None
+    kova_beside: tuple[str, str] | None = None
     kova_module: str | None = None
-    last_kova: tuple[str, str | None] | None = None  # the last plain ```kova block's code and c.h
-    pending_c_header: tuple[int, str] | None = None  # (fence line, text) for the next kova block
+    last_kova: tuple[str, tuple[str, str] | None] | None = None  # the last plain ```kova block's code and file beside
+    pending: tuple[int, str, str] | None = None  # (fence line, its words, text) for the next kova block
 
     for i in unwrap_md.continuations(text.split("\n")):
         fail(i + 1, "hard-wrapped prose: one line per paragraph or list item; "
@@ -173,13 +173,13 @@ def parse_doc(path_label: str, text: str) -> ParsedDoc:
                     content += "\n"
                 if fence_kind == "kova":
                     doc.blocks.append(CodeBlock(path_label, fence_line, kova_index, content,
-                                                kova_expected_error, kova_c_header, kova_module))
-                    last_kova = (content, kova_c_header) if kova_expected_error is None and kova_module is None else None
-                elif fence_kind == "c.h":
-                    if pending_c_header:
-                        fail(pending_c_header[0], f"```{C_HEADER_INFO} block is followed by another one "
+                                                kova_expected_error, kova_beside, kova_module))
+                    last_kova = (content, kova_beside) if kova_expected_error is None and kova_module is None else None
+                elif fence_kind in BESIDE_INFOS:
+                    if pending:
+                        fail(pending[0], f"```{pending[1]} block is followed by another one "
                                                   "instead of a ```kova block")
-                    pending_c_header = (fence_line, content)
+                    pending = (fence_line, fence_kind, content)
                 fence_char = ""
                 fence_kind = ""
                 fence_lines = []
@@ -198,12 +198,12 @@ def parse_doc(path_label: str, text: str) -> ParsedDoc:
             fence_line = lineno
             info = m.group(2).strip()
             fence_kind = ""
-            if info == C_HEADER_INFO:
-                fence_kind = "c.h"
+            if info in BESIDE_INFOS:
+                fence_kind = info
             elif info.split(maxsplit=1)[:1] == ["kova"]:
                 kova_index += 1
-                kova_c_header = pending_c_header[1] if pending_c_header else None
-                pending_c_header = None
+                kova_beside = (BESIDE_INFOS[pending[1]], pending[2]) if pending else None
+                pending = None
                 kova_expected_error = None
                 kova_module = None
                 if info == "kova":
@@ -213,8 +213,8 @@ def parse_doc(path_label: str, text: str) -> ParsedDoc:
                     if last_kova is None:
                         fail(lineno, "a ```kova test block follows the ```kova block whose tests it holds", kova_index)
                     else:
-                        kova_module, header = last_kova
-                        kova_c_header = kova_c_header or header
+                        kova_module, beside = last_kova
+                        kova_beside = kova_beside or beside
                 elif err_m := ERROR_ANNOTATION.fullmatch(info):
                     fence_kind = "kova"
                     kova_expected_error = err_m.group(1)
@@ -245,8 +245,8 @@ def parse_doc(path_label: str, text: str) -> ParsedDoc:
 
     if fence_char:
         fail(fence_line, "unclosed fenced code block", kova_index if fence_kind.endswith("kova") else 0)
-    if pending_c_header:
-        fail(pending_c_header[0], f"```{C_HEADER_INFO} block is not followed by a ```kova block")
+    if pending:
+        fail(pending[0], f"```{pending[1]} block is not followed by a ```kova block")
     doc.slugs = set(slug_lines)
     return doc
 
@@ -323,8 +323,9 @@ def check_block(kova: Path, block: CodeBlock, case_dir: Path, env: dict[str, str
     if block.module is not None:
         (case_dir / "src" / "example.kova").write_text(block.module, encoding="utf-8")
     (case_dir / "src" / filename).write_text(block.code, encoding="utf-8")
-    if block.c_header is not None:
-        (case_dir / "c.h").write_text(block.c_header, encoding="utf-8")
+    if block.beside is not None:
+        name, text = block.beside
+        (case_dir / name).write_text(text, encoding="utf-8")
 
     commands = ["check"]
     if runs and block.expected_error is None:

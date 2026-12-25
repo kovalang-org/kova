@@ -2,7 +2,7 @@
 
 Part of the [design brief](README.md). Related: [C ABI](c-abi.md) (`export c fn`, the same idea for C), [Modules and packages](modules.md) (`targets`, visibility), [Concurrency](concurrency.md) (tasks, `lock`), [Errors](errors.md).
 
-A library written in Kova is an ES module to a page: its author marks what the page may call, and the compiler writes the rest. A build for `browser-wasm` writes three files: the module, the script that loads it, and that script's types. An export with `io` and a library with C of its own aren't built yet, and are errors.
+JavaScript and Kova call each other in a page. Kova calls the functions of a package's own `js.js` ([Calling JavaScript](#calling-javascript)). The other way, a library written in Kova is an ES module to a page: its author marks what the page may call, and the compiler writes the rest. A build for `browser-wasm` writes three files: the module, the script that loads it, and that script's types. An export with `io` and a library with C of its own aren't built yet, and are errors.
 
 ```kova
 export js fn search(index: Index, query: String, limit: usize) List<u32> { … }
@@ -80,6 +80,34 @@ One table in the compiler ([`tables/javascript.kova`](../src/tables/javascript.k
 - **Six names are taken:** `then`, since `await` calls it on whatever it is given, `constructor` and `__proto__`, which JavaScript objects have, and `instantiate`, `free` and `memory`, kept for the module itself. Nor is there an `export js fn main`: `main` starts a program.
 - **One name, one function:** two `export js fn`s of one name in a package are an error, whatever their modules, and so are two structs of one name that JavaScript gets classes for, and a struct with the name of a JavaScript type the module's types use, as `Promise`.
 
+## Calling JavaScript
+
+```js
+/** @param {Panel} panel  @returns {number} */
+export function width(panel) { return panel.getBoundingClientRect().width; }
+```
+
+```kova
+import js
+
+let wide: f64 = js::width(panel)
+```
+
+- **A package's JavaScript is one ordinary file, `js.js`, as its C is in `c.h`.** `import js` binds it, and `js::` marks each line whose effects nothing checks.
+- **A declaration is written once, in JavaScript, and served unchanged.** Its types are the JSDoc that `tsc --checkJs` and editors read too, so no file of bindings can disagree with the code. The build reads names and types and never a body.
+- **Only `export function name(a, b)` is read.** Any other form is an error where Kova uses the name, with the form to write, and nowhere else: `js.js` is the author's, and may hold what Kova has no use for.
+- **An error is better than a wrong reading.** JavaScript can't be cut into words without a full parser: after a `}`, a `/` divides or begins a regular expression by what came long before. There the reader stops. What stands above is right, and a name from below is an error that names the line.
+- **What crosses follows [the same table](#what-crosses), read from the other side,** and is copied. A `number` is `f64`, since that is what it is: an integer would need a check at each call that a JSDoc type can't ask for.
+- **A result is checked when it returns,** because JSDoc is a promise nobody keeps for the author. A wrong one is a panic that names the function. An argument needs no check: Kova's types are.
+- **`@throws` decides between an error and a panic.** A throw that nobody declared is a mistake in `js.js`, as an index out of range is in Kova.
+- **An object is a handle that moves.** Kova can't look inside, so it has no fields; `clone()` is another handle to one object, and dropping the last lets JavaScript collect it.
+- **No function goes to JavaScript.** A callback would run Kova code at a time no line of Kova names. A listener stays in `js.js`.
+- **`js::` names stay inside the package.** Another package would otherwise depend on the JSDoc of a file it never sees.
+- **`js.js` imports only from `js/` beside it.** Then what a build must copy is two names, without following imports through a third-party library, whose own imports can be computed.
+- **A page's elements have no type of their own yet,** and are refused rather than made handles, so that code written now doesn't change its meaning when they have one. A `@typedef` gives a name until then.
+
+Promises, streams and `AbortSignal`, `js.js` in a program with C, and in a program of `cmd/` aren't built yet, and are errors.
+
 ## Alternatives considered
 
 | Alternative | Why not |
@@ -87,6 +115,8 @@ One table in the compiler ([`tables/javascript.kova`](../src/tables/javascript.k
 | `camelCase` names in JavaScript | JavaScript's habit, but a name would be spelled two ways, and two Kova names could become one |
 | A mark on the struct, as `export js struct` | It would say nothing that the signatures don't, and suggest that the fields can be read |
 | Views of Kova's memory in place of copies | Any allocation can empty them, in the middle of a call |
+| `js fn` declarations in Kova for functions of `js.js` | Two texts of one signature, which can disagree |
+| A full JavaScript parser | A second language to follow for a few lines of declarations |
 | `mut []T` that copies back | Costs a second copy at every call, and hides it |
 | A `lock` that can't wait where there is no `io`, checked at run time | A panic that depends on what another task happens to hold |
 
