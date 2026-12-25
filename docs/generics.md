@@ -31,6 +31,7 @@ Interfaces are nominal and stated on the implementing type's own line. Generic c
 - **Dynamic dispatch:** a parameter `s: Shape` or `w: mut std::Writer` borrows any implementing value through a function table. Only a read-only or `mut` parameter holds an interface value: a field, local, return type or type argument is `interface-place`; `own Shape` is not built.
 - A type-level function (`fn Self.kind()`) is called on a type parameter, `T.kind()`, never through a value.
 - **Static or dynamic is not a choice:** a type parameter used once, as the bare type of a read-only or `mut` parameter, is `interface-parameter`: write the interface as the parameter type. Exempt: `std::Clone`, numeric constraints, an interface with a type-level function, and `std::Error` combined with a module's interface.
+- **In a hot loop,** a small method called through a function table stays a call for each item. Make it a type-level function and call it on a type parameter, as `sum_low` below: each type argument gets its own compiled copy, where the release build can inline it.
 - `std::Equality`, `std::Order`, `std::Hash` and `std::Clone` are constraints only, never a parameter type.
 
 ```kova
@@ -54,6 +55,39 @@ pub fn title(n: Named) String {
 
 test "title" {
     testing::expect(title(Button{ label: "ok" }) == "[ok]")
+}
+```
+
+```kova
+import std::testing
+
+interface Mask {
+    fn Self.low(x: u64) u64
+}
+
+struct Nibble implements Mask {}
+
+fn Nibble.low(x: u64) u64 {
+    return x & 0xF
+}
+
+struct Byte implements Mask {}
+
+fn Byte.low(x: u64) u64 {
+    return x & 0xFF
+}
+
+fn sum_low<M: Mask>(xs: []u64) u64 {
+    var sum: u64 = 0
+    for x in xs {
+        sum += M.low(x)
+    }
+    return sum
+}
+
+test "one loop, two masks" {
+    testing::expect(sum_low<Nibble>([0x12, 0x34]) == 6)
+    testing::expect(sum_low<Byte>([0x12, 0x34]) == 0x46)
 }
 ```
 
