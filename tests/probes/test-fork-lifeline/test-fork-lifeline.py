@@ -2,6 +2,7 @@
 test each die with the one that started them, and kova never waits for one that died. Each check starts `kova
 test` in a session of its own, waits until its tests run, ends a process of the chain, and asserts that the run
 ends at once and leaves no process of its session behind."""
+import ctypes
 import os
 from pathlib import Path
 import signal
@@ -13,7 +14,7 @@ kova, work = Path(sys.argv[1]).resolve(), Path(sys.argv[2])
 pkg = work / 'sleepers'
 (pkg / 'src').mkdir(parents=True)
 (pkg / 'kova.toml').write_text('name = "sleepers"\nversion = "0.1.0"\n')
-# Enough code that decoding its image takes about 8 MiB, which the helper must not keep in small pages (`small_pages`).
+# Enough code that decoding its image takes about 8 MiB, which the helper must not keep in small pages.
 STEPS = 2000
 (pkg / 'src/sleepers.kova').write_text('pub fn minutes() u32 {\n    return step_0(5)\n}\n' + ''.join(f'''
 fn step_{i}(n: u32) u32 {{
@@ -83,10 +84,11 @@ def guards(kova_pid):
     return [line for line in out.splitlines() if f' --internal-parent-guard {kova_pid} ' in line]
 
 
-def started(*args, **options):
-    """`kova test` running its tests: kova, its helper, the servers and the tests they forked."""
+def started(*args, setup=None, **options):
+    """`kova test` running its tests: kova, its helper, the servers and the tests they forked. `setup` runs in
+    kova's process before it."""
     p = subprocess.Popen([kova, 'test', *args], cwd=pkg, env=env | options, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                         start_new_session=True)
+                         start_new_session=True, preexec_fn=setup)
     for _ in range(600):
         procs = tree(p.pid)
         helpers = [pid for pid, (parent, _) in procs.items() if parent == p.pid and 'exec-helper' in procs[pid][1]]
@@ -108,6 +110,30 @@ def small_pages(pid):
     return kib['Anonymous:'] - kib['AnonHugePages:']
 
 
+def no_huge_pages():
+    """Refuse this process and those it starts huge pages."""
+    if sys.platform == 'linux':
+        pr_set_thp_disable = 41
+        assert ctypes.CDLL(None).prctl(pr_set_thp_disable, *map(ctypes.c_ulong, (1, 0, 0, 0))) == 0
+
+
+def helper_heap():
+    """How often the heap of a run's helper asked for huge pages, and gave memory back. Each request is made to take
+    20 ms, so what loading frees is free for longer than the 10 ms after which mimalloc gives it back by default."""
+    # A test that ends, in the package for this run alone: the others' tests all sleep.
+    ends = pkg / 'src/ends.test.kova'
+    ends.write_text('import std::testing\n\ntest "ends" {\n    testing::expect(minutes() == 5)\n}\n')
+    out = subprocess.run(['strace', '-ff', '-o', work / 'trace', '-e', 'trace=execve,madvise',
+                          '-e', 'inject=madvise:delay_exit=20000', kova, 'test', '--name=ends'],
+                         cwd=pkg, env=env, capture_output=True, text=True)
+    ends.unlink()
+    assert out.returncode == 0 and '1 passed' in out.stdout + out.stderr, (out.stdout, out.stderr)
+    traces = [path.read_text() for path in work.glob('trace.*')]
+    helpers = [trace for trace in traces if '--internal-native-helper' in trace]
+    assert len(helpers) == 1, traces
+    return helpers[0].count('MADV_HUGEPAGE'), helpers[0].count('MADV_DONTNEED')
+
+
 def ended(p, status, within=10):
     out, err = p.communicate(timeout=within)
     for _ in range(50):
@@ -121,15 +147,21 @@ def ended(p, status, within=10):
 
 
 # Each test forks from its worker's server even with allocator options that reserve nothing.
-# The helper had given back what loading freed, or had it in whole huge pages: 2.5 or 3.6 MiB is left in small pages,
-# and 7 to 10 MiB when it keeps it in them, or gives back parts of its huge pages.
-p, helper, servers, tests = started(mimalloc_verbose='1')
+# Refused huge pages, the helper has given back what loading freed: about 2.5 MiB is left in small pages, and 10 MiB when
+# it keeps it.
+p, helper, servers, tests = started(setup=no_huge_pages, mimalloc_verbose='1')
 assert len(servers) >= 1 and len(tests) >= 1, (servers, tests)
 small = small_pages(helper) if sys.platform == 'linux' else 0
 # kova killed: the helper, each server and each test die with the one that started it.
 os.kill(p.pid, signal.SIGKILL)
 ended(p, -signal.SIGKILL)
 assert small <= 5 << 10, f'the helper keeps {small} KiB in small pages'
+# A helper that asks for huge pages keeps them whole: it gives nothing back, and one that doesn't ask does. Its memory
+# can't tell: Linux may refuse one of the pages it asked for, which leaves as much in small pages as splitting one.
+if sys.platform == 'linux':
+    asked, gave_back = helper_heap()
+    print(f'the helper asked for huge pages {asked} times and gave memory back {gave_back} times')
+    assert (asked > 0) != (gave_back > 0), 'the helper splits its huge pages, or keeps small ones'
 # SIGTERM to kova alone: it ends the helper, and the rest with it, then itself by the signal.
 p, *_ = started()
 os.kill(p.pid, signal.SIGTERM)
