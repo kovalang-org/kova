@@ -30,12 +30,13 @@ struct kova_pipe_read {
 KOVA_STATE struct {
     pthread_mutex_t lock;
     struct kova_pipe_read *first;
-    // The watcher's wakeup (`kova_sys_wakeup_new`); -1 when there is no watcher.
-    int wake;
+    // The watcher's wakeup; none when there is no watcher. Each read's waiter has a copy, which
+    // posts to the same one.
+    struct kova_sys_wakeup wakeup;
     // When the watcher looks at the reads again by itself, on `kova_sys_monotonic`'s clock: a
     // read whose stop's time is earlier wakes it.
     uint64_t next;
-} kova_pipe_reads = {.lock = PTHREAD_MUTEX_INITIALIZER, .wake = -1, .next = UINT64_MAX};
+} kova_pipe_reads = {.lock = PTHREAD_MUTEX_INITIALIZER, .next = UINT64_MAX};
 KOVA_STATE pthread_once_t kova_pipe_reads_once = PTHREAD_ONCE_INIT;
 
 static void kova_pipe_read_interrupt(int sig) {
@@ -50,7 +51,6 @@ static bool kova_pipe_read_signal_ours(void) {
 
 static void *kova_pipe_read_watch(void *arg) {
     (void)arg;
-    const int wake = kova_pipe_reads.wake;
     pthread_mutex_lock(&kova_pipe_reads.lock);
     for (;;) {
         uint64_t next = UINT64_MAX;
@@ -72,14 +72,7 @@ static void *kova_pipe_read_watch(void *arg) {
         }
         kova_pipe_reads.next = next;
         pthread_mutex_unlock(&kova_pipe_reads.lock);
-        struct timespec left, *wait = NULL;
-        if (next != UINT64_MAX) {
-            const uint64_t now = kova_sys_monotonic(), ns = next > now ? next - now : 0;
-            left = (struct timespec){(time_t)(ns / 1000000000u), (long)(ns % 1000000000u)};
-            wait = &left;
-        }
-        struct kevent ev;
-        (void)kevent(wake, NULL, 0, &ev, 1, wait);
+        kova_sys_wait(&kova_pipe_reads.wakeup, NULL, 0, next);
         pthread_mutex_lock(&kova_pipe_reads.lock);
     }
     return NULL;
@@ -92,13 +85,10 @@ static void kova_pipe_read_start(void) {
     // default or ignored one can come with any flags. A parent's handler with `SA_SIGINFO`
     // leaves that flag behind on macOS when `exec` resets the handler to the default.
     if (before.sa_handler != SIG_DFL && before.sa_handler != SIG_IGN) return;
-    const int wake = kova_sys_wakeup_new();
-    if (wake < 0) return;
-    kova_pipe_reads.wake = wake;
+    if (kova_sys_wakeup_open(&kova_pipe_reads.wakeup) != 0) return;
     pthread_t thread;
     if (kova_program_thread_create(&thread, NULL, kova_pipe_read_watch, NULL) != 0) {
-        kova_pipe_reads.wake = -1;
-        close(wake);
+        kova_sys_wakeup_close(&kova_pipe_reads.wakeup);
         return;
     }
     pthread_detach(thread);
@@ -116,9 +106,8 @@ KOVA_SYS bool kova_sys_pipe_stoppable(const struct kova_stop *stop) {
 // through the stop, which gives its reason. Without a watcher, a plain `read`.
 KOVA_SYS ssize_t kova_sys_pipe_read(int fd, void *into, size_t count, const struct kova_stop *stop, uint8_t *stopped) {
     pthread_once(&kova_pipe_reads_once, kova_pipe_read_start);
-    const int wake = kova_pipe_reads.wake;
-    if (wake < 0) return read(fd, into, count);
-    struct kova_pipe_read r = {.thread = pthread_self(), .stop = stop, .waiter = {.fd = {wake, wake}}};
+    if (kova_pipe_reads.wakeup.os[0] == 0) return read(fd, into, count);
+    struct kova_pipe_read r = {.thread = pthread_self(), .stop = stop, .waiter = {.wakeup = kova_pipe_reads.wakeup}};
     // Linked before the stop's chain is, so a request that the check below misses finds the read
     // on the list once its wake reaches the watcher.
     pthread_mutex_lock(&kova_pipe_reads.lock);
@@ -126,7 +115,7 @@ KOVA_SYS ssize_t kova_sys_pipe_read(int fd, void *into, size_t count, const stru
     r.link = &kova_pipe_reads.first;
     if (r.next != NULL) r.next->link = &r.next;
     kova_pipe_reads.first = &r;
-    if (kova_stop_until(stop) < kova_pipe_reads.next) kova_sys_wakeup_post(wake);
+    if (kova_stop_until(stop) < kova_pipe_reads.next) kova_sys_wakeup_post(&kova_pipe_reads.wakeup);
     pthread_mutex_unlock(&kova_pipe_reads.lock);
     *stopped = (uint8_t)kova_wait_begin(&r.waiter, stop);
     ssize_t n = -1;

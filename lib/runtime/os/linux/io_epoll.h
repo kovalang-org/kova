@@ -179,7 +179,7 @@ static void kova_io_enqueue(struct kova_task *t, const char *at) {
     w->last = t;
     w->queued++;
     w->load++;
-    if (wake) kova_sys_wakeup_post(w->wake.fd);
+    if (wake) kova_sys_wakeup_post(&w->wake.wakeup);
     kova_word_lock_drop(&pool->lock);
 }
 
@@ -734,25 +734,10 @@ static void kova_io_retire(struct kova_io_worker *w, struct kova_io_wait *wait) 
 }
 
 static void kova_io_poll(struct kova_io_worker *w, uint64_t until) {
-    int ms = -1;
-    if (until != UINT64_MAX) {
-        const uint64_t now = kova_sys_monotonic();
-        const uint64_t ns = until > now ? until - now : 0;
-        const uint64_t left = ns / 1000000 + (ns % 1000000 != 0);
-        ms = left > INT32_MAX ? INT32_MAX : (int)left;
-    }
-    const int n = epoll_wait(w->epoll, w->events, sizeof w->events / sizeof w->events[0], ms);
+    const int n = epoll_wait(w->epoll, w->events, sizeof w->events / sizeof w->events[0], kova_poll_ms(until));
     if (n < 0 && errno != EINTR) kova_panic("can't wait on internal epoll", "a block's wait");
     w->event_next = 0;
     w->event_count = n > 0 ? (size_t)n : 0;
-}
-
-static void kova_io_drain_wake(struct kova_io_worker *w) {
-    uint64_t count;
-    while (read(w->wake.fd, &count, sizeof count) < 0) {
-        if (errno == EAGAIN) break;
-        if (errno != EINTR) kova_panic("can't read the internal epoll wake", "a block's wait");
-    }
 }
 
 static void kova_io_enter_worker(struct kova_io_worker *w, const char *at) {
@@ -777,10 +762,10 @@ static void kova_io_init_worker(struct kova_io_worker *w, struct kova_io_pool *p
     // The first park can be a standard stream write, even with another
     // standard stream closed. Never leave a private fd in a stdio slot.
     const int epoll = kova_fd_above_stdio(epoll_create1(EPOLL_CLOEXEC));
-    const int wake = kova_fd_above_stdio(eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC));
-    *w = (struct kova_io_worker){.pool = pool, .page = page, .epoll = epoll, .wake.fd = wake};
+    *w = (struct kova_io_worker){.pool = pool, .page = page, .epoll = epoll};
     struct epoll_event ev = {.events = EPOLLIN, .data.u64 = 0};
-    if (w->epoll < 0 || w->wake.fd < 0 || epoll_ctl(w->epoll, EPOLL_CTL_ADD, w->wake.fd, &ev) != 0)
+    if (w->epoll < 0 || kova_sys_wakeup_open(&w->wake.wakeup) != 0 ||
+        epoll_ctl(w->epoll, EPOLL_CTL_ADD, w->wake.wakeup.os[0], &ev) != 0)
         kova_panic("can't start the internal epoll worker", at);
 }
 
@@ -815,7 +800,7 @@ static bool kova_io_dispatch_wait(struct kova_io_worker *w) {
 // Resolve on delivery, then run only the oldest matching arm on this fd.
 static bool kova_io_deliver(struct kova_io_worker *w, struct epoll_event event) {
     if (event.data.u64 == 0) {
-        kova_io_drain_wake(w);
+        kova_sys_wakeup_take(&w->wake.wakeup);
         return false;
     }
     struct kova_io_fd *fd = kova_io_find_token(w, event.data.u64);
@@ -963,9 +948,9 @@ not_armed:
     errno = saved;
 }
 
-static void kova_io_park_until(int fd, uint32_t interests, unsigned *socket_waits,
-                               const struct kova_stop *stop, uint64_t until, const char *at) {
-    kova_io_park_fds(&fd, fd < 0 ? 0 : 1, interests, socket_waits, stop, until, false, at);
+// A park that only the stop or a time ends.
+static void kova_io_park_until(const struct kova_stop *stop, uint64_t until, const char *at) {
+    kova_io_park_fds(NULL, 0, 0, NULL, stop, until, false, at);
 }
 
 // The epoll park of a source subscription: suspend until the dispatcher retires
@@ -979,7 +964,7 @@ static bool kova_io_park_source(struct kova_waiter *me, const struct kova_stop *
 
 // `kova_park_source` on this worker. The publisher may still ring the retired
 // wait until the subscription is cleared under `lock`, but never after this
-// stack (or its worker's wake fd) goes away.
+// stack (or its worker's wakeup) goes away.
 static void kova_io_park_notified(struct kova_word_lock *lock, struct kova_waiter **subscription, const struct kova_stop *stop, const char *at) {
     const int saved = errno;
     struct kova_io_wait wait = {.fiber = kova_io_current, .waiter = {.owner = &kova_io_owner->wake, .active = true}, .until = UINT64_MAX};
@@ -991,7 +976,7 @@ static void kova_io_park_notified(struct kova_word_lock *lock, struct kova_waite
 // The caller rechecks the stock stop before retrying the syscall.
 KOVA_FN bool kova_io_park(int fd, uint32_t interests, unsigned *socket_waits, const struct kova_stop *stop, const char *at) {
     if (kova_io_group == NULL) return false;
-    kova_io_park_until(fd, interests, socket_waits, stop, UINT64_MAX, at);
+    kova_io_park_fds(&fd, fd < 0 ? 0 : 1, interests, socket_waits, stop, UINT64_MAX, false, at);
     return true;
 }
 
@@ -1001,11 +986,11 @@ static void kova_io_end(struct kova_group *g) {
     const int saved = errno;
     // The structured join retired all subscriptions, including nested groups
     // and source publications. Remote dispatchers can still be reaping the
-    // last stack off-fiber. Join them before closing any of their wake fds.
+    // last stack off-fiber. Join them before closing any of their wakeups.
     struct kova_io_pool *pool = g->io_worker->pool;
     kova_word_lock_take(&pool->lock);
     pool->quit = true;
-    for (size_t i = 1; i < pool->count; i++) kova_sys_wakeup_post(pool->workers[i].wake.fd);
+    for (size_t i = 1; i < pool->count; i++) kova_sys_wakeup_post(&pool->workers[i].wake.wakeup);
     kova_word_lock_drop(&pool->lock);
 #ifdef KOVA_TRACE
     // Deferred cancellation also wakes a reporter blocked on redirected stderr.
@@ -1029,7 +1014,7 @@ static void kova_io_end(struct kova_group *g) {
         if (w->held_proc_fd >= 0) close(w->held_proc_fd);
 #endif
         close(w->epoll);
-        close(w->wake.fd);
+        kova_sys_wakeup_close(&w->wake.wakeup);
     }
     free(pool);
     g->io_worker = NULL;

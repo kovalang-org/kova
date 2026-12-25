@@ -29,7 +29,8 @@ static void check(bool ok, const char *what, int line) {
     fprintf(stderr, "conformance_test.c:%d: failed: %s\n", line, what);
 }
 
-#define MS 1000000u
+// 64 bits: 5000 of them don't fit 32.
+#define MS UINT64_C(1000000)
 
 // Whether `fd` is readable within `ms` milliseconds.
 static bool readable(int fd, int ms) {
@@ -48,6 +49,14 @@ static bool cloexec(int fd) {
 static bool nonblocking(int fd) {
     const int flags = fcntl(fd, F_GETFL);
     return flags >= 0 && (flags & O_NONBLOCK) != 0;
+}
+
+static size_t read_whole(int fd, char *buf, size_t size) {
+    size_t n = 0;
+    for (ssize_t k; n < size - 1 && ((k = read(fd, buf + n, size - 1 - n)) > 0 || (k < 0 && errno == EINTR));)
+        if (k > 0) n += (size_t)k;
+    buf[n] = 0;
+    return n;
 }
 
 static void pause_ms(unsigned ms) {
@@ -263,7 +272,8 @@ static void test_park_deadline(void) {
     CHECK(pthread_join(id, NULL) == 0);
 }
 
-// Jobs on the idle threads, more at once than are kept, each seeing what was written before it.
+// Jobs on the idle threads, more at once than are kept, each seeing what was written before it, and
+// each waiting once on a wakeup.
 enum { JOBS = KOVA_THREADS_IDLE + 16, BATCHES = 20 };
 
 static struct {
@@ -274,11 +284,21 @@ static struct {
 
 static void job_main(void *in) {
     const size_t i = (size_t)((uint64_t *)in - jobs.in);
+    // A wait that a stop could end, which makes the thread's wakeup.
+    const struct kova_stop stop = {.until = UINT64_MAX, .due = KOVA_TIMED_OUT};
+    CHECK(kova_os_sleep(NULL, (void *)&stop, 1, here) == 0);
     jobs.out[i] = jobs.in[i] + 1;
     if (__atomic_sub_fetch(&jobs.left, 1, __ATOMIC_ACQ_REL) == 0) kova_baton_give(&jobs.all);
 }
 
+static int descriptors(void) {
+    int n = 0;
+    for (int fd = 0; fd < 1024; fd++) n += fcntl(fd, F_GETFD) >= 0;
+    return n;
+}
+
 static void test_idle_threads(void) {
+    const int before = descriptors();
     for (uint64_t n = 0; n < BATCHES; n++) {
         __atomic_store_n(&jobs.left, JOBS, __ATOMIC_RELAXED);
         for (size_t i = 0; i < JOBS; i++) {
@@ -291,6 +311,9 @@ static void test_idle_threads(void) {
     kova_word_lock_take(&kova_threads.lock);
     CHECK(kova_threads.idle_count <= KOVA_THREADS_IDLE);
     kova_word_lock_drop(&kova_threads.lock);
+    // A thread gives its job's wakeup back, idle or ended, though maybe after the job is seen done.
+    for (int ms = 0; ms < 5000 && descriptors() != before; ms++) pause_ms(1);
+    CHECK(descriptors() == before);
 }
 
 // Threads that ask for the CPU count first, at once.
@@ -365,38 +388,302 @@ static void test_turns(void) {
     }
 }
 
-// ── Wakeup ──────────────────────────────────────────────────────────────────────────────────
-static void *wakeup_post_main(void *p) {
+// ── A thread's wakeup, and the wait beside it ───────────────────────────────────────────────
+static void *wakeup_post_main(void *w) {
     pause_ms(10);
-    kova_sys_wakeup_post(*(int *)p);
+    kova_sys_wakeup_post(w);
     return NULL;
 }
 
+// Whether a wait beside `on` ends well before a time 5 s off.
+static bool wait_ends(const struct kova_sys_wakeup *w, const struct kova_sys_ready *on, size_t n) {
+    const uint64_t start = kova_sys_monotonic();
+    kova_sys_wait(w, on, n, start + 5000 * MS);
+    return kova_sys_monotonic() - start < 4000 * MS;
+}
+
+// Whether nothing but its time ends such a wait: 20 ms, not a moment less.
+static bool wait_lasts(const struct kova_sys_wakeup *w, const struct kova_sys_ready *on, size_t n) {
+    const uint64_t until = kova_sys_monotonic() + 20 * MS;
+    kova_sys_wait(w, on, n, until);
+    return kova_sys_monotonic() >= until;
+}
+
 static void test_wakeup(void) {
-    int fd = kova_sys_wakeup_new();
-    CHECK(fd >= 0);
-    if (fd < 0) return;
+    errno = ERANGE;
+    struct kova_sys_wakeup w = {0};
+    kova_sys_wakeup_close(&w); // None: nothing to give back.
+    CHECK(kova_sys_wakeup_open(&w) == 0);
+    const struct kova_sys_wakeup made = w;
+    CHECK(kova_sys_wakeup_open(&w) == 0);
+    CHECK(memcmp(&made, &w, sizeof w) == 0);
+    const int fd = w.os[0];
+    CHECK(fd > 2);
     CHECK(cloexec(fd));
     CHECK(nonblocking(fd));
-    CHECK(!readable(fd, 0));
-    kova_sys_wakeup_post(fd);
-    kova_sys_wakeup_post(fd);
-    CHECK(readable(fd, 0));
-    kova_sys_wakeup_drain(fd);
-    CHECK(!readable(fd, 0));
-    // A post from another thread wakes a wait already asleep.
+    CHECK(wait_lasts(&w, NULL, 0));
+    // A post before the wait is kept until one takes it; two before it end one wait.
+    kova_sys_wakeup_post(&w);
+    kova_sys_wakeup_post(&w);
+    CHECK(wait_ends(&w, NULL, 0));
+    CHECK(wait_lasts(&w, NULL, 0));
+    // A post from another thread ends a wait already asleep, one with no time too.
     pthread_t id;
-    CHECK(pthread_create(&id, NULL, wakeup_post_main, &fd) == 0);
-    struct kova_sys_ready on = {fd, KOVA_SYS_READ, 0};
-    kova_sys_wait(&on, 1, 5000);
-    CHECK((on.ready & KOVA_SYS_READ) != 0);
+    CHECK(pthread_create(&id, NULL, wakeup_post_main, &w) == 0);
+    CHECK(wait_ends(&w, NULL, 0));
     CHECK(pthread_join(id, NULL) == 0);
-    kova_sys_wakeup_drain(fd);
-    kova_sys_wait(&on, 1, 0);
-    CHECK(on.ready == 0);
-    kova_sys_wakeup_close(fd);
+    CHECK(pthread_create(&id, NULL, wakeup_post_main, &w) == 0);
+    kova_sys_wait(&w, NULL, 0, UINT64_MAX);
+    CHECK(pthread_join(id, NULL) == 0);
+    CHECK(wait_lasts(&w, NULL, 0));
+    kova_sys_wakeup_close(&w);
+    CHECK(errno == ERANGE);
+    CHECK(w.os[0] == 0 && w.os[1] == 0);
     CHECK(fcntl(fd, F_GETFD) < 0);
+    // One made while a standard stream is closed doesn't take its number.
+    const int in = fcntl(0, F_DUPFD_CLOEXEC, 3);
+    close(0);
+    CHECK(kova_sys_wakeup_open(&w) == 0);
+    CHECK(w.os[0] > 2);
+    CHECK(fcntl(0, F_GETFD) < 0);
+    if (in >= 0) {
+        dup2(in, 0);
+        close(in);
+    }
+    // A child forked meanwhile makes and uses one of its own.
+    const pid_t pid = fork();
+    if (pid == 0) {
+        struct kova_sys_wakeup own = {0};
+        if (kova_sys_wakeup_open(&own) != 0) _exit(1);
+        kova_sys_wakeup_post(&own);
+        _exit(wait_ends(&own, NULL, 0) && wait_lasts(&own, NULL, 0) ? 0 : 2);
+    }
+    int status = 0;
+    CHECK(pid > 0 && waitpid(pid, &status, 0) == pid && status == 0);
+    CHECK(wait_lasts(&w, NULL, 0));
+    kova_sys_wakeup_close(&w);
 }
+
+// C that closes every descriptor it doesn't know closes a wakeup's too. The next post or wait panics:
+// a post lost would leave its sleeper asleep, and `poll` returns at once for a closed descriptor.
+static void test_wakeup_gone(void) {
+    for (int i = 0; i < 3; i++) {
+        int ends[2], status = 0;
+        CHECK(kova_sys_pipe(ends) == 0);
+        fflush(stderr);
+        const pid_t pid = fork();
+        if (pid == 0) {
+            alarm(10);
+            dup2(ends[1], 2);
+            (void)kova_sys_start_os(true);
+            struct kova_sys_wakeup w = {0};
+            if (kova_sys_wakeup_open(&w) != 0) _exit(1);
+            close(w.os[0]);
+            if (i == 0) kova_sys_wakeup_post(&w);
+            else if (i == 1) kova_sys_wait(&w, NULL, 0, UINT64_MAX);
+            else kova_sys_wakeup_take(&w);
+            _exit(2);
+        }
+        CHECK(pid > 0);
+        close(ends[1]);
+        char got[4096];
+        read_whole(ends[0], got, sizeof got);
+        CHECK(waitpid(pid, &status, 0) == pid && WIFSIGNALED(status) && WTERMSIG(status) == SIGABRT);
+        CHECK(strncmp(got, "panic: a file descriptor that the runtime waits on is gone", 58) == 0);
+        close(ends[0]);
+    }
+}
+
+// What a wait waits for beside the wakeup: each of as many as it takes ends it, whatever its place,
+// and stays ready; the wait takes a post only of those that ended it.
+static void test_wait_ready(void) {
+    struct kova_sys_wakeup w = {0};
+    CHECK(kova_sys_wakeup_open(&w) == 0);
+    int ends[KOVA_SYS_READY_MAX][2];
+    struct kova_sys_ready on[KOVA_SYS_READY_MAX];
+    for (size_t i = 0; i < KOVA_SYS_READY_MAX; i++) {
+        CHECK(pipe(ends[i]) == 0);
+        on[i] = (struct kova_sys_ready){ends[i][0], POLLIN};
+    }
+    errno = ERANGE;
+    CHECK(wait_lasts(&w, on, KOVA_SYS_READY_MAX));
+    for (size_t i = 0; i < KOVA_SYS_READY_MAX; i++) {
+        CHECK(write(ends[i][1], "x", 1) == 1);
+        CHECK(wait_ends(&w, on, KOVA_SYS_READY_MAX));
+        CHECK(wait_ends(&w, on, KOVA_SYS_READY_MAX));
+        CHECK(wait_lasts(&w, on, i)); // Those before it alone.
+        char byte;
+        CHECK(read(ends[i][0], &byte, 1) == 1);
+    }
+    // Both at once: the post is taken, the other left as it was.
+    CHECK(write(ends[0][1], "x", 1) == 1);
+    kova_sys_wakeup_post(&w);
+    CHECK(wait_ends(&w, on, 1));
+    CHECK(wait_lasts(&w, NULL, 0));
+    CHECK(readable(ends[0][0], 0));
+    // A post ends a wait none of the others does.
+    kova_sys_wakeup_post(&w);
+    CHECK(wait_ends(&w, on + 1, KOVA_SYS_READY_MAX - 1));
+    // The end of what is waited for counts too.
+    close(ends[1][1]);
+    CHECK(wait_ends(&w, on + 1, 1));
+    CHECK(errno == ERANGE);
+    for (size_t i = 0; i < KOVA_SYS_READY_MAX; i++) {
+        close(ends[i][0]);
+        if (i != 1) close(ends[i][1]);
+    }
+    kova_sys_wakeup_close(&w);
+}
+
+static void on_alarm(int sig) {
+    (void)sig;
+}
+
+// A wait's time: never early, whatever part of a millisecond is left; one that has passed only
+// looks. A sleep is made of such waits: with a stop or without, through signals, with no
+// descriptor left where nothing but its time can end it, and `errno` stays the program's.
+static void test_wait_until(void) {
+    struct kova_sys_wakeup w = {0};
+    CHECK(kova_sys_wakeup_open(&w) == 0);
+    errno = ERANGE;
+    for (unsigned part = 1; part <= 2 * MS; part += 99991) {
+        uint64_t until = kova_sys_monotonic() + part;
+        kova_sys_wait(&w, NULL, 0, until);
+        CHECK(kova_sys_monotonic() >= until);
+        until = kova_sys_monotonic() + part;
+        // The address wait under it may end early for no reason.
+        while (kova_sys_monotonic() < until) kova_sys_wait(NULL, NULL, 0, until);
+    }
+    uint64_t start = kova_sys_monotonic();
+    for (int i = 0; i < 100; i++) {
+        kova_sys_wait(&w, NULL, 0, 0);
+        kova_sys_wait(&w, NULL, 0, start);
+        kova_sys_wait(NULL, NULL, 0, start);
+    }
+    CHECK(kova_sys_monotonic() - start < 1000 * MS);
+    // One past what `poll` counts in, 2^32 ms and one more: the post ends it, not a time cut short.
+    pthread_t id;
+    start = kova_sys_monotonic();
+    CHECK(pthread_create(&id, NULL, wakeup_post_main, &w) == 0);
+    kova_sys_wait(&w, NULL, 0, start + (((uint64_t)1 << 32) + 1) * MS);
+    CHECK(kova_sys_monotonic() - start >= 10 * MS);
+    CHECK(pthread_join(id, NULL) == 0);
+    // A passed time still finds what is ready: here, the post.
+    kova_sys_wakeup_post(&w);
+    kova_sys_wait(&w, NULL, 0, 0);
+    CHECK(wait_lasts(&w, NULL, 0));
+    kova_sys_wakeup_close(&w);
+
+    // Signals that arrive while it sleeps end no sleep.
+    struct sigaction act = {.sa_handler = on_alarm}, before;
+    CHECK(sigaction(SIGUSR2, &act, &before) == 0);
+    const pid_t parent = getpid(), pid = fork();
+    if (pid == 0) {
+        for (int i = 0; i < 20; i++) {
+            pause_ms(2);
+            kill(parent, SIGUSR2);
+        }
+        _exit(0);
+    }
+    CHECK(pid > 0);
+    start = kova_sys_monotonic();
+    CHECK(kova_os_sleep(NULL, NULL, 60 * MS, here) == 0);
+    CHECK(kova_sys_monotonic() - start >= 60 * MS);
+    while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) {
+    }
+    CHECK(sigaction(SIGUSR2, &before, NULL) == 0);
+
+    struct kova_stop stop = {.until = UINT64_MAX, .due = KOVA_TIMED_OUT};
+    errno = ERANGE;
+    start = kova_sys_monotonic();
+    CHECK(kova_os_sleep(NULL, &stop, 20 * MS, here) == 0);
+    CHECK(kova_sys_monotonic() - start >= 20 * MS);
+    stop.until = kova_sys_monotonic() + 20 * MS;
+    CHECK(kova_os_sleep(NULL, &stop, 5000 * MS, here) == KOVA_TIMED_OUT);
+    CHECK(kova_sys_monotonic() >= stop.until && kova_sys_monotonic() - stop.until < 4000 * MS);
+    kova_waiter_close();
+
+    struct rlimit files, none;
+    CHECK(getrlimit(RLIMIT_NOFILE, &files) == 0);
+    none = files;
+    none.rlim_cur = 0;
+    CHECK(setrlimit(RLIMIT_NOFILE, &none) == 0);
+    start = kova_sys_monotonic();
+    CHECK(kova_os_sleep(NULL, NULL, 20 * MS, here) == 0);
+    CHECK(kova_sys_monotonic() - start >= 20 * MS && kova_sys_monotonic() - start < 5000 * MS);
+    CHECK(errno == ERANGE);
+    CHECK(kova_sys_wakeup_open(&w) != 0 && w.os[0] == 0);
+    CHECK(errno == ERANGE);
+    CHECK(setrlimit(RLIMIT_NOFILE, &files) == 0);
+}
+
+#ifdef KOVA_INTERNAL_IO_EPOLL
+// ── A wake links its waiter, then posts ─────────────────────────────────────────────────────
+// A post that can't end until the test lets it: into an `eventfd` that blocks, one short of full.
+// What a poster has done by then is what a scheduler that a post sets going would find.
+struct held_wake {
+    struct kova_wait_wake owner;
+    struct kova_waiter waiter;
+    struct kova_stop stop;
+};
+
+static void *held_wake_main(void *p) {
+    struct held_wake *h = p;
+    kova_notify(&h->waiter);
+    return NULL;
+}
+
+static void *held_stop_main(void *p) {
+    struct held_wake *h = p;
+    kova_stop_cancel(&h->stop, KOVA_CANCELLED, NULL);
+    return NULL;
+}
+
+// Reads what the held poster wrote under a lock it still holds: on purpose no order.
+__attribute__((no_sanitize("thread"))) static bool held_linked(const struct held_wake *h) {
+    return *(struct kova_waiter *const volatile *)&h->owner.pending == &h->waiter;
+}
+
+static void test_wake_order(void) {
+    const int fd = eventfd(0, EFD_CLOEXEC);
+    const uint64_t full = UINT64_MAX - 1;
+    CHECK(fd >= 0 && write(fd, &full, sizeof full) == sizeof full);
+    // An epoll worker's wait: in the worker's inbox by the post.
+    struct held_wake h = {.owner = {.wakeup = {{fd, 0}}}, .stop = {.until = UINT64_MAX}};
+    h.waiter = (struct kova_waiter){.owner = &h.owner, .active = true};
+    pthread_t id;
+    CHECK(pthread_create(&id, NULL, held_wake_main, &h) == 0);
+    for (int ms = 0; ms < 5000 && !held_linked(&h); ms++) pause_ms(1);
+    CHECK(held_linked(&h));
+    uint64_t posts;
+    CHECK(read(fd, &posts, sizeof posts) == sizeof posts && posts == full);
+    CHECK(pthread_join(id, NULL) == 0);
+    CHECK(h.owner.pending == &h.waiter && h.waiter.notified);
+    // The one post. More wakes, of a source and of a stop, add neither a link nor a post, nor does
+    // any once the wait has retired.
+    CHECK(read(fd, &posts, sizeof posts) == sizeof posts && posts == 1);
+    kova_wake(&h.waiter, true);
+    kova_wake(&h.waiter, false);
+    CHECK(h.owner.pending == &h.waiter && h.waiter.pending_next == NULL);
+    kova_wake_retire(&h.waiter);
+    CHECK(h.owner.pending == NULL);
+    kova_wake(&h.waiter, true);
+    CHECK(h.owner.pending == NULL);
+    CHECK(!readable(fd, 0));
+    // A thread's own wait: the stop reads stopped by the post.
+    CHECK(write(fd, &full, sizeof full) == sizeof full);
+    h.waiter = (struct kova_waiter){.wakeup = {{fd, 0}}};
+    CHECK(kova_wait_begin(&h.waiter, &h.stop) == 0);
+    CHECK(pthread_create(&id, NULL, held_stop_main, &h) == 0);
+    for (int ms = 0; ms < 5000 && kova_stop_reason(&h.stop) == 0; ms++) pause_ms(1);
+    CHECK(kova_stop_reason(&h.stop) == KOVA_CANCELLED);
+    CHECK(read(fd, &posts, sizeof posts) == sizeof posts && posts == full);
+    CHECK(pthread_join(id, NULL) == 0);
+    kova_wait_end(&h.waiter);
+    CHECK(h.stop.waits == NULL);
+    close(fd);
+}
+#endif
 
 // ── Process exit as a waitable event ────────────────────────────────────────────────────────
 static void test_process_event(void) {
@@ -619,7 +906,7 @@ static void test_faults(void) {
 // ── Clocks ──────────────────────────────────────────────────────────────────────────────────
 static void test_clocks(void) {
     const uint64_t a = kova_sys_monotonic();
-    kova_sys_sleep(10 * MS);
+    CHECK(kova_os_sleep(NULL, NULL, 10 * MS, here) == 0);
     const uint64_t b = kova_sys_monotonic();
     CHECK(b - a >= 10 * MS && b - a < 5000 * MS);
     CHECK(kova_os_clock(NULL, here) >= b);
@@ -1003,14 +1290,6 @@ static void panic_nested(void) {
     kova_panic("nested", "there");
 }
 
-static size_t read_whole(int fd, char *buf, size_t size) {
-    size_t n = 0;
-    for (ssize_t k; n < size - 1 && ((k = read(fd, buf + n, size - 1 - n)) > 0 || (k < 0 && errno == EINTR));)
-        if (k > 0) n += (size_t)k;
-    buf[n] = 0;
-    return n;
-}
-
 static void test_last_words(void) {
     int ends[2];
     char got[4096];
@@ -1186,7 +1465,7 @@ static void pipe_read_stop(bool cancel) {
         do {
             n = kova_sys_pipe_read(ends[0], &byte, 1, &stop, &stopped);
             if (n < 0 && stopped == 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) {
-                stopped = (uint8_t)kova_wait_fd(ends[0], POLLIN, &stop, here);
+                stopped = (uint8_t)kova_wait_on(&(struct kova_sys_ready){ends[0], POLLIN}, 1, &stop, here);
                 continue;
             }
             break;
@@ -1667,7 +1946,11 @@ static const struct {
     void (*run)(void);
 } tests[] = {
     TEST(faults), TEST(fixed), TEST(address), TEST(word_lock), TEST(word_lock_sleepers), TEST(baton), TEST(park_deadline),
-    TEST(idle_threads), TEST(cpu_count), TEST(turns), TEST(wakeup), TEST(process_event), TEST(threads), TEST(clocks), TEST(memory),
+    TEST(idle_threads), TEST(cpu_count), TEST(turns), TEST(wakeup), TEST(wakeup_gone), TEST(wait_ready), TEST(wait_until),
+#ifdef KOVA_INTERNAL_IO_EPOLL
+    TEST(wake_order),
+#endif
+    TEST(process_event), TEST(threads), TEST(clocks), TEST(memory),
     TEST(entropy), TEST(failures), TEST(last_words), TEST(files), TEST(pipes), TEST(pipe_stops), TEST(processes),
     TEST(this_executable), TEST(terminal), TEST(hangup), TEST(addresses), TEST(signals), TEST(fibers),
 };

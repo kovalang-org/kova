@@ -23,16 +23,20 @@ KOVA_SYS int kova_sys_wakeup_new(void) {
     return eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
 }
 
-KOVA_SYS void kova_sys_wakeup_post(int fd) {
+KOVA_SYS void kova_sys_wakeup_post(const struct kova_sys_wakeup *w) {
     const uint64_t one = 1;
-    // EAGAIN means a wake is already pending. EINTR does not.
-    while (write(fd, &one, sizeof one) < 0 && errno == EINTR) {
+    // A write that adds to the count leaves `errno` alone. EAGAIN, a full count, is 2^64 - 2 posts, the
+    // next wait's already.
+    while (write(w->os[0], &one, sizeof one) < 0 && errno != EAGAIN) {
+        if (errno != EINTR) kova_wakeup_gone();
     }
 }
 
-KOVA_SYS void kova_sys_wakeup_drain(int fd) {
-    uint64_t drained;
-    while (read(fd, &drained, sizeof drained) > 0) {
+// One read takes the whole count; EAGAIN means there is none.
+KOVA_SYS void kova_sys_wakeup_take(const struct kova_sys_wakeup *w) {
+    uint64_t posts;
+    while (read(w->os[0], &posts, sizeof posts) < 0 && errno != EAGAIN) {
+        if (errno != EINTR) kova_wakeup_gone();
     }
 }
 

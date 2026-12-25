@@ -1,10 +1,10 @@
-// Real waits that can be interrupted by a stop. A native thread polls its wake
-// fd alongside any fd for the operation, or parks on a word (`kova_sys_address_wait`) for a
-// source-only subscription (e.g. a channel). Each wait links to the stops that
+// Real waits that can be interrupted by a stop. A native thread waits on its wakeup beside
+// what the operation waits for (`kova_sys_wait`), or parks on a word (`kova_sys_address_wait`)
+// for a source-only subscription (e.g. a channel). Each wait links to the stops that
 // can end it or give it an earlier deadline.
 #ifdef KOVA_INTERNAL_IO_EPOLL
 struct kova_wait_wake {
-    int fd;
+    struct kova_sys_wakeup wakeup;
     // The dispatcher never acquires a source or registry lock while holding this.
     struct kova_word_lock lock;
     struct kova_waiter *pending;
@@ -26,12 +26,12 @@ struct kova_wait_links {
     struct kova_stop_wait entries[8];
 };
 
-enum { KOVA_NOTE_FD, KOVA_NOTE_IDLE, KOVA_NOTE_PARKED, KOVA_NOTE_READY };
+enum { KOVA_NOTE_WAKEUP, KOVA_NOTE_IDLE, KOVA_NOTE_PARKED, KOVA_NOTE_READY };
 
 struct kova_waiter {
-    // Read, then write end: the same wakeup (`kova_sys_wakeup_new`). Created on demand.
-    int fd[2];
-    // KOVA_NOTE_FD outside a native source-only subscription. Relaxed throughout: it carries no
+    // Made at the first wait that needs it.
+    struct kova_sys_wakeup wakeup;
+    // KOVA_NOTE_WAKEUP outside a native source-only subscription. Relaxed throughout: it carries no
     // data, which the source's lock publishes; a publisher reads it under the lock the waiter
     // subscribed under, after the waiter set it IDLE, and the exchange and compare-exchange,
     // in one order on the word, decide whether the waiter sleeps and is woken.
@@ -48,7 +48,7 @@ struct kova_waiter {
 #endif
 };
 
-KOVA_STATE _Thread_local struct kova_waiter kova_me = {.fd = {-1, -1}};
+KOVA_STATE _Thread_local struct kova_waiter kova_me;
 
 // Owns the intrusive links. The wait's caller keeps its stop chain alive;
 // the publisher holds this lock until it is done with each linked waiter.
@@ -66,22 +66,17 @@ static inline void kova_no_native_wait(const char *at) {
 #define kova_no_native_wait(at) ((void)0)
 #endif
 
-// This thread's waiter, its wake fd made at its first fd-based wait.
+// This thread's waiter, its wakeup made.
 __attribute__((unused)) static struct kova_waiter *kova_waiter_mine(const char *at) {
     kova_no_native_wait(at);
     struct kova_waiter *me = &kova_me;
-    if (me->fd[0] >= 0) return me;
-    me->fd[0] = me->fd[1] = kova_sys_wakeup_new();
-    if (me->fd[0] < 0) kova_panic("the system can't make another file descriptor for a wait", at);
+    if (kova_sys_wakeup_open(&me->wakeup) != 0) kova_panic("the system can't make another file descriptor for a wait", at);
     return me;
 }
 
-// A job of `kova_threads` has ended: its wake fd goes with it.
+// A job of `kova_threads` has ended: its wakeup goes with it.
 __attribute__((unused)) static void kova_waiter_close(void) {
-    if (kova_me.fd[0] < 0) return;
-    kova_sys_wakeup_close(kova_me.fd[0]);
-    if (kova_me.fd[1] != kova_me.fd[0]) kova_sys_wakeup_close(kova_me.fd[1]);
-    kova_me.fd[0] = kova_me.fd[1] = -1;
+    kova_sys_wakeup_close(&kova_me.wakeup);
 }
 
 #ifdef KOVA_INTERNAL_IO_EPOLL
@@ -101,7 +96,30 @@ static void kova_wake_retire(struct kova_waiter *w) {
 #endif
 
 // A source notification is sticky; a stop wake asks the owner to recompute
-// this wait's reason and deadline. The publisher keeps the wait alive.
+// this wait's reason and deadline. The publisher holds the lock (a source's or
+// the stop registry's) that the wait must take before it ends, so the waiter,
+// its worker and its wakeup outlive the call. What the publisher changed, it
+// changed before, for the waiter to find.
+//
+// Link, then post. A worker takes its wakeup's posts, empties its inbox, and
+// sleeps only when it finds nothing. Whatever the publisher does between two
+// of those steps, a link is found:
+//
+//   take, link, post, empty     found; the post ends the next sleep at once, for nothing
+//   take, link, empty, post     the same: found before its post
+//   take, empty, link, post     the post ends the sleep, and the next pass finds it
+//
+// The other order loses one: post, take, empty, link, and the worker sleeps on
+// a linked waiter with no post to come. The inbox's lock hides that where the
+// worker is another thread, not where a post reaches the worker's own loop.
+//
+// Only the link that finds the inbox empty posts. Of two publishers, the second
+// finds the first's link, whose post is made or, under this lock, about to be; or
+// a local publisher's link, made on the worker itself, which empties the inbox
+// again before it sleeps. A stop and a source at once make one link: `notified`
+// stays, and a stop after it adds nothing. A deadline that comes first retires the
+// wait, which unlinks it under this lock: a wake then does nothing, and a post
+// already made costs the worker one pass that finds nothing.
 static void kova_wake(struct kova_waiter *w, bool source) {
 #ifdef KOVA_INTERNAL_IO_EPOLL
     struct kova_wait_wake *owner = w->owner;
@@ -110,12 +128,13 @@ static void kova_wake(struct kova_waiter *w, bool source) {
         if (w->active && !w->notified) {
             if (source) w->notified = true;
             if (w->pending_link == NULL) {
+                const bool first = owner->pending == NULL;
                 w->pending_next = owner->pending;
                 w->pending_link = &owner->pending;
-                if (owner->pending != NULL) owner->pending->pending_link = &w->pending_next;
-                // A local publisher is already on the worker that drains this inbox.
-                else if (!kova_wake_is_local(owner)) kova_sys_wakeup_post(owner->fd);
+                if (!first) owner->pending->pending_link = &w->pending_next;
                 owner->pending = w;
+                // A local publisher is already on the worker that drains this inbox.
+                if (first && !kova_wake_is_local(owner)) kova_sys_wakeup_post(&owner->wakeup);
             }
         }
         kova_word_lock_drop(&owner->lock);
@@ -127,57 +146,35 @@ static void kova_wake(struct kova_waiter *w, bool source) {
     // The publisher's lock (source or stop registry) orders transport
     // selection and keeps the word alive while it changes. The word is
     // only a hint; callers read the predicate separately.
-    if (__atomic_load_n(&w->note, __ATOMIC_RELAXED) != KOVA_NOTE_FD) {
+    if (__atomic_load_n(&w->note, __ATOMIC_RELAXED) != KOVA_NOTE_WAKEUP) {
         // A second notification needs no second syscall. The waiter is
         // asleep in the kernel, so the wake can wait for the lock's release.
         if (__atomic_exchange_n(&w->note, KOVA_NOTE_READY, __ATOMIC_RELAXED) == KOVA_NOTE_PARKED)
             kova_wake_after_drop(&w->note);
         return;
     }
-    kova_sys_wakeup_post(w->fd[1]);
+    // A thread's own wait. It takes the posts that ended its sleep, then reads its stop,
+    // which the publisher changed before the post: a post it took has its change to show,
+    // and one made since ends the next sleep, in this wait or, stale by then, a later one.
+    kova_sys_wakeup_post(&w->wakeup);
 }
 
 __attribute__((unused)) static void kova_notify(struct kova_waiter *w) {
     kova_wake(w, true);
 }
 
-// The milliseconds `kova_sys_wait` takes to wait until the monotonic clock reads `until`.
-static int kova_wait_ms(uint64_t until) {
-    if (until == UINT64_MAX) return -1;
-    const uint64_t now = kova_sys_monotonic();
-    const uint64_t ns = until > now ? until - now : 0;
-    const uint64_t ms = ns / 1000000 + (ns % 1000000 != 0);
-    return ms > INT32_MAX ? INT32_MAX : (int)ms;
-}
-
-// Waits until woken, until the monotonic clock reads `until` (`UINT64_MAX`: no time), or
-// until one of the `n` file descriptors of `fds` is ready for its events, their `ready`
-// set by the one wait beside the wake fd (at most 7: a child's pipes and its `pidfd`), then
-// takes every wake that came. A wake may be stale, so the caller checks again what it waits
-// for.
-__attribute__((unused)) static void kova_park_fds(struct kova_waiter *me, uint64_t until, struct kova_sys_ready *fds, int n) {
-    struct kova_sys_ready p[8] = {{me->fd[0], KOVA_SYS_READ, 0}};
-    for (int i = 0; i < n; i++) p[i + 1] = fds[i];
-    int ms = kova_wait_ms(until);
-    struct kova_cpu_slots *cpu = ms != 0 ? kova_cpu_pause() : NULL;
-    // A handoff can take time, especially if it starts a thread. Don't add
-    // that time to the deadline by waiting with the old relative timeout.
-    if (cpu != NULL && ms > 0) ms = kova_wait_ms(until);
-    kova_sys_wait(p, (size_t)n + 1, ms);
+// Waits until woken, until one of the `n` things in `on` may be ready (`kova_sys_wait`), or until
+// the monotonic clock reads `until` (`UINT64_MAX`: no time), its CPU slot handed off meanwhile;
+// the time that takes counts. A wake may be stale, so the caller checks again what it waits for.
+// `me` NULL: a wait that only the time ends, `n` 0.
+__attribute__((unused)) static void kova_park_on(struct kova_waiter *me, const struct kova_sys_ready *on, size_t n, uint64_t until) {
+    struct kova_cpu_slots *cpu = kova_cpu_pause();
+    kova_sys_wait(me == NULL ? NULL : &me->wakeup, on, n, until);
     kova_cpu_resume(cpu);
-    for (int i = 0; i < n; i++) fds[i].ready = p[i + 1].ready;
-    kova_sys_wakeup_drain(me->fd[0]);
-}
-
-// `kova_park_fds` with one file descriptor, `fd`, ready for `events` (-1 for none): a
-// socket's, or standard input's.
-__attribute__((unused)) static void kova_park_fd(struct kova_waiter *me, uint64_t until, int fd, short events) {
-    struct kova_sys_ready p = {fd, events, 0};
-    kova_park_fds(me, until, &p, fd < 0 ? 0 : 1);
 }
 
 __attribute__((unused)) static void kova_park(struct kova_waiter *me, uint64_t until) {
-    kova_park_fd(me, until, -1, 0);
+    kova_park_on(me, NULL, 0, until);
 }
 
 // A walk can meet the same stop through several paths. With the registry
@@ -254,7 +251,7 @@ static void kova_wait_retire(struct kova_waiter *me) {
 static void kova_park_note(struct kova_waiter *me, uint64_t until) {
     if (until != UINT64_MAX && until <= kova_sys_monotonic()) return;
     // Hand off the CPU slot even if a notification beat us here, just as
-    // when the wake fd was already readable. Only the syscall can be skipped.
+    // when the wakeup was already posted. Only the syscall can be skipped.
     struct kova_cpu_slots *cpu = kova_cpu_pause();
     uint32_t idle = KOVA_NOTE_IDLE;
     if (__atomic_compare_exchange_n(&me->note, &idle, KOVA_NOTE_PARKED, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
@@ -301,11 +298,11 @@ static bool kova_park_note_source(struct kova_waiter *me, const struct kova_stop
 
 #ifdef KOVA_INTERNAL_IO_EPOLL
 static void kova_io_park_notified(struct kova_word_lock *lock, struct kova_waiter **subscription, const struct kova_stop *stop, const char *at);
-static void kova_io_park_until(int fd, uint32_t interests, unsigned *socket_waits, const struct kova_stop *stop, uint64_t until, const char *at);
+static void kova_io_park_until(const struct kova_stop *stop, uint64_t until, const char *at);
 #endif
 
 // `kova_park_source` on this thread's transport. For sources and stops only;
-// waits involving OS descriptors use the fd path.
+// waits for the OS go through `kova_wait_on`.
 __attribute__((unused)) static void kova_park_notified(struct kova_word_lock *lock, struct kova_waiter **subscription, const struct kova_stop *stop, const char *at) {
 #ifdef KOVA_INTERNAL_IO_EPOLL
     if (kova_io_group != NULL) {
@@ -314,11 +311,11 @@ __attribute__((unused)) static void kova_park_notified(struct kova_word_lock *lo
     }
 #endif
     struct kova_waiter *me = &kova_me;
-    // A notification from here on sets the word, not the fd.
+    // A notification from here on sets the word, not the wakeup.
     __atomic_store_n(&me->note, KOVA_NOTE_IDLE, __ATOMIC_RELAXED);
     kova_park_source(lock, subscription, me, stop, kova_park_note_source, at);
     // Neither the source nor a stop publisher can still be using the word.
-    __atomic_store_n(&me->note, KOVA_NOTE_FD, __ATOMIC_RELAXED);
+    __atomic_store_n(&me->note, KOVA_NOTE_WAKEUP, __ATOMIC_RELAXED);
 }
 
 // A source with several concurrent waiters. A key distinguishes predicates
@@ -366,12 +363,12 @@ __attribute__((unused)) static void kova_stop_cancel(struct kova_stop *s, int re
     kova_word_lock_drop(&kova_stop_wait_lock);
 }
 
-// `os::sleep(world, stop, ns)` on the real OS, for a capability with a stop: a park until
-// the time, or the stop.
+// `os::sleep(world, stop, ns)` on the real OS: a park until the time, or the stop. Without a stop
+// nothing else can end it, so it needs no wakeup, which a system may have none left to give.
 __attribute__((unused)) static uint8_t kova_stop_sleep(const struct kova_stop *stop, uint64_t ns, const char *at) {
     const uint64_t now = kova_sys_monotonic();
     const uint64_t until = ns > UINT64_MAX - now ? UINT64_MAX : now + ns;
-    struct kova_waiter *me = kova_waiter_mine(at);
+    struct kova_waiter *me = stop == NULL ? NULL : kova_waiter_mine(at);
     int r = kova_wait_begin(me, stop);
     while (r == 0 && kova_sys_monotonic() < until) {
         // Read again after each wake: an `io.until(stop)`'s time comes with a request.
@@ -379,23 +376,21 @@ __attribute__((unused)) static uint8_t kova_stop_sleep(const struct kova_stop *s
         kova_park(me, deadline < until ? deadline : until);
         r = kova_stop_reason(stop);
     }
-    kova_wait_end(me);
+    if (me != NULL) kova_wait_end(me);
     return (uint8_t)r;
 }
 
-// A wait on the real OS for file descriptor `fd` to be ready for `events`, as a socket's for
-// a connection, bytes or room, or standard input's for bytes: a park on the thread's waiter
-// beside the fd, until `stop` stops or its time comes. Gives the stop's reason, else 0 once
-// the fd may be ready, or the wake was stale: the caller tries its call again, and does
-// its one thing or, stopped, nothing.
-__attribute__((unused)) static int kova_wait_fd(int fd, short events, const struct kova_stop *stop, const char *at) {
+// A wait on the real OS for one of the `n` things in `on`, as a socket for a connection, bytes
+// or room, or standard input for bytes: a park on the thread's waiter beside them, until `stop`
+// stops or its time comes. Gives the stop's reason, else 0 once one may be ready, or the wake
+// was stale: the caller tries its call again, and does its one thing or, stopped, nothing.
+__attribute__((unused)) static int kova_wait_on(const struct kova_sys_ready *on, size_t n, const struct kova_stop *stop, const char *at) {
     struct kova_waiter *me = kova_waiter_mine(at);
     int r = kova_wait_begin(me, stop);
     if (r == 0) {
-        kova_park_fd(me, kova_stop_until(stop), fd, events);
+        kova_park_on(me, on, n, kova_stop_until(stop));
         r = kova_stop_reason(stop);
     }
     kova_wait_end(me);
     return r;
 }
-

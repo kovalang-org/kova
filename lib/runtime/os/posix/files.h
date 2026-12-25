@@ -83,6 +83,10 @@ KOVA_FN int kova_fd_above_stdio(int fd) {
     return kova_fd_move_above_stdio(fd, false);
 }
 
+KOVA_COLD kova_wakeup_gone(void) {
+    kova_panic("a file descriptor that the runtime waits on is gone: C code closed it, or runs in a forked child", NULL);
+}
+
 // `os::open(stop, path, how, mode, mut read_kind)`: the file at `path` opened to read (`how` 0), or to
 // write, created if missing with the permission bits `mode` less the umask, and emptied (1),
 // appended to (2), or refused when it exists (3); or for random access (4, 5).

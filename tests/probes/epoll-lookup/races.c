@@ -302,7 +302,7 @@ static void stopped(bool expiry, bool helper_claims_first) {
             if (count) sched_yield();
         } while (count);
     }
-    const int wake = g.io_worker->wake.fd;
+    const int wake = g.io_worker->wake.wakeup.os[0];
     kova_group_end(&g);
     for (size_t i = 0; i < 3; i++)
         assert(answers[i] == (helper_claims_first && i == 2 ? KOVA_NET_UNKNOWN_HOST : expiry ? KOVA_TIMED_OUT : KOVA_CANCELLED));

@@ -169,8 +169,7 @@ static void stop_batch(void) {
     const struct kova_stop *native_stops[] = {&requested, &unrelated, &grace, &requested, &other_grace};
     struct kova_waiter native[sizeof native_stops / sizeof *native_stops] = {0};
     for (size_t i = 0; i < sizeof native / sizeof *native; i++) {
-        native[i].fd[0] = native[i].fd[1] = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
-        assert(native[i].fd[0] >= 0 && kova_wait_begin(&native[i], native_stops[i]) == 0);
+        assert(kova_sys_wakeup_open(&native[i].wakeup) == 0 && kova_wait_begin(&native[i], native_stops[i]) == 0);
     }
     struct kova_group g;
     root_open(&g);
@@ -181,11 +180,11 @@ static void stop_batch(void) {
     }
     assert(kova_stop_until(&grace) == UINT64_MAX);
     kova_stop_cancel(&requested, KOVA_CANCELLED, NULL);
-    assert(rings(g.io_worker->wake.fd) == 0); // These epoll waiters all belong to this worker.
+    assert(rings(g.io_worker->wake.wakeup.os[0]) == 0); // These epoll waiters all belong to this worker.
     for (size_t i = 0; i < sizeof native / sizeof *native; i++) {
-        assert(rings(native[i].fd[0]) == (i != 1 && i != 4));
+        assert(rings(native[i].wakeup.os[0]) == (i != 1 && i != 4));
         kova_wait_end(&native[i]);
-        assert(close(native[i].fd[0]) == 0);
+        kova_sys_wakeup_close(&native[i].wakeup);
     }
     // The deadline at the exact grace cutoff must win the tie. No waiter
     // saw either date at registration. An unrelated arm still needs data.
@@ -330,7 +329,7 @@ static void *native_receive(void *arg) {
 static void receive_local(void *arg) {
     receive_value(arg);
     // Check before returning to the dispatcher, which could drain an eventfd.
-    assert(rings(kova_io_owner->wake.fd) == 0);
+    assert(rings(kova_io_owner->wake.wakeup.os[0]) == 0);
 }
 
 static void local_handoff(void) {

@@ -213,9 +213,7 @@ static void kova_io_c_run(void *data) {
     kova_io_c_current = work;
     work->run(work->args);
     kova_io_c_current = NULL;
-    const int result_errno = errno;
     kova_waiter_close();
-    errno = result_errno;
 #ifdef KOVA_TRACE
     kova_top = trace;
 #endif

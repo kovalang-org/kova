@@ -29,7 +29,7 @@ static void end_group(struct kova_group *g) {
     for (size_t i = 0; i < KOVA_INTERNAL_IO_WORKERS; i++) {
         const struct kova_io_worker *w = &g->io_worker->pool->workers[i];
         fds[i][0] = w->epoll;
-        fds[i][1] = w->wake.fd;
+        fds[i][1] = w->wake.wakeup.os[0];
     }
     kova_group_end(g);
     assert(kova_io_owner == NULL && kova_io_current == NULL && kova_io_group == NULL);
@@ -111,7 +111,7 @@ static void closed_stdio(void) {
     open_group(&g);
     for (size_t i = 0; i < KOVA_INTERNAL_IO_WORKERS; i++) {
         const struct kova_io_worker *w = &g.io_worker->pool->workers[i];
-        assert(w->epoll > STDERR_FILENO && w->wake.fd > STDERR_FILENO);
+        assert(w->epoll > STDERR_FILENO && w->wake.wakeup.os[0] > STDERR_FILENO);
     }
     spawn(&g, write_closed, NULL, 0, false, NULL);
     spawn(&g, write_closed, NULL, 1, false, NULL);

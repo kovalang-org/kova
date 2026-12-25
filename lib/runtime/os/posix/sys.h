@@ -14,6 +14,18 @@ KOVA_SYS size_t kova_sys_start_os(bool testing);
 // Sets the registers of `fault` from its `os`, the context a `SA_SIGINFO` handler is given.
 KOVA_SYS void kova_sys_fault_registers(struct kova_sys_fault *fault);
 //
+// A wakeup's first word is its descriptor, a new one of which this gives, close-on-exec and
+// nonblocking, or -1 with `errno` set.
+KOVA_SYS int kova_sys_wakeup_new(void);
+// `poll` finds it readable once it is posted, until this takes every post so far. May set `errno`.
+KOVA_SYS void kova_sys_wakeup_take(const struct kova_sys_wakeup *w);
+// The panic of a post or a take that the system refuses: C in the program has closed the wakeup's
+// descriptor, or, on macOS, whose `fork` leaves a `kqueue` behind, the program goes on in a child. No
+// post could end a wait on it any more, and `poll` never sleeps on it (`os/posix/files.h`).
+__attribute__((noreturn)) KOVA_SYS void kova_wakeup_gone(void);
+// `fd`, or its copy above the standard streams' numbers where it has one of them (`os/posix/files.h`).
+static inline __attribute__((unused)) int kova_fd_above_stdio(int fd);
+//
 // `environ`, the C library's environment, is POSIX's on every OS; where a shared library can't
 // name it (macOS: `*_NSGetEnviron()`), the OS defines it as a macro.
 //

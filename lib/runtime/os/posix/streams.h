@@ -62,7 +62,7 @@ static int kova_stream_poll(int fd, short events, const struct kova_stop *stop, 
         if (stopped != 0) return stopped;
         struct pollfd p = {fd, events, 0};
         if (poll(&p, 1, 0) > 0) return kova_stop_reason(stop);
-        const int r = kova_wait_fd(fd, events, stop, at);
+        const int r = kova_wait_on(&(struct kova_sys_ready){fd, events}, 1, stop, at);
         if (r != 0) return r;
     }
 }

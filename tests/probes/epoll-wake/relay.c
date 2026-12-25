@@ -45,7 +45,7 @@ static void run(struct kova_task *t) {
         }
         if (lap % 64 == 63 && j->first_in_pair) {
             // A timer resume can publish a local wake after the inbox was drained.
-            kova_io_park_until(-1, 0, NULL, NULL, kova_sys_monotonic(), site);
+            kova_io_park_until(NULL, kova_sys_monotonic(), site);
         }
         assert(syscall(SYS_gettid) == thread && kova_io_owner == owner);
         kova_word_lock_take(&j->out->lock);

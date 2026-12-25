@@ -52,17 +52,22 @@ KOVA_SYS int kova_sys_wakeup_new(void) {
 }
 
 // A trigger already pending stays one.
-KOVA_SYS void kova_sys_wakeup_post(int fd) {
+KOVA_SYS void kova_sys_wakeup_post(const struct kova_sys_wakeup *w) {
+    const int saved = errno;
     struct kevent ev;
     EV_SET(&ev, 0, EVFILT_USER, 0, NOTE_TRIGGER, 0, NULL);
-    while (kevent(fd, &ev, 1, NULL, 0, NULL) < 0 && errno == EINTR) {
+    while (kevent(w->os[0], &ev, 1, NULL, 0, NULL) < 0) {
+        if (errno != EINTR) kova_wakeup_gone();
     }
+    errno = saved;
 }
 
-KOVA_SYS void kova_sys_wakeup_drain(int fd) {
+// The one event, which taking it resets.
+KOVA_SYS void kova_sys_wakeup_take(const struct kova_sys_wakeup *w) {
     struct kevent ev;
     const struct timespec none = {0, 0};
-    while (kevent(fd, NULL, 0, &ev, 1, &none) > 0) {
+    while (kevent(w->os[0], NULL, 0, &ev, 1, &none) < 0) {
+        if (errno != EINTR) kova_wakeup_gone();
     }
 }
 

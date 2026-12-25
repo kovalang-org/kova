@@ -68,7 +68,7 @@ int main(void) {
     struct kova_waiter *me = kova_waiter_mine(site);
     assert(kova_wait_begin(me, &stop) == 0);
     kova_stop_cancel(&stop, KOVA_CANCELLED, NULL);
-    struct pollfd ready = {me->fd[0], POLLIN, 0};
+    struct pollfd ready = {me->wakeup.os[0], POLLIN, 0};
     assert(poll(&ready, 1, 0) == 1 && (ready.revents & POLLIN));
     kova_wait_end(me);
     kova_waiter_close();

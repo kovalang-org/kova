@@ -85,14 +85,6 @@ int portable_mprotect(void *, size_t, int);
 int portable_madvise(void *, size_t, int);
 int portable_memalign(void **, size_t, size_t);
 
-// ── Exceptions: a wakeup's descriptors ──────────────────────────────────────────────────────
-// `core/wait.h` fills in what a wait waits for.
-#define KOVA_SYS_READ 1
-struct kova_sys_ready {
-    int fd;
-    short events, ready;
-};
-
 // ── What a system's own `system.h` says ─────────────────────────────────────────────────────
 #define KOVA_SYS_LINUX_SIGNALS 1
 

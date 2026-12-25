@@ -1,6 +1,6 @@
 // The network of the real OS (`core/net.h`). A socket is a file
 // descriptor, non-blocking, whose every wait, for a connection, for bytes or for room, parks
-// on the thread's one waiter beside the fd, the stop and its time (`kova_wait_fd`), and does
+// on the thread's one waiter beside the fd, the stop and its time (`kova_wait_on`), and does
 // its one thing or nothing.
 #include <arpa/inet.h>
 #include <netdb.h>
@@ -224,7 +224,7 @@ KOVA_FN int kova_net_wait(struct kova_sock *s, int fd, short events, const struc
 #else
     (void)s;
 #endif
-    return kova_wait_fd(fd, events, stop, at);
+    return kova_wait_on(&(struct kova_sys_ready){fd, events}, 1, stop, at);
 }
 
 // A listener at the first address the

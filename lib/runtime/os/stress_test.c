@@ -12,6 +12,7 @@
 // - a group's `}` reads what its tasks wrote;
 // - a task writes, then requests a `std::Stop` or fails its group, and the tasks it stops,
 //   parked in a receive or polling, read what it wrote: polling, with no lock between them;
+// - tasks that wait for a pipe's bytes are ended by them, by a stop, or by those and a time at once;
 // - tasks change data under a `std::Mutex` and a `std::ReadWriteMutex`, and readers check it.
 //
 //   stress_test [SECONDS]   (default 2; 0 runs one round)
@@ -372,6 +373,72 @@ static void test_cancel(bool io) {
     drop_end(halt.chan, true);
 }
 
+// ── A wait for the OS that bytes, a stop and a time end at once ──────────────────────────────
+enum { RACERS = 9, RACES = 25 };
+
+static struct {
+    void *stop; // A `std::Stop`.
+    int pipe[RACERS][2];
+    struct rec before;
+    uint64_t seed;
+} race;
+
+static bool race_request(struct job *j) {
+    (void)j;
+    fill(&race.before, race.seed);
+    kova_os_stop_request(race.stop, here);
+    return false;
+}
+
+static bool race_write(struct job *j) {
+    (void)j;
+    for (size_t i = 0; i < RACERS; i++) {
+        if (i % 3 != 1) CHECK(write(race.pipe[i][1], "x", 1) == 1);
+    }
+    return false;
+}
+
+// Of each three, one is ended by the bytes alone, one by the stop alone, so a wake lost shows
+// as a hang, and one by the first of both and a time of about as long.
+static bool race_wait(struct job *j) {
+    const size_t kind = j->index % 3;
+    void *until = kova_os_until(NULL, stop_of(j), race.stop, here);
+    void *within = kova_os_deadline(NULL, until, race.seed * 7919 % 1500000, here);
+    void *stop = kind == 0 ? stop_of(j) : kind == 1 ? until : within;
+    const int fd = race.pipe[j->index][0];
+    char byte;
+    ssize_t n;
+    int reason = 0;
+    while ((n = read(fd, &byte, 1)) < 0 && (errno == EAGAIN || errno == EINTR) &&
+           (reason = kova_net_wait(NULL, fd, POLLIN, stop, here)) == 0) {
+    }
+    CHECK(kind == 0 ? n == 1 : kind == 1 ? reason == KOVA_CANCELLED : n == 1 || reason != 0);
+    if (reason == KOVA_CANCELLED) CHECK(whole(&race.before, race.seed));
+    kova_os_stop_drop(within, here);
+    kova_os_stop_drop(until, here);
+    return false;
+}
+
+static void test_race(bool io) {
+    for (int k = 0; k < RACES; k++) {
+        race.seed = round_seed++;
+        race.stop = kova_os_stop_new(here);
+        for (size_t i = 0; i < RACERS; i++) {
+            CHECK(pipe(race.pipe[i]) == 0 && fcntl(race.pipe[i][0], F_SETFL, O_NONBLOCK) == 0);
+        }
+        struct kova_group *g = open_group(io);
+        for (size_t i = 0; i < RACERS; i++) spawn(g, race_wait, NULL, i);
+        spawn(g, k % 2 == 0 ? race_request : race_write, NULL, 0);
+        spawn(g, k % 2 == 0 ? race_write : race_request, NULL, 0);
+        CHECK(!end_group(g));
+        for (size_t i = 0; i < RACERS; i++) {
+            close(race.pipe[i][0]);
+            close(race.pipe[i][1]);
+        }
+        kova_os_stop_drop(race.stop, here);
+    }
+}
+
 // ── Mutexes ──────────────────────────────────────────────────────────────────────────────────
 enum { LOCKERS = 8, LOCKS = 3000 };
 
@@ -452,6 +519,7 @@ static const struct {
     {"stop parked", test_halt_parked},
     {"stop polled", test_halt_polled},
     {"cancel", test_cancel},
+    {"bytes, stop and time", test_race},
     {"mutex", test_mutex},
     {"rwmutex", test_rwmutex},
 };

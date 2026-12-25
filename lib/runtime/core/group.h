@@ -401,11 +401,7 @@ KOVA_FN void kova_library_leave(void) {
     --kova_export_depth;
     if (kova_export_depth != 0) {
         // A foreign TLS destructor can reenter after the worker closed its waiter.
-        if (kova_thread_exiting && kova_export_depth == 1) {
-            const struct kova_sys_c_error saved = kova_sys_c_error();
-            kova_waiter_close();
-            kova_sys_c_error_restore(saved);
-        }
+        if (kova_thread_exiting && kova_export_depth == 1) kova_waiter_close();
         return;
     }
     struct kova_thread_scope *scope = kova_scope;
@@ -413,11 +409,7 @@ KOVA_FN void kova_library_leave(void) {
     if (__atomic_load_n(&scope->started, __ATOMIC_RELAXED)) kova_thread_scope_end(scope);
     kova_cpu_slot = NULL;
     kova_scope = NULL;
-    if (kova_me.fd[0] >= 0) {
-        const struct kova_sys_c_error saved = kova_sys_c_error();
-        kova_waiter_close();
-        kova_sys_c_error_restore(saved);
-    }
+    kova_waiter_close();
 }
 
 static void *kova_thread_main(void *thread) {

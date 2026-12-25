@@ -257,12 +257,11 @@ KOVA_STATE struct {
     // A leaf: nothing else is locked while it is held.
     pthread_mutex_t lock;
     bool started;
-    // Its wake fd, read, then write end: the same wakeup (`kova_sys_wakeup_new`).
-    int wake[2];
+    struct kova_sys_wakeup wakeup;
     struct kova_reaped *items;
     size_t count;
     size_t capacity;
-} kova_reaper = {PTHREAD_MUTEX_INITIALIZER, false, {-1, -1}, NULL, 0, 0};
+} kova_reaper = {.lock = PTHREAD_MUTEX_INITIALIZER};
 
 static void *kova_reaper_main(void *arg) {
     (void)arg;
@@ -294,7 +293,7 @@ static void *kova_reaper_main(void *arg) {
             p = kova_resize(p, room, sizeof *p, "the reaper of std::process");
 #endif
         }
-        p[0] = (struct pollfd){kova_reaper.wake[0], POLLIN, 0};
+        p[0] = (struct pollfd){kova_reaper.wakeup.os[0], POLLIN, 0};
         int ms = -1;
         for (size_t i = 0; i < n; i++) {
             // A negative fd, a child with no `pidfd`, `poll` passes over.
@@ -304,7 +303,7 @@ static void *kova_reaper_main(void *arg) {
         pthread_mutex_unlock(&kova_reaper.lock);
         // Only this thread closes a `pidfd` it holds, so each polled is open.
         poll(p, (nfds_t)n + 1, ms);
-        kova_sys_wakeup_drain(kova_reaper.wake[0]);
+        kova_sys_wakeup_take(&kova_reaper.wakeup);
     }
     return NULL;
 }
@@ -314,8 +313,7 @@ static void *kova_reaper_main(void *arg) {
 static void kova_reaper_take(pid_t pid, int pidfd, const char *at) {
     pthread_mutex_lock(&kova_reaper.lock);
     if (!kova_reaper.started) {
-        kova_reaper.wake[0] = kova_reaper.wake[1] = kova_fd_above_stdio(kova_sys_wakeup_new());
-        if (kova_reaper.wake[0] < 0) kova_panic("the system can't make a file descriptor for the reaper of std::process", at);
+        if (kova_sys_wakeup_open(&kova_reaper.wakeup) != 0) kova_panic("the system can't make a file descriptor for the reaper of std::process", at);
         pthread_attr_t attr;
         pthread_attr_init(&attr);
         pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
@@ -335,7 +333,7 @@ static void kova_reaper_take(pid_t pid, int pidfd, const char *at) {
     }
     kova_reaper.items[kova_reaper.count++] = (struct kova_reaped){pid, pidfd};
     pthread_mutex_unlock(&kova_reaper.lock);
-    kova_sys_wakeup_post(kova_reaper.wake[1]);
+    kova_sys_wakeup_post(&kova_reaper.wakeup);
 }
 
 // A child `std::process` started: a `process::Child`'s, and `run`'s while it runs.
@@ -544,9 +542,9 @@ static void kova_child_park(struct kova_waiter *me, const struct kova_stop *stop
 #else
     (void)at;
 #endif
-    struct kova_sys_ready p[3];
-    for (int i = 0; i < n; i++) p[i] = (struct kova_sys_ready){fds[i], KOVA_SYS_READ, 0};
-    kova_park_fds(me, until, p, n);
+    struct kova_sys_ready on[3];
+    for (int i = 0; i < n; i++) on[i] = (struct kova_sys_ready){fds[i], POLLIN};
+    kova_park_on(me, on, (size_t)n, until);
 }
 
 // Drain both capture pipes while waiting for the

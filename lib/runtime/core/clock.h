@@ -42,17 +42,12 @@ KOVA_RT uint8_t kova_os_sleep(void *world, void *stop, uint64_t ns, const char *
         if (ns != 0) {
             const uint64_t now = kova_sys_monotonic();
             const uint64_t until = ns > UINT64_MAX - now ? UINT64_MAX : now + ns;
-            kova_io_park_until(-1, 0, NULL, stop, until, at);
+            kova_io_park_until(stop, until, at);
         }
         return (uint8_t)kova_stop_reason(stop);
     }
 #endif
-    if (world == NULL && stop != NULL) return kova_stop_sleep(stop, ns, at);
-    if (world == NULL) {
-        kova_no_native_wait(at);
-        kova_sys_sleep(ns);
-        return 0;
-    }
+    if (world == NULL) return kova_stop_sleep(stop, ns, at);
     struct kova_world *w = kova_sim_mine(world, at);
     // Its deadline is later than the clock, as it hasn't stopped.
     const uint64_t deadline = kova_stop_until(stop);
