@@ -602,6 +602,12 @@ pub fn check_package(
         records: cells::records_reads() && !image.slice,
         ..
     }
+    var lacks: ?TargetLacks = TargetLacks.of(request.build_for)
+    if lacks != null && has_dependency(units) {
+        // The way into a dependency can be a type's cleanup, in a body that nothing reaches too.
+        mono.every = true
+        mono.links = List<LackLink>.new()
+    }
     var endless = EndlessGraph{ .. }
     var reach = ErrorReach{ .. }
     var warned = List<RulesWarned>.new()
@@ -1015,8 +1021,10 @@ pub fn check_package(
             fast = false
         }
         let recorded: ?WalkDemands
+        var read_whole = false
         match outcome {
             BodyOutcome.Published => {
+                read_whole = true
                 errors_end = workspace.rules.diags.items.len()
                 authority->observe(workspace, completed, job)
                 let body: checked::Body = workspace.rules.out.body(outcome.body)
@@ -1166,6 +1174,30 @@ pub fn check_package(
                 }
             }
         }
+        if lacks != null && job.test_ {
+            // Of one that isn't read whole too: an ordinal counts them all.
+            lacks.tests->push(job.starts_at(src))
+        }
+        if lacks != null && read_whole {
+            let run: checked::Range = mono.walk.last_run(job)
+            let named: List<NamedAt> = workspace.named_at.clone()
+            let told: !tables::BodyError = lacks->read_body(
+                mut workspace.rules,
+                job,
+                named,
+                run,
+                mut mono.walk,
+            )
+            if told.error != null {
+                walk_error = tables::RowError.Malformed
+                break
+            }
+            if workspace.rules.diags.items.len() != errors_end {
+                errors_end = workspace.rules.diags.items.len()
+                silent = false
+                fast = false
+            }
+        }
         let reached_here: List<u32> = reached_calls(
             workspace.called,
             recorded,
@@ -1173,6 +1205,19 @@ pub fn check_package(
             first_expr,
             first_stmt,
         )
+        if image.reach != null && !job.test_ {
+            let row: BodyReach!tables::BodyError = workspace.rules->body_reach(
+                job,
+                reached_here,
+                first_expr,
+                first_stmt,
+            )
+            if row.error != null {
+                walk_error = tables::RowError.Malformed
+                break
+            }
+            image.reach->push(own row)
+        }
         mark_calls(
             workspace.rules.out,
             first_expr,
@@ -1210,7 +1255,7 @@ pub fn check_package(
         if draft != null {
             draft->body(nth, workspace.called, workspace.function_values, reached_here, calls_c)
         }
-        reach->record(job, completed.name, root, own reached_here, before, errors_end)
+        reach->record(job, workspace.rules.input.name, root, own reached_here, before, errors_end)
         job.record_usage(
             mut workspace,
             job.is_for_tests(units[job.unit].src),
@@ -1529,6 +1574,11 @@ pub fn check_package(
         var result: !tables::BodyError = mono->specialize(mut checker, starts, mut templates)
         cells::open_declarations()
         mono->end_visit()
+        if lacks != null && result.error == null {
+            let lacks_: cells::Speaking = cells::Speaking.of(cells::PackagePass.Lacks)
+            result = lacks.report_reached(mut checker, mono)
+            (own lacks_).end()
+        }
         mem::swap(mut checker.out, mut image.module.bodies)
         if result.error == null && image.keep {
             let entries: checked::Run<checked::FnEntry>!tables::BodyError = checker->export_fn_entries(

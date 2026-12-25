@@ -69,6 +69,17 @@ A program that imports `c`, or has `[c]` sources, compiles that C for its target
 
 C for `browser-wasm` is Emscripten's: a pointer, `size_t` and `long` take 4 bytes there. A `c.h` that includes only headers `kova` has, as `<stddef.h>` and `<stdint.h>`, needs nothing else. For the C library's headers `kova` asks the `emcc` on the `PATH` where they are; without one the error (`c-header`) says how to install the [Emscripten SDK](https://emscripten.org/docs/getting_started/downloads.html), and no module is left out. A struct that holds a `long double` crosses only by its address.
 
+What a page can't have is an error where it is used (`target-lacks`):
+
+```text
+error[target-lacks]: `fs::FileReader.open` isn't available on `browser-wasm`: a page has no files
+```
+
+- That is files, standard input, sockets and servers, processes, the terminal, the environment and `main`'s `args`, signals (`Stop.on`), simulated worlds (`testing::World`), and in `std::crypto` whatever works with a secret key: `AeadKey`, `hmac`, `hkdf`, key exchange and `constant_time_equal`. Hashes, passwords, `PublicKey.verify` and `std::random` are there, and so is all other code of `std`.
+- `taskgroup`, `Channel` and `time::sleep` are `not-built` for it so far.
+- `kova doc` says it of each function, as `kova doc fs::FileReader.open` does.
+- A use in a dependency is an error only if your package leads to it, and is told on your line that does. Keep code that needs the desktop in a package of its own, which the page's package doesn't use.
+
 ## Tests and Runs
 
 `kova test` and `kova run` run code on the machine they run on, so `--target` there names this machine's own target alone. For another platform, build the program with `kova build --target=OS-ARCH`, copy it to a machine of that target and run it there; run the tests with `kova test` on such a machine.

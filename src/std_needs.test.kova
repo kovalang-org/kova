@@ -1,0 +1,300 @@
+import std
+import std::ascii
+import std::mem
+import std::testing
+import kova_compiler::checker
+import kova_compiler::diag
+import kova_compiler::tables
+import kova_compiler::target
+
+// What `std` stands on: each function of `std::os` and each C function that it calls, by what that
+// needs of the system. The rest must be in `ON_EVERY_TARGET`, so a new one is sorted here first.
+struct Below {
+    need: target::Need,
+    names: String,
+}
+
+const FILES: String = r"""
+    file_map mapped_bytes file_unmap open cwd realpath stat readdir walk_open walk_next walk_skip
+    walk_drop mkdir remove remove_tree rename symlink readlink same_file chmod set_mtime mkdtemp
+    read_all read read_exact_at write_at set_size file_stat sync sync_dir draft_open draft_finish
+    draft_drop file_lock open_entry readdir_entry edit_entry lock_entry file_unlock link_entry
+    move_entry file_snapshot file_touch_atime
+    """
+
+const NETWORK: String = r"""
+    net_redirect_address net_listen net_port net_accept net_connect net_read net_write
+    net_write_counted net_write_unanswered net_watch net_unwatch net_stale net_http_idle net_drop
+    """
+
+const PROCESSES: String = r"""
+    process_pid process_executable process_start process_output child_wait child_signal child_pid
+    child_detach child_drop process_pipe process_find
+    """
+
+const TERMINAL: String = "tty_read tty_write tty_close tty_open tty_size tty_read_line tty_raw tty_put_back"
+
+const ENVIRONMENT: String = "has_env env env_at"
+
+const SIGNALS: String = "stop_on signal_number signal_last"
+
+const TASKS: String = r"""
+    taskgroup sleep chan_new chan_free chan_clone chan_queued chan_slot chan_send chan_sent
+    chan_receive chan_received chan_drop task_thread task_pool
+    """
+
+const SECRETS: String = r"""
+    kova_crypto_aes128gcm_expand kova_crypto_aes128gcm_open kova_crypto_aes128gcm_seal
+    kova_crypto_aes256gcm_expand kova_crypto_aes256gcm_open kova_crypto_aes256gcm_seal
+    kova_crypto_chacha20poly1305_open kova_crypto_chacha20poly1305_seal kova_crypto_equal
+    kova_crypto_hkdf_expand_sha256 kova_crypto_hkdf_expand_sha384 kova_crypto_hkdf_expand_sha512
+    kova_crypto_hmac_sha1 kova_crypto_hmac_sha256 kova_crypto_hmac_sha384 kova_crypto_hmac_sha512
+    kova_crypto_mlkem768_decapsulate kova_crypto_mlkem768_keys kova_crypto_p256_ecdh
+    kova_crypto_p256_public kova_crypto_x25519 kova_crypto_x25519_public
+    """
+
+fn lacking() List<Below> {
+    return List<Below>.from([
+        Below{ need: target::Need.Files, names: FILES },
+        Below{ need: target::Need.Network, names: NETWORK },
+        Below{ need: target::Need.Processes, names: PROCESSES },
+        Below{ need: target::Need.Terminal, names: TERMINAL },
+        Below{ need: target::Need.Environment, names: ENVIRONMENT },
+        Below{ need: target::Need.Signals, names: SIGNALS },
+        Below{ need: target::Need.Tasks, names: TASKS },
+        Below{ need: target::Need.Secrets, names: SECRETS },
+    ])
+}
+
+// A name that ends in `*` stands for all that begin so. Those of `sim_*` run in a simulated world
+// alone, and without `testing::World.new` there is none.
+const ON_EVERY_TARGET: String = r"""
+    sim_* string_append string_push string_reserve string_keep_first same_world find_byte
+    find_control find find_last utf8_decode utf8_count utf8_first_invalid append_hex_byte next_id
+    hash_seed hash_bytes teddy_build byte_rank grapheme_end column_prefix regex_skip regex_skip_back
+    stopped limited stop_new stop_requested stop_hold stop_drop real mutex_new mutex_free rwmutex_new
+    rwmutex_free stack_low map_zeroed unmap clock wall deadline until stop_after stop_request
+    parallelism file_write print_write close is_tty fill_entropy
+
+    kova_math_* kova_checksum_crc32 kova_checksum_crc32c kova_password_kdf_derive
+    kova_password_kdf_verify kova_password_kdf_wipe_tag kova_crypto_md5 kova_crypto_md5_digest
+    kova_crypto_md5_init kova_crypto_md5_update kova_crypto_sha1 kova_crypto_sha1_digest
+    kova_crypto_sha1_init kova_crypto_sha1_update kova_crypto_sha256 kova_crypto_sha256_digest
+    kova_crypto_sha256_init kova_crypto_sha256_update kova_crypto_sha384 kova_crypto_sha384_digest
+    kova_crypto_sha384_init kova_crypto_sha384_update kova_crypto_sha512 kova_crypto_sha512_digest
+    kova_crypto_sha512_init kova_crypto_sha512_update kova_crypto_wipe kova_crypto_p256_valid_point
+    kova_crypto_p256_verify kova_crypto_p384_* kova_crypto_rsa_power
+    kova_crypto_rsa_pss_verify_sha256 kova_crypto_rsa_pss_verify_sha384
+    kova_crypto_rsa_pss_verify_sha512
+    """
+
+// The types that only a marked function makes a value of. A function that takes one needs no mark,
+// as a page has nothing to give it. The test below holds each to that.
+const NEVER_MADE: String = r"""
+    fs::Dir fs::FileReader fs::RandomAccessFile fs::LockedFile fs::Draft fs::Lock fs::Walk ptr::Mmap
+    process::Pipe process::Child tty::Terminal tty::Raw testing::World
+    net::Listener net::Connection net::ReadHalf net::WriteHalf tls::Connection
+    http::Client http::Stream http::ClientStream http::Wire
+    crypto::AeadKey crypto::MlKem768Keys
+    std::Sender<T> std::Receiver<T>
+    """
+
+fn words_of(text: String) List<String> {
+    var out = List<String>.new()
+    for line in text.lines() {
+        for word in line.split(" ") {
+            if word != "" {
+                out->push(word.clone())
+            }
+        }
+    }
+    return out
+}
+
+struct NeedAudit {
+    rows: Map<u32, checker::BodyReach> = Map<u32, checker::BodyReach>.new(),
+    below: Map<String, target::Need> = Map<String, target::Need>.new(),
+    never_made: List<String> = List<String>.new(),
+    faults: List<String> = List<String>.new(),
+}
+
+fn NeedAudit.of(rows: List<checker::BodyReach>) NeedAudit {
+    var a = NeedAudit{ never_made: words_of(NEVER_MADE), .. }
+    for b in lacking() {
+        for name in words_of(b.names) {
+            testing::expect(!a.below.contains(name))
+            a.below->put(name.clone(), b.need)
+        }
+    }
+    for given in rows {
+        var row: checker::BodyReach = given.clone()
+        for other in mut row.others {
+            // As the wrapper that calls it is named.
+            other.* = other.trim_prefix("kova_c_call_3_std").clone()
+        }
+        a.rows->put(row.slot, own row)
+    }
+    return a
+}
+
+fn (a: NeedAudit).takes_unmade(row: checker::BodyReach) bool {
+    for t in row.takes {
+        if a.never_made.contains(t) {
+            return true
+        }
+    }
+    return false
+}
+
+fn (a: NeedAudit).gives_unmade(row: checker::BodyReach) ?String {
+    for t in a.never_made {
+        if names_type(row.gives, t) {
+            return t.clone()
+        }
+    }
+    return null
+}
+
+struct Found {
+    need: target::Need,
+    // The function that stands for it, and what calls that.
+    what: String,
+}
+
+// What `from` leads to that some target lacks. A marked function answers for all below it, and one
+// that takes a value which such a target never has isn't called there.
+fn (a: NeedAudit).behind(from: checker::BodyReach) List<Found> {
+    var out = List<Found>.new()
+    var seen = Set<u32>.new()
+    seen->add(from.slot)
+    var open: List<u32> = List<u32>.from([from.slot])
+    for let slot = open->pop() {
+        let row: ?checker::BodyReach = a.rows.get(slot)
+        if row == null {
+            // An interface's function: whoever gives the value has made it.
+            continue
+        }
+        for other in row.others {
+            let need: ?target::Need = a.below.get(other)
+            if need != null {
+                out->push(Found{ need: need, what: "${other} in ${row.name}" })
+            }
+        }
+        for callee in row.calls {
+            if seen.contains(callee) {
+                continue
+            }
+            seen->add(callee)
+            let to: ?checker::BodyReach = a.rows.get(callee)
+            if to == null {
+                continue
+            }
+            var need: ?target::Need = to.needs
+            if to.module == "std::os" {
+                need = a.below.get(to.name.trim_prefix("os::"))
+            }
+            if need != null {
+                out->push(Found{ need: need, what: "${to.name} in ${row.name}" })
+            } else if !a.takes_unmade(to) {
+                open->push(callee)
+            }
+        }
+    }
+    return out
+}
+
+fn names_type(text: String, name: String) bool {
+    let at: ?usize = text.index_of(name)
+    if at == null {
+        return false
+    }
+    let next: u8 = text.get(at + name.len()) ?? ' '
+    return !ascii::is_letter(next) && !ascii::is_digit(next) && next != '_'
+}
+
+test "each function of std says what it needs that a target may lack" (io: std::Io) {
+    var s: StdProducer = try repo_std(target::BROWSER_WASM, io)
+    s.reach = List<checker::BodyReach>.new()
+    var diags = diag::DiagnosticList{ .. }
+    let result: StdProduction = try s->produce([], false, mut diags, io)
+    testing::expect(result.gap == null && !checker::has_error(diags.items))
+    let rows: ?List<checker::BodyReach> = mem::replace(mut s.reach, null)
+    if rows == null {
+        panic("no bodies")
+    }
+    testing::expect(rows.len() > 1000)
+    var a = NeedAudit.of(rows)
+
+    let known: List<String> = words_of(ON_EVERY_TARGET)
+    var stands_on = Set<String>.new()
+    for e in a.rows.entries() {
+        let row: checker::BodyReach = e.value
+        if row.module == "std::os" && row.public {
+            stands_on->add(row.name.trim_prefix("os::").clone())
+        }
+        for other in row.others {
+            stands_on->add(other.clone())
+        }
+    }
+    for name in stands_on.items() {
+        var sorted: bool = a.below.contains(name)
+        for k in known {
+            if k == name || (k.ends_with("*") && name.starts_with(k.trim_suffix("*"))) {
+                sorted = true
+            }
+        }
+        if !sorted {
+            a.faults->push(
+                "`${name}` is new below `std`: add it to `ON_EVERY_TARGET`, or to `lacking` under what it needs",
+            )
+        }
+    }
+
+    for e in a.rows.entries() {
+        let row: checker::BodyReach = e.value
+        if !row.public || tables::std_only_of(row.module) != null {
+            continue
+        }
+        let found: List<Found> = a.behind(row)
+        if row.needs != null {
+            // Nothing below shows it of these: standard input is a file like others, a world is made
+            // by what runs in one, one that takes what a page never has is marked for its reader, and
+            // one may make a value whose functions alone do the thing.
+            if (
+                row.needs == target::Need.Input
+                || row.needs == target::Need.Worlds
+                || a.takes_unmade(row)
+                || a.gives_unmade(row) != null
+            ) {
+                continue
+            }
+            var right = false
+            for f in found {
+                right = right || f.need == row.needs
+            }
+            if !right {
+                a.faults->push(
+                    "`${row.name}` is marked `#needs(${row.needs.word()})`, and nothing below it does",
+                )
+            }
+            continue
+        }
+        if a.takes_unmade(row) {
+            continue
+        }
+        for f in found {
+            a.faults->push("`${row.name}` needs `#needs(${f.need.word()})`: it leads to ${f.what}")
+        }
+        for name in a.never_made {
+            if names_type(row.gives, name) {
+                a.faults->push(
+                    "`${row.name}` gives a `${name}` on every target, and it is in `NEVER_MADE`: mark the function, or take the type out",
+                )
+            }
+        }
+    }
+    if a.faults.len() != 0 {
+        a.faults->sort()
+        panic("${a.faults.join("\n")}")
+    }
+}

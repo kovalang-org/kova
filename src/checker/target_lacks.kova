@@ -1,0 +1,443 @@
+//! What the target checked can't give: a function of `std` that `#needs(…)` it, a `taskgroup`, and
+//! `main`'s `args`. Each body is checked from signatures alone, so the package's own is told on its
+//! line that it uses one. A dependency's body is told nothing: it may be for another target, and
+//! what it uses counts only if the package leads to it. That is known once every body is checked
+//! and the pass over the instances has followed what each leads to, through function values,
+//! interfaces, type arguments and cleanup too; the error is on the package's line where the way
+//! into the dependency begins.
+//!
+//! A target that lacks nothing has no `TargetLacks`, and pays for none of this.
+
+import std
+import kova_compiler::ast
+import kova_compiler::checked
+import kova_compiler::diag
+import kova_compiler::tables
+import kova_compiler::target
+
+// Where a body names a function as a value, or, for a null `slot`, begins a `taskgroup`. A call's
+// place is in its row.
+struct NamedAt {
+    slot: ?u32,
+    at: u32,
+}
+
+// Something that the target lacks, and where a body uses it.
+struct LackUse {
+    need: target::Need,
+    name: String,
+    site: InstanceSite,
+}
+
+fn (u: LackUse).before(other: LackUse) bool {
+    if u.site.line != other.site.line {
+        return u.site.line < other.site.line
+    }
+    return u.site.col < other.site.col
+}
+
+// One step of the way from a body to what it needs. A type leads to its own functions.
+struct LackLink {
+    from: Asker,
+    to: Asker,
+    site: ?InstanceSite,
+}
+
+// What a body has been told of.
+struct BodyLack implements std::Equality, std::Hash {
+    body: Asker,
+    use: InstanceSite,
+}
+
+struct TargetLacks {
+    on: target::Target,
+    // The first use in each body of a dependency, by its slot.
+    within: Map<u32, LackUse> = Map<u32, LackUse>.new(),
+    // Where each test begins, by its ordinal.
+    tests: List<InstanceSite> = List<InstanceSite>.new(),
+}
+
+fn TargetLacks.of(t: target::Target) ?TargetLacks {
+    if !t.lacks_any() {
+        return null
+    }
+    return TargetLacks{ on: t, .. }
+}
+
+fn is_dependency(src: diag::Source) bool {
+    return (src.package ?? 0) != 0
+}
+
+// Says so of `main`, which start-up can't give its `args` there.
+fn refuse_args(src: diag::Source, at: u32, t: target::Target, diags: mut diag::DiagnosticList) {
+    let need = target::Need.Environment
+    if t.lacks(need) {
+        diags->add(
+            src,
+            at,
+            need.refusal_name(),
+            "`main`'s `args` ${need.refusal(t)}",
+            "write `fn main(io: std::Io)`, and keep what reads a command line in a package for the desktop",
+        )
+    }
+}
+
+fn (job: PackageJob).starts_at(src: diag::Source) InstanceSite {
+    let at: diag::LineCol = src.line_col(job.span.start)
+    return InstanceSite{ unit: job.unit, line: at.line, col: at.col }
+}
+
+// The body just checked, whose demands `run` are the last of `walk`.
+fn (l: mut TargetLacks)->read_body(
+    c: mut Rules,
+    job: PackageJob,
+    named: []NamedAt,
+    run: checked::Range,
+    walk: mut WitnessReplay,
+) !tables::BodyError {
+    if c.src.in_std {
+        return
+    }
+    let whole: InstanceSite = job.starts_at(c.src)
+    var uses = List<LackUse>.new()
+    for n in named {
+        let lc: diag::LineCol = c.src.line_col(n.at)
+        let site = InstanceSite{ unit: job.unit, line: lc.line, col: lc.col }
+        if n.slot == null {
+            if l.on.lacks(target::Need.Tasks) {
+                uses->push(LackUse{ need: target::Need.Tasks, name: "taskgroup", site: site })
+            }
+        } else {
+            try l.use_of(mut c, n.slot, site, mut uses)
+        }
+    }
+    for k in run.start..<(run.start + run.len) {
+        let d: WitnessDemand = walk.demands[usize(k)]
+        match d {
+            WitnessDemand.Call => {
+                let slot: u32 = d.call.slot
+                if d.value_type != null {
+                    // A function value has no place in its row: the way through it begins where
+                    // it is named.
+                    for n in named {
+                        if n.slot == slot {
+                            let lc: diag::LineCol = c.src.line_col(n.at)
+                            walk.sites->put(
+                                k,
+                                InstanceSite{ unit: job.unit, line: lc.line, col: lc.col },
+                            )
+                            break
+                        }
+                    }
+                    if walk.sites.contains(k) {
+                        continue
+                    }
+                }
+                try l.use_of(mut c, slot, walk.sites.get(k) ?? whole, mut uses)
+            }
+            _ => {}
+        }
+    }
+    uses->sort_by(LackUse.before)
+    if is_dependency(c.src) {
+        if uses.len() != 0 {
+            l.within->put(job.slot, uses[0].clone())
+        }
+        return
+    }
+    if c.input.twin {
+        // The same text as its other half.
+        return
+    }
+    for i, u in uses {
+        if i != 0 && u.site == uses[i - 1].site {
+            continue
+        }
+        c.diags->add(
+            c.src,
+            c.src.line_starts[usize(u.site.line - 1)] + u.site.col - 1,
+            u.need.refusal_name(),
+            "`${u.name}` ${u.need.refusal(l.on)}",
+            u.need.instead(),
+        )
+    }
+}
+
+fn (l: TargetLacks).use_of(
+    c: mut Rules,
+    slot: u32,
+    site: InstanceSite,
+    uses: mut List<LackUse>,
+) !tables::BodyError {
+    if slot >= c.input.types.first_signature() {
+        return
+    }
+    let row: tables::SignatureRow = try c->signature_row(c.signature_scan_key(slot))
+    let need: ?target::Need = row.callee.needs()
+    if need != null && l.on.lacks(need) {
+        uses->push(LackUse{ need: need, name: ast::without_type_constraints(row.name), site: site })
+    }
+}
+
+// Where the generic function in row `i` leads as it is written, for one that nothing makes for a type.
+fn (m: mut CheckMono)->follow_template(types: tables::TypeStore, i: usize) {
+    if m.links == null || m.walk.rows[i].visited {
+        return
+    }
+    m.walk.rows[i].visited = true
+    m.reached = false
+    let run: checked::Range = m.walk.rows[i].demands
+    for k in run.start..<(run.start + run.len) {
+        let d: WitnessDemand = m.walk.demands[usize(k)]
+        m.at = m.walk.sites.get(k)
+        match d {
+            WitnessDemand.Call => {
+                if d.call.slot >= m.walk.prefix {
+                    m->leads_to(VisitKind.Function, u64(d.call.slot))
+                }
+            }
+            WitnessDemand.Held => {
+                if !types.is_open(d.type) {
+                    m->use_type(d.type)
+                }
+            }
+            WitnessDemand.Format => {
+                if !types.is_open(d.type) {
+                    m->add_format(d.type)
+                }
+            }
+            _ => {}
+        }
+    }
+    m.at = null
+}
+
+// Which of the package's lines lead into a dependency that uses what the target lacks.
+fn (l: TargetLacks).report_reached(c: mut Rules, m: CheckMono) !tables::BodyError {
+    let links: ?List<LackLink> = m.links
+    if links == null || l.within.len() == 0 {
+        return
+    }
+    var by = Map<Asker, List<usize>>.new()
+    for i, link in links {
+        if !by.contains(link.from) {
+            by->put(link.from, List<usize>.new())
+        }
+        by->at(link.from)->push(i)
+    }
+    var searched = Set<Asker>.new()
+    var found = Map<Asker, LackUse>.new()
+    var told = Set<InstanceSite>.new()
+    var told_of = Set<BodyLack>.new()
+    let made: Set<u32> = m.made_templates()
+    // The dependency's own functions first. A type, or a function of `std` made for one, as
+    // `List<kit::Temp>.push`, is told only where none of those has told the same, and on a line if
+    // one shows it.
+    var ways = List<usize>.new()
+    for turn in 0..<3 {
+        for i, link in links {
+            if m.turn_of(link) == turn && m.is_own(c, link.from) && !m.is_own(c, link.to) {
+                ways->push(i)
+            }
+        }
+    }
+    for i in ways {
+        let link: LackLink = links[i]
+        if link.from.kind == VisitKind.Function && made.contains(u32(link.from.of)) {
+            continue
+        }
+        if !searched.contains(link.to) {
+            searched->add(link.to)
+            let behind: ?LackUse = l.lack_behind(c, m, links, by, link.to)
+            if behind != null {
+                found->put(link.to, behind.clone())
+            }
+        }
+        let use: ?LackUse = found.get(link.to)
+        if use == null {
+            continue
+        }
+        let site: InstanceSite = link.site ?? l.start_of(c, m, link.from)
+        let lack = BodyLack{ body: link.from, use: use.site }
+        if told.contains(site) || (!m.is_declared(link.to) && told_of.contains(lack)) {
+            continue
+        }
+        told->add(site)
+        told_of->add(lack)
+        try l.report_way(mut c, m, link, site, use)
+    }
+}
+
+// The first use that `start` leads to, by ways that stay out of the package itself: what comes
+// back into it is told there.
+fn (l: TargetLacks).lack_behind(
+    c: Rules,
+    m: CheckMono,
+    links: []LackLink,
+    by: Map<Asker, List<usize>>,
+    start: Asker,
+) ?LackUse {
+    var seen = Set<Asker>.new()
+    var open: List<Asker> = List<Asker>.from([start])
+    for let at = open->pop() {
+        if seen.contains(at) || m.is_own(c, at) {
+            continue
+        }
+        seen->add(at)
+        let slot: ?u32 = m.slot_of(at)
+        if slot != null {
+            let use: ?LackUse = l.within.get(slot)
+            if use != null {
+                return use.clone()
+            }
+        }
+        let next: ?List<usize> = by.get(at)
+        if next != null {
+            for i in next.reversed() {
+                open->push(links[i].to)
+            }
+        }
+    }
+    return null
+}
+
+// The generic functions that are made for some type. Their own links say no more than the instances'.
+fn (m: CheckMono).made_templates() Set<u32> {
+    var out = Set<u32>.new()
+    for p in m.paths {
+        out->add(p.slot)
+    }
+    return out
+}
+
+// The declared function that is visited in `at`; null for a test and for a type.
+fn (m: CheckMono).slot_of(at: Asker) ?u32 {
+    match at.kind {
+        VisitKind.Function => return u32(at.of)
+        VisitKind.Instance => return m.paths[usize(at.of)].slot
+        VisitKind.Test, VisitKind.Type, VisitKind.Format => return null
+    }
+}
+
+// When a way is told, of those that begin in one body: 0 is first.
+fn (m: CheckMono).turn_of(link: LackLink) usize {
+    if m.is_declared(link.to) {
+        return 0
+    }
+    if link.site != null {
+        return 1
+    }
+    return 2
+}
+
+// Whether `at` is a function that a package declares, and no type and none of `std`.
+fn (m: CheckMono).is_declared(at: Asker) bool {
+    let slot: ?u32 = m.slot_of(at)
+    return slot != null && slot >= m.walk.prefix
+}
+
+// Whether `at` is a body of the package that is checked. Only its own tests are read.
+fn (m: CheckMono).is_own(c: Rules, at: Asker) bool {
+    if at.kind == VisitKind.Test {
+        return true
+    }
+    let slot: ?u32 = m.slot_of(at)
+    if slot == null || !m.is_declared(at) {
+        return false
+    }
+    let src: tables::SourceRef = c.input.types.loaded_declaration(slot).callee.access.src
+    match src {
+        tables::SourceRef.File => return !is_dependency(c.input.files.source(usize(src.index)))
+        _ => return false
+    }
+}
+
+// Where the body `from` of the package begins, for a way that no written call shows.
+fn (l: TargetLacks).start_of(c: Rules, m: CheckMono, from: Asker) InstanceSite {
+    let slot: ?u32 = m.slot_of(from)
+    if slot == null {
+        return l.tests[usize(from.of)]
+    }
+    let row: tables::SignatureRow = c.input.types.loaded_declaration(slot)
+    let src: tables::SourceRef = row.callee.access.src
+    match src {
+        tables::SourceRef.File => {
+            let unit = usize(src.index)
+            let lc: diag::LineCol = c.input.files.source(unit).line_col(row.name_start.at())
+            return InstanceSite{ unit: unit, line: lc.line, col: lc.col }
+        }
+        _ => panic("a body of the package has no file")
+    }
+}
+
+fn (l: TargetLacks).report_way(
+    c: mut Rules,
+    m: CheckMono,
+    link: LackLink,
+    site: InstanceSite,
+    use: LackUse,
+) !tables::BodyError {
+    let reader = tables::SourceRef.File{ index: u32(site.unit) }
+    let name: String
+    match link.to.kind {
+        VisitKind.Function => {
+            let row: tables::SignatureRow = c.input.types.loaded_declaration(u32(link.to.of))
+            name = ast::without_type_constraints(row.name)
+        }
+        VisitKind.Instance => {
+            let i = usize(link.to.of)
+            name = try m.instance_name(
+                mut c,
+                m.paths[i].slot,
+                m.walk.instances[i].type_args,
+                reader,
+            )
+        }
+        VisitKind.Type => {
+            name = try c->type_name_in(checked::Type.of_named(u32(link.to.of)), reader)
+        }
+        VisitKind.Format => name = try c->type_name_in(checked::Type.of_word(link.to.of), reader)
+        VisitKind.Test => panic("nothing leads to a test")
+    }
+    let src: diag::Source = c.input.files.source(site.unit)
+    let used: String = c.input.files.source(use.site.unit).name.clone()
+    let message = "`${name}` leads to `${use.name}` at ${used}:${use.site.line}, which ${use.need.refusal(l.on)}"
+    let at: u32 = src.line_starts[usize(site.line - 1)] + site.col - 1
+    c.diags->add(
+        src,
+        at,
+        use.need.refusal_name(),
+        own message,
+        "use a part of the dependency that doesn't lead there, or keep this code in a package for the desktop",
+    )
+    let slot: ?u32 = m.slot_of(link.from)
+    if slot != null && !m.is_reached(link.from) {
+        let row: tables::SignatureRow = c.input.types.loaded_declaration(slot)
+        c.diags.items[c.diags.items.len() - 1].unreached = ast::without_type_constraints(row.name)
+    }
+}
+
+fn (m: CheckMono).is_reached(at: Asker) bool {
+    match at.kind {
+        VisitKind.Function => return m.walk.rows[usize(u32(at.of) - m.walk.prefix)].reached
+        VisitKind.Instance => return m.walk.instances[usize(at.of)].reached
+        VisitKind.Test, VisitKind.Type, VisitKind.Format => return true
+    }
+}
+
+fn has_dependency(units: []tables::Unit) bool {
+    for u in units {
+        if is_dependency(u.src) {
+            return true
+        }
+    }
+    return false
+}
+
+// The demands of the body collected last, `job`'s.
+fn (w: WitnessReplay).last_run(job: PackageJob) checked::Range {
+    if job.test_ {
+        return w.tests[w.tests.len() - 1].demands
+    }
+    return w.rows[usize(job.slot - w.prefix)].demands
+}
