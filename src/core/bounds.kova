@@ -3,7 +3,8 @@
 //! its next value. There is no loop fixed point and no speculation onto an
 //! exit. Definitions bound signed values too: a constant, a conversion that
 //! keeps its operand's value (`i64(x)` of an `i32` is within ±2^31), exact
-//! arithmetic of bounded operands.
+//! arithmetic of bounded operands, bits kept or shifted out of them
+//! (`x & 63`, `x >> 58`, `x % 64`).
 
 import std
 import std::math
@@ -140,6 +141,7 @@ pub fn Range.full(ty: Lane) ?Range {
             }
             return Range{ lo: Num.of(0), hi: Num.of(ty.mask()) }
         }
+        Lane.Bool => return Range{ lo: Num.of(0), hi: Num.of(1) }
         _ => return null
     }
 }
@@ -148,7 +150,18 @@ fn (r: Range).within(outer: Range) bool {
     return outer.lo.at_most(r.lo) && r.hi.at_most(outer.hi)
 }
 
-// A mathematical interval, or null if the operation could wrap.
+// What multiplying does as much as shifting by a count in `r`, or null if
+// some count is not below the width of a value within `limit`: a machine
+// takes such a count modulo the width, or shifts everything out.
+fn (r: Range).powers(limit: Range) ?Range {
+    if r.lo.neg || r.hi.mag > 63 || (limit.hi.mag >> r.hi.mag) == 0 {
+        return null
+    }
+    return Range{ lo: Num.of(u64(1) << r.lo.mag), hi: Num.of(u64(1) << r.hi.mag) }
+}
+
+// A mathematical interval, or null if the operation could wrap. `limit` is
+// the range of the operands' lane.
 fn Range.exact(op: Arithmetic, x: Range, y: Range, limit: Range) ?Range {
     var lo: Num = Num.of(0)
     var hi: Num = Num.of(0)
@@ -200,6 +213,53 @@ fn Range.exact(op: Arithmetic, x: Range, y: Range, limit: Range) ?Range {
             lo = x.lo.over(y.hi)
             hi = x.hi.over(y.lo)
         }
+        // The remainder takes the sign of `x`, and is nearer zero than both.
+        Arithmetic.Rem => {
+            if !(Num.of(0) < y.lo) {
+                return null
+            }
+            let most: Num = Num.of(y.hi.mag - 1)
+            lo = x.lo.min(Num.of(0)).max(most.negate())
+            hi = x.hi.max(Num.of(0)).min(most)
+        }
+        // No bit is set that an operand of at least zero lacks.
+        Arithmetic.BitAnd => {
+            if x.lo.neg && y.lo.neg {
+                return null
+            }
+            if x.lo.neg {
+                hi = y.hi
+            } else if y.lo.neg {
+                hi = x.hi
+            } else {
+                hi = x.hi.min(y.hi)
+            }
+        }
+        // No bit is set above the highest of both.
+        Arithmetic.BitOr, Arithmetic.BitXor => {
+            if x.lo.neg || y.lo.neg {
+                return null
+            }
+            hi = Num.of(low_ones(x.hi.mag | y.hi.mag))
+        }
+        Arithmetic.Shl => {
+            let by: ?Range = y.powers(limit)
+            if by == null {
+                return null
+            }
+            return Range.exact(Arithmetic.Mul, x, by, limit)
+        }
+        // Any count, even one taken modulo the width, leaves at most `x`.
+        Arithmetic.Shr => {
+            if x.lo.neg {
+                return null
+            }
+            let by: ?Range = y.powers(limit)
+            if by != null {
+                return Range.exact(Arithmetic.Div, x, by, limit)
+            }
+            hi = x.hi
+        }
         _ => return null
     }
     let r = Range{ lo: lo, hi: hi }
@@ -207,6 +267,17 @@ fn Range.exact(op: Arithmetic, x: Range, y: Range, limit: Range) ?Range {
         return r
     }
     return null
+}
+
+// `x` with every bit below its highest set.
+fn low_ones(x: u64) u64 {
+    var out: u64 = x
+    var by: u64 = 1
+    for by < 64 {
+        out |= out >> by
+        by *= 2
+    }
+    return out
 }
 
 // `bits` read at `ty`'s width as the integer they mean.
@@ -583,6 +654,27 @@ pub fn (f: Facts).range(g: Graph, p: Payloads, ix: Index, v: ValueId) ?Range {
     return f.get(g, p, ix, v, MAX_EXPRESSION)
 }
 
+// Whether a shift's count is below its limit, or a converted integer in the
+// range of its new type. The range asked for is the operand's own, never the
+// result's, which holds only because the check passed.
+pub fn (f: Facts).holds(g: Graph, p: Payloads, ix: Index, pred: Predicate) bool {
+    match pred {
+        Predicate.UnsignedLimit => {
+            let r: ?Range = f.range(g, p, ix, pred.value)
+            return r != null && r.within(Range{ lo: Num.of(0), hi: Num.of(pred.bound) })
+        }
+        Predicate.Conversion => {
+            let to: ?Range = Range.full(pred.to)
+            if to == null {
+                return false
+            }
+            let r: ?Range = f.range(g, p, ix, pred.value)
+            return r != null && r.within(to)
+        }
+        _ => return false
+    }
+}
+
 fn (f: Facts).calculate(
     g: Graph,
     p: Payloads,
@@ -661,6 +753,15 @@ fn (f: Facts).get(g: Graph, p: Payloads, ix: Index, v: ValueId, depth: u8) ?Rang
                     }
                 }
                 _ => {}
+            }
+        }
+        Op.Select => {
+            if depth != 0 {
+                let yes: ?Range = f.get(g, p, ix, op.yes, depth - 1)
+                let no: ?Range = f.get(g, p, ix, op.no, depth - 1)
+                if yes != null && no != null {
+                    r = Range{ lo: yes.lo.min(no.lo), hi: yes.hi.max(no.hi) }
+                }
             }
         }
         null, _ => {}

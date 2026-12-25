@@ -88,109 +88,23 @@ fn (s: Selector).exact_count(g: core::Graph, v: ValueId) ?u64 {
     }
 }
 
-fn (int: IntLane).int_max() u64 {
-    if int.signed {
-        return (1 << u64(int.bits - 1)) - 1
-    }
-    return u64.MAX >> (64 - u64(int.bits))
-}
-
-// The most an unsigned value can be, from how it is computed.
-fn (s: Selector).unsigned_bound(g: core::Graph, v: ValueId, depth: u8) ?u64 {
-    let ty: Lane = g.lane(v)
-    let bits: u8
-    match ty {
-        Lane.Int => {
-            if ty.signed {
-                return null
-            }
-            bits = ty.bits
-        }
-        _ => return null
-    }
-    let max: u64 = IntLane{ bits: bits, signed: false }.int_max()
-    if depth == 0 {
-        return max
-    }
-    let op: ?core::Op = s.def(g, v)
-    if op == null {
-        return max
-    }
-    match op {
-        core::Op.Iconst => return op.bits & max
-        core::Op.Convert => {
-            let f: Lane = g.lane(op.value)
-            match f {
-                Lane.Bool => return 1
-                Lane.Int => {
-                    if f.signed || f.bits > bits {
-                        return max
-                    }
-                    return s.unsigned_bound(g, op.value, depth - 1) ?? max
-                }
-                _ => return max
-            }
-        }
-        core::Op.Arithmetic => {
-            let k: ?u64 = s.integer_literal(g, op.pair[1])
-            match op.kind {
-                core::Arithmetic.BitAnd => {
-                    let l: u64 = s.unsigned_bound(g, op.pair[0], depth - 1) ?? max
-                    let r: u64 = s.unsigned_bound(g, op.pair[1], depth - 1) ?? max
-                    if l < r {
-                        return l
-                    }
-                    return r
-                }
-                core::Arithmetic.Shl => {
-                    if k == null || k >= u64(bits) {
-                        return max
-                    }
-                    let l: ?u64 = s.unsigned_bound(g, op.pair[0], depth - 1)
-                    if l == null {
-                        return max
-                    }
-                    if l <= (max >> k) {
-                        return l << k
-                    }
-                    return max
-                }
-                core::Arithmetic.Shr => {
-                    if k == null || k >= u64(bits) {
-                        return max
-                    }
-                    let l: u64 = s.unsigned_bound(g, op.pair[0], depth - 1) ?? max
-                    return l >> k
-                }
-                core::Arithmetic.Rem => {
-                    if k == null {
-                        return max
-                    }
-                    if k != 0 {
-                        return k - 1
-                    }
-                    return max
-                }
-                _ => return max
-            }
-        }
-        _ => return max
-    }
-}
-
-fn (s: Selector).literal_check_holds(g: core::Graph, pred: core::Predicate) bool {
+// Whether the fatal check that ends `b` always passes, so that nothing is
+// selected for it. `ix` is the index `g` was verified with. A development
+// build asks how the operand is computed, not the tests above it.
+fn (s: Selector).check_holds(
+    g: core::Graph,
+    p: core::Payloads,
+    ix: core::Index,
+    b: BlockId,
+    pred: core::Predicate,
+) bool {
     match pred {
         core::Predicate.Nonzero => return (s.integer_literal(g, pred.value) ?? 0) != 0
-        core::Predicate.UnsignedLimit => {
-            let most: ?u64 = s.unsigned_bound(g, pred.value, 4)
-            if most != null {
-                return most <= pred.bound
-            }
-            let imm: ?i32 = s.canonical_immediate(g, pred.value, g.lane(pred.value))
-            if imm == null {
-                return false
-            }
-            return imm >= 0 && u64(imm) <= pred.bound
+        core::Predicate.UnsignedLimit, core::Predicate.Conversion => {
+            return (
+                core::Facts.new().holds(g, p, ix, pred)
+                || (s.o.matcher && core::Facts.at(g, p, ix, b).holds(g, p, ix, pred))
+            )
         }
         core::Predicate.ByteOrder => return s.exact_count(g, pred.count) == u64(pred.width)
         _ => return false

@@ -1,0 +1,150 @@
+//! Ranges against every value they stand for, in 8-bit lanes.
+
+import std::testing
+
+const ENDS: [_]i64 = [-128, -127, -8, -1, 0, 1, 2, 3, 7, 8, 9, 63, 64, 127, 128, 200, 255]
+const KINDS: [_]Arithmetic = [
+    Arithmetic.Add,
+    Arithmetic.Sub,
+    Arithmetic.Mul,
+    Arithmetic.Div,
+    Arithmetic.Rem,
+    Arithmetic.BitAnd,
+    Arithmetic.BitOr,
+    Arithmetic.BitXor,
+    Arithmetic.Shl,
+    Arithmetic.Shr,
+]
+
+// The value of `x kind y` in an 8-bit lane, a count taken modulo the width
+// as a machine does where nothing checked it. Null where it has none.
+fn (kind: Arithmetic).value_of(x: i64, y: i64, signed: bool) ?i64 {
+    let wide: i64
+    match kind {
+        Arithmetic.Add => wide = x + y
+        Arithmetic.Sub => wide = x - y
+        Arithmetic.Mul => wide = x * y
+        Arithmetic.Div, Arithmetic.Rem => {
+            if y == 0 {
+                return null
+            }
+            if kind == Arithmetic.Div {
+                wide = x / y
+            } else {
+                wide = x % y
+            }
+        }
+        Arithmetic.BitAnd => wide = x & y
+        Arithmetic.BitOr => wide = x | y
+        Arithmetic.BitXor => wide = x ^ y
+        Arithmetic.Shl => wide = x << (y & 7)
+        Arithmetic.Shr => wide = x >> (y & 7)
+        _ => return null
+    }
+    if signed {
+        return i64(i8.wrap(wide))
+    }
+    return i64(u8.wrap(wide))
+}
+
+test "a range holds every value of an operation on its operands' ranges" {
+    var known: usize = 0
+    for signed in [false, true] {
+        let limit: ?Range = Range.full(Lane.Int{ bits: 8, signed: signed })
+        if limit == null {
+            panic("an 8-bit lane")
+        }
+        var ranges = List<[2]i64>.new()
+        for lo in ENDS {
+            for hi in ENDS {
+                let r = Range{ lo: Num.signed(lo), hi: Num.signed(hi) }
+                if lo <= hi && r.within(limit) {
+                    ranges->push([lo, hi])
+                }
+            }
+        }
+        for kind in KINDS {
+            for x in ranges {
+                for y in ranges {
+                    let r: ?Range = Range.exact(kind, ranged(x), ranged(y), limit)
+                    if r == null {
+                        continue
+                    }
+                    known += 1
+                    // The ends and what is next to them, where each rule changes.
+                    for a in samples(x) {
+                        for b in samples(y) {
+                            let v: ?i64 = kind.value_of(a, b, signed)
+                            if v != null {
+                                let n: Num = Num.signed(v)
+                                testing::expect(r.lo.at_most(n) && n.at_most(r.hi))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    testing::expect(known > 10_000)
+}
+
+fn ranged(r: [2]i64) Range {
+    return Range{ lo: Num.signed(r[0]), hi: Num.signed(r[1]) }
+}
+
+fn samples(r: [2]i64) List<i64> {
+    var out = List<i64>.new()
+    for v in ENDS {
+        for beside in [v - 1, v, v + 1] {
+            if r[0] <= beside && beside <= r[1] {
+                out->push(beside)
+            }
+        }
+    }
+    return out
+}
+
+struct Bound {
+    kind: Arithmetic,
+    by: u64,
+    most: ?u64,  // the most `x kind by` is for a word `x`
+}
+
+test "bits kept, shifted out or divided away bound a value" {
+    let word: ?Range = Range.full(WORD)
+    if word == null {
+        panic("a word")
+    }
+    let top: u64 = u64(1) << 63
+    let cases: [_]Bound = [
+        Bound{ kind: Arithmetic.BitAnd, by: 0, most: 0 },
+        Bound{ kind: Arithmetic.BitAnd, by: 1, most: 1 },
+        Bound{ kind: Arithmetic.BitAnd, by: 2047, most: 2047 },
+        Bound{ kind: Arithmetic.BitAnd, by: top, most: top },
+        Bound{ kind: Arithmetic.BitAnd, by: u64.MAX, most: u64.MAX },
+        Bound{ kind: Arithmetic.Rem, by: 0, most: null },
+        Bound{ kind: Arithmetic.Rem, by: 1, most: 0 },
+        Bound{ kind: Arithmetic.Rem, by: 2048, most: 2047 },
+        Bound{ kind: Arithmetic.Rem, by: top, most: top - 1 },
+        Bound{ kind: Arithmetic.Rem, by: u64.MAX, most: u64.MAX - 1 },
+        Bound{ kind: Arithmetic.Shr, by: 0, most: u64.MAX },
+        Bound{ kind: Arithmetic.Shr, by: 1, most: u64.MAX / 2 },
+        Bound{ kind: Arithmetic.Shr, by: 53, most: 2047 },
+        Bound{ kind: Arithmetic.Shr, by: 63, most: 1 },
+        Bound{ kind: Arithmetic.Shr, by: 64, most: u64.MAX },
+        Bound{ kind: Arithmetic.Shr, by: u64.MAX, most: u64.MAX },
+        Bound{ kind: Arithmetic.Shl, by: 0, most: u64.MAX },
+        Bound{ kind: Arithmetic.Shl, by: 1, most: null },
+        Bound{ kind: Arithmetic.Shl, by: 64, most: null },
+        Bound{ kind: Arithmetic.BitOr, by: 0, most: u64.MAX },
+    ]
+    for case in cases {
+        let k: Num = Num.of(case.by)
+        let r: ?Range = Range.exact(case.kind, word, Range{ lo: k, hi: k }, word)
+        if r == null {
+            testing::expect(case.most == null)
+        } else {
+            testing::expect(case.most != null && r.lo == Num.of(0) && r.hi == Num.of(case.most))
+        }
+    }
+}

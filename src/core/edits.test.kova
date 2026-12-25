@@ -595,6 +595,73 @@ test "an unsigned narrow index is below a count past its range" {
     testing::expect(!try b->index_alone(past, 256))
 }
 
+test "an index is below a count its bits, its shift or its remainder keep it below" {
+    let kinds: [_]Arithmetic = [Arithmetic.BitAnd, Arithmetic.Rem, Arithmetic.Shr]
+    let by: [_]u64 = [2047, 2048, 53]
+    for signed in [false, true] {
+        for i in 0..<kinds.len() {
+            for count in [_]u64([2048, 2047]) {
+                let ty: Lane = sized_lane(signed, 64)
+                var b = ProofGraph.of([ty])
+                b.g.checked = false
+                let k: ValueId = b.g->emit(ty, Op.Iconst{ bits: by[i] })
+                let x: ValueId = b->math(kinds[i], [INPUT_A, k], null)
+                // A signed remainder or shift can be below zero.
+                testing::expect(
+                    try b->index_alone(b->convert(x, WORD), count)
+                    == (count == 2048 && (!signed || kinds[i] == Arithmetic.BitAnd)),
+                )
+            }
+        }
+    }
+    // Two bounded parts side by side, and a choice of two.
+    for count in [_]u64([64, 63]) {
+        var b = ProofGraph.of([WORD, WORD, Lane.Bool])
+        b.g.checked = false
+        let low: ValueId = b->math(Arithmetic.BitAnd, [INPUT_A, b->word(7)], null)
+        let high: ValueId = b->math(Arithmetic.BitAnd, [INPUT_B, b->word(7)], null)
+        let up: ValueId = b->math(Arithmetic.Shl, [high, b->word(3)], null)
+        let both: ValueId = b->math(Arithmetic.BitOr, [low, up], null)
+        let either: ValueId = b.g->emit(
+            Lane.Bool,
+            Op.Compare{ kind: Comparison.Lt, pair: [low, up] },
+        )
+        // The larger is the first of one choice and the second of the other.
+        let inner: ValueId = b.g->emit(WORD, Op.Select{ cond: either, yes: both, no: low })
+        let one: ValueId = b.g->emit(WORD, Op.Select{ cond: either, yes: low, no: inner })
+        testing::expect(try b->index_alone(one, count) == (count == 64))
+    }
+}
+
+fn (b: ProofGraph).limited(ix: Index, value: ValueId, bound: u64) bool {
+    return Facts.new().holds(b.g, b.p, ix, Predicate.UnsignedLimit{ value: value, bound: bound })
+}
+
+fn (b: ProofGraph).converts(ix: Index, value: ValueId, to: Lane) bool {
+    return Facts.new().holds(b.g, b.p, ix, Predicate.Conversion{ value: value, to: to })
+}
+
+test "a count's limit and a conversion hold by the operand's range alone" {
+    let byte: Lane = sized_lane(true, 8)
+    var b = ProofGraph.of([WORD, byte, Lane.Bool])
+    b.g.checked = false
+    let few: ValueId = b->math(Arithmetic.BitAnd, [INPUT_A, b->word(63)], null)
+    let more: ValueId = b->math(Arithmetic.BitAnd, [INPUT_A, b->word(128)], null)
+    let one: ValueId = b->convert(INPUT_C, WORD)
+    b->ret()
+    var ix = Index.new()
+    try b.g.verify_local(b.p, Signature{ inputs: b.inputs, .. }, [], mut ix)
+    testing::expect(b.limited(ix, few, 63) && !b.limited(ix, few, 62))
+    testing::expect(b.limited(ix, one, 1) && !b.limited(ix, one, 0))
+    // -1 is a large count, whatever its lane's largest value is.
+    testing::expect(!b.limited(ix, INPUT_B, 127))
+    testing::expect(b.converts(ix, few, byte) && !b.converts(ix, more, byte))
+    testing::expect(b.converts(ix, more, sized_lane(false, 8)))
+    testing::expect(!b.converts(ix, INPUT_B, WORD) && !b.converts(ix, INPUT_A, byte))
+    // No range is known in a float, so nothing is claimed of one.
+    testing::expect(!b.converts(ix, few, Lane.F32))
+}
+
 test "a signed narrow index is bounded where its conversion was checked, not where it wraps" {
     let byte: Lane = sized_lane(true, 8)
     for count in [_]u64([128, 127]) {
