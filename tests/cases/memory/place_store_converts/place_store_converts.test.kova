@@ -1,0 +1,210 @@
+//! A value assigned through a place that a call hands out, `place(mut x).* = v`,
+//! becomes the type of that place as it does in any assignment.
+import std
+import std::testing
+
+struct Large {
+    a: u64,
+    x: [6]u64,
+}
+
+struct Named {
+    name: String,
+    n: u64,
+}
+
+struct Late implements std::Error {
+    n: u8,
+}
+
+struct Store {
+    n: ?u64,
+    f: ?f64,
+    b: ?bool,
+    q: ?String,
+    large: ?Large,
+    named: ?Named,
+    list: ?List<u64>,
+    numbers: [2]?u64,
+    texts: [2]String,
+    maybe: [2]?String,
+    rows: [2][2]?u64,
+    larges: [2]?Large,
+    pair: ?[2]String,
+}
+
+fn text(n: u64) String {
+    return "${n} and more text than can be held in place, surely"
+}
+
+fn large(n: u64) Large {
+    return Large{ a: n, x: [n, n, n, n, n, n] }
+}
+
+fn store() Store {
+    return Store{
+        n: null,
+        f: null,
+        b: null,
+        q: text(1),
+        large: null,
+        named: Named{ name: text(1), n: 1 },
+        list: List<u64>.from([1]),
+        numbers: [1, 2],
+        texts: [text(1), text(2)],
+        maybe: [text(1), null],
+        rows: [[1, 2], [3, 4]],
+        larges: [null, null],
+        pair: null,
+    }
+}
+
+fn slot<X>(x: mut X) mut X in x {
+    return x
+}
+
+fn update<X>(x: mut X, f: fn(mut X)) {
+    f(mut x)
+}
+
+fn made(n: u64) String!Late {
+    if n == 0 {
+        return Late{ n: 1 }
+    }
+    return text(n)
+}
+
+fn (s: mut Store)->tried(ok: bool) mut ?String!Late in s {
+    if !ok {
+        return Late{ n: 2 }
+    }
+    return s.q
+}
+
+fn (s: mut Store)->reset_larges() mut [2]?Large in s {
+    s.large = large(0)
+    return s.larges
+}
+
+fn is_text(x: ?String, n: u64) bool {
+    return x != null && x == text(n)
+}
+
+fn is_large(x: ?Large, n: u64) bool {
+    return x != null && x.a == n && x.x[5] == n
+}
+
+test "a value into an optional" {
+    var s: Store = store()
+    let k: u64 = 9
+    slot(mut s.n).* = 3
+    testing::expect(s.n == 3)
+    slot(mut s.n).* = k
+    testing::expect(s.n == 9)
+    slot(mut s.f).* = 2.5
+    slot(mut s.b).* = true
+    testing::expect(s.f == 2.5 && s.b == true)
+    slot(mut s.large).* = large(k)
+    testing::expect(is_large(s.large, 9))
+}
+
+test "an owner into an optional, more than once" {
+    var s: Store = store()
+    for i in 2..<5 {
+        let n = u64(i)
+        slot(mut s.q).* = text(n)
+        testing::expect(is_text(s.q, n))
+        slot(mut s.q).* = s.texts[0].clone()
+        testing::expect(is_text(s.q, 1))
+        slot(mut s.list).* = List<u64>.from([n, n])
+        slot(mut s.named).* = Named{ name: text(n), n: n }
+        testing::expect(s.list != null && s.list[1] == n)
+        testing::expect(s.named != null && s.named.n == n && s.named.name == text(n))
+        slot(mut s.pair).* = [text(n), text(n)]
+        testing::expect(s.pair != null && s.pair[1] == text(n))
+    }
+    slot(mut s.list).* = null
+    slot(mut s.named).* = null
+    slot(mut s.pair).* = null
+    testing::expect(s.list == null && s.named == null && s.pair == null)
+}
+
+test "an array literal takes the type of the place" {
+    var s: Store = store()
+    let k: u64 = 9
+    slot(mut s.numbers).* = [k, s.numbers[0]]
+    testing::expect(s.numbers[0] == 9 && s.numbers[1] == 1)
+    slot(mut s.numbers).* = [null, 4]
+    testing::expect(s.numbers[0] == null && s.numbers[1] == 4)
+    slot(mut s.texts).* = [s.texts[1].clone(), text(k)]
+    testing::expect(s.texts[0] == text(2) && s.texts[1] == text(9))
+    slot(mut s.maybe).* = [null, text(k)]
+    testing::expect(s.maybe[0] == null && is_text(s.maybe[1], 9))
+    slot(mut s.rows).* = [[k, null], [null, k]]
+    testing::expect(s.rows[0][0] == 9 && s.rows[1][0] == null && s.rows[1][1] == 9)
+}
+
+test "the value is made before the call changes what it was read from" {
+    var s: Store = store()
+    s.large = large(9)
+    s->reset_larges().* = [null, s.large]
+    testing::expect(is_large(s.larges[1], 9) && is_large(s.large, 0))
+}
+
+test "in an anonymous function that reads a name around it" {
+    var s: Store = store()
+    let k: u64 = 9
+    update(mut s, fn(x: mut Store) {
+        slot(mut x.numbers).* = [k, x.numbers[0]]
+        slot(mut x.q).* = text(k)
+    })
+    testing::expect(s.numbers[0] == 9 && s.numbers[1] == 1 && is_text(s.q, 9))
+}
+
+fn (s: mut Store)->steps(n: u64, ok: bool) !Late {
+    slot(mut s.maybe).* = [text(7), try made(n)]
+    try s->tried(ok).* = text(n)
+}
+
+test "the value or the call that gives the place fails" {
+    var s: Store = store()
+    testing::expect(s->steps(0, true).error != null)
+    testing::expect(is_text(s.maybe[0], 1) && is_text(s.q, 1))
+    testing::expect(s->steps(8, false).error != null)
+    testing::expect(is_text(s.maybe[1], 8) && is_text(s.q, 1))
+    testing::expect(s->steps(8, true).error == null)
+    testing::expect(is_text(s.q, 8))
+}
+
+struct Shelf<T> {
+    kept: String,
+    pair: [2]?T,
+}
+
+fn (s: mut Shelf<T>)->put(kept: own String) mut [2]?T in s {
+    s.kept = own kept
+    return s.pair
+}
+
+fn row<T>(rows: mut List<[2]?T>, i: usize) mut [2]?T!Late in rows {
+    if i >= rows.len() {
+        return Late{ n: 3 }
+    }
+    return rows[i]
+}
+
+fn store_row(rows: mut List<[2]?u64>, i: usize, k: u64) !Late {
+    try row(mut rows, i).* = [k, null]
+}
+
+test "the place's type is made of the call's type parameters" {
+    var s = Shelf<String>{ kept: text(1), pair: [null, text(2)] }
+    s->put(text(3)).* = [s.kept.clone(), null]
+    testing::expect(s.kept == text(3) && is_text(s.pair[0], 1) && s.pair[1] == null)
+    s->put(text(4)).* = [text(5), text(6)]
+    testing::expect(is_text(s.pair[0], 5) && is_text(s.pair[1], 6))
+    var rows = List<[2]?u64>.from([[1, 2], [3, 4]])
+    testing::expect(store_row(mut rows, 2, 9).error != null)
+    testing::expect(store_row(mut rows, 1, 9).error == null)
+    testing::expect(rows[0][0] == 1 && rows[1][0] == 9 && rows[1][1] == null)
+}

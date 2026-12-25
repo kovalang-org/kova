@@ -503,6 +503,7 @@ fn (s: Walk).receiver_type(
         return checked::ERR
     }
     let k: ast::ExprKind = s.access_kind(src, a, e)
+    var on: checked::Type = checked::ERR
     match k {
         ast::ExprKind.Paren => return s.receiver_type(b, src, a, k.value, depth + 1)
         ast::ExprKind.Give => return s.receiver_type(b, src, a, k.value, depth + 1)
@@ -514,14 +515,6 @@ fn (s: Walk).receiver_type(
         ast::ExprKind.Name, ast::ExprKind.Field => {
             return s.narrow(s.path_of(src, a, e), s.declared_type(b, src, a, e))
         }
-        ast::ExprKind.Call => {
-            let name: String = k.callee.text(src)
-            let f: ?tables::Callee = b.types.callee(name)
-            if f == null || k.type_args != null || s.slot(name) != 0 {
-                return checked::ERR
-            }
-            return s.returned_type(b, src, a, f, 0, checked::ERR, k.args, depth)
-        }
         ast::ExprKind.Try => {
             let t: checked::Type = s.receiver_type(b, src, a, k.value, depth + 1)
             if t.is_union() {
@@ -529,30 +522,104 @@ fn (s: Walk).receiver_type(
             }
             return checked::ERR
         }
-        ast::ExprKind.PathCall => {
-            if k.value {
-                return checked::ERR
-            }
-            let sig: ?tables::SignatureRow = b.path_signature(k.module.text(src), k.name.text(src))
-            if sig == null || k.type_args != null {
-                return checked::ERR
-            }
-            return s.returned_type(b, src, a, sig.callee, 0, checked::ERR, k.args, depth)
-        }
         ast::ExprKind.MethodCall => {
-            let on: checked::Type = s.receiver_type(b, src, a, k.object, depth + 1)
+            on = s.receiver_type(b, src, a, k.object, depth + 1)
             if on.is_optional() && k.name.text(src) == "clone" && k.args.count == 0 {
                 return on
             }
+        }
+        _ => {}
+    }
+    let call: ?DeclaredCall = s.declared_call(b, src, k, on)
+    if call == null {
+        return checked::ERR
+    }
+    return s.returned_type(b, src, a, call.callee, call.owned, on, call.args, depth)
+}
+
+// A call that writes no type arguments, and what its declaration says of it.
+struct DeclaredCall {
+    callee: tables::Callee,
+    // How many of its type parameters are those of the type it is called on.
+    owned: usize = 0,
+    args: ast::Run<ast::ExprRef>,
+}
+
+fn (s: Walk).declared_call(
+    b: BodyInput,
+    src: diag::Source,
+    k: ast::ExprKind,
+    on: checked::Type,
+) ?DeclaredCall {
+    match k {
+        ast::ExprKind.Call => {
+            let name: String = k.callee.text(src)
+            let f: ?tables::Callee = b.types.callee(name)
+            if f == null || k.type_args != null || s.slot(name) != 0 {
+                return null
+            }
+            return DeclaredCall{ callee: f.clone(), args: k.args, .. }
+        }
+        ast::ExprKind.PathCall => {
+            if k.value || k.type_args != null {
+                return null
+            }
+            let sig: ?tables::SignatureRow = b.path_signature(k.module.text(src), k.name.text(src))
+            if sig == null {
+                return null
+            }
+            return DeclaredCall{ callee: own sig.callee, args: k.args, .. }
+        }
+        ast::ExprKind.MethodCall => {
             let sig: ?tables::SignatureRow = b.method_signature(on, k.name.text(src))
             if sig == null || k.type_args != null {
-                return checked::ERR
+                return null
             }
-            let owned: usize = sig.owner_type_params
-            return s.returned_type(b, src, a, sig.callee, owned, on, k.args, depth)
+            return DeclaredCall{
+                callee: own sig.callee,
+                owned: sig.owner_type_params,
+                args: k.args,
+            }
         }
-        _ => return checked::ERR
+        _ => return null
     }
+}
+
+// The type of the place that a call hands out. Unlike `returned_type`, it also knows a
+// result made of type parameters, as `mut [2]?T`, from the places that the call is lent.
+fn (s: Walk).handed_type(
+    b: mut BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+) checked::Type {
+    let known: checked::Type = s.receiver_type(b, src, a, e, 0)
+    if known != checked::ERR {
+        return known
+    }
+    let k: ast::ExprKind = a.expr(e).kind
+    let on: checked::Type
+    match k {
+        ast::ExprKind.MethodCall => on = s.receiver_type(b, src, a, k.object, 0)
+        _ => on = checked::ERR
+    }
+    let call: ?DeclaredCall = s.declared_call(b, src, k, on)
+    if call == null {
+        return checked::ERR
+    }
+    let f: tables::Callee = call.callee
+    var g = WalkBindings.new(mut b, f, on, b.generic_decl_of(f))
+    for i, arg in a.operands.get(call.args) {
+        let at: usize = i + usize(f.on_value)
+        if g.valid && at < f.types.params.len() && f.types.params[at].writable {
+            let given: checked::Type = s.receiver_type(b, src, a, arg, 0)
+            g.valid = g->bind(mut b, f, f.types.params[at].type, given)
+        }
+    }
+    if !g.valid {
+        return checked::ERR
+    }
+    return g.applied(mut b, f, f.types.ret ?? checked::ERR)
 }
 
 // What a call returns: a type made of no parameter, or a parameter itself,
@@ -1126,7 +1193,7 @@ fn (s: Walk).method_type(
             if sig == null || sig.callee.type_params.len() != 0 {
                 return checked::ERR
             }
-            return b->concrete_function(sig.callee.clone())
+            return b->concrete_function(sig.callee)
         }
         _ => return checked::ERR
     }
