@@ -1,11 +1,11 @@
 //! Running a child to its end with its output kept: the C compiler, the linker and `ar`, whose
-//! words `kova` reads, and a written test. The child is tracked (`Tracked`), so a caught
-//! signal reaches it and stops the work. Under a test deadline the test's whole tree is reaped:
-//! its leader, watched apart from its output (an orphan may hold a pipe open after the leader
-//! exits), and on Linux the orphans this process adopts as a subreaper, killed as the leader
-//! exits or its time runs out. macOS has no subreaper: a timed-out test's orphans are left to
-//! its process group. Runner-only choices (signals sent at output lines, a session of its own,
-//! a stopped observer, the head of the output, output into a file) stay with the case runner.
+//! words `kova` reads, and a test. A request to end `kova` reaches the child and stops the work.
+//! Under a test deadline the test's whole tree is reaped: its leader, watched apart from its
+//! output (an orphan may hold a pipe open after the leader exits), and on Linux the orphans this
+//! process adopts as a subreaper, killed as the leader exits or its time runs out. macOS has no
+//! subreaper: a timed-out test's orphans are left to its process group. Runner-only choices
+//! (signals sent at output lines, a session of its own, a stopped observer, the head of the
+//! output, output into a file) stay with the case runner.
 
 import c
 import std
@@ -32,8 +32,8 @@ pub struct RunOptions {
     pub program: bool = false,
     // Its standard input; the null device by default.
     pub stdin: Stream = Stream.Null,
-    // A descriptor it gets besides its standard streams (`Lifeline.guard` on macOS).
-    pub inherit: ?i32 = null,
+    // The tie by which it dies with this process, for a child that will hold it.
+    pub line: ?Lifeline = null,
     // A test's deadline in seconds, past which its tree is ended: the test driver runs one test
     // at a time then.
     pub test_timeout: ?u32 = null,
@@ -44,10 +44,13 @@ pub struct RunResult {
     pub term: Term,
     pub stdout: List<u8>,
     pub stderr: List<u8>,
-    // The process it was, reaped now.
-    pub pid: i32 = 0,
-    // Its deadline passed.
-    expired: bool = false,
+    // Where it crashed, a note for each crash (`crash_note.c`), once `note_crashes` was called;
+    // empty for a child that exited, and where the system tells nothing.
+    pub crashes: List<String> = List<String>.new(),
+}
+
+pub fn RunResult.empty() RunResult {
+    return RunResult{ term: Term.Unknown, stdout: List<u8>.new(), stderr: List<u8>.new(), .. }
 }
 
 pub enum RunError implements std::Error, std::Equality {
@@ -96,7 +99,7 @@ pub fn tool_env(env: []String) List<String> {
     return out
 }
 
-// Runs `argv` to its end, its output read to its end, tracked. `RunError.Interrupted` where a
+// Runs `argv` to its end, its output read to its end. `RunError.Interrupted` where a
 // signal was caught before or while it ran, so no more work starts; `Timeout` where a test
 // deadline passed and its tree was ended.
 pub fn run(argv: []String, options: RunOptions) RunResult!RunError {
@@ -114,10 +117,7 @@ fn run_process(
     if check_interrupted().error != null {
         return RunError.Interrupted
     }
-    if options.test_timeout != null && !adopt_orphans() {
-        return RunError.CaseSubreaper
-    }
-    var how = Spawn{ cwd: options.cwd.clone(), stdin: options.stdin, .. }
+    var how = Spawn{ cwd: options.cwd.clone(), stdin: options.stdin, line: options.line, .. }
     if options.program {
         how.env = options.env.clone()
     } else if options.env != null {
@@ -125,12 +125,9 @@ fn run_process(
     } else {
         how.env = tool_env(environment())
     }
-    if options.inherit != null {
-        how.keep->push(options.inherit)
-    }
-    var streams = Streams{ out: try Pipe.open(), err: try Pipe.open() }
-    how.stdout = Stream.Fd{ fd: streams.out.write }
-    how.stderr = Stream.Fd{ fd: streams.err.write }
+    var capture: Capture = try Capture.open(options.test_timeout)
+    how.stdout = Stream.Fd{ fd: capture.out.write }
+    how.stderr = Stream.Fd{ fd: capture.err.write }
     if observe && !trace->start(0) {
         return RunError.ObserverUnavailable
     }
@@ -142,49 +139,86 @@ fn run_process(
         return RunError.System{ errno: started.error.errno }
     }
     var child: Child = own started
-    // The child holds the write ends now; this process's close, so the reads end with it.
-    streams.out->close_write()
-    streams.err->close_write()
-    let tracked = Tracked.of(child.id(), false)
-    let drained: RunResult!RunError = streams->watched(child.id(), options.test_timeout, observe)
-    if observe {
-        if drained.error != null {
-            child.signal(signal_number(0))
-        }
-        trace->join()
+    let ran: RunResult!RunError = capture->watched(mut child, observe, mut trace)
+    if check_interrupted().error != null {
+        return RunError.Interrupted
     }
-    (own tracked).untrack()
-    if drained.error != null {
-        return drained.error
+    if ran.error != null {
+        return ran.error
     }
-    var result: RunResult = own drained
-    result.pid = child.id()
+    return ran
+}
+
+// A child's standard output and error, kept: what the child, or a fork, writes to `writers`.
+pub struct Capture {
+    out: Pipe,
+    err: Pipe,
+    // The seconds a child has from `finish` on, if it has a limit.
+    limit: ?u32,
+    // The crash notes from this one on may be the child's.
+    from: u64,
+}
+
+// Opened before the child it is for, which `finish` gives `timeout` seconds, if any: a system
+// that can't end all a child started under a limit refuses here, with `RunError.CaseSubreaper`.
+#c(never_blocks)
+pub fn Capture.open(timeout: ?u32) Capture!RunError {
+    let capture = Capture{
+        out: try Pipe.open(),
+        err: try Pipe.open(),
+        limit: timeout,
+        from: c::kova_host_crash_mark(),
+    }
+    if timeout != null && !adopt_orphans() {
+        return RunError.CaseSubreaper
+    }
+    return capture
+}
+
+// The child's standard output and error, to start it with.
+pub fn (capture: Capture).writers() [2]i32 {
+    return [capture.out.write, capture.err.write]
+}
+
+// The child has them now: this process's close, so the reads end with it.
+pub fn (capture: mut Capture)->close_writers() {
+    capture.out->close_write()
+    capture.err->close_write()
+}
+
+// Reads all `child` writes, waits for its end and gives both. A child still running as its limit,
+// counted from now, passes is ended with every process it started that the system can name, and the
+// result is `RunError.Timeout`; those processes go too as a child under a limit ends in time.
+// Without a limit it reads on for as long as any process holds the child's streams open.
+pub fn (capture: mut Capture)->finish(child: mut Child) RunResult!RunError {
+    var trace = IncludeTrace{ .. }
+    return try capture->watched(mut child, false, mut trace)
+}
+
+fn (capture: mut Capture)->watched(
+    child: mut Child,
+    observe: bool,
+    trace: mut IncludeTrace,
+) RunResult!RunError {
+    capture->close_writers()
+    var result = RunResult.empty()
+    let expired: bool!RunError = capture->drain(child.pid, observe, mut result)
+    if expired.error != null && observe {
+        child.kill()
+    }
+    trace->join()
+    if expired.error != null {
+        return expired.error
+    }
     let ended: Term!SystemError = child->wait()
     if ended.error != null {
         return RunError.System{ errno: ended.error.errno }
     }
-    result.term = ended
-    if check_interrupted().error != null {
-        return RunError.Interrupted
-    }
-    if result.expired {
+    if expired {
         return RunError.Timeout
     }
-    return result
-}
-
-// A child's standard output and error.
-struct Streams {
-    out: Pipe,
-    err: Pipe,
-}
-
-// The tracked child's output, read while its deadline is watched.
-fn (s: mut Streams)->watched(pid: i32, seconds: ?u32, observe: bool) RunResult!RunError {
-    var result = RunResult{ term: Term.Unknown, stdout: List<u8>.new(), stderr: List<u8>.new(), .. }
-    var watch: Watch = try Watch.start(pid, seconds, observe)
-    try s->drain(mut watch, observe, mut result)
-    result.expired = watch.expired
+    result.term = ended
+    result->note_crash(capture.from, child.pid)
     return result
 }
 
@@ -291,7 +325,7 @@ fn (w: mut Watch)->expire() {
 // Kills the leader, waits for its exit without reaping it, and reaps the orphans adopted.
 #c(blocks)
 fn kill_tree(pid: i32) {
-    c::kova_host_kill(pid, c::kova_host_signal_number(0))
+    c::kova_host_kill(pid)
     c::kova_host_wait_exited(pid)
     reap_adopted(pid)
 }
@@ -311,16 +345,17 @@ fn reap_adopted(leader: i32) {
             return
         }
         for pid in pids[0..<usize(count)] {
-            c::kova_host_kill(pid, c::kova_host_signal_number(0))
+            c::kova_host_kill(pid)
             var status: i32 = 0
             c::kova_host_wait(pid, mut status)
         }
     }
 }
 
-// Reads both pipes to their ends, and watches the leader meanwhile.
+// Reads both pipes to their ends, and watches the leader meanwhile; whether its deadline passed.
 #c(blocks)
-fn (s: mut Streams)->drain(watch: mut Watch, observe: bool, result: mut RunResult) !RunError {
+fn (s: mut Capture)->drain(pid: i32, observe: bool, result: mut RunResult) bool!RunError {
+    var watch: Watch = try Watch.start(pid, s.limit, observe)
     var buffer = List<u8>.filled(65536, 0)
     for s.out.read != -1 || s.err.read != -1 || watch.active {
         if observe && check_interrupted().error != null {
@@ -376,6 +411,7 @@ fn (s: mut Streams)->drain(watch: mut Watch, observe: bool, result: mut RunResul
             try s.err->read_some(mut buffer, mut result.stderr)
         }
     }
+    return watch.expired
 }
 
 fn math_min(a: i64, b: i64) i64 {
@@ -396,4 +432,33 @@ fn (p: mut Pipe)->read_some(buffer: mut List<u8>, into: mut List<u8>) !RunError 
         return
     }
     into->append(buffer[0..<usize(n)])
+}
+
+// Notes the crashes of the processes started from here on, so that the system reports none.
+// Without it, a crash is the system's to report.
+#c(never_blocks)
+pub fn note_crashes() {
+    if !c::kova_host_note_crashes() {}
+}
+
+// The notes on process `pid` since `from`, if a signal ended it: read as it ends, as notes are
+// kept only until a few more processes crash.
+fn (result: mut RunResult)->note_crash(from: u64, pid: i32) {
+    if result.term.killer() == null {
+        return
+    }
+    var next: u64 = from
+    var note = List<u8>.filled(8192, 0)
+    for {
+        let n: usize = next_note(mut next, pid, mut note)
+        if n == 0 {
+            return
+        }
+        result.crashes->push(String.over(note[..<n]).clone())
+    }
+}
+
+#c(never_blocks)
+fn next_note(from: mut u64, pid: i32, out: mut []u8) usize {
+    return c::kova_host_crash_note(mut from, pid, mut out, out.len())
 }

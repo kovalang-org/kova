@@ -1,14 +1,8 @@
-//! The process `kova` is: its id, its malloc thresholds and the limits its children inherit.
+//! The process `kova` is: its malloc thresholds and the limits its children inherit.
 //! A file size limit is the one setting it changes for a while.
 
 import c
 import std
-
-// This process's id.
-#c(never_blocks)
-pub fn process_id() i32 {
-    return c::kova_host_pid()
-}
 
 // Fixes glibc's malloc thresholds for the whole process, once at start-up: a block of 512 KiB
 // or more is mapped and unmapped on its own, and a heap gives back its top once 1 MiB of it is
@@ -69,77 +63,6 @@ pub fn FileSizeLimit.limit(bytes: u64) FileSizeLimit!SystemError {
 fn (l: mut FileSizeLimit)->cleanup() {
     c::kova_host_file_size_set(l.soft, l.hard)
     c::kova_host_ignore_xfsz(l.xfsz_ignored)
-}
-
-// A hosted helper has a fixed argv[0], independent of the path used for exec.
-pub fn spawn_self(words: []String, how: Spawn) Child!SystemError {
-    var trace = IncludeTrace{ .. }
-    return try trace->launch(words, how, self_path())
-}
-
-// A test's pipes are passed to a child at spawn or sent over a server socket. Either
-// way, use the written test's drain and deadline watch. A forked test has no deadline
-// and is never signalled or waited for here: its server is its parent.
-pub struct TestCapture {
-    streams: Streams,
-}
-
-pub fn TestCapture.open(timeout: ?u32) TestCapture!RunError {
-    let streams = Streams{ out: try Pipe.open(), err: try Pipe.open() }
-    if timeout != null && !adopt_orphans() {
-        return RunError.CaseSubreaper
-    }
-    return TestCapture{ streams: own streams }
-}
-
-pub fn (capture: TestCapture).writers() [2]i32 {
-    return [capture.streams.out.write, capture.streams.err.write]
-}
-
-pub fn (capture: mut TestCapture)->close_writers() {
-    capture.streams.out->close_write()
-    capture.streams.err->close_write()
-}
-
-pub fn (capture: mut TestCapture)->drain(pid: i32, timeout: ?u32) RunResult!RunError {
-    let result: RunResult = try capture.streams->watched(pid, timeout, false)
-    if result.expired {
-        return RunError.Timeout
-    }
-    return result
-}
-
-pub fn RunResult.empty() RunResult {
-    return RunResult{ term: Term.Unknown, stdout: List<u8>.new(), stderr: List<u8>.new(), .. }
-}
-
-// The server waits for the test, so cancellation must also wake a worker waiting
-// on silent pipes. No pid watch: the worker does not own the test process.
-pub fn (capture: mut TestCapture)->forked(io: std::Io) RunResult!RunError {
-    var result = RunResult.empty()
-    var buffer = List<u8>.filled(65536, 0)
-    for capture.streams.out.read != -1 || capture.streams.err.read != -1 {
-        if io.cancelled() || io.timed_out() || check_interrupted().error != null {
-            return RunError.Interrupted
-        }
-        let fds: [2]i32 = [capture.streams.out.read, capture.streams.err.read]
-        let ready: i64 = poll_streams(fds)
-        if ready < 0 {
-            return RunError.System{ errno: i32(-ready) }
-        }
-        if (ready & 1) != 0 {
-            try capture.streams.out->read_some(mut buffer, mut result.stdout)
-        }
-        if (ready & 2) != 0 {
-            try capture.streams.err->read_some(mut buffer, mut result.stderr)
-        }
-    }
-    return result
-}
-
-#c(blocks)
-pub fn poll_streams(fds: []i32) i64 {
-    return c::kova_host_ready(fds, fds.len(), -1, 100)
 }
 
 // From here on, a crash of this process writes `line`, which ends in a newline, before it ends

@@ -10,50 +10,24 @@ import c
 import std
 import std::fs
 import std::path
+import kova_compiler::host
 import kova_compiler::image
 
-// Notes the crashes of the processes started from here on. Without it, a crash is
-// the system's to report.
-#c(never_blocks)
-pub fn note_crashes() {
-    if !c::kova_hosted_note_crashes() {}
-}
-
-// A test about to start: the notes on it are those from this one on.
-pub struct TestCrash {
-    from: u64,
-    pub launched: Launched = Launched{ .. },
-}
-
-#c(never_blocks)
-pub fn TestCrash.mark() TestCrash {
-    return TestCrash{ from: c::kova_hosted_crash_mark(), .. }
-}
-
-const NOTE_SIZE: usize = 8192
-
-#c(never_blocks)
-fn next_note(from: mut u64, pid: i32, out: mut []u8) usize {
-    return c::kova_hosted_crash_note(mut from, pid, mut out, out.len())
-}
-
 // The notes on the test, as its report shows them; empty for none. `code` is the run's image,
-// of which the test's process loaded the fragments `sent`, in that order, or all.
-pub fn (crash: TestCrash).told(
+// of which the test's process loaded the fragments `sent`, in that order, or all, at `base`; 0
+// for one that loaded none.
+fn crash_notes(
+    ran: host::RunResult,
+    base: u64,
     code: image::Packet<image::Image>,
     sent: ?[]u32,
     io: std::Io,
 ) String {
     var out = ""
-    var from: u64 = crash.from
-    var note = List<u8>.filled(NOTE_SIZE, 0)
-    for {
-        let n: usize = next_note(mut from, crash.launched.pid, mut note)
-        if n == 0 {
-            return out
-        }
-        out->append(told_note(String.over(note[..<n]), crash.launched, code, sent, io))
+    for note in ran.crashes {
+        out->append(told_note(note, base, code, sent, io))
     }
+    return out
 }
 
 const EXCEPTIONS: [14]String = [
@@ -73,27 +47,31 @@ const EXCEPTIONS: [14]String = [
     "EXC_CORPSE_NOTIFY",
 ]
 
+// A frame a line, from the innermost: up to the last in the test's image, if one is there, as
+// those beyond are `kova`'s own, which started the test.
 fn told_note(
     note: String,
-    launched: Launched,
+    base: u64,
     code: image::Packet<image::Image>,
     sent: ?[]u32,
     io: std::Io,
 ) String {
     var out = ""
     var file = MachoFile{ .. }
+    // The length of `out` past the last frame in the test's image.
+    var tests: usize = 0
     for i, line in note.lines() {
         var fields = List<String>.new()
         for field in line.split("\t") {
             fields->push(field.clone())
         }
         if i == 0 {
-            if fields.len() < 5 {
+            if fields.len() < 6 {
                 return ""
             }
             let exception: usize = usize.parse(fields[1]) ?? 0
             out->append(
-                "      ${fields[4]} (pid ${launched.pid}) crashed by signal ${fields[0]}: ${EXCEPTIONS.get(exception) ?? "exception"}",
+                "      ${fields[4]} (pid ${fields[5]}) crashed by signal ${fields[0]}: ${EXCEPTIONS.get(exception) ?? "exception"}",
             )
             if exception != 0 {
                 let first: u64 = u64.parse(fields[2]) ?? 0
@@ -115,11 +93,13 @@ fn told_note(
                 out->append(" ${path::basename(fields[4])}+0x${offset:x}")
                 file->open(fields[4], io)
                 out->append(macho_symbol(file.bytes, offset))
-            } else if launched.base != 0 && region <= launched.base && launched.base <= at {
+            } else if base != 0 && region <= base && base <= at {
                 // Anonymous memory: the image the test was loaded in, whose mapping starts
                 // with its code, or the system's shared cache.
-                out->append(" test image+0x${at - launched.base:x}")
-                out->append(in_image(code, sent, at - launched.base))
+                out->append(" test image+0x${at - base:x}")
+                out->append("${in_image(code, sent, at - base)}\n")
+                tests = out.len()
+                continue
             } else {
                 let shared: String = shared_code(at)
                 if shared != "" {
@@ -129,13 +109,16 @@ fn told_note(
         }
         out->append("\n")
     }
+    if tests != 0 {
+        out->keep_first(tests)
+    }
     return out
 }
 
 #c(never_blocks)
 fn shared_code(at: u64) String {
     var name: [1024]u8 = [1024]u8.filled(0)
-    let n: usize = c::kova_hosted_shared_code(at, mut name, 1024)
+    let n: usize = c::kova_host_shared_code(at, mut name, 1024)
     return String.over(name[..<n]).clone()
 }
 

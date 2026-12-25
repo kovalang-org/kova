@@ -1,0 +1,102 @@
+//! The copies the test helper makes of itself, so that a test starts in an image loaded already.
+//! Only a system with `fork` runs tests so (`hosted::forks_tests`); elsewhere each test is a
+//! `Child`. A copy's own parent waits for it, and tells the process that asked for the test
+//! which one it is and how it ended in four bytes each, which only this module reads.
+
+import c
+import std
+
+// A copy of this process, running until its parent waits for it.
+pub struct Forked {
+    pid: i32,
+}
+
+pub enum Fork {
+    // In the copy: it has this thread alone, and memory and descriptors of its own.
+    Copy,
+    // In the process that made it.
+    Parent {
+        copy: Forked,
+    },
+    Failed,
+}
+
+// Makes a copy of this process, which must have one thread. Its end can be waited for whatever
+// this process inherited; `LaunchState.restore_signals` puts that back in the copy.
+#c(thread_bound)
+pub fn fork() Fork {
+    let pid: i32 = c::kova_host_fork()
+    if pid == 0 {
+        return Fork.Copy
+    }
+    if pid < 0 {
+        return Fork.Failed
+    }
+    return Fork.Parent{ copy: Forked{ pid: pid } }
+}
+
+// Waits for one of this process's copies to end, whichever is first; false once none is left.
+#c(blocks)
+pub fn wait_any_fork() bool {
+    var status: i32 = 0
+    return c::kova_host_wait(-1, mut status) == 0
+}
+
+// Which process it is, for `Capture.fork_ended`.
+pub fn (f: Forked).told() [4]u8 {
+    return i32.to_little_endian(f.pid)
+}
+
+// Ends the copy at once, before it is waited for.
+#c(never_blocks)
+pub fn (f: Forked).kill() {
+    c::kova_host_kill(f.pid)
+}
+
+// Waits for the copy to end: how it did, for `Capture.fork_ended`; null where the system
+// can't say.
+#c(thread_bound)
+pub fn (f: Forked).wait() ?[4]u8 {
+    var status: i32 = 0
+    if c::kova_host_wait(f.pid, mut status) != 0 {
+        return null
+    }
+    return i32.to_little_endian(status)
+}
+
+// Reads all a fork writes to its streams. Its parent waits for it, so a request to end `kova` or
+// a stopped `io` must also wake a worker waiting on silent streams: `RunError.Interrupted`. It
+// has no deadline and is never signalled from here: by now its number may be another process's.
+pub fn (capture: mut Capture)->of_fork(io: std::Io) RunResult!RunError {
+    var result = RunResult.empty()
+    var buffer = List<u8>.filled(65536, 0)
+    for capture.out.read != -1 || capture.err.read != -1 {
+        if io.cancelled() || io.timed_out() || check_interrupted().error != null {
+            return RunError.Interrupted
+        }
+        let ready: i64 = poll_streams([capture.out.read, capture.err.read])
+        if ready < 0 {
+            return RunError.System{ errno: i32(-ready) }
+        }
+        if (ready & 1) != 0 {
+            try capture.out->read_some(mut buffer, mut result.stdout)
+        }
+        if (ready & 2) != 0 {
+            try capture.err->read_some(mut buffer, mut result.stderr)
+        }
+    }
+    return result
+}
+
+// Which of `fds` can be read or has ended, a bit each, waiting a tenth of a second for one; 0
+// for none yet, below 0 where the system refused.
+#c(blocks)
+pub fn poll_streams(fds: []i32) i64 {
+    return c::kova_host_ready(fds, fds.len(), -1, 100)
+}
+
+// The result of the fork `which` tells of, whose parent told that it ended so.
+pub fn (capture: Capture).fork_ended(result: mut RunResult, which: [4]u8, how: [4]u8) {
+    result.term = Term.of(i32.from_little_endian(how))
+    result->note_crash(capture.from, i32.from_little_endian(which))
+}

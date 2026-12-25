@@ -1,7 +1,17 @@
-//! Child processes `kova` starts: tools it reads, programs and tests it runs, and itself as a
-//! relay or helper. `std::process` can't give a child `kova`'s own standard streams, close one,
-//! keep a descriptor open in it or give it this process's launch-time signal mask, which these
-//! need, so a `Child` is started by `host.c`.
+//! The one way `kova` starts and watches other processes: the tools it reads, the programs and
+//! tests it runs, and itself as a relay or helper.
+//!
+//! - A `Scope` is open while the work must not be cut short: a request to end `kova` then
+//!   reaches its children, stops new work (`check_interrupted`) and ends `kova` as it closes.
+//! - `Child.start` and `Child.start_self` start a process in the scope open now, if one is.
+//! - `Child->wait` gives its `Term`, how it ended. `Capture->finish` reads all it writes first,
+//!   under a time limit if there is one, and `run` does all of it for a tool.
+//! - `fork.kova` has the same for the copies the test helper makes of itself.
+//!
+//! Which process a child is, how it is asked to end and what the system says of its end stay in
+//! this module. `std::process` can't give a child `kova`'s own standard streams, keep a
+//! descriptor open in it or give it this process's launch-time signal mask, which these need, so
+//! a `Child` is started by `host.c`.
 
 import c
 import std
@@ -10,8 +20,6 @@ import std
 pub enum Stream implements std::Equality {
     // This process's.
     Inherit,
-    // Closed.
-    Close,
     // The null device.
     Null,
     // This descriptor of this process's.
@@ -23,7 +31,6 @@ pub enum Stream implements std::Equality {
 fn (s: Stream).word() i32 {
     match s {
         Stream.Inherit => return -1
-        Stream.Close => return -2
         Stream.Null => return -3
         Stream.Fd => return s.fd
     }
@@ -40,8 +47,8 @@ pub struct Spawn {
     pub stderr: Stream = Stream.Inherit,
     // Descriptors it gets at the same numbers besides its standard streams.
     pub keep: List<i32> = List<i32>.new(),
-    // It leads a process group of its own.
-    pub group: bool = false,
+    // The tie by which it dies with this process, for a child that will hold it.
+    pub line: ?Lifeline = null,
 }
 
 // A system call that failed, by its errno.
@@ -54,36 +61,99 @@ pub fn (e: SystemError).name() String {
     return errno_name(e.errno)
 }
 
-// How a child ended.
-pub enum Term implements std::Equality {
+// How a child ended by itself or by another's hand. An end `kova` made is told as `RunError`:
+// `Timeout` for a time limit, `Interrupted` where `kova` was asked to end meanwhile.
+pub enum Term implements std::Equality, std::Format {
+    // It ended as it decided, with its whole exit code.
     Exited {
-        code: u8,
+        code: u32,
     },
-    Signal {
-        number: i32,
+    // It crashed or was killed, named as `std::process` names it: a panic is `Abort`.
+    Killed {
+        signal: std::Signal,
     },
-    Stopped {
-        number: i32,
-    },
+    // Not known, as before it has ended.
     Unknown,
 }
 
-// A wait status, as the system gives it.
+// The system's word for how a process ended.
 #c(never_blocks)
-pub fn Term.of(status: i32) Term {
+fn Term.of(status: i32) Term {
     var value: i32 = 0
     match c::kova_host_status_kind(status, mut value) {
-        0 => return Term.Exited{ code: u8(value) }
-        1 => return Term.Signal{ number: value }
-        2 => return Term.Stopped{ number: value }
+        0 => return Term.Exited{ code: u32.wrap(value) }
+        1 => return Term.Killed{ signal: signal_of(u8(value)) }
         _ => return Term.Unknown
     }
 }
 
-// A child, running until it is waited for. Its drop ends one not waited for
-// with SIGTERM and reaps it.
+// The signal numbered `number`: its variant where it has one that can end a process.
+fn signal_of(number: u8) std::Signal {
+    for s in [
+        std::Signal.Terminate,
+        std::Signal.Interrupt,
+        std::Signal.Hangup,
+        std::Signal.Quit,
+        std::Signal.Kill,
+        std::Signal.Abort,
+        std::Signal.Alarm,
+        std::Signal.BrokenPipe,
+        std::Signal.User1,
+        std::Signal.User2,
+        std::Signal.SegmentationFault,
+        std::Signal.BusError,
+        std::Signal.IllegalInstruction,
+        std::Signal.Arithmetic,
+    ] {
+        if s.number() == number {
+            return s
+        }
+    }
+    return std::Signal.Other{ number: number }
+}
+
+// As a report writes it: `exited with code 3`, `killed by signal 11`.
+fn (term: Term).format(out: mut String) {
+    match term {
+        Term.Exited => out->append("exited with code ${term.code}")
+        Term.Killed => out->append("killed by signal ${term.signal.number()}")
+        Term.Unknown => out->append("stopped")
+    }
+}
+
+// What ended a child that didn't end by itself, as a report names it: `signal 11`. Null for one
+// that exited.
+pub fn (term: Term).killer() ?String {
+    match term {
+        Term.Killed => return "signal ${term.signal.number()}"
+        _ => return null
+    }
+}
+
+// Whether the processor refused what the child did: a bad access, instruction or division, or a
+// trap. A panic, a kill and an exit code of any value are not.
+pub fn (term: Term).is_fault() bool {
+    match term {
+        Term.Killed => {
+            match term.signal {
+                std::Signal.SegmentationFault => return true
+                std::Signal.BusError => return true
+                std::Signal.IllegalInstruction => return true
+                std::Signal.Arithmetic => return true
+                std::Signal.Other => return term.signal.number == 5  // SIGTRAP
+                _ => return false
+            }
+        }
+        _ => return false
+    }
+}
+
+// A child, running until it is waited for. While it runs, a request to end `kova` that the open
+// scope caught is passed on to it, once each; not one the terminal sent, which reached it
+// already. None past 256 children at once. Its drop asks one not waited for to end, then waits.
 pub struct Child implements std::Cleanup {
     pid: i32,
+    slot: i32,
     reaped: bool,
     exec_error: i32,
 }
@@ -92,6 +162,13 @@ pub struct Child implements std::Cleanup {
 pub fn Child.start(argv: []String, how: Spawn) Child!SystemError {
     var trace = IncludeTrace{ .. }
     return try trace->launch(argv, how, "")
+}
+
+// Starts this executable, whatever file its path names by now, with `argv` as its arguments, the
+// first of them its name.
+pub fn Child.start_self(argv: []String, how: Spawn) Child!SystemError {
+    var trace = IncludeTrace{ .. }
+    return try trace->launch(argv, how, self_path())
 }
 
 #c(blocks)
@@ -105,6 +182,10 @@ fn (trace: mut IncludeTrace)->launch(argv: []String, how: Spawn, exe: String) Ch
     } else {
         env = List<u8>.new()
         env_count = -1
+    }
+    var keep: List<i32> = how.keep.clone()
+    if how.line != null {
+        how.line.keep_in(mut keep)
     }
     let streams: [3]i32 = [how.stdin.word(), how.stdout.word(), how.stderr.word()]
     var pid: i32 = 0
@@ -120,9 +201,8 @@ fn (trace: mut IncludeTrace)->launch(argv: []String, how: Spawn, exe: String) Ch
         how.cwd.len(),
         streams,
         3,
-        how.keep,
-        how.keep.len(),
-        how.group,
+        keep,
+        keep.len(),
         exe.bytes(),
         exe.len(),
         trace.handle,
@@ -132,18 +212,18 @@ fn (trace: mut IncludeTrace)->launch(argv: []String, how: Spawn, exe: String) Ch
     if err != 0 {
         return SystemError{ errno: err }
     }
-    return Child{ pid: pid, reaped: false, exec_error: exec_error }
+    let slot: i32 = c::kova_host_track(pid)
+    return Child{ pid: pid, slot: slot, reaped: false, exec_error: exec_error }
 }
 
-pub fn (ch: Child).id() i32 {
-    return ch.pid
-}
-
-// Waits for the child to end and reaps it.
+// Waits for the child to end, however long that takes, and gives how it did. Once: nothing is
+// left of the child after.
 #c(blocks)
 pub fn (ch: mut Child)->wait() Term!SystemError {
     var status: i32 = 0
-    let err: i32 = c::kova_host_wait(ch.pid, mut status)
+    let err: i32 = c::kova_host_wait_tracked(ch.pid, ch.slot, mut status)
+    // Another child may have the slot from here on.
+    ch.slot = -1
     if err != 0 {
         return SystemError{ errno: err }
     }
@@ -159,27 +239,16 @@ fn (ch: mut Child)->cleanup() {
     if ch.reaped {
         return
     }
-    if c::kova_host_kill(ch.pid, c::kova_host_signal_number(1)) == 0 {
-        var status: i32 = 0
-        c::kova_host_wait(ch.pid, mut status)
+    c::kova_host_ask_to_end(ch.pid)
+    var status: i32 = 0
+    c::kova_host_wait_tracked(ch.pid, ch.slot, mut status)
+}
+
+// Ends the child at once, whatever it is doing; `wait` still tells how it ended. Nothing once it
+// was waited for. The processes it started are left.
+#c(never_blocks)
+pub fn (ch: Child).kill() {
+    if !ch.reaped {
+        c::kova_host_kill(ch.pid)
     }
-}
-
-// Sends the child signal `sig` (a system signal number).
-#c(never_blocks)
-pub fn (ch: Child).signal(sig: i32) {
-    c::kova_host_kill(ch.pid, sig)
-}
-
-// The system's number for SIGKILL (0), SIGTERM, SIGINT, SIGQUIT, SIGHUP, SIGPIPE, SIGSEGV,
-// SIGBUS, SIGILL, SIGFPE, SIGABRT and SIGTRAP (11).
-#c(never_blocks)
-pub fn signal_number(which: i32) i32 {
-    return c::kova_host_signal_number(which)
-}
-
-// Whether process `pid` exists, a zombie not yet reaped included.
-#c(never_blocks)
-pub fn exists(pid: i32) bool {
-    return c::kova_host_kill(pid, 0) == 0
 }

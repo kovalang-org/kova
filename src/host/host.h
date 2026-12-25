@@ -12,8 +12,6 @@
 int32_t kova_host_launch_status(void);
 // Bit i: signal i of `kova_host_signal_name`'s three was ignored as the process started.
 uint8_t kova_host_launch_mask(void);
-// Bit i: standard stream i was closed as the process started; its slot holds `/dev/null` now.
-uint8_t kova_host_launch_unopened(void);
 // The inherited descriptors that stay open across exec, ascending.
 size_t kova_host_launch_fd_count(void);
 int32_t kova_host_launch_fd(size_t i);
@@ -77,29 +75,32 @@ int32_t kova_host_batch_restore(int32_t saved);
 
 // Spawns `words[0]`, found on the PATH where it has no `/`, with the words as its argv (NUL-
 // separated, `count`), `env` its environment (`env_count` entries; -1: this process's), in
-// `cwd` (empty: this one's). `stdio[i]` for standard stream i: -1 inherit, -2 closed, -3 the
-// null device, else that descriptor. `keep` descriptors stay open in it at their numbers;
-// `group`: it leads a process group of its own. It starts with the signal mask this process
-// started with. `exe_path`, if nonempty, overrides the selected executable but not argv[0].
+// `cwd` (empty: this one's). `stdio[i]` for standard stream i: -1 inherit, -3 the null
+// device, else that descriptor. `keep` descriptors stay open in it at their numbers. It starts
+// with the signal mask this process started with. `exe_path`, if nonempty, overrides the selected
+// executable but not argv[0].
 // With a trace, stop before exec and return the launcher errno in `exec_error`.
 // The child's pid in `pid`; returns errno.
 int32_t kova_host_spawn(const uint8_t *words, size_t words_len, size_t count, const uint8_t *env, size_t env_len,
                         int64_t env_count, const uint8_t *cwd, size_t cwd_len, const int32_t *stdio, size_t stdio_len,
-                        const int32_t *keep, size_t keep_len, bool group, const uint8_t *exe_path, size_t exe_len,
+                        const int32_t *keep, size_t keep_len, const uint8_t *exe_path, size_t exe_len,
                         void *trace, int32_t *pid, int32_t *exec_error);
 // Waits for child `pid` (-1: any) and reaps it: its status in `status` (the system's word); errno.
 int32_t kova_host_wait(int32_t pid, int32_t *status);
+// `kova_host_wait` for a child `kova_host_track` gave `slot`: it leaves the slot once it has ended
+// and before it is reaped, so the slot never holds a pid that may be another process's.
+int32_t kova_host_wait_tracked(int32_t pid, int32_t slot, int32_t *status);
+// fork(2), with children waitable from here on whatever SIGCHLD's disposition was.
+int32_t kova_host_fork(void);
 // Waits for child `pid` to exit without reaping it; errno.
 int32_t kova_host_wait_exited(int32_t pid);
 // Checks for exit without waiting or reaping, if an exit descriptor is unavailable.
 bool kova_host_exited(int32_t pid);
-// A wait status read: 0 exited (`*value` the code), 1 signalled, 2 stopped (`*value` the signal), 3 other.
+// A wait status read: 0 exited (`*value` the code), 1 signalled (`*value` the signal), 2 other.
 int32_t kova_host_status_kind(int32_t status, int32_t *value);
-// kill(pid, sig): errno, 0 for none.
-int32_t kova_host_kill(int32_t pid, int32_t sig);
-// Signal numbers: 0 KILL, 1 TERM, 2 INT, 3 QUIT, 4 HUP, 5 PIPE, 6 SEGV, 7 BUS, 8 ILL, 9 FPE, 10 ABRT,
-// 11 TRAP.
-int32_t kova_host_signal_number(int32_t which);
+// Sends child `pid`, not reaped yet, SIGKILL; SIGTERM.
+void kova_host_kill(int32_t pid);
+void kova_host_ask_to_end(int32_t pid);
 // A close-on-exec pipe: its read end in fds[0]; errno.
 int32_t kova_host_pipe(int32_t *fds, size_t fds_len);
 // read(2): bytes read, 0 at end of file, -errno.
@@ -124,9 +125,8 @@ uint64_t kova_host_cpu_ns(void);
 // children tracked; `scope_end` restores them and gives the first caught (0 for none).
 void kova_host_scope_begin(void);
 int32_t kova_host_scope_end(void);
-// Tracks child `pid` (a group leader where `group`); its slot, -1 where all are taken.
-int32_t kova_host_track(int32_t pid, bool group);
-void kova_host_untrack(int32_t slot);
+// Tracks child `pid`; its slot, -1 where all are taken.
+int32_t kova_host_track(int32_t pid);
 // Whether a caught signal is pending.
 bool kova_host_interrupted(void);
 // Forgets the caught signal, ignoring the caught signals until the scope ends.
@@ -138,6 +138,20 @@ void kova_host_raise_default(int32_t sig);
 // From here on, a crash of this process, a panic, a fault or an `abort()`, first writes `line`,
 // which ends in a newline, to standard error; it still ends as it would have.
 void kova_host_tell_crashes(const uint8_t *line, size_t line_len);
+
+// Where a process this one started crashed (`crash_note.c`), on macOS; nothing elsewhere.
+// Takes the crash messages of this process and of every one it starts from here on, so that no
+// crash report is written; false where the system refuses.
+bool kova_host_note_crashes(void);
+// The number of the next note.
+uint64_t kova_host_crash_mark(void);
+// The first note on process `pid` numbered `from` or later, into `out`: its length, 0 for none.
+// `from` moves past it. Its first line, of fields between tabs, is the signal, the exception
+// and its two codes, the process's name and `pid`; then one for each frame: `at`, `lr` or `from`,
+// the address and, where it is mapped, its region's address, the file offset there and the file.
+size_t kova_host_crash_note(uint64_t *from, int32_t pid, uint8_t *out, size_t out_len);
+// The library and symbol of an address in the system's shared cache; its length, 0 for none.
+size_t kova_host_shared_code(uint64_t at, uint8_t *out, size_t out_len);
 
 // The hosted helper's files. Linux: sealed memory files, the image's seals all four, the
 // report's all but the write seal and one byte long; macOS: unlinked files, the report 16 bytes.

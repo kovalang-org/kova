@@ -1,6 +1,6 @@
 //! A temporary directory deleted however the process ends, short of SIGKILL, and the children
 //! that run while it exists: the signals that would end the process at once are caught while a
-//! `SignalScope` is open, forwarded to the children tracked (`Tracked`), stop new work
+//! `Scope` is open, forwarded to the children running (`Child`), stop new work
 //! (`check_interrupted`), and end the process once the scope closes, as they would have.
 //! The handler and the child slots it reads are `host.c`'s: a signal handler can run no Kova.
 
@@ -24,27 +24,22 @@ pub enum Interrupted implements std::Error, std::Equality {
     Interrupted,
 }
 
-// The process's one signal scope: INT, QUIT, TERM and HUP, those not ignored (as SIGHUP under
-// `nohup`, which stays ignored in the children too), caught until its drop. A signal caught
+// The process's one scope for children: while it is open, a request to end this process doesn't
+// end it at once. The requests are INT, QUIT, TERM and HUP, those not ignored (as SIGHUP under
+// `nohup`, which stays ignored in the children too), caught until its drop. One caught
 // meanwhile stops the work once the children running end, and the drop, which restores the
 // signals, then ends the process by it, as it would have, unless `forget` came first. Exec
 // resets a caught signal to its default in a child, unlike an ignored one.
-pub struct SignalScope implements std::Cleanup {
-    open: bool,
-}
+pub struct Scope implements std::Cleanup {}
 
 #c(never_blocks)
-pub fn SignalScope.begin() SignalScope {
+pub fn Scope.open() Scope {
     c::kova_host_scope_begin()
-    return SignalScope{ open: true }
+    return Scope{}
 }
 
 #c(never_blocks)
-fn (s: mut SignalScope)->cleanup() {
-    if !s.open {
-        return
-    }
-    s.open = false
+fn (_: mut Scope)->cleanup() {
     let sig: i32 = c::kova_host_scope_end()
     if sig != 0 {
         c::kova_host_raise(sig)
@@ -66,30 +61,8 @@ pub fn check_interrupted() !Interrupted {
 // pending, and a handler already running finds the signal taken. A child started meanwhile
 // would inherit the ignored ones: none is.
 #c(never_blocks)
-pub fn forget() {
+fn forget() {
     c::kova_host_forget()
-}
-
-// A child recorded as running, which a caught signal is forwarded to until the drop; one that
-// leads its own group gets INT and QUIT at its group, one in this process's group never gets
-// them from here (the terminal sent them to the whole group). The first caught signal is
-// replayed as the child is tracked where the handler didn't reach it. None past 256 children
-// at once: no forwarding then.
-pub struct Tracked implements std::Cleanup {
-    slot: i32,
-}
-
-#c(never_blocks)
-pub fn Tracked.of(pid: i32, group: bool) Tracked {
-    return Tracked{ slot: c::kova_host_track(pid, group) }
-}
-
-// Ends the tracking before the scope does, as before a wait that must not race a forward.
-pub fn (t: own Tracked).untrack() {}
-
-#c(never_blocks)
-fn (t: mut Tracked)->cleanup() {
-    c::kova_host_untrack(t.slot)
 }
 
 // A private directory under `temp_root`, `<prefix>-<16 hex digits>`, made with mode 0700, as it
@@ -100,11 +73,11 @@ fn (t: mut Tracked)->cleanup() {
 // so a caught signal ends the process only once the directory is gone.
 pub struct Temp {
     pub path: String,
-    scope: SignalScope,
+    scope: Scope,
 }
 
 pub fn Temp.make(env: []String, prefix: String, io: std::Io) Temp!std::IoError {
-    let scope = SignalScope.begin()
+    let scope = Scope.open()
     var bytes: [8]u8 = [0, 0, 0, 0, 0, 0, 0, 0]
     random::fill(mut bytes, io)
     let path = "${temp_root(env)}/${prefix}-${hex::encode(bytes)}"
@@ -120,25 +93,23 @@ pub fn (t: own Temp).finish(io: std::Io) {
 }
 
 // The status `kova run` ends with for a program that ended so: its exit code, as it decided,
-// with a caught signal forgotten (`forget`); 128 plus the signal that ended or stopped it, as
+// with a caught signal forgotten (`forget`); 128 plus the signal that ended it, as
 // a shell gives, where `kova` ends by a caught one too; 1 where the end is unknown.
 pub fn (term: Term).program_status() u8 {
     match term {
         Term.Exited => {
             forget()
-            return term.code
+            return u8.wrap(term.code)
         }
-        Term.Signal => return shell_status(term.number)
-        Term.Stopped => return shell_status(term.number)
+        Term.Killed => return shell_status(term.signal.number())
         Term.Unknown => return 1
     }
 }
 
-// 128 plus the signal's number, its low byte, at most 255.
-fn shell_status(number: i32) u8 {
-    let low: u8 = u8.wrap(number)
-    if low > 127 {
+// 128 plus the signal's number, at most 255.
+fn shell_status(number: u8) u8 {
+    if number > 127 {
         return 255
     }
-    return 128 + low
+    return 128 + number
 }

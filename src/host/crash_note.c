@@ -1,7 +1,7 @@
-// Where a process this one started crashed, on macOS (`crash_note.kova`). A thread takes every
+// Where a process this one started crashed, on macOS (`run.kova`). A thread takes every
 // crash message of the processes this one starts, so none reaches ReportCrash, which writes a
 // report to `~/Library/Logs/DiagnosticReports` for each and takes its time doing so.
-#include "hosted.h"
+#include "host.h"
 
 #ifdef __APPLE__
 #include <dlfcn.h>
@@ -123,8 +123,8 @@ static void take(const struct raise_request *r) {
     (void)proc_name(pid, name, sizeof name);
     static struct note n; // this thread's alone
     n.len = 0;
-    line(&n, "%u\t%u\t%llu\t%llu\t%s\n", sig, (unsigned)(first >> 20 & 15), (unsigned long long)(first & 0xfffff),
-         (unsigned long long)r->codes[1], name);
+    line(&n, "%u\t%u\t%llu\t%llu\t%s\t%d\n", sig, (unsigned)(first >> 20 & 15), (unsigned long long)(first & 0xfffff),
+         (unsigned long long)r->codes[1], name, pid);
 #ifdef __aarch64__
     frames(&n, pid, r->task.name, r->thread.name);
 #endif
@@ -158,7 +158,7 @@ static void *receive(void *arg) {
 // and the processes a task starts inherit its ports, through `exec` too. The thread runs before
 // the port is set and never blocks on anything else: a crashing process waits until its message
 // is read, for good while the port lives and no one reads it.
-bool kova_hosted_note_crashes(void) {
+bool kova_host_note_crashes(void) {
     const mach_port_t task = mach_task_self();
     mach_port_t port = MACH_PORT_NULL;
     if (mach_port_allocate(task, MACH_PORT_RIGHT_RECEIVE, &port) != KERN_SUCCESS ||
@@ -170,14 +170,14 @@ bool kova_hosted_note_crashes(void) {
                                     (exception_behavior_t)(EXCEPTION_DEFAULT | MACH_EXCEPTION_CODES), THREAD_STATE_NONE) == KERN_SUCCESS;
 }
 
-uint64_t kova_hosted_crash_mark(void) {
+uint64_t kova_host_crash_mark(void) {
     pthread_mutex_lock(&notes.lock);
     const uint64_t count = notes.count;
     pthread_mutex_unlock(&notes.lock);
     return count;
 }
 
-size_t kova_hosted_crash_note(uint64_t *from, int32_t pid, uint8_t *out, size_t out_len) {
+size_t kova_host_crash_note(uint64_t *from, int32_t pid, uint8_t *out, size_t out_len) {
     size_t len = 0;
     pthread_mutex_lock(&notes.lock);
     if (notes.count > KEPT && *from < notes.count - KEPT) *from = notes.count - KEPT;
@@ -191,7 +191,7 @@ size_t kova_hosted_crash_note(uint64_t *from, int32_t pid, uint8_t *out, size_t 
     return len;
 }
 
-size_t kova_hosted_shared_code(uint64_t at, uint8_t *out, size_t out_len) {
+size_t kova_host_shared_code(uint64_t at, uint8_t *out, size_t out_len) {
     size_t size = 0;
     const uintptr_t cache = (uintptr_t)_dyld_get_shared_cache_range(&size);
     Dl_info info;
@@ -205,15 +205,15 @@ size_t kova_hosted_shared_code(uint64_t at, uint8_t *out, size_t out_len) {
     return k > 0 && (size_t)k < out_len ? (size_t)k : 0;
 }
 #else
-bool kova_hosted_note_crashes(void) {
+bool kova_host_note_crashes(void) {
     return false;
 }
 
-uint64_t kova_hosted_crash_mark(void) {
+uint64_t kova_host_crash_mark(void) {
     return 0;
 }
 
-size_t kova_hosted_crash_note(uint64_t *from, int32_t pid, uint8_t *out, size_t out_len) {
+size_t kova_host_crash_note(uint64_t *from, int32_t pid, uint8_t *out, size_t out_len) {
     (void)from;
     (void)pid;
     (void)out;
@@ -221,7 +221,7 @@ size_t kova_hosted_crash_note(uint64_t *from, int32_t pid, uint8_t *out, size_t 
     return 0;
 }
 
-size_t kova_hosted_shared_code(uint64_t at, uint8_t *out, size_t out_len) {
+size_t kova_host_shared_code(uint64_t at, uint8_t *out, size_t out_len) {
     (void)at;
     (void)out;
     (void)out_len;

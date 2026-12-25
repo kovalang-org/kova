@@ -458,11 +458,6 @@ bool kova_hosted_single_thread(void) {
 #endif
 }
 
-int32_t kova_hosted_fork(void) {
-    errno = 0;
-    return fork();
-}
-
 bool kova_hosted_server_socket(int32_t sock) {
 #ifdef __APPLE__
     const int on = 1;
@@ -610,8 +605,7 @@ int32_t kova_hosted_receive_test(int32_t sock, uint8_t *buf, size_t capacity, in
     }
 }
 
-static bool kova_hosted_send(int sock, const void *data, size_t len) {
-    const uint8_t *bytes = data;
+bool kova_hosted_answer(int32_t sock, const uint8_t *bytes, size_t len) {
 #ifdef __linux__
     const int flags = MSG_NOSIGNAL;
 #else
@@ -625,15 +619,6 @@ static bool kova_hosted_send(int sock, const void *data, size_t len) {
         len -= (size_t)n;
     }
     return true;
-}
-
-bool kova_hosted_started(int32_t sock, int32_t pid) {
-    return kova_hosted_send(sock, &pid, sizeof pid);
-}
-
-bool kova_hosted_ended(int32_t sock, int32_t status, uint8_t setup) {
-    const struct { int32_t status; uint8_t setup, pad[3]; } reply = {status, setup, {0, 0, 0}};
-    return kova_hosted_send(sock, &reply, sizeof reply);
 }
 
 // Shared only between this server and its current test. The child unmaps it before entry.

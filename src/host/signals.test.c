@@ -1,23 +1,22 @@
-// Run outside the test process: we need a fresh process group, the private
-// claim operation (to order both sides of a race), and real signal state.
+// Run outside the test process: we need the private claim operation (to order both sides of a
+// race) and real signal state.
 #include "host.c"
 
-static void claim(_Atomic uint64_t *slot, int sig, enum kova_host_delivery how) {
-    int32_t target = kova_host_claim(slot, sig, how);
+static void claim(_Atomic uint64_t *slot, int sig, bool first) {
+    int32_t target = kova_host_claim(slot, sig, first);
     if (!target) puts("none");
     else if (target == getpid()) puts("child");
-    else if (target == -getpid()) puts("group");
     else puts("wrong pid");
 }
 
-static void deliveries(int sig, bool group, bool replay_first) {
+// An empty slot, both sides of the race for the first signal, then a later one.
+static void deliveries(int sig) {
     _Atomic uint64_t slot = 0;
-    claim(&slot, sig, KOVA_HOST_FIRST_DELIVERY);
-    int32_t pid = getpid();
-    atomic_store(&slot, (uint32_t)(group ? -pid : pid));
-    claim(&slot, sig, replay_first ? KOVA_HOST_REPLAY : KOVA_HOST_FIRST_DELIVERY);
-    claim(&slot, sig, replay_first ? KOVA_HOST_FIRST_DELIVERY : KOVA_HOST_REPLAY);
-    claim(&slot, sig, KOVA_HOST_LATER);
+    claim(&slot, sig, true);
+    atomic_store(&slot, (uint32_t)getpid());
+    claim(&slot, sig, true);
+    claim(&slot, sig, true);
+    claim(&slot, sig, false);
 }
 
 static volatile sig_atomic_t calls;
@@ -47,24 +46,8 @@ static int forget(void) {
 int main(int argc, char **argv) {
     if (argc != 2) return 1;
     if (!strcmp(argv[1], "forget")) return forget();
-    if (!strcmp(argv[1], "direct")) {
-        int signals[] = {SIGTERM, SIGHUP};
-        for (int i = 0; i < 2; i++) {
-            for (int group = 0; group < 2; group++) {
-                deliveries(signals[i], group, false);
-                deliveries(signals[i], group, true);
-            }
-        }
-        return 0;
-    }
-    bool separate = !strcmp(argv[1], "separate");
-    if (getpgrp() == getpid()) return 2;
-    deliveries(SIGINT, separate, false);
-    deliveries(SIGQUIT, separate, false);
-    if (separate) {
-        if (setsid() < 0) return 3;
-        deliveries(SIGINT, true, false);
-        deliveries(SIGQUIT, true, false);
-    }
+    bool direct = !strcmp(argv[1], "direct");
+    deliveries(direct ? SIGTERM : SIGINT);
+    deliveries(direct ? SIGHUP : SIGQUIT);
     return 0;
 }

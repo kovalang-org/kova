@@ -135,11 +135,10 @@ static const int kova_host_signals[3] = {SIGPIPE, SIGIO, SIGCHLD};
 static struct {
     int32_t status;
     uint8_t mask;
-    uint8_t unopened;
     int32_t *fds;
     size_t count;
     char *exe;
-} kova_host_launch = {-1, 0, 0, NULL, 0, NULL};
+} kova_host_launch = {-1, 0, NULL, 0, NULL};
 
 static int kova_host_ascending(const void *a, const void *b) {
     const int32_t x = *(const int32_t *)a, y = *(const int32_t *)b;
@@ -279,7 +278,6 @@ __attribute__((constructor)) static void kova_host_capture(int argc, char **argv
     }
     for (int i = 0; i < 3; i++) {
         if (fcntl(i, F_GETFD) >= 0) continue;
-        kova_host_launch.unopened |= (uint8_t)(1u << i);
         if (open("/dev/null", O_RDWR | O_CLOEXEC) != i) {
             free(kept.fds);
             return;
@@ -297,10 +295,6 @@ int32_t kova_host_launch_status(void) {
 
 uint8_t kova_host_launch_mask(void) {
     return kova_host_launch.mask;
-}
-
-uint8_t kova_host_launch_unopened(void) {
-    return kova_host_launch.unopened;
 }
 
 size_t kova_host_launch_fd_count(void) {
@@ -853,7 +847,6 @@ struct launcher {
     char **argv, **envp;
     const int32_t *stdio, *keep;
     size_t stdio_len, keep_len;
-    bool group;
     void *trace;
     int error;
 };
@@ -882,7 +875,7 @@ static int launch_tool(void *arg) {
             goto failed;
         }
     }
-    if ((l->group && setpgid(0, 0) < 0) || (l->cwd != NULL && chdir(l->cwd) < 0)) {
+    if (l->cwd != NULL && chdir(l->cwd) < 0) {
         err = errno;
         goto failed;
     }
@@ -892,10 +885,6 @@ static int launch_tool(void *arg) {
     for (size_t i = 0; i < l->stdio_len && i < 3; i++) {
         int from = l->stdio[i];
         if (from == -1) continue;
-        if (from == -2) {
-            syscall(SYS_close, (int)i);
-            continue;
-        }
         if (from == -3) {
             from = syscall(SYS_openat, AT_FDCWD, "/dev/null", O_RDWR, 0);
             if (from < 0) {
@@ -966,7 +955,7 @@ static int kova_host_inherit(posix_spawn_file_actions_t *actions, const int32_t 
 
 int32_t kova_host_spawn(const uint8_t *words, size_t words_len, size_t count, const uint8_t *env, size_t env_len,
                         int64_t env_count, const uint8_t *cwd, size_t cwd_len, const int32_t *stdio, size_t stdio_len,
-                        const int32_t *keep, size_t keep_len, bool group, const uint8_t *exe_path, size_t exe_len,
+                        const int32_t *keep, size_t keep_len, const uint8_t *exe_path, size_t exe_len,
                         void *trace, int32_t *pid, int32_t *exec_error) {
     char *word_copy = NULL, *env_copy = NULL, *cwd_copy = NULL, *exe_copy = NULL;
     char **argv = kova_host_words(words, words_len, count, &word_copy);
@@ -999,7 +988,7 @@ int32_t kova_host_spawn(const uint8_t *words, size_t words_len, size_t count, co
     *exec_error = 0;
     if (trace) {
 #ifdef __linux__
-        struct launcher l = {exe, cwd_copy, argv, envp, stdio, keep, stdio_len, keep_len, group, trace, 0};
+        struct launcher l = {exe, cwd_copy, argv, envp, stdio, keep, stdio_len, keep_len, trace, 0};
         err = launch_stopped(&l, pid);
         *exec_error = l.error;
 #else
@@ -1012,7 +1001,6 @@ int32_t kova_host_spawn(const uint8_t *words, size_t words_len, size_t count, co
     if ((err = posix_spawn_file_actions_init(&actions)) != 0) goto words;
     if ((err = posix_spawnattr_init(&attr)) != 0) goto actions;
     short flags = POSIX_SPAWN_SETSIGMASK;
-    if (group) flags |= POSIX_SPAWN_SETPGROUP;
 #ifdef __APPLE__
     if (kova_host_launch.status == 0) {
         flags |= POSIX_SPAWN_CLOEXEC_DEFAULT;
@@ -1020,8 +1008,7 @@ int32_t kova_host_spawn(const uint8_t *words, size_t words_len, size_t count, co
     }
 #endif
     if ((err = posix_spawnattr_setflags(&attr, flags)) != 0 ||
-        (err = posix_spawnattr_setsigmask(&attr, &kova_host_start_mask)) != 0 ||
-        (group && (err = posix_spawnattr_setpgroup(&attr, 0)) != 0))
+        (err = posix_spawnattr_setsigmask(&attr, &kova_host_start_mask)) != 0)
         goto attr;
     if (cwd_copy != NULL && (err = posix_spawn_file_actions_addchdir_np(&actions, cwd_copy)) != 0) goto attr;
     for (size_t i = 0; i < keep_len; i++) {
@@ -1034,8 +1021,7 @@ int32_t kova_host_spawn(const uint8_t *words, size_t words_len, size_t count, co
     }
     for (size_t i = 0; i < stdio_len && i < 3; i++) {
         if (stdio[i] == -1) continue;
-        if (stdio[i] == -2) err = posix_spawn_file_actions_addclose(&actions, (int)i);
-        else if (stdio[i] == -3) err = posix_spawn_file_actions_addopen(&actions, (int)i, "/dev/null", O_RDWR, 0);
+        if (stdio[i] == -3) err = posix_spawn_file_actions_addopen(&actions, (int)i, "/dev/null", O_RDWR, 0);
         else err = posix_spawn_file_actions_adddup2(&actions, stdio[i], (int)i);
         if (err != 0) goto attr;
     }
@@ -1083,6 +1069,12 @@ int32_t kova_host_wait_exited(int32_t pid) {
     return 0;
 }
 
+int32_t kova_host_fork(void) {
+    kova_host_set_launch_signal(2, false);
+    errno = 0;
+    return fork();
+}
+
 int32_t kova_host_status_kind(int32_t status, int32_t *value) {
     if (WIFEXITED(status)) {
         *value = WEXITSTATUS(status);
@@ -1092,21 +1084,16 @@ int32_t kova_host_status_kind(int32_t status, int32_t *value) {
         *value = WTERMSIG(status);
         return 1;
     }
-    if (WIFSTOPPED(status)) {
-        *value = WSTOPSIG(status);
-        return 2;
-    }
     *value = 0;
-    return 3;
+    return 2;
 }
 
-int32_t kova_host_kill(int32_t pid, int32_t sig) {
-    return kill(pid, sig) == 0 ? 0 : errno;
+void kova_host_kill(int32_t pid) {
+    kill(pid, SIGKILL);
 }
 
-int32_t kova_host_signal_number(int32_t which) {
-    static const int numbers[] = {SIGKILL, SIGTERM, SIGINT, SIGQUIT, SIGHUP, SIGPIPE, SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGABRT, SIGTRAP};
-    return which >= 0 && which < (int32_t)(sizeof numbers / sizeof numbers[0]) ? numbers[which] : 0;
+void kova_host_ask_to_end(int32_t pid) {
+    kill(pid, SIGTERM);
 }
 
 int32_t kova_host_pipe(int32_t *fds, size_t fds_len) {
@@ -1221,9 +1208,8 @@ bool kova_host_usage(bool children, int64_t *times, size_t times_len) {
 // ---- the signal scope ----
 
 // The signals that end a process by default, caught while a scope is open. The terminal sends
-// SIGINT and SIGQUIT to the whole process group, so the children in that group get them too:
-// they are forwarded only to a child that leads a group of its own. TERM and HUP are forwarded
-// to each child.
+// SIGINT and SIGQUIT to the whole process group, so the children, all in that group, have them
+// already: only TERM and HUP are forwarded.
 static const int kova_host_caught[4] = {SIGINT, SIGQUIT, SIGTERM, SIGHUP};
 static struct sigaction kova_host_caught_old[4];
 static bool kova_host_caught_held[4];
@@ -1231,40 +1217,24 @@ static bool kova_host_caught_held[4];
 static _Atomic uint32_t kova_host_signalled;
 #define KOVA_HOST_FORGOTTEN UINT32_MAX
 
-// A slot: the pid in the low half (negative: a group leader), bit 32 once the first signal
-// was forwarded to it; 0 for an empty slot.
+// A slot: the pid in the low half, bit 32 once the first signal was forwarded to it; 0 for an
+// empty slot.
 #define KOVA_HOST_SLOTS 256
 static _Atomic uint64_t kova_host_running[KOVA_HOST_SLOTS];
 #define KOVA_HOST_FIRST ((uint64_t)1 << 32)
 
-enum kova_host_delivery { KOVA_HOST_FIRST_DELIVERY, KOVA_HOST_LATER, KOVA_HOST_REPLAY };
-
-static int32_t kova_host_slot_pid(uint64_t state) {
-    return (int32_t)(uint32_t)state;
+static bool kova_host_forwarded(int sig) {
+    return sig == SIGTERM || sig == SIGHUP;
 }
 
-// Where `sig` goes for a child slot `pid`; 0 for nowhere.
-static int32_t kova_host_target(int32_t pid, int sig, enum kova_host_delivery delivery) {
-    if (pid == 0) return 0;
-    if (sig == SIGTERM || sig == SIGHUP) return pid < 0 ? -pid : pid;
-    if (pid > 0) return 0;
-    // A child that calls setsid after exec may not have its own group yet: registration's
-    // direct replay goes to the child; live signals go to its group.
-    return delivery == KOVA_HOST_REPLAY ? -pid : pid;
-}
-
-static int32_t kova_host_claim(_Atomic uint64_t *slot, int sig, enum kova_host_delivery delivery) {
+// The child of `slot` that `sig` goes to; 0 for none. Either the handler or registration
+// forwards the `first` signal, not both.
+static int32_t kova_host_claim(_Atomic uint64_t *slot, int sig, bool first) {
     uint64_t state = atomic_load(slot);
-    const int32_t pid = kova_host_target(kova_host_slot_pid(state), sig, delivery);
-    if (pid == 0) return 0;
-    if (delivery != KOVA_HOST_LATER) {
-        // Either the handler or registration forwards the first signal, not both.
-        if (state & KOVA_HOST_FIRST) return 0;
-        // Don't claim a group send before setsid creates the group.
-        if (pid < 0 && kill(pid, 0) != 0 && errno == ESRCH) return 0;
-        if (!atomic_compare_exchange_strong(slot, &state, state | KOVA_HOST_FIRST)) return 0;
-    }
-    return pid;
+    if (state == 0 || !kova_host_forwarded(sig)) return 0;
+    if (first && ((state & KOVA_HOST_FIRST) || !atomic_compare_exchange_strong(slot, &state, state | KOVA_HOST_FIRST)))
+        return 0;
+    return (int32_t)(uint32_t)state;
 }
 
 static void kova_host_on_signal(int sig) {
@@ -1272,7 +1242,7 @@ static void kova_host_on_signal(int sig) {
     uint32_t none = 0;
     const bool first = atomic_compare_exchange_strong(&kova_host_signalled, &none, (uint32_t)sig);
     for (size_t i = 0; i < KOVA_HOST_SLOTS; i++) {
-        const int32_t pid = kova_host_claim(&kova_host_running[i], sig, first ? KOVA_HOST_FIRST_DELIVERY : KOVA_HOST_LATER);
+        const int32_t pid = kova_host_claim(&kova_host_running[i], sig, first);
         if (pid != 0) kill(pid, sig);
     }
     errno = saved;
@@ -1306,26 +1276,26 @@ bool kova_host_interrupted(void) {
     return sig != 0 && sig != KOVA_HOST_FORGOTTEN;
 }
 
-int32_t kova_host_track(int32_t pid, bool group) {
-    const int32_t id = group ? -pid : pid;
+int32_t kova_host_track(int32_t pid) {
     int32_t slot = -1;
     for (int32_t i = 0; i < KOVA_HOST_SLOTS && slot < 0; i++) {
         uint64_t empty = 0;
-        if (atomic_compare_exchange_strong(&kova_host_running[i], &empty, (uint64_t)(uint32_t)id)) slot = i;
+        if (atomic_compare_exchange_strong(&kova_host_running[i], &empty, (uint64_t)(uint32_t)pid)) slot = i;
     }
-    // Replays the first caught signal to the child if the handler hasn't claimed it; never INT
-    // or QUIT to a child in this process's group.
+    // Forwards the first caught signal to the child if the handler hasn't.
     const uint32_t sig = atomic_load(&kova_host_signalled);
     if (sig != 0 && sig != KOVA_HOST_FORGOTTEN) {
-        const int32_t to = slot >= 0 ? kova_host_claim(&kova_host_running[slot], (int)sig, KOVA_HOST_REPLAY)
-                                     : kova_host_target(id, (int)sig, KOVA_HOST_REPLAY);
+        const int32_t to = slot >= 0 ? kova_host_claim(&kova_host_running[slot], (int)sig, true)
+                                     : kova_host_forwarded((int)sig) ? pid : 0;
         if (to != 0) kill(to, (int)sig);
     }
     return slot;
 }
 
-void kova_host_untrack(int32_t slot) {
-    if (slot >= 0 && slot < KOVA_HOST_SLOTS) atomic_store(&kova_host_running[slot], 0);
+int32_t kova_host_wait_tracked(int32_t pid, int32_t slot, int32_t *status) {
+    kova_host_wait_exited(pid);
+    if (slot >= 0) atomic_store(&kova_host_running[slot], 0);
+    return kova_host_wait(pid, status);
 }
 
 void kova_host_forget(void) {

@@ -1,7 +1,8 @@
 //! One helper loads a test run's image, then forks one server per worker socket. Each server
 //! receives one request and its output streams at a time, forks the test, and answers first
-//! with its PID, then with its wait status and setup byte. Each child holds a lifeline to
-//! its immediate parent, so ending the launcher also ends its helpers, servers and tests.
+//! with which process it is, then with how it ended and its setup byte. Each child holds a
+//! lifeline to its immediate parent, so ending the launcher also ends its helpers, servers and
+//! tests.
 
 import c
 import std
@@ -11,7 +12,7 @@ import kova_compiler::image
 struct TestServer {
     roots: List<u64>,
     sockets: List<i32>,
-    guard: i32,
+    line: host::Lifeline,
     state: host::LaunchState,
     base: u64,
 }
@@ -28,25 +29,22 @@ fn (run: TestServer).serve() {
     // The test inherits this frame. With native_helper's reservation, the Linux
     // x86-64 release helper reaches runtime startup 27336 bytes below the initial
     // stack pointer; a server reserves 4960 more, to start at 32296. The wire
-    // buffers live on the heap. Charge the balance only for servers. Use the first
-    // word for wait status so the reservation stays live across fork.
+    // buffers live on the heap. Charge the balance only for servers. The first word
+    // says whether a server is left, so the reservation stays live across fork.
     var frame = [1240]i32.filled(0)
     c::kova_host_report_close()
-    // Wait for children regardless of the launcher's SIGCHLD disposition. A test gets the
-    // launcher's disposition back before it runs.
-    c::kova_host_set_launch_signal(2, false)
-    let parent: i32 = c::kova_host_pid()
+    let line: host::Lifeline = run.line.of_fork()
     for mine in run.sockets {
         // A failed fork leaves the worker with a closed socket, not a second consumer.
-        if c::kova_hosted_fork() != 0 {
-            continue
+        match host::fork() {
+            host::Fork.Copy => {}
+            _ => continue
         }
         for socket in run.sockets {
             if socket != mine {
                 c::kova_host_close(socket)
             }
         }
-        let line = host::Lifeline{ parent: parent, guard: run.guard }
         if line.hold_open().error != null || !c::kova_hosted_server_socket(mine) {
             c::kova_host_exit(125)
         }
@@ -56,16 +54,17 @@ fn (run: TestServer).serve() {
     for socket in run.sockets {
         c::kova_host_close(socket)
     }
-    if run.guard != -1 {
-        c::kova_host_close(run.guard)
+    run.line.close()
+    frame[0] = 1
+    for frame[0] != 0 {
+        frame[0] = i32(host::wait_any_fork())
     }
-    for c::kova_host_wait(-1, mut frame[0]) == 0 {}
     c::kova_host_exit(0)
 }
 
 #c(thread_bound)
 fn serve_socket(socket: i32, run: TestServer) {
-    let parent: i32 = c::kova_host_pid()
+    let line: host::Lifeline = run.line.of_fork()
     let capacity: usize = c::kova_hosted_forked_capacity()
     for {
         // A test inherits only the current request, not any previous request's bytes.
@@ -93,31 +92,36 @@ fn serve_socket(socket: i32, run: TestServer) {
             }
             continue
         }
-        let pid: i32 = c::kova_hosted_fork()
-        if pid == 0 {
-            let line = host::Lifeline{ parent: parent, guard: run.guard }
-            forked_child(socket, streams, line, run, request)
-            c::kova_host_exit(125)
-        }
-        close_streams(streams)
-        if pid < 0 {
-            c::kova_hosted_read_test_report()
-            if !reject_test(socket, Setup.Failed) {
+        let forked: host::Fork = host::fork()
+        let test_: host::Forked
+        match forked {
+            host::Fork.Copy => {
+                forked_child(socket, streams, line, run, request)
+                c::kova_host_exit(125)
                 return
             }
-            continue
+            host::Fork.Failed => {
+                close_streams(streams)
+                c::kova_hosted_read_test_report()
+                if !reject_test(socket, Setup.Failed) {
+                    return
+                }
+                continue
+            }
+            host::Fork.Parent => test_ = forked.copy
         }
-        let started: bool = c::kova_hosted_started(socket, pid)
+        close_streams(streams)
+        let started: bool = answer(socket, test_.told())
         if !started {
-            c::kova_host_kill(pid, c::kova_host_signal_number(0))
+            test_.kill()
         }
-        var status: i32 = 0
-        let waited: i32 = c::kova_host_wait(pid, mut status)
+        let how: ?[4]u8 = test_.wait()
         let setup: u8 = c::kova_hosted_read_test_report()
-        if waited != 0 {
+        if how == null {
             c::kova_host_exit(124)
+            return
         }
-        if !started || !c::kova_hosted_ended(socket, status, setup) {
+        if !started || !answer_end(socket, how, setup) {
             return
         }
     }
@@ -125,7 +129,17 @@ fn serve_socket(socket: i32, run: TestServer) {
 
 #c(thread_bound)
 fn reject_test(socket: i32, setup: Setup) bool {
-    return c::kova_hosted_started(socket, 0) && c::kova_hosted_ended(socket, 0, setup.byte())
+    return answer(socket, [0, 0, 0, 0]) && answer_end(socket, [0, 0, 0, 0], setup.byte())
+}
+
+#c(thread_bound)
+fn answer_end(socket: i32, how: [4]u8, setup: u8) bool {
+    return answer(socket, [how[0], how[1], how[2], how[3], setup, 0, 0, 0])
+}
+
+#c(thread_bound)
+fn answer(socket: i32, bytes: []u8) bool {
+    return c::kova_hosted_answer(socket, bytes, bytes.len())
 }
 
 #c(never_blocks)
@@ -191,8 +205,7 @@ pub fn Servers.start(
     }
     let root: image::Ref = roots[0]
     let tests = image::Tests{
-        parent: u32(line.parent),
-        guard: line.guard,
+        line: line,
         backend: backend,
         roots: own roots,
         sockets: sockets.clone(),
@@ -220,7 +233,7 @@ pub fn Servers.start(
 fn (s: mut Servers)->cleanup() {
     s.sockets->clear()
     if s.abandoned.requested() {
-        s.process.child.signal(host::signal_number(0))
+        s.process.child.kill()
     }
     let ended: host::Term!host::SystemError = s.process.child->wait()
     if ended.error != null {
@@ -254,8 +267,8 @@ fn fork_packet(
 
 // Both launch paths open the same close-on-exec pipes. A pipe failure has a
 // hosted diagnostic, distinct from an error reading a running test's output.
-fn test_pipes(timeout: ?u32) host::TestCapture!LaunchFailure {
-    let opened: host::TestCapture!host::RunError = host::TestCapture.open(timeout)
+fn test_pipes(timeout: ?u32) host::Capture!LaunchFailure {
+    let opened: host::Capture!host::RunError = host::Capture.open(timeout)
     if opened.error != null {
         match opened.error {
             host::RunError.System => return LaunchFailure.NativeCapture
@@ -271,7 +284,6 @@ pub fn (s: Servers).run(
     root: u32,
     code: image::Packet<image::Image>,
     test_case: image::Test,
-    started: mut i32,
     io: std::Io,
 ) host::RunResult!LaunchFailure {
     try interrupted()
@@ -296,13 +308,13 @@ pub fn (s: Servers).run(
     var message = List<u8>.from(u32.to_little_endian(u32(bytes.len())))
     message->append(own bytes)
     let socket: i32 = s.sockets[worker].fd
-    var pipes: host::TestCapture = try test_pipes(null)
+    var pipes: host::Capture = try test_pipes(null)
     let sent: bool = send_request(os, socket, message, pipes.writers())
     pipes->close_writers()
     if !sent {
         return s.lost()
     }
-    let result: host::RunResult!LaunchFailure = s.answers(socket, mut pipes, mut started, io)
+    let result: host::RunResult!LaunchFailure = s.answers(socket, mut pipes, io)
     if result.error != null {
         s.abandoned.request()
         return result.error
@@ -322,15 +334,12 @@ fn fork_capacity() usize {
 
 fn (s: Servers).answers(
     socket: i32,
-    pipes: mut host::TestCapture,
-    started: mut i32,
+    pipes: mut host::Capture,
     io: std::Io,
 ) host::RunResult!LaunchFailure {
     var begun: [4]u8 = [0, 0, 0, 0]
     try s.read_answer(socket, mut begun, io)
-    // The server alone waits for or signals this pid: it may already have been reused.
-    started.* = i32.wrap(u32.from_little_endian(begun))
-    var result: host::RunResult!host::RunError = pipes->forked(io)
+    var result: host::RunResult!host::RunError = pipes->of_fork(io)
     if result.error != null {
         if io.cancelled() || io.timed_out() {
             return LaunchFailure.Canceled
@@ -340,12 +349,11 @@ fn (s: Servers).answers(
     var ended: [8]u8 = [0, 0, 0, 0, 0, 0, 0, 0]
     try s.read_answer(socket, mut ended, io)
     try interrupted()
-    let term: host::Term = host::Term.of(i32.wrap(u32.from_little_endian(ended[0..<4])))
-    match term {
+    pipes.fork_ended(mut result, begun, [ended[0], ended[1], ended[2], ended[3]])
+    match result.term {
         host::Term.Exited => try check_setup(ended[4])
         _ => {}
     }
-    result.term = term
     return result
 }
 
