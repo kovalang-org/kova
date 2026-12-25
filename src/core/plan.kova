@@ -23,6 +23,7 @@ import kova_compiler::c_table
 import kova_compiler::cells
 import kova_compiler::checked
 import kova_compiler::std_assets
+import kova_compiler::target
 
 // What planning reads of the build: its tier and optimiser policy.
 pub struct PlanSettings {
@@ -305,13 +306,16 @@ pub enum PlanFault implements std::Error {
 
 // The image's plan, reusable from one image to the next.
 pub struct Plan {
+    // The target's: what a word and an address take.
+    pub width: target::Width,
     // The functions outside `std`, with the tests, that do something with a raw pointer, by slot.
     raw_pointers: List<u32> = List<u32>.new(),
     // What the addresses that code outside `std` takes with `ptr::of` reach.
     kept: KeptAddresses = KeptAddresses{ .. },
     // Receipts can compare independent entries. An executable needs all of them.
     pub partial_receipt: bool = false,
-    pub convention: abi::Convention = abi::Convention.Sysv,
+    // Null where the target's way to pass a C record is not written yet: none is planned.
+    pub convention: ?abi::Convention = abi::Convention.Sysv,
     pub settings: PlanSettings = PlanSettings{ .. },
     // The roots, by function slot.
     roots: List<u32> = List<u32>.new(),
@@ -378,8 +382,9 @@ pub struct Plan {
     loop_text: LoopTexts,
 }
 
-pub fn Plan.new() Plan {
+pub fn Plan.new(width: target::Width) Plan {
     return Plan{
+        width: width,
         entries: cells::Grown<PlanEntry>.new(cells::Question.Entry, 0),
         index: cells::Numbered<u32>.new(cells::Question.EntryOf),
         calls: cells::Grown<u32>.new(cells::Question.CalledOnce, 0),
@@ -408,6 +413,14 @@ pub fn Plan.new() Plan {
         loop_text: LoopTexts.new(),
         ..
     }
+}
+
+fn (p: Plan).word() Lane {
+    return word_lane(p.width)
+}
+
+pub fn (p: Plan).word_bytes() u32 {
+    return word_bytes(p.width)
 }
 
 // Entry `e` by itself.
@@ -890,7 +903,7 @@ fn (p: mut Plan)->plan_entry(m: checked::Module, e: u32) !PlanFault {
     if f.runtime == checked::Runtime.Os && !f.generic {
         return try p->os_entry(m, e, f)
     }
-    let recipe: ?EntryRecipe = entry_recipe(m, f)
+    let recipe: ?EntryRecipe = entry_recipe(m, f, p.width)
     if recipe != null {
         match recipe {
             EntryRecipe.Vector => p.entries->change(e).dev_operator = p.settings.dev_operators
@@ -1183,18 +1196,20 @@ pub fn (l: ValueLayout).lane_for() ?Lane {
 }
 
 // The bytes a value of this layout takes where it is stored.
-fn (l: ValueLayout).extent() checked::Layout {
+fn (l: ValueLayout).extent(width: target::Width) checked::Layout {
     match l {
         ValueLayout.Unit => return checked::Layout{ size: 0, align: 1 }
         ValueLayout.Lane => {
-            let n = u64(l.lane.bytes())
+            let n = u64(l.lane.bytes(width))
             return checked::Layout{ size: n, align: n }
         }
         ValueLayout.Address, ValueLayout.NullableAddress => {
-            return checked::Layout{ size: u64(WORD_BYTES), align: u64(WORD_BYTES) }
+            let word = u64(word_bytes(width))
+            return checked::Layout{ size: word, align: word }
         }
         ValueLayout.Callback => {
-            return checked::Layout{ size: 2 * u64(WORD_BYTES), align: u64(WORD_BYTES) }
+            let word = u64(word_bytes(width))
+            return checked::Layout{ size: 2 * word, align: word }
         }
         ValueLayout.Home => return checked::Layout{ size: l.size, align: l.alignment }
     }
@@ -1203,14 +1218,19 @@ fn (l: ValueLayout).extent() checked::Layout {
 // The largest value the target's 32-bit displacements address.
 pub const MAX_EXTENT: u64 = 0x7fffffff
 
+fn home_words(count: u32, width: target::Width) ValueLayout {
+    let word: u32 = word_bytes(width)
+    return ValueLayout.Home{ size: u64(count * word), alignment: u64(word) }
+}
+
 // `kova_string`: pointer, byte count and capacity.
-const STRING_BYTES: u64 = 3 * u64(WORD_BYTES)
+const STRING_WORDS: u32 = 3
 
 // A slice: its items' address and their count.
-const SLICE_BYTES: u64 = 2 * u64(WORD_BYTES)
+const SLICE_WORDS: u32 = 2
 
 // An interface value: its data address and its witness table.
-const INTERFACE_BYTES: u64 = 2 * u64(WORD_BYTES)
+const INTERFACE_WORDS: u32 = 2
 
 // `size` rounded up to `alignment`, as a home; null past the target's
 // displacements.
@@ -1263,26 +1283,26 @@ fn (p: Plan).value_layout(m: checked::Module, ty: checked::ValueType) ?ValueLayo
             if source == checked::VOID {
                 return ValueLayout.Unit
             }
-            return ValueLayout.Home{ size: SLICE_BYTES, alignment: u64(WORD_BYTES) }
+            return home_words(SLICE_WORDS, p.width)
         }
         _ => return p.unhandled(PlanForm.Layout)
     }
     if source == checked::VOID {
         return ValueLayout.Unit
     }
-    let lane: ?Lane = scalar_lane(source)
+    let lane: ?Lane = scalar_lane(source, p.width)
     if lane != null {
         return ValueLayout.Lane{ lane: lane }
     }
     if source == checked::STRING {
-        return ValueLayout.Home{ size: STRING_BYTES, alignment: u64(WORD_BYTES) }
+        return home_words(STRING_WORDS, p.width)
     }
     if source.is_lanes() {
-        let item: ?Lane = scalar_lane(source.lane())
+        let item: ?Lane = scalar_lane(source.lane(), p.width)
         if item == null {
             return p.bad()
         }
-        let width = u64(item.bytes())
+        let width = u64(item.fixed_bytes())
         return fit_home(width * u64(source.lane_count()), width)
     }
     let named: ?u32 = source.named_index()
@@ -1304,10 +1324,10 @@ fn (p: Plan).value_layout(m: checked::Module, ty: checked::ValueType) ?ValueLayo
     let decl: checked::TypeSlot = try p.type_slot(m, named)
     if decl.slice {
         // A slice is its items' address and count, whatever its mode.
-        return ValueLayout.Home{ size: SLICE_BYTES, alignment: u64(WORD_BYTES) }
+        return home_words(SLICE_WORDS, p.width)
     }
     if decl.interface_ {
-        return ValueLayout.Home{ size: INTERFACE_BYTES, alignment: u64(WORD_BYTES) }
+        return home_words(INTERFACE_WORDS, p.width)
     }
     if decl.pointer || decl.foreign_fn {
         return ValueLayout.Lane{ lane: Lane.Ptr }
@@ -1380,14 +1400,17 @@ fn (p: Plan).optional_layout(
         let lane: ?Lane = inner.lane_of()
         if lane != null {
             // A function or raw pointer's optional is its bare address in a home.
-            return ValueLayout.Home{ size: u64(lane.bytes()), alignment: u64(lane.bytes()) }
+            return ValueLayout.Home{
+                size: u64(lane.bytes(p.width)),
+                alignment: u64(lane.bytes(p.width)),
+            }
         }
         return null
     }
     if niche == Niche.ZeroField {
         return inner
     }
-    let value: checked::Layout = inner.extent()
+    let value: checked::Layout = inner.extent(p.width)
     return fit_home(value.size + 1, value.align)
 }
 
@@ -1472,8 +1495,8 @@ fn (p: Plan).result_layout(m: checked::Module, ty: checked::ValueType) ?ValueLay
     if err == null {
         return null
     }
-    let a: checked::Layout = ok.extent()
-    let b: checked::Layout = err.extent()
+    let a: checked::Layout = ok.extent(p.width)
+    let b: checked::Layout = err.extent(p.width)
     // Development builds keep an error trace's index beside the tag.
     var alignment: u64 = 1
     if p.settings.trace {

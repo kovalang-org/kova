@@ -1,0 +1,1002 @@
+//! The passes on graphs of 32-bit words. There a word and a `u64` differ, so what treats one as
+//! the other, or steps an address in 64 bits, gives another result: each random body returns the
+//! same, or panics, before and after every pass, by an evaluator that shares nothing with their
+//! folds.
+
+import std
+import std::random
+import std::testing
+import kova_compiler::core
+import kova_compiler::target
+
+const NARROW: target::Width = target::Width.Bits32
+const SLOT_BYTES: u32 = 32
+
+// An address into slot `slot`, `offset` bytes in.
+struct Spot {
+    at: ValueId,
+    slot: u32,
+    offset: u32,
+}
+
+struct Machine {
+    values: List<u64>,
+    memory: List<u8>,
+    block: BlockId,
+}
+
+// Above every slot: a literal's address holds its start, and a static's its index.
+const TEXT_SPACE: u32 = 0x4000_0000
+const STATIC_SPACE: u32 = 0x8000_0000
+
+// A word of an address: its slot, then an offset that wraps in 32 bits, which is right for both
+// widths where every access lies in a slot.
+fn spot(slot: u32, offset: u64) u64 {
+    return (u64(slot) << 32) | (offset & 0xffff_ffff)
+}
+
+fn placed(address: u64, disp: u32) usize {
+    let offset: u64 = (address + u64(disp)) & 0xffff_ffff
+    if offset >= u64(SLOT_BYTES) {
+        panic("an access outside its slot")
+    }
+    return usize((address >> 32) * u64(SLOT_BYTES) + offset)
+}
+
+fn worked_out(kind: Arithmetic, x: u64, y: u64, bits: u64) u64 {
+    match kind {
+        Arithmetic.Add => return x +% y
+        Arithmetic.Sub => return x -% y
+        Arithmetic.Mul => return x *% y
+        Arithmetic.Div => return x / y
+        Arithmetic.Rem => return x % y
+        Arithmetic.BitAnd => return x & y
+        Arithmetic.BitOr => return x | y
+        Arithmetic.BitXor => return x ^ y
+        Arithmetic.Rotl, Arithmetic.Rotr => {
+            var out: u64 = 0
+            for i in 0..<bits {
+                let to: u64
+                if kind == Arithmetic.Rotl {
+                    to = (i + y % bits) % bits
+                } else {
+                    to = (i + bits - y % bits) % bits
+                }
+                out |= ((x >> i) & 1) << to
+            }
+            return out
+        }
+        _ => panic("not a generated operation")
+    }
+}
+
+fn holds(kind: Comparison, lane: Lane, x: u64, y: u64) bool {
+    // With the sign bit flipped, signed values order as unsigned ones do.
+    var flip: u64 = 0
+    match lane {
+        Lane.Int => {
+            if lane.signed {
+                flip = 1 << 63
+            }
+        }
+        _ => {}
+    }
+    let a: u64 = x ^ flip
+    let b: u64 = y ^ flip
+    match kind {
+        Comparison.Eq => return a == b
+        Comparison.Ne => return a != b
+        Comparison.Lt => return a < b
+        Comparison.Le => return a <= b
+        Comparison.Gt => return a > b
+        Comparison.Ge => return a >= b
+    }
+}
+
+// What the body returns for `inputs`, or null where it panics.
+fn (b: PassGraph).evaluate(inputs: []u64) ?u64 {
+    let g: Graph = b.g
+    var m = Machine{
+        values: List<u64>.filled(g.lane_rows().len(), 0),
+        memory: List<u8>.filled(g.slot_rows().len() * usize(SLOT_BYTES), 0),
+        block: core::ENTRY,
+    }
+    for i, x in inputs {
+        m->set(g, ValueId{ index: u32(i) }, x)
+    }
+    for _ in 0..<4096 {
+        let block: Basic = g.basic(m.block)
+        for i in usize(block.insts.start)..<block.insts.end() {
+            let inst: Inst = g.inst_rows()[i]
+            let made: ?u64 = m->execute(g, b.p, inst)
+            if inst.result != null {
+                m->set(g, inst.result, made ?? 0)
+            }
+        }
+        let end: Term = g.term_at(m.block)
+        match end {
+            Term.Ret => {
+                let v: ?ValueId = end.value
+                if v == null {
+                    panic("the body returns no value")
+                }
+                return m.at(v)
+            }
+            Term.Panic => return null
+            Term.Jump => {
+                var args = List<u64>.new()
+                for v in b.p.values(end.args) {
+                    args->push(m.at(v))
+                }
+                for i, x in args {
+                    m->set(g, b.param(end.to, u32(i)), x)
+                }
+                m.block = end.to
+            }
+            Term.Branch => m->turn(m.at(end.cond) != 0, end.yes, end.no)
+            Term.Check => m->turn(m.passes(g, b.p.check(end.pred)), end.success, end.failure)
+            Term.Switch => {
+                let targets: []BlockId = b.p.edges(end.targets)
+                m.block = targets[targets.len() - 1]
+                for i, key in b.p.switch_keys(end.keys) {
+                    if g.lane(end.value).extend(key) == m.at(end.value) {
+                        m.block = targets[i]
+                    }
+                }
+            }
+            _ => panic("a block no body here ends with")
+        }
+    }
+    panic("the body doesn't end")
+}
+
+fn (m: Machine).at(v: ValueId) u64 {
+    return m.values[usize(v.index)]
+}
+
+fn (m: mut Machine)->set(g: Graph, v: ValueId, bits: u64) {
+    let lane: Lane = g.lane(v)
+    if lane == Lane.Ptr || lane.is_float() {
+        m.values[usize(v.index)] = bits
+    } else {
+        m.values[usize(v.index)] = lane.extend(bits)
+    }
+}
+
+fn (m: mut Machine)->turn(cond: bool, yes: BlockId, no: BlockId) {
+    if cond {
+        m.block = yes
+    } else {
+        m.block = no
+    }
+}
+
+fn (m: Machine).passes(g: Graph, pred: Predicate) bool {
+    match pred {
+        Predicate.Fits => {
+            return sum_fits(pred.kind, g.lane(pred.pair[0]), m.at(pred.pair[0]), m.at(pred.pair[1]))
+        }
+        Predicate.Nonzero => return m.at(pred.value) != 0
+        Predicate.Conversion => {
+            let x: u64 = m.at(pred.value)
+            let from: bool = !g.lane(pred.value).unsigned() && (x >> 63) != 0
+            let to: bool = !pred.to.unsigned() && (x >> 63) != 0
+            return pred.to.extend(x) == x && from == to
+        }
+        Predicate.UnsignedLimit => return m.at(pred.value) <= pred.bound
+        Predicate.Index => return m.at(pred.pair[0]) < m.at(pred.pair[1])
+        _ => panic("a check no body here makes")
+    }
+}
+
+// Whether the sum has a value of its lane, whose values come extended to 64 bits.
+fn sum_fits(kind: Arithmetic, lane: Lane, x: u64, y: u64) bool {
+    let signed: bool = !lane.unsigned()
+    let out: u64 = worked_out(kind, x, y, 64)
+    if lane.fixed_bytes() < 8 {
+        return lane.extend(out) == out
+    }
+    match kind {
+        Arithmetic.Add => {
+            if signed {
+                return (((x ^ out) & (y ^ out)) >> 63) == 0
+            }
+            return out >= x
+        }
+        Arithmetic.Sub => {
+            if signed {
+                return (((x ^ y) & (x ^ out)) >> 63) == 0
+            }
+            return x >= y
+        }
+        Arithmetic.Mul => {
+            if signed {
+                panic("no body here multiplies wide signed values with a check")
+            }
+            return x == 0 || out / x == y
+        }
+        _ => panic("not a checked operation")
+    }
+}
+
+fn (m: mut Machine)->execute(g: Graph, p: Payloads, inst: Inst) ?u64 {
+    let op: Op = inst.op
+    match op {
+        Op.Iconst => return op.bits
+        Op.SlotAddr => return spot(op.slot.index, 0)
+        Op.PtrAdd => {
+            let base: u64 = m.at(op.pair[0])
+            return spot(u32(base >> 32), base +% m.at(op.pair[1]))
+        }
+        Op.Fconst => return op.bits
+        Op.Pnull => return 0
+        Op.DataAddr => return spot(TEXT_SPACE, u64(op.bytes.start))
+        Op.StaticAddr => return spot(STATIC_SPACE + op.data.index, 0)
+        Op.Load => {
+            let base: u64 = m.at(op.pointer)
+            if (base >> 32) >= u64(STATIC_SPACE) && inst.result != null {
+                return static_word(
+                    p,
+                    p.static_data(core::StaticId{ index: u32(base >> 32) - STATIC_SPACE }),
+                    usize(u32.wrap(base)),
+                    g.lane_bytes(inst.result),
+                    g.lane(inst.result) == Lane.Ptr,
+                )
+            }
+            let at: usize = placed(m.values[usize(op.pointer.index)], op.disp)
+            let result: ?ValueId = inst.result
+            if result == null {
+                return null
+            }
+            var bits: u64 = 0
+            for i in 0..<usize(g.lane_bytes(result)) {
+                bits |= u64(m.memory[at + i]) << (u64(i) * 8)
+            }
+            return bits
+        }
+        Op.Store => {
+            let at: usize = placed(m.values[usize(op.pointer.index)], op.disp)
+            for i in 0..<usize(g.lane_bytes(op.value)) {
+                m.memory[at + i] = u8.wrap(m.values[usize(op.value.index)] >> (u64(i) * 8))
+            }
+        }
+        Op.MemFill => {
+            let at: usize = placed(m.values[usize(op.dest.index)], op.disp)
+            for i in 0..<usize(op.bytes) {
+                m.memory[at + i] = u8.wrap(m.values[usize(op.byte.index)])
+            }
+        }
+        Op.MemCopy => {
+            let to: usize = placed(m.values[usize(op.dest.index)], op.disp)
+            let from: usize = placed(m.values[usize(op.source.index)], op.from_disp)
+            let bytes: List<u8> = List<u8>.from(m.memory[from..<(from + usize(op.bytes))])
+            for i, b in bytes {
+                m.memory[to + i] = b
+            }
+        }
+        Op.Convert => return m.at(op.value)
+        Op.NumericConvert => return m.at(op.value)
+        Op.ByteSwap => {
+            var out: u64 = 0
+            for i in 0..<u64(g.lane_bytes(op.value)) {
+                out = (out << 8) | ((m.at(op.value) >> (i * 8)) & 0xff)
+            }
+            return out
+        }
+        Op.Bitcast => return m.values[usize(op.value.index)]
+        Op.Select => {
+            if m.values[usize(op.cond.index)] != 0 {
+                return m.values[usize(op.yes.index)]
+            }
+            return m.values[usize(op.no.index)]
+        }
+        Op.Arithmetic => {
+            let x: u64 = m.at(op.pair[0])
+            let y: u64 = m.at(op.pair[1])
+            let bits = u64(g.lane_bytes(op.pair[0])) * 8
+            match op.kind {
+                Arithmetic.Shl => return x << y
+                Arithmetic.Shr => {
+                    // The sign's copies come from above.
+                    if !g.lane(op.pair[0]).unsigned() && (x >> 63) != 0 {
+                        return ~((~x) >> y)
+                    }
+                    return x >> y
+                }
+                _ => return worked_out(op.kind, x, y, bits)
+            }
+        }
+        Op.Compare => {
+            let x: u64 = m.at(op.pair[0])
+            let y: u64 = m.at(op.pair[1])
+            return u64(holds(op.kind, g.lane(op.pair[0]), x, y))
+        }
+        _ => panic("an operation no pass here makes")
+    }
+    return null
+}
+
+fn static_word(p: Payloads, row: core::StaticRow, at: usize, bytes: u32, pointer: bool) u64 {
+    for text in p.static_texts(row.texts) {
+        if usize(text.offset) == at && pointer {
+            return spot(TEXT_SPACE, u64(text.bytes.start))
+        }
+    }
+    let data: []u8 = p.data(row.bytes)
+    var bits: u64 = 0
+    for i in 0..<usize(bytes) {
+        bits |= u64(data[at + i]) << (u64(i) * 8)
+    }
+    return bits
+}
+
+// One random body: sums of words, `u64`s and `i32`s, and accesses to two slots at offsets
+// counted forwards and backwards.
+struct Body {
+    b: PassGraph,
+    draw: random::PredictableGenerator,
+    values: List<ValueId>,
+    spots: List<Spot>,
+}
+
+const EDGES: [_]u64 = [
+    0,
+    1,
+    2,
+    4,
+    8,
+    31,
+    32,
+    33,
+    63,
+    0xff,
+    0x7fff_ffff,
+    0x8000_0000,
+    0xffff_fffc,
+    0xffff_ffff,
+    0x1_0000_0000,
+    0x1_0000_0001,
+    0x8000_0000_0000_0000,
+    u64.MAX - 3,
+    u64.MAX,
+]
+
+fn (s: mut Body)->below(n: usize) usize {
+    return s.draw->below(n)
+}
+
+fn (s: mut Body)->lane() Lane {
+    let of: [_]Lane = [
+        s.b.g.word(),
+        s.b.g.word(),
+        core::WIDE,
+        sized(true, 64),
+        sized(true, 32),
+        sized(false, 16),
+        core::STATUS,
+    ]
+    return of[s->below(of.len())]
+}
+
+fn (s: mut Body)->number(lane: Lane) ValueId {
+    if s->below(3) != 0 {
+        let k: usize = s->below(s.values.len())
+        let from: ValueId = s.values[k]
+        if s.b.g.lane(from) == lane {
+            return from
+        }
+        return s.b.g->emit(lane, Op.Convert{ value: from })
+    }
+    return s.b->literal(lane, lane.extend(EDGES[s->below(EDGES.len())]))
+}
+
+// Somewhere `lane` fits, reached by steps from an address there is, and the bytes left to go.
+fn (s: mut Body)->somewhere(bytes: u32) Spot {
+    let k: usize = s->below(s.spots.len())
+    let from: Spot = s.spots[k]
+    let offset: u32 = u32(s->below(usize(SLOT_BYTES / bytes))) * bytes
+    let word: Lane = s.b.g.word()
+    let step: ValueId = s.b->literal(word, word.extend(u64(offset) -% u64(from.offset)))
+    let made = Spot{ at: s.b->address(from.at, step), slot: from.slot, offset: offset }
+    s.spots->push(made)
+    return made
+}
+
+fn (s: mut Body)->step() {
+    let sums: [_]Arithmetic = [
+        Arithmetic.Add,
+        Arithmetic.Sub,
+        Arithmetic.Mul,
+        Arithmetic.BitAnd,
+        Arithmetic.BitOr,
+        Arithmetic.BitXor,
+        Arithmetic.Rotl,
+        Arithmetic.Rotr,
+    ]
+    let tests: [_]Comparison = [Comparison.Eq, Comparison.Ne, Comparison.Lt, Comparison.Le]
+    let lane: Lane = s->lane()
+    match s->below(7) {
+        0, 1 => {
+            let kind: Arithmetic = sums[s->below(sums.len())]
+            let x: ValueId = s->number(lane)
+            s.values->push(s.b->math(kind, x, s->number(lane)))
+        }
+        2 => {
+            let x: ValueId = s->number(lane)
+            let cond: ValueId = s.b->compare(tests[s->below(4)], x, s->number(lane))
+            let to: Lane = s->lane()
+            let yes: ValueId = s->number(to)
+            let no: ValueId = s->number(to)
+            s.values->push(s.b.g->emit(to, Op.Select{ cond: cond, yes: yes, no: no }))
+        }
+        3, 4 => {
+            let value: ValueId = s->number(lane)
+            s.b.g->write_at(s->somewhere(lane.fixed_bytes()).at, 0, value)
+        }
+        5 => s.values->push(s.b.g->read_at(lane, s->somewhere(lane.fixed_bytes()).at, 0))
+        _ => {
+            let to: ValueId = s->somewhere(8).at
+            let k: usize = s->below(s.spots.len())
+            let from: Spot = s.spots[k]
+            if from.offset % 8 != 0 {
+                let byte: ValueId = s.b->literal(core::STATUS, 0xff)
+                memory_fill(mut s.b.g, to, 8, byte)
+            } else {
+                memory_copy(mut s.b.g, to, from.at, 8)
+            }
+        }
+    }
+}
+
+// A body with its inputs: a word, a `u64`, an `i32` and another word.
+fn Body.start(width: target::Width, seed: u64) Body {
+    let word: Lane = core::word_lane(width)
+    var s = Body{
+        b: passing(width, [word, core::WIDE, sized(true, 32), word], core::WIDE),
+        draw: random::PredictableGenerator.new(seed),
+        values: List<ValueId>.new(),
+        spots: List<Spot>.new(),
+    }
+    for i in 0..<u32(4) {
+        s.values->push(ValueId{ index: i })
+    }
+    return s
+}
+
+fn Body.random(width: target::Width, seed: u64) PassGraph {
+    var s = Body.start(width, seed)
+    for i in 0..<u32(2) {
+        let slot: ValueId = memory_slot(mut s.b.g, SLOT_BYTES)
+        zero_fill(mut s.b.g, slot, SLOT_BYTES)
+        s.spots->push(Spot{ at: slot, slot: i, offset: 0 })
+    }
+    for _ in 0..<24 {
+        s->step()
+    }
+    // All of it counts: every value, then every byte.
+    var all: ValueId = s.b->literal(core::WIDE, 0)
+    let turn: ValueId = s.b->literal(core::WIDE, 7)
+    let bases: [2]ValueId = [s.spots[0].at, s.spots[1].at]
+    for base in bases {
+        for at in 0..<(SLOT_BYTES / 8) {
+            s.values->push(s.b.g->read_at(core::WIDE, base, at * 8))
+        }
+    }
+    for v in s.values.clone() {
+        var wide: ValueId = v
+        if s.b.g.lane(v) != core::WIDE {
+            wide = s.b.g->emit(core::WIDE, Op.Convert{ value: v })
+        }
+        all = s.b->math(Arithmetic.Add, s.b->math(Arithmetic.Rotl, all, turn), wide)
+    }
+    s.b->ret(all)
+    return s.b
+}
+
+enum Stage implements std::Equality {
+    Simplify,
+    Memory,
+    Promote,
+    Select,
+    Unroll,
+    Switches,
+    Hoist,
+    CombineLoads,
+    LookupTable,
+}
+
+// The body after the pass, or null if it changed nothing.
+fn (b: mut PassGraph)->after(stage: Stage) ?PassGraph!core::Fault {
+    var ix = Index.new()
+    try b.g.verify_local(b.p, b.sig, [], mut ix)
+    var out = Graph.new(b.g.width)
+    let changed: bool
+    match stage {
+        Stage.Simplify => {
+            var pass = Simplify.new()
+            var counts = Counts{ .. }
+            changed = pass->run(
+                b.g,
+                mut b.p,
+                mut ix,
+                b.sig.inputs,
+                SimplifyParts{ .. },
+                false,
+                mut out,
+                mut counts,
+            )
+        }
+        Stage.Memory => {
+            let calls = MemoryCalls{}
+            var counts = MemoryCounts{ .. }
+            changed = run_memory_values(
+                b.g,
+                mut b.p,
+                mut ix,
+                b.sig.inputs,
+                true,
+                calls,
+                calls,
+                false,
+                true,
+                mut out,
+                mut counts,
+            )
+        }
+        Stage.Promote => {
+            var pass = Promotion.new()
+            var counts = PromoteCounts{ .. }
+            changed = pass->run(
+                b.g,
+                mut b.p,
+                mut ix,
+                b.sig.inputs,
+                true,
+                SliceKey{},
+                mut out,
+                mut counts,
+            )
+        }
+        Stage.Select => {
+            var pass = Select.new()
+            var count: u32 = 0
+            changed = pass->run(b.g, mut b.p, ix, b.sig.inputs, true, true, mut out, mut count)
+        }
+        Stage.Unroll => {
+            var pass = Unroll.new()
+            var count: u32 = 0
+            changed = (
+                unroll_candidate(b.g, b.p)
+                && pass->run(b.g, mut b.p, ix, b.sig.inputs, mut out, mut count)
+            )
+        }
+        Stage.Switches => {
+            var pass = Switches.new()
+            var count: u32 = 0
+            changed = pass->run(b.g, mut b.p, mut ix, b.sig.inputs, mut out, mut count)
+        }
+        Stage.Hoist => {
+            var pass = Hoist.new()
+            var counts = HoistCounts{ .. }
+            changed = pass->run(b.g, mut b.p, mut ix, b.sig.inputs, mut out, mut counts)
+        }
+        Stage.CombineLoads => {
+            var pass = CombineLoads.new()
+            var counts = CombineCounts{ .. }
+            changed = pass->run(b.g, mut b.p, mut ix, b.sig.inputs, mut out, mut counts)
+        }
+        Stage.LookupTable => {
+            var pass = LookupTable.new()
+            changed = (
+                lookup_candidate(b.g, false) && pass->run(b.g, mut b.p, b.sig, [], false, mut out)
+            )
+        }
+    }
+    if !changed {
+        return null
+    }
+    var after: PassGraph = b.clone()
+    after.g = own out
+    try after.g.verify_local(after.p, after.sig, [], mut ix)
+    return after
+}
+
+test "random bodies return the same after each pass, with words of 32 and of 64 bits" {
+    var changed: [3]u32 = [0, 0, 0]
+    for width in [NARROW, NATIVE] {
+        for seed in 0..<u64(400) {
+            var b: PassGraph = Body.random(width, seed)
+            let inputs: [4]u64 = [seed, u64.MAX - seed, 0x8000_0000 +% seed, 0xffff_fffe +% seed]
+            let expected: ?u64 = b.evaluate(inputs)
+            for i, stage in [Stage.Memory, Stage.Promote, Stage.Simplify] {
+                let after: ?PassGraph = try b->after(stage)
+                if after == null {
+                    continue
+                }
+                changed[i] += 1
+                b = after.clone()
+                testing::expect(b.evaluate(inputs) == expected)
+            }
+        }
+    }
+    // Each did something to most of them.
+    for count in changed {
+        testing::expect(count > 400)
+    }
+}
+
+// The body after `stage`, which must change it, returns the same for each of `cases`.
+fn (b: mut PassGraph)->keeps(stage: Stage, cases: []List<u64>) PassGraph!core::Fault {
+    let after: ?PassGraph = try b->after(stage)
+    if after == null {
+        panic("the pass changed nothing")
+    }
+    for inputs in cases {
+        testing::expect(after.evaluate(inputs) == b.evaluate(inputs))
+    }
+    return after
+}
+
+// `key` tested against a few numbers by a chain of tests or a switch, each with its own result.
+fn picks(width: target::Width, key: Lane, result: Lane, chain: bool) PassGraph {
+    var b: PassGraph = passing(width, [key], result)
+    let keys: [_]u64 = [0, 1, 2, 3, 5, 7, 8, 9, 12, 13, 14, 15, 17]
+    // An address compares as an address does, whatever its size.
+    let none: ValueId = b.g->emit(Lane.Ptr, Op.Pnull)
+    b->compare(Comparison.Eq, none, b.g->emit(Lane.Ptr, Op.Pnull))
+    var arms = List<BlockId>.new()
+    for k in keys {
+        let arm: BlockId = b.g->block([])
+        arms->push(arm)
+        if chain {
+            let next: BlockId = b.g->block([])
+            b->branch(b->compare(Comparison.Eq, FIRST, b->literal(key, k)), arm, next)
+            b->begin(next)
+        }
+    }
+    let other: BlockId = b.g->block([])
+    if chain {
+        b->jump(other, [])
+    } else {
+        arms->push(other)
+        b.g->end(
+            Term.Switch{
+                value: FIRST,
+                keys: b.p->add_keys(keys),
+                targets: b.p->add_targets(arms[0..<arms.len()]),
+            },
+        )
+        arms->pop()
+    }
+    arms->push(other)
+    for i, arm in arms {
+        b->begin(arm)
+        if result == Lane.Ptr {
+            let text: core::Run<u8> = b.p->add_data("${i} of them")
+            b->ret(b.g->emit(Lane.Ptr, Op.DataAddr{ bytes: text }))
+        } else {
+            b->ret(b->literal(result, result.extend(u64(i * i) *% 0x1_2000_0001 -% 9)))
+        }
+    }
+    return b
+}
+
+test "a dispatch on a word or a wider key keeps its results as a table and as a switch" {
+    var cases = List<List<u64>>.new()
+    for k in 0..<u64(20) {
+        for x in [k, (1 << 32) + k, 0 -% k, 0xffff_ffff - k] {
+            cases->push(List<u64>.from([x]))
+        }
+    }
+    for width in [NARROW, NATIVE] {
+        let word: Lane = core::word_lane(width)
+        for key in [word, core::WIDE, sized(false, 32), sized(false, 8)] {
+            for result in [word, core::WIDE, sized(true, 32), Lane.Ptr] {
+                var b: PassGraph = picks(width, key, result, false)
+                try b->keeps(Stage.LookupTable, cases)
+                b = picks(width, key, result, true)
+                try b->keeps(Stage.LookupTable, cases)
+                try b->keeps(Stage.Switches, cases)
+            }
+        }
+    }
+}
+
+// Adds 7 to `FIRST` with a check, once for each number from `SECOND` up to `THIRD`: as a literal, or
+// `read` in the loop.
+fn counted_sum(width: target::Width, counter: Lane, total: Lane, read: bool) PassGraph {
+    var b: PassGraph = passing(width, [total, counter, counter], total)
+    let slot: ValueId = memory_slot(mut b.g, SLOT_BYTES)
+    zero_fill(mut b.g, slot, SLOT_BYTES)
+    let half: ValueId = b.g->emit(Lane.F64, Op.Fconst{ bits: 0x3fe0_0000_0000_0007 })
+    b.g->write_at(slot, 8, half)
+    let head: BlockId = b.g->block([counter, total])
+    let body: BlockId = b.g->block([])
+    let done: BlockId = b.g->block([])
+    b->jump(head, [SECOND, FIRST])
+    b->begin(head)
+    let i: ValueId = b.param(head, 0)
+    b->branch(b->compare(Comparison.Lt, i, THIRD), body, done)
+    b->begin(body)
+    var by: ValueId = b->literal(total, 7)
+    if read {
+        let far: ValueId = b->address(slot, b->literal(b.g.word(), 4))
+        let raw: ValueId = b.g->read_at(Lane.F64, b->address(far, b->literal(b.g.word(), 4)), 0)
+        by = b.g->emit(core::WIDE, Op.Bitcast{ value: raw })
+        by = b->math(Arithmetic.BitAnd, by, b->literal(core::WIDE, 7))
+        if total != core::WIDE {
+            by = b.g->emit(total, Op.Convert{ value: by })
+        }
+    }
+    let sum: ValueId = b->checked(Arithmetic.Add, b.param(head, 1), by)
+    b->jump(head, [b->math(Arithmetic.Add, i, b->literal(counter, 1)), sum])
+    b->begin(done)
+    b->ret(b.param(head, 1))
+    return b
+}
+
+test "a counted loop near the end of its counter runs as many times unrolled" {
+    var cases = List<List<u64>>.new()
+    for top in [0, 1, 3, 4, 9, 0x7fff_ffff, 0x8000_0002, 0xffff_ffff, 0x1_0000_0002, u64.MAX] {
+        for back in 0..<u64(10) {
+            for total in [0, 0xffff_ffe0, u64.MAX - 20] {
+                if back <= top {
+                    cases->push(List<u64>.from([total, top - back, top]))
+                }
+            }
+        }
+    }
+    for width in [NARROW, NATIVE] {
+        let word: Lane = core::word_lane(width)
+        for counter in [word, core::WIDE, sized(false, 32)] {
+            for total in [word, core::WIDE, sized(false, 32)] {
+                var b: PassGraph = counted_sum(width, counter, total, false)
+                try b->keeps(Stage.Unroll, cases)
+                b = counted_sum(width, counter, total, true)
+                try b->keeps(Stage.Hoist, cases)
+            }
+        }
+    }
+}
+
+test "bytes joined into a word read at the address the word's sum has" {
+    for width in [NARROW, NATIVE] {
+        let word: Lane = core::word_lane(width)
+        for to in [word, core::WIDE, sized(false, 32), sized(false, 16)] {
+            for big in [false, true] {
+                var b: PassGraph = passing(width, [word, core::WIDE], to)
+                b.g.checked = false
+                let slot: ValueId = memory_slot(mut b.g, SLOT_BYTES)
+                zero_fill(mut b.g, slot, SLOT_BYTES)
+                b.g->write_at(slot, 8, SECOND)
+                b.g->write_at(slot, 16, SECOND)
+                let base: ValueId = b->address(slot, FIRST)
+                let count = u64(to.fixed_bytes())
+                var all: ?ValueId = null
+                for k in 0..<count {
+                    // Back from the index, by the address or by the index.
+                    let step: ValueId = b->literal(word, word.extend(k -% 9))
+                    let at: ValueId
+                    if k % 2 == 0 {
+                        at = b->address(base, step)
+                    } else {
+                        at = b->address(slot, b->math(Arithmetic.Add, FIRST, step))
+                    }
+                    let byte: ValueId = b.g->read_at(sized(false, 8), at, 0)
+                    var part: ValueId = b.g->emit(to, Op.Convert{ value: byte })
+                    var shift: u64 = k * 8
+                    if big {
+                        shift = (count - 1 - k) * 8
+                    }
+                    if shift != 0 {
+                        part = b->math(Arithmetic.Shl, part, b->literal(to, shift))
+                    }
+                    if all == null {
+                        all = part
+                    } else {
+                        all = b->math(Arithmetic.BitOr, all, part)
+                    }
+                }
+                b->ret(all)
+                var cases = List<List<u64>>.new()
+                for at in 9..<u64(33) {
+                    cases->push(List<u64>.from([at, 0x0123_4567_89ab_cdef]))
+                }
+                try b->keeps(Stage.CombineLoads, cases)
+            }
+        }
+    }
+}
+
+// Sums with their checks, under tests that bound what they add: where a limit is a word's and
+// where it is not decides which checks go.
+fn bounded(width: target::Width, seed: u64) PassGraph {
+    var s = Body.start(width, seed)
+    let out: BlockId = s.b.g->block([core::WIDE])
+    for _ in 0..<10 {
+        s->bounded_step(out)
+    }
+    var all: ValueId = s.b->literal(core::WIDE, 0)
+    let turn: ValueId = s.b->literal(core::WIDE, 7)
+    for v in s.values.clone() {
+        all = s.b->math(Arithmetic.Add, s.b->math(Arithmetic.Rotl, all, turn), s->wide(v))
+    }
+    s.b->jump(out, [all])
+    s.b->begin(out)
+    s.b->ret(s.b.param(out, 0))
+    return s.b
+}
+
+fn (s: mut Body)->wide(v: ValueId) ValueId {
+    if s.b.g.lane(v) == core::WIDE {
+        return v
+    }
+    return s.b.g->emit(core::WIDE, Op.Convert{ value: v })
+}
+
+// Whether every value of `from` is one of `to`.
+fn takes_all(to: Lane, from: Lane) bool {
+    if from.unsigned() == to.unsigned() {
+        return from.fixed_bytes() <= to.fixed_bytes()
+    }
+    return from.unsigned() && from.fixed_bytes() < to.fixed_bytes()
+}
+
+fn (s: mut Body)->bounded_step(out: BlockId) {
+    let lane: Lane = s->lane()
+    let x: ValueId = s->number(lane)
+    let y: ValueId = s->number(lane)
+    let checked: [2]Arithmetic = [Arithmetic.Add, Arithmetic.Sub]
+    let tests: [_]Comparison = [
+        Comparison.Eq,
+        Comparison.Ne,
+        Comparison.Lt,
+        Comparison.Le,
+        Comparison.Gt,
+        Comparison.Ge,
+    ]
+    match s->below(8) {
+        // Leave unless a test holds, which bounds what follows.
+        0, 1, 2 => {
+            let next: BlockId = s.b.g->block([])
+            let leave: BlockId = s.b.g->block([])
+            let limit: ValueId = s.b->literal(lane, lane.extend(EDGES[s->below(EDGES.len())]))
+            s.b->branch(s.b->compare(tests[s->below(6)], x, limit), next, leave)
+            s.b->begin(leave)
+            s.b->jump(out, [s->wide(x)])
+            s.b->begin(next)
+        }
+        3 => s.values->push(s.b->checked(checked[s->below(2)], x, y))
+        4 => {
+            let to: Lane = s->lane()
+            let next: ?BlockId
+            if takes_all(to, lane) {
+                next = null
+            } else {
+                next = s.b->guard(Predicate.Conversion{ value: x, to: to })
+            }
+            if to != lane {
+                s.values->push(s.b.g->emit(to, Op.NumericConvert{ value: x, checked_at: next }))
+            }
+        }
+        5 => {
+            if lane.unsigned() {
+                let bound: u64 = u64(lane.fixed_bytes()) * 8 - 1
+                let guard: BlockId = s.b->guard(Predicate.UnsignedLimit{ value: x, bound: bound })
+                let kinds: [2]Arithmetic = [Arithmetic.Shl, Arithmetic.Shr]
+                let shift = Op.Arithmetic{
+                    kind: kinds[s->below(2)],
+                    pair: [y, x],
+                    checked_at: guard,
+                    overflow_at: null,
+                }
+                s.values->push(s.b.g->emit(lane, shift))
+            }
+        }
+        6 => {
+            let guard: BlockId = s.b->guard(Predicate.Nonzero{ value: x })
+            if lane.unsigned() {
+                let kinds: [2]Arithmetic = [Arithmetic.Div, Arithmetic.Rem]
+                let quotient = Op.Arithmetic{
+                    kind: kinds[s->below(2)],
+                    pair: [y, x],
+                    checked_at: guard,
+                    overflow_at: null,
+                }
+                s.values->push(s.b.g->emit(lane, quotient))
+            }
+            s.values->push(x)
+        }
+        // Two arms and their join.
+        _ => {
+            let yes: BlockId = s.b.g->block([])
+            let no: BlockId = s.b.g->block([])
+            let join: BlockId = s.b.g->block([lane])
+            let cond: ValueId = s.b->compare(tests[s->below(6)], s->number(lane), y)
+            s.b->branch(cond, yes, no)
+            s.b->begin(yes)
+            s.b->jump(join, [s.b->math(Arithmetic.Add, x, y)])
+            s.b->begin(no)
+            s.b->jump(join, [s.b->math(Arithmetic.BitXor, x, y)])
+            s.b->begin(join)
+            s.values->push(s.b.param(join, 0))
+        }
+    }
+}
+
+test "random checks under bounds pass and fail the same after each pass" {
+    var changed: [2]u32 = [0, 0]
+    for width in [NARROW, NATIVE] {
+        for seed in 0..<u64(1000) {
+            var b: PassGraph = bounded(width, seed)
+            for i, stage in [Stage.Simplify, Stage.Select, Stage.Simplify] {
+                let after: ?PassGraph = try b->after(stage)
+                if after == null {
+                    continue
+                }
+                changed[i % 2] += 1
+                for x in EDGES {
+                    let inputs: [4]u64 = [x, x +% seed, 40 -% x, x >> 1]
+                    testing::expect(after.evaluate(inputs) == b.evaluate(inputs))
+                }
+                b = after.clone()
+            }
+        }
+    }
+    testing::expect(changed[0] > 1500 && changed[1] > 500)
+}
+
+enum Use {
+    Address,
+    Math,
+    Compare,
+    Select,
+    Jump,
+    Return,
+    Index,
+}
+
+// `v` used where a word belongs, beside another word where the use takes two.
+fn (use: Use).beside(v: Lane) PassGraph {
+    let word: Lane = core::word_lane(NARROW)
+    var b: PassGraph = passing(NARROW, [Lane.Ptr, word, v], word)
+    var out: ValueId = SECOND
+    match use {
+        Use.Address => b->address(FIRST, THIRD)
+        Use.Math => out = lane_binary(mut b.g, word, Arithmetic.Add, SECOND, THIRD)
+        Use.Compare => b->compare(Comparison.Lt, SECOND, THIRD)
+        Use.Select => {
+            let cond: ValueId = b->compare(Comparison.Lt, SECOND, SECOND)
+            out = b.g->emit(word, Op.Select{ cond: cond, yes: SECOND, no: THIRD })
+        }
+        Use.Jump => {
+            let next: BlockId = b.g->block([word])
+            b->jump(next, [THIRD])
+            b->begin(next)
+        }
+        Use.Return => out = THIRD
+        Use.Index => b->guard(Predicate.Index{ pair: [THIRD, SECOND] })
+    }
+    b->ret(out)
+    return b
+}
+
+test "a 64-bit value where a 32-bit word belongs is refused" {
+    let uses: [_]Use = [
+        Use.Address,
+        Use.Math,
+        Use.Compare,
+        Use.Select,
+        Use.Jump,
+        Use.Return,
+        Use.Index,
+    ]
+    for use in uses {
+        for v in [core::word_lane(NARROW), core::WIDE] {
+            let b: PassGraph = use.beside(v)
+            var ix = Index.new()
+            let refused: bool = b.g.verify_local(b.p, b.sig, [], mut ix).error != null
+            testing::expect(refused == (v == core::WIDE))
+        }
+    }
+}

@@ -111,10 +111,11 @@ struct AccessRow {
 }
 
 fn (x: AccessRow).narrow() CellSpan {
-    return CellSpan{ start: x.span.start, size: (x.lane ?? Lane.Bool).bytes() }
+    return CellSpan{ start: x.span.start, size: (x.lane ?? Lane.Bool).fixed_bytes() }
 }
 
 fn (x: AccessRow).cell_bits(cell: Cell) u64 {
+    let mask: u64 = core::low_mask(cell.span.size)
     let kind: CellAccess = x.kind
     match kind {
         CellAccess.Literal => {
@@ -122,9 +123,9 @@ fn (x: AccessRow).cell_bits(cell: Cell) u64 {
             if kind.bits == 0 {
                 return 0
             }
-            return (kind.bits >> u64((cell.span.start - x.span.start) * 8)) & cell.lane.mask()
+            return (kind.bits >> u64((cell.span.start - x.span.start) * 8)) & mask
         }
-        CellAccess.Fill => return (u64(kind.byte) * 0x0101_0101_0101_0101) & cell.lane.mask()
+        CellAccess.Fill => return (u64(kind.byte) * 0x0101_0101_0101_0101) & mask
         _ => panic("not a constant write")
     }
 }
@@ -391,7 +392,7 @@ fn (s: mut Promotion)->collect(g: Graph, p: Payloads, ix: Index) {
                             i,
                             op.pointer,
                             op.disp,
-                            lane.bytes(),
+                            lane.bytes(g.width),
                             lane,
                             CellAccess.Load,
                             pinned[usize(result.index)],
@@ -404,7 +405,7 @@ fn (s: mut Promotion)->collect(g: Graph, p: Payloads, ix: Index) {
                             i,
                             op.pointer,
                             op.disp,
-                            lane.bytes(),
+                            lane.bytes(g.width),
                             lane,
                             CellAccess.Input{ word: word },
                             false,
@@ -422,7 +423,7 @@ fn (s: mut Promotion)->collect(g: Graph, p: Payloads, ix: Index) {
                             i,
                             op.pointer,
                             op.disp,
-                            lane.bytes(),
+                            lane.bytes(g.width),
                             lane,
                             CellAccess.Literal{ bits: bits },
                             false,
@@ -438,7 +439,7 @@ fn (s: mut Promotion)->collect(g: Graph, p: Payloads, ix: Index) {
                             i,
                             op.pointer,
                             op.disp,
-                            lane.bytes(),
+                            lane.bytes(g.width),
                             g.lane(source),
                             CellAccess.Widened{ value: source },
                             false,
@@ -451,7 +452,7 @@ fn (s: mut Promotion)->collect(g: Graph, p: Payloads, ix: Index) {
                             i,
                             op.pointer,
                             op.disp,
-                            lane.bytes(),
+                            lane.bytes(g.width),
                             lane,
                             CellAccess.Store,
                             false,
@@ -528,7 +529,7 @@ fn cell_literal(g: Graph, ix: Index, value: ValueId) ?u64 {
 
 fn widened_cell(g: Graph, ix: Index, value: ValueId) ?ValueId {
     let to: Lane = g.lane(value)
-    if !to.unsigned() || to.bytes() <= 1 {
+    if !to.unsigned() || to.bytes(g.width) <= 1 {
         return null
     }
     let outer: ?Op = ix.op(g, value)
@@ -539,7 +540,7 @@ fn widened_cell(g: Graph, ix: Index, value: ValueId) ?ValueId {
             if from == Lane.Bool {
                 return bits
             }
-            if !from.unsigned() || from.bytes() >= to.bytes() {
+            if !from.unsigned() || from.bytes(g.width) >= to.bytes(g.width) {
                 return null
             }
             let inner: ?Op = ix.op(g, bits)
@@ -550,7 +551,9 @@ fn widened_cell(g: Graph, ix: Index, value: ValueId) ?ValueId {
                 null, _ => return bits
             }
             let lane: Lane = g.lane(source)
-            if lane.bytes() == from.bytes() && (lane.is_float() || signed_cell(lane)) {
+            if (
+                lane.bytes(g.width) == from.bytes(g.width) && (lane.is_float() || signed_cell(lane))
+            ) {
                 return source
             }
             return bits
@@ -566,14 +569,16 @@ fn signed_cell(lane: Lane) bool {
     }
 }
 
+// The one lane for a cell seen as both, which cover the same bytes: an
+// unsigned integer there is as wide as an address.
 fn cell_lane(a: Lane, b: Lane, traced: bool) ?Lane {
-    if a == b || (a.is_float() && unsigned_bytes(a.bytes()) == b) {
+    if a == b || (a.is_float() && unsigned_bytes(a.fixed_bytes()) == b) {
         return a
     }
-    if b.is_float() && unsigned_bytes(b.bytes()) == a {
+    if b.is_float() && unsigned_bytes(b.fixed_bytes()) == a {
         return b
     }
-    if (a == Lane.Ptr && b == core::WORD) || (b == Lane.Ptr && a == core::WORD) {
+    if (a == Lane.Ptr && b.unsigned()) || (b == Lane.Ptr && a.unsigned()) {
         return Lane.Ptr
     }
     match a {
@@ -1127,7 +1132,7 @@ fn (s: mut Promotion)->emit_cells(
     out: mut Graph,
 ) {
     var w: core::Rewriter = core::Rewriter.start(
-        mem::replace(mut out, Graph.new()),
+        mem::replace(mut out, Graph.new(g.width)),
         g,
         inputs,
         s.keep[0..<s.keep.len()],
@@ -1595,7 +1600,7 @@ fn (r: RepointCells).slice_receipts(
         let d: Backing = item.backing
         match d {
             Backing.Descriptor => {
-                if d.items != 0 || d.count != core::WORD_BYTES {
+                if d.items != 0 || d.count != g.word_bytes() {
                     continue
                 }
                 let op: ?Op = ix.op(g, d.base)
@@ -1609,7 +1614,7 @@ fn (r: RepointCells).slice_receipts(
                             slot.source
                             || slot.exposed
                             || slot.bounded
-                            || slot.size != 2 * core::WORD_BYTES
+                            || slot.size != 2 * g.word_bytes()
                             || !layouts.slice_layout(slot)
                         ) {
                             continue

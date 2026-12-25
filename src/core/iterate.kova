@@ -26,7 +26,7 @@ struct PassContext {
 
 fn (w: mut BodyLowering)->context_field(c: mut PassContext) ValueId {
     let at: ValueId = w->item_address(c.base, c.offset)
-    c.offset += WORD_BYTES
+    c.offset += w.graph.word_bytes()
     return at
 }
 
@@ -231,12 +231,12 @@ fn (w: mut BodyLowering)->yield_value(
     let args: Run<ValueId> = w.payloads->add_values([producer.context, arg])
     let call: ?Repr = w->emit_callable_call(0, args, at, producer.code, prototype, STATUS, null)
     if w.views.lends {
-        var view: ?ViewLane = layout.view_lane(arg)
+        var view: ?ViewLane = layout.view_lane(arg, w.graph.width)
         // A writable slice goes to the loop's body as the address of the pointer and
         // length in this frame. The view is where they point.
         let item: ?checked::TypeDecl = m.declaration(producer.item.source)
         if layout.is_address() && item != null && item.slice != null {
-            view = ViewLane{ value: arg, held: u32(SLICE_BYTES) }
+            view = ViewLane{ value: arg, held: w.graph.words(SLICE_WORDS) }
         }
         if view != null {
             w.views.yielded->put(w.payloads.last_call().index, view)
@@ -447,7 +447,10 @@ fn (w: mut BodyLowering)->invoke_iterator(
     if words == 0 {
         words = 1
     }
-    var env = PassContext{ base: w.graph->storage(words * WORD_BYTES, WORD_BYTES), .. }
+    var env = PassContext{
+        base: w.graph->storage(words * w.graph.word_bytes(), w.graph.word_bytes()),
+        ..
+    }
     if home != null {
         w->context_store(mut env, home)
     }
@@ -457,7 +460,7 @@ fn (w: mut BodyLowering)->invoke_iterator(
         w->context_store(mut env, producer.stop)
     }
     if pass.index != null {
-        let zero: ValueId = w.graph->emit(WORD, Op.Iconst{ bits: 0 })
+        let zero: ValueId = w.graph->integer(0)
         w->context_store(mut env, zero)
     }
     for entry in captures {
@@ -813,15 +816,15 @@ fn (w: mut BodyLowering)->pass_body(
     let index: ?checked::BindingId = pass.index
     if index != null {
         let counter: ValueId = w->context_field(mut env)
-        let n: ValueId = w->read(WORD, counter)
+        let n: ValueId = w->read(w.graph.word(), counter)
         let cell: ?ValueId = w.cells[usize(index.index)].address
         if cell == null {
             return LowerFault.BadFacts
         }
         w->write(cell, n)
-        let one: ValueId = w.graph->emit(WORD, Op.Iconst{ bits: 1 })
+        let one: ValueId = w.graph->integer(1)
         let next: ValueId = w.graph->emit(
-            WORD,
+            w.graph.word(),
             Op.Arithmetic{
                 kind: Arithmetic.Add,
                 pair: [n, one],
@@ -843,7 +846,7 @@ fn (w: mut BodyLowering)->pass_body(
             return LowerFault.BadFacts
         }
         match cell.layout {
-            Layout.Object => w->copy_bytes(address, incoming, cell.layout.extent())
+            Layout.Object => w->copy_bytes(address, incoming, cell.layout.extent(w.graph.width))
             _ => w->write(address, incoming)
         }
         try w->actions(m, body, pass.scope, checked::PointRole.Install, plan, null)
@@ -856,7 +859,7 @@ fn (w: mut BodyLowering)->pass_body(
         }
         let home: ValueId = w->reserve(item_type, layout)
         match layout {
-            Layout.Object => w->copy_bytes(home, incoming, layout.extent())
+            Layout.Object => w->copy_bytes(home, incoming, layout.extent(w.graph.width))
             _ => w->write(home, incoming)
         }
         var pending: PendingDrop = w.ownership.pending.get(pass.call.index) ?? PendingDrop{ .. }
@@ -963,7 +966,7 @@ fn (w: mut BodyLowering)->check_reader_result(home: ValueId, buf: ReaderBuffer) 
     w.graph->begin(present)
     let items: ValueId = w->run_items(buf.run, home)
     let count: ValueId = w->run_count(buf.run, home)
-    let zero: ValueId = w.graph->constant(WORD, 0)
+    let zero: ValueId = w.graph->integer(0)
     let nonempty: ValueId = w.graph->compare(Comparison.Ne, count, zero)
     w->reader_requires(nonempty, buf.site, buf.empty)
     let start: ValueId = w.graph->compare(Comparison.Eq, items, buf.items)

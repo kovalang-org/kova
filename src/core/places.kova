@@ -3,6 +3,7 @@
 //! declarations and assignment destinations.
 
 import kova_compiler::checked
+import kova_compiler::target
 
 // The widest object copied word by word rather than as one block.
 const INLINE_BYTES: u32 = 64
@@ -262,7 +263,7 @@ fn (w: mut BodyLowering)->store_formals(
                 Layout.Object => {
                     let decl: ?checked::TypeDecl = m.declaration(cell.stored.source)
                     if decl == null || (decl.array == null && decl.slice == null) {
-                        view = cell.layout.extent().size
+                        view = cell.layout.extent(w.graph.width).size
                     }
                 }
                 Layout.Address => {
@@ -273,7 +274,7 @@ fn (w: mut BodyLowering)->store_formals(
                         checked::Mode.Value,
                     )
                     if held != null {
-                        view = held.extent().size
+                        view = held.extent(w.graph.width).size
                     }
                 }
                 _ => {}
@@ -282,7 +283,7 @@ fn (w: mut BodyLowering)->store_formals(
         match cell.layout {
             Layout.Object => {
                 let owns: bool = needs_drop(m, plan, value_mode(cell.stored))
-                let wide: bool = read_only && cell.layout.extent().size > INLINE_BYTES
+                let wide: bool = read_only && cell.layout.extent(w.graph.width).size > INLINE_BYTES
                 if !owns || wide {
                     // Read in its argument home, which the callee neither
                     // changes nor drops.
@@ -300,7 +301,7 @@ fn (w: mut BodyLowering)->store_formals(
                         w.graph->add_home(
                             InputHome{
                                 address: incoming,
-                                bytes: cell.layout.extent().size,
+                                bytes: cell.layout.extent(w.graph.width).size,
                                 slice: slice,
                                 view: view != null,
                                 copied: false,
@@ -311,7 +312,7 @@ fn (w: mut BodyLowering)->store_formals(
                     if address == null {
                         return LowerFault.BadFacts
                     }
-                    w->copy_bytes(address, incoming, cell.layout.extent())
+                    w->copy_bytes(address, incoming, cell.layout.extent(w.graph.width))
                     if view != null {
                         w.graph->add_home(
                             InputHome{
@@ -349,6 +350,7 @@ fn (w: mut BodyLowering)->store_formals(
 
 // A wide record owning its contents can keep a direct call's private home.
 fn adopts_owner_home(
+    width: target::Width,
     m: checked::Module,
     plan: BodyPlan,
     ty: checked::ValueType,
@@ -358,7 +360,7 @@ fn adopts_owner_home(
         !plan.owner_result_home
         || ty.mode != checked::Mode.Value
         || plan.sanitizer != Sanitizer.None
-        || layout.extent().size <= INLINE_BYTES
+        || layout.extent(width).size <= INLINE_BYTES
         || !needs_drop(m, plan, ty)
     ) {
         return false
@@ -373,10 +375,10 @@ fn (w: BodyLowering).can_adopt_call_result(
     ty: checked::ValueType,
     layout: Layout,
 ) bool!LowerFault {
-    if adopts_owner_home(m, plan, ty, layout) {
+    if adopts_owner_home(w.graph.width, m, plan, ty, layout) {
         return true
     }
-    if !plan.narrow_result_place || layout.extent().size <= INLINE_BYTES {
+    if !plan.narrow_result_place || layout.extent(w.graph.width).size <= INLINE_BYTES {
         return false
     }
     if ty.source.is_union() {
@@ -439,7 +441,7 @@ fn (w: mut BodyLowering)->reserve_cell(ty: checked::ValueType, layout: Layout) V
 
 // A home for a value of `ty`.
 fn (w: mut BodyLowering)->reserve(ty: checked::ValueType, layout: Layout) ValueId {
-    let x: Extent = layout.extent()
+    let x: Extent = layout.extent(w.graph.width)
     return w.graph->cell(x.size, x.alignment, ty.source, mode_index(ty.mode))
 }
 
@@ -468,7 +470,7 @@ fn (w: mut BodyLowering)->item_address(base: ValueId, bytes: u32) ValueId {
 // Field `index` of the record at `base`: a distinct address even at offset
 // zero, recorded as that field's projection.
 fn (w: mut BodyLowering)->field_address(base: ValueId, bytes: u32, index: u32, arm: ?u32) ValueId {
-    let offset: ValueId = w.graph->emit(WORD, Op.Iconst{ bits: u64(bytes) })
+    let offset: ValueId = w.graph->integer(u64(bytes))
     let at: ValueId = w.graph->emit(Lane.Ptr, Op.PtrAdd{ pair: [base, offset] })
     w.graph->add_projection(
         ProjectionRow{ value: at, part: Projection.Field{ index: index, arm: arm } },
@@ -481,16 +483,16 @@ fn (w: BodyLowering).compact_word_copy(bytes: u32) bool {
     return (
         w.graph.compact_copies
         && w.graph.sanitizer == Sanitizer.None
-        && bytes >= 2 * WORD_BYTES
-        && bytes <= COMPACT_COPY_WORDS * WORD_BYTES
-        && bytes % WORD_BYTES == 0
+        && bytes >= 2 * w.graph.word_bytes()
+        && bytes <= COMPACT_COPY_WORDS * w.graph.word_bytes()
+        && bytes % w.graph.word_bytes() == 0
     )
 }
 
 fn (w: mut BodyLowering)->copy_bytes(dest: ValueId, source: ValueId, extent: Extent) {
     if (
         extent.size > INLINE_BYTES
-        || (extent.alignment >= WORD_BYTES && w.compact_word_copy(extent.size))
+        || (extent.alignment >= w.graph.word_bytes() && w.compact_word_copy(extent.size))
     ) {
         w.graph->effect(
             Op.MemCopy{
@@ -591,7 +593,7 @@ fn (w: mut BodyLowering)->copy_object_with_padding(
             w->copy_bytes(dest, source, extent)
             return
         }
-        let bytes: Extent = layout.extent()
+        let bytes: Extent = layout.extent(w.graph.width)
         match layout {
             Layout.Unit => {}
             Layout.Lane => w->copy_lane(dest, source, 0, layout.lane)
@@ -619,7 +621,7 @@ fn (w: mut BodyLowering)->copy_object_with_padding(
             w->copy_bytes(dest, source, extent)
         } else {
             w->copy_lane(dest, source, 0, Lane.Ptr)
-            w->copy_lane(dest, source, WORD_BYTES, WORD)
+            w->copy_lane(dest, source, w.graph.word_bytes(), w.graph.word())
         }
         return
     }
@@ -659,7 +661,7 @@ fn (w: mut BodyLowering)->record_lanes(
                 if inner.error != null || inner == null {
                     return LowerFault.BadPlan
                 }
-                mark_lane(mut bounds, mut covered, base + u32(inner.extent().size), 1)
+                mark_lane(mut bounds, mut covered, base + u32(inner.extent(w.graph.width).size), 1)
             }
             return
         }
@@ -673,7 +675,7 @@ fn (w: mut BodyLowering)->record_lanes(
                 return LowerFault.BadPlan
             }
             if member.boxed {
-                mark_lane(mut bounds, mut covered, base + member.offset, WORD_BYTES)
+                mark_lane(mut bounds, mut covered, base + member.offset, w.graph.word_bytes())
             } else {
                 var field = checked::ValueType{ source: member.type, .. }
                 if view {
@@ -684,7 +686,7 @@ fn (w: mut BodyLowering)->record_lanes(
         }
         return
     }
-    mark_extent(mut bounds, mut covered, base, layout.extent())
+    mark_extent(mut bounds, mut covered, base, layout.extent(w.graph.width))
 }
 
 // A release copy of a record: each field read at its own width and
@@ -817,12 +819,12 @@ fn (w: mut BodyLowering)->snapshot(
         Layout.Object => {
             let home: ValueId = w->reserve(ty, layout)
             let reusable: bool = try w->adoptable(m, plan, ty, layout, home, true)
-            let extent: Extent = layout.extent()
+            let extent: Extent = layout.extent(w.graph.width)
             if (
                 forward
                 && w.graph.snapshot_copies
                 && reusable
-                && plain_snapshot(m, ty.source, extent)
+                && plain_snapshot(m, ty.source, extent, w.graph.width)
             ) {
                 w.graph->effect(
                     Op.MemCopy{
@@ -843,14 +845,19 @@ fn (w: mut BodyLowering)->snapshot(
 }
 
 // A plain record copied as one exact block.
-fn plain_snapshot(m: checked::Module, ty: checked::Type, extent: Extent) bool {
+fn plain_snapshot(
+    m: checked::Module,
+    ty: checked::Type,
+    extent: Extent,
+    width: target::Width,
+) bool {
     if extent.size > INLINE_BYTES {
         return true
     }
     let decl: ?checked::TypeDecl = m.declaration(ty)
     return (
-        extent.size >= 4 * WORD_BYTES
-        && extent.alignment >= WORD_BYTES
+        extent.size >= 4 * word_bytes(width)
+        && extent.alignment >= word_bytes(width)
         && decl != null
         && decl.variants == null
     )
@@ -1114,7 +1121,12 @@ fn (w: BodyLowering).holds_place(m: checked::Module, i: u32) bool!LowerFault {
 }
 
 // A slice's two words are laid out independently of its pointee.
-fn slice_member(m: checked::Module, source: checked::Type, index: u32) ?Member {
+fn slice_member(
+    m: checked::Module,
+    source: checked::Type,
+    index: u32,
+    width: target::Width,
+) ?Member {
     let slot: ?checked::TypeSlot = m.slot_of(source)
     if slot == null || !slot.slice {
         return null
@@ -1124,7 +1136,7 @@ fn slice_member(m: checked::Module, source: checked::Type, index: u32) ?Member {
         return null
     }
     let words: checked::ListFields = decl.list
-    let word: u32 = u32(WORD.bytes())
+    let word: u32 = word_bytes(width)
     if index == words.count {
         return Member{ type: checked::USIZE, offset: word, end: 2 * word, boxed: false, .. }
     }
@@ -1156,7 +1168,7 @@ fn (w: mut BodyLowering)->aggregate_member(
     index: u32,
 ) ?Member {
     if arm == null {
-        let member: ?Member = slice_member(m, source, index)
+        let member: ?Member = slice_member(m, source, index, w.graph.width)
         if member != null {
             return member
         }
@@ -1179,7 +1191,7 @@ fn (w: mut BodyLowering)->field_location(
     var store: ?Lane = null
     if arm == null && !w.graph.compact_copies && !member.boxed {
         let decl: ?checked::TypeDecl = m.declaration(source)
-        let lane: ?Lane = scalar_lane(member.type)
+        let lane: ?Lane = scalar_lane(member.type, w.graph.width)
         let extent: ?Extent = w.types->extent(m, source)
         if decl != null && field_wise(m, decl) && lane != null && extent != null {
             let stored: Lane = lane.widened(member.offset, member.end, extent.alignment)
@@ -1395,7 +1407,7 @@ fn (w: mut BodyLowering)->record_field(
     }
     let home: ValueId = output ?? w->reserve(ty, layout)
     let reusable: bool = output == null && try w->adoptable(m, plan, ty, layout, home, false)
-    let extent: Extent = layout.extent()
+    let extent: Extent = layout.extent(w.graph.width)
     // A release record writes each byte once: zero padding between its
     // fields, and each scalar widened over the padding after it, so a word
     // is one store.
@@ -1428,9 +1440,9 @@ fn (w: mut BodyLowering)->record_field(
             w->zero_padding(home, cleared, member.offset, extent.alignment)
         }
         if member.boxed {
-            cleared = member.offset + WORD_BYTES
+            cleared = member.offset + w.graph.word_bytes()
         } else {
-            cleared = member.offset + field_layout.extent().size
+            cleared = member.offset + field_layout.extent(w.graph.width).size
         }
         let input: Repr = w.fields[usize(base) + k]
         if member.boxed {
@@ -1442,7 +1454,12 @@ fn (w: mut BodyLowering)->record_field(
             let to: MemoryOperand = w.graph->operand_at(home, member.offset)
             let nil: ValueId = w.graph->null_address()
             let one: ValueId = w.graph->integer(1)
-            let box: ValueId = try w->resize_items(nil, one, field_layout.extent(), site)
+            let box: ValueId = try w->resize_items(
+                nil,
+                one,
+                field_layout.extent(w.graph.width),
+                site,
+            )
             w.graph->store(to, box)
             try w->install(
                 m,
@@ -1614,14 +1631,18 @@ fn (w: mut BodyLowering)->write_widened_lane(
     let bits_at: MemoryOperand = w.graph->operand_at(base, offset)
     let bits: ValueId = w->widen(value, lane, stored)
     w.graph->store(bits_at, bits)
-    return stored.bytes()
+    return stored.bytes(w.graph.width)
 }
 
 // The lane a scalar at `offset` is stored as: the widest unsigned one the
-// alignment permits over the zero bytes after it, up to `end`.
+// alignment permits over the zero bytes after it, up to `end`. An address
+// stays one.
 fn (lane: Lane).widened(offset: u32, end: u32, alignment: u32) Lane {
+    if lane == Lane.Ptr {
+        return lane
+    }
     for width in [u32(8), 4, 2] {
-        if width <= lane.bytes() {
+        if width <= lane.fixed_bytes() {
             break
         }
         if alignment >= width && offset % width == 0 && end - offset >= width {
@@ -1637,7 +1658,7 @@ fn (w: mut BodyLowering)->widen(value: ValueId, lane: Lane, to: Lane) ValueId {
     if lane == to {
         return value
     }
-    let bits = Lane.Int{ bits: u8(lane.bytes() * 8), signed: false }
+    let bits = Lane.Int{ bits: u8(lane.fixed_bytes() * 8), signed: false }
     var unsigned: ValueId = value
     match lane {
         Lane.Int => {
@@ -1840,14 +1861,21 @@ fn (w: mut BodyLowering)->install_with_padding(
                     if !ty.source.is_optional() {
                         return LowerFault.BadFacts
                     }
-                    w->zero_bytes(home, layout.extent())
+                    w->zero_bytes(home, layout.extent(w.graph.width))
                     return
                 }
                 Repr.Nullable => {
                     if !ty.source.is_optional() {
                         return LowerFault.BadFacts
                     }
-                    try w->optional_of_nullable(m, plan, ty, home, layout.extent(), v.payload)
+                    try w->optional_of_nullable(
+                        m,
+                        plan,
+                        ty,
+                        home,
+                        layout.extent(w.graph.width),
+                        v.payload,
+                    )
                     return
                 }
                 Repr.Place => {
@@ -1872,7 +1900,7 @@ fn (w: mut BodyLowering)->install_with_padding(
                             home,
                             source,
                             ty,
-                            layout.extent(),
+                            layout.extent(w.graph.width),
                             padding,
                         )
                         return
@@ -1887,14 +1915,21 @@ fn (w: mut BodyLowering)->install_with_padding(
             if ty.source == checked::STRING && ty.mode != checked::Mode.Value {
                 w->install_string_view(home, source)
             } else if owner_view_fields(m, ty) != null {
-                let extent: Extent = layout.extent()
+                let extent: Extent = layout.extent(w.graph.width)
                 let view = ValueLayout.Home{
                     size: u64(extent.size),
                     alignment: u64(extent.alignment),
                 }
                 try w->install_copy_view(m, ty, view, ViewCopy{ dest: home, source: source })
             } else {
-                try w->copy_object_with_padding(m, home, source, ty, layout.extent(), padding)
+                try w->copy_object_with_padding(
+                    m,
+                    home,
+                    source,
+                    ty,
+                    layout.extent(w.graph.width),
+                    padding,
+                )
             }
         }
     }
@@ -2228,7 +2263,7 @@ fn (w: mut BodyLowering)->write_item(
         return LowerFault.BadPlan
     }
     let layout: ?Layout = w->value_layout(m, plan, run.item.source, checked::Mode.Value)
-    if layout == null || layout.extent().size != run.stride {
+    if layout == null || layout.extent(w.graph.width).size != run.stride {
         return LowerFault.BadPlan
     }
     let address: ValueId = w->follow_field(base.cell, base.boxed)

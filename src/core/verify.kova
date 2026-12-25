@@ -7,6 +7,7 @@
 
 import std
 import kova_compiler::abi
+import kova_compiler::target
 
 // Verify `g` with Plan's bindings, the call-site prototypes, the rules of
 // this compiler and the checked layouts of typed slots. On success `ix`
@@ -27,7 +28,7 @@ pub fn (g: Graph).verify(
 // a binding address and an array receipt's layout are checked only for
 // their local shape. Every other rule applies.
 pub fn (g: Graph).verify_local(p: Payloads, sig: Signature, results: []Lane, ix: mut Index) !Fault {
-    let inputs = VerifyInputs{ .. }
+    let inputs = VerifyInputs.new(g.width)
     try g.walk(p, sig, results, inputs, NoLayouts{}, false, mut ix)
 }
 
@@ -40,6 +41,9 @@ fn (g: Graph).walk(
     bound: bool,
     ix: mut Index,
 ) !Fault {
+    if g.width != inputs.width {
+        return Fault{ .. }
+    }
     let bad: ?Fault = ix->build(g, p, sig.inputs)
     if bad != null {
         return bad
@@ -73,6 +77,9 @@ fn (g: Graph).verify_bindings(
     layouts: Layouts,
     ix: mut Index,
 ) !Fault {
+    if g.width != inputs.width {
+        return Fault{ .. }
+    }
     try ix->check_items(g, p, inputs, layouts, true)
     let named: bool = inputs.rules.trace_lines && g.trace_named()
     for i in 0..<ix.pending.len() {
@@ -142,6 +149,14 @@ fn (g: Graph).const_of(ix: Index, value: ValueId) ?u64 {
     }
 }
 
+fn (g: Graph).step_of(ix: Index, by: ValueId) ?u64 {
+    let bits: ?u64 = g.const_of(ix, by)
+    if bits == null {
+        return null
+    }
+    return g.signed_word(bits)
+}
+
 pub fn (lane: Lane).is_float() bool {
     return lane == Lane.F32 || lane == Lane.F64
 }
@@ -161,14 +176,26 @@ fn (lane: Lane).int_or_bool() bool {
     }
 }
 
-pub fn (lane: Lane).bytes() u32 {
+pub fn (lane: Lane).bytes(width: target::Width) u32 {
     match lane {
         Lane.Bool => return 1
         Lane.Int => return u32(lane.bits) / 8
         Lane.F32 => return 4
-        Lane.Ptr => return WORD_BYTES
         Lane.F64 => return 8
         Lane.Vec => return 16
+        Lane.Ptr => return word_bytes(width)
+    }
+}
+
+// The bytes of a lane that says its own size, as each but an address does.
+pub fn (lane: Lane).fixed_bytes() u32 {
+    match lane {
+        Lane.Bool => return 1
+        Lane.Int => return u32(lane.bits) / 8
+        Lane.F32 => return 4
+        Lane.F64 => return 8
+        Lane.Vec => return 16
+        Lane.Ptr => panic("an address is as wide as its target's")
     }
 }
 
@@ -223,8 +250,7 @@ fn (g: Graph).verify_rows(
         match row.op {
             Op.Iconst => {
                 // A vector constant is all zeros.
-                let zeros: bool = out == Lane.Vec && row.op.bits == 0
-                if out == null || (!out.int_or_bool() && !zeros) {
+                if out == null || (!out.int_or_bool() && (row.op.bits != 0 || out != Lane.Vec)) {
                     return at
                 }
             }
@@ -246,7 +272,7 @@ fn (g: Graph).verify_rows(
                 if (
                     !pointer_lane(out)
                     || !pointer_lane(try g.use_lane(ix, at, row.op.pair[0]))
-                    || try g.use_lane(ix, at, row.op.pair[1]) != WORD
+                    || !g.is_word(try g.use_lane(ix, at, row.op.pair[1]))
                 ) {
                     return at
                 }
@@ -255,14 +281,14 @@ fn (g: Graph).verify_rows(
                 if out == null {
                     return at
                 }
-                try g.access(ix, at, row.op.pointer, row.op.disp, out.bytes())
+                try g.access(ix, at, row.op.pointer, row.op.disp, out.bytes(g.width))
             }
             Op.Store => {
                 let value: Lane = try g.use_lane(ix, at, row.op.value)
-                if out != null || value.bytes() > 16 {
+                if out != null {
                     return at
                 }
-                try g.access(ix, at, row.op.pointer, row.op.disp, value.bytes())
+                try g.access(ix, at, row.op.pointer, row.op.disp, value.bytes(g.width))
             }
             Op.MemCopy => {
                 if out != null || (row.op.snapshot && (row.op.disp != 0 || row.op.from_disp != 0)) {
@@ -471,14 +497,14 @@ fn (g: Graph).verify_rows(
                 for text in p.static_texts(data.texts) {
                     let offset = usize(text.offset)
                     if (
-                        offset % usize(WORD_BYTES) != 0
+                        offset % usize(g.word_bytes()) != 0
                         || offset < end
-                        || offset + usize(WORD_BYTES) > usize(data.bytes.count)
+                        || offset + usize(g.word_bytes()) > usize(data.bytes.count)
                         || !text.bytes.within(p.bytes.rows.len())
                     ) {
                         return at
                     }
-                    end = offset + usize(WORD_BYTES)
+                    end = offset + usize(g.word_bytes())
                 }
             }
             Op.Lifetime => {
@@ -554,7 +580,7 @@ fn (g: Graph).verify_rows(
             }
             Op.Bitcast => {
                 let from: Lane = try g.use_lane(ix, at, row.op.value)
-                if out == null || !from.valid_bitcast(out) {
+                if out == null || !from.valid_bitcast(out, g.word()) {
                     return at
                 }
             }
@@ -566,7 +592,7 @@ fn (g: Graph).verify_rows(
             }
             Op.BitCount => {
                 let from: Lane = try g.use_lane(ix, at, row.op.value)
-                if out != WORD || !from.is_int() {
+                if out != g.word() || !from.is_int() {
                     return at
                 }
             }
@@ -601,11 +627,14 @@ fn (g: Graph).verify_rows(
                     return at
                 }
                 let ty: Lane = try g.pair_lane(ix, at, row.op.pair)
-                if ty == Lane.Ptr && row.op.kind != Comparison.Eq && row.op.kind != Comparison.Ne {
-                    return at
-                }
-                if ty == Lane.Vec {
-                    return at
+                match ty {
+                    Lane.Ptr => {
+                        if row.op.kind != Comparison.Eq && row.op.kind != Comparison.Ne {
+                            return at
+                        }
+                    }
+                    Lane.Vec => return at
+                    _ => {}
                 }
             }
             Op.Vector => try g.verify_vector(p, ix, at, out, row.op.kind, row.op.lane, row.op.pair)
@@ -633,12 +662,16 @@ fn (g: Graph).verify_vector(
     lane: Lane,
     pair: [2]ValueId,
 ) !Fault {
-    for k, from in kind.inputs(lane) {
+    for k, from in kind.inputs(lane, g.word()) {
         if try g.use_lane(ix, at, pair[k]) != from {
             return at
         }
     }
-    if out != kind.result(lane) || !kind.supports(lane) || (kind.unary() && pair[0] != pair[1]) {
+    if (
+        out != kind.result(lane, g.word())
+        || !kind.supports(lane)
+        || (kind.unary() && pair[0] != pair[1])
+    ) {
         return at
     }
     match kind {
@@ -661,7 +694,7 @@ fn (g: Graph).counts_checked(
     lane: Lane,
     counts: ValueId,
 ) bool {
-    let bound: u64 = u64(lane.bytes()) * 8 - 1
+    let bound: u64 = u64(lane.fixed_bytes()) * 8 - 1
     var below: ?BlockId = at
     for below != null && below != ENTRY {
         let b: ?BlockId = ix.idom(below)
@@ -962,7 +995,7 @@ fn (g: Graph).bulk_range(ix: Index, at: Fault, pointer: ValueId, disp: u32, byte
                 return
             }
             Op.PtrAdd => {
-                let step: ?u64 = g.const_of(ix, op.pair[1])
+                let step: ?u64 = g.step_of(ix, op.pair[1])
                 if step == null {
                     return
                 }
@@ -1069,11 +1102,11 @@ fn (s: Prototypes).same_lanes(x: Shape, y: Shape) bool {
     return s.same_record(x.record_result, y.record_result)
 }
 
-fn (from: Lane).valid_bitcast(to: Lane) bool {
+fn (from: Lane).valid_bitcast(to: Lane, word: Lane) bool {
     let u32_lane = Lane.Int{ bits: 32, signed: false }
     return (
-        (from == Lane.Ptr && to == WORD)
-        || (to == Lane.Ptr && from == WORD)
+        (from == Lane.Ptr && to == word)
+        || (to == Lane.Ptr && from == word)
         || (from == Lane.F32 && to == u32_lane)
         || (to == Lane.F32 && from == u32_lane)
         || (from == Lane.F64 && to == WIDE)
@@ -1242,7 +1275,7 @@ fn (g: Graph).verify_term(
                     }
                 }
                 PanicReason.Index => {
-                    if try g.pair_lane(ix, at, payload.reason.pair) != WORD {
+                    if !g.is_word(try g.pair_lane(ix, at, payload.reason.pair)) {
                         return at
                     }
                 }
@@ -1368,7 +1401,7 @@ fn (g: Graph).verify_predicate(ix: Index, at: Fault, pred: Predicate) !Fault {
         }
         Predicate.UnsignedLimit => try g.verify_integer(ix, at, pred.value)
         Predicate.Index => {
-            if try g.pair_lane(ix, at, pred.pair) != WORD {
+            if !g.is_word(try g.pair_lane(ix, at, pred.pair)) {
                 return at
             }
         }
@@ -1387,7 +1420,7 @@ fn (g: Graph).verify_integer(ix: Index, at: Fault, value: ValueId) !Fault {
 fn (g: Graph).verify_slice(ix: Index, at: Fault, bounds: SliceCheck) !Fault {
     let lanes: [4]?ValueId = [bounds.count, bounds.start, bounds.end, bounds.stop]
     for value in lanes {
-        if value != null && try g.use_lane(ix, at, value) != WORD {
+        if value != null && !g.is_word(try g.use_lane(ix, at, value)) {
             return at
         }
     }
@@ -1437,7 +1470,7 @@ fn (g: Graph).verify_slice(ix: Index, at: Fault, bounds: SliceCheck) !Fault {
 }
 
 fn (g: Graph).verify_byte_order(ix: Index, at: Fault, count: ValueId, width: u8) !Fault {
-    if try g.use_lane(ix, at, count) != WORD || (width != 2 && width != 4 && width != 8) {
+    if !g.is_word(try g.use_lane(ix, at, count)) || (width != 2 && width != 4 && width != 8) {
         return at
     }
 }

@@ -9,6 +9,7 @@ import kova_compiler::cells
 import kova_compiler::checked
 import kova_compiler::image
 import kova_compiler::std_assets
+import kova_compiler::target
 
 struct ForeignImportPlan {
     symbol: String,
@@ -149,7 +150,7 @@ fn (p: mut Plan)->table_signature(
     let start: u32 = p.foreign.lanes.next()
     for param in table.parameters(sig.params) {
         let ty: c_table::Ctype = table.type_at(param)
-        let lane: ?Lane = table_c_lane(ty)
+        let lane: ?Lane = p.table_c_lane(ty)
         match ty {
             c_table::Ctype.Record => {}
             _ => {
@@ -161,7 +162,7 @@ fn (p: mut Plan)->table_signature(
         p.foreign.lanes->add(lane)
     }
     let result: c_table::Ctype = table.type_at(sig.result)
-    let out: ?Lane = table_c_lane(result)
+    let out: ?Lane = p.table_c_lane(result)
     var record: bool = false
     match result {
         c_table::Ctype.Void => {}
@@ -186,7 +187,7 @@ fn (p: mut Plan)->c_signature_shape(m: checked::Module, sig: checked::FnType) ?F
     }
     let start: u32 = p.foreign.lanes.next()
     for param in m.foreign_type_run(sig.params) {
-        let lane: ?Lane = checked_c_lane(param)
+        let lane: ?Lane = p.checked_c_lane(param)
         match param {
             checked::ForeignType.Record => {}
             _ => {
@@ -197,7 +198,7 @@ fn (p: mut Plan)->c_signature_shape(m: checked::Module, sig: checked::FnType) ?F
         }
         p.foreign.lanes->add(lane)
     }
-    let out: ?Lane = checked_c_lane(sig.result)
+    let out: ?Lane = p.checked_c_lane(sig.result)
     var record: bool = false
     match sig.result {
         checked::ForeignType.Void => {}
@@ -367,7 +368,7 @@ fn (p: mut Plan)->export_type(m: checked::Module, sig: checked::ExportFn) ?u32!P
             }
             checked::ExportKind.String, checked::ExportKind.Slice, checked::ExportKind.MutSlice => {
                 operands->push(ForeignOperand.Scalar{ lane: Lane.Ptr })
-                operands->push(ForeignOperand.Scalar{ lane: WORD })
+                operands->push(ForeignOperand.Scalar{ lane: p.word() })
             }
         }
     }
@@ -409,27 +410,31 @@ fn (p: mut Plan)->pointer_prototype(
     }
 }
 
-fn table_c_lane(ty: c_table::Ctype) ?Lane {
+fn (p: Plan).table_c_lane(ty: c_table::Ctype) ?Lane {
     match ty {
         c_table::Ctype.Bool => return Lane.Bool
-        c_table::Ctype.Int => return c_integer_lane(ty.value.bits, ty.value.signed)
+        c_table::Ctype.Int => return p.c_integer_lane(ty.value.bits, ty.value.signed, ty.value.size)
         c_table::Ctype.Float => return c_float_lane(ty.bits)
         c_table::Ctype.Pointer, c_table::Ctype.Function => return Lane.Ptr
         _ => return null
     }
 }
 
-fn checked_c_lane(ty: checked::ForeignType) ?Lane {
+fn (p: Plan).checked_c_lane(ty: checked::ForeignType) ?Lane {
     match ty {
         checked::ForeignType.Bool => return Lane.Bool
-        checked::ForeignType.Int => return c_integer_lane(ty.int.bits, ty.int.signed)
+        checked::ForeignType.Int => return p.c_integer_lane(ty.int.bits, ty.int.signed, ty.int.size)
         checked::ForeignType.Float => return c_float_lane(ty.bits)
         checked::ForeignType.Pointer, checked::ForeignType.Function => return Lane.Ptr
         _ => return null
     }
 }
 
-fn c_integer_lane(bits: u16, signed: bool) ?Lane {
+// A `size_t` is a word, whichever target's C a table was read as.
+fn (p: Plan).c_integer_lane(bits: u16, signed: bool, size: bool) ?Lane {
+    if size {
+        return Lane.Int{ bits: p.width.bits(), signed: signed }
+    }
     match bits {
         8, 16, 32, 64 => return Lane.Int{ bits: u8(bits), signed: signed }
         _ => return null
@@ -1111,7 +1116,7 @@ fn (p: mut Plan)->c_argument(
     if (
         counted
         && lane + 1 < abi.params.count
-        && (params[usize(lane)] != Lane.Ptr || params[usize(lane + 1)] != WORD)
+        && (params[usize(lane)] != Lane.Ptr || params[usize(lane + 1)] != p.word())
     ) {
         p->gap(s, site, GapReason.ForeignOperandType)
     }
@@ -1178,7 +1183,7 @@ fn (p: mut Plan)->c_operand(
             && (layout.is_home() || layout == ValueLayout.Address)
             && record != null
             && record.is_home()
-            && record.extent().size == u64(aggregate.size)
+            && record.extent(p.width).size == u64(aggregate.size)
         ) {
             got = Lane.Ptr
         }
@@ -1542,7 +1547,7 @@ fn (p: mut Plan)->entry_prototype(
     return try p->prototype(m, proto, typed)
 }
 
-fn (lane: Lane).c_scalar_value(sig: mut abi::Signature) abi::Value {
+fn (lane: Lane).c_scalar_value(sig: mut abi::Signature, width: target::Width) abi::Value {
     let kind: abi::LeafKind
     if lane.is_float() {
         kind = abi::LeafKind.Float
@@ -1551,7 +1556,7 @@ fn (lane: Lane).c_scalar_value(sig: mut abi::Signature) abi::Value {
     } else {
         kind = abi::LeafKind.Unsigned
     }
-    return sig->scalar(kind, u8(lane.bytes()))
+    return sig->scalar(kind, u8(lane.bytes(width)))
 }
 
 fn add_leaf(sig: mut abi::Signature, offset: u64, size: u32, kind: abi::LeafKind) {
@@ -1568,15 +1573,15 @@ fn (p: Plan).walk_leaves(
     if depth > 64 {
         return false
     }
-    let lane: ?Lane = scalar_lane(t)
+    let lane: ?Lane = scalar_lane(t, p.width)
     if lane != null {
-        let scalar: abi::Value = lane.c_scalar_value(mut sig)
+        let scalar: abi::Value = lane.c_scalar_value(mut sig, p.width)
         sig.leaves[usize(scalar.leaves.start)].offset = u32(offset)
         return true
     }
     let ty = checked::ValueType{ source: t, .. }
     if try p.c_pointer(m, ty) != null || try p.entry_lane(m, ty) == Lane.Ptr {
-        add_leaf(mut sig, offset, WORD_BYTES, abi::LeafKind.Unsigned)
+        add_leaf(mut sig, offset, p.word_bytes(), abi::LeafKind.Unsigned)
         return true
     }
     let named: ?u32 = t.named_index()
@@ -1638,7 +1643,7 @@ fn (p: Plan).walk_leaves(
         if layout == null {
             return false
         }
-        let stride: u64 = layout.extent().size
+        let stride: u64 = layout.extent(p.width).size
         for i in 0..<count {
             if !try p.walk_leaves(m, mut sig, item, offset + i * stride, depth + 1) {
                 return false
@@ -1673,7 +1678,7 @@ fn (p: Plan).leaves_of(
     if layout == null || !layout.is_home() {
         return null
     }
-    let extent: checked::Layout = layout.extent()
+    let extent: checked::Layout = layout.extent(p.width)
     if extent.size == 0 || !try p.walk_leaves(m, mut sig, source, 0, 0) {
         return null
     }
@@ -1695,10 +1700,14 @@ fn (p: Plan).leaves_of(
 }
 
 fn (p: Plan).classify_record(sig: mut abi::Signature, v: abi::Value) ?abi::PlaceError {
+    let convention: ?abi::Convention = p.convention
+    if convention == null {
+        return abi::PlaceError.Unsupported
+    }
     sig.params->push(v)
     sig.result = v
     var placement = abi::Plan.new()
-    let result: !abi::PlaceError = p.convention.place_call(sig, mut placement)
+    let result: !abi::PlaceError = convention.place_call(sig, mut placement)
     return result.error
 }
 

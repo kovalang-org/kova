@@ -2,6 +2,7 @@
 //! borrowed storage. A nullable address denotes the payload, not its tag.
 
 import kova_compiler::checked
+import kova_compiler::target
 
 fn (w: mut BodyLowering)->borrowing_result(
     m: checked::Module,
@@ -59,10 +60,10 @@ fn (w: mut BodyLowering)->address_result(
 }
 
 // The view a value of `layout` in the lane `value` is; null for a number.
-fn (layout: Layout).view_lane(value: ValueId) ?ViewLane {
+fn (layout: Layout).view_lane(value: ValueId, width: target::Width) ?ViewLane {
     match layout {
         Layout.Address, Layout.Nullable => return ViewLane{ value: value, held: null }
-        Layout.Object => return ViewLane{ value: value, held: layout.extent().size }
+        Layout.Object => return ViewLane{ value: value, held: layout.extent(width).size }
         _ => return null
     }
 }
@@ -87,12 +88,12 @@ fn (w: mut BodyLowering)->view_result(
                 w.views.result = ViewResult.Lane
             } else {
                 w.views.result = ViewResult.Home{
-                    view: ViewLane{ value: output, held: WORD_BYTES },
+                    view: ViewLane{ value: output, held: w.graph.word_bytes() },
                 }
             }
         }
         Layout.Object => {
-            let size: u32 = layout.extent().size
+            let size: u32 = layout.extent(w.graph.width).size
             w.views.result = ViewResult.Home{ view: ViewLane{ value: output, held: size } }
         }
         _ => {}
@@ -172,7 +173,7 @@ fn (w: mut BodyLowering)->lend_view(
             if payload == null {
                 return LowerFault.BadPlan
             }
-            inner = payload.extent().size
+            inner = payload.extent(w.graph.width).size
         } else {
             mode = checked::Mode.Value
         }
@@ -181,7 +182,7 @@ fn (w: mut BodyLowering)->lend_view(
     if layout == null || lane >= args.count {
         return LowerFault.BadPlan
     }
-    let view: ?ViewLane = layout.view_lane(w.payloads.values(args)[usize(lane)])
+    let view: ?ViewLane = layout.view_lane(w.payloads.values(args)[usize(lane)], w.graph.width)
     if view != null {
         w.views.lent->put(
             w.payloads.last_call().index,
@@ -206,9 +207,9 @@ struct WordKinds {
     others: List<u32> = List<u32>.new(),
 }
 
-fn (k: mut WordKinds)->other(at: u32, bytes: u32) {
-    for word in 0..<((bytes + WORD_BYTES - 1) / WORD_BYTES) {
-        k.others->push(at + word * WORD_BYTES)
+fn (k: mut WordKinds)->other(at: u32, bytes: u32, word: u32) {
+    for i in 0..<((bytes + word - 1) / word) {
+        k.others->push(at + i * word)
     }
 }
 
@@ -257,7 +258,7 @@ fn (w: mut BodyLowering)->note_words(
         }
         Layout.Object => bytes = layout.extent.size
         Layout.Lane => {
-            out->other(at, layout.lane.bytes())
+            out->other(at, layout.lane.bytes(w.graph.width), w.graph.word_bytes())
             return
         }
         null, _ => return
@@ -282,18 +283,18 @@ fn (w: mut BodyLowering)->note_words(
         let failed: ?Extent = w.types->extent(m, ty.source.union_error())
         // An error's tag alone is never read as a word.
         if failed != null && failed.size > 4 {
-            out->other(at, failed.size)
+            out->other(at, failed.size, w.graph.word_bytes())
         }
         return
     }
     let decl: ?checked::TypeDecl = m.declaration(ty.source)
     if ty.source == checked::STRING || (decl != null && decl.slice != null) {
         out.addresses->push(at)
-        out->other(at + WORD_BYTES, WORD_BYTES)
+        out->other(at + w.graph.word_bytes(), w.graph.word_bytes(), w.graph.word_bytes())
         return
     }
     if decl == null || decl.array != null || decl.interface_ != null || decl.list != null {
-        out->other(at, bytes)
+        out->other(at, bytes, w.graph.word_bytes())
         return
     }
     let variants: ?checked::Run<checked::Variant> = decl.variants
@@ -321,12 +322,12 @@ fn (w: mut BodyLowering)->note_fields(
             continue
         }
         if member.boxed || member.foreign {
-            out->other(at + member.offset, member.end - member.offset)
+            out->other(at + member.offset, member.end - member.offset, w.graph.word_bytes())
             continue
         }
         let held: ?Extent = w.types->extent(m, member.type)
         // A field narrower than a word is read as narrow as it is.
-        if held != null && held.size >= WORD_BYTES {
+        if held != null && held.size >= w.graph.word_bytes() {
             w->note_words(
                 m,
                 plan,

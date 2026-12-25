@@ -4,6 +4,7 @@
 
 import kova_compiler::cells
 import kova_compiler::checked
+import kova_compiler::target
 
 const MAX_TRANSPORT_LEAVES: usize = 3
 // Of those, how many may be as wide as a pointer or wider.
@@ -147,9 +148,9 @@ fn (p: Plan).transport_home(m: checked::Module, ty: checked::ValueType) ?Transpo
     if l == null || !l.is_home() {
         return null
     }
-    let bytes: checked::Layout = l.extent()
+    let bytes: checked::Layout = l.extent(p.width)
     let parts: ?TransportParts = try p.transport_parts(m, ty)
-    if parts == null || !parts.travels() {
+    if parts == null || !parts.travels(p.width) {
         return null
     }
     return TransportHome{ size: u32(bytes.size), alignment: u32(bytes.align), parts: parts }
@@ -253,7 +254,7 @@ fn (p: Plan).transport_parts(m: checked::Module, ty: checked::ValueType) ?Transp
             TransportRead.EndArm => {
                 let nested: TransportParts = arms[top]
                 arms->pop()
-                if !arms[top - 1]->merge(nested) {
+                if !arms[top - 1]->merge(nested, p.width) {
                     return null
                 }
             }
@@ -296,10 +297,10 @@ fn (p: Plan).transport_value(
         ValueShape.Slice, ValueShape.Interface => {
             let tail: Lane
             match shape {
-                ValueShape.Slice => tail = WORD
+                ValueShape.Slice => tail = p.word()
                 _ => tail = Lane.Ptr
             }
-            work->push(TransportRead.Add{ offset: offset + WORD_BYTES, lane: tail })
+            work->push(TransportRead.Add{ offset: offset + p.word_bytes(), lane: tail })
             work->push(TransportRead.Add{ offset: offset, lane: Lane.Ptr })
         }
         // A view's capacity word is never read, so it doesn't travel.
@@ -307,7 +308,7 @@ fn (p: Plan).transport_value(
             if ty.canonical().mode != checked::Mode.ReadView {
                 return false
             }
-            work->push(TransportRead.Add{ offset: offset + STRING_COUNT_OFFSET, lane: WORD })
+            work->push(TransportRead.Add{ offset: offset + p.word_bytes(), lane: p.word() })
             work->push(TransportRead.Add{ offset: offset, lane: Lane.Ptr })
         }
         ValueShape.Optional => {
@@ -315,7 +316,7 @@ fn (p: Plan).transport_value(
             if try p.niche(m, shape.payload) == Niche.None {
                 work->push(
                     TransportRead.Add{
-                        offset: offset + sum_tag_offset(l.extent()),
+                        offset: offset + sum_tag_offset(l.extent(p.width)),
                         lane: Lane.Bool,
                     },
                 )
@@ -331,7 +332,9 @@ fn (p: Plan).transport_value(
             } else {
                 lane = Lane.Bool
             }
-            work->push(TransportRead.Add{ offset: offset + sum_tag_offset(l.extent()), lane: lane })
+            work->push(
+                TransportRead.Add{ offset: offset + sum_tag_offset(l.extent(p.width)), lane: lane },
+            )
             transport_arm(mut work, TransportRead.Value{ type: shape.err, offset: offset })
             transport_arm(mut work, TransportRead.Value{ type: shape.ok, offset: offset })
         }
@@ -358,7 +361,7 @@ fn (p: Plan).transport_value(
                 work->push(TransportRead.Sort)
                 work->push(
                     TransportRead.Add{
-                        offset: offset + sum_tag_offset(l.extent()),
+                        offset: offset + sum_tag_offset(l.extent(p.width)),
                         lane: ENUM_TAG,
                     },
                 )
@@ -381,10 +384,10 @@ fn (a: TransportLeaf).offset_before(b: TransportLeaf) bool {
     return a.offset < b.offset
 }
 
-fn (p: TransportParts).travels() bool {
+fn (p: TransportParts).travels(width: target::Width) bool {
     var words: usize = 0
     for leaf in p.leaves[0..<p.count] {
-        if leaf.lane.bytes() >= WORD_BYTES {
+        if leaf.lane.bytes(width) >= word_bytes(width) {
             words += 1
         }
     }
@@ -400,19 +403,22 @@ fn (p: mut TransportParts)->add(leaf: TransportLeaf) bool {
     return true
 }
 
-fn (p: mut TransportParts)->merge(arm: TransportParts) bool {
+fn (p: mut TransportParts)->merge(arm: TransportParts, width: target::Width) bool {
     for x in arm.leaves[0..<arm.count] {
         var shared: bool = false
         for k in 0..<p.count {
             let y: TransportLeaf = p.leaves[k]
-            if x.offset + x.lane.bytes() <= y.offset || y.offset + y.lane.bytes() <= x.offset {
+            if (
+                x.offset + x.lane.bytes(width) <= y.offset
+                || y.offset + y.lane.bytes(width) <= x.offset
+            ) {
                 continue
             }
-            if x.offset != y.offset || x.lane.bytes() != y.lane.bytes() {
+            if x.offset != y.offset || x.lane.bytes(width) != y.lane.bytes(width) {
                 return false
             }
             if x.lane != y.lane {
-                p.leaves[k].lane = Lane.Int{ bits: u8(x.lane.bytes() * 8), signed: false }
+                p.leaves[k].lane = Lane.Int{ bits: u8(x.lane.bytes(width) * 8), signed: false }
             }
             shared = true
             break

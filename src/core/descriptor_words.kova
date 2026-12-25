@@ -64,9 +64,9 @@ pub fn Memory.inspect(g: Graph, p: Payloads, ix: Index, inputs: u32) Memory {
                 valid: ix.slot_use(u32(i)) == SlotUse.Closed
                 && !slot.bounded
                 && !slot.exposed
-                && slot.size % WORD_BYTES == 0
+                && slot.size % g.word_bytes() == 0
                 && slot.size != 0
-                && slot.size <= 4 * WORD_BYTES,
+                && slot.size <= 4 * g.word_bytes(),
                 ..
             },
         )
@@ -141,7 +141,7 @@ fn (g: Graph).can_follow(p: Payloads, ix: Index, v: ValueId) bool {
     let op: ?Op = ix.op(g, v)
     if op != null {
         match op {
-            Op.Load => return g.lane(v).bytes() == WORD_BYTES
+            Op.Load => return g.lane_bytes(v) == g.word_bytes()
             _ => return false
         }
     }
@@ -208,7 +208,7 @@ pub fn (m: Memory).origin(g: Graph, p: Payloads, ix: Index, v: ValueId) Origin {
             Op.Load => pointer = op.pointer
             _ => break
         }
-        if g.lane(value).bytes() != WORD_BYTES {
+        if g.lane_bytes(value) != g.word_bytes() {
             break
         }
         if m.reaching[i] != NONE {
@@ -225,7 +225,7 @@ pub fn (m: Memory).origin(g: Graph, p: Payloads, ix: Index, v: ValueId) Origin {
                 _ => panic("a reaching store that is not a store")
             }
         }
-        let word: ?HomeWord = m.stable_word(g, p, ix, pointer, op.displacement(), WORD_BYTES)
+        let word: ?HomeWord = m.stable_word(g, p, ix, pointer, op.displacement(), g.word_bytes())
         if word != null {
             return Origin.Input{ word: word }
         }
@@ -266,10 +266,10 @@ pub fn (m: Memory).stable_word(
             let h: u32 = m.inputs[k]
             let home: InputHome = g.home_rows()[usize(h)]
             // A slice copy's words are its address and its count word, nothing between.
-            if home.slice && offset != 0 && offset != u64(WORD_BYTES) {
+            if home.slice && offset != 0 && offset != u64(g.word_bytes()) {
                 return null
             }
-            if offset + u64(bytes) <= u64(home.bytes) {
+            if offset <= u64(home.bytes) && u64(bytes) <= u64(home.bytes) - offset {
                 return HomeWord{ home: h, offset: u32(offset) }
             }
             return null
@@ -286,11 +286,11 @@ pub fn (m: Memory).stable_word(
         let op: Op = g.insts[i].op
         match op {
             Op.PtrAdd => {
-                let c: ?u64 = ix.constant(g, op.pair[1])
+                let c: ?u64 = ix.step(g, op.pair[1])
                 if c == null {
                     return null
                 }
-                offset += c
+                offset = offset +% c
                 at = op.pair[0]
             }
             Op.Load => {
@@ -336,7 +336,7 @@ fn (_: Memory).local_store(
         return null
     }
     let size = u64(g.slot_rows()[usize(root)].size)
-    if offset > size || u64(WORD_BYTES) > size - offset {
+    if offset > size || u64(g.word_bytes()) > size - offset {
         return null
     }
     let at: ?Def = ix.definition(v)
@@ -358,7 +358,7 @@ fn (_: Memory).local_store(
             Effect.Write => {
                 match op {
                     Op.Store => {
-                        if g.lane(op.value).bytes() != WORD_BYTES {
+                        if g.lane_bytes(op.value) != g.word_bytes() {
                             return null
                         }
                         if (
@@ -393,7 +393,7 @@ fn (m: mut Memory)->collect(g: Graph, ix: Index) {
                     ix,
                     op.pointer,
                     op.disp,
-                    g.lane(op.value).bytes(),
+                    g.lane_bytes(op.value),
                 )
                 if w != null {
                     if m.stores[w.slot].writer[w.word] == NONE {
@@ -419,13 +419,7 @@ fn (m: mut Memory)->collect(g: Graph, ix: Index) {
                 if result == null {
                     continue
                 }
-                let w: ?StoreWord = m->store_word(
-                    g,
-                    ix,
-                    op.pointer,
-                    op.disp,
-                    g.lane(result).bytes(),
-                )
+                let w: ?StoreWord = m->store_word(g, ix, op.pointer, op.disp, g.lane_bytes(result))
                 if w == null {
                     continue
                 }
@@ -488,11 +482,11 @@ fn (m: mut Memory)->store_word(
     }
     let offset: u64 = ix.place_offset(g, pointer, disp) ?? u64.MAX
     if (
-        bytes == WORD_BYTES
-        && offset % u64(WORD_BYTES) == 0
+        bytes == g.word_bytes()
+        && offset % u64(g.word_bytes()) == 0
         && offset < u64(g.slot_rows()[usize(id)].size)
     ) {
-        return StoreWord{ slot: usize(id), word: usize(offset / u64(WORD_BYTES)) }
+        return StoreWord{ slot: usize(id), word: usize(offset / u64(g.word_bytes())) }
     }
     m.stores[usize(id)].valid = false
     return null
@@ -537,7 +531,7 @@ fn (g: Graph).word_at(ix: Index, pointer: ValueId, disp: u32) ?Place {
         let op: ?Op = ix.op(g, at)
         match op {
             Op.PtrAdd => {
-                let c: ?u64 = ix.constant(g, op.pair[1])
+                let c: ?u64 = ix.step(g, op.pair[1])
                 if c == null {
                     return Place{ root: at, offset: offset }
                 }
@@ -554,7 +548,7 @@ fn (g: Graph).note_read(ix: Index, reads: mut List<Read>, v: ValueId) {
     let op: ?Op = ix.op(g, v)
     match op {
         Op.Load => {
-            if g.lane(v).bytes() != WORD_BYTES {
+            if g.lane_bytes(v) != g.word_bytes() {
                 return
             }
             let word: ?Place = g.word_at(ix, op.pointer, op.disp)
@@ -702,7 +696,7 @@ fn (m: mut Memory)->repeated_reads(g: Graph, p: Payloads, ix: Index) {
             let op: Op = row.op
             match op {
                 Op.Load => {
-                    if row.result == null || g.lane(row.result).bytes() != WORD_BYTES {
+                    if row.result == null || g.lane_bytes(row.result) != g.word_bytes() {
                         continue
                     }
                     let at: ?Place = g.word_at(ix, op.pointer, op.disp)
@@ -733,7 +727,7 @@ fn (m: mut Memory)->repeated_reads(g: Graph, p: Payloads, ix: Index) {
                             mut words,
                             op.pointer,
                             op.disp,
-                            g.lane(op.value).bytes(),
+                            g.lane_bytes(op.value),
                             receipt[0..<receipt.len()],
                         )
                     }
@@ -797,7 +791,10 @@ fn (m: Memory).store_over(
             apart = (
                 to.root == w.root
                 && math::max(to.offset, w.offset) < (u64(1) << 62)
-                && (to.offset + u64(bytes) <= w.offset || w.offset + u64(WORD_BYTES) <= to.offset)
+                && (
+                    to.offset + u64(bytes) <= w.offset
+                    || w.offset + u64(g.word_bytes()) <= to.offset
+                )
             )
         }
         if !apart {
@@ -836,7 +833,7 @@ fn (m: Memory).item_store(
         let op: ?Op = ix.op(g, at)
         match op {
             Op.PtrAdd => {
-                let c: ?u64 = ix.constant(g, op.pair[1])
+                let c: ?u64 = ix.step(g, op.pair[1])
                 if c == null {
                     return null
                 }
@@ -957,7 +954,7 @@ pub fn (ix: Index).read_only_counted(g: Graph, p: Payloads, inputs: u32) List<bo
     var slices = false
     var views = false
     for home in homes {
-        let yes: bool = (home.slice && home.bytes >= 2 * WORD_BYTES) || home.view
+        let yes: bool = (home.slice && home.bytes >= 2 * g.word_bytes()) || home.view
         ok->push(yes)
         slices = slices || (yes && home.slice)
         views = views || (yes && home.view)
@@ -1071,18 +1068,18 @@ fn (ix: Index).counted_uses(g: Graph, inputs: u32, ok: mut List<bool>) {
                 let offset: u32
                 if via == null {
                     pointer = op.pointer
-                    if op.disp != 0 && op.disp != WORD_BYTES {
+                    if op.disp != 0 && op.disp != g.word_bytes() {
                         continue
                     }
                     offset = op.disp
                 } else {
                     match via {
                         Op.PtrAdd => {
-                            if op.disp != 0 || ix.constant(g, via.pair[1]) != u64(WORD_BYTES) {
+                            if op.disp != 0 || ix.constant(g, via.pair[1]) != u64(g.word_bytes()) {
                                 continue
                             }
                             pointer = via.pair[0]
-                            offset = WORD_BYTES
+                            offset = g.word_bytes()
                         }
                         _ => continue
                     }
@@ -1092,7 +1089,7 @@ fn (ix: Index).counted_uses(g: Graph, inputs: u32, ok: mut List<bool>) {
                     continue
                 }
                 let hi = usize(h)
-                if row.result != null && g.lane(row.result).bytes() > homes[hi].bytes - offset {
+                if row.result != null && g.lane_bytes(row.result) > homes[hi].bytes - offset {
                     ok[hi] = false
                 }
                 if offset != 0 && op.disp == 0 {
@@ -1105,7 +1102,7 @@ fn (ix: Index).counted_uses(g: Graph, inputs: u32, ok: mut List<bool>) {
                 let h: u32 = slice_home(slice_of[0..<slice_of.len()], op.pair[0])
                 if h != NONE {
                     let hi = usize(h)
-                    if ix.constant(g, op.pair[1]) != u64(WORD_BYTES) {
+                    if ix.constant(g, op.pair[1]) != u64(g.word_bytes()) {
                         ok[hi] = false
                     }
                     admitted[hi] += 1

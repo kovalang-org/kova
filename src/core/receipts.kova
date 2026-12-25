@@ -169,7 +169,7 @@ fn (ix: mut Index)->valid_item(
                 backing.items != base
                 || backing.count != pair[1]
                 || g.lane(base) != Lane.Ptr
-                || g.lane(pair[1]) != WORD
+                || !g.is_word(g.lane(pair[1]))
             ) {
                 return false
             }
@@ -268,7 +268,7 @@ fn (ix: mut Index)->storage_at(g: Graph, layouts: Layouts, pointer: ValueId) Sto
                     break
                 }
                 let part: ?Projection = ix.receipts.projection(g, at)
-                let bytes: ?u64 = g.const_of(ix, op.pair[1])
+                let bytes: ?u64 = g.step_of(ix, op.pair[1])
                 if bytes == null {
                     if part == null {
                         found = Storage.Opaque
@@ -359,7 +359,9 @@ fn (ix: mut Index)->read_only_input(g: Graph, p: Payloads, desc: Backing) bool {
             if home.slice && delta != 0 {
                 return false
             }
-            if delta + u64(widest) + u64(WORD_BYTES) > u64(home.bytes) {
+            // A step back past the base is a delta near 2^64, so the sum isn't formed.
+            let read: u64 = u64(widest) + u64(g.word_bytes())
+            if read > u64(home.bytes) || delta > u64(home.bytes) - read {
                 return false
             }
             if ix.receipts.read_only == null {
@@ -374,11 +376,11 @@ fn (ix: mut Index)->read_only_input(g: Graph, p: Payloads, desc: Backing) bool {
         let add: ?Op = g.op_of(ix, at)
         match add {
             Op.PtrAdd => {
-                let step: ?u64 = g.const_of(ix, add.pair[1])
+                let step: ?u64 = g.step_of(ix, add.pair[1])
                 if step == null {
                     return false
                 }
-                delta += step
+                delta = delta +% step
                 at = add.pair[0]
             }
             null, _ => return false
@@ -390,7 +392,7 @@ fn (ix: mut Index)->read_only_input(g: Graph, p: Payloads, desc: Backing) bool {
 // Per input home, whether each of its words holds one value for the whole
 // call: a by-value slice copy the body only reads (its address used only as
 // a load's pointer within its extent, a receipt's descriptor base, or
-// projected by 8 to its count word, used only as a load's pointer), or a
+// projected by a word to its count, used only as a load's pointer), or a
 // read-only view or place formal the body writes nothing through.
 fn (ix: mut Index)->find_read_only(g: Graph, p: Payloads) {
     let ok: List<bool> = ix.read_only_inputs(g, p)
@@ -427,7 +429,7 @@ fn (ix: Index).read_only_inputs(g: Graph, p: Payloads) List<bool> {
     var slices = false
     var views = false
     for home in homes {
-        let yes: bool = (home.slice && home.bytes >= 2 * WORD_BYTES) || home.view
+        let yes: bool = (home.slice && home.bytes >= 2 * g.word_bytes()) || home.view
         ok->push(yes)
         slices = slices || (yes && home.slice)
         views = views || (yes && home.view)
@@ -492,12 +494,12 @@ fn (ix: Index).read_only_inputs(g: Graph, p: Payloads) List<bool> {
                 if (
                     h != NO_ITEM
                     && s.offset[usize(row.op.pair[0].index)] == 0
-                    && g.const_of(ix, row.op.pair[1]) == u64(WORD_BYTES)
+                    && g.const_of(ix, row.op.pair[1]) == u64(g.word_bytes())
                     && row.result != null
                     && usize(row.result.index) < lanes
                 ) {
                     s.home[usize(row.result.index)] = h
-                    s.offset[usize(row.result.index)] = u8(WORD_BYTES)
+                    s.offset[usize(row.result.index)] = u8(g.word_bytes())
                 }
             }
             _ => {}
@@ -516,12 +518,12 @@ fn (ix: Index).read_only_inputs(g: Graph, p: Payloads) List<bool> {
                         (
                             row.op.disp != 0
                             && (
-                                row.op.disp != WORD_BYTES
+                                row.op.disp != g.word_bytes()
                                 || s.offset[usize(row.op.pointer.index)] != 0
                             )
                         )
                         || row.op.disp > room
-                        || g.lane(row.result).bytes() > room - row.op.disp
+                        || g.lane_bytes(row.result) > room - row.op.disp
                     ) {
                         ok[usize(h)] = false
                     }

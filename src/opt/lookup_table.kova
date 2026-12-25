@@ -414,13 +414,17 @@ fn (e: mut TableEval)->eval_instruction(g: Graph, p: Payloads, inst: Inst) !Tabl
         Op.Store => {
             let addr: Datum = try (try e->datum(g, op.pointer)).table_address(op.disp)
             let lane: Lane = g.lane(op.value)
-            let at: ?usize = try e.byte_start(addr, lane.bytes())
+            let at: ?usize = try e.byte_start(addr, lane.bytes(g.width))
             if at == null {
                 return TableRefusal.Ineligible
             }
             let value: Datum = try e->datum(g, op.value)
-            try table_put(mut e.bytes[at..<(at + usize(lane.bytes()))], value)
-            e->write_lane(addr, lane.bytes(), lane)
+            try table_put(
+                g.word_bytes(),
+                mut e.bytes[at..<(at + usize(lane.bytes(g.width)))],
+                value,
+            )
+            e->write_lane(addr, lane.bytes(g.width), lane)
             return
         }
         Op.MemCopy => {
@@ -483,7 +487,7 @@ fn (e: mut TableEval)->eval_value(g: Graph, p: Payloads, op: Op, ty: Lane) Datum
             let x: Datum = try e->datum(g, op.pair[0])
             match x {
                 Datum.Address => {
-                    let delta: u64 = try e->number(g, op.pair[1])
+                    let delta: u64 = g.signed_word(try e->number(g, op.pair[1]))
                     if delta > u64(u32.MAX - x.offset) {
                         return TableRefusal.Ineligible
                     }
@@ -494,7 +498,7 @@ fn (e: mut TableEval)->eval_value(g: Graph, p: Payloads, op: Op, ty: Lane) Datum
         }
         Op.Load => {
             let addr: Datum = try (try e->datum(g, op.pointer)).table_address(op.disp)
-            let at: ?usize = try e.byte_start(addr, ty.bytes())
+            let at: ?usize = try e.byte_start(addr, ty.bytes(g.width))
             if at == null {
                 match addr {
                     Datum.Address => {
@@ -509,7 +513,10 @@ fn (e: mut TableEval)->eval_value(g: Graph, p: Payloads, op: Op, ty: Lane) Datum
                     _ => return TableRefusal.Ineligible
                 }
             }
-            let value: Datum = try table_read(e.bytes[at..<(at + usize(ty.bytes()))])
+            let value: Datum = try table_read(
+                g.word_bytes(),
+                e.bytes[at..<(at + usize(ty.bytes(g.width)))],
+            )
             return value.canonical_datum(ty)
         }
         Op.Convert => return try (try e->datum(g, op.value)).table_convert(g.lane(op.value), ty)
@@ -588,7 +595,7 @@ fn (e: mut TableEval)->compare_key(op: Comparison, a: Datum, b: Datum, ty: Lane)
     return TableRefusal.Ineligible
 }
 
-fn table_put(dest: mut []TableByte, value: Datum) !TableRefusal {
+fn table_put(word: u32, dest: mut []TableByte, value: Datum) !TableRefusal {
     match value {
         Datum.Bits => {
             for i in 0..<dest.len() {
@@ -596,7 +603,7 @@ fn table_put(dest: mut []TableByte, value: Datum) !TableRefusal {
             }
         }
         Datum.Text => {
-            if dest.len() != usize(core::WORD_BYTES) {
+            if dest.len() != usize(word) {
                 return TableRefusal.Ineligible
             }
             for i in 0..<dest.len() {
@@ -607,11 +614,11 @@ fn table_put(dest: mut []TableByte, value: Datum) !TableRefusal {
     }
 }
 
-fn table_read(bytes: []TableByte) Datum!TableRefusal {
+fn table_read(word: u32, bytes: []TableByte) Datum!TableRefusal {
     let first: TableByte = bytes[0]
     match first {
         TableByte.TextByte => {
-            if bytes.len() != usize(core::WORD_BYTES) {
+            if bytes.len() != usize(word) {
                 return TableRefusal.Ineligible
             }
             for i, byte in bytes {
@@ -675,6 +682,9 @@ fn (x: Datum).table_convert(from: Lane, to: Lane) Datum!TableRefusal {
 fn table_bits(ty: Lane, bits: u64) u64 {
     if ty == Lane.Bool {
         return bits & 1
+    }
+    if ty == Lane.Ptr {
+        return bits  // a null, or a word already cut to the target's
     }
     return ty.extend(bits)
 }
@@ -796,9 +806,9 @@ fn tabulate(
         home_columns(mut e.written, mut columns)
     } else {
         let first: Lane = sig.result ?? Lane.Bool
-        columns->push(TableLane{ offset: 0, bytes: first.bytes(), lane: first })
+        columns->push(TableLane{ offset: 0, bytes: first.bytes(g.width), lane: first })
         for lane in results {
-            columns->push(TableLane{ offset: 0, bytes: lane.bytes(), lane: lane })
+            columns->push(TableLane{ offset: 0, bytes: lane.bytes(g.width), lane: lane })
         }
     }
     if columns.len() == 0 {
@@ -810,7 +820,7 @@ fn tabulate(
     } else {
         count = usize(top + 2)
     }
-    try rows.cells(home, count, columns[0..<columns.len()], mut cells)
+    try rows.cells(g.word_bytes(), home, count, columns[0..<columns.len()], mut cells)
     return try emit_table(
         g,
         mut p,
@@ -858,6 +868,7 @@ fn (rows: mut TableRows)->sample(e: TableEval, default: bool) {
 }
 
 fn (rows: TableRows).cells(
+    word: u32,
     home: bool,
     count: usize,
     columns: []TableLane,
@@ -873,7 +884,9 @@ fn (rows: TableRows).cells(
                 row = rows.default_bytes[0..<rows.default_bytes.len()]
             }
             for col in columns {
-                cells->push(try table_read(row[usize(col.offset)..<usize(col.offset + col.bytes)]))
+                cells->push(
+                    try table_read(word, row[usize(col.offset)..<usize(col.offset + col.bytes)]),
+                )
             }
         } else {
             let row: [8]Datum
@@ -950,7 +963,7 @@ fn emit_table(
         }
         let lane: Lane
         if text {
-            if col.bytes != core::WORD_BYTES || nonzero {
+            if col.bytes != g.word_bytes() || nonzero {
                 return false
             }
             lane = Lane.Ptr
@@ -960,7 +973,7 @@ fn emit_table(
                 return false
             }
         }
-        if lane.bytes() != col.bytes {
+        if lane.bytes(g.width) != col.bytes {
             return false
         }
         if changes {
@@ -1002,8 +1015,8 @@ fn emit_table(
             let data: core::StaticId = write_column(mut p, texts, cells, width, c, rows, col.bytes)
             let scaled: ValueId
             if col.bytes != 1 {
-                let stride: ValueId = out->emit(core::WORD, Op.Iconst{ bits: u64(col.bytes) })
-                scaled = lane_binary(mut out, core::WORD, Arithmetic.Mul, index, stride)
+                let stride: ValueId = out->emit(g.word(), Op.Iconst{ bits: u64(col.bytes) })
+                scaled = lane_binary(mut out, g.word(), Arithmetic.Mul, index, stride)
             } else {
                 scaled = index
             }
@@ -1083,10 +1096,10 @@ fn table_index(g: mut Graph, source: TableKey, count: usize, clamp: bool) ValueI
     }
     // A key wider than a word is clamped before it is one, as its high bits count.
     let lane: Lane
-    if source.lane.bytes() > core::WORD_BYTES {
+    if source.lane.bytes(g.width) > g.word_bytes() {
         lane = source.lane
     } else {
-        lane = core::WORD
+        lane = g.word()
     }
     if source.lane != lane {
         key = g->emit(lane, Op.Convert{ value: key })
@@ -1099,8 +1112,8 @@ fn table_index(g: mut Graph, source: TableKey, count: usize, clamp: bool) ValueI
         )
         key = g->emit(lane, Op.Select{ cond: inside, yes: key, no: limit })
     }
-    if lane != core::WORD {
-        key = g->emit(core::WORD, Op.Convert{ value: key })
+    if lane != g.word() {
+        key = g->emit(g.word(), Op.Convert{ value: key })
     }
     return key
 }

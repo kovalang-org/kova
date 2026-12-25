@@ -5,6 +5,7 @@ import std
 import std::math
 import std::mem
 import kova_compiler::core
+import kova_compiler::target
 
 // Whether the memory pass may find something in `g`: a copy, or with
 // `all` any load, in a body built without a sanitizer. Without a copy,
@@ -420,7 +421,7 @@ fn (m: MemoryPass).memory_place(g: Graph, ix: Index, pointer: ValueId, disp: u32
                 return MemRoot{ slot: true, id: usize(op.slot.index), offset: offset, .. }
             }
             Op.PtrAdd => {
-                let bits: ?u64 = ix.constant(g, op.pair[1])
+                let bits: ?u64 = ix.step(g, op.pair[1])
                 if bits == null {
                     return MemRoot{ slot: false, id: m.canon[usize(v.index)], offset: offset, .. }
                 }
@@ -700,7 +701,7 @@ fn (m: mut MemoryPass)->lookup(g: Graph, at: MemRoot, ty: Lane, depth: u32) ?Mem
     if !at.exact {
         return null
     }
-    let bytes: i64 = i64(ty.bytes())
+    let bytes: i64 = i64(ty.bytes(g.width))
     let count: usize = m.scope().len()
     try m->spend(count)
     var k: usize = m.entries.len()
@@ -724,7 +725,7 @@ fn (m: mut MemoryPass)->lookup(g: Graph, at: MemRoot, ty: Lane, depth: u32) ?Mem
         match w {
             Content.Value => {
                 let from: Lane = g.lane(w.v)
-                if !e.far && memory_fits(from, shift, ty) {
+                if !e.far && memory_fits(g, from, shift, ty) {
                     if shift == 0 && from == ty {
                         return MemAct.Value{ v: w.v }
                     }
@@ -736,7 +737,7 @@ fn (m: mut MemoryPass)->lookup(g: Graph, at: MemRoot, ty: Lane, depth: u32) ?Mem
                 return null
             }
             Content.Fill => {
-                let bits: ?u64 = fill_bits(ty, w.byte)
+                let bits: ?u64 = fill_bits(ty, w.byte, g.width)
                 if bits == null {
                     return null
                 }
@@ -760,17 +761,17 @@ fn (m: mut MemoryPass)->lookup(g: Graph, at: MemRoot, ty: Lane, depth: u32) ?Mem
     return null
 }
 
-fn memory_fits(from: Lane, shift: u32, ty: Lane) bool {
+fn memory_fits(g: Graph, from: Lane, shift: u32, ty: Lane) bool {
     if from == ty && shift == 0 {
         return true
     }
-    if ty == Lane.Ptr && (shift != 0 || from.bytes() != core::WORD_BYTES) {
+    if ty == Lane.Ptr && (shift != 0 || from.bytes(g.width) != g.word_bytes()) {
         return false
     }
     if from == Lane.Bool || from == Lane.Vec {
         return false
     }
-    return shift + ty.bytes() <= from.bytes()
+    return shift + ty.bytes(g.width) <= from.bytes(g.width)
 }
 
 fn (m: MemoryPass).rereadable(snapshot: bool, bytes: u32, from: MemRoot) bool {
@@ -966,7 +967,7 @@ fn (m: mut MemoryPass)->clobber(
         Op.Store => {
             if !m.promotes(ix, op.pointer) {
                 let at: MemRoot = m.memory_place(g, ix, op.pointer, op.disp)
-                try m->write(at, g.lane(op.value).bytes())
+                try m->write(at, g.lane_bytes(op.value))
             }
         }
         Op.MemFill => {
@@ -1068,7 +1069,7 @@ fn (m: mut MemoryPass)->walk(
                                     m->add(
                                         MemEntry{
                                             root: found.root,
-                                            bytes: ty.bytes(),
+                                            bytes: ty.bytes(g.width),
                                             what: Content.Value{ v: r },
                                             loaded: true,
                                             ..
@@ -1083,7 +1084,7 @@ fn (m: mut MemoryPass)->walk(
                     m->add(
                         MemEntry{
                             root: at,
-                            bytes: ty.bytes(),
+                            bytes: ty.bytes(g.width),
                             what: Content.Value{ v: r },
                             loaded: true,
                             ..
@@ -1096,22 +1097,22 @@ fn (m: mut MemoryPass)->walk(
                     }
                     let at: MemRoot = m.memory_place(g, ix, op.pointer, op.disp)
                     let ty: core::Lane = g.lane(op.value)
-                    try m->write_covered(at, ty.bytes(), true)
+                    try m->write_covered(at, ty.bytes(g.width), true)
                     m->add(
                         MemEntry{
                             root: at,
-                            bytes: ty.bytes(),
+                            bytes: ty.bytes(g.width),
                             what: Content.Value{ v: op.value },
                             ..
                         },
                     )
-                    if ty.unsigned() && ty.bytes() > 1 {
+                    if ty.unsigned() && ty.bytes(g.width) > 1 {
                         let w: ?Widened = memory_widened(g, ix, op.value)
                         if w != null {
                             m->add(
                                 MemEntry{
                                     root: at,
-                                    bytes: g.lane(w.bits).bytes(),
+                                    bytes: g.lane_bytes(w.bits),
                                     what: Content.Value{ v: w.bits },
                                     derived: true,
                                     ..
@@ -1122,7 +1123,7 @@ fn (m: mut MemoryPass)->walk(
                                 m->add(
                                     MemEntry{
                                         root: at,
-                                        bytes: g.lane(x).bytes(),
+                                        bytes: g.lane_bytes(x),
                                         what: Content.Value{ v: x },
                                         derived: true,
                                         ..
@@ -1258,7 +1259,7 @@ fn memory_widened(g: Graph, ix: Index, value: ValueId) ?Widened {
     match from {
         Lane.Bool => return Widened{ bits: bits, source: null }
         Lane.Int => {
-            if from.signed || from.bytes() >= to.bytes() {
+            if from.signed || from.bytes(g.width) >= to.bytes(g.width) {
                 return null
             }
         }
@@ -1273,7 +1274,7 @@ fn memory_widened(g: Graph, ix: Index, value: ValueId) ?Widened {
     }
     let ty: Lane = g.lane(source)
     let signed: bool = !ty.unsigned() && !ty.is_float() && ty != Lane.Bool && ty != Lane.Ptr
-    if ty.bytes() == from.bytes() && (ty.is_float() || signed) {
+    if ty.bytes(g.width) == from.bytes(g.width) && (ty.is_float() || signed) {
         return Widened{ bits: bits, source: source }
     }
     return Widened{ bits: bits, source: null }
@@ -1473,7 +1474,7 @@ fn (m: mut MemoryPass)->written_bytes(g: Graph, ix: Index, slot: usize) []bool i
             match op {
                 Op.Store => {
                     dest = op.pointer
-                    bytes = g.lane(op.value).bytes()
+                    bytes = g.lane_bytes(op.value)
                 }
                 Op.MemFill => {
                     dest = op.dest
@@ -1817,7 +1818,7 @@ fn (m: MemoryPass).lanes_below(
                 return null
             }
             lanes->push(lane)
-            covered += lane.ty.bytes()
+            covered += lane.ty.bytes(g.width)
         }
     }
     if covered * 2 > bytes {
@@ -1853,7 +1854,7 @@ fn (m: mut MemoryPass)->mark(
                 Op.MemFill => slot = ix.slot_root(op.dest)
                 Op.Lifetime => slot = op.slot.index
                 Op.Load => {
-                    let bytes: u32 = g.lane(result_of(inst)).bytes()
+                    let bytes: u32 = g.lane_bytes(result_of(inst))
                     if (
                         ix.slot_root(op.pointer) == null
                         && !m.within(m.memory_place(g, ix, op.pointer, op.disp), bytes)
@@ -1938,7 +1939,7 @@ fn (m: mut MemoryPass)->emit(
     keep: []bool,
     out: mut Graph,
 ) {
-    var w = core::Rewriter.start(mem::replace(mut out, Graph.new()), g, inputs, keep)
+    var w = core::Rewriter.start(mem::replace(mut out, Graph.new(g.width)), g, inputs, keep)
     for b in ix.rpo() {
         w->add_block(g, b, [])
     }
@@ -2436,8 +2437,8 @@ fn memory_literal(ty: Lane, bits: u64) Op {
     return lane_literal(ty, bits)
 }
 
-fn fill_bits(ty: Lane, byte: u8) ?u64 {
-    let bits: u64 = (u64(byte) * 0x0101010101010101) & ty.mask()
+fn fill_bits(ty: Lane, byte: u8, width: target::Width) ?u64 {
+    let bits: u64 = (u64(byte) * 0x0101010101010101) & core::low_mask(ty.bytes(width))
     if ((ty == Lane.Ptr || ty == Lane.Vec) && bits != 0) || (ty == Lane.Bool && bits > 1) {
         return null
     }

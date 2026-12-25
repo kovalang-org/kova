@@ -2,6 +2,7 @@
 //! item, and iterate the occupied storage without copying the array.
 
 import kova_compiler::checked
+import kova_compiler::target
 
 fn (t: mut Types)->lower_run(
     m: checked::Module,
@@ -103,8 +104,9 @@ fn borrowed_owner(
     view: checked::ValueType,
     copied: ?Layout,
     layout: Layout,
+    width: target::Width,
 ) checked::ValueType {
-    if copied != null && !copied.is_pointer() && copied.extent() == layout.extent() {
+    if copied != null && !copied.is_pointer() && copied.extent(width) == layout.extent(width) {
         return view
     }
     return item
@@ -347,16 +349,16 @@ fn (w: mut BodyLowering)->array_fill(
             try w->fill_item(m, plan, address, run.item, element, input, site, loc)
         }
     } else if clears {
-        w->zero_bytes(home, layout.extent())
+        w->zero_bytes(home, layout.extent(w.graph.width))
     } else if stride == 1 && element.is_lane() {
         let value: ValueId = try w->lane_of(STATUS, seed)
         let byte: ValueId = w.graph->emit(STATUS, Op.Convert{ value: value })
         w.graph->effect(Op.MemFill{ disp: 0, dest: home, byte: byte, bytes: u32(count) })
     } else {
-        let zero: ValueId = w.graph->emit(WORD, Op.Iconst{ bits: 0 })
-        let one: ValueId = w.graph->emit(WORD, Op.Iconst{ bits: 1 })
-        let limit: ValueId = w.graph->emit(WORD, Op.Iconst{ bits: count })
-        let head: BlockId = w.graph->block([WORD])
+        let zero: ValueId = w.graph->integer(0)
+        let one: ValueId = w.graph->integer(1)
+        let limit: ValueId = w.graph->integer(count)
+        let head: BlockId = w.graph->block([w.graph.word()])
         let again: BlockId = w.graph->block([])
         let done: BlockId = w.graph->block([])
         w.graph->end(Term.Jump{ to: head, args: w.payloads->add_values([zero]) })
@@ -364,7 +366,7 @@ fn (w: mut BodyLowering)->array_fill(
         let index = ValueId{ index: w.graph.basic(head).params.start }
         let address: ValueId = w->offset_item(home, index, stride)
         try w->fill_item(m, plan, address, run.item, element, input, site, loc)
-        let next: ValueId = w->arithmetic(WORD, Arithmetic.Add, [index, one])
+        let next: ValueId = w->arithmetic(w.graph.word(), Arithmetic.Add, [index, one])
         let more: ValueId = w.graph->emit(
             Lane.Bool,
             Op.Compare{ kind: Comparison.Lt, pair: [next, limit] },
@@ -404,7 +406,7 @@ fn (w: mut BodyLowering)->fill_item(
     }
     let op: CloneApply = try w.types.plan.clone_op(m, ty.source)
     match op {
-        CloneApply.Generated => w->zero_bytes(dest, layout.extent())
+        CloneApply.Generated => w->zero_bytes(dest, layout.extent(w.graph.width))
         _ => {}
     }
     try w->apply_clone(m, plan, op, ty, layout, dest, seed, w->site(m.bodies, loc), site)
@@ -433,7 +435,7 @@ fn (w: mut BodyLowering)->fill_string(
     if inner == null || niche.error != null {
         return LowerFault.BadPlan
     }
-    w->zero_bytes(dest, layout.extent())
+    w->zero_bytes(dest, layout.extent(w.graph.width))
     if seed.value.is_absent() {
         return
     }
@@ -446,7 +448,7 @@ fn (w: mut BodyLowering)->fill_string(
     try w->fill_string(m, plan, dest, payload, inner, input, site)
     if niche == Niche.None {
         w.graph->store(
-            w.graph->operand_at(dest, inner.extent().size),
+            w.graph->operand_at(dest, inner.extent(w.graph.width).size),
             w.graph->constant(Lane.Bool, 1),
         )
     }
@@ -454,8 +456,8 @@ fn (w: mut BodyLowering)->fill_string(
 }
 
 fn (w: mut BodyLowering)->offset_item(base: ValueId, index: ValueId, stride: u32) ValueId {
-    let size: ValueId = w.graph->emit(WORD, Op.Iconst{ bits: u64(stride) })
-    let offset: ValueId = w->arithmetic(WORD, Arithmetic.Mul, [index, size])
+    let size: ValueId = w.graph->integer(u64(stride))
+    let offset: ValueId = w->arithmetic(w.graph.word(), Arithmetic.Mul, [index, size])
     return w.graph->emit(Lane.Ptr, Op.PtrAdd{ pair: [base, offset] })
 }
 
@@ -522,7 +524,7 @@ fn (w: mut BodyLowering)->array_item(
                 w.frames->push(LowerFrame.Expr{ expr: frame.index.index, place: false })
                 return null
             }
-            let index: ValueId = try w->lane_of(WORD, value)
+            let index: ValueId = try w->lane_of(w.graph.word(), value)
             let pointer: ValueId = try w->checked_item(
                 m.bodies,
                 frame.run,
@@ -586,7 +588,7 @@ fn (w: mut BodyLowering)->each_body(
     let items: ValueId = source.items
     let limit: ValueId = source.count
     w->open_loop_text(plan, site)
-    let head: BlockId = w.graph->block([WORD])
+    let head: BlockId = w.graph->block([w.graph.word()])
     let pass: BlockId = w.graph->block([])
     let step: BlockId = w.graph->block([])
     let done: BlockId = w.graph->block([])
@@ -610,8 +612,8 @@ fn (w: mut BodyLowering)->each_body(
     w.graph->begin(pass)
     let index: ValueId
     if each.reversed {
-        let one: ValueId = w.graph->emit(WORD, Op.Iconst{ bits: 1 })
-        index = w->arithmetic(WORD, Arithmetic.Sub, [counter, one])
+        let one: ValueId = w.graph->integer(1)
+        index = w->arithmetic(w.graph.word(), Arithmetic.Sub, [counter, one])
     } else {
         index = counter
     }
@@ -670,7 +672,12 @@ fn (w: mut BodyLowering)->each_body(
             && plain_object(m, plan, value_mode(cell.stored), cell.layout)
             && cell.stored.source == run.item.source
             && try w.same_repr(m, cell.stored, run.item)
-            && plain_snapshot(m, cell.stored.source, cell.layout.extent())
+            && plain_snapshot(
+                m,
+                cell.stored.source,
+                cell.layout.extent(w.graph.width),
+                w.graph.width,
+            )
         ) {
             w.graph->effect(
                 Op.MemCopy{
@@ -678,7 +685,7 @@ fn (w: mut BodyLowering)->each_body(
                     from_disp: 0,
                     dest: address,
                     source: pointer,
-                    bytes: cell.layout.extent().size,
+                    bytes: cell.layout.extent(w.graph.width).size,
                     snapshot: true,
                 },
             )
@@ -721,7 +728,7 @@ fn (w: mut BodyLowering)->each_end(
     if w->begin_step(loop.step) {
         let next: ValueId
         if step_by != null {
-            next = w->arithmetic(WORD, Arithmetic.Add, [index, step_by])
+            next = w->arithmetic(w.graph.word(), Arithmetic.Add, [index, step_by])
         } else {
             next = index
         }
@@ -736,9 +743,9 @@ fn (w: mut BodyLowering)->each_end(
 fn (w: mut BodyLowering)->run_count(run: RunLayout, base: ValueId) ValueId {
     let count: ?u64 = run.inline_count
     if count != null {
-        return w.graph->emit(WORD, Op.Iconst{ bits: count })
+        return w.graph->integer(count)
     }
-    return w.graph->read_at(WORD, base, run.count_offset)
+    return w.graph->read_at(w.graph.word(), base, run.count_offset)
 }
 
 fn (w: mut BodyLowering)->run_items(run: RunLayout, base: ValueId) ValueId {

@@ -3,10 +3,21 @@
 //! frames, so one capacity check before popping covers every push.
 
 import kova_compiler::checked
+import kova_compiler::target
 
 const WALK_INPUTS: [4]Lane = [Lane.Ptr, Lane.Ptr, Lane.Ptr, Lane.Ptr]
-const VISIT_INPUTS: [5]Lane = [Lane.Ptr, Lane.Ptr, Lane.Ptr, WORD, Lane.Ptr]
-const HASH_VISIT: [5]Lane = [Lane.Ptr, Lane.Ptr, WIDE, WORD, Lane.Ptr]
+
+// A visit takes four operands and its site.
+const VISIT_INPUTS: u32 = 5
+
+fn visit_inputs(width: target::Width) [5]Lane {
+    return [Lane.Ptr, Lane.Ptr, Lane.Ptr, word_lane(width), Lane.Ptr]
+}
+
+fn hash_visit(width: target::Width) [5]Lane {
+    return [Lane.Ptr, Lane.Ptr, WIDE, word_lane(width), Lane.Ptr]
+}
+
 // A cell of a frame or of the stack's head holds an address, a count or a
 // hash, which is 64 bits on every target.
 const WALK_CELL: u32 = 8
@@ -37,7 +48,7 @@ fn (w: mut BodyLowering)->lower_runner(
     calls: mut Prototypes,
 ) Signature!LowerFault {
     let sig: Signature = runner.runner_signature()
-    let lanes: [5]Lane = runner.visit_inputs()
+    let lanes: [5]Lane = runner.visit_inputs(w.graph.width)
     let proto: u32 = calls->scalar_prototype(lanes[0..<4], runner.walk_result(), false)
     w.graph->start(WALK_INPUTS[0..<usize(sig.inputs)])
     w.graph.sanitizer = sanitizer
@@ -67,12 +78,12 @@ fn (w: mut BodyLowering)->runner_graph(kind: RecipeRunner, prototype: u32) ?Valu
     w.graph->walk_write_word(stack, WALK_CAPACITY, u64(WALK_INLINE))
     w.graph->walk_push(stack, [entry_input(0), entry_input(1), second, w.graph->integer(0)])
     w.graph->close(head)
-    let n: ValueId = w.graph->load(WORD, stack, WALK_COUNT)
+    let n: ValueId = w.graph->load(w.graph.word(), stack, WALK_COUNT)
     let pop: BlockId = w.graph->block([])
     let empty: ValueId = w.graph->compare(Comparison.Eq, n, w.graph->integer(0))
     w.graph->end(Term.Branch{ cond: empty, yes: done, no: pop })
     w.graph->begin(pop)
-    let cap: ValueId = w.graph->load(WORD, stack, WALK_CAPACITY)
+    let cap: ValueId = w.graph->load(w.graph.word(), stack, WALK_CAPACITY)
     let grow: BlockId = w.graph->block([])
     let ready: BlockId = w.graph->block([])
     w.graph->end(Term.Branch{ cond: w.graph->compare(Comparison.Eq, n, cap), yes: grow, no: ready })
@@ -87,7 +98,7 @@ fn (w: mut BodyLowering)->runner_graph(kind: RecipeRunner, prototype: u32) ?Valu
         stack,
         w.graph->load(Lane.Ptr, frame, WALK_CELL),
         w.graph->load(lane, frame, 2 * WALK_CELL),
-        w.graph->load(WORD, frame, 3 * WALK_CELL),
+        w.graph->load(w.graph.word(), frame, 3 * WALK_CELL),
     ])
     let call: CallId = w.payloads->add_call(CallRow{ args: args, prototype: prototype, .. })
     let invoke = Op.CallIndirect{ code: code, call: call }
@@ -177,7 +188,7 @@ fn (g: mut Graph)->walk_frame(stack: ValueId, index: ValueId) ValueId {
 }
 
 fn (g: mut Graph)->walk_push(stack: ValueId, words: [4]ValueId) {
-    let n: ValueId = g->load(WORD, stack, WALK_COUNT)
+    let n: ValueId = g->load(g.word(), stack, WALK_COUNT)
     let frame: ValueId = g->walk_frame(stack, n)
     for i, word in words {
         g->walk_write(frame, u32(i) * WALK_CELL, word)
@@ -319,8 +330,8 @@ fn (g: mut Graph)->visit_run(turn: VisitTurn, hidden: u32) {
         return
     }
     let resumed: ValueId = g->compare(Comparison.Ne, entry_input(3), g->integer(0))
-    let n: ValueId = g->emit(WORD, Op.Convert{ value: resumed })
-    let old: ValueId = g->read(WORD, depth)
+    let n: ValueId = g->emit(g.word(), Op.Convert{ value: resumed })
+    let old: ValueId = g->read(g.word(), depth)
     let count: ValueId = g->arith(Arithmetic.Mul, n, g->integer(u64(hidden)))
     g->walk_write(depth, 0, g->arith(Arithmetic.Sub, old, count))
 }
@@ -336,7 +347,7 @@ fn (g: mut Graph)->visit_item(
 ) {
     let depth: ?ValueId = turn.depth
     if depth != null && hidden != 0 {
-        let old: ValueId = g->read(WORD, depth)
+        let old: ValueId = g->read(g.word(), depth)
         g->walk_write(depth, 0, g->arith(Arithmetic.Add, old, g->integer(u64(hidden))))
     }
     g->visit_keep(turn, child, a, b, WalkCursor.Item{ index: next }, keep)
@@ -352,10 +363,10 @@ fn (w: mut BodyLowering)->link_std(turn: ?VisitTurn, hidden: u32) ?ValueId {
     if depth == null && hidden == 0 {
         return null
     }
-    let at: ValueId = w.graph->storage(TRACE_RUN_BYTES, WORD_BYTES)
+    let at: ValueId = w.graph->storage(w.graph.words(TRACE_RUN), w.graph.word_bytes())
     var n: ValueId = w.graph->integer(u64(hidden))
     if depth != null {
-        n = w.graph->arith(Arithmetic.Add, w->read(WORD, depth), n)
+        n = w.graph->arith(Arithmetic.Add, w->read(w.graph.word(), depth), n)
     }
     w->runtime_value(null, runtime("trace_enter_run"), [at, n])
     return at
@@ -374,7 +385,7 @@ struct RunLoop {
 }
 
 fn (w: mut BodyLowering)->begin_run(count: ValueId) RunLoop {
-    let head: BlockId = w.graph->block([WORD])
+    let head: BlockId = w.graph->block([w.graph.word()])
     let body: BlockId = w.graph->block([])
     let done: BlockId = w.graph->block([])
     w->jump_with(head, w.graph->integer(0))
@@ -419,11 +430,11 @@ fn (p: Plan).recipe_visit(kind: RecipeRunner, recipe: u32) ?u32 {
 
 // A hash visit gives its answer to the parent through the stack, while
 // its runner returns that answer directly to the stub.
-fn (runner: RecipeRunner).visit_inputs() [5]Lane {
+fn (runner: RecipeRunner).visit_inputs(width: target::Width) [5]Lane {
     if runner == RecipeRunner.Hash {
-        return HASH_VISIT
+        return hash_visit(width)
     }
-    return VISIT_INPUTS
+    return visit_inputs(width)
 }
 
 fn (runner: RecipeRunner).entry_signature() Signature {
@@ -476,14 +487,18 @@ pub fn (v: mut VerifyInputs)->bind_value_walks(p: Plan, names: mut Bindings) {
         let row: u32 = p.runner_entry(runner)
         v.entries->put(row, id)
         v.entry_count = row + 1
-        v->bind_runtime("walk_stack_resize", [Lane.Ptr, WORD, WORD, Lane.Ptr], Lane.Ptr)
+        v->bind_runtime(
+            "walk_stack_resize",
+            [Lane.Ptr, word_lane(v.width), word_lane(v.width), Lane.Ptr],
+            Lane.Ptr,
+        )
     }
     for i, visit in p.visits.every() {
         if visit.runner == RecipeRunner.Display {
             break
         }
         names->add(BindingSpace.Private, VISIT_SCOPE, visit.name)
-        let inputs: [5]Lane = visit.runner.visit_inputs()
+        let inputs: [5]Lane = visit.runner.visit_inputs(v.width)
         let id: u32 = v.shapes->scalar_prototype(inputs[0..<4], visit.runner.walk_result(), false)
         let row: u32 = p.visit_base() + u32(i)
         v.entries->put(row, id)
@@ -511,7 +526,7 @@ pub fn (w: mut BodyLowering)->lower_value_walk(
     }
     let visit: RecipeVisit = p.visits.at(row - p.visit_base())
     let kind: RecipeRunner = visit.runner
-    let lanes: [5]Lane = kind.visit_inputs()
+    let lanes: [5]Lane = kind.visit_inputs(w.graph.width)
     let sig = Signature{ inputs: 5, result: kind.walk_result() }
     w.graph->start(lanes)
     w.graph.sanitizer = p.settings.sanitizer

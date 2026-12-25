@@ -137,7 +137,7 @@ struct NativeBackend {
 }
 
 struct ImageBuild {
-    rules: mir::Rules,
+    rules: ?mir::Rules,
     out: image::Packet<image::Image>,
     pool: mir::Constants,
     release: bool,
@@ -179,14 +179,14 @@ struct WrittenStart {
     seeds: bool,
 }
 
-pub fn NativePipeline.new() NativePipeline {
+pub fn NativePipeline.new(width: target::Width) NativePipeline {
     return NativePipeline{
-        physical: core::Graph.new(),
+        physical: core::Graph.new(width),
         transported: List<NativeTransport>.new(),
-        plan: core::Plan.new(),
-        lower: core::BodyLowering.new(),
+        plan: core::Plan.new(width),
+        lower: core::BodyLowering.new(width),
         native: NativeBackend{
-            inputs: core::VerifyInputs.new(),
+            inputs: core::VerifyInputs.new(width),
             bindings: core::Bindings.new(),
             index: core::Index.new(),
             selector: mir::Selector.new(),
@@ -610,7 +610,7 @@ fn (w: mut NativePipeline)->compile_private(
         panic("an admitted body lost its prototype")
     }
     let shape: core::Shape = w.plan.shapes.shape(logical)
-    let recipe: ?core::EntryRecipe = core::entry_recipe(m, f)
+    let recipe: ?core::EntryRecipe = core::entry_recipe(m, f, w.plan.width)
     let generated: bool!core::LowerFault = w.lower->handoff_body(w.plan, job)
     if generated.error != null {
         return NativeFault.Lower{ row: row, fault: generated.error }
@@ -797,7 +797,7 @@ fn (settings: NativeSettings).image_build() ImageBuild {
     var out: ImageBuild = settings.new_image()
     let config: ?core::Config = settings.optimise
     if settings.verify_lowered && (config != null || settings.pack_passes != null) {
-        out.demand.audit = PassAudit.new()
+        out.demand.audit = PassAudit.new(settings.build_for.width())
     }
     if settings.llvm {
         return out
@@ -807,8 +807,9 @@ fn (settings: NativeSettings).image_build() ImageBuild {
     return out
 }
 
-// The processor's selection rules, with the C convention of the target.
-fn (settings: NativeSettings).rules() mir::Rules {
+// The processor's selection rules, with the C convention of the target. Null where no code is
+// selected: an image's bodies then end as the graphs that were verified.
+fn (settings: NativeSettings).rules() ?mir::Rules {
     let t: target::Target = settings.build_for
     match t.arch {
         target::Arch.X8664 => {
@@ -827,17 +828,24 @@ fn (settings: NativeSettings).rules() mir::Rules {
                 target::Os.Windows, target::Os.Browser => panic("no code is made for ${t}")
             }
         }
-        // It has no registers to select for: the browser gets its own code generator.
-        target::Arch.Wasm => panic("no code is made for ${t}")
+        // It has no registers to select for.
+        target::Arch.Wasm => return null
     }
 }
 
 fn (settings: NativeSettings).new_image() ImageBuild {
     let plan: core::PlanSettings = settings.plan
+    let rules: ?mir::Rules = settings.rules()
+    let pointer: u16
+    if rules == null {
+        pointer = 0  // nothing links the data of an image without code
+    } else {
+        pointer = link::pointer_fixup(settings.build_for.arch)
+    }
     return ImageBuild{
-        rules: settings.rules(),
+        rules: rules,
         out: image::Packet<image::Image>.new(image::Image.new()),
-        pool: mir::Constants.new(link::pointer_fixup(settings.build_for.arch)),
+        pool: mir::Constants.new(pointer),
         release: plan.release,
         system_link: plan.system_link,
         library: plan.library,
@@ -870,8 +878,9 @@ fn (w: mut NativePipeline)->plan_image(
 fn (b: mut NativeBackend)->begin_image(record_graphs: bool, settings: NativeSettings) {
     b.events->clear()
     b.ir = null
-    if settings.llvm {
-        b.ir = llvm::Module.new(settings.rules().convention)
+    let rules: ?mir::Rules = settings.rules()
+    if settings.llvm && rules != null {
+        b.ir = llvm::Module.new(rules.convention)
     }
     b.record_graphs = record_graphs
     b.inputs->reset()
@@ -890,7 +899,7 @@ fn (b: mut NativeBackend)->bind_private_targets(
     m: checked::Module,
 ) core::CallTargets {
     var targets = core::CallTargets.new()
-    var types = core::Types.new()
+    var types = core::Types.new(p.width)
     for i, job in p.entry_rows() {
         let row = u32(i)
         let f: checked::Function = planned_function(p, m, job.function)
@@ -1031,7 +1040,7 @@ fn (b: mut NativeBackend)->compile_start(
     out: mut ImageBuild,
 ) !NativeFault {
     let id: u32 = main.shape
-    var g = core::Graph.new()
+    var g = core::Graph.new(b.inputs.width)
     var p = core::Payloads.new()
     main.spec.lower(
         main.result,
@@ -1043,7 +1052,7 @@ fn (b: mut NativeBackend)->compile_start(
         mut g,
         mut p,
     )
-    var physical = core::Graph.new()
+    var physical = core::Graph.new(b.inputs.width)
     let graph: core::Graph
     if b.verify_lowered {
         try b->verify_logical(
@@ -1232,7 +1241,7 @@ fn (b: mut NativeBackend)->inline_operators(
     out: mut ImageBuild,
 ) bool!NativeFault {
     let caller = opt::Caller{ inputs: sig.inputs, formals: shape.params.count, .. }
-    var next = core::Graph.new()
+    var next = core::Graph.new(b.inputs.width)
     var splice = opt::Inline.new()
     var graft = opt::InlineCounts{ .. }
     if (
@@ -1344,7 +1353,27 @@ fn (b: mut NativeBackend)->emit_verified_core(
     try b->emit_selected(work.graph, work.payloads, id, space, row, key, effort, mut out)
 }
 
-// Selects, allocates and encodes a verified graph.
+// The image counts and orders its bodies, so one without code is in it as a name.
+fn name_without_code(
+    packet: mut image::Packet<image::Image>,
+    scope: []u8,
+    name: []u8,
+) !image::WireError {
+    let global: image::Name = try packet->name(scope, name)
+    let section = image::Section{ permissions: image::Permissions.Code, .. }
+    let symbol = image::Symbol{
+        linkage: image::Linkage.Global{
+            definition: image::Definition{
+                name: global,
+                range: image::Range{ section: 0, size: 0, .. },
+            },
+        },
+        ..
+    }
+    try packet.rows->append_fragment([section], [symbol], [], [], false)
+}
+
+// Selects, allocates and encodes a verified graph, if the target has code to select.
 fn (b: mut NativeBackend)->emit_selected(
     g: core::Graph,
     payloads: core::Payloads,
@@ -1364,6 +1393,14 @@ fn (b: mut NativeBackend)->emit_selected(
         let symbol: core::BindingName = b.bindings.name(space, row)
         scope = b.bindings.text_of(symbol.scope)
         name = b.bindings.text_of(symbol.spelling)
+    }
+    let rules: ?mir::Rules = out.rules
+    if rules == null {
+        let named: !image::WireError = name_without_code(mut out.out, scope, name)
+        if named.error != null {
+            return NativeFault.PackWire{ fault: named.error }
+        }
+        return
     }
     if b.ir != null {
         let exported: bool = space == core::BindingSpace.Callbacks && row >= b.inputs.callbacks
@@ -1434,7 +1471,7 @@ fn (b: mut NativeBackend)->emit_selected(
         selection,
         entry,
         emitted_shapes,
-        out.rules,
+        rules,
         options,
         hot,
         mut b.selected,
@@ -1446,7 +1483,7 @@ fn (b: mut NativeBackend)->emit_selected(
         mode = mir::Mode.Fast
     }
     let emitted: u32!mir::EmitError
-    if out.rules.isa == mir::Isa.X8664 {
+    if rules.isa == mir::Isa.X8664 {
         emitted = b.emitter->x86_fragment(
             g,
             payloads,

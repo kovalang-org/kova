@@ -2,6 +2,7 @@
 //! callable operands use the same typed installation for it.
 
 import kova_compiler::checked
+import kova_compiler::target
 
 fn (w: mut BodyLowering)->display_operand(
     m: checked::Module,
@@ -32,7 +33,7 @@ fn (w: mut BodyLowering)->display_operand(
                 return Form.Display.unsupported()
             }
             // The incoming address belongs to the caller, not to the formal.
-            let extent: Extent = layout.as_extent()
+            let extent: Extent = layout.as_extent(w.graph.width)
             let dest = Layout.Object{ extent: extent }
             let home: ValueId = w->reserve(formal, dest)
             let copy = ViewCopy{ dest: home, source: source }
@@ -80,7 +81,7 @@ fn (w: mut BodyLowering)->install_copy_view(
         if extent.error != null || held.error != null || extent == null || held == null {
             return LowerFault.BadPlan
         }
-        if field.indirect_ || extent != held.extent() {
+        if field.indirect_ || extent != held.extent(w.graph.width) {
             return Form.CopyViewInstall.unsupported()
         }
         let offset: u64 = align_to(head.end, extent.align)
@@ -132,13 +133,20 @@ fn (w: mut BodyLowering)->install_view_member(
     let fields: ?checked::Run<checked::Field> = owner_view_fields(m, ty)
     if fields != null {
         if fields.count != 0 {
-            pending->push(ViewCopyFields{ copy: copy, fields: fields, record: layout.extent(), .. })
+            pending->push(
+                ViewCopyFields{
+                    copy: copy,
+                    fields: fields,
+                    record: layout.extent(w.graph.width),
+                    ..
+                },
+            )
         }
         return
     }
     if ty.source == checked::STRING {
         if ty.mode == checked::Mode.Value {
-            w->copy_bytes(copy.dest, copy.source, layout.as_extent())
+            w->copy_bytes(copy.dest, copy.source, layout.as_extent(w.graph.width))
         } else {
             w->install_string_view(copy.dest, copy.source)
         }
@@ -175,7 +183,7 @@ fn (w: mut BodyLowering)->copy_view_storage(
     var at: checked::ValueType = ty
     var held: ValueLayout = layout
     var tags = List<u32>.new()
-    for at.source.is_optional() && held.extent().size <= u64(INLINE_BYTES) {
+    for at.source.is_optional() && held.extent(w.graph.width).size <= u64(INLINE_BYTES) {
         let payload = checked::ValueType{ source: at.source.item(), mode: at.mode }
         let niche: Niche!PlanFault = w.types.plan.niche(m, payload)
         let item: ?ValueLayout!PlanFault = w.types.plan.value_layout(m, payload)
@@ -186,12 +194,12 @@ fn (w: mut BodyLowering)->copy_view_storage(
             break
         }
         if niche == Niche.None {
-            tags->push(u32(item.extent().size))
+            tags->push(u32(item.extent(w.graph.width).size))
         }
         at = payload
         held = item
     }
-    let extent: Extent = held.as_extent()
+    let extent: Extent = held.as_extent(w.graph.width)
     match held {
         ValueLayout.Unit => {}
         ValueLayout.Lane => w->copy_lane(copy.dest, copy.source, 0, held.lane)
@@ -211,12 +219,16 @@ fn (w: mut BodyLowering)->copy_view_storage(
 
 // A String view borrows the bytes, not their allocation.
 fn (w: mut BodyLowering)->install_string_view(dest: ValueId, source: ValueId) {
-    w->copy_bytes(dest, source, Extent{ size: STRING_CAP_OFFSET, alignment: WORD_BYTES })
-    let zero: ValueId = w.graph->emit(WORD, Op.Iconst{ bits: 0 })
-    w.graph->write_at(dest, STRING_CAP_OFFSET, zero)
+    w->copy_bytes(
+        dest,
+        source,
+        Extent{ size: w.graph.words(STRING_CAPACITY), alignment: w.graph.word_bytes() },
+    )
+    let zero: ValueId = w.graph->integer(0)
+    w.graph->write_at(dest, w.graph.words(STRING_CAPACITY), zero)
 }
 
-fn (layout: ValueLayout).as_extent() Extent {
-    let bytes: checked::Layout = layout.extent()
+fn (layout: ValueLayout).as_extent(width: target::Width) Extent {
+    let bytes: checked::Layout = layout.extent(width)
     return Extent{ size: u32(bytes.size), alignment: u32(bytes.align) }
 }

@@ -6,6 +6,7 @@
 
 import std
 import kova_compiler::checked
+import kova_compiler::target
 
 // A splice can introduce an array receipt into a caller that had none.
 // Supply the image's array layouts before any caller (including a closure)
@@ -163,10 +164,10 @@ pub enum EntryRecipe {
 
 // The recipe that replaces `f`'s declaration, in the order Plan tries
 // them, or null when `f` has its declaration's body.
-pub fn entry_recipe(m: checked::Module, f: checked::Function) ?EntryRecipe {
+pub fn entry_recipe(m: checked::Module, f: checked::Function, width: target::Width) ?EntryRecipe {
     let name: []u8 = m.text(f.name)
     let locals: []checked::Local = m.bodies.local_run(m.bodies.body(f.body).locals)
-    let leaf: ?EntryRecipe = leaf_recipe(m, f, name, locals)
+    let leaf: ?EntryRecipe = leaf_recipe(m, f, name, locals, width)
     if leaf != null {
         return leaf
     }
@@ -195,7 +196,7 @@ pub fn entry_recipe(m: checked::Module, f: checked::Function) ?EntryRecipe {
         if ret.is_optional() && ret.item().is_int() {
             let kind: ?Arithmetic = checked_kind(name)
             if kind != null {
-                return EntryRecipe.CheckedMath{ kind: kind, lane: int_lane(ret.item()) }
+                return EntryRecipe.CheckedMath{ kind: kind, lane: int_lane(ret.item(), width) }
             }
         }
     }
@@ -218,8 +219,8 @@ fn checked_kind(name: []u8) ?Arithmetic {
     return null
 }
 
-fn int_lane(ty: checked::Type) Lane {
-    return Lane.Int{ bits: ty.bits(WIDTH), signed: ty.is_signed() }
+fn int_lane(ty: checked::Type, width: target::Width) Lane {
+    return Lane.Int{ bits: ty.bits(width), signed: ty.is_signed() }
 }
 
 // An intrinsic body: no Kova body, only lanes in and a lane out.
@@ -228,6 +229,7 @@ fn leaf_recipe(
     f: checked::Function,
     name: []u8,
     locals: []checked::Local,
+    width: target::Width,
 ) ?EntryRecipe {
     if f.generic {
         return null
@@ -274,7 +276,7 @@ fn leaf_recipe(
         if !shape.is_lanes() {
             return null
         }
-        let lane: ?Lane = scalar_lane(shape.lane())
+        let lane: ?Lane = scalar_lane(shape.lane(), width)
         let op: ?VectorOp = vector_op(String.over(name), f.runtime == checked::Runtime.Lanes)
         if op == null || lane == null {
             return null
@@ -298,7 +300,7 @@ fn leaf_recipe(
             if f.params != 2 {
                 return null
             }
-            let lane: ?Lane = scalar_lane(locals[0].type)
+            let lane: ?Lane = scalar_lane(locals[0].type, width)
             if lane == null || !lane.is_int() {
                 return null
             }
@@ -310,7 +312,7 @@ fn leaf_recipe(
                 if f.params != op.arity() {
                     return null
                 }
-                let lane: ?Lane = scalar_lane(locals[0].type)
+                let lane: ?Lane = scalar_lane(locals[0].type, width)
                 if lane == null {
                     return null
                 }
@@ -415,10 +417,18 @@ pub struct RecipeEntry {
 // integer; any other intrinsic's, from its declaration, one
 // lane per scalar formal taken by value and an address for any other. Null for a result
 // that is not one lane.
-pub fn recipe_entry(m: checked::Module, f: checked::Function, recipe: EntryRecipe) ?RecipeEntry {
+pub fn recipe_entry(
+    m: checked::Module,
+    f: checked::Function,
+    recipe: EntryRecipe,
+    width: target::Width,
+) ?RecipeEntry {
     match recipe {
         EntryRecipe.Os => {
-            return RecipeEntry{ inputs: recipe.row.inputs(), result: recipe.row.result_lane() }
+            return RecipeEntry{
+                inputs: recipe.row.inputs(width),
+                result: recipe.row.result_lane(width),
+            }
         }
         EntryRecipe.CheckedMath => {
             var inputs = List<Lane>.new()
@@ -445,7 +455,7 @@ pub fn recipe_entry(m: checked::Module, f: checked::Function, recipe: EntryRecip
         return null
     }
     for local in locals[0..<usize(f.params)] {
-        let lane: ?Lane = scalar_lane(local.type)
+        let lane: ?Lane = scalar_lane(local.type, width)
         if lane == null || local.by_ref {
             inputs->push(Lane.Ptr)
         } else {
@@ -456,7 +466,7 @@ pub fn recipe_entry(m: checked::Module, f: checked::Function, recipe: EntryRecip
     if ret == null || ret.is_lanes() || ret.is_optional() {
         return RecipeEntry{ inputs: own inputs, result: null }
     }
-    let result: ?Lane = scalar_lane(ret)
+    let result: ?Lane = scalar_lane(ret, width)
     if result == null {
         return null
     }
@@ -539,11 +549,14 @@ fn (w: mut BodyLowering)->recipe_body(
             let hi: ValueId = w->arithmetic(WIDE, Arithmetic.MulHigh, pair)
             let lo: ValueId = w->arithmetic(WIDE, Arithmetic.Mul, pair)
             w->write(entry_input(0), lo)
-            w.graph->write_at(entry_input(0), WIDE.bytes(), hi)
+            w.graph->write_at(entry_input(0), WIDE.fixed_bytes(), hi)
             return null
         }
         EntryRecipe.BitCount => {
-            return w.graph->emit(WORD, Op.BitCount{ kind: recipe.kind, value: entry_input(0) })
+            return w.graph->emit(
+                w.graph.word(),
+                Op.BitCount{ kind: recipe.kind, value: entry_input(0) },
+            )
         }
         EntryRecipe.Rotate => {
             let kind: Arithmetic
@@ -594,26 +607,29 @@ fn (w: mut BodyLowering)->find_byte(position: bool, site: ValueId) ?ValueId {
     let first: u32
     if position {
         first = 1
-        w->zero_bytes(entry_input(0), Extent{ size: 2 * WORD_BYTES, alignment: WORD_BYTES })
+        w->zero_bytes(
+            entry_input(0),
+            Extent{ size: 2 * w.graph.word_bytes(), alignment: w.graph.word_bytes() },
+        )
     } else {
         first = 0
     }
     let run: [2]ValueId = w->text_lanes(entry_input(first))
     let byte: ValueId = entry_input(first + 1)
     let short: BlockId = w.graph->block([])
-    let head: BlockId = w.graph->block([WORD])
+    let head: BlockId = w.graph->block([w.graph.word()])
     let compare: BlockId = w.graph->block([])
     let found: BlockId = w.graph->block([])
     let next: BlockId = w.graph->block([])
     let call: BlockId = w.graph->block([])
     let far: BlockId = w.graph->block([])
-    let hit: BlockId = w.graph->block([WORD])
+    let hit: BlockId = w.graph->block([w.graph.word()])
     let miss: BlockId = w.graph->block([])
-    let most: ValueId = w.graph->constant(WORD, FIND_IN_PLACE)
+    let most: ValueId = w.graph->integer(FIND_IN_PLACE)
     let long: ValueId = w.graph->compare(Comparison.Gt, run[1], most)
     w.graph->end(Term.Branch{ cond: long, yes: call, no: short })
     w.graph->begin(short)
-    w->jump_with(head, w.graph->constant(WORD, 0))
+    w->jump_with(head, w.graph->integer(0))
     w.graph->begin(head)
     let i = ValueId{ index: w.graph.basic(head).params.start }
     let within: ValueId = w.graph->compare(Comparison.Lt, i, run[1])
@@ -623,12 +639,16 @@ fn (w: mut BodyLowering)->find_byte(position: bool, site: ValueId) ?ValueId {
     let same: ValueId = w.graph->compare(Comparison.Eq, item, byte)
     w.graph->end(Term.Branch{ cond: same, yes: found, no: next })
     w.graph->begin(next)
-    let one: ValueId = w.graph->constant(WORD, 1)
-    w->jump_with(head, w->arithmetic(WORD, Arithmetic.Add, [i, one]))
+    let one: ValueId = w.graph->integer(1)
+    w->jump_with(head, w->arithmetic(w.graph.word(), Arithmetic.Add, [i, one]))
     w.graph->begin(found)
     w->jump_with(hit, i)
     w.graph->begin(call)
-    let at: ?ValueId = w->runtime_value(WORD, runtime("find_byte"), [run[0], run[1], byte, site])
+    let at: ?ValueId = w->runtime_value(
+        w.graph.word(),
+        runtime("find_byte"),
+        [run[0], run[1], byte, site],
+    )
     if at == null {
         panic("a byte search without its position")
     }
@@ -639,7 +659,7 @@ fn (w: mut BodyLowering)->find_byte(position: bool, site: ValueId) ?ValueId {
     w.graph->begin(hit)
     if position {
         w->write(entry_input(0), ValueId{ index: w.graph.basic(hit).params.start })
-        w->set_optional_tag(entry_input(0), WORD_BYTES)
+        w->set_optional_tag(entry_input(0), w.graph.word_bytes())
         w.graph->end(Term.Ret{ value: null })
     } else {
         w.graph->end(Term.Ret{ value: w.graph->constant(Lane.Bool, 1) })
@@ -760,7 +780,7 @@ fn (w: mut BodyLowering)->scalar_math(op: MathOp, lane: Lane, args: [3]ValueId) 
         return called
     }
     let raw: Lane = lane.float_bits()
-    let sign: u64 = u64(1) << u64(lane.bytes() * 8 - 1)
+    let sign: u64 = u64(1) << u64(lane.fixed_bytes() * 8 - 1)
     let bits: ValueId = w.graph->emit(raw, Op.Bitcast{ value: x })
     let low: ValueId = w.graph->emit(raw, Op.Iconst{ bits: sign - 1 })
     let magnitude: ValueId = w->arithmetic(raw, Arithmetic.BitAnd, [bits, low])
@@ -798,8 +818,8 @@ fn (w: mut BodyLowering)->scalar_math(op: MathOp, lane: Lane, args: [3]ValueId) 
 // checks the run holds exactly the integer's bytes.
 fn (w: mut BodyLowering)->endian(read: bool, big: bool, lane: Lane) ?ValueId {
     if read {
-        let count: ValueId = w.graph->read_at(WORD, entry_input(0), WORD_BYTES)
-        w->inherited_check(Predicate.ByteOrder{ count: count, width: u8(lane.bytes()) })
+        let count: ValueId = w.graph->read_at(w.graph.word(), entry_input(0), w.graph.word_bytes())
+        w->inherited_check(Predicate.ByteOrder{ count: count, width: u8(lane.fixed_bytes()) })
         let bits: ValueId = w->read(lane, w->read(Lane.Ptr, entry_input(0)))
         if big {
             return w.graph->emit(lane, Op.ByteSwap{ value: bits })
@@ -860,19 +880,19 @@ fn (w: mut BodyLowering)->os_body(row: OsRow, entry: RecipeEntry, site: ValueId)
 fn (w: mut BodyLowering)->string_grow(callee: u32, push: bool, site: ValueId) {
     let s: ValueId = entry_input(0)
     let arg: ValueId = entry_input(1)
-    let len: ValueId = w.graph->read_at(WORD, s, WORD_BYTES)
-    let cap: ValueId = w.graph->read_at(WORD, s, 2 * WORD_BYTES)
+    let len: ValueId = w.graph->read_at(w.graph.word(), s, w.graph.word_bytes())
+    let cap: ValueId = w.graph->read_at(w.graph.word(), s, 2 * w.graph.word_bytes())
     let n: ValueId
     let from: ValueId
     if push {
-        n = w.graph->emit(WORD, Op.Iconst{ bits: 1 })
+        n = w.graph->integer(1)
         from = arg
     } else {
         // Read beside the length, where a literal's stores reach both.
-        n = w.graph->read_at(WORD, arg, WORD_BYTES)
+        n = w.graph->read_at(w.graph.word(), arg, w.graph.word_bytes())
         from = w->read(Lane.Ptr, arg)
     }
-    let end: ValueId = w->arithmetic(WORD, Arithmetic.Add, [len, n])
+    let end: ValueId = w->arithmetic(w.graph.word(), Arithmetic.Add, [len, n])
     let fits: ValueId = w.graph->emit(
         Lane.Bool,
         Op.Compare{ kind: Comparison.Lt, pair: [end, cap] },
@@ -889,7 +909,7 @@ fn (w: mut BodyLowering)->string_grow(callee: u32, push: bool, site: ValueId) {
     } else {
         w->runtime_value(null, RUNTIME_MEMMOVE, [at, from, n])
     }
-    w.graph->write_at(s, WORD_BYTES, end)
+    w.graph->write_at(s, w.graph.word_bytes(), end)
     let nul: ValueId = w.graph->emit(Lane.Ptr, Op.PtrAdd{ pair: [bytes, end] })
     w->write(nul, w.graph->emit(STATUS, Op.Iconst{ bits: 0 }))
     w.graph->end(Term.Jump{ to: done, args: Run<ValueId>{ .. } })
@@ -909,7 +929,7 @@ fn (w: mut BodyLowering)->string_grow(callee: u32, push: bool, site: ValueId) {
 // presence flag, and copied out member by member.
 fn (w: mut BodyLowering)->checked_math(kind: Arithmetic, lane: Lane) {
     let pair: [2]ValueId = [entry_input(1), entry_input(2)]
-    let n: u32 = lane.bytes()
+    let n: u32 = lane.fixed_bytes()
     // The flag after the payload, rounded up to the payload's alignment.
     let size: u32 = (n + 1 + n - 1) / n * n
     let home: ValueId = w.graph->storage(size, n)

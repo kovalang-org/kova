@@ -130,7 +130,14 @@ fn (w: mut BodyLowering)->pointer_memory_next(
             return null
         }
         PointerMemory.ChunkWidth => {
-            try w->chunk_body(m, body, mut cursor, plan, pending.loop, try w->lane_of(WORD, value))
+            try w->chunk_body(
+                m,
+                body,
+                mut cursor,
+                plan,
+                pending.loop,
+                try w->lane_of(w.graph.word(), value),
+            )
             return null
         }
         PointerMemory.Raw => turn = pending.op
@@ -145,7 +152,7 @@ fn (w: mut BodyLowering)->pointer_memory_next(
             return null
         }
         PointerMemory.Bounds => {
-            w->copy_bounds(pending.bounds, cursor, try w->lane_of(WORD, value))
+            w->copy_bounds(pending.bounds, cursor, try w->lane_of(w.graph.word(), value))
             return null
         }
     }
@@ -161,7 +168,7 @@ fn (w: mut BodyLowering)->pointer_memory_next(
     let ty = checked::ValueType{ source: turn.item, .. }
     match kind {
         PointerMemoryKind.Resize => {
-            let n: ValueId = try w->lane_of(WORD, value)
+            let n: ValueId = try w->lane_of(w.graph.word(), value)
             let at: ValueId = w->pointer_site(m.bodies, plan, kind.loc)
             let extent: Extent = try w->pointer_extent(m, ty)
             let changed: ValueId = try w->resize_items(first, n, extent, at)
@@ -183,7 +190,7 @@ fn (w: mut BodyLowering)->pointer_memory_next(
                 w.frames->push(LowerFrame.Expr{ expr: kind.count, place: false })
                 return null
             }
-            let n: ValueId = try w->lane_of(WORD, value)
+            let n: ValueId = try w->lane_of(w.graph.word(), value)
             let extent: Extent = try w->pointer_extent(m, ty)
             let bytes: ValueId = w->pointer_bytes(n, extent.size)
             w->move_bytes(first, second, bytes)
@@ -200,7 +207,7 @@ fn (w: mut BodyLowering)->pointer_memory_next(
                     return LowerFault.BadFacts
                 }
                 var next: RawMemory = turn
-                next.second = try w->lane_of(WORD, value)
+                next.second = try w->lane_of(w.graph.word(), value)
                 w.frames->push(LowerFrame.PointerMemory{ turn: PointerMemory.Raw{ op: next } })
                 w.frames->push(LowerFrame.Expr{ expr: kind.seed, place: false })
                 return null
@@ -241,12 +248,12 @@ fn (w: mut BodyLowering)->resize_items(
     item: Extent,
     at: ValueId,
 ) ValueId!LowerFault {
-    let stride: ValueId = w.graph->constant(WORD, u64(item.size))
+    let stride: ValueId = w.graph->integer(u64(item.size))
     let result: ?ValueId
     if item.alignment <= u32(target::HEAP_ALIGNMENT) {
         result = w->runtime_value(Lane.Ptr, RUNTIME_RESIZE, [base, count, stride, at])
     } else {
-        let alignment: ValueId = w.graph->constant(WORD, u64(item.alignment))
+        let alignment: ValueId = w.graph->integer(u64(item.alignment))
         result = w->runtime_value(
             Lane.Ptr,
             RUNTIME_RESIZE_ALIGNED,
@@ -271,7 +278,7 @@ fn (w: mut BodyLowering)->pointer_extent(
     if bytes.error != null || bytes == null {
         return Form.Layout.unsupported()
     }
-    let extent: checked::Layout = bytes.extent()
+    let extent: checked::Layout = bytes.extent(w.graph.width)
     return Extent{ size: u32(extent.size), alignment: u32(extent.align) }
 }
 
@@ -290,8 +297,8 @@ fn (w: mut BodyLowering)->pointer_site(
 }
 
 fn (w: mut BodyLowering)->pointer_bytes(n: ValueId, stride: u32) ValueId {
-    let size: ValueId = w.graph->emit(WORD, Op.Iconst{ bits: u64(stride) })
-    return w->arithmetic(WORD, Arithmetic.Mul, [n, size])
+    let size: ValueId = w.graph->integer(u64(stride))
+    return w->arithmetic(w.graph.word(), Arithmetic.Mul, [n, size])
 }
 
 // A byte fill is a copy only for built-in scalars with a uniform byte
@@ -305,7 +312,7 @@ fn (w: mut BodyLowering)->try_fill_bytes(
     seed: Repr,
     at: checked::Loc,
 ) ValueId!LowerFault {
-    let lane: ?Lane = scalar_lane(item)
+    let lane: ?Lane = scalar_lane(item, w.graph.width)
     if lane == null {
         return w.graph->constant(Lane.Bool, 0)
     }
@@ -321,7 +328,7 @@ fn (w: mut BodyLowering)->try_fill_bytes(
         Lane.Int{ bits: 32, signed: true },
         Op.Convert{ value: byte },
     )
-    let width: u32 = lane.bytes()
+    let width: u32 = lane.bytes(w.graph.width)
     if width == 1 {
         w->bulk_bytes(RUNTIME_MEMSET, to, fill_arg, count)
         return w.graph->constant(Lane.Bool, 1)
@@ -334,7 +341,7 @@ fn (w: mut BodyLowering)->try_fill_bytes(
     let repeated: ValueId = w->arithmetic(bit_lane, Arithmetic.Mul, [low, scale])
     let uniform: ValueId = w.graph->compare(Comparison.Eq, bits, repeated)
     let done: BlockId = w.graph->when(uniform)
-    let stride: ValueId = w.graph->constant(WORD, u64(width))
+    let stride: ValueId = w.graph->integer(u64(width))
     let bytes: ValueId = try w->binary_lanes(b, ast::BinOp.Mul, [count, stride], at)
     w->bulk_bytes(RUNTIME_MEMSET, to, fill_arg, bytes)
     w.graph->close(done)
@@ -347,7 +354,7 @@ fn (w: mut BodyLowering)->move_bytes(to: ValueId, from: ValueId, bytes: ValueId)
 
 // An empty run's pointers do not have to designate storage.
 fn (w: mut BodyLowering)->bulk_bytes(op: u32, to: ValueId, from: ValueId, bytes: ValueId) {
-    let zero: ValueId = w.graph->emit(WORD, Op.Iconst{ bits: 0 })
+    let zero: ValueId = w.graph->integer(0)
     let empty: ValueId = w.graph->compare(Comparison.Eq, bytes, zero)
     let work: BlockId = w.graph->block([])
     let done: BlockId = w.graph->block([])
@@ -408,14 +415,14 @@ fn (w: mut BodyLowering)->adopt_run(
         let out: ValueId = try w->selected(destination)
         let input: ValueId = try w->selected(source)
         let old_count: ValueId = w->item_address(out, to.count_offset)
-        let count: ValueId = w->read(WORD, old_count)
+        let count: ValueId = w->read(w.graph.word(), old_count)
         let added: ValueId = w->run_count(from, input)
         let start: ValueId = w->run_items(to, out)
         let items: ValueId = w->run_items(from, input)
         let bytes: ValueId = w->pointer_bytes(added, stride)
         let tail: ValueId = w->offset_item(start, count, stride)
         w->move_bytes(tail, items, bytes)
-        w->write(old_count, w->arithmetic(WORD, Arithmetic.Add, [count, added]))
+        w->write(old_count, w->arithmetic(w.graph.word(), Arithmetic.Add, [count, added]))
         // Transfer and clear-live retire item ownership, not the caller's backing.
         try w->actions_at(m, body, site, effect.point.role, effect.point.ordinal, plan, null)
         return
@@ -693,7 +700,7 @@ fn (w: mut BodyLowering)->checked_range(
     }
     let stop: ValueId
     if end != null && inclusive {
-        stop = w->arithmetic(WORD, Arithmetic.Add, [end, w.graph->integer(1)])
+        stop = w->arithmetic(w.graph.word(), Arithmetic.Add, [end, w.graph->integer(1)])
     } else {
         stop = end ?? run.count
     }
@@ -712,7 +719,7 @@ fn (w: mut BodyLowering)->checked_range(
         if stride == null {
             return LowerFault.BadPlan
         }
-        target.count = w->arithmetic(WORD, Arithmetic.Sub, [stop, start])
+        target.count = w->arithmetic(w.graph.word(), Arithmetic.Sub, [stop, start])
         target.items = w->offset_item(run.items, start, stride)
     }
     return target
@@ -767,8 +774,8 @@ fn (w: mut BodyLowering)->check_run_take(
                     return LowerFault.BadFacts
                 }
                 let count: ValueId = w->run_count(layout, address)
-                let index: ValueId = w->read(WORD, counter)
-                let progress: ValueId = w->read(WORD, saved)
+                let index: ValueId = w->read(w.graph.word(), counter)
+                let progress: ValueId = w->read(w.graph.word(), saved)
                 let at: checked::Loc
                 if origin != null {
                     at = m.bodies.loc(origin)

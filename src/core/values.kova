@@ -3,6 +3,7 @@
 
 import std
 import kova_compiler::checked
+import kova_compiler::target
 
 // An adopted binding ends this same slot. Its initialization must already
 // run inside the lifetime, even if its address is not exposed until later.
@@ -57,7 +58,7 @@ fn (w: BodyLowering).wide_record_optional(
         ValueShape.Object, ValueShape.CopyView => {}
         _ => return false
     }
-    return layout.extent().size > INLINE_BYTES && !needs_drop(m, plan, ty)
+    return layout.extent(w.graph.width).size > INLINE_BYTES && !needs_drop(m, plan, ty)
 }
 
 // What may take over a fresh home. Only a detached snapshot may also
@@ -208,15 +209,21 @@ fn (l: Layout).held(value: ValueId, mode: checked::Mode) Repr!LowerFault {
     }
 }
 
-pub fn (l: Layout).extent() Extent {
+// `count` words, one after another.
+fn words_extent(count: u32, width: target::Width) Extent {
+    let word: u32 = word_bytes(width)
+    return Extent{ size: count * word, alignment: word }
+}
+
+pub fn (l: Layout).extent(width: target::Width) Extent {
     match l {
         Layout.Unit => return Extent{ size: 0, alignment: 1 }
         Layout.Lane => {
-            let n: u32 = l.lane.bytes()
+            let n: u32 = l.lane.bytes(width)
             return Extent{ size: n, alignment: n }
         }
-        Layout.Callback => return Extent{ size: 2 * WORD_BYTES, alignment: WORD_BYTES }
-        Layout.Address, Layout.Nullable => return Extent{ size: WORD_BYTES, alignment: WORD_BYTES }
+        Layout.Callback => return words_extent(2, width)
+        Layout.Address, Layout.Nullable => return words_extent(1, width)
         Layout.Object => return l.extent
     }
 }
@@ -230,8 +237,12 @@ pub struct Types {
     plan: Plan,
 }
 
-pub fn Types.new() Types {
-    return Types{ plan: Plan.new() }
+pub fn Types.new(width: target::Width) Types {
+    return Types{ plan: Plan.new(width) }
+}
+
+pub fn (t: Types).width() target::Width {
+    return t.plan.width
 }
 
 pub fn (t: mut Types)->reset() {
@@ -283,7 +294,7 @@ pub fn (t: mut Types)->layout(
         if decl == null || decl.slice == null {
             return null
         }
-        return Layout.Object{ extent: Extent{ size: u32(SLICE_BYTES), alignment: WORD_BYTES } }
+        return Layout.Object{ extent: words_extent(SLICE_WORDS, t.plan.width) }
     }
     if !view && !leaf && mode != checked::Mode.Value && mode != checked::Mode.Copy {
         return null
@@ -292,23 +303,26 @@ pub fn (t: mut Types)->layout(
         if leaf {
             return Layout.Address{ stored: ty }
         }
-        return Layout.Object{ extent: STRING_EXTENT }
+        return Layout.Object{ extent: words_extent(STRING_WORDS, t.plan.width) }
     }
     if ty.is_lanes() {
         if leaf {
             return Layout.Address{ stored: ty }
         }
-        let lane: ?Lane = scalar_lane(ty.lane())
+        let lane: ?Lane = scalar_lane(ty.lane(), t.plan.width)
         if lane == null {
             return null
         }
         return Layout.Object{
-            extent: Extent{ size: u32(ty.lane_count()) * lane.bytes(), alignment: lane.bytes() },
+            extent: Extent{
+                size: u32(ty.lane_count()) * lane.fixed_bytes(),
+                alignment: lane.fixed_bytes(),
+            },
         }
     }
     let named: ?u32 = ty.named_index()
     if named == null {
-        let lane: ?Lane = scalar_lane(ty)
+        let lane: ?Lane = scalar_lane(ty, t.plan.width)
         if lane == null {
             return null
         }
@@ -331,7 +345,7 @@ pub fn (t: mut Types)->layout(
         if leaf {
             return Layout.Address{ stored: ty }
         }
-        return Layout.Object{ extent: Extent{ size: u32(SLICE_BYTES), alignment: WORD_BYTES } }
+        return Layout.Object{ extent: words_extent(SLICE_WORDS, t.plan.width) }
     }
     if slot.pointer {
         if leaf {
@@ -340,7 +354,7 @@ pub fn (t: mut Types)->layout(
         return Layout.Lane{ lane: Lane.Ptr }
     }
     if slot.interface_ {
-        return interface_layout(ty, leaf)
+        return interface_layout(ty, leaf, t.plan.width)
     }
     if slot.foreign_fn {
         return null
