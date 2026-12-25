@@ -28,7 +28,7 @@ const MAX_LARGER_LOOP_PADDING: usize = 7
 // inside one, and its body starts on one.
 const FETCH_LINE: u64 = 64
 const PAGE: i32 = 4096
-const SYSV_STACK_ALIGNMENT: u64 = 16
+const STACK_ALIGNMENT: u64 = 16
 
 // The least f64 bits, sign aside, that round to an f32 infinity, and an
 // f64 infinity's.
@@ -184,10 +184,35 @@ struct Pad {
     bytes: usize,
 }
 
-// A preserved register the body writes, in its fixed word below `rbp`.
+// A register the body gives back as it found it, in its fixed word below `rbp`
+// (a vector register's 16 bytes). `end`: the code offset past its store.
 struct SavedReg {
     reg: u8,
     offset: i32,
+    end: u32,
+}
+
+// The code of a panic in a body without a frame: from `start`, where it makes
+// one with `push rbp; mov rbp, rsp`, to `end`. Both count from the start of
+// `inst` until the body's code has its final places.
+struct PanicFrame {
+    inst: u32,
+    start: u32,
+    end: u32,
+}
+
+// What the body's prologue did, kept beside the code for whoever unwinds a
+// frame without running it.
+struct Prologue {
+    // The body starts with `push rbp; mov rbp, rsp`: from there `rbp` is the
+    // frame's, over the caller's `rbp` and the return address.
+    framed: bool = false,
+    // Where a body without a frame has one after all, listed where the base is
+    // fixed (`Func.fixed_base`): each unwinds as a function of its own.
+    panics: List<PanicFrame> = List<PanicFrame>.new(),
+    // Where a realigned frame keeps the caller's, which `rbp` alone doesn't give.
+    caller_frame: ?i32 = null,
+    saves: List<SavedReg> = List<SavedReg>.new(),
 }
 
 // The x86-64 fragment emitter: its encoder, frame layout and columns,
@@ -212,10 +237,14 @@ pub struct Emitter {
     pads: List<Pad>,
     addresses: List<usize>,
     slot_offsets: List<i32>,
-    saves: List<SavedReg>,
+    prologue: Prologue,
     pic: bool,
     hosted: bool,
-    spill_base: i32,
+    // Homes and spills are below `rbp`, or above `rsp` in an over-aligned frame
+    // whose base is fixed (`Func.fixed_base`). `home_top`: from that register
+    // to the top of the frame, from which positions count down.
+    home_base: u8,
+    home_top: i32,
     // This body's first cold instruction, `NO_START` if it stays whole.
     cold: u32,
     retain: Retain,
@@ -241,10 +270,11 @@ pub fn Emitter.new() Emitter {
         pads: List<Pad>.new(),
         addresses: List<usize>.new(),
         slot_offsets: List<i32>.new(),
-        saves: List<SavedReg>.new(),
+        prologue: Prologue{ .. },
         pic: false,
         hosted: false,
-        spill_base: 0,
+        home_base: X86_RBP,
+        home_top: 0,
         cold: NO_START,
         retain: Retain{ .. },
     }
@@ -271,7 +301,8 @@ pub fn (w: mut Emitter)->end_body() {
     keep_pushed(mut w.pads, 24, 0, mut w.retain)
     keep(mut w.addresses, 8, mut w.retain)
     keep(mut w.slot_offsets, 4, mut w.retain)
-    keep_pushed(mut w.saves, 8, 0, mut w.retain)
+    keep_pushed(mut w.prologue.panics, 12, 0, mut w.retain)
+    keep_pushed(mut w.prologue.saves, 12, 0, mut w.retain)
     if w.retain.bytes > WORKSPACE_BYTES {
         let check: bool = w.check
         let reporting: bool = w.reporting
@@ -280,6 +311,37 @@ pub fn (w: mut Emitter)->end_body() {
         w.reporting = reporting
         w.spills = own spills
         w.check = check
+    }
+}
+
+fn (p: mut Prologue)->clear() {
+    p.framed = false
+    p.caller_frame = null
+    p.panics->clear()
+    p.saves->clear()
+}
+
+// The registers a body whose allocation writes `written` must give back as it
+// found them: those that its convention keeps across a call and that it, or a
+// call it returns from, writes over.
+fn (m: Func).x86_kept(written: u64) u64 {
+    let kept: u64 = m.env().allocatable() & ~m.convention.x86_call_writes()
+    match m.convention {
+        // Every call a body makes keeps these too.
+        abi::Convention.Private, abi::Convention.Sysv => return written & kept
+        // A Kova or runtime call writes over `rsi`, `rdi` and `xmm6` to `xmm15`.
+        abi::Convention.Win64 => {
+            var changed: u64 = written
+            for i in m.insts {
+                if !i.op.is_panic() {
+                    changed |= i.clobbers
+                }
+            }
+            return changed & kept
+        }
+        abi::Convention.Aapcs64, abi::Convention.AppleArm64 => {
+            panic("an arm64 convention on x86-64")
+        }
     }
 }
 
@@ -342,11 +404,36 @@ pub fn (w: mut Emitter)->x86_fragment(
     if protected {
         size += i32(m.sse_inputs) * 8
     }
-    // SysV starts a frame at a multiple of 16. A slot or outgoing C record
-    // aligned past that realigns the frame base; a word below the fixed
+    // The registers this body keeps for its caller: System V's in fixed words,
+    // the others Win64 adds below the fixed area, vector registers at multiples
+    // of 16.
+    w.prologue->clear()
+    let kept: u64 = m.x86_kept(x.scan.written)
+    let words: [5]u8 = [X86_RBX, X86_R12, X86_R13, X86_R14, X86_R15]
+    for k in 0..<5 {
+        if (kept & (1 << u64(words[k]))) != 0 {
+            w.prologue.saves->push(SavedReg{ reg: words[k], offset: -8 * i32(k + 1), end: 0 })
+        }
+    }
+    if m.convention == abi::Convention.Win64 {
+        for reg in [X86_RSI, X86_RDI] {
+            if (kept & (1 << u64(reg))) != 0 {
+                size += 8
+                w.prologue.saves->push(SavedReg{ reg: reg, offset: -size, end: 0 })
+            }
+        }
+        for reg in X86_XMM0..<(X86_XMM0 + 16) {
+            if (kept & (1 << u64(reg))) != 0 {
+                size = (size + 15) / 16 * 16 + 16
+                w.prologue.saves->push(SavedReg{ reg: reg, offset: -size, end: 0 })
+            }
+        }
+    }
+    // Every convention starts a frame at a multiple of 16. A slot or outgoing C
+    // record aligned past that realigns the frame base; a word below the fixed
     // area keeps the caller's frame for stack parameters and the return.
     var alignment: u64 = u64(m.outgoing_alignment)
-    var slab_alignment: u64 = SYSV_STACK_ALIGNMENT
+    var slab_alignment: u64 = STACK_ALIGNMENT
     for s in w.frame.shapes {
         if s.slab {
             if u64(s.alignment) > slab_alignment {
@@ -356,14 +443,15 @@ pub fn (w: mut Emitter)->x86_fragment(
             alignment = u64(s.alignment)
         }
     }
-    // A body C calls realigns at 16 too: some C callers only guarantee a word.
-    let caller_frame: ?i32
-    if alignment > SYSV_STACK_ALIGNMENT || m.c_entry {
+    // A body C calls realigns at 16 too: some System V callers only guarantee
+    // a word. Where the base has to stay put, the homes are reached from an
+    // aligned `rsp` instead.
+    let over_aligned: bool = alignment > STACK_ALIGNMENT
+    if !m.fixed_base && (over_aligned || m.c_entry()) {
         size += 8
-        caller_frame = -size
-    } else {
-        caller_frame = null
+        w.prologue.caller_frame = -size
     }
+    let from_rsp: bool = over_aligned && m.fixed_base
     let laid: ?FrameError = w.frame->layout(m, x, u64(size), mode).error
     if laid != null {
         panic("internal compiler error: core frame layout in ${String.over(scope)}:${String.over(spelling)}: a bounded home is used outside its extent")
@@ -371,14 +459,29 @@ pub fn (w: mut Emitter)->x86_fragment(
     if frame_offset(w.frame.slab) == null {
         return EmitError.FrameLimit
     }
-    let top: u64 = align_up(w.frame.end + u64(m.outgoing), u64(m.outgoing_alignment))
-    let frame_size: ?i32 = frame_offset(top)
+    var top: u64 = align_up(w.frame.end + u64(m.outgoing), u64(m.outgoing_alignment))
+    // What `rsp` may move up by to a multiple of the alignment.
+    let slack: u64
+    if from_rsp {
+        top = align_up(top, alignment)
+        slack = alignment - STACK_ALIGNMENT
+    } else {
+        slack = 0
+    }
+    let frame_size: ?i32 = frame_offset(top + slack)
     if frame_size == null || frame_offset(w.frame.spill_base) == null {
         return EmitError.FrameLimit
     }
     size = frame_size
-    // A position is below rbp, at the area's top; a slab slot above r15,
-    // at the slab's base.
+    if from_rsp {
+        w.home_base = X86_RSP
+        w.home_top = size - i32(slack)
+    } else {
+        w.home_base = X86_RBP
+        w.home_top = 0
+    }
+    // A position is below the area's top; a slab slot above r15, at the slab's
+    // base.
     fit(mut w.slot_offsets, slots, 0)
     for k in 0..<slots {
         let at: ?i32 = frame_offset(w.frame.positions[k])
@@ -388,22 +491,11 @@ pub fn (w: mut Emitter)->x86_fragment(
         if w.frame.shapes[k].slab {
             w.slot_offsets[k] = at
         } else {
-            w.slot_offsets[k] = -at
+            w.slot_offsets[k] = w.home_top - at
         }
     }
-    w.spill_base = i32(w.frame.spill_base)
     w.pic = b.pic
     w.hosted = b.hosted
-    // The preserved registers the body writes, each in its fixed word. They are System V's: on
-    // Windows an entry that C calls must keep `rsi`, `rdi` and `xmm6` to `xmm15` as well, which
-    // isn't written yet: no Windows program is linked.
-    w.saves->clear()
-    let preserved: [5]u8 = [X86_RBX, X86_R12, X86_R13, X86_R14, X86_R15]
-    for k in 0..<5 {
-        if (x.scan.written & (1 << u64(preserved[k]))) != 0 {
-            w.saves->push(SavedReg{ reg: preserved[k], offset: -8 * i32(k + 1) })
-        }
-    }
     w.e.code->clear()
     w.e.write_mask = abi::X86_UNRESTRICTED
     w.jumps->clear()
@@ -415,13 +507,13 @@ pub fn (w: mut Emitter)->x86_fragment(
     let frameless: bool = (
         mode == Mode.Full
         && !protected
-        && caller_frame == null
+        && w.prologue.caller_frame == null
         && m.sanitize == core::Sanitizer.None
         && trace_none(m.trace)
         && slots == 0
         && w.frame.spill_count == 0
         && m.outgoing == 0
-        && w.saves.len() == 0
+        && w.prologue.saves.len() == 0
         && m.leaf()
     )
     w.cold = NO_START
@@ -430,16 +522,23 @@ pub fn (w: mut Emitter)->x86_fragment(
     ) {
         w.cold = m.cold
     }
+    w.prologue.framed = !frameless
     if !frameless {
+        let caller_frame: ?i32 = w.prologue.caller_frame
         if caller_frame != null {
             w->enter_realigned(size, alignment, caller_frame)
         } else {
             w->enter(size)
         }
+        if from_rsp {
+            w.e->lea(x86_reg(X86_RSP), x86_reg(X86_RSP), i32(slack))
+            w.e->alu_imm(abi::X86Alu.And, x86_reg(X86_RSP), -i32(alignment), abi::X86Width.Qword)
+        }
     }
-    for k in 0..<w.saves.len() {
-        let save: SavedReg = w.saves[k]
-        w.e->frame(false, x86_reg(save.reg), save.offset)
+    for k in 0..<w.prologue.saves.len() {
+        let save: SavedReg = w.prologue.saves[k]
+        w->saved_reg(false, save)
+        w.prologue.saves[k].end = u32(w.e.code.len())
     }
     // The frame setup leaves the caller's PC at [rbp+8], realigned or not.
     if m.sanitize == core::Sanitizer.Thread {
@@ -454,10 +553,15 @@ pub fn (w: mut Emitter)->x86_fragment(
         w.e->mov(x86_reg(X86_R15), x86_reg(X86_RAX))
         w->save_inputs(true, sse_save_base, m.sse_inputs)
     }
-    w->insts(p, m, x, outcome, frameless, protected, caller_frame, b, mut pool, mut out)
+    w->insts(p, m, x, outcome, frameless, protected, b, mut pool, mut out)
     let loops: []LoopAlign = x.inner_loops()
     w->shorten(m, loops)
     let body_alignment: u64 = w->pad_loops(loops, m.insts.len())
+    for k in 0..<w.prologue.panics.len() {
+        let at: u32 = u32(w.addresses[usize(w.prologue.panics[k].inst)])
+        w.prologue.panics[k].start += at
+        w.prologue.panics[k].end += at
+    }
     let cold: usize = w.boundary()
     let split: bool = cold < w.e.code.len()
     if split {
@@ -490,7 +594,7 @@ pub fn (w: mut Emitter)->x86_fragment(
     if w.reporting {
         // Places, not slots: slots that are never live together share one.
         for place in 0..<w.frame.spill_count {
-            w.report->spill(-w.spill_base - (i32(place) + 1) * 8, 8)
+            w.report->spill(w.home_top - i32(w.frame.spill_base) - (i32(place) + 1) * 8, 8)
         }
         // Witness tables have fragment slots but no allocator traffic.
         for w.spills.len() < out.rows.fragments().len() {
@@ -618,7 +722,7 @@ fn (w: Emitter).jump_target(m: Func, j: Jump) usize {
     return j.target
 }
 
-// SysV frame entry: the call pushed a return address; `push rbp` gives a
+// Frame entry: the call pushed a return address; `push rbp` gives a
 // 16-byte-aligned stack, and a frame length that is a multiple of 16
 // keeps every call below aligned.
 fn (w: mut Emitter)->enter(frame_len: i32) {
@@ -726,26 +830,33 @@ fn (w: mut Emitter)->save_inputs(load: bool, sse_base: i32, sse_count: u8) {
     }
 }
 
-fn (w: Emitter).spill_offset(slot: u32) i32 {
-    return -w.spill_base - (i32(w.frame.spill[usize(slot)]) + 1) * 8
+// A saved register's store, or its reload.
+fn (w: mut Emitter)->saved_reg(load: bool, save: SavedReg) {
+    if is_xmm(save.reg) {
+        w.e->vector_aligned(load, xmm_of(save.reg), x86_reg(X86_RBP), save.offset)
+    } else {
+        w.e->frame(load, x86_reg(save.reg), save.offset)
+    }
 }
 
-fn (w: mut Emitter)->frame_word(load: bool, reg: u8, offset: i32) {
+fn (w: Emitter).spill_offset(slot: u32) i32 {
+    return w.home_top - i32(w.frame.spill_base) - (i32(w.frame.spill[usize(slot)]) + 1) * 8
+}
+
+fn (w: mut Emitter)->frame_word(load: bool, reg: u8, base: u8, offset: i32) {
     if is_xmm(reg) {
-        w.e->float_memory(load, abi::X86Float.Double, xmm_of(reg), x86_reg(X86_RBP), offset)
+        w.e->float_memory(load, abi::X86Float.Double, xmm_of(reg), x86_reg(base), offset)
     } else {
-        w.e->frame(load, x86_reg(reg), offset)
+        w.e->memory(load, x86_reg(reg), x86_reg(base), offset)
     }
 }
 
 fn (w: mut Emitter)->spill_slot(load: bool, m: Func, x: Allocator, e: Edit) {
     let offset: i32 = w.spill_offset(e.data)
-    if !is_xmm(e.a) {
-        w.e->frame(load, x86_reg(e.a), offset)
-    } else if x.spills_vector(m, e.data) {
-        w.e->vector_memory(load, xmm_of(e.a), x86_reg(X86_RBP), offset)
+    if is_xmm(e.a) && x.spills_vector(m, e.data) {
+        w.e->vector_memory(load, xmm_of(e.a), x86_reg(w.home_base), offset)
     } else {
-        w->frame_word(load, e.a, offset)
+        w->frame_word(load, e.a, w.home_base, offset)
     }
 }
 
@@ -823,7 +934,7 @@ fn (w: mut Emitter)->materialize(op: Op, to: u8, ty: Lane) {
             if w.frame.shapes[k].slab {
                 base = X86_R15
             } else {
-                base = X86_RBP
+                base = w.home_base
             }
             w.e->lea(x86_reg(to), x86_reg(base), w.slot_offsets[k])
         }
@@ -1005,7 +1116,7 @@ fn (w: mut Emitter)->jump_on(to: BlockId, flags: Condition, inverted: bool) {
 fn (w: Emitter).operand_address(mem: Memory, regs: []u8) abi::X86Address {
     if mem.slot != null {
         return abi::X86Address{
-            base: x86_reg(X86_RBP),
+            base: x86_reg(w.home_base),
             displacement: mem.offset + w.slot_offsets[usize(mem.slot.index)],
             ..
         }
@@ -1551,7 +1662,7 @@ fn (m: Func).canonical_result(i: Inst) bool {
         Op.BitScan,
         Op.ByteSwap => return true
         // A private body's caller and callee keep their values canonical.
-        Op.Parameter => return !m.c_entry
+        Op.Parameter => return !m.c_entry()
         Op.Call, Op.CallPart => return true
         // Canonical in, canonical out.
         Op.ScalarSelect, Op.MulHigh => return true
@@ -1644,7 +1755,6 @@ fn (w: mut Emitter)->insts(
     outcome: Outcome,
     frameless: bool,
     protected: bool,
-    caller_frame: ?i32,
     b: core::Bindings,
     pool: mut Constants,
     out: mut image::Packet<image::Image>,
@@ -1718,6 +1828,7 @@ fn (w: mut Emitter)->insts(
             Op.StackParameter => {
                 let ty: Lane = m.dst_lane(inst)
                 let base: u8
+                let caller_frame: ?i32 = w.prologue.caller_frame
                 if caller_frame != null {
                     w.e->frame(true, x86_reg(dst), caller_frame)
                     base = dst
@@ -1739,6 +1850,7 @@ fn (w: mut Emitter)->insts(
                 }
             }
             Op.StackRecord => {
+                let caller_frame: ?i32 = w.prologue.caller_frame
                 if caller_frame != null {
                     w.e->frame(true, x86_reg(dst), caller_frame)
                     w.e->lea(x86_reg(dst), x86_reg(dst), 16 + i32(op.offset))
@@ -2420,6 +2532,10 @@ fn (w: mut Emitter)->insts(
             Op.Panic => {
                 if frameless {
                     w.e.write_mask = abi::X86_UNRESTRICTED
+                    if m.fixed_base {
+                        let from: u32 = u32(w.e.code.len() - w.addresses[n])
+                        w.prologue.panics->push(PanicFrame{ inst: u32(n), start: from, end: 0 })
+                    }
                     w->enter(0)
                 }
                 let row: core::PanicRow = p.panic_payload(op.payload)
@@ -2486,6 +2602,10 @@ fn (w: mut Emitter)->insts(
                     }
                 }
                 w.e->trap()
+                if frameless && m.fixed_base {
+                    let last: usize = w.prologue.panics.len() - 1
+                    w.prologue.panics[last].end = u32(w.e.code.len() - w.addresses[n])
+                }
             }
             Op.Ret => {
                 w.e.write_mask = abi::X86_UNRESTRICTED
@@ -2496,10 +2616,10 @@ fn (w: mut Emitter)->insts(
                     result = X86_RAX
                 }
                 if protected {
-                    w->frame_word(false, result, -48)
+                    w->frame_word(false, result, X86_RBP, -48)
                     w.e->mov(x86_reg(X86_RDI), x86_reg(X86_R15))
                     w->call_runtime(mut out, "kova_asan_frame_leave")
-                    w->frame_word(true, result, -48)
+                    w->frame_word(true, result, X86_RBP, -48)
                     w.e->frame(true, x86_reg(X86_R15), -40)
                 }
                 if m.sanitize == core::Sanitizer.Thread {
@@ -2514,10 +2634,11 @@ fn (w: mut Emitter)->insts(
                         result,
                     )
                 }
-                for k in 0..<w.saves.len() {
-                    let save: SavedReg = w.saves[k]
-                    w.e->frame(true, x86_reg(save.reg), save.offset)
+                for k in 0..<w.prologue.saves.len() {
+                    let save: SavedReg = w.prologue.saves[k]
+                    w->saved_reg(true, save)
                 }
+                let caller_frame: ?i32 = w.prologue.caller_frame
                 if frameless {
                     w.e->bytes([0xc3])
                 } else if caller_frame != null {

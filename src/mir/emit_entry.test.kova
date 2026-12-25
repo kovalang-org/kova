@@ -1,0 +1,416 @@
+import std::testing
+import kova_compiler::abi
+import kova_compiler::core
+import kova_compiler::image
+
+// Reads the instructions that set up a frame, and save and restore registers.
+struct Reader {
+    code: List<u8>,
+    at: usize = 0,
+}
+
+fn (r: mut Reader)->byte() u8 {
+    r.at += 1
+    return r.code[r.at - 1]
+}
+
+fn (r: mut Reader)->number(bytes: usize) i32 {
+    if bytes == 1 {
+        return i32(i8.wrap(r->byte()))
+    }
+    r.at += 4
+    return i32.from_little_endian([
+        r.code[r.at - 4],
+        r.code[r.at - 3],
+        r.code[r.at - 2],
+        r.code[r.at - 1],
+    ])
+}
+
+// The next instruction, or null, with nothing read, if it is of another kind.
+fn (r: mut Reader)->next() ?String {
+    let from: usize = r.at
+    var rex: u8 = 0
+    if (r.code[r.at] & 0xf0) == 0x40 {
+        rex = r->byte()
+    }
+    let op: u8 = r->byte()
+    if op == 0x55 {
+        return "push rbp"
+    } else if op == 0xc9 {
+        return "leave"
+    } else if op == 0xc3 {
+        return "ret"
+    } else if rex == 0x48 && op == 0x89 && r.code[r.at] == 0xe5 {
+        r.at += 1
+        return "mov rbp, rsp"
+    } else if rex == 0x48 && op == 0x81 && r.code[r.at] == 0xec {
+        r.at += 1
+        return "sub rsp, ${r->number(4)}"
+    } else if rex == 0x48 && op == 0x83 && r.code[r.at] == 0xe4 {
+        r.at += 1
+        return "and rsp, ${r->number(1)}"
+    } else if rex == 0x48 && op == 0x8d && r.code[r.at] == 0x64 && r.code[r.at + 1] == 0x24 {
+        r.at += 2
+        return "lea rsp, [rsp${r->number(1)}]"
+    }
+    // A move between a register and a word below `rbp`.
+    let vector: bool = op == 0x0f && (r.code[r.at] == 0x28 || r.code[r.at] == 0x29)
+    let load: bool
+    if vector {
+        load = r->byte() == 0x28
+    } else {
+        load = op == 0x8b
+    }
+    let modrm: u8 = r.code[r.at]
+    let mode: u8 = modrm >> 6
+    if (
+        (vector || ((rex & 8) != 0 && (op == 0x89 || op == 0x8b)))
+        && (modrm & 7) == 5
+        && (mode == 1 || mode == 2)
+    ) {
+        r.at += 1
+        let number: u8 = ((modrm >> 3) & 7) | ((rex & 4) << 1)
+        let bytes: usize
+        if mode == 1 {
+            bytes = 1
+        } else {
+            bytes = 4
+        }
+        let offset: i32 = r->number(bytes)
+        let bank: u8
+        if vector {
+            bank = 16
+        } else {
+            bank = 0
+        }
+        let reg: String = x86_names([Operand{ value: value_at(0), fixed: Preg.of(number + bank) }])
+        if load {
+            return "${reg} = [rbp${offset}]"
+        }
+        return "[rbp${offset}] = ${reg}"
+    }
+    r.at = from
+    return null
+}
+
+// The set-up of `code` up to its first other instruction, a line each.
+fn set_up(code: []u8) String {
+    var r = Reader{ code: List<u8>.from(code), .. }
+    var lines = List<String>.new()
+    for r.at < r.code.len() {
+        let line: ?String = r->next()
+        if line == null {
+            break
+        }
+        lines->push(own line)
+    }
+    return lines.join("\n")
+}
+
+struct Emitted {
+    code: List<u8>,
+    prologue: Prologue,
+}
+
+fn (m: Func).emitted_entry(g: core::Graph, p: core::Payloads, mode: Mode) Emitted {
+    var out = image::Packet<image::Image>.new(image::Image.new())
+    var x = Allocator.new()
+    var w = Emitter.new()
+    w.check = true
+    var pool = Constants.new(abi::X86Fixup.Abs64.tag())
+    var bindings = core::Bindings.new()
+    for space in [core::BindingSpace.Private, core::BindingSpace.Imports] {
+        bindings->open(space)
+        bindings->add(space, "test", "callee")
+    }
+    let made: u32!EmitError = w->x86_fragment(
+        g,
+        p,
+        m,
+        mut x,
+        mode,
+        "test",
+        "body",
+        false,
+        bindings,
+        mut pool,
+        mut out,
+    )
+    testing::expect(made.error == null)
+    let panics = List<PanicFrame>.from(w.prologue.panics[0..])
+    let saves = List<SavedReg>.from(w.prologue.saves[0..])
+    return Emitted{
+        code: w.e.code.clone(),
+        prologue: Prologue{
+            framed: w.prologue.framed,
+            panics: own panics,
+            caller_frame: w.prologue.caller_frame,
+            saves: own saves,
+        },
+    }
+}
+
+// The saves that the prologue recorded are the stores in the code, each ending
+// where it says; every `leave` comes after a reload of each. Their registers.
+fn (e: Emitted).saved(returns: usize) String {
+    var names = List<String>.new()
+    var reloads = ""
+    for s in e.prologue.saves {
+        let name: String = x86_names([Operand{ value: value_at(0), fixed: Preg.of(s.reg) }])
+        let store: String = "[rbp${s.offset}] = ${name}"
+        var found = false
+        for back in 4..<9 {
+            var r = Reader{ code: e.code.clone(), at: usize(s.end) - back }
+            found = found || (r->next() == store && r.at == usize(s.end))
+        }
+        testing::expect(found)
+        reloads->append("${name} = [rbp${s.offset}]\n")
+        names->push(own name)
+        // As far below the frame register as Windows' unwind codes reach.
+        testing::expect(s.offset >= -240)
+        testing::expect(s.reg < X86_XMM0 || s.offset % 16 == 0)
+    }
+    var all: usize = 0
+    for at in 0..<e.code.len() {
+        var r = Reader{ code: e.code.clone(), at: at }
+        var read = ""
+        for r.at < r.code.len() {
+            let line: ?String = r->next()
+            if line == null {
+                break
+            }
+            read->append("${line}\n")
+        }
+        if read == "${reloads}leave\nret\n" {
+            all += 1
+        }
+    }
+    testing::expect(all == returns)
+    return names.join(" ")
+}
+
+struct Entry {
+    x: core::Prototypes,
+    g: core::Graph,
+    p: core::Payloads,
+}
+
+// A body that C calls with `lanes` and that returns a word.
+fn entry_of(lanes: []Lane) Entry {
+    var e = Entry{ x: core::Prototypes.new(), g: core::Graph.new(), p: core::Payloads.new() }
+    e.x.lanes->append(lanes)
+    let params = core::Run<Lane>{ start: 0, count: u32(lanes.len()) }
+    e.x.rows->push(core::Shape{ params: params, result: core::WORD, foreign: true, .. })
+    e.g->start(lanes)
+    return e
+}
+
+fn (e: Entry).selected(convention: abi::Convention) Func {
+    return select_one(convention, e.x, e.g, e.p, usize(e.x.shape(0).params.count))
+}
+
+fn (e: Entry).emitted(convention: abi::Convention, mode: Mode) Emitted {
+    return e.selected(convention).emitted_entry(e.g, e.p, mode)
+}
+
+// A call of a Kova function, given its site as an entry gives it.
+fn (e: mut Entry)->call(x: ValueId) ValueId {
+    let file: core::Run<u8> = e.p->add_data("f.kova")
+    let site: SiteId = e.p->add_site(
+        core::Site{
+            file: file,
+            line: 1,
+            col: 1,
+            inherited: false,
+            untraced: false,
+            relayed: false,
+        },
+    )
+    let args: core::Run<ValueId> = e.p->add_values([x])
+    let call: core::CallId = e.p->add_call(core::CallRow{ callee: 0, args: args, site: site, .. })
+    return e.g->emit(core::WORD, core::Op.Call{ call: call })
+}
+
+const ALL_OF_WIN64: String = "rsi rdi xmm6 xmm7 xmm8 xmm9 xmm10 xmm11 xmm12 xmm13 xmm14 xmm15"
+
+fn calls_kova() Entry {
+    var e: Entry = entry_of([core::WORD])
+    let a: ValueId = e->call(value_at(0))
+    e.g->end(core::Term.Ret{ value: a })
+    return e
+}
+
+test "an entry that calls Kova saves what the call may write and Win64 keeps" {
+    let e: Entry = calls_kova()
+    for mode in [Mode.Fast, Mode.Full] {
+        let win: Emitted = e.emitted(abi::Convention.Win64, mode)
+        testing::expect(win.saved(1) == ALL_OF_WIN64)
+        testing::expect(win.prologue.framed && win.prologue.caller_frame == null)
+    }
+    testing::expect(set_up(e.emitted(abi::Convention.Win64, Mode.Full).code) == ("""
+        push rbp
+        mov rbp, rsp
+        sub rsp, 224
+        [rbp-48] = rsi
+        [rbp-56] = rdi
+        [rbp-80] = xmm6
+        [rbp-96] = xmm7
+        [rbp-112] = xmm8
+        [rbp-128] = xmm9
+        [rbp-144] = xmm10
+        [rbp-160] = xmm11
+        [rbp-176] = xmm12
+        [rbp-192] = xmm13
+        [rbp-208] = xmm14
+        [rbp-224] = xmm15
+        """))
+    testing::expect(e.emitted(abi::Convention.Sysv, Mode.Full).prologue.saves.len() == 0)
+}
+
+test "an entry that only computes saves nothing" {
+    var e: Entry = entry_of([core::WORD, core::WORD])
+    let sum: ValueId = arith(mut e.g, core::Arithmetic.Add, value_at(0), value_at(1))
+    e.g->end(core::Term.Ret{ value: sum })
+    let win: Emitted = e.emitted(abi::Convention.Win64, Mode.Full)
+    testing::expect(win.prologue.saves.len() == 0 && !win.prologue.framed)
+}
+
+test "an entry that calls only C saves nothing, whatever it calls keeping the same registers" {
+    var e: Entry = entry_of([core::WORD])
+    let shape = core::Shape{
+        params: core::Run<Lane>{ start: 0, count: 1 },
+        result: core::WORD,
+        foreign: true,
+        ..
+    }
+    e.x.rows->push(shape)
+    let args: core::Run<ValueId> = e.p->add_values([value_at(0)])
+    let call: core::CallId = e.p->add_call(core::CallRow{ callee: 0, args: args, prototype: 1, .. })
+    let a: ValueId = e.g->emit(core::WORD, core::Op.ForeignCall{ call: call })
+    e.g->end(core::Term.Ret{ value: a })
+    let win: Emitted = e.emitted(abi::Convention.Win64, Mode.Full)
+    testing::expect(win.saved(1) == "" && win.prologue.framed)
+}
+
+test "an entry saves the vector registers it writes and no other" {
+    // Eight floats are live at once, so with `xmm0` to `xmm5` two more are used.
+    var e: Entry = entry_of([Lane.Ptr])
+    var live = List<ValueId>.new()
+    for k in 0..<u32(8) {
+        live->push(e.g->read_at(Lane.F64, value_at(0), 8 * k))
+    }
+    for k in 0..<u32(8) {
+        e.g->write_at(value_at(0), 8 * k, live[7 - usize(k)])
+    }
+    e.g->end(core::Term.Ret{ value: word(mut e.g, 0) })
+    let win: Emitted = e.emitted(abi::Convention.Win64, Mode.Full)
+    testing::expect(win.saved(1) == "xmm6 xmm7")
+}
+
+test "each return restores, and a panic saves nothing for a caller it never reaches" {
+    for calls in [false, true] {
+        var e: Entry = entry_of([core::WORD])
+        let fail: BlockId = e.g->block([])
+        let go: BlockId = e.g->block([])
+        let one: BlockId = e.g->block([])
+        let two: BlockId = e.g->block([])
+        let none: ValueId = word(mut e.g, 0)
+        e.g->end(branch(compared(mut e.g, EQ, value_at(0), none), fail, go))
+        e.g->begin(fail)
+        e.g->end(panics_with(mut e.p, "zero"))
+        e.g->begin(go)
+        let some: ValueId = word(mut e.g, 9)
+        e.g->end(branch(compared(mut e.g, EQ, value_at(0), some), one, two))
+        e.g->begin(one)
+        var a: ValueId = value_at(0)
+        if calls {
+            a = e->call(a)
+        }
+        e.g->end(core::Term.Ret{ value: a })
+        e.g->begin(two)
+        e.g->end(core::Term.Ret{ value: some })
+        let win: Emitted = e.emitted(abi::Convention.Win64, Mode.Full)
+        if calls {
+            testing::expect(win.saved(2) == ALL_OF_WIN64)
+        } else {
+            testing::expect(win.prologue.saves.len() == 0)
+        }
+        testing::expect(win.prologue.panics.len() == usize(!calls))
+        for p in win.prologue.panics {
+            // From the frame a body without one makes, to the trap after the call.
+            let made: []u8 = win.code[usize(p.start)..<usize(p.end)]
+            testing::expect(set_up(made) == "push rbp\nmov rbp, rsp")
+            testing::expect(made[(made.len() - 2)..] == [0x0f, 0x0b])
+        }
+        let linux: Emitted = e.emitted(abi::Convention.Sysv, Mode.Full)
+        testing::expect(linux.prologue.panics.len() == 0)
+    }
+}
+
+test "on Windows an over-aligned home is reached from `rsp`, and `rbp` marks the caller's stack" {
+    var e: Entry = entry_of([core::WORD])
+    let slot: SlotId = e.g->add_slot(
+        core::SlotRow{ size: 64, alignment: 64, exposed: true, stored: 0, .. },
+    )
+    let home: ValueId = e.g->emit(Lane.Ptr, core::Op.SlotAddr{ slot: slot })
+    e.g->write_at(home, 0, value_at(0))
+    let a: ValueId = e->call(home)
+    e.g->end(core::Term.Ret{ value: a })
+    for mode in [Mode.Fast, Mode.Full] {
+        let win: Emitted = e.emitted(abi::Convention.Win64, mode)
+        testing::expect(win.saved(1) == ALL_OF_WIN64)
+        testing::expect(win.prologue.caller_frame == null)
+        let text: String = set_up(win.code)
+        testing::expect(text.starts_with("""
+            push rbp
+            mov rbp, rsp
+            sub rsp, 368
+            lea rsp, [rsp48]
+            and rsp, -64
+            [rbp-48] = rsi
+            """))
+    }
+    // The same for a Kova body, which the runtime may call as a task.
+    e.x.rows[0].foreign = false
+    e.x.lanes->push(Lane.Ptr)
+    let private: Emitted = e.emitted(abi::Convention.Win64, Mode.Full)
+    testing::expect(private.saved(1) == "" && private.prologue.caller_frame == null)
+    e.x.rows[0].foreign = true
+    // System V's callers may not have aligned the stack.
+    let sysv: Emitted = e.emitted(abi::Convention.Sysv, Mode.Full)
+    testing::expect(sysv.prologue.caller_frame != null)
+}
+
+test "the runtime's roots keep its registers, and every other foreign body has C's" {
+    let win: Rules = Isa.X8664.rules_of(abi::Convention.Win64)
+    var x = core::Prototypes.new()
+    let root: u32 = x->root_prototype([Lane.Ptr, Lane.Ptr], null)
+    testing::expect(win.body_convention(x.shape(root)) == abi::Convention.Sysv)
+    testing::expect(win.body_convention(core::Shape{ .. }) == abi::Convention.Private)
+    testing::expect(win.body_convention(core::Shape{ foreign: true, .. }) == abi::Convention.Win64)
+    for c in [abi::Convention.Sysv, abi::Convention.Aapcs64, abi::Convention.AppleArm64] {
+        testing::expect(Isa.X8664.rules_of(c).body_convention(x.shape(root)) == c)
+    }
+    var g = core::Graph.new()
+    g->start([Lane.Ptr, Lane.Ptr])
+    let p = core::Payloads.new()
+    let first: ValueId = g->read_at(core::WORD, value_at(1), 0)
+    g->write_at(value_at(0), 0, first)
+    g->end(core::Term.Ret{ value: null })
+    let m: Func = select_one(abi::Convention.Win64, x, g, p, 2)
+    var arriving = List<Operand>.new()
+    for i in m.insts {
+        match i.op {
+            Op.Parameter => {
+                let d: ?Operand = i.dst
+                if d != null {
+                    arriving->push(d)
+                }
+            }
+            _ => {}
+        }
+    }
+    testing::expect(x86_names(arriving[0..]) == "rdi rsi" && m.fixed_base)
+    testing::expect(m.emitted_entry(g, p, Mode.Full).prologue.saves.len() == 0)
+}
