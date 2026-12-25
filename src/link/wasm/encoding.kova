@@ -1,0 +1,293 @@
+// The binary format's numbers, names and sections, written and read. What is
+// read may be cut or made to do harm: a cursor never leaves its bytes, and no
+// count is believed before the bytes for it are there.
+
+import std
+import std::utf8
+import kova_compiler::image
+
+pub enum ValueType implements std::Equality {
+    I32,
+    I64,
+    F32,
+    F64,
+    V128,
+}
+
+fn (t: ValueType).code() u8 {
+    match t {
+        ValueType.I32 => return 0x7f
+        ValueType.I64 => return 0x7e
+        ValueType.F32 => return 0x7d
+        ValueType.F64 => return 0x7c
+        ValueType.V128 => return 0x7b
+    }
+}
+
+fn value_type_name(code: u8) ?String {
+    match code {
+        0x7f => return "i32"
+        0x7e => return "i64"
+        0x7d => return "f32"
+        0x7c => return "f64"
+        0x7b => return "v128"
+        0x70 => return "funcref"
+        0x6f => return "externref"
+        _ => return null
+    }
+}
+
+// What a relocated field holds, under the names of the tool conventions, and
+// so how it is written: as a LEB128 in code, as four bytes in data.
+pub enum Field implements std::Equality {
+    // The function of a `call`.
+    FunctionIndexLeb,
+    // A function's address, which is its place in the table: in an `i32.const`,
+    // in data.
+    TableIndexSleb,
+    TableIndexI32,
+    // An address: as the offset of a load or store, in an `i32.const`, in data.
+    MemoryAddrLeb,
+    MemoryAddrSleb,
+    MemoryAddrI32,
+    // The type and the table of a `call_indirect`.
+    TypeIndexLeb,
+    TableNumberLeb,
+    // The global of a `global.get` or `global.set`.
+    GlobalIndexLeb,
+}
+
+fn (f: Field).code() u8 {
+    match f {
+        Field.FunctionIndexLeb => return 0
+        Field.TableIndexSleb => return 1
+        Field.TableIndexI32 => return 2
+        Field.MemoryAddrLeb => return 3
+        Field.MemoryAddrSleb => return 4
+        Field.MemoryAddrI32 => return 5
+        Field.TypeIndexLeb => return 6
+        Field.GlobalIndexLeb => return 7
+        Field.TableNumberLeb => return 20
+    }
+}
+
+fn Field.from_code(code: u8) ?Field {
+    match code {
+        0 => return Field.FunctionIndexLeb
+        1 => return Field.TableIndexSleb
+        2 => return Field.TableIndexI32
+        3 => return Field.MemoryAddrLeb
+        4 => return Field.MemoryAddrSleb
+        5 => return Field.MemoryAddrI32
+        6 => return Field.TypeIndexLeb
+        7 => return Field.GlobalIndexLeb
+        20 => return Field.TableNumberLeb
+        _ => return null
+    }
+}
+
+// Whether it stands in data.
+fn (f: Field).in_data() bool {
+    return f == Field.TableIndexI32 || f == Field.MemoryAddrI32
+}
+
+// Whether it is signed: the operand of an `i32.const`.
+fn (f: Field).is_signed() bool {
+    return f == Field.TableIndexSleb || f == Field.MemoryAddrSleb
+}
+
+fn (f: Field).is_address() bool {
+    return f == Field.MemoryAddrLeb || f == Field.MemoryAddrSleb || f == Field.MemoryAddrI32
+}
+
+// Its bytes in an object: a LEB128 has all five it can need, so that a linker
+// writes any value in place.
+fn (f: Field).width() u32 {
+    if f.in_data() {
+        return 4
+    }
+    return 5
+}
+
+// Appends `n` as an unsigned LEB128.
+pub fn put_unsigned(out: mut List<u8>, n: u64) {
+    var rest: u64 = n
+    for rest >= 128 {
+        out->push(u8.wrap(rest) | 0x80)
+        rest = rest >> 7
+    }
+    out->push(u8(rest))
+}
+
+// Appends `n` as a signed LEB128. An `i32.const` takes 32-bit values from
+// `i32.MIN` to `i32.MAX`: an address past them is a negative number.
+pub fn put_signed(out: mut List<u8>, n: i64) {
+    var rest: i64 = n
+    for rest < -64 || rest > 63 {
+        out->push(u8.wrap(rest) | 0x80)
+        rest = rest >> 7
+    }
+    out->push(u8.wrap(rest) & 0x7f)
+}
+
+// `n`, whose sign fills the last byte if `signed`, in five bytes.
+fn padded(n: u32, signed: bool) [5]u8 {
+    var last = u8(n >> 28)
+    if signed && (n >> 31) != 0 {
+        last |= 0x70
+    }
+    return [
+        u8.wrap(n) | 0x80,
+        u8.wrap(n >> 7) | 0x80,
+        u8.wrap(n >> 14) | 0x80,
+        u8.wrap(n >> 21) | 0x80,
+        last,
+    ]
+}
+
+fn put_name(out: mut List<u8>, name: []u8) {
+    put_unsigned(mut out, u64(name.len()))
+    out->append(name)
+}
+
+// Starts a section, or a part of one: its ID, then room for its size, whose
+// place is returned.
+fn open_section(out: mut List<u8>, id: u8) usize {
+    out->push(id)
+    let at: usize = out.len()
+    out->append([0, 0, 0, 0, 0])
+    return at
+}
+
+// Ends the section whose size is at `at`.
+fn close_section(out: mut List<u8>, at: usize) {
+    let start: usize = at + 5
+    let size = u32(out.len() - start)
+    out[at..<start] = padded(size, false)
+}
+
+fn open_custom(out: mut List<u8>, name: String) usize {
+    let at: usize = open_section(mut out, 0)
+    put_name(mut out, name)
+    return at
+}
+
+const HEADER: [8]u8 = [0, 0x61, 0x73, 0x6d, 1, 0, 0, 0]
+
+// Why an object's bytes are refused, before the object's name is known.
+struct Fault implements std::Error {
+    // Whether the bytes are right, and this linker doesn't handle what they say.
+    unsupported: bool,
+    what: String,
+    at: u32,
+}
+
+fn malformed(at: usize, what: String) Fault {
+    return Fault{ unsupported: false, what: what.clone(), at: u32(at) }
+}
+
+fn unsupported(at: usize, what: String) Fault {
+    return Fault{ unsupported: true, what: what.clone(), at: u32(at) }
+}
+
+// A part of a file, read from its start on: `at <= end`, and `end` is in the
+// file.
+struct Cursor {
+    at: usize,
+    end: usize,
+}
+
+fn (c: Cursor).left() usize {
+    return c.end - c.at
+}
+
+fn (c: mut Cursor)->byte(b: []u8) u8!Fault {
+    if c.at == c.end {
+        return malformed(c.at, "it ends too early")
+    }
+    c.at += 1
+    return b[c.at - 1]
+}
+
+// An unsigned LEB128 of 32 bits.
+fn (c: mut Cursor)->unsigned(b: []u8) u32!Fault {
+    var n: u32 = 0
+    var shift: u32 = 0
+    for {
+        let x: u8 = try c->byte(b)
+        if shift == 28 && x > 0x0f {
+            return malformed(c.at - 1, "a number has more than 32 bits")
+        }
+        n |= u32(x & 0x7f) << shift
+        if x < 0x80 {
+            return n
+        }
+        shift += 7
+    }
+}
+
+// A signed LEB128 of 32 bits.
+fn (c: mut Cursor)->signed(b: []u8) i32!Fault {
+    var n: i64 = 0
+    var shift: i64 = 0
+    for {
+        let x: u8 = try c->byte(b)
+        n |= i64(x & 0x7f) << shift
+        shift += 7
+        if x < 0x80 {
+            if (x & 0x40) != 0 {
+                n -= i64(1) << shift
+            }
+            let narrow: ?i32 = i32.checked(n)
+            if narrow == null {
+                return malformed(c.at - 1, "a number has more than 32 bits")
+            }
+            return narrow
+        }
+        if shift == 35 {
+            return malformed(c.at - 1, "a number has more than 32 bits")
+        }
+    }
+}
+
+// The next `len` bytes.
+fn (c: mut Cursor)->take(len: u32) image::Span!Fault {
+    if usize(len) > c.left() {
+        return malformed(c.at, "a length is past the end of what holds it")
+    }
+    let start: usize = c.at
+    c.at += usize(len)
+    return image::Span{ start: u32(start), len: len }
+}
+
+// The next `len` bytes, to read by themselves.
+fn (c: mut Cursor)->part(len: u32) Cursor!Fault {
+    let at: image::Span = try c->take(len)
+    return Cursor{ at: usize(at.start), end: usize(at.start) + usize(len) }
+}
+
+// A length, then as many bytes of UTF-8.
+fn (c: mut Cursor)->name(b: []u8) image::Span!Fault {
+    let len: u32 = try c->unsigned(b)
+    let at: image::Span = try c->take(len)
+    if !utf8::is_valid(at.view(b)) {
+        return malformed(usize(at.start), "a name isn't UTF-8")
+    }
+    return at
+}
+
+// How many items follow, each of `least` bytes or more: never more than there
+// is room for, so a list may be made for them.
+fn (c: mut Cursor)->count(b: []u8, least: usize) usize!Fault {
+    let n: usize = usize(try c->unsigned(b))
+    if n > c.left() / least {
+        return malformed(c.at, "a count is past the end of what holds it")
+    }
+    return n
+}
+
+fn (c: Cursor).finish() !Fault {
+    if c.at != c.end {
+        return malformed(c.at, "a section is longer than what it holds")
+    }
+}

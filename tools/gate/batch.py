@@ -1703,6 +1703,7 @@ UNIT_TEST_FILES = (
     'src/link/macho.test.kova',
     'src/link/macho_relocatable.test.kova',
     'src/link/object_symbols.test.kova',
+    'src/link/wasm/wasm.test.kova',
     'src/mir/allocate.test.kova',
     'src/mir/block_order.test.kova',
     'src/mir/build_record.test.kova',

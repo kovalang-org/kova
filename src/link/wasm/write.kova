@@ -1,0 +1,360 @@
+// The object writer. Its sections: types, imports, functions, exports, the
+// table's functions, code, data, then what a linker reads: the symbols, the
+// relocations and the features the code may use.
+//
+// The fields hold what they would if the object were loaded as it is, so it
+// is a valid module, as the conventions ask: `wasm-ld` built with its checks
+// on warns of any other value.
+
+const SYMBOL_WEAK: u32 = 0x01
+const SYMBOL_LOCAL: u32 = 0x02
+const SYMBOL_HIDDEN: u32 = 0x04
+const SYMBOL_UNDEFINED: u32 = 0x10
+const SYMBOL_EXPORTED: u32 = 0x20
+const SYMBOL_EXPLICIT_NAME: u32 = 0x40
+const SYMBOL_NO_STRIP: u32 = 0x80
+const SYMBOL_THREAD_LOCAL: u32 = 0x100
+const SYMBOL_ABSOLUTE: u32 = 0x200
+
+const LINKING_VERSION: u8 = 2
+const LINKING_SEGMENTS: u8 = 5
+const LINKING_CONSTRUCTORS: u8 = 6
+const LINKING_COMDATS: u8 = 7
+const LINKING_SYMBOLS: u8 = 8
+const LINKING_ARCHITECTURE: u8 = 9
+
+// What generated code may use beyond the first version of WebAssembly: every
+// browser that can run a page has it. A linker or an optimiser that runs
+// after refuses code of a feature no object names.
+const FEATURES: [9]String = [
+    "bulk-memory",
+    "bulk-memory-opt",
+    "call-indirect-overlong",
+    "multivalue",
+    "mutable-globals",
+    "nontrapping-fptoint",
+    "reference-types",
+    "sign-ext",
+    "simd128",
+]
+
+// The object `o` as a file for `wasm-ld`, which has to be given its symbols'
+// names. Refuses a local symbol that nothing defined.
+pub fn (o: Object).write() List<u8>!Refusal {
+    var w = Writer{ .. }
+    for i in 0..<o.types.len() {
+        w.places.types->push(u32(i))
+    }
+    // Imported functions have the first indices.
+    for s in o.symbols {
+        w.places.numbers->push(0)
+        if !s.defined && s.binding == Binding.Local {
+            return Refusal.Undefined{ object: o.name.clone(), name: o.text(s.name) }
+        }
+        if s.kind == SymbolKind.Function && !s.defined {
+            w.places.numbers[w.places.numbers.len() - 1] = w.imported
+            w.imported += 1
+        }
+    }
+    w.places.slots = List<u32>.filled(usize(w.imported) + o.functions.len(), 0)
+    var segments = List<u32>.new()
+    var end: u64 = 0
+    for s in o.segments {
+        let start: u64 = align_up(end, s.alignment_log)
+        end = start + u64(s.size)
+        if end > u64(u32.MAX) {
+            return Refusal.MemoryFull
+        }
+        segments->push(u32(start))
+    }
+    for i, s in o.symbols {
+        if !s.defined {
+            continue
+        }
+        if s.kind == SymbolKind.Function {
+            w.places.numbers[i] = w.imported + s.index
+        } else {
+            w.places.numbers[i] = segments[usize(s.index)] + s.offset
+        }
+    }
+    var elements = List<u32>.new()
+    for r in o.relocations {
+        if r.field == Field.TableIndexSleb || r.field == Field.TableIndexI32 {
+            w.places->take_slot(w.places.numbers[usize(r.index)], mut elements)
+        }
+    }
+    var out = List<u8>.new()
+    out->reserve(o.bytes.len() + o.bytes.len() / 2)
+    out->append(HEADER)
+    w->put_declarations(mut out, o)
+    if elements.len() != 0 {
+        put_elements(mut out, elements)
+        w.sections += 1
+    }
+    if o.functions.len() != 0 {
+        w->put_code(mut out, o)
+    }
+    if o.segments.len() != 0 {
+        w->put_data(mut out, o, segments)
+    }
+    let at: usize = open_custom(mut out, "linking")
+    out->push(LINKING_VERSION)
+    w.put_segment_names(mut out, o)
+    w.put_symbols(mut out, o)
+    close_section(mut out, at)
+    put_relocations(mut out, "reloc.CODE", w.code, o, w.code_rows)
+    put_relocations(mut out, "reloc.DATA", w.data, o, w.data_rows)
+    let features: usize = open_custom(mut out, "target_features")
+    put_unsigned(mut out, u64(FEATURES.len()))
+    for f in FEATURES {
+        out->push('+')
+        put_name(mut out, f)
+    }
+    close_section(mut out, features)
+    return out
+}
+
+// A relocation and its place in the section's contents.
+struct Row {
+    at: u32,
+    relocation: u32,
+}
+
+struct Writer {
+    places: Places = Places{ .. },
+    imported: u32 = 0,
+    // How many sections are written, and which of them are code and data.
+    sections: u32 = 0,
+    code: u32 = 0,
+    data: u32 = 0,
+    code_rows: List<Row> = List<Row>.new(),
+    data_rows: List<Row> = List<Row>.new(),
+}
+
+fn align_up(n: u64, alignment_log: u8) u64 {
+    let mask: u64 = (u64(1) << u64(alignment_log)) - 1
+    return (n + mask) & ~mask
+}
+
+fn (w: mut Writer)->put_declarations(out: mut List<u8>, o: Object) {
+    let types: usize = open_section(mut out, 1)
+    put_unsigned(mut out, u64(o.types.len()))
+    for t in o.types {
+        out->push(0x60)
+        out->append(o.view(t))
+    }
+    close_section(mut out, types)
+
+    let imports: usize = open_section(mut out, 2)
+    put_unsigned(mut out, u64(w.imported) + 3)
+    put_name(mut out, "env")
+    put_name(mut out, "__linear_memory")
+    out->append([2, 0, 0])
+    for s in o.symbols {
+        if s.kind != SymbolKind.Function || s.defined {
+            continue
+        }
+        if s.index == NONE {
+            put_name(mut out, "env")
+            put_name(mut out, o.view(s.name))
+        } else {
+            let from: Import = o.imports[usize(s.index)]
+            put_name(mut out, o.view(from.module))
+            put_name(mut out, o.view(from.field))
+        }
+        out->push(0)
+        put_unsigned(mut out, u64(s.type_index))
+    }
+    put_name(mut out, "env")
+    put_name(mut out, STACK_POINTER_NAME)
+    out->append([3, 0x7f, 1])
+    put_name(mut out, "env")
+    put_name(mut out, TABLE_NAME)
+    out->append([1, 0x70, 0, 0])
+    close_section(mut out, imports)
+
+    let functions: usize = open_section(mut out, 3)
+    put_unsigned(mut out, u64(o.functions.len()))
+    for f in o.functions {
+        put_unsigned(mut out, u64(f.type_index))
+    }
+    close_section(mut out, functions)
+    w.sections = 3
+
+    if o.exports.len() != 0 {
+        let exports: usize = open_section(mut out, 7)
+        put_unsigned(mut out, u64(o.exports.len()))
+        for e in o.exports {
+            put_name(mut out, o.view(e.name))
+            out->push(0)
+            put_unsigned(mut out, u64(w.places.numbers[usize(e.symbol)]))
+        }
+        close_section(mut out, exports)
+        w.sections += 1
+    }
+}
+
+// Appends `chunk`'s bytes with its fields filled in place, and notes where
+// they are in the contents of a section, which start at `from`.
+fn put_chunk(
+    out: mut List<u8>,
+    o: Object,
+    chunk: Chunk,
+    places: Places,
+    from: usize,
+    rows: mut List<Row>,
+) {
+    let start: usize = out.len()
+    out->append(o.view(chunk.bytes))
+    for i, r in o.relocations_of(chunk) {
+        let at: usize = start + usize(r.at - chunk.bytes.start)
+        // An offset that only the final address makes right is 0 till then.
+        let value: u32 = places.value(r, 0, 0) ?? 0
+        if r.field.in_data() {
+            out[at..<(at + 4)] = u32.to_little_endian(value)
+        } else {
+            out[at..<(at + 5)] = padded(value, r.field.is_signed())
+        }
+        rows->push(Row{ at: u32(at - from), relocation: chunk.relocations.start + u32(i) })
+    }
+}
+
+fn (w: mut Writer)->put_code(out: mut List<u8>, o: Object) {
+    let at: usize = open_section(mut out, 10)
+    put_unsigned(mut out, u64(o.functions.len()))
+    for f in o.functions {
+        put_unsigned(mut out, u64(f.chunk.bytes.len))
+        put_chunk(mut out, o, f.chunk, w.places, at + 5, mut w.code_rows)
+    }
+    close_section(mut out, at)
+    w.code = w.sections
+    w.sections += 1
+}
+
+fn (w: mut Writer)->put_data(out: mut List<u8>, o: Object, starts: []u32) {
+    let at: usize = open_section(mut out, 11)
+    put_unsigned(mut out, u64(o.segments.len()))
+    for i, s in o.segments {
+        put_segment_start(mut out, starts[i], s.size)
+        if s.chunk.bytes.len == 0 {
+            out->append(List<u8>.filled(usize(s.size), 0))
+        } else {
+            put_chunk(mut out, o, s.chunk, w.places, at + 5, mut w.data_rows)
+        }
+    }
+    close_section(mut out, at)
+    w.data = w.sections
+    w.sections += 1
+}
+
+// Data that is copied to `address` before the module runs.
+fn put_segment_start(out: mut List<u8>, address: u32, size: u32) {
+    out->append([0, 0x41])
+    put_signed(mut out, i64(i32.wrap(address)))
+    out->push(0x0b)
+    put_unsigned(mut out, u64(size))
+}
+
+// Names that say to `wasm-ld` which data is zeros.
+fn (_: Writer).put_segment_names(out: mut List<u8>, o: Object) {
+    if o.segments.len() == 0 {
+        return
+    }
+    let at: usize = open_section(mut out, LINKING_SEGMENTS)
+    put_unsigned(mut out, u64(o.segments.len()))
+    for s in o.segments {
+        var name: String = ".data."
+        if s.chunk.bytes.len == 0 {
+            name = ".bss."
+        }
+        put_unsigned(mut out, u64(name.len()) + u64(s.chunk.name.len))
+        out->append(name.bytes())
+        out->append(o.view(s.chunk.name))
+        put_unsigned(mut out, u64(s.alignment_log))
+        out->push(0)
+    }
+    close_section(mut out, at)
+}
+
+fn (w: Writer).put_symbols(out: mut List<u8>, o: Object) {
+    var exported = List<bool>.filled(o.symbols.len(), false)
+    for e in o.exports {
+        exported[usize(e.symbol)] = true
+    }
+    let at: usize = open_section(mut out, LINKING_SYMBOLS)
+    put_unsigned(mut out, u64(o.symbols.len()))
+    for i, s in o.symbols {
+        var flags: u32 = 0
+        if s.defined {
+            match s.binding {
+                // Not for the page or a C library to see, unless exported.
+                Binding.Global => flags = SYMBOL_HIDDEN
+                Binding.Weak => flags = SYMBOL_HIDDEN | SYMBOL_WEAK
+                Binding.Local => flags = SYMBOL_LOCAL
+            }
+        } else {
+            flags = SYMBOL_UNDEFINED
+        }
+        if exported[i] {
+            flags |= SYMBOL_EXPORTED
+        }
+        if s.keep || s.kind == SymbolKind.Table {
+            flags |= SYMBOL_NO_STRIP
+        }
+        match s.kind {
+            SymbolKind.Function => {
+                let explicit: bool = !s.defined && s.index != NONE
+                if explicit {
+                    flags |= SYMBOL_EXPLICIT_NAME
+                }
+                out->push(0)
+                put_unsigned(mut out, u64(flags))
+                put_unsigned(mut out, u64(w.places.numbers[i]))
+                if s.defined || explicit {
+                    put_name(mut out, o.view(s.name))
+                }
+            }
+            SymbolKind.Data => {
+                out->push(1)
+                put_unsigned(mut out, u64(flags))
+                put_name(mut out, o.view(s.name))
+                if s.defined {
+                    for n in [s.index, s.offset, s.size] {
+                        put_unsigned(mut out, u64(n))
+                    }
+                }
+            }
+            // The only global and the only table.
+            SymbolKind.StackPointer => {
+                out->push(2)
+                put_unsigned(mut out, u64(flags))
+                out->push(0)
+            }
+            SymbolKind.Table => {
+                out->push(5)
+                put_unsigned(mut out, u64(flags))
+                out->push(0)
+            }
+        }
+    }
+    close_section(mut out, at)
+}
+
+fn put_relocations(out: mut List<u8>, name: String, section: u32, o: Object, rows: []Row) {
+    if rows.len() == 0 {
+        return
+    }
+    let at: usize = open_custom(mut out, name)
+    put_unsigned(mut out, u64(section))
+    put_unsigned(mut out, u64(rows.len()))
+    for row in rows {
+        let r: Relocation = o.relocations[usize(row.relocation)]
+        out->push(r.field.code())
+        put_unsigned(mut out, u64(row.at))
+        put_unsigned(mut out, u64(r.index))
+        if r.field.is_address() {
+            put_signed(mut out, i64(r.addend))
+        }
+    }
+    close_section(mut out, at)
+}

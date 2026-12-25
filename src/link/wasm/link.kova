@@ -1,0 +1,712 @@
+// The linker: which objects' functions and data a page's module needs, where
+// they go, and the module itself.
+//
+// Memory is the stack, the data, the data that is zeros, then the heap. The
+// stack is first and grows down, so one that overflows overwrites nothing: it
+// goes on below 0, at the end of 4 GiB, which traps unless the memory has
+// grown that far. The runtime grows the memory for the heap; the module asks
+// only for what comes before it.
+//
+// A name is defined, or refused: also one that C declares weak, which other
+// linkers let be null. A function has one type in all objects, whether or not
+// anything calls it: a call of another type is a trap when it is reached.
+//
+// Functions and types are written in the order of the objects and of what is in
+// each, data too within one alignment; imports and the table's functions as
+// they are met from the exports on. So equal inputs give equal bytes. What generated code adds later
+// to tell a panic's place needs each function's place in the module, and that
+// a field gets shorter here than in the object: both are known in `put_code`.
+
+import std
+import kova_compiler::image
+import kova_compiler::link
+
+pub struct Options {
+    // Rounded up to 16 bytes.
+    pub stack_size: u32 = 0x10_0000,
+    // Whether the module names its functions, for a debugger and for traces.
+    pub names: bool = false,
+}
+
+// Names that the linker defines, unless an object does.
+fn linker_address(name: String, l: Layout) ?u32 {
+    match name {
+        "__stack_low" => return 0
+        "__stack_high", "__global_base" => return l.stack
+        "__data_end" => return l.data_end
+        "__heap_base" => return l.heap
+        _ => return null
+    }
+}
+
+struct Layout {
+    stack: u32 = 0,
+    data_end: u32 = 0,
+    heap: u32 = 0,
+}
+
+// A symbol of an object, by their places in the link's order.
+struct SymbolRef implements std::Equality {
+    object: u32,
+    symbol: u32,
+}
+
+// A function or data that is reached, whose own fields may not be read yet.
+struct ChunkRef {
+    object: u32,
+    index: u32,
+    is_data: bool,
+}
+
+// Data written as one piece: its first address and the one after its last.
+struct Run {
+    start: u32,
+    end: u32,
+}
+
+// The number of a function that is reached, until it has its own.
+const REACHED: u32 = u32.MAX - 1
+
+// The largest gap between data that is written as zeros, not left out: a new
+// piece takes about ten bytes, and browsers allow 100,000.
+const LARGEST_GAP: u32 = 64
+
+const PAGE: u32 = 0x1_0000
+
+// The export every module has.
+const MEMORY_NAME: String = "memory"
+
+// Rows of all objects stand in one list, each object's from its place in
+// `symbols`, `functions`, `segments` or `types` on.
+struct Linker {
+    symbols: List<usize> = List<usize>.new(),
+    functions: List<usize> = List<usize>.new(),
+    segments: List<usize> = List<usize>.new(),
+    types: List<usize> = List<usize>.new(),
+    // What each symbol means: itself, or the one chosen for its name.
+    bound: List<SymbolRef> = List<SymbolRef>.new(),
+    // What fields hold, once all is placed; a number is `NONE` till then, and
+    // of what isn't reached.
+    places: Places = Places{ .. },
+    // By function: its index, `NONE` if not reached.
+    indices: List<u32> = List<u32>.new(),
+    // By piece of data: whether it is reached, and its address.
+    live: List<bool> = List<bool>.new(),
+    addresses: List<u32> = List<u32>.new(),
+    // Each different type once, as the first object with it has it; which of
+    // them the module needs; and each object's types among them.
+    kinds: List<SymbolRef> = List<SymbolRef>.new(),
+    needed: List<bool> = List<bool>.new(),
+    type_ids: List<u32> = List<u32>.new(),
+    // Imported functions, and those whose address is taken, as they are met.
+    imports: List<SymbolRef> = List<SymbolRef>.new(),
+    taken: List<SymbolRef> = List<SymbolRef>.new(),
+    waiting: List<ChunkRef> = List<ChunkRef>.new(),
+    // What the module has, in its order.
+    code: List<ChunkRef> = List<ChunkRef>.new(),
+    data: List<ChunkRef> = List<ChunkRef>.new(),
+    layout: Layout = Layout{ .. },
+    runs: List<Run> = List<Run>.new(),
+}
+
+// The module made of what the objects' exports need.
+pub fn link_objects(objects: []Object, options: Options) List<u8>!Refusal {
+    var l = Linker{ .. }
+    l->number_types(objects)
+    try l->bind(objects)
+    try l->reach(objects)
+    try l->place(objects, options)
+    return try l->write(objects, options)
+}
+
+fn (l: mut Linker)->number_types(objects: []Object) {
+    var known = Map<String, u32>.new()
+    for i, o in objects {
+        l.types->push(l.type_ids.len())
+        for t, at in o.types {
+            let encoded: String = String.over(o.view(at))
+            var id: ?u32 = known.get(encoded)
+            if id == null {
+                id = u32(l.kinds.len())
+                l.kinds->push(SymbolRef{ object: u32(i), symbol: u32(t) })
+                known->put(encoded.clone(), id)
+            }
+            l.type_ids->push(id)
+        }
+    }
+    l.needed = List<bool>.filled(l.kinds.len(), false)
+}
+
+fn (l: Linker).type_id(object: u32, type_index: u32) u32 {
+    return l.type_ids[l.types[usize(object)] + usize(type_index)]
+}
+
+fn (l: Linker).row(s: SymbolRef) usize {
+    return l.symbols[usize(s.object)] + usize(s.symbol)
+}
+
+fn symbol_at(objects: []Object, s: SymbolRef) Symbol {
+    return objects[usize(s.object)].symbols[usize(s.symbol)]
+}
+
+// Which of two symbols of one name counts.
+fn (s: Symbol).weight() u32 {
+    if s.defined {
+        if s.binding == Binding.Weak {
+            return 2
+        }
+        return 3
+    }
+    return u32(s.index != NONE)
+}
+
+// Chooses the one meaning of each name, and refuses a second.
+fn (l: mut Linker)->bind(objects: []Object) !Refusal {
+    var names = link::Names.new()
+    var chosen = List<SymbolRef>.new()
+    var ids = List<u32>.new()
+    for i, o in objects {
+        l.symbols->push(ids.len())
+        l.functions->push(l.indices.len())
+        l.segments->push(l.live.len())
+        l.indices->append(List<u32>.filled(o.functions.len(), NONE))
+        l.live->append(List<bool>.filled(o.segments.len(), false))
+        for k, s in o.symbols {
+            let own_ref = SymbolRef{ object: u32(i), symbol: u32(k) }
+            let shared: bool = s.kind == SymbolKind.Function || s.kind == SymbolKind.Data
+            if !shared || (s.defined && s.binding == Binding.Local) {
+                ids->push(NONE)
+                continue
+            }
+            if s.binding == Binding.Local {
+                return Refusal.Undefined{ object: o.name.clone(), name: o.text(s.name) }
+            }
+            let id: u32 = names->intern("", o.view(s.name))
+            ids->push(id)
+            if usize(id) == chosen.len() {
+                chosen->push(own_ref)
+                continue
+            }
+            let first: SymbolRef = chosen[usize(id)]
+            let weight: u32 = symbol_at(objects, first).weight()
+            if weight == 3 && s.weight() == 3 {
+                return Refusal.Duplicate{
+                    name: o.text(s.name),
+                    first: objects[usize(first.object)].name.clone(),
+                    second: o.name.clone(),
+                }
+            }
+            if s.weight() > weight {
+                chosen[usize(id)] = own_ref
+            }
+        }
+    }
+    l.places.numbers = List<u32>.filled(ids.len(), NONE)
+    l.addresses = List<u32>.filled(l.live.len(), NONE)
+    for i, o in objects {
+        for k in 0..<o.symbols.len() {
+            let own_ref = SymbolRef{ object: u32(i), symbol: u32(k) }
+            let id: u32 = ids[l.bound.len()]
+            if id == NONE {
+                l.bound->push(own_ref)
+                continue
+            }
+            l.bound->push(chosen[usize(id)])
+            try l.check_same(objects, chosen[usize(id)], own_ref)
+        }
+    }
+}
+
+// Refuses `use` of a name if it isn't of the kind and type of what was
+// `chosen` for it, or comes from another place of the page.
+fn (l: Linker).check_same(objects: []Object, chosen: SymbolRef, use: SymbolRef) !Refusal {
+    let a: Symbol = symbol_at(objects, chosen)
+    let b: Symbol = symbol_at(objects, use)
+    let first: Object = objects[usize(chosen.object)]
+    let second: Object = objects[usize(use.object)]
+    var same: bool = a.kind == b.kind
+    if same && a.kind == SymbolKind.Function {
+        same = l.type_id(chosen.object, a.type_index) == l.type_id(use.object, b.type_index)
+        if !a.defined && a.index != NONE && b.index != NONE {
+            let from: Import = first.imports[usize(a.index)]
+            let other: Import = second.imports[usize(b.index)]
+            same = (
+                same
+                && first.view(from.module) == second.view(other.module)
+                && first.view(from.field) == second.view(other.field)
+            )
+        }
+    }
+    if !same {
+        return Refusal.Mismatch{
+            name: first.text(a.name),
+            first: first.name.clone(),
+            first_is: first.describe(a),
+            second: second.name.clone(),
+            second_is: second.describe(b),
+        }
+    }
+}
+
+// What a symbol is, as an error says it: "a function (i32, i64) -> (f64)".
+fn (o: Object).describe(s: Symbol) String {
+    if s.kind == SymbolKind.Data {
+        return "data"
+    }
+    var out = "a function "
+    let encoded: image::Span = o.types[usize(s.type_index)]
+    var c = Cursor{ at: usize(encoded.start), end: usize(encoded.start) + usize(encoded.len) }
+    for separator in ["(", " -> ("] {
+        out->append(separator)
+        // It was read before, or made here.
+        let count: u32!Fault = c->unsigned(o.bytes)
+        if count.error != null {
+            panic("a WebAssembly function type is damaged")
+        }
+        for i in 0..<usize(count) {
+            if i != 0 {
+                out->append(", ")
+            }
+            out->append(value_type_name(o.bytes[c.at + i]) ?? "?")
+        }
+        c.at += usize(count)
+        out->append(")")
+    }
+    if !s.defined && s.index != NONE {
+        let from: Import = o.imports[usize(s.index)]
+        out->append(" of the page's `${o.text(from.module)}.${o.text(from.field)}`")
+    }
+    return out
+}
+
+// Marks what the exports, and what C says to keep, need.
+fn (l: mut Linker)->reach(objects: []Object) !Refusal {
+    var exports: usize = 0
+    for i, o in objects {
+        exports += o.exports.len()
+        for e in o.exports {
+            try l->reach_symbol(objects, u32(i), e.symbol)
+        }
+        for k, s in o.symbols {
+            if s.keep {
+                try l->reach_symbol(objects, u32(i), u32(k))
+            }
+        }
+        for k, s in o.segments {
+            if s.keep {
+                l->reach_data(u32(i), u32(k))
+            }
+        }
+    }
+    if exports == 0 {
+        return Refusal.NothingExported
+    }
+    for let c = l.waiting->pop() {
+        let o: Object = objects[usize(c.object)]
+        let chunk: Chunk
+        if c.is_data {
+            chunk = o.segments[usize(c.index)].chunk
+        } else {
+            let f: Function = o.functions[usize(c.index)]
+            l.needed[usize(l.type_id(c.object, f.type_index))] = true
+            chunk = f.chunk
+        }
+        for r in o.relocations_of(chunk) {
+            if r.field == Field.TypeIndexLeb {
+                l.needed[usize(l.type_id(c.object, r.index))] = true
+                continue
+            }
+            try l->reach_symbol(objects, c.object, r.index)
+            if r.field == Field.TableIndexSleb || r.field == Field.TableIndexI32 {
+                l.taken->push(l.bound[l.symbols[usize(c.object)] + usize(r.index)])
+            }
+        }
+    }
+}
+
+fn (l: mut Linker)->reach_data(object: u32, segment: u32) {
+    let row: usize = l.segments[usize(object)] + usize(segment)
+    if !l.live[row] {
+        l.live[row] = true
+        l.waiting->push(ChunkRef{ object: object, index: segment, is_data: true })
+    }
+}
+
+fn (l: mut Linker)->reach_symbol(objects: []Object, object: u32, symbol: u32) !Refusal {
+    let to: SymbolRef = l.bound[l.symbols[usize(object)] + usize(symbol)]
+    let s: Symbol = symbol_at(objects, to)
+    match s.kind {
+        SymbolKind.Function => {
+            if s.defined {
+                let row: usize = l.functions[usize(to.object)] + usize(s.index)
+                if l.indices[row] == NONE {
+                    l.indices[row] = REACHED
+                    l.waiting->push(ChunkRef{ object: to.object, index: s.index, is_data: false })
+                }
+                return
+            }
+            // Imports have the first indices, so theirs are known at once.
+            if s.index != NONE {
+                let row: usize = l.row(to)
+                if l.places.numbers[row] == NONE {
+                    l.places.numbers[row] = u32(l.imports.len())
+                    l.imports->push(to)
+                    l.needed[usize(l.type_id(to.object, s.type_index))] = true
+                }
+                return
+            }
+        }
+        SymbolKind.Data => {
+            if s.defined {
+                l->reach_data(to.object, s.index)
+                return
+            }
+            let name: String = String.over(objects[usize(to.object)].view(s.name))
+            if linker_address(name, l.layout) != null {
+                return
+            }
+        }
+        SymbolKind.StackPointer, SymbolKind.Table => return
+    }
+    let o: Object = objects[usize(object)]
+    return Refusal.Undefined{ object: o.name.clone(), name: o.text(o.symbols[usize(symbol)].name) }
+}
+
+// Gives each function its index, each piece of data its address, and from
+// them each symbol its number.
+fn (l: mut Linker)->place(objects: []Object, options: Options) !Refusal {
+    var next = u32(l.imports.len())
+    for i, o in objects {
+        for k in 0..<o.functions.len() {
+            let row: usize = l.functions[i] + k
+            if l.indices[row] != NONE {
+                l.indices[row] = next
+                next += 1
+                l.code->push(ChunkRef{ object: u32(i), index: u32(k), is_data: false })
+            }
+        }
+    }
+    var at: u64 = align_up(u64(options.stack_size), 4)
+    if at > u64(u32.MAX) {
+        return Refusal.MemoryFull
+    }
+    l.layout.stack = u32(at)
+    // What is aligned most goes first: in the objects' order, each text before
+    // a number would leave a gap.
+    var alignments: u32 = 0
+    for i, o in objects {
+        for k, s in o.segments {
+            if l.live[l.segments[i] + k] {
+                alignments |= u32(1) << u32(s.alignment_log)
+            }
+        }
+    }
+    for zeros in [false, true] {
+        for alignment_log in (u8(0)..<32).reversed() {
+            if ((alignments >> u32(alignment_log)) & 1) != 0 {
+                at = try l->place_data(objects, at, alignment_log, zeros)
+            }
+        }
+    }
+    l.layout.data_end = u32(at)
+    let heap: u64 = align_up(at, 4)
+    if heap > u64(u32.MAX) {
+        return Refusal.MemoryFull
+    }
+    l.layout.heap = u32(heap)
+    for row in 0..<l.bound.len() {
+        let to: SymbolRef = l.bound[row]
+        let s: Symbol = symbol_at(objects, to)
+        match s.kind {
+            SymbolKind.Function => {
+                if s.defined {
+                    l.places.numbers[row] = (
+                        l.indices[l.functions[usize(to.object)] + usize(s.index)]
+                    )
+                } else {
+                    l.places.numbers[row] = l.places.numbers[l.row(to)]
+                }
+            }
+            SymbolKind.Data => {
+                if s.defined {
+                    let start: u32 = l.addresses[l.segments[usize(to.object)] + usize(s.index)]
+                    if start != NONE {
+                        l.places.numbers[row] = start + s.offset
+                    }
+                } else {
+                    let name: String = String.over(objects[usize(to.object)].view(s.name))
+                    l.places.numbers[row] = linker_address(name, l.layout) ?? NONE
+                }
+            }
+            // The only one of its kind.
+            SymbolKind.StackPointer, SymbolKind.Table => l.places.numbers[row] = 0
+        }
+    }
+}
+
+// Gives addresses from `at` on to the data of one alignment that is zeros, or
+// that isn't, and returns the end of it.
+fn (l: mut Linker)->place_data(
+    objects: []Object,
+    at: u64,
+    alignment_log: u8,
+    zeros: bool,
+) u64!Refusal {
+    var end: u64 = at
+    for i, o in objects {
+        for k, s in o.segments {
+            let row: usize = l.segments[i] + k
+            if (
+                !l.live[row]
+                || s.alignment_log != alignment_log
+                || (s.chunk.bytes.len == 0) != zeros
+            ) {
+                continue
+            }
+            let start: u64 = align_up(end, alignment_log)
+            end = start + u64(s.size)
+            if end > u64(u32.MAX) {
+                return Refusal.MemoryFull
+            }
+            l.addresses[row] = u32(start)
+            if !zeros {
+                l->extend_runs(u32(start), u32(end))
+                l.data->push(ChunkRef{ object: u32(i), index: u32(k), is_data: true })
+            }
+        }
+    }
+    return end
+}
+
+fn (l: mut Linker)->extend_runs(start: u32, end: u32) {
+    if l.runs.len() != 0 {
+        let last: mut Run = mut l.runs[l.runs.len() - 1]
+        if start - last.end <= LARGEST_GAP {
+            last.end = end
+            return
+        }
+    }
+    l.runs->push(Run{ start: start, end: end })
+}
+
+// Appends `chunk` of the object `object`, with each field as short as its
+// value.
+fn (l: Linker).put_chunk(out: mut List<u8>, o: Object, object: u32, chunk: Chunk) !Refusal {
+    let symbols: usize = l.symbols[usize(object)]
+    let types: usize = l.types[usize(object)]
+    var from: u32 = chunk.bytes.start
+    for r in o.relocations_of(chunk) {
+        out->append(o.bytes[usize(from)..<usize(r.at)])
+        from = r.at + r.field.width()
+        let value: ?u32 = l.places.value(r, symbols, types)
+        if value == null {
+            return Refusal.Unsupported{
+                object: o.name.clone(),
+                what: "an access outside the memory in `${o.text(chunk.name)}`",
+            }
+        }
+        if r.field.in_data() {
+            out->append(u32.to_little_endian(value))
+        } else if r.field.is_signed() {
+            put_signed(mut out, i64(i32.wrap(value)))
+        } else {
+            put_unsigned(mut out, u64(value))
+        }
+    }
+    out->append(o.bytes[usize(from)..<(usize(chunk.bytes.start) + usize(chunk.bytes.len))])
+}
+
+fn (l: mut Linker)->write(objects: []Object, options: Options) List<u8>!Refusal {
+    l.places.slots = List<u32>.filled(l.imports.len() + l.code.len(), 0)
+    var elements = List<u32>.new()
+    for s in l.taken {
+        l.places->take_slot(l.places.numbers[l.row(s)], mut elements)
+    }
+    var types = List<u32>.new()
+    var type_count: u32 = 0
+    for needed in l.needed {
+        types->push(type_count)
+        type_count += u32(needed)
+    }
+    for id in l.type_ids {
+        l.places.types->push(types[usize(id)])
+    }
+
+    // No field gets longer, and 64 KiB is enough for the rest of most modules:
+    // one allocation.
+    var size: u64 = 0x1_0000
+    for c in l.code {
+        let chunk: Chunk = objects[usize(c.object)].functions[usize(c.index)].chunk
+        size += u64(chunk.bytes.len) + 10
+        if options.names {
+            size += u64(chunk.name.len) + 10
+        }
+    }
+    for run in l.runs {
+        size += u64(run.end - run.start) + 16
+    }
+    if size > u64(u32.MAX) {
+        return Refusal.ModuleTooLarge
+    }
+    var out = List<u8>.new()
+    out->reserve(usize(size))
+    out->append(HEADER)
+    l.put_types(mut out, objects, type_count)
+    l.put_imports(mut out, objects)
+
+    let functions: usize = open_section(mut out, 3)
+    put_unsigned(mut out, u64(l.code.len()))
+    for c in l.code {
+        let f: Function = objects[usize(c.object)].functions[usize(c.index)]
+        put_unsigned(mut out, u64(types[usize(l.type_id(c.object, f.type_index))]))
+    }
+    close_section(mut out, functions)
+
+    let table: usize = open_section(mut out, 4)
+    out->append([1, 0x70, 1])
+    put_unsigned(mut out, u64(elements.len()) + 1)
+    put_unsigned(mut out, u64(elements.len()) + 1)
+    close_section(mut out, table)
+
+    let memory: usize = open_section(mut out, 5)
+    out->append([1, 0])
+    put_unsigned(mut out, (u64(l.layout.heap) + u64(PAGE) - 1) / u64(PAGE))
+    close_section(mut out, memory)
+
+    let stack: usize = open_section(mut out, 6)
+    out->append([1, 0x7f, 1, 0x41])
+    put_signed(mut out, i64(i32.wrap(l.layout.stack)))
+    out->push(0x0b)
+    close_section(mut out, stack)
+
+    try l.put_exports(mut out, objects)
+    put_elements(mut out, elements)
+    try l.put_code(mut out, objects)
+    try l.put_data(mut out, objects)
+    if options.names {
+        l.put_names(mut out, objects)
+    }
+    return out
+}
+
+fn (l: Linker).put_types(out: mut List<u8>, objects: []Object, count: u32) {
+    let at: usize = open_section(mut out, 1)
+    put_unsigned(mut out, u64(count))
+    for id, first in l.kinds {
+        if l.needed[id] {
+            let o: Object = objects[usize(first.object)]
+            out->push(0x60)
+            out->append(o.view(o.types[usize(first.symbol)]))
+        }
+    }
+    close_section(mut out, at)
+}
+
+fn (l: Linker).put_imports(out: mut List<u8>, objects: []Object) {
+    if l.imports.len() == 0 {
+        return
+    }
+    let at: usize = open_section(mut out, 2)
+    put_unsigned(mut out, u64(l.imports.len()))
+    for ref in l.imports {
+        let o: Object = objects[usize(ref.object)]
+        let s: Symbol = symbol_at(objects, ref)
+        let from: Import = o.imports[usize(s.index)]
+        put_name(mut out, o.view(from.module))
+        put_name(mut out, o.view(from.field))
+        out->push(0)
+        let row: usize = l.types[usize(ref.object)] + usize(s.type_index)
+        put_unsigned(mut out, u64(l.places.types[row]))
+    }
+    close_section(mut out, at)
+}
+
+fn (l: Linker).put_exports(out: mut List<u8>, objects: []Object) !Refusal {
+    let at: usize = open_section(mut out, 7)
+    var count: usize = 1
+    for o in objects {
+        count += o.exports.len()
+    }
+    put_unsigned(mut out, u64(count))
+    put_name(mut out, MEMORY_NAME)
+    out->append([2, 0])
+    var names = Set<String>.new()
+    for i, o in objects {
+        for e in o.exports {
+            let name: String = o.text(e.name)
+            if name == MEMORY_NAME {
+                return Refusal.ExportsMemory
+            }
+            if names.contains(name) {
+                return Refusal.DuplicateExport{ name: own name }
+            }
+            put_name(mut out, name)
+            names->add(own name)
+            out->push(0)
+            put_unsigned(mut out, u64(l.places.numbers[l.symbols[i] + usize(e.symbol)]))
+        }
+    }
+    close_section(mut out, at)
+}
+
+fn (l: Linker).put_code(out: mut List<u8>, objects: []Object) !Refusal {
+    let at: usize = open_section(mut out, 10)
+    put_unsigned(mut out, u64(l.code.len()))
+    // A body's size stands before it, and is known once its fields are.
+    var body = List<u8>.new()
+    for c in l.code {
+        let o: Object = objects[usize(c.object)]
+        body->clear()
+        try l.put_chunk(mut body, o, c.object, o.functions[usize(c.index)].chunk)
+        put_unsigned(mut out, u64(body.len()))
+        out->append(body[0..])
+    }
+    close_section(mut out, at)
+}
+
+fn (l: Linker).put_data(out: mut List<u8>, objects: []Object) !Refusal {
+    if l.runs.len() == 0 {
+        return
+    }
+    let at: usize = open_section(mut out, 11)
+    put_unsigned(mut out, u64(l.runs.len()))
+    var run: usize = 0
+    var address: u32 = 0
+    for c in l.data {
+        let o: Object = objects[usize(c.object)]
+        let s: Segment = o.segments[usize(c.index)]
+        let start: u32 = l.addresses[l.segments[usize(c.object)] + usize(c.index)]
+        if run < l.runs.len() && start == l.runs[run].start {
+            put_segment_start(mut out, start, l.runs[run].end - start)
+            address = start
+            run += 1
+        }
+        for _ in address..<start {
+            out->push(0)
+        }
+        try l.put_chunk(mut out, o, c.object, s.chunk)
+        address = start + s.size
+    }
+    close_section(mut out, at)
+}
+
+// The functions' names, as a debugger shows them.
+fn (l: Linker).put_names(out: mut List<u8>, objects: []Object) {
+    let section: usize = open_custom(mut out, "name")
+    let at: usize = open_section(mut out, 1)
+    put_unsigned(mut out, u64(l.imports.len() + l.code.len()))
+    var index: u64 = 0
+    for ref in l.imports {
+        put_unsigned(mut out, index)
+        put_name(mut out, objects[usize(ref.object)].view(symbol_at(objects, ref).name))
+        index += 1
+    }
+    for c in l.code {
+        let o: Object = objects[usize(c.object)]
+        put_unsigned(mut out, index)
+        put_name(mut out, o.view(o.functions[usize(c.index)].chunk.name))
+        index += 1
+    }
+    close_section(mut out, at)
+    close_section(mut out, section)
+}

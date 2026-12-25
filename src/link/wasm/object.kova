@@ -1,0 +1,476 @@
+//! Relocatable objects of WebAssembly, and a page's module linked from them,
+//! with no other tool.
+//!
+//! An `Object` is made in memory, by the code generator, or read from what
+//! Clang wrote (`Object.read`). `link_objects` makes the module from objects; a
+//! program whose C another linker links has its object written out
+//! (`write`). So Kova's own object is never encoded only to be read
+//! back.
+//!
+//! The format is the tool conventions' (`Linking.md`, version 2), as Clang
+//! writes it and `wasm-ld` reads it. Of it an object here holds functions,
+//! data, the stack's global and the one table: what C and Kova need for one
+//! thread at 32 bits. A reader refuses all else by name.
+// A symbol is named by its place in the object. Symbols, types, code and data
+// are given in the caller's order and written in it, so equal calls give equal
+// bytes.
+
+import std
+import kova_compiler::host
+import kova_compiler::image
+
+pub enum Refusal implements std::Error, std::Equality, std::Format {
+    // Bytes that are no object, or one that was cut or spoiled, and where.
+    Malformed {
+        object: String,
+        what: String,
+        at: u32,
+    },
+    // What an object may hold, and this linker doesn't handle.
+    Unsupported {
+        object: String,
+        what: String,
+    },
+    Undefined {
+        object: String,
+        name: String,
+    },
+    Duplicate {
+        name: String,
+        first: String,
+        second: String,
+    },
+    // One name for two things: each object's, as text.
+    Mismatch {
+        name: String,
+        first: String,
+        first_is: String,
+        second: String,
+        second_is: String,
+    },
+    // Two functions exported under one name.
+    DuplicateExport {
+        name: String,
+    },
+    // A function exported as `memory`.
+    ExportsMemory,
+    NothingExported,
+    // The stack and data need more than 4 GiB.
+    MemoryFull,
+    // The module would be over 4 GiB.
+    ModuleTooLarge,
+}
+
+// Whether it is of what the program asks for; any other is a fault of the
+// objects, which `kova` makes and ships.
+fn (r: Refusal).is_the_programs() bool {
+    match r {
+        Refusal.DuplicateExport,
+        Refusal.ExportsMemory,
+        Refusal.MemoryFull,
+        Refusal.ModuleTooLarge => return true
+        _ => return false
+    }
+}
+
+pub fn (r: Refusal).format(out: mut String) {
+    match r {
+        Refusal.Malformed => {
+            out->append(
+                "${r.object} isn't a WebAssembly object, or it is damaged: ${r.what}, at byte ${r.at}",
+            )
+        }
+        Refusal.Unsupported => out->append("${r.object} has ${r.what}, which can't be linked")
+        Refusal.Undefined => out->append("${r.object} uses `${r.name}`, which nothing defines")
+        Refusal.Duplicate => {
+            out->append("`${r.name}` is defined twice: in ${r.first} and in ${r.second}")
+        }
+        Refusal.Mismatch => {
+            out->append(
+                "`${r.name}` is ${r.first_is} in ${r.first} and ${r.second_is} in ${r.second}",
+            )
+        }
+        Refusal.DuplicateExport => out->append("two exports are named `${r.name}`")
+        Refusal.ExportsMemory => {
+            out->append(
+                "a function is exported as `memory`, the name of the page's memory: give it another name",
+            )
+        }
+        Refusal.NothingExported => out->append("no object exports a function")
+        Refusal.MemoryFull => out->append("the stack and data need more than 4 GiB")
+        Refusal.ModuleTooLarge => out->append("the module needs more than 4 GiB")
+    }
+    if !r.is_the_programs() {
+        out->append("; ${host::BUG_REPORT}")
+    }
+}
+
+pub enum Binding implements std::Equality {
+    // One definition for all objects.
+    Global,
+    // Gives way to a global one, or to an earlier weak one.
+    Weak,
+    // The object's own; its name is only shown.
+    Local,
+}
+
+enum SymbolKind implements std::Equality {
+    Function,
+    Data,
+    StackPointer,
+    Table,
+}
+
+// No index: an import under the symbol's own name, what the link drops.
+const NONE: u32 = u32.MAX
+
+struct Symbol {
+    kind: SymbolKind,
+    binding: Binding = Binding.Global,
+    defined: bool = false,
+    // Kept, with what it names, whether or not anything uses it.
+    keep: bool = false,
+    name: image::Span = image::Span{ .. },
+    // A function's type.
+    type_index: u32 = 0,
+    // Its place in `functions` or `segments`. Of an undefined function, in
+    // `imports`, or `NONE` if an object must define it.
+    index: u32 = NONE,
+    // Of data, in its segment.
+    offset: u32 = 0,
+    size: u32 = 0,
+}
+
+// A field of a function or of data that a linker fills.
+struct Relocation {
+    // In the object's bytes; of a `Body`, in the body's.
+    at: u32,
+    // A symbol, or a type for `TypeIndexLeb`.
+    index: u32,
+    // Added to an address.
+    addend: i32,
+    field: Field,
+}
+
+// What is linked or dropped as a whole.
+struct Chunk {
+    bytes: image::Span,
+    // A run of the object's relocations, in the order of their places.
+    relocations: image::Span = image::Span{ .. },
+    // Of the first symbol that names it.
+    name: image::Span = image::Span{ .. },
+}
+
+struct Function {
+    type_index: u32,
+    chunk: Chunk,
+}
+
+struct Segment {
+    alignment_log: u8,
+    size: u32,
+    keep: bool = false,
+    // Without bytes if all are zero.
+    chunk: Chunk,
+}
+
+struct Import {
+    module: image::Span,
+    field: image::Span,
+}
+
+struct Export {
+    symbol: u32,
+    name: image::Span,
+}
+
+// Names, types, bodies and data are runs of `bytes`: of one read, the file.
+pub struct Object {
+    // Whose object it is, for errors.
+    name: String,
+    bytes: List<u8> = List<u8>.new(),
+    // Each as the format writes it after the byte 0x60.
+    types: List<image::Span> = List<image::Span>.new(),
+    known_types: Map<String, u32> = Map<String, u32>.new(),
+    imports: List<Import> = List<Import>.new(),
+    functions: List<Function> = List<Function>.new(),
+    segments: List<Segment> = List<Segment>.new(),
+    symbols: List<Symbol> = List<Symbol>.new(),
+    exports: List<Export> = List<Export>.new(),
+    relocations: List<Relocation> = List<Relocation>.new(),
+}
+
+// Symbols every object made here has: the global that holds the stack's
+// address, for `GlobalIndexLeb`, and the table, for `TableNumberLeb`.
+pub const STACK_POINTER: u32 = 0
+pub const FUNCTION_TABLE: u32 = 1
+
+const STACK_POINTER_NAME: String = "__stack_pointer"
+const TABLE_NAME: String = "__indirect_function_table"
+
+pub fn Object.new(name: String) Object {
+    var o = Object{ name: name.clone(), .. }
+    o.symbols->push(Symbol{ kind: SymbolKind.StackPointer, .. })
+    o.symbols->push(Symbol{ kind: SymbolKind.Table, .. })
+    return o
+}
+
+// The bytes of a function or of data, with the fields a linker fills. One can
+// be cleared and used again for the next.
+pub struct Body {
+    // A function's: its instructions and its last `end`.
+    pub bytes: List<u8> = List<u8>.new(),
+    relocations: List<Relocation> = List<Relocation>.new(),
+}
+
+pub fn Body.new() Body {
+    return Body{ .. }
+}
+
+pub fn (b: mut Body)->clear() {
+    b.bytes->clear()
+    b.relocations->clear()
+}
+
+// Appends a field that will hold what `index` is: a symbol's index or
+// address, or the index of a type. `addend` is added to an address, and 0 for
+// all else.
+pub fn (b: mut Body)->put_field(field: Field, index: u32, addend: i32) {
+    b.relocations->push(
+        Relocation{ at: u32(b.bytes.len()), index: index, addend: addend, field: field },
+    )
+    if field.in_data() {
+        b.bytes->append([0, 0, 0, 0])
+    } else {
+        b.bytes->append(padded(0, false))
+    }
+}
+
+// Whether `index` is of the kind that `field` holds.
+fn (o: Object).suits(field: Field, index: u32) bool {
+    if field == Field.TypeIndexLeb {
+        return usize(index) < o.types.len()
+    }
+    if usize(index) >= o.symbols.len() {
+        return false
+    }
+    let kind: SymbolKind = o.symbols[usize(index)].kind
+    match field {
+        Field.FunctionIndexLeb, Field.TableIndexSleb, Field.TableIndexI32 => {
+            return kind == SymbolKind.Function
+        }
+        Field.MemoryAddrLeb, Field.MemoryAddrSleb, Field.MemoryAddrI32 => {
+            return kind == SymbolKind.Data
+        }
+        Field.GlobalIndexLeb => return kind == SymbolKind.StackPointer
+        Field.TableNumberLeb => return kind == SymbolKind.Table
+        Field.TypeIndexLeb => return false
+    }
+}
+
+fn (o: mut Object)->append(bytes: []u8) image::Span {
+    let start = u32(o.bytes.len())
+    o.bytes->append(bytes)
+    return image::Span{ start: start, len: u32(bytes.len()) }
+}
+
+fn put_value_types(out: mut List<u8>, types: []ValueType) {
+    put_unsigned(mut out, u64(types.len()))
+    for t in types {
+        out->push(t.code())
+    }
+}
+
+// The type of functions that take `params` and give `results`.
+pub fn (o: mut Object)->function_type(params: []ValueType, results: []ValueType) u32 {
+    var encoded = List<u8>.new()
+    put_value_types(mut encoded, params)
+    put_value_types(mut encoded, results)
+    let known: ?u32 = o.known_types.get(String.over(encoded))
+    if known != null {
+        return known
+    }
+    let index = u32(o.types.len())
+    let at: image::Span = o->append(encoded)
+    o.types->push(at)
+    o.known_types->put(String.from(own encoded), index)
+    return index
+}
+
+fn (o: mut Object)->add_symbol(symbol: Symbol) u32 {
+    o.symbols->push(symbol)
+    return u32(o.symbols.len() - 1)
+}
+
+// A function to call or to take the address of: this object's, once
+// `define_function` gives its body, else another object's.
+pub fn (o: mut Object)->function(name: String, type_index: u32, binding: Binding) u32 {
+    let at: image::Span = o->append(name)
+    return o->add_symbol(
+        Symbol{ kind: SymbolKind.Function, binding: binding, name: at, type_index: type_index, .. },
+    )
+}
+
+// A function that the page gives, as `field` of the import object's `module`.
+pub fn (o: mut Object)->import_function(
+    name: String,
+    type_index: u32,
+    module: String,
+    field: String,
+) u32 {
+    let from: image::Span = o->append(module)
+    let given: image::Span = o->append(field)
+    o.imports->push(Import{ module: from, field: given })
+    let symbol: u32 = o->function(name, type_index, Binding.Global)
+    o.symbols[usize(symbol)].index = u32(o.imports.len() - 1)
+    return symbol
+}
+
+// Data to take the address of: this object's, once `define_data` or
+// `define_zeros` gives it, else another object's.
+pub fn (o: mut Object)->data(name: String, binding: Binding) u32 {
+    let at: image::Span = o->append(name)
+    return o->add_symbol(Symbol{ kind: SymbolKind.Data, binding: binding, name: at, .. })
+}
+
+// Copies `body` into the object, after `before`.
+fn (o: mut Object)->add_chunk(before: []u8, body: Body, name: image::Span) Chunk {
+    let first = u32(o.relocations.len())
+    let start: u32 = o->append(before).start
+    let bytes: image::Span = o->append(body.bytes)
+    for r in body.relocations {
+        if !o.suits(r.field, r.index) || (r.addend != 0 && !r.field.is_address()) {
+            panic("a field of WebAssembly code or data holds something of another kind")
+        }
+        var moved: Relocation = r
+        moved.at += bytes.start
+        o.relocations->push(moved)
+    }
+    return Chunk{
+        bytes: image::Span{ start: start, len: bytes.start - start + bytes.len },
+        relocations: image::Span{ start: first, len: u32(body.relocations.len()) },
+        name: name,
+    }
+}
+
+// Marks `symbol` as defined, by the item `index` of its kind.
+fn (o: mut Object)->define(symbol: u32, kind: SymbolKind, index: usize) Symbol {
+    let s: mut Symbol = mut o.symbols[usize(symbol)]
+    if s.kind != kind || s.defined || s.index != NONE {
+        panic("a WebAssembly symbol is defined twice, or as another kind")
+    }
+    s.defined = true
+    s.index = u32(index)
+    return s
+}
+
+// `locals` are those after the parameters, which the code generator knows once
+// it has made the code. Browsers refuse a function of more than 50,000, or of
+// more than 7,654,321 bytes.
+pub fn (o: mut Object)->define_function(symbol: u32, locals: []ValueType, body: Body) {
+    let s: Symbol = o->define(symbol, SymbolKind.Function, o.functions.len())
+    // Neighbours of one type are written once, with their number.
+    var runs: u64 = 0
+    var declared = List<u8>.new()
+    var first: usize = 0
+    for i, t in locals {
+        if i + 1 == locals.len() || locals[i + 1] != t {
+            put_unsigned(mut declared, u64(i + 1 - first))
+            declared->push(t.code())
+            runs += 1
+            first = i + 1
+        }
+    }
+    var before = List<u8>.new()
+    put_unsigned(mut before, runs)
+    before->append(own declared)
+    let chunk: Chunk = o->add_chunk(before, body, s.name)
+    o.functions->push(Function{ type_index: s.type_index, chunk: chunk })
+}
+
+// `alignment_log` is the alignment's power of 2, at most 31.
+pub fn (o: mut Object)->define_data(symbol: u32, alignment_log: u8, body: Body) {
+    let s: Symbol = o->define(symbol, SymbolKind.Data, o.segments.len())
+    o.symbols[usize(symbol)].size = u32(body.bytes.len())
+    let chunk: Chunk = o->add_chunk([], body, s.name)
+    o.segments->push(
+        Segment{ alignment_log: alignment_log, size: chunk.bytes.len, chunk: chunk, .. },
+    )
+}
+
+// Data of `size` zeros, which take no room in a module.
+pub fn (o: mut Object)->define_zeros(symbol: u32, alignment_log: u8, size: u32) {
+    let s: Symbol = o->define(symbol, SymbolKind.Data, o.segments.len())
+    o.symbols[usize(symbol)].size = size
+    let chunk = Chunk{ bytes: image::Span{ .. }, name: s.name, .. }
+    o.segments->push(Segment{ alignment_log: alignment_log, size: size, chunk: chunk, .. })
+}
+
+// Exports a function of this object that isn't local, as `name`. What no
+// export leads to is dropped. Once for each function: `wasm-ld` keeps one name.
+pub fn (o: mut Object)->export_function(symbol: u32, name: String) {
+    if o.symbols[usize(symbol)].binding == Binding.Local {
+        panic("a local WebAssembly symbol is exported")
+    }
+    let at: image::Span = o->append(name)
+    o.exports->push(Export{ symbol: symbol, name: at })
+}
+
+fn (o: Object).view(at: image::Span) []u8 in o {
+    return at.view(o.bytes)
+}
+
+fn (o: Object).text(at: image::Span) String {
+    return String.over(at.view(o.bytes)).clone()
+}
+
+fn (o: Object).relocations_of(chunk: Chunk) []Relocation in o {
+    let first = usize(chunk.relocations.start)
+    return o.relocations[first..<(first + usize(chunk.relocations.len))]
+}
+
+// What the fields of an output hold: by symbol, its function's index or its
+// address; by function index, its place in the table; by type, its index.
+struct Places {
+    numbers: List<u32> = List<u32>.new(),
+    slots: List<u32> = List<u32>.new(),
+    types: List<u32> = List<u32>.new(),
+}
+
+// The value of `r`, of an object whose symbols and types start at `symbols`
+// and `types`. An address wraps, as arithmetic on it does; but a load or
+// store adds its offset without wrapping, so null for one that would.
+fn (p: Places).value(r: Relocation, symbols: usize, types: usize) ?u32 {
+    if r.field == Field.TypeIndexLeb {
+        return p.types[types + usize(r.index)]
+    }
+    let number: u32 = p.numbers[symbols + usize(r.index)]
+    match r.field {
+        Field.TableIndexSleb, Field.TableIndexI32 => return p.slots[usize(number)]
+        Field.MemoryAddrLeb => return u32.checked(i64(number) + i64(r.addend))
+        Field.MemoryAddrSleb, Field.MemoryAddrI32 => return u32.wrap(i64(number) + i64(r.addend))
+        _ => return number
+    }
+}
+
+// The next place in the table for the function `number`, unless it has one.
+// Place 0 is empty: the null pointer's.
+fn (p: mut Places)->take_slot(number: u32, elements: mut List<u32>) {
+    if p.slots[usize(number)] == 0 {
+        elements->push(number)
+        p.slots[usize(number)] = u32(elements.len())
+    }
+}
+
+fn put_elements(out: mut List<u8>, elements: []u32) {
+    if elements.len() == 0 {
+        return
+    }
+    let at: usize = open_section(mut out, 9)
+    out->append([1, 0, 0x41, 1, 0x0b])
+    put_unsigned(mut out, u64(elements.len()))
+    for number in elements {
+        put_unsigned(mut out, u64(number))
+    }
+    close_section(mut out, at)
+}

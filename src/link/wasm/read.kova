@@ -1,0 +1,679 @@
+// The object reader, for what Clang makes of C and what `wasm-ld -r` makes of
+// several such objects. It keeps the file and says where in it each function,
+// each piece of data and each name is.
+//
+// Every part of the file is read, passed over for a reason given here, or
+// refused by name:
+// - The element section repeats what the relocations say of the table.
+// - The memory's limits and the data count follow from the link.
+// - The `name` section repeats the symbols' names; `producers` and
+//   `target_features` tell of tools and of what an engine must have.
+
+import kova_compiler::image
+
+// The object in `file`, called `name` in errors.
+pub fn Object.read(name: String, file: own List<u8>) Object!Refusal {
+    if file.len() > usize(u32.MAX) {
+        return Refusal.Unsupported{ object: name.clone(), what: "more than 4 GiB" }
+    }
+    var o = Object{ name: name.clone(), bytes: own file, .. }
+    let read: !Fault = o->read_file()
+    if read.error != null {
+        if read.error.unsupported {
+            return Refusal.Unsupported{ object: name.clone(), what: read.error.what.clone() }
+        }
+        return Refusal.Malformed{
+            object: name.clone(),
+            what: read.error.what.clone(),
+            at: read.error.at,
+        }
+    }
+    return o
+}
+
+// Where the contents of the code or data section are, and which section of
+// the file it is.
+struct Contents {
+    section: u32,
+    start: u32,
+}
+
+struct Reader {
+    // The place of the last section in the order they must have.
+    rank: u32 = 0,
+    // By index: the functions defined here come after them.
+    imported: List<ImportedFunction> = List<ImportedFunction>.new(),
+    // Whether the memory, imported or not, the stack's global and the table
+    // are there, each the only one.
+    memory: bool = false,
+    stack_pointer: bool = false,
+    table: bool = false,
+    // Types of the functions whose bodies come later.
+    declared: List<u32> = List<u32>.new(),
+    // By function defined here: its name in the export section, taken by its
+    // first exported symbol, and empty if it has none.
+    exported_as: List<image::Span> = List<image::Span>.new(),
+    code: ?Contents = null,
+    data: ?Contents = null,
+    linking: bool = false,
+    // The last section whose relocations are read.
+    relocated: u32 = 0,
+}
+
+struct ImportedFunction {
+    type_index: u32,
+    from: Import,
+}
+
+// Where a section must stand among the others, or null if it is passed over
+// or refused.
+fn section_rank(id: u8) ?u32 {
+    match id {
+        1..=5 => return u32(id)
+        // Tags stand before globals.
+        13 => return 6
+        6 => return 7
+        7 => return 8
+        8 => return 9
+        9 => return 10
+        12 => return 11
+        10 => return 12
+        11 => return 13
+        _ => return null
+    }
+}
+
+const LINKING_RANK: u32 = 14
+const RELOCATIONS_RANK: u32 = 15
+
+fn (o: mut Object)->read_file() !Fault {
+    if o.bytes.len() < 8 || o.bytes[..<4] != HEADER[..<4] {
+        return malformed(0, "it doesn't start as one")
+    }
+    if o.bytes[4..<8] != HEADER[4..] {
+        return unsupported(4, "another version of the format")
+    }
+    var r = Reader{ .. }
+    var c = Cursor{ at: 8, end: o.bytes.len() }
+    var section: u32 = 0
+    for c.at < c.end {
+        let at: usize = c.at
+        let id: u8 = try c->byte(o.bytes)
+        let size: u32 = try c->unsigned(o.bytes)
+        var contents: Cursor = try c->part(size)
+        if id == 0 {
+            try o->read_custom(mut r, mut contents)
+        } else {
+            let rank: ?u32 = section_rank(id)
+            if rank == null {
+                return unsupported(at, "a section of the unknown kind ${id}")
+            }
+            if rank <= r.rank {
+                return malformed(at, "its sections are out of order")
+            }
+            r.rank = rank
+            try o->read_section(mut r, mut contents, id, section)
+        }
+        section += 1
+    }
+    if !r.linking {
+        return unsupported(0, "no symbols: it is a finished module, not an object")
+    }
+    // What a compiler wrote out as zeros takes no room in a module.
+    for s in mut o.segments {
+        if s.chunk.relocations.len == 0 && are_zero(s.chunk.bytes.view(o.bytes)) {
+            s.chunk.bytes = image::Span{ .. }
+        }
+    }
+}
+
+fn are_zero(bytes: []u8) bool {
+    for b in bytes {
+        if b != 0 {
+            return false
+        }
+    }
+    return true
+}
+
+fn (o: mut Object)->read_section(r: mut Reader, c: mut Cursor, id: u8, section: u32) !Fault {
+    match id {
+        1 => try o->read_types(mut c)
+        2 => try o.read_imports(mut r, mut c)
+        3 => {
+            for _ in 0..<try c->count(o.bytes, 1) {
+                r.declared->push(try c->unsigned(o.bytes))
+                if usize(r.declared[r.declared.len() - 1]) >= o.types.len() {
+                    return malformed(c.at, "a function's type isn't there")
+                }
+            }
+        }
+        4 => return unsupported(c.at, "a table of its own")
+        5 => {
+            for _ in 0..<try c->count(o.bytes, 1) {
+                try r->read_memory(o.bytes, mut c)
+            }
+        }
+        6 => return unsupported(c.at, "a global of its own")
+        7 => try o.read_exports(mut r, mut c)
+        8 => return unsupported(c.at, "a start function")
+        10 => {
+            r.code = Contents{ section: section, start: u32(c.at) }
+            try o->read_code(r, mut c)
+        }
+        11 => {
+            r.data = Contents{ section: section, start: u32(c.at) }
+            try o->read_data(mut c)
+        }
+        13 => return unsupported(c.at, "exceptions")
+        // Of the table's functions, and how many pieces of data there are.
+        _ => return
+    }
+    try c.finish()
+}
+
+fn (o: mut Object)->read_types(c: mut Cursor) !Fault {
+    let count: usize = try c->count(o.bytes, 3)
+    o.types->reserve(count)
+    for _ in 0..<count {
+        if try c->byte(o.bytes) != 0x60 {
+            return unsupported(c.at - 1, "a type that isn't a function's")
+        }
+        let start: usize = c.at
+        for _ in 0..<2 {
+            for _ in 0..<try c->count(o.bytes, 1) {
+                if value_type_name(try c->byte(o.bytes)) == null {
+                    return unsupported(c.at - 1, "a function type of unknown values")
+                }
+            }
+        }
+        o.types->push(image::Span{ start: u32(start), len: u32(c.at - start) })
+    }
+}
+
+// The limits of a memory or a table: which flags they have, passed over.
+fn read_limits(b: []u8, c: mut Cursor) u32!Fault {
+    let flags: u32 = try c->unsigned(b)
+    if (flags & ~7) != 0 {
+        return unsupported(c.at - 1, "limits of an unknown kind")
+    }
+    if has(flags, 4) {
+        return unsupported(c.at - 1, "a memory or table of 64 bits")
+    }
+    try c->unsigned(b)
+    if has(flags, 1) {
+        try c->unsigned(b)
+    }
+    return flags
+}
+
+fn (r: mut Reader)->read_memory(b: []u8, c: mut Cursor) !Fault {
+    if r.memory {
+        return unsupported(c.at, "a second memory")
+    }
+    r.memory = true
+    if has(try read_limits(b, mut c), 2) {
+        return unsupported(c.at, "a memory that threads share")
+    }
+}
+
+fn (o: Object).read_imports(r: mut Reader, c: mut Cursor) !Fault {
+    for _ in 0..<try c->count(o.bytes, 4) {
+        let at: usize = c.at
+        let module: image::Span = try c->name(o.bytes)
+        let field: image::Span = try c->name(o.bytes)
+        let shown: String = o.text(field)
+        match try c->byte(o.bytes) {
+            0 => {
+                let type_index: u32 = try c->unsigned(o.bytes)
+                if usize(type_index) >= o.types.len() {
+                    return malformed(at, "the type of `${shown}` isn't there")
+                }
+                r.imported->push(
+                    ImportedFunction{
+                        type_index: type_index,
+                        from: Import{ module: module, field: field },
+                    },
+                )
+            }
+            1 => {
+                if try c->byte(o.bytes) != 0x70 || shown != TABLE_NAME || r.table {
+                    return unsupported(at, "the table `${shown}`")
+                }
+                try read_limits(o.bytes, mut c)
+                r.table = true
+            }
+            2 => try r->read_memory(o.bytes, mut c)
+            3 => {
+                let value: u8 = try c->byte(o.bytes)
+                let changes: u8 = try c->byte(o.bytes)
+                if value != 0x7f || changes != 1 || shown != STACK_POINTER_NAME || r.stack_pointer {
+                    return unsupported(at, "the global `${shown}`")
+                }
+                r.stack_pointer = true
+            }
+            4 => return unsupported(at, "the exception `${shown}`")
+            _ => return unsupported(at, "the import `${shown}` of an unknown kind")
+        }
+    }
+}
+
+fn (o: Object).read_exports(r: mut Reader, c: mut Cursor) !Fault {
+    r.exported_as = List<image::Span>.filled(r.declared.len(), image::Span{ .. })
+    for _ in 0..<try c->count(o.bytes, 3) {
+        let at: usize = c.at
+        let name: image::Span = try c->name(o.bytes)
+        let kind: u8 = try c->byte(o.bytes)
+        let index: u32 = try c->unsigned(o.bytes)
+        match kind {
+            0 => {
+                let defined: ?usize = r.defined_index(index)
+                if defined == null || r.exported_as[defined].len != 0 {
+                    return malformed(at, "it exports a function twice, or one it doesn't define")
+                }
+                r.exported_as[defined] = name
+            }
+            // Every module exports its memory.
+            2 => {}
+            _ => return unsupported(at, "the export `${o.text(name)}`, which isn't a function")
+        }
+    }
+}
+
+fn (o: mut Object)->read_code(r: Reader, c: mut Cursor) !Fault {
+    let count: usize = try c->count(o.bytes, 1)
+    if count != r.declared.len() {
+        return malformed(c.at, "as many functions as bodies are expected")
+    }
+    o.functions->reserve(count)
+    for type_index in r.declared {
+        let size: u32 = try c->unsigned(o.bytes)
+        let at: image::Span = try c->take(size)
+        o.functions->push(Function{ type_index: type_index, chunk: Chunk{ bytes: at, .. } })
+    }
+}
+
+fn (o: mut Object)->read_data(c: mut Cursor) !Fault {
+    let count: usize = try c->count(o.bytes, 5)
+    o.segments->reserve(count)
+    for _ in 0..<count {
+        let at: usize = c.at
+        match try c->unsigned(o.bytes) {
+            0 => {}
+            1 => return unsupported(at, "a passive data segment")
+            _ => return unsupported(at, "data for a second memory")
+        }
+        // Where the object has it, which the link decides afresh.
+        if try c->byte(o.bytes) != 0x41 {
+            return unsupported(at, "data whose address isn't a constant")
+        }
+        try c->signed(o.bytes)
+        if try c->byte(o.bytes) != 0x0b {
+            return unsupported(at, "data whose address isn't a constant")
+        }
+        let size: u32 = try c->unsigned(o.bytes)
+        let bytes: image::Span = try c->take(size)
+        o.segments->push(
+            Segment{ alignment_log: 0, size: size, chunk: Chunk{ bytes: bytes, .. }, .. },
+        )
+    }
+}
+
+fn (o: mut Object)->read_custom(r: mut Reader, c: mut Cursor) !Fault {
+    let at: usize = c.at
+    let name: String = o.text(try c->name(o.bytes))
+    match name {
+        "linking" => {
+            if r.declared.len() != o.functions.len() {
+                return malformed(at, "functions without code")
+            }
+            if r.rank >= LINKING_RANK {
+                return malformed(at, "its sections are out of order")
+            }
+            r.rank = LINKING_RANK
+            r.linking = true
+            try o->read_linking(mut r, mut c)
+        }
+        "name", "producers", "target_features" => {}
+        _ => {
+            if !name.starts_with("reloc.") {
+                return unsupported(at, "the section `${name}`")
+            }
+            if !r.linking {
+                return malformed(at, "its sections are out of order")
+            }
+            r.rank = RELOCATIONS_RANK
+            try o->read_relocations(mut r, mut c, name)
+        }
+    }
+}
+
+fn (o: mut Object)->read_linking(r: mut Reader, c: mut Cursor) !Fault {
+    if try c->unsigned(o.bytes) != u32(LINKING_VERSION) {
+        return unsupported(c.at - 1, "another version of its linking section")
+    }
+    for c.at < c.end {
+        let at: usize = c.at
+        let kind: u8 = try c->byte(o.bytes)
+        let size: u32 = try c->unsigned(o.bytes)
+        var part: Cursor = try c->part(size)
+        match kind {
+            LINKING_SEGMENTS => try o->read_segment_names(mut part)
+            LINKING_CONSTRUCTORS => {
+                if try part->count(o.bytes, 2) != 0 {
+                    return unsupported(at, "a constructor")
+                }
+            }
+            LINKING_COMDATS => {
+                if try part->count(o.bytes, 3) != 0 {
+                    let group: image::Span = try part->name(o.bytes)
+                    return unsupported(at, "the COMDAT group `${o.text(group)}`")
+                }
+            }
+            LINKING_SYMBOLS => {
+                if o.symbols.len() != 0 {
+                    return malformed(at, "its symbols are there twice")
+                }
+                try o->read_symbols(mut r, mut part)
+            }
+            LINKING_ARCHITECTURE => {
+                let architecture: image::Span = try part->name(o.bytes)
+                if String.over(o.view(architecture)) != "wasm32" {
+                    return unsupported(at, "code for `${o.text(architecture)}`")
+                }
+            }
+            _ => return unsupported(at, "linking data of the unknown kind ${kind}")
+        }
+        try part.finish()
+    }
+}
+
+const SEGMENT_STRINGS: u32 = 1
+const SEGMENT_THREAD_LOCAL: u32 = 2
+const SEGMENT_RETAIN: u32 = 4
+
+fn (o: mut Object)->read_segment_names(c: mut Cursor) !Fault {
+    if try c->count(o.bytes, 3) != o.segments.len() {
+        return malformed(c.at, "as many names of data as data are expected")
+    }
+    for s in mut o.segments {
+        let at: usize = c.at
+        let name: image::Span = try c->name(o.bytes)
+        let alignment_log: u32 = try c->unsigned(o.bytes)
+        let flags: u32 = try c->unsigned(o.bytes)
+        if alignment_log > 31 {
+            return malformed(at, "data is aligned to more than its memory")
+        }
+        if has(flags, SEGMENT_THREAD_LOCAL) {
+            return unsupported(at, "the thread-local data `${String.over(name.view(o.bytes))}`")
+        }
+        // Equal strings could be merged; they needn't be.
+        if (flags & ~(SEGMENT_STRINGS | SEGMENT_RETAIN)) != 0 {
+            return unsupported(at, "data with the unknown flags ${flags:x}")
+        }
+        s.alignment_log = u8(alignment_log)
+        s.keep = has(flags, SEGMENT_RETAIN)
+    }
+}
+
+fn (o: mut Object)->read_symbols(r: mut Reader, c: mut Cursor) !Fault {
+    let count: usize = try c->count(o.bytes, 3)
+    o.symbols->reserve(count)
+    for i in 0..<count {
+        let at: usize = c.at
+        let kind: u8 = try c->byte(o.bytes)
+        let flags: u32 = try c->unsigned(o.bytes)
+        let s: Symbol
+        match kind {
+            0 => s = try o->read_function_symbol(r, mut c, flags)
+            1 => s = try o->read_data_symbol(mut c, flags)
+            2 => s = try o.read_only_symbol(mut c, flags, r.stack_pointer, SymbolKind.StackPointer)
+            3 => return unsupported(at, "a symbol for one of its sections")
+            4 => return unsupported(at, "exceptions")
+            5 => s = try o.read_only_symbol(mut c, flags, r.table, SymbolKind.Table)
+            _ => return unsupported(at, "a symbol of the unknown kind ${kind}")
+        }
+        let shown: String = String.over(o.view(s.name))
+        if has(flags, SYMBOL_THREAD_LOCAL) {
+            return unsupported(at, "the thread-local variable `${shown}`")
+        }
+        if has(flags, SYMBOL_ABSOLUTE) {
+            return unsupported(at, "`${shown}` at a fixed address")
+        }
+        if (flags & 3) == 3 {
+            return unsupported(at, "the common symbol `${shown}`")
+        }
+        if (flags & ~0xf7) != 0 {
+            return unsupported(at, "`${shown}` with the unknown flags ${flags:x}")
+        }
+        if has(flags, SYMBOL_EXPORTED) {
+            if s.kind != SymbolKind.Function || !s.defined {
+                return unsupported(at, "the export `${shown}`, which isn't a function it defines")
+            }
+            // Without a row in the export section it has its own name there.
+            var name: image::Span = s.name
+            if r.exported_as.len() != 0 && r.exported_as[usize(s.index)].len != 0 {
+                name = r.exported_as[usize(s.index)]
+                r.exported_as[usize(s.index)] = image::Span{ .. }
+            }
+            o.exports->push(Export{ symbol: u32(i), name: name })
+        }
+        o.symbols->push(s)
+    }
+    for name in r.exported_as {
+        if name.len != 0 {
+            return malformed(c.at, "no symbol exports `${o.text(name)}`")
+        }
+    }
+}
+
+// The place in `functions` of the function `index`, or null if it is imported
+// or not there.
+fn (r: Reader).defined_index(index: u32) ?usize {
+    let imported: usize = r.imported.len()
+    if usize(index) < imported || usize(index) - imported >= r.declared.len() {
+        return null
+    }
+    return usize(index) - imported
+}
+
+fn has(flags: u32, flag: u32) bool {
+    return (flags & flag) != 0
+}
+
+fn binding_of(flags: u32) Binding {
+    if has(flags, SYMBOL_LOCAL) {
+        return Binding.Local
+    }
+    if has(flags, SYMBOL_WEAK) {
+        return Binding.Weak
+    }
+    return Binding.Global
+}
+
+fn (o: mut Object)->read_function_symbol(r: Reader, c: mut Cursor, flags: u32) Symbol!Fault {
+    let at: usize = c.at
+    let index: u32 = try c->unsigned(o.bytes)
+    if has(flags, SYMBOL_UNDEFINED) {
+        if usize(index) >= r.imported.len() || has(flags, SYMBOL_LOCAL) {
+            return malformed(at, "a function to import isn't there")
+        }
+        let imported: ImportedFunction = r.imported[usize(index)]
+        var s = Symbol{
+            kind: SymbolKind.Function,
+            name: imported.from.field,
+            type_index: imported.type_index,
+            ..
+        }
+        // A name of its own beside the import's: the page gives it.
+        if has(flags, SYMBOL_EXPLICIT_NAME) {
+            s.name = try c->name(o.bytes)
+            s.index = u32(o.imports.len())
+            o.imports->push(imported.from)
+        }
+        return s
+    }
+    let defined: ?usize = r.defined_index(index)
+    if defined == null {
+        return malformed(at, "a symbol's function isn't there")
+    }
+    let name: image::Span = try c->name(o.bytes)
+    let f: mut Function = mut o.functions[defined]
+    if f.chunk.name.len == 0 {
+        f.chunk.name = name
+    }
+    return Symbol{
+        kind: SymbolKind.Function,
+        binding: binding_of(flags),
+        defined: true,
+        keep: has(flags, SYMBOL_NO_STRIP),
+        name: name,
+        type_index: f.type_index,
+        index: u32(defined),
+        ..
+    }
+}
+
+fn (o: mut Object)->read_data_symbol(c: mut Cursor, flags: u32) Symbol!Fault {
+    let name: image::Span = try c->name(o.bytes)
+    if has(flags, SYMBOL_UNDEFINED) {
+        if has(flags, SYMBOL_LOCAL) {
+            return malformed(c.at, "a local variable isn't there")
+        }
+        return Symbol{ kind: SymbolKind.Data, name: name, .. }
+    }
+    let at: usize = c.at
+    let index: u32 = try c->unsigned(o.bytes)
+    let offset: u32 = try c->unsigned(o.bytes)
+    let size: u32 = try c->unsigned(o.bytes)
+    if usize(index) >= o.segments.len() {
+        return malformed(at, "a variable's data isn't there")
+    }
+    let segment: mut Segment = mut o.segments[usize(index)]
+    if u64(offset) + u64(size) > u64(segment.size) {
+        return malformed(at, "a variable is past the end of its data")
+    }
+    if segment.chunk.name.len == 0 {
+        segment.chunk.name = name
+    }
+    return Symbol{
+        kind: SymbolKind.Data,
+        binding: binding_of(flags),
+        defined: true,
+        keep: has(flags, SYMBOL_NO_STRIP),
+        name: name,
+        index: index,
+        offset: offset,
+        size: size,
+        ..
+    }
+}
+
+// The symbol of the only global or table, which `is_there` if imported.
+fn (o: Object).read_only_symbol(
+    c: mut Cursor,
+    flags: u32,
+    is_there: bool,
+    kind: SymbolKind,
+) Symbol!Fault {
+    let at: usize = c.at
+    if try c->unsigned(o.bytes) != 0 || !is_there || !has(flags, SYMBOL_UNDEFINED) {
+        return malformed(at, "a symbol's global or table isn't there")
+    }
+    if has(flags, SYMBOL_EXPLICIT_NAME) {
+        try c->name(o.bytes)
+    }
+    return Symbol{ kind: kind, .. }
+}
+
+fn (o: mut Object)->read_relocations(r: mut Reader, c: mut Cursor, name: String) !Fault {
+    let section_at: usize = c.at
+    let section: u32 = try c->unsigned(o.bytes)
+    let count: usize = try c->count(o.bytes, 3)
+    let in_data: bool
+    let base: usize
+    let chunks: usize
+    if r.code != null && r.code.section == section {
+        in_data = false
+        base = usize(r.code.start)
+        chunks = o.functions.len()
+    } else if r.data != null && r.data.section == section {
+        in_data = true
+        base = usize(r.data.start)
+        chunks = o.segments.len()
+    } else {
+        return unsupported(section_at, "the section `${name}`")
+    }
+    if section <= r.relocated {
+        return malformed(section_at, "its sections are out of order")
+    }
+    r.relocated = section
+    o.relocations->reserve(count)
+    // The chunk that has the field, and the end of the last field: they stand
+    // in order.
+    var k: usize = 0
+    var last: usize = 0
+    for _ in 0..<count {
+        let row: usize = c.at
+        let code: u8 = try c->byte(o.bytes)
+        let field: ?Field = Field.from_code(code)
+        if field == null {
+            return unsupported(row, "a relocation of the unknown kind ${code}")
+        }
+        if field.in_data() != in_data {
+            return malformed(row, "a relocation doesn't suit its section")
+        }
+        let at: usize = base + usize(try c->unsigned(o.bytes))
+        let index: u32 = try c->unsigned(o.bytes)
+        var addend: i32 = 0
+        if field.is_address() {
+            addend = try c->signed(o.bytes)
+        }
+        if !o.suits(field, index) {
+            return malformed(row, "what a relocation names isn't there, or is of another kind")
+        }
+        let end: usize = at + usize(field.width())
+        for k < chunks && at >= o.chunk_end(in_data, k) {
+            k += 1
+        }
+        if k == chunks || at < last || end > o.chunk_end(in_data, k) {
+            return malformed(row, "a relocation is out of order or outside what it changes")
+        }
+        let first_free = u32(o.relocations.len())
+        let chunk: mut Chunk = mut o->chunk(in_data, k)
+        if at < usize(chunk.bytes.start) {
+            return malformed(row, "a relocation is out of order or outside what it changes")
+        }
+        if chunk.relocations.len == 0 {
+            chunk.relocations.start = first_free
+        }
+        chunk.relocations.len += 1
+        if !in_data && !is_padded(o.bytes[at..<end]) {
+            return malformed(at, "a field to fill isn't five bytes long")
+        }
+        o.relocations->push(Relocation{ at: u32(at), index: index, addend: addend, field: field })
+        last = end
+    }
+    try c.finish()
+}
+
+fn is_padded(field: []u8) bool {
+    return (field[0] & field[1] & field[2] & field[3] & 0x80) != 0 && field[4] < 0x80
+}
+
+fn (o: Object).chunk_end(in_data: bool, k: usize) usize {
+    let at: image::Span
+    if in_data {
+        at = o.segments[k].chunk.bytes
+    } else {
+        at = o.functions[k].chunk.bytes
+    }
+    return usize(at.start) + usize(at.len)
+}
+
+fn (o: mut Object)->chunk(in_data: bool, k: usize) mut Chunk in o {
+    if in_data {
+        return o.segments[k].chunk
+    }
+    return o.functions[k].chunk
+}

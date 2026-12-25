@@ -1,0 +1,362 @@
+import std
+import std::fs
+import std::testing
+import kova_compiler::host
+
+// `testdata/build.sh` makes the objects and `testdata/check.mjs` runs `linked.wasm`, which an
+// engine has to do. On a difference, check the new module that way before it takes its place.
+
+fn read_file(name: String, io: std::Io) List<u8>!std::IoError {
+    var file: fs::FileReader = try fs::FileReader.open("testdata/${name}", io)
+    let bytes: String = try file->read_all(1_000_000, io)
+    return List<u8>.from(bytes.bytes())
+}
+
+// A function that gives the constant `n`, of a type without parameters.
+fn constant(n: i64) Body {
+    var body = Body.new()
+    body.bytes->append([0x41])
+    put_signed(mut body.bytes, n)
+    body.bytes->append([0x0b])
+    return body
+}
+
+// What the code generator would make of a small program: each kind of field, of symbol and of
+// data.
+fn program() Object {
+    var o = Object.new("program")
+    let unary: u32 = o->function_type([ValueType.I32], [ValueType.I32])
+    let action: u32 = o->function_type([ValueType.I32], [])
+    let getter: u32 = o->function_type([], [ValueType.I32])
+    let writer: u32 = o->function_type([ValueType.I32, ValueType.I32], [])
+    let main: u32 = o->function("kova_main", unary, Binding.Global)
+    let print: u32 = o->function("kova_print", action, Binding.Global)
+    let count: u32 = o->function("kova_count", unary, Binding.Global)
+    let limit: u32 = o->function("kova_limit", getter, Binding.Global)
+    let write: u32 = o->import_function("js_write", writer, "js", "write")
+    let add: u32 = o->function("app::add_one", unary, Binding.Local)
+    let unused: u32 = o->function("app::unused", unary, Binding.Local)
+    let text: u32 = o->data("app::text", Binding.Local)
+    let pair: u32 = o->data("app::pair", Binding.Local)
+    let state: u32 = o->data("app::state", Binding.Local)
+    let nothing: u32 = o->data("app::nothing", Binding.Local)
+
+    var body = Body.new()
+    // One local, the frame: `__stack_pointer` less 16.
+    body.bytes->append([0x23])
+    body->put_field(Field.GlobalIndexLeb, STACK_POINTER, 0)
+    body.bytes->append([0x41, 16, 0x6b, 0x22, 1, 0x24])
+    body->put_field(Field.GlobalIndexLeb, STACK_POINTER, 0)
+    // frame[0] = kova_count(argument)
+    body.bytes->append([0x20, 1, 0x20, 0, 0x10])
+    body->put_field(Field.FunctionIndexLeb, count, 0)
+    body.bytes->append([0x36, 2, 0])
+    // js_write(text, 5); kova_print(1)
+    body.bytes->append([0x41])
+    body->put_field(Field.MemoryAddrSleb, text, 0)
+    body.bytes->append([0x41, 5, 0x10])
+    body->put_field(Field.FunctionIndexLeb, write, 0)
+    body.bytes->append([0x41, 1, 0x10])
+    body->put_field(Field.FunctionIndexLeb, print, 0)
+    // state[4] = pair.function(frame[0]), called by its address
+    body.bytes->append([0x41, 0, 0x20, 1, 0x28, 2, 0, 0x41, 0, 0x28, 2])
+    body->put_field(Field.MemoryAddrLeb, pair, 0)
+    body.bytes->append([0x11])
+    body->put_field(Field.TypeIndexLeb, unary, 0)
+    body->put_field(Field.TableNumberLeb, FUNCTION_TABLE, 0)
+    body.bytes->append([0x36, 2])
+    body->put_field(Field.MemoryAddrLeb, state, 4)
+    // if app::add_one != pair.function { trap }
+    body.bytes->append([0x41])
+    body->put_field(Field.TableIndexSleb, add, 0)
+    body.bytes->append([0x41, 0, 0x28, 2])
+    body->put_field(Field.MemoryAddrLeb, pair, 0)
+    body.bytes->append([0x47, 0x04, 0x40, 0x00, 0x0b])
+    // Gives the frame back.
+    body.bytes->append([0x20, 1, 0x41, 16, 0x6a, 0x24])
+    body->put_field(Field.GlobalIndexLeb, STACK_POINTER, 0)
+    // return state[4] + *pair.text
+    body.bytes->append([0x41, 0, 0x28, 2])
+    body->put_field(Field.MemoryAddrLeb, state, 4)
+    body.bytes->append([0x41, 0, 0x28, 2])
+    body->put_field(Field.MemoryAddrLeb, pair, 4)
+    body.bytes->append([0x2d, 0, 0, 0x6a, 0x0b])
+    o->define_function(main, [ValueType.I32], body)
+
+    // return argument + 1
+    body->clear()
+    body.bytes->append([0x20, 0, 0x41, 1, 0x6a, 0x0b])
+    o->define_function(add, [], body)
+    // Takes the runtime's weak one's place.
+    o->define_function(limit, [], constant(100))
+    body->clear()
+    body.bytes->append([0x41, 0, 0x28, 2])
+    body->put_field(Field.MemoryAddrLeb, nothing, 0)
+    body.bytes->append([0x0b])
+    o->define_function(unused, [], body)
+
+    body->clear()
+    body.bytes->append("Kova\n")
+    o->define_data(text, 0, body)
+    body->clear()
+    body->put_field(Field.TableIndexI32, add, 0)
+    body->put_field(Field.MemoryAddrI32, text, 0)
+    o->define_data(pair, 3, body)
+    o->define_zeros(state, 4, 100)
+    body->clear()
+    body.bytes->append("dropped")
+    o->define_data(nothing, 0, body)
+    return o
+}
+
+// An error's text, with its last words cut short if it is a fault of Kova's.
+fn (r: Refusal).said() String {
+    return "${r}".replace_all("; ${host::BUG_REPORT}", " (a bug)")
+}
+
+fn hex(bytes: []u8) String {
+    var out = ""
+    for b in bytes {
+        out->append("${b:02x}")
+    }
+    return out
+}
+
+fn with_names() Options {
+    return Options{ names: true, .. }
+}
+
+test "a program linked with a runtime that Clang made" (io: std::Io) {
+    let runtime: Object = try Object.read("runtime.o", try read_file("runtime.o", io))
+    let linked: List<u8> = try link_objects([program(), runtime], with_names())
+    testing::expect(hex(linked) == hex(try read_file("linked.wasm", io)))
+}
+
+test "an object that is written and read links to the same bytes" (io: std::Io) {
+    let runtime: Object = try Object.read("runtime.o", try read_file("runtime.o", io))
+    let linked: List<u8> = try read_file("linked.wasm", io)
+    let read: Object = try Object.read("program", try program().write())
+    testing::expect(hex(try link_objects([read, runtime], with_names())) == hex(linked))
+    let again: Object = try Object.read("runtime.o", try runtime.write())
+    testing::expect(hex(try link_objects([program(), again], with_names())) == hex(linked))
+}
+
+test "what C can ask for and the linker doesn't handle is refused by name" (io: std::Io) {
+    var seen = ""
+    for name in [
+        "comdat",
+        "constructor",
+        "debug_info",
+        "exception",
+        "position_independent",
+        "thread_local",
+        "wide",
+    ] {
+        let file: List<u8> = try read_file("refused/${name}.o", io)
+        let read: Object!Refusal = Object.read("${name}.o", own file)
+        if read.error == null {
+            panic("${name}.o is read")
+        }
+        seen->append("${read.error.said()}\n")
+    }
+    let linked: Object!Refusal = Object.read("app.wasm", try read_file("linked.wasm", io))
+    if linked.error == null {
+        panic("a module is read as an object")
+    }
+    seen->append("${linked.error.said()}\n")
+    testing::expect(seen == """
+        comdat.o has the COMDAT group `_Z6sharedi`, which can't be linked (a bug)
+        constructor.o has a constructor, which can't be linked (a bug)
+        debug_info.o has the section `.debug_abbrev`, which can't be linked (a bug)
+        exception.o has the exception `__cpp_exception`, which can't be linked (a bug)
+        position_independent.o has the global `elsewhere`, which can't be linked (a bug)
+        thread_local.o has the global `__tls_base`, which can't be linked (a bug)
+        wide.o has a memory or table of 64 bits, which can't be linked (a bug)
+        app.wasm has a table of its own, which can't be linked (a bug)
+
+        """)
+}
+
+// An object with one function `name`, exported if `exported` isn't empty, that calls `callee`,
+// without giving it an argument, unless that is empty.
+fn caller(object: String, name: String, exported: String, callee: String) Object {
+    var o = Object.new(object)
+    let plain: u32 = o->function_type([], [])
+    let symbol: u32 = o->function(name, plain, Binding.Global)
+    var body = Body.new()
+    if callee != "" {
+        let to: u32 = o->function(callee, plain, Binding.Global)
+        body.bytes->append([0x10])
+        body->put_field(Field.FunctionIndexLeb, to, 0)
+    }
+    body.bytes->append([0x0b])
+    o->define_function(symbol, [], body)
+    if exported != "" {
+        o->export_function(symbol, exported)
+    }
+    return o
+}
+
+fn refusal(objects: []Object) String {
+    let linked: List<u8>!Refusal = link_objects(objects, Options{ .. })
+    if linked.error == null {
+        return "linked"
+    }
+    return linked.error.said()
+}
+
+test "names that are missing, defined twice or used as something else" {
+    let a: Object = caller("a.o", "start", "run", "helper")
+    let b: Object = caller("b.o", "helper", "", "")
+    testing::expect(refusal([a, b]) == "linked")
+    testing::expect(refusal([a]) == "a.o uses `helper`, which nothing defines (a bug)")
+    // As nothing needs what calls it.
+    testing::expect(refusal([a, b, caller("c.o", "unused", "", "absent")]) == "linked")
+    testing::expect(refusal([a, b, b]) == "`helper` is defined twice: in b.o and in b.o (a bug)")
+    testing::expect(
+        refusal([a, b, caller("c.o", "end", "run", "")]) == "two exports are named `run`",
+    )
+    testing::expect(
+        refusal([caller("a.o", "main", "memory", "")])
+        == "a function is exported as `memory`, the name of the page's memory: give it another name",
+    )
+    testing::expect(refusal([b]) == "no object exports a function (a bug)")
+
+    var typed = Object.new("typed.o")
+    let unary: u32 = typed->function_type([ValueType.I32, ValueType.F64], [ValueType.V128])
+    typed->function("helper", unary, Binding.Global)
+    testing::expect(
+        refusal([a, b, typed])
+        == "`helper` is a function () -> () in b.o and a function (i32, f64) -> (v128) in typed.o (a bug)",
+    )
+    var data = Object.new("data.o")
+    data->data("helper", Binding.Global)
+    testing::expect(
+        refusal([a, b, data])
+        == "`helper` is a function () -> () in b.o and data in data.o (a bug)",
+    )
+    var page = Object.new("page.o")
+    page->import_function("log", page->function_type([], []), "js", "log")
+    var other = Object.new("other.o")
+    other->import_function("log", other->function_type([], []), "js", "debug")
+    testing::expect(
+        refusal([page, other])
+        == "`log` is a function () -> () of the page's `js.log` in page.o and a function () -> () of the page's `js.debug` in other.o (a bug)",
+    )
+
+    var undefined = Object.new("undefined.o")
+    undefined->function("app::lost", undefined->function_type([], []), Binding.Local)
+    let want = Refusal.Undefined{ object: "undefined.o", name: "app::lost" }
+    testing::expect(undefined.write().error == want)
+    testing::expect(link_objects([undefined], Options{ .. }).error == want)
+}
+
+// A module whose function `run` gives the address of `size` zeros and `addend` more bytes, by a
+// load at that offset if `loads`; its code, as text.
+fn address_code(size: u32, addend: i32, loads: bool) String {
+    var o = Object.new("large.o")
+    let run: u32 = o->function("run", o->function_type([], [ValueType.I32]), Binding.Global)
+    let first: u32 = o->data("first", Binding.Local)
+    let last: u32 = o->data("last", Binding.Local)
+    o->define_zeros(first, 4, size)
+    o->define_zeros(last, 0, 1)
+    var body = Body.new()
+    // Keeps the zeros: their address, dropped.
+    body.bytes->append([0x41])
+    body->put_field(Field.MemoryAddrSleb, first, 0)
+    body.bytes->append([0x1a])
+    if loads {
+        body.bytes->append([0x41, 0, 0x2d, 0])
+        body->put_field(Field.MemoryAddrLeb, last, addend)
+    } else {
+        body.bytes->append([0x41])
+        body->put_field(Field.MemoryAddrSleb, last, addend)
+    }
+    body.bytes->append([0x0b])
+    o->define_function(run, [], body)
+    o->export_function(run, "run")
+    let linked: List<u8>!Refusal = link_objects([o], Options{ .. })
+    if linked.error != null {
+        return linked.error.said()
+    }
+    // The code is what is last.
+    let len: usize = 7 + usize(loads) * 3
+    return hex(linked[(linked.len() - len)..])
+}
+
+test "memory up to 4 GiB, and no further" {
+    // At 0x7fffffff the constant is `i32.MAX`, and one more is `i32.MIN`.
+    testing::expect(address_code(0x7fef_ffff, 0, false) == "41ffffffff070b")
+    testing::expect(address_code(0x7ff0_0000, 0, false) == "4180808080780b")
+    // The last address: an offset is unsigned, and past it is no address.
+    testing::expect(address_code(0xffef_ffe0, 31, true) == "41002d00ffffffff0f0b")
+    testing::expect(
+        address_code(0xffef_ffe0, 32, true)
+        == "large.o has an access outside the memory in `run`, which can't be linked (a bug)",
+    )
+    testing::expect(address_code(0xffef_ffe0, 32, false).ends_with("41000b"))
+    // With the byte after them they end 15 bytes too late for a heap that is aligned.
+    testing::expect(
+        address_code(0xffef_fff0, 0, false) == "the stack and data need more than 4 GiB",
+    )
+    testing::expect(address_code(u32.MAX, 0, false) == "the stack and data need more than 4 GiB")
+}
+
+test "locals of one type that stand together are written once" {
+    var o = Object.new("locals.o")
+    let f: u32 = o->function("f", o->function_type([], []), Binding.Global)
+    var body = Body.new()
+    body.bytes->append([0x0b])
+    let locals: [4]ValueType = [ValueType.I32, ValueType.I32, ValueType.F64, ValueType.I32]
+    o->define_function(f, locals, body)
+    testing::expect(hex(o.view(o.functions[0].chunk.bytes)) == "03027f017c017f0b")
+}
+
+test "numbers at the ends of their ranges" {
+    for n in [i64(i32.MIN), -8193, -65, -64, -1, 0, 63, 64, 8191, 8192, i64(i32.MAX)] {
+        var bytes = List<u8>.new()
+        put_signed(mut bytes, n)
+        var c = Cursor{ at: 0, end: bytes.len() }
+        testing::expect(i64(try c->signed(bytes)) == n && c.left() == 0)
+        let wide: [5]u8 = padded(u32.wrap(n), true)
+        c = Cursor{ at: 0, end: 5 }
+        testing::expect(i64(try c->signed(wide)) == n && c.left() == 0)
+    }
+    for n in [u32(0), 127, 128, 16383, 16384, u32.MAX] {
+        var bytes = List<u8>.new()
+        put_unsigned(mut bytes, u64(n))
+        var c = Cursor{ at: 0, end: bytes.len() }
+        testing::expect(try c->unsigned(bytes) == n && c.left() == 0)
+        let wide: [5]u8 = padded(n, false)
+        c = Cursor{ at: 0, end: 5 }
+        testing::expect(try c->unsigned(wide) == n && c.left() == 0)
+    }
+}
+
+// Reads, links and writes what may be damaged: refused or not, it must end.
+fn use_damaged(file: own List<u8>, with: Object) bool {
+    let read: Object!Refusal = Object.read("damaged.o", own file)
+    if read.error != null {
+        return false
+    }
+    if link_objects([with, read], with_names()).error != null {}
+    if read.write().error != null {}
+    return true
+}
+
+test "an object that is cut or damaged at any byte is refused or linked, never a panic" (
+    io: std::Io,
+) {
+    let file: List<u8> = try read_file("runtime.o", io)
+    let with: Object = program()
+    for len in 0..<file.len() {
+        use_damaged(file[..<len].clone(), with)
+    }
+    for at in 0..<file.len() {
+        for change in [u8(0x01), 0x40, 0x7f, 0x80, 0xff] {
+            var damaged: List<u8> = file.clone()
+            damaged[at] ^= change
+            use_damaged(own damaged, with)
+        }
+    }
+}
