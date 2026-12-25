@@ -13,6 +13,9 @@
 // there PCLMULQDQ folds 64 bytes a step, then 16, and reduces by Barrett's method (Intel, "Fast CRC
 // Computation for Generic Polynomials Using PCLMULQDQ Instruction", 2009, as Chromium's zlib).
 //
+// The three streams, their blocks and `shift` follow Mark Adler's crc32c.c closely (LICENSE-ADLER),
+// and `ieee_fold` Chromium's crc32_simd.c (LICENSE-CHROMIUM).
+//
 // `-DKOVA_CHECKSUM_PORTABLE` makes the answer no, for tests: the caller's tables then do all,
 // as on a CPU without the instructions.
 #include "c.h"

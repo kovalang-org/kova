@@ -59,6 +59,8 @@ LICENSES = {
     'bearssl/LICENSE.txt': 'lib/std/crypto/bearssl/LICENSE.txt',
     'mlkem-native/LICENSE': 'lib/std/crypto/mlkem/LICENSE',
     'monocypher/LICENCE.md': 'lib/std/password_kdf/monocypher/LICENCE.md',
+    'chromium/LICENSE': 'lib/std/checksum/LICENSE-CHROMIUM',
+    'adler/LICENSE': 'lib/std/checksum/LICENSE-ADLER',
     'go/LICENSE': 'lib/std/regex/LICENSE-GO',
     'unicode/LICENSE': 'lib/std/unicode/LICENSE-UNICODE',
     **{f'linux/{name}': f'tools/release/licenses/linux/{name}'
