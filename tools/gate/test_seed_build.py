@@ -6,6 +6,7 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import tarfile
@@ -1061,3 +1062,62 @@ class Selection(unittest.TestCase):
                     self.assertEqual(seed_build.main_builder(), dict(manifest=pin.manifest, archive=pin.archive))
                 with self.assertRaisesRegex(ValueError, f'{pin.manifest}; install it with: .*workflow.py seed'):
                     seed_build.location(pin.manifest)
+
+
+class CompiledC(unittest.TestCase):
+    """What the store of compiled runtime and std C is keyed by."""
+
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.linker, self.headers = self.root / 'ld', self.root / 'include'
+        for name in ('ld', 'include/stddef.h', 'lib/std/text/text.c', 'lib/runtime/object.c',
+                     'vendor/mimalloc/static.c', 'tools/build_runtime.py'):
+            self.write(name, 'original')
+        digest = native_assets.runtime.digest
+        self.enterContext(patch.object(native_assets.runtime, 'PINS', {}))
+        self.enterContext(patch.object(native_assets.runtime, 'host_arch', return_value='x86_64'))
+        self.enterContext(patch.object(native_assets.runtime, 'digest',
+                                       lambda path: 'tool' if path.parent == Path('/usr/bin') else digest(path)))
+        self.enterContext(patch.object(native_assets, 'headers', return_value=self.headers))
+
+    def write(self, name, text):
+        path = self.root / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+
+    def keys(self):
+        """The key of the objects, and the C's part in an install's identity."""
+        return [native_assets.c_inputs(self.root, self.linker, compiled=compiled) for compiled in (True, False)]
+
+    def test_only_what_c_can_read_compiles_it_again(self):
+        for name, compiles in (('lib/std/text/text.kova', False), ('lib/std/text/NOTES.md', False),
+                               ('vendor/mimalloc/readme.md', False), ('lib/std/text/text.c', True),
+                               ('lib/std/text/text.h', True), ('lib/std/text/copy.S', True),
+                               ('lib/std/text/table.inc', True), ('lib/std/text/table.txt', True),
+                               ('lib/std/text/table', True), ('lib/std/kova.toml', True),
+                               ('lib/runtime/object.c', True), ('vendor/mimalloc/static.c', True),
+                               ('tools/build_runtime.py', True), ('include/stddef.h', True), ('ld', True)):
+            with self.subTest(name=name):
+                objects, identity = self.keys()
+                self.write(name, 'changed')
+                self.assertEqual(self.keys()[0] != objects, compiles)
+                self.assertNotEqual(self.keys()[1], identity)
+
+    def test_no_c_includes_a_file_left_out_of_the_key(self):
+        suffix = '|'.join(map(re.escape, native_assets.NOT_C))
+        reads = re.compile(rf'(?:include|incbin|embed)\b[^\n]*(?:{suffix})[">]')
+        root = Path(__file__).resolve().parents[2]
+        for folder in ('lib/runtime', 'lib/std', 'vendor/mimalloc'):
+            for path in native_assets.runtime.files(root / folder):
+                if path.suffix not in native_assets.NOT_C:
+                    self.assertIsNone(reads.search(path.read_text(errors='replace')), path)
+
+    def test_the_linkers_place_is_apart_from_the_other_tools(self):
+        def record(linker):
+            with (patch.object(seed_build.seed, 'linker', return_value=linker),
+                  patch.object(seed_build.baseline, 'tool_files', repr)):
+                return seed_build.toolchain()
+
+        here, there = record(Path('/a/ld')), record(Path('/b/ld'))
+        self.assertEqual(here['tools'], there['tools'])
+        self.assertNotEqual(here['linker_file'], there['linker_file'])

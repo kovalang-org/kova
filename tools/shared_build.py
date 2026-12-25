@@ -91,13 +91,13 @@ def materialize(install, prefix, root):
             staged.replace(target)
 
 
-def prune(store, key):
-    """Keep `key`'s install and those used last, KEEP in all; drop the staging of builds that stopped. Skipped
+def prune(store, key, keep=KEEP):
+    """Keep `key`'s install and those used last, `keep` in all; drop the staging of builds that stopped. Skipped
     while another process copies from the store."""
     with flock(store / '.lock', fcntl.LOCK_EX) as held:
         if not held:
             return
-        baseline.prune(store, store / key, KEEP)
+        baseline.prune(store, store / key, keep)
         for stage in store.glob('stage-*'):
             with flock(bucket(store, stage.name.removeprefix('stage-')), fcntl.LOCK_EX) as free:
                 if free:

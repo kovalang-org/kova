@@ -19,7 +19,7 @@ import shared_build  # noqa: E402
 from shared_build import baseline  # noqa: E402
 
 
-def cached(name, root, prefix, inputs, build):
+def cached(name, root, prefix, inputs, build, *, keep=shared_build.KEEP):
     start = time.monotonic()
     store = shared_build.STORE.with_name(f'kova-{name}-{os.geteuid()}')
     baseline.private_store(store)
@@ -50,7 +50,7 @@ def cached(name, root, prefix, inputs, build):
             with shared_build.flock(store / '.lock', fcntl.LOCK_SH, wait=f'waiting for {name} store'):
                 baseline.publish(stage, entry, metadata)
                 copy()
-    shared_build.prune(store, key)
+    shared_build.prune(store, key, keep)
     print(f'{name}: {key[:12]} {"hit" if hit else "miss"} {time.monotonic() - start:.1f}s', flush=True)
 
 
@@ -104,12 +104,22 @@ tar -czf - -C out .
     build_darwin.verify(root, dest, runtime.digest(dest / 'manifest.json'))
 
 
-def c_inputs(root, linker):
+# Kova and prose beside the C. Any other kind of file may be an include, so it counts as one.
+NOT_C = ('.kova', '.md')
+# An entry is about 45 MB, and each checkout that edits C needs its own.
+KEEP_C = 24
+
+
+def c_inputs(root, linker, *, compiled=False):
+    """What the runtimes' C and std's is built from, for an install's identity: every file of their directories. With
+    COMPILED, for reuse of the objects: without the files that no C can include."""
     for triple, pin in runtime.PINS.items():
         bundle = runtime.bundle(triple)
         if runtime.digest(root / bundle) != pin:
             raise ValueError(f'wrong SHA-256: {bundle}')
-    sources = {name: runtime.tree(root / name) for name in ('lib/runtime', 'lib/std', 'vendor/mimalloc')}
+    sources = {name: {path: digest for path, digest in runtime.tree(root / name).items()
+                      if not (compiled and path.endswith(NOT_C))}
+               for name in ('lib/runtime', 'lib/std', 'vendor/mimalloc')}
     tools = {name: runtime.digest(Path('/usr/bin') / name) for name in ('clang', 'ar')}
     tools['linker'] = runtime.digest(Path(linker))
     return baseline.digest(dict(host=runtime.host_arch(), targets=runtime.PINS, tools=tools,
@@ -180,7 +190,8 @@ def produce(dest, stamp, binary, sdk, linker, mode=None):
         if mode == '--cold':
             compile_c(dest, None)
         else:
-            cached('compiler-c', root, dest, lambda: dict(c=c_inputs(root, linker), sdk=sdk), compile_c)
+            cached('compiler-c', root, dest, lambda: dict(c=c_inputs(root, linker, compiled=True), sdk=sdk),
+                   compile_c, keep=KEEP_C)
         std_objects.bind(dest / 'bin/kova-runtime', stamp)
         # Only the index writer builds against the seed kit. A checks today's std
         # without a prefix, packs, or a runtime directory beside its executable.

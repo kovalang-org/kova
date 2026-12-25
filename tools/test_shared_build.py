@@ -55,6 +55,9 @@ class SharedBuildTest(unittest.TestCase):
         kept = sorted(p.name for p in self.tmp.glob('[0-9a-f]*'))
         self.assertEqual(kept, sorted([used, *(f'{i:064x}' for i in range(2, shared_build.KEEP + 1))]))
         self.assertFalse(stopped.exists())
+        shared_build.prune(self.tmp, used, 2)
+        self.assertEqual(sorted(p.name for p in self.tmp.glob('[0-9a-f]*')),
+                         sorted([used, f'{shared_build.KEEP:064x}']))
 
 
 if __name__ == '__main__':
