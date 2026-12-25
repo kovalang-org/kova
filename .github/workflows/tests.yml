@@ -55,7 +55,7 @@ jobs:
   # Every x86-64 or arm64 Linux run that builds the compiler links for macOS too. The archives depend only on their C
   # sources and recipe, so a run takes the last ones built from the same inputs: hosted Macs are often unavailable.
   darwin-cached:
-    if: ${{ !startsWith(inputs.only, 'macos-arm64') && !contains(fromJSON('["python-tests","runtime-conformance"]'), inputs.only) }}
+    if: ${{ !startsWith(inputs.only, 'macos-arm64') && !contains(fromJSON('["python-tests","runtime-conformance","windows-x86_64"]'), inputs.only) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     outputs:
@@ -163,7 +163,7 @@ jobs:
     needs: [darwin-cached, darwin, linux-kits]
     # Only the Mac takes linux-kits: without them its job fails at the download, and the others still run. Without the
     # Darwin archives, Linux leaves out what links for macOS and its report names it; the run isn't green.
-    if: ${{ !cancelled() }}
+    if: ${{ !cancelled() && inputs.only != 'windows-x86_64' }}
     name: >-
       ${{ fromJSON('{"ubuntu-24.04": "x86-64 Linux", "ubuntu-24.04-arm": "arm64 Linux", "macos-26": "arm64 macOS"}')[matrix.runner] }}
     strategy:
@@ -387,3 +387,59 @@ jobs:
           if [[ "$RUNNER_OS" == macOS ]]; then timeout=gtimeout; fi
           python3 tests/probes/watchdog.py "$timeout" --verbose --kill-after=5 150 \
             python3 tests/probes/zig_interop.py check "$RUNNER_TEMP/interop" "$MANIFEST"
+
+  # The Windows lane, on demand only (`only`): Linux builds the programs, Windows runs them, Linux judges what they did.
+  windows-programs:
+    if: inputs.only == 'windows-x86_64'
+    name: Windows programs
+    permissions:
+      contents: read
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with: &windows-source
+          ref: ${{ inputs.at }}
+          persist-credentials: false
+      - run: python3 tools/windows_lane.py build "$RUNNER_TEMP/programs"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: windows-programs
+          path: ${{ runner.temp }}/programs
+          if-no-files-found: error
+          overwrite: true
+
+  windows-run:
+    needs: windows-programs
+    name: x86-64 Windows
+    permissions: {}  # it needs no checkout: the runner's script comes with the programs
+    runs-on: windows-2025
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with:
+          name: windows-programs
+          path: programs
+      - run: python programs/windows_run.py programs results.jsonl
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: windows-results
+          path: results.jsonl
+          if-no-files-found: error
+          overwrite: true
+
+  windows-verdict:
+    needs: windows-run
+    name: Windows verdict
+    permissions:
+      contents: read
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with: *windows-source
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with:
+          name: windows-results
+          path: ${{ runner.temp }}/results  # not over the runner's own files
+      - run: python3 tools/windows_lane.py judge "$RUNNER_TEMP/results/results.jsonl"

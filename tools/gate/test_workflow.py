@@ -206,7 +206,7 @@ class Setup(unittest.TestCase):
         # Failed kits leave the other machines' jobs running; the Mac's stops at the missing download.
         # So does a missing Darwin job, on Linux too.
         self.assertIn("needs: [darwin-cached, darwin, linux-kits]\n", text)
-        self.assertRegex(text, r'the run isn.t green\.\n    if: \$\{\{ !cancelled\(\) \}\}\n')
+        self.assertRegex(text, r"the run isn.t green\.\n    if: \$\{\{ !cancelled\(\) && inputs\.only != 'windows-x86_64' \}\}\n")
         self.assertIn("if: runner.os == 'macOS' && needs.linux-kits.result != 'skipped'", text)
         self.assertIn('LINUX_KITS: ${{ needs.linux-kits.outputs.sha256 }}', text)
         # The Linux job fetches Darwin's in both tiers.
@@ -219,7 +219,8 @@ class Setup(unittest.TestCase):
         self.assertEqual(restore[2].replace('steps.key.outputs.key', 'needs.darwin-cached.outputs.key'), save[2])
         self.assertIn('enableCrossOsArchive: true\n', save[2])
         self.assertIn('      key: ${{ steps.key.outputs.key }}\n', text)
-        self.assertIn(f"!contains(fromJSON('{json.dumps(sorted(batch.COMPILER_FREE), separators=(',', ':'))}'), inputs.only)", text)
+        without = sorted({*batch.COMPILER_FREE, 'windows-x86_64'})
+        self.assertIn(f"!contains(fromJSON('{json.dumps(without, separators=(',', ':'))}'), inputs.only)", text)
 
     def test_external_zig_job_only_receives_explicit_single_lane_exports(self):
         workflow_text = (WORKFLOWS / 'tests.yml').read_text()
@@ -336,6 +337,13 @@ class Matrix(unittest.TestCase):
                     self.assertIn(lane, workflow.NO_JOB)
                     self.assertTrue(started)
         self.assertTrue(self.started('no-such-lane'))  # where test.py refuses it
+
+    def test_the_windows_lane_starts_only_its_own_jobs_and_only_on_demand(self):
+        jobs = re.split(r'^  ([\w-]+):\n', (WORKFLOWS / 'tests.yml').read_text().split('\njobs:\n', 1)[1], flags=re.M)
+        jobs = dict(zip(jobs[1::2], jobs[2::2]))
+        self.assertIn("    if: inputs.only == 'windows-x86_64'\n", jobs['windows-programs'])
+        self.assertIn('    needs: windows-programs\n', jobs['windows-run'])
+        self.assertIn('    needs: windows-run\n', jobs['windows-verdict'])
 
 
 class Summary(unittest.TestCase):
