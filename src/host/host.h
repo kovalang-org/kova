@@ -192,7 +192,7 @@ int32_t kova_host_write_at(int32_t fd, const uint8_t *data, size_t data_len, uin
 // Whether this process may execute `path` (access X_OK).
 bool kova_host_executable(const uint8_t *path, size_t path_len);
 
-// The host's target: bit 0 for arm64 (else x86-64), bit 1 for macOS (else Linux).
+// The host's target: bit 0 for arm64 (else x86-64), the bits above it 0 for Linux, 1 for macOS, 2 for Windows.
 int32_t kova_host_machine(void);
 // open(2) of `path` to read, close-on-exec: its descriptor, -errno.
 int32_t kova_host_open_read(const uint8_t *path, size_t path_len);

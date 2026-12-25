@@ -276,19 +276,38 @@ else:
     sha_entry, = cache.glob('b3-' + sha_hash + '-*')
     assert (sha_entry / 'src/lib.kova').read_bytes() == (body % 1).encode()
 
-hooks = work / 'hooks'
-hooks.mkdir()
+# One hook for a checkout, and one for the refs a clone makes, from the configuration and from a template.
+templates = work / 'templates'
+hooks = templates / 'hooks'
+hooks.mkdir(parents=True)
 marker = work / 'hook-ran'
-hook = hooks / 'post-checkout'
-hook.write_text(f'#!{sys.executable}\nfrom pathlib import Path\nPath({str(marker)!r}).touch()\n')
-hook.chmod(0o755)
-with_hooks = dict(env, GIT_CONFIG_COUNT='3', GIT_CONFIG_KEY_2='core.hooksPath', GIT_CONFIG_VALUE_2=str(hooks))
-hook_app = project('hook_app')
-hook_add = subprocess.run([kova, 'add', lib_url + '@1.10.0'], cwd=hook_app,
-                          env=dict(with_hooks, XDG_CACHE_HOME=str(work / 'hook-cache')),
-                          text=True, capture_output=True, timeout=30)
-if hook_add.returncode != 0 or marker.exists():
-    regressions.append(f'dependency fetch ran a checkout hook or failed to fetch: {hook_add}')
+for name in ('post-checkout', 'reference-transaction'):
+    hook = hooks / name
+    hook.write_text(f'#!{sys.executable}\nfrom pathlib import Path\nPath({str(marker)!r}).touch()\n')
+    hook.chmod(0o755)
+for number, given in enumerate((dict(GIT_CONFIG_COUNT='3', GIT_CONFIG_KEY_2='core.hooksPath', GIT_CONFIG_VALUE_2=str(hooks)),
+                                dict(GIT_TEMPLATE_DIR=str(templates)))):
+    hook_add = subprocess.run([kova, 'add', lib_url + '@1.10.0'], cwd=project(f'hook_app_{number}'),
+                              env=dict(env, **given, XDG_CACHE_HOME=str(work / f'hook-cache-{number}')),
+                              text=True, capture_output=True, timeout=30)
+    if hook_add.returncode != 0 or marker.exists():
+        regressions.append(f'dependency fetch ran a hook or failed to fetch: {hook_add}')
+        marker.unlink(missing_ok=True)
+
+# `git~1` is another name of `.git` on Windows. Git refuses it, though the machine's configuration
+# lets it through, and the error says what to do.
+short = repos / 'short_name'
+release(short, 'short_name', '1.0.0', body % 1, tag=False)
+(short / 'git~1').write_text('x')
+git(short, '-c', 'core.protectNTFS=false', 'add', '.')
+git(short, 'commit', '--quiet', '-m', 'short')
+git(short, 'tag', 'v1.0.0')
+off = dict(env, GIT_CONFIG_COUNT='3', GIT_CONFIG_KEY_2='core.protectNTFS', GIT_CONFIG_VALUE_2='false')
+short_add = subprocess.run([kova, 'add', base + 'short_name@1.0.0'], cwd=project('short_app'), env=off,
+                           text=True, capture_output=True, timeout=30)
+if short_add.returncode != 1 or not all(part in short_add.stderr for part in
+                                        ("invalid path 'git~1'", 'depend on a version without the file')):
+    regressions.append(f'a name git refuses was taken or not explained: {short_add}')
 
 assert not regressions, '\n'.join(regressions)
 assert invoke(auto, 'add', 'tools_lib@1.10.0') == ('tools_lib@1.10.0\n', '')

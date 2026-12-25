@@ -61,7 +61,7 @@ Target-specific code lives in instruction selection, register allocation, call c
 
 ### Machine caches
 
-The cache root is `$XDG_CACHE_HOME/kova/`, or `$HOME/.cache/kova/`. The budgets count logical bytes, not filesystem overhead. `KOVA_CACHE_MIB` sets the total budget in MiB (default 4096; an invalid value uses the default, and zero leaves the caches no budget after a sweep). The shares are fixed:
+The cache root is `$XDG_CACHE_HOME/kova/`, or `$HOME/.cache/kova/`. What such names are on each host is one value (`host/names.kova`): how a `PATH` is split, a program's `.exe`, the null device, where caches and temporary files go. A test asks it for any host's answers on any machine; the ones for Windows, where kova doesn't run yet, are `%LOCALAPPDATA%\kova\cache` for caches and `%TMP%`, then `%TEMP%`, for temporary files. The budgets count logical bytes, not filesystem overhead. `KOVA_CACHE_MIB` sets the total budget in MiB (default 4096; an invalid value uses the default, and zero leaves the caches no budget after a sweep). The shares are fixed:
 
 | Directory | Default | Share |
 |---|---:|---:|

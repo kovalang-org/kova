@@ -1,0 +1,95 @@
+import std
+import std::fs
+import std::testing
+import kova_compiler::target
+
+fn (n: Names).searched(entries: []String, program: String) String {
+    var files = List<String>.new()
+    for file in n.candidates(entries, program) {
+        files->push(file.clone())
+    }
+    return files.join(" ")
+}
+
+test "the machine's number names its target" {
+    testing::expect(process_target(0) == target::LINUX_X86_64)
+    testing::expect(process_target(1) == target::LINUX_ARM64)
+    testing::expect(process_target(3) == target::MACOS_ARM64)
+    testing::expect(process_target(4) == target::WINDOWS_X86_64)
+    testing::expect(process_target(5).name() == "windows-arm64")
+    testing::expect(this_names() == Names.of(running_target().os))
+    testing::expect(Names.of(target::Os.Linux) == Names.Unix)
+    testing::expect(Names.of(target::Os.Macos) == Names.Unix)
+    testing::expect(Names.of(target::Os.Windows) == Names.Windows)
+}
+
+test "a path from outside has `/` once it is read" {
+    testing::expect(Names.Unix.slashed(r"a\b/c") == r"a\b/c")
+    testing::expect(Names.Windows.slashed(r"..\a\b/c") == "../a/b/c")
+    testing::expect(Names.Windows.slashed(r"C:\a") == "C:/a")
+    testing::expect(Names.Windows.slashed(r"\\server\share\a") == "//server/share/a")
+}
+
+test "a program is a path, or a name to look for" {
+    for program in ["/usr/bin/cc", "./cc", "bin/cc"] {
+        testing::expect(Names.Unix.is_path(program) && Names.Windows.is_path(program))
+    }
+    for program in [r"C:\bin\cc.exe", r"bin\cc", "C:cc"] {
+        testing::expect(!Names.Unix.is_path(program) && Names.Windows.is_path(program))
+    }
+    testing::expect(!Names.Unix.is_path("clang-18") && !Names.Windows.is_path("ld.lld"))
+}
+
+test "a program's file on Windows ends in `.exe`" {
+    testing::expect(Names.Unix.program_file("clang") == "clang")
+    testing::expect(Names.Windows.program_file("clang") == "clang.exe")
+    testing::expect(Names.Windows.program_file("ld.lld") == "ld.lld.exe")
+    testing::expect(Names.Windows.program_file("C:/bin/Clang.EXE") == "C:/bin/Clang.EXE")
+    testing::expect(Names.Unix.program_name("clang.exe") == "clang.exe")
+    testing::expect(Names.Windows.program_name("clang.exe") == "clang")
+    testing::expect(Names.Windows.program_name("clang-18") == "clang-18")
+    testing::expect(Names.Windows.program_name(".exe") == ".exe")
+}
+
+test "a program is looked for in the directories of the PATH, in its order" {
+    let unix: [_]String = ["PATH=/first", "PATH=/a:/b c::rel", "Path=/other"]
+    testing::expect(Names.Unix.searched(unix, "cc") == "/a/cc /b c/cc rel/cc")
+    testing::expect(Names.Unix.searched(["A=1"], "cc") == "/usr/local/bin/cc /bin/cc /usr/bin/cc")
+    testing::expect(Names.Unix.searched(["PATH="], "cc") == "")
+    let windows: [_]String = [r"Path=C:\a;;D:\b c;rel"]
+    testing::expect(Names.Windows.searched(windows, "cc") == "C:/a/cc.exe D:/b c/cc.exe rel/cc.exe")
+    // Nor is the working directory tried.
+    testing::expect(Names.Windows.searched(["A=1"], "cc") == "")
+}
+
+test "a program found is one that can run" (io: std::Io) {
+    let root: String = try fs::mkdtemp(io)
+    try fs::mkdir("${root}/a/tool", io)
+    try fs::mkdir("${root}/b", io)
+    try fs::symlink("/bin/sh", "${root}/b/tool", io)
+    let env: [_]String = ["PATH=${root}/a::${root}/b"]
+    let found: ?String = find_program(env, "tool", io)
+    let absent: ?String = find_program(env, "other", io)
+    try fs::remove_tree(root, io)
+    testing::expect(found == "${root}/b/tool")
+    testing::expect(absent == null)
+    testing::expect(find_program(env, "./tool", io) == "./tool")
+}
+
+test "temporary directories go where the host keeps them" {
+    let unix = Names.Unix
+    testing::expect(unix.temp_root(["TMPDIR=/t", "TMPDIR=/u"]) == "/t")
+    testing::expect(unix.temp_root(["TMPDIR="]) == "/tmp")
+    testing::expect(unix.temp_root(["TMP=/t"]) == "/tmp")
+    let windows = Names.Windows
+    testing::expect(windows.temp_root([r"TEMP=C:\e", r"TMP=C:\p"]) == "C:/p")
+    testing::expect(windows.temp_root([r"Temp=C:\e", "TMP="]) == "C:/e")
+    testing::expect(windows.temp_root([r"TMPDIR=C:\t", r"LOCALAPPDATA=C:\u"]) == "C:/u/Temp")
+    testing::expect(windows.temp_root([]) == "C:/Windows/Temp")
+}
+
+test "lists and the null device" {
+    testing::expect(Names.Unix.list_separator() == ":" && Names.Windows.list_separator() == ";")
+    testing::expect(Names.Unix.null_device() == "/dev/null")
+    testing::expect(Names.Windows.null_device() == "NUL")
+}

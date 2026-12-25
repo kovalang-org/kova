@@ -46,6 +46,7 @@ import std::random
 import std::time
 import std::env
 import kova_compiler::diag
+import kova_compiler::host
 import kova_compiler::store
 import kova_compiler::target
 
@@ -578,8 +579,8 @@ fn (root: own Manifest).resolve_graph(
                     rs.src(a.line),
                     r.at,
                     "deps-cache",
-                    "the dependencies are fetched into a cache in `$XDG_CACHE_HOME`, or else in `$HOME/.cache`, and neither is set",
-                    "set `HOME`, or `XDG_CACHE_HOME`",
+                    "the dependencies are fetched into a cache in ${host::this_names().no_cache()}",
+                    host::this_names().no_cache_fix(),
                 )
             }
         }
@@ -1719,7 +1720,7 @@ pub fn (r: own Require).for_add(
             at,
             "deps-cache",
             "the machine cache has no directory",
-            "set `HOME` or `XDG_CACHE_HOME`",
+            host::this_names().no_cache_fix(),
         )
         return null
     }
@@ -1841,8 +1842,8 @@ fn (rs: mut Resolver)->cached_for_add(
     return node
 }
 
-// The cache of dependencies, made where it isn't there; null where neither
-// `XDG_CACHE_HOME` nor `HOME` names one.
+// The cache of dependencies, made where it isn't there; null where no variable
+// names a place for it.
 fn cache_dir(io: std::Io) ?String!std::IoError {
     let p: ?String = store::cache_path("deps", io)
     if p == null {
@@ -2042,9 +2043,10 @@ fn (rs: Resolver).own_file_url(a: Ask) bool {
 // dependency's manifest's, so git may only fetch with it: the machine's
 // configuration can't let it run a command, as `ext::` does. The variable
 // overrides every `protocol.allow`; one the environment sets is the user's
-// choice.
+// choice. Nor can it let a repository's file have a name that Windows reads as
+// one of `.git/`, or puts outside the checkout, as one with `\`.
 fn run_git(args: []String, io: std::Io) process::Output!std::IoError {
-    var argv = List<String>.from(["-c", "core.hooksPath=/dev/null"])
+    var argv = List<String>.from(["-c", "core.protectNTFS=true"])
     for a in args {
         argv->push(a.clone())
     }
@@ -2078,15 +2080,21 @@ fn run_git(args: []String, io: std::Io) process::Output!std::IoError {
     return try c.run(process::Stdin.Empty, io)
 }
 
-// Runs git for `a`'s fetch; null where there is no git, which is reported at
-// the request.
+// Runs git for `a`'s fetch into `tmp`; null where there is no git, which is
+// reported at the request. No hook runs, whatever the machine's configuration
+// says: git looks for them in the clone, which it makes without any, and which
+// is the user's own. `/dev/null` is no such place on Windows: it is a directory on
+// the drive, which others may make, and git looks for hooks in it.
 fn (rs: Resolver).git_at(
+    tmp: String,
     args: []String,
     a: Ask,
     diags: mut diag::DiagnosticList,
     io: std::Io,
 ) ?process::Output!std::IoError {
-    let ran: process::Output!std::IoError = run_git(args, io)
+    var argv = List<String>.from(["-c", "core.hooksPath=${tmp}/.git/hooks"])
+    argv->append(args.clone())
+    let ran: process::Output!std::IoError = run_git(argv, io)
     if ran.error == std::IoError.UnknownProgram {
         let fix: String
         if rs.own_file_url(a) {
@@ -2188,6 +2196,7 @@ fn (rs: mut Resolver)->fetch(
     // Clone negotiates the remote's object format. With no checkout, there
     // are no working-tree files or filters before the exact tag is selected.
     let cloned: ?process::Output = try rs.git_at(
+        tmp,
         [
             "clone",
             "--quiet",
@@ -2213,6 +2222,7 @@ fn (rs: mut Resolver)->fetch(
     if succeeded(outcome) {
         let ref = "refs/tags/${tag}"
         let tagged: ?process::Output = try rs.git_at(
+            tmp,
             ["-C", tmp, "show-ref", "--verify", "--quiet", ref],
             a,
             mut diags,
@@ -2226,6 +2236,7 @@ fn (rs: mut Resolver)->fetch(
         if !fetched_ok {
             // Clone prefers a same-named branch. Accept only the exact tag, if any.
             let got: ?process::Output = try rs.git_at(
+                tmp,
                 [
                     "-C",
                     tmp,
@@ -2261,6 +2272,7 @@ fn (rs: mut Resolver)->fetch(
             )
             try attributes->write("* -text -eol -filter -ident -working-tree-encoding\n", io)
             let checked: ?process::Output = try rs.git_at(
+                tmp,
                 [
                     "-C",
                     tmp,
@@ -2305,6 +2317,9 @@ fn (rs: mut Resolver)->fetch(
             }
         } else if rs.author(a).len() == 0 && refused {
             fix = "a dependency is fetched over https or ssh: write its URL as `https://…` or `git@host:path`; git says:"
+        } else if rs.author(a).len() == 0 && outcome.stderr.contains("error: invalid path '") {
+            // A name git writes on no system, as `git~1`, or not on this one.
+            fix = "depend on a version without the file git names below: its name can't be written safely, and is its author's to change; git says:"
         } else if rs.author(a).len() == 0 {
             fix = "check the URL, and that the repository has the tag `${tag}`; git says:"
         } else {

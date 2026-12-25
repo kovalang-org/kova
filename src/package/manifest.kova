@@ -410,17 +410,8 @@ pub fn c_sources(text: String) List<String> {
             continue
         }
         for x in items {
-            var inside: bool = x.value.len() > 0 && x.value[0] != '/'
-            if inside {
-                for p in x.value.split("/") {
-                    // `..`, `.`, and a hidden name, as `.git`: no part of a fetched package.
-                    if p.len() == 0 || p[0] == '.' {
-                        inside = false
-                        break
-                    }
-                }
-            }
-            if inside {
+            // A hidden name, as `.git`, is no part of a fetched package either.
+            if target::stays_below(x.value) && x.value[0] != '.' && !x.value.contains("/.") {
                 out->push(x.value.clone())
             }
         }
@@ -1214,13 +1205,18 @@ fn source_ok(
     file: String,
     io: std::Io,
 ) bool {
-    let base: String = path::basename(file)
-    var outside: bool = file.len() == 0 || file[0] == '/'
+    // As Windows reads it, on every system: what leaves the package there is refused here too.
+    let read: String = file.replace_all("\\", "/")
+    let name: String = path::basename(read)
+    let base: String = name[(name.last_index_of(":") ?? 0)..].trim_prefix(":")
+    var outside: bool = read.len() == 0 || read[0] == '/' || (read.len() > 1 && read[1] == ':')
     var plain = true
     var hidden = false
-    for p in file.split("/") {
+    var cut_short = false
+    for p in read.split("/") {
         outside = outside || p == ".."
         plain = plain && p.len() > 0 && p != "."
+        cut_short = cut_short || p.ends_with(" ") || (p.ends_with(".") && p != ".")
     }
     if outside {
         diags->add(
@@ -1229,6 +1225,36 @@ fn source_ok(
             "manifest-value",
             "a source is a file of the package, by its path from `kova.toml`'s directory, and `${file}` is outside it",
             "copy it into the package, as `vendor/${base}`, and list that: a dependency's files are fetched with it, and nothing outside",
+        )
+        return false
+    }
+    if file.contains("\\") {
+        diags->add(
+            src,
+            at,
+            "manifest-value",
+            "a source's path has `/` between its names, on every system, and `${file}` has a `\\`",
+            "write `\"${read}\"`",
+        )
+        return false
+    }
+    if file.contains(":") {
+        diags->add(
+            src,
+            at,
+            "manifest-value",
+            "a source's path has no `:`, which on Windows names a drive or a hidden part of a file, and `${file}` has one",
+            "rename it without the `:`, and list the new name",
+        )
+        return false
+    }
+    if cut_short {
+        diags->add(
+            src,
+            at,
+            "manifest-value",
+            "no name in a source's path ends with a `.` or a space, which Windows can drop, and one in `${file}` does",
+            "rename it without that ending, and list the new name",
         )
         return false
     }
@@ -1316,7 +1342,7 @@ fn source_ok(
     let there: bool
     if found.error == null {
         let st: ?fs::Stat = found
-        there = st != null && st.kind != fs::Kind.Dir
+        there = st != null && st.kind == fs::Kind.File
     } else {
         there = false
     }

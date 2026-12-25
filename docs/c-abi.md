@@ -353,7 +353,7 @@ sources = ["vendor/fold.c"]    # .c or .S files of the package
 ```
 
 - `libs` are bare `-l` names: `"z"`, not `"-lz"` or `"libz.so"` (`manifest-value`). Libraries and headers outside the default paths are found through `LIBRARY_PATH` and `CPATH`; there is no pkg-config.
-- `sources` are paths from `kova.toml`'s directory. Assembly is `.S`; `.s` is rejected. `c.h` can include a source's header by path (`#include "vendor/fold.h"`).
+- `sources` are paths from `kova.toml`'s directory, with `/`, never `\` or `:`, and no name in them ends with `.` or a space. Assembly is `.S`; `.s` is rejected. `c.h` can include a source's header by path (`#include "vendor/fold.h"`).
 - No compiler or linker flags in the manifest (`manifest-key`). If an imported header needs a macro, put the `#define` before its `#include` in `c.h`: for PCRE2's 8-bit API, `#define PCRE2_CODE_UNIT_WIDTH 8` before `#include <pcre2.h>`, then call the actual 8-bit symbol (for example, `c::pcre2_config_8`). A separately compiled `.c` file that includes the library header needs the same definition, either in its own source or by including `c.h`.
 - C is compiled and linked with `$CC`; when unset, `clang` if found (dev) or `cc` (`--release`). Kova's runtime comes prebuilt with `kova` (on Linux for glibc 2.34 or later), so `$CC` and its flags don't reach it; only `--sanitize` and a build for another Linux compile it, with Clang.
 - A host links a built `.a` with the flags its header's first line gives: `-lm` and the package's `libs`. On Linux the library needs glibc 2.34 or later, where threads are in the C library itself and need no `-pthread`, as on macOS.

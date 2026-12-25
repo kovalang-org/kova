@@ -1,0 +1,236 @@
+//! What names mean on a host, and what kova calls things there: a program and where to look for
+//! it, a list of directories, the directories for caches and temporary files, the null device.
+//! Each answer follows from the value and the text given, so a test on any machine reads every
+//! host's.
+
+import std
+import std::ascii
+import kova_compiler::target
+
+// How a host names its programs, variables and directories.
+pub enum Names implements std::Equality {
+    Unix,
+    Windows,
+}
+
+// Those of the machine this process runs on.
+pub fn this_names() Names {
+    return Names.of(running_target().os)
+}
+
+pub fn Names.of(os: target::Os) Names {
+    match os {
+        target::Os.Linux, target::Os.Macos => return Names.Unix
+        target::Os.Windows => return Names.Windows
+        // Emscripten gives a program there a Unix's files.
+        target::Os.Browser => return Names.Unix
+    }
+}
+
+// `p`, a path from outside kova as an argument or a variable gives it, with `/`, the one
+// separator kova reads and writes. On a Unix a name can hold a `\`.
+pub fn (n: Names).slashed(p: String) String {
+    match n {
+        Names.Unix => return p.clone()
+        Names.Windows => return p.replace_all("\\", "/")
+    }
+}
+
+// What is between the directories of a list, as in `PATH` and `CPATH`.
+pub fn (n: Names).list_separator() String {
+    match n {
+        Names.Unix => return ":"
+        Names.Windows => return ";"
+    }
+}
+
+// The device that reads as empty, as a C driver takes it. `std::fs` takes `NUL` for a file's name.
+pub fn (n: Names).null_device() String {
+    match n {
+        Names.Unix => return "/dev/null"
+        Names.Windows => return "NUL"
+    }
+}
+
+// Whether `program` says where it is, and isn't looked for on the `PATH`.
+pub fn (n: Names).is_path(program: String) bool {
+    match n {
+        Names.Unix => return program.contains("/")
+        Names.Windows => {
+            return program.contains("/") || program.contains("\\") || program.contains(":")
+        }
+    }
+}
+
+// The file of `program`, which on Windows is typed without its `.exe`.
+pub fn (n: Names).program_file(program: String) String {
+    match n {
+        Names.Unix => return program.clone()
+        Names.Windows => {
+            if has_exe(program) {
+                return program.clone()
+            }
+            return "${program}.exe"
+        }
+    }
+}
+
+// `file`, a program's, as the program is typed: `clang` for `clang.exe`.
+pub fn (n: Names).program_name(file: String) String in file {
+    match n {
+        Names.Unix => return file
+        Names.Windows => {
+            if has_exe(file) {
+                return file[..<(file.len() - EXE.len())]
+            }
+            return file
+        }
+    }
+}
+
+const EXE: String = ".exe"
+
+fn has_exe(file: String) bool {
+    return file.len() > EXE.len() && ascii::equal_ignore_case(file[(file.len() - EXE.len())..], EXE)
+}
+
+// The files that may be `program` by `entries`' `PATH`, in its order. An empty directory in it is
+// passed over, as when a system starts a program; the working directory, which Windows itself
+// looks in first, is never tried unless the `PATH` names it.
+iterator (n: Names).candidates(entries: []String, program: String) String {
+    let search: String = n.last_value(entries, "PATH") ?? n.default_path()
+    let file: String = n.program_file(program)
+    for dir in search.split(n.list_separator()) {
+        if dir != "" {
+            yield "${n.slashed(dir)}/${file}"
+        }
+    }
+}
+
+// The `PATH` of an environment without one.
+fn (n: Names).default_path() String {
+    match n {
+        Names.Unix => return "/usr/local/bin:/bin:/usr/bin"
+        Names.Windows => return ""
+    }
+}
+
+// Whether `given`, an entry's, names the variable `name`: Windows ignores case, and spells its
+// own `Path`.
+fn (n: Names).same_variable(given: String, name: String) bool {
+    match n {
+        Names.Unix => return given == name
+        Names.Windows => return ascii::equal_ignore_case(given, name)
+    }
+}
+
+// The value of the first of `entries` that sets `name`, as a program reads its own environment.
+pub fn (n: Names).first_value(entries: []String, name: String) ?String {
+    for entry in entries {
+        let cut: ?std::Cut = entry.cut("=")
+        if cut != null && n.same_variable(cut.before, name) {
+            return cut.after.clone()
+        }
+    }
+    return null
+}
+
+// The value of the last, as in an environment put together for a tool, where a later assignment
+// wins.
+pub fn (n: Names).last_value(entries: []String, name: String) ?String {
+    var i: usize = entries.len()
+    for i > 0 {
+        i -= 1
+        let cut: ?std::Cut = entries[i].cut("=")
+        if cut != null && n.same_variable(cut.before, name) {
+            return cut.after.clone()
+        }
+    }
+    return null
+}
+
+// The directory temporary ones go in by the environment `entries`: `$TMPDIR`, else `/tmp`; on
+// Windows `%TMP%`, else `%TEMP%`, the order of its own `GetTempPath`, else what it sets both to
+// for a user, else its own. An empty variable is as one unset.
+pub fn (n: Names).temp_root(entries: []String) String {
+    match n {
+        Names.Unix => return n.filled(entries, "TMPDIR") ?? "/tmp"
+        Names.Windows => {
+            for name in ["TMP", "TEMP"] {
+                let dir: ?String = n.filled(entries, name)
+                if dir != null {
+                    return dir
+                }
+            }
+            let local: ?String = n.filled(entries, "LOCALAPPDATA")
+            if local != null {
+                return "${local}/Temp"
+            }
+            return "C:/Windows/Temp"
+        }
+    }
+}
+
+fn (n: Names).filled(entries: []String, name: String) ?String {
+    let value: ?String = n.first_value(entries, name)
+    if value == null || value == "" {
+        return null
+    }
+    return n.slashed(value)
+}
+
+// The variable a user sets to move the temporary directories: the first that `temp_root` reads.
+pub fn (n: Names).temp_variable() String {
+    match n {
+        Names.Unix => return "TMPDIR"
+        Names.Windows => return "TMP"
+    }
+}
+
+// A place for kova's caches: `below` in the directory that `variable` names.
+pub struct CachePlace {
+    pub variable: String,
+    pub below: String,
+}
+
+// The places for kova's caches; the first whose variable is set, and not empty, is taken.
+// `XDG_CACHE_HOME` moves them on every host. Windows' own is a user's and stays on the machine,
+// where `%APPDATA%` follows the user to others.
+pub fn (n: Names).cache_places() [2]CachePlace {
+    let own_place: CachePlace
+    match n {
+        Names.Unix => own_place = CachePlace{ variable: "HOME", below: ".cache/kova" }
+        Names.Windows => own_place = CachePlace{ variable: "LOCALAPPDATA", below: "kova/cache" }
+    }
+    return [CachePlace{ variable: "XDG_CACHE_HOME", below: "kova" }, own own_place]
+}
+
+// Where kova's caches are, for a message.
+pub fn (n: Names).cache_shown() String {
+    match n {
+        Names.Unix => return "`$XDG_CACHE_HOME/kova`, else `~/.cache/kova`"
+        Names.Windows => return "`%XDG_CACHE_HOME%/kova`, else `%LOCALAPPDATA%/kova/cache`"
+    }
+}
+
+// Why there is no directory for a cache, after "a cache in ".
+pub fn (n: Names).no_cache() String {
+    match n {
+        Names.Unix => return "`$XDG_CACHE_HOME`, or else in `$HOME/.cache`, and neither is set"
+        Names.Windows => {
+            return "`%XDG_CACHE_HOME%`, or else in `%LOCALAPPDATA%`, and neither is set"
+        }
+    }
+}
+
+pub fn (n: Names).no_cache_fix() String {
+    return "set `${n.cache_places()[1].variable}`, or `XDG_CACHE_HOME`"
+}
+
+// The variable `name` as a message shows its value.
+pub fn (n: Names).shown(name: String) String {
+    match n {
+        Names.Unix => return "$${name}"
+        Names.Windows => return "%${name}%"
+    }
+}
