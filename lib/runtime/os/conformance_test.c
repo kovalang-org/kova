@@ -17,13 +17,15 @@
 static const char *const here = "the conformance suite";
 // The last `kova_native_os_open` classification.
 static uint8_t read_kind;
+// Counted by the suite's threads too, by relaxed atomics: a stronger order would be one between
+// those threads that the code under test lacks, and hide its races from ThreadSanitizer.
 static int checks, failures;
 
 #define CHECK(ok) check((ok), #ok, __LINE__)
 static void check(bool ok, const char *what, int line) {
-    checks++;
+    __atomic_fetch_add(&checks, 1, __ATOMIC_RELAXED);
     if (ok) return;
-    failures++;
+    __atomic_fetch_add(&failures, 1, __ATOMIC_RELAXED);
     fprintf(stderr, "conformance_test.c:%d: failed: %s\n", line, what);
 }
 
@@ -194,12 +196,16 @@ __attribute__((no_sanitize("address"))) static uintptr_t stack_top_checked(void)
     return s.lo + s.size;
 }
 
-// Calls itself until less than 64 KiB is left above `lo`.
+// Calls itself until less than 64 KiB is left above `lo`, about a page a call: each uses one byte of
+// `pad`, by an index Clang can't know. By a constant one it keeps only that byte, and frames so
+// small go deeper than the 64Ki calls ThreadSanitizer has room for, past which it overwrites its
+// own state.
 __attribute__((noinline, no_sanitize("address"))) static size_t descend(uintptr_t lo) {
     volatile char pad[4096];
-    pad[0] = 1;
-    if ((uintptr_t)__builtin_frame_address(0) - lo < (size_t)64 << 10) return (size_t)pad[0];
-    return descend(lo) + (size_t)pad[0];
+    const size_t at = lo % sizeof pad;
+    pad[at] = 1;
+    if ((uintptr_t)__builtin_frame_address(0) - lo < (size_t)64 << 10) return (size_t)pad[at];
+    return descend(lo) + (size_t)pad[at];
 }
 
 static void *thread_main(void *p) {
@@ -909,9 +915,15 @@ __attribute__((noinline)) static void fiber_round(int i, int round) {
     fiber_rounds++;
 }
 
-__attribute__((noreturn)) static void fiber_entry(void) {
+// Not instrumented, as the epoll backend's entry: AddressSanitizer must hear that the switch to
+// a fresh stack has ended before instrumented code runs there.
+__attribute__((noreturn)) KOVA_FIBER_NO_SANITIZE static void fiber_entry(void) {
     // Fibers start in ring order: the first by the suite, each next by the one before it.
     const int i = fibers_started++;
+#if __has_feature(address_sanitizer)
+    // The first learns the bounds of the suite's own stack, which the last switches back to.
+    __sanitizer_finish_switch_fiber(NULL, i == 0 ? &fiber_main.bottom : NULL, i == 0 ? &fiber_main.size : NULL);
+#endif
     // Entered as by a call, its frame 16-byte aligned, and with nowhere to return to, which ends
     // a frame walk or an unwinder.
     fiber_bad_entries += ((uintptr_t)__builtin_frame_address(0) & 15) != 0 || __builtin_return_address(0) != NULL;
@@ -932,7 +944,13 @@ static void test_fibers(void) {
     if (stacks == NULL) return;
     for (int i = 0; i < FIBERS; i++)
         fiber_context[i] = kova_fiber_enter(stacks + (size_t)i * FIBER_STACK, FIBER_STACK, fiber_entry);
+#if __has_feature(thread_sanitizer)
+    fiber_main.tsan = __tsan_get_current_fiber();
+#endif
     kova_fiber_swap(&fiber_main, &fiber_context[0], false);
+#if __has_feature(thread_sanitizer)
+    for (int i = 0; i < FIBERS; i++) __tsan_destroy_fiber(fiber_context[i].tsan);
+#endif
     CHECK(fibers_started == FIBERS);
     CHECK(fiber_rounds == FIBERS * FIBER_ROUNDS);
     CHECK(fiber_bad == 0);
