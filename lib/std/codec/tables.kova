@@ -131,31 +131,31 @@ const DISTANCES: [32]u32 = [
     ODD,
 ]
 
-// What a symbol of the code that code lengths are written in stands for, if not for a length: how
-// often to repeat the last one, or 0 from `REPEAT_ZERO` on, above a multiple of `REPEAT`.
-const REPEAT: usize = 256
-const REPEAT_ZERO: usize = 512
+// What a symbol of the code that code lengths are written in stands for: how often a length comes, plus a
+// multiple of `LENGTH` for which one, or `LAST` for the last one again.
+const LENGTH: usize = 256
+const LAST: usize = 16 * LENGTH
 
 const REPEATS: [19]u32 = [
-    (0 << 10) | EXTRA_0,
-    (1 << 10) | EXTRA_0,
-    (2 << 10) | EXTRA_0,
-    (3 << 10) | EXTRA_0,
-    (4 << 10) | EXTRA_0,
-    (5 << 10) | EXTRA_0,
-    (6 << 10) | EXTRA_0,
-    (7 << 10) | EXTRA_0,
-    (8 << 10) | EXTRA_0,
-    (9 << 10) | EXTRA_0,
-    (10 << 10) | EXTRA_0,
-    (11 << 10) | EXTRA_0,
-    (12 << 10) | EXTRA_0,
-    (13 << 10) | EXTRA_0,
-    (14 << 10) | EXTRA_0,
-    (15 << 10) | EXTRA_0,
-    ((256 + 3) << 10) | EXTRA_2,
-    ((512 + 3) << 10) | EXTRA_3,
-    ((512 + 11) << 10) | EXTRA_7,
+    ((0 * 256 + 1) << 10) | EXTRA_0,
+    ((1 * 256 + 1) << 10) | EXTRA_0,
+    ((2 * 256 + 1) << 10) | EXTRA_0,
+    ((3 * 256 + 1) << 10) | EXTRA_0,
+    ((4 * 256 + 1) << 10) | EXTRA_0,
+    ((5 * 256 + 1) << 10) | EXTRA_0,
+    ((6 * 256 + 1) << 10) | EXTRA_0,
+    ((7 * 256 + 1) << 10) | EXTRA_0,
+    ((8 * 256 + 1) << 10) | EXTRA_0,
+    ((9 * 256 + 1) << 10) | EXTRA_0,
+    ((10 * 256 + 1) << 10) | EXTRA_0,
+    ((11 * 256 + 1) << 10) | EXTRA_0,
+    ((12 * 256 + 1) << 10) | EXTRA_0,
+    ((13 * 256 + 1) << 10) | EXTRA_0,
+    ((14 * 256 + 1) << 10) | EXTRA_0,
+    ((15 * 256 + 1) << 10) | EXTRA_0,
+    ((4096 + 3) << 10) | EXTRA_2,
+    (3 << 10) | EXTRA_3,
+    (11 << 10) | EXTRA_7,
 ]
 
 // `word` without the bits that `entry` takes, which come back in at its other end: a rotation needs
@@ -263,6 +263,12 @@ fn entry_of(symbol: u16, literals: u16, others: []u32, bits: usize) u32 {
     return others[usize(symbol -% literals)] +% u32.wrap(bits)
 }
 
+// No symbol.
+const NONE: u16 = 288
+// What part of all codes one of each length takes, and all.
+const SHARES: [16]usize = [0, 16384, 8192, 4096, 2048, 1024, 512, 256, 128, 64, 32, 16, 8, 4, 2, 1]
+const ALL: usize = 32768
+
 // Writes the table, with a root of `least` to `most` bits; null if the lengths make no code, or one
 // that isn't whole. A code that isn't whole is let through where deflate allows one, unless
 // `whole`: a single code of one bit, or none at all, which only a block that uses no distances can
@@ -277,35 +283,37 @@ fn fill(
     pairs: bool,
     whole: bool,
 ) ?usize {
-    var counts = [16]usize.filled(0)
-    var at: usize = 0
-    for at < lengths.len() {
+    // The symbols by the length of their codes: the first one of each, and after each symbol the next one,
+    // `NONE` at the end. Taken from the last one down, so each list is in the order of the codes.
+    var firsts = [16]u16.filled(NONE)
+    var nexts = [288]u16.filled(0)
+    // The part of all codes that is taken.
+    var taken: usize = 0
+    var at: usize = lengths.len()
+    for at > 0 {
         if eight_unused(lengths, at) {
-            at += 8
+            at -= 8
             continue
         }
-        counts[usize(lengths[at])] +%= 1
-        at += 1
+        at -= 1
+        let length: usize = usize(lengths[at] & 15)
+        taken +%= SHARES[length]
+        nexts[at] = firsts[length]
+        firsts[length] = u16.wrap(at)
+    }
+    if taken > ALL {
+        return null
     }
     var longest: usize = 15
-    for longest > 0 && counts[longest] == 0 {
+    for longest > 0 && firsts[longest] == NONE {
         longest -= 1
     }
-    // The part of all codes that is still free, in units of the length's own share.
-    var free: usize = 1
-    for size in 1..=longest {
-        free *= 2
-        if counts[size] > free {
-            return null
-        }
-        free -= counts[size]
-    }
     var shortest: usize = 1
-    for shortest < longest && counts[shortest] == 0 {
+    for shortest < longest && firsts[shortest] == NONE {
         shortest += 1
     }
     // Two codes fit in the root, and it isn't the single code that has a table of its own below.
-    let paired: bool = pairs && shortest * 2 <= most && free == 0
+    let paired: bool = pairs && shortest * 2 <= most && taken == ALL
     var root: usize = longest
     if paired || root > most {
         root = most
@@ -323,7 +331,7 @@ fn fill(
     if table.len() < room {
         table->append_filled(room - table.len(), 0)
     }
-    if free != 0 {
+    if taken != ALL {
         if whole || longest > 1 {
             return null
         }
@@ -339,28 +347,6 @@ fn fill(
         return root
     }
 
-    // The symbols, shorter codes first and in their own order among equals: the order of the
-    // codes too. Those without a code that weren't skipped come first of all, as a branch on
-    // which they are is one a processor guesses wrong.
-    var starts = [17]usize.filled(0)
-    for size in 1..=16 {
-        starts[size] = starts[size - 1] + counts[size - 1]
-    }
-    var ends: [17]usize = starts
-    var sorted = [288]u16.filled(0)
-    at = 0
-    for at < lengths.len() {
-        if eight_unused(lengths, at) {
-            at += 8
-            continue
-        }
-        let size: usize = usize(lengths[at])
-        let start: usize = ends[size]
-        sorted[start] = u16.wrap(at)
-        ends[size] = start +% 1
-        at += 1
-    }
-
     // The place of the next code: its bits the other way round, as an index holds the first one
     // lowest. A bit more, for the next length, doesn't change it.
     var place: usize = 0
@@ -373,13 +359,15 @@ fn fill(
             table[size..<(size * 2)] = table[..<size]
         }
         size *= 2
-        for i in starts[length]..<starts[length + 1] {
-            table[place] = entry_of(sorted[i], literals, others, length)
-            places[i] = u16.wrap(place)
+        var symbol: u16 = firsts[length]
+        for symbol != NONE {
+            table[place] = entry_of(symbol, literals, others, length)
+            places[usize(symbol)] = u16.wrap(place)
             place = place_after(place, size)
+            symbol = nexts[usize(symbol)]
         }
         if paired {
-            pair(mut table, length, starts, sorted, places)
+            pair(mut table, length, firsts, nexts, places)
         }
     }
     if longest <= root {
@@ -387,11 +375,19 @@ fn fill(
     }
 
     // The longer codes, those with the same first bits in a table together.
-    var next: usize = starts[root + 1]
+    var counts = [16]usize.filled(0)
+    for length in (root + 1)..=longest {
+        var symbol: u16 = firsts[length]
+        for symbol != NONE {
+            counts[length] += 1
+            symbol = nexts[usize(symbol)]
+        }
+    }
     var open: usize = size
     var width: usize = 0
     var prefix: usize = size
     for length in (root + 1)..=longest {
+        var symbol: u16 = firsts[length]
         for left in (0..<counts[length]).reversed() {
             let index: usize = place
             place = place_after(place, usize(1) << length)
@@ -401,17 +397,17 @@ fn fill(
                 // Wide enough for all of the codes that go in it: those from here on.
                 var deep: usize = length
                 width = usize(1) << (length - root)
-                var taken: usize = left + 1
-                for taken < width {
+                var filled: usize = left + 1
+                for filled < width {
                     deep += 1
                     width *= 2
-                    taken = taken * 2 + counts[deep]
+                    filled = filled * 2 + counts[deep]
                 }
                 table[prefix] = ODD | LINK | u32(root) | (u32(deep - root) << 6) | (u32(open) << 10)
             }
             let rest: usize = length - root
-            let entry: u32 = entry_of(sorted[next], literals, others, rest)
-            next += 1
+            let entry: u32 = entry_of(symbol, literals, others, rest)
+            symbol = nexts[usize(symbol)]
             at = open + index / size
             for at < open + width {
                 table[at] = entry
@@ -424,15 +420,18 @@ fn fill(
 
 // Writes the entries of a literal and one more code whose bits are `both` together, in a table that
 // so far has that many bits.
-fn pair(table: mut []u32, both: usize, starts: [17]usize, sorted: [288]u16, places: [288]u16) {
+fn pair(table: mut []u32, both: usize, firsts: [16]u16, nexts: [288]u16, places: [288]u16) {
     for first in 1..<both {
-        let second: usize = both - first
-        // Literals come first among codes of the same length.
-        if starts[first] == starts[first + 1] || sorted[starts[first]] >= 256 {
+        // Literals come first among codes of the same length, and `NONE` is none.
+        if firsts[first] >= 256 {
             continue
         }
-        for i in starts[second]..<starts[second + 1] {
-            let symbol = u32(sorted[i])
+        let second: usize = both - first
+        var other: u16 = firsts[second]
+        for other != NONE {
+            let symbol = u32(other)
+            let place: usize = usize(places[usize(other)]) << first
+            other = nexts[usize(other)]
             var more: u32 = ONE + u32(first)
             var shift: u32 = 19
             if symbol < 256 {
@@ -443,26 +442,19 @@ fn pair(table: mut []u32, both: usize, starts: [17]usize, sorted: [288]u16, plac
             } else {
                 more += LENGTHS[usize(symbol - 256)] + u32(second)
             }
-            let place: usize = usize(places[i]) << first
-            for j in starts[first]..<starts[first + 1] {
-                let literal = u32(sorted[j])
-                if literal >= 256 {
-                    break
-                }
-                table[place + usize(places[j])] = more + (literal << shift)
+            var literal: u16 = firsts[first]
+            for literal < 256 {
+                table[place + usize(places[usize(literal)])] = more + (u32(literal) << shift)
+                literal = nexts[usize(literal)]
             }
         }
     }
 }
 
-// Whether the eight symbols from `at` on have no code: most text uses less than half of all bytes,
+// Whether the eight symbols before `at` have no code: most text uses less than half of all bytes,
 // and the symbols without a code are of no use but to be skipped.
 fn eight_unused(lengths: []u8, at: usize) bool {
-    return (
-        at % 8 == 0
-        && at + 8 <= lengths.len()
-        && u64.from_little_endian(lengths[at..<(at + 8)]) == 0
-    )
+    return at % 8 == 0 && at >= 8 && u64.from_little_endian(lengths[(at - 8)..<at]) == 0
 }
 
 // Repeats a table indexed by `bits` bits until all of the root's index it.
