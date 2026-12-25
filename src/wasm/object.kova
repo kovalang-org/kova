@@ -23,20 +23,28 @@ struct Maker {
     named: List<Target> = List<Target>.new(),
     // Of all fragments in turn, the symbol of each section.
     sections: List<u32> = List<u32>.new(),
+    // Whether the code compares its frames with the stack's end by itself.
+    checks_frames: bool = false,
+    // What such code uses of the runtime's.
+    stack_end: u32 = NONE,
+    overflows: u32 = NONE,
 }
 
 // `others` are the objects it is linked with: they tell what a name is that
-// only data mentions. `name` is for errors.
+// only data mentions. `name` is for errors. `linked_elsewhere`: not by Kova's own linker, which
+// writes the checks of frames where the program needs them.
 pub fn image_object(
     name: String,
     packet: image::Packet<image::Image>,
     aliases: link::ObjectNames,
     others: []wasm::Object,
+    linked_elsewhere: bool,
 ) wasm::Object {
     var m = Maker{
         object: wasm::Object.new(name),
         names: link::Names.new(),
         aliases: aliases.clone(),
+        checks_frames: linked_elsewhere && has_tasks(packet),
         ..
     }
     for f in packet.rows.fragments() {
@@ -49,6 +57,23 @@ pub fn image_object(
         first += packet.rows.sections(f).len()
     }
     return m.object
+}
+
+// Whether a function of the image may run as a task, on a stack that doesn't trap where it ends.
+fn has_tasks(packet: image::Packet<image::Image>) bool {
+    for f in packet.rows.fragments() {
+        for symbol in packet.rows.symbols(f) {
+            let name: ?image::Name = symbol.name()
+            if (
+                name != null
+                && String.over(packet.bytes(name.scope)) == "runtime"
+                && String.over(packet.bytes(name.spelling)) == "kova_core_group_open"
+            ) {
+                return true
+            }
+        }
+    }
+    return false
 }
 
 // Gives each section a symbol, and each name what it is.
@@ -241,6 +266,14 @@ fn (m: mut Maker)->field(
             body->put_field(wasm::Field.TableNumberLeb, wasm::FUNCTION_TABLE, 0)
             return
         }
+        FixupKind.Frame => {
+            if m.checks_frames {
+                m->check_frame(u32(x.addend), mut body)
+            } else {
+                body->check_frame(u32(x.addend))
+            }
+            return
+        }
         _ => {}
     }
     let symbol: image::Symbol = packet.rows.symbols(f)[usize(x.symbol)]
@@ -276,6 +309,22 @@ fn (m: mut Maker)->field(
         field = wasm::Field.MemoryAddrSleb
     }
     body->put_field(field, to.symbol, i32(addend))
+}
+
+// if frame < stack_end { overflows() }
+fn (m: mut Maker)->check_frame(local: u32, body: mut wasm::Body) {
+    if m.stack_end == NONE {
+        let action: u32 = m.object->function_type([], [])
+        m.stack_end = m.object->data(wasm::STACK_END, wasm::Binding.Global)
+        m.overflows = m.object->function(wasm::STACK_OVERFLOWS, action, wasm::Binding.Global)
+    }
+    body.bytes->push(0x20)
+    wasm::put_unsigned(mut body.bytes, u64(local))
+    body.bytes->push(0x41)
+    body->put_field(wasm::Field.MemoryAddrSleb, m.stack_end, 0)
+    body.bytes->append([0x28, 2, 0, 0x49, 0x04, 0x40, 0x10])
+    body->put_field(wasm::Field.FunctionIndexLeb, m.overflows, 0)
+    body.bytes->append([0x00, 0x0b])
 }
 
 // What `name` is, which is of another object if no fragment defines it.

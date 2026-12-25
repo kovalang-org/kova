@@ -41,6 +41,11 @@ fn linker_address(name: String, l: Layout) ?u32 {
     }
 }
 
+// The runtime's, both only in a program with tasks: below which address a frame may not begin, and
+// the panic that says so.
+pub const STACK_END: String = "kova_stack_end"
+pub const STACK_OVERFLOWS: String = "kova_page_overflow"
+
 struct Layout {
     stack: u32 = 0,
     data_end: u32 = 0,
@@ -90,6 +95,9 @@ struct Linker {
     // What fields hold, once all is placed; a number is `NONE` till then, and
     // of what isn't reached.
     places: Places = Places{ .. },
+    // `STACK_END` and `STACK_OVERFLOWS`, as rows of `bound`.
+    stack_end: ?usize = null,
+    overflows: ?usize = null,
     // By function: its index, `NONE` if not reached.
     indices: List<u32> = List<u32>.new(),
     // By piece of data: whether it is reached, and its address.
@@ -217,6 +225,12 @@ fn (l: mut Linker)->bind(objects: []Object) !Refusal {
             try l.check_same(objects, chosen[usize(id)], own_ref)
         }
     }
+    let end: u32 = names->intern("", STACK_END)
+    let overflows: u32 = names->intern("", STACK_OVERFLOWS)
+    if usize(end) < chosen.len() && usize(overflows) < chosen.len() {
+        l.stack_end = l.row(chosen[usize(end)])
+        l.overflows = l.row(chosen[usize(overflows)])
+    }
 }
 
 // Refuses `use` of a name if it isn't of the kind and type of what was
@@ -281,13 +295,17 @@ fn (o: Object).describe(s: Symbol) String {
     return out
 }
 
-// Marks what the exports, and what C says to keep, need.
+// Marks what the exports, and what C says to keep, need. A weak export needs
+// nothing: the module has it if something else needs it, so C can offer the
+// page a function that belongs with one it imports.
 fn (l: mut Linker)->reach(objects: []Object) !Refusal {
     var exports: usize = 0
     for i, o in objects {
-        exports += o.exports.len()
         for e in o.exports {
-            try l->reach_symbol(objects, u32(i), e.symbol)
+            if o.symbols[usize(e.symbol)].binding != Binding.Weak {
+                exports += 1
+                try l->reach_symbol(objects, u32(i), e.symbol)
+            }
         }
         for k, s in o.symbols {
             if s.keep {
@@ -491,6 +509,26 @@ fn (l: mut Linker)->extend_runs(start: u32, end: u32) {
     l.runs->push(Run{ start: start, end: end })
 }
 
+// if frame < stack_end { overflows() }, if this program has the two. The call is no part of the
+// function's trail, so a trace shows the function's own line.
+fn (l: Linker).put_frame_check(out: mut List<u8>, local: u32) {
+    if l.stack_end == null || l.overflows == null {
+        return
+    }
+    let end: u32 = l.places.numbers[l.stack_end]
+    let overflows: u32 = l.places.numbers[l.overflows]
+    if end == NONE || overflows == NONE {
+        return
+    }
+    out->push(0x20)
+    put_unsigned(mut out, u64(local))
+    out->push(0x41)
+    put_signed(mut out, i64(i32.wrap(end)))
+    out->append([0x28, 2, 0, 0x49, 0x04, 0x40, 0x10])
+    put_unsigned(mut out, u64(overflows))
+    out->append([0x00, 0x0b])
+}
+
 // Appends `chunk` of the object `object`, with each field as short as its
 // value, and adds to `calls` where each call starts in `out`.
 fn (l: Linker).put_chunk(
@@ -498,12 +536,20 @@ fn (l: Linker).put_chunk(
     o: Object,
     object: u32,
     chunk: Chunk,
+    frame: ?FrameCheck,
     calls: mut List<u32>,
 ) !Refusal {
     let symbols: usize = l.symbols[usize(object)]
     let types: usize = l.types[usize(object)]
     var from: u32 = chunk.bytes.start
+    var check: ?FrameCheck = frame
     for r in o.relocations_of(chunk) {
+        if check != null && chunk.bytes.start + check.at <= r.at {
+            out->append(o.bytes[usize(from)..<usize(chunk.bytes.start + check.at)])
+            from = chunk.bytes.start + check.at
+            l.put_frame_check(mut out, check.local)
+            check = null
+        }
         out->append(o.bytes[usize(from)..<usize(r.at)])
         from = r.at + r.field.width()
         let value: ?u32 = l.places.value(r, symbols, types)
@@ -524,6 +570,11 @@ fn (l: Linker).put_chunk(
             put_unsigned(mut out, u64(value))
         }
     }
+    if check != null {
+        out->append(o.bytes[usize(from)..<usize(chunk.bytes.start + check.at)])
+        from = chunk.bytes.start + check.at
+        l.put_frame_check(mut out, check.local)
+    }
     out->append(o.bytes[usize(from)..<(usize(chunk.bytes.start) + usize(chunk.bytes.len))])
 }
 
@@ -543,12 +594,12 @@ fn (l: mut Linker)->write(objects: []Object, options: Options) List<u8>!Refusal 
         l.places.types->push(types[usize(id)])
     }
 
-    // No field gets longer, and 64 KiB is enough for the rest of most modules:
-    // one allocation.
+    // No field gets longer, a check of the frame has 26 bytes at most, and 64 KiB is enough for the
+    // rest of most modules: one allocation.
     var size: u64 = 0x1_0000
     for c in l.code {
         let chunk: Chunk = objects[usize(c.object)].functions[usize(c.index)].chunk
-        size += u64(chunk.bytes.len) + 10
+        size += u64(chunk.bytes.len) + 36
         if options.names {
             size += u64(chunk.name.len) + 10
         }
@@ -637,8 +688,12 @@ fn (l: Linker).put_imports(out: mut List<u8>, objects: []Object) {
 fn (l: Linker).put_exports(out: mut List<u8>, objects: []Object) !Refusal {
     let at: usize = open_section(mut out, 7)
     var count: usize = 1
-    for o in objects {
-        count += o.exports.len()
+    for i, o in objects {
+        for e in o.exports {
+            if l.places.numbers[l.symbols[i] + usize(e.symbol)] != NONE {
+                count += 1
+            }
+        }
     }
     put_unsigned(mut out, u64(count))
     put_name(mut out, MEMORY_NAME)
@@ -646,6 +701,10 @@ fn (l: Linker).put_exports(out: mut List<u8>, objects: []Object) !Refusal {
     var names = Set<String>.new()
     for i, o in objects {
         for e in o.exports {
+            let number: u32 = l.places.numbers[l.symbols[i] + usize(e.symbol)]
+            if number == NONE {
+                continue
+            }
             let name: String = o.text(e.name)
             if name == MEMORY_NAME {
                 return Refusal.ExportsMemory
@@ -656,7 +715,7 @@ fn (l: Linker).put_exports(out: mut List<u8>, objects: []Object) !Refusal {
             put_name(mut out, name)
             names->add(own name)
             out->push(0)
-            put_unsigned(mut out, u64(l.places.numbers[l.symbols[i] + usize(e.symbol)]))
+            put_unsigned(mut out, u64(number))
         }
     }
     close_section(mut out, at)
@@ -675,7 +734,7 @@ fn (l: Linker).put_code(out: mut List<u8>, objects: []Object, map: mut SourceMap
         starts->clear()
         // The function itself, whose place is before its calls'.
         starts->push(0)
-        try l.put_chunk(mut body, o, c.object, f.chunk, mut starts)
+        try l.put_chunk(mut body, o, c.object, f.chunk, f.frame, mut starts)
         put_unsigned(mut out, u64(body.len()))
         if f.trail.len != 0 {
             for i in 0..<starts.len() {
@@ -709,7 +768,7 @@ fn (l: Linker).put_data(out: mut List<u8>, objects: []Object) !Refusal {
         for _ in address..<start {
             out->push(0)
         }
-        try l.put_chunk(mut out, o, c.object, s.chunk, mut no_calls)
+        try l.put_chunk(mut out, o, c.object, s.chunk, null, mut no_calls)
         address = start + s.size
     }
     close_section(mut out, at)

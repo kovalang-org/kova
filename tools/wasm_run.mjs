@@ -9,12 +9,17 @@
 // Of a program with C the module is in a script, which Emscripten wrote: it does all this by itself, but for a
 // panic's trace, as the module that Emscripten links has no source map of Kova's calls.
 //
+// A program that waits needs `node --experimental-wasm-jspi`, before node 25.
+//
 // `Instance` is also what a test's page has of it: nothing outside `main` here needs node.
 
-// An instance as the runtime expects one (`lib/runtime/os/browser/system.h`): its four functions, and no call into
-// it once one has thrown. `write` gets each piece of text as a stream's number and bytes that hold until it returns.
+import { Tasks } from "../lib/runtime/os/browser/tasks.mjs";
+
+// An instance as the runtime expects one (`lib/runtime/os/browser/system.h`): its functions, and no call into it once
+// one has thrown. `write` gets each piece of text as a stream's number and bytes that hold until it returns.
 export class Instance {
     #ended = false;
+    #tasks = new Tasks();
 
     constructor(module, write) {
         this.exports = new WebAssembly.Instance(module, { kova: {
@@ -22,6 +27,7 @@ export class Instance {
             random: (at, count) => { crypto.getRandomValues(this.bytes(at, count)); },
             monotonic: () => performance.now(),
             wall: () => Date.now(),
+            ...this.#tasks.imports,
         } }).exports;
     }
 
@@ -34,6 +40,21 @@ export class Instance {
             return this.exports[name](...args);
         } catch (error) {
             this.#ended = true;
+            this.#tasks.stop(error);
+            throw error;
+        }
+    }
+
+    // Calls `main`, or what may wait as it does. The program ends with it.
+    async run(name, ...args) {
+        if (this.#ended) throw new Error("the instance has ended");
+        try {
+            const result = await this.#tasks.call(this.exports, name, ...args);
+            this.#tasks.stop();
+            return result;
+        } catch (error) {
+            this.#ended = true;
+            this.#tasks.stop(error);
             throw error;
         }
     }
@@ -108,7 +129,7 @@ async function main([path, ...args]) {
         process.exit(2);
     }
     try {
-        process.exitCode = instance.call("main", args.length + 1, argv) & 0xff;
+        process.exitCode = await instance.run("main", args.length + 1, argv) & 0xff;
     } catch (error) {
         // A panic has said why. The rest hasn't, and a stack that overflowed is an address below the memory.
         const more = /memory access/.test(error?.message) ? " (the stack overflowed, or a pointer was bad)" : "";

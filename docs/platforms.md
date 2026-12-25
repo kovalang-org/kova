@@ -78,9 +78,15 @@ error[target-lacks]: `fs::FileReader.open` isn't available on `browser-wasm`: a 
 ```
 
 - That is files, standard input, sockets and servers, processes, the terminal, the environment and `main`'s `args`, signals (`Stop.on`), simulated worlds (`testing::World`), and in `std::crypto` whatever works with a secret key: `AeadKey`, `hmac`, `hkdf`, key exchange and `constant_time_equal`. Hashes, passwords, `PublicKey.verify` and `std::random` are there, and so is all other code of `std`.
-- `taskgroup`, `Channel` and `time::sleep` are `not-built` for it so far.
 - `kova doc` says it of each function, as `kova doc fs::FileReader.open` does.
 - A use in a dependency is an error only if your package leads to it, and is told on your line that does. Keep code that needs the desktop in a package of its own, which the page's package doesn't use.
+
+Tasks, channels, locks and `time::sleep` work in a page as on a desktop, on the page's one thread:
+
+- Waiting needs a browser with WebAssembly's JavaScript Promise Integration: Chrome 137, Firefox 153, Safari 27, or later. A program that never waits runs in older ones too; one that does ends there with an error that says so.
+- `io.cpu()` tasks take turns on that thread too, so a `taskgroup (cpu)` is no faster than a loop. The page draws and answers between tasks and while they wait. A single long computation holds it: split the work into tasks, or ask `cpu.cancelled()` in a loop of a task, which gives the page a turn every few milliseconds.
+- Up to 1,500 tasks can wait at once, and one more is a panic: `limit: n` on a `taskgroup` keeps fewer.
+- A task has at least 128 KiB for its locals, and C that it calls at least 64 KiB. Keep a large array on the heap, in a `List`.
 
 ## Tests and Runs
 

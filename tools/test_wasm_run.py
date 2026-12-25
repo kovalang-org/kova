@@ -11,6 +11,7 @@ import unittest
 from target_cases import node
 
 RUNNER = Path(__file__).with_name('wasm_run.mjs')
+TASKS = Path(__file__).parent.parent / 'lib/runtime/os/browser/tasks.mjs'
 TRACE = Path(__file__).parent.parent / 'lib/runtime/os/browser/trace.mjs'
 
 
@@ -170,6 +171,28 @@ class WasmRun(unittest.TestCase):
         # A stack whose outer frames the browser left out.
         self.assertEqual(self.traced(content, self.frames(chrome, f, f)),
                          f'  in f {FILE}:3:5 × 2\n  … the browser left out the rest\n')
+
+    def test_a_trace_ends_where_a_task_starts(self):
+        starts = b'\x14kova_native_task_run'
+        names = b'\4name\1' + bytes([len(starts) + 5]) + b'\2\1\1f\3' + starts
+        content = with_map(CALLS, MAPPINGS) + bytes([0, len(names)]) + names
+        chrome = '    at {name} (wasm://wasm/1:wasm-function[{index}]:{at:#x})'
+        self.assertEqual(self.traced(content, self.frames(chrome, ('f', 'f', 3), (None, 'f', None), ('g', 'h', 9))),
+                         f'  in f {FILE}:3:5\n')
+
+    def test_a_wait_where_the_browser_has_none_says_what_does(self):
+        said = subprocess.run(
+            [node(), '--input-type=module', '-e', f"""
+delete WebAssembly.Suspending;
+delete WebAssembly.promising;
+const {{ Tasks }} = await import({json.dumps(TASKS.as_uri())});
+const tasks = new Tasks();
+// A program that never waits runs all the same.
+console.log(await tasks.call({{ kova_page_task: () => 0, main: (x) => x + 1 }}, "main", 6));
+await tasks.call({{ kova_page_task: () => 0, main: () => tasks.imports.suspend(1, 0) }}, "main")
+    .catch((error) => console.log(error.message));"""], capture_output=True, text=True, timeout=60)
+        self.assertRegex(said.stdout, r"\A7\nthis program waits, .* from Chrome 137, Firefox 153 or Safari 27 on has it\n\Z",
+                         said.stderr)
 
     def test_no_trace_of_what_is_missing_or_damaged(self):
         stack = f'f@wasm-function[1]:{AT["f", "f", 3]:#x}\ngo@http://h/a.js:1:2'

@@ -22,22 +22,24 @@ class Written extends Instance {
 const PRINTED = ["", "one\ntwo, é and", "apart\ufffd\n", ""];
 
 // Runs the program of `bytes`: a suite, or one with a `main`. Gives what it says, and whether all passed.
-export function run(name, bytes) {
+export async function run(name, bytes) {
     const module = new WebAssembly.Module(bytes);
     const said = [];
     let failed = 0, checks = 0;
     const fail = (what) => { failed++; said.push(`${name}: ${what}`); };
     for (const { module: from, name: what } of WebAssembly.Module.imports(module))
-        if (from !== "kova" || !["write", "random", "monotonic", "wall"].includes(what)) fail(`imports ${from}.${what}`);
+        if (from !== "kova" || !["write", "random", "monotonic", "wall", "suspend", "turn", "timer"].includes(what)) fail(`imports ${from}.${what}`);
 
     if (!WebAssembly.Module.exports(module).some((e) => e.name === "test_run")) {
         const it = new Written(module);
+        const ticks = it.exports.test_tick && setInterval(() => it.call("test_tick"), 5);
         try {
             // Clang's name for a `main` that takes arguments; there are none.
-            if (it.call(it.exports.__main_argc_argv ? "__main_argc_argv" : "main", 0, 0) !== 0) fail("main gave a failure");
+            if (await it.run(it.exports.__main_argc_argv ? "__main_argc_argv" : "main", 0, 0) !== 0) fail("main gave a failure");
         } catch (error) {
             fail(error.message);
         }
+        clearInterval(ticks);
         for (const text of it.text) if (text !== "") said.push(text.trimEnd());
         return { said, passed: failed === 0 };
     }
@@ -46,7 +48,7 @@ export function run(name, bytes) {
     for (let i = 0; i < list.call("test_count"); i++) {
         const test = list.string(list.call("test_name", i)), it = new Written(module);
         try {
-            const bad = it.call("test_run", i);
+            const bad = await it.run("test_run", i);
             if (bad !== 0) fail(`${test}: ${bad} checks failed`);
             checks += it.call("test_checks");
         } catch (error) {
@@ -60,7 +62,7 @@ export function run(name, bytes) {
         const it = new Written(module);
         let thrown = null;
         try {
-            it.call("end_run", i);
+            await it.run("end_run", i);
         } catch (error) {
             thrown = error;
         }
@@ -81,7 +83,7 @@ export function run(name, bytes) {
 
 if (globalThis.process?.argv) {
     const { readFileSync } = await import("node:fs");
-    const file = process.argv[2], { said, passed } = run(file.split("/").at(-1), readFileSync(file));
+    const file = process.argv[2], { said, passed } = await run(file.split("/").at(-1), readFileSync(file));
     for (const line of said) console.log(line);
     process.exitCode = passed ? 0 : 1;
 }

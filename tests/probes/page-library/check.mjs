@@ -48,6 +48,9 @@ export async function run(library, { development, log = () => {} }) {
     is(table.bool_back(false), false);
     throws(() => table.bool_back(1), "TypeError", "`x`");
 
+    is(table.has_digit("a1"), true);
+    is(table.has_digit("a"), false);
+
     // Text.
     const long = "ä€😀 ".repeat(30_000);
     for (const text of ["", "a", "\0", "\uFEFFmark", "ä€😀", long]) {

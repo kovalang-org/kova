@@ -89,7 +89,7 @@ def header(root=ROOT):
             out.append(declaration(name, *variants[0]))
         else:
             plain, traced = variants
-            out += ['#ifdef KOVA_TRACE', declaration(name, *traced), '#else', declaration(name, *plain), '#endif']
+            out += ['#ifdef KOVA_TRACED_ENTRIES', declaration(name, *traced), '#else', declaration(name, *plain), '#endif']
     return '\n'.join(out) + '\n'
 
 

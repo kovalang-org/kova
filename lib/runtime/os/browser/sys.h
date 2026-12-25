@@ -16,9 +16,9 @@ KOVA_SYS void kova_sys_c_error_restore(struct kova_sys_c_error e) {
 }
 
 // ── Waits ───────────────────────────────────────────────────────────────────────────────────
-// The thread is the page's own, and may not sleep; without tasks nothing could end the wait either.
+// The thread is the page's own, and may not sleep. A wait suspends its task (`os/browser/tasks.h`), so none comes here.
 KOVA_COLD kova_browser_waits(void) {
-    kova_panic("a call has to wait, which code in a browser can't do yet", kova_caller);
+    kova_panic("a wait that a page's thread can't do", kova_caller);
 }
 
 KOVA_SYS void kova_sys_address_wait_until(uint32_t *word, uint32_t expected, uint64_t until) {
@@ -37,11 +37,6 @@ KOVA_SYS void kova_sys_address_wake(uint32_t *word, int n) {
 KOVA_SYS kova_sys_error kova_sys_wakeup_open(struct kova_sys_wakeup *w) {
     (void)w;
     return 0;
-}
-
-// Tasks that suspend will ask the event loop here to run the scheduler.
-KOVA_SYS void kova_sys_wakeup_post(const struct kova_sys_wakeup *w) {
-    (void)w;
 }
 
 KOVA_SYS void kova_sys_wakeup_close(struct kova_sys_wakeup *w) {
@@ -176,10 +171,13 @@ KOVA_SYS void kova_sys_note(const char *path, const char *text) {
     (void)text;
 }
 
+#ifdef __EMSCRIPTEN__
+static bool kova_page_calls(void); // `tasks.h`: whether the page made the running call.
+#endif
 KOVA_SYS void kova_sys_abort(void) {
 #ifdef __EMSCRIPTEN__
-    extern void kova_js_end(void);
-    kova_js_end();
+    extern void kova_js_end(bool by_page);
+    kova_js_end(kova_page_calls());
 #endif
     __builtin_trap();
 }
@@ -190,7 +188,15 @@ KOVA_SYS void kova_sys_abort(void) {
 // than 64 KiB, in a program that has nearly all of the 4 GiB, could reach past that page into data.
 extern uint8_t __stack_low[], __stack_high[];
 
+// Below what address a function of Kova's may take no frame: `KOVA_PAGE_SPARE` above the end of a task's own stack,
+// and 0 on this one. In a program with tasks each compares its frame with it, and calls this.
+KOVA_EXPORT uintptr_t kova_stack_end;
+KOVA_RT_COLD kova_page_overflow(void) {
+    kova_panic_overflow();
+}
+
 KOVA_SYS struct kova_stack kova_sys_stack(void) {
+    if (kova_stack_end != 0) return (struct kova_stack){kova_stack_end - KOVA_PAGE_SPARE, KOVA_PAGE_STACK};
     return (struct kova_stack){(uintptr_t)__stack_low, (size_t)(__stack_high - __stack_low)};
 }
 

@@ -3,7 +3,7 @@
 # x86-64-only: every host writes the same bytes, and other machines need no node
 # variants: std dev release
 # `std` and the packages in `bench/` for a page in the browser: every graph, whose words have 32 bits, is verified
-# after every pass, and node takes every module. Nothing runs.
+# after every pass, and node takes every module. A program without tasks has nothing of theirs. Nothing runs.
 set -eu
 here=$(dirname -- "$(realpath -- "$0")")
 export KOVA_INTERNAL_WASM=1 KOVA_INTERNAL_VERIFY_LOWERED=1
@@ -23,7 +23,7 @@ else
     find "$here/../../../bench" -name kova.toml -printf '%h\n' | sort > "$3/packages"
     [ -s "$3/packages" ]
     while read -r package; do
-        # A page lacks what some of them use, as arguments and tasks.
+        # A page lacks what some of them use, as arguments.
         "$1" build "${mode[@]}" --target=browser-wasm --out-dir="$3/out" "$package" 2> "$3/said" ||
             grep -qE "error\[target-lacks\]|isn't built for .browser-wasm" "$3/said" ||
             { cat "$3/said"; exit 1; }
@@ -33,5 +33,8 @@ else
 fi
 node -e 'const { readFileSync } = require("node:fs")
 for (const path of process.argv.slice(1)) {
-    try { new WebAssembly.Module(readFileSync(path)) } catch (error) { console.log(path, error.message); process.exitCode = 1 }
+    try {
+        const asks = WebAssembly.Module.imports(new WebAssembly.Module(readFileSync(path))).map((asked) => asked.name);
+        if (/\/json$/.test(path) && asks.includes("suspend")) throw new Error("has the code of tasks, and none itself");
+    } catch (error) { console.log(path, error.message); process.exitCode = 1 }
 }' "${modules[@]}"

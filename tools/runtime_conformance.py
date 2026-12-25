@@ -36,9 +36,11 @@ where tasks suspend over a transport of its own, with none of the epoll backend 
 absent (`lib/runtime/os/sys.h`) and memory that can't be denied, under the checking heap: over `prelude.h` with `os/absent/`'s files in place of the system's.
 
 The target `browser-wasm` (Clang and wasm-ld) has a suite of its own, `lib/runtime/os/browser_test.c`, as the others'
-needs threads and processes: `tools/runtime_browser.py` builds it as the development runtime, the release one and with
-the checking heap, and beside it `absent_test.c`, the tests of `core/`'s byte search, compare, copy and fill, and
+needs threads and processes, and one for tasks, `browser_tasks_test.c`, with `suspend_test.c`'s patterns:
+`tools/runtime_browser.py` builds both as the development runtime, the release one and with
+the checking heap, and beside them `absent_test.c`, the tests of `core/`'s byte search, compare, copy and fill, and
 `tools/std_c_test.c`, and runs each in node and in headless Chrome and Firefox. An engine that isn't on the PATH prints "not run".
+With KOVA_TEST_SAFARI=1 on a Mac it runs them in a tab of Safari too.
 
 --stress runs only the stress suite, each build for SECONDS (default 10). Its verdict on weak memory
 comes from an arm64 processor: qemu runs a guest on its host's memory order, so under qemu it checks

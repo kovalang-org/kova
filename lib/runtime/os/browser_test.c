@@ -396,15 +396,47 @@ static void end_panic(void) {
     kova_panic("the reason", "c.kova:3");
 }
 
-static void end_wait(void) {
-    uint32_t word = 0;
-    kova_caller = "d.kova:4";
-    kova_sys_address_wait(&word, 0);
+static void end_deadlock(void) {
+    void *chan = kova_os_chan_new(0, here);
+    kova_os_chan_receive(chan, NULL, NULL, "d.kova:4");
 }
 
-static void end_sleep(void) {
-    kova_caller = "e.kova:5";
-    kova_os_sleep(NULL, NULL, 1000 * MS, "e.kova:5");
+// Nothing is left to wake them as the last task ends, off `main`'s stack.
+static bool waits(void *chan, void *result, const char *at) {
+    (void)result;
+    (void)at;
+    kova_os_sleep(NULL, NULL, MS, here);
+    if (*(void **)chan != NULL) kova_os_chan_receive(*(void **)chan, NULL, NULL, here);
+    return false;
+}
+
+static void *no_cap[2];
+
+static void spawn_waits(struct kova_group *g, void *chan, const char *at) {
+    void *task = kova_native_task_prepare(g, &chan, sizeof chan, NULL, 0, at, 0, 0, 16, 0);
+    kova_native_task_enqueue(g, task, waits, at, NULL, NULL, NULL, NULL, 0, 0);
+}
+
+static void end_deadlock_later(void) {
+    void *chan = kova_os_chan_new(0, here);
+    struct kova_group *g = kova_core_group_open(no_cap, SIZE_MAX, true, here);
+    spawn_waits(g, chan, here);
+    spawn_waits(g, NULL, here);
+    kova_os_chan_receive(chan, NULL, NULL, "e.kova:5");
+}
+
+// As in a call by the page, or in a library's, which no browser suspends.
+static void end_page_waits(void) {
+    kova_page_leave();
+    kova_os_chan_receive(kova_os_chan_new(0, here), NULL, NULL, "j.kova:3");
+}
+
+static void end_too_many(void) {
+    void *chan = kova_os_chan_new(0, here);
+    struct kova_group *g = kova_core_group_open(no_cap, SIZE_MAX, true, here);
+    for (int i = 0; i < KOVA_PAGE_STACKS; i++) spawn_waits(g, chan, here);
+    spawn_waits(g, chan, "i.kova:9");
+    kova_os_chan_receive(chan, NULL, NULL, here);
 }
 
 static void end_memory(void) {
@@ -477,8 +509,10 @@ static const struct {
     const char *says;
 } ends[] = {
     END(panic, "panic: the reason at c.kova:3"),
-    END(wait, "panic: a call has to wait, which code in a browser can't do yet at d.kova:4"),
-    END(sleep, "panic: a call has to wait, which code in a browser can't do yet at e.kova:5"),
+    END(deadlock, "panic: a deadlock: every task waits for another, so none can go on at d.kova:4"),
+    END(deadlock_later, "panic: a deadlock: every task waits for another, so none can go on at e.kova:5"),
+    END(page_waits, "panic: this call has to wait, and it came from the page, which can't wait at j.kova:3"),
+    END(too_many, "panic: 1,500 tasks wait already, the most that a page can hold: start fewer at once, as by `limit: n` on the `taskgroup` at i.kova:9"),
     END(memory, "panic: out of memory at f.kova:6"),
     END(memory_full, "panic: out of memory at g.kova:7"),
     END(twice, "panic: nested at there"),

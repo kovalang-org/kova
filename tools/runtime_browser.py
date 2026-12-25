@@ -20,9 +20,12 @@ ROOT = Path(__file__).resolve().parents[1]
 RUNTIME = Path('lib/runtime')
 DRIVER = ROOT / 'tools/runtime_browser.mjs'
 RUNNER = ROOT / 'tools/wasm_run.mjs'
+TASKS = ROOT / 'lib/runtime/os/browser/tasks.mjs'
 STD = Path('tools/std_c_test.c')
 MODES = {**build_runtime.BROWSER_MODES,
          'checked': [*build_runtime.BROWSER_MODES['dev'], '-DKOVA_LINK_CHECKED_HEAP=1']}
+# Before node 25 it suspends WebAssembly by this option alone.
+JSPI = ['--experimental-wasm-jspi']
 WARNINGS = ['-Wall', '-Wextra', '-Werror', '-Wno-unused-function']
 # As the linker lays a page out: the stack first, so that one that overflows traps.
 LINK = ['wasm-ld', '--fatal-warnings', '--no-entry', '--stack-first', '-z', 'stack-size=1048576', '--gc-sections',
@@ -49,6 +52,7 @@ MMAN = """#include <stdlib.h>
 def suites():
     """What to build: (name, mode, source, which object links beside it)."""
     yield from (('browser_test.c', mode, RUNTIME / 'os/browser_test.c', None) for mode in MODES)
+    yield from (('browser_tasks_test.c', mode, RUNTIME / 'os/browser_tasks_test.c', None) for mode in MODES)
     yield 'absent_test.c', 'dev', RUNTIME / 'os/absent_test.c', None
     yield from ((f'{name}_test.c', 'release', RUNTIME / f'core/{name}_test.c', 'runtime') for name in CORE)
     yield STD.name, 'release', STD, 'std'
@@ -134,13 +138,14 @@ def on_this_machine(scratch, how):
 def in_node(node, programs, timeout):
     """What each program said in node, and whether it passed."""
     for program in programs:
-        ran = subprocess.run([node, DRIVER, program], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout)
+        ran = subprocess.run([node, *JSPI, DRIVER, program], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout)
         yield ran.stdout + ran.stderr, ran.returncode == 0
 
 
 def in_browser(name, path, programs, timeout):
     """The same in a page, which has every program in it."""
     files = {f'/{file.name}': file.read_bytes() for file in (DRIVER, RUNNER, *programs)}
+    files[f'/{TASKS.relative_to(ROOT)}'] = TASKS.read_bytes()
     said = browser.run(path, name, files, f"""import {{ run }} from "./{DRIVER.name}";
 const load = async (name) => run(name, new Uint8Array(await (await fetch(name)).arrayBuffer()));
 const said = [];

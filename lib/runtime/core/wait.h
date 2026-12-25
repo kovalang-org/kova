@@ -58,7 +58,12 @@ KOVA_STATE struct kova_word_lock kova_stop_wait_lock = KOVA_WORD_LOCK_INIT;
 // The outermost real-I/O group whose workers this thread dispatches on. Non-NULL only on those
 // workers, through the group's structured cleanup: `core/` asks no more of it than whether a wait
 // here suspends its task. A transport whose thread always does sets it once, to any group.
+#ifdef KOVA_SYS_THREAD_NEVER_SLEEPS
+// Every wait does, which the C compiler knows: a program has nothing of a thread's own waits.
+static struct kova_group *const kova_io_group = (struct kova_group *)-1;
+#else
 KOVA_STATE _Thread_local struct kova_group *kova_io_group;
+#endif
 static inline void kova_no_native_wait(const char *at) {
     if (kova_io_group != NULL) kova_panic("a thread's own wait where tasks suspend", at);
 }

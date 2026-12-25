@@ -793,10 +793,15 @@ __attribute__((noinline)) static void kova_cpu_switch_due(struct kova_cpu_slots 
 }
 
 KOVA_FN void kova_cpu_switch(void) {
+#ifdef KOVA_SYS_THREAD_NEVER_SLEEPS
+    // Its one thread has no slot to give up.
+    kova_io_switch();
+#else
     struct kova_cpu_slots *cpu = kova_cpu_slot;
     if (cpu == NULL) return;
     const uint64_t at = __atomic_load_n(&cpu->switch_at, __ATOMIC_RELAXED);
     if (at != 0) kova_cpu_switch_due(cpu, at);
+#endif
 }
 
 // Whether a join may run a task on its own stack: a task counts on `KOVA_STACK_SIZE`, so all

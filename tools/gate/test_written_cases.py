@@ -302,7 +302,7 @@ class WrittenCases(unittest.TestCase):
         self.fixture(('main', 'exit: 0\n'))
         for target, runner, launch in (
                 ('linux-arm64', 'qemu-aarch64-static', ['kova', 'kova', '--internal-exec-qemu', 'qemu-aarch64-static', '-0', 'main']),
-                ('browser-wasm', 'node /tools/wasm_run.mjs', ['node', 'node', '/tools/wasm_run.mjs'])):
+                ('browser-wasm', 'node --flag /tools/wasm_run.mjs', ['node', 'node', '--flag', '/tools/wasm_run.mjs'])):
 
             def command(argv, cwd, env, **kwargs):
                 if argv[0] == 'kova':

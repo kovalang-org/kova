@@ -464,6 +464,12 @@ KOVA_SYS void kova_io_park_notified(struct kova_word_lock *lock, struct kova_wai
 // time comes. Never less: this is a sleep, whose caller doesn't look again, so a timer that ends early
 // is set again. No lock is held.
 KOVA_SYS void kova_io_park_until(const struct kova_stop *stop, uint64_t until, const char *at);
+// Where one thread runs every task, also `cpu`'s (`KOVA_SYS_THREAD_NEVER_SLEEPS`): lets the others go on
+// if the running one has had its turn. It comes as a task locks, joins, or asks whether it has stopped,
+// which one may ask again and again until another has done something. No lock of the runtime's is held.
+#ifdef KOVA_SYS_THREAD_NEVER_SLEEPS
+KOVA_SYS void kova_io_switch(void);
+#endif
 // Whether this thread is the one that empties the inbox `wake`, and is sure to before it next sleeps
 // or goes back to the event loop: a wake then needs no post. False is never wrong. On any thread,
 // under `wake`'s lock and the waker's.

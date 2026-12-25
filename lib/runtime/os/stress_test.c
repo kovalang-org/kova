@@ -86,7 +86,7 @@ static struct kova_group *open_group(bool io) {
 static void spawn(struct kova_group *g, bool (*fn)(struct job *), void *test, size_t index) {
     const struct job j = {.fn = fn, .test = test, .index = index, .cap = root_cap};
     const size_t caps[1] = {offsetof(struct job, cap)};
-#ifdef KOVA_TRACE
+#ifdef KOVA_TRACED_ENTRIES
     void *r = kova_native_task_prepare(g, &j, sizeof j, caps, 1, here, 0, 0, 16, 0);
 #else
     void *r = kova_native_task_prepare(g, &j, sizeof j, caps, 1, here, 0, 0, 16);

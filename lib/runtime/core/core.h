@@ -596,7 +596,9 @@ KOVA_STATE _Thread_local unsigned kova_call_depth;
 #endif
 
 // The least room `stack::is_low` calls enough.
+#ifndef KOVA_STACK_LOW
 #define KOVA_STACK_LOW ((size_t)256 << 10)
+#endif
 
 // The stack this thread last asked about (`kova_stack_left`), its own or a fiber's, still mapped:
 // `room` bytes of it are above `low`, which is `KOVA_STACK_LOW` above its lowest address; zeros

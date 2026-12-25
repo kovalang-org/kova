@@ -14,6 +14,7 @@
 //   random(at, count)         `crypto.getRandomValues` over at most 65,536 bytes.
 //   monotonic() f64           `performance.now()`: milliseconds, never less than before.
 //   wall() f64                `Date.now()`: milliseconds since 1970.
+//   suspend, turn, timer      tasks that wait: `tasks.mjs` has them, and calls what `os/browser/tasks.h` exports.
 // From the module: `memory`, which only the runtime grows, and what the program exports. JavaScript reads the
 // memory through a view made after its last call into the module, as a call may grow it, which leaves an older
 // view empty. An address is an `i32` that JavaScript reads as unsigned (`at >>> 0`).
@@ -108,8 +109,15 @@ struct kova_sys_walk {
 // `testing::World` is refused for a browser, whose programs would carry all of it for their `print`s.
 #define KOVA_SYS_NO_WORLD 1
 
-// `KOVA_TASKS_SUSPEND` (`os/sys.h`) belongs here, with its transport in a file of its own. Until then a wait
-// that nothing could end is a panic (`os/browser/sys.h`).
+// A task that waits is suspended (`os/browser/tasks.h`), as is C beside it (`os/browser/emscripten.h`).
+#define KOVA_TASKS_SUSPEND 1
+#define KOVA_SYS_THREAD_NEVER_SLEEPS 1
+// Of a task's stack, the part in linear memory, where a block that nothing has touched costs no more than its
+// addresses; what the functions of Kova's leave free of it for C, whose largest here, a check of a P-256 signature,
+// takes 40 KB; and what is little enough for `stack::is_low`, half of which is Kova's.
+#define KOVA_PAGE_STACK ((size_t)256 << 10)
+#define KOVA_PAGE_SPARE ((size_t)64 << 10)
+#define KOVA_STACK_LOW ((size_t)128 << 10)
 
 // No page can be protected, so the checking heap fills a freed block, and looks at it again later.
 #define KOVA_SYS_CAN_DENY 0

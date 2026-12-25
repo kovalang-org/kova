@@ -9,3 +9,12 @@ __attribute__((always_inline, unused)) static inline uintptr_t kova_stack_pointe
     __asm__ volatile("global.get __stack_pointer\nlocal.set %0" : "=r"(sp));
     return sp;
 }
+
+// For a switch to another stack (`os/browser/tasks.h`): what the caller has in its own frame it keeps, as it finds
+// that by an address it holds, but until it puts the pointer back it may not return.
+__attribute__((always_inline, unused)) static inline void kova_stack_pointer_set(uintptr_t sp) {
+    __asm__ volatile("local.get %0\nglobal.set __stack_pointer" : : "r"(sp));
+}
+
+// Has the linker keep the function `f` where this is kept: Kova's leaves a weak export out that nothing reaches.
+#define KOVA_REACHES(f) __asm__ volatile("i32.const " #f "\ndrop")

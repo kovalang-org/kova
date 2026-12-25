@@ -528,11 +528,17 @@ KOVA_RT struct kova_group *kova_core_group_open(void *cap, size_t limit, bool io
     return kova_native_group_open(cap, io ? kova_core_io_start : kova_core_cpu_start, kova_core_world, limit, io, at);
 }
 
+// Whether the entry that takes one more argument for a trace has it, in the table of what generated code calls too.
+#if defined KOVA_TRACE || defined KOVA_SYS_RELEASE_CHECKS_HEAP
+#define KOVA_TRACED_ENTRIES 1
+#endif
+
+// `tag_offset_plus_one` is 0 for a result that is no union, and in a program without error traces.
 KOVA_RT void *kova_native_task_prepare(struct kova_group *g, const void *captures,
                                       size_t size, const size_t *caps, size_t n,
                                       const char *at, size_t result_size,
                                       size_t error_tag, size_t alignment
-#ifdef KOVA_TRACE
+#ifdef KOVA_TRACED_ENTRIES
                                       , size_t tag_offset_plus_one
 #endif
                                       ) {
@@ -540,6 +546,9 @@ KOVA_RT void *kova_native_task_prepare(struct kova_group *g, const void *capture
     // base and offsets must both honour the strictest checked carrier.
     if (alignment < 16) alignment = 16;
     size_t header = sizeof(struct kova_native_task);
+#if defined KOVA_TRACED_ENTRIES && !defined KOVA_TRACE
+    (void)tag_offset_plus_one;
+#endif
 #ifdef KOVA_TRACE
     // A failure can cross by first-error selection or by ordinary publication.
     if (tag_offset_plus_one != 0) header += sizeof(struct kova_error_trace);

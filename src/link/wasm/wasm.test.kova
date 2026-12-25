@@ -451,3 +451,46 @@ test "an object that is cut or damaged at any byte is refused or linked, never a
         }
     }
 }
+
+// A module that exports `f`, which takes a frame, and may call what stops a task whose stack ends.
+fn with_frame(has_tasks: bool) String!Refusal {
+    var o = Object.new("frame.o")
+    let action: u32 = o->function_type([], [])
+    let f: u32 = o->function("f", action, Binding.Global)
+    let overflows: u32 = o->function(STACK_OVERFLOWS, action, Binding.Global)
+    let turn: u32 = o->function("turn", action, Binding.Weak)
+    let end: u32 = o->data(STACK_END, Binding.Global)
+    var body = Body.new()
+    // One local, set to 5.
+    body.bytes->append([1, 1, 0x7f, 0x41, 5, 0x21, 0])
+    body->check_frame(0)
+    if has_tasks {
+        for callee in [overflows, turn] {
+            body.bytes->push(0x10)
+            body->put_field(Field.FunctionIndexLeb, callee, 0)
+        }
+        body.bytes->push(0x41)
+        body->put_field(Field.MemoryAddrSleb, end, 0)
+        body.bytes->push(0x1a)
+    }
+    body.bytes->push(0x0b)
+    o->define_function(f, body)
+    body->clear()
+    body.bytes->append([0, 0x0b])
+    o->define_function(overflows, body)
+    o->define_function(turn, body)
+    o->define_zeros(end, 2, 4)
+    o->export_function(f, "f")
+    o->export_function(turn, "turn")
+    return hex(try link_objects([o], Options{ stack_size: 16, .. }))
+}
+
+test "a frame is compared with the stack's end, and a weak export is there, only where something needs them" {
+    let without: String = try with_frame(false)
+    testing::expect(without.contains("017f410521000b"))
+    testing::expect(!without.contains("7475726e"))
+    let with: String = try with_frame(true)
+    // if 5 < *16 { overflows() }, then the function goes on.
+    testing::expect(with.contains("017f41052100200041102802004904401001000b1001100241101a0b"))
+    testing::expect(with.contains("7475726e"))
+}

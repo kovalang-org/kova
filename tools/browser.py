@@ -2,10 +2,12 @@
 
 from functools import partial
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import os
 import queue
 import shutil
 import signal
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -18,6 +20,9 @@ BROWSERS = {
                ('--headless=new', '--disable-gpu', '--no-first-run', '--password-store=basic', '--user-data-dir={}')),
     'firefox': (('firefox',), ('--headless', '--no-remote', '--profile', '{}')),
 }
+# It has no mode without a window: a tab of the user's own, which closes itself. So only for who asks for it.
+if sys.platform == 'darwin' and os.environ.get('KOVA_TEST_SAFARI'):
+    BROWSERS['safari'] = (('open',), ('-g', '-a', 'Safari'))
 
 
 class Failed(Exception):
@@ -30,7 +35,7 @@ def find(browser):
 
 
 PAGE = b"""<!doctype html><meta charset="utf-8"><script type="module">
-window.give = (text) => fetch("/given", { method: "POST", body: text });
+window.give = (text) => fetch("/given", { method: "POST", body: text }).then(() => close());
 window.onerror = (message) => give(`the page failed: ${message}`);
 window.onunhandledrejection = (event) => give(`the page failed: ${event.reason}`);
 await import("/main.mjs");

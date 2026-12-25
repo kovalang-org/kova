@@ -51,6 +51,105 @@ status=0
 [ "$status" = 5 ]
 [ ! -s "$scratch/printed" ]
 
+# Tasks beside C: two wait in C at once, while a third sleeps; then one that takes more stack than a task has, in C
+# and in Kova.
+mkdir -p "$scratch/beside/src"
+cp "$here/kova.toml" "$scratch/beside"
+cat > "$scratch/beside/c.h" <<'C'
+#include <stdint.h>
+int32_t slow_twice(int32_t x);
+int32_t large(int32_t kib);
+C
+cat > "$scratch/beside/waits.c" <<'C'
+#include "c.h"
+#include <emscripten.h>
+#include <time.h>
+int32_t slow_twice(int32_t x) {
+    volatile int32_t kept[100];
+    for (int i = 0; i < 100; i++) kept[i] = x;
+    emscripten_sleep(10);
+    nanosleep(&(struct timespec){.tv_nsec = 20000000}, 0);
+    for (int i = 0; i < 100; i++) if (kept[i] != x) return -1;
+    return 2 * x;
+}
+int32_t large(int32_t kib) {
+    volatile char all[kib << 10];
+    for (int i = 0; i < sizeof all; i++) all[i] = 1;
+    return all[0];
+}
+C
+cat > "$scratch/beside/src/main.kova" <<'KOVA'
+import c
+import std
+import std::stdout
+import std::time
+
+#c(never_blocks)
+fn twice(x: i32) i32 {
+    return c::slow_twice(x)
+}
+
+#c(never_blocks)
+fn large(kib: i32) i32 {
+    return c::large(kib)
+}
+
+fn naps(io: std::Io) u32!std::IoError {
+    var n: u32 = 0
+    for _ in 0..<10 {
+        try time::sleep(1ms, io)
+        n += 1
+    }
+    return n
+}
+
+fn deep(n: u64) u64 {
+    var room = [128]u64.filled(n)
+    room[usize(n % 128)] = 1
+    if n == 0 {
+        return room[5]
+    }
+    return deep(n - 1) + room[usize(n % 7)]
+}
+
+fn deeper(n: i32) i32 {
+    return i32(deep(u64(n)) % 100)
+}
+
+fn main(io: std::Io) !std::IoError {
+    var a: i32 = 0
+    var b: i32 = 0
+    var n: u32 = 0
+    taskgroup (io) {
+        a = spawn twice(1)
+        b = spawn twice(20)
+        n = try spawn naps(io)
+    }
+    try stdout::print("${a + b} ${n}\n", io)
+    taskgroup (io) {
+        // The first runs on the stack of `main`, which waits for them all, and the others on their own.
+        n = try spawn naps(io)
+        a = spawn large(5)
+        b = spawn deeper(5)
+    }
+}
+KOVA
+# overflows TASK N SAYS: the program with N in place of 5 for TASK ends by a panic that says so.
+overflows() {
+    rm -rf "$scratch/over"
+    cp -R "$scratch/beside" "$scratch/over"
+    sed -i.bak "s/$1(5)/$1($2)/" "$scratch/over/src/main.kova"
+    rm "$scratch/over/src/main.kova.bak"
+    "$kova" build "${mode[@]}" --target=browser-wasm --out-dir="$scratch/out" "$scratch/over"
+    status=0
+    "$node" --experimental-wasm-jspi "$tools/wasm_run.mjs" "$scratch/out/page_c" > "$scratch/printed" 2> "$scratch/said" || status=$?
+    [ "$status" = 134 ]
+    [ "$(cat "$scratch/printed")" = "42 10" ]
+    grep -qF "$3" "$scratch/said" || { cat "$scratch/said"; exit 1; }
+}
+overflows large 256 'panic: stack overflow: C that a task calls has 256 KiB with it'
+overflows deeper 1000 'panic: stack overflow'
+
 # refused SAYS C: the program with this line in its C isn't built, and the error says why.
 refused() {
     mkdir "$scratch/refused"

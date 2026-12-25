@@ -3,12 +3,7 @@
 // thread would. The stress suite's patterns run on it, `main` a task as well, but the two that hold a
 // thread. A queue of tasks to start, a list of parked ones and a loop: no descriptor is waited for.
 #define KOVA_TASKS_SUSPEND 1
-#define main stress_main
-#include "os/stress_test.c"
-#undef main
-// The stress suite's own names its file.
-#undef CHECK
-#define CHECK(ok) check((ok), "in suspend_test.c, " #ok, __LINE__)
+#include "os/suspend_patterns_test.c"
 
 struct toy_fiber {
     struct kova_fiber_context context;
@@ -54,12 +49,10 @@ static void toy_run(struct toy_fiber *f) {
     toy_stacks--;
 }
 
-static void toy_main(void);
-
 static void toy_entry(void) {
     struct toy_fiber *f = toy_running;
     if (f->job != NULL) kova_task_run(f->job);
-    else toy_main();
+    else test_patterns(&toy_most_stacks);
     f->done = true;
     kova_fiber_swap(&f->context, &toy_loop, true);
     kova_invariant_trap();
@@ -214,85 +207,6 @@ static void toy_turns(void) {
 }
 
 // ── The run ─────────────────────────────────────────────────────────────────────────────────
-static size_t slept[3], slept_count;
-
-// The later a task is spawned the sooner it wakes; the last to wake fails, and the group's stop
-// ends the sleep of an hour.
-static bool sleeper(struct job *j) {
-    if (j->index == 3) {
-        CHECK(kova_os_sleep(NULL, stop_of(j), UINT64_C(3600000000000), here) == KOVA_CANCELLED);
-        return false;
-    }
-    errno = (int)j->index + 1;
-    CHECK(kova_os_sleep(NULL, stop_of(j), (3 - j->index) * 20000000, here) == 0);
-    CHECK(errno == (int)j->index + 1);
-    slept[slept_count++] = j->index;
-    return j->index == 0;
-}
-
-// Two write and two read, each asleep with the lock held, so the others wait for it: what the runtime
-// keeps for the task is its own again after.
-static bool holder(struct job *j) {
-    const bool writes = j->index % 2 == 0;
-    void *const task = kova_task_now;
-    struct kova_rw_hold h = {.state = guarded.mutex};
-    if (writes) kova_rwmutex_lock(guarded.mutex, here);
-    else kova_rwmutex_lock_shared(&h, here);
-    CHECK(whole(&guarded.rec, guarded.n));
-    if (writes) fill(&guarded.rec, ++guarded.n);
-    kova_caller = task;
-    CHECK(kova_os_sleep(NULL, stop_of(j), 1000000, here) == 0);
-    CHECK(kova_task_now == task && kova_caller == task && kova_rw_holds == (writes ? NULL : &h));
-    CHECK(whole(&guarded.rec, guarded.n));
-    if (writes) kova_rwmutex_unlock(guarded.mutex);
-    else kova_rwmutex_unlock_shared(&h);
-    return false;
-}
-
-// Work divided in two at each level, one half at a time (`limit: 1`): joins that only parked would
-// hold a stack each.
-static bool tree(struct job *j) {
-    size_t *leaves = j->test;
-    if (j->index == 0) {
-        *leaves = 1;
-        return false;
-    }
-    size_t half[2] = {0};
-    void *const task = kova_task_now;
-    struct kova_group *g = kova_core_group_open(root_cap, 1, false, here);
-    for (size_t i = 0; i < 2; i++) spawn(g, tree, &half[i], j->index - 1);
-    CHECK(!end_group(g));
-    CHECK(kova_task_now == task);
-    *leaves = half[0] + half[1];
-    return false;
-}
-
-static void toy_main(void) {
-    size_t leaves = 0;
-    struct kova_group *root = open_group(false);
-    spawn(root, tree, &leaves, 10);
-    CHECK(!end_group(root));
-    CHECK(leaves == 1024 && kova_task_now == NULL);
-    // `main`'s alone.
-    CHECK(toy_most_stacks == 1);
-    for (int io = 0; io < 2; io++) {
-        slept_count = 0;
-        struct kova_group *g = open_group(io);
-        for (size_t i = 0; i < 4; i++) spawn(g, sleeper, NULL, i);
-        CHECK(end_group(g));
-        CHECK(slept_count == 3 && slept[0] == 2 && slept[1] == 1 && slept[2] == 0);
-        guarded.mutex = kova_os_rwmutex_new(here);
-        fill(&guarded.rec, guarded.n = 0);
-        g = open_group(io);
-        for (size_t i = 0; i < 4; i++) spawn(g, holder, NULL, i);
-        CHECK(!end_group(g));
-        CHECK(guarded.n == 2);
-        kova_os_rwmutex_free(guarded.mutex, here);
-        for (size_t i = 0; i < sizeof tests / sizeof tests[0]; i++) {
-            if (tests[i].run != test_halt_polled && tests[i].run != test_race) tests[i].run(io);
-        }
-    }
-}
 
 int main(void) {
     kova_start();

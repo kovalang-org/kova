@@ -148,6 +148,9 @@ export interface Library {
 
     add_all(counter: Counter, whys: string[]): void;
 
+    /** The regular expression has a lock, and the stop could wake a task, so the module has the code of waits. */
+    has_digit(text: string): boolean;
+
     /** Holds an exported *\/ comment's end. */
     area(shape: Square): number;
 

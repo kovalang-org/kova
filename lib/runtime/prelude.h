@@ -202,6 +202,7 @@
 #include "os/posix/testdata.h"
 #elif defined(__wasm__) && !defined(KOVA_INTERFACE_ONLY)
 #include "os/browser/sys.h"
+#include "os/browser/tasks.h"
 #include "os/browser/print.h"
 #include "os/absent/files.h"
 #include "os/absent/streams.h"

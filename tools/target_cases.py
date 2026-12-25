@@ -112,7 +112,10 @@ ROOT = Path(__file__).resolve().parents[1]
 CASES = ROOT / 'tests/cases'
 PROBES = ROOT / 'tests/probes'
 # Each target whose programs a lane runs on x86-64 Linux, and the command that does, for RUNNER: words between blanks.
-TARGETS = {'linux-arm64': 'qemu-aarch64-static', 'browser-wasm': f'node {ROOT}/tools/wasm_run.mjs'}
+# Node with four times its own stack, for `main` and for what waits: how much a call takes there changes as the engine
+# compiles it again, so one recursion near the end of the usual 984 KB passed on some runs alone.
+NODE = 'node --experimental-wasm-jspi --stack-size=4000 --wasm-stack-switching-stack-size=4000'
+TARGETS = {'linux-arm64': 'qemu-aarch64-static', 'browser-wasm': f'{NODE} {ROOT}/tools/wasm_run.mjs'}
 # The variable that holds the command running a program built for another target here (`kova run` reads it too).
 RUNNER = 'KOVA_INTERNAL_RUNNER'
 DEV_COMPILER = ROOT / 'kova-out/compiler/bin/kova'  # tools/dev_compiler.py's
