@@ -7,10 +7,10 @@
 
 #include "cpu.h"
 
-// AES-GCM: Vale's verified assembly where `hacl/config.h` builds it, x86-64 Linux, on a CPU
-// with its instructions; else BearSSL's portable constant-time C, at the end of this file: on
-// every other target, and on an x86-64 Linux CPU without them, as a VM's default CPU type
-// often is. The two expand a key to different bytes, so which one runs is decided once a
+// AES-GCM: Vale's verified assembly where `hacl/config.h` builds it, x86-64 Linux and
+// Windows, on a CPU with its instructions; else BearSSL's portable constant-time C, at the
+// end of this file: on every other target, and on an x86-64 CPU without them, as a VM's
+// default CPU type often is. The two expand a key to different bytes, so which one runs is decided once a
 // process, by `kova__crypto_aes_gcm_cpu`, and every expand, seal and open asks it: a key is always read
 // by the code that expanded it.
 static void portable_aes_gcm_expand(const uint8_t *key, size_t key_n, uint8_t *out);
@@ -191,7 +191,7 @@ static int32_t portable_aes_gcm_open(const uint8_t *expanded, const uint8_t *non
     return ok ? 0 : 1;
 }
 
-// Off x86-64 Linux, the portable C alone.
+// Where `hacl/config.h` builds no assembly, the portable C alone.
 #if !HACL_CAN_COMPILE_VALE
 void kova_crypto_aes128gcm_expand(const uint8_t *key, uint8_t *out) {
     portable_aes_gcm_expand(key, 16, out);

@@ -2,14 +2,15 @@
 """Write the private heap's names header, `vendor/mimalloc/kova_names.h`; `--check` only compares.
 
 Hidden names are still global inside a static link, where a program's own mimalloc could clash
-with them. Rename every global or weak definition from the Linux and macOS heap objects into
-`kova__*` (`mi_malloc` is `kova__mi_malloc`). The runtime builds include the header when compiling
-the private heap beside the C allocator. Run this after changing `vendor/mimalloc`.
+with them. Rename every global or weak definition from the Linux, Windows and macOS heap objects
+into `kova__*` (`mi_malloc` is `kova__mi_malloc`). The runtime builds include the header when
+compiling the private heap beside the C allocator. Run this after changing `vendor/mimalloc`.
 
-Clang compiles the Linux objects on any host, against the pinned musl kits' headers. The macOS
-object needs Apple's SDK, so only an arm64 Mac compiles it. `heap_names_macos.json` keeps that
-result for the other hosts: the names macOS adds to Linux's, for one content of `vendor/mimalloc`
-and one deployment target. When either changes, `--check` fails until this runs on a Mac.
+Clang compiles the Linux and Windows objects on any host, against the pinned headers of
+`vendor/runtime`. The macOS object needs Apple's SDK, so only an arm64 Mac compiles it.
+`heap_names_macos.json` keeps that result for the other hosts: the names macOS adds to the
+others', for one content of `vendor/mimalloc` and one deployment target. When either changes,
+`--check` fails until this runs on a Mac.
 """
 
 from concurrent.futures import ThreadPoolExecutor
@@ -23,6 +24,7 @@ import sys
 import tempfile
 
 import build_runtime
+import build_windows
 from macos_target import MACOS_MIN
 from std_c_names import compile_object, defined_globals as elf_globals, linux_compilers
 
@@ -32,8 +34,8 @@ HEADER = HEAP / 'kova_names.h'
 MACOS = Path(__file__).with_name('heap_names_macos.json')
 # The paths it reads, from the repository root: `test.py fast` runs it after a change to one.
 READS = (r'(?:vendor/(?:mimalloc|runtime)/|src/target/target\.kova$|'
-         r'tools/(?:(?:build_runtime|macos_target|std_c_names)\.py|heap_names_macos\.json)$)')
-FLAGS = ('-c', '-O2', '-w', '-fPIC', '-fvisibility=hidden', '-DNDEBUG', f'-I{HEAP / "include"}', HEAP / 'src/static.c')
+         r'tools/(?:(?:build_runtime|build_windows|macos_target|std_c_names)\.py|heap_names_macos\.json)$)')
+FLAGS = ('-c', '-O2', '-w', '-fvisibility=hidden', '-DNDEBUG', f'-I{HEAP / "include"}', HEAP / 'src/static.c')
 
 
 def macho_globals(obj: bytes):
@@ -56,11 +58,20 @@ def macho_globals(obj: bytes):
     return names
 
 
-def linux_names():
+def coff_globals(obj: bytes):
+    """The names a COFF object defines that C can: not a constant's, or a weak name's fallback's."""
+    return {name for name in build_windows.Coff('heap.o', obj).external(True) if name.isidentifier()}
+
+
+def cross_names():
+    """The names of the Linux and Windows objects."""
     with tempfile.TemporaryDirectory(prefix='heap-names-') as tmp, ThreadPoolExecutor() as pool:
-        objects = [pool.submit(compile_object, [*cc, *FLAGS], Path(tmp) / f'{triple}.o')
-                   for triple, cc in linux_compilers(tmp).items()]
-        return set().union(*(elf_globals(o.result()) for o in objects))
+        headers = build_windows.unpack(tmp)
+        compilers = [(triple, [*cc, '-fPIC'], elf_globals) for triple, cc in linux_compilers(tmp).items()]
+        compilers += [(triple, build_windows.cc(headers, triple), coff_globals) for triple in build_windows.TRIPLES]
+        objects = [(read, pool.submit(compile_object, [*cc, *FLAGS], Path(tmp) / f'{triple}.o'))
+                   for triple, cc, read in compilers]
+        return set().union(*(read(o.result()) for read, o in objects))
 
 
 def heap_digest():
@@ -69,20 +80,21 @@ def heap_digest():
     return hashlib.sha256(json.dumps(files, sort_keys=True).encode()).hexdigest()
 
 
-def macos_record(linux):
-    """What compiling for macOS on this Mac adds to the Linux names."""
+def macos_record(others):
+    """What compiling for macOS on this Mac adds to the other systems' names."""
     clang = ['xcrun', '--sdk', 'macosx', 'clang']
     with tempfile.TemporaryDirectory(prefix='heap-names-') as tmp:
-        names = macho_globals(compile_object([*clang, f'--target=arm64-apple-macos{MACOS_MIN}', *FLAGS], Path(tmp) / 'macos.o'))
+        clang_macos = [*clang, f'--target=arm64-apple-macos{MACOS_MIN}', '-fPIC', *FLAGS]
+        names = macho_globals(compile_object(clang_macos, Path(tmp) / 'macos.o'))
     version = subprocess.check_output([*clang, '--version'], text=True).splitlines()[0]
-    return dict(mimalloc=heap_digest(), macos=MACOS_MIN, compiler=version, names=sorted(names - linux))
+    return dict(mimalloc=heap_digest(), macos=MACOS_MIN, compiler=version, names=sorted(names - others))
 
 
-def macos_names(linux, check):
+def macos_names(others, check):
     """The names to add for macOS: this Mac's, or those recorded for these sources."""
     record = json.loads(MACOS.read_text())
     if (platform.system(), platform.machine()) == ('Darwin', 'arm64'):
-        fresh = macos_record(linux)
+        fresh = macos_record(others)
         # Another version of Apple's compiler alone does not make the record stale.
         if any(fresh[key] != record[key] for key in ('mimalloc', 'macos', 'names')):
             if check:
@@ -96,7 +108,7 @@ def macos_names(linux, check):
 
 
 def header(check):
-    found = linux_names()
+    found = cross_names()
     found |= set(macos_names(found, check))
     names = sorted(n for n in found if not n.startswith('kova_'))
     lines = [

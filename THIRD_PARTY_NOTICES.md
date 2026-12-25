@@ -29,6 +29,7 @@ A release build runs no Zig, but the prebuilt [C reader](vendor/cread/VENDOR.md)
 - On Linux, GCC's start-up and support objects (`crtbegin`, `crtend`, `libgcc`), linked into the same files: GPL-3.0-or-later WITH GCC-exception-3.1, which allows distributing the linked files under any terms.
 - musl's C library and headers, linked into the static programs `kova` writes for Linux: MIT, © Rich Felker et al.
 - The Linux kernel's user-space API headers, read by `c.h` when building for Linux: mostly GPL-2.0 WITH Linux-syscall-note, which allows programs to include them without the GPL applying to the program; a few are under LGPL-2.1 (or LGPL-2.0 or later), MIT or BSD-3-Clause instead or as well, or offer another licence as an alternative, as each file's `SPDX-License-Identifier` line says. Zig carries the headers without the kernel's licence texts: they are in [tools/release/licenses/linux/](tools/release/licenses/linux/), from Linux 6.12.
+- [mingw-w64](https://www.mingw-w64.org)'s headers, against which the repository's checks compile the heap and `std`'s C for Windows: ZPL-2.1, public domain and MIT. A release holds none of them. Their licence texts are in the [archive that holds them](vendor/runtime/VENDOR.md#windows-headers).
 
 ## In a release
 
@@ -83,7 +84,7 @@ Not part of `kova` or of the programs it builds:
 
 ## Vale AES-GCM
 
-The AES-GCM assembly in HACL\* (`lib/std/crypto/hacl/aesgcm-x86_64-linux.S`) contains Vale’s port of OpenSSL 1.1.1-dev’s. The following acknowledgements and terms apply to that code in source and binary distributions: every release archive, whatever its platform (in the source of `std` and in the libraries for x86-64 Linux programs), and the programs named [above](#in-the-programs-kova-builds). The compiler `kova` itself doesn't contain it.
+The AES-GCM assembly in HACL\* (`lib/std/crypto/hacl/aesgcm-x86_64-linux.S` and `aesgcm-x86_64-mingw.S`, the same code for Windows) contains Vale’s port of OpenSSL 1.1.1-dev’s. The following acknowledgements and terms apply to that code in source and binary distributions: every release archive, whatever its platform (in the source of `std` and in the libraries for x86-64 Linux programs), and the programs named [above](#in-the-programs-kova-builds). The compiler `kova` itself doesn't contain it.
 
 This product includes software developed by the OpenSSL Project for use in the OpenSSL Toolkit (http://www.openssl.org/).
 

@@ -1,4 +1,4 @@
-# Linux static link inputs
+# Linux static link inputs and Windows headers
 
 `x86_64-linux-musl.tar.xz` (SHA-256 `c18603917776159cd8c6235842b1c7f1d196f46a7eced41845dc78b5d5f0ae3b`) contains only external target inputs. Zig 0.17.1's musl port splits libc functions among `libc.a`, `libzigc.a` and `libcompiler_rt.a`. Keep all three with the matching static non-PIE startup object `crt1.o` and the four include trees. No compiler, Kova runtime, heap or standard library object comes from this archive.
 
@@ -76,3 +76,33 @@ cp -r "$z/lib/libc/include/"{"$t",aarch64-linux-any} "$d/root/include/"
 ```
 
 For a dependency update, reproduce twice before replacing the archive and updating its pin here and in `tools/build_runtime.py`.
+
+## Windows headers
+
+`windows-headers.tar.xz` (SHA-256 `eee0a84dc8316af793968af0b2aa206f8cd8b9c588bc854141180c7c4510c777`) holds the 115 headers of the C library (the UCRT) and the Windows API that the private heap, `std`'s C and `tools/windows_check.c` include, for x86-64 and arm64. `tools/build_windows.py` compiles those for Windows on any host with Clang and LLD; no target uses the result yet. They are inputs of that build only: no release or program holds one. A source that includes a header the archive lacks fails to compile: rebuild the archive.
+
+They are [mingw-w64](https://www.mingw-w64.org)'s, at commit `31bd54ab7d5fe03c67ed2bb1a57e531b9c7f8cc4`, as Zig 0.17.1 ships them: each is byte for byte that commit's, but `_mingw.h`, which mingw-w64's `configure` makes (here for the UCRT). None is edited. Keep the notices, which are in the archive:
+
+- Most headers name the public domain or the `DISCLAIMER` of the mingw-w64 runtime: the Zope Public License 2.1 (`COPYING`, `DISCLAIMER`, `DISCLAIMER.PD`). `minwindef.h`, `minwinbase.h` and `_mingw_off_t.h` say nothing, so `COPYING` covers them.
+- `pthread_compat.h` and `pthread_time.h`, which `<time.h>` includes, are winpthreads': MIT, with the text in each.
+
+Some headers beside these are under other terms and stay out. `stdarg.h` is GCC's, under the GPL with an exception; Clang's serves. `msxml.h` is generated from a Wine file under the LGPL, and `<windows.h>` includes it unless `WIN32_LEAN_AND_MEAN` is defined, which the build does. `devpkey.h`, which `<iphlpapi.h>` leads to, is Wine's, under the LGPL. The rebuild refuses a header that names either licence; check the notices of every header it adds.
+
+With the Zig distribution, GNU tar and xz named above, and Clang 21 or 22 (18's own headers don't include `stddef.h` here, and the archive would lack it):
+
+```sh
+set -euo pipefail
+z=$(dirname "$(realpath "$(command -v zig)")")
+d=$(mktemp -d)
+trap 'rm -rf "$d"' EXIT
+python3 tools/build_windows.py --headers "$z/lib" "$d/windows/include"
+cp "$z/lib/libc/mingw/COPYING" "$d/windows/"
+for p in DISCLAIMER DISCLAIMER.PD; do
+    gh api "repos/mingw-w64/mingw-w64/contents/$p?ref=31bd54ab7d5fe03c67ed2bb1a57e531b9c7f8cc4" -H 'Accept: application/vnd.github.raw+json' > "$d/windows/$p"
+done
+LC_ALL=C tar -C "$d" --format=gnu --sort=name --mode=u=rwX,go=rX --mtime=@0 --owner=0 --group=0 --numeric-owner -cf - windows | xz -6 -T1 > "$d/windows-headers.tar.xz"
+sha256sum "$d/windows-headers.tar.xz"
+cmp "$d/windows-headers.tar.xz" vendor/runtime/windows-headers.tar.xz
+```
+
+The pin is here and in `tools/build_windows.py`.

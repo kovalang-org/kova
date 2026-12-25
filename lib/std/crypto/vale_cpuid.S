@@ -8,6 +8,9 @@
 #if defined(__CET__)
 #include <cet.h>
 #endif
+#elif defined(__x86_64__) && defined(_WIN32)
+/* Vale's own output for the Windows calling convention. */
+#include "hacl/cpuid-x86_64-mingw.S"
 #elif defined(__ELF__)
 /* An ELF object with no note asks for an executable stack. */
 .section .note.GNU-stack,"",%progbits

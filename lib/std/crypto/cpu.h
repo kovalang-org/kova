@@ -9,7 +9,7 @@
 #define KOVA_CRYPTO_SHA256_ARM 1
 #endif
 
-// On x86-64, Vale's CPUID code, built on Linux alone, finds them.
+// On x86-64, Vale's CPUID code, built on Linux and Windows, finds them.
 #if HACL_CAN_COMPILE_VALE
 #define KOVA_CRYPTO_SHA256_X86 1
 #endif

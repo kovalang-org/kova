@@ -2,7 +2,7 @@
 
 `src/`, `include/` and `LICENSE` from [v2.2.7](https://github.com/microsoft/mimalloc/tree/v2.2.7), plus the Kova patches below. Source archive `https://codeload.github.com/microsoft/mimalloc/tar.gz/refs/tags/v2.2.7` SHA-256: `8e0ed89907a681276bff2e49e9a048b47ba51254ab60daf6b3c220acac456a95`.
 
-The install builds `src/static.c` with the complete malloc override and upstream purge and transparent huge page defaults (as changed by the patches below) for the private static musl bundle. For macOS and host glibc system links it builds `src/static.c` as the runtime's private heap beside the C allocator (`lib/runtime/os/posix/heap.h`). It compiles hidden with `kova_names.h` first. `tools/heap_names.py` generates that header from the Linux and macOS objects, renaming each name into `kova__*` so a program's own C may link mimalloc too.
+The install builds `src/static.c` with the complete malloc override and upstream purge and transparent huge page defaults (as changed by the patches below) for the private static musl bundle. For macOS and host glibc system links it builds `src/static.c` as the runtime's private heap beside the C allocator (`lib/runtime/os/posix/heap.h`). It compiles hidden with `kova_names.h` first. `tools/build_windows.py` builds the same private heap for Windows, which no target uses yet. `tools/heap_names.py` generates that header from the Linux, Windows and macOS objects, renaming each name into `kova__*` so a program's own C may link mimalloc too.
 
 Each patch is applied to the tree; lines it adds are marked `Kova`.
 
@@ -30,7 +30,7 @@ A single-threaded child can initialize its own heap after `fork` or inherit a re
 
 ## Patch: a cheap start and exit
 
-`patches/cheap-start.patch`. Applies last. A program's first allocation sets the heap up, so nearly every program pays for it, and most are gone in under a millisecond.
+`patches/cheap-start.patch`. Applies after the ones above. A program's first allocation sets the heap up, so nearly every program pays for it, and most are gone in under a millisecond.
 
 - Options: upstream searches the whole environment once or twice for each of its options, 100 k instructions with 45 variables. One look for a variable that starts with `mim` comes first, and without one every option keeps its default. In the static musl bundle that look is at the first allocation, so a program may change its environment until then; the constructor settles only `allow_thp`. The options themselves still work: the compiler sets some for its own heap, and `MIMALLOC_ALLOW_THP` is documented.
 - NUMA nodes: not counted until an arena is reserved on one, which only `MIMALLOC_RESERVE_HUGE_OS_PAGES` does. Any other arena serves every node alike.
@@ -39,6 +39,10 @@ A single-threaded child can initialize its own heap after `fork` or inherit a re
 
 Kept: `sysinfo` and deleting the pthread key at exit, which cost under 1 µs together. `/proc/sys/vm/overcommit_memory` is read at the first allocation. Where it is 2, the kernel counts writable memory as used when it is mapped, and the first 1 GiB arena must be reserved without access and opened piece by piece.
 
+## Patch: Windows
+
+`patches/windows.patch`. Applies after `cheap-start.patch`; it touches only `src/prim/windows/prim.c`. It gives Windows the two functions the patches above add for each system: the look for a variable that starts with `mim`, and the request for huge pages, which does nothing there. mimalloc finds out that a thread ended from two functions in the table the loader calls (`.CRT$XLB` and `.CRT$XLY`), and tells the linker to keep them by name; the patch tells it the names `kova_names.h` gives them, or a program's own mimalloc would clash with them. `tools/build_windows.py --check` looks for both entries in the object and, in order, in a linked image.
+
 ## On a bump
 
-Unpack the new release over `src/`, `include/` and `LICENSE` and commit it, `git apply` each patch from the repo root, `huge-pages-as-free.patch` and then `cheap-start.patch` last (fix the hunks whose context moved; on v2.5.4 one `heap.c` hunk of the first needs its single added call placed by hand), regenerate each patch file (`git diff` of the files it touches; the second touches only `src/prim/unix/prim.c`), run `tools/heap_names.py` (`test.py fast` checks the header), then run the `c-system-heap` and `static-heap-kept` native probes and the scoreboard rows. `static-heap-kept` builds this tree with `MI_DEBUG=3` and tests churn, cross-thread frees, thread exit and lazy startup. If upstream takes a change (offer it to `dev2`), drop its patch.
+Unpack the new release over `src/`, `include/` and `LICENSE` and commit it, `git apply` each patch from the repo root, `huge-pages-as-free.patch`, `cheap-start.patch` and then `windows.patch` last (fix the hunks whose context moved; on v2.5.4 one `heap.c` hunk of the first needs its single added call placed by hand), regenerate each patch file (`git diff` of the files it touches; the second touches only `src/prim/unix/prim.c`), run `tools/heap_names.py` (`test.py fast` checks the header), then run the `c-system-heap` and `static-heap-kept` native probes and the scoreboard rows. `static-heap-kept` builds this tree with `MI_DEBUG=3` and tests churn, cross-thread frees, thread exit and lazy startup. If upstream takes a change (offer it to `dev2`), drop its patch.

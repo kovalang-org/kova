@@ -1099,7 +1099,7 @@ finally:
 """
 # Lints whose run compiles C, too slow for a unit test from a cold cache: their READS go unaudited here;
 # main's python-tests lane runs them over the whole tree.
-COMPILES = {'std-c-names', 'heap-names'}
+COMPILES = {'std-c-names', 'heap-names', 'windows-c'}
 
 
 class Lints(unittest.TestCase):
@@ -1127,8 +1127,8 @@ class Lints(unittest.TestCase):
     def test_a_lint_runs_after_a_change_to_what_it_reads_or_to_itself_alone(self):
         for path, lints in (('src/core/plan.kova', ['doc-links']),
                             ('lib/runtime/core/core.h', ['doc-links', 'runtime-layout']),
-                            ('lib/std/kova.toml', ['doc-links', 'std-c-names']),
-                            ('vendor/mimalloc/src/static.c', ['doc-links', 'heap-names']),
+                            ('lib/std/kova.toml', ['doc-links', 'std-c-names', 'windows-c']),
+                            ('vendor/mimalloc/src/static.c', ['doc-links', 'heap-names', 'windows-c']),
                             ('tools/test_runtime_layout.py', ['doc-links', 'runtime-layout']),
                             ('tools/unwrap_md.py', ['doc-links'])):
             with self.subTest(path=path):

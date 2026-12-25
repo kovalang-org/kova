@@ -1,0 +1,390 @@
+#!/usr/bin/env python3
+"""Build the private heap and `std`'s C for Windows on x86-64 and arm64, on any host with Clang and LLD, and check them.
+
+  tools/build_windows.py OUT               # a new directory: OUT/<triple>/libkova-{heap,std}.a, and OUT/check.exe
+  tools/build_windows.py --check           # the same in a scratch directory
+  tools/build_windows.py --headers LIB OUT # the pinned headers again: vendor/runtime/VENDOR.md
+
+The objects are for the `windows-msvc` triples, compiled against mingw-w64's headers: `cc` says why both. Nothing
+selects them as a target yet. The Clang on the PATH builds them, and each version writes other bytes: a build prints
+which it was, and the checks are of what that one wrote. For a release that is the Clang of its container
+(tools/release/Containerfile.linux-x86_64).
+
+Four things break in such a build with no message from the compiler or the linker, so `check_archives` and
+`check_image` look for each: a function without unwind tables, or whose tables a link drops; mimalloc's thread
+callbacks lost or out of order; a name of mimalloc's or a vendored library's left visible; a call that only
+Microsoft's `vcruntime` or a newer Windows answers. The x86-64 archives are linked into `windows_check.c`'s program by
+`lld-link`, and that image is checked here. OUT/check.exe also runs on Windows, where it exits 0 if all works.
+"""
+
+import argparse
+from functools import partial
+from pathlib import Path
+import re
+import shutil
+import struct
+import subprocess
+import sys
+import tarfile
+import tempfile
+import tomllib
+
+import build_runtime
+from build_runtime import C_ENV, ROOT
+
+X64, ARM64 = TRIPLES = ('x86_64-pc-windows-msvc', 'aarch64-pc-windows-msvc')
+KIT = Path('vendor/runtime/windows-headers.tar.xz')
+KIT_SHA256 = 'eee0a84dc8316af793968af0b2aa206f8cd8b9c588bc854141180c7c4510c777'
+CHECK = Path('tools/windows_check.c')
+# The paths it reads, from the repository root: `test.py fast` runs it after a change to one.
+READS = (r'(?:lib/std/(?:.*\.(?:c|h|S|inc)|kova\.toml)$|vendor/mimalloc/|vendor/runtime/windows-headers|'
+         r'tools/(?:build_runtime\.py|windows_check\.c)$)')
+
+# What the archives may leave undefined, by who answers. An x86-64 function a DLL gives is named plain or `__imp_`.
+IMPORTS = {
+    # The C library every supported Windows has. It holds the functions other toolchains take from `vcruntime`.
+    'ucrtbase.dll': '''
+        __acrt_iob_func _errno _wgetenv abort calloc exit fputs free getenv malloc memcpy memmove memset strlen strstr
+        strtol wcslen''',
+    'kernel32.dll': '''
+        AcquireSRWLockExclusive CloseHandle FreeEnvironmentStringsW FreeLibrary GetConsoleScreenBufferInfo
+        GetCurrentProcess GetCurrentProcessorNumber GetEnvironmentStringsW GetEnvironmentVariableA GetFullPathNameA
+        GetLastError GetProcAddress GetProcessTimes GetStdHandle GetSystemInfo InitOnceExecuteOnce InitializeSRWLock
+        LoadLibraryA QueryPerformanceCounter QueryPerformanceFrequency ReleaseSRWLockExclusive Sleep
+        TryAcquireSRWLockExclusive VirtualAlloc VirtualFree VirtualProtect VirtualQuery WriteConsoleA WriteFile''',
+    'advapi32.dll': 'AdjustTokenPrivileges LookupPrivilegeValueA OpenProcessToken',
+}
+# What the check's own program needs beside them.
+CHECK_IMPORTS = {
+    'ucrtbase.dll': '''
+        __p___argc __p___wargv __stdio_common_vfprintf _configure_wide_argv _crt_atexit _set_app_type memcmp strcmp
+        wcscmp''',
+    'kernel32.dll': '''
+        AddVectoredExceptionHandler CreateProcessW CreateThread GetExitCodeProcess GetModuleFileNameW GetModuleHandleW
+        RtlCaptureStackBackTrace RtlLookupFunctionEntry WaitForMultipleObjects WaitForSingleObject''',
+    'advapi32.dll': '',
+}
+# The runtime's to define: `windows_check.c` stands in for it.
+RUNTIME = {'__chkstk', '_fltused', '_tls_index', '_tls_used', 'fprintf'}
+# Vale's assembly, which carries no unwind tables. It calls nothing, so no exception or trace passes through it. Seven
+# of its functions move the stack (`gcm*_opt`, `gctr*_bytes`, `compute_iv_stdcall`): at a fault inside one, Windows takes
+# it for a function that doesn't, and a saved register for its return address, so a trace from there is wrong.
+NO_UNWIND = ('vale_aesgcm.', 'vale_cpuid.')
+
+
+def cc(headers, triple):
+    """Clang's command line for `triple`, with the unpacked kit at `headers`.
+
+    The msvc triple gives the object format every Windows linker reads: with the gnu triple, a link in the style of
+    Microsoft's drops all unwind tables, and Clang ignores the pragma that places mimalloc's callbacks. mingw-w64's
+    headers don't parse as Microsoft's compiler, so the preprocessor alone is told that this is mingw's.
+    """
+    arch = triple.split('-')[0]
+    return ['clang', '--no-default-config', f'--target={triple}', '-nostdinc', '-isystem', resource_headers(),
+            '-isystem', headers, '-U_MSC_VER', '-U_MSC_FULL_VER', '-U_MSC_BUILD', '-fgnuc-version=4.2.1',
+            '-D__MINGW32__', '-D__MINGW64__', '-D__GXX_ABI_VERSION=1002', '-fms-extensions',
+            '-D_UCRT', '-D_WIN32_WINNT=0x0a00', '-DWINVER=0x0a00', '-DWIN32_LEAN_AND_MEAN',
+            '-march=x86-64' if arch == 'x86_64' else '-march=armv8-a',
+            # Without it the object holds the time.
+            '-mno-incremental-linker-compatible',
+            '-ffunction-sections', '-fdata-sections', '-ffile-prefix-map=lib/=']
+
+
+def resource_headers():
+    out = subprocess.check_output(['clang', '--no-default-config', '-print-resource-dir'], env=C_ENV, text=True)
+    return Path(out.strip()) / 'include'
+
+
+def unpack(directory):
+    """The kit's headers, unpacked in `directory`."""
+    if build_runtime.digest(ROOT / KIT) != KIT_SHA256:
+        sys.exit(f'wrong SHA-256: {KIT}')
+    with tarfile.open(ROOT / KIT) as archive:
+        archive.extractall(directory, filter='data')
+    return Path(directory) / 'windows/include'
+
+
+def sources():
+    """Each source with its flags, by archive, from the repository root. The flags are those of the other systems."""
+    common = ['-O2', '-ffp-contract=off']
+    yield 'heap', Path('vendor/mimalloc/src/static.c'), [
+        *common, '-DNDEBUG', '-DMI_SKIP_COLLECT_ON_EXIT=1', '-Ivendor/mimalloc/include',
+        '-include', 'vendor/mimalloc/kova_names.h']
+    std = Path('lib/std')
+    paths = [Path(s) for s in tomllib.loads((ROOT / std / 'kova.toml').read_text())['c']['sources']]
+    dirs = dict.fromkeys(f'-I{std / d}' for s in paths for d in (s.parent, s.parts[0]))
+    for s in paths:
+        yield 'std', std / s, [*common, '-fno-optimize-sibling-calls', '-fno-math-errno', *dirs,
+                               '-include', std / s.parts[0] / f'{s.parts[0]}_names.h']
+
+
+def run(argv, **options):
+    subprocess.run([str(a) for a in argv], check=True, env=C_ENV, **options)
+
+
+def lld_link(*argv, cwd):
+    run(['lld-link', *argv], cwd=cwd)
+
+
+def build(out, headers):
+    """OUT/<triple>/libkova-*.a. Their bytes don't depend on OUT."""
+    jobs, archives = [], {}
+    for triple in TRIPLES:
+        command = cc(headers, triple)
+        for archive, source, flags in sources():
+            name = source.relative_to('lib/std') if archive == 'std' else Path('heap')
+            obj = Path('obj', triple, archive, f'{name}.o')
+            (out / obj).parent.mkdir(parents=True, exist_ok=True)
+            jobs.append(partial(run, [*command, *flags, '-c', source, '-o', out / obj], cwd=ROOT))
+            archives.setdefault(Path(triple, f'libkova-{archive}.a'), []).append(obj)
+    build_runtime.parallel(jobs)
+    for archive, objects in archives.items():
+        (out / archive).parent.mkdir(exist_ok=True)
+        lld_link('/lib', f'/out:{archive}', *objects, cwd=out)  # an index of COFF names, which not every `ar` writes
+    return {triple: {name: [Coff(o, (out / o).read_bytes()) for o in objects]
+                     for (t, name), objects in ((a.parts, o) for a, o in archives.items()) if t == triple}
+            for triple in TRIPLES}
+
+
+class Coff:
+    """A COFF object's sections, and the names it defines and needs."""
+
+    def __init__(self, path, data):
+        self.path, self.data = str(path), data
+        self.machine, count, self.time, symbols, symbol_count, optional, _ = struct.unpack_from('<HHIIIHH', data)
+        strings = symbols + 18 * symbol_count
+
+        def text(at):
+            return data[at:data.index(b'\0', at)].decode()
+
+        self.symbols = {}  # by index: name, value, section (from 1; 0 undefined), storage class
+        self.sections = [None]
+        self.parent = {}  # an associative COMDAT section's: the one it lives and dies with
+        self.comdat = set()
+        i = 0
+        while i < symbol_count:
+            at = symbols + 18 * i
+            zero, offset = struct.unpack_from('<II', data, at)
+            name = data[at:at + 8].rstrip(b'\0').decode() if zero else text(strings + offset)
+            value, section, kind, storage, extra = struct.unpack_from('<IhHBB', data, at + 8)
+            self.symbols[i] = (name, value, section, kind, storage)
+            if storage == 3 and extra and value == 0 and section > 0:  # a section's own symbol
+                selection = data[at + 18 + 14]
+                if selection:
+                    self.comdat.add(section)
+                if selection == 5:
+                    self.parent[section], = struct.unpack_from('<H', data, at + 18 + 12)
+            i += 1 + extra
+        for k in range(count):
+            at = 20 + optional + 40 * k
+            name = data[at:at + 8].rstrip(b'\0').decode()
+            if name.startswith('/'):
+                name = text(strings + int(name[1:]))
+            size, start, relocations, _, number, _, flags = struct.unpack_from('<IIIIHHI', data, at + 16)
+            if flags & 0x01000000 and number == 0xffff:
+                raise ValueError(f'{path}: {name} has more relocations than this reads')
+            targets = [struct.unpack_from('<IIH', data, relocations + 10 * r) for r in range(number)]
+            body = data[start:start + size] if start and not flags & 0x80 else b''
+            self.sections.append((name, body, targets))
+
+    def external(self, defined):
+        # A weak name has a definition to fall back on, and a common one, undefined with a size, is one.
+        return {name for name, value, section, _, storage in self.symbols.values()
+                if storage in (2, 105) and defined == (storage == 105 or section != 0 or value != 0)}
+
+    def functions(self):
+        """Each function's name, section and offset."""
+        return [(name, section, value) for name, value, section, kind, _ in self.symbols.values()
+                if kind == 0x20 and section > 0]
+
+    def unwound(self):
+        """Where each function with an unwind table starts, as section and offset."""
+        for name, body, targets in self.sections[1:]:
+            if name.split('$')[0] == '.pdata':
+                row = 12 if self.machine == 0x8664 else 8
+                for at, symbol, _ in targets:
+                    if at % row == 0:
+                        _, value, section, _, _ = self.symbols[symbol]
+                        yield section, value + struct.unpack_from('<I', body, at)[0]
+
+    def needs_table(self, section, start):
+        """Whether the function at `start` moves its stack: it starts by doing so, or its section holds a call."""
+        _, body, targets = self.sections[section]
+        if self.machine == 0x8664:
+            return (re.match(rb'[\x53-\x57]|\x41[\x50-\x57]|\x48[\x81\x83]\xec', body[start:start + 3]) is not None
+                    or any(at and (body[at - 1] == 0xe8 or body[at - 2:at] == b'\xff\x15') for at, _, _ in targets))
+        words = struct.unpack(f'<{len(body) // 4}I', body[:len(body) & ~3])
+        return any(word >> 26 == 0x25 or word & 0xfffffc1f == 0xd63f0000 for word in words)
+
+
+def visible(names):
+    """The names among `names` that another library's could meet: neither Kova's, `.weak.` in front for a weak one's
+    fallback, nor a constant's, named by its value."""
+    return sorted(n for n in names if not re.match(r'(?:\.weak\.)?kova_|\?\?_C@|__(?:real|xmm|ymm)@', n))
+
+
+def check_archives(archives):
+    """What is wrong with one triple's objects, by archive."""
+    objects = [o for members in archives.values() for o in members]
+    defined = set().union(*(o.external(True) for o in objects))
+    known = RUNTIME.union(*(names.split() for names in IMPORTS.values()))
+    for o in objects:
+        if o.time:
+            yield f'{o.path}: holds the time it was made'
+        if names := visible(o.external(True)):
+            yield f'{o.path}: defines names that are not Kova\'s own: {" ".join(names)}'
+        if names := sorted(n for n in o.external(False) - defined if n.removeprefix('__imp_') not in known):
+            yield f'{o.path}: needs names nothing is known to give: {" ".join(names)}'
+        directives = b''.join(body for name, body, _ in o.sections[1:] if name == '.drectve').decode()
+        if re.search(r'(?i)defaultlib', directives):
+            yield f'{o.path}: asks for a library: {directives.strip()}'
+        tables, exempt = set(o.unwound()), Path(o.path).name.startswith(NO_UNWIND)
+        for name, section, start in o.functions():
+            if not exempt and (section, start) not in tables and o.needs_table(section, start):
+                yield f'{o.path}: {name} has no unwind table'
+        for k, (name, _, targets) in enumerate(o.sections[1:], 1):
+            if name.split('$')[0] == '.pdata' and targets:
+                code = o.symbols[targets[0][1]][2]
+                if code in o.comdat and o.parent.get(k) != code:
+                    yield f'{o.path}: a link may drop the unwind table of {o.sections[code][0]} and keep the function'
+    heap, = archives['libkova-heap.a']
+    callbacks = {name: [heap.symbols[symbol][0] for _, symbol, _ in targets]
+                 for name, _, targets in heap.sections[1:] if name.startswith('.CRT$')}
+    if callbacks != CALLBACKS:
+        yield f'{heap.path}: thread callbacks {callbacks}, expected {CALLBACKS}'
+    directives = b''.join(body for name, body, _ in heap.sections[1:] if name == '.drectve').decode()
+    kept = set(re.findall(r'(?i)/include:"?([^\s"]+)', directives))
+    if kept != KEPT:
+        yield f'{heap.path}: tells the linker to keep {sorted(kept)}, expected {sorted(KEPT)}'
+
+
+# mimalloc's two entries in the table of functions Windows calls as a thread or the process starts and ends. A linker
+# sorts the table by section name: the first must come before any other's, the second after.
+CALLBACKS = {'.CRT$XLB': ['mi_win_main_attach'], '.CRT$XLY': ['mi_win_main_detach']}
+KEPT = {'_tls_used', 'kova___mi_tls_callback_pre', 'kova___mi_tls_callback_post'}
+
+
+def link_check(out, headers):
+    """OUT/check.exe and its map, by lld-link, from the x86-64 archives and import libraries made of IMPORTS."""
+    scratch = out / 'obj'
+    run([*cc(headers, X64), '-O2', '-Wall', '-Wextra', '-Werror', '-c', CHECK, '-o', scratch / 'check.o'], cwd=ROOT)
+    libraries = []
+    for dll, names in IMPORTS.items():
+        definition = Path('obj', dll).with_suffix('.def')
+        exports = '\n'.join((names + CHECK_IMPORTS[dll]).split())
+        (out / definition).write_text(f'LIBRARY {dll}\nEXPORTS\n{exports}\n')
+        libraries.append(definition.with_suffix('.lib'))
+        lld_link('/lib', '/machine:x64', f'/def:{definition}', f'/out:{libraries[-1]}', cwd=out)
+    lld_link('/nologo', '/nodefaultlib', '/entry:kova_entry', '/subsystem:console', '/opt:ref', '/opt:noicf',
+             '/out:check.exe', '/map:obj/check.map', 'obj/check.o',
+             *(f'{X64}/libkova-{a}.a' for a in ('std', 'heap')), *libraries, cwd=out)
+    return (out / 'check.exe').read_bytes(), (scratch / 'check.map').read_text()
+
+
+class Image:
+    """What a 64-bit PE executable tells the loader."""
+
+    def __init__(self, data):
+        pe, = struct.unpack_from('<I', data, 0x3c)
+        count, = struct.unpack_from('<H', data, pe + 6)
+        optional_size, = struct.unpack_from('<H', data, pe + 20)
+        optional = pe + 24
+        self.base, = struct.unpack_from('<Q', data, optional + 24)
+        directory = [struct.unpack_from('<II', data, optional + 112 + 8 * k) for k in range(16)]
+        sections = [struct.unpack_from('<IIII', data, optional + optional_size + 40 * k + 8) for k in range(count)]
+
+        def at(rva):
+            return next(start + rva - address for _, address, raw, start in sections if address <= rva < address + raw)
+
+        self.dlls = set()
+        entry = directory[1][0] and at(directory[1][0])
+        while entry and (name := struct.unpack_from('<I', data, entry + 12)[0]):
+            start = at(name)
+            self.dlls.add(data[start:data.index(b'\0', start)].decode())
+            entry += 20
+        rva, size = directory[3]
+        self.unwound = {struct.unpack_from('<I', data, at(rva) + k)[0] for k in range(0, size, 12)} if size else set()
+        self.callbacks = []
+        if directory[9][0]:
+            table, = struct.unpack_from('<Q', data, at(directory[9][0]) + 24)
+            entry = at(table - self.base)
+            while address := struct.unpack_from('<Q', data, entry)[0]:
+                self.callbacks.append(address - self.base)
+                entry += 8
+
+
+def check_image(image, map_text, archives):
+    """What the linker lost of the archives in `image`, whose map is `map_text`."""
+    placed = {}
+    for name, address, obj in re.findall(r'^ [0-9a-f]{4}:[0-9a-f]{8} +(\S+) +([0-9a-f]{16}) .*?(\S+)$', map_text, re.M):
+        placed[obj.rpartition(':')[2], name] = int(address, 16) - image.base
+    kept = 0
+    for archive, objects in archives.items():
+        for o in objects:
+            tables = set(o.unwound())
+            for name, section, value in o.functions():
+                address = placed.get((o.path, name)) or placed.get((Path(o.path).name, name))
+                if address and (section, value) in tables:
+                    kept += 1
+                    if address not in image.unwound:
+                        yield f'check.exe: the link dropped the unwind table of {name}'
+    if kept < 100:
+        yield f'check.exe: found only {kept} of the archives\' functions in the link\'s map'
+    if image.dlls != set(IMPORTS):
+        yield f'check.exe: loads {sorted(image.dlls)}, expected {sorted(IMPORTS)}'
+    names = {address: name for (_, name), address in placed.items()}
+    callbacks = [names.get(a, hex(a)) for a in image.callbacks]
+    if callbacks != [name for names in CALLBACKS.values() for name in names]:
+        yield f'check.exe: Windows would call {callbacks} for each thread'
+
+
+def collect_headers(lib, out):
+    """Copies to OUT the headers under `lib/libc/include/any-windows-any` of a Zig distribution that our C includes."""
+    tree = lib.resolve() / 'libc/include/any-windows-any'
+    found = set()
+    for triple in TRIPLES:
+        for source, flags in [*((s, f) for _, s, f in sources()), (CHECK, [])]:
+            command = [str(a) for a in (*cc(tree, triple), *flags, '-M', source)]
+            rule = subprocess.check_output(command, cwd=ROOT, env=C_ENV, text=True)
+            found |= {Path(p).relative_to(tree) for p in rule.replace('\\\n', ' ').split() if p.startswith(f'{tree}/')}
+    # GCC's, under the GPL with an exception; <windows.h> takes it as its neighbour, and Clang's where it is absent.
+    found.discard(Path('stdarg.h'))
+    if wrong := sorted(str(p) for p in found if b'General Public License' in (tree / p).read_bytes()):
+        sys.exit(f'build_windows: under the GPL or LGPL, so not for the archive: {" ".join(wrong)}')
+    for path in found:
+        (out / path).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(tree / path, out / path)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    what = parser.add_mutually_exclusive_group(required=True)
+    what.add_argument('out', type=Path, nargs='?')
+    what.add_argument('--check', action='store_true')
+    what.add_argument('--headers', type=Path, nargs=2, metavar=('LIB', 'OUT'))
+    args = parser.parse_args()
+    for tool in ('clang', 'lld-link'):
+        if not shutil.which(tool):
+            sys.exit(f'build_windows: needs `{tool}` on the PATH (LLVM\'s, 18 or newer; packages `clang` and `lld`)')
+    if args.headers:
+        collect_headers(*args.headers)
+        return 0
+    print(subprocess.check_output(['clang', '--version'], env=C_ENV, text=True).splitlines()[0], flush=True)
+    if args.out:
+        args.out.mkdir()
+    with tempfile.TemporaryDirectory(prefix='build-windows-') as tmp:
+        out = args.out.resolve() if args.out else Path(tmp)
+        headers = unpack(tmp)
+        built = build(out, headers)
+        wrong = [w for archives in built.values() for w in check_archives(archives)]
+        if not wrong:
+            image, map_text = link_check(out, headers)
+            wrong = list(check_image(Image(image), map_text, built[X64]))
+        shutil.rmtree(out / 'obj')
+    if wrong:
+        print('the C built for Windows is wrong:', *wrong, sep='\n  ', file=sys.stderr)
+    return bool(wrong)
+
+
+if __name__ == '__main__':
+    sys.exit(main())

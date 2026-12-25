@@ -294,10 +294,11 @@ class Lint:
 
 
 # The lints: checks that read the tree and need no build, each about a second or less (the names headers' checks a
-# few seconds on their first compile). Each script declares in `READS` the paths it reads, as a pattern from the repository root,
-# and `fast` runs every lint a changed path matches, or its script or test does: what a lint reads is stated once,
-# beside the code that reads it, so a file it starts to read or a file added where it reads is routed with no
-# table to update. tools/gate/test_test_cli.py checks each READS against the files its lint opens.
+# few seconds on their first compile, the Windows build about 5 each time). Each script declares in `READS` the paths
+# it reads, as a pattern from the repository root, and `fast` runs every lint a changed path matches, or its script or
+# test does: what a lint reads is stated once, beside the code that reads it, so a file it starts to read or a file
+# added where it reads is routed with no table to update. tools/gate/test_test_cli.py checks each READS against the
+# files its lint opens.
 LINTS = {
     'markdown': Lint('tools/unwrap_md.py', ('--check',), each=True),  # prose one line a paragraph
     'doc-links': Lint('tools/doc_links.py', ('--check',)),  # Markdown links and paths, to what exists
@@ -305,7 +306,8 @@ LINTS = {
     'checker-size': Lint('tools/checker_size.py'),  # the checker is at most 5% longer than after its last clean-up
     'runtime-layout': Lint('tools/runtime_layout.py'),  # the runtime's OS and processor code where they belong
     'std-c-names': Lint('tools/std_c_names.py', ('--check',)),  # each std module's names header is current
-    'heap-names': Lint('tools/heap_names.py', ('--check',)),  # the macOS runtime heap's names header is current
+    'heap-names': Lint('tools/heap_names.py', ('--check',)),  # the private heap's names header is current
+    'windows-c': Lint('tools/build_windows.py', ('--check',)),  # the heap and std's C, built for Windows, are whole
 }
 # Checks that run on every whole main or full run.
 GATE_ALWAYS = ('python-tests', 'kova-check',

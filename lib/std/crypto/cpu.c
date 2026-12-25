@@ -1,5 +1,5 @@
 #include "cpu.h"
-#include <pthread.h>
+#include "../once.h"
 #include "hacl/EverCrypt_AutoConfig2.h"
 
 #if HACL_CAN_COMPILE_VALE

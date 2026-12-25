@@ -44,6 +44,8 @@
 #define _mi_clock_start kova___mi_clock_start
 #define _mi_commit_mask_committed_size kova___mi_commit_mask_committed_size
 #define _mi_commit_mask_next_run kova___mi_commit_mask_next_run
+#define _mi_cpu_has_erms kova___mi_cpu_has_erms
+#define _mi_cpu_has_fsrm kova___mi_cpu_has_fsrm
 #define _mi_current_thread_count kova___mi_current_thread_count
 #define _mi_deferred_free kova___mi_deferred_free
 #define _mi_error_message kova___mi_error_message
@@ -183,6 +185,8 @@
 #define _mi_thread_done kova___mi_thread_done
 #define _mi_thread_id kova___mi_thread_id
 #define _mi_tld_init kova___mi_tld_init
+#define _mi_tls_callback_post kova___mi_tls_callback_post
+#define _mi_tls_callback_pre kova___mi_tls_callback_pre
 #define _mi_toupper kova___mi_toupper
 #define _mi_trace_message kova___mi_trace_message
 #define _mi_verbose_message kova___mi_verbose_message

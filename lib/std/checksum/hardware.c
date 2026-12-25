@@ -19,8 +19,8 @@
 // `-DKOVA_CHECKSUM_PORTABLE` makes the answer no, for tests: the caller's tables then do all,
 // as on a CPU without the instructions.
 #include "c.h"
+#include "../once.h"
 
-#include <pthread.h>
 #include <stdbool.h>
 #include <string.h>
 
