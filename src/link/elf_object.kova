@@ -336,17 +336,11 @@ struct Rewrite {
     bytes: List<u8>,
 }
 
-// One object's rows before they join its source: spans name the source's
-// bytes, except the rewritten sections', which join it with them.
+// One object's rows, and its rewritten sections' bytes, which join the source
+// with them.
 struct ElfRows {
-    sections: List<image::Section> = List<image::Section>.new(),
-    section_metas: List<SectionMeta> = List<SectionMeta>.new(),
-    symbols: List<image::Symbol> = List<image::Symbol>.new(),
-    symbol_metas: List<SymbolMeta> = List<SymbolMeta>.new(),
-    fixups: List<image::Fixup> = List<image::Fixup>.new(),
-    groups: List<image::Span> = List<image::Span>.new(),
+    object: ObjectRows = ObjectRows{ .. },
     rewrites: List<Rewrite> = List<Rewrite>.new(),
-    refused: ?String = null,
 }
 
 // Reads the object of `size` bytes at `base` of `source`, whose `c_scope`
@@ -365,31 +359,9 @@ pub fn (l: mut Link)->read_elf(
         if made.error != null {
             return LinkError.InvalidObject
         }
-        rows.sections[usize(rw.section)].bytes = made
+        rows.object.sections[usize(rw.section)].bytes = made
     }
-    let refused: ?image::Span
-    if rows.refused != null {
-        let made: image::Span!image::WireError = src.packet->append_bytes(rows.refused)
-        if made.error != null {
-            return LinkError.InvalidObject
-        }
-        refused = made
-    } else {
-        refused = null
-    }
-    let inlined = List<[32]u8>.new()
-    let added: u32!image::WireError = src.packet.rows->append_fragment(
-        rows.sections,
-        rows.symbols,
-        rows.fixups,
-        inlined,
-        false,
-    )
-    if added.error != null {
-        return LinkError.InvalidObject
-    }
-    src->push_meta(rows.section_metas, rows.symbol_metas, rows.groups, refused)
-    return added
+    return try src->append_object(rows.object)
 }
 
 fn elf_rows(file: []u8, base: usize, c_scope: image::Span, system: bool) ElfRows!LinkError {
@@ -445,7 +417,7 @@ fn elf_rows(file: []u8, base: usize, c_scope: image::Span, system: bool) ElfRows
         for (u64(1) << u64(log)) < alignment {
             log += 1
         }
-        by_index[i] = u32(out.sections.len())
+        by_index[i] = u32(out.object.sections.len())
         let permissions: image::Permissions
         if x {
             permissions = image::Permissions.Code
@@ -468,7 +440,7 @@ fn elf_rows(file: []u8, base: usize, c_scope: image::Span, system: bool) ElfRows
         } else {
             storage = image::Storage.Ordinary
         }
-        out.sections->push(
+        out.object.sections->push(
             image::Section{
                 permissions: permissions,
                 alignment_log: log,
@@ -497,7 +469,7 @@ fn elf_rows(file: []u8, base: usize, c_scope: image::Span, system: bool) ElfRows
         } else {
             string_unit = null
         }
-        out.section_metas->push(
+        out.object.section_metas->push(
             SectionMeta{ array: array, priority: priority, string_unit: string_unit, .. },
         )
     }
@@ -505,12 +477,12 @@ fn elf_rows(file: []u8, base: usize, c_scope: image::Span, system: bool) ElfRows
         return LinkError.InvalidObject
     }
     let sym_index: usize = parsed.symtab
-    try out->symbols_of(file, base, c_scope, parsed, by_index)
+    try out.object->elf_symbols(file, base, c_scope, parsed, by_index)
     try out->relocations(file, base, arch, parsed, by_index, sym_index, system)
     return out
 }
 
-fn (out: mut ElfRows)->symbols_of(
+fn (out: mut ObjectRows)->elf_symbols(
     file: []u8,
     base: usize,
     c_scope: image::Span,
@@ -618,7 +590,7 @@ fn (out: mut ElfRows)->relocations(
 ) !LinkError {
     let headers: []Shdr = parsed.headers
     let count: usize = headers.len()
-    var rewritten = List<u32>.filled(out.sections.len(), u32.MAX)
+    var rewritten = List<u32>.filled(out.object.sections.len(), u32.MAX)
     for h in headers {
         match h.kind {
             4, 9 => {
@@ -646,8 +618,8 @@ fn (out: mut ElfRows)->relocations(
                     let tagged: ?u16!abi::RelocationError = relocation(arch, typ, system)
                     if tagged.error != null {
                         // Refused when the object is linked, by name.
-                        if out.refused == null {
-                            out.refused = relocation_name(arch, typ)
+                        if out.object.refused == null {
+                            out.object.refused = "the relocation `${relocation_name(arch, typ)}`"
                         }
                         continue
                     }
@@ -656,11 +628,11 @@ fn (out: mut ElfRows)->relocations(
                     }
                     let kind: u16 = tagged
                     let sym: u32 = le32(file, r + 12)
-                    if usize(sym) >= out.symbols.len() {
+                    if usize(sym) >= out.object.symbols.len() {
                         return LinkError.InvalidObject
                     }
                     let offset: u64 = le64(file, r)
-                    let dst: image::Section = out.sections[usize(dest)]
+                    let dst: image::Section = out.object.sections[usize(dest)]
                     // The only accepted fixups without a static file width
                     // are the system linker's x86 PLT and GOT displacements.
                     let width: u64 = kind_width(arch, kind) ?? 4
@@ -723,7 +695,7 @@ fn (out: mut ElfRows)->relocations(
                             target::Arch.Wasm => return LinkError.UnsupportedObject
                         }
                     }
-                    out.fixups->push(
+                    out.object.fixups->push(
                         image::Fixup{
                             section: dest,
                             offset: offset,
@@ -738,7 +710,7 @@ fn (out: mut ElfRows)->relocations(
                 // GROUP
                 if (
                     usize(h.link) != sym_index
-                    || usize(h.info) >= out.symbols.len()
+                    || usize(h.info) >= out.object.symbols.len()
                     || h.entsize != 4
                     || h.size < 8
                     || h.size % 4 != 0
@@ -755,8 +727,8 @@ fn (out: mut ElfRows)->relocations(
                 if end == start {
                     return LinkError.InvalidObject
                 }
-                let group = u32(out.groups.len())
-                out.groups->push(span(base + start, end - start))
+                let group = u32(out.object.groups.len())
+                out.object.groups->push(span(base + start, end - start))
                 var off: usize = 4
                 for off < usize(h.size) {
                     let index = usize(le32(file, entries + off))
@@ -768,10 +740,10 @@ fn (out: mut ElfRows)->relocations(
                     if section == u32.MAX {
                         continue
                     }
-                    if out.section_metas[usize(section)].group != null {
+                    if out.object.section_metas[usize(section)].group != null {
                         return LinkError.InvalidObject
                     }
-                    out.section_metas[usize(section)].group = group
+                    out.object.section_metas[usize(section)].group = group
                 }
             }
             _ => {}

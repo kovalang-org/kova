@@ -28,14 +28,17 @@ pub enum Class implements std::Equality {
     Writable,
     // Mach-O's thread-local variables' descriptors, kept together.
     ThreadDescriptors,
+    // Windows' table of unwind information, which it searches by address.
+    Unwind,
 }
 
-pub const CLASSES: [5]Class = [
+pub const CLASSES: [6]Class = [
     Class.ReadOnly,
     Class.Code,
     Class.Relro,
     Class.Writable,
     Class.ThreadDescriptors,
+    Class.Unwind,
 ]
 
 pub fn (c: Class).index() usize {
@@ -45,6 +48,7 @@ pub fn (c: Class).index() usize {
         Class.Relro => return 2
         Class.Writable => return 3
         Class.ThreadDescriptors => return 4
+        Class.Unwind => return 5
     }
 }
 
@@ -55,6 +59,7 @@ pub fn (c: Class).text() String {
         Class.Relro => return "relro"
         Class.Writable => return "writable"
         Class.ThreadDescriptors => return "thread_descriptors"
+        Class.Unwind => return "unwind"
     }
 }
 
@@ -68,7 +73,8 @@ pub enum TlsModel implements std::Equality {
     // From the thread pointer, as ELF's local exec model: below it on
     // x86-64 (variant II), after its 16-byte control block on arm64.
     ThreadPointer,
-    // From the start of the template, as a Mach-O descriptor holds it.
+    // From the start of the template, as a Mach-O descriptor and Windows'
+    // code hold it.
     Template,
 }
 
@@ -99,6 +105,25 @@ pub fn elf_format() Format {
     return Format{ segments: own segments, base: 0x400000, .. }
 }
 
+// An executable for Windows: its headers and read-only data, code, unwind
+// table and writable data, each a section of its file. No writer makes one
+// yet: it has the thread callbacks to place and the unwind rows to sort.
+pub fn coff_format() Format {
+    var segments = List<SegmentSpec>.new()
+    segments->push(SegmentSpec{ classes: List<Class>.from([Class.ReadOnly]), .. })
+    segments->push(SegmentSpec{ classes: List<Class>.from([Class.Code]), .. })
+    segments->push(SegmentSpec{ classes: List<Class>.from([Class.Unwind]), optional: true })
+    segments->push(SegmentSpec{ classes: List<Class>.from([Class.Writable]), optional: true })
+    return Format{
+        segments: own segments,
+        base: 0x1_4000_0000,
+        whole_pages: true,
+        tls: TlsModel.Template,
+        imports: true,
+        ..
+    }
+}
+
 pub const NO_FIXUP: u32 = u32.MAX
 const NO_SEGMENT: u32 = u32.MAX
 
@@ -111,6 +136,8 @@ pub struct Placed {
     pub first_fixup: u32 = NO_FIXUP,
     pub live: bool = false,
     alignment_log: u8 = 0,
+    // The next section of its group, the last's being the first.
+    peer: u32 = 0,
     // Its merged strings, when a reference split it into them.
     pub strings: ?Pieces = null,
 }
@@ -177,17 +204,28 @@ pub struct Layout {
     pieces: List<Piece> = List<Piece>.new(),
     pub init_arrays: List<SectionRef> = List<SectionRef>.new(),
     pub fini_arrays: List<SectionRef> = List<SectionRef>.new(),
+    // In input order, not that of their priorities.
+    pub thread_callbacks: List<SectionRef> = List<SectionRef>.new(),
     pub segments: List<Segment> = List<Segment>.new(),
     // Each class's segment in `format`, `NO_SEGMENT` where it has none.
-    class_segments: [5]u32 = [NO_SEGMENT, NO_SEGMENT, NO_SEGMENT, NO_SEGMENT, NO_SEGMENT],
-    pub reserved: [5]Reserve = [
+    class_segments: [6]u32 = [
+        NO_SEGMENT,
+        NO_SEGMENT,
+        NO_SEGMENT,
+        NO_SEGMENT,
+        NO_SEGMENT,
+        NO_SEGMENT,
+    ],
+    pub reserved: [6]Reserve = [
+        Reserve{ .. },
         Reserve{ .. },
         Reserve{ .. },
         Reserve{ .. },
         Reserve{ .. },
         Reserve{ .. },
     ],
-    pub ranges: [5]ClassRange = [
+    pub ranges: [6]ClassRange = [
+        ClassRange{ .. },
         ClassRange{ .. },
         ClassRange{ .. },
         ClassRange{ .. },
@@ -195,8 +233,8 @@ pub struct Layout {
         ClassRange{ .. },
     ],
     pub tls: ?Tls = null,
-    boundaries: [7]u64 = [0, 0, 0, 0, 0, 0, 0],
-    has_boundary: [7]bool = [false, false, false, false, false, false, false],
+    boundaries: [9]u64 = [0, 0, 0, 0, 0, 0, 0, 0, 0],
+    has_boundary: [9]bool = [false, false, false, false, false, false, false, false, false],
     // Whether a live body has a PC-table row.
     pc_rows: bool = false,
     pub imports: List<Import> = List<Import>.new(),
@@ -329,6 +367,8 @@ fn Layout.build(l: Link, b: Bound, entry: SymbolRef, format: own Format) Layout!
     }
     let pointer: u16 = pointer_fixup(machine.target.arch)
     var queue = List<SectionRef>.new()
+    // The first section of each of an object's groups.
+    var heads = List<u32>.new()
     for fi in 0..<b.objects.len() {
         let o: ObjectRef = b.objects[fi].object
         let sections: []image::Section = l.sections(o)
@@ -364,8 +404,21 @@ fn Layout.build(l: Link, b: Bound, entry: SymbolRef, format: own Format) Layout!
             lay.fixup_links[fixup_base + i] = p.first_fixup
             p.first_fixup = u32(i)
         }
+        heads->clear()
+        heads->append(List<u32>.filled(l.groups(o).len(), u32.MAX))
         for si, s in sections {
             let meta: SectionMeta = l.section_meta(o, u32(si))
+            if meta.group != null {
+                let head: u32 = heads[usize(meta.group)]
+                if head == u32.MAX {
+                    heads[usize(meta.group)] = u32(si)
+                    lay.sections_placed[base + si].peer = u32(si)
+                } else {
+                    let first: usize = base + usize(head)
+                    lay.sections_placed[base + si].peer = lay.sections_placed[first].peer
+                    lay.sections_placed[first].peer = u32(si)
+                }
+            }
             var class = Class.ReadOnly
             match s.permissions {
                 image::Permissions.Code => class = Class.Code
@@ -387,6 +440,9 @@ fn Layout.build(l: Link, b: Bound, entry: SymbolRef, format: own Format) Layout!
                     ) {
                         class = Class.Relro
                     }
+                    if meta.unwind {
+                        class = Class.Unwind
+                    }
                 }
                 // Of a target whose loader has unwind tables.
                 image::Permissions.Frames => return LinkError.UnsupportedObject
@@ -397,10 +453,10 @@ fn Layout.build(l: Link, b: Bound, entry: SymbolRef, format: own Format) Layout!
             }
             let ref = SectionRef{ object: u32(fi), section: u32(si) }
             if meta.array != null {
-                if meta.array == ArrayKind.Init {
-                    lay.init_arrays->push(ref)
-                } else {
-                    lay.fini_arrays->push(ref)
+                match meta.array {
+                    ArrayKind.Init => lay.init_arrays->push(ref)
+                    ArrayKind.Fini => lay.fini_arrays->push(ref)
+                    ArrayKind.ThreadCallback => lay.thread_callbacks->push(ref)
                 }
                 lay->mark(mut queue, ref)
             }
@@ -453,12 +509,11 @@ fn (lay: mut Layout)->visit(
     let fixups: []image::Fixup = l.fixups(o)
     let s: image::Section = sections[usize(ref.section)]
     let pi: usize = lay.placed_index(ref.object, ref.section)
-    let group: ?u32 = l.section_meta(o, ref.section).group
-    if group != null {
-        for si in 0..<sections.len() {
-            if l.section_meta(o, u32(si)).group == group {
-                lay->mark(mut queue, SectionRef{ object: ref.object, section: u32(si) })
-            }
+    if l.section_meta(o, ref.section).group != null {
+        var peer: u32 = lay.sections_placed[pi].peer
+        for peer != ref.section {
+            lay->mark(mut queue, SectionRef{ object: ref.object, section: peer })
+            peer = lay.placed(ref.object, peer).peer
         }
     }
     var ri: u32 = lay.sections_placed[pi].first_fixup
@@ -795,6 +850,10 @@ fn (lay: mut Layout)->place_tls(l: Link, b: Bound, k: usize) !LinkError {
 // after `headers` bytes at the start of the first, and each class's reserve
 // after it.
 pub fn (lay: mut Layout)->arrange(l: Link, b: Bound, headers: u64) !LinkError {
+    // Of a target whose writer places them.
+    if lay.thread_callbacks.len() != 0 {
+        return LinkError.UnsupportedObject
+    }
     for fi in 0..<b.objects.len() {
         let sections: []image::Section = l.sections(b.objects[fi].object)
         for si, s in sections {
@@ -1122,7 +1181,10 @@ pub fn (lay: mut Layout)->fill(l: Link, b: Bound, writer: mut FixupWriter) !Link
                 }
                 let ref = SymbolRef{ object: u32(fi), symbol: rel.symbol }
                 let value: Value = b.resolve(l, ref)
-                let place: u64 = lay.segments[k].addr + field
+                var place: u64 = lay.segments[k].addr + field
+                if image_relative(lay.arch, rel.kind) {
+                    place = lay.format.base
+                }
                 let f = usize(field)
                 let w = usize(width)
                 let first: u32
@@ -1189,6 +1251,14 @@ pub fn (lay: mut Layout)->fill(l: Link, b: Bound, writer: mut FixupWriter) !Link
                 }
             }
         }
+    }
+}
+
+// Whether a fixup counts from the image's start, not from its own place.
+fn image_relative(arch: target::Arch, kind: u16) bool {
+    match arch {
+        target::Arch.X8664 => return kind == abi::X86Fixup.ImageRel32.tag()
+        target::Arch.Arm64, target::Arch.Wasm => return false
     }
 }
 

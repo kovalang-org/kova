@@ -1694,6 +1694,7 @@ UNIT_TEST_FILES = (
     'src/image/wire.test.kova',
     'src/io_reach.test.kova',
     'src/iterator_captures.test.kova',
+    'src/link/coff_object.test.kova',
     'src/link/elf_keep.test.kova',
     'src/link/elf_layout.test.kova',
     'src/link/elf_relocatable.test.kova',

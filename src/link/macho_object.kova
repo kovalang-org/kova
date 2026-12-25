@@ -288,17 +288,6 @@ fn macho_c_symbols(file: []u8) List<ExternalSymbol>!LinkError {
     return out
 }
 
-// One object's rows before they join its source: spans name the source's
-// bytes.
-struct MachoRows {
-    sections: List<image::Section> = List<image::Section>.new(),
-    section_metas: List<SectionMeta> = List<SectionMeta>.new(),
-    symbols: List<image::Symbol> = List<image::Symbol>.new(),
-    symbol_metas: List<SymbolMeta> = List<SymbolMeta>.new(),
-    fixups: List<image::Fixup> = List<image::Fixup>.new(),
-    refused: ?String = null,
-}
-
 // Reads the Mach-O object of `size` bytes at `base` of `source`, whose
 // `c_scope` spells `C` and `macho_scope` `Mach-O`, and appends it as the
 // source's next fragment.
@@ -310,32 +299,8 @@ pub fn (l: mut Link)->read_macho(
     size: usize,
 ) u32!LinkError {
     let pool: []u8 = l.sources[usize(source)].packet.pool()
-    let rows: MachoRows = try macho_rows(pool[base..<(base + size)], base, c_scope, macho_scope)
-    let src: mut Source = mut l.sources[usize(source)]
-    let refused: ?image::Span
-    if rows.refused != null {
-        let made: image::Span!image::WireError = src.packet->append_bytes(rows.refused)
-        if made.error != null {
-            return LinkError.InvalidObject
-        }
-        refused = made
-    } else {
-        refused = null
-    }
-    let inlined = List<[32]u8>.new()
-    let added: u32!image::WireError = src.packet.rows->append_fragment(
-        rows.sections,
-        rows.symbols,
-        rows.fixups,
-        inlined,
-        false,
-    )
-    if added.error != null {
-        return LinkError.InvalidObject
-    }
-    let groups = List<image::Span>.new()
-    src->push_meta(rows.section_metas, rows.symbol_metas, groups, refused)
-    return added
+    let rows: ObjectRows = try macho_rows(pool[base..<(base + size)], base, c_scope, macho_scope)
+    return try l.sources[usize(source)]->append_object(rows)
 }
 
 fn sorted_unique(xs: mut List<u64>, from: usize) {
@@ -387,13 +352,13 @@ fn macho_rows(
     base: usize,
     c_scope: image::Span,
     macho_scope: image::Span,
-) MachoRows!LinkError {
+) ObjectRows!LinkError {
     var parsed: MachoParsed = try parse_macho(file)
     if parsed.cpu != CPU_TYPE_ARM64 || parsed.filetype != MH_OBJECT {
         return LinkError.InvalidObject
     }
     let subsections: bool = (parsed.flags & MH_SUBSECTIONS_VIA_SYMBOLS) != 0
-    var out = MachoRows{ .. }
+    var out = ObjectRows{ .. }
     var starts = List<u64>.new()
     // Each kept section's pieces: from its start and each symbol in it.
     for ordinal in 0..<parsed.sections.len() {
@@ -773,7 +738,7 @@ fn macho_rows(
                     || usize(symbolnum) > parsed.sections.len()
                 ) {
                     if out.refused == null {
-                        out.refused = "${RELOC_NAMES[usize(kind)]} by section"
+                        out.refused = "the relocation `${RELOC_NAMES[usize(kind)]}` by section"
                     }
                     continue
                 }
@@ -891,9 +856,9 @@ fn macho_rows(
                 // Refused when the object is linked, by name.
                 if out.refused == null {
                     if pending_subtrahend != null {
-                        out.refused = "ARM64_RELOC_SUBTRACTOR"
+                        out.refused = "the relocation `ARM64_RELOC_SUBTRACTOR`"
                     } else {
-                        out.refused = RELOC_NAMES[usize(kind)].clone()
+                        out.refused = "the relocation `${RELOC_NAMES[usize(kind)]}`"
                     }
                 }
                 continue

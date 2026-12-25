@@ -543,6 +543,30 @@ pub fn make_index(
     compiler: [32]u8,
     io: std::Io,
 ) List<u8>!LinkError {
+    var heaps = List<List<String>>.new()
+    match m.target.os {
+        target::Os.Linux => {
+            heaps->push(m.static_inputs(mode, backend, false))
+            heaps->push(m.static_inputs(mode, backend, true))
+        }
+        target::Os.Macos => heaps->push(m.static_inputs(mode, backend, false))
+        // No runtime is installed for Windows yet: `index_heaps` takes the
+        // archives of one.
+        target::Os.Windows, target::Os.Browser => return LinkError.UnsupportedObject
+    }
+    return try index_heaps(bin, m, heaps, compiler, io)
+}
+
+// The index of what programs for `m` link under `bin` with the first of
+// `heaps`, their inputs in binding order, and with the second, the checking
+// heap's, if there is one.
+fn index_heaps(
+    bin: String,
+    m: Machine,
+    heaps: []List<String>,
+    compiler: [32]u8,
+    io: std::Io,
+) List<u8>!LinkError {
     var out = List<u8>.new()
     out->append(INDEX_MAGIC)
     out->append(compiler)
@@ -554,20 +578,11 @@ pub fn make_index(
     // itself included: their encodings are shared, never their binding
     // order or section masks.
     var pool = Map<String, u32>.new()
-    let two_heaps: bool
-    match m.target.os {
-        target::Os.Linux => two_heaps = true
-        target::Os.Macos => two_heaps = false
-        target::Os.Windows, target::Os.Browser => return LinkError.UnsupportedObject
-    }
-    for checked in [false, true] {
-        if checked && !two_heaps {
-            break
-        }
-        if checked {
+    for i, paths in heaps {
+        if i == 1 {
             set32(mut out, header + 4, u64(out.len()))
         }
-        try write_heap(bin, m, mode, backend, checked, mut pool, mut out, io)
+        try write_heap(bin, m, paths, mut pool, mut out, io)
     }
     set32(mut out, header, u64(out.len()))
     return out
@@ -603,28 +618,25 @@ fn (h: HeapNames).has(scope: []u8, spelling: []u8) bool {
 fn write_heap(
     bin: String,
     m: Machine,
-    mode: host::Runtime,
-    backend: host::IoBackend,
-    checked: bool,
+    paths: []String,
     pool: mut Map<String, u32>,
     out: mut List<u8>,
     io: std::Io,
 ) !LinkError {
-    let paths: List<String> = m.static_inputs(mode, backend, checked)
     var sizes = List<u64>.new()
     var archives = List<List<u8>>.new()
     // The start file, encoded as `decode` reads it: musl's on Linux, none on
-    // macOS.
+    // macOS and Windows.
     var crt = List<u8>.new()
     let crt_count: u32
     match m.target.os {
         target::Os.Linux => crt_count = 1
-        target::Os.Macos => {
+        target::Os.Macos, target::Os.Windows => {
             crt->append(MAGIC)
             put_count(mut crt, 0)
             crt_count = 0
         }
-        target::Os.Windows, target::Os.Browser => return LinkError.UnsupportedObject
+        target::Os.Browser => return LinkError.UnsupportedObject
     }
     for k, path in paths {
         let bytes: List<u8> = try read_installed(bin, path, io)
@@ -872,9 +884,9 @@ fn (l: Link).index_record(o: ObjectRef) List<u8>!LinkError {
 }
 
 // What each section of the bound runtime reaches, node zero (the stand-in)
-// reaching the unconditional roots. Groups and multiply-defined names stay
-// whole; the final link still selects groups, binds weak names, collects
-// garbage and merges strings, as on any closure.
+// reaching the unconditional roots. Groups that several objects may have and
+// multiply-defined names stay whole; the final link still selects groups,
+// binds weak names, collects garbage and merges strings, as on any closure.
 struct IndexGraph {
     // Each object's first node.
     base: List<usize>,
@@ -926,9 +938,25 @@ fn IndexGraph.of(l: Link, b: Bound) IndexGraph!LinkError {
             from->push(0)
             to->push(entry)
         }
+        let groups: []image::Span = l.groups(o)
+        // The first section of each group.
+        var heads = List<?usize>.filled(groups.len(), null)
         for si in 0..<l.sections(o).len() {
             let meta: SectionMeta = l.section_meta(o, u32(si))
-            if meta.retain || meta.array != null || meta.group != null {
+            var root: bool = meta.retain || meta.array != null
+            if meta.group != null {
+                let group = usize(meta.group)
+                let head: ?usize = heads[group]
+                if groups[group].len != 0 {
+                    root = true
+                } else if head == null {
+                    heads[group] = base + si
+                } else {
+                    from->append([head, base + si])
+                    to->append([base + si, head])
+                }
+            }
+            if root {
                 from->push(0)
                 to->push(base + si)
             }

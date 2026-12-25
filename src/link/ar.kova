@@ -1,12 +1,13 @@
 //! An archive's symbol index, for the static linker: GNU's (`/`, big-endian
-//! offsets, ELF members), as the pinned Linux bundles are written, or BSD's
-//! (`__.SYMDEF`, little-endian, Mach-O members), as `ranlib` and Zig's
-//! archiver write them for macOS. Members are read lazily, by offset;
-//! filenames (including long ones) are immaterial.
+//! offsets), as the pinned Linux bundles and LLVM's libraries of COFF objects
+//! are written, or BSD's (`__.SYMDEF`, little-endian, Mach-O members), as
+//! `ranlib` and Zig's archiver write them for macOS. Members are read lazily,
+//! by offset; filenames (including long ones) are immaterial.
 
 import std
 import std::math
 import kova_compiler::image
+import kova_compiler::target
 
 // A name in an archive's index, in the archive's bytes, and the offset of
 // the member that defines it.
@@ -19,8 +20,8 @@ pub struct IndexEntry {
 
 pub struct Archive {
     pub source: u32,
-    // Whether members are ELF objects (a GNU index); else Mach-O.
-    pub elf: bool,
+    // Whether the index is GNU's; else BSD's.
+    pub gnu: bool,
     // Grouped in physical member order.
     pub index: List<IndexEntry>,
     // The archive's own bytes, the start of its source's pool: what the
@@ -152,8 +153,8 @@ pub fn archive_index(file: []u8, source: u32) Archive!LinkError {
     let table: ArMember = try member_at(file, 8)
     let name = String.over(file[table.name_start..<(table.name_start + table.name_len)])
     var index = List<IndexEntry>.new()
-    let elf: bool = name == "/"
-    if elf {
+    let gnu: bool = name == "/"
+    if gnu {
         try gnu_index(file, table, mut index)
     } else {
         try bsd_index(file, name, table, mut index)
@@ -162,7 +163,7 @@ pub fn archive_index(file: []u8, source: u32) Archive!LinkError {
     index->sort_by(fn(a: IndexEntry, b: IndexEntry) bool {
         return a.member < b.member
     })
-    return Archive{ source: source, elf: elf, index: own index, len: file.len(), .. }
+    return Archive{ source: source, gnu: gnu, index: own index, len: file.len(), .. }
 }
 
 fn span(start: usize, len: usize) image::Span {
@@ -297,27 +298,26 @@ pub fn (l: mut Link)->read_member(archive: u32, offset: u64) u32!LinkError {
     }
     let file: []u8 = l.sources[usize(source)].packet.pool()[0..<l.archives[usize(archive)].len]
     let m: ArMember = try member_at(file, off)
-    if !l.archives[usize(archive)].elf {
-        if l.archives[usize(archive)].macho_scope == null {
-            let made: image::Span!image::WireError = l.sources[usize(source)].packet->append_bytes(
-                MACHO_SCOPE,
-            )
-            if made.error != null {
-                return LinkError.InvalidObject
-            }
-            l.archives[usize(archive)].macho_scope = made
+    let c_scope: image::Span = l.archives[usize(archive)].c_scope ?? image::Span{ .. }
+    if l.archives[usize(archive)].gnu {
+        if l.machine.target.object_format() == target::ObjectFormat.Coff {
+            return try l->read_coff(source, c_scope, m.body, m.size)
         }
-        return try l->read_macho(
-            source,
-            l.archives[usize(archive)].c_scope ?? image::Span{ .. },
-            l.archives[usize(archive)].macho_scope ?? image::Span{ .. },
-            m.body,
-            m.size,
-        )
+        return try l->read_elf(source, c_scope, m.body, m.size)
     }
-    return try l->read_elf(
+    if l.archives[usize(archive)].macho_scope == null {
+        let made: image::Span!image::WireError = l.sources[usize(source)].packet->append_bytes(
+            MACHO_SCOPE,
+        )
+        if made.error != null {
+            return LinkError.InvalidObject
+        }
+        l.archives[usize(archive)].macho_scope = made
+    }
+    return try l->read_macho(
         source,
-        l.archives[usize(archive)].c_scope ?? image::Span{ .. },
+        c_scope,
+        l.archives[usize(archive)].macho_scope ?? image::Span{ .. },
         m.body,
         m.size,
     )

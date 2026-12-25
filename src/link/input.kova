@@ -7,8 +7,8 @@ import kova_compiler::image
 
 // Why a link refuses its inputs. The first group are faults in what it was
 // given; the rest are the issues a build reports by name, as the linker
-// would: an undefined or duplicate name, a relocation the writer doesn't
-// encode, code past a direct branch's reach.
+// would: an undefined or duplicate name, what an input asks for that this
+// linker doesn't have, code past a direct branch's reach.
 pub enum LinkError implements std::Error, std::Equality {
     InvalidObject,
     UnsupportedObject,
@@ -23,10 +23,10 @@ pub enum LinkError implements std::Error, std::Equality {
         scope: String,
         spelling: String,
     },
-    // An input object needs a relocation the writer doesn't encode, by its
-    // ELF name.
-    UnsupportedRelocation {
-        name: String,
+    // An input object needs what this linker doesn't have, as a relocation the
+    // writer doesn't encode: "the relocation `R_X86_64_GOTPCREL`".
+    UnsupportedInput {
+        what: String,
     },
     // The code, this many bytes, is past what a direct branch spans (arm64's
     // 128 MiB): no veneers.
@@ -41,7 +41,7 @@ pub fn (e: LinkError).is_issue() bool {
     match e {
         LinkError.UndefinedSymbol,
         LinkError.DuplicateSymbol,
-        LinkError.UnsupportedRelocation,
+        LinkError.UnsupportedInput,
         LinkError.BranchRange => return true
         _ => return false
     }
@@ -59,18 +59,22 @@ fn (r: Run).end() usize {
 pub enum ArrayKind implements std::Equality {
     Init,
     Fini,
+    // The functions Windows calls as the process and each thread start and
+    // end (`.CRT$XL…`), by its name's last letters as the priority.
+    ThreadCallback,
 }
 
 pub fn (k: ArrayKind).text() String {
-    if k == ArrayKind.Init {
-        return "init"
+    match k {
+        ArrayKind.Init => return "init"
+        ArrayKind.Fini => return "fini"
+        ArrayKind.ThreadCallback => return "thread_callback"
     }
-    return "fini"
 }
 
 // A section's file-link metadata; every field's default is generated code's.
 pub struct SectionMeta implements std::Equality {
-    // The COMDAT group it belongs to, by the object's group number.
+    // The group of sections it is kept with, by the object's group number.
     pub group: ?u32 = null,
     pub array: ?ArrayKind = null,
     // An array's priority, from its section name (`.init_array.101`).
@@ -79,6 +83,9 @@ pub struct SectionMeta implements std::Equality {
     pub string_unit: ?u32 = null,
     // Mach-O's descriptors of thread-local variables, kept together.
     pub thread_descriptors: bool = false,
+    // Rows of Windows' table of unwind information, which a writer keeps
+    // together and sorts.
+    pub unwind: bool = false,
     // Kept by a link that leaves out what nothing reaches.
     pub retain: bool = false,
 }
@@ -116,8 +123,8 @@ struct ObjectMeta {
     sections: Run = Run{ .. },
     symbols: Run = Run{ .. },
     groups: Run = Run{ .. },
-    // The ELF name of a relocation the writer doesn't encode, in the
-    // source's bytes: the object is refused if it is linked.
+    // What the object needs that this linker doesn't have, in the source's
+    // bytes: the object is refused if it is linked.
     refused: ?image::Span = null,
 }
 
@@ -308,7 +315,9 @@ pub fn (l: Link).symbol_meta(o: ObjectRef, symbol: u32) SymbolMeta {
     return s.symbol_metas[usize(run.start) + usize(symbol)]
 }
 
-// The object's COMDAT group signatures, by group number.
+// The object's groups of sections kept together, by number: each group's name,
+// of which only the first object's is linked, or empty for one that competes
+// with none.
 pub fn (l: Link).groups(o: ObjectRef) []image::Span in l {
     let s: Source = l.sources[usize(o.source)]
     let run: Run = s.meta(o.fragment).groups
@@ -346,4 +355,44 @@ fn (s: mut Source)->push_meta(
     s.symbol_metas->append(symbols)
     s.groups->append(groups)
     s.metas->push(meta)
+}
+
+// One object's rows before they join its source: spans name the source's
+// bytes.
+struct ObjectRows {
+    sections: List<image::Section> = List<image::Section>.new(),
+    section_metas: List<SectionMeta> = List<SectionMeta>.new(),
+    symbols: List<image::Symbol> = List<image::Symbol>.new(),
+    symbol_metas: List<SymbolMeta> = List<SymbolMeta>.new(),
+    fixups: List<image::Fixup> = List<image::Fixup>.new(),
+    groups: List<image::Span> = List<image::Span>.new(),
+    // See `ObjectMeta`.
+    refused: ?String = null,
+}
+
+// Appends an object as the source's next fragment; returns its number.
+fn (s: mut Source)->append_object(rows: ObjectRows) u32!LinkError {
+    let refused: ?image::Span
+    if rows.refused != null {
+        let made: image::Span!image::WireError = s.packet->append_bytes(rows.refused)
+        if made.error != null {
+            return LinkError.InvalidObject
+        }
+        refused = made
+    } else {
+        refused = null
+    }
+    let inlined = List<[32]u8>.new()
+    let added: u32!image::WireError = s.packet.rows->append_fragment(
+        rows.sections,
+        rows.symbols,
+        rows.fixups,
+        inlined,
+        false,
+    )
+    if added.error != null {
+        return LinkError.InvalidObject
+    }
+    s->push_meta(rows.section_metas, rows.symbol_metas, rows.groups, refused)
+    return added
 }
