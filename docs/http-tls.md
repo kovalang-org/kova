@@ -11,6 +11,7 @@ aliases: [http, https, tls, ssl, server, client, router, routes, handler, reques
 - [Routes](#routes): Register handlers on `http::Routes<A>`; each borrows the app.
 - [Cookies](#cookies): Read request cookies and add response cookies.
 - [JSON Bodies](#json-bodies): Decode bounded JSON bodies and return JSON responses.
+- [Compressed Answers](#compressed-answers): Send an answer as gzip or zstd to a client that takes it.
 - [Streaming](#streaming): Own a request to open a streaming response.
 - [Serving](#serving): Use `http::serve` with a listener and a shutdown stop.
 - [Testing Handlers](#testing-handlers): Call a handler through its routes with `httptest::call`.
@@ -131,6 +132,24 @@ pub fn create_item(req: mut http::Request, _: u8, io: std::Io) http::Response!st
     return http::Response.json(201, item)
 }
 ```
+
+## Compressed Answers
+
+```kova
+import std
+import std::http
+
+pub fn catalogue(req: http::Request, items: List<String>, _: std::Io) http::Response!std::IoError {
+    return http::Response.json(200, items).compressed(req)
+}
+```
+
+- `.compressed(req)` sends the answer as gzip or zstd if the request's Accept-Encoding takes it and it gets smaller. Nothing is compressed without the call: there is no switch for a whole server. Headers can be set before the call or after it.
+- `std` sets Content-Encoding and adds `vary: accept-encoding`. It leaves a body under 1 KiB plain, and one that is coded already, partial (206), beside a digest header, or of a type with its own compression, as `image/png`.
+- **Not for a secret beside text a request can choose**, as a CSRF token in a page that repeats the search term: the size of the answer tells of the secret.
+- A strong `etag` goes out weak, `W/"7"`, when the answer is compressed. If the handler answers 304, use a weak tag throughout and call `.compressed(req)` on the 304 too, for its `vary`.
+- Compressing is computation in the server's own thread: 1 MiB of JSON takes 2 to 3 ms, while other connections on that thread wait. Send an answer of several MB as a stream.
+- `http::Stream.open_compressed(own req, status, headers, io)` in place of `open` compresses a stream, as gzip. Each `write` still goes out at once, so put a `std::BufferedWriter` in front of small ones: line by line, a file can come out larger than plain. An open one holds about 340 KB.
 
 ## Streaming
 

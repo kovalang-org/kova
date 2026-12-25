@@ -47,6 +47,7 @@ To update, select a fixed [Debian snapshot](https://snapshot.debian.org/) of `ma
 | Tasks, publication and child detach | `task,child-pid-detach` |
 | Task scheduling, group cancellation, deadlines or simulated ordering ([opt-in stress matrix](tasks-matrix/README.md)) | `tasks` |
 | Epoll I/O, workers and resolver | `epoll` |
+| Compressed HTTP answers read by zlib, and no encoder in a server without them | `http-compressed` |
 | Stand-in ELF, runtime archive closure and execution | `static-runtime` |
 | Written ELF function symbols | `static-symbols` |
 | Constants' read-only storage, one copy per program | `static-constants` |

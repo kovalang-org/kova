@@ -1,0 +1,306 @@
+import std
+import std::gzip
+import std::http
+import std::net
+import std::testing
+import std::time
+
+struct App {
+    // What the handlers saw.
+    notes: std::Mutex<List<String>>,
+    // Requested once a write of `flood` has failed.
+    failed: std::Stop,
+}
+
+fn (app: App).note(what: String) {
+    lock mut app.notes {
+        app.notes->push(what.clone())
+    }
+}
+
+fn routes() http::Routes<App> {
+    var table = http::Routes<App>.new()
+    table->add(http::Method.Get, "/lines", lines)
+    table->add(http::Method.Get, "/text", text)
+    table->add(http::Method.Get, "/stopped", stopped)
+    table->add(http::Method.Get, "/flood", flood)
+    table->add(http::Method.Get, "/ticks", ticks)
+    return table
+}
+
+fn opened(req: own http::Request, io: std::Io) http::Stream!std::IoError {
+    return try http::Stream.open_compressed(own req, 200, http::Headers.new(), io)
+}
+
+// 2,000 small writes, each sent by itself.
+fn lines(req: own http::Request, _: App, io: std::Io) http::Response!std::IoError {
+    var out: http::Stream = try opened(own req, io)
+    for i in 0..<2000 {
+        try out->write("${i}\n", io)
+    }
+    return try (own out).finish(io)
+}
+
+fn words(size: usize) String {
+    var out: String = "a catalogue of teas and pots, ".repeat(size / 30 + 1)
+    out->keep_first(size)
+    return out
+}
+
+fn text(req: http::Request, _: App, _: std::Io) http::Response!std::IoError {
+    return http::Response.text(200, words(5000)).compressed(req)
+}
+
+// A write whose `io` has stopped. Nothing may follow it: the encoder is gone, and plain bytes would
+// come out amid the gzip ones.
+fn stopped(req: own http::Request, app: App, io: std::Io) http::Response!std::IoError {
+    var out: http::Stream = try opened(own req, io)
+    try out->write("one\n", io)
+    let stop = std::Stop.new()
+    stop.request()
+    app.note("${out->write("two\n", io.until(stop)).error == std::IoError.Cancelled}")
+    app.note("${out->write("three\n", io).error == std::IoError.Cancelled}")
+    let answer: http::Response!std::IoError = (own out).finish(io)
+    app.note("${answer.error == std::IoError.Cancelled}")
+    return std::IoError.Cancelled
+}
+
+// Bytes that don't compress, until a write fails; then the end fails as it did.
+fn flood(req: own http::Request, app: App, io: std::Io) http::Response!std::IoError {
+    var out: http::Stream = try opened(own req, io)
+    var state: u64 = 88172645463325252
+    var piece = List<u8>.new()
+    for _ in 0..<65536 {
+        state = state ^ (state << 13)
+        state = state ^ (state >> 7)
+        state = state ^ (state << 17)
+        piece->push(u8.wrap(state))
+    }
+    for {
+        let wrote: !std::IoError = out->write(piece, io)
+        if wrote.error != null {
+            app.note("${wrote.error == std::IoError.TimedOut}")
+            let answer: http::Response!std::IoError = (own out).finish(io)
+            app.note("${answer.error == wrote.error}")
+            app.failed.request()
+            return wrote.error
+        }
+    }
+}
+
+// A tick each second, until `io` stops.
+fn ticks(req: own http::Request, app: App, io: std::Io) http::Response!std::IoError {
+    var out: http::Stream = try opened(own req, io)
+    for {
+        let slept: !std::IoError = time::sleep(1s, io)
+        if slept.error != null {
+            app.note("${slept.error}")
+            return slept.error
+        }
+        try out->write("tick\n", io)
+    }
+}
+
+// What the client does once it has sent its request.
+enum Client implements std::Equality {
+    ReadsAll,
+    // Reads nothing until a write of the handler has failed.
+    Waits,
+    // Goes after two and a half seconds.
+    Leaves,
+    // Requests the shutdown after two and a half seconds, then reads all.
+    ShutsDown,
+}
+
+struct Outcome {
+    // All that the client read.
+    read: String,
+    notes: List<String>,
+    took: std::Duration,
+}
+
+fn serve_one(request: String, client: Client, io: std::Io) Outcome!std::IoError {
+    var listener = try net::Listener.open("127.0.0.1:0", io)
+    let address = "127.0.0.1:${listener.port()}"
+    let app = App{
+        notes: std::Mutex<List<String>>.new(List<String>.new()),
+        failed: std::Stop.new(),
+    }
+    let start: std::Instant = time::monotonic(io)
+    let limits = http::Limits{ write_time: 200ms, grace: 3s, .. }
+    let stop = std::Stop.new()
+    let read: String!std::IoError
+    taskgroup (io) {
+        spawn http::serve(
+            mut listener,
+            own routes(),
+            app,
+            limits,
+            stop,
+            http::report_faults_to_stderr,
+            io,
+        )
+        read = visit(address, request, client, app.failed, stop, io)
+        stop.request()
+    }
+    if read.error != null {
+        return read.error
+    }
+    var notes = List<String>.new()
+    lock app.notes {
+        for note in app.notes {
+            notes->push(note.clone())
+        }
+    }
+    return Outcome{ read: own read, notes: own notes, took: time::monotonic(io) - start }
+}
+
+fn visit(
+    address: String,
+    request: String,
+    client: Client,
+    failed: std::Stop,
+    stop: std::Stop,
+    io: std::Io,
+) String!std::IoError {
+    var conn = try net::Connection.open(address, io)
+    try conn->write(request, io)
+    var all = List<u8>.new()
+    if client == Client.Waits {
+        for !failed.requested() {
+            try time::sleep(10ms, io)
+        }
+        return ""
+    }
+    if client != Client.ReadsAll {
+        try time::sleep(2500ms, io)
+    }
+    if client == Client.Leaves {
+        return ""
+    }
+    if client == Client.ShutsDown {
+        stop.request()
+    }
+    var buf = List<u8>.filled(4096, 0)
+    for let part = try conn->read(mut buf, io) {
+        all->append(part)
+    }
+    return String.from(own all)
+}
+
+fn get(path: String, version: String, more: String) String {
+    return "GET ${path} HTTP/${version}\r\nhost: shop.test\r\naccept-encoding: gzip\r\n${more}\r\n"
+}
+
+fn unpacked(bytes: String) String {
+    let data: List<u8>!std::DecompressError = gzip::decompress(bytes, 1 << 20)
+    if data.error != null {
+        panic("the body is not whole gzip: ${data.error}")
+    }
+    return String.from(own data)
+}
+
+fn counted() String {
+    var out = ""
+    for i in 0..<2000 {
+        out->append("${i}\n")
+    }
+    return out
+}
+
+test "an HTTP/1.0 client gets the gzip bytes without chunks, up to the connection's end" (
+    sim: testing::World,
+) {
+    let got: Outcome = try serve_one(get("/lines", "1.0", ""), Client.ReadsAll, sim.io())
+    let parts: ?std::Cut = got.read.cut("\r\n\r\n")
+    if parts == null {
+        panic("no head")
+    }
+    testing::expect(
+        parts.before
+        == "HTTP/1.1 200 OK\r\nvary: accept-encoding\r\ncontent-encoding: gzip\r\nconnection: close",
+    )
+    testing::expect(unpacked(parts.after) == counted())
+    let whole: Outcome = try serve_one(get("/text", "1.0", ""), Client.ReadsAll, sim.io())
+    let sized: ?std::Cut = whole.read.cut("\r\n\r\n")
+    if sized == null {
+        panic("no head")
+    }
+    testing::expect(sized.before.contains("content-length: ${sized.after.len()}\r\n"))
+    testing::expect(unpacked(sized.after) == words(5000))
+}
+
+test "each small write is a chunk of its own, and the connection serves the next request" (
+    sim: testing::World,
+) {
+    let two = "${get("/lines", "1.1", "")}${get("/text", "1.1", "connection: close\r\n")}"
+    let got: Outcome = try serve_one(two, Client.ReadsAll, sim.io())
+    let parts: ?std::Cut = got.read.cut("\r\n\r\n")
+    if parts == null {
+        panic("no head")
+    }
+    testing::expect(parts.before.ends_with("\r\ntransfer-encoding: chunked"))
+    var rest: String = parts.after.clone()
+    var body = ""
+    var chunks: usize = 0
+    for {
+        let line: ?std::Cut = rest.cut("\r\n")
+        if line == null {
+            panic("a chunk without its size")
+        }
+        let size: usize = usize.parse_hex(line.before) ?? 0
+        if size == 0 {
+            rest = line.after[2..].clone()
+            break
+        }
+        chunks += 1
+        body->append(line.after[..<size])
+        rest = line.after[(size + 2)..].clone()
+    }
+    // One for each write, and one for the end of the gzip data.
+    testing::expect(chunks == 2001)
+    testing::expect(unpacked(body) == counted())
+    let next: ?std::Cut = rest.cut("\r\n\r\n")
+    if next == null {
+        panic("no second answer")
+    }
+    testing::expect(next.before.starts_with("HTTP/1.1 200 OK\r\n"))
+    testing::expect(unpacked(next.after) == words(5000))
+}
+
+test "after a write whose io stopped, every write and the end fail, and nothing more is sent" (
+    sim: testing::World,
+) {
+    let got: Outcome = try serve_one(get("/stopped", "1.0", ""), Client.ReadsAll, sim.io())
+    testing::expect(got.notes.len() == 3)
+    for note in got.notes {
+        testing::expect(note == "true")
+    }
+    let parts: ?std::Cut = got.read.cut("\r\n\r\n")
+    if parts == null {
+        panic("no head")
+    }
+    testing::expect(parts.after.len() > 0 && !parts.after.contains("three"))
+    testing::expect(gzip::decompress(parts.after, 1000).error == std::DecompressError.Truncated)
+}
+
+// On the real network, as the simulated one takes any number of bytes.
+test "a client that stops reading fails the write at write_time, and the end after it" (
+    io: std::Io,
+) {
+    let stuck: Outcome = try serve_one(get("/flood", "1.1", ""), Client.Waits, io)
+    testing::expect(stuck.notes.len() == 2)
+    for note in stuck.notes {
+        testing::expect(note == "true")
+    }
+}
+
+test "a client that leaves, or a shutdown past its grace, ends the stream short" (
+    sim: testing::World,
+) {
+    let gone: Outcome = try serve_one(get("/ticks", "1.1", ""), Client.Leaves, sim.io())
+    testing::expect(gone.notes.len() == 1 && gone.took < 4s)
+    let shut: Outcome = try serve_one(get("/ticks", "1.1", ""), Client.ShutsDown, sim.io())
+    testing::expect(shut.notes.len() == 1 && shut.took == 5500ms)
+    testing::expect(!shut.read.ends_with("0\r\n\r\n"))
+}

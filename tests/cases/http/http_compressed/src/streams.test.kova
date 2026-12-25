@@ -1,0 +1,192 @@
+import std
+import std::gzip
+import std::http
+import std::httptest
+import std::net
+import std::testing
+import std::time
+
+fn streams() http::Routes<bool> {
+    var table = http::Routes<bool>.new()
+    table->add(http::Method.Get, "/events", events)
+    table->add(http::Method.Get, "/nothing", nothing)
+    table->add(http::Method.Get, "/short", short)
+    table->add(http::Method.Get, "/image", image)
+    table->add(http::Method.Get, "/rows", rows)
+    return table
+}
+
+fn stream_headers() http::Headers {
+    var headers = http::Headers.new()
+    headers->put("content-type", "text/event-stream")
+    headers->put("etag", "\"7\"")
+    headers->put("accept-ranges", "bytes")
+    headers->put("vary", "origin")
+    return headers
+}
+
+// Two events, a minute apart.
+fn events(req: own http::Request, _: bool, io: std::Io) http::Response!std::IoError {
+    var out: http::Stream = try http::Stream.open_compressed(own req, 200, stream_headers(), io)
+    try out->write("data: one\n\n", io)
+    try time::sleep(1min, io)
+    try out->write("", io)
+    try out->write("data: two\n\n", io)
+    return try (own out).finish(io)
+}
+
+fn nothing(req: own http::Request, _: bool, io: std::Io) http::Response!std::IoError {
+    let out: http::Stream = try http::Stream.open_compressed(own req, 200, stream_headers(), io)
+    return try (own out).finish(io)
+}
+
+fn short(req: own http::Request, _: bool, io: std::Io) http::Response!std::IoError {
+    var out: http::Stream = try http::Stream.open_compressed(own req, 200, stream_headers(), io)
+    try out->write("data: one\n\n", io)
+    return (own out).discard()
+}
+
+fn image(req: own http::Request, _: bool, io: std::Io) http::Response!std::IoError {
+    var headers = http::Headers.new()
+    headers->put("content-type", "image/png")
+    var out: http::Stream = try http::Stream.open_compressed(own req, 200, headers, io)
+    try out->write("not really", io)
+    return try (own out).finish(io)
+}
+
+// Small writes gathered by a `BufferedWriter`, more of them than the encoder's window holds.
+fn rows(req: own http::Request, _: bool, io: std::Io) http::Response!std::IoError {
+    let out: http::Stream = try http::Stream.open_compressed(own req, 200, stream_headers(), io)
+    var buffered = std::BufferedWriter<http::Stream>.new(own out)
+    for i in 0..<20000 {
+        try buffered->write("row ${i}\n", io)
+    }
+    let sent: http::Stream = try (own buffered).finish(io)
+    return try (own sent).finish(io)
+}
+
+fn call(
+    method: http::Method,
+    path: String,
+    accept: String,
+    io: std::Io,
+) httptest::Recorded!std::IoError {
+    var request = http::ClientRequest.new(method, "http://shop.test${path}")
+    request.headers->put("accept-encoding", accept)
+    return try httptest::call(streams(), false, request, io)
+}
+
+fn unpacked(bytes: String) String {
+    let data: List<u8>!std::DecompressError = gzip::decompress(bytes, 1 << 20)
+    if data.error != null {
+        panic("the body is not whole gzip: ${data.error}")
+    }
+    return String.from(own data)
+}
+
+test "a compressed stream has its headers from the start, and always goes as gzip" (
+    sim: testing::World,
+) {
+    let io: std::Io = sim.io()
+    let got: httptest::Recorded = try call(http::Method.Get, "/events", "gzip, br, zstd", io)
+    testing::expect(unpacked(got.body) == "data: one\n\ndata: two\n\n")
+    testing::expect(got.headers.first("content-encoding") == "gzip")
+    testing::expect(got.headers.first("etag") == "W/\"7\"")
+    testing::expect(got.headers.first("accept-ranges") == null)
+    var varies = ""
+    for line in got.headers.values("vary") {
+        varies->append("${line};")
+    }
+    testing::expect(varies == "origin;accept-encoding;")
+    testing::expect(got.exchange.complete && got.exchange.sent == u64(got.body.len()))
+    let head: httptest::Recorded = try call(http::Method.Head, "/events", "gzip", io)
+    testing::expect(head.headers.first("content-encoding") == "gzip" && head.body.len() == 0)
+}
+
+test "a client that doesn't take gzip, and a type that is compressed already, get it plain" (
+    sim: testing::World,
+) {
+    let io: std::Io = sim.io()
+    for accept in ["zstd", "identity", "gzip;q=0"] {
+        let got: httptest::Recorded = try call(http::Method.Get, "/events", accept, io)
+        testing::expect(got.body == "data: one\n\ndata: two\n\n")
+        testing::expect(got.headers.first("content-encoding") == null)
+        testing::expect(got.headers.first("etag") == "\"7\"")
+        testing::expect(got.headers.first("accept-ranges") == "bytes")
+    }
+    let got: httptest::Recorded = try call(http::Method.Get, "/image", "gzip", io)
+    testing::expect(got.body == "not really")
+    testing::expect(got.headers.first("vary") == "accept-encoding")
+}
+
+test "a stream with no write is whole gzip of nothing; a long one decodes to all its rows" (
+    sim: testing::World,
+) {
+    let io: std::Io = sim.io()
+    let empty: httptest::Recorded = try call(http::Method.Get, "/nothing", "gzip", io)
+    testing::expect(empty.body.len() > 0 && unpacked(empty.body) == "")
+    let long: httptest::Recorded = try call(http::Method.Get, "/rows", "gzip", io)
+    let all: String = unpacked(long.body)
+    testing::expect(all.starts_with("row 0\nrow 1\n") && all.ends_with("\nrow 19999\n"))
+    testing::expect(all.count("\n") == 20000)
+    testing::expect(long.body.len() < all.len() / 2)
+}
+
+// What a client of `/events` and then `/short` saw.
+struct Seen {
+    first: std::Duration,
+    second: std::Duration,
+    cut_short: bool,
+}
+
+fn watch(port: u16, io: std::Io) Seen!std::IoError {
+    let client = http::Client.new(http::ClientConfig.standard())
+    var request = http::ClientRequest.new(http::Method.Get, "http://127.0.0.1:${port}/events")
+    request.headers->put("accept-encoding", "gzip")
+    let start: std::Instant = time::monotonic(io)
+    var answer: http::ClientResponse = try client.send(request, io)
+    answer.body->keep_compressed()
+    var lines = std::BufferedReader<gzip::Reader<http::Body>>.new(
+        gzip::Reader<http::Body>.new(own answer.body, 1000),
+    )
+    testing::expect(try lines->read_line(100, io) == "data: one")
+    let first: std::Duration = time::monotonic(io) - start
+    testing::expect(try lines->read_line(100, io) == "")
+    testing::expect(try lines->read_line(100, io) == "data: two")
+    let second: std::Duration = time::monotonic(io) - start
+    request.url = "http://127.0.0.1:${port}/short"
+    var short_answer: http::ClientResponse = try client.send(request, io)
+    short_answer.body->keep_compressed()
+    let cut: String!std::IoError = short_answer.body->read_all(1000, io)
+    return Seen{ first: first, second: second, cut_short: cut.error != null }
+}
+
+test "each write arrives, and decodes, before the next one; a discarded stream ends short" (
+    sim: testing::World,
+) {
+    let io: std::Io = sim.io()
+    var listener = try net::Listener.open("127.0.0.1:0", io)
+    let port: u16 = listener.port()
+    let table: http::Routes<bool> = streams()
+    let app = false
+    let stop = std::Stop.new()
+    let seen: Seen!std::IoError
+    taskgroup (io) {
+        spawn http::serve(
+            mut listener,
+            table,
+            app,
+            http::Limits{ .. },
+            stop,
+            http::report_faults_to_stderr,
+            io,
+        )
+        seen = watch(port, io.within(5min))
+        stop.request()
+    }
+    if seen.error != null {
+        panic("${seen.error}")
+    }
+    testing::expect(seen.first < 1s && seen.second >= 1min)
+    testing::expect(seen.cut_short)
+}

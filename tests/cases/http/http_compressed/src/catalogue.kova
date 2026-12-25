@@ -1,0 +1,113 @@
+// A catalogue whose answers are compressed, one handler for each thing an answer may be.
+import std
+import std::http
+
+pub fn routes() http::Routes<bool> {
+    var table = http::Routes<bool>.new()
+    table->add(http::Method.Get, "/text/{size}", text)
+    table->add(http::Method.Get, "/plain", plain)
+    table->add(http::Method.Get, "/header/{name}", with_header)
+    table->add(http::Method.Get, "/status/{status}", with_status)
+    table->add(http::Method.Get, "/noise", noise)
+    table->add(http::Method.Get, "/helper", with_helper)
+    table->add(http::Method.Get, "/fails", fails)
+    table->add(http::Method.Get, "/bad-header", bad_header)
+    table->add(http::Method.Get, "/bad-json", bad_json)
+    table->add(http::Method.Get, "/items", items)
+    return table
+}
+
+// `size` bytes that compress well.
+pub fn words(size: usize) String {
+    var out: String = "a catalogue of teas and pots, ".repeat(size / 30 + 1)
+    out->keep_first(size)
+    return out
+}
+
+fn text(req: http::Request, _: bool, _: std::Io) http::Response!std::IoError {
+    let size: usize = usize.parse(req.parameter("size")) ?? 0
+    return http::Response.text(200, words(size)).compressed(req)
+}
+
+fn plain(_: http::Request, _: bool, _: std::Io) http::Response!std::IoError {
+    return http::Response.text(200, words(5000))
+}
+
+// Puts the header `name` with the query's `value`: before the call, or after it with `late`.
+fn with_header(req: http::Request, _: bool, _: std::Io) http::Response!std::IoError {
+    let value: String = req.query.first("value") ?? ""
+    var answer = http::Response.text(200, words(5000))
+    if req.query.first("late") != null {
+        answer = (own answer).compressed(req)
+        answer.headers->put(req.parameter("name"), value)
+        return answer
+    }
+    answer.headers->put(req.parameter("name"), value)
+    return (own answer).compressed(req)
+}
+
+fn with_status(req: http::Request, _: bool, _: std::Io) http::Response!std::IoError {
+    let status: u16 = u16.parse(req.parameter("status")) ?? 0
+    if status == 204 || status == 304 {
+        return http::Response.empty(status).compressed(req)
+    }
+    var answer: http::Response = http::Response.text(200, words(5000)).compressed(req)
+    answer.status = status
+    return answer
+}
+
+// Bytes no format makes smaller: a generator's, xorshift64.
+fn noise(req: http::Request, _: bool, _: std::Io) http::Response!std::IoError {
+    var bytes = List<u8>.new()
+    var state: u64 = 88172645463325252
+    for _ in 0..<4096 {
+        state = state ^ (state << 13)
+        state = state ^ (state >> 7)
+        state = state ^ (state << 17)
+        bytes->push(u8.wrap(state))
+    }
+    var answer = http::Response.bytes(200, "application/octet-stream", bytes)
+    answer.headers->put("etag", "\"7\"")
+    return (own answer).compressed(req)
+}
+
+// A helper that knows nothing of compression sets headers after the call, and it is called twice.
+fn with_helper(req: http::Request, _: bool, _: std::Io) http::Response!std::IoError {
+    return for_everyone(http::Response.text(200, words(5000)).compressed(req)).compressed(req)
+}
+
+fn for_everyone(answer: own http::Response) http::Response {
+    var out: http::Response = own answer
+    out.headers->put("vary", "origin")
+    out.headers->put("access-control-allow-origin", "*")
+    out.headers->put("etag", "\"7\"")
+    return out
+}
+
+fn fails(req: http::Request, _: bool, _: std::Io) http::Response!std::IoError {
+    if http::Response.text(200, words(5000)).compressed(req).status == 200 {
+        return std::IoError.NotFound
+    }
+    return http::Response.empty(200)
+}
+
+fn bad_header(req: http::Request, _: bool, _: std::Io) http::Response!std::IoError {
+    var answer: http::Response = http::Response.text(200, words(5000)).compressed(req)
+    answer.headers->put("x-note", "two\nlines")
+    return answer
+}
+
+fn bad_json(req: http::Request, _: bool, _: std::Io) http::Response!std::IoError {
+    return http::Response.json(200, f64.NAN).compressed(req)
+}
+
+// The way to answer 304 where answers are compressed: a weak tag throughout.
+fn items(req: http::Request, _: bool, _: std::Io) http::Response!std::IoError {
+    let tag: String = "W/\"7\""
+    var answer = http::Response.empty(304)
+    if req.headers.first("if-none-match") != tag {
+        answer = http::Response.json(200, words(5000))
+    }
+    answer.headers->put("etag", tag)
+    return (own answer).compressed(req)
+}

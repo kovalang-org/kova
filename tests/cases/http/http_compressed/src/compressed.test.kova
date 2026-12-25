@@ -1,0 +1,336 @@
+import std
+import std::gzip
+import std::http
+import std::httptest
+import std::testing
+import std::zstd
+
+// The answer to a `method` of `path` from a client that sends `accept`, or no
+// `accept-encoding` where it is null.
+fn ask(
+    method: http::Method,
+    path: String,
+    accept: ?String,
+    io: std::Io,
+) httptest::Recorded!std::IoError {
+    var request = http::ClientRequest.new(method, "http://shop.test${path}")
+    if accept != null {
+        request.headers->put("accept-encoding", accept)
+    }
+    return try httptest::call(routes(), false, request, io)
+}
+
+fn get(path: String, accept: ?String, io: std::Io) httptest::Recorded!std::IoError {
+    return try ask(http::Method.Get, path, accept, io)
+}
+
+// The format the answer came in, once its body is checked to decode to `whole`.
+fn coding_of(got: httptest::Recorded, whole: String) String {
+    let coding: String = got.headers.first("content-encoding") ?? "plain"
+    let decoded: List<u8>!std::DecompressError
+    if coding == "gzip" {
+        decoded = gzip::decompress(got.body, 1 << 20)
+    } else if coding == "zstd" {
+        decoded = zstd::decompress(got.body, 1 << 20)
+    } else {
+        testing::expect(got.body == whole)
+        return coding.clone()
+    }
+    if decoded.error != null {
+        panic("the body is not ${coding}")
+    }
+    testing::expect(String.from(own decoded) == whole)
+    testing::expect(got.body.len() < whole.len())
+    return coding.clone()
+}
+
+test "the format is the one the request weighs most, zstd before gzip" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    for row in [
+        // A browser, `curl --compressed`, older clients.
+        ["gzip, deflate, br, zstd", "zstd"],
+        ["deflate, gzip, br", "gzip"],
+        ["gzip", "gzip"],
+        ["x-gzip", "gzip"],
+        ["GZip", "gzip"],
+        ["ZSTD", "zstd"],
+        // Nothing `std` writes.
+        ["", "plain"],
+        ["br", "plain"],
+        ["deflate, br", "plain"],
+        ["identity", "plain"],
+        // Weights.
+        ["gzip;q=1, zstd;q=0.9", "gzip"],
+        ["gzip;q=0.001", "gzip"],
+        ["gzip ; q=0.5 , zstd;Q=0.500", "zstd"],
+        ["gzip;q=0", "plain"],
+        ["gzip;q=0.000, zstd;q=0", "plain"],
+        ["zstd;q=0, gzip", "gzip"],
+        ["gzip;q=0.5, identity", "plain"],
+        ["gzip;q=0.5, identity;q=0.5", "gzip"],
+        ["identity;q=0", "plain"],
+        // `*` stands for what isn't listed.
+        ["*", "zstd"],
+        ["*, zstd;q=0", "gzip"],
+        ["zstd;q=0.5, *;q=0.8, identity;q=0.1", "gzip"],
+        ["gzip;q=0.5, *;q=0", "gzip"],
+        ["*;q=0", "plain"],
+        // A format listed twice has its lower weight.
+        ["gzip, gzip;q=0", "plain"],
+        // Empty parts of a list are skipped; anything else wrong and the answer is plain.
+        [", gzip,,", "gzip"],
+        ["gzip;q=2", "plain"],
+        ["gzip;q=1.001", "plain"],
+        ["gzip;q=0.1234", "plain"],
+        ["gzip;q=", "plain"],
+        ["gzip;q=.5", "plain"],
+        ["gzip;level=1", "plain"],
+        ["gzip;", "plain"],
+        ["gzip deflate", "plain"],
+        ["gzip, two words", "plain"],
+    ] {
+        let got: httptest::Recorded = try get("/text/5000", row[0], io)
+        let coding: String = coding_of(got, words(5000))
+        if coding != row[1] {
+            panic("accept-encoding: ${row[0]} gave ${coding}")
+        }
+        testing::expect(got.headers.first("vary") == "accept-encoding")
+    }
+    let silent: httptest::Recorded = try get("/text/5000", null, io)
+    testing::expect(coding_of(silent, words(5000)) == "plain")
+    testing::expect(silent.headers.first("vary") == "accept-encoding")
+}
+
+test "several accept-encoding lines are one list" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    var request = http::ClientRequest.new(http::Method.Get, "http://shop.test/text/5000")
+    request.headers->add("accept-encoding", "br, zstd;q=0.5")
+    request.headers->add("accept-encoding", "gzip;q=0.7")
+    let got: httptest::Recorded = try httptest::call(routes(), false, request, io)
+    testing::expect(coding_of(got, words(5000)) == "gzip")
+}
+
+test "an answer without the call is as it was" (sim: testing::World) {
+    let got: httptest::Recorded = try get("/plain", "gzip", sim.io())
+    testing::expect(coding_of(got, words(5000)) == "plain")
+    testing::expect(got.headers.first("vary") == null)
+}
+
+fn lines_of(headers: http::Headers) String {
+    var out = ""
+    for line in headers.entries() {
+        out->append("${line.name}: ${line.value}\n")
+    }
+    return out
+}
+
+test "content-length and Exchange.sent count the compressed bytes, and HEAD says the same" (
+    sim: testing::World,
+) {
+    let io: std::Io = sim.io()
+    for accept in ["gzip", "zstd", "br"] {
+        let got: httptest::Recorded = try get("/text/5000", accept, io)
+        testing::expect(got.headers.first("content-length") == "${got.body.len()}")
+        testing::expect(got.exchange.sent == u64(got.body.len()))
+        testing::expect(got.exchange.complete)
+        let head: httptest::Recorded = try ask(http::Method.Head, "/text/5000", accept, io)
+        testing::expect(lines_of(head.headers) == lines_of(got.headers))
+        testing::expect(head.body.len() == 0 && head.exchange.sent == 0)
+    }
+}
+
+test "a body under 1 KiB, or one that doesn't get smaller, goes plain" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    testing::expect(coding_of(try get("/text/1023", "gzip", io), words(1023)) == "plain")
+    testing::expect(coding_of(try get("/text/1024", "gzip", io), words(1024)) == "gzip")
+    for accept in ["gzip", "zstd"] {
+        let same: httptest::Recorded = try get("/noise", accept, io)
+        testing::expect(same.headers.first("content-encoding") == null)
+        testing::expect(same.body.len() == 4096)
+        testing::expect(same.headers.first("etag") == "\"7\"")
+        testing::expect(same.headers.first("vary") == "accept-encoding")
+    }
+}
+
+test "types that are compressed already go plain" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    for row in [
+        ["application/json", "gzip"],
+        ["text/html;charset=utf-8", "gzip"],
+        ["image/svg+xml", "gzip"],
+        ["IMAGE/SVG+XML ; charset=utf-8", "gzip"],
+        ["font/ttf", "gzip"],
+        ["application/wasm", "gzip"],
+        ["image/png", "plain"],
+        ["Image/JPEG", "plain"],
+        ["audio/ogg", "plain"],
+        ["video/mp4", "plain"],
+        ["font/woff", "plain"],
+        ["font/woff2", "plain"],
+        ["application/zip", "plain"],
+        ["application/epub+zip", "plain"],
+        ["application/gzip", "plain"],
+        ["application/x-gzip", "plain"],
+        ["application/zstd", "plain"],
+    ] {
+        let got: httptest::Recorded = try get(
+            "/header/content-type?value=${http::percent_encode(row[0])}",
+            "gzip",
+            io,
+        )
+        let coding: String = coding_of(got, words(5000))
+        if coding != row[1] {
+            panic("${row[0]} went out ${coding}")
+        }
+        testing::expect(got.headers.first("vary") == "accept-encoding")
+    }
+}
+
+test "a coded, partial or digested body is left alone, wherever its header was set" (
+    sim: testing::World,
+) {
+    let io: std::Io = sim.io()
+    for name in [
+        "content-encoding",
+        "content-range",
+        "content-digest",
+        "repr-digest",
+        "digest",
+        "content-md5",
+    ] {
+        for late in ["", "&late=1"] {
+            let got: httptest::Recorded = try get("/header/${name}?value=x${late}", "gzip", io)
+            testing::expect(got.body == words(5000))
+            testing::expect(got.headers.first(name) == "x")
+            testing::expect(got.headers.first("vary") == "accept-encoding")
+        }
+    }
+    let part: httptest::Recorded = try get("/status/206", "gzip", io)
+    testing::expect(part.status == 206 && part.body == words(5000))
+    testing::expect(part.headers.first("content-encoding") == null)
+}
+
+test "any other status is compressed; 204 and 304 have no body and still say what they vary by" (
+    sim: testing::World,
+) {
+    let io: std::Io = sim.io()
+    let missing: httptest::Recorded = try get("/status/404", "gzip", io)
+    testing::expect(missing.status == 404 && coding_of(missing, words(5000)) == "gzip")
+    for status in ["204", "304"] {
+        let got: httptest::Recorded = try get("/status/${status}", "gzip", io)
+        testing::expect(got.body.len() == 0)
+        testing::expect(got.headers.first("vary") == "accept-encoding")
+        testing::expect(got.headers.first("content-encoding") == null)
+    }
+}
+
+test "vary keeps its lines, and gets one unless it names accept-encoding or is *" (
+    sim: testing::World,
+) {
+    let io: std::Io = sim.io()
+    for row in [
+        ["origin", "origin; accept-encoding"],
+        ["Accept-Encoding", "Accept-Encoding"],
+        ["origin, accept-encoding", "origin, accept-encoding"],
+        ["*", "*"],
+        ["x-accept-encoding", "x-accept-encoding; accept-encoding"],
+    ] {
+        for late in ["", "&late=1"] {
+            let value: String = http::percent_encode(row[0])
+            let got: httptest::Recorded = try get("/header/vary?value=${value}${late}", "gzip", io)
+            var lines = ""
+            for line in got.headers.values("vary") {
+                if lines.len() > 0 {
+                    lines->append("; ")
+                }
+                lines->append(line)
+            }
+            testing::expect(lines == row[1])
+        }
+    }
+}
+
+test "a strong etag goes out weak and accept-ranges is dropped, only when compressed" (
+    sim: testing::World,
+) {
+    let io: std::Io = sim.io()
+    for late in ["", "&late=1"] {
+        let strong: String = "/header/etag?value=%227%22${late}"
+        testing::expect((try get(strong, "gzip", io)).headers.first("etag") == "W/\"7\"")
+        testing::expect((try get(strong, "br", io)).headers.first("etag") == "\"7\"")
+        let weak: String = "/header/etag?value=W/%227%22${late}"
+        testing::expect((try get(weak, "gzip", io)).headers.first("etag") == "W/\"7\"")
+        let ranges: String = "/header/accept-ranges?value=bytes${late}"
+        testing::expect((try get(ranges, "gzip", io)).headers.first("accept-ranges") == null)
+        testing::expect((try get(ranges, "br", io)).headers.first("accept-ranges") == "bytes")
+    }
+}
+
+test "cache-control: no-transform binds proxies, not the server" (sim: testing::World) {
+    let got: httptest::Recorded = try get(
+        "/header/cache-control?value=no-transform",
+        "gzip",
+        sim.io(),
+    )
+    testing::expect(coding_of(got, words(5000)) == "gzip")
+}
+
+test "a helper that sets headers after the call, and a second call, change nothing" (
+    sim: testing::World,
+) {
+    let got: httptest::Recorded = try get("/helper", "gzip", sim.io())
+    testing::expect(coding_of(got, words(5000)) == "gzip")
+    testing::expect(got.headers.first("vary") == "origin")
+    var lines: usize = 0
+    for name in ["vary", "content-encoding", "etag"] {
+        for _ in got.headers.values(name) {
+            lines += 1
+        }
+    }
+    testing::expect(lines == 4)
+    testing::expect(got.headers.first("etag") == "W/\"7\"")
+}
+
+test "an answer replaced with a 500 is empty and plain" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    for path in ["/fails", "/bad-header", "/bad-json"] {
+        let got: httptest::Recorded = try get(path, "gzip", io)
+        testing::expect(got.status == 500 && got.body.len() == 0)
+        testing::expect(got.headers.first("content-encoding") == null)
+        testing::expect(got.headers.first("vary") == null)
+        testing::expect(got.exchange.server_fault != null)
+    }
+}
+
+test "an answer looked at before it is sent is plain" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    var table = http::Routes<bool>.new()
+    table->add(http::Method.Get, "/", looks)
+    var request = http::ClientRequest.new(http::Method.Get, "http://shop.test/")
+    request.headers->put("accept-encoding", "gzip")
+    let got: httptest::Recorded = try httptest::call(table, false, request, io)
+    testing::expect(got.status == 200 && got.headers.first("content-encoding") == "gzip")
+}
+
+fn looks(req: http::Request, _: bool, _: std::Io) http::Response!std::IoError {
+    let answer: http::Response = http::Response.text(200, words(5000)).compressed(req)
+    var names = ""
+    for line in answer.headers.entries() {
+        names->append(line.name)
+    }
+    testing::expect(names == "content-type")
+    return answer
+}
+
+test "a weak tag compared as it is gives 304s beside compressed answers" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    let first: httptest::Recorded = try get("/items", "gzip", io)
+    testing::expect(first.headers.first("content-encoding") == "gzip")
+    var request = http::ClientRequest.new(http::Method.Get, "http://shop.test/items")
+    request.headers->put("accept-encoding", "gzip")
+    request.headers->put("if-none-match", first.headers.first("etag") ?? "")
+    let again: httptest::Recorded = try httptest::call(routes(), false, request, io)
+    testing::expect(again.status == 304 && again.body.len() == 0)
+    testing::expect(again.headers.first("etag") == first.headers.first("etag"))
+    testing::expect(again.headers.first("vary") == "accept-encoding")
+}

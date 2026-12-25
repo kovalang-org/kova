@@ -6,6 +6,8 @@
 // that leaves by an error after `open` aborts the exchange: `serve` closes the connection.
 // Every write it makes is held to the limits' `write_time`.
 import std
+import std::gzip
+import std::mem
 
 // An answer sent as it is produced, in chunks, on the connection its request came on. It
 // ends with `return try (own out).finish(io)` or `return (own out).discard()`, and the compiler checks that
@@ -29,12 +31,15 @@ pub struct Stream implements std::Writer {
     // To an HTTP/1.0 client, which has no chunks: the pieces go as they are, and the end of
     // the connection ends them.
     unframed: bool,
+    // Set by `open_compressed`: what compresses the pieces.
+    packer: ?StreamPacker = null,
 }
 
 // Takes `req`, sends the answer's status and `headers` to its client, and gives the stream
 // to send the body through, in chunks, or as its bytes alone to an HTTP/1.0 client, which
 // has none. A status outside 200 to 599, or one whose answer has no body, 204 or 304,
-// panics. A header that cannot be sent fails with `std::IoError.BadHeader`.
+// panics. A header that cannot be sent fails with `std::IoError.BadHeader`. `open_compressed`
+// compresses the body.
 pub fn Stream.open(
     req: own Request,
     status: u16,
@@ -73,7 +78,7 @@ pub fn Stream.open(
         mut body.borrowed.progress,
         io.within(body.borrowed.write_time),
     )
-    return Stream{ body: own body, status: status, head_only: head_only, unframed: unframed }
+    return Stream{ body: own body, status: status, head_only: head_only, unframed: unframed, .. }
 }
 
 // Sends `bytes` to the client, as one chunk, or as they are to an HTTP/1.0 client; none for
@@ -84,6 +89,10 @@ pub fn (out: mut Stream)->write(bytes: []u8, io: std::Io) !std::IoError {
         return failed
     }
     if bytes.len() == 0 || out.head_only {
+        return
+    }
+    if out.packer != null {
+        try out->write_packed(bytes, io)
         return
     }
     if out.unframed {
@@ -99,6 +108,29 @@ pub fn (out: mut Stream)->write(bytes: []u8, io: std::Io) !std::IoError {
     try out->send(chunk, before, bytes.len(), io)
 }
 
+// `write` through the packer, which is taken out while what it gives goes out as it is.
+fn (out: mut Stream)->write_packed(bytes: []u8, io: std::Io) !std::IoError {
+    var packer: ?StreamPacker = mem::replace(mut out.packer, null)
+    if packer == null {
+        return
+    }
+    let pack: fn(mut gzip::Writer<Gathered>, []u8, std::Io) List<u8>!std::IoError = packer.write
+    let small: List<u8>!std::IoError = pack(mut packer.encoder, bytes, io)
+    if small.error != null {
+        return out->failed_with(small.error)
+    }
+    try out->write(small, io)
+    out.packer = own packer
+}
+
+// Has the failure `e` of the packer stick, as one of the connection's does, and gives it.
+fn (out: mut Stream)->failed_with(e: std::IoError) std::IoError {
+    if out.body.borrowed != null {
+        out.body.borrowed.progress.failure = e
+    }
+    return e
+}
+
 // Ends the answer, complete, and gives it, for the handler to return:
 // `return try (own out).finish(io)`. To an HTTP/1.0 client it looks as a `discard` does: the
 // connection's end ends it.
@@ -108,6 +140,15 @@ pub fn (out: own Stream).finish(io: std::Io) Response!std::IoError {
     let failed: ?std::IoError = stream.failure()
     if failed != null {
         return failed
+    }
+    let packer: ?StreamPacker = mem::replace(mut stream.packer, null)
+    if packer != null {
+        let end: fn(own gzip::Writer<Gathered>, std::Io) List<u8>!std::IoError = packer.finish
+        let small: List<u8>!std::IoError = end(own packer.encoder, io)
+        if small.error != null {
+            return stream->failed_with(small.error)
+        }
+        try stream->write(small, io)
     }
     if !stream.head_only && !stream.unframed {
         try stream->send("0\r\n\r\n", 0, 0, io)
@@ -151,7 +192,14 @@ fn (out: mut Stream)->send(bytes: []u8, before: usize, payload: usize, io: std::
 
 // The answer a stream gives, which `serve` knows was sent.
 fn streamed(status: u16) Response {
-    return Response{ status: status, headers: Headers.new(), body: "", streamed: true, fault: "" }
+    return Response{
+        status: status,
+        headers: Headers.new(),
+        body: "",
+        streamed: true,
+        fault: "",
+        ..
+    }
 }
 
 // A request's response stream is unopened, incomplete, or finished.

@@ -106,7 +106,7 @@ pub fn (req: Request).parameter(name: String) String in req {
 }
 
 // An answer, a value a handler returns and `std` sends: its status, headers and body.
-// Made by `empty`, `text`, `json` and `bytes`.
+// Made by `empty`, `text`, `json` and `bytes`; `compressed` has it sent compressed.
 pub struct Response {
     // HTTP status code to send.
     pub status: u16,
@@ -118,15 +118,25 @@ pub struct Response {
     // Why `json` couldn't write its value: `serve` answers 500 and records it as a server
     // fault; else empty.
     fault: String,
+    // Set by `compressed`: what `serve` calls before it sends the answer.
+    packing: ?fn(mut Response) = null,
 }
 
 // An answer with no body, as `http::Response.empty(404)`.
 pub fn Response.empty(status: u16) Response {
     valid_status(status, "empty")
-    return Response{ status: status, headers: Headers.new(), body: "", streamed: false, fault: "" }
+    return Response{
+        status: status,
+        headers: Headers.new(),
+        body: "",
+        streamed: false,
+        fault: "",
+        ..
+    }
 }
 
 // An answer whose body is `text`, of type `text/plain; charset=utf-8`.
+// A long one is sent compressed with `.compressed(req)` after it.
 pub fn Response.text(status: u16, text: own String) Response {
     with_body(status, "text")
     return Response{
@@ -135,6 +145,7 @@ pub fn Response.text(status: u16, text: own String) Response {
         body: own text,
         streamed: false,
         fault: "",
+        ..
     }
 }
 
@@ -142,7 +153,8 @@ pub fn Response.text(status: u16, text: own String) Response {
 // `application/json`. A value JSON can't hold (a NaN, text that isn't UTF-8) gives a 500
 // with no body, which `serve` records as a server fault naming the error. JSON text made
 // elsewhere goes as it is: `http::Response.bytes(status, "application/json", text)`.
-// A `String` passed to `json` becomes a quoted JSON string.
+// A `String` passed to `json` becomes a quoted JSON string. A long answer is sent compressed with
+// `.compressed(req)` after it: `return http::Response.json(200, items).compressed(req)`.
 pub fn Response.json(status: u16, value: serde::Serialize) Response {
     with_body(status, "json")
     let text: String!serde::SerializeError = json::serialize(value)
@@ -153,6 +165,7 @@ pub fn Response.json(status: u16, value: serde::Serialize) Response {
             body: "",
             streamed: false,
             fault: "http::Response.json(${status}, …) could not write its value: ${text.error}",
+            ..
         }
     }
     return Response{
@@ -161,11 +174,13 @@ pub fn Response.json(status: u16, value: serde::Serialize) Response {
         body: own text,
         streamed: false,
         fault: "",
+        ..
     }
 }
 
 // An answer whose body is `bytes`, of the type `content_type` names, as `image/png`.
-// The content-type, like every header, is checked when the answer is sent.
+// The content-type, like every header, is checked when the answer is sent. A long answer is sent
+// compressed with `.compressed(req)` after it.
 pub fn Response.bytes(status: u16, content_type: String, bytes: []u8) Response {
     with_body(status, "bytes")
     return Response{
@@ -174,7 +189,25 @@ pub fn Response.bytes(status: u16, content_type: String, bytes: []u8) Response {
         body: String.over(bytes).clone(),
         streamed: false,
         fault: "",
+        ..
     }
+}
+
+// The same answer, which `serve` compresses as it sends it, if `req` accepts that and it gets
+// smaller. Not for an answer that holds a secret (a CSRF token, a key, private text) beside text
+// a request can choose, as a search term: its size then tells of the secret. A strong `etag`
+// goes out weak: make it weak yourself and compare it so, or no client's copy ever matches. Call
+// it on a 304 too, whose `vary` it sets. An answer of a few MB holds up other connections while it
+// is compressed: send one that large as an `http::Stream`.
+// Also: Go "gzhttp", Rust "tower_http::compression::CompressionLayer", Node "compression", Python "GZipMiddleware".
+pub fn (answer: own Response).compressed(req: Request) Response {
+    var out: Response = own answer
+    match req.headers.accepted_coding() {
+        Coding.Zstd => out.packing = Response.pack_zstd
+        Coding.Gzip => out.packing = Response.pack_gzip
+        Coding.Identity => out.packing = Response.pack_nothing
+    }
+    return out
 }
 
 // Panics unless `status` is one an answer can have, from 200 to 599: a status before 200

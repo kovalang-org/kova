@@ -1,0 +1,255 @@
+// `Response.compressed`: the handler's call records what the request accepts, and `serve`
+// compresses as it sends, so that nothing depends on the order of a handler's lines.
+import std
+import std::ascii
+import std::gzip
+import std::math
+import std::zstd
+
+// The smallest body worth compressing. One of 1 KiB takes about as long to compress as the rest
+// of its request does to serve, for 600 bytes less, and a smaller one fits in one packet either way.
+const COMPRESSED_FROM: usize = 1024
+
+// `Balanced` leaves gzip 6 to 14% smaller from 10 KiB on, but in up to twice the time, and nothing
+// else runs on the server's thread meanwhile.
+const LEVEL: std::CompressionLevel = std::CompressionLevel.Fast
+
+// What `compressed` records, a function value `serve` calls: so only a program that calls
+// `compressed` links any of this file, or an encoder.
+fn (answer: mut Response)->pack_gzip() {
+    answer.headers->vary_by_encoding()
+    if answer.packable() {
+        answer->send_as("gzip", gzip::compress(answer.body, LEVEL))
+    }
+}
+
+fn (answer: mut Response)->pack_zstd() {
+    answer.headers->vary_by_encoding()
+    if answer.packable() {
+        answer->send_as("zstd", zstd::compress(answer.body, LEVEL))
+    }
+}
+
+// For a request that takes no format `std` writes.
+fn (answer: mut Response)->pack_nothing() {
+    answer.headers->vary_by_encoding()
+}
+
+fn (answer: Response).packable() bool {
+    return answer.body.len() >= COMPRESSED_FROM && answer.headers.packable(answer.status)
+}
+
+// Makes `small` the body, in the format `coding`, and frees the plain one, unless it is no smaller.
+fn (answer: mut Response)->send_as(coding: String, small: own List<u8>) {
+    if small.len() >= answer.body.len() {
+        return
+    }
+    answer.headers->put_coding(coding)
+    answer.body = String.from(own small)
+}
+
+// Says that the body goes out in the format `coding`: offers no ranges of it, and as two sets of
+// bytes may not share a strong tag, makes an `etag` weak.
+fn (headers: mut Headers)->put_coding(coding: String) {
+    headers->put("content-encoding", coding)
+    headers->remove("accept-ranges")
+    for i in 0..<headers.lines.len() {
+        if (
+            headers.lines[i].field.name == "etag" && !headers.lines[i].field.value.starts_with("W/")
+        ) {
+            headers.lines[i].field.value = "W/${headers.lines[i].field.value}"
+        }
+    }
+}
+
+// Whether the body beside these headers may be sent in another form: whole, not coded already nor
+// of a type that is, and with no digest of its bytes.
+fn (headers: Headers).packable(status: u16) bool {
+    if status == 206 {
+        return false
+    }
+    for name in [
+        "content-encoding",
+        "content-range",
+        "content-digest",
+        "repr-digest",
+        "digest",
+        "content-md5",
+    ] {
+        if headers.first(name) != null {
+            return false
+        }
+    }
+    let content_type: ?String = headers.first("content-type")
+    return content_type == null || !already_small(content_type)
+}
+
+// Whether data of the type `content_type` is compressed by its own format.
+fn already_small(content_type: String) bool {
+    var essence: String = ascii::lower(content_type)
+    let parameters: ?usize = essence.index_of(";")
+    if parameters != null {
+        essence->keep_first(parameters)
+    }
+    let media: String = essence.trim()
+    if media.starts_with("image/") {
+        return media != "image/svg+xml"
+    }
+    if media.starts_with("audio/") || media.starts_with("video/") {
+        return true
+    }
+    for t in [
+        "font/woff",
+        "font/woff2",
+        "application/zip",
+        "application/x-zip-compressed",
+        "application/gzip",
+        "application/x-gzip",
+        "application/zstd",
+    ] {
+        if media == t {
+            return true
+        }
+    }
+    return media.ends_with("+zip") || media.ends_with("+gzip") || media.ends_with("+zstd")
+}
+
+fn (headers: mut Headers)->vary_by_encoding() {
+    if !headers.varies_by_encoding() {
+        headers->add("vary", "accept-encoding")
+    }
+}
+
+// Whether a `vary` line names `accept-encoding`, or is `*`.
+fn (headers: Headers).varies_by_encoding() bool {
+    for line in headers.values("vary") {
+        for name in line.split(",") {
+            let one: String = name.trim()
+            if one == "*" || ascii::equal_ignore_case(one, "accept-encoding") {
+                return true
+            }
+        }
+    }
+    return false
+}
+
+// The formats an answer goes out in.
+enum Coding implements std::Equality {
+    Identity,
+    Gzip,
+    Zstd,
+}
+
+// The weights an `accept-encoding` gives, in thousandths; null for a format it doesn't list.
+struct Weights {
+    zstd: ?u32,
+    gzip: ?u32,
+    identity: ?u32,
+    // `*`: every format not listed.
+    others: ?u32,
+}
+
+// The format the request gives the most weight; of equal ones zstd, which takes less time than gzip,
+// then gzip. Plain without the header, or with one that breaks RFC 9110's grammar: such a client may
+// show the bytes as they come.
+fn (headers: Headers).accepted_coding() Coding {
+    return headers.coding_of(true)
+}
+
+// `accepted_coding`, zstd only where `with_zstd`.
+fn (headers: Headers).coding_of(with_zstd: bool) Coding {
+    let weights: ?Weights = headers.encoding_weights()
+    if weights == null {
+        return Coding.Identity
+    }
+    let others: u32 = weights.others ?? 0
+    var zstd: u32 = 0
+    if with_zstd {
+        zstd = weights.zstd ?? others
+    }
+    let gzip: u32 = weights.gzip ?? others
+    // Plain data is acceptable unless excluded, but without a weight nobody asked for it.
+    let identity: u32 = weights.identity ?? others
+    let most: u32 = math::max(zstd, gzip)
+    if most == 0 || most < identity {
+        return Coding.Identity
+    }
+    if zstd == most {
+        return Coding.Zstd
+    }
+    return Coding.Gzip
+}
+
+// The `accept-encoding` lines as one list; null where a part of it can't be read.
+fn (headers: Headers).encoding_weights() ?Weights {
+    var weights = Weights{ zstd: null, gzip: null, identity: null, others: null }
+    for line in headers.values("accept-encoding") {
+        for item in line.split(",") {
+            let element: String = item.trim()
+            if element.len() == 0 {
+                continue
+            }
+            let cut: ?std::Cut = element.cut(";")
+            let name: String
+            let weight: ?u32
+            if cut != null {
+                name = cut.before.trim_end()
+                weight = weight_of(cut.after.trim_start())
+            } else {
+                name = element
+                weight = 1000
+            }
+            if weight == null || !token(name) {
+                return null
+            }
+            weights->list(name, weight)
+        }
+    }
+    return weights
+}
+
+fn (weights: mut Weights)->list(name: String, weight: u32) {
+    if name == "*" {
+        weights.others = least(weights.others, weight)
+    } else if ascii::equal_ignore_case(name, "gzip") || ascii::equal_ignore_case(name, "x-gzip") {
+        weights.gzip = least(weights.gzip, weight)
+    } else if ascii::equal_ignore_case(name, "zstd") {
+        weights.zstd = least(weights.zstd, weight)
+    } else if ascii::equal_ignore_case(name, "identity") {
+        weights.identity = least(weights.identity, weight)
+    }
+}
+
+// Of a format listed twice, the lower weight, so that one refused anywhere is never sent.
+fn least(before: ?u32, weight: u32) u32 {
+    if before != null && before < weight {
+        return before
+    }
+    return weight
+}
+
+// `q=0.5` in thousandths, 500: a number from 0 to 1 with at most three decimals, or null.
+fn weight_of(text: String) ?u32 {
+    if text.len() < 3 || text.len() > 7 || (text[0] != 'q' && text[0] != 'Q') || text[1] != '=' {
+        return null
+    }
+    if text[2] != '0' && text[2] != '1' {
+        return null
+    }
+    var weight: u32 = u32(text[2] - '0') * 1000
+    if text.len() > 3 && text[3] != '.' {
+        return null
+    }
+    var unit: u32 = 100
+    for i in 4..<text.len() {
+        if !ascii::is_digit(text[i]) {
+            return null
+        }
+        weight += u32(text[i] - '0') * unit
+        unit /= 10
+    }
+    if weight > 1000 {
+        return null
+    }
+    return weight
+}

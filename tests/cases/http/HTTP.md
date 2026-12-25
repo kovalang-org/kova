@@ -5,6 +5,8 @@ Keep these groups separate: strict native tests compile and run individual entri
 | Case | Coverage |
 | --- | --- |
 | `http` | Simulated wire exchanges, framing, and limits |
+| `http_compressed` | `Response.compressed`: the format that goes out, and the headers beside it |
+| `http_compressed_ends` | How a compressed stream ends on the wire: for an HTTP/1.0 client, before a next request, cut short by a client, a stopped `io` or the shutdown |
 | `http_content_encoding` | Compressed bodies: every read refuses them on both sides, unless `keep_compressed` was called; the client's `accept-encoding`; reads after a failed one |
 | `http_server_cookies` | Cookie parsing, validation, and wire spelling |
 | `http_server_early` | Early replies, real connections, and peer disconnect |

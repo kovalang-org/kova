@@ -1,0 +1,70 @@
+// `http::Stream.open_compressed`: a stream whose writes go out as gzip.
+import std
+import std::gzip
+import std::mem
+
+// Takes `req` and sends the answer's status and headers as `open` does, and compresses what is
+// written, as gzip, if `req` accepts that. Not for a stream that holds a secret beside text a
+// request can choose, as at `Response.compressed`: the size of each write tells of it. Each `write`
+// is sent at once: put a `std::BufferedWriter` in front of small ones, which else come out larger
+// than plain. An open one holds about 340 KB.
+pub fn Stream.open_compressed(
+    req: own Request,
+    status: u16,
+    headers: Headers,
+    io: std::Io,
+) Stream!std::IoError {
+    var sent: Headers = headers.clone()
+    sent->vary_by_encoding()
+    let packs: bool = req.headers.coding_of(false) == Coding.Gzip && sent.packable(status)
+    if packs {
+        sent->put_coding("gzip")
+    }
+    var out: Stream = try Stream.open(own req, status, sent, io)
+    if packs && !out.head_only {
+        out.packer = StreamPacker.gzip()
+    }
+    return out
+}
+
+// A stream's encoder, behind function values that only `open_compressed` sets, so that no other
+// program links it. Its memory comes with the first write.
+struct StreamPacker {
+    encoder: indirect gzip::Writer<Gathered>,
+    write: fn(mut gzip::Writer<Gathered>, []u8, std::Io) List<u8>!std::IoError,
+    finish: fn(own gzip::Writer<Gathered>, std::Io) List<u8>!std::IoError,
+}
+
+fn StreamPacker.gzip() StreamPacker {
+    return StreamPacker{
+        encoder: gzip::Writer<Gathered>.new(Gathered{ bytes: List<u8>.new() }, LEVEL),
+        write: packer_write,
+        finish: packer_finish,
+    }
+}
+
+// Where the encoder writes, to be sent as one chunk.
+struct Gathered implements std::Writer {
+    bytes: List<u8>,
+}
+
+fn (out: mut Gathered)->write(bytes: []u8, _: std::Io) !std::IoError {
+    out.bytes->append_copies(bytes)
+}
+
+// `bytes` compressed, with all that a reader needs to have them.
+fn packer_write(
+    encoder: mut gzip::Writer<Gathered>,
+    bytes: []u8,
+    io: std::Io,
+) List<u8>!std::IoError {
+    try encoder->write(bytes, io)
+    try encoder->flush(io)
+    return mem::replace(mut encoder->stream().bytes, List<u8>.new())
+}
+
+// The end of the data.
+fn packer_finish(encoder: own gzip::Writer<Gathered>, io: std::Io) List<u8>!std::IoError {
+    let ended: Gathered = try (own encoder).finish(io)
+    return ended.bytes
+}
