@@ -58,7 +58,8 @@ def unit_selection(source, rows, files):
         declared = []
         for line in path.read_text().splitlines():
             if re.match(r'^test\b', line):
-                match = re.match(r'^test "([^"\\]+)"', line)
+                # Kova lists a name as it is written, escapes and all.
+                match = re.match(r'^test "((?:[^"\\]|\\.)+)"', line)
                 if not match:
                     return [f'unrecognized test declaration in {relative}: {line}']
                 declared.append(f'{relative}: {match[1]}')

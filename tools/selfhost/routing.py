@@ -7,6 +7,10 @@ import argparse
 from pathlib import Path
 import re
 import subprocess
+import sys
+
+sys.path.append(str(Path(__file__).resolve().parents[1] / 'gate'))
+from verdicts import unit_selection  # noqa: E402
 
 
 # What every module is built with.
@@ -38,6 +42,10 @@ def test_targets(files, modules):
     return sorted(target for target in targets if targets.isdisjoint(target.parents))
 
 
+def declaring_files(package):
+    return [path.relative_to(package).as_posix() for path in (package / 'src').rglob('*.test.kova')]
+
+
 def run_tests(kova, package, modules, cold):
     command = [kova, 'test', *(['--no-cache'] if cold else [])]
     listing = subprocess.run([kova, 'test', '--list', package], stdout=subprocess.PIPE, text=True)
@@ -49,8 +57,9 @@ def run_tests(kova, package, modules, cold):
         if not sep or not path.endswith('.test.kova'):
             raise ValueError(f'unrecognized test listing: {line!r}')
         files.add(Path(path))
-    if not files:
-        raise ValueError('empty compiler test listing')
+    # As the package lane of `main` does: every test a file declares is one that Kova lists.
+    if errors := unit_selection(package, listing.stdout.splitlines(), sorted(declaring_files(package))):
+        raise ValueError(errors[0])
     edited = set(map(Path, modules))
     # A new, moved or deleted module may have no tests of its own.
     if not edited or edited - {file.parent for file in files}:

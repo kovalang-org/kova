@@ -1559,11 +1559,13 @@ class FastCheckout(unittest.TestCase):
         self.write('tests/cases/programs/example/expected.txt', 'exit: 0\n\nrun: ok\n')
         for case in ('cabi', 'err_module_names', 'deps'):
             self.write(f'tests/cases/programs/{case}/expected.txt', 'exit: 1\n')
-        self.write('tools/selfhost/routing.py', (t.ROOT / 'tools/selfhost/routing.py').read_text())
+        for tool in ('tools/selfhost/routing.py', 'tools/gate/verdicts.py'):
+            self.write(tool, (t.ROOT / tool).read_text())
         (self.root / 'vendor').symlink_to(t.ROOT / 'vendor')
         self.write('kova.toml', 'name = "compiler"')
         self.write('src/parser/expr.kova')
         self.write('src/add.kova')
+        self.write('src/shared/a.test.kova', 'test "example" {}\n')
         self.write('lib/std/API.txt')
         self.write('lib/runtime/object.c')
         self.write('docs/guide.md')
@@ -1591,7 +1593,7 @@ class FastCheckout(unittest.TestCase):
         self.target = out / 'target/bin/kova'
         self.dev = self.write(out / 'dev/bin/kova',
                               f'#!/bin/sh\necho "$0 $1" >> "{root}/kova-out/ran"\n'
-                              'if [ "$1 $2" = "test --list" ]; then echo "src/checker/a.test.kova: example"; fi\n')
+                              'if [ "$1 $2" = "test --list" ]; then echo "src/shared/a.test.kova: example"; fi\n')
         self.dev.chmod(0o755)
         self.write(out / 'compiler.txt', source)
         self.write(out / 'builder.txt', 'builder: seed')

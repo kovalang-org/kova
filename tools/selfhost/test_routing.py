@@ -29,8 +29,15 @@ class Selection(unittest.TestCase):
             modules = set(map(Path, routing.test_modules([path])))
             self.assertEqual(routing.test_targets(files, modules), [focus.parent])
 
+    def package(self, *files):
+        package = Path(self.enterContext(TemporaryDirectory()))
+        for file in files:
+            (package / file).parent.mkdir(parents=True, exist_ok=True)
+            (package / file).write_text('test "example" {}\n')
+        return package
+
     def test_missing_modules_widen_even_in_mixed_edits(self):
-        package = Path('compiler')
+        package = self.package('src/shared/a.test.kova')
         with patch('routing.subprocess.run') as listing, patch('routing.subprocess.call', return_value=0) as run:
             listing.return_value.returncode = 0
             listing.return_value.stdout = 'src/shared/a.test.kova: example\n'
@@ -41,7 +48,7 @@ class Selection(unittest.TestCase):
                     run.reset_mock()
             self.assertEqual(routing.run_tests('kova', package, ['src/shared'], True), 0)
             run.assert_called_once_with(['kova', 'test', '--no-cache', package / 'src/shared'])
-            for text in ('', 'not a listing'):
+            for text in ('', 'not a listing', 'src/shared/a.test.kova: other\n'):
                 listing.return_value.stdout = text
                 with self.assertRaises(ValueError):
                     routing.run_tests('kova', package, ['src/shared'], False)
@@ -50,7 +57,8 @@ class Selection(unittest.TestCase):
             self.assertEqual(run.call_count, 1)
 
     def test_many_file_selectors_run_once_and_propagate_failure(self):
-        package = Path('compiler')
+        package = self.package(*(f'src/{name}.test.kova' for name in 'abcd'),
+                               *(f'src/{name}/own.test.kova' for name in 'abcd'))
         root = [f'src/{name}.test.kova: example\n' for name in 'abcd']
         leaves = ''.join(f'src/{name}/own.test.kova: example\n' for name in 'abcd')
         with patch('routing.subprocess.run') as listing, patch('routing.subprocess.call', return_value=1) as run:
@@ -61,6 +69,7 @@ class Selection(unittest.TestCase):
                                          *(package / f'src/{name}.test.kova' for name in 'abcd')])
             run.reset_mock()
             run.return_value = 0
+            (package / 'src/d.test.kova').unlink()
             listing.return_value.stdout = ''.join(root[:3]) + leaves
             modules = ['src', 'src/a']
             self.assertEqual(routing.run_tests('kova', package, modules, False), 0)

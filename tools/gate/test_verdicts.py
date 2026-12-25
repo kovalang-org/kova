@@ -110,6 +110,17 @@ class Verdicts(unittest.TestCase):
         target.write_text('test "same title" {}\n' * 2)
         self.assertTrue(verdicts.unit_selection(source, rows + rows[1:], files))
 
+    def test_a_test_name_with_an_escape_is_listed_as_written(self):
+        source = Path(self.enterContext(TemporaryDirectory()))
+        file = 'a.test.kova'
+        for name in (r'`\\` as `/`', r'a \"quoted\" word', r'ends in \\'):
+            with self.subTest(name=name):
+                (source / file).write_text(f'test "{name}" {{}}\n')
+                self.assertEqual(verdicts.unit_selection(source, [f'{file}: {name}'], [file]), [])
+                self.assertTrue(verdicts.unit_selection(source, [f'{file}: other'], [file]))
+        (source / file).write_text('test "no end\\" {}\n')
+        self.assertTrue(verdicts.unit_selection(source, [f'{file}: no end'], [file]))
+
     def test_pack_diff_requires_both_forms_release_and_each_passing_cases_four_commands(self):
         rows = {'hello': {'status': 'pass'}, 'other': {'status': 'not-run'}}
         build = 'std pack matched: hello build hosted=0 written=12'
