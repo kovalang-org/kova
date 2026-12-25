@@ -1100,16 +1100,19 @@ fn (w: mut Emitter)->float_flags(m: Func, cmp: FloatCompare, src: []u8) Conditio
 }
 
 fn (w: mut Emitter)->float_compare(m: Func, cmp: FloatCompare, src: []u8) {
+    // Only XMM inputs. Clear the result before setting flags, and combine
+    // just the low bytes so the parity test needn't clear RCX either.
+    w.e->zero_reg(x86_reg(X86_RAX))
     let flags: Condition = w->float_flags(m, cmp, src)
-    w.e->set(flags.cond, x86_reg(X86_RAX))
+    w.e->set_byte(flags.cond, x86_reg(X86_RAX))
     if flags.unordered != null {
         let truth: bool = flags.unordered
         if truth {
-            w.e->set(abi::X86Condition.Parity, x86_reg(X86_RCX))
-            w.e->alu(abi::X86Alu.Or, x86_reg(X86_RAX), x86_reg(X86_RCX), abi::X86Width.Qword)
+            w.e->set_byte(abi::X86Condition.Parity, x86_reg(X86_RCX))
+            w.e->alu(abi::X86Alu.Or, x86_reg(X86_RAX), x86_reg(X86_RCX), abi::X86Width.Byte)
         } else {
-            w.e->set(abi::X86Condition.NotParity, x86_reg(X86_RCX))
-            w.e->alu(abi::X86Alu.And, x86_reg(X86_RAX), x86_reg(X86_RCX), abi::X86Width.Qword)
+            w.e->set_byte(abi::X86Condition.NotParity, x86_reg(X86_RCX))
+            w.e->alu(abi::X86Alu.And, x86_reg(X86_RAX), x86_reg(X86_RCX), abi::X86Width.Byte)
         }
     }
 }
@@ -1538,6 +1541,7 @@ fn (m: Func).canonical_result(i: Inst) bool {
         Op.Imm,
         Op.SetSite,
         Op.Compare,
+        Op.FloatCompare,
         Op.Load,
         Op.StackParameter,
         Op.ExitOverflow,
@@ -2106,10 +2110,27 @@ fn (w: mut Emitter)->insts(
             Op.IntToFloat => w->int_to_float(op.width.float_of(), op.wide, xmm_of(dst))
             Op.FloatToInt => w->float_to_int(op.width.float_of(), op.wide)
             Op.Compare => {
+                // Allocation keeps live-through values out of dst, but may
+                // reuse a dying input, including an address register. XOR
+                // also needs fresh flags from the comparison that follows.
+                // Limit this to order comparisons: on Zen 4, extending it to
+                // equality slowed the edit distance loop across code layouts.
+                let clear: bool = (
+                    inst.dst != null
+                    && !op.cmp.again
+                    && op.cmp.cond != Cond.Equal
+                    && op.cmp.cond != Cond.NotEqual
+                    && !src.contains(dst)
+                )
+                if clear {
+                    w.e->zero_reg(x86_reg(dst))
+                }
                 if !op.cmp.again {
                     w->compare(m, op.cmp, src)
                 }
-                if inst.dst != null {
+                if clear {
+                    w.e->set_byte(op.cmp.cond.x86_cond(), x86_reg(dst))
+                } else if inst.dst != null {
                     w.e->set(op.cmp.cond.x86_cond(), x86_reg(dst))
                 }
             }

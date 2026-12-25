@@ -83,6 +83,81 @@ fn arm_words(code: []u8) List<u32> {
 // x86-64's `push rbp; mov rbp, rsp`.
 const ENTER: [4]u8 = [0x55, 0x48, 0x89, 0xe5]
 
+test "an order comparison clears its result early only when neither input uses it" {
+    var g = core::Graph.new()
+    let p = core::Payloads.new()
+    g->start([core::WORD, core::WORD, Lane.Ptr])
+    let less: ValueId = compared(mut g, LT, value_at(0), value_at(1))
+    g->end(core::Term.Ret{ value: less })
+    var m: Func = select_graph(g, p, [core::WORD, core::WORD], Lane.Bool, Isa.X8664, Options{ .. })
+    for dst in [X86_RAX, X86_RCX, X86_RDX] {
+        for i in 0..<m.insts.len() {
+            let inst: Inst = m.insts[i]
+            match inst.op {
+                Op.Compare => {
+                    let at = usize(inst.src.start)
+                    m.operands[at].fixed = x86(X86_RAX)
+                    m.operands[at + 1].fixed = x86(X86_RCX)
+                    m.insts[i].dst = pinned(x86(dst), less)
+                }
+                _ => {}
+            }
+        }
+        let code: List<u8> = emitted(g, p, m, Mode.Full)
+        if dst == X86_RDX {
+            // xor edx,edx; cmp rax,rcx; setb dl
+            testing::expect(find(code, [0x31, 0xd2, 0x48, 0x39, 0xc8, 0x0f, 0x92, 0xc2], 0) != null)
+        } else {
+            // cmp rax,rcx; setb and movzx on the reused input
+            let set: u8 = 0xc0 + dst
+            let extend: u8 = 0xc0 + 9 * dst
+            let bytes: [_]u8 = [0x48, 0x39, 0xc8, 0x0f, 0x92, set, 0x0f, 0xb6, extend]
+            testing::expect(find(code, bytes, 0) != null)
+        }
+    }
+}
+
+test "a float comparison returns a full bool without extending AL" {
+    var g = core::Graph.new()
+    let p = core::Payloads.new()
+    g->start([Lane.F64, Lane.F64, Lane.Ptr])
+    let equal: ValueId = compared(mut g, core::Comparison.Eq, value_at(0), value_at(1))
+    g->end(core::Term.Ret{ value: equal })
+    let m: Func = select_graph(g, p, [Lane.F64, Lane.F64], Lane.Bool, Isa.X8664, Options{ .. })
+    let code: List<u8> = emitted(g, p, m, Mode.Full)
+    // xor eax,eax before ucomisd; sete al; setnp cl; and al,cl
+    testing::expect(find(code, [0x31, 0xc0, 0x66, 0x0f, 0x2e], 0) != null)
+    testing::expect(find(code, [0x0f, 0x94, 0xc0, 0x0f, 0x9b, 0xc1, 0x20, 0xc8], 0) != null)
+    testing::expect(find(code, [0x0f, 0xb6, 0xc0], 0) == null)
+}
+
+test "a comparison reading another's flags widens after SETcc" {
+    var g = core::Graph.new()
+    let p = core::Payloads.new()
+    g->start([core::WORD, core::WORD, Lane.Ptr])
+    let cond: ValueId = compared(mut g, core::Comparison.Ne, value_at(0), value_at(1))
+    let arm: ValueId = compared(mut g, LT, value_at(0), value_at(1))
+    let literal: ValueId = g->emit(Lane.Bool, core::Op.Iconst{ bits: 1 })
+    let pick: ValueId = g->emit(Lane.Bool, core::Op.Select{ cond: cond, yes: arm, no: literal })
+    g->end(core::Term.Ret{ value: pick })
+    var m: Func = select_graph(
+        g,
+        p,
+        [core::WORD, core::WORD],
+        Lane.Bool,
+        Isa.X8664,
+        Options{ matcher: true, .. },
+    )
+    for i in 0..<m.insts.len() {
+        if m.insts[i].defines(arm) {
+            m.insts[i].dst = pinned(x86(X86_RDX), arm)
+        }
+    }
+    // setb dl; movzx edx,dl. An XOR would change both the order and the select.
+    let code: List<u8> = emitted(g, p, m, Mode.Full)
+    testing::expect(find(code, [0x0f, 0x92, 0xc2, 0x0f, 0xb6, 0xd2], 0) != null)
+}
+
 test "a rotated loop branches back to its aligned top, not the padding" {
     var g = core::Graph.new()
     var p = core::Payloads.new()
