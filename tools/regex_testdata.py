@@ -42,10 +42,10 @@ import hashlib
 import subprocess
 import sys
 import tempfile
-import urllib.request
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import pinned  # noqa: E402
 import unicode_tables  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -97,9 +97,7 @@ def fetch(directory):
     for name, digest in FILES.items():
         path = directory / name
         if not path.exists():
-            path.parent.mkdir(parents=True, exist_ok=True)
-            with urllib.request.urlopen(URL + name) as response:
-                path.write_bytes(response.read())
+            pinned.fetch(URL + name, digest, path)
         got = hashlib.sha256(path.read_bytes()).hexdigest()
         if got != digest:
             sys.exit(f'{path}: SHA-256 {got}, want {digest}')

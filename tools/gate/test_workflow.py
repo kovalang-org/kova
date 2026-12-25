@@ -128,11 +128,11 @@ class Setup(unittest.TestCase):
             archive = Path(tmp).resolve() / 'local.tar.gz'
             archive.write_bytes(b'not the pinned archive')
 
-            def download(args):
+            def download(args, **options):
                 self.assertEqual(args[0], 'curl')  # tar must never run
                 self.assertEqual(args[-1], archive.as_uri())
                 Path(args[-2]).write_bytes(archive.read_bytes())
-                return subprocess.CompletedProcess(args, 0)
+                return subprocess.CompletedProcess(args, 0, '000')
 
             with patch('subprocess.run', download), self.assertRaisesRegex(SystemExit, 'could not verify bootstrap seed'):
                 workflow.install_seed(archive)
@@ -242,6 +242,15 @@ class Setup(unittest.TestCase):
                 else:
                     self.assertEqual(ran.returncode, 0, ran.stderr)
                     self.assertEqual(ran.stdout.strip(), '/output/interop' if enabled == 'true' else 'none')
+
+    def test_the_suites_files_are_kept_with_the_go_the_mac_runs_them_with(self):
+        text = (WORKFLOWS / 'tests.yml').read_text()
+        self.assertEqual(re.search(r"GOTOOLCHAIN: .*'(go[\d.]+)'", text)[1],
+                         workflow.target_cases.NATIVE['macos-arm64'].tls_env['GOTOOLCHAIN'])
+        # Every pin is in the file whose hash is the key.
+        suites = workflow.ROOT / 'tools/tls_suites'
+        self.assertEqual([path.name for path in sorted(suites.glob('*.sh')) if re.search(r'\b[0-9a-f]{40,}\b', path.read_text())],
+                         ['fetch.sh'])
 
     def test_native_tls_still_installs_go(self):
         with (patch.dict('os.environ', TIER='full', ONLY='tls-suites', SHARD='', GREEN='', USER='runner'),

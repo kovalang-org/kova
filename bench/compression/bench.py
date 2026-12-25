@@ -24,12 +24,13 @@ import tarfile
 import tempfile
 import time
 from typing import NamedTuple
-import urllib.request
 import zipfile
 import zlib
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
+sys.path.append(str(HERE.parents[1] / 'tools'))
+import pinned  # noqa: E402
 from common import counts, perf, table  # noqa: E402
 
 CACHE = Path(os.environ.get('KOVA_COMPRESSION_CACHE') or Path.home() / '.cache/kova-compression')
@@ -128,19 +129,7 @@ def sh(*command, cwd=None, **env):
 
 
 def fetch(name, url, digest):
-    path = CACHE / 'downloads' / name
-    if not path.exists():
-        print('fetch', url, file=sys.stderr)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        with urllib.request.urlopen(url, timeout=60) as response:
-            data = response.read()
-        got = hashlib.sha256(data).hexdigest()
-        if got != digest:
-            sys.exit(f'{url}: SHA-256 is {got}, not {digest}')
-        part = path.with_name(f'{name}.part')
-        part.write_bytes(data)
-        part.rename(path)
-    return path
+    return pinned.fetch(url, digest, CACHE / 'downloads' / name)
 
 
 # Building. Each library is compiled in its own directory by its own rules, or by one `gcc -O3` where those say no more.

@@ -68,9 +68,10 @@ import argparse
 import hashlib
 import os
 import sys
-import urllib.request
 from bisect import bisect_left
 from pathlib import Path
+
+import pinned
 
 ROOT = Path(__file__).resolve().parent.parent
 UNICODE_OUT = ROOT / 'lib/std/unicode/tables.kova'
@@ -127,9 +128,7 @@ def fetch(version, directory=None):
     for name, digest in PINS[version].items():
         path = directory / name
         if not path.exists():
-            path.parent.mkdir(parents=True, exist_ok=True)
-            with urllib.request.urlopen(f'https://www.unicode.org/Public/{version}/ucd/{name}') as response:
-                path.write_bytes(response.read())
+            pinned.fetch(f'https://www.unicode.org/Public/{version}/ucd/{name}', digest, path)
         got = hashlib.sha256(path.read_bytes()).hexdigest()
         if got != digest:
             sys.exit(f'{path}: SHA-256 {got}, want {digest} (Unicode {version})')

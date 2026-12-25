@@ -10,22 +10,14 @@
 # (`differs ID`), each with why. Prints what isn't listed and what is listed and no longer
 # so; exits 1 on either.
 # Needs python3, go, openssl, curl (the first run only: limbo.json and the harness's files
-# are fetched once, fetch.sh; Go's modules once into its module cache), sha256sum, a C
+# are fetched once, fetch.sh; Go's modules once into its module cache), a C
 # compiler.
 set -euo pipefail
 . "$(dirname "$0")/compiler.sh"
 
 . "$here/fetch.sh"
 fetch_limbo
-harness=$suites/limbo-${limbo_rev:0:8}-gocryptox509
-while read -r sum name; do
-  fetch "https://raw.githubusercontent.com/C2SP/x509-limbo/$limbo_rev/harness/gocryptox509/$name" "$sum" "$harness/$name"
-done <<'EOF'
-2f1cc1576de1efb34ac9ddfb547e0e17bf42a0efe3eb91ee3a4409375caa5c5b main.go
-6a379fdb0cbcd8c1f22ffa9707fa295ff397f539fc167e8f4ead5524db0719d6 schema.go
-14210bf09977363ac83a97bd7e5bdab61c653e3224002fe2880310505fc8ddc5 go.mod
-a3bc34a9696901be015ad796fdc97220b6f561ca76912c1606e367918e6c8493 go.sum
-EOF
+fetch_harness
 
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT

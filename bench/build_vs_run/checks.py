@@ -16,7 +16,8 @@ import tempfile
 import termios
 from typing import NamedTuple
 
-from build_vs_run.builds import HERE, digest, run, source
+from build_vs_run.builds import HERE, run, source
+from scoreboard_inputs import digest
 
 ENV = dict(PATH='/usr/bin:/bin', HOME='/nonexistent', LC_ALL='C.UTF-8', TZ='UTC')
 

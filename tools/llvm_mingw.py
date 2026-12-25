@@ -8,13 +8,13 @@ of it and finds a user's own by `$CC` or on the `PATH` (`src/c_build/mingw.kova`
 Nothing of it is ever committed. It runs on x86-64 and arm64 Linux and on a Mac.
 """
 
-import hashlib
 import os
 from pathlib import Path
 import platform
 import subprocess
 import tempfile
-import urllib.request
+
+import pinned
 
 RELEASE = '20261215'  # Clang 23.1.8
 URL = f'https://github.com/mstorsjo/llvm-mingw/releases/download/{RELEASE}/'
@@ -33,11 +33,7 @@ def programs():
     if not (cache / name).is_dir():
         cache.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(dir=cache) as scratch:
-            archive = Path(scratch) / 'archive'
-            with urllib.request.urlopen(f'{URL}{name}.tar.xz', timeout=60) as answer:
-                archive.write_bytes(answer.read())
-            if hashlib.sha256(archive.read_bytes()).hexdigest() != digest:
-                raise SystemExit(f'llvm-mingw: wrong SHA-256 for {URL}{name}.tar.xz')
+            archive = pinned.fetch(f'{URL}{name}.tar.xz', digest, Path(scratch) / 'archive')
             subprocess.run(['tar', '-xf', archive, '-C', scratch], check=True)
             try:
                 (Path(scratch) / name).rename(cache / name)

@@ -6,7 +6,7 @@
 # the fields std::x509 reads, or that it refused the certificate. A certificate whose lines
 # differ is a difference; x509.expected lists each one there is, with its reason. Prints the
 # differences not listed and the listed ones that went away; exits 1 if there is either.
-# Needs go, curl (the first run only: limbo.json is fetched once, fetch.sh), sha256sum.
+# Needs go, curl (the first run only: limbo.json is fetched once, fetch.sh).
 set -euo pipefail
 . "$(dirname "$0")/compiler.sh"
 

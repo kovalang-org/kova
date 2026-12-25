@@ -27,6 +27,9 @@ import tempfile
 
 HERE = Path(__file__).resolve().parent
 LIB = HERE.parents[1] / 'lib'
+sys.path.insert(0, str(HERE.parents[1] / 'tools'))
+import pinned  # noqa: E402
+
 CACHE = Path.home() / '.cache/kova/probe-c'
 PROVISION = 'python3 tests/probes/compile_c.py --provision'
 POOL = 'https://snapshot.debian.org/archive/debian/20251101T000000Z/pool/main/c/cross-toolchain-base/'
@@ -91,12 +94,7 @@ def tree_digest(root):
 
 def unpack(package, expected, root, provision):
     if provision and not package.exists():
-        with tempfile.TemporaryDirectory(dir=CACHE) as folder:
-            tmp = Path(folder) / package.name
-            subprocess.run(['curl', '-q', '-fLsS', '--retry', '3', '-o', tmp, POOL + package.name], check=True)
-            if hashlib.sha256(tmp.read_bytes()).hexdigest() != expected:
-                raise ValueError(f'{package.name}: download SHA-256 mismatch')
-            tmp.replace(package)
+        pinned.fetch(POOL + package.name, expected, package)
     if hashlib.sha256(package.read_bytes()).hexdigest() != expected:
         raise ValueError(f'{package}: SHA-256 mismatch; remove it and run {PROVISION}')
     data = subprocess.check_output(['ar', 'p', package, 'data.tar.xz'])

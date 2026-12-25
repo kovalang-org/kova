@@ -11,7 +11,7 @@
 # that must be bogo.expected, else the difference is printed and the run fails; `--update`
 # rewrites bogo.expected instead.
 # Needs go (1.26), python3, curl and the network once (the runner's tree, fetch.sh, and
-# its Go modules, into Go's module cache), sha256sum, tar and a C compiler.
+# its Go modules, into Go's module cache), tar and a C compiler.
 set -euo pipefail
 . "$(dirname "$0")/compiler.sh"
 update=${1:-}

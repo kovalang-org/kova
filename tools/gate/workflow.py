@@ -39,7 +39,6 @@ one lane posts nothing: one lane's pass is not the commit's. It posts with GITHU
 status not posted is a warning in the log.
 """
 
-import hashlib
 import json
 import os
 from pathlib import Path
@@ -54,6 +53,7 @@ import urllib.request
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / 'tools'))
+import pinned  # noqa: E402
 import target_cases  # noqa: E402
 from target_cases import host_target  # noqa: E402
 
@@ -111,14 +111,13 @@ def output(path_variable, line):
         out.write(line + '\n')
 
 
-def fetch(url, sha256, into):
+def fetch(url, sha256, into, **options):
     """The archive at `url` unpacked into `into`, less its top folder; whether it matched `sha256`."""
     with tempfile.TemporaryDirectory() as temp:
-        archive = Path(temp) / 'archive'
-        if subprocess.run(['curl', '-fsSL', '--retry', '2', '-o', archive, url]).returncode:
-            return False
-        if hashlib.sha256(archive.read_bytes()).hexdigest() != sha256:
-            print(f'{url}: does not match its pinned SHA-256', file=sys.stderr)
+        try:
+            archive = pinned.fetch(url, sha256, Path(temp) / 'archive', **options)
+        except pinned.Failed as error:
+            print(error, file=sys.stderr)
             return False
         into.mkdir(parents=True)
         subprocess.run(['tar', '-xf', archive, '-C', into, '--strip-components=1'], check=True)
@@ -250,7 +249,8 @@ def zig(directory):
     random.shuffle(mirrors)
     home = directory / f'zig-{ZIG}'
     for base in [*mirrors, f'https://ziglang.org/download/{ZIG}']:
-        if fetch(f'{base}/{name}?source=kova-ci', zig_sha256, home):
+        # Few retries: the next mirror is the better one.
+        if fetch(f'{base}/{name}?source=kova-ci', zig_sha256, home, retries=2):
             print(f'zig {ZIG}: {base}')
             break
         shutil.rmtree(home, ignore_errors=True)

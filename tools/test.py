@@ -377,7 +377,7 @@ LANE_PATHS = {
     'native-probes': r'tests/probes/.*\.(?:py|sh)$',
     'native-accept': r'bench/native_accept\.py$',
     'bench': r'tools/gate/extras\.py$',
-    'tls-suites': r'tools/tls_suites/.*\.(?:sh|py)$',
+    'tls-suites': r'tools/(?:tls_suites/.*\.(?:sh|py)|pinned\.py)$',
     'build-pairs': r'tools/incremental/(?:.*\.py$|kit/)',
     'hand-probes': r'tools/soundness/(?:(?:driver|run|packs|packed|slices)\.py$|probes/)',
     'ownership-fuzz': r'tools/soundness/(?:fuzz|driver)\.py$',

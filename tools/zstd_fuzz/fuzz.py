@@ -15,11 +15,13 @@ import subprocess
 import sys
 import tarfile
 import tempfile
-import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE.parent))
+import pinned  # noqa: E402
+
 VERSION = '1.5.7'
 URL = f'https://github.com/facebook/zstd/releases/download/v{VERSION}/zstd-{VERSION}.tar.gz'
 # Not `zstd`: a linker that finds the system's shared one would take that.
@@ -54,12 +56,7 @@ def libzstd(cache):
     cache.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=cache) as work:
         work = Path(work)
-        with urllib.request.urlopen(URL) as answer:
-            archive = answer.read()
-        if hashlib.sha256(archive).hexdigest() != SHA256:
-            sys.exit(f'{URL} has another digest than the pinned one')
-        (work / 'zstd.tar.gz').write_bytes(archive)
-        with tarfile.open(work / 'zstd.tar.gz') as tar:
+        with tarfile.open(pinned.fetch(URL, SHA256, work / 'zstd.tar.gz')) as tar:
             tar.extractall(work, filter='data')
         lib = work / f'zstd-{VERSION}/lib'
         for name, places, after, line in ADDED:

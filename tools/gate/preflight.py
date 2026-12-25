@@ -14,7 +14,7 @@ BASE_TOOLS = '''ar as bash cat cc clang cp dd echo env false flock gcc git git-u
                systemctl systemd-run taskset timeout true yes'''.split()
 SCRIPT_TOOLS = 'awk cut diff dirname grep mktemp realpath sed tail wc'.split()
 PROBE_TOOLS = 'chmod cmp ln stat strace touch /bin/false'.split()
-TLS_TOOLS = 'comm curl go gzip mkfifo od openssl paste seq sha256sum tar tr'.split()
+TLS_TOOLS = 'comm curl go gzip mkfifo od openssl paste seq tar tr'.split()
 
 
 BUILD_CHECKS = {'compiler-package', 'python-tests', 'check-docs'}

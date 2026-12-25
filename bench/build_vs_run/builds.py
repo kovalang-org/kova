@@ -5,11 +5,14 @@ from pathlib import Path
 import shlex
 import shutil
 import subprocess as sp
+import sys
 import tempfile
 import time
 
 from common import ROOT
-from scoreboard_inputs import digest
+
+sys.path.append(str(ROOT / 'tools'))
+import pinned  # noqa: E402
 
 HERE = Path(__file__).resolve().parent
 CACHE = ROOT / 'bench/out/build_vs_run'  # downloads, kept between runs, and each run's scratch directory
@@ -63,10 +66,7 @@ def run(args, **kw):
 
 def unpack(url, sha, dest, strip=1):
     with tempfile.TemporaryDirectory(dir=dest.parent) as tmp:
-        file = Path(tmp) / 'archive'
-        run(['curl', '-fsSL', '--retry', '3', url, '-o', file])
-        if digest(file) != sha:
-            raise ValueError(f'wrong SHA-256 for {url}')
+        file = pinned.fetch(url, sha, Path(tmp) / 'archive')
         tree = Path(tmp) / 'tree'
         tree.mkdir()
         run(['tar', '-xf', file, '-C', tree, f'--strip-components={strip}'])

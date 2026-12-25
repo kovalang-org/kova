@@ -9,18 +9,19 @@ zlib is downloaded once, checked against its digest and built in a cache outside
 picks the format, so a difference is run again by `--first SEED --count 1`.
 """
 import argparse
-import hashlib
 import os
 import shutil
 import subprocess
 import sys
 import tarfile
 import tempfile
-import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE.parent))
+import pinned  # noqa: E402
+
 VERSION = '1.3.1'
 URL = f'https://github.com/madler/zlib/releases/download/v{VERSION}/zlib-{VERSION}.tar.gz'
 SHA256 = '9a93b2b7dfdac77ceba5a558a580e74667dd6fede4585b91eefb60f03b72df23'
@@ -34,12 +35,7 @@ def zlib(cache):
     cache.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=cache) as work:
         work = Path(work)
-        with urllib.request.urlopen(URL) as answer:
-            archive = answer.read()
-        if hashlib.sha256(archive).hexdigest() != SHA256:
-            sys.exit(f'{URL} has another digest than the pinned one')
-        (work / 'zlib.tar.gz').write_bytes(archive)
-        with tarfile.open(work / 'zlib.tar.gz') as tar:
+        with tarfile.open(pinned.fetch(URL, SHA256, work / 'zlib.tar.gz')) as tar:
             tar.extractall(work, filter='data')
         source = work / f'zlib-{VERSION}'
         env = os.environ | {'CFLAGS': '-O3 -fPIC'}

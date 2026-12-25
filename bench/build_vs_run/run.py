@@ -14,7 +14,8 @@ import tempfile
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from common import ROOT, capture, measured  # noqa: E402
 from build_vs_run import builds  # noqa: E402
-from build_vs_run.builds import CACHE, CONFIGURE, LANES, SOURCES, SUITES, TOOLS, WARM, digest  # noqa: E402
+from build_vs_run.builds import CACHE, CONFIGURE, LANES, SOURCES, SUITES, TOOLS, WARM  # noqa: E402
+from scoreboard_inputs import digest  # noqa: E402
 from build_vs_run.checks import check_regressions, jq_checks, markdown_checks, one_cpu, terminal_checks  # noqa: E402
 from build_vs_run.measure import LANGUAGE, chart, measure  # noqa: E402
 
