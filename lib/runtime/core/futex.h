@@ -4,9 +4,6 @@
 // nothing changed, so the caller reads the word again. `std::Mutex` and `std::ReadWriteMutex`
 // (`mutex.h`) wait on such words, and so do the runtime's own locks, `struct kova_word_lock`.
 
-// Defined by `group.h`, which comes after.
-static size_t kova_read_cpu_count(pid_t tid);
-
 // Spin briefly before sleeping: a short critical section can end sooner than a sleep
 // and wake take. With one usable CPU, a woken waiter can preempt the holder, which
 // cannot run while the waiter spins. Use the affinity of the first thread that waits.
@@ -14,7 +11,7 @@ static int kova_spins(void) {
     static int turns = -1;
     int n = __atomic_load_n(&turns, __ATOMIC_RELAXED);
     if (n < 0) {
-        n = kova_read_cpu_count(0) > 1 ? 100 : 0;
+        n = kova_sys_cpus() > 1 ? 100 : 0;
         __atomic_store_n(&turns, n, __ATOMIC_RELAXED);
     }
     return n;
@@ -33,10 +30,10 @@ static uint32_t kova_word_spin(uint32_t *word) {
 // The runtime's lock for what tasks contend for on their way through a wait: a channel, a
 // block's group, the stops' wait registry, a waiter's inbox, the epoll workers' queue, the
 // native helpers' queue, the words fibers wait on, the idle threads, a library call's threads,
-// the signals' stops. It is no fairer than a default `pthread_mutex_t`: a thread that asks as
-// it is freed may take it before one it woke. Unlike musl's, this lock skips spinning on one
-// usable CPU, where it delays the holder. In a single-CPU relay benchmark, musl's spinning used
-// 30–40% of the relay's CPU time and doubled context switches.
+// the signals' stops, the checking heap. It is no fairer than a default `pthread_mutex_t`: a
+// thread that asks as it is freed may take it before one it woke. Unlike musl's, this lock skips
+// spinning on one usable CPU, where it delays the holder. In a single-CPU relay benchmark, musl's
+// spinning used 30–40% of the relay's CPU time and doubled context switches.
 // Zero is unlocked: `KOVA_WORD_LOCK_INIT`, or a zeroed struct.
 struct kova_word_lock {
     // 0 free; 1 held; 2 held, and a thread may sleep on it, which the unlock wakes. The lock

@@ -90,7 +90,10 @@ static const bool kova_heap_on = true;
 #else
 static bool kova_heap_on;
 #endif
-static pthread_mutex_t kova_heap_lock = PTHREAD_MUTEX_INITIALIZER;
+// The heap's lock, a `kova_word_lock`, comes after the runtime's locks are defined
+// (`checked_heap_roots.h`, which says who may take it).
+static void kova_heap_lock_take(void);
+static void kova_heap_lock_release(void);
 // Guarded blocks, live and held: open addressing, linear probing, keyed by address.
 static struct kova_heap_block *kova_heap_guards;
 static size_t kova_heap_guards_mask, kova_heap_guards_used;
@@ -105,24 +108,12 @@ static struct kova_heap_block *kova_heap_held;
 #endif
 static size_t kova_heap_held_first, kova_heap_held_count, kova_heap_held_bytes, kova_heap_held_guarded;
 
-// Only finite post-completion work, registered before the owner can observe completion.
-// Do not join service threads, in particular a DNS lookup cancelled by its caller.
-static pthread_cond_t kova_heap_drained = PTHREAD_COND_INITIALIZER;
-static size_t kova_heap_finishing;
-
-static inline void kova_heap_finish_begin(void) {
-    if (!kova_heap_on) return;
-    pthread_mutex_lock(&kova_heap_lock);
-    kova_heap_finishing++;
-    pthread_mutex_unlock(&kova_heap_lock);
-}
-
-static inline void kova_heap_finish_end(void) {
-    if (!kova_heap_on) return;
-    pthread_mutex_lock(&kova_heap_lock);
-    if (--kova_heap_finishing == 0) pthread_cond_signal(&kova_heap_drained);
-    pthread_mutex_unlock(&kova_heap_lock);
-}
+// Only finite post-completion work, registered before the owner can observe completion
+// (`checked_heap_roots.h`). Do not join service threads, in particular a DNS lookup cancelled by
+// its caller.
+static void kova_heap_finish_begin(void);
+static void kova_heap_finish_end(void);
+static void kova_heap_finish_wait(void);
 
 // Separate atomic observations for the signal handler. Never read the mutable quarantine
 // there, or lock/spin: the signal can interrupt the thread writing this very slot.
@@ -207,6 +198,8 @@ static void kova_heap_guard_remove(struct kova_heap_block *slot) {
 
 // The record of `site`, made on its first block; NULL out of memory.
 static struct kova_heap_site *kova_heap_site_of(const char *site) {
+    // The heap's first block: from now on a fork finds the heap whole.
+    if (kova_heap_sites == NULL) kova_sys_at_fork(kova_heap_lock_take, kova_heap_lock_release);
     if (kova_heap_sites == NULL || (kova_heap_sites_used + 1) * 2 > kova_heap_sites_mask + 1) {
         const size_t cap = kova_heap_sites == NULL ? 256 : 2 * (kova_heap_sites_mask + 1);
         struct kova_heap_site **grown = calloc(cap, sizeof *grown);
@@ -237,7 +230,7 @@ static struct kova_heap_site *kova_heap_site_of(const char *site) {
 // A report about a block: printed as a panic, after the lock is let go.
 __attribute__((noreturn, cold, noinline)) static void kova_heap_fail(const char *what, size_t size, const struct kova_heap_site *site) {
     char reason[512];
-    pthread_mutex_unlock(&kova_heap_lock);
+    kova_heap_lock_release();
     if (site != NULL)
         snprintf(reason, sizeof reason, "%s (a block of %zu byte%s allocated at %s)", what, size, size == 1 ? "" : "s", site->site);
     else
@@ -289,11 +282,11 @@ static void *kova_heap_map(size_t len, size_t alignment, size_t page) {
 
 static void *kova_heap_checked_alloc(size_t n, const char *site_text, size_t alignment) {
     if (n == 0) n = 1;
-    pthread_mutex_lock(&kova_heap_lock);
+    kova_heap_lock_take();
     struct kova_heap_site *site = kova_heap_site_of(site_text != NULL ? site_text : kova_heap_runtime);
     // C can't index a larger object; under it, a header or rounding up to a page can't overflow.
     if (site == NULL || n > (size_t)PTRDIFF_MAX) {
-        pthread_mutex_unlock(&kova_heap_lock);
+        kova_heap_lock_release();
         return NULL;
     }
     const bool kept = site_text == kova_heap_snapshot_site;
@@ -329,7 +322,7 @@ static void *kova_heap_checked_alloc(size_t n, const char *site_text, size_t ali
             site->kept_bytes += n;
         }
     }
-    pthread_mutex_unlock(&kova_heap_lock);
+    kova_heap_lock_release();
     return p;
 }
 
@@ -367,7 +360,7 @@ static struct kova_heap_block kova_heap_live(void *p, const char *what) {
 // is still checked. A snapshot moves the other way when the caller takes it.
 static void kova_heap_job_block(void *p, bool kept) {
     if (!kova_heap_on || p == NULL) return;
-    pthread_mutex_lock(&kova_heap_lock);
+    kova_heap_lock_take();
     struct kova_heap_block b = kova_heap_live(p, "keep");
     if (b.mapped != 0) kova_heap_guard(b.p)->kept = kept;
     else ((struct kova_heap_header *)p - 1)->kept = kept;
@@ -378,11 +371,11 @@ static void kova_heap_job_block(void *p, bool kept) {
         b.site->kept--;
         b.site->kept_bytes -= b.size;
     }
-    pthread_mutex_unlock(&kova_heap_lock);
+    kova_heap_lock_release();
 }
 
 static void kova_heap_checked_free(void *p) {
-    pthread_mutex_lock(&kova_heap_lock);
+    kova_heap_lock_take();
     struct kova_heap_block b = kova_heap_live(p, "free");
     while (kova_heap_held_count > 0 &&
            (kova_heap_held_count == KOVA_HEAP_HELD ||
@@ -410,7 +403,7 @@ static void kova_heap_checked_free(void *p) {
         // The guarded allocation failed and malloc succeeded, but this block alone
         // would exceed the whole poison budget.
         free((struct kova_heap_header *)p - 1);
-        pthread_mutex_unlock(&kova_heap_lock);
+        kova_heap_lock_release();
         return;
     } else {
         ((struct kova_heap_header *)p - 1)->tag = (uintptr_t)p ^ KOVA_HEAP_FREED_TAG;
@@ -419,14 +412,14 @@ static void kova_heap_checked_free(void *p) {
     }
     kova_heap_held[k] = b;
     kova_heap_held_count++;
-    pthread_mutex_unlock(&kova_heap_lock);
+    kova_heap_lock_release();
 }
 
 static void *kova_heap_checked_resize(void *p, size_t n, const char *site, size_t alignment) {
     if (p == NULL) return kova_heap_checked_alloc(n, site, alignment);
-    pthread_mutex_lock(&kova_heap_lock);
+    kova_heap_lock_take();
     const size_t old = kova_heap_live(p, "resize").size;
-    pthread_mutex_unlock(&kova_heap_lock);
+    kova_heap_lock_release();
     void *q = kova_heap_checked_alloc(n, site, alignment);
     if (q == NULL) return NULL;
     memcpy(q, p, old < n ? old : n);
@@ -535,8 +528,8 @@ KOVA_SYS void kova_fslocks_release_idle(void);
 KOVA_RT bool kova_heap_check_end(void) {
     if (!kova_heap_on) return true;
     kova_fslocks_release_idle();
-    pthread_mutex_lock(&kova_heap_lock);
-    while (kova_heap_finishing != 0) pthread_cond_wait(&kova_heap_drained, &kova_heap_lock);
+    kova_heap_lock_take();
+    kova_heap_finish_wait();
     bool clean = true;
     struct kova_diag d = {0};
     for (size_t k = 0; k < kova_heap_held_count; k++) {
@@ -573,7 +566,7 @@ KOVA_RT bool kova_heap_check_end(void) {
         i = j;
     }
     free(held);
-    pthread_mutex_unlock(&kova_heap_lock);
+    kova_heap_lock_release();
     return clean;
 }
 

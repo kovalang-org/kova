@@ -111,10 +111,10 @@ class RuntimeLayoutTest(unittest.TestCase):
                     self.assertIn(system, found[0])
                 self.assertIn('from os/sys.h', found[1])
             # An exception taken away is a name `core/` still uses; one that nothing uses is refused.
-            found = said(read.replace('#define pthread_create portable_create\n', ''))
-            self.assertIn('core/group.h', found[0])
-            self.assertIn('pthread_create', found[0])
-            found = said(read.replace('#define EBUSY ', '#define EROFS 30\n#define EBUSY '))
+            found = said(read.replace('#define munmap portable_munmap\n', ''))
+            self.assertIn('core/checked_heap.h', found[0])
+            self.assertIn('munmap', found[0])
+            found = said(read.replace('#define PROT_NONE ', '#define EROFS 30\n#define PROT_NONE '))
             self.assertEqual(len(found), 1, found)
             self.assertIn('no longer uses `EROFS`', found[0])
             # Every file of `core/` is read.

@@ -32,10 +32,8 @@ KOVA_SYS void kova_sys_hangup_watch(int fd, void *gone, const char *at) {
     pthread_mutex_lock(&kova_net_watch_lock);
     if (kova_net_watch_epoll < 0) {
         kova_net_watch_epoll = kova_fd_above_stdio(epoll_create1(EPOLL_CLOEXEC));
-        pthread_t thread;
-        if (kova_net_watch_epoll < 0 || kova_program_thread_create(&thread, NULL, kova_net_watch_run, &kova_net_watch_epoll) != 0)
+        if (kova_net_watch_epoll < 0 || kova_service_start(kova_net_watch_run, &kova_net_watch_epoll) != 0)
             kova_panic("could not start the HTTP disconnect watcher", at);
-        pthread_detach(thread);
     }
     struct epoll_event event = {.events = EPOLLRDHUP | EPOLLONESHOT, .data.ptr = gone};
     if (epoll_ctl(kova_net_watch_epoll, EPOLL_CTL_ADD, fd, &event) != 0)

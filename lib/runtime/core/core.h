@@ -503,19 +503,12 @@ KOVA_RT bool kova_testing;
 // (`kova_sys_faults_thread`).
 
 // Every stack the runtime makes for the program's code is 8 MiB: a thread's that runs tasks,
-// simulated worlds or `#c(blocks)` calls (`kova_thread_attr`) and an epoll fiber's. The C
+// simulated worlds or `#c(blocks)` calls (`kova_sys_thread_start`) and an epoll fiber's. The C
 // library's default is 128 KiB with musl, glibc's is the stack limit, or 2 MiB with none, and
 // macOS's 512 KiB, so a recursion that fits in one task would overflow in another build's,
 // host's or shell's. It is address space: a page is backed only once touched. Below it the C
 // library's guard page, or the fiber's own.
 #define KOVA_STACK_SIZE ((size_t)8 << 20)
-
-// The attributes of a thread that runs the program's code: a stack of `KOVA_STACK_SIZE`.
-__attribute__((unused)) static void kova_thread_attr(pthread_attr_t *attr, bool detached, const char *at) {
-    if (pthread_attr_init(attr) != 0 || pthread_attr_setstacksize(attr, KOVA_STACK_SIZE) != 0 ||
-        (detached && pthread_attr_setdetachstate(attr, PTHREAD_CREATE_DETACHED) != 0))
-        kova_panic("the system can't configure a thread", at);
-}
 
 // The top of this thread's stack, near enough: where its frames were as it first ran the
 // program's code or a lookup (start-up, `kova_stack_start`); 0 on a thread that hasn't.
@@ -538,13 +531,18 @@ KOVA_FN uintptr_t kova_native_reach(void) {
 }
 
 // Notes this thread's stack's top, and has the OS set aside room for the fault's handler; false
-// where it has none to give.
+// where it has none to give. A library has no such handler, and sets nothing aside: it would be
+// its host's thread's until that ends, perhaps after the library is unloaded.
 __attribute__((noinline, unused)) static bool kova_stack_set(void) {
     kova_stack_top = (uintptr_t)__builtin_frame_address(0);
 #ifdef KOVA_TRACE
     kova_stack_hi_set();
 #endif
+#ifdef KOVA_LIBRARY
+    return true;
+#else
     return kova_sys_faults_thread();
+#endif
 }
 
 // As a task or lookup starts: a reused thread keeps what its first job set.

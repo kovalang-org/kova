@@ -1,5 +1,52 @@
-// The checking heap's view of the runtime (`checked_heap.h`), included after the prelude and
-// the trace, whose panic state it reads.
+// The checking heap's view of the runtime (`checked_heap.h`), included after the prelude, whose
+// locks it takes, and the trace, whose panic state it reads.
+
+// Under it the heap calls the C library's heap and the system's memory, never the runtime, so
+// whoever holds it goes on to release it:
+// - A C constructor may take it before `main`, and a thread as it starts or ends, in a destructor
+//   of its thread-locals too: a zeroed word needs no set-up, and nothing ends it.
+// - A fork takes it first (`kova_sys_at_fork`), so the child's heap is whole and its lock free.
+// - A signal's handler that allocates while its own thread holds the lock waits for ever, as in a
+//   C library's `malloc`, and so does one that forks then. The fault's handler never takes it
+//   (`kova_heap_fault`).
+// `release`, not `drop`: a block may be freed under another runtime lock, whose wakes stay due.
+static struct kova_word_lock kova_heap_lock = KOVA_WORD_LOCK_INIT;
+
+static void kova_heap_lock_take(void) {
+    kova_word_lock_take(&kova_heap_lock);
+}
+
+static void kova_heap_lock_release(void) {
+    kova_word_lock_release(&kova_heap_lock);
+}
+
+// The work that goes on once a job's owner may know it ended, under the heap's lock, and what the
+// last of it gives the end's check.
+static size_t kova_heap_finishing;
+static struct kova_baton kova_heap_finished;
+
+static void kova_heap_finish_begin(void) {
+    if (!kova_heap_on) return;
+    kova_heap_lock_take();
+    kova_heap_finishing++;
+    kova_heap_lock_release();
+}
+
+static void kova_heap_finish_end(void) {
+    if (!kova_heap_on) return;
+    kova_heap_lock_take();
+    if (--kova_heap_finishing == 0) kova_baton_give(&kova_heap_finished);
+    kova_heap_lock_release();
+}
+
+// With the lock held, as it is again on return.
+static void kova_heap_finish_wait(void) {
+    while (kova_heap_finishing != 0) {
+        kova_heap_lock_release();
+        kova_baton_take(&kova_heap_finished);
+        kova_heap_lock_take();
+    }
+}
 
 // The line the program is at: the innermost frame's in a development build.
 static const char *kova_heap_line(void) {

@@ -314,13 +314,7 @@ static void kova_reaper_take(pid_t pid, int pidfd, const char *at) {
     pthread_mutex_lock(&kova_reaper.lock);
     if (!kova_reaper.started) {
         if (kova_sys_wakeup_open(&kova_reaper.wakeup) != 0) kova_panic("the system can't make a file descriptor for the reaper of std::process", at);
-        pthread_attr_t attr;
-        pthread_attr_init(&attr);
-        pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
-        pthread_t id;
-        const int e = kova_program_thread_create(&id, &attr, kova_reaper_main, NULL);
-        pthread_attr_destroy(&attr);
-        if (e != 0) kova_panic("the system can't start the thread of the reaper of std::process", at);
+        if (kova_service_start(kova_reaper_main, NULL) != 0) kova_panic("the system can't start the thread of the reaper of std::process", at);
         kova_reaper.started = true;
     }
     if (kova_reaper.count == kova_reaper.capacity) {

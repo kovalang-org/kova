@@ -89,33 +89,25 @@ KOVA_SYS int kova_sys_process_signal(int event, pid_t pid, int number) {
     return kill(pid, number);
 }
 
-// The kernel's 64-bit number of the thread, which counts up from boot: its low 31 bits.
-KOVA_SYS pid_t kova_sys_thread_id(void) {
-    uint64_t id = 0;
-    pthread_threadid_np(NULL, &id);
-    return (pid_t)(id & 0x7fffffff);
-}
-
 // macOS has no `pthread_tryjoin_np`. A thread marks itself ended for `pthread_join` after its
 // key destructors, then asks the kernel to end it, which frees its stack and takes it out of
 // the process's threads: once the kernel no longer knows the thread's 64-bit id (`ESRCH`; ids
-// are never reused) it has ended, and the join only frees its `pthread_t`. Any other answer is
-// `EBUSY`, and the scope's end joins the thread.
-KOVA_SYS int kova_sys_thread_try_join(pthread_t id) {
+// are never reused) it has ended, and the join only frees its `pthread_t`. After any other answer
+// it may still run.
+KOVA_SYS bool kova_sys_thread_try_join(struct kova_sys_thread id) {
     uint64_t tid;
-    if (pthread_threadid_np(id, &tid) != 0) return EBUSY;
+    if (pthread_threadid_np((pthread_t)id.os, &tid) != 0) return false;
     struct proc_threadinfo info;
     const int saved = errno;
     errno = 0;
     const int n = proc_pidinfo(getpid(), PROC_PIDTHREADID64INFO, tid, &info, sizeof info);
     const bool ended = n <= 0 && errno == ESRCH;
     errno = saved;
-    return ended ? pthread_join(id, NULL) : EBUSY;
+    return ended && pthread_join((pthread_t)id.os, NULL) == 0;
 }
 
 // macOS gives a thread no affinity: the caller counts the CPUs online.
-KOVA_SYS size_t kova_sys_affinity_count(pid_t tid) {
-    (void)tid;
+KOVA_SYS size_t kova_sys_affinity_count(void) {
     return 0;
 }
 

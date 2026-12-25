@@ -1,5 +1,10 @@
 // Runtime entry points shared by native code: each `KOVA_RT` name is exported (`core/core.h`).
 #define KOVA_RT __attribute__((visibility("default")))
+// GCC takes a function whose locks are atomics to leave every other `static` as it was, and keeps
+// what it read of one across a call that waits for another thread (its bug 115802).
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC optimize("no-ipa-reference")
+#endif
 #define KOVA_RUNTIME_HEAPS 1
 #include "prelude.h"
 #include "core/aligned_heap.h"

@@ -149,9 +149,9 @@ static void snapshot(bool child) {
 }
 
 static size_t live(const char *name) {
-    pthread_mutex_lock(&kova_heap_lock);
+    kova_heap_lock_take();
     const size_t n = kova_heap_site_of(name)->live;
-    pthread_mutex_unlock(&kova_heap_lock);
+    kova_heap_lock_release();
     return n;
 }
 

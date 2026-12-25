@@ -10,14 +10,13 @@
 //   ("Subjects an OS may lack", below).
 // - Thin, one primitive under every OS, declared here.
 //
-// `core/` still names a few things of POSIX's directly, from `os/posix/system.h`: threads and their
-// locks (`pthread_*`), and memory (`mmap`, `sysconf` and their like). An OS that isn't POSIX gives them
-// names here first. The runtime's layout check lists every one and refuses another.
+// `core/` still names a few things of POSIX's directly, from `os/posix/system.h`: memory (`mmap`,
+// `sysconf` and their like). An OS that isn't POSIX gives them names here first. The runtime's
+// layout check lists every one and refuses another.
 //
 // `core/` puts a thread to sleep for a time or an event by the address waits and `kova_sys_wait`
-// alone, beside joining a thread and the checking heap's `pthread_*` lock. An OS
-// whose only thread may not block has to suspend the task before any of them; the runtime's own
-// locks never bring it to one (`core/futex.h`).
+// alone, beside joining a thread. An OS whose only thread may not block has to suspend the task
+// before any of them; the runtime's own locks never bring it to one (`core/futex.h`).
 #ifndef KOVA_SYS_H
 #define KOVA_SYS_H
 
@@ -132,15 +131,56 @@ KOVA_SYS uint64_t kova_sys_monotonic(void);
 KOVA_SYS uint32_t kova_sys_wall(int64_t *seconds);
 
 // ── Threads ─────────────────────────────────────────────────────────────────────────────────
-// The kernel's number of the calling thread, which `kova_sys_affinity_count` takes.
-KOVA_SYS pid_t kova_sys_thread_id(void);
-// Joins the thread `id` if it has ended: 0, `EBUSY` while it runs, or another error. A thread
-// has ended once its key destructors have run too, so the join never waits for one. Linux:
-// `pthread_tryjoin_np`. macOS: the kernel no longer knows the thread (`proc_pidinfo`).
-KOVA_SYS int kova_sys_thread_try_join(pthread_t id);
-// How many CPUs the thread numbered `tid` may run on (0 for the calling thread), or 0 where the
-// system can't tell: its affinity, not a share of CPU time a container grants.
-KOVA_SYS size_t kova_sys_affinity_count(pid_t tid);
+// Linux and macOS: `pthread_*`. Windows: `CreateThread`, `stack` a reservation that is committed as
+// it is touched. An OS with one thread, as a browser's page: a start always fails, the joins are
+// never reached and the CPUs are 1.
+//
+// How a thread ends, each part given back by whoever made it, in this order:
+// 1. What the shared runtime keeps for the thread: its wakeup, and its place among the idle threads
+//    or its call's. Before `run` returns, on a thread the runtime started; on another, a library's
+//    host's, before the outermost call into the library returns. It needs nothing of the OS's.
+// 2. What the OS files set aside for it (`kova_sys_faults_thread`), once `run`, or a C thread's own
+//    function, has returned. Linux and macOS: a `pthread` key's destructor, which C's threads run
+//    too. Windows: nothing to give back, as it is a part of the thread's own stack.
+// 3. The heap's part for the thread, whose blocks other threads may hold and free, whichever heap
+//    it is. Linux and macOS: the C library's own work, or a key's destructor of mimalloc's.
+//    Windows, where C's threads run no code of ours as they end: the executable's or DLL's
+//    thread-detach callback. The loader calls it on each thread that ends while the module is
+//    loaded, none that the process's end or the DLL's unloading finds running, and holds its own
+//    lock then: the callback waits for no thread and loads nothing.
+// 2 and 3 don't use each other, so either may come first. C's own thread-local destructors run
+// among them and may call Kova: the heap serves a thread after its part is gone too, but an overflow
+// of the stack may then end the process with no panic.
+//
+// A thread as its join knows it.
+struct kova_sys_thread {
+    uintptr_t os;
+};
+// Runs `run(arg)`, whose result nobody reads, on a new thread with `stack` bytes of stack and what
+// the system guards it with below; 0 for the system's usual size. `*id` is set by the time this
+// returns, which may be after `run` has; nobody joins the thread where `id` is NULL, and it goes as
+// it ends. On a failure nothing is left of it. (POSIX's own form of `run`: Windows wraps it, in a
+// record its wrapper frees, or this does if the start fails.)
+KOVA_SYS kova_sys_error kova_sys_thread_start(struct kova_sys_thread *id, size_t stack, void *(*run)(void *), void *arg);
+// Waits until the thread has ended wholly, C's thread-local destructors too, and gives it back: what
+// it wrote, the caller then reads. Once a thread, and never the calling one. Windows: nor from a
+// `DllMain`, which holds the loader's lock that the ending thread needs.
+KOVA_SYS kova_sys_error kova_sys_thread_join(struct kova_sys_thread id);
+// The same if the thread has ended already; false, with nothing done, while it runs, as the calling
+// thread does, or where the system can't say. One thread joins or asks at a time. Linux:
+// `pthread_tryjoin_np`. macOS: the kernel no longer knows the thread (`proc_pidinfo`). Windows:
+// `WaitForSingleObject` for no time.
+KOVA_SYS bool kova_sys_thread_try_join(struct kova_sys_thread id);
+// How many CPUs the calling thread may run on, at least 1: its affinity, not a share of CPU time a
+// container grants. It allocates nothing. Linux: `sched_getaffinity`, else the CPUs online, as on
+// macOS, which has no affinity. Windows: the thread's own group's.
+KOVA_SYS size_t kova_sys_cpus(void);
+// From now on a fork runs `before` on the thread that forks, then `after` on it and on the child's
+// one thread: a lock `before` takes is never left held in the child by a thread it doesn't have.
+// Linux and macOS: `pthread_atfork`, in a library too: glibc drops both as it is unloaded, and macOS
+// never unloads an image with thread-locals, as the runtime's. Windows, a browser: nothing forks, so
+// nothing to do.
+KOVA_SYS void kova_sys_at_fork(void (*before)(void), void (*after)(void));
 // Names the calling thread, as `ps` and debuggers show it: at most 15 bytes. Linux:
 // `PR_SET_NAME`. macOS: `pthread_setname_np`.
 KOVA_SYS void kova_sys_thread_name(const char *name);
@@ -250,8 +290,8 @@ struct kova_sys_fault {
 // never calls this: its host's handlers are its own.
 KOVA_SYS void kova_sys_faults_start(void (*handler)(const struct kova_sys_fault *));
 // As another thread first runs the program's code: room for the handler to run when that thread's
-// stack overflows, until it ends. False where the system has none to give: an overflow there ends
-// the process with no panic.
+// stack overflows, until it ends, whoever started it ("Threads", above). False where the system has
+// none to give: an overflow there ends the process with no panic. Nor does a library call this.
 KOVA_SYS bool kova_sys_faults_thread(void);
 // Whether the byte at `p` can be read, asked of the system, so a fault's handler may ask of
 // memory that isn't mapped or readable; true where the system won't say.

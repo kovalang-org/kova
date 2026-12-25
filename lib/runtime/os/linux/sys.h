@@ -50,40 +50,23 @@ KOVA_SYS int kova_sys_process_signal(int event, pid_t pid, int number) {
     return (int)syscall(SYS_pidfd_send_signal, event, number, NULL, 0);
 }
 
-KOVA_SYS pid_t kova_sys_thread_id(void) {
-    return (pid_t)syscall(SYS_gettid);
-}
-
-KOVA_SYS int kova_sys_thread_try_join(pthread_t id) {
-    return pthread_tryjoin_np(id, NULL);
+KOVA_SYS bool kova_sys_thread_try_join(struct kova_sys_thread id) {
+    return pthread_tryjoin_np((pthread_t)id.os, NULL) == 0;
 }
 
 KOVA_SYS void kova_sys_thread_name(const char *name) {
     prctl(PR_SET_NAME, name, 0, 0, 0);
 }
 
-// The thread's allowed CPUs. A small mask covers the common case; EINVAL means it needs more
-// space, even when the allowed set itself is small and sparse.
-KOVA_SYS inline size_t kova_sys_affinity_count(pid_t tid) {
-    unsigned long small[1024 / (8 * sizeof(unsigned long))];
-    unsigned long *mask = small;
-    size_t bytes = sizeof small;
-    size_t count = 0;
+// The thread's allowed CPUs, of the 32,768 the mask has room for: four times what a kernel may be
+// built for. In no memory of the heap's, whose checking lock asks this as it first waits.
+KOVA_SYS size_t kova_sys_affinity_count(void) {
+    unsigned long mask[4096 / sizeof(unsigned long)];
     const int saved = errno;
-    for (;;) {
-        const long used = syscall(SYS_sched_getaffinity, tid, bytes, mask);
-        if (used > 0) {
-            for (size_t i = 0; i < (size_t)used / sizeof *mask; i++)
-                count += (size_t)__builtin_popcountl(mask[i]);
-        }
-        const bool resize = used < 0 && errno == EINVAL && bytes < (1u << 20);
-        if (mask != small) free(mask);
-        if (!resize) break;
-        bytes *= 2;
-        mask = malloc(bytes);
-        if (mask == NULL) break;
-    }
+    const long used = syscall(SYS_sched_getaffinity, 0, sizeof mask, mask);
     errno = saved;
+    size_t count = 0;
+    for (size_t i = 0; used > 0 && i < (size_t)used / sizeof *mask; i++) count += (size_t)__builtin_popcountl(mask[i]);
     return count;
 }
 

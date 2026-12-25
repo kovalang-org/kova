@@ -41,10 +41,8 @@ KOVA_SYS void kova_sys_hangup_watch(int fd, void *gone, const char *at) {
     if (kova_net_watch_queue < 0) {
         const int queue = kqueue();
         kova_net_watch_queue = queue < 0 || fcntl(queue, F_SETFD, FD_CLOEXEC) != 0 ? -1 : kova_fd_above_stdio(queue);
-        pthread_t thread;
-        if (kova_net_watch_queue < 0 || kova_program_thread_create(&thread, NULL, kova_net_watch_run, &kova_net_watch_queue) != 0)
+        if (kova_net_watch_queue < 0 || kova_service_start(kova_net_watch_run, &kova_net_watch_queue) != 0)
             kova_panic("could not start the HTTP disconnect watcher", at);
-        pthread_detach(thread);
     }
     struct kevent event;
     EV_SET(&event, (uintptr_t)fd, EVFILT_READ, EV_ADD | EV_CLEAR, 0, 0, gone);

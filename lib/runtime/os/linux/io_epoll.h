@@ -864,8 +864,8 @@ static void kova_io_boot(struct kova_group *g, const char *at) {
     pool->count = KOVA_INTERNAL_IO_WORKERS;
 #elif defined(KOVA_INTERNAL_IO_AUTO)
     // Bound native workers and respect process affinity (containers/taskset).
-    const size_t n = kova_sys_affinity_count(0);
-    pool->count = n < 1 ? 1 : n > KOVA_IO_MAX_WORKERS ? KOVA_IO_MAX_WORKERS : n;
+    const size_t n = kova_sys_cpus();
+    pool->count = n > KOVA_IO_MAX_WORKERS ? KOVA_IO_MAX_WORKERS : n;
 #else
     pool->count = 1;
 #endif

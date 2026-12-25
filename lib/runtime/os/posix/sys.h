@@ -74,6 +74,11 @@ KOVA_SYS void kova_sys_hangup_unwatch(int fd, const char *at);
 KOVA_SYS bool kova_sys_pipe_stoppable(const struct kova_stop *stop);
 KOVA_SYS ssize_t kova_sys_pipe_read(int fd, void *into, size_t count, const struct kova_stop *stop, uint8_t *stopped);
 
+// ── Threads ─────────────────────────────────────────────────────────────────────────────────
+// How many CPUs the calling thread's affinity lets it run on, or 0 where the system can't tell or
+// has none: the CPUs online then count (`kova_sys_cpus`).
+KOVA_SYS size_t kova_sys_affinity_count(void);
+
 // ── Process exit as a waitable event ────────────────────────────────────────────────────────
 // Linux: a `pidfd`. macOS: a `kqueue` with `EVFILT_PROC` and `NOTE_EXIT`.
 //

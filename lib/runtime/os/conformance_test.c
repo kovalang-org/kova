@@ -734,7 +734,6 @@ static void test_process_event(void) {
 // ── Threads ─────────────────────────────────────────────────────────────────────────────────
 struct thread_arg {
     int pipe[2];
-    pid_t id;
     uintptr_t frame, top;
 };
 
@@ -762,10 +761,12 @@ __attribute__((noinline, no_sanitize("address"))) static size_t descend(uintptr_
 
 static void *thread_main(void *p) {
     struct thread_arg *a = p;
-    a->id = kova_sys_thread_id();
     a->frame = (uintptr_t)__builtin_frame_address(0);
     a->top = stack_top_checked();
-    CHECK(descend(kova_sys_stack().lo) > 1);
+    // The size it was started with, less the little the C library may keep in it, and a guard below.
+    const struct kova_stack s = kova_sys_stack();
+    CHECK(s.size > KOVA_STACK_SIZE - ((size_t)1 << 20) && !kova_sys_readable(s.lo - 1));
+    CHECK(descend(s.lo) > 1);
     char c;
     while (read(a->pipe[0], &c, 1) < 0 && errno == EINTR) {
     }
@@ -773,35 +774,270 @@ static void *thread_main(void *p) {
 }
 
 static void test_threads(void) {
-    const pid_t me = kova_sys_thread_id();
-    CHECK(me > 0);
-    CHECK(kova_sys_thread_id() == me);
     const uintptr_t frame = (uintptr_t)__builtin_frame_address(0), top = stack_top_checked();
     CHECK(top > frame);
     if (kova_sys_stack().size <= (size_t)64 << 20) CHECK(descend(kova_sys_stack().lo) > 1);
-    struct thread_arg a = {{-1, -1}, 0, 0, 0};
+    struct thread_arg a = {{-1, -1}, 0, 0};
     CHECK(kova_sys_pipe(a.pipe) == 0);
-    pthread_t id;
-    CHECK(pthread_create(&id, NULL, thread_main, &a) == 0);
+    struct kova_sys_thread id;
+    CHECK(kova_sys_thread_start(&id, KOVA_STACK_SIZE, thread_main, &a) == 0);
     // A thread that runs isn't joined.
-    CHECK(kova_sys_thread_try_join(id) == EBUSY);
+    CHECK(!kova_sys_thread_try_join(id));
     CHECK(write(a.pipe[1], "x", 1) == 1);
     // One that has ended is.
-    int r = EBUSY;
-    for (int tries = 0; r == EBUSY && tries < 500; tries++) {
-        r = kova_sys_thread_try_join(id);
-        if (r == EBUSY) pause_ms(10);
+    bool joined = false;
+    for (int tries = 0; !joined && tries < 500; tries++) {
+        joined = kova_sys_thread_try_join(id);
+        if (!joined) pause_ms(10);
     }
-    CHECK(r == 0);
-    if (r == EBUSY) CHECK(pthread_join(id, NULL) == 0);
-    CHECK(a.id > 0 && a.id != me);
+    CHECK(joined);
     CHECK(a.top > a.frame && a.top != top);
     close(a.pipe[0]);
     close(a.pipe[1]);
-    const size_t cpus = kova_sys_affinity_count(0);
+    errno = ERANGE;
+    const size_t cpus = kova_sys_cpus();
+    CHECK(errno == ERANGE);
     const long configured = sysconf(_SC_NPROCESSORS_CONF);
-    CHECK(cpus == 0 || configured <= 0 || cpus <= (size_t)configured);
-    CHECK(kova_sys_affinity_count(me) == cpus);
+    CHECK(cpus > 0 && (configured <= 0 || cpus <= (size_t)configured));
+}
+
+// Threads that end as another joins them: by a wait, and by asking until they have. What each wrote
+// is plain memory, a race to ThreadSanitizer unless the join orders it, and the last of it is
+// written by a thread-local's destructor, which a join waits for too.
+enum { ENDERS = 64, END_ROUNDS = 40, CROWD = 1000 };
+
+static pthread_key_t ender_key;
+
+struct ender {
+    struct kova_sys_thread id;
+    uint32_t started;
+    uint64_t in, out, last;
+    bool self;
+    struct kova_baton asked;
+    void *alternate;
+};
+
+static void ender_last(void *p) {
+    struct ender *e = p;
+    if (e->in % 8 == 0) kova_sys_yield();
+    if (e->in % 64 == 0) pause_ms(1);
+    e->last = e->in + 2;
+}
+
+static void *ender_main(void *p) {
+    struct ender *e = p;
+    CHECK(pthread_setspecific(ender_key, e) == 0);
+    e->out = e->in + 1;
+    return NULL;
+}
+
+static void test_thread_joins(void) {
+    CHECK(pthread_key_create(&ender_key, ender_last) == 0);
+    static struct ender e[CROWD];
+    for (uint64_t round = 0; round < END_ROUNDS; round++) {
+        for (uint64_t i = 0; i < ENDERS; i++) {
+            e[i] = (struct ender){.in = round * ENDERS + i};
+            CHECK(kova_sys_thread_start(&e[i].id, KOVA_STACK_SIZE, ender_main, &e[i]) == 0);
+            // Half are joined as they start and end, half with the others about.
+            if (i % 2 == 0) {
+                if (i % 4 == 0) CHECK(kova_sys_thread_join(e[i].id) == 0);
+                else while (!kova_sys_thread_try_join(e[i].id)) kova_sys_yield();
+                CHECK(e[i].out == e[i].in + 1 && e[i].last == e[i].in + 2);
+            }
+        }
+        for (uint64_t i = 1; i < ENDERS; i += 2) {
+            if (i % 4 == 1) CHECK(kova_sys_thread_join(e[i].id) == 0);
+            else while (!kova_sys_thread_try_join(e[i].id)) kova_sys_yield();
+            CHECK(e[i].out == e[i].in + 1 && e[i].last == e[i].in + 2);
+        }
+    }
+    // Many at once.
+    for (uint64_t i = 0; i < CROWD; i++) {
+        e[i] = (struct ender){.in = i};
+        CHECK(kova_sys_thread_start(&e[i].id, KOVA_STACK_SIZE, ender_main, &e[i]) == 0);
+    }
+    for (uint64_t i = 0; i < CROWD; i++) {
+        CHECK(kova_sys_thread_join(e[i].id) == 0);
+        CHECK(e[i].out == i + 1 && e[i].last == i + 2);
+    }
+}
+
+// What a thread had for the fault's handler goes as it ends, whoever started it, and a thread that
+// asks whether it has ended itself hasn't.
+static void *left_main(void *p) {
+    struct ender *e = p;
+    while (__atomic_load_n(&e->started, __ATOMIC_ACQUIRE) == 0) kova_sys_address_wait(&e->started, 0);
+    e->self = kova_sys_thread_try_join(e->id);
+    kova_baton_give(&e->asked);
+    CHECK(kova_sys_faults_thread());
+    stack_t s;
+    CHECK(sigaltstack(NULL, &s) == 0 && (s.ss_flags & SS_DISABLE) == 0);
+    CHECK(kova_sys_readable((uintptr_t)s.ss_sp));
+    e->alternate = s.ss_sp;
+    return NULL;
+}
+
+static void test_thread_leaves(void) {
+    for (int by_c = 0; by_c < 2; by_c++) {
+        struct ender e = {.self = true};
+        pthread_t id;
+        if (by_c) {
+            CHECK(pthread_create(&id, NULL, left_main, &e) == 0);
+            e.id.os = (uintptr_t)id;
+        } else CHECK(kova_sys_thread_start(&e.id, KOVA_STACK_SIZE, left_main, &e) == 0);
+        __atomic_store_n(&e.started, 1, __ATOMIC_RELEASE);
+        kova_sys_address_wake(&e.started, 1);
+        kova_baton_take(&e.asked);
+        CHECK(kova_sys_thread_join(e.id) == 0);
+        CHECK(!e.self);
+        CHECK(e.alternate != NULL && !kova_sys_readable((uintptr_t)e.alternate));
+    }
+}
+
+// The system refuses a thread: a value, with nothing left of it, and a panic that says so where a
+// task needs one. macOS has no limit a process can lower: it is met there.
+enum { THREADS_MOST = 40000 };
+static struct kova_sys_thread *limited;
+static uint32_t limit_over;
+
+static void *limited_main(void *unused) {
+    while (__atomic_load_n(&limit_over, __ATOMIC_ACQUIRE) == 0) kova_sys_address_wait(&limit_over, 0);
+    return unused;
+}
+
+static void limited_job(void *unused) {
+    limited_main(unused);
+}
+
+static void thread_limit(rlim_t n, struct rlimit *before) {
+    CHECK(getrlimit(RLIMIT_NPROC, before) == 0);
+    const struct rlimit few = {n, before->rlim_max};
+    CHECK(setrlimit(RLIMIT_NPROC, &few) == 0);
+}
+
+static void test_thread_limit(void) {
+    struct ender e = {.in = 1};
+    struct kova_sys_thread none = {77};
+    CHECK(pthread_key_create(&ender_key, ender_last) == 0);
+    // A stack larger than the address space's half.
+    CHECK(kova_sys_thread_start(&none, SIZE_MAX / 4 * 3 & ~(size_t)0xffff, ender_main, &e) != 0);
+    CHECK(none.os == 77 && e.out == 0);
+    // The limit doesn't bind root.
+    if (geteuid() == 0) CHECK(setuid(65534) == 0);
+    struct rlimit before;
+    int ends[2];
+    CHECK(kova_sys_pipe(ends) == 0);
+    fflush(stderr);
+    const pid_t pid = fork();
+    if (pid == 0) {
+        dup2(ends[1], 2);
+        (void)kova_sys_start_os(true);
+        thread_limit(1, &before);
+        for (size_t i = 0; i < THREADS_MOST; i++) kova_thread_go(limited_job, NULL, here);
+        _exit(9);
+    }
+    CHECK(pid > 0);
+    close(ends[1]);
+    char got[256];
+    int status = 0;
+    const char *want = "panic: the system can't start another thread at the conformance suite\n";
+    CHECK(read_whole(ends[0], got, sizeof got) >= strlen(want) && strncmp(got, want, strlen(want)) == 0);
+    CHECK(waitpid(pid, &status, 0) == pid && WIFSIGNALED(status) && WTERMSIG(status) == SIGABRT);
+    close(ends[0]);
+
+    limited = calloc(THREADS_MOST, sizeof *limited);
+    thread_limit(1, &before);
+    size_t n = 0;
+    kova_sys_error refused = 0;
+    while (n < THREADS_MOST && (refused = kova_sys_thread_start(&limited[n], (size_t)64 << 10, limited_main, NULL)) == 0) n++;
+    CHECK(refused != 0);
+    __atomic_store_n(&limit_over, 1, __ATOMIC_RELEASE);
+    kova_sys_address_wake(&limit_over, INT_MAX);
+    for (size_t i = 0; i < n; i++) CHECK(kova_sys_thread_join(limited[i]) == 0);
+    // With room again, one starts. (macOS refuses to raise the limit, which binds only its forks.)
+    (void)setrlimit(RLIMIT_NPROC, &before);
+    CHECK(kova_sys_thread_start(&e.id, KOVA_STACK_SIZE, ender_main, &e) == 0 && kova_sys_thread_join(e.id) == 0);
+    CHECK(e.out == 2 && e.last == 3);
+    free(limited);
+}
+
+// ── The checking heap ───────────────────────────────────────────────────────────────────────
+// Its counts say whether two threads were ever in it at once: every block goes back, some from
+// another thread and some as a thread ends.
+enum { HEAP_THREADS = 8, HEAP_BLOCKS = 4000, HEAP_FORKS = 60 };
+static uint8_t *heap_shared[HEAP_THREADS];
+static pthread_key_t heap_key;
+static uint32_t heap_stop;
+
+static void heap_last(void *p) {
+    free(kova_alloc(24, here));
+    free(p);
+}
+
+static void *heap_main(void *p) {
+    uint8_t **mine = p;
+    CHECK(pthread_setspecific(heap_key, kova_alloc(40, here)) == 0);
+    for (size_t i = 0; i < HEAP_BLOCKS; i++) {
+        uint8_t *b = kova_alloc(1 + i % 100, here);
+        memset(b, (int)i, 1 + i % 100);
+        b = kova_resize(b, 200, 1, here);
+        CHECK(b[i % (1 + i % 100)] == (uint8_t)i);
+        // Whoever takes it next frees it.
+        free(__atomic_exchange_n(&mine[i % 2 == 0 ? 0 : 1], b, __ATOMIC_ACQ_REL));
+    }
+    return NULL;
+}
+
+static void *heap_churn_main(void *unused) {
+    while (__atomic_load_n(&heap_stop, __ATOMIC_RELAXED) == 0) free(kova_alloc(64, here));
+    return unused;
+}
+
+// Still at work once its job is known to have ended.
+static void *heap_finish_main(void *started) {
+    void *b = kova_alloc(64, here);
+    kova_heap_finish_begin();
+    kova_baton_give(started);
+    pause_ms(50);
+    free(b);
+    kova_heap_finish_end();
+    return NULL;
+}
+
+static void test_checking_heap(void) {
+    CHECK(kova_heap_check_start());
+    CHECK(pthread_key_create(&heap_key, heap_last) == 0);
+    struct kova_sys_thread id[HEAP_THREADS];
+    for (size_t i = 0; i < HEAP_THREADS; i++)
+        CHECK(kova_sys_thread_start(&id[i], KOVA_STACK_SIZE, heap_main, &heap_shared[i / 4 * 4]) == 0);
+    for (size_t i = 0; i < HEAP_THREADS; i++) CHECK(kova_sys_thread_join(id[i]) == 0);
+    for (size_t i = 0; i < HEAP_THREADS; i++) free(heap_shared[i]);
+    CHECK(kova_heap_check_end());
+
+    // A child of a fork finds the heap whole and unlocked, whatever other threads did with it.
+    for (size_t i = 0; i < HEAP_THREADS; i++)
+        CHECK(kova_sys_thread_start(&id[i], KOVA_STACK_SIZE, heap_churn_main, NULL) == 0);
+    int bad = 0;
+    for (int i = 0; i < HEAP_FORKS && bad == 0; i++) {
+        const pid_t pid = fork();
+        if (pid == 0) {
+            alarm(10);
+            for (int k = 0; k < 50; k++) free(kova_alloc(64, here));
+            _exit(0);
+        }
+        int status = 0;
+        bad += pid < 0 || waitpid(pid, &status, 0) != pid || status != 0;
+    }
+    CHECK(bad == 0);
+    __atomic_store_n(&heap_stop, 1, __ATOMIC_RELAXED);
+    for (size_t i = 0; i < HEAP_THREADS; i++) CHECK(kova_sys_thread_join(id[i]) == 0);
+
+    // The end's check waits for what goes on past a job's end.
+    struct kova_baton started = {0};
+    CHECK(kova_sys_thread_start(&id[0], KOVA_STACK_SIZE, heap_finish_main, &started) == 0);
+    kova_baton_take(&started);
+    CHECK(kova_heap_check_end());
+    CHECK(kova_sys_thread_join(id[0]) == 0);
 }
 
 // ── Faults ──────────────────────────────────────────────────────────────────────────────────
@@ -1957,7 +2193,8 @@ static const struct {
 #ifdef KOVA_INTERNAL_IO_EPOLL
     TEST(wake_order),
 #endif
-    TEST(process_event), TEST(threads), TEST(clocks), TEST(memory),
+    TEST(process_event), TEST(threads), TEST(thread_joins), TEST(thread_leaves), TEST(thread_limit),
+    TEST(checking_heap), TEST(clocks), TEST(memory),
     TEST(entropy), TEST(failures), TEST(last_words), TEST(files), TEST(pipes), TEST(pipe_stops), TEST(processes),
     TEST(this_executable), TEST(terminal), TEST(hangup), TEST(addresses), TEST(signals), TEST(fibers),
 };

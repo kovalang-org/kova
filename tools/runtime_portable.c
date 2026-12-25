@@ -19,49 +19,6 @@
 #include <string.h>
 #include <time.h>
 
-// ── Exceptions: threads ─────────────────────────────────────────────────────────────────────
-// Starting and joining one, its stack's size and its number, how many the machine runs at once, and
-// the checking heap's lock.
-#define pid_t int32_t
-#define pthread_t struct portable_thread *
-#define pthread_attr_t struct portable_attr
-#define pthread_mutex_t struct portable_mutex
-#define pthread_cond_t struct portable_cond
-#define PTHREAD_CREATE_DETACHED 1
-#define PTHREAD_MUTEX_INITIALIZER {0}
-#define PTHREAD_COND_INITIALIZER {0}
-#define _SC_NPROCESSORS_ONLN 2
-#define EBUSY 16
-#define ENOTSUP 129
-#define pthread_create portable_create
-#define pthread_join portable_join
-#define pthread_self portable_self
-#define pthread_equal portable_equal
-#define pthread_attr_init portable_attr_init
-#define pthread_attr_destroy portable_attr_destroy
-#define pthread_attr_setstacksize portable_attr_stack
-#define pthread_attr_setdetachstate portable_attr_detach
-#define pthread_mutex_lock portable_mutex_lock
-#define pthread_mutex_unlock portable_mutex_unlock
-#define pthread_cond_wait portable_cond_wait
-#define pthread_cond_signal portable_cond_signal
-struct portable_thread;
-struct portable_attr { int is; };
-struct portable_mutex { int is; };
-struct portable_cond { int is; };
-int portable_create(struct portable_thread **, const struct portable_attr *, void *(*)(void *), void *);
-int portable_join(struct portable_thread *, void **);
-struct portable_thread *portable_self(void);
-int portable_equal(const struct portable_thread *, const struct portable_thread *);
-int portable_attr_init(struct portable_attr *);
-int portable_attr_destroy(struct portable_attr *);
-int portable_attr_stack(struct portable_attr *, size_t);
-int portable_attr_detach(struct portable_attr *, int);
-int portable_mutex_lock(struct portable_mutex *);
-int portable_mutex_unlock(struct portable_mutex *);
-int portable_cond_wait(struct portable_cond *, struct portable_mutex *);
-int portable_cond_signal(struct portable_cond *);
-
 // ── Exceptions: memory and the page's size ──────────────────────────────────────────────────
 // The checking heap's mappings and guard pages, and aligned blocks.
 #define _SC_PAGESIZE 1

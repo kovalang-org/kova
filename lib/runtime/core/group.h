@@ -300,21 +300,9 @@ __attribute__((unused)) static void kova_task_run(struct kova_task *t) {
 #endif
 }
 
-// Executable-only services may keep threads past the call that starts them. In a
-// library, every service that needs a thread must instead use the export scope.
-KOVA_FN int kova_program_thread_create(pthread_t *id, const pthread_attr_t *attr,
-                                     void *(*run)(void *), void *job) {
-#ifdef KOVA_LIBRARY
-    (void)id; (void)attr; (void)run; (void)job;
-    return ENOTSUP;
-#else
-    return pthread_create(id, attr, run, job);
-#endif
-}
-
 #ifdef KOVA_LIBRARY
 struct kova_thread {
-    pthread_t id;
+    struct kova_sys_thread id;
     struct kova_thread_scope *scope;
     void (*run)(void *);
     void *job;
@@ -366,7 +354,7 @@ KOVA_FN void kova_library_enter(void) {
 
 static void kova_thread_join(struct kova_thread *t) {
     while (t != NULL) {
-        if (pthread_join(t->id, NULL) != 0)
+        if (kova_sys_thread_join(t->id) != 0)
             kova_panic("can't join a library runtime thread", "the library thread scope");
         struct kova_thread *next = t->next;
         free(t);
@@ -431,17 +419,15 @@ static void *kova_thread_main(void *thread) {
 }
 
 // Under scope->lock. Finishing a job isn't the same as exiting its thread:
-// a foreign TLS destructor can reenter or wait for another job to start.
+// a foreign TLS destructor can reenter, on a thread listed here too, or wait for another job to
+// start. A thread that hasn't ended, the caller among them, stays for the call's end to join.
 static void kova_thread_reap(struct kova_thread_scope *scope) {
-    const pthread_t self = pthread_self();
     for (struct kova_thread **link = &scope->finished; *link != NULL;) {
         struct kova_thread *t = *link;
-        const int e = pthread_equal(t->id, self) ? EBUSY : kova_sys_thread_try_join(t->id);
-        if (e == EBUSY) {
+        if (!kova_sys_thread_try_join(t->id)) {
             link = &t->next;
             continue;
         }
-        if (e != 0) kova_panic("can't join a library runtime thread", "the library thread scope");
         *link = t->next;
         free(t);
     }
@@ -453,19 +439,16 @@ __attribute__((unused)) static void kova_thread_go(void (*run)(void *), void *jo
     if (scope == NULL) kova_panic("a library runtime thread needs an export call", at);
     struct kova_thread *t = kova_alloc(sizeof *t, at);
     *t = (struct kova_thread){.scope = scope, .run = run, .job = job};
-    pthread_attr_t attr;
-    kova_thread_attr(&attr, false, at);
     // Only the host starts a call's first thread: it reads its CPUs for the workers first.
-    if (scope->cpu_count == 0) scope->cpu_count = kova_read_cpu_count(0);
+    if (scope->cpu_count == 0) scope->cpu_count = kova_sys_cpus();
     __atomic_store_n(&scope->started, true, __ATOMIC_RELAXED);
     kova_word_lock_take(&scope->lock);
     // Don't retain every finished thread's stack until a long call returns.
     kova_thread_reap(scope);
     scope->running++;
-    // Keep completion from publishing t before pthread_create sets its id.
-    const int e = pthread_create(&t->id, &attr, kova_thread_main, t);
+    // Keep completion from publishing t before the start sets its id.
+    const kova_sys_error e = kova_sys_thread_start(&t->id, KOVA_STACK_SIZE, kova_thread_main, t);
     kova_word_lock_drop(&scope->lock);
-    pthread_attr_destroy(&attr);
     if (e != 0) kova_panic("the system can't start another thread", at);
 }
 #else
@@ -559,12 +542,8 @@ __attribute__((unused)) static void kova_thread_go(void (*run)(void *), void *jo
     t = kova_alloc(sizeof *t, at);
 #endif
     *t = (struct kova_thread){.run = run, .job = job};
-    pthread_attr_t attr;
-    kova_thread_attr(&attr, true, at);
-    pthread_t id;
-    const int e = pthread_create(&id, &attr, kova_thread_main, t);
-    pthread_attr_destroy(&attr);
-    if (e != 0) kova_panic("the system can't start another thread", at);
+    if (kova_sys_thread_start(NULL, KOVA_STACK_SIZE, kova_thread_main, t) != 0)
+        kova_panic("the system can't start another thread", at);
 }
 
 #endif
@@ -589,15 +568,6 @@ KOVA_RT void kova_os_task_thread(void *job, const char *at) {
     kova_thread_go(kova_task_job, job, at);
 }
 
-static size_t kova_read_cpu_count(pid_t tid) {
-    const size_t n = kova_sys_affinity_count(tid);
-    if (n != 0) return n;
-    const struct kova_sys_c_error saved = kova_sys_c_error();
-    const long online = sysconf(_SC_NPROCESSORS_ONLN);
-    kova_sys_c_error_restore(saved);
-    return online > 0 ? (size_t)online : 1;
-}
-
 #ifndef KOVA_LIBRARY
 // 0 until the first ask.
 KOVA_STATE size_t kova_cpu_count;
@@ -609,14 +579,14 @@ KOVA_STATE size_t kova_cpu_count;
 KOVA_FN size_t kova_usable_cpus(void) {
 #ifdef KOVA_LIBRARY
     struct kova_thread_scope *scope = kova_scope;
-    if (scope->cpu_count == 0) scope->cpu_count = kova_read_cpu_count(0);
+    if (scope->cpu_count == 0) scope->cpu_count = kova_sys_cpus();
     return scope->cpu_count;
 #else
     // Threads that ask first at once each read it, and all take the count one of them stores.
     // Relaxed: it says nothing of other memory.
     size_t n = __atomic_load_n(&kova_cpu_count, __ATOMIC_RELAXED);
     if (n != 0) return n;
-    const size_t mine = kova_read_cpu_count(0);
+    const size_t mine = kova_sys_cpus();
     return __atomic_compare_exchange_n(&kova_cpu_count, &n, mine, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED) ? mine : n;
 #endif
 }

@@ -197,19 +197,14 @@ KOVA_SYS int kova_real_signals_hold(uint64_t held, const char *at) {
         if (pipe(kova_signal_holds.pipe) != 0) kova_panic("the system can't make the pipe signals arrive through", at);
         for (int k = 0; k < 2; k++) fcntl(kova_signal_holds.pipe[k], F_SETFD, FD_CLOEXEC);
         fcntl(kova_signal_holds.pipe[1], F_SETFL, O_NONBLOCK);
-        pthread_attr_t attr;
-        pthread_attr_init(&attr);
-        pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
         // It starts with this thread's mask: every signal, which it keeps blocked (glibc keeps
         // its own two deliverable). A fault on it, a bug of the runtime's, still ends the
         // process, by the fault's default action: Linux unblocks a fault it can't deliver.
         sigset_t all, mine;
         sigfillset(&all);
         pthread_sigmask(SIG_SETMASK, &all, &mine);
-        pthread_t id;
-        const int e = kova_program_thread_create(&id, &attr, kova_signal_main, NULL);
+        const kova_sys_error e = kova_service_start(kova_signal_main, NULL);
         pthread_sigmask(SIG_SETMASK, &mine, NULL);
-        pthread_attr_destroy(&attr);
         if (e != 0) kova_panic("the system can't start the thread signals arrive on", at);
         kova_signal_holds.started = true;
     }

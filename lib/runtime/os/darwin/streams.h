@@ -15,7 +15,7 @@
 // out-of-band data, to a process that asked for it. The runtime takes it only from its default
 // or ignored; while a handler of anyone else's has it (a `std::Stop.on` that lists it, a C
 // host's), nothing is sent and the read waits for bytes or the end, as a plain `read` does. So
-// does a library's, which starts no thread of its own (`kova_program_thread_create`).
+// does a library's, which starts no thread of its own (`kova_service_start`).
 
 // A pipe read under way: the thread reading and its stop, linked from `kova_pipe_reads.first`
 // while the read may block. Its waiter's wakeup is the watcher's, so a request on the stop's
@@ -86,12 +86,10 @@ static void kova_pipe_read_start(void) {
     // leaves that flag behind on macOS when `exec` resets the handler to the default.
     if (before.sa_handler != SIG_DFL && before.sa_handler != SIG_IGN) return;
     if (kova_sys_wakeup_open(&kova_pipe_reads.wakeup) != 0) return;
-    pthread_t thread;
-    if (kova_program_thread_create(&thread, NULL, kova_pipe_read_watch, NULL) != 0) {
+    if (kova_service_start(kova_pipe_read_watch, NULL) != 0) {
         kova_sys_wakeup_close(&kova_pipe_reads.wakeup);
         return;
     }
-    pthread_detach(thread);
     struct sigaction interrupt = {.sa_handler = kova_pipe_read_interrupt};
     sigemptyset(&interrupt.sa_mask);
     (void)sigaction(SIGURG, &interrupt, NULL);

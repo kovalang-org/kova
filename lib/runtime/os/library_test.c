@@ -121,6 +121,7 @@ static void job_main(void *in) {
 
 static void *host_main(void *p) {
     const uint64_t first = (uint64_t)(uintptr_t)p;
+    const bool none = kova_alt_none();
     for (uint64_t n = 0; n < CALLS; n++) {
         struct call c = {0};
         kova_library_enter();
@@ -129,7 +130,12 @@ static void *host_main(void *p) {
             c.in[i] = first + n * JOBS + i;
             kova_thread_go(job_main, &c.in[i], here);
         }
+        // As a task on the host's own stack, where the call's join runs some, starts.
+        kova_stack_start();
         kova_library_leave();
+        CHECK(errno == ERANGE);
+        // Nothing of the library's is left on the thread, which may outlive it.
+        CHECK(kova_alt_none() == none);
         for (size_t i = 0; i < JOBS; i++) CHECK(c.out[i] == c.in[i] + 1);
         CHECK(kova_export_scope.running == 0 && kova_export_scope.finished == NULL);
     }
@@ -142,10 +148,46 @@ static void test_scope(void) {
     for (int i = 0; i < 4; i++) CHECK(pthread_join(id[i], NULL) == 0);
 }
 
+// A thread-local's destructor of C's calls the library again, on a thread whose job is over: what it
+// starts belongs to the same call, and looks for ended threads to join with its own among them.
+static pthread_key_t late_key;
+static uint32_t late;
+
+static void late_job(void *unused) {
+    (void)unused;
+    __atomic_fetch_add(&late, 1, __ATOMIC_RELAXED);
+}
+
+static void late_main(void *unused) {
+    (void)unused;
+    kova_library_enter();
+    kova_thread_go(late_job, NULL, here);
+    kova_thread_go(late_job, NULL, here);
+    kova_library_leave();
+}
+
+static void late_start(void *unused) {
+    (void)unused;
+    CHECK(pthread_setspecific(late_key, &late) == 0);
+}
+
+static void test_late_calls(void) {
+    CHECK(pthread_key_create(&late_key, late_main) == 0);
+    for (int n = 0; n < CALLS; n++) {
+        late = 0;
+        kova_library_enter();
+        for (int i = 0; i < JOBS; i++) kova_thread_go(late_start, NULL, here);
+        kova_library_leave();
+        CHECK(late == 2 * JOBS);
+        CHECK(kova_export_scope.running == 0 && kova_export_scope.finished == NULL);
+    }
+}
+
 int main(void) {
     test_hash_once();
     test_hash_fork();
     test_scope();
+    test_late_calls();
     if (failures != 0) {
         fprintf(stderr, "library conformance: %d of %d checks failed\n", failures, checks);
         return 1;
