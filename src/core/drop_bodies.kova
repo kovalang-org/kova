@@ -10,7 +10,7 @@ import std
 import kova_compiler::checked
 
 // A work frame: the step's code address, the value's address, an item.
-const WORK_FRAME_BYTES: u32 = 24
+const WORK_FRAME_BYTES: u32 = 3 * WORD_BYTES
 // Frames the runner keeps in its own storage before its stack moves to
 // the heap.
 const INLINE_FRAMES: u32 = 16
@@ -18,14 +18,14 @@ const INLINE_FRAMES: u32 = 16
 // a list's cleanup counted, and the operands of the next step to run, which
 // a step leaves when it returns that step's code address.
 const STACK_FRAMES: u32 = 0
-const STACK_COUNT: u32 = 8
-const STACK_CAPACITY: u32 = 16
-const STACK_DEPTH: u32 = 24
-const STACK_NEXT_ADDRESS: u32 = 32
-const STACK_NEXT_ITEM: u32 = 40
-const STACK_BYTES: u32 = 48
+const STACK_COUNT: u32 = WORD_BYTES
+const STACK_CAPACITY: u32 = 2 * WORD_BYTES
+const STACK_DEPTH: u32 = 3 * WORD_BYTES
+const STACK_NEXT_ADDRESS: u32 = 4 * WORD_BYTES
+const STACK_NEXT_ITEM: u32 = 5 * WORD_BYTES
+const STACK_BYTES: u32 = 6 * WORD_BYTES
 // The runtime's record of a written cleanup's trace frame.
-const TRACE_RUN_BYTES: u32 = 32
+const TRACE_RUN_BYTES: u32 = 4 * WORD_BYTES
 // A cleanup that frees in place rather than through the runner: one this
 // deep at most, freeing this many blocks at most.
 const DIRECT_DEPTH: u32 = 4
@@ -236,6 +236,14 @@ fn (g: mut Graph)->constant(lane: Lane, n: u64) ValueId {
     return g->emit(lane, Op.Iconst{ bits: n })
 }
 
+// The word `v` as 64 bits.
+fn (g: mut Graph)->widened(v: ValueId) ValueId {
+    if g.lane(v) == WIDE {
+        return v
+    }
+    return g->emit(WIDE, Op.Convert{ value: v })
+}
+
 fn (g: mut Graph)->null_address() ValueId {
     return g->emit(Lane.Ptr, Op.Pnull)
 }
@@ -247,16 +255,20 @@ fn (g: mut Graph)->arith(kind: Arithmetic, lhs: ValueId, rhs: ValueId) ValueId {
     )
 }
 
-// A shift by an amount below 64 by construction: its check can't fail,
+// A shift by an amount below the lane's bits by construction: its check can't fail,
 // but the operation names it, as every shift does.
 fn (w: mut CleanupLowering)->shift(kind: Arithmetic, lhs: ValueId, rhs: ValueId) ValueId {
+    let lane: Lane = w.graph.lane(lhs)
+    let bits = u64(lane.bytes() * 8)
     let from: ?BlockId = w.graph.current
     if from == null {
         panic("a cleanup shift outside a block")
     }
     let success: BlockId = w.graph->block([])
     let failure: BlockId = w.graph->block([])
-    let check: CheckId = w.payloads->add_check(Predicate.UnsignedLimit{ value: rhs, bound: 63 })
+    let check: CheckId = w.payloads->add_check(
+        Predicate.UnsignedLimit{ value: rhs, bound: bits - 1 },
+    )
     w.graph->end(Term.Check{ pred: check, success: success, failure: failure, fatal: true })
     w.graph->begin(failure)
     let site: SiteId = w.payloads->add_site(
@@ -276,7 +288,7 @@ fn (w: mut CleanupLowering)->shift(kind: Arithmetic, lhs: ValueId, rhs: ValueId)
     w.graph->end(Term.Panic{ payload: row })
     w.graph->begin(success)
     return w.graph->emit(
-        WORD,
+        lane,
         Op.Arithmetic{ kind: kind, pair: [lhs, rhs], checked_at: from, overflow_at: null },
     )
 }
@@ -378,8 +390,8 @@ fn (g: mut Graph)->close(done: BlockId) {
 // step its caller named and each step a step returns, popping a frame
 // whenever a step returns null, until none is left.
 fn (w: mut CleanupLowering)->runner_body() {
-    let stack: ValueId = w.graph->storage(STACK_BYTES, 8)
-    let local: ValueId = w.graph->storage(INLINE_FRAMES * WORK_FRAME_BYTES, 8)
+    let stack: ValueId = w.graph->storage(STACK_BYTES, WORD_BYTES)
+    let local: ValueId = w.graph->storage(INLINE_FRAMES * WORK_FRAME_BYTES, WORD_BYTES)
     let zero: ValueId = w.graph->integer(0)
     w.graph->write_at(stack, STACK_DEPTH, zero)
     w->write(stack, local)
@@ -447,8 +459,8 @@ fn (w: mut CleanupLowering)->pop(stack: ValueId, stop: BlockId, expected: ?u32) 
         w.graph->begin(take)
     }
     w.graph->write_at(stack, STACK_COUNT, tail)
-    let address: ValueId = w.graph->load(Lane.Ptr, frame, 8)
-    let item: ValueId = w.graph->load(WORD, frame, 16)
+    let address: ValueId = w.graph->load(Lane.Ptr, frame, WORD_BYTES)
+    let item: ValueId = w.graph->load(WORD, frame, 2 * WORD_BYTES)
     return [code, address, item]
 }
 
@@ -489,8 +501,8 @@ fn (w: mut CleanupLowering)->push_body() {
         WORK_FRAME_BYTES,
     )
     w->write(frame, cleanup_input(1))
-    w.graph->write_at(frame, 8, cleanup_input(2))
-    w.graph->write_at(frame, 16, cleanup_input(3))
+    w.graph->write_at(frame, WORD_BYTES, cleanup_input(2))
+    w.graph->write_at(frame, 2 * WORD_BYTES, cleanup_input(3))
     w.graph->store(
         w.graph->operand_at(stack, STACK_COUNT),
         w.graph->arith(Arithmetic.Add, n, w.graph->integer(1)),
@@ -625,7 +637,7 @@ fn (w: mut CleanupLowering)->drop_job(
         if depth == null {
             run = null
         } else {
-            run = w.graph->storage(TRACE_RUN_BYTES, 8)
+            run = w.graph->storage(TRACE_RUN_BYTES, WORD_BYTES)
             let counted: ValueId = w.graph->read(WORD, depth)
             w->runtime_call(null, runtime("trace_enter_run"), [run, counted])
         }
@@ -697,7 +709,7 @@ fn (g: mut Graph)->has_text(address: ValueId, zero: ValueId) ValueId {
 }
 
 // A `String`'s capacity word, after its pointer and byte count.
-const TEXT_CAPACITY: u32 = 16
+const TEXT_CAPACITY: u32 = 2 * WORD_BYTES
 
 fn (w: mut CleanupLowering)->adjust_depth(depth: ValueId, kind: Arithmetic, count: ValueId) {
     let now: ValueId = w.graph->read(WORD, depth)
@@ -735,8 +747,8 @@ fn (w: mut CleanupLowering)->flush(s: StepWalk) {
         WORK_FRAME_BYTES,
     )
     w->write(frame, code)
-    w.graph->write_at(frame, 8, work.address)
-    w.graph->write_at(frame, 16, work.item)
+    w.graph->write_at(frame, WORD_BYTES, work.address)
+    w.graph->write_at(frame, 2 * WORD_BYTES, work.item)
     w.graph->store(
         w.graph->operand_at(s.stack, STACK_COUNT),
         w.graph->arith(Arithmetic.Add, n, w.graph->integer(1)),
@@ -945,11 +957,22 @@ fn (w: mut CleanupLowering)->run_items(
             w->branch(w.graph->compare(Comparison.Lt, word, len_bits), masked, live)
             w.graph->begin(masked)
             let words: ValueId = w.graph->load(Lane.Ptr, bits, run.dead.items)
-            let flags: ValueId = w.graph->read(WORD, w.graph->offset(words, word, 8))
+            // The dead entries are 64 to a `u64`, whatever the target's word.
+            let flags: ValueId = w.graph->read(WIDE, w.graph->offset(words, word, WIDE.bytes()))
             let bit: ValueId = w.graph->arith(Arithmetic.BitAnd, s.item, w.graph->integer(63))
-            let mask: ValueId = w->shift(Arithmetic.Shl, w.graph->integer(1), bit)
-            let hit: ValueId = w.graph->arith(Arithmetic.BitAnd, flags, mask)
-            w->branch(w.graph->compare(Comparison.Eq, hit, s.zero), live, skip)
+            let one: ValueId = w.graph->constant(WIDE, 1)
+            let mask: ValueId = w->shift(Arithmetic.Shl, one, w.graph->widened(bit))
+            let hit: ValueId = w.graph->emit(
+                WIDE,
+                Op.Arithmetic{
+                    kind: Arithmetic.BitAnd,
+                    pair: [flags, mask],
+                    checked_at: null,
+                    overflow_at: null,
+                },
+            )
+            let none: ValueId = w.graph->widened(s.zero)
+            w->branch(w.graph->compare(Comparison.Eq, hit, none), live, skip)
             w.graph->begin(live)
         }
         if skip != null && run.live == RunLive.HandleSlots {

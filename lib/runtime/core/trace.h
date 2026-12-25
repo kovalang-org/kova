@@ -115,7 +115,7 @@ static const struct kova_pc_call *kova_pc_call(const struct kova_pc_func *f, uin
 // around such a cleanup.
 struct kova_trace_run {
     struct kova_frame frame;
-    uint64_t count;
+    size_t count;
 };
 static const char kova_trace_run_marker;
 

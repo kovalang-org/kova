@@ -596,10 +596,10 @@ fn table_put(dest: mut []TableByte, value: Datum) !TableRefusal {
             }
         }
         Datum.Text => {
-            if dest.len() != 8 {
+            if dest.len() != usize(core::WORD_BYTES) {
                 return TableRefusal.Ineligible
             }
-            for i in 0..<8 {
+            for i in 0..<dest.len() {
                 dest[i] = TableByte.TextByte{ text: value.text, index: u8(i) }
             }
         }
@@ -611,7 +611,7 @@ fn table_read(bytes: []TableByte) Datum!TableRefusal {
     let first: TableByte = bytes[0]
     match first {
         TableByte.TextByte => {
-            if bytes.len() != 8 {
+            if bytes.len() != usize(core::WORD_BYTES) {
                 return TableRefusal.Ineligible
             }
             for i, byte in bytes {
@@ -950,7 +950,7 @@ fn emit_table(
         }
         let lane: Lane
         if text {
-            if col.bytes != 8 || nonzero {
+            if col.bytes != core::WORD_BYTES || nonzero {
                 return false
             }
             lane = Lane.Ptr
@@ -1081,13 +1081,26 @@ fn table_index(g: mut Graph, source: TableKey, count: usize, clamp: bool) ValueI
         let ptr: ValueId = offset_address(mut g, key, source.offset)
         key = g->emit(source.lane, Op.Load{ disp: 0, pointer: ptr })
     }
-    if source.lane != core::WORD {
+    // A key wider than a word is clamped before it is one, as its high bits count.
+    let lane: Lane
+    if source.lane.bytes() > core::WORD_BYTES {
+        lane = source.lane
+    } else {
+        lane = core::WORD
+    }
+    if source.lane != lane {
+        key = g->emit(lane, Op.Convert{ value: key })
+    }
+    if clamp {
+        let limit: ValueId = g->emit(lane, Op.Iconst{ bits: u64(count - 1) })
+        let inside: ValueId = g->emit(
+            Lane.Bool,
+            Op.Compare{ kind: Comparison.Lt, pair: [key, limit] },
+        )
+        key = g->emit(lane, Op.Select{ cond: inside, yes: key, no: limit })
+    }
+    if lane != core::WORD {
         key = g->emit(core::WORD, Op.Convert{ value: key })
     }
-    if !clamp {
-        return key
-    }
-    let limit: ValueId = g->emit(core::WORD, Op.Iconst{ bits: u64(count - 1) })
-    let inside: ValueId = g->emit(Lane.Bool, Op.Compare{ kind: Comparison.Lt, pair: [key, limit] })
-    return g->emit(core::WORD, Op.Select{ cond: inside, yes: key, no: limit })
+    return key
 }

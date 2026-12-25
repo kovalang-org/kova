@@ -1,10 +1,10 @@
 // The C layout of `List<u8>`, also used by runtime byte buffers. The compiler writes it, so its
-// integers are fixed-width (`kova_string`).
+// sizes are `size_t`s (`kova_string`).
 struct kova_bytes {
     void *f_items;
-    uint64_t f_count;
-    uint64_t f_capacity;
-    uint64_t f_gap;
+    size_t f_count;
+    size_t f_capacity;
+    size_t f_gap;
 };
 
 // `ptr::read_bytes(p, n)`: own the copy, never a view into C's memory.

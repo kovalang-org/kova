@@ -155,12 +155,18 @@ KOVA_SLICE_SUM_INT(uint8_t, u8, uint64_t, unsigned __int128)
 KOVA_SLICE_SUM_INT(uint16_t, u16, uint64_t, unsigned __int128)
 KOVA_SLICE_SUM_INT(uint32_t, u32, uint64_t, unsigned __int128)
 KOVA_SLICE_SUM_WIDE(uint64_t, u64, unsigned __int128, 0)
-KOVA_SLICE_SUM_WIDE(size_t, usize, unsigned __int128, 0)
 KOVA_SLICE_SUM_INT(int8_t, i8, int64_t, __int128)
 KOVA_SLICE_SUM_INT(int16_t, i16, int64_t, __int128)
 KOVA_SLICE_SUM_INT(int32_t, i32, int64_t, __int128)
 KOVA_SLICE_SUM_WIDE(int64_t, i64, __int128, 1)
+// The wide sum reads its items as 64 bits.
+#if SIZE_MAX == UINT64_MAX
+KOVA_SLICE_SUM_WIDE(size_t, usize, unsigned __int128, 0)
 KOVA_SLICE_SUM_WIDE(ptrdiff_t, isize, __int128, 1)
+#else
+KOVA_SLICE_SUM_INT(size_t, usize, uint64_t, unsigned __int128)
+KOVA_SLICE_SUM_INT(ptrdiff_t, isize, int64_t, __int128)
+#endif
 
 // Given fewer items than a vector's, the fix is the padded load or the partial store; given
 // more, a slice of a vector's items.

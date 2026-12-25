@@ -374,24 +374,25 @@ KOVA_RT size_t kova_os_find_last(const uint8_t *items, size_t count, const uint8
 // doesn't count; a view need not. `cap` counts the allocation in bytes, including room
 // for the NUL, or is zero when there is nothing to free. Even an empty String has a
 // non-null `ptr`, so `?String` uses a null pointer instead of an extra tag. The compiler writes
-// this layout, so its integers are fixed-width, as in every struct it shares with the runtime.
+// this layout: a size in a struct it shares with the runtime is a `size_t`, and what is 64 bits on
+// every target a `uint64_t`.
 typedef struct {
     const uint8_t *ptr;
-    uint64_t len;
-    uint64_t cap;
+    size_t len;
+    size_t cap;
 } kova_string;
 
-_Static_assert(offsetof(kova_string, cap) == 16 && sizeof(kova_string) == 24,
+_Static_assert(offsetof(kova_string, cap) == 2 * sizeof(size_t) && sizeof(kova_string) == 3 * sizeof(size_t),
     "native String descriptor ABI");
 
 // A slice as native code passes one by address to the runtime's `std::os` entries, whose
 // bodies read its items and count: of bytes to fill, of bytes to read, of strings.
-struct kova_native_mut_bytes { uint8_t *items; uint64_t count; };
-struct kova_native_bytes { const uint8_t *items; uint64_t count; };
-struct kova_native_strings { const kova_string *items; uint64_t count; };
-_Static_assert(offsetof(struct kova_native_mut_bytes, count) == 8 && sizeof(struct kova_native_mut_bytes) == 16 &&
-    offsetof(struct kova_native_bytes, count) == 8 && sizeof(struct kova_native_bytes) == 16 &&
-    offsetof(struct kova_native_strings, count) == 8 && sizeof(struct kova_native_strings) == 16,
+struct kova_native_mut_bytes { uint8_t *items; size_t count; };
+struct kova_native_bytes { const uint8_t *items; size_t count; };
+struct kova_native_strings { const kova_string *items; size_t count; };
+_Static_assert(offsetof(struct kova_native_mut_bytes, count) == sizeof(size_t) && sizeof(struct kova_native_mut_bytes) == 2 * sizeof(size_t) &&
+    offsetof(struct kova_native_bytes, count) == sizeof(size_t) && sizeof(struct kova_native_bytes) == 2 * sizeof(size_t) &&
+    offsetof(struct kova_native_strings, count) == sizeof(size_t) && sizeof(struct kova_native_strings) == 2 * sizeof(size_t),
     "native slice descriptor ABI");
 
 // `os::teddy_build(literals, table)`: the Teddy search for `literals` (each its length, 1 to 8,

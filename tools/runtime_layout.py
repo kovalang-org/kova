@@ -71,7 +71,7 @@ READINGS = (
     ('-DKOVA_TRACE', '-DKOVA_INTERNAL_IO_EPOLL', '-DKOVA_BUNDLED_HEAP'),
 )
 # The `core/` files that still make a 64-bit count a size without a cast, which cuts it where a size has 32 bits.
-WIDE_SIZES = {'bytes.h', 'floats.h', 'fmt.h', 'graphemes.h', 'sim.h', 'sim_process.h', 'text.h'}
+WIDE_SIZES = {'sim.h'}
 DIAGNOSTIC = re.compile(r'^(.+?):(\d+):\d+: (?:fatal )?(error|warning): (.*)$', re.M)
 
 

@@ -6,12 +6,16 @@ import kova_compiler::checked
 
 const WALK_INPUTS: [4]Lane = [Lane.Ptr, Lane.Ptr, Lane.Ptr, Lane.Ptr]
 const VISIT_INPUTS: [5]Lane = [Lane.Ptr, Lane.Ptr, Lane.Ptr, WORD, Lane.Ptr]
-const HASH_VISIT: [5]Lane = [Lane.Ptr, Lane.Ptr, WORD, WORD, Lane.Ptr]
-const WALK_FRAME: u32 = 32
+const HASH_VISIT: [5]Lane = [Lane.Ptr, Lane.Ptr, WIDE, WORD, Lane.Ptr]
+// A cell of a frame or of the stack's head holds an address, a count or a
+// hash, which is 64 bits on every target.
+const WALK_CELL: u32 = 8
+const WALK_FRAME: u32 = 4 * WALK_CELL
+const WALK_HEAD: u32 = 4 * WALK_CELL
 const WALK_INLINE: u32 = 16
-const WALK_COUNT: u32 = 8
-const WALK_CAPACITY: u32 = 16
-const WALK_STATE: u32 = 24
+const WALK_COUNT: u32 = WALK_CELL
+const WALK_CAPACITY: u32 = 2 * WALK_CELL
+const WALK_STATE: u32 = 3 * WALK_CELL
 
 fn (w: mut BodyLowering)->recipe_stub(runner: u32, visit: u32, sig: Signature) ?ValueId {
     let code: ValueId = w.graph->emit(Lane.Ptr, Op.EntryAddr{ ordinal: visit })
@@ -47,17 +51,17 @@ fn (w: mut BodyLowering)->runner_graph(kind: RecipeRunner, prototype: u32) ?Valu
     var site: ValueId = entry_input(3)
     let lane: Lane
     if kind == RecipeRunner.Hash {
-        second = w.graph->integer(0)
+        second = w.graph->constant(WIDE, 0)
         site = entry_input(2)
-        lane = WORD
+        lane = WIDE
     } else {
         lane = Lane.Ptr
     }
-    let stack: ValueId = w.graph->storage(32, 8)
-    let local: ValueId = w.graph->storage(WALK_INLINE * WALK_FRAME, 8)
+    let stack: ValueId = w.graph->storage(WALK_HEAD, WALK_CELL)
+    let local: ValueId = w.graph->storage(WALK_INLINE * WALK_FRAME, WALK_CELL)
     let head: BlockId = w.graph->block([])
     let done: BlockId = w.graph->block([])
-    w.graph->walk_write_word(stack, WALK_STATE, 0)
+    w.graph->store(w.graph->operand_at(stack, WALK_STATE), w.graph->constant(WIDE, 0))
     w.graph->walk_write(stack, 0, local)
     w.graph->walk_write_word(stack, WALK_COUNT, 0)
     w.graph->walk_write_word(stack, WALK_CAPACITY, u64(WALK_INLINE))
@@ -81,9 +85,9 @@ fn (w: mut BodyLowering)->runner_graph(kind: RecipeRunner, prototype: u32) ?Valu
     let code: ValueId = w.graph->read(Lane.Ptr, frame)
     let args: Run<ValueId> = w.payloads->add_values([
         stack,
-        w.graph->load(Lane.Ptr, frame, 8),
-        w.graph->load(lane, frame, 16),
-        w.graph->load(WORD, frame, 24),
+        w.graph->load(Lane.Ptr, frame, WALK_CELL),
+        w.graph->load(lane, frame, 2 * WALK_CELL),
+        w.graph->load(WORD, frame, 3 * WALK_CELL),
     ])
     let call: CallId = w.payloads->add_call(CallRow{ args: args, prototype: prototype, .. })
     let invoke = Op.CallIndirect{ code: code, call: call }
@@ -101,7 +105,7 @@ fn (w: mut BodyLowering)->runner_graph(kind: RecipeRunner, prototype: u32) ?Valu
     w.graph->begin(done)
     w->walk_release(stack, local)
     if kind == RecipeRunner.Hash {
-        return w.graph->load(WORD, stack, WALK_STATE)
+        return w.graph->load(WIDE, stack, WALK_STATE)
     }
     if kind == RecipeRunner.Equal {
         return w.graph->constant(Lane.Bool, 1)
@@ -176,7 +180,7 @@ fn (g: mut Graph)->walk_push(stack: ValueId, words: [4]ValueId) {
     let n: ValueId = g->load(WORD, stack, WALK_COUNT)
     let frame: ValueId = g->walk_frame(stack, n)
     for i, word in words {
-        g->walk_write(frame, u32(i) * 8, word)
+        g->walk_write(frame, u32(i) * WALK_CELL, word)
     }
     let at: ValueId = g->byte_address(stack, WALK_COUNT)
     let next: ValueId = g->arith(Arithmetic.Add, n, g->integer(1))
@@ -348,7 +352,7 @@ fn (w: mut BodyLowering)->link_std(turn: ?VisitTurn, hidden: u32) ?ValueId {
     if depth == null && hidden == 0 {
         return null
     }
-    let at: ValueId = w.graph->storage(TRACE_RUN_BYTES, 8)
+    let at: ValueId = w.graph->storage(TRACE_RUN_BYTES, WORD_BYTES)
     var n: ValueId = w.graph->integer(u64(hidden))
     if depth != null {
         n = w.graph->arith(Arithmetic.Add, w->read(WORD, depth), n)
