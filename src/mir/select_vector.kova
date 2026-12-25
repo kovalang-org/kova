@@ -289,6 +289,47 @@ fn (s: Selector).mask_word(m: mut Func, x: ValueId, dst: Operand) {
     s.add1(mut m, Op.Canonical{ lane: word_lane() }, in_reg(narrow), dst, 0)
 }
 
+// One bit per lane, unlike the word used to find the first set byte.
+fn (s: Selector).mask_bits(m: mut Func, lane: Lane, x: ValueId, dst: Operand) {
+    if s.rules.isa == Isa.X8664 {
+        match lane.bytes() {
+            1 => s.mask_word(mut m, x, dst)
+            2 => {
+                // packsswb duplicates the low eight mask bytes.
+                let narrowed: ValueId = s.vector_pair_step(mut m, 0x6663, x, x)
+                let bits: Operand = Selector.word(mut m)
+                s.mask_word(mut m, narrowed, bits)
+                s.add1(mut m, Op.AluImm{ kind: Alu.BitAnd, value: 255 }, bits, dst, 0)
+            }
+            4 => s.add1(mut m, Op.Vector{ word: 0x50 }, in_reg(x), dst, 0)
+            _ => s.add1(mut m, Op.Vector{ word: 0x6650 }, in_reg(x), dst, 0)
+        }
+        return
+    }
+    // `xtn` down to bytes, clearing the unused lanes. Weight each group of
+    // eight by successive powers of two, then sum within each group.
+    var bytes: ValueId = x
+    var size: u32 = lane.bytes()
+    for size > 1 {
+        size >>= 1
+        let xtn: u32 = 0x0e21_2800 | (u32(ctz64(u64(size))) << 22)
+        bytes = s.vector_step(mut m, xtn, bytes, Lane.Vec)
+    }
+    let word: Operand = s.word_imm(mut m, 0x8040_2010_0804_0201)
+    let weights: ValueId = s.vector_step(mut m, 0x4e08_0c00, word.value, Lane.Vec)
+    var sums: ValueId = s.vector_pair_step(mut m, 0x4e20_1c00, bytes, weights)
+    if lane.bytes() == 1 {
+        for _ in 0..<3 {
+            sums = s.vector_pair_step(mut m, 0x4e20_bc00, sums, sums)
+        }
+        // umov wD, vN.h[0]
+        s.add1(mut m, Op.Vector{ word: 0x0e02_3c00 }, in_reg(sums), dst, 0)
+    } else {
+        let sum: ValueId = s.vector_step(mut m, 0x0e31_b800, sums, Lane.F64)
+        s.add1(mut m, Op.Canonical{ lane: word_lane() }, in_reg(sum), dst, 0)
+    }
+}
+
 fn (s: Selector).select_vector(
     m: mut Func,
     g: core::Graph,
@@ -303,8 +344,9 @@ fn (s: Selector).select_vector(
         core::VectorKind.Some => s.mask_word(mut m, pair[0], dst)
         core::VectorKind.First => {
             if intel {
-                // `bsf`
-                s.add1(mut m, Op.Vector{ word: 0x00bc }, in_reg(pair[0]), dst, 0)
+                // A zero half can be scanned, but its index is never selected.
+                let scan = Op.BitScan{ bits: 32, leading: false }
+                s.add1(mut m, scan, in_reg(pair[0]), dst, 0)
                 return
             }
             // `rbit` and `clz` count trailing zeros.
@@ -312,6 +354,7 @@ fn (s: Selector).select_vector(
             let zeros: ValueId = s.vector_step(mut m, 0xdac0_1000, reversed, word_lane())
             s.add1(mut m, Op.ShiftImm{ kind: Shift.Right, count: 2 }, in_reg(zeros), dst, 0)
         }
+        core::VectorKind.Bits => s.mask_bits(mut m, lane, pair[0], dst)
         core::VectorKind.Count => s.mask_count(mut m, pair[0], dst)
         core::VectorKind.Shl,
         core::VectorKind.Shr,

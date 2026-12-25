@@ -1,0 +1,180 @@
+//! Scalar bit counts on the baseline CPUs.
+
+import kova_compiler::core
+
+// The test may be laid out after the scan, before its comparison has been
+// selected. Read the graph, including the negation of equality in `!=`.
+fn (s: Selector).tested_nonzero(g: core::Graph, ix: core::Index, at: BlockId, x: ValueId) bool {
+    var block: BlockId = at
+    for _ in 0..<8 {
+        let preds: []BlockId = ix.preds(block)
+        if preds.len() != 1 {
+            return false
+        }
+        let term: core::Term = g.term_at(preds[0])
+        match term {
+            core::Term.Branch => {
+                if term.yes != term.no && s.requires_set(g, term.cond, block == term.yes, x) {
+                    return true
+                }
+            }
+            _ => {}
+        }
+        block = preds[0]
+    }
+    return false
+}
+
+fn (s: Selector).requires_set(g: core::Graph, condition: ValueId, taken: bool, x: ValueId) bool {
+    var cond: ValueId = condition
+    var yes: bool = taken
+    for _ in 0..<2 {
+        let cmp: ?IntComparison = s.compare_of(g, cond)
+        if cmp == null || (cmp.op != core::Comparison.Ne && cmp.op != core::Comparison.Eq) {
+            return false
+        }
+        let unequal: bool = (cmp.op == core::Comparison.Ne) == yes
+        let pair: [2]ValueId = cmp.pair
+        if !s.is_zero(g, pair[1]) {
+            return unequal && pair[1] == x && s.is_zero(g, pair[0])
+        }
+        if pair[0] == x {
+            return unequal
+        }
+        if g.lane(pair[0]) != Lane.Bool {
+            return false
+        }
+        cond = pair[0]
+        yes = unequal
+    }
+    return false
+}
+
+fn (s: Selector).select_count(
+    m: mut Func,
+    g: core::Graph,
+    ix: core::Index,
+    block: BlockId,
+    kind: core::BitCount,
+    x: ValueId,
+    dst: Operand,
+) {
+    let int: IntLane = int_of(g.lane(x))
+    let leading: bool = kind == core::BitCount.Leading
+    var input: Operand = in_reg(x)
+    let intel: bool = s.rules.isa == Isa.X8664
+    // Count only the low bits, not the sign extension. A trailing scan
+    // never reaches the extension; bsr reads at least 32 bits.
+    if (
+        int.signed
+        && ((kind == core::BitCount.Ones && int.bits < 64) || (intel && leading && int.bits < 32))
+    ) {
+        let unsigned = Lane.Int{ bits: int.bits, signed: false }
+        input = in_reg(Selector.temp(mut m, unsigned))
+        s.add1(mut m, Op.Canonical{ lane: unsigned }, in_reg(x), input, 0)
+    }
+    if intel && kind != core::BitCount.Ones {
+        let scan = Op.BitScan{ bits: int.bits, leading: leading }
+        if s.tested_nonzero(g, ix, block, x) {
+            s.add1(mut m, scan, input, dst, 0)
+        } else if leading {
+            // After bsr, XOR with width - 1 must give width on zero.
+            let width = u64(int.bits)
+            let zero: Operand = s.word_imm(mut m, width | (width - 1))
+            s.add2(mut m, scan, input, zero, dst, 0)
+        } else {
+            // Test the source itself, keeping it live across rep bsf: TZCNT
+            // sets ZF for an odd source, BSF for a zero source.
+            let scanned: Operand = Selector.word(mut m)
+            s.add1(mut m, scan, input, scanned, 0)
+            let zero: Operand = s.word_imm(mut m, u64(int.bits))
+            let sel = Select{ cond: null, zero: null }
+            s.add(mut m, Op.ScalarSelect{ select: sel }, [zero, scanned, input], dst, 0)
+        }
+        return
+    }
+    if kind == core::BitCount.Ones {
+        if intel {
+            s.population(mut m, input, dst)
+        } else {
+            let raw: ValueId = Selector.temp(mut m, Lane.F64)
+            s.add1(mut m, Op.Canonical{ lane: Lane.F64 }, input, in_reg(raw), 0)
+            let bytes: ValueId = s.vector_step(mut m, 0x0e20_5800, raw, Lane.Vec)
+            let sum: ValueId = s.vector_step(mut m, 0x0e31_b800, bytes, Lane.F64)
+            s.add1(mut m, Op.Canonical{ lane: word_lane() }, in_reg(sum), dst, 0)
+        }
+        return
+    }
+    // A 32- or 64-bit clz already gives the width on zero. For narrower
+    // inputs align the top bit for clz, and stop either scan at a sentinel
+    // one bit beyond the input unless a set bit is guaranteed.
+    let wide: u32 = u32(int.bits == 64) << 31
+    if int.bits < 32 {
+        let stop: u8
+        if leading {
+            input = Selector.word(mut m)
+            s.add1(
+                mut m,
+                Op.ShiftImm{ kind: Shift.Left, count: 32 - int.bits },
+                in_reg(x),
+                input,
+                0,
+            )
+            stop = 31 - int.bits
+        } else {
+            stop = int.bits
+        }
+        if !s.tested_nonzero(g, ix, block, x) {
+            let marked: Operand = Selector.word(mut m)
+            s.add1(
+                mut m,
+                Op.AluImm{ kind: Alu.BitOr, value: i64(1) << i64(stop) },
+                input,
+                marked,
+                0,
+            )
+            input = marked
+        }
+    }
+    if !leading {
+        input = in_reg(s.vector_step(mut m, 0x5ac0_0000 | wide, input.value, word_lane()))
+    }
+    s.add1(mut m, Op.Vector{ word: 0x5ac0_1000 | wide }, input, dst, 0)
+}
+
+fn (s: Selector).word_imm(m: mut Func, bits: u64) Operand {
+    let out: Operand = Selector.word(mut m)
+    s.add0(mut m, Op.Imm{ bits: bits }, out)
+    return out
+}
+
+fn (s: Selector).alu_step(m: mut Func, kind: Alu, x: Operand, y: Operand) Operand {
+    let out: Operand = Selector.word(mut m)
+    s.add2(mut m, Op.Alu{ kind: kind }, x, y, out, 0)
+    return out
+}
+
+// SWAR: sum bits in pairs, pairs in nibbles, nibbles in bytes. Multiplying
+// by one in every byte leaves their sum in the top byte, without carries.
+fn (s: Selector).population(m: mut Func, x: Operand, dst: Operand) {
+    let shifted: Operand = Selector.word(mut m)
+    s.shift_right(mut m, x, 1, shifted)
+    let even: Operand = s.word_imm(mut m, 0x5555_5555_5555_5555)
+    let odd: Operand = s.alu_step(mut m, Alu.BitAnd, shifted, even)
+    let pairs: Operand = s.alu_step(mut m, Alu.Sub, x, odd)
+    let upper: Operand = Selector.word(mut m)
+    s.shift_right(mut m, pairs, 2, upper)
+    let mask: Operand = s.word_imm(mut m, 0x3333_3333_3333_3333)
+    let low: Operand = s.alu_step(mut m, Alu.BitAnd, pairs, mask)
+    let high: Operand = s.alu_step(mut m, Alu.BitAnd, upper, mask)
+    let nibbles: Operand = s.alu_step(mut m, Alu.Add, low, high)
+    let next: Operand = Selector.word(mut m)
+    s.shift_right(mut m, nibbles, 4, next)
+    let both: Operand = s.alu_step(mut m, Alu.Add, nibbles, next)
+    let each: Operand = s.word_imm(mut m, 0x0f0f_0f0f_0f0f_0f0f)
+    let bytes: Operand = s.alu_step(mut m, Alu.BitAnd, both, each)
+    let ones: Operand = s.word_imm(mut m, 0x0101_0101_0101_0101)
+    let total: Operand = Selector.word(mut m)
+    s.add2(mut m, Op.Mul, bytes, ones, total, 0)
+    s.shift_right(mut m, total, 56, dst)
+}

@@ -23,6 +23,8 @@ Float arithmetic works lane by lane. Integer vectors reject plain `+`, `-` and `
 
 A comparison yields one boolean per lane, not a `bool`: `f32x8` and `u32x8` both compare to `mask32x8`. Test a mask with `.any()` or `.all()`. Combine masks with `&`, `|` and `~`; `.select(a, b)` chooses from `a` where the mask is true and from `b` elsewhere. `.count()` counts true lanes; `.first()` returns the first true index or null.
 
+`m.to_bits()` puts lane `i` in bit `i`, one for true. The result is a `u32` for 32 lanes, a `u16` for 16 lanes and a `u8` otherwise, with unused bits zero. To visit just the true lanes in order, start with `var hits = m.to_bits()`. While `hits != 0`, `math::trailing_zeros(hits)` gives the next index and `hits &= hits -% 1` clears that bit.
+
 ## Loads and Stores
 
 `T.load(xs)` and `v.store(mut xs)` need a slice of exactly one vector's lane count. At the tail, `T.load_padded(xs, fill)` fills the missing lanes, `v.store_partial(mut xs)` writes just the lanes that fit, and `mask32x8.lanes_below(n)` selects the first `n` lanes. Load or store panics if the slice is longer than the vector, even for the tail forms.

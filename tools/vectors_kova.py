@@ -69,12 +69,16 @@ def mask(bits, n):
         ("Whether any lane is true.", f"pub fn (m: {m}).any() bool"),
         ("Whether every lane is true.", f"pub fn (m: {m}).all() bool"),
         ("How many lanes are true.", f"pub fn (m: {m}).count() usize"),
+        ("Bit `i` is one if lane `i` is true. Unused high bits are zero.", f"pub fn (m: {m}).to_bits() u{max(8, n)}"),
         ("The index of the first lane that is true; null where none is.", f"pub fn (m: {m}).first() ?usize"),
         (f"The mask of the first `n` lanes, at most {n}: lane `i` is true where `i < n`.", f"pub fn {m}.lanes_below(n: usize) {m}"),
     ]
     out = f"// `{m}`: what a comparison of {of} gives, {n} lanes.\n\n"
     for doc, head in fns:
-        out += wrap(doc) + head + " {\n" + BODY + "}\n\n"
+        out += wrap(doc)
+        if ".to_bits(" in head:
+            out += '// Also: "to_bitmask", "movemask", "_mm_movemask_epi8".\n'
+        out += head + " {\n" + BODY + "}\n\n"
     select_doc = (
         f"Picks each lane from `a` where `m`'s lane is true and from `b` where it is false. "
         f"`a` and `b` must have the same vector type ({of})."
