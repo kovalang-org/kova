@@ -25,9 +25,11 @@
 #if defined(__x86_64__)
 #include "arch/x86_64/find_byte.h"
 #include "arch/x86_64/compare.h"
+#include "arch/x86_64/fill.h"
 #elif defined(__aarch64__)
 #include "arch/arm64/find_byte.h"
 #include "arch/arm64/compare.h"
+#include "arch/arm64/fill.h"
 #else
 #error "the runtime has no arch/ files for this processor"
 #endif
@@ -56,6 +58,7 @@
 #include "core/find.h"
 #include "core/compare.h"
 #include "core/move.h"
+#include "core/fill.h"
 #if defined(__x86_64__)
 #include "arch/x86_64/teddy.h"
 #elif defined(__aarch64__)

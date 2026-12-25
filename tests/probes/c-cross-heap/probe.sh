@@ -39,3 +39,43 @@ if grep -Fq 'libkova-heap.a(' checked.map; then
     echo 'the checking heap linked the bundled heap' >&2
     exit 1
 fi
+
+# The runtime's own `memset` and its like come before the bundle's, and give way to the program's C.
+functions='memcmp bcmp memmove memcpy memset'
+awk -v names="$functions" '
+    BEGIN { n = split(names, list, " "); for (i = 1; i <= n; i++) want[list[i]] = 1 }
+    /:\([^)]*\)$/ { bundled = /libcompiler_rt[.]a\(/; next }
+    $NF in want && bundled { print $NF " is the bundle'"'"'s" > "/dev/stderr"; bad = 1 }
+    END { exit bad }
+' plain.map
+mkdir -p own_memory/src
+cat > own_memory/kova.toml <<'TOML'
+name = "own_memory"
+version = "0.1.0"
+
+[c]
+sources = ["own.c"]
+TOML
+echo 'int filled(void);' > own_memory/c.h
+{
+    echo '#include <stddef.h>'
+    echo 'int filled(void) { return 0; }'
+    for name in $functions; do
+        case $name in
+            memcmp | bcmp) echo "int $name(const void *a, const void *b, size_t n) { return a == b || n == 0 ? 0 : 1; }" ;;
+            memset) echo 'void *memset(void *to, int byte, size_t n) { volatile char *d = to; while (n--) *d++ = (char)byte; return to; }' ;;
+            *) echo "void *$name(void *to, const void *from, size_t n) { volatile char *d = to; const char *s = from; while (n--) *d++ = *s++; return to; }" ;;
+        esac
+    done
+} > own_memory/own.c
+cat > own_memory/src/main.kova <<'KOVA'
+import c
+
+#c(never_blocks)
+fn main() u8 {
+    return u8(c::filled())
+}
+KOVA
+for mode in '' --release; do
+    "$kova" build ${mode:+"$mode"} --target="$target" --out-dir=built own_memory
+done
