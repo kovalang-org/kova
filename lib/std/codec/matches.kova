@@ -1,5 +1,5 @@
 // The search for matches: which places before this one begin with the same bytes, the nearest
-// first, up to `DEPTH` of them. A match waits for the next place's, which may be better. `Fast`
+// first, up to a limit. A match waits for the next place's, which may be better. `Fast`
 // looks at fewer and waits for nothing (`fast.kova`).
 import std
 import std::math
@@ -11,7 +11,7 @@ const VIEW: usize = 65_536 + AHEAD
 // Where the view must go on by a window: a match from the last place before it ends in 16 bits.
 const VIEW_STOP: usize = 65_536 - 264
 
-// The table of places at `Balanced`. For each place in the view, the one before it with the same
+// The table of places for the search. For each place in the view, the one before it with the same
 // hash of four bytes; then the last place of each of those hashes, and of each hash of three bytes.
 // 0 is none. An entry may stand for other bytes, so these are always compared.
 const HEADS: usize = 65_536
@@ -24,10 +24,31 @@ const PLACES: usize = NEAR + 8 * 1024
 const NEAR_REACH: usize = 4096
 
 // How long a search goes on: how many places it looks at, how many for a match better than the one
-// at the place before, and the length that is enough.
-const DEPTH: u32 = 24
-const DEPTH_AFTER: u32 = 6
-const ENOUGH: usize = 128
+// at the place before, the length that is enough and the furthest distance. Only the deep search
+// uses the last distance: a match of three comes only from the separate near table.
+struct Limits {
+    depth: u32,
+    after: u32,
+    enough: usize,
+    reach: usize,
+}
+
+// Keep the limits constant in both hot loops.
+interface Search {
+    fn Self.limits() Limits
+}
+
+struct Normal implements Search {}
+
+struct Deep implements Search {}
+
+fn Normal.limits() Limits {
+    return Limits{ depth: 24, after: 6, enough: 128, reach: WINDOW - 1 }
+}
+
+fn Deep.limits() Limits {
+    return Limits{ depth: 400, after: 200, enough: 256, reach: WINDOW }
+}
 
 // Finds literals and matches until `stop`, or until there are `most` sequences.
 fn (z: mut Deflater)->find(stop: usize, most: usize) {
@@ -44,15 +65,16 @@ fn (z: mut Deflater)->find(stop: usize, most: usize) {
         let limit: usize = math::min(last - z.view, VIEW_STOP)
         if z.level == std::CompressionLevel.Fast {
             z->find_fast(limit, most)
+        } else if z.level == std::CompressionLevel.Small {
+            z->find_chains<Deep>(limit, most)
         } else {
-            z->find_balanced(limit, most)
+            z->find_chains<Normal>(limit, most)
         }
     }
 }
 
 // Moves the view on by a window, and the tables with it, once `at` is `VIEW_STOP` in it. For an `at` with
-// input after it: that is less than `HELD`, so the view moves once at most before `move_down`, and the
-// buffer always has all of it.
+// input after it: the buffer has room for a whole view even at the last such place.
 fn (z: mut Deflater)->keep_in_view() {
     if z.at - z.view < VIEW_STOP {
         return
@@ -79,11 +101,12 @@ fn go_on(table: mut []u16) {
     }
 }
 
-// `find` within one view, up to `limit` in it, at `Balanced`.
-fn (z: mut Deflater)->find_balanced(limit: usize, most: usize) {
+// `find` within one view, up to `limit` in it, by a search of the chains.
+fn (z: mut Deflater)->find_chains<S: Search>(limit: usize, most: usize) {
+    let how: Limits = S.limits()
     let view: []u8 = z.buffer[z.view..][..<VIEW]
     let places: mut []u16 = mut z.places[..<PLACES]
-    let sequences: mut []u32 = mut z.sequences[..<SEQUENCES]
+    let sequences: mut []u32 = mut z.sequences[0..]
     let symbols: mut []u32 = mut z.part.symbols[..<512]
     let distances: mut []u32 = mut z.part.distances[..<32]
     let end: usize = z.filled - z.view
@@ -110,14 +133,14 @@ fn (z: mut Deflater)->find_balanced(limit: usize, most: usize) {
             next = usize(places[usize(u16.wrap(next))])
         }
         apart = word_at(view, ahead) ^ word_at(view, at +% 1)
-        var floor: usize = floor_of(at)
+        var floor: usize = floor_of(at, how.reach)
         var close: usize = 0
         if dense {
             close = enter_near(view, mut places, at)
         }
         var found: u32 = 0
         if next > floor {
-            found = search(view, places, at, next, floor, z.shortest - 1, DEPTH)
+            found = search<S>(view, places, at, next, floor, z.shortest - 1, how.depth)
         }
         if found == 0 && close != 0 && at -% close <= NEAR_REACH {
             if ((word_at(view, close) ^ word_at(view, at)) << 8) == 0 {
@@ -147,7 +170,7 @@ fn (z: mut Deflater)->find_balanced(limit: usize, most: usize) {
         var from: usize = at
         for {
             at +%= 1
-            if (found >> 16) >= u32(ENOUGH) || at >= limit {
+            if (found >> 16) >= u32(how.enough) || at >= limit {
                 break
             }
             next = ahead
@@ -158,13 +181,13 @@ fn (z: mut Deflater)->find_balanced(limit: usize, most: usize) {
             if dense {
                 enter_near(view, mut places, at)
             }
-            floor = floor_of(at)
+            floor = floor_of(at, how.reach)
             if next <= floor {
                 at +%= 1
                 break
             }
             let least: usize = math::max(usize(found >> 16) -% 1, 3)
-            let better: u32 = search(view, places, at, next, floor, least, DEPTH_AFTER)
+            let better: u32 = search<S>(view, places, at, next, floor, least, how.after)
             if !is_better(better, found) {
                 at +%= 1
                 break
@@ -237,10 +260,10 @@ fn add_match(
     return at + 1
 }
 
-// The last place too far back for a match at `at`.
-fn floor_of(at: usize) usize {
-    if at > WINDOW {
-        return at -% WINDOW
+// The last place too far back for a match at `at`, or 0 (the end of the chain).
+fn floor_of(at: usize, reach: usize) usize {
+    if at > reach {
+        return at -% reach -% 1
     }
     return 0
 }
@@ -268,7 +291,7 @@ fn enter_near(view: []u8, places: mut []u16, at: usize) usize {
 
 // The longest match at `at` of more than `least` bytes, `length << 16 | distance`, or 0, among
 // `depth` places from `first` on, the nearest first, all after `floor`.
-fn search(
+fn search<S: Search>(
     view0: []u8,
     places0: []u16,
     at: usize,
@@ -277,6 +300,7 @@ fn search(
     least: usize,
     depth: u32,
 ) u32 {
+    let enough: usize = S.limits().enough
     let view: []u8 = view0[..<VIEW]
     let places: []u16 = places0[..<PLACES]
     let stop: u16 = u16.wrap(floor)
@@ -299,7 +323,7 @@ fn search(
         if same > best {
             best = same
             found = (u32.wrap(same) << 16) | u32.wrap(at -% usize(next))
-            if same >= ENOUGH {
+            if same >= enough {
                 return found
             }
         }

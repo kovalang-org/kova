@@ -14,6 +14,8 @@ struct BlockEncoder {
     factor: u64,
     // At `Balanced`, the second table.
     short_places: List<u32>,
+    // At `Small`, one byte for each place.
+    tags: List<u8>,
     // The last two distances, as a reader knows them.
     near: [2]usize,
     // The sequences of the block: `count` of them as the search gives them, then their extra bits.
@@ -33,6 +35,7 @@ fn BlockEncoder.new(level: std::CompressionLevel, size: ?usize) BlockEncoder {
     var sequences: usize = math::min(most / SHORTEST + 1, SEQUENCES)
     let whole: usize = size ?? usize.MAX
     var places: usize = usize(1) << table_bits(whole, LONG_BITS)
+    var tags: usize = 0
     var short_places: usize = places / 2
     if level == std::CompressionLevel.Fast {
         // An entry for every other byte is enough here, and a small body pays for clearing them.
@@ -40,12 +43,17 @@ fn BlockEncoder.new(level: std::CompressionLevel, size: ?usize) BlockEncoder {
         short_places = 0
         // More would gain nothing here: a block that ends early has codes that fit it better.
         sequences = math::min(sequences, SEQUENCES / 2)
+    } else if level == std::CompressionLevel.Small {
+        places = usize(1) << table_bits(whole, 21)
+        tags = places
+        short_places = 0
     }
     return BlockEncoder{
         level: level,
         places: List<u32>.filled(places, 0),
         factor: fast_factor(whole),
         short_places: List<u32>.filled(short_places, 0),
+        tags: List<u8>.filled(tags, 0),
         near: [1, 4],
         sequences: List<u64>.filled(sequences, 0),
         count: 0,
@@ -60,6 +68,9 @@ fn BlockEncoder.new(level: std::CompressionLevel, size: ?usize) BlockEncoder {
 fn window_of(level: std::CompressionLevel) usize {
     if level == std::CompressionLevel.Fast {
         return FAST_WINDOW
+    }
+    if level == std::CompressionLevel.Small {
+        return SMALL_WINDOW
     }
     return BALANCED_WINDOW
 }
@@ -91,6 +102,9 @@ fn (z: mut BlockEncoder)->encode(
     var end: usize = to
     if z.level == std::CompressionLevel.Fast {
         end = z->find_fast(view[..<to], from)
+    } else if z.level == std::CompressionLevel.Small {
+        let size: usize = small_block(view[from..<to])
+        end = z->find_small(view[..<(from + size)], from)
     } else {
         end = z->find_balanced(view[..<to], from)
     }
@@ -187,15 +201,23 @@ fn copy_literals(from: []u8, to: mut []u8, count: usize) {
     }
 }
 
+// Low bits of each place used for its tag. At Small the tags are in a separate table.
+fn (z: BlockEncoder).tag_width() u32 {
+    if z.level == std::CompressionLevel.Fast {
+        return FAST_TAG
+    }
+    if z.level == std::CompressionLevel.Small {
+        return 0
+    }
+    return BALANCED_TAG
+}
+
 // Moves the places in the tables back by `gone` bytes, as the view went on by as many. Those that
 // would lie before it become 0.
 fn (z: mut BlockEncoder)->go_on(gone: usize) {
-    var tag: u32 = BALANCED_TAG
-    if z.level == std::CompressionLevel.Fast {
-        tag = FAST_TAG
-    }
-    move_places(mut z.places, u32.wrap(gone) << tag)
-    move_places(mut z.short_places, u32.wrap(gone) << tag)
+    let by: u32 = u32.wrap(gone) << z.tag_width()
+    move_places(mut z.places, by)
+    move_places(mut z.short_places, by)
 }
 
 fn move_places(places: mut []u32, gone: u32) {
@@ -208,10 +230,7 @@ fn move_places(places: mut []u32, gone: u32) {
 
 // How far the search looks at once: a view has no place too large for an entry of the tables.
 fn (z: BlockEncoder).longest_view() usize {
-    if z.level == std::CompressionLevel.Fast {
-        return usize(1) << usize(32 - FAST_TAG)
-    }
-    return usize(1) << usize(32 - BALANCED_TAG)
+    return usize(1) << usize(32 - z.tag_width())
 }
 
 // The most bytes a frame has before its blocks.

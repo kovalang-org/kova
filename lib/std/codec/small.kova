@@ -1,0 +1,388 @@
+// `Small` on dense data: keep several choices at each place. The first plan in a block is made twice, first
+// to learn what its symbols cost. Each later part has the counts of all those before it.
+import std
+import std::math
+import std::simd
+
+// An exact number of longest matches: avoid breaking one at every part of a long run.
+const PLAN_PART: usize = LONGEST * 16
+// As at Balanced, room for the last whole view of the search.
+const PLAN_HELD: usize = VIEW_STOP + 6 * WINDOW
+const PLAN_BUFFER: usize = VIEW + 6 * WINDOW
+// A match for every three bytes and a sequence for every RUN literals, with a last one left over.
+const PLAN_RESERVE: usize = PLAN_PART / 3 + PLAN_PART / RUN + 2
+// A plan costs more here than at Balanced, but gains more on short matches too.
+const PLAN_CROWDED: usize = 90
+const PLAN_SPARSE: usize = 76
+const PLAN_DEPTH: usize = 20
+const LONG_MATCH: usize = 64
+const MORE: u32 = 1 << 31
+
+struct Planner {
+    // Last place for each hash of three bytes and of four, then two children for each place of
+    // the window. A place is its index in the buffer plus one, so 0 stands for none.
+    tree: List<u32>,
+    // Matches, nearest first for each place: length above distance, MORE when another precedes it
+    // at this place. A zero for a literal alone. A long match stands for all the bytes it covers.
+    matches: List<u32>,
+    // As at Balanced, what the rest costs above the first step to take.
+    path: List<u64>,
+}
+
+fn Planner.new() Planner {
+    return Planner{ tree: List<u32>.new(), matches: List<u32>.new(), path: List<u64>.new() }
+}
+
+fn (z: mut Deflater)->prepare_plan(ends: bool) {
+    z.planned = true
+    var size: usize = PLAN_BUFFER
+    if ends {
+        size = z.filled
+        // A short input stays with the plan and never needs the full chain table.
+        z.short = size <= 2 * WINDOW
+    }
+    var bits: u32 = 6
+    for bits < 15 && (size >> usize(bits + 1)) != 0 {
+        bits += 1
+    }
+    z.shift = 32 - bits
+    let hashes: usize = usize(1) << usize(bits)
+    z.small.tree = List<u32>.filled(hashes * 2 + math::min(WINDOW, size) * 2, 0)
+    let part: usize = math::min(PLAN_PART, size)
+    z.small.matches = List<u32>.filled(part * 4 + PLAN_DEPTH + 1, 0)
+    z.small.path = List<u64>.filled(part + 1, 0)
+    // The block maker checks for a whole spare part, even when only a few bytes are left.
+    // Without that space, noise just over a part long would need two stored blocks.
+    var room: usize = part / 3 + part / RUN + 2
+    if size > part {
+        room = math::min((size + PLAN_PART - 1) / PLAN_PART * PLAN_RESERVE, 48 * 1024)
+    }
+    z.sequences = List<u32>.filled(room, 0)
+}
+
+// Only the active table follows the input. On a change, rebuild the other from the window.
+// Short whole inputs never get here: the tree has all its roots and a full window of children.
+fn (z: mut Deflater)->choose_small() {
+    if !z.planned && z.work > PLAN_CROWDED * 16 {
+        z.planned = true
+        z->fill_tree()
+    } else if z.planned && z.work < PLAN_SPARSE * 16 {
+        z.planned = false
+        if z.places.len() == 0 {
+            z.places = List<u16>.filled(PLACES, 0)
+            z.buffer->append_filled(PLAN_BUFFER - z.buffer.len(), 0)
+        }
+        z.view = z.window_start()
+        z->fill_places()
+    }
+}
+
+// On changing from chains, rebuild the tree from the window. Only the roots need clearing:
+// the children are written before they can be reached.
+fn (z: mut Deflater)->fill_tree() {
+    for i in 0..<(2 * WINDOW) {
+        z.small.tree[i] = 0
+    }
+    var from: usize = z.at - math::min(z.at, WINDOW)
+    for from < z.at {
+        let stop: usize = math::min(z.at, from + PLAN_PART)
+        z->gather(from, stop)
+        from = stop
+    }
+}
+
+fn (p: mut Planner)->slide(gone: usize) {
+    for i in 0..<p.tree.len() {
+        let x: u32 = p.tree[i]
+        p.tree[i] = x -% math::min(x, u32.wrap(gone))
+    }
+}
+
+// A binary search tree for each hash, newest at its root. Split the old tree on the way down:
+// a smaller string goes to the right of the smaller ones, a larger to the left of the larger.
+// Only a longer match than all those nearer adds a choice.
+fn (z: mut Deflater)->gather(start: usize, stop: usize) usize {
+    let data: []u8 = z.buffer
+    let base: usize = start - math::min(start, WINDOW)
+    let view: []u8 = data[base..]
+    let tree: mut []u32 = mut z.small.tree[0..]
+    let matches: mut []u32 = mut z.small.matches[0..]
+    let shift: u32 = z.shift
+    let hashes: usize = usize(1) << usize(32 - shift)
+    var at: usize = start
+    var n: usize = 0
+    for at < stop {
+        let first: usize = n
+        let word: u32 = u32.from_little_endian(data[at..<(at + 4)])
+        let three = usize(((word << 8) *% MIX_SHORT) >> (shift & 31))
+        let four: usize = hashes +% usize((word *% MIX_SHORT) >> (shift & 31))
+        let near = usize(tree[three])
+        var next = usize(tree[four])
+        tree[three] = u32.wrap(at +% 1)
+        tree[four] = u32.wrap(at +% 1)
+        var smaller: usize = hashes *% 2 +% (at & (WINDOW - 1)) *% 2
+        var larger: usize = smaller +% 1
+        let left: usize = stop -% at
+        var best: usize = 2
+        var flag: u32 = 0
+        // The one distance and length reserved for a literal run isn't a choice.
+        if near != next && near != 0 && at -% near +% 1 < WINDOW && left >= 3 {
+            let other: u32 = u32.from_little_endian(data[(near - 1)..<(near + 3)])
+            if ((other ^ word) << 8) == 0 {
+                matches[n] = (3 << 16) | u32.wrap(at -% near +% 1)
+                n +%= 1
+                best = 3
+                flag = MORE
+            }
+        }
+        let target: u8x16 = u8x16.load(data[at..<(at + 16)])
+        for _ in 0..<PLAN_DEPTH {
+            let from: usize = next -% 1
+            let distance: usize = at -% from
+            if next == 0 || distance > WINDOW {
+                break
+            }
+            let other: u8x16 = u8x16.load(data[from..<(from + 16)])
+            let diff: ?usize = (~(target == other)).first()
+            var length: usize = 0
+            if diff != null {
+                length = diff
+            } else {
+                length = same_from(view, from -% base, at -% base)
+            }
+            let found: usize = math::min(length, left)
+            if found > best && !(distance == WINDOW && found == 3) {
+                matches[n] = flag | (u32.wrap(found) << 16) | u32.wrap(distance)
+                n +%= 1
+                flag = MORE
+                best = found
+            }
+            let child: usize = hashes *% 2 +% (from & (WINDOW - 1)) *% 2
+            // Its children are too old, and their slots now belong to `at`.
+            if distance == WINDOW {
+                break
+            }
+            if length >= LONG_MATCH {
+                tree[smaller] = tree[child]
+                tree[larger] = tree[child + 1]
+                smaller = child
+                larger = child + 1
+                break
+            }
+            if data[from +% length] < data[at +% length] {
+                tree[smaller] = u32.wrap(next)
+                smaller = child +% 1
+                next = usize(tree[smaller])
+            } else {
+                tree[larger] = u32.wrap(next)
+                larger = child
+                next = usize(tree[larger])
+            }
+        }
+        tree[smaller] = 0
+        tree[larger] = 0
+        // Keep the nearest three choices and the longest, even at the depth limit.
+        if n > first + 4 {
+            matches[first + 3] = matches[n - 1]
+            n = first + 4
+        }
+        if flag == 0 {
+            matches[n] = 0
+            n +%= 1
+        }
+        if best >= LONG_MATCH {
+            at +%= best
+            // Inside a match we are taking, replace the root without searching. Inheriting its
+            // children can disturb the order and miss a match, but not invent one: each candidate
+            // must still be in the window and is compared with the input.
+            for i in (at - best + 1)..<at {
+                let tail: u32 = u32.from_little_endian(data[i..<(i + 4)])
+                let slot: usize = hashes +% usize((tail *% MIX_SHORT) >> (shift & 31))
+                let old = usize(tree[slot]) -% 1
+                let node: usize = hashes *% 2 +% (i & (WINDOW - 1)) *% 2
+                if old < i && i -% old < WINDOW {
+                    let child: usize = hashes *% 2 +% (old & (WINDOW - 1)) *% 2
+                    tree[node] = tree[child]
+                    tree[node +% 1] = tree[child +% 1]
+                } else {
+                    tree[node] = 0
+                    tree[node +% 1] = 0
+                }
+                tree[slot] = u32.wrap(i +% 1)
+            }
+        } else {
+            at +%= 1
+        }
+    }
+    return n
+}
+
+// Prices in sixteenths of a bit above the low 32 bits of a step. The length carries its
+// part of the step too, so adding a distance gives the whole step.
+struct Tariff {
+    literal: [256]u64,
+    length: [259]u64,
+    distance: [32]u64,
+}
+
+fn Tariff.new() Tariff {
+    return Tariff{
+        literal: [256]u64.filled(0),
+        length: [259]u64.filled(0),
+        distance: [32]u64.filled(0),
+    }
+}
+
+fn (t: mut Tariff)->estimate(bytes: []u8) {
+    // When the alphabet is small, sequences of three or four letters rarely save a bit.
+    var frequencies = [256]u32.filled(0)
+    for byte in bytes {
+        frequencies[usize(byte)] +%= 1
+    }
+    let base: u32 = log_16(u32(bytes.len()) + 1)
+    for i in 0..<256 {
+        t.literal[i] = (price(base, frequencies[i]) + 12) << 32
+    }
+    for i, code in LENGTH_CODES {
+        let cost: u64 = 48 + u64(code) * 4 + u64(LENGTH_EXTRA[usize(code) - 1]) * 16
+        t.length[i + 3] = (cost << 32) | (u64(i + 3) << 16)
+    }
+    for code in 0..<DISTANCES_CODED {
+        t.distance[place_of(code)] = (5 + u64(distance_extra(code))) << 36
+    }
+}
+
+fn (t: mut Tariff)->learn(counts: Counts) {
+    let base: u32 = log_16(weigh(counts.symbols[..<LITERALS]).all + 1)
+    for i in 0..<256 {
+        t.literal[i] = price(base, counts.symbols[i]) << 32
+    }
+    for i, code in LENGTH_CODES {
+        let cost: u64 = (
+            price(base, counts.symbols[256 + usize(code)]) + u64(LENGTH_EXTRA[usize(code) - 1]) * 16
+        )
+        t.length[i + 3] = (cost << 32) | (u64(i + 3) << 16)
+    }
+    let far: u32 = log_16(weigh(counts.distances).all + 1)
+    for code in 0..<DISTANCES_CODED {
+        let i: usize = place_of(code)
+        t.distance[i] = (price(far, counts.distances[i]) + u64(distance_extra(code)) * 16) << 32
+    }
+}
+
+fn (z: mut Deflater)->cheapest(n: usize, t: Tariff) {
+    let bytes: []u8 = z.buffer[z.at..<z.found_to]
+    let matches: []u32 = z.small.matches
+    let path: mut []u64 = mut z.small.path[0..]
+    var at: usize = bytes.len()
+    path[at] = 0
+    var i: usize = n
+    var cost: u64 = 0
+    for at > 0 {
+        i -%= 1
+        var m: u32 = matches[i]
+        var length = usize((m >> 16) & 511)
+        if length >= LONG_MATCH {
+            // A shorter match starting before this one may not end inside it.
+            for j in 1..<length {
+                path[at - j] = NEVER
+            }
+            at -= length
+            let distance: u32 = m & 0xFFFF
+            let step: u64 = (
+                cost
+                +% t.distance[distance_place(distance -% 1)]
+                +% t.length[length]
+                +% u64(distance)
+            )
+            path[at] = step
+            cost = step & COST
+            for m >= MORE {
+                i -= 1
+                m = matches[i]
+            }
+            continue
+        }
+        at -%= 1
+        let byte = usize(bytes[at])
+        var best: u64 = cost +% t.literal[byte] +% (1 << 16) +% u64(byte)
+        for m != 0 {
+            let distance: u32 = m & 0xFFFF
+            let away: u64 = t.distance[distance_place(distance -% 1)] +% u64(distance)
+            var before: usize = 2
+            if m >= MORE {
+                i -%= 1
+                m = matches[i]
+                before = usize((m >> 16) & 511)
+            } else {
+                m = 0
+            }
+            // Nor may a longer match be shortened to the marker for a literal run.
+            if distance == u32(WINDOW) && before == 2 {
+                before = 3
+            }
+            // Each length uses the nearest distance found for it.
+            for length > before {
+                let rest: u64 = path[at +% length] & COST
+                best = math::min(best, rest +% away +% t.length[length])
+                length -%= 1
+            }
+        }
+        path[at] = best
+        cost = best & COST
+    }
+}
+
+fn (z: mut Deflater)->follow() {
+    let path: []u64 = z.small.path[..<(z.found_to - z.at)]
+    let symbols: mut []u32 = mut z.part.symbols[0..]
+    let distances: mut []u32 = mut z.part.distances[0..]
+    let sequences: mut []u32 = mut z.sequences[0..]
+    var run: usize = 0
+    var count: usize = z.count
+    var at: usize = 0
+    for at < path.len() {
+        let step = u32.wrap(path[at])
+        let length = usize(step >> 16)
+        if length == 1 {
+            symbols[usize(u8.wrap(step))] +%= 1
+            run +%= 1
+        } else {
+            count = add_match(
+                mut sequences,
+                mut symbols,
+                mut distances,
+                count,
+                run,
+                length,
+                step & 0xFFFF,
+            )
+            run = 0
+        }
+        at +%= length
+    }
+    z.count = count
+    z.run = run
+}
+
+fn (z: mut Deflater)->plan_part(end: usize) {
+    if z.at >= end {
+        return
+    }
+    let n: usize = z->gather(z.at, end)
+    z.found_to = end
+    var t = Tariff.new()
+    if z.counted_to == z.block {
+        t->estimate(z.buffer[z.at..<end])
+        z->cheapest(n, t)
+        z->follow()
+        t->learn(z.part)
+        z.part = Counts.new()
+        z.count = 0
+    } else {
+        t->learn(z.counts)
+    }
+    z->cheapest(n, t)
+    z->follow()
+    z.at = end
+}

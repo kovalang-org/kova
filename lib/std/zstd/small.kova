@@ -1,0 +1,207 @@
+// At `Small`, a hash leads to a row of places. Their tags, a byte of each hash, are
+// together so they can be compared in one step. The first byte of the row says which of the
+// fifteen places is newest: that one first, then the ones after it, starting over at the end.
+import std::math
+
+const SMALL_WINDOW: usize = 4 * 1024 * 1024
+
+// One bit for each matching tag. The first byte isn't a tag.
+fn tag_bits(row: []u8, tag: u8, flags: mut []u8) u16 {
+    let same: mask8x16 = u8x16.load(row) == u8x16.filled(tag)
+    if !same.any() {
+        return 0
+    }
+    same.select(u8x16.filled(1), u8x16.filled(0)).store(mut flags)
+    // Each 1 contributes its own power of two to the high byte.
+    let weights: u64 = 0x0102_0408_1020_4080
+    let low: u64 = load_eight(flags, 0) *% weights
+    let high: u64 = load_eight(flags, 8) *% weights
+    return u16.wrap(((low >> 56) & 254) | ((high >> 56) << 8))
+}
+
+fn enter_row(tags: mut []u8, places: mut []u32, at: usize, tag: u8) {
+    var i: u8 = tags[0] -% 1
+    if tags[0] <= 1 {
+        i = 15
+    }
+    tags[0] = i
+    tags[usize(i)] = tag
+    places[usize(i)] = u32.wrap(at)
+}
+
+// Where and how much a match saves, roughly. Give a byte four bits, and charge the bits of
+// the distance. The extra 32 let even a short match far back have a positive saving.
+struct Saving {
+    at: usize,
+    length: usize,
+    distance: usize,
+    bits: usize,
+}
+
+fn (z: mut BlockEncoder)->find_small(view: []u8, from: usize) usize {
+    let table: mut []u32 = mut z.places[..<z.places.len()]
+    let tags: mut []u8 = mut z.tags[..<z.tags.len()]
+    let shift: u64 = shift_of(table) + 4
+    // Four bytes on small inputs, where even a short match is cheap to name.
+    var factor: u64 = FACTOR << 24
+    if table.len() <= (1 << 19) {
+        factor = FACTOR << 32
+    }
+    let sequences: mut []u64 = mut z.sequences[..<z.sequences.len()]
+    let limit: usize = less(view.len(), 7)
+    var rep: usize = z.near[0]
+    var other: usize = z.near[1]
+    var count: usize = 0
+    var start: usize = from
+    var at: usize = math::max(from, 1)
+    var indexed: usize = from
+    var flags = [16]u8.filled(0)
+    for at < limit && count < sequences.len() {
+        // With no literals it is the second distance that takes the shortest code.
+        if at == start && at >= other && load_four(view, at) == load_four(view, at - other) {
+            let n: usize = common(view, at - other, at)
+            sequences[count] = sequence_of(0, n, 1)
+            count += 1
+            let last: usize = rep
+            rep = other
+            other = last
+            at += n
+            start = at
+            continue
+        }
+        // Put the places passed over into the table too. Only the end of a long match, and
+        // nothing between probes where there has been no match for a long time.
+        if at - start < 2048 {
+            indexed = math::max(indexed, less(at, 96))
+            for indexed < at {
+                let hash: u64 = load_eight(view, indexed) *% factor
+                let slot: usize = usize(hash >> (shift & 63)) *% 16
+                enter_row(
+                    mut tags[slot..<(slot +% 16)],
+                    mut table[slot..<(slot +% 16)],
+                    indexed,
+                    u8.wrap(hash >> 32),
+                )
+                indexed +%= 1
+            }
+        }
+        var best = Saving{ at: at, length: 0, distance: 0, bits: 0 }
+        // A short match may give way to a better one up to two bytes ahead. Enter each
+        // probe now: even the shortest match takes four bytes, past every place we enter.
+        var here: usize = at
+        for here < limit {
+            let word: u64 = load_eight(view, here)
+            let hash: u64 = word *% factor
+            let slot: usize = usize(hash >> (shift & 63)) *% 16
+            let tag: u8 = u8.wrap(hash >> 32)
+            let row: mut []u8 = mut tags[slot..<(slot +% 16)]
+            let places: mut []u32 = mut table[slot..<(slot +% 16)]
+            // One literal and a repeat can be cheaper than a longer match beginning here.
+            // The last distance always fits: initially 1, and a slide keeps the whole window.
+            if load_four(view, here +% 1 -% rep) == u32.wrap(word >> 8) {
+                let n: usize = common(view, here + 1 - rep, here + 1)
+                if 32 + 4 * n > best.bits + 1 {
+                    best = Saving{ at: here + 1, length: n, distance: rep, bits: 32 + 4 * n }
+                }
+            }
+            let floor: usize = less(here, SMALL_WINDOW)
+            var length: usize = 3
+            let head: usize = usize(row[0])
+            // Rotate the bits, not the entries. After a move a stale tag may give place 0;
+            // it too must pass the comparison, and be within the window.
+            var hits: u32 = u32(math::rotate_right(tag_bits(row, tag, mut flags), u16(head)))
+            for hits != 0 {
+                let first: usize = bit_length(hits & (0 -% hits)) -% 1
+                hits &= hits -% 1
+                let place: usize = usize(places[(head +% first) & 15])
+                if place < floor {
+                    break
+                }
+                if view[place +% length] == view[here +% length] {
+                    let n: usize = common(view, place, here)
+                    if n > length {
+                        length = n
+                        let distance: usize = here -% place
+                        let price: usize = bit_length(u32.wrap(distance))
+                        if 32 + 4 * n > best.bits + price + (here - at) * 3 {
+                            best = Saving{
+                                at: here,
+                                length: n,
+                                distance: distance,
+                                bits: 32 + 4 * n - price,
+                            }
+                        }
+                        if n >= 64 || here + n == view.len() {
+                            break
+                        }
+                    }
+                }
+            }
+            enter_row(mut row, mut places, here, tag)
+            indexed = here + 1
+            if best.length == 0 || best.length >= 32 || here == at + 2 {
+                break
+            }
+            here += 1
+        }
+        if best.length == 0 {
+            at += 1 + ((at - start) >> 8)
+            continue
+        }
+        let distance: usize = best.distance
+        let place: usize = best.at - distance
+        let more: usize = common_before(view, place, best.at, math::min(best.at - start, place))
+        let plain: usize = best.at - start - more
+        var value: usize = distance + 3
+        if distance == rep && plain > 0 {
+            value = 1
+        } else {
+            if distance == other {
+                value = 1 + usize(u8(plain > 0))
+            }
+            other = rep
+            rep = distance
+        }
+        sequences[count] = sequence_of(plain, best.length + more, value)
+        count += 1
+        at = best.at + best.length
+        start = at
+    }
+    z.near = [rep, other]
+    z.count = count
+    if count == sequences.len() {
+        return start
+    }
+    return view.len()
+}
+
+// A change of alphabet can cost a block more than another set of codes. Compare samples of
+// neighbouring pieces, one byte in seven so that words of two, four or eight are seen all over.
+// Keep at least 32 KiB. Split if fewer than 830 of the 1171 samples (about 71%) overlap.
+fn small_block(block: []u8) usize {
+    let piece: usize = 8192
+    if block.len() < 5 * piece {
+        return block.len()
+    }
+    var before = [256]u32.filled(0)
+    for i in 3..<(block.len() / piece) {
+        let part: []u8 = block[(i * piece)..<(i * piece + piece)]
+        var now = [256]u32.filled(0)
+        var at: usize = 0
+        for at < piece {
+            now[usize(part[at])] +%= 1
+            at +%= 7
+        }
+        if i > 3 {
+            var shared: u32 = 0
+            for j in 0..<256 {
+                shared +%= math::min(before[j], now[j])
+            }
+            if shared < 830 {
+                return i * piece
+            }
+        }
+        before = now
+    }
+    return block.len()
+}

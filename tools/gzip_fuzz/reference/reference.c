@@ -98,10 +98,10 @@ static size_t weave(uint8_t *out, size_t room)
 // Short words in no order, in which nearly every place has a match, and data with hardly any or with long
 // ones, in turn: an encoder may search each kind in its own way, and has to change between them anywhere. A
 // change is often just before the end, and that often where an encoder's buffer is full: `std`'s takes
-// 98,040 bytes and then a window's size more each time, and looks for matches in 65,272 or 65,536 at once.
+// 98,040 bytes or 261,880 at Small, then whole windows. A view moves on after 65,272 bytes.
 static size_t swing(uint8_t *out, size_t room)
 {
-    static const size_t full[] = {98040, 65272, 65536};
+    static const size_t full[] = {98040, 65272, 65536, 261880};
     uint8_t words[7 * 2000];
     uint32_t letters = 2 + below(40);
     for (size_t i = 0; i < sizeof words; i++) {
@@ -109,7 +109,7 @@ static size_t swing(uint8_t *out, size_t room)
     }
     uint32_t used = 20 + below(1980);
     uint32_t apart = below(4);
-    size_t size = below(3) == 0 ? 40000 + below(260000) : full[below(3)] + 32768 * (size_t)below(5);
+    size_t size = below(3) == 0 ? 40000 + below(260000) : full[below(4)] + 32768 * (size_t)below(5);
     size += below(2) == 0 ? 0 : below(600);
     if (size > room) {
         size = room;

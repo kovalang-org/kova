@@ -429,7 +429,7 @@ def wanted(args):
     """Every row there is to measure, less those the choices leave out."""
     codecs = {name: CODECS[name] for name in MEASURED}
     if args.kova:
-        codecs |= {args.name + suffix: Codec(formats, 'kova', ('fast', 'balanced'))
+        codecs |= {args.name + suffix: Codec(formats, 'kova', ('fast', 'balanced', 'small'))
                    for suffix, formats in (('', GZIP), ('-zstd', ZSTD))}
     for name, codec in codecs.items():
         kova = codec.driver == 'kova'

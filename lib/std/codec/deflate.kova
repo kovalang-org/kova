@@ -17,10 +17,10 @@ const AHEAD: usize = LONGEST + SPARE
 const HELD: usize = VIEW_STOP + WINDOW
 const BUFFER: usize = VIEW + WINDOW
 
-// How many sequences a block has at most.
+// How many sequences a block has at most at Fast and Balanced.
 const SEQUENCES: usize = 8 * 1024
 // A sequence is so many literals and a match after them:
-//   0–14   the distance less one; `NO_MATCH` if only literals are left
+//   0–14   the distance less one; `NO_MATCH` with a length of three if only literals are left
 //   15–22  the length less 3
 //   23–31  how many literals
 const NO_MATCH: u32 = 0x7FFF
@@ -92,11 +92,11 @@ fn (p: mut Packer)->finish_byte(out: mut []u8) {
 }
 
 pub struct Deflater implements Encoder {
-    // The window, the block, and what is ahead: `buffer[..<filled]`. It grows up to `BUFFER`; that and the
-    // tables below are made at the first search, when it is known whether the data is short.
+    // The window, the block, and what is ahead: `buffer[..<filled]`. It grows up to `BUFFER`, or
+    // `PLAN_BUFFER` at Small. The first search sizes the tables once it knows if the data is short.
     buffer: List<u8>,
     filled: usize,
-    // Where the part of the buffer begins that matches are looked for in: 0, or a window's size.
+    // Where the part of the buffer begins that matches are looked for in: a multiple of a window.
     view: usize,
     // Where the block being made begins, and how far it is made.
     block: usize,
@@ -104,20 +104,21 @@ pub struct Deflater implements Encoder {
     level: std::CompressionLevel,
     // Where to look for matches, laid out as `fast.kova` or `HEADS` says.
     places: List<u16>,
-    // At `Fast`, whether the data is short and was known whole before the first search, and the shift that
-    // leaves as many bits of a hash as `places` has room for.
+    // Whether the data is short and was known whole before the first search, and the shift that
+    // leaves as many bits as the hash table has room for.
     short: bool,
     shift: u32,
-    // At `Balanced`: whether what comes is planned; the work a byte that decides it, in sixteenths; the input
+    // At `Balanced` and `Small`: whether what comes is planned; the work a byte that decides it, in sixteenths; the input
     // and the work that aren't in that yet; and what a plan reckons with.
     planned: bool,
     work: usize,
     seen: usize,
     seen_work: usize,
     prices: Prices,
+    small: Planner,
     // Up to where matches were looked for.
     found_to: usize,
-    // The shortest match to take, but for those of three bytes, and whether `Balanced` looks for
+    // The shortest match to take, but for those of three bytes, and whether the search looks for
     // these: both by what the literals before cost.
     shortest: usize,
     dense: bool,
@@ -167,6 +168,7 @@ pub fn Deflater.new(level: std::CompressionLevel) Deflater {
         seen: 0,
         seen_work: 0,
         prices: Prices.new(),
+        small: Planner.new(),
         found_to: 0,
         shortest: SHORTEST,
         dense: false,
@@ -193,17 +195,28 @@ pub fn Deflater.new(level: std::CompressionLevel) Deflater {
     }
 }
 
+fn (z: Deflater).held() usize {
+    if z.level == std::CompressionLevel.Small {
+        return PLAN_HELD
+    }
+    return HELD
+}
+
 // Takes as much of `bytes` as there is room for, and gives how much. Once it takes less than
 // all, `step` makes room.
 pub fn (z: mut Deflater)->take(bytes: []u8) usize {
-    let n: usize = math::min(HELD - z.filled, bytes.len())
+    var capacity: usize = BUFFER
+    if z.level == std::CompressionLevel.Small {
+        capacity = PLAN_BUFFER
+    }
+    let n: usize = math::min(z.held() - z.filled, bytes.len())
     let least: usize = z.filled + n + AHEAD
     if z.buffer.len() < least {
         // Twice as large each time, but its full size at once from half of that: short data never needs as much,
         // and the rest does.
         var room: usize = math::max(least, 2 * z.buffer.len())
-        if room > BUFFER / 2 {
-            room = BUFFER
+        if room > capacity / 2 {
+            room = capacity
         }
         z.buffer->append_filled(room - z.buffer.len(), 0)
     }
@@ -230,7 +243,7 @@ fn (z: mut Deflater)->write(out: mut []u8, upto: Upto) Halt {
         }
         match z.stage {
             Stage.None => {
-                if upto == Upto.Room && z.filled < HELD {
+                if upto == Upto.Room && z.filled < z.held() {
                     return Halt.Input
                 }
                 if !z->make_block(upto) {
@@ -260,10 +273,23 @@ fn (z: mut Deflater)->write(out: mut []u8, upto: Upto) Halt {
     }
 }
 
+// The latest aligned view that keeps the whole window of history.
+fn (z: Deflater).window_start() usize {
+    return (z.at - math::min(z.at, WINDOW)) / WINDOW * WINDOW
+}
+
 // Moves the view, and with it the window and what follows, to the front of the buffer. Full, and all
 // looked at but for `AHEAD`, the buffer has the block and the view a window from its front or later.
 fn (z: mut Deflater)->move_down() {
-    let gone: usize = z.view
+    var gone: usize = z.view
+    if z.level == std::CompressionLevel.Small {
+        // The block can begin before the view. Move by whole windows so the tree's children
+        // keep their slots; only the active table needs moving.
+        if z.planned {
+            z.view = z.window_start()
+        }
+        gone = math::min(z.block / WINDOW * WINDOW, z.view)
+    }
     let left: usize = z.filled - gone
     z.buffer[..<left] = z.buffer[gone..<z.filled]
     z.filled = left
@@ -271,12 +297,19 @@ fn (z: mut Deflater)->move_down() {
     z.at -= gone
     z.counted_to -= gone
     z.view -= gone
+    if z.level == std::CompressionLevel.Small && z.planned {
+        z.small->slide(gone)
+    }
 }
 
 // Makes the tables, `ends` telling whether all the data is there. Short data gets small ones, as clearing the
 // others would take longer than the search. What is written depends on their size, and that on the data and
 // its flushes alone, not on the pieces it came in.
 fn (z: mut Deflater)->make_tables(ends: bool) {
+    if z.level == std::CompressionLevel.Small {
+        z->prepare_plan(ends)
+        return
+    }
     var places: usize = PLACES
     var sequences: usize = SEQUENCES
     if z.level == std::CompressionLevel.Fast {
@@ -313,17 +346,31 @@ fn (z: mut Deflater)->make_block(upto: Upto) bool {
     var stop: usize = z.filled
     if upto == Upto.Room {
         stop -= AHEAD
-    } else {
+    } else if z.filled > 0 {
         // Comparisons read past the end, where they must find the same whatever was there before.
         z.buffer[z.filled..<(z.filled + AHEAD)] = [AHEAD]u8.filled(0)
     }
-    z->find_part(stop)
     for {
-        let ended: bool = z.at >= stop
-        if ended && upto == Upto.Room && z.block >= WINDOW {
-            // The block goes on when there is more input.
-            return false
+        if z.level == std::CompressionLevel.Small {
+            // Wait for a whole part if we can slide. Otherwise end the block at `stop`
+            // (or just past it for a chain match) so the next slide can free a window.
+            if upto == Upto.Room && z.block >= WINDOW && z.at + PLAN_PART > stop {
+                return false
+            }
+            let end: usize = math::min(stop, z.at + PLAN_PART)
+            if z.planned {
+                z->plan_part(end)
+            } else {
+                z->find(end, z.sequences.len())
+            }
+        } else {
+            z->find_part(stop)
+            if z.at >= stop && upto == Upto.Room && z.block >= WINDOW {
+                // The block goes on when there is more input.
+                return false
+            }
         }
+        let ended: bool = z.at >= stop
         if ended && upto == Upto.Flush && z.at == z.block {
             return false
         }
@@ -332,7 +379,7 @@ fn (z: mut Deflater)->make_block(upto: Upto) bool {
         }
         let literals: Weighed = weigh(z.part.symbols[..<256])
         z->weigh_matches(literals)
-        if z.level == std::CompressionLevel.Balanced && !(ended && upto == Upto.End) {
+        if z.level != std::CompressionLevel.Fast && !z.short && !(ended && upto == Upto.End) {
             z->choose_way(
                 (z.count - z.counted) * 1024 + usize(literals.all) * LITERAL_WORK,
                 z.at - z.counted_to,
@@ -355,11 +402,16 @@ fn (z: mut Deflater)->make_block(upto: Upto) bool {
         z.part.distances = [32]u32.filled(0)
         z.counted = z.count
         z.counted_to = z.at
-        if ended || z.count + PART_SEQUENCES + 64 > SEQUENCES {
+        var reserve: usize = PART_SEQUENCES + 64
+        var limit: usize = SEQUENCES
+        if z.level == std::CompressionLevel.Small {
+            limit = z.sequences.len()
+            reserve = PLAN_RESERVE
+        }
+        if ended || z.count + reserve > limit {
             z->begin_block(ended && upto == Upto.End)
             return true
         }
-        z->find_part(stop)
     }
 }
 
@@ -531,7 +583,7 @@ fn (z: mut Deflater)->write_sequences(out: mut []u8) {
         }
         from += run
         let away: u32 = sequence & 0x7FFF
-        if away != NO_MATCH {
+        if (sequence & 0x7F_FFFF) != NO_MATCH {
             let length: u32 = (sequence >> 15) & 255
             let entry = u64(z.codes.lengths[usize(length)])
             let place: u64 = z.codes.distances[distance_place(away)]
