@@ -5,7 +5,7 @@ extern void __tsan_write_range_pc(void *, size_t, void *);
 extern void __tsan_func_entry(void *);
 extern void __tsan_func_exit(void);
 
-#define KOVA_TSAN_THUNK __attribute__((preserve_all, disable_sanitizer_instrumentation)) KOVA_RT
+#define KOVA_TSAN_THUNK __attribute__((preserve_all, disable_sanitizer_instrumentation)) KOVA_EXPORT
 
 KOVA_TSAN_THUNK void kova_tsan_read(void *p, size_t size) {
     if (size) __tsan_read_range_pc(p, size, __builtin_return_address(0));

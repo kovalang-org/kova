@@ -2,7 +2,7 @@
 // resolve calls to shared entries in the archive, not to the test's
 // private prelude copy.
 #define KOVA_INTERNAL_IO_AUTO 1
-#define KOVA_RT __attribute__((unused)) static
+#define KOVA_EXPORT __attribute__((unused)) static
 // A host of the shared runtime (`libkova-runtime-*.so`) defines STANDIN_SHARED_RUNTIME. That
 // runtime allocates from a heap of its own whose names it doesn't export, so this file's copy of
 // the runtime takes the same private-heap names and sends each to an entry of the shared one:

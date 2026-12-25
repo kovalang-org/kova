@@ -6,7 +6,7 @@
 // Text, numbers, a panic's line and the PC table's reader are the runtime's own, from `core/`. So a change there or in
 // `os/sys.h` can stop this from compiling or linking: give what the error names the least that is true here, or a trap.
 #define KOVA_INTERFACE_ONLY 1
-#define KOVA_RT __attribute__((unused)) static
+#define KOVA_EXPORT __attribute__((unused)) static
 #define KOVA_SYS_PC_START __start_kova_pc
 #define KOVA_SYS_PC_STOP __stop_kova_pc
 #define KOVA_SYS_PC_LABEL(at)
@@ -24,12 +24,11 @@ int pthread_attr_init(pthread_attr_t *), pthread_attr_setstacksize(pthread_attr_
 int pthread_attr_setdetachstate(pthread_attr_t *, int);
 long sysconf(int);
 
-// These are entries as `core/` defines them, but private here and without the entries' convention: the exports below
-// take their names.
+// These are entries as `core/` defines them, but private here: the exports below take their names.
 #define kova_start kova_core_start
-#define kova_panic kova_core_panic
 #define kova_os_string_append kova_core_string_append
 #include "arch/x86_64/find_byte.h"
+#include "os/windows/system.h"
 #include "os/sys.h"
 #include "core/diagnostic.h"
 #include "core/find.h"
@@ -50,7 +49,6 @@ long sysconf(int);
 #undef kova_trace
 #endif
 #undef kova_start
-#undef kova_panic
 #undef kova_os_string_append
 
 int _fltused; // C that uses floating point names it
@@ -133,46 +131,45 @@ static void kova_trace(struct kova_diag *d, const char *at) {
 #endif
 
 // ── What the program calls ──────────────────────────────────────────────────────────────────────────────────────────
-// Kova calls its runtime by System V's convention on every x86-64 system.
-#define ENTRY __attribute__((sysv_abi))
 
-ENTRY __attribute__((noreturn)) void kova_panic(const char *reason, const char *at) { kova_core_panic(reason, at); }
+KOVA_ABI __attribute__((noreturn)) void panic(const char *reason, const char *at) __asm__("kova_panic");
+KOVA_ABI void panic(const char *reason, const char *at) { kova_panic(reason, at); }
 
-ENTRY void kova_start(void) {}
-ENTRY int kova_native_status(int status) { return status; }
+KOVA_ABI void kova_start(void) {}
+KOVA_ABI int kova_native_status(int status) { return status; }
 
-ENTRY const kova_string *kova_native_argv(int argc, char **argv) {
+KOVA_ABI const kova_string *kova_native_argv(int argc, char **argv) {
     kova_string *items = kova_alloc(sizeof *items * (size_t)argc, "start-up");
     for (int i = 0; i < argc; i++) items[i] = (kova_string){(const uint8_t *)argv[i], strlen(argv[i]), 0};
     return items;
 }
-ENTRY void kova_free_alloc(void *p) { free(p); }
+KOVA_ABI void kova_free_alloc(void *p) { free(p); }
 
 // Around each call from C: with no tasks there is no processor slot to take back.
-ENTRY bool kova_native_c_enter(void) { return false; }
-ENTRY void kova_native_c_leave(bool reentry) { (void)reentry; }
+KOVA_ABI bool kova_native_c_enter(void) { return false; }
+KOVA_ABI void kova_native_c_leave(bool reentry) { (void)reentry; }
 
-ENTRY void kova_native_text_put(kova_string *o, const void *p, size_t n) { kova_text_put(o, p, n); }
-ENTRY void kova_native_fmt_i64(kova_string *o, int64_t v) { kova_fmt_i64(o, v); }
-ENTRY void kova_native_fmt_f64(kova_string *o, double v) { kova_fmt_f64(o, v); }
-ENTRY void kova_native_fmt_float(kova_string *o, double v, bool single, bool omit) { kova_fmt_float(o, v, single, omit); }
-ENTRY void kova_os_string_append(kova_string *s, const uint8_t *bytes, size_t n, const char *at) { kova_core_string_append(s, bytes, n, at); }
+KOVA_ABI void kova_native_text_put(kova_string *o, const void *p, size_t n) { kova_text_put(o, p, n); }
+KOVA_ABI void kova_native_fmt_i64(kova_string *o, int64_t v) { kova_fmt_i64(o, v); }
+KOVA_ABI void kova_native_fmt_f64(kova_string *o, double v) { kova_fmt_f64(o, v); }
+KOVA_ABI void kova_native_fmt_float(kova_string *o, double v, bool single, bool omit) { kova_fmt_float(o, v, single, omit); }
+KOVA_ABI void kova_os_string_append(kova_string *s, const uint8_t *bytes, size_t n, const char *at) { kova_core_string_append(s, bytes, n, at); }
 
 // The program has the real `io`, and nothing that could stop it.
-ENTRY bool kova_os_real(void *world, const char *at) { (void)at; return world == NULL; }
-ENTRY uint8_t kova_os_stopped(void *stop, const char *at) {
+KOVA_ABI bool kova_os_real(void *world, const char *at) { (void)at; return world == NULL; }
+KOVA_ABI uint8_t kova_os_stopped(void *stop, const char *at) {
     (void)at;
     if (stop != NULL) __builtin_trap();
     return 0;
 }
-ENTRY uint8_t kova_os_print_write(void *stop, bool to_stderr, const uint8_t *items, size_t count, const char *at) {
+KOVA_ABI uint8_t kova_os_print_write(void *stop, bool to_stderr, const uint8_t *items, size_t count, const char *at) {
     (void)at;
     if (stop != NULL || !write_all(to_stderr ? STD_ERROR_HANDLE : STD_OUTPUT_HANDLE, items, count)) __builtin_trap();
     return 0;
 }
 
 // What it names and never reaches: a simulated `io`, and an error that leaves `main`, as printing gives none here.
-#define NEVER(name) ENTRY void name(void) { __builtin_trap(); }
+#define NEVER(name) KOVA_ABI void name(void) { __builtin_trap(); }
 NEVER(kova_os_sim_write)
 #ifdef KOVA_TRACE
 NEVER(kova_error_trace_step)

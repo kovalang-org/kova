@@ -16,6 +16,8 @@ import tarfile
 import tempfile
 import tomllib
 
+import runtime_entries
+
 ROOT = Path(__file__).resolve().parents[1]
 TARGET = 'x86_64-linux-musl'
 ARM = 'aarch64-linux-musl'
@@ -155,7 +157,7 @@ def build_musl(runtime, obj, headers, triple, host_linker, full):
         subprocess.run([*cc, *flags, source, '-o', path], check=True, env=C_ENV)
         return path
 
-    base = [*common, '-std=gnu11', '-Wno-psabi']
+    base = [*common, '-std=gnu11', '-Wno-psabi', runtime_entries.flag(obj)]
     std = Path('lib/std')
     sources = [Path(s) for s in tomllib.loads((std / 'kova.toml').read_text())['c']['sources']]
     dirs = dict.fromkeys(f'-I{std / d}' for s in sources for d in (s.parent, s.parts[0]))

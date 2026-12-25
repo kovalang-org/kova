@@ -55,6 +55,7 @@ import tempfile
 
 import build_runtime
 from macos_target import MACOS_MIN
+import runtime_entries
 
 ROOT = Path(__file__).resolve().parents[1]
 RUNTIME = ROOT / 'lib/runtime'
@@ -197,6 +198,7 @@ def main(args):
         # A copy of the runtime's two root files, whose `#include`s find each other first.
         absent = Path(scratch) / 'absent'
         absent.mkdir()
+        common = [*FLAGS, runtime_entries.flag(scratch)]
         (absent / 'prelude.h').write_text(absent_prelude(), encoding='utf-8')
         shutil.copy(RUNTIME / 'object.c', absent)
         for target in targets:
@@ -219,16 +221,16 @@ def main(args):
             for suite, argv in suites:
                 for name, flags in BUILDS.items():
                     exe = str(Path(scratch) / f'{target}-{suite.stem}-{name}')
-                    built = pool.submit(how.compile, *FLAGS, *flags, '-I', RUNTIME, '-o', exe, suite, *how.inputs)
+                    built = pool.submit(how.compile, *common, *flags, '-I', RUNTIME, '-o', exe, suite, *how.inputs)
                     jobs.append((target, name, how.prefix, exe, suite, argv, built))
             if seconds is None and suspends(target):
                 exe = str(Path(scratch) / f'{target}-{SUSPEND.stem}')
-                built = pool.submit(how.compile, *FLAGS, *BUILDS['dev-threads'], '-I', RUNTIME, '-o', exe, SUSPEND, *how.inputs)
+                built = pool.submit(how.compile, *common, *BUILDS['dev-threads'], '-I', RUNTIME, '-o', exe, SUSPEND, *how.inputs)
                 jobs.append((target, 'dev', how.prefix, exe, SUSPEND, [], built))
             if seconds is None:
                 # What the system's shared files keep for a subject that is absent goes unused.
                 exe = str(Path(scratch) / f'{target}-absent')
-                built = pool.submit(how.compile, *FLAGS, '-Wno-unused-function', *BUILDS['dev-threads'], '-I', absent,
+                built = pool.submit(how.compile, *common, '-Wno-unused-function', *BUILDS['dev-threads'], '-I', absent,
                                     '-I', RUNTIME, '-o', exe, ABSENT_SUITE, *how.inputs)
                 jobs.append((target, 'dev-threads', how.prefix, exe, ABSENT_SUITE, [], built))
         for target, mode, prefix, exe, suite, argv, built in jobs:

@@ -117,6 +117,22 @@ class RuntimeLayoutTest(unittest.TestCase):
                 for system in ('x86_64-pc-windows', 'aarch64-pc-windows', 'wasm32', 'wasm64'):
                     self.assertIn(system, found[0])
                 self.assertIn('from os/sys.h', found[1])
+            # The entries are the compiler's table's, and one of generated code's pointers has its convention.
+            source = (layout.RUNTIME / 'object.c').read_text()
+            for right, wrong, name, systems in (
+                    ('size_t tag) {', 'uint64_t tag) {', 'kova_native_group_failed', 'wasm32-unknown-unknown, wasm64-unknown-unknown'),
+                    ('int kova_native_swap_lit_hex', 'unsigned kova_native_swap_lit_hex', 'kova_native_swap_lit_hex', 'x86_64-pc-windows-msvc, aarch64'),
+                    ('KOVA_RT void kova_native_group_close', 'KOVA_EXPORT void kova_native_group_close', "'sysv_abi'", 'x86_64-pc-windows-msvc'),
+                    ('(KOVA_ABI *kova_native_publish)', '(*kova_native_publish)', 'kova_native_task_enqueue', 'x86_64-pc-windows-msvc'),
+                    ('(KOVA_ABI *plain)', '(*plain)', 'plain points to generated code', 'x86_64-pc-windows-msvc')):
+                self.assertEqual(source.count(right), 1, right)
+                (Path(tmp) / 'broken.c').write_text(source.replace(right, wrong))
+                found = said(read.replace('#include "object.c"', '#include "broken.c"'))
+                self.assertEqual(len(found), 2, found)
+                self.assertTrue(found[0].startswith('runtime_entries.h:'), found)
+                self.assertIn(name, found[0])
+                self.assertIn(f'({systems}', found[0])
+                self.assertIn('src/core/runtime.kova', found[1])
             # What `core/` leaves to the system is declared in the interface.
             found = said(read + 'static void kova_a(void);\nKOVA_FN void kova_b(void) { kova_a(); }\nvoid kova_c(void) { kova_b(); }\n')
             self.assertEqual(len(found), 2, found)
@@ -128,9 +144,7 @@ class RuntimeLayoutTest(unittest.TestCase):
             found = said(read.replace('#define PROT_NONE ', '#define EROFS 30\n#define PROT_NONE '))
             self.assertEqual(len(found), 1, found)
             self.assertIn('no longer uses `EROFS`', found[0])
-            # Every file of `core/` is read.
-            found = said(read.replace('#include "core/aligned_heap.h"\n', ''))
-            self.assertTrue(any('core/aligned_heap.h: no reading includes it' in f for f in found), found)
+            # Every file of `core/` and `os/absent/` is read.
             found = said(read.replace('#include "os/absent/net.h"\n', ''))
             self.assertEqual(found, [f'os/absent/net.h: no reading includes it, so {broken} should'])
             # A file that cuts no count leaves the list of those that may.

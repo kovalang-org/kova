@@ -26,7 +26,7 @@
 #include <string.h>
 #define KOVA_CHECKED_HEAP 1
 
-__attribute__((noreturn)) KOVA_RT void kova_panic(const char *reason, const char *at);
+__attribute__((noreturn)) static void kova_panic_here(const char *reason, const char *at);
 // The diagnostics use the runtime's site and signal-safe panic output.
 static const char *kova_heap_line(void);
 __attribute__((noreturn)) static void kova_heap_signal_panic(const char *reason);
@@ -235,7 +235,7 @@ __attribute__((noreturn, cold, noinline)) static void kova_heap_fail(const char 
         snprintf(reason, sizeof reason, "%s (a block of %zu byte%s allocated at %s)", what, size, size == 1 ? "" : "s", site->site);
     else
         snprintf(reason, sizeof reason, "%s", what);
-    kova_panic(reason, kova_heap_line());
+    kova_panic_here(reason, kova_heap_line());
 }
 
 // Whether a byte of the `n` at `p` isn't poison.

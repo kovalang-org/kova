@@ -29,6 +29,22 @@ struct kova_stop;
 // Each is static, in the one translation unit, and may go unused in a build.
 #define KOVA_SYS __attribute__((unused)) static
 
+// ── The convention of generated code ────────────────────────────────────────────────────────
+// How Kova's own code calls the runtime's entries and is called back by it. It is C's own, so this
+// is empty, but on x86-64 Windows, whose `system.h` defines it: there a C compiler refuses to mix
+// the two in what it sees. `KOVA_RT` has it. What it can't see is a pointer that generated code
+// brings, so the type of each has this in it, wherever it comes from: an entry's parameter, a
+// field, a cast. What C calls or is called by has none: the program's C, `std`'s, the system's,
+// and the functions of the C library that generated code calls.
+#ifndef KOVA_ABI
+#define KOVA_ABI
+#endif
+
+// `KOVA_RT` marks a function that generated code or the in-memory helper binds; `KOVA_EXPORT` alone,
+// such a variable, or a function with a convention of its own. The file that includes the runtime
+// defines the latter: `object.c` as exported, a C stand-in as private (`static`).
+#define KOVA_RT KOVA_EXPORT KOVA_ABI
+
 // ── Failures ────────────────────────────────────────────────────────────────────────────────
 // 0, or the OS's own number of the failure, taken before another call can change it. Linux,
 // macOS: an `errno`. Windows: a `GetLastError()`. A browser: a number its JavaScript gives.

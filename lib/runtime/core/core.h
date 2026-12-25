@@ -22,10 +22,8 @@
 // function that checks stays small enough to inline.
 #define KOVA_COLD __attribute__((noreturn, cold, noinline, unused)) static void
 
-// `KOVA_RT` marks a name native code or the in-memory helper binds, a function or state; the
-// file that includes the runtime defines it, `object.c` as exported, a C stand-in as private
-// (`static`). Everything else is private to the runtime object: `KOVA_FN`, `KOVA_STATE`,
-// `KOVA_COLD`, `static`. `KOVA_RT_COLD` is `KOVA_COLD` for such a name.
+// What `KOVA_RT` and `KOVA_EXPORT` (`os/sys.h`) don't mark is private to the runtime object:
+// `KOVA_FN`, `KOVA_STATE`, `KOVA_COLD`, `static`. `KOVA_RT_COLD` is `KOVA_COLD` for an entry.
 #define KOVA_RT_COLD __attribute__((noreturn, cold, noinline, unused)) KOVA_RT void
 
 // Whether a panic is under way. A task panics on a thread of its own, and the first to
@@ -57,7 +55,7 @@ KOVA_STATE _Thread_local struct kova_diag kova_panic_diag;
 
 // Where a test's panic writes its message (`test "…" panics "…"`), separate from standard
 // error so ordinary output cannot pass the test. NULL when no panic is expected.
-KOVA_RT const char *kova_panic_path;
+KOVA_EXPORT const char *kova_panic_path;
 
 // Writes the message of a panic to `kova_panic_path`, if it is set, in place of what it held,
 // as a signal handler may.
@@ -133,7 +131,7 @@ KOVA_FN void kova_panic_line(const char *reason, const char *at) {
 
 // Stops the program: a check that failed, or `panic("reason")`, the panic a writer asks for.
 // A development build prints the stack trace after the panic's line.
-KOVA_RT_COLD kova_panic(const char *reason, const char *at) {
+KOVA_COLD kova_panic_here(const char *reason, const char *at) {
     kova_panic_begin();
     kova_panic_reason = reason;
     kova_panic_at = at;
@@ -147,10 +145,16 @@ KOVA_RT_COLD kova_panic(const char *reason, const char *at) {
     kova_sys_abort();
 }
 
+KOVA_RT_COLD kova_panic(const char *reason, const char *at) { kova_panic_here(reason, at); }
+// The runtime's own calls go to the private one. Where generated code has a convention of its own
+// (`KOVA_ABI`), a function of C's that calls an entry, even on a path that never runs, first saves
+// ten vector registers, which that convention lets an entry overwrite and C's doesn't.
+#define kova_panic(reason, at) kova_panic_here(reason, at)
+
 // The line of the latest call through a function value, or before a drop that reaches `std`,
 // which a function of `std` reached so panics at: the mistake is the caller's. A call by name
 // passes its line instead. Each thread has its own slot.
-KOVA_RT _Thread_local const char *kova_caller = "(unknown)";
+KOVA_EXPORT _Thread_local const char *kova_caller = "(unknown)";
 
 // The task the thread runs, its record; NULL outside every task, as in `main` or a test
 // (see `kova_sim_here`).
@@ -491,13 +495,13 @@ __attribute__((unused)) static kova_string kova_read_string(const void *p) {
 // The seed for standard library hashing. Programs set it at startup, tests to their own seed,
 // before any body runs, and their code reads this word itself; libraries initialize it on the
 // first call to `kova_os_hash_seed` or `kova_os_hash_bytes`, which their code makes instead.
-KOVA_RT uint64_t kova_hash_seed;
+KOVA_EXPORT uint64_t kova_hash_seed;
 // Four keys drawn from the seed when it is set, for `kova_os_hash_bytes`.
 KOVA_STATE uint64_t kova_hash_keys[4];
 
 // Test binaries prefix `debug_print` lines with `KOVA_DEBUG_MARK` so the runner can show
 // them even when a test passes and its ordinary output is hidden.
-KOVA_RT bool kova_testing;
+KOVA_EXPORT bool kova_testing;
 #define KOVA_DEBUG_MARK '\x1e'
 
 // A stack overflow is a panic. Each stack ends in a guard page; a frame larger than a page

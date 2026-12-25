@@ -117,11 +117,11 @@ static void kova_asan_write_range(const void *p, size_t size) {
 }
 
 __attribute__((preserve_all, no_sanitize("address", "undefined")))
-KOVA_RT void kova_asan_read(const void *p, size_t size) {
+KOVA_EXPORT void kova_asan_read(const void *p, size_t size) {
     if (size && !kova_asan_clear(p, size)) kova_asan_read_range(p, size);
 }
 
 __attribute__((preserve_all, no_sanitize("address", "undefined")))
-KOVA_RT void kova_asan_write(const void *p, size_t size) {
+KOVA_EXPORT void kova_asan_write(const void *p, size_t size) {
     if (size && !kova_asan_clear(p, size)) kova_asan_write_range(p, size);
 }

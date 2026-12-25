@@ -1,5 +1,5 @@
-// Runtime entry points shared by native code: each `KOVA_RT` name is exported (`core/core.h`).
-#define KOVA_RT __attribute__((visibility("default")))
+// Runtime entry points shared by native code: each `KOVA_RT` name is exported (`os/sys.h`).
+#define KOVA_EXPORT __attribute__((visibility("default")))
 // GCC takes a function whose locks are atomics to leave every other `static` as it was, and keeps
 // what it read of one across a call that waits for another thread (its bug 115802).
 #if defined(__GNUC__) && !defined(__clang__)
@@ -158,7 +158,7 @@ KOVA_RT void *kova_native_test_world(uint64_t seed, const char *testdata) {
     return NULL;
 }
 
-static bool kova_native_sim_body(void (*entry)(struct kova_native_world), uint64_t seed, const char *testdata) {
+static bool kova_native_sim_body(void (KOVA_ABI *entry)(struct kova_native_world), uint64_t seed, const char *testdata) {
     void *world = kova_native_test_world(seed, testdata);
     if (world == NULL) return false;
     entry((struct kova_native_world){{world, NULL}});
@@ -177,8 +177,8 @@ static void kova_native_test_begin(int argc, char **argv, bool checked_heap, uin
 // A test image, written or system-linked, carries every requested root; argv[1] selects
 // one by its index, argv[2] is the test's seed. Each root has exactly one of the two entry forms.
 struct kova_native_test_root {
-    void (*plain)(void);
-    void (*simulated)(struct kova_native_world);
+    void (KOVA_ABI *plain)(void);
+    void (KOVA_ABI *simulated)(struct kova_native_world);
 };
 
 KOVA_RT int kova_native_tests(int argc, char **argv, const struct kova_native_test_root *roots, size_t count, bool checked_heap) {
@@ -379,8 +379,8 @@ struct kova_native_hold {
     uint32_t mode;
 };
 // The backend reserves four aligned pointer words.
-_Static_assert(sizeof(struct kova_native_hold) == 32 &&
-               _Alignof(struct kova_native_hold) == 8, "native lock storage ABI");
+_Static_assert(sizeof(struct kova_native_hold) == 4 * sizeof(void *) &&
+               _Alignof(struct kova_native_hold) == _Alignof(void *), "native lock storage ABI");
 KOVA_RT void *kova_native_lock_acquire(struct kova_native_hold *hold, void *state,
                                       void *item, unsigned mode, const char *at) {
     hold->mode = mode;
@@ -445,8 +445,9 @@ static bool kova_native_blocking_call(void (*run)(void *), void *args, const cha
 
 // A core entry takes its caller's site after its inputs. The pool thread
 // starts it with the wrapper's site, as a direct call would.
+typedef void (KOVA_ABI *kova_core_run)(void *, const char *);
 struct kova_core_blocking {
-    void (*run)(void *, const char *);
+    kova_core_run run;
     void *record;
     const char *at;
 };
@@ -456,16 +457,16 @@ static void kova_core_blocking_run(void *data) {
     b->run(b->record, b->at);
 }
 
-KOVA_RT bool kova_core_blocking_call(void (*run)(void *, const char *), void *record, const char *at) {
+KOVA_RT bool kova_core_blocking_call(kova_core_run run, void *record, const char *at) {
     struct kova_core_blocking b = {.run = run, .record = record, .at = at};
     return kova_native_blocking_call(kova_core_blocking_run, &b, at);
 }
 
 // Native task storage stays opaque to the compiler. The payload is the
 // target's ordinary closure-context layout and contains no runtime header.
-typedef bool (*kova_native_run)(void *, void *, const char *);
-typedef void (*kova_native_publish)(void *, void *, const char *);
-typedef void (*kova_native_result_drop)(void *, const char *);
+typedef bool (KOVA_ABI *kova_native_run)(void *, void *, const char *);
+typedef void (KOVA_ABI *kova_native_publish)(void *, void *, const char *);
+typedef void (KOVA_ABI *kova_native_result_drop)(void *, const char *);
 struct kova_native_task {
     struct kova_task task;
     kova_native_run run;
@@ -655,3 +656,9 @@ KOVA_RT void kova_native_group_close(struct kova_group *g) {
     kova_group_end(g);
     free(g);
 }
+
+// The entries once more, as generated code calls them, by the compiler's table: C refuses a
+// definition that differs. Kova's own builds and checks of the runtime give this; a user's has none.
+#ifdef KOVA_ENTRIES
+#include KOVA_ENTRIES
+#endif

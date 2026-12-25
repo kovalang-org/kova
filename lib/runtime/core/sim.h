@@ -17,7 +17,7 @@ struct kova_sim_entry {
 struct SimProgram;
 struct kova_io_words { void *world, *stop; };
 struct kova_sim_child_io { struct kova_io_words root; };
-typedef uint8_t (*kova_sim_runner)(struct SimProgram *program, const struct kova_sim_child_io *io, uint8_t *proc);
+typedef uint8_t (KOVA_ABI *kova_sim_runner)(struct SimProgram *program, const struct kova_sim_child_io *io, uint8_t *proc);
 
 // The function cell from `testing::set_program`, held by its file and by each child
 // still running it. Only the task whose turn it is changes the count.

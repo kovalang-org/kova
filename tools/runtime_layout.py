@@ -24,6 +24,9 @@
   half of a subject a system may lack (`kova_real_*`), beside the subject. And it makes no 64-bit value a 32-bit
   size without a cast, but in the files of `WIDE_SIZES`. This needs `clang`; without one the run says that it
   left it out. `os/absent/` is read there too.
+- There the entries are also held to the compiler's table (`runtime_entries.py`). On x86-64 Windows generated code has
+  a calling convention that C there doesn't (`KOVA_ABI` in `os/sys.h`), so an entry without it is refused, and so is a
+  pointer to generated code whose type lacks it, as an entry's parameter or in a record it reads.
 
 Comments are skipped, and string literals but for the Linux paths. Exit status 1 lists each line that
 breaks a rule.
@@ -40,12 +43,14 @@ import tempfile
 
 import build_runtime
 import build_windows
+import runtime_entries
 
 ROOT = Path(__file__).resolve().parents[1]
 RUNTIME = ROOT / 'lib/runtime'
 PORTABLE = Path('tools/runtime_portable.c')
 # The paths it reads, from the repository root: `test.py fast` runs it after a change to one.
-READS = r'(?:lib/runtime/|tools/(?:runtime_portable\.c|build_(?:runtime|windows)\.py)$|vendor/runtime/)'
+READS = (r'(?:lib/runtime/|tools/(?:runtime_portable\.c|(?:build_runtime|build_windows|runtime_entries)\.py)$|vendor/runtime/|'
+         r'src/(?:core/runtime(?:_names)?|mir/emit\w*)\.kova$)')
 
 # The C standard's headers but `errno.h` and `signal.h`, whose numbers are the system's.
 STANDARD = {
@@ -184,6 +189,8 @@ def portable(scratch, source=PORTABLE):
                             '-D__STRICT_ANSI__', '-isystem', build_windows.resource_headers(),
                             *(a for d in musl for a in ('-isystem', Path(scratch) / d))]
 
+    entries, table = runtime_entries.flag(scratch), Path(scratch).resolve() / runtime_entries.HEADER
+
     def read(job):
         n, (triple, reading) = job
         files = Path(scratch) / f'{n}.d'
@@ -191,7 +198,7 @@ def portable(scratch, source=PORTABLE):
                                '-ferror-limit=0', '-Wall', '-Wextra', '-Werror',
                                '-Wshorten-64-to-32', '-Wno-error=shorten-64-to-32',
                                '-Wunused-macros', '-Wno-error=unused-macros',
-                               '-Wundefined-internal', '-Wno-error=undefined-internal', '-Wno-unused-function', '-Ilib/runtime', source],
+                               '-Wundefined-internal', '-Wno-error=undefined-internal', '-Wno-unused-function', entries, '-Ilib/runtime', source],
                               cwd=ROOT, env=build_runtime.C_ENV, capture_output=True, text=True)
         said = [(path, int(line), kind, text) for path, line, kind, text in DIAGNOSTIC.findall(done.stderr)]
         if done.returncode != 0 and not any(kind == 'error' for _, _, kind, _ in said):
@@ -210,12 +217,17 @@ def portable(scratch, source=PORTABLE):
                 wide.add(Path(path).name)
             # Each system's own files define the interface's functions, and no others.
             missing = '-Wundefined-internal' in text and not path.endswith('os/sys.h') and not REAL.search(text)
+            if path == str(table):
+                path = table.name
             if kind == 'error' or missing or cut and Path(path).name not in WIDE_SIZES:
                 refused.setdefault(f"{path}:{line}: {text}", {})[triple] = None
     found = [f'{what} ({", ".join(triples)})' for what, triples in refused.items()]
     if found:
+        if any(what.startswith(table.name) for what in refused):
+            found.append(f'{table.name} declares the entries by the table in {runtime_entries.TABLE}, with KOVA_ABI on each and on each '
+                         'pointer to generated code: make the runtime\'s own the same')
         # A reading that stopped early says nothing of what is unused.
-        if any('-Wshorten-64-to-32' not in what for what in refused):
+        if any('-Wshorten-64-to-32' not in what and not what.startswith(table.name) for what in refused):
             found.append(f'{source} reads `core/` where the system isn\'t POSIX: take what it lacks there from os/sys.h')
         if any('-Wshorten-64-to-32' in what for what in refused):
             found.append('a size has 32 bits on wasm32: keep a 64-bit count in a `uint64_t`, or cast one that always fits a size')
