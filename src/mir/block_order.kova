@@ -459,6 +459,10 @@ fn (l: Layout).to(b: BlockId) u32 {
 
 // Lay out each loop, inner ones first, then the body in source order, which
 // block ids are, each loop whole where its first block is.
+//
+// Inner ones first is the later header first. If a header comes after an
+// inner loop's, or two loops cross, an inner header can be inside a laid-out
+// loop already: its blocks stay as that one has them.
 fn (l: mut Layout)->lay_loops(g: core::Graph, p: core::Payloads, defs: []u32, n: usize) {
     l.chain->clear()
     l.tail->clear()
@@ -474,6 +478,9 @@ fn (l: mut Layout)->lay_loops(g: core::Graph, p: core::Payloads, defs: []u32, n:
     for k != 0 {
         k -= 1
         let row: LoopRow = l.loops[k]
+        if l.loop_of[usize(row.header)] != NONE {
+            continue
+        }
         l.members[usize(row.members.start)..<row.members.end()]->sort()
         l->lay_loop(g, p, defs, u32(k), row)
     }
@@ -507,6 +514,12 @@ fn (l: mut Layout)->lay_loops(g: core::Graph, p: core::Payloads, defs: []u32, n:
 // Every other way back would jump to the test and from there to the top, so
 // a loop with several has them all jump to one place instead: the header, or
 // the block they meet in on the way to it, which falls into the header.
+//
+// A loop can also be left from inside. It mostly is, and by the first such
+// way: a search finds, a scan meets its end. So the bottom is all that runs
+// from the header to there, and the branch that leaves is the one that goes
+// back up. If such a loop goes on only while a value isn't zero, it seldom
+// goes round at all: its header is first, and entering it takes no jump.
 fn (l: mut Layout)->lay_loop(
     g: core::Graph,
     p: core::Payloads,
@@ -521,45 +534,41 @@ fn (l: mut Layout)->lay_loop(
         l.loop_of[b] = loop_id
         l.ways[b] = 0
     }
+    var left_inside = false
     for k in usize(blocks.start)..<blocks.end() {
         let b: u32 = l.members[k]
-        for e in usize(l.succ_start[usize(b)])..<usize(l.succ_start[usize(b) + 1]) {
-            let to = usize(l.succ[e])
-            if b < l.succ[e] && l.loop_of[to] == loop_id {
-                l.ways[to] += 1
+        for to in l.succ[usize(l.succ_start[usize(b)])..<usize(l.succ_start[usize(b) + 1])] {
+            if l.loop_of[usize(to)] != loop_id {
+                left_inside = left_inside || (b != header && !l.panics(g, to))
+            } else if b < to {
+                l.ways[usize(to)] += 1
             }
         }
     }
     l.traces->clear()
     let latch: u32 = l.only_way_back(loop_id, header)
-    // The header of a loop tested at the bottom, laid out last.
+    // The chain at the bottom, laid out last: it starts with the header.
     var bottom: u32 = NONE
     if latch != NONE && latch != header && l.meets(g, latch) {
         l->join_chain(latch, header)
-        l->trace(g, p, defs, loop_id, NONE, latch)
-    } else if latch != NONE && row.exit != NONE {
+        l->trace(g, p, defs, loop_id, latch)
+    } else if latch != NONE && row.exit != NONE && !(left_inside && l.seldom_turns(g, defs, row)) {
         bottom = header
-        let t: core::Term = last_term(g, usize(l.last[usize(header)]))
-        match t {
-            core::Term.Branch => {
-                var top: u32 = l.to(t.yes)
-                if top == row.exit {
-                    top = l.to(t.no)
-                }
-                if top != header {
-                    l->trace(g, p, defs, loop_id, bottom, l.chain[usize(top)])
-                }
-            }
-            _ => panic("a loop tested at the bottom has a branch there")
+        l.placed[usize(header)] = loop_id
+        if left_inside {
+            l->reach_exit(g, p, defs, loop_id, header)
+        }
+        let top: u32 = l.chain[usize(l.goes_back_to(g, loop_id, l.tail[usize(header)]))]
+        if top != bottom {
+            l->trace(g, p, defs, loop_id, top)
         }
     } else {
-        l->trace(g, p, defs, loop_id, NONE, l.chain[usize(header)])
+        l->trace(g, p, defs, loop_id, l.chain[usize(header)])
     }
     for k in usize(blocks.start)..<blocks.end() {
-        let b: u32 = l.members[k]
-        let c: u32 = l.chain[usize(b)]
-        if b != bottom && l.placed[usize(c)] != loop_id {
-            l->trace(g, p, defs, loop_id, bottom, c)
+        let c: u32 = l.chain[usize(l.members[k])]
+        if l.placed[usize(c)] != loop_id {
+            l->trace(g, p, defs, loop_id, c)
         }
     }
     // The trace that falls into the bottom goes just before it.
@@ -615,6 +624,102 @@ fn (l: Layout).meets(g: core::Graph, latch: u32) bool {
     )
 }
 
+fn (l: Layout).panics(g: core::Graph, b: u32) bool {
+    let t: core::Term = last_term(g, usize(l.last[usize(b)]))
+    match t {
+        core::Term.Panic => return true
+        _ => return false
+    }
+}
+
+// Whether the loop goes on only while a value isn't zero.
+fn (l: Layout).seldom_turns(g: core::Graph, defs: []u32, row: LoopRow) bool {
+    let t: core::Term = last_term(g, usize(l.last[usize(row.header)]))
+    match t {
+        core::Term.Branch => {
+            let asked: ?LiteralTest = literal_test(g, defs, t.cond)
+            if asked == null || !asked.zero {
+                return false
+            }
+            let nonzero: core::Comparison
+            if (l.to(t.no) == row.exit) == asked.holds {
+                nonzero = core::Comparison.Ne
+            } else {
+                nonzero = core::Comparison.Eq
+            }
+            return asked.kind == nonzero
+        }
+        _ => return false
+    }
+}
+
+// The side of the branch that ends block `b` which stays in the loop; the
+// other one leaves it.
+fn (l: Layout).goes_back_to(g: core::Graph, loop_id: u32, b: u32) u32 {
+    let t: core::Term = last_term(g, usize(l.last[usize(b)]))
+    match t {
+        core::Term.Branch => {
+            let yes: u32 = l.to(t.yes)
+            if l.loop_of[usize(yes)] == loop_id {
+                return yes
+            }
+            return l.to(t.no)
+        }
+        _ => panic("a loop tested at the bottom has a branch there")
+    }
+}
+
+// Whether block `b` ends in a branch with one side out of the loop.
+fn (l: Layout).leaves(g: core::Graph, loop_id: u32, b: u32) bool {
+    let t: core::Term = last_term(g, usize(l.last[usize(b)]))
+    match t {
+        core::Term.Branch => {
+            let yes: u32 = l.to(t.yes)
+            let no: u32 = l.to(t.no)
+            let stays: bool = l.loop_of[usize(yes)] == loop_id
+            if stays == (l.loop_of[usize(no)] == loop_id) {
+                return false
+            }
+            if stays {
+                return !l.panics(g, no)
+            }
+            return !l.panics(g, yes)
+        }
+        _ => return false
+    }
+}
+
+// Join to the header what likely runs after it, up to the first block that
+// can leave the loop, if there is one.
+fn (l: mut Layout)->reach_exit(
+    g: core::Graph,
+    p: core::Payloads,
+    defs: []u32,
+    loop_id: u32,
+    header: u32,
+) {
+    l.work->clear()
+    var end: u32 = header
+    for {
+        let c: u32 = l.goes_on(g, p, defs, loop_id, end)
+        if c == NONE {
+            break
+        }
+        l.placed[usize(c)] = loop_id
+        l.work->push(c)
+        end = l.tail[usize(c)]
+        if l.leaves(g, loop_id, end) {
+            for k in 0..<l.work.len() {
+                l->join_chain(header, l.work[k])
+            }
+            return
+        }
+    }
+    for c in l.work {
+        l.placed[usize(c)] = NONE
+    }
+}
+
 // Append chain `b` to chain `a`, both named by their first blocks.
 fn (l: mut Layout)->join_chain(a: u32, b: u32) {
     l.next[usize(l.tail[usize(a)])] = b
@@ -627,13 +732,12 @@ fn (l: mut Layout)->join_chain(a: u32, b: u32) {
 }
 
 // Follow the likely way from chain `first` through the loop's chains not
-// placed yet, short of `bottom`.
+// placed yet.
 fn (l: mut Layout)->trace(
     g: core::Graph,
     p: core::Payloads,
     defs: []u32,
     loop_id: u32,
-    bottom: u32,
     first: u32,
 ) {
     var c: u32 = first
@@ -642,14 +746,14 @@ fn (l: mut Layout)->trace(
         if c != first {
             l->join_chain(first, c)
         }
-        c = l.goes_on(g, p, defs, loop_id, bottom, l.tail[usize(first)])
+        c = l.goes_on(g, p, defs, loop_id, l.tail[usize(first)])
     }
     l.traces->push(first)
 }
 
 // The chain a way into `to` can go on with, `NONE` if there is none.
-fn (l: Layout).open_chain(loop_id: u32, bottom: u32, to: u32) u32 {
-    if l.loop_of[usize(to)] != loop_id || to == bottom {
+fn (l: Layout).open_chain(loop_id: u32, to: u32) u32 {
+    if l.loop_of[usize(to)] != loop_id {
         return NONE
     }
     let c: u32 = l.chain[usize(to)]
@@ -660,20 +764,13 @@ fn (l: Layout).open_chain(loop_id: u32, bottom: u32, to: u32) u32 {
 }
 
 // The chain laid out after the block `b`, which ends a trace.
-fn (l: Layout).goes_on(
-    g: core::Graph,
-    p: core::Payloads,
-    defs: []u32,
-    loop_id: u32,
-    bottom: u32,
-    b: u32,
-) u32 {
+fn (l: Layout).goes_on(g: core::Graph, p: core::Payloads, defs: []u32, loop_id: u32, b: u32) u32 {
     let t: core::Term = last_term(g, usize(l.last[usize(b)]))
     match t {
-        core::Term.Jump => return l.open_chain(loop_id, bottom, l.to(t.to))
+        core::Term.Jump => return l.open_chain(loop_id, l.to(t.to))
         core::Term.Branch => {
-            let yes: u32 = l.open_chain(loop_id, bottom, l.to(t.yes))
-            let no: u32 = l.open_chain(loop_id, bottom, l.to(t.no))
+            let yes: u32 = l.open_chain(loop_id, l.to(t.yes))
+            let no: u32 = l.open_chain(loop_id, l.to(t.no))
             if (
                 yes == NONE
                 || (no != NONE && !l.likely(g, p, defs, t.cond, l.to(t.yes), l.to(t.no)))
@@ -732,46 +829,63 @@ fn has_call(g: core::Graph, p: core::Payloads, b: u32) bool {
 }
 
 // Whether `cond` says a value is one literal other than zero, isn't zero, or
-// isn't below a literal, seen through the tests that negate it.
+// isn't below a literal.
 fn is_exception(g: core::Graph, defs: []u32, cond: ValueId) bool {
+    let t: ?LiteralTest = literal_test(g, defs, cond)
+    if t == null {
+        return false
+    }
+    match t.kind {
+        core::Comparison.Eq => return t.holds != t.zero
+        core::Comparison.Ne => return t.holds == t.zero
+        core::Comparison.Gt => return t.holds
+        core::Comparison.Ge => return t.holds && !t.zero
+        _ => return !t.holds && !t.zero
+    }
+}
+
+// A value compared with a literal, or with zero, and whether that has to
+// hold.
+struct LiteralTest {
+    kind: core::Comparison,
+    zero: bool,
+    holds: bool,
+}
+
+// What `cond` asks of a value and a literal, seen through the tests that
+// negate it; null if it asks something else.
+fn literal_test(g: core::Graph, defs: []u32, cond: ValueId) ?LiteralTest {
     var x: ValueId = cond
     var holds = true
     for {
         let at: u32 = defs[usize(x.index)]
         if at == NO_DEF {
-            return false
+            return null
         }
         let op: core::Op = op_of(g, at)
         match op {
             core::Op.Compare => {
                 let k: u32 = defs[usize(op.pair[1].index)]
                 if k == NO_DEF {
-                    return false
+                    return null
                 }
                 let right: core::Op = op_of(g, k)
                 match right {
                     core::Op.Iconst => {
                         let zero: bool = right.bits == 0
                         let is_eq: bool = op.kind == core::Comparison.Eq
-                        if !is_eq && op.kind != core::Comparison.Ne {
-                            let gt: bool = op.kind == core::Comparison.Gt
-                            if zero {
-                                return gt && holds
-                            }
-                            return (gt || op.kind == core::Comparison.Ge) == holds
+                        let equality: bool = is_eq || op.kind == core::Comparison.Ne
+                        if !equality || g.lane_rows()[usize(op.pair[0].index)] != core::Lane.Bool {
+                            return LiteralTest{ kind: op.kind, zero: zero, holds: holds }
                         }
-                        // Whether `cond` says the value is the literal.
-                        let same: bool = is_eq == holds
-                        if g.lane_rows()[usize(op.pair[0].index)] != core::Lane.Bool {
-                            return same != zero
-                        }
+                        // `x == false`, `x != true` ask for the opposite of `x`.
                         x = op.pair[0]
-                        holds = same != zero
+                        holds = (is_eq == holds) != zero
                     }
-                    _ => return false
+                    _ => return null
                 }
             }
-            _ => return false
+            _ => return null
         }
     }
 }

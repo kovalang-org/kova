@@ -113,9 +113,10 @@ test "ways that meet in one block on the way back fall into the header there" {
     g->begin(next)
     let step_i: ValueId = add(mut g, i, 1)
     g->end(jump(mut p, outer, [step_i]))
-    // The inner loop, first: body, step, then its test. The outer: `next`, where its
-    // test and the break meet, falls into the header, which goes on to the inner loop.
-    laid_out(g, p).expect_order([core::ENTRY, next, outer, enter, body, step, inner, done])
+    // The inner loop, first: step, then what runs from its test to the break. The outer:
+    // `next`, where the test and the break meet, falls into the header, which goes on to the
+    // inner loop, and that to `done` as it is written.
+    laid_out(g, p).expect_order([core::ENTRY, next, outer, enter, step, inner, body, done])
 }
 
 test "a loop with several ways back keeps its header first, then its likely path" {
@@ -294,6 +295,224 @@ test "a loop tested inside keeps its header first, then its likely path" {
     laid_out(g, p).expect_order([core::ENTRY, head, work, step, slow, done])
 }
 
+enum Inside {
+    Nothing,
+    Leaves,
+    Panics,
+}
+
+// head(i): `i kind by`, negated if asked, ? work : done, the sides swapped if asked;
+// work: i == n ? out : step, or on to step; step -> head(i + 1).
+// The header's place among the loop's blocks.
+fn head_at(kind: core::Comparison, by: u64, flip: bool, swap: bool, inside: Inside) usize {
+    var g = core::Graph.new()
+    var p = core::Payloads.new()
+    g->start([core::WORD])
+    let head: BlockId = g->block([core::WORD])
+    let i: ValueId = value_at(g.basic(head).params.start)
+    let work: BlockId = g->block([])
+    let step: BlockId = g->block([])
+    let done: BlockId = g->block([])
+    let out: BlockId = g->block([])
+    g->end(jump(mut p, head, [value_at(0)]))
+    g->begin(head)
+    let k: ValueId = word(mut g, by)
+    var more: ValueId = compared(mut g, kind, i, k)
+    if flip {
+        let no: ValueId = g->emit(core::Lane.Bool, core::Op.Iconst{ bits: 0 })
+        more = compared(mut g, EQ, more, no)
+    }
+    if swap {
+        g->end(branch(more, done, work))
+    } else {
+        g->end(branch(more, work, done))
+    }
+    g->begin(work)
+    let one: ValueId = add(mut g, i, 1)
+    match inside {
+        Inside.Nothing => g->end(jump(mut p, step, []))
+        _ => {
+            let hit: ValueId = compared(mut g, EQ, i, value_at(0))
+            g->end(branch(hit, out, step))
+        }
+    }
+    g->begin(step)
+    let next: ValueId = add(mut g, one, 1)
+    g->end(jump(mut p, head, [next]))
+    g->begin(done)
+    g->end(ret())
+    g->begin(out)
+    match inside {
+        Inside.Panics => g->end(panics_with(mut p, "out"))
+        _ => g->end(ret())
+    }
+    let l: Layout = laid_out(g, p)
+    if l.order[1] == head.index {
+        l.expect_order([core::ENTRY, head, work, step, done, out])
+        return 0
+    }
+    if l.order[2] == head.index {
+        l.expect_order([core::ENTRY, step, head, work, done, out])
+        return 1
+    }
+    l.expect_order([core::ENTRY, work, step, head, done, out])
+    return 2
+}
+
+test "a loop left from inside turns back at the first place that leaves it" {
+    testing::expect(head_at(LT, 9, false, false, Inside.Leaves) == 1)
+    // Left by its test alone, or else by a panic, it turns back there.
+    testing::expect(head_at(LT, 9, false, false, Inside.Nothing) == 2)
+    testing::expect(head_at(LT, 9, false, false, Inside.Panics) == 2)
+}
+
+test "a loop left from inside that goes on while a value isn't zero has its header first" {
+    let ne: core::Comparison = core::Comparison.Ne
+    // Every spelling of `i != 0`, then those of `i == 0` and another literal.
+    testing::expect(head_at(ne, 0, false, false, Inside.Leaves) == 0)
+    testing::expect(head_at(EQ, 0, true, false, Inside.Leaves) == 0)
+    testing::expect(head_at(EQ, 0, false, true, Inside.Leaves) == 0)
+    testing::expect(head_at(ne, 0, true, true, Inside.Leaves) == 0)
+    testing::expect(head_at(EQ, 0, false, false, Inside.Leaves) == 1)
+    testing::expect(head_at(ne, 0, true, false, Inside.Leaves) == 1)
+    testing::expect(head_at(ne, 0, false, true, Inside.Leaves) == 1)
+    testing::expect(head_at(EQ, 0, true, true, Inside.Leaves) == 1)
+    testing::expect(head_at(ne, 7, false, false, Inside.Leaves) == 1)
+    // A count down to zero has no other way out: no jump more a turn.
+    testing::expect(head_at(ne, 0, false, false, Inside.Nothing) == 2)
+    testing::expect(head_at(ne, 0, false, false, Inside.Panics) == 2)
+}
+
+fn panics_with(p: mut core::Payloads, text: String) core::Term {
+    let site: SiteId = p->add_site(
+        core::Site{
+            file: p->add_data("f.kova"),
+            line: 1,
+            col: 1,
+            inherited: false,
+            untraced: false,
+            relayed: false,
+        },
+    )
+    let reason = core::PanicReason.Message{ text: p->add_data(text) }
+    return core::Term.Panic{ payload: p->add_panic(core::PanicRow{ site: site, reason: reason }) }
+}
+
+test "neither a panic nor a branch inside the loop is where it is left" {
+    // head(i): i < 9 ? work : done; work: panics, with its sides swapped or not, or goes on to
+    // fork: i < 7 ? near : far; near -> last; far -> last; last: i == n ? out : step;
+    // step -> head.
+    for swap in [false, true] {
+        var g = core::Graph.new()
+        var p = core::Payloads.new()
+        g->start([core::WORD])
+        let head: BlockId = g->block([core::WORD])
+        let i: ValueId = value_at(g.basic(head).params.start)
+        let work: BlockId = g->block([])
+        let fork: BlockId = g->block([])
+        let near: BlockId = g->block([])
+        let far: BlockId = g->block([])
+        let last: BlockId = g->block([])
+        let step: BlockId = g->block([])
+        let done: BlockId = g->block([])
+        let out: BlockId = g->block([])
+        let bad: BlockId = g->block([])
+        g->end(jump(mut p, head, [value_at(0)]))
+        g->begin(head)
+        let nine: ValueId = word(mut g, 9)
+        let more: ValueId = compared(mut g, LT, i, nine)
+        g->end(branch(more, work, done))
+        g->begin(work)
+        let one: ValueId = add(mut g, i, 1)
+        let zero: ValueId = word(mut g, 0)
+        if swap {
+            let fine: ValueId = compared(mut g, LT, one, value_at(0))
+            g->end(branch(fine, fork, bad))
+        } else {
+            let wrong: ValueId = compared(mut g, EQ, one, value_at(0))
+            g->end(branch(wrong, bad, fork))
+        }
+        g->begin(fork)
+        let seven: ValueId = word(mut g, 7)
+        let low: ValueId = compared(mut g, LT, i, seven)
+        g->end(branch(low, near, far))
+        g->begin(near)
+        add(mut g, i, 2)
+        g->end(jump(mut p, last, []))
+        g->begin(far)
+        add(mut g, i, 3)
+        g->end(jump(mut p, last, []))
+        g->begin(last)
+        let hit: ValueId = compared(mut g, EQ, i, zero)
+        g->end(branch(hit, out, step))
+        g->begin(step)
+        let next: ValueId = add(mut g, one, 1)
+        g->end(jump(mut p, head, [next]))
+        g->begin(done)
+        g->end(ret())
+        g->begin(out)
+        g->end(ret())
+        g->begin(bad)
+        g->end(panics_with(mut p, "bad"))
+        laid_out(g, p).expect_order([
+            core::ENTRY,
+            far,
+            step,
+            head,
+            work,
+            fork,
+            near,
+            last,
+            done,
+            out,
+            bad,
+        ])
+    }
+}
+
+test "a loop left only off its likely path has its test alone at the bottom" {
+    // head(i): i < 9 ? work : done; work: i == 5 ? rare : mid; mid -> step;
+    // rare: i == n ? out : step; step -> last; last -> head.
+    var g = core::Graph.new()
+    var p = core::Payloads.new()
+    g->start([core::WORD])
+    let head: BlockId = g->block([core::WORD])
+    let i: ValueId = value_at(g.basic(head).params.start)
+    let work: BlockId = g->block([])
+    let rare: BlockId = g->block([])
+    let mid: BlockId = g->block([])
+    let step: BlockId = g->block([])
+    let last: BlockId = g->block([])
+    let done: BlockId = g->block([])
+    let out: BlockId = g->block([])
+    g->end(jump(mut p, head, [value_at(0)]))
+    g->begin(head)
+    let nine: ValueId = word(mut g, 9)
+    let more: ValueId = compared(mut g, LT, i, nine)
+    g->end(branch(more, work, done))
+    g->begin(work)
+    let five: ValueId = word(mut g, 5)
+    let odd: ValueId = compared(mut g, EQ, i, five)
+    g->end(branch(odd, rare, mid))
+    g->begin(mid)
+    add(mut g, i, 2)
+    g->end(jump(mut p, step, []))
+    g->begin(rare)
+    let hit: ValueId = compared(mut g, EQ, i, value_at(0))
+    g->end(branch(hit, out, step))
+    g->begin(step)
+    add(mut g, i, 3)
+    g->end(jump(mut p, last, []))
+    g->begin(last)
+    let next: ValueId = add(mut g, i, 1)
+    g->end(jump(mut p, head, [next]))
+    g->begin(done)
+    g->end(ret())
+    g->begin(out)
+    g->end(ret())
+    laid_out(g, p).expect_order([core::ENTRY, rare, work, mid, step, last, head, done, out])
+}
+
 test "an empty endless loop stays laid out" {
     var g = core::Graph.new()
     var p = core::Payloads.new()
@@ -322,4 +541,53 @@ test "the blocks a profile doesn't list go last, each part in its order" {
     l->cold_last([block_range(1, 4)])
     testing::expect(l.order == [u32(0), 1, 2, 3, 4])
     testing::expect(l.hot == 5)
+}
+
+test "every block of any flow is laid out once, the entry first" {
+    // Nested and crossing loops, loops with several ways in, back or out, without any, of one
+    // block, and back to the entry.
+    var d = Dice{ state: 2981 }
+    for _ in 0..<20000 {
+        var g = core::Graph.new()
+        var p = core::Payloads.new()
+        g->start([core::WORD])
+        let n: usize = 3 + d->below(14)
+        for _ in 1..<n {
+            g->block([])
+        }
+        // Mostly near by, as source is; or anywhere.
+        let near: usize = 2 + d->below(n)
+        for b in 0..<n {
+            if b != 0 {
+                g->begin(BlockId{ index: u32(b) })
+            }
+            if d->below(4) != 0 {
+                add(mut g, value_at(0), 1)
+            }
+            let yes = BlockId{ index: u32((b + d->below(2 * near) + n * 4 - near) % n) }
+            let no = BlockId{ index: u32((b + 1 + d->below(2) * d->below(n)) % n) }
+            let how: usize = d->below(16)
+            if how == 0 {
+                g->end(ret())
+            } else if how == 1 {
+                g->end(panics_with(mut p, "out"))
+            } else if how < 6 {
+                g->end(jump(mut p, yes, []))
+            } else {
+                let by: ValueId = word(mut g, u64(d->below(2)))
+                let kinds: [3]core::Comparison = [LT, EQ, core::Comparison.Ne]
+                let cond: ValueId = compared(mut g, kinds[d->below(3)], value_at(0), by)
+                g->end(branch(cond, yes, no))
+            }
+        }
+        let l: Layout = laid_out(g, p)
+        var times = List<u32>.filled(n, 0)
+        for b in l.order {
+            times[usize(b)] += 1
+        }
+        testing::expect(l.order[0] == 0)
+        for b in 0..<n {
+            testing::expect(times[b] == u32(usize(l.forward[b].index) == b))
+        }
+    }
 }

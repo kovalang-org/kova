@@ -115,6 +115,7 @@ test "a rotated loop branches back to its aligned top, not the padding" {
         Isa.X8664,
         Options{ block_layout: true, .. },
     )
+    testing::expect(m.laid)
     let code: List<u8> = emitted(g, p, m, Mode.Full)
     // Rotated: the entry jumps to the test at the bottom, whose conditional branch (`7x
     // rel8`, in reach) is the only backward one, to the body's top.
@@ -126,6 +127,30 @@ test "a rotated loop branches back to its aligned top, not the padding" {
         }
     }
     testing::expect(target != null && target % 16 == 0)
+}
+
+test "of two jumps the conditional one takes the nearest way back up" {
+    var m = Func.new()
+    let far = BlockId{ index: 0 }
+    let near = BlockId{ index: 1 }
+    let next = BlockId{ index: 2 }
+    let down = BlockId{ index: 3 }
+    m.blocks->append([0, 4, 10, 20])
+    m.laid = true
+    // What a branch at 9 falls into is never jumped to.
+    testing::expect(m.branch_inverted(next, near, 9, 10))
+    testing::expect(!m.branch_inverted(near, next, 9, 10))
+    testing::expect(m.branch_inverted(far, near, 9, 10))
+    testing::expect(!m.branch_inverted(near, far, 9, 10))
+    testing::expect(m.branch_inverted(down, near, 9, 10))
+    testing::expect(!m.branch_inverted(near, down, 9, 10))
+    // Both sides are further down.
+    testing::expect(!m.branch_inverted(next, down, 5, 6))
+    testing::expect(!m.branch_inverted(down, next, 5, 6))
+    // Development code keeps the way the source has it.
+    m.laid = false
+    testing::expect(!m.branch_inverted(down, near, 9, 10))
+    testing::expect(m.branch_inverted(next, near, 9, 10))
 }
 
 test "an empty block before an aligned top starts past the padding, as the top does" {
@@ -322,6 +347,94 @@ test "a conditional branch past 1 MiB goes over a `b`" {
     testing::expect(target - over > near && target < words.len())
 }
 
+test "a loop's way back past 1 MiB goes over a `b`" {
+    // head(i): i != 0 ? body : done; body: i - 1 (`long` times) -> head. Laid out, the test at
+    // the bottom goes back up by one `cbnz` in its reach, else by `cbz x, .+8; b body`.
+    for long in [_]usize([3, 300_000]) {
+        var g = core::Graph.new()
+        var p = core::Payloads.new()
+        g->start([core::WORD])
+        let head: BlockId = g->block([core::WORD])
+        let i: ValueId = value_at(g.basic(head).params.start)
+        let done: BlockId = g->block([])
+        let body: BlockId = g->block([])
+        g->end(jump(mut p, head, [value_at(0)]))
+        g->begin(head)
+        let none: ValueId = word(mut g, 0)
+        let more: ValueId = compared(mut g, core::Comparison.Ne, i, none)
+        g->end(branch(more, body, done))
+        g->begin(done)
+        g->end(ret())
+        g->begin(body)
+        var left: ValueId = i
+        for _ in 0..<long {
+            left = add(mut g, left, 1)
+        }
+        g->end(jump(mut p, head, [left]))
+        let m: Func = select_graph(
+            g,
+            p,
+            [core::WORD],
+            core::WORD,
+            Isa.Arm64,
+            Options{ block_layout: true, .. },
+        )
+        let words: List<u32> = arm_words(emitted(g, p, m, Mode.Full))
+        var near: usize = 0
+        var over: usize = 0
+        for k in 0..<words.len() {
+            if (words[k] & 0xff800000) == 0xb5800000 {
+                // Its target is the body's first `add`, up from here.
+                let back: usize = (1 << 19) - usize((words[k] >> 5) & 0x7ffff)
+                testing::expect(back < k && back >= long)
+                near += 1
+            } else if (words[k] & 0xffffffe0) == 0xb4000040 && (words[k + 1] >> 25) == 0x0b {
+                let back: usize = (1 << 26) - usize(words[k + 1] & 0x3ffffff)
+                testing::expect(back <= k && back >= long)
+                over += 1
+            }
+        }
+        testing::expect(near == usize(long == 3) && over == usize(long != 3))
+    }
+}
+
+test "a branch with neither side next has a second jump" {
+    // f(x): x == 0 ? far : last, with `between` laid out next; each returns a number.
+    var g = core::Graph.new()
+    let p = core::Payloads.new()
+    g->start([core::WORD])
+    let between: BlockId = g->block([])
+    let far: BlockId = g->block([])
+    let last: BlockId = g->block([])
+    let none: ValueId = word(mut g, 0)
+    let zero: ValueId = compared(mut g, EQ, value_at(0), none)
+    g->end(branch(zero, far, last))
+    g->begin(between)
+    let one: ValueId = word(mut g, 1)
+    g->end(core::Term.Ret{ value: one })
+    g->begin(far)
+    let three: ValueId = word(mut g, 3)
+    g->end(core::Term.Ret{ value: three })
+    g->begin(last)
+    let seven: ValueId = word(mut g, 7)
+    g->end(core::Term.Ret{ value: seven })
+    let intel: Func = select_graph(g, p, [core::WORD], core::WORD, Isa.X8664, Options{ .. })
+    let code: List<u8> = emitted(g, p, intel, Mode.Full)
+    var pairs: usize = 0
+    for k in 0..<(code.len() - 2) {
+        pairs += usize((code[k] & 0xf0) == 0x70 && code[k + 2] == 0xeb)
+    }
+    testing::expect(pairs == 1)
+    let arm: Func = select_graph(g, p, [core::WORD], core::WORD, Isa.Arm64, Options{ .. })
+    let words: List<u32> = arm_words(emitted(g, p, arm, Mode.Full))
+    pairs = 0
+    for k in 0..<(words.len() - 1) {
+        // `cbz` or `cbnz`, then `b`.
+        pairs += usize((words[k] >> 25) == 0x5a && (words[k + 1] >> 26) == 5)
+    }
+    testing::expect(pairs == 1)
+}
+
 // How a body branches on one bit, and the first word of the block it then goes to.
 struct BitBranch {
     // `tbz` or `tbnz`; else `tst` with `b.cond`, or with `b.cond` over a `b`.
@@ -491,6 +604,81 @@ test "a branch on one bit over a jump goes where the jump goes" {
         }
     }
     testing::expect(tests == 1)
+}
+
+test "a loop's turn on one bit, left the other way, is the conditional jump" {
+    // head(i): i == 9 ? done : work; work: (i & 4) == 0 ? out : step; step: i + 1 (`long` times)
+    // -> head. Laid out step, head, work, done, out: `work` goes back up while the bit is set,
+    // by the branch's `no` side, and `out` isn't next.
+    for long in [_]usize([3, 1300, 300_000]) {
+        var g = core::Graph.new()
+        var p = core::Payloads.new()
+        g->start([core::WORD])
+        let head: BlockId = g->block([core::WORD])
+        let i: ValueId = value_at(g.basic(head).params.start)
+        let work: BlockId = g->block([])
+        let step: BlockId = g->block([])
+        let done: BlockId = g->block([])
+        let out: BlockId = g->block([])
+        g->end(jump(mut p, head, [value_at(0)]))
+        g->begin(head)
+        let nine: ValueId = word(mut g, 9)
+        let last: ValueId = compared(mut g, EQ, i, nine)
+        g->end(branch(last, done, work))
+        g->begin(work)
+        let four: ValueId = word(mut g, 4)
+        let bit: ValueId = arith(mut g, core::Arithmetic.BitAnd, i, four)
+        let none: ValueId = word(mut g, 0)
+        let clear: ValueId = compared(mut g, EQ, bit, none)
+        g->end(branch(clear, out, step))
+        g->begin(step)
+        var next: ValueId = i
+        for _ in 0..<long {
+            next = add(mut g, next, 1)
+        }
+        g->end(jump(mut p, head, [next]))
+        g->begin(done)
+        let three: ValueId = word(mut g, 3)
+        g->end(core::Term.Ret{ value: three })
+        g->begin(out)
+        let seven: ValueId = word(mut g, 7)
+        g->end(core::Term.Ret{ value: seven })
+        let options = Options{ matcher: true, block_layout: true, .. }
+        let m: Func = select_graph(g, p, [core::WORD], core::WORD, Isa.Arm64, options)
+        let words: List<u32> = arm_words(emitted(g, p, m, Mode.Full))
+        var found: usize = 0
+        for k in 0..<(words.len() - 2) {
+            var at: usize = k
+            var back: i32 = 0
+            if (words[k] & 0xfff8_0000) == 0x3710_0000 {
+                testing::expect(long == 3)
+                back = signed_bits((words[k] >> 5) & 0x3fff, 14)
+            } else if (words[k] & 0xffff_fc1f) == 0xf27e_001f {
+                at += 1
+                if long == 1300 {
+                    // `b.ne step`
+                    testing::expect((words[at] & 0xff00_001f) == 0x5400_0001)
+                    back = signed_bits((words[at] >> 5) & 0x7_ffff, 19)
+                } else {
+                    // `b.eq .+8; b step`
+                    testing::expect(long == 300_000 && words[at] == 0x5400_0040)
+                    at += 1
+                    testing::expect((words[at] & 0xfc00_0000) == 0x1400_0000)
+                    back = signed_bits(words[at] & 0x3ff_ffff, 26)
+                }
+            } else {
+                continue
+            }
+            found += 1
+            testing::expect(back < -i32(long))
+            // Its goal is the first `add x, x, #1`; the jump after it goes to `mov x0, #7`.
+            testing::expect((words[usize(i64(at) + i64(back))] & 0xffff_fc00) == 0x9100_0400)
+            testing::expect((words[at + 1] & 0xfc00_0000) == 0x1400_0000)
+            let goal: usize = at + 1 + usize(words[at + 1] & 0x3ff_ffff)
+            testing::expect((words[goal] & 0xffff_ffe0) == 0xd280_00e0)
+        }
+        testing::expect(found == 1)
+    }
 }
 
 test "a frame record past `stp`'s reach and a 12-bit offset goes through x16, never `add x29, sp, x16`" {
