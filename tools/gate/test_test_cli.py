@@ -322,8 +322,12 @@ class Fast(unittest.TestCase):
 
     def test_a_mir_change_runs_the_package_and_core_checks(self):
         changed = Diff(('src/mir/allocate.kova',))
-        planned, notes = steps(changed)
-        self.assertEqual(set(planned) - set(t.LINTS), {'compiler-build', 'compiler-tests', 'orders', 'test-passes', 'facts-witnesses', 'core'})
+        # Both compilers named: which one `fast` picks turns on how many test files src/mir has.
+        checks = {'compiler-build', 'compiler-tests', 'orders', 'test-passes', 'facts-witnesses', 'core'}
+        planned, notes = steps(changed, compiler_mode='release')
+        self.assertEqual(set(planned) - set(t.LINTS), checks | {'record-cost'})
+        planned, notes = steps(changed, compiler_mode='development')
+        self.assertEqual(set(planned) - set(t.LINTS), checks)
         self.assertTrue(all(n.startswith(('not run: ', 'development compiler: ')) for n in notes), notes)
         # Its Python suites are tools/selfhost's own; a change to the compiler runs none.
         self.assertEqual(t.python_suites(changed), {})
