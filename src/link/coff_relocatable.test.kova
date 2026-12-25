@@ -107,6 +107,12 @@ fn imported(name: image::Name) image::Symbol {
     return image::Symbol{ linkage: image::Linkage.Imported{ name: name }, .. }
 }
 
+fn frame_bytes(start: u32, end: u32, saves: []image::SavedReg) List<u8> {
+    var bytes = List<u8>.new()
+    image::put_frame(mut bytes, start, end, saves)
+    return bytes
+}
+
 fn coff_of(p: image::Packet<image::Image>) List<u8>!ObjectError {
     return try write_coff_object(p, target::Arch.X8664, ObjectNames.new())
 }
@@ -118,9 +124,13 @@ test "a COFF object: a COMDAT a section, a PC row with its code, the table's bou
     let floor: image::Name = scoped_name(mut p, "runtime", "floor")
     let move: image::Name = c_name(mut p, "memmove")
     let helper: image::Name = scoped_name(mut p, "app", "helper")
-    // call an_import_of_c; mov rax, [rip + its slot]; lea rcx, [rip + text + 2];
+    // push rbp; mov rbp, rsp; call an_import_of_c; mov rax, [rip + its slot]; lea rcx, [rip + text + 2];
     // cmp dword [rip + data], imm8; call floor; call memmove; call helper; jmp cold
-    let code: [43]u8 = [
+    let code: [47]u8 = [
+        0x55,
+        0x48,
+        0x89,
+        0xe5,
         0xe8,
         0,
         0,
@@ -171,6 +181,7 @@ test "a COFF object: a COMDAT a section, a PC row with its code, the table's bou
     let words: image::Span = packet_span(mut p, [16]u8.filled(0))
     let cold: image::Span = packet_span(mut p, [0xe9, 0, 0, 0, 0])
     let role: image::Span = packet_span(mut p, "cold")
+    let framed: image::Span = packet_span(mut p, frame_bytes(0, 52, []))
     let ret: image::Span = packet_span(mut p, [0xc3])
     let four: image::Span = packet_span(mut p, [1, 2, 3, 4])
     var cold_symbol: image::Symbol = local_range(4, 0, 5)
@@ -199,9 +210,10 @@ test "a COFF object: a COMDAT a section, a PC row with its code, the table's bou
                     ..
                 },
                 image::Section{ permissions: image::Permissions.Code, bytes: cold, cold: true, .. },
+                image::Section{ permissions: image::Permissions.Frames, bytes: framed, .. },
             ],
             [
-                exported(main, 0, 43),
+                exported(main, 0, 47),
                 imported(import_name),
                 local_range(1, 2, 6),
                 local_range(3, 8, 8),
@@ -212,19 +224,19 @@ test "a COFF object: a COMDAT a section, a PC row with its code, the table's bou
                 local_range(0, 0, 0),
             ],
             [
-                x86_fixup(0, 1, 1, abi::X86Fixup.Plt32, -4),
-                x86_fixup(0, 8, 1, abi::X86Fixup.GotPc32, -4),
-                x86_fixup(0, 15, 2, abi::X86Fixup.Rel32, -4),
+                x86_fixup(0, 5, 1, abi::X86Fixup.Plt32, -4),
+                x86_fixup(0, 12, 1, abi::X86Fixup.GotPc32, -4),
+                x86_fixup(0, 19, 2, abi::X86Fixup.Rel32, -4),
                 // An immediate byte follows the field.
-                x86_fixup(0, 21, 3, abi::X86Fixup.Rel32, -5),
-                x86_fixup(0, 27, 4, abi::X86Fixup.Rel32, -4),
-                x86_fixup(0, 32, 5, abi::X86Fixup.Rel32, -4),
-                x86_fixup(0, 37, 6, abi::X86Fixup.Rel32, -4),
+                x86_fixup(0, 25, 3, abi::X86Fixup.Rel32, -5),
+                x86_fixup(0, 31, 4, abi::X86Fixup.Rel32, -4),
+                x86_fixup(0, 36, 5, abi::X86Fixup.Rel32, -4),
+                x86_fixup(0, 41, 6, abi::X86Fixup.Rel32, -4),
                 x86_fixup(2, 0, 8, abi::X86Fixup.Rel32, 0),
                 x86_fixup(2, 8, 2, abi::X86Fixup.Rel32, 1),
                 x86_fixup(3, 0, 2, abi::X86Fixup.Abs64, 1),
                 x86_fixup(3, 8, 1, abi::X86Fixup.Abs64, 0),
-                x86_fixup(4, 1, 0, abi::X86Fixup.Rel32, 37),
+                x86_fixup(4, 1, 0, abi::X86Fixup.Rel32, 41),
             ],
             List<[32]u8>.new(),
             false,
@@ -279,15 +291,15 @@ test "a COFF object: a COMDAT a section, a PC row with its code, the table's bou
     }
     let want: String = """
         machine 8664 time 0
-        1 .text size 2b flags 60501020 select 1
-          e800000000488d0500000000488d0d02000000833d0700000007e800000000e800000000e80000000090c3
-          1 type 4 an_import_of_c = 0:0 external function
-          8 type 4 an_import_of_c = 0:0 external function
-          f type 4 .rdata = 2:0 static
-          15 type 4 .data = 4:0 static
-          1b type 4 floor = 0:0 external function
-          20 type 4 memmove = 0:0 external function
-          25 type 4 app.helper = 6:0 static function
+        1 .text size 2f flags 60501020 select 1
+          554889e5e800000000488d0500000000488d0d02000000833d0700000007e800000000e800000000e80000000090c3
+          5 type 4 an_import_of_c = 0:0 external function
+          c type 4 an_import_of_c = 0:0 external function
+          13 type 4 .rdata = 2:0 static
+          19 type 4 .data = 4:0 static
+          1f type 4 floor = 0:0 external function
+          24 type 4 memmove = 0:0 external function
+          29 type 4 app.helper = 10:0 static function
         2 .rdata size 8 flags 40101040 select 1
           787868656c6c6f00
         3 kovapc$m size 10 flags 40501040 select 5 with 1
@@ -299,29 +311,47 @@ test "a COFF object: a COMDAT a section, a PC row with its code, the table's bou
           0 type 1 .rdata = 2:0 static
           8 type 1 an_import_of_c = 0:0 external function
         5 .text$zz size 5 flags 60101020 select 1
-          e929000000
+          e92d000000
           1 type 4 main = 1:0 external function
-        6 .text size 1 flags 60101020 select 1
+        6 .xdata size 8 flags 40301040 select 1
+          0104020504030150
+        7 .pdata size c flags 40301040 select 5 with 1
+          000000002f00000000000000
+          0 type 3 .text = 1:0 static
+          4 type 3 .text = 1:0 static
+          8 type 3 .xdata = 6:0 static
+        8 .xdata size 10 flags 40301040 select 5 with 5
+          21000005000000002f00000000000000
+          4 type 3 .text = 1:0 static
+          8 type 3 .text = 1:0 static
+          c type 3 .xdata = 6:0 static
+        9 .pdata size c flags 40301040 select 5 with 5
+          000000000500000000000000
+          0 type 3 .text$zz = 5:0 static
+          4 type 3 .text$zz = 5:0 static
+          8 type 3 .xdata = 8:0 static
+        10 .text size 1 flags 60101020 select 1
           c3
-        7 .bss size 18 flags c0e01080 select 1
-        8 .tls$ size 4 flags c0101040 select 1
+        11 .bss size 18 flags c0e01080 select 1
+        12 .tls$ size 4 flags c0101040 select 1
           01020304
-        9 .tls$ size 3 flags c0101040 select 1
+        13 .tls$ size 3 flags c0101040 select 1
           000000
-        10 kovapc$a size 10 flags 40501040 select 2
+        14 kovapc$a size 10 flags 40501040 select 2
           00000000000000000000000000000000
-        11 kovapc$z size 10 flags 40501040 select 2
+        15 kovapc$z size 10 flags 40501040 select 2
           00000000000000000000000000000000
-        __start_kova_pc = 10:10 external
-        __stop_kova_pc = 11:0 external
+        __start_kova_pc = 14:10 external
+        __stop_kova_pc = 15:0 external
         main = 1:0 external function
         main.cold = 5:0 static function
-        app.helper = 6:0 static function
+        app.helper = 10:0 static function
         $2 = 2:0 static
         $4 = 4:0 static
-        $7 = 7:0 static
-        $8 = 8:0 static
-        $9 = 9:0 static
+        $6 = 6:0 static
+        $b = 11:0 static
+        $c = 12:0 static
+        $d = 13:0 static
         an_import_of_c = 0:0 external function
         floor = 0:0 external function
         memmove = 0:0 external function
@@ -444,6 +474,57 @@ fn coff_refusal(section: image::Section, fix: image::Fixup) ?ObjectError {
     s.bytes = packet_span(mut p, [8]u8.filled(0))
     testing::expect(
         p.rows->append_fragment([s], [local_range(0, 0, 8)], [fix], List<[32]u8>.new(), false).error
+        == null,
+    )
+    let written: List<u8>!ObjectError = coff_of(p)
+    return written.error
+}
+
+test "a frame that the code has and no row would tell of is refused, and one it hasn't" {
+    // push rbp; mov rbp, rsp; call f; leave; ret
+    let made: List<u8> = List<u8>.from([0x55, 0x48, 0x89, 0xe5, 0xe8, 0, 0, 0, 0, 0xc9, 0xc3])
+    var late: List<u8> = List<u8>.from([0x90])
+    late->append(made.clone())
+    var bare: List<u8> = made.clone()
+    bare[0] = 0x90
+    var twice: List<u8> = frame_bytes(0, 11, [])
+    twice->append(frame_bytes(4, 11, []))
+    testing::expect(frame_refusal(made, 5, frame_bytes(0, 11, [])) == null)
+    testing::expect(frame_refusal(late, 6, frame_bytes(1, 12, [])) == null)
+    testing::expect(frame_refusal(made, 5, []) == ObjectError.InvalidImage)
+    // Not at the start: its call shows it.
+    testing::expect(frame_refusal(late, 6, []) == ObjectError.InvalidImage)
+    testing::expect(frame_refusal(late, 6, frame_bytes(0, 12, [])) == ObjectError.InvalidImage)
+    testing::expect(frame_refusal(made, 5, frame_bytes(0, 5, [])) == ObjectError.InvalidImage)
+    testing::expect(frame_refusal(made, 5, frame_bytes(0, 12, [])) == ObjectError.InvalidImage)
+    // It would return past its frame's row, or past the code.
+    testing::expect(frame_refusal(made, 5, frame_bytes(0, 9, [])) == ObjectError.InvalidImage)
+    testing::expect(frame_refusal(made[..<9], 5, frame_bytes(0, 9, [])) == ObjectError.InvalidImage)
+    testing::expect(frame_refusal(bare, 5, frame_bytes(0, 11, [])) == ObjectError.InvalidImage)
+    testing::expect(frame_refusal(made, 5, [0, 0, 0, 0, 11]) == ObjectError.InvalidImage)
+    testing::expect(frame_refusal(made, 5, twice) == ObjectError.InvalidImage)
+    let saved = image::SavedReg{ reg: 3, offset: -8, end: 9 }
+    testing::expect(frame_refusal(made, 5, frame_bytes(0, 11, [saved])) == ObjectError.InvalidImage)
+}
+
+// Why an object of `code`, which calls at `at` and has the frames of `frames`, is refused, null if it
+// isn't.
+fn frame_refusal(code: []u8, at: u64, frames: []u8) ?ObjectError {
+    var p = image::Packet<image::Image>.new(image::Image.new())
+    let f: image::Name = c_name(mut p, "f")
+    let body: image::Span = packet_span(mut p, code)
+    let facts: image::Span = packet_span(mut p, frames)
+    testing::expect(
+        p.rows->append_fragment(
+            [
+                image::Section{ permissions: image::Permissions.Code, bytes: body, .. },
+                image::Section{ permissions: image::Permissions.Frames, bytes: facts, .. },
+            ],
+            [imported(f)],
+            [x86_fixup(0, at, 0, abi::X86Fixup.Plt32, -4)],
+            List<[32]u8>.new(),
+            false,
+        ).error
         == null,
     )
     let written: List<u8>!ObjectError = coff_of(p)

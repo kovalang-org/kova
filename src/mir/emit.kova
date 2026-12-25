@@ -184,14 +184,6 @@ struct Pad {
     bytes: usize,
 }
 
-// A register the body gives back as it found it, in its fixed word below `rbp`
-// (a vector register's 16 bytes). `end`: the code offset past its store.
-struct SavedReg {
-    reg: u8,
-    offset: i32,
-    end: u32,
-}
-
 // The code of a panic in a body without a frame: from `start`, where it makes
 // one with `push rbp; mov rbp, rsp`, to `end`. Both count from the start of
 // `inst` until the body's code has its final places.
@@ -212,7 +204,9 @@ struct Prologue {
     panics: List<PanicFrame> = List<PanicFrame>.new(),
     // Where a realigned frame keeps the caller's, which `rbp` alone doesn't give.
     caller_frame: ?i32 = null,
-    saves: List<SavedReg> = List<SavedReg>.new(),
+    // The registers the body gives back as it found them, each in its fixed word
+    // below `rbp` (a vector register's 16 bytes).
+    saves: List<image::SavedReg> = List<image::SavedReg>.new(),
 }
 
 // The x86-64 fragment emitter: its encoder, frame layout and columns,
@@ -321,6 +315,16 @@ fn (p: mut Prologue)->clear() {
     p.saves->clear()
 }
 
+// Writes the frames of a body whose code is `size` bytes as the image has them.
+fn (p: Prologue).write(size: u32, out: mut List<u8>) {
+    if p.framed {
+        image::put_frame(mut out, 0, size, p.saves)
+    }
+    for f in p.panics {
+        image::put_frame(mut out, f.start, f.end, [])
+    }
+}
+
 // The registers a body whose allocation writes `written` must give back as it
 // found them: those that its convention keeps across a call and that it, or a
 // call it returns from, writes over.
@@ -412,20 +416,22 @@ pub fn (w: mut Emitter)->x86_fragment(
     let words: [5]u8 = [X86_RBX, X86_R12, X86_R13, X86_R14, X86_R15]
     for k in 0..<5 {
         if (kept & (1 << u64(words[k]))) != 0 {
-            w.prologue.saves->push(SavedReg{ reg: words[k], offset: -8 * i32(k + 1), end: 0 })
+            w.prologue.saves->push(
+                image::SavedReg{ reg: words[k], offset: -8 * i32(k + 1), end: 0 },
+            )
         }
     }
     if m.convention == abi::Convention.Win64 {
         for reg in [X86_RSI, X86_RDI] {
             if (kept & (1 << u64(reg))) != 0 {
                 size += 8
-                w.prologue.saves->push(SavedReg{ reg: reg, offset: -size, end: 0 })
+                w.prologue.saves->push(image::SavedReg{ reg: reg, offset: -size, end: 0 })
             }
         }
         for reg in X86_XMM0..<(X86_XMM0 + 16) {
             if (kept & (1 << u64(reg))) != 0 {
                 size = (size + 15) / 16 * 16 + 16
-                w.prologue.saves->push(SavedReg{ reg: reg, offset: -size, end: 0 })
+                w.prologue.saves->push(image::SavedReg{ reg: reg, offset: -size, end: 0 })
             }
         }
     }
@@ -536,7 +542,7 @@ pub fn (w: mut Emitter)->x86_fragment(
         }
     }
     for k in 0..<w.prologue.saves.len() {
-        let save: SavedReg = w.prologue.saves[k]
+        let save: image::SavedReg = w.prologue.saves[k]
         w->saved_reg(false, save)
         w.prologue.saves[k].end = u32(w.e.code.len())
     }
@@ -603,6 +609,9 @@ pub fn (w: mut Emitter)->x86_fragment(
         var row = ""
         w.report->write(mut row, scope, spelling, w.e.code)
         w.spills->push(own row)
+    }
+    if m.fixed_base {
+        w.prologue.write(u32(w.e.code.len()), mut w.s.frames)
     }
     let name: image::Name = named(mut out, scope, spelling)
     if split {
@@ -831,7 +840,7 @@ fn (w: mut Emitter)->save_inputs(load: bool, sse_base: i32, sse_count: u8) {
 }
 
 // A saved register's store, or its reload.
-fn (w: mut Emitter)->saved_reg(load: bool, save: SavedReg) {
+fn (w: mut Emitter)->saved_reg(load: bool, save: image::SavedReg) {
     if is_xmm(save.reg) {
         w.e->vector_aligned(load, xmm_of(save.reg), x86_reg(X86_RBP), save.offset)
     } else {
@@ -2635,7 +2644,7 @@ fn (w: mut Emitter)->insts(
                     )
                 }
                 for k in 0..<w.prologue.saves.len() {
-                    let save: SavedReg = w.prologue.saves[k]
+                    let save: image::SavedReg = w.prologue.saves[k]
                     w->saved_reg(true, save)
                 }
                 let caller_frame: ?i32 = w.prologue.caller_frame

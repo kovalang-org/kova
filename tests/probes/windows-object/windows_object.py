@@ -3,7 +3,8 @@
 No Windows is needed: nothing runs. The runtime for Windows doesn't exist yet, so each name an object imports is
 defined here as a function that traps. What is checked: the same bytes each time; every section and symbol as
 llvm-readobj reads them, where it is installed; every relocated field in the executable; that the PC table's bounds
-hold its rows and nothing else; and that a function nothing uses is dropped with its row.
+hold its rows and nothing else; that the unwind table is that of the kept code, in order; and that a function nothing
+uses is dropped with its rows.
 """
 
 import os
@@ -15,7 +16,8 @@ import subprocess
 import sys
 
 CASE = Path(__file__).resolve().parents[2] / 'cases/tooling/compile_only_target'
-ADDR64, REL32 = 1, 4
+ADDR64, IMAGE32, REL32 = 1, 3, 4
+FRAME = bytes.fromhex('554889e5')  # push rbp; mov rbp, rsp
 EXPORTED = '''import std
 import std::stdout
 
@@ -51,6 +53,7 @@ class Object:
             return data[at:data.index(b'\0', at)].decode()
 
         self.symbols = {}  # name, section, value, whether external
+        self.unwind = {}  # by section of code, that of its unwind rows
         index = 0
         while index < symbol_count:
             at = symbols + 20 * index
@@ -58,6 +61,9 @@ class Object:
             name = text(strings + long) if not zero else data[at:at + 8].rstrip(b'\0').decode()
             value, section, _, storage, extra = struct.unpack_from('<IIHBB', data, at + 8)
             self.symbols[index] = (name, section, value, storage == 2)
+            if name == '.pdata' and extra:
+                low, high = struct.unpack_from('<HxxH', data, at + 32)
+                self.unwind[high << 16 | low] = section
             index += 1 + extra
         self.sections = {}  # name, bytes, relocations
         for k in range(count):
@@ -98,6 +104,7 @@ class Linked:
         count, = struct.unpack_from('<H', self.data, pe + 6)
         optional, = struct.unpack_from('<H', self.data, pe + 20)
         base, = struct.unpack_from('<Q', self.data, pe + 24 + 24)
+        self.base, self.table = base, struct.unpack_from('<II', self.data, pe + 24 + 112 + 24)
         self.sections = {}
         for k in range(count):
             at = pe + 24 + optional + 40 * k
@@ -129,15 +136,38 @@ class Linked:
             for offset, symbol, kind in relocations:
                 named, section, value, _ = self.obj.symbols[symbol]
                 target = self.placed[section] + value if section else self.names[named]
-                form = {ADDR64: 'q', REL32: 'i'}[kind]
+                form = {ADDR64: 'q', IMAGE32: 'I', REL32: 'i'}[kind]
                 addend, = struct.unpack_from('<' + form, want, offset)
                 field, = struct.unpack_from('<' + form, got, offset)
-                place = base + offset + 4 if kind == REL32 else 0
+                place = {ADDR64: 0, IMAGE32: self.base, REL32: base + offset + 4}[kind]
                 assert field == target + addend - place, (name, hex(offset), named)
                 struct.pack_into('<' + form, got, offset, addend)
                 fields += 1
             assert got == want, (name, number)
         return fields
+
+    def check_unwind(self):
+        """The unwind table has the rows of each kept section of code, in order, and those of the C entry."""
+        want = []
+        for code, base in self.placed.items():
+            name, body, _ = self.obj.sections[code]
+            if not name.startswith('.text'):
+                continue
+            rows, relocations = self.obj.sections[self.obj.unwind[code]][1:] if code in self.obj.unwind else (b'', [])
+            found = list(struct.iter_unpack('<III', rows))
+            assert body.startswith(FRAME) == ((0, len(body)) in [row[:2] for row in found]), code
+            assert [(at, kind) for at, _, kind in relocations] == [(4 * k, IMAGE32) for k in range(3 * len(found))]
+            for k, (start, end, info) in enumerate(found):
+                symbols = [self.obj.symbols[symbol] for _, symbol, _ in relocations[3 * k:3 * k + 3]]
+                assert [symbol[1] for symbol in symbols[:2]] == [code, code]
+                assert body[start:].startswith(FRAME) and end <= len(body)
+                info += self.placed[symbols[2][1]]
+                want.append((base + start - self.base, base + end - self.base, info - self.base))
+        at, size = self.table
+        got = [self.read('III', self.base + row) for row in range(at, at + size, 12)]
+        assert all(a[1] <= b[0] for a, b in zip(got, got[1:])), got
+        assert set(want) <= set(got) and len(got) - len(want) <= 1, (want, got)
+        return len(want)
 
     def rows(self):
         """The names of the PC table's rows, each checked against the function it covers."""
@@ -185,13 +215,13 @@ def readobj(tool, data, work):
     names = re.findall(r'^    Name: (\S+) \(', sections, re.M)
     assert names == [name for name, _, _ in obj.sections.values()]
     rows = re.findall(r'^    0x([0-9A-F]+) IMAGE_REL_AMD64_(\w+) (.+) \((\d+)\)$', relocations, re.M)
-    assert [(int(at, 16), {'ADDR64': ADDR64, 'REL32': REL32}[kind], int(index)) for at, kind, _, index in rows] == [
+    assert [(int(at, 16), {'ADDR64': ADDR64, 'ADDR32NB': IMAGE32, 'REL32': REL32}[kind], int(index)) for at, kind, _, index in rows] == [
         (at, kind, symbol) for _, _, found in obj.sections.values() for at, symbol, kind in found]
     kept = re.findall(r'^      Selection: (\w+)', symbols, re.M)
-    with_code = [k for k, (name, _, _) in obj.sections.items() if name == 'kovapc$m']
+    with_code = [k for k, (name, _, _) in obj.sections.items() if name in ('kovapc$m', '.pdata')]
     assert kept.count('Associative') == len(with_code) and kept.count('Any') == 2, kept
     assert len(kept) == len(obj.sections)
-    # Each row's section goes with a section of code.
+    # Each row's section goes with a section of code. No body here has a cold part.
     parents = re.findall(r'Selection: Associative \(0x5\)\n +AssocSection: (\S+) \((\d+)\)', symbols)
     assert len(parents) == len(with_code) and all(obj.sections[int(k)][0] == '.text' for _, k in parents), parents
 
@@ -216,14 +246,15 @@ def main(kova, work):
             # The C runtime's own.
             assert 'memmove' in obj.imports(), obj.imports()
             linked = Linked(obj, 'main', here / f'{program}-main')
-            fields, rows = linked.check_fields(), linked.rows()
-            print(f'{tier} {program}: {len(obj.sections)} sections, {fields} fields, {len(rows)} rows')
-            assert fields and bool(rows) == (tier == 'development')
+            fields, unwind, rows = linked.check_fields(), linked.check_unwind(), linked.rows()
+            print(f'{tier} {program}: {len(obj.sections)} sections, {fields} fields, {unwind} frames, {len(rows)} rows')
+            assert fields and unwind and bool(rows) == (tier == 'development')
             if program == 'calls' and rows:
                 assert rows['calls::total'] == 'total', rows
             if program == 'exported':
                 alone = Linked(obj, 'doubled', here / 'doubled')
                 alone.check_fields()
+                assert alone.check_unwind() < unwind
                 assert 'main' in linked.names and 'main' not in alone.names, alone.names
                 assert set(alone.rows()) == ({'app::doubled'} if rows else set()), alone.names
     print('windows-object: ok')

@@ -6,6 +6,8 @@
 //! Each fragment section is a section of the object, a COMDAT of its own,
 //! since a linker drops an unreferenced section only if it is one. A PC table
 //! row is associated with its body's code, and stays exactly while that does.
+//! So are the unwind rows of a frame (`.pdata`), of which a linker makes one
+//! sorted table. Equal frames share a description, all in one section.
 //!
 //! The object is always in the extended format (`/bigobj`), which counts
 //! sections in 32 bits. The ordinary one ends at 65,279, and a development
@@ -19,7 +21,8 @@
 //!
 //! Nothing in the object says when or where it was made: its timestamp is 0.
 // The header and the section table, each fragment's bytes and then its
-// relocations, the symbols, their long names. The symbols are a pair for each
+// relocations, the PC table's bounds, the unwind sections, the symbols, their
+// long names. The symbols are a pair for each
 // section (its own, then what COMDAT it is), the definitions, then the
 // imports, each in fragment and symbol order.
 
@@ -41,6 +44,9 @@ enum CoffKind {
     PcStart,
     PcRow,
     PcStop,
+    // A frame's rows, and what they point to.
+    UnwindRow,
+    UnwindInfo,
 }
 
 // At most eight bytes, what a section header holds.
@@ -55,6 +61,8 @@ fn (k: CoffKind).name() String {
         CoffKind.PcStart => return "kovapc$a"
         CoffKind.PcRow => return "kovapc$m"
         CoffKind.PcStop => return "kovapc$z"
+        CoffKind.UnwindRow => return ".pdata"
+        CoffKind.UnwindInfo => return ".xdata"
     }
 }
 
@@ -68,9 +76,12 @@ const COFF_MANY_RELOCATIONS: u32 = 0x0100_0000
 fn (k: CoffKind).flags() u32 {
     match k {
         CoffKind.Code, CoffKind.Cold => return COFF_CODE
-        CoffKind.ReadOnly, CoffKind.PcStart, CoffKind.PcRow, CoffKind.PcStop => {
-            return COFF_READ_ONLY
-        }
+        CoffKind.ReadOnly,
+        CoffKind.PcStart,
+        CoffKind.PcRow,
+        CoffKind.PcStop,
+        CoffKind.UnwindRow,
+        CoffKind.UnwindInfo => return COFF_READ_ONLY
         CoffKind.Data, CoffKind.ThreadLocal => return COFF_DATA
         CoffKind.Zero => return COFF_ZERO
     }
@@ -106,6 +117,7 @@ const BIGOBJ_CLASS: [16]u8 = [
 ]
 
 const RELOC_ADDR64: u16 = 1
+const RELOC_IMAGE32: u16 = 3  // from the image's start
 const RELOC_REL32: u16 = 4
 
 // A row of the PC table, and each bound of it: the table starts after the
@@ -114,6 +126,8 @@ const RELOC_REL32: u16 = 4
 // incrementally, is whole rows of zeros, which cover no address.
 const PC_ROW_SIZE: usize = 16
 const PC_ROW_ALIGNMENT_LOG: u8 = 4
+
+const UNWIND_ALIGNMENT_LOG: u8 = 2
 
 struct CoffSection {
     kind: CoffKind,
@@ -148,6 +162,30 @@ struct CoffObject {
     symbols: List<u8> = List<u8>.new(),
     symbol_count: usize = 0,
     names: List<u8>,
+}
+
+// Code that a frame covers, in its section, and where the frame's description
+// is.
+struct UnwindRow {
+    code: u32,
+    start: u64,
+    end: u64,
+    info: u32,
+    info_offset: u32,
+}
+
+// The unwind sections: what they hold, one after another as they are numbered,
+// but for the one that has all frames' descriptions.
+struct CoffUnwind {
+    made: List<u32> = List<u32>.new(),
+    bytes: List<u8> = List<u8>.new(),
+    relocations: List<CoffRelocation> = List<CoffRelocation>.new(),
+    // That one's number, 0 before the first frame; its bytes, and where each
+    // description in it is.
+    shared: u32 = 0,
+    infos: List<u8> = List<u8>.new(),
+    known: Map<String, u32> = Map<String, u32>.new(),
+    encoder: abi::X86Encoder,
 }
 
 // Appends `name` as a symbol's or section's eight bytes: itself, or its
@@ -198,6 +236,221 @@ fn (o: mut CoffObject)->add(
     return u32(index)
 }
 
+// Adds the unwind sections of fragment `f`, whose sections' numbers are
+// `numbers`: rows for each of its code sections that a frame covers.
+fn (o: mut CoffObject)->unwind(
+    u: mut CoffUnwind,
+    p: image::Packet<image::Image>,
+    f: image::Fragment,
+    numbers: []u32,
+) !ObjectError {
+    let sections: []image::Section = p.rows.sections(f)
+    var frames = List<image::Frame>.new()
+    for s in sections {
+        if s.permissions == image::Permissions.Frames {
+            let read: List<image::Frame>!image::WireError = image::read_frames(p.bytes(s.bytes))
+            if read.error != null {
+                return ObjectError.InvalidImage
+            }
+            frames = own read
+        }
+    }
+    try check_frames(p, f, frames)
+    if frames.len() == 0 {
+        return
+    }
+    // Each frame's first row, which the rows of its other code are chained to.
+    var firsts = List<UnwindRow>.new()
+    var from: u64 = 0
+    for i, s in sections {
+        if s.permissions != image::Permissions.Code {
+            continue
+        }
+        let code: []u8 = p.bytes(s.bytes)
+        let to: u64 = from + u64(code.len())
+        var rows = List<UnwindRow>.new()
+        for k, frame in frames {
+            let start: u64 = math::max(u64(frame.start), from)
+            let end: u64 = math::min(u64(frame.end), to)
+            if start >= end {
+                continue
+            }
+            var row = UnwindRow{
+                code: numbers[i],
+                start: start - from,
+                end: end - from,
+                info: 0,
+                info_offset: 0,
+            }
+            if u64(frame.start) >= from {
+                // The saves' places are given as in the first section.
+                if from != 0 && frame.saves.len() != 0 {
+                    return ObjectError.InvalidImage
+                }
+                let at = image::Frame{
+                    start: u32(row.start),
+                    end: u32(row.end),
+                    saves: frame.saves.clone(),
+                }
+                let info: ?List<u8> = win64_unwind(at, code, mut u.encoder)
+                if info == null {
+                    return ObjectError.InvalidImage
+                }
+                row.info_offset = o->unwind_info(mut u, info)
+                row.info = u.shared
+                firsts->push(row)
+            } else {
+                let first: UnwindRow = firsts[k]
+                row.info = o->unwind_section(mut u, CoffKind.UnwindInfo, numbers[i], 16)
+                u.bytes->append(win64_chained(u.infos[usize(first.info_offset)..]))
+                u->put_row(row.info, 4, first)
+            }
+            rows->push(row)
+        }
+        if rows.len() != 0 {
+            let size = u64(12 * rows.len())
+            let number: u32 = o->unwind_section(mut u, CoffKind.UnwindRow, numbers[i], size)
+            for k, row in rows {
+                u->put_row(number, u64(12 * k), row)
+            }
+        }
+        from = to
+    }
+    if u64(frames[frames.len() - 1].end) > from {
+        return ObjectError.InvalidImage
+    }
+}
+
+// What a frame that no row tells of would show in the code: it starts with one,
+// or calls outside every frame, where the stack isn't aligned for a call.
+fn check_frames(
+    p: image::Packet<image::Image>,
+    f: image::Fragment,
+    frames: []image::Frame,
+) !ObjectError {
+    let sections: []image::Section = p.rows.sections(f)
+    if sections.len() == 0 {
+        return
+    }
+    var last: u32 = 0
+    for frame in frames {
+        if frame.start < last || frame.end <= frame.start {
+            return ObjectError.InvalidImage
+        }
+        last = frame.end
+    }
+    let whole: bool = frames.len() != 0 && frames[0].start == 0
+    if (
+        sections[0].permissions == image::Permissions.Code
+        && makes_win64_frame(p.bytes(sections[0].bytes)) != whole
+    ) {
+        return ObjectError.InvalidImage
+    }
+    for fix in p.rows.fixups(f) {
+        if usize(fix.section) >= sections.len() {
+            return ObjectError.InvalidImage
+        }
+        let s: image::Section = sections[usize(fix.section)]
+        let relative: bool = (
+            fix.kind == abi::X86Fixup.Rel32.tag() || fix.kind == abi::X86Fixup.Plt32.tag()
+        )
+        if s.permissions != image::Permissions.Code || !relative {
+            continue
+        }
+        // Of the instructions that end with a displacement, only a call has this
+        // byte before it.
+        if fix.offset == 0 || fix.offset > u64(s.bytes.len) {
+            return ObjectError.InvalidImage
+        }
+        if p.bytes(s.bytes)[usize(fix.offset) - 1] != 0xe8 {
+            continue
+        }
+        // Where it returns to is in the same code: an unwinder looks up that
+        // address, so a call can't be the last of what a row covers.
+        if u64(s.bytes.len) - fix.offset <= 4 {
+            return ObjectError.InvalidImage
+        }
+        var at: u64 = fix.offset
+        for before in sections[..<usize(fix.section)] {
+            if before.permissions == image::Permissions.Code {
+                at += u64(before.bytes.len)
+            }
+        }
+        var within = false
+        for frame in frames {
+            within = within || (u64(frame.start) < at && at + 4 < u64(frame.end))
+        }
+        if !within {
+            return ObjectError.InvalidImage
+        }
+    }
+}
+
+// Adds an unwind section that stays while the code section `parent` does.
+fn (o: mut CoffObject)->unwind_section(
+    u: mut CoffUnwind,
+    kind: CoffKind,
+    parent: u32,
+    size: u64,
+) u32 {
+    o.sections->push(
+        CoffSection{
+            kind: kind,
+            alignment_log: UNWIND_ALIGNMENT_LOG,
+            size: size,
+            select: SELECT_ASSOCIATIVE,
+            parent: parent,
+            ..
+        },
+    )
+    let number = u32(o.sections.len())
+    u.made->push(number)
+    return number
+}
+
+// Where the shared descriptions have `info`.
+fn (o: mut CoffObject)->unwind_info(u: mut CoffUnwind, info: []u8) u32 {
+    if u.shared == 0 {
+        o.sections->push(
+            CoffSection{
+                kind: CoffKind.UnwindInfo,
+                alignment_log: UNWIND_ALIGNMENT_LOG,
+                size: 0,
+                ..
+            },
+        )
+        u.shared = u32(o.sections.len())
+    }
+    let known: ?u32 = u.known.get(String.over(info))
+    if known != null {
+        return known
+    }
+    let at = u32(u.infos.len())
+    u.known->put(String.over(info).clone(), at)
+    u.infos->append(info)
+    o.sections[usize(u.shared) - 1].size = u64(u.infos.len())
+    return at
+}
+
+// Appends a row, at `at` in section `number`: its code's start and end and its
+// description, each from the image's start.
+fn (u: mut CoffUnwind)->put_row(number: u32, at: u64, row: UnwindRow) {
+    let code: u32 = section_symbol(row.code)
+    u.bytes->append(u32.to_little_endian(u32(row.start)))
+    u.bytes->append(u32.to_little_endian(u32(row.end)))
+    u.bytes->append(u32.to_little_endian(row.info_offset))
+    for k, symbol in [code, code, section_symbol(row.info)] {
+        u.relocations->push(
+            CoffRelocation{
+                section: number,
+                offset: at + u64(4 * k),
+                symbol: symbol,
+                kind: RELOC_IMAGE32,
+            },
+        )
+    }
+}
+
 fn coff_kind(s: image::Section) CoffKind!ObjectError {
     let tls: bool = s.storage == image::Storage.ThreadLocal
     if tls && s.permissions != image::Permissions.Writable {
@@ -231,6 +484,7 @@ fn coff_kind(s: image::Section) CoffKind!ObjectError {
             }
             return CoffKind.Data
         }
+        image::Permissions.Frames => return ObjectError.InvalidImage
     }
 }
 
@@ -312,13 +566,19 @@ pub fn write_coff_object(
     var numbers = List<u32>.new()
     var target_firsts = List<usize>.new()
     var targets = List<?CoffTarget>.new()
+    var unwind = CoffUnwind{ encoder: abi::X86Encoder.new(), .. }
     for f in fragments {
         let first: usize = numbers.len()
         let sections: []image::Section = im.sections(f)
         firsts->push(first)
         target_firsts->push(targets.len())
         for s in sections {
-            numbers->push(u32(u64(s.bytes.len) + s.zero_fill != 0))
+            numbers->push(
+                u32(
+                    s.permissions != image::Permissions.Frames
+                    && u64(s.bytes.len) + s.zero_fill != 0
+                ),
+            )
         }
         for s in im.symbols(f) {
             targets->push(null)
@@ -362,11 +622,10 @@ pub fn write_coff_object(
                 section.select = SELECT_ASSOCIATIVE
                 section.parent = numbers[first]
             }
-            // Unwind rows, when written, are associated with their code the
-            // same way.
             o.sections->push(section)
             numbers[first + i] = u32(o.sections.len())
         }
+        try o->unwind(mut unwind, p, f, numbers[first..])
     }
     // The table's bounds, under the names ELF's linkers give them. Every
     // object of Kova code has them, with rows or not, and one pair is kept.
@@ -552,26 +811,30 @@ pub fn write_coff_object(
             if number == 0 || o.sections[usize(number) - 1].relocations == 0 {
                 continue
             }
-            let section: mut CoffSection = mut o.sections[usize(number) - 1]
-            section.relocations_at = out.len()
-            if section.relocations >= usize(u16.MAX) {
-                // The count doesn't fit the header: a first row holds it,
-                // itself included.
-                out->append(u32.to_little_endian(u32(section.relocations + 1)))
-                out->append([0, 0, 0, 0, 0, 0])
-            }
-            for r in relocations {
-                if r.section == number {
-                    out->append(u32.to_little_endian(u32(r.offset)))
-                    out->append(u32.to_little_endian(r.symbol))
-                    out->append(u16.to_little_endian(r.kind))
-                }
-            }
+            put_relocations(mut out, mut o.sections[usize(number) - 1], number, relocations)
         }
     }
     for number in table_start..<(table_start + 2) {
         o.sections[usize(number) - 1].bytes_at = out.len()
         out->append([PC_ROW_SIZE]u8.filled(0))
+    }
+    var made_at: usize = 0
+    var rows_at: usize = 0
+    for number in unwind.made {
+        let section: mut CoffSection = mut o.sections[usize(number) - 1]
+        let size = usize(section.size)
+        section.bytes_at = out.len()
+        out->append(unwind.bytes[made_at..<(made_at + size)])
+        made_at += size
+        // Three a row: a section of `.xdata` here has one, after four bytes.
+        section.relocations = size / 12 * 3
+        let rows: []CoffRelocation = unwind.relocations[rows_at..<(rows_at + section.relocations)]
+        put_relocations(mut out, mut section, number, rows)
+        rows_at += section.relocations
+    }
+    if unwind.shared != 0 {
+        o.sections[usize(unwind.shared) - 1].bytes_at = out.len()
+        out->append(own unwind.infos)
     }
     let symbols_at: usize = out.len()
     for i, s in o.sections {
@@ -626,6 +889,24 @@ pub fn write_coff_object(
     }
     out[0..<head.len()] = head
     return out
+}
+
+// Appends those of `rows` that are of section `number`, `s`.
+fn put_relocations(out: mut List<u8>, s: mut CoffSection, number: u32, rows: []CoffRelocation) {
+    s.relocations_at = out.len()
+    if s.relocations >= usize(u16.MAX) {
+        // The count doesn't fit the header: a first row holds it, itself
+        // included.
+        out->append(u32.to_little_endian(u32(s.relocations + 1)))
+        out->append([0, 0, 0, 0, 0, 0])
+    }
+    for r in rows {
+        if r.section == number {
+            out->append(u32.to_little_endian(u32(r.offset)))
+            out->append(u32.to_little_endian(r.symbol))
+            out->append(u16.to_little_endian(r.kind))
+        }
+    }
 }
 
 // A section's relocations as its header counts them: the most it can hold

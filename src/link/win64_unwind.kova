@@ -1,0 +1,113 @@
+//! Windows' description of an x86-64 frame (`UNWIND_INFO`), from what the
+//! emitter says of it (`image::Frame`). Each fact is held against the code
+//! first: a wrong one would show only when something unwinds the frame.
+// The frame register gives the caller's stack from the `mov` on, so the codes
+// describe that and the saves, and nothing of the stack's real size, its
+// probes or its alignment (`design/compiler/machine.md`, "Frames").
+
+import std::math
+import kova_compiler::abi
+import kova_compiler::image
+
+// `push rbp; mov rbp, rsp`.
+const WIN64_FRAME: [4]u8 = [0x55, 0x48, 0x89, 0xe5]
+const RBP_NUMBER: u8 = 5
+
+// An unwind code's operation, over which its operand goes.
+const UNWIND_PUSH: u8 = 0
+const UNWIND_ALLOC_LARGE: u8 = 1
+const UNWIND_ALLOC_SMALL: u8 = 2
+const UNWIND_SET_FRAME: u8 = 3
+const UNWIND_SAVE: u8 = 4
+const UNWIND_SAVE_VECTOR: u8 = 8
+
+const UNWIND_VERSION: u8 = 1
+const UNWIND_CHAINED: u8 = 4 << 3
+
+// The description of `f`, a frame made in `code`, which offsets count from; or
+// null if the code isn't as `f` says, or no description can say it. `e` is for
+// the comparison.
+fn win64_unwind(f: image::Frame, code: []u8, e: mut abi::X86Encoder) ?List<u8> {
+    let start = usize(f.start)
+    if start > code.len() || !code[start..].starts_with(WIN64_FRAME) {
+        return null
+    }
+    // The end of the prologue so far, and the room below `rbp` its saves take.
+    var prologue: usize = WIN64_FRAME.len()
+    var room: i32 = 0
+    for s in f.saves {
+        e.code->clear()
+        let unit: i32
+        if s.reg < 16 {
+            unit = 8
+            e->frame(false, abi::X86Reg.of(s.reg), s.offset)
+        } else if s.reg < 32 {
+            unit = 16
+            e->vector_aligned(false, abi::Xmm.of(s.reg - 16), abi::X86Reg.of(RBP_NUMBER), s.offset)
+        } else {
+            return null
+        }
+        let end = usize(s.end)
+        // A code's offset is a byte, and `rbp` is at most 240 above the room's
+        // bottom.
+        if (
+            s.offset < -240
+            || s.offset > -unit
+            || s.offset % unit != 0
+            || end > code.len()
+            || end < start + prologue + e.code.len()
+            || end - start > 255
+            || code[(end - e.code.len())..<end] != e.code
+        ) {
+            return null
+        }
+        prologue = end - start
+        room = math::max(room, (15 - s.offset) / 16 * 16)
+    }
+    // Each code's offset, its operation, and its second word if any; the
+    // latest instruction first.
+    var codes = List<u8>.new()
+    for i in 0..<f.saves.len() {
+        let s: image::SavedReg = f.saves[f.saves.len() - 1 - i]
+        let above: i32 = room + s.offset
+        let at = u8(s.end - f.start)
+        if s.reg < 16 {
+            codes->append([at, UNWIND_SAVE | (s.reg << 4)])
+            codes->append(u16.to_little_endian(u16(above / 8)))
+        } else {
+            codes->append([at, UNWIND_SAVE_VECTOR | ((s.reg - 16) << 4)])
+            codes->append(u16.to_little_endian(u16(above / 16)))
+        }
+    }
+    codes->append([4, UNWIND_SET_FRAME])
+    if room > 128 {
+        codes->append([4, UNWIND_ALLOC_LARGE])
+        codes->append(u16.to_little_endian(u16(room / 8)))
+    } else if room != 0 {
+        codes->append([4, UNWIND_ALLOC_SMALL | (u8(room / 8 - 1) << 4)])
+    }
+    codes->append([1, UNWIND_PUSH | (RBP_NUMBER << 4)])
+    var out = List<u8>.from([
+        UNWIND_VERSION,
+        u8(prologue),
+        u8(codes.len() / 2),
+        RBP_NUMBER | (u8(room / 16) << 4),
+    ])
+    // An even number of them.
+    if codes.len() % 4 != 0 {
+        codes->append([0, 0])
+    }
+    out->append(own codes)
+    return out
+}
+
+// What starts the description of more code of a frame that `first` describes:
+// the frame's own row comes after it, and it needs no codes of its own.
+fn win64_chained(first: []u8) [4]u8 {
+    return [UNWIND_VERSION | UNWIND_CHAINED, 0, 0, first[3]]
+}
+
+// Whether `code`, where a function starts, makes a frame there.
+fn makes_win64_frame(code: []u8) bool {
+    return code.starts_with(WIN64_FRAME)
+}

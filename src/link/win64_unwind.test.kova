@@ -1,0 +1,117 @@
+import std::testing
+import kova_compiler::abi
+import kova_compiler::image
+
+const RBX: u8 = 3
+const RSI: u8 = 6
+const RDI: u8 = 7
+const FIRST_KEPT: u8 = 12  // r12
+const LAST_KEPT: u8 = 15  // r15
+const XMM6: u8 = 22
+const XMM15: u8 = 31
+
+struct Made {
+    code: List<u8>,
+    frame: image::Frame,
+}
+
+// A frame of code after `before` bytes, which takes some stack and saves `regs`
+// at `offsets`.
+fn frame_of(before: usize, regs: []u8, offsets: []i32) Made {
+    var e = abi::X86Encoder.new()
+    for _ in 0..<before {
+        e->bytes([0x90])
+    }
+    e->bytes([0x55, 0x48, 0x89, 0xe5, 0x48, 0x83, 0xec, 0x70])
+    var frame = image::Frame{ start: u32(before), end: 0, .. }
+    for i, reg in regs {
+        if reg < 16 {
+            e->frame(false, abi::X86Reg.of(reg), offsets[i])
+        } else {
+            e->vector_aligned(false, abi::Xmm.of(reg - 16), abi::X86Reg.of(5), offsets[i])
+        }
+        frame.saves->push(image::SavedReg{ reg: reg, offset: offsets[i], end: u32(e.code.len()) })
+    }
+    e->bytes([0xc9, 0xc3])
+    frame.end = u32(e.code.len())
+    return Made{ code: own e.code, frame: own frame }
+}
+
+fn (m: Made).unwind() String {
+    var e = abi::X86Encoder.new()
+    let info: ?List<u8> = win64_unwind(m.frame, m.code, mut e)
+    if info == null {
+        return "none"
+    }
+    testing::expect(win64_chained(info) == [0x21, 0, 0, info[3]])
+    var out = ""
+    for i, b in info {
+        if i != 0 && i % 4 == 0 {
+            out->append(" ")
+        }
+        out->append("${b:02x}")
+    }
+    return out
+}
+
+test "each frame shape's unwind codes" {
+    // Header, then set the frame register, push it; no saves, so nothing to skip.
+    testing::expect(frame_of(0, [], []).unwind() == "01040205 04030150")
+    testing::expect(frame_of(9, [], []).unwind() == "01040205 04030150")
+    // One word below `rbp`: a small allocation of 16, `rbx` 8 above its bottom.
+    testing::expect(frame_of(0, [RBX], [-8]).unwind() == "010c0515 0c340100 04030412 01500000")
+    testing::expect(
+        frame_of(3, [RBX, FIRST_KEPT, LAST_KEPT], [-8, -16, -40]).unwind()
+        == "01140935 14f40100 10c40400 0c340500 04030452 01500000",
+    )
+    // The most a small allocation says, and the first past it.
+    testing::expect(frame_of(0, [XMM6], [-128]).unwind() == "010c0585 0c680000 040304f2 01500000")
+    testing::expect(frame_of(0, [XMM6], [-144]).unwind() == "010f0695 0f680000 04030401 12000150")
+    // The entry that calls Kova: all twelve.
+    var regs: List<u8> = List<u8>.from([RSI, RDI])
+    var offsets: List<i32> = List<i32>.from([-48, -56])
+    for k in 0..<10 {
+        regs->push(XMM6 + u8(k))
+        offsets->push(-80 - 16 * i32(k))
+    }
+    testing::expect(
+        frame_of(0, regs, offsets).unwind()
+        == "01521ce5 52f80000 4ae80100 42d80200 3ac80300 32b80400 2aa80500 22980600 1d880700 18780800 14680900 10741500 0c641600 04030401 1c000150",
+    )
+    testing::expect(frame_of(0, [XMM15], [-240]).unwind() != "none")
+}
+
+test "a frame that isn't as its facts say has no unwind codes" {
+    // Out of reach, not aligned, not below `rbp`.
+    for at in [i32(-256), -24, 0, 16] {
+        testing::expect(frame_of(0, [XMM6], [at]).unwind() == "none")
+    }
+    for at in [i32(-248), -12, 0, 8] {
+        testing::expect(frame_of(0, [RBX], [at]).unwind() == "none")
+    }
+    // Past what a code's offset can count: 32 stores of 4 bytes or 8.
+    testing::expect(
+        frame_of(0, List<u8>.filled(64, RBX), List<i32>.filled(64, -8)).unwind() == "none",
+    )
+    var m: Made = frame_of(0, [RBX, FIRST_KEPT], [-8, -16])
+    testing::expect(m.unwind() != "none")
+    m.frame.saves[1].end += 1
+    testing::expect(m.unwind() == "none")
+    m.frame.saves[1].end -= 5
+    testing::expect(m.unwind() == "none")
+    m.frame.saves[1].end = 1_000_000
+    testing::expect(m.unwind() == "none")
+    m = frame_of(0, [RBX, FIRST_KEPT], [-8, -16])
+    m.frame.saves[0].reg = FIRST_KEPT
+    testing::expect(m.unwind() == "none")
+    m.frame.saves[0].reg = 32
+    testing::expect(m.unwind() == "none")
+    m = frame_of(0, [RBX], [-8])
+    m.frame.saves[0].offset = -16
+    testing::expect(m.unwind() == "none")
+    m = frame_of(1, [], [])
+    m.frame.start = 0
+    testing::expect(m.unwind() == "none")
+    m.frame.start = 1_000_000
+    testing::expect(m.unwind() == "none")
+}
