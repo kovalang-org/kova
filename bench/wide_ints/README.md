@@ -7,14 +7,14 @@ One [scoreboard](../README.md) program takes `pidigits` or `mulhash`. All four p
 
 | Lane | Big-integer limb arithmetic | Hash product |
 |---|---|---|
-| [Kova](kova/src/main.kova) | `List` of 32-bit limb triples, with `u64` intermediates and carries | High half from four 32-bit partial products; low half from a wrapping multiply |
+| [Kova](kova/src/main.kova) | `List` of 32-bit limb triples, with `u64` intermediates and carries | `math::widening_mul` |
 | [C](c/main.c) | Growable array of 64-bit limb triples, with `unsigned __int128` intermediates | `unsigned __int128` |
 | [Go](go/main.go) | Slice of 64-bit limb triples, with `bits.Mul64`, `bits.Add64` and `bits.Sub64` | `bits.Mul64` |
 | [Rust](rust/src/main.rs) | `Vec` of 64-bit limb triples, with `u128` intermediates | `u128` |
 
 Kova has no integer type wider than 64 bits. In `pidigits`, 32-bit limbs take about twice as many limb updates as 64-bit limbs for the same digits, but the small factors let each update fit in one `u64` without splitting or recombining limbs. This was faster than using split 64-bit limbs in Kova. The Kova lane keeps release checks on; only operations that discard bits use wrapping forms.
 
-To measure the cost of splitting arithmetic in C, build with `-DSPLIT_LIMBS` in addition to the usual flags. This matches Kova's 32-bit limbs, 64-bit intermediates and carries, and split hash formula, without adding Kova's safety checks. It is not a scoreboard lane.
+To measure the cost of splitting arithmetic in C, build with `-DSPLIT_LIMBS` in addition to the usual flags. This matches Kova's 32-bit limbs, 64-bit intermediates and carries without adding Kova's safety checks. It also splits each hash product into four 32-bit partial products and a wrapping multiply. It is not a scoreboard lane.
 
 From the repository root:
 

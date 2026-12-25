@@ -11,7 +11,7 @@
 #define SEED UINT64_C(88172645463325252)
 
 #ifdef SPLIT_LIMBS
-// Diagnostic: use the same widths and split product as the Kova port.
+// Diagnostic: use 32-bit limbs and split the hash product into partial products.
 typedef uint32_t Word;
 typedef uint64_t Wide;
 #else
