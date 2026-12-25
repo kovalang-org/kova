@@ -32,8 +32,8 @@ KOVA_STATE struct {
     struct kova_pipe_read *first;
     // The watcher's wakeup (`kova_sys_wakeup_new`); -1 when there is no watcher.
     int wake;
-    // When the watcher looks at the reads again by itself, on `kova_mono`'s clock: a read whose
-    // stop's time is earlier wakes it.
+    // When the watcher looks at the reads again by itself, on `kova_sys_monotonic`'s clock: a
+    // read whose stop's time is earlier wakes it.
     uint64_t next;
 } kova_pipe_reads = {.lock = PTHREAD_MUTEX_INITIALIZER, .wake = -1, .next = UINT64_MAX};
 KOVA_STATE pthread_once_t kova_pipe_reads_once = PTHREAD_ONCE_INIT;
@@ -67,14 +67,14 @@ static void *kova_pipe_read_watch(void *arg) {
             }
             if (!ours) continue;
             (void)pthread_kill(r->thread, SIGURG);
-            const uint64_t again = kova_mono() + 1000000;
+            const uint64_t again = kova_sys_monotonic() + 1000000;
             if (again < next) next = again;
         }
         kova_pipe_reads.next = next;
         pthread_mutex_unlock(&kova_pipe_reads.lock);
         struct timespec left, *wait = NULL;
         if (next != UINT64_MAX) {
-            const uint64_t now = kova_mono(), ns = next > now ? next - now : 0;
+            const uint64_t now = kova_sys_monotonic(), ns = next > now ? next - now : 0;
             left = (struct timespec){(time_t)(ns / 1000000000u), (long)(ns % 1000000000u)};
             wait = &left;
         }

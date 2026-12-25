@@ -670,7 +670,7 @@ static void kova_cpu_push(struct kova_cpu_slots *cpu, struct kova_cpu_queue *q, 
 // quantum goes to the next task, and then the woken are preferred for one quantum only. So short
 // tasks don't wait for long ones.
 static bool kova_cpu_start_due(struct kova_cpu_slots *cpu, struct kova_cpu_ready *r) {
-    const uint64_t now = kova_mono();
+    const uint64_t now = kova_sys_monotonic();
     if (cpu->turn != 0 || now >= cpu->turn_end) {
         if (cpu->passed_at == 0) cpu->passed_at = now;
         const uint64_t quanta = 1 + (cpu->turn != 0 ? cpu->woken_count / cpu->limit : 0);
@@ -803,7 +803,7 @@ KOVA_FN void kova_cpu_resume(struct kova_cpu_slots *cpu) {
 
 // Keep the handoff frame off the common switch point with no queued work.
 __attribute__((noinline)) static void kova_cpu_switch_due(struct kova_cpu_slots *cpu, uint64_t at) {
-    const uint64_t now = kova_mono();
+    const uint64_t now = kova_sys_monotonic();
     if (at == KOVA_CPU_UNTIMED) {
         __atomic_compare_exchange_n(&cpu->switch_at, &at, now + KOVA_CPU_QUANTUM_NS, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED);
         return;

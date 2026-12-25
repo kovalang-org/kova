@@ -55,6 +55,7 @@
 #include "os/darwin/sys.h"
 #include "os/darwin/io_backend.h"
 #endif
+#include "os/posix/waits.h"
 #include "core/find.h"
 #include "core/compare.h"
 #include "core/move.h"

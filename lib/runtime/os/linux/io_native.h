@@ -70,8 +70,8 @@ static void *kova_io_native_worker(void *unused) {
     for (;;) {
         if (kova_native.count == 0) {
             // Keep helpers warm across bursts, not for the process's high water.
-            const uint64_t idle = kova_mono() + (uint64_t)kova_native_idle_seconds * 1000000000u;
-            for (uint64_t now = kova_mono(); kova_native.count == 0 && now < idle; now = kova_mono()) {
+            const uint64_t idle = kova_sys_monotonic() + (uint64_t)kova_native_idle_seconds * 1000000000u;
+            for (uint64_t now = kova_sys_monotonic(); kova_native.count == 0 && now < idle; now = kova_sys_monotonic()) {
                 const uint32_t seen = __atomic_load_n(&kova_native.work, __ATOMIC_RELAXED);
                 const struct timespec left = {(time_t)((idle - now) / 1000000000u), (long)((idle - now) % 1000000000u)};
                 kova_word_lock_drop(&kova_native.lock);

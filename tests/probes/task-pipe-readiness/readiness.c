@@ -57,7 +57,7 @@ static void check(bool all, bool replace_byte, const char *fifo) {
         ends[0] = open(fifo, O_RDONLY | O_NONBLOCK);
         assert(ends[0] >= 0);
         // Linux suppresses HUP until this descriptor has seen a writer.
-        struct kova_stop deadline = {.until = kova_mono() + 100000000, .due = KOVA_TIMED_OUT};
+        struct kova_stop deadline = {.until = kova_sys_monotonic() + 100000000, .due = KOVA_TIMED_OUT};
         int32_t fd = ends[0];
         uint8_t byte;
         assert(kova_native_os_read(NULL, &deadline, &fd, false, &(struct kova_native_mut_bytes){&byte, 1}, site) == -KOVA_TIMED_OUT);
@@ -80,7 +80,7 @@ static void check(bool all, bool replace_byte, const char *fifo) {
     nowait = __real_preadv2(input, &empty, 1, -1, RWF_NOWAIT) < 0 && errno == EAGAIN;
     assert(write(writer, "x", 1) == 1);
 
-    struct kova_stop deadline = {.until = kova_mono() + (refill ? 1000000000 : 100000000), .due = KOVA_TIMED_OUT};
+    struct kova_stop deadline = {.until = kova_sys_monotonic() + (refill ? 1000000000 : 100000000), .due = KOVA_TIMED_OUT};
     struct kova_stop inherited = {.until = UINT64_MAX, .parent = &deadline};
     if (all) {
         kova_string text = {0};

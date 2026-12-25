@@ -122,7 +122,7 @@ static void local_wait(void) {
     kova_library_enter();
 #endif
     const kova_string path = KOVA_STRING("regular", 7);
-    struct kova_stop limit = {.until = kova_mono() + 5000000000ull, .due = KOVA_TIMED_OUT};
+    struct kova_stop limit = {.until = kova_sys_monotonic() + 5000000000ull, .due = KOVA_TIMED_OUT};
     int32_t first, second;
     assert(kova_native_os_file_lock(NULL, NULL, &path, 0600, &first, site) == 0);
     const unsigned before = acquisitions;
@@ -153,14 +153,14 @@ int main(void) {
         struct kova_stop stop = {.until = UINT64_MAX};
         attempt(lock, &stop, true);
         // Report warm costs, never depend on a machine's speed for the comparison.
-        struct kova_stop limit = {.until = kova_mono() + 10000000000ull, .due = KOVA_TIMED_OUT};
+        struct kova_stop limit = {.until = kova_sys_monotonic() + 10000000000ull, .due = KOVA_TIMED_OUT};
         for (int timed = 0; timed < 2; timed++) {
             struct kova_stop *s = timed ? &limit : NULL;
             attempt(lock, s, false);
-            const uint64_t start = kova_mono();
+            const uint64_t start = kova_sys_monotonic();
             for (int i = 0; i < 200; i++) attempt(lock, s, false);
             printf("%s %s: %.2f us\n", lock ? "free lock" : "open", timed ? "timed" : "plain",
-                   (double)(kova_mono() - start) / 200000);
+                   (double)(kova_sys_monotonic() - start) / 200000);
         }
     }
     stop_before_reservation();

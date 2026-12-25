@@ -346,7 +346,7 @@ static bool kova_io_hold_elapsed(struct kova_io_worker *w, struct kova_io_hold_s
     const uint64_t limit = kova_io_hold_ms * 1000000u;
     if ((turn & 1) == 0 || (s->turn == turn && s->wall_start == 0)) return false;
     const uint64_t wait = __atomic_load_n(&w->held_word_wait, __ATOMIC_ACQUIRE);
-    const uint64_t now = kova_mono();
+    const uint64_t now = kova_sys_monotonic();
     const uint64_t cpu = kova_io_hold_cpu(w->held_clock);
     if (s->turn != turn) {
         *s = (struct kova_io_hold_sample){.turn = turn, .word_wait = wait, .wall_start = now,
@@ -378,7 +378,7 @@ static bool kova_io_hold_elapsed(struct kova_io_worker *w, struct kova_io_hold_s
         if (after == cpu && wait == __atomic_load_n(&w->held_word_wait, __ATOMIC_ACQUIRE)) {
             const uint64_t elapsed = s->blocked_at != 0 ? now - s->blocked_at : 0;
             s->blocked_ns += elapsed;
-            s->blocked_at = kova_mono();
+            s->blocked_at = kova_sys_monotonic();
             return charge + elapsed > limit;
         }
     }
@@ -736,7 +736,7 @@ static void kova_io_retire(struct kova_io_worker *w, struct kova_io_wait *wait) 
 static void kova_io_poll(struct kova_io_worker *w, uint64_t until) {
     int ms = -1;
     if (until != UINT64_MAX) {
-        const uint64_t now = kova_mono();
+        const uint64_t now = kova_sys_monotonic();
         const uint64_t ns = until > now ? until - now : 0;
         const uint64_t left = ns / 1000000 + (ns % 1000000 != 0);
         ms = left > INT32_MAX ? INT32_MAX : (int)left;
@@ -802,7 +802,7 @@ static bool kova_io_dispatch_wait(struct kova_io_worker *w) {
         else if (!wait->ready) kova_io_set_timer(w, wait);
     }
     if (w->timers.len != 0) {
-        const uint64_t now = kova_mono();
+        const uint64_t now = kova_sys_monotonic();
         while (w->timers.len != 0 && w->timers.items[0]->rank <= now)
             kova_io_make_ready(w, w->timers.items[0]);
     }

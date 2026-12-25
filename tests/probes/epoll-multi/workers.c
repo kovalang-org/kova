@@ -59,7 +59,7 @@ static void pair(int fds[2]) {
 static void await_sleep(pid_t tid, long call, int fd) {
     char path[96];
     snprintf(path, sizeof path, "/proc/self/task/%d/syscall", tid);
-    const uint64_t until = kova_mono() + 3000000000;
+    const uint64_t until = kova_sys_monotonic() + 3000000000;
     do {
         FILE *f = fopen(path, "r");
         assert(f != NULL);
@@ -70,7 +70,7 @@ static void await_sleep(pid_t tid, long call, int fd) {
         if (n == 5 && actual == call &&
             (call == SLEEP_POLL ? (int)c == NO_POLL_TIMEOUT : (int)a == fd && (int)d == -1)) return;
         sched_yield();
-    } while (kova_mono() < until);
+    } while (kova_sys_monotonic() < until);
     assert(!"thread did not enter the blocking syscall");
 }
 

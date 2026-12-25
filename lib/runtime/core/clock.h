@@ -4,22 +4,17 @@
 // `os::clock(world)`: the real OS's monotonic clock for `NULL`, else the simulated world's
 // fake one, a switch point as every call through it; nanoseconds.
 KOVA_RT uint64_t kova_os_clock(void *world, const char *at) {
-    if (world == NULL) return kova_mono();
+    if (world == NULL) return kova_sys_monotonic();
     return kova_sim_here(world, at)->clock;
 }
 
-// `os::wall(world, &seconds)`: the calendar time, the real OS's `CLOCK_REALTIME` for `NULL`,
+// `os::wall(world, &seconds)`: the calendar time, the real OS's for `NULL`,
 // else the simulated world's calendar clock, a switch point: what it was set to, `wall`,
 // plus the span its fake clock has moved since, `clock - wall_at`. Whole seconds from
 // 1970-01-01T00:00:00Z into `*seconds`, rounded down; the nanoseconds past them, the result.
 // A simulated calendar moved past 9999-12-31T23:59:59.999999999Z panics: a test set it there.
 KOVA_RT uint32_t kova_os_wall(void *world, int64_t *seconds, const char *at) {
-    if (world == NULL) {
-        struct timespec now;
-        clock_gettime(CLOCK_REALTIME, &now);
-        *seconds = (int64_t)now.tv_sec;
-        return (uint32_t)now.tv_nsec;
-    }
+    if (world == NULL) return kova_sys_wall(seconds);
     const uint32_t nanos = kova_sim_wall(kova_sim_here(world, at), seconds);
     if (*seconds > INT64_C(253402300799)) kova_panic("the simulated calendar clock would pass 9999-12-31T23:59:59.999999999Z, the last `std::Timestamp`: set it earlier with `sim.set_now`", at);
     return nanos;
@@ -39,13 +34,13 @@ KOVA_RT void kova_os_sim_set_now(void *world, int64_t seconds, uint32_t nanos, c
 // the capability it sleeps through has stopped, at once or while it sleeps (`stop.h`): a
 // deadline on it that comes first ends the sleep there. A task alone on its world, where no
 // group has tasks, waits with none to run meanwhile, so the clock moves at once; a sleep of
-// 0 is a switch point. A signal's interruption sleeps the rest.
+// 0 is a switch point.
 KOVA_RT uint8_t kova_os_sleep(void *world, void *stop, uint64_t ns, const char *at) {
     if (kova_stop_reason(stop) != 0) return (uint8_t)kova_stop_reason(stop);
 #ifdef KOVA_INTERNAL_IO_EPOLL
     if (world == NULL && kova_io_group != NULL) {
         if (ns != 0) {
-            const uint64_t now = kova_mono();
+            const uint64_t now = kova_sys_monotonic();
             const uint64_t until = ns > UINT64_MAX - now ? UINT64_MAX : now + ns;
             kova_io_park_until(-1, 0, NULL, stop, until, at);
         }
@@ -55,9 +50,7 @@ KOVA_RT uint8_t kova_os_sleep(void *world, void *stop, uint64_t ns, const char *
     if (world == NULL && stop != NULL) return kova_stop_sleep(stop, ns, at);
     if (world == NULL) {
         kova_no_native_wait(at);
-        struct timespec left = {(time_t)(ns / 1000000000u), (long)(ns % 1000000000u)};
-        while (nanosleep(&left, &left) != 0 && errno == EINTR) {
-        }
+        kova_sys_sleep(ns);
         return 0;
     }
     struct kova_world *w = kova_sim_mine(world, at);

@@ -274,7 +274,7 @@ static void stopped(bool expiry, bool helper_claims_first) {
     const char *names[] = {"hold.fixture", "queued.fixture", "space.fixture"};
     if (helper_claims_first) names[2] = "missing.fixture"; // Live admission must move forward.
     uint8_t answers[3] = {0};
-    const uint64_t until = expiry ? kova_mono() + 60000000000 : UINT64_MAX;
+    const uint64_t until = expiry ? kova_sys_monotonic() + 60000000000 : UINT64_MAX;
     for (size_t i = 0; i < 3; i++) {
         stops[i] = (struct kova_stop){.until = until, .due = KOVA_TIMED_OUT};
         start_open(&g, names[i], helper_claims_first && i == 2 ? NULL : &stops[i], &answers[i], i != 1);

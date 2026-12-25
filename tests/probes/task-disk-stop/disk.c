@@ -7,7 +7,7 @@ static const char site[] = "disk wait";
 #define MS 1000000ull
 
 static struct kova_stop deadline(unsigned ms) {
-    return (struct kova_stop){.until = kova_mono() + ms * MS, .due = KOVA_TIMED_OUT};
+    return (struct kova_stop){.until = kova_sys_monotonic() + ms * MS, .due = KOVA_TIMED_OUT};
 }
 
 // A helper may stall here past its caller's return. The open descriptor
@@ -69,12 +69,12 @@ static void locks(bool timeout) {
         kova_library_leave();
         kova_library_enter();
 #endif
-        printf("timeout %llu\n", (unsigned long long)kova_mono());
+        printf("timeout %llu\n", (unsigned long long)kova_sys_monotonic());
         fflush(stdout);
     }
     struct kova_stop wait = deadline(1000);
     assert(kova_native_os_file_lock(NULL, &wait, &path, 0600, &fd, site) == 0);
-    printf("locked %llu\n", (unsigned long long)kova_mono());
+    printf("locked %llu\n", (unsigned long long)kova_sys_monotonic());
     held = true;
     struct kova_stop once = deadline(0);
     int32_t second;
@@ -93,7 +93,7 @@ static void fifo(void) {
     uint8_t read_kind;
     struct kova_stop stop = deadline(50);
     assert(kova_native_os_open(&stop, &path, 0, 0, &read_kind, site) == -KOVA_TIMED_OUT);
-    assert(read_kind == KOVA_READ_UNCLASSIFIED && kova_mono() < stop.until + 950 * MS);
+    assert(read_kind == KOVA_READ_UNCLASSIFIED && kova_sys_monotonic() < stop.until + 950 * MS);
     // Supply the missing peer. POLLERR means the late reader closed.
     const int peer = open("fifo", O_WRONLY);
     assert(peer >= 0);
@@ -145,7 +145,7 @@ static void snapshot(bool child) {
     const uint8_t result = child ? kova_os_walk_next(&state, NULL, &stop, &path, &kind, &depth, site)
                                  : kova_native_os_walk_open(NULL, &stop, &root, &state, site);
     assert(result == KOVA_TIMED_OUT && state == NULL && path.len == 0);
-    assert(kova_mono() < stop.until + 900 * MS);
+    assert(kova_sys_monotonic() < stop.until + 900 * MS);
 }
 
 static size_t live(const char *name) {

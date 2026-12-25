@@ -459,7 +459,7 @@ static const struct {
 int main(int argc, char **argv) {
     kova_start();
     const double seconds = argc > 1 ? atof(argv[1]) : 2;
-    const uint64_t start = kova_mono();
+    const uint64_t start = kova_sys_monotonic();
     const uint64_t until = start + (uint64_t)(seconds * 1e9);
     unsigned long rounds = 0;
     do {
@@ -468,8 +468,8 @@ int main(int argc, char **argv) {
             tests[i].run(false);
         }
         rounds++;
-    } while (kova_mono() < until && failures == 0);
-    const double took = (double)(kova_mono() - start) / 1e9;
+    } while (kova_sys_monotonic() < until && failures == 0);
+    const double took = (double)(kova_sys_monotonic() - start) / 1e9;
     if (failures != 0) {
         fprintf(stderr, "runtime stress: %u checks failed in %lu rounds, %.1f s\n", failures, rounds, took);
         return 1;

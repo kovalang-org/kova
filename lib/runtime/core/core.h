@@ -309,7 +309,7 @@ KOVA_RT void *kova_os_map_zeroed(size_t n, const char *at) {
 // `os::unmap(p, n)`: frees what `os::map_zeroed(n)` gave.
 KOVA_RT void kova_os_unmap(void *p, size_t n, const char *at) {
     (void)at;
-    if (p != NULL) (void)munmap(p, n);
+    if (p != NULL) kova_sys_unmap(p, n);
 }
 
 // `os::find_byte(bytes, b)`: the index of the first `b` in the `count` bytes

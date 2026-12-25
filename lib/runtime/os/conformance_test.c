@@ -89,9 +89,9 @@ static void test_address(void) {
     kova_sys_address_wait(&word, 0);
     kova_sys_address_wait_until(&word, 0, UINT64_MAX);
     // A deadline ends it; a wake may come early with nothing changed, so wait again.
-    const uint64_t start = kova_mono(), until = start + 20 * MS;
-    while (kova_mono() < until) kova_sys_address_wait_until(&word, 1, until);
-    CHECK(kova_mono() - start < 5000 * MS);
+    const uint64_t start = kova_sys_monotonic(), until = start + 20 * MS;
+    while (kova_sys_monotonic() < until) kova_sys_address_wait_until(&word, 1, until);
+    CHECK(kova_sys_monotonic() - start < 5000 * MS);
     // A wake with no one asleep wakes no one.
     kova_sys_address_wake(&word, INT_MAX);
     struct address_waiter a = {0, 0};
@@ -123,14 +123,18 @@ static void test_wakeup(void) {
     CHECK(readable(fd, 0));
     kova_sys_wakeup_drain(fd);
     CHECK(!readable(fd, 0));
-    // A post from another thread wakes a `poll` already waiting.
+    // A post from another thread wakes a wait already asleep.
     pthread_t id;
     CHECK(pthread_create(&id, NULL, wakeup_post_main, &fd) == 0);
-    CHECK(readable(fd, 5000));
+    struct kova_sys_ready on = {fd, KOVA_SYS_READ, 0};
+    kova_sys_wait(&on, 1, 5000);
+    CHECK((on.ready & KOVA_SYS_READ) != 0);
     CHECK(pthread_join(id, NULL) == 0);
     kova_sys_wakeup_drain(fd);
-    CHECK(!readable(fd, 0));
-    close(fd);
+    kova_sys_wait(&on, 1, 0);
+    CHECK(on.ready == 0);
+    kova_sys_wakeup_close(fd);
+    CHECK(fcntl(fd, F_GETFD) < 0);
 }
 
 // ── Process exit as a waitable event ────────────────────────────────────────────────────────
@@ -254,9 +258,9 @@ static void test_threads(void) {
 
 // ── Clocks ──────────────────────────────────────────────────────────────────────────────────
 static void test_clocks(void) {
-    const uint64_t a = kova_mono();
-    pause_ms(10);
-    const uint64_t b = kova_mono();
+    const uint64_t a = kova_sys_monotonic();
+    kova_sys_sleep(10 * MS);
+    const uint64_t b = kova_sys_monotonic();
     CHECK(b - a >= 10 * MS && b - a < 5000 * MS);
     CHECK(kova_os_clock(NULL, here) >= b);
     // It ticks finer than a microsecond: two readings in a row differ, at least once, by under a
@@ -264,7 +268,7 @@ static void test_clocks(void) {
     // can, however slowly they are taken.
     bool fine = false;
     for (int i = 0; i < 1000000 && !fine; i++) {
-        const uint64_t x = kova_mono(), y = kova_mono();
+        const uint64_t x = kova_sys_monotonic(), y = kova_sys_monotonic();
         fine = y - x < MS && (y - x) % 1000 != 0;
     }
     CHECK(fine);
@@ -599,7 +603,7 @@ static void *pipe_cancel_later(void *p) {
 static void pipe_read_stop(bool cancel) {
     int ends[2], done[2];
     CHECK(pipe(ends) == 0 && pipe(done) == 0);
-    const uint64_t start = kova_mono();
+    const uint64_t start = kova_sys_monotonic();
     struct kova_stop stop = {.until = cancel ? UINT64_MAX : start + 100 * MS, .due = KOVA_TIMED_OUT};
     CHECK(cancel || kova_sys_pipe_stoppable(&stop));
     if (kova_sys_pipe_stoppable(&stop)) {
@@ -617,10 +621,10 @@ static void pipe_read_stop(bool cancel) {
                 continue;
             }
             break;
-        } while (stopped == 0 && kova_mono() - start < 10000 * MS);
+        } while (stopped == 0 && kova_sys_monotonic() - start < 10000 * MS);
         CHECK(n < 0 && stopped == (cancel ? KOVA_CANCELLED : KOVA_TIMED_OUT));
         // Due after 100 ms; the rest is for a loaded machine.
-        CHECK(kova_mono() - start < 5000 * MS);
+        CHECK(kova_sys_monotonic() - start < 5000 * MS);
         CHECK(!nonblocking(ends[0]));
         CHECK(write(done[1], "x", 1) == 1);
         if (cancel) CHECK(pthread_join(canceller, NULL) == 0);

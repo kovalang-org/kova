@@ -10,13 +10,15 @@
 // - Thin, one primitive under every OS, declared here.
 //
 // `core/` still names a few POSIX calls directly, from `os/posix/system.h`: threads
-// (`pthread_*`), the clocks (`clock_gettime`), memory (`mmap`, `mprotect`, `madvise`), signals,
-// the hash seed's entropy (`getentropy`), and the descriptors of its waits (`poll`, `read`,
-// `write`, `close`). They are the thin interface's threads, clocks and memory on every POSIX
-// system; an OS without them gives them names here first. So too the waits: a wakeup and a
-// process's exit below are descriptors that `poll` waits on beside a socket's
-// (`kova_park_fds`, `core/wait.h`), as on every POSIX system; Windows, whose handles `poll`
-// doesn't take, replaces that wait with its own over the I/O completion port.
+// (`pthread_*`), memory (`mmap`, `munmap`, `mprotect`, `madvise`), signals, the hash seed
+// (`getentropy`, else `clock_gettime`) and the file of a test's panic. They are the thin
+// interface's threads and memory on every POSIX system; an OS without them gives them names here
+// first. It also still holds a wakeup and what it waits for as descriptors (`kova_park_fds`,
+// `core/wait.h`).
+//
+// `core/` puts a thread to sleep for a time or an event by the address waits, `kova_sys_wait` and
+// `kova_sys_sleep` alone, beside `pthread_*`'s. An OS whose only thread may not block has to
+// suspend the task before any of them.
 #ifndef KOVA_SYS_H
 #define KOVA_SYS_H
 
@@ -38,15 +40,17 @@ struct kova_stop;
 // memory at the address: it may come after the word is freed, and at worst wakes a later wait
 // there spuriously.
 KOVA_SYS void kova_sys_address_wait(uint32_t *word, uint32_t expected);
-// The same, ending too once the monotonic clock (`kova_mono`, below) reads `until`, nanoseconds;
-// `UINT64_MAX` for no time.
+// The same, ending too for the time `until` on the monotonic clock (`kova_sys_monotonic`);
+// `UINT64_MAX` for no time. The caller reads the clock again as it reads the word: the wait may
+// end before `until`, as for any other wake, or after it, by a tick of the system's timer (up to
+// 16 ms on Windows) or, on macOS, by the time the system slept meanwhile.
 KOVA_SYS void kova_sys_address_wait_until(uint32_t *word, uint32_t expected, uint64_t until);
 // Wakes up to `n` of the threads asleep on `word`.
 KOVA_SYS void kova_sys_address_wake(uint32_t *word, int n);
 
 // ── Wakeup ──────────────────────────────────────────────────────────────────────────────────
-// Linux: an `eventfd`. macOS: a `kqueue` with an `EVFILT_USER` event. Windows: a post to the
-// I/O completion port.
+// Linux: an `eventfd`. macOS: a `kqueue` with an `EVFILT_USER` event. Windows: an
+// auto-reset event.
 //
 // A descriptor that `poll` finds readable once posted, until drained; close-on-exec and
 // nonblocking. -1, with `errno` set, when the system has none to give.
@@ -55,6 +59,19 @@ KOVA_SYS int kova_sys_wakeup_new(void);
 KOVA_SYS void kova_sys_wakeup_post(int fd);
 // Takes every wakeup posted so far.
 KOVA_SYS void kova_sys_wakeup_drain(int fd);
+// Gives the wakeup back; nothing may post to it or wait for it any more.
+KOVA_SYS void kova_sys_wakeup_close(int fd);
+// What one wait waits for, as each OS defines it. `core/wait.h` still fills it in, so on every
+// OS it starts with `fd`, a wakeup or another descriptor; `events`, those wanted of it, such as
+// `KOVA_SYS_READ`, that it has bytes to read or was posted; and `ready`, those that came. Linux
+// and macOS: `poll`'s record and bits.
+struct kova_sys_ready;
+// Sleeps until one of the `n` in `on` is ready, which it marks there, or about `ms` milliseconds
+// have passed: 0 only looks, -1 is no limit. It may return early for no reason, the records
+// unmarked, or late, so the caller checks again what it waits for and reads the clock. Linux and
+// macOS: `poll`. Windows: `WaitForMultipleObjects`, a high-resolution timer among them for `ms`,
+// since its own limit ends up to 16 ms late.
+KOVA_SYS void kova_sys_wait(struct kova_sys_ready *on, size_t n, int ms);
 
 // ── Process exit as a waitable event ────────────────────────────────────────────────────────
 // Linux: a `pidfd`. macOS: a `kqueue` with `EVFILT_PROC` and `NOTE_EXIT`. Windows: the
@@ -69,12 +86,20 @@ KOVA_SYS int kova_sys_process_event(pid_t pid);
 KOVA_SYS int kova_sys_process_signal(int event, pid_t pid, int number);
 
 // ── Clocks ──────────────────────────────────────────────────────────────────────────────────
-// `KOVA_SYS_MONOTONIC`: the `clock_gettime` clock of the runtime's monotonic time (`kova_mono`,
-// `core/stop.h`), which every deadline and wait of the real OS reads; it ticks finer than a
-// microsecond. Linux: `CLOCK_MONOTONIC`. macOS: `CLOCK_MONOTONIC_RAW`
-// (`mach_continuous_time`), which counts while the system sleeps, as macOS's `CLOCK_MONOTONIC`
+// Nanoseconds from a fixed start, never less than before: the clock of every deadline of the real
+// OS. It ticks finer than a microsecond where the OS allows (a browser's doesn't), and whether it
+// counts while the system sleeps is the OS's. Linux and macOS: `clock_gettime`'s clock
+// `KOVA_SYS_MONOTONIC`. Linux: `CLOCK_MONOTONIC`, which stops while the system sleeps. macOS:
+// `CLOCK_MONOTONIC_RAW` (`mach_continuous_time`), which counts then, as macOS's `CLOCK_MONOTONIC`
 // does, but ticks with the processor's counter, where `CLOCK_MONOTONIC` ticks in whole
 // microseconds (`CLOCK_UPTIME_RAW` ticks as finely but stops while the system sleeps).
+KOVA_SYS uint64_t kova_sys_monotonic(void);
+// The calendar's time: whole seconds since 1970-01-01T00:00:00Z, rounded down, into `*seconds`;
+// the nanoseconds past them, the result. Linux and macOS: `CLOCK_REALTIME`.
+KOVA_SYS uint32_t kova_sys_wall(int64_t *seconds);
+// Sleeps for at least `ns` nanoseconds, a signal's interruption or not; time the system itself
+// sleeps may not count. Linux and macOS: `nanosleep`.
+KOVA_SYS void kova_sys_sleep(uint64_t ns);
 
 // ── Threads ─────────────────────────────────────────────────────────────────────────────────
 // The kernel's number of the calling thread, which `kova_sys_affinity_count` takes.
@@ -89,6 +114,9 @@ KOVA_SYS size_t kova_sys_affinity_count(pid_t tid);
 // Names the calling thread, as `ps` and debuggers show it: at most 15 bytes. Linux:
 // `PR_SET_NAME`. macOS: `pthread_setname_np`.
 KOVA_SYS void kova_sys_thread_name(const char *name);
+// Offers the CPU to another thread that is ready; it may do nothing. Linux and macOS:
+// `sched_yield`.
+KOVA_SYS void kova_sys_yield(void);
 
 // ── Memory ──────────────────────────────────────────────────────────────────────────────────
 // `KOVA_SYS_MAP_STACK`: the `mmap` flags, beside anonymous and private, of a thread's
@@ -105,11 +133,13 @@ KOVA_SYS size_t kova_sys_usable_size(void *p);
 // fresh mapping over them, which a failure leaves as they were.
 KOVA_SYS void kova_sys_drop_pages(void *p, size_t n);
 // `n` bytes of fresh zeroed memory, committed a page at a time as it is first touched, never
-// filled up front; NULL when the system gives none. Freed by `munmap`. Linux: an anonymous
-// mapping without a reservation of swap, its pages never huge (a touch commits one page, not
-// 2 MiB); under strict overcommit (`vm.overcommit_memory` 2) it still counts whole against the
-// commit limit. macOS: an anonymous mapping.
+// filled up front; NULL when the system gives none. Freed by `kova_sys_unmap`. Linux: an
+// anonymous mapping without a reservation of swap, its pages never huge (a touch commits one
+// page, not 2 MiB); under strict overcommit (`vm.overcommit_memory` 2) it still counts whole
+// against the commit limit. macOS: an anonymous mapping.
 KOVA_SYS void *kova_sys_map_zeroed(size_t n);
+// Frees the whole of one such mapping, its `n` bytes at `p`. Linux and macOS: `munmap`.
+KOVA_SYS void kova_sys_unmap(void *p, size_t n);
 
 // ── Files ───────────────────────────────────────────────────────────────────────────────────
 // `KOVA_SYS_STAT_MTIME`: the `struct stat` field of the modification time, a `struct timespec`

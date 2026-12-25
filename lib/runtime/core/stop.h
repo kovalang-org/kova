@@ -64,17 +64,10 @@ struct kova_stop {
     struct kova_stop_wait *waits;
 };
 
-// The real OS's monotonic clock (`KOVA_SYS_MONOTONIC`), in nanoseconds.
-__attribute__((unused)) static uint64_t kova_mono(void) {
-    struct timespec now;
-    clock_gettime(KOVA_SYS_MONOTONIC, &now);
-    return (uint64_t)now.tv_sec * 1000000000u + (uint64_t)now.tv_nsec;
-}
-
 // The time on world `w`'s clock: the real OS's for NULL, else its fake one, which only the
 // task whose turn it is reads.
 static uint64_t kova_stop_clock(const struct kova_world *w) {
-    return w == NULL ? kova_mono() : w->clock;
+    return w == NULL ? kova_sys_monotonic() : w->clock;
 }
 
 static uint64_t kova_stop_when(const struct kova_stop *s, const struct kova_world *w);
@@ -103,7 +96,7 @@ static uint64_t kova_stop_at(const struct kova_stop *x, const struct kova_world 
 // 0 while it wasn't.
 static int kova_stop_cancelled(const struct kova_stop *x) {
     int r;
-    while ((r = __atomic_load_n(&x->reason, __ATOMIC_ACQUIRE)) < 0) sched_yield();
+    while ((r = __atomic_load_n(&x->reason, __ATOMIC_ACQUIRE)) < 0) kova_sys_yield();
     return r;
 }
 

@@ -79,8 +79,8 @@ __attribute__((unused)) static struct kova_waiter *kova_waiter_mine(const char *
 // A job of `kova_threads` has ended: its wake fd goes with it.
 __attribute__((unused)) static void kova_waiter_close(void) {
     if (kova_me.fd[0] < 0) return;
-    close(kova_me.fd[0]);
-    if (kova_me.fd[1] != kova_me.fd[0]) close(kova_me.fd[1]);
+    kova_sys_wakeup_close(kova_me.fd[0]);
+    if (kova_me.fd[1] != kova_me.fd[0]) kova_sys_wakeup_close(kova_me.fd[1]);
     kova_me.fd[0] = kova_me.fd[1] = -1;
 }
 
@@ -141,37 +141,38 @@ __attribute__((unused)) static void kova_notify(struct kova_waiter *w) {
     kova_wake(w, true);
 }
 
-static int kova_poll_timeout(uint64_t until) {
+// The milliseconds `kova_sys_wait` takes to wait until the monotonic clock reads `until`.
+static int kova_wait_ms(uint64_t until) {
     if (until == UINT64_MAX) return -1;
-    const uint64_t now = kova_mono();
+    const uint64_t now = kova_sys_monotonic();
     const uint64_t ns = until > now ? until - now : 0;
     const uint64_t ms = ns / 1000000 + (ns % 1000000 != 0);
     return ms > INT32_MAX ? INT32_MAX : (int)ms;
 }
 
 // Waits until woken, until the monotonic clock reads `until` (`UINT64_MAX`: no time), or
-// until one of the `n` file descriptors of `fds` is ready for its events, their `revents`
-// set by the one `poll` beside the wake fd (at most 7: a child's pipes and its `pidfd`), then
+// until one of the `n` file descriptors of `fds` is ready for its events, their `ready`
+// set by the one wait beside the wake fd (at most 7: a child's pipes and its `pidfd`), then
 // takes every wake that came. A wake may be stale, so the caller checks again what it waits
 // for.
-__attribute__((unused)) static void kova_park_fds(struct kova_waiter *me, uint64_t until, struct pollfd *fds, int n) {
-    struct pollfd p[8] = {{me->fd[0], POLLIN, 0}};
+__attribute__((unused)) static void kova_park_fds(struct kova_waiter *me, uint64_t until, struct kova_sys_ready *fds, int n) {
+    struct kova_sys_ready p[8] = {{me->fd[0], KOVA_SYS_READ, 0}};
     for (int i = 0; i < n; i++) p[i + 1] = fds[i];
-    int ms = kova_poll_timeout(until);
+    int ms = kova_wait_ms(until);
     struct kova_cpu_slots *cpu = ms != 0 ? kova_cpu_pause() : NULL;
     // A handoff can take time, especially if it starts a thread. Don't add
-    // that time to the deadline by polling with the old relative timeout.
-    if (cpu != NULL && ms > 0) ms = kova_poll_timeout(until);
-    poll(p, (nfds_t)n + 1, ms);
+    // that time to the deadline by waiting with the old relative timeout.
+    if (cpu != NULL && ms > 0) ms = kova_wait_ms(until);
+    kova_sys_wait(p, (size_t)n + 1, ms);
     kova_cpu_resume(cpu);
-    for (int i = 0; i < n; i++) fds[i].revents = p[i + 1].revents;
+    for (int i = 0; i < n; i++) fds[i].ready = p[i + 1].ready;
     kova_sys_wakeup_drain(me->fd[0]);
 }
 
 // `kova_park_fds` with one file descriptor, `fd`, ready for `events` (-1 for none): a
 // socket's, or standard input's.
 __attribute__((unused)) static void kova_park_fd(struct kova_waiter *me, uint64_t until, int fd, short events) {
-    struct pollfd p = {fd, events, 0};
+    struct kova_sys_ready p = {fd, events, 0};
     kova_park_fds(me, until, &p, fd < 0 ? 0 : 1);
 }
 
@@ -251,7 +252,7 @@ static void kova_wait_retire(struct kova_waiter *me) {
 }
 
 static void kova_park_note(struct kova_waiter *me, uint64_t until) {
-    if (until != UINT64_MAX && until <= kova_mono()) return;
+    if (until != UINT64_MAX && until <= kova_sys_monotonic()) return;
     // Hand off the CPU slot even if a notification beat us here, just as
     // when the wake fd was already readable. Only the syscall can be skipped.
     struct kova_cpu_slots *cpu = kova_cpu_pause();
@@ -367,11 +368,11 @@ __attribute__((unused)) static void kova_stop_cancel(struct kova_stop *s, int re
 // `os::sleep(world, stop, ns)` on the real OS, for a capability with a stop: a park until
 // the time, or the stop.
 __attribute__((unused)) static uint8_t kova_stop_sleep(const struct kova_stop *stop, uint64_t ns, const char *at) {
-    const uint64_t now = kova_mono();
+    const uint64_t now = kova_sys_monotonic();
     const uint64_t until = ns > UINT64_MAX - now ? UINT64_MAX : now + ns;
     struct kova_waiter *me = kova_waiter_mine(at);
     int r = kova_wait_begin(me, stop);
-    while (r == 0 && kova_mono() < until) {
+    while (r == 0 && kova_sys_monotonic() < until) {
         // Read again after each wake: an `io.until(stop)`'s time comes with a request.
         const uint64_t deadline = kova_stop_until(stop);
         kova_park(me, deadline < until ? deadline : until);

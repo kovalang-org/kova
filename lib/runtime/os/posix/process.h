@@ -606,7 +606,7 @@ static void kova_child_park(struct kova_waiter *me, const struct kova_stop *stop
     uint64_t until = kova_stop_until(stop);
     if (c->pidfd >= 0) fds[n++] = c->pidfd;
     else {
-        const uint64_t soon = kova_mono() + 10000000u;
+        const uint64_t soon = kova_sys_monotonic() + 10000000u;
         if (soon < until) until = soon;
     }
 #ifdef KOVA_INTERNAL_IO_EPOLL
@@ -617,8 +617,8 @@ static void kova_child_park(struct kova_waiter *me, const struct kova_stop *stop
 #else
     (void)at;
 #endif
-    struct pollfd p[3];
-    for (int i = 0; i < n; i++) p[i] = (struct pollfd){fds[i], POLLIN, 0};
+    struct kova_sys_ready p[3];
+    for (int i = 0; i < n; i++) p[i] = (struct kova_sys_ready){fds[i], KOVA_SYS_READ, 0};
     kova_park_fds(me, until, p, n);
 }
 
