@@ -90,6 +90,9 @@ struct kova_sys_walk {
 // No signal ever comes; `std::Signal`'s numbers are these.
 #define KOVA_SYS_LINUX_SIGNALS 1
 
+// No disk, but a simulated one and `std::path` go by `/`.
+#define KOVA_SYS_WINDOWS_PATHS 0
+
 // `testing::World` is refused for a browser, whose programs would carry all of it for their `print`s.
 #define KOVA_SYS_NO_WORLD 1
 

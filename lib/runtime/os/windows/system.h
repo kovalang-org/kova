@@ -22,6 +22,7 @@
 
 #define KOVA_SYS_CAN_DENY 1
 #define KOVA_SYS_LINUX_SIGNALS 1
+#define KOVA_SYS_WINDOWS_PATHS 1
 #define KOVA_SYS_STACK_SECTION "kova_stack"
 // The names Kova's object writer gives the bounds of its table, which are ELF's.
 #define KOVA_SYS_PC_START __start_kova_pc

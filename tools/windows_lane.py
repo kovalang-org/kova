@@ -6,11 +6,11 @@
 
 `gh workflow run tests.yml -f only=windows-x86_64` runs the three steps (tools/gate/README.md "Windows").
 
-Some of the programs are the lane's own (windows_fixtures.c), which check that it reports each kind of end right. Five are
+Some of the programs are the lane's own (windows_fixtures.c), which check that it reports each kind of end right. Six are
 Kova's: one alone (windows_hello/), one with C that calls it back (windows_program/), one of tasks and waits
-(windows_tasks/), one of C's records (windows_records/) and one that calls Windows by <windows.h> (windows_headers/),
-which `kova` finds in the pinned llvm-mingw (llvm_mingw.py). They are built in both modes and linked with the runtime, the
-heap and `std`'s C that build_windows.py makes.
+(windows_tasks/), one of C's records (windows_records/), one that calls Windows by <windows.h> (windows_headers/),
+which `kova` finds in the pinned llvm-mingw (llvm_mingw.py), and one of paths (windows_paths/). They are built
+in both modes and linked with the runtime, the heap and `std`'s C that build_windows.py makes.
 Each is linked twice: by lld-link, from the object `kova` writes, and by Kova's own linker, from its rows. The same two
 link the program that calls everything in the archives of the heap and `std`'s C (windows_check.c), which has the
 thread-local storage. Clang and lld-link build everything with no Windows SDK. `$KOVA` names the compiler; without it the
@@ -103,6 +103,8 @@ back 1.75, 934.125
 enum 4294967295, pairs -3.0
 sizes 0 0
 '''
+# How `std::path` reads the paths that Windows' own answers are written down for.
+PATHS = b'agreed 259, refused 3, no share 3, kept in its root 8, unlike 0\n'
 # 60 to 100 by 20 to 50 is what the rectangles share; 2024-02-29 is 154,556 days and 7 ms after 1601-01-01, and a Thursday.
 HEADERS = b'''rectangles true true: 60 20 100 50
 point true true true
@@ -148,6 +150,7 @@ KOVA = {
               ('_deep', ['deep'], FAILED, b'', deep('main'), DEEP), ('_deep_task', ['deep-task'], FAILED, b'', deep('a task'), DEEP_TASK),
               ('_arguments', ARGUMENTS, 0, b''.join(said(a) for a in ARGUMENTS), b'', b'')],
     'records': [('', [], 0, RECORDS, b'', b'')],
+    'paths': [('', [], 0, PATHS, b'', b'')],
     'headers': [('', [], 0, HEADERS, b'', b'')],
 }
 
@@ -244,7 +247,7 @@ def compiler(scratch):
 
 PACKAGES = {'route': ('windows_program', '.', 'route.c'), 'hello': ('windows_hello', 'hello.kova', None),
             'tasks': ('windows_tasks', '.', 'nap.c'), 'records': ('windows_records', '.', 'records.c'),
-            'headers': ('windows_headers', '.', None)}
+            'headers': ('windows_headers', '.', None), 'paths': ('windows_paths', 'paths.kova', None)}
 # What the program of headers calls, beside what the linker knows of kernel32.dll.
 CALLED = {
     'kernel32.dll': '''

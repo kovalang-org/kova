@@ -1,0 +1,368 @@
+import std::ascii
+import std::path
+import std::random
+import std::testing
+
+// Random paths by the rules `std` was built with, `/`'s or Windows', against a second reading of them
+// that is written to be plain, and against what holds of any path.
+
+const HEADS: [27]String = [
+    "",
+    "",
+    "",
+    "",
+    "/",
+    "\\",
+    "//",
+    "C:/",
+    "c:\\",
+    "D:/",
+    "C:",
+    "//srv/sh/",
+    "\\\\srv\\sh\\",
+    "//srv",
+    "//srv/",
+    "//?/C:/",
+    "\\\\?\\c:\\",
+    "//?/C:",
+    "//?/UNC/srv/sh/",
+    "//./unc/srv/",
+    "//./pipe/",
+    "//?/",
+    "//./",
+    "/??/",
+    "//srv/../",
+    "//?/UNC/../",
+    "//?/UNC//srv/sh/",
+]
+const NAMES: [20]String = [
+    "a",
+    "b",
+    "a",
+    "..",
+    "..",
+    "..",
+    ".",
+    "",
+    "A",
+    "C:",
+    "c:x",
+    "??",
+    "?",
+    "srv",
+    "x.txt",
+    ".x",
+    "é",
+    "...",
+    "a:b",
+    "UNC",
+]
+const SEPARATORS: [6]String = ["/", "/", "\\", "\\", "//", "/\\"]
+
+fn random_path(rng: mut random::PredictableGenerator) String {
+    var out: String = HEADS[rng->below(HEADS.len())].clone()
+    let count: usize = rng->below(6)
+    for _ in 0..<count {
+        out->append(NAMES[rng->below(NAMES.len())])
+        out->append(SEPARATORS[rng->below(SEPARATORS.len())])
+    }
+    // Most paths don't end in a separator.
+    let more: usize = rng->below(3)
+    if more > 0 {
+        out->append(NAMES[rng->below(NAMES.len())])
+    }
+    return out
+}
+
+fn by_windows() bool {
+    return path::is_absolute("C:/")
+}
+
+// A path as its root, with no `/` after a drive, a share or a device, and its names without `.`, as
+// written.
+struct Read {
+    root: String,
+    absolute: bool,
+    // A device alone, as `//?/C:`, which isn't `//?/C:/`.
+    bare: bool = false,
+    names: List<String>,
+}
+
+fn parts_of(text: String) List<String> {
+    var out = List<String>.new()
+    for part in text.split("/") {
+        if part != "" {
+            out->push(part.clone())
+        }
+    }
+    return out
+}
+
+fn read(p: String) Read {
+    if !by_windows() {
+        return Read{ root: "", absolute: p.starts_with("/"), names: parts_of(p), .. }
+    }
+    let text: String = p.replace_all("\\", "/")
+    let parts: List<String> = parts_of(text)
+    if text.starts_with("//") && !text.starts_with("///") && parts.len() > 0 {
+        let device: bool = text.starts_with("//?/") || text.starts_with("//./")
+        var whole: usize = 2
+        if device && parts.len() > 1 && (parts[1] == "UNC" || parts[1] == "unc") {
+            whole = 4
+        }
+        // No name is empty right after `//?/` or `//?/UNC/`, and none of a share's is `.` or `..`.
+        var named: bool = parts.len() >= whole
+        if (
+            device
+            && (text[4..].starts_with("/") || (named && whole == 4 && text[8..].starts_with("/")))
+        ) {
+            named = false
+        }
+        if named && (!device || whole == 4) {
+            for part in parts[(whole - 2)..<whole] {
+                named = named && part != "." && part != ".."
+            }
+        }
+        if named {
+            var root = "//"
+            for k in 0..<whole {
+                if k > 0 {
+                    root->append("/")
+                }
+                root->append(upper_drive(parts[k]))
+            }
+            return Read{
+                root: own root,
+                absolute: true,
+                bare: device && whole == 2 && parts.len() == 2 && !text.ends_with("/"),
+                names: parts[whole..].clone(),
+            }
+        }
+    }
+    if text.len() > 1 && text[1] == ':' && ascii::is_letter(text[0]) {
+        return Read{
+            root: upper_drive(text[..<2]),
+            absolute: text[2..].starts_with("/"),
+            names: parts_of(text[2..]),
+            ..
+        }
+    }
+    return Read{ root: "", absolute: text.starts_with("/"), names: own parts, .. }
+}
+
+fn upper_drive(name: String) String {
+    if name.len() == 2 && name[1] == ':' {
+        return ascii::upper(name)
+    }
+    return name.clone()
+}
+
+// The names of `r` with each `..` taken off that can be.
+fn (r: Read).settled() List<String> {
+    var out = List<String>.new()
+    for name in r.names {
+        if name == "." {
+            continue
+        }
+        if name != ".." {
+            out->push(name.clone())
+        } else if out.len() > 0 && out[out.len() - 1] != ".." {
+            out->keep_first(out.len() - 1)
+        } else if !r.absolute {
+            out->push(name.clone())
+        }
+    }
+    return out
+}
+
+fn (r: Read).plain_clean() String {
+    var out: String = r.root.clone()
+    if r.absolute && !r.bare {
+        out->append("/")
+    }
+    let names: List<String> = r.settled()
+    if by_windows() && names.len() > 0 {
+        let misread: bool = (
+            (!r.absolute && names[0].contains(":")) || (r.absolute && names[0] == "??")
+        )
+        if r.root == "" && misread {
+            out->append("./")
+        }
+    }
+    out->append(names.join("/"))
+    if out == "" {
+        return "."
+    }
+    return out
+}
+
+// Whether `inner` is `outer` or under it, for two places that start where `..` can't go on.
+fn (inner: Read).plain_within(outer: Read) bool {
+    if inner.root != outer.root || inner.absolute != outer.absolute {
+        return false
+    }
+    let a: List<String> = inner.settled()
+    let b: List<String> = outer.settled()
+    if a.len() < b.len() {
+        return false
+    }
+    for k, name in b {
+        if a[k] != name {
+            return false
+        }
+    }
+    return true
+}
+
+// Whether Windows' own calls may take `p` to another root than `std` does; `r` is `p`, read.
+fn in_doubt(p: String, r: Read) bool {
+    let text: String = p.replace_all("\\", "/")
+    if !by_windows() {
+        return false
+    }
+    if !text.starts_with("/") {
+        return r.root == "" && text[..<(text.index_of("/") ?? text.len())].contains(":")
+    }
+    if text.starts_with("//?/") || text.starts_with("//./") {
+        return r.root == "" || "/${text}/".contains("/../")
+    }
+    return (r.root == "" && text.starts_with("//")) || "${text}/".starts_with("/??/")
+}
+
+fn wrong(what: String, p: String, dir: String, got: String) {
+    panic("${what}: \"${p}\", \"${dir}\" gave \"${got}\"")
+}
+
+test "one path: clean, is_absolute and its parts" {
+    var rng = random::PredictableGenerator.new(11)
+    for _ in 0..<60_000 {
+        let p: String = random_path(mut rng)
+        let c: String = path::clean(p)
+        let r: Read = read(p)
+        if c != r.plain_clean() {
+            wrong("clean, not ${r.plain_clean()}", p, "", c)
+        }
+        if path::clean(c) != c {
+            wrong("clean twice", p, "", path::clean(c))
+        }
+        if path::is_absolute(p) != r.absolute || path::is_absolute(c) != r.absolute {
+            wrong("is_absolute", p, "", c)
+        }
+        let d: String = path::dirname(p)
+        let b: String = path::basename(p)
+        testing::expect(d != "" && b != "")
+        if (!p.contains(d) && d != ".") || (!p.contains(b) && b != ".") {
+            wrong("a part", p, d, b)
+        }
+        // The directory keeps the root, and going up a name is what `..` does.
+        let up: Read = read(d)
+        if up.root != r.root || up.absolute != r.absolute {
+            wrong("the root of dirname", p, "", d)
+        }
+        if r.names.len() > 0 && b != "." && b != ".." {
+            var above: Read = read(p)
+            above.names->push("..")
+            if path::clean(d) != above.plain_clean() && !(up.bare || r.bare) {
+                wrong("dirname, not ${above.plain_clean()}", p, "", d)
+            }
+        }
+        if r.names.len() > 0 && b != r.names[r.names.len() - 1] {
+            wrong("basename", p, "", b)
+        }
+        var last = ""
+        var steps: usize = 0
+        for a in path::ancestors(p) {
+            last = a.clone()
+            steps += 1
+            testing::expect(steps < 40)
+        }
+        if path::dirname(last) != last {
+            wrong("ancestors end", p, "", last)
+        }
+    }
+}
+
+test "two paths: resolve, within and relative" {
+    var rng = random::PredictableGenerator.new(12)
+    var inside: usize = 0
+    var seen: usize = 0
+    for _ in 0..<60_000 {
+        var p: String = random_path(mut rng)
+        let dir: String = random_path(mut rng)
+        // A third of the paths start as the directory does.
+        let near: usize = rng->below(3)
+        if near == 0 {
+            p = "${dir}/${p}"
+        }
+        let whole: String = path::resolve(p, dir)
+        let r: Read = read(p)
+        let d: Read = read(dir)
+        let at: Read = read(whole)
+        if r.absolute || dir == "" {
+            if whole != path::clean(p) {
+                wrong("resolve", p, dir, whole)
+            }
+        } else if at.root != d.root || at.absolute != d.absolute {
+            // Whatever a relative path is, the root is the directory's.
+            wrong("resolve left the root", p, dir, whole)
+        } else {
+            // All of `p`, a drive with no `/` after it too, is names under `dir`.
+            var names = Read{
+                root: d.root.clone(),
+                absolute: d.absolute,
+                names: d.names.clone(),
+                ..
+            }
+            var text: String = p.clone()
+            if by_windows() {
+                text = p.replace_all("\\", "/")
+            }
+            names.names->append(parts_of(text))
+            if d.bare && names.settled().len() == 0 {
+                names.bare = true
+            }
+            if whole != names.plain_clean() {
+                wrong("resolve, not ${names.plain_clean()}", p, dir, whole)
+            }
+        }
+        // Both under one deep directory, where every `..` has a name to take off, or by their own
+        // roots: what is said to be inside is.
+        if path::within(p, dir) {
+            inside += 1
+            let far = "/1/2/3/4/5/6/7/8/9"
+            if !r.absolute && r.root == "" && d.root == "" {
+                if !read(path::resolve(p, far)).plain_within(read(path::resolve(dir, far))) {
+                    wrong("within", p, dir, path::resolve(p, far))
+                }
+            } else if !r.plain_within(d) {
+                wrong("within", p, dir, whole)
+            }
+        }
+        let doubt: bool = in_doubt(p, r) || in_doubt(dir, d)
+        if doubt && path::within(p, dir) {
+            wrong("within of a root in doubt", p, dir, whole)
+        }
+        if r.absolute && d.absolute && !doubt && r.plain_within(d) != path::within(p, dir) {
+            wrong("within of two roots", p, dir, whole)
+        }
+        let from: ?String = path::relative(p, dir)
+        if from != null {
+            seen += 1
+            if path::is_absolute(from) || path::clean(from) != from {
+                wrong("relative", p, dir, from)
+            }
+            let back: String = path::resolve(from, dir)
+            // `//?/C:` seen from `//?/C:/` is `.`.
+            if back != path::clean(p) && !r.bare && !d.bare {
+                wrong("resolve of relative ${from}", p, dir, back)
+            }
+        }
+        let given: bool = dir != "" && !doubt && !r.absolute && !p.contains("..")
+        if given && !whole.contains("..") && !path::within(whole, dir) {
+            wrong("resolve left the directory", p, dir, whole)
+        }
+    }
+    if inside < 5000 || seen < 10_000 {
+        panic("too few: ${inside} inside, ${seen} relative")
+    }
+}

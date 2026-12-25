@@ -20,4 +20,6 @@
 #include <sys/uio.h>
 #include <unistd.h>
 
+#define KOVA_SYS_WINDOWS_PATHS 0
+
 #endif

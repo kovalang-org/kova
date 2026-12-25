@@ -252,7 +252,7 @@ pub fn source_files(root: String, io: std::Io) List<String>!std::IoError {
 
 ## Paths
 
-`std::path` is lexical (no `io`, no disk), `/`-separated, and never returns an empty path.
+`std::path` is lexical (no `io`, no disk), `/`-separated, and never returns an empty path. On Windows it reads `\` as a separator too; see below.
 
 | Call | Result | Example |
 |---|---|---|
@@ -271,6 +271,7 @@ pub fn source_files(root: String, io: std::Io) List<String>!std::IoError {
 - To apply a glob to a path's last component, use `try path::matches("*.kova", path::basename(p))`. `*` and `?` never match `/`; `?` matches one UTF-8 code point. For ranges, negation, escapes, and malformed patterns, see `kova doc path::matches`.
 - No `path::join`: `"${dir}/${name}"`, or `path::resolve(b, a)` when `b` may be absolute. Extensions have no dot: `== ".md"` is `dotted-extension`.
 - Absolute path: `path::resolve(p, try fs::cwd(io))`. `within` is lexical; to confine untrusted paths, compare `fs::realpath` results. A prefix by bytes, as of a git ref, a key or a URL, is `x.starts_with("${dir}/")`.
+- On Windows, write `/` as everywhere; `\` is read too, and what `clean`, `relative` and `resolve` build has `/`. `C:/`, `//server/share/`, `//?/C:/` and `/` are roots, so `C:/a` and `/a` are absolute; `C:a` isn't, and opens nothing. Names compare by bytes: `within("C:/A/b", "C:/a")` is false though Windows ignores case, so `true` always means inside but `false` isn't proof of outside. A check that keeps a path *out* of a directory must compare `fs::realpath` results. Where the directory may be `/`, use `path::resolve("a/b", dir)`: `"${dir}/a/b"` is then `//a/b`, the share `b` of a server `a`. In a `path::matches` pattern `\` quotes on Windows too: match against `path::clean(p)`.
 
 ## Flags
 

@@ -369,6 +369,9 @@ KOVA_SYS void kova_tty_put_back(void);
 // defines: `KOVA_SYS_BSD_SIGNALS`, BSD's numbers (macOS), or `KOVA_SYS_LINUX_SIGNALS`, Linux's, which a system
 // without signals gives too. A simulated world goes by them on every system.
 
+// How the system reads a path, for `std::path`: `KOVA_SYS_WINDOWS_PATHS`, which each system's own `system.h` defines
+// as 1 (Windows) or 0 (`/` alone separates, and is the root), one without a disk too.
+
 // The streams. Closes `file`, a file or a pipe; a failure is ignored, as a drop can't report one.
 // No streams: does nothing.
 KOVA_SYS void kova_real_close(int32_t file);

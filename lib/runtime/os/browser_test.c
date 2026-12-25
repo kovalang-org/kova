@@ -108,6 +108,7 @@ static void test_stack(void) {
     // It lies first, and ends where the data starts: an overflow is a trap.
     CHECK(s.lo < 1024 && s.lo + s.size <= (uintptr_t)&__heap_base);
     CHECK(!kova_os_stack_low());
+    CHECK(!kova_os_windows_paths());
     const uintptr_t low = deep(0);
     CHECK(low > s.lo && low < s.lo + s.size);
 }

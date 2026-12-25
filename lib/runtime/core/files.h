@@ -19,6 +19,15 @@
 #define KOVA_OPEN_RANDOM_FAIL 4
 #define KOVA_OPEN_RANDOM_CREATE 5
 
+#ifndef KOVA_SYS_WINDOWS_PATHS
+#error "the system doesn't say how it reads a path"
+#endif
+
+// `os::windows_paths()`.
+KOVA_RT bool kova_os_windows_paths(void) {
+    return KOVA_SYS_WINDOWS_PATHS;
+}
+
 // A name in a directory being listed, and its kind.
 struct kova_dir_name {
     kova_string name;

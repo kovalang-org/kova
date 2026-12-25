@@ -1,0 +1,444 @@
+import std
+import std::ascii
+import std::os
+
+// What the text of a path means on a system. Every function of `std::path` asks for the rules once
+// and hands them on, so that one body serves every system.
+enum Rules implements std::Equality {
+    // `/` separates names, and the root is `/`.
+    Posix,
+    // `\` separates too, and a root is a drive's (`C:/`), a share's (`//server/share/`), a device's
+    // (`//?/C:/`) or `/`.
+    Windows,
+}
+
+// The rules of the system the program runs on.
+fn system_rules() Rules {
+    if os::windows_paths() {
+        return Rules.Windows
+    }
+    return Rules.Posix
+}
+
+// The root a path starts with.
+struct Root {
+    // How much of the path it is, the separator after it too; 0 where the path has none.
+    len: usize,
+    // Whether it says where the path is: true of each but a drive with no separator after it.
+    absolute: bool,
+}
+
+fn (r: Rules).root(p: String) Root {
+    if r == Rules.Windows {
+        return windows_root(p)
+    }
+    let rooted: bool = p.len() > 0 && p[0] == '/'
+    return Root{ len: usize(rooted), absolute: rooted }
+}
+
+fn (r: Rules).separates(b: u8) bool {
+    return b == '/' || (b == '\\' && r == Rules.Windows)
+}
+
+// The name of `p` that starts at `at`: up to the next separator, or the end.
+fn (r: Rules).name_at(p: String, at: usize) String in p {
+    let rest: String = p[at..]
+    if r == Rules.Windows {
+        return rest[..<windows_name_len(rest)]
+    }
+    return rest[..<(rest.index_of("/") ?? rest.len())]
+}
+
+// Where the name after the one of `p` at `at` starts: past its separator, or at the end.
+fn (r: Rules).past_name(p: String, at: usize) usize {
+    let past: usize = at + r.name_at(p, at).len()
+    if past < p.len() {
+        return past + 1
+    }
+    return past
+}
+
+// Where `p`'s last name ends, after a root of `root` bytes: past it are only separators.
+fn (r: Rules).name_end(p: String, root: usize) usize {
+    var end: usize = p.len()
+    for end > root && r.separates(p[end - 1]) {
+        end -= 1
+    }
+    return end
+}
+
+// Where `p`'s last name, which ends at `end`, starts: past the last separator, else past the root.
+fn (r: Rules).name_start(p: String, root: usize, end: usize) usize {
+    if r == Rules.Windows {
+        return windows_name_start(p, root, end)
+    }
+    let slash: ?usize = p[..<end].last_index_of("/")
+    if slash == null {
+        return 0
+    }
+    return slash + 1
+}
+
+// The directory of `p`, as `dirname` gives it.
+fn (r: Rules).directory(p: String) String in p {
+    let root: usize = r.root(p).len
+    var stop: usize = r.name_start(p, root, r.name_end(p, root))
+    if stop == 0 {
+        return "."
+    }
+    // Back over the separators before the last name: one or more.
+    for stop > root && r.separates(p[stop - 1]) {
+        stop -= 1
+    }
+    return p[..<stop]
+}
+
+// Where the `.` before the extension of `p`'s last name, which ends at `end`, is; `end` where
+// it has none.
+fn (r: Rules).extension_dot(p: String, root: usize, end: usize) usize {
+    let start: usize = r.name_start(p, root, end)
+    let dot: usize = p[start..<end].last_index_of(".") ?? 0
+    // A name's first `.` marks it hidden; a last `.` leaves an empty extension.
+    if dot == 0 || start + dot + 1 == end {
+        return end
+    }
+    return start + dot
+}
+
+// `p` in its clean form, as `clean` gives it.
+fn (r: Rules).clean(p: String) String {
+    return r.clean_under("", p)
+}
+
+// `p` under `dir`, clean, by `dir`'s root alone: `p` is only names, whatever it starts with.
+fn (r: Rules).clean_under(p: String, dir: String) String {
+    let from: Root = r.root(dir)
+    var out = ""
+    out->reserve(dir.len() + p.len() + 1)
+    if r == Rules.Windows {
+        put_windows_root(dir[..<from.len], mut out)
+    } else if from.absolute {
+        out->append("/")
+    }
+    let root: usize = out.len()
+    var kept: usize = root
+    r.append_names(mut out, mut kept, root, from.absolute, dir[from.len..])
+    r.append_names(mut out, mut kept, root, from.absolute, p)
+    if out.len() == 0 {
+        out->append(".")
+    }
+    if r == Rules.Windows {
+        return without_new_root(own out, root)
+    }
+    return out
+}
+
+// Puts the names of `p` after those of `out`, a clean path but for the `.` of an empty one. `out` up
+// to `kept` is its root, `root` bytes long, and the `..`s after it, which a `..` can't take off.
+fn (r: Rules).append_names(
+    out: mut String,
+    kept: mut usize,
+    root: usize,
+    absolute: bool,
+    p: String,
+) {
+    var at: usize = 0
+    for at < p.len() {
+        let name: String = r.name_at(p, at)
+        at += name.len() + 1
+        if name.len() == 0 || name == "." {
+            continue
+        }
+        if name == ".." {
+            if out.len() > kept {
+                var w: usize = out.len() - 1
+                for w > kept && out[w] != '/' {
+                    w -= 1
+                }
+                out->keep_first(w)
+            } else if !absolute {
+                if out.len() > root {
+                    out->append("/")
+                }
+                out->append("..")
+                kept.* = out.len()
+            }
+            continue
+        }
+        // Only a device's root may end with no `/`, as `//?/C:`.
+        if out.len() > root || (root > 2 && out[root - 1] != '/') {
+            out->append("/")
+        }
+        out->append(name)
+    }
+}
+
+// `p` as seen from `dir`, as `relative` gives it.
+fn (r: Rules).seen_from(p: String, dir: String) ?String {
+    let target: String = r.clean(p)
+    let base: String = r.clean(dir)
+    if target == base {
+        return "."
+    }
+    let target_root: Root = r.root(target)
+    let base_root: Root = r.root(base)
+    if target_root.absolute != base_root.absolute {
+        return null
+    }
+    if r == Rules.Windows {
+        // `//?/C:` and `//?/C:/` are two paths, with one root.
+        let a: String = target[..<r.name_end(target[..<target_root.len], 0)]
+        let b: String = base[..<r.name_end(base[..<base_root.len], 0)]
+        if a != b {
+            return null
+        }
+    }
+    let to: String = r.names(target, target_root.len)
+    let from: String = r.names(base, base_root.len)
+    // Past the names the two start with: `t` in `to`, `b` in `from`, each at a name's start.
+    var t: usize = 0
+    var b: usize = 0
+    for t < to.len() && r.name_at(to, t) == r.name_at(from, b) {
+        t = r.past_name(to, t)
+        b = r.past_name(from, b)
+    }
+    if r.name_at(from, b) == ".." {
+        return null
+    }
+    var out = ""
+    // A `..` for each name of `from` left.
+    for b < from.len() {
+        if out.len() > 0 {
+            out->append("/")
+        }
+        out->append("..")
+        b = r.past_name(from, b)
+    }
+    if t < to.len() {
+        if out.len() > 0 {
+            out->append("/")
+        }
+        out->append(to[t..])
+    }
+    if r == Rules.Windows {
+        if out.len() == 0 {
+            return "."
+        }
+        return without_new_root(own out, 0)
+    }
+    return out
+}
+
+// The names of `c`, a clean path, after its root of `root` bytes: none for `.`.
+fn (r: Rules).names(c: String, root: usize) String in c {
+    let rest: String = c[root..]
+    if rest == "." {
+        return rest[..<0]
+    }
+    if r == Rules.Windows && rest.starts_with("./") {
+        return rest[2..]
+    }
+    return rest
+}
+
+// The length of the `..`s `c`, a clean path, starts with: 5 for `../../a`, 0 for `a`.
+fn (r: Rules).up_len(c: String) usize {
+    var at: usize = 0
+    for r.name_at(c, at) == ".." {
+        at = r.past_name(c, at)
+    }
+    if at < c.len() && at > 0 {
+        return at - 1
+    }
+    return at
+}
+
+// Whether a call of Windows' own, as another program or a C library makes, may take `p` to a root that
+// isn't the one `clean` and `std::fs` read: `//?//C:/` is a drive's to it and `///x/y` may be a share's,
+// `/??/` starts a device's path, `..` climbs out of a device, as from `//?/C:/../D:/`, and any one
+// character before a `:` is a drive, as `1:/x`, which `subst` makes.
+fn (r: Rules).root_in_doubt(p: String) bool {
+    if r == Rules.Posix || p.len() < 2 {
+        return false
+    }
+    let root: usize = windows_root(p).len
+    if !windows_separator(p[0]) {
+        return root == 0 && r.name_at(p, 0).contains(":")
+    }
+    if root == 1 {
+        return windows_separator(p[1]) || r.name_at(p, 1) == "??"
+    }
+    var at: usize = 4
+    for is_device_root(p) && at < p.len() {
+        if r.name_at(p, at) == ".." {
+            return true
+        }
+        at = r.past_name(p, at)
+    }
+    return false
+}
+
+fn windows_separator(b: u8) bool {
+    return b == '/' || b == '\\'
+}
+
+// How long the name `p` starts with is.
+fn windows_name_len(p: String) usize {
+    var end: usize = 0
+    for end < p.len() && !windows_separator(p[end]) {
+        end += 1
+    }
+    return end
+}
+
+fn windows_name_start(p: String, root: usize, end: usize) usize {
+    var start: usize = end
+    for start > root && !windows_separator(p[start - 1]) {
+        start -= 1
+    }
+    return start
+}
+
+// Where the name of `p` after the one that ends at `end` starts, past any number of separators;
+// null where there is none.
+fn windows_next_name(p: String, end: usize) ?usize {
+    var at: usize = end
+    for at < p.len() && windows_separator(p[at]) {
+        at += 1
+    }
+    if at == p.len() {
+        return null
+    }
+    return at
+}
+
+// Whether `p` starts with a drive, as `C:`.
+fn starts_with_drive(p: String) bool {
+    return p.len() >= 2 && p[1] == ':' && ascii::is_letter(p[0])
+}
+
+fn windows_root(p: String) Root {
+    let named: usize = network_root(p)
+    if named > 0 {
+        return Root{ len: named, absolute: true }
+    }
+    if starts_with_drive(p) {
+        let rooted: bool = p.len() > 2 && windows_separator(p[2])
+        return Root{ len: 2 + usize(rooted), absolute: rooted }
+    }
+    let rooted: bool = p.len() > 0 && windows_separator(p[0])
+    return Root{ len: usize(rooted), absolute: rooted }
+}
+
+// The length of the root `p` starts with where it is a share's or a device's, else 0. Such a root is
+// whole: `//server` alone, `//?/` and `//?/UNC/server` have only `/`, or the name put after one of them
+// would become a part of the root, and choose the machine. No server or share is named `.` or `..`:
+// `//server/..` is a `/` and names too, as the system calls of `std::fs` read it.
+fn network_root(p: String) usize {
+    if (
+        p.len() < 3
+        || !windows_separator(p[0])
+        || !windows_separator(p[1])
+        || windows_separator(p[2])
+    ) {
+        return 0
+    }
+    var server: usize = 2
+    if is_device_root(p) {
+        // Right after `//?/`, and a server right after `UNC/`: more separators there name nothing.
+        let device: usize = windows_name_len(p[4..])
+        if !is_unc(p[4..]) {
+            return whole_root(p, 4, device)
+        }
+        server = 8
+        if p.len() <= server {
+            return 0
+        }
+    }
+    let after: usize = server + share_name_len(p[server..])
+    let share: ?usize = windows_next_name(p, after)
+    if after == server || share == null {
+        return 0
+    }
+    let named: usize = share_name_len(p[share..])
+    return whole_root(p, share, named)
+}
+
+// The length of a root whose last name starts at `at` in `p`, the separator after it too; 0 where that
+// name, `len` long, is none.
+fn whole_root(p: String, at: usize, len: usize) usize {
+    if len == 0 {
+        return 0
+    }
+    return at + len + usize(at + len < p.len())
+}
+
+// How long the server's or share's name `p` starts with is, 0 where it is none.
+fn share_name_len(p: String) usize {
+    let name: String = p[..<windows_name_len(p)]
+    if name == "." || name == ".." {
+        return 0
+    }
+    return name.len()
+}
+
+// Whether `p`, which starts with two separators, goes on as a device's path: `//?/` or `//./`.
+fn is_device_root(p: String) bool {
+    return p.len() > 3 && (p[2] == '?' || p[2] == '.') && windows_separator(p[3])
+}
+
+// Whether the name `p` starts with is the device that shares are under.
+fn is_unc(p: String) bool {
+    return ascii::equal_ignore_case(p[..<windows_name_len(p)], "UNC")
+}
+
+// Appends `root`, the whole of a path's root, as a clean path has it: one `/` between its names and
+// after them, a drive in upper case. A device alone, `//?/C:` or `//./NUL`, stays as it is, since a
+// `/` after it names another thing: the root directory of the volume.
+fn put_windows_root(root: String, out: mut String) {
+    if root.len() == 0 {
+        return
+    }
+    if root.len() == 1 {
+        out->append("/")
+        return
+    }
+    var next: ?usize = 0
+    var names: usize = 0
+    if windows_separator(root[0]) {
+        out->append("//")
+        next = 2
+    }
+    var at: usize = 0
+    for let start = next {
+        let end: usize = start + windows_name_len(root[start..])
+        let name: String = root[start..<end]
+        if names > 0 {
+            out->append("/")
+        }
+        if name.len() == 2 && starts_with_drive(name) {
+            out->append(ascii::upper(name))
+        } else {
+            out->append(name)
+        }
+        names += 1
+        at = end
+        next = windows_next_name(root, end)
+    }
+    let share: bool = windows_separator(root[0]) && !(is_device_root(root) && names == 2)
+    if at < root.len() || share {
+        out->append("/")
+    }
+}
+
+// `out`, a clean path with a root of `root` bytes, with `./` before its first name where Windows, or
+// another program, would read a new root in it: `a/../C:/x` is `./C:/x`, a name under where it
+// starts, and `/a/../??/C:/x` is `/./??/C:/x`, as `/??/` starts a device's path too.
+fn without_new_root(out: own String, root: usize) String {
+    let rest: String = out[root..]
+    let first: String = rest[..<windows_name_len(rest)]
+    if (root == 0 && first.contains(":")) || (root == 1 && first == "??") {
+        return "${out[..<root]}./${rest}"
+    }
+    return out
+}

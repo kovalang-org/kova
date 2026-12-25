@@ -22,6 +22,7 @@
 #include "os/windows/system.h"
 #else
 #define KOVA_SYS_LINUX_SIGNALS 1
+#define KOVA_SYS_WINDOWS_PATHS 0
 #define KOVA_SYS_STACK_SECTION ".kova"
 #define KOVA_SYS_CAN_DENY 0
 #endif
