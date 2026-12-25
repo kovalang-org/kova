@@ -2,7 +2,7 @@
 
 Part of the [design brief](README.md). Related: [C ABI](c-abi.md) (`export c fn`, the same idea for C), [Modules and packages](modules.md) (`targets`, visibility), [Concurrency](concurrency.md) (tasks, `lock`), [Errors](errors.md).
 
-JavaScript and Kova call each other in a page. Kova calls the functions of a package's own `js.js` ([Calling JavaScript](#calling-javascript)). The other way, a library written in Kova is an ES module to a page: its author marks what the page may call, and the compiler writes the rest. A build for `browser-wasm` writes three files: the module, the script that loads it, and that script's types. An export with `io` and a library with C of its own aren't built yet, and are errors.
+JavaScript and Kova call each other in a page. Kova calls the functions of a package's own `js.js` ([Calling JavaScript](#calling-javascript)). The other way, a library written in Kova is an ES module to a page: its author marks what the page may call, and the compiler writes the rest. A build for `browser-wasm` writes three files: the module, the script that loads it, and that script's types. A library with C of its own isn't built yet, and is an error.
 
 ```kova
 export js fn search(index: Index, query: String, limit: usize) List<u32> { … }
@@ -67,6 +67,13 @@ One table in the compiler ([`tables/javascript.kova`](../src/tables/javascript.k
 ## Waiting
 
 - **With `io` last, the call is a `Promise`;** without it, it is an ordinary call that runs to its end. The signature so says on both sides whether it waits. An `io` that the body doesn't use gets no warning there: it is what lets a `lock` wait.
+- **Each such call is a task of its own.** Several run at once, and each can hold a `lock`. Nothing in the program waits for them, which no Kova code can write: the page does.
+- **An abort stops the `io`, and the promise is rejected with the signal's reason once the function has ended.** The reason is what the web's own functions reject with, so a page has one test for all. The function's result is dropped, even a good one: a stop can end a loop early in a way that looks like success, and a page that has aborted wants no answer. The browser's `fetch` rejects at once. Here that would leave a function running with objects that the page believes are its own again.
+- **An object is borrowed until the promise settles,** by the rules that borrows have in Kova: many calls may read it, and one that changes it has it alone. A free in the middle of a call would be a use after free, so `app.js` refuses it. Letting the free wait for the call instead would hide who still uses the object.
+- **A panic rejects every call that waits, with one error.** Their stacks are gone, and a promise that never settles is the worst answer.
+- **Everything rejects, nothing throws,** a wrong argument included, as with an `async` function and all of the web's own that give a promise.
+- **A call starts while fewer than 1,000 of the page's 1,500 stacks are in use, and after the tasks that other calls have started;** the rest wait for their turn. A program that starts too many tasks panics, but a page makes thousands of calls by one `Promise.all`, and a panic would take all of them. A limit on the calls alone would let 1,000 of them start before the first has a stack for its tasks. So calls that wait for each other in larger numbers never end, and the panic is left for calls that start many tasks after a wait.
+- **A browser that can't suspend WebAssembly runs the rest of the library.** A function with `io` rejects there, also one that wouldn't have waited: whether it works must not depend on what it meets.
 - **An export without `io` that can reach a `lock` is an error** (`export-wait`) that names the lock and the way to it. JavaScript's ordinary call can't wait, and a task may be parked inside its `lock`. The compiler follows calls, function values, interfaces, and type arguments, in dependencies too. A function kept in a field may be named far from the call, so one that calls such a value leads to every function that is named as a value of that type.
 - **`lock` is all it asks about.** Everything else that waits takes a capability, which such an export has no way to get.
 - **`std`'s own locks don't count.** A regular expression locks its tables to fill them, so the rule read to the letter would make a `Promise` of every search that uses one. Nothing waits inside those locks, so on a page's one thread they are never found taken.

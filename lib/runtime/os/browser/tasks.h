@@ -31,6 +31,9 @@ enum {
     KOVA_PAGE_IDLE = 16,
     // The most tasks that stand in each other's `}` on one stack (`kova_io_help`).
     KOVA_PAGE_NESTED = 64,
+    // A call of the page's starts while fewer stacks than this are in use, so that the calls that run have the rest for
+    // their tasks. More calls wait to start.
+    KOVA_PAGE_CALLS = 1000,
     // How far `kova_io_help` looks into the queue for its group's next task.
     KOVA_PAGE_AHEAD = 1000,
 };
@@ -89,6 +92,8 @@ KOVA_JS(suspend) void kova_js_suspend(struct kova_page_stack *stack, struct kova
 KOVA_JS(turn) void kova_js_turn(void);
 // Has it called after `ms`, and not at the time asked for before.
 KOVA_JS(timer) void kova_js_timer(double ms);
+// A call that the page waits for has ended.
+KOVA_JS(ended) void kova_js_ended(void *call);
 #undef KOVA_JS
 #define KOVA_JS_SUSPEND(stack, next) do { \
     KOVA_REACHES(kova_page_begin); \
@@ -249,10 +254,15 @@ static void kova_page_check(const struct kova_page_stack *s) {
         kova_panic("stack overflow: C that a task calls has 256 KiB with it, and used more", s->locals.caller);
 }
 
+// Set by the first call that the page waits for: puts the next of those into the empty queue of tasks to start. So no other
+// program has that code.
+KOVA_STATE void (*volatile kova_page_calls_next)(bool own);
+
 // What runs next, NULL if nothing can or the page's turn has come. `own`: the caller's stack, whose task has ended,
 // and which takes the next task to start; else NULL.
 static struct kova_page_stack *kova_page_next(struct kova_page_stack *own) {
     kova_page_take_woken();
+    if (kova_page_calls_next != NULL && kova_page.first == NULL) kova_page_calls_next(own != NULL);
     if (kova_page_none()) {
         if (kova_page.timers != NULL) kova_page_read_clock();
         if (kova_page_none()) {
@@ -503,6 +513,71 @@ KOVA_SYS bool kova_io_defer_cpu_start(struct kova_task *t) {
     (void)t;
     return false;
 }
+
+#ifdef KOVA_SYS_JS_CALL
+// ── Calls that the page waits for ───────────────────────────────────────────────────────────
+// Each is a task, so that it can wait and hold a lock, of a group that nothing ever ends.
+struct kova_page_call {
+    struct kova_task task;
+    void (*run)(void *);
+    void *call;
+};
+
+KOVA_STATE struct kova_group kova_page_calls;
+KOVA_STATE struct kova_task *kova_page_call, *kova_page_call_last; // To start.
+
+// To JavaScript: whether a task runs, and has called it.
+KOVA_PAGE_EXPORT(kova_page_inside) bool kova_page_inside(void) {
+    return kova_page_now != NULL;
+}
+
+// To JavaScript, once it has made calls: gives what runs now, or NULL. Where the tasks gave the page this turn, they
+// go on after it.
+KOVA_PAGE_EXPORT(kova_page_called) struct kova_page_stack *kova_page_called(void) {
+    return kova_page.asked ? NULL : kova_page_turn(KOVA_PAGE_ASKED);
+}
+
+static void kova_page_call_start(void *self, void *job) {
+    (void)self;
+    struct kova_task *t = job;
+    if (kova_page_call != NULL) kova_page_call_last->queued = t;
+    else kova_page_call = t;
+    kova_page_call_last = t;
+}
+
+// `own`: the running stack is free for it.
+static void kova_page_call_admit(bool own) {
+    struct kova_task *t = kova_page_call;
+    if (t == NULL || kova_page.stacks - kova_page.idles >= (size_t)KOVA_PAGE_CALLS + own) return;
+    kova_page_call = t->queued;
+    kova_io_enqueue(t, t->at);
+}
+
+static void kova_page_call_run(struct kova_task *t) {
+    const struct kova_page_call *c = (void *)t;
+    c->run(c->call);
+    kova_js_ended(c->call);
+}
+
+// It starts once JavaScript calls `kova_page_called`.
+static void kova_sys_js_start(void (*run)(void *), void *call, const char *at) {
+    KOVA_REACHES(kova_page_inside);
+    KOVA_REACHES(kova_page_called);
+    KOVA_REACHES(kova_page_overflow);
+    KOVA_REACHES(kova_page_task);
+    KOVA_REACHES(kova_page_turn);
+    struct kova_group *g = &kova_page_calls;
+    if (g->start == NULL) {
+        kova_group_open(g, NULL, kova_page_call_start, NULL, true);
+        kova_io_open(g, true, at);
+        kova_page_calls_next = kova_page_call_admit;
+    }
+    struct kova_page_call *c = kova_alloc(sizeof *c, at);
+    c->run = run;
+    c->call = call;
+    kova_spawn(g, &c->task, kova_page_call_run, NULL, NULL, false, at);
+}
+#endif
 
 // There is no other thread.
 KOVA_SYS bool kova_io_c_call(void (*run)(void *), void *args, const char *at) {

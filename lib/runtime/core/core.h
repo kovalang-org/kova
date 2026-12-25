@@ -671,6 +671,16 @@ KOVA_RT uint32_t kova_os_js_call(const uint64_t *arguments, uint64_t *given, uin
 #endif
 }
 
+// `os::js_start()`: runs `run(call)`, a C function, as a task of its own, which nothing in the program waits for.
+KOVA_RT void kova_os_js_start(void *run, void *call, const char *at) {
+#ifdef KOVA_SYS_JS_CALL
+    kova_sys_js_start((void (*)(void *))run, call, at);
+#else
+    (void)run, (void)call;
+    kova_panic("only a page can start a call that it waits for", at);
+#endif
+}
+
 // A fault on this thread's stack, below its top, is a stack overflow, a panic; one while the
 // thread prints a panic prints the rest of that panic (`kova_panic_at`). For any other fault it
 // returns, and the OS gives it to whoever handled it before (`kova_sys_faults_start`).

@@ -98,6 +98,147 @@ fn Js.throw(to: Ptr<usize>, text: String) {
     ptr::write(to, Js.give_text(text))
 }
 
+// ── Calls that wait ──
+//
+// A call of an `export js fn` with `io` is a task of its own. JavaScript starts it by a wrapper that gives the address
+// of a `JsCall`, whose first two fields it reads once the runtime says that the call has ended (`kova_sys_js_start`).
+
+struct JsCall {
+    // What the wrapper gives, as one that doesn't wait does.
+    given: u64,
+    // The block of its error's text, 0 for none.
+    thrown: usize,
+    stop: Ptr<u8>,
+    run: fn(usize),
+}
+
+struct JsWork<T, R> {
+    call: JsCall,
+    // Numbers and addresses, as the wrapper got them.
+    arguments: T,
+    run: fn(T, Ptr<usize>, std::Io) R,
+}
+
+fn Js.start<T, R>(arguments: own T, run: own fn(T, Ptr<usize>, std::Io) R) usize {
+    let none: Ptr<JsWork<T, R>> = ptr::nowhere()
+    let work: Ptr<JsWork<T, R>> = ptr::resize(none, 1)
+    ptr::move_in(
+        work,
+        JsWork<T, R>{
+            call: JsCall{ given: 0, thrown: 0, stop: os::stop_new(), run: Js.run_work<T, R> },
+            arguments: own arguments,
+            run: run,
+        },
+    )
+    let call: Ptr<u8> = ptr::cast(work)
+    let task: Ptr<os::JsTask> = Js.place<os::JsTask>(u64(Js.address(call)))
+    os::js_start(run_js_call, task)
+    return Js.address(call)
+}
+
+c fn run_js_call(task: Ptr<os::JsTask>) {
+    let call: Ptr<u8> = ptr::cast(task)
+    Js.run(Js.address(call))
+}
+
+fn Js.run(call: usize) {
+    let head: Ptr<JsCall> = Js.place<JsCall>(u64(call))
+    let run: fn(usize) = ptr::read(head).run
+    run(call)
+}
+
+fn Js.run_work<T, R>(call: usize) {
+    let work: Ptr<JsWork<T, R>> = Js.place<JsWork<T, R>>(u64(call))
+    let head: Ptr<JsCall> = Js.place<JsCall>(u64(call))
+    let given: Ptr<R> = Js.place<R>(u64(call))
+    let stop: Ptr<u8> = ptr::read(head).stop
+    os::stop_hold(stop)
+    let io: std::Io = std::Io.for_world(ptr::nowhere(), stop)
+    let run: fn(T, Ptr<usize>, std::Io) R = ptr::item(work, 0).run
+    let thrown: Ptr<usize> = Js.place<usize>(u64(call) + 8)
+    ptr::move_in(given, run(ptr::item(work, 0).arguments, thrown, io))
+}
+
+// The signal of the call has aborted.
+fn Js.stop(call: usize) {
+    let head: Ptr<JsCall> = Js.place<JsCall>(u64(call))
+    os::stop_request(ptr::read(head).stop)
+}
+
+// JavaScript has read what an ended call gave.
+fn Js.end(call: usize) {
+    let head: Ptr<JsCall> = Js.place<JsCall>(u64(call))
+    os::stop_drop(ptr::read(head).stop)
+    ptr::free(head)
+}
+
+fn Js.place<T>(address: u64) Ptr<T> {
+    var place: Ptr<T> = ptr::nowhere()
+    let word: Ptr<usize> = ptr::cast(ptr::of(mut place))
+    ptr::write(word, usize(address))
+    return place
+}
+
+fn Js.place_or_null<T>(address: u64) ?Ptr<T> {
+    if address == 0 {
+        return null
+    }
+    return Js.place<T>(address)
+}
+
+// An object that JavaScript keeps, and from every other use until the call ends: a list of the one that is there, or of
+// none for null, which gives views of it and never frees it.
+struct JsLoan<T> implements std::Cleanup {
+    items: List<T>,
+}
+
+fn JsLoan<T>.of(address: u64) JsLoan<T> {
+    let count = usize(address != 0)
+    let items = List<T>{ items: Js.place<T>(address), count: count, capacity: count, gap: 0 }
+    return JsLoan<T>{ items: own items }
+}
+
+fn (loan: JsLoan<T>).object() T in loan {
+    return loan.items[0]
+}
+
+fn (loan: JsLoan<T>).object_or_null() ?T in loan {
+    return loan.items.get(0)
+}
+
+fn (loan: mut JsLoan<T>)->object_mut() mut T in loan {
+    return loan.items[0]
+}
+
+fn (loan: mut JsLoan<T>)->cleanup() {
+    loan.items.count = 0
+    loan.items.capacity = 0
+    loan.items.items = ptr::nowhere()
+}
+
+// The object, which JavaScript gave up.
+fn Js.given_up<T>(address: u64) T {
+    let place: Ptr<T> = Js.place<T>(address)
+    let object: T = ptr::move_out(place)
+    ptr::free(place)
+    return object
+}
+
+fn Js.given_up_or_null<T>(address: u64) ?T {
+    if address == 0 {
+        return null
+    }
+    return Js.given_up<T>(address)
+}
+
+fn Js.give_object<T>(object: own T) usize {
+    let none: Ptr<T> = ptr::nowhere()
+    let place: Ptr<T> = ptr::resize(none, 1)
+    ptr::move_in(place, own object)
+    let block: Ptr<u8> = ptr::cast(place)
+    return Js.address(block)
+}
+
 // ── Calls of `js.js` ──
 //
 // The module that the compiler makes of a package's `js.js` calls these. An argument is one number, or two for

@@ -98,7 +98,7 @@ index.free();
 - It works the same in a page, in a worker (`new Worker(url, { type: "module" })`) and in Node.
 - A development build is larger and slower to load: a panic then shows its calls, and an object that is never freed gives a warning.
 - `debug_print` writes to the console.
-- A function that takes `io` is `not-built`, and so is a library with C of its own.
+- A library with C of its own is `not-built`.
 
 ## What Crosses
 
@@ -174,6 +174,48 @@ export js fn best(game: Game) u32 {
     }
 }
 ```
+
+With `io` last, the call is a `Promise`, and the function waits as any Kova code does: it sleeps, opens a `taskgroup`, receives from a channel, holds a `lock`. The page goes on meanwhile, and several calls run at once, by turns on the page's one thread.
+
+```kova
+import std
+import std::time
+
+struct Job {
+    done: u32 = 0,
+}
+
+export js fn new_job() Job {
+    return Job{ .. }
+}
+
+export js fn run(job: mut Job, steps: u32, io: std::Io) u32!std::IoError {
+    for _ in 0..<steps {
+        try time::sleep(100ms, io)
+        job.done += 1
+    }
+    return job.done
+}
+```
+
+```js
+const control = new AbortController();
+stop_button.onclick = () => control.abort();
+try {
+    show(await jobs.run(job, 50, control.signal));
+} catch (error) {
+    if (error.name !== "AbortError") throw error;
+}
+job.free();
+```
+
+- **Whatever goes wrong rejects the promise:** a wrong argument, an error, a panic. Nothing is thrown by the call itself.
+- **An `AbortSignal` is the last argument, and optional.** Pass the signal itself, not `{ signal }`. When it aborts, the function's `io` stops as by a `std::Stop`: its waits end with `Cancelled`, and `io.cancelled()` is true. The promise is then rejected with the signal's reason, an `AbortError` unless you gave `abort(reason)` another, whatever the function returned. That comes once the function has ended, so one that computes for long asks `io.cancelled()` now and then, which also gives the page its turns. With a signal that has aborted before the call, the function isn't called, and takes nothing.
+- **An object is borrowed until the promise settles.** A call that borrows it (`x: T`) shares it with other calls that only borrow it, and one that takes `x: mut T` has it alone. Any other use, `free()` included, throws a `TypeError` that names the call to `await`.
+- **A panic ends every call that waits,** and rejects each promise with the same `Panic`. Later calls are rejected too.
+- Up to 1,000 calls run at once, fewer if they start tasks of their own, and the next ones start as others end. So a call that waits for a later one can wait for ever once so many run.
+- During a call, JavaScript that Kova called, as from `js.js`, can't call the library. It may abort a signal.
+- These functions need a browser that can suspend WebAssembly: Chrome 137, Firefox 153, Safari 27 or later (Node 24 needs `--experimental-wasm-jspi`). In an older one they reject with an error that says so, and the functions without `io` work.
 
 ## Names
 

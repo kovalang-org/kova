@@ -44,7 +44,11 @@ pub fn (library: Library).module(name: String, shared: Shared, scripts: []Script
         library.method(f, mut text)
     }
     text->append("    };\n}\n\n")
-    text->append(shared.runtime(true, scripts))
+    var kinds: List<String> = List<String>.from(["library"])
+    if library.waits() {
+        kinds->push("tasks")
+    }
+    text->append(shared.runtime(own kinds, scripts))
     for i, c in library.classes {
         text->append(
             "\nclass $${c.type.name} extends $object {\n    static name = \"${c.type.name}\";\n    static drop = \"kovaDrop_${i}\";\n}\n",
@@ -66,7 +70,7 @@ pub fn program(name: String, shared: Shared, scripts: []Script) String {
     return """
         // Runs the program `${name}`, written by `kova build`: `<script type="module" src="app.js"></script>`.
 
-        ${imported(scripts)}${shared.runtime(false, scripts)}${shared.tracing()}
+        ${imported(scripts)}${shared.runtime(List<String>.from(["program"]), scripts)}${shared.tracing()}
         await $instance.start();
 
         """
@@ -90,13 +94,8 @@ fn imported(scripts: []Script) String {
     return "${text}\n"
 }
 
-fn (shared: Shared).runtime(library: bool, scripts: []Script) String {
-    var kinds = List<String>.new()
-    if library {
-        kinds->push("library")
-    } else {
-        kinds->push("program")
-    }
+fn (shared: Shared).runtime(given: own List<String>, scripts: []Script) String {
+    var kinds: List<String> = own given
     if scripts.len() != 0 {
         kinds->push("calls")
     }
@@ -106,8 +105,8 @@ fn (shared: Shared).runtime(library: bool, scripts: []Script) String {
         kinds->push("development")
     }
     var text: String = chosen(shared.library, kinds)
-    if !library {
-        text->append("\n${shared.tasks.replace_all("export class", "class")}")
+    if kinds.contains("program") || kinds.contains("tasks") {
+        text->append("\n${chosen(shared.tasks, kinds).replace_all("export class", "class")}")
     }
     if scripts.len() != 0 {
         text->append("\n${shared.calls}")
@@ -141,12 +140,21 @@ fn chosen(text: String, kinds: []String) String {
 
 fn (library: Library).method(f: Function, out: mut String) {
     let names: List<String> = f.js_names()
+    var lent = List<String>.new()
+    var changed = List<String>.new()
     var arguments = List<String>.new()
     // Reading an array of text may run code of the page's, which could free an object that was checked before.
     var first = ""
     var checks = ""
     for i, p in f.params {
         var check: String = library.check(p, names[i])
+        if p.form.js.kind == tables::JsKind.Handle {
+            match p.mode {
+                tables::ParamMode.Borrow => lent->push(names[i].clone())
+                tables::ParamMode.Mut => changed->push(names[i].clone())
+                tables::ParamMode.Own => {}
+            }
+        }
         if p.form.js.nullable {
             check = "if (${names[i]} != null) ${check}"
         }
@@ -173,6 +181,10 @@ fn (library: Library).method(f: Function, out: mut String) {
             }
         }
     }
+    if f.waits {
+        library.waiting_method(f, own names, lent, changed, "${first}${checks}", arguments, mut out)
+        return
+    }
     if f.throws != null {
         arguments->push("$.thrown")
     }
@@ -192,6 +204,56 @@ fn (library: Library).method(f: Function, out: mut String) {
     out->append(
         "        ${f.name}(${names.join(", ")}) {\n${first}${checks}            ${call};\n        },\n",
     )
+}
+
+// A function with `io`. It is `async`, so that a wrong argument rejects the promise too.
+fn (library: Library).waiting_method(
+    f: Function,
+    given: own List<String>,
+    lent: []String,
+    changed: []String,
+    checks: String,
+    arguments: []String,
+    out: mut String,
+) {
+    var names: List<String> = own given
+    let signal: String = signal_name(names)
+    names->push(signal.clone())
+    var take = "{}"
+    if f.result != null {
+        take = library.raised(f.result, f.result.placed())
+    }
+    if f.throws != null {
+        take = "$.attempt(\"${f.throws.name}\", () => ${take})"
+    }
+    out->append(
+        "        async ${f.name}(${names.join(", ")}) {\n${checks}            $check_signal(${signal}, \"${signal}\");\n            return $.wait(\"${f.name}\", ${signal}, [${lent.join(", ")}], [${changed.join(", ")}], () => $.wasm.${PREFIX}${f.name}(${arguments.join(", ")}),\n                (at) => ${take});\n        },\n",
+    )
+}
+
+fn signal_name(names: []String) String {
+    var name = "signal"
+    for names.contains(name) {
+        name->append("_")
+    }
+    return name
+}
+
+// What the wrapper gave, where a call that waits has it.
+fn (f: Form).placed() String {
+    var array = "Uint32Array"
+    if f.js.kind == tables::JsKind.Boolean {
+        array = "Uint8Array"
+    } else if (
+        !f.js.nullable && (f.js.kind == tables::JsKind.Number || f.js.kind == tables::JsKind.BigInt)
+    ) {
+        let form: ?tables::JsForm = tables::js_array(f.js.item)
+        if form == null {
+            panic("a number that no array holds")
+        }
+        array = form.name.clone()
+    }
+    return "$.number(${array}, at)"
 }
 
 // Words that name no parameter in JavaScript.
@@ -228,7 +290,11 @@ fn (f: Function).has_param(name: String) bool {
 fn (library: Library).check(p: Param, name: String) String {
     match p.form.js.kind {
         tables::JsKind.Handle => {
-            return "$object.check(${name}, $${library.classes[p.form.class].type.name}, \"${name}\", $)"
+            var alone = ""
+            if p.mode != tables::ParamMode.Borrow && library.waits() {
+                alone = ", true"
+            }
+            return "$object.check(${name}, $${library.classes[p.form.class].type.name}, \"${name}\", $${alone})"
         }
         tables::JsKind.Boolean => return "$check_type(${name}, \"${name}\", \"boolean\")"
         tables::JsKind.Text => return "$check_type(${name}, \"${name}\", \"string\")"
@@ -338,8 +404,17 @@ pub fn (library: Library).types(name: String) String {
             let param: String = names[j]
             if p.form.js.kind == tables::JsKind.Handle && p.mode == tables::ParamMode.Own {
                 doc->push("@param ${param} is given up: it can't be used after the call.")
+            } else if p.form.js.kind == tables::JsKind.Handle && f.waits {
+                doc->push("@param ${param} can't be freed or given up until the call has ended.")
             }
             params->push("${param}: ${p.form.js.written()}")
+        }
+        if f.waits {
+            let signal: String = signal_name(names)
+            doc->push(
+                "@param ${signal} stops the call as it aborts: the promise is rejected with its reason, once the call has ended.",
+            )
+            params->push("${signal}?: AbortSignal | null")
         }
         if f.throws != null {
             doc->push("@throws an `Error` with the name \"${f.throws.name}\".")
@@ -352,6 +427,9 @@ pub fn (library: Library).types(name: String) String {
             if result.js.kind == tables::JsKind.Array {
                 given = given.replace_all("Array", "Array<ArrayBuffer>")
             }
+        }
+        if f.waits {
+            given = "Promise<${given}>"
         }
         text->append("    ${f.name}(${params.join(", ")}): ${given};\n")
     }

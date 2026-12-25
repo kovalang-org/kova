@@ -40,6 +40,9 @@ pub fn (library: Library).wrappers(root: String, package: []String) List<Wrapper
         var w = Writer{ module: module.clone(), .. }
         if module == root {
             w.text->append(ROOT)
+            if library.waits() {
+                w.text->append(WAITS)
+            }
         }
         for i, c in library.classes {
             if c.type.module == module || (module == root && !package.contains(c.type.module)) {
@@ -67,6 +70,19 @@ const ROOT: String = """
 
     export c fn kovaFree(kovaBlock: Ptr<u8>) {
         std::Js.free(kovaBlock)
+    }
+
+    """
+
+// For the calls that wait.
+const WAITS: String = """
+
+    export c fn kovaStop(kovaCall: usize) {
+        std::Js.stop(kovaCall)
+    }
+
+    export c fn kovaEnd(kovaCall: usize) {
+        std::Js.end(kovaCall)
     }
 
     """
@@ -118,6 +134,8 @@ fn (w: mut Writer)->named(type: Declared) String {
 fn (w: mut Writer)->function(library: Library, f: Function) {
     var params = List<String>.new()
     var arguments = List<String>.new()
+    // Of a call that waits, what its task gets, which is a number of eight bytes for each parameter of the wrapper.
+    var words = List<String>.new()
     var body = ""
     for i, p in f.params {
         let mode: String
@@ -129,11 +147,48 @@ fn (w: mut Writer)->function(library: Library, f: Function) {
         match p.form.js.kind {
             tables::JsKind.Handle => {
                 let type: String = w->named(library.classes[p.form.class].type)
-                params->push("kovaP${i}: ${mode}${p.form.optional()}${type}")
-                arguments->push("${mode}kovaP${i}")
+                if f.waits {
+                    let at: usize = words.len()
+                    params->push("kovaP${i}: usize")
+                    words->push("u64(kovaP${i})")
+                    var or_null = ""
+                    if p.form.js.nullable {
+                        or_null = "_or_null"
+                    }
+                    var word = "let"
+                    match p.mode {
+                        tables::ParamMode.Borrow => arguments->push("kovaL${i}.object${or_null}()")
+                        tables::ParamMode.Mut => {
+                            word = "var"
+                            arguments->push("mut kovaL${i}->object_mut()")
+                        }
+                        tables::ParamMode.Own => {
+                            word = ""
+                            arguments->push("std::Js.given_up${or_null}<${type}>(kovaWords[${at}])")
+                        }
+                    }
+                    if word != "" {
+                        body->append(
+                            "    ${word} kovaL${i}: std::JsLoan<${type}> = std::JsLoan<${type}>.of(kovaWords[${at}])\n",
+                        )
+                    }
+                } else {
+                    params->push("kovaP${i}: ${mode}${p.form.optional()}${type}")
+                    arguments->push("${mode}kovaP${i}")
+                }
             }
             tables::JsKind.Number, tables::JsKind.BigInt, tables::JsKind.Boolean => {
                 let type: String = p.form.item()
+                if f.waits {
+                    body->append("    let kovaP${i}: ${type} = ${of_word(type, words.len())}\n")
+                    words->push(to_word(type, "kovaP${i}"))
+                    if p.form.js.nullable {
+                        body->append(
+                            "    let has_kovaP${i}: bool = ${of_word("bool", words.len())}\n",
+                        )
+                        words->push(to_word("bool", "has_kovaP${i}"))
+                    }
+                }
                 if p.form.js.nullable {
                     params->append(["kovaP${i}: ${type}", "has_kovaP${i}: bool"])
                     body->append("    var kovaA${i}: ?${type} = null\n")
@@ -146,8 +201,24 @@ fn (w: mut Writer)->function(library: Library, f: Function) {
             }
             tables::JsKind.Text, tables::JsKind.Array, tables::JsKind.Texts => {
                 let made: String = p.form.taken("kovaP${i}")
+                let item: String = p.form.item_of_block()
+                if f.waits {
+                    params->push("kovaP${i}: usize")
+                    if p.form.js.nullable {
+                        body->append(
+                            "    let kovaP${i}: ?Ptr<${item}> = std::Js.place_or_null<${item}>(kovaWords[${words.len()}])\n",
+                        )
+                    } else {
+                        body->append(
+                            "    let kovaP${i}: Ptr<${item}> = std::Js.place<${item}>(kovaWords[${words.len()}])\n",
+                        )
+                    }
+                    words->push("u64(kovaP${i})")
+                }
                 if p.form.js.nullable {
-                    params->push("kovaP${i}: ?Ptr<${p.form.item_of_block()}>")
+                    if !f.waits {
+                        params->push("kovaP${i}: ?Ptr<${item}>")
+                    }
                     if p.mode == tables::ParamMode.Own || p.form.js.kind == tables::JsKind.Text {
                         body->append("    var kovaA${i}: ?${p.form.kova_type()} = null\n")
                         body->append(
@@ -155,25 +226,33 @@ fn (w: mut Writer)->function(library: Library, f: Function) {
                         )
                     } else {
                         // It is passed as a view.
-                        let item: String = p.form.item()
-                        body->append("    var kovaL${i} = List<${item}>.new()\n")
-                        body->append("    let kovaA${i}: ?[]${item}\n")
+                        body->append("    var kovaL${i} = List<${p.form.item()}>.new()\n")
+                        body->append("    let kovaA${i}: ?[]${p.form.item()}\n")
                         body->append(
                             "    if kovaP${i} == null {\n        kovaA${i} = null\n    } else {\n        kovaL${i} = ${made}\n        kovaA${i} = kovaL${i}\n    }\n",
                         )
                     }
                 } else {
-                    params->push("kovaP${i}: Ptr<${p.form.item_of_block()}>")
+                    if !f.waits {
+                        params->push("kovaP${i}: Ptr<${item}>")
+                    }
                     body->append("    let kovaA${i}: ${p.form.kova_type()} = ${made}\n")
                 }
                 arguments->push("${mode}kovaA${i}")
             }
         }
     }
+    if f.waits {
+        arguments->push("io")
+    }
     let call = "${f.name}(${arguments.join(", ")})"
     var given = ""
     var none = ""
     var value = "void"
+    if f.waits {
+        given = "u8"
+        none = "0"
+    }
     let form: ?Form = f.result
     if form != null {
         value = form.optional()
@@ -185,12 +264,16 @@ fn (w: mut Writer)->function(library: Library, f: Function) {
                 given = "?${type}"
             }
             none = "null"
+            if f.waits {
+                given = "usize"
+                none = "0"
+            }
         } else {
             value->append(form.kova_type())
             none = "0"
             if form.js.nullable && form.js.kind == tables::JsKind.Boolean {
                 given = "u8"
-            } else if form.goes_as_is() {
+            } else if f.goes_as_is() {
                 given = form.item()
                 if form.js.kind == tables::JsKind.Boolean {
                     none = "false"
@@ -201,7 +284,9 @@ fn (w: mut Writer)->function(library: Library, f: Function) {
         }
     }
     if f.throws != null {
-        params->push("kovaThrown: Ptr<usize>")
+        if !f.waits {
+            params->push("kovaThrown: Ptr<usize>")
+        }
         let error: String = w->named(f.throws)
         if form == null {
             body->append("    let kovaR: !${error} = ${call}\n")
@@ -211,18 +296,21 @@ fn (w: mut Writer)->function(library: Library, f: Function) {
         body->append(
             "    if kovaR.error != null {\n        std::Js.throw(kovaThrown, \"\${kovaR.error}\")\n",
         )
-        if form != null {
+        if form != null || f.waits {
             body->append("        return ${none}\n")
         }
         body->append("    }\n")
-    } else if form != null && !form.goes_as_is() {
+    } else if form != null && !f.goes_as_is() {
         body->append("    let kovaR: ${value} = ${call}\n")
     }
     if form == null {
         if f.throws == null {
             body->append("    ${call}\n")
         }
-    } else if form.goes_as_is() {
+        if f.waits {
+            body->append("    return 0\n")
+        }
+    } else if f.goes_as_is() {
         if f.throws == null {
             body->append("    return ${call}\n")
         } else {
@@ -238,10 +326,49 @@ fn (w: mut Writer)->function(library: Library, f: Function) {
         }
         body->append("    return ${form.given("kovaR")}\n")
     }
+    if f.waits {
+        if words.len() == 0 {
+            words->push("0")
+        }
+        w.text->append(
+            "\nfn kovaTask_${f.name}(kovaWords: [${words.len()}]u64, kovaThrown: Ptr<usize>, io: std::Io) ${given} {\n${body}}\n",
+        )
+        body = "    return std::Js.start([${words.join(", ")}], kovaTask_${f.name})\n"
+        given = "usize"
+    }
     if given != "" {
         given = " ${given}"
     }
     w.text->append("\nexport c fn ${PREFIX}${f.name}(${params.join(", ")})${given} {\n${body}}\n")
+}
+
+// A parameter of the type `type` as a number of eight bytes, and back.
+fn to_word(type: String, name: String) String {
+    match type {
+        "bool" => return "std::Js.bit(${name})"
+        "f32" => return "u64(f32.to_bits(${name}))"
+        "f64" => return "f64.to_bits(${name})"
+        "i8", "i16", "i32", "i64", "isize" => return "u64.wrap(${name})"
+        _ => return "u64(${name})"
+    }
+}
+
+fn of_word(type: String, at: usize) String {
+    match type {
+        "bool" => return "kovaWords[${at}] != 0"
+        "f32" => return "f32.from_bits(u32(kovaWords[${at}]))"
+        "f64" => return "f64.from_bits(kovaWords[${at}])"
+        "i8", "i16", "i32", "i64", "isize" => return "${type}.wrap(kovaWords[${at}])"
+        _ => return "${type}(kovaWords[${at}])"
+    }
+}
+
+// Whether the wrapper gives what the function does.
+fn (f: Function).goes_as_is() bool {
+    if f.result == null || (f.waits && f.result.js.kind == tables::JsKind.Handle) {
+        return false
+    }
+    return f.result.goes_as_is()
 }
 
 fn (f: Form).optional() String {
@@ -276,7 +403,6 @@ fn (f: Form).taken(p: String) String {
     }
 }
 
-// Whether the wrapper's result is the function's.
 fn (f: Form).goes_as_is() bool {
     match f.js.kind {
         tables::JsKind.Handle => return true
@@ -292,6 +418,7 @@ fn (f: Form).goes_as_is() bool {
 fn (f: Form).given(r: String) String {
     match f.js.kind {
         tables::JsKind.Boolean => return "u8(${r})"
+        tables::JsKind.Handle => return "std::Js.give_object(own ${r})"
         tables::JsKind.Text => return "std::Js.give_text(${r})"
         tables::JsKind.Texts => return "std::Js.give_texts(${r})"
         tables::JsKind.Array => return "std::Js.give_list(${f.gap()}, own ${r})"
