@@ -1326,6 +1326,8 @@ def literal_shapes():
                         owned = 'own' in change
                         # A copy in a list is gone from the place; a value moved in a loop is refused for that.
                         known = False if conflict and during and '.clone()' not in form and not owned else None
+                        if not conflict and not ('s6' in form and 's6' in change):
+                            known = 'either'  # no part of what is lent changes
                         if 'L' in text and owned and '.clone()' not in form:
                             known = False  # the call would read what an argument has taken away
                         what = f'{holder}, of {place}; {way}; {change}'
