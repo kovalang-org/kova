@@ -70,6 +70,24 @@ class RuntimeLayoutTest(unittest.TestCase):
         text = '// syscall(SYS_futex) on __linux__\n/* __asm__ */\nconst char *s = "syscall(";\n'
         self.assertEqual(messages('core/a.h', text), [])
 
+    def test_an_absent_subject_answers_every_entry(self):
+        entry = 'KOVA_RT uint8_t kova_os_a(int32_t fd,\n                          const char *at) {\n    return 0;\n}\n'
+        real = 'KOVA_SYS void kova_real_b(void) {\n}\n'
+        answers = 'KOVA_RT uint8_t kova_os_a(int32_t fd, const char *at) { return 4; }\nKOVA_SYS void kova_real_b(void) {}\n'
+
+        def said(system, absent):
+            return layout.absent({'os/posix/a.h': system, 'os/absent/a.h': absent, 'core/a.h': 'KOVA_RT void kova_c(void) {\n}\n'})
+
+        self.assertEqual(said(entry + real, answers), [])
+        self.assertEqual(said(entry, ''), ['os/posix/a.h: a system without its subject needs an answer from kova_os_a: '
+                                           'define it in os/absent/a.h too'])
+        for changed in (entry.replace('int32_t', 'int64_t'), entry.replace('uint8_t', 'bool'), entry.replace('fd,', 'fd, bool b,')):
+            (found,) = said(changed + real, answers)
+            self.assertIn('os/absent/a.h: kova_os_a must have the parameters it has in os/posix/a.h: ', found)
+        self.assertEqual(said(entry, answers), ['os/absent/a.h: no system defines kova_real_b: delete it'])
+        files = {'os/posix/b.h': real, 'os/posix/a.h': entry, 'os/absent/a.h': answers}
+        self.assertEqual(layout.absent(files), ['os/absent/a.h: os/posix/b.h defines kova_real_b, so its answer belongs in os/absent/b.h'])
+
     def test_a_systems_numbers_are_not_the_c_standards(self):
         self.assertEqual(len(messages('core/a.h', '#include <errno.h>\n#include <signal.h>\n')), 2)
         self.assertEqual(messages('os/posix/a.h', '#include <errno.h>\n'), [])
@@ -102,6 +120,8 @@ class RuntimeLayoutTest(unittest.TestCase):
             # Every file of `core/` is read.
             found = said(read.replace('#include "core/aligned_heap.h"\n', ''))
             self.assertTrue(any('core/aligned_heap.h: no reading includes it' in f for f in found), found)
+            found = said(read.replace('#include "os/absent/net.h"\n', ''))
+            self.assertEqual(found, [f'os/absent/net.h: no reading includes it, so {broken} should'])
             # A file that cuts no count leaves the list of those that may.
             with mock.patch.object(layout, 'WIDE_SIZES', layout.WIDE_SIZES | {'wait.h'}):
                 self.assertEqual(said(read), ['core/wait.h no longer cuts a 64-bit count: take it out of WIDE_SIZES'])

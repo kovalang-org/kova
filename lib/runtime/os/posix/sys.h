@@ -21,9 +21,9 @@ KOVA_SYS int kova_sys_wakeup_new(void);
 KOVA_SYS void kova_sys_wakeup_take(const struct kova_sys_wakeup *w);
 // The panic of a post or a take that the system refuses: C in the program has closed the wakeup's
 // descriptor, or, on macOS, whose `fork` leaves a `kqueue` behind, the program goes on in a child. No
-// post could end a wait on it any more, and `poll` never sleeps on it (`os/posix/files.h`).
+// post could end a wait on it any more, and `poll` never sleeps on it (`os/posix/io_syscalls.h`).
 __attribute__((noreturn)) KOVA_SYS void kova_wakeup_gone(void);
-// `fd`, or its copy above the standard streams' numbers where it has one of them (`os/posix/files.h`).
+// `fd`, or its copy above the standard streams' numbers where it has one of them (`os/posix/io_syscalls.h`).
 static inline __attribute__((unused)) int kova_fd_above_stdio(int fd);
 //
 // `environ`, the C library's environment, is POSIX's on every OS; where a shared library can't

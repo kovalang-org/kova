@@ -613,6 +613,7 @@ class Receipts(unittest.TestCase):
         judge = conformance.kwargs['validate']
         passed = [f'runtime passed: {target} {suite}_test.c {mode}' for target in conformance.args[1][3:]
                   for suite in ('conformance', 'library', 'stress') for mode in ('dev', 'dev-threads', 'release', 'release-threads')]
+        passed += [f'runtime passed: {target} absent_test.c dev-threads' for target in conformance.args[1][3:]]
         summary = f'runtime conformance: {len(passed)} passed, 0 built only, 0 failed, 0 not run'
         self.assertEqual(judge(passed + [summary]), [None])
         for gone in passed:

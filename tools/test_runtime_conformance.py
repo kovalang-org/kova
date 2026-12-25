@@ -2,6 +2,7 @@
 import io
 import os
 from pathlib import Path
+import re
 import subprocess
 from tempfile import TemporaryDirectory
 import threading
@@ -54,7 +55,12 @@ class RuntimeConformance(unittest.TestCase):
             self.assertEqual(suite.main(['host-tsan', 'host-asan']), 1)
         self.assertEqual(writers, {threading.main_thread()})
         self.assertIn('host-tsan dev: stress_test.c does not build\nld: cannot find', log.getvalue())
-        self.assertIn('runtime conformance: 0 passed, 0 built only, 24 failed, 0 not run', log.getvalue())
+        self.assertIn('runtime conformance: 0 passed, 0 built only, 26 failed, 0 not run', log.getvalue())
+
+    def test_the_absent_suite_leaves_a_system_none_of_its_subjects(self):
+        text = suite.absent_prelude()
+        for path in (suite.RUNTIME / 'os/absent').iterdir():
+            self.assertEqual(re.findall(rf'"os/(\w+)/{path.name}"', text), ['absent'])
 
     def test_an_unknown_target_names_the_known_ones(self):
         with self.assertRaisesRegex(SystemExit, 'unsupported runtime target: --tsan .*host-tsan'):

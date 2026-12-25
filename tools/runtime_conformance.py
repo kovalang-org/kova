@@ -27,9 +27,14 @@ last two.
 Each build also runs `lib/runtime/os/library_test.c`, what a library's runtime does otherwise than a
 program's, and one round of the stress suite, `lib/runtime/os/stress_test.c`: tasks that hand
 data to each other through channels, groups, stops and mutexes, checking that each hand-off makes
-the data visible and wakes its waiter. --stress runs only the stress suite, each build for SECONDS
-(default 10). Its verdict on weak memory comes from an arm64 processor: qemu runs a guest on its
-host's memory order, so under qemu it checks only the logic.
+the data visible and wakes its waiter.
+
+`lib/runtime/os/absent_test.c` is built once, for the thread backend, with every subject a system may lack
+absent (`lib/runtime/os/sys.h`): over `prelude.h` with `os/absent/`'s files in place of the system's.
+
+--stress runs only the stress suite, each build for SECONDS (default 10). Its verdict on weak memory
+comes from an arm64 processor: qemu runs a guest on its host's memory order, so under qemu it checks
+only the logic.
 """
 
 from concurrent.futures import ThreadPoolExecutor
@@ -55,6 +60,7 @@ HEAP = ROOT / 'vendor/mimalloc'
 SUITE = RUNTIME / 'os/conformance_test.c'
 LIBRARY = RUNTIME / 'os/library_test.c'
 STRESS = RUNTIME / 'os/stress_test.c'
+ABSENT_SUITE = RUNTIME / 'os/absent_test.c'
 FLAGS = ['-std=gnu11', '-pthread', '-Wall', '-Wextra', '-Werror', '-Wno-psabi', '-fno-math-errno',
          '-ffp-contract=off']
 AUTO = '-DKOVA_INTERNAL_IO_AUTO=1'
@@ -64,6 +70,8 @@ BUILDS = {
     'release': ['-O2', AUTO],
     'release-threads': ['-O2'],
 }
+# The files of a system that `os/absent/`'s take the place of.
+SUBJECTS = ('files', 'fslock', 'testdata', 'streams', 'print', 'tty', 'net', 'process', 'signal')
 SANITIZERS = {
     'host-tsan': ['clang', '-g', '-fsanitize=thread'],
     'host-asan': ['clang', '-g', '-fsanitize=address,undefined', '-fno-sanitize-recover=all'],
@@ -102,6 +110,13 @@ def musl(scratch, target, prefix):
     cc.extend(['-UNDEBUG', '-nostdlib', '-static', '-fuse-ld=lld', '-Wl,--gc-sections', bundle / 'crt1.o'])
     inputs = [bundle / name for name in ('libc.a', 'libzigc.a', 'libcompiler_rt.a')]
     return Toolchain(cc, prefix, inputs, env=build_runtime.C_ENV)
+
+
+def absent_prelude():
+    """`prelude.h`, by which every system lacks each subject it may."""
+    text = re.sub(rf'#include "os/(?:posix|linux|darwin)/(?:{"|".join(SUBJECTS)})\.h"\n', '',
+                  (RUNTIME / 'prelude.h').read_text(encoding='utf-8'))
+    return text + ''.join(f'#include "os/absent/{path.name}"\n' for path in sorted((RUNTIME / 'os/absent').iterdir()))
 
 
 def runner(target, scratch):
@@ -165,17 +180,23 @@ def main(args):
         return 1
     # Without --stress, one round of the stress suite runs too, so that it keeps building.
     suites = [(SUITE, []), (LIBRARY, []), (STRESS, ['0'])] if seconds is None else [(STRESS, [str(seconds)])]
+    each = len(suites) * len(BUILDS) + (seconds is None)
     timeout = TIMEOUT if seconds is None else seconds + TIMEOUT
     passed = built_only = failed = not_run = 0
     with (tempfile.TemporaryDirectory(prefix='kova-conformance-') as scratch,
           ThreadPoolExecutor(max_workers=min(4, os.cpu_count() or 1)) as pool):
         jobs = []
+        # A copy of the runtime's two root files, whose `#include`s find each other first.
+        absent = Path(scratch) / 'absent'
+        absent.mkdir()
+        (absent / 'prelude.h').write_text(absent_prelude(), encoding='utf-8')
+        shutil.copy(RUNTIME / 'object.c', absent)
         for target in targets:
             how = runner(target, Path(scratch))
             label = '' if target == 'host' else target + ' '
             if isinstance(how, str):
                 print(f'{label}not run ({how})')
-                not_run += len(suites) * len(BUILDS)
+                not_run += each
                 continue
             if how.heap:
                 # The private heap is not held to the suite's warnings.
@@ -184,13 +205,19 @@ def main(args):
                 print('$', shlex.join(built.args), flush=True)
                 if built.returncode != 0:
                     print(f'{label}heap does not build\n{built.stdout}{built.stderr}', end='')
-                    failed += len(suites) * len(BUILDS)
+                    failed += each
                     continue
             for suite, argv in suites:
                 for name, flags in BUILDS.items():
                     exe = str(Path(scratch) / f'{target}-{suite.stem}-{name}')
                     built = pool.submit(how.compile, *FLAGS, *flags, '-I', RUNTIME, '-o', exe, suite, *how.inputs)
                     jobs.append((target, name, how.prefix, exe, suite, argv, built))
+            if seconds is None:
+                # What the system's shared files keep for a subject that is absent goes unused.
+                exe = str(Path(scratch) / f'{target}-absent')
+                built = pool.submit(how.compile, *FLAGS, '-Wno-unused-function', *BUILDS['dev-threads'], '-I', absent,
+                                    '-I', RUNTIME, '-o', exe, ABSENT_SUITE, *how.inputs)
+                jobs.append((target, 'dev-threads', how.prefix, exe, ABSENT_SUITE, [], built))
         for target, mode, prefix, exe, suite, argv, built in jobs:
             name = f'{target} {mode}'
             built = built.result()
@@ -222,6 +249,7 @@ def main(args):
                 print(f'{name}: ended by signal {-ran.returncode}')
             verdict = (r'os conformance: [1-9]\d* checks passed' if suite == SUITE else
                        r'library conformance: [1-9]\d* checks passed' if suite == LIBRARY else
+                       r'absent conformance: [1-9]\d* checks passed' if suite == ABSENT_SUITE else
                        r'runtime stress: [1-9]\d* rounds? of [1-9]\d* patterns on io and cpu groups in .* s passed')
             if ran.returncode or not re.search(f'^{verdict}$', ran.stdout, re.M):
                 print(f'{name}: {suite.name} failed (exit {ran.returncode}, expected a passing verdict)')

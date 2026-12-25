@@ -1,0 +1,8 @@
+// A system without signals (`os/sys.h`, "Subjects an OS may lack"): a stop that lists some is never requested.
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wunused-parameter"
+
+KOVA_SYS int kova_real_signals_hold(uint64_t held, const char *at) { return 0; }
+KOVA_SYS void kova_real_signals_let_go(uint64_t held) {}
+
+#pragma GCC diagnostic pop

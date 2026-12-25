@@ -223,6 +223,17 @@ KOVA_SYS uint8_t kova_real_set_size(const struct kova_stop *stop, int32_t fd, ui
     }
 }
 
+// A descriptor's own inode, even after its name is removed or replaced.
+KOVA_SYS uint8_t kova_real_file_stat(int32_t fd, uint8_t *kind, uint64_t *size, uint32_t *mode, int64_t *seconds, uint32_t *nanos) {
+    struct stat st;
+    int r;
+    do r = kova_disk_fstat(fd, &st);
+    while (r < 0 && errno == EINTR);
+    if (r < 0) return kova_os_failure(errno);
+    kova_stat_fields(&st, kind, size, mode, seconds, nanos);
+    return 0;
+}
+
 KOVA_SYS bool kova_real_is_tty(int32_t fd) {
     return kova_control_isatty(fd) == 1;
 }
@@ -258,6 +269,11 @@ KOVA_SYS uint8_t kova_real_file_map(const struct kova_stop *stop, int32_t fd, st
 
 KOVA_SYS void kova_real_file_unmap(const struct kova_native_bytes *bytes) {
     (void)munmap((void *)bytes->items, bytes->count);
+}
+
+// `close` isn't retried on `EINTR`: on Linux the descriptor is closed already.
+KOVA_SYS void kova_real_close(int32_t file) {
+    kova_disk_close(file);
 }
 
 struct kova_read_all {

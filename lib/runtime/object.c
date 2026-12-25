@@ -7,7 +7,6 @@
 #include "core/trace.h"
 #endif
 #include "core/checked_heap_roots.h"
-#include "os/posix/testdata.h"
 
 // A program linked with the static bundle (`KOVA_BUNDLED_HEAP`) compares bytes with
 // `core/compare.h`, moves them with `core/move.h` and fills them with `core/fill.h`: these
@@ -147,9 +146,9 @@ struct kova_native_world { struct kova_io_words root; };
 KOVA_RT void *kova_native_test_world(uint64_t seed, const char *testdata) {
     const char *at = "the test runner";
     void *world = kova_os_sim_new(seed, at);
-    const kova_sys_error err = kova_testdata_load(world, testdata, at);
-    if (err == 0) return world;
-    fprintf(stderr, "could not load test data at `%s`: %s\n", testdata, kova_failure_text(kova_os_failure(err)));
+    const uint8_t failure = kova_testdata_load(world, testdata, at);
+    if (failure == 0) return world;
+    fprintf(stderr, "could not load test data at `%s`: %s\n", testdata, kova_failure_text(failure));
     kova_os_sim_drop(world, at);
     return NULL;
 }

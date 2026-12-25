@@ -11,11 +11,15 @@
 - A `*_test.c`, a host program of its own around a runtime file, may include system headers.
 - Only `object.c` and `prelude.h` include runtime files (`#include "..."`), by their paths from
   the runtime's directory, which the system-C route flattens (`runtime_source` in src/build_package_c.kova).
+- Each entry native code calls that a system's files define is in `os/absent/` too, with the same parameters, for
+  a system that lacks its subject: no C names it, so neither the compiler nor the linker misses it there. What
+  `core/` asks of a system they do miss (`tools/runtime_conformance.py`). `os/absent/` answers nothing else, and
+  each in the file its subject has in the systems, so that any of them can be absent apart.
 - All of `core/` compiles over `os/sys.h` alone, making no code, for Windows on x86-64 and arm64 and for
   WebAssembly of 32 and 64 bits without threads: as a program's runtime, as a library's and with tasks that
   share a thread. So it names nothing of a system's but the exceptions `runtime_portable.c` lists, each of which
   some reading must still use, and makes no 64-bit value a 32-bit size without a cast, but in the files of
-  `WIDE_SIZES`. This needs `clang`; without one the run says that it left it out.
+  `WIDE_SIZES`. This needs `clang`; without one the run says that it left it out. `os/absent/` is read there too.
 
 Comments are skipped, and string literals but for the Linux paths. Exit status 1 lists each line that
 breaks a rule.
@@ -64,6 +68,9 @@ INCLUDE = re.compile(r'^\s*#\s*include\s*([<"])([^>"]+)[>"]')
 SYSCALL = re.compile(r'\bsyscall\s*\(')
 LINUX_PATH = re.compile(r'"/(?:proc|sys)(?:/|")')
 ROOT_FILES = {'object.c', 'prelude.h'}
+# The files of a system whose subject has another's name.
+SUBJECT = {'fslock': 'files', 'testdata': 'files'}
+DEFINED = re.compile(r'^KOVA_(RT|SYS|FN) ([^;{}]*?\b(kova_\w+)\([^;{}]*\)) \{', re.M)
 # How `core/` is read where the system isn't POSIX: what each build of the runtime defines.
 READINGS = (
     ('-DKOVA_TRACE', '-DKOVA_LINK_CHECKED_HEAP'),
@@ -125,6 +132,33 @@ def check(rel, text):
     return found
 
 
+def absent(files):
+    """What `os/absent/` lacks or has wrong, by `files`, each header's text by its path from the runtime's directory."""
+    systems, answers = [], {}
+    for rel, text in files.items():
+        if rel.startswith('os/'):
+            for kind, signature, name in DEFINED.findall(code(text)):
+                if rel.startswith('os/absent/'):
+                    answers[name] = rel, ' '.join(signature.split())
+                else:
+                    systems.append((name, rel, kind, ' '.join(signature.split())))
+    found = []
+    for name, rel, kind, signature in systems:
+        stem = Path(rel).stem
+        file = f'os/absent/{SUBJECT.get(stem, stem)}.h'
+        if name not in answers:
+            if kind == 'RT':
+                found.append(f'{rel}: a system without its subject needs an answer from {name}: define it in {file} too')
+            continue
+        where, answer = answers[name]
+        if where != file:
+            found.append(f'{where}: {rel} defines {name}, so its answer belongs in {file}')
+        if kind == 'RT' and answer != signature:
+            found.append(f'{where}: {name} must have the parameters it has in {rel}: {signature}')
+    names = {name for name, *_ in systems}
+    return found + [f'{rel}: no system defines {name}: delete it' for name, (rel, _) in answers.items() if name not in names]
+
+
 def portable(scratch, source=PORTABLE):
     """What Clang says against `source`, which reads `core/` on each system that isn't POSIX."""
     # The C standard's headers: the Windows kit's, and for WebAssembly musl's, whose integer types
@@ -153,7 +187,7 @@ def portable(scratch, source=PORTABLE):
         said = [(path, int(line), kind, text) for path, line, kind, text in DIAGNOSTIC.findall(done.stderr)]
         if done.returncode != 0 and not any(kind == 'error' for _, _, kind, _ in said):
             raise RuntimeError(f'{triple}: clang failed\n{done.stderr}')
-        return triple, said, set(re.findall(r'lib/runtime/core/(\S+)', files.read_text())) if files.exists() else set()
+        return triple, said, set(re.findall(r'lib/runtime/((?:core|os/absent)/\S+)', files.read_text())) if files.exists() else set()
 
     jobs = [(triple, reading) for triple in commands for reading in READINGS]
     with ThreadPoolExecutor(4) as pool:
@@ -179,8 +213,8 @@ def portable(scratch, source=PORTABLE):
     for line in sorted(set.intersection(*unused)):
         found.append(f'{source}:{line}: `core/` no longer uses `{lines[line - 1].split()[1]}`: delete the exception')
     found += [f'core/{name} no longer cuts a 64-bit count: take it out of WIDE_SIZES' for name in sorted(WIDE_SIZES - wide)]
-    known = {p.name for p in (RUNTIME / 'core').glob('*.h')}
-    found += [f'core/{name}: no reading includes it, so {source} should'
+    known = {p.relative_to(RUNTIME).as_posix() for folder in ('core', 'os/absent') for p in (RUNTIME / folder).glob('*.h')}
+    found += [f'{name}: no reading includes it, so {source} should'
               for name in sorted(known - set.union(*(files for _, _, files in readings)))]
     return found
 
@@ -193,6 +227,9 @@ def main():
         for n, message in check(rel, path.read_text(encoding='utf-8')):
             print(f'lib/runtime/{rel}:{n}: {message}')
             failures += 1
+    for message in absent({p.relative_to(RUNTIME).as_posix(): p.read_text(encoding='utf-8') for p in files if p.suffix == '.h'}):
+        print(f'lib/runtime/{message}')
+        failures += 1
     if shutil.which('clang'):
         with tempfile.TemporaryDirectory(prefix='kova-layout-') as scratch:
             for message in portable(scratch):

@@ -7,7 +7,8 @@
 //
 // Each system has one include list, in two halves around `core/`'s: what declares the system, which
 // is all `core/` needs of it, and what implements it, which may use the whole of `core/`. So a new
-// system adds its list, and changes neither another's nor `core/`'s.
+// system adds its list, and changes neither another's nor `core/`'s. Where it lacks a subject
+// (`os/sys.h`), its list has the file of `os/absent/` in place of its own.
 
 // GCC before 14 has no `__has_feature`: there each feature the runtime asks about, a sanitizer or
 // stack instrumentation, reads as off. A GCC sanitizer keeps the epoll backend off by GCC's own
@@ -150,6 +151,7 @@
 #include "os/posix/net.h"
 #include "os/linux/net.h"
 #include "os/posix/process.h"
+#include "os/posix/testdata.h"
 #elif defined(__APPLE__)
 #ifdef KOVA_RUNTIME_HEAPS
 #include "os/posix/checked_heap.h"
@@ -170,4 +172,5 @@
 #include "os/posix/net.h"
 #include "os/darwin/net.h"
 #include "os/posix/process.h"
+#include "os/posix/testdata.h"
 #endif

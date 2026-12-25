@@ -1,6 +1,6 @@
 // The runtime's `core/` on a system that isn't POSIX, for `tools/runtime_layout.py`, which has Clang
 // read it, making no code, for Windows on x86-64 and arm64 and for 32-bit and 64-bit WebAssembly.
-// It reads every `core/` file, but no `os/` file besides the interface, `os/sys.h`: a name of one
+// It reads every `core/` file, but no `os/` file besides the interface, `os/sys.h`, and `os/absent/`: a name of one
 // system's in `core/` is an error there. What such a system has to give goes behind the interface.
 //
 // The exceptions are the names below that `core/` still uses, grouped by what they are of. Each is a
@@ -110,6 +110,16 @@ size_t kova_teddy_scan(const struct kova_teddy *t, const uint8_t *masks, size_t 
 #include "core/trace.h"
 #endif
 #include "core/checked_heap_roots.h"
+
+// ── The subjects such a system may lack ─────────────────────────────────────────────────────
+// Last to first, against the order the conformance suite's build has, so none counts on another.
+#include "os/absent/tty.h"
+#include "os/absent/streams.h"
+#include "os/absent/signal.h"
+#include "os/absent/process.h"
+#include "os/absent/print.h"
+#include "os/absent/net.h"
+#include "os/absent/files.h"
 
 // ── What a sanitizer's build adds ───────────────────────────────────────────────────────────
 #ifndef __wasm__

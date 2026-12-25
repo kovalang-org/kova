@@ -8,34 +8,15 @@
 // A signal no stop holds any more gets back what it did before the first `on` held it, so a second
 // ends the process.
 
-// The OS's number of each variant of `std::Signal` but `Other`, in the order of its
-// declaration: `std` names a signal, and its number is the OS's, read here.
-static const uint8_t kova_signal_numbers[] = {
-    SIGINT, SIGTERM, SIGHUP, SIGQUIT, SIGKILL, SIGABRT, SIGALRM, SIGPIPE, SIGUSR1, SIGUSR2,
-    SIGSTOP, SIGTSTP, SIGCONT, SIGWINCH, SIGSEGV, SIGBUS, SIGFPE, SIGILL,
-};
-
 // A simulated world ends a child by these two under any system's numbers.
 _Static_assert(SIGKILL == KOVA_SIM_KILL && SIGPIPE == KOVA_SIM_BROKEN_PIPE, "the numbers a simulated child is ended by");
-// The table of what a simulated process ignores (`kova_signals_ignored`) has this system's numbers.
+// The numbers in `core/signals.h` are this system's; the conformance suite checks each variant's too.
+_Static_assert(NSIG - 1 == KOVA_SIGNAL_LAST, "the last signal");
 #ifdef KOVA_SYS_BSD_SIGNALS
 _Static_assert(SIGCHLD == 20 && SIGCONT == 19 && SIGURG == 16 && SIGWINCH == 28 && SIGIO == 23 && SIGINFO == 29, "BSD's numbers");
 #else
 _Static_assert(SIGCHLD == 17 && SIGCONT == 18 && SIGURG == 23 && SIGWINCH == 28, "Linux's numbers");
 #endif
-
-// `os::signal_number(variant)`: the OS's number of the variant of `std::Signal` at `variant`
-// in its declaration, `Other` excluded.
-KOVA_RT uint8_t kova_os_signal_number(uint8_t variant, const char *at) {
-    if (variant >= sizeof kova_signal_numbers) kova_panic("no std::Signal variant has that place", at);
-    return kova_signal_numbers[variant];
-}
-
-// `os::signal_last()`: the highest number of a signal of the OS that a stop can list.
-KOVA_RT uint8_t kova_os_signal_last(const char *at) {
-    (void)at;
-    return NSIG - 1 < KOVA_SIGNALS ? NSIG - 1 : KOVA_SIGNALS;
-}
 
 // Under `kova_signals.lock`.
 KOVA_STATE struct {

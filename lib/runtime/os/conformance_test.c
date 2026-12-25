@@ -1731,9 +1731,16 @@ static void test_addresses(void) {
 static void test_signals(void) {
     const uint8_t last = kova_os_signal_last(here);
     CHECK(last >= 31 && last <= KOVA_SIGNALS);
+    // The C library's own, in the order of `std::Signal`.
+    static const int named[] = {
+        SIGINT, SIGTERM, SIGHUP, SIGQUIT, SIGKILL, SIGABRT, SIGALRM, SIGPIPE, SIGUSR1, SIGUSR2,
+        SIGSTOP, SIGTSTP, SIGCONT, SIGWINCH, SIGSEGV, SIGBUS, SIGFPE, SIGILL,
+    };
+    _Static_assert(sizeof kova_signal_numbers == sizeof named / sizeof *named, "every variant");
     uint64_t seen = 0;
     for (uint8_t i = 0; i < sizeof kova_signal_numbers; i++) {
         const uint8_t n = kova_os_signal_number(i, here);
+        CHECK(n == named[i]);
         CHECK(n >= 1 && n <= last && (seen >> (n - 1) & 1) == 0);
         if (n >= 1 && n <= 64) seen |= UINT64_C(1) << (n - 1);
     }

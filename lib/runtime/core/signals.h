@@ -26,10 +26,15 @@ KOVA_SYS int kova_real_signals_hold(uint64_t held, const char *at);
 // Each is held once less; one held no more does again what it did before the first hold.
 KOVA_SYS void kova_real_signals_let_go(uint64_t held);
 
-// The signals a system ignores by default, which a simulated process ignores too where no stop of it
-// holds them. They go by their numbers, as `std::Signal` has no variant for most, so the row is the one
-// of the numbers the system's `os::signal_number` gives. A system says which (`os/sys.h`): BSD's, as macOS
-// has, or Linux's, which a system with no numbers of its own gives too.
+// How the system numbers signals, one of two ways, which it says itself (`os/sys.h`): BSD's, as macOS has, or
+// Linux's, which a system with no numbers of its own gives too, as a simulated world needs them.
+//
+// `kova_signal_numbers`: the number of each variant of `std::Signal` but `Other`, in the order of its
+// declaration: Interrupt, Terminate, Hangup, Quit, Kill, Abort, Alarm, BrokenPipe, User1, User2, Pause,
+// Suspend, Continue, WindowChange, SegmentationFault, BusError, Arithmetic, IllegalInstruction.
+//
+// `kova_signals_ignored`: the signals a system ignores by default, which a simulated process ignores too
+// where no stop of it holds them. They go by their numbers, as `std::Signal` has no variant for most.
 //             Linux (signal(7))   macOS (signal(3))
 // SIGCHLD     17                  20
 // SIGCONT     18                  19
@@ -37,15 +42,33 @@ KOVA_SYS void kova_real_signals_let_go(uint64_t held);
 // SIGWINCH    28                  28
 // SIGIO       ends the process    23
 // SIGINFO     none                29
-static const uint8_t kova_signals_ignored[] = {
+//
+// `KOVA_SIGNAL_LAST`: the highest number of a signal that a stop can list.
 #if defined(KOVA_SYS_BSD_SIGNALS)
-    20, 19, 16, 28, 23, 29,
+static const uint8_t kova_signal_numbers[] = {2, 15, 1, 3, 9, 6, 14, 13, 30, 31, 17, 18, 19, 28, 11, 10, 8, 4};
+static const uint8_t kova_signals_ignored[] = {20, 19, 16, 28, 23, 29};
+#define KOVA_SIGNAL_LAST 31
 #elif defined(KOVA_SYS_LINUX_SIGNALS)
-    17, 18, 23, 28,
+static const uint8_t kova_signal_numbers[] = {2, 15, 1, 3, 9, 6, 14, 13, 10, 12, 19, 20, 18, 28, 11, 7, 8, 4};
+static const uint8_t kova_signals_ignored[] = {17, 18, 23, 28};
+#define KOVA_SIGNAL_LAST 64
 #else
 #error "the system doesn't say how it numbers signals"
 #endif
-};
+_Static_assert(KOVA_SIGNAL_LAST <= KOVA_SIGNALS, "a stop can list every signal");
+
+// `os::signal_number(variant)`: the number of the variant of `std::Signal` at `variant` in its
+// declaration, `Other` excluded.
+KOVA_RT uint8_t kova_os_signal_number(uint8_t variant, const char *at) {
+    if (variant >= sizeof kova_signal_numbers) kova_panic("no std::Signal variant has that place", at);
+    return kova_signal_numbers[variant];
+}
+
+// `os::signal_last()`.
+KOVA_RT uint8_t kova_os_signal_last(const char *at) {
+    (void)at;
+    return KOVA_SIGNAL_LAST;
+}
 
 // Takes `h`, an entry of the list, out of it, and lets go of what a stop of the real OS holds. Under
 // `kova_signals.lock`.

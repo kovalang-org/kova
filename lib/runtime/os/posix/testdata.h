@@ -1,4 +1,4 @@
-// Copy test fixtures before user code starts. No host path or descriptor is kept in the world.
+// Copies test fixtures before user code starts. No host path or descriptor is kept in the world.
 #include <limits.h>
 static int kova_testdata_open(int dir, const char *name, int flags) {
     int fd;
@@ -79,8 +79,7 @@ static int kova_testdata_dir(struct kova_world *w, int fd, size_t parent, const 
     return err;
 }
 
-static kova_sys_error kova_testdata_load(struct kova_world *w, const char *path, const char *at) {
-    if (path == NULL) return 0;
+static int kova_testdata_copy(struct kova_world *w, const char *path, const char *at) {
     const kova_string name = KOVA_STRING("testdata", 8);
     const int fd = kova_testdata_open(AT_FDCWD, path, O_DIRECTORY);
     if (fd < 0) {
@@ -95,4 +94,9 @@ static kova_sys_error kova_testdata_load(struct kova_world *w, const char *path,
     }
     const size_t node = kova_testdata_node(w, w->root.cwd, name, 2, at);
     return kova_testdata_dir(w, fd, node, at);
+}
+
+KOVA_SYS uint8_t kova_testdata_load(struct kova_world *w, const char *path, const char *at) {
+    const int err = path == NULL ? 0 : kova_testdata_copy(w, path, at);
+    return err == 0 ? 0 : kova_os_failure(err);
 }

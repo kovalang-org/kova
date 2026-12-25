@@ -162,3 +162,23 @@ static inline uint8_t kova_disk_job(void (*run)(void *), void *data, const struc
     run(data);
     return 0;
 }
+
+// `fd` moved past the standard streams' numbers, as `kova_native_os_open` does, since a drop leaves
+// those open: the number, or -1 with `errno` set, `fd` closed either way.
+KOVA_FN int kova_fd_move_above_stdio(int fd, bool disk) {
+    if (fd < 0 || fd >= 3) return fd;
+    const int moved = fcntl(fd, F_DUPFD_CLOEXEC, 3);
+    const int e = errno;
+    if (disk) kova_disk_close(fd);
+    else close(fd);
+    errno = e;
+    return moved;
+}
+
+KOVA_FN int kova_fd_above_stdio(int fd) {
+    return kova_fd_move_above_stdio(fd, false);
+}
+
+KOVA_COLD kova_wakeup_gone(void) {
+    kova_panic("a file descriptor that the runtime waits on is gone: C code closed it, or runs in a forked child", NULL);
+}

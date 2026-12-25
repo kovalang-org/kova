@@ -260,11 +260,20 @@ KOVA_SYS bool kova_sys_readable(uintptr_t p);
 // ── Subjects an OS may lack ─────────────────────────────────────────────────────────────────
 // What `core/` asks of files, processes, the network, the terminal and signals: the real ones alone, as
 // a simulated world has all of them on every OS, in `core/`. Every OS defines each name: one that has
-// the subject, in the subject's own file; one that lacks it, with the answer its comment gives for that.
-// Most are `kova_real_*`, declared with the shared part of their subject: `core/files.h` (the disk's
-// names and the environment), `core/streams.h` (open files), `core/locks.h`, `core/terminal.h`,
-// `core/net.h`, `core/process.h` and `core/signals.h`. The rest are here. A body of `std::os`'s that has
-// no simulated half, as an open or a listing of the real disk, or printing, is the OS's whole.
+// the subject, in the subject's own file; one that lacks it, by listing the file of `os/absent/` in that
+// one's place (`prelude.h`), with the answer the name's comment gives for that. Most are `kova_real_*`,
+// declared with the shared part of their subject: `core/files.h` (the disk's names and the environment),
+// `core/streams.h` (open files), `core/locks.h`, `core/terminal.h`, `core/net.h`, `core/process.h` and
+// `core/signals.h`. The rest are here. A body of `std::os`'s that has no simulated half, as an open or a
+// listing of the real disk, or printing, is the OS's whole: without its subject, 4, another failure, or no
+// variable of that name.
+//
+// The files, each a subject that can be absent apart, but that an OS with a disk or processes has streams,
+// to read, write and close what they open:
+// - `files.h`: the disk and its locks, the environment, the working directory and a test's files.
+// - `streams.h`: open files, pipes and standard input, by their numbers.
+// - `print.h`: standard output and standard error.
+// - `tty.h`, `net.h`, `process.h`, `signal.h`.
 struct kova_world;
 
 // The terminal: puts back the mode a `tty::Terminal` changed. Every exit that skips drops calls it, a
@@ -272,13 +281,18 @@ struct kova_world;
 // handler too, so with no lock or allocation. No terminal: does nothing.
 KOVA_SYS void kova_tty_put_back(void);
 
-// How the system numbers signals (`os::signal_number`), one of two, which each system's own `system.h`
+// How the system numbers signals (`core/signals.h`), one of two, which each system's own `system.h`
 // defines: `KOVA_SYS_BSD_SIGNALS`, BSD's numbers (macOS), or `KOVA_SYS_LINUX_SIGNALS`, Linux's, which a system
 // without signals gives too. A simulated world goes by them on every system.
 
-// The disk. Closes `file`, a file, pipe or socket; a failure is ignored, as a drop can't report one.
-// No disk: does nothing.
+// The streams. Closes `file`, a file or a pipe; a failure is ignored, as a drop can't report one.
+// No streams: does nothing.
 KOVA_SYS void kova_real_close(int32_t file);
+
+// The disk. Copies the folder at `path`, a package's `testdata`, into the simulated world `w` before its test
+// starts: 0, also where nothing is there, or the failure. A package that has none gives no `path`, NULL or
+// empty. No disk: 4 for a `path`, as the test would find no files where its package has some.
+KOVA_SYS uint8_t kova_testdata_load(struct kova_world *w, const char *path, const char *at);
 
 // ── Development traces (`core/trace.h`) ────────────────────────────────────────────────────
 // `KOVA_SYS_PC_START`, `KOVA_SYS_PC_STOP`: the names a linker gives the bounds of the section

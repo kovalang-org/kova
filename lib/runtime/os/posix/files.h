@@ -62,31 +62,6 @@ KOVA_FN char *kova_c_path(kova_string path, const char *at) {
     return kova_disk_path(0, path, at);
 }
 
-// `close` isn't retried on `EINTR`: on Linux the descriptor is closed already.
-KOVA_SYS void kova_real_close(int32_t file) {
-    kova_disk_close(file);
-}
-
-// `fd` moved past the standard streams' numbers, as `kova_native_os_open` does, since a drop leaves
-// those open: the number, or -1 with `errno` set, `fd` closed either way.
-KOVA_FN int kova_fd_move_above_stdio(int fd, bool disk) {
-    if (fd < 0 || fd >= 3) return fd;
-    const int moved = fcntl(fd, F_DUPFD_CLOEXEC, 3);
-    const int e = errno;
-    if (disk) kova_disk_close(fd);
-    else close(fd);
-    errno = e;
-    return moved;
-}
-
-KOVA_FN int kova_fd_above_stdio(int fd) {
-    return kova_fd_move_above_stdio(fd, false);
-}
-
-KOVA_COLD kova_wakeup_gone(void) {
-    kova_panic("a file descriptor that the runtime waits on is gone: C code closed it, or runs in a forked child", NULL);
-}
-
 // `os::open(stop, path, how, mode, mut read_kind)`: the file at `path` opened to read (`how` 0), or to
 // write, created if missing with the permission bits `mode` less the umask, and emptied (1),
 // appended to (2), or refused when it exists (3); or for random access (4, 5).
@@ -334,17 +309,6 @@ KOVA_RT uint8_t kova_native_os_stat(const kova_string *path, bool follow, uint8_
     const int e = errno;
     free(p);
     if (r != 0) return e == ENOTDIR ? 5 : kova_os_failure(e);
-    kova_stat_fields(&st, kind, size, mode, seconds, nanos);
-    return 0;
-}
-
-// A descriptor's own inode, even after its name is removed or replaced.
-KOVA_FN uint8_t kova_real_file_stat(int32_t fd, uint8_t *kind, uint64_t *size, uint32_t *mode, int64_t *seconds, uint32_t *nanos) {
-    struct stat st;
-    int r;
-    do r = kova_disk_fstat(fd, &st);
-    while (r < 0 && errno == EINTR);
-    if (r < 0) return kova_os_failure(errno);
     kova_stat_fields(&st, kind, size, mode, seconds, nanos);
     return 0;
 }
