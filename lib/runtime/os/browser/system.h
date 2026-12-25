@@ -6,10 +6,10 @@
 //
 // From JavaScript, in the module "kova", each imported only by a program that reaches it:
 //   write(stream, at, count)  text for the console: `count` bytes at `at`. `stream`: 1 standard output,
-//                             2 standard error, 3 a panic's message and trace. JavaScript decodes each
-//                             stream as one text, as a call may end inside a character, with U+FFFD for what
-//                             isn't UTF-8, and cuts it into lines, whose rest it still has when the instance
-//                             ends, however it does.
+//                             2 standard error, 3 a panic's message, whose trace JavaScript adds (`trace.mjs`).
+//                             JavaScript decodes each stream as one text, as a call may end inside a character,
+//                             with U+FFFD for what isn't UTF-8, and cuts it into lines, whose rest it still has
+//                             when the instance ends, however it does.
 //   random(at, count)         `crypto.getRandomValues` over at most 65,536 bytes.
 //   monotonic() f64           `performance.now()`: milliseconds, never less than before.
 //   wall() f64                `Date.now()`: milliseconds since 1970.
@@ -42,6 +42,13 @@ KOVA_JS(wall) double kova_js_wall(void);
 #undef KOVA_JS
 
 enum { KOVA_JS_OUTPUT = 1, KOVA_JS_ERROR = 2, KOVA_JS_PANIC = 3 };
+
+// The calls' stack is the engine's, out of a program's reach, so the runtime finds no frame: JavaScript makes the
+// trace (`trace.mjs`).
+#define KOVA_SYS_UNWINDS 1
+struct kova_sys_walk {
+    uint8_t none;
+};
 
 // No signal ever comes; `std::Signal`'s numbers are these.
 #define KOVA_SYS_LINUX_SIGNALS 1

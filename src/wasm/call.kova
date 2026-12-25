@@ -61,6 +61,22 @@ fn (e: mut Emitter)->site(p: core::Payloads, at: ?core::SiteId, relayed: bool) {
     e.code->get(e.site_local)
 }
 
+// The place of the call that is written next, for a trace, or none if it isn't
+// one of this function's own, as of some calls of the runtime.
+fn (e: mut Emitter)->trace(p: core::Payloads, at: ?core::SiteId) {
+    if !e.code.traced {
+        return
+    }
+    if at != null {
+        let site: core::Site = p.site(at)
+        if !site.inherited && site.line != 0 {
+            e.code.trail->call(p.data(site.file), site.line, site.col)
+            return
+        }
+    }
+    e.code.trail->call([], 0, 0)
+}
+
 fn (e: mut Emitter)->call(
     g: core::Graph,
     p: core::Payloads,
@@ -124,6 +140,7 @@ fn (e: mut Emitter)->call(
         e->site(p, row.site, true)
     }
     e->shape_type(inputs.shapes, proto)
+    e->trace(p, row.site)
     match op {
         core::Op.CallIndirect => {
             e->value(g, p, ix, op.code)
@@ -248,7 +265,9 @@ fn (e: mut Emitter)->fails(
             e->value(g, p, ix, reason.address)
         }
         core::PanicReason.InlineMessage => {
-            name = "kova_inline_panic"
+            // Not `kova_inline_panic`, whose name of the inlined function is
+            // for a trace that the runtime makes.
+            name = "kova_panic"
             e.code->address(e.code->text(p.data(reason.text)), false)
         }
         core::PanicReason.Index => {
@@ -277,24 +296,28 @@ fn (e: mut Emitter)->fails(
         }
     }
     e->site(p, row.site, false)
-    match reason {
-        core::PanicReason.InlineMessage => {
-            e.code->address(e.code->text(p.data(reason.name)), false)
-            e->site(p, reason.caller, false)
-        }
-        _ => {}
-    }
     // Addresses and words, whichever it takes, are of one type.
     e.params->clear()
     let count: usize
     match reason {
-        core::PanicReason.Message, core::PanicReason.Dynamic => count = 2
+        core::PanicReason.Message, core::PanicReason.Dynamic, core::PanicReason.InlineMessage => {
+            count = 2
+        }
         core::PanicReason.Index, core::PanicReason.ByteOrder => count = 3
-        core::PanicReason.InlineMessage => count = 4
         core::PanicReason.Slice => count = 5
     }
     for _ in 0..<count {
         e.params->push(wasm::ValueType.I32)
+    }
+    match reason {
+        core::PanicReason.InlineMessage => {
+            if e.code.traced {
+                let site: core::Site = p.site(row.site)
+                e.code.trail->inlined(p.data(reason.name), p.data(site.file), site.line, site.col)
+            }
+            e->trace(p, reason.caller)
+        }
+        _ => e->trace(p, row.site)
     }
     e.code->call(mir::named(mut out, "runtime", name), e.params, [])
     e.code->op(UNREACHABLE)

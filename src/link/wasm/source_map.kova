@@ -1,0 +1,210 @@
+// Where in the source a page's module makes its calls, for the trace of a
+// panic: a source map (ECMA-426), which browsers' own tools read too. The
+// module holds it as a `data:` URL in the custom section `sourceMappingURL`,
+// which no program loads.
+//
+// A segment stands at the first byte of each call, where a browser's stack says
+// that a frame is: the call's file, line and column, and as its name that of
+// the function it is in; two segments, if that function was inlined. A call
+// whose place isn't known has a segment without a source, as has each in a
+// function without a name, one of `std`. A segment at a function's first byte
+// has its name and its first place, and one at its end no source, which keeps
+// tools from giving the last call's line to what comes after.
+
+import std::math
+import kova_compiler::image
+import kova_compiler::link
+
+// What the code generator tells of one function: its name (`start`), then a
+// place of its own and that of each of its calls, in the order of the code
+// (`call`).
+pub struct Trail {
+    // The name after its length and 1, or 0 for none. Of each call twice its
+    // line, 0 for no place; then its column and the file after its length, 0
+    // for the file of the call before. A place with 1 added to the first number
+    // is in a function that was inlined, whose name follows, and the next
+    // place is of the same call, outside that function.
+    pub bytes: List<u8> = List<u8>.new(),
+    file: List<u8> = List<u8>.new(),
+}
+
+pub fn Trail.new() Trail {
+    return Trail{ .. }
+}
+
+pub fn (t: mut Trail)->start(name: ?[]u8) {
+    t.bytes->clear()
+    t.file->clear()
+    if name == null {
+        t.bytes->push(0)
+        return
+    }
+    put_unsigned(mut t.bytes, u64(name.len()) + 1)
+    t.bytes->append(name)
+}
+
+pub fn (t: mut Trail)->call(file: []u8, line: u32, col: u32) {
+    put_unsigned(mut t.bytes, u64(line) * 2)
+    if line != 0 {
+        t->rest(file, col)
+    }
+}
+
+// The place of the next call in the function `name`, which was inlined;
+// `call` then gives that of the inlined call.
+pub fn (t: mut Trail)->inlined(name: []u8, file: []u8, line: u32, col: u32) {
+    put_unsigned(mut t.bytes, u64(line) * 2 + 1)
+    t->rest(file, col)
+    put_name(mut t.bytes, name)
+}
+
+fn (t: mut Trail)->rest(file: []u8, col: u32) {
+    put_unsigned(mut t.bytes, u64(col))
+    if t.file[0..] == file {
+        t.bytes->push(0)
+        return
+    }
+    t.file->clear()
+    t.file->append(file)
+    put_name(mut t.bytes, file)
+}
+
+struct SourceMap {
+    mappings: List<u8> = List<u8>.new(),
+    files: link::Names,
+    names: link::Names,
+    // The last segment's fields; each is written as its distance from there.
+    last: [5]i64,
+}
+
+fn SourceMap.new() SourceMap {
+    return SourceMap{
+        files: link::Names.new(),
+        names: link::Names.new(),
+        last: [0, 0, 0, 0, 0],
+        ..
+    }
+}
+
+const BASE64: String = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+
+fn (m: mut SourceMap)->segment(fields: []i64) {
+    if m.mappings.len() != 0 {
+        m.mappings->push(',')
+    }
+    for i, field in fields {
+        let step: i64 = field - m.last[i]
+        m.last[i] = field
+        // The sign is the lowest bit.
+        var rest = u64(math::abs(step)) << 1
+        if step < 0 {
+            rest |= 1
+        }
+        for rest >= 32 {
+            m.mappings->push(BASE64.bytes()[usize(rest & 31) | 32])
+            rest = rest >> 5
+        }
+        m.mappings->push(BASE64.bytes()[usize(rest)])
+    }
+}
+
+// Adds the function that ends at `end` of the module; its trail, at `trail` of
+// `bytes`, has the places of `starts`: its own first byte and those of its
+// calls.
+fn (m: mut SourceMap)->function(bytes: []u8, trail: image::Span, starts: []u32, end: usize) {
+    let read: !Fault = m->read_trail(bytes, trail, starts, end)
+    if read.error != null {
+        panic("the places of a function's calls are damaged")
+    }
+}
+
+fn (m: mut SourceMap)->read_trail(
+    bytes: []u8,
+    trail: image::Span,
+    starts: []u32,
+    end: usize,
+) !Fault {
+    var c = Cursor{ at: usize(trail.start), end: usize(trail.start) + usize(trail.len) }
+    let named: u32 = try c->unsigned(bytes)
+    var name: i64 = 0
+    if named != 0 {
+        let at: image::Span = try c->take(named - 1)
+        name = i64(m.names->intern("", at.view(bytes)))
+    }
+    var file: i64 = 0
+    for at in starts {
+        var placed = false
+        for {
+            let first: u32 = try c->unsigned(bytes)
+            if first == 0 {
+                break
+            }
+            let col: u32 = try c->unsigned(bytes)
+            let len: u32 = try c->unsigned(bytes)
+            if len != 0 {
+                let path: image::Span = try c->take(len)
+                file = i64(m.files->intern("", path.view(bytes)))
+            }
+            let inlined: bool = (first & 1) != 0
+            var within: i64 = name
+            if inlined {
+                let own_name: image::Span = try c->name(bytes)
+                within = i64(m.names->intern("", own_name.view(bytes)))
+            }
+            if named != 0 {
+                m->segment([i64(at), file, i64(first >> 1) - 1, i64(col) - 1, within])
+                placed = true
+            }
+            if !inlined {
+                break
+            }
+        }
+        if !placed {
+            m->segment([i64(at)])
+        }
+    }
+    if named != 0 {
+        m->segment([i64(end)])
+    }
+    try c.finish()
+}
+
+fn (m: SourceMap).put(out: mut List<u8>) {
+    if m.mappings.len() == 0 {
+        return
+    }
+    var url = List<u8>.new()
+    url->reserve(m.mappings.len() + 0x1000)
+    url->append("data:application/json,{\"version\":3,\"sources\":[")
+    put_texts(mut url, m.files)
+    url->append("],\"names\":[")
+    put_texts(mut url, m.names)
+    url->append("],\"mappings\":\"")
+    url->append(m.mappings[0..])
+    url->append("\"}")
+    let at: usize = open_custom(mut out, "sourceMappingURL")
+    put_name(mut out, url)
+    close_section(mut out, at)
+}
+
+// The texts as JSON strings, in a URL.
+fn put_texts(out: mut List<u8>, texts: link::Names) {
+    for i in 0..<texts.len() {
+        if i != 0 {
+            out->push(',')
+        }
+        out->push('"')
+        for b in texts.spelling(u32(i)) {
+            if b == '"' || b == '\\' {
+                out->append(['\\', b])
+            } else if b < 0x20 {
+                out->append("\\u${b:04x}")
+            } else if b == '%' || b == '#' {
+                out->append("%${b:02x}")
+            } else {
+                out->push(b)
+            }
+        }
+        out->push('"')
+    }
+}

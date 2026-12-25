@@ -201,6 +201,16 @@ KOVA_SYS bool kova_sys_faults_thread(void) {
     return true;
 }
 
+KOVA_SYS void kova_sys_walk_start(struct kova_sys_walk *w, const struct kova_sys_fault *fault) {
+    (void)fault;
+    w->none = 0;
+}
+
+KOVA_SYS uintptr_t kova_sys_walk_next(struct kova_sys_walk *w, uintptr_t *frame) {
+    (void)w, (void)frame;
+    return 0;
+}
+
 KOVA_SYS bool kova_sys_readable(uintptr_t p) {
     return p / 65536 < __builtin_wasm_memory_size(0);
 }

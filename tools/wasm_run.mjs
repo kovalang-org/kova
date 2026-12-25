@@ -55,6 +55,7 @@ function put_arguments(instance, args) {
 async function main([path, ...args]) {
     const { readFileSync, writeSync } = await import("node:fs");
     const { basename } = await import("node:path");
+    const { trace } = await import("../lib/runtime/os/browser/trace.mjs");
     if (path === undefined) {
         console.error("usage: node tools/wasm_run.mjs MODULE [ARG...]");
         process.exit(2);
@@ -72,11 +73,13 @@ async function main([path, ...args]) {
             }
         }
     };
-    let panicked = false;
-    let instance, argv;
+    let said = "";
+    const panic_text = new TextDecoder();
+    let file, instance, argv;
     try {
-        instance = new Instance(new WebAssembly.Module(readFileSync(path)), (stream, bytes) => {
-            panicked ||= stream === 3;
+        file = readFileSync(path);
+        instance = new Instance(new WebAssembly.Module(file), (stream, bytes) => {
+            if (stream === 3) said += panic_text.decode(bytes, { stream: true });
             put(stream === 1 ? 1 : 2, bytes);
         });
         if (typeof instance.exports.main !== "function") throw new Error("a library, which has no `main`");
@@ -90,7 +93,8 @@ async function main([path, ...args]) {
     } catch (error) {
         // A panic has said why. The rest hasn't, and a stack that overflowed is an address below the memory.
         const more = /memory access/.test(error?.message) ? " (the stack overflowed, or a pointer was bad)" : "";
-        if (!panicked) console.error(`${error}${more}`);
+        if (said === "") console.error(`${error}${more}`);
+        put(2, new TextEncoder().encode(trace(error, file, said)));
         process.kill(process.pid, "SIGABRT");
     }
 }

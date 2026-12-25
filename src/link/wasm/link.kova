@@ -13,9 +13,7 @@
 //
 // Functions and types are written in the order of the objects and of what is in
 // each, data too within one alignment; imports and the table's functions as
-// they are met from the exports on. So equal inputs give equal bytes. What generated code adds later
-// to tell a panic's place needs each function's place in the module, and that
-// a field gets shorter here than in the object: both are known in `put_code`.
+// they are met from the exports on. So equal inputs give equal bytes.
 
 import std
 import kova_compiler::image
@@ -494,8 +492,14 @@ fn (l: mut Linker)->extend_runs(start: u32, end: u32) {
 }
 
 // Appends `chunk` of the object `object`, with each field as short as its
-// value.
-fn (l: Linker).put_chunk(out: mut List<u8>, o: Object, object: u32, chunk: Chunk) !Refusal {
+// value, and adds to `calls` where each call starts in `out`.
+fn (l: Linker).put_chunk(
+    out: mut List<u8>,
+    o: Object,
+    object: u32,
+    chunk: Chunk,
+    calls: mut List<u32>,
+) !Refusal {
     let symbols: usize = l.symbols[usize(object)]
     let types: usize = l.types[usize(object)]
     var from: u32 = chunk.bytes.start
@@ -508,6 +512,9 @@ fn (l: Linker).put_chunk(out: mut List<u8>, o: Object, object: u32, chunk: Chunk
                 object: o.name.clone(),
                 what: "an access outside the memory in `${o.text(chunk.name)}`",
             }
+        }
+        if r.field.is_call() {
+            calls->push(u32(out.len() - 1))
         }
         if r.field.in_data() {
             out->append(u32.to_little_endian(value))
@@ -585,11 +592,13 @@ fn (l: mut Linker)->write(objects: []Object, options: Options) List<u8>!Refusal 
 
     try l.put_exports(mut out, objects)
     put_elements(mut out, elements)
-    try l.put_code(mut out, objects)
+    var map: SourceMap = SourceMap.new()
+    try l.put_code(mut out, objects, mut map)
     try l.put_data(mut out, objects)
     if options.names {
         l.put_names(mut out, objects)
     }
+    map.put(mut out)
     return out
 }
 
@@ -653,16 +662,27 @@ fn (l: Linker).put_exports(out: mut List<u8>, objects: []Object) !Refusal {
     close_section(mut out, at)
 }
 
-fn (l: Linker).put_code(out: mut List<u8>, objects: []Object) !Refusal {
+fn (l: Linker).put_code(out: mut List<u8>, objects: []Object, map: mut SourceMap) !Refusal {
     let at: usize = open_section(mut out, 10)
     put_unsigned(mut out, u64(l.code.len()))
     // A body's size stands before it, and is known once its fields are.
     var body = List<u8>.new()
+    var starts = List<u32>.new()
     for c in l.code {
         let o: Object = objects[usize(c.object)]
+        let f: Function = o.functions[usize(c.index)]
         body->clear()
-        try l.put_chunk(mut body, o, c.object, o.functions[usize(c.index)].chunk)
+        starts->clear()
+        // The function itself, whose place is before its calls'.
+        starts->push(0)
+        try l.put_chunk(mut body, o, c.object, f.chunk, mut starts)
         put_unsigned(mut out, u64(body.len()))
+        if f.trail.len != 0 {
+            for i in 0..<starts.len() {
+                starts[i] += u32(out.len())
+            }
+            map->function(o.bytes, f.trail, starts, out.len() + body.len())
+        }
         out->append(body[0..])
     }
     close_section(mut out, at)
@@ -676,6 +696,7 @@ fn (l: Linker).put_data(out: mut List<u8>, objects: []Object) !Refusal {
     put_unsigned(mut out, u64(l.runs.len()))
     var run: usize = 0
     var address: u32 = 0
+    var no_calls = List<u32>.new()
     for c in l.data {
         let o: Object = objects[usize(c.object)]
         let s: Segment = o.segments[usize(c.index)]
@@ -688,7 +709,7 @@ fn (l: Linker).put_data(out: mut List<u8>, objects: []Object) !Refusal {
         for _ in address..<start {
             out->push(0)
         }
-        try l.put_chunk(mut out, o, c.object, s.chunk)
+        try l.put_chunk(mut out, o, c.object, s.chunk, mut no_calls)
         address = start + s.size
     }
     close_section(mut out, at)
