@@ -1,20 +1,4 @@
-// A whole read saw a byte past its limit (`std::IoError.of`).
-#define KOVA_READ_TOO_LARGE 18
-#define KOVA_UNEXPECTED_EOF 19
-#define KOVA_CROSS_DEVICE 20
-#define KOVA_SAME_DIRECTORY 21
-#define KOVA_ATOMIC_MOVE_UNAVAILABLE 22
-
-// The reasons `std::IoError.Cancelled` and `TimedOut` give, as `std::os`'s `stopped` gives
-// them (`IoError.of`).
-#define KOVA_CANCELLED 10
-#define KOVA_TIMED_OUT 11
-
-// `Io.file_open` modes for read/write opens that keep what is already there.
-#define KOVA_OPEN_RANDOM_FAIL 4
-#define KOVA_OPEN_RANDOM_CREATE 5
-
-// Unless the OS names it otherwise (`os/sys.h`).
+// Unless the OS names it otherwise (`os/posix/sys.h`).
 #ifndef environ
 extern char **environ;
 #endif
@@ -50,6 +34,18 @@ KOVA_RT void kova_native_os_env_into(kova_string *out, const kova_string *name, 
     *out = kova_clone_string(v, at);
 }
 
+KOVA_SYS uint8_t kova_real_env_at(size_t i, kova_string *name, kova_string *value) {
+    size_t k = 0;
+    while (k < i && environ[k] != NULL) k++;
+    if (environ[k] == NULL) return 2;
+    const char *e = environ[k];
+    const char *eq = strchr(e, '=');
+    if (eq == NULL || eq == e) return 1;
+    *name = KOVA_STRING(e, (size_t)(eq - e));
+    *value = KOVA_STRING(eq + 1, strlen(eq + 1));
+    return 0;
+}
+
 // One allocation owns the job and its NUL-terminated path, even when a
 // stopped caller leaves the job on a helper indefinitely.
 static void *kova_disk_path(size_t size, kova_string path, const char *at) {
@@ -64,6 +60,11 @@ static void *kova_disk_path(size_t size, kova_string path, const char *at) {
 // A caller with no job to keep needs only the path.
 KOVA_FN char *kova_c_path(kova_string path, const char *at) {
     return kova_disk_path(0, path, at);
+}
+
+// `close` isn't retried on `EINTR`: on Linux the descriptor is closed already.
+KOVA_SYS void kova_real_close(int32_t file) {
+    kova_disk_close(file);
 }
 
 // `fd` moved past the standard streams' numbers, as `kova_native_os_open` does, since a drop leaves
@@ -377,21 +378,6 @@ KOVA_RT uint8_t kova_os_file_touch_atime(void *world, int32_t fd, const char *at
     return r == 0 ? 0 : kova_os_failure(errno);
 }
 
-// A name in a directory being listed, and its kind.
-struct kova_dir_name {
-    kova_string name;
-    uint8_t kind;
-};
-
-static int kova_dir_name_order(const void *a, const void *b) {
-    return kova_cmp_string(((const struct kova_dir_name *)a)->name, ((const struct kova_dir_name *)b)->name);
-}
-
-static void kova_dir_names_free(struct kova_dir_name *items, size_t n) {
-    for (size_t i = 0; i < n; i++) kova_drop_string(&items[i].name);
-    free(items);
-}
-
 // The names in the directory `d`, but `.` and `..`, each an owned string, into `*names`, and
 // their count into `*count`; 0, or the `errno` of a failed read, with nothing kept. Each kind
 // is the entry's own, a link's too: the OS's `d_type`, or `lstat`'s where it gives none. A
@@ -508,17 +494,6 @@ KOVA_RT uint8_t kova_native_os_readdir_entry(int32_t parent, kova_string *out, c
     return kova_readdir_at(parent, ".", out, at);
 }
 
-// One level of a walk. `dir` is the real disk's open directory, or `node` is the
-// simulated disk's stable node number. `path` is for display, never for descent.
-struct kova_walk_dir {
-    struct kova_walk_dir *parent;
-    DIR *dir;
-    size_t node;
-    kova_string path;
-    struct kova_dir_name *names;
-    size_t count, next, depth;
-};
-
 struct kova_walk_job {
     struct kova_disk_owned work;
     int parent;
@@ -569,7 +544,7 @@ static void kova_walk_dir_run(void *data) {
     } else if (job->count > 1) qsort(job->names, job->count, sizeof *job->names, kova_dir_name_order);
 }
 
-KOVA_FN uint8_t kova_walk_real_dir(struct kova_walk_dir *level, kova_string name, const struct kova_stop *stop, const char *at) {
+KOVA_SYS uint8_t kova_walk_real_dir(struct kova_walk_dir *level, kova_string name, const struct kova_stop *stop, const char *at) {
     struct kova_walk_job *job = kova_disk_path(sizeof *job, name, at);
     if (job == NULL) return 4;
     *job = (struct kova_walk_job){.work = {.run = kova_walk_dir_run, .discard = kova_walk_dir_discard}, .parent = AT_FDCWD};
@@ -601,6 +576,10 @@ KOVA_FN uint8_t kova_walk_real_dir(struct kova_walk_dir *level, kova_string name
 #endif
     free(job);
     return failure;
+}
+
+KOVA_SYS void kova_walk_real_close(struct kova_walk_dir *level) {
+    if (level->dir != NULL) kova_disk_closedir(level->dir);
 }
 
 // What `mkdir` finding something at `p` (`EEXIST`) means, through links: 0 where it is a
@@ -1193,4 +1172,10 @@ KOVA_RT uint8_t kova_native_os_draft_finish(int32_t fd, int32_t dir, const kova_
     }
     free(target);
     return failure != 0 ? failure : kova_os_sync(dir, at);
+}
+
+KOVA_SYS void kova_real_unlink(int32_t dir, kova_string name, const char *at) {
+    char *hidden = kova_c_path(name, at);
+    if (hidden != NULL) kova_disk_unlinkat(dir, hidden, 0);
+    free(hidden);
 }

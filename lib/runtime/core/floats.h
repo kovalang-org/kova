@@ -544,7 +544,7 @@ KOVA_FN void kova_fixed_digits(kova_string *o, unsigned __int128 n, bool neg, in
 KOVA_FN bool kova_fmt_fixed_exact(kova_string *o, uint64_t raw, int places) {
     if ((unsigned)places > 22 || fegetround() != FE_TONEAREST) return false;
     // Keep libc's decimal separator in C hosts that change the numeric locale.
-    if (places > 0 && strcmp(nl_langinfo(RADIXCHAR), ".") != 0) return false;
+    if (places > 0 && strcmp(kova_sys_decimal_point(), ".") != 0) return false;
 
     const int biased = (int)(raw >> 52) & 0x7ff;
     const uint64_t frac = raw & ((UINT64_C(1) << 52) - 1);

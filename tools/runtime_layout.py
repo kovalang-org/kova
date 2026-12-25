@@ -11,16 +11,17 @@
 - A `*_test.c`, a host program of its own around a runtime file, may include system headers.
 - Only `object.c` and `prelude.h` include runtime files (`#include "..."`), by their paths from
   the runtime's directory, which the system-C route flattens (`runtime_source` in src/build_package_c.kova).
-- `os/sys.h` and the `core/` files that `runtime_portable.c` includes also compile, making no code, for
-  Windows on x86-64 and arm64 and for WebAssembly of 32 and 64 bits without threads, as a program's
-  runtime and as a library's, with no POSIX name but those that file still stands in for, and with no
-  64-bit value made a 32-bit size without a cast. This needs `clang`; without one the run says that it
-  left it out.
+- All of `core/` compiles over `os/sys.h` alone, making no code, for Windows on x86-64 and arm64 and for
+  WebAssembly of 32 and 64 bits without threads: as a program's runtime, as a library's and with tasks that
+  share a thread. So it names nothing of a system's but the exceptions `runtime_portable.c` lists, each of which
+  some reading must still use, and makes no 64-bit value a 32-bit size without a cast, but in the files of
+  `WIDE_SIZES`. This needs `clang`; without one the run says that it left it out.
 
 Comments are skipped, and string literals but for the Linux paths. Exit status 1 lists each line that
 breaks a rule.
 """
 
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import re
 import shutil
@@ -38,9 +39,10 @@ PORTABLE = Path('tools/runtime_portable.c')
 # The paths it reads, from the repository root: `test.py fast` runs it after a change to one.
 READS = r'(?:lib/runtime/|tools/(?:runtime_portable\.c|build_(?:runtime|windows)\.py)$|vendor/runtime/)'
 
+# The C standard's headers but `errno.h` and `signal.h`, whose numbers are the system's.
 STANDARD = {
-    'assert.h', 'complex.h', 'ctype.h', 'errno.h', 'fenv.h', 'float.h', 'inttypes.h', 'iso646.h',
-    'limits.h', 'locale.h', 'math.h', 'setjmp.h', 'signal.h', 'stdalign.h', 'stdarg.h',
+    'assert.h', 'complex.h', 'ctype.h', 'fenv.h', 'float.h', 'inttypes.h', 'iso646.h',
+    'limits.h', 'locale.h', 'math.h', 'setjmp.h', 'stdalign.h', 'stdarg.h',
     'stdatomic.h', 'stdbool.h', 'stddef.h', 'stdint.h', 'stdio.h', 'stdlib.h', 'stdnoreturn.h',
     'string.h', 'tgmath.h', 'time.h', 'uchar.h', 'wchar.h', 'wctype.h',
 }
@@ -62,6 +64,15 @@ INCLUDE = re.compile(r'^\s*#\s*include\s*([<"])([^>"]+)[>"]')
 SYSCALL = re.compile(r'\bsyscall\s*\(')
 LINUX_PATH = re.compile(r'"/(?:proc|sys)(?:/|")')
 ROOT_FILES = {'object.c', 'prelude.h'}
+# How `core/` is read where the system isn't POSIX: what each build of the runtime defines.
+READINGS = (
+    ('-DKOVA_TRACE', '-DKOVA_LINK_CHECKED_HEAP'),
+    ('-DKOVA_LIBRARY', '-DKOVA_BUNDLED_HEAP'),
+    ('-DKOVA_TRACE', '-DKOVA_INTERNAL_IO_EPOLL', '-DKOVA_BUNDLED_HEAP'),
+)
+# The `core/` files that still make a 64-bit count a size without a cast, which cuts it where a size has 32 bits.
+WIDE_SIZES = {'bytes.h', 'floats.h', 'fmt.h', 'graphemes.h', 'sim.h', 'sim_process.h', 'text.h'}
+DIAGNOSTIC = re.compile(r'^(.+?):(\d+):\d+: (?:fatal )?(error|warning): (.*)$', re.M)
 
 
 def code(text, strings=False):
@@ -115,9 +126,10 @@ def check(rel, text):
 
 
 def portable(scratch, source=PORTABLE):
-    """What Clang says of `source` on each system that isn't POSIX."""
+    """What Clang says against `source`, which reads `core/` on each system that isn't POSIX."""
     # The C standard's headers: the Windows kit's, and for WebAssembly musl's, whose integer types
     # are x86-64's, so Clang's own `stdint.h` and `limits.h` come first and alone (`-ffreestanding`).
+    # `__STRICT_ANSI__` keeps musl's from declaring POSIX's names too.
     windows = build_windows.unpack(scratch)
     musl = ('include/x86_64-linux-musl', 'include/generic-musl')
     with tarfile.open(ROOT / build_runtime.bundle(build_runtime.TARGET)) as archive:
@@ -125,21 +137,51 @@ def portable(scratch, source=PORTABLE):
     commands = {triple: build_windows.cc(windows, triple) for triple in build_windows.TRIPLES}
     for triple in ('wasm32-unknown-unknown', 'wasm64-unknown-unknown'):
         commands[triple] = ['clang', '--no-default-config', f'--target={triple}', '-ffreestanding', '-nostdinc',
-                            '-isystem', build_windows.resource_headers(),
+                            '-D__STRICT_ANSI__', '-isystem', build_windows.resource_headers(),
                             *(a for d in musl for a in ('-isystem', Path(scratch) / d))]
-    found = []
-    for triple, command in commands.items():
-        # A program's runtime, then a library's.
-        for library in ([], ['-DKOVA_LIBRARY']):
-            done = subprocess.run([*map(str, command), *library, '-std=gnu11', '-fsyntax-only', '-Wall', '-Wextra',
-                                   '-Werror', '-Wshorten-64-to-32',
-                                   # Each system's own files define the interface's functions, and the
-                                   # `core/` files not read here call the rest.
-                                   '-Wno-undefined-internal', '-Wno-unused-function', '-Ilib/runtime', source],
-                                  cwd=ROOT, env=build_runtime.C_ENV, capture_output=True, text=True)
-            if done.returncode != 0:
-                found.append(f'{" ".join([triple, *library])}: the runtime\'s shared part doesn\'t compile, read by '
-                             f'{source}: it takes what differs by OS from os/sys.h\n{done.stderr}')
+
+    def read(job):
+        n, (triple, reading) = job
+        files = Path(scratch) / f'{n}.d'
+        done = subprocess.run([*map(str, commands[triple]), *reading, '-std=gnu11', '-fsyntax-only', '-MD', '-MF', files,
+                               '-ferror-limit=0', '-Wall', '-Wextra', '-Werror',
+                               '-Wshorten-64-to-32', '-Wno-error=shorten-64-to-32',
+                               '-Wunused-macros', '-Wno-error=unused-macros',
+                               # Each system's own files define the interface's functions.
+                               '-Wno-undefined-internal', '-Wno-unused-function', '-Ilib/runtime', source],
+                              cwd=ROOT, env=build_runtime.C_ENV, capture_output=True, text=True)
+        said = [(path, int(line), kind, text) for path, line, kind, text in DIAGNOSTIC.findall(done.stderr)]
+        if done.returncode != 0 and not any(kind == 'error' for _, _, kind, _ in said):
+            raise RuntimeError(f'{triple}: clang failed\n{done.stderr}')
+        return triple, said, set(re.findall(r'lib/runtime/core/(\S+)', files.read_text())) if files.exists() else set()
+
+    jobs = [(triple, reading) for triple in commands for reading in READINGS]
+    with ThreadPoolExecutor(4) as pool:
+        readings = list(pool.map(read, enumerate(jobs)))
+    refused, wide, unused = {}, set(), []
+    for triple, said, _ in readings:
+        unused.append({line for _, line, _, text in said if '-Wunused-macros' in text})
+        for path, line, kind, text in said:
+            cut = '-Wshorten-64-to-32' in text
+            if cut:
+                wide.add(Path(path).name)
+            if kind == 'error' or cut and Path(path).name not in WIDE_SIZES:
+                refused.setdefault(f"{path}:{line}: {text}", {})[triple] = None
+    found = [f'{what} ({", ".join(triples)})' for what, triples in refused.items()]
+    if found:
+        # A reading that stopped early says nothing of what is unused.
+        if any('-Wshorten-64-to-32' not in what for what in refused):
+            found.append(f'{source} reads `core/` where the system isn\'t POSIX: take what it lacks there from os/sys.h')
+        if any('-Wshorten-64-to-32' in what for what in refused):
+            found.append('a size has 32 bits on wasm32: keep a 64-bit count in a `uint64_t`, or cast one that always fits a size')
+        return found
+    lines = (ROOT / source).read_text(encoding='utf-8').splitlines()
+    for line in sorted(set.intersection(*unused)):
+        found.append(f'{source}:{line}: `core/` no longer uses `{lines[line - 1].split()[1]}`: delete the exception')
+    found += [f'core/{name} no longer cuts a 64-bit count: take it out of WIDE_SIZES' for name in sorted(WIDE_SIZES - wide)]
+    known = {p.name for p in (RUNTIME / 'core').glob('*.h')}
+    found += [f'core/{name}: no reading includes it, so {source} should'
+              for name in sorted(known - set.union(*(files for _, _, files in readings)))]
     return found
 
 
@@ -157,7 +199,7 @@ def main():
                 print(message)
                 failures += 1
     else:
-        print('runtime layout: no `clang` on the PATH, so the shared part is not read for Windows and WebAssembly')
+        print('runtime layout: no `clang` on the PATH, so core/ is not read for Windows and WebAssembly')
     print(f'runtime layout: {len(files)} files, {failures} violation{"" if failures == 1 else "s"}')
     return 1 if failures else 0
 

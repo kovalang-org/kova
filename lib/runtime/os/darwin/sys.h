@@ -1,5 +1,5 @@
-// macOS's thin primitives (`os/sys.h`). Included after the checking heap (`core/checked_heap.h`),
-// so what allocates here allocates through it when it is on.
+// macOS's thin primitives (`os/sys.h`, `os/posix/sys.h`). Included after the checking heap
+// (`core/checked_heap.h`), so what allocates here allocates through it when it is on.
 #ifndef KOVA_DARWIN_SYS_H
 #define KOVA_DARWIN_SYS_H
 
@@ -408,7 +408,7 @@ KOVA_SYS int kova_sys_open(const char *path, int flags, mode_t mode) {
 // `out`, or NULL where no slash follows the name, the path is the root or is too long for
 // `out` (a call on it then fails as such). Without the slash, macOS's calls never follow a
 // link at the last name, as Linux's don't with it. For `KOVA_SYS_MKDIR` and its siblings
-// (`os/sys.h`).
+// (`os/posix/sys.h`).
 static const char *kova_darwin_unslashed(const char *path, char *out) {
     size_t n = strlen(path);
     if (n == 0 || path[n - 1] != '/') return NULL;

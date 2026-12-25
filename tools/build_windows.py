@@ -34,8 +34,10 @@ from build_runtime import C_ENV, ROOT
 
 X64, ARM64 = TRIPLES = ('x86_64-pc-windows-msvc', 'aarch64-pc-windows-msvc')
 KIT = Path('vendor/runtime/windows-headers.tar.xz')
-KIT_SHA256 = 'eee0a84dc8316af793968af0b2aa206f8cd8b9c588bc854141180c7c4510c777'
+KIT_SHA256 = '3c9205b4cba58cdf47336a03431b79830405f2ad20942aa7181ba63d66a2a378'
 CHECK = Path('tools/windows_check.c')
+# The runtime's shared part and its flag, which `runtime_layout.py` has Clang read for Windows.
+RUNTIME_READ = (Path('tools/runtime_portable.c'), ['-Ilib/runtime'])
 # The paths it reads, from the repository root: `test.py fast` runs it after a change to one.
 READS = (r'(?:lib/std/(?:.*\.(?:c|h|S|inc)|kova\.toml)$|vendor/mimalloc/|vendor/runtime/windows-headers|'
          r'tools/(?:build_runtime\.py|windows_check\.c)$)')
@@ -343,7 +345,7 @@ def collect_headers(lib, out):
     tree = lib.resolve() / 'libc/include/any-windows-any'
     found = set()
     for triple in TRIPLES:
-        for source, flags in [*((s, f) for _, s, f in sources()), (CHECK, [])]:
+        for source, flags in [*((s, f) for _, s, f in sources()), (CHECK, []), RUNTIME_READ]:
             command = [str(a) for a in (*cc(tree, triple), *flags, '-M', source)]
             rule = subprocess.check_output(command, cwd=ROOT, env=C_ENV, text=True)
             found |= {Path(p).relative_to(tree) for p in rule.replace('\\\n', ' ').split() if p.startswith(f'{tree}/')}

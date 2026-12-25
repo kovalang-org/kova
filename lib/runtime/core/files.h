@@ -1,0 +1,56 @@
+// What the disk of every OS shares with a simulated world's (`core/sim.h`), and the rest of what
+// `core/` asks of the OS's (`os/sys.h`, "Subjects an OS may lack").
+
+// A whole read saw a byte past its limit (`std::IoError.of`).
+#define KOVA_READ_TOO_LARGE 18
+#define KOVA_UNEXPECTED_EOF 19
+#define KOVA_CROSS_DEVICE 20
+#define KOVA_SAME_DIRECTORY 21
+#define KOVA_ATOMIC_MOVE_UNAVAILABLE 22
+
+// The reasons `std::IoError.Cancelled` and `TimedOut` give, as `std::os`'s `stopped` gives
+// them (`IoError.of`).
+#define KOVA_CANCELLED 10
+#define KOVA_TIMED_OUT 11
+
+// `Io.file_open` modes for read/write opens that keep what is already there.
+#define KOVA_OPEN_RANDOM_FAIL 4
+#define KOVA_OPEN_RANDOM_CREATE 5
+
+// A name in a directory being listed, and its kind.
+struct kova_dir_name {
+    kova_string name;
+    uint8_t kind;
+};
+
+static int kova_dir_name_order(const void *a, const void *b) {
+    return kova_cmp_string(((const struct kova_dir_name *)a)->name, ((const struct kova_dir_name *)b)->name);
+}
+
+static void kova_dir_names_free(struct kova_dir_name *items, size_t n) {
+    for (size_t i = 0; i < n; i++) kova_drop_string(&items[i].name);
+    free(items);
+}
+
+// One level of a walk. `dir` is the real disk's open directory, or `node` is the
+// simulated disk's stable node number. `path` is for display, never for descent.
+struct kova_walk_dir {
+    struct kova_walk_dir *parent;
+    void *dir;
+    size_t node;
+    kova_string path;
+    struct kova_dir_name *names;
+    size_t count, next, depth;
+};
+
+// Lists the directory `name` into `*level`, its names sorted by bytes: one of the directory
+// `level->parent` is at, through no link, or the root of a walk where that is NULL. Gives 0, the stop's
+// reason, or the failure. No disk: 4, another failure.
+KOVA_SYS uint8_t kova_walk_real_dir(struct kova_walk_dir *level, kova_string name, const struct kova_stop *stop, const char *at);
+// Closes the directory of `level`, if one is open. No disk: does nothing.
+KOVA_SYS void kova_walk_real_close(struct kova_walk_dir *level);
+// Removes the file `name` from the open directory `dir`; a failure is ignored. No disk: does nothing.
+KOVA_SYS void kova_real_unlink(int32_t dir, kova_string name, const char *at);
+// The `i`-th variable of the program's environment into `*name` and `*value`, views, and 0; 1 for an
+// entry with no name, which nothing reads; 2 past the last. No environment: 2.
+KOVA_SYS uint8_t kova_real_env_at(size_t i, kova_string *name, kova_string *value);

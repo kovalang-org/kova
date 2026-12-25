@@ -1,6 +1,5 @@
 // Core runtime operations that can fail take the source location to report when they panic.
 
-#include <errno.h>
 #include <float.h>
 #include <stdbool.h>
 #include <stddef.h>
@@ -112,10 +111,6 @@ KOVA_FN void kova_stack_hi_set(void) {
     kova_stack_hi = s.lo + s.size;
 }
 #endif
-
-// Exits that skip drops put back the mode a `tty::Terminal` changed (`tty.h`).
-// A panic does it before printing, so its message reads as the terminal showed it before.
-__attribute__((unused)) static void kova_tty_put_back(void);
 
 // A runtime invariant, not a user panic. Preserve the trap's SIGILL status.
 KOVA_COLD kova_invariant_trap(void) {

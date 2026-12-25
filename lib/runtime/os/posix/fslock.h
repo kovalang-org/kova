@@ -382,7 +382,7 @@ static void kova_fslock_wake(const void *world) {
 // the kernel lets go of a dead process's `flock`s before its parent can reap it, so a wait
 // for its end that returns finds them free. Its task, which may run on until its `io`'s
 // stop unwinds it, finds none of them left at its unlock, and only closes the file.
-static void kova_fslock_proc_ends(const void *world, const void *proc) {
+KOVA_SYS void kova_fslock_proc_ends(const void *world, const void *proc) {
     kova_word_lock_take(&kova_fslocks.lock);
     bool let_go = false;
     for (size_t i = 0; i < kova_fslocks.held_count;) {
@@ -414,4 +414,21 @@ KOVA_RT void kova_os_file_unlock(void *world, int32_t fd, const char *at) {
     else kova_fslock_wake(world);
     kova_word_lock_drop(&kova_fslocks.lock);
     kova_os_close(world, fd, at);
+}
+
+// The fs lock registry retains capacity for reuse. Drop empty tables before
+// counting live allocations, without hiding a lock or waiter left behind.
+KOVA_SYS void kova_fslocks_release_idle(void) {
+    kova_word_lock_take(&kova_fslocks.lock);
+    if (kova_fslocks.held_count == 0) {
+        free(kova_fslocks.held);
+        kova_fslocks.held = NULL;
+        kova_fslocks.held_capacity = 0;
+    }
+    if (kova_fslocks.waiting_count == 0) {
+        free(kova_fslocks.waiting);
+        kova_fslocks.waiting = NULL;
+        kova_fslocks.waiting_capacity = 0;
+    }
+    kova_word_lock_drop(&kova_fslocks.lock);
 }

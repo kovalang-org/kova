@@ -6,6 +6,7 @@ from pathlib import Path
 import shutil
 import tempfile
 import unittest
+from unittest import mock
 
 import runtime_layout as layout
 
@@ -69,20 +70,46 @@ class RuntimeLayoutTest(unittest.TestCase):
         text = '// syscall(SYS_futex) on __linux__\n/* __asm__ */\nconst char *s = "syscall(";\n'
         self.assertEqual(messages('core/a.h', text), [])
 
+    def test_a_systems_numbers_are_not_the_c_standards(self):
+        self.assertEqual(len(messages('core/a.h', '#include <errno.h>\n#include <signal.h>\n')), 2)
+        self.assertEqual(messages('os/posix/a.h', '#include <errno.h>\n'), [])
+
     @unittest.skipUnless(shutil.which('clang'), 'needs clang')
-    def test_a_posix_name_in_core_does_not_compile_elsewhere(self):
+    def test_core_names_no_system_but_in_the_exceptions(self):
         read = (layout.ROOT / layout.PORTABLE).read_text()
         with tempfile.TemporaryDirectory() as tmp:
             broken = Path(tmp) / 'portable.c'
-            for line in ('struct sigaction kova_old;\n', 'KOVA_FN int kova_a(void) { return sigaltstack(NULL, NULL); }\n'):
-                broken.write_text(read + line)
-                found = layout.portable(tmp, broken)
-                self.assertEqual(len(found), 8, found)
+
+            def said(text):
+                broken.write_text(text)
+                return layout.portable(tmp, broken)
+
+            for name, line in (('struct sigaction', 'struct sigaction kova_old;\n'),
+                               ('sigaltstack', 'KOVA_FN int kova_a(void) { return sigaltstack(NULL, NULL); }\n')):
+                found = said(read + line)
+                self.assertEqual(len(found), 2, found)
+                self.assertIn(name, found[0])
+                for system in ('x86_64-pc-windows', 'aarch64-pc-windows', 'wasm32', 'wasm64'):
+                    self.assertIn(system, found[0])
+                self.assertIn('from os/sys.h', found[1])
+            # An exception taken away is a name `core/` still uses; one that nothing uses is refused.
+            found = said(read.replace('#define pthread_create portable_create\n', ''))
+            self.assertIn('core/group.h', found[0])
+            self.assertIn('pthread_create', found[0])
+            found = said(read.replace('#define EPIPE ', '#define EROFS 30\n#define EPIPE '))
+            self.assertEqual(len(found), 1, found)
+            self.assertIn('no longer uses `EROFS`', found[0])
+            # Every file of `core/` is read.
+            found = said(read.replace('#include "core/aligned_heap.h"\n', ''))
+            self.assertTrue(any('core/aligned_heap.h: no reading includes it' in f for f in found), found)
+            # A file that cuts no count leaves the list of those that may.
+            with mock.patch.object(layout, 'WIDE_SIZES', layout.WIDE_SIZES | {'wait.h'}):
+                self.assertEqual(said(read), ['core/wait.h no longer cuts a 64-bit count: take it out of WIDE_SIZES'])
             # Where a size has 32 bits, a 64-bit count is cut only by a cast.
-            broken.write_text(read + 'KOVA_FN size_t kova_a(uint64_t n) { return n; }\n')
-            found = layout.portable(tmp, broken)
+            found = said(read + 'KOVA_FN size_t kova_a(uint64_t n) { return n; }\n')
             self.assertEqual(len(found), 2, found)
-            self.assertTrue(found[0].startswith('wasm32'), found)
+            self.assertIn('(wasm32-unknown-unknown)', found[0])
+            self.assertIn('or cast one', found[1])
 
     def test_the_runtime_keeps_its_layout(self):
         with redirect_stdout(io.StringIO()) as out:

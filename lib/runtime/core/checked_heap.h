@@ -24,13 +24,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <errno.h>
 #define KOVA_CHECKED_HEAP 1
 
 __attribute__((noreturn)) KOVA_RT void kova_panic(const char *reason, const char *at);
 // The diagnostics use the runtime's site and signal-safe panic output.
 static const char *kova_heap_line(void);
-static void kova_heap_release_idle_storage(void);
 __attribute__((noreturn)) static void kova_heap_signal_panic(const char *reason);
 
 #define KOVA_HEAP_POISON 0xdf
@@ -533,7 +531,7 @@ static void kova_heap_report_leak(struct kova_diag *d, size_t blocks, size_t byt
 // memory; else the report is on standard error, a line per site.
 KOVA_RT bool kova_heap_check_end(void) {
     if (!kova_heap_on) return true;
-    kova_heap_release_idle_storage();
+    kova_fslocks_release_idle();
     pthread_mutex_lock(&kova_heap_lock);
     while (kova_heap_finishing != 0) pthread_cond_wait(&kova_heap_drained, &kova_heap_lock);
     bool clean = true;
@@ -576,31 +574,6 @@ KOVA_RT bool kova_heap_check_end(void) {
     return clean;
 }
 
-// libc's `realpath` with no buffer gives memory of libc's, which the runtime hands on as an
-// owned string: on, a copy of the heap's. A heap of the runtime's own (`KOVA_SYS_OWN_HEAP`)
-// never takes libc's block: the path goes into a buffer here, then into a block of the heap.
-static char *kova_heap_realpath(const char *path, char *buf) {
-#ifdef KOVA_SYS_OWN_HEAP
-    char resolved[PATH_MAX];
-    if (buf == NULL) {
-        if (realpath(path, resolved) == NULL) return NULL;
-        const size_t size = strlen(resolved) + 1;
-        char *block = kova_heap_on ? kova_heap_checked_alloc(size, "a path realpath gave", 16) : malloc(size);
-        if (block != NULL) memcpy(block, resolved, size);
-        else errno = ENOMEM;
-        return block;
-    }
-#endif
-    char *got = realpath(path, buf);
-    if (got == NULL || buf != NULL || !kova_heap_on) return got;
-    const size_t n = strlen(got) + 1;
-    char *copy = kova_heap_checked_alloc(n, "a path realpath gave", 16);
-    if (copy != NULL) memcpy(copy, got, n);
-    else errno = ENOMEM;
-    free(got);
-    return copy;
-}
-
 // The runtime's C below allocates through this heap. A function with no `at` of its own
 // names `kova_heap_runtime`'s, the one at file scope.
 static const char *const at = kova_heap_runtime;
@@ -612,4 +585,3 @@ static const char *const at = kova_heap_runtime;
 #define calloc(n, size) kova_heap_calloc((n), (size), at)
 #define realloc(p, n) kova_heap_resize((p), (n), at)
 #define free(p) kova_heap_free(p)
-#define realpath(path, buf) kova_heap_realpath((path), (buf))

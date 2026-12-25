@@ -603,7 +603,7 @@ KOVA_RT void kova_native_os_fill_entropy(void *world, const struct kova_native_m
     if (world == NULL) {
         const kova_sys_error e = kova_sys_entropy(items, count);
         if (e == 0) return;
-        const char *call = KOVA_SYS_ENTROPY_CALL;
+        const char *call = kova_sys_entropy_call();
         char reason[320];
         snprintf(reason, sizeof reason, "random::fill got nothing from the system's secure generator: %s failed: %s; a sandbox may refuse the call: allow %s in it", call, kova_failure_text(kova_os_failure(e)), call);
         kova_panic(reason, at);
@@ -733,14 +733,8 @@ KOVA_RT void kova_native_os_sim_env_into(kova_string *out, void *world, const ko
 KOVA_RT uint8_t kova_os_env_at(void *world, size_t i, kova_string *name, kova_string *value, const char *at) {
     kova_string n, v;
     if (world == NULL) {
-        size_t k = 0;
-        while (k < i && environ[k] != NULL) k++;
-        if (environ[k] == NULL) return 2;
-        const char *e = environ[k];
-        const char *eq = strchr(e, '=');
-        if (eq == NULL || eq == e) return 1;
-        n = KOVA_STRING(e, (size_t)(eq - e));
-        v = KOVA_STRING(eq + 1, strlen(eq + 1));
+        const uint8_t none = kova_real_env_at(i, &n, &v);
+        if (none != 0) return none;
     } else {
         struct kova_world *w = i == 0 ? kova_sim_here(world, at) : kova_sim_mine(world, at);
         const struct kova_sim_proc *p = kova_sim_proc_now(w);
@@ -1438,20 +1432,19 @@ KOVA_FN int kova_sim_file_write(struct kova_world *w, struct kova_sim_open *o, c
     if (count == 0) return 0;
     // A resize through another description doesn't move this one's position.
     if (o->append) o->pos = w->nodes[o->node].file.size;
-    if (o->pos > INT64_MAX || count > INT64_MAX - o->pos) return EFBIG;
+    if ((uint64_t)o->pos > INT64_MAX || count > INT64_MAX - o->pos) return EFBIG;
     kova_sim_write_file(w, o->node, o->pos, items, count);
     o->pos += count;
     return 0;
 }
 
 // `os::close(world, fd)`: the file closed on the real OS, when `world` is NULL, else on the
-// simulated world. A failure is ignored, as a drop can't report one. `close` isn't retried
-// on `EINTR`: on Linux the descriptor is closed already. A standard stream stays open, as
-// `fs::FileWriter.stdout(io)` dropped leaves it to `stdout::print`. A simulated file's node
-// whose names were all removed is freed with its last open.
+// simulated world. A failure is ignored, as a drop can't report one. A standard
+// stream stays open, as `fs::FileWriter.stdout(io)` dropped leaves it to `stdout::print`. A
+// simulated file's node whose names were all removed is freed with its last open.
 KOVA_RT void kova_os_close(void *world, int32_t fd, const char *at) {
     if (world == NULL) {
-        if (fd >= 3) kova_disk_close(fd);
+        if (fd >= 3) kova_real_close(fd);
         return;
     }
     struct kova_world *w = kova_sim_here(world, at);
@@ -1542,11 +1535,7 @@ KOVA_RT uint8_t kova_native_os_sim_draft_finish(void *world, int32_t fd, int32_t
 // not yet renamed, is removed first, and the directory closed after. A failure is ignored.
 KOVA_RT void kova_native_os_draft_drop(void *world, int32_t fd, int32_t dir, const kova_string *temp, const char *at) {
     kova_os_close(world, fd, at);
-    if (world == NULL && temp->len > 0) {
-        char *hidden = kova_c_path(*temp, at);
-        if (hidden != NULL) kova_disk_unlinkat(dir, hidden, 0);
-        free(hidden);
-    }
+    if (world == NULL && temp->len > 0) kova_real_unlink(dir, *temp, at);
     kova_os_close(world, dir, at);
 }
 
@@ -1618,7 +1607,7 @@ KOVA_FN uint8_t kova_walk_push(struct kova_walk *walk, kova_string name, const s
 KOVA_FN void kova_walk_pop(struct kova_walk *walk) {
     struct kova_walk_dir *level = walk->top;
     walk->top = level->parent;
-    if (level->dir != NULL) kova_disk_closedir(level->dir);
+    kova_walk_real_close(level);
     kova_dir_names_free(level->names, level->count);
     kova_drop_string(&level->path);
     free(level);

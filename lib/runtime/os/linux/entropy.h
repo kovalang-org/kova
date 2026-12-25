@@ -1,6 +1,8 @@
 // Linux's secure generator (`os/sys.h`): `getrandom`, through the native helpers of the epoll
 // backend as the other C library calls that may wait (`os/posix/io_syscalls.h`).
-#define KOVA_SYS_ENTROPY_CALL "getrandom"
+KOVA_SYS const char *kova_sys_entropy_call(void) {
+    return "getrandom";
+}
 
 KOVA_LIBC_3(entropy, ssize_t, getrandom, void *, size_t, unsigned int)
 

@@ -1,5 +1,7 @@
 // macOS's secure generator (`os/sys.h`): `getentropy`, at most 256 bytes a call.
-#define KOVA_SYS_ENTROPY_CALL "getentropy"
+KOVA_SYS const char *kova_sys_entropy_call(void) {
+    return "getentropy";
+}
 
 KOVA_SYS kova_sys_error kova_sys_entropy(uint8_t *p, size_t n) {
     for (size_t done = 0; done < n;) {

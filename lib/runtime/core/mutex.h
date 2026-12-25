@@ -114,6 +114,24 @@ __attribute__((noreturn, cold, noinline)) static void kova_lock_held(const char 
     kova_panic(reason, at);
 }
 
+#ifdef KOVA_INTERNAL_IO_EPOLL
+// The C call of a task that a helper thread runs for it, with the locks the task holds meanwhile.
+struct kova_io_c_work {
+    void (*run)(void *);
+    void *args;
+    const char *at;
+    void *lock_owner;
+    const struct kova_rw_hold *read_holds;
+#ifdef KOVA_TRACE
+    struct kova_trace_jump trace;
+#endif
+};
+
+// The caller cannot leave its lexical locks while borrowed work runs. Keep
+// this separately from the helper's scheduler state and its own holds.
+KOVA_STATE _Thread_local const struct kova_io_c_work *kova_io_c_current;
+#endif
+
 // The `lock` statement uses a futex for threads waiting on a real-world mutex. In a
 // simulated world it tracks the holder and wakes waiting turns on unlock. No stop
 // interrupts a mutex wait; the holder releases the mutex on leaving its `lock` block.

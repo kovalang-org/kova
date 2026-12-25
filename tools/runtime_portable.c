@@ -1,15 +1,15 @@
 // The runtime's `core/` on a system that isn't POSIX, for `tools/runtime_layout.py`, which has Clang
 // read it, making no code, for Windows on x86-64 and arm64 and for 32-bit and 64-bit WebAssembly.
-// It includes `core/` files as `prelude.h` does, but no `os/` file besides the interface, so a
-// name of one system's in them is an error there. Everything stood in for below is what still
-// keeps `core/` from such a system: a change that takes a name out of `core/` takes it out of
-// here, and one that readies another `core/` file includes it.
+// It reads every `core/` file, but no `os/` file besides the interface, `os/sys.h`: a name of one
+// system's in `core/` is an error there. What such a system has to give goes behind the interface.
+//
+// The exceptions are the names below that `core/` still uses, grouped by what they are of. Each is a
+// macro, as Clang says which macros of this file nothing uses: the check refuses one that no reading
+// uses any more, so a change that takes a name out of `core/` takes it out of here too.
 
+#define KOVA_INTERFACE_ONLY 1
 #define KOVA_RT static
-#define KOVA_TRACE 1
-#ifndef __has_feature
-#define __has_feature(x) 0
-#endif
+#define KOVA_RUNTIME_HEAPS 1
 
 #include <stdbool.h>
 #include <stddef.h>
@@ -17,60 +17,117 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
-// ── POSIX names `os/sys.h` still declares with ──────────────────────────────────────────────
+// ── Exceptions: threads ─────────────────────────────────────────────────────────────────────
+// Starting and joining one, its stack's size and its number, how many the machine runs at once, and
+// the checking heap's lock.
 #define pid_t int32_t
-typedef struct kova_portable_file_actions posix_spawn_file_actions_t;
-typedef struct kova_portable_thread *pthread_t;
-
-// ── POSIX names `core/` still uses ──────────────────────────────────────────────────────────
-// A thread's stack size.
-typedef struct {
-    size_t size;
-} pthread_attr_t;
+#define pthread_t struct portable_thread *
+#define pthread_attr_t struct portable_attr
+#define pthread_mutex_t struct portable_mutex
+#define pthread_cond_t struct portable_cond
 #define PTHREAD_CREATE_DETACHED 1
-int pthread_attr_init(pthread_attr_t *attr);
-int pthread_attr_setstacksize(pthread_attr_t *attr, size_t size);
-int pthread_attr_setdetachstate(pthread_attr_t *attr, int state);
-// The page's size.
-#define _SC_PAGESIZE 1
-long sysconf(int name);
+#define PTHREAD_MUTEX_INITIALIZER {0}
+#define PTHREAD_COND_INITIALIZER {0}
+#define _SC_NPROCESSORS_ONLN 2
+#define EBUSY 16
+#define ENOTSUP 129
+#define pthread_create portable_create
+#define pthread_join portable_join
+#define pthread_self portable_self
+#define pthread_equal portable_equal
+#define pthread_attr_init portable_attr_init
+#define pthread_attr_destroy portable_attr_destroy
+#define pthread_attr_setstacksize portable_attr_stack
+#define pthread_attr_setdetachstate portable_attr_detach
+#define pthread_mutex_lock portable_mutex_lock
+#define pthread_mutex_unlock portable_mutex_unlock
+#define pthread_cond_wait portable_cond_wait
+#define pthread_cond_signal portable_cond_signal
+struct portable_thread;
+struct portable_attr { int is; };
+struct portable_mutex { int is; };
+struct portable_cond { int is; };
+int portable_create(struct portable_thread **, const struct portable_attr *, void *(*)(void *), void *);
+int portable_join(struct portable_thread *, void **);
+struct portable_thread *portable_self(void);
+int portable_equal(const struct portable_thread *, const struct portable_thread *);
+int portable_attr_init(struct portable_attr *);
+int portable_attr_destroy(struct portable_attr *);
+int portable_attr_stack(struct portable_attr *, size_t);
+int portable_attr_detach(struct portable_attr *, int);
+int portable_mutex_lock(struct portable_mutex *);
+int portable_mutex_unlock(struct portable_mutex *);
+int portable_cond_wait(struct portable_cond *, struct portable_mutex *);
+int portable_cond_signal(struct portable_cond *);
 
-#include "os/sys.h"
-#include "core/diagnostic.h"
+// ── Exceptions: memory and the page's size ──────────────────────────────────────────────────
+// The checking heap's mappings and guard pages, and aligned blocks.
+#define _SC_PAGESIZE 1
+#define sysconf portable_sysconf
+#define PROT_NONE 0
+#define PROT_READ 1
+#define PROT_WRITE 2
+#define MAP_PRIVATE 1
+#define MAP_ANONYMOUS 2
+#define MAP_FAILED ((void *)-1)
+#define MADV_DONTNEED 1
+#define mmap portable_mmap
+#define munmap portable_munmap
+#define mprotect portable_mprotect
+#define madvise portable_madvise
+#define posix_memalign portable_memalign
+long portable_sysconf(int);
+void *portable_mmap(void *, size_t, int, int, int, int64_t);
+int portable_munmap(void *, size_t);
+int portable_mprotect(void *, size_t, int);
+int portable_madvise(void *, size_t, int);
+int portable_memalign(void **, size_t, size_t);
+
+// ── Exceptions: a wakeup's descriptors ──────────────────────────────────────────────────────
+// `core/wait.h` fills in what a wait waits for.
+#define KOVA_SYS_READ 1
+struct kova_sys_ready {
+    int fd;
+    short events, ready;
+};
+
+// ── Exceptions: the simulated world's numbers ───────────────────────────────────────────────
+// The failures and signals its processes and files answer with.
+#define EPIPE 32
+#define EFBIG 27
+#define SIGKILL 9
+#define SIGPIPE 13
 
 // ── The processor's part ────────────────────────────────────────────────────────────────────
-#if defined(__x86_64__)
-#include "arch/x86_64/find_byte.h"
-#include "core/find.h"
-#include "arch/x86_64/teddy.h"
-#include "core/teddy.h"
-#include "arch/x86_64/fault.h"
-#include "arch/x86_64/cpu.h"
-#elif defined(__aarch64__)
-#include "arch/arm64/find_byte.h"
-#include "core/find.h"
-#include "arch/arm64/teddy.h"
-#include "core/teddy.h"
-#include "arch/arm64/fault.h"
-#include "arch/arm64/cpu.h"
-#elif defined(__wasm__)
+#ifdef __wasm__
 // WebAssembly has no `arch/` files yet. It has no faults, so a trace never starts at one.
 #define KOVA_FAULT_RETURN(ret, ip, f, fault, fp, floor, hi) ((void)(ip), (void)(f), (void)(floor))
+#define KOVA_COMPARE_LANE_BITS 1
+struct kova_teddy;
 uintptr_t kova_stack_pointer(void);
 void kova_spin(void);
-#define KOVA_TEDDY_WORDS 113
-struct kova_teddy;
-extern const uint8_t kova_find_rank[256];
-size_t kova_find_byte(const uint8_t *items, size_t count, uint8_t b);
-size_t kova_find_control(const uint8_t *items, size_t count, uint8_t a, uint8_t b);
-size_t kova_find(const uint8_t *items, size_t count, const uint8_t *part, size_t n);
-size_t kova_find_any(const uint8_t *items, size_t count, uint32_t wanted);
-size_t kova_find_last_any(const uint8_t *items, size_t count, uint32_t wanted);
-size_t kova_teddy_find(const struct kova_teddy *t, const uint8_t *items, size_t count, size_t from);
-int kova_teddy_build(const uint8_t *lits, size_t bytes, uint8_t *table, size_t size);
+void kova_clock_after_stores(void);
+uint64_t kova_compare_16(const uint8_t *a, const uint8_t *b);
+int kova_compare_64(const uint8_t *a, const uint8_t *b);
+int kova_fill_fast(uint8_t *d, uint8_t byte, size_t n);
+int kova_teddy_runs(void);
+size_t kova_teddy_scan(const struct kova_teddy *t, const uint8_t *masks, size_t m, const uint8_t *items, size_t *at, size_t end, size_t count);
 #endif
 
-#include "core/core.h"
+#include "prelude.h"
+#include "core/aligned_heap.h"
+#ifdef KOVA_TRACE
 #include "core/trace.h"
-#include "core/futex.h"
+#endif
+#include "core/checked_heap_roots.h"
+
+// ── What a sanitizer's build adds ───────────────────────────────────────────────────────────
+#ifndef __wasm__
+#include "core/native_asan.h"
+// `core/core.h` defines these under ThreadSanitizer alone, which no system read here has.
+#define KOVA_CALL_DEPTH_MAX 1u
+extern unsigned kova_call_depth;
+#include "core/native_tsan.h"
+#endif

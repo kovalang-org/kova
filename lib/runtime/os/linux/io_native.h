@@ -195,23 +195,6 @@ static void kova_io_borrow_call(void (*run)(void *), void *data, const char *at)
     (void)kova_io_borrow_until(run, data, NULL, at);
 }
 
-static inline void *kova_lock_id(void *task);
-
-struct kova_io_c_work {
-    void (*run)(void *);
-    void *args;
-    const char *at;
-    void *lock_owner;
-    const struct kova_rw_hold *read_holds;
-#ifdef KOVA_TRACE
-    struct kova_trace_jump trace;
-#endif
-};
-
-// The caller cannot leave its lexical locks while borrowed work runs. Keep
-// this separately from the helper's scheduler state and its own holds.
-KOVA_STATE _Thread_local const struct kova_io_c_work *kova_io_c_current;
-
 static void kova_io_c_run(void *data) {
     const struct kova_io_c_work *work = data;
     const int saved = errno;

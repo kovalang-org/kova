@@ -696,7 +696,7 @@ static void test_entropy(void) {
     size_t zeros = 0;
     for (size_t i = 0; i < sizeof a; i++) zeros += a[i] == 0;
     CHECK(zeros < 100);
-    CHECK(strlen(KOVA_SYS_ENTROPY_CALL) > 0);
+    CHECK(strlen(kova_sys_entropy_call()) > 0);
 }
 
 // ── Files ───────────────────────────────────────────────────────────────────────────────────

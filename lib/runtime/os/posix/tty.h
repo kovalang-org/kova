@@ -58,7 +58,7 @@ static void kova_tty_restore(int fd) {
     if (opened) close(fd);
 }
 
-__attribute__((unused)) static void kova_tty_put_back(void) { kova_tty_restore(-1); }
+KOVA_SYS void kova_tty_put_back(void) { kova_tty_restore(-1); }
 
 #ifndef KOVA_LIBRARY
 static void kova_tty_fatal_restore(void) {

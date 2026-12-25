@@ -309,7 +309,7 @@ KOVA_RT void *kova_os_stop_on(void *world, uint64_t held, const char *at) {
 }
 
 // A stop `on` made has happened, or is dropped: it holds no signal any more.
-static void kova_signals_let_go(struct kova_stop *s) {
+KOVA_SYS void kova_signals_let_go(struct kova_stop *s) {
     if (s == NULL || s->held == 0) return;
     kova_word_lock_take(&kova_signals.lock);
     for (struct kova_held **at = &kova_signals.first; *at != NULL; at = &(*at)->next) {
@@ -320,11 +320,18 @@ static void kova_signals_let_go(struct kova_stop *s) {
     kova_word_lock_drop(&kova_signals.lock);
 }
 
+KOVA_SYS int kova_signals_request_sim(struct kova_world *w, const void *proc, uint8_t number) {
+    kova_word_lock_take(&kova_signals.lock);
+    const int requested = kova_signals_request(number - 1, w->id, proc, w);
+    kova_word_lock_drop(&kova_signals.lock);
+    return requested;
+}
+
 // What a simulated process does with the signal numbered `number` that no stop of it holds,
 // as the target's OS does by default: true where it ignores it (`kova_signals_ignored`); every
 // other ends it, the pausing ones too, as a simulated process can't pause. `testing::signal`
 // and a simulated child's `signal` read it.
-__attribute__((unused)) static bool kova_signal_ignored_by_default(uint8_t number) {
+KOVA_SYS bool kova_signal_ignored_by_default(uint8_t number) {
     for (size_t i = 0; i < sizeof kova_signals_ignored; i++) {
         if (kova_signals_ignored[i] == number) return true;
     }
@@ -338,9 +345,7 @@ __attribute__((unused)) static bool kova_signal_ignored_by_default(uint8_t numbe
 // and `testing::signal` panics: the process would end.
 KOVA_RT bool kova_os_sim_signal(void *world, uint8_t number, const char *at) {
     struct kova_world *w = kova_sim_mine(world, at);
-    kova_word_lock_take(&kova_signals.lock);
-    const int requested = kova_signals_request(number - 1, w->id, NULL, w);
-    kova_word_lock_drop(&kova_signals.lock);
+    const int requested = kova_signals_request_sim(w, NULL, number);
     if (requested == 0) return kova_signal_ignored_by_default(number);
     if (w->turns != NULL) kova_sim_here(w, at);
     return true;

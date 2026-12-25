@@ -519,9 +519,7 @@ static uint8_t kova_sim_child_signal(struct kova_sim_child *c, uint8_t number, c
     struct kova_world *w = kova_sim_change(c->proc.world, at);
     if (w == NULL) return KOVA_CANCELLED;
     if (c->proc.ended) return 0;
-    kova_word_lock_take(&kova_signals.lock);
-    const int requested = kova_signals_request(number - 1, w->id, &c->proc, w);
-    kova_word_lock_drop(&kova_signals.lock);
+    const int requested = kova_signals_request_sim(w, &c->proc, number);
     if (requested == 0 && !kova_signal_ignored_by_default(number)) kova_sim_child_ends(c, 0, number);
     return 0;
 }

@@ -6,15 +6,15 @@
 // Two kinds (the thick ones are files, not functions):
 // - Thick, Kova-level operations whose shape differs by OS: files, processes, terminals,
 //   networking, streams and signals, the `std::os` bodies of `os/posix/` on Linux and macOS.
-//   A file there leaves what only one OS has to the functions below.
+//   A file there leaves what only one OS has to `os/posix/sys.h`. An OS may lack a subject
+//   ("Subjects an OS may lack", below).
 // - Thin, one primitive under every OS, declared here.
 //
-// `core/` still names a few POSIX calls directly, from `os/posix/system.h`: threads
-// (`pthread_*`), memory (`mmap`, `munmap`, `mprotect`, `madvise`, `posix_memalign`, `sysconf`),
-// and the checking heap's `realpath`. They are the thin interface's threads and memory on every
-// POSIX system; an OS without them gives them names here first. The simulated world still uses a
-// few of POSIX's numbers (`EPIPE`, `EFBIG`, `SIGPIPE`, `SIGKILL`). `core/` also still holds a wakeup
-// and what it waits for as descriptors (`kova_park_fds`, `core/wait.h`).
+// `core/` still names a few things of POSIX's directly, from `os/posix/system.h`: threads and their
+// locks (`pthread_*`), memory (`mmap`, `sysconf` and their like), a few numbers in the simulated world
+// (`EPIPE`, `SIGKILL`), and a wakeup and what it waits for as descriptors (`kova_park_fds`,
+// `core/wait.h`). An OS that isn't POSIX gives them names here first. The runtime's layout
+// check lists every one and refuses another.
 //
 // `core/` puts a thread to sleep for a time or an event by the address waits, `kova_sys_wait` and
 // `kova_sys_sleep` alone, beside joining a thread and the checking heap's `pthread_*` lock. An OS
@@ -95,18 +95,6 @@ struct kova_sys_ready;
 // since its own limit ends up to 16 ms late.
 KOVA_SYS void kova_sys_wait(struct kova_sys_ready *on, size_t n, int ms);
 
-// ── Process exit as a waitable event ────────────────────────────────────────────────────────
-// Linux: a `pidfd`. macOS: a `kqueue` with `EVFILT_PROC` and `NOTE_EXIT`. Windows: the
-// process's handle.
-//
-// A descriptor that `poll` finds readable once the child `pid` has ended, close-on-exec, or
-// -1 where the system gives none: the caller then polls `waitpid`.
-KOVA_SYS int kova_sys_process_event(pid_t pid);
-// Sends the signal `number` to the child `pid`, whose event `event` is: through the event where
-// the system can, so a process that took the pid since is never reached, else to `pid`, which
-// stays the child's until the runtime reaps it. 0, or -1 with `errno` set.
-KOVA_SYS int kova_sys_process_signal(int event, pid_t pid, int number);
-
 // ── Clocks ──────────────────────────────────────────────────────────────────────────────────
 // Nanoseconds from a fixed start, never less than before: the clock of every deadline of the real
 // OS. It ticks finer than a microsecond where the OS allows (a browser's doesn't), and whether it
@@ -159,51 +147,18 @@ KOVA_SYS void *kova_sys_map_zeroed(size_t n);
 // Frees the whole of one such mapping, its `n` bytes at `p`. Linux and macOS: `munmap`.
 KOVA_SYS void kova_sys_unmap(void *p, size_t n);
 
-// ── Files ───────────────────────────────────────────────────────────────────────────────────
-// `KOVA_SYS_STAT_MTIME`: the `struct stat` field of the modification time, a `struct timespec`
-// (Linux: `st_mtim`; macOS: `st_mtimespec`).
-// `KOVA_SYS_STAT(path, st)`, `KOVA_SYS_REALPATH(path)`, `KOVA_SYS_CHMOD(path, mode)` and
-// `KOVA_SYS_SET_MTIME(path, times)`: stat, realpath with a new buffer, chmod and utimensat
-// from the working directory, following links. A slash requires a directory even through a
-// link. Linux: the calls. macOS: ask the kernel for the full path, check stat's result,
-// and check a slashed path before changing metadata or resolving its full path.
-// `KOVA_SYS_RENAME_NOREPLACE(from_dir, from, to_dir, to)`: the native atomic exclusive
-// rename between open directories, with no fallback on filesystems that refuse it.
-// `KOVA_SYS_OPEN(path, flags, mode)`: `open`, with Linux's answer on every OS. With `O_CREAT`, a
-// path whose last name, after any links at its end the open follows (none with `O_EXCL`), is
-// followed by a slash is `EISDIR` once the directory above that name can be searched, and no
-// file is made, where macOS gives `ENOTDIR` for a file of that name and `ENOENT` for none, and
-// before macOS 26 follows a link to nothing and makes the file it names. Linux: the call, as
-// `openat(AT_FDCWD, …)`.
-// `KOVA_SYS_MKDIR(path, mode)`, `KOVA_SYS_SYMLINK(target, path)`, `KOVA_SYS_UNLINK(path)` and
-// `KOVA_SYS_RENAME(from, to)`: the C library's call, with Linux's answer on every OS. Linux: the
-// call. macOS's differs where a slash follows a path's last name, which then names a directory
-// and, as Linux reads it, is never followed when a link has it, where macOS follows the link:
-// its `mkdir` makes the directory a dangling link leads to, its `rmdir` removes the empty one a
-// link leads to, its `rename` moves it or replaces it, and a file there is `ENOTDIR` to
-// `mkdir` and `symlink`. So on macOS, with the slash, `mkdir` and `rename` drop the slashes
-// (macOS's calls never follow a last link without them), `unlink` is `rmdir` without them,
-// `rename` of a source that is no directory is `ENOTDIR`, and `symlink` where anything has the
-// name `EEXIST`. And `unlink` of a last name `..`, whose directory holds the one before it, is
-// `ENOTEMPTY` (macOS's `rmdir`: `EINVAL`), and `symlink` of an empty target `ENOENT` (macOS
-// stores it). The two refusals that read the disk, `symlink`'s and `rename`'s, read it just
-// before the call, and only for a name the slash follows: a change meanwhile gives the answer of
-// a moment before, and no link at a last name is followed either way.
-
-// ── Signals (thick, in `os/posix/` on Linux and macOS) ──────────────────────────────────────
-// `kova_os_signal_number(variant)`: the OS's number of each `std::Signal` variant, which differ
-// by OS (`SIGUSR1` is 10 on Linux, 30 on macOS); `kova_os_signal_last()`: the highest number a
-// `std::Stop.on` can list.
-// `KOVA_SYS_SIGNALS_IGNORED`: the numbers of the signals the OS ignores by default, a list
-// separated by commas, which a simulated process ignores too where no stop holds them. Linux
-// (signal(7)): `SIGCHLD`, `SIGCONT`, `SIGURG` and `SIGWINCH`. macOS (signal(3)): those, `SIGIO`,
-// which ends a process on Linux, and `SIGINFO`, which Linux lacks.
-
 // ── Entropy ─────────────────────────────────────────────────────────────────────────────────
-// The system's secure generator's bytes, all `n` at `p`. `KOVA_SYS_ENTROPY_CALL`: the call it
-// makes, which a panic names. Linux: `getrandom`. macOS: `getentropy`. Windows: `ProcessPrng`.
-// A browser: `crypto.getRandomValues`.
+// The system's secure generator's bytes, all `n` at `p`.
+// Linux: `getrandom`. macOS: `getentropy`. Windows: `ProcessPrng`. A browser: `crypto.getRandomValues`.
 KOVA_SYS kova_sys_error kova_sys_entropy(uint8_t *p, size_t n);
+// The name of that call, which a panic gives.
+KOVA_SYS const char *kova_sys_entropy_call(void);
+
+// ── The locale ──────────────────────────────────────────────────────────────────────────────
+// What C's `printf` writes between a number's whole part and its fraction, on this thread: `.`
+// unless the program's C chose another locale. Linux and macOS: `nl_langinfo`. Windows:
+// `localeconv`. A browser: `.`.
+KOVA_SYS const char *kova_sys_decimal_point(void);
 
 // ── The end of the program, and its last words ──────────────────────────────────────────────
 // Writes the parts to standard error, in order, with no lock, allocation or `io`, from a fault
@@ -282,63 +237,38 @@ KOVA_SYS bool kova_sys_faults_thread(void);
 // memory that isn't mapped or readable; true where the system won't say.
 KOVA_SYS bool kova_sys_readable(uintptr_t p);
 
-// ── For os/posix/'s subjects ────────────────────────────────────────────────────────────────
-// `KOVA_SYS_MAP_STACK`: the `mmap` flags, beside anonymous and private, of a thread's
-// alternate signal stack. 0 where the system has none.
-// `KOVA_SYS_ALT_STACK`: the bytes of that stack, room for a fault handler's frames (64 KiB on
-// Linux; 128 KiB, its `SIGSTKSZ`, on macOS).
-// The part of `kova_sys_start` that is this OS's alone, and its result.
-KOVA_SYS size_t kova_sys_start_os(bool testing);
-// Sets the registers of `fault` from its `os`, the context a `SA_SIGINFO` handler is given.
-KOVA_SYS void kova_sys_fault_registers(struct kova_sys_fault *fault);
-//
-// `environ`, the C library's environment, is POSIX's on every OS; where a shared library can't
-// name it (macOS: `*_NSGetEnviron()`), the OS defines it as a macro.
-//
-// This program's own file: its path, absolute, with every link resolved, NUL-terminated on the
-// C heap (`free`), or NULL with `errno` set. Linux: the target of `/proc/self/exe`. macOS:
-// `proc_pidpath`.
-KOVA_SYS char *kova_sys_executable(void);
-// A directory in which each open descriptor's number names its file: `open` there opens the
-// file anew, with an offset and access mode of its own, and `linkat` with `AT_SYMLINK_FOLLOW`
-// gives it a name in a directory, even a file that has none. Linux: `/proc/self/fd`, which a
-// container may lack, so a caller has a way without it. NULL where the system has none
-// (macOS's `/dev/fd` opens a copy of the descriptor, as `dup` does).
-KOVA_SYS const char *kova_sys_fd_dir(void);
-// The controlling terminal, opened read-write, close-on-exec and not taken as a controlling
-// terminal, as a descriptor `poll` waits on: -1 with `errno` set where there is none, or where
-// none `poll` takes can be had. Linux: `/dev/tty`. macOS: the terminal's own device, which
-// `/dev/tty` names (`poll` finds `/dev/tty` itself invalid there), else a copy of a standard
-// stream open read-write on it.
-KOVA_SYS int kova_sys_tty_open(void);
-// A pipe, both ends close-on-exec: 0, or -1 with `errno` set.
-KOVA_SYS int kova_sys_pipe(int ends[2]);
-// `posix_spawn_file_actions_addchdir`: the child starts in the directory `path`. 0, or an
-// `errno`. Linux: the `_np` name, glibc's and musl's. macOS: the plain name from macOS 26, the
-// `_np` one before it.
-KOVA_SYS int kova_sys_spawn_chdir(posix_spawn_file_actions_t *actions, const char *path);
-// A file with no name in any directory, close-on-exec, that `kova_sys_anon_file_seal` can make
-// read-only for good, or -1.
-KOVA_SYS int kova_sys_anon_file(void);
-KOVA_SYS void kova_sys_anon_file_seal(int fd);
-// A connection the listener `fd` has, nonblocking and close-on-exec; -1 with `errno` as
-// `accept`'s.
-KOVA_SYS int kova_sys_accept(int fd);
-// After `fsync`'s work: what the drive holds in its cache written too, where `fsync` leaves it
-// there (macOS: `F_FULLFSYNC`). True if done; false where `fsync` alone is the way.
-KOVA_SYS bool kova_sys_drive_flush(int fd);
-// The HTTP disconnect watcher: `kova_stop_cancel(gone, KOVA_CANCELLED, NULL)` once the peer of
-// the socket `fd` ends its side or the connection fails, once; unwatched before the socket or
-// the stop goes. Each panics, naming `at`, where the system refuses.
-KOVA_SYS void kova_sys_hangup_watch(int fd, void *gone, const char *at);
-KOVA_SYS void kova_sys_hangup_unwatch(int fd, const char *at);
-// Whether a read of a pipe can end at the stop even when another reader takes the bytes that
-// made the pipe readable (Linux: at a deadline; macOS: at any stop). Then `kova_sys_pipe_read`
-// reads it, never waiting past the stop, and gives `read`'s result: bytes, 0 at the end, or -1
-// with `errno` set, `EAGAIN` or `EINTR` for none yet, after which the caller waits again through
-// the stop; or -1 with `*stopped` the stop's reason if it came first.
-KOVA_SYS bool kova_sys_pipe_stoppable(const struct kova_stop *stop);
-KOVA_SYS ssize_t kova_sys_pipe_read(int fd, void *into, size_t count, const struct kova_stop *stop, uint8_t *stopped);
+// ── Subjects an OS may lack ─────────────────────────────────────────────────────────────────
+// What `core/` asks of the terminal, signals and the disk. Every OS defines each: one that has the
+// subject, in the subject's own file; one that lacks it, with the answer that ends each comment here.
+// The disk's calls that take the runtime's strings, and the environment's, are in `core/files.h`, by
+// the same rule.
+struct kova_world;
+
+// The terminal: puts back the mode a `tty::Terminal` changed. Every exit that skips drops calls it, a
+// panic before it prints, so its message reads as the terminal showed it before; from a fault's
+// handler too, so with no lock or allocation. No terminal: does nothing.
+KOVA_SYS void kova_tty_put_back(void);
+
+// Signals. A stop that `std::Stop.on` made has happened, or is dropped: it holds no signal any more.
+// Does nothing for any other stop, or NULL. No signals: does nothing.
+KOVA_SYS void kova_signals_let_go(struct kova_stop *s);
+// The signal `number` came to `proc`, a process of the simulated world `w` (`struct kova_sim_proc`; NULL
+// for the world's own): requests every stop of it that lists the signal, and gives how many.
+// No signals: 0.
+KOVA_SYS int kova_signals_request_sim(struct kova_world *w, const void *proc, uint8_t number);
+// Whether a simulated process that has no stop for the signal `number` ignores it, as one of the OS
+// does by default; any other ends it. No signals: false.
+KOVA_SYS bool kova_signal_ignored_by_default(uint8_t number);
+
+// The disk. Closes `file`, a file, pipe or socket; a failure is ignored, as a drop can't report one.
+// No disk: does nothing.
+KOVA_SYS void kova_real_close(int32_t file);
+// The process `proc` of the simulated world `world` has ended: each `fs::Lock` it holds is let go of.
+// No disk: does nothing.
+KOVA_SYS void kova_fslock_proc_ends(const void *world, const void *proc);
+// Frees what the table of locks keeps only for reuse, before the checking heap counts what is
+// held. No disk: does nothing.
+KOVA_SYS void kova_fslocks_release_idle(void);
 
 // ── Development traces (`core/trace.h`) ────────────────────────────────────────────────────
 // `KOVA_SYS_PC_START`, `KOVA_SYS_PC_STOP`: the names a linker gives the bounds of the section

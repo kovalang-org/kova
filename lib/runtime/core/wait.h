@@ -301,6 +301,7 @@ static bool kova_park_note_source(struct kova_waiter *me, const struct kova_stop
 
 #ifdef KOVA_INTERNAL_IO_EPOLL
 static void kova_io_park_notified(struct kova_word_lock *lock, struct kova_waiter **subscription, const struct kova_stop *stop, const char *at);
+static void kova_io_park_until(int fd, uint32_t interests, unsigned *socket_waits, const struct kova_stop *stop, uint64_t until, const char *at);
 #endif
 
 // `kova_park_source` on this thread's transport. For sources and stops only;

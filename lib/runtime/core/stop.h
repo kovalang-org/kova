@@ -223,10 +223,9 @@ KOVA_RT uint8_t kova_os_stopped(void *stop, const char *at) {
     return (uint8_t)kova_stop_reason(stop);
 }
 
-// Defined by `wait.h`, `turns.h` and `signal.h`, which come after.
+// Defined by `wait.h` and `turns.h`, which come after.
 static void kova_stop_cancel(struct kova_stop *s, int reason, struct kova_world *w);
 static struct kova_world *kova_stop_requester(void);
-static void kova_signals_let_go(struct kova_stop *s);
 
 // `os::deadline(world, stop, ns)`: `io.within(d)`'s stop, which stops `ns` nanoseconds from
 // now on world `world`'s clock, the real OS's for NULL, and with `stop`, the stop of the

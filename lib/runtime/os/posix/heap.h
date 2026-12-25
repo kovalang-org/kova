@@ -25,7 +25,7 @@ size_t kova__mi_usable_size(const void *p);
 #define posix_memalign(p, alignment, n) kova__mi_posix_memalign((p), (alignment), (n))
 // The C library's calls that hand back a block of its heap for the caller to free, which `free`
 // here would give to mimalloc: a use doesn't compile. `realpath` with no buffer is one too; the
-// checking heap's wrapper takes the path through a buffer (`checked_heap.h`), and `getcwd` is
+// checking heap's wrapper takes the path through a buffer (`os/posix/checked_heap.h`), and `getcwd` is
 // called with a buffer alone. Their headers come first, so the declarations there aren't uses.
 #pragma GCC poison strdup strndup wcsdup getline getdelim asprintf vasprintf scandir open_memstream tempnam
 #pragma GCC poison aligned_alloc reallocarray valloc

@@ -1,5 +1,5 @@
-// Linux's thin primitives (`os/sys.h`). Included after the checking heap (`core/checked_heap.h`),
-// so what allocates here allocates through it when it is on.
+// Linux's thin primitives (`os/sys.h`, `os/posix/sys.h`). Included after the checking heap
+// (`core/checked_heap.h`), so what allocates here allocates through it when it is on.
 #ifndef KOVA_LINUX_SYS_H
 #define KOVA_LINUX_SYS_H
 
