@@ -94,6 +94,8 @@ struct Assigned {
     act_start: List<u32>,
     block_regs: List<u64>,
     unfit: List<u32>,
+    // By global: the next of those that share its slot, itself if none does.
+    ring: List<u32>,
     calls: List<u32>,
     rare: List<bool>,
     asks: List<bool>,
@@ -559,6 +561,9 @@ fn (a: mut Assigned)->place_globals(m: Input, b: Body, l: Live) {
         let g = usize(a.order[ix].g)
         let v: u32 = l.globals[g]
         let vi = usize(v)
+        if a.home[vi] != NO_PREG {
+            continue
+        }
         let bi = usize(m.bank[vi])
         let candidates: ?u64 = a.candidates(m, b, l, g, bi, v)
         if candidates == null {
@@ -586,22 +591,110 @@ fn (a: mut Assigned)->place_globals(m: Input, b: Body, l: Live) {
                 continue
             }
         }
-        let r: u8 = a.hint(g, candidates, b.clobbers)
-        a.home[vi] = r
-        a.kept |= reg_bit(r) & ~b.clobbers
-        for ix2 in usize(a.by_global_start[g])..<usize(a.by_global_start[g + 1]) {
-            let x = usize(a.by_global[ix2])
-            let seg: Segment = l.segs[x]
-            let k = usize(a.seg_block[x])
-            if seg.is_through(l.cfg, k) {
-                a.through_count[k][bi] += 1
-                a.through_mask[k] |= reg_bit(r)
-                continue
+        // The value a jump makes of this one, or this one of it, gets the same
+        // register, so that jump needs no move.
+        let mate: u32 = l.mate[g].g
+        if mate != NONE && !a.meets(l, g, usize(mate), false) {
+            let other: u32 = l.globals[usize(mate)]
+            if a.home[usize(other)] == NO_PREG && !l.remat[usize(other)] {
+                let shared: u64 = candidates & (a.candidates(m, b, l, usize(mate), bi, other) ?? 0)
+                if shared != 0 {
+                    let r: u8 = a.hint(g, shared, b.clobbers)
+                    a->take(m, b, l, g, bi, v, r)
+                    a->take(m, b, l, usize(mate), bi, other, r)
+                    continue
+                }
             }
-            a->partial(k, seg, r)
-            for at in usize(seg.start / 4)..<(usize(seg.end / 4) + 1) {
-                a->raise_load(m, k, at, bi, v)
+        }
+        a->take(m, b, l, g, bi, v, a.hint(g, candidates, b.clobbers))
+    }
+}
+
+// Let globals without a register share a slot: one and the value it is joined
+// to most, with what each already shares, if no point needs two of them. So
+// whatever writes the slot, a jump into a parameter's block or a store after a
+// definition, does so where only its own value is still to be read.
+fn (a: mut Assigned)->share_slots(l: Live, count: usize) {
+    fit(mut a.ring, count, 0)
+    for g in 0..<count {
+        a.ring[g] = u32(g)
+    }
+    for g in a.unfit {
+        let mate: u32 = l.mate[usize(g)].g
+        if mate == NONE || !a.in_slot(l, g) || !a.in_slot(l, mate) || !a.can_share(l, g, mate) {
+            continue
+        }
+        // Two rings become one.
+        let next: u32 = a.ring[usize(g)]
+        a.ring[usize(g)] = a.ring[usize(mate)]
+        a.ring[usize(mate)] = next
+    }
+}
+
+fn (a: Assigned).in_slot(l: Live, g: u32) bool {
+    let v = usize(l.globals[usize(g)])
+    return a.home[v] == NO_PREG && !l.remat[v]
+}
+
+// Whether no point needs a value of `x`'s ring and one of `y`'s, another ring.
+fn (a: Assigned).can_share(l: Live, x: u32, y: u32) bool {
+    var p: u32 = x
+    for {
+        var q: u32 = y
+        for {
+            if p == q || a.meets(l, usize(p), usize(q), true) {
+                return false
             }
+            q = a.ring[usize(q)]
+            if q == y {
+                break
+            }
+        }
+        p = a.ring[usize(p)]
+        if p == x {
+            return true
+        }
+    }
+}
+
+// Whether globals `x` and `y` are live at one point. In a slot (`stored`), the
+// instruction that reads one last may define the other: it loads its input
+// before and stores its result after.
+fn (a: Assigned).meets(l: Live, x: usize, y: usize, stored: bool) bool {
+    let xs: []u32 = a.by_global[usize(a.by_global_start[x])..<usize(a.by_global_start[x + 1])]
+    let ys: []u32 = a.by_global[usize(a.by_global_start[y])..<usize(a.by_global_start[y + 1])]
+    var i: usize = 0
+    var j: usize = 0
+    for i < xs.len() && j < ys.len() {
+        let p: Segment = l.segs[usize(xs[i])]
+        let q: Segment = l.segs[usize(ys[j])]
+        if p.end < q.start || (stored && p.end == q.start) {
+            i += 1
+        } else if q.end < p.start || (stored && q.end == p.start) {
+            j += 1
+        } else {
+            return true
+        }
+    }
+    return false
+}
+
+// Give global `g`, value `v` of bank `bi`, register `r`.
+fn (a: mut Assigned)->take(m: Input, b: Body, l: Live, g: usize, bi: usize, v: u32, r: u8) {
+    a.home[usize(v)] = r
+    a.kept |= reg_bit(r) & ~b.clobbers
+    for ix in usize(a.by_global_start[g])..<usize(a.by_global_start[g + 1]) {
+        let x = usize(a.by_global[ix])
+        let seg: Segment = l.segs[x]
+        let k = usize(a.seg_block[x])
+        if seg.is_through(l.cfg, k) {
+            a.through_count[k][bi] += 1
+            a.through_mask[k] |= reg_bit(r)
+            continue
+        }
+        a->partial(k, seg, r)
+        for at in usize(seg.start / 4)..<(usize(seg.end / 4) + 1) {
+            a->raise_load(m, k, at, bi, v)
         }
     }
 }
@@ -686,6 +779,7 @@ fn (a: mut Assigned)->assign(m: Input, b: Body, l: Live) {
     a.found_calls = false
     a->place_globals(m, b, l)
     a->place_rare(m, b, l, n, count)
+    a->share_slots(l, count)
     a.acts->clear()
     fit(mut a.act_start, n + 1, 0)
     fit(mut a.block_regs, n, 0)
@@ -739,6 +833,7 @@ fn Assigned.new() Assigned {
         act_start: List<u32>.new(),
         block_regs: List<u64>.new(),
         unfit: List<u32>.new(),
+        ring: List<u32>.new(),
         calls: List<u32>.new(),
         rare: List<bool>.new(),
         asks: List<bool>.new(),
@@ -772,6 +867,7 @@ fn (x: mut Assigned)->retain(r: mut Retain) {
     keep(mut x.act_start, 4, mut r)
     keep(mut x.block_regs, 8, mut r)
     keep_pushed(mut x.unfit, 4, 0, mut r)
+    keep(mut x.ring, 4, mut r)
     keep_pushed(mut x.calls, 4, 0, mut r)
     keep(mut x.rare, 1, mut r)
     keep(mut x.asks, 1, mut r)

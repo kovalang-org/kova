@@ -402,6 +402,15 @@ struct Segment {
     end: u32,
 }
 
+// The value a global is joined to by the jump that runs most often of those
+// that pass one as the other: a loop's variable and its next value.
+struct Mate {
+    weight: u64,
+    g: u32,
+}
+
+const NO_MATE: Mate = Mate{ weight: 0, g: NONE }
+
 struct Live {
     cfg: Cfg,
     def_at: List<u32>,
@@ -418,6 +427,7 @@ struct Live {
     side: List<bool>,
     rank: List<u32>,
     weight: List<u64>,
+    mate: List<Mate>,
     gen: List<u64>,
     live_in: List<u64>,
     out: List<u64>,
@@ -562,6 +572,14 @@ fn (l: mut Live)->weigh_blocks(m: Input, b: Body) bool {
     return separate
 }
 
+fn join_values(mates: mut []Mate, x: u32, y: u32, weight: u64) {
+    for pair in [[x, y], [y, x]] {
+        if weight > mates[usize(pair[0])].weight {
+            mates[usize(pair[0])] = Mate{ weight: weight, g: pair[1] }
+        }
+    }
+}
+
 fn read_at(at: usize) u32 {
     return u32(at * 4)
 }
@@ -580,8 +598,11 @@ fn join_bits(out: mut []u64, from: []u64) {
     }
 }
 
-fn (i: Row).reuse_end(uses: []Use, j: usize, two_address: bool) bool {
-    if j != 0 || !two_address || !i.reuses_first() || uses[0].fixed != NO_PREG {
+// Whether the result may take the register of input `j`, read here last. The
+// operations that x86-64 makes in their first input's register each read it
+// before they write their result on arm64 too, whatever they expand to.
+fn (i: Row).reuse_end(uses: []Use, j: usize) bool {
+    if j != 0 || !i.reuses_first() || uses[0].fixed != NO_PREG {
         return false
     }
     let first: u32 = uses[0].value
@@ -688,6 +709,8 @@ fn (l: mut Live)->analyze(m: Input, b: Body) bool {
             l.weight[g] = bw[usize(l.def_block[v])]
         }
     }
+    fit(mut l.mate, count, NO_MATE)
+    paint(mut l.mate[0..<count], NO_MATE)
     fit(mut l.gen, n * words, 0)
     paint(mut l.gen[0..<(n * words)], 0)
     for k in 0..<n {
@@ -709,6 +732,9 @@ fn (l: mut Live)->analyze(m: Input, b: Body) bool {
                 if g == NONE {
                     continue
                 }
+                if j < usize(params.size) && !itself && l.gid[param] != NONE {
+                    join_values(mut l.mate, l.gid[param], g, weight)
+                }
                 if !itself {
                     l.weight[usize(g)] = plus_sat(l.weight[usize(g)], weight)
                 }
@@ -725,7 +751,7 @@ fn (l: mut Live)->analyze(m: Input, b: Body) bool {
         }
     }
     l->solve(words)
-    l->segments(m, b, words, count)
+    l->segments(m, words, count)
     return true
 }
 
@@ -763,7 +789,7 @@ fn (l: mut Live)->solve(words: usize) {
     }
 }
 
-fn (l: mut Live)->segments(m: Input, b: Body, words: usize, count: usize) {
+fn (l: mut Live)->segments(m: Input, words: usize, count: usize) {
     let n: usize = l.cfg.ids.len()
     fit(mut l.seg_start, n + 1, 0)
     fit(mut l.last, count, 0)
@@ -785,7 +811,7 @@ fn (l: mut Live)->segments(m: Input, b: Body, words: usize, count: usize) {
                 let g: u32 = l.gid[usize(uses[j].value)]
                 if g != NONE {
                     var pos: u32 = write_at(at)
-                    if i.reuse_end(uses, j, b.two_address) {
+                    if i.reuse_end(uses, j) {
                         pos -= 1
                     }
                     l.last[usize(g)] = math::max(l.last[usize(g)], pos)
@@ -926,6 +952,7 @@ fn Live.new() Live {
         side: List<bool>.new(),
         rank: List<u32>.new(),
         weight: List<u64>.new(),
+        mate: List<Mate>.new(),
         gen: List<u64>.new(),
         live_in: List<u64>.new(),
         out: List<u64>.new(),
@@ -951,6 +978,7 @@ fn (x: mut Live)->retain(r: mut Retain) {
     keep(mut x.side, 1, mut r)
     keep(mut x.rank, 4, mut r)
     keep(mut x.weight, 8, mut r)
+    keep(mut x.mate, 16, mut r)
     keep(mut x.gen, 8, mut r)
     keep(mut x.live_in, 8, mut r)
     keep(mut x.out, 8, mut r)

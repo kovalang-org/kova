@@ -235,26 +235,33 @@ test "allocation checks that a jump stores each argument into its parameter's sl
 test "allocation checks that a jump passing a parameter in its slot back to itself needs no store" {
     for isa in TEST_ISAS {
         let r: u8 = isa.test_regs().r0
-        // entry: x = 7; jump loop(x). loop(p): jump loop(p), p in slot 0.
-        var f: Planned = isa.planned(2, [0, 1], [0, 2], [NO_RUN, [1, 1]])
+        // entry: x = 7; jump loop(x). loop(p): read p; jump loop(p), p in slot 0.
+        var f: Planned = isa.planned(2, [0, 1, 1], [0, 2], [NO_RUN, [1, 1]])
         f->row(0, Op.Imm{ bits: 7 }, NO_RUN, 0)
         f->row(0, Op.Jump{ to: to(1) }, [0, 1], null)
-        f->row(1, Op.Jump{ to: to(1) }, [1, 1], null)
+        f->row(1, Op.HashSeed, [1, 1], null)
+        f->row(1, Op.Jump{ to: to(1) }, [2, 1], null)
         f->plan(
             [
                 point(NO_RUN, NO_RUN, r),
                 point(NO_RUN, [0, 1], NO_PREG),
+                point([1, 1], NO_RUN, NO_PREG),
                 point(NO_RUN, NO_RUN, NO_PREG),
             ],
-            [r, r],
+            [r, r, r],
             [1],
-            [EditKind.Argument.edit(r, 0)],
+            [EditKind.Argument.edit(r, 0), EditKind.Reload.edit(r, 0)],
             [NO_PARAM_HOME, ParamHome{ kind: HomeKind.Slot, data: 0 }],
         )
         f->expect_check(null)
         // Another value passed there is stored.
+        f.m.operands[2].value = ValueId{ index: 0 }
+        f->expect_check(AllocationFault.WrongOperand)
+        // Unless nothing loads the slot.
+        f.x.scan.points[2].before = NO_SPAN
+        f.x.scan.edits->keep_first(1)
         f.m.operands[1].value = ValueId{ index: 0 }
-        f->expect_check(AllocationFault.InvalidSpill)
+        f->expect_check(null)
     }
 }
 
@@ -1145,4 +1152,195 @@ test "full mode keeps every value of random bodies where it is read" {
             testing::expect(x.scan.stores_only_what_it_loads())
         }
     }
+}
+
+// A loop of `n` variables, the first a counter, each turn's next values made from the variables
+// and each other so that none is needed with the variable it follows, then an exit that takes them
+// out: they are read in two blocks. `old`: that exit takes the variables instead. `calls`: each turn calls before it
+// reads the variables and after it made the next values.
+fn (isa: Isa).loop_with_late_exit(n: u32, calls: bool, old: bool) Planned {
+    // Values: the variables, what follows the loop, the entry's, the next ones, then `x`.
+    let vars: u32 = 0
+    let after: u32 = n
+    let first: u32 = 2 * n
+    let next: u32 = 3 * n
+    let x: u32 = 4 * n
+    let none: [2]u32 = NO_RUN
+    var f: Planned = isa.planned(
+        usize(4 * n + 1),
+        [],
+        [],
+        [none, [vars, n], none, none, none, none, [after, n]],
+    )
+    f->start(0)
+    for i in 0..<n {
+        f->append(0, Op.Imm{ bits: u64(i) + 1 }, [], first + i)
+    }
+    f->append(0, Op.Jump{ to: to(1) }, run_of(first, n), null)
+    f->start(1)
+    f->append(1, Op.Branch{ yes: to(2), no: to(5), cmp: null }, [vars], null)
+    f->start(2)
+    f->clobber(calls)
+    f->append(2, Op.HashSeed, [vars + 1], x)
+    f->append(2, Op.AluImm{ kind: Alu.Sub, value: 1 }, [vars], next)
+    var last: u32 = x
+    for i in 1..<n {
+        var read: u32 = vars + i + 1
+        if i + 1 == n {
+            read = next + 1
+        }
+        f->append(2, Op.Alu{ kind: Alu.Add }, [read, last], next + i)
+        last = next + i
+    }
+    f->clobber(calls)
+    f->append(2, Op.Branch{ yes: to(3), no: to(4), cmp: null }, [last], null)
+    f->start(3)
+    f->append(3, Op.Jump{ to: to(1) }, run_of(next, n), null)
+    f->start(4)
+    var out: u32 = next
+    if old {
+        out = vars
+    }
+    f->append(4, Op.Jump{ to: to(6) }, run_of(out, n), null)
+    f->start(5)
+    f->append(5, Op.Jump{ to: to(6) }, run_of(vars, n), null)
+    f->start(6)
+    f->append(6, Op.Ret{ record: null }, run_of(after, n), null)
+    return f
+}
+
+test "a load isn't taken from a register that holds what its slot held before a store" {
+    var c = SpillCopies{ live: 0, slots: [64]u32.filled(0) }
+    // Two values share slot 0: the first is loaded, the second stored.
+    var load: Edit = EditKind.Reload.edit(1, 0)
+    c->edit(mut load)
+    var store: Edit = EditKind.Spill.edit(2, 0)
+    c->edit(mut store)
+    load = EditKind.Reload.edit(3, 0)
+    c->edit(mut load)
+    testing::expect(load.same_edit(EditKind.Move.edit(3, 2)))
+}
+
+test "allocation checks what a shared slot holds where two paths meet" {
+    for isa in TEST_ISAS {
+        let r: u8 = isa.test_regs().r0
+        // entry: x = 7; jump head(x). head(p): branch other, last.
+        // other: y = 8; branch last. last: read p; ret. y is stored in p's slot.
+        var f: Planned = isa.planned(3, [0, 1], [0, 2, 3, 5], [NO_RUN, [1, 1], NO_RUN, NO_RUN])
+        f->row(0, Op.Imm{ bits: 7 }, NO_RUN, 0)
+        f->row(0, Op.Jump{ to: to(1) }, [0, 1], null)
+        f->row(1, Op.Branch{ yes: to(2), no: to(3), cmp: null }, NO_RUN, null)
+        f->row(2, Op.HashSeed, NO_RUN, 2)
+        f->row(2, Op.Branch{ yes: to(3), no: to(3), cmp: null }, NO_RUN, null)
+        f->row(3, Op.Ret{ record: null }, [1, 1], null)
+        f->plan(
+            [
+                point(NO_RUN, NO_RUN, r),
+                point(NO_RUN, [0, 1], NO_PREG),
+                point(NO_RUN, NO_RUN, NO_PREG),
+                point(NO_RUN, [2, 1], r),
+                point(NO_RUN, NO_RUN, NO_PREG),
+                point([1, 1], NO_RUN, NO_PREG),
+            ],
+            [r, r],
+            [1],
+            [EditKind.Argument.edit(r, 0), EditKind.Reload.edit(r, 0), EditKind.Spill.edit(r, 0)],
+            [NO_PARAM_HOME, ParamHome{ kind: HomeKind.Slot, data: 0 }, NO_PARAM_HOME],
+        )
+        f->expect_check(AllocationFault.UnwrittenSpill)
+        f.x.scan.points[3].after = NO_SPAN
+        f->expect_check(null)
+    }
+}
+
+fn (f: mut Planned)->start(block: usize) {
+    testing::expect(f.m.blocks.len() == block)
+    f.m.blocks->push(u32(f.m.insts.len()))
+}
+
+fn (f: mut Planned)->append(block: u32, op: Op, reads: []u32, dst: ?u32) {
+    let start = u32(f.m.operands.len())
+    for v in reads {
+        f.m.operands->push(Operand{ value: ValueId{ index: v }, .. })
+    }
+    f->row(block, op, [start, u32(reads.len())], dst)
+}
+
+fn (f: mut Planned)->clobber(calls: bool) {
+    if calls {
+        f->append(2, call_op(), [], null)
+        f.m.insts[f.m.insts.len() - 1].clobbers = f.m.env().call_clobbers
+    }
+}
+
+fn run_of(start: u32, n: u32) List<u32> {
+    var out = List<u32>.new()
+    for v in start..<(start + n) {
+        out->push(v)
+    }
+    return out
+}
+
+// The edits of the loop's jump back to its header: loads, and stores and moves.
+fn (f: Planned).back_edge_edits() [2]u32 {
+    var n: [2]u32 = [0, 0]
+    for at, row in f.m.insts {
+        if row.block.index == 3 {
+            n[0] += f.x.scan.points[at].before.size
+            n[1] += f.x.scan.points[at].after.size
+        }
+    }
+    return n
+}
+
+test "a loop's next values are made in its variables' registers or slots though an exit takes them too" {
+    for isa in TEST_ISAS {
+        let env: abi::RegEnv = isa.env_of()
+        for n in 3..<8 {
+            var f: Planned = isa.loop_with_late_exit(u32(n), false, false)
+            testing::expect(f.x->allocate(f.m, 0, Mode.Full) == Outcome.Full)
+            testing::expect(f.x.check(f.m).error == null)
+            testing::expect(f.x.scan.slots.len() == 0)
+            testing::expect(f.back_edge_edits() == [0, 0])
+            // The exit that takes the variables needs both at once.
+            f = isa.loop_with_late_exit(u32(n), false, true)
+            testing::expect(f.x->allocate(f.m, 0, Mode.Full) == Outcome.Full)
+            testing::expect(f.x.check(f.m).error == null)
+            testing::expect(f.back_edge_edits() != [0, 0])
+        }
+        // None that a call keeps.
+        var stores: usize = 0
+        for n in 3..<9 {
+            var f: Planned = isa.loop_with_late_exit(u32(n), true, false)
+            testing::expect(f.x->allocate(f.m, env.preserved(), Mode.Full) == Outcome.Full)
+            testing::expect(f.x.check(f.m).error == null)
+            testing::expect(f.back_edge_edits() == [0, 0])
+            stores += f->refuse_wrong_stores()
+        }
+        testing::expect(stores > 10)
+    }
+}
+
+// Each store of a value into its variable's slot, left out or made in another's, is refused.
+// How many there are.
+fn (f: mut Planned)->refuse_wrong_stores() usize {
+    let shared: List<u32> = f.x.scan.shared_slots(f.m)
+    var stores: usize = 0
+    for j in 0..<f.x.scan.edits.len() {
+        let e: Edit = f.x.scan.edits[j]
+        if e.kind != EditKind.Spill || shared[usize(e.data)] >= UNREAD {
+            continue
+        }
+        stores += 1
+        f.x.scan.edits[j] = EditKind.Move.edit(e.a, u32(e.a))
+        testing::expect(f.x.check(f.m).error != null)
+        for slot, k in shared {
+            if k < UNREAD && u32(slot) != e.data {
+                f.x.scan.edits[j] = EditKind.Spill.edit(e.a, u32(slot))
+                testing::expect(f.x.check(f.m).error != null)
+            }
+        }
+        f.x.scan.edits[j] = e
+    }
+    return stores
 }

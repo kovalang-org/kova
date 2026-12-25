@@ -2,10 +2,11 @@
 //! control flow and refuses a plan whose registers don't hold what each
 //! instruction reads. Register states flow along every edge (exits
 //! included) to a fixed point; a jump renames each argument to its
-//! parameter. A spill slot holds only its own value: a reload is checked
-//! against the slot's one write. Every register written is in the set the
-//! prologue saves from, and a value is read and made in registers of its own
-//! class. Development checks run it on every body.
+//! parameter. A spill slot of one value is written once, and a reload is
+//! checked against that write; what a slot of several values holds flows along
+//! the edges as a register's contents do. Every register written is in the set
+//! the prologue saves from, and a value is read and made in registers of its
+//! own class. Development checks run it on every body.
 
 import std
 import kova_compiler::abi
@@ -57,15 +58,28 @@ fn unknown_regs() Regs {
 }
 
 // The checker's flow: each block's merged entry state and a work queue.
+// `held`: by block, what each of `shared` slots holds; `NONE` for unknown.
 struct RegFlow {
     states: List<?Regs>,
+    shared: usize,
+    held: List<u32>,
     queued: List<bool>,
     queue: List<u32>,
 }
 
-fn (f: mut RegFlow)->into(k: u32, regs: Regs) {
+fn (f: mut RegFlow)->into(k: u32, regs: Regs, held: []u32) {
     let at = usize(k)
     var changed = false
+    let known: bool = f.states[at] != null
+    let entry: mut []u32 = mut f.held[(at * f.shared)..<((at + 1) * f.shared)]
+    for j in 0..<held.len() {
+        if !known {
+            entry[j] = held[j]
+        } else if entry[j] != NONE && entry[j] != held[j] {
+            entry[j] = NONE
+            changed = true
+        }
+    }
     let old: ?Regs = f.states[at]
     if old != null {
         var merged: Regs = old
@@ -119,6 +133,11 @@ pub fn (x: Allocator).check(m: Func) !AllocationFault {
             written[j] = SpillWrite{ inst: first, edit: 0, entry: true }
         }
     }
+    let shared: List<u32> = s.shared_slots(m)
+    var count: usize = 0
+    for k in shared {
+        count += usize(k < UNREAD)
+    }
     // MIR block layout is not execution order. Index writes at the owning
     // definition, then check local edit order and replay the writes.
     let env: abi::RegEnv = m.env()
@@ -169,6 +188,9 @@ pub fn (x: Allocator).check(m: Func) !AllocationFault {
             }
             let slot = usize(e.data)
             let d: ?Operand = i.dst
+            if d != null && q.def != NO_PREG && slot < shared.len() && shared[slot] != NONE {
+                continue
+            }
             if (
                 d == null
                 || q.def == NO_PREG
@@ -186,6 +208,8 @@ pub fn (x: Allocator).check(m: Func) !AllocationFault {
     let n: usize = c.ids.len()
     var flow = RegFlow{
         states: List<?Regs>.filled(n, null),
+        shared: count,
+        held: List<u32>.filled(n * count, NONE),
         queued: List<bool>.filled(n, false),
         queue: List<u32>.new(),
     }
@@ -204,6 +228,7 @@ pub fn (x: Allocator).check(m: Func) !AllocationFault {
     }
     // The slots saved so far in the block being replayed.
     var saved = List<u32>.new()
+    var held = List<u32>.filled(count, NONE)
     var head: usize = 0
     for head < flow.queue.len() {
         let k = usize(flow.queue[head])
@@ -212,21 +237,46 @@ pub fn (x: Allocator).check(m: Func) !AllocationFault {
         let entry: ?Regs = flow.states[k]
         var regs: Regs = entry ?? unknown_regs()
         saved->clear()
+        for j in 0..<count {
+            held[j] = flow.held[k * count + j]
+        }
         for at in usize(c.first[k])..<usize(c.end[k]) {
             let i: Inst = m.insts[at]
             let q: Point = s.points[at]
             var passed: u32 = 0
             if i.dst != null && q.def == NO_PREG {
-                try x.check_edits(m, mut regs, written, mut saved, at, q.after, true, mut passed)
+                try x.check_edits(
+                    m,
+                    mut regs,
+                    written,
+                    shared,
+                    mut held,
+                    mut saved,
+                    at,
+                    q.after,
+                    true,
+                    mut passed,
+                )
                 continue
             }
-            try x.check_edits(m, mut regs, written, mut saved, at, q.before, false, mut passed)
+            try x.check_edits(
+                m,
+                mut regs,
+                written,
+                shared,
+                mut held,
+                mut saved,
+                at,
+                q.before,
+                false,
+                mut passed,
+            )
             let inputs: []u8 = s.uses[usize(i.src.start)..<i.src.end()]
             let params: Span = m.param_run(i)
             let operands: []Operand = m.uses(i)
             for j in 0..<operands.len() {
                 let u: Operand = operands[j]
-                if passes_itself(s.homes, params, u.value.index, j) {
+                if s.stays_in_slot(shared, held, params, u.value.index, j) {
                     continue
                 }
                 let r: u8 = inputs[j]
@@ -285,13 +335,24 @@ pub fn (x: Allocator).check(m: Func) !AllocationFault {
                 }
                 regs.of[usize(r)] = NONE
                 if exit != null {
-                    flow->into(c.index[usize(exit.index)], regs)
+                    flow->into(c.index[usize(exit.index)], regs, held)
                 }
                 regs.of[usize(r)] = d.value.index
             } else if exit != null {
-                flow->into(c.index[usize(exit.index)], regs)
+                flow->into(c.index[usize(exit.index)], regs, held)
             }
-            try x.check_edits(m, mut regs, written, mut saved, at, q.after, true, mut passed)
+            try x.check_edits(
+                m,
+                mut regs,
+                written,
+                shared,
+                mut held,
+                mut saved,
+                at,
+                q.after,
+                true,
+                mut passed,
+            )
             let op: Op = i.op
             match op {
                 Op.Jump => {
@@ -299,10 +360,21 @@ pub fn (x: Allocator).check(m: Func) !AllocationFault {
                     // is the parameter.
                     for p in 0..<usize(params.size) {
                         let h: ParamHome = s.homes[usize(params.start) + p]
-                        if h.kind == HomeKind.Slot {
+                        if h.kind == HomeKind.Slot && shared[usize(h.data)] != NONE {
+                            // Stored there by this jump, or there before.
+                            if !s.stays_in_slot(shared, held, params, operands[p].value.index, p) {
+                                return AllocationFault.InvalidSpill
+                            }
+                        } else if h.kind == HomeKind.Slot {
                             if (
                                 (passed & (1 << u32(p))) == 0
-                                && !passes_itself(s.homes, params, operands[p].value.index, p)
+                                && !s.stays_in_slot(
+                                    shared,
+                                    held,
+                                    params,
+                                    operands[p].value.index,
+                                    p,
+                                )
                             ) {
                                 return AllocationFault.InvalidSpill
                             }
@@ -317,25 +389,89 @@ pub fn (x: Allocator).check(m: Func) !AllocationFault {
                         let h: ParamHome = s.homes[usize(params.start) + p]
                         if h.kind == HomeKind.Reg {
                             regs.of[usize(h.data)] = params.start + u32(p)
+                        } else if h.kind == HomeKind.Slot && shared[usize(h.data)] < UNREAD {
+                            held[usize(shared[usize(h.data)])] = params.start + u32(p)
                         }
                     }
-                    flow->into(c.index[usize(op.to.index)], regs)
+                    flow->into(c.index[usize(op.to.index)], regs, held)
                 }
                 Op.Branch => {
-                    flow->into(c.index[usize(op.yes.index)], regs)
-                    flow->into(c.index[usize(op.no.index)], regs)
+                    flow->into(c.index[usize(op.yes.index)], regs, held)
+                    flow->into(c.index[usize(op.no.index)], regs, held)
                 }
                 Op.Switch => {
                     let sw: Switch = m.switches[usize(op.id)]
                     for case in m.switch_cases[usize(sw.cases.start)..<sw.cases.end()] {
-                        flow->into(c.index[usize(case.to.index)], regs)
+                        flow->into(c.index[usize(case.to.index)], regs, held)
                     }
-                    flow->into(c.index[usize(sw.default.index)], regs)
+                    flow->into(c.index[usize(sw.default.index)], regs, held)
                 }
                 _ => {}
             }
         }
     }
+}
+
+// Whether the jump to the block of `params` finds `value`, its argument `j`, in
+// that parameter's slot already: only jumps to its block write a slot of its
+// own; `held` tells of a shared one.
+fn (s: Scan).stays_in_slot(shared: []u32, held: []u32, params: Span, value: u32, j: usize) bool {
+    if j >= usize(params.size) {
+        return false
+    }
+    let p: u32 = params.start + u32(j)
+    let home: ParamHome = s.homes[usize(p)]
+    if home.kind != HomeKind.Slot {
+        return false
+    }
+    let k: u32 = shared[usize(home.data)]
+    if k == NONE {
+        return value == p
+    }
+    return k == UNREAD || held[usize(k)] == value
+}
+
+// Instead of a number, for a parameter's slot that no edit loads: what it
+// holds doesn't matter, and a store to it may be missing
+// (`Scan.drop_unread_spills`).
+const UNREAD: u32 = NONE - 1
+
+// By slot: its number among those that several values share, `UNREAD`, or
+// `NONE`. One that is shared is a parameter's, and holds another parameter
+// too, or a value stored after its definition.
+fn (s: Scan).shared_slots(m: Func) List<u32> {
+    var out = List<u32>.filled(s.slots.len(), NONE)
+    var param = List<bool>.filled(s.slots.len(), false)
+    var shared = List<bool>.filled(s.slots.len(), false)
+    var read = List<bool>.filled(s.slots.len(), false)
+    for run in m.params {
+        for v in usize(run.start)..<run.end() {
+            let h: ParamHome = s.homes[v]
+            if h.kind == HomeKind.Slot && usize(h.data) < param.len() {
+                let slot = usize(h.data)
+                shared[slot] = param[slot] || usize(s.slots[slot]) != v
+                param[slot] = true
+            }
+        }
+    }
+    for e in s.edits {
+        let slot = usize(e.data)
+        if e.kind == EditKind.Reload && slot < read.len() {
+            read[slot] = true
+        } else if e.kind == EditKind.Spill && slot < shared.len() {
+            shared[slot] = shared[slot] || param[slot]
+        }
+    }
+    var count: u32 = 0
+    for slot in 0..<out.len() {
+        if param[slot] && !read[slot] {
+            out[slot] = UNREAD
+        } else if shared[slot] {
+            out[slot] = count
+            count += 1
+        }
+    }
+    return out
 }
 
 // Whether register `r` is one that values like `v` live in.
@@ -379,6 +515,8 @@ fn (x: Allocator).check_edits(
     m: Func,
     regs: mut Regs,
     written: []SpillWrite,
+    shared: []u32,
+    held: mut []u32,
     saved: mut List<u32>,
     at: usize,
     run: Span,
@@ -430,7 +568,14 @@ fn (x: Allocator).check_edits(
                 if slot >= written.len() {
                     return AllocationFault.InvalidSpill
                 }
-                // A slot holds only its own value: once saved, the rest of
+                if shared[slot] != NONE {
+                    regs.of[a] = held[usize(shared[slot])]
+                    if regs.of[a] == NONE {
+                        return AllocationFault.UnwrittenSpill
+                    }
+                    continue
+                }
+                // The slot holds only this value: once saved, the rest of
                 // the block reads it.
                 if !contains(saved, e.data) {
                     let write: SpillWrite = written[slot]
@@ -450,13 +595,23 @@ fn (x: Allocator).check_edits(
             }
             EditKind.Spill => {
                 let slot = usize(e.data)
-                if !after || slot >= s.slots.len() || regs.of[a] != s.slots[slot] {
+                if !after || slot >= s.slots.len() {
+                    return AllocationFault.InvalidSpill
+                }
+                if shared[slot] < UNREAD {
+                    held[usize(shared[slot])] = regs.of[a]
+                } else if shared[slot] == NONE && regs.of[a] != s.slots[slot] {
                     return AllocationFault.InvalidSpill
                 }
             }
             EditKind.Save => {
                 let slot = usize(e.data)
-                if after || slot >= s.slots.len() || regs.of[a] != s.slots[slot] {
+                if (
+                    after
+                    || slot >= s.slots.len()
+                    || shared[slot] != NONE
+                    || regs.of[a] != s.slots[slot]
+                ) {
                     return AllocationFault.InvalidSpill
                 }
                 saved->push(e.data)
@@ -470,22 +625,25 @@ fn (x: Allocator).check_edits(
                     return AllocationFault.InvalidSpill
                 }
                 let params: Span = m.param_run(inst)
-                let param: u32 = s.slots[slot]
-                if param < params.start || param >= params.end() {
+                var k: u32 = 0
+                for k < params.size {
+                    let h: ParamHome = s.homes[usize(params.start + k)]
+                    if h.kind == HomeKind.Slot && h.data == e.data {
+                        break
+                    }
+                    k += 1
+                }
+                if k == params.size {
                     return AllocationFault.InvalidSpill
                 }
-                let k: u32 = param - params.start
                 let once: u32 = 1 << k
-                let h: ParamHome = s.homes[usize(param)]
-                if (
-                    (passed & once) != 0
-                    || h.kind != HomeKind.Slot
-                    || h.data != e.data
-                    || regs.of[a] != m.uses(inst)[usize(k)].value.index
-                ) {
+                if (passed & once) != 0 || regs.of[a] != m.uses(inst)[usize(k)].value.index {
                     return AllocationFault.InvalidSpill
                 }
                 passed.* |= once
+                if shared[slot] < UNREAD {
+                    held[usize(shared[slot])] = regs.of[a]
+                }
             }
         }
     }

@@ -674,12 +674,15 @@ fn (x: Info).home(block: u32, full: bool) u8 {
     return x.reg
 }
 
-fn passes_itself(homes: []ParamHome, params: Span, value: u32, j: usize) bool {
+// Whether the jump to the block of `params` passes `value` as its parameter `j`
+// where it is: in the parameter's slot, which is the parameter itself or shares
+// its slot (`Assigned.share_slots`).
+fn (s: Scan).passes_in_place(params: Span, value: u32, j: usize) bool {
     if j >= usize(params.size) {
         return false
     }
-    let p = usize(params.start) + j
-    return usize(value) == p && homes[p].kind == HomeKind.Slot
+    let home: ParamHome = s.homes[usize(params.start) + j]
+    return home.kind == HomeKind.Slot && s.info[usize(value)].spill == home.data
 }
 
 fn (s: mut Scan)->transfer(params: Span, operands: []Use, start: usize) {
@@ -690,7 +693,7 @@ fn (s: mut Scan)->transfer(params: Span, operands: []Use, start: usize) {
         let home: ParamHome = s.homes[usize(params.start) + j]
         let r: u8 = s.uses[start + j]
         if home.kind == HomeKind.Slot {
-            if operands[j].value != params.start + u32(j) {
+            if s.info[usize(operands[j].value)].spill != home.data {
                 s->add(EditKind.Argument, r, home.data)
             }
         } else if home.kind == HomeKind.Reg && home.data != u32(r) {
@@ -778,7 +781,19 @@ fn (c: mut SpillCopies)->edit(e: mut Edit) {
                 e.* = Edit{ kind: EditKind.Move, a: a, data: u32(from) }
             }
         }
-        EditKind.Spill, EditKind.Save => c->set(a, data)
+        EditKind.Spill, EditKind.Save => {
+            // Another register may hold what the slot held before: the other
+            // of two values that share it.
+            var others: u64 = c.live
+            for others != 0 {
+                let k: u8 = low_bit(others)
+                others &= others - 1
+                if c.slots[usize(k)] == data {
+                    c.live &= ~reg_bit(k)
+                }
+            }
+            c->set(a, data)
+        }
         EditKind.Argument => c.live = 0
         EditKind.Move => c->move(a, u8(data))
         EditKind.Remat => c.live &= ~reg_bit(a)
@@ -992,13 +1007,19 @@ fn (s: mut Scan)->local(m: Input, b: Body, full: bool, l: Live, a: Assigned) boo
             s.info[v].remat = l.remat[v]
         }
         let count = usize(l.def_start[l.cfg.ids.len()])
-        for v in l.globals[0..<count] {
+        for g in 0..<count {
+            let v: u32 = l.globals[g]
             let x = usize(v)
             if a.home[x] != NO_PREG {
                 s.info[x].reg = a.home[x]
                 s.info[x].remat = false
-            } else if !s.info[x].remat {
-                s->spill(v)
+            } else if !s.info[x].remat && s.info[x].spill == NONE {
+                let slot: u32 = s->spill(v)
+                var other: u32 = a.ring[g]
+                for usize(other) != g {
+                    s.info[usize(l.globals[usize(other)])].spill = slot
+                    other = a.ring[usize(other)]
+                }
             }
         }
         for ps in m.params[0..<b.nb] {
@@ -1202,7 +1223,7 @@ fn (s: mut Scan)->local(m: Input, b: Body, full: bool, l: Live, a: Assigned) boo
         let start = usize(i.src.start)
         for j in 0..<operands.len() {
             let u: Use = operands[j]
-            if passes_itself(s.homes, params, u.value, j) {
+            if s.passes_in_place(params, u.value, j) {
                 s.uses[start + j] = 0
                 continue
             }
@@ -1220,7 +1241,7 @@ fn (s: mut Scan)->local(m: Input, b: Body, full: bool, l: Live, a: Assigned) boo
                 if (
                     prev.value == u.value
                     && prev.fixed == NO_PREG
-                    && !passes_itself(s.homes, params, prev.value, x)
+                    && !s.passes_in_place(params, prev.value, x)
                 ) {
                     dup = s.uses[start + x]
                     break
