@@ -29,7 +29,7 @@ static const char *kova_heap_line(void) {
 
 // Use the same panic note as regular panics, but no stdio or locks in a signal handler.
 __attribute__((noreturn)) static void kova_heap_signal_panic(const char *reason) {
-    if (__atomic_exchange_n(&kova_panicking, 1, __ATOMIC_SEQ_CST)) for (;;) pause();
+    kova_panic_begin();
     kova_panic_note(reason);
     kova_tty_put_back();
     kova_panic_line(reason, kova_heap_line());

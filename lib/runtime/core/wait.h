@@ -261,9 +261,9 @@ static void kova_park_note(struct kova_waiter *me, uint64_t until) {
         // A notify before kernel entry changes the expected word. The
         // absolute monotonic deadline includes time spent yielding the CPU.
         // On any return, including EINTR or EAGAIN, the caller rechecks.
-        const int saved = errno;
+        const struct kova_sys_c_error saved = kova_sys_c_error();
         kova_sys_address_wait_until(&me->note, KOVA_NOTE_PARKED, until);
-        errno = saved;
+        kova_sys_c_error_restore(saved);
     }
     kova_cpu_resume(cpu);
 }

@@ -149,7 +149,7 @@ struct kova_native_world { struct kova_io_words root; };
 KOVA_RT void *kova_native_test_world(uint64_t seed, const char *testdata) {
     const char *at = "the test runner";
     void *world = kova_os_sim_new(seed, at);
-    const int err = kova_testdata_load(world, testdata, at);
+    const kova_sys_error err = kova_testdata_load(world, testdata, at);
     if (err == 0) return world;
     fprintf(stderr, "could not load test data at `%s`: %s\n", testdata, kova_failure_text(kova_os_failure(err)));
     kova_os_sim_drop(world, at);

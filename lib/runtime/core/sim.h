@@ -601,7 +601,7 @@ KOVA_RT void kova_native_os_fill_entropy(void *world, const struct kova_native_m
     size_t count = bytes->count;
     if (count == 0) return;
     if (world == NULL) {
-        int e = kova_secure_fill(items, count);
+        const kova_sys_error e = kova_sys_entropy(items, count);
         if (e == 0) return;
         const char *call = KOVA_SYS_ENTROPY_CALL;
         char reason[320];

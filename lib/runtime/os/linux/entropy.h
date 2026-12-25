@@ -5,8 +5,8 @@
 KOVA_LIBC_3(entropy, ssize_t, getrandom, void *, size_t, unsigned int)
 
 // Neither a short read nor EINTR ends a fill. Zero progress is an I/O failure,
-// even if errno is stale. The hash seed has its own policy (`core.h`).
-KOVA_FN int kova_secure_fill(uint8_t *p, size_t n) {
+// even if errno is stale.
+KOVA_SYS kova_sys_error kova_sys_entropy(uint8_t *p, size_t n) {
     for (size_t done = 0; done < n;) {
         const size_t k = n - done < 256 ? n - done : 256;
         const ssize_t got = kova_entropy_getrandom(p + done, k, 0);

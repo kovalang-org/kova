@@ -33,7 +33,22 @@
 // Whether a panic is under way. A task panics on a thread of its own, and the first to
 // panic ends the process: another that panics meanwhile waits for that, so one panic is
 // printed.
-KOVA_STATE int kova_panicking;
+KOVA_STATE uint32_t kova_panicking;
+
+// The panics this thread has begun, while it is the one that prints.
+KOVA_STATE _Thread_local uint8_t kova_panics;
+
+// Before a panic's first word: a thread that isn't the first sleeps here for the process's end.
+// The first may panic again as it prints, as by a fault in the reason's bytes or in a signal
+// handler of the program's C: that panic is printed too, and a third ends the process at once,
+// since nobody else would. The count comes before the exchange, so a handler that interrupts the
+// two never sleeps on its own thread's panic.
+KOVA_FN void kova_panic_begin(void) {
+    if (kova_panics == 2) kova_sys_abort();
+    if (kova_panics++ == 1 || !__atomic_exchange_n(&kova_panicking, 1, __ATOMIC_SEQ_CST)) return;
+    kova_panics = 0;
+    for (;;) kova_sys_address_wait(&kova_panicking, 1);
+}
 
 // The panic this thread prints, if any, at `kova_panic_at`, and its reason until its line is
 // printed: one met near the end of the stack may overflow it as it prints, and `kova_on_fault`
@@ -49,15 +64,7 @@ KOVA_RT const char *kova_panic_path;
 // Writes the message of a panic to `kova_panic_path`, if it is set, in place of what it held,
 // as a signal handler may.
 __attribute__((unused)) static void kova_panic_note(const char *reason) {
-    if (kova_panic_path == NULL) return;
-    const int fd = open(kova_panic_path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
-    if (fd < 0) return;
-    for (size_t done = 0, n = strlen(reason); done < n;) {
-        const ssize_t k = write(fd, reason + done, n - done);
-        if (k <= 0) break;
-        done += (size_t)k;
-    }
-    close(fd);
+    if (kova_panic_path != NULL) kova_sys_note(kova_panic_path, reason);
 }
 
 // Development runtime variants define `KOVA_TRACE` and include `trace.h`.
@@ -129,7 +136,7 @@ KOVA_FN void kova_panic_line(const char *reason, const char *at) {
 // Stops the program: a check that failed, or `panic("reason")`, the panic a writer asks for.
 // A development build prints the stack trace after the panic's line.
 KOVA_RT_COLD kova_panic(const char *reason, const char *at) {
-    if (__atomic_exchange_n(&kova_panicking, 1, __ATOMIC_SEQ_CST)) for (;;) pause();
+    kova_panic_begin();
     kova_panic_reason = reason;
     kova_panic_at = at;
     kova_panic_note(reason);
@@ -583,7 +590,7 @@ __attribute__((noreturn, unused)) static void kova_panic_overflow(void) {
 #ifdef KOVA_TRACE
     if (!kova_in_dns_lookup) kova_trace_overflow();
 #endif
-    if (__atomic_exchange_n(&kova_panicking, 1, __ATOMIC_SEQ_CST)) for (;;) pause();
+    kova_panic_begin();
     const char *reason = kova_in_dns_lookup      ? "stack overflow in a DNS lookup"
                          : kova_task_now != NULL ? "stack overflow in a task (a development build names the line)"
                          : kova_testing          ? "stack overflow in the test (a development build names the line)"
@@ -629,9 +636,9 @@ __attribute__((noinline, unused)) static bool kova_stack_find(uintptr_t at) {
     else
 #endif
     {
-        const int saved = errno;
+        const struct kova_sys_c_error saved = kova_sys_c_error();
         s = kova_sys_stack();
-        errno = saved;
+        kova_sys_c_error_restore(saved);
     }
     if (at - s.lo >= s.size) return false;
     kova_stack_asked = (struct kova_stack_room){s.lo + KOVA_STACK_LOW, s.size > KOVA_STACK_LOW ? s.size - KOVA_STACK_LOW : 0};
@@ -788,15 +795,17 @@ KOVA_RT void kova_start(void) {
 }
 
 // 64 of the system's random bits for the hash seed, read once; where it gives none, as under
-// a filter that refuses the call, the clock, the process id and an address, which ASLR moves,
-// stand in for them: the seed only spreads keys. `random::fill` has no such fallback
-// (`kova_secure_fill`).
+// a filter that refuses the call, what someone who sends the program keys can't know stands in for
+// them, each filling bits the others leave: the time of day's nanoseconds the low ones, a stack
+// address, where the system moves stacks, the middle, and the time since the machine started the
+// high ones. Two processes may get one seed: it has to be unknown, not unique. `random::fill` has no
+// such fallback.
 KOVA_FN uint64_t kova_system_entropy(void) {
     uint64_t bits;
-    if (getentropy(&bits, sizeof bits) != 0) {
-        struct timespec now;
-        clock_gettime(CLOCK_REALTIME, &now);
-        bits = ((uint64_t)now.tv_sec * 1000000000u + (uint64_t)now.tv_nsec) ^ ((uint64_t)getpid() << 32) ^ (uint64_t)(uintptr_t)&now;
+    if (kova_sys_entropy((uint8_t *)&bits, sizeof bits) != 0) {
+        int64_t seconds;
+        const uint32_t nanos = kova_sys_wall(&seconds);
+        bits = ((uint64_t)seconds * 1000000000u + nanos) ^ (uint64_t)(uintptr_t)&seconds ^ kova_sys_monotonic() << 32;
     }
     return bits;
 }

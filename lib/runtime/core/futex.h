@@ -83,7 +83,7 @@ static void kova_wake_after_drop(uint32_t *word) {
 __attribute__((noinline)) static void kova_word_lock_wait(struct kova_word_lock *l) {
     uint32_t s = kova_word_spin(&l->state);
     if (s == 0 && __atomic_compare_exchange_n(&l->state, &s, 1, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return;
-    const int saved = errno;
+    const struct kova_sys_c_error saved = kova_sys_c_error();
     // Don't hold back a wake decided under another lock while this thread sleeps.
     if (kova_wakes_due_count != 0) kova_wakes_flush();
     for (;;) {
@@ -97,7 +97,7 @@ __attribute__((noinline)) static void kova_word_lock_wait(struct kova_word_lock 
 #endif
         s = kova_word_spin(&l->state);
     }
-    errno = saved;
+    kova_sys_c_error_restore(saved);
 }
 
 static inline void kova_word_lock_take(struct kova_word_lock *l) {

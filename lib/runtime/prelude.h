@@ -20,7 +20,9 @@
 #include "os/darwin/system.h"
 #endif
 #include "os/sys.h"
-#include "os/posix/diagnostic.h"
+#include "os/posix/failure.h"
+#include "os/posix/last_words.h"
+#include "core/diagnostic.h"
 // The byte search's intrinsics headers declare heap functions too.
 #if defined(__x86_64__)
 #include "arch/x86_64/find_byte.h"

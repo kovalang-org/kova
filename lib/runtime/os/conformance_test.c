@@ -1,11 +1,11 @@
 // The OS layer's conformance suite: a host program around the whole runtime, one translation unit
 // as a program's, that checks what `os/sys.h` promises of each OS and what the thick interface
 // gives `std`: waits on an address, the wakeup and process-exit events, threads, clocks, memory,
-// entropy, files, processes, the controlling terminal, the HTTP disconnect watcher, failure codes
-// and signals; and the
-// processor's fiber switch (`arch/`). Each check is of the contract, never of one OS's way to keep
-// it, so the same suite runs on every OS and processor the runtime supports, built as the
-// development and the release runtime are, with each I/O backend.
+// entropy, a panic's last words, files, processes, the controlling terminal, the HTTP disconnect
+// watcher, failure codes and signals; and the processor's fiber switch (`arch/`). Each check is of
+// the contract, never of one OS's way to keep it, so the same suite runs on every OS and processor
+// the runtime supports, built as the development and the release runtime are, with each I/O
+// backend.
 #include "object.c"
 
 #include <inttypes.h>
@@ -330,8 +330,8 @@ static void test_memory(void) {
 static void test_entropy(void) {
     // More than one call's share, and an odd length.
     static uint8_t a[1001], b[1001];
-    CHECK(kova_secure_fill(a, sizeof a) == 0);
-    CHECK(kova_secure_fill(b, sizeof b) == 0);
+    CHECK(kova_sys_entropy(a, sizeof a) == 0);
+    CHECK(kova_sys_entropy(b, sizeof b) == 0);
     CHECK(memcmp(a, b, sizeof a) != 0);
     size_t zeros = 0;
     for (size_t i = 0; i < sizeof a; i++) zeros += a[i] == 0;
@@ -554,12 +554,221 @@ static void test_files(void) {
         kova_os_close(NULL, fd, here);
     }
     CHECK(kova_native_os_remove_tree(REF(text(dir)), here) == 0);
-    // The system's errors, by Kova's codes and words.
-    CHECK(kova_os_failure(ENOENT) == 5 && kova_os_failure(EACCES) == 6 && kova_os_failure(EEXIST) == 7);
-    CHECK(kova_os_failure(EISDIR) == 8 && kova_os_failure(ENOTDIR) == 9 && kova_os_failure(ENOTEMPTY) == 16);
-    CHECK(kova_os_failure(ENOSPC) == 1 && kova_os_failure(EBADF) == 2 && kova_os_failure(EIO) == 3);
-    CHECK(strcmp(kova_failure_text(kova_os_failure(ENOENT)), "no such file or directory") == 0);
-    CHECK(strcmp(kova_failure_text(kova_os_failure(EINVAL)), "the system call failed") == 0);
+}
+
+// ── Failures ────────────────────────────────────────────────────────────────────────────────
+static void test_failures(void) {
+    static const struct {
+        kova_sys_error error;
+        uint8_t code;
+        const char *words;
+    } cases[] = {
+        {ENOSPC, 1, "no space left on the device"},
+        {EDQUOT, 1, "no space left on the device"},
+        {EFBIG, 1, "no space left on the device"},
+        {EBADF, 2, "the stream is not open"},
+        {EIO, 3, "the device failed"},
+        {EINVAL, 4, "the system call failed"},
+        {ENOENT, 5, "no such file or directory"},
+        {EACCES, 6, "permission denied"},
+        {EPERM, 6, "permission denied"},
+        {EEXIST, 7, "the file already exists"},
+        {EISDIR, 8, "it is a directory"},
+        {ENOTDIR, 9, "a part of the path is not a directory"},
+        {ENOTEMPTY, 16, "the directory is not empty"},
+    };
+    for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+        const uint8_t code = kova_os_failure(cases[i].error);
+        CHECK(code == cases[i].code);
+        CHECK(strcmp(kova_failure_text(code), cases[i].words) == 0);
+    }
+    errno = ENOENT;
+    const struct kova_sys_c_error kept = kova_sys_c_error();
+    errno = EIO;
+    kova_sys_c_error_restore(kept);
+    CHECK(errno == ENOENT);
+}
+
+// ── Last words ──────────────────────────────────────────────────────────────────────────────
+// Standard error is `fd`, or closed for -1, until `stderr_back(saved)`; no check may report between.
+static int stderr_to(int fd) {
+    fflush(stderr);
+    const int saved = fcntl(2, F_DUPFD_CLOEXEC, 3);
+    if (fd >= 0) dup2(fd, 2);
+    else close(2);
+    return saved;
+}
+
+static void stderr_back(int saved) {
+    dup2(saved, 2);
+    close(saved);
+}
+
+static bool say(const char *a, const char *b, const char *c, uint64_t *until) {
+    struct kova_sys_part parts[] = {kova_diag_text(a), kova_diag_text(b), kova_diag_text(c)};
+    return kova_sys_stderr(parts, 3, until);
+}
+
+// A megabyte, which no pipe holds, in two parts with an empty one between.
+enum { LONG = 1 << 20 };
+static char long_text[LONG + 1];
+
+struct slow_reader {
+    int fd;
+    size_t got;
+    bool same;
+};
+
+static void *slow_reader_main(void *p) {
+    struct slow_reader *r = p;
+    static char buf[1 << 16];
+    pause_ms(50);
+    for (;;) {
+        const ssize_t n = read(r->fd, buf, sizeof buf);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) return NULL;
+        for (ssize_t i = 0; i < n; i++) r->same = r->same && r->got < LONG && buf[i] == long_text[r->got++];
+    }
+}
+
+static void *panic_main(void *reason) {
+    kova_panic(reason, "there");
+}
+
+// A panic met as another is printed: once, or, for `again`, each time.
+static bool again;
+
+static void panic_nested(void) {
+    if (!again) kova_panic_first = NULL;
+    kova_panic("nested", "there");
+}
+
+static size_t read_whole(int fd, char *buf, size_t size) {
+    size_t n = 0;
+    for (ssize_t k; n < size - 1 && ((k = read(fd, buf + n, size - 1 - n)) > 0 || (k < 0 && errno == EINTR));)
+        if (k > 0) n += (size_t)k;
+    buf[n] = 0;
+    return n;
+}
+
+static void test_last_words(void) {
+    int ends[2];
+    char got[4096];
+    uint64_t until = 0;
+    CHECK(kova_sys_pipe(ends) == 0);
+    int saved = stderr_to(ends[1]);
+    bool said = say("one ", "", "two\n", &until) && say("", "", "", &until) && say("", "three\n", "", &until);
+    stderr_back(saved);
+    CHECK(said && until == 0);
+    CHECK(read(ends[0], got, sizeof got) == 14 && memcmp(got, "one two\nthree\n", 14) == 0);
+
+    // Full, and nobody reads: given up after a second, which the message's next call has spent.
+    CHECK(fcntl(ends[1], F_SETFL, O_NONBLOCK) == 0);
+    memset(got, '~', sizeof got);
+    while (write(ends[1], got, sizeof got) > 0 || write(ends[1], got, 1) > 0) {
+    }
+    const uint64_t start = kova_sys_monotonic();
+    saved = stderr_to(ends[1]);
+    said = say("lost", "", "", &until);
+    const uint64_t middle = kova_sys_monotonic();
+    said = say("lost", "", "", &until) || said;
+    stderr_back(saved);
+    const uint64_t stop = kova_sys_monotonic();
+    CHECK(!said);
+    CHECK(middle - start >= 900 * (uint64_t)MS && middle - start < 10000 * (uint64_t)MS);
+    CHECK(stop - middle < 900 * (uint64_t)MS);
+    CHECK((fcntl(ends[1], F_GETFL) & O_NONBLOCK) != 0);
+
+    // No reader, and closed: no more to wait for.
+    close(ends[0]);
+    until = 0;
+    saved = stderr_to(ends[1]);
+    said = say("lost", "", "", &until);
+    stderr_back(saved);
+    CHECK(!said && until == 0);
+    close(ends[1]);
+    saved = stderr_to(-1);
+    said = say("lost", "", "", &until);
+    stderr_back(saved);
+    CHECK(!said && until == 0);
+
+    // Full until a slow reader takes it: written on from the middle of a part, whole, in order.
+    for (size_t i = 0; i < LONG; i++) long_text[i] = (char)('a' + (i ^ i >> 8) % 26);
+    CHECK(kova_sys_pipe(ends) == 0 && fcntl(ends[1], F_SETFL, O_NONBLOCK) == 0);
+    struct slow_reader reader = {.fd = ends[0], .same = true};
+    pthread_t id;
+    CHECK(pthread_create(&id, NULL, slow_reader_main, &reader) == 0);
+    struct kova_sys_part parts[] = {{long_text, LONG / 3}, {NULL, 0}, {long_text + LONG / 3, LONG - LONG / 3}};
+    saved = stderr_to(ends[1]);
+    said = kova_sys_stderr(parts, 3, &until);
+    stderr_back(saved);
+    close(ends[1]);
+    CHECK(pthread_join(id, NULL) == 0);
+    CHECK(said && reader.same && reader.got == LONG);
+    close(ends[0]);
+
+    // The note takes the place of what the file held; one that can't be made is no failure.
+    char root[] = "/tmp/kova-conformance-XXXXXX", note[64], none[64];
+    CHECK(mkdtemp(root) != NULL);
+    snprintf(note, sizeof note, "%s/note", root);
+    snprintf(none, sizeof none, "%s/none/note", root);
+    kova_sys_note(note, "a longer note");
+    kova_sys_note(note, "a note");
+    kova_sys_note(none, "a note");
+    int fd = open(note, O_RDONLY | O_CLOEXEC);
+    CHECK(fd >= 0 && read_whole(fd, got, sizeof got) == 6 && strcmp(got, "a note") == 0);
+    close(fd);
+    CHECK(access(none, F_OK) != 0);
+
+    // Two threads panic at once: one speaks, its note the same, and the process ends as an abort.
+    CHECK(kova_sys_pipe(ends) == 0);
+    fflush(stderr);
+    const pid_t pid = fork();
+    if (pid == 0) {
+        dup2(ends[1], 2);
+        kova_sys_test_undumpable();
+        kova_panic_path = note;
+        pthread_t other;
+        if (pthread_create(&other, NULL, panic_main, "other") == 0) panic_main("this one");
+        _exit(9);
+    }
+    CHECK(pid > 0);
+    close(ends[1]);
+    int status = 0;
+    const size_t n = read_whole(ends[0], got, sizeof got);
+    CHECK(waitpid(pid, &status, 0) == pid && WIFSIGNALED(status) && WTERMSIG(status) == SIGABRT);
+    close(ends[0]);
+    const char *reason = strncmp(got, "panic: other at there\n", 22) == 0 ? "other" : "this one";
+    char line[64];
+    const size_t size = (size_t)snprintf(line, sizeof line, "panic: %s at there\n", reason);
+    CHECK(n >= size && memcmp(got, line, size) == 0 && strstr(got + size, "panic: ") == NULL);
+    fd = open(note, O_RDONLY | O_CLOEXEC);
+    CHECK(fd >= 0 && read_whole(fd, got, sizeof got) == strlen(reason) && strcmp(got, reason) == 0);
+    close(fd);
+    CHECK(unlink(note) == 0 && rmdir(root) == 0);
+
+    // A thread that panics as it prints its panic waits for no other: the second is printed, and
+    // a third ends the process.
+    for (int i = 0; i < 2; i++) {
+        CHECK(kova_sys_pipe(ends) == 0);
+        fflush(stderr);
+        const pid_t child = fork();
+        if (child == 0) {
+            alarm(10); // Ends one that sleeps for good, by another signal.
+            dup2(ends[1], 2);
+            kova_sys_test_undumpable();
+            again = i == 1;
+            kova_panic_first = panic_nested;
+            kova_panic("outer", "there");
+        }
+        CHECK(child > 0);
+        close(ends[1]);
+        const size_t size = read_whole(ends[0], got, sizeof got);
+        CHECK(waitpid(child, &status, 0) == child && WIFSIGNALED(status) && WTERMSIG(status) == SIGABRT);
+        close(ends[0]);
+        if (i == 0) CHECK(strncmp(got, "panic: nested at there\n", 23) == 0 && strstr(got + 23, "panic: ") == NULL);
+        else CHECK(size == 0);
+    }
 }
 
 // ── Pipes and anonymous files ───────────────────────────────────────────────────────────────
@@ -1061,6 +1270,8 @@ int main(int argc, char **argv) {
     test_clocks();
     test_memory();
     test_entropy();
+    test_failures();
+    test_last_words();
     test_files();
     test_pipes();
     test_pipe_stops();

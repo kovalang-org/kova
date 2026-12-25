@@ -14,38 +14,6 @@
 #define KOVA_OPEN_RANDOM_FAIL 4
 #define KOVA_OPEN_RANDOM_CREATE 5
 
-// A failure of the OS, `errno` `e`, as the functions of `std::os` give it, which
-// `IoError.of` reads: 1 no space, 2 not open, 3 the device, 4 another, 5 no
-// such file, 6 permission denied, 7 the file exists, 8 a directory, 9 not a directory, 16
-// a directory not empty.
-KOVA_FN uint8_t kova_os_failure(int e) {
-    switch (e) {
-    case ENOTEMPTY:
-        return 16;
-    case ENOSPC:
-    case EDQUOT:
-    case EFBIG:
-        return 1;
-    case EBADF:
-        return 2;
-    case EIO:
-        return 3;
-    case ENOENT:
-        return 5;
-    case EACCES:
-    case EPERM:
-        return 6;
-    case EEXIST:
-        return 7;
-    case EISDIR:
-        return 8;
-    case ENOTDIR:
-        return 9;
-    default:
-        return 4;
-    }
-}
-
 // Unless the OS names it otherwise (`os/sys.h`).
 #ifndef environ
 extern char **environ;
@@ -995,21 +963,18 @@ KOVA_RT uint8_t kova_native_os_sync_dir(const kova_string *path, const char *at)
 // over it at `finish`. Where the system has `O_TMPFILE` (Linux), the draft starts as an
 // unnamed file.
 
-// The system's secure generator (`os/sys.h`), defined after.
-KOVA_FN int kova_secure_fill(uint8_t *p, size_t n);
-
 // The most links a draft's path follows, Linux's, as a walk does.
 #define KOVA_DRAFT_HOPS 40
 
 // A hidden name for a draft of the file named `name`, `.<name>.<random>.draft`, into `out`,
-// of `KOVA_DRAFT_NAME` bytes: 0, or the `errno` of the secure generator. The random part is
+// of `KOVA_DRAFT_NAME` bytes: 0, or the secure generator's failure. The random part is
 // 96 bits, 16 letters, digits, `-` and `_`, so no other user guesses it; `name` is cut to 200
 // bytes, so the whole stays under Linux's 255.
 #define KOVA_DRAFT_NAME 256
-KOVA_FN int kova_draft_name(char *out, const char *name) {
+KOVA_FN kova_sys_error kova_draft_name(char *out, const char *name) {
     static const char letters[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
     uint8_t bits[16];
-    const int e = kova_secure_fill(bits, sizeof bits);
+    const kova_sys_error e = kova_sys_entropy(bits, sizeof bits);
     if (e != 0) return e;
     char random[sizeof bits + 1];
     for (size_t i = 0; i < sizeof bits; i++) random[i] = letters[bits[i] & 63];
@@ -1023,7 +988,7 @@ KOVA_FN int kova_draft_name(char *out, const char *name) {
 // descriptor, or -1 with `errno` set.
 KOVA_FN int kova_draft_create(int dir, const char *name, char *hidden, mode_t mode) {
     for (int tries = 0; tries < 100; tries++) {
-        const int e = kova_draft_name(hidden, name);
+        const kova_sys_error e = kova_draft_name(hidden, name);
         if (e != 0) {
             errno = e;
             return -1;
@@ -1216,7 +1181,7 @@ KOVA_RT uint8_t kova_native_os_draft_finish(int32_t fd, int32_t dir, const kova_
         snprintf(self, sizeof self, "%s/%d", kova_sys_fd_dir(), (int)fd);
         int linked = -1;
         for (int tries = 0; failure == 0 && linked != 0 && tries < 100; tries++) {
-            const int e = kova_draft_name(hidden, target);
+            const kova_sys_error e = kova_draft_name(hidden, target);
             if (e != 0) failure = kova_os_failure(e);
             else if ((linked = kova_disk_linkat(AT_FDCWD, self, dir, hidden, AT_SYMLINK_FOLLOW)) != 0 && errno != EEXIST) failure = kova_os_failure(errno);
         }

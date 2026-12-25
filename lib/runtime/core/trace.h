@@ -304,18 +304,19 @@ static struct kova_trace_line kova_trace_next(struct kova_cursor *c) {
 #define KOVA_TRACE_LINES 20
 
 // No printf: the stack overflow handler also writes these lines. Keep even a
-// pipe-atomic line's padding in one write, without using the alternate stack.
-#include <limits.h>
-static const char kova_trace_spaces[PIPE_BUF] = {[0 ... PIPE_BUF - 1] = ' '};
+// pipe-atomic line's padding in one write, without using the alternate stack: Linux's
+// pipes take 4 KiB whole, macOS's 512 bytes.
+#define KOVA_TRACE_SPACES 4096
+static const char kova_trace_spaces[KOVA_TRACE_SPACES] = {[0 ... KOVA_TRACE_SPACES - 1] = ' '};
 
 static void kova_trace_frame(struct kova_diag *d, size_t width, const char *fn, const char *at, size_t count) {
     size_t pad = width - strlen(fn);
-    struct iovec start[] = {kova_diag_text("  in "), kova_diag_text(fn)};
+    struct kova_sys_part start[] = {kova_diag_text("  in "), kova_diag_text(fn)};
     char digits[KOVA_DIAG_DIGITS];
-    const struct iovec number = count > 1 ? kova_diag_uint(digits, count) : kova_diag_bytes(NULL, 0);
+    const struct kova_sys_part number = count > 1 ? kova_diag_uint(digits, count) : kova_diag_bytes(NULL, 0);
     if (pad > sizeof kova_trace_spaces) {
         kova_diag_record(d, start, sizeof start / sizeof *start);
-        start[0].iov_len = start[1].iov_len = 0;
+        start[0].n = start[1].n = 0;
         do {
             kova_diag_write(d, kova_trace_spaces, sizeof kova_trace_spaces);
             pad -= sizeof kova_trace_spaces;

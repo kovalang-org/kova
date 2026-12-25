@@ -10,11 +10,12 @@
 // - Thin, one primitive under every OS, declared here.
 //
 // `core/` still names a few POSIX calls directly, from `os/posix/system.h`: threads
-// (`pthread_*`), memory (`mmap`, `munmap`, `mprotect`, `madvise`), signals, the hash seed
-// (`getentropy`, else `clock_gettime`) and the file of a test's panic. They are the thin
+// (`pthread_*`), memory (`mmap`, `munmap`, `mprotect`, `madvise`, `posix_memalign`, `sysconf`),
+// signals (`sigaction`, `sigaltstack`), and the checking heap's `realpath`. They are the thin
 // interface's threads and memory on every POSIX system; an OS without them gives them names here
-// first. It also still holds a wakeup and what it waits for as descriptors (`kova_park_fds`,
-// `core/wait.h`).
+// first. The simulated world still uses a few of POSIX's numbers (`EPIPE`, `SIGKILL`) and the
+// directory calls that remove its files. `core/` also still holds a wakeup and what it waits for
+// as descriptors (`kova_park_fds`, `core/wait.h`).
 //
 // `core/` puts a thread to sleep for a time or an event by the address waits, `kova_sys_wait` and
 // `kova_sys_sleep` alone, beside `pthread_*`'s. An OS whose only thread may not block has to
@@ -30,6 +31,27 @@ struct kova_stop;
 
 // Each is static, in the one translation unit, and may go unused in a build.
 #define KOVA_SYS __attribute__((unused)) static
+
+// ── Failures ────────────────────────────────────────────────────────────────────────────────
+// 0, or the OS's own number of the failure, taken before another call can change it. Linux,
+// macOS: an `errno`. Windows: a `GetLastError()`. A browser: a number its JavaScript gives.
+// Outside `os/` it is compared with 0 and handed on; `kova_os_failure` alone reads it.
+typedef int32_t kova_sys_error;
+// The failure code of `e`, as `std::IoError.of` reads it: 1 no space, 2 not open, 3 the device,
+// 4 another, 5 no such file, 6 permission denied, 7 the file exists, 8 a directory, 9 not a
+// directory, 16 a directory not empty. `kova_failure_text` (`core/text.h`) gives a code's words,
+// the same on every OS.
+KOVA_SYS uint8_t kova_os_failure(kova_sys_error e);
+
+// What the program's C reads of its last call's failure, which the runtime's own calls between
+// two of the program's leave as they found it. Linux, macOS: `errno`. Windows: `errno` in `c`,
+// `GetLastError()` in `os`.
+struct kova_sys_c_error {
+    int32_t c;
+    uint32_t os;
+};
+KOVA_SYS struct kova_sys_c_error kova_sys_c_error(void);
+KOVA_SYS void kova_sys_c_error_restore(struct kova_sys_c_error e);
 
 // ── Wait on an address ──────────────────────────────────────────────────────────────────────
 // Linux: a private futex. macOS: `os_sync_wait_on_address` and `os_sync_wake_by_address_*`.
@@ -172,9 +194,7 @@ KOVA_SYS void kova_sys_unmap(void *p, size_t n);
 // before the call, and only for a name the slash follows: a change meanwhile gives the answer of
 // a moment before, and no link at a last name is followed either way.
 
-// ── Failures and signals (thick, in `os/posix/` on Linux and macOS) ────────────────────────────
-// `uint8_t kova_os_failure(int e)`: the failure code, as `std::IoError.of` reads it, of the
-// system's error `e`; `kova_failure_text` (`core/text.h`) gives its words, the same on every OS.
+// ── Signals (thick, in `os/posix/` on Linux and macOS) ──────────────────────────────────────
 // `kova_os_signal_number(variant)`: the OS's number of each `std::Signal` variant, which differ
 // by OS (`SIGUSR1` is 10 on Linux, 30 on macOS); `kova_os_signal_last()`: the highest number a
 // `std::Stop.on` can list.
@@ -184,10 +204,25 @@ KOVA_SYS void kova_sys_unmap(void *p, size_t n);
 // which ends a process on Linux, and `SIGINFO`, which Linux lacks.
 
 // ── Entropy ─────────────────────────────────────────────────────────────────────────────────
-// `int kova_secure_fill(uint8_t *p, size_t n)`: the system's secure generator's bytes, all `n`
-// at `p`; 0, or an `errno`. `KOVA_SYS_ENTROPY_CALL`: the call it makes, which a panic names.
+// The system's secure generator's bytes, all `n` at `p`. `KOVA_SYS_ENTROPY_CALL`: the call it
+// makes, which a panic names. Linux: `getrandom`. macOS: `getentropy`. Windows: `ProcessPrng`.
+// A browser: `crypto.getRandomValues`.
+KOVA_SYS kova_sys_error kova_sys_entropy(uint8_t *p, size_t n);
 
-// ── The end of a panic ──────────────────────────────────────────────────────────────────────
+// ── The end of the program, and its last words ──────────────────────────────────────────────
+// Writes the parts to standard error, in order, with no lock, allocation or `io`, from a fault
+// handler too: as one write where the OS can. False once standard error fails or stays full for
+// a second in all: the caller then writes no more. `*until` is 0 at a message's first call and
+// the OS's own after: that second is the message's, however many calls it takes. It may change
+// the parts. Linux, macOS: `writev`. Windows: `WriteFile`. A browser: `console.error`.
+struct kova_sys_part {
+    const void *p;
+    size_t n;
+};
+KOVA_SYS bool kova_sys_stderr(struct kova_sys_part *parts, size_t n, uint64_t *until);
+// Makes `text` what the file `path` holds, as far as it can, from a fault handler too: the file a
+// test's panic leaves its message in. Nothing where there are no files.
+KOVA_SYS void kova_sys_note(const char *path, const char *text);
 // Ends the process by `SIGABRT`, as a panic does, the same on every OS: no stdio stream is
 // flushed and no `atexit` work runs, so output C buffered is dropped, and no stdio lock is
 // taken by a thread that may hold one or have faulted. Linux: `abort()`, which glibc and musl

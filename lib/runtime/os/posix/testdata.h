@@ -79,7 +79,7 @@ static int kova_testdata_dir(struct kova_world *w, int fd, size_t parent, const 
     return err;
 }
 
-static int kova_testdata_load(struct kova_world *w, const char *path, const char *at) {
+static kova_sys_error kova_testdata_load(struct kova_world *w, const char *path, const char *at) {
     if (path == NULL) return 0;
     const kova_string name = KOVA_STRING("testdata", 8);
     const int fd = kova_testdata_open(AT_FDCWD, path, O_DIRECTORY);

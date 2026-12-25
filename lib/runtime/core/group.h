@@ -376,7 +376,7 @@ static void kova_thread_join(struct kova_thread *t) {
 
 // Joins every thread the call started, as the call ends.
 __attribute__((noinline)) static void kova_thread_scope_end(struct kova_thread_scope *scope) {
-    const int saved = errno;
+    const struct kova_sys_c_error saved = kova_sys_c_error();
     kova_cpu_pause();
     pthread_mutex_lock(&scope->lock);
     while (scope->running != 0 || scope->finished != NULL) {
@@ -391,7 +391,7 @@ __attribute__((noinline)) static void kova_thread_scope_end(struct kova_thread_s
         pthread_mutex_lock(&scope->lock);
     }
     pthread_mutex_unlock(&scope->lock);
-    errno = saved;
+    kova_sys_c_error_restore(saved);
 }
 
 KOVA_FN void kova_library_leave(void) {
@@ -399,9 +399,9 @@ KOVA_FN void kova_library_leave(void) {
     if (kova_export_depth != 0) {
         // A foreign TLS destructor can reenter after the worker closed its waiter.
         if (kova_thread_exiting && kova_export_depth == 1) {
-            const int saved = errno;
+            const struct kova_sys_c_error saved = kova_sys_c_error();
             kova_waiter_close();
-            errno = saved;
+            kova_sys_c_error_restore(saved);
         }
         return;
     }
@@ -411,9 +411,9 @@ KOVA_FN void kova_library_leave(void) {
     kova_cpu_slot = NULL;
     kova_scope = NULL;
     if (kova_me.fd[0] >= 0) {
-        const int saved = errno;
+        const struct kova_sys_c_error saved = kova_sys_c_error();
         kova_waiter_close();
-        errno = saved;
+        kova_sys_c_error_restore(saved);
     }
 }
 
@@ -598,9 +598,9 @@ KOVA_RT void kova_os_task_thread(void *job, const char *at) {
 static size_t kova_read_cpu_count(pid_t tid) {
     const size_t n = kova_sys_affinity_count(tid);
     if (n != 0) return n;
-    const int saved = errno;
+    const struct kova_sys_c_error saved = kova_sys_c_error();
     const long online = sysconf(_SC_NPROCESSORS_ONLN);
-    errno = saved;
+    kova_sys_c_error_restore(saved);
     return online > 0 ? (size_t)online : 1;
 }
 
@@ -769,27 +769,27 @@ KOVA_RT void kova_os_task_pool(void *job, const char *at) {
 KOVA_FN struct kova_cpu_slots *kova_cpu_pause(void) {
     struct kova_cpu_slots *cpu = kova_cpu_slot;
     if (cpu == NULL) return NULL;
-    const int saved = errno;
+    const struct kova_sys_c_error saved = kova_sys_c_error();
     kova_cpu_slot = NULL;
     kova_word_lock_take(&cpu->lock);
     struct kova_cpu_ready *next = kova_cpu_handoff(cpu);
     kova_word_lock_drop(&cpu->lock);
     kova_cpu_dispatch(next);
-    errno = saved;
+    kova_sys_c_error_restore(saved);
     return cpu;
 }
 
 // A suspended stack remains on its original thread. The node is in a queue, or known to the
 // one that will grant it, until the slot is its own.
 static void kova_cpu_await(struct kova_cpu_wake *w) {
-    const int saved = errno;
+    const struct kova_sys_c_error saved = kova_sys_c_error();
     while (__atomic_load_n(&w->granted, __ATOMIC_ACQUIRE) == 0) kova_sys_address_wait(&w->granted, 0);
-    errno = saved;
+    kova_sys_c_error_restore(saved);
 }
 
 KOVA_FN void kova_cpu_resume(struct kova_cpu_slots *cpu) {
     if (cpu == NULL) return;
-    const int saved = errno;
+    const struct kova_sys_c_error saved = kova_sys_c_error();
     struct kova_cpu_wake w = {0};
     kova_word_lock_take(&cpu->lock);
     const bool available = cpu->limit == 0 || cpu->running < cpu->limit;
@@ -798,7 +798,7 @@ KOVA_FN void kova_cpu_resume(struct kova_cpu_slots *cpu) {
     kova_word_lock_drop(&cpu->lock);
     if (!available) kova_cpu_await(&w);
     kova_cpu_slot = cpu;
-    errno = saved;
+    kova_sys_c_error_restore(saved);
 }
 
 // Keep the handoff frame off the common switch point with no queued work.
@@ -809,7 +809,7 @@ __attribute__((noinline)) static void kova_cpu_switch_due(struct kova_cpu_slots 
         return;
     }
     if (now < at) return;
-    const int saved = errno;
+    const struct kova_sys_c_error saved = kova_sys_c_error();
     kova_word_lock_take(&cpu->lock);
     // Recheck under the lock: only one contender yields per quantum, and only
     // to existing work. Hand off before requeuing this stack so it cannot
@@ -825,7 +825,7 @@ __attribute__((noinline)) static void kova_cpu_switch_due(struct kova_cpu_slots 
         kova_cpu_dispatch(next);
         kova_cpu_await(&w);
     }
-    errno = saved;
+    kova_sys_c_error_restore(saved);
 }
 
 KOVA_FN void kova_cpu_switch(void) {
