@@ -1,0 +1,212 @@
+//! Read `export js` before a function, its misspellings, and the declarations it doesn't go on.
+import std::ascii
+import kova_compiler::ast
+import kova_compiler::diag
+
+const JS_WORDS: [4]String = ["js", "JS", "javascript", "JavaScript"]
+
+// How many of the tokens from `i` on stand before a declaration for JavaScript; 0 if it isn't for
+// JavaScript. `js` is no reserved word: only `export` before it, or the word that begins a
+// declaration after it, says so.
+pub fn (p: Parser).words_for_js(i: usize) usize {
+    let first: Token = p.tokens[i]
+    if first.tag != Tag.Keyword && first.tag != Tag.Ident {
+        return 0
+    }
+    // One of these words has another word after it.
+    match p.tokens[i + 1].tag {
+        Tag.Ident, Tag.Keyword, Tag.KwFn, Tag.KwStruct, Tag.KwEnum => {}
+        _ => return 0
+    }
+    var js = false
+    var exported = false
+    var at: usize = i
+    for {
+        let t: Token = p.tokens[at]
+        if t.tag == Tag.Ident && !js && JS_WORDS.contains(p.text(t)) {
+            js = true
+        } else if p.is_keyword(t, "export") {
+            exported = true
+        } else if !p.is_keyword(t, "pub") && !p.is_word(t, "c") {
+            break
+        }
+        at += 1
+    }
+    if !js {
+        return 0
+    }
+    if !exported {
+        let next: Token = p.tokens[at]
+        match next.tag {
+            Tag.KwFn, Tag.KwStruct, Tag.KwEnum => {}
+            Tag.Keyword => {
+                let word: String = p.text(next)
+                if word != "const" && word != "iterator" && word != "interface" {
+                    return 0
+                }
+            }
+            _ => return 0
+        }
+    }
+    return at - i
+}
+
+// Reads the `count` words before a declaration for JavaScript. Null, once it is reported, if what
+// follows is no function: it is then read as if they weren't there.
+fn (p: mut Parser)->js_prefix(count: usize) ?ForeignPrefix {
+    let first: Token = p->peek()
+    let plain: bool = count == 2 && p.text(p.tokens[p.pos + 1]) == "js"
+    var public = false
+    var exported = false
+    var c = false
+    var last: Token = first
+    for _ in 0..<count {
+        last = p->advance()
+        public = public || p.is_keyword(last, "pub")
+        exported = exported || p.is_keyword(last, "export")
+        c = c || p.is_word(last, "c")
+    }
+    let span: [2]u32 = [first.start, last.end]
+    let written: String = p.src.text[usize(first.start)..<usize(last.end)].clone()
+    p->async_prefix()
+    let after: Token = p->peek()
+    if after.tag != Tag.KwFn && !p->fn_word_at(after) {
+        p->js_place(first, after, written)
+        return null
+    }
+    let code = "${public_word(public)}export js"
+    if c {
+        p->report(
+            first.start,
+            "export-place",
+            "one declaration serves one side: an `export c fn` is for C, and an `export js fn` for JavaScript",
+            "write what both share as a plain `fn`, and an `export c fn` and an `export js fn` that each call it",
+        )
+    } else if !exported {
+        p->report_edit(
+            first.start,
+            "export-habit",
+            "a function JavaScript calls is declared `export js fn`, and there is no `js fn` without `export`: JavaScript gets no pointer to a function, so it calls each one by its name",
+            span,
+            code,
+            "",
+        )
+    } else if !plain {
+        p->report_edit(
+            first.start,
+            "export-pub",
+            "what stands before `fn` is spelled `${code}`: `export` says that another language calls the function, and `js` that it is JavaScript",
+            span,
+            code,
+            "",
+        )
+    }
+    return ForeignPrefix{
+        side: ast::ForeignSide.exported(first.start),
+        public: public,
+        written: own written,
+        js: true,
+        ..
+    }
+}
+
+// Reports `written`, the words for JavaScript that end before `after`, which begins no function.
+fn (p: mut Parser)->js_place(first: Token, after: Token, written: String) {
+    let name: String = p.text(p.peek_at(1)).clone()
+    let remove = "remove `${written}`"
+    let why: String
+    if after.tag == Tag.KwStruct {
+        p->report_piece(
+            first.start,
+            "export-place",
+            "`export js` goes on a function. JavaScript holds ${diag::an(name)} as an object whose fields it can't see, and gets its class from the `export js fn`s that take or return one",
+            "${remove}; for a field that JavaScript needs, write an `export js fn` that returns it",
+            [first.start, after.start],
+            "",
+        )
+        return
+    }
+    if after.tag == Tag.KwLet || p.is_keyword(after, "const") {
+        var type = "…"
+        if p.peek_at(2).tag == Tag.Colon && p.peek_at(3).tag == Tag.Ident {
+            type = p.text(p.peek_at(3)).clone()
+        }
+        p->report(
+            first.start,
+            "export-place",
+            "`export js` goes on a function, and JavaScript reads no constant of Kova's",
+            "${remove}, and write an `export js fn ${ascii::lower(name)}() ${type}` that returns `${name}`",
+        )
+        return
+    }
+    if after.tag == Tag.KwEnum {
+        why = "an enum has no form in JavaScript so far"
+    } else if p.is_keyword(after, "iterator") {
+        why = "JavaScript has no loop that walks a Kova iterator: an `export js fn` returns the items as a `List`"
+    } else if p.is_keyword(after, "interface") {
+        why = "JavaScript has no interfaces"
+    } else if after.tag == Tag.KwTest {
+        why = "a test is never called, by JavaScript either"
+    } else if p.is_word(after, "type") {
+        why = "a type alias is another name for a Kova type"
+    } else if after.tag == Tag.KwVar {
+        why = "a `var` is a local of one"
+    } else {
+        p->report(
+            first.start,
+            "syntax",
+            "expected `fn` after `${written}`, found ${p.describe(after)}",
+            "`export js` goes on a function JavaScript calls, at the top level of a file: `export js fn name(…)`",
+        )
+        return
+    }
+    p->report(first.start, "export-place", "`export js` goes on a function, and ${why}", remove)
+}
+
+// Makes a free, non-generic function one for JavaScript.
+fn (p: mut Parser)->mark_js(f: mut ast::Fn, prefix: ForeignPrefix) {
+    let at: u32 = prefix.side.at
+    let remove = "remove `${prefix.written}`, and write"
+    if f.operator != null {
+        p->report(
+            at,
+            "export-place",
+            "JavaScript has no name for an operator of Kova's",
+            "${remove} a named `export js fn` that applies the operator",
+        )
+        return
+    }
+    let owner: ?ast::Name = f.owner
+    let name: String = f.name.text(p.src).clone()
+    if owner != null {
+        let type: String = ast::attachment_base(owner.text(p.src)).clone()
+        var free = "export js fn ${ast::to_snake_case(type)}_${name}("
+        for i, param in f.params {
+            if i != 0 {
+                free->append(", ")
+            }
+            free->append(param.render(p.src))
+        }
+        free->append(")")
+        if f.ret != null {
+            free->append(" ${f.ret.text(p.src)}")
+        }
+        p->report(
+            at,
+            "export-place",
+            "an `export js fn` is a free function, which JavaScript calls by its name, and `${name}` is attached to `${type}`",
+            "${remove} the free function `${free}`, which calls this one",
+        )
+        return
+    }
+    if f.type_params.len() > 0 {
+        p->report(
+            at,
+            "export-place",
+            "an `export js fn` has one signature in JavaScript, and `${name}` has type parameters",
+            "${remove} an `export js fn` for each type JavaScript calls it with, each calling this one",
+        )
+        return
+    }
+    f.js = at
+}

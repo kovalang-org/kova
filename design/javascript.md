@@ -1,0 +1,86 @@
+# JavaScript
+
+Part of the [design brief](README.md). Related: [C ABI](c-abi.md) (`export c fn`, the same idea for C), [Modules and packages](modules.md) (`targets`, visibility), [Concurrency](concurrency.md) (tasks, `lock`), [Errors](errors.md).
+
+A library written in Kova is an ES module to a page: its author marks what the page may call, and the compiler writes the rest. `kova check` checks the marks; the module and its types aren't written yet, and a build for `browser-wasm` of a package that has them says so rather than leave them out.
+
+```kova
+export js fn search(index: Index, query: String, limit: usize) List<u32> { … }
+export js fn render(markdown: String) String!RenderError { … }
+export js fn load(url: String, io: std::Io) Index!LoadError { … }
+```
+
+```js
+import { instantiate } from "./notes/app.js";
+
+const notes = await instantiate();
+const index = await notes.load("/notes.idx", signal);
+const hits = notes.search(index, "raylib", 20);
+index.free();
+```
+
+## Declaring
+
+- **`export js fn` is a function JavaScript calls, as [`export c fn`](c-abi.md) is one C calls.** `export` alone is an error that names both. It is a free function, in any module, and Kova calls it as any other; `pub` and `public` say what other Kova code sees, and are independent of it. A first parameter of the module's own type is allowed, as it is for C.
+- **There is no `js fn` without `export`.** A `c fn` exists because C calls functions through pointers. No function crosses to JavaScript or from it as a value, so there would be nothing to mean.
+- **`export js` goes on nothing else.** A struct needs no mark, since JavaScript never sees its fields; a constant is a function that returns it. Each other place is an error that says what to write.
+- **One declaration serves one side.** For C and JavaScript both, a plain function and two thin ones: names, errors and results differ on the two sides anyway.
+- **It is checked on every target the package lists,** so an error shows on the author's desktop, and its signature is the same on each.
+- **A package has a `main` or exports for JavaScript, not both.** One output is a page's program and the other a module, and a package that would be both has no clear answer to what its `app.js` does. A program in `cmd/` is separate.
+- **A dependency's exports are its own.** They aren't part of the module of a package that uses it, as with C's header.
+
+## What crosses
+
+One table in the compiler ([`tables/javascript.kova`](../src/tables/javascript.kova)) says for each type whether and how it crosses, for a parameter and for a result. It holds whichever side calls.
+
+| Kova | JavaScript |
+|---|---|
+| integers up to 32 bits, `usize`, `isize`, `f32`, `f64` | `number` |
+| `u64`, `i64` | `bigint` |
+| `bool` | `boolean` |
+| `String` | `string` |
+| numbers: `[]T` as a parameter, `List<T>` as a result | the array of that number, as `Uint8Array` for `u8` |
+| `[]String` as a parameter, `List<String>` as a result | `string[]` |
+| a struct of a package | an object of a class of its name, with a `free()` |
+| `?T` of a row above | `T \| null` |
+| `T!E`, a result | `T`, and the error is thrown |
+| `io: std::Io`, last | the result as a `Promise`, and an optional `AbortSignal`, last |
+
+- **Text and arrays are copied, both ways.** A view of Kova's memory goes empty in JavaScript when that memory grows, which any allocation may do. 10 KB costs microseconds.
+- **So `mut` on them is an error:** JavaScript would never see the change. An image filter takes `pixels: own List<u8>` and returns it. `own` on a parameter that is copied anyway gives the body the copy, where a borrow would make it copy again.
+- **A result is an owner, never a view,** as at an `export c fn`.
+- **A struct is a handle.** It is borrowed by `x: T` and `x: mut T`, given up by `x: own T`, and a returned one is JavaScript's to free. As for C, `own` is allowed on plain data too, since what JavaScript gives up is the object, and `mut ?T` is an error. One plain struct may be a handle for both sides, and an `export c struct` is one for JavaScript too.
+- **`usize` is a `number`, `u64` a `bigint`,** by type and never by value, so that a count doesn't change its type as it grows. A page's `usize` has 32 bits.
+- **An enum doesn't cross yet.** C gets one as a handle, but JavaScript has a better form for it, a string or a tagged object, and a handle now would be in the way of that. The error says to return a `String` or a number, or a struct that holds it. An error's enum is no value here: it is thrown.
+- **A list of structs, a `Map` and a type of `std` don't cross.** A struct that holds one does, with a function for each thing a page reads from it.
+
+## Waiting
+
+- **With `io` last, the call is a `Promise`;** without it, it is an ordinary call that runs to its end. The signature so says on both sides whether it waits. An `io` that the body doesn't use gets no warning there: it is what lets a `lock` wait.
+- **An export without `io` that can reach a `lock` is an error** (`export-wait`) that names the lock and the way to it. JavaScript's ordinary call can't wait, and a task may be parked inside its `lock`. The compiler follows calls, function values, interfaces, and type arguments, in dependencies too. A function kept in a field may be named far from the call, so one that calls such a value leads to every function that is named as a value of that type.
+- **`lock` is all it asks about.** Everything else that waits takes a capability, which such an export has no way to get.
+- **`std`'s own locks don't count.** A regular expression locks its tables to fill them, so the rule read to the letter would make a `Promise` of every search that uses one. Nothing waits inside those locks, so on a page's one thread they are never found taken.
+- **A `lock` in a type's `cleanup` doesn't count:** the value is nobody else's by then, and a field that points to a mutex of another value is an error (unless `ptr::cast` hides it), so no task can hold it. Otherwise each function that only borrows a value of such a type would need `io`, and `free()` in JavaScript could not be an ordinary call.
+- The rule doesn't ask whether anything waits inside a package's lock, though one in which nothing does is as safe: an `io` call added in one function would then break an export in another module.
+
+## Names
+
+- **JavaScript uses the name as written,** `new_index`, so one search finds it in both languages.
+- **An export is a method of the object that `instantiate()` gives,** so a word JavaScript reserves is an ordinary name: `notes.delete(id)`. Parameters are never named by a caller, so they may have any name.
+- **Six names are taken:** `then`, since `await` calls it on whatever it is given, `constructor` and `__proto__`, which JavaScript objects have, and `instantiate`, `free` and `memory`, kept for the module itself. Nor is there an `export js fn main`: `main` starts a program.
+- **One name, one function:** two `export js fn`s of one name in a package are an error, whatever their modules, and so are two structs of one name that JavaScript gets classes for, and a struct with the name of a JavaScript type the module's types use, as `Promise`.
+
+## Alternatives considered
+
+| Alternative | Why not |
+|---|---|
+| `camelCase` names in JavaScript | JavaScript's habit, but a name would be spelled two ways, and two Kova names could become one |
+| A mark on the struct, as `export js struct` | It would say nothing that the signatures don't, and suggest that the fields can be read |
+| Views of Kova's memory in place of copies | Any allocation can empty them, in the middle of a call |
+| `mut []T` that copies back | Costs a second copy at every call, and hides it |
+| A `lock` that can't wait where there is no `io`, checked at run time | A panic that depends on what another task happens to hold |
+
+## Open questions
+
+- **Should JavaScript see `loadIndex` for `load_index`?** As written, until libraries in use say otherwise.
+- **What form does an enum have?** A string for one without fields, and an object with a tag for others, are the likely answer.

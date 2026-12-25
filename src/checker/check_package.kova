@@ -571,6 +571,11 @@ pub fn check_package(
         )
     }
     declared.values = tables::DeclarationValues{ .. }
+    if functions.for_js && request.builds {
+        let unbuilt: cells::Speaking = cells::Speaking.of(cells::PackagePass.Exports)
+        report_js_unbuilt(units, functions.jobs, request.build_for, mut diags)
+        (own unbuilt).end()
+    }
     // The fast walk ends at its first error. Only a fix trial asks the errors walk
     // for further local types.
     var fast: bool = !has_error(diags.items[first_diag..])
@@ -586,7 +591,7 @@ pub fn check_package(
     var called: Set<u32> = interface_uses(interfaces.fixed_by)
     var calls_itself = Set<u32>.new()
     for job in functions.jobs {
-        if job.is_main || job.export_entry == ExportEntry.Package {
+        if job.is_main || job.for_js || job.export_entry == ExportEntry.Package {
             called->add(job.slot)
         }
     }
@@ -607,6 +612,16 @@ pub fn check_package(
         // The way into a dependency can be a type's cleanup, in a body that nothing reaches too.
         mono.every = true
         mono.links = List<LackLink>.new()
+    }
+    // Which export leads to a `lock` depends on every body: no check of a slice says it, and none is
+    // spared what an earlier one did.
+    var waits: ?JsWaits = JsWaits.of(functions, input.types)
+    if waits != null {
+        mono.every = true
+        mono.values = List<LackLink>.new()
+        if mono.links == null {
+            mono.links = List<LackLink>.new()
+        }
     }
     var endless = EndlessGraph{ .. }
     var reach = ErrorReach{ .. }
@@ -659,8 +674,10 @@ pub fn check_package(
                 "wrong: `deserialize` is written of ${cut}, which lacks what its fields get",
             )
             image.lacks = "a declaration cut short"
+        } else if waits != null {
+            image.lacks = "an `export js fn` without `io`"
         }
-        if cut != null || image.answers.wants.len() != 0 {
+        if image.lacks != null || image.answers.wants.len() != 0 {
             image.library = input.types->take_installed(declaring)
             return null
         }
@@ -672,7 +689,7 @@ pub fn check_package(
     if (
         (
             (proves && !declarations_erred)
-            || (image.indexes && (diags.items.len() == 0 || indexes_erred))
+            || (image.indexes && waits == null && (diags.items.len() == 0 || indexes_erred))
         )
         && !producing
     ) {
@@ -709,7 +726,7 @@ pub fn check_package(
     var kept = List<bool>.filled(bodies, false)
     // Without a question asked, to be compared at the end if someone wants to know.
     var unasked: ?Compared = null
-    if earlier != null && !declarations_erred {
+    if earlier != null && !declarations_erred && waits == null {
         let compared: Compared
         if declared_now != null && earlier.declared == declared_now {
             compared = earlier.stale_texts(texts, units, functions)
@@ -1178,6 +1195,9 @@ pub fn check_package(
             // Of one that isn't read whole too: an ordinal counts them all.
             lacks.tests->push(job.starts_at(src))
         }
+        if waits != null {
+            waits->read_body(job, src, workspace.named_at)
+        }
         if lacks != null && read_whole {
             let run: checked::Range = mono.walk.last_run(job)
             let named: List<NamedAt> = workspace.named_at.clone()
@@ -1578,6 +1598,11 @@ pub fn check_package(
             let lacks_: cells::Speaking = cells::Speaking.of(cells::PackagePass.Lacks)
             result = lacks.report_reached(mut checker, mono)
             (own lacks_).end()
+        }
+        if waits != null && result.error == null {
+            let waits_: cells::Speaking = cells::Speaking.of(cells::PackagePass.Lacks)
+            result = waits.report(mut checker, mono, functions.jobs, units)
+            (own waits_).end()
         }
         mem::swap(mut checker.out, mut image.module.bodies)
         if result.error == null && image.keep {
@@ -2058,7 +2083,7 @@ fn (walk: mut WitnessReplay)->collect_job(
 
 // Whether the image, or whoever links it, starts here. `src` is the job's file.
 fn (job: PackageJob).is_root(src: diag::Source, tests: bool) bool {
-    if job.export_entry == ExportEntry.Package && !tables::is_test_file(src.name) {
+    if (job.for_js || job.export_entry == ExportEntry.Package) && !tables::is_test_file(src.name) {
         return true
     }
     return job.is_main && (!tests || src.root)

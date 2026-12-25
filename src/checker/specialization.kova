@@ -89,6 +89,10 @@ struct CheckMono {
     // now has got to, or null at what stands on no call's line (`TargetLacks`).
     links: ?List<LackLink> = null,
     at: ?InstanceSite = null,
+    // Where an `export js fn` can't wait: from each body to the function types that it has values of, and
+    // from each of those to every function that is named as one. One that is kept in a field is called
+    // far from its name.
+    values: ?List<LackLink> = null,
 }
 
 fn (m: mut CheckMono)->begin(kind: VisitKind, of: u64) cells::Reader {
@@ -605,6 +609,32 @@ fn (m: mut CheckMono)->func_value(
     }
 }
 
+// The body visited now has a value of the type `t`, and may call it if that is a function.
+fn (m: mut CheckMono)->holds_value(c: Rules, t: checked::Type) {
+    let type: ?u32 = t.base().named_index()
+    if m.values == null || m.visit == null || type == null {
+        return
+    }
+    let to = Asker{ kind: VisitKind.Type, of: u64(type) }
+    if c.is_function_type(to) {
+        m.values->push(LackLink{ from: m.visit, to: to, site: null })
+    }
+}
+
+// The function that the links from `before` on lead to is a value of the type `t`.
+fn (m: mut CheckMono)->value_of(t: checked::Type, before: usize) {
+    let type: ?u32 = t.base().named_index()
+    if m.values == null || m.links == null || type == null {
+        return
+    }
+    let from = Asker{ kind: VisitKind.Type, of: u64(type) }
+    for link in m.links[before..] {
+        if m.slot_of(link.to) != null {
+            m.values->push(LackLink{ from: from, to: link.to, site: null })
+        }
+    }
+}
+
 // A bare type parameter can be stored or passed to a blocking call. Only
 // substitution reveals when the function value would instead accept a closure.
 fn (m: CheckMono).check_callback_value(
@@ -708,14 +738,20 @@ fn (m: mut CheckMono)->visit_edges(
                     try m->call_via(mut c, slot, args, site, null)
                 } else {
                     let t: checked::Type = try m->ty(mut c, value)
+                    var before: usize = 0
+                    if m.links != null {
+                        before = m.links.len()
+                    }
                     try m->func_value(mut c, slot, args, site, t)
+                    m->value_of(t, before)
                 }
             }
             WitnessDemand.Held => {
                 m.at = null
                 let held: checked::Type = d.type
                 if !reuse {
-                    try m->ty(mut c, held)
+                    let same: checked::Type = try m->ty(mut c, held)
+                    m->holds_value(c, same)
                     continue
                 }
                 let slot = usize(held.word() % u64(done.len()))
@@ -725,6 +761,7 @@ fn (m: mut CheckMono)->visit_edges(
                     if result != checked::ERR && c.diags.items.len() == before {
                         done[slot] = held
                     }
+                    m->holds_value(c, result)
                 }
             }
             WitnessDemand.Format => {

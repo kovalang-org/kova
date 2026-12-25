@@ -1,0 +1,225 @@
+//! How a value crosses between Kova and JavaScript, said once.
+//!
+//! The rows are the same whichever side calls: a parameter of a function is written as the Kova code
+//! that takes it writes it, and so is a result. A copy is made of text and of an array on each way,
+//! because a view of this program's memory goes empty when that grows.
+//!
+//! | Kova | JavaScript |
+//! |---|---|
+//! | up to 32 bits, `usize`, `isize`, `f32`, `f64` | `number` |
+//! | `u64`, `i64` | `bigint` |
+//! | `bool` | `boolean` |
+//! | `String` | `string` |
+//! | numbers: `[]T` as a parameter, `List<T>` as a result | the array type of that number |
+//! | `[]String` as a parameter, `List<String>` as a result | `string[]` |
+//! | a struct of a package | an object of a class with its name: a handle |
+//! | `?T` | `T | null` |
+//! | `T!E`, a result only | `T`, and the error is thrown |
+//!
+//! A parameter may be `own` where the body then keeps the copy, or the handle; only a handle may be
+//! `mut`. A last `io: std::Io` is no value: it makes the result a promise, and the last argument an
+//! `AbortSignal` that may be left out.
+
+import std
+import kova_compiler::checked
+
+pub enum JsKind implements std::Equality {
+    Number,
+    BigInt,
+    Boolean,
+    Text,
+    // Numbers.
+    Array,
+    Texts,
+    Handle,
+}
+
+pub struct JsForm {
+    pub kind: JsKind,
+    // What JavaScript calls it, without `| null`.
+    pub name: String,
+    pub nullable: bool = false,
+    // The number, or an array's item. The size of a `usize` is the target's.
+    pub item: checked::Type = checked::ERR,
+    // The struct behind a handle.
+    pub type_index: ?u32 = null,
+}
+
+pub struct JsResult {
+    // Null if it gives nothing.
+    pub value: ?JsForm = null,
+    // The error that is thrown.
+    pub throws: ?checked::Type = null,
+}
+
+// Each number, and below it the array that holds such numbers. One whose array is a `Big` one is a
+// `bigint` itself.
+const JS_NUMBERS: [12]checked::Type = [
+    checked::TYPE_U8,
+    checked::TYPE_U16,
+    checked::TYPE_U32,
+    checked::TYPE_U64,
+    checked::USIZE,
+    checked::TYPE_I8,
+    checked::TYPE_I16,
+    checked::TYPE_I32,
+    checked::TYPE_I64,
+    checked::ISIZE,
+    checked::TYPE_F32,
+    checked::TYPE_F64,
+]
+const JS_ARRAYS: [12]String = [
+    "Uint8Array",
+    "Uint16Array",
+    "Uint32Array",
+    "BigUint64Array",
+    "Uint32Array",
+    "Int8Array",
+    "Int16Array",
+    "Int32Array",
+    "BigInt64Array",
+    "Int32Array",
+    "Float32Array",
+    "Float64Array",
+]
+
+// The names of JavaScript's own that the module's types are written with.
+const JS_TYPE_NAMES: [3]String = ["AbortSignal", "Error", "Promise"]
+
+pub fn is_js_type_name(name: String) bool {
+    return JS_TYPE_NAMES.contains(name) || JS_ARRAYS.contains(name)
+}
+
+// How a parameter of the type `t` crosses, or null if it can't.
+pub fn (types: TypeStore).js_parameter(t: checked::Type, mode: ParamMode) ?JsForm {
+    if t.is_optional() {
+        if mode == ParamMode.Mut || t.depth() != 1 {
+            return null
+        }
+        var form: ?JsForm = types.js_parameter(t.item(), mode)
+        if form != null {
+            form.nullable = true
+        }
+        return form
+    }
+    let handle: ?JsForm = types.js_handle(t)
+    if handle != null {
+        return handle
+    }
+    if mode == ParamMode.Mut {
+        return null
+    }
+    if mode == ParamMode.Own {
+        let item: ?checked::Type = types.list_item(t)
+        if item != null {
+            return js_array(item)
+        }
+    }
+    let item: ?checked::Type = types.slice_item(t)
+    if item != null {
+        return js_array(item)
+    }
+    return js_plain(t)
+}
+
+// How a result of the type `t` crosses, or null if it can't. Null for `t` is a function that gives
+// nothing.
+pub fn (types: TypeStore).js_result(t: ?checked::Type) ?JsResult {
+    if t == null || t == checked::VOID {
+        return JsResult{ .. }
+    }
+    if t.is_union() {
+        var out: ?JsResult = types.js_result(t.union_value())
+        if out != null {
+            out.throws = t.union_error()
+        }
+        return out
+    }
+    let value: ?JsForm = types.js_returned(t)
+    if value == null {
+        return null
+    }
+    return JsResult{ value: own value, .. }
+}
+
+fn (types: TypeStore).js_returned(t: checked::Type) ?JsForm {
+    if t.is_optional() {
+        if t.depth() != 1 {
+            return null
+        }
+        var form: ?JsForm = types.js_returned(t.item())
+        if form != null {
+            form.nullable = true
+        }
+        return form
+    }
+    let item: ?checked::Type = types.list_item(t)
+    if item != null {
+        return js_array(item)
+    }
+    let handle: ?JsForm = types.js_handle(t)
+    if handle != null {
+        return handle
+    }
+    return js_plain(t)
+}
+
+// Numbers, `bool` and text.
+pub fn js_plain(t: checked::Type) ?JsForm {
+    if t == checked::BOOL {
+        return JsForm{ kind: JsKind.Boolean, name: "boolean", item: t, .. }
+    }
+    if t == checked::STRING {
+        return JsForm{ kind: JsKind.Text, name: "string", item: t, .. }
+    }
+    let i: ?usize = JS_NUMBERS.index_of(t)
+    if i == null {
+        return null
+    }
+    if JS_ARRAYS[i].starts_with("Big") {
+        return JsForm{ kind: JsKind.BigInt, name: "bigint", item: t, .. }
+    }
+    return JsForm{ kind: JsKind.Number, name: "number", item: t, .. }
+}
+
+pub fn js_array(item: checked::Type) ?JsForm {
+    if item == checked::STRING {
+        return JsForm{ kind: JsKind.Texts, name: "string[]", item: item, .. }
+    }
+    let i: ?usize = JS_NUMBERS.index_of(item)
+    if i == null {
+        return null
+    }
+    return JsForm{ kind: JsKind.Array, name: JS_ARRAYS[i].clone(), item: item, .. }
+}
+
+// A struct of a package, of one type, whose layout is no matter to JavaScript.
+pub fn (types: TypeStore).js_handle(t: checked::Type) ?JsForm {
+    let i: ?u32 = t.named_index()
+    if i == null {
+        return null
+    }
+    let r: TypeRow = types.row(i)
+    if (
+        r.src.in_std()
+        || r.generic != null
+        || r.param
+        || r.iface != null
+        || r.func != null
+        || r.array != null
+        || r.pointer
+        || r.c_record != null
+        || r.is_enum()
+    ) {
+        return null
+    }
+    return JsForm{ kind: JsKind.Handle, name: last_name(r.name).clone(), type_index: i, .. }
+}
+
+// What a function in JavaScript takes or gives for it.
+pub fn (f: JsForm).written() String {
+    if f.nullable {
+        return "${f.name} | null"
+    }
+    return f.name.clone()
+}

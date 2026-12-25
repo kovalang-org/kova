@@ -1,0 +1,457 @@
+//! What an `export js fn` may be called, take and return. `tables::js_parameter` and
+//! `tables::js_result` say what crosses; here is what to write in place of what doesn't.
+//!
+//! An export is a function of the object that `instantiate()` gives to JavaScript, as `app.search`,
+//! so a word that JavaScript reserves is a name like any other there.
+
+import kova_compiler::ast
+import kova_compiler::checked
+import kova_compiler::diag
+import kova_compiler::package
+import kova_compiler::tables
+import kova_compiler::target
+
+// What the object keeps for itself, or a page's own machinery asks of it: `await` calls a `then`.
+const JS_KEPT_NAMES: [7]String = [
+    "main",
+    "then",
+    "constructor",
+    "__proto__",
+    "instantiate",
+    "free",
+    "memory",
+]
+
+fn check_js_export(
+    units: []tables::Unit,
+    file: usize,
+    f: ast::Fn,
+    at: u32,
+    sig: tables::SignatureTypes,
+    types: tables::TypeStore,
+    packages: package::Packages,
+    names: mut Map<String, tables::ExportSite>,
+    diags: mut diag::DiagnosticList,
+) {
+    let src: diag::Source = units[file].src
+    // One is for its own package's module. Its author has it checked.
+    if src.in_dependency() {
+        return
+    }
+    let name: String = f.name.text(src)
+    if tables::is_test_file(src.name) {
+        diags->add(
+            src,
+            at,
+            "export-place",
+            "an `export js fn` is a function of the package's JavaScript module, and no test file is in it",
+            "write `fn ${name}`, or move it to a file that is no test",
+        )
+        return
+    }
+    let scope: String = export_scope(src, packages.get(src.package))
+    if JS_KEPT_NAMES.contains(name) {
+        let why: String
+        if name == "then" {
+            why = "`await` calls the `then` of what it is given, so JavaScript could never wait for a module that has one"
+        } else if name == "main" {
+            why = "`main` is where a program starts, and JavaScript starts none in a library"
+        } else {
+            why = "the JavaScript module keeps `${name}` for itself"
+        }
+        var fix = "rename it"
+        if name == "free" {
+            fix = "rename it; if it only drops an object, remove it: each has a `free()` in JavaScript"
+        }
+        diags->add(src, f.name.start, "export-name", own why, own fix)
+    } else {
+        let key: String = "js\x00${scope}\x00${name}"
+        let first: ?tables::ExportSite = names.get(key)
+        if first != null {
+            if units[first.file].src.module == src.module {
+                // The module has two functions of one name, which is reported anyway.
+                return
+            }
+            diags->add(
+                src,
+                f.name.start,
+                "export-name",
+                "JavaScript calls an `export js fn` by its name, and `${name}` is already one, at ${units[first.file].src.name}:${first.line}",
+                "rename one of them: the package's `export js fn`s are one JavaScript module",
+            )
+        } else {
+            names->put(
+                own key,
+                tables::ExportSite{ file: file, line: src.line_col(f.name.start).line, .. },
+            )
+        }
+    }
+    for i, p in sig.params {
+        if p.type == checked::ERR || (i + 1 == sig.params.len() && sig.takes_io(types)) {
+            continue
+        }
+        let written: ast::Param = f.params[i]
+        let form: ?tables::JsForm = types.js_parameter(p.type, tables::export_mode(written, p))
+        if form == null {
+            report_js_parameter(types, src, written, p, mut diags)
+        } else {
+            js_class(types, units, src, scope, written.type_name.start, form, mut names, mut diags)
+        }
+    }
+    let ret: ?checked::Type = sig.ret
+    let written_ret: ?ast::Name = f.ret
+    if ret == null || written_ret == null || ret == checked::ERR {
+        return
+    }
+    let text: String = tables::field_type_name(ret, src, types)
+    if f.view != null || f.place != null {
+        let copy: String
+        let result: ?tables::JsResult = types.js_result(ret)
+        let item: ?checked::Type = types.slice_item(ret.base())
+        if item != null && tables::js_array(item) != null {
+            var maybe = ""
+            if ret.is_optional() {
+                maybe = "?"
+            }
+            copy = "return a copy, `${maybe}List<${tables::field_type_name(item, src, types)}>`"
+        } else if result != null && !holds_handle(result) {
+            copy = "return a copy, `${text}`"
+        } else {
+            copy = "return what JavaScript needs of it, or a value of its own, which JavaScript then holds"
+        }
+        diags->add(
+            src,
+            written_ret.start,
+            "export-type",
+            "an `export js fn` returns no view: JavaScript could still hold it when what it looks into is gone",
+            own copy,
+        )
+        return
+    }
+    if types.slice_in(ret) != null {
+        // Reported where the signature is read: a slice is always a view.
+        return
+    }
+    let result: ?tables::JsResult = types.js_result(ret)
+    if result == null {
+        var value: checked::Type = ret
+        if value.is_union() {
+            value = value.union_value()
+        }
+        report_js_type(types, src, written_ret.start, value, null, mut diags)
+    } else if result.value != null {
+        js_class(types, units, src, scope, written_ret.start, result.value, mut names, mut diags)
+    }
+}
+
+fn holds_handle(r: tables::JsResult) bool {
+    return r.value != null && r.value.kind == tables::JsKind.Handle
+}
+
+// A package with a `main` is a program, and one with an `export js fn` a library for JavaScript.
+fn check_js_main(
+    units: []tables::Unit,
+    jobs: []PackageJob,
+    packages: package::Packages,
+    diags: mut diag::DiagnosticList,
+) {
+    for job in jobs {
+        let unit: tables::Unit = units[job.unit]
+        let at: ?u32 = js_export_at(unit, job.decl)
+        if job.test_ || at == null || unit.src.in_dependency() || job.is_main {
+            continue
+        }
+        let scope: String = export_scope(unit.src, packages.get(unit.src.package))
+        for other in jobs {
+            let src: diag::Source = units[other.unit].src
+            if (
+                !other.is_main
+                || src.in_dependency()
+                || js_export_at(units[other.unit], other.decl) != null
+                || export_scope(src, packages.get(src.package)) != scope
+            ) {
+                continue
+            }
+            diags->add(
+                unit.src,
+                at,
+                "export-place",
+                "a program has a `main`, at ${src.name}:${src.line_col(other.span.start).line}, and a library for JavaScript has `export js fn`s: one package is one or the other",
+                "put the program in a package of its own, or in a folder of `cmd/`",
+            )
+            return
+        }
+    }
+}
+
+// A build for a page must not leave out what the page is to call.
+fn report_js_unbuilt(
+    units: []tables::Unit,
+    jobs: []PackageJob,
+    on: target::Target,
+    diags: mut diag::DiagnosticList,
+) {
+    if on.arch != target::Arch.Wasm {
+        return
+    }
+    for job in jobs {
+        if !job.for_js {
+            continue
+        }
+        let unit: tables::Unit = units[job.unit]
+        diags->add(
+            unit.src,
+            js_export_at(unit, job.decl) ?? job.span.start,
+            "not-built",
+            "a build for `${on}` doesn't write the JavaScript module and its types yet, so nothing could call this `export js fn`",
+            "check the package with `kova check --target=${on}`, which reads all of it, until a later version builds it",
+        )
+        return
+    }
+}
+
+// The offset of `export` in the declaration, if that is an `export js fn`.
+fn js_export_at(unit: tables::Unit, decl: usize) ?u32 {
+    let d: ast::Decl = unit.file.decls[decl]
+    match d {
+        ast::Decl.Func => return d.value.js
+        _ => return null
+    }
+}
+
+// A handle's class has the struct's name, and all the module's classes stand side by side.
+fn js_class(
+    types: tables::TypeStore,
+    units: []tables::Unit,
+    src: diag::Source,
+    scope: String,
+    at: u32,
+    form: tables::JsForm,
+    names: mut Map<String, tables::ExportSite>,
+    diags: mut diag::DiagnosticList,
+) {
+    let i: ?u32 = form.type_index
+    if i == null {
+        return
+    }
+    let r: tables::TypeRow = types.row(i)
+    let file: ?u32 = r.src.declaration_unit()
+    if file == null {
+        return
+    }
+    let key: String = "js class\x00${scope}\x00${form.name}"
+    let first: ?tables::ExportSite = names.get(key)
+    if first == null {
+        names->put(
+            own key,
+            tables::ExportSite{ file: usize(file), line: r.line.at(), type_index: i },
+        )
+        if tables::is_js_type_name(form.name) {
+            diags->add(
+                src,
+                at,
+                "export-name",
+                "JavaScript would get a class `${form.name}` for this struct, and has one of that name already, which the module uses",
+                "rename the struct",
+            )
+        }
+    } else if first.type_index != i {
+        diags->add(
+            src,
+            at,
+            "export-name",
+            "JavaScript would get two classes `${form.name}`: for the struct at ${units[first.file].src.name}:${first.line}, and for the one at ${units[usize(file)].src.name}:${r.line}",
+            "rename one of them",
+        )
+    }
+}
+
+fn report_js_parameter(
+    types: tables::TypeStore,
+    src: diag::Source,
+    p: ast::Param,
+    sp: tables::ParamType,
+    diags: mut diag::DiagnosticList,
+) {
+    let t: checked::Type = sp.type
+    let mode: tables::ParamMode = tables::export_mode(p, sp)
+    let name: String = p.name.text(src)
+    let text: String = tables::field_type_name(t, src, types)
+    let at: u32
+    if p.mode != null {
+        at = p.mode.start
+    } else {
+        at = p.type_name.start
+    }
+    if mode == tables::ParamMode.Own && types.js_parameter(t, tables::ParamMode.Borrow) != null {
+        // `own` on what is copied anyway: reported where the signature is read.
+        return
+    }
+    if mode == tables::ParamMode.Mut {
+        let item: ?checked::Type = js_items(types, t)
+        if item != null && tables::js_array(item) != null {
+            let list = "List<${tables::field_type_name(item, src, types)}>"
+            diags->add(
+                src,
+                at,
+                "export-type",
+                "JavaScript gives a copy of an array, so what the body writes to `${name}` would never reach it",
+                "take the copy, `${name}: own ${list}`, change it and return it, as `${list}`",
+            )
+            return
+        }
+        if t.is_optional() && types.js_handle(t.item()) != null {
+            let plain: String = tables::field_type_name(t.item(), src, types)
+            diags->add(
+                src,
+                at,
+                "export-type",
+                "JavaScript keeps its object, so the body can't make `${name}` null or another one",
+                "take `${name}: mut ${plain}`, or `${name}: ${text}` to read one that may be null",
+            )
+            return
+        }
+        if types.js_parameter(t, tables::ParamMode.Borrow) != null {
+            diags->add(
+                src,
+                at,
+                "export-type",
+                "JavaScript gives a copy of `${name}`, so what the body writes to it would never reach JavaScript",
+                "take `${name}: ${text}`, and return the new value",
+            )
+            return
+        }
+    }
+    report_js_type(types, src, p.type_name.start, t, sp, mut diags)
+}
+
+// Says what to write for `t`, which can't cross. `param` is null for a result.
+fn report_js_type(
+    types: tables::TypeStore,
+    src: diag::Source,
+    at: u32,
+    declared: checked::Type,
+    param: ?tables::ParamType,
+    diags: mut diag::DiagnosticList,
+) {
+    // What is wrong with a `?T` is wrong with `T`, and what to write is a `?` of that.
+    var t: checked::Type = declared
+    var maybe = ""
+    if declared.depth() == 1 {
+        t = declared.item()
+        maybe = "?"
+    }
+    let text: String = tables::field_type_name(t, src, types)
+    let verb: String
+    var name = ""
+    if param == null {
+        verb = "return"
+    } else {
+        verb = "take"
+        name = "${param.name}: "
+    }
+    let inside = "hold it in a field of a struct of this package, and ${verb} that struct, which JavaScript gets an object for"
+    var message = "JavaScript has no form for `${text}`"
+    var fix = "${verb} numbers, `bool`, `String`, arrays of numbers or `String`s, or a struct of this package"
+    if types.capability(t) == "std::Io" {
+        // One that isn't last: reported where the signature is read.
+        return
+    }
+    if types.capability(t) != null {
+        var given = "cpu"
+        if param != null {
+            given = param.name.clone()
+        }
+        message = "JavaScript gives a function only the `io` it takes last, and `${name}${text}` is another capability"
+        fix = "take `io: std::Io` last in its place, and derive `let ${given} = io.cpu()` in the body"
+        diags->add(src, at, "export-io", own message, own fix)
+        return
+    }
+    if t.is_optional() {
+        message = "JavaScript has one `null`, and `${text}` has two"
+        fix = "${verb} `?${tables::field_type_name(t.base(), src, types)}`"
+        diags->add(src, at, "export-type", own message, own fix)
+        return
+    }
+    let item: ?checked::Type = js_items(types, t)
+    let i: ?u32 = t.named_index()
+    if item != null {
+        let each: String = tables::field_type_name(item, src, types)
+        if tables::js_array(item) != null {
+            message = "JavaScript gives a copy of an array, and a borrowed `${text}` asks for a list that somebody keeps"
+            fix = "take `${name}${maybe}[]${each}` to read it, or `${name}own ${maybe}${text}` to keep the copy or change it"
+        } else if item == checked::BOOL {
+            message = "an array of `bool` has no form in JavaScript, whose own arrays hold numbers"
+            if param == null {
+                fix = "return `${maybe}List<u8>`, with 1 for true"
+            } else {
+                fix = "take `${name}${maybe}[]u8`, with 1 for true"
+            }
+        } else if types.js_handle(item) != null {
+            message = "an array crosses only if it holds numbers or `String`s, and JavaScript holds each `${each}` by itself"
+            if param == null {
+                fix = "return a struct that holds the list, with an `export js fn` that gives its length and one for each part of an item, by index"
+            } else {
+                fix = "take one `${each}` at a time, and collect them in a struct that JavaScript holds"
+            }
+        } else {
+            message = "an array crosses only if it holds numbers or `String`s, and `${text}` holds `${each}`"
+            fix = own inside
+        }
+        diags->add(src, at, "export-type", own message, own fix)
+        return
+    }
+    if i != null {
+        let r: tables::TypeRow = types.row(i)
+        let decl: tables::TypeRow = types.row(r.decl(i))
+        if r.func != null {
+            message = "no function goes to JavaScript or comes from it, and `${text}` is one"
+            if param == null {
+                fix = "write what it does as an `export js fn` of its own"
+            } else {
+                fix = "return what `${param.name}` would be called with, and let JavaScript go on from there"
+            }
+        } else if r.iface != null {
+            message = "`${text}` is an interface, which many types implement, and JavaScript gives a function one type"
+            fix = "write an `export js fn` for each type it is called with, `String` or a struct of this package among them, and have them call a plain `fn` that takes `${name}${text}`"
+        } else if r.array != null {
+            message = "an array of a fixed size, `${text}`, has no form in JavaScript, whose arrays have any size"
+            let of: checked::Type = r.args[0]
+            let each: String = tables::field_type_name(of, src, types)
+            if tables::js_array(of) == null {
+                fix = own inside
+            } else if param == null {
+                fix = "return `${maybe}List<${each}>`"
+            } else {
+                fix = "take `${name}${maybe}[]${each}`, and test its length"
+            }
+        } else if r.pointer || r.c_record != null {
+            message = "`${text}` is C's, and JavaScript can't read it"
+            fix = own inside
+        } else if r.generic != null && !decl.src.in_std() {
+            message = "a class of JavaScript's has no type parameters, and `${text}` is one type of a generic struct"
+            fix = own inside
+        } else if r.is_enum() && !decl.src.in_std() {
+            message = "an enum has no form in JavaScript so far, and `${text}` is one"
+            if param == null && types.is_error(t) {
+                fix = "return `!${text}`, which throws it in JavaScript"
+            } else if param == null {
+                fix = "return a `String` or a number that says which it is, or a struct of this package that holds it"
+            } else {
+                fix = "take a `String` or a number, and choose the `${text}` in the body"
+            }
+        } else if decl.src.in_std() {
+            message = "JavaScript holds an object for a struct of this package, and `${text}` is `std`'s"
+            fix = own inside
+        }
+    }
+    diags->add(src, at, "export-type", own message, own fix)
+}
+
+// The items of a slice or a `List`.
+fn js_items(types: tables::TypeStore, t: checked::Type) ?checked::Type {
+    if types.is_slice(t) {
+        return types.slice_item(t)
+    }
+    return types.list_item(t)
+}

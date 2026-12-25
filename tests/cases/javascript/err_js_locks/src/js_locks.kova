@@ -1,0 +1,137 @@
+//! An `export js fn` without `io` can't wait, so each way to a `lock` is an error.
+
+import kit
+import std
+import std::regex
+
+struct App {
+    count: kit::Counter,
+    guard: Guard,
+    pattern: regex::Regex,
+}
+
+struct Guard implements std::Cleanup {
+    left: std::Mutex<u32>,
+}
+
+fn (g: mut Guard)->cleanup() {
+    lock mut g.left {
+        g.left.* = 0
+    }
+}
+
+interface Source {
+    fn (self: Self).value() u32
+}
+
+struct Locked implements Source {
+    m: std::Mutex<u32>,
+}
+
+fn (l: Locked).value() u32 {
+    lock l.m {
+        return l.m
+    }
+}
+
+fn read(s: Source) u32 {
+    return s.value()
+}
+
+export js fn in_dependency(app: App) u32 {
+    return app.count.next()
+}
+
+export js fn generic(app: App) u32 {
+    return kit::twice(u32(1), app.count)
+}
+
+export js fn by_interface(n: u32) u32 {
+    return read(Locked{ m: std::Mutex<u32>.new(n) })
+}
+
+fn apply(f: fn(u32) u32, n: u32) u32 {
+    return f(n)
+}
+
+export js fn by_value(n: u32) u32 {
+    return apply(by_interface_plain, n)
+}
+
+fn by_interface_plain(n: u32) u32 {
+    let l = Locked{ m: std::Mutex<u32>.new(n) }
+    return l.value()
+}
+
+// Allowed: it is a `Promise`.
+export js fn waits(app: App, io: std::Io) u32 {
+    return app.count.next()
+}
+
+// Allowed: no `lock` but those of `std` and of the cleanup of a type it holds.
+export js fn finds(app: App, text: String) bool {
+    return app.pattern.found_in(text)
+}
+
+export js fn app_new() App {
+    return App{
+        count: kit::Counter.new(),
+        guard: Guard{ left: std::Mutex<u32>.new(1) },
+        pattern: regex::Regex.new("a+b"),
+    }
+}
+
+export js fn here(n: u32) u32 {
+    let m = std::Mutex<u32>.new(n)
+    lock m {
+        return m
+    }
+}
+
+// A function in a field: `run_kept` calls it, and `touch_kept` only holds the struct.
+struct Kept {
+    m: std::Mutex<u32>,
+    f: fn(std::Mutex<u32>) u32,
+}
+
+fn bump(m: std::Mutex<u32>) u32 {
+    lock mut m {
+        m.* += 1
+        return m
+    }
+}
+
+export js fn kept_new(io: std::Io) Kept {
+    return Kept{ m: std::Mutex<u32>.new(0), f: bump }
+}
+
+export js fn run_kept(k: Kept) u32 {
+    let f: fn(std::Mutex<u32>) u32 = k.f
+    return f(k.m)
+}
+
+export js fn touch_kept(_: Kept) u32 {
+    return 1
+}
+
+// The same in a list, whose own cleanup is no call of them.
+struct Hooks {
+    m: std::Mutex<u32>,
+    all: List<fn(std::Mutex<u32>) u32>,
+}
+
+export js fn hooks_new(io: std::Io) Hooks {
+    return Hooks{ m: std::Mutex<u32>.new(0), all: List<fn(std::Mutex<u32>) u32>.from([bump]) }
+}
+
+export js fn run_hooks(hooks: Hooks) u32 {
+    var n: u32 = 0
+    for f in hooks.all {
+        n += f(hooks.m)
+    }
+    return n
+}
+
+export js fn count_hooks(hooks: Hooks) usize {
+    return hooks.all.len()
+}

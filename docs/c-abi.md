@@ -174,7 +174,7 @@ Every named function, method, `export c fn`, `c fn`, `cleanup` or `test` whose o
 | Struct | `c struct Vertex { ... }`: has C's layout | `export c struct Point { ... }`: its fields are in the header |
 | Constant | | `export c const TALLY_OK: i32 = 0` |
 
-`export` never stands without `c`, and works from any module: `public` in `kova.toml` says only what other Kova packages import. `pub` is independent too, and comes first: `pub export c fn`, `pub c struct`. `c` isn't reserved: `let c = 1` is legal.
+`export` never stands alone: JavaScript's is `export js fn` (`kova doc javascript`). `export c` works from any module: `public` in `kova.toml` says only what other Kova packages import. `pub` is independent too, and comes first: `pub export c fn`, `pub c struct`. `c` isn't reserved: `let c = 1` is legal.
 
 `export c fn` adds a C entry point to an ordinary function, which Kova code and tests still call normally. It is a free function (the `attach` rule doesn't apply), and its written name is the C symbol. Prefix it yourself with the package's `name` from `kova.toml` and an underscore to avoid collisions, as in `tally_new` for `name = "tally"`. A reserved C library name such as `write` is `export-name`.
 

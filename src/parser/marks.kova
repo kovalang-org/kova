@@ -15,6 +15,8 @@ pub struct ForeignPrefix {
     pub written: String,
     // Whether it is `export` or `extern` without `c`, which `side` then guesses at and nothing has reported.
     pub sideless: bool = false,
+    // Whether it is for JavaScript, `export js`, and not for C.
+    pub js: bool = false,
 }
 
 pub enum MemberOf implements std::Equality {
@@ -29,9 +31,13 @@ pub struct MemberMark {
     pub marked: bool,
 }
 
-// Reads `export c` or `c` before a declaration, or a foreign spelling of it.
+// Reads `export c`, `c` or `export js` before a declaration, or a foreign spelling of it.
 pub fn (p: mut Parser)->foreign_prefix() ?ForeignPrefix {
     let kw: Token = p->peek()
+    let for_js: usize = p.words_for_js(p.pos)
+    if for_js != 0 {
+        return p->js_prefix(for_js)
+    }
     if p.is_word(kw, "extern") {
         return p->extern_habit()
     }
@@ -200,7 +206,13 @@ pub fn (p: mut Parser)->foreign_prefix() ?ForeignPrefix {
         || constant
         || p.is_keyword(after, "iterator")
     ) {
-        return ForeignPrefix{ side: side, public: public, written: own written, sideless: sideless }
+        return ForeignPrefix{
+            side: side,
+            public: public,
+            written: own written,
+            sideless: sideless,
+            ..
+        }
     }
     let goes: String
     if exported {
@@ -338,8 +350,12 @@ fn (p: mut Parser)->extern_habit() ?ForeignPrefix {
     }
 }
 
-// Gives a free, non-generic function its side for C. `at` is its `fn` among the tokens.
+// Gives a free, non-generic function its side for C, or for JavaScript. `at` is its `fn` among the tokens.
 pub fn (p: mut Parser)->mark_foreign(f: mut ast::Fn, prefix: ForeignPrefix, at: usize) {
+    if prefix.js {
+        p->mark_js(mut f, prefix)
+        return
+    }
     let side: ast::ForeignSide = prefix.side
     let words: String = side.header.words()
     if f.operator != null {
@@ -404,19 +420,18 @@ fn (p: mut Parser)->sideless_fn(f: ast::Fn, prefix: ForeignPrefix, at: usize) as
     let name: String = f.name.text(p.src).clone()
     let public: String = public_word(prefix.public)
     let extern_: bool = prefix.written.starts_with("extern")
-    var message = "`export` alone doesn't say how C reaches `${name}`"
+    var message = ""
     if extern_ {
-        message = "there is no `extern`"
+        message = "there is no `extern`: a function C calls by its name is an `export c fn`, and one it calls only through a pointer a `c fn`"
+    } else {
+        message = "`export` alone doesn't say who calls `${name}`: a function C calls by its name is an `export c fn`, one it calls only through a pointer a `c fn`, and one JavaScript calls an `export js fn`"
     }
-    message->append(
-        ": a function C calls by its name is an `export c fn`, and one it calls only through a pointer a `c fn`",
-    )
     let gives_io: bool = (
         f.params.len() > 0 && f.params[f.params.len() - 1].type_name.text(p.src) == "std::Io"
     )
     var pointer = false
     if gives_io {
-        message->append("; only a call by name gives the `io` this one takes")
+        message->append("; C's pointer gives no `io`, which this one takes")
     } else if target::is_test(p.src.name) {
         pointer = true
         message->append("; no header shows a test file, so C has a pointer to this one")
@@ -437,6 +452,7 @@ fn (p: mut Parser)->sideless_fn(f: ast::Fn, prefix: ForeignPrefix, at: usize) as
     }
     let by_name = "write `${public}export c fn ${name}` if C calls it by name"
     let by_pointer = "`${public}c fn ${name}` if C gets a pointer to it"
+    let by_js = "`${public}export js fn ${name}` if JavaScript calls it"
     // Another language's `export` is `pub`; its `extern` isn't.
     let for_kova = "or `pub fn ${name}` if it is for other Kova modules"
     let fix: String
@@ -445,9 +461,9 @@ fn (p: mut Parser)->sideless_fn(f: ast::Fn, prefix: ForeignPrefix, at: usize) as
     } else if extern_ {
         fix = "${by_name}, or ${by_pointer}"
     } else if gives_io {
-        fix = "${by_name}, ${for_kova}"
+        fix = "${by_name}, ${by_js}, ${for_kova}"
     } else {
-        fix = "${by_name}, ${by_pointer}, ${for_kova}"
+        fix = "${by_name}, ${by_pointer}, ${by_js}, ${for_kova}"
     }
     p->report(start, "export-habit", message, fix)
     return prefix.side

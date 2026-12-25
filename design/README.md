@@ -64,6 +64,7 @@ One file per subject in `design/`. Each holds its decisions with their why, then
 | [http.md](http.md) | `std::http`: handlers, answers as values, streams, routing, limits, `std::httptest`; the client |
 | [encoding.md](encoding.md) | `std::serde`: values to and from data formats, `serde::Presence`; `std::json`; `std::checksum` |
 | [c-abi.md](c-abi.md) | `c.h`, `export c fn`, raw pointers, layout, linking C |
+| [javascript.md](javascript.md) | `export js fn`, what crosses between Kova and JavaScript, handles, promises, `lock` |
 | [tooling.md](tooling.md) | The formatter, `kova`, warnings, tests |
 | [doc.md](doc.md) | `kova doc`: CLI bootstrap, exact lookup, search, `docs/` guides and recipes, `--json` |
 | [samples.md](samples.md) | Sample programs; the calculator is `tests/cases/programs/calc`, the LRU cache `tests/cases/programs/lru` |

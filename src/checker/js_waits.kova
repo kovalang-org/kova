@@ -1,0 +1,182 @@
+//! Which `export js fn` without `io` leads to a `lock`. JavaScript calls such a function as one of its
+//! own, which can't wait, and a task that is parked inside its own `lock` would make it. The pass over
+//! the instances has what each body leads to (`CheckMono.links`), as for what a target lacks.
+//!
+//! Only a `lock` waits with no `io` in the signatures on its way. Two kinds never find one taken, and
+//! aren't asked about: those of `std`, inside which nothing waits, on a page's one thread; and those of
+//! a type's `cleanup`, which has the whole value to itself, as a field with a pointer to a
+//! mutex is an error. (One that hides it by `ptr::cast` answers for it, as for all it does with that.)
+//!
+//! A function in a field was named elsewhere, maybe under an export that has `io`. So a body with a
+//! value of a function type leads to each function that is named as one of that type.
+//!
+//! A package without such an export has no `JsWaits`, and pays for none of this.
+
+import kova_compiler::ast
+import kova_compiler::diag
+import kova_compiler::tables
+
+struct JsWaits {
+    // The slots of the exports, in the order of the text.
+    exports: List<usize>,
+    // The first `lock` in each body, by the function's slot.
+    locks: Map<u32, NamedAt> = Map<u32, NamedAt>.new(),
+}
+
+fn JsWaits.of(functions: PackageFunctions, types: tables::TypeStore) ?JsWaits {
+    if !functions.for_js {
+        return null
+    }
+    var exports = List<usize>.new()
+    for i, job in functions.jobs {
+        if job.for_js && job.callee != null && !job.callee.types.takes_io(types) {
+            exports->push(i)
+        }
+    }
+    if exports.len() == 0 {
+        return null
+    }
+    return JsWaits{ exports: own exports, .. }
+}
+
+// The body just checked.
+fn (w: mut JsWaits)->read_body(job: PackageJob, src: diag::Source, named: []NamedAt) {
+    if job.test_ || src.in_std {
+        return
+    }
+    for n in named {
+        if n.locked == null {
+            continue
+        }
+        let known: ?NamedAt = w.locks.get(job.slot)
+        if known == null || n.at < known.at {
+            w.locks->put(job.slot, n)
+        }
+    }
+}
+
+fn (w: JsWaits).report(
+    c: mut Rules,
+    m: CheckMono,
+    jobs: []PackageJob,
+    units: []tables::Unit,
+) !tables::BodyError {
+    if m.links == null || m.values == null || w.locks.len() == 0 {
+        return
+    }
+    // That a type or a type argument names a function type calls nothing.
+    var links: List<LackLink> = m.values.clone()
+    for link in m.links {
+        if !c.is_function_type(link.to) {
+            links->push(link)
+        }
+    }
+    let by: Map<Asker, List<usize>> = links_by_start(links)
+    var unit_of = Map<u32, usize>.new()
+    for job in jobs {
+        if !job.test_ {
+            unit_of->put(job.slot, job.unit)
+        }
+    }
+    for at in w.exports {
+        let job: PackageJob = jobs[at]
+        let way: List<u32> = w.way(c, m, links, by, job.slot)
+        if way.len() == 0 {
+            continue
+        }
+        let last: u32 = way[way.len() - 1]
+        let lock_: ?NamedAt = w.locks.get(last)
+        let there: ?usize = unit_of.get(last)
+        if lock_ == null || lock_.locked == null || there == null {
+            continue
+        }
+        var through = ""
+        for slot in way[1..] {
+            if through == "" {
+                through = ", through "
+            } else {
+                through->append(", then ")
+            }
+            let row: tables::SignatureRow = try c->signature_row(c.signature_scan_key(slot))
+            through->append("`${ast::without_type_constraints(row.name)}`")
+        }
+        let src: diag::Source = units[job.unit].src
+        let locked: diag::Source = units[there].src
+        let row: tables::SignatureRow = c.input.types.loaded_declaration(job.slot)
+        c.diags->add(
+            src,
+            row.name_start.at(),
+            "export-wait",
+            "`${row.callee.short}` gets to `lock ${locked.text[usize(lock_.at)..<usize(lock_.locked)]}`, at ${locked.name}:${locked.line_col(lock_.at).line}${through}, and without `io` it can't wait while a task holds that",
+            "add `io: std::Io` as its last parameter: JavaScript then gets a `Promise` and waits for it",
+        )
+    }
+}
+
+// The slots on a shortest way from the function in `start` to one with a `lock`, both included.
+// Empty if there is none.
+fn (w: JsWaits).way(
+    c: Rules,
+    m: CheckMono,
+    links: []LackLink,
+    by: Map<Asker, List<usize>>,
+    start: u32,
+) List<u32> {
+    var from = Map<Asker, Asker>.new()
+    let first = Asker{ kind: VisitKind.Function, of: u64(start) }
+    from->put(first, first)
+    var open: List<Asker> = List<Asker>.from([first])
+    var next: usize = 0
+    for next < open.len() {
+        let at: Asker = open[next]
+        next += 1
+        let slot: ?u32 = m.slot_of(at)
+        if slot != null && w.locks.contains(slot) {
+            var out = List<u32>.new()
+            var step: Asker = at
+            for {
+                let of: ?u32 = m.slot_of(step)
+                if of != null {
+                    out->push(of)
+                }
+                if step == first {
+                    break
+                }
+                step = from.get(step) ?? first
+            }
+            out->reverse()
+            return out
+        }
+        let ways: ?List<usize> = by.get(at)
+        if ways == null {
+            continue
+        }
+        for i in ways {
+            let to: Asker = links[i].to
+            if at.kind == VisitKind.Type && c.is_passed_over(m.slot_of(to)) {
+                continue
+            }
+            if !from.contains(to) {
+                from->put(to, at)
+                open->push(to)
+            }
+        }
+    }
+    return List<u32>.new()
+}
+
+fn (c: Rules).is_function_type(at: Asker) bool {
+    return at.kind == VisitKind.Type && c.input.types.row(u32(at.of)).func != null
+}
+
+// Whether a type's own function at `slot` gets to no `lock` that counts: a `cleanup`, or one of `std`,
+// as `List.clone`, which does no more than call those of the types it holds, and they are asked too.
+fn (c: Rules).is_passed_over(slot: ?u32) bool {
+    if slot == null {
+        return false
+    }
+    return (
+        slot < c.input.types.first_signature()
+        || c.input.types.loaded_declaration(slot).callee.short == "cleanup"
+    )
+}

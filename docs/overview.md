@@ -117,6 +117,7 @@ Quote a name with `->`, `<`, `>` or `[]` for the shell: `kova doc 'fs::RandomAcc
 - `concurrency`: task groups, `spawn`, channels, mutexes, cancellation, thread safety
 - `tests`: test files, simulated worlds, seeds, assertions, panic tests, `debug_print`
 - `c-abi`: calling C, C types and handles, raw pointers, exports, linking
+- `javascript`: functions a web page calls, what crosses, waiting
 - `cli`: commands, dev and release builds, flags, outputs
 - `platforms`: building for another platform with `--target`
 - `collections`: sorting, binary search, filtering, `List`, `Map`, `Set`, handle maps, heaps

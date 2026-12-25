@@ -248,7 +248,7 @@ fn check_function_signature(
     var misdeclared = false
     // A free function taking this module's value first must be declared
     // on it, unless it is already declared on another type as a constructor.
-    if sig.params.len() != 0 && !f.on_value && operator == null && f.foreign == null {
+    if sig.params.len() != 0 && !f.on_value && operator == null && !f.called_from_outside() {
         let t: checked::Type = sig.params[0].type
         let i: ?u32 = t.named_index()
         if (
@@ -433,6 +433,8 @@ pub struct PackageJob {
     is_main: bool = false,
     test_: bool = false,
     export_entry: ExportEntry = ExportEntry.None,
+    // An `export js fn` of the package itself.
+    for_js: bool = false,
     pub slot: u32,
     pub callee: ?tables::Callee = null,
     test_param: ?checked::Type = null,
@@ -447,6 +449,8 @@ struct PackageFunctions {
     jobs: List<PackageJob> = List<PackageJob>.new(),
     module_id: Map<String, usize> = Map<String, usize>.new(),
     by_module: List<List<usize>> = List<List<usize>>.new(),
+    // Whether a job is.
+    for_js: bool = false,
 }
 
 struct PackageSignatures {
@@ -482,6 +486,7 @@ fn collect_package_signatures(
     var exports = Map<String, tables::ExportSite>.new()
     check_export_structs(units, types, packages, mut exports, mut diags)
     var test_names = Map<String, TestSite>.new()
+    var for_js = false
     // Collect every signature before checking constants or bodies.
     for k, u in units {
         var fn_scopes = Map<u32, usize>.new()
@@ -633,6 +638,21 @@ fn collect_package_signatures(
                             continue
                         }
                     }
+                    let js_at: ?u32 = f.js
+                    if js_at != null {
+                        for_js = for_js || !u.src.in_dependency()
+                        check_js_export(
+                            units,
+                            k,
+                            f,
+                            js_at,
+                            callee.types,
+                            types,
+                            packages,
+                            mut exports,
+                            mut diags,
+                        )
+                    }
                     let export_entry: ExportEntry
                     if !export_ok {
                         export_entry = ExportEntry.None
@@ -779,6 +799,7 @@ fn collect_package_signatures(
                             span: checked::Span{ start: f.start, end: f.end + 1 },
                             is_main: main_,
                             export_entry: export_entry,
+                            for_js: js_at != null && !u.src.in_dependency(),
                             slot: next_fn,
                             callee: own admission.callee,
                             ..
@@ -852,6 +873,11 @@ fn collect_package_signatures(
         }
     }
     try types.prefix_status()
+    if for_js {
+        let outside: cells::Speaking = cells::Speaking.of(cells::PackagePass.Exports)
+        check_js_main(units, jobs, packages, mut diags)
+        (own outside).end()
+    }
     // A function wins a shared name. index_constants leaves it out of the
     // name table; report the collision once, at the first declaration.
     var collisions = Set<String>.new()
@@ -897,6 +923,7 @@ fn collect_package_signatures(
             jobs: own jobs,
             module_id: own module_id,
             by_module: own by_module,
+            for_js: for_js,
         },
         function_names: own function_names,
         attached: own attached,

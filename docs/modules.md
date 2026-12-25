@@ -49,6 +49,7 @@ After a lowercase name, `<` is a comparison unless what follows is shaped like a
 | `pub` | every module of the package |
 | `pub`, in the root module or a module listed in `public` | other packages too |
 | `export c` | C callers: `kova doc c-abi#exports` |
+| `export js` | JavaScript in a page: `kova doc javascript` |
 
 - `pub` goes on `fn`, `iterator`, `struct`, `enum`, `interface`, `const`, `type` and struct fields. Enum variant fields and interface functions take the visibility of their enum or interface; `pub` there is `misplaced-pub`.
 - Using a name without `pub` from another module is `private`; the fix names the line to mark.
