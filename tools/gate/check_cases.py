@@ -40,6 +40,8 @@ def expected(case):
 
 # Refused cases where `check` reports fewer errors than the snapshot: (the snapshot's count, `check`'s).
 FEWER_IN_CHECK = {'err_borrows': (63, 61), 'err_views': (118, 116)}
+# Packages for another target alone: `test` refuses this machine, and `check` checks them for that target.
+CLEAN_IN_CHECK = {'err_targets_one', 'err_targets_unbuilt'}
 ERRORS = re.compile(rb'(\d+) errors?(, \d+ warnings?)?')
 
 
@@ -48,7 +50,7 @@ def matches(want, build_only, code, out, err, name=None):
         return False
     if wanted := ERRORS.fullmatch(want):
         if code == 0:
-            return not out and build_only
+            return not out and (build_only or name in CLEAN_IN_CHECK)
         # The snapshot holds what `test` reports, and `test` stops earlier in a refused body than `check` does: the case
         # is refused with at least as many errors. Compare exactly again once `test` reports every error `check` reports.
         found = ERRORS.fullmatch(case_snapshot.last_line(out))

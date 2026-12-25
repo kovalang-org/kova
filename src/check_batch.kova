@@ -38,11 +38,11 @@ fn check_batch(paths: []String, io: std::Io) u8 {
         if got.error != null || got == null {
             return 2
         }
-        let build_for: target::Target
+        let given: ?target::Target
         match got[0] {
-            '\n' => build_for = host::running_target()
+            '\n' => given = null
             // For a test of two targets in one process.
-            'm' => build_for = target::MACOS_ARM64
+            'm' => given = target::MACOS_ARM64
             _ => return 2
         }
         var row = BatchRow{ index: index, .. }
@@ -52,7 +52,7 @@ fn check_batch(paths: []String, io: std::Io) u8 {
             cause = host::Cause.of(info.error ?? std::IoError.NotFound)
         } else {
             let folder: bool = info.kind == fs::Kind.Dir
-            var request = BatchRequest{ build_for: build_for, row: own row, assets: own assets, .. }
+            var request = BatchRequest{ given: given, row: own row, assets: own assets, .. }
             if !folder {
                 request.target = path::basename(input).clone()
             }
@@ -94,7 +94,8 @@ fn (row: BatchRow).write(io: std::Io) bool {
 
 struct BatchRequest {
     target: String = ".",
-    build_for: target::Target,
+    // As `--target` names it.
+    given: ?target::Target,
     row: BatchRow,
     assets: CommandStd,
 }
@@ -120,7 +121,25 @@ fn (r: mut BatchRequest)->diagnose(pins: mut package::Pins, io: std::Io) bool!st
         return true
     }
     var inv = checker::CheckInventory{ .. }
-    let target = CheckTarget{ build_for: r.build_for, fresh: true, .. }
+    let build_for: target::Target
+    let choice: TargetChoice = try choose_target(
+        "check",
+        resolved.root,
+        r.given,
+        host::running_target(),
+        io,
+    )
+    match choice {
+        TargetChoice.Taken => build_for = choice.target
+        TargetChoice.Damaged => return true
+        TargetChoice.Refused => {
+            r.row->errors(choice.reports.items)
+            var reports: diag::DiagnosticList = own choice.reports
+            reports->render_captured(mut r.row.output)
+            return true
+        }
+    }
+    let target = CheckTarget{ build_for: build_for, fresh: true, .. }
     let found: Discovery = try target.discover(resolved, mut pins, mut inv, io)
     let prepared: CheckTrial
     let read: ?Read

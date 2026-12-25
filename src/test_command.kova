@@ -28,6 +28,8 @@ struct TestOptions {
     llvm: bool,
     here: target::Target,
     fixes: ?FixReports = null,
+    // What `--target` names.
+    given: ?target::Target,
     build_for: target::Target,
     runner: List<String>,
     release: bool = false,
@@ -59,10 +61,6 @@ fn test_command(
         CommandLine.Parsed => initial = own line.options
     }
     var parsed: BuildOptions = own initial
-    let status: ?u8 = parsed->target_status("test", io)
-    if status != null {
-        return status
-    }
     let run: TestRun = parsed.test_run
     if parsed.test_paths.len() == 0 {
         parsed.test_paths->push(".")
@@ -77,10 +75,11 @@ fn test_command(
         || parsed.internals.len() != 0
     )
     let keeps_code: bool = !fresh && parsed.keeps_code(dump)
-    let opts = TestOptions{
+    var opts = TestOptions{
         llvm: llvm,
         here: parsed.here,
         fixes: parsed.fix_reports(),
+        given: parsed.target,
         build_for: parsed.build_target(),
         runner: own parsed.runner,
         release: parsed.release,
@@ -94,13 +93,13 @@ fn test_command(
         internals: own parsed.internals,
         sanitizer: parsed.sanitizer,
     }
-    let input: String = opts.paths[0]
+    let input: String = opts.paths[0].clone()
     var pins = package::Pins.new()
     var kept = KeptTrial{ .. }
     var result: u8!std::IoError = test_selected(
         exe,
         input,
-        opts,
+        mut opts,
         run,
         started,
         mut dump,
@@ -111,7 +110,17 @@ fn test_command(
     if kept.broken {
         var clean: TestOptions = opts.clone()
         clean.keeps_code = false
-        result = test_selected(exe, input, clean, run, started, mut dump, mut pins, mut kept, io)
+        result = test_selected(
+            exe,
+            input,
+            mut clean,
+            run,
+            started,
+            mut dump,
+            mut pins,
+            mut kept,
+            io,
+        )
     }
     (own pins).finish(io)
     if result.error != null {
@@ -155,7 +164,7 @@ fn test_programs(choices: []package::Programs) package::Programs {
 fn test_selected(
     exe: String,
     input: String,
-    opts: TestOptions,
+    opts: mut TestOptions,
     run: TestRun,
     started: Started,
     dump: mut seam::FragmentDump,
@@ -203,6 +212,28 @@ fn test_selected(
     }
     if choices.len() > 1 {
         resolved.programs = test_programs(choices)
+    }
+    let build_for: ?target::Target = try chosen_target(
+        "test",
+        resolved.root,
+        opts.given,
+        opts.here,
+        io,
+    )
+    if build_for == null {
+        return 1
+    }
+    opts.build_for = build_for
+    let refused: ?u8 = target_status(
+        "test",
+        build_for,
+        opts.here,
+        opts.sanitizer,
+        mut opts.runner,
+        io,
+    )
+    if refused != null {
+        return refused
     }
     let selected: TargetSelection = try resolved.select_sources("test", io)
     let chosen: CommandTarget
@@ -280,7 +311,7 @@ fn test_selected(
         }
         if (
             (prepared == null || prepared.needs_deps)
-            && !try local->add_dependencies(mut pins, mut layout, mut selection, io)
+            && !try local->add_dependencies(build_for, mut pins, mut layout, mut selection, io)
         ) {
             layout->report(null, mut selection)
             try stdout::print(no_files(chosen.dir, mut selection), io)

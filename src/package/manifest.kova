@@ -1,6 +1,7 @@
 //! A package's manifest, `kova.toml`: lines of `key = "value"`, `#` comments,
 //! and tables. `name`, `version`, `public = ["api", …]`, the modules below the
-//! root that other packages may import; `[deps]`, the Git or local path
+//! root that other packages may import; `targets = ["linux-x86_64", …]`, the
+//! targets the package is for; `[deps]`, the Git or local path
 //! dependencies; `[c]`, the C libraries and the C (`.c`) and assembly (`.S`)
 //! files the package links; and `[release]`'s `checks`. Any other key is
 //! reported, each problem with its fix.
@@ -40,6 +41,23 @@ pub struct Citem {
 pub struct Ctable {
     pub libs: List<Citem> = List<Citem>.new(),
     pub sources: List<Citem> = List<Citem>.new(),
+}
+
+// Whose manifest is read: the package's own, or a dependency's, written maybe
+// for a newer `kova`.
+pub enum Whose implements std::Equality {
+    Own,
+    Dependency,
+}
+
+// What a `targets` line lists, and where the line is. In a package's own, each
+// name is a target's, given once, and there is at least one.
+pub struct Targets {
+    pub at: u32,
+    // As written.
+    pub written: List<String>,
+    // Those of `written` that are targets, each once.
+    pub listed: List<target::Target>,
 }
 
 // Where a dependency's source comes from.
@@ -113,6 +131,8 @@ pub struct Manifest {
     // Empty when it gives none that is a version.
     pub version: String,
     pub public: List<Public>,
+    // Null when it doesn't say what the package is for, which claims nothing.
+    pub targets: ?Targets = null,
     pub requires: List<Require>,
     // Whether every line of `[deps]` is one to fetch: one that isn't leaves
     // a module its imports name unknown.
@@ -414,6 +434,7 @@ pub fn c_sources(text: String) List<String> {
 pub fn parse(
     dir: String,
     src: own diag::Source,
+    whose: Whose,
     diags: mut diag::DiagnosticList,
     io: std::Io,
 ) ?Manifest {
@@ -422,6 +443,8 @@ pub fn parse(
     var version = false
     var version_text: String = ""
     var public: ?List<Public> = null
+    var targets: ?Targets = null
+    var given_targets = false
     var requires = List<Require>.new()
     var deps_ok = true
     var deps_end: ?usize = null
@@ -474,7 +497,7 @@ pub fn parse(
                     at,
                     "manifest-key",
                     "`kova.toml` has no table `[${t}]`",
-                    "remove it and its lines: the keys so far are `name`, `version` and `public`, at the top of the file, and the tables `[deps]`, `[c]` and `[release]`",
+                    "remove it and its lines: the keys so far are `name`, `version`, `public` and `targets`, at the top of the file, and the tables `[deps]`, `[c]` and `[release]`",
                 )
             }
             continue
@@ -515,7 +538,7 @@ pub fn parse(
                     at,
                     "manifest-syntax",
                     "a line of `kova.toml` is `key = \"value\"`, or a table, as `[deps]`",
-                    "remove the line, or write it as `name = \"…\"`, `version = \"…\"` or `public = [\"…\"]`, the keys so far",
+                    "remove the line, or write it as `name = \"…\"`, `version = \"…\"`, `public = [\"…\"]` or `targets = [\"…\"]`, the keys so far",
                 )
             }
             continue
@@ -524,6 +547,16 @@ pub fn parse(
         let after: String = line[(eq + 1)..]
         let whole: String = trimmed(after, false)
         let value_at: u32 = at + u32(leading(after, false) + eq + 1)
+        if table != Table.Top && key == "targets" && whole.starts_with("[") {
+            diags->add(
+                src,
+                at,
+                "manifest-key",
+                "`targets` is the package's own key, and here it is in a table",
+                "move the line to the top of the file, above every table",
+            )
+            continue
+        }
         if table == Table.Deps {
             let count: usize = requires.len()
             if name_ok {
@@ -546,13 +579,18 @@ pub fn parse(
             continue
         }
         if key == "targets" {
-            diags->add(
-                src,
-                at,
-                "not-built",
-                "`targets` is not built yet: a package is built for the machine it is on",
-                "remove the line `targets = …`",
-            )
+            if given_targets {
+                diags->add(
+                    src,
+                    at,
+                    "manifest-key",
+                    "`targets` is already given",
+                    "remove this line",
+                )
+                continue
+            }
+            given_targets = true
+            targets = target_line(src, at, whole, value_at, whose, mut diags)
             continue
         }
         if key == "kind" {
@@ -573,7 +611,7 @@ pub fn parse(
                 at,
                 "manifest-key",
                 "`kova.toml` has no key `${key}`",
-                "remove the line: the keys so far are `name`, `version` and `public`",
+                "remove the line: the keys so far are `name`, `version`, `public` and `targets`",
             )
             continue
         }
@@ -704,12 +742,152 @@ pub fn parse(
         name: own name ?? "",
         version: own version_text,
         public: own public ?? List<Public>.new(),
+        targets: own targets,
         requires: own requires,
         deps_ok: deps_ok,
         deps_end: deps_end,
         c: Ctable{ libs: own c.libs, sources: own c.sources },
         checks: checks ?? true,
     }
+}
+
+// What a `targets` line at `at` says; null where it has a problem, each reported.
+// A dependency's need only be a list: a name unknown here is no target being
+// built, and an older `kova` must read a line that a newer one's target is in.
+fn target_line(
+    src: diag::Source,
+    at: u32,
+    value: String,
+    value_at: u32,
+    whose: Whose,
+    diags: mut diag::DiagnosticList,
+) ?Targets {
+    let items: ?List<Field> = string_list(value)
+    if items == null {
+        let rule = "`targets` lists the targets the package is for, each as `os-arch` in double quotes, on one line and with no comma after the last: `targets = [\"linux-x86_64\", \"macos-arm64\"]`"
+        let alone: String = value_end(value)
+        if target::Target.parse(trim_quotes(alone)) != null {
+            diags->add(
+                src,
+                value_at,
+                "manifest-value",
+                own rule,
+                "write `targets = [\"${trim_quotes(alone)}\"]`",
+            )
+            return null
+        }
+        diags->add(
+            src,
+            value_at,
+            "manifest-value",
+            own rule,
+            "write such a list, of ${target::name_list(target::ALL, "or")}",
+        )
+        return null
+    }
+    let strict: bool = whose == Whose.Own
+    if strict && items.len() == 0 {
+        diags->add(
+            src,
+            value_at,
+            "manifest-value",
+            "`targets` lists no target, and a package for none can't be built",
+            "list the targets the package is for, as `targets = [\"linux-x86_64\"]`, or remove the line: with none, a package doesn't say",
+        )
+        return null
+    }
+    var written = List<String>.new()
+    var listed = List<target::Target>.new()
+    var ok = true
+    for x in items {
+        let x_at: u32 = value_at + x.at
+        written->push(x.value.clone())
+        let t: ?target::Target = target::Target.parse(x.value)
+        if t == null {
+            if strict {
+                ok = false
+                unknown_target(src, x_at, x.value, mut diags)
+            }
+            continue
+        }
+        if listed.contains(t) {
+            if !strict {
+                continue
+            }
+            ok = false
+            diags->add(
+                src,
+                x_at,
+                "manifest-value",
+                "`${x.value}` is already listed",
+                "remove this one",
+            )
+            continue
+        }
+        listed->push(t)
+    }
+    if !ok {
+        return null
+    }
+    return Targets{ at: at, written: own written, listed: own listed }
+}
+
+// Reports `name`, a string of a `targets` line at `at` that names no target.
+fn unknown_target(src: diag::Source, at: u32, name: String, diags: mut diag::DiagnosticList) {
+    let message = "`${name}` names no target: one is an `os-arch` pair, ${target::name_list(target::ALL, "or")}"
+    let meant: List<target::Target> = target::targets_meant(name)
+    if meant.len() == 1 {
+        diags->add(src, at, "manifest-value", own message, "write `\"${meant[0].name()}\"`")
+        return
+    }
+    let fix: String
+    if meant.len() == 0 {
+        fix = "write one of these, or remove it"
+    } else {
+        fix = "list the pairs the package is for, of ${target::name_list(meant, "and")}"
+    }
+    diags->add(src, at, "manifest-value", own message, own fix)
+}
+
+// A package's manifest and its `targets` line.
+pub struct Stated {
+    pub src: diag::Source,
+    pub targets: Targets,
+}
+
+// The `targets` line of the package in `dir`, read before the package is, to
+// choose what to build it for. Null where there is none, or one with a problem,
+// which reading the package reports.
+pub fn stated_targets(dir: String, io: std::Io) ?Stated!std::IoError {
+    let text: String = try read_file(join(dir, "kova.toml"), io)
+    // Most packages have no such line, and every command asks.
+    if !text.contains("targets") {
+        return null
+    }
+    let src = diag::Source.init("kova.toml", own text)
+    var targets: ?Targets = null
+    var offset: u32 = 0
+    for raw in src.text.split("\n") {
+        let at: u32 = offset + u32(leading(raw, true))
+        offset += u32(raw.len() + 1)
+        let line: String = trimmed(raw, true)
+        // The package's own keys are above every table.
+        if line.starts_with("[") {
+            break
+        }
+        let eq: ?usize = line.index_of("=")
+        if eq == null || trimmed(line[..<eq], false) != "targets" {
+            continue
+        }
+        var unreported = diag::DiagnosticList{ .. }
+        let value: String = trimmed(line[(eq + 1)..], false)
+        targets = target_line(src, at, value, at, Whose.Own, mut unreported)
+        break
+    }
+    if targets == null {
+        return null
+    }
+    return Stated{ src: own src, targets: own targets }
 }
 
 // `value` up to its closing quote, where only a comment follows that.

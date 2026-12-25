@@ -362,6 +362,12 @@ class CheckCases(unittest.TestCase):
         self.assertFalse(check_cases.matches(*want, 1, b'%d errors\n' % shown, b'', 'another'))
         self.assertFalse(check_cases.matches(b'%d errors' % (snapshot + 1), False, 1, b'%d errors\n' % shown, b'', name))
 
+    def test_no_errors_only_for_a_listed_case(self):
+        for name in check_cases.CLEAN_IN_CHECK:
+            self.assertTrue(check_cases.matches(b'1 error', False, 0, b'', b'', name))
+            self.assertFalse(check_cases.matches(b'1 error', False, 0, b'1 error\n', b'', name))
+        self.assertFalse(check_cases.matches(b'1 error', False, 0, b'', b'', 'another'))
+
     def test_count_before_fix_reports_and_build_only_exception(self):
         self.expected.write_bytes(b'error[c-link]\n1 error, 1 warning\n\nfix of x\n2 errors\nexit: 1\n\nrun: x\n')
         want = check_cases.expected(self.case)

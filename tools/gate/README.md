@@ -170,7 +170,7 @@ Scheduled `main` assigns the broad compiler checks to [compiler-package](#compil
 
 | Check | Hosted time | Run locally with `python3 tools/test.py fast` |
 | --- | ---: | --- |
-| Command comparison (582 keys; timed with 674, reviewed baseline and Python capture by default) and crash and inventory checks (3,684 actions) | 140 s together | `--only command-ratchet` |
+| Command comparison (580 keys; timed with 674, reviewed baseline and Python capture by default) and crash and inventory checks (3,684 actions) | 140 s together | `--only command-ratchet` |
 | Entire package (1,433 tests) | 69 s | `--only compiler-tests --no-cache` |
 
 Left to the scheduled runs, each with what it cost `fast` when it ran there (development host, under other work). `fast` prints a note for each one the change routes, naming the lane that covers it, and `--only STEP` still runs it by hand:

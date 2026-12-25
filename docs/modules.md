@@ -97,6 +97,7 @@ Here is the complete `shop/kova.toml`. Keys like `name` go at the top level, not
 name    = "shop"
 version = "1.4.0"
 public  = ["money"]
+targets = ["linux-x86_64", "linux-arm64", "macos-arm64"]
 
 [deps]
 prices = { path = "../prices" }
@@ -106,8 +107,9 @@ libs    = ["m"]
 sources = ["vendor/fold.c"]
 ```
 
-- Keys: `name` (snake_case, the root module's import name), `version` (`"X.Y.Z"`, no leading zeros, or a [prerelease](#prereleases) such as `"X.Y.Z-rc.1"`), `public`, `[deps]`, `[c]` (`kova doc c-abi#linking`). Any other key is `manifest-key`.
+- Keys: `name` (snake_case, the root module's import name), `version` (`"X.Y.Z"`, no leading zeros, or a [prerelease](#prereleases) such as `"X.Y.Z-rc.1"`), `public`, `targets`, `[deps]`, `[c]` (`kova doc c-abi#linking`). Any other key is `manifest-key`.
 - `public` lists the modules below the root that other packages may import; the root module is always public.
+- `targets` lists the platforms the package is for (`kova doc platforms#what-a-package-is-for`). Leave it out unless the package is for some platforms only.
 - A program reads the version from there, so that it is written once: `import shop::kova_toml`, then `kova_toml::VERSION`. See [the package's own version](#the-packages-own-version).
 - A `.kova` file beside `kova.toml` is `package-layout`: code lives in `src/`.
 - `fn main` in the root module makes the package a program. Without it the package is a library, and also a C library if a public module has an `export fn` (`kova doc cli#build-outputs`).
@@ -201,4 +203,4 @@ The `file://` URL is absolute and machine-local; don't publish that entry. Allow
 
 - Source files are `<name>.kova` and tests `<name>.test.kova`, `<name>` in snake_case (`file-name`). Module directories are snake_case with no dots (`module-name`).
 - Any other dotted part is `file-name`, fixed by joining with `_` (`parser.gen.kova` to `parser_gen.kova`).
-- Target suffixes such as `backend.linux.kova` are reserved and rejected (`file-name`), as is the `targets` manifest key (`not-built`): a package builds the same code for every target (`kova doc platforms`).
+- Target suffixes such as `backend.linux.kova` are reserved and rejected (`file-name`): a package builds the same files for every target (`kova doc platforms`).

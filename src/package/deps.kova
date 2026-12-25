@@ -47,6 +47,7 @@ import std::time
 import std::env
 import kova_compiler::diag
 import kova_compiler::store
+import kova_compiler::target
 
 // Older compilers sweep `tmp-*` by age and take no locks, so a fetch uses
 // another prefix.
@@ -919,6 +920,7 @@ fn (rs: mut Resolver)->read_local(
     let parsed: ?Manifest = parse(
         dir,
         diag::Source.init("${label}kova.toml", own text),
+        Whose.Dependency,
         mut diags,
         io,
     )
@@ -1932,6 +1934,7 @@ fn (rs: mut Resolver)->read_node(
     let parsed: ?Manifest = parse(
         dir,
         diag::Source.init("${label}kova.toml", own text),
+        Whose.Dependency,
         mut diags,
         io,
     )
@@ -2708,9 +2711,10 @@ fn on_line(name: String, v: String) String {
 // Appends the modules of the dependencies of the package `local` read,
 // each selected dependency's files after the package's own. Version
 // resolution still sees the whole manifest, so a focused build chooses the
-// same versions as the package build. False when a dependency can't be had,
-// each problem reported.
+// same versions as the package build. False when a dependency can't be had or
+// isn't for what the package is, built for `build_for`, each problem reported.
 pub fn (local: mut Local)->add_dependencies(
+    build_for: target::Target,
     pins: mut Pins,
     layout: mut Layout,
     diags: mut diag::DiagnosticList,
@@ -2725,6 +2729,10 @@ pub fn (local: mut Local)->add_dependencies(
         return true
     }
     let resolved: Resolved = try (own held).resolve(mut pins, mut diags, io)
+    if !resolved.failed && resolved.refuse_targets(build_for, mut diags) {
+        local.manifest = own resolved.root
+        return false
+    }
     return try local->include_dependencies(own resolved, mut layout, mut diags, io)
 }
 
@@ -2748,6 +2756,104 @@ pub fn (local: mut Local)->cached_dependencies(
     return try local->include_dependencies(own resolved, mut layout, mut diags, io)
 }
 
+// Reports each dependency whose own `targets` line leaves out a target the package is for: each
+// that the package's line lists, else `build_for`. A dependency with no line is taken as it is, and
+// a name in one that is no target here covers none.
+fn (resolved: Resolved).refuse_targets(
+    build_for: target::Target,
+    diags: mut diag::DiagnosticList,
+) bool {
+    let root: Manifest = resolved.root
+    var refused = false
+    for dep in resolved.found {
+        let theirs: ?Targets = dep.manifest.targets
+        if theirs == null {
+            continue
+        }
+        var missing = List<target::Target>.new()
+        if root.targets == null {
+            if !theirs.listed.contains(build_for) {
+                missing->push(build_for)
+            }
+        } else {
+            for t in root.targets.listed {
+                if !theirs.listed.contains(t) {
+                    missing->push(t)
+                }
+            }
+        }
+        if missing.len() == 0 {
+            continue
+        }
+        refused = true
+        let name: String = dep.package.name
+        let their_line: u32 = dep.manifest.src.line_col(theirs.at).line
+        let their_place = "${dep.manifest.src.name}:${their_line}"
+        let lacking: String = target::name_list(missing, "and")
+        // The package's own line that brings it in.
+        let top: String
+        let who: String
+        if dep.package.via == null {
+            top = name.clone()
+            who = "`${name}`"
+        } else {
+            top = dep.package.via.name.clone()
+            who = "`${name}`, which `${top}` brings in,"
+        }
+        var at: u32 = 0
+        for r in root.requires {
+            if r.name == top {
+                at = r.at
+            }
+        }
+        let lists: String
+        if theirs.written.len() == 0 {
+            lists = "lists nothing"
+        } else {
+            lists = "lists ${target::quoted_list(theirs.written, "and")}"
+        }
+        var fix = ""
+        if dep.package.local != null {
+            fix = "add ${lacking} at ${their_place} if `${name}` works there"
+        } else if dep.package.via != null && dep.package.via.local != null {
+            fix = "have `${top}` depend on a version of `${name}` that works there"
+        } else {
+            fix = "depend on a version of `${top}` that works there"
+        }
+        let why: String
+        if root.targets == null {
+            why = "this package is built for ${lacking} here"
+            if theirs.listed.len() != 0 {
+                var list = ""
+                for t in theirs.listed {
+                    if list != "" {
+                        list->append(", ")
+                    }
+                    list->append("\"${t.name()}\"")
+                }
+                fix->append(
+                    ", or say what this package is for: add `targets = [${list}]` at the top of `kova.toml`",
+                )
+            }
+        } else {
+            let line: u32 = root.src.line_col(root.targets.at).line
+            why = "`targets` at kova.toml:${line} says this package is for ${lacking}"
+            // A line that lists nothing is an error.
+            if missing.len() != root.targets.listed.len() {
+                fix->append(", or take ${lacking} out at kova.toml:${line}")
+            }
+        }
+        diags->add(
+            root.src,
+            at,
+            "package-target",
+            "${why}, and ${who} is not: its own `targets`, at ${their_place}, ${lists}",
+            own fix,
+        )
+    }
+    return refused
+}
+
 fn (local: mut Local)->include_dependencies(
     resolved: own Resolved,
     layout: mut Layout,
@@ -2767,23 +2873,4 @@ fn (local: mut Local)->include_dependencies(
         try d.append(u32(k + 1), mut layout, mut diags, mut local.files, io)
     }
     return true
-}
-
-// The `.kova` files of the package in `dir`: the root module's first, each
-// module's sorted by name, then those of its dependencies. Errors of the
-// manifests, of the layout and of fetching go to `diags`. No files when the
-// manifest gives no name to build with, or when a dependency can't be had.
-pub fn selected_files(
-    dir: String,
-    programs: Programs,
-    pins: mut Pins,
-    diags: mut diag::DiagnosticList,
-    io: std::Io,
-) Local!std::IoError {
-    var layout = Layout{ .. }
-    var local: Local = try local_files(dir, programs, true, mut layout, mut diags, io)
-    if !try local->add_dependencies(mut pins, mut layout, mut diags, io) {
-        return Local{ .. }
-    }
-    return local
 }

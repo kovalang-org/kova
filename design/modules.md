@@ -185,7 +185,7 @@ weather/
 
 ## Platform differences
 
-Kova makes the same code for every [target](build.md#compilation): x86-64 and arm64 Linux, and macOS on Apple silicon. The rules below are the design for code that differs by target (planned), except the file-name rule: a target word in a file name is an error until platform files exist.
+Kova makes the same code for every [target](build.md#compilation): x86-64 and arm64 Linux, and macOS on Apple silicon. A package says which targets it is for in its [`targets` line](#the-targets-line). The other rules below are the design for code that differs by target (planned), except the file-name rule: a target word in a file name is an error until platform files exist.
 
 Application code never sees this. It is how the standard library, and the few libraries that wrap a platform-specific C library or carry per-architecture code, say which implementation belongs to which target.
 
@@ -196,12 +196,12 @@ Application code never sees this. It is how the standard library, and the few li
 - **CPU features are not a file suffix.** The feature level is a release setting ([Build modes and checks](build.md#build-modes-and-checks)). Code uses the portable SIMD vector types ([Expressions](expressions.md#simd-vectors)), and the optimiser uses whatever the level allows.
 - **There are no user-defined build flags.**
 - **A target is named `os-arch`:** `linux-x86_64`, `macos-arm64`, `windows-x86_64`. What else a build is for (the C library, a CPU level) is chosen by the toolchain and seen only by `c.h`'s own `#if`.
-- **`targets` lists `os-arch` pairs, never a wider word.** A list that grew with the compiler would make a new target fail packages nobody edited. No `targets` line means every target, later ones too. A package with a suffixed file must have the line, and a dependency supports every target of the packages that import it.
+- **A package with a suffixed file must have a [`targets` line](#the-targets-line)**, so that a target with no declaration of a name is found without a machine of it.
 - **`kova check` checks each target the package lists**, and the host alone when it lists none. An error in code every target shares prints once, with the targets it holds on.
 - **A module that imports `c` is checked only for the targets whose headers the machine has.** A `c.h` that includes only the C compiler's own headers, which `kova` carries (`<stdint.h>`, `<stddef.h>`), and the package's reads for every target, with that target's C types. For Linux on another architecture `kova` carries the C library's headers too, those of the musl its executables for that target link, so a `c.h` that includes `<stdio.h>` or `<fcntl.h>` reads there; Linux's own (`<linux/…>`) aren't carried. One that includes a system header the machine lacks for another target leaves out of that target's check each module that imports its `c`, and each module that imports one left out, whose uses of it can't be checked. A note names the modules skipped for each other target, with the header or import why. The check never fails for that, with `--release` too: an error is the source's to fix, and a machine without another system's headers isn't. For the machine's own target a header not found is an error.
 - **What code outside a module can see has the same types on every target.** A `pub` function and an `export fn` have the same signature on each, and a `pub` type with its fields, an `export` declaration and a `pub` constant are declared in a file with no suffix. Bodies, and declarations without `pub`, may differ. A type declared in suffixed files is an owner on every target (it moves; no derived `clone`, `==` or hash), so a type over it behaves the same everywhere, checked without the other targets' headers. A struct that holds a `c::` type gets the same rule ([C ABI](c-abi.md#a-c-handle)).
 - **Code for one target is a suffixed file, the one form.** A value per target is a constant without `pub` in each suffixed file, `sep.unix.kova` beside `sep.windows.kova`. A new target then always meets "no declaration for this target", never an `else` taken in silence. `cfg!`, `#if`, `runtime.GOOS` and `builtin.os` are errors that name the files and the manifest line.
-- **`usize` is 64 bits on every target Kova makes code for.** Once `targets` exists, a `usize` or `isize` value known at compile time in a package with no `targets` line must fit 32 bits (planned): the package claims every target, and a 32-bit one will come. The fix is `u64`.
+- **`usize` is 64 bits on every target Kova makes code for.** A `usize` or `isize` value known at compile time in a package with no `targets` line must fit 32 bits (planned): the package has not stated its targets, and a 32-bit one will come. The fix is `u64`.
 
 ```
 src/poll/
@@ -211,14 +211,24 @@ src/poll/
   backend.windows.kova    fn backend_wait(…)    compiled only for Windows
 ```
 
+### The `targets` line
+
 ```toml
-targets = ["linux-x86_64", "linux-arm64", "macos-arm64", "windows-x86_64"]
+targets = ["linux-x86_64", "linux-arm64", "macos-arm64"]
 ```
+
+- **It lists the targets the package is for, and no others.** With no line, a package has not stated them, which is not a claim of every target: most packages are written and tested on one machine, and a target that lacks something `std` has elsewhere would make such a claim false for packages nobody edited.
+- **It lists `os-arch` pairs, never a wider word.** A list that grew with the compiler would make a new target fail packages nobody edited. In a package's own line an unknown name is an error that lists the valid ones, a name given twice is one, and so is an empty list. For another toolchain's spelling, such as `linux-amd64`, the fix is Kova's, `linux-x86_64`.
+- **A command with no `--target` builds for its machine, if the package is for it.** Where the line leaves that out and names one target, the command takes that one, so a package for a single other platform is checked and built with no flag. `run` and `test` need a machine of the target, and say so. Where it names several, the command asks for `--target`: any choice would be a guess.
+- **`--target` naming a target the line leaves out is an error at the line.** Whoever knows that the package works there adds it.
+- **A dependency is for every target of the package that is built:** each that the package's line lists, or, with no line, the one it is built for. The error names the dependency and both lines, as they are written, on whichever machine it is found. The rule holds for a dependency of a dependency, but one dependency's line isn't compared with another's: a false claim there is its author's to fix, and stops no build that doesn't rely on it. A dependency with no line is accepted, since it says nothing to contradict.
+- **In a dependency's line only the targets it covers count.** A name this `kova` doesn't know, a repeated name and an empty list are no errors there: they cover nothing. Otherwise a dependency that adds a new target would break every package that uses it on an older `kova`, though nothing they build changed. A misspelt name still shows, in the error for the target it should have covered. A value that isn't a list of strings is an error in any manifest.
+- **The line reaches no code.** A package builds from the same files for every target.
 
 ## Costs accepted
 
 - **A one-line platform difference still needs a file per platform.**
-- **A package with platform files is edited to gain a target**, since `targets` lists pairs, and every package that depends on it lists targets too. One that imports `c` and lists none claims every target, and nothing checks the claim off the host. `[c]` libraries and sources for one target only have no form yet.
+- **A package with platform files is edited to gain a target**, since `targets` lists pairs, and so is every package with a `targets` line that depends on it. Nothing checks the line's claim off the host: a command checks one target. `[c]` libraries and sources for one target only have no form yet.
 - **An unmaintained library can hold others back.** One that asks for an old major version of a package blocks a program that needs the new one until the program uses a `path` copy, and blocks a published library until it depends on a fork of the unmaintained one under a new name.
 - **A breaking change from one 0.x version to the next, or to 1.x, arrives in a build without a word** when it still compiles.
 - **A package can't offer optional features**, such as a build with and without TLS.
@@ -288,7 +298,7 @@ targets = ["linux-x86_64", "linux-arm64", "macos-arm64", "windows-x86_64"]
 ### Not yet
 
 - **A target constant, `target::os`, or `std::target`.** A `bool` with an `else` gives a new target a branch in silence, and an enum that gains a variant breaks every `match` on a compiler upgrade. Would come with a case a suffixed file can't meet.
-- **Platform files and `targets`** (planned) come when a second target can run, or `std`'s own OS layer moves from C to such files. How an assembly source is picked per architecture is decided then.
+- **Platform files** (planned) come when a second target can run, or `std`'s own OS layer moves from C to such files. How an assembly source is picked per architecture is decided then.
 - **Two major versions of a package in one build.** Would come with a library author blocked by a dependency that doesn't move. An override in the manifest of the package being built wouldn't help them: it can't reach the programs that use their library.
 - **Optional package features.** Would come with a library whose users need a build with and without a part, such as TLS.
 - **A convention for generated files.** A generator is a Kova program run by hand, never by the build; its output is checked in, its first line names the program that made it, and a test compares it with what the generating function returns. With it, printing a plain-data value as the Kova literal that makes it, as a `std::Duration` already prints, so a generator is a few lines. Comes when a table too large to review by hand, or a second generated table, needs one. Templates that generate code are a separate question.

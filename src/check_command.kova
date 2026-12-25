@@ -62,7 +62,7 @@ fn append_inventory(
 fn run_check_command(args: []String, inv: mut checker::CheckInventory, io: std::Io) u8 {
     if args.len() == 2 && args[0] == "--internal-format-probe" {
         let target = CheckTarget{ build_for: host::running_target(), probe: true, .. }
-        return target.run(args[1], mut inv, io)
+        return (own target).run(args[1], mut inv, io)
     }
     let line: CommandLine = parse_command_line("check", args, io)
     let opts: BuildOptions
@@ -71,7 +71,7 @@ fn run_check_command(args: []String, inv: mut checker::CheckInventory, io: std::
         CommandLine.Refused => return refuse(line.reason, "command line", mut inv, io)
         CommandLine.Parsed => opts = own line.options
     }
-    var target = CheckTarget{ build_for: opts.build_target(), .. }
+    var target = CheckTarget{ given: opts.target, build_for: opts.build_target(), .. }
     let directory: ?String = opts.std_dir
     if directory != null {
         let texts: List<String>!host::FileFailure = read_std(directory, io)
@@ -96,17 +96,18 @@ fn run_check_command(args: []String, inv: mut checker::CheckInventory, io: std::
     target.release = opts.release
     target.fresh = opts.fresh
     let given: ?String = own opts.path
-    return target.run(own given ?? ".", mut inv, io)
+    return (own target).run(own given ?? ".", mut inv, io)
 }
 
-fn (target: CheckTarget).run(input: String, inv: mut checker::CheckInventory, io: std::Io) u8 {
-    let status: u8!std::IoError = target.resolve_and_check(input, mut inv, io)
+fn (target: own CheckTarget).run(input: String, inv: mut checker::CheckInventory, io: std::Io) u8 {
+    let probe: bool = target.probe
+    let status: u8!std::IoError = (own target).resolve_and_check(input, mut inv, io)
     if status.error != null {
         let failure: host::FileFailure = host::FileFailure.at(
             host::Doing.ReadPackage{ path: input.clone() },
             status.error,
         )
-        if target.probe {
+        if probe {
             return probe_output(failure.message("check"), 1, io)
         }
         stderr::print(failure.message("check"), io)
@@ -116,6 +117,8 @@ fn (target: CheckTarget).run(input: String, inv: mut checker::CheckInventory, io
 }
 
 struct CheckTarget {
+    // What `--target` names.
+    given: ?target::Target = null,
     build_for: target::Target,
     codes: List<String> = List<String>.new(),
     internals: List<String> = List<String>.new(),
@@ -139,7 +142,7 @@ fn print_refusal(reason: String, site: String, io: std::Io) u8 {
     return UNHANDLED
 }
 
-fn (t: CheckTarget).resolve_and_check(
+fn (asked: own CheckTarget).resolve_and_check(
     input: String,
     inv: mut checker::CheckInventory,
     io: std::Io,
@@ -147,6 +150,21 @@ fn (t: CheckTarget).resolve_and_check(
     let resolved: ?ResolvedTarget = try resolve_target(input, "check", io)
     if resolved == null {
         return 1
+    }
+    var t: CheckTarget = own asked
+    // The formatter reads the package's own files, the same for every target.
+    if !t.probe {
+        let build_for: ?target::Target = try chosen_target(
+            "check",
+            resolved.root,
+            t.given,
+            host::running_target(),
+            io,
+        )
+        if build_for == null {
+            return 1
+        }
+        t.build_for = build_for
     }
     if t.codes.len() != 0 {
         try announce_package(resolved.root, io)
@@ -243,7 +261,7 @@ fn (t: CheckTarget).discover(
         && local.manifest.requires.len() != 0
         && (read == null || read.needs_deps || !resolved.programs.focused())
     ) {
-        if !try local->add_dependencies(mut pins, mut layout, mut selection, io) {
+        if !try local->add_dependencies(t.build_for, mut pins, mut layout, mut selection, io) {
             if scope != null {
                 layout->report(scope, mut selection)
             }
