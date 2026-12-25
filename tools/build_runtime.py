@@ -32,6 +32,11 @@ RELEASE = ['-O2', '-fno-optimize-sibling-calls']
 FRAMES = ['-fno-omit-frame-pointer', '-mno-omit-leaf-frame-pointer', '-mllvm', '-enable-shrink-wrap=false']
 MODES = {'dev': [*RELEASE, *FRAMES], 'release': RELEASE}
 BACKENDS = {'': ['-DKOVA_INTERNAL_IO_AUTO=1'], '-threads': []}
+BROWSER = 'browser-wasm'
+# What every browser since 2023 runs (Safari 16.4 was the last), and no thread, no 64-bit memory and no exception.
+BROWSER_CPU = ['--target=wasm32-unknown-unknown', '-mcpu=mvp', '-mbulk-memory', '-msign-ext', '-mnontrapping-fptoint',
+               '-mmutable-globals', '-msimd128']
+BROWSER_MODES = {'dev': ['-O2', '-DKOVA_TRACE=1'], 'release': ['-O2', '-DKOVA_PLAIN_HEAP=1']}
 # Don't let the host include paths needed to link the writer leak into target C.
 C_ENV = dict(PATH=os.environ['PATH'], LC_ALL='C', SOURCE_DATE_EPOCH='0')
 
@@ -122,6 +127,26 @@ def build_c(runtime, obj, headers, *, host_linker=None, cross=False):
         with tarfile.open(bundle(triple)) as archive:
             archive.extractall(runtime, filter='data')
         build_musl(runtime, obj, headers, triple, host_linker, full)
+    if full:
+        build_browser(runtime / BROWSER, obj, headers)
+
+
+def browser_cc(headers):
+    """Clang for a page, whose C library is the runtime's own few functions."""
+    return ['clang', '--no-default-config', *BROWSER_CPU, '-nostdinc', '-isystem', headers, '-isystem',
+            'lib/runtime/os/browser/libc', '-std=gnu11', '-fvisibility=hidden', '-ffunction-sections', '-fdata-sections',
+            '-ffp-contract=off', '-fno-math-errno', '-ffile-prefix-map=lib/=',
+            # It has no `puts`, `putchar` or `fwrite` for Clang to turn these into.
+            '-fno-builtin-printf', '-fno-builtin-fprintf']
+
+
+def build_browser(target, obj, headers):
+    """One relocatable object for each mode, which the linker reads whole: no archive, and no index."""
+    target.mkdir()
+    cc = [*browser_cc(headers), runtime_entries.flag(obj)]
+    parallel([partial(subprocess.run, [*cc, *flags, '-c', 'lib/runtime/object.c', '-o',
+                                       target / f'runtime-{mode}.o'], check=True, env=C_ENV)
+              for mode, flags in BROWSER_MODES.items()])
 
 
 def host_arch():

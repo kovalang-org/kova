@@ -3,7 +3,7 @@
 // by OS, `os/sys.h` the interface each OS directory implements, `os/posix/` the systems that
 // share POSIX; `arch/` what differs by processor. This file alone picks an OS's files and a
 // processor's, by the compiler's predefined macros: `os/linux/` for Linux, `os/darwin/` for
-// macOS.
+// macOS, `os/browser/` for WebAssembly.
 //
 // Each system has one include list, in two halves around `core/`'s: what declares the system, which
 // is all `core/` needs of it, and what implements it, which may use the whole of `core/`. So a new
@@ -27,6 +27,10 @@
 #include "arch/arm64/find_byte.h"
 #include "arch/arm64/compare.h"
 #include "arch/arm64/fill.h"
+#elif defined(__wasm__)
+#include "arch/wasm/find_byte.h"
+#include "arch/wasm/compare.h"
+#include "arch/wasm/fill.h"
 #elif !defined(KOVA_INTERFACE_ONLY)
 #error "the runtime has no arch/ files for this processor"
 #endif
@@ -61,6 +65,13 @@
 #if defined(KOVA_LINK_PRIVATE_HEAP) || (!__has_feature(address_sanitizer) && !__has_feature(thread_sanitizer))
 #include "os/posix/heap.h"
 #endif
+#elif defined(__wasm__) && !defined(KOVA_INTERFACE_ONLY)
+#include "os/browser/system.h"
+#include "os/sys.h"
+// Without a C library, its heap is here, before `core/`'s own takes the names.
+#ifndef __EMSCRIPTEN__
+#include "os/browser/heap.h"
+#endif
 #elif defined(KOVA_INTERFACE_ONLY)
 // No system: `core/` read against the interface alone (the runtime's layout check).
 #include "os/sys.h"
@@ -84,6 +95,8 @@
 #include "arch/x86_64/teddy.h"
 #elif defined(__aarch64__)
 #include "arch/arm64/teddy.h"
+#elif defined(__wasm__)
+#include "arch/wasm/teddy.h"
 #endif
 #include "core/teddy.h"
 #if defined(__x86_64__)
@@ -92,6 +105,9 @@
 #elif defined(__aarch64__)
 #include "arch/arm64/fault.h"
 #include "arch/arm64/cpu.h"
+#elif defined(__wasm__)
+#include "arch/wasm/fault.h"
+#include "arch/wasm/cpu.h"
 #endif
 #include "core/core.h"
 #include "core/bytes.h"
@@ -177,4 +193,16 @@
 #include "os/darwin/net.h"
 #include "os/posix/process.h"
 #include "os/posix/testdata.h"
+#elif defined(__wasm__) && !defined(KOVA_INTERFACE_ONLY)
+#include "os/browser/sys.h"
+#include "os/browser/print.h"
+#include "os/absent/files.h"
+#include "os/absent/streams.h"
+#include "os/absent/tty.h"
+#include "os/absent/net.h"
+#include "os/absent/process.h"
+#include "os/absent/signal.h"
+#ifndef __EMSCRIPTEN__
+#include "os/browser/libc.h"
+#endif
 #endif

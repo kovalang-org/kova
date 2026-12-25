@@ -96,6 +96,8 @@ import uuid
 #   gate    main: lanes beyond the always-on checks (GATE_ALWAYS)
 C_ABI = ('c_library', 'export', 'cabi')
 RUNTIME_LANES = frozenset({'sanitized-runtime', 'written-static', 'runtime-probes'})
+# The browser's runtime, which no machine's own suite runs.
+BROWSER_RUNTIME = r'lib/runtime/(?:os/browser|arch/wasm/)|tools/runtime_browser\.'
 CORE_SOURCE = r'(?:cmd/kova/|src/(?:(?:core|mir|checked)/|start\.|native_|target_route|route_gap|check_report))'
 
 
@@ -179,7 +181,7 @@ ROUTES = (
     # Only the native lanes exercise musl and the macOS SDK on their respective hosts.
     Route('runtime conformance inputs', r'tools/(?:build_runtime|macos_target)\.py$|vendor/runtime/.*\.tar\.xz$|'
           r'src/target/target\.kova$', gate=frozenset({'runtime-conformance'})),
-    Route('runtime conformance suite', r'tools/runtime_conformance\.py$', fast=frozenset({'runtime-conformance'}),
+    Route('runtime conformance suite', r'tools/runtime_(?:conformance\.py|browser\.(?:py|mjs))$', fast=frozenset({'runtime-conformance'}),
           hand=frozenset({'runtime-conformance targets'}), gate=frozenset({'runtime-conformance'})),
     # The heap the macOS runtime links under names of its own.
     Route('macOS runtime heap', r'(?:vendor/mimalloc/|tools/heap_names\.py$)',
@@ -753,8 +755,10 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
         add('heavy-queue', extra.get('heavy-queue', '--only=heavy-queue'),
             [sys.executable, '-B', str(ROOT / 'tools/gate/check_heavy.py')])
     if 'runtime-conformance' in extra or only == 'runtime-conformance':
-        # This machine's alone; by hand the other targets too (HAND).
-        targets = ['host', *(['aarch64-linux-musl', 'aarch64-macos'] if only == 'runtime-conformance' else [])]
+        # This machine's alone, and the browser's after a change to its own files; by hand the other targets too (HAND).
+        browser = only == 'runtime-conformance' or any(re.match(BROWSER_RUNTIME, path) for path in changed.paths)
+        targets = ['host', *(['aarch64-linux-musl', 'aarch64-macos'] if only == 'runtime-conformance' else []),
+                   *(['browser-wasm'] if browser else [])]
         add('runtime-conformance', extra.get('runtime-conformance', '--only=runtime-conformance'),
             [sys.executable, '-B', str(ROOT / 'tools/runtime_conformance.py'), *targets])
     # kova check: the changed and routed cases; after a change to the case runner, or with --only check, a sample of

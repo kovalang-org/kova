@@ -68,9 +68,13 @@ static void test_no_disk(void) {
     CHECK(kova_native_os_file_lock(NULL, NULL, TEXT("a"), 0666, &lock, here) == 4 && lock == -1);
     kova_os_file_unlock(NULL, file, here);
     // Under an open directory, in either world.
-    void *world = kova_os_sim_new(1, here);
-    for (int i = 0; i < 2; i++) {
-        void *in = i == 0 ? NULL : world;
+#ifdef KOVA_SYS_NO_WORLD
+    void *worlds[] = {NULL};
+#else
+    void *worlds[] = {NULL, kova_os_sim_new(1, here)};
+#endif
+    for (size_t i = 0; i < sizeof worlds / sizeof *worlds; i++) {
+        void *in = worlds[i];
         CHECK(kova_native_os_open_entry(in, NULL, -1, TEXT("a"), 0, here) == -4);
         CHECK(kova_native_os_lock_entry(in, NULL, file, TEXT("a"), false, true, &lock, here) == 4 && lock == -1);
         CHECK(kova_os_file_snapshot(in, file, &ids[0], &ids[1], &size, &seconds[0], &nanos[0], &seconds[1], &nanos[1], &seconds[2], &nanos[2], here) == 4);
@@ -80,10 +84,12 @@ static void test_no_disk(void) {
     CHECK(kova_native_os_edit_entry(file, TEXT("a"), 0, here) == 4);
     CHECK(kova_native_os_link_entry(file, TEXT("a"), file, TEXT("b"), here) == 4);
     CHECK(kova_native_os_move_entry(file, TEXT("a"), file, TEXT("b"), true, here) == 4);
+#ifndef KOVA_SYS_NO_WORLD
     // A test that was given files has them or fails; one given none runs.
-    CHECK(kova_testdata_load(world, "testdata", here) == 4);
-    CHECK(kova_testdata_load(world, NULL, here) == 0 && kova_testdata_load(world, "", here) == 0);
-    kova_os_sim_drop(world, here);
+    CHECK(kova_testdata_load(worlds[1], "testdata", here) == 4);
+    CHECK(kova_testdata_load(worlds[1], NULL, here) == 0 && kova_testdata_load(worlds[1], "", here) == 0);
+    kova_os_sim_drop(worlds[1], here);
+#endif
 }
 
 static void test_no_environment(void) {
@@ -174,6 +180,7 @@ static void test_no_signals(void) {
     CHECK(kova_signals.first == NULL);
 }
 
+#ifndef KOVA_SYS_NO_WORLD
 // ── A simulated world, which has everything ─────────────────────────────────────────────────
 static void test_simulated_files(void *w) {
     kova_string text = {0}, value;
@@ -256,6 +263,7 @@ static void test_simulated_signals(void *w) {
     kova_os_stop_drop(stop, here);
     CHECK(kova_os_sim_signal(w, change, here) && !kova_os_sim_signal(w, interrupt, here));
 }
+#endif
 
 // ── The checking heap, where memory can't be denied ─────────────────────────────────────────
 static bool filled(const uint8_t *p, uint8_t byte, size_t n) {
@@ -296,6 +304,7 @@ int main(void) {
     test_no_processes();
     test_no_signals();
     CHECK(same(kept, "kept") && columns == 0 && rows == 0 && size == 0 && code == 0);
+#ifndef KOVA_SYS_NO_WORLD
     void *w = kova_os_sim_new(7, here);
     test_simulated_files(w);
     test_simulated_terminal(w);
@@ -303,6 +312,7 @@ int main(void) {
     test_simulated_processes(w);
     test_simulated_signals(w);
     kova_os_sim_drop(w, here);
+#endif
     test_heap();
     kova_drop_string(&kept);
     CHECK(kova_heap_check_end());

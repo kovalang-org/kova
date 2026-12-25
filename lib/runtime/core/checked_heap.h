@@ -94,6 +94,8 @@ struct kova_heap_block {
 // Initializers may allocate before main (glibc's, an INITFIRST library's before executable
 // preinit; dyld's): all allocator state the first allocation needs is static, none set up.
 static const bool kova_heap_on = true;
+#elif defined(KOVA_PLAIN_HEAP) // A build without this mode, for its size.
+static const bool kova_heap_on = false;
 #else
 static bool kova_heap_on;
 #endif
@@ -479,7 +481,11 @@ static void kova_heap_fault(uintptr_t addr) {
     }
 }
 
-#ifndef KOVA_LINK_CHECKED_HEAP
+#ifdef KOVA_PLAIN_HEAP
+KOVA_RT bool kova_heap_check_start(void) {
+    return false;
+}
+#elif !defined(KOVA_LINK_CHECKED_HEAP)
 // Called once, before the runtime allocates: a libc block given out before this would
 // not belong to the checking heap. The normal runtime startup installs the fault handler.
 KOVA_RT bool kova_heap_check_start(void) {

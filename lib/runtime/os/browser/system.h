@@ -1,0 +1,58 @@
+// A page or a worker of a browser, on WebAssembly of 32 bits: one thread, no processes, no files, no network
+// and no terminal. What the runtime asks of JavaScript, all of it here, and the names `core/` still takes from
+// a system's own headers (`os/sys.h`).
+//
+// What crosses:
+//
+// From JavaScript, in the module "kova", each imported only by a program that reaches it:
+//   write(stream, at, count)  text for the console: `count` bytes at `at`. `stream`: 1 standard output,
+//                             2 standard error, 3 a panic's message and trace. JavaScript decodes each
+//                             stream as one text, as a call may end inside a character, with U+FFFD for what
+//                             isn't UTF-8, and cuts it into lines, whose rest it still has when the instance
+//                             ends, however it does.
+//   random(at, count)         `crypto.getRandomValues` over at most 65,536 bytes.
+//   monotonic() f64           `performance.now()`: milliseconds, never less than before.
+//   wall() f64                `Date.now()`: milliseconds since 1970.
+// From the module: `memory`, which only the runtime grows, and what the program exports. JavaScript reads the
+// memory through a view made after its last call into the module, as a call may grow it, which leaves an older
+// view empty. An address is an `i32` that JavaScript reads as unsigned (`at >>> 0`).
+//
+// Start-up (`kova_start`, `kova_start_hash`) comes before any other code of the program: in `main`'s own call, and
+// for a library, whose exports are called one by one, in an export that JavaScript calls first. Never as the
+// module's start function: that runs before JavaScript has the memory that `random` fills. Without it the hash
+// seed is 0, which whoever picks a map's keys can count on.
+//
+// The program ends when a call into it throws anything: a panic traps, once its message is written, as do a bad
+// address and a stack that overflows, and an error of a JavaScript function that the program called passes
+// through it. Nothing in the module is dropped or put right then, so JavaScript lets no call in again.
+#ifndef KOVA_BROWSER_SYSTEM_H
+#define KOVA_BROWSER_SYSTEM_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define KOVA_JS(name) __attribute__((import_module("kova"), import_name(#name))) extern
+KOVA_JS(write) void kova_js_write(int32_t stream, const void *at, size_t count);
+KOVA_JS(random) void kova_js_random(void *at, size_t count);
+KOVA_JS(monotonic) double kova_js_monotonic(void);
+KOVA_JS(wall) double kova_js_wall(void);
+#undef KOVA_JS
+
+enum { KOVA_JS_OUTPUT = 1, KOVA_JS_ERROR = 2, KOVA_JS_PANIC = 3 };
+
+// No signal ever comes; `std::Signal`'s numbers are these.
+#define KOVA_SYS_LINUX_SIGNALS 1
+
+// `testing::World` is refused for a browser, whose programs would carry all of it for their `print`s.
+#define KOVA_SYS_NO_WORLD 1
+
+// `KOVA_TASKS_SUSPEND` (`os/sys.h`) belongs here, with its transport in a file of its own. Until then a wait
+// that nothing could end is a panic (`os/browser/sys.h`).
+
+// No page can be protected, so the checking heap fills a freed block, and looks at it again later.
+#define KOVA_SYS_CAN_DENY 0
+
+#endif

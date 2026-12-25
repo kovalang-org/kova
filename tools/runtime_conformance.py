@@ -35,6 +35,11 @@ where tasks suspend over a transport of its own, with none of the epoll backend 
 `lib/runtime/os/absent_test.c` is built once, for the thread backend, with every subject a system may lack
 absent (`lib/runtime/os/sys.h`) and memory that can't be denied, under the checking heap: over `prelude.h` with `os/absent/`'s files in place of the system's.
 
+The target `browser-wasm` (Clang and wasm-ld) has a suite of its own, `lib/runtime/os/browser_test.c`, as the others'
+needs threads and processes: `tools/runtime_browser.py` builds it as the development runtime, the release one and with
+the checking heap, and beside it `absent_test.c` and the tests of `core/`'s byte search, compare, copy and fill, and
+runs each in node and in headless Chrome. An engine that isn't on the PATH prints "not run".
+
 --stress runs only the stress suite, each build for SECONDS (default 10). Its verdict on weak memory
 comes from an arm64 processor: qemu runs a guest on its host's memory order, so under qemu it checks
 only the logic.
@@ -54,6 +59,7 @@ import tarfile
 import tempfile
 
 import build_runtime
+import runtime_browser
 from macos_target import MACOS_MIN
 import runtime_entries
 
@@ -81,7 +87,7 @@ SANITIZERS = {
     'host-tsan': ['clang', '-g', '-fsanitize=thread'],
     'host-asan': ['clang', '-g', '-fsanitize=address,undefined', '-fno-sanitize-recover=all'],
 }
-TARGETS = ['host', *SANITIZERS, *build_runtime.PINS, 'aarch64-macos']
+TARGETS = ['host', *SANITIZERS, *build_runtime.PINS, 'aarch64-macos', build_runtime.BROWSER]
 TIMEOUT = 120
 NOT_RUN = 75
 
@@ -119,7 +125,7 @@ def musl(scratch, target, prefix):
 
 def absent_prelude():
     """`prelude.h`, by which every system lacks each subject it may, and can't deny memory."""
-    text = re.sub(rf'#include "os/(?:posix|linux|darwin)/(?:{"|".join(SUBJECTS)})\.h"\n', '',
+    text = re.sub(rf'#include "os/(?:posix|linux|darwin|browser|absent)/(?:{"|".join(SUBJECTS)})\.h"\n', '',
                   (RUNTIME / 'prelude.h').read_text(encoding='utf-8'))
     text = text.replace('#include "os/sys.h"\n', '#undef KOVA_SYS_CAN_DENY\n#define KOVA_SYS_CAN_DENY 0\n#include "os/sys.h"\n')
     return text + ''.join(f'#include "os/absent/{path.name}"\n' for path in sorted((RUNTIME / 'os/absent').iterdir()))
@@ -203,6 +209,14 @@ def main(args):
         (absent / 'prelude.h').write_text(absent_prelude(), encoding='utf-8')
         shutil.copy(RUNTIME / 'object.c', absent)
         for target in targets:
+            if target == build_runtime.BROWSER:
+                if seconds is None:
+                    counts = runtime_browser.conformance(target, Path(scratch), absent, TIMEOUT)
+                    passed, failed, not_run = map(sum, zip(counts, (passed, failed, not_run)))
+                else:  # One thread, and no task there waits yet.
+                    print(f'{target} not run (the stress suite needs tasks)')
+                    not_run += len(BUILDS)
+                continue
             how = runner(target, Path(scratch))
             each = len(suites) * len(BUILDS) + (seconds is None and 1 + suspends(target))
             label = '' if target == 'host' else target + ' '

@@ -46,6 +46,7 @@ __attribute__((weak)) KOVA_FILL_FN void *memset(void *to, int byte, size_t n) {
 }
 #endif
 
+#if defined(KOVA_SYS_STACK_SECTION) || defined(KOVA_SYS_STACK_LABEL) // Where the compiler itself runs.
 // Private to the system-linked compiler, including its C library. Libraries
 // run on pthreads, but still need the sanitizer depth check and worker setup.
 // Return -1 to check the pthread bounds, otherwise whether to change stacks.
@@ -87,6 +88,7 @@ __attribute__((used, section(KOVA_SYS_STACK_SECTION)))
 static const struct kova_stack_hooks kova_compiler_stack
 #endif
     = {kova_fiber_low, kova_register_worker_stack, &kova_panic_first};
+#endif
 
 // Install the program's signal dispositions before checking can fail. No Kova
 // allocations occur before the checking heap takes over (including argv). A runtime

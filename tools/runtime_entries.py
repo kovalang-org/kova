@@ -7,8 +7,8 @@ Generated code calls the runtime by the table in `src/core/runtime.kova`, and no
 is written as a second declaration of each entry: C refuses one that isn't its definition's in a parameter's width or
 sign, their number, the result, or on x86-64 Windows the calling convention. It takes any type of `POINTERS` for the
 table's address, which has none. The declarations make no code. The builds of the runtime for Linux
-(`build_runtime.py`), its conformance suite, on macOS too, and its readings for Windows and WebAssembly
-(`runtime_layout.py`) have them; the user's C compiler and the Mac's archives (`build_darwin.py`) go without.
+and the browser (`build_runtime.py`), its conformance suites, on macOS too, and its readings for Windows and
+WebAssembly (`runtime_layout.py`) have them; the user's C compiler and the Mac's archives (`build_darwin.py`) go without.
 """
 
 from pathlib import Path

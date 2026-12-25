@@ -499,6 +499,9 @@ KOVA_FN uint64_t kova_sim_next(uint64_t *state) {
 // `/tmp`, each empty, made as under its umask, `/tmp` as on Linux, and whose
 // environment holds `PATH`, `KOVA_SIM_PATH`.
 KOVA_RT void *kova_os_sim_new(uint64_t seed, const char *at) {
+#ifdef KOVA_SYS_NO_WORLD
+    kova_panic("a browser has no `testing::World`", at);
+#endif
     struct kova_world *w = kova_alloc(sizeof *w, at);
     *w = (struct kova_world){0};
     w->id = __atomic_add_fetch(&kova_sim_worlds, 1, __ATOMIC_RELAXED);
@@ -538,8 +541,12 @@ KOVA_RT bool kova_os_real(void *world, const char *at) {
 // the task that made it. Another, a task of a group on a real `io` or `cpu`, or of another
 // world, given it as a `std::Io` or through a file, would change it on a thread of its own,
 // in an order no seed decides. This restriction is provisional. A task tells, wherever
-// it runs, as a thread waiting for a group runs tasks of the pool.
+// it runs, as a thread waiting for a group runs tasks of the pool. Every use of a world comes
+// through here, so where a system has none (`KOVA_SYS_NO_WORLD`), the rest is in no program.
 KOVA_FN struct kova_world *kova_sim_mine(void *world, const char *at) {
+#ifdef KOVA_SYS_NO_WORLD
+    kova_panic("a browser has no `testing::World`", at);
+#endif
     struct kova_world *w = world;
     if (__builtin_expect(__atomic_load_n(&w->holder, __ATOMIC_RELAXED) != kova_task_id(kova_task_now), 0)) kova_panic("a testing::World is used by a task that runs outside its seeded turns, as a task of a `taskgroup` on a real `io` or `cpu`: run the task in a block on that `io`, or make the world in the task, `testing::World.new(seed)`", at);
     return w;

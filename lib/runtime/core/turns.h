@@ -330,6 +330,9 @@ static void kova_sim_finish_turn(struct kova_world *w, struct kova_turns *s, str
 // End the task in its turn, then remove the turn and pass on. Any newly admitted task
 // has already joined the ready turns before the scheduler draws the next one.
 static bool kova_sim_end(struct kova_task *t) {
+#ifdef KOVA_SYS_NO_WORLD
+    kova_panic("a browser has no `testing::World`", kova_caller);
+#endif
     struct kova_world *w = t->world;
     struct kova_turns *s = w->turns;
     struct kova_turn *me = t->turn;

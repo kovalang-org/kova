@@ -1,4 +1,4 @@
-"""Transfer both written Linux targets to a Mac. The Mac writes its own indexes."""
+"""Transfer both written Linux targets, and the browser's runtime, to a Mac. The Mac writes its own indexes."""
 from pathlib import Path
 import subprocess
 import sys
@@ -29,7 +29,7 @@ def install(dest, commit, archive, expected):
         with tarfile.open(archive) as tar:
             tar.extractall(tmp, filter='data')
         root = Path(tmp) / commit
-        if {p.name for p in root.iterdir()} != {*runtime.PINS, 'include'}:
+        if {p.name for p in root.iterdir()} != {*runtime.PINS, runtime.BROWSER, 'include'}:
             raise ValueError('unexpected Linux kit contents')
         for path in root.iterdir():
             path.rename(dest / path.name)

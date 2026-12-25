@@ -191,7 +191,7 @@ def portable(scratch, source=PORTABLE):
         archive.extractall(scratch, filter='data', members=[m for m in archive if m.name.removeprefix('./').startswith(musl)])
     commands = {triple: build_windows.cc(windows, triple) for triple in build_windows.TRIPLES}
     for triple in ('wasm32-unknown-unknown', 'wasm64-unknown-unknown'):
-        commands[triple] = ['clang', '--no-default-config', f'--target={triple}', '-ffreestanding', '-nostdinc',
+        commands[triple] = ['clang', '--no-default-config', f'--target={triple}', '-msimd128', '-ffreestanding', '-nostdinc',
                             '-D__STRICT_ANSI__', '-isystem', build_windows.resource_headers(),
                             *(a for d in musl for a in ('-isystem', Path(scratch) / d))]
 

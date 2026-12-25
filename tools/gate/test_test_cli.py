@@ -791,8 +791,12 @@ class Fast(unittest.TestCase):
                 self.assertIn("not run: the runtime's C suite for arm64 Linux and macOS: main's runtime-conformance "
                               'lane runs it on each CI machine; --only runtime-conformance runs it for both (under qemu, '
                               'built only with an SDK) here', notes)
-                self.assertEqual(steps(Diff((path,)), only='runtime-conformance')[0]['runtime-conformance'].argv[-3:],
-                                 ['host', 'aarch64-linux-musl', 'aarch64-macos'])
+                self.assertEqual(steps(Diff((path,)), only='runtime-conformance')[0]['runtime-conformance'].argv[-4:],
+                                 ['host', 'aarch64-linux-musl', 'aarch64-macos', 'browser-wasm'])
+        # The browser's own files, which the host's suite never compiles.
+        for path in ('lib/runtime/os/browser/heap.h', 'lib/runtime/os/browser_test.c', 'lib/runtime/arch/wasm/fill.h',
+                     'tools/runtime_browser.mjs'):
+            self.assertEqual(steps(Diff((path,)))[0]['runtime-conformance'].argv[-2:], ['host', 'browser-wasm'], path)
 
     def test_walk_growth_oom_probe_runs_in_main_on_walk_changes(self):
         for path in ('src/core/walk.kova', 'src/opt/memory.kova', 'src/checker/format.kova',
