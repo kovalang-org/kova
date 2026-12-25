@@ -67,7 +67,7 @@ static void kova_tty_fatal_restore(void) {
 #endif
 
 static void kova_tty_transition_begin(void) {
-    pthread_mutex_lock(&kova_signals.lock);
+    kova_word_lock_take(&kova_signals.lock);
 #ifndef KOVA_LIBRARY
     kova_tty_signal_enter();
 #endif
@@ -77,7 +77,7 @@ static void kova_tty_transition_end(void) {
 #ifndef KOVA_LIBRARY
     kova_tty_signal_leave();
 #endif
-    pthread_mutex_unlock(&kova_signals.lock);
+    kova_word_lock_drop(&kova_signals.lock);
 }
 
 static void kova_tty_open_owned(void *data) {

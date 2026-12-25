@@ -29,10 +29,13 @@ KOVA_SYS uint8_t kova_os_failure(kova_sys_error e) {
     }
 }
 
-KOVA_SYS struct kova_sys_c_error kova_sys_c_error(void) {
+// ThreadSanitizer isn't told of these two accesses: macOS keeps `errno` in the thread's own block
+// and gives an ended thread's block to a new one, in an order it doesn't see, so it would report
+// the two threads' own `errno`s as one that they race on.
+__attribute__((no_sanitize("thread"))) KOVA_SYS struct kova_sys_c_error kova_sys_c_error(void) {
     return (struct kova_sys_c_error){errno, 0};
 }
 
-KOVA_SYS void kova_sys_c_error_restore(struct kova_sys_c_error e) {
+__attribute__((no_sanitize("thread"))) KOVA_SYS void kova_sys_c_error_restore(struct kova_sys_c_error e) {
     errno = e.c;
 }

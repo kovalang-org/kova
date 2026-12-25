@@ -156,7 +156,7 @@ def require(lines, pattern, ok=lambda _: True, *, candidates=None):
 
 def runtime_conformance(targets, lines):
     expected = [f'runtime passed: {target} {suite} {mode}' for target in targets
-                for suite in ('conformance_test.c', 'stress_test.c')
+                for suite in ('conformance_test.c', 'library_test.c', 'stress_test.c')
                 for mode in ('dev', 'dev-threads', 'release', 'release-threads')]
     passed = [line.strip() for line in lines if line.strip().startswith('runtime passed:')]
     summary = f'runtime conformance: {len(expected)} passed, 0 built only, 0 failed, 0 not run'

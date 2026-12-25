@@ -12,9 +12,10 @@
 - Only `object.c` and `prelude.h` include runtime files (`#include "..."`), by their paths from
   the runtime's directory, which the system-C route flattens (`runtime_source` in src/build_package_c.kova).
 - `os/sys.h` and the `core/` files that `runtime_portable.c` includes also compile, making no code, for
-  Windows on x86-64 and arm64 and for WebAssembly of 32 and 64 bits without threads, with no POSIX name but
-  those that file still stands in for, and with no 64-bit value made a 32-bit size without a cast. This
-  needs `clang`; without one the run says that it left it out.
+  Windows on x86-64 and arm64 and for WebAssembly of 32 and 64 bits without threads, as a program's
+  runtime and as a library's, with no POSIX name but those that file still stands in for, and with no
+  64-bit value made a 32-bit size without a cast. This needs `clang`; without one the run says that it
+  left it out.
 
 Comments are skipped, and string literals but for the Linux paths. Exit status 1 lists each line that
 breaks a rule.
@@ -128,15 +129,17 @@ def portable(scratch, source=PORTABLE):
                             *(a for d in musl for a in ('-isystem', Path(scratch) / d))]
     found = []
     for triple, command in commands.items():
-        done = subprocess.run([*map(str, command), '-std=gnu11', '-fsyntax-only', '-Wall', '-Wextra', '-Werror',
-                               '-Wshorten-64-to-32',
-                               # Each system's own files define the interface's functions, and the
-                               # `core/` files not read here call the rest.
-                               '-Wno-undefined-internal', '-Wno-unused-function', '-Ilib/runtime', source],
-                              cwd=ROOT, env=build_runtime.C_ENV, capture_output=True, text=True)
-        if done.returncode != 0:
-            found.append(f'{triple}: the runtime\'s shared part doesn\'t compile, read by {source}: '
-                         f'it takes what differs by OS from os/sys.h\n{done.stderr}')
+        # A program's runtime, then a library's.
+        for library in ([], ['-DKOVA_LIBRARY']):
+            done = subprocess.run([*map(str, command), *library, '-std=gnu11', '-fsyntax-only', '-Wall', '-Wextra',
+                                   '-Werror', '-Wshorten-64-to-32',
+                                   # Each system's own files define the interface's functions, and the
+                                   # `core/` files not read here call the rest.
+                                   '-Wno-undefined-internal', '-Wno-unused-function', '-Ilib/runtime', source],
+                                  cwd=ROOT, env=build_runtime.C_ENV, capture_output=True, text=True)
+            if done.returncode != 0:
+                found.append(f'{" ".join([triple, *library])}: the runtime\'s shared part doesn\'t compile, read by '
+                             f'{source}: it takes what differs by OS from os/sys.h\n{done.stderr}')
     return found
 
 

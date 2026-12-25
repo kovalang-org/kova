@@ -54,7 +54,7 @@ class RuntimeConformance(unittest.TestCase):
             self.assertEqual(suite.main(['host-tsan', 'host-asan']), 1)
         self.assertEqual(writers, {threading.main_thread()})
         self.assertIn('host-tsan dev: stress_test.c does not build\nld: cannot find', log.getvalue())
-        self.assertIn('runtime conformance: 0 passed, 0 built only, 16 failed, 0 not run', log.getvalue())
+        self.assertIn('runtime conformance: 0 passed, 0 built only, 24 failed, 0 not run', log.getvalue())
 
     def test_an_unknown_target_names_the_known_ones(self):
         with self.assertRaisesRegex(SystemExit, 'unsupported runtime target: --tsan .*host-tsan'):

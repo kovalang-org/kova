@@ -63,11 +63,11 @@ struct kova_cpu_queue {
     struct kova_cpu_ready *first, *last;
 };
 
-// A suspended stack, on it. The word is its thread's alone, so a slot handed over wakes
-// one thread. It is set (release, read with acquire) once the slot is the stack's.
+// A suspended stack, on it. The baton is its thread's alone, so a slot handed over wakes
+// one thread. It is given once the slot is the stack's.
 struct kova_cpu_wake {
     struct kova_cpu_ready ready;
-    _Alignas(4) uint32_t granted;
+    struct kova_baton granted;
 };
 
 // Slots belong to the scheduler, not the thread supply. `running` includes handoffs
@@ -322,8 +322,9 @@ struct kova_thread {
 };
 
 struct kova_thread_scope {
-    pthread_mutex_t lock;
-    pthread_cond_t changed;
+    struct kova_word_lock lock;
+    // Given as each job ends, for the host as it waits for them all.
+    struct kova_baton ended;
     size_t running;
     struct kova_thread *finished;
     // The host thread's usable CPUs, read by the host before its call's first thread starts,
@@ -341,8 +342,7 @@ struct kova_thread_scope {
 // thread: its locks are never destroyed, as they hold nothing of the system's (a static
 // lock isn't either), so an entry makes no system call and nothing outlives `dlclose`.
 KOVA_STATE _Thread_local struct kova_thread_scope kova_export_scope = {
-    .lock = PTHREAD_MUTEX_INITIALIZER, .changed = PTHREAD_COND_INITIALIZER,
-    .cpu = {.lock = KOVA_WORD_LOCK_INIT},
+    .lock = KOVA_WORD_LOCK_INIT, .cpu = {.lock = KOVA_WORD_LOCK_INIT},
 };
 KOVA_STATE _Thread_local struct kova_thread_scope *kova_scope;
 KOVA_STATE _Thread_local size_t kova_export_depth;
@@ -378,19 +378,22 @@ static void kova_thread_join(struct kova_thread *t) {
 __attribute__((noinline)) static void kova_thread_scope_end(struct kova_thread_scope *scope) {
     const struct kova_sys_c_error saved = kova_sys_c_error();
     kova_cpu_pause();
-    pthread_mutex_lock(&scope->lock);
+    kova_word_lock_take(&scope->lock);
     while (scope->running != 0 || scope->finished != NULL) {
         if (scope->finished == NULL) {
-            pthread_cond_wait(&scope->changed, &scope->lock);
+            // A job that ends once the lock is free gives the baton after it is listed.
+            kova_word_lock_drop(&scope->lock);
+            kova_baton_take(&scope->ended);
+            kova_word_lock_take(&scope->lock);
             continue;
         }
         struct kova_thread *finished = scope->finished;
         scope->finished = NULL;
-        pthread_mutex_unlock(&scope->lock);
+        kova_word_lock_drop(&scope->lock);
         kova_thread_join(finished);
-        pthread_mutex_lock(&scope->lock);
+        kova_word_lock_take(&scope->lock);
     }
-    pthread_mutex_unlock(&scope->lock);
+    kova_word_lock_drop(&scope->lock);
     kova_sys_c_error_restore(saved);
 }
 
@@ -425,12 +428,13 @@ static void *kova_thread_main(void *thread) {
     t->run(t->job);
     kova_waiter_close();
     kova_thread_exiting = true;
-    pthread_mutex_lock(&scope->lock);
+    kova_word_lock_take(&scope->lock);
     t->next = scope->finished;
     scope->finished = t;
     scope->running--;
-    pthread_cond_signal(&scope->changed);
-    pthread_mutex_unlock(&scope->lock);
+    kova_word_lock_drop(&scope->lock);
+    // The scope is still there: the host leaves it only once it has joined this thread.
+    kova_baton_give(&scope->ended);
     return NULL;
 }
 
@@ -462,13 +466,13 @@ __attribute__((unused)) static void kova_thread_go(void (*run)(void *), void *jo
     // Only the host starts a call's first thread: it reads its CPUs for the workers first.
     if (scope->cpu_count == 0) scope->cpu_count = kova_read_cpu_count(0);
     __atomic_store_n(&scope->started, true, __ATOMIC_RELAXED);
-    pthread_mutex_lock(&scope->lock);
+    kova_word_lock_take(&scope->lock);
     // Don't retain every finished thread's stack until a long call returns.
     kova_thread_reap(scope);
     scope->running++;
     // Keep completion from publishing t before pthread_create sets its id.
     const int e = pthread_create(&t->id, &attr, kova_thread_main, t);
-    pthread_mutex_unlock(&scope->lock);
+    kova_word_lock_drop(&scope->lock);
     pthread_attr_destroy(&attr);
     if (e != 0) kova_panic("the system can't start another thread", at);
 }
@@ -504,67 +508,65 @@ __attribute__((used, visibility("default"))) const char *__tsan_default_options(
 }
 #endif
 struct kova_thread {
-    pthread_cond_t wake;
-    // Its job, given by `kova_thread_go`; NULL while it has none.
+    // Given once an idle thread has its next job.
+    struct kova_baton wake;
+    // Its job, which `kova_thread_go` sets.
     void (*run)(void *job);
     void *job;
     struct kova_thread *next;
 };
 
 KOVA_STATE struct {
-    pthread_mutex_t lock;
+    struct kova_word_lock lock;
     struct kova_thread *idle;
     size_t idle_count;
-} kova_threads = {PTHREAD_MUTEX_INITIALIZER, NULL, 0};
+} kova_threads = {KOVA_WORD_LOCK_INIT, NULL, 0};
 
 static void *kova_thread_main(void *thread) {
     struct kova_thread *me = thread;
-    pthread_mutex_lock(&kova_threads.lock);
     for (;;) {
-        while (me->run == NULL) pthread_cond_wait(&me->wake, &kova_threads.lock);
-        void (*run)(void *) = me->run;
-        me->run = NULL;
-        pthread_mutex_unlock(&kova_threads.lock);
-        run(me->job);
+        me->run(me->job);
         // The next job finds the thread as a new one: each job puts back what it changes
         // of the thread's own, but its waiter, made at its first wait, its last caller and
         // the world it made last.
         kova_waiter_close();
         kova_caller = "(unknown)";
         kova_sim_held = NULL;
-        pthread_mutex_lock(&kova_threads.lock);
+        kova_word_lock_take(&kova_threads.lock);
         if (kova_threads.idle_count == KOVA_THREADS_IDLE) break;
         me->next = kova_threads.idle;
         kova_threads.idle = me;
         kova_threads.idle_count++;
+        kova_word_lock_drop(&kova_threads.lock);
+        kova_baton_take(&me->wake);
     }
-    pthread_mutex_unlock(&kova_threads.lock);
-    pthread_cond_destroy(&me->wake);
+    kova_word_lock_drop(&kova_threads.lock);
     free(me);
     return NULL;
 }
 
 // Runs `run(job)` on a thread of its own: an idle one, else a new one.
 __attribute__((unused)) static void kova_thread_go(void (*run)(void *), void *job, const char *at) {
-    pthread_mutex_lock(&kova_threads.lock);
+    kova_word_lock_take(&kova_threads.lock);
     struct kova_thread *t = kova_threads.idle;
     if (t != NULL) {
         kova_threads.idle = t->next;
         kova_threads.idle_count--;
+    }
+    kova_word_lock_drop(&kova_threads.lock);
+    if (t != NULL) {
+        // Off the list, it is this thread's alone until it has the job.
         t->run = run;
         t->job = job;
-        pthread_cond_signal(&t->wake);
-        pthread_mutex_unlock(&kova_threads.lock);
+        kova_baton_give(&t->wake);
         return;
     }
-    pthread_mutex_unlock(&kova_threads.lock);
 #ifdef KOVA_CHECKED_HEAP
     t = kova_alloc(sizeof *t, kova_heap_thread_site);
 #else
     t = kova_alloc(sizeof *t, at);
 #endif
     *t = (struct kova_thread){.run = run, .job = job};
-    pthread_cond_init(&t->wake, NULL);
     pthread_attr_t attr;
     kova_thread_attr(&attr, true, at);
     pthread_t id;
@@ -605,12 +607,8 @@ static size_t kova_read_cpu_count(pid_t tid) {
 }
 
 #ifndef KOVA_LIBRARY
-KOVA_STATE pthread_once_t kova_cpu_count_once = PTHREAD_ONCE_INIT;
+// 0 until the first ask.
 KOVA_STATE size_t kova_cpu_count;
-
-static void kova_cpu_count_init(void) {
-    kova_cpu_count = kova_read_cpu_count(0);
-}
 #endif
 
 // Both the CPU scheduler and std::Cpu use the same snapshot. In a library it is the host
@@ -622,8 +620,12 @@ KOVA_FN size_t kova_usable_cpus(void) {
     if (scope->cpu_count == 0) scope->cpu_count = kova_read_cpu_count(0);
     return scope->cpu_count;
 #else
-    pthread_once(&kova_cpu_count_once, kova_cpu_count_init);
-    return kova_cpu_count;
+    // Threads that ask first at once each read it, and all take the count one of them stores.
+    // Relaxed: it says nothing of other memory.
+    size_t n = __atomic_load_n(&kova_cpu_count, __ATOMIC_RELAXED);
+    if (n != 0) return n;
+    const size_t mine = kova_read_cpu_count(0);
+    return __atomic_compare_exchange_n(&kova_cpu_count, &n, mine, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED) ? mine : n;
 #endif
 }
 
@@ -714,10 +716,9 @@ static struct kova_cpu_ready *kova_cpu_handoff(struct kova_cpu_slots *cpu) {
     return r;
 }
 
-// The waiting stack may be gone once the word is set; a wake reads nothing at its address.
+// The waiting stack may be gone once the baton is given.
 static void kova_cpu_grant(struct kova_cpu_wake *w) {
-    __atomic_store_n(&w->granted, 1, __ATOMIC_RELEASE);
-    kova_sys_address_wake(&w->granted, 1);
+    kova_baton_give(&w->granted);
 }
 
 // Run what a slot was given to: a suspended stack on its thread, a task on a thread.
@@ -737,6 +738,14 @@ static void kova_cpu_worker(void *job) {
         kova_task_run(t);
         kova_word_lock_take(&cpu->lock);
         if (turn != 0 && turn == cpu->turn) cpu->turn = 0;
+        // With one usable CPU, whoever spawns can't go on until this thread stops. Let it run
+        // once with the slot still held, so that it queues all it has: given up at once, the
+        // slot goes to its next task alone, a wake and two context switches for each.
+        if (cpu->ready.first == NULL && cpu->woken.first == NULL && kova_spins() == 0) {
+            kova_word_lock_drop(&cpu->lock);
+            kova_sys_yield();
+            kova_word_lock_take(&cpu->lock);
+        }
         next = kova_cpu_handoff(cpu);
         kova_word_lock_drop(&cpu->lock);
         t = next != NULL ? next->task : NULL;
@@ -782,9 +791,7 @@ KOVA_FN struct kova_cpu_slots *kova_cpu_pause(void) {
 // A suspended stack remains on its original thread. The node is in a queue, or known to the
 // one that will grant it, until the slot is its own.
 static void kova_cpu_await(struct kova_cpu_wake *w) {
-    const struct kova_sys_c_error saved = kova_sys_c_error();
-    while (__atomic_load_n(&w->granted, __ATOMIC_ACQUIRE) == 0) kova_sys_address_wait(&w->granted, 0);
-    kova_sys_c_error_restore(saved);
+    kova_baton_take(&w->granted);
 }
 
 KOVA_FN void kova_cpu_resume(struct kova_cpu_slots *cpu) {

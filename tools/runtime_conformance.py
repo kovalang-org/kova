@@ -24,7 +24,8 @@ TARGET is named twice. The last line counts the builds: `runtime conformance: P 
 only, F failed, N not run`, each build of a target not run, or whose heap doesn't build, among the
 last two.
 
-Each build also runs one round of the stress suite, `lib/runtime/os/stress_test.c`: tasks that hand
+Each build also runs `lib/runtime/os/library_test.c`, what a library's runtime does otherwise than a
+program's, and one round of the stress suite, `lib/runtime/os/stress_test.c`: tasks that hand
 data to each other through channels, groups, stops and mutexes, checking that each hand-off makes
 the data visible and wakes its waiter. --stress runs only the stress suite, each build for SECONDS
 (default 10). Its verdict on weak memory comes from an arm64 processor: qemu runs a guest on its
@@ -52,6 +53,7 @@ RUNTIME = ROOT / 'lib/runtime'
 # macOS uses the private runtime heap (`lib/runtime/os/posix/heap.h`): mimalloc under renamed symbols.
 HEAP = ROOT / 'vendor/mimalloc'
 SUITE = RUNTIME / 'os/conformance_test.c'
+LIBRARY = RUNTIME / 'os/library_test.c'
 STRESS = RUNTIME / 'os/stress_test.c'
 FLAGS = ['-std=gnu11', '-pthread', '-Wall', '-Wextra', '-Werror', '-Wno-psabi', '-fno-math-errno',
          '-ffp-contract=off']
@@ -162,7 +164,7 @@ def main(args):
         print('a target named twice: ' + ' '.join(targets))
         return 1
     # Without --stress, one round of the stress suite runs too, so that it keeps building.
-    suites = [(SUITE, []), (STRESS, ['0'])] if seconds is None else [(STRESS, [str(seconds)])]
+    suites = [(SUITE, []), (LIBRARY, []), (STRESS, ['0'])] if seconds is None else [(STRESS, [str(seconds)])]
     timeout = TIMEOUT if seconds is None else seconds + TIMEOUT
     passed = built_only = failed = not_run = 0
     with (tempfile.TemporaryDirectory(prefix='kova-conformance-') as scratch,
@@ -219,6 +221,7 @@ def main(args):
             if ran.returncode < 0:
                 print(f'{name}: ended by signal {-ran.returncode}')
             verdict = (r'os conformance: [1-9]\d* checks passed' if suite == SUITE else
+                       r'library conformance: [1-9]\d* checks passed' if suite == LIBRARY else
                        r'runtime stress: [1-9]\d* rounds? of [1-9]\d* patterns on io and cpu groups in .* s passed')
             if ran.returncode or not re.search(f'^{verdict}$', ran.stdout, re.M):
                 print(f'{name}: {suite.name} failed (exit {ran.returncode}, expected a passing verdict)')

@@ -32,10 +32,11 @@ static uint32_t kova_word_spin(uint32_t *word) {
 
 // The runtime's lock for what tasks contend for on their way through a wait: a channel, a
 // block's group, the stops' wait registry, a waiter's inbox, the epoll workers' queue, the
-// native helpers' queue, the words fibers wait on. Unlike musl's `pthread_mutex_t`,
-// this lock skips spinning on one usable CPU, where it delays the holder. In a
-// single-CPU relay benchmark, musl's spinning used 30–40% of the relay's CPU time
-// and doubled context switches.
+// native helpers' queue, the words fibers wait on, the idle threads, a library call's threads,
+// the signals' stops. It is no fairer than a default `pthread_mutex_t`: a thread that asks as
+// it is freed may take it before one it woke. Unlike musl's, this lock skips spinning on one
+// usable CPU, where it delays the holder. In a single-CPU relay benchmark, musl's spinning used
+// 30–40% of the relay's CPU time and doubled context switches.
 // Zero is unlocked: `KOVA_WORD_LOCK_INIT`, or a zeroed struct.
 struct kova_word_lock {
     // 0 free; 1 held; 2 held, and a thread may sleep on it, which the unlock wakes. The lock
@@ -119,4 +120,40 @@ static inline void kova_word_lock_release(struct kova_word_lock *l) {
 static inline void kova_word_lock_drop(struct kova_word_lock *l) {
     KOVA_WORD_LOCK_DROP(l);
     if (kova_wakes_due_count != 0) kova_wakes_flush();
+}
+
+// What one thread at a time sleeps on until another hands it something: an idle thread its next
+// job, a task of a simulated world its turn, a suspended stack its CPU slot, a library call's
+// host the end of a thread it started. It is kept until taken, so a give that comes before the
+// take isn't lost, and two before one take count once. A taker that several threads give to
+// checks what it waits for again after each take, as those gives may be of something it has
+// already seen. Zero is empty. No `kova_word_lock` is held across a take.
+//
+// On an OS whose only thread may not sleep, a `kova_word_lock` never does: nobody holds one
+// while its task waits, so the thread always finds it free. `kova_baton_take` sleeps unless the
+// give came first: there a task that would call it has to be suspended instead.
+struct kova_baton {
+    // 0 empty, 1 given, 2 empty with its taker asleep, or about to be.
+    _Alignas(4) uint32_t state;
+};
+
+// Everything the giver wrote before this, the taker reads after its take (release, acquire).
+// The exchange is the giver's last access: once it is made the taker may free the baton, which
+// the wake allows, reading no memory there.
+static inline void kova_baton_give(struct kova_baton *b) {
+    if (__atomic_exchange_n(&b->state, 1, __ATOMIC_RELEASE) == 2) kova_sys_address_wake(&b->state, 1);
+}
+
+// A give before the 2 makes the compare-exchange fail; one after it changes the word, so the
+// wait returns at once, or wakes it. The 2 orders nothing: relaxed. The last exchange reads the
+// latest give, and with it all that every give before it published, as each is an exchange too.
+static void kova_baton_take(struct kova_baton *b) {
+    uint32_t s = 0;
+    if (__atomic_compare_exchange_n(&b->state, &s, 2, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+        const struct kova_sys_c_error saved = kova_sys_c_error();
+        do kova_sys_address_wait(&b->state, 2);
+        while (__atomic_load_n(&b->state, __ATOMIC_RELAXED) == 2);
+        kova_sys_c_error_restore(saved);
+    }
+    __atomic_exchange_n(&b->state, 0, __ATOMIC_ACQUIRE);
 }

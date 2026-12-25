@@ -1,7 +1,9 @@
 // Tasks on a `testing::World` run one at a time in a seeded order.
 // Each task runs on a thread of its own, as on a real
-// `io`, so nothing switches stacks, but only the one whose turn it is runs: the others wait
-// on a condition variable of their own. The turn moves only at a switch point: a call
+// `io`, so nothing switches stacks, but only the one whose turn it is runs: the others sleep,
+// each on a baton of its own, and whoever gives up the turn gives the next one's. So the world
+// and its turns need no lock: the one whose turn it is alone touches them, and the baton orders
+// what it did before what the next does. The turn moves only at a switch point: a call
 // through the world (`kova_sim_here`) and a block's `}`; a task that ends, or
 // waits for what another task does or sleeps, gives it up. There the world's seeded
 // generator picks the next among the tasks that can run, in the order they joined, so a
@@ -23,8 +25,8 @@ KOVA_STATE _Thread_local struct kova_rw_hold *kova_rw_holds;
 struct kova_turn {
     // The task, as `kova_task_now` names it while it runs (see `kova_sim_mine`).
     void *task;
-    // Signalled when its turn comes.
-    pthread_cond_t go;
+    // Given when its turn comes.
+    struct kova_baton go;
     // It doesn't wait for another task (see `kova_sim_wait`), or for the fake clock.
     bool ready;
     // It sleeps until the fake clock reads `until` (see `kova_sim_sleep`).
@@ -40,7 +42,6 @@ struct kova_turn {
 };
 
 struct kova_turns {
-    pthread_mutex_t lock;
     // The tasks that take turns, in the order they joined: the root first.
     struct kova_turn **all;
     size_t count;
@@ -86,7 +87,7 @@ static bool kova_sim_wakes(const struct kova_turn *t, uint64_t *at) {
 
 // Every task waits, and some sleep or wait with a deadline: the fake clock moves to the
 // earliest time one of them can run again (`kova_sim_wakes`), and each that can then runs.
-// Under `s->lock`; 0 when none sleeps or has a deadline.
+// 0 when none sleeps or has a deadline.
 static size_t kova_sim_tick(struct kova_world *w, struct kova_turns *s) {
     bool any = false;
     uint64_t next = UINT64_MAX;
@@ -147,13 +148,14 @@ static bool kova_sim_await_request(struct kova_world *w, const struct kova_stop 
     return true;
 }
 
-// Gives the turn, under `s->lock`, to the task the world's generator picks among those
-// that can run, including the task that just ran. A stop request makes a task runnable if
-// it ends that task's wait, even when the request comes from outside the simulated world.
-// When none can, the fake clock moves first; none sleeping either, the thread waits for a
-// request outside the turns that may end a wait (`kova_sim_await_request`); with none to come
-// it is a deadlock.
-static void kova_sim_pass(struct kova_world *w, struct kova_turns *s) {
+// Gives the turn to the task the world's generator picks among those that can run, including
+// the task that just ran: then true. Else the turn is another's from here on, and the caller
+// touches nothing of the world's, which may even be gone, until its own turn comes. A stop
+// request makes a task runnable if it ends that task's wait, even when the request comes from
+// outside the simulated world. When none can, the fake clock moves first; none sleeping either,
+// the thread waits for a request outside the turns that may end a wait
+// (`kova_sim_await_request`); with none to come it is a deadlock.
+static bool kova_sim_pass(struct kova_world *w, struct kova_turns *s) {
     size_t ready = 0;
     for (;;) {
         for (size_t i = 0; i < s->count; i++) {
@@ -173,27 +175,19 @@ static void kova_sim_pass(struct kova_world *w, struct kova_turns *s) {
     for (size_t i = 0; next == NULL; i++) {
         if (s->all[i]->ready && k-- == 0) next = s->all[i];
     }
+    const bool same = next == s->now;
     s->now = next;
     __atomic_store_n(&w->holder, kova_task_id(next->task), __ATOMIC_RELAXED);
-    pthread_cond_signal(&next->go);
+    if (!same) kova_baton_give(&next->go);
+    return same;
 }
 
-// Enter and return with `s->lock`. A real CPU task can be this world's root.
+// Waits for the turn, which is another's. A real CPU task can be this world's root.
 // It must not hold a real slot while a simulated child uses the real scheduler.
-static void kova_sim_await(struct kova_turns *s, struct kova_turn *me) {
-    struct kova_cpu_slots *cpu = NULL;
-    if (s->now != me && kova_cpu_slot != NULL) {
-        pthread_mutex_unlock(&s->lock);
-        cpu = kova_cpu_pause();
-        pthread_mutex_lock(&s->lock);
-    }
-    while (s->now != me) pthread_cond_wait(&me->go, &s->lock);
-    if (cpu != NULL) {
-        // This turn is ours. Drop the mutex, not the turn, to retake the slot.
-        pthread_mutex_unlock(&s->lock);
-        kova_cpu_resume(cpu);
-        pthread_mutex_lock(&s->lock);
-    }
+static void kova_sim_await(struct kova_turn *me) {
+    struct kova_cpu_slots *cpu = kova_cpu_pause();
+    kova_baton_take(&me->go);
+    kova_cpu_resume(cpu);
 }
 
 // A switch point: the turn passes, maybe back to the task whose it was (`kova_sim_here`
@@ -201,11 +195,8 @@ static void kova_sim_await(struct kova_turns *s, struct kova_turn *me) {
 static void kova_sim_turn(struct kova_world *w, const char *at) {
     (void)at;
     struct kova_turns *s = w->turns;
-    pthread_mutex_lock(&s->lock);
     struct kova_turn *me = s->now;
-    kova_sim_pass(w, s);
-    kova_sim_await(s, me);
-    pthread_mutex_unlock(&s->lock);
+    if (!kova_sim_pass(w, s)) kova_sim_await(me);
 }
 
 // The task whose turn it is, which a wait keeps to wake it with `kova_sim_wake`.
@@ -219,16 +210,13 @@ __attribute__((unused)) static struct kova_turn *kova_sim_me(struct kova_world *
 // Sleeps use `kova_sim_sleep` instead.
 static void kova_sim_wait(struct kova_world *w, const struct kova_stop *stop, const char *why, const char *fix, const char *at) {
     struct kova_turns *s = w->turns;
-    pthread_mutex_lock(&s->lock);
     struct kova_turn *me = s->now;
     me->ready = false;
     me->stop = stop;
     me->why = why;
     me->fix = fix;
     me->at = at;
-    kova_sim_pass(w, s);
-    kova_sim_await(s, me);
-    pthread_mutex_unlock(&s->lock);
+    if (!kova_sim_pass(w, s)) kova_sim_await(me);
 }
 
 // Remove a waiter if a stop ended its wait before a wake removed it.
@@ -262,16 +250,13 @@ static void kova_sim_wait_alone(struct kova_world *w, const struct kova_stop *st
 // comes again.
 static void kova_sim_sleep(struct kova_world *w, uint64_t until, const void *stop, const char *at) {
     struct kova_turns *s = w->turns;
-    pthread_mutex_lock(&s->lock);
     struct kova_turn *me = s->now;
     me->ready = false;
     me->sleeps = true;
     me->until = until;
     me->stop = stop;
     (void)at;
-    kova_sim_pass(w, s);
-    kova_sim_await(s, me);
-    pthread_mutex_unlock(&s->lock);
+    if (!kova_sim_pass(w, s)) kova_sim_await(me);
 }
 
 // Joins `t`, ready, to the turns.
@@ -281,7 +266,7 @@ static void kova_sim_join(struct kova_turns *s, struct kova_turn *t, const char 
         s->all = kova_resize(s->all, s->capacity, sizeof *s->all, at);
     }
     s->all[s->count++] = t;
-    pthread_cond_init(&t->go, NULL);
+    t->go = (struct kova_baton){0};
     t->ready = true;
     t->sleeps = false;
     t->stop = NULL;
@@ -291,11 +276,8 @@ static void kova_sim_join(struct kova_turns *s, struct kova_turn *t, const char 
 // A task's thread: it waits for its turn, runs the task, and ends it (`kova_sim_end`).
 static void kova_sim_main(void *job) {
     struct kova_task *t = job;
-    struct kova_turns *s = t->world->turns;
     kova_sim_now = t->world;
-    pthread_mutex_lock(&s->lock);
-    kova_sim_await(s, t->turn);
-    pthread_mutex_unlock(&s->lock);
+    kova_sim_await(t->turn);
     kova_task_run(t);
     kova_sim_now = NULL;
 }
@@ -307,7 +289,6 @@ static struct kova_turns *kova_sim_turns(struct kova_world *w, const char *at) {
     if (s != NULL) return s;
     s = kova_alloc(sizeof *s, at);
     *s = (struct kova_turns){0};
-    pthread_mutex_init(&s->lock, NULL);
     s->root.task = kova_task_now;
     kova_sim_join(s, &s->root, at);
     s->now = &s->root;
@@ -338,14 +319,11 @@ static void kova_sim_start(struct kova_task *t, const char *at) {
 
 // Remove a finished turn before drawing the next one. Preserve the order of the ready turns.
 static void kova_sim_finish_turn(struct kova_world *w, struct kova_turns *s, struct kova_turn *me) {
-    pthread_mutex_lock(&s->lock);
     size_t i = 0;
     while (s->all[i] != me) i++;
     memmove(&s->all[i], &s->all[i + 1], (s->count - i - 1) * sizeof *s->all);
     s->count--;
     kova_sim_pass(w, s);
-    pthread_mutex_unlock(&s->lock);
-    pthread_cond_destroy(&me->go);
     free(me);
 }
 
@@ -382,8 +360,6 @@ static void kova_sim_turns_end(struct kova_world *w) {
     struct kova_turns *s = w->turns;
     kova_sim_now = s->outer;
     w->turns = NULL;
-    pthread_cond_destroy(&s->root.go);
-    pthread_mutex_destroy(&s->lock);
     free(s->all);
     free(s);
 }

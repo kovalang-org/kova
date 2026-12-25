@@ -17,8 +17,9 @@
 // and what it waits for as descriptors (`kova_park_fds`, `core/wait.h`).
 //
 // `core/` puts a thread to sleep for a time or an event by the address waits, `kova_sys_wait` and
-// `kova_sys_sleep` alone, beside `pthread_*`'s. An OS whose only thread may not block has to
-// suspend the task before any of them.
+// `kova_sys_sleep` alone, beside joining a thread and the checking heap's `pthread_*` lock. An OS
+// whose only thread may not block has to suspend the task before any of them; the runtime's own
+// locks never bring it to one (`core/futex.h`).
 #ifndef KOVA_SYS_H
 #define KOVA_SYS_H
 
@@ -66,7 +67,7 @@ KOVA_SYS void kova_sys_address_wait(uint32_t *word, uint32_t expected);
 // end before `until`, as for any other wake, or after it, by a tick of the system's timer (up to
 // 16 ms on Windows) or, on macOS, by the time the system slept meanwhile.
 KOVA_SYS void kova_sys_address_wait_until(uint32_t *word, uint32_t expected, uint64_t until);
-// Wakes up to `n` of the threads asleep on `word`.
+// Wakes up to `n` of the threads asleep on `word`. `errno` stays as it was, asleep or none.
 KOVA_SYS void kova_sys_address_wake(uint32_t *word, int n);
 
 // ── Wakeup ──────────────────────────────────────────────────────────────────────────────────

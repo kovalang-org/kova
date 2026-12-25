@@ -735,17 +735,18 @@ KOVA_FN uint64_t kova_system_entropy(void) {
     return bits;
 }
 
-// Sets the seed and the keys drawn from it: SplitMix64's outputs after the seed.
+// The `i`th key drawn from the seed: SplitMix64's output number `i` after it.
+KOVA_FN uint64_t kova_hash_drawn(uint64_t seed, int i) {
+    uint64_t z = seed + 0x9e3779b97f4a7c15u * (uint64_t)(i + 1);
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9u;
+    z = (z ^ (z >> 27)) * 0x94d049bb133111ebu;
+    return z ^ (z >> 31);
+}
+
+// Sets the seed and the keys drawn from it, before any other thread may hash.
 KOVA_FN void kova_hash_set(uint64_t seed) {
     kova_hash_seed = seed;
-    uint64_t x = seed;
-    for (int i = 0; i < 4; i++) {
-        x += 0x9e3779b97f4a7c15u;
-        uint64_t z = x;
-        z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9u;
-        z = (z ^ (z >> 27)) * 0x94d049bb133111ebu;
-        kova_hash_keys[i] = z ^ (z >> 31);
-    }
+    for (int i = 0; i < 4; i++) kova_hash_keys[i] = kova_hash_drawn(seed, i);
 }
 
 // Start-up reads the hash seed after `kova_start` where the program can hash: the system's
@@ -763,16 +764,36 @@ KOVA_RT void kova_start_test_hash(uint64_t seed) {
     kova_hash_set(seed);
 }
 
-// A library (`KOVA_LIBRARY`) has no start-up: C may call it first from
-// any thread, and two at once, so the seed is read once, by the first hash, and the flag,
-// set after it, is read with acquire, so a thread that sees it sees the seed.
+// A library (`KOVA_LIBRARY`) has no start-up: C may call it first from any thread, and two at
+// once, so the first hash sets the seed, and no thread waits for another to: one that forks
+// meanwhile leaves its child without the others, and a wait for them would never end. The seed
+// is the first that a thread stores where there was none, 0. Every thread that finds no keys
+// draws them from it, so all of them store the same four, and each marks them ready once its
+// own are stored (release, read with acquire). One may still store as another reads, so every
+// access to the seed and the keys is atomic, relaxed.
 #ifdef KOVA_LIBRARY
-KOVA_STATE pthread_once_t kova_hash_once = PTHREAD_ONCE_INIT;
+_Static_assert(__atomic_always_lock_free(sizeof(uint64_t), 0), "a thread lost to a fork mustn't hold a lock of the C compiler's on the hash seed");
 KOVA_STATE bool kova_hash_ready;
 
-__attribute__((cold, noinline, unused)) static void kova_hash_first(void) {
-    pthread_once(&kova_hash_once, kova_start_hash);
+// A test that includes the runtime source can define it first, to run between the seed's
+// store and the keys'.
+#ifndef KOVA_HASH_SEEDED
+#define KOVA_HASH_SEEDED() ((void)0)
+#endif
+
+__attribute__((cold, noinline, unused)) static uint64_t kova_hash_first(void) {
+    const struct kova_sys_c_error saved = kova_sys_c_error();
+    uint64_t seed = __atomic_load_n(&kova_hash_seed, __ATOMIC_RELAXED);
+    if (seed == 0) {
+        uint64_t mine = kova_system_entropy();
+        if (mine == 0) mine = 1;
+        if (__atomic_compare_exchange_n(&kova_hash_seed, &seed, mine, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) seed = mine;
+    }
+    KOVA_HASH_SEEDED();
+    for (int i = 0; i < 4; i++) __atomic_store_n(&kova_hash_keys[i], kova_hash_drawn(seed, i), __ATOMIC_RELAXED);
     __atomic_store_n(&kova_hash_ready, true, __ATOMIC_RELEASE);
+    kova_sys_c_error_restore(saved);
+    return seed;
 }
 #endif
 
@@ -790,9 +811,19 @@ KOVA_RT uint32_t kova_os_next_id(const char *at) {
 // Compiled code reads it as a pure value: once per body, outside its loops.
 KOVA_RT uint64_t kova_os_hash_seed(void) {
 #ifdef KOVA_LIBRARY
-    if (__builtin_expect(!__atomic_load_n(&kova_hash_ready, __ATOMIC_ACQUIRE), 0)) kova_hash_first();
-#endif
+    const uint64_t seed = __atomic_load_n(&kova_hash_seed, __ATOMIC_RELAXED);
+    return __builtin_expect(seed != 0, 1) ? seed : kova_hash_first();
+#else
     return kova_hash_seed;
+#endif
+}
+
+KOVA_FN uint64_t kova_hash_key(int i) {
+#ifdef KOVA_LIBRARY
+    return __atomic_load_n(&kova_hash_keys[i], __ATOMIC_RELAXED);
+#else
+    return kova_hash_keys[i];
+#endif
 }
 
 // The 128-bit product of `a` and `b`, its halves combined by exclusive or.
@@ -824,8 +855,8 @@ KOVA_RT uint64_t kova_os_hash_bytes(const uint8_t *items, size_t count) {
 #ifdef KOVA_LIBRARY
     if (__builtin_expect(!__atomic_load_n(&kova_hash_ready, __ATOMIC_ACQUIRE), 0)) kova_hash_first();
 #endif
-    const uint64_t *k = kova_hash_keys;
-    uint64_t a, b, s = k[0];
+    const uint64_t k1 = kova_hash_key(1);
+    uint64_t a, b, s = kova_hash_key(0);
     if (count <= 16) {
         if (count >= 8) {
             a = kova_hash_r8(items);
@@ -844,14 +875,14 @@ KOVA_RT uint64_t kova_os_hash_bytes(const uint8_t *items, size_t count) {
         const uint8_t *p = items;
         size_t left = count;
         do {
-            s = kova_hash_fold(kova_hash_r8(p) ^ k[1], kova_hash_r8(p + 8) ^ s);
+            s = kova_hash_fold(kova_hash_r8(p) ^ k1, kova_hash_r8(p + 8) ^ s);
             p += 16;
             left -= 16;
         } while (left > 16);
         a = kova_hash_r8(p + left - 16);
         b = kova_hash_r8(p + left - 8);
     }
-    const unsigned __int128 r = (unsigned __int128)(a ^ k[1]) * (b ^ s);
-    return kova_hash_fold((uint64_t)r ^ k[2] ^ count, (uint64_t)(r >> 64) ^ k[3]);
+    const unsigned __int128 r = (unsigned __int128)(a ^ k1) * (b ^ s);
+    return kova_hash_fold((uint64_t)r ^ kova_hash_key(2) ^ count, (uint64_t)(r >> 64) ^ kova_hash_key(3));
 }
 

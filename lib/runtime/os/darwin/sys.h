@@ -22,10 +22,12 @@ KOVA_SYS void kova_sys_address_wait_until(uint32_t *word, uint32_t expected, uin
 }
 
 // A wake by address reads no memory there. Past one waiter, all: a wait may end with nothing
-// changed.
+// changed. With none asleep it fails with `ENOENT`, which is no caller's.
 KOVA_SYS void kova_sys_address_wake(uint32_t *word, int n) {
+    const struct kova_sys_c_error saved = kova_sys_c_error();
     if (n == 1) os_sync_wake_by_address_any(word, sizeof *word, OS_SYNC_WAKE_BY_ADDRESS_NONE);
     else if (n > 1) os_sync_wake_by_address_all(word, sizeof *word, OS_SYNC_WAKE_BY_ADDRESS_NONE);
+    kova_sys_c_error_restore(saved);
 }
 
 // A `kqueue`, close-on-exec and nonblocking, holding `event`; -1 with `errno` set. Nothing

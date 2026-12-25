@@ -51,7 +51,9 @@ int main(void) {
     assert(setrlimit(RLIMIT_NOFILE, &no_fds) == 0);
     publish = c;
     assert(kova_os_chan_receive(c, NULL, NULL, site) == 1);
-    assert(cpu.next.granted && "pre-notified wait skipped the CPU handoff");
+    kova_word_lock_take(&cpu.slots.lock);
+    assert(cpu.slots.woken.first == NULL && "pre-notified wait skipped the CPU handoff");
+    kova_word_lock_drop(&cpu.slots.lock);
     assert(pthread_join(next, NULL) == 0);
     assert(kova_cpu_slot == &cpu.slots && cpu.slots.running == 1);
     kova_cpu_slot = NULL;

@@ -46,16 +46,19 @@ long sysconf(int name);
 #include "arch/x86_64/teddy.h"
 #include "core/teddy.h"
 #include "arch/x86_64/fault.h"
+#include "arch/x86_64/cpu.h"
 #elif defined(__aarch64__)
 #include "arch/arm64/find_byte.h"
 #include "core/find.h"
 #include "arch/arm64/teddy.h"
 #include "core/teddy.h"
 #include "arch/arm64/fault.h"
+#include "arch/arm64/cpu.h"
 #elif defined(__wasm__)
 // WebAssembly has no `arch/` files yet. It has no faults, so a trace never starts at one.
 #define KOVA_FAULT_RETURN(ret, ip, f, fault, fp, floor, hi) ((void)(ip), (void)(f), (void)(floor))
 uintptr_t kova_stack_pointer(void);
+void kova_spin(void);
 #define KOVA_TEDDY_WORDS 113
 struct kova_teddy;
 extern const uint8_t kova_find_rank[256];
@@ -70,3 +73,4 @@ int kova_teddy_build(const uint8_t *lits, size_t bytes, uint8_t *table, size_t s
 
 #include "core/core.h"
 #include "core/trace.h"
+#include "core/futex.h"

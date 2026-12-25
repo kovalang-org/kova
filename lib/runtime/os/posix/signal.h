@@ -43,7 +43,7 @@ KOVA_RT uint8_t kova_os_signal_last(const char *at) {
 }
 
 KOVA_STATE struct {
-    pthread_mutex_t lock;
+    struct kova_word_lock lock;
     struct kova_held *first;
     // How many stops of the real OS hold each signal, by number less 1, and what it did
     // before the first (excluding the terminal fallback).
@@ -53,7 +53,7 @@ KOVA_STATE struct {
     // first stop of the real OS.
     int pipe[2];
     bool started;
-} kova_signals = {.lock = PTHREAD_MUTEX_INITIALIZER, .pipe = {-1, -1}};
+} kova_signals = {.lock = KOVA_WORD_LOCK_INIT, .pipe = {-1, -1}};
 
 #ifndef KOVA_LIBRARY
 // Stop.on and tty changes serialize under kova_signals.lock. An unheld signal
@@ -243,10 +243,10 @@ static void *kova_signal_main(void *unused) {
         const ssize_t n = read(kova_signals.pipe[0], &number, 1);
         if (n < 0 && errno == EINTR) continue;
         if (n != 1 || number == 0 || number > KOVA_SIGNALS) return NULL;
-        pthread_mutex_lock(&kova_signals.lock);
+        kova_word_lock_take(&kova_signals.lock);
         const bool held = kova_signals.count[number - 1] > 0;
         if (held) kova_signals_request(number - 1, 0, NULL, NULL);
-        pthread_mutex_unlock(&kova_signals.lock);
+        kova_word_lock_drop(&kova_signals.lock);
         if (!held) kill(getpid(), number);
     }
 }
@@ -263,7 +263,7 @@ KOVA_RT void *kova_os_stop_on(void *world, uint64_t held, const char *at) {
     *s = (struct kova_stop){.until = UINT64_MAX, .due = KOVA_CANCELLED, .refs = 1, .made = w == NULL ? 0 : w->id, .held = held, .proc = p == NULL || p == &w->root ? NULL : p};
     if (held == 0) return s;
     struct kova_held *h = kova_alloc(sizeof *h, at);
-    pthread_mutex_lock(&kova_signals.lock);
+    kova_word_lock_take(&kova_signals.lock);
     if (w == NULL && !kova_signals.started) {
         if (pipe(kova_signals.pipe) != 0) kova_panic("the system can't make the pipe signals arrive through", at);
         for (int k = 0; k < 2; k++) fcntl(kova_signals.pipe[k], F_SETFD, FD_CLOEXEC);
@@ -297,27 +297,27 @@ KOVA_RT void *kova_os_stop_on(void *world, uint64_t held, const char *at) {
             kova_signals.count[b]--;
             s->held = held & ((UINT64_C(1) << b) - 1);
             kova_signals_unhold(&kova_signals.first);
-            pthread_mutex_unlock(&kova_signals.lock);
+            kova_word_lock_drop(&kova_signals.lock);
             free(s);
             char reason[200];
             snprintf(reason, sizeof reason, "std::Stop.on can't hold std::Signal.Other{ number: %d } (signal %d): the OS lets no program catch it, as the C library keeps it for its own threads", b + 1, b + 1);
             kova_panic(reason, at);
         }
     }
-    pthread_mutex_unlock(&kova_signals.lock);
+    kova_word_lock_drop(&kova_signals.lock);
     return s;
 }
 
 // A stop `on` made has happened, or is dropped: it holds no signal any more.
 static void kova_signals_let_go(struct kova_stop *s) {
     if (s == NULL || s->held == 0) return;
-    pthread_mutex_lock(&kova_signals.lock);
+    kova_word_lock_take(&kova_signals.lock);
     for (struct kova_held **at = &kova_signals.first; *at != NULL; at = &(*at)->next) {
         if ((*at)->stop != s) continue;
         kova_signals_unhold(at);
         break;
     }
-    pthread_mutex_unlock(&kova_signals.lock);
+    kova_word_lock_drop(&kova_signals.lock);
 }
 
 // What a simulated process does with the signal numbered `number` that no stop of it holds,
@@ -338,9 +338,9 @@ __attribute__((unused)) static bool kova_signal_ignored_by_default(uint8_t numbe
 // and `testing::signal` panics: the process would end.
 KOVA_RT bool kova_os_sim_signal(void *world, uint8_t number, const char *at) {
     struct kova_world *w = kova_sim_mine(world, at);
-    pthread_mutex_lock(&kova_signals.lock);
+    kova_word_lock_take(&kova_signals.lock);
     const int requested = kova_signals_request(number - 1, w->id, NULL, w);
-    pthread_mutex_unlock(&kova_signals.lock);
+    kova_word_lock_drop(&kova_signals.lock);
     if (requested == 0) return kova_signal_ignored_by_default(number);
     if (w->turns != NULL) kova_sim_here(w, at);
     return true;

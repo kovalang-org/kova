@@ -291,9 +291,7 @@ static void kova_sim_child_main(void *job) {
     struct kova_turns *s = w->turns;
     struct kova_turn *me = c->task.turn;
     kova_sim_now = w;
-    pthread_mutex_lock(&s->lock);
-    kova_sim_await(s, me);
-    pthread_mutex_unlock(&s->lock);
+    kova_sim_await(me);
     kova_task_now = &c->task;
     const struct kova_sim_child_io io = {{w, &c->stop}};
     const uint8_t code = w->runner(c->program->cell, &io, (void *)c);
@@ -521,9 +519,9 @@ static uint8_t kova_sim_child_signal(struct kova_sim_child *c, uint8_t number, c
     struct kova_world *w = kova_sim_change(c->proc.world, at);
     if (w == NULL) return KOVA_CANCELLED;
     if (c->proc.ended) return 0;
-    pthread_mutex_lock(&kova_signals.lock);
+    kova_word_lock_take(&kova_signals.lock);
     const int requested = kova_signals_request(number - 1, w->id, &c->proc, w);
-    pthread_mutex_unlock(&kova_signals.lock);
+    kova_word_lock_drop(&kova_signals.lock);
     if (requested == 0 && !kova_signal_ignored_by_default(number)) kova_sim_child_ends(c, 0, number);
     return 0;
 }

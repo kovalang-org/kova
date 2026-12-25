@@ -1,11 +1,11 @@
 // The OS layer's conformance suite: a host program around the whole runtime, one translation unit
 // as a program's, that checks what `os/sys.h` promises of each OS and what the thick interface
-// gives `std`: waits on an address, the wakeup and process-exit events, threads, clocks, memory,
-// entropy, a panic's last words, files, processes, the controlling terminal, the HTTP disconnect
-// watcher, failure codes and signals; and the processor's fiber switch (`arch/`). Each check is of
-// the contract, never of one OS's way to keep it, so the same suite runs on every OS and processor
-// the runtime supports, built as the development and the release runtime are, with each I/O
-// backend.
+// gives `std`: waits on an address and the runtime's locks on them, the wakeup and process-exit
+// events, threads, clocks, memory, entropy, a panic's last words, files, processes, the controlling
+// terminal, the HTTP disconnect watcher, failure codes and signals; and the processor's fiber
+// switch (`arch/`). Each check is of the contract, never of one OS's way to keep it, so the same
+// suite runs on every OS and processor the runtime supports, built as the development and the
+// release runtime are, with each I/O backend.
 #include "object.c"
 
 #include <inttypes.h>
@@ -102,6 +102,267 @@ static void test_address(void) {
     kova_sys_address_wake(&a.word, 1);
     CHECK(pthread_join(id, NULL) == 0);
     CHECK(a.woke == 1);
+}
+
+// ── The runtime's locks (`core/futex.h`), which stand on it ─────────────────────────────────
+enum { LOCKERS = 8, LOCKINGS = 20000, PASSES = 5000 };
+
+static struct {
+    struct kova_word_lock lock;
+    // Plain memory, changed under the lock alone: a lock that lets two in loses a count, and one
+    // that orders nothing is a race to ThreadSanitizer.
+    uint64_t count, twice;
+    uint32_t done;
+} locked;
+
+static void *lock_main(void *unused) {
+    (void)unused;
+    for (int i = 0; i < LOCKINGS; i++) {
+        kova_word_lock_take(&locked.lock);
+        const uint64_t n = locked.count;
+        if (locked.twice != 2 * n) CHECK(!"the lock's data is whole");
+        // Held across a yield at times, so that others sleep.
+        if (i % 64 == 0) kova_sys_yield();
+        locked.count = n + 1;
+        locked.twice = 2 * (n + 1);
+        kova_word_lock_drop(&locked.lock);
+    }
+    __atomic_fetch_add(&locked.done, 1, __ATOMIC_RELEASE);
+    return NULL;
+}
+
+// Threads that contend, most of them asleep, while wakes come with nothing changed.
+static void test_word_lock(void) {
+    pthread_t id[LOCKERS];
+    for (int i = 0; i < LOCKERS; i++) CHECK(pthread_create(&id[i], NULL, lock_main, NULL) == 0);
+    while (__atomic_load_n(&locked.done, __ATOMIC_ACQUIRE) < LOCKERS) {
+        kova_sys_address_wake(&locked.lock.state, INT_MAX);
+        kova_sys_yield();
+    }
+    for (int i = 0; i < LOCKERS; i++) CHECK(pthread_join(id[i], NULL) == 0);
+    CHECK(locked.count == (uint64_t)LOCKERS * LOCKINGS);
+    CHECK(locked.lock.state == 0);
+}
+
+static void *lock_once_main(void *unused) {
+    (void)unused;
+    kova_word_lock_take(&locked.lock);
+    locked.count++;
+    kova_word_lock_drop(&locked.lock);
+    return NULL;
+}
+
+// Threads asleep on a lock that one unlock frees and nobody else asks for: each has to wake the
+// next, as no other wake comes to make up for one that is lost.
+static void test_word_lock_sleepers(void) {
+    for (int round = 0; round < 5; round++) {
+        pthread_t id[LOCKERS];
+        locked.count = 0;
+        kova_word_lock_take(&locked.lock);
+        for (int i = 0; i < LOCKERS; i++) CHECK(pthread_create(&id[i], NULL, lock_once_main, NULL) == 0);
+        pause_ms(20);
+        kova_word_lock_drop(&locked.lock);
+        for (int i = 0; i < LOCKERS; i++) CHECK(pthread_join(id[i], NULL) == 0);
+        CHECK(locked.count == LOCKERS);
+        CHECK(locked.lock.state == 0);
+    }
+}
+
+static struct {
+    struct kova_baton there, back;
+    uint64_t ball;
+    bool over;
+    struct kova_baton *given;
+} batons;
+
+static void *baton_main(void *unused) {
+    (void)unused;
+    for (uint64_t k = 0; k < PASSES; k++) {
+        kova_baton_take(&batons.there);
+        CHECK(batons.ball == 2 * k + 1);
+        batons.ball++;
+        kova_baton_give(&batons.back);
+    }
+    // The taker frees each baton at once, while its giver may still be in the give.
+    for (int k = 0; k < PASSES; k++) {
+        kova_baton_take(&batons.there);
+        kova_baton_give(batons.given);
+    }
+    return NULL;
+}
+
+static void *baton_wake_main(void *unused) {
+    (void)unused;
+    while (!__atomic_load_n(&batons.over, __ATOMIC_RELAXED)) {
+        kova_sys_address_wake(&batons.there.state, INT_MAX);
+        kova_sys_address_wake(&batons.back.state, INT_MAX);
+        kova_sys_yield();
+    }
+    return NULL;
+}
+
+static void test_baton(void) {
+    // A give before the take is kept, and two count once. Neither call changes `errno`.
+    struct kova_baton b = {0};
+    errno = ERANGE;
+    kova_baton_give(&b);
+    kova_baton_give(&b);
+    kova_baton_take(&b);
+    CHECK(errno == ERANGE);
+    CHECK(b.state == 0);
+    // Passed back and forth with what it orders, while wakes come with nothing given.
+    pthread_t id, waker;
+    CHECK(pthread_create(&id, NULL, baton_main, NULL) == 0);
+    CHECK(pthread_create(&waker, NULL, baton_wake_main, NULL) == 0);
+    for (uint64_t k = 0; k < PASSES; k++) {
+        batons.ball = 2 * k + 1;
+        kova_baton_give(&batons.there);
+        kova_baton_take(&batons.back);
+        CHECK(batons.ball == 2 * k + 2);
+    }
+    CHECK(errno == ERANGE);
+    for (int k = 0; k < PASSES; k++) {
+        struct kova_baton *own = calloc(1, sizeof *own);
+        batons.given = own;
+        kova_baton_give(&batons.there);
+        kova_baton_take(own);
+        free(own);
+    }
+    __atomic_store_n(&batons.over, true, __ATOMIC_RELAXED);
+    CHECK(pthread_join(id, NULL) == 0);
+    CHECK(pthread_join(waker, NULL) == 0);
+}
+
+// A wait under a lock with a deadline: the lock is free meanwhile and held after it, and wakes
+// that change nothing don't end it before its time.
+static void *park_wake_main(void *head) {
+    for (int k = 0; k < 10; k++) {
+        pause_ms(1);
+        kova_word_lock_take(&locked.lock);
+        kova_notify_subscribed(*(struct kova_subscription **)head, NULL);
+        kova_word_lock_drop(&locked.lock);
+    }
+    return NULL;
+}
+
+static void test_park_deadline(void) {
+    struct kova_subscription *head = NULL;
+    const uint64_t start = kova_sys_monotonic();
+    const struct kova_stop stop = {.until = start + 30 * MS, .due = KOVA_CANCELLED};
+    pthread_t id;
+    CHECK(pthread_create(&id, NULL, park_wake_main, &head) == 0);
+    kova_word_lock_take(&locked.lock);
+    while (kova_stop_reason(&stop) == 0) {
+        kova_park_subscribed(&locked.lock, &head, NULL, &stop, here);
+        CHECK(__atomic_load_n(&locked.lock.state, __ATOMIC_RELAXED) != 0);
+        CHECK(head == NULL);
+    }
+    kova_word_lock_drop(&locked.lock);
+    const uint64_t took = kova_sys_monotonic() - start;
+    CHECK(took >= 30 * MS && took < 5000 * MS);
+    CHECK(pthread_join(id, NULL) == 0);
+}
+
+// Jobs on the idle threads, more at once than are kept, each seeing what was written before it.
+enum { JOBS = KOVA_THREADS_IDLE + 16, BATCHES = 20 };
+
+static struct {
+    struct kova_baton all;
+    uint32_t left;
+    uint64_t in[JOBS], out[JOBS];
+} jobs;
+
+static void job_main(void *in) {
+    const size_t i = (size_t)((uint64_t *)in - jobs.in);
+    jobs.out[i] = jobs.in[i] + 1;
+    if (__atomic_sub_fetch(&jobs.left, 1, __ATOMIC_ACQ_REL) == 0) kova_baton_give(&jobs.all);
+}
+
+static void test_idle_threads(void) {
+    for (uint64_t n = 0; n < BATCHES; n++) {
+        __atomic_store_n(&jobs.left, JOBS, __ATOMIC_RELAXED);
+        for (size_t i = 0; i < JOBS; i++) {
+            jobs.in[i] = n * JOBS + i;
+            kova_thread_go(job_main, &jobs.in[i], here);
+        }
+        kova_baton_take(&jobs.all);
+        for (size_t i = 0; i < JOBS; i++) CHECK(jobs.out[i] == n * JOBS + i + 1);
+    }
+    kova_word_lock_take(&kova_threads.lock);
+    CHECK(kova_threads.idle_count <= KOVA_THREADS_IDLE);
+    kova_word_lock_drop(&kova_threads.lock);
+}
+
+// Threads that ask for the CPU count first, at once.
+static uint32_t count_go;
+
+static void *count_main(void *out) {
+    while (__atomic_load_n(&count_go, __ATOMIC_RELAXED) == 0) kova_sys_yield();
+    *(size_t *)out = kova_usable_cpus();
+    return NULL;
+}
+
+static void test_cpu_count(void) {
+    for (int round = 0; round < 50; round++) {
+        __atomic_store_n(&kova_cpu_count, 0, __ATOMIC_RELAXED);
+        __atomic_store_n(&count_go, 0, __ATOMIC_RELAXED);
+        pthread_t id[LOCKERS];
+        size_t got[LOCKERS] = {0};
+        for (int i = 0; i < LOCKERS; i++) CHECK(pthread_create(&id[i], NULL, count_main, &got[i]) == 0);
+        __atomic_store_n(&count_go, 1, __ATOMIC_RELAXED);
+        for (int i = 0; i < LOCKERS; i++) CHECK(pthread_join(id[i], NULL) == 0);
+        for (int i = 0; i < LOCKERS; i++) CHECK(got[i] > 0 && got[i] == kova_usable_cpus());
+    }
+}
+
+// ── A simulated world's turns, which take no lock ───────────────────────────────────────────
+enum { TURN_TASKS = 6, TURN_STEPS = 400, TURN_ROUNDS = 20 };
+
+struct turn_task {
+    struct kova_task t;
+    struct kova_world *w;
+    size_t index;
+};
+
+// Plain memory that only the task whose turn it is touches.
+static struct {
+    size_t n;
+    uint8_t order[TURN_TASKS * TURN_STEPS];
+} turned, turned_first;
+
+static void turn_run(struct kova_task *t) {
+    struct turn_task *me = (struct turn_task *)t;
+    for (int i = 0; i < TURN_STEPS; i++) {
+        turned.order[turned.n++] = (uint8_t)me->index;
+        if (i % 50 == 49) kova_sim_sleep(me->w, me->w->clock + 1 + me->index, NULL, here);
+        else kova_sim_here(me->w, here);
+    }
+}
+
+static void turn_start(void *self, void *job) {
+    kova_os_sim_start(self, job, here);
+}
+
+// One seed gives one order, and what a task did in its turn the next sees. The turns end as the
+// block does, while the last task's thread may still be giving up its own.
+static void test_turns(void) {
+    for (int round = 0; round < TURN_ROUNDS; round++) {
+        struct kova_world *w = kova_os_sim_new(7, here);
+        struct kova_group g;
+        kova_group_open(&g, w, turn_start, w, true);
+        turned.n = 0;
+        for (size_t i = 0; i < TURN_TASKS; i++) {
+            struct turn_task *t = kova_alloc(sizeof *t, here);
+            kova_spawn(&g, &t->t, turn_run, NULL, NULL, false, here);
+            t->w = w;
+            t->index = i;
+        }
+        kova_group_end(&g);
+        kova_os_sim_drop(w, here);
+        CHECK(turned.n == TURN_TASKS * TURN_STEPS);
+        if (round == 0) turned_first = turned;
+        CHECK(memcmp(turned.order, turned_first.order, turned.n) == 0);
+    }
 }
 
 // ── Wakeup ──────────────────────────────────────────────────────────────────────────────────
@@ -1358,30 +1619,45 @@ static void test_fixed(void) {
     kova_drop_string(&out);
 }
 
+static const char *program;
+
+static void test_this_executable(void) {
+    test_executable(program);
+}
+
+#define TEST(name) {#name, test_##name}
+static const struct {
+    const char *name;
+    void (*run)(void);
+} tests[] = {
+    TEST(faults), TEST(fixed), TEST(address), TEST(word_lock), TEST(word_lock_sleepers), TEST(baton), TEST(park_deadline),
+    TEST(idle_threads), TEST(cpu_count), TEST(turns), TEST(wakeup), TEST(process_event), TEST(threads), TEST(clocks), TEST(memory),
+    TEST(entropy), TEST(failures), TEST(last_words), TEST(files), TEST(pipes), TEST(pipe_stops), TEST(processes),
+    TEST(this_executable), TEST(terminal), TEST(hangup), TEST(signals), TEST(fibers),
+};
+
+// Each test runs in a child of its own, forked while this process has one thread, so none meets the
+// threads another left: a child that a test forks beside some may start no thread under
+// ThreadSanitizer, and finds none of the idle ones it lists.
 int main(int argc, char **argv) {
     kova_start();
     if (argc == 3 && strcmp(argv[1], "relinked") == 0) return relinked(argv[0], argv[2]);
-    // First: a child of a process with one thread may start another under every sanitizer.
-    test_faults();
-    test_fixed();
-    test_address();
-    test_wakeup();
-    test_process_event();
-    test_threads();
-    test_clocks();
-    test_memory();
-    test_entropy();
-    test_failures();
-    test_last_words();
-    test_files();
-    test_pipes();
-    test_pipe_stops();
-    test_processes();
-    test_executable(argv[0]);
-    test_terminal();
-    test_hangup();
-    test_signals();
-    test_fibers();
+    program = argv[0];
+    for (size_t i = 0; i < sizeof tests / sizeof *tests; i++) {
+        const pid_t pid = fork();
+        if (pid == 0) {
+            failures = 0;
+            // One that hangs ends, by SIGALRM, before the suite's own time is up.
+            alarm(100);
+            tests[i].run();
+            // Through `exit`, where LeakSanitizer looks.
+            exit(failures != 0);
+        }
+        int status = 0;
+        CHECK(pid > 0 && waitpid(pid, &status, 0) == pid);
+        if (status != 0) fprintf(stderr, "test_%s failed (wait status %#x)\n", tests[i].name, (unsigned)status);
+        CHECK(status == 0);
+    }
     if (failures != 0) {
         fprintf(stderr, "os conformance: %d of %d checks failed\n", failures, checks);
         return 1;

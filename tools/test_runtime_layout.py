@@ -77,11 +77,11 @@ class RuntimeLayoutTest(unittest.TestCase):
             for line in ('struct sigaction kova_old;\n', 'KOVA_FN int kova_a(void) { return sigaltstack(NULL, NULL); }\n'):
                 broken.write_text(read + line)
                 found = layout.portable(tmp, broken)
-                self.assertEqual(len(found), 4, found)
+                self.assertEqual(len(found), 8, found)
             # Where a size has 32 bits, a 64-bit count is cut only by a cast.
             broken.write_text(read + 'KOVA_FN size_t kova_a(uint64_t n) { return n; }\n')
             found = layout.portable(tmp, broken)
-            self.assertEqual(len(found), 1, found)
+            self.assertEqual(len(found), 2, found)
             self.assertTrue(found[0].startswith('wasm32'), found)
 
     def test_the_runtime_keeps_its_layout(self):
