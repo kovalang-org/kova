@@ -1,0 +1,226 @@
+//! The server of a run's pages, on a port of this machine that the system picks, and what they tell it.
+//!
+//! A page's address starts with a secret of the run, so no other page or user finds one. The `Host` a request names is
+//! looked at too: a site whose name is made to lead to this machine has another.
+
+import std
+import std::hex
+import std::http
+import std::net
+import std::random
+import std::time
+import kova_compiler::host
+
+pub struct File {
+    pub name: String,
+    pub kind: String,
+    pub bytes: List<u8>,
+}
+
+// What a page printed, and how its program ended.
+pub struct Ended {
+    pub stdout: List<u8>,
+    pub stderr: List<u8>,
+    // `main`'s result; null if a panic or a trap ended it.
+    pub status: ?u8,
+    // The message of a panic, for a test that expects one.
+    pub panicked: ?String,
+}
+
+pub enum Event {
+    // Page `index` is open.
+    Open {
+        index: usize,
+    },
+    Ended {
+        index: usize,
+        result: Ended,
+    },
+    // It isn't there any more.
+    Gone {
+        index: usize,
+    },
+    // The browser itself ended, and this is how.
+    Over {
+        said: String,
+        // Since `kova` was asked to end.
+        interrupted: bool,
+    },
+}
+
+// The pages of one browser. Page `N` is at `address(N)`, and all of them are the file `PAGE`.
+pub struct Site {
+    files: List<File>,
+    key: String,
+    host: String,
+    events: std::Sender<Event>,
+    // Where a page that has ended goes next.
+    turns: std::Receiver<String>,
+}
+
+pub const PAGE: String = "page.html"
+
+const FILES: String = "/{key}/{file...}"
+const ENDED: String = "/{key}/{index}"
+const OPEN: String = "/{key}/open/{index}"
+
+pub fn Site.new(
+    files: own List<File>,
+    port: u16,
+    events: own std::Sender<Event>,
+    turns: own std::Receiver<String>,
+    io: std::Io,
+) Site {
+    var secret: [16]u8 = [16]u8.filled(0)
+    random::fill(mut secret, io)
+    return Site{
+        files: own files,
+        key: hex::encode(secret),
+        host: "127.0.0.1:${port}",
+        events: own events,
+        turns: own turns,
+    }
+}
+
+pub fn (site: Site).address(index: usize, query: String) String {
+    return "http://${site.host}/${site.key}/${index}?${query}"
+}
+
+// Serves until `over`.
+pub fn (site: Site).serve(listener: mut net::Listener, over: std::Stop, io: std::Io) {
+    var routes = http::Routes<Site>.new()
+    routes->add(http::Method.Get, FILES, file)
+    routes->add(http::Method.Get, OPEN, stay_open)
+    routes->add(http::Method.Post, ENDED, ended)
+    let limits = http::Limits{ grace: 0s, .. }
+    http::serve(mut listener, routes, site, limits, over, tell_closed, io)
+}
+
+fn (site: Site).admits(req: http::Request) bool {
+    return req.headers.first("host") == site.host && req.parameter("key") == site.key
+}
+
+fn file(req: own http::Request, site: Site, _: std::Io) http::Response!std::IoError {
+    if site.admits(req) {
+        var name: String = req.parameter("file").clone()
+        let page: bool = usize.parse(name) != null
+        if page {
+            name = PAGE.clone()
+        }
+        for f in site.files {
+            if f.name == name {
+                var answer = http::Response.bytes(200, f.kind, f.bytes)
+                if page {
+                    // All pages of a run are one site, and what a test stored isn't for the next.
+                    answer.headers->put("clear-site-data", "\"cookies\", \"storage\"")
+                }
+                return answer
+            }
+        }
+    }
+    return http::Response.empty(404)
+}
+
+// An answer that goes on for as long as the page is there: the connection's end tells of a page that died, which can't
+// tell by itself.
+fn stay_open(req: own http::Request, site: Site, io: std::Io) http::Response!std::IoError {
+    let index: ?usize = usize.parse(req.parameter("index"))
+    if !site.admits(req) || index == null {
+        return http::Response.empty(404)
+    }
+    if site.events.send(Event.Open{ index: index }, io).error != null {
+        return std::IoError.Cancelled
+    }
+    var headers = http::Headers.new()
+    // Without a type a browser holds the answer back, to guess one from the first bytes.
+    headers->put("content-type", "application/octet-stream")
+    headers->put("x-content-type-options", "nosniff")
+    var out: http::Stream = try http::Stream.open(own req, 200, headers, io)
+    // Firefox gives a page no answer before its first byte.
+    try out->write(".", io)
+    // Until the page or the server goes.
+    if time::sleep(1s * i64(u32.MAX), io).error != null {}
+    return (own out).discard()
+}
+
+fn tell_closed(e: http::Exchange, site: Site, io: std::Io) {
+    let path: ?String = e.escaped_path
+    if e.pattern != OPEN || path == null || !path.starts_with("/${site.key}/") {
+        return
+    }
+    let last: ?std::Cut = path.cut_last("/")
+    if last != null {
+        let index: ?usize = usize.parse(last.after)
+        if index != null && site.events.send(Event.Gone{ index: index }, io).error != null {}
+    }
+}
+
+// Takes what a page gives at its end, its output and then its error output and panic, whose sizes its query says. The
+// answer is the address of the next page, once there is one.
+fn ended(req: own http::Request, site: Site, io: std::Io) http::Response!std::IoError {
+    var asked: http::Request = own req
+    let index: ?usize = usize.parse(asked.parameter("index"))
+    if !site.admits(asked) || index == null {
+        return http::Response.empty(404)
+    }
+    let all: String = try asked.body->read_all(1 << 30, io)
+    let out: ?usize = usize.parse(asked.query.first("out") ?? "")
+    let err: ?usize = usize.parse(asked.query.first("err") ?? "")
+    if out == null || err == null || out > all.len() || err > all.len() - out {
+        return http::Response.empty(400)
+    }
+    let status: ?u8 = u8.parse(asked.query.first("status") ?? "")
+    var panicked: ?String = null
+    if asked.query.first("panicked") != null {
+        panicked = String.over(all.bytes()[(out + err)..]).clone()
+    }
+    let result = Ended{
+        stdout: List<u8>.from(all.bytes()[..<out]),
+        stderr: List<u8>.from(all.bytes()[out..<(out + err)]),
+        status: status,
+        panicked: own panicked,
+    }
+    if site.events.send(Event.Ended{ index: index, result: own result }, io).error != null {
+        return std::IoError.Cancelled
+    }
+    let next: ?String = site.turns.receive(io)
+    if next == null {
+        return http::Response.empty(204)
+    }
+    return http::Response.text(200, own next)
+}
+
+// Runs the browser by `words` until `over`, with every process that it starts.
+pub fn open(
+    words: List<String>,
+    env: List<String>,
+    state: host::LaunchState,
+    over: std::Stop,
+    events: own std::Sender<Event>,
+    cpu: std::Cpu,
+) {
+    var said = ""
+    var interrupted = false
+    let line: host::Lifeline!host::LifelineError = host::Lifeline.of_this_process()
+    if line.error != null {
+        said = line.error.name()
+    } else {
+        let args: List<String> = host::file_args(host::self_path(), state, words[0], words, line)
+        let ran: host::RunResult!host::RunError = host::run_until(
+            args,
+            host::RunOptions{ env: env.clone(), program: true, line: line, .. },
+            over,
+        )
+        if ran.error != null {
+            interrupted = ran.error == host::RunError.Interrupted
+            said = "${ran.error}"
+        } else {
+            said = "it ${ran.term}"
+            let wrote: String = String.over(ran.stderr).trim()
+            if wrote != "" {
+                said->append(", and wrote:\n${wrote}")
+            }
+        }
+    }
+    if events.send(Event.Over{ said: own said, interrupted: interrupted }, cpu).error != null {}
+}

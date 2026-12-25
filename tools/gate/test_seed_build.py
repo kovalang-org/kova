@@ -816,7 +816,7 @@ class NativeBuild(unittest.TestCase):
         self.check_driver(binary)
         self.assertFalse((binary.parent / 'kova-runtime' / seed.RUNTIMES['arm64']).exists())
         self.assertIn('cases other_target; probes cli-build-outputs, static-macho-zero-fill', line)
-        self.assertEqual(other, 'not run, as this machine has no Emscripten: probes page-c-dev, page-c-release')
+        self.assertEqual(other, 'not run, as this machine has no Emscripten: probes page-c-dev, page-c-release, page-tests-c')
         with patch.object(shutil, 'which', return_value='emcc'):
             self.assertEqual(batch.unlinked({'lanes': {'native-probes': ['why']}}, {'cases', 'native-probes'}), [])
 

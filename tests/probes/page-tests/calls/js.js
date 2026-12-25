@@ -1,0 +1,37 @@
+import { mark } from "./js/mark.js";
+
+export function leave() {
+    location.href = "about:blank";
+}
+
+// What an earlier test stored, and stores something.
+/** @returns {string} */
+export function stored() {
+    const found = [localStorage.getItem("a"), sessionStorage.getItem("a"), document.cookie].join(" ");
+    localStorage.setItem("a", "local");
+    sessionStorage.setItem("a", "session");
+    document.cookie = "a=cookie";
+    return found;
+}
+
+export function reject() {
+    Promise.reject(new RangeError("caught by nobody"));
+}
+
+export function ask() {
+    alert("anybody there?");
+}
+
+/** @returns {number} */
+export function marks() {
+    return mark();
+}
+
+/** @param {string} text */
+export function log(text) {
+    console.log(text, { of: "js.js" });
+}
+
+export function fail() {
+    throw new RangeError("from js.js");
+}

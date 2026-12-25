@@ -109,7 +109,14 @@ pub fn tool_env(env: []String) List<String> {
 // deadline passed and its tree was ended.
 pub fn run(argv: []String, options: RunOptions) RunResult!RunError {
     var trace = IncludeTrace{ .. }
-    return try run_process(argv, options, "", false, mut trace)
+    return try run_process(argv, options, "", false, null, mut trace)
+}
+
+// As `run`, but the child's tree is ended once `stop` is requested or this process is asked to end, with
+// `RunError.Interrupted`. It is this process's one child then, as under a test deadline.
+pub fn run_until(argv: []String, options: RunOptions, stop: std::Stop) RunResult!RunError {
+    var trace = IncludeTrace{ .. }
+    return try run_process(argv, options, "", false, stop.after(0ms), mut trace)
 }
 
 fn run_process(
@@ -117,6 +124,7 @@ fn run_process(
     options: RunOptions,
     exe: String,
     observe: bool,
+    until: own ?std::Stop,
     trace: mut IncludeTrace,
 ) RunResult!RunError {
     if check_interrupted().error != null {
@@ -131,6 +139,12 @@ fn run_process(
         how.env = tool_env(environment())
     }
     var capture: Capture = try Capture.open(options.test_timeout)
+    if until != null {
+        if !adopt_orphans() {
+            return RunError.CaseSubreaper
+        }
+        capture.until = own until
+    }
     how.stdout = Stream.Fd{ fd: capture.out.write }
     how.stderr = Stream.Fd{ fd: capture.err.write }
     if observe && !trace->start(0) {
@@ -160,6 +174,8 @@ pub struct Capture {
     err: Pipe,
     // The seconds a child has from `finish` on, if it has a limit.
     limit: ?u32,
+    // What ends it before.
+    until: ?std::Stop = null,
     // The crash notes from this one on may be the child's.
     from: u64,
 }
@@ -173,6 +189,7 @@ pub fn Capture.open(timeout: ?u32) Capture!RunError {
         err: try Pipe.open(),
         limit: timeout,
         from: c::kova_host_crash_mark(),
+        ..
     }
     if timeout != null && !adopt_orphans() {
         return RunError.CaseSubreaper
@@ -220,6 +237,9 @@ fn (capture: mut Capture)->watched(
         return RunError.System{ errno: ended.error.errno }
     }
     if expired {
+        if capture.until != null {
+            return RunError.Interrupted
+        }
         return RunError.Timeout
     }
     result.term = ended
@@ -276,15 +296,17 @@ struct Watch implements std::Cleanup {
     pid: i32,
     fd: i32,
     deadline_ms: i64,
+    // The orphans go as it exits.
+    tree: bool,
     // Watching still: neither the exit nor the deadline has come.
     active: bool,
     expired: bool,
 }
 
 #c(never_blocks)
-fn Watch.start(pid: i32, seconds: ?u32, observe: bool) Watch!RunError {
-    if seconds == null && !observe {
-        return Watch{ pid: pid, fd: -1, deadline_ms: 0, active: false, expired: false }
+fn Watch.start(pid: i32, seconds: ?u32, tree: bool, observe: bool) Watch!RunError {
+    if !tree && !observe {
+        return Watch{ pid: pid, fd: -1, deadline_ms: 0, tree: false, active: false, expired: false }
     }
     let deadline: i64
     if seconds != null {
@@ -297,7 +319,14 @@ fn Watch.start(pid: i32, seconds: ?u32, observe: bool) Watch!RunError {
         kill_tree(pid)
         return RunError.System{ errno: 0 }
     }
-    var watch = Watch{ pid: pid, fd: fd, deadline_ms: deadline, active: true, expired: false }
+    var watch = Watch{
+        pid: pid,
+        fd: fd,
+        deadline_ms: deadline,
+        tree: tree,
+        active: true,
+        expired: false,
+    }
     if fd == -1 {
         // It has exited already.
         watch->exited()
@@ -312,10 +341,10 @@ fn (w: mut Watch)->cleanup() {
     }
 }
 
-// For a timed test, the orphans go when the leader exits.
+// The orphans of a timed test, or of what is ended on request, go when the leader exits.
 fn (w: mut Watch)->exited() {
     w.active = false
-    if w.deadline_ms != 0 {
+    if w.tree {
         reap_adopted(w.pid)
     }
 }
@@ -360,11 +389,19 @@ fn reap_adopted(leader: i32) {
 // Reads both pipes to their ends, and watches the leader meanwhile; whether its deadline passed.
 #c(blocks)
 fn (s: mut Capture)->drain(pid: i32, observe: bool, result: mut RunResult) bool!RunError {
-    var watch: Watch = try Watch.start(pid, s.limit, observe)
+    var watch: Watch = try Watch.start(pid, s.limit, s.limit != null || s.until != null, observe)
     var buffer = List<u8>.filled(65536, 0)
     for s.out.read != -1 || s.err.read != -1 || watch.active {
         if observe && check_interrupted().error != null {
             return RunError.Interrupted
+        }
+        if (
+            s.until != null
+            && watch.active
+            && (s.until.requested() || check_interrupted().error != null)
+        ) {
+            watch->expire()
+            continue
         }
         var fds = List<i32>.new()
         if s.out.read != -1 {
@@ -385,6 +422,8 @@ fn (s: mut Capture)->drain(pid: i32, observe: bool, result: mut RunResult) bool!
                 continue
             }
             timeout = i32(math_min(left, 1 << 30))
+        } else if watch.active && s.until != null {
+            timeout = 10
         } else if observe {
             // Even with no output left, allow interruption before joining the observer.
             timeout = 100

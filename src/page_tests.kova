@@ -1,0 +1,358 @@
+//! `kova test` for a page: each test in a page of its own, one after the other, in one browser.
+
+import std
+import std::fs
+import std::net
+import std::time
+import kova_compiler::browser
+import kova_compiler::host
+import kova_compiler::hosted
+import kova_compiler::image
+import kova_compiler::js
+
+struct PageTests {
+    browser: browser::Browser,
+    files: List<browser::File>,
+    // Holds the profile of each browser.
+    dir: String,
+}
+
+// The directory of a run of these tests, in `/tmp` whatever `TMPDIR` is: Chrome puts a socket in it, whose path may have
+// 107 bytes.
+pub fn page_dir(io: std::Io) host::Temp!std::IoError {
+    return try host::Temp.make([], "kova-test", io)
+}
+
+// Removes it, once no test runs. On macOS a browser's other processes end by themselves a moment after it, and still
+// write.
+pub fn clear_page_dir(dir: String, io: std::Io) {
+    for _ in 0..<100 {
+        if fs::remove_tree(dir, io).error == null || time::sleep(20ms, io).error != null {
+            return
+        }
+    }
+}
+
+// How long a browser may take to open its first page.
+const START: std::Duration = 60s
+
+fn PageTests.of(
+    shown_in: own browser::Browser,
+    scripts: []PageScript,
+    bin: String,
+    release: bool,
+    dir: String,
+    io: std::Io,
+) PageTests!NativeLinkFault {
+    let program: List<u8> = try bundle_bytes(dir, "tests", io)
+    var files = List<browser::File>.new()
+    // With C it is a script, which has the module in it (`c_build::Cross.emscripten`).
+    let kind: String
+    if program[0] == 0 {
+        kind = "module"
+        var used = List<js::Script>.new()
+        for s in scripts {
+            used->push(s.script.clone())
+            for i, text in try s.texts(io) {
+                files->push(page_script("${s.script.path}/${s.files[i]}", text))
+            }
+        }
+        files->push(page_script("app.js", (try shipped_script(bin, release, io)).tests(used)))
+        files->push(browser::File{ name: "app.wasm", kind: "application/wasm", bytes: own program })
+    } else {
+        kind = "script"
+        files->push(browser::File{ name: "app.js", kind: SCRIPT.clone(), bytes: own program })
+    }
+    files->push(page_script("test.mjs", String.from(try bundle_bytes(bin, host::BROWSER_TEST, io))))
+    // The canvas is where C libraries that draw look for one.
+    let html = """
+        <!doctype html>
+        <meta charset="utf-8">
+        <title>kova test</title>
+        <canvas id="canvas"></canvas>
+        <script type="module">
+        import { run } from "./test.mjs";
+        await run("${kind}");
+        </script>
+
+        """
+    files->push(
+        browser::File{
+            name: browser::PAGE.clone(),
+            kind: "text/html; charset=utf-8",
+            bytes: List<u8>.from(html.bytes()),
+        },
+    )
+    return PageTests{ browser: own shown_in, files: own files, dir: dir.clone() }
+}
+
+const SCRIPT: String = "text/javascript; charset=utf-8"
+
+fn page_script(name: String, text: String) browser::File {
+    return browser::File{
+        name: name.clone(),
+        kind: SCRIPT.clone(),
+        bytes: List<u8>.from(text.bytes()),
+    }
+}
+
+// What became of a test.
+enum PageEnd {
+    Ended {
+        result: browser::Ended,
+    },
+    // The browser is of no more use.
+    TimedOut,
+    Lost {
+        why: String,
+    },
+    // No test runs in it.
+    Failed {
+        reason: hosted::LaunchFailure,
+    },
+}
+
+// The one worker of these tests, as `hosted::TestRun.work` is one of others.
+fn (p: PageTests).work(
+    run: hosted::TestRun,
+    order: std::Receiver<usize>,
+    events: own std::Sender<hosted::TestEvent>,
+    io: std::Io,
+) {
+    var next: ?usize = order.receive(io)
+    var browsers: usize = 0
+    for next != null {
+        let first: usize = next
+        let went: ?usize!std::IoError = p.in_browser(run, browsers, first, order, events, io)
+        if went.error != null {
+            let why = hosted::LaunchFailure.Browser{
+                text: "can't serve the tests to a browser: ${went.error}",
+            }
+            if (
+                events.send(hosted::TestEvent.Failed{ index: first, reason: own why }, io).error
+                != null
+            ) {}
+            return
+        }
+        next = went
+        browsers += 1
+    }
+    if events.send(hosted::TestEvent.Idle{ worker: 0 }, io).error != null {}
+}
+
+// Runs tests in one browser, from `first` on. Gives the first of those left, if it can't go on.
+fn (p: PageTests).in_browser(
+    run: hosted::TestRun,
+    number: usize,
+    first: usize,
+    order: std::Receiver<usize>,
+    events: std::Sender<hosted::TestEvent>,
+    io: std::Io,
+) ?usize!std::IoError {
+    let written: ?hosted::WrittenTests = run.written
+    if written == null {
+        return null
+    }
+    let profile = "${p.dir}/browser-${number}"
+    try fs::mkdir_mode(profile, 0o700, io)
+    var listener: net::Listener = try net::Listener.open("127.0.0.1:0", io)
+    let heard = std::Channel<browser::Event>.new(16)
+    let turns = std::Channel<String>.new(1)
+    let over = std::Stop.new()
+    let site = browser::Site.new(
+        p.files.clone(),
+        listener.port(),
+        heard.sender.clone(),
+        own turns.receiver,
+        io,
+    )
+    let words: List<String> = try p.browser.command(
+        profile,
+        site.address(first, page_query(run, first)),
+        io,
+    )
+    let env: List<String> = browser::environment(written.program_env, profile)
+    var left: ?usize = null
+    let cpu = io.cpu()
+    taskgroup (io) {
+        spawn site.serve(mut listener, over, io)
+        spawn browser::open(words, env, run.state, over, own heard.sender, cpu)
+        left = run_pages(run, site, first, order, heard.receiver, turns.sender, events, io)
+        over.request()
+    }
+    return left
+}
+
+// What test `index` is run with beside its number.
+fn page_query(run: hosted::TestRun, index: usize) String {
+    let launch: image::Test = run.jobs[index].launch
+    return "seed=${launch.seed}"
+}
+
+fn run_pages(
+    run: hosted::TestRun,
+    site: browser::Site,
+    first: usize,
+    order: std::Receiver<usize>,
+    heard: std::Receiver<browser::Event>,
+    turns: std::Sender<String>,
+    events: std::Sender<hosted::TestEvent>,
+    io: std::Io,
+) ?usize {
+    var index: usize = first
+    for {
+        let started = hosted::TestEvent.Started{ worker: 0, index: index, at: time::monotonic(io) }
+        if events.send(own started, io).error != null {
+            return null
+        }
+        if (
+            index != first
+            && turns.send(site.address(index, page_query(run, index)), io).error != null
+        ) {
+            return null
+        }
+        let end: PageEnd = wait_for_page(run, index, heard, io)
+        let goes_on: bool
+        let done: hosted::TestEvent
+        match end {
+            PageEnd.Failed => {
+                done = hosted::TestEvent.Failed{ index: index, reason: own end.reason }
+                if events.send(own done, io).error != null {}
+                return null
+            }
+            PageEnd.TimedOut => {
+                done = hosted::TestEvent.Done{ index: index, outcome: hosted::TestOutcome.TimedOut }
+                goes_on = false
+            }
+            PageEnd.Lost => {
+                let result = host::RunResult{
+                    term: host::Term.Unknown,
+                    stdout: List<u8>.new(),
+                    stderr: List<u8>.from(end.why.bytes()),
+                    ..
+                }
+                done = page_done(run, index, own result)
+                goes_on = false
+            }
+            PageEnd.Ended => {
+                done = page_done(run, index, page_result(run, index, end.result, io))
+                goes_on = true
+            }
+        }
+        if events.send(own done, io).error != null {
+            return null
+        }
+        let next: ?usize = order.receive(io)
+        if next == null || !goes_on {
+            return next
+        }
+        index = next
+    }
+}
+
+fn page_done(run: hosted::TestRun, index: usize, result: own host::RunResult) hosted::TestEvent {
+    var fragments: usize = 0
+    if run.written != null {
+        fragments = run.written.fragments
+    }
+    let outcome = hosted::TestOutcome.Ran{ result: own result, fragments: fragments, crash: "" }
+    return hosted::TestEvent.Done{ index: index, outcome: own outcome }
+}
+
+// As a process that ran the test would have ended, whose panic aborts it.
+fn page_result(
+    run: hosted::TestRun,
+    index: usize,
+    ended: browser::Ended,
+    io: std::Io,
+) host::RunResult {
+    let note: ?image::Span = run.jobs[index].launch.note
+    if note != null && ended.panicked != null {
+        let path = String.over(run.code.bytes(note))
+        if write_text(path, ended.panicked, io).error != null {}
+    }
+    let term: host::Term
+    if ended.status != null {
+        term = host::Term.Exited{ code: u32(ended.status) }
+    } else {
+        term = host::Term.Killed{ signal: std::Signal.Abort }
+    }
+    return host::RunResult{
+        term: term,
+        stdout: ended.stdout.clone(),
+        stderr: ended.stderr.clone(),
+        ..
+    }
+}
+
+// Waits for the end of the test in page `index`. Its time counts from when the page is open.
+fn wait_for_page(
+    run: hosted::TestRun,
+    index: usize,
+    heard: std::Receiver<browser::Event>,
+    io: std::Io,
+) PageEnd {
+    var open = false
+    var io_step: std::Io = io.within(START)
+    for {
+        let event: ?browser::Event = heard.receive(io_step)
+        if event == null {
+            if !open && io_step.timed_out() {
+                return no_page("it opened no page in ${START}")
+            }
+            if io_step.timed_out() && !io.timed_out() {
+                return PageEnd.TimedOut
+            }
+            return PageEnd.Failed{ reason: hosted::LaunchFailure.Canceled }
+        }
+        match event {
+            browser::Event.Open => {
+                if event.index == index {
+                    open = true
+                    // Nobody waits this long where there is no limit.
+                    let seconds: u32 = run.options.timeout ?? u32.MAX
+                    io_step = io.within(1s * i64(seconds))
+                }
+            }
+            browser::Event.Ended => {
+                if event.index == index {
+                    return PageEnd.Ended{ result: event.result.clone() }
+                }
+            }
+            browser::Event.Gone => {
+                if event.index == index {
+                    if host::check_interrupted().error != null {
+                        return interrupted_page()
+                    }
+                    return PageEnd.Lost{
+                        why: "the page went away before the test ended: the browser ended it, as where memory runs out, or the test left it",
+                    }
+                }
+            }
+            browser::Event.Over => {
+                if event.interrupted {
+                    return interrupted_page()
+                }
+                if open {
+                    return PageEnd.Lost{
+                        why: "the browser ended before the test did: ${event.said}",
+                    }
+                }
+                return no_page(event.said)
+            }
+        }
+    }
+}
+
+fn no_page(why: String) PageEnd {
+    return PageEnd.Failed{
+        reason: hosted::LaunchFailure.Browser{
+            text: "the browser didn't run the tests: ${why}\n`KOVA_BROWSER` names another one",
+        },
+    }
+}
+
+fn interrupted_page() PageEnd {
+    let reason = host::RunError.Interrupted
+    return PageEnd.Failed{ reason: hosted::LaunchFailure.Run{ reason: reason } }
+}

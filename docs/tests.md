@@ -14,6 +14,7 @@ aliases: [test, testing, unit-test, assert, expect, mock, fake, stub, simulation
 - [Seeds](#seeds): A test's seed comes from its name and fixes its hashes; use the printed seed to replay a simulated failure.
 - [Assertions](#assertions): Compare values with `expect(got == want)`, which shows both on a failure; test an optional for null before reading its fields.
 - [Panic Tests](#panic-tests): Use `panics "prefix"` for a test that must abort with that message.
+- [Tests in a Browser](#tests-in-a-browser): A package for a page has its tests run in a browser of yours, without a window; `KOVA_BROWSER` picks one.
 - [Debug Printing](#debug-printing): `debug_print` writes to real stderr even with simulated I/O.
 - [Test Output](#test-output): A passing test shows its `debug_print` lines; a failing one shows all it wrote; a long one is named on stderr.
 
@@ -214,6 +215,21 @@ test "a full channel with no receiver deadlocks" (sim: testing::World) panics "a
     try ch.sender.send(2, sim.io())
 }
 ```
+
+## Tests in a Browser
+
+`kova test` for `browser-wasm` isn't open yet, as `kova build` isn't, and says so: it is described here as it will be.
+
+In a package with `targets = ["browser-wasm"]`, or with `--target=browser-wasm`, `kova test` runs the tests in a real browser on this machine, without a window. Selection, output, `replay:` line and exit status are those of any other test.
+
+- It takes the first it finds of Chrome, Chromium, Edge and Firefox, and on macOS, where there is none of them, the WebKit that Safari is made of. `KOVA_BROWSER` names another: `chrome`, `chromium`, `edge`, `firefox`, `safari` (macOS alone), or the path of a browser. `KOVA_BROWSER=firefox kova test` tests in Firefox.
+- The browser has an empty profile, which is deleted afterwards. Yours isn't touched.
+- Each test has a page of its own with nothing stored, one after the other in one browser. A page that dies fails its test, and the next one gets a new browser.
+- What a [`js.js`](javascript.md#calling-javascript) writes to the console is shown with what the test printed.
+- An error that nobody catches, in a timer or a promise, fails the test. `alert`, `confirm` and `prompt` throw, as nobody is there to answer.
+- Clocks and waits are real. A page has no `testing::World`, files, processes or environment. Code that needs no page is better kept in a module or package that lists the desktop too, where its tests take milliseconds.
+- Passes aren't kept: every run runs every selected test.
+- A browser that needs options of its own is started by a script, whose path `KOVA_BROWSER` is: `exec chromium --no-sandbox "$@"`. The script's name has `chrome` or `firefox` in it, for the options that Kova gives it.
 
 ## Debug Printing
 

@@ -67,6 +67,19 @@ The transport for [tasks that suspend](build.md#implementation) is `os/browser/t
 - **C on a task has the task's 256 KiB of stack,** and only `main` the 4 MiB that a program with C is linked with. Kova's functions check that C has 64 KiB left; C doesn't check, so a mark at the stack's end is looked at whenever the task gives up the thread, and a mark written over is a panic.
 - **Such a program has no deadlock panic,** as C can have the page call it, and that call may wake a task.
 
+## Tests in a browser
+
+`kova test` links all tests as one program, as for any system without `fork`, and serves it with its page from a port of 127.0.0.1 that the system picks (`src/browser`, `src/page_tests.kova`). It starts the browser on the first test's address. The page (`os/browser/test.mjs`) runs its one test, sends what that printed and how it ended back to the server, and gets the next test's address as the answer.
+
+- **No protocol of a browser's is needed,** so any browser works that takes an address. The alternative, the DevTools protocol, is Chromium's alone, and would tell nothing more that a test needs.
+- **The program is started by the `app.js` that a build has** (`js::Shared.tests`), with `main`'s arguments and result added, whether it calls a `js.js` or not. One with C is the script that Emscripten made, told by `Module` what to print to. So there is no second way to start a program.
+- **A page for each test,** because a page keeps what a test left in it: elements, listeners, globals. All are one site to the browser, so each page is answered with `Clear-Site-Data`, which empties what the last one stored. The next page takes 20 to 60 ms; a browser for each test would take 300 or more. One after the other, as pages of one site share a thread, and a tab behind another gets few timers.
+- **A page that dies can't say so,** so each holds one request open for as long as it lives, and ends it when it is left: Chrome would keep it, and the page, to go back to. When its connection ends before the test has, the test failed, and the rest go on in a new browser. A test over its time limit ends the browser too, as nothing else stops a loop in a page. The time counts from the page's start, not the browser's.
+- **Only this run's pages are answered.** Every address starts with 128 random bits. A process's arguments are open to every user of the machine, so the browser is started on a file in its profile, closed to others, that leads to the address. The bits must match, and a request whose `Host` isn't the server's own is refused: a site whose name leads to 127.0.0.1 has another.
+- **What nobody caught fails the test:** an exception in a timer or a promise that nobody waits for would otherwise pass unseen, as a passing test's output isn't shown. `alert`, `confirm` and `prompt` throw, because without a window they wait forever.
+- **Nothing is left behind.** The run's temporary directory holds each browser's profile, which is its `TMPDIR` too, as Chrome and Firefox leave things there when they are killed. That directory is in `/tmp` and not the developer's `TMPDIR`, because Chrome ends at once if the path of its socket is over 107 bytes. On Linux `kova` adopts what the browser starts and ends all of it before the directory goes; on macOS the other processes end with the browser. The browser dies with `kova`, also by SIGKILL, as every test does.
+- **A page with a view alone, in macOS's WebKit,** is put far outside the screen and told not to look whether it is covered. Without a window, or covered, WebKit gives it no frames and slows its timers.
+
 ## A library for JavaScript
 
 A package with `export js fn`s builds to `app.wasm`, `app.js` and `app.d.ts` (`src/js`, `src/build_javascript.kova`). What crosses is in [JavaScript](../javascript.md).

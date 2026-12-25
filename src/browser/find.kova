@@ -1,0 +1,246 @@
+//! Which browser of the developer's shows a page, and how it is started without a window, on one address, with a
+//! profile of its own.
+
+import std
+import std::fs
+import std::path
+import kova_compiler::host
+import kova_compiler::package
+import kova_compiler::target
+
+// Browsers that take the same command line.
+pub enum Engine implements std::Equality {
+    Chromium,
+    Firefox,
+    // macOS's own WebKit, which Safari is made of. Safari itself opens a page only as a tab of the user's.
+    Webkit,
+}
+
+pub struct Browser {
+    engine: Engine,
+    path: String,
+}
+
+struct Known {
+    // Its name for `KOVA_BROWSER`.
+    name: String,
+    engine: Engine,
+    // What it may be called on the PATH.
+    programs: List<String>,
+    // Its program in `/Applications`.
+    bundle: String,
+}
+
+const OSASCRIPT: String = "/usr/bin/osascript"
+
+// In the order in which they are looked for.
+fn known() List<Known> {
+    return List<Known>.from([
+        Known{
+            name: "chrome",
+            engine: Engine.Chromium,
+            programs: List<String>.from(["google-chrome", "google-chrome-stable"]),
+            bundle: "Google Chrome.app/Contents/MacOS/Google Chrome",
+        },
+        Known{
+            name: "chromium",
+            engine: Engine.Chromium,
+            programs: List<String>.from(["chromium", "chromium-browser"]),
+            bundle: "Chromium.app/Contents/MacOS/Chromium",
+        },
+        Known{
+            name: "edge",
+            engine: Engine.Chromium,
+            programs: List<String>.from(["microsoft-edge", "microsoft-edge-stable"]),
+            bundle: "Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+        },
+        Known{
+            name: "firefox",
+            engine: Engine.Firefox,
+            programs: List<String>.from(["firefox", "firefox-esr"]),
+            bundle: "Firefox.app/Contents/MacOS/firefox",
+        },
+    ])
+}
+
+fn (k: Known).find(env: []String, here: target::Os, io: std::Io) ?Browser {
+    for program in k.programs {
+        let path: ?String = host::find_program(env, program, io)
+        if path != null {
+            return Browser{ engine: k.engine, path: own path }
+        }
+    }
+    if here == target::Os.Macos {
+        for root in ["", host::env_value(env, "HOME") ?? ""] {
+            let path = "${root}/Applications/${k.bundle}"
+            if host::executable(path) {
+                return Browser{ engine: k.engine, path: own path }
+            }
+        }
+    }
+    return null
+}
+
+// The browser that `KOVA_BROWSER` in `env` names, else the first one there is; or why there is none.
+pub fn Browser.find(env: []String, here: target::Os, io: std::Io) Browser!NoBrowser {
+    let safari: ?Browser
+    if here == target::Os.Macos {
+        safari = Browser{ engine: Engine.Webkit, path: OSASCRIPT.clone() }
+    } else {
+        safari = null
+    }
+    let asked: String = host::env_value(env, "KOVA_BROWSER") ?? ""
+    for k in known() {
+        if asked == "" || asked == k.name {
+            let found: ?Browser = k.find(env, here, io)
+            if found != null {
+                return found
+            }
+        }
+    }
+    if safari != null && (asked == "" || asked == "safari") {
+        return safari
+    }
+    if asked == "" {
+        return NoBrowser{
+            text: "none is found: install Chrome, Chromium, Edge or Firefox, or set `KOVA_BROWSER` to the path of one",
+        }
+    }
+    let path: ?String = host::find_program(env, asked, io)
+    // On macOS `find_program` takes a path as it is.
+    if path == null || !host::executable(path) {
+        return NoBrowser{
+            text: "`KOVA_BROWSER` names none here, `${asked}`: set it to `chrome`, `chromium`, `edge`, `firefox`, `safari` on macOS or a browser's path, or unset it for the first one found",
+        }
+    }
+    // Never a guess: a browser that is given another's options opens the page in the developer's own profile.
+    let name: String = path::basename(path)
+    if name.contains("firefox") {
+        return Browser{ engine: Engine.Firefox, path: own path }
+    }
+    for chromium in ["chrom", "edge", "brave", "vivaldi", "opera"] {
+        if name.contains(chromium) {
+            return Browser{ engine: Engine.Chromium, path: own path }
+        }
+    }
+    return NoBrowser{
+        text: "`KOVA_BROWSER` is `${asked}`, whose name doesn't say which options it takes: set it to a script with `chrome` or `firefox` in its name that runs the browser with `\"$@\"`",
+    }
+}
+
+// Linux alone runs programs as root as a matter of course, in containers.
+fn is_root(io: std::Io) bool {
+    let status: String!std::IoError = package::read_file("/proc/self/status", io)
+    return status.error == null && status.contains("\nUid:\t0\t0\t")
+}
+
+pub struct NoBrowser implements std::Error {
+    pub text: String,
+}
+
+// The first page is a welcome, and later ones ask for things, unless told otherwise.
+const FIREFOX_SETTINGS: String = """
+    user_pref("browser.aboutwelcome.enabled", false);
+    user_pref("browser.shell.checkDefaultBrowser", false);
+    user_pref("browser.startup.homepage_override.mstone", "ignore");
+    user_pref("datareporting.policy.dataSubmissionEnabled", false);
+    user_pref("dom.disable_open_during_load", false);
+    user_pref("extensions.update.enabled", false);
+    user_pref("toolkit.telemetry.reportingpolicy.firstRun", false);
+
+    """
+
+// A window that nobody sees: far outside every screen, and WebKit doesn't look whether it is covered, as it would then
+// give its page no frames and few timers. Nothing of it is kept, so it needs no profile.
+const WEBKIT_VIEW: String = """
+    ObjC.import("WebKit");
+    ObjC.import("AppKit");
+    function run([address]) {
+        const app = $.NSApplication.sharedApplication;
+        app.setActivationPolicy($.NSApplicationActivationPolicyAccessory);
+        const options = $.WKWebViewConfiguration.alloc.init;
+        options.websiteDataStore = $.WKWebsiteDataStore.nonPersistentDataStore;
+        const frame = $.NSMakeRect(-20000, -20000, 1280, 720);
+        const view = $.WKWebView.alloc.initWithFrameConfiguration(frame, options);
+        view._setWindowOcclusionDetectionEnabled(false);
+        const window = $.NSWindow.alloc.initWithContentRectStyleMaskBackingDefer(frame, 0, $.NSBackingStoreBuffered, false);
+        window.contentView = view;
+        window.orderFrontRegardless;
+        view.loadRequest($.NSURLRequest.requestWithURL($.NSURL.URLWithString(address)));
+        app.run;
+    }
+    """
+
+// Leads to the address, which has the run's secret: every user of the machine can read a process's words, and only the
+// developer what is in the profile.
+const START_FILE: String = "start.html"
+
+// The words that start it on `address`. `profile` is an empty directory for all that it writes, closed to other users.
+pub fn (b: Browser).command(
+    profile: String,
+    address: String,
+    io: std::Io,
+) List<String>!std::IoError {
+    var words = List<String>.from([b.path.clone()])
+    match b.engine {
+        Engine.Chromium => {
+            words->append([
+                "--headless=new",
+                "--user-data-dir=${profile}",
+                "--no-first-run",
+                "--no-default-browser-check",
+                // Else it asks for the keys of the user's passwords.
+                "--password-store=basic",
+                "--use-mock-keychain",
+                // It asks its maker for news and lists meanwhile.
+                "--disable-background-networking",
+                "--disable-component-update",
+                "--disable-sync",
+                "--disable-extensions",
+                // A container has little shared memory.
+                "--disable-dev-shm-usage",
+                "--mute-audio",
+                // WebGL where there is no graphics card.
+                "--enable-unsafe-swiftshader",
+            ])
+            if is_root(io) {
+                // It refuses to start otherwise, as in a container.
+                words->push("--no-sandbox")
+            }
+        }
+        Engine.Firefox => {
+            var settings: fs::FileWriter = try fs::FileWriter.open(
+                "${profile}/user.js",
+                fs::IfExists.Fail,
+                io,
+            )
+            try settings->write(FIREFOX_SETTINGS, io)
+            words->append(["--headless", "--no-remote", "--profile", profile.clone()])
+        }
+        Engine.Webkit => words->append(["-l", "JavaScript", "-e", WEBKIT_VIEW.clone()])
+    }
+    let start = "${profile}/${START_FILE}"
+    var page: fs::FileWriter = try fs::FileWriter.open(start, fs::IfExists.Fail, io)
+    try page->write(
+        "<!doctype html><meta http-equiv=\"refresh\" content=\"0;url=${address}\">\n",
+        io,
+    )
+    words->push("file://${start}")
+    return words
+}
+
+// `env` for a browser that keeps to `profile`, as some of what it leaves when it is killed is in the system's directory
+// for such things.
+pub fn environment(env: []String, profile: String) List<String> {
+    var own_env = List<String>.new()
+    // Chromium's name for it on macOS is the second.
+    for name in ["TMPDIR", "MAC_CHROMIUM_TMPDIR"] {
+        own_env->push("${name}=${profile}")
+    }
+    for entry in env {
+        if !entry.starts_with("TMPDIR=") {
+            own_env->push(entry.clone())
+        }
+    }
+    return own_env
+}
