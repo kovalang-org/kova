@@ -17,7 +17,8 @@ PATIENCE = 60
 # A holder waits for its file longer than the whole check takes: one that gives up early frees the token others wait for.
 WAIT = 'for ((i=0; i<30000; ++i)); do [[ -e "$1" ]] && break; sleep .02; done; [[ -e "$1" ]]\n'
 MARK = 'echo "$1" >> order'
-HANG = 'sleep 30 & printf "%s %s\\n" "$$" "$!" > child; wait'
+# Outlives PATIENCE, so a child that isn't killed is seen.
+HANG = 'sleep 600 & printf "%s %s\\n" "$$" "$!" > child; wait'
 
 
 def private_tools(root):
@@ -88,6 +89,7 @@ def check(root, children):
             eventually(lambda: expected in os.pread(err.fileno(), 4096, 0))
         return proc
 
+    # A holder may still be on its way out when its command returns: wait with `eventually` for an empty list.
     def status():
         return sp.check_output([HEAVY, 'status'], cwd=root, env=env, timeout=PATIENCE, text=True).splitlines()
 
@@ -103,15 +105,15 @@ def check(root, children):
                      [[ $(nice) -ge 15 ]]'''
     sp.run(['bash', '-lc', 'export PATH=$1; shift; exec "$@"', 'login', env['PATH'], HEAVY,
             'test', '--', 'bash', '-ec', check_slice], cwd=root, env=env, timeout=PATIENCE, check=True)
-    assert not status()
+    eventually(lambda: not status())
 
     # A test nested under a build must not hide the build from a plain quiet request.
     nested = start('build', 'exec "$1" test -- "$1" measure-quiet -- true', HEAVY)
     assert nested.wait(timeout=PATIENCE) == 1
-    assert not status()
+    eventually(lambda: not status())
     nested = start('test', 'exec "$1" measure-quiet -- true', HEAVY)
     assert nested.wait(timeout=PATIENCE) == 0
-    assert not status()
+    eventually(lambda: not status())
 
     # Use real tickets and deterministic /proc readings without a live override.
     probe_gate = root / 'pressure.sh'
@@ -394,13 +396,13 @@ def check(root, children):
         assert proc.wait(timeout=PATIENCE) == 0, proc.args
     assert queue_log.read_text().split()[1::2] == ['1', '-1']
     assert order()[-3:] == ['test-during-drain', 'held', 'queued-test'], order()
-    assert not status()
+    eventually(lambda: not status())
     print('test and plain quiet dependencies, env -i + setsid nesting, and inherited shared/exclusive locks: OK')
 
     for hold_tests in (False, True):
         failed = start('measure-quiet', 'exit 37', hold_tests=hold_tests)
         assert failed.wait(timeout=PATIENCE) == 37
-        assert not status()
+        eventually(lambda: not status())
 
     def child_pids():
         path = root / 'child'
@@ -463,7 +465,7 @@ def check(root, children):
         assert killed.wait(timeout=PATIENCE) == (-9 if kill_owner else 137)
         assert waiter.wait(timeout=PATIENCE) == 0
         eventually(lambda: stopped(leader) and stopped(child))
-        assert not status()
+        eventually(lambda: not status())
     print('one-shot I/O, exit status, owner/leader/worker SIGKILL, and stale PID reaping: OK')
 
     # Kill the admitted monitor, not the wrapper or the timing command.
@@ -483,7 +485,7 @@ def check(root, children):
         assert proc.wait(timeout=PATIENCE) == 0
     assert order()[-3] == 'orphan-ended', order()
     assert sorted(order()[-2:]) == ['after-orphan', 'started-after-kill'], order()
-    assert not status()
+    eventually(lambda: not status())
     print('monitor SIGKILL keeps the orphaned timing command exclusive: OK')
 
     # Exercise the deadlines without waiting out the caps or exposing a test knob.
@@ -501,7 +503,7 @@ def check(root, children):
         _, err = capped.communicate(timeout=PATIENCE)
         assert capped.returncode == 124
         assert (b'10-minute' if hold_tests else b'2-hour') in err
-        assert not status()
+        eventually(lambda: not status())
         eventually(lambda: stopped(leader) and stopped(child))
     print('session cap kills the workload and releases the quiet session: OK')
 
@@ -516,7 +518,7 @@ def check(root, children):
     assert waiter.poll() is None
     assert waiter.wait(timeout=PATIENCE) == 0
     eventually(lambda: stopped(leader) and stopped(child))
-    assert not status()
+    eventually(lambda: not status())
     print('session cap survives monitor SIGKILL and releases both locks: OK')
 
     stuck = start('test', 'touch stuck-started\n' + WAIT, 'finish-stuck-test')
@@ -524,7 +526,7 @@ def check(root, children):
     pending = waiting('measure-quiet', MARK, 'killed-hold-ran', hold_tests=True)
     pending.kill()
     assert pending.wait(timeout=PATIENCE) == -9
-    assert not status()
+    eventually(lambda: not status())
     assert 'killed-hold-ran' not in order()
     assert start('test', 'true').wait(timeout=PATIENCE) == 0
     print('pending hold SIGKILL leaves no barrier: OK')
@@ -538,7 +540,7 @@ def check(root, children):
     (root / 'finish-stuck-test').touch()
     assert stuck.wait(timeout=PATIENCE) == 0
     assert start('measure-quiet', 'true', hold_tests=True).wait(timeout=PATIENCE) == 0
-    assert not status()
+    eventually(lambda: not status())
     print('admission deadline returns 124 without starting timing or retaining a lock: OK')
 
 
