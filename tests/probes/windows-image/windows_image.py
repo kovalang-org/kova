@@ -186,7 +186,7 @@ def compare(own, lld):
 
 def check(programs, tool):
     """Every program of the folder `programs` that is linked by both."""
-    for path in sorted(programs.glob('*_own*.exe')):
+    for path in sorted(programs.glob('*_own.exe')):
         own = Image(path.read_bytes())
         assert own.time == 0
         compare(own, Image((programs / path.name.replace('_own', '_lld')).read_bytes()))
@@ -205,7 +205,8 @@ def main(kova, work):
     if not tool:
         print('no llvm-readobj: the files are read by this probe alone')
     checked = list(check(work / 'programs', tool))
-    assert len(checked) == 7, checked
+    linked = {program for program, _, _ in windows_lane.RUNS.values() if program.endswith('_own')}
+    assert linked and {path.stem for path in checked} == linked, (checked, linked)
     for path in checked:
         data = path.read_bytes()
         assert str(work).encode() not in data and str(windows_lane.TOOLS.parent).encode() not in data, 'a path'

@@ -242,6 +242,9 @@ ROUTES = (
     Route('runtime searches', r'lib/runtime/(?:core/(?:find|teddy|compare|move)|arch/[^/]+/(?:find_byte|teddy|compare))',
           gate=frozenset({'native-probes'})),
     Route('password hash', r'lib/std/password_kdf/', gate=frozenset({'native-probes'})),
+    # It reads the executables of the Windows lane's programs, and nothing else here builds them.
+    Route('Windows programs', r'tools/(?:build_windows\.py$|windows_(?:lane\.py$|(?:check|tls)\.c$|\w+/))',
+          probes=('windows-image',)),
     # These probes build and execute the same source that the cases run hosted.
     *(Route(f'{probe} written fixture', rf'tests/cases/{case}/(?:src/)?main\.kova$', probes=(probe,))
       for case, probe in (
@@ -250,8 +253,9 @@ ROUTES = (
           ('memory/dev_nullable_writable_place', 'nullable-writable-place'),
       )),
     Route('std', r'lib/std/', cases=('err_module_names', 'err_internals'), fast=frozenset({'api'})),
-    # A message that suggests names of std shows their lines of the list as `std: `: a new name can be among them.
-    Route('std names', r'lib/std/API\.txt$', case_text=('  std: `',)),
+    # A message that suggests names of std shows them as `std: `. The search ranks a word by how many of std's
+    # declarations and their docs hold it, so any of those lines can change which names it finds.
+    Route('std names', r'(?:lib/std/.*|src/(?:doc_search|std_suggestions))\.kova$', case_text=('  std: `',)),
     # A panic, trace or note names a line of std as `std/<path>:<line>`: an edit that moves it changes that output.
     Route('std source', r'lib/(std/.*\.kova)$', case_text=(r'\1:',), fast=frozenset({'std-check'})),
     Route('CRC tables', r'lib/std/checksum/tables\.kova\Z', cases=('crc_tables',)),

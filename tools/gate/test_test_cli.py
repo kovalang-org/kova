@@ -57,6 +57,11 @@ def doc_snapshot_cases(paths):
             if (path / 'docs.txt').is_file() or (path / 'expected-doc.txt').is_file()}
 
 
+def suggesting_cases():
+    """The cases with a message that suggests names of std."""
+    return {path.parent.name for path in (t.ROOT / 'tests/cases').glob('*/*/expected*.txt') if '  std: `' in path.read_text()}
+
+
 def whole(names):
     """`names` as the filter parts that select those cases alone."""
     return {'=' + name for name in names}
@@ -144,7 +149,7 @@ class Routing(unittest.TestCase):
             'tools/gate/README.md': set(),
             'tools/gate/batch.py': {'tools'},
             'tools/collect_musl.zig': set(),
-            'lib/std/API.txt': {'std', 'std names'},
+            'lib/std/API.txt': {'std'},
             'vendor/aro/README.md': set(),
             'bench/results/latest.json.gz': {'bench'},
             'design/memory.md': set(),
@@ -164,7 +169,7 @@ class Routing(unittest.TestCase):
             if path.startswith('src/'):
                 whys = whys | {'compiler package', 'compiler implementation'}
             if path.startswith('lib/std/') and path.endswith('.kova'):
-                whys = whys | {'std source', 'doc lookup and search'}
+                whys = whys | {'std source', 'std names', 'doc lookup and search'}
             if path.startswith('lib/std/'):
                 whys = whys | {'code generation or std'}
             with self.subTest(path=path):
@@ -173,7 +178,7 @@ class Routing(unittest.TestCase):
     def test_line_routes_need_a_matching_changed_line(self):
         path = 'lib/std/os/os.kova'
         quiet = {route.why for route, _ in t.matches(Diff((path,), {path: ['    let x = 1']}))}
-        self.assertEqual(quiet, {'library, runtime or vendored source', 'code generation or std', 'std', 'std source', 'doc lookup and search'})
+        self.assertEqual(quiet, {'library, runtime or vendored source', 'code generation or std', 'std', 'std source', 'std names', 'doc lookup and search'})
         loud = {route.why for route, _ in t.matches(Diff((path,), {path: ['pub fn open() void {', 'c fn f() {']}))}
         self.assertEqual(loud, quiet | {'std public signature', 'std c fn'})
 
@@ -472,13 +477,14 @@ class Fast(unittest.TestCase):
                      'lib/std/list.kova', 'lib/std/ascii/ascii.kova'):
             with self.subTest(path=path):
                 planned, _ = steps(Diff((path,)))
-                expected = whole(snapshots)
+                selected = snapshots | (suggesting_cases() if path.startswith(('lib/std/', 'src/doc_search')) else set())
+                expected = whole(selected)
                 if path.startswith('lib/std/'):
                     expected = expected | {'err_internals', 'err_module_names'}
                 self.assertIn('cases', planned)
                 self.assertEqual(planned['cases'].why, 'cases: ' + ', '.join(sorted(expected)))
                 if not path.startswith('lib/std/'):  # whole names: never a longer name that contains one
-                    self.assertEqual(t.select(paths, sorted(expected)), snapshots)
+                    self.assertEqual(t.select(paths, sorted(expected)), selected)
 
     def test_doc_search_ignores_other_text(self):
         self.assertEqual(steps(Diff(('src/doc/doc.kova',)))[0]['cases'].why, 'cases: err_')
@@ -525,7 +531,7 @@ class Fast(unittest.TestCase):
                 (root / 'tests/cases/errors' / case / 'expected.txt').write_text(text + '\n')
             (root / 'vendor').symlink_to(t.ROOT / 'vendor')
             with patch.object(t, 'ROOT', root):
-                why = steps(Diff(('lib/std/API.txt',)))[0]['cases'].why
+                why = steps(Diff(('lib/std/list.kova',)))[0]['cases'].why
         self.assertEqual(why, 'cases: =err_suggests, err_internals, err_module_names')
 
     def test_a_renamed_std_file_routes_the_cases_that_name_its_old_path(self):
@@ -580,7 +586,7 @@ class Fast(unittest.TestCase):
         self.assertEqual(list(planned), ['doc-links', 'runtime-layout', 'windows-c', 'probe-c', 'runtime-conformance',
                                          'selfhost-units', 'std-check', 'cases', 'checked-heap',
                                          'linux-arm64', 'api', 'core'])
-        expected = whole(doc_snapshot_cases(t.case_paths(t.ROOT)) | {'err_cleanup', 'hello'}) | {
+        expected = whole(doc_snapshot_cases(t.case_paths(t.ROOT)) | suggesting_cases() | {'err_cleanup', 'hello'}) | {
             'c_library', 'cabi', 'err_internals', 'err_module_names', 'export', 'tasks',
         }
         self.assertEqual(planned['cases'].why, 'cases: ' + ', '.join(sorted(expected)))
@@ -862,8 +868,9 @@ class Fast(unittest.TestCase):
                 self.assertNotIn('probes', steps(Diff((path,)))[0])
                 self.assertIn('native-probes', t.gate_lanes(Diff((path,))))
         for route in t.ROUTES:
-            # The first two only read the source; the others are the C's only tests from outside.
-            if route.probes and route.why not in ('checker tables', "the compiler's C"):
+            # Those of the tables only read the source, those of the C are its only tests from outside, and the
+            # Windows lane's programs are built nowhere else on Linux.
+            if route.probes and route.why not in ('checker tables', "the compiler's C", 'Windows programs'):
                 self.assertTrue(route.paths.startswith('tests/'), route.why)
         for path in ('src/tables/answers.kova', 'src/cells/cells.kova', 'src/checker/reads.kova'):
             with self.subTest(path=path):
@@ -874,6 +881,10 @@ class Fast(unittest.TestCase):
                 planned = steps(Diff((path,)))[0]
                 self.assertIn('py-tools', planned)
                 self.assertTrue(any('compiler-crash' in arg and 'launch-state' in arg for arg in planned['probes'].argv))
+        for path in ('tools/windows_lane.py', 'tools/windows_new/src/main.kova', 'tools/windows_check.c'):
+            with self.subTest(path=path):
+                self.assertIn('--filter=windows-image', steps(Diff((path,)))[0]['probes'].argv)
+        self.assertNotIn('probes', steps(Diff(('tools/windows_run.py',)))[0])
 
     def test_link_and_std_io_changes_leave_the_runtime_modes_to_main(self):
         for path in ('src/native/static_link.kova', 'lib/std/net/net.kova'):

@@ -57,28 +57,54 @@ fn suggest_std_matches(diags: mut []diag::Diagnostic, library: ?tables::Prefix, 
 
 // Don't fill a diagnostic with hits for just the qualifier (or a mention
 // buried in an unrelated example). Require evidence for the member itself.
-fn (ix: DocSearchIndex).matches_name(id: usize, name: String) bool {
+fn (ix: DocSearchIndex).matched_name(id: usize, name: String) NameMatch {
     var words = SearchTokens{ .. }
+    // The first token is the whole name, and the rest are its parts.
+    var found: NameMatch = NameMatch.Whole
     for {
         let word: ?String = words->next(name)
         if word == null {
-            return false
+            return NameMatch.None
         }
         for p in ix.find(word).get(ix.postings) {
             if usize(p.doc) == id && p.counts[0] != 0 {
-                return true
+                return found
             }
         }
+        found = NameMatch.Part
     }
+}
+
+enum NameMatch implements std::Equality {
+    None,
+    Part,
+    Whole,
+}
+
+// Whether `target` is a function of the type `owner`, as `List->push` is of `List`. `fs::stat` is of a
+// module: what a module lacks is as often on one of its types.
+fn is_member(target: String, owner: String) bool {
+    if owner.len() == 0 || !target.starts_with(owner) {
+        return false
+    }
+    let rest: String = target[owner.len()..]
+    return rest.starts_with(".") || rest.starts_with("->")
 }
 
 fn (ix: DocSearchIndex).std_suggestions(written: String, types_only: bool) String {
     // SearchTokens separates qualifiers, snake case and camel case. Keeping
     // the punctuation also gives an exact foreign spelling its usual bonus.
-    let query: String = written.trim_prefix("std::")
-    let name: String = search_final_name(query)
-    var out = ""
-    var count: usize = 0
+    let name: String = search_final_name(written)
+    var query: String = written.trim_prefix("std::").clone()
+    if query.starts_with("[]") {
+        // As std writes it: the words of the items' type would find that type's functions.
+        query = "[]T.${name}"
+    }
+    let owner: String = query[..<(query.len() - name.len())].trim_suffix(".")
+    // A name found whole comes before one that shares a word, and what the type itself has before what
+    // others have. The score orders the rest: it weighs a word by how many documents hold it, so by itself
+    // it lets an edit to one module's docs put its functions before a type's own.
+    var groups = [4]List<String>.filled(List<String>.new())
     for hit in ix.ranked(DocSearchIndex{ .. }, query) {
         let row: SearchRow = ix.rows[hit.id]
         let kind: String = row.kind.text(ix)
@@ -103,22 +129,42 @@ fn (ix: DocSearchIndex).std_suggestions(written: String, types_only: bool) Strin
         }
         // A partial word match can find related operations, but not a type:
         // a missing variable named `key` should not suggest `UnknownKeys`.
-        if (
-            hit.target_match == SEARCH_NONE
-            && hit.name_match == SEARCH_NONE
-            && (is_type || !ix.matches_name(hit.id, name))
-        ) {
+        let found: NameMatch
+        if hit.target_match != SEARCH_NONE || hit.name_match != SEARCH_NONE {
+            found = NameMatch.Whole
+        } else if is_type {
+            found = NameMatch.None
+        } else {
+            found = ix.matched_name(hit.id, name)
+        }
+        if found == NameMatch.None {
             continue
         }
-        out->append("  std: `${target}`  `${row.summary.text(ix)}`")
+        var group: usize = 0
+        if found == NameMatch.Part {
+            group += 2
+        }
+        // A list has the functions of a slice too.
+        if !is_member(target, owner) && !(owner == "List" && is_member(target, "[]T")) {
+            group += 1
+        }
+        var line = "  std: `${target}`  `${row.summary.text(ix)}`"
         let lead: String = row.lead.text(ix)
         if lead.len() != 0 {
-            out->append("  ${lead}")
+            line->append("  ${lead}")
         }
-        out->append("\n")
-        count += 1
-        if count == 3 {
-            break
+        line->append("\n")
+        groups[group]->push(own line)
+    }
+    var out = ""
+    var count: usize = 0
+    for lines in groups {
+        for line in lines {
+            if count == 3 {
+                return out
+            }
+            out->append(line)
+            count += 1
         }
     }
     return out
