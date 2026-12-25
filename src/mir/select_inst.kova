@@ -75,12 +75,16 @@ fn (s: mut Selector)->convert_copy(m: mut Func, to: Lane, from: ValueId, dst: ?O
 
 fn (s: mut Selector)->select_power_of_two(
     m: mut Func,
+    g: core::Graph,
     ty: Lane,
     dividend: ValueId,
     dst: Operand,
     divisor: u64,
     remainder: bool,
 ) {
+    if divisor != 1 && s->select_field(mut m, g, dst.value, dividend) {
+        return
+    }
     let src: Operand = in_reg(dividend)
     if !remainder {
         if divisor == 1 {
@@ -301,6 +305,10 @@ fn (s: mut Selector)->int_compare(
     if masked != null {
         return masked
     }
+    let tested: ?Selected = s.field_test(g, ty, cmp)
+    if tested != null {
+        return tested
+    }
     var imm: ?i32 = s.rules.compare.immediate(s.canonical_immediate(g, cmp.pair[1], ty))
     // A memory operand goes second, but before an immediate.
     if imm == null && s.sunk(cmp.pair[0]) == Sink.Memory {
@@ -353,6 +361,12 @@ fn (s: mut Selector)->select_int_compare(
     dst: ?Operand,
 ) {
     let sel: Selected = s->int_compare(mut m, g, ty, written)
+    let bit: ?u8 = sel.op.set_bit()
+    if s.fields && dst != null && bit != null {
+        let op = Op.Field{ low: bit, width: 1, up: 0, signed: false }
+        s.add1(mut m, op, sel.uses[0], dst, 0)
+        return
+    }
     s.add(mut m, Op.Compare{ cmp: sel.op }, sel.uses[0..<sel.n], dst, 0)
 }
 
@@ -610,12 +624,16 @@ fn (s: mut Selector)->select_inst(
                     s.def_of(form, result),
                     s.clobbers_of(form),
                 )
-            } else {
+            } else if !s->narrow_field(mut m, g, result, i.op.value) {
                 s->convert_copy(mut m, to, i.op.value, dst)
             }
         }
         core::Op.Bitcast => s->convert_copy(mut m, g.lane(result), i.op.value, dst)
-        core::Op.Convert => s->convert_copy(mut m, g.lane(result), i.op.value, dst)
+        core::Op.Convert => {
+            if !s->narrow_field(mut m, g, result, i.op.value) {
+                s->convert_copy(mut m, g.lane(result), i.op.value, dst)
+            }
+        }
         core::Op.Compare => {
             let ty: Lane = g.lane(i.op.pair[0])
             if lane_float(ty) {
@@ -953,7 +971,7 @@ fn (s: mut Selector)->select_arithmetic(m: mut Func, g: core::Graph, i: core::In
                 divisor = 0
             }
             if divisor != 0 && is_pow2(divisor) {
-                s->select_power_of_two(mut m, ty, pair[0], dst, divisor, remainder)
+                s->select_power_of_two(mut m, g, ty, pair[0], dst, divisor, remainder)
             } else if divisor != 0 && s.o.by_constant {
                 s.select_reciprocal(mut m, int.bits, pair[0], pair[1], divisor, dst, remainder)
             } else {
@@ -999,6 +1017,9 @@ fn (s: mut Selector)->select_arithmetic(m: mut Func, g: core::Graph, i: core::In
         core::Arithmetic.Shr,
         core::Arithmetic.Rotl,
         core::Arithmetic.Rotr => {
+            if s->select_field(mut m, g, result, pair[0]) {
+                return
+            }
             var shift = Shift.Left
             match kind {
                 core::Arithmetic.Shr => {
@@ -1040,6 +1061,9 @@ fn (s: mut Selector)->select_arithmetic(m: mut Func, g: core::Graph, i: core::In
         _ => {
             let alu: Alu = alu_kind(kind)
             if s.rules.shifted_operands && s.select_shifted(mut m, g, alu, pair, dst) {
+                return
+            }
+            if alu == Alu.BitAnd && s->select_field(mut m, g, result, pair[0]) {
                 return
             }
             if s.sunk(pair[0]) == Sink.Memory || s.sunk(pair[1]) == Sink.Memory {
@@ -1142,7 +1166,13 @@ fn (s: mut Selector)->select_select(m: mut Func, g: core::Graph, i: core::Inst, 
             } else {
                 ordered = null
             }
-            if ordered != null && g.lane(ordered.pair[0]) == g.lane(cmp.pair[0]) {
+            // The flags of a field's test answer no order.
+            if (
+                ordered != null
+                && g.lane(ordered.pair[0]) == operand
+                && s.field_test(g, operand, ordered) == null
+                && s.field_test(g, operand, shared) == null
+            ) {
                 let sel: Selected = s->int_compare(mut m, g, operand, ordered)
                 if sel.op.mem == null {
                     again[k] = sel

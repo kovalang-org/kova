@@ -1,0 +1,269 @@
+import std::testing
+import kova_compiler::core
+
+// The fields of f(x, p), whose body `make` writes, that arm64's selection takes, and how many
+// shifts, masks and conversions something still reads beside them.
+struct Taken {
+    fields: List<Field> = List<Field>.new(),
+    others: usize = 0,
+}
+
+fn (m: Func).is_read(dst: ?Operand) bool {
+    for i in m.insts {
+        for x in m.uses(i) {
+            if dst != null && x.value == dst.value {
+                return true
+            }
+        }
+    }
+    return false
+}
+
+fn fields_of(g: core::Graph, p: core::Payloads) Taken {
+    let m: Func = select_graph(
+        g,
+        p,
+        [core::WORD, Lane.Ptr],
+        core::WORD,
+        Isa.Arm64,
+        Options{ matcher: true, .. },
+    )
+    var out = Taken{ .. }
+    for i in m.insts {
+        match i.op {
+            Op.Field => {
+                testing::expect(i.op.up == 0)
+                out.fields->push(
+                    Field{
+                        value: m.uses(i)[0].value,
+                        low: i.op.low,
+                        width: i.op.width,
+                        signed: i.op.signed,
+                    },
+                )
+            }
+            Op.Shift, Op.ShiftImm, Op.Alu, Op.AluImm, Op.Canonical => {
+                out.others += usize(m.is_read(i.dst))
+            }
+            _ => {}
+        }
+    }
+    return out
+}
+
+fn started() core::Graph {
+    var g = core::Graph.new()
+    g->start([core::WORD, Lane.Ptr, Lane.Ptr])
+    return g
+}
+
+fn by_word(g: mut core::Graph, kind: core::Arithmetic, x: ValueId, k: u64) ValueId {
+    let n: ValueId = word(mut g, k)
+    return arith(mut g, kind, x, n)
+}
+
+test "a shift and a mask are one field of the word they start from" {
+    var g: core::Graph = started()
+    let p = core::Payloads.new()
+    let down: ValueId = by_word(mut g, core::Arithmetic.Shr, value_at(0), 6)
+    let low: ValueId = by_word(mut g, core::Arithmetic.BitAnd, down, 15)
+    g->end(core::Term.Ret{ value: low })
+    let t: Taken = fields_of(g, p)
+    testing::expect(t.fields == [Field{ value: value_at(0), low: 6, width: 4, .. }])
+    testing::expect(t.others == 0)
+}
+
+test "a field is followed through its own block only" {
+    var g: core::Graph = started()
+    var p = core::Payloads.new()
+    let next: BlockId = g->block([])
+    let down: ValueId = by_word(mut g, core::Arithmetic.Shr, value_at(0), 6)
+    g->end(jump(mut p, next, []))
+    g->begin(next)
+    let low: ValueId = by_word(mut g, core::Arithmetic.BitAnd, down, 15)
+    g->end(core::Term.Ret{ value: low })
+    let t: Taken = fields_of(g, p)
+    testing::expect(t.fields.len() == 0 && t.others == 2)
+}
+
+test "a store takes its value from under what it drops, unless that is read again" {
+    for again in [false, true] {
+        var g: core::Graph = started()
+        let p = core::Payloads.new()
+        let byte: Lane = Lane.Int{ bits: 8, signed: false }
+        let cut: ValueId = g->emit(byte, core::Op.Convert{ value: value_at(0) })
+        g->effect(core::Op.Store{ disp: 0, pointer: value_at(1), value: cut })
+        if again {
+            g->effect(core::Op.Store{ disp: 5, pointer: value_at(1), value: cut })
+        }
+        g->end(core::Term.Ret{ value: value_at(0) })
+        let t: Taken = fields_of(g, p)
+        testing::expect(t.others == usize(again))
+    }
+}
+
+test "what is no field is computed" {
+    // (x & 255) >> 8: nothing of the field is left. (x << 8) >> 4: zeros come in below.
+    for up in [false, true] {
+        var g: core::Graph = started()
+        let p = core::Payloads.new()
+        let last: ValueId
+        if up {
+            let high: ValueId = by_word(mut g, core::Arithmetic.Shl, value_at(0), 8)
+            last = by_word(mut g, core::Arithmetic.Shr, high, 4)
+        } else {
+            let low: ValueId = by_word(mut g, core::Arithmetic.BitAnd, value_at(0), 255)
+            last = by_word(mut g, core::Arithmetic.Shr, low, 8)
+        }
+        g->end(core::Term.Ret{ value: last })
+        let t: Taken = fields_of(g, p)
+        testing::expect(t.fields.len() == 0 && t.others == 2)
+    }
+}
+
+test "what a field is read from is written, wherever the walk to it stopped" {
+    // Chains of nine shifts and conversions, longer than a field is followed. A shift is written
+    // only if something reads it, and what reads it may be further on than the next step.
+    for pattern in 0..<u32(512) {
+        var g: core::Graph = started()
+        let p = core::Payloads.new()
+        var x: ValueId = value_at(0)
+        var bits: u8 = 64
+        for k in 0..<u32(9) {
+            let lane: Lane = Lane.Int{ bits: bits, signed: false }
+            if ((pattern >> k) & 1) != 0 && bits > 8 {
+                bits /= 2
+                let narrow: Lane = Lane.Int{ bits: bits, signed: false }
+                x = g->emit(narrow, core::Op.Convert{ value: x })
+            } else {
+                let one: ValueId = g->emit(lane, core::Op.Iconst{ bits: 1 })
+                let kind: core::Arithmetic = core::Arithmetic.Shr
+                x = g->emit(
+                    lane,
+                    core::Op.Arithmetic{
+                        kind: kind,
+                        pair: [x, one],
+                        checked_at: null,
+                        overflow_at: null,
+                    },
+                )
+            }
+        }
+        g->end(core::Term.Ret{ value: x })
+        let m: Func = select_graph(
+            g,
+            p,
+            [core::WORD, Lane.Ptr],
+            Lane.Int{ bits: bits, signed: false },
+            Isa.Arm64,
+            Options{ matcher: true, shifted_operands: true, .. },
+        )
+        for i in m.insts {
+            for read in m.uses(i) {
+                var written: bool = read.value.index < 3
+                for source in m.insts {
+                    let dst: ?Operand = source.dst
+                    written = written || (dst != null && dst.value == read.value)
+                }
+                testing::expect(written)
+            }
+        }
+    }
+}
+
+test "a mask past the top of a field is no test of it" {
+    // ((x >> 60) & 48) == 0, always.
+    var g: core::Graph = started()
+    let p = core::Payloads.new()
+    let high: ValueId = by_word(mut g, core::Arithmetic.Shr, value_at(0), 60)
+    let past: ValueId = by_word(mut g, core::Arithmetic.BitAnd, high, 48)
+    let zero: ValueId = compared(mut g, EQ, past, word(mut g, 0))
+    let yes: BlockId = g->block([])
+    let no: BlockId = g->block([])
+    g->end(branch(zero, yes, no))
+    for b in [yes, no] {
+        g->begin(b)
+        g->end(core::Term.Ret{ value: value_at(0) })
+    }
+    testing::expect(fields_of(g, p).others == 2)
+}
+
+test "an order read off a select's flags is never read off a test of bits" {
+    // x < 2^30 ? x < 7 : x > 2^30, on unsigned words, and x == 2^30 ? x < 7 : x < 2^30: a test of
+    // bits as the condition, and as an arm.
+    for equal in [false, true] {
+        var g: core::Graph = started()
+        let p = core::Payloads.new()
+        let limit: ValueId = word(mut g, 1 << 30)
+        let few: ValueId = compared(mut g, LT, value_at(0), word(mut g, 7))
+        let below: ValueId = compared(mut g, LT, value_at(0), limit)
+        let cond: ValueId
+        let no: ValueId
+        if equal {
+            cond = compared(mut g, EQ, value_at(0), limit)
+            no = below
+        } else {
+            cond = below
+            no = compared(mut g, LT, limit, value_at(0))
+        }
+        g->end(
+            core::Term.Ret{
+                value: g->emit(Lane.Bool, core::Op.Select{ cond: cond, yes: few, no: no }),
+            },
+        )
+        let m: Func = select_graph(
+            g,
+            p,
+            [core::WORD, Lane.Ptr],
+            Lane.Bool,
+            Isa.Arm64,
+            Options{ matcher: true, .. },
+        )
+        var tests: usize = 0
+        for i in m.insts {
+            match i.op {
+                Op.Compare => {
+                    testing::expect(!i.op.cmp.again)
+                    tests += usize(i.op.cmp.bits)
+                }
+                _ => {}
+            }
+        }
+        testing::expect(tests == 1)
+    }
+}
+
+test "a whole register is compared with zero, not tested as a field" {
+    // (x >> 0) == 0 and (x & u64.MAX) == 0: `tst` has no mask of all ones.
+    for shift in [false, true] {
+        var g: core::Graph = started()
+        let p = core::Payloads.new()
+        let same: ValueId
+        if shift {
+            same = by_word(mut g, core::Arithmetic.Shr, value_at(0), 0)
+        } else {
+            same = by_word(mut g, core::Arithmetic.BitAnd, value_at(0), u64.MAX)
+        }
+        let zero: ValueId = compared(mut g, EQ, same, word(mut g, 0))
+        g->end(core::Term.Ret{ value: zero })
+        let m: Func = select_graph(
+            g,
+            p,
+            [core::WORD, Lane.Ptr],
+            Lane.Bool,
+            Isa.Arm64,
+            Options{ matcher: true, .. },
+        )
+        var compares: usize = 0
+        for i in m.insts {
+            match i.op {
+                Op.Compare => {
+                    compares += 1
+                    testing::expect(!i.op.cmp.bits)
+                }
+                _ => {}
+            }
+        }
+        testing::expect(compares == 1)
+    }
+}

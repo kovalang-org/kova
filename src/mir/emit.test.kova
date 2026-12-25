@@ -1,3 +1,4 @@
+import std::math
 import std::testing
 import kova_compiler::abi
 import kova_compiler::core
@@ -319,6 +320,177 @@ test "a conditional branch past 1 MiB goes over a `b`" {
     }
     let target: usize = over + 1 + usize(words[over + 1] & 0x3ffffff)
     testing::expect(target - over > near && target < words.len())
+}
+
+// How a body branches on one bit, and the first word of the block it then goes to.
+struct BitBranch {
+    // `tbz` or `tbnz`; else `tst` with `b.cond`, or with `b.cond` over a `b`.
+    alone: bool,
+    // From the branch that goes there, in words.
+    reach: i32,
+    to: u32,
+}
+
+fn signed_bits(field: u32, bits: u32) i32 {
+    return i32.wrap(field << (32 - bits)) >> i32(32 - bits)
+}
+
+// f(x, p) { if (x & 4) == 0 { `insts` instructions } else { 7 } }, or with `back`
+// f(x, p) { do { x - 1; `insts` instructions } while (x & 4) == 0 }. Each instruction copies
+// `bytes` bytes at p, or adds 1.
+fn bit_branch(insts: usize, bytes: u32, back: bool) BitBranch {
+    var g = core::Graph.new()
+    var p = core::Payloads.new()
+    g->start([core::WORD, Lane.Ptr, Lane.Ptr])
+    let long: BlockId = g->block([])
+    let short: BlockId = g->block([])
+    let four: ValueId = word(mut g, 4)
+    let none: ValueId = word(mut g, 0)
+    if back {
+        g->end(jump(mut p, long, []))
+    } else {
+        let bit: ValueId = arith(mut g, core::Arithmetic.BitAnd, value_at(0), four)
+        let zero: ValueId = compared(mut g, EQ, bit, none)
+        g->end(branch(zero, long, short))
+    }
+    g->begin(long)
+    var sum: ValueId = value_at(0)
+    if back {
+        let one: ValueId = word(mut g, 1)
+        sum = arith(mut g, core::Arithmetic.Sub, sum, one)
+    }
+    for _ in 0..<insts {
+        if bytes == 0 {
+            sum = add(mut g, sum, 1)
+        } else {
+            g->effect(
+                core::Op.MemCopy{
+                    disp: 0,
+                    from_disp: 512,
+                    dest: value_at(1),
+                    source: value_at(1),
+                    bytes: bytes,
+                    snapshot: false,
+                },
+            )
+        }
+    }
+    if back {
+        let bit: ValueId = arith(mut g, core::Arithmetic.BitAnd, value_at(0), four)
+        let zero: ValueId = compared(mut g, EQ, bit, none)
+        g->end(branch(zero, long, short))
+        g->begin(short)
+        g->end(core::Term.Ret{ value: sum })
+    } else {
+        g->end(core::Term.Ret{ value: sum })
+        g->begin(short)
+        let seven: ValueId = word(mut g, 7)
+        g->end(core::Term.Ret{ value: seven })
+    }
+    let options = Options{ matcher: true, .. }
+    let m: Func = select_graph(g, p, [core::WORD, Lane.Ptr], core::WORD, Isa.Arm64, options)
+    let words: List<u32> = arm_words(emitted(g, p, m, Mode.Full))
+    for k in 0..<words.len() {
+        var at: usize = k
+        let alone: bool = (words[k] & 0xfef8_0000) == 0x3610_0000
+        var words_on: i32 = 0
+        if alone {
+            words_on = signed_bits((words[k] >> 5) & 0x3fff, 14)
+        } else if (words[k] & 0xffff_fc1f) == 0xf27e_001f {
+            // `tst x, #4`.
+            at += 1
+            testing::expect((words[at] & 0xff00_0010) == 0x5400_0000)
+            words_on = signed_bits((words[at] >> 5) & 0x7_ffff, 19)
+            if words_on == 2 && (words[at + 1] & 0xfc00_0000) == 0x1400_0000 {
+                at += 1
+                words_on = signed_bits(words[at] & 0x3ff_ffff, 26)
+            }
+        } else {
+            continue
+        }
+        return BitBranch{ alone: alone, reach: words_on, to: words[usize(i64(at) + i64(words_on))] }
+    }
+    panic("nothing tests the bit")
+}
+
+test "a branch on one bit is a `tbz` only where that reaches, on and back" {
+    for back in [false, true] {
+        // Few instructions; more than it is tried over, yet in reach of `b.cond`; few of many
+        // words each, past 32 KiB after all, so that the body is encoded again without it.
+        let bodies: [5][2]u32 = [[3, 0], [1200, 0], [1300, 0], [9000, 0], [600, 256]]
+        for k, body in bodies {
+            let b: BitBranch = bit_branch(usize(body[0]), body[1], back)
+            testing::expect(b.alone == (k < 2))
+            testing::expect((b.reach < 0) == back)
+            b.expect_landed(back)
+        }
+    }
+}
+
+// `mov x0, #7`, or the loop's first `sub x, x, #1`.
+fn (b: BitBranch).expect_landed(back: bool) {
+    if back {
+        testing::expect((b.to & 0xffff_fc00) == 0xd100_0400)
+    } else {
+        testing::expect((b.to & 0xffff_ffe0) == 0xd280_00e0)
+    }
+}
+
+test "a `tbz` reaches 32 KiB less one word on, 32 KiB back, and no further" {
+    for back in [false, true] {
+        var longest: i32 = 0
+        var shortest: i32 = i32.MAX
+        // One more copy is a few words more.
+        for copies in 440..<usize(540) {
+            let b: BitBranch = bit_branch(copies, 128, back)
+            b.expect_landed(back)
+            let words: i32 = math::abs(b.reach)
+            if b.alone {
+                longest = math::max(longest, words)
+            } else {
+                shortest = math::min(shortest, words)
+            }
+        }
+        testing::expect(longest <= 8192 && longest > 8160)
+        testing::expect(shortest > 8191 && shortest < 8230)
+    }
+}
+
+test "a branch on one bit over a jump goes where the jump goes" {
+    // f(x) { (x & 4) == 0 ? on : pass; on: jump far; pass: x + 1; far: 7 }: `tbz x, #2, far`.
+    var g = core::Graph.new()
+    var p = core::Payloads.new()
+    g->start([core::WORD, Lane.Ptr])
+    let on: BlockId = g->block([])
+    let pass: BlockId = g->block([])
+    let far: BlockId = g->block([])
+    let four: ValueId = word(mut g, 4)
+    let bit: ValueId = arith(mut g, core::Arithmetic.BitAnd, value_at(0), four)
+    let none: ValueId = word(mut g, 0)
+    let zero: ValueId = compared(mut g, EQ, bit, none)
+    g->end(branch(zero, on, pass))
+    g->begin(on)
+    g->end(jump(mut p, far, []))
+    g->begin(pass)
+    let one: ValueId = add(mut g, value_at(0), 1)
+    g->end(core::Term.Ret{ value: one })
+    g->begin(far)
+    let seven: ValueId = word(mut g, 7)
+    g->end(core::Term.Ret{ value: seven })
+    let options = Options{ matcher: true, .. }
+    let m: Func = select_graph(g, p, [core::WORD], core::WORD, Isa.Arm64, options)
+    var tests: usize = 0
+    let words: List<u32> = arm_words(emitted(g, p, m, Mode.Full))
+    for k in 0..<words.len() {
+        if is_bit_test(words[k]) {
+            tests += 1
+            testing::expect((words[k] & 0xfff8_0000) == 0x3610_0000)
+            // Straight to `mov x0, #7`.
+            let goal: usize = k + usize((words[k] >> 5) & 0x3fff)
+            testing::expect((words[goal] & 0xffff_ffe0) == 0xd280_00e0)
+        }
+    }
+    testing::expect(tests == 1)
 }
 
 test "a frame record past `stp`'s reach and a 12-bit offset goes through x16, never `add x29, sp, x16`" {

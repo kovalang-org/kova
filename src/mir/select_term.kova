@@ -1503,7 +1503,18 @@ fn (s: mut Selector)->materialize(m: mut Func, g: core::Graph) {
                     s->mark(idx.value)
                 }
             }
-            core::Op.Arithmetic => s->mark(op.pair[0])
+            // A fold reads what `write_def` will make it from.
+            core::Op.Arithmetic => {
+                var from: ValueId = op.pair[0]
+                if s.fields {
+                    s.block = BlockId{ index: s.folds[usize(v.index)] }
+                    let taken: ?Lifted = s.taken(g, v, from)
+                    if taken != null {
+                        from = taken.field.value
+                    }
+                }
+                s->mark(from)
+            }
             _ => panic("a deferred definition with inputs is an address or a fold")
         }
     }
@@ -1536,7 +1547,18 @@ fn (s: mut Selector)->materialize(m: mut Func, g: core::Graph) {
         let n = usize(def.value.index)
         if s.need[n] == Need.Live && (!s.unread.on || s.unread.uses[n] != 0) {
             s.block = def.block
-            s.write_def(mut m, g, def.value)
+            let operands: usize = m.operands.len()
+            s->write_def(mut m, g, def.value)
+            // A field is read from further back than its operand. Were that not marked above, it
+            // would never be written, and its register would hold something else.
+            if s.fields {
+                for u in m.operands[operands..] {
+                    let read = usize(s.original(u.value).index)
+                    if read < s.core_values && s.need[read] != Need.Live {
+                        panic("a deferred definition reads a value not marked as read")
+                    }
+                }
+            }
             live -= 1
             s.deferred[live] = def
         }
@@ -1573,7 +1595,7 @@ fn (m: mut Func)->index_blocks() {
     }
 }
 
-fn (s: Selector).write_def(m: mut Func, g: core::Graph, v: ValueId) {
+fn (s: mut Selector)->write_def(m: mut Func, g: core::Graph, v: ValueId) {
     let dst: Operand = in_reg(v)
     let op: core::Op = s.def(g, v) ?? core::Op.Pnull
     match op {
@@ -1609,6 +1631,9 @@ fn (s: Selector).write_def(m: mut Func, g: core::Graph, v: ValueId) {
             let f: ?Fold = s.operand_fold(g, m, v)
             if f == null {
                 panic("a deferred fold folds")
+            }
+            if s->select_field(mut m, g, v, op.pair[0]) {
+                return
             }
             if f.invert {
                 let k: ?i64 = s.canonical_value(g, op.pair[1], m.types[usize(v.index)])

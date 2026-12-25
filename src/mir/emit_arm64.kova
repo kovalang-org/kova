@@ -717,9 +717,17 @@ fn (w: mut ArmEmitter)->split(m: Func) bool {
 }
 
 const ARM_B: u32 = 0x1400_0000
+// How many instructions a `tbz` is used over: its 8,191 words by six and a
+// half words each, where most are one or two.
+const BIT_REACH: u32 = 1250
 
 fn is_long(word: u32) bool {
     return (word & 0xfc00_0000) == ARM_B
+}
+
+// `tbz` or `tbnz`.
+fn is_bit_test(word: u32) bool {
+    return (word & 0x7e00_0000) == 0x3600_0000
 }
 
 fn (w: mut ArmEmitter)->way(part: usize, to: u32) {
@@ -761,6 +769,29 @@ fn yes_when_nonzero(cmp: ?BranchCompare) ?bool {
                 Cond.Equal, Cond.BelowEqual => return false
                 _ => return null
             }
+        }
+        BranchCompare.Float => return null
+    }
+}
+
+// The bit a branch on `cmp` tests, if one alone, and whether it takes its
+// `yes` edge when the bit is set.
+struct TestedBit {
+    bit: u8,
+    set: bool,
+}
+
+fn tested_bit(cmp: ?BranchCompare) ?TestedBit {
+    if cmp == null {
+        return null
+    }
+    match cmp {
+        BranchCompare.Int => {
+            let imm: ?i32 = cmp.cmp.imm
+            if !cmp.cmp.bits || imm == null || (imm >> 8) != 1 {
+                return null
+            }
+            return TestedBit{ bit: u8(imm & 63), set: cmp.cmp.cond == Cond.NotEqual }
         }
         BranchCompare.Float => return null
     }
@@ -1615,6 +1646,12 @@ fn (w: mut ArmEmitter)->cond(c: Cond) abi::ArmCondition!EmitError {
 fn (w: mut ArmEmitter)->compare(cmp: Compare, src: []u8) {
     let lhs: abi::ArmReg = general(src[0])
     let imm: ?i32 = cmp.imm
+    if imm != null && cmp.bits {
+        // A field of all 64 bits is compared, not tested.
+        let ones: u64 = u64.MAX >> u64(64 - (imm >> 8))
+        w.e->logic_imm(abi::ArmLogic.Ands, abi::ArmWidth.X, abi::ARM_ZR, lhs, ones << u64(imm & 63))
+        return
+    }
     if imm != null {
         w->compare_imm(lhs, u64.wrap(i64(imm)))
         return
@@ -1633,12 +1670,21 @@ fn (w: mut ArmEmitter)->compare(cmp: Compare, src: []u8) {
 // Flags of `lhs - value`, a 64-bit pattern.
 fn (w: mut ArmEmitter)->compare_imm(lhs: abi::ArmReg, value: u64) {
     let v: i64 = i64.wrap(value)
-    if v >= 0 && v < 4096 {
-        w.e->arith_imm(abi::ArmArith.Subs, abi::ArmWidth.X, abi::ARM_ZR, lhs, u32(v), false)
-        return
-    }
-    if v < 0 && v > -4096 {
-        w.e->arith_imm(abi::ArmArith.Adds, abi::ArmWidth.X, abi::ARM_ZR, lhs, u32(-v), false)
+    if Imm.U12Shifted.fits(v) {
+        let op: abi::ArmArith
+        let magnitude: u32
+        if v < 0 {
+            op = abi::ArmArith.Adds
+            magnitude = u32(-v)
+        } else {
+            op = abi::ArmArith.Subs
+            magnitude = u32(v)
+        }
+        if magnitude < 4096 {
+            w.e->arith_imm(op, abi::ArmWidth.X, abi::ARM_ZR, lhs, magnitude, false)
+        } else {
+            w.e->arith_imm(op, abi::ArmWidth.X, abi::ARM_ZR, lhs, magnitude >> 12, true)
+        }
         return
     }
     w.e->imm(xr(16), value)
@@ -1673,6 +1719,27 @@ fn (w: mut ArmEmitter)->jump_zero(to: BlockId, nonzero: bool, reg: abi::ArmReg) 
     }
     let at: usize = w.e->branch_zero(nonzero, reg)
     w.jumps->push(ArmJump{ at: at, to: to, inst: w.at_inst })
+}
+
+// `tbz` (or `tbnz` when `nonzero`) to a block.
+fn (w: mut ArmEmitter)->jump_bit(to: BlockId, nonzero: bool, reg: abi::ArmReg, bit: u8) {
+    let at: usize = w.e->branch_bit(nonzero, reg, u32(bit))
+    w.jumps->push(ArmJump{ at: at, to: to, inst: w.at_inst })
+}
+
+// Whether a `tbz`, which reaches 32 KiB, is used from instruction `from` to
+// block `to`: only over few instructions, and never between the body's two
+// parts, which lie apart. If those few are over 32 KiB after all, patching
+// fails and the body is encoded long, without `tbz`.
+fn (w: ArmEmitter).bit_reaches(m: Func, from: u32, to: BlockId) bool {
+    let at: u32 = m.blocks[usize(to.index)]
+    if w.long || at == NO_START || (from >= w.cold) != (at >= w.cold) {
+        return false
+    }
+    if at > from {
+        return at - from <= BIT_REACH
+    }
+    return from - at <= BIT_REACH
 }
 
 // The branch at `at` lands here, a few words on.
@@ -1857,10 +1924,11 @@ fn moved(gone: []usize, off: usize) usize {
 // taken so far.
 fn (w: mut ArmEmitter)->fuse_jumps(m: Func, x: Allocator) {
     for k in 0..<w.jumps.len() {
+        let bit: bool = is_bit_test(word_at(w.e.code, w.jumps[k].at))
         var hops: u32 = 0
         for hops < 4 {
             let on: ?BlockId = m.onward(x, w.jumps[k].to)
-            if on == null {
+            if on == null || (bit && !w.bit_reaches(m, w.jumps[k].inst, on)) {
                 break
             }
             w.jumps[k].to = on
@@ -1969,6 +2037,12 @@ fn (w: mut ArmEmitter)->fused(m: Func, first: ArmJump, second: ArmJump, landed: 
     let then: u32 = word_at(w.e.code, second.at)
     if (then & 0xfc00_0000) != 0x1400_0000 {
         return null
+    }
+    if is_bit_test(op) {
+        if !w.bit_reaches(m, first.inst, second.to) {
+            return null
+        }
+        return op ^ (1 << 24)
     }
     // `b.cc`: the condition's low bit; `cbz` and `cbnz`: bit 24.
     if (op & 0xff00_0010) == 0x5400_0000 {
@@ -2643,6 +2717,19 @@ fn (w: mut ArmEmitter)->inst(
                 extended = op.kind.right_in_kind(ty)
             }
         }
+        // The bits land at `up` and the field's sign or zeros above them, as
+        // its lane extends: canonical.
+        Op.Field => {
+            w.e->bitfield(
+                abi::ArmWidth.X,
+                op.signed,
+                dst,
+                general(src[0]),
+                u32(op.low + (64 - op.up) % 64),
+                u32(op.low + op.width - 1),
+            )
+            extended = true
+        }
         Op.Lea => {
             w.e->arith(
                 abi::ArmArith.Add,
@@ -2835,7 +2922,10 @@ fn (w: mut ArmEmitter)->inst(
             // A test of a register against zero is one `cbz` or `cbnz`, no
             // flags.
             let nonzero: ?bool = yes_when_nonzero(cmp)
-            if nonzero != null {
+            let one: ?TestedBit = tested_bit(cmp)
+            if one != null && w.bit_reaches(m, w.at_inst, to) {
+                w->jump_bit(to, one.set != inverted, general(src[0]), one.bit)
+            } else if nonzero != null {
                 w->jump_zero(to, nonzero != inverted, general(src[0]))
             } else {
                 let on: abi::ArmCondition
@@ -3160,6 +3250,7 @@ fn (w: mut ArmEmitter)->inst(
         Op.FloatCompare => {
             let on: abi::ArmCondition = w->float_compare(m, op.cmp, src)
             w.e->set(dst, on)
+            extended = true
         }
         Op.FloatConvert => w.e->float_convert(op.from.arm_float(), vdst, vreg(src[0]))
         // An integer below 64 bits is canonical in 64, so converts as a

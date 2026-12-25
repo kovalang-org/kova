@@ -1,0 +1,428 @@
+//! Fields of a word (arm64): one rule for which bits of which register a
+//! value holds, asked by every instruction that can take them from there
+//! itself: an extraction (`ubfx`, `sbfx`), a test and branch (`tbz`, `tst`),
+//! a store narrower than its register.
+
+import std
+import kova_compiler::core
+
+// How many steps (masks, shifts, conversions) a field is followed through.
+const FIELD_STEPS: usize = 4
+
+// A value that is `width` bits of the register of `value`, from bit `low` on,
+// zero-extended or, if `signed`, sign-extended to a register's 64 bits.
+struct Field implements std::Equality {
+    value: ValueId,
+    low: u8 = 0,
+    width: u8 = 64,
+    signed: bool = false,
+}
+
+// The field's low `bits` bits as a lane of that width and signedness holds
+// them; null where that is no field: a sign-extended value whose copies of
+// the sign a wider unsigned lane cuts off.
+fn (f: Field).cut(bits: u8, signed: bool) ?Field {
+    if f.width >= bits {
+        return Field{ value: f.value, low: f.low, width: bits, signed: signed }
+    }
+    if f.signed && !signed && bits < 64 {
+        return null
+    }
+    return f
+}
+
+// The field shifted right by `count`, as a lane of that signedness shifts.
+fn (f: Field).down(count: u8, signed: bool) ?Field {
+    // A whole register has no bits above it: its lane says if it has a sign.
+    let sign: bool = (f.width < 64 && f.signed) || (f.width == 64 && signed)
+    if count >= f.width || (sign && !signed) {
+        return null
+    }
+    return Field{ value: f.value, low: f.low + count, width: f.width - count, signed: sign }
+}
+
+// The field under a mask of `ones` low ones.
+fn (f: Field).masked(ones: u8) ?Field {
+    if ones < f.width {
+        return Field{ value: f.value, low: f.low, width: ones, signed: false }
+    }
+    if f.signed {
+        return null
+    }
+    return f
+}
+
+// The run of ones a mask is: its lowest bit and its length.
+fn run_of_ones(mask: u64) ?[2]u8 {
+    if mask == 0 {
+        return null
+    }
+    let low: u8 = ctz64(mask)
+    let ones: u64 = mask >> u64(low)
+    if ones == u64.MAX {
+        return [low, 64]
+    }
+    if !is_pow2(ones + 1) {
+        return null
+    }
+    return [low, ctz64(ones + 1)]
+}
+
+// `v` as its own register holds it.
+fn own_field(g: core::Graph, v: ValueId) ?Field {
+    let ty: Lane = g.lane(v)
+    match ty {
+        Lane.Int => return Field{ value: v, width: ty.bits, signed: ty.signed, .. }
+        Lane.Bool => return Field{ value: v, width: 8, .. }
+        Lane.Ptr => return Field{ value: v, .. }
+        _ => return null
+    }
+}
+
+// The field `v` is, read from as far back as this block goes. The value it
+// comes from is defined before `v` and so can be read wherever `v` can; past
+// the block it could be kept in a register through a loop for it.
+fn (s: Selector).field(g: core::Graph, v: ValueId, steps: usize) ?Field {
+    let x: ValueId = s.original(v)
+    if steps != 0 && s.made[usize(x.index)] == s.block.index {
+        let f: ?Field = s.step(g, x, steps - 1)
+        if f != null {
+            return f
+        }
+    }
+    return own_field(g, x)
+}
+
+// The field a mask, shift or conversion makes of the one it reads. Every
+// register is canonical, so a shift or mask of the lane is one of all 64 bits.
+fn (s: Selector).step(g: core::Graph, v: ValueId, steps: usize) ?Field {
+    let to: Lane = g.lane(v)
+    let int: IntLane
+    match to {
+        Lane.Int => int = IntLane{ bits: to.bits, signed: to.signed }
+        _ => return null
+    }
+    let op: core::Op = s.def(g, v) ?? core::Op.Pnull
+    match op {
+        core::Op.Convert => return s.converted(g, op.value, int, steps)
+        core::Op.NumericConvert => return s.converted(g, op.value, int, steps)
+        core::Op.Arithmetic => {
+            let k: ?u64 = s.integer_literal(g, op.pair[1])
+            if k == null {
+                return null
+            }
+            let x: ValueId = op.pair[0]
+            match op.kind {
+                core::Arithmetic.BitAnd => {
+                    let run: ?[2]u8 = run_of_ones(u64.wrap(int.int_extend(k)))
+                    if run == null {
+                        return null
+                    }
+                    if run[0] != 0 {
+                        return null
+                    }
+                    let f: ?Field = s.field(g, x, steps)
+                    if f == null {
+                        return null
+                    }
+                    return f.masked(run[1])
+                }
+                core::Arithmetic.Rem => {
+                    if int.signed || k < 2 || !is_pow2(k) {
+                        return null
+                    }
+                    let f: ?Field = s.field(g, x, steps)
+                    if f == null {
+                        return null
+                    }
+                    return f.masked(ctz64(k))
+                }
+                core::Arithmetic.Div => {
+                    if int.signed || !is_pow2(k) {
+                        return null
+                    }
+                    return s.shifted_down(g, x, ctz64(k), int, steps)
+                }
+                core::Arithmetic.Shr => {
+                    if k >= u64(int.bits) {
+                        return null
+                    }
+                    return s.shifted_down(g, x, u8(k), int, steps)
+                }
+                _ => return null
+            }
+        }
+        _ => return null
+    }
+}
+
+fn (s: Selector).converted(g: core::Graph, v: ValueId, to: IntLane, steps: usize) ?Field {
+    let f: ?Field = s.field(g, v, steps)
+    if f == null {
+        return null
+    }
+    return f.cut(to.bits, to.signed)
+}
+
+// `x >> count`. Of an `x` that is itself `y << up`, the bits of `y` the lane
+// kept, from `count - up` on.
+fn (s: Selector).shifted_down(
+    g: core::Graph,
+    x: ValueId,
+    count: u8,
+    int: IntLane,
+    steps: usize,
+) ?Field {
+    let up: ?Lifted = s.lifted(g, x, steps)
+    if up != null {
+        if count < up.count {
+            return null
+        }
+        return up.field.down(count - up.count, int.signed)
+    }
+    let f: ?Field = s.field(g, x, steps)
+    if f == null {
+        return null
+    }
+    return f.down(count, int.signed)
+}
+
+// A field shifted left by `count`.
+struct Lifted {
+    field: Field,
+    count: u8,
+}
+
+// `v`, if a left shift by a literal in this block, as the field it lifts:
+// the bits of the shifted value that stay in the lane.
+fn (s: Selector).lifted(g: core::Graph, v: ValueId, steps: usize) ?Lifted {
+    if steps == 0 || usize(v.index) >= s.core_values || s.made[usize(v.index)] != s.block.index {
+        return null
+    }
+    let op: core::Op = s.def(g, v) ?? core::Op.Pnull
+    match op {
+        core::Op.Arithmetic => {
+            if op.kind != core::Arithmetic.Shl {
+                return null
+            }
+            let int: IntLane = int_of(g.lane(v))
+            let k: ?u64 = s.integer_literal(g, op.pair[1])
+            if k == null {
+                return null
+            }
+            if k >= u64(int.bits) {
+                return null
+            }
+            let f: ?Field = s.field(g, op.pair[0], steps - 1)
+            if f == null {
+                return null
+            }
+            let kept: ?Field = f.cut(int.bits - u8(k), int.signed)
+            if kept == null {
+                return null
+            }
+            return Lifted{ field: kept, count: u8(k) }
+        }
+        _ => return null
+    }
+}
+
+// What one instruction makes `v`, a mask, shift or conversion of `x`, from, if
+// it is further back than `x`.
+fn (s: Selector).taken(g: core::Graph, v: ValueId, x: ValueId) ?Lifted {
+    let from: ValueId = s.original(x)
+    let up: ?Lifted = s.lifted(g, v, FIELD_STEPS)
+    if up != null {
+        // `ubfiz` takes its bits from bit 0 on.
+        if up.field.value == from || up.field.low != 0 {
+            return null
+        }
+        return up
+    }
+    let f: ?Field = s.step(g, v, FIELD_STEPS)
+    if f == null || f.value == from {
+        return null
+    }
+    return Lifted{ field: f, count: 0 }
+}
+
+// Selects `v`, a mask, shift or conversion of `x`, as one instruction that
+// reads what `x` was itself taken from. `x` is then not written, if nothing
+// else reads it.
+fn (s: mut Selector)->select_field(m: mut Func, g: core::Graph, v: ValueId, x: ValueId) bool {
+    if !s.fields {
+        return false
+    }
+    s.made[usize(v.index)] = s.block.index
+    let from: ?Lifted = s.taken(g, v, x)
+    if from == null {
+        return false
+    }
+    s.add_field(mut m, from.field, from.count, v)
+    return true
+}
+
+fn (s: Selector).add_field(m: mut Func, f: Field, up: u8, v: ValueId) {
+    let op = Op.Field{ low: f.low, width: f.width, up: up, signed: f.signed }
+    s.add1(mut m, op, in_reg(f.value), in_reg(v), 0)
+}
+
+// An integer conversion that changes the register, as `select_field`.
+fn (s: mut Selector)->narrow_field(m: mut Func, g: core::Graph, v: ValueId, x: ValueId) bool {
+    return !same_bits(g.lane(x), g.lane(v)) && s->select_field(mut m, g, v, x)
+}
+
+// What a value read once is, where it is made in this block: its reader then
+// takes it from there instead. Another reader would need the value as well.
+fn (s: Selector).made_here(v: ValueId) ?ValueId {
+    if !s.fields || usize(v.index) >= s.core_values {
+        return null
+    }
+    let x: ValueId = s.original(v)
+    if (
+        s.made[usize(x.index)] != s.block.index
+        || s.uses[usize(v.index)] != 1
+        || s.uses[usize(x.index)] != 1
+    ) {
+        return null
+    }
+    return x
+}
+
+// What a store of `bytes` bytes of `v` writes from: a store drops the bits
+// above them by itself.
+fn (s: Selector).stored_value(g: core::Graph, v: ValueId, bytes: u8) ValueId {
+    let x: ?ValueId = s.made_here(v)
+    if x == null {
+        return v
+    }
+    let f: ?Field = s.step(g, x, FIELD_STEPS)
+    if f == null {
+        return v
+    }
+    if f.low == 0 && f.width >= bytes * 8 {
+        return f.value
+    }
+    return v
+}
+
+// A comparison that asks whether a field is zero: `==` or `!=` with 0 of a
+// field or of a value under a mask of one run of ones, or an unsigned order
+// with a power of two no compare takes as an immediate, `x < 1 << k`, which
+// asks it of the bits from `k` on.
+fn (s: Selector).field_test(g: core::Graph, ty: Lane, written: IntComparison) ?Selected {
+    if !s.fields {
+        return null
+    }
+    var cmp: IntComparison = written
+    if s.canonical_value(g, cmp.pair[0], ty) != null {
+        cmp = IntComparison{ op: swapped(cmp.op), pair: [cmp.pair[1], cmp.pair[0]] }
+    }
+    let literal: ?i64 = s.canonical_value(g, cmp.pair[1], ty)
+    if literal == null {
+        return null
+    }
+    let k = u64.wrap(literal)
+    let f: ?Field
+    let cond: Cond = int_cond(ty, cmp.op)
+    let zero: bool
+    match cond {
+        Cond.Equal, Cond.NotEqual => {
+            if k != 0 {
+                return null
+            }
+            zero = cond == Cond.Equal
+            let x: ?ValueId = s.made_here(cmp.pair[0])
+            if x == null {
+                return null
+            }
+            f = s.tested(g, x)
+        }
+        Cond.Below, Cond.AboveEqual, Cond.BelowEqual, Cond.Above => {
+            zero = cond == Cond.Below || cond == Cond.BelowEqual
+            // The least value on the greater side.
+            let least: u64
+            if cond == Cond.BelowEqual || cond == Cond.Above {
+                least = k +% 1
+            } else {
+                least = k
+            }
+            if !is_pow2(least) || s.rules.compare.fits_unsigned(k) {
+                return null
+            }
+            let x: ?Field = s.field(g, cmp.pair[0], FIELD_STEPS)
+            if x == null {
+                return null
+            }
+            f = x.down(ctz64(least), false)
+        }
+        _ => return null
+    }
+    // A whole register is compared: `tst` has no mask of all ones.
+    if f == null || f.width == 64 {
+        return null
+    }
+    let on: Cond
+    if zero {
+        on = Cond.Equal
+    } else {
+        on = Cond.NotEqual
+    }
+    return Selected{
+        op: Compare{ cond: on, imm: f.field_imm(), bits: true, .. },
+        uses: [in_reg(f.value), no_operand(), no_operand()],
+        n: 1,
+    }
+}
+
+// The field that is zero when `v` is.
+fn (s: Selector).tested(g: core::Graph, v: ValueId) ?Field {
+    let op: core::Op = s.def(g, v) ?? core::Op.Pnull
+    match op {
+        core::Op.Arithmetic => {
+            if op.kind == core::Arithmetic.BitAnd {
+                let k: ?i64 = s.canonical_value(g, op.pair[1], g.lane(v))
+                if k == null {
+                    return null
+                }
+                let run: ?[2]u8 = run_of_ones(u64.wrap(k))
+                if run == null {
+                    return null
+                }
+                let f: ?Field = s.field(g, op.pair[0], FIELD_STEPS)
+                if f == null {
+                    return null
+                }
+                if run[0] >= f.width {
+                    return null
+                }
+                // The bits past a field's top are zero, or copies of its top
+                // bit, which such a mask then has too.
+                let above: u8 = f.width - run[0]
+                let width: u8
+                if run[1] < above {
+                    width = run[1]
+                } else {
+                    width = above
+                }
+                return Field{ value: f.value, low: f.low + run[0], width: width, .. }
+            }
+        }
+        _ => {}
+    }
+    return s.step(g, v, FIELD_STEPS)
+}
+
+// A tested field in a compare's immediate: its lowest bit and its width.
+fn (f: Field).field_imm() i32 {
+    return i32(f.low) | (i32(f.width) << 8)
+}
+
+// The bit a test asks to be set, if it is one of one bit.
+fn (c: Compare).set_bit() ?u8 {
+    let imm: ?i32 = c.imm
+    if !c.bits || imm == null || c.cond != Cond.NotEqual || (imm >> 8) != 1 {
+        return null
+    }
+    return u8(imm & 63)
+}
