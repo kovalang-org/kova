@@ -6,12 +6,12 @@
 <a href="bench/build_vs_run/README.md">
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="bench/results/build-vs-run/chart-dark.svg">
-  <img src="bench/results/build-vs-run/chart-light.svg" width="640" alt="Compile speed against run speed, relative to C, for Kova, C, Rust, Zig, Go and Blood. Kova compiles 30x faster than C and runs 3.5x faster. The times are in the first table under Benchmarks.">
+  <img src="bench/results/build-vs-run/chart-light.svg" width="640" alt="Compile speed against run speed of JSON filters written in Kova, C, Rust, Go and Blood, relative to jq. kjq, written in Kova, compiles 40x faster than jq and runs 7.2x faster. The times are in the first table under Benchmarks.">
 </picture>
 </a>
 </p>
 
-Compile and run speed relative to C, using cold release builds of three real programs. Higher is better. See [Benchmarks](#benchmarks).
+JSON filtering with `kjq` (Kova), `jq` (C), `jaq` (Rust), `gojq` (Go) and `bjq` (Blood). Speed relative to `jq`, using cold release builds. See [Benchmarks](#benchmarks) for Markdown and terminal emulation.
 
 > [!IMPORTANT]
 > Kova is experimental. The syntax and standard library may change without notice. Currently, only Linux (x86-64, arm64) and macOS (Apple silicon) are supported. See [Status](#status).
@@ -43,7 +43,7 @@ Kova optimises the whole stack (formatter, compiler, test runner, language desig
 - **Lightweight native builds**: custom compiler backend and linker, without relying on LLVM.
 - **Cached builds and tests**: an edit has only what it can affect checked and compiled again, an unchanged program isn't built again, and a passed test reruns only when a change reaches its code.
 - **Tight dev loop, strict release gate**: dev builds format your code and treat errors in unreached code as warnings, so tests still run mid-refactor; `--release` turns the warnings into errors.
-- **Native speed with checks on**: release builds match C across 9 small workloads and beat it in all 3 real programs we measured, even with integer overflow and bounds checks on.
+- **Native speed with checks on**: release builds match C across 9 small workloads, even with integer overflow and bounds checks on. Real programs do well too: `kjq` runs 7.2x faster than `jq`, and `kmark` 2x faster than `md4c`.
 - **Memory safety without GC or lifetime annotations**: simplified single-owner value semantics with borrow checking; anything unchecked is marked with `c::` or `ptr::`.
 - **Structured concurrency without coloured functions**: plain blocking code runs on epoll fibers (Linux) or native threads (macOS); no `async`/`await`.
 - **Deterministic simulation tests**: `testing::World` simulates disk, network, clocks and task scheduling from a seed; a failing test prints the exact command to replay it.
@@ -116,18 +116,47 @@ Running `kova check --apply=string-join shout.kova` applies the fix automaticall
 
 ### Real Programs
 
-This benchmark builds and runs three programs written in Kova against their equivalent in other languages: [kmark](https://github.com/kovalang-org/kmark) (Markdown to HTML), [kjq](https://github.com/kovalang-org/kjq) (JSON filtering), and [kvt](https://github.com/kovalang-org/kvt) (terminal emulation). Measured using CPU time and cold release builds.
-
-| | Kova | C | Rust | Zig | Go | Blood |
-| --- | --- | --- | --- | --- | --- | --- |
-| Markdown, compile | **0.104 s**<br>(1x) | 1.96 s<br>(19x) | 5.46 s<br>(52x) | 8.59 s<br>(83x) | 1.19 s<br>(11x) | 10.6 s<br>(102x) |
-| Markdown, run | **0.333 s**<br>(1x) | 0.657 s<br>(1.97x) | 0.717 s<br>(2.16x) | 0.828 s<br>(2.49x) | 1.50 s<br>(4.49x) | 0.427 s<br>(1.28x) |
-| JSON, compile | **0.308 s**<br>(1x) | 12.2 s<br>(40x) | 53.0 s<br>(172x) | – | 3.33 s<br>(11x) | 34.4 s<br>(112x) |
-| JSON, run | **0.050 s**<br>(1x) | 0.365 s<br>(7.25x) | 0.172 s<br>(3.43x) | – | 0.368 s<br>(7.30x) | 0.176 s<br>(3.51x) |
-| Terminal, compile | **0.076 s**<br>(1x) | 2.68 s<br>(35x) | 23.0 s<br>(304x) | 53.5 s<br>(709x) | 3.35 s<br>(44x) | 9.54 s<br>(126x) |
-| Terminal, run | **0.081 s**<br>(1x) | 0.240 s<br>(2.98x) | 0.284 s<br>(3.53x) | 0.134 s<br>(1.66x) | 0.991 s<br>(12x) | 0.104 s<br>(1.29x) |
+This benchmark builds and runs three programs written in Kova against their equivalent in other languages: [kjq](https://github.com/kovalang-org/kjq) (JSON filtering), [kmark](https://github.com/kovalang-org/kmark) (Markdown to HTML), and [kvt](https://github.com/kovalang-org/kvt) (terminal emulation). Measured using CPU time and cold release builds.
 
 For methodology and reproduction steps, see [bench/build_vs_run/README.md](bench/build_vs_run/README.md).
+
+#### JSON Filtering
+
+Run is the geometric mean of 38 filters: 30 from [jaq](https://github.com/01mf02/jaq)'s benchmarks, 5 from [zq](https://github.com/Enriquefft/zq)'s, and 3 from [Blood](https://github.com/anomalyco/blood)'s.
+
+| Program | Language | Compile | Run |
+| --- | --- | --- | --- |
+| [**kjq**](https://github.com/kovalang-org/kjq) | Kova | **0.308 s** (1x) | **0.050 s** (1x) |
+| [jaq](https://github.com/01mf02/jaq) | Rust | 53.0 s (172x) | 0.172 s (3.43x) |
+| [bjq](https://github.com/anomalyco/blood/tree/dev/apps/bjq) | Blood | 34.4 s (112x) | 0.176 s (3.51x) |
+| [jq](https://github.com/jqlang/jq) | C | 12.2 s (40x) | 0.365 s (7.25x) |
+| [gojq](https://github.com/itchyny/gojq) | Go | 3.33 s (11x) | 0.368 s (7.30x) |
+
+#### Markdown to HTML
+
+Run is 25 conversions of the [Pro Git](https://github.com/progit/progit) book in all its languages, similar to [cmark](https://github.com/commonmark/cmark)'s own benchmark.
+
+| Program | Language | Compile | Run |
+| --- | --- | --- | --- |
+| [**kmark**](https://github.com/kovalang-org/kmark) | Kova | **0.104 s** (1x) | **0.333 s** (1x) |
+| [bmd](https://github.com/anomalyco/blood/tree/dev/apps/bmd) | Blood | 10.6 s (102x) | 0.427 s (1.28x) |
+| [md4c](https://github.com/mity/md4c) | C | 1.96 s (19x) | 0.657 s (1.97x) |
+| [pulldown-cmark](https://github.com/pulldown-cmark/pulldown-cmark) | Rust | 5.46 s (52x) | 0.717 s (2.16x) |
+| [md4x](https://github.com/unjs/md4x) | Zig | 8.59 s (83x) | 0.828 s (2.49x) |
+| [goldmark](https://github.com/yuin/goldmark) | Go | 1.19 s (11x) | 1.50 s (4.49x) |
+
+#### Terminal Emulation
+
+Run is the geometric mean of all 12 workloads in [vtebench](https://github.com/alacritty/vtebench), the Alacritty terminal's benchmark suite.
+
+| Program | Language | Compile | Run |
+| --- | --- | --- | --- |
+| [**kvt**](https://github.com/kovalang-org/kvt) | Kova | **0.076 s** (1x) | **0.081 s** (1x) |
+| [blood-vt](https://github.com/anomalyco/blood/tree/dev/pkg/vt) | Blood | 9.54 s (126x) | 0.104 s (1.29x) |
+| [libghostty-vt](https://github.com/ghostty-org/ghostty) | Zig | 53.5 s (709x) | 0.134 s (1.66x) |
+| [foot](https://codeberg.org/dnkl/foot) | C | 2.68 s (35x) | 0.240 s (2.98x) |
+| [alacritty_terminal](https://github.com/alacritty/alacritty/tree/master/alacritty_terminal) | Rust | 23.0 s (304x) | 0.284 s (3.53x) |
+| [cvt](https://github.com/charmbracelet/cvt) | Go | 3.35 s (44x) | 0.991 s (12x) |
 
 ### Build Performance
 
@@ -155,8 +184,8 @@ For methodology and reproduction steps, see [HEADLINE.md](bench/results/HEADLINE
 
 ## Built with Kova
 
-- **[The Kova compiler](src)**: a full release build went from 8 minutes to 13 seconds when we rewrote the compiler from Zig to Kova.
-- **[kjq](https://github.com/kovalang-org/kjq)**: the jq language in pure Kova, 7.2x faster than [jq](https://github.com/jqlang/jq). It passes 878 of the 879 cases in jq's own test files.
+- **[kova](src)**: all 421,000 lines of Kova's self-hosted compiler build in release mode in 13 seconds on a single core, 37x faster than the Zig-written version.
+- **[kjq](https://github.com/kovalang-org/kjq)**: the jq language in pure Kova, 7.2x faster than [jq](https://github.com/jqlang/jq). It passes all 879 test cases in jq's own test files.
 - **[kmark](https://github.com/kovalang-org/kmark)**: a Markdown parser, 2x faster than [md4c](https://github.com/mity/md4c). CommonMark by default, with GitHub's tables, task lists and footnotes as an option.
 - **[kvt](https://github.com/kovalang-org/kvt)**: a terminal emulator core, 1.7x faster than [libghostty-vt](https://github.com/ghostty-org/ghostty), for building terminals and tools that read their output.
 - **[kstash](https://github.com/kovalang-org/kstash)**: an embedded Kova and C library for caching build artifacts on disk, safe to share between many processes on one machine. With 12 build processes sharing one cache, its cache work per edit was ~3x faster than SQLite and ~1.2x faster than LMDB, while writing 23–43x fewer bytes.
