@@ -1,0 +1,415 @@
+import std::testing
+import kova_compiler::abi
+import kova_compiler::core
+import kova_compiler::image
+
+// Where the bytes at `at` from the image's start are in the file `b`.
+fn pe_offset(b: []u8, at: u32) usize {
+    for k in 0..<usize(le16(b, 0x46)) {
+        let h: usize = 0x148 + 40 * k
+        let start: u32 = le32(b, h + 12)
+        if at >= start && at < start + le32(b, h + 16) {
+            return usize(at - start + le32(b, h + 20))
+        }
+    }
+    panic("no section's file bytes have this address")
+}
+
+fn pe_word(b: []u8, at: u32) u32 {
+    return le32(b, pe_offset(b, at))
+}
+
+fn pe_wide(b: []u8, at: u32) u64 {
+    return le64(b, pe_offset(b, at))
+}
+
+// Where the field at `at`, four bytes that count from their end, points.
+fn pe_points(b: []u8, at: u32) u32 {
+    return u32.wrap(i64(at) + 4 + i64(i32.wrap(pe_word(b, at))))
+}
+
+fn pe_text(b: []u8, at: u32) String {
+    let start: usize = pe_offset(b, at)
+    return String.over(b[start..<cstring_end(b, start, b.len())]).clone()
+}
+
+// The start of the directory `k` and its size.
+fn pe_directory(b: []u8, k: usize) [2]u32 {
+    return [le32(b, 0xc8 + 8 * k), le32(b, 0xcc + 8 * k)]
+}
+
+const DLL_NAMES: [_]String = ["strlen", "memcpy", "unused"]
+
+fn test_dlls() List<Dll> {
+    return List<Dll>.from([
+        Dll{ name: "none.dll", functions: List<String>.from(["never"]) },
+        Dll{ name: "some.dll", functions: List<String>.from(DLL_NAMES) },
+    ])
+}
+
+fn pe_of(objects: []List<u8>, entry: String) List<u8>!LinkError {
+    var l = Link.new(X86_64_WINDOWS)
+    for bytes in objects {
+        let o: ObjectRef = try l->read_coff_bytes(bytes)
+        l->add_objects(o.source)
+    }
+    try l->enter_at(entry)
+    var rows = Placement.off()
+    return try l->write_pe(mut rows, test_dlls())
+}
+
+const PE_TEST_BASE: u64 = 0x1_4000_0000
+
+test "a PE image: headers, imports, thread-local storage, relocations and sorted unwind rows" {
+    let objects = List<List<u8>>.from([
+        coff_file(
+            false,
+            [
+                coff_part(
+                    ".text",
+                    TEST_CODE,
+                    [64]u8.filled(0),
+                    [
+                        [0, 1, 4],  // strlen
+                        [4, 2, 4],  // __imp_strlen
+                        [8, 3, 1],  // data
+                        [16, 1, 1],  // strlen
+                        [24, 3, 3],  // data
+                        [28, 4, 11],  // var
+                        [32, 5, 4],  // _tls_index
+                        [36, 6, 4],  // __ImageBase
+                        [40, 7, 1],  // nobody
+                        [48, 9, 4],  // __start_kova_pc
+                        [52, 10, 4],  // __stop_kova_pc
+                        [56, 11, 1],  // _tls_used
+                    ],
+                ),
+                coff_part(".data", TEST_DATA, [8]u8.filled(7), []),
+                coff_part(".tls$", TEST_DATA, [12]u8.filled(9), []),
+                coff_part(".CRT$XLY", TEST_POINTERS, [8]u8.filled(0), [[0, 1, 1]]),
+                coff_part(".CRT$XLB", TEST_POINTERS, [8]u8.filled(0), [[0, 0, 1]]),
+                coff_part(".xdata", TEST_READ_ONLY, [1, 0, 0, 0], []),
+                // The later function's row first.
+                coff_part(
+                    ".pdata",
+                    TEST_READ_ONLY,
+                    [32, 0, 0, 0, 64, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 16, 0, 0, 0, 0, 0, 0, 0],
+                    [[0, 0, 3], [4, 0, 3], [8, 12, 3], [12, 0, 3], [16, 0, 3], [20, 12, 3]],
+                ),
+                coff_zeros(".bss", TEST_ZERO, 0x3000),
+            ],
+            [
+                coff_entry("main", 1, 0, 2),
+                coff_entry("strlen", 0, 0, 2),
+                coff_entry("__imp_strlen", 0, 0, 2),
+                coff_entry("data", 2, 4, 2),
+                coff_entry("var", 3, 4, 2),
+                coff_entry("_tls_index", 0, 0, 2),
+                coff_entry("__ImageBase", 0, 0, 2),
+                weak_entry("nobody", 13),
+                coff_entry("__start_kova_pc", 0, 0, 2),
+                coff_entry("__stop_kova_pc", 0, 0, 2),
+                coff_entry("_tls_used", 0, 0, 2),
+                coff_entry("info", 6, 0, 3),
+                coff_entry(".weak.nobody", -1, 0, 2),
+            ],
+        ),
+    ])
+    let b: List<u8> = try pe_of(objects, "main")
+    // Nothing but its inputs decides its bytes.
+    testing::expect(try pe_of(objects, "main") == b)
+    testing::expect(b[..<2] == "MZ".bytes() && le32(b, 0x3c) == 0x40)
+    testing::expect(b[0x40..<0x44] == [u8('P'), 'E', 0, 0])
+    testing::expect(le16(b, 0x44) == 0x8664 && le16(b, 0x46) == 5)
+    // No time.
+    testing::expect(le32(b, 0x48) == 0)
+    // The base, the subsystem's version and the subsystem, the flags.
+    testing::expect(le64(b, 0x70) == PE_TEST_BASE)
+    testing::expect(le16(b, 0x88) == 6 && le16(b, 0x8a) == 0)
+    testing::expect(le16(b, 0x9c) == 3 && le16(b, 0x9e) == 0x8160)
+    // The sections follow each other by page and by 512 bytes of the file.
+    var page: u32 = 0x1000
+    var file: u32 = 0x400
+    let names: [_]String = [".rdata", ".text", ".pdata", ".data", ".reloc"]
+    for k, name in names {
+        let h: usize = 0x148 + 40 * k
+        testing::expect(String.over(b[h..<cstring_end(b, h, h + 8)]) == name)
+        testing::expect(le32(b, h + 12) == page && le32(b, h + 20) == file)
+        page += (le32(b, h + 8) + 0xfff) / 0x1000 * 0x1000
+        file += le32(b, h + 16)
+    }
+    testing::expect(le32(b, 0x90) == page && b.len() == usize(file))
+
+    let text: u32 = le32(b, 0x68)
+    testing::expect(text == le32(b, 0x148 + 40 + 12))
+    let data: u32 = le32(b, 0x148 + 120 + 12)
+    // The call goes through a jump by the slot that the other name is.
+    let thunk: u32 = pe_points(b, text)
+    let slot: u32 = pe_points(b, text + 4)
+    testing::expect((pe_word(b, thunk) & 0xffff) == 0x25ff && pe_points(b, thunk + 2) == slot)
+    testing::expect(pe_wide(b, text + 8) == PE_TEST_BASE + u64(data) + 4)
+    testing::expect(pe_wide(b, text + 16) == PE_TEST_BASE + u64(thunk))
+    testing::expect(pe_word(b, text + 24) == data + 4)
+    testing::expect(pe_word(b, text + 28) == 4)
+    let index: u32 = pe_points(b, text + 32)
+    testing::expect(pe_word(b, index) == 0)
+    testing::expect(pe_points(b, text + 36) == 0)
+    testing::expect(pe_wide(b, text + 40) == 0)
+    // No rows: the table is empty, and in the image.
+    testing::expect(pe_points(b, text + 48) == pe_points(b, text + 52))
+    testing::expect(pe_points(b, text + 48) >= 0x1000)
+
+    // One DLL, one function.
+    let imports: [2]u32 = pe_directory(b, 1)
+    testing::expect(imports[1] == 40)
+    testing::expect(pe_text(b, pe_word(b, imports[0] + 12)) == "some.dll")
+    testing::expect(pe_word(b, imports[0] + 16) == slot && pe_word(b, imports[0] + 32) == 0)
+    let lookup: u32 = pe_word(b, imports[0])
+    testing::expect(pe_wide(b, lookup) == pe_wide(b, slot) && pe_wide(b, slot + 8) == 0)
+    testing::expect(pe_text(b, pe_word(b, slot) + 2) == "strlen")
+    testing::expect(pe_directory(b, 12) == [slot, 16])
+
+    // The callbacks by their names' last letter, a null, then the directory.
+    let tls: u32 = pe_directory(b, 9)[0]
+    testing::expect(pe_directory(b, 9)[1] == 40)
+    testing::expect(pe_wide(b, text + 56) == PE_TEST_BASE + u64(tls))
+    let template = u32(pe_wide(b, tls) - PE_TEST_BASE)
+    testing::expect(pe_word(b, template) == 0x0909_0909)
+    testing::expect(pe_wide(b, tls + 8) - pe_wide(b, tls) == 12)
+    testing::expect(pe_wide(b, tls + 16) == PE_TEST_BASE + u64(index))
+    let callbacks = u32(pe_wide(b, tls + 24) - PE_TEST_BASE)
+    testing::expect(pe_wide(b, callbacks) == PE_TEST_BASE + u64(text))
+    testing::expect(pe_wide(b, callbacks + 8) == PE_TEST_BASE + u64(thunk))
+    testing::expect(pe_wide(b, callbacks + 16) == 0)
+    testing::expect(pe_word(b, tls + 32) == 0 && pe_word(b, tls + 36) == (4 << 20))
+
+    let unwind: [2]u32 = pe_directory(b, 3)
+    testing::expect(unwind[1] == 24)
+    testing::expect(pe_word(b, unwind[0]) == text && pe_word(b, unwind[0] + 4) == text + 16)
+    testing::expect(pe_word(b, unwind[0] + 12) == text + 32)
+    testing::expect(pe_word(b, pe_word(b, unwind[0] + 8)) == 1)
+
+    // Every address but the 0, by page: the callbacks and the directory's
+    // four, then the code's three.
+    let moved: [2]u32 = pe_directory(b, 5)
+    testing::expect(moved[1] == 20 + 8 + 2 * 3 + 2)
+    testing::expect(pe_word(b, moved[0]) == 0x1000 && pe_word(b, moved[0] + 4) == 20)
+    testing::expect((pe_word(b, moved[0] + 8) & 0xffff) == (0xa000 | (callbacks & 0xfff)))
+    testing::expect(pe_word(b, moved[0] + 20) == text)
+    testing::expect(pe_word(b, moved[0] + 28) == 0xa010_a008)
+    testing::expect(pe_word(b, moved[0] + 32) == 0xa038)
+}
+
+// Kova's own code, as a program with C has it: the function `main`, whose
+// frame is of 15 bytes, calls `strlen` and loads its address from a slot;
+// `cold` is more of its code.
+fn frame_program() image::Packet<image::Image> {
+    var p = image::Packet<image::Image>.new(image::Image.new())
+    let main: image::Name = c_name(mut p, "main")
+    let external: image::Name = c_name(mut p, "strlen")
+    // push rbp; mov rbp, rsp; call strlen; jmp cold; nop
+    let body: image::Span = packet_bytes(
+        mut p,
+        [0x55, 0x48, 0x89, 0xe5, 0xe8, 0, 0, 0, 0, 0xe9, 0, 0, 0, 0, 0x90],
+    )
+    // mov rax, [rip + slot]; leave; ret
+    let rest: image::Span = packet_bytes(mut p, [0x48, 0x8b, 0x05, 0, 0, 0, 0, 0xc9, 0xc3])
+    let facts: List<u8> = frame_bytes(0, 24, [])
+    let frames: image::Span = packet_bytes(mut p, facts)
+    push_fragment(
+        mut p,
+        [
+            image::Section{ permissions: image::Permissions.Code, bytes: body, .. },
+            image::Section{ permissions: image::Permissions.Code, bytes: rest, cold: true, .. },
+            image::Section{ permissions: image::Permissions.Frames, bytes: frames, .. },
+        ],
+        [
+            exported(main, 0, 15),
+            image::Symbol{ linkage: image::Linkage.Imported{ name: external }, .. },
+            local_symbol(1, 0, 9),
+        ],
+        [
+            code_fixup(5, 1, abi::X86Fixup.Plt32.tag(), -4),
+            code_fixup(10, 2, abi::X86Fixup.Rel32.tag(), -4),
+            image::Fixup{
+                section: 1,
+                offset: 3,
+                symbol: 1,
+                kind: abi::X86Fixup.GotPc32.tag(),
+                addend: -4,
+            },
+        ],
+    )
+    return p
+}
+
+test "a PE image has the unwind rows of Kova's code, a cold part's chained to its body's" {
+    var last = List<u8>.new()
+    for _ in 0..<2 {
+        var l = Link.new(X86_64_WINDOWS)
+        let source: u32 = l->add_source(Source.of(frame_program()))
+        l->add_generated(source)
+        try l->enter_at("main")
+        var rows = Placement.off()
+        let b: List<u8> = try l->write_pe(mut rows, test_dlls())
+        testing::expect(last.len() == 0 || last == b)
+        let text: u32 = le32(b, 0x68)
+        let unwind: [2]u32 = pe_directory(b, 3)
+        testing::expect(unwind[1] == 24)
+        testing::expect(pe_word(b, unwind[0]) == text && pe_word(b, unwind[0] + 4) == text + 15)
+        let info: u32 = pe_word(b, unwind[0] + 8)
+        // Four bytes of prologue, two codes, the frame register `rbp`.
+        testing::expect(pe_word(b, info) == 0x0502_0401)
+        let cold: u32 = pe_word(b, unwind[0] + 12)
+        testing::expect(cold == pe_points(b, text + 10))
+        testing::expect(pe_word(b, unwind[0] + 16) == cold + 9)
+        let chained: u32 = pe_word(b, unwind[0] + 20)
+        testing::expect(pe_word(b, chained) == 0x0500_0021)
+        for k in 0..<u32(3) {
+            testing::expect(pe_word(b, chained + 4 + 4 * k) == pe_word(b, unwind[0] + 4 * k))
+        }
+        // `lea rax, [rip + strlen]`: the jump that the call goes to.
+        testing::expect((pe_word(b, cold) & 0xff_ffff) == 0x05_8d48)
+        testing::expect(pe_points(b, cold + 3) == pe_points(b, text + 5))
+        // Nothing to move, which the table says.
+        testing::expect(pe_directory(b, 5)[1] == 12)
+        testing::expect(pe_directory(b, 9) == [0, 0])
+        last = b.clone()
+    }
+}
+
+// Why no image is made of an object of `parts` and a `main` whose section has
+// `relocations` to the names of `entries`.
+fn pe_refusal(parts: []CoffPart, relocations: [][3]u32, entries: []CoffEntry) ?LinkError {
+    var all = List<CoffPart>.from([coff_part(".text", TEST_CODE, [16]u8.filled(0), relocations)])
+    all->append(parts.clone())
+    var symbols = List<CoffEntry>.from([coff_entry("main", 1, 0, 2)])
+    symbols->append(entries.clone())
+    let made: List<u8>!LinkError = pe_of([coff_file(false, all, symbols)], "main")
+    return made.error
+}
+
+test "what would be a wrong PE image is an error" {
+    let missing: [_]String = ["absent", "__imp_absent", "kova_absent"]
+    for name in missing {
+        testing::expect(
+            pe_refusal([], [[0, 1, 4]], [coff_entry(name, 0, 0, 2)])
+            == LinkError.UndefinedSymbol{ scope: "C", spelling: name.clone() },
+        )
+    }
+    let none: List<u8>!LinkError = pe_of([function_object("main", "main")], "start")
+    testing::expect(none.error == LinkError.UndefinedSymbol{ scope: "C", spelling: "start" })
+    // Near the image nothing is at the address 0.
+    testing::expect(
+        pe_refusal([], [[0, 1, 4]], [weak_entry("nobody", 3), coff_entry(".weak.nobody", -1, 0, 2)])
+        == LinkError.UnsupportedFixup,
+    )
+    // An address of 32 bits: the image is past 4 GiB.
+    testing::expect(pe_refusal([], [[0, 0, 2]], []) == LinkError.UnsupportedFixup)
+
+    let huge: CoffPart = coff_zeros(".bss", TEST_ZERO, 0x7fff_f000)
+    testing::expect(pe_refusal([huge.clone()], [], []) == too_large())
+    testing::expect(pe_refusal([huge.clone(), huge.clone(), huge], [], []) == too_large())
+    let wide: CoffPart = coff_part(".data", 0xc0e0_0040, [8]u8.filled(0), [])
+    testing::expect(
+        pe_refusal([wide], [], [])
+        == LinkError.UnsupportedInput{ what: "data aligned to more than a page of 4 KiB" },
+    )
+
+    // Unwind rows over one another, backwards, of no code, without a
+    // description.
+    let rows: [_][6]u8 = [
+        [0, 8, 4, 12, 0, 0],
+        [8, 4, 12, 16, 0, 0],
+        [0, 8, 8, 100, 0, 0],
+        [0, 8, 8, 12, 0, 1],
+    ]
+    for row in rows {
+        var bytes = List<u8>.filled(24, 0)
+        for k, at in [_]usize([0, 4, 12, 16, 8, 20]) {
+            bytes[at] = row[k]
+        }
+        let fields: [_][3]u32 = [
+            [0, 0, 3],
+            [4, 0, 3],
+            [8, 1, 3],
+            [12, 0, 3],
+            [16, 0, 3],
+            [20, 1, 3],
+        ]
+        testing::expect(
+            pe_refusal(
+                [
+                    coff_part(".pdata", TEST_READ_ONLY, bytes, fields),
+                    coff_part(".xdata", TEST_READ_ONLY, [1, 0, 0, 0], []),
+                ],
+                [],
+                [coff_entry("info", 3, 0, 3)],
+            )
+            == LinkError.InvalidImage,
+        )
+    }
+}
+
+// An image whose zero-filled data is of `size` bytes, the last four of them
+// named by the code.
+fn pe_of_zeros(size: u32) List<u8>!LinkError {
+    let object: List<u8> = coff_file(
+        false,
+        [
+            coff_part(".text", TEST_CODE, [16]u8.filled(0), [[0, 1, 4], [8, 1, 1]]),
+            coff_zeros(".bss", TEST_ZERO, size),
+        ],
+        [coff_entry("main", 1, 0, 2), coff_entry("last", 2, size - 4, 2)],
+    )
+    return try pe_of([object], "main")
+}
+
+test "the largest PE image reaches all of its data, and a page more is an error" {
+    let small: List<u8> = try pe_of_zeros(0x1000)
+    let most: u32 = 0x7fff_f000 - le32(small, 0x90) + 0x1000
+    let b: List<u8> = try pe_of_zeros(most)
+    testing::expect(le32(b, 0x90) == 0x7fff_f000 && b.len() == small.len())
+    let text: u32 = le32(b, 0x68)
+    let last: u32 = le32(b, 0x148 + 40 + 12) + most - 4
+    testing::expect(pe_points(b, text) == last)
+    testing::expect(pe_wide(b, text + 8) == PE_TEST_BASE + u64(last))
+    testing::expect(pe_of_zeros(most + 1).error == too_large())
+}
+
+test "a boundary that the writer never set is no address" {
+    var l = Link.new(X86_64_WINDOWS)
+    let main: List<u8> = coff_file(
+        false,
+        [coff_part(".text", TEST_CODE, [8]u8.filled(0), [[0, 1, 1]])],
+        [coff_entry("main", 1, 0, 2), coff_entry("_tls_used", 0, 0, 2)],
+    )
+    let o: ObjectRef = try l->read_coff_bytes(main)
+    l->add_objects(o.source)
+    try l->enter_at("main")
+    var rows = Placement.off()
+    var linked: Linked = try l->keep(coff_format(), mut rows)
+    try linked.layout->arrange(l, linked.bound, PE_HEADERS)
+    linked.layout->allocate()
+    var w = PeFixups{ .. }
+    let filled: !LinkError = linked.layout->fill(l, linked.bound, mut w)
+    testing::expect(filled.error == LinkError.InvalidImage)
+}
+
+test "the linker's list of DLLs has each C function Kova's code calls, and no name twice" {
+    var known = Set<String>.new()
+    for dll in windows_dlls() {
+        for name in dll.functions {
+            testing::expect(!known.contains(name))
+            known->add(name.clone())
+        }
+    }
+    var called: usize = 0
+    for k in 0..<u32(64) {
+        if core::is_c_library(k) {
+            called += 1
+            testing::expect(known.contains(core::runtime_entry(k, false).spelling))
+        }
+    }
+    testing::expect(called == 15)
+}

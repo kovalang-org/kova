@@ -6,11 +6,13 @@
 
 `gh workflow run tests.yml -f only=windows-x86_64` runs the three steps (tools/gate/README.md "Windows").
 
-Most of the programs are the lane's own (windows_fixtures.c), which check that it reports each kind of end right. One is
-Kova's with C beside it (windows_program/), built in both modes and each run twice, the second time into a panic. `kova`
-links no Windows programs yet, and has no runtime for them: it writes the object, and lld-link links that with the C and
-a stand-in for the runtime (windows_runtime/). Clang and lld-link build everything with no Windows SDK. `$KOVA` names the
-compiler; without it the bootstrap seed builds this checkout's, in well under a minute.
+Most of the programs are the lane's own (windows_fixtures.c), which check that it reports each kind of end right. Two are
+Kova's, one alone (windows_hello/) and one with C beside it (windows_program/), built in both modes and each run twice,
+the second time into a panic. `kova` has no runtime for Windows yet, so a stand-in takes its place (windows_runtime/).
+Each is linked twice: by lld-link, from the object `kova` writes, and by Kova's own linker, from its rows. The same two
+link the program that calls everything in the archives of the heap and `std`'s C (windows_check.c), which has the
+thread-local storage. Clang and lld-link build everything with no Windows SDK. `$KOVA` names the compiler; without it the
+bootstrap seed builds this checkout's, in well under a minute.
 
 Results are shown as a case's `expected.txt` shows a run and judged as the other target lanes are (target_cases.py), with
 one program expected to fail.
@@ -21,6 +23,7 @@ import base64
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -60,8 +63,23 @@ TRACE = b'''  in share        src/internal/walk.kova:45:22
   in walk         src/internal/walk.kova:21:24
   in main         src/main.kova:11:30
 '''
+HELLO_PANIC = b'panic: division by zero at hello.kova:7:18\n'
+HELLO_TRACE = b'''  in share hello.kova:7:18
+  in count hello.kova:13:16
+  in main  hello.kova:21:33
+'''
 FAILED = 0xc0000409  # STATUS_STACK_BUFFER_OVERRUN, how Windows' C runtime ends a program that calls abort()
 
+
+def checks():
+    """What windows_check.c prints when all is well: a line for each check, in the order they are written."""
+    source = (TOOLS / 'windows_check.c').read_text()
+    lines = [f'ok   {check}' for check in re.findall(r'^    CHECK\((.*?)\);', source, re.M)]
+    return '\r\n'.join([*lines, 'failures: 0', '']).encode()
+
+
+# How each Kova program is linked, which is also in its executable's name.
+LINKERS = ('lld', 'own')
 # Each executable: its entry point, in windows_fixtures.c or for the Kova program in windows_runtime/entry.c, and what
 # running it must show.
 PROGRAMS = {
@@ -74,10 +92,13 @@ PROGRAMS = {
     'leaves_child': ('leaves_child', shown(0, b'started\n', notes=['left running: 1'])),
     'bad_image': ('ordinary', shown(None, notes=['not started: Windows error 193'])),  # ERROR_BAD_EXE_FORMAT
     'missing_dll': ('ordinary', shown(0xc0000135)),  # STATUS_DLL_NOT_FOUND
-    'kova_development': ('run', shown(0, ROUTE)),
-    'kova_development_panic': ('run_with_an_argument', shown(FAILED, b'', PANIC + TRACE)),
-    'kova_release': ('run', shown(0, ROUTE)),
-    'kova_release_panic': ('run_with_an_argument', shown(FAILED, b'', PANIC)),
+    **{f'{program}_{mode}_{linker}{suffix}': (entry, wanted)
+       for program, printed, panic, trace in (('route', ROUTE, PANIC, TRACE), ('hello', b'hello, 42\n', HELLO_PANIC, HELLO_TRACE))
+       for mode in ('development', 'release') for linker in LINKERS
+       for suffix, entry, wanted in (
+           ('', 'run', shown(0, printed)),
+           ('_panic', 'run_with_an_argument', shown(FAILED, b'', panic + (trace if mode == 'development' else b''))))},
+    **{f'archives_{linker}': ('kova_entry', shown(0, checks())) for linker in LINKERS},
     'wrong_expectation': ('ordinary', shown(3, b'to stdout', b'to stderr\n')),
 }
 FAILING = {'wrong_expectation': 'expects one line feed less than the program writes, to show that a difference fails'}
@@ -102,29 +123,90 @@ def compiler(scratch):
     return scratch / 'compiler/kova', dict(os.environ, KOVA_SELFHOST_STD_SOURCE=str(TOOLS.parent / 'lib/std'))
 
 
-def kova_objects(scratch):
-    """The objects to link for the Kova program, by mode."""
-    kova, env = compiler(scratch)
-    cc = [*build_windows.cc(build_windows.unpack(scratch), build_windows.X64), '-O2', '-std=gnu11', '-Wall', '-Wextra', '-Werror']
-    package = TOOLS / 'windows_program'
-    subprocess.run([*cc, '-c', package / 'route.c', '-o', scratch / 'route.obj'], check=True)
-    objects = {}
-    for mode, flags, traced in (('development', [], ['-DKOVA_TRACE=1']), ('release', ['--release'], [])):
-        program, runtime = scratch / f'kova_{mode}.obj', scratch / f'runtime_{mode}.obj'
-        subprocess.run([kova, 'build', '--target=windows-x86_64', f'--out-dir={scratch}/{mode}', *flags, '.'], cwd=package,
-                       env=dict(env, KOVA_INTERNAL_OBJECT=str(program)), check=True)
+class Kova:
+    """The compiler, the Kova programs' objects and the archives they are linked with."""
+
+    def __init__(self, scratch):
+        self.scratch = scratch
+        self.kova, self.env = compiler(scratch)
+        self.headers = build_windows.unpack(scratch)
+        self.cc = [*build_windows.cc(self.headers, build_windows.X64), '-O2', '-std=gnu11', '-Wall', '-Wextra', '-Werror']
+
+    def compile(self, source, name, *flags):
+        subprocess.run([*self.cc, *flags, '-c', source, '-o', self.scratch / name], check=True)
+        return self.scratch / name
+
+    def archive(self, name, *objects):
+        build_windows.lld_link('/lib', '/nologo', f'/out:{self.scratch / name}', *objects, cwd=self.scratch)
+        return self.scratch / name
+
+    def build(self, program, mode, out, plan=None):
+        """What `kova` writes for `program`: its object, or the executable its linker makes by the lines of `plan`."""
+        package = {'route': TOOLS / 'windows_program', 'hello': TOOLS / 'windows_hello'}[program]
+        env = dict(self.env, KOVA_INTERNAL_OBJECT=str(out))
+        if plan:
+            (self.scratch / 'plan').write_text(plan)
+            env['KOVA_INTERNAL_RUNTIME'] = str(self.scratch / 'plan')
+        subprocess.run([self.kova, 'build', '--target=windows-x86_64', f'--out-dir={self.scratch}/{mode}',
+                        *(['--release'] if mode == 'release' else []), {'route': '.', 'hello': 'hello.kova'}[program]],
+                       cwd=package, env=env, check=True)
+        return out
+
+    def runtime(self, mode):
         # `core/` holds much that the stand-in never calls, and some of that calls what it doesn't define.
-        subprocess.run([*cc, *traced, '-Wno-unused-function', '-Wno-undefined-internal', '-I', TOOLS.parent / 'lib/runtime',
-                        '-c', TOOLS / 'windows_runtime/entry.c', '-o', runtime], check=True)
-        objects[mode] = [program, scratch / 'route.obj', runtime]
-    return objects
+        return self.compile(TOOLS / 'windows_runtime/entry.c', f'runtime_{mode}.obj', '-Wno-unused-function',
+                            '-Wno-undefined-internal', '-I', TOOLS.parent / 'lib/runtime',
+                            *(['-DKOVA_TRACE=1'] if mode == 'development' else []))
+
+
+def plan(entry, archives, imports):
+    """What `kova`'s linker is told where it has no runtime (`KOVA_INTERNAL_RUNTIME`, src/native_link.kova). `imports`
+    are by DLL; the linker knows some of them itself."""
+    return '\n'.join([f'entry {entry}', *(f'archive {a}' for a in archives),
+                      *(f'import {dll} {" ".join(names.split())}' for dll, names in imports.items() if names)])
+
+
+def link_kova(out, scratch, lld, libraries):
+    """The Kova programs, each by lld-link and by Kova's linker."""
+    kova = Kova(scratch)
+    route = kova.compile(TOOLS / 'windows_program/route.c', 'route.obj')
+    for mode in ('development', 'release'):
+        runtime = kova.runtime(mode)
+        archive = kova.archive(f'runtime_{mode}.a', runtime, route)
+        for program in ('route', 'hello'):
+            made = kova.build(program, mode, scratch / f'{program}_{mode}.obj')
+            for suffix in ('', '_panic'):
+                name = f'{program}_{mode}'
+                entry = PROGRAMS[f'{name}_lld{suffix}'][0]
+                lld(entry, out / f'{name}_lld{suffix}.exe', made, runtime, route, *libraries)
+                kova.build(program, mode, out / f'{name}_own{suffix}.exe',
+                           plan(entry, [archive], {f'{dll}.dll': IMPORTS[dll] for dll in ('kernel32', 'ucrtbase')}))
+    link_archives(out, kova)
+
+
+def link_archives(out, kova):
+    """The program that calls into the archives of the heap and `std`'s C."""
+    built = kova.scratch / 'built'
+    built.mkdir()
+    build_windows.build(built, kova.headers)
+    image, _ = build_windows.link_check(built, kova.headers)
+    (out / 'archives_lld.exe').write_bytes(image)
+    check = kova.archive('check.a', kova.compile(TOOLS / 'windows_check.c', 'check.obj', '-DLINKER_GIVES_TLS'))
+    archives = [check, *(built / build_windows.X64 / f'libkova-{a}.a' for a in ('std', 'heap'))]
+    # Nothing of the Kova program is reached from this entry, so none of it is in the executable.
+    kova.build('hello', 'release', out / 'archives_own.exe', plan('kova_entry', archives, build_windows.CHECK_IMPORTS))
 
 
 def build(out):
     out.mkdir(parents=True)
-    lld = subprocess.run(['clang', '-print-prog-name=lld-link'], check=True, capture_output=True, text=True).stdout.strip()
+    out = out.absolute()
+    lld = build_windows.linker()
     for tool in ('clang', lld):
         subprocess.run([tool, '--version'], check=True)
+
+    def link(entry, to, *inputs):
+        subprocess.run([lld, '/nologo', '/nodefaultlib', '/subsystem:console', f'/entry:{entry}', f'/out:{to}', *inputs], check=True)
+
     with tempfile.TemporaryDirectory() as scratch:
         scratch = Path(scratch)
         for dll, names in IMPORTS.items():
@@ -133,14 +215,11 @@ def build(out):
                            check=True)
         subprocess.run(['clang', '--no-default-config', '--target=x86_64-pc-windows-msvc', '-ffreestanding', '-O1',
                         '-Wall', '-Wextra', '-Werror', '-c', TOOLS / 'windows_fixtures.c', '-o', scratch / 'fixtures.obj'], check=True)
-        objects = kova_objects(scratch)
+        link_kova(out, scratch, link, [scratch / 'kernel32.lib', scratch / 'ucrtbase.lib'])
         for name, (entry, _) in PROGRAMS.items():
-            if name.startswith('kova_'):
-                inputs = [*objects[name.split('_')[1]], scratch / 'kernel32.lib', scratch / 'ucrtbase.lib']
-            else:
-                inputs = [scratch / 'fixtures.obj', scratch / ('absent.lib' if name == 'missing_dll' else 'kernel32.lib')]
-            subprocess.run([lld, '/nologo', '/nodefaultlib', '/subsystem:console', f'/entry:{entry}',
-                            f'/out:{out / name}.exe', *inputs], check=True)
+            if not (out / f'{name}.exe').exists():
+                link(entry, out / f'{name}.exe', scratch / 'fixtures.obj',
+                     scratch / ('absent.lib' if name == 'missing_dll' else 'kernel32.lib'))
     os.truncate(out / 'bad_image.exe', (out / 'bad_image.exe').stat().st_size // 2)
     shutil.copy(TOOLS / 'windows_run.py', out)
     return 0

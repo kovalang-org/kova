@@ -57,6 +57,7 @@ To update, select a fixed [Debian snapshot](https://snapshot.debian.org/) of `ma
 | The file of an earlier build's work: many processes that write, use, damage and replace one | `reuse-file` |
 | Where kova keeps what later runs of a large program rest on, when it keeps nothing, and an unchanged build beside kept code | `kept-programs` |
 | The object for Windows, linked by `lld-link` and read back; nothing runs | `windows-object` |
+| The executables kova's own linker writes for Windows, read beside `lld-link`'s of the same inputs; nothing runs | `windows-image` |
 | C ABI and OS linking | `c-,overaligned,paired-c-abi,system-cc` |
 | The bundled heap (`vendor/mimalloc`, `bundleHeap`), on every mimalloc bump | `static-heap,overaligned,allocator` |
 | When a heap asks for huge pages | `compiler-huge-pages` |

@@ -5,6 +5,7 @@ import std
 import kova_compiler::std_assets
 import std::env
 import std::fs
+import std::mem
 import std::path
 import std::stderr
 import kova_compiler::c_build
@@ -56,38 +57,153 @@ fn layout_written(
         return Stopped{ text: own failure, status: 1 }
     }
     if machine.compiles_only() {
-        return stop_unlinked(fragments, machine, io)
+        return stop_unlinked(mut fragments, machine, io)
     }
     return null
 }
 
-// The compiler's own tests link the code of a target kova can't link for themselves:
+// The compiler's own tests take the code of a target kova can't link for themselves:
 // `KOVA_INTERNAL_OBJECT=FILE`, which alone admits such a target (`command_line.kova`), writes it
-// there as an object, and the build ends well with that.
+// there as an object, and the build ends well with that. With `KOVA_INTERNAL_RUNTIME=PLAN` too, it
+// is the executable that `link_planned` makes.
 fn stop_unlinked(
-    fragments: image::Packet<image::Image>,
+    fragments: mut image::Packet<image::Image>,
     machine: target::Target,
     io: std::Io,
 ) Stopped {
     let path: String = env::get("KOVA_INTERNAL_OBJECT", io) ?? ""
-    let object: List<u8>!c_build::SystemLinkError = c_build::system_object(
-        machine,
-        fragments,
-        link::ObjectNames.new(),
-    )
-    if object.error != null {
-        match object.error {
-            c_build::SystemLinkError.Diagnostic => {
-                return Stopped{ text: object.error.text.clone(), status: 1 }
-            }
-            _ => return Stopped{ text: "error: KOVA_INTERNAL_OBJECT: ${object.error}\n", status: 1 }
+    let plan: ?String = env::get("KOVA_INTERNAL_RUNTIME", io)
+    let made: List<u8>
+    if plan != null {
+        let taken: image::Packet<image::Image> = mem::replace(
+            mut fragments,
+            image::Packet<image::Image>.new(image::Image.new()),
+        )
+        let linked: List<u8>!PlanFault = link_planned(plan, own taken, machine, io)
+        if linked.error != null {
+            return Stopped{ text: linked.error.text.clone(), status: 1 }
         }
+        made = own linked
+    } else {
+        let object: List<u8>!c_build::SystemLinkError = c_build::system_object(
+            machine,
+            fragments,
+            link::ObjectNames.new(),
+        )
+        if object.error != null {
+            match object.error {
+                c_build::SystemLinkError.Diagnostic => {
+                    return Stopped{ text: object.error.text.clone(), status: 1 }
+                }
+                _ => {
+                    return Stopped{
+                        text: "error: KOVA_INTERNAL_OBJECT: ${object.error}\n",
+                        status: 1,
+                    }
+                }
+            }
+        }
+        made = own object
     }
-    let wrote: !std::IoError = write_object(path, object, io)
+    let wrote: !std::IoError = write_object(path, made, io)
     if wrote.error != null {
         return Stopped{ text: "error: KOVA_INTERNAL_OBJECT: ${wrote.error}\n", status: 1 }
     }
     return Stopped{ text: "", status: 0 }
+}
+
+// Why `link_planned` made nothing, as the build prints it.
+struct PlanFault implements std::Error {
+    text: String,
+}
+
+fn plan_fault(reason: String) PlanFault {
+    return PlanFault{ text: "error: KOVA_INTERNAL_RUNTIME: ${reason}\n" }
+}
+
+// The executable of `fragments` and a runtime of the test's own, which stands in for the one kova
+// has none of for this target. The file `path` says what it is, a line each: `entry NAME`,
+// `archive FILE`, and `import DLL NAME...` for functions the linker's own list doesn't have. The
+// program may have C of its own, in an archive: a real build of such a program goes to a C toolchain.
+fn link_planned(
+    path: String,
+    fragments: own image::Packet<image::Image>,
+    machine: target::Target,
+    io: std::Io,
+) List<u8>!PlanFault {
+    if machine.object_format() != target::ObjectFormat.Coff {
+        return plan_fault("only Windows' executables are linked so")
+    }
+    let plan: String!std::IoError = read_order(path, io)
+    if plan.error != null {
+        return plan_fault("${path}: ${plan.error}")
+    }
+    var entry = ""
+    var archives = List<List<u8>>.new()
+    var dlls: List<link::Dll> = link::windows_dlls()
+    for line in plan.trim().split("\n") {
+        var words = List<String>.new()
+        for word in line.split(" ") {
+            words->push(word.clone())
+        }
+        if words.len() == 2 && words[0] == "entry" {
+            entry = words[1].clone()
+        } else if words.len() == 2 && words[0] == "archive" {
+            let bytes: String!std::IoError = read_order(words[1], io)
+            if bytes.error != null {
+                return plan_fault("${words[1]}: ${bytes.error}")
+            }
+            archives->push(List<u8>.from(bytes))
+        } else if words.len() > 2 && words[0] == "import" {
+            var listed = false
+            for dll in mut dlls {
+                if dll.name == words[1] {
+                    dll.functions->append(words[2..].clone())
+                    listed = true
+                }
+            }
+            if !listed {
+                dlls->push(link::Dll{ name: words[1].clone(), functions: words[2..].clone() })
+            }
+        } else {
+            return plan_fault("not a line of a plan: `${line}`")
+        }
+    }
+    if bind_own_c(mut fragments).error != null {
+        return plan_fault("the program's code is too large")
+    }
+    var program = link::Link.new(link::X86_64_WINDOWS)
+    let source: u32 = program->add_source(link::Source.of(own fragments))
+    program->add_generated(source)
+    let added: !link::LinkError = program->add_archives(own archives)
+    if added.error != null {
+        return PlanFault{ text: link_error_text(added.error) }
+    }
+    let entered: !link::LinkError = program->enter_at(entry)
+    if entered.error != null {
+        return PlanFault{ text: link_error_text(entered.error) }
+    }
+    var rows = link::Placement.off()
+    let made: List<u8>!link::LinkError = program->write_pe(mut rows, dlls)
+    if made.error != null {
+        return PlanFault{ text: link_error_text(made.error) }
+    }
+    return made
+}
+
+// Binds the program's own C names where an archive's definitions are, as only a C toolchain's link
+// does otherwise.
+fn bind_own_c(fragments: mut image::Packet<image::Image>) !image::WireError {
+    let scope: image::Span = try fragments->append_bytes("C")
+    for i in 0..<fragments.rows.fragments().len() {
+        let f: image::Fragment = fragments.rows.fragments()[i]
+        for at in 0..<fragments.rows.symbols(f).len() {
+            let name: ?image::Name = fragments.rows.symbols(f)[at].name()
+            if name != null && fragments.bytes(name.scope) == image::FOREIGN_SCOPE.bytes() {
+                fragments.rows->rescope(f, at, scope)
+            }
+        }
+    }
 }
 
 fn write_object(path: String, object: []u8, io: std::Io) !std::IoError {

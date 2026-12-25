@@ -21,11 +21,14 @@ RESULTS = {'ordinary': (3, b'to stdout\n', b'to stderr\n', []),
            'leaves_child': (0, b'started\n', b'', ['left running: 1']),
            'bad_image': (None, b'', b'', ['not started: Windows error 193']),
            'missing_dll': (0xc0000135, b'', b'', []),
-           'kova_development': (0, windows_lane.ROUTE, b'', []),
-           'kova_development_panic': (0xc0000409, b'', windows_lane.PANIC + windows_lane.TRACE, []),
-           'kova_release': (0, windows_lane.ROUTE, b'', []),
-           'kova_release_panic': (0xc0000409, b'', windows_lane.PANIC, []),
-           'wrong_expectation': (3, b'to stdout\n', b'to stderr\n', [])}
+           'wrong_expectation': (3, b'to stdout\n', b'to stderr\n', []),
+           **{f'{program}_{mode}_{linker}{suffix}': (0xc0000409, b'', panic + trace * (mode == 'development'), []) if suffix else
+              (0, printed, b'', [])
+              for program, printed, panic, trace in (
+                  ('route', windows_lane.ROUTE, windows_lane.PANIC, windows_lane.TRACE),
+                  ('hello', b'hello, 42\n', windows_lane.HELLO_PANIC, windows_lane.HELLO_TRACE))
+              for mode in ('development', 'release') for linker in windows_lane.LINKERS for suffix in ('', '_panic')},
+           **{f'archives_{linker}': (0, windows_lane.checks(), b'', []) for linker in windows_lane.LINKERS}}
 
 
 class Judge(unittest.TestCase):
@@ -41,7 +44,7 @@ class Judge(unittest.TestCase):
     def test_every_end_as_expected_passes_with_the_one_known_failure(self):
         status, text = self.judge(RESULTS)
         self.assertEqual(status, 0, text)
-        self.assertIn('13 passed (0 beyond the ratchet), 0 not yet, 1 failed (1 known)', text)
+        self.assertIn('27 passed (0 beyond the ratchet), 0 not yet, 1 failed (1 known)', text)
 
     def test_each_line_of_the_trace_counts(self):
         lines = windows_lane.TRACE.splitlines(keepends=True)
@@ -49,9 +52,9 @@ class Judge(unittest.TestCase):
             for other in ([], [line.replace(b'.kova:', b'.kova:1')]):
                 trace = b''.join(lines[:k] + other + lines[k + 1:])
                 with self.subTest(line=line, other=other):
-                    status, text = self.judge(RESULTS | {'kova_development_panic': (0xc0000409, b'', windows_lane.PANIC + trace, [])})
+                    status, text = self.judge(RESULTS | {'route_development_own_panic': (0xc0000409, b'', windows_lane.PANIC + trace, [])})
                     self.assertEqual(status, 1)
-                    self.assertIn('FAIL kova_development_panic: ', text)
+                    self.assertIn('FAIL route_development_own_panic: ', text)
 
     def test_a_changed_byte_code_or_note_fails_and_so_does_a_missing_result(self):
         for name, result in {'exact_bytes': (0xffffffff, bytes(range(256)).replace(b'\n', b'\r\n'), b'\xff\r\n\n\0', []),

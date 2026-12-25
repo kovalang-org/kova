@@ -18,7 +18,7 @@ Microsoft's `vcruntime` or a newer Windows answers. The x86-64 archives are link
 """
 
 import argparse
-from functools import partial
+from functools import cache, partial
 from pathlib import Path
 import re
 import shutil
@@ -40,27 +40,28 @@ CHECK = Path('tools/windows_check.c')
 RUNTIME_READ = (Path('tools/runtime_portable.c'), ['-Ilib/runtime'])
 # The paths it reads, from the repository root: `test.py fast` runs it after a change to one.
 READS = (r'(?:lib/std/(?:.*\.(?:c|h|S|inc)|kova\.toml)$|vendor/mimalloc/|vendor/runtime/windows-headers|'
-         r'tools/(?:build_runtime\.py|windows_check\.c)$)')
+         r'src/link/dlls\.kova$|tools/(?:build_runtime\.py|windows_check\.c)$)')
+
+# The table Kova's linker imports from.
+DLLS = Path('src/link/dlls.kova')
+
+
+def read_dlls(text):
+    """The names of each DLL's functions in the linker's table, by DLL."""
+    rows = re.findall(r'Dll\{\s*name: "([^"]+)",\s*functions: List<String>\.from\(\[([^\]]*)\]\)', text)
+    dlls = {name: re.findall(r'"([^"]+)"', names) for name, names in rows}
+    if not dlls or len(dlls) != text.count('name: "') or not all(dlls.values()):
+        sys.exit(f'build_windows: {DLLS} isn\'t written as this reads it: a `Dll{{ name: "…", functions: '
+                 'List<String>.from([…]) }` for each DLL')
+    return dlls
+
 
 # What the archives may leave undefined, by who answers. An x86-64 function a DLL gives is named plain or `__imp_`.
-IMPORTS = {
-    # The C library every supported Windows has. It holds the functions other toolchains take from `vcruntime`.
-    'ucrtbase.dll': '''
-        __acrt_iob_func _errno _wgetenv abort calloc exit fputs free getenv malloc memcpy memmove memset strlen strstr
-        strtol wcslen''',
-    'kernel32.dll': '''
-        AcquireSRWLockExclusive CloseHandle FreeEnvironmentStringsW FreeLibrary GetConsoleScreenBufferInfo
-        GetCurrentProcess GetCurrentProcessorNumber GetEnvironmentStringsW GetEnvironmentVariableA GetFullPathNameA
-        GetLastError GetProcAddress GetProcessTimes GetStdHandle GetSystemInfo InitOnceExecuteOnce InitializeSRWLock
-        LoadLibraryA QueryPerformanceCounter QueryPerformanceFrequency ReleaseSRWLockExclusive Sleep
-        TryAcquireSRWLockExclusive VirtualAlloc VirtualFree VirtualProtect VirtualQuery WriteConsoleA WriteFile''',
-    'advapi32.dll': 'AdjustTokenPrivileges LookupPrivilegeValueA OpenProcessToken',
-}
+IMPORTS = read_dlls((ROOT / DLLS).read_text())
 # What the check's own program needs beside them.
 CHECK_IMPORTS = {
     'ucrtbase.dll': '''
-        __p___argc __p___wargv __stdio_common_vfprintf _configure_wide_argv _crt_atexit _set_app_type memcmp strcmp
-        wcscmp''',
+        __p___argc __p___wargv __stdio_common_vfprintf _configure_wide_argv _crt_atexit _set_app_type strcmp wcscmp''',
     'kernel32.dll': '''
         AddVectoredExceptionHandler CreateProcessW CreateThread GetExitCodeProcess GetModuleFileNameW GetModuleHandleW
         RtlCaptureStackBackTrace RtlLookupFunctionEntry WaitForMultipleObjects WaitForSingleObject''',
@@ -124,8 +125,15 @@ def run(argv, **options):
     subprocess.run([str(a) for a in argv], check=True, env=C_ENV, **options)
 
 
+@cache
+def linker():
+    """`lld-link` beside the Clang on the PATH, where Ubuntu has it, or on the PATH."""
+    return subprocess.run(['clang', '-print-prog-name=lld-link'], check=True, env=C_ENV, capture_output=True,
+                          text=True).stdout.strip()
+
+
 def lld_link(*argv, cwd):
-    run(['lld-link', *argv], cwd=cwd)
+    run([linker(), *argv], cwd=cwd)
 
 
 def build(out, headers):
@@ -229,7 +237,7 @@ def check_archives(archives):
     """What is wrong with one triple's objects, by archive."""
     objects = [o for members in archives.values() for o in members]
     defined = set().union(*(o.external(True) for o in objects))
-    known = RUNTIME.union(*(names.split() for names in IMPORTS.values()))
+    known = RUNTIME.union(*IMPORTS.values())
     for o in objects:
         if o.time:
             yield f'{o.path}: holds the time it was made'
@@ -273,7 +281,7 @@ def link_check(out, headers):
     libraries = []
     for dll, names in IMPORTS.items():
         definition = Path('obj', dll).with_suffix('.def')
-        exports = '\n'.join((names + CHECK_IMPORTS[dll]).split())
+        exports = '\n'.join([*names, *CHECK_IMPORTS[dll].split()])
         (out / definition).write_text(f'LIBRARY {dll}\nEXPORTS\n{exports}\n')
         libraries.append(definition.with_suffix('.lib'))
         lld_link('/lib', '/machine:x64', f'/def:{definition}', f'/out:{libraries[-1]}', cwd=out)
@@ -365,9 +373,10 @@ def main():
     what.add_argument('--check', action='store_true')
     what.add_argument('--headers', type=Path, nargs=2, metavar=('LIB', 'OUT'))
     args = parser.parse_args()
-    for tool in ('clang', 'lld-link'):
-        if not shutil.which(tool):
-            sys.exit(f'build_windows: needs `{tool}` on the PATH (LLVM\'s, 18 or newer; packages `clang` and `lld`)')
+    clang = shutil.which('clang')
+    if not clang or not shutil.which(linker()):
+        tool = 'lld-link' if clang else 'clang'
+        sys.exit(f'build_windows: needs `{tool}` on the PATH (LLVM\'s, 18 or newer; packages `clang` and `lld`)')
     if args.headers:
         collect_headers(*args.headers)
         return 0

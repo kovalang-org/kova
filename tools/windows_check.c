@@ -31,6 +31,7 @@ __asm__(".text\n.globl __chkstk\n.p2align 4\n__chkstk:\n"
         "1: subq $0x1000, %rcx\n  orl $0, (%rcx)\n  subq $0x1000, %rax\n  cmpq $0x1000, %rax\n  ja 1b\n"
         "2: subq %rax, %rcx\n  orl $0, (%rcx)\n  popq %rax\n  popq %rcx\n  ret\n");
 
+#ifndef LINKER_GIVES_TLS
 // Thread-local storage: the loader copies `.tls` for each thread, and calls the functions between `.CRT$XLA` and
 // `.CRT$XLZ`, which the linker sorts by name, as threads start and end.
 unsigned _tls_index;
@@ -41,6 +42,7 @@ __attribute__((section(".CRT$XLZ"))) const PIMAGE_TLS_CALLBACK callbacks_end = 0
 extern const IMAGE_TLS_DIRECTORY64 _tls_used;
 const IMAGE_TLS_DIRECTORY64 _tls_used = {(uintptr_t)&tls_start, (uintptr_t)&tls_end, (uintptr_t)&_tls_index,
                                          (uintptr_t)(&callbacks_start + 1), 0, 0};
+#endif
 
 // The archives' functions.
 void *kova__mi_malloc(size_t);

@@ -34,6 +34,16 @@ struct { const void *start, *end, *index, *callbacks; unsigned zero, flags; } co
 '''
 
 
+class Table(unittest.TestCase):
+    def test_the_linkers_table_of_dlls(self):
+        row = 'Dll{{\n name: "{}",\n functions: List<String>.from([{}]),\n }},'
+        text = row.format('one.dll', '\n"first",\n"_second",\n') + row.format('api-ms-win-x-l1-2-0.dll', '"third"')
+        self.assertEqual(w.read_dlls(text), {'one.dll': ['first', '_second'], 'api-ms-win-x-l1-2-0.dll': ['third']})
+        for wrong in ('', row.format('one.dll', ''), text + 'Dll{ name: "two.dll", functions: names }', text + text):
+            with self.subTest(wrong), self.assertRaises(SystemExit):
+                w.read_dlls(wrong)
+
+
 class Objects(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(self.enterContext(TemporaryDirectory()))

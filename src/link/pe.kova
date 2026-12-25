@@ -1,0 +1,706 @@
+//! Windows executable writer for x86-64: what Kova's linker writes for a pure
+//! program, as `elf.kova` writes a static Linux one, from the same layout.
+//! The C library is a DLL on Windows as `libSystem` is on macOS: each C name
+//! no input defines is imported from the DLL whose list has it.
+//!
+//! The file: its headers in 1024 bytes, then a section for each segment of the
+//! layout, at a multiple of 512 of the file and a page of memory. `.rdata`
+//! has the read-only data, the PC table's rows, the functions Windows calls
+//! as a thread starts and ends, the directory of thread-local storage, the
+//! import tables, and the descriptions of the frames of Kova's code. `.text`
+//! has the code and, for each function called by its plain name, a jump
+//! through its import's slot, where `__imp_` names the slot itself. `.pdata`
+//! is the unwind table, of Kova's code and C's together, by address. `.data`
+//! ends with the template of thread-local storage and the zero-filled data.
+//! Last is `.reloc`: every absolute address, since Windows loads the image
+//! wherever it likes.
+//!
+//! Nothing says when it was made, and it has no table of symbols: Windows'
+//! debuggers read a file beside the image, not one in it.
+
+import std::mem
+import kova_compiler::abi
+import kova_compiler::target
+
+const PE_FILE_ALIGNMENT: u64 = 512
+// Room for the headers of 17 sections; there are five at most.
+const PE_HEADERS: u64 = 1024
+// Offsets in an image are 32 bits, and Windows loads none over 2 GiB.
+const PE_LIMIT: u64 = 0x8000_0000
+const PE_DIRECTORIES: usize = 16
+// `jmp [rip + slot]`, and two bytes that are never reached.
+const THUNK: [8]u8 = [0xff, 0x25, 0, 0, 0, 0, 0xcc, 0xcc]
+const TLS_DIRECTORY_SIZE: u64 = 40
+const UNWIND_ROW_SIZE: u64 = 12
+
+pub fn coff_format() Format {
+    var segments = List<SegmentSpec>.new()
+    segments->push(SegmentSpec{ classes: List<Class>.from([Class.ReadOnly]), .. })
+    segments->push(SegmentSpec{ classes: List<Class>.from([Class.Code]), .. })
+    segments->push(SegmentSpec{ classes: List<Class>.from([Class.Unwind]), optional: true })
+    segments->push(SegmentSpec{ classes: List<Class>.from([Class.Writable]), optional: true })
+    return Format{
+        segments: own segments,
+        base: 0x1_4000_0000,
+        apart: PE_FILE_ALIGNMENT,
+        tls: TlsModel.Template,
+        imports: true,
+        ..
+    }
+}
+
+// The section of each segment of the format: its name and what it holds.
+const PE_SECTIONS: [4]String = [".rdata", ".text", ".pdata", ".data"]
+const PE_FLAGS: [4]u32 = [COFF_READ_ONLY, COFF_CODE, COFF_READ_ONLY, COFF_DATA]
+
+// A function some code uses, and the layout's imports that name it: plainly,
+// or by its slot.
+struct UsedFunction {
+    name: String,
+    plain: ?u32,
+    slot: ?u32,
+}
+
+struct UsedDll {
+    name: String,
+    functions: List<UsedFunction>,
+}
+
+// What the image imports, in the order of `dlls`. A name that is in none is
+// an error, unless it needn't be defined.
+fn (lay: Layout).used_dlls(b: Bound, dlls: []Dll) List<UsedDll>!LinkError {
+    var found = List<bool>.filled(lay.imports.len(), false)
+    var out = List<UsedDll>.new()
+    for dll in dlls {
+        var functions = List<UsedFunction>.new()
+        for f in dll.functions {
+            let plain: ?u32 = lay.import_named(b, f, mut found)
+            let slot: ?u32 = lay.import_named(b, "__imp_${f}", mut found)
+            if plain != null || slot != null {
+                functions->push(UsedFunction{ name: f.clone(), plain: plain, slot: slot })
+            }
+        }
+        if functions.len() != 0 {
+            out->push(UsedDll{ name: dll.name.clone(), functions: own functions })
+        }
+    }
+    for i, import_ in lay.imports {
+        if !found[i] && !import_.weak {
+            return b.undefined(import_.name)
+        }
+    }
+    return out
+}
+
+// The import of the C name `name` that no DLL before had.
+fn (lay: Layout).import_named(b: Bound, name: String, found: mut []bool) ?u32 {
+    let id: ?u32 = b.names.find("C", name)
+    if id == null {
+        return null
+    }
+    let i: ?u32 = lay.import_index.get(id)
+    if i == null || found[usize(i)] {
+        return null
+    }
+    found[usize(i)] = true
+    return i
+}
+
+// The import tables, and where parts of them are from the image's start.
+struct ImportTables {
+    bytes: List<u8> = List<u8>.new(),
+    slots: [2]u64 = [0, 0],
+    directory: [2]u64 = [0, 0],
+}
+
+// The tables at `at` from the image's start: the slots the loader fills, for
+// each DLL those of its functions and a null; the same again, which says what
+// each is for; a row for each DLL and an empty one; the names. Their size is
+// the same at any place.
+fn import_tables(dlls: []UsedDll, at: u64) ImportTables {
+    if dlls.len() == 0 {
+        return ImportTables{ .. }
+    }
+    var count: usize = 0
+    for dll in dlls {
+        count += dll.functions.len() + 1
+    }
+    let rows: usize = 16 * count
+    var out = List<u8>.filled(rows + 20 * (dlls.len() + 1), 0)
+    let end = u64(out.len())
+    var slot: usize = 0
+    for k, dll in dlls {
+        let first = u64(8 * slot)
+        for f in dll.functions {
+            pad_align(mut out, 2)
+            // Where to look first in the DLL's own list, then the name.
+            let name = u64(out.len())
+            set32(mut out, 8 * slot, at + name)
+            set32(mut out, 8 * (count + slot), at + name)
+            out->append([0, 0])
+            out->append(f.name)
+            out->push(0)
+            slot += 1
+        }
+        slot += 1
+        let row: usize = rows + 20 * k
+        let name = u64(out.len())
+        set32(mut out, row, at + u64(8 * count) + first)
+        set32(mut out, row + 12, at + name)
+        set32(mut out, row + 16, at + first)
+        out->append(dll.name)
+        out->push(0)
+    }
+    pad_align(mut out, 8)
+    return ImportTables{
+        bytes: own out,
+        slots: [at, at + u64(8 * count)],
+        directory: [at + u64(rows), at + end],
+    }
+}
+
+// A row of the unwind table for Kova's code. Its description is at `info` of
+// `ImageFrames.infos`.
+struct FrameRow {
+    code: SectionRef,
+    start: u32,
+    end: u32,
+    info: u32,
+    // The row it is chained to, whose place its description ends with.
+    first: ?u32,
+}
+
+struct ImageFrames {
+    rows: List<FrameRow> = List<FrameRow>.new(),
+    infos: Win64Infos = Win64Infos{ .. },
+}
+
+// The unwind rows of the generated code that is kept.
+fn (linked: Linked).frames(l: Link) ImageFrames!LinkError {
+    var out = ImageFrames{ .. }
+    var e = abi::X86Encoder.new()
+    for fi in 0..<linked.bound.generated {
+        let o: ObjectRef = linked.bound.objects[usize(fi)].object
+        let made: ?List<Win64Row> = win64_rows(
+            l.sources[usize(o.source)].pool(),
+            l.sections(o),
+            l.fixups(o),
+            mut e,
+        )
+        if made == null {
+            return LinkError.InvalidImage
+        }
+        var places = List<?u32>.new()
+        for m in made {
+            if !linked.layout.placed(fi, m.section).live {
+                places->push(null)
+                continue
+            }
+            let info: u32
+            var first: ?u32 = null
+            if m.first == null {
+                info = out.infos->add(m.info)
+            } else {
+                first = places[usize(m.first)]
+                if first == null {
+                    return LinkError.InvalidImage
+                }
+                info = u32(out.infos.bytes.len())
+                out.infos.bytes->append(m.info[0..])
+                out.infos.bytes->append([12]u8.filled(0))
+            }
+            places->push(u32(out.rows.len()))
+            out.rows->push(
+                FrameRow{
+                    code: SectionRef{ object: fi, section: m.section },
+                    start: m.start,
+                    end: m.end,
+                    info: info,
+                    first: first,
+                },
+            )
+        }
+    }
+    return out
+}
+
+// `row` as the table has it, the descriptions being at `infos` from the
+// image's start.
+fn (lay: Layout).unwind_row(row: FrameRow, infos: u64) [3]u64 {
+    let code: Placed = lay.placed(row.code.object, row.code.section)
+    let at: u64 = lay.section_address(code, 0) - lay.format.base
+    return [at + u64(row.start), at + u64(row.end), infos + u64(row.info)]
+}
+
+fn put_unwind_row(out: mut List<u8>, at: usize, row: [3]u64) {
+    for k, x in row {
+        set32(mut out, at + 4 * k, x)
+    }
+}
+
+// Where the segment of `c` starts and ends, from the image's start.
+fn (lay: Layout).segment_range(c: Class) [2]u64 {
+    let seg: Segment = lay.segments[lay.segment_index(c) ?? 0]
+    let at: u64 = seg.addr - lay.format.base
+    return [at, at + seg.size]
+}
+
+// Sorts the unwind table by address, as Windows searches it, and checks that
+// it can: rows of code, none over another.
+fn (lay: mut Layout)->sort_unwind() !LinkError {
+    let k: usize = lay.segment_index(Class.Unwind) ?? 0
+    let code: [2]u64 = lay.segment_range(Class.Code)
+    let data: [2]u64 = lay.segment_range(Class.ReadOnly)
+    // A row is never of zeros that the file leaves out.
+    if (
+        lay.segments[k].size % UNWIND_ROW_SIZE != 0
+        || lay.segments[k].backed != lay.segments[k].size
+    ) {
+        return LinkError.InvalidImage
+    }
+    let bytes: mut List<u8> = mut lay.segments[k].bytes
+    var rows = List<[3]u64>.new()
+    for at in 0..<(bytes.len() / usize(UNWIND_ROW_SIZE)) {
+        var row: [3]u64 = [0, 0, 0]
+        for i in 0..<3 {
+            row[i] = u64(le32(bytes, 12 * at + 4 * i))
+        }
+        rows->push(row)
+    }
+    rows->sort_by(fn(x: [3]u64, y: [3]u64) bool {
+        return x[0] < y[0]
+    })
+    var from: u64 = code[0]
+    for i, row in rows {
+        if (
+            row[0] < from
+            || row[1] < row[0]
+            || row[1] > code[1]
+            || row[2] % 4 != 0
+            || row[2] < data[0]
+            || row[2] >= data[1]
+        ) {
+            return LinkError.InvalidImage
+        }
+        from = row[1]
+        put_unwind_row(mut bytes, 12 * i, row)
+    }
+}
+
+// The PE writer's say over the fixups `fill` applies: a name of a DLL's is
+// bound to its jump or slot, and an absolute address is noted for the loader,
+// which adds how far from its base it put the image.
+struct PeFixups implements FixupWriter {
+    // Each import's address, null where no DLL has it and it needn't be.
+    imports: List<?u64> = List<?u64>.new(),
+    // Absolute addresses, from the image's start.
+    pointers: List<u64> = List<u64>.new(),
+    // Loads from a slot of a table the image doesn't have, as their field's
+    // offset in the code: each becomes the address it would load.
+    loads: List<u64> = List<u64>.new(),
+}
+
+pub fn (w: mut PeFixups)->fixup(
+    lay: Layout,
+    l: Link,
+    b: Bound,
+    field: Field,
+) FixupAction!LinkError {
+    var to = RelocationTarget{ binding: abi::FileBinding.WeakZero, addend: field.rel.addend }
+    // Whether it moves with the image.
+    var moves = true
+    match field.value {
+        Value.Undefined, Value.WeakZero => {
+            let i: ?u32 = lay.import_of(b, field.ref)
+            let address: ?u64
+            if i != null {
+                address = w.imports[usize(i)]
+            } else {
+                address = null
+            }
+            if address != null {
+                to.binding = abi::FileBinding.Address{ address: address }
+            } else {
+                moves = false
+            }
+        }
+        Value.Synthetic => {
+            // At the address 0 it would be a wrong image.
+            if lay.boundary(field.value.boundary) == null {
+                return LinkError.InvalidImage
+            }
+            to = lay.relocation_target(l, b, field.value, field.rel)
+        }
+        Value.Absolute => {
+            to = lay.relocation_target(l, b, field.value, field.rel)
+            moves = false
+        }
+        _ => to = lay.relocation_target(l, b, field.value, field.rel)
+    }
+    var kind: ?abi::X86Fixup = abi::X86Fixup.from_tag(field.rel.kind)
+    if kind == null {
+        return LinkError.UnsupportedFixup
+    }
+    match kind {
+        abi::X86Fixup.Abs64 => {
+            if moves {
+                w.pointers->push(field.place - lay.format.base)
+            }
+        }
+        abi::X86Fixup.Plt32 => kind = abi::X86Fixup.Rel32
+        abi::X86Fixup.GotPc32 => {
+            if field.rel.addend != -4 || lay.segment_index(Class.Code) != field.segment {
+                return LinkError.UnsupportedFixup
+            }
+            w.loads->push(field.at)
+            kind = abi::X86Fixup.Rel32
+        }
+        _ => {}
+    }
+    return FixupAction.Encode{
+        kind: kind.tag(),
+        binding: to.binding,
+        addend: to.addend,
+        instruction: null,
+    }
+}
+
+// The table of the addresses at `pointers`, for each page that has some: the
+// page, the block's size, then a word for each address, an even number.
+fn pe_relocations(pointers: mut List<u64>) List<u8> {
+    pointers->sort()
+    var out = List<u8>.new()
+    var i: usize = 0
+    for i < pointers.len() {
+        let page: u64 = pointers[i] / 4096
+        let start: usize = out.len()
+        push32(mut out, 4096 * page)
+        push32(mut out, 0)
+        for i < pointers.len() && pointers[i] / 4096 == page {
+            push16(mut out, 0xa000 | (pointers[i] % 4096))  // 64 bits
+            i += 1
+        }
+        pad_align(mut out, 4)
+        let size = u64(out.len() - start)
+        set32(mut out, start + 4, size)
+    }
+    // An image without a table can't be moved: one that says nothing.
+    if out.len() == 0 {
+        for x in [_]u64([0x1000, 12, 0]) {
+            push32(mut out, x)
+        }
+    }
+    return out
+}
+
+// A section of the file.
+struct PeSection {
+    name: String,
+    flags: u32,
+    // From the image's start.
+    address: u64,
+    size: u64,
+    file: u64,
+    bytes: List<u8>,
+}
+
+fn (s: PeSection).file_size() u64 {
+    return align_forward(u64(s.bytes.len()), PE_FILE_ALIGNMENT)
+}
+
+fn too_large() LinkError {
+    return LinkError.UnsupportedInput{ what: "an image over 2 GiB, which Windows doesn't load" }
+}
+
+// The executable of `l`'s program for Windows, whose imports are of `dlls`; or
+// the issue that declines it, or the fault in its inputs.
+pub fn (l: mut Link)->write_pe(rows: mut Placement, dlls: []Dll) List<u8>!LinkError {
+    var linked: Linked = try l->keep(coff_format(), mut rows)
+    if linked.layout.arch != target::Arch.X8664 {
+        return LinkError.UnsupportedObject
+    }
+    let used: List<UsedDll> = try linked.layout.used_dlls(linked.bound, dlls)
+    var frames: ImageFrames = try linked.frames(l)
+    var thunks: u64 = 0
+    for dll in used {
+        for f in dll.functions {
+            thunks += u64(f.plain != null)
+        }
+    }
+    let threads: bool = (
+        linked.layout.tls != null
+        || linked.layout.thread_callbacks.len() != 0
+        || linked.layout.names_boundary[Boundary.TlsIndex.index()]
+        || linked.layout.names_boundary[Boundary.TlsDirectory.index()]
+    )
+    // After the read-only data: the null that ends the callbacks and the
+    // directory of thread-local storage, the import tables, the descriptions.
+    let imports_at: u64
+    if threads {
+        imports_at = 8 + TLS_DIRECTORY_SIZE
+        linked.layout.reserved[Class.Writable.index()] = Reserve{ size: 4, alignment: 4, .. }
+    } else {
+        imports_at = 0
+    }
+    let infos_at: u64 = imports_at + u64(import_tables(used, 0).bytes.len())
+    linked.layout.reserved[Class.ReadOnly.index()] = Reserve{
+        size: infos_at + u64(frames.infos.bytes.len()),
+        alignment: 8,
+        ..
+    }
+    linked.layout.reserved[Class.Code.index()] = Reserve{
+        size: u64(THUNK.len()) * thunks,
+        alignment: 8,
+        ..
+    }
+    linked.layout.reserved[Class.Unwind.index()] = Reserve{
+        size: UNWIND_ROW_SIZE * u64(frames.rows.len()),
+        alignment: 4,
+        ..
+    }
+    try linked.layout->arrange(l, linked.bound, PE_HEADERS)
+    let base: u64 = linked.layout.format.base
+    for seg in linked.layout.segments {
+        if seg.present && (seg.size > PE_LIMIT || seg.addr - base > PE_LIMIT - seg.size) {
+            return too_large()
+        }
+        // Sections follow each other page by page, so none can ask for more.
+        if seg.alignment > linked.layout.page {
+            return LinkError.UnsupportedInput{ what: "data aligned to more than a page of 4 KiB" }
+        }
+    }
+    let ro: usize = linked.layout.segment_index(Class.ReadOnly) ?? 0
+    let reserve: u64 = linked.layout.reserved[Class.ReadOnly.index()].offset
+    // From the image's start.
+    let tail: u64 = linked.layout.reserve_address(Class.ReadOnly) - base
+    if threads {
+        linked.layout->set_boundary(
+            Boundary.TlsIndex,
+            linked.layout.reserved[Class.Writable.index()].offset,
+        )
+        linked.layout->set_boundary(Boundary.TlsDirectory, reserve + 8)
+    }
+    if linked.layout.boundary(Boundary.PcStart) == null {
+        // An empty table, in reach of the code that names it.
+        linked.layout->set_boundary(Boundary.PcStart, 0)
+        linked.layout->set_boundary(Boundary.PcEnd, 0)
+    }
+
+    let tables: ImportTables = import_tables(used, tail + imports_at)
+    var w = PeFixups{ imports: List<?u64>.filled(linked.layout.imports.len(), null), .. }
+    linked.layout->allocate()
+    let text: usize = linked.layout.segment_index(Class.Code) ?? 0
+    var slot: u64 = base + tables.slots[0]
+    var thunk: u64 = linked.layout.reserve_address(Class.Code)
+    for dll in used {
+        for f in dll.functions {
+            if f.slot != null {
+                w.imports[usize(f.slot)] = slot
+            }
+            if f.plain != null {
+                w.imports[usize(f.plain)] = thunk
+                let at = usize(thunk - linked.layout.segments[text].addr)
+                linked.layout.segments[text].bytes[at..<(at + THUNK.len())] = THUNK
+                // From the end of the jump. The slots come before the code.
+                let distance: u32 = u32.wrap(slot -% (thunk + 6))
+                set32(mut linked.layout.segments[text].bytes, at + 2, u64(distance))
+                thunk += u64(THUNK.len())
+            }
+            slot += 8
+        }
+        slot += 8
+    }
+    try linked.layout->fill(l, linked.bound, mut w)
+    rows->placed(l, linked.bound, linked.layout)
+    for at in w.loads {
+        // `mov r, [rip + slot]` as `lea r, [rip + address]`.
+        let code: mut List<u8> = mut linked.layout.segments[text].bytes
+        if at < 2 || code[usize(at) - 2] != 0x8b {
+            return LinkError.UnsupportedFixup
+        }
+        code[usize(at) - 2] = 0x8d
+    }
+
+    let infos: u64 = tail + infos_at
+    let unwind_at = usize(linked.layout.reserved[Class.Unwind.index()].offset)
+    let unwind: usize = linked.layout.segment_index(Class.Unwind) ?? 0
+    for i, row in frames.rows {
+        if row.first != null {
+            let first: [3]u64 = linked.layout.unwind_row(frames.rows[usize(row.first)], infos)
+            put_unwind_row(mut frames.infos.bytes, usize(row.info) + 4, first)
+        }
+        let made: [3]u64 = linked.layout.unwind_row(row, infos)
+        put_unwind_row(mut linked.layout.segments[unwind].bytes, unwind_at + 12 * i, made)
+    }
+    if linked.layout.segments[unwind].present {
+        try linked.layout->sort_unwind()
+    }
+    var added = List<u8>.new()
+    if threads {
+        added->append(linked.layout.tls_directory(base + tail))
+        for k in 0..<4 {
+            w.pointers->push(tail + 8 + u64(8 * k))
+        }
+    }
+    added->append(own tables.bytes)
+    added->append(own frames.infos.bytes)
+    linked.layout.segments[ro].bytes[usize(reserve)..<(usize(reserve) + added.len())] = added
+
+    var sections = List<PeSection>.new()
+    for k, seg in mut linked.layout.segments {
+        if seg.present && seg.size != 0 {
+            sections->push(
+                PeSection{
+                    name: PE_SECTIONS[k].clone(),
+                    flags: PE_FLAGS[k],
+                    address: seg.addr - base,
+                    size: seg.size,
+                    file: seg.file,
+                    bytes: mem::replace(mut seg.bytes, List<u8>.new()),
+                },
+            )
+        }
+    }
+    var directories = List<[2]u64>.filled(PE_DIRECTORIES, [0, 0])
+    directories[1] = [tables.directory[0], tables.directory[1] - tables.directory[0]]
+    directories[12] = [tables.slots[0], tables.slots[1] - tables.slots[0]]
+    if linked.layout.segments[unwind].present {
+        let seg: Segment = linked.layout.segments[unwind]
+        directories[3] = [seg.addr - base, seg.size]
+    }
+    if threads {
+        directories[9] = [tail + 8, TLS_DIRECTORY_SIZE]
+    }
+    let relocations: List<u8> = pe_relocations(mut w.pointers)
+    let last: PeSection = sections[sections.len() - 1]
+    let at: u64 = align_forward(last.address + last.size, linked.layout.page)
+    directories[5] = [at, u64(relocations.len())]
+    if at + u64(relocations.len()) > PE_LIMIT - linked.layout.page {
+        return too_large()
+    }
+    sections->push(
+        PeSection{
+            name: ".reloc",
+            // Needn't stay in memory.
+            flags: COFF_READ_ONLY | COFF_DISCARDABLE,
+            address: at,
+            size: u64(relocations.len()),
+            file: last.file + last.file_size(),
+            bytes: own relocations,
+        },
+    )
+    return pe_file(sections, directories, (try linked.entry_address(l)) - base, base)
+}
+
+// The end of the thread callbacks and the directory of thread-local storage,
+// at the address `at`.
+fn (lay: Layout).tls_directory(at: u64) List<u8> {
+    let data: u64 = lay.segments[lay.segment_index(Class.Writable) ?? 0].addr
+    let index: u64 = lay.reserve_address(Class.Writable)
+    let tls: Tls = lay.tls ?? Tls{ offset: index - data, .. }
+    let callbacks: u64
+    if lay.thread_callbacks.len() != 0 {
+        let first: SectionRef = lay.thread_callbacks[0]
+        callbacks = lay.section_address(lay.placed(first.object, first.section), 0)
+    } else {
+        callbacks = at
+    }
+    var out = List<u8>.new()
+    push64(mut out, 0)
+    push64(mut out, data + tls.offset)
+    // Its zero-filled end is part of the template, which the loader copies
+    // from memory.
+    push64(mut out, data + tls.offset + tls.size)
+    push64(mut out, index)
+    push64(mut out, callbacks)
+    push32(mut out, 0)
+    push32(mut out, (trailing_zero_bits(tls.alignment) + 1) << 20)
+    return out
+}
+
+// The file of `sections`, whose program starts at `entry` from the image's
+// start.
+fn pe_file(sections: []PeSection, directories: [][2]u64, entry: u64, base: u64) List<u8> {
+    // The sizes of the code and of the other data, and where the code starts.
+    var code: u64 = 0
+    var data: u64 = 0
+    var code_at: u64 = 0
+    for s in sections {
+        if s.flags == COFF_CODE {
+            code += s.file_size()
+            code_at = s.address
+        } else {
+            data += s.file_size()
+        }
+    }
+    let last: PeSection = sections[sections.len() - 1]
+    var out = List<u8>.from(['M', 'Z'])
+    pad_to(mut out, 0x3c)
+    push32(mut out, 0x40)  // where the header is
+    out->append(['P', 'E', 0, 0])
+    push16(mut out, u64(COFF_X86_64))
+    push16(mut out, u64(sections.len()))
+    for _ in 0..<3 {
+        push32(mut out, 0)  // time, symbols, their count
+    }
+    push16(mut out, u64(112 + 8 * PE_DIRECTORIES))
+    push16(mut out, 0x22)  // an executable, for addresses past 2 GiB
+    push16(mut out, 0x20b)  // 64 bits
+    out->append([14, 0])  // the linker's version, as LLVM's says it
+    for x in [code, data, 0, entry, code_at] {
+        push32(mut out, x)
+    }
+    push64(mut out, base)
+    push32(mut out, 4096)
+    push32(mut out, PE_FILE_ALIGNMENT)
+    // The oldest system: 6.0. From 6.3 on, Windows refuses an image without a
+    // load configuration.
+    for x in [_]u64([6, 0, 0, 0, 6, 0, 0, 0]) {
+        push16(mut out, x)
+    }
+    push32(mut out, align_forward(last.address + last.size, 4096))
+    push32(mut out, PE_HEADERS)
+    push32(mut out, 0)  // checksum: only a driver's is read
+    push16(mut out, 3)  // a console program
+    // Loaded at a random address of all 64 bits; data doesn't run; no help for
+    // programs older than remote desktops.
+    push16(mut out, 0x8160)
+    // The main thread's stack, as large as on Linux, and the C heap: how much
+    // address space, and how much of it from the start.
+    for x in [_]u64([8 << 20, 4096, 1 << 20, 4096]) {
+        push64(mut out, x)
+    }
+    push32(mut out, 0)
+    push32(mut out, u64(PE_DIRECTORIES))
+    for d in directories {
+        push32(mut out, d[0])
+        push32(mut out, d[1])
+    }
+    for s in sections {
+        out->append(s.name)
+        for _ in s.name.len()..<8 {
+            out->push(0)
+        }
+        push32(mut out, s.size)
+        push32(mut out, s.address)
+        push32(mut out, s.file_size())
+        if s.bytes.len() == 0 {
+            push32(mut out, 0)
+        } else {
+            push32(mut out, s.file)
+        }
+        for _ in 0..<3 {
+            push32(mut out, 0)  // relocations, line numbers, their counts
+        }
+        push32(mut out, u64(s.flags))
+    }
+    for s in sections {
+        if s.bytes.len() != 0 {
+            pad_to(mut out, s.file)
+            out->append(s.bytes[0..])
+        }
+    }
+    let end: u64 = align_forward(u64(out.len()), PE_FILE_ALIGNMENT)
+    pad_to(mut out, end)
+    return out
+}

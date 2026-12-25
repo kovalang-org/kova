@@ -111,3 +111,173 @@ fn win64_chained(first: []u8) [4]u8 {
 fn makes_win64_frame(code: []u8) bool {
     return code.starts_with(WIN64_FRAME)
 }
+
+// A row of the table: code of a fragment that a frame covers.
+struct Win64Row {
+    // The section of code, and the row's start and end in it.
+    section: u32,
+    start: u32,
+    end: u32,
+    // The frame's description; or, for more code of the frame of row `first`,
+    // what comes before that row in this one's.
+    info: List<u8>,
+    first: ?u32 = null,
+}
+
+// The rows of a fragment's code, of one section after another in order; or
+// null if its frames aren't as its code says. Its bytes are in `pool`.
+fn win64_rows(
+    pool: []u8,
+    sections: []image::Section,
+    fixups: []image::Fixup,
+    e: mut abi::X86Encoder,
+) ?List<Win64Row> {
+    var frames = List<image::Frame>.new()
+    for s in sections {
+        if s.permissions == image::Permissions.Frames {
+            let read: List<image::Frame>!image::WireError = image::read_frames(s.bytes.view(pool))
+            if read.error != null {
+                return null
+            }
+            frames = own read
+        }
+    }
+    if !check_frames(pool, sections, fixups, frames) {
+        return null
+    }
+    var rows = List<Win64Row>.new()
+    if frames.len() == 0 {
+        return rows
+    }
+    // Each frame's first row, which the rows of its other code are chained to.
+    var firsts = List<u32>.new()
+    var from: u64 = 0
+    for i, s in sections {
+        if s.permissions != image::Permissions.Code {
+            continue
+        }
+        let code: []u8 = s.bytes.view(pool)
+        let to: u64 = from + u64(code.len())
+        for k, frame in frames {
+            let start: u64 = math::max(u64(frame.start), from)
+            let end: u64 = math::min(u64(frame.end), to)
+            if start >= end {
+                continue
+            }
+            var row = Win64Row{
+                section: u32(i),
+                start: u32(start - from),
+                end: u32(end - from),
+                info: List<u8>.new(),
+                ..
+            }
+            if u64(frame.start) >= from {
+                // The saves' places are given as in the first section.
+                if from != 0 && frame.saves.len() != 0 {
+                    return null
+                }
+                let at = image::Frame{ start: row.start, end: row.end, saves: frame.saves.clone() }
+                let info: ?List<u8> = win64_unwind(at, code, mut e)
+                if info == null {
+                    return null
+                }
+                row.info = own info
+                firsts->push(u32(rows.len()))
+            } else {
+                row.first = firsts[k]
+                row.info->append(win64_chained(rows[usize(firsts[k])].info))
+            }
+            rows->push(own row)
+        }
+        from = to
+    }
+    if u64(frames[frames.len() - 1].end) > from {
+        return null
+    }
+    return rows
+}
+
+// Descriptions, each different one once: many frames are alike.
+struct Win64Infos {
+    bytes: List<u8> = List<u8>.new(),
+    known: Map<String, u32> = Map<String, u32>.new(),
+}
+
+// Where `info` is in the bytes.
+fn (all: mut Win64Infos)->add(info: []u8) u32 {
+    let known: ?u32 = all.known.get(String.over(info))
+    if known != null {
+        return known
+    }
+    let at = u32(all.bytes.len())
+    all.known->put(String.over(info).clone(), at)
+    all.bytes->append(info)
+    return at
+}
+
+// What a frame that no row tells of would show in the code: it starts with one,
+// or calls outside every frame, where the stack isn't aligned for a call.
+// Whether the code is free of both.
+fn check_frames(
+    pool: []u8,
+    sections: []image::Section,
+    fixups: []image::Fixup,
+    frames: []image::Frame,
+) bool {
+    if sections.len() == 0 {
+        return true
+    }
+    var last: u32 = 0
+    for frame in frames {
+        if frame.start < last || frame.end <= frame.start {
+            return false
+        }
+        last = frame.end
+    }
+    let whole: bool = frames.len() != 0 && frames[0].start == 0
+    if (
+        sections[0].permissions == image::Permissions.Code
+        && makes_win64_frame(sections[0].bytes.view(pool)) != whole
+    ) {
+        return false
+    }
+    for fix in fixups {
+        if usize(fix.section) >= sections.len() {
+            return false
+        }
+        let s: image::Section = sections[usize(fix.section)]
+        let relative: bool = (
+            fix.kind == abi::X86Fixup.Rel32.tag() || fix.kind == abi::X86Fixup.Plt32.tag()
+        )
+        if s.permissions != image::Permissions.Code || !relative {
+            continue
+        }
+        // Of the instructions that end with a displacement, only a call has this
+        // byte before it.
+        if fix.offset == 0 || fix.offset > u64(s.bytes.len) {
+            return false
+        }
+        if s.bytes.view(pool)[usize(fix.offset) - 1] != 0xe8 {
+            continue
+        }
+        // Where it returns to is in the same code: an unwinder looks up that
+        // address, so a call can't be the last of what a row covers.
+        if u64(s.bytes.len) - fix.offset <= 4 {
+            return false
+        }
+        var at: u64 = fix.offset
+        for before in sections[..<usize(fix.section)] {
+            if before.permissions == image::Permissions.Code {
+                at += u64(before.bytes.len)
+            }
+        }
+        var within = false
+        for frame in frames {
+            within = within || (u64(frame.start) < at && at + 4 < u64(frame.end))
+        }
+        if !within {
+            return false
+        }
+    }
+    return true
+}

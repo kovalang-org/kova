@@ -14,6 +14,7 @@
 
 import std
 import std::math
+import std::mem
 import kova_compiler::abi
 import kova_compiler::image
 import kova_compiler::target
@@ -87,6 +88,10 @@ pub struct Format {
     // Whether each segment starts a page of the file, as of memory (Mach-O),
     // rather than wherever the one before ends (ELF).
     pub whole_pages: bool = false,
+    // In a file where no segment holds the headers (PE): each segment starts at
+    // a multiple of this after them, and in memory at a page of its own. 0 in
+    // the others.
+    pub apart: u64 = 0,
     // Whether read-only data holding pointers is `Relro`, else `ReadOnly`.
     pub relro: bool = false,
     pub tls: TlsModel = TlsModel.ThreadPointer,
@@ -103,25 +108,6 @@ pub fn elf_format() Format {
     segments->push(SegmentSpec{ classes: List<Class>.from([Class.Code]), .. })
     segments->push(SegmentSpec{ classes: List<Class>.from([Class.Writable]), optional: true })
     return Format{ segments: own segments, base: 0x400000, .. }
-}
-
-// An executable for Windows: its headers and read-only data, code, unwind
-// table and writable data, each a section of its file. No writer makes one
-// yet: it has the thread callbacks to place and the unwind rows to sort.
-pub fn coff_format() Format {
-    var segments = List<SegmentSpec>.new()
-    segments->push(SegmentSpec{ classes: List<Class>.from([Class.ReadOnly]), .. })
-    segments->push(SegmentSpec{ classes: List<Class>.from([Class.Code]), .. })
-    segments->push(SegmentSpec{ classes: List<Class>.from([Class.Unwind]), optional: true })
-    segments->push(SegmentSpec{ classes: List<Class>.from([Class.Writable]), optional: true })
-    return Format{
-        segments: own segments,
-        base: 0x1_4000_0000,
-        whole_pages: true,
-        tls: TlsModel.Template,
-        imports: true,
-        ..
-    }
 }
 
 pub const NO_FIXUP: u32 = u32.MAX
@@ -237,6 +223,8 @@ pub struct Layout {
     has_boundary: [9]bool = [false, false, false, false, false, false, false, false, false],
     // Whether a live body has a PC-table row.
     pc_rows: bool = false,
+    // Whether a live fixup names each boundary.
+    names_boundary: [9]bool = [false, false, false, false, false, false, false, false, false],
     pub imports: List<Import> = List<Import>.new(),
     import_index: Map<u32, u32> = Map<u32, u32>.new(),
 }
@@ -444,8 +432,14 @@ fn Layout.build(l: Link, b: Bound, entry: SymbolRef, format: own Format) Layout!
                         class = Class.Unwind
                     }
                 }
-                // Of a target whose loader has unwind tables.
-                image::Permissions.Frames => return LinkError.UnsupportedObject
+                // For the writer of a file that has unwind tables, to make
+                // them of: no part of the image itself.
+                image::Permissions.Frames => {
+                    if machine.target.object_format() != target::ObjectFormat.Coff {
+                        return LinkError.UnsupportedObject
+                    }
+                    continue
+                }
             }
             lay.sections_placed[base + si].class = class
             if b.discarded(u32(fi), u32(si)) {
@@ -552,7 +546,8 @@ fn (lay: mut Layout)->visit(
                 }
                 try lay->mark_target(l, b, mut queue, dest, rel, s.permissions)
             }
-            Value.Absolute, Value.Synthetic => {}
+            Value.Absolute => {}
+            Value.Synthetic => lay.names_boundary[value.boundary.index()] = true
             Value.WeakZero => {
                 if lay.format.imports {
                     let name: u32 = b.symbol_name(ref.object, rel.symbol)
@@ -627,6 +622,19 @@ fn (lay: mut Layout)->add_import(name: u32, weak: bool) {
     }
     lay.import_index->put(name, u32(lay.imports.len()))
     lay.imports->push(Import{ name: name, weak: weak })
+}
+
+// The import a fixup names, where it names no definition.
+fn (lay: Layout).import_of(b: Bound, ref: SymbolRef) ?u32 {
+    let name: u32 = b.symbol_name(ref.object, ref.symbol)
+    if name == NO_NAME {
+        return null
+    }
+    return lay.import_index.get(name)
+}
+
+fn (lay: Layout).reserve_address(c: Class) u64 {
+    return lay.segments[lay.segment_index(c) ?? 0].addr + lay.reserved[c.index()].offset
 }
 
 fn (lay: mut Layout)->mark(queue: mut List<SectionRef>, ref: SectionRef) {
@@ -756,51 +764,56 @@ fn (l: Link).array_priority(b: Bound, ref: SectionRef) u32 {
     return u32(p)
 }
 
+// Places the sections of an array of pointers one after another, by their
+// priorities, and returns them in that order.
+fn (lay: mut Layout)->place_array(
+    l: Link,
+    b: Bound,
+    k: usize,
+    list: own List<SectionRef>,
+    permissions: image::Permissions,
+) List<SectionRef>!LinkError {
+    if list.len() == 0 {
+        return list
+    }
+    // Stable within a priority.
+    list->sort_by(fn(x: SectionRef, y: SectionRef) bool {
+        return l.array_priority(b, x) < l.array_priority(b, y)
+    })
+    lay.segments[k].size = try align_up(lay.segments[k].size, 8)
+    for ref in list {
+        let s: image::Section = l.sections(b.objects[usize(ref.object)].object)[usize(ref.section)]
+        let pi: usize = lay.placed_index(ref.object, ref.section)
+        let p: Placed = lay.sections_placed[pi]
+        if (
+            s.permissions != permissions
+            || s.storage != image::Storage.Ordinary
+            || alignment_of(s) > 8
+            || p.size % 8 != 0
+            || p.backed != p.size
+        ) {
+            return LinkError.InvalidImage
+        }
+        try lay->place(k, pi, 8)
+    }
+    return list
+}
+
 fn (lay: mut Layout)->place_arrays(l: Link, b: Bound, k: usize) !LinkError {
-    for kind in 0..<2 {
-        var list = List<SectionRef>.new()
-        if kind == 0 {
-            list->append(lay.init_arrays[0..])
-        } else {
-            list->append(lay.fini_arrays[0..])
-        }
-        if list.len() == 0 {
-            continue
-        }
-        // Stable within a priority.
-        list->sort_by(fn(x: SectionRef, y: SectionRef) bool {
-            return l.array_priority(b, x) < l.array_priority(b, y)
-        })
-        lay.segments[k].size = try align_up(lay.segments[k].size, 8)
-        if kind == 0 {
-            lay->set_boundary(Boundary.InitStart, lay.segments[k].size)
-        } else {
-            lay->set_boundary(Boundary.FiniStart, lay.segments[k].size)
-        }
-        for ref in list {
-            let s: image::Section = (
-                l.sections(b.objects[usize(ref.object)].object)[usize(ref.section)]
-            )
-            let pi: usize = lay.placed_index(ref.object, ref.section)
-            let p: Placed = lay.sections_placed[pi]
-            if (
-                s.permissions != image::Permissions.Writable
-                || s.storage != image::Storage.Ordinary
-                || alignment_of(s) > 8
-                || p.size % 8 != 0
-                || p.backed != p.size
-            ) {
-                return LinkError.InvalidImage
-            }
-            try lay->place(k, pi, 8)
-        }
-        if kind == 0 {
-            lay.init_arrays = own list
-            lay->set_boundary(Boundary.InitEnd, lay.segments[k].size)
-        } else {
-            lay.fini_arrays = own list
-            lay->set_boundary(Boundary.FiniEnd, lay.segments[k].size)
-        }
+    let writable = image::Permissions.Writable
+    if lay.init_arrays.len() != 0 {
+        let start: u64 = try align_up(lay.segments[k].size, 8)
+        let list: List<SectionRef> = mem::replace(mut lay.init_arrays, List<SectionRef>.new())
+        lay.init_arrays = try lay->place_array(l, b, k, own list, writable)
+        lay->set_boundary(Boundary.InitStart, start)
+        lay->set_boundary(Boundary.InitEnd, lay.segments[k].size)
+    }
+    if lay.fini_arrays.len() != 0 {
+        let start: u64 = try align_up(lay.segments[k].size, 8)
+        let list: List<SectionRef> = mem::replace(mut lay.fini_arrays, List<SectionRef>.new())
+        lay.fini_arrays = try lay->place_array(l, b, k, own list, writable)
+        lay->set_boundary(Boundary.FiniStart, start)
+        lay->set_boundary(Boundary.FiniEnd, lay.segments[k].size)
     }
 }
 
@@ -850,10 +863,6 @@ fn (lay: mut Layout)->place_tls(l: Link, b: Bound, k: usize) !LinkError {
 // after `headers` bytes at the start of the first, and each class's reserve
 // after it.
 pub fn (lay: mut Layout)->arrange(l: Link, b: Bound, headers: u64) !LinkError {
-    // Of a target whose writer places them.
-    if lay.thread_callbacks.len() != 0 {
-        return LinkError.UnsupportedObject
-    }
     for fi in 0..<b.objects.len() {
         let sections: []image::Section = l.sections(b.objects[fi].object)
         for si, s in sections {
@@ -869,9 +878,16 @@ pub fn (lay: mut Layout)->arrange(l: Link, b: Bound, headers: u64) !LinkError {
             }
         }
     }
+    lay->set_boundary(Boundary.Header, 0)
+    let apart: u64 = lay.format.apart
     var file: u64 = 0
     var addr: u64 = lay.format.base
-    var first = true
+    if apart != 0 {
+        lay.headers = headers
+        file = headers
+        addr = try add(addr, headers)
+    }
+    var first: bool = apart == 0
     for k in 0..<lay.segments.len() {
         if !lay.segments[k].present {
             continue
@@ -883,7 +899,6 @@ pub fn (lay: mut Layout)->arrange(l: Link, b: Bound, headers: u64) !LinkError {
             if !has_class(classes, Class.ReadOnly) {
                 return LinkError.InvalidImage
             }
-            lay->set_boundary(Boundary.Header, 0)
             lay.segments[k].size = headers
             lay.segments[k].backed = headers
             first = false
@@ -954,6 +969,20 @@ pub fn (lay: mut Layout)->arrange(l: Link, b: Bound, headers: u64) !LinkError {
                     }
                     lay->set_boundary(Boundary.PcEnd, lay.segments[k].size)
                 }
+                // Last of the class, so that a reserve can end them.
+                if c == Class.ReadOnly {
+                    let list: List<SectionRef> = mem::replace(
+                        mut lay.thread_callbacks,
+                        List<SectionRef>.new(),
+                    )
+                    lay.thread_callbacks = try lay->place_array(
+                        l,
+                        b,
+                        k,
+                        own list,
+                        image::Permissions.ReadOnly,
+                    )
+                }
                 let r: Reserve = lay.reserved[c.index()]
                 if r.size != 0 {
                     lay.segments[k].alignment = max(lay.segments[k].alignment, r.alignment)
@@ -967,7 +996,12 @@ pub fn (lay: mut Layout)->arrange(l: Link, b: Bound, headers: u64) !LinkError {
         }
         let seg: mut Segment = mut lay.segments[k]
         let load_alignment: u64 = max(lay.page, seg.alignment)
-        if lay.format.whole_pages {
+        if apart != 0 {
+            seg.file = try align_up(file, apart)
+            seg.addr = try align_up(addr, load_alignment)
+            file = try add(seg.file, seg.backed)
+            addr = try add(seg.addr, seg.size)
+        } else if lay.format.whole_pages {
             seg.file = try align_up(file, load_alignment)
             seg.addr = try align_up(addr, load_alignment)
             file = try add(seg.file, try align_up(seg.backed, load_alignment))
@@ -999,6 +1033,15 @@ fn has_class(classes: []Class, c: Class) bool {
     return false
 }
 
+// The entry's address, once it is placed.
+fn (linked: Linked).entry_address(l: Link) u64!LinkError {
+    let entry: abi::FileBinding = linked.layout.address(l, linked.bound, linked.entry)
+    match entry {
+        abi::FileBinding.Address => return entry.address
+        _ => return LinkError.InvalidImage
+    }
+}
+
 // Zeroes every present segment's file bytes.
 pub fn (lay: mut Layout)->allocate() {
     for k in 0..<lay.segments.len() {
@@ -1021,14 +1064,14 @@ pub fn (lay: Layout).address(l: Link, b: Bound, value: Value) abi::FileBinding {
         Value.Absolute => return abi::FileBinding.Address{ address: value.value }
         Value.Synthetic => {
             let c: Class
-            if (
-                value.boundary == Boundary.PcStart
-                || value.boundary == Boundary.PcEnd
-                || value.boundary == Boundary.Header
-            ) {
-                c = Class.ReadOnly
-            } else {
-                c = Class.Writable
+            match value.boundary {
+                Boundary.Header => return abi::FileBinding.Address{ address: lay.format.base }
+                Boundary.PcStart, Boundary.PcEnd, Boundary.TlsDirectory => c = Class.ReadOnly
+                Boundary.InitStart,
+                Boundary.InitEnd,
+                Boundary.FiniStart,
+                Boundary.FiniEnd,
+                Boundary.TlsIndex => c = Class.Writable
             }
             let offset: ?u64 = lay.boundary(value.boundary)
             if offset == null {
