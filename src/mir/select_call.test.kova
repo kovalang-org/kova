@@ -51,6 +51,7 @@ fn (m: Func).calls_text() String {
             Op.StackArg => out->append("stack ${i.op.offset}\n")
             Op.ForeignCall => out->append("C ${uses}\n")
             Op.Call => out->append("Kova ${uses}\n")
+            Op.RuntimeCall => out->append("entry ${uses}\n")
             _ => {}
         }
     }
@@ -138,4 +139,130 @@ test "a C call follows the target's convention, and a Kova call the one x86-64 h
     let win: Func = select_calls(abi::Convention.Win64)
     testing::expect(win.calls_text() == "stack 32\nC rcx xmm1 r8 r9\nKova rdi xmm0 rsi\n")
     testing::expect(win.outgoing == 40)
+}
+
+// A body whose last input is its site, by `convention` for C.
+fn select_one(
+    convention: abi::Convention,
+    x: core::Prototypes,
+    g: core::Graph,
+    p: core::Payloads,
+    values: usize,
+) Func {
+    var s = Selector.new()
+    var m = Func.new()
+    let rules: Rules = Isa.X8664.rules_of(convention)
+    s->select(g, p, indexed(g, p, u32(values)), x, 0, [], rules, Options{ .. }, [], mut m)
+    m.expect_allocates()
+    return m
+}
+
+// A C call of `(i64, ... f64, i64, f64, f64)`: the fifth argument is on the stack.
+fn select_variadic(convention: abi::Convention) Func {
+    var x = core::Prototypes.new()
+    x.lanes->append([core::WORD, Lane.F64, core::WORD, Lane.F64, Lane.F64, Lane.Ptr])
+    let inputs = core::Run<Lane>{ start: 0, count: 5 }
+    x.rows->push(core::Shape{ params: inputs, result: core::WORD, .. })
+    x.rows->push(
+        core::Shape{
+            params: core::Run<Lane>{ start: 0, count: 1 },
+            result: core::WORD,
+            foreign: true,
+            variadic: true,
+            ..
+        },
+    )
+    var g = core::Graph.new()
+    var p = core::Payloads.new()
+    g->start(x.lanes[0..])
+    var all = List<ValueId>.new()
+    for k in 0..<5 {
+        all->push(value_at(u32(k)))
+    }
+    let call: core::CallId = p->add_call(
+        core::CallRow{ callee: 0, args: p->add_values(all[0..]), prototype: 1, .. },
+    )
+    let a: ValueId = g->emit(core::WORD, core::Op.ForeignCall{ call: call })
+    g->end(core::Term.Ret{ value: a })
+    return select_one(convention, x, g, p, 6)
+}
+
+test "a variadic float goes to C in every register its convention says" {
+    let sysv: Func = select_variadic(abi::Convention.Sysv)
+    testing::expect(sysv.calls_text() == "C rdi xmm0 rsi xmm1 xmm2 rax\n")
+    let win: Func = select_variadic(abi::Convention.Win64)
+    testing::expect(win.calls_text() == "stack 32\nC rcx xmm1 rdx r8 xmm3 r9\n")
+    testing::expect(win.outgoing == 40)
+}
+
+// Entry `callee`, called with `lanes`.
+fn select_entry(convention: abi::Convention, callee: u32, lanes: []Lane) Func {
+    var x = core::Prototypes.new()
+    x.lanes->append(lanes)
+    x.lanes->push(Lane.Ptr)
+    x.rows->push(
+        core::Shape{
+            params: core::Run<Lane>{ start: 0, count: u32(lanes.len()) },
+            result: lanes[0],
+            ..
+        },
+    )
+    var g = core::Graph.new()
+    var p = core::Payloads.new()
+    g->start(x.lanes[0..])
+    var all = List<ValueId>.new()
+    for k in 0..<lanes.len() {
+        all->push(value_at(u32(k)))
+    }
+    let call: core::CallId = p->add_call(
+        core::CallRow{ callee: callee, args: p->add_values(all[0..]), .. },
+    )
+    let a: ValueId = g->emit(lanes[0], core::Op.RuntimeCall{ call: call })
+    g->end(core::Term.Ret{ value: a })
+    return select_one(convention, x, g, p, lanes.len() + 1)
+}
+
+test "the C library's functions are called as C, and the runtime's own entries never are" {
+    let words: [3]Lane = [Lane.Ptr, Lane.Ptr, core::WORD]
+    let floats: [3]Lane = [Lane.F64, Lane.F64, Lane.F64]
+    let sysv = abi::Convention.Sysv
+    let win = abi::Convention.Win64
+    let hash_bytes: u32 = 82
+    let fma: u32 = 24
+    let copied: Func = select_entry(win, core::RUNTIME_MEMMOVE, words[0..])
+    testing::expect(copied.calls_text() == "entry rcx rdx r8\n" && copied.outgoing == 32)
+    let fused: Func = select_entry(win, fma, floats[0..])
+    testing::expect(fused.calls_text() == "entry xmm0 xmm1 xmm2\n" && fused.outgoing == 32)
+    let hashed: Func = select_entry(win, hash_bytes, words[0..])
+    testing::expect(hashed.calls_text() == "entry rdi rsi rdx\n" && hashed.outgoing == 0)
+    for callee in [core::RUNTIME_MEMMOVE, hash_bytes] {
+        let m: Func = select_entry(sysv, callee, words[0..])
+        testing::expect(m.calls_text() == "entry rdi rsi rdx\n" && m.outgoing == 0)
+    }
+}
+
+test "a call overwrites what the convention it follows lets it" {
+    let env: abi::RegEnv = Isa.X8664.env_of()
+    let win: u64 = abi::Convention.Win64.x86_call_writes()
+    testing::expect(win != env.call_clobbers)
+    for i in select_calls(abi::Convention.Win64).insts {
+        match i.op {
+            Op.ForeignCall => testing::expect(i.clobbers == win)
+            Op.Call => testing::expect(i.clobbers == env.call_clobbers)
+            _ => {}
+        }
+    }
+    let words: [3]Lane = [Lane.Ptr, Lane.Ptr, core::WORD]
+    for i in select_entry(abi::Convention.Win64, core::RUNTIME_MEMMOVE, words[0..]).insts {
+        match i.op {
+            Op.RuntimeCall => testing::expect(i.clobbers == win)
+            _ => {}
+        }
+    }
+    for i in select_calls(abi::Convention.Sysv).insts {
+        match i.op {
+            Op.ForeignCall => testing::expect(i.clobbers == env.call_clobbers)
+            _ => {}
+        }
+    }
 }

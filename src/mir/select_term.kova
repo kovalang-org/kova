@@ -394,33 +394,29 @@ fn scalar_value(sig: mut abi::Signature, ty: Lane) abi::Value {
     }
 }
 
-// A runtime entry's call: each lane in the C convention's next register of
-// its class, or its next stack word; on Apple's arm64 as its plan places
-// them.
-fn (s: mut Selector)->runtime_call(
-    m: mut Func,
-    g: core::Graph,
-    callee: u32,
-    args: []ValueId,
-    result: ?ValueId,
-) {
+// A runtime entry's call. The runtime's own take each lane in the next
+// register of its class, or the next stack word. Apple's arm64 packs those
+// words, and Win64 calls the C library's functions, so there a plan places them.
+fn (s: mut Selector)->runtime_call(m: mut Func, callee: u32, args: []ValueId, result: ?ValueId) {
     // The selector's list, put back once the call is written (also in
     // `foreign_call` and `private_call`).
     var uses: List<Operand> = mem::replace(mut s.call_uses, List<Operand>.new())
     uses->clear()
-    match s.rules.convention {
-        abi::Convention.AppleArm64 => {
+    let convention: abi::Convention = s.rules.entry_convention(callee)
+    var clobbers: u64 = s.env.call_clobbers
+    match convention {
+        abi::Convention.AppleArm64, abi::Convention.Win64 => {
             s.sig->clear()
             for arg in args {
-                let v: abi::Value = scalar_value(mut s.sig, g.lane(arg))
+                let v: abi::Value = scalar_value(mut s.sig, m.types[usize(arg.index)])
                 s.sig.params->push(v)
             }
-            let placed: ?abi::PlaceError = (
-                abi::Convention.AppleArm64.place_call(s.sig, mut s.plan).error
-            )
+            let placed: ?abi::PlaceError = convention.place_call(s.sig, mut s.plan).error
             if placed != null {
                 panic("a runtime entry's scalars are placed")
             }
+            s.reserve_outgoing(mut m)
+            clobbers = s.env.abi_clobbers(s.plan.clobbers)
             for k in 0..<args.len() {
                 let placed_arg: abi::Arg = s.plan.args[k]
                 match placed_arg {
@@ -432,25 +428,36 @@ fn (s: mut Selector)->runtime_call(
                 }
             }
         }
-        // The runtime's entries keep System V's registers on Windows too.
-        abi::Convention.Sysv,
-        abi::Convention.Aapcs64,
-        abi::Convention.Win64,
-        abi::Convention.Private => {
+        abi::Convention.Sysv, abi::Convention.Aapcs64, abi::Convention.Private => {
             var cursor = ArgCursor{ private: false, .. }
             for arg in args {
-                s.call_arg(mut m, mut uses, cursor->next(s.env, g.lane(arg)), arg)
+                let loc: Arg = cursor->next(s.env, m.types[usize(arg.index)])
+                s.call_arg(mut m, mut uses, loc, arg)
             }
         }
     }
     let dst: ?Operand
     if result != null {
-        dst = pinned(s.env.c.result_of(class_of(g.lane(result))), result)
+        // Win64 returns a scalar where System V does.
+        dst = pinned(s.env.runtime.result_of(class_of(m.types[usize(result.index)])), result)
     } else {
         dst = null
     }
-    s.add(mut m, Op.RuntimeCall{ callee: callee }, uses[0..<uses.len()], dst, s.env.call_clobbers)
+    let call = Op.RuntimeCall{ callee: callee, convention: convention }
+    s.add(mut m, call, uses[0..<uses.len()], dst, clobbers)
     s.call_uses = own uses
+}
+
+// Room at the bottom of the frame for the plan's outgoing area: its stack
+// arguments, and under Win64 the 32 bytes every callee may write over. The
+// frame is laid out once for all of its calls, wherever they are.
+fn (s: Selector).reserve_outgoing(m: mut Func) {
+    if s.plan.stack_bytes > m.outgoing {
+        m.outgoing = s.plan.stack_bytes
+    }
+    if s.plan.stack_align > m.outgoing_alignment {
+        m.outgoing_alignment = s.plan.stack_align
+    }
 }
 
 // The plan of a C prototype's call or entry: the declared operands `args`
@@ -544,9 +551,16 @@ fn (s: Selector).place_arg(
         abi::Arg.Direct => parts = arg.parts
     }
     if !record {
-        // Win64 also wants a variadic call's float in its slot's general register, the plan's
-        // second part, which isn't written yet: no Windows program is linked.
-        s.place_scalar(mut m, mut uses, s.plan.parts[usize(parts.start)].loc, value)
+        let placed: []abi::Part = s.plan.parts_of(parts)
+        s.place_scalar(mut m, mut uses, placed[0].loc, value)
+        if placed.len() == 2 {
+            // Win64 passes a variadic call's float in both registers of its
+            // slot, as the callee may read either.
+            let bits: Lane = float_bits(m.types[usize(value.index)])
+            let twin: ValueId = Selector.temp(mut m, bits)
+            s.add1(mut m, Op.Canonical{ lane: bits }, in_reg(value), in_reg(twin), 0)
+            s.place_scalar(mut m, mut uses, placed[1].loc, twin)
+        }
         return
     }
     var base: ?u8 = null
@@ -644,9 +658,20 @@ fn (s: mut Selector)->foreign_call(
                 let record: Run<abi::Part> = s.keep_parts(mut m, parts_run)
                 match call {
                     Op.ForeignCall => {
-                        call = Op.ForeignCall{ callee: call.callee, record: record, quads: 0 }
+                        call = Op.ForeignCall{
+                            callee: call.callee,
+                            record: record,
+                            quads: 0,
+                            convention: call.convention,
+                        }
                     }
-                    Op.CallIndirect => call = Op.CallIndirect{ record: record, quads: 0 }
+                    Op.CallIndirect => {
+                        call = Op.CallIndirect{
+                            record: record,
+                            quads: 0,
+                            convention: call.convention,
+                        }
+                    }
                     _ => panic("a C call")
                 }
             } else if result != null {
@@ -665,12 +690,7 @@ fn (s: mut Selector)->foreign_call(
             }
         }
     }
-    if s.plan.stack_bytes > m.outgoing {
-        m.outgoing = s.plan.stack_bytes
-    }
-    if s.plan.stack_align > m.outgoing_alignment {
-        m.outgoing_alignment = s.plan.stack_align
-    }
+    s.reserve_outgoing(mut m)
     let quads: usize = m.quad_args.len()
     for i in 0..<args.len() {
         let arg: abi::Arg = s.plan.args[i]
@@ -689,14 +709,19 @@ fn (s: mut Selector)->foreign_call(
     let count = u8(m.quad_args.len() - quads)
     match call {
         Op.ForeignCall => {
-            call = Op.ForeignCall{ callee: call.callee, record: call.record, quads: count }
+            call = Op.ForeignCall{
+                callee: call.callee,
+                record: call.record,
+                quads: count,
+                convention: call.convention,
+            }
         }
-        Op.CallIndirect => call = Op.CallIndirect{ record: call.record, quads: count }
+        Op.CallIndirect => {
+            call = Op.CallIndirect{ record: call.record, quads: count, convention: call.convention }
+        }
         _ => panic("a C call")
     }
-    // Kova's own convention is System V's on x86-64, whatever the target's C, and the encoder holds
-    // every call to what that one writes. Win64 writes less, so a value it would keep is saved here.
-    let clobbers: u64 = s.env.abi_clobbers(s.plan.clobbers) | s.env.call_clobbers
+    let clobbers: u64 = s.env.abi_clobbers(s.plan.clobbers)
     s.add(mut m, call, uses[0..<uses.len()], dst, clobbers)
     s.call_uses = own uses
     // A convention that doesn't give the destination back: the result is
@@ -889,7 +914,7 @@ fn reg_of(loc: abi::Loc) abi::Reg {
 }
 
 // A C entry's return from its plan.
-fn (s: Selector).c_return(m: mut Func, g: core::Graph, v: ?ValueId) {
+fn (s: mut Selector)->c_return(m: mut Func, g: core::Graph, v: ?ValueId) {
     match m.c_ret {
         EntryRet.None => s.add0(mut m, Op.Ret{ record: null }, null)
         EntryRet.Direct => {
@@ -916,7 +941,7 @@ fn (s: Selector).c_return(m: mut Func, g: core::Graph, v: ?ValueId) {
         EntryRet.Indirect => {
             let echo: ?abi::Reg = m.c_ret.echo
             let dest: ValueId = m.c_dest ?? NO_RESULT
-            s.bulk(
+            s->bulk(
                 mut m,
                 g,
                 core::RUNTIME_MEMMOVE,
@@ -1258,7 +1283,7 @@ fn (s: mut Selector)->select_term(
         core::Term.Switch => s.select_switch(mut m, g, p, term.value, term.keys, term.targets, laid)
         core::Term.Ret => {
             if s.entry.foreign {
-                s.c_return(mut m, g, term.value)
+                s->c_return(mut m, g, term.value)
                 return
             }
             let r: ?Operand = s.call_result(g, term.value)
@@ -1295,27 +1320,27 @@ fn (s: mut Selector)->select_term(
                 core::PanicReason.Slice => {
                     // `kova_native_slice_fail(count, start, end, flags, at)`.
                     let b: core::SliceCheck = row.reason.bounds
-                    operands[0] = s.c_arg(0, b.count)
+                    operands[0] = s.runtime_arg(0, b.count)
                     count = 1
                     let start: ?ValueId = b.start
                     if start != null {
-                        operands[count] = s.c_arg(1, start)
+                        operands[count] = s.runtime_arg(1, start)
                         count += 1
                     }
                     let end: ?ValueId = b.end
                     if end != null {
-                        operands[count] = s.c_arg(2, end)
+                        operands[count] = s.runtime_arg(2, end)
                         count += 1
                     }
                     site_arg = 4
                 }
                 core::PanicReason.Dynamic => {
-                    operands[0] = s.c_arg(0, row.reason.address)
+                    operands[0] = s.runtime_arg(0, row.reason.address)
                     count = 1
                     site_arg = 1
                 }
                 core::PanicReason.Index => {
-                    operands[0] = s.c_arg(0, row.reason.pair[0])
+                    operands[0] = s.runtime_arg(0, row.reason.pair[0])
                     // A count its check read in place is read again here.
                     let counted: core::Id<core::ValueKey> = row.reason.pair[1]
                     var read: core::Id<core::ValueKey> = counted
@@ -1333,13 +1358,13 @@ fn (s: mut Selector)->select_term(
                             mut frame,
                         )
                     }
-                    operands[1] = s.c_arg(1, read)
+                    operands[1] = s.runtime_arg(1, read)
                     count = 2
                     site_arg = 2
                 }
                 core::PanicReason.ByteOrder => {
                     // `kova_endian_length(width, count, at)`.
-                    operands[0] = s.c_arg(1, row.reason.count)
+                    operands[0] = s.runtime_arg(1, row.reason.count)
                     count = 1
                     site_arg = 2
                 }
@@ -1347,7 +1372,7 @@ fn (s: mut Selector)->select_term(
             }
             if p.site(row.site).inherited {
                 // The site follows the reported values.
-                operands[count] = s.c_arg(site_arg, ValueId{ index: s.entry.params.count })
+                operands[count] = s.runtime_arg(site_arg, ValueId{ index: s.entry.params.count })
                 count += 1
             }
             s.add(

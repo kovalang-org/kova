@@ -649,7 +649,7 @@ fn (w: mut Emitter)->enter_realigned(frame_len: i32, alignment: u64, caller_fram
         let tail: usize = w.e->jcc(abi::X86Condition.Below)
         w.e->mov(x86_reg(X86_RSP), x86_reg(X86_R10))
         w.e->probe_stack()
-        let back: usize = w.e->relative(false)
+        let back: usize = w.e->relative()
         patch(mut w.e, back, back_to)
         patch(mut w.e, tail, w.e.code.len())
         w.e->mov(x86_reg(X86_RSP), x86_reg(X86_R11))
@@ -670,8 +670,9 @@ fn patch(e: mut abi::X86Encoder, at: usize, target: usize) {
     }
 }
 
-// Linux x86-64 has 4 KiB base pages. The return address and saved rbp
-// already touch the current page; no step crosses a guard page.
+// x86-64 has 4 KiB base pages on Linux and on Windows, where touching the
+// guard page is also what commits the next one of the stack. The return address
+// and saved rbp already touch the current page; no step crosses a guard page.
 fn (w: mut Emitter)->reserve_and_probe(frame_len: i32) {
     if frame_len < PAGE {
         w.e->reserve_frame(frame_len)
@@ -857,19 +858,20 @@ fn (w: mut Emitter)->record(m: Func, load: bool, parts: abi::Span, base: u8) {
     }
 }
 
-fn (w: mut Emitter)->call_name(name: image::Name, plt: bool) {
+fn (w: mut Emitter)->call_name(name: image::Name, plt: bool, convention: abi::Convention) {
     let n: u32 = w.s->import_name(name)
     var kind: u16 = abi::X86Fixup.Rel32.tag()
     if plt {
         kind = abi::X86Fixup.Plt32.tag()
     }
-    let at: usize = w.e->relative(true)
+    let at: usize = w.e->call(convention)
     w.s->fixup(at, n, kind, -4)
     w->called()
 }
 
+// An entry of the runtime's own, called with System V's registers on every system: Kova's.
 fn (w: mut Emitter)->call_runtime(out: mut image::Packet<image::Image>, spelling: []u8) {
-    w->call_name(named(mut out, "runtime", spelling), w.pic)
+    w->call_name(named(mut out, "runtime", spelling), w.pic, abi::Convention.Sysv)
 }
 
 // The call just encoded returns to the code's end: its line in the table.
@@ -961,7 +963,7 @@ fn (w: mut Emitter)->jump(to: BlockId, cond: ?abi::X86Condition) {
     if cond != null {
         at = w.e->jcc(cond)
     } else {
-        at = w.e->relative(false)
+        at = w.e->relative()
     }
     w.jumps->push(Jump{ at: at, block: to.index, target: 0, form: JUMP_LONG, .. })
 }
@@ -1155,7 +1157,7 @@ fn (w: mut Emitter)->divide(op: Op, by: u8) {
         } else {
             w.e->neg(x86_reg(X86_RAX))
         }
-        let end: usize = w.e->relative(false)
+        let end: usize = w.e->relative()
         patch(mut w.e, regular, w.e.code.len())
         w.e->divide(x86_reg(X86_RCX), true)
         if remainder {
@@ -1188,7 +1190,7 @@ fn (w: mut Emitter)->int_to_float(width: abi::X86Float, wide: bool, dst: abi::Xm
     w.e->alu(abi::X86Alu.Or, x86_reg(X86_RAX), x86_reg(X86_RCX), abi::X86Width.Qword)
     w.e->int_to_float(width, dst, x86_reg(X86_RAX))
     w.e->float_alu(width, abi::X86FloatAlu.Add, dst, dst)
-    let end: usize = w.e->relative(false)
+    let end: usize = w.e->relative()
     patch(mut w.e, low, w.e.code.len())
     w.e->int_to_float(width, dst, x86_reg(X86_RAX))
     patch(mut w.e, end, w.e.code.len())
@@ -1214,7 +1216,7 @@ fn (w: mut Emitter)->float_to_int(width: abi::X86Float, wide: bool) {
     w.e->float_to_int(width, x86_reg(X86_RAX), x0)
     w.e->imm(x86_reg(X86_RCX), 1 << 63)
     w.e->alu(abi::X86Alu.Or, x86_reg(X86_RAX), x86_reg(X86_RCX), abi::X86Width.Qword)
-    let end: usize = w.e->relative(false)
+    let end: usize = w.e->relative()
     patch(mut w.e, low, w.e.code.len())
     w.e->float_to_int(width, x86_reg(X86_RAX), x0)
     patch(mut w.e, end, w.e.code.len())
@@ -2177,18 +2179,20 @@ fn (w: mut Emitter)->insts(
                         )
                     }
                 }
-                w->call_name(name, false)
+                w->call_name(name, false, abi::Convention.Private)
             }
             Op.DataAddr => w->text(dst, p.data(op.bytes))
             // A constant's storage is the image's, laid out once whatever reads it.
             Op.StaticAddr => w->code_address(dst, pool->name(p, op.data, mut out))
             Op.RuntimeCall => {
                 let entry: core::RuntimeEntry = core::runtime_entry(op.callee, b.hosted)
+                let scope: String
                 if entry.c {
-                    w->call_name(named(mut out, "C", entry.spelling), w.pic)
+                    scope = "C"
                 } else {
-                    w->call_runtime(mut out, entry.spelling)
+                    scope = "runtime"
                 }
+                w->call_name(named(mut out, scope, entry.spelling), w.pic, op.convention)
             }
             Op.HashSeed => w->hash_seed(mut out, dst)
             Op.ForeignCall => {
@@ -2200,12 +2204,12 @@ fn (w: mut Emitter)->insts(
                     op.callee,
                 )
                 if w.pic {
-                    w->call_name(callee, true)
+                    w->call_name(callee, true, op.convention)
                 } else {
                     // Shipped std C also runs in hosted images, where the DSO
                     // need not be within rel32 range and there is no system PLT.
                     w->code_address(X86_R11, callee)
-                    w.e->call_register(x86_reg(X86_R11))
+                    w.e->call_register(x86_reg(X86_R11), op.convention)
                     w->called()
                 }
                 let record: ?Run<abi::Part> = op.record
@@ -2255,7 +2259,7 @@ fn (w: mut Emitter)->insts(
                 )
             }
             Op.CallIndirect => {
-                w.e->call_register(x86_reg(X86_R11))
+                w.e->call_register(x86_reg(X86_R11), op.convention)
                 w->called()
                 let record: ?Run<abi::Part> = op.record
                 if record != null {
