@@ -393,7 +393,7 @@ from target_cases import (DELEGATED, IN_PLACE_LANE, NATIVE, RUN_CHECKOUT, TARGET
                           TARGET_SAMPLE_PER_SUBJECT, REUSE, REUSE_QUICK, reuse_lanes, ORDERS, ORDERS_QUICK, RECORD_COST, TEST_PASSES)
 from process_group import signal_group  # noqa: E402
 from shared_host import SHARED_HOST  # noqa: E402
-from selfhost.routing import command_ratchet, test_modules  # noqa: E402
+from selfhost.routing import CHECK_KEYS, command_ratchet, test_modules  # noqa: E402
 
 # Whether this is x86-64 Linux, which decides the steps that apply. Where commands run is SHARED_HOST's: on a
 # shared development host, which opts in (tools/shared_host.py), they queue in heavy.sh, which shares the host and

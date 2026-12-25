@@ -20,6 +20,7 @@ from test_test_cli import FastCheckout
 
 
 CANDIDATE = batch.CANDIDATE_LANES
+CHECK_KEYS = batch.routing().CHECK_KEYS
 
 
 def executable(path, name, rc):
@@ -604,7 +605,7 @@ if [ "$FAULT" = empty ]; then : > "$out/kova_format"; fi
         case.mkdir(parents=True)
         (case / 'expected.txt').touch()
         smoke.with_name('cases-ratchet.tsv').write_text(''.join(
-            f'subject/example\tcheck\tprobe\t{i + 1}\n' for i in range(579 if fault == 'floor' else 580)))
+            f'subject/example\tcheck\tprobe\t{i + 1}\n' for i in range(CHECK_KEYS - (fault == 'floor'))))
         smoke.with_name('command_io.py').write_text('''
 import os, sys
 assert sys.argv[1].endswith('/candidate/bin/kova')
@@ -619,12 +620,12 @@ assert args[-2] == '--output' and args[-1].endswith('/commands.md')
 with Path(args[-1]).with_suffix('.tsv').open('w') as report:
     print('sidecars', 'case', 'command', 'fixture', 'occurrence', 'verdict', 'stream', 'detail', 'streams_equal',
           sep='\\t', file=report)
-    for i in range(580):
+    for i in range(CHECK_KEYS):
         print('absent', 'subject/example', 'check', 'probe', i+1, 'equal', '', '', True, sep='\\t', file=report)
 assert os.getenv('KOVA_SELFHOST_STD_SOURCE') == 'source' and os.getenv('KOVA_SELFHOST_STD_PREFIX') == 'prefix'
 assert 'KOVA_SELFHOST_RUNTIME_BIN' not in os.environ and os.environ['KOVA_SELFHOST_RUNTIME_ID'] == 'runtime'
 fault = os.environ['FAULT']
-keys = 579 if fault in ('floor', 'short') else 580
+keys = CHECK_KEYS - (fault in ('floor', 'short'))
 print(f'command ratchet: {keys} keys, 0 failures')
 if fault == 'skip':
     print('skip example: missing prerequisite')
@@ -635,7 +636,7 @@ print('check no-crash: 2 actions, 0 failures')
 if fault == 'crash':
     print('FAIL example: check crashed')
     sys.exit(1)
-""")
+""".replace('CHECK_KEYS', str(CHECK_KEYS)))
         smoke.write_text('import os, sys\n'
                          'assert sys.argv[1::2] == ["--formatter", "--scratch"]\n'
                          'assert sys.argv[2].endswith("/compiler-package/build/kova_format")\n'
@@ -673,7 +674,7 @@ if fault == 'crash':
         for fault, message in [('wrong-compiler', 'requires the candidate'), ('missing', 'invalid product'), ('empty', 'invalid product'),
                                ('rewrite', 'rewrites'), ('mismatch', 'formatter builds differ'),
                                ('touch', 'rewrites'), ('silent', 'got 0'), ('conflict', 'got 2'),
-                               ('extra-skip', '14 compared'), ('floor', 'at least 580'), ('short', 'command ratchet:'), ('io-short', 'command I/O:'),
+                               ('extra-skip', '14 compared'), ('floor', f'at least {CHECK_KEYS}'), ('short', 'command ratchet:'), ('io-short', 'command I/O:'),
                                ('inventory', 'check inventory:'), ('skip', 'check inventory:'), ('crash', 'exit 1')]:
             with self.subTest(fault=fault):
                 state, errors = self.exercise(fault).verdicts['compiler-package']
@@ -732,7 +733,7 @@ if fault == 'crash':
         self.assertEqual(keep(g.directory, artifact), [])
         products = artifact / g.artifacts.relative_to(g.directory) / lane
         report = (artifact / 'REPORT.md').read_text()
-        self.assertIn('command ratchet: 580 keys, 0 failures', report)
+        self.assertIn(f'command ratchet: {CHECK_KEYS} keys, 0 failures', report)
         self.assertIn('check inventory: 1 cases, 0 skipped, 2 actions', report)
         self.assertNotIn('runner: cases sha256=', report)
         self.assertIn('2 tests: 2 passed, 0 failed', (products / 'tests.log').read_text())

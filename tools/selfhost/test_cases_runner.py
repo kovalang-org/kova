@@ -18,7 +18,7 @@ import check_contract as contract
 import check_qualification as qualification
 import check_vectors as vectors
 import oracle
-from routing import command_ratchet
+from routing import CHECK_KEYS, command_ratchet
 
 
 def setUpModule():
@@ -448,8 +448,8 @@ class CheckBaseline(unittest.TestCase):
         root = Path('/cold')
         cases = frozen.load(root)
         self.assertEqual(len(cases), 476)
-        self.assertEqual(sum(len(case.required) for case in cases.values()), 524)
-        self.assertEqual(sum(len(case.expectations) for case in cases.values()), 524 + 419)
+        self.assertEqual(sum(len(case.required) for case in cases.values()), CHECK_KEYS)
+        self.assertEqual(sum(len(case.expectations) for case in cases.values()), CHECK_KEYS + 419)
         self.assertEqual(sum(case.run_eligible for case in cases.values()), 256)
         for name, expected in vectors.examples().items():
             self.assertEqual(cases[name].expectations, expected)

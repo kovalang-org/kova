@@ -16,7 +16,7 @@ On x86-64 Linux, `cases_runner.py KOVA` runs the compiler's `check` over disposa
 
 `--output FILE.md` writes a report and a TSV beside it with each action's verdict and first difference. `--scratch DIR` places the disposable copies, `--jobs` limits the workers. The runner queues itself on a shared host. `fast --only command-ratchet` and [`main`'s compiler-package lane](../gate/README.md#compiler-package-on-x86-64-linux) run it on the development compiler. The runner sets up the cases' environment with fixed times, locale and Git dates and the caller's `CC`, `PATH` and SDK; it passes no internal compiler switches through.
 
-Keep the rows in fixture order. A row whose diagnostics change on purpose is retired, with the reason in the [baseline's README](check_baseline/README.md); no command records a new one.
+Keep the rows in fixture order. A row whose diagnostics change on purpose is retired, with the reason in the [baseline's README](check_baseline/README.md), and `CHECK_KEYS` in [routing.py](routing.py) is lowered with it; no command records a new one.
 
 ## Inventory of refusals
 

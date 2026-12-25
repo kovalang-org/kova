@@ -10,6 +10,8 @@ import subprocess
 
 # What every module is built with.
 SHARED = ('kova.toml', 'c.h', 'tools/std_demand.txt')
+# The rows of cases-ratchet.tsv: retiring one lowers this number with it.
+CHECK_KEYS = 524
 
 
 def test_modules(paths):
