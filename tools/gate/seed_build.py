@@ -14,7 +14,7 @@ import compiler_package
 import shared_build
 from shared_build import baseline
 
-PUBLIC_SOURCE = '90fd482be5dec8e52f5e13f4014cfcbd7383a5aa'
+PUBLIC_SOURCE = '4e47a8d768f189b28950931a70d198ba56a717ff'
 STORE = shared_build.STORE.with_name(f'kova-native-{os.geteuid()}')
 
 
@@ -26,14 +26,14 @@ class PublicSeed(NamedTuple):
 
 PUBLIC = {
     'linux-x86_64': PublicSeed(PUBLIC_SOURCE,
-                               'b3b3e6c8f269e93a7360c814ccc628aa4032d09a9716dc68cbad5c05e81a2e8c',
-                               '849e68d0d4e4e5a808b56471cd06494bf01d0491b2de8acbbf6206483edf0677'),
+                               'c7317a9e1355668ef227fccd32be0926e16ae798d76499da92a18894fad5755c',
+                               'c36b68c1414567c30537efa7b06f9ff78614ed37525c1192f1ac6f54e8fffaca'),
     'linux-arm64': PublicSeed(PUBLIC_SOURCE,
-                              '0f5408f3b60e5e8d0e511391ce515270fc447255a2958a094532b17f1a565f9d',
-                              '5649a7bc23d3983bbff6147995fcc2017c83b890fe4fdb21753532ebbbe755ee'),
+                              '4e4975cb38fa93dfe4f339b9b313f57d11f95ff5d178b1c8c43a6a589b9ea787',
+                              'f57dbcf4725ecbedd47ee132d6909949e589dcda1113d817ca4b7cba04488b5e'),
     'macos-arm64': PublicSeed(PUBLIC_SOURCE,
-                              '9ced7fbf378b1cb8c1dd347a8dd49897349401502e969f70c7b6fa7df041bfa7',
-                              '5fc7732a9cc0ef0855708056ebec818b23100d786104c3b89c06eaf274b6a4cb'),
+                              '2df76e26fc53d08b803c132681d647ed9face410c3dd3802bd515c071ef2701b',
+                              'a59322ccd9f9976fbf041971f3c3cb4885f1a66dcd4f789a4946916541c724c7'),
 }
 
 

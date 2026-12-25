@@ -212,7 +212,7 @@ def generate(source, proof, *, target=TARGET, ancestor=None, only_first=False):
             env.pop('KOVA_SELFHOST_STD_SOURCE')
             env.update(verify_switch.runtime(root, reference), KOVA=str(driver))
         elif target == 'linux-arm64' and FLOOR_SEED.exists():
-            # In the release container, the seed runs on a newer libc, which the previous seed (kept for rollback) needs.
+            # In the release container, the seed runs on a newer libc, which seeds older than 90fd482be need.
             # Don't pass a library search path to its children (especially the C
             # compiler/linker). Elsewhere the seed runs on the host's own libc.
             env['KOVA'] = str(FLOOR_SEED)
