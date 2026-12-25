@@ -1,71 +1,168 @@
-// The search for matches at `Fast`: the last two places with the same hash of four bytes, and no
-// waiting for a longer match.
+// The search for matches at `Fast`: two places at a time, and where one matches, the older ones with the
+// same hash; no waiting for a longer match.
 import std
 import std::math
+import std::simd
 
-// The last two places of each hash, side by side, the later one first.
-const PAIRS: usize = 32 * 1024
-const PAIR_BITS: u32 = 14
+// The table of places at `Fast`: for each place of the last window the one before it with the same hash
+// of four bytes, and the last place of each hash.
+const RING: usize = WINDOW
+const LAST_BITS: u32 = 14
+const LASTS: usize = 1 << 14
+// A match so long that no longer one is looked for.
+const PLENTY: usize = 32
 
-// `find` within one view, up to `limit` in it.
+// How large the tables are. The search is compiled once for each: with sizes known then, it needs few checks
+// where it reads.
+interface Reach {
+    // How long the view is.
+    fn Self.view(z: Deflater) usize
+    // How many entries `places` has.
+    fn Self.places(z: Deflater) usize
+    // How many older places are looked at.
+    fn Self.older() usize
+    // Where in `places` the last place with the hash of the lowest four bytes of `word` is.
+    fn Self.last(word: u64, shift: u32) usize
+    // Where in `places` the place before `at` with its hash is, `hashes` being how many hashes there are.
+    fn Self.before(at: usize, hashes: usize) usize
+}
+
+// Data of any length.
+struct Whole implements Reach {}
+
+fn Whole.view(_: Deflater) usize {
+    return VIEW
+}
+
+fn Whole.places(_: Deflater) usize {
+    return RING + LASTS
+}
+
+// A third makes text up to 1.4% smaller and takes up to 6% more time.
+fn Whole.older() usize {
+    return 2
+}
+
+fn Whole.last(word: u64, _: u32) usize {
+    return usize((u32.wrap(word) *% 0x9E37_79B1) >> (32 - LAST_BITS))
+}
+
+fn Whole.before(at: usize, _: usize) usize {
+    return LASTS + (at & (RING - 1))
+}
+
+// Short data, known whole.
+struct Short implements Reach {}
+
+fn Short.view(z: Deflater) usize {
+    return z.buffer.len()
+}
+
+fn Short.places(z: Deflater) usize {
+    return z.places.len()
+}
+
+fn Short.older() usize {
+    return 3
+}
+
+fn Short.last(word: u64, shift: u32) usize {
+    return usize((u32.wrap(word) *% 0x9E37_79B1) >> (shift & 31))
+}
+
+fn Short.before(at: usize, hashes: usize) usize {
+    return hashes +% at
+}
+
+// `find` within one view, up to `limit` in it or one place further.
 fn (z: mut Deflater)->find_fast(limit: usize, most: usize) {
-    let view: []u8 = z.buffer[z.view..][..<VIEW]
-    let pairs: mut []u16 = mut z.places[..<PAIRS]
-    let sequences: mut []u32 = mut z.sequences[..<SEQUENCES]
+    if z.short {
+        z->find_within<Short>(limit, most)
+    } else {
+        z->find_within<Whole>(limit, most)
+    }
+}
+
+fn (z: mut Deflater)->find_within<R: Reach>(limit: usize, most: usize) {
+    // All that is read lies before the view's end, as `AHEAD` follows the input.
+    let view: []u8 = z.buffer[z.view..][..<R.view(z)]
+    let places: mut []u16 = mut z.places[..<R.places(z)]
+    let shift: u32 = z.shift
+    let hashes: usize = usize(1) << usize(32 - shift)
+    let sequences: mut []u32 = mut z.sequences[..<z.sequences.len()]
     let symbols: mut []u32 = mut z.part.symbols[..<512]
     let distances: mut []u32 = mut z.part.distances[..<32]
     let end: usize = z.filled - z.view
     var at: usize = z.at - z.view
     var start: usize = at - z.run
+    // The literals before it are counted, so no match begins earlier.
+    var counted: usize = at
     var count: usize = z.count
-    // Each place is looked up before the one before it is done, so that it is there in time.
-    var slot: usize = pair_of(view, at)
-    var next: usize = usize(pairs[slot])
-    var older: usize = usize(pairs[slot + 1])
     for at < limit && count < most {
-        pairs[slot] = u16.wrap(at)
-        pairs[slot + 1] = u16.wrap(next)
-        slot = pair_of(view, at +% 1)
-        let ahead: usize = usize(pairs[slot])
-        let ahead_older: usize = usize(pairs[slot + 1])
-        let word: u32 = word_at(view, at)
-        let floor: usize = floor_of(at)
-        var length: usize = 0
-        var from: usize = next
-        if word_at(view, next) == word && next > floor {
-            length = common(view, next, at)
+        // One branch for both places, as most have no match.
+        let word: u64 = eight_of(view, at)
+        let slot: usize = R.last(word, shift)
+        let next_slot: usize = R.last(word >> 8, shift)
+        let far: usize = usize(places[slot])
+        places[slot] = u16.wrap(at)
+        let next_far: usize = usize(places[next_slot])
+        places[next_slot] = u16.wrap(at +% 1)
+        places[R.before(at, hashes)] = u16.wrap(far)
+        places[R.before(at +% 1, hashes)] = u16.wrap(next_far)
+        let first: u32 = four_of(view, far) ^ u32.wrap(word)
+        let second: u32 = four_of(view, next_far) ^ u32.wrap(word >> 8)
+        if math::min(first, second) != 0 {
+            at = passed_over(at, limit, math::min((at -% start) >> 6, 16))
+            continue
+        }
+        let entered: usize = at
+        var from: usize = next_far
+        if first == 0 {
+            from = far
+        } else {
+            at +%= 1
+        }
+        // Neither a place too far back nor `at` itself, which an empty table gives for 0, is a match.
+        if at -% from -% 1 >= WINDOW - 1 {
+            at = passed_over(entered, limit, math::min((entered -% start) >> 6, 16))
+            continue
+        }
+        var length: usize = same_from(view, from, at)
+        var older: usize = from
+        for _ in 0..<R.older() {
+            if length >= PLENTY {
+                break
+            }
+            // How far back a place is stays right when the view goes on by a window, so these needn't change then.
+            // 0 is `at` itself, and one before the view is no place.
+            let away: usize = (at -% usize(places[R.before(older, hashes)])) & (RING - 1)
+            older = at -% away
+            // A longer match has the same bytes where it ends, which few others do.
             let last: usize = length -% 3
-            if word_at(view, older +% last) == word_at(view, at +% last) && older > floor {
-                let other: usize = common(view, older, at)
+            if four_of(view, older +% last) == four_of(view, at +% last) && away -% 1 < at {
+                let other: usize = same_from(view, older, at)
                 if other > length {
                     length = other
                     from = older
                 }
             }
-        } else if word_at(view, older) == word && older > floor {
-            length = common(view, older, at)
-            from = older
+        }
+        for at > counted && from > 0 && length < LONGEST && view[from -% 1] == view[at -% 1] {
+            at -%= 1
+            from -%= 1
+            length +%= 1
         }
         if length < z.shortest {
-            symbols[usize(word & 255)] +%= 1
-            at +%= 1
-            next = ahead
-            older = ahead_older
-            // The longer nothing is found, the more places are passed over.
-            let over: usize = math::min(math::min((at -% start) / 64, 16), limit -% at)
-            if over != 0 {
-                for _ in 0..<over {
-                    symbols[usize(view[usize(u16.wrap(at))])] +%= 1
-                    at +%= 1
-                }
-                slot = pair_of(view, at)
-                next = usize(pairs[slot])
-                older = usize(pairs[slot + 1])
-            }
+            // In data of few symbols, as digits or a genome, nearly every place has such a match, and looking at
+            // them all would take up to five times as long.
+            at = passed_over(entered, limit, math::min((entered -% start) >> 4, 32))
             continue
         }
         // What lies past the input's end isn't input.
         length = math::min(length, end - at)
+        for byte in view[counted..<at] {
+            symbols[usize(byte)] +%= 1
+        }
         count = add_match(
             mut sequences,
             mut symbols,
@@ -75,29 +172,66 @@ fn (z: mut Deflater)->find_fast(limit: usize, most: usize) {
             length,
             u32.wrap(at -% from),
         )
-        start = at + length
-        // Three places of the match: all of them would take 11% more time and drive out others that
-        // are as good, for 0.9% of the size.
-        enter_pair(view, mut pairs, at + 1)
-        enter_pair(view, mut pairs, at + 2)
-        enter_pair(view, mut pairs, start - 1)
-        at = start
-        slot = pair_of(view, at)
-        next = usize(pairs[slot])
-        older = usize(pairs[slot + 1])
+        at += length
+        start = at
+        counted = at
+        // Two places of the match: the others would take more time than they are worth.
+        enter_last<R>(view, mut places, shift, hashes, entered +% 2)
+        enter_last<R>(view, mut places, shift, hashes, at -% 1)
+    }
+    for byte in view[counted..<at] {
+        symbols[usize(byte)] +%= 1
     }
     z.at = at + z.view
     z.run = at - start
     z.count = count
 }
 
-// Where the last places with the hash of the four bytes at `at` are.
-fn pair_of(view: []u8, at: usize) usize {
-    return usize((word_at(view, at) *% 0x9E37_79B1) >> (32 - PAIR_BITS)) * 2
+// Where to go on if nothing is taken at `at` and the place after it: `over` places further, which are more the
+// longer nothing was.
+fn passed_over(at: usize, limit: usize, over: usize) usize {
+    return math::min(at +% 2 +% over, limit +% 1)
 }
 
-fn enter_pair(view: []u8, pairs: mut []u16, at: usize) {
-    let slot: usize = pair_of(view, at)
-    pairs[slot + 1] = pairs[slot]
-    pairs[slot] = u16.wrap(at)
+fn eight_of(view: []u8, at: usize) u64 {
+    // Places in a view have 16 bits, so only the end needs a check.
+    let from = usize(u16.wrap(at))
+    return u64.from_little_endian(view[from..<(from + 8)])
+}
+
+fn four_of(view: []u8, at: usize) u32 {
+    let from = usize(u16.wrap(at))
+    return u32.from_little_endian(view[from..<(from + 4)])
+}
+
+fn enter_last<R: Reach>(view: []u8, places: mut []u16, shift: u32, hashes: usize, at: usize) {
+    let slot: usize = R.last(u64(four_of(view, at)), shift)
+    places[R.before(at, hashes)] = places[slot]
+    places[slot] = u16.wrap(at)
+}
+
+// How many bytes at `a` and `b` are the same, at most `LONGEST`.
+fn same_from(view: []u8, a: usize, b: usize) usize {
+    let from = usize(u16.wrap(a))
+    let to = usize(u16.wrap(b))
+    let first: ?usize = differs_at(view[from..<(from + 16)], view[to..<(to + 16)])
+    if first != null {
+        return first
+    }
+    let x: []u8 = view[from..<(from + 288)]
+    let y: []u8 = view[to..<(to + 288)]
+    var n: usize = 16
+    for n < 272 {
+        let differs: ?usize = differs_at(x[n..<(n + 16)], y[n..<(n + 16)])
+        if differs != null {
+            return math::min(n + differs, LONGEST)
+        }
+        n += 16
+    }
+    return LONGEST
+}
+
+// The first of 16 bytes that `x` and `y` don't share.
+fn differs_at(x: []u8, y: []u8) ?usize {
+    return (~(u8x16.load(x) == u8x16.load(y))).first()
 }

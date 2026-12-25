@@ -92,7 +92,8 @@ fn (p: mut Packer)->finish_byte(out: mut []u8) {
 }
 
 pub struct Deflater implements Encoder {
-    // The window, the block, and what is ahead: `buffer[..<filled]`.
+    // The window, the block, and what is ahead: `buffer[..<filled]`. It grows up to `BUFFER`; that and the
+    // tables below are made at the first search, when it is known whether the data is short.
     buffer: List<u8>,
     filled: usize,
     // Where the part of the buffer begins that matches are looked for in: 0, or a window's size.
@@ -101,8 +102,12 @@ pub struct Deflater implements Encoder {
     block: usize,
     at: usize,
     level: std::CompressionLevel,
-    // Where to look for matches, laid out as `PAIRS` or `HEADS` says.
+    // Where to look for matches, laid out as `fast.kova` or `HEADS` says.
     places: List<u16>,
+    // At `Fast`, whether the data is short and was known whole before the first search, and the shift that
+    // leaves as many bits of a hash as `places` has room for.
+    short: bool,
+    shift: u32,
     // The shortest match to take, but for those of three bytes, and whether `Balanced` looks for
     // these: both by what the literals before cost.
     shortest: usize,
@@ -138,21 +143,19 @@ pub struct Deflater implements Encoder {
 }
 
 pub fn Deflater.new(level: std::CompressionLevel) Deflater {
-    var places: usize = PLACES
-    if level == std::CompressionLevel.Fast {
-        places = PAIRS
-    }
     return Deflater{
-        buffer: List<u8>.filled(BUFFER, 0),
+        buffer: List<u8>.new(),
         filled: 0,
         view: 0,
         block: 0,
         at: 0,
         level: level,
-        places: List<u16>.filled(places, 0),
+        places: List<u16>.new(),
+        short: false,
+        shift: 32 - LAST_BITS,
         shortest: SHORTEST,
         dense: false,
-        sequences: List<u32>.filled(SEQUENCES, 0),
+        sequences: List<u32>.new(),
         count: 0,
         run: 0,
         counts: Counts.new(),
@@ -179,6 +182,16 @@ pub fn Deflater.new(level: std::CompressionLevel) Deflater {
 // all, `step` makes room.
 pub fn (z: mut Deflater)->take(bytes: []u8) usize {
     let n: usize = math::min(HELD - z.filled, bytes.len())
+    let least: usize = z.filled + n + AHEAD
+    if z.buffer.len() < least {
+        // Twice as large each time, but its full size at once from half of that: short data never needs as much,
+        // and the rest does.
+        var room: usize = math::max(least, 2 * z.buffer.len())
+        if room > BUFFER / 2 {
+            room = BUFFER
+        }
+        z.buffer->append_filled(room - z.buffer.len(), 0)
+    }
     z.buffer[z.filled..<(z.filled + n)] = bytes[..<n]
     z.filled += n
     if n > 0 {
@@ -245,9 +258,43 @@ fn (z: mut Deflater)->move_down() {
     z.view -= gone
 }
 
+// Makes the tables, `ends` telling whether all the data is there. Short data gets small ones, as clearing the
+// others would take longer than the search. What is written depends on their size, and that on the data and
+// its flushes alone, not on the pieces it came in.
+fn (z: mut Deflater)->make_tables(ends: bool) {
+    var places: usize = PLACES
+    var sequences: usize = SEQUENCES
+    if z.level == std::CompressionLevel.Fast {
+        places = Whole.places(z)
+        if ends && z.filled < RING {
+            // The power of two at or below its size, but 64 at least: twice as many hashes gain nothing.
+            var bits: u32 = 6
+            for (z.filled >> usize(bits + 1)) != 0 {
+                bits += 1
+            }
+            z.short = true
+            z.shift = 32 - bits
+            places = (usize(1) << usize(bits)) + z.filled
+            sequences = math::min(z.filled / SHORTEST + z.filled / RUN + 8, SEQUENCES)
+        }
+    }
+    z.places = List<u16>.filled(places, 0)
+    z.sequences = List<u32>.filled(sequences, 0)
+    var room: usize = BUFFER
+    if z.short {
+        room = z.filled + AHEAD
+    }
+    if z.buffer.len() < room {
+        z.buffer->append_filled(room - z.buffer.len(), 0)
+    }
+}
+
 // Finds matches up to where a block ends, and begins to write that block. False if it stopped
 // for more input, or if there is nothing to write.
 fn (z: mut Deflater)->make_block(upto: Upto) bool {
+    if z.sequences.len() == 0 {
+        z->make_tables(upto == Upto.End)
+    }
     var stop: usize = z.filled
     if upto == Upto.Room {
         stop -= AHEAD
@@ -283,7 +330,8 @@ fn (z: mut Deflater)->make_block(upto: Upto) bool {
             }
         }
         z.cost = together
-        z.part = Counts.new()
+        z.part.symbols = [512]u32.filled(0)
+        z.part.distances = [32]u32.filled(0)
         z.counted = z.count
         z.counted_to = z.at
         if ended || z.count + PART_SEQUENCES + 64 > SEQUENCES {
@@ -392,7 +440,8 @@ fn (z: mut Deflater)->begin_block(last: bool) {
         }
     }
     z.counts = z.part
-    z.part = Counts.new()
+    z.part.symbols = [512]u32.filled(0)
+    z.part.distances = [32]u32.filled(0)
     z.counted = z.count
     z.counted_to = z.at
 }
@@ -431,7 +480,9 @@ fn (z: mut Deflater)->write_header(out: mut []u8) {
 }
 
 fn (z: mut Deflater)->write_sequences(out: mut []u8) {
-    let data: []u8 = z.buffer[..<BUFFER]
+    let data: []u8 = z.buffer
+    // A copy, which no write through `z` can change: read from `z` each time, text takes 3% longer.
+    let coded: [256]u32 = z.codes.literals
     var p: Packer = z.packer
     var from: usize = z.from
     var i: usize = z.written
@@ -443,9 +494,9 @@ fn (z: mut Deflater)->write_sequences(out: mut []u8) {
         let literals: []u8 = data[from..<(from + run)]
         var j: usize = 0
         for j + 3 <= run {
-            let x: u64 = u64(z.codes.literals[usize(literals[j])])
-            let y: u64 = u64(z.codes.literals[usize(literals[j + 1])])
-            let w: u64 = u64(z.codes.literals[usize(literals[j + 2])])
+            let x: u64 = u64(coded[usize(literals[j])])
+            let y: u64 = u64(coded[usize(literals[j + 1])])
+            let w: u64 = u64(coded[usize(literals[j + 2])])
             let n: u64 = x >> 24
             let m: u64 = n +% (y >> 24)
             let bits: u64 = (x & 0xFFFF) | ((y & 0xFFFF) << (n & 63)) | ((w & 0xFFFF) << (m & 63))
@@ -453,7 +504,7 @@ fn (z: mut Deflater)->write_sequences(out: mut []u8) {
             j += 3
         }
         for byte in literals[j..] {
-            let entry: u32 = z.codes.literals[usize(byte)]
+            let entry: u32 = coded[usize(byte)]
             p->put(mut out, u64(entry & 0xFFFF), u64(entry >> 24))
         }
         from += run
