@@ -1,6 +1,7 @@
 //! Selection of one core instruction, its compares and its calls.
 
 import std
+import std::math
 import kova_compiler::core
 import kova_compiler::abi
 
@@ -641,14 +642,12 @@ fn (s: mut Selector)->select_inst(
             frame->clear()
             let args: []ValueId = p.values(call.args)
             // A count folded to a constant: the copy needs no call.
-            if call.callee == core::RUNTIME_MEMMOVE && g.sanitizer == core::Sanitizer.None {
-                let bytes: ?u64 = s.integer_literal(g, args[2])
-                if bytes != null && bytes <= u64(INLINE_COPY_BYTES) {
-                    if bytes != 0 {
-                        s.copy_inline(mut m, args[0], args[1], u32(bytes))
-                    }
-                    return
+            let copy: ?ConstantCopy = s.constant_copy(g, call.callee, args)
+            if copy != null {
+                if copy.bytes != 0 {
+                    s.copy_inline(mut m, args[0], copy.source, copy.bytes)
                 }
+                return
             }
             if (
                 g.sanitizer != core::Sanitizer.None
@@ -1155,9 +1154,7 @@ fn (s: Selector).bulk(
     if bytes == 0 {
         return
     }
-    let inline_copy: bool = (
-        callee == core::RUNTIME_MEMMOVE && bytes >= 16 && bytes <= INLINE_COPY_BYTES
-    )
+    let inline_copy: bool = callee == core::RUNTIME_MEMMOVE && bytes <= INLINE_COPY_BYTES
     var count: ValueId = dest
     if !inline_copy || g.sanitizer != core::Sanitizer.None {
         count = Selector.temp(mut m, word_lane())
@@ -1203,6 +1200,41 @@ fn (s: Selector).fill_inline(
     }
     s.add1(mut m, Op.Zero{ bytes: bytes }, in_reg(dest), null, clobbers)
     return true
+}
+
+// A runtime copy to its first argument that selection writes itself.
+struct ConstantCopy {
+    source: ValueId,
+    bytes: u32,
+}
+
+// The copy a `memmove` or a `copy_run` makes, if its size is a constant of at most
+// `INLINE_COPY_BYTES`. A run's copy whose two counts are the same constant passes its test, and
+// then only moves bytes, of ranges that may overlap.
+fn (s: Selector).constant_copy(g: core::Graph, callee: u32, args: []ValueId) ?ConstantCopy {
+    if g.sanitizer != core::Sanitizer.None {
+        return null
+    }
+    let source: ValueId
+    let bytes: ?u64
+    if callee == core::RUNTIME_MEMMOVE {
+        source = args[1]
+        bytes = s.integer_literal(g, args[2])
+    } else if callee == core::RUNTIME_COPY_RUN {
+        let count: ?u64 = s.integer_literal(g, args[1])
+        let size: ?u64 = s.integer_literal(g, args[4])
+        if count == null || size == null || count != s.integer_literal(g, args[3]) {
+            return null
+        }
+        source = args[2]
+        bytes = math::checked_mul(count, size)
+    } else {
+        return null
+    }
+    if bytes == null || bytes > u64(INLINE_COPY_BYTES) {
+        return null
+    }
+    return ConstantCopy{ source: source, bytes: u32(bytes) }
 }
 
 fn (s: Selector).copy_inline(m: mut Func, dest: ValueId, src: ValueId, bytes: u32) {

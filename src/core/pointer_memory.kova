@@ -135,8 +135,13 @@ fn (w: mut BodyLowering)->pointer_memory_next(
         }
         PointerMemory.Raw => turn = pending.op
         PointerMemory.CopySource => {
+            let array: ?ProjectedRun = pending.bounds.array
+            if array != null {
+                try w->finish_copy(m, body, plan, pending.bounds, array, true)
+                return null
+            }
             let source: ProjectedRun = try w->run_of(m, body, plan, pending.source, value)
-            try w->finish_copy(m, body, plan, pending.bounds, source)
+            try w->finish_copy(m, body, plan, pending.bounds, source, false)
             return null
         }
         PointerMemory.Bounds => {
@@ -438,7 +443,23 @@ struct ProjectedRun {
     layout: RunLayout,
 }
 
+// A run whose items' address is given away.
 fn (w: mut BodyLowering)->run_of(
+    m: checked::Module,
+    body: Lowered,
+    plan: BodyPlan,
+    at: checked::OccId,
+    value: Repr,
+) ProjectedRun!LowerFault {
+    let run: ProjectedRun = try w->run_at(m, body, plan, at, value)
+    // An array's items lie in its own storage.
+    if run.layout.inline_count != null {
+        w.graph->expose(run.items)
+    }
+    return run
+}
+
+fn (w: mut BodyLowering)->run_at(
     m: checked::Module,
     body: Lowered,
     plan: BodyPlan,
@@ -466,7 +487,6 @@ fn (w: mut BodyLowering)->run_of(
                 }
             }
         }
-        w.graph->expose(base)
     }
     return ProjectedRun{
         items: w->run_items(layout, base),
@@ -504,6 +524,8 @@ struct CopyBounds {
     dest: checked::OccId,
     start: ?ValueId = null,
     end: ?ValueId = null,
+    // The small array the source is a view of, copied from its own storage.
+    array: ?ProjectedRun = null,
 }
 
 // The bounds follow the indices of the place, and the source follows them.
@@ -540,6 +562,7 @@ fn (w: mut BodyLowering)->finish_copy(
     plan: BodyPlan,
     turn: CopyBounds,
     source: ProjectedRun,
+    small_array: bool,
 ) !LowerFault {
     let b: checked::Bodies = m.bodies
     let copy: checked::CopyRun = turn.copy
@@ -554,7 +577,7 @@ fn (w: mut BodyLowering)->finish_copy(
         return LowerFault.BadPlan
     }
     let base: ValueId = w->follow_field(place.cell, place.boxed)
-    if layout.inline_count != null {
+    if layout.inline_count != null && !small_array {
         w.graph->expose(base)
     }
     let dest = ProjectedRun{
@@ -570,8 +593,91 @@ fn (w: mut BodyLowering)->finish_copy(
         copy.inclusive,
         copy.loc,
     )
+    if !small_array {
+        let at: ValueId = w->pointer_site(b, plan, copy.at)
+        try w->copy_from(target, source, b.text(copy.fix), at)
+        return
+    }
+    let bytes: ?u32 = source.small_array()
+    if bytes == null {
+        return LowerFault.BadPlan
+    }
+    // The runtime refuses a wrong count before it touches an item and doesn't return, so it is
+    // given no address, and the array's slot stays private.
+    let bad: BlockId = w.graph->block([])
+    let pass: BlockId = w.graph->block([])
+    let wrong: ValueId = w.graph->compare(Comparison.Ne, target.count, source.count)
+    w.graph->end(Term.Branch{ cond: wrong, yes: bad, no: pass })
+    w.graph->begin(bad)
+    var to: ProjectedRun = target
+    to.items = w.graph->null_address()
+    var from: ProjectedRun = source
+    from.items = to.items
     let at: ValueId = w->pointer_site(b, plan, copy.at)
-    try w->copy_from(target, source, b.text(copy.fix), at)
+    try w->copy_from(to, from, b.text(copy.fix), at)
+    w->end_panic(b, copy.at, PanicReason.Message{ text: w.payloads->add_data(WRONG_COPY_COUNT) })
+    w.graph->begin(pass)
+    // Its source is read whole before anything is written, as the runtime's copy is.
+    w.graph->copy_at(target.items, 0, source.items, 0, bytes)
+}
+
+const WRONG_COPY_COUNT: String = "a copy's run has the wrong length"
+
+// The largest array copied into a run by its own instructions, in bytes.
+const OPEN_ARRAY_BYTES: u64 = 64
+
+// The size of a whole small array.
+fn (run: ProjectedRun).small_array() ?u32 {
+    let count: ?u64 = run.layout.inline_count
+    let stride: ?u32 = run.layout.stride
+    if (
+        count == null
+        || stride == null
+        || count == 0
+        || stride == 0
+        || count > OPEN_ARRAY_BYTES / u64(stride)
+    ) {
+        return null
+    }
+    return u32(count) * stride
+}
+
+// Whether the view `at` of `run` is the source of the copy that waits for it, which then takes
+// a small array from its own storage: passes store the values it was made of and drop the slot,
+// where a descriptor would give its address away.
+fn (w: mut BodyLowering)->copies_array(plan: BodyPlan, at: checked::OccId, run: ProjectedRun) bool {
+    if (
+        !plan.open_array_copies
+        || w.graph.sanitizer != Sanitizer.None
+        || run.small_array() == null
+        || w.frames.len() == 0
+    ) {
+        return false
+    }
+    let bounds: CopyBounds
+    let top: LowerFrame = w.frames.top()
+    match top {
+        LowerFrame.PointerMemory => {
+            let turn: PointerMemory = top.turn
+            match turn {
+                PointerMemory.CopySource => {
+                    if turn.source != at {
+                        return false
+                    }
+                    bounds = turn.bounds
+                }
+                _ => return false
+            }
+        }
+        _ => return false
+    }
+    var next: CopyBounds = bounds
+    next.array = run
+    w.frames->cut(w.frames.len() - 1)
+    w.frames->push(
+        LowerFrame.PointerMemory{ turn: PointerMemory.CopySource{ bounds: next, source: at } },
+    )
+    return true
 }
 
 fn (w: mut BodyLowering)->checked_range(
