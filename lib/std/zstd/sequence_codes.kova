@@ -1,14 +1,15 @@
 // The sequences of a zstd block being written: the codes of their numbers, and the bits of all that.
 import std
+import std::math
 
 // What the search for matches gives, a sequence in 64 bits:
 //   0–17   how many literals come before the match
-//   18–35  its length
+//   18–35  its length less 3
 //   36–63  its distance as a sequence says it: 3 more than it, or 1 for the last one and 2 for the one
 //          before that
 // Without literals before the match, 1 is the one before the last, and nothing else is less than 4.
 fn sequence_of(literals: usize, length: usize, value: usize) u64 {
-    return u64(literals) | (u64(length) << 18) | (u64(value) << 36)
+    return u64(literals) | (u64(length -% 3) << 18) | (u64(value) << 36)
 }
 
 const LENGTH_MASK: u64 = 0x3FFFF
@@ -18,46 +19,67 @@ const LENGTH_MASK: u64 = 0x3FFFF
 const MATCH_CODED: u64 = 1 << 6
 const OFFSET_CODED: u64 = 2 << 6
 
-// The numbers that a table says the code of: the first ones are of how many literals, the others of a match's
-// length less 3.
-const SMALL_LITERALS: usize = 64
-const SMALL_MATCHES: usize = 128
-
-// What each small number is written as:
-//   0–7    the place of its code
-//   8–15   how many extra bits follow it
-//   16–    the first number with that code: the extra bits are what is over
-fn small_codes() List<u32> {
-    var codes = List<u32>.filled(SMALL_LITERALS + SMALL_MATCHES, 0)
-    fill_small(mut codes[..<SMALL_LITERALS], LITERAL_LENGTHS, 0, 0)
-    fill_small(mut codes[SMALL_LITERALS..], MATCH_LENGTHS, 3, u32(MATCH_CODED))
-    return codes
-}
-
-// Fills `codes` from what a reader makes of each code, whose first number is `over` higher there.
-fn fill_small(codes: mut []u32, lengths: []u64, over: u32, place: u32) {
-    var at: usize = 0
-    var code: usize = 0
-    for at < codes.len() {
-        let length: u64 = lengths[code]
-        let first: u32 = u32.wrap(length >> 16) - over
-        let end: usize = at + (usize(1) << usize((length >> 8) & 31))
-        for some in mut codes[at..<end] {
-            some.* = (first << 16) | (u32.wrap(length) & 0xFF00) | (place + u32.wrap(code))
-        }
-        at = end
-        code += 1
-    }
-}
+// What a count of literals or a length is written as:
+//   0–5    how many extra bits follow its code
+//   8–15   the place of its code
+//   then 0, and in the highest bits the extra bits
+// Tables say it of the counts below 64, and of the lengths below 128 more than 3.
+const WIDE: u64 = 0x3FFC0 | (0x3FF80 << 18)
 
 // The same of a larger number: its code follows from how many bits it has.
 fn large_code(x: u64, codes: u64) u64 {
     let extra: u64 = u64(bit_length(u32.wrap(x))) -% 1
-    return (extra +% codes) | (extra << 8) | (u64(1) << ((extra +% 16) & 63))
+    // The highest bit of `x` comes to lie lowest.
+    return (math::rotate_right(x, extra) -% 1) | extra | ((extra +% codes) << 8)
 }
 
 const LARGE_LITERALS: u64 = 19
 const LARGE_MATCHES: u64 = MATCH_CODED + 36
+
+// Sets the codes of each sequence and counts them, and leaves its extra bits in its place, as
+// `Coders.write` takes them. Gives how many extra bits there are.
+fn (z: mut BlockEncoder)->code_sequences(all_counts: mut []u32) usize {
+    let sequences: mut []u64 = mut z.sequences[..<z.count]
+    let codes: mut []u32 = mut z.codes[..<z.count]
+    let counts: mut []u32 = mut all_counts[..<256]
+    var total: u64 = 0
+    for i in 0..<sequences.len() {
+        let sequence: u64 = sequences[i]
+        var ll: u64 = SMALL_LITERALS[usize(sequence & 63)]
+        var ml: u64 = SMALL_MATCHES[usize((sequence >> 18) & 127)]
+        if (sequence & WIDE) != 0 {
+            ll = literals_code(sequence & LENGTH_MASK)
+            ml = length_code((sequence >> 18) & LENGTH_MASK)
+        }
+        let value: u64 = sequence >> 36
+        let of: u64 = u64(bit_length(u32.wrap(value))) -% 1
+        // At most 32 bits of the lengths; what tells their codes goes.
+        let bits: u64 = ((ll >> (ml & 63)) | ml) & ~u64(0xFFFF)
+        let n: u64 = ((ll +% ml) & 63) +% of
+        counts[usize(u8.wrap(ll >> 8))] +%= 1
+        counts[usize(u8.wrap(ml >> 8))] +%= 1
+        counts[usize(u8.wrap(of +% OFFSET_CODED))] +%= 1
+        codes[i] = u32.wrap(((ll >> 8) & 255) | (ml & 0xFF00) | ((of +% OFFSET_CODED) << 16))
+        // The highest bit of `value` comes to lie lowest.
+        sequences[i] = ((bits >> (of & 63)) | math::rotate_right(value, of)) -% 1 +% n
+        total +%= n
+    }
+    return usize(total)
+}
+
+fn literals_code(plain: u64) u64 {
+    if plain < 64 {
+        return SMALL_LITERALS[usize(plain)]
+    }
+    return large_code(plain, LARGE_LITERALS)
+}
+
+fn length_code(length: u64) u64 {
+    if length < 128 {
+        return SMALL_MATCHES[usize(length)]
+    }
+    return large_code(length, LARGE_MATCHES)
+}
 
 // One of the three codes: its place among them, how many symbols it has, how many bits its count of
 // states has at most, and the code the format gives.
@@ -113,13 +135,16 @@ struct Coders {
     entries: List<u64>,
     states: List<u16>,
     logs: [3]usize,
+    // Whether to make no code for few sequences.
+    quick: bool,
 }
 
-fn Coders.new() Coders {
+fn Coders.new(quick: bool) Coders {
     return Coders{
         entries: List<u64>.filled(4 * CODED, 0),
         states: List<u16>.filled(3 * STATES, 0),
         logs: [NO_CODE, NO_CODE, NO_CODE],
+        quick: quick,
     }
 }
 
@@ -131,14 +156,18 @@ fn code_cost(counts: []u32, entries: []u64, log: usize) usize {
     if log == NO_CODE {
         return NEVER
     }
+    // One the format gives may have fewer symbols: a distance here never needs those it lacks.
     var cost: usize = 0
-    for symbol, count in counts {
-        if count != 0 {
-            if symbol >= entries.len() || entries[symbol] == 0 {
-                return NEVER
-            }
-            cost += usize(count) * cost_of(entries[symbol], log)
+    var lacks: u32 = 0
+    for symbol, entry in entries {
+        let count: u32 = counts[symbol]
+        cost +%= usize(count) *% cost_of(entry, log)
+        if entry == 0 {
+            lacks |= count
         }
+    }
+    if lacks != 0 {
+        return NEVER
     }
     return cost / 256
 }
@@ -176,10 +205,9 @@ fn (c: mut Coders)->choose(
     var last: usize = 0
     var kinds: usize = 0
     for symbol, count in counts {
-        if count != 0 {
-            last = symbol
-            kinds += 1
-        }
+        let comes = usize(u8(count != 0))
+        last = math::max(last, symbol *% comes)
+        kinds +%= comes
     }
     if kinds == 1 {
         if given > 8 && again > 8 {
@@ -188,6 +216,8 @@ fn (c: mut Coders)->choose(
             out[at] = u8.wrap(last)
             return Choice{ mode: MODE_SINGLE, at: at + 1, cost: 8 }
         }
+    } else if c.quick && total < (usize(1) << kind.given_log) {
+        // One made for so few would save next to nothing.
     } else {
         // What a block says of a code takes about 5 bits for each symbol in it. This also keeps a new
         // code from a block with so few sequences that less than 4 bytes follow from where the
@@ -200,9 +230,7 @@ fn (c: mut Coders)->choose(
             let end: usize = write_parts(parts, log, mut out, at)
             var cost: usize = 0
             for symbol, count in counts {
-                if count != 0 {
-                    cost += usize(count) * part_cost(parts[symbol], log)
-                }
+                cost +%= usize(count) *% part_cost(parts[symbol], log)
             }
             cost = cost / 256 + (end - at) * 8
             if cost < given && cost < again {
@@ -215,6 +243,14 @@ fn (c: mut Coders)->choose(
     if again <= given {
         return Choice{ mode: MODE_LAST, at: at, cost: again }
     }
+    return c->give(kind, at, given)
+}
+
+// Takes the code the format gives.
+fn (c: mut Coders)->give(kind: Coded, at: usize, given: usize) Choice {
+    let place: usize = kind.place
+    let entries: mut []u64 = mut c.entries[(place * CODED)..<(place * CODED + CODED)]
+    let states: mut []u16 = mut c.states[(place * STATES)..<(place * STATES + STATES)]
     let from: []u64 = kind.given_entries
     // It has all symbols that come: a distance here never needs one of the last three.
     for symbol, entry in from {
@@ -226,16 +262,19 @@ fn (c: mut Coders)->choose(
     return Choice{ mode: MODE_GIVEN, at: at, cost: given }
 }
 
-// What a symbol with `part` of `1 << log` states costs, 256 for each bit.
+// What a symbol with `part` of `1 << log` states costs, 256 for each bit; nothing of use for none.
 fn part_cost(part: u16, log: usize) usize {
-    let x = u32(part)
-    return log * 256 - usize(weight_of(x) / u64(x)) / 16
+    return log *% 256 -% usize(log_of(u32(part)) / 16)
 }
 
 // Writes the bits of sequences to `out` from `at` on, and gives where they end. `codes` are the
 // places of their codes, 8 bits for each of the three, and `extras` the extra bits of each, put
-// together, with how many there are from bit 56 on: at most 53, as a block's counts of literals and
-// lengths take 16 each, and a distance within 2 MiB 21. `Bits` holds 63.
+// together in the highest bits, with how many there are in the lowest 8: at most 53, as a block's counts
+// of literals and lengths take 16 each, and a distance within 2 MiB 21.
+//
+// New bits go in from the top, as in `write_stream`. A state turned right by the count of bits it
+// gives has them at the top, and below them what says the next state, which needs no more than 10
+// bits: they are of no account in a word that holds at most 54.
 fn (c: Coders).write(codes: []u32, extras: []u64, out: mut []u8, at: usize) usize {
     let entries: []u64 = c.entries[..<256]
     let states: []u16 = c.states[..<(3 * STATES)]
@@ -245,43 +284,253 @@ fn (c: Coders).write(codes: []u32, extras: []u64, out: mut []u8, at: usize) usiz
     var literal: u64 = first_state(states, entries[usize(u8.wrap(last))])
     var length: u64 = first_state(states, entries[usize(u8.wrap(last >> 8))])
     var offset: u64 = first_state(states, entries[usize(u8.wrap(last >> 16))])
-    var to: Bits = Bits.new(at)
-    to->add(extras[i] & EXTRA_MASK, extras[i] >> 56)
-    to->flush(mut out)
-    for i > 0 {
+    var word: u64 = extras[i]
+    var held: u64 = word & 63
+    var to: usize = at
+    for {
+        // Where nothing is held, what this writes is written over: more always follows.
+        out[to..<(to +% 8)] = u64.to_little_endian(word >> ((64 -% held) & 63))
+        to +%= usize(held >> 3)
+        held &= 7
+        if i == 0 {
+            break
+        }
         i -= 1
         let code: u32 = codes[i]
         let extra: u64 = extras[i]
         let of: u64 = entries[usize(u8.wrap(code >> 16))]
         let n: u64 = bits_of_state(of, offset)
-        to->add(low_bits(offset, n), n)
-        offset = state_after(states, of, offset, n)
+        let low_of: u64 = math::rotate_right(offset, n)
+        word = (word >> (n & 63)) | low_of
+        offset = u64(states[usize(u32.wrap(low_of +% (of >> 32)))])
         let ml: u64 = entries[usize(u8.wrap(code >> 8))]
         let m: u64 = bits_of_state(ml, length)
-        to->add(low_bits(length, m), m)
-        length = state_after(states, ml, length, m)
+        let low_ml: u64 = math::rotate_right(length, m)
+        word = (word >> (m & 63)) | low_ml
+        length = u64(states[usize(u32.wrap(low_ml +% (ml >> 32)))])
         let ll: u64 = entries[usize(u8.wrap(code))]
         let l: u64 = bits_of_state(ll, literal)
-        to->add(low_bits(literal, l), l)
-        literal = state_after(states, ll, literal, l)
-        // The three take 26 bits at most, and up to 7 were held before them: with 30 more, 63.
-        if extra >= (31 << 56) {
-            to->flush(mut out)
+        let low_ll: u64 = math::rotate_right(literal, l)
+        word = (word >> (l & 63)) | low_ll
+        literal = u64(states[usize(u32.wrap(low_ll +% (ll >> 32)))])
+        held +%= n +% m +% l
+        // The three take 26 bits at most, and up to 7 were held before them: with 24 more, 57, and the
+        // lowest 6 bits of the word are still of no account.
+        var bits: u64 = extra
+        if (extra & 63) > 24 {
+            bits &= ~u64(63)
+            out[to..<(to +% 8)] = u64.to_little_endian(word >> ((64 -% held) & 63))
+            to +%= usize(held >> 3)
+            held &= 7
         }
-        to->add(extra & EXTRA_MASK, extra >> 56)
-        to->flush(mut out)
+        word = (word >> (extra & 63)) | bits
+        held +%= extra & 63
+    }
+    var rest: Bits = Bits.new(to)
+    if held > 0 {
+        rest->add(word >> ((64 -% held) & 63), held)
     }
     let logs: [3]usize = c.logs
-    to->add(length - (u64(1) << u64(logs[MATCH_PLACE])), u64(logs[MATCH_PLACE]))
-    to->add(offset - (u64(1) << u64(logs[OFFSET_PLACE])), u64(logs[OFFSET_PLACE]))
-    to->add(literal - (u64(1) << u64(logs[LITERAL_PLACE])), u64(logs[LITERAL_PLACE]))
-    to->flush(mut out)
-    return to->close(mut out)
+    rest->add(length - (u64(1) << u64(logs[MATCH_PLACE])), u64(logs[MATCH_PLACE]))
+    rest->add(offset - (u64(1) << u64(logs[OFFSET_PLACE])), u64(logs[OFFSET_PLACE]))
+    rest->add(literal - (u64(1) << u64(logs[LITERAL_PLACE])), u64(logs[LITERAL_PLACE]))
+    rest->flush(mut out)
+    return rest->close(mut out)
 }
 
-const EXTRA_MASK: u64 = 0xFF_FFFF_FFFF_FFFF
-
-// The `n` lowest bits of `state`.
-fn low_bits(state: u64, n: u64) u64 {
-    return state & ((u64(1) << (n & 63)) -% 1)
-}
+const SMALL_LITERALS: [64]u64 = [
+    0x0000_0000_0000_0000,
+    0x0000_0000_0000_0100,
+    0x0000_0000_0000_0200,
+    0x0000_0000_0000_0300,
+    0x0000_0000_0000_0400,
+    0x0000_0000_0000_0500,
+    0x0000_0000_0000_0600,
+    0x0000_0000_0000_0700,
+    0x0000_0000_0000_0800,
+    0x0000_0000_0000_0900,
+    0x0000_0000_0000_0A00,
+    0x0000_0000_0000_0B00,
+    0x0000_0000_0000_0C00,
+    0x0000_0000_0000_0D00,
+    0x0000_0000_0000_0E00,
+    0x0000_0000_0000_0F00,
+    0x0000_0000_0000_1001,
+    0x8000_0000_0000_1001,
+    0x0000_0000_0000_1101,
+    0x8000_0000_0000_1101,
+    0x0000_0000_0000_1201,
+    0x8000_0000_0000_1201,
+    0x0000_0000_0000_1301,
+    0x8000_0000_0000_1301,
+    0x0000_0000_0000_1402,
+    0x4000_0000_0000_1402,
+    0x8000_0000_0000_1402,
+    0xC000_0000_0000_1402,
+    0x0000_0000_0000_1502,
+    0x4000_0000_0000_1502,
+    0x8000_0000_0000_1502,
+    0xC000_0000_0000_1502,
+    0x0000_0000_0000_1603,
+    0x2000_0000_0000_1603,
+    0x4000_0000_0000_1603,
+    0x6000_0000_0000_1603,
+    0x8000_0000_0000_1603,
+    0xA000_0000_0000_1603,
+    0xC000_0000_0000_1603,
+    0xE000_0000_0000_1603,
+    0x0000_0000_0000_1703,
+    0x2000_0000_0000_1703,
+    0x4000_0000_0000_1703,
+    0x6000_0000_0000_1703,
+    0x8000_0000_0000_1703,
+    0xA000_0000_0000_1703,
+    0xC000_0000_0000_1703,
+    0xE000_0000_0000_1703,
+    0x0000_0000_0000_1804,
+    0x1000_0000_0000_1804,
+    0x2000_0000_0000_1804,
+    0x3000_0000_0000_1804,
+    0x4000_0000_0000_1804,
+    0x5000_0000_0000_1804,
+    0x6000_0000_0000_1804,
+    0x7000_0000_0000_1804,
+    0x8000_0000_0000_1804,
+    0x9000_0000_0000_1804,
+    0xA000_0000_0000_1804,
+    0xB000_0000_0000_1804,
+    0xC000_0000_0000_1804,
+    0xD000_0000_0000_1804,
+    0xE000_0000_0000_1804,
+    0xF000_0000_0000_1804,
+]
+const SMALL_MATCHES: [128]u64 = [
+    0x0000_0000_0000_4000,
+    0x0000_0000_0000_4100,
+    0x0000_0000_0000_4200,
+    0x0000_0000_0000_4300,
+    0x0000_0000_0000_4400,
+    0x0000_0000_0000_4500,
+    0x0000_0000_0000_4600,
+    0x0000_0000_0000_4700,
+    0x0000_0000_0000_4800,
+    0x0000_0000_0000_4900,
+    0x0000_0000_0000_4A00,
+    0x0000_0000_0000_4B00,
+    0x0000_0000_0000_4C00,
+    0x0000_0000_0000_4D00,
+    0x0000_0000_0000_4E00,
+    0x0000_0000_0000_4F00,
+    0x0000_0000_0000_5000,
+    0x0000_0000_0000_5100,
+    0x0000_0000_0000_5200,
+    0x0000_0000_0000_5300,
+    0x0000_0000_0000_5400,
+    0x0000_0000_0000_5500,
+    0x0000_0000_0000_5600,
+    0x0000_0000_0000_5700,
+    0x0000_0000_0000_5800,
+    0x0000_0000_0000_5900,
+    0x0000_0000_0000_5A00,
+    0x0000_0000_0000_5B00,
+    0x0000_0000_0000_5C00,
+    0x0000_0000_0000_5D00,
+    0x0000_0000_0000_5E00,
+    0x0000_0000_0000_5F00,
+    0x0000_0000_0000_6001,
+    0x8000_0000_0000_6001,
+    0x0000_0000_0000_6101,
+    0x8000_0000_0000_6101,
+    0x0000_0000_0000_6201,
+    0x8000_0000_0000_6201,
+    0x0000_0000_0000_6301,
+    0x8000_0000_0000_6301,
+    0x0000_0000_0000_6402,
+    0x4000_0000_0000_6402,
+    0x8000_0000_0000_6402,
+    0xC000_0000_0000_6402,
+    0x0000_0000_0000_6502,
+    0x4000_0000_0000_6502,
+    0x8000_0000_0000_6502,
+    0xC000_0000_0000_6502,
+    0x0000_0000_0000_6603,
+    0x2000_0000_0000_6603,
+    0x4000_0000_0000_6603,
+    0x6000_0000_0000_6603,
+    0x8000_0000_0000_6603,
+    0xA000_0000_0000_6603,
+    0xC000_0000_0000_6603,
+    0xE000_0000_0000_6603,
+    0x0000_0000_0000_6703,
+    0x2000_0000_0000_6703,
+    0x4000_0000_0000_6703,
+    0x6000_0000_0000_6703,
+    0x8000_0000_0000_6703,
+    0xA000_0000_0000_6703,
+    0xC000_0000_0000_6703,
+    0xE000_0000_0000_6703,
+    0x0000_0000_0000_6804,
+    0x1000_0000_0000_6804,
+    0x2000_0000_0000_6804,
+    0x3000_0000_0000_6804,
+    0x4000_0000_0000_6804,
+    0x5000_0000_0000_6804,
+    0x6000_0000_0000_6804,
+    0x7000_0000_0000_6804,
+    0x8000_0000_0000_6804,
+    0x9000_0000_0000_6804,
+    0xA000_0000_0000_6804,
+    0xB000_0000_0000_6804,
+    0xC000_0000_0000_6804,
+    0xD000_0000_0000_6804,
+    0xE000_0000_0000_6804,
+    0xF000_0000_0000_6804,
+    0x0000_0000_0000_6904,
+    0x1000_0000_0000_6904,
+    0x2000_0000_0000_6904,
+    0x3000_0000_0000_6904,
+    0x4000_0000_0000_6904,
+    0x5000_0000_0000_6904,
+    0x6000_0000_0000_6904,
+    0x7000_0000_0000_6904,
+    0x8000_0000_0000_6904,
+    0x9000_0000_0000_6904,
+    0xA000_0000_0000_6904,
+    0xB000_0000_0000_6904,
+    0xC000_0000_0000_6904,
+    0xD000_0000_0000_6904,
+    0xE000_0000_0000_6904,
+    0xF000_0000_0000_6904,
+    0x0000_0000_0000_6A05,
+    0x0800_0000_0000_6A05,
+    0x1000_0000_0000_6A05,
+    0x1800_0000_0000_6A05,
+    0x2000_0000_0000_6A05,
+    0x2800_0000_0000_6A05,
+    0x3000_0000_0000_6A05,
+    0x3800_0000_0000_6A05,
+    0x4000_0000_0000_6A05,
+    0x4800_0000_0000_6A05,
+    0x5000_0000_0000_6A05,
+    0x5800_0000_0000_6A05,
+    0x6000_0000_0000_6A05,
+    0x6800_0000_0000_6A05,
+    0x7000_0000_0000_6A05,
+    0x7800_0000_0000_6A05,
+    0x8000_0000_0000_6A05,
+    0x8800_0000_0000_6A05,
+    0x9000_0000_0000_6A05,
+    0x9800_0000_0000_6A05,
+    0xA000_0000_0000_6A05,
+    0xA800_0000_0000_6A05,
+    0xB000_0000_0000_6A05,
+    0xB800_0000_0000_6A05,
+    0xC000_0000_0000_6A05,
+    0xC800_0000_0000_6A05,
+    0xD000_0000_0000_6A05,
+    0xD800_0000_0000_6A05,
+    0xE000_0000_0000_6A05,
+    0xE800_0000_0000_6A05,
+    0xF000_0000_0000_6A05,
+    0xF800_0000_0000_6A05,
+]

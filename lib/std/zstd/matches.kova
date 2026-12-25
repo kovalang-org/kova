@@ -23,29 +23,30 @@ fn shift_of(table: []u32) u64 {
 }
 
 // The table at `Fast`.
-const FAST_BITS: usize = 14
+const FAST_BITS: usize = 15
 const FAST_TAG: u32 = 12
 const FAST_WINDOW: usize = 512 * 1024
 
-// The hash of the first bytes of a word, all but the last `drop` bits of it.
-fn hash_first(word: u64, drop: u64) u64 {
-    return (word << (drop & 63)) *% 0x9E37_79B1_85EB_CA87
+// What the hash of a word is by, for data of `size` bytes: of its first 7 bytes, or fewer where the data
+// is small, as there are fewer matches to choose from. The others are shifted out.
+fn fast_factor(size: usize) u64 {
+    if size <= 16 * 1024 {
+        return FACTOR << 24
+    }
+    if size <= 256 * 1024 {
+        return FACTOR << 16
+    }
+    return FACTOR << 8
 }
 
-// At `Fast` it is of 6 bytes, or of 5 where the data is small: there are fewer matches to choose from.
-fn fast_drop(table: []u32) u64 {
-    if table.len() < (1 << FAST_BITS) {
-        return 24
-    }
-    return 16
-}
+const FACTOR: u64 = 0x9E37_79B1_85EB_CA87
 
 fn load_eight(view: []u8, at: usize) u64 {
-    return u64.from_little_endian(view[at..][..<8])
+    return u64.from_little_endian(view[at..<(at +% 8)])
 }
 
 fn load_four(view: []u8, at: usize) u32 {
-    return u32.from_little_endian(view[at..][..<4])
+    return u32.from_little_endian(view[at..<(at +% 4)])
 }
 
 // How many bytes at `a` and `b`, a later place, are the same, up to the end of `view`.
@@ -54,7 +55,7 @@ fn common(view: []u8, a: usize, b: usize) usize {
     let x: []u8 = view[a..][..<y.len()]
     var n: usize = 0
     for n +% 16 <= y.len() {
-        let same: mask8x16 = u8x16.load(x[n..][..<16]) == u8x16.load(y[n..][..<16])
+        let same: mask8x16 = u8x16.load(x[n..<(n +% 16)]) == u8x16.load(y[n..<(n +% 16)])
         let differs: ?usize = (~same).first()
         if differs != null {
             return n +% differs
@@ -83,7 +84,7 @@ fn common_before(view: []u8, a: usize, b: usize, most: usize) usize {
 fn (z: mut BlockEncoder)->find_fast(view: []u8, from: usize) usize {
     let table: mut []u32 = mut z.places[..<z.places.len()]
     let shift: u64 = shift_of(table)
-    let drop: u64 = fast_drop(table)
+    let factor: u64 = z.factor
     let sequences: mut []u64 = mut z.sequences[..<z.sequences.len()]
     // Where a match is found from this place on, its distance is within the window anywhere in the block.
     let floor: usize = less(view.len(), FAST_WINDOW)
@@ -99,7 +100,7 @@ fn (z: mut BlockEncoder)->find_fast(view: []u8, from: usize) usize {
         var place: usize = 0
         for at < limit {
             let word: u64 = load_eight(view, at)
-            let hash: u64 = hash_first(word, drop)
+            let hash: u64 = word *% factor
             let slot: usize = usize(hash >> (shift & 63))
             let mark: u32 = fast_mark(at, hash)
             let entry: u32 = table[slot]
@@ -109,7 +110,7 @@ fn (z: mut BlockEncoder)->find_fast(view: []u8, from: usize) usize {
                 break
             }
             at +%= 1
-            let next_hash: u64 = hash_first(word >> 8, drop)
+            let next_hash: u64 = (word >> 8) *% factor
             let next_slot: usize = usize(next_hash >> (shift & 63))
             let next_mark: u32 = fast_mark(at, next_hash)
             let next_entry: u32 = table[next_slot]
@@ -152,9 +153,9 @@ fn (z: mut BlockEncoder)->find_fast(view: []u8, from: usize) usize {
         count += 1
         let after: usize = at + length
         if after < limit {
-            enter_fast(view, mut table, shift, at + 1)
-            enter_fast(view, mut table, shift, at + 2)
-            enter_fast(view, mut table, shift, after - 2)
+            enter_fast(view, mut table, shift, factor, at +% 1)
+            enter_fast(view, mut table, shift, factor, at +% 2)
+            enter_fast(view, mut table, shift, factor, after -% 2)
         }
         at = after
         start = after
@@ -167,7 +168,7 @@ fn (z: mut BlockEncoder)->find_fast(view: []u8, from: usize) usize {
             let last: usize = rep
             rep = other
             other = last
-            enter_fast(view, mut table, shift, at)
+            enter_fast(view, mut table, shift, factor, at)
             sequences[count] = sequence_of(0, again, 1)
             count += 1
             at += again
@@ -187,14 +188,14 @@ fn less(a: usize, b: usize) usize {
     return math::max(a, b) - b
 }
 
-fn enter_fast(view: []u8, table: mut []u32, shift: u64, at: usize) {
-    let hash: u64 = hash_first(load_eight(view, at), fast_drop(table))
+fn enter_fast(view: []u8, table: mut []u32, shift: u64, factor: u64, at: usize) {
+    let hash: u64 = load_eight(view, at) *% factor
     table[usize(hash >> (shift & 63))] = fast_mark(at, hash)
 }
 
 // What an entry at `Fast` is for the place `at`.
 fn fast_mark(at: usize, hash: u64) u32 {
-    return u32.wrap((u64(at) << u64(FAST_TAG)) | ((hash >> 38) & 0xFFF))
+    return u32.wrap((at << 12) | usize((hash >> 38) & 0xFFF))
 }
 
 // The tables at `Balanced`: one by the hash of 8 bytes, and one half as large by the hash of 5.
@@ -203,16 +204,16 @@ const BALANCED_TAG: u32 = 10
 const BALANCED_WINDOW: usize = 2 * 1024 * 1024
 
 fn hash_eight(word: u64) u64 {
-    return word *% 0x9E37_79B1_85EB_CA87
+    return word *% FACTOR
 }
 
 fn hash_five(word: u64) u64 {
-    return (word << 24) *% 0x9E37_79B1_85EB_CA87
+    return word *% (FACTOR << 24)
 }
 
 // What an entry at `Balanced` is for the place `at`.
 fn balanced_mark(at: usize, hash: u64) u32 {
-    return u32.wrap((u64(at) << u64(BALANCED_TAG)) | ((hash >> 32) & 0x3FF))
+    return u32.wrap((at << 10) | usize((hash >> 32) & 0x3FF))
 }
 
 fn (z: mut BlockEncoder)->find_balanced(view: []u8, from: usize) usize {

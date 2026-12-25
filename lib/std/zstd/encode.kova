@@ -10,6 +10,8 @@ struct BlockEncoder {
     level: std::CompressionLevel,
     // Where to look for matches.
     places: List<u32>,
+    // What the hash at `Fast` is by.
+    factor: u64,
     // At `Balanced`, the second table.
     short_places: List<u32>,
     // The last two distances, as a reader knows them.
@@ -18,7 +20,6 @@ struct BlockEncoder {
     sequences: List<u64>,
     count: usize,
     codes: List<u32>,
-    small_codes: List<u32>,
     // Its literals.
     literals: List<u8>,
     literal_codes: LiteralCodes,
@@ -29,26 +30,29 @@ struct BlockEncoder {
 fn BlockEncoder.new(level: std::CompressionLevel, size: ?usize) BlockEncoder {
     let most: usize = math::min(size ?? BLOCK, BLOCK)
     // A match has `SHORTEST` bytes at least.
-    let sequences: usize = math::min(most / SHORTEST + 1, SEQUENCES)
+    var sequences: usize = math::min(most / SHORTEST + 1, SEQUENCES)
     let whole: usize = size ?? usize.MAX
     var places: usize = usize(1) << table_bits(whole, LONG_BITS)
     var short_places: usize = places / 2
     if level == std::CompressionLevel.Fast {
-        places = usize(1) << table_bits(whole, FAST_BITS)
+        // One entry for each byte is enough here, and a small body pays for clearing them.
+        places = usize(1) << table_bits(whole / 2, FAST_BITS)
         short_places = 0
+        // More would gain nothing here: a block that ends early has codes that fit it better.
+        sequences = math::min(sequences, SEQUENCES / 2)
     }
     return BlockEncoder{
         level: level,
         places: List<u32>.filled(places, 0),
+        factor: fast_factor(whole),
         short_places: List<u32>.filled(short_places, 0),
         near: [1, 4],
         sequences: List<u64>.filled(sequences, 0),
         count: 0,
         codes: List<u32>.filled(sequences, 0),
-        small_codes: small_codes(),
         literals: List<u8>.filled(most, 0),
         literal_codes: LiteralCodes.new(),
-        coders: Coders.new(),
+        coders: Coders.new(level == std::CompressionLevel.Fast),
     }
 }
 
@@ -119,10 +123,8 @@ fn (z: mut BlockEncoder)->write_block(
     at: usize,
 ) usize {
     let count: usize = z.count
-    // How often each code comes, by its place.
-    var counts = [256]u32.filled(0)
-    let gathered: Gathered = z->gather(view[..<end], from, mut counts)
-    var to: usize = z.literal_codes->write(z.literals[..<gathered.literals], mut out, at)
+    let literals: usize = z->gather(view[..<end], from)
+    var to: usize = z.literal_codes->write(z.literals[..<literals], mut out, at)
     if count >= 128 {
         // `SEQUENCES` is under what the third form is for.
         out[to] = u8.wrap((count >> 8) + 128)
@@ -133,74 +135,40 @@ fn (z: mut BlockEncoder)->write_block(
     if count == 0 {
         return to
     }
+    // How often each code comes, by its place.
+    var counts = [256]u32.filled(0)
+    let extra: usize = z->code_sequences(mut counts)
     let modes: usize = to
     let ll: Choice = z.coders->choose(coded(LITERAL_PLACE), counts, count, mut out, modes + 1)
     let of: Choice = z.coders->choose(coded(OFFSET_PLACE), counts, count, mut out, ll.at)
     let ml: Choice = z.coders->choose(coded(MATCH_PLACE), counts, count, mut out, of.at)
     out[modes] = (ll.mode << 6) | (of.mode << 4) | (ml.mode << 2)
-    if ml.at - at + (ll.cost + of.cost + ml.cost + gathered.extra) / 8 >= end - from {
+    if ml.at - at + (ll.cost + of.cost + ml.cost + extra) / 8 >= end - from {
         return 0
     }
     return z.coders.write(z.codes[..<count], z.sequences[..<count], mut out, ml.at)
 }
 
-// How many literals a block has, and how many extra bits its sequences.
-struct Gathered {
-    literals: usize,
-    extra: usize,
-}
-
-// Puts the literals of the block that ends where `view` does, and begins at `from`, side by side;
-// sets the codes of each of its sequences, and counts them; and leaves in `sequences` the extra
-// bits, with how many there are from bit 56 on.
-fn (z: mut BlockEncoder)->gather(view: []u8, from: usize, all_counts: mut []u32) Gathered {
-    let sequences: mut []u64 = mut z.sequences[..<z.count]
-    let codes: mut []u32 = mut z.codes[..<z.count]
+// Puts the literals of the block that ends where `view` does, and begins at `from`, side by side,
+// and gives how many they are.
+fn (z: mut BlockEncoder)->gather(view: []u8, from: usize) usize {
     let literals: mut []u8 = mut z.literals[..<z.literals.len()]
-    let literal_codes: []u32 = z.small_codes[..<SMALL_LITERALS]
-    let match_codes: []u32 = z.small_codes[SMALL_LITERALS..<(SMALL_LITERALS + SMALL_MATCHES)]
-    // A byte is always a place in it.
-    let counts: mut []u32 = mut all_counts[..<256]
     var place: usize = from
     var filled: usize = 0
-    var extra: usize = 0
-    for i in 0..<sequences.len() {
-        let sequence: u64 = sequences[i]
-        let plain: u64 = sequence & LENGTH_MASK
-        let length: u64 = ((sequence >> 18) & LENGTH_MASK) -% 3
-        let value: u64 = sequence >> 36
-        copy_literals(view[place..], mut literals[filled..], usize(plain))
-        filled +%= usize(plain)
-        place +%= usize(plain +% length) +% 3
-        var ll: u64 = 0
-        if plain < u64(SMALL_LITERALS) {
-            ll = u64(literal_codes[usize(plain)])
+    for sequence in z.sequences[..<z.count] {
+        let plain: usize = usize(sequence & LENGTH_MASK)
+        if plain <= 16 && place + 16 <= view.len() && filled + 16 <= literals.len() {
+            let some = u8x16.load(view[place..<(place +% 16)])
+            some.store(mut literals[filled..<(filled +% 16)])
         } else {
-            ll = large_code(plain, LARGE_LITERALS)
+            copy_literals(view[place..], mut literals[filled..], plain)
         }
-        var ml: u64 = 0
-        if length < u64(SMALL_MATCHES) {
-            ml = u64(match_codes[usize(length)])
-        } else {
-            ml = large_code(length, LARGE_MATCHES)
-        }
-        let of: u64 = u64(bit_length(u32.wrap(value))) -% 1
-        counts[usize(u8.wrap(ll))] +%= 1
-        counts[usize(u8.wrap(ml))] +%= 1
-        counts[usize(u8.wrap(of +% OFFSET_CODED))] +%= 1
-        codes[i] = u32.wrap((ll & 255) | ((ml & 255) << 8) | ((of +% OFFSET_CODED) << 16))
-        var n: u64 = (ll >> 8) & 63
-        var bits: u64 = plain -% (ll >> 16)
-        bits |= (length -% (ml >> 16)) << n
-        n +%= (ml >> 8) & 63
-        bits |= (value -% (u64(1) << (of & 63))) << (n & 63)
-        n +%= of
-        sequences[i] = bits | (n << 56)
-        extra +%= usize(n)
+        filled +%= plain
+        place +%= plain +% usize((sequence >> 18) & LENGTH_MASK) +% 3
     }
     let rest: usize = view.len() - place
     literals[filled..<(filled + rest)] = view[place..]
-    return Gathered{ literals: filled + rest, extra: extra }
+    return filled + rest
 }
 
 // Copies the first `count` bytes, and maybe up to 15 more. `to` is as long as `from` at least.
