@@ -95,6 +95,54 @@ static size_t weave(uint8_t *out, size_t room)
     return at;
 }
 
+// Short words in no order, in which nearly every place has a match, and data with hardly any or with long
+// ones, in turn: an encoder may search each kind in its own way, and has to change between them anywhere. A
+// change is often just before the end, and that often where an encoder's buffer is full: `std`'s takes
+// 98,040 bytes and then a window's size more each time, and looks for matches in 65,272 or 65,536 at once.
+static size_t swing(uint8_t *out, size_t room)
+{
+    static const size_t full[] = {98040, 65272, 65536};
+    uint8_t words[7 * 2000];
+    uint32_t letters = 2 + below(40);
+    for (size_t i = 0; i < sizeof words; i++) {
+        words[i] = (uint8_t)(97 + below(letters));
+    }
+    uint32_t used = 20 + below(1980);
+    uint32_t apart = below(4);
+    size_t size = below(3) == 0 ? 40000 + below(260000) : full[below(3)] + 32768 * (size_t)below(5);
+    size += below(2) == 0 ? 0 : below(600);
+    if (size > room) {
+        size = room;
+    }
+    size_t last = size - below(30000);
+    size_t at = 0;
+    for (uint32_t turn = below(2); at < size; turn++) {
+        size_t end = at + 1000 + below(below(3) == 0 ? 8000 : 70000);
+        if (at < last && end > last) {
+            end = last;
+        }
+        if (end > size) {
+            end = size;
+        }
+        int dense = turn % 2 != 0 && at != last;
+        uint32_t thin = below(4);
+        while (at < end) {
+            const uint8_t *word = words + 7 * (size_t)below(used);
+            size_t n = dense ? 3 + (size_t)(word - words) % 5 : 0;
+            for (size_t i = 0; i < n && at < end; i++) {
+                out[at++] = word[i];
+            }
+            for (uint32_t i = 0; i < (dense ? apart : 64) && at < end; i++) {
+                size_t back = 1 + below(100);
+                out[at] = dense || thin == 0 ? (uint8_t)below(256) : thin == 1 ? (uint8_t)below(16)
+                    : thin == 2 || at < back ? 0 : out[at - back];
+                at++;
+            }
+        }
+    }
+    return at;
+}
+
 // Plain data for an encoder: one piece of `make_plain`, or now and then many, more than an encoder's
 // window and its blocks hold.
 size_t fuzz_plain(uint64_t seed, uint8_t *out, size_t room)
@@ -102,6 +150,9 @@ size_t fuzz_plain(uint64_t seed, uint8_t *out, size_t room)
     state = seed;
     if (below(16) == 0) {
         return weave(out, room);
+    }
+    if (below(16) == 0) {
+        return swing(out, room);
     }
     uint32_t pieces = below(20) == 0 ? 1 + below(60) : 1;
     size_t at = 0;

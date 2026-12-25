@@ -1,0 +1,395 @@
+// The plan, by which `Balanced` codes dense data: where matches are short and nearly every place has one.
+//
+// It finds one match for each place, then plans a stretch of the input from its end back. For each place
+// the least that the rest of the stretch costs from there is known once it is for the places after it:
+// a literal and what the next place costs, or a match and what the place at its end does. A match chosen
+// for the next place may hold here too, one byte longer. Which is less is settled by taking the smaller of
+// two numbers, which needs no branch, and so no guess. That takes about the same time for each byte,
+// whatever the data; a search takes its time for each match, so where they are long it is faster.
+import std
+import std::math
+
+// The table of places: the last one with the same hash of three bytes, for each of 14 bits; and from
+// `LONGS` on of five bytes, for each of 15 bits. Places are counted from where the view of the buffer
+// begins, and are at least a window from there. 0 is none, and any may stand for other bytes, so they are
+// always compared.
+const PLAN_PLACES: usize = 65_536
+const LONGS: usize = 32_768
+const MIX: u64 = 0x9E37_79B9_7F4A_7C15
+const MIX_SHORT: u32 = 0x9E37_79B1
+
+// How dense a part of the input must be to plan the next, and how sparse to search again: 1024 for each
+// sequence and 64 for each literal, by the byte. The two lie apart as each change fills a table again.
+// Data of literals alone is under both: a search passes over it far faster than a plan goes through it.
+const CROWDED: usize = 96
+const SPARSE: usize = 84
+const LITERAL_WORK: usize = 64
+// How much more the parts before count than the last one, so that a single part changes little.
+const SLOWLY: usize = 3
+// How much input decides it at the least. Flushes make parts of a few bytes: a table filled after each, or
+// prices learnt from it alone, would cost far more than it can gain.
+const ENOUGH_SEEN: usize = 4096
+
+// A stretch ends at the latest where the place is a multiple of this.
+const STRETCH: usize = 512
+// A match of this length is taken at once, and ends the stretch before it.
+const TAKE: usize = 32
+// The distances, less one, that a plan takes: so that the bytes before a match are in the view too.
+const REACH: usize = 32_256
+
+// A step is what it costs, 16 for each bit, from bit 32 on; its length from bit 16, for a match with
+// `BY_LENGTH` added; and the place of the same bytes before, or the literal.
+const COST: u64 = 0xFFFF_FFFF_0000_0000
+const NEVER: u64 = 0x4000_0000_0000_0000
+
+// All that a plan reads and writes, but for the bytes, is in one list, so that one address is enough:
+//   0–2047     what a match costs, all but its length, by 32s of its distance less one
+//   2048–3071  what a length costs, from `BY_LENGTH` on
+//   3072–3584  the match found for each place of the stretch, then its step, from `BY_PLACE` on
+//   3616–3647  what a length found adds to a step, from `BY_FOUND` on
+//   3840–4095  the step of each literal, from `BY_LITERAL` on
+const BY_LENGTH: usize = 2048
+const BY_PLACE: usize = 3072
+const BY_FOUND: usize = 3616
+const BY_LITERAL: usize = 3840
+const TABLE: usize = 4096
+const MATCH_LENGTH: u64 = 2048 << 16
+
+struct Prices {
+    // All are empty until there is something to plan.
+    table: List<u64>,
+    // How often each symbol came, the older ones counting less, and each pair of distance codes.
+    counts: List<u32>,
+    away: List<u32>,
+}
+
+fn Prices.new() Prices {
+    return Prices{ table: List<u64>.new(), counts: List<u32>.new(), away: List<u32>.new() }
+}
+
+// Makes what a plan needs, or begins to count anew.
+fn (p: mut Prices)->forget() {
+    p.counts = List<u32>.filled(512, 0)
+    p.away = List<u32>.filled(16, 0)
+    if p.table.len() == 0 {
+        p.table = List<u64>.filled(TABLE, NEVER)
+        for length in 0..<TAKE {
+            p.table[BY_FOUND + length] = u64(length) << 16
+            if length < 3 {
+                // Too short. As long as can be, so that it asks for a cost settled long before.
+                p.table[BY_FOUND + length] = NEVER | (31 << 16)
+            }
+        }
+    }
+}
+
+// Counts what a part of the input had.
+fn (p: mut Prices)->count(part: Counts) {
+    for i in 0..<LITERALS {
+        p.counts[i] += part.symbols[i] * 4
+    }
+    for i in 0..<16 {
+        p.away[i] += (part.distances[i * 2] + part.distances[i * 2 + 1]) * 4
+    }
+}
+
+// Makes the prices anew from the counts, which count half from then on.
+fn (p: mut Prices)->learn() {
+    p->fill()
+    for i in 0..<LITERALS {
+        p.counts[i] /= 2
+    }
+    for i in 0..<16 {
+        p.away[i] /= 2
+    }
+}
+
+fn (p: mut Prices)->fill() {
+    var all: u32 = 0
+    for count in p.counts[..<LITERALS] {
+        all += count
+    }
+    var away: u32 = 0
+    for count in p.away {
+        away += count
+    }
+    let base: u32 = log_16(all + 1)
+    for i in 0..<256 {
+        p.table[BY_LITERAL + i] = (price(base, p.counts[i]) << 32) | (1 << 16) | u64(i)
+    }
+    for i in 0..<256 {
+        let code = usize(LENGTH_CODES[i])
+        let cost: u64 = price(base, p.counts[256 + code]) + u64(LENGTH_EXTRA[code - 1]) * 16
+        p.table[BY_LENGTH + 3 + i] = cost << 32
+    }
+    // Two codes of distances cost the same here, from 17 to 24 on up: each has half of the count, one
+    // bit, and as many extra bits as the other. All below 32 cost what the last of them do.
+    let far: u32 = log_16(away + 1)
+    for i in 0..<11 {
+        let cost: u64 = price(far, p.away[i + 5]) + u64(i + 4) * 16
+        var begin: usize = 0
+        if i > 0 {
+            begin = usize(1) << (i - 1)
+        }
+        for j in begin..<math::min(usize(1) << i, REACH / 32) {
+            p.table[j] = (cost << 32) | MATCH_LENGTH
+        }
+    }
+}
+
+// What a symbol seen `count` times costs, `base` being 16 times the logarithm of all: one to 14 bits.
+fn price(base: u32, count: u32) u64 {
+    let bits: u32 = base - math::min(log_16(count + 1), base)
+    return u64(math::min(math::max(bits, 16), 224))
+}
+
+// Says how the next part is found, by the work there was in the parts before it, as `CROWDED` counts it:
+// `work` was in the last, of `size` bytes.
+fn (z: mut Deflater)->choose_way(work: usize, size: usize) {
+    if z.planned {
+        z.prices->count(z.part)
+    }
+    z.seen += size
+    z.seen_work += work
+    if z.seen < ENOUGH_SEEN {
+        return
+    }
+    let last: usize = z.seen_work / z.seen
+    z.work = (z.work * SLOWLY + last * 16) / (SLOWLY + 1)
+    if last <= LITERAL_WORK + 2 {
+        // Hardly a match, but a sequence for each `RUN` literals: an image between texts, say. A plan takes
+        // several times what a search does there, so it ends at once.
+        z.work = last * 16
+    }
+    z.seen = 0
+    z.seen_work = 0
+    if !z.planned && z.work > CROWDED * 16 && z.at - z.view >= WINDOW {
+        z.planned = true
+        z.prices->forget()
+        z.prices->count(z.part)
+        z->fill_plan_places()
+    } else if z.planned && z.work < SPARSE * 16 {
+        z.planned = false
+        z->fill_places()
+    }
+    if z.planned {
+        z.prices->learn()
+    }
+}
+
+// Fills the plan's table from the window.
+fn (z: mut Deflater)->fill_plan_places() {
+    let end: usize = z.at - z.view
+    clear(mut z.places[..<PLAN_PLACES])
+    z->enter_plan_places(end - WINDOW, end)
+}
+
+// Puts the places from `from` up to `end` in the plan's table.
+fn (z: mut Deflater)->enter_plan_places(from: usize, end: usize) {
+    let bytes: []u8 = z.buffer[z.view..][..<VIEW]
+    let places: mut []u16 = mut z.places[..<PLAN_PLACES]
+    for at in from..<end {
+        let p = usize(u16.wrap(at))
+        let word: u64 = u64.from_little_endian(bytes[p..<(p + 8)])
+        places[long_slot(word)] = u16.wrap(p)
+        places[short_slot(word)] = u16.wrap(p)
+    }
+}
+
+// Fills the search's table from the window.
+fn (z: mut Deflater)->fill_places() {
+    let end: usize = z.at - z.view
+    let view: []u8 = z.buffer[z.view..][..<VIEW]
+    let places: mut []u16 = mut z.places[..<PLACES]
+    clear(mut places)
+    for at in (end - math::min(end, WINDOW))..<end {
+        enter(view, mut places, at)
+        enter_near(view, mut places, at)
+    }
+}
+
+fn clear(places: mut []u16) {
+    let none: u16x16 = u16x16.filled(0)
+    for i in 0..<(places.len() / 16) {
+        none.store(mut places[(i * 16)..<(i * 16 + 16)])
+    }
+}
+
+fn long_slot(word: u64) usize {
+    return usize(((word << 24) *% MIX) >> 49) | LONGS
+}
+
+fn short_slot(word: u64) usize {
+    return usize((u32.wrap(word << 8) *% MIX_SHORT) >> 18)
+}
+
+// Finds literals and matches until `stop`, or until there are `most` sequences, by plans.
+fn (z: mut Deflater)->plan(stop: usize, most: usize) {
+    // Room for what a stretch can add: matches of three bytes, and runs of literals before them.
+    for z.at < stop && z.count + STRETCH / 3 + 8 < most {
+        z->keep_in_view()
+        if z.at + SHORTEST > z.filled {
+            // The last bytes of the input are too few for a match.
+            z.part.symbols[usize(z.buffer[z.at])] += 1
+            z.at += 1
+            z.run += 1
+            continue
+        }
+        let first: usize = z.at - z.view
+        let last: usize = math::min(stop, z.filled + 1 - SHORTEST) - z.view
+        let taken: u32 = z->find_candidates(
+            first,
+            math::min(math::min(last, VIEW_STOP), (first | (STRETCH - 1)) + 1),
+        )
+        let to: usize = z.found_to
+        z->weigh_steps(first, to)
+        z->walk(first, to)
+        if taken != 0 {
+            z->enter_plan_places(to + 1, to + usize(taken >> 16))
+            z->take_match(taken)
+        }
+    }
+}
+
+// Finds a match for each place from `first` up to `stop`, or up to one with a match that is taken. Gives
+// that match, or 0; `found_to` is then its place, or `stop`.
+fn (z: mut Deflater)->find_candidates(first: usize, stop: usize) u32 {
+    let bytes: []u8 = z.buffer[z.view..][..<VIEW]
+    let places: mut []u16 = mut z.places[..<PLAN_PLACES]
+    let table: mut []u64 = mut z.prices.table[..<TABLE]
+    var at: usize = first
+    for at < stop {
+        let p = usize(u16.wrap(at))
+        let word: u64 = u64.from_little_endian(bytes[p..<(p + 8)])
+        let slot: usize = long_slot(word)
+        let short: usize = short_slot(word)
+        let long: u16 = places[slot]
+        var from: u16 = places[short]
+        places[slot] = u16.wrap(p)
+        places[short] = u16.wrap(p)
+        // The last place with the same five bytes, or else the last with the same three.
+        let there = usize(long)
+        if ((u64.from_little_endian(bytes[there..<(there + 8)]) ^ word) << 24) == 0 {
+            from = long
+        }
+        let other = usize(from)
+        let away = usize(u16.wrap(p -% 1 -% other))
+        let x: u8x16 = u8x16.load(bytes[p..<(p + 16)])
+        let y: u8x16 = u8x16.load(bytes[other..<(other + 16)])
+        let differs: ?usize = (~(x == y)).first()
+        if differs != null {
+            // The match, with what its distance costs.
+            table[(p & (STRETCH - 1)) | BY_PLACE] = (
+                table[away / 32] +% table[(differs & 31) | BY_FOUND] +% u64(other)
+            )
+            at +%= 1
+            continue
+        }
+        let length: usize = common(bytes, other, p)
+        if length >= TAKE && away < REACH {
+            z.found_to = at
+            return (u32.wrap(length) << 16) | u32.wrap(away)
+        }
+        table[(p & (STRETCH - 1)) | BY_PLACE] = (
+            table[away / 32] +% table[math::min(length, TAKE - 1) | BY_FOUND] +% u64(other)
+        )
+        at +%= 1
+    }
+    z.found_to = stop
+    return 0
+}
+
+// Finds for each place from `stop - 1` down to `first` the first step of the cheapest way to `stop`: a
+// literal, the match that was found for it, or the one chosen at the next place, if that holds here too.
+fn (z: mut Deflater)->weigh_steps(first: usize, stop: usize) {
+    let bytes: []u8 = z.buffer[z.view..][..<VIEW]
+    let table: mut []u64 = mut z.prices.table[..<TABLE]
+    // Where the stretch's end is in `table`.
+    let end: usize = ((stop - 1) & (STRETCH - 1)) + BY_PLACE + 1
+    table[end] = 0
+    // A match that goes on past the stretch is cut there. Cut to one or two bytes it can't be taken, but it may
+    // be a place or two before, where it is longer.
+    for left in 1..<math::min(TAKE, stop - first + 1) {
+        let candidate: u64 = table[end - left]
+        let length: u64 = (candidate >> 16) & 31
+        table[end - left] = candidate -% ((length -% math::min(length, u64(left))) << 16)
+    }
+    var cost: u64 = 0
+    // The match at the place after, with the cost from its end on, all but its length's.
+    var after: u64 = NEVER
+    var at: usize = stop
+    for at > first {
+        at -%= 1
+        let p = usize(u16.wrap(at))
+        let i: usize = (p & (STRETCH - 1)) | BY_PLACE
+        let byte: u8 = bytes[p]
+        let literal: u64 = cost +% table[usize(byte) | BY_LITERAL]
+        let candidate: u64 = table[i]
+        let found: u64 = (table[i + (usize(candidate >> 16) & 31)] & COST) +% candidate
+        // The same match one byte longer, if it holds here.
+        after +%= 0xFFFF
+        let there = usize(u16.wrap(after))
+        after = math::min(after, found)
+        if bytes[there] != byte {
+            after = found
+        }
+        let step: u64 = math::min(after +% table[usize(after >> 16) & 4095], literal)
+        table[i] = step
+        cost = step & COST
+    }
+}
+
+// Takes the match `found` at `at`.
+fn (z: mut Deflater)->take_match(found: u32) {
+    // What lies past the input's end isn't input.
+    let length: usize = math::min(usize(found >> 16), z.filled - z.at)
+    z.count = add_match(
+        mut z.sequences[..<SEQUENCES],
+        mut z.part.symbols[..<512],
+        mut z.part.distances[..<32],
+        z.count,
+        z.run,
+        length,
+        (found & 0xFFFF) + 1,
+    )
+    z.run = 0
+    z.at += length
+}
+
+// Writes the sequences of the steps from `first` up to `stop`, and counts their symbols.
+fn (z: mut Deflater)->walk(first: usize, stop: usize) {
+    let begin: usize = BY_PLACE + (first & (STRETCH - 1))
+    let steps: []u64 = z.prices.table[begin..<(begin + (stop - first))]
+    let symbols: mut []u32 = mut z.part.symbols[..<512]
+    let distances: mut []u32 = mut z.part.distances[..<32]
+    let sequences: mut []u32 = mut z.sequences[..<SEQUENCES]
+    var count: usize = z.count
+    var run: usize = z.run
+    var at: usize = 0
+    for at < steps.len() {
+        let step: u32 = u32.wrap(steps[at])
+        let length = usize(step >> 16)
+        if length == 1 {
+            at +%= 1
+            symbols[usize(u8.wrap(step))] +%= 1
+            run +%= 1
+        } else {
+            let covered: usize = length & (BY_LENGTH - 1)
+            let place: u32 = u32.wrap(first +% at)
+            at +%= covered
+            count = add_match(
+                mut sequences,
+                mut symbols,
+                mut distances,
+                count,
+                run,
+                covered,
+                place -% (step & 0xFFFF),
+            )
+            run = 0
+        }
+    }
+    z.count = count
+    z.run = run
+    z.at += stop - first
+}

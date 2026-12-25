@@ -108,6 +108,15 @@ pub struct Deflater implements Encoder {
     // leaves as many bits of a hash as `places` has room for.
     short: bool,
     shift: u32,
+    // At `Balanced`: whether what comes is planned; the work a byte that decides it, in sixteenths; the input
+    // and the work that aren't in that yet; and what a plan reckons with.
+    planned: bool,
+    work: usize,
+    seen: usize,
+    seen_work: usize,
+    prices: Prices,
+    // Up to where matches were looked for.
+    found_to: usize,
     // The shortest match to take, but for those of three bytes, and whether `Balanced` looks for
     // these: both by what the literals before cost.
     shortest: usize,
@@ -153,6 +162,12 @@ pub fn Deflater.new(level: std::CompressionLevel) Deflater {
         places: List<u16>.new(),
         short: false,
         shift: 32 - LAST_BITS,
+        planned: false,
+        work: 0,
+        seen: 0,
+        seen_work: 0,
+        prices: Prices.new(),
+        found_to: 0,
         shortest: SHORTEST,
         dense: false,
         sequences: List<u32>.new(),
@@ -317,6 +332,12 @@ fn (z: mut Deflater)->make_block(upto: Upto) bool {
         }
         let literals: Weighed = weigh(z.part.symbols[..<256])
         z->weigh_matches(literals)
+        if z.level == std::CompressionLevel.Balanced && !(ended && upto == Upto.End) {
+            z->choose_way(
+                (z.count - z.counted) * 1024 + usize(literals.all) * LITERAL_WORK,
+                z.at - z.counted_to,
+            )
+        }
         let apart: u64 = z.part.cost(literals)
         var together: u64 = apart
         z.counts->add(z.part)
@@ -354,7 +375,12 @@ fn (z: mut Deflater)->weigh_matches(literals: Weighed) {
 }
 
 fn (z: mut Deflater)->find_part(stop: usize) {
-    z->find(math::min(stop, z.counted_to + PART), z.counted + PART_SEQUENCES)
+    let to: usize = math::min(stop, z.counted_to + PART)
+    if z.planned {
+        z->plan(to, z.counted + PART_SEQUENCES)
+    } else {
+        z->find(to, z.counted + PART_SEQUENCES)
+    }
 }
 
 // Appends a sequence of the literals since the last one, or of as many as it can have.
@@ -365,13 +391,9 @@ fn (z: mut Deflater)->push_literals() {
     z.run -= run
 }
 
-// `x * log2(x)`, 4096 for each bit. The exponent of a float and what is after its first one are
-// near the logarithm, and a parabola brings them nearer.
+// `x * log2(x)`, 4096 for each bit.
 fn weight(x: u32) u64 {
-    let word: u32 = f32.to_bits(f32(i32.wrap(x))) -% (127 << 23)
-    let rest: u32 = (word >> 11) & 4095
-    let more: u32 = (rest * (4096 -% rest)) >> 12
-    return u64(x) *% (u64(word >> 11) +% u64((more * 1420) >> 12))
+    return u64(x) *% u64(logarithm(x))
 }
 
 // How many symbols some counts are of, and what `weight` gives for each count, summed.
